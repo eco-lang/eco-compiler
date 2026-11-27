@@ -265,8 +265,10 @@ std::vector<TestCase> discover_all() {
 // ----------------------------------------------------------------------------
 // Subprocess spawn with combined stdout/stderr capture.
 //
-// Returns exit code, terminating signal (if any), and the captured output
-// (truncated to `cap` bytes if it overflows). The child's stdin is /dev/null,
+// Returns exit code, terminating signal (if any), and the whole captured output:
+// CHECK patterns are matched against all of it (a test may write far more than a
+// pipe buffer before its last line), and only failure reports are cut, by
+// `truncated_tail`. The child's stdin is /dev/null,
 // or a pipe holding `stdin_text` when given (`-- STDIN:`, plans/eco-system-
 // library.md Phase 1 step 8c), so no child reads the runner's stdin.
 // ----------------------------------------------------------------------------
@@ -275,13 +277,11 @@ struct ProcResult {
     int exit_code = -1;
     int term_signal = 0;
     std::string output;        // stdout + stderr merged
-    bool truncated = false;
 };
 
 ProcResult spawn_capture(const std::vector<std::string>& argv,
                           const std::vector<std::string>& extra_env,
                           const std::string& cwd,
-                          std::size_t cap = 64 * 1024,
                           const std::optional<std::string>& stdin_text = std::nullopt) {
     // plans/spawn-not-fork.md: spawned (posix_spawn / CreateProcessW), never forked.
     eco_test::CapturedRun run = eco_test::runCaptured(argv, extra_env, cwd, stdin_text);
@@ -289,10 +289,6 @@ ProcResult spawn_capture(const std::vector<std::string>& argv,
     r.exit_code = run.exitCode;
     r.term_signal = run.termSignal;
     r.output = std::move(run.output);
-    if (r.output.size() > cap) {
-        r.output.resize(cap);
-        r.truncated = true;
-    }
     return r;
 }
 
@@ -496,7 +492,7 @@ ProcResult run_elf(const std::string& elf_path, const std::string& cwd,
         if (needs_port_host(src)) argv.push_back(ECO_AOT_PORT_HOST);
         argv.push_back(elf_path);
     }
-    return spawn_capture(argv, env, cwd, 64 * 1024, stdin_text);
+    return spawn_capture(argv, env, cwd, stdin_text);
 }
 
 TestResult run_one_unmarked(const TestCase& tc) {

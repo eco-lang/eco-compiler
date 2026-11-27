@@ -278,47 +278,29 @@ error. When several names shadow, only one error is reported.
 -}
 addLocals : Dict Name.Name A.Region -> Env -> EResult i w Env
 addLocals names env =
-    ReportingResult.map (\newVars -> { env | vars = newVars })
-        (Dict.merge
-            (\name region -> ReportingResult.map (Dict.insert name (addLocalLeft region)))
-            (\name region var acc ->
-                addLocalBoth name region var
-                    |> ReportingResult.andThen (\var_ -> ReportingResult.map (Dict.insert name var_) acc)
-            )
-            (\name var -> ReportingResult.map (Dict.insert name var))
-            names
-            env.vars
-            (ReportingResult.ok Dict.empty)
-        )
+    let
+        ( newVars, shadowing ) =
+            Dict.foldl
+                (\name region ( vars, err ) ->
+                    case Dict.get name env.vars of
+                        Just (Local parentRegion) ->
+                            ( vars, Just (Error.Shadowing name parentRegion region) )
 
+                        Just (TopLevel parentRegion) ->
+                            ( vars, Just (Error.Shadowing name parentRegion region) )
 
-{-| Returns the entry for a new local bound at `region` whose name is not yet in
-scope.
--}
-addLocalLeft : A.Region -> Var
-addLocalLeft region =
-    Local region
+                        _ ->
+                            ( Dict.insert name (Local region) vars, err )
+                )
+                ( env.vars, Nothing )
+                names
+    in
+    case shadowing of
+        Just err ->
+            ReportingResult.throw err
 
-
-{-| Returns the entry for a new local bound at `region` whose name is already in
-scope as `var`: the local, if `var` is imported, or a `Shadowing` error naming
-both regions if `var` is local or top-level.
--}
-addLocalBoth : Name.Name -> A.Region -> Var -> EResult i w Var
-addLocalBoth name region var =
-    case var of
-        Foreign _ _ ->
-            ReportingResult.ok (Local region)
-
-        Foreigns _ _ ->
-            ReportingResult.ok (Local region)
-
-        Local parentRegion ->
-            ReportingResult.throw (Error.Shadowing name parentRegion region)
-
-        TopLevel parentRegion ->
-            ReportingResult.throw (Error.Shadowing name parentRegion region)
-
+        Nothing ->
+            ReportingResult.ok { env | vars = newVars }
 
 
 -- ====== FIND TYPE ======

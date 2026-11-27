@@ -28,7 +28,10 @@ lambda. The pass removes two kinds:
 
 Both rewrites move the `let` bindings and the `case` test under the merged
 lambda, so they run once per full application instead of once per partial
-application. Elm is pure, so only the cost changes, not the result.
+application. Elm is pure, so only the cost changes, not the result; and so a let
+boundary is removed only when its bindings are cheap (no call, branch or nested
+`let`), since a partial application reused many times would otherwise redo the
+work on every call.
 
 The pass runs bottom-up over every expression in a module's local graph: the
 body of a lambda is normalized first, then both rewrites are retried on the
@@ -765,9 +768,14 @@ rebuildLets defs innerBody =
 
 {-| Removes one let boundary from `\outerParams -> body`.
 
-Returns `Nothing` unless `body` is one or more `let`s around a lambda. Otherwise
-returns the outer parameters followed by the inner lambda's, and the `let`s
-around the inner lambda's body.
+Returns `Nothing` unless `body` is one or more `let`s around a lambda, every one
+of them cheap (`isCheapDef`). Otherwise returns the outer parameters followed by
+the inner lambda's, and the `let`s around the inner lambda's body.
+
+A binding that does work must keep its boundary: in `makeLookup n = let t =
+expensive n in \i -> ...`, a caller that applies `makeLookup n` once and calls
+the result many times computes `t` once, and merging would compute it on every
+call.
 
 -}
 tryNormalizeLetBoundary :
@@ -777,7 +785,7 @@ tryNormalizeLetBoundary :
 tryNormalizeLetBoundary outerParams body =
     case peelLets body [] of
         ( defs, TOpt.TrackedFunction _ innerParams innerBody _ ) ->
-            if List.isEmpty defs then
+            if List.isEmpty defs || not (List.all isCheapDef defs) then
                 Nothing
 
             else
@@ -792,6 +800,97 @@ tryNormalizeLetBoundary outerParams body =
 
         _ ->
             Nothing
+
+
+
+{-| Returns whether evaluating a `let` definition costs no more than building a
+few values: a local function, or a bound expression that `isCheapExpr` accepts.
+-}
+isCheapDef : TOpt.Def Name -> Bool
+isCheapDef def =
+    case def of
+        TOpt.Def _ _ bound _ ->
+            isCheapExpr bound
+
+        TOpt.TailDef _ _ _ _ _ _ ->
+            True
+
+
+{-| Returns whether an expression only reads variables and literals and builds
+values from them: no call, branch or nested `let`. A lambda is cheap whatever
+its body, which does not run.
+-}
+isCheapExpr : TOpt.Expr Name -> Bool
+isCheapExpr expr =
+    case expr of
+        TOpt.Bool _ _ _ ->
+            True
+
+        TOpt.Chr _ _ _ ->
+            True
+
+        TOpt.Str _ _ _ ->
+            True
+
+        TOpt.Int _ _ _ ->
+            True
+
+        TOpt.Float _ _ _ ->
+            True
+
+        TOpt.VarLocal _ _ ->
+            True
+
+        TOpt.TrackedVarLocal _ _ _ ->
+            True
+
+        TOpt.VarGlobal _ _ _ ->
+            True
+
+        TOpt.VarEnum _ _ _ _ ->
+            True
+
+        TOpt.VarBox _ _ _ ->
+            True
+
+        TOpt.VarCycle _ _ _ _ ->
+            True
+
+        TOpt.VarDebug _ _ _ _ _ ->
+            True
+
+        TOpt.VarKernel _ _ _ _ _ ->
+            True
+
+        TOpt.Unit _ ->
+            True
+
+        TOpt.Accessor _ _ _ ->
+            True
+
+        TOpt.Function _ _ _ _ ->
+            True
+
+        TOpt.TrackedFunction _ _ _ _ ->
+            True
+
+        TOpt.Access inner _ _ _ ->
+            isCheapExpr inner
+
+        TOpt.Tuple _ a b c _ ->
+            isCheapExpr a && isCheapExpr b && Maybe.withDefault True (Maybe.map isCheapExpr c)
+
+        TOpt.List _ items _ ->
+            List.all isCheapExpr items
+
+        TOpt.Record fields _ ->
+            List.all isCheapExpr (Dict.values fields)
+
+        TOpt.TrackedRecord _ fields _ ->
+            List.all isCheapExpr (Data.Map.values fields)
+
+        _ ->
+            False
 
 
 

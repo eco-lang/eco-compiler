@@ -18,8 +18,8 @@ appearance. The types of the expressions in the body are kept, annotations
 included. Without these tests, a stamp across two different bodies would go
 unnoticed until the wrong code ran.
 
-Each test runs `AbiCloning.abiCloningPass`, with its census switch on, over a
-graph of one `MonoDefine` node whose body is a list of three expressions: two
+Each of the first three tests runs `AbiCloning.abiCloningPass`, with its
+census and report switches on, over a graph of one `MonoDefine` node whose body is a list of three expressions: two
 closures carrying member 99991 with distinct lambda ids, each taking one `Int`
 parameter `x`, and one call that applies a local `h` to an `Int`, where `h` is
 a function whose lambda set is the singleton {99991}. The pass links the call
@@ -43,6 +43,12 @@ The tests establish:
     `String`: nothing is stamped, and there is one capture-layout decline
     (`declinedAbiMismatch`) and no body decline. The pass checks capture
     layout before the fingerprint.
+  - The second test's expressions, followed by calls through a two-member set,
+    an `LTop` and an `LVar` callee, run once with the report switch on and
+    once with it off: with it on, the six report tallies (`declineByMember`,
+    `memberReps`, `multiSetSiteHist`, `multiSetMembers`, `topSiteShapes`,
+    `varSiteShapes`) are all non-empty; with it off, all six are empty and
+    the statistics are otherwise equal to the report-on run's.
 
 Among what is not tested: what the stamp writes into the call's `CallInfo`;
 blocked members; `Char` captures; calls that apply more or fewer arguments
@@ -60,11 +66,12 @@ import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Data.BitSet as BitSet
 import Dict
 import Expect
+import Kv
 import Test exposing (Test)
 
 
-{-| The three tests described in the module docstring, one per pair of
-closures.
+{-| The four tests described in the module docstring: one per pair of
+closures, and the report switch.
 -}
 suite : Test
 suite =
@@ -119,6 +126,50 @@ suite =
                     , \s -> Expect.equal 1 s.declinedAbiMismatch
                     ]
                     stats
+        , Test.test "the report tallies are filled only with the report switch on" <|
+            \() ->
+                let
+                    exprs =
+                        [ mkClosure 1 member [] (annoBody 777) (annoRet 777)
+                        , mkClosure 2 member [] (annoBody 778) (annoRet 778)
+                        , callSite (intFn Mono.topLegacy)
+                        , callThrough (Mono.LSet [ member, member + 1 ])
+                        , callThrough Mono.topLegacy
+                        , callThrough (Mono.LVar 5)
+                        ]
+
+                    on =
+                        statsWithSwitches True exprs
+
+                    off =
+                        statsWithSwitches False exprs
+
+                    tallies s =
+                        [ Dict.isEmpty s.declineByMember
+                        , Dict.isEmpty s.memberReps
+                        , Dict.isEmpty s.multiSetSiteHist
+                        , Dict.isEmpty s.multiSetMembers
+                        , Dict.isEmpty s.topSiteShapes
+                        , Dict.isEmpty s.varSiteShapes
+                        ]
+                in
+                Expect.all
+                    [ \_ -> Expect.equal (List.repeat 6 False) (tallies on)
+                    , \_ -> Expect.equal (List.repeat 6 True) (tallies off)
+                    , \_ ->
+                        Expect.equal True
+                            ({ on
+                                | declineByMember = Dict.empty
+                                , memberReps = Dict.empty
+                                , multiSetSiteHist = Dict.empty
+                                , multiSetMembers = Dict.empty
+                                , topSiteShapes = Dict.empty
+                                , varSiteShapes = Dict.empty
+                             }
+                                == off
+                            )
+                    ]
+                    ()
         ]
 
 
@@ -216,6 +267,18 @@ callSite retTy =
         Mono.defaultCallInfo
 
 
+{-| Builds a call of a local `g` of type `Int -> Int` whose arrow carries
+`anno`, applied to the literal 1.
+-}
+callThrough : Mono.LambdaSetAnno -> Mono.MonoExpr
+callThrough anno =
+    Mono.MonoCall A.zero
+        (Mono.MonoVarLocal "g" (intFn anno))
+        [ Mono.MonoLiteral (Mono.LInt 1) Mono.MInt ]
+        Mono.MInt
+        Mono.defaultCallInfo
+
+
 {-| Returns the pass's counters for a graph holding the given expressions. It
 is another name for `statsWithFence`.
 -}
@@ -225,16 +288,25 @@ statsOf =
 
 
 {-| Returns the counters from `AbiCloning.abiCloningPass`, run with its census
-switch on, over a graph whose one node is a `MonoDefine` of a list of `exprs`
+and report switches on, over a graph whose one node is a `MonoDefine` of a list of `exprs`
 typed `List Int`. The rewritten graph is dropped. The registry is empty and no
 member is blocked or has an origin, so the closures in `exprs` are all the
 pass has to resolve a call against.
 -}
 statsWithFence : List Mono.MonoExpr -> AbiCloning.AbiCloningStats
-statsWithFence exprs =
+statsWithFence =
+    statsWithSwitches True
+
+
+{-| Returns the counters `statsWithFence` returns, with the census on and the
+report switch set to `report`.
+-}
+statsWithSwitches : Bool -> List Mono.MonoExpr -> AbiCloning.AbiCloningStats
+statsWithSwitches report exprs =
     Tuple.second
         (AbiCloning.abiCloningPass
             True
+            report
             (Mono.MonoGraph
                 { nodes =
                     Array.fromList
@@ -249,7 +321,7 @@ statsWithFence exprs =
                     { nextId = 0
                     , mapping = Mono.specKeyMapEmpty
                     , reverseMapping = Array.empty
-                    , countByGlobal = Dict.empty
+                    , countByGlobal = Kv.empty
                     }
                 , ctorShapes = Mono.layoutMapEmpty
                 , nextLambdaIndex = 100

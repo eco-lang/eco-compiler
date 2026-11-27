@@ -39,11 +39,10 @@ What the tests establish:
   - `groundNoArrow` is False for `Handler`, whose body reaches an arrow, and
     for `Box` applied to a type variable, and True for `Box Int` whose body
     holds its parameter.
-  - `groundHash` is equal for the two `State` values and differs between `Int`
-    and `String`.
-  - `aliasKeyOf` gives `Box Int` the same key, under `Engine.aliasKeyEq` and
-    `Engine.aliasKeyHash`, for parameter ids 1 and 5. Its keys for `Box Int`
-    and `Box String` are not equal. Its key for argumentless `Box` differs from
+  - `aliasKeyOf` gives the two `State` values equal keys.
+  - `aliasKeyOf` gives `Box Int` the same key, under `==` (the equality of the
+    `Kv` tables), for parameter ids 1 and 5. Its keys for `Box Int` and
+    `Box String` are not equal. Its key for argumentless `Box` differs from
     its keys for `Crate` and for `Box` with home elm/core `Basics`. It gives no
     key for `Box` applied to a type variable.
   - `aliasBodyEligible` accepts a `Filled` closed record of `Int` and a `Holey`
@@ -90,9 +89,9 @@ import Compiler.Monomorphize.Solver.Engine as Engine
 import Compiler.Monomorphize.Solver.Store as Store
 import Compiler.Monomorphize.Solver.StoreHelpers as StoreHelpers
 import Compiler.Type.UnionFind as UF
-import Data.HashMap as HashMap
 import Dict
 import Expect
+import Kv
 import Test exposing (Test)
 
 
@@ -215,7 +214,7 @@ memo and `groundNoArrowWith`.
 suite : Test
 suite =
     Test.describe "Step 4b — ground alias classify memo"
-        [ Test.describe "groundHash / groundNoArrow eligibility"
+        [ Test.describe "isGroundNoArrow eligibility"
             [ Test.test "a free var, an arrow and an open record each disqualify" <|
                 \() ->
                     [ StoreHelpers.groundNoArrow (varType 1)
@@ -241,25 +240,24 @@ suite =
             , Test.test "a Holey alias with a VAR argument is disqualified" <|
                 \() ->
                     StoreHelpers.groundNoArrow (boxOf 1 (varType 7)) |> Expect.equal False
-            , Test.test "structurally equal occurrences hash equal; different ones differ" <|
+            , Test.test "structurally equal occurrences give equal keys" <|
                 \() ->
-                    let
-                        a =
-                            Store.groundHash groundAlias
+                    case ( groundAlias, groundAliasAgain ) of
+                        ( Can.TAlias homeA nameA argsA _, Can.TAlias homeB nameB argsB _ ) ->
+                            ( Store.aliasKeyOf homeA nameA argsA == Store.aliasKeyOf homeB nameB argsB
+                            , Store.aliasKeyOf homeA nameA argsA /= Nothing
+                            )
+                                |> Expect.equal ( True, True )
 
-                        b =
-                            Store.groundHash groundAliasAgain
-                    in
-                    ( a == b, Store.groundHash intType == Store.groundHash stringType )
-                        |> Expect.equal ( True, False )
+                        _ ->
+                            Expect.fail "expected two alias types"
             ]
         , Test.describe "aliasKeyOf"
             [ Test.test "drops the parameter ids: same instantiation, different binder ids, equal keys" <|
                 \() ->
                     case ( Store.aliasKeyOf home "Box" [ ( mvar 1, intType ) ], Store.aliasKeyOf home "Box" [ ( mvar 5, intType ) ] ) of
                         ( Just ka, Just kb ) ->
-                            ( Engine.aliasKeyEq ka kb, Engine.aliasKeyHash ka == Engine.aliasKeyHash kb )
-                                |> Expect.equal ( True, True )
+                            ka |> Expect.equal kb
 
                         _ ->
                             Expect.fail "expected both keys to exist"
@@ -267,7 +265,7 @@ suite =
                 \() ->
                     case ( Store.aliasKeyOf home "Box" [ ( mvar 1, intType ) ], Store.aliasKeyOf home "Box" [ ( mvar 1, stringType ) ] ) of
                         ( Just ka, Just kb ) ->
-                            Engine.aliasKeyEq ka kb |> Expect.equal False
+                            (ka == kb) |> Expect.equal False
 
                         _ ->
                             Expect.fail "expected both keys to exist"
@@ -275,7 +273,7 @@ suite =
                 \() ->
                     case ( Store.aliasKeyOf home "Box" [], Store.aliasKeyOf home "Crate" [], Store.aliasKeyOf core "Box" [] ) of
                         ( Just a, Just b, Just c ) ->
-                            ( Engine.aliasKeyEq a b, Engine.aliasKeyEq a c )
+                            ( a == b, a == c )
                                 |> Expect.equal ( False, False )
 
                         _ ->
@@ -377,7 +375,7 @@ suite =
                             Store.loadTypeC Dict.empty (boxOf 2 intType) c2
                     in
                     -- the third is a HIT on the first instantiation: one Point
-                    ( cellCount c3 - n2, HashMap.size c3.groundLoads )
+                    ( cellCount c3 - n2, Kv.size c3.groundLoads )
                         |> Expect.equal ( 1, 2 )
             , Test.test "the var memo and the mint counter are untouched by a hit" <|
                 \() ->
@@ -411,11 +409,7 @@ suite =
                             let
                                 -- Contradicts the body, so the answer shows the map was read.
                                 poisoned =
-                                    HashMap.insert Engine.aliasKeyHash
-                                        Engine.aliasKeyEq
-                                        key
-                                        Engine.AliasIneligible
-                                        HashMap.empty
+                                    Kv.singleton key Engine.AliasIneligible
                             in
                             Store.groundNoArrowWith poisoned groundAlias
                                 |> Expect.equal False
@@ -428,11 +422,7 @@ suite =
                         Just key ->
                             let
                                 poisoned =
-                                    HashMap.insert Engine.aliasKeyHash
-                                        Engine.aliasKeyEq
-                                        key
-                                        (Engine.AliasGround Mono.MInt)
-                                        HashMap.empty
+                                    Kv.singleton key (Engine.AliasGround Mono.MInt)
                             in
                             -- arrowAlias would WALK to False; the verdict wins
                             Store.groundNoArrowWith poisoned arrowAlias

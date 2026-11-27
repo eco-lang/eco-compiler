@@ -1186,15 +1186,17 @@ rewriteGraph : Ctx -> TOpt.GlobalGraph TypeIds.MVarId -> ( TOpt.GlobalGraph Type
 rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots varSupers) =
     let
         ( nodes1, ctx1 ) =
-            Dict.foldl
-                (\g node ( acc, c ) ->
+            Dict.mapAccumL
+                (\key _ node c ->
                     let
                         cIn =
                             if c.censusOn then
                                 { c
                                     | callerBinders =
                                         -- Read from the annotation's type: its FreeVars are keyed by name, not id.
-                                        case Dict.get TOpt.toComparableGlobal g annotations of
+                                        -- `nodes` and `annotations` are both filed under
+                                        -- `TOpt.toComparableGlobal`, so `key` finds the node's annotation.
+                                        case Dict.getProjected key annotations of
                                             Just (Can.Forall _ annType) ->
                                                 typeVarsOfType annType CoreDict.empty
 
@@ -1204,13 +1206,10 @@ rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots varSuper
 
                             else
                                 c
-
-                        ( node1, c1 ) =
-                            rewriteNode cIn node
                     in
-                    ( Dict.insert TOpt.toComparableGlobal g node1 acc, c1 )
+                    rewriteNode cIn node
                 )
-                ( Dict.empty, ctx )
+                ctx
                 nodes
     in
     ( TOpt.GlobalGraph nodes1 fields annotations schemeRoots varSupers, ctx1 )

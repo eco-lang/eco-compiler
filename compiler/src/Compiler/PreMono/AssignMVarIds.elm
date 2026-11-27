@@ -66,8 +66,9 @@ import Dict exposing (Dict)
 counts of an optional census.
 
 `superVars` is the super table, keyed by `Id.toComparable` of an MVarId.
-`lamLabels` has one key per source-lambda id minted, each with the value `""`;
-only its size is meaningful. `rootEnv` and `arrowRootEnv` map a pair of home
+`nextLam` is the source-lambda id supply; ids are drawn from it in order from
+`TypeIds.firstSrcLambdaId`, so the number minted is the distance between the
+two. `rootEnv` and `arrowRootEnv` map a pair of home
 module and solver root index to the MVarId or `ArrowId` given to that root, and
 are empty in the state `assignIds` returns.
 
@@ -85,7 +86,6 @@ type alias GlobalMVarState =
     , superVars : Dict Int Vars.SuperType
     , rootEnv : Dict ( String, Int ) TypeIds.MVarId
     , nextLam : TypeIds.SrcLambdaId
-    , lamLabels : Dict Int String
     , nextArrow : TypeIds.ArrowId
     , arrowRootEnv : Dict ( String, Int ) TypeIds.ArrowId
 
@@ -124,8 +124,7 @@ type alias Ctx =
     }
 
 
-{-| Returns the next source-lambda id and the context with the supply advanced
-and the id added to `lamLabels`.
+{-| Returns the next source-lambda id and the context with the supply advanced.
 -}
 freshLamId : Ctx -> ( TypeIds.SrcLambdaId, Ctx )
 freshLamId ctx =
@@ -135,23 +134,14 @@ freshLamId ctx =
 
         lamId =
             st.nextLam
-
-        key =
-            Id.toComparable lamId
     in
     ( lamId
-    , { ctx
-        | state =
-            { st
-                | nextLam = Id.succ lamId
-                , lamLabels = Dict.insert key "" st.lamLabels
-            }
-      }
+    , { ctx | state = { st | nextLam = Id.succ lamId } }
     )
 
 
-{-| Returns the next source-lambda id and the state with the supply advanced
-and the id added to `lamLabels`, for code that holds a `GlobalMVarState` after
+{-| Returns the next source-lambda id and the state with the supply advanced,
+for code that holds a `GlobalMVarState` after
 assignment. Drawing every later lambda id from this supply keeps it clear of
 every id already given.
 -}
@@ -162,10 +152,7 @@ mintLamId st =
             st.nextLam
     in
     ( lamId
-    , { st
-        | nextLam = Id.succ lamId
-        , lamLabels = Dict.insert (Id.toComparable lamId) "" st.lamLabels
-      }
+    , { st | nextLam = Id.succ lamId }
     )
 
 
@@ -257,7 +244,6 @@ assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations all
             , superVars = Dict.empty
             , rootEnv = Dict.empty
             , nextLam = TypeIds.firstSrcLambdaId
-            , lamLabels = Dict.empty
             , nextArrow = TypeIds.firstArrowId
             , arrowRootEnv = Dict.empty
             , stampCensusOn = censusOn
@@ -396,19 +382,18 @@ rewriteAnnotationsByGlobal :
     -> GlobalMVarState
     -> ( TOpt.AnnotationsByGlobal TypeIds.MVarId, GlobalMVarState )
 rewriteAnnotationsByGlobal useSolverRoots varSupers allSchemeRoots annotations state =
-    DMap.foldl
-        (\global ann ( acc, st ) ->
+    DMap.mapAccumL
+        (\key global ann st ->
             let
+                -- `annotations` and `allSchemeRoots` are both filed under
+                -- `TOpt.toComparableGlobal`, so `key` finds `global`'s roots.
                 schemeRootsForDef =
-                    DMap.get TOpt.toComparableGlobal global allSchemeRoots
+                    DMap.getProjected key allSchemeRoots
                         |> Maybe.withDefault Dict.empty
-
-                ( newAnn, st1 ) =
-                    rewriteAnnotation useSolverRoots varSupers (moduleKeyOf global) schemeRootsForDef ann st
             in
-            ( DMap.insert TOpt.toComparableGlobal global newAnn acc, st1 )
+            rewriteAnnotation useSolverRoots varSupers (moduleKeyOf global) schemeRootsForDef ann st
         )
-        ( DMap.empty, state )
+        state
         annotations
 
 
@@ -471,11 +456,13 @@ rewriteNodes :
     -> GlobalMVarState
     -> ( DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId), GlobalMVarState )
 rewriteNodes useSolverRoots varSupers allSchemeRoots nodes state =
-    DMap.foldl
-        (\global node ( acc, st ) ->
+    DMap.mapAccumL
+        (\key global node st ->
             let
+                -- `nodes` and `allSchemeRoots` are both filed under
+                -- `TOpt.toComparableGlobal`, so `key` finds `global`'s roots.
                 schemeRootsForDef =
-                    DMap.get TOpt.toComparableGlobal global allSchemeRoots
+                    DMap.getProjected key allSchemeRoots
                         |> Maybe.withDefault Dict.empty
 
                 ctx =
@@ -490,9 +477,9 @@ rewriteNodes useSolverRoots varSupers allSchemeRoots nodes state =
                 ( newNode, ctx1 ) =
                     rewriteNode ctx node
             in
-            ( DMap.insert TOpt.toComparableGlobal global newNode acc, ctx1.state )
+            ( newNode, ctx1.state )
         )
-        ( DMap.empty, state )
+        state
         nodes
 
 

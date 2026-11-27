@@ -21,8 +21,9 @@ The tests establish:
     entries. Adding a tuple of `Int` and `List Int` after those two types adds
     exactly one. Two two-field records whose dicts were built by inserting the
     fields in opposite orders share one entry.
-  - Keeping apart: each of eight pairs gets two entries. The pairs are arrows
-    with `NoArrow` and with `SolverRoot 0`, arrows with `SolverRoot 0` and
+  - Keeping apart: each of nine pairs gets two entries. The pairs are arrows
+    with `NoArrow` and with `SolverRoot 0`, arrows with `NoArrow` and with
+    `Arrow`, which the row writes as the same slot number, arrows with `SolverRoot 0` and
     `SolverRoot 7`, an alias with a `Holey` and with a `Filled` body, one-field
     records with field index 0 and 1, an empty closed record and one extending
     `r`, an alias with its argument named `a` and named `b`, a type whose home
@@ -39,12 +40,14 @@ The tests establish:
   - Children-first decoding: a hand-written table whose single row is an arrow
     referring to row 0, itself, fails to decode.
   - `refMaybe` returns `Nothing` for `List Int` against a table holding only
-    `Int`.
+    `Int`, and for `Int -> List Int` against one holding `Int` and `List Int`.
+  - Ids: adding `Int -> List a` numbers `Int`, `a`, `List a` and the arrow 0
+    to 3, children first in row order.
 
 Among what is not tested: the encoded bytes themselves, since nothing is
-compared with a fixed byte sequence; four-byte references; the `Arrow` slot;
-`ref`'s crash on a type that was never added; a row with an unknown tag; which
-id a given type receives; and the values `hashType` returns.
+compared with a fixed byte sequence; four-byte references; the round trip of
+an `Arrow` slot; `ref`'s crash on a type that was never added; and a row with an
+unknown tag.
 
 -}
 
@@ -280,6 +283,8 @@ suite =
         , Test.describe "must not merge"
             [ Test.test "NoArrow vs SolverRoot 0" <|
                 \_ -> distinct (Can.TLambda TypeIds.NoArrow int int) (Can.TLambda (TypeIds.SolverRoot 0) int int)
+            , Test.test "NoArrow vs Arrow (both written as slot 0)" <|
+                \_ -> distinct (Can.TLambda TypeIds.NoArrow int int) (Can.TLambda (TypeIds.Arrow TypeIds.firstArrowId) int int)
             , Test.test "SolverRoot 0 vs SolverRoot 7" <|
                 \_ -> distinct (Can.TLambda (TypeIds.SolverRoot 0) int int) (Can.TLambda (TypeIds.SolverRoot 7) int int)
             , Test.test "Holey vs Filled" <|
@@ -349,4 +354,16 @@ suite =
             \_ ->
                 Expect.equal Nothing
                     (TypeTable.refMaybe (TypeTable.freeze (TypeTable.add int TypeTable.empty)) (listOf int))
+        , Test.test "refMaybe on an un-interned type whose children are all interned is Nothing" <|
+            \_ ->
+                Expect.equal Nothing
+                    (TypeTable.refMaybe (TypeTable.freeze (TypeTable.add (listOf int) TypeTable.empty)) (Can.TLambda TypeIds.NoArrow int (listOf int)))
+        , Test.test "children get ids before their parent, in row order" <|
+            \_ ->
+                let
+                    tt =
+                        TypeTable.freeze (TypeTable.add (Can.TLambda TypeIds.NoArrow int (listOf (Can.TVar "a"))) TypeTable.empty)
+                in
+                Expect.equal [ Just 0, Just 1, Just 2, Just 3 ]
+                    (List.map (TypeTable.refMaybe tt) [ int, Can.TVar "a", listOf (Can.TVar "a"), Can.TLambda TypeIds.NoArrow int (listOf (Can.TVar "a")) ])
         ]

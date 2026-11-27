@@ -18,7 +18,8 @@ module Compiler.IR.Mono exposing
     , mCustom, mFunction
     , mList, mRecord, mTuple, monoTypeToDebugString, nodeType, overlayAnnotations
     , recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
-    , specHashOf, specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specMapEmpty, specMapFoldl
+    , specHashOf, specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList
+    , specMapEmpty, specMapFoldl
     , specMapGet, specMapInsert, specMapIsEmpty, specMapRemove, specMapSingleton, specMapSize
     , specMapToList, specMapValues, stageParamTypes, stageReturnType, tkClassCall, tkClassCase
     , tkClassDestr, tkClassIf, tkClassLambda, tkClassLet, tkClassLit, tkClassLocal
@@ -110,7 +111,8 @@ made.
 @docs mCustom, mFunction
 @docs mList, mRecord, mTuple, monoTypeToDebugString, nodeType, overlayAnnotations
 @docs recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
-@docs specHashOf, specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specMapEmpty, specMapFoldl
+@docs specHashOf, specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList
+@docs specMapEmpty, specMapFoldl
 @docs specMapGet, specMapInsert, specMapIsEmpty, specMapRemove, specMapSingleton, specMapSize
 @docs specMapToList, specMapValues, stageParamTypes, stageReturnType, tkClassCall, tkClassCase
 @docs tkClassDestr, tkClassIf, tkClassLambda, tkClassLet, tkClassLit, tkClassLocal
@@ -134,6 +136,7 @@ import Data.HashMap as HashMap
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Eco.Hash
+import Kv exposing (Kv)
 
 
 
@@ -770,6 +773,8 @@ eqFieldsBy eq fieldsA fieldsB =
 
 
 
+
+
 -- ============================================================================
 -- ====== HASH-KEYED MONOTYPE MAPS ======
 -- ============================================================================
@@ -778,46 +783,43 @@ eqFieldsBy eq fieldsA fieldsB =
 {-| A table keyed by `MonoType` under the layout key, which ignores lambda sets:
 two types that differ only in the annotations on their arrows are one key.
 
-`LayoutMap` and `SpecMap` are both names for the same `HashMap`, so the
-compiler accepts either where the other is expected. A map is only correct if
-it is built and read with one family of functions, `layoutMap*` here or
-`specMap*`: reading a layout-keyed map with `specMapGet` hashes by the wrong
-key and can miss an entry that is there. Nothing catches the mix-up. The two
-hashes agree only for types with no arrow, so the mix-up shows as soon as a key
-contains a function type.
+It is opaque, and so are `SpecMap` and `SpecKeyMap`: each is built and read only
+with its own family of functions (`layoutMap*` here), so a layout-keyed map
+cannot be read with the spec key by mistake. Under the hood each is a
+`Data.HashMap`, hashed with `layoutHashOf` and confirmed with `eqKeyLayout`.
 
 -}
-type alias LayoutMap v =
-    HashMap.HashMap MonoType v
+type LayoutMap v
+    = LayoutMap (HashMap.HashMap MonoType v)
 
 
 {-| A table keyed by `MonoType` under the spec key, which tells arrows apart by
 their lambda sets, as `toComparableMonoType` does. Build and read it with the
-`specMap*` functions only; see `LayoutMap` for why the two families must not
-be mixed.
+`specMap*` functions; it is hashed with `specHashOf` and confirmed with
+`eqKeySpec`.
 -}
-type alias SpecMap v =
-    HashMap.HashMap MonoType v
+type SpecMap v
+    = SpecMap (HashMap.HashMap MonoType v)
 
 
 {-| An empty layout-keyed map.
 -}
 layoutMapEmpty : LayoutMap v
 layoutMapEmpty =
-    HashMap.empty
+    LayoutMap HashMap.empty
 
 
 {-| Returns the value stored under the layout key of `key`, if any.
 -}
 layoutMapGet : MonoType -> LayoutMap v -> Maybe v
-layoutMapGet key m =
+layoutMapGet key (LayoutMap m) =
     HashMap.get layoutHashOf eqKeyLayout key m
 
 
 {-| Returns whether a value is stored under the layout key of `key`.
 -}
 layoutMapMember : MonoType -> LayoutMap v -> Bool
-layoutMapMember key m =
+layoutMapMember key (LayoutMap m) =
     HashMap.member layoutHashOf eqKeyLayout key m
 
 
@@ -825,44 +827,44 @@ layoutMapMember key m =
 any value already there.
 -}
 layoutMapInsert : MonoType -> v -> LayoutMap v -> LayoutMap v
-layoutMapInsert key value m =
-    HashMap.insert layoutHashOf eqKeyLayout key value m
+layoutMapInsert key value (LayoutMap m) =
+    LayoutMap (HashMap.insert layoutHashOf eqKeyLayout key value m)
 
 
 {-| Folds `step` over the entries of a layout-keyed map, in insertion order, a
 key removed and inserted again counting as new.
 -}
 layoutMapFoldl : (MonoType -> v -> b -> b) -> b -> LayoutMap v -> b
-layoutMapFoldl step init m =
+layoutMapFoldl step init (LayoutMap m) =
     HashMap.foldl step init m
 
 
 {-| Returns the map with each value replaced by `f` of its key and value.
 -}
 layoutMapMap : (MonoType -> a -> b) -> LayoutMap a -> LayoutMap b
-layoutMapMap f m =
-    HashMap.map f m
+layoutMapMap f (LayoutMap m) =
+    LayoutMap (HashMap.map f m)
 
 
 {-| Returns the values of a layout-keyed map, in insertion order, a key
 removed and inserted again counting as new.
 -}
 layoutMapValues : LayoutMap v -> List v
-layoutMapValues m =
+layoutMapValues (LayoutMap m) =
     HashMap.values m
 
 
 {-| The number of entries of a layout-keyed map.
 -}
 layoutMapSize : LayoutMap v -> Int
-layoutMapSize m =
+layoutMapSize (LayoutMap m) =
     HashMap.size m
 
 
 {-| Returns whether a layout-keyed map has no entries.
 -}
 layoutMapIsEmpty : LayoutMap v -> Bool
-layoutMapIsEmpty m =
+layoutMapIsEmpty (LayoutMap m) =
     HashMap.isEmpty m
 
 
@@ -879,7 +881,7 @@ type alias LayoutSet =
 -}
 layoutSetEmpty : LayoutSet
 layoutSetEmpty =
-    HashMap.empty
+    layoutMapEmpty
 
 
 {-| Returns the set with `t` in it.
@@ -953,11 +955,11 @@ stringHash s =
 
 {-| A table keyed by `SpecKey`. Two keys are the same entry when their globals are
 `==` and their types have the same spec key, so two arrows that differ only in
-their lambda sets give different entries. It is a name for `HashMap`, and only
-the `specKeyMap*` functions hash and compare keys this way.
+their lambda sets give different entries. It is opaque, built and read with the
+`specKeyMap*` functions only.
 -}
-type alias SpecKeyMap v =
-    HashMap.HashMap SpecKey v
+type SpecKeyMap v
+    = SpecKeyMap (HashMap.HashMap SpecKey v)
 
 
 {-| Returns the hash of a `SpecKey`, from the hash of its global and the spec hash
@@ -979,13 +981,13 @@ specKeyEq (SpecKey g1 t1) (SpecKey g2 t2) =
 -}
 specKeyMapEmpty : SpecKeyMap v
 specKeyMapEmpty =
-    HashMap.empty
+    SpecKeyMap HashMap.empty
 
 
 {-| Returns the value stored under `key`, if any.
 -}
 specKeyMapGet : SpecKey -> SpecKeyMap v -> Maybe v
-specKeyMapGet key m =
+specKeyMapGet key (SpecKeyMap m) =
     HashMap.get specKeyHash specKeyEq key m
 
 
@@ -993,21 +995,39 @@ specKeyMapGet key m =
 there.
 -}
 specKeyMapInsert : SpecKey -> v -> SpecKeyMap v -> SpecKeyMap v
-specKeyMapInsert key value m =
-    HashMap.insert specKeyHash specKeyEq key value m
+specKeyMapInsert key value (SpecKeyMap m) =
+    SpecKeyMap (HashMap.insert specKeyHash specKeyEq key value m)
+
+
+{-| Returns whether a map keyed by `SpecKey` has no entries.
+-}
+specKeyMapIsEmpty : SpecKeyMap v -> Bool
+specKeyMapIsEmpty (SpecKeyMap m) =
+    HashMap.isEmpty m
+
+
+{-| Returns the entries of a map keyed by `SpecKey`, in insertion order.
+
+Test hook: no production code builds output from it.
+`MonoGraphIntegrity` checks the registry through it.
+
+-}
+specKeyMapToList : SpecKeyMap v -> List ( SpecKey, v )
+specKeyMapToList (SpecKeyMap m) =
+    HashMap.toList m
 
 
 {-| An empty spec-keyed map.
 -}
 specMapEmpty : SpecMap v
 specMapEmpty =
-    HashMap.empty
+    SpecMap HashMap.empty
 
 
 {-| Returns the value stored under the spec key of `key`, if any.
 -}
 specMapGet : MonoType -> SpecMap v -> Maybe v
-specMapGet key m =
+specMapGet key (SpecMap m) =
     HashMap.get specHashOf eqKeySpec key m
 
 
@@ -1015,21 +1035,21 @@ specMapGet key m =
 value already there.
 -}
 specMapInsert : MonoType -> v -> SpecMap v -> SpecMap v
-specMapInsert key value m =
-    HashMap.insert specHashOf eqKeySpec key value m
+specMapInsert key value (SpecMap m) =
+    SpecMap (HashMap.insert specHashOf eqKeySpec key value m)
 
 
 {-| Returns the number of entries in a spec-keyed map.
 -}
 specMapSize : SpecMap v -> Int
-specMapSize m =
+specMapSize (SpecMap m) =
     HashMap.size m
 
 
 {-| Returns whether a spec-keyed map has no entries.
 -}
 specMapIsEmpty : SpecMap v -> Bool
-specMapIsEmpty m =
+specMapIsEmpty (SpecMap m) =
     HashMap.isEmpty m
 
 
@@ -1037,15 +1057,15 @@ specMapIsEmpty m =
 removed and inserted again counting as new.
 -}
 specMapFoldl : (MonoType -> v -> b -> b) -> b -> SpecMap v -> b
-specMapFoldl step init m =
+specMapFoldl step init (SpecMap m) =
     HashMap.foldl step init m
 
 
 {-| Returns the map without the entry stored under the spec key of `key`.
 -}
 specMapRemove : MonoType -> SpecMap v -> SpecMap v
-specMapRemove key m =
-    HashMap.remove specHashOf eqKeySpec key m
+specMapRemove key (SpecMap m) =
+    SpecMap (HashMap.remove specHashOf eqKeySpec key m)
 
 
 {-| Builds a spec-keyed map holding one entry.
@@ -1059,7 +1079,7 @@ specMapSingleton key value =
 removed and inserted again counting as new.
 -}
 specMapToList : SpecMap v -> List ( MonoType, v )
-specMapToList m =
+specMapToList (SpecMap m) =
     HashMap.toList m
 
 
@@ -1067,7 +1087,7 @@ specMapToList m =
 removed and inserted again counting as new.
 -}
 specMapValues : SpecMap v -> List v
-specMapValues m =
+specMapValues (SpecMap m) =
     HashMap.values m
 
 
@@ -3061,8 +3081,8 @@ type alias SpecId =
 `nextId` is the SpecId the next new specialization will get. `mapping` finds a
 specialization's SpecId from its `SpecKey`. `reverseMapping` holds, at each
 SpecId's index, the global and type recorded for that specialization, or
-`Nothing`. `countByGlobal` counts the specializations created for each global,
-keyed by `toComparableGlobal`.
+`Nothing`. `countByGlobal` counts the specializations created for each global;
+it is only read and updated per global, never listed.
 
 `mapping` and `countByGlobal` may be empty in a finished graph, where only
 `reverseMapping` is kept (`clearLssTables` empties them too).
@@ -3072,7 +3092,7 @@ type alias SpecializationRegistry =
     { nextId : Int
     , mapping : SpecKeyMap SpecId
     , reverseMapping : Array (Maybe ( Global, MonoType ))
-    , countByGlobal : Dict String Int
+    , countByGlobal : Kv Global Int
     }
 
 
@@ -3254,7 +3274,7 @@ clearLssTables { keepOrigins } (MonoGraph record) =
 
                 else
                     Dict.empty
-            , registry = { registry | mapping = specKeyMapEmpty, countByGlobal = Dict.empty }
+            , registry = { registry | mapping = specKeyMapEmpty, countByGlobal = Kv.empty }
             , specHasEffects = BitSet.empty
             , specValueUsed = BitSet.empty
         }
@@ -4053,7 +4073,8 @@ decomposeFunctionType monoType =
 {-| Returns the type of what is left of a function of type `monoType` once `k`
 arguments are applied, counting parameters across its stages. When the `k`th
 argument falls inside a stage, the rest of that stage is kept, with its
-annotation. A non-function type, or `k` of 0 or less, is returned unchanged.
+annotation, rebuilt with `mFunction` so that its stored hash is that of the
+shorter stage. A non-function type, or `k` of 0 or less, is returned unchanged.
 -}
 peelArgs : Int -> MonoType -> MonoType
 peelArgs k monoType =
@@ -4062,7 +4083,7 @@ peelArgs k monoType =
 
     else
         case monoType of
-            MFunction n anno argTypes result ->
+            MFunction _ anno argTypes result ->
                 let
                     p =
                         List.length argTypes
@@ -4071,7 +4092,7 @@ peelArgs k monoType =
                     peelArgs (k - p) result
 
                 else
-                    MFunction n anno (List.drop k argTypes) result
+                    mFunction anno (List.drop k argTypes) result
 
             other ->
                 other

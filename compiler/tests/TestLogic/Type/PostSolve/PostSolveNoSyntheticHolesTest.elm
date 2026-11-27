@@ -38,6 +38,11 @@ Among what is not tested: a placeholder that was left unconstrained inside a
 larger pre-PostSolve type, one that is a definition's whole body, one whose
 name collides with another variable's, and the types of kernel references.
 
+A denominator check compiles `testValue = "a"` and expects its synthetic
+expression ids not to be empty, so the check cannot pass only because none were
+recorded: `compileToPostSolveDetailed` must keep asking constraint generation to
+track them (`trackSynthetic`).
+
 It also runs over the programs of `SourceIR.MainFailsCases`, which typed
 optimization rejects, and those of `SourceIR.MonoFailsCases`
 (`expectBeforeMonoSuite`), which monomorphization rejects: every stage this
@@ -47,6 +52,7 @@ such as polymorphic recursion over a non-regular type.
 -}
 
 import Array
+import Compiler.AST.SourceBuilder exposing (makeModule, strExpr)
 import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Source as Src
@@ -79,7 +85,7 @@ type alias Violation =
 
 
 {-| The POST\_003 suite: `expectNoSyntheticHoles` applied to every program in
-the standard catalogue.
+the standard catalogue, and the denominator check.
 -}
 suite : Test
 suite =
@@ -87,6 +93,14 @@ suite =
         [ StandardTestSuites.expectSuite expectNoSyntheticHoles "no-synthetic-holes"
         , MainFailsCases.expectSuite expectNoSyntheticHoles "no-synthetic-holes"
         , MonoFailsCases.expectBeforeMonoSuite expectNoSyntheticHoles "no-synthetic-holes"
+        , Test.test "a string literal is recorded as a synthetic expression" <|
+            \_ ->
+                case Compile.compileToPostSolveDetailed (makeModule "testValue" (strExpr "a")) of
+                    Err msg ->
+                        Expect.fail msg
+
+                    Ok artifacts ->
+                        Expect.equal False (EverySet.isEmpty artifacts.syntheticExprIds)
         ]
 
 

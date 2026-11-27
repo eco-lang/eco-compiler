@@ -50,6 +50,7 @@ import Compiler.MonoOpt.Cse as Cse
 import Data.BitSet as BitSet
 import Dict
 import Expect
+import Kv
 import Test exposing (Test)
 
 
@@ -261,7 +262,7 @@ graphOf body =
             { nextId = 1
             , mapping = Mono.specKeyMapEmpty
             , reverseMapping = Array.fromList [ Just ( Mono.Global home "f", bodyTy ) ]
-            , countByGlobal = Dict.empty
+            , countByGlobal = Kv.empty
             }
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = 1

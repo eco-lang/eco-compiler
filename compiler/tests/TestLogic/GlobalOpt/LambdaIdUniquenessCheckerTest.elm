@@ -22,6 +22,7 @@ import Compiler.IR.Mono as Mono
 import Data.BitSet as BitSet
 import Dict
 import Expect
+import Kv
 import Test exposing (Test)
 import TestLogic.GlobalOpt.LambdaIdUniqueness exposing (lambdaIdIssues)
 
@@ -100,7 +101,7 @@ graphWithIds a b =
                     [ Just ( Mono.Global home "f", fnTy )
                     , Just ( Mono.Global home "g", fnTy )
                     ]
-            , countByGlobal = Dict.empty
+            , countByGlobal = Kv.empty
             }
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = 8

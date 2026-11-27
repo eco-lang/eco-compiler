@@ -856,13 +856,14 @@ type alias GlobalOptResult =
 
 {-| Returns the graph after `Compiler.MonoOpt.GlobalOptimize` global
 optimization, with its statistics, under the configuration's
-`mono.lss.stamp.census`, `mono.stagingReport`, `borrow` and `list.mapTemplate`
-settings.
+`mono.lss.stamp.census`, `mono.lss.report`, `mono.stagingReport`, `borrow` and
+`list.mapTemplate` settings.
 -}
 globalOptCore : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoGlobalOptimize.GlobalOptStats )
 globalOptCore ecoConfig simplifiedGraph =
     MonoGlobalOptimize.globalOptimizeWithStats
         ecoConfig.mono.lss.stamp.census
+        ecoConfig.mono.lss.report
         ecoConfig.mono.stagingReport
         ecoConfig.borrow
         ecoConfig.list.mapTemplate

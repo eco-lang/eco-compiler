@@ -56,6 +56,7 @@ import Compiler.MonoOpt.CafDedupe as CafDedupe
 import Data.BitSet as BitSet
 import Dict
 import Expect
+import Kv
 import Test exposing (Test)
 
 
@@ -245,7 +246,7 @@ baseRegistry n =
                 (\i -> Just ( Mono.Global home ("g" ++ String.fromInt i), strTy ))
                 (List.range 0 (n - 1))
             )
-    , countByGlobal = Dict.empty
+    , countByGlobal = Kv.empty
     }
 
 

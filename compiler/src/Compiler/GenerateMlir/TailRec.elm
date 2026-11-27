@@ -58,6 +58,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.LocalOpt.Typed.DecisionTree as DT
 import Data.NonEmptyList as NE
 import Dict
+import Kv
 import Mlir.Mlir exposing (MlirOp, MlirRegion(..), MlirType(..))
 import OrderedDict
 import Set
@@ -535,7 +536,7 @@ freshConstructElements ctx spec e =
                 Nothing
 
         ( Ctx.SplitCtor clayout, Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) cargs _ _ ) ->
-            case Dict.get specId ctx.ctorBySpec of
+            case Kv.get specId ctx.ctorBySpec of
                 Just shape ->
                     if shape.name == clayout.name && List.length cargs == List.length clayout.fields then
                         Just cargs
@@ -1245,7 +1246,7 @@ compileCaseChainStep ctx loopSpec (NE.Nonempty firstTest restTests) success fail
     , nextParams = List.map Tuple.first nextParamVars
     , doneVar = doneResultVar
     , results = List.map Tuple.first resultPairsOut
-    , ctx = Ctx.ctxAfterBranchOp ctx1 ctxAfterCase caseResultNames
+    , ctx = Ctx.ctxAfterBranchOp ctx1 ctxAfterCase
     }
 
 
@@ -1421,7 +1422,7 @@ compileCaseFanOutStep ctx loopSpec path ((NE.Nonempty ( firstTest, _ ) _) as non
     , nextParams = List.map Tuple.first nextParamVars
     , doneVar = doneResultVar
     , results = List.map Tuple.first resultPairsOut
-    , ctx = Ctx.ctxAfterBranchOp ctx1 ctx3 caseResultNames
+    , ctx = Ctx.ctxAfterBranchOp ctx1 ctx3
     }
 
 
@@ -1529,7 +1530,7 @@ compileIfStep ctx loopSpec branches final =
             , nextParams = List.map Tuple.first nextParamVars
             , doneVar = doneResultVar
             , results = List.map Tuple.first resultPairsOut
-            , ctx = Ctx.ctxAfterBranchOp condCtx ctxAfterCase caseResultNames
+            , ctx = Ctx.ctxAfterBranchOp condCtx ctxAfterCase
             }
 
 

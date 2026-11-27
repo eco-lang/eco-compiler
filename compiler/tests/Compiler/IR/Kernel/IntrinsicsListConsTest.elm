@@ -57,14 +57,14 @@ import Test exposing (Test, describe, test)
 
 {-| A list of `Int`, for the Int-head test and the declined tests.
 
-It is built with the bare `MList` constructor and a hash field of 0, not through
-the smart constructor. Of a tail or a result, the classifier asks only whether
-its ABI type is boxed, and that does not read the hash.
+It is built with the smart constructor `Mono.mList`, as every list type in the
+fixture is, so its stored hash is honest. Of a tail or a result, the
+classifier asks only whether its ABI type is boxed.
 
 -}
 listOfInt : Mono.MonoType
 listOfInt =
-    Mono.MList 0 Mono.MInt
+    Mono.mList Mono.MInt
 
 
 {-| Asks the classifier about a two-argument `List.cons` call with the given head,
@@ -91,7 +91,7 @@ suite =
         [ describe "admits, with the head kind taken from the head MonoType"
             [ test "boxed head (String) -> !eco.value slot" <|
                 \_ ->
-                    consOf Mono.MString (Mono.MList 0 Mono.MString) (Mono.MList 0 Mono.MString)
+                    consOf Mono.MString (Mono.mList Mono.MString) (Mono.mList Mono.MString)
                         |> Expect.equal (Just (KernelIntrinsics.ConstructList { headMlirType = Types.ecoValue } () ()))
             , test "Int head -> i64 slot (the _Int axis)" <|
                 \_ ->
@@ -99,15 +99,15 @@ suite =
                         |> Expect.equal (Just (KernelIntrinsics.ConstructList { headMlirType = Types.ecoInt } () ()))
             , test "Float head -> f64 slot (the _Float axis)" <|
                 \_ ->
-                    consOf Mono.MFloat (Mono.MList 0 Mono.MFloat) (Mono.MList 0 Mono.MFloat)
+                    consOf Mono.MFloat (Mono.mList Mono.MFloat) (Mono.mList Mono.MFloat)
                         |> Expect.equal (Just (KernelIntrinsics.ConstructList { headMlirType = Types.ecoFloat } () ()))
             , test "Char head -> i32 slot (the _Char axis)" <|
                 \_ ->
-                    consOf Mono.MChar (Mono.MList 0 Mono.MChar) (Mono.MList 0 Mono.MChar)
+                    consOf Mono.MChar (Mono.mList Mono.MChar) (Mono.mList Mono.MChar)
                         |> Expect.equal (Just (KernelIntrinsics.ConstructList { headMlirType = Types.ecoChar } () ()))
             , test "Bool head is boxed, not a primitive slot (REP: Bool is never unboxed in heap fields)" <|
                 \_ ->
-                    consOf Mono.MBool (Mono.MList 0 Mono.MBool) (Mono.MList 0 Mono.MBool)
+                    consOf Mono.MBool (Mono.mList Mono.MBool) (Mono.mList Mono.MBool)
                         |> Expect.equal (Just (KernelIntrinsics.ConstructList { headMlirType = Types.ecoValue } () ()))
             ]
         , describe "declines (⇒ the site keeps today's kernel call)"

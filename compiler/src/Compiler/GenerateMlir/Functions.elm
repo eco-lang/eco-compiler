@@ -9,7 +9,7 @@ effect-manager leaf or a port. `generateNode` turns one node into its function
 ops. A node's name is `<Module>_<name>_$_<specId>` (`accessor_<field>_$_<specId>`
 for a record accessor), so a reference to a specialization can be named from its SpecId alone. A worker
 function appends `$sret` or `$psplit` to that name.
-`generateNode` clears `varMappings`, `definedSsaVars`, `sretTailLayout` and
+`generateNode` clears `varMappings`, `sretTailLayout` and
 `splitAggParams` before returning the context, so the next node cannot see this
 node's variables.
 
@@ -54,6 +54,7 @@ import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Runtime.CtorTag as CtorTag
 import Compiler.MonoOpt.MapTemplate as MapTemplate
 import Dict
+import Kv
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirRegion, MlirType(..), Visibility(..))
 import Set
 import System.Crash exposing (crash)
@@ -84,7 +85,7 @@ generateMainEntry ctx ports flagsDecoder managers mainInfo =
                     generateRegisterPorts ctx ports flagsDecoder managers
 
                 ctxMain =
-                    { ctxPorts | nextVar = 0, varMappings = Dict.empty, definedSsaVars = Set.empty }
+                    { ctxPorts | nextVar = 0, varMappings = Dict.empty }
 
                 -- Registration must happen before the program's main runs.
                 ( preambleOps, ctx0 ) =
@@ -167,7 +168,7 @@ generateRegisterPorts ctx0 ports flagsDecoder managers =
     else
         let
             ctxClean =
-                { ctx0 | nextVar = 0, varMappings = Dict.empty, definedSsaVars = Set.empty }
+                { ctx0 | nextVar = 0, varMappings = Dict.empty }
 
             registerKernelIf used name argTypes c =
                 if used then
@@ -548,7 +549,7 @@ generateNode ctx specId node =
 
         -- The next node's functions must not see this node's variables.
         cleanCtx =
-            { dirtyCtx | varMappings = Dict.empty, definedSsaVars = Set.empty, sretTailLayout = Nothing, splitAggParams = Dict.empty }
+            { dirtyCtx | varMappings = Dict.empty, sretTailLayout = Nothing, splitAggParams = Dict.empty }
     in
     ( finalOps, cleanCtx )
 
@@ -573,13 +574,13 @@ generateNodeInner ctx funcName specId node =
                             result
 
                         Nothing ->
-                            generateDefine ctx funcName True expr monoType (Dict.get specId ctx.sretPromoted) (Dict.get specId ctx.psplitPromoted)
+                            generateDefine ctx funcName True expr monoType (Kv.get specId ctx.sretPromoted) (Dict.get specId ctx.psplitPromoted)
 
                 _ ->
-                    generateDefine ctx funcName True expr monoType (Dict.get specId ctx.sretPromoted) (Dict.get specId ctx.psplitPromoted)
+                    generateDefine ctx funcName True expr monoType (Kv.get specId ctx.sretPromoted) (Dict.get specId ctx.psplitPromoted)
 
         Mono.MonoTailFunc params expr monoType ->
-            generateTailFunc ctx funcName params expr monoType (Dict.get specId ctx.sretPromoted)
+            generateTailFunc ctx funcName params expr monoType (Kv.get specId ctx.sretPromoted)
 
         Mono.MonoCtor home ctorShape monoType ->
             let
@@ -701,7 +702,7 @@ generateDefine ctx funcName cafEligible expr monoType maybeSret maybePsplit =
             let
                 ctxFreshScope : Ctx.Context
                 ctxFreshScope =
-                    { ctx | nextVar = 0, varMappings = Dict.empty, definedSsaVars = Set.empty }
+                    { ctx | nextVar = 0, varMappings = Dict.empty }
 
                 exprResult : Expr.ExprResult
                 exprResult =
@@ -776,7 +777,6 @@ generateClosureFunc ctx funcName closureInfo body monoType maybeSret maybePsplit
         ctxWithArgs : Ctx.Context
         ctxWithArgs =
             { ctx | nextVar = List.length closureInfo.params, varMappings = freshVarMappings }
-                |> Ctx.resetDefinedSsaVars paramSsaVars
 
         exprResult : Expr.ExprResult
         exprResult =
@@ -861,8 +861,6 @@ generateMapTemplateBody ctx funcName info closureInfo monoType =
                 ctx0 : Ctx.Context
                 ctx0 =
                     { ctx | nextVar = 2, varMappings = Dict.empty }
-                        |> Ctx.resetDefinedSsaVars
-                            [ "%" ++ callbackName, "%" ++ listName ]
 
                 captureAbiTypes : List MlirType
                 captureAbiTypes =
@@ -1040,7 +1038,6 @@ generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sret
                 , sretTailLayout = Just sretInfo.layout
                 , sretTailCtor = Maybe.map .name sretInfo.ctor
             }
-                |> Ctx.resetDefinedSsaVars paramSsaVars
 
         workerRes : Expr.ExprResult
         workerRes =
@@ -1084,7 +1081,6 @@ generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sret
                 , varMappings = freshVarMappings
                 , sretTailLayout = Nothing
             }
-                |> Ctx.resetDefinedSsaVars paramSsaVars
 
         ( sResultPairs, ctxS1 ) =
             Ctx.freshSlotVars ctxShim sretInfo.slotTypes
@@ -1207,7 +1203,6 @@ generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType ps
                 , splitAggParams = Dict.empty
                 , sretTailLayout = Nothing
             }
-                |> Ctx.resetDefinedSsaVars (List.map Tuple.first workerArgPairs)
 
         ctxWorker =
             List.foldl (\piece c -> piece.bind c) ctxWorkerBase workerPieces
@@ -1243,7 +1238,6 @@ generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType ps
                 , splitAggParams = Dict.empty
                 , sretTailLayout = Nothing
             }
-                |> Ctx.resetDefinedSsaVars (List.map Tuple.first shimArgPairs)
 
         ( sProjOpsRev, sCallArgsRev, ctxS1 ) =
             List.foldl
@@ -1347,7 +1341,6 @@ generateTailFunc ctx funcName params expr monoType maybeSret =
         ctxWithArgs : Ctx.Context
         ctxWithArgs =
             { ctx | nextVar = List.length params, varMappings = freshVarMappings, splitAggParams = Dict.empty }
-                |> Ctx.resetDefinedSsaVars paramSsaVarsTail
 
         actualReturnType =
             Ctx.residualResultType (List.length params) monoType
@@ -1388,7 +1381,6 @@ generateTailFunc ctx funcName params expr monoType maybeSret =
 
                 ctxShim =
                     { wCtx | nextVar = List.length params, varMappings = freshVarMappings, splitAggParams = Dict.empty }
-                        |> Ctx.resetDefinedSsaVars paramSsaVarsTail
 
                 ( sResultPairs, ctxS1 ) =
                     Ctx.freshSlotVars ctxShim sretInfo.slotTypes
@@ -1540,7 +1532,6 @@ generateCtor ctx funcName home ctorLayout monoType =
             ctxFreshScope : Ctx.Context
             ctxFreshScope =
                 { ctxWithType | nextVar = arity, varMappings = Dict.empty }
-                    |> Ctx.resetDefinedSsaVars argNames
 
             ( boxOpsRev, slotPairsRev, ctxBoxed ) =
                 List.foldl
@@ -1794,7 +1785,6 @@ generateManagerLeaf ctx funcName homeModuleName monoType =
         ctxWithArgs : Ctx.Context
         ctxWithArgs =
             { ctx | nextVar = List.length argPairs, varMappings = argVarMappings }
-                |> Ctx.resetDefinedSsaVars argSsaVars
 
         ( homeVar, ctx1 ) =
             Ctx.freshVar ctxWithArgs

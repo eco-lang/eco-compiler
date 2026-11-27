@@ -115,6 +115,7 @@ import Compiler.IR.Source.StringLiteral as StringLiteral
 import Compiler.LocalOpt.Typed.DecisionTree as DT
 import Data.NonEmptyList as NE
 import Dict
+import Kv
 import List.Extra as ListX
 import Mlir.Mlir exposing (MlirAttr(..), MlirBlock, MlirOp, MlirRegion(..), MlirType(..))
 import OrderedDict
@@ -720,8 +721,8 @@ place of a call to it, coerced to the ABI type of `sig`'s return type, so that
 the value is the one the call would have returned.
 
 A constant thunk is a zero-argument global listed, with its body, in the
-context's `constThunkBySpec` table. Emitting the body lets later passes fold
-the constant.
+context's `arity0BySpec` table (`Ctx.ConstThunkRef`). Emitting the body lets
+later passes fold the constant.
 
 The body is generated in a fresh lexical scope: every name-keyed field of the
 context is emptied, so that a name bound in the body cannot see or overwrite
@@ -803,8 +804,8 @@ generateVarGlobal ctx specId monoType =
             List.length sig.paramTypes
     in
     if arity == 0 then
-        case ( Dict.get specId ctx.nullWordBySpec, Dict.get specId ctx.nullConsBySpec ) of
-            ( Just nullWord, _ ) ->
+        case Kv.get specId ctx.arity0BySpec of
+            Just (Ctx.NullWordRef nullWord) ->
                 let
                     ( ctx2, constOp ) =
                         Ops.ecoNullWord ctx1 var nullWord
@@ -815,7 +816,7 @@ generateVarGlobal ctx specId monoType =
                 , ctx = ctx2
                 }
 
-            ( Nothing, Just nullConsTag ) ->
+            Just (Ctx.NullConsRef nullConsTag) ->
                 let
                     ( ctx2, constOp ) =
                         Ops.ecoConstantNullCons ctx1 var nullConsTag
@@ -826,39 +827,35 @@ generateVarGlobal ctx specId monoType =
                 , ctx = ctx2
                 }
 
-            ( Nothing, Nothing ) ->
-                case Dict.get specId ctx.constCtorBySpec of
-                    Just _ ->
-                        let
-                            ( ctx2, constOp ) =
-                                Ops.ecoConstantNothing ctx1 var
-                        in
-                        { ops = [ constOp ]
-                        , resultVar = var
-                        , resultType = Types.ecoValue
-                        , ctx = ctx2
-                        }
+            Just Ctx.ConstCtorRef ->
+                let
+                    ( ctx2, constOp ) =
+                        Ops.ecoConstantNothing ctx1 var
+                in
+                { ops = [ constOp ]
+                , resultVar = var
+                , resultType = Types.ecoValue
+                , ctx = ctx2
+                }
 
-                    Nothing ->
-                        case Dict.get specId ctx.constThunkBySpec of
-                            Just thunkBody ->
-                                generateConstThunkRef ctx sig thunkBody
+            Just (Ctx.ConstThunkRef thunkBody) ->
+                generateConstThunkRef ctx sig thunkBody
 
-                            Nothing ->
-                                -- Called, not wrapped: papCreate needs an
-                                -- arity above zero.
-                                let
-                                    resultMlirType =
-                                        Types.monoTypeToAbi sig.returnType
+            Nothing ->
+                -- Called, not wrapped: papCreate needs an
+                -- arity above zero.
+                let
+                    resultMlirType =
+                        Types.monoTypeToAbi sig.returnType
 
-                                    ( ctx2, callOp ) =
-                                        Ops.ecoCallNamed ctx1 var funcName [] resultMlirType
-                                in
-                                { ops = [ callOp ]
-                                , resultVar = var
-                                , resultType = resultMlirType
-                                , ctx = ctx2
-                                }
+                    ( ctx2, callOp ) =
+                        Ops.ecoCallNamed ctx1 var funcName [] resultMlirType
+                in
+                { ops = [ callOp ]
+                , resultVar = var
+                , resultType = resultMlirType
+                , ctx = ctx2
+                }
 
     else
         let
@@ -2820,9 +2817,9 @@ bfExprCompiler fusedLets monoExpr compilerCtx =
 
 {-| Returns `expr` with each local variable that has no entry in `varMappings`,
 and that no destructuring inside `expr` binds, replaced by the expression it is
-bound to, recursively: first from
-`fusedLets`, then from a let anywhere in the context's inlined bodies
-(`findLetInInlineBodies`). A variable found in neither is left as it is.
+bound to in `fusedLets`, recursively. A variable not found there is left as it
+is. (The lets of an inlined loop item's body are substituted by the reifier,
+`Reify.inlineSpineLets`.)
 -}
 resolveFusedLets : Dict.Dict Name.Name Mono.MonoExpr -> Ctx.Context -> Mono.MonoExpr -> Mono.MonoExpr
 resolveFusedLets fusedLets ctx expr =
@@ -2857,57 +2854,12 @@ resolveFusedLets fusedLets ctx expr =
                                 Just (resolveFusedLets fusedLets ctx bound)
 
                             Nothing ->
-                                -- Reification also walks past lets inside the
-                                -- inlined bodies it pulls in, which fusedLets
-                                -- does not contain.
-                                case findLetInInlineBodies name ctx of
-                                    Just bound ->
-                                        Just (resolveFusedLets fusedLets ctx bound)
-
-                                    Nothing ->
-                                        Nothing
+                                Nothing
 
                 _ ->
                     Nothing
         )
         expr
-
-
-{-| Returns the expression bound to `name` by a non-recursive let somewhere in
-one of the context's `inlineBodies`, the first one found, if any.
--}
-findLetInInlineBodies : Name.Name -> Ctx.Context -> Maybe Mono.MonoExpr
-findLetInInlineBodies name ctx =
-    Dict.foldl
-        (\_ ( _, bodyExpr ) acc ->
-            case acc of
-                Just _ ->
-                    acc
-
-                Nothing ->
-                    MonoTraverse.foldExpr
-                        (\e found ->
-                            case found of
-                                Just _ ->
-                                    found
-
-                                Nothing ->
-                                    case e of
-                                        Mono.MonoLet (Mono.MonoDef n b) _ _ ->
-                                            if n == name then
-                                                Just b
-
-                                            else
-                                                Nothing
-
-                                        _ ->
-                                            Nothing
-                        )
-                        Nothing
-                        bodyExpr
-        )
-        Nothing
-        ctx.inlineBodies
 
 
 {-| Returns every non-recursive let binding anywhere in `expr`, by name.
@@ -3446,7 +3398,7 @@ psplitArg ctx plan arg =
                     Nothing
 
         Mono.MonoCall _ (Mono.MonoVarGlobal _ sid _) cargs _ _ ->
-            case ( plan.spec, Dict.get sid ctx.ctorBySpec ) of
+            case ( plan.spec, Kv.get sid ctx.ctorBySpec ) of
                 ( Ctx.SplitCtor clayout, Just shape ) ->
                     if shape.name == clayout.name && List.length cargs == List.length clayout.fields then
                         Just (PsplitElements cargs)
@@ -3455,7 +3407,7 @@ psplitArg ctx plan arg =
                         Nothing
 
                 _ ->
-                    case ( plan.spec, Dict.get sid ctx.sretPromoted ) of
+                    case ( plan.spec, Kv.get sid ctx.sretPromoted ) of
                         ( Ctx.SplitTuple _, Just sinfo ) ->
                             if Mono.tupleToList sinfo.slotTypes == plan.slotTypes then
                                 Just (PsplitSretCall sid cargs sinfo)
@@ -3666,7 +3618,7 @@ nullableValueCall ctx func args resultType =
     -- The type lookup last: most calls are not of a one-field constructor.
     case ( func, args ) of
         ( Mono.MonoVarGlobal _ specId _, [ arg ] ) ->
-            case Dict.get specId ctx.ctorBySpec of
+            case Kv.get specId ctx.ctorBySpec of
                 Just shape ->
                     case Ctx.nullableInfo ctx resultType of
                         Just info ->
@@ -3716,7 +3668,7 @@ tryCtorInlineHeap ctx func args resultType =
     else
         case func of
             Mono.MonoVarGlobal _ specId _ ->
-                case Dict.get specId ctx.ctorBySpec of
+                case Kv.get specId ctx.ctorBySpec of
                     Just shape ->
                         if
                             (List.length args == List.length shape.fieldTypes)
@@ -4492,7 +4444,7 @@ generateIf ctx branches final resultMonoType =
             { ops = condOpsAll ++ spineCase.ops
             , resultVar = spineCase.resultVar
             , resultType = spineCase.resultType
-            , ctx = Ctx.ctxAfterBranchOp condCtx spineCase.ctx spineCase.newVars
+            , ctx = Ctx.ctxAfterBranchOp condCtx spineCase.ctx
             }
 
 
@@ -4575,7 +4527,7 @@ addPlaceholderMappings names ctx =
                         acc2 =
                             Ctx.addVarMapping name ssaVar Types.ecoValue acc1
                     in
-                    { acc2 | definedSsaVars = Set.remove ssaVar acc2.definedSsaVars }
+                    acc2
         )
         ctx
         names
@@ -4970,7 +4922,7 @@ scanChainForwardRefs ctx def body =
                     True
 
                 Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) _ _ _ ->
-                    Dict.member specId ctx.ctorBySpec
+                    Kv.member specId ctx.ctorBySpec
 
                 _ ->
                     False
@@ -5224,7 +5176,7 @@ generateLetSingle ctx def body =
                                 -- given: renaming it would break its other uses.
                                 ( fixedResult, fixedResult.resultVar )
 
-                            else if Set.member placeholderVar fixedResult.ctx.definedSsaVars then
+                            else if isVarDefinedInOps placeholderVar fixedResult.ops then
                                 -- Renaming again would define the SSA name twice.
                                 -- Let-bound names on a chain are expected to be
                                 -- unique by this point.
@@ -5269,9 +5221,6 @@ generateLetSingle ctx def body =
                                     { exprCtx
                                         | varMappings =
                                             List.foldl (\( k, _ ) acc -> Dict.remove k acc) exprCtx.varMappings innerOnly
-                                        , definedSsaVars =
-                                            Set.diff exprCtx.definedSsaVars
-                                                (List.foldl (\( _, sv ) acc -> Set.insert sv acc) Set.empty innerOnly)
                                     }
 
                         ctx1 : Ctx.Context
@@ -5962,7 +5911,7 @@ generateChainForBoolADTWithJumps ctx path success failure jumpLookup resultTy =
         { ops = pathOps ++ spineCase.ops
         , resultVar = spineCase.resultVar
         , resultType = spineCase.resultType
-        , ctx = Ctx.ctxAfterBranchOp ctx1 spineCase.ctx spineCase.newVars
+        , ctx = Ctx.ctxAfterBranchOp ctx1 spineCase.ctx
         }
 
 
@@ -6004,7 +5953,7 @@ generateChainGeneralWithJumps ctx (NE.Nonempty firstTest restTests) success fail
                 { ops = condOps ++ spineCase.ops
                 , resultVar = spineCase.resultVar
                 , resultType = spineCase.resultType
-                , ctx = Ctx.ctxAfterBranchOp ctx1 spineCase.ctx spineCase.newVars
+                , ctx = Ctx.ctxAfterBranchOp ctx1 spineCase.ctx
                 }
 
         secondTest :: otherTests ->
@@ -6037,7 +5986,7 @@ generateChainGeneralWithJumps ctx (NE.Nonempty firstTest restTests) success fail
                 { ops = firstOps ++ spineCase.ops
                 , resultVar = spineCase.resultVar
                 , resultType = spineCase.resultType
-                , ctx = Ctx.ctxAfterBranchOp ctx1 spineCase.ctx spineCase.newVars
+                , ctx = Ctx.ctxAfterBranchOp ctx1 spineCase.ctx
                 }
 
 
@@ -6188,7 +6137,7 @@ generateFanOutWithJumps ctx path ((NE.Nonempty ( firstTest, _ ) _) as nonemptyEd
         { ops = pathOps ++ spineCase.ops
         , resultVar = spineCase.resultVar
         , resultType = spineCase.resultType
-        , ctx = Ctx.ctxAfterBranchOp ctx1 spineCase.ctx spineCase.newVars
+        , ctx = Ctx.ctxAfterBranchOp ctx1 spineCase.ctx
         }
 
 
@@ -6662,7 +6611,7 @@ promotableCtorCall ctx name specId cargs resultType callInfo body =
         Nothing
 
     else
-        case Dict.get specId ctx.ctorBySpec of
+        case Kv.get specId ctx.ctorBySpec of
             Just shape ->
                 if
                     (List.length cargs == List.length shape.fieldTypes)
@@ -6826,7 +6775,7 @@ trySretFreshLeaf : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Maybe E
 trySretFreshLeaf ctx0 func args =
     case ( ctx0.sretTailLayout, func ) of
         ( Just layout, Mono.MonoVarGlobal _ sid _ ) ->
-            case Dict.get sid ctx0.sretPromoted of
+            case Kv.get sid ctx0.sretPromoted of
                 Just info ->
                     if info.slotTypes == Types.tupleSlotTypes layout && Maybe.map .name info.ctor == ctx0.sretTailCtor then
                         let
@@ -6870,7 +6819,7 @@ trySretCtorLeaf : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Maybe Ex
 trySretCtorLeaf ctx0 func args =
     case ( ctx0.sretTailLayout, ctx0.sretTailCtor, func ) of
         ( Just layout, Just ctorName, Mono.MonoVarGlobal _ sid _ ) ->
-            case Dict.get sid ctx0.ctorBySpec of
+            case Kv.get sid ctx0.ctorBySpec of
                 Just shape ->
                     let
                         asTuple =
@@ -6952,13 +6901,13 @@ forward-referenced, and every use of `name` only reads an element, as
 -}
 trySretLetBinding : Ctx.Context -> Ctx.Context -> Name.Name -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe ExprResult
 trySretLetBinding ctx ctxWithPlaceholders name expr body =
-    if Dict.isEmpty ctx.sretPromoted then
+    if Kv.isEmpty ctx.sretPromoted then
         Nothing
 
     else
         case expr of
             Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) cargs callResultType callInfo ->
-                case Dict.get specId ctx.sretPromoted of
+                case Kv.get specId ctx.sretPromoted of
                     Just info ->
                         let
                             saturatedDirect =

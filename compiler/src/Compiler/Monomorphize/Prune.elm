@@ -37,7 +37,7 @@ import Compiler.Monomorphize.Analysis as Analysis
 import Compiler.Monomorphize.State as State
 import Data.BitSet as BitSet exposing (BitSet)
 import Data.Graph as Graph
-import Dict
+import Kv
 
 
 {-| Returns the set of SpecIds reachable over `edges` from the roots: `main`'s
@@ -368,7 +368,7 @@ rebuild live edges closer (Mono.MonoGraph record) =
             { nextId = oldReg.nextId
             , mapping = Mono.specKeyMapEmpty
             , reverseMapping = reverseMapping1
-            , countByGlobal = Dict.empty
+            , countByGlobal = Kv.empty
             }
 
         ctorShapes1 : Mono.LayoutMap (List Mono.CtorShape)

@@ -13,8 +13,8 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Monomorphize.Solver.Store as Store
 import Compiler.Type.State.IO as IO
-import Data.HashMap as HashMap
 import Dict
+import Kv
 
 
 {-| Builds a `Store.LoadCtx` over `store` with empty memos and
@@ -34,14 +34,14 @@ loadCtx lssOn sharedArrowMemo store =
     , arrowMemo = sharedArrowMemo
     , censusOn = False
     , arrowOfSlot = Dict.empty
-    , groundLoads = HashMap.empty
-    , aliasMemo = HashMap.empty
+    , groundLoads = Kv.empty
+    , aliasMemo = Kv.empty
     }
 
 
-{-| Tells whether a type is ground and arrow-free in the sense of
-`Store.groundHash`, which gives a negative hash for any other type.
+{-| Tells whether a type is ground and arrow-free, as `Store.isGroundNoArrow`
+decides.
 -}
 groundNoArrow : Can.Type TypeIds.MVarId -> Bool
 groundNoArrow t =
-    Store.groundHash t >= 0
+    Store.isGroundNoArrow t

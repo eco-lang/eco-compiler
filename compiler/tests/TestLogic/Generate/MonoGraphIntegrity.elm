@@ -52,7 +52,6 @@ import Array
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
-import Data.HashMap as HashMap
 import Data.NonEmptyList as NE
 import Data.Set as Set exposing (EverySet)
 import Dict
@@ -1146,7 +1145,7 @@ collectMappingChecks : Mono.SpecializationRegistry -> List (() -> Expect.Expecta
 collectMappingChecks registry =
     let
         mappingEntries =
-            HashMap.toList registry.mapping
+            Mono.specKeyMapToList registry.mapping
 
         matches keyType storedType =
             Mono.eqKeySpec storedType keyType || Mono.eqKeySpec (Mono.widenSets storedType) keyType
@@ -1215,7 +1214,7 @@ collectMappingChecks registry =
                                     Just (\() -> Expect.fail ("reverseMapping SpecId " ++ String.fromInt idx ++ " (" ++ globalToString global ++ " at " ++ Mono.monoTypeToDebugString monoType ++ ") is not filed under that SpecId in the registry mapping"))
                     )
     in
-    if HashMap.isEmpty registry.mapping then
+    if Mono.specKeyMapIsEmpty registry.mapping then
         []
 
     else

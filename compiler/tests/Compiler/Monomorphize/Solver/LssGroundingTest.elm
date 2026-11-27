@@ -84,6 +84,7 @@ import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.Monomorphize.Solver.Engine as Engine
 import Dict
 import Expect
+import Kv
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -108,11 +109,11 @@ suite =
                         [ \_ -> Expect.equal [ n1 ] r.members
                         , \_ -> Expect.equal ( 1, 0 ) ( r.grounded, r.deferred )
                         , \_ -> Expect.equal (n1 + 1) r.nextId
-                        , \_ -> Expect.equal (Just (Engine.SourceGlobal gA)) (Dict.get n1 r.table.sources)
+                        , \_ -> Expect.equal (Just (Engine.SourceGlobal gA)) (Kv.get n1 r.table.sources)
                         , \_ ->
                             -- A ground id is not provisional, so grounding it
                             -- again passes it through.
-                            Expect.equal Nothing (Dict.get n1 r.table.provisionalStandalone)
+                            Expect.equal Nothing (Kv.get n1 r.table.provisionalStandalone)
                         , \_ ->
                             if List.member midA r.members then
                                 Expect.fail "provisional id survived a concrete-arrow rewrite"
@@ -137,7 +138,7 @@ suite =
                         [ \_ -> Expect.equal [ midA ] r.members
                         , \_ -> Expect.equal ( 0, 1 ) ( r.grounded, r.deferred )
                         , \_ -> Expect.equal n1 r.nextId
-                        , \_ -> Expect.equal (Dict.size t1.byKey) (Dict.size r.table.byKey)
+                        , \_ -> Expect.equal (Kv.size t1.byKey) (Kv.size r.table.byKey)
                         ]
                         ()
             , Test.test "idempotence: re-grounding a ground set is the identity (no interns, no census)" <|
@@ -180,8 +181,8 @@ suite =
 
                                     else
                                         Expect.pass
-                                , \_ -> Expect.equal (Just (Engine.SourceGlobal gA)) (Dict.get idInner rHead.table.sources)
-                                , \_ -> Expect.equal (Just (Engine.SourceGlobal gA)) (Dict.get idHead rHead.table.sources)
+                                , \_ -> Expect.equal (Just (Engine.SourceGlobal gA)) (Kv.get idInner rHead.table.sources)
+                                , \_ -> Expect.equal (Just (Engine.SourceGlobal gA)) (Kv.get idHead rHead.table.sources)
                                 ]
                                 ()
 
@@ -347,8 +348,8 @@ mintProvisional key g ( table0, next0 ) =
 
         table2 =
             { table1
-                | sources = Dict.insert mid (Engine.SourceGlobal g) table1.sources
-                , provisionalStandalone = Dict.insert mid g table1.provisionalStandalone
+                | sources = Kv.insert mid (Engine.SourceGlobal g) table1.sources
+                , provisionalStandalone = Kv.insert mid g table1.provisionalStandalone
             }
     in
     ( mid, ( table2, next1 ) )

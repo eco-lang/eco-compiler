@@ -7,10 +7,10 @@ module decides which thunks are simple and pure enough that the back end may
 emit the thunk's own body at each reference instead of the call. Such a thunk
 is a _constant thunk_.
 
-`build` returns the bodies of the admitted thunks by SpecId, for
-`Compiler.GenerateMlir.Context`'s `constThunkBySpec`. The graph is not
-changed, and the thunk's own function is still emitted, as `Context` describes
-for its three constant maps. Because the body emitted at a reference is the
+`build` returns the bodies of the admitted thunks by SpecId, for the
+`ConstThunkRef` entries of `Compiler.GenerateMlir.Context`'s `arity0BySpec`.
+The graph is not changed, and the thunk's own function is still emitted, as
+`Context` describes for that table. Because the body emitted at a reference is the
 thunk's own body, the reference computes what a call would.
 
 A _candidate_ is a `MonoDefine` whose signature has no parameters, other than
@@ -46,6 +46,7 @@ import Compiler.IR.Kernel.Intrinsics as KernelIntrinsics
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
 import Dict
+import Kv exposing (Kv)
 import Set
 import System.Crash
 
@@ -63,8 +64,8 @@ type alias Env =
     , signatures : Array (Maybe Ctx.FuncSignature)
     , nodes : Array (Maybe Mono.MonoNode)
     , mainSpec : Int
-    , nullCons : Dict.Dict Int Int
-    , constCtor : Dict.Dict Int String
+    , nullCons : Kv Int Int
+    , constCtor : Kv Int String
     }
 
 
@@ -99,12 +100,12 @@ build :
     -> Array (Maybe Ctx.FuncSignature)
     -> Array (Maybe Mono.MonoNode)
     -> Mono.MainInfo
-    -> Dict.Dict Int Int
-    -> Dict.Dict Int String
-    -> Dict.Dict Int Mono.MonoExpr
+    -> Kv Int Int
+    -> Kv Int String
+    -> Kv Int Mono.MonoExpr
 build phase registry signatures nodes main nullCons constCtor =
     if phase <= 0 then
-        Dict.empty
+        Kv.empty
 
     else
         let
@@ -118,12 +119,12 @@ build phase registry signatures nodes main nullCons constCtor =
             (\specId v acc ->
                 case v of
                     Admit _ body ->
-                        Dict.insert specId body acc
+                        Kv.insert specId body acc
 
                     Refuse _ ->
                         acc
             )
-            Dict.empty
+            Kv.empty
             verdicts
 
 
@@ -135,8 +136,8 @@ mkEnv :
     -> Array (Maybe Ctx.FuncSignature)
     -> Array (Maybe Mono.MonoNode)
     -> Mono.MainInfo
-    -> Dict.Dict Int Int
-    -> Dict.Dict Int String
+    -> Kv Int Int
+    -> Kv Int String
     -> Env
 mkEnv phase registry signatures nodes main nullCons constCtor =
     { phase = phase
@@ -295,7 +296,7 @@ phase1Class env inProgress body memo =
             if not (isNullaryTarget env target) then
                 ( Nothing, memo )
 
-            else if Dict.member target env.nullCons || Dict.member target env.constCtor then
+            else if Kv.member target env.nullCons || Kv.member target env.constCtor then
                 ( Just "alias", memo )
 
             else
@@ -531,8 +532,8 @@ report :
     -> Array (Maybe Ctx.FuncSignature)
     -> Array (Maybe Mono.MonoNode)
     -> Mono.MainInfo
-    -> Dict.Dict Int Int
-    -> Dict.Dict Int String
+    -> Kv Int Int
+    -> Kv Int String
     -> String
 report phase registry signatures nodes main nullCons constCtor =
     let

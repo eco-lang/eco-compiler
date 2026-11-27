@@ -82,6 +82,7 @@ import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Data.BitSet as BitSet
 import Dict
 import Expect
+import Kv
 import Test exposing (Test)
 
 
@@ -467,7 +468,7 @@ registryOf entries =
     { nextId = List.length entries
     , mapping = Mono.specKeyMapEmpty
     , reverseMapping = Array.fromList entries
-    , countByGlobal = Dict.empty
+    , countByGlobal = Kv.empty
     }
 
 
@@ -529,7 +530,7 @@ the other tables are empty.
 -}
 run : Dict.Dict Int Mono.MemberOrigin -> Mono.SpecializationRegistry -> List Mono.MonoNode -> List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
 run memberOrigins registry specNodes exprs =
-    AbiCloning.abiCloningPass True
+    AbiCloning.abiCloningPass True True
         (Mono.MonoGraph
             { nodes =
                 Array.fromList

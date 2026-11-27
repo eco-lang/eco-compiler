@@ -75,11 +75,14 @@ What the tests establish:
   - With `aliasForward` off, `testValue`'s callees are the same before and
     after, and `callsRewritten` is still 1: the metrics count what the pass
     would rewrite.
+  - For `f = inc; testValue = f 1`, `byTarget` is not empty with `report` on
+    and is empty with it off, and the two runs give equal graphs, equal id
+    states and otherwise equal metrics.
 
 Among what is not tested: a call whose reference meta does not match the
 kernel's spine (`callsKeptKernelMeta`), an alias cycle, references inside port
-nodes, the `deps` of a node whose forwarded target is a global, `byTarget`,
-anything about the flag-off graph beyond `testValue`'s callees, and the
+nodes, the `deps` of a node whose forwarded target is a global, the keys and
+counts in `byTarget`, anything about the flag-off graph beyond `testValue`'s callees, and the
 `GlobalMVarState` that `run` returns.
 
 -}
@@ -113,6 +116,7 @@ import Data.NonEmptyList as NE
 import Data.Set as EverySet
 import Dict as CoreDict
 import Expect
+import Kv
 import Maybe.Extra as Maybe
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
@@ -130,6 +134,7 @@ suite =
         , cycleSuite
         , docAliasSuite
         , inertSuite
+        , reportSuite
         ]
 
 
@@ -182,7 +187,7 @@ mapSuite =
 
                             targetOf name =
                                 globalNamed assigned.graph name
-                                    |> Maybe.andThen (\g -> CoreDict.get (TOpt.toComparableGlobal g) aliases)
+                                    |> Maybe.andThen (\g -> Kv.get g aliases)
                                     |> Maybe.andThen globalTargetName
                         in
                         Expect.equal ( Just "h", Just "h" ) ( targetOf "f", targetOf "g" )
@@ -205,7 +210,7 @@ mapSuite =
 
                             isAlias name =
                                 globalNamed assigned.graph name
-                                    |> Maybe.map (\g -> CoreDict.member (TOpt.toComparableGlobal g) aliases)
+                                    |> Maybe.map (\g -> Kv.member g aliases)
                         in
                         Expect.equal ( Just True, Just False ) ( isAlias "f", isAlias "inc" )
                     )
@@ -217,7 +222,7 @@ mapSuite =
                             ( aliases, _, _ ) =
                                 AliasForward.aliasMap assigned.graph
                         in
-                        case globalNamed assigned.graph "add" |> Maybe.andThen (\g -> CoreDict.get (TOpt.toComparableGlobal g) aliases) of
+                        case globalNamed assigned.graph "add" |> Maybe.andThen (\g -> Kv.get g aliases) of
                             Just (AliasForward.ToKernel _ "Basics" "add" 2 True) ->
                                 Expect.pass
 
@@ -470,6 +475,41 @@ inertSuite =
                                 AliasForward.run offInline assigned.mvarState assigned.graph
                         in
                         Expect.equal 1 m.callsRewritten
+                    )
+        ]
+
+
+
+-- ============================================================================
+-- THE REPORT SWITCH
+-- ============================================================================
+
+
+{-| Checks that `byTarget` is filled only with `report` on, and that the switch
+changes nothing else `run` returns.
+-}
+reportSuite : Test
+reportSuite =
+    Test.describe "Report switch"
+        [ Test.test "byTarget is filled only with report on" <|
+            \_ ->
+                withAssigned simpleModule
+                    (\assigned ->
+                        let
+                            ( graphOn, stateOn, mOn ) =
+                                AliasForward.run { afwdConfig | report = True } assigned.mvarState assigned.graph
+
+                            ( graphOff, stateOff, mOff ) =
+                                AliasForward.run { afwdConfig | report = False } assigned.mvarState assigned.graph
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal False (CoreDict.isEmpty mOn.byTarget)
+                            , \_ -> Expect.equal True (CoreDict.isEmpty mOff.byTarget)
+                            , \_ -> Expect.equal True ({ mOn | byTarget = CoreDict.empty } == mOff)
+                            , \_ -> Expect.equal True (graphOn == graphOff)
+                            , \_ -> Expect.equal True (stateOn == stateOff)
+                            ]
+                            ()
                     )
         ]
 

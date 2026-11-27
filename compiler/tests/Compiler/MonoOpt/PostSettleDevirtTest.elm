@@ -20,9 +20,9 @@ annotations, so two types are _layout-equal_ when they differ at most in
 those. How the pass chooses a specialization is stated in `AbiCloning`; these
 tests check its outcomes.
 
-Each test runs `AbiCloning.abiCloningPass True` over a graph built by `run`.
-The `True` switches on the pass's census, extra diagnostic tallies that none
-of the counters asserted here depends on. The graph is one `MonoDefine` whose
+Each test runs `AbiCloning.abiCloningPass True True` over a graph built by `run`.
+The two `True`s switch on the pass's census and its report tallies, extra
+diagnostic tallies that none of the counters asserted here depends on. The graph is one `MonoDefine` whose
 body is a list holding one call. The callee is the local variable `h`,
 annotated `LSet [member]`, applied to integer literals. No closure in any
 graph carries `member`, so every call is a no-instance site; one test puts a
@@ -74,6 +74,7 @@ import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Data.BitSet as BitSet
 import Dict
 import Expect
+import Kv
 import Test exposing (Test)
 
 
@@ -345,7 +346,7 @@ registryOf entries =
     { nextId = List.length entries
     , mapping = Mono.specKeyMapEmpty
     , reverseMapping = Array.fromList entries
-    , countByGlobal = Dict.empty
+    , countByGlobal = Kv.empty
     }
 
 
@@ -382,7 +383,7 @@ statistics. The graph has no blocked members and no member kinds.
 -}
 run : Dict.Dict Int Mono.MemberOrigin -> Mono.SpecializationRegistry -> List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
 run memberOrigins registry exprs =
-    AbiCloning.abiCloningPass True
+    AbiCloning.abiCloningPass True True
         (Mono.MonoGraph
             { nodes =
                 Array.fromList

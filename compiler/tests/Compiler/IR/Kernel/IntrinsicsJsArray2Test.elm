@@ -19,12 +19,12 @@ import Test exposing (Test, describe, test)
 
 jsArray2Of : Mono.MonoType -> Mono.MonoType
 jsArray2Of elt =
-    Mono.MCustom 0 (ModuleName.Canonical Pkg.ecoSystem "JsArray2") "JsArray2" [ elt ]
+    Mono.mCustom (ModuleName.Canonical Pkg.ecoSystem "JsArray2") "JsArray2" [ elt ]
 
 
 slotType : Mono.MonoType
 slotType =
-    Mono.MCustom 0 (ModuleName.Canonical Pkg.ecoSystem "SeqDict") "Slot" [ Mono.MInt, Mono.MInt ]
+    Mono.mCustom (ModuleName.Canonical Pkg.ecoSystem "SeqDict") "Slot" [ Mono.MInt, Mono.MInt ]
 
 
 callOf : String -> List Mono.MonoType -> Mono.MonoType -> Maybe (KernelIntrinsics.Intrinsic ())

@@ -53,6 +53,7 @@ import Compiler.PreMono.EntryPrep as EntryPrep
 import Data.BitSet as BitSet
 import Data.Map as DMap
 import Dict
+import Kv
 import System.Crash
 
 
@@ -275,7 +276,7 @@ assembleRawGraphFrom finalAccum lambdaCounter mainSpecIdVal flagsDecoderSpecId f
     in
     Mono.MonoGraph
         { nodes = nodesArray
-        , registry = { nextId = finalAccum.registry.nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = finalAccum.registry.reverseMapping, countByGlobal = Dict.empty }
+        , registry = { nextId = finalAccum.registry.nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = finalAccum.registry.reverseMapping, countByGlobal = Kv.empty }
         , main = mainInfo
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = lambdaCounter

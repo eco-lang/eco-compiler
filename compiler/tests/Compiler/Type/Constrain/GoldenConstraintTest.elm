@@ -171,7 +171,10 @@ typed-pathway output, the constraint with the final node-id state, then the
 hash of the printed erased-pathway constraint.
 
 Because the node-id state is hashed, a change to which variable is recorded
-for an id moves the first hash even when the constraint is unchanged.
+for an id moves the first hash even when the constraint is unchanged. The
+state's `trackSynthetic` switch, which only says whether `syntheticExprIds` is
+filled and is always on here, is left out of the printed text, so that the
+recorded pairs predate it.
 
 -}
 fingerprints : Can.Module -> ( Int, Int )
@@ -179,7 +182,16 @@ fingerprints canonical =
     let
         typedStr =
             Debug.toString
-                (IO.unsafePerformIO (ConstrainTyped.constrainWithIdsDetailed canonical))
+                (IO.unsafePerformIO (ConstrainTyped.constrainWithIdsDetailed canonical)
+                    |> Tuple.mapSecond
+                        (\state ->
+                            { mapping = state.mapping
+                            , recording = state.recording
+                            , schemeBinderVars = state.schemeBinderVars
+                            , syntheticExprIds = state.syntheticExprIds
+                            }
+                        )
+                )
 
         erasedStr =
             Debug.toString

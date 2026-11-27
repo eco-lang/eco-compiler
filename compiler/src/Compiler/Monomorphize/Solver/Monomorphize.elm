@@ -80,6 +80,7 @@ import Compiler.Monomorphize.KernelAbi as KernelAbi
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.ResolveAccessorValues as ResolveAccessorValues
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (Failure(..), S, WorkItem(..))
+import Compiler.Monomorphize.Solver.GlobalIds as GlobalIds
 import Compiler.Monomorphize.Solver.KernelSetFacts as KernelSetFacts
 import Compiler.Monomorphize.Solver.LssInfer as LssInfer
 import Compiler.Monomorphize.Solver.Store as Store
@@ -91,11 +92,11 @@ import Compiler.PreMono.EntryPrep as EntryPrep
 import Compiler.Type.State.IO as IO
 import Compiler.Type.UnionFind as UF
 import Data.BitSet as BitSet
-import Data.HashMap as HashMap
 import Data.Map as DMap
 import Data.NonEmptyList as NE
 import Data.Set as EverySet
 import Dict
+import Kv exposing (Kv)
 
 
 {-| Returns the monomorphized graph of an id-assigned graph, entered from the
@@ -382,7 +383,7 @@ ctorRowGlobal : S -> Mono.Global -> Maybe ( ModuleName.Canonical, Name )
 ctorRowGlobal s key =
     case key of
         Mono.Global home name ->
-            case HashMap.get TOpt.globalHash (==) (TOpt.Global home name) s.env.toptNodes of
+            case Engine.nodeOfMono key s.env of
                 Just (TOpt.Ctor _ _ _) ->
                     Just ( home, name )
 
@@ -1159,13 +1160,13 @@ varSuccPass : S -> ( S, Bool )
 varSuccPass s =
     let
         midKeys =
-            Dict.foldl (\k mid acc -> Dict.insert mid k acc) Dict.empty s.lssMemberTable.byKey
+            Kv.foldl (\k mid acc -> Dict.insert mid k acc) Dict.empty s.lssMemberTable.byKey
 
         compGlobals =
-            HashMap.foldl
-                (\vsG _ acc -> Dict.insert (TOpt.toComparableGlobal vsG) vsG acc)
+            List.foldl
+                (\vsG acc -> Dict.insert (TOpt.toComparableGlobal vsG) vsG acc)
                 Dict.empty
-                s.env.toptNodes
+                (Engine.nodeGlobals s.env)
 
         -- Minted successors join the key map at once, so the walk can go on below them.
         succSetFor j ms sIn =
@@ -1389,24 +1390,27 @@ renderLssReport sFinal (Mono.MonoGraph g) =
             sFinal.lssStats
 
         lambdaCount =
-            Dict.size sFinal.env.lamLabels
+            sFinal.env.lambdaTotal
 
         internedCount =
-            Dict.size sFinal.lssMemberTable.byKey
+            Kv.size sFinal.lssMemberTable.byKey
 
-        sigCount =
-            HashMap.size sFinal.lssSignatures
+        -- Counts, so the order of the fold over ids does not matter.
+        ( sigCount, trivialCount ) =
+            Array.foldl
+                (\maybeSig ( n, t ) ->
+                    case maybeSig of
+                        Just sig ->
+                            if sig.trivial then
+                                ( n + 1, t + 1 )
 
-        trivialCount =
-            HashMap.foldl
-                (\_ sig n ->
-                    if sig.trivial then
-                        n + 1
+                            else
+                                ( n + 1, t )
 
-                    else
-                        n
+                        Nothing ->
+                            ( n, t )
                 )
-                0
+                ( 0, 0 )
                 sFinal.lssSignatures
 
         histLine =
@@ -1781,7 +1785,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
 
         -- One `pos|` row per arrow: global, path, annotation form, registry index.
         memberKeyOf =
-            Dict.foldl (\k mid acc -> Dict.insert mid k acc) Dict.empty sFinal.lssMemberTable.byKey
+            Kv.foldl (\k mid acc -> Dict.insert mid k acc) Dict.empty sFinal.lssMemberTable.byKey
 
         posWalk path monoType acc =
             case monoType of
@@ -1890,10 +1894,10 @@ renderLssReport sFinal (Mono.MonoGraph g) =
             String.join "\n" (List.sort posRows)
 
         varfixComparableGlobals =
-            HashMap.foldl
-                (\vfG _ acc -> Dict.insert (TOpt.toComparableGlobal vfG) vfG acc)
+            List.foldl
+                (\vfG acc -> Dict.insert (TOpt.toComparableGlobal vfG) vfG acc)
                 Dict.empty
-                sFinal.env.toptNodes
+                (Engine.nodeGlobals sFinal.env)
 
         -- The global and arguments supplied, for a `p|`, `g|` or `c|` member.
         varfixPapable mid =
@@ -1986,8 +1990,8 @@ renderLssReport sFinal (Mono.MonoGraph g) =
         -- The `LVar` slots an ungated union over constructor rows would turn into sets.
         varfixIsCtor rowKey =
             case rowKey of
-                Mono.Global vfHome vfName ->
-                    case HashMap.get TOpt.globalHash (==) (TOpt.Global vfHome vfName) sFinal.env.toptNodes of
+                Mono.Global _ _ ->
+                    case Engine.nodeOfMono rowKey sFinal.env of
                         Just (TOpt.Ctor _ _ _) ->
                             True
 
@@ -2885,7 +2889,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                                                     )
                                                     acc.perG
                                         in
-                                        case HashMap.get TOpt.globalHash (==) (TOpt.Global sfHome sfName) sFinal.lssSignatures of
+                                        case Maybe.andThen (\gid -> Engine.lssSignatureOf gid sFinal) (Engine.globalIdOf (TOpt.Global sfHome sfName) sFinal) of
                                             Nothing ->
                                                 { acc | cells = bump "noSig" nvar acc.cells, perG = perG }
 
@@ -2973,28 +2977,45 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                         |> List.map
                             (\( gn, r ) ->
                                 let
-                                    -- Detail comes from the first signature whose global's key ends in the name.
+                                    -- Detail comes from the signature with the smallest global key
+                                    -- ending in the name, whatever order the fold takes (here
+                                    -- global id order).
                                     sigDesc =
-                                        HashMap.foldl
-                                            (\kg sig found ->
-                                                if found == "" && String.endsWith ("." ++ gn) (TOpt.toComparableGlobal kg) then
-                                                    (if sig.trivial then
-                                                        "triv"
+                                        Array.foldl
+                                            (\maybeSig ( gid, ( bestKey, found ) as best ) ->
+                                                ( gid + 1
+                                                , case ( maybeSig, GlobalIds.globalAt gid sFinal.globalIds ) of
+                                                    ( Just sig, Just (Mono.Global kHome kName) ) ->
+                                                        let
+                                                            key =
+                                                                TOpt.toComparableGlobal (TOpt.Global kHome kName)
+                                                        in
+                                                        if String.endsWith ("." ++ gn) key && (found == "" || key < bestKey) then
+                                                            ( key
+                                                            , (if sig.trivial then
+                                                                "triv"
 
-                                                     else
-                                                        "facts"
-                                                    )
-                                                        ++ ":"
-                                                        ++ String.fromInt (Array.length sig.arrows)
-                                                        ++ "a/"
-                                                        ++ String.fromInt (List.length sig.residual)
-                                                        ++ "q"
+                                                               else
+                                                                "facts"
+                                                              )
+                                                                ++ ":"
+                                                                ++ String.fromInt (Array.length sig.arrows)
+                                                                ++ "a/"
+                                                                ++ String.fromInt (List.length sig.residual)
+                                                                ++ "q"
+                                                            )
 
-                                                else
-                                                    found
+                                                        else
+                                                            best
+
+                                                    _ ->
+                                                        best
+                                                )
                                             )
-                                            ""
+                                            ( 0, ( "", "" ) )
                                             sFinal.lssSignatures
+                                            |> Tuple.second
+                                            |> Tuple.second
                                 in
                                 gn
                                     ++ "="
@@ -3022,7 +3043,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                     "accessor"
 
         topSiteClassOfGlobal tsGlobal =
-            case HashMap.get TOpt.globalHash (==) tsGlobal sFinal.env.toptNodes of
+            case Engine.nodeOf tsGlobal sFinal.env of
                 Nothing ->
                     "none"
 
@@ -3406,7 +3427,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                , "set-writes: skip=" ++ String.fromInt stats.setWriteSkip ++ " flex=" ++ String.fromInt stats.setWriteFlex ++ " topJoin=" ++ String.fromInt stats.setWriteTopJoin ++ " union=" ++ String.fromInt stats.setWriteUnion ++ " slotsMinted=" ++ String.fromInt stats.slotsMinted
                , "joins: identical=" ++ String.fromInt stats.joinIdenticalHit ++ " noop=" ++ String.fromInt stats.joinNoop ++ " changed=" ++ String.fromInt stats.joinChanged ++ " completion=" ++ String.fromInt stats.completionJoins ++ " completionNoop=" ++ String.fromInt stats.completionJoinNoop
                , "devirtDirect=" ++ String.fromInt stats.devirtDirect ++ " devirtKernel=" ++ String.fromInt stats.devirtKernel ++ " unqualifiedLambdaMints=" ++ String.fromInt stats.unqualifiedLambdaMints
-               , "muTie: tied=" ++ String.fromInt (Dict.size sFinal.lssMemberTable.muTied) ++ " qualifiedRecorded=" ++ String.fromInt (Dict.size sFinal.lssMemberTable.lambdaQualified)
+               , "muTie: tied=" ++ String.fromInt (Dict.size sFinal.lssMemberTable.muTied) ++ " qualifiedRecorded=" ++ String.fromInt (Kv.size sFinal.lssMemberTable.lambdaQualified)
                , "grounding: grounded=" ++ String.fromInt stats.grounding.grounded ++ " deferred=" ++ String.fromInt stats.grounding.deferred
                , "layoutQual: mints=" ++ String.fromInt stats.layoutQual.mints ++ " shared=" ++ String.fromInt stats.layoutQual.shared ++ " fallback=" ++ String.fromInt stats.layoutQual.fallback ++ " tieBypass=" ++ String.fromInt stats.layoutQual.tieBypass ++ " capQual=" ++ String.fromInt stats.layoutQual.capQualified ++ " capOpaque=" ++ String.fromInt stats.layoutQual.capOpaque ++ " capMissing=" ++ String.fromInt stats.layoutQual.capMissing ++ " memoHit=" ++ String.fromInt stats.layoutQual.memoHit ++ " sigDrift=" ++ String.fromInt stats.layoutQual.sigDrift ++ " capFamiliesSplit=" ++ String.fromInt (capFamiliesSplit sFinal.lssMemberTable)
                , "instanceQual: applied=" ++ String.fromInt stats.layoutQual.instApplied ++ " capped=" ++ String.fromInt stats.layoutQual.instCapped ++ " rootSkip=" ++ String.fromInt stats.layoutQual.instRootSkip
@@ -3453,7 +3474,7 @@ multiSetCensusBlock byArrow memberTable =
     else
         let
             keyOf =
-                Dict.foldl (\k mid acc -> Dict.insert mid k acc) Dict.empty memberTable.byKey
+                Kv.foldl (\k mid acc -> Dict.insert mid k acc) Dict.empty memberTable.byKey
         in
         String.join "\n"
             (List.map
@@ -3495,6 +3516,10 @@ equals a source lambda's id. The super table starts as the assignment's.
 -}
 initState : Config.LssConfig -> Config.SpecLimits -> ModuleName.Canonical -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> TOpt.AnnotationsByGlobal TypeIds.MVarId -> TypeEnv.GlobalTypeEnv -> AssignMVarIds.GlobalMVarState -> S
 initState lssConfig limits currentModule nodes annotations globalTypeEnv mvarState =
+    let
+        seeded =
+            seedGlobalIds nodes annotations
+    in
     { worklist = []
     , nodes = Array.empty
     , scheduled = BitSet.empty
@@ -3503,27 +3528,27 @@ initState lssConfig limits currentModule nodes annotations globalTypeEnv mvarSta
     , lambdaCounter = 0
     , superTable = mvarState.superVars
     , nextMVarId = mvarState.nextId
-    , lssSignatures = HashMap.empty
-    , lssInProgress = HashMap.empty
+    , globalIds = seeded.globalIds
+    , lssSignatures = Array.empty
+    , lssInProgress = BitSet.empty
     , lssMemberTable = Engine.emptyMemberTable
     , nextMemberId = Id.toComparable mvarState.nextLam
     , lssStats = Engine.emptyLssStats
     , monoMemo = Engine.emptyMonoMemo
-    , nodeResolution = Dict.empty
+    , nodeResolution = Array.empty
     , intern = Intern.empty
     , env =
-        { -- A hash map, so a lookup builds no comparable string.
-          toptNodes =
-            DMap.foldl
-                (\g node acc -> HashMap.insert TOpt.globalHash (==) g node acc)
-                HashMap.empty
-                nodes
-        , annotations = annotations
+        { globalIds = seeded.globalIds
+        , nodesById = seeded.nodesById
+        , annotationsById = seeded.annotationsById
         , globalTypeEnv = globalTypeEnv
         , currentModule = currentModule
         , superStatic = mvarState.superVars
         , lss = lssConfig
-        , lamLabels = mvarState.lamLabels
+
+        -- How many source-lambda ids the assignment drew.
+        , lambdaTotal =
+            Id.toComparable mvarState.nextLam - Id.toComparable TypeIds.firstSrcLambdaId
 
         -- How many `ArrowId`s the assignment drew.
         , arrowTotal =
@@ -3536,10 +3561,13 @@ initState lssConfig limits currentModule nodes annotations globalTypeEnv mvarSta
         , limits = limits
         , lambdaFreeLocals =
             if lssConfig.enabled then
-                FreeLocals.lambdaTable nodes
+                -- Ascending ids, so each insert is a push or a short pad.
+                Dict.foldl (\raw names acc -> arraySetGrowing raw (Just names) acc)
+                    Array.empty
+                    (FreeLocals.lambdaTable nodes)
 
             else
-                Dict.empty
+                Array.empty
         }
     , currentGlobal = Nothing
     , store = Engine.freshStore
@@ -3552,9 +3580,47 @@ initState lssConfig limits currentModule nodes annotations globalTypeEnv mvarSta
     , localCanTypes = Dict.empty
     , dirtySpecs = BitSet.empty
     , dirtyList = []
-    , specCountByGlobal = Dict.empty
-    , specParent = Dict.empty
+    , specCountByGlobal = Array.empty
+    , specParent = Array.empty
     , itemAux = Engine.emptyItemAux
+    }
+
+
+{-| Numbers the program's globals for `Engine.Env`: the globals of `nodes` in
+their sorted order, so that each one's id is its index in `nodesById`, then
+those of `annotations` that have no node, in their sorted order. Both maps are
+sorted by `TOpt.toComparableGlobal`, so the ids are the same on both backends,
+although nothing lets them reach the output.
+-}
+seedGlobalIds :
+    DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId)
+    -> TOpt.AnnotationsByGlobal TypeIds.MVarId
+    ->
+        { globalIds : GlobalIds.GlobalIds
+        , nodesById : Array (TOpt.Node TypeIds.MVarId)
+        , annotationsById : Array (Maybe (Can.Annotation TypeIds.MVarId))
+        }
+seedGlobalIds nodes annotations =
+    let
+        nodeList =
+            DMap.toList nodes
+
+        nodeIds =
+            GlobalIds.fromSorted (List.map (\( TOpt.Global home name, _ ) -> Mono.Global home name) nodeList)
+
+        ( globalIds, annotationsById ) =
+            DMap.foldl
+                (\(TOpt.Global home name) anno ( ids, arr ) ->
+                    case GlobalIds.mint (Mono.Global home name) ids of
+                        ( id, ids1 ) ->
+                            ( ids1, arraySetGrowing id (Just anno) arr )
+                )
+                ( nodeIds, Array.repeat (GlobalIds.size nodeIds) Nothing )
+                annotations
+    in
+    { globalIds = globalIds
+    , nodesById = Array.fromList (List.map Tuple.second nodeList)
+    , annotationsById = annotationsById
     }
 
 
@@ -3916,7 +3982,7 @@ demandQualifiedFor monoType s =
     else
         List.foldl
             (\mid acc ->
-                case Dict.get mid s.lssMemberTable.lambdaQualified of
+                case Kv.get mid s.lssMemberTable.lambdaQualified of
                     Just ( raw, _ ) ->
                         Dict.update raw
                             (\cur ->
@@ -3937,7 +4003,7 @@ split (plans/lss-capture-qualified-members.md).
 -}
 capFamiliesSplit : Engine.LssMemberTable -> Int
 capFamiliesSplit table =
-    Dict.foldl (\_ fam acc -> Dict.update fam (\n -> Just (Maybe.withDefault 0 n + 1)) acc) Dict.empty table.familyOf
+    Kv.foldl (\_ fam acc -> Dict.update fam (\n -> Just (Maybe.withDefault 0 n + 1)) acc) Dict.empty table.familyOf
         |> Dict.filter (\_ n -> n >= 2)
         |> Dict.size
 
@@ -4018,7 +4084,7 @@ specializeNode reqName name home node monoType s =
             Translate.specializeCtorViaScheme home name 0 1 canType monoType s
 
         TOpt.Link linkedGlobal ->
-            case HashMap.get TOpt.globalHash (==) linkedGlobal s.env.toptNodes of
+            case Engine.nodeOf linkedGlobal s.env of
                 Nothing ->
                     ( Mono.MonoExtern monoType, s )
 
@@ -4072,44 +4138,47 @@ portNode incoming home name expr canType monoType s =
 
 
 {-| Returns the node of the global `name` of `home` and its annotation variable
-ids (`nodeAnnotationIds`), memoized per global in `nodeResolution`, which
-`resetItem` keeps, so every spec of a global after the first reuses them.
+ids (`nodeAnnotationIds`), memoized per global id in `nodeResolution`, which
+`resetItem` keeps, so every spec of a global after the first reuses them. A
+global that `env.globalIds` does not number has no node, so its resolution is
+empty and is not memoized.
 -}
 resolveGlobalNode : ModuleName.Canonical -> Name -> S -> ( Engine.NodeResolution, S )
 resolveGlobalNode home name s =
-    let
-        gkey =
-            TOpt.toComparableGlobal (TOpt.Global home name)
-    in
-    case Dict.get gkey s.nodeResolution of
-        Just resolution ->
-            ( resolution, s )
-
+    case GlobalIds.idOf (Mono.Global home name) s.env.globalIds of
         Nothing ->
-            let
-                node =
-                    HashMap.get TOpt.globalHash (==) (TOpt.Global home name) s.env.toptNodes
+            ( { node = Nothing, annIds = EverySet.empty }, s )
 
-                annIds =
-                    case node of
-                        Just n ->
-                            nodeAnnotationIds s.env.toptNodes 8 n
+        Just gid ->
+            case Array.get gid s.nodeResolution of
+                Just (Just resolution) ->
+                    ( resolution, s )
 
-                        Nothing ->
-                            EverySet.empty
+                _ ->
+                    let
+                        node =
+                            Engine.nodeOfId gid s.env
 
-                resolution =
-                    { node = node, annIds = annIds }
-            in
-            ( resolution, { s | nodeResolution = Dict.insert gkey resolution s.nodeResolution } )
+                        annIds =
+                            case node of
+                                Just n ->
+                                    nodeAnnotationIds s.env 8 n
+
+                                Nothing ->
+                                    EverySet.empty
+
+                        resolution =
+                            { node = node, annIds = annIds }
+                    in
+                    ( resolution, { s | nodeResolution = arraySetGrowing gid (Just resolution) s.nodeResolution } )
 
 
 {-| Returns the ids of the type variables in the types of `node`: its
 annotation, the types of every member of a cycle, and those of a link's target,
 following at most `depth` links. A kernel or effect manager has none.
 -}
-nodeAnnotationIds : HashMap.HashMap TOpt.Global (TOpt.Node TypeIds.MVarId) -> Int -> TOpt.Node TypeIds.MVarId -> EverySet.EverySet Int Int
-nodeAnnotationIds toptNodes depth node =
+nodeAnnotationIds : Engine.Env -> Int -> TOpt.Node TypeIds.MVarId -> EverySet.EverySet Int Int
+nodeAnnotationIds env depth node =
     let
         fromCans ts =
             EverySet.fromList identity (List.map Id.toComparable (List.foldl (\t acc -> KernelAbi.freeVarIds t acc) [] ts))
@@ -4152,9 +4221,9 @@ nodeAnnotationIds toptNodes depth node =
                 EverySet.empty
 
             else
-                case HashMap.get TOpt.globalHash (==) target toptNodes of
+                case Engine.nodeOf target env of
                     Just targetNode ->
-                        nodeAnnotationIds toptNodes (depth - 1) targetNode
+                        nodeAnnotationIds env (depth - 1) targetNode
 
                     Nothing ->
                         EverySet.empty
@@ -4240,7 +4309,7 @@ licensedKernelAliasNode nd s =
             licensed kPrefix kHome kName kMeta
 
         TOpt.Link target ->
-            case HashMap.get TOpt.globalHash (==) target s.env.toptNodes of
+            case Engine.nodeOf target s.env of
                 Just nd2 ->
                     licensedKernelAliasNode nd2 s
 
@@ -4432,7 +4501,7 @@ assembleRawGraph s mainSpecId flagsDecoderSpecId flagsSchemaStr =
     in
     Mono.MonoGraph
         { nodes = nodesArray
-        , registry = { nextId = nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = s.registry.reverseMapping, countByGlobal = Dict.empty }
+        , registry = { nextId = nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = s.registry.reverseMapping, countByGlobal = Kv.empty }
         , main = Mono.StaticMain mainSpecId
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = s.lambdaCounter
@@ -4442,10 +4511,10 @@ assembleRawGraph s mainSpecId flagsDecoderSpecId flagsSchemaStr =
         , ports = s.ports
         , flagsDecoder = flagsDecoderSpecId
         , flagsSchema = flagsSchemaStr
-        , lssMemberOrigins = buildMemberOrigins s.env.toptNodes s.lssMemberTable
+        , lssMemberOrigins = buildMemberOrigins s.env s.lssMemberTable
         , lssMemberKinds =
             if s.env.lss.report then
-                Dict.foldl (\key mid acc -> Dict.insert mid key acc) Dict.empty s.lssMemberTable.byKey
+                Kv.foldl (\key mid acc -> Dict.insert mid key acc) Dict.empty s.lssMemberTable.byKey
 
             else
                 Dict.empty
@@ -4461,21 +4530,23 @@ kernel; `a|` an accessor, named by the rest of its key; `p|` a partial
 application. Lambda (`l|`) members, and members whose recorded source is not of
 the kind the prefix calls for, are left out.
 -}
-buildMemberOrigins : HashMap.HashMap TOpt.Global (TOpt.Node TypeIds.MVarId) -> Engine.LssMemberTable -> Dict.Dict Int Mono.MemberOrigin
-buildMemberOrigins toptNodes table =
-    Dict.foldl
+buildMemberOrigins : Engine.Env -> Engine.LssMemberTable -> Dict.Dict Int Mono.MemberOrigin
+buildMemberOrigins env table =
+    -- One entry per member id (`byKey` is injective), so the fold order does
+    -- not reach the result.
+    Kv.foldl
         (\key mid acc ->
             case String.left 2 key of
                 "g|" ->
-                    case Dict.get mid table.sources of
+                    case Kv.get mid table.sources of
                         Just (Engine.SourceGlobal g) ->
-                            Dict.insert mid (globalOrigin toptNodes g) acc
+                            Dict.insert mid (globalOrigin env g) acc
 
                         _ ->
                             acc
 
                 "c|" ->
-                    case Dict.get mid table.sources of
+                    case Kv.get mid table.sources of
                         Just (Engine.SourceGlobal (TOpt.Global home name)) ->
                             Dict.insert mid (Mono.OriginCtor home name) acc
 
@@ -4483,7 +4554,7 @@ buildMemberOrigins toptNodes table =
                             acc
 
                 "k|" ->
-                    case Dict.get mid table.sources of
+                    case Kv.get mid table.sources of
                         Just (Engine.SourceKernel ( prefix, home, name )) ->
                             Dict.insert mid (Mono.OriginKernel prefix home name) acc
 
@@ -4494,7 +4565,7 @@ buildMemberOrigins toptNodes table =
                     Dict.insert mid (Mono.OriginAccessor (String.dropLeft 2 key)) acc
 
                 "p|" ->
-                    case Dict.get mid table.sources of
+                    case Kv.get mid table.sources of
                         Just (Engine.SourcePap (TOpt.Global home name) supplied) ->
                             Dict.insert mid (Mono.OriginPap home name supplied) acc
 
@@ -4515,9 +4586,9 @@ A constructor can be a `g|` member, not only a `c|` one: a reference to it as
 an ordinary global, such as `Just`, is minted under `g|`.
 
 -}
-globalOrigin : HashMap.HashMap TOpt.Global (TOpt.Node TypeIds.MVarId) -> TOpt.Global -> Mono.MemberOrigin
-globalOrigin toptNodes ((TOpt.Global home name) as g) =
-    if ctorBackedGlobal toptNodes 8 g then
+globalOrigin : Engine.Env -> TOpt.Global -> Mono.MemberOrigin
+globalOrigin env ((TOpt.Global home name) as g) =
+    if ctorBackedGlobal env 8 g then
         Mono.OriginCtor home name
 
     else
@@ -4530,13 +4601,13 @@ global or a box, for at most `fuel` steps. An untracked `Define` is a
 record-alias constructor or the flags decoder, neither of which is such an
 alias.
 -}
-ctorBackedGlobal : HashMap.HashMap TOpt.Global (TOpt.Node TypeIds.MVarId) -> Int -> TOpt.Global -> Bool
-ctorBackedGlobal toptNodes fuel g =
+ctorBackedGlobal : Engine.Env -> Int -> TOpt.Global -> Bool
+ctorBackedGlobal env fuel g =
     if fuel <= 0 then
         False
 
     else
-        case HashMap.get TOpt.globalHash (==) g toptNodes of
+        case Engine.nodeOf g env of
             Just (TOpt.Ctor _ _ _) ->
                 True
 
@@ -4544,13 +4615,13 @@ ctorBackedGlobal toptNodes fuel g =
                 True
 
             Just (TOpt.Link target) ->
-                ctorBackedGlobal toptNodes (fuel - 1) target
+                ctorBackedGlobal env (fuel - 1) target
 
             Just (TOpt.TrackedDefine _ (TOpt.VarBox _ target _) _ _) ->
-                ctorBackedGlobal toptNodes (fuel - 1) target
+                ctorBackedGlobal env (fuel - 1) target
 
             Just (TOpt.TrackedDefine _ (TOpt.VarGlobal _ target _) _ _) ->
-                ctorBackedGlobal toptNodes (fuel - 1) target
+                ctorBackedGlobal env (fuel - 1) target
 
             _ ->
                 False

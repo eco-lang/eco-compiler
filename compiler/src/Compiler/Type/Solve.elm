@@ -372,7 +372,7 @@ solveGo env rank pools ((State _ sMark sErrors) as state) constraint cont s0 =
 
                 newEnv : Env
                 newEnv =
-                    Dict.union env (Dict.map (\_ -> A.toValue) locals)
+                    addLocalsToEnv locals env
 
                 newCont : IO State -> IO State
                 newCont =
@@ -443,7 +443,7 @@ solveGo env rank pools ((State _ sMark sErrors) as state) constraint cont s0 =
 
                 newEnv : Env
                 newEnv =
-                    Dict.union env (Dict.map (\_ -> A.toValue) locals)
+                    addLocalsToEnv locals env
 
                 tempState : State
                 tempState =
@@ -1321,3 +1321,21 @@ traverseDictIOWithKey f dict =
 annotationVarNames : Dict Name.Name (Can.Annotation Name) -> Dict Name ()
 annotationVarNames annotations =
     Dict.foldl (\_ (Can.Forall freeVars _) acc -> Dict.union freeVars acc) Dict.empty annotations
+
+
+{-| Returns `env` with the let-bound `locals` added, an entry already in `env`
+winning as in `Dict.union env`. Folding the few new names into the scope costs
+one insert per name; `Dict.union env` would rebuild the whole scope.
+-}
+addLocalsToEnv : Dict Name.Name (A.Located Variable) -> Env -> Env
+addLocalsToEnv locals env =
+    Dict.foldl
+        (\name located acc ->
+            if Dict.member name acc then
+                acc
+
+            else
+                Dict.insert name (A.toValue located) acc
+        )
+        env
+        locals

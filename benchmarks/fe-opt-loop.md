@@ -1402,6 +1402,172 @@ phase R0 split out of `monomorphization`. Every row is at its fixed point; every
 - **Verdict:** FLAT, inside the ~1.3-2 % single-run noise. The compiler hashes with `Eco.Hash`, not
   `FNV.hash`, so v5 does not reach its maps; the GC's new switch cases trace no object the compiler builds.
 
+### kvbase: the tree of 2026-11-26 before plans/kv-stores-and-interning.md (compiler IO on eco/system, Stage 1 kernels linked directly): **regression check, single run: wall +2.68 s (+3.4 % vs hashed), inside the 5 % flag; the baseline for the kv plan**
+
+| run | wall (s) | parse/check/build (s) | mono (s) | representation (s) | MLIR codegen (s) | GC time (s) | minor GC | major GC | promoted MiB | max RSS (kB) | out.mlir (B) | fixed point |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| r1 | 80.67 | 30.3 | 31.3 | 1.5 | 10.4 | 3.71 | 1534 | 9 | 7922 | 7645240 | 13615252 | (bootstrap) |
+| Δ vs hashed (one run each) | +2.68 (+3.4 %) | +0.5 | +1.5 | 0.0 | +0.4 | +0.21 | +21 | +1 | +128 | −1,388 | +175,873 (workload moved) | |
+
+- **What:** not a front-end step: the tree after plans/compiler-io-on-eco-system.md (the compiler's file, console and
+  HTTP IO on eco/system) and plans/stage1-direct-kernel-linking.md (Stage 1 only, so not in this binary's code
+  path), and the baseline row for plans/kv-stores-and-interning.md. The candidate is the `--target bootstrap`
+  compiler of this tree (`build-kernel/bin/eco`, built 2026-11-26 12:02, copied to `eco-optKV0`), timed once under §2
+  (`ECO_MONO_ENGINE=solver ECO_MONO_LSS=1`, cold `eco-stuff`, registry touched). **One timed run only.**
+- **Checks:** rc 0, no `[gc-stats] SIG`; out.mlir byte-identical to a same-binary `perf` run of the same hour.
+  out.mlir +1.3 % against `hashed`: the compiler's own source grew (the IO modules on eco/system).
+- **Verdict:** inside the 5 % flag; the moved workload (+1.3 % output) and the new IO path account for it, not
+  attributed further. This row is the reference for the kv plan's phases.
+
+### kv0-fixes: plans/kv-stores-and-interning.md Phase 0 (§2.1-2.4, 2.6, 2.7): **single run: wall −4.44 s (−5.5 % vs kvbase), every phase down; KEPT (bug fixes)**
+
+| run | wall (s) | parse/check/build (s) | mono (s) | representation (s) | MLIR codegen (s) | GC time (s) | minor GC | major GC | promoted MiB | max RSS (kB) | out.mlir (B) | fixed point |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| r1 | 76.23 | 29.0 | 28.9 | 1.5 | 9.8 | 3.55 | 1478 | 8 | 7849 | 7773484 | 13614023 | (bootstrap) |
+| Δ vs kvbase (one run each) | −4.44 (−5.5 %) | −1.3 | −2.4 | 0.0 | −0.6 | −0.16 | −56 | −1 | −73 | +128,244 | −1,229 | |
+
+- **What:** the defects the kv plan found, each with a test that failed first where it is a bug:
+  - §2.1 LSS family ids from a counter instead of an O(n) `Dict.size` (`Solver/Engine.elm`).
+  - §2.2 the type checker's `CLet` scope and canonicalization's `addLocals` fold the new names in instead of
+    rebuilding the scope (`Type/Solve.elm`, `Canonicalize/Environment.elm`; same error choice, env still wins).
+  - §2.3 `GenerateMlir.Context.definedSsaVars` deleted; the duplicate-placeholder guard checks the ops.
+  - §2.4 the lambda-boundary rewrite (`LocalOpt/Typed/NormalizeLambdaBoundaries.elm`) merges a let boundary only
+    when its bindings are cheap; a `let` doing work before a returned lambda had been recomputed on every call
+    of the partial application (repro 1,434 → 16 ms). Tests: `NormalizeLambdaBoundariesTest` (3 new),
+    `test/elm/src/LetBoundaryShareTest.elm`.
+  - §2.6 fused length-prefixed list encoding took a `let` of the item function's name from whichever inlined
+    body came first (`[101,102]` encoded as `[2,4]`, pre-existing); the item body's own lets are now substituted
+    (`BytesFusion/Reify.elm` `inlineSpineLets`) and the whole-program `findLetInInlineBodies` scan is gone.
+    Tests: `test/elm-bytes/src/EncodeLetNameInTwoEncodersTest.elm`, `DecodeLetNameInTwoDecodersTest.elm`.
+  - §2.7 JS short field names and `RepresentationMeets.components` number with a counter.
+- **Checks:** rc 0, no `[gc-stats] SIG`. out.mlir changes only through §2.4 (the compiler's own code shrank by
+  1,229 B): self-compile output of a §2.4-only binary, of one with §2.1-2.3 + 2.7 added, and of this binary are
+  byte-identical. elm-tests 22,168 / 0 (with §2.1-2.4, 2.7).
+- **Verdict:** KEPT (bug fixes). Not split per item; by phase, the type checker / canonicalizer (§2.2) is the
+  parse/check/build drop, §2.1 and §2.4 the mono drop, §2.3 the codegen drop.
+
+### kv2: plans/kv-stores-and-interning.md Phase 2 (§11.2: report-only and write-only tables, per-lookup key builds): **single run: wall +1.05 s (+1.4 % vs kv0-fixes), FLAT within noise; KEPT (deletions, output-neutral)**
+
+| run | wall (s) | parse/check/build (s) | mono (s) | representation (s) | MLIR codegen (s) | GC time (s) | minor GC | major GC | promoted MiB | max RSS (kB) | out.mlir (B) | fixed point |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| r1 | 77.28 | 29.3 | 29.7 | 1.6 | 9.9 | 3.51 | 1473 | 8 | 7854 | 7712048 | 13634268 | (bootstrap) |
+| Δ vs kv0-fixes (one run each) | +1.05 (+1.4 %) | +0.3 | +0.8 | +0.1 | +0.1 | −0.04 | −5 | 0 | +5 | −61,436 | +20,245 (workload moved) | |
+
+- **What:** steps 2.1-2.13 of the plan's §11.2 (2.9 part (a) only): `RewriteCtx.whitelist` deleted; `signatureFor`'s
+  key String built only on its crash path; `lamLabels` replaced by a count; `kernelMissHist`, the MonoOpt
+  inliner's `inlinedByCallee`/`inlineSourceSites`, the six `AbiCloningStats` tallies and the PreMono
+  `byTarget`/`byName`/`notCheapByName` tallies (with the Strings they need) gated on their report flags;
+  `syntheticExprIds` recorded only for the test that reads it; the typed path's record-field counts no longer
+  built; `Cse.unbind` skips no-op rebuilds; `Data.Map.mapAccumL`/`getProjected` reuse stored keys in six
+  whole-graph rewrites; AbiCloning's `siteFingerprint` built only on a miss; EtaExpand `Gate` and AliasForward
+  `aliases` on `Kv TOpt.Global` (the compiler's first `Kv`). elm-tests 22,181 / 0, with new tests per step.
+- **Checks:** rc 0, no `[gc-stats] SIG`. **Output-neutral:** the same (Phase 2) source built by `eco-optKV1`
+  and by this binary with the four `Kv` wrappers blacklisted from inlining gives byte-identical out.mlir; without
+  the blacklist the only difference is the intended inlining of `Kv.get`/`Kv.member` (whitelisted in Phase 1)
+  at the new `Kv` call sites, and the inline-name numbers that follow from it.
+- **Verdict:** FLAT (one run, inside the ~1.3 % noise band, and the compiler's source grew with the phase's
+  tests' helpers and new code). Kept as deletions and cleanup; no wall claim.
+
+### kv3: plans/kv-stores-and-interning.md Phase 3 (§11.3: Int-, String- and global-keyed tables onto `Kv` / `Array`): **self-compile flat (+0.27 s), but a fixed-input A/B shows the Phase 2+3 compiler +1.88 s (+2.5 %) SLOWER than Phase 0's; under the 5 % flag, KEPT for now, revisit at plan end**
+
+Self-compile (protocol §2, the workload is this phase's own source):
+
+| run | wall (s) | parse/check/build (s) | mono (s) | representation (s) | MLIR codegen (s) | GC time (s) | minor GC | major GC | promoted MiB | max RSS (kB) | out.mlir (B) | fixed point |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| r1 | 77.55 | 29.7 | 29.1 | 1.6 | 10.0 | 3.66 | 1456 | 8 | 7823 | 7753100 | 13762654 | (bootstrap) |
+| Δ vs kv2 (one run each) | +0.27 (+0.3 %) | +0.4 | −0.6 | 0.0 | +0.1 | +0.15 | −17 | 0 | −31 | +41,052 | +128,386 (workload moved) | |
+
+**Fixed input** (the same Phase 3 source compiled by each binary, cold, interleaved; wall s):
+
+| binary | runs | median | parse/check/build | mono |
+|---|---|---:|---:|---:|
+| `eco-optKV1` (Phase 0) | 76.24, 74.62, 75.67 | **75.67** | 28.2-29.0 | 28.0-28.4 |
+| `eco-optKV2` (Phase 2) | 76.38, 77.17 | 76.8 | 29.0 | 28.7-29.3 |
+| `eco-optKV3` (Phase 3) | 77.55, 76.53, 77.66 | **77.55** | 29.2-29.7 | 28.8-29.5 |
+
+- **What:** steps 3.1-3.14 of §11.3: StringTable `strToIdx`, the type checker's `canMemo`, `AssignMVarIds`
+  `rootEnv`/`arrowRootEnv`, the super tables, the solver's String-keyed tables, `LssMemberTable` (`byKey` and its
+  Int tables) on `Kv`; `specWidenedKeys`, `specParent`, `lambdaFreeLocals`, `inlineCandidates`, `specArities` as
+  `Array`s by id and `isRecursive` as a `BitSet`; `toptNodes`/`lssSignatures`/`lssInProgress` on `Kv TOpt.Global`
+  (`TOpt.globalHash` deleted); the Names `deps` tracker on `Kv`; the codegen per-spec tables on `Kv` with the four
+  arity-0 tables merged. elm-tests 22,181 / 0.
+- **Checks:** rc 0, no `[gc-stats] SIG`; bootstrap green. **Output-neutral:** the same source built by
+  `eco-optKV2` and `eco-optKV3` gives byte-identical out.mlir and byte-identical `eco-stuff` (all 573 artifact
+  files). The only intended output change is the `lss.report` signature-search line (report only).
+- **Profile (same input, KV1 vs KV3, self %):** container self time nets out (`Dict_*` −1.27, `Kv_*` +1.32,
+  `eqHelp` +0.28: `Kv` settles hits with generic `==` where `Dict` used a typed compare); no compiler function's
+  inclusive time grows by more than ~0.2 % (`Data.Map.mapAccumL`'s 1.65 % is the rewrite work formerly counted
+  under `Dict.foldl`). The loss is spread over many small tables, plus RSS +~100-200 MB.
+- **Verdict:** a **regression of ~2.5 %** of the Phase 2+3 compiler against Phase 0's on a fixed input (3/3 pairs
+  agree), under the 5 % flag. `Kv` beats `Dict` at 130k-200k entries (kv-int 90 vs dict-int 125 ms natively), but
+  most of these tables are small, where a few typed compares beat a hash, a trie walk and generic `==`. KEPT for
+  now (user rule: small wall regressions are acceptable, wall is revisited at the plan's end); the candidates to
+  revert to `Dict` are the small or per-module tables (`canMemo`, `rootEnv`/`arrowRootEnv`, the super tables,
+  StringTable, the LSS Int tables).
+
+### kv4: plans/kv-stores-and-interning.md Phase 4 (§11.4: dense global ids, tables by id): **fixed input: Phase 4 compiler 76.43 s median vs Phase 0's 75.29 s (+1.5 %), recovering about half of Phase 2+3's loss (mono back at parity); KEPT**
+
+Same Phase 4 source compiled by each binary, cold, interleaved (protocol §2 otherwise; wall s):
+
+| binary | runs | median | parse/check/build | mono | MLIR codegen |
+|---|---|---:|---:|---:|---:|
+| `eco-optKV1` (Phase 0) | 75.78, 74.80 | **75.29** (mean) | 28.2-28.7 | 28.0-28.4 | 9.9-10.0 |
+| `eco-optKV3` (Phase 3) | 76.99 | 76.99 | 29.9 | 28.4 | 10.4 |
+| `eco-optKV4` (Phase 4) | 76.43, 77.52, 75.54 | **76.43** | 29.4-30.1 | 27.5-28.6 | 9.9-10.1 |
+
+| self-compile row (r20 of KV4) | wall 76.43 | GC minor 1475 / major 8 | promoted 7915 MiB | max RSS 7,797,636 kB | out.mlir 13,799,432 B (workload moved +36,778 vs kv3) |
+|---|---|---|---|---|---|
+
+- **What:** steps 4.1-4.7 of §11.4: `Solver/GlobalIds.elm` (ids minted per solver run, in memory only: globals with
+  nodes first in sorted order, then annotation-only globals, then globals met later); `Env.toptNodes`/`annotations`
+  replaced by `nodesById`/`annotationsById` arrays; `lssSignatures` an `Array` by id, `lssInProgress` a `BitSet`;
+  call translation resolves a global's id once (`GlobalRef`); `schemeMono`, `nodeResolution`,
+  `specCountByGlobal` as `Array`s by id; the registry's `countByGlobal` on `Kv Mono.Global Int`; their key String
+  builds deleted. elm-tests 22,186 / 0.
+- **Checks:** rc 0, no `[gc-stats] SIG`; bootstrap green. **Output-neutral:** the same source built by `eco-optKV3`
+  and `eco-optKV4` gives byte-identical out.mlir and identical `eco-stuff`.
+- **Verdict:** KEPT. Mono is back at Phase 0's time (the id arrays beat both `Dict String` and `Kv`); what is left
+  of the Phase 2+3 regression (+~1 s) is in parse/check/build, where Phase 3 put small per-module tables on `Kv`
+  (`canMemo`, `rootEnv`/`arrowRootEnv`, the super tables, StringTable, the Names tracker): the revisit candidates.
+
+### kv4r: Phase 3's small per-module tables back on `Dict` (steps 3.1-3.4, 3.12 reverted): **no measurable difference; KEPT (simpler)**
+
+Same source, cold, interleaved: `eco-optKV4` 75.66; `eco-optKV4r` 76.02, 76.22, 75.14 (median 76.02); `eco-optKV1`
+(Phase 0) 80.65 (outlier), 75.31. out.mlir byte-identical KV4 vs KV4r. The hypothesis that those tables carried
+kv3's loss is **not confirmed**: their move was neutral either way. With single-run spread of ~1 s, the current
+compiler is within ~0.5-1 % of Phase 0's on a fixed input. Kept on `Dict`: the natural container for small
+sorted-or-not maps, and fewer `Kv` uses to reason about.
+
+### kv5: plans/kv-stores-and-interning.md Phase 5 steps 5.0-5.4 (gate G5 failed, 5.5-5.8 not done): **fixed input: KV5 72.07 s median vs KV4r 72.74 s (−0.9 %, within noise); output-neutral; KEPT**
+
+Same source (the post-Phase-5 tree), cold, interleaved: `eco-optKV5` 72.07, 72.40, 71.80 (median 72.07);
+`eco-optKV4r` 73.25, 72.50, 72.74 (median 72.74). out.mlir and `eco-stuff` byte-identical KV4r vs KV5. Today's
+machine runs ~3 s faster than the kv4r session's (KV4r itself 72.5-74.2 s here vs 75.1-76.2 s then), so compare
+the same-session pair, not the column. Phase breakdown of the first KV5 run: parse/check/build 27.1 s, mono 27.1 s,
+representation 1.6 s, MLIR codegen 9.8 s; GC 3.01 s + 0.27 s.
+
+**Step 5.3 (TypeTable on `Kv`) was measured and reverted.** Fixed input against KV4r 73.6-74.2 s
+(parse/check/build 27.2-27.5 s):
+
+| TypeTable variant | wall (s) | parse/check/build (s) |
+|---|---|---|
+| `hashT` + `Data.HashMap` (kept) | 73.67, 74.13 (`eco-optKV5c`) | 27.3 |
+| `Kv (Can.Type Name)`, `Hash.hash` of the whole type | 84.34, 82.86 (`eco-optKV5a`) | 37.2, 36.6 |
+| `Kv` keyed by the shallow row with child ids | 81.30, 81.63 (`eco-optKV5b`) | 35.1, 35.7 |
+| `hashT` replaced by one `Hash.hash` per node over child hashes | 79.93, 78.98 (`eco-optKV5d`) | 32.3, 32.0 |
+
+The whole-type hash reads at most 256 items and 16 levels, and large `Can.Type`s (functions over one big record,
+expanded aliases) share long prefixes, so they collide and `==` compares them (`eqHelp` 2.6 → 6.0 % of samples,
+`dictEq` 1.5 %). The child-id key costs one `Kv` lookup per node on every `ref`. A native hash call and a small
+allocation per node is still dearer than `hashT`'s inlined arithmetic. All four variants were output-identical.
+
+**Plan-end wall revisit (same input, cold, interleaved, 3 rounds):** `eco-optKV0` (the plan's baseline binary)
+77.64, 77.25, 77.18 (median **77.25**); `eco-optKV1` (Phase 0) 73.30, 73.91, 73.68 (median **73.68**); `eco-optKV5`
+72.71, 71.58, 74.00 (median **72.71**). The whole plan is **−5.9 %** against its baseline, and Phases 1-5 are −1.3 %
+against Phase 0, so kv3's +2.5 % residue is gone. Mono 30.2 → 28.2 s and parse/check/build 28.2 → 26.7 s. KV5's
+out.mlir is 325 B larger than KV0's and KV1's only through `Kv` inlining, since those two binaries predate the
+whitelist.
+
 ## 6a. Batched end-of-series gates (run once each, after S8)
 
 - **G5 `TypedOptimizedCodecTest` (new):** 135/135 standard-suite modules round-trip the v2 codec
@@ -1703,3 +1869,10 @@ same-sitting control run, not the `ref` row's recorded wall. Details live in eac
 | hashonce | 78.57 | +1.27 | 1516 | 8 | 7811 | 7661484 | — (regression check, ONE run, across a moved tree: SeqDict/SeqSet plan, whole-String hash v3, hash-once per function (qualified inliner whitelist names, FNV.hash KernelFacts row, inlined SeqDict/SeqSet wrappers, default-on Mono hash CSE); +1.6 %, inside the 5 % flag; parse/check/build +0.6 s, mono +0.3 s, representation −0.1 s, codegen 0.0 s; out.mlir +0.3 %; fixed point) | cq |
 | hashcrc | 76.85 | -1.72 | 1517 | 8 | 7812 | 7644156 | — (regression check, ONE run, across a moved tree: String hash v4 (CRC32C) + HEAP_088 slot composed at build (++/concat/join/cons/ropes) + == slot fast-reject; FLAT, −2.2 %; parse/check/build −0.8 s, mono −0.5 s, codegen +0.2 s, GC −0.19 s; out.mlir byte-identical to hashonce; fixed point) | hashonce |
 | hashed | 77.99 | +1.14 | 1513 | 8 | 7794 | 7646628 | — (regression check, ONE run, across a moved tree: Tag_Hashed heap object + value hash v5 (unbounded, explicit stack) + Hash.Hashed + HashedDict/HashedSet + FNV licenses; FLAT, +1.5 %; parse/check/build +0.6 s, mono −0.1 s, codegen +0.3 s; out.mlir +1,121 B from grown source) | hashcrc |
+| kvbase | 80.67 | +2.68 | 1534 | 9 | 7922 | 7645240 | — (regression check, ONE run, across a moved tree: compiler IO on eco/system + Stage 1 direct kernel linking; +3.4 %, inside the 5 % flag; parse/check/build +0.5 s, mono +1.5 s, codegen +0.4 s; out.mlir +1.3 % from grown source; baseline of plans/kv-stores-and-interning.md) | hashed |
+| kv0-fixes | 76.23 | −4.44 | 1478 | 8 | 7849 | 7773484 | — (kv plan Phase 0, ONE run: LSS family counter, scope folds in Solve/addLocals, definedSsaVars gone, let boundary kept when costly (repro 1,434 → 16 ms), fused-encoder let scoping (miscompile fixed); every phase down; out.mlir −1,229 B from §2.4 only) | kvbase |
+| kv2 | 77.28 | +1.05 | 1473 | 8 | 7854 | 7712048 | — (kv plan Phase 2, ONE run: report-only/write-only tables gated or deleted, per-lookup key builds removed, first Kv tables; FLAT within noise; output-neutral by a same-source byte-identity check with Kv inlining blacklisted) | kv0-fixes |
+| kv3 | 77.55 | +0.27 | 1456 | 8 | 7823 | 7753100 | — (kv plan Phase 3, ONE run: Int/String/global tables onto Kv/Array; self-compile flat, but FIXED-INPUT A/B: Phase 2+3 compiler 77.55 vs Phase 0 75.67 median of 3 = +2.5 % SLOWER, under the 5 % flag; small tables pay hash + generic ==; output-neutral, artifacts identical) | kv2 |
+| kv4 | 76.43 | −1.12 | 1475 | 8 | 7915 | 7797636 | — (kv plan Phase 4: dense global ids, tables by id; FIXED INPUT: 76.43 median vs Phase 0 75.29 = +1.5 % (was +2.5 % at kv3); mono back at parity, residue in parse/check; output-neutral) | kv3 |
+| kv4r | 76.02 | — | 1481 | 8 | 7920 | 7778764 | — (Phase 3 small tables back on Dict: no measurable difference (KV4 75.66 vs KV4r median 76.02, same input); hypothesis not confirmed; kept for simplicity; output identical) | kv4 |
+| kv5 | 72.07 | — | 1434 | 8 | 7467 | 7441436 | — (kv plan Phase 5 steps 5.0-5.4; gate G5 failed, 5.5-5.8 not done. FIXED INPUT, same session: KV5 72.07 median vs KV4r 72.74 = −0.9 %, within noise; the machine ran ~3 s faster than at kv4r, so the column is not comparable across sessions. TypeTable on Kv (5.3) cost +5-10 s in every rule-compliant form and was reverted to hashT; output identical) | kv4r |

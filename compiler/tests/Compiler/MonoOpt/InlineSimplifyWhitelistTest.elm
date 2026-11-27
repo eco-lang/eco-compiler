@@ -27,6 +27,7 @@ import Compiler.MonoOpt.InlineSimplify as InlineSimplify
 import Data.BitSet as BitSet
 import Dict
 import Expect
+import Kv
 import Set
 import Test exposing (Test)
 
@@ -98,7 +99,7 @@ testGraph =
                     , Just ( Mono.Global seqDict "get", ty )
                     , Just ( Mono.Global seqDict "member", ty )
                     ]
-            , countByGlobal = Dict.empty
+            , countByGlobal = Kv.empty
             }
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = 0

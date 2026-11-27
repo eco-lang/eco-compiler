@@ -3,7 +3,8 @@ module Data.Map exposing
     , empty, singleton, insert
     , isEmpty, member, get, size
     , keys, values, toList, fromList
-    , map, foldl, foldr, filter
+    , getProjected
+    , map, mapAccumL, foldl, foldr, filter
     , union, diff
     )
 
@@ -31,9 +32,10 @@ Nothing records which projection a dictionary was built with. Every call on
 one dictionary must pass the same projection; a different one files and looks
 up entries under different keys, and no error is reported.
 
-`memberKeyed` and `insertKeyed` take a key that the caller has already
-projected, so that testing for a key and then inserting it projects the key
-once rather than twice.
+`getProjected` takes a key that the caller has already projected, and
+`mapAccumL` hands each entry's projected key to its function, so that a whole-map
+rewrite that also looks the key up in another dictionary filed under the same
+projection projects it no more than once.
 
 
 # Dictionaries
@@ -49,6 +51,7 @@ once rather than twice.
 # Query
 
 @docs isEmpty, member, get, size
+@docs getProjected
 
 
 # Lists
@@ -58,7 +61,7 @@ once rather than twice.
 
 # Transform
 
-@docs map, foldl, foldr, filter
+@docs map, mapAccumL, foldl, foldr, filter
 
 
 # Combine
@@ -96,6 +99,16 @@ or `Nothing` if there is none.
 get : (k -> comparable) -> k -> Dict comparable k v -> Maybe v
 get toComparable targetKey (D dict) =
     Dict.get (toComparable targetKey) dict
+        |> Maybe.map Tuple.second
+
+
+{-| Returns the value of the entry filed under `projected`, a key the caller
+has already projected, or `Nothing` if there is none. `projected` must come from
+the projection the dictionary was built with.
+-}
+getProjected : comparable -> Dict comparable k v -> Maybe v
+getProjected projected (D dict) =
+    Dict.get projected dict
         |> Maybe.map Tuple.second
 
 
@@ -169,6 +182,28 @@ entry's key and value. The keys are unchanged.
 map : (k -> a -> b) -> Dict c k a -> Dict c k b
 map alter (D dict) =
     D (Dict.map (\_ ( key, value ) -> ( key, alter key value )) dict)
+
+
+{-| Returns the dictionary with each value replaced by the first part of what
+`alter` gives for the entry, threading the second part, a state starting at
+`initial`, through the entries in ascending order of their projected keys. The
+keys are unchanged, and `alter` is given each entry's projected key as well as
+its key and value, so it need not project the key again. Returns the final
+state with the dictionary.
+-}
+mapAccumL : (comparable -> k -> a -> s -> ( b, s )) -> s -> Dict comparable k a -> ( Dict comparable k b, s )
+mapAccumL alter initial (D dict) =
+    Dict.foldl
+        (\projected ( key, value ) ( acc, state ) ->
+            let
+                ( newValue, newState ) =
+                    alter projected key value state
+            in
+            ( Dict.insert projected ( key, newValue ) acc, newState )
+        )
+        ( Dict.empty, initial )
+        dict
+        |> Tuple.mapFirst D
 
 
 {-| Folds `func` over the entries in ascending order of their projected keys,

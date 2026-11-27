@@ -93,11 +93,11 @@ import Compiler.Monomorphize.Solver.Store as Store
 import Compiler.Monomorphize.Solver.Zonk as Zonk
 import Compiler.Monomorphize.State as State
 import Compiler.Type.UnionFind as UF
-import Data.HashMap as HashMap
 import Data.Map as DMap
 import Data.NonEmptyList as NE
 import Data.Set as EverySet
 import Dict
+import Kv exposing (Kv)
 import Maybe.Extra as Maybe
 import Set
 
@@ -1430,7 +1430,7 @@ classifyLambdaHead arity srcLam canType s0 =
                                 tbl =
                                     s0b.lssMemberTable
                             in
-                            { s0b | lssMemberTable = { tbl | rootLamOf = Dict.insert (Engine.srcLambdaKey lamId) g tbl.rootLamOf } }
+                            { s0b | lssMemberTable = { tbl | rootLamOf = Kv.insert (Engine.srcLambdaKey lamId) g tbl.rootLamOf } }
 
                     _ ->
                         s0b
@@ -1545,18 +1545,19 @@ translateCall region func args callCanType =
     case func of
         TOpt.VarGlobal funcRegion global funcMeta ->
             \s0 ->
-                case lookupAnnotation global s0 of
-                    ( maybeAnn, s1 ) ->
+                -- The global's id is looked up once for the whole call.
+                case Engine.globalRef global s0 of
+                    ( ref, s1 ) ->
                         let
                             funcCanType =
-                                case maybeAnn of
+                                case Engine.annotationOfId ref.id s1.env of
                                     Just (Can.Forall _ annType) ->
                                         annType
 
                                     Nothing ->
                                         funcMeta.tipe
                         in
-                        translateGlobalCall region funcRegion global funcCanType args callCanType s1
+                        translateGlobalCall region funcRegion ref funcCanType args callCanType s1
 
         TOpt.VarKernel funcRegion kernelPrefix home name funcMeta ->
             translateKernelCall region funcRegion kernelPrefix home name ( kernelPrefix, home, name ) funcMeta.tipe args callCanType
@@ -2058,25 +2059,29 @@ devirtKernelTarget m argCount s0 =
                     ( Nothing, recordKernelMiss home name s1 )
 
 
-{-| Counts, per kernel, a call whose single callee member is a kernel that
-`KernelFacts` does not register for direct calls.
+{-| Counts, per kernel and under `lss.report`, a call whose single callee
+member is a kernel that `KernelFacts` does not register for direct calls.
 -}
 recordKernelMiss : Name -> Name -> Engine.S -> Engine.S
 recordKernelMiss home name s =
-    let
-        stats =
-            s.lssStats
+    if not s.env.lss.report then
+        s
 
-        key =
-            home ++ "." ++ name
-    in
-    { s
-        | lssStats =
-            { stats
-                | kernelMissHist =
-                    Dict.update key (\v -> Just (Maybe.withDefault 0 v + 1)) stats.kernelMissHist
-            }
-    }
+    else
+        let
+            stats =
+                s.lssStats
+
+            key =
+                home ++ "." ++ name
+        in
+        { s
+            | lssStats =
+                { stats
+                    | kernelMissHist =
+                        Dict.update key (\v -> Just (Maybe.withDefault 0 v + 1)) stats.kernelMissHist
+                }
+        }
 
 
 {-| Counts, per kernel, a use of a kernel whose `KernelSetFacts` license does
@@ -2125,7 +2130,7 @@ fields (`Ctor` or `Box`). An enum is not.
 -}
 isCtorNode : TOpt.Global -> Engine.S -> Bool
 isCtorNode g s =
-    case HashMap.get TOpt.globalHash (==) g s.env.toptNodes of
+    case Engine.nodeOf g s.env of
         Just (TOpt.Ctor _ _ _) ->
             True
 
@@ -2144,7 +2149,7 @@ tracked definition, or a recursive group.
 -}
 isBodyNode : TOpt.Global -> Engine.S -> Bool
 isBodyNode g s =
-    case HashMap.get TOpt.globalHash (==) g s.env.toptNodes of
+    case Engine.nodeOf g s.env of
         Just (TOpt.Define _ _ _) ->
             True
 
@@ -2312,16 +2317,20 @@ the call is not a partial application with a function-typed result
 arrow.
 
 -}
-translateGlobalCall : A.Region -> A.Region -> TOpt.Global -> Can.Type TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
-translateGlobalCall region funcRegion global funcCanType args callCanType s =
+translateGlobalCall : A.Region -> A.Region -> Engine.GlobalRef -> Can.Type TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
+translateGlobalCall region funcRegion ref funcCanType args callCanType s =
+    let
+        global =
+            ref.g
+    in
     if List.isEmpty s.numberMulti && List.isEmpty s.localMulti then
-        case lssFastOk global args s of
+        case lssFastOk ref args s of
             ( fastOk, s0 ) ->
-                if not fastOk || needsPapSlow global args callCanType s0 then
+                if not fastOk || needsPapSlow ref args callCanType s0 then
                     translateGlobalCallSlow region funcRegion global funcCanType args callCanType s0
 
                 else if groundCanType funcCanType then
-                    translateGlobalCallFast region funcRegion global funcCanType args callCanType s0
+                    translateGlobalCallFast region funcRegion ref funcCanType args callCanType s0
 
                 else if groundCanType callCanType && List.all (groundCanType << TOpt.typeOf) args then
                     translateGlobalCallGroundMemo region funcRegion global funcCanType args callCanType s0
@@ -2340,11 +2349,11 @@ result's arrows to carry the partial-application member, and the fast paths
 build none. `lssFastOk` never looks at the call's result type, so `(::) x`
 would otherwise take a fast path.
 -}
-needsPapSlow : TOpt.Global -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Engine.S -> Bool
-needsPapSlow global args callCanType s =
+needsPapSlow : Engine.GlobalRef -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Engine.S -> Bool
+needsPapSlow ref args callCanType s =
     s.env.lss.enabled
         && canTypeHasArrow callCanType
-        && LssInfer.declaredArityOf global s
+        && LssInfer.declaredArityOfRef ref s
         > List.length args
 
 
@@ -2353,8 +2362,8 @@ always with LSS off, and with LSS on only when no argument's type has an arrow
 and the callee's signature (`LssInfer.signatureFor`, computed on first use) is
 trivial.
 -}
-lssFastOk : TOpt.Global -> List (TOpt.Expr TypeIds.MVarId) -> Step Bool
-lssFastOk global args s =
+lssFastOk : Engine.GlobalRef -> List (TOpt.Expr TypeIds.MVarId) -> Step Bool
+lssFastOk ref args s =
     if not s.env.lss.enabled then
         ( True, s )
 
@@ -2362,7 +2371,7 @@ lssFastOk global args s =
         ( False, s )
 
     else
-        case LssInfer.signatureFor global s of
+        case LssInfer.signatureForRef ref s of
             ( sig, s1 ) ->
                 ( sig.trivial, s1 )
 
@@ -2495,29 +2504,30 @@ mFunctionParams n mt =
 
 
 {-| Returns the MonoType of a callee type with no variables, from the
-engine's cache under `key` or else computed without the store and cached.
+engine's cache at the callee's global id `gid` or else computed without the
+store and cached.
 -}
-cachedSchemeMono : String -> Can.Type TypeIds.MVarId -> Step Mono.MonoType
-cachedSchemeMono key funcCanType s0 =
-    case Engine.lookupSchemeMono key s0 of
+cachedSchemeMono : Int -> Can.Type TypeIds.MVarId -> Step Mono.MonoType
+cachedSchemeMono gid funcCanType s0 =
+    case Engine.lookupSchemeMono gid s0 of
         ( Just mt, s1 ) ->
             ( mt, s1 )
 
         ( Nothing, s1 ) ->
-            computeSchemeMono key funcCanType s1
+            computeSchemeMono gid funcCanType s1
 
 
-{-| Computes the MonoType for `cachedSchemeMono` and caches it under `key`.
+{-| Computes the MonoType for `cachedSchemeMono` and caches it at `gid`.
 The type is built through the state's intern table, so every call site that
 reuses it shares one value.
 -}
-computeSchemeMono : String -> Can.Type TypeIds.MVarId -> Step Mono.MonoType
-computeSchemeMono key funcCanType s0 =
+computeSchemeMono : Int -> Can.Type TypeIds.MVarId -> Step Mono.MonoType
+computeSchemeMono gid funcCanType s0 =
     let
         ( mt, intern1 ) =
             Zonk.canTypeToMonoI funcCanType s0.intern
     in
-    case Engine.putSchemeMono key mt { s0 | intern = intern1 } of
+    case Engine.putSchemeMono gid mt { s0 | intern = intern1 } of
         s1 ->
             ( mt, s1 )
 
@@ -2546,13 +2556,16 @@ call's types are unified with its parameters and result where they have
 variables, and a spec is enqueued at the callee's type. A call with more
 arguments than the type has stages goes to `translateGlobalCallSlow`.
 -}
-translateGlobalCallFast : A.Region -> A.Region -> TOpt.Global -> Can.Type TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
-translateGlobalCallFast region funcRegion global funcCanType args callCanType s0 =
+translateGlobalCallFast : A.Region -> A.Region -> Engine.GlobalRef -> Can.Type TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
+translateGlobalCallFast region funcRegion ref funcCanType args callCanType s0 =
     let
+        global =
+            ref.g
+
         argCount =
             List.length args
     in
-    case cachedSchemeMono (TOpt.toComparableGlobal global) funcCanType s0 of
+    case cachedSchemeMono ref.id funcCanType s0 of
         ( funcMonoType, s1 ) ->
             let
                 paramMonos =
@@ -3753,7 +3766,7 @@ memberIdForDepth g d groundKey s0 =
                         ( Just mid, s1 )
 
             Nothing ->
-                case HashMap.get TOpt.globalHash (==) g s0.env.toptNodes of
+                case Engine.nodeOf g s0.env of
                     Just (TOpt.Ctor _ _ _) ->
                         case Engine.standaloneMemberIdFor ("c|" ++ TOpt.toComparableGlobal g) g s0 of
                             ( mid, s1 ) ->
@@ -6811,8 +6824,8 @@ after `fieldIx` stages.
 ctorFieldUnion : ModuleName.Canonical -> Name -> Int -> Engine.S -> Maybe Mono.MonoType
 ctorFieldUnion ctorHome ctorName fieldIx s =
     let
-        gkey =
-            Mono.toComparableGlobal (Mono.Global ctorHome ctorName)
+        global =
+            Mono.Global ctorHome ctorName
     in
     List.foldl
         (\specId acc ->
@@ -6834,7 +6847,7 @@ ctorFieldUnion ctorHome ctorName fieldIx s =
                     acc
         )
         Nothing
-        (Engine.specIdsForGlobal gkey s)
+        (Engine.specIdsForGlobal global s)
 
 
 {-| Returns the first parameter type of stage `i` of a function type.
@@ -7338,7 +7351,7 @@ dtHintToProj hint =
 -}
 lookupAnnotation : TOpt.Global -> Step (Maybe (Can.Annotation TypeIds.MVarId))
 lookupAnnotation global s =
-    ( DMap.get TOpt.toComparableGlobal global s.env.annotations, s )
+    ( Engine.annotationOf global s.env, s )
 
 
 {-| Converts a TypedOptimized global name to a monomorphized one.

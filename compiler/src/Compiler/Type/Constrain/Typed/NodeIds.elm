@@ -99,7 +99,7 @@ type alias NodeIdState =
 
 
 {-| The node-id state to start constraint generation from when a record is
-wanted: nothing recorded yet, and `recording` on.
+wanted: nothing recorded yet, `recording` on and `trackSynthetic` off.
 -}
 emptyNodeIdState : NodeIdState
 emptyNodeIdState =
@@ -107,6 +107,7 @@ emptyNodeIdState =
     , syntheticExprIds = EverySet.empty
     , schemeBinderVars = Dict.empty
     , recording = True
+    , trackSynthetic = False
     }
 
 
@@ -138,8 +139,8 @@ recordNodeVar id var =
 
 
 {-| Records `var` as the solver variable for expression `id`, as
-`recordNodeVar` does, and also marks `id` as one whose variable is a
-placeholder, by adding it to `syntheticExprIds`.
+`recordNodeVar` does, and, when `trackSynthetic` is on, also marks `id` as one
+whose variable is a placeholder, by adding it to `syntheticExprIds`.
 
 A placeholder is a variable made only so that an expression with no variable of
 its own has one to record. Unlike the other recording operations it does not
@@ -151,10 +152,14 @@ recordSyntheticExprVar : Int -> Vars.Variable -> IO ()
 recordSyntheticExprVar id var =
     IO.modifyNodeIds
         (\state ->
-            { state
-                | mapping = arraySetGrowing id (Just var) state.mapping
-                , syntheticExprIds = EverySet.insert identity id state.syntheticExprIds
-            }
+            if state.trackSynthetic then
+                { state
+                    | mapping = arraySetGrowing id (Just var) state.mapping
+                    , syntheticExprIds = EverySet.insert identity id state.syntheticExprIds
+                }
+
+            else
+                { state | mapping = arraySetGrowing id (Just var) state.mapping }
         )
 
 

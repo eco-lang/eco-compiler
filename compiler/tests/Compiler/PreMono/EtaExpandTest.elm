@@ -87,6 +87,9 @@ What the tests establish:
   - With `etaExpand` off, on the first test's `prog`, the body of `prog` has the
     same parameter count before and after, and `defs` and `conts` are both
     still 1.
+  - On the first test's `prog`, `byName` is not empty with `report` on and is
+    empty with it off, and the two runs give equal graphs, equal id states and
+    otherwise equal metrics.
 
 Among what is not tested: a kernel alias written in the fixture itself; that a
 declined tail-recursive definition's body is
@@ -445,9 +448,10 @@ scopeSuite =
 -- ============================================================================
 
 
-{-| The tests of `chainModule` with `etaExpand` off: `prog`'s parameter count
-does not change, and the counters still report one definition and one
-continuation.
+{-| The tests of `chainModule` with a flag off: with `etaExpand` off, `prog`'s
+parameter count does not change, and the counters still report one definition
+and one continuation; with `report` off, the name tallies stay empty and
+nothing else changes.
 -}
 inertSuite : Test
 inertSuite =
@@ -480,6 +484,31 @@ inertSuite =
                                 EtaExpand.run offInline assigned.mvarState assigned.graph
                         in
                         Expect.equal ( 1, 1 ) ( m.defs, m.conts )
+        , Test.test "the name tallies are filled only with report on" <|
+            \_ ->
+                case Pipeline.runToAssigned chainModule of
+                    Err msg ->
+                        Expect.fail msg
+
+                    Ok assigned ->
+                        let
+                            ( graphOn, stateOn, mOn ) =
+                                EtaExpand.run { etaConfig | report = True } assigned.mvarState assigned.graph
+
+                            ( graphOff, stateOff, mOff ) =
+                                EtaExpand.run { etaConfig | report = False } assigned.mvarState assigned.graph
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal False (CoreDict.isEmpty mOn.byName)
+                            , \_ -> Expect.equal True (CoreDict.isEmpty mOff.byName)
+                            , \_ -> Expect.equal True (CoreDict.isEmpty mOff.notCheapByName)
+                            , \_ ->
+                                Expect.equal True
+                                    ({ mOn | byName = CoreDict.empty, notCheapByName = CoreDict.empty } == mOff)
+                            , \_ -> Expect.equal True (graphOn == graphOff)
+                            , \_ -> Expect.equal True (stateOn == stateOff)
+                            ]
+                            ()
         ]
 
 

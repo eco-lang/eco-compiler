@@ -891,7 +891,7 @@ instance.
 -}
 buildLoopNode : BodyLookup -> Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> String -> Mono.MonoType -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe Mono.MonoExpr -> Maybe EncoderNode
 buildLoopNode bodyLookup registry exprCache paramName paramType body iterExpr countExpr =
-    reifyEncoderHelp bodyLookup registry exprCache body
+    reifyEncoderHelp bodyLookup registry exprCache (inlineSpineLets body)
         |> traverseMaybe asFixedWrite
         |> Maybe.map
             (\itemWrites ->
@@ -903,6 +903,46 @@ buildLoopNode bodyLookup registry exprCache paramName paramType body iterExpr co
                     , countExpr = countExpr
                     }
             )
+
+
+{-| Returns `body` with each non-recursive `let` on its spine (through `let`s
+and destructurings) removed and its bound expression put in place of the
+variable's uses below it.
+
+A loop item's writes are compiled inside the loop, where only the item variable
+is bound, so a name the item function's body binds would otherwise be unbound
+there. Its own `let` is the binding the name refers to: a `let` of the same name
+found anywhere else in the program is a different variable
+(plans/kv-stores-and-interning.md §2.6). Elm is pure, so putting the bound
+expression at each use changes only the cost.
+
+-}
+inlineSpineLets : MonoExpr -> MonoExpr
+inlineSpineLets body =
+    case body of
+        Mono.MonoLet (Mono.MonoDef name bound) inner _ ->
+            inlineSpineLets
+                (MonoTraverse.mapExpr
+                    (\e ->
+                        case e of
+                            Mono.MonoVarLocal n _ ->
+                                if n == name then
+                                    Just bound
+
+                                else
+                                    Nothing
+
+                            _ ->
+                                Nothing
+                    )
+                    inner
+                )
+
+        Mono.MonoDestruct destructor inner t ->
+            Mono.MonoDestruct destructor (inlineSpineLets inner) t
+
+        _ ->
+            body
 
 
 {-| Returns `node` as a fixed-width write when it is one of the numeric writes

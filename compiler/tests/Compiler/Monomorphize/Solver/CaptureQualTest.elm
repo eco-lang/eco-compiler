@@ -86,6 +86,7 @@ import Compiler.IR.Source as Src
 import Compiler.Monomorphize.Solver.Engine as Engine
 import Dict
 import Expect
+import Kv
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -118,36 +119,36 @@ intFn anno =
 renderPins : List Test
 renderPins =
     [ Test.test "no pairs render the empty signature" <|
-        \() -> Expect.equal "" (Engine.renderCaptureSig Dict.empty [])
+        \() -> Expect.equal "" (Engine.renderCaptureSig Kv.empty [])
     , Test.test "a name whose type has no arrow is left out" <|
-        \() -> Expect.equal "" (Engine.renderCaptureSig Dict.empty [ ( "x", Mono.MInt ), ( "s", Mono.MString ) ])
+        \() -> Expect.equal "" (Engine.renderCaptureSig Kv.empty [ ( "x", Mono.MInt ), ( "s", Mono.MString ) ])
     , Test.test "members are sorted and written once" <|
-        \() -> Expect.equal "f=[3,5]" (Engine.renderCaptureSig Dict.empty [ ( "f", intFn (Mono.LSet [ 5, 3, 3 ]) ) ])
+        \() -> Expect.equal "f=[3,5]" (Engine.renderCaptureSig Kv.empty [ ( "f", intFn (Mono.LSet [ 5, 3, 3 ]) ) ])
     , Test.test "top and a set variable render alike" <|
         \() ->
             Expect.equal
-                (Engine.renderCaptureSig Dict.empty [ ( "f", intFn Mono.topLegacy ) ])
-                (Engine.renderCaptureSig Dict.empty [ ( "f", intFn (Mono.LVar 4) ) ])
+                (Engine.renderCaptureSig Kv.empty [ ( "f", intFn Mono.topLegacy ) ])
+                (Engine.renderCaptureSig Kv.empty [ ( "f", intFn (Mono.LVar 4) ) ])
     , Test.test "top renders as ?" <|
-        \() -> Expect.equal "f=?" (Engine.renderCaptureSig Dict.empty [ ( "f", intFn Mono.topLegacy ) ])
+        \() -> Expect.equal "f=?" (Engine.renderCaptureSig Kv.empty [ ( "f", intFn Mono.topLegacy ) ])
     , Test.test "a partial set renders with ~" <|
-        \() -> Expect.equal "f=~[7]" (Engine.renderCaptureSig Dict.empty [ ( "f", intFn (Mono.LPartial [ 7 ]) ) ])
+        \() -> Expect.equal "f=~[7]" (Engine.renderCaptureSig Kv.empty [ ( "f", intFn (Mono.LPartial [ 7 ]) ) ])
     , Test.test "a lambda member renders by its family, members of one family once" <|
         \() ->
             Expect.equal "f=[4,f2]"
-                (Engine.renderCaptureSig (Dict.fromList [ ( 9, 2 ), ( 10, 2 ) ])
+                (Engine.renderCaptureSig (Kv.fromList [ ( 9, 2 ), ( 10, 2 ) ])
                     [ ( "f", intFn (Mono.LSet [ 10, 9, 4 ]) ) ]
                 )
     , Test.test "a function's own annotation comes before those in its arguments" <|
         \() ->
             Expect.equal "f=[2],[1]"
-                (Engine.renderCaptureSig Dict.empty
+                (Engine.renderCaptureSig Kv.empty
                     [ ( "f", Mono.mFunction (Mono.LSet [ 2 ]) [ intFn (Mono.LSet [ 1 ]) ] Mono.MInt ) ]
                 )
     , Test.test "names are joined with ; in the order given, arrowless ones left out" <|
         \() ->
             Expect.equal "a=[1];c=[2]"
-                (Engine.renderCaptureSig Dict.empty
+                (Engine.renderCaptureSig Kv.empty
                     [ ( "a", intFn (Mono.LSet [ 1 ]) ), ( "b", Mono.MInt ), ( "c", intFn (Mono.LSet [ 2 ]) ) ]
                 )
     , Test.test "withCaptureSig leaves a key unchanged for the empty signature" <|

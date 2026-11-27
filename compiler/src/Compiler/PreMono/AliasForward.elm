@@ -64,6 +64,7 @@ import Data.Map as Dict exposing (Dict)
 import Data.NonEmptyList as NE
 import Data.Set as EverySet exposing (EverySet)
 import Dict as CoreDict
+import Kv exposing (Kv)
 
 
 
@@ -99,7 +100,8 @@ type alias Metrics =
     , depsExtended : Int
     , bodiesSeen : Int
 
-    -- forwarded references per target, keyed by comparable global or `k|Home.name`
+    -- forwarded references per target, keyed by comparable global or `k|Home.name`;
+    -- filled only with `report` on
     , byTarget : CoreDict.Dict String Int
     }
 
@@ -154,8 +156,8 @@ type Target
     | ToKernel Name Name Name Int Bool
 
 
-{-| Returns the alias definitions of a graph, keyed by comparable global and
-each resolved to its final target, together with the longest chain followed
+{-| Returns the alias definitions of a graph, keyed by global and each resolved
+to its final target, together with the longest chain followed
 and the number of aliases dropped because their chain revisits an alias.
 
 An alias definition is a `Define` or `TrackedDefine` whose body is exactly a
@@ -165,33 +167,35 @@ an alias. Chain length is counted in hops: `f = inc` is 1, and `f = g`,
 `g = h` is 2.
 
 -}
-aliasMap : TOpt.GlobalGraph TypeIds.MVarId -> ( CoreDict.Dict String Target, Int, Int )
+aliasMap : TOpt.GlobalGraph TypeIds.MVarId -> ( Kv TOpt.Global Target, Int, Int )
 aliasMap (TOpt.GlobalGraph nodes _ _ _ _) =
     let
-        raw : CoreDict.Dict String Target
+        raw : Kv TOpt.Global Target
         raw =
             Dict.foldl
                 (\g node acc ->
                     case rawTarget g node of
                         Just t ->
-                            CoreDict.insert (TOpt.toComparableGlobal g) t acc
+                            Kv.insert g t acc
 
                         Nothing ->
                             acc
                 )
-                CoreDict.empty
+                Kv.empty
                 nodes
     in
-    CoreDict.foldl
-        (\key t0 ( acc, maxDepth, cycles ) ->
-            case chase raw (CoreDict.singleton key ()) 1 t0 of
+    -- In hash order: each alias is chased on its own, and the maximum and the
+    -- count do not depend on the order.
+    Kv.foldl
+        (\g t0 ( acc, maxDepth, cycles ) ->
+            case chase raw (CoreDict.singleton (TOpt.toComparableGlobal g) ()) 1 t0 of
                 Just ( t, depth ) ->
-                    ( CoreDict.insert key t acc, max maxDepth depth, cycles )
+                    ( Kv.insert g t acc, max maxDepth depth, cycles )
 
                 Nothing ->
                     ( acc, maxDepth, cycles + 1 )
         )
-        ( CoreDict.empty, 0, 0 )
+        ( Kv.empty, 0, 0 )
         raw
 
 
@@ -247,9 +251,10 @@ abiFixedBy home name tipe =
 
 {-| Returns the final target reached from `t` by following `ToGlobal` links
 through the unresolved map, with the hop count, starting from `depth`.
-Returns `Nothing` when the chain reaches a key already in `visited`.
+Returns `Nothing` when the chain reaches a global already in `visited`, which is
+keyed by comparable global.
 -}
-chase : CoreDict.Dict String Target -> CoreDict.Dict String () -> Int -> Target -> Maybe ( Target, Int )
+chase : Kv TOpt.Global Target -> CoreDict.Dict String () -> Int -> Target -> Maybe ( Target, Int )
 chase raw visited depth t =
     case t of
         ToKernel _ _ _ _ _ ->
@@ -264,7 +269,7 @@ chase raw visited depth t =
                 Nothing
 
             else
-                case CoreDict.get key raw of
+                case Kv.get g raw of
                     Just next ->
                         chase raw (CoreDict.insert key () visited) (depth + 1) next
 
@@ -299,16 +304,18 @@ arrowSpine t =
 
 
 {-| The state threaded through the walk: the resolved alias map, the metrics so
-far, and the targets the current node's rewrites have referenced.
+far, and the targets the current node's rewrites have referenced. `reportOn`,
+the config's `report`, decides whether `byTarget` is filled.
 
 `depsAdd` holds targets for the node being walked only; `extendDeps` empties it
 when the node is finished.
 
 -}
 type alias Ctx =
-    { aliases : CoreDict.Dict String Target
+    { aliases : Kv TOpt.Global Target
     , metrics : Metrics
     , depsAdd : List TOpt.Global
+    , reportOn : Bool
     }
 
 
@@ -329,8 +336,9 @@ run cfg state graph =
         ( aliases, chainsMax, cycles ) =
             aliasMap graph
 
+        -- Counts only, so the hash order of the fold does not matter.
         ( globalTargets, kernelTargets ) =
-            CoreDict.foldl
+            Kv.foldl
                 (\_ t ( gs, ks ) ->
                     case t of
                         ToGlobal _ ->
@@ -347,13 +355,14 @@ run cfg state graph =
             { aliases = aliases
             , metrics =
                 { emptyMetrics
-                    | aliases = CoreDict.size aliases
+                    | aliases = Kv.size aliases
                     , globalTargets = globalTargets
                     , kernelTargets = kernelTargets
                     , chainsMax = chainsMax
                     , cycles = cycles
                 }
             , depsAdd = []
+            , reportOn = cfg.report
             }
 
         ( graph1, ctx1 ) =
@@ -373,16 +382,7 @@ rewriteGraph : Ctx -> TOpt.GlobalGraph TypeIds.MVarId -> ( TOpt.GlobalGraph Type
 rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots varSupers) =
     let
         ( newNodes, ctx1 ) =
-            Dict.foldl
-                (\g node ( acc, c ) ->
-                    let
-                        ( newNode, c1 ) =
-                            rewriteNode c g node
-                    in
-                    ( Dict.insert TOpt.toComparableGlobal g newNode acc, c1 )
-                )
-                ( Dict.empty, ctx )
-                nodes
+            Dict.mapAccumL (\_ g node c -> rewriteNode c g node) ctx nodes
     in
     ( TOpt.GlobalGraph newNodes fields annotations schemeRoots varSupers, ctx1 )
 
@@ -394,7 +394,7 @@ An alias definition, and a node kind with no expression, is returned as it is.
 -}
 rewriteNode : Ctx -> TOpt.Global -> TOpt.Node TypeIds.MVarId -> ( TOpt.Node TypeIds.MVarId, Ctx )
 rewriteNode ctx g node =
-    if CoreDict.member (TOpt.toComparableGlobal g) ctx.aliases then
+    if Kv.member g ctx.aliases then
         ( node, ctx )
 
     else
@@ -518,7 +518,7 @@ rewriteExpr ctx expr =
             in
             case func of
                 TOpt.VarGlobal fr f fMeta ->
-                    case CoreDict.get (TOpt.toComparableGlobal f) c1.aliases of
+                    case Kv.get f c1.aliases of
                         Just (ToGlobal g) ->
                             ( TOpt.Call region (TOpt.VarGlobal fr g fMeta) args1 meta
                             , forwardedCall g c1
@@ -562,7 +562,7 @@ rewriteExpr ctx expr =
                     ( TOpt.Call region func1 args1 meta, c2 )
 
         TOpt.VarGlobal fr f fMeta ->
-            case CoreDict.get (TOpt.toComparableGlobal f) ctx.aliases of
+            case Kv.get f ctx.aliases of
                 Just (ToGlobal g) ->
                     ( TOpt.VarGlobal fr g fMeta, forwardedValue g ctx )
 
@@ -839,7 +839,7 @@ rewriteList ctx items =
 
 
 {-| Records a call forwarded to global `g`: adds `g` to the node's pending deps,
-counts it in `callsRewritten` and tallies it under `g`.
+counts it in `callsRewritten` and, with `report` on, tallies it under `g`.
 -}
 forwardedCall : TOpt.Global -> Ctx -> Ctx
 forwardedCall g ctx =
@@ -849,7 +849,12 @@ forwardedCall g ctx =
             (\m ->
                 { m
                     | callsRewritten = m.callsRewritten + 1
-                    , byTarget = tally (TOpt.toComparableGlobal g) m.byTarget
+                    , byTarget =
+                        if ctx.reportOn then
+                            tally (TOpt.toComparableGlobal g) m.byTarget
+
+                        else
+                            m.byTarget
                 }
             )
                 ctx.metrics
@@ -858,7 +863,7 @@ forwardedCall g ctx =
 
 {-| Records a call forwarded to kernel `home.name`: adds the kernel's global to
 the node's pending deps, counts it in `callsRewritten` and
-`callsRewrittenKernel`, and tallies it under `k|home.name`.
+`callsRewrittenKernel`, and, with `report` on, tallies it under `k|home.name`.
 -}
 forwardedKernelCall : Name -> Name -> Ctx -> Ctx
 forwardedKernelCall home name ctx =
@@ -869,7 +874,12 @@ forwardedKernelCall home name ctx =
                 { m
                     | callsRewritten = m.callsRewritten + 1
                     , callsRewrittenKernel = m.callsRewrittenKernel + 1
-                    , byTarget = tally ("k|" ++ home ++ "." ++ name) m.byTarget
+                    , byTarget =
+                        if ctx.reportOn then
+                            tally ("k|" ++ home ++ "." ++ name) m.byTarget
+
+                        else
+                            m.byTarget
                 }
             )
                 ctx.metrics
@@ -877,7 +887,8 @@ forwardedKernelCall home name ctx =
 
 
 {-| Records a value reference forwarded to global `g`: adds `g` to the node's
-pending deps, counts it in `argRefsRewritten` and tallies it under `g`.
+pending deps, counts it in `argRefsRewritten` and, with `report` on, tallies it
+under `g`.
 -}
 forwardedValue : TOpt.Global -> Ctx -> Ctx
 forwardedValue g ctx =
@@ -887,7 +898,12 @@ forwardedValue g ctx =
             (\m ->
                 { m
                     | argRefsRewritten = m.argRefsRewritten + 1
-                    , byTarget = tally (TOpt.toComparableGlobal g) m.byTarget
+                    , byTarget =
+                        if ctx.reportOn then
+                            tally (TOpt.toComparableGlobal g) m.byTarget
+
+                        else
+                            m.byTarget
                 }
             )
                 ctx.metrics

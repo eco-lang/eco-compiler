@@ -1,12 +1,12 @@
 module Compiler.GenerateMlir.Context exposing
     ( Context, FuncSignature, PendingLambda, TypeRegistry, VarInfo
     , initContext, withInlineBodies, withEcoConfig, withCtorBySpec, withMapTemplates, withEntryMain, withFlagsSchema
-    , freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, ctxForSiblingRegion, ctxAfterBranchOp, resetDefinedSsaVars
+    , freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, ctxForSiblingRegion, ctxAfterBranchOp
     , getOrCreateTypeIdForMonoType, registerKernelCall
     , buildSignatures, signatureOf, kernelFuncSignatureFromType
     , KernelDeclInfo
     , registerKernelInstance
-    , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, withConstCtorBySpec, withCtorCensus, withReprInfo, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withConstThunkBySpec, withNullConsBySpec, withNullWordBySpec, withPsplitPromoted, withSretPromoted
+    , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref(..), withArity0BySpec, withCtorCensus, withReprInfo, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted
     )
 
 {-| MLIR code generation is a pure fold over each function's expression
@@ -19,8 +19,7 @@ The state falls into four kinds.
   - Counters. `freshVar` and `freshOpId` hand out the next SSA variable name
     (`%N`) and operation id (`opN`) from a counter.
   - Lexical scope. `varMappings` maps an Elm name to the SSA variable that
-    holds its value and that variable's MLIR type, and `definedSsaVars` is the
-    set of SSA variables visible at the current point. MLIR regions scope SSA
+    holds its value and that variable's MLIR type. MLIR regions scope SSA
     values: a value defined in one alternative of a branch is not visible in
     a sibling alternative, nor after the branch op. `ctxForSiblingRegion` and
     `ctxAfterBranchOp` carry the counters and accumulators forward across a
@@ -60,7 +59,7 @@ type before the type itself.
 
 # Names and scope
 
-@docs freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, ctxForSiblingRegion, ctxAfterBranchOp, resetDefinedSsaVars
+@docs freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, ctxForSiblingRegion, ctxAfterBranchOp
 
 
 # Type graph and kernel calls
@@ -85,7 +84,7 @@ type before the type itself.
 
 # Promotions and constant tables
 
-@docs PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec, SretInfo, freshSlotVars, residualResultType, closureResultType, withConstCtorBySpec, withCtorCensus, withReprInfo, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withConstThunkBySpec, withNullConsBySpec, withNullWordBySpec, withPsplitPromoted, withSretPromoted
+@docs PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec, SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref, withArity0BySpec, withCtorCensus, withReprInfo, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted
 
 -}
 
@@ -100,6 +99,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
 import Compiler.MonoOpt.MapTemplate as MapTemplate
 import Dict
+import Kv exposing (Kv)
 import Mlir.Mlir exposing (MlirOp, MlirType)
 import Set
 import System.Crash exposing (crash)
@@ -172,6 +172,22 @@ type alias SretInfo =
     }
 
 
+{-| What a reference to an arity-0 spec emits in place of a call.
+
+`NullWordRef` is the null word of the nullary constructor of a nullable type
+(HEAP_085); `NullConsRef` the tag of a nullary constructor or enum that is a
+null-cons constant; `ConstCtorRef` marks a nullary constructor that is a
+well-known constant (`Nothing`); `ConstThunkRef` carries the body of a
+constant thunk. A spec that several apply to gets the first in that order.
+
+-}
+type Arity0Ref
+    = NullWordRef Mono.NullWord
+    | NullConsRef Int
+    | ConstCtorRef
+    | ConstThunkRef Mono.MonoExpr
+
+
 {-| Gives each slot type a fresh SSA variable, in order, and returns the
 variables with their types.
 -}
@@ -192,7 +208,7 @@ freshSlotVars ctx slots =
 {-| Returns the context with the `$sret` result promotions installed, keyed
 by SpecId.
 -}
-withSretPromoted : Dict.Dict Int SretInfo -> Context -> Context
+withSretPromoted : Kv Int SretInfo -> Context -> Context
 withSretPromoted d ctx =
     { ctx | sretPromoted = d }
 
@@ -265,14 +281,10 @@ scalar-split values in scope, by name: tail-loop parameters, `$psplit`
 worker parameters and promoted let bindings. `sretTailLayout` is set only
 while the result of a `$sret` worker's body is generated.
 
-The three constant maps, `nullConsBySpec`, `constCtorBySpec` and
-`constThunkBySpec`, let a reference to an arity-0 spec emit its constant
-value, or the thunk's body, in place of a call; the spec's own function is
-still emitted. `nullConsBySpec` gives the tag of a nullary constructor or
-enum that is a null-cons constant, and `constCtorBySpec` the name of a
-nullary constructor that is a well-known constant such as `Nothing`.
-`nullWordBySpec`, consulted first, gives the null word of the nullary
-constructor of a nullable type.
+`arity0BySpec` lets a reference to an arity-0 spec emit its constant value,
+or a constant thunk's body, in place of a call; the spec's own function is
+still emitted. It holds one `Arity0Ref` per such spec (see there for which one
+a spec gets when several apply).
 
 An absent entry in `mapTemplates` means the `List.map` spec has no licence
 for the template; the table is empty when the `list.mapTemplate` setting is
@@ -299,17 +311,13 @@ type alias Context =
     , decoderExprs : Dict.Dict String Mono.MonoExpr -- let-bound expressions, by name, for decoder fusion
     , currentFuncName : String -- for crash messages only
     , localEvaluatorParams : Dict.Dict String (List MlirType) -- a local naming a known function -> its evaluator\'s parameter types
-    , definedSsaVars : Set.Set String
     , inlineBodies : Dict.Dict Int ( List ( Name.Name, Mono.MonoType ), Mono.MonoExpr )
-    , ctorBySpec : Dict.Dict Int Mono.CtorShape
-    , nullConsBySpec : Dict.Dict Int Int
-    , nullWordBySpec : Dict.Dict Int Mono.NullWord
-    , constThunkBySpec : Dict.Dict Int Mono.MonoExpr
-    , constCtorBySpec : Dict.Dict Int String
+    , ctorBySpec : Kv Int Mono.CtorShape
+    , arity0BySpec : Kv Int Arity0Ref
     , fwdRefdLetNames : Set.Set String
     , tailRecLetBody : Maybe Mono.MonoExpr
     , splitAggParams : Dict.Dict String SplitParamInfo
-    , sretPromoted : Dict.Dict Int SretInfo
+    , sretPromoted : Kv Int SretInfo
     , psplitPromoted : Dict.Dict Int PsplitInfo
     , sretTailLayout : Maybe Types.TupleLayout
     , sretTailCtor : Maybe Name.Name -- the constructor of a custom `$sret` result (S1), with `sretTailLayout`
@@ -393,17 +401,13 @@ initContext registry signatures initialCtorShapes =
     , decoderExprs = Dict.empty
     , currentFuncName = ""
     , localEvaluatorParams = Dict.empty
-    , definedSsaVars = Set.empty
     , inlineBodies = Dict.empty
-    , ctorBySpec = Dict.empty
-    , nullConsBySpec = Dict.empty
-    , nullWordBySpec = Dict.empty
-    , constCtorBySpec = Dict.empty
-    , constThunkBySpec = Dict.empty
+    , ctorBySpec = Kv.empty
+    , arity0BySpec = Kv.empty
     , fwdRefdLetNames = Set.empty
     , tailRecLetBody = Nothing
     , splitAggParams = Dict.empty
-    , sretPromoted = Dict.empty
+    , sretPromoted = Kv.empty
     , psplitPromoted = Dict.empty
     , sretTailLayout = Nothing
     , sretTailCtor = Nothing
@@ -436,43 +440,17 @@ withCtorCensus table ctx =
 {-| Returns the context with the constructor shape of each constructor spec
 installed, keyed by SpecId.
 -}
-withCtorBySpec : Dict.Dict Int Mono.CtorShape -> Context -> Context
+withCtorBySpec : Kv Int Mono.CtorShape -> Context -> Context
 withCtorBySpec d ctx =
     { ctx | ctorBySpec = d }
 
 
-{-| Returns the context with the null-cons constant map installed: for each
-nullary constructor or enum spec that is a null-cons constant, its tag.
+{-| Returns the context with the arity-0 constant table installed
+(`Arity0Ref`), keyed by SpecId.
 -}
-withNullConsBySpec : Dict.Dict Int Int -> Context -> Context
-withNullConsBySpec d ctx =
-    { ctx | nullConsBySpec = d }
-
-
-{-| Returns the context with the null-word map installed: for each nullary
-constructor spec of a nullable type, the type's null word (HEAP_085). A
-reference to such a spec takes this map before the null-cons and well-known
-constant maps.
--}
-withNullWordBySpec : Dict.Dict Int Mono.NullWord -> Context -> Context
-withNullWordBySpec d ctx =
-    { ctx | nullWordBySpec = d }
-
-
-{-| Returns the context with the well-known constant map installed: for each
-nullary constructor spec that is a well-known constant, its constructor name.
--}
-withConstCtorBySpec : Dict.Dict Int String -> Context -> Context
-withConstCtorBySpec d ctx =
-    { ctx | constCtorBySpec = d }
-
-
-{-| Returns the context with the constant-thunk map installed: for each
-arity-0 spec admitted as a constant thunk, its body.
--}
-withConstThunkBySpec : Dict.Dict Int Mono.MonoExpr -> Context -> Context
-withConstThunkBySpec d ctx =
-    { ctx | constThunkBySpec = d }
+withArity0BySpec : Kv Int Arity0Ref -> Context -> Context
+withArity0BySpec d ctx =
+    { ctx | arity0BySpec = d }
 
 
 {-| Returns the context with the project configuration installed.
@@ -803,34 +781,30 @@ getOrCreateTypeIdForMonoType monoType ctx =
 
 {-| Returns the context in which to generate the next alternative region of
 a branch op: `afterPrevious`, the context after the previous alternative,
-with `varMappings`, `localEvaluatorParams` and `definedSsaVars` taken from
-`base`, the context before the branch op.
+with `varMappings` and `localEvaluatorParams` taken from `base`, the context
+before the branch op.
 -}
 ctxForSiblingRegion : Context -> Context -> Context
 ctxForSiblingRegion base afterPrevious =
     { afterPrevious
         | varMappings = base.varMappings
         , localEvaluatorParams = base.localEvaluatorParams
-        , definedSsaVars = base.definedSsaVars
     }
 
 
 {-| Returns the context in which to continue after a branch op: `afterBranch`,
 the context after its last alternative, with `varMappings` taken from `base`,
-the context before the op, and `definedSsaVars` set to that of `base` plus
-`resultVars`, the op's results. `localEvaluatorParams` is left as
-`afterBranch` has it.
+the context before the op. `localEvaluatorParams` is left as `afterBranch` has
+it.
 -}
-ctxAfterBranchOp : Context -> Context -> List String -> Context
-ctxAfterBranchOp base afterBranch resultVars =
+ctxAfterBranchOp : Context -> Context -> Context
+ctxAfterBranchOp base afterBranch =
     { afterBranch
         | varMappings = base.varMappings
-        , definedSsaVars = List.foldl Set.insert base.definedSsaVars resultVars
     }
 
 
-{-| Returns a new SSA variable name, and the context with it counted and
-recorded in `definedSsaVars`.
+{-| Returns a new SSA variable name, and the context with it counted.
 -}
 freshVar : Context -> ( String, Context )
 freshVar ctx =
@@ -839,7 +813,7 @@ freshVar ctx =
             "%" ++ String.fromInt ctx.nextVar
     in
     ( varName
-    , { ctx | nextVar = ctx.nextVar + 1, definedSsaVars = Set.insert varName ctx.definedSsaVars }
+    , { ctx | nextVar = ctx.nextVar + 1 }
     )
 
 
@@ -874,8 +848,7 @@ lookupVar ctx name =
                 )
 
 
-{-| Returns the context with `name` bound to `ssaVar` of type `mlirTy`, and
-`ssaVar` recorded in `definedSsaVars`.
+{-| Returns the context with `name` bound to `ssaVar` of type `mlirTy`.
 -}
 addVarMapping : String -> String -> MlirType -> Context -> Context
 addVarMapping name ssaVar mlirTy ctx =
@@ -886,15 +859,7 @@ addVarMapping name ssaVar mlirTy ctx =
             , mlirType = mlirTy
             }
     in
-    { ctx | varMappings = Dict.insert name info ctx.varMappings, definedSsaVars = Set.insert ssaVar ctx.definedSsaVars }
-
-
-{-| Returns the context with `definedSsaVars` set to exactly `initialVars`, as
-at the start of a new function.
--}
-resetDefinedSsaVars : List String -> Context -> Context
-resetDefinedSsaVars initialVars ctx =
-    { ctx | definedSsaVars = Set.fromList initialVars }
+    { ctx | varMappings = Dict.insert name info ctx.varMappings }
 
 
 {-| Returns the context with `expr` recorded as the expression bound to

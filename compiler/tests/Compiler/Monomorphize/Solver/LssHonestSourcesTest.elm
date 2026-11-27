@@ -70,6 +70,7 @@ import Compiler.Type.Type as Type
 import Compiler.Type.UnionFind as UF
 import Dict
 import Expect
+import Kv
 import Test exposing (Test)
 
 
@@ -226,7 +227,7 @@ gcMemberTable =
     in
     { t
         | sources =
-            Dict.insert 4
+            Kv.insert 4
                 (Engine.SourceGlobal (TOpt.Global (ModuleName.Canonical ( "author", "project" ) "Test") "target"))
                 t.sources
     }

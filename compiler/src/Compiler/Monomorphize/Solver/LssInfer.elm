@@ -1,8 +1,8 @@
 module Compiler.Monomorphize.Solver.LssInfer exposing
-    ( signatureFor, instantiateWithSignature
+    ( signatureFor, signatureForRef, instantiateWithSignature
     , injectLambdaMemberQualified, injectLambdaMemberQualifiedId, injectSpineMemberId
     , injectPapSuccessors, injectPapSuccessorsFrom, papMemberKey
-    , noteApplied, declaredArityOf, kernelAliasOf
+    , noteApplied, declaredArityOf, declaredArityOfRef, kernelAliasOf
     , canTypeArrowDepth, canTypeMentionsArrow
     )
 
@@ -69,7 +69,7 @@ arrows and the arity queries.
 
 # Signatures
 
-@docs signatureFor, instantiateWithSignature
+@docs signatureFor, signatureForRef, instantiateWithSignature
 
 
 # Member injection
@@ -80,7 +80,7 @@ arrows and the arity queries.
 
 # Flow and queries
 
-@docs noteApplied, declaredArityOf, kernelAliasOf
+@docs noteApplied, declaredArityOf, declaredArityOfRef, kernelAliasOf
 @docs canTypeArrowDepth, canTypeMentionsArrow
 
 -}
@@ -99,10 +99,11 @@ import Compiler.Monomorphize.Solver.Store as Store
 import Compiler.Type.Occurs as Occurs
 import Compiler.Type.State.IO as IO
 import Compiler.Type.UnionFind as UF
-import Data.HashMap as HashMap
+import Data.BitSet as BitSet
 import Data.Map as DMap
 import Data.NonEmptyList as NE
 import Dict as CoreDict exposing (Dict)
+import Kv
 import Maybe.Extra as Maybe
 
 
@@ -122,11 +123,22 @@ unit still being inferred aborts with an `EngineBug`.
 -}
 signatureFor : TOpt.Global -> Engine.S -> ( Engine.LssSignature, Engine.S )
 signatureFor global s0 =
-    let
-        gkey =
-            TOpt.toComparableGlobal global
-    in
-    case HashMap.get TOpt.globalHash (==) global s0.lssSignatures of
+    if not s0.env.lss.enabled then
+        -- Nothing is memoized with LSS off, so the global needs no id.
+        ( Engine.trivialSignature, s0 )
+
+    else
+        case Engine.globalRef global s0 of
+            ( ref, s1 ) ->
+                signatureForRef ref s1
+
+
+{-| Does what `signatureFor` does for a global whose id is already in hand
+(`Engine.globalRef`), so that a path that has the id need not look it up again.
+-}
+signatureForRef : Engine.GlobalRef -> Engine.S -> ( Engine.LssSignature, Engine.S )
+signatureForRef ref s0 =
+    case Engine.lssSignatureOf ref.id s0 of
         Just sig ->
             ( sig, s0 )
 
@@ -134,26 +146,39 @@ signatureFor global s0 =
             if not s0.env.lss.enabled then
                 ( Engine.trivialSignature, s0 )
 
-            else if HashMap.member TOpt.globalHash (==) global s0.lssInProgress then
-                Engine.crashFailure (EngineBug ("LssInfer.signatureFor re-entry on in-flight unit member: " ++ gkey))
+            else if BitSet.member ref.id s0.lssInProgress then
+                Engine.crashFailure (EngineBug ("LssInfer.signatureFor re-entry on in-flight unit member: " ++ TOpt.toComparableGlobal ref.g))
 
             else
-                case HashMap.get TOpt.globalHash (==) global s0.env.toptNodes of
+                case Engine.nodeOfId ref.id s0.env of
                     Just (TOpt.Link target) ->
                         -- A cycle member links to its group's handle, and
                         -- inferring the group memoizes every member's own
                         -- signature, which is preferred over the handle's.
                         case signatureFor target s0 of
                             ( sigTarget, s1 ) ->
-                                case HashMap.get TOpt.globalHash (==) global s1.lssSignatures of
+                                case Engine.lssSignatureOf ref.id s1 of
                                     Just own ->
                                         ( own, s1 )
 
                                     Nothing ->
-                                        ( sigTarget, { s1 | lssSignatures = HashMap.insert TOpt.globalHash (==) global sigTarget s1.lssSignatures } )
+                                        ( sigTarget, Engine.putLssSignature ref.id sigTarget s1 )
 
                     _ ->
-                        inferUnit global s0
+                        inferUnit ref s0
+
+
+{-| Tells whether `global` is a member of a unit whose signatures are being
+inferred. Every such global has an id, so one without is not.
+-}
+isInProgress : TOpt.Global -> Engine.S -> Bool
+isInProgress global s =
+    case Engine.globalIdOf global s of
+        Just id ->
+            BitSet.member id s.lssInProgress
+
+        Nothing ->
+            False
 
 
 {-| Loads `funcCanType` as a fresh instantiation and applies the signature of
@@ -232,7 +257,7 @@ injectLambdaMemberQualifiedId arity srcLam funcVar s0 =
         Just lamId ->
             case Engine.lambdaInstanceMemberId lamId s0 of
                 ( mid, s1 ) ->
-                    case CoreDict.get (Engine.srcLambdaKey lamId) s1.lssMemberTable.rootLamOf of
+                    case Kv.get (Engine.srcLambdaKey lamId) s1.lssMemberTable.rootLamOf of
                         Just g ->
                             case injectSpineMemberId 1 mid funcVar s1 of
                                 s2 ->
@@ -256,7 +281,7 @@ site go through this, so that both count the same arrows.
 -}
 sigSourceTypeFor : TOpt.Global -> Can.Type TypeIds.MVarId -> Engine.S -> Can.Type TypeIds.MVarId
 sigSourceTypeFor global fallbackType s =
-    case DMap.get TOpt.toComparableGlobal global s.env.annotations of
+    case Engine.annotationOf global s.env of
         Just (Can.Forall _ annoType) ->
             annoType
 
@@ -380,7 +405,6 @@ so the walk first binds these names to the first arrows of the loaded type.
 -}
 type alias UnitMember =
     { g : TOpt.Global
-    , gkey : String
     , sigType : Can.Type TypeIds.MVarId
     , body : Maybe (TOpt.Expr TypeIds.MVarId)
     , tailArgs : List Name
@@ -395,37 +419,58 @@ is not itself one of the members, a cycle group's handle, is given a trivial
 placeholder.
 
 -}
-inferUnit : TOpt.Global -> Engine.S -> ( Engine.LssSignature, Engine.S )
-inferUnit global s0 =
-    case resolveUnit global s0 of
+inferUnit : Engine.GlobalRef -> Engine.S -> ( Engine.LssSignature, Engine.S )
+inferUnit ref s0 =
+    case resolveUnit ref s0 of
         ( members, s1 ) ->
-            let
-                s2 =
-                    { s1 | lssInProgress = HashMap.insert TOpt.globalHash (==) global () (List.foldl (\m acc -> HashMap.insert TOpt.globalHash (==) m.g () acc) s1.lssInProgress members) }
-            in
-            -- Callee signatures are computed before entering the scratch
-            -- store, so that no inference runs inside it.
-            case preResolveCallees members s2 of
-                s3 ->
-                    case Engine.withScratchStore (inferUnitInScratch members) s3 of
-                        ( sigs, s4 ) ->
-                            let
-                                s5 =
-                                    { s4
-                                        | lssSignatures = List.foldl (\( k, sg ) acc -> HashMap.insert TOpt.globalHash (==) k sg acc) s4.lssSignatures sigs
-                                        , lssInProgress = HashMap.remove TOpt.globalHash (==) global (List.foldl (\m acc -> HashMap.remove TOpt.globalHash (==) m.g acc) s4.lssInProgress members)
-                                    }
-                            in
-                            case List.filter (\( k, _ ) -> k == global) sigs of
-                                ( _, sig ) :: _ ->
-                                    ( sig, s5 )
-
-                                [] ->
+            case memberIds members s1 of
+                ( unitIds, s1b ) ->
+                    let
+                        s2 =
+                            { s1b | lssInProgress = List.foldl BitSet.insertGrowing (BitSet.insertGrowing ref.id s1b.lssInProgress) unitIds }
+                    in
+                    -- Callee signatures are computed before entering the scratch
+                    -- store, so that no inference runs inside it.
+                    case preResolveCallees unitIds members s2 of
+                        s3 ->
+                            case Engine.withScratchStore (inferUnitInScratch members) s3 of
+                                ( sigs, s4 ) ->
                                     let
-                                        placeholder =
-                                            Engine.trivialSignature
+                                        s5 =
+                                            List.foldl
+                                                (\( k, sg ) acc ->
+                                                    case Engine.globalRef k acc of
+                                                        ( kRef, acc1 ) ->
+                                                            Engine.putLssSignature kRef.id sg acc1
+                                                )
+                                                { s4 | lssInProgress = List.foldl BitSet.remove (BitSet.remove ref.id s4.lssInProgress) unitIds }
+                                                sigs
                                     in
-                                    ( placeholder, { s5 | lssSignatures = HashMap.insert TOpt.globalHash (==) global placeholder s5.lssSignatures } )
+                                    case List.filter (\( k, _ ) -> k == ref.g) sigs of
+                                        ( _, sig ) :: _ ->
+                                            ( sig, s5 )
+
+                                        [] ->
+                                            let
+                                                placeholder =
+                                                    Engine.trivialSignature
+                                            in
+                                            ( placeholder, Engine.putLssSignature ref.id placeholder s5 )
+
+
+{-| Returns the ids of a unit's members, numbering any the run has not met
+(`Engine.globalRef`).
+-}
+memberIds : List UnitMember -> Engine.S -> ( List Int, Engine.S )
+memberIds members s0 =
+    List.foldl
+        (\m ( ids, acc ) ->
+            case Engine.globalRef m.g acc of
+                ( r, acc1 ) ->
+                    ( r.id :: ids, acc1 )
+        )
+        ( [], s0 )
+        members
 
 
 {-| Returns the members of the inference unit `global` belongs to: every value
@@ -436,9 +481,13 @@ A constructor, enum, box, manager, kernel, link or unknown global becomes a
 member with no body, which contributes nothing to its signature.
 
 -}
-resolveUnit : TOpt.Global -> Engine.S -> ( List UnitMember, Engine.S )
-resolveUnit ((TOpt.Global home _) as global) s0 =
-    case HashMap.get TOpt.globalHash (==) global s0.env.toptNodes of
+resolveUnit : Engine.GlobalRef -> Engine.S -> ( List UnitMember, Engine.S )
+resolveUnit ref s0 =
+    let
+        ((TOpt.Global home _) as global) =
+            ref.g
+    in
+    case Engine.nodeOfId ref.id s0.env of
         Nothing ->
             ( [ memberOf global Can.TUnit Nothing s0 ], s0 )
 
@@ -504,7 +553,6 @@ by `sigSourceTypeFor`.
 memberOf : TOpt.Global -> Can.Type TypeIds.MVarId -> Maybe (TOpt.Expr TypeIds.MVarId) -> Engine.S -> UnitMember
 memberOf g fallbackType body s =
     { g = g
-    , gkey = TOpt.toComparableGlobal g
     , sigType = sigSourceTypeFor g fallbackType s
     , body = body
     , tailArgs = []
@@ -512,14 +560,13 @@ memberOf g fallbackType body s =
 
 
 {-| Computes the signature of every global the unit's bodies reference, except
-the unit's own members and globals already memoized.
+the unit's own members, whose ids are `unitIds`, and globals already memoized.
+The referenced globals are visited in sorted order (`TOpt.toComparableGlobal`),
+because inferring a signature mints member ids.
 -}
-preResolveCallees : List UnitMember -> Engine.S -> Engine.S
-preResolveCallees members s0 =
+preResolveCallees : List Int -> List UnitMember -> Engine.S -> Engine.S
+preResolveCallees unitIds members s0 =
     let
-        unitKeys =
-            List.foldl (\m acc -> CoreDict.insert m.gkey () acc) CoreDict.empty members
-
         referenced =
             List.foldl
                 (\m acc ->
@@ -533,30 +580,33 @@ preResolveCallees members s0 =
                 CoreDict.empty
                 members
     in
-    preResolveGo unitKeys (CoreDict.values referenced) s0
+    preResolveGo unitIds (CoreDict.values referenced) s0
 
 
-{-| Computes the signature of each of `globals` that is neither in `unitKeys` nor
-already memoized.
+{-| Computes the signature of each of `globals` whose id is neither in `unitIds`
+nor already memoized.
 -}
-preResolveGo : Dict String () -> List TOpt.Global -> Engine.S -> Engine.S
-preResolveGo unitKeys globals s0 =
+preResolveGo : List Int -> List TOpt.Global -> Engine.S -> Engine.S
+preResolveGo unitIds globals s0 =
     case globals of
         [] ->
             s0
 
         g :: rest ->
-            let
-                k =
-                    TOpt.toComparableGlobal g
-            in
-            if CoreDict.member k unitKeys || HashMap.member TOpt.globalHash (==) g s0.lssSignatures then
-                preResolveGo unitKeys rest s0
+            case Engine.globalRef g s0 of
+                ( ref, s1 ) ->
+                    if List.member ref.id unitIds then
+                        preResolveGo unitIds rest s1
 
-            else
-                case signatureFor g s0 of
-                    ( _, s1 ) ->
-                        preResolveGo unitKeys rest s1
+                    else
+                        case Engine.lssSignatureOf ref.id s1 of
+                            Just _ ->
+                                preResolveGo unitIds rest s1
+
+                            Nothing ->
+                                case signatureForRef ref s1 of
+                                    ( _, s2 ) ->
+                                        preResolveGo unitIds rest s2
 
 
 {-| Adds to `acc` every global, enum, box and cycle member that `expr` references,
@@ -1608,7 +1658,7 @@ applyCalleeAt g funcFallbackType args meta s0 =
         srcType =
             sigSourceTypeFor g funcFallbackType s0
     in
-    if HashMap.member TOpt.globalHash (==) g s0.lssInProgress then
+    if isInProgress g s0 then
         case Store.loadTypeS srcType s0 of
             ( funcVar, s1 ) ->
                 case unifyCallShape funcVar args meta s1 of
@@ -1990,10 +2040,27 @@ definition with no parameters and an unknown global, gives 1.
 -}
 declaredArityOf : TOpt.Global -> Engine.S -> Int
 declaredArityOf ((TOpt.Global _ name) as g) s =
-    case HashMap.get TOpt.globalHash (==) g s.env.toptNodes of
+    declaredArityOfNode name (Engine.nodeOf g s.env) s
+
+
+{-| Does what `declaredArityOf` does for a global whose id is already in hand.
+-}
+declaredArityOfRef : Engine.GlobalRef -> Engine.S -> Int
+declaredArityOfRef ref s =
+    case ref.g of
+        TOpt.Global _ name ->
+            declaredArityOfNode name (Engine.nodeOfId ref.id s.env) s
+
+
+{-| Returns the declared arity of the global `name` whose node is `maybeNode`,
+following one `Link` to a cycle's node.
+-}
+declaredArityOfNode : Name -> Maybe (TOpt.Node TypeIds.MVarId) -> Engine.S -> Int
+declaredArityOfNode name maybeNode s =
+    case maybeNode of
         Just (TOpt.Link target) ->
             -- A cycle member links to its group's node, where its own definition is found by `name`.
-            nodeArity name (HashMap.get TOpt.globalHash (==) target s.env.toptNodes)
+            nodeArity name (Engine.nodeOf target s.env)
 
         node ->
             nodeArity name node
@@ -2123,7 +2190,7 @@ a reference to the kernel value.
 -}
 kernelAliasOf : TOpt.Global -> Engine.S -> Maybe ( Name, Name, Name )
 kernelAliasOf g s =
-    case HashMap.get TOpt.globalHash (==) g s.env.toptNodes of
+    case Engine.nodeOf g s.env of
         Just (TOpt.Define (TOpt.VarKernel _ kernelPrefix home name _) _ _) ->
             Just ( kernelPrefix, home, name )
 

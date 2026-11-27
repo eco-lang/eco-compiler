@@ -74,6 +74,7 @@ import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
 import Compiler.MonoOpt.MapTemplate as MapTemplate
 import Data.NonEmptyList as NE
 import Dict
+import Kv exposing (Kv)
 import Mlir.Bytecode.StreamEncode as StreamEncode
 import Mlir.Loc as Loc
 import Mlir.Mlir exposing (MlirOp, MlirType)
@@ -115,24 +116,40 @@ buildContext ecoConfig monoGraph0 =
 
         sretPromoted =
             buildSretPromoted ecoConfig ctorShapes ctorBySpec nodes
+
+        -- A spec in several of the arity-0 tables gets the first
+        -- `Ctx.Arity0Ref` alternative that applies: each table below
+        -- overwrites the ones before it. Each fold writes every key once, so
+        -- its order does not reach the result.
+        arity0BySpec =
+            let
+                thunks =
+                    Kv.map (\_ body -> Ctx.ConstThunkRef body)
+                        (ConstThunks.build ecoConfig.constThunks
+                            registry
+                            signatures
+                            nodes
+                            main
+                            nullConsBySpec
+                            constCtorBySpec
+                        )
+
+                withConstCtors =
+                    Kv.foldl (\specId _ acc -> Kv.insert specId Ctx.ConstCtorRef acc) thunks constCtorBySpec
+
+                withNullCons =
+                    Kv.foldl (\specId tag acc -> Kv.insert specId (Ctx.NullConsRef tag) acc) withConstCtors nullConsBySpec
+            in
+            Kv.foldl (\specId nullWord acc -> Kv.insert specId (Ctx.NullWordRef nullWord) acc)
+                withNullCons
+                (buildNullWordBySpec repr.nullable nodes)
     in
     Ctx.initContext registry signatures ctorShapes
         |> Ctx.withInlineBodies (MonoInlineSimplify.buildBodyLookup monoGraph0)
         |> Ctx.withEcoConfig ecoConfig
         |> Ctx.withFlagsSchema flagsSchema
         |> Ctx.withCtorBySpec ctorBySpec
-        |> Ctx.withNullConsBySpec nullConsBySpec
-        |> Ctx.withNullWordBySpec (buildNullWordBySpec repr.nullable nodes)
-        |> Ctx.withConstCtorBySpec constCtorBySpec
-        |> Ctx.withConstThunkBySpec
-            (ConstThunks.build ecoConfig.constThunks
-                registry
-                signatures
-                nodes
-                main
-                nullConsBySpec
-                constCtorBySpec
-            )
+        |> Ctx.withArity0BySpec arity0BySpec
         |> Ctx.withSretPromoted sretPromoted
         |> Ctx.withPsplitPromoted (buildPsplitPromoted ecoConfig ctorShapes ctorBySpec sretPromoted nodes)
         |> Ctx.withMapTemplates (MapTemplate.derive ecoConfig monoGraph0)
@@ -433,7 +450,7 @@ promoted too (`repr.sretCtors`, plans/constructor-representation-levels.md S1).
 -}
 type alias SretEnv =
     { ctorShapes : Mono.LayoutMap (List Mono.CtorShape)
-    , ctorBySpec : Dict.Dict Int Mono.CtorShape
+    , ctorBySpec : Kv Int Mono.CtorShape
     , ctors : Bool
     }
 
@@ -493,7 +510,7 @@ program's constructor specs to recognise the call.
 type alias SretKey =
     { slotTys : List MlirType
     , ctor : Maybe Name.Name
-    , ctorBySpec : Dict.Dict Int Mono.CtorShape
+    , ctorBySpec : Kv Int Mono.CtorShape
     }
 
 
@@ -512,7 +529,7 @@ sretCtorLeafOk : SretKey -> Mono.MonoExpr -> Bool
 sretCtorLeafOk key e =
     case ( key.ctor, e ) of
         ( Just ctorName, Mono.MonoCall _ (Mono.MonoVarGlobal _ sid _) args _ _ ) ->
-            case Dict.get sid key.ctorBySpec of
+            case Kv.get sid key.ctorBySpec of
                 Just shape ->
                     shape.name
                         == ctorName
@@ -561,10 +578,10 @@ that has a let-bound call site; if it does not settle in time, the least
 fixpoint grown from the base members is used instead.
 
 -}
-buildSretPromoted : Config.EcoConfig -> Mono.LayoutMap (List Mono.CtorShape) -> Dict.Dict Int Mono.CtorShape -> Array (Maybe Mono.MonoNode) -> Dict.Dict Int Ctx.SretInfo
+buildSretPromoted : Config.EcoConfig -> Mono.LayoutMap (List Mono.CtorShape) -> Kv Int Mono.CtorShape -> Array (Maybe Mono.MonoNode) -> Kv Int Ctx.SretInfo
 buildSretPromoted config ctorShapes ctorBySpec nodes =
     if not config.sretResults then
-        Dict.empty
+        Kv.empty
 
     else
         let
@@ -581,7 +598,7 @@ buildSretPromoted config ctorShapes ctorBySpec nodes =
                                         case sretInfoOf env (Ctx.closureResultType monoType) of
                                             Just info ->
                                                 if sretTailOk (keyOf env info) cbody then
-                                                    ( specId + 1, Dict.insert specId info acc )
+                                                    ( specId + 1, Kv.insert specId info acc )
 
                                                 else
                                                     ( specId + 1, acc )
@@ -596,7 +613,7 @@ buildSretPromoted config ctorShapes ctorBySpec nodes =
                                     case sretInfoOf env (Ctx.residualResultType (List.length tparams) monoType) of
                                         Just info ->
                                             if config.sretTailFuncs && sretTailFuncOk (keyOf env info) tbody then
-                                                ( specId + 1, Dict.insert specId info acc )
+                                                ( specId + 1, Kv.insert specId info acc )
 
                                             else
                                                 ( specId + 1, acc )
@@ -607,7 +624,7 @@ buildSretPromoted config ctorShapes ctorBySpec nodes =
                                 _ ->
                                     ( specId + 1, acc )
                         )
-                        ( 0, Dict.empty )
+                        ( 0, Kv.empty )
                         nodes
                     )
 
@@ -630,7 +647,16 @@ buildSretPromoted config ctorShapes ctorBySpec nodes =
                     nodes
 
             base =
-                Dict.filter (\specId _ -> Set.member specId calledInLetPosition) candidates
+                Kv.foldl
+                    (\specId _ acc ->
+                        if Set.member specId calledInLetPosition then
+                            acc
+
+                        else
+                            Kv.remove specId acc
+                    )
+                    candidates
+                    candidates
 
             -- The base members plus every define of the right shape with a
             -- let-bound call site, admitted without looking at its body.
@@ -640,10 +666,10 @@ buildSretPromoted config ctorShapes ctorBySpec nodes =
                         (\maybeNode ( specId, acc ) ->
                             case maybeNode of
                                 Just (Mono.MonoDefine (Mono.MonoClosure cinfo _ _) monoType) ->
-                                    if not (List.isEmpty cinfo.params) && Set.member specId calledInLetPosition && not (Dict.member specId acc) then
+                                    if not (List.isEmpty cinfo.params) && Set.member specId calledInLetPosition && not (Kv.member specId acc) then
                                         case sretInfoOf env (Ctx.closureResultType monoType) of
                                             Just info ->
-                                                ( specId + 1, Dict.insert specId info acc )
+                                                ( specId + 1, Kv.insert specId info acc )
 
                                             Nothing ->
                                                 ( specId + 1, acc )
@@ -692,19 +718,19 @@ A table left part-way through the drops may not be consistent, hence `Nothing`
 rather than the last table.
 
 -}
-sretFreshGreatest : SretEnv -> Array (Maybe Mono.MonoNode) -> Int -> Dict.Dict Int Ctx.SretInfo -> Maybe (Dict.Dict Int Ctx.SretInfo)
+sretFreshGreatest : SretEnv -> Array (Maybe Mono.MonoNode) -> Int -> Kv Int Ctx.SretInfo -> Maybe (Kv Int Ctx.SretInfo)
 sretFreshGreatest env nodes iter table =
     let
         ( _, dropped, next ) =
             Array.foldl
                 (\maybeNode ( sid, shrank, acc ) ->
-                    case ( maybeNode, Dict.get sid acc ) of
+                    case ( maybeNode, Kv.get sid acc ) of
                         ( Just (Mono.MonoDefine (Mono.MonoClosure _ cbody _) _), Just info ) ->
                             if sretFreshTailOk acc (keyOf env info) cbody then
                                 ( sid + 1, shrank, acc )
 
                             else
-                                ( sid + 1, True, Dict.remove sid acc )
+                                ( sid + 1, True, Kv.remove sid acc )
 
                         _ ->
                             ( sid + 1, shrank, acc )
@@ -732,7 +758,7 @@ Members are only added, and only when their call leaves are already members,
 so the table is consistent after any number of passes.
 
 -}
-sretFreshFixpoint : SretEnv -> Set.Set Int -> Array (Maybe Mono.MonoNode) -> Int -> Dict.Dict Int Ctx.SretInfo -> Dict.Dict Int Ctx.SretInfo
+sretFreshFixpoint : SretEnv -> Set.Set Int -> Array (Maybe Mono.MonoNode) -> Int -> Kv Int Ctx.SretInfo -> Kv Int Ctx.SretInfo
 sretFreshFixpoint env letPos nodes iter table =
     let
         -- The guard excludes members already in `acc`, so every insert adds one.
@@ -741,11 +767,11 @@ sretFreshFixpoint env letPos nodes iter table =
                 (\maybeNode ( sid, grew, acc ) ->
                     case maybeNode of
                         Just (Mono.MonoDefine (Mono.MonoClosure cinfo cbody _) monoType) ->
-                            if not (List.isEmpty cinfo.params) && not (Dict.member sid acc) && Set.member sid letPos then
+                            if not (List.isEmpty cinfo.params) && not (Kv.member sid acc) && Set.member sid letPos then
                                 case sretInfoOf env (Ctx.closureResultType monoType) of
                                     Just info ->
                                         if sretFreshTailOk acc (keyOf env info) cbody then
-                                            ( sid + 1, True, Dict.insert sid info acc )
+                                            ( sid + 1, True, Kv.insert sid info acc )
 
                                         else
                                             ( sid + 1, grew, acc )
@@ -773,7 +799,7 @@ sretFreshFixpoint env letPos nodes iter table =
 with slot types `slotTys` or a direct call to a member of `table` with those
 slot types. Any other leaf fails.
 -}
-sretFreshTailOk : Dict.Dict Int Ctx.SretInfo -> SretKey -> Mono.MonoExpr -> Bool
+sretFreshTailOk : Kv Int Ctx.SretInfo -> SretKey -> Mono.MonoExpr -> Bool
 sretFreshTailOk table key e =
     case e of
         Mono.MonoTupleCreate _ _ leafTy ->
@@ -781,7 +807,7 @@ sretFreshTailOk table key e =
 
         Mono.MonoCall _ (Mono.MonoVarGlobal _ sid _) _ _ _ ->
             sretCtorLeafOk key e
-                || (Dict.get sid table |> Maybe.map (\i -> ( Mono.tupleToList i.slotTypes, Maybe.map .name i.ctor ))) == Just ( key.slotTys, key.ctor )
+                || (Kv.get sid table |> Maybe.map (\i -> ( Mono.tupleToList i.slotTypes, Maybe.map .name i.ctor ))) == Just ( key.slotTys, key.ctor )
 
         Mono.MonoLet _ b _ ->
             sretFreshTailOk table key b
@@ -803,7 +829,7 @@ sretFreshTailOk table key e =
 {-| Applies `sretFreshTailOk` to every inline leaf of a `case` decision tree. A
 jump leaf passes here; its target is checked with the `case`'s jumps.
 -}
-sretFreshDeciderOk : Dict.Dict Int Ctx.SretInfo -> SretKey -> Mono.Decider Mono.MonoChoice -> Bool
+sretFreshDeciderOk : Kv Int Ctx.SretInfo -> SretKey -> Mono.Decider Mono.MonoChoice -> Bool
 sretFreshDeciderOk table key d =
     case d of
         Mono.Leaf (Mono.Inline e) ->
@@ -990,7 +1016,7 @@ A spec is a member when all of these hold:
 The table is computed by `psplitFixpoint`.
 
 -}
-buildPsplitPromoted : Config.EcoConfig -> Mono.LayoutMap (List Mono.CtorShape) -> Dict.Dict Int Mono.CtorShape -> Dict.Dict Int Ctx.SretInfo -> Array (Maybe Mono.MonoNode) -> Dict.Dict Int Ctx.PsplitInfo
+buildPsplitPromoted : Config.EcoConfig -> Mono.LayoutMap (List Mono.CtorShape) -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Array (Maybe Mono.MonoNode) -> Dict.Dict Int Ctx.PsplitInfo
 buildPsplitPromoted config ctorShapes ctorBySpec sretPromoted nodes =
     if not config.psplitParams then
         Dict.empty
@@ -1010,7 +1036,7 @@ the table grows from pass to pass. Code generation consults the same table, so
 it needs every member to qualify against the final one.
 
 -}
-psplitFixpoint : Mono.LayoutMap (List Mono.CtorShape) -> Dict.Dict Int Mono.CtorShape -> Dict.Dict Int Ctx.SretInfo -> Array (Maybe Mono.MonoNode) -> Int -> Dict.Dict Int Ctx.PsplitInfo -> Dict.Dict Int Ctx.PsplitInfo
+psplitFixpoint : Mono.LayoutMap (List Mono.CtorShape) -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Array (Maybe Mono.MonoNode) -> Int -> Dict.Dict Int Ctx.PsplitInfo -> Dict.Dict Int Ctx.PsplitInfo
 psplitFixpoint ctorShapes ctorBySpec sretPromoted nodes iter prev =
     let
         next =
@@ -1026,7 +1052,7 @@ psplitFixpoint ctorShapes ctorBySpec sretPromoted nodes iter prev =
 {-| Returns the members chosen by one pass of the parameter-promotion rule, judged
 against `prev`, the table from the pass before.
 -}
-psplitOnePass : Mono.LayoutMap (List Mono.CtorShape) -> Dict.Dict Int Mono.CtorShape -> Dict.Dict Int Ctx.SretInfo -> Array (Maybe Mono.MonoNode) -> Dict.Dict Int Ctx.PsplitInfo -> Dict.Dict Int Ctx.PsplitInfo
+psplitOnePass : Mono.LayoutMap (List Mono.CtorShape) -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Array (Maybe Mono.MonoNode) -> Dict.Dict Int Ctx.PsplitInfo -> Dict.Dict Int Ctx.PsplitInfo
 psplitOnePass ctorShapes ctorBySpec sretPromoted nodes prev =
     let
         planForParam ( name, monoTy ) body =
@@ -1073,7 +1099,7 @@ psplitOnePass ctorShapes ctorBySpec sretPromoted nodes prev =
                             Just (Mono.MonoDefine (Mono.MonoClosure cinfo cbody _) _) ->
                                 if
                                     not (List.isEmpty cinfo.params)
-                                        && not (Dict.member specId sretPromoted)
+                                        && not (Kv.member specId sretPromoted)
                                 then
                                     let
                                         plans =
@@ -1168,8 +1194,8 @@ generated.
 
 -}
 psplitScanExpr :
-    Dict.Dict Int Mono.CtorShape
-    -> Dict.Dict Int Ctx.SretInfo
+    Kv Int Mono.CtorShape
+    -> Kv Int Ctx.SretInfo
     -> Dict.Dict Int Ctx.PsplitInfo
     -> Mono.MonoExpr
     -> ( Dict.Dict String ( String, Int ), Set.Set Int )
@@ -1198,7 +1224,7 @@ psplitScanExpr ctorBySpec sretPromoted candidates e (( shapes, justified ) as ac
                             -- is bound as separate slots, so it counts too.
                             case rhs of
                                 Mono.MonoCall _ (Mono.MonoVarGlobal _ sid _) _ _ _ ->
-                                    Dict.get sid sretPromoted
+                                    Kv.get sid sretPromoted
                                         |> Maybe.map (\sinfo -> ( "t", Mono.tupleArity sinfo.layout.elements ))
 
                                 _ ->
@@ -1290,8 +1316,8 @@ psplitScanExpr ctorBySpec sretPromoted candidates e (( shapes, justified ) as ac
 {-| Applies `psplitScanExpr` to every inline leaf of a `case` decision tree.
 -}
 psplitScanDecider :
-    Dict.Dict Int Mono.CtorShape
-    -> Dict.Dict Int Ctx.SretInfo
+    Kv Int Mono.CtorShape
+    -> Kv Int Ctx.SretInfo
     -> Dict.Dict Int Ctx.PsplitInfo
     -> Mono.Decider Mono.MonoChoice
     -> ( Dict.Dict String ( String, Int ), Set.Set Int )
@@ -1325,7 +1351,7 @@ constructor call, a variable whose entry in `shapes` matches, or, for a tuple
 position, a direct call to a result-promoted function of the same arity. The
 last compares arity only.
 -}
-psplitSiteHit : Dict.Dict Int Mono.CtorShape -> Dict.Dict Int Ctx.SretInfo -> Dict.Dict String ( String, Int ) -> Ctx.PsplitInfo -> List Mono.MonoExpr -> Bool
+psplitSiteHit : Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Dict.Dict String ( String, Int ) -> Ctx.PsplitInfo -> List Mono.MonoExpr -> Bool
 psplitSiteHit ctorBySpec sretPromoted shapes info args =
     List.map2 Tuple.pair info.paramPlans args
         |> List.any
@@ -1344,7 +1370,7 @@ psplitSiteHit ctorBySpec sretPromoted shapes info args =
                                             |> Maybe.withDefault False
 
                                     Mono.MonoCall _ (Mono.MonoVarGlobal _ sid2 _) _ _ _ ->
-                                        case ( plan.spec, Dict.get sid2 sretPromoted ) of
+                                        case ( plan.spec, Kv.get sid2 sretPromoted ) of
                                             ( Ctx.SplitTuple layout, Just sinfo ) ->
                                                 Mono.tupleArity sinfo.layout.elements == Mono.tupleArity layout.elements
 
@@ -1362,14 +1388,14 @@ psplitSiteHit ctorBySpec sretPromoted shapes info args =
 {-| Returns the shape key of `e` when it is a tuple literal, or a call to a
 constructor in `ctorBySpec` passing all its fields; otherwise `Nothing`.
 -}
-psplitConstructShape : Dict.Dict Int Mono.CtorShape -> Mono.MonoExpr -> Maybe ( String, Int )
+psplitConstructShape : Kv Int Mono.CtorShape -> Mono.MonoExpr -> Maybe ( String, Int )
 psplitConstructShape ctorBySpec e =
     case e of
         Mono.MonoTupleCreate _ es _ ->
             Just ( "t", Mono.tupleArity es )
 
         Mono.MonoCall _ (Mono.MonoVarGlobal _ sid _) cargs _ _ ->
-            case Dict.get sid ctorBySpec of
+            case Kv.get sid ctorBySpec of
                 Just shape ->
                     if List.length cargs == List.length shape.fieldTypes then
                         Just ( "c:" ++ shape.name, List.length cargs )
@@ -1400,19 +1426,19 @@ psplitShapeMatches plan ( tag, n ) =
 {-| Returns the shape of every `MonoCtor` node (enum nodes are not included), by
 SpecId.
 -}
-buildCtorBySpec : Array (Maybe Mono.MonoNode) -> Dict.Dict Int Mono.CtorShape
+buildCtorBySpec : Array (Maybe Mono.MonoNode) -> Kv Int Mono.CtorShape
 buildCtorBySpec nodes =
     Tuple.second
         (Array.foldl
             (\maybeNode ( specId, acc ) ->
                 case maybeNode of
                     Just (Mono.MonoCtor _ shape _) ->
-                        ( specId + 1, Dict.insert specId shape acc )
+                        ( specId + 1, Kv.insert specId shape acc )
 
                     _ ->
                         ( specId + 1, acc )
             )
-            ( 0, Dict.empty )
+            ( 0, Kv.empty )
             nodes
         )
 
@@ -1441,7 +1467,7 @@ all the same. `Nothing` is never an enum (`Maybe` has `Just a`), so only
 constructor nodes are looked at.
 
 -}
-buildConstCtorBySpec : Array (Maybe Mono.MonoNode) -> Dict.Dict Int String
+buildConstCtorBySpec : Array (Maybe Mono.MonoNode) -> Kv Int String
 buildConstCtorBySpec nodes =
     Tuple.second
         (Array.foldl
@@ -1450,7 +1476,7 @@ buildConstCtorBySpec nodes =
                 , case maybeNode of
                     Just (Mono.MonoCtor home shape _) ->
                         if List.isEmpty shape.fieldTypes && isMaybeNothing home shape.name then
-                            Dict.insert specId "Nothing" acc
+                            Kv.insert specId "Nothing" acc
 
                         else
                             acc
@@ -1459,7 +1485,7 @@ buildConstCtorBySpec nodes =
                         acc
                 )
             )
-            ( 0, Dict.empty )
+            ( 0, Kv.empty )
             nodes
         )
 
@@ -1467,7 +1493,7 @@ buildConstCtorBySpec nodes =
 {-| The null word of each nullary constructor spec whose type is nullable
 (`repr.nullable`), by SpecId.
 -}
-buildNullWordBySpec : Mono.LayoutMap Mono.NullableInfo -> Array (Maybe Mono.MonoNode) -> Dict.Dict Int Mono.NullWord
+buildNullWordBySpec : Mono.LayoutMap Mono.NullableInfo -> Array (Maybe Mono.MonoNode) -> Kv Int Mono.NullWord
 buildNullWordBySpec nullable nodes =
     Tuple.second
         (Array.foldl
@@ -1477,7 +1503,7 @@ buildNullWordBySpec nullable nodes =
                     Just (Mono.MonoCtor _ shape t) ->
                         case ( shape.fieldTypes, Mono.layoutMapGet t nullable ) of
                             ( [], Just info ) ->
-                                Dict.insert specId info.nullWord acc
+                                Kv.insert specId info.nullWord acc
 
                             _ ->
                                 acc
@@ -1486,7 +1512,7 @@ buildNullWordBySpec nullable nodes =
                         acc
                 )
             )
-            ( 0, Dict.empty )
+            ( 0, Kv.empty )
             nodes
         )
 
@@ -1510,7 +1536,7 @@ The tag is taken from the node as it is. Whether it fits in a null-cons
 constant is not checked here.
 
 -}
-buildNullConsBySpec : Array (Maybe Mono.MonoNode) -> Dict.Dict Int Int
+buildNullConsBySpec : Array (Maybe Mono.MonoNode) -> Kv Int Int
 buildNullConsBySpec nodes =
     Tuple.second
         (Array.foldl
@@ -1519,19 +1545,19 @@ buildNullConsBySpec nodes =
                 , case maybeNode of
                     Just (Mono.MonoCtor home shape _) ->
                         if List.isEmpty shape.fieldTypes && CtorTag.embedsAsNullCons home shape.name then
-                            Dict.insert specId shape.tag acc
+                            Kv.insert specId shape.tag acc
 
                         else
                             acc
 
                     Just (Mono.MonoEnum _ _ tag _) ->
-                        Dict.insert specId tag acc
+                        Kv.insert specId tag acc
 
                     _ ->
                         acc
                 )
             )
-            ( 0, Dict.empty )
+            ( 0, Kv.empty )
             nodes
         )
 

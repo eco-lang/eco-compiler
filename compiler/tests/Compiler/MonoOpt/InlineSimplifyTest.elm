@@ -14,6 +14,10 @@ inliner is then called with `Config.default.inline`. The tests establish:
   - two nested `let`s that bind 1 and 2 and return 3: `letEliminations` is at
     least 2.
 
+With `report` on, the identity fixture's inline is attributed in
+`inlinedByCallee` and `inlineSourceSites`; with it off both maps are empty,
+while `inlineCount` and the optimized graph equal the report-on run's.
+
 A `runToMono` error fails the test with its message. Over the standard
 catalogue, `TestLogic.GlobalOpt.MonoInlineSimplifyTest` checks the inliner's
 output for dangling SpecIds and orphaned tail calls; the catalogue holds
@@ -43,6 +47,7 @@ import Compiler.AST.SourceBuilder
 import Compiler.Config as Config
 import Compiler.IR.Source as Src
 import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
+import Dict
 import Expect
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
@@ -66,7 +71,43 @@ suite =
         , Test.test "both nested let bindings are eliminated" <|
             \_ ->
                 expectMetric "letEliminations" .letEliminations 2 nestedLetModule
+        , Test.test "the per-callee maps are filled only with report on" <|
+            \_ ->
+                expectReportGated simpleIdentityModule
         ]
+
+
+{-| Runs the inliner on the graph `runToMono` makes from `srcModule` with
+`report` on and off, and passes when the report-on run fills
+`inlinedByCallee` and `inlineSourceSites`, the report-off run leaves both
+empty, and the two runs agree on `inlineCount` and on the optimized graph.
+-}
+expectReportGated : Src.Module -> Expect.Expectation
+expectReportGated srcModule =
+    case Pipeline.runToMono srcModule of
+        Err msg ->
+            Expect.fail ("Failed to create MonoGraph: " ++ msg)
+
+        Ok { monoGraph } ->
+            let
+                inlineConfig =
+                    Config.default.inline
+
+                ( graphOn, metricsOn ) =
+                    MonoInlineSimplify.optimize { inlineConfig | report = True } monoGraph
+
+                ( graphOff, metricsOff ) =
+                    MonoInlineSimplify.optimize { inlineConfig | report = False } monoGraph
+            in
+            Expect.all
+                [ \_ -> Expect.equal False (Dict.isEmpty metricsOn.inlinedByCallee)
+                , \_ -> Expect.equal False (Dict.isEmpty metricsOn.inlineSourceSites)
+                , \_ -> Expect.equal True (Dict.isEmpty metricsOff.inlinedByCallee)
+                , \_ -> Expect.equal True (Dict.isEmpty metricsOff.inlineSourceSites)
+                , \_ -> Expect.equal metricsOn.inlineCount metricsOff.inlineCount
+                , \_ -> Expect.equal True (graphOn == graphOff)
+                ]
+                ()
 
 
 {-| Runs the inliner on the graph `runToMono` makes from `srcModule`, and

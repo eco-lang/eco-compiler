@@ -1,7 +1,7 @@
 module Compiler.Monomorphize.Solver.Store exposing
     ( loadType, unifyStep, zonkToMono
     , rezonkSettled
-    , LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundHash, groundNoArrowWith, loadTypeC, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
+    , LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
     )
 
 {-| The solver engine specializes a definition by unifying types in a union-find
@@ -61,7 +61,7 @@ written and read, and two replays (`rezonkSettled`, and `qShadowCensus` with
 
 @docs loadType, unifyStep, zonkToMono
 @docs rezonkSettled
-@docs LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundHash, groundNoArrowWith, loadTypeC, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
+@docs LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
 
 -}
 
@@ -79,9 +79,8 @@ import Compiler.Type.State.IO as IO
 import Compiler.Type.Type as Type
 import Compiler.Type.Unify as Unify
 import Compiler.Type.UnionFind as UF
-import Data.HashMap as HashMap
 import Dict
-import Eco.Hash
+import Kv exposing (Kv)
 import Maybe.Extra as Maybe
 
 
@@ -109,8 +108,8 @@ type alias LoadCtx =
     , arrowMemo : Dict.Dict Int Vars.Variable -- arrow key -> its set slot, never the arrow node
     , censusOn : Bool -- `lss.report`; gates `arrowOfSlot` only
     , arrowOfSlot : Dict.Dict Int Int -- set slot Point key -> arrow key, for the census
-    , groundLoads : HashMap.HashMap Engine.AliasKey Vars.FlatType -- ground alias instantiation -> root content of its first load in this store
-    , aliasMemo : HashMap.HashMap Engine.AliasKey Engine.AliasVerdict -- the run's alias verdicts; read only here
+    , groundLoads : Kv Engine.AliasKey Vars.FlatType -- ground alias instantiation -> root content of its first load in this store
+    , aliasMemo : Kv Engine.AliasKey Engine.AliasVerdict -- the run's alias verdicts; read only here
     }
 
 
@@ -431,14 +430,14 @@ loadTypeC superStatic canType c0 =
                     loadAliasPlainC superStatic args aliasType c0
 
                 Just key ->
-                    case HashMap.get Engine.aliasKeyHash Engine.aliasKeyEq key c0.groundLoads of
+                    case Kv.get key c0.groundLoads of
                         Just flat ->
                             structC flat c0
 
                         Nothing ->
                             let
                                 eligible =
-                                    case HashMap.get Engine.aliasKeyHash Engine.aliasKeyEq key c0.aliasMemo of
+                                    case Kv.get key c0.aliasMemo of
                                         Just (Engine.AliasGround _) ->
                                             True
 
@@ -465,7 +464,7 @@ loadTypeC superStatic canType c0 =
                                     Vars.Structure flat ->
                                         ( p
                                         , { c1
-                                            | groundLoads = HashMap.insert Engine.aliasKeyHash Engine.aliasKeyEq key flat c1.groundLoads
+                                            | groundLoads = Kv.insert key flat c1.groundLoads
                                           }
                                         )
 
@@ -3311,7 +3310,7 @@ classifyGo topKind s aliasSubst canType =
                             ( t, s1 )
 
                 Just key ->
-                    case HashMap.get Engine.aliasKeyHash Engine.aliasKeyEq key s.monoMemo.aliasMemo of
+                    case Kv.get key s.monoMemo.aliasMemo of
                         Just (Engine.AliasGround mono) ->
                             ( mono, s )
 
@@ -3359,101 +3358,44 @@ classifyAliasPlain topKind s aliasSubst args aliasType =
 -- ====== GROUND, ARROW-FREE ALIAS SUBTREES ======
 
 
-{-| Mixes `x` into the hash `h`, giving a value in `[0, 2^26)`, by the same
-formula as `Mono.mixHash`.
--}
-mix : Int -> Int -> Int
-mix h x =
-    modBy 67108864 (h * 33 + modBy 67108864 x + 7)
+{-| Tells whether a type is ground and arrow-free: it has no type variable, no
+arrow and no open record.
 
-
-{-| Returns a structural hash in `[0, 2^26)` for a type that is ground and
-arrow-free, and `-1` for one with a type variable, an arrow or an open record.
-
-Through a `Filled` alias only the body is examined, and the hash is the body's.
-Through a `Holey` alias the arguments are hashed together with the alias's
-module and name, and the body is checked only for arrows: its type variables are
-the alias's parameters, and an open record in it is accepted too. Names are
-hashed with `Eco.Hash.string`, whose results are never negative, so `-1` stays
-distinguishable. This is a hash, not a key: different types can share one.
+Through a `Filled` alias only the body is examined. Through a `Holey` alias the
+arguments must be ground and arrow-free, and the body is checked only for
+arrows: its type variables are the alias's parameters, and an open record in it
+is accepted too.
 
 -}
-groundHash : Can.Type TypeIds.MVarId -> Int
-groundHash t =
+isGroundNoArrow : Can.Type TypeIds.MVarId -> Bool
+isGroundNoArrow t =
     case t of
         Can.TVar _ ->
-            -1
+            False
 
         Can.TLambda _ _ _ ->
-            -1
+            False
 
         Can.TUnit ->
-            1
+            True
 
-        Can.TType (ModuleName.Canonical _ modName) name args ->
-            groundHashList (mix (mix (mix 2 (Eco.Hash.string modName)) (Eco.Hash.string name)) (List.length args)) args
+        Can.TType _ _ args ->
+            List.all isGroundNoArrow args
 
         Can.TTuple a b rest ->
-            groundHashList (mix 3 (List.length (Maybe.toList rest))) (a :: b :: Maybe.toList rest)
+            isGroundNoArrow a && isGroundNoArrow b && Maybe.unwrap True isGroundNoArrow rest
 
         Can.TRecord _ (Just _) ->
-            -1
+            False
 
         Can.TRecord fields Nothing ->
-            -- A negative accumulator is kept for the remaining fields.
-            Dict.foldl
-                (\k (Can.FieldType _ ft) h ->
-                    if h < 0 then
-                        h
-
-                    else
-                        let
-                            hf =
-                                groundHash ft
-                        in
-                        if hf < 0 then
-                            -1
-
-                        else
-                            mix (mix h (Eco.Hash.string k)) hf
-                )
-                (mix 4 (Dict.size fields))
-                fields
+            Dict.foldl (\_ (Can.FieldType _ ft) ok -> ok && isGroundNoArrow ft) True fields
 
         Can.TAlias _ _ _ (Can.Filled inner) ->
-            groundHash inner
+            isGroundNoArrow inner
 
-        Can.TAlias (ModuleName.Canonical _ modName) name args (Can.Holey inner) ->
-            let
-                h =
-                    groundHashList (mix (mix 5 (Eco.Hash.string modName)) (Eco.Hash.string name)) (List.map Tuple.second args)
-            in
-            if h < 0 || not (noArrowBody inner) then
-                -1
-
-            else
-                h
-
-
-{-| Mixes the hashes of `ts` into `h` in order, giving `-1` as soon as one of
-them is `-1`.
--}
-groundHashList : Int -> List (Can.Type TypeIds.MVarId) -> Int
-groundHashList h ts =
-    case ts of
-        [] ->
-            h
-
-        t :: rest ->
-            let
-                ht =
-                    groundHash t
-            in
-            if ht < 0 then
-                -1
-
-            else
-                groundHashList (mix h ht) rest
+        Can.TAlias _ _ args (Can.Holey inner) ->
+            List.all (\( _, at ) -> isGroundNoArrow at) args && noArrowBody inner
 
 
 {-| Tells whether a type contains no arrow. Type variables and open records are
@@ -3491,41 +3433,32 @@ noArrowBody t =
 argument has a type variable, an arrow or an open record.
 
 Only the arguments are examined; whether the body qualifies is
-`aliasBodyEligible`'s question. The key's hash mixes only the lengths of the
-home's author, project and module names, so it separates homes poorly;
-`Engine.aliasKeyEq` compares the home in full.
+`aliasBodyEligible`'s question.
 
 -}
 aliasKeyOf : ModuleName.Canonical -> String -> List ( TypeIds.MVarId, Can.Type TypeIds.MVarId ) -> Maybe Engine.AliasKey
-aliasKeyOf ((ModuleName.Canonical ( author, project ) modName) as home) name args =
+aliasKeyOf home name args =
     let
         argTypes =
             List.map Tuple.second args
-
-        h0 =
-            mix (mix (mix (mix 6 (String.length author)) (String.length project)) (String.length modName))
-                (Eco.Hash.string name)
-
-        h =
-            groundHashList h0 argTypes
     in
-    if h < 0 then
-        Nothing
+    if List.all isGroundNoArrow argTypes then
+        Just { home = home, name = name, args = argTypes }
 
     else
-        Just { hash = h, home = home, name = name, args = argTypes }
+        Nothing
 
 
 {-| Tells whether an alias's body qualifies an instantiation for the
-ground-alias memos: a `Filled` body must be ground and arrow-free in the sense
-of `groundHash`, and a `Holey` body need only contain no arrow, since its type
-variables and open records are parameters.
+ground-alias memos: a `Filled` body must be ground and arrow-free
+(`isGroundNoArrow`), and a `Holey` body need only contain no arrow, since its
+type variables and open records are parameters.
 -}
 aliasBodyEligible : Can.AliasType TypeIds.MVarId -> Bool
 aliasBodyEligible aliasType =
     case aliasType of
         Can.Filled inner ->
-            groundHash inner >= 0
+            isGroundNoArrow inner
 
         Can.Holey inner ->
             noArrowBody inner
@@ -3536,7 +3469,7 @@ ground, arrow-free arguments (as `aliasKeyOf` decides), then is answered from
 the run's alias verdicts in `aliasMemo` when it has one and by checking the
 alias's body otherwise.
 -}
-groundNoArrowWith : HashMap.HashMap Engine.AliasKey Engine.AliasVerdict -> Can.Type TypeIds.MVarId -> Bool
+groundNoArrowWith : Kv Engine.AliasKey Engine.AliasVerdict -> Can.Type TypeIds.MVarId -> Bool
 groundNoArrowWith aliasMemo t =
     case t of
         Can.TAlias home name args aliasType ->
@@ -3545,7 +3478,7 @@ groundNoArrowWith aliasMemo t =
                     False
 
                 Just key ->
-                    case HashMap.get Engine.aliasKeyHash Engine.aliasKeyEq key aliasMemo of
+                    case Kv.get key aliasMemo of
                         Just (Engine.AliasGround _) ->
                             True
 

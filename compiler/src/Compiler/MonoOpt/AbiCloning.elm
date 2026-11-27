@@ -125,7 +125,7 @@ ids. `blockedMembers` lists the blocked members in ascending order, each with
 the adopted closure that blocked it, or `Nothing` when the graph listed it as
 blocked.
 
-Always collected as well: `declineByMember` counts the declines at each member
+Collected only when the pass runs with `report`: `declineByMember` counts the declines at each member
 in the index (one with instances, or one that is blocked), and `memberReps`
 gives the group representatives of the members appearing there or in a set of
 several members. `multiSetSiteHist` counts sites by the size of a set that is
@@ -696,13 +696,15 @@ type alias StampCtx =
     , memberKinds : Dict Int String -- the graph's lssMemberKinds
     , srcIndex : Dict Int (List (Maybe Int)) -- empty off census; see collectSrcIndex
     , census : Bool
+    , report : Bool -- fill the six report tallies of `AbiCloningStats`
     }
 
 
 {-| Stamps every call through a closure value whose target it can prove, as the
 module docstring describes, and returns the new graph with the statistics.
-`census` turns on the tallies in `AbiCloningStats.instQual`; it changes no
-stamping decision.
+`census` turns on the tallies in `AbiCloningStats.instQual`, and `report` the
+per-member and per-shape tallies the LSS report prints (`declineByMember`
+through `varSiteShapes`); neither changes a stamping decision.
 
 The graph is returned unchanged, with every count zero, when it has no closure,
 no member listed in `lssBlockedMembers` and no entry in `lssMemberOrigins`.
@@ -710,8 +712,8 @@ Otherwise every node is walked, and a node with no singleton site is returned
 as it was.
 
 -}
-abiCloningPass : Bool -> Mono.MonoGraph -> ( Mono.MonoGraph, AbiCloningStats )
-abiCloningPass census ((Mono.MonoGraph record) as graph) =
+abiCloningPass : Bool -> Bool -> Mono.MonoGraph -> ( Mono.MonoGraph, AbiCloningStats )
+abiCloningPass census report ((Mono.MonoGraph record) as graph) =
     let
         -- Members the graph lists as blocked replace whatever the walk found.
         index =
@@ -807,6 +809,7 @@ abiCloningPass census ((Mono.MonoGraph record) as graph) =
                       , origins = record.lssMemberOrigins
                       , specsByGlobal = specsByGlobal
                       , census = census
+                      , report = report
                       , hostGlobal = "?"
                       , hostSpecId = -1
                       , specNodes = record.nodes
@@ -1505,13 +1508,18 @@ stampSingletonCall index ctx region func args resultType callInfo m fargs fret =
                     ( Mono.MonoCall region func args resultType callInfo
                     , noteSite m
                         reason
-                        { ctxB
-                            | stats =
-                                { statsB
-                                    | declineByMember = bumpDict m statsB.declineByMember
-                                    , memberReps = Dict.insert m (memberRepsOf memberInfo) statsB.memberReps
-                                }
-                        }
+                        (if ctxB.report then
+                            { ctxB
+                                | stats =
+                                    { statsB
+                                        | declineByMember = bumpDict m statsB.declineByMember
+                                        , memberReps = Dict.insert m (memberRepsOf memberInfo) statsB.memberReps
+                                    }
+                            }
+
+                         else
+                            ctxB
+                        )
                     )
 
         Nothing ->
@@ -1631,21 +1639,25 @@ stampUnresolvedCall index ctx region func args resultType callInfo anno =
                     ctx.stats
 
                 statsMembers =
-                    List.foldl
-                        (\mid acc ->
-                            { acc
-                                | multiSetMembers = bumpDict mid acc.multiSetMembers
-                                , memberReps =
-                                    case Dict.get mid index of
-                                        Just mi ->
-                                            Dict.insert mid (memberRepsOf mi) acc.memberReps
+                    if not ctx.report then
+                        stats0
 
-                                        Nothing ->
-                                            acc.memberReps
-                            }
-                        )
-                        { stats0 | multiSetSiteHist = bumpDict (List.length ms) stats0.multiSetSiteHist }
-                        ms
+                    else
+                        List.foldl
+                            (\mid acc ->
+                                { acc
+                                    | multiSetMembers = bumpDict mid acc.multiSetMembers
+                                    , memberReps =
+                                        case Dict.get mid index of
+                                            Just mi ->
+                                                Dict.insert mid (memberRepsOf mi) acc.memberReps
+
+                                            Nothing ->
+                                                acc.memberReps
+                                }
+                            )
+                            { stats0 | multiSetSiteHist = bumpDict (List.length ms) stats0.multiSetSiteHist }
+                            ms
 
                 statsSites =
                     noteMultiSite ctx.memberKinds ctx.census ms statsMembers
@@ -1660,7 +1672,11 @@ stampUnresolvedCall index ctx region func args resultType callInfo anno =
                     ctx.stats
             in
             ( Mono.MonoCall region func args resultType callInfo
-            , { ctx | stats = { stats0 | topSiteShapes = bumpDictStr (calleeShape func) stats0.topSiteShapes } }
+            , if ctx.report then
+                { ctx | stats = { stats0 | topSiteShapes = bumpDictStr (calleeShape func) stats0.topSiteShapes } }
+
+              else
+                ctx
             )
 
         Mono.LPartial _ ->
@@ -1683,7 +1699,11 @@ stampUnresolvedCall index ctx region func args resultType callInfo anno =
                     ctx.stats
             in
             ( Mono.MonoCall region func args resultType callInfo
-            , { ctx | stats = { stats0 | varSiteShapes = bumpDictStr (calleeShape func) stats0.varSiteShapes } }
+            , if ctx.report then
+                { ctx | stats = { stats0 | varSiteShapes = bumpDictStr (calleeShape func) stats0.varSiteShapes } }
+
+              else
+                ctx
             )
 
 
@@ -2178,40 +2198,51 @@ resolveRepresentative calleeType fargs fret argCount memberInfo =
                 resolveStagedFirstStage fargs fret memberInfo
 
     else
-        case Dict.get (siteFingerprint fargs fret) memberInfo.buckets of
-            Nothing ->
-                resolvePapSuffix fargs fret argCount memberInfo bumpShapeBucketMiss
+        -- Every group whose representative matches the site exactly is filed
+        -- in the site's own bucket: `eqLayout` implies equal
+        -- `shallowLayoutKey`s (tests/Compiler/IR/MonoTest.elm), so equal
+        -- `siteFingerprint`s. Scanning every bucket in key order therefore finds
+        -- the same first match as scanning the site's bucket, without building
+        -- the site's key; it is built only on a miss, to count it.
+        case resolveInGroups fargs fret argCount (List.concat (Dict.values memberInfo.buckets)) of
+            Just resolution ->
+                resolution
 
-            Just groups ->
-                resolveInGroups fargs fret argCount groups memberInfo
+            Nothing ->
+                if Dict.member (siteFingerprint fargs fret) memberInfo.buckets then
+                    resolvePapSuffix fargs fret argCount memberInfo bumpShapeLayout
+
+                else
+                    resolvePapSuffix fargs fret argCount memberInfo bumpShapeBucketMiss
 
 
 {-| Returns the verdict for the first group in `groups` whose representative has
-exactly the site's parameter and return layout. When none has, it looks for a
-partial application, and a failure there is counted in `declinedShapeLayout`.
+exactly the site's parameter and return layout, or `Nothing` when none has.
 -}
-resolveInGroups : List Mono.MonoType -> Mono.MonoType -> Int -> List LayoutGroup -> MemberInfo -> Resolution
-resolveInGroups fargs fret argCount groups memberInfo =
+resolveInGroups : List Mono.MonoType -> Mono.MonoType -> Int -> List LayoutGroup -> Maybe Resolution
+resolveInGroups fargs fret argCount groups =
     case groups of
         [] ->
-            resolvePapSuffix fargs fret argCount memberInfo bumpShapeLayout
+            Nothing
 
         g :: rest ->
             if g.paramCount == argCount && eqLayoutLists g.rep.paramTypes fargs && Mono.eqLayout g.rep.returnType fret then
-                if not g.charFree then
-                    Decline "char" bumpShapeChar
+                Just
+                    (if not g.charFree then
+                        Decline "char" bumpShapeChar
 
-                else if not g.unanimous then
-                    Decline "abiMismatch" bumpAbiMismatch
+                     else if not g.unanimous then
+                        Decline "abiMismatch" bumpAbiMismatch
 
-                else if g.fpUnanimous then
-                    Stamp g.rep
+                     else if g.fpUnanimous then
+                        Stamp g.rep
 
-                else
-                    Decline "bodyMismatch" bumpBodyMismatch
+                     else
+                        Decline "bodyMismatch" bumpBodyMismatch
+                    )
 
             else
-                resolveInGroups fargs fret argCount rest memberInfo
+                resolveInGroups fargs fret argCount rest
 
 
 {-| Chooses a stamp for a call supplying more arguments than its callee type's

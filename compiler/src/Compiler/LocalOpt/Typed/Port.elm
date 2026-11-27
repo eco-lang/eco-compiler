@@ -24,8 +24,8 @@ The synthesized calls, functions, literals and locals carry concrete types, as
 do the references to `Basics.identity`, `Maybe.Nothing` and `Maybe.Just`; but
 each `Json.Encode` or `Json.Decode` function, `Maybe.destruct` and the bytes
 kernels is given the placeholder type `Can.TVar` of its own name. No node carries a solver
-variable. Building a codec registers its dependencies and record field uses in
-the `Names.Tracker` it runs in.
+variable. Building a codec registers its dependencies in the `Names.Tracker`
+it runs in.
 
 @docs toEncoder
 @docs toDecoder, toFlagsDecoder

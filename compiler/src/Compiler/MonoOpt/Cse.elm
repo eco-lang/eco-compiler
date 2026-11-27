@@ -612,11 +612,23 @@ type alias Aliases =
 
 
 {-| Returns `aliases` without `x`, both as an alias and as the root of one: the
-binder of `x` hides the outer `x` that those aliases meant.
+binder of `x` hides the outer `x` that those aliases meant. When `x` is neither,
+`aliases` itself is returned, with nothing rebuilt.
 -}
 unbind : Name -> Aliases -> Aliases
 unbind x aliases =
-    Dict.filter (\n ( root, _ ) -> n /= x && root /= x) aliases
+    if Dict.isEmpty aliases || not (Dict.member x aliases || isSomeRoot x aliases) then
+        aliases
+
+    else
+        Dict.filter (\n ( root, _ ) -> n /= x && root /= x) aliases
+
+
+{-| Tells whether `x` is the root of some alias in `aliases`.
+-}
+isSomeRoot : Name -> Aliases -> Bool
+isSomeRoot x aliases =
+    Dict.foldl (\_ ( root, _ ) found -> found || root == x) False aliases
 
 
 {-| Returns the alias map in the body of a `let` that binds `def`. An alias

@@ -46,6 +46,7 @@ import Compiler.MonoOpt.Borrow as Borrow
 import Data.BitSet as BitSet
 import Dict
 import Expect
+import Kv
 import Test exposing (Test)
 
 
@@ -162,7 +163,7 @@ graphOf exprs =
             { nextId = 0
             , mapping = Mono.specKeyMapEmpty
             , reverseMapping = Array.empty
-            , countByGlobal = Dict.empty
+            , countByGlobal = Kv.empty
             }
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = 100

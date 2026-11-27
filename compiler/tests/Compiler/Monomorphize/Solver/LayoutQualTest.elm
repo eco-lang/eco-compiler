@@ -84,6 +84,12 @@ The tests establish:
     included, and the two `applyHof` specs' stored types never converge.
   - The non-capturing split fixture gives two specs of `mid2` and one of
     `applyHof`, both `mid2` specs carrying the same two closure member ids.
+  - The spiral fixture's report counts 3 source lambdas on its `members:`
+    line.
+  - The _kernel-miss_ fixture, `applyMap2 m n`, which calls the function it is
+    given, `List.map2`, through `m`, gives the report line
+    `kernel whitelist misses: List.map2=1`: the kernel behind it is not
+    registered for direct calls.
 
 Among what is not tested: the folding of a definition's own root lambda into
 its global's `g|` key; instance tags produced by translating a real let-bound
@@ -102,8 +108,10 @@ import Compiler.AST.SourceBuilder
         , ifExpr
         , intExpr
         , lambdaExpr
+        , listExpr
         , makeModuleWithTypedDefs
         , pVar
+        , qualVarExpr
         , tLambda
         , tType
         , varExpr
@@ -122,7 +130,7 @@ import TestLogic.TestPipeline as Pipeline
 
 
 {-| The tests of layout-qualified member keys: the pure key functions, the
-spiral fixture and the split fixtures.
+spiral fixture and the split fixtures; and two counts of the report.
 -}
 suite : Test
 suite =
@@ -130,6 +138,7 @@ suite =
         [ Test.describe "pure key machinery" purePins
         , Test.describe "qualification spiral under C" spiralPins
         , Test.describe "annotation-split collapse" splitPins
+        , Test.describe "report counts" reportPins
         ]
 
 
@@ -178,6 +187,14 @@ everyTypeShape =
     ]
 
 
+{-| A table of widened keys, as `LssMemberTable.specWidenedKeys` holds them,
+with `A(I->I)` recorded for spec 7 and nothing for any other spec.
+-}
+spec7WidenedKeys : Array.Array (Maybe String)
+spec7WidenedKeys =
+    Array.set 7 (Just "A(I->I)") (Array.repeat 8 Nothing)
+
+
 {-| The tests of widened keys, `Engine.layoutQualKey`, `Engine.mixTag` and
 `Engine.internMemberKey`, which run no pipeline.
 -}
@@ -201,20 +218,20 @@ purePins =
     , Test.test "layoutQualKey: captured key qualifies by the widened key" <|
         \() ->
             Expect.equal ( "l|42|A(I->I)", False )
-                (Engine.layoutQualKey (Dict.fromList [ ( 7, "A(I->I)" ) ]) 42 0 7)
+                (Engine.layoutQualKey spec7WidenedKeys 42 0 7)
     , Test.test "layoutQualKey: missing capture falls back to SpecId qualification" <|
         \() ->
             Expect.equal ( "l|42|8", True )
-                (Engine.layoutQualKey (Dict.fromList [ ( 7, "A(I->I)" ) ]) 42 0 8)
+                (Engine.layoutQualKey spec7WidenedKeys 42 0 8)
     , Test.test "layoutQualKey: a non-zero instance tag appends an unambiguous #-marked component" <|
         \() ->
             Expect.equal ( "l|42|A(I->I)|#513", False )
-                (Engine.layoutQualKey (Dict.fromList [ ( 7, "A(I->I)" ) ]) 42 513 7)
+                (Engine.layoutQualKey spec7WidenedKeys 42 513 7)
     , Test.test "layoutQualKey: distinct instance tags never collide with each other or with the untagged key" <|
         \() ->
             let
                 keys =
-                    List.map (\t -> Tuple.first (Engine.layoutQualKey (Dict.fromList [ ( 7, "A(I->I)" ) ]) 42 t 7)) [ 0, 1, 2, 513 ]
+                    List.map (\t -> Tuple.first (Engine.layoutQualKey spec7WidenedKeys 42 t 7)) [ 0, 1, 2, 513 ]
             in
             Expect.equal 4
                 (List.length
@@ -529,6 +546,15 @@ spiralPins =
                         -- first generation's id, so every spec of `loop`
                         -- carries the same two closure members.
                         , \x -> expectSameMembers x.loopSpecs x.loopInner
+
+                        -- The report counts every source-lambda id that
+                        -- `AssignMVarIds` drew.
+                        , \x ->
+                            if String.contains "(3 source lambdas," (reportLine "members:" x.report) then
+                                Expect.pass
+
+                            else
+                                Expect.fail ("expected 3 source lambdas, got: " ++ reportLine "members:" x.report)
                         ]
                         f
     ]
@@ -847,5 +873,99 @@ splitNoCaptureModule =
                 binopsExpr
                     [ ( callExpr (varExpr "mid2") [ varExpr "inc", intExpr 1 ], "+" ) ]
                     (callExpr (varExpr "mid2") [ varExpr "dec", intExpr 2 ])
+          }
+        ]
+
+
+
+-- ====== 4. REPORT PINS ======
+
+
+{-| The test of the report's `kernel whitelist misses` line, which counts only
+while the report is on.
+-}
+reportPins : List Test
+reportPins =
+    [ Test.test "a call through a kernel off the direct-call list is counted as a whitelist miss" <|
+        \() ->
+            let
+                defaults =
+                    Config.defaultLss
+            in
+            case Pipeline.runSolverMonoWithReport Config.defaultLimits { defaults | enabled = True } kernelMissModule of
+                Err msg ->
+                    Expect.fail msg
+
+                Ok ( _, maybeReport ) ->
+                    Expect.equal "kernel whitelist misses: List.map2=1"
+                        (reportLine "kernel whitelist misses:" (Maybe.withDefault "" maybeReport))
+    ]
+
+
+{-| Returns the first line of `report` that starts with `prefix`, or the text
+`<no line starting with PREFIX>` when there is none.
+-}
+reportLine : String -> String -> String
+reportLine prefix report =
+    String.lines report
+        |> List.filter (String.startsWith prefix)
+        |> List.head
+        |> Maybe.withDefault ("<no line starting with " ++ prefix ++ ">")
+
+
+{-| The kernel-miss fixture:
+
+    applyMap2 : ((Int -> Int -> Int) -> List Int -> List Int -> List Int) -> Int -> List Int
+    applyMap2 m n =
+        if n <= 0 then
+            m (\x y -> x + y) [ 1 ] [ 2 ]
+
+        else
+            applyMap2 m (n - 1)
+
+    testValue : List Int
+    testValue =
+        applyMap2 List.map2 2
+
+`List.map2` is an alias of the kernel `Elm.Kernel.List.map2` in the test
+pipeline, so that kernel is the only member reaching `m`, and `KernelFacts`
+does not register it for direct calls. `applyMap2` calls itself, so no
+inliner removes the call through `m`.
+
+-}
+kernelMissModule : Src.Module
+kernelMissModule =
+    let
+        int =
+            tType "Int" []
+
+        ints =
+            tType "List" [ int ]
+    in
+    makeModuleWithTypedDefs "Test"
+        [ { name = "applyMap2"
+          , args = [ pVar "m", pVar "n" ]
+          , tipe =
+                tLambda (tLambda (tLambda int (tLambda int int)) (tLambda ints (tLambda ints ints)))
+                    (tLambda int ints)
+          , body =
+                ifExpr
+                    (binopsExpr [ ( varExpr "n", "<=" ) ] (intExpr 0))
+                    (callExpr (varExpr "m")
+                        [ lambdaExpr [ pVar "x", pVar "y" ] (binopsExpr [ ( varExpr "x", "+" ) ] (varExpr "y"))
+                        , listExpr [ intExpr 1 ]
+                        , listExpr [ intExpr 2 ]
+                        ]
+                    )
+                    (callExpr (varExpr "applyMap2")
+                        [ varExpr "m"
+                        , binopsExpr [ ( varExpr "n", "-" ) ] (intExpr 1)
+                        ]
+                    )
+          }
+        , { name = "testValue"
+          , args = []
+          , tipe = ints
+          , body = callExpr (varExpr "applyMap2") [ qualVarExpr "List" "map2", intExpr 2 ]
           }
         ]

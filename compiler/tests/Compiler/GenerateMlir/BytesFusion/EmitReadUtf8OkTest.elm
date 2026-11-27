@@ -27,7 +27,6 @@ import Compiler.GenerateMlir.Context as Context exposing (Context)
 import Compiler.GenerateMlir.Ops as Ops
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
-import Data.HashMap as HashMap
 import Expect exposing (Expectation)
 import Mlir.Mlir exposing (MlirOp, MlirRegion(..), MlirType(..))
 import OrderedDict
@@ -76,7 +75,7 @@ stubCompile _ ctx =
 -}
 freshContext : Context
 freshContext =
-    Context.initContext Registry.emptyRegistry Array.empty HashMap.empty
+    Context.initContext Registry.emptyRegistry Array.empty Mono.layoutMapEmpty
 
 
 {-| Emits a fused decoder for `program` and passes if it contains at least one

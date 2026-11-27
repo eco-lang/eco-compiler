@@ -199,7 +199,8 @@ stands for each expression and pattern of a module.
 
 `mapping` is indexed by node id, and holds `Nothing` for an id with no
 variable recorded. `syntheticExprIds` holds the ids of expressions whose
-variable in `mapping` is a placeholder made in order to be recorded.
+variable in `mapping` is a placeholder made in order to be recorded; it is
+filled only when `trackSynthetic` is on.
 `schemeBinderVars` maps an annotated definition's name to the type variables
 its annotation introduces, those not already bound by an enclosing annotation,
 each by its name. `recording` says whether records are to be made at all; this
@@ -211,11 +212,12 @@ type alias NodeIdState =
     , syntheticExprIds : EverySet Int Int
     , schemeBinderVars : CoreDict.Dict String (CoreDict.Dict String Variable)
     , recording : Bool
+    , trackSynthetic : Bool
     }
 
 
 {-| The node-id state a fresh state starts with: nothing recorded, and
-`recording` off.
+`recording` and `trackSynthetic` off.
 -}
 emptyNodeIds : NodeIdState
 emptyNodeIds =
@@ -223,6 +225,7 @@ emptyNodeIds =
     , syntheticExprIds = EverySet.empty
     , schemeBinderVars = CoreDict.empty
     , recording = False
+    , trackSynthetic = False
     }
 
 

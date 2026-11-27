@@ -396,7 +396,7 @@ firstJustMap f list =
 
 
 {-| Lowers a typed canonical expression into a typed optimized expression,
-recording its dependencies, field uses and new names in the tracker.
+recording its dependencies and new names in the tracker.
 
 The result's own meta is the type and solver variable on the typed canonical
 node, except where the module docstring says a node is typed otherwise.

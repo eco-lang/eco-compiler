@@ -54,7 +54,7 @@ annotated definitions.
 -}
 constrainWithIds : Can.Module -> IO ( Constraint, NodeIds.NodeVarMap, NodeIds.SchemeBinderVars )
 constrainWithIds canonical =
-    constrainWithIdsDetailed canonical
+    constrainWithIdsDetailedFrom NodeIds.emptyNodeIdState canonical
         |> IO.map (\( con, state ) -> ( con, state.mapping, state.schemeBinderVars ))
 
 
@@ -62,18 +62,22 @@ constrainWithIds canonical =
 
 
 {-| Returns the constraint for a module together with the whole node-id record,
-recording on.
+recording and `trackSynthetic` on.
 
-Beyond what `constrainWithIds` returns, the record carries `syntheticExprIds`:
-the expressions given a placeholder variable rather than one their constraint
-produced, which lets a caller tell a placeholder from a real polymorphic
-variable. `Compiler.Type.Constrain.Typed.Expression` says which expressions
+Beyond what `constrainWithIds` returns, the record carries `syntheticExprIds`,
+which only this entry point fills: the expressions given a placeholder variable
+rather than one their constraint produced, which lets a caller tell a
+placeholder from a real polymorphic variable. `Compiler.Type.Constrain.Typed.Expression` says which expressions
 get one.
 
 -}
 constrainWithIdsDetailed : Can.Module -> IO ( Constraint, NodeIds.NodeIdState )
 constrainWithIdsDetailed =
-    constrainWithIdsDetailedFrom NodeIds.emptyNodeIdState
+    let
+        initState =
+            NodeIds.emptyNodeIdState
+    in
+    constrainWithIdsDetailedFrom { initState | trackSynthetic = True }
 
 
 {-| Returns the constraint for a module with recording off, for checking types

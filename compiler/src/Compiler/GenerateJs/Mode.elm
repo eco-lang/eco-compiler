@@ -90,7 +90,9 @@ Fields with the same count are taken in ascending order of name.
 -}
 shortenFieldNames : Opt.GlobalGraph -> ShortFieldNames
 shortenFieldNames (Opt.GlobalGraph _ frequencies) =
-    Dict.foldr addToBuckets Dict.empty frequencies |> Dict.foldr (\_ -> addToShortNames) Dict.empty
+    Dict.foldr addToBuckets Dict.empty frequencies
+        |> Dict.foldr (\_ -> addToShortNames) ( Dict.empty, 0 )
+        |> Tuple.first
 
 
 {-| Adds `field` to the list of fields used `frequency` times, at the front.
@@ -100,21 +102,17 @@ addToBuckets field frequency buckets =
     Utils.dictInsertWith (++) frequency [ field ] buckets
 
 
-{-| Gives each of `fields`, in list order, the next unused short name.
+{-| Gives each of `fields`, in list order, the next unused short name. The
+table travels with how many names it holds.
 -}
-addToShortNames : List Name.Name -> ShortFieldNames -> ShortFieldNames
-addToShortNames fields shortNames =
-    List.foldl addField shortNames fields
+addToShortNames : List Name.Name -> ( ShortFieldNames, Int ) -> ( ShortFieldNames, Int )
+addToShortNames fields acc =
+    List.foldl addField acc fields
 
 
 {-| Gives `field` the next short name, the one numbered by how many names the
-table already holds.
+table already holds (`count`; elm/core's `Dict.size` walks the whole tree).
 -}
-addField : Name.Name -> ShortFieldNames -> ShortFieldNames
-addField field shortNames =
-    let
-        rename : JsName.Name
-        rename =
-            JsName.fromInt (Dict.size shortNames)
-    in
-    Dict.insert field rename shortNames
+addField : Name.Name -> ( ShortFieldNames, Int ) -> ( ShortFieldNames, Int )
+addField field ( shortNames, count ) =
+    ( Dict.insert field (JsName.fromInt count) shortNames, count + 1 )

@@ -92,6 +92,7 @@ import RevComp
 import SExpr
 import SeqDictAlgebra
 import SeqDictKeys
+import KvOps
 import SeqDictOps
 import SeqLargeKeys
 import SeqSetOps
@@ -258,6 +259,13 @@ ecoOnlyWorkloads =
     , Workload "seqdict-collide" "size 4,200-character keys differing only after unit 4,096, past a prefix-only String hash" SeqLargeKeys.benchCollide 1500 Nothing
     , Workload "seqdict-multi-lookup" "size type-tree keys, each looked up in three dicts and then got-or-inserted: one key, several operations per function" SeqLargeKeys.benchMultiLookup 40000 Nothing
     , Workload "seqdict-built-keys" "size keys built as prefix ++ middle ++ code from long parts that are keys themselves, each lookup building its key again" SeqLargeKeys.benchBuiltKeys 20000 Nothing
+    , Workload "kv-int" "seqdict-int's work on Kv, the unordered hash trie" KvOps.benchInt 200000 Nothing
+    , Workload "kv-string" "seqdict-string's work on Kv" KvOps.benchString 130000 Nothing
+    , Workload "kv-tuple" "seqdict-tuple's work on Kv" KvOps.benchTuple 150000 Nothing
+    , Workload "kv-custom" "seqdict-custom's work on Kv" KvOps.benchCustom 150000 Nothing
+    , Workload "kv-churn" "seqdict-churn's sliding window on Kv" KvOps.benchChurn 300000 Nothing
+    , Workload "kv-update" "seqdict-update's counts with Kv.update" KvOps.benchUpdate 300000 Nothing
+    , Workload "kv-intern" "seqdict-intern's hash-consing of type trees with a Kv Ty Ty" KvOps.benchIntern 40000 Nothing
     , Workload "hashcons-plain" "size type terms hash-consed twice through a SeqDict PTy PTy table: every lookup hashes the node's whole subtree" HashCons.benchHashConsPlain 100000 Nothing
     , Workload "hashcons-hashed" "the same terms with Hashed children and HashedSet.intern: every node hashes from its children's stored hashes" HashCons.benchHashConsHashed 100000 Nothing
     , Workload "seqdict-structkeys" "size keys (List Int, String) with 50-element lists in a SeqDict, each looked up 20 times: every lookup hashes the list" HashCons.benchStructKeysPlain 20000 Nothing

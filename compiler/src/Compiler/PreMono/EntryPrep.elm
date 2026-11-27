@@ -149,7 +149,7 @@ insertDecoderFor home tipe ((TOpt.GlobalGraph nodes fields annots roots varSuper
                         Can.TType ModuleName.jsonDecode "Decoder" [ flagsType ]
 
                     -- An eco/system Environment cannot come from JSON.
-                    ( deps, _, decoderExpr ) =
+                    ( deps, decoderExpr ) =
                         if EcoEnvironment.isEnvironmentFlags tipe then
                             Names.run
                                 (Names.registerGlobal A.zero

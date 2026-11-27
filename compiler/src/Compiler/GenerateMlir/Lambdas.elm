@@ -122,10 +122,10 @@ processLambdaRounds generated ctx =
                                 ( ops, newCtx ) =
                                     generateLambdaFunc accCtx lambda
 
-                                -- Reset varMappings/definedSsaVars after each lambda func
+                                -- Reset varMappings after each lambda func
                                 -- to prevent stale entries leaking to the next lambda.
                                 cleanCtx =
-                                    { newCtx | varMappings = Dict.empty, definedSsaVars = Set.empty }
+                                    { newCtx | varMappings = Dict.empty }
                             in
                             ( List.reverse ops ++ accOps, cleanCtx )
                         )
@@ -260,16 +260,10 @@ generateLambdaFuncNamed ctx lambda =
         varMappingsWithSiblings =
             Dict.union varMappingsWithArgs filteredSiblingMappings
 
-        -- Sibling SSA names are mapped but not registered as defined here.
-        lambdaSsaVars : List String
-        lambdaSsaVars =
-            List.map Tuple.first allArgPairs
-
         ctxWithArgs : Ctx.Context
         ctxWithArgs =
             -- A new function: the enclosing function's split parameters and sret layout do not apply.
             { ctx | varMappings = varMappingsWithSiblings, nextVar = nextVarBase, splitAggParams = Dict.empty, sretTailLayout = Nothing }
-                |> Ctx.resetDefinedSsaVars lambdaSsaVars
 
         actualResultType : MlirType
         actualResultType =

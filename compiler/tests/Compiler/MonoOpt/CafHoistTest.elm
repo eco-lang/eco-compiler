@@ -61,6 +61,7 @@ import Compiler.MonoOpt.CafHoist as CafHoist
 import Data.BitSet as BitSet
 import Dict
 import Expect
+import Kv
 import Test exposing (Test)
 
 
@@ -287,7 +288,7 @@ testGraph =
                     , Just ( Mono.Global home "h", fnTy )
                     , Just ( Mono.Global home "n", fnTy )
                     ]
-            , countByGlobal = Dict.empty
+            , countByGlobal = Kv.empty
             }
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = 3
@@ -419,7 +420,7 @@ debugGraph =
                 , mapping = Mono.specKeyMapEmpty
                 , reverseMapping =
                     Array.fromList (List.map (\n -> Just ( Mono.Global home n, fnTy )) names)
-                , countByGlobal = Dict.empty
+                , countByGlobal = Kv.empty
                 }
             , nextLambdaIndex = 17
         }

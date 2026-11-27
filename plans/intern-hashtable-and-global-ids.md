@@ -1,7 +1,15 @@
 ---
-status: not-started
-updated: 2026-10-27
+status: superseded
+updated: 2026-11-26
+superseded_by: "plans/kv-stores-and-interning.md"
 ---
+
+> **Superseded (2026-11-26) by `plans/kv-stores-and-interning.md`.** Track G (global ids) is that plan's §5.2,
+> which carries this plan's findings on the per-call String builds. Track C (an insertion-ordered CHAMP
+> `Data.HashMap`) is overtaken: measured, CHAMP is no faster than a plain hash trie, and the tables concerned need
+> no insertion order. Track H (an `Array`-backed hash table for `Intern`) was never measured; the new plan's §4.1
+> notes it as an alternative. **§1.3 below is wrong:** a self-compile measurement found 51 % of the hash-cons
+> table's 381,542 entries sharing a full spec hash (new plan §2.5, Appendix D.1).
 
 # Intern hash table and integer global ids
 

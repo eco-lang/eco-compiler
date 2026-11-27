@@ -76,6 +76,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Dict
 import Expect
+import Kv
 import Set
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
@@ -146,12 +147,12 @@ expectCtorVerdict defName expected =
                         (\maybeNode ( specId, acc ) ->
                             case maybeNode of
                                 Just (Mono.MonoCtor _ shape _) ->
-                                    ( specId + 1, Dict.insert specId shape acc )
+                                    ( specId + 1, Kv.insert specId shape acc )
 
                                 _ ->
                                     ( specId + 1, acc )
                         )
-                        ( 0, Dict.empty )
+                        ( 0, Kv.empty )
                         nodes
                         |> Tuple.second
 
@@ -217,7 +218,7 @@ findCtorLet ctx expr =
             findCtorLet ctx inner
 
         Mono.MonoLet (Mono.MonoDef x (Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) cargs callTy callInfo)) body _ ->
-            if Dict.member specId ctx.ctorBySpec then
+            if Kv.member specId ctx.ctorBySpec then
                 Just (Expr.promotableCtorCall ctx x specId cargs callTy callInfo body /= Nothing)
 
             else

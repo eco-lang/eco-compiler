@@ -608,16 +608,16 @@ components keep meets =
         selected =
             List.filter keep meets
 
-        intern t ( ids, types ) =
+        intern t ( ids, types, n ) =
             case Mono.layoutMapGet t ids of
                 Just _ ->
-                    ( ids, types )
+                    ( ids, types, n )
 
                 Nothing ->
-                    ( Mono.layoutMapInsert t (Dict.size types) ids, Dict.insert (Dict.size types) t types )
+                    ( Mono.layoutMapInsert t n ids, Dict.insert n t types, n + 1 )
 
-        ( idOf, typeOfId ) =
-            List.foldl (\m acc -> intern m.b (intern m.a acc)) ( Mono.layoutMapEmpty, Dict.empty ) selected
+        ( idOf, typeOfId, _ ) =
+            List.foldl (\m acc -> intern m.b (intern m.a acc)) ( Mono.layoutMapEmpty, Dict.empty, 0 ) selected
 
         idFor t =
             Mono.layoutMapGet t idOf |> Maybe.withDefault -1

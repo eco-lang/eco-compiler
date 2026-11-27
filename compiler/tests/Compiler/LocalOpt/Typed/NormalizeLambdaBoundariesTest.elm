@@ -53,14 +53,116 @@ import TestLogic.TestPipeline as Pipeline
 
 suite : Test
 suite =
-    Test.test "Regression: case-boundary merge does not capture a free variable of an inner boundary" <|
+    Test.describe "NormalizeLambdaBoundaries"
+        [ Test.test "Regression: case-boundary merge does not capture a free variable of an inner boundary" <|
+            \_ ->
+                case parse source |> Result.andThen Pipeline.runToTypedOpt of
+                    Err msg ->
+                        Expect.fail msg
+
+                    Ok result ->
+                        Expect.equal [] (sameVarCalls result.localGraph)
+        , Test.describe "a let boundary is merged only when its bindings are cheap (plans/kv-stores-and-interning.md §2.4)"
+            [ arityTest "a binding that calls a function keeps the boundary: the partial application shares it" "makeLookup" 1
+            , arityTest "a binding that is a variable is merged" "cheapVar" 2
+            , arityTest "a binding that is a tuple of variables is merged" "cheapTuple" 2
+            ]
+        ]
+
+
+{-| The parameter count of the outermost lambda of top-level `name` after typed optimization.
+-}
+arityTest : String -> Name -> Int -> Test
+arityTest label name expected =
+    Test.test label <|
         \_ ->
-            case parse source |> Result.andThen Pipeline.runToTypedOpt of
+            case parse costSource |> Result.andThen Pipeline.runToTypedOpt of
                 Err msg ->
                     Expect.fail msg
 
                 Ok result ->
-                    Expect.equal [] (sameVarCalls result.localGraph)
+                    Expect.equal (Just expected) (outerArity name result.localGraph)
+
+
+costSource : String
+costSource =
+    """module Test exposing (..)
+
+
+expensive : Int -> Int
+expensive n =
+    n * 3 + 1
+
+
+makeLookup : Int -> Int -> Int
+makeLookup n =
+    let
+        x =
+            expensive n
+    in
+    \\i -> x + i
+
+
+cheapVar : Int -> Int -> Int
+cheapVar n =
+    let
+        k =
+            n
+    in
+    \\i -> k + i
+
+
+cheapTuple : Int -> Int -> Int
+cheapTuple n =
+    let
+        t =
+            ( n, n )
+    in
+    \\i ->
+        case t of
+            ( a, b ) ->
+                a + b + i
+
+
+testValue : Int
+testValue =
+    makeLookup 3 1 + cheapVar 1 2 + cheapTuple 1 2
+"""
+
+
+outerArity : Name -> TOpt.LocalGraph Name -> Maybe Int
+outerArity name (TOpt.LocalGraph data) =
+    Data.Map.foldl
+        (\(TOpt.Global _ n) node acc ->
+            if n /= name then
+                acc
+
+            else
+                case node of
+                    TOpt.Define expr _ _ ->
+                        lambdaArity expr
+
+                    TOpt.TrackedDefine _ expr _ _ ->
+                        lambdaArity expr
+
+                    _ ->
+                        acc
+        )
+        Nothing
+        data.nodes
+
+
+lambdaArity : TOpt.Expr Name -> Maybe Int
+lambdaArity expr =
+    case expr of
+        TOpt.Function _ params _ _ ->
+            Just (List.length params)
+
+        TOpt.TrackedFunction _ params _ _ ->
+            Just (List.length params)
+
+        _ ->
+            Nothing
 
 
 source : String

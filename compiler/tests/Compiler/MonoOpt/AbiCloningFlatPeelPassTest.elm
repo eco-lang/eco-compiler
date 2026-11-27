@@ -63,6 +63,7 @@ import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Data.BitSet as BitSet
 import Dict
 import Expect
+import Kv
 import Test exposing (Test)
 
 
@@ -251,7 +252,7 @@ member is blocked through `lssBlockedMembers`.
 statsOf : List Mono.MonoExpr -> AbiCloning.AbiCloningStats
 statsOf exprs =
     Tuple.second
-        (AbiCloning.abiCloningPass True
+        (AbiCloning.abiCloningPass True True
             (Mono.MonoGraph
                 { nodes =
                     Array.fromList
@@ -266,7 +267,7 @@ statsOf exprs =
                     { nextId = 0
                     , mapping = Mono.specKeyMapEmpty
                     , reverseMapping = Array.empty
-                    , countByGlobal = Dict.empty
+                    , countByGlobal = Kv.empty
                     }
                 , ctorShapes = Mono.layoutMapEmpty
                 , nextLambdaIndex = 100

@@ -314,8 +314,7 @@ a closed record, and unchanged otherwise.
 
 The constructor is a `Define` of a function taking one argument per field, in
 the order `Can.fieldsToList` gives, and returning the record. It is given an
-annotation quantified over the alias's type variables, and each field name's
-use count goes up by one.
+annotation quantified over the alias's type variables.
 
 -}
 addAlias : ModuleName.Canonical -> Name.Name -> Can.Alias -> TOpt.LocalGraph Name -> TOpt.LocalGraph Name
@@ -369,22 +368,12 @@ addAlias home name (Can.Alias vars tipe) ((TOpt.LocalGraph data) as graph) =
                 { data
                     | nodes =
                         Data.Map.insert TOpt.toComparableGlobal (TOpt.Global home name) node data.nodes
-                    , fields =
-                        Dict.foldr addRecordCtorField data.fields fields
                     , annotations =
                         Dict.insert name aliasAnn data.annotations
                 }
 
         _ ->
             graph
-
-
-{-| Returns `fields` with the use count of `name` raised by one.
--}
-addRecordCtorField : Name.Name -> Can.FieldType Name -> Dict Name.Name Int -> Dict Name.Name Int
-addRecordCtorField name _ fields =
-    Dict.update name (\v -> Just (Maybe.withDefault 0 v + 1)) fields
-
 
 
 -- ====== Effects ======
@@ -453,14 +442,14 @@ addPort home annotations name port_ graph =
                 portType =
                     Expr.lookupAnnotationType name annotations
 
-                ( deps, fields, decoder ) =
+                ( deps, decoder ) =
                     Names.run (Port.toDecoder payload)
 
                 node : TOpt.Node Name
                 node =
                     TOpt.PortIncoming decoder deps { tipe = portType, tvar = Nothing }
             in
-            addToGraph (TOpt.Global home name) node fields graph
+            addToGraph (TOpt.Global home name) node graph
 
         Can.Outgoing { payload } ->
             let
@@ -468,30 +457,25 @@ addPort home annotations name port_ graph =
                 portType =
                     Expr.lookupAnnotationType name annotations
 
-                ( deps, fields, encoder ) =
+                ( deps, encoder ) =
                     Names.run (Port.toEncoder payload)
 
                 node : TOpt.Node Name
                 node =
                     TOpt.PortOutgoing encoder deps { tipe = portType, tvar = Nothing }
             in
-            addToGraph (TOpt.Global home name) node fields graph
+            addToGraph (TOpt.Global home name) node graph
 
 
 
 -- ====== Graph Helper ======
 
 
-{-| Returns the graph with `node` added under `name` and the field use counts in
-`fields` added to the graph's.
+{-| Returns the graph with `node` added under `name`.
 -}
-addToGraph : TOpt.Global -> TOpt.Node Name -> Dict Name.Name Int -> TOpt.LocalGraph Name -> TOpt.LocalGraph Name
-addToGraph name node fields (TOpt.LocalGraph data) =
-    TOpt.LocalGraph
-        { data
-            | nodes = Data.Map.insert TOpt.toComparableGlobal name node data.nodes
-            , fields = mergeFieldCounts fields data.fields
-        }
+addToGraph : TOpt.Global -> TOpt.Node Name -> TOpt.LocalGraph Name -> TOpt.LocalGraph Name
+addToGraph name node (TOpt.LocalGraph data) =
+    TOpt.LocalGraph { data | nodes = Data.Map.insert TOpt.toComparableGlobal name node data.nodes }
 
 
 
@@ -613,13 +597,9 @@ addDefHelp region annotations exprTypes exprVars kernelEnv annotationVars home n
             (Can.Forall _ tipe) =
                 Expr.findAnnotation name annotations
 
-            addMain : ( EverySet String TOpt.Global, Dict Name.Name Int, TOpt.Main Name ) -> TOpt.LocalGraph Name
-            addMain ( deps, fields, main ) =
-                TOpt.LocalGraph
-                    { data
-                        | main = Just main
-                        , fields = mergeFieldCounts fields data.fields
-                    }
+            addMain : ( EverySet String TOpt.Global, TOpt.Main Name ) -> TOpt.LocalGraph Name
+            addMain ( deps, main ) =
+                TOpt.LocalGraph { data | main = Just main }
                     |> addDefNode home annotations exprTypes exprVars kernelEnv annotationVars region name args body deps
         in
         case Type.deepDealias tipe of
@@ -705,7 +685,7 @@ addDefNode home annotations exprTypes exprVars kernelEnv annotationVars region n
                         Nothing ->
                             bodyTvar
 
-        ( deps, fields, def ) =
+        ( deps, def ) =
             Names.run <|
                 case args of
                     [] ->
@@ -741,7 +721,7 @@ addDefNode home annotations exprTypes exprVars kernelEnv annotationVars region n
                                             )
                                 )
     in
-    addToGraph (TOpt.Global home name) (TOpt.TrackedDefine region def (EverySet.union deps mainDeps) { tipe = defType, tvar = nodeTvar }) fields graph
+    addToGraph (TOpt.Global home name) (TOpt.TrackedDefine region def (EverySet.union deps mainDeps) { tipe = defType, tvar = nodeTvar }) graph
 
 
 {-| Returns `expr` wrapped in a `Destruct` that binds `destructor`, typed
@@ -794,7 +774,7 @@ addRecDefs home annotations exprTypes exprVars kernelEnv annotationVars defs (TO
         links =
             List.foldr (addLink home (TOpt.Link cycleName)) Data.Map.empty defs
 
-        ( deps, fields, State { values, functions } ) =
+        ( deps, State { values, functions } ) =
             Names.run <|
                 List.foldl (\def -> Names.andThen (\state -> addRecDef home annotations exprTypes exprVars kernelEnv annotationVars cycle state def))
                     (Names.pure (State { values = [], functions = [] }))
@@ -804,8 +784,6 @@ addRecDefs home annotations exprTypes exprVars kernelEnv annotationVars defs (TO
         { data
             | nodes =
                 Data.Map.insert TOpt.toComparableGlobal cycleName (TOpt.Cycle names values functions deps) (Data.Map.union links data.nodes)
-            , fields =
-                mergeFieldCounts fields data.fields
         }
 
 
@@ -891,13 +869,3 @@ addRecDef home annotations exprTypes exprVars kernelEnv annotationVars cycle (St
                     Expr.optimizePotentialTailCall kernelEnv annotations exprTypes exprVars home cycle region name (List.map Tuple.first typedArgs) body defType annotationVars
                         |> Names.map (\odef -> State { state | functions = odef :: state.functions })
 
-
-
--- ====== Helpers ======
-
-
-{-| Returns the field use counts of `a` and `b` added together, name by name.
--}
-mergeFieldCounts : Dict Name.Name Int -> Dict Name.Name Int -> Dict Name.Name Int
-mergeFieldCounts a b =
-    Dict.foldl (\k v acc -> Dict.update k (\mv -> Just (Maybe.withDefault 0 mv + v)) acc) b a

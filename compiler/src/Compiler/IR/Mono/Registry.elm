@@ -57,7 +57,7 @@ built here. The limits are checked elsewhere.
 import Array
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono exposing (Global, MonoType, SpecId, SpecializationRegistry)
-import Dict
+import Kv
 import System.Crash
 
 
@@ -96,16 +96,16 @@ emptyRegistry =
     { nextId = 0
     , mapping = Mono.specKeyMapEmpty
     , reverseMapping = Array.empty
-    , countByGlobal = Dict.empty
+    , countByGlobal = Kv.empty
     }
 
 
 {-| Returns the registry's per-global creation counts with one more counted for
 `global`. Only the branches that allocate a new `SpecId` call it.
 -}
-bumpCountByGlobal : Global -> SpecializationRegistry -> Dict.Dict String Int
+bumpCountByGlobal : Global -> SpecializationRegistry -> Kv.Kv Global Int
 bumpCountByGlobal global registry =
-    Dict.update (Mono.toComparableGlobal global)
+    Kv.update global
         (\v -> Just (Maybe.withDefault 0 v + 1))
         registry.countByGlobal
 
@@ -115,7 +115,7 @@ or zero for none. A demand that found an existing `SpecId` is not counted.
 -}
 createdCount : Global -> SpecializationRegistry -> Int
 createdCount global registry =
-    Maybe.withDefault 0 (Dict.get (Mono.toComparableGlobal global) registry.countByGlobal)
+    Maybe.withDefault 0 (Kv.get global registry.countByGlobal)
 
 
 {-| Returns the `SpecId` of `global` at `monoType`, allocating the next one if

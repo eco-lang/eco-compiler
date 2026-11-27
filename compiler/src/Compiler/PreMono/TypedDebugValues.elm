@@ -103,15 +103,8 @@ run :
 run state (TOpt.GlobalGraph nodes fields annotations schemeRoots varSupers) =
     let
         ( newNodes, ctx1 ) =
-            Dict.foldl
-                (\g node ( acc, c ) ->
-                    let
-                        ( newNode, c1 ) =
-                            rewriteNode c node
-                    in
-                    ( Dict.insert TOpt.toComparableGlobal g newNode acc, c1 )
-                )
-                ( Dict.empty, { state = state, fresh = 0, metrics = emptyMetrics } )
+            Dict.mapAccumL (\_ _ node c -> rewriteNode c node)
+                { state = state, fresh = 0, metrics = emptyMetrics }
                 nodes
     in
     ( TOpt.GlobalGraph newNodes fields annotations schemeRoots varSupers, ctx1.state, ctx1.metrics )

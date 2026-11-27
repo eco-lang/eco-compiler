@@ -9,7 +9,6 @@ module Compiler.IR.Typed.Optimized exposing
     , typeOf, metaOf, tvarOf
     , computeVarSupers
     , globalGraphEncoder, globalGraphDecoder, localGraphEncoder, localGraphDecoder
-    , globalHash
     )
 
 {-| The native back end specializes each polymorphic definition at the concrete
@@ -103,7 +102,6 @@ every name the encoding would write.
 # Serialization
 
 @docs globalGraphEncoder, globalGraphDecoder, localGraphEncoder, localGraphDecoder
-@docs globalHash
 
 -}
 
@@ -127,7 +125,6 @@ import Data.Map
 import Data.NonEmptyList as NE
 import Data.Set exposing (EverySet)
 import Dict exposing (Dict)
-import Eco.Hash
 import Set exposing (Set)
 import Utils.Bytes.Decode as BD
 import Utils.Bytes.Encode as BE
@@ -396,40 +393,6 @@ toComparableGlobal (Global home name) =
     ModuleName.toComparableCanonical home ++ "." ++ name
 
 
-{-| Returns a hash of a global for use as a `Data.HashMap` key.
-
-Only the lengths of the package author, the package project and the module
-name enter it, followed by every character of the name, so two globals with
-the same name whose home modules differ only in spelling, not in the lengths
-of their parts, collide. `Data.HashMap` confirms
-every key with an equality, so a collision costs time, not correctness.
-
-The lengths are mixed as `Compiler.IR.Mono.globalHash` mixes them,
-but the name is then hashed with `Eco.Hash.string64`, seeded with the mixed
-lengths, so the two functions give different values. The result is not kept
-within any range and must not be packed with another hash.
-
--}
-globalHash : Global -> Int
-globalHash g =
-    case g of
-        Global (ModuleName.Canonical ( author, project ) modName) name ->
-            Eco.Hash.string64
-                (globalMixHash
-                    (globalMixHash (globalMixHash 21 (String.length author)) (String.length project))
-                    (String.length modName)
-                )
-                name
-
-
-{-| Returns the hash `h` with `x` mixed in, reduced modulo 2^26 so that the
-arithmetic stays exact in both builds.
--}
-globalMixHash : Int -> Int -> Int
-globalMixHash h x =
-    modBy 67108864 (h * 33 + modBy 67108864 x + 7)
-
-
 {-| Returns the global standing for the kernel module `shortName`: that module
 of the `elm/kernel` package, with the name `$`.
 -}
@@ -527,7 +490,9 @@ type Choice id
 {-| The merged graph of many modules: their nodes, their record field counts,
 their type schemes, their scheme roots, and their varSupers.
 
-The field counts are not encoded, so a decoded graph has none.
+The field counts are always empty: typed local optimization counts no field
+uses (the JavaScript backend reads the erased graph's), and they are not
+encoded.
 
 -}
 type GlobalGraph id
@@ -537,8 +502,7 @@ type GlobalGraph id
 {-| The contents of one module's graph.
 
 `main` is `Nothing` for a module with no `main` and in every decoded graph.
-`fields` counts the uses of each record field name and is empty in every
-decoded graph. `schemeRoots` is keyed by definition name.
+`fields` is always empty, as `GlobalGraph` says of its field counts. `schemeRoots` is keyed by definition name.
 
 -}
 type alias LocalGraphData id =

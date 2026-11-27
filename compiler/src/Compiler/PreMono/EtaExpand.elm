@@ -90,6 +90,7 @@ import Compiler.PreMono.Fresh as Fresh
 import Data.Map as Dict
 import Data.NonEmptyList as NE
 import Dict as CoreDict
+import Kv exposing (Kv)
 import Maybe.Extra as Maybe
 
 
@@ -109,7 +110,7 @@ expansions, `merged` and `pushed` the normalisation steps of `apply`, and the
 most of the remaining plain counters the reasons a site was declined. `byName` and
 `notCheapByName` are keyed by the definition being expanded (its comparable
 global, or its bare name for a cycle member) or, for a continuation, by the
-callee whose argument it is.
+callee whose argument it is; both are filled only with `report` on.
 
 -}
 type alias Metrics =
@@ -180,7 +181,9 @@ emptyMetrics =
 
 {-| The state threaded through the rewrite: the id-minting state, the metrics,
 the next `_eta<n>` number, the read-only `Gate`, the name definition-rule
-expansions are attributed to, and the `etaOnly` allow-list.
+expansions are attributed to, and the `etaOnly` allow-list. `reportOn`, the
+config's `report`, decides whether the name tallies are filled; with it off
+`who` stays empty for top-level definitions.
 -}
 type alias Ctx =
     { state : AssignMVarIds.GlobalMVarState
@@ -191,6 +194,7 @@ type alias Ctx =
     , gate : Gate
     , who : String
     , only : List String
+    , reportOn : Bool
     }
 
 
@@ -215,7 +219,7 @@ run :
     -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
 run cfg state graph =
     let
-        index : CoreDict.Dict String Callee
+        index : Kv TOpt.Global Callee
         index =
             buildIndex graph
 
@@ -223,8 +227,8 @@ run cfg state graph =
         gate0 : Gate
         gate0 =
             { threshold = cfg.etaThreshold
-            , arity = CoreDict.map (\_ c -> c.arity) index
-            , cost = CoreDict.map (\_ c -> c.cost) index
+            , arity = Kv.map (\_ c -> c.arity) index
+            , cost = Kv.map (\_ c -> c.cost) index
             , aliasCost = buildAliasCost graph
             , ctors = buildCtorSet graph
             }
@@ -242,6 +246,7 @@ run cfg state graph =
             , gate = gate1
             , who = ""
             , only = cfg.etaOnly
+            , reportOn = cfg.report
             }
 
         ( graph1, ctx1 ) =
@@ -274,20 +279,28 @@ the other nodes and the rest of the graph as they are.
 rewriteGraph : Ctx -> TOpt.GlobalGraph TypeIds.MVarId -> ( TOpt.GlobalGraph TypeIds.MVarId, Ctx )
 rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots varSupers) =
     let
+        -- `nodes` is filed under `TOpt.toComparableGlobal`, so `key` is the
+        -- comparable global of `g`.
         ( newNodes, ctx1 ) =
-            Dict.foldl
-                (\g node ( acc, c ) ->
-                    let
-                        ( newNode, c1 ) =
-                            if moduleAllowed c.only g then
-                                rewriteNode { c | who = TOpt.toComparableGlobal g } g node
+            Dict.mapAccumL
+                (\key g node c ->
+                    if moduleAllowed c.only g then
+                        rewriteNode
+                            { c
+                                | who =
+                                    if c.reportOn then
+                                        key
 
-                            else
-                                ( node, c )
-                    in
-                    ( Dict.insert TOpt.toComparableGlobal g newNode acc, c1 )
+                                    else
+                                        ""
+                            }
+                            g
+                            node
+
+                    else
+                        ( node, c )
                 )
-                ( Dict.empty, ctx )
+                ctx
                 nodes
     in
     ( TOpt.GlobalGraph newNodes fields annotations schemeRoots varSupers, ctx1 )
@@ -476,7 +489,7 @@ expandDefinition ctx site maybeRegion declType body =
                             { m
                                 | notCheap = m.notCheap + 1
                                 , cheapSeen = m.cheapSeen + 1
-                                , notCheapByName = tally ctxD.who m.notCheapByName
+                                , notCheapByName = tallyIf ctxD.reportOn ctxD.who m.notCheapByName
                             }
                         )
                         ctxD
@@ -541,7 +554,7 @@ expandDefinition ctx site maybeRegion declType body =
                             { m
                                 | cheapYes = m.cheapYes + 1
                                 , cheapSeen = m.cheapSeen + 1
-                                , byName = tally ctx2.who m.byName
+                                , byName = tallyIf ctx2.reportOn ctx2.who m.byName
                             }
                         )
                         { ctx2 | state = state1 }
@@ -574,27 +587,27 @@ isCtorAlias gate body =
             True
 
         TOpt.VarGlobal _ g _ ->
-            CoreDict.member (TOpt.toComparableGlobal g) gate.ctors
+            Kv.member g gate.ctors
 
         _ ->
             False
 
 
-{-| Returns the set of `Ctor` globals in the graph, keyed by comparable global
-as `buildIndex` is.
+{-| Returns the set of `Ctor` globals in the graph, keyed by global as
+`buildIndex` is.
 -}
-buildCtorSet : TOpt.GlobalGraph TypeIds.MVarId -> CoreDict.Dict String ()
+buildCtorSet : TOpt.GlobalGraph TypeIds.MVarId -> Kv TOpt.Global ()
 buildCtorSet (TOpt.GlobalGraph nodes _ _ _ _) =
     Dict.foldl
         (\g node acc ->
             case node of
                 TOpt.Ctor _ _ _ ->
-                    CoreDict.insert (TOpt.toComparableGlobal g) () acc
+                    Kv.insert g () acc
 
                 _ ->
                     acc
         )
-        CoreDict.empty
+        Kv.empty
         nodes
 
 
@@ -867,31 +880,38 @@ calls whose head is not a global, cycle member or kernel are left alone.
 -}
 expandArgLambdas : Ctx -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> ( List (TOpt.Expr TypeIds.MVarId), Ctx )
 expandArgLambdas ctx func args =
-    case calleeName func of
-        Nothing ->
-            ( args, ctx )
+    if not (isNamedCallee func) then
+        ( args, ctx )
 
-        Just callee ->
-            let
-                ( expectedTypes, _ ) =
-                    spine (TOpt.typeOf func)
-            in
-            List.foldl
-                (\( index, arg ) ( acc, c ) ->
-                    let
-                        ( arg1, c1 ) =
-                            case indexOf index expectedTypes of
-                                Just expected ->
-                                    expandOneLambda c callee expected arg
+    else
+        let
+            -- Read only by the name tallies.
+            callee =
+                if ctx.reportOn then
+                    calleeName func
 
-                                Nothing ->
-                                    ( arg, c )
-                    in
-                    ( arg1 :: acc, c1 )
-                )
-                ( [], ctx )
-                (List.indexedMap Tuple.pair args)
-                |> Tuple.mapFirst List.reverse
+                else
+                    ""
+
+            ( expectedTypes, _ ) =
+                spine (TOpt.typeOf func)
+        in
+        List.foldl
+            (\( index, arg ) ( acc, c ) ->
+                let
+                    ( arg1, c1 ) =
+                        case indexOf index expectedTypes of
+                            Just expected ->
+                                expandOneLambda c callee expected arg
+
+                            Nothing ->
+                                ( arg, c )
+                in
+                ( arg1 :: acc, c1 )
+            )
+            ( [], ctx )
+            (List.indexedMap Tuple.pair args)
+            |> Tuple.mapFirst List.reverse
 
 
 {-| Returns `arg` expanded to the arity of `expected` when it is a lambda literal
@@ -951,7 +971,7 @@ expandOneLambda ctx callee expected arg =
                             { m
                                 | notCheap = m.notCheap + 1
                                 , cheapSeen = m.cheapSeen + 1
-                                , notCheapByName = tally callee m.notCheapByName
+                                , notCheapByName = tallyIf ctxD.reportOn callee m.notCheapByName
                             }
                         )
                         ctxD
@@ -975,7 +995,7 @@ expandOneLambda ctx callee expected arg =
                                 | conts = m.conts + 1
                                 , cheapYes = m.cheapYes + 1
                                 , cheapSeen = m.cheapSeen + 1
-                                , byName = tally callee m.byName
+                                , byName = tallyIf ctx2.reportOn callee m.byName
                             }
                         )
                         { ctx2 | state = state1 }
@@ -1314,31 +1334,31 @@ cheapCallee ctx func argCount =
                     False
 
         TOpt.VarGlobal _ g _ ->
-            cheapGlobalCall ctx (TOpt.toComparableGlobal g) argCount
+            cheapGlobalCall ctx g argCount
 
         TOpt.VarCycle _ home name _ ->
-            cheapGlobalCall ctx (TOpt.toComparableGlobal (TOpt.Global home name)) argCount
+            cheapGlobalCall ctx (TOpt.Global home name) argCount
 
         _ ->
             False
 
 
-{-| Tells whether a call of the global keyed `key` with `argCount` arguments is
+{-| Tells whether a call of the global `global` with `argCount` arguments is
 cheap: an under-applied call (a PAP) is, a saturated one is when the callee's
 body cost is at most the threshold, and an over-applied one or a call of an
 unknown global is not. A global of arity 0 is cheap only when it is a kernel
 alias whose `aliasCost` is within the threshold.
 -}
-cheapGlobalCall : Gate -> String -> Int -> Bool
-cheapGlobalCall ctx key argCount =
-    case CoreDict.get key ctx.arity of
+cheapGlobalCall : Gate -> TOpt.Global -> Int -> Bool
+cheapGlobalCall ctx global argCount =
+    case Kv.get global ctx.arity of
         Nothing ->
             False
 
         Just arity ->
             if arity <= 0 then
                 -- `x :: xs` reaches the kernel alias `List.cons` this way.
-                case CoreDict.get key ctx.aliasCost of
+                case Kv.get global ctx.aliasCost of
                     Just c ->
                         c <= ctx.threshold
 
@@ -1349,7 +1369,7 @@ cheapGlobalCall ctx key argCount =
                 True
 
             else if argCount == arity then
-                Maybe.withDefault (ctx.threshold + 1) (CoreDict.get key ctx.cost) <= ctx.threshold
+                Maybe.withDefault (ctx.threshold + 1) (Kv.get global ctx.cost) <= ctx.threshold
 
             else
                 False
@@ -1428,34 +1448,37 @@ can grow between the tables, and judging it by cost at arity 0 could break the
 growth property above. `ctors` is the set of `Ctor` globals, used to recognise
 constructor aliases.
 
+The tables are `Kv`s keyed by global and are only looked up, never iterated,
+so their hash order cannot reach the output.
+
 -}
 type alias Gate =
     { threshold : Int
-    , arity : CoreDict.Dict String Int
-    , cost : CoreDict.Dict String Int
-    , aliasCost : CoreDict.Dict String Int
-    , ctors : CoreDict.Dict String ()
+    , arity : Kv TOpt.Global Int
+    , cost : Kv TOpt.Global Int
+    , aliasCost : Kv TOpt.Global Int
+    , ctors : Kv TOpt.Global ()
     }
 
 
 {-| Returns the `Callee` of every `Define`, `TrackedDefine`, `Ctor` and cycle
-function definition, keyed by comparable global. A cycle member is keyed by
-its own name in the cycle's home module, so it is found by the same lookup as a
-plain definition. Cycle values are not indexed.
+function definition, keyed by global. A cycle member is keyed by its own name
+in the cycle's home module, so it is found by the same lookup as a plain
+definition. Cycle values are not indexed.
 -}
-buildIndex : TOpt.GlobalGraph TypeIds.MVarId -> CoreDict.Dict String Callee
+buildIndex : TOpt.GlobalGraph TypeIds.MVarId -> Kv TOpt.Global Callee
 buildIndex (TOpt.GlobalGraph nodes _ _ _ _) =
     Dict.foldl
         (\g node acc ->
             case node of
                 TOpt.Define e _ _ ->
-                    CoreDict.insert (TOpt.toComparableGlobal g) (calleeOfBody e) acc
+                    Kv.insert g (calleeOfBody e) acc
 
                 TOpt.TrackedDefine _ e _ _ ->
-                    CoreDict.insert (TOpt.toComparableGlobal g) (calleeOfBody e) acc
+                    Kv.insert g (calleeOfBody e) acc
 
                 TOpt.Ctor _ arity _ ->
-                    CoreDict.insert (TOpt.toComparableGlobal g) { arity = arity, cost = 1 } acc
+                    Kv.insert g { arity = arity, cost = 1 } acc
 
                 TOpt.Cycle _ _ funcDefs _ ->
                     let
@@ -1468,16 +1491,10 @@ buildIndex (TOpt.GlobalGraph nodes _ _ _ _) =
                         (\def inner ->
                             case def of
                                 TOpt.Def _ name body _ ->
-                                    CoreDict.insert
-                                        (TOpt.toComparableGlobal (TOpt.Global home name))
-                                        (calleeOfBody body)
-                                        inner
+                                    Kv.insert (TOpt.Global home name) (calleeOfBody body) inner
 
                                 TOpt.TailDef _ name args body _ _ ->
-                                    CoreDict.insert
-                                        (TOpt.toComparableGlobal (TOpt.Global home name))
-                                        { arity = List.length args, cost = cost body }
-                                        inner
+                                    Kv.insert (TOpt.Global home name) { arity = List.length args, cost = cost body } inner
                         )
                         acc
                         funcDefs
@@ -1485,7 +1502,7 @@ buildIndex (TOpt.GlobalGraph nodes _ _ _ _) =
                 _ ->
                     acc
         )
-        CoreDict.empty
+        Kv.empty
         nodes
 
 
@@ -1500,7 +1517,7 @@ three, although at a site where `c` is instantiated to a function the reference
 type has more arrows.
 
 -}
-buildPostArity : Gate -> TOpt.GlobalGraph TypeIds.MVarId -> CoreDict.Dict String Int
+buildPostArity : Gate -> TOpt.GlobalGraph TypeIds.MVarId -> Kv TOpt.Global Int
 buildPostArity gate (TOpt.GlobalGraph nodes _ _ _ _) =
     let
         arityAfter ctx declType body =
@@ -1517,21 +1534,18 @@ buildPostArity gate (TOpt.GlobalGraph nodes _ _ _ _) =
     Dict.foldl
         (\g node acc ->
             let
-                key =
-                    TOpt.toComparableGlobal g
-
                 ctx =
                     gate
             in
             case node of
                 TOpt.Define e _ meta ->
-                    CoreDict.insert key (arityAfter ctx meta.tipe e) acc
+                    Kv.insert g (arityAfter ctx meta.tipe e) acc
 
                 TOpt.TrackedDefine _ e _ meta ->
-                    CoreDict.insert key (arityAfter ctx meta.tipe e) acc
+                    Kv.insert g (arityAfter ctx meta.tipe e) acc
 
                 TOpt.Ctor _ arity _ ->
-                    CoreDict.insert key arity acc
+                    Kv.insert g arity acc
 
                 TOpt.Cycle _ _ funcDefs _ ->
                     let
@@ -1544,16 +1558,10 @@ buildPostArity gate (TOpt.GlobalGraph nodes _ _ _ _) =
                         (\def inner ->
                             case def of
                                 TOpt.Def _ name body tipe ->
-                                    CoreDict.insert
-                                        (TOpt.toComparableGlobal (TOpt.Global home name))
-                                        (arityAfter ctx tipe body)
-                                        inner
+                                    Kv.insert (TOpt.Global home name) (arityAfter ctx tipe body) inner
 
                                 TOpt.TailDef _ name args _ _ _ ->
-                                    CoreDict.insert
-                                        (TOpt.toComparableGlobal (TOpt.Global home name))
-                                        (List.length args)
-                                        inner
+                                    Kv.insert (TOpt.Global home name) (List.length args) inner
                         )
                         acc
                         funcDefs
@@ -1561,7 +1569,7 @@ buildPostArity gate (TOpt.GlobalGraph nodes _ _ _ _) =
                 _ ->
                     acc
         )
-        CoreDict.empty
+        Kv.empty
         nodes
 
 
@@ -1622,23 +1630,23 @@ innerBodyOf body =
 
 
 {-| Returns the body cost of every kernel-alias `Define` and `TrackedDefine`,
-keyed by comparable global.
+keyed by global.
 -}
-buildAliasCost : TOpt.GlobalGraph TypeIds.MVarId -> CoreDict.Dict String Int
+buildAliasCost : TOpt.GlobalGraph TypeIds.MVarId -> Kv TOpt.Global Int
 buildAliasCost (TOpt.GlobalGraph nodes _ _ _ _) =
     Dict.foldl
         (\g node acc ->
             case node of
                 TOpt.Define e _ _ ->
                     if isKernelAlias e then
-                        CoreDict.insert (TOpt.toComparableGlobal g) (cost e) acc
+                        Kv.insert g (cost e) acc
 
                     else
                         acc
 
                 TOpt.TrackedDefine _ e _ _ ->
                     if isKernelAlias e then
-                        CoreDict.insert (TOpt.toComparableGlobal g) (cost e) acc
+                        Kv.insert g (cost e) acc
 
                     else
                         acc
@@ -1646,7 +1654,7 @@ buildAliasCost (TOpt.GlobalGraph nodes _ _ _ _) =
                 _ ->
                     acc
         )
-        CoreDict.empty
+        Kv.empty
         nodes
 
 
@@ -1925,8 +1933,8 @@ to the old count would leave a PAP behind.
 calleeArity : Ctx -> TOpt.Expr TypeIds.MVarId -> Maybe Int
 calleeArity ctx func =
     let
-        capped key meta =
-            case CoreDict.get key ctx.gate.arity of
+        capped global meta =
+            case Kv.get global ctx.gate.arity of
                 Just arity ->
                     if arity <= 0 then
                         Nothing
@@ -1939,7 +1947,7 @@ calleeArity ctx func =
     in
     case func of
         TOpt.VarGlobal _ g meta ->
-            capped (TOpt.toComparableGlobal g) meta
+            capped g meta
 
         _ ->
             -- Kernels included: with no graph node, nothing says where a
@@ -1948,23 +1956,43 @@ calleeArity ctx func =
             Nothing
 
 
-{-| Returns the attribution key of a call head: the comparable global of a global
-or cycle member, `home.name` for a kernel, or `Nothing` for any other head.
+{-| Tells whether a call head is a global, a cycle member or a kernel, the heads
+whose lambda arguments the continuation rule expands.
 -}
-calleeName : TOpt.Expr TypeIds.MVarId -> Maybe String
+isNamedCallee : TOpt.Expr TypeIds.MVarId -> Bool
+isNamedCallee func =
+    case func of
+        TOpt.VarGlobal _ _ _ ->
+            True
+
+        TOpt.VarCycle _ _ _ _ ->
+            True
+
+        TOpt.VarKernel _ _ _ _ _ ->
+            True
+
+        _ ->
+            False
+
+
+{-| Returns the attribution key of a call head: the comparable global of a global
+or cycle member, `home.name` for a kernel, or the empty string for any other
+head, which `isNamedCallee` turns away first.
+-}
+calleeName : TOpt.Expr TypeIds.MVarId -> String
 calleeName func =
     case func of
         TOpt.VarGlobal _ g _ ->
-            Just (TOpt.toComparableGlobal g)
+            TOpt.toComparableGlobal g
 
         TOpt.VarCycle _ home name _ ->
-            Just (TOpt.toComparableGlobal (TOpt.Global home name))
+            TOpt.toComparableGlobal (TOpt.Global home name)
 
         TOpt.VarKernel _ _ home name _ ->
-            Just (home ++ "." ++ name)
+            home ++ "." ++ name
 
         _ ->
-            Nothing
+            ""
 
 
 {-| Returns one fresh `_eta<n>` binder for each of the given types, with the
@@ -2105,11 +2133,16 @@ countDeficit n m =
         { m | deficit3 = m.deficit3 + 1 }
 
 
-{-| Returns the counts with the one for `key` increased by one.
+{-| Returns the counts with the one for `key` increased by one when `on` holds
+(the config's `report`), and unchanged otherwise.
 -}
-tally : String -> CoreDict.Dict String Int -> CoreDict.Dict String Int
-tally key d =
-    CoreDict.update key (\v -> Just (1 + Maybe.withDefault 0 v)) d
+tallyIf : Bool -> String -> CoreDict.Dict String Int -> CoreDict.Dict String Int
+tallyIf on key d =
+    if on then
+        CoreDict.update key (\v -> Just (1 + Maybe.withDefault 0 v)) d
+
+    else
+        d
 
 
 {-| Where a definition the definition rule expands sits: a top-level

@@ -90,10 +90,11 @@ import Compiler.IR.Mono as Mono exposing (MonoExpr(..), MonoGraph(..), MonoNode(
 import Compiler.IR.Mono.Closure as Closure
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Runtime.HeapLimits as HeapLimits
-import Data.BitSet as BitSet
+import Data.BitSet as BitSet exposing (BitSet)
 import Data.Graph as Graph
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
+import Kv exposing (Kv)
 import Set
 
 
@@ -110,7 +111,8 @@ is in, and `inlinedByCallee` splits that count by callee, keyed by its qualified
 name (`Module.name`), or `spec:<id>` when the registry gives none.
 `inlineSourceSites` counts inlines by source call site, keyed
 `<callee>|<row:col-row:col>`, so that the specializations of one source call
-share a key; partial inlines are not counted there.
+share a key; partial inlines are not counted there. Both maps are filled
+only with `report` on; `inlineCount` is counted either way.
 
 `betaReductions` counts closure literals applied to at least one argument,
 those applied by forwarding included, and `betaForwards` counts the let-bound
@@ -189,12 +191,7 @@ buildBodyLookup (MonoGraph { nodes, callEdges }) =
                     ( accDict, specId + 1 )
 
                 Just node ->
-                    let
-                        isRecursive =
-                            Dict.get specId callGraph.isRecursive
-                                |> Maybe.withDefault False
-                    in
-                    if isRecursive then
+                    if BitSet.member specId callGraph.isRecursive then
                         ( accDict, specId + 1 )
 
                     else
@@ -309,7 +306,7 @@ residualTaxonomy inlineConfig (MonoGraph { nodes }) =
         specKind specId =
             case Array.get specId nodes of
                 Just (Just (MonoTailFunc _ _ _)) ->
-                    if Dict.member specId loopifiables then
+                    if Kv.member specId loopifiables then
                         "arg-to-loopifiable"
 
                     else
@@ -1141,7 +1138,7 @@ defaultWhitelist =
     , "the-sett/elm-mlir:Mlir.Bytecode.VarInt.encodeSignedVarInt"
     , "the-sett/elm-mlir:Mlir.Bytecode.Section.encodeSection"
 
-    -- eco/system SeqDict and SeqSet wrappers that hash their key (see the docstring)
+    -- eco/system SeqDict, SeqSet and Kv wrappers that hash their key (see the docstring)
     , "eco/system:SeqDict.get"
     , "eco/system:SeqDict.member"
     , "eco/system:SeqDict.lookup"
@@ -1150,6 +1147,10 @@ defaultWhitelist =
     , "eco/system:SeqSet.member"
     , "eco/system:SeqSet.insert"
     , "eco/system:SeqSet.remove"
+    , "eco/system:Kv.get"
+    , "eco/system:Kv.member"
+    , "eco/system:Kv.insert"
+    , "eco/system:Kv.remove"
     ]
 
 
@@ -1279,13 +1280,13 @@ unmatchedBareNames inlineConfig (MonoGraph { main, registry }) =
 {-| The call edges between specializations, with which of them are recursive.
 
 A specialization is recursive when it lies on a cycle of the edges, a self-edge
-included. `isRecursive` holds only the recursive ones, so a missing entry means
-not recursive.
+included. `isRecursive` is the set of the recursive ones; a `SpecId` beyond its
+capacity is not recursive.
 
 -}
 type alias CallGraph =
     { edges : Array (Maybe (List SpecId))
-    , isRecursive : Dict SpecId Bool
+    , isRecursive : BitSet
     }
 
 
@@ -1408,7 +1409,7 @@ buildCallGraph nodes edges =
                                 (\idx innerAcc ->
                                     case Array.get idx indexToSpecId of
                                         Just sid ->
-                                            Dict.insert sid True innerAcc
+                                            BitSet.insertGrowing sid innerAcc
 
                                         Nothing ->
                                             innerAcc
@@ -1416,7 +1417,7 @@ buildCallGraph nodes edges =
                                 acc
                                 (idx0 :: idxs)
                 )
-                Dict.empty
+                BitSet.empty
                 sccsInt
     in
     { edges = edges
@@ -1605,13 +1606,14 @@ kernelCallCost cfg prefix home name args resultTy =
 graph, the settings, the inline budget of the node being rewritten, the
 counters for fresh names and lambda ids, and the metrics.
 
-`inlineCandidates` maps each inline candidate to its parameters, its body, and
-a pair: whether it is _exact-only_, and the lambda-set member of its closure. An
-exact-only candidate is never inlined at a call passing fewer arguments than it
-has parameters; such a call keeps the callee's own partial application.
-`specArities` maps a specialization to the number of arguments it takes in one
-call, and is what application merging and forwarding compare argument counts
-with. `loopifiables` holds what `buildLoopifiables` accepted.
+`inlineCandidates` holds, at the `SpecId` of each inline candidate, its
+parameters, its body, and a pair: whether it is _exact-only_, and the
+lambda-set member of its closure. An exact-only candidate is never inlined at a
+call passing fewer arguments than it has parameters; such a call keeps the
+callee's own partial application. `specArities` holds, at a specialization's
+`SpecId`, the number of arguments it takes in one call, and is what application
+merging and forwarding compare argument counts with. `loopifiables` holds what
+`buildLoopifiables` accepted.
 
 `varCounter` numbers the fresh `mono_inline_<n>` names and is never reset
 during a run, so no two names it makes are equal. `lambdaCounter` numbers fresh
@@ -1621,15 +1623,14 @@ current node, against `maxInlinesPerFunction`.
 
 -}
 type alias RewriteCtx =
-    { inlineCandidates : Dict Int ( List ( Name, Mono.MonoType ), MonoExpr, ( Bool, Maybe Int ) )
-    , specArities : Dict Int Int -- recursive specs included
-    , loopifiables : Dict Int LoopifyInfo
+    { inlineCandidates : Array (Maybe ( List ( Name, Mono.MonoType ), MonoExpr, ( Bool, Maybe Int ) ))
+    , specArities : Array (Maybe Int) -- recursive specs included
+    , loopifiables : Kv Int LoopifyInfo
     , loopifyEnabled : Bool
-    , reshapeCensusOn : Bool -- `report`: fill `clearedMembers`
+    , reportOn : Bool -- `report`: fill `clearedMembers`, `inlinedByCallee`, `inlineSourceSites`
     , kernelFactsDce : Bool
     , preserveSets : Bool
     , registry : Mono.SpecializationRegistry
-    , whitelist : InlineNameSet
     , maxInlinesPerFunction : Int
     , maxIterations : Int
     , inlineCountThisFunction : Int
@@ -1772,7 +1773,7 @@ with lambda uid `newUid` at `site`, from a closure whose lambda-set member was
 -}
 bumpClearedMember : Int -> Maybe Int -> String -> RewriteCtx -> RewriteCtx
 bumpClearedMember newUid maybeMid site ctx0 =
-    if not ctx0.reshapeCensusOn then
+    if not ctx0.reportOn then
         ctx0
 
     else
@@ -1885,38 +1886,37 @@ regionKey (A.Region (A.Position r1 c1) (A.Position r2 c2)) =
 
 
 {-| Returns `ctx0` with an inline of `specId` recorded as `recordInline`
-records it, and also counted in `inlineSourceSites` under the callee's name
-and `region`.
+records it, and, when `report` is on, also counted in `inlineSourceSites`
+under the callee's name and `region`.
 -}
 recordInlineAt : A.Region -> SpecId -> RewriteCtx -> RewriteCtx
 recordInlineAt region specId ctx0 =
     let
         ctx =
             recordInline specId ctx0
-
-        m =
-            ctx.metrics
-
-        calleeKey =
-            Array.get specId ctx.registry.reverseMapping
-                |> Maybe.andThen identity
-                |> Maybe.andThen (\( g, _ ) -> globalToQualifiedName g)
-                |> Maybe.withDefault ("spec:" ++ String.fromInt specId)
     in
-    { ctx
-        | metrics =
-            { m
-                | inlineSourceSites =
-                    Dict.update (calleeKey ++ "|" ++ regionKey region)
-                        (\v -> Just (1 + Maybe.withDefault 0 v))
-                        m.inlineSourceSites
-            }
-    }
+    if not ctx.reportOn then
+        ctx
+
+    else
+        let
+            m =
+                ctx.metrics
+        in
+        { ctx
+            | metrics =
+                { m
+                    | inlineSourceSites =
+                        Dict.update (calleeKeyFor specId ctx ++ "|" ++ regionKey region)
+                            (\v -> Just (1 + Maybe.withDefault 0 v))
+                            m.inlineSourceSites
+                }
+        }
 
 
-{-| Returns `ctx` with an inline of `specId` counted: in `inlineCount`, in
-`inlinedByCallee` under the callee's qualified name (`spec:<id>` when the
-registry gives none), and against the current node's inline budget.
+{-| Returns `ctx` with an inline of `specId` counted: in `inlineCount`, against
+the current node's inline budget, and, when `report` is on, in
+`inlinedByCallee` under the callee's qualified name.
 -}
 recordInline : SpecId -> RewriteCtx -> RewriteCtx
 recordInline specId ctx =
@@ -1924,23 +1924,38 @@ recordInline specId ctx =
         m =
             ctx.metrics
 
-        calleeKey =
-            Array.get specId ctx.registry.reverseMapping
-                |> Maybe.andThen identity
-                |> Maybe.andThen (\( g, _ ) -> globalToQualifiedName g)
-                |> Maybe.withDefault ("spec:" ++ String.fromInt specId)
+        counted =
+            { m | inlineCount = m.inlineCount + 1 }
     in
     { ctx
         | metrics =
-            { m
-                | inlineCount = m.inlineCount + 1
-                , inlinedByCallee =
-                    Dict.insert calleeKey
-                        (1 + Maybe.withDefault 0 (Dict.get calleeKey m.inlinedByCallee))
-                        m.inlinedByCallee
-            }
+            if not ctx.reportOn then
+                counted
+
+            else
+                let
+                    calleeKey =
+                        calleeKeyFor specId ctx
+                in
+                { counted
+                    | inlinedByCallee =
+                        Dict.insert calleeKey
+                            (1 + Maybe.withDefault 0 (Dict.get calleeKey m.inlinedByCallee))
+                            m.inlinedByCallee
+                }
         , inlineCountThisFunction = ctx.inlineCountThisFunction + 1
     }
+
+
+{-| Returns the report key of the callee `specId`: its qualified name
+(`Module.name`), or `spec:<id>` when the registry gives none.
+-}
+calleeKeyFor : SpecId -> RewriteCtx -> String
+calleeKeyFor specId ctx =
+    Array.get specId ctx.registry.reverseMapping
+        |> Maybe.andThen identity
+        |> Maybe.andThen (\( g, _ ) -> globalToQualifiedName g)
+        |> Maybe.withDefault ("spec:" ++ String.fromInt specId)
 
 
 {-| Returns whether some parameter of function type is the callee of a call in
@@ -2021,10 +2036,10 @@ A `MonoTailFunc` qualifies when its body costs at most twice the larger of
 (`referencesSpec`), and has at least one eliminable function parameter.
 
 -}
-buildLoopifiables : Config.InlineConfig -> Array (Maybe MonoNode) -> Dict Int LoopifyInfo
+buildLoopifiables : Config.InlineConfig -> Array (Maybe MonoNode) -> Kv Int LoopifyInfo
 buildLoopifiables inlineConfig nodes =
     if not inlineConfig.loopify then
-        Dict.empty
+        Kv.empty
 
     else
         let
@@ -2068,12 +2083,12 @@ buildLoopifiables inlineConfig nodes =
                                 ( acc, specId + 1 )
 
                             else
-                                ( Dict.insert specId (LoopifyInfo params body flatParams) acc, specId + 1 )
+                                ( Kv.insert specId (LoopifyInfo params body flatParams) acc, specId + 1 )
 
                     _ ->
                         ( acc, specId + 1 )
             )
-            ( Dict.empty, 0 )
+            ( Kv.empty, 0 )
             nodes
             |> Tuple.first
 
@@ -2260,7 +2275,7 @@ tryLoopify ctx region specId args resultType =
         Nothing
 
     else
-        case Dict.get specId ctx.loopifiables of
+        case Kv.get specId ctx.loopifiables of
             Nothing ->
                 Nothing
 
@@ -2698,25 +2713,20 @@ initRewriteCtx inlineConfig rootPackage nodes registry callGraph nextLambdaIndex
             max inlineConfig.postMonoThreshold inlineConfig.hofThreshold
 
         candidates =
-            Array.foldl
-                (\maybeNode ( accDict, specId ) ->
+            Array.indexedMap
+                (\specId maybeNode ->
                     case maybeNode of
                         Nothing ->
-                            ( accDict, specId + 1 )
+                            Nothing
 
                         Just node ->
-                            let
-                                isRecursive =
-                                    Dict.get specId callGraph.isRecursive
-                                        |> Maybe.withDefault False
-                            in
-                            if isRecursive then
-                                ( accDict, specId + 1 )
+                            if BitSet.member specId callGraph.isRecursive then
+                                Nothing
 
                             else
                                 case getInlinableBody node of
                                     Nothing ->
-                                        ( accDict, specId + 1 )
+                                        Nothing
 
                                     Just ( params, body, calleeMember ) ->
                                         let
@@ -2763,24 +2773,22 @@ initRewriteCtx inlineConfig rootPackage nodes registry callGraph nextLambdaIndex
                                                     && not (inlineConfig.partialHof && hofAdmitted)
                                         in
                                         if blacklisted || (not withinBudget && not whitelisted) then
-                                            ( accDict, specId + 1 )
+                                            Nothing
 
                                         else
-                                            ( Dict.insert specId ( params, body, ( exactOnly, calleeMember ) ) accDict, specId + 1 )
+                                            Just ( params, body, ( exactOnly, calleeMember ) )
                 )
-                ( Dict.empty, 0 )
                 nodes
-                |> Tuple.first
 
         specArities =
-            Array.foldl
-                (\maybeNode ( acc, specId ) ->
+            Array.map
+                (\maybeNode ->
                     case maybeNode of
                         Just (MonoDefine (MonoClosure info _ _) _) ->
-                            ( Dict.insert specId (List.length info.params) acc, specId + 1 )
+                            Just (List.length info.params)
 
                         Just (MonoTailFunc params _ _) ->
-                            ( Dict.insert specId (List.length params) acc, specId + 1 )
+                            Just (List.length params)
 
                         -- A kernel alias (`and = Elm.Kernel.Bitwise.and`) or a
                         -- global alias (`userAnd = Bitwise.and`) has no closure
@@ -2792,25 +2800,18 @@ initRewriteCtx inlineConfig rootPackage nodes registry callGraph nextLambdaIndex
                                     flatArrowArity kernelType
                             in
                             if n > 0 then
-                                ( Dict.insert specId n acc, specId + 1 )
+                                Just n
 
                             else
-                                ( acc, specId + 1 )
+                                Nothing
 
                         Just (MonoDefine (MonoVarGlobal _ target _) _) ->
-                            case aliasArity nodes 4 target of
-                                Just n ->
-                                    ( Dict.insert specId n acc, specId + 1 )
-
-                                Nothing ->
-                                    ( acc, specId + 1 )
+                            aliasArity nodes 4 target
 
                         _ ->
-                            ( acc, specId + 1 )
+                            Nothing
                 )
-                ( Dict.empty, 0 )
                 nodes
-                |> Tuple.first
 
         loopifiables =
             buildLoopifiables inlineConfig nodes
@@ -2819,11 +2820,10 @@ initRewriteCtx inlineConfig rootPackage nodes registry callGraph nextLambdaIndex
     , specArities = specArities
     , loopifiables = loopifiables
     , loopifyEnabled = inlineConfig.loopify
-    , reshapeCensusOn = inlineConfig.report
+    , reportOn = inlineConfig.report
     , kernelFactsDce = inlineConfig.kernelFactsDce
     , preserveSets = inlineConfig.preserveSets
     , registry = registry
-    , whitelist = effectiveWhitelist
     , maxInlinesPerFunction = inlineConfig.maxPerFunction
     , maxIterations = inlineConfig.postMonoFixpointIterations
     , inlineCountThisFunction = 0
@@ -2835,7 +2835,7 @@ initRewriteCtx inlineConfig rootPackage nodes registry callGraph nextLambdaIndex
         , betaForwards = 0
         , partialMerges = 0
         , hofLoopified = 0
-        , loopifiable = Dict.size loopifiables
+        , loopifiable = Kv.size loopifiables
         , letEliminations = 0
         , kernelLetDCE = 0
         , deadLets = 0
@@ -4400,7 +4400,7 @@ calleeArity ctx funcExpr =
             Just (List.length info.params)
 
         MonoVarGlobal _ specId _ ->
-            Dict.get specId ctx.specArities
+            Array.get specId ctx.specArities |> Maybe.andThen identity
 
         MonoVarKernel _ _ _ _ kernelType ->
             -- A kernel's type is staged (`Int -> (Int -> Int)`), but its
@@ -5157,7 +5157,7 @@ tryInlineCall callRegion ctx specId args resultType =
         ( Nothing, ctx )
 
     else
-        case Dict.get specId ctx.inlineCandidates of
+        case Array.get specId ctx.inlineCandidates |> Maybe.andThen identity of
             Nothing ->
                 ( Nothing, ctx )
 
