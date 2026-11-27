@@ -72,7 +72,7 @@ isOn table =
 
 maxId : Int
 maxId =
-    32767
+    16383
 
 
 {-| The level of a custom type with constructors `shapes`.

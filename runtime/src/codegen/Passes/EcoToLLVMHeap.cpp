@@ -185,7 +185,7 @@ static int64_t computeAllocSize(Operation *op) {
     if (auto recOp = dyn_cast<eco::RecordConstructOp>(op))
         return static_cast<int64_t>(layout::recordByteSize(recOp.getFieldCount()));
     if (auto customOp = dyn_cast<eco::CustomConstructOp>(op))
-        return static_cast<int64_t>(layout::customByteSize(customOp.getSize()));
+        return customOp.getHashSlot() ? 0 : static_cast<int64_t>(layout::customByteSize(customOp.getSize()));
     if (auto boxOp = dyn_cast<eco::BoxOp>(op)) {
         Type inputType = boxOp.getValue().getType();
         if (inputType.isInteger(64) || inputType.isF64() || eco::isEcoCharType(inputType))
@@ -1109,21 +1109,24 @@ struct CustomConstructOpLowering : public OpConversionPattern<CustomConstructOp>
         const uint64_t K = pk.ext.size();
 
         // The constructor census (plans/constructor-representation-levels.md, M0): count the
-        // allocation, and keep the class id in the header's 15 `refcount` bits so that the minor
+        // allocation, and keep the class id in the header's low 14 `refcount` bits so that the minor
         // GC can attribute the object's promotion.
         uint64_t censusId = 0;
         auto censusAttr = op->getAttrOfType<IntegerAttr>("_census_id");
         if (censusAttr)
-            censusId = static_cast<uint64_t>(censusAttr.getInt()) & 0x7FFF;
+            censusId = static_cast<uint64_t>(censusAttr.getInt()) & 0x3FFF;
 
-        // As for a record; the meta word also carries the constructor tag.
-        uint64_t cusByteSize = layout::customByteSize(static_cast<uint64_t>(opSize));
+        // As for a record; the meta word also carries the constructor tag. A hash-slotted object (HEAP_090)
+        // has one more word, which the `eco.hashed.view` that follows writes.
+        const bool hashSlot = op.getHashSlot();
+        uint64_t cusByteSize = layout::customByteSize(static_cast<uint64_t>(opSize)) + (hashSlot ? 8 : 0);
         if (inlineAllocEnabled() && cusByteSize <= 4096) {
             uint64_t bitmap = pk.hdrBits;
             assert((bitmap >> 48) == 0 && "Custom unboxed bitmap overflow (>48 bits)");
             uint64_t header = value_enc::composeHeader(
                 value_enc::TagCustom, K, static_cast<uint64_t>(opSize))
-                | (censusId << value_enc::HeaderRefcountShift);
+                | (censusId << value_enc::HeaderRefcountShift)
+                | (hashSlot ? value_enc::HeaderHashSlotFlag : 0);
             uint64_t meta = (static_cast<uint64_t>(op.getTag()) & 0xFFFF)
                           | (bitmap << 16);
             if (censusAttr) {
@@ -1155,7 +1158,7 @@ struct CustomConstructOpLowering : public OpConversionPattern<CustomConstructOp>
 
         Value objHPtr = emitAllocWithSafepoint(
             op, rewriter, runtime,
-            runtime.getOrCreateAllocCustom(rewriter),
+            hashSlot ? runtime.getOrCreateAllocCustomHashSlot(rewriter) : runtime.getOrCreateAllocCustom(rewriter),
             ValueRange{tag, size});
         if (censusAttr) {
             auto idVal = LLVM::ConstantOp::create(rewriter, loc, i32Ty, static_cast<int32_t>(censusId));
@@ -1962,7 +1965,7 @@ static void emitFieldStoresForOp(
         // The constructor census (M0): count the allocation and stamp its class id in the header.
         if (auto idAttr = customOp->getAttrOfType<IntegerAttr>("_census_id")) {
             auto idVal = LLVM::ConstantOp::create(builder, loc, i32Ty,
-                                                  static_cast<int32_t>(idAttr.getInt() & 0x7FFF));
+                                                  static_cast<int32_t>(idAttr.getInt() & 0x3FFF));
             LLVM::CallOp::create(builder, loc, runtime.getOrCreateCtorCensusMark(builder),
                                  ValueRange{hptr, idVal});
         }

@@ -37,6 +37,14 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
             llvm::orc::ExecutorSymbolDef(
                 llvm::orc::ExecutorAddr::fromPtr(&eco_alloc_custom),
                 llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_alloc_custom_hash_slot")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_alloc_custom_hash_slot),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_hashed_view_hash")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_hashed_view_hash),
+                llvm::JITSymbolFlags::Exported);
         symbolMap[interner("eco_alloc_cons")] =
             llvm::orc::ExecutorSymbolDef(
                 llvm::orc::ExecutorAddr::fromPtr(&eco_alloc_cons),

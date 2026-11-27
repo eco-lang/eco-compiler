@@ -8,7 +8,7 @@ module Kv exposing
 {-| A dictionary of keys and values with no order: the fastest store of eco/system when nothing
 iterates it in a particular order.
 
-Keys need not be comparable. Each operation hashes its key with `Hash.hash` and settles a match with
+Keys need not be comparable. Each operation hashes its key with eco's value hash (the one `Hash.Hashed` stores) and settles a match with
 `==`. In native code a function that uses one key in several of `get`, `member`, `insert`, `update`
 and `remove` hashes it once: the compiler inlines those operations and merges the repeated hashes of
 the key. A key built from [`Hash.Hashed`](Hash#Hashed) parts hashes in time proportional to its own

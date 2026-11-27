@@ -64,9 +64,9 @@ inline void* toPtr(uint64_t val) {
     }
     // A heap word of a tagged union carries its constructor index in bits 43-52 (HEAP_086), so the whole
     // word is outside the heap while its low 43 bits are the object's address, in the heap or in
-    // PermanentSpace (a tagged interned literal). A raw address that is not a heap word (a C++ static) can
-    // lie above 2^43, so the masked tests come second.
-    if (h.ptr_ind == 0 && (val & WORD_TAG_MASK) != 0) {
+    // PermanentSpace (a tagged interned literal). So does a `Hashed` view word, by its bit 53 (HEAP_091). A
+    // raw address that is not a heap word (a C++ static) can lie above 2^43, so the masked tests come second.
+    if (h.ptr_ind == 0 && (val & WORD_KEEP_MASK) != 0) {
         void* masked = hpToAddr(h);
         if (Allocator::instance().isInHeap(masked)) return Allocator::resolveFast(h);
         if (PermanentSpace::instance().contains(masked)) return masked;

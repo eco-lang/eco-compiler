@@ -62,7 +62,9 @@ Decided 2026-11-26. Every step below follows them; Appendix D is their evidence.
    runtime (`design_docs/theory/runtime/value-hash.md`).
    **Accepted exceptions (2026-11-27, measured in Phase 5, §11.4 "Outcome"):** `MonoType`'s packed hash and
    `mixHash` (gate G5 failed, so 5.5-5.8 were not done), and TypeTable's `hashT` (every `Hash.hash`/`Kv` form of
-   step 5.3 was 5-10 s slower on a self-compile).
+   step 5.3 was 5-10 s slower on a self-compile). (`plans/can-type-interning.md` Phase 2 replaced `hashT`
+   with a stored `Hash.hash` per `Can.Type` node on 2026-11-27, measured +2.0 % wall (and again as `Can.Type = Hashed (Node id)` in plans/hashed-self-hashing-constructors.md Phase 5: +3.2 %, reverted; the exception stays), and was rolled back; the
+   exception stands until `plans/hashed-self-hashing-constructors.md`.)
 2. **One 32-bit hash per value, never packed.** JS's 53-bit exact-integer limit then never matters. 32 bits is
    enough: on the compiler's real 381,542 canonical types a good 32-bit hash puts 28-46 entries in shared buckets
    (34 expected), against 194,886 for today's hand-written hash (D.1, D.3); ~0.2 % at 10M entries. A shared hash

@@ -88,12 +88,14 @@ static bool hasFixedAllocSize(Operation *op) {
         Type inputType = boxOp.getValue().getType();
         return inputType.isInteger(64) || inputType.isF64() || eco::isEcoCharType(inputType);
     }
+    // A hash-slotted custom (HEAP_090) is allocated alone: the group initializers do not write its flag.
+    if (auto customOp = dyn_cast<eco::CustomConstructOp>(op))
+        return !customOp.getHashSlot();
     return isa<eco::AllocateStringOp>(op) ||
            isa<eco::ListConstructOp>(op) ||
            isa<eco::Tuple2ConstructOp>(op) ||
            isa<eco::Tuple3ConstructOp>(op) ||
-           isa<eco::RecordConstructOp>(op) ||
-           isa<eco::CustomConstructOp>(op);
+           isa<eco::RecordConstructOp>(op);
 }
 
 // Returns the size in bytes, a multiple of 8, of the object `op` allocates, or 0 when `op` is not

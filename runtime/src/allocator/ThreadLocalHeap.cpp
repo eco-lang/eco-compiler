@@ -149,13 +149,21 @@ void initHeaderForTag(Header* hdr, Tag tag, size_t size) {
             const u32 maxN = isC ? CUSTOM_MAX_FIELDS : RECORD_MAX_FIELDS;
             const u32 W = static_cast<u32>((size - base) / sizeof(Unboxable));
             u32 n = 0, k = 0;
-            if (!splitPhysicalSlots(W, cap, n, k) || n > maxN)
+            bool slot = false;
+            if (!splitPhysicalSlots(W, cap, n, k)) {
+                // A W with no split may be n + K + 1 words: an object with a hash slot (HEAP_090). Its
+                // allocator (eco_alloc_custom_hash_slot) sets the header itself, whatever is decided here.
+                slot = W > 0 && splitPhysicalSlots(W - 1, cap, n, k);
+                if (!slot) ecoFatalWideObject(isC ? "initHeaderForTag(Custom)" : "initHeaderForTag(Record)", W);
+            }
+            if (n > maxN)
                 ecoFatalWideObject(isC ? "initHeaderForTag(Custom)" : "initHeaderForTag(Record)", W);
             h.size = n;
             h.unboxed = k;
-            if (k)
+            if (slot) h.refcount = kHashSlotFlag;
+            if (k + slot)
                 std::memset(reinterpret_cast<char*>(hdr) + base + size_t(n) * sizeof(Unboxable), 0,
-                            size_t(k) * sizeof(Unboxable));
+                            size_t(k + slot) * sizeof(Unboxable));
             break;
         }
         case Tag_DynRecord:

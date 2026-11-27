@@ -1617,6 +1617,40 @@ whitelist.
 - **Verdict:** KEPT. parse/check/build −2.2 s is outside single-run noise; mono +0.5 s is noise (nothing in mono
   changed). Minor GCs +5: the deferred closures, one per body node, cost little.
 
+### ct2: plans/can-type-interning.md Phase 2 (a `Hash.hash` stored in each composite `Can.Type` node; TypeTable reads it; `hashT` deleted): **fixed input, 3 interleaved rounds: wall +1.36 s (+2.0 %) vs ct14; output and every `.ecot` byte-identical; REVERTED (user: a public `Int` field does not give typed hash-consing)**
+
+Same source (the Phase 2 tree), cold, interleaved (wall s; parse/check/build s):
+
+| binary | runs | median | parse/check/build | mono | minor GC | promoted MiB | max RSS (kB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `eco-optCT14` (Phase 1) | 67.69, 67.90, 67.96 | **67.90** | 20.7, 21.3, 21.1 | 28.2-28.6 | 1434 | 7479-7519 | 7,289,544-7,308,868 |
+| `eco-optCT2` (Phase 2) | 69.26, 69.17, 70.38 | **69.26** | 20.7, 20.7, 21.1 | 28.1-28.7 | 1475-1478 | 7867-7873 | 7,531,984-7,654,344 |
+
+- **What:** a leading `Int` on `TLambda`, `TType`, `TRecord`, `TTuple`, `TAlias`, filled by smart constructors with
+  `Hash.hash` of the node's own fields and its children's stored hashes; TypeTable's `hashType = Can.typeHash`, `hashT`
+  deleted. ~600 sites migrated by a stock `elm make --report=json` loop. Fixed point, out.mlir and `eco-stuff`
+  byte-identical to `eco-optCT14`.
+- **Where the time went** (perf, all samples): construction-time hashing +~3 points (short-name String hashing; the
+  walker for `home` and the `Maybe` extension), old TypeTable hashing −1.7, GC +~2.5 from one more word per node
+  (promoted +390 MiB, RSS +~330 MB).
+- **Verdict:** a 2.0 % regression; rolled back by the user in favour of a typed design
+  (`plans/hashed-self-hashing-constructors.md`). The reference stays `ct14`.
+
+### hv2 / ht: plans/hashed-self-hashing-constructors.md (self-hashing constructors; Phase 5, `Can.Type` as `Hashed (Node id)`): **3 interleaved cold self-compiles, same session: HT 71.33 s median vs HV2 69.15 s = +3.2 % wall, max RSS +5.6 % (7.98 vs 7.56 GB); deterministic, fixed point; Phase 5 REVERTED (the plan's 5.3 rule: revert unless at least flat)**
+
+- `eco-optHV2`: the tree with the plan's Phases 1, 2 and 4 (hash slot, views, fused `Hash.hashed (Ctor ...)`,
+  String views), `Can.Type` unchanged; built by `eco-optCT14`. Runs 69.58 / 68.24 / 69.15 s. Not a separate
+  measurement of Phases 1-4 against ct14 (the compiler itself has no `Hashed`, so they should be flat;
+  ct14's 67.61 s is from another session).
+- `eco-optHT`: as HV2 with `type alias Type id = Hashed (Node id)` (smart constructors `Hash.hashed (Ctor ...)`,
+  fused natively; ~630 sites by script, `local-dev/hashed-bench/phase5/`), TypeTable bucketing by the stored
+  hash and `hashT` deleted; built by `eco-optHV2` so its own types get the fused construction. Runs
+  70.64 / 71.47 / 71.33 s. elm-tests 22,187 / 0 on Stage 1.
+- Allocation +0.03 % (30,679 vs 30,669 MB), minors 1470 vs 1456, minor GC 3.35 vs 3.19 s, majors 8 / 8;
+  209,191 wrappers (5 MiB, mostly `TVar`, R7). So the +2.2 s is mutator work: a hash per `Can.Type`
+  construction (each name's CRC: names are short Strings without a slot) and the view reads, the cost that
+  made ct2 +2.0 %. The RSS rise is the slot word on long-lived types.
+
 ## 6a. Batched end-of-series gates (run once each, after S8)
 
 - **G5 `TypedOptimizedCodecTest` (new):** 135/135 standard-suite modules round-trip the v2 codec
@@ -1927,3 +1961,6 @@ same-sitting control run, not the `ref` row's recorded wall. Details live in eac
 | kv5 | 72.07 | — | 1434 | 8 | 7467 | 7441436 | — (kv plan Phase 5 steps 5.0-5.4; gate G5 failed, 5.5-5.8 not done. FIXED INPUT, same session: KV5 72.07 median vs KV4r 72.74 = −0.9 %, within noise; the machine ran ~3 s faster than at kv4r, so the column is not comparable across sessions. TypeTable on Kv (5.3) cost +5-10 s in every rule-compliant form and was reverted to hashT; output identical) | kv4r |
 | ct1b | 70.14 | — | 1425 | 8 | 7464 | 7300660 | — (can-type-interning Phase 0 + 1.1b: varSupers deleted, .ecot v7; ONE run, FIXED INPUT same session: CT1b 70.14 vs pre-plan KV5 74.87 (KV5 also rebuilt package artifacts, dependency check +1.4 s; like-for-like ≈ −3.3 s); parse/check/build 27.3 → 23.8 s, other phases flat; output identical; 1.1 as planned was FLAT and undone) | kv5 |
 | ct14 | 67.61 | −1.75 | 1438 | 8 | 7476 | 7300136 | — (can-type-interning 1.4: intern while encoding, deferred body parts, pre-pass and TypeTable.ref deleted; ONE run, FIXED INPUT same session: CT14 67.61 vs CT1b 69.36; parse/check/build 23.2 → 21.0 s; out.mlir and all .ecot byte-identical (ids kept in pre-pass order); TypeTable now 2.56 % of samples, was 6.11 %) | ct1b |
+| ct2 | 69.26 | +1.36 | 1475 | 8 | 7871 | 7616400 | REVERTED (can-type-interning Phase 2: Hash.hash stored per composite Can.Type node; FIXED INPUT, 3 rounds: +2.0 % vs ct14; output identical; rolled back for a typed Hashed design) | ct14 |
+| hv2 | 69.15 | — | 1456 | 8 | 7722 | 7555920 | — (hashed-self-hashing-constructors Phases 1, 2, 4; Can.Type unchanged; 3 rounds, baseline of ht; other session than ct14) | ct14 |
+| ht | 71.33 | +2.18 | 1470 | 8 | 8092 | 7977052 | REVERTED (hashed-self-hashing-constructors Phase 5: Can.Type = Hashed (Node id); 3 interleaved rounds vs hv2: +3.2 % wall, RSS +5.6 %; fixed point) | hv2 |

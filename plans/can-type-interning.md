@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-11-27
-remaining: "Phase 1 done (0.1, 1.1b, 1.2, 1.4; 1.1 flat and replaced; 1.3 skipped). G2: TypeTable 2.56 % > 2 %, so Phase 2 waits on user decision D2; Phase 3 after Phase 2"
+remaining: "Phases 0-1 done (1.1 replaced by 1.1b, 1.3 skipped); Phase 2 implemented, measured (+2.0 % wall) and rolled back in favour of plans/hashed-self-hashing-constructors.md; Phase 3 depends on Phase 2 and is deferred with it; full gate for Phase 1 owed"
 ---
 
 # `Can.Type` and TypeTable: cut the walks, then carry a hash per node
@@ -226,6 +226,17 @@ decision D2.
 Each composite node stores its hash, computed once from its children when built, so every lookup hashes in O(1).
 No table and no threading (R6). This is the `MonoType` pattern (`Mono.elm:58-66`).
 
+**Side experiment (2026-11-27, `local-dev/hashed-bench`, 3M fresh type builds and interns, median of 3):**
+- No stored hash (today's `hashT`): 2.59 s. Elm `mix` in an `Int` field (D2a): 2.48 s. `Hash.hash` of an
+  all-Int tuple in an `Int` field (D2b without `Hashed`): 2.53 s. `Hashed Node`: 3.09 s, or 2.93 s with an
+  inline chain for known constructors.
+- So (a) and (b) cost the same: the intrinsic matches Elm arithmetic when its input is all Ints.
+- A stored hash gains little now that 1.4 looks each type up once; hashing at construction moves the
+  work rather than removing it.
+- `Hashed` costs ~0.4 s more, from generic walking of list and `Maybe` fields and wrapper allocation. Two
+  designs that remove the wrapper are outlined in `plans/hashed-unboxed-pair.md` and
+  `plans/hashed-self-hashing-constructors.md`.
+
 **D2 (user decision, before 2.1):** how the stored hash is computed.
 - (a) Elm arithmetic with `mix` in smart constructors: extends the accepted `hashT` exception to rule 1.
 - (b) `Hash.hash` over `(tag, fixed fields, child hashes)` once per construction: rule-compliant; one native call
@@ -274,6 +285,38 @@ No table and no threading (R6). This is the `MonoType` pattern (`Mono.elm:58-66`
 - **Size:** S.
 
 **2.4 Measure** (fe-opt-loop entry `ct2`). Revert Phase 2 if it is not a net gain over Phase 1.
+
+**Outcome of Phase 2 (2026-11-27): implemented, measured at +2.0 % wall, ROLLED BACK (user).** The record
+below is kept for the numbers and the migration method. The user rolled it back because a public `Int` field
+cannot enforce the build pattern (Elm cannot export constructors for matching only) and exposes hash values to
+user code; the goal is a typed `Hashed` representation with the `Int` field's cost, outlined in
+`plans/hashed-self-hashing-constructors.md`, with `Can.Type` as its motivating client. The tree is back at
+Phase 1: `hashT` and its hashing-rule exception stand.
+- **D2:** (b), `Hash.hash` once per construction. The user chose the built-in hash even if a little slower, to be
+  sped up later (`plans/hashed-unboxed-pair.md`, `plans/hashed-self-hashing-constructors.md`), with the decision
+  open to revisit.
+- **2.1:** the leading `Int` on `TLambda`, `TType`, `TRecord`, `TTuple`, `TAlias`; smart constructors `tLambdaS`,
+  `tType`, `tRecord`, `tTuple`, `tAlias` (and `tLambda` = `tLambdaS NoArrow`); `typeHash`. Each node hashes
+  `Hash.hash` of its tag, its own fields (arrow slot as `arrowSlotToInt`, home and name, field names and indexes,
+  extension, alias argument names, Holey/Filled) and its children's stored hashes; `TVar` and `TUnit` hash on
+  demand.
+- **2.2:** migrated compile-driven rather than in the seven hand-ordered groups: stock `elm make --report=json` on
+  `Terminal/Main.elm`, then on every test module mentioning `Can.`; each pattern-arity error got `_` at its
+  position, and in a module with no pattern errors left, every remaining qualified use became the smart
+  constructor. `Canonical.elm` and `Canonical/Alias.elm` (unqualified) by hand. Decoders build through the smart
+  constructors; no encoder writes the hash. `checkHashes` is `tests/Compiler/IR/CanonicalHashCheck.elm`, used by
+  `Compiler.IR.CanonicalTest` and over the pipeline's annotations in `TypedOptimizedCodecTest`.
+  `GoldenConstraintTest` prints constraints with `Debug.toString`, which now shows the stored hashes; its
+  fingerprint strips them (`withoutTypeHashes`), and all 13 recorded pairs still pass, so constraint generation is
+  unchanged.
+- **2.3:** `TypeTable.hashType = Can.typeHash`; `hashT`, `hashTypeElm`, `mix`, `hashName`, `hashHome` deleted;
+  `kv-stores-and-interning.md` hashing rule 1 no longer excepts `hashT`.
+- **2.4 (fixed input, 3 interleaved rounds):** `eco-optCT2` 69.26 s vs `eco-optCT14` 67.90 s median, +1.36 s
+  (+2.0 %); parse/check/build 21.1 → 20.7 s. out.mlir and every `.ecot` byte-identical. Profile: construction-time
+  hashing +~3 points of samples (short-name String hashing; the walker for `home` and the `Maybe` extension), the
+  old TypeTable hashing −1.7 points, GC +~2.5 points from one more word per node (promoted +390 MiB, RSS +~330 MB).
+- **Cheap follow-ups if the loss matters:** hash `home` from its strings instead of through the walker; give short
+  Strings a cheaper hash; Phase 3's sharing of ground types would cut the extra memory.
 
 ### Phase 3 (optional): share ground types across modules in `AssignMVarIds`
 

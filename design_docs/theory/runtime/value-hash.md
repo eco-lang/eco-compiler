@@ -1,4 +1,9 @@
-# Value hashing (`FNV.hash`, `Hash.hash`, `eco.hash`)
+# Value hashing (`FNV.hash`, `eco.hash`)
+
+eco/system's `Hash` module does not expose the hash (plans/hashed-self-hashing-constructors.md Phase 6,
+2026-11-27): user code reaches it only through `Hash.Hashed`, `==`, `HashedSet`, `HashedDict`, `SeqDict`,
+`SeqSet` and `Kv`, which call the internal `FNV.hash`. Where this document says `Hash.hash` it means that
+kernel (the tests read it through `test/eco-system/src/TestHash.elm`).
 
 eco hashes any Elm value with one function, defined here. eco/system's `SeqDict` and `SeqSet` key
 their tries on it. The native definition lives in the generic walker
@@ -153,6 +158,25 @@ override `compiler/kernel-overrides/HashedDebug.js`). On JavaScript a `Hashed` i
 `{ $: 'Hashed_elm_builtin', a: hash, b: value }`, and FNV.js gives it the same treatment as row 2.
 A recursive type that keeps its parts as `Hashed` hashes each node in time proportional to its own
 fields, and `HashedSet.intern` hash-conses it.
+
+### Views (HEAP_090, HEAP_091; plans/hashed-self-hashing-constructors.md)
+
+A `Hashed` has a second representation that allocates no wrapper: the value's object itself, carrying
+its hash in a slot, referred to by its word with bit 53 set (a *view*). The slot is one word after a
+Custom's or Record's fields and extension kind words, flagged by `Header.refcount` bit 14, holding the
+v5 hash of the object's word as the walker walks it (tag included). Compiled code makes one for
+`Hash.hashed (Ctor ...)` of a constructor built in place: the chain below, extended with an inline loop
+for a `List` field of `Hashed`, String, tuple or record elements, computes the hash before the object is
+allocated, and `eco.hashed.view` fills the slot (CGEN_097). `Eco_Kernel_FNV_hashed` views an object
+that already has a slot, and a String with a HEAP_088 slot (32+ units, or a slice, rope, UTF-8 view or
+large String), whose stored hash is its value hash computed from the raw state; everything else (an
+unslotted object, a bare tagged word, a nullary constructor, a primitive, a short String, a view) gets a
+wrapper. The numbers do not change: a view is `mix(kHashed); mix(slot)` nested and the slot on its own,
+exactly as a wrapper of the same value; a slotted object reached as a plain value is walked as one
+without a slot (the walker stops at `header.size` fields). `==` compares a `Hashed` with a `Hashed` in
+either representation by hash and then value. The inline reads decide by bit 53: `Hash.value` strips it
+or loads the wrapper's value (one select), and the stored hash is one load at a selected offset, with a
+cold call (`eco_hashed_view_hash`) for a String view.
 
 ## Cached String hashes (HEAP_088)
 

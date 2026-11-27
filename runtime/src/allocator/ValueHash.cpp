@@ -90,6 +90,17 @@ u32 nonZero(u32 h) { return h == 0 ? 1u : h; }
 
 u32 hashFromRaw(u32 raw, i64 n) { return nonZero(fmix32(raw ^ static_cast<u32>(n))); }
 
+u32 stringValueHash(void* s);
+
+// Returns the stored hash of the `Hashed` view `p` (HEAP_091): the low half of its object's hash slot
+// (HEAP_090), or for a String its value hash from the raw state in its HEAP_088 slot.
+u32 viewHash(HPointer p) {
+    void* o = Allocator::resolveFast(p);
+    if (hasHashSlot(static_cast<Header*>(o))) return static_cast<u32>(*hashSlotPtr(o));
+    assert(alloc::isString(o) && stringHashSlot(o) && "a Hashed view refers to an object without a hash slot");
+    return stringValueHash(o);
+}
+
 // The raw state of the String `s`, computed from its units: reads and writes no slot.
 u32 rawFromUnits(void* s) {
     u32 c = crc32c::kEmpty;
@@ -354,6 +365,13 @@ struct Hasher {
     }
 
     void boxed(HPointer p, int depth) {
+        // A `Hashed` view (HEAP_091) is a `Hashed` whose hash is its object's slot: hashed as a wrapper is,
+        // by the stored hash, before the tag of the word it views is looked at.
+        if (isViewBits(hpBits(p))) {
+            mix(kHashed);
+            mix(viewHash(p));
+            return;
+        }
         // A word's bits 43-52 (a tagged union's constructor, HEAP_086, or a null-cons or spare word's index)
         // are mixed in first, and the rest of the word is hashed without them, as `==` compares tags first
         // and then the untagged words.
@@ -473,6 +491,14 @@ struct Hasher {
 
 u32 finish(const Hasher& h) { return nonZero(fmix32(h.h)); }
 
+// Returns the value hash of the heap String `s`, as `eco_hash_string` does: from its raw state, filling an
+// empty slot.
+u32 stringValueHash(void* s) {
+    Hasher hasher;
+    hasher.string(s, true);
+    return finish(hasher);
+}
+
 } // namespace
 
 uint32_t Elm::stringHashUncached(void* s) {
@@ -517,6 +543,7 @@ const char* Elm::checkStringHashSlot(void* obj) {
 extern "C" int64_t eco_hash_value(HPtr value) {
     const HPointer p = value.toHPointer();
     // A Hashed is its stored hash (HEAP_089): `Hash.hash (Hash.hashed x) == Hash.hash x`.
+    if (isViewBits(hpBits(p))) return static_cast<int64_t>(viewHash(p));
     if (!alloc::isConstant(p) && wordTag(hpBits(p)) == 0) {
         void* o = Allocator::instance().resolve(p);
         if (static_cast<Header*>(o)->tag == Tag_Hashed) return static_cast<int64_t>(static_cast<ElmHashed*>(o)->hash);
@@ -524,6 +551,15 @@ extern "C" int64_t eco_hash_value(HPtr value) {
     Hasher hasher;
     hasher.boxed(p, 0);
     return static_cast<int64_t>(finish(hasher));
+}
+
+uint32_t Elm::hashedViewHash(void* obj) {
+    if (hasHashSlot(static_cast<Header*>(obj))) return static_cast<u32>(*hashSlotPtr(obj));
+    return stringValueHash(obj);
+}
+
+extern "C" int64_t eco_hashed_view_hash(HPtr value) {
+    return static_cast<int64_t>(viewHash(value.toHPointer()));
 }
 
 extern "C" int64_t eco_hash_string(HPtr value) {

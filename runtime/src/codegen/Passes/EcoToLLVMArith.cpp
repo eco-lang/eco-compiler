@@ -1016,13 +1016,56 @@ constexpr int64_t kHashedHashOffset = 8, kHashedValueOffset = 16;
 static_assert(offsetof(Elm::ElmHashed, hash) == kHashedHashOffset, "ElmHashed.hash moved");
 static_assert(offsetof(Elm::ElmHashed, value) == kHashedValueOffset, "ElmHashed.value moved");
 
-// Loads the `ty` field at byte `offset` of the Hashed `hptr` (a heap pointer, never a constant),
-// through the forwarding check (HEAP_030).
-Value loadHashedField(OpBuilder &b, Location loc, Value hptr, int64_t offset, Type ty, const EcoRuntime &runtime) {
-    Value base = inlineResolvedBase(b, loc, hptr, runtime);
-    Value off = LLVM::ConstantOp::create(b, loc, b.getI64Type(), offset);
+// A Hashed is a wrapper (an ElmHashed) or a view (HEAP_091): its value's word with bit 53 set, referring to a
+// Custom or Record that ends in a hash slot (HEAP_090). Both are read without a branch: the address is the
+// word's low 43 bits either way, and bit 53 selects between the two offsets or values.
+constexpr int64_t kViewBit = 53;
+
+// Returns whether the Hashed `hptr` is a view: bit 53 of its word, a bit test (REP_LLVM_001(d)).
+Value isView(OpBuilder &b, Location loc, Value hptr) {
+    Type i64Ty = b.getI64Type();
+    Value bits = valueToI64(b, loc, hptr);
+    Value bit = LLVM::AndOp::create(b, loc, LLVM::LShrOp::create(b, loc, bits,
+        LLVM::ConstantOp::create(b, loc, i64Ty, b.getI64IntegerAttr(kViewBit))),
+        LLVM::ConstantOp::create(b, loc, i64Ty, b.getI64IntegerAttr(1)));
+    return LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::ne, bit,
+                                LLVM::ConstantOp::create(b, loc, i64Ty, b.getI64IntegerAttr(0)));
+}
+
+// Returns `hptr` with its word masked by `mask` (`llvm.ptrmask`), a pointer derived from it.
+Value maskWord(OpBuilder &b, Location loc, Value hptr, uint64_t mask) {
+    Value m = LLVM::ConstantOp::create(b, loc, b.getI64Type(), b.getI64IntegerAttr(static_cast<int64_t>(mask)));
+    return LLVM::PtrMaskOp::create(b, loc, hptr.getType(), hptr, m);
+}
+
+// Returns the object of the Hashed `hptr` (a heap word, never a constant) through the forwarding check
+// (HEAP_030): its word's low 43 bits, without a view's bit 53 or a viewed tagged word's bits 43-52.
+Value hashedObject(OpBuilder &b, Location loc, Value hptr, const EcoRuntime &runtime) {
+    return inlineResolvedBase(b, loc, maskWord(b, loc, hptr, (1ULL << 43) - 1), runtime);
+}
+
+// Returns the stored hash (u32) of the Hashed `hptr`: the `__eco_hashed_hash_inline` marker, which
+// EcoBackend expands (expandHashedHashMarkers) to a wrapper's u32 at byte 8 or a Custom or Record view's slot
+// at byte 16 + 8 * (header.size + header.unboxed) (HEAP_090), loaded inline through the forwarding check,
+// and a call of `eco_hashed_view_hash` for a String view. A marker, not an MLIR diamond, because the read
+// may sit inside a single-block scf region.
+Value loadHashedHash(OpBuilder &b, Location loc, Value hptr, const EcoRuntime &runtime) {
+    return LLVM::CallOp::create(b, loc, runtime.getOrCreateHashedHashInlineMarker(b), ValueRange{hptr})
+        .getResult();
+}
+
+// Returns the value of the Hashed `hptr`, boxed: a view's word without bit 53, or a wrapper's `value` slot. The
+// load at byte 16 is in bounds for a view too (a slotted object has at least one field and the slot), and its
+// result is then not used.
+Value loadHashedValue(OpBuilder &b, Location loc, Value hptr, const EcoRuntime &runtime) {
+    Value view = isView(b, loc, hptr);
+    Value base = hashedObject(b, loc, hptr, runtime);
+    Value off = LLVM::ConstantOp::create(b, loc, b.getI64Type(), kHashedValueOffset);
     Value fieldPtr = LLVM::GEPOp::create(b, loc, base.getType(), b.getI8Type(), base, ValueRange{off});
-    return LLVM::LoadOp::create(b, loc, ty, fieldPtr, offset == kHashedHashOffset ? 4 : 8).getResult();
+    Value word = LLVM::LoadOp::create(b, loc, b.getI64Type(), fieldPtr, 8).getResult();
+    Value wrapped = heapLoadI64ToValue(b, loc, word);
+    Value stripped = maskWord(b, loc, hptr, ~(1ULL << kViewBit));
+    return LLVM::SelectOp::create(b, loc, view, stripped, wrapped);
 }
 
 bool inlineEnabled() {
@@ -1074,8 +1117,7 @@ struct HashOpLowering : public OpConversionPattern<HashOp> {
         }
         if (kind == "hashed") {
             // A Hashed on its own hashes as its stored hash (HEAP_089), already in [1, 2^32).
-            Value h = valuehash::loadHashedField(rewriter, loc, v, valuehash::kHashedHashOffset,
-                                                 rewriter.getI32Type(), runtime);
+            Value h = valuehash::loadHashedHash(rewriter, loc, v, runtime);
             rewriter.replaceOpWithNewOp<arith::ExtUIOp>(op, i64Ty, h);
             return success();
         }
@@ -1155,8 +1197,7 @@ struct HashMixOpLowering : public OpConversionPattern<HashMixOp> {
             h = valuehash::mix(rewriter, loc, h, valuehash::c32(rewriter, loc, static_cast<uint32_t>(*op.getMarker())));
         else if (kind == "hashed") {
             // The walker's step for a nested Hashed: `kHashed`, then the stored hash; the value is not walked.
-            Value stored = valuehash::loadHashedField(rewriter, loc, adaptor.getValue(),
-                                                      valuehash::kHashedHashOffset, rewriter.getI32Type(), runtime);
+            Value stored = valuehash::loadHashedHash(rewriter, loc, adaptor.getValue(), runtime);
             h = valuehash::mix(rewriter, loc, valuehash::mix(rewriter, loc, h, valuehash::c32(rewriter, loc, valuehash::kHashed)), stored);
         }
         else
@@ -1215,9 +1256,41 @@ struct HashedValueOpLowering : public OpConversionPattern<HashedValueOp> {
     matchAndRewrite(HashedValueOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         Location loc = op.getLoc();
-        Value word = valuehash::loadHashedField(rewriter, loc, adaptor.getHashed(), valuehash::kHashedValueOffset,
-                                                rewriter.getI64Type(), runtime);
-        rewriter.replaceOp(op, heapLoadI64ToValue(rewriter, loc, word));
+        rewriter.replaceOp(op, valuehash::loadHashedValue(rewriter, loc, adaptor.getHashed(), runtime));
+        return success();
+    }
+};
+
+/**
+ * Lowers `eco.hashed.view` (HEAP_091, CGEN_097): stores the hash in the slot of the fresh hash-slotted object
+ * (HEAP_090), at byte 16 + 8 * (header.size + header.unboxed), and returns the object's word with bit 53 set,
+ * a pointer derived from it (as `eco.tag_word` makes one).
+ */
+struct HashedViewOpLowering : public OpConversionPattern<HashedViewOp> {
+    using OpConversionPattern::OpConversionPattern;
+
+    LogicalResult
+    matchAndRewrite(HashedViewOp op, OpAdaptor adaptor,
+                    ConversionPatternRewriter &rewriter) const override {
+        Location loc = op.getLoc();
+        Type i64Ty = rewriter.getI64Type();
+        auto c64 = [&](int64_t v) {
+            return LLVM::ConstantOp::create(rewriter, loc, i64Ty, rewriter.getI64IntegerAttr(v)).getResult();
+        };
+        Value obj = adaptor.getObject();
+        // Fresh (no collection since the construct), so no forwarding check; the tag bits are masked off.
+        Value base = valuehash::maskWord(rewriter, loc, obj, (1ULL << 43) - 1);
+        Value header = LLVM::LoadOp::create(rewriter, loc, i64Ty, base, 8).getResult();
+        Value size = LLVM::LShrOp::create(rewriter, loc, header, c64(32));
+        Value k = LLVM::AndOp::create(rewriter, loc, LLVM::LShrOp::create(rewriter, loc, header, c64(10)), c64(63));
+        Value off = LLVM::AddOp::create(rewriter, loc,
+            LLVM::ShlOp::create(rewriter, loc, LLVM::AddOp::create(rewriter, loc, size, k), c64(3)), c64(16));
+        Value slot = LLVM::GEPOp::create(rewriter, loc, base.getType(), rewriter.getI8Type(), base, ValueRange{off});
+        Value hash = LLVM::AndOp::create(rewriter, loc, adaptor.getHash(), c64(0xFFFFFFFFLL));
+        LLVM::StoreOp::create(rewriter, loc, hash, slot, 8);
+        Value view = LLVM::GEPOp::create(rewriter, loc, obj.getType(), rewriter.getI8Type(), obj,
+                                         ValueRange{c64(static_cast<int64_t>(1ULL << valuehash::kViewBit))});
+        rewriter.replaceOp(op, view);
         return success();
     }
 };
@@ -1913,6 +1986,7 @@ void eco::detail::populateEcoArithPatternsWithRuntime(
     patterns.add<HashMixOpLowering>(typeConverter, ctx, runtime);
     patterns.add<HashWalkOpLowering>(typeConverter, ctx, runtime);
     patterns.add<HashedValueOpLowering>(typeConverter, ctx, runtime);
+    patterns.add<HashedViewOpLowering>(typeConverter, ctx);
     patterns.add<FloatAsinOpLowering>(typeConverter, ctx, runtime);
     patterns.add<FloatAcosOpLowering>(typeConverter, ctx, runtime);
     patterns.add<FloatAtanOpLowering>(typeConverter, ctx, runtime);

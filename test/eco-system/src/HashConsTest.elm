@@ -16,6 +16,7 @@ import HashedSet exposing (HashedSet)
 import SeqSet
 import System
 import Task
+import TestHash
 
 
 type Ty
@@ -157,7 +158,7 @@ report () =
         _ =
             Debug.log "shapes"
                 [ List.map (value >> toPlain) first == List.reverse (List.map plain (List.range 1 1000))
-                , Hash.hash (TList (hashed TInt)) == Hash.hash (TList (hashed TInt))
+                , TestHash.hash (TList (hashed TInt)) == TestHash.hash (TList (hashed TInt))
                 ]
     in
     ()

@@ -46,6 +46,7 @@
 #include "allocator/StringOpsTest.hpp"
 #include "allocator/GcSafetyReproTest.hpp"
 #include "allocator/TaggedWordGcTest.hpp"
+#include "allocator/HashSlotViewTest.hpp"
 #include "allocator/ReviewBugGuardsTest.hpp"
 #include "codegen/RuntimeSymbolMapTest.hpp"
 #include "allocator/CaseMapTest.hpp"
@@ -1226,6 +1227,10 @@ int main(int argc, char* argv[]) {
     Testing::TestSuite taggedWordGcTests("TaggedWordGc");
     registerTaggedWordGcTests(taggedWordGcTests);
 
+    // Hash-slotted objects and Hashed views (HEAP_090, HEAP_091) survive every collection
+    Testing::TestSuite hashSlotViewTests("HashSlotView");
+    registerHashSlotViewTests(hashSlotViewTests);
+
     // Regression tests for runtime-review defects (cpp-review-bugs.md, RB-<line>)
     Testing::TestSuite reviewBugGuards("ReviewBugGuards");
     registerReviewBugGuards(reviewBugGuards);
@@ -1472,6 +1477,7 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(stringOpsTests));
     suite.add(std::move(gcSafetyReproTests));
     suite.add(std::move(taggedWordGcTests));
+    suite.add(std::move(hashSlotViewTests));
     suite.add(std::move(reviewBugGuards));
     suite.add(std::move(runtimeSymbolMapTests));
     suite.add(std::move(caseMapTests));

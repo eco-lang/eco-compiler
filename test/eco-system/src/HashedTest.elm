@@ -23,6 +23,7 @@ backends.
 import Hash exposing (Hashed, hashed, value)
 import System
 import Task
+import TestHash
 
 
 type Shape
@@ -38,7 +39,7 @@ main =
 
 transparent : a -> Bool
 transparent x =
-    Hash.hash (hashed x) == Hash.hash x
+    TestHash.hash (hashed x) == TestHash.hash x
 
 
 report : () -> ()

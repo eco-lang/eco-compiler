@@ -53,6 +53,13 @@ uint64_t getOrderGT();
 // Comparison Operations
 // ============================================================================
 
+/// Prepares the words `a` and `b` of two `Hash.Hashed` values for `==` when either is a view (HEAP_091),
+/// which `equal` cannot see once the words are resolved. Returns false when the stored hashes differ: the
+/// values are then unequal. Otherwise replaces each word by its value's word (a view's stripped word, a
+/// wrapper's `value`) and returns true; the caller compares those. Does nothing and returns true when
+/// neither word is a view.
+bool unwrapHashedViews(uint64_t& a, uint64_t& b);
+
 /// Returns the Order value LT, EQ or GT for the sign of `cmp3(a, b)`.
 ///
 /// Allocates nothing; the result is an embedded constant.

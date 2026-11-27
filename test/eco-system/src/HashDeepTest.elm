@@ -13,6 +13,7 @@ ones, and a container of a `Hashed` differs from the container of its plain valu
 import Hash exposing (hashed)
 import System
 import Task
+import TestHash
 
 
 type Chain
@@ -41,15 +42,15 @@ report () =
 
         _ =
             Debug.log "big"
-                [ Hash.hash (List.range 1 100000) == Hash.hash (List.range 1 100000)
-                , Hash.hash (chain 100000) == Hash.hash (chain 100000)
+                [ TestHash.sameHash (List.range 1 100000) (List.range 1 100000)
+                , TestHash.sameHash (chain 100000) (chain 100000)
                 ]
 
         _ =
             Debug.log "nested"
-                [ Hash.hash ( hashed long1, 1 ) == Hash.hash ( hashed (List.range 1 300), 1 )
-                , Hash.hash ( hashed long1, 1 ) /= Hash.hash ( long1, 1 )
-                , Hash.hash ( hashed long1, 1 ) /= Hash.hash ( hashed long2, 1 )
+                [ TestHash.hash ( hashed long1, 1 ) == TestHash.hash ( hashed (List.range 1 300), 1 )
+                , TestHash.hash ( hashed long1, 1 ) /= TestHash.hash ( long1, 1 )
+                , TestHash.hash ( hashed long1, 1 ) /= TestHash.hash ( hashed long2, 1 )
                 ]
     in
     ()

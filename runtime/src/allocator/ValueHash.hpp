@@ -26,6 +26,10 @@ uint32_t stringRawUncached(void* s);
 // Returns the raw state of the non-empty String `s` from its slot when filled, and otherwise computes it
 // and stores it in the slot; a rope is composed from its children, whose slots are filled too.
 uint32_t stringRaw(void* s);
+// Returns the stored hash of the `Hashed` view whose object is `obj` (HEAP_091): the low half of a Custom's or
+// Record's hash slot (HEAP_090), or for a String with a HEAP_088 slot its value hash, from its raw state (the
+// slot is filled first if it is 0).
+uint32_t hashedViewHash(void* obj);
 // Checks the hash slot of the heap object `obj` (HEAP_088): returns null when `obj` is not a String, has
 // no slot, or its slot is 0 or holds `stringRawUncached(obj)` (and, for a flat String, the rest of the
 // slot word is 0); otherwise what is wrong. Validate builds call it on every young object at each minor.
@@ -44,6 +48,10 @@ extern "C" {
 
 /// The hash of any boxed value.
 int64_t eco_hash_value(Elm::HPtr value);
+
+/// The stored hash of the `Hashed` view `value` (HEAP_091, `Elm::hashedViewHash`): the slow path of the inline
+/// hash read of a view whose object is not a Custom or Record (a String). Gc-leaf.
+int64_t eco_hashed_view_hash(Elm::HPtr value);
 
 /// The hash of a String (any form, or the Empty constant): `eco_hash_value` without its dispatch.
 int64_t eco_hash_string(Elm::HPtr value);

@@ -1,48 +1,25 @@
-module Hash exposing
-    ( hash
-    , Hashed, hashed, value
-    )
+module Hash exposing (Hashed, hashed, value)
 
-{-| Hash any value, and pair a value with its hash.
-
-@docs hash
-
-
-# Hashed values
+{-| Values that carry their hash.
 
 A `Hashed` value carries its hash with it, so that hashing it again, or hashing anything built from
 it, costs no walk of the value. Keep the parts of a recursive structure as `Hashed` and each node
 hashes in time proportional to its own number of fields: the basis of hash-consing (sharing one
-copy of each distinct structure, with `HashedSet.intern`).
+copy of each distinct structure, with `HashedSet.intern`). The hash itself is never shown: `==`,
+`HashedSet`, `HashedDict`, `SeqDict`, `SeqSet` and `Kv` use it.
+
+In native code `hashed (Ctor ...)` of a constructor built in place allocates nothing more than the
+constructor's own object, which then carries its hash, and so does `hashed` of a long `String`.
+
+The hash reads every unit of a `String` and every byte of `Bytes`, but only a bounded part of a large
+structure (256 elements, entries or fields in all, and 16 levels of nesting); a `Hashed` part counts as
+its stored hash, so a structure built from `Hashed` parts is told apart by them however deep it is.
 
 @docs Hashed, hashed, value
 
 -}
 
 import Eco.Kernel.FNV
-
-
-{-| A hash of any value: an `Int` in `[0, 2^32)`, never 0 on the native backend.
-
-Values that `==` finds equal have equal hashes. That is the only promise: two different values may
-share a hash, so a hash table built on it must still compare keys with `==` (as `SeqDict` and
-`SeqSet` do).
-
-The numbers are deterministic within one compiled program on one backend, but they follow how the
-compiler chose to lay the value out in memory, so they differ between the native and JavaScript
-backends, between programs, between compiler versions and between build modes. Never store a hash
-or send it elsewhere; compute it again where it is needed.
-
-The hash reads every unit of a `String` and every byte of `Bytes`, but only a bounded part of a large
-structure (256 elements, entries or fields in all, and 16 levels of nesting), so structures that differ
-only beyond those bounds hash alike. A [`Hashed`](#Hashed) part counts as its stored hash, so a
-structure built from `Hashed` parts is told apart by them however deep it is. Functions and other
-values that `==` does not compare by content hash by their kind only.
-
--}
-hash : a -> Int
-hash =
-    Eco.Kernel.FNV.hash
 
 
 {-| A value paired with its hash.

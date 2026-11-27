@@ -1,6 +1,6 @@
 module HashTest exposing (main)
 
-{-| `Hash.hash` gives equal values equal hashes, whatever their representation: Strings built in
+{-| eco's value hash gives equal values equal hashes, whatever their representation: Strings built in
 different ways (and, for lengths across the String hash's 32-unit rounds, flat copies, slices and
 ropes of many short UTF-8 and UTF-16 leaves), `0` and `-0`, records, tuples, custom types (an erased wrapper, a Maybe-shaped type,
 a tagged union), lists built by `::` and by `List.range`, Dicts and SeqDicts built in different
@@ -16,10 +16,10 @@ orders. No hash number is pinned: they differ between backends and programs.
 -- CHECK: inRange: True
 
 import Dict
-import Hash
 import SeqDict
 import System
 import Task
+import TestHash
 
 
 type Id
@@ -44,7 +44,7 @@ main =
 
 same : a -> a -> Bool
 same a b =
-    a == b && Hash.hash a == Hash.hash b
+    a == b && TestHash.sameHash a b
 
 
 report : () -> ()
@@ -118,6 +118,6 @@ report () =
                 ]
 
         _ =
-            Debug.log "inRange" (List.all (\h -> h >= 0 && h < 4294967296) (List.map Hash.hash [ "a", "b", "" ]))
+            Debug.log "inRange" (List.all (\h -> h >= 0 && h < 4294967296) (List.map TestHash.hash [ "a", "b", "" ]))
     in
     ()

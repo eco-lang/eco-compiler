@@ -383,9 +383,11 @@ constexpr int64_t TagCustom = 7;
 constexpr unsigned HeaderUnboxedShift = 10;  // tag:5 + color:2 + pin:1 + age:2
 // The bit at which the header word holds `Header.size`.
 constexpr unsigned HeaderSizeShift = 32;
-// The bit position of `Header.refcount` (15 bits), which a live object leaves unused; the constructor
-// census keeps a class id there (plans/constructor-representation-levels.md, M0).
+// The bit position of `Header.refcount` (15 bits). Bit 14 of it is the hash-slot flag (HEAP_090); the
+// constructor census keeps a class id in bits 0-13 (plans/constructor-representation-levels.md, M0).
 constexpr unsigned HeaderRefcountShift = 16;  // tag:5 + color:2 + pin:1 + age:2 + unboxed:6
+// `Elm::kHashSlotFlag` (refcount bit 14) in the header word: the object ends in a hash slot (HEAP_090).
+constexpr uint64_t HeaderHashSlotFlag = uint64_t{1} << (HeaderRefcountShift + 14);
 // Returns the header word of a newly allocated object with tag `tag`,
 // `Header.unboxed` equal to `unboxedBits` and `Header.size` equal to
 // `sizeField`, with every other field 0.
@@ -858,6 +860,9 @@ struct EcoRuntime {
     // Declares `eco_alloc_custom(constructor, field count)`, which allocates a
     // Custom. It may collect.
     mlir::LLVM::LLVMFuncOp getOrCreateAllocCustom(mlir::OpBuilder &builder) const;
+    // Declares `eco_alloc_custom_hash_slot(constructor, field count)`, which allocates as
+    // `eco_alloc_custom` does with a hash slot after the fields (HEAP_090).
+    mlir::LLVM::LLVMFuncOp getOrCreateAllocCustomHashSlot(mlir::OpBuilder &builder) const;
     // Declares `eco_alloc_string(length)`. It may collect.
     mlir::LLVM::LLVMFuncOp getOrCreateAllocString(mlir::OpBuilder &builder) const;
     // Declares `eco_alloc_string_literal(chars, length)`, which makes a String
@@ -1194,6 +1199,10 @@ struct EcoRuntime {
     // Declares the marker `__eco_string_len_inline`, gc-leaf, which the backend
     // replaces with inline code for a string's length.
     mlir::LLVM::LLVMFuncOp getOrCreateStringLenInlineMarker(mlir::OpBuilder &builder) const;
+    // Declares the `__eco_hashed_hash_inline(hptr) -> i32` marker, the stored hash of a Hash.Hashed (a
+    // wrapper or a view, HEAP_089/HEAP_091), which EcoBackend's expandHashedHashMarkers expands inline with
+    // a call to `eco_hashed_view_hash` for a String view.
+    mlir::LLVM::LLVMFuncOp getOrCreateHashedHashInlineMarker(mlir::OpBuilder &builder) const;
     // Declares `Elm_Kernel_String_length`. It is not gc-leaf.
     mlir::LLVM::LLVMFuncOp getOrCreateStringLength(mlir::OpBuilder &builder) const;
     // Declares `eco_string_append`, which may collect.

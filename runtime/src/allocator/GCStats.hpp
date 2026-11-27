@@ -74,9 +74,10 @@
 // Constructor census (plans/constructor-representation-levels.md, unit M0)
 // ============================================================================
 
-// The number of constructor-census ids: the ids live in `Header.refcount` (15 bits), and id 0 is
-// "unattributed" (an object built by kernel code or by the out-of-line allocation path).
-constexpr unsigned kCtorCensusIds = 1u << 15;
+// The number of constructor-census ids: the ids live in bits 0-13 of `Header.refcount` (bit 14 is the
+// hash-slot flag, HEAP_090), and id 0 is "unattributed" (an object built by kernel code or by the
+// out-of-line allocation path).
+constexpr unsigned kCtorCensusIds = 1u << 14;
 
 extern "C" {
 // Per census id: the `eco.construct.custom` executions, the `eco.make.custom` executions, and the
@@ -97,8 +98,8 @@ namespace Elm {
 // is on. Safe from parallel minor workers (relaxed atomic add); costs one predictable branch when off.
 inline void ctorCensusPromoted(const Header& h) {
 #if ENABLE_GC_STATS
-    if (__builtin_expect(eco_ctor_census_on, 0) && h.tag == Tag_Custom && h.refcount != 0)
-        __atomic_fetch_add(&eco_ctor_census_promoted[h.refcount], 1, __ATOMIC_RELAXED);
+    if (__builtin_expect(eco_ctor_census_on, 0) && h.tag == Tag_Custom && (h.refcount & (kCtorCensusIds - 1)) != 0)
+        __atomic_fetch_add(&eco_ctor_census_promoted[h.refcount & (kCtorCensusIds - 1)], 1, __ATOMIC_RELAXED);
 #else
     (void)h;
 #endif

@@ -200,6 +200,12 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocCustom(OpBuilder &builder) const {
     return getOrCreateFunc(builder, "eco_alloc_custom", funcTy);
 }
 
+LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocCustomHashSlot(OpBuilder &builder) const {
+    // eco_alloc_custom_hash_slot(ctor_id: i32, field_count: i32) -> hptr
+    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {I32_TY, I32_TY});
+    return getOrCreateFunc(builder, "eco_alloc_custom_hash_slot", funcTy);
+}
+
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocString(OpBuilder &builder) const {
     // eco_alloc_string(length: i32) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {I32_TY});
@@ -994,6 +1000,13 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringLenInlineMarker(OpBuilder &b) cons
     return getOrCreateFunc(b, "__eco_string_len_inline", funcTy, /*gcLeaf=*/true);
 }
 
+LLVM::LLVMFuncOp EcoRuntime::getOrCreateHashedHashInlineMarker(OpBuilder &b) const {
+    // __eco_hashed_hash_inline(ptr as1) -> i32. Declaration only: EcoBackend's
+    // expandHashedHashMarkers replaces every call with inline code.
+    auto funcTy = LLVM::LLVMFunctionType::get(I32_TY, {HPTR_TY});
+    return getOrCreateFunc(b, "__eco_hashed_hash_inline", funcTy, /*gcLeaf=*/true);
+}
+
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringLength(OpBuilder &b) const {
     // Elm_Kernel_String_length(str: hptr) -> i64
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY});
@@ -1294,6 +1307,7 @@ void EcoRuntime::materializeAllRuntimeDecls(OpBuilder &b) const {
     getOrCreateGetOrderLT(b); getOrCreateGetOrderEQ(b); getOrCreateGetOrderGT(b);
     getOrCreateStringCmp3(b); getOrCreateStringCmpOrder(b); getOrCreateUtilsCmp3(b);
     getOrCreateStringLenInlineMarker(b); getOrCreateStringLength(b);
+    getOrCreateHashedHashInlineMarker(b);
     getOrCreateOrderFromSign(b);
     getOrCreateCloneArray(b); getOrCreateArrayCheckKind(b); getOrCreateArrayEmpty(b);
     getOrCreateArraySingletonInt(b); getOrCreateArraySingletonFloat(b);

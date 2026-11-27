@@ -149,7 +149,9 @@ typedef enum {
  * `!pin && !builder && age >= promotion_age`.
  *
  * `refcount` holds no reference count. On a `Tag_Free` cell the old generation keeps free-list
- * link bits in it (OldGenSpace.hpp).
+ * link bits in it (OldGenSpace.hpp). On a `Custom` or `Record`, bit 14 (`kHashSlotFlag`) says the
+ * object ends in a hash slot (`hashSlotPtr`, HEAP_090), and bits 0-13 hold the constructor-census id
+ * of a `Custom` while the census is on (GCStats.hpp).
  */
 typedef struct {
     u32 tag : TAG_BITS;
@@ -182,7 +184,9 @@ typedef enum {
  * From the least significant bit: `constant` (bits 0-1) and `ptr_ind` (bit 2), then `ptr` (bits
  * 3-42), `null_cons_idx` (bits 43-52) and `padding` (bits 53-63). For a heap pointer the whole
  * word is the object's address, so `ptr` is the address divided by 8 and every other field is 0.
- * `null_cons_idx` is non-zero only in a null-cons word. `padding` is 0 in every well-formed word.
+ * `null_cons_idx` is non-zero only in a null-cons word. `padding` is 0 in every well-formed word,
+ * except bit 53 (`VIEW_BIT`) of a word that refers to a hash-slotted object as a `Hash.Hashed`
+ * (HEAP_089, HEAP_091).
  *
  * The bit-field layout is implementation-defined, and these words cannot be checked with
  * `static_assert` because `std::bit_cast` of a bit-field struct is not a constant expression.
@@ -348,11 +352,25 @@ inline void* hpToAddr(HPointer hp) {
 // Returns the constructor index a tagged heap word carries in bits 43-52 (0 for an untagged word).
 inline u32 wordTag(u64 b) { return static_cast<u32>((b & WORD_TAG_MASK) >> 43); }
 
-// Returns the heap word for the object now at `newAddr` that keeps the tag bits (43-52) of `old`: what
-// every collector writes back after moving or forwarding the object `old` named (HEAP_086). `newAddr`
-// must be 8-byte aligned and below 2^43.
+// Bit 53 of a word, the view bit: set, the word refers to a hash-slotted Custom or Record (HEAP_090) as
+// a `Hash.Hashed` whose hash is the object's slot (HEAP_089, HEAP_091). `hpToAddr` ignores it; a word
+// with it set is never read as a plain value: `stripView` gives the value's word.
+#define VIEW_BIT (1ULL << 53)
+
+// The bits of a heap word a collector keeps when it moves the object: the tag (43-52) and the view bit.
+#define WORD_KEEP_MASK (WORD_TAG_MASK | VIEW_BIT)
+
+// Returns whether the word `b` is a `Hashed` view (HEAP_091). Only a heap word can have the bit.
+inline bool isViewBits(u64 b) { return (b & VIEW_BIT) != 0; }
+
+// Returns the word `b` without its view bit: the value of a `Hashed` view, possibly a tagged word.
+inline u64 stripView(u64 b) { return b & ~VIEW_BIT; }
+
+// Returns the heap word for the object now at `newAddr` that keeps the tag bits (43-52) and the view bit
+// (53) of `old`: what every collector writes back after moving or forwarding the object `old` named
+// (HEAP_086, HEAP_091). `newAddr` must be 8-byte aligned and below 2^43.
 inline HPointer retarget(HPointer old, void* newAddr) {
-    return hpFromBits(reinterpret_cast<u64>(newAddr) | (hpBits(old) & WORD_TAG_MASK));
+    return hpFromBits(reinterpret_cast<u64>(newAddr) | (hpBits(old) & WORD_KEEP_MASK));
 }
 
 // Returns whether the word `b` is an embedded constant or null-cons word rather than a heap
@@ -871,6 +889,29 @@ static_assert(extWords(RECORD_MAX_FIELDS, RECORD_HDR_SLOTS) == 63, "Record K mus
 // generation, repeated here because this header cannot include the code generator.
 static_assert(sizeof(Custom) + (CUSTOM_MAX_FIELDS + 63) * 8 < 32 * 1024, "wide Custom stays below born-old LOT");
 static_assert(sizeof(Record) + (RECORD_MAX_FIELDS + 63) * 8 < 32 * 1024, "wide Record stays below born-old LOT");
+
+// ---- Hash slot (HEAP_090) ----
+// A Custom or Record built as a `Hash.Hashed` (HEAP_089, HEAP_091) ends in one more word after its K
+// extension kind words: the hash slot, holding the object's value hash (value-hash.md, definition v5)
+// as a u32 in its low half and 0 in its high half. `refcount` bit 14 says the slot is there;
+// `getObjectSizeFromHeader` counts it, and nothing that walks the fields (tracing, `==`, the hash
+// walker, `Debug.toString`) reaches it, since they stop at `header.size` fields.
+
+// The `Header.refcount` bit of a Custom or Record that ends in a hash slot.
+constexpr u32 kHashSlotFlag = 1u << 14;
+
+// Returns whether the object whose header is `h` ends in a hash slot. Only a Custom or Record can.
+inline bool hasHashSlot(const Header* h) {
+    return (h->tag == Tag_Custom || h->tag == Tag_Record) && (h->refcount & kHashSlotFlag) != 0;
+}
+
+// Returns the hash slot of `obj`, a Custom or Record whose header has `kHashSlotFlag`: the word after its
+// fields and its K extension kind words.
+inline u64* hashSlotPtr(void* obj) {
+    Header* h = static_cast<Header*>(obj);
+    Unboxable* values = h->tag == Tag_Custom ? static_cast<Custom*>(obj)->values : static_cast<Record*>(obj)->values;
+    return reinterpret_cast<u64*>(&values[size_t(h->size) + h->unboxed]);
+}
 // Returns the first extension kind word of `cl`, which is the K-th word from the end of the object.
 inline const u64* closureExtWords(const Closure* cl) {
     return reinterpret_cast<const u64*>(

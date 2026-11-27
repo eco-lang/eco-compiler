@@ -314,6 +314,25 @@ extern "C" HPtr eco_alloc_custom(uint32_t ctor_id, uint32_t field_count) {
     return ptrToHPointer(obj);
 }
 
+extern "C" HPtr eco_alloc_custom_hash_slot(uint32_t ctor_id, uint32_t field_count) {
+    assert(field_count > 0 &&
+           "0-field custom allocation forbidden (HEAP_044): embed a null-cons constant");
+    if (field_count > CUSTOM_MAX_FIELDS) ecoFatalWideObject("eco_alloc_custom_hash_slot", field_count);
+    const size_t size = wideByteSize(Tag_Custom, field_count) + sizeof(Unboxable);
+    void* obj = eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0);
+    if (!obj) return HPtr::fromBits(0);
+    // initHeaderForTag split the words by size alone, which can come out as n + 1 fields; this is the
+    // object's real shape: n fields, K extension kind words, then the hash slot (HEAP_090), all zeroed.
+    Custom* custom = static_cast<Custom*>(obj);
+    custom->header.size = field_count;
+    custom->header.unboxed = extWords(field_count, CUSTOM_HDR_SLOTS);
+    custom->header.refcount = kHashSlotFlag;
+    std::memset(&custom->values[field_count], 0, (size_t(custom->header.unboxed) + 1) * sizeof(Unboxable));
+    custom->ctor = ctor_id;
+    custom->unboxed = 0;
+    return ptrToHPointer(obj);
+}
+
 extern "C" void eco_set_unboxed(HPtr obj_hptr, uint64_t bitmap) {
     void* obj = hpointerToPtr(obj_hptr.toBits());
     if (!obj) return;
@@ -1354,7 +1373,10 @@ extern "C" void eco_ctor_census_mark(HPtr obj, int32_t id) {
     const unsigned i = static_cast<unsigned>(id) & (kCtorCensusIds - 1);
     ++eco_ctor_census_alloc[i];
     void* p = hpointerToPtr(obj.toBits());
-    if (p) static_cast<Header*>(p)->refcount = i;
+    if (p) {
+        Header* h = static_cast<Header*>(p);
+        h->refcount = (h->refcount & kHashSlotFlag) | i;   // keeps the hash-slot flag (HEAP_090)
+    }
 }
 
 extern "C" void eco_ctor_census_count(int32_t id, int32_t which) {
@@ -3583,7 +3605,8 @@ static void print_value(uint64_t val, int depth) {
         }
 
         case Tag_Hashed: {
-            // eco/system's Hash.Hashed (HEAP_089) prints as its value.
+            // eco/system's Hash.Hashed (HEAP_089) prints as its value. A view (HEAP_091) needs no case: its
+            // object is the value, printed as it is.
             print_value(hpBits(static_cast<ElmHashed*>(ptr)->value), depth);
             break;
         }
@@ -4306,11 +4329,12 @@ static void print_typed_value(uint64_t value, uint32_t type_id, int depth) {
         }
 
         // eco/system's Hash.Hashed (HEAP_089) prints as its value: its type is declared with one constructor
-        // whose one field is the value's type, which the type graph records.
+        // whose one field is the value's type, which the type graph records. A view (HEAP_091) is its value's
+        // word with the view bit; a wrapper holds the value.
         if (!isConstantBits(value)) {
             void* hp = hpointerToPtr(value);
-            if (hp && static_cast<Header*>(hp)->tag == Tag_Hashed) {
-                const uint64_t inner = hpBits(static_cast<ElmHashed*>(hp)->value);
+            if (hp && (isViewBits(value) || static_cast<Header*>(hp)->tag == Tag_Hashed)) {
+                const uint64_t inner = isViewBits(value) ? stripView(value) : hpBits(static_cast<ElmHashed*>(hp)->value);
                 const Elm::EcoCtorInfo* hInfo = (ctor_count == 1 && g_type_graph->ctors && g_type_graph->fields)
                     ? &g_type_graph->ctors[first_ctor] : nullptr;
                 if (hInfo && hInfo->field_count == 1) {
@@ -4581,11 +4605,12 @@ extern "C" uint32_t eco_get_custom_ctor(HPtr obj_hptr) {
 
 // Under ECO_HEAP_VALIDATE, aborts when `bits` is a heap word with bits 43-52 set: a tagged-union word
 // (HEAP_086), which compiled code reads with `eco.word_tag` and `eco.untag`, never through the out-of-line
-// entry points below. A missed site fails here instead of reading the field's object as the union's.
+// entry points below. A missed site fails here instead of reading the field's object as the union's. A
+// `Hashed` view word (bit 53, HEAP_091) is never read through them either.
 static inline void assertUntaggedHeapWord([[maybe_unused]] uint64_t bits, [[maybe_unused]] const char* where) {
 #if ECO_HEAP_VALIDATE
-    if (!isConstantBits(bits) && (bits & WORD_TAG_MASK) != 0) {
-        std::fprintf(stderr, "%s: received a tagged heap word 0x%016llx (HEAP_086)\n", where,
+    if (!isConstantBits(bits) && (bits & WORD_KEEP_MASK) != 0) {
+        std::fprintf(stderr, "%s: received a tagged or view heap word 0x%016llx (HEAP_086, HEAP_091)\n", where,
                      static_cast<unsigned long long>(bits));
         std::abort();
     }

@@ -1,6 +1,6 @@
 module HashedIdentityTest exposing (main)
 
-{-| `Hash.hash` of `Hash.Hashed` values, on their own and as tuple and record fields,
+{-| `TestHash.hash` of `Hash.Hashed` values, on their own and as tuple and record fields,
 with the stored hash read inline (plans/hashed-values-and-hash-consing.md F4: `eco.hash` and
 `eco.hash.mix` of kind `hashed`). HashedIdentityGenericTest.elm is the same program run with
 ECO_HASH_INLINE=0, so that every `Hashed` is hashed by the runtime walker (`eco_hash_value`,
@@ -16,6 +16,7 @@ own hash), so both files skip JavaScript.
 import Hash exposing (hashed, value)
 import System
 import Task
+import TestHash
 
 
 main : Platform.Program System.Environment () ()
@@ -28,20 +29,20 @@ report () =
     let
         _ =
             Debug.log "alone"
-                [ Hash.hash (hashed 42)
-                , Hash.hash (hashed "abc")
-                , Hash.hash (hashed [ 1, 2, 3 ])
-                , Hash.hash (hashed ( 1, "a" ))
+                [ TestHash.hash (hashed 42)
+                , TestHash.hash (hashed "abc")
+                , TestHash.hash (hashed [ 1, 2, 3 ])
+                , TestHash.hash (hashed ( 1, "a" ))
                 ]
 
         _ =
             Debug.log "fields"
-                [ Hash.hash ( hashed 1, 2 )
-                , Hash.hash ( 2, hashed 1 )
-                , Hash.hash { a = hashed "x", b = 'c' }
-                , Hash.hash ( 1, ( hashed [ 'a' ], hashed () ) )
-                , Hash.hash ( hashed ( hashed 1, 2 ), 3 )
-                , Hash.hash ( hashed 1, hashed 1, hashed 2 )
+                [ TestHash.hash ( hashed 1, 2 )
+                , TestHash.hash ( 2, hashed 1 )
+                , TestHash.hash { a = hashed "x", b = 'c' }
+                , TestHash.hash ( 1, ( hashed [ 'a' ], hashed () ) )
+                , TestHash.hash ( hashed ( hashed 1, 2 ), 3 )
+                , TestHash.hash ( hashed 1, hashed 1, hashed 2 )
                 ]
 
         _ =

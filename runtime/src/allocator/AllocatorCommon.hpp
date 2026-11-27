@@ -497,10 +497,13 @@ inline size_t getObjectSizeFromHeader(const Header *hdr) {
             break;
         case Tag_Custom:
             // HEAP_019/HEAP_077: the K = hdr->unboxed extension kind words follow values[size].
-            size = sizeof(Custom) + (size_t(hdr->size) + hdr->unboxed) * sizeof(Unboxable);
+            // HEAP_090: a hash-slotted object has one more word after them.
+            size = sizeof(Custom) + (size_t(hdr->size) + hdr->unboxed + ((hdr->refcount & kHashSlotFlag) != 0))
+                 * sizeof(Unboxable);
             break;
         case Tag_Record:
-            size = sizeof(Record) + (size_t(hdr->size) + hdr->unboxed) * sizeof(Unboxable);
+            size = sizeof(Record) + (size_t(hdr->size) + hdr->unboxed + ((hdr->refcount & kHashSlotFlag) != 0))
+                 * sizeof(Unboxable);
             break;
         case Tag_DynRecord:
             size = sizeof(DynRecord) + hdr->size * sizeof(HPointer);

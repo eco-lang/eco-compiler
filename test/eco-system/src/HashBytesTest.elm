@@ -1,6 +1,6 @@
 module HashBytesTest exposing (main)
 
-{-| `Hash.hash` of Bytes follows `==`, which compares Bytes by content in every form: a whole buffer
+{-| `TestHash.hash` of Bytes follows `==`, which compares Bytes by content in every form: a whole buffer
 and a slice of a larger buffer (`Bytes.Decode.bytes` of 32 or more bytes makes one) with the same 64
 bytes are equal, so they must hash alike (plans/hashed-values-and-hash-consing.md §2.1, definition
 v5 row 3). On JavaScript every Bytes value hashes alike, so the checks hold there too.
@@ -14,10 +14,10 @@ v5 row 3). On JavaScript every Bytes value hashes alike, so the checks hold ther
 import Bytes exposing (Bytes)
 import Bytes.Decode as Decode
 import Bytes.Encode as Encode
-import Hash
 import SeqDict
 import System
 import Task
+import TestHash
 
 
 main : Platform.Program System.Environment () ()
@@ -53,7 +53,7 @@ report () =
             Debug.log "equal" (whole == slice)
 
         _ =
-            Debug.log "sameHash" (Hash.hash whole == Hash.hash slice)
+            Debug.log "sameHash" (TestHash.hash whole == TestHash.hash slice)
 
         _ =
             Debug.log "inDict" (SeqDict.get slice dict == Just "found")

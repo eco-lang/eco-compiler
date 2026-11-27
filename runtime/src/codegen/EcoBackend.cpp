@@ -2466,6 +2466,93 @@ static void expandStringLenMarkers(Module &m) {
     marker->eraseFromParent();
 }
 
+// Replaces each `__eco_hashed_hash_inline` marker call in `m` with the stored hash (i32) of a Hash.Hashed
+// (HEAP_089): bit 53 of the word says a view (HEAP_091). The object is the word's low 43 bits through
+// `__eco_resolve_fwd`; its header decides:
+//
+//   a wrapper (no bit 53)             -> the u32 at byte 8 (ElmHashed.hash)
+//   a view of a Custom or Record      -> the u32 slot at 16 + 8 * (header.size + header.unboxed) (HEAP_090)
+//   a view of any other object        -> call gc-leaf eco_hashed_view_hash (a String's value hash, from its
+//                                        HEAP_088 raw state)
+//
+// The first two are one load at a selected offset, the third the cold edge. Marker (not an MLIR diamond)
+// because the read sits inside single-block scf regions, as for __eco_string_len_inline. MUST run before
+// expandInlineDerefs. Erases the marker declaration; stops the process with a fatal error if a use survives.
+static void expandHashedHashMarkers(Module &m) {
+    Function *marker = m.getFunction("__eco_hashed_hash_inline");
+    if (!marker || marker->use_empty()) {
+        if (marker) marker->eraseFromParent();
+        return;
+    }
+
+    LLVMContext &ctx = m.getContext();
+    Type *i8Ty = Type::getInt8Ty(ctx);
+    Type *i32Ty = Type::getInt32Ty(ctx);
+    Type *i64Ty = Type::getInt64Ty(ctx);
+    PointerType *as1 = PointerType::get(ctx, 1);
+
+    FunctionCallee fwdMarker = m.getOrInsertFunction(
+        "__eco_resolve_fwd", FunctionType::get(as1, {as1}, /*isVarArg=*/false));
+    if (auto *ff = dyn_cast<Function>(fwdMarker.getCallee()))
+        ff->addFnAttr("gc-leaf-function");
+    FunctionCallee slowFn = m.getOrInsertFunction(
+        "eco_hashed_view_hash", FunctionType::get(i64Ty, {as1}, /*isVarArg=*/false));
+    if (auto *sf = dyn_cast<Function>(slowFn.getCallee()))
+        sf->addFnAttr("gc-leaf-function");
+
+    SmallVector<CallInst *, 64> calls;
+    for (User *u : marker->users())
+        if (auto *ci = dyn_cast<CallInst>(u))
+            calls.push_back(ci);
+
+    const uint64_t tagMask = (1ULL << TAG_BITS) - 1;
+    for (CallInst *ci : calls) {
+        Value *v = ci->getArgOperand(0);
+        IRBuilder<> b(ci);
+        // The ptrtoint and its bit tests stay in this block (REP_LLVM_001(d)).
+        Value *bits = b.CreatePtrToInt(v, i64Ty, "eco.hbits");
+        Value *isView = b.CreateICmpNE(b.CreateAnd(b.CreateLShr(bits, 53), 1), ConstantInt::get(i64Ty, 0),
+                                       "eco.hview");
+        Value *addr = b.CreateIntrinsic(Intrinsic::ptrmask, {as1, i64Ty},
+                                        {v, ConstantInt::get(i64Ty, (1ULL << 43) - 1)}, nullptr, "eco.haddr");
+        CallInst *base = b.CreateCall(fwdMarker, {addr}, "eco.hbase");
+        Value *header = b.CreateAlignedLoad(i64Ty, base, Align(8), "eco.hhdr");
+        Value *tag = b.CreateAnd(header, tagMask);
+        Value *slotted = b.CreateOr(b.CreateICmpEQ(tag, ConstantInt::get(i64Ty, Elm::Tag_Custom)),
+                                    b.CreateICmpEQ(tag, ConstantInt::get(i64Ty, Elm::Tag_Record)));
+        Value *slow = b.CreateAnd(isView, b.CreateNot(slotted), "eco.hslow");
+
+        Instruction *slowTerm = nullptr, *fastTerm = nullptr;
+        SplitBlockAndInsertIfThenElse(slow, ci, &slowTerm, &fastTerm,
+                                      MDBuilder(ctx).createBranchWeights(1, 1000));
+        BasicBlock *contBB = ci->getParent();
+
+        IRBuilder<> sb(slowTerm);
+        Value *slowHash = sb.CreateTrunc(sb.CreateCall(slowFn, {v}), i32Ty, "eco.hslowhash");
+        BasicBlock *slowBB = slowTerm->getParent();
+
+        IRBuilder<> fb(fastTerm);
+        Value *words = fb.CreateAdd(fb.CreateLShr(header, 32), fb.CreateAnd(fb.CreateLShr(header, 10), 63));
+        Value *viewOff = fb.CreateAdd(fb.CreateShl(words, 3), ConstantInt::get(i64Ty, 16));
+        Value *off = fb.CreateSelect(isView, viewOff, ConstantInt::get(i64Ty, 8));
+        Value *hp = fb.CreateGEP(i8Ty, base, off, "eco.hslotp");
+        Value *fastHash = fb.CreateAlignedLoad(i32Ty, hp, Align(4), "eco.hhash");
+        BasicBlock *fastBB = fastTerm->getParent();
+
+        IRBuilder<> pb(&*contBB->getFirstInsertionPt());
+        PHINode *phi = pb.CreatePHI(i32Ty, 2, "eco.hhash.phi");
+        phi->addIncoming(slowHash, slowBB);
+        phi->addIncoming(fastHash, fastBB);
+
+        ci->replaceAllUsesWith(phi);
+        ci->eraseFromParent();
+    }
+
+    if (!marker->use_empty())
+        report_fatal_error("expandHashedHashMarkers: surviving marker use");
+    marker->eraseFromParent();
+}
+
 // Expands the list head and tail projection markers in `m`. The tail helper
 // may allocate, so it is not gc-leaf.
 static void expandListProjMarkers(Module &m) {
@@ -4170,6 +4257,8 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // eco.string.length markers. Same discipline again -- the
     // heap arm emits a __eco_resolve_fwd call that expandInlineDerefs consumes.
     expandStringLenMarkers(m);
+    // Hash.Hashed stored-hash markers: same discipline (a __eco_resolve_fwd call in the common path).
+    expandHashedHashMarkers(m);
     // eco.value.eq markers. Emits no __eco_resolve_fwd, but must
     // still precede RS4GC and propagateGcFreeLeafAttrs so arm 3 is seen as a call
     // to a gc-leaf declaration rather than an unknown marker.

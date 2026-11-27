@@ -139,6 +139,7 @@ add_executable(test
         allocator/StringOpsTest.cpp
         allocator/GcSafetyReproTest.cpp
         allocator/TaggedWordGcTest.cpp
+        allocator/HashSlotViewTest.cpp
         allocator/ReviewBugGuardsTest.cpp
         codegen/RuntimeSymbolMapTest.cpp
         allocator/CaseMapTest.cpp

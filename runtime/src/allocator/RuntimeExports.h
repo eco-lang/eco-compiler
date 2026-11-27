@@ -129,6 +129,9 @@ void* eco_alloc_with_roots(uint32_t tag, uint64_t size,
 // the fields are not written. `field_count` must not be 0 (asserted): a nullary constructor is an
 // embedded constant (HEAP_044). Above `CUSTOM_MAX_FIELDS` it calls `ecoFatalWideObject`, which aborts.
 HPtr eco_alloc_custom(uint32_t ctor_id, uint32_t field_count);
+// Allocates as `eco_alloc_custom` does, with a hash slot after the extension kind words (HEAP_090): the
+// header has `kHashSlotFlag`, and the slot is 0 until the caller writes the hash. May collect.
+HPtr eco_alloc_custom_hash_slot(uint32_t ctor_id, uint32_t field_count);
 
 // Allocates a cons cell holding `head` and `tail`, and returns it. May collect.
 //

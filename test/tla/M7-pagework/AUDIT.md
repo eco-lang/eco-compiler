@@ -687,3 +687,19 @@ Pins fired: region `NT.TenureParEnv` (**2f401dc5b602**).
 Change: the concurrent parallel tenure engine copies an object with `copyObjectForTenure` instead of `memcpy`: the same bytes, except that a String's 32-bit hash slot is read with a relaxed atomic load because the mutator may fill it concurrently (HEAP_088). Full argument in test/tla/M5-tenuring/AUDIT.md (same date): the hash slot is a non-pointer
 word outside this model's state; no atomic step, lock, shared location of a modelled protocol or memory order
 is added, removed or reordered. **Verdict: no model change needed.**
+
+
+## 2026-11-27 — Constructor-census ids shrink to 14 bits (HEAP_090, plans/hashed-self-hashing-constructors.md Phase 1)
+
+Pins fired: census `runtime/src/allocator/GCStats.hpp` (**1a6940b4453d**).
+
+Change: `ctorCensusPromoted`'s relaxed `__atomic_fetch_add` now indexes `eco_ctor_census_promoted` by
+`h.refcount & (kCtorCensusIds - 1)` instead of `h.refcount`, because bit 14 of `Header.refcount` is now the
+hash-slot flag of a Custom or Record (HEAP_090) and the census ids keep bits 0-13 (`kCtorCensusIds` 2^14). The
+counter is a statistics array behind `ECO_CTOR_CENSUS_OUT`, read only at exit; the same single relaxed RMW on the
+same array, from the same promotion paths, with a different index expression. No atomic step, lock, shared
+location of a modelled protocol or memory order is added, removed or reordered, and no footprint row changes
+meaning. (In the same change `retarget` in Heap.hpp keeps bit 53, the `Hashed` view bit (HEAP_091), beside the
+tag bits 43-52: as for HEAP_086, a bit outside every model's abstraction of a slot.) **Verdict: no model change
+needed.** Covered by `test/allocator/HashSlotViewTest.cpp` (serial, parallel and region minors, tenuring, majors,
+CAF promotion), which fails with bit 53 dropped from `retarget` and passes with it kept.

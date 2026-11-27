@@ -1048,6 +1048,12 @@ def Eco_CustomConstructOp : Eco_Op<"construct.custom", [Pure]> {
     The optional constructor attribute is for MLIR readability only and is
     not stored at runtime. Debug printing uses generic Ctor1, Ctor2, etc.
 
+    With `hash_slot`, the object ends in a hash slot (HEAP_090): one more word
+    after the extension kind words, and `Header.refcount` bit 14 set. The slot
+    is written by the `eco.hashed.view` that must use the result; the front end
+    sets the attribute only for `Hash.hashed (Ctor ...)` (CGEN_097). Such a
+    construct is never merged into an allocation group.
+
     Example:
     ```mlir
     %just = eco.construct.custom(%inner) <{tag = 1, size = 1, slot_kinds = array<i8: 0>, constructor = "Just"}> : (!eco.value) -> !eco.value
@@ -1060,7 +1066,9 @@ def Eco_CustomConstructOp : Eco_Op<"construct.custom", [Pure]> {
     I64Attr:$size,
     OptionalAttr<StrAttr>:$constructor,
     // One kind (0 boxed, 1 Int, 2 Float, 3 Char) per field (HEAP_019).
-    DenseI8ArrayAttr:$slot_kinds
+    DenseI8ArrayAttr:$slot_kinds,
+    // The object ends in a hash slot (HEAP_090).
+    UnitAttr:$hash_slot
   );
   let results = (outs Eco_Value:$result);
 
@@ -2788,9 +2796,10 @@ def Eco_HashWalkOp : Eco_Op<"hash.walk", [Pure]> {
 def Eco_HashedValueOp : Eco_Op<"hashed.value", [Pure]> {
   let summary = "The value of a Hash.Hashed";
   let description = [{
-    The `value` field of an eco/system `Hash.Hashed` object (an ElmHashed, HEAP_089): eco/system's
-    `Hash.value`, read inline through the forwarding check instead of calling `Eco_Kernel_FNV_value`.
-    The object is never written after it is made, so the op is pure. The result is the value boxed.
+    The value of an eco/system `Hash.Hashed` (HEAP_089): eco/system's `Hash.value`, read inline instead
+    of calling `Eco_Kernel_FNV_value`. A view (HEAP_091) is its word without bit 53; a wrapper (an
+    ElmHashed) has it in its `value` slot, loaded through the forwarding check. Bit 53 selects, without a
+    branch. Neither is written after it is made, so the op is pure. The result is the value boxed.
 
     ```mlir
     %v = eco.hashed.value %h : !eco.value -> !eco.value
@@ -2799,6 +2808,26 @@ def Eco_HashedValueOp : Eco_Op<"hashed.value", [Pure]> {
   let arguments = (ins Eco_Value:$hashed);
   let results = (outs Eco_Value:$result);
   let assemblyFormat = "$hashed attr-dict `:` type($hashed) `->` type($result)";
+}
+
+def Eco_HashedViewOp : Eco_Op<"hashed.view", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Make a Hash.Hashed view of a freshly built hash-slotted object";
+  let description = [{
+    Stores `hash` (the low 32 bits; the high half of the slot is 0) in the hash
+    slot (HEAP_090) of `object`, the result of an `eco.construct.custom` with
+    `hash_slot`, and returns its `Hash.Hashed` view (HEAP_091): the object's word
+    with bit 53 set, `getelementptr i8, v, 1 << 53` (not `inbounds`), a pointer
+    derived from `object`, as `eco.tag_word` makes one. `object` may be a tagged
+    word (`eco.tag_word` of the construct); the view keeps its tag. No call that
+    can collect comes between the construct and this op (CGEN_097).
+
+    ```mlir
+    %h = eco.hashed.view %obj, %hash : !eco.value, i64 -> !eco.value
+    ```
+  }];
+  let arguments = (ins Eco_Value:$object, Eco_Int:$hash);
+  let results = (outs Eco_Value:$result);
+  let assemblyFormat = "$object `,` $hash attr-dict `:` type($object) `,` type($hash) `->` type($result)";
 }
 
 def Eco_HashFinishOp : Eco_Op<"hash.finish", [Pure]> {

@@ -3,6 +3,7 @@
 #include "allocator/Allocator.hpp"
 #include "allocator/RuntimeExports.h"
 #include "allocator/StringOps.hpp"
+#include "allocator/ValueHash.hpp"
 #include "allocator/ListOps.hpp"
 #include "SeqDict.hpp"
 
@@ -66,6 +67,23 @@ static void* safeResolve(Allocator& allocator, HPointer p) {
     return allocator.resolve(p);
 }
 
+bool unwrapHashedViews(uint64_t& a, uint64_t& b) {
+    if (!isViewBits(a | b)) return true;
+    // Returns the stored hash of the Hashed `w` and replaces `w` by its value's word.
+    auto parts = [](uint64_t& w) -> u32 {
+        void* o = Allocator::resolveFast(hpFromBits(w));
+        if (isViewBits(w)) {
+            w = stripView(w);
+            // A Custom's or Record's slot inline; a String view's value hash out of line.
+            return hasHashSlot(static_cast<Header*>(o)) ? static_cast<u32>(*hashSlotPtr(o)) : hashedViewHash(o);
+        }
+        ElmHashed* hd = static_cast<ElmHashed*>(o);
+        w = hpBits(hd->value);
+        return hd->hash;
+    };
+    return parts(a) == parts(b);
+}
+
 /// Decides equality of two boxed slot words `ap` and `bp` when either is an embedded constant, or resolves
 /// both when neither is.
 ///
@@ -76,8 +94,17 @@ static void* safeResolve(Allocator& allocator, HPointer p) {
 ///
 /// The tags of tagged-union words (bits 43-52, HEAP_086) are compared first: words whose tags differ are
 /// two constructors and unequal (returns 0, `*eqResult` false), even over one address (`A s` and `B s`).
+/// Before them, a `Hashed` view on either side is unwrapped with `unwrapHashedViews` (HEAP_091).
 static int resolveAndCompare(Allocator& allocator, HPointer ap, HPointer bp,
                               void** aOut, void** bOut, bool* eqResult) {
+    // A `Hashed` view against a `Hashed` (HEAP_091): the hashes first, then the values' words.
+    if (__builtin_expect(isViewBits(hpBits(ap) | hpBits(bp)), 0)) {
+        uint64_t aw = hpBits(ap), bw = hpBits(bp);
+        if (aw == bw) { *eqResult = true; return 0; }
+        if (!unwrapHashedViews(aw, bw)) { *eqResult = false; return 0; }
+        ap = hpFromBits(aw);
+        bp = hpFromBits(bw);
+    }
     bool aConst = alloc::isConstant(ap);
     bool bConst = alloc::isConstant(bp);
 

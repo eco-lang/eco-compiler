@@ -4049,6 +4049,19 @@ generateSaturatedCallNoFusion ctx kind func args resultType callInfo =
                     , ctx = ctx2
                     }
 
+                ( "FNV", "hashed", [ ( valueExpr, ( valueVar, _ ) ) ] ) ->
+                    -- Hash.hashed of a constructor built here is that object with a hash slot, and its
+                    -- Hashed is its view (CGEN_097, HEAP_090, HEAP_091): the hash is computed inline as the
+                    -- walker computes it, the construct allocates the slot, and eco.hashed.view fills it.
+                    -- Any other argument (a bare or nullary constructor, a value built elsewhere) calls the
+                    -- kernel, which views an object that already has a slot and wraps anything else.
+                    case ( ctx1.ecoConfig.hashIntrinsic, generateHashedConstruct ctx1 argOps valueExpr valueVar ) of
+                        ( True, Just result ) ->
+                            result
+
+                        _ ->
+                            genericKernelCall ()
+
                 ( "FNV", "hash", [ ( valueExpr, ( valueVar, valueType ) ) ] ) ->
                     -- eco/system's value hash (Hash.hash, FNV.hash) at a known type becomes the
                     -- eco.hash op, computed inline for Int, Float, Char and Bool
@@ -7716,6 +7729,512 @@ generateHashOp ctx argOps valueExpr valueVar valueType =
 
     else
         generateHashOpWhole ctx argOps valueExpr valueVar valueType
+
+
+{-| `Hash.hashed (Ctor ...)` when `argOps` end in the `eco.construct.custom` that builds `valueVar`
+(possibly tagged by an `eco.tag_word`, HEAP_086): the hash chain of the constructor (`ctorHashOps`) goes
+in front of the construct, which gets `hash_slot` (HEAP_090), and an `eco.hashed.view` of the
+constructed word follows it (HEAP_091, CGEN_097). Nothing allocates between the construct and the view.
+`Nothing` when `argOps` end otherwise.
+-}
+generateHashedConstruct : Ctx.Context -> List MlirOp -> Mono.MonoExpr -> String -> Maybe ExprResult
+generateHashedConstruct ctx argOps valueExpr valueVar =
+    let
+        intAttr name op =
+            case Dict.get name op.attrs of
+                Just (IntAttr _ n) ->
+                    Just n
+
+                _ ->
+                    Nothing
+
+        produces v op =
+            List.map Tuple.first op.results == [ v ]
+
+        -- the ops before the construct, the construct, the tag_word after it, the word's tag
+        split =
+            case List.reverse argOps of
+                last :: beforeLast :: restRev ->
+                    if produces valueVar last && last.name == "eco.tag_word" then
+                        case ( intAttr "index" last, last.operands ) of
+                            ( Just idx, [ base ] ) ->
+                                if produces base beforeLast && beforeLast.name == "eco.construct.custom" then
+                                    Just { before = List.reverse restRev, construct = beforeLast, tagOps = [ last ], wordTag = idx }
+
+                                else
+                                    Nothing
+
+                            _ ->
+                                Nothing
+
+                    else if produces valueVar last && last.name == "eco.construct.custom" then
+                        Just { before = List.reverse (beforeLast :: restRev), construct = last, tagOps = [], wordTag = 0 }
+
+                    else
+                        Nothing
+
+                [ last ] ->
+                    if produces valueVar last && last.name == "eco.construct.custom" then
+                        Just { before = [], construct = last, tagOps = [], wordTag = 0 }
+
+                    else
+                        Nothing
+
+                [] ->
+                    Nothing
+
+        fieldMonoTypes =
+            case valueExpr of
+                Mono.MonoCall _ _ ctorArgs _ _ ->
+                    Just (List.map Mono.typeOf ctorArgs)
+
+                _ ->
+                    Nothing
+    in
+    case ( split, fieldMonoTypes ) of
+        ( Just { before, construct, tagOps, wordTag }, Just monoTypes ) ->
+            let
+                constructOp =
+                    construct
+            in
+            case ( intAttr "tag" constructOp, Dict.get "_operand_types" constructOp.attrs ) of
+                ( Just ctorTag, Just (ArrayAttr _ tyAttrs) ) ->
+                    let
+                        opTypes =
+                            List.filterMap
+                                (\a ->
+                                    case a of
+                                        TypeAttr t ->
+                                            Just t
+
+                                        _ ->
+                                            Nothing
+                                )
+                                tyAttrs
+                    in
+                    if List.length opTypes == List.length constructOp.operands && List.length monoTypes == List.length opTypes then
+                        let
+                            fields =
+                                List.map3 (\v t m -> ( v, t, ctorFieldHashPlan t m )) constructOp.operands opTypes monoTypes
+
+                            ( hashOps, hashVar, ctx1 ) =
+                                ctorHashOps ctx wordTag ctorTag fields
+
+                            ( viewVar, ctx2 ) =
+                                Ctx.freshVar ctx1
+
+                            ( ctx3, viewOp ) =
+                                Ops.mlirOp ctx2 "eco.hashed.view"
+                                    |> Ops.opBuilder.withOperands [ valueVar, hashVar ]
+                                    |> Ops.opBuilder.withResults [ ( viewVar, Types.ecoValue ) ]
+                                    |> Ops.opBuilder.withAttrs
+                                        (Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr I64 ]))
+                                    |> Ops.opBuilder.build
+
+                            slotted =
+                                { constructOp | attrs = Dict.insert "hash_slot" UnitAttr constructOp.attrs }
+                        in
+                        Just
+                            { ops = before ++ hashOps ++ [ slotted ] ++ tagOps ++ [ viewOp ]
+                            , resultVar = viewVar
+                            , resultType = Types.ecoValue
+                            , ctx = ctx3
+                            }
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+
+        _ ->
+            Nothing
+
+
+{-| How the chain of `Hash.hashed (Ctor ...)` hashes one constructor field, held as `opType` in the
+construct, of Elm type `monoType`: an unboxed Int, Float or Char and a String, Bool or `Hashed` inline,
+a `List` of `Hashed` or of String by an inline loop (`HashList`), anything else by `eco.hash.walk`.
+-}
+type CtorFieldHash
+    = FieldPlan HashPlan
+    | HashList HashPlan Mono.MonoType
+
+
+ctorFieldHashPlan : MlirType -> Mono.MonoType -> CtorFieldHash
+ctorFieldHashPlan opType monoType =
+    case opType of
+        I64 ->
+            FieldPlan (HashPrim "int" I64)
+
+        F64 ->
+            FieldPlan (HashPrim "float" F64)
+
+        I32 ->
+            FieldPlan (HashPrim "char" I32)
+
+        _ ->
+            if Types.isEcoValueType opType then
+                case ( hashPlanFor monoType, monoType ) of
+                    ( HashPrim kind m, _ ) ->
+                        if Types.isEcoValueType m then
+                            FieldPlan (HashPrim kind m)
+
+                        else
+                            -- a boxed Int, Float or Char: the walker reads its box
+                            FieldPlan HashWalk
+
+                    ( HashHashed, _ ) ->
+                        FieldPlan HashHashed
+
+                    ( _, Mono.MList _ elemType ) ->
+                        case hashPlanFor elemType of
+                            HashHashed ->
+                                HashList HashHashed elemType
+
+                            HashPrim "string" m ->
+                                HashList (HashPrim "string" m) elemType
+
+                            (HashTuple _) as elemPlan ->
+                                listOfAggregate elemPlan elemType
+
+                            (HashRecord _) as elemPlan ->
+                                listOfAggregate elemPlan elemType
+
+                            _ ->
+                                FieldPlan HashWalk
+
+                    _ ->
+                        FieldPlan HashWalk
+
+            else
+                FieldPlan HashWalk
+
+
+{-| A `List` field of tuples or records, hashed element by element in the inline loop when the element's
+plan is small; walked whole otherwise.
+-}
+listOfAggregate : HashPlan -> Mono.MonoType -> CtorFieldHash
+listOfAggregate elemPlan elemType =
+    if hashPlanSize elemPlan <= 16 then
+        HashList elemPlan elemType
+
+    else
+        FieldPlan HashWalk
+
+
+{-| The value hash of the constructor of tag `ctorTag` with `fields` (operand, operand type, plan), held
+in a word tagged `wordTagIdx` (0: untagged), as the walker computes it at depth 0 (definition v5): the
+tag's `kTag` and index, `kCustom` (10) and the constructor's tag, then each field one level deeper with
+the item budget (a field needs an item left and uses one up), then `eco.hash.finish`.
+-}
+ctorHashOps : Ctx.Context -> Int -> Int -> List ( String, MlirType, CtorFieldHash ) -> ( List MlirOp, String, Ctx.Context )
+ctorHashOps ctx wordTagIdx ctorTag fields =
+    let
+        ( offsetVar, c1 ) =
+            Ctx.freshVar ctx
+
+        ( c2, offsetOp ) =
+            Ops.arithConstantInt c1 offsetVar 2166136261
+
+        ( itemsVar, c3 ) =
+            Ctx.freshVar c2
+
+        ( c4, itemsOp ) =
+            Ops.arithConstantInt c3 itemsVar hashMaxItems
+
+        marker m ( opsAcc, hAcc, cAcc ) =
+            let
+                ( op, h1, cN ) =
+                    hashMixOp cAcc hAcc hAcc I64 "marker" [ ( "marker", IntAttr (Just I64) m ) ]
+            in
+            ( opsAcc ++ [ op ], h1, cN )
+
+        ( headOps, hHead, c5 ) =
+            ( [ offsetOp, itemsOp ], offsetVar, c4 )
+                |> (\st ->
+                        if wordTagIdx /= 0 then
+                            st |> marker 16 |> marker wordTagIdx
+
+                        else
+                            st
+                   )
+                |> marker 10
+                |> marker ctorTag
+
+        ( fieldOps, ( hEnd, _ ), c6 ) =
+            List.foldl
+                (\( var, ty, plan ) ( opsAcc, ( hf, itf ), cF ) ->
+                    let
+                        ( subOps, ( hs, its ), cS ) =
+                            case plan of
+                                FieldPlan HashHashed ->
+                                    let
+                                        ( op, h1, cN ) =
+                                            hashMixOp cF hf var Types.ecoValue "hashed" []
+                                    in
+                                    ( [ op ], ( h1, itf ), cN )
+
+                                FieldPlan (HashPrim kind _) ->
+                                    let
+                                        ( op, h1, cN ) =
+                                            hashMixOp cF hf var ty kind []
+                                    in
+                                    ( [ op ], ( h1, itf ), cN )
+
+                                HashList elemPlan elemType ->
+                                    hashListOps cF var elemPlan elemType ( hf, itf )
+
+                                _ ->
+                                    hashWalkOps cF var 1 ( hf, itf )
+
+                        ( gateOps, st, cG ) =
+                            hashGateOps cS itf ( hs, its, True ) ( hf, itf )
+                    in
+                    ( opsAcc ++ subOps ++ gateOps, st, cG )
+                )
+                ( [], ( hHead, itemsVar ), c5 )
+                fields
+
+        ( resultVar, c7 ) =
+            Ctx.freshVar c6
+
+        ( c8, finishOp ) =
+            Ops.mlirOp c7 "eco.hash.finish"
+                |> Ops.opBuilder.withOperands [ hEnd ]
+                |> Ops.opBuilder.withResults [ ( resultVar, I64 ) ]
+                |> Ops.opBuilder.withAttrs (Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr I64 ]))
+                |> Ops.opBuilder.build
+    in
+    ( headOps ++ fieldOps ++ [ finishOp ], resultVar, c8 )
+
+
+{-| `eco.hash.walk` of the boxed `var` at nesting `depth`, from the state `( h, items )`.
+-}
+hashWalkOps : Ctx.Context -> String -> Int -> ( String, String ) -> ( List MlirOp, ( String, String ), Ctx.Context )
+hashWalkOps ctx var depth ( h, items ) =
+    let
+        ( h1, cA ) =
+            Ctx.freshVar ctx
+
+        ( it1, cB ) =
+            Ctx.freshVar cA
+
+        ( cC, walkOp ) =
+            Ops.mlirOp cB "eco.hash.walk"
+                |> Ops.opBuilder.withOperands [ h, items, var ]
+                |> Ops.opBuilder.withResults [ ( h1, I64 ), ( it1, I64 ) ]
+                |> Ops.opBuilder.withAttrs
+                    (Dict.fromList
+                        [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr I64, TypeAttr I64, TypeAttr Types.ecoValue ] )
+                        , ( "depth", IntAttr (Just I64) depth )
+                        ]
+                    )
+                |> Ops.opBuilder.build
+    in
+    ( [ walkOp ], ( h1, it1 ), cC )
+
+
+{-| The walker's step for a constructor's `List` field `list`, whose elements (of type `elemType`) hash by
+`elemPlan` (a `Hashed` or a String, mixed directly; or a tuple or record, by `hashNodeOps` at the elements'
+depth, 2), from `( h, items )` with `items` above 0: the empty list is `kEmpty` (5); any other is `kList`
+(8), each element while items are left, using one up first, then `kListEnd` (9). The elements are read in
+an `scf.while` over the spine, which `EcoListCursor` turns into a cursor walk that allocates nothing,
+chunks included.
+-}
+hashListOps : Ctx.Context -> String -> HashPlan -> Mono.MonoType -> ( String, String ) -> ( List MlirOp, ( String, String ), Ctx.Context )
+hashListOps ctx list elemPlan elemType ( h, items ) =
+    let
+        fresh c =
+            Ctx.freshVar c
+
+        constI64 n c =
+            let
+                ( v, c1 ) =
+                    fresh c
+
+                ( c2, op ) =
+                    Ops.arithConstantInt c1 v n
+            in
+            ( op, v, c2 )
+
+        isCons l c =
+            let
+                ( tagVar, c1 ) =
+                    fresh c
+
+                ( c2, tagOp ) =
+                    Ops.ecoGetTag c1 tagVar l
+
+                ( oneVar, c3 ) =
+                    fresh c2
+
+                ( c4, oneOp ) =
+                    Ops.arithConstantInt32 c3 oneVar 1
+
+                ( resVar, c5 ) =
+                    fresh c4
+
+                ( c6, cmpOp ) =
+                    Ops.arithCmpI c5 Ops.CmpEq resVar ( tagVar, I32 ) ( oneVar, I32 )
+            in
+            ( [ tagOp, oneOp, cmpOp ], resVar, c6 )
+
+        mark m state c =
+            hashMixOp c state state I64 "marker" [ ( "marker", IntAttr (Just I64) m ) ]
+
+        select cond a b c =
+            let
+                ( v, c1 ) =
+                    fresh c
+
+                ( c2, op ) =
+                    Ops.mlirOp c1 "arith.select"
+                        |> Ops.opBuilder.withOperands [ cond, a, b ]
+                        |> Ops.opBuilder.withResults [ ( v, I64 ) ]
+                        |> Ops.opBuilder.withAttrs (Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr I1, TypeAttr I64, TypeAttr I64 ]))
+                        |> Ops.opBuilder.build
+            in
+            ( op, v, c2 )
+
+        -- before the loop: kList for a cons, kEmpty for the empty list (which runs no iteration)
+        ( consOps, consVar, ctx1 ) =
+            isCons list ctx
+
+        ( listMark, hList, ctx2 ) =
+            mark 8 h ctx1
+
+        ( emptyMark, hEmpty, ctx3 ) =
+            mark 5 h ctx2
+
+        ( preSel, hPre, ctx4 ) =
+            select consVar hList hEmpty ctx3
+
+        -- the loop state: ( spine, h, items )
+        ( bL, ctx5 ) =
+            fresh ctx4
+
+        ( bH, ctx6 ) =
+            fresh ctx5
+
+        ( bI, ctx7 ) =
+            fresh ctx6
+
+        ( bConsOps, bCons, ctx8 ) =
+            isCons bL ctx7
+
+        ( zeroOp, zeroVar, ctx9 ) =
+            constI64 0 ctx8
+
+        ( leftVar, ctx10 ) =
+            fresh ctx9
+
+        ( ctx11, leftOp ) =
+            Ops.arithCmpI ctx10 Ops.CmpSgt leftVar ( bI, I64 ) ( zeroVar, I64 )
+
+        ( goVar, ctx12 ) =
+            fresh ctx11
+
+        ( ctx13, goOp ) =
+            Ops.ecoBinaryOp ctx12 "arith.andi" goVar ( bCons, I1 ) ( leftVar, I1 ) I1
+
+        stateTypes =
+            [ ( bL, Types.ecoValue ), ( bH, I64 ), ( bI, I64 ) ]
+
+        ( ctx14, condOp ) =
+            Ops.scfCondition ctx13 goVar stateTypes
+
+        beforeRegion =
+            Ops.mkRegion stateTypes (bConsOps ++ [ zeroOp, leftOp, goOp ]) condOp
+
+        ( aL, ctx15 ) =
+            fresh ctx14
+
+        ( aH, ctx16 ) =
+            fresh ctx15
+
+        ( aI, ctx17 ) =
+            fresh ctx16
+
+        ( stepOp, stepVar, ctx18 ) =
+            constI64 1 ctx17
+
+        ( usedVar, ctx19 ) =
+            fresh ctx18
+
+        ( ctx20, usedOp ) =
+            Ops.mlirOp ctx19 "arith.subi"
+                |> Ops.opBuilder.withOperands [ aI, stepVar ]
+                |> Ops.opBuilder.withResults [ ( usedVar, I64 ) ]
+                |> Ops.opBuilder.withAttrs (Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr I64, TypeAttr I64 ]))
+                |> Ops.opBuilder.build
+
+        ( headVar, ctx21 ) =
+            fresh ctx20
+
+        ( ctx22, headOp ) =
+            Ops.ecoProjectListHead ctx21 headVar Types.ecoValue aL
+
+        ( elemOps, ( hElem, itElem ), ctx23 ) =
+            case elemPlan of
+                HashPrim kind m ->
+                    let
+                        ( op, hM, cM ) =
+                            hashMixOp ctx22 aH headVar m kind []
+                    in
+                    ( [ op ], ( hM, usedVar ), cM )
+
+                HashHashed ->
+                    let
+                        ( op, hM, cM ) =
+                            hashMixOp ctx22 aH headVar Types.ecoValue "hashed" []
+                    in
+                    ( [ op ], ( hM, usedVar ), cM )
+
+                _ ->
+                    let
+                        rootName =
+                            "__hash_elem" ++ String.dropLeft 1 headVar
+                    in
+                    hashNodeOps (Ctx.addVarMapping rootName headVar Types.ecoValue ctx22)
+                        (Mono.MonoRoot rootName elemType)
+                        elemPlan
+                        2
+                        ( aH, usedVar )
+
+        ( tailVar, ctx24 ) =
+            fresh ctx23
+
+        ( ctx25, tailOp ) =
+            Ops.ecoProjectListTail ctx24 tailVar aL
+
+        ( ctx26, yieldOp ) =
+            Ops.scfYieldMany ctx25 [ ( tailVar, Types.ecoValue ), ( hElem, I64 ), ( itElem, I64 ) ]
+
+        afterRegion =
+            Ops.mkRegion [ ( aL, Types.ecoValue ), ( aH, I64 ), ( aI, I64 ) ]
+                ([ stepOp, usedOp, headOp ] ++ elemOps ++ [ tailOp ])
+                yieldOp
+
+        ( rL, ctx27 ) =
+            fresh ctx26
+
+        ( rH, ctx28 ) =
+            fresh ctx27
+
+        ( rI, ctx29 ) =
+            fresh ctx28
+
+        ( ctx30, whileOp ) =
+            Ops.scfWhile ctx29 [ ( rL, list, Types.ecoValue ), ( rH, hPre, I64 ), ( rI, items, I64 ) ] beforeRegion afterRegion
+
+        -- after it: kListEnd for a cons
+        ( endMark, hEnd, ctx31 ) =
+            mark 9 rH ctx30
+
+        ( postSel, hPost, ctx32 ) =
+            select consVar hEnd rH ctx31
+    in
+    ( consOps ++ [ listMark, emptyMark, preSel, whileOp, endMark, postSel ], ( hPost, rI ), ctx32 )
 
 
 {-| How a typed chain hashes a value of a given type, in the order the runtime walker visits it

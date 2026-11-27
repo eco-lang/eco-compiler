@@ -1,11 +1,11 @@
 module HashTypedTest exposing (main)
 
-{-| `Hash.hash` of a tuple or record is computed by the compiler's typed hash: an `eco.hash.mix` chain
+{-| The value hash of a tuple or record is computed by the compiler's typed hash: an `eco.hash.mix` chain
 over its fields, nested tuples and records unrolled, and every other field (a list, a custom type in
 any representation, unit) handed to the walker resumed from the chain's state (`eco.hash.walk`,
 plans/seq-data-structures-performance.md D2). It must give the number the runtime walker gives for
-the same value, bounds included: `viaKernel` passes `Hash.hash` as a function value, which calls the
-kernel and so the walker. `nested` mixes lists, tagged and nullary constructors, Maybe of a record and
+the same value, bounds included: `viaKernel` reads the stored hash of `Hash.hashed x`, which the kernel
+computes with the walker (`TestHash.hash` reads a hash as `SeqSet` computes it, inline at a known type). `nested` mixes lists, tagged and nullary constructors, Maybe of a record and
 records in tuples; `bounds` nests tuples past depth 16 and puts a 300-element list (which uses up the
 walker's 256 items) before fields that must then be skipped; `hashed` hashes `Hash.Hashed` values on
 their own and as fields, read inline from the object's stored hash (eco.hash and eco.hash.mix of kind
@@ -24,6 +24,7 @@ are the JavaScript kernel.
 import Hash exposing (hashed)
 import System
 import Task
+import TestHash
 
 
 main : Platform.Program System.Environment () ()
@@ -47,9 +48,12 @@ deep n t =
     ( n, t )
 
 
+{-| The runtime walker's hash of `x`: the stored hash of a `Hashed` the kernel builds (`x` is a variable
+here, so `hashed` is the kernel call, which walks it).
+-}
 viaKernel : a -> Int
 viaKernel x =
-    List.foldl (+) 0 (List.map Hash.hash [ x ])
+    TestHash.hash (hashed x)
 
 
 report : () -> ()
@@ -60,29 +64,29 @@ report () =
 
         _ =
             Debug.log "hashed"
-                [ Hash.hash (hashed [ 1, 2, 3 ]) == viaKernel (hashed [ 1, 2, 3 ])
-                , Hash.hash ( hashed "k", 1 ) == viaKernel ( hashed "k", 1 )
-                , Hash.hash { k = hashed (Just 2.5), n = 3 } == viaKernel { k = hashed (Just 2.5), n = 3 }
-                , Hash.hash ( 1, ( hashed [ 'a' ], hashed () ) ) == viaKernel ( 1, ( hashed [ 'a' ], hashed () ) )
-                , Hash.hash ( hashed 1, 1 ) /= Hash.hash ( hashed 2, 1 )
+                [ TestHash.hash (hashed [ 1, 2, 3 ]) == viaKernel (hashed [ 1, 2, 3 ])
+                , TestHash.hash ( hashed "k", 1 ) == viaKernel ( hashed "k", 1 )
+                , TestHash.hash { k = hashed (Just 2.5), n = 3 } == viaKernel { k = hashed (Just 2.5), n = 3 }
+                , TestHash.hash ( 1, ( hashed [ 'a' ], hashed () ) ) == viaKernel ( 1, ( hashed [ 'a' ], hashed () ) )
+                , TestHash.hash ( hashed 1, 1 ) /= TestHash.hash ( hashed 2, 1 )
                 ]
 
         _ =
             Debug.log "tuples"
-                [ Hash.hash ( 1, 2 ) == viaKernel ( 1, 2 )
-                , Hash.hash ( -7, "seven" ) == viaKernel ( -7, "seven" )
-                , Hash.hash ( 2.5, 'x', True ) == viaKernel ( 2.5, 'x', True )
-                , Hash.hash ( negZero, "" ) == viaKernel ( 0.0, "" )
-                , Hash.hash ( "a", String.repeat 5000 "b" ) == viaKernel ( "a", String.repeat 5000 "b" )
-                , Hash.hash ( False, 'z' ) == viaKernel ( False, 'z' )
+                [ TestHash.hash ( 1, 2 ) == viaKernel ( 1, 2 )
+                , TestHash.hash ( -7, "seven" ) == viaKernel ( -7, "seven" )
+                , TestHash.hash ( 2.5, 'x', True ) == viaKernel ( 2.5, 'x', True )
+                , TestHash.hash ( negZero, "" ) == viaKernel ( 0.0, "" )
+                , TestHash.hash ( "a", String.repeat 5000 "b" ) == viaKernel ( "a", String.repeat 5000 "b" )
+                , TestHash.hash ( False, 'z' ) == viaKernel ( False, 'z' )
                 ]
 
         _ =
             Debug.log "records"
-                [ Hash.hash { a = 1, b = "two", c = True } == viaKernel { a = 1, b = "two", c = True }
-                , Hash.hash { x = 1.5, y = -2.5 } == viaKernel { x = 1.5, y = -2.5 }
-                , Hash.hash { name = "", code = 'q', count = 0 } == viaKernel { name = "", code = 'q', count = 0 }
-                , Hash.hash { only = 42 } == viaKernel { only = 42 }
+                [ TestHash.hash { a = 1, b = "two", c = True } == viaKernel { a = 1, b = "two", c = True }
+                , TestHash.hash { x = 1.5, y = -2.5 } == viaKernel { x = 1.5, y = -2.5 }
+                , TestHash.hash { name = "", code = 'q', count = 0 } == viaKernel { name = "", code = 'q', count = 0 }
+                , TestHash.hash { only = 42 } == viaKernel { only = 42 }
                 ]
 
         pairs =
@@ -90,8 +94,8 @@ report () =
 
         _ =
             Debug.log "built"
-                [ List.all (\p -> Hash.hash p == viaKernel p) pairs
-                , List.all (\i -> Hash.hash { k = i, s = String.fromInt i } == viaKernel { k = i, s = String.fromInt i }) (List.range 1 100)
+                [ List.all (\p -> TestHash.hash p == viaKernel p) pairs
+                , List.all (\i -> TestHash.hash { k = i, s = String.fromInt i } == viaKernel { k = i, s = String.fromInt i }) (List.range 1 100)
                 ]
 
         inner =
@@ -99,13 +103,13 @@ report () =
 
         _ =
             Debug.log "nested"
-                [ Hash.hash ( [ 1, 2, 3 ], "list" ) == viaKernel ( [ 1, 2, 3 ], "list" )
-                , Hash.hash ( Square 4, Empty ) == viaKernel ( Square 4, Empty )
-                , Hash.hash { a = inner, b = ( 1, inner ) } == viaKernel { a = inner, b = ( 1, inner ) }
-                , Hash.hash ( Just inner, Nothing ) == viaKernel ( Just inner, Nothing )
-                , Hash.hash ( ( 1, ( 2.5, 'c' ) ), { r = ( "s", [ Circle 0.0 ] ) } ) == viaKernel ( ( 1, ( 2.5, 'c' ) ), { r = ( "s", [ Circle 0.0 ] ) } )
-                , Hash.hash ( (), [ () ] ) == viaKernel ( (), [ () ] )
-                , List.all (\i -> Hash.hash ( i, { s = Square i, l = List.range 0 i } ) == viaKernel ( i, { s = Square i, l = List.range 0 i } )) (List.range 0 40)
+                [ TestHash.hash ( [ 1, 2, 3 ], "list" ) == viaKernel ( [ 1, 2, 3 ], "list" )
+                , TestHash.hash ( Square 4, Empty ) == viaKernel ( Square 4, Empty )
+                , TestHash.hash { a = inner, b = ( 1, inner ) } == viaKernel { a = inner, b = ( 1, inner ) }
+                , TestHash.hash ( Just inner, Nothing ) == viaKernel ( Just inner, Nothing )
+                , TestHash.hash ( ( 1, ( 2.5, 'c' ) ), { r = ( "s", [ Circle 0.0 ] ) } ) == viaKernel ( ( 1, ( 2.5, 'c' ) ), { r = ( "s", [ Circle 0.0 ] ) } )
+                , TestHash.hash ( (), [ () ] ) == viaKernel ( (), [ () ] )
+                , List.all (\i -> TestHash.hash ( i, { s = Square i, l = List.range 0 i } ) == viaKernel ( i, { s = Square i, l = List.range 0 i } )) (List.range 0 40)
                 ]
 
         tower =
@@ -116,10 +120,10 @@ report () =
 
         _ =
             Debug.log "bounds"
-                [ Hash.hash tower == viaKernel tower
-                , Hash.hash { a = long, b = 7, c = ( 1, 2 ) } == viaKernel { a = long, b = 7, c = ( 1, 2 ) }
-                , Hash.hash ( long, { b = 7, c = "x" } ) == viaKernel ( long, { b = 7, c = "x" } )
-                , Hash.hash { a = List.range 1 255, b = 7, c = 8 } == viaKernel { a = List.range 1 255, b = 7, c = 8 }
+                [ TestHash.hash tower == viaKernel tower
+                , TestHash.hash { a = long, b = 7, c = ( 1, 2 ) } == viaKernel { a = long, b = 7, c = ( 1, 2 ) }
+                , TestHash.hash ( long, { b = 7, c = "x" } ) == viaKernel ( long, { b = 7, c = "x" } )
+                , TestHash.hash { a = List.range 1 255, b = 7, c = 8 } == viaKernel { a = List.range 1 255, b = 7, c = 8 }
                 ]
     in
     ()

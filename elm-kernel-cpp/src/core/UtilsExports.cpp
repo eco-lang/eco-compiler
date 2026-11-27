@@ -97,6 +97,11 @@ HPtr Elm_Kernel_Utils_compare_Char(uint64_t a_raw, uint64_t b_raw) {
 /// `Export::toPtr` turns every constant into null, and `Utils::equal` reports two nulls equal, which
 /// would make True equal False.
 static bool equalRespectingConstants(uint64_t aBits, uint64_t bBits) {
+    // Two `Hashed` values of which one is a view (HEAP_091): the hashes, then the values' words.
+    if (__builtin_expect(isViewBits(aBits | bBits), 0)) {
+        if (aBits == bBits) return true;
+        if (!Utils::unwrapHashedViews(aBits, bBits)) return false;
+    }
     // A whole-word test is enough because Elm compares only values of one type, and one type never has two
     // different constants with the same word.
     const bool aConst = isConstantBits(aBits);

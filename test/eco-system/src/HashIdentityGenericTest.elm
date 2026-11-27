@@ -15,9 +15,9 @@ HashIdentityTest.elm's.
 -- CHECK: collide: [2998167067,2998167067,2998167067]
 -- CHECK: values: [2963535345,866040821,3732251940,2612630852,2240964614]
 -- ENV: ECO_HASH_INLINE=0
-import Hash
 import System
 import Task
+import TestHash
 
 
 type Shape
@@ -35,32 +35,32 @@ report : () -> ()
 report () =
     let
         _ =
-            Debug.log "ints" ([ Hash.hash (0), Hash.hash (1), Hash.hash (-1), Hash.hash ((2 ^ 62 - 1) * 2 + 1), Hash.hash (-((2 ^ 62 - 1) * 2 + 1)), Hash.hash (123456789) ])
+            Debug.log "ints" ([ TestHash.hash (0), TestHash.hash (1), TestHash.hash (-1), TestHash.hash ((2 ^ 62 - 1) * 2 + 1), TestHash.hash (-((2 ^ 62 - 1) * 2 + 1)), TestHash.hash (123456789) ])
 
         _ =
-            Debug.log "floats" ([ Hash.hash (0.0), Hash.hash (-0.0), Hash.hash (1.5), Hash.hash (1 / 0), Hash.hash (-2.25e300) ])
+            Debug.log "floats" ([ TestHash.hash (0.0), TestHash.hash (-0.0), TestHash.hash (1.5), TestHash.hash (1 / 0), TestHash.hash (-2.25e300) ])
 
         _ =
-            Debug.log "chars" ([ Hash.hash ('a'), Hash.hash ('\u{0000}'), Hash.hash ('\u{10FFFF}') ])
+            Debug.log "chars" ([ TestHash.hash ('a'), TestHash.hash ('\u{0000}'), TestHash.hash ('\u{10FFFF}') ])
 
         _ =
-            Debug.log "bools" ([ Hash.hash (True), Hash.hash (False) ])
+            Debug.log "bools" ([ TestHash.hash (True), TestHash.hash (False) ])
 
         _ =
-            Debug.log "strings" ([ Hash.hash (""), Hash.hash ("a"), Hash.hash ("hello world"), Hash.hash (String.repeat 5000 "xy") ])
+            Debug.log "strings" ([ TestHash.hash (""), TestHash.hash ("a"), TestHash.hash ("hello world"), TestHash.hash (String.repeat 5000 "xy") ])
 
         -- Three Strings with one raw CRC32C, so one String hash (built by solving the CRC's linear system:
         -- experiments/string-hash-lab/v4ref.py collide 8): SeqDictCollisionTest and SeqDictMapTest use them.
         _ =
-            Debug.log "collide" [ Hash.hash "collisio", Hash.hash "klsygdlo", Hash.hash "fskwtmhm" ]
+            Debug.log "collide" [ TestHash.hash "collisio", TestHash.hash "klsygdlo", TestHash.hash "fskwtmhm" ]
 
         _ =
             Debug.log "values"
-                [ Hash.hash ( 1, "a" )
-                , Hash.hash { w = 1, h = 2 }
-                , Hash.hash [ Dot, Circle 2.5, Box { w = 3, h = 4 } ]
-                , Hash.hash (Just ( 1.5, 'c' ))
-                , Hash.hash [ [ 1, 2 ], [ 3 ] ]
+                [ TestHash.hash ( 1, "a" )
+                , TestHash.hash { w = 1, h = 2 }
+                , TestHash.hash [ Dot, Circle 2.5, Box { w = 3, h = 4 } ]
+                , TestHash.hash (Just ( 1.5, 'c' ))
+                , TestHash.hash [ [ 1, 2 ], [ 3 ] ]
                 ]
     in
     ()
