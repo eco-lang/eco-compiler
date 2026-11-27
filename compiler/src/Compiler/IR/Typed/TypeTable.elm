@@ -1,6 +1,6 @@
 module Compiler.IR.Typed.TypeTable exposing
-    ( Builder, empty, add, size, collectStrings
-    , TypeTable, freeze, ref, refMaybe, encoder
+    ( Builder, empty, intern, add, size, collectStrings
+    , TypeTable, freeze, reference, refMaybe, encoder
     , Decoded, decoder, refDecoder, decodedTypes
     )
 
@@ -22,14 +22,14 @@ whether an alias body is `Holey` or `Filled` all keep types apart. A record's
 fields are a `Dict`, which `==` compares by its contents, so the order the
 fields were inserted in does not matter.
 
-The table is filled in a `Builder` before encoding begins, by a walk over
-everything the encoding will write, here called the _pre-pass_. It must intern
-every type the body will reference. Interning a type that is not yet present
-interns its children first and then gives the type the next id, so a row
-refers only to rows with smaller ids, and ids follow the order in which the
-pre-pass first finishes each type. `freeze` turns the builder into a
-`TypeTable`, against which `ref` writes references. A type the pre-pass missed
-makes `ref` crash rather than write an id that belongs to another type.
+The table is filled in a `Builder` while the body is prepared: `intern` gives
+each type of the body its id as the body meets it, and the body keeps the id.
+Interning a type that is not yet present interns its children first and then
+gives the type the next id, so a row refers only to rows with smaller ids, and
+ids follow the order in which the body first finishes each type. `freeze`
+turns the builder into a `TypeTable`, against which `reference` writes the ids
+the body kept. Since every id comes from `intern`, the body cannot refer to a
+type the table lacks.
 
 The rows write their strings through a `Compiler.Core.StringTable`, and
 `collectStrings` gives those strings to the string collector.
@@ -48,12 +48,12 @@ the bytes written do not depend on it.
 
 # Building
 
-@docs Builder, empty, add, size, collectStrings
+@docs Builder, empty, intern, add, size, collectStrings
 
 
 # Encoding
 
-@docs TypeTable, freeze, ref, refMaybe, encoder
+@docs TypeTable, freeze, reference, refMaybe, encoder
 
 
 # Decoding
@@ -76,7 +76,6 @@ import Compiler.IR.Canonical as Can
 import Data.HashMap as HashMap exposing (HashMap)
 import Dict
 import Eco.Hash
-import System.Crash
 import Utils.Bytes.Decode as UBD
 import Utils.Bytes.Encode as UBE
 
@@ -153,6 +152,9 @@ size (Builder r) =
 
 
 {-| Returns the builder with `t` interned, as `intern` does, without its id.
+
+Test hook: no production code calls it. `TypeTableTest` fills builders with it.
+
 -}
 add : Can.Type Name -> Builder -> Builder
 add t b =
@@ -419,27 +421,22 @@ widthFor count =
 
 
 {-| Returns the id of `t` in the table, or `Nothing` if `t` was never interned.
+
+Test hook: no production code calls it. `TypeTableTest` checks ids with it.
+
 -}
 refMaybe : TypeTable -> Can.Type Name -> Maybe Int
 refMaybe (TypeTable r) t =
     HashMap.getHashed (hashType t) (==) t r.ids
 
 
-{-| Encodes `t` as a reference: its id, as an unsigned big-endian number of
-the table's reference width.
-
-A type that was never interned crashes the compiler, rather than being written
-as an id that belongs to another type.
-
+{-| Encodes the id `id`, as `intern` gave it for the builder this table was
+frozen from, as a reference: an unsigned big-endian number of the table's
+reference width.
 -}
-ref : TypeTable -> Can.Type Name -> BE.Encoder
-ref ((TypeTable r) as tt) t =
-    case refMaybe tt t of
-        Just id ->
-            refEncoder r.width id
-
-        Nothing ->
-            System.Crash.crash "TypeTable.ref: type not interned by the pre-pass (internTypesFrom*/encoder drift)"
+reference : TypeTable -> Int -> BE.Encoder
+reference (TypeTable r) id =
+    refEncoder r.width id
 
 
 {-| Encodes `id` as an unsigned big-endian number of `width` bytes. A `width`
@@ -688,7 +685,7 @@ entryDecoder st width arr =
             )
 
 
-{-| Produces a decoder for a reference written by `ref`, giving the type it
+{-| Produces a decoder for a reference written by `reference`, giving the type it
 names in the decoded table. It fails on an id the table does not have.
 -}
 refDecoder : Decoded -> BD.Decoder (Can.Type Name)

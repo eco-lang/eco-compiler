@@ -211,7 +211,7 @@ is false.
 -}
 superConstraintExportTests : Test
 superConstraintExportTests =
-    Test.describe "super constraint export (TYPE_SUPER_001)"
+    Test.describe "super constraint export"
         [ Test.test "number var records Number and is a CNumber var" <|
             \_ ->
                 let

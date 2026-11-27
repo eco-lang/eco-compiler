@@ -440,7 +440,6 @@ graphOf expr =
         Dict.empty
         DMap.empty
         DMap.empty
-        Dict.empty
 
 
 

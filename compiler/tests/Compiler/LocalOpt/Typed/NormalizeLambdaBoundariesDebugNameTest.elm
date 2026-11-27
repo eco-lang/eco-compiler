@@ -139,7 +139,6 @@ graph =
         , fields = Dict.empty
         , annotations = Dict.empty
         , schemeRoots = Dict.empty
-        , varSupers = Dict.empty
         }
 
 

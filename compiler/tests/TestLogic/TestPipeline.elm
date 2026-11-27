@@ -1316,13 +1316,13 @@ scheme roots and variable supers come from the program alone.
 localGraphToGlobalGraph : TOpt.LocalGraph Name -> TOpt.GlobalGraph Name
 localGraphToGlobalGraph localGraph =
     let
-        (TOpt.GlobalGraph nodes fields annotations roots varSupers) =
+        (TOpt.GlobalGraph nodes fields annotations roots) =
             GA.addTypedLocalGraph localGraph TOpt.emptyGlobalGraph
 
         crossModuleAnnotations =
             interfaceAnnotations Basic.testIfaces
     in
-    TOpt.GlobalGraph (Data.Map.union (kernelAliasNodes Basic.testIfaces) nodes) fields (Data.Map.union crossModuleAnnotations annotations) roots varSupers
+    TOpt.GlobalGraph (Data.Map.union (kernelAliasNodes Basic.testIfaces) nodes) fields (Data.Map.union crossModuleAnnotations annotations) roots
 
 
 {-| The dependency values, as (module, value) pairs, that get a real node in

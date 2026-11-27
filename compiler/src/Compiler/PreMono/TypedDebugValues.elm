@@ -100,14 +100,14 @@ run :
     AssignMVarIds.GlobalMVarState
     -> TOpt.GlobalGraph TypeIds.MVarId
     -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
-run state (TOpt.GlobalGraph nodes fields annotations schemeRoots varSupers) =
+run state (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
     let
         ( newNodes, ctx1 ) =
             Dict.mapAccumL (\_ _ node c -> rewriteNode c node)
                 { state = state, fresh = 0, metrics = emptyMetrics }
                 nodes
     in
-    ( TOpt.GlobalGraph newNodes fields annotations schemeRoots varSupers, ctx1.state, ctx1.metrics )
+    ( TOpt.GlobalGraph newNodes fields annotations schemeRoots, ctx1.state, ctx1.metrics )
 
 
 rewriteNode : Ctx -> TOpt.Node TypeIds.MVarId -> ( TOpt.Node TypeIds.MVarId, Ctx )

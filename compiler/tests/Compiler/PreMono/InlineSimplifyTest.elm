@@ -269,7 +269,7 @@ withGraphs srcModule check =
 {-| Returns the number of nodes in a global graph.
 -}
 nodeCount : TOpt.GlobalGraph TypeIds.MVarId -> Int
-nodeCount (TOpt.GlobalGraph nodes _ _ _ _) =
+nodeCount (TOpt.GlobalGraph nodes _ _ _) =
     Data.Map.size nodes
 
 

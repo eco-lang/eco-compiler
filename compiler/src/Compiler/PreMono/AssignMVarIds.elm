@@ -18,9 +18,10 @@ slot. The three id types are described in `Compiler.Core.TypeIds`.
 A type variable's super-type, such as `number` or `comparable`, is not kept in
 the type. It is recorded in a side table, the _super table_ (`superVars`),
 keyed by the MVarId, and a variable with no super-type has no entry. In
-`assignIds` the super-type is read from the graph's scheme roots or its
-var-supers table; `assignIds` never infers a super-type from how a name is
-spelled.
+`assignIds` the super-type of a variable with a solver root is read from the
+root, and that of any other variable from its name, by Elm's rule that a type
+variable named `number`, `comparable`, `appendable` or `compappend`, or with one
+of these as a prefix, carries that constraint (`Compiler.Core.Name`).
 
 Names are resolved within a _scope_, in which one name means one MVarId. Each
 global's annotation and each global's node starts a new scope, and so does each
@@ -50,7 +51,7 @@ holds the supplies where the walk left them; `freshMVarId`, `mintLamId` and
 
 import Compiler.Core.Annotation as A
 import Compiler.Core.Id as Id
-import Compiler.Core.Name exposing (Name)
+import Compiler.Core.Name as Name exposing (Name)
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
@@ -111,14 +112,12 @@ type alias SchemeEnv =
 
 
 {-| The current scope, the state being threaded, and what the walk knows about
-the global it is inside: its scheme roots, the super-types of names without a
-root, and its home module's key.
+the global it is inside: its scheme roots and its home module's key.
 -}
 type alias Ctx =
     { env : SchemeEnv
     , state : GlobalMVarState
     , schemeRootsForDef : SolverRoots.SchemeRootsForDef
-    , varSupers : Dict Name Vars.SuperType
     , moduleKey : String
     , useSolverRoots : Bool -- one ArrowId per SolverRoot, rather than one per arrow
     }
@@ -232,12 +231,11 @@ withFreshBinding outerCtx work =
 arrow, as the module docstring describes, and the state the supplies ended in.
 
 The first flag makes arrows stamped with the same `SolverRoot` share an `ArrowId`; the
-second turns the census on. The output graph's scheme-roots and var-supers
-tables are empty, and so are `rootEnv` and `arrowRootEnv` in the returned state.
+second turns the census on. The output graph's scheme-roots table is empty, and so are `rootEnv` and `arrowRootEnv` in the returned state.
 
 -}
 assignIds : Bool -> Bool -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph TypeIds.MVarId, GlobalMVarState )
-assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations allSchemeRoots varSupers) =
+assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations allSchemeRoots) =
     let
         state0 =
             { nextId = TypeIds.firstMVarId
@@ -256,12 +254,12 @@ assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations all
             }
 
         ( newAnnotations, state1 ) =
-            rewriteAnnotationsByGlobal useSolverRoots varSupers allSchemeRoots annotations state0
+            rewriteAnnotationsByGlobal useSolverRoots allSchemeRoots annotations state0
 
         ( newNodes, state2 ) =
-            rewriteNodes useSolverRoots varSupers allSchemeRoots nodes state1
+            rewriteNodes useSolverRoots allSchemeRoots nodes state1
     in
-    ( TOpt.GlobalGraph newNodes fields newAnnotations DMap.empty Dict.empty
+    ( TOpt.GlobalGraph newNodes fields newAnnotations DMap.empty
     , { state2 | rootEnv = Dict.empty, arrowRootEnv = Dict.empty }
     )
 
@@ -297,8 +295,8 @@ freshMVarId maybeSuper state =
 
 
 {-| Returns the MVarId of `name` in the current scope, giving it a fresh one
-the first time it is met. A fresh id takes the super-type the context's
-`varSupers` records for the name.
+the first time it is met. A fresh id takes the super-type `superOfName` gives
+the name.
 -}
 ensureMVarId : Name -> Ctx -> ( TypeIds.MVarId, Ctx )
 ensureMVarId name ctx =
@@ -309,11 +307,32 @@ ensureMVarId name ctx =
         Nothing ->
             let
                 ( mvarId, newState ) =
-                    freshMVarId (Dict.get name ctx.varSupers) ctx.state
+                    freshMVarId (superOfName name) ctx.state
             in
             ( mvarId
             , { ctx | env = Dict.insert name mvarId ctx.env, state = newState }
             )
+
+
+{-| Returns the super-type a type variable's name carries, by the prefix tests
+of `Compiler.Core.Name`, or `Nothing`.
+-}
+superOfName : Name -> Maybe Vars.SuperType
+superOfName name =
+    if Name.isNumberType name then
+        Just Vars.Number
+
+    else if Name.isComparableType name then
+        Just Vars.Comparable
+
+    else if Name.isAppendableType name then
+        Just Vars.Appendable
+
+    else if Name.isCompappendType name then
+        Just Vars.CompAppend
+
+    else
+        Nothing
 
 
 {-| Returns the MVarId of `rooted`'s solver root in the current module, giving
@@ -376,12 +395,11 @@ its own scope.
 -}
 rewriteAnnotationsByGlobal :
     Bool
-    -> Dict Name Vars.SuperType
     -> TOpt.SchemeRootsByGlobal
     -> TOpt.AnnotationsByGlobal Name
     -> GlobalMVarState
     -> ( TOpt.AnnotationsByGlobal TypeIds.MVarId, GlobalMVarState )
-rewriteAnnotationsByGlobal useSolverRoots varSupers allSchemeRoots annotations state =
+rewriteAnnotationsByGlobal useSolverRoots allSchemeRoots annotations state =
     DMap.mapAccumL
         (\key global ann st ->
             let
@@ -391,7 +409,7 @@ rewriteAnnotationsByGlobal useSolverRoots varSupers allSchemeRoots annotations s
                     DMap.getProjected key allSchemeRoots
                         |> Maybe.withDefault Dict.empty
             in
-            rewriteAnnotation useSolverRoots varSupers (moduleKeyOf global) schemeRootsForDef ann st
+            rewriteAnnotation useSolverRoots (moduleKeyOf global) schemeRootsForDef ann st
         )
         state
         annotations
@@ -411,19 +429,17 @@ variables are bound first, in name order, before the type is walked.
 -}
 rewriteAnnotation :
     Bool
-    -> Dict Name Vars.SuperType
     -> String
     -> SolverRoots.SchemeRootsForDef
     -> Can.Annotation Name
     -> GlobalMVarState
     -> ( Can.Annotation TypeIds.MVarId, GlobalMVarState )
-rewriteAnnotation useSolverRoots varSupers moduleKey schemeRootsForDef (Can.Forall freeVars tipe) state =
+rewriteAnnotation useSolverRoots moduleKey schemeRootsForDef (Can.Forall freeVars tipe) state =
     let
         ctx0 =
             { env = Dict.empty
             , state = state
             , schemeRootsForDef = schemeRootsForDef
-            , varSupers = varSupers
             , moduleKey = moduleKey
             , useSolverRoots = useSolverRoots
             }
@@ -450,12 +466,11 @@ scope.
 -}
 rewriteNodes :
     Bool
-    -> Dict Name Vars.SuperType
     -> TOpt.SchemeRootsByGlobal
     -> DMap.Dict String TOpt.Global (TOpt.Node Name)
     -> GlobalMVarState
     -> ( DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId), GlobalMVarState )
-rewriteNodes useSolverRoots varSupers allSchemeRoots nodes state =
+rewriteNodes useSolverRoots allSchemeRoots nodes state =
     DMap.mapAccumL
         (\key global node st ->
             let
@@ -469,7 +484,6 @@ rewriteNodes useSolverRoots varSupers allSchemeRoots nodes state =
                     { env = Dict.empty
                     , state = st
                     , schemeRootsForDef = schemeRootsForDef
-                    , varSupers = varSupers
                     , moduleKey = moduleKeyOf global
                     , useSolverRoots = useSolverRoots
                     }

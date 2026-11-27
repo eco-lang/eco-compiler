@@ -235,4 +235,4 @@ Settings: `mono.engine`, `mono.lss`, `mono.limits`, `mono.validate` (`ECO_MONO_V
 
 Documents: `design_docs/monomorphization/design-recovery.md` and `design_docs/monomorphization/solver-reuse-evaluation.md` hold the design reasoning. Both are stale on the engine, the key and where `number` is defaulted.
 
-Invariants (`design_docs/invariants.csv`): MONO_001, MONO_002, MONO_003, MONO_005, MONO_011, MONO_017, MONO_019 to MONO_025, MONO_028, MONO_029, MONO_030, GOPT_001, GOPT_016, REP_HEAP_001, TYPE_SUPER_001, FORBID_SUPER_NAME_001, LSS_017, LSS_018; the other LSS rows are in [lambda-set-specialization.md](lambda-set-specialization.md).
+Invariants (`design_docs/invariants.csv`): MONO_001, MONO_002, MONO_003, MONO_005, MONO_011, MONO_017, MONO_019 to MONO_025, MONO_028, MONO_029, MONO_030, GOPT_001, GOPT_016, REP_HEAP_001, FORBID_SUPER_NAME_001, LSS_017, LSS_018; the other LSS rows are in [lambda-set-specialization.md](lambda-set-specialization.md).

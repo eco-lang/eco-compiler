@@ -10,11 +10,7 @@ programs to check for that.
 An encoded graph begins with a format-version byte, then a _string table_, the
 distinct strings the rest of the encoding refers to by index (see
 `Compiler.Core.StringTable`), then a _type table_, the distinct types it refers
-to by id (see `Compiler.IR.Typed.TypeTable`), and then the graph itself. A type
-variable is _constrained_ when its name starts with `number`, `comparable`,
-`appendable` or `compappend`, as `Compiler.Core.Name` tests it.
-`TOpt.computeVarSupers` maps every name collected from a local graph that starts
-with one of those words, type variable or not, to its constraint.
+to by id (see `Compiler.IR.Typed.TypeTable`), and then the graph itself.
 
 The fixture is the programs that `SourceIR.Suite.StandardTestSuites` hands to
 the check it is given. Each is compiled by `TestLogic.TestPipeline.runToTypedOpt`
@@ -32,10 +28,7 @@ For each program the test checks that:
   - the decoded local graph's annotations equal the original's;
   - the decoded global graph's annotations equal the original's;
   - the string table and type table at the start of the local encoding decode
-    on their own;
-  - every constrained name among the type-variable names, record extension
-    names and alias parameter names in the types of that table is a key of
-    `TOpt.computeVarSupers` of the original local graph.
+    on their own.
 
 Among what is not tested:
 
@@ -47,9 +40,6 @@ Among what is not tested:
     encoding the same graph twice in one run cannot differ, and nothing here
     compares encodings made in different runs;
   - a global graph built from more than one module;
-  - the `varSupers` stored in the graph, as distinct from what
-    `computeVarSupers` returns, and whether `computeVarSupers` returns names
-    that are not constrained;
   - that an encoding with the wrong format-version byte is rejected.
 
 It also runs over the programs of `SourceIR.MonoFailsCases`
@@ -64,14 +54,13 @@ import Builder.GraphAssembly as GA
 import Bytes exposing (Bytes)
 import Bytes.Decode as BD
 import Bytes.Encode as BE
-import Compiler.Core.Name as N exposing (Name)
+import Compiler.Core.Name exposing (Name)
 import Compiler.Core.StringTable as StringTable
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Source as Src
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeTable as TypeTable
 import Data.Map
-import Dict
 import Expect exposing (Expectation)
 import Maybe.Extra as Maybe
 import SourceIR.MonoFailsCases as MonoFailsCases
@@ -98,45 +87,6 @@ toList b =
         |> Maybe.withDefault []
 
 
-{-| Returns `acc` with the type-variable names of `t` added: each `TVar`, each
-record's extension variable, and each alias's parameter names, together with
-those inside the alias's arguments and its body. A name is added once for
-every place it occurs.
--}
-tvars : Can.Type Name -> List Name -> List Name
-tvars t acc =
-    case t of
-        Can.TVar n ->
-            n :: acc
-
-        Can.TLambda _ a b ->
-            tvars a (tvars b acc)
-
-        Can.TType _ _ args ->
-            List.foldl tvars acc args
-
-        Can.TRecord fields ext ->
-            Dict.foldl (\_ (Can.FieldType _ ft) a -> tvars ft a) (Maybe.withDefault acc (Maybe.map (\e -> e :: acc) ext)) fields
-
-        Can.TUnit ->
-            acc
-
-        Can.TTuple a b cs ->
-            List.foldl tvars (tvars a (tvars b acc)) (Maybe.toList cs)
-
-        Can.TAlias _ _ args aliased ->
-            let
-                body =
-                    case aliased of
-                        Can.Holey x ->
-                            x
-
-                        Can.Filled x ->
-                            x
-            in
-            List.foldl (\( n, x ) a -> tvars x (n :: a)) (tvars body acc) args
-
-
 {-| Returns the types in the type table of `bytes`, an encoding written by
 `TOpt.localGraphEncoder`, or `Nothing` if its string table or type table does
 not decode. It skips the format-version byte without checking it and reads
@@ -153,16 +103,8 @@ tableTypes bytes =
         bytes
 
 
-{-| Tells whether `n` is a constrained name, one that starts with `number`,
-`comparable`, `appendable` or `compappend`.
--}
-isSuper : Name -> Bool
-isSuper n =
-    N.isNumberType n || N.isComparableType n || N.isAppendableType n || N.isCompappendType n
-
-
 {-| Compiles `srcModule` to a typed local graph and checks it, and the global
-graph made from it, with the six assertions the module docstring lists.
+graph made from it, with the five assertions the module docstring lists.
 
 It fails with the pipeline's message if compilation fails, and with a message
 naming the local or the global graph if that graph does not decode; when
@@ -198,20 +140,11 @@ expectCodec srcModule =
                         (TOpt.LocalGraph d2) =
                             g2
 
-                        (TOpt.GlobalGraph _ _ gAnns1 _ _) =
+                        (TOpt.GlobalGraph _ _ gAnns1 _) =
                             global
 
-                        (TOpt.GlobalGraph _ _ gAnns2 _ _) =
+                        (TOpt.GlobalGraph _ _ gAnns2 _) =
                             global2
-
-                        supers =
-                            TOpt.computeVarSupers g
-
-                        missing =
-                            tableTypes bytes
-                                |> Maybe.withDefault []
-                                |> List.foldl tvars []
-                                |> List.filter (\n -> isSuper n && not (Dict.member n supers))
                     in
                     Expect.all
                         [ \_ -> Expect.equal (toList bytes) (toList (BE.encode (TOpt.localGraphEncoder g2)))
@@ -219,7 +152,6 @@ expectCodec srcModule =
                         , \_ -> Expect.equal d1.annotations d2.annotations
                         , \_ -> Expect.equal (Data.Map.toList gAnns1) (Data.Map.toList gAnns2)
                         , \_ -> Expect.notEqual Nothing (tableTypes bytes)
-                        , \_ -> Expect.equal [] missing
                         ]
                         ()
 

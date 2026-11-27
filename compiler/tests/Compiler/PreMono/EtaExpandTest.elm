@@ -586,7 +586,7 @@ withGraph srcModule check =
 that is a member of a `Cycle`.
 -}
 nodeBody : TOpt.GlobalGraph TypeIds.MVarId -> Name -> Maybe (TOpt.Expr TypeIds.MVarId)
-nodeBody (TOpt.GlobalGraph nodes _ _ _ _) name =
+nodeBody (TOpt.GlobalGraph nodes _ _ _) name =
     Data.Map.foldl
         (\(TOpt.Global _ n) node acc ->
             if n == name then
@@ -706,7 +706,7 @@ cycleJumpCount graph =
 graph.
 -}
 cycleFuncBodies : TOpt.GlobalGraph TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId)
-cycleFuncBodies (TOpt.GlobalGraph nodes _ _ _ _) =
+cycleFuncBodies (TOpt.GlobalGraph nodes _ _ _) =
     Data.Map.foldl
         (\_ node acc ->
             case node of
@@ -768,7 +768,7 @@ countJumps expr =
 `VarKernel`, the shape `LssInfer.kernelAliasOf` recognises as a kernel alias.
 -}
 kernelAliasNodeCount : TOpt.GlobalGraph TypeIds.MVarId -> Int
-kernelAliasNodeCount (TOpt.GlobalGraph nodes _ _ _ _) =
+kernelAliasNodeCount (TOpt.GlobalGraph nodes _ _ _) =
     Data.Map.foldl
         (\_ node acc ->
             case node of

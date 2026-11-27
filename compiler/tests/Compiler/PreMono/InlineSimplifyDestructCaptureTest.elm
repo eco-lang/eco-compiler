@@ -138,7 +138,7 @@ inlineConfig =
 is `name`, in any module.
 -}
 topLevelBody : TOpt.GlobalGraph TypeIds.MVarId -> Name -> Maybe (TOpt.Expr TypeIds.MVarId)
-topLevelBody (TOpt.GlobalGraph nodes _ _ _ _) name =
+topLevelBody (TOpt.GlobalGraph nodes _ _ _) name =
     Data.Map.foldl
         (\(TOpt.Global _ n) node acc ->
             if n == name then

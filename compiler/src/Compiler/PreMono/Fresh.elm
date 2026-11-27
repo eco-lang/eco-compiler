@@ -1435,7 +1435,7 @@ they share a solver root.
 
 -}
 assertMinted : TOpt.GlobalGraph TypeIds.MVarId -> Result String ()
-assertMinted (TOpt.GlobalGraph nodes _ _ _ _) =
+assertMinted (TOpt.GlobalGraph nodes _ _ _) =
     let
         result =
             DMap.foldl

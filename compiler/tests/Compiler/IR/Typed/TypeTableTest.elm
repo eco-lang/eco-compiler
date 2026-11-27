@@ -46,8 +46,7 @@ The tests establish:
 
 Among what is not tested: the encoded bytes themselves, since nothing is
 compared with a fixed byte sequence; four-byte references; the round trip of
-an `Arrow` slot; `ref`'s crash on a type that was never added; and a row with an
-unknown tag.
+an `Arrow` slot; and a row with an unknown tag.
 
 -}
 
@@ -114,16 +113,24 @@ distinct a b =
 table and one reference per type, or `Nothing` if the decode fails.
 
 The string table holds only the strings `TypeTable.collectStrings` registers
-for the type table, and the type table holds `ts` added in order to an empty
-builder.
+for the type table, and the type table holds `ts` interned in order into an
+empty builder; each reference is the id `TypeTable.intern` gave.
 
 -}
 roundTrip : List (Can.Type Name) -> Maybe (List (Can.Type Name))
 roundTrip ts =
     let
-        tb : TypeTable.Builder
-        tb =
-            List.foldl TypeTable.add TypeTable.empty ts
+        ( revIds, tb ) =
+            List.foldl
+                (\t ( acc, b ) ->
+                    let
+                        ( id, b1 ) =
+                            TypeTable.intern t b
+                    in
+                    ( id :: acc, b1 )
+                )
+                ( [], TypeTable.empty )
+                ts
 
         st : StringTable
         st =
@@ -138,7 +145,7 @@ roundTrip ts =
                 (BE.sequence
                     (StringTable.tableEncoder st
                         :: TypeTable.encoder st tt
-                        :: List.map (TypeTable.ref tt) ts
+                        :: List.map (TypeTable.reference tt) (List.reverse revIds)
                     )
                 )
 

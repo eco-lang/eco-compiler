@@ -596,11 +596,11 @@ replace any interface's for the same module.
 monomorphize : Name.Name -> List CompileResult -> Result CompileError Mono.MonoGraph
 monomorphize entry results =
     let
-        (TOpt.GlobalGraph nodes fields annotations schemeRoots varSupers) =
+        (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
             List.foldl (\r g -> GA.addTypedLocalGraph r.typedObjects g) TOpt.emptyGlobalGraph results
 
         globalGraph =
-            TOpt.GlobalGraph nodes fields (Data.Map.union annotations (Pipeline.interfaceAnnotations Basic.testIfaces)) schemeRoots varSupers
+            TOpt.GlobalGraph nodes fields (Data.Map.union annotations (Pipeline.interfaceAnnotations Basic.testIfaces)) schemeRoots
 
         globalTypeEnv =
             List.foldl

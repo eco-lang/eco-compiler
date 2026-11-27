@@ -76,7 +76,7 @@ Returns `Err ("No " ++ name ++ " function found")` when the graph has no
 monomorphizeWithLimitsAssigned : Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String Mono.MonoGraph
 monomorphizeWithLimitsAssigned limits entryPointName globalTypeEnv assigned =
     let
-        (TOpt.GlobalGraph nodesWithIds _ annotationsWithIds _ _) =
+        (TOpt.GlobalGraph nodesWithIds _ annotationsWithIds _) =
             assigned.graph
 
         mvarEnv =

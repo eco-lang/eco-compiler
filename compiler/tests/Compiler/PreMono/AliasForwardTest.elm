@@ -616,7 +616,7 @@ globalTargetName t =
 nodes have that name, it returns the last in the graph's key order.
 -}
 globalNamed : TOpt.GlobalGraph TypeIds.MVarId -> Name -> Maybe TOpt.Global
-globalNamed (TOpt.GlobalGraph nodes _ _ _ _) name =
+globalNamed (TOpt.GlobalGraph nodes _ _ _) name =
     Data.Map.foldl
         (\((TOpt.Global _ n) as g) _ acc ->
             if n == name then
@@ -634,7 +634,7 @@ whatever module, or `Nothing` if there is none. If several have that name, it
 returns the last in the graph's key order.
 -}
 nodeBody : TOpt.GlobalGraph TypeIds.MVarId -> Name -> Maybe (TOpt.Expr TypeIds.MVarId)
-nodeBody (TOpt.GlobalGraph nodes _ _ _ _) name =
+nodeBody (TOpt.GlobalGraph nodes _ _ _) name =
     Data.Map.foldl
         (\(TOpt.Global _ n) node acc ->
             if n == name then
@@ -660,7 +660,7 @@ whatever module, or `Nothing` if there is none. If several have that name, it
 returns the last in the graph's key order.
 -}
 nodeDeps : TOpt.GlobalGraph TypeIds.MVarId -> Name -> Maybe (EverySet.EverySet String TOpt.Global)
-nodeDeps (TOpt.GlobalGraph nodes _ _ _ _) name =
+nodeDeps (TOpt.GlobalGraph nodes _ _ _) name =
     Data.Map.foldl
         (\(TOpt.Global _ n) node acc ->
             if n == name then
@@ -694,7 +694,7 @@ bodyOf g name =
 its values, and its functions whether `Def` or `TailDef`.
 -}
 cycleBodies : TOpt.GlobalGraph TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId)
-cycleBodies (TOpt.GlobalGraph nodes _ _ _ _) =
+cycleBodies (TOpt.GlobalGraph nodes _ _ _) =
     Data.Map.foldl
         (\_ node acc ->
             case node of

@@ -113,7 +113,7 @@ drain fails as the module docstring describes.
 monomorphizeWithReportAssigned : Config.LssConfig -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String )
 monomorphizeWithReportAssigned lssConfig limits entryPointName globalTypeEnv assigned =
     let
-        (TOpt.GlobalGraph nodesWithIds _ annotationsWithIds _ _) =
+        (TOpt.GlobalGraph nodesWithIds _ annotationsWithIds _) =
             assigned.graph
 
         maybeFlags =

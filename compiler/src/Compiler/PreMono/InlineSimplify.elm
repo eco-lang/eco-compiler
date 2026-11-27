@@ -318,7 +318,7 @@ buildCandidates :
         , polyKernelNames : List String
         , superVarNames : List String
         }
-buildCandidates cfg state (TOpt.GlobalGraph nodes _ annotations _ _) =
+buildCandidates cfg state (TOpt.GlobalGraph nodes _ annotations _) =
     let
         recursive =
             recursiveGlobals nodes
@@ -1183,7 +1183,7 @@ sumBy f =
 with its other parts unchanged, together with the context after the round.
 -}
 rewriteGraph : Ctx -> TOpt.GlobalGraph TypeIds.MVarId -> ( TOpt.GlobalGraph TypeIds.MVarId, Ctx )
-rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots varSupers) =
+rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
     let
         ( nodes1, ctx1 ) =
             Dict.mapAccumL
@@ -1212,7 +1212,7 @@ rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots varSuper
                 ctx
                 nodes
     in
-    ( TOpt.GlobalGraph nodes1 fields annotations schemeRoots varSupers, ctx1 )
+    ( TOpt.GlobalGraph nodes1 fields annotations schemeRoots, ctx1 )
 
 
 {-| Returns a node with every call in its expression rewritten. Only `Define`,

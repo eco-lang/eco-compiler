@@ -142,7 +142,7 @@ wrapIntModule =
 global graph built from the mock interfaces, which carry no code.
 -}
 withMulAlias : TOpt.GlobalGraph Name -> TOpt.GlobalGraph Name
-withMulAlias (TOpt.GlobalGraph nodes fields annotations roots supers) =
+withMulAlias (TOpt.GlobalGraph nodes fields annotations roots) =
     let
         number =
             Can.TVar "number"
@@ -161,7 +161,6 @@ withMulAlias (TOpt.GlobalGraph nodes fields annotations roots supers) =
         fields
         annotations
         roots
-        supers
 
 
 {-| Passes on an empty list; otherwise fails with the problems, one per line.

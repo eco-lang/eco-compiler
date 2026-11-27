@@ -143,21 +143,20 @@ addKernelDep chunk deps =
 
 
 {-| Returns one typed global graph holding the nodes, field counts, type
-schemes, scheme roots and varSupers (see `TOpt.GlobalGraph`) of both, keeping
+schemes and scheme roots (see `TOpt.GlobalGraph`) of both, keeping
 the first graph's entry where both have one.
 -}
 addTypedGlobalGraph : TOpt.GlobalGraph Name -> TOpt.GlobalGraph Name -> TOpt.GlobalGraph Name
-addTypedGlobalGraph (TOpt.GlobalGraph nodes1 fields1 ann1 roots1 varSupers1) (TOpt.GlobalGraph nodes2 fields2 ann2 roots2 varSupers2) =
+addTypedGlobalGraph (TOpt.GlobalGraph nodes1 fields1 ann1 roots1) (TOpt.GlobalGraph nodes2 fields2 ann2 roots2) =
     TOpt.GlobalGraph
         (Data.Map.union nodes1 nodes2)
         (Dict.union fields1 fields2)
         (Data.Map.union ann1 ann2)
         (Data.Map.union roots1 roots2)
-        (Dict.union varSupers1 varSupers2)
 
 
 {-| Returns the typed global graph with the local graph's nodes, field counts,
-type schemes, scheme roots and varSupers added, the local graph's entries
+type schemes and scheme roots added, the local graph's entries
 replacing any under the same key. The local graph's `main` is dropped.
 
 A local graph keys its type schemes and scheme roots by bare name, and a global
@@ -167,7 +166,7 @@ whose name has no node is therefore not carried over.
 
 -}
 addTypedLocalGraph : TOpt.LocalGraph Name -> TOpt.GlobalGraph Name -> TOpt.GlobalGraph Name
-addTypedLocalGraph (TOpt.LocalGraph data) (TOpt.GlobalGraph nodes2 fields2 ann2 roots2 varSupers2) =
+addTypedLocalGraph (TOpt.LocalGraph data) (TOpt.GlobalGraph nodes2 fields2 ann2 roots2) =
     let
         globalAnnotations =
             Data.Map.foldl
@@ -212,4 +211,3 @@ addTypedLocalGraph (TOpt.LocalGraph data) (TOpt.GlobalGraph nodes2 fields2 ann2 
         (Dict.union data.fields fields2)
         (Data.Map.union globalAnnotations ann2)
         (Data.Map.union globalSchemeRoots roots2)
-        (Dict.union data.varSupers varSupers2)

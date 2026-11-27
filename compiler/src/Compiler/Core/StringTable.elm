@@ -2,7 +2,7 @@ module Compiler.Core.StringTable exposing
     ( StringTable
     , disabled, build
     , string, stringDec
-    , Collector, collectAll, collectSupers, add, collected
+    , Collector, collectAll, add, collected
     , tableEncoder, tableDecoder
     )
 
@@ -37,12 +37,6 @@ rather than write an index that belongs to another string or to none.
 written against a `StringTable` therefore serves both an encoding with a
 preamble and one without.
 
-A collector can also be made, by `collectSupers`, to gather only the names
-that carry a _super constraint_: the restriction an Elm type variable is under
-when its name starts with `number`, `comparable`, `appendable` or
-`compappend`, as the tests in `Compiler.Core.Name` define it. Such a collector
-finds those names without building the set of every string.
-
 
 # Types
 
@@ -61,7 +55,7 @@ finds those names without building the set of every string.
 
 # Collection
 
-@docs Collector, collectAll, collectSupers, add, collected
+@docs Collector, collectAll, add, collected
 
 
 # Table preamble
@@ -74,7 +68,6 @@ import Array exposing (Array)
 import Bytes
 import Bytes.Decode as BD
 import Bytes.Encode as BE
-import Compiler.Core.Name as Name
 import Dict exposing (Dict)
 import Set exposing (Set)
 import System.Crash exposing (crash)
@@ -166,18 +159,14 @@ build strings =
 -- COLLECTION
 
 
-{-| A set of strings being gathered, string by string, together with the rule
-for which strings it keeps.
+{-| A set of strings being gathered, string by string.
 
-A collector is made by `collectAll`, which keeps every string it is given, or
-by `collectSupers`, which keeps only names that carry a super constraint. The
-rule is fixed when it is made. `add` gives it one string and `collected`
+A collector is made by `collectAll`; `add` gives it one string and `collected`
 returns what it has kept.
 
 -}
 type Collector
     = CollectAll (Set String)
-    | CollectSupers (Set String)
 
 
 {-| An empty collector that keeps every string it is given.
@@ -187,70 +176,26 @@ collectAll =
     CollectAll Set.empty
 
 
-{-| An empty collector that keeps only the strings starting with `number`,
-`comparable`, `appendable` or `compappend`, the names that carry a super
-constraint.
+{-| Returns the collector `c` with `s` added.
 
-It tests the string alone, so it keeps any such string it is given, whether or
-not it names a type variable.
-
--}
-collectSupers : Collector
-collectSupers =
-    CollectSupers Set.empty
-
-
-{-| Returns the collector `c` with `s` added, if `c` keeps strings like `s`.
-
-When `s` is already present, or is not one `c` keeps, `c` itself is returned.
-A repeated string therefore builds no new set.
+When `s` is already present, `c` itself is returned, so a repeated string
+builds no new set.
 
 -}
 add : String -> Collector -> Collector
-add s c =
-    case c of
-        CollectAll set ->
-            if Set.member s set then
-                c
+add s ((CollectAll set) as c) =
+    if Set.member s set then
+        c
 
-            else
-                CollectAll (Set.insert s set)
-
-        CollectSupers set ->
-            if isSuperName s && not (Set.member s set) then
-                CollectSupers (Set.insert s set)
-
-            else
-                c
+    else
+        CollectAll (Set.insert s set)
 
 
 {-| Returns the strings the collector has kept.
 -}
 collected : Collector -> Set String
-collected c =
-    case c of
-        CollectAll set ->
-            set
-
-        CollectSupers set ->
-            set
-
-
-{-| Tells whether `s` carries a super constraint, by the four prefix tests of
-`Compiler.Core.Name`.
-
-These are the same four tests for which
-`Compiler.IR.Typed.Optimized.superOfName` returns `Just`, and the two must stay
-in step: a name this rejects is dropped by a `collectSupers` collector, whatever
-`superOfName` says of it.
-
--}
-isSuperName : String -> Bool
-isSuperName s =
-    Name.isNumberType s
-        || Name.isComparableType s
-        || Name.isAppendableType s
-        || Name.isCompappendType s
+collected (CollectAll set) =
+    set
 
 
 

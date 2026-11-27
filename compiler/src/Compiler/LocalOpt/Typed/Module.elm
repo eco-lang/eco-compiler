@@ -43,8 +43,7 @@ flags decoder becomes the graph's `main`. `checkNativePortPayloads` checks the
 ports for the same native limit.
 
 Once every node is built, lambda boundaries are normalized as
-`Compiler.LocalOpt.Typed.NormalizeLambdaBoundaries` describes, and the graph's
-`varSupers` map is computed as `TOpt.computeVarSupers` describes.
+`Compiler.LocalOpt.Typed.NormalizeLambdaBoundaries` describes.
 
 A missing annotation for a definition or port is treated as impossible and
 crashes the compiler.
@@ -154,14 +153,12 @@ optimizeTyped annotations exprTypes exprVars kernelEnv annotationVars allSchemeR
         , fields = Dict.empty
         , annotations = annotations
         , schemeRoots = allSchemeRoots
-        , varSupers = Dict.empty
         }
         |> addAliases tData.name tData.aliases
         |> addUnions tData.name tData.unions
         |> addEffects tData.name annotations tData.effects
         |> addDecls tData.name annotations exprTypes exprVars kernelEnv annotationVars tData.decls
         |> ReportingResult.map LambdaNorm.normalizeLocalGraph
-        |> ReportingResult.map withComputedVarSupers
 
 
 
@@ -205,18 +202,6 @@ checkNativePortPayloads (Src.Module srcData) (TCan.Module tData) =
 
         _ ->
             ReportingResult.ok ()
-
-
-
--- ====== Var Supers ======
-
-
-{-| Returns `graph` with its `varSupers` map computed from the graph itself, as
-`TOpt.computeVarSupers` describes.
--}
-withComputedVarSupers : TOpt.LocalGraph Name -> TOpt.LocalGraph Name
-withComputedVarSupers ((TOpt.LocalGraph data) as graph) =
-    TOpt.LocalGraph { data | varSupers = TOpt.computeVarSupers graph }
 
 
 

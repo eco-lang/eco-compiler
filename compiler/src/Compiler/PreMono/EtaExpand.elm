@@ -277,7 +277,7 @@ moduleAllowed only (TOpt.Global (ModuleName.Canonical _ moduleName) name) =
 the other nodes and the rest of the graph as they are.
 -}
 rewriteGraph : Ctx -> TOpt.GlobalGraph TypeIds.MVarId -> ( TOpt.GlobalGraph TypeIds.MVarId, Ctx )
-rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots varSupers) =
+rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
     let
         -- `nodes` is filed under `TOpt.toComparableGlobal`, so `key` is the
         -- comparable global of `g`.
@@ -303,7 +303,7 @@ rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots varSuper
                 ctx
                 nodes
     in
-    ( TOpt.GlobalGraph newNodes fields annotations schemeRoots varSupers, ctx1 )
+    ( TOpt.GlobalGraph newNodes fields annotations schemeRoots, ctx1 )
 
 
 {-| Rewrites one node. `Define` and `TrackedDefine` bodies and Cycle `Def`s get
@@ -597,7 +597,7 @@ isCtorAlias gate body =
 `buildIndex` is.
 -}
 buildCtorSet : TOpt.GlobalGraph TypeIds.MVarId -> Kv TOpt.Global ()
-buildCtorSet (TOpt.GlobalGraph nodes _ _ _ _) =
+buildCtorSet (TOpt.GlobalGraph nodes _ _ _) =
     Dict.foldl
         (\g node acc ->
             case node of
@@ -1467,7 +1467,7 @@ in the cycle's home module, so it is found by the same lookup as a plain
 definition. Cycle values are not indexed.
 -}
 buildIndex : TOpt.GlobalGraph TypeIds.MVarId -> Kv TOpt.Global Callee
-buildIndex (TOpt.GlobalGraph nodes _ _ _ _) =
+buildIndex (TOpt.GlobalGraph nodes _ _ _) =
     Dict.foldl
         (\g node acc ->
             case node of
@@ -1518,7 +1518,7 @@ type has more arrows.
 
 -}
 buildPostArity : Gate -> TOpt.GlobalGraph TypeIds.MVarId -> Kv TOpt.Global Int
-buildPostArity gate (TOpt.GlobalGraph nodes _ _ _ _) =
+buildPostArity gate (TOpt.GlobalGraph nodes _ _ _) =
     let
         arityAfter ctx declType body =
             let
@@ -1633,7 +1633,7 @@ innerBodyOf body =
 keyed by global.
 -}
 buildAliasCost : TOpt.GlobalGraph TypeIds.MVarId -> Kv TOpt.Global Int
-buildAliasCost (TOpt.GlobalGraph nodes _ _ _ _) =
+buildAliasCost (TOpt.GlobalGraph nodes _ _ _) =
     Dict.foldl
         (\g node acc ->
             case node of

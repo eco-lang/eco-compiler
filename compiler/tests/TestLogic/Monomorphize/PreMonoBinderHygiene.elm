@@ -169,7 +169,7 @@ removeFirst n names =
 the captured names, keyed by `TOpt.toComparableGlobal`.
 -}
 graphCaptures : TOpt.GlobalGraph id -> Dict String (List Name)
-graphCaptures (TOpt.GlobalGraph nodes _ _ _ _) =
+graphCaptures (TOpt.GlobalGraph nodes _ _ _) =
     Data.Map.foldl
         (\global node acc ->
             case nodeCaptures node of

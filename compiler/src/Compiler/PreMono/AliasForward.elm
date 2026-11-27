@@ -168,7 +168,7 @@ an alias. Chain length is counted in hops: `f = inc` is 1, and `f = g`,
 
 -}
 aliasMap : TOpt.GlobalGraph TypeIds.MVarId -> ( Kv TOpt.Global Target, Int, Int )
-aliasMap (TOpt.GlobalGraph nodes _ _ _ _) =
+aliasMap (TOpt.GlobalGraph nodes _ _ _) =
     let
         raw : Kv TOpt.Global Target
         raw =
@@ -379,12 +379,12 @@ run cfg state graph =
 context after the last node.
 -}
 rewriteGraph : Ctx -> TOpt.GlobalGraph TypeIds.MVarId -> ( TOpt.GlobalGraph TypeIds.MVarId, Ctx )
-rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots varSupers) =
+rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
     let
         ( newNodes, ctx1 ) =
             Dict.mapAccumL (\_ g node c -> rewriteNode c g node) ctx nodes
     in
-    ( TOpt.GlobalGraph newNodes fields annotations schemeRoots varSupers, ctx1 )
+    ( TOpt.GlobalGraph newNodes fields annotations schemeRoots, ctx1 )
 
 
 {-| Returns node `g` with its expressions rewritten and its `deps` extended.

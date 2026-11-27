@@ -139,7 +139,7 @@ Parent: [compiler.md](compiler.md). Related: [front-end.md](front-end.md), [mono
 
 Code:
 
-- `compiler/src/Compiler/LocalOpt/Typed/Module.elm`: `optimizeTyped`, the per-module entry point, declaration kinds and step order, ending in `withComputedVarSupers` (`varSupers`).
+- `compiler/src/Compiler/LocalOpt/Typed/Module.elm`: `optimizeTyped`, the per-module entry point, declaration kinds and step order, ending in boundary normalization.
 - `compiler/src/Compiler/LocalOpt/Typed/Expression.elm`: expression lowering, the `Can.Binop` rewrites and `applyOneMore`, `optimizePotentialTailCall` (`TailDef`), `findVarLocalTvar`.
 - `compiler/src/Compiler/LocalOpt/Typed/NormalizeLambdaBoundaries.elm`: boundary merging and the `_hl_` renaming.
 - `compiler/src/Compiler/LocalOpt/Typed/Case.elm`, `DecisionTree.elm`: pattern compilation, `Inline` and `Jump` branches, `ContainerHint`.

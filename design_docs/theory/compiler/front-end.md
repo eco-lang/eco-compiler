@@ -129,7 +129,7 @@ Invariants (`design_docs/invariants.csv`):
 
 - CANON_001, CANON_002: home modules recorded; node ids unique and non-negative within a module.
 - TYPE_002, TYPE_004, TYPE_005: Elm typing rules; TYPE_003: every recorded id has a solved type; TYPE_007: every recorded variable is constrained.
-- TYPE_SUPER_001: class membership read from the solver root; TYPE_KERNEL_001: intrinsic annotations.
+- TYPE_KERNEL_001: intrinsic annotations.
 - POST_001 to POST_010: the repair step, including POST_003 (no unconstrained synthetic variable outside kernel code) and POST_005, POST_006 (solver types left unchanged).
 - ECOT_001 to ECOT_003: the cached typed file format.
 - TYPE_001 and TYPE_006 name erased constraint modules that do not exist.

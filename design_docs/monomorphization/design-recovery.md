@@ -456,6 +456,13 @@ deliberate shift to fail-fast.
 > now keyed by `(moduleKey, rootIdx)`). See invariants `TYPE_SUPER_001` /
 > `FORBID_SUPER_NAME_001` and `plans/solver-roots-super-constraint-export.md`.
 > The §9.1 text below is retained for historical context.
+>
+> **Update (Nov 2026).** The `varSupers` map was removed
+> (`plans/can-type-interning.md`): it was the name-prefix rule applied in
+> advance to every name of a module. A non-rooted type variable now takes its
+> super from its name in `AssignMVarIds.superOfName`; rooted ones still take it
+> from `RootedVar.super`. `TYPE_SUPER_001` was retired, and
+> `FORBID_SUPER_NAME_001` now forbids name-derived supers after `AssignMVarIds`.
 
 ### 9.1 Latent bug *(fixed Jul 2026)*: unjoined constraint on annotation root reuse
 

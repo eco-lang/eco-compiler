@@ -88,7 +88,7 @@ assignIn ( useSolverRoots, censusOn ) entryHome entryPointName graph =
         ( assignedGraph, mvarState ) =
             AssignMVarIds.assignIds useSolverRoots censusOn graphWithFlags
 
-        (TOpt.GlobalGraph assignedNodes _ _ _ _) =
+        (TOpt.GlobalGraph assignedNodes _ _ _) =
             assignedGraph
     in
     { graph = assignedGraph
@@ -126,7 +126,7 @@ crash the compiler: `Compiler.LocalOpt.Typed.Module` has already reported them.
 
 -}
 insertFlagsDecoderNode : ModuleName.Canonical -> Name -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph Name, Maybe ( TOpt.Global, Bool ) )
-insertFlagsDecoderNode entryHome entryPointName ((TOpt.GlobalGraph nodes _ _ _ _) as graph) =
+insertFlagsDecoderNode entryHome entryPointName ((TOpt.GlobalGraph nodes _ _ _) as graph) =
     case findEntryPointId entryHome entryPointName nodes of
         Nothing ->
             ( graph, Nothing )
@@ -139,7 +139,7 @@ insertFlagsDecoderNode entryHome entryPointName ((TOpt.GlobalGraph nodes _ _ _ _
 type is a `Program`, as `insertFlagsDecoderNode` describes.
 -}
 insertDecoderFor : ModuleName.Canonical -> Can.Type Name -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph Name, Maybe ( TOpt.Global, Bool ) )
-insertDecoderFor home tipe ((TOpt.GlobalGraph nodes fields annots roots varSupers) as graph) =
+insertDecoderFor home tipe ((TOpt.GlobalGraph nodes fields annots roots) as graph) =
     case Type.deepDealias tipe of
         Can.TType hm nm [ flagsType, _, _ ] ->
             if hm == ModuleName.platform && nm == Name.program then
@@ -175,7 +175,7 @@ insertDecoderFor home tipe ((TOpt.GlobalGraph nodes fields annots roots varSuper
                     node =
                         TOpt.Define decoderExpr deps { tipe = decoderCanType, tvar = Nothing }
                 in
-                ( TOpt.GlobalGraph (DMap.insert TOpt.toComparableGlobal flagsGlobal node nodes) fields annots roots varSupers
+                ( TOpt.GlobalGraph (DMap.insert TOpt.toComparableGlobal flagsGlobal node nodes) fields annots roots
                 , Just ( flagsGlobal, not (EcoEnvironment.isEnvironmentFlags tipe) )
                 )
 

@@ -7,7 +7,6 @@ module Compiler.IR.Typed.Optimized exposing
     , emptyGlobalGraph
     , compareGlobal, toComparableGlobal, toKernelGlobal
     , typeOf, metaOf, tvarOf
-    , computeVarSupers
     , globalGraphEncoder, globalGraphDecoder, localGraphEncoder, localGraphDecoder
     )
 
@@ -28,30 +27,24 @@ The definitions of one module form a `LocalGraph`, and the graphs of many
 modules merged together form a `GlobalGraph`. Both map a `Global`, a module and
 a name, to a `Node`. Alongside the nodes they keep each definition's type
 scheme, its _scheme roots_, which give each quantified type variable of the
-scheme the solver root it had and the super constraint recorded there, and
-_varSupers_, a map from names to the super constraint their prefix denotes
-(`number`, `comparable`, `appendable`, `compappend`; see
-`Compiler.Core.Name`).
+scheme the solver root it had and the super constraint recorded there.
 
 Most of the file is the binary format. An encoding of either graph is a
 format-version byte, a string table, a type table and then the body, in which
 every string is an index into the string table and every type an id in the
 type table (see `Compiler.Core.StringTable` and `Compiler.IR.Typed.TypeTable`). A
-version byte other than the current one fails the whole decode. Both tables are
-filled before encoding by a pre-pass over the graph: the `internTypesFrom*`
-walkers must reach every type the encoders write, and the `collectStringsFrom*`
-walkers every string. A missed type makes encoding crash; a missed string is
-written as the index of another string, without error.
+version byte other than the current one fails the whole decode. Both tables
+precede the body, so the body is prepared first, as a `Deferred` part: preparing
+it interns every type it writes and keeps the id (see `exprEncoderD`). The
+`collectStringsFrom*` walkers must give the string table every string the body
+writes; a missed string is written as the index of another string, without
+error.
 
 Decoding does not give back everything that was encoded from. A decoded graph
 has no `main`, empty field counts, empty dependency sets on its nodes, no
 solver variable in any meta and no lambda id on any `Function` or
 `TrackedFunction`. A `VarDebug` decodes with home `Debug` of `elm/core` and no
 unhandled-value name. The solver variable of a `TailDef` is kept.
-
-The string walkers serve one more purpose. `computeVarSupers` runs them with a
-collector that keeps only names with a super-constraint prefix, so it sees
-every name the encoding would write.
 
 
 # Core Types
@@ -96,7 +89,6 @@ every name the encoding would write.
 
 # Super Constraints
 
-@docs computeVarSupers
 
 
 # Serialization
@@ -488,7 +480,7 @@ type Choice id
 
 
 {-| The merged graph of many modules: their nodes, their record field counts,
-their type schemes, their scheme roots, and their varSupers.
+their type schemes and their scheme roots.
 
 The field counts are always empty: typed local optimization counts no field
 uses (the JavaScript backend reads the erased graph's), and they are not
@@ -496,7 +488,7 @@ encoded.
 
 -}
 type GlobalGraph id
-    = GlobalGraph (Data.Map.Dict String Global (Node id)) (Dict Name Int) (AnnotationsByGlobal id) SchemeRootsByGlobal (Dict Name Vars.SuperType)
+    = GlobalGraph (Data.Map.Dict String Global (Node id)) (Dict Name Int) (AnnotationsByGlobal id) SchemeRootsByGlobal
 
 
 {-| The contents of one module's graph.
@@ -511,7 +503,6 @@ type alias LocalGraphData id =
     , fields : Dict Name Int
     , annotations : Annotations id
     , schemeRoots : Dict Name (Dict Name Vars.RootedVar)
-    , varSupers : Dict Name Vars.SuperType
     }
 
 
@@ -574,7 +565,7 @@ type Node id
 -}
 emptyGlobalGraph : GlobalGraph id
 emptyGlobalGraph =
-    GlobalGraph Data.Map.empty Dict.empty Data.Map.empty Data.Map.empty Dict.empty
+    GlobalGraph Data.Map.empty Dict.empty Data.Map.empty Data.Map.empty
 
 
 
@@ -582,31 +573,33 @@ emptyGlobalGraph =
 
 
 {-| Produces an encoder for a global graph: the format-version byte, the string
-table, the type table, then the nodes, type schemes, scheme roots and
-varSupers. The field counts are not written.
+table, the type table, then the nodes, type schemes and scheme roots. The
+field counts are not written.
 -}
 globalGraphEncoder : GlobalGraph Name -> Bytes.Encode.Encoder
-globalGraphEncoder ((GlobalGraph nodes _ annotations allSchemeRoots varSupers) as graph) =
+globalGraphEncoder ((GlobalGraph nodes _ annotations allSchemeRoots) as graph) =
     let
-        ( strs, tb ) =
-            prePassGlobal graph
+        ( dNodes, tb1 ) =
+            deferList (keyedD globalEncoderS nodeEncoderD) (Data.Map.toList nodes) TypeTable.empty
+
+        ( dAnnotations, tb2 ) =
+            deferList (keyedD globalEncoderS annotationEncoderD) (Data.Map.toList annotations) tb1
 
         st : StringTable
         st =
-            StringTable.build strs
+            StringTable.build (StringTable.collected (TypeTable.collectStrings tb2 (collectStringsFromGlobalGraph graph StringTable.collectAll)))
 
         tt : TypeTable
         tt =
-            TypeTable.freeze tb
+            TypeTable.freeze tb2
     in
     Bytes.Encode.sequence
         [ Bytes.Encode.unsignedInt8 typedGraphFormatVersion
         , StringTable.tableEncoder st
         , TypeTable.encoder st tt
-        , BE.assocListDict (globalEncoderS st) (nodeEncoderS st tt) nodes
-        , BE.assocListDict (globalEncoderS st) (annotationEncoderT st tt) annotations
+        , writeList st tt (List.reverse dNodes)
+        , writeList st tt (List.reverse dAnnotations)
         , globalSchemeRootsEncoderS st allSchemeRoots
-        , varSupersEncoderS st varSupers
         ]
 
 
@@ -625,45 +618,46 @@ globalGraphDecoder =
                             TypeTable.decoder st
                                 |> Bytes.Decode.andThen
                                     (\tdt ->
-                                        Bytes.Decode.map4
-                                            (\nodes annotations allSchemeRoots varSupers ->
-                                                GlobalGraph nodes Dict.empty annotations allSchemeRoots varSupers
+                                        Bytes.Decode.map3
+                                            (\nodes annotations allSchemeRoots ->
+                                                GlobalGraph nodes Dict.empty annotations allSchemeRoots
                                             )
                                             (BD.assocListDict toComparableGlobal (globalDecoderS st) (nodeDecoderS st tdt))
                                             (BD.assocListDict toComparableGlobal (globalDecoderS st) (annotationDecoderT st tdt))
                                             (globalSchemeRootsDecoderS st)
-                                            (varSupersDecoderS st)
                                     )
                         )
             )
 
 
 {-| Produces an encoder for a local graph: the format-version byte, the string
-table, the type table, then the nodes, type schemes, scheme roots and
-varSupers. `main` and the field counts are not written.
+table, the type table, then the nodes, type schemes and scheme roots. `main`
+and the field counts are not written.
 -}
 localGraphEncoder : LocalGraph Name -> Bytes.Encode.Encoder
 localGraphEncoder ((LocalGraph data) as graph) =
     let
-        ( strs, tb ) =
-            prePassLocal graph
+        ( dNodes, tb1 ) =
+            deferList (keyedD globalEncoderS nodeEncoderD) (Data.Map.toList data.nodes) TypeTable.empty
+
+        ( dAnnotations, tb2 ) =
+            deferList (keyedD StringTable.string annotationEncoderD) (Dict.toList data.annotations) tb1
 
         st : StringTable
         st =
-            StringTable.build strs
+            StringTable.build (StringTable.collected (TypeTable.collectStrings tb2 (collectStringsFromLocalGraph graph StringTable.collectAll)))
 
         tt : TypeTable
         tt =
-            TypeTable.freeze tb
+            TypeTable.freeze tb2
     in
     Bytes.Encode.sequence
         [ Bytes.Encode.unsignedInt8 typedGraphFormatVersion
         , StringTable.tableEncoder st
         , TypeTable.encoder st tt
-        , BE.assocListDict (globalEncoderS st) (nodeEncoderS st tt) data.nodes
-        , BE.stdDict (StringTable.string st) (annotationEncoderT st tt) data.annotations
+        , writeList st tt (List.reverse dNodes)
+        , writeList st tt dAnnotations
         , schemeRootsEncoderS st data.schemeRoots
-        , varSupersEncoderS st data.varSupers
         ]
 
 
@@ -683,21 +677,19 @@ localGraphDecoder =
                             TypeTable.decoder st
                                 |> Bytes.Decode.andThen
                                     (\tdt ->
-                                        Bytes.Decode.map4
-                                            (\nodes annotations schemeRoots varSupers ->
+                                        Bytes.Decode.map3
+                                            (\nodes annotations schemeRoots ->
                                                 LocalGraph
                                                     { main = Nothing
                                                     , nodes = nodes
                                                     , fields = Dict.empty
                                                     , annotations = annotations
                                                     , schemeRoots = schemeRoots
-                                                    , varSupers = varSupers
                                                     }
                                             )
                                             (BD.assocListDict toComparableGlobal (globalDecoderS st) (nodeDecoderS st tdt))
                                             (BD.stdDict (StringTable.stringDec st) (annotationDecoderT st tdt))
                                             (schemeRootsDecoderS st)
-                                            (varSupersDecoderS st)
                                     )
                         )
             )
@@ -722,26 +714,7 @@ globalDecoderS st =
         (StringTable.stringDec st)
 
 
-{-| Produces an encoder for a meta, which writes only its type; the solver
-variable is dropped.
--}
-metaEncoderS : TypeTable -> Meta Name -> Bytes.Encode.Encoder
-metaEncoderS tt meta =
-    TypeTable.ref tt meta.tipe
-
-
-{-| Produces an encoder for a type scheme: its free variables, then its type as a
-type-table reference.
--}
-annotationEncoderT : StringTable -> TypeTable -> Can.Annotation Name -> Bytes.Encode.Encoder
-annotationEncoderT st tt (Can.Forall freeVars tipe) =
-    Bytes.Encode.sequence
-        [ Can.freeVarsEncoderS st freeVars
-        , TypeTable.ref tt tipe
-        ]
-
-
-{-| Produces a decoder for a type scheme as `annotationEncoderT` writes it.
+{-| Produces a decoder for a type scheme as `annotationEncoderD` writes it.
 -}
 annotationDecoderT : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Can.Annotation Name)
 annotationDecoderT st tdt =
@@ -758,81 +731,7 @@ metaDecoderS tdt =
     Bytes.Decode.map (\t -> { tipe = t, tvar = Nothing }) (TypeTable.refDecoder tdt)
 
 
-{-| Produces an encoder for a node: a tag byte, then its fields. Dependency
-sets are not written, so a `Manager` node is its tag alone. Tag 2 is not used.
--}
-nodeEncoderS : StringTable -> TypeTable -> Node Name -> Bytes.Encode.Encoder
-nodeEncoderS st tt node =
-    case node of
-        Define expr _ meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 0
-                , exprEncoderS st tt expr
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        TrackedDefine region expr _ meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 1
-                , A.regionEncoderV region
-                , exprEncoderS st tt expr
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Ctor index arity tipe ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 3
-                , Index.zeroBasedEncoderV index
-                , BE.uintV arity
-                , TypeTable.ref tt tipe
-                ]
-
-        Enum index tipe ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 4
-                , Index.zeroBasedEncoderV index
-                , TypeTable.ref tt tipe
-                ]
-
-        Box tipe ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 5
-                , TypeTable.ref tt tipe
-                ]
-
-        Link linkedGlobal ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 6
-                , globalEncoderS st linkedGlobal
-                ]
-
-        Cycle names values functions _ ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 7
-                , BE.list (StringTable.string st) names
-                , BE.list (BE.jsonPair (StringTable.string st) (exprEncoderS st tt)) values
-                , BE.list (defEncoderS st tt) functions
-                ]
-
-        Manager ->
-            Bytes.Encode.unsignedInt8 8
-
-        PortIncoming decoder _ meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 9
-                , exprEncoderS st tt decoder
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        PortOutgoing encoder _ meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 10
-                , exprEncoderS st tt encoder
-                , TypeTable.ref tt meta.tipe
-                ]
-
-
-{-| Produces a decoder for a node as `nodeEncoderS` writes it, filling what was
+{-| Produces a decoder for a node as `nodeEncoderD` writes it, filling what was
 not written with empty dependency sets. An unknown tag fails.
 -}
 nodeDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Node Name)
@@ -893,20 +792,8 @@ nodeDecoderS st tdt =
             )
 
 
-{-| Produces an encoder for a located name with its type. The region is written
-in the fixed-width form of `A.locatedEncoder`, not the varint form used for the
-other regions of the body.
--}
-typedLocatedNameEncoderS : StringTable -> TypeTable -> ( A.Located Name, Can.Type Name ) -> Bytes.Encode.Encoder
-typedLocatedNameEncoderS st tt ( locName, tipe ) =
-    Bytes.Encode.sequence
-        [ A.locatedEncoder (StringTable.string st) locName
-        , TypeTable.ref tt tipe
-        ]
-
-
 {-| Produces a decoder for a located name with its type, as
-`typedLocatedNameEncoderS` writes it.
+`typedLocatedNameEncoderD` writes it.
 -}
 typedLocatedNameDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder ( A.Located Name, Can.Type Name )
 typedLocatedNameDecoderS st tdt =
@@ -915,17 +802,7 @@ typedLocatedNameDecoderS st tdt =
         (TypeTable.refDecoder tdt)
 
 
-{-| Produces an encoder for a name with its type.
--}
-typedNameEncoderS : StringTable -> TypeTable -> ( Name, Can.Type Name ) -> Bytes.Encode.Encoder
-typedNameEncoderS st tt ( name, tipe ) =
-    Bytes.Encode.sequence
-        [ StringTable.string st name
-        , TypeTable.ref tt tipe
-        ]
-
-
-{-| Produces a decoder for a name with its type, as `typedNameEncoderS` writes it.
+{-| Produces a decoder for a name with its type, as `typedNameEncoderD` writes it.
 -}
 typedNameDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder ( Name, Can.Type Name )
 typedNameDecoderS st tdt =
@@ -934,264 +811,7 @@ typedNameDecoderS st tdt =
         (TypeTable.refDecoder tdt)
 
 
-{-| Produces an encoder for an expression: a tag byte, its fields, and its type
-last. A solver variable and a lambda id are not written. An `Int` is written as
-an exact 64-bit integer, not as a float. A `VarDebug`'s home and
-unhandled-value name are not written.
--}
-exprEncoderS : StringTable -> TypeTable -> Expr Name -> Bytes.Encode.Encoder
-exprEncoderS st tt expr =
-    case expr of
-        Bool region value meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 0
-                , A.regionEncoderV region
-                , BE.bool value
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Chr region value meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 1
-                , A.regionEncoderV region
-                , StringTable.string st value
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Str region value meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 2
-                , A.regionEncoderV region
-                , StringTable.string st value
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Int region value meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 3
-                , A.regionEncoderV region
-                , BE.int64 value
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Float region value meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 4
-                , A.regionEncoderV region
-                , BE.float value
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        VarLocal value meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 5
-                , StringTable.string st value
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        TrackedVarLocal region value meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 6
-                , A.regionEncoderV region
-                , StringTable.string st value
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        VarGlobal region value meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 7
-                , A.regionEncoderV region
-                , globalEncoderS st value
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        VarEnum region global index meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 8
-                , A.regionEncoderV region
-                , globalEncoderS st global
-                , Index.zeroBasedEncoderV index
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        VarBox region value meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 9
-                , A.regionEncoderV region
-                , globalEncoderS st value
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        VarCycle region home name meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 10
-                , A.regionEncoderV region
-                , ModuleName.canonicalEncoderS st home
-                , StringTable.string st name
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        VarDebug region name _ _ meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 11
-                , A.regionEncoderV region
-                , StringTable.string st name
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        VarKernel region kernelPrefix home name meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 12
-                , A.regionEncoderV region
-                , StringTable.string st kernelPrefix
-                , StringTable.string st home
-                , StringTable.string st name
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        List region value meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 13
-                , A.regionEncoderV region
-                , BE.list (exprEncoderS st tt) value
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Function _ args body meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 14
-                , BE.list (typedNameEncoderS st tt) args
-                , exprEncoderS st tt body
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        TrackedFunction _ args body meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 15
-                , BE.list (typedLocatedNameEncoderS st tt) args
-                , exprEncoderS st tt body
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Call region func args meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 16
-                , A.regionEncoderV region
-                , exprEncoderS st tt func
-                , BE.list (exprEncoderS st tt) args
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        TailCall name args meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 17
-                , StringTable.string st name
-                , BE.list (BE.jsonPair (StringTable.string st) (exprEncoderS st tt)) args
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        If branches final meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 18
-                , BE.list (BE.jsonPair (exprEncoderS st tt) (exprEncoderS st tt)) branches
-                , exprEncoderS st tt final
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Let def body meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 19
-                , defEncoderS st tt def
-                , exprEncoderS st tt body
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Destruct destructor body meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 20
-                , destructorEncoderS st tt destructor
-                , exprEncoderS st tt body
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Case label root decider jumps meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 21
-                , StringTable.string st label
-                , StringTable.string st root
-                , deciderEncoderS st (choiceEncoderS st tt) decider
-                , BE.list (BE.jsonPair BE.uintV (exprEncoderS st tt)) jumps
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Accessor region field meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 22
-                , A.regionEncoderV region
-                , StringTable.string st field
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Access record region field meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 23
-                , exprEncoderS st tt record
-                , A.regionEncoderV region
-                , StringTable.string st field
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Update region record fields meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 24
-                , A.regionEncoderV region
-                , exprEncoderS st tt record
-                , BE.assocListDict (A.locatedEncoder (StringTable.string st)) (exprEncoderS st tt) fields
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Record value meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 25
-                , BE.stdDict (StringTable.string st) (exprEncoderS st tt) value
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        TrackedRecord region value meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 26
-                , A.regionEncoderV region
-                , BE.assocListDict (A.locatedEncoder (StringTable.string st)) (exprEncoderS st tt) value
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Unit meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 27
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Tuple region a b cs meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 28
-                , A.regionEncoderV region
-                , exprEncoderS st tt a
-                , exprEncoderS st tt b
-                , BE.maybe (exprEncoderS st tt) cs
-                , TypeTable.ref tt meta.tipe
-                ]
-
-        Shader src attributes uniforms meta ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 29
-                , Shader.sourceEncoderS st src
-                , BE.everySet (StringTable.string st) attributes
-                , BE.everySet (StringTable.string st) uniforms
-                , TypeTable.ref tt meta.tipe
-                ]
-
-
-{-| Produces a decoder for an expression as `exprEncoderS` writes it. A
+{-| Produces a decoder for an expression as `exprEncoderD` writes it. A
 `VarDebug` gets home `Debug` of `elm/core` and no unhandled-value name, and a
 `Function` or `TrackedFunction` no lambda id. An unknown tag fails.
 -}
@@ -1396,42 +1016,7 @@ exprDecoderS st tdt =
             )
 
 
-{-| Produces an encoder for a definition. A `TailDef`'s solver variable is
-written as a byte, 0 for none and 1 for one, followed by the point's index.
--}
-defEncoderS : StringTable -> TypeTable -> Def Name -> Bytes.Encode.Encoder
-defEncoderS st tt def =
-    case def of
-        Def region name expr tipe ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 0
-                , A.regionEncoderV region
-                , StringTable.string st name
-                , exprEncoderS st tt expr
-                , TypeTable.ref tt tipe
-                ]
-
-        TailDef region name args expr tipe maybeTvar ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 1
-                , A.regionEncoderV region
-                , StringTable.string st name
-                , BE.list (typedLocatedNameEncoderS st tt) args
-                , exprEncoderS st tt expr
-                , TypeTable.ref tt tipe
-                , case maybeTvar of
-                    Nothing ->
-                        Bytes.Encode.unsignedInt8 0
-
-                    Just (Vars.Pt n) ->
-                        Bytes.Encode.sequence
-                            [ Bytes.Encode.unsignedInt8 1
-                            , Bytes.Encode.signedInt32 Bytes.BE n
-                            ]
-                ]
-
-
-{-| Produces a decoder for a definition as `defEncoderS` writes it. Any non-zero
+{-| Produces a decoder for a definition as `defEncoderD` writes it. Any non-zero
 byte before a `TailDef`'s solver variable is read as present.
 -}
 defDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Def Name)
@@ -1474,18 +1059,8 @@ defDecoderS st tdt =
             )
 
 
-{-| Produces an encoder for a destructor: its name, its path and its type.
--}
-destructorEncoderS : StringTable -> TypeTable -> Destructor Name -> Bytes.Encode.Encoder
-destructorEncoderS st tt (Destructor name path meta) =
-    Bytes.Encode.sequence
-        [ StringTable.string st name
-        , pathEncoderS st path
-        , metaEncoderS tt meta
-        ]
-
-
-{-| Produces a decoder for a destructor as `destructorEncoderS` writes it.
+{-| Produces a decoder for a destructor as `exprEncoderD` writes one in a
+`Destruct`: its name, its path and its type.
 -}
 destructorDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Destructor Name)
 destructorDecoderS st tdt =
@@ -1495,35 +1070,7 @@ destructorDecoderS st tdt =
         (metaDecoderS tdt)
 
 
-{-| Produces an encoder for a decision tree, writing each leaf with `encoder`.
--}
-deciderEncoderS : StringTable -> (a -> Bytes.Encode.Encoder) -> Decider a -> Bytes.Encode.Encoder
-deciderEncoderS st encoder decider =
-    case decider of
-        Leaf value ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 0
-                , encoder value
-                ]
-
-        Chain testChain success failure ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 1
-                , BE.nonempty (BE.jsonPair (DT.pathEncoderS st) (DT.testEncoderS st)) testChain
-                , deciderEncoderS st encoder success
-                , deciderEncoderS st encoder failure
-                ]
-
-        FanOut path edges fallback ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 2
-                , DT.pathEncoderS st path
-                , BE.nonempty (BE.jsonPair (DT.fanTestEncoderS st) (deciderEncoderS st encoder)) edges
-                , deciderEncoderS st encoder fallback
-                ]
-
-
-{-| Produces a decoder for a decision tree as `deciderEncoderS` writes it,
+{-| Produces a decoder for a decision tree as `deciderEncoderD` writes it,
 reading each leaf with `decoder`.
 -}
 deciderDecoderS : StringTable -> Bytes.Decode.Decoder a -> Bytes.Decode.Decoder (Decider a)
@@ -1552,25 +1099,7 @@ deciderDecoderS st decoder =
             )
 
 
-{-| Produces an encoder for the choice at a decision-tree leaf.
--}
-choiceEncoderS : StringTable -> TypeTable -> Choice Name -> Bytes.Encode.Encoder
-choiceEncoderS st tt choice =
-    case choice of
-        Inline value ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 0
-                , exprEncoderS st tt value
-                ]
-
-        Jump value ->
-            Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 1
-                , BE.uintV value
-                ]
-
-
-{-| Produces a decoder for a choice as `choiceEncoderS` writes it.
+{-| Produces a decoder for a choice as `choiceEncoderD` writes it.
 -}
 choiceDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Choice Name)
 choiceDecoderS st tdt =
@@ -1698,6 +1227,869 @@ pathDecoderS st =
 
 
 
+-- ====== DEFERRED BODY ENCODING ======
+
+
+{-| A part of an encoding's body, waiting for the tables. The string table and
+the type table are written ahead of the body, but neither is complete until
+every type of the body has been interned, so each body encoder interns its
+types first and returns one of these, which writes the bytes once both tables
+exist. Each type is written as the id `TypeTable.intern` gave it.
+-}
+type alias Deferred =
+    StringTable -> TypeTable -> Bytes.Encode.Encoder
+
+
+{-| Prepares each of `xs` in order with `f`, threading the builder, and returns
+the parts in the same order with the builder after the last.
+-}
+deferList : (a -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )) -> List a -> TypeTable.Builder -> ( List Deferred, TypeTable.Builder )
+deferList f xs tb =
+    let
+        ( rev, tb1 ) =
+            List.foldl
+                (\x ( acc, b ) ->
+                    let
+                        ( d, b1 ) =
+                            f x b
+                    in
+                    ( d :: acc, b1 )
+                )
+                ( [], tb )
+                xs
+    in
+    ( List.reverse rev, tb1 )
+
+
+{-| Writes prepared parts as `BE.list` writes a list: the count as an unsigned
+32-bit number, then each part.
+-}
+writeList : StringTable -> TypeTable -> List Deferred -> Bytes.Encode.Encoder
+writeList st tt ds =
+    BE.list (\d -> d st tt) ds
+
+
+{-| Prepares the encoding of a key-value pair: the key, written by `keyEncoder`
+with the string table, then the value, prepared by `valueEncoder`.
+-}
+keyedD : (StringTable -> k -> Bytes.Encode.Encoder) -> (v -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )) -> ( k, v ) -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+keyedD keyEncoder valueEncoder ( key, value ) tb =
+    let
+        ( dValue, tb1 ) =
+            valueEncoder value tb
+    in
+    ( \st tt -> Bytes.Encode.sequence [ keyEncoder st key, dValue st tt ], tb1 )
+
+
+{-| Prepares a type scheme's encoding: its free variables, then its type as a
+type-table reference.
+-}
+annotationEncoderD : Can.Annotation Name -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+annotationEncoderD (Can.Forall freeVars tipe) tb =
+    let
+        ( id, tb1 ) =
+            TypeTable.intern tipe tb
+    in
+    ( \st tt ->
+        Bytes.Encode.sequence
+            [ Can.freeVarsEncoderS st freeVars
+            , TypeTable.reference tt id
+            ]
+    , tb1
+    )
+
+
+{-| Prepares a node's encoding: a tag byte, then its fields. Dependency sets are
+not written, so a `Manager` node is its tag alone. Tag 2 is not used.
+-}
+nodeEncoderD : Node Name -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+nodeEncoderD node tb =
+    case node of
+        Define expr _ meta ->
+            let
+                ( dExpr, tb1 ) =
+                    exprEncoderD expr tb
+
+                ( id, tb2 ) =
+                    TypeTable.intern meta.tipe tb1
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 0
+                    , dExpr st tt
+                    , TypeTable.reference tt id
+                    ]
+            , tb2
+            )
+
+        TrackedDefine region expr _ meta ->
+            let
+                ( dExpr, tb1 ) =
+                    exprEncoderD expr tb
+
+                ( id, tb2 ) =
+                    TypeTable.intern meta.tipe tb1
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 1
+                    , A.regionEncoderV region
+                    , dExpr st tt
+                    , TypeTable.reference tt id
+                    ]
+            , tb2
+            )
+
+        Ctor index arity tipe ->
+            let
+                ( id, tb1 ) =
+                    TypeTable.intern tipe tb
+            in
+            ( \_ tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 3
+                    , Index.zeroBasedEncoderV index
+                    , BE.uintV arity
+                    , TypeTable.reference tt id
+                    ]
+            , tb1
+            )
+
+        Enum index tipe ->
+            let
+                ( id, tb1 ) =
+                    TypeTable.intern tipe tb
+            in
+            ( \_ tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 4
+                    , Index.zeroBasedEncoderV index
+                    , TypeTable.reference tt id
+                    ]
+            , tb1
+            )
+
+        Box tipe ->
+            let
+                ( id, tb1 ) =
+                    TypeTable.intern tipe tb
+            in
+            ( \_ tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 5
+                    , TypeTable.reference tt id
+                    ]
+            , tb1
+            )
+
+        Link linkedGlobal ->
+            ( \st _ ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 6
+                    , globalEncoderS st linkedGlobal
+                    ]
+            , tb
+            )
+
+        Cycle names values functions _ ->
+            let
+                ( dValues, tb1 ) =
+                    deferList namedExprEncoderD values tb
+
+                ( dFunctions, tb2 ) =
+                    deferList defEncoderD functions tb1
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 7
+                    , BE.list (StringTable.string st) names
+                    , writeList st tt dValues
+                    , writeList st tt dFunctions
+                    ]
+            , tb2
+            )
+
+        Manager ->
+            ( \_ _ -> Bytes.Encode.unsignedInt8 8, tb )
+
+        PortIncoming decoder _ meta ->
+            let
+                ( dExpr, tb1 ) =
+                    exprEncoderD decoder tb
+
+                ( id, tb2 ) =
+                    TypeTable.intern meta.tipe tb1
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 9
+                    , dExpr st tt
+                    , TypeTable.reference tt id
+                    ]
+            , tb2
+            )
+
+        PortOutgoing encoder _ meta ->
+            let
+                ( dExpr, tb1 ) =
+                    exprEncoderD encoder tb
+
+                ( id, tb2 ) =
+                    TypeTable.intern meta.tipe tb1
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 10
+                    , dExpr st tt
+                    , TypeTable.reference tt id
+                    ]
+            , tb2
+            )
+
+
+{-| Prepares the encoding of a name paired with an expression: the name, then
+the expression.
+-}
+namedExprEncoderD : ( Name, Expr Name ) -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+namedExprEncoderD ( name, expr ) tb =
+    let
+        ( dExpr, tb1 ) =
+            exprEncoderD expr tb
+    in
+    ( \st tt ->
+        Bytes.Encode.sequence
+            [ StringTable.string st name
+            , dExpr st tt
+            ]
+    , tb1
+    )
+
+
+{-| Prepares the encoding of a located name with its type. The region is
+written in the fixed-width form of `A.locatedEncoder`, not the varint form used
+for the other regions of the body.
+-}
+typedLocatedNameEncoderD : ( A.Located Name, Can.Type Name ) -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+typedLocatedNameEncoderD ( locName, tipe ) tb =
+    let
+        ( id, tb1 ) =
+            TypeTable.intern tipe tb
+    in
+    ( \st tt ->
+        Bytes.Encode.sequence
+            [ A.locatedEncoder (StringTable.string st) locName
+            , TypeTable.reference tt id
+            ]
+    , tb1
+    )
+
+
+{-| Prepares the encoding of a name with its type.
+-}
+typedNameEncoderD : ( Name, Can.Type Name ) -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+typedNameEncoderD ( name, tipe ) tb =
+    let
+        ( id, tb1 ) =
+            TypeTable.intern tipe tb
+    in
+    ( \st tt ->
+        Bytes.Encode.sequence
+            [ StringTable.string st name
+            , TypeTable.reference tt id
+            ]
+    , tb1
+    )
+
+
+{-| Prepares an expression whose own encoding is its tag byte, then `fields`,
+which need only the string table, then its type.
+-}
+leafExprD : Int -> (StringTable -> List Bytes.Encode.Encoder) -> Meta Name -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+leafExprD tag fields meta tb =
+    let
+        ( id, tb1 ) =
+            TypeTable.intern meta.tipe tb
+    in
+    ( \st tt ->
+        Bytes.Encode.sequence
+            (Bytes.Encode.unsignedInt8 tag :: fields st ++ [ TypeTable.reference tt id ])
+    , tb1
+    )
+
+
+{-| Prepares an expression's encoding: a tag byte, its fields, and its type
+last. A solver variable and a lambda id are not written. An `Int` is written as
+an exact 64-bit integer, not as a float. A `VarDebug`'s home and
+unhandled-value name are not written.
+
+Types are interned in a fixed order, mostly children first and the
+expression's own type last, but a `List` and a
+`TailCall` intern their own type before their elements, and a `Call`, an `If`
+and a `Tuple` intern it after their first parts (the function; the final
+branch; the first two elements). A field list written in descending key order
+is interned in ascending order.
+
+-}
+exprEncoderD : Expr Name -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+exprEncoderD expr tb =
+    case expr of
+        Bool region value meta ->
+            leafExprD 0 (\_ -> [ A.regionEncoderV region, BE.bool value ]) meta tb
+
+        Chr region value meta ->
+            leafExprD 1 (\st -> [ A.regionEncoderV region, StringTable.string st value ]) meta tb
+
+        Str region value meta ->
+            leafExprD 2 (\st -> [ A.regionEncoderV region, StringTable.string st value ]) meta tb
+
+        Int region value meta ->
+            leafExprD 3 (\_ -> [ A.regionEncoderV region, BE.int64 value ]) meta tb
+
+        Float region value meta ->
+            leafExprD 4 (\_ -> [ A.regionEncoderV region, BE.float value ]) meta tb
+
+        VarLocal value meta ->
+            leafExprD 5 (\st -> [ StringTable.string st value ]) meta tb
+
+        TrackedVarLocal region value meta ->
+            leafExprD 6 (\st -> [ A.regionEncoderV region, StringTable.string st value ]) meta tb
+
+        VarGlobal region value meta ->
+            leafExprD 7 (\st -> [ A.regionEncoderV region, globalEncoderS st value ]) meta tb
+
+        VarEnum region global index meta ->
+            leafExprD 8 (\st -> [ A.regionEncoderV region, globalEncoderS st global, Index.zeroBasedEncoderV index ]) meta tb
+
+        VarBox region value meta ->
+            leafExprD 9 (\st -> [ A.regionEncoderV region, globalEncoderS st value ]) meta tb
+
+        VarCycle region home name meta ->
+            leafExprD 10 (\st -> [ A.regionEncoderV region, ModuleName.canonicalEncoderS st home, StringTable.string st name ]) meta tb
+
+        VarDebug region name _ _ meta ->
+            leafExprD 11 (\st -> [ A.regionEncoderV region, StringTable.string st name ]) meta tb
+
+        VarKernel region kernelPrefix home name meta ->
+            leafExprD 12
+                (\st ->
+                    [ A.regionEncoderV region
+                    , StringTable.string st kernelPrefix
+                    , StringTable.string st home
+                    , StringTable.string st name
+                    ]
+                )
+                meta
+                tb
+
+        List region value meta ->
+            let
+                ( id, tb1 ) =
+                    TypeTable.intern meta.tipe tb
+
+                ( dValues, tb2 ) =
+                    deferList exprEncoderD value tb1
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 13
+                    , A.regionEncoderV region
+                    , writeList st tt dValues
+                    , TypeTable.reference tt id
+                    ]
+            , tb2
+            )
+
+        Function _ args body meta ->
+            let
+                ( dArgs, tb1 ) =
+                    deferList typedNameEncoderD args tb
+
+                ( dBody, tb2 ) =
+                    exprEncoderD body tb1
+
+                ( id, tb3 ) =
+                    TypeTable.intern meta.tipe tb2
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 14
+                    , writeList st tt dArgs
+                    , dBody st tt
+                    , TypeTable.reference tt id
+                    ]
+            , tb3
+            )
+
+        TrackedFunction _ args body meta ->
+            let
+                ( dArgs, tb1 ) =
+                    deferList typedLocatedNameEncoderD args tb
+
+                ( dBody, tb2 ) =
+                    exprEncoderD body tb1
+
+                ( id, tb3 ) =
+                    TypeTable.intern meta.tipe tb2
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 15
+                    , writeList st tt dArgs
+                    , dBody st tt
+                    , TypeTable.reference tt id
+                    ]
+            , tb3
+            )
+
+        Call region func args meta ->
+            let
+                ( dFunc, tb1 ) =
+                    exprEncoderD func tb
+
+                ( id, tb2 ) =
+                    TypeTable.intern meta.tipe tb1
+
+                ( dArgs, tb3 ) =
+                    deferList exprEncoderD args tb2
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 16
+                    , A.regionEncoderV region
+                    , dFunc st tt
+                    , writeList st tt dArgs
+                    , TypeTable.reference tt id
+                    ]
+            , tb3
+            )
+
+        TailCall name args meta ->
+            let
+                ( id, tb1 ) =
+                    TypeTable.intern meta.tipe tb
+
+                ( dArgs, tb2 ) =
+                    deferList namedExprEncoderD args tb1
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 17
+                    , StringTable.string st name
+                    , writeList st tt dArgs
+                    , TypeTable.reference tt id
+                    ]
+            , tb2
+            )
+
+        If branches final meta ->
+            let
+                ( dFinal, tb1 ) =
+                    exprEncoderD final tb
+
+                ( id, tb2 ) =
+                    TypeTable.intern meta.tipe tb1
+
+                ( dBranches, tb3 ) =
+                    deferList exprPairEncoderD branches tb2
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 18
+                    , writeList st tt dBranches
+                    , dFinal st tt
+                    , TypeTable.reference tt id
+                    ]
+            , tb3
+            )
+
+        Let def body meta ->
+            let
+                ( dDef, tb1 ) =
+                    defEncoderD def tb
+
+                ( dBody, tb2 ) =
+                    exprEncoderD body tb1
+
+                ( id, tb3 ) =
+                    TypeTable.intern meta.tipe tb2
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 19
+                    , dDef st tt
+                    , dBody st tt
+                    , TypeTable.reference tt id
+                    ]
+            , tb3
+            )
+
+        Destruct (Destructor name path dmeta) body meta ->
+            let
+                ( dId, tb1 ) =
+                    TypeTable.intern dmeta.tipe tb
+
+                ( dBody, tb2 ) =
+                    exprEncoderD body tb1
+
+                ( id, tb3 ) =
+                    TypeTable.intern meta.tipe tb2
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 20
+                    , StringTable.string st name
+                    , pathEncoderS st path
+                    , TypeTable.reference tt dId
+                    , dBody st tt
+                    , TypeTable.reference tt id
+                    ]
+            , tb3
+            )
+
+        Case label root decider jumps meta ->
+            let
+                ( dDecider, tb1 ) =
+                    deciderEncoderD choiceEncoderD decider tb
+
+                ( dJumps, tb2 ) =
+                    deferList jumpEncoderD jumps tb1
+
+                ( id, tb3 ) =
+                    TypeTable.intern meta.tipe tb2
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 21
+                    , StringTable.string st label
+                    , StringTable.string st root
+                    , dDecider st tt
+                    , writeList st tt dJumps
+                    , TypeTable.reference tt id
+                    ]
+            , tb3
+            )
+
+        Accessor region field meta ->
+            leafExprD 22 (\st -> [ A.regionEncoderV region, StringTable.string st field ]) meta tb
+
+        Access record region field meta ->
+            let
+                ( dRecord, tb1 ) =
+                    exprEncoderD record tb
+
+                ( id, tb2 ) =
+                    TypeTable.intern meta.tipe tb1
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 23
+                    , dRecord st tt
+                    , A.regionEncoderV region
+                    , StringTable.string st field
+                    , TypeTable.reference tt id
+                    ]
+            , tb2
+            )
+
+        Update region record fields meta ->
+            let
+                ( dRecord, tb1 ) =
+                    exprEncoderD record tb
+
+                ( dFields, tb2 ) =
+                    deferList locatedFieldEncoderD (Data.Map.toList fields) tb1
+
+                ( id, tb3 ) =
+                    TypeTable.intern meta.tipe tb2
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 24
+                    , A.regionEncoderV region
+                    , dRecord st tt
+                    , writeList st tt (List.reverse dFields)
+                    , TypeTable.reference tt id
+                    ]
+            , tb3
+            )
+
+        Record value meta ->
+            let
+                ( dFields, tb1 ) =
+                    deferList namedExprEncoderD (Dict.toList value) tb
+
+                ( id, tb2 ) =
+                    TypeTable.intern meta.tipe tb1
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 25
+                    , writeList st tt dFields
+                    , TypeTable.reference tt id
+                    ]
+            , tb2
+            )
+
+        TrackedRecord region value meta ->
+            let
+                ( dFields, tb1 ) =
+                    deferList locatedFieldEncoderD (Data.Map.toList value) tb
+
+                ( id, tb2 ) =
+                    TypeTable.intern meta.tipe tb1
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 26
+                    , A.regionEncoderV region
+                    , writeList st tt (List.reverse dFields)
+                    , TypeTable.reference tt id
+                    ]
+            , tb2
+            )
+
+        Unit meta ->
+            leafExprD 27 (\_ -> []) meta tb
+
+        Tuple region a b cs meta ->
+            let
+                ( dA, tb1 ) =
+                    exprEncoderD a tb
+
+                ( dB, tb2 ) =
+                    exprEncoderD b tb1
+
+                ( id, tb3 ) =
+                    TypeTable.intern meta.tipe tb2
+
+                ( dC, tb4 ) =
+                    case cs of
+                        Just c ->
+                            Tuple.mapFirst Just (exprEncoderD c tb3)
+
+                        Nothing ->
+                            ( Nothing, tb3 )
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 28
+                    , A.regionEncoderV region
+                    , dA st tt
+                    , dB st tt
+                    , BE.maybe (\d -> d st tt) dC
+                    , TypeTable.reference tt id
+                    ]
+            , tb4
+            )
+
+        Shader src attributes uniforms meta ->
+            leafExprD 29
+                (\st ->
+                    [ Shader.sourceEncoderS st src
+                    , BE.everySet (StringTable.string st) attributes
+                    , BE.everySet (StringTable.string st) uniforms
+                    ]
+                )
+                meta
+                tb
+
+
+{-| Prepares the encoding of a pair of expressions, as an `If` branch: the
+condition, then the body.
+-}
+exprPairEncoderD : ( Expr Name, Expr Name ) -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+exprPairEncoderD ( a, b ) tb =
+    let
+        ( dA, tb1 ) =
+            exprEncoderD a tb
+
+        ( dB, tb2 ) =
+            exprEncoderD b tb1
+    in
+    ( \st tt -> Bytes.Encode.sequence [ dA st tt, dB st tt ], tb2 )
+
+
+{-| Prepares the encoding of a `Case` jump target: its index as a varint, then
+its body.
+-}
+jumpEncoderD : ( Int, Expr Name ) -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+jumpEncoderD ( index, body ) tb =
+    let
+        ( dBody, tb1 ) =
+            exprEncoderD body tb
+    in
+    ( \st tt -> Bytes.Encode.sequence [ BE.uintV index, dBody st tt ], tb1 )
+
+
+{-| Prepares the encoding of a record field with its located name: the name as
+`A.locatedEncoder` writes it, then the value.
+-}
+locatedFieldEncoderD : ( A.Located Name, Expr Name ) -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+locatedFieldEncoderD ( locName, value ) tb =
+    let
+        ( dValue, tb1 ) =
+            exprEncoderD value tb
+    in
+    ( \st tt ->
+        Bytes.Encode.sequence
+            [ A.locatedEncoder (StringTable.string st) locName
+            , dValue st tt
+            ]
+    , tb1
+    )
+
+
+{-| Prepares a definition's encoding. A `TailDef`'s solver variable is written
+as a byte, 0 for none and 1 for one, followed by the point's index.
+-}
+defEncoderD : Def Name -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+defEncoderD def tb =
+    case def of
+        Def region name expr tipe ->
+            let
+                ( dExpr, tb1 ) =
+                    exprEncoderD expr tb
+
+                ( id, tb2 ) =
+                    TypeTable.intern tipe tb1
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 0
+                    , A.regionEncoderV region
+                    , StringTable.string st name
+                    , dExpr st tt
+                    , TypeTable.reference tt id
+                    ]
+            , tb2
+            )
+
+        TailDef region name args expr tipe maybeTvar ->
+            let
+                ( dArgs, tb1 ) =
+                    deferList typedLocatedNameEncoderD args tb
+
+                ( dExpr, tb2 ) =
+                    exprEncoderD expr tb1
+
+                ( id, tb3 ) =
+                    TypeTable.intern tipe tb2
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 1
+                    , A.regionEncoderV region
+                    , StringTable.string st name
+                    , writeList st tt dArgs
+                    , dExpr st tt
+                    , TypeTable.reference tt id
+                    , case maybeTvar of
+                        Nothing ->
+                            Bytes.Encode.unsignedInt8 0
+
+                        Just (Vars.Pt n) ->
+                            Bytes.Encode.sequence
+                                [ Bytes.Encode.unsignedInt8 1
+                                , Bytes.Encode.signedInt32 Bytes.BE n
+                                ]
+                    ]
+            , tb3
+            )
+
+
+{-| Prepares a decision tree's encoding, preparing each leaf with `leaf`.
+-}
+deciderEncoderD : (a -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )) -> Decider a -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+deciderEncoderD leaf decider tb =
+    case decider of
+        Leaf value ->
+            let
+                ( dValue, tb1 ) =
+                    leaf value tb
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 0
+                    , dValue st tt
+                    ]
+            , tb1
+            )
+
+        Chain testChain success failure ->
+            let
+                ( dSuccess, tb1 ) =
+                    deciderEncoderD leaf success tb
+
+                ( dFailure, tb2 ) =
+                    deciderEncoderD leaf failure tb1
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 1
+                    , BE.nonempty (BE.jsonPair (DT.pathEncoderS st) (DT.testEncoderS st)) testChain
+                    , dSuccess st tt
+                    , dFailure st tt
+                    ]
+            , tb2
+            )
+
+        FanOut path edges fallback ->
+            let
+                ( dEdges, tb1 ) =
+                    deferList
+                        (\( test, d ) b ->
+                            let
+                                ( dd, b1 ) =
+                                    deciderEncoderD leaf d b
+                            in
+                            ( \st tt -> Bytes.Encode.sequence [ DT.fanTestEncoderS st test, dd st tt ], b1 )
+                        )
+                        (NE.toList edges)
+                        tb
+
+                ( dFallback, tb2 ) =
+                    deciderEncoderD leaf fallback tb1
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 2
+                    , DT.pathEncoderS st path
+                    , writeList st tt dEdges
+                    , dFallback st tt
+                    ]
+            , tb2
+            )
+
+
+{-| Prepares the encoding of the choice at a decision-tree leaf.
+-}
+choiceEncoderD : Choice Name -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
+choiceEncoderD choice tb =
+    case choice of
+        Inline value ->
+            let
+                ( dValue, tb1 ) =
+                    exprEncoderD value tb
+            in
+            ( \st tt ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 0
+                    , dValue st tt
+                    ]
+            , tb1
+            )
+
+        Jump value ->
+            ( \_ _ ->
+                Bytes.Encode.sequence
+                    [ Bytes.Encode.unsignedInt8 1
+                    , BE.uintV value
+                    ]
+            , tb
+            )
+
+
+
 -- ====== FORMAT VERSION ======
 
 
@@ -1707,7 +2099,7 @@ older layout fails to decode rather than decoding into the wrong values.
 -}
 typedGraphFormatVersion : Int
 typedGraphFormatVersion =
-    6
+    7
 
 
 {-| A decoder that reads the format-version byte and fails unless it is
@@ -1838,39 +2230,6 @@ schemeRootsDecoderS st =
 
 
 
--- ====== VAR SUPERS ENCODERS/DECODERS ======
-
-
-{-| Produces an encoder for a super constraint, as the byte `maybeSuperToByte`
-gives it.
--}
-superValueEncoder : Vars.SuperType -> Bytes.Encode.Encoder
-superValueEncoder s =
-    Bytes.Encode.unsignedInt8 (maybeSuperToByte (Just s))
-
-
-{-| A decoder for a super constraint. A byte that names none, including 0, is
-read as `Number`.
--}
-superValueDecoder : Bytes.Decode.Decoder Vars.SuperType
-superValueDecoder =
-    Bytes.Decode.map (\b -> Maybe.withDefault Vars.Number (byteToMaybeSuper b)) Bytes.Decode.unsignedInt8
-
-
-{-| Produces an encoder for a varSupers map.
--}
-varSupersEncoderS : StringTable -> Dict Name Vars.SuperType -> Bytes.Encode.Encoder
-varSupersEncoderS st vs =
-    BE.stdDict (StringTable.string st) superValueEncoder vs
-
-
-{-| Produces a decoder for a varSupers map.
--}
-varSupersDecoderS : StringTable -> Bytes.Decode.Decoder (Dict Name Vars.SuperType)
-varSupersDecoderS st =
-    BD.stdDict (StringTable.stringDec st) superValueDecoder
-
-
 {-| Produces an encoder for a global graph's scheme roots, keyed by global.
 -}
 globalSchemeRootsEncoderS : StringTable -> SchemeRootsByGlobal -> Bytes.Encode.Encoder
@@ -1899,19 +2258,17 @@ collectStringsFromLocalGraph (LocalGraph data) acc =
         |> (\a -> Data.Map.foldl collectStringsFromGlobalNodePair a data.nodes)
         |> (\a -> Dict.foldl collectStringsFromAnnotationPair a data.annotations)
         |> collectStringsFromSchemeRoots data.schemeRoots
-        |> (\a -> Dict.foldl (\k _ a2 -> StringTable.add k a2) a data.varSupers)
 
 
 {-| Returns the collector after giving it every string the body of
 `globalGraphEncoder` writes, apart from those inside types.
 -}
 collectStringsFromGlobalGraph : GlobalGraph Name -> StringTable.Collector -> StringTable.Collector
-collectStringsFromGlobalGraph (GlobalGraph nodes _ annotations allSchemeRoots varSupers) acc =
+collectStringsFromGlobalGraph (GlobalGraph nodes _ annotations allSchemeRoots) acc =
     acc
         |> (\a -> Data.Map.foldl collectStringsFromGlobalNodePair a nodes)
         |> (\a -> Data.Map.foldl collectStringsFromGlobalAnnotationPair a annotations)
         |> collectStringsFromGlobalSchemeRoots allSchemeRoots
-        |> (\a -> Dict.foldl (\k _ a2 -> StringTable.add k a2) a varSupers)
 
 
 {-| Returns the collector after giving it the strings of a node's key and of
@@ -1978,282 +2335,6 @@ collectStringsFromGlobalSchemeRoots roots acc =
         acc
         roots
 
-
-
--- ====== TYPE-TABLE PRE-PASS ======
-
-
-{-| Returns what encoding a local graph needs before it starts: the type table
-builder holding every type the encoding refers to, and every string the
-encoding writes, from the body and from the rows of the type table.
-
-The `internTypesFrom*` walkers must reach every type the encoders write; a
-type they miss makes `TypeTable.ref` crash during encoding.
-
--}
-prePassLocal : LocalGraph Name -> ( Set String, TypeTable.Builder )
-prePassLocal graph =
-    let
-        tb : TypeTable.Builder
-        tb =
-            internTypesFromLocalGraph graph TypeTable.empty
-    in
-    ( StringTable.collected (TypeTable.collectStrings tb (collectStringsFromLocalGraph graph StringTable.collectAll))
-    , tb
-    )
-
-
-{-| Returns the type table builder and the strings that encoding a global graph
-needs, as `prePassLocal` does for a local graph.
--}
-prePassGlobal : GlobalGraph Name -> ( Set String, TypeTable.Builder )
-prePassGlobal graph =
-    let
-        tb : TypeTable.Builder
-        tb =
-            internTypesFromGlobalGraph graph TypeTable.empty
-    in
-    ( StringTable.collected (TypeTable.collectStrings tb (collectStringsFromGlobalGraph graph StringTable.collectAll))
-    , tb
-    )
-
-
-{-| Returns the builder with every type of a local graph's nodes and type
-schemes interned.
--}
-internTypesFromLocalGraph : LocalGraph Name -> TypeTable.Builder -> TypeTable.Builder
-internTypesFromLocalGraph (LocalGraph data) tb =
-    tb
-        |> (\b -> Data.Map.foldl (\_ node b2 -> internTypesFromNode node b2) b data.nodes)
-        |> (\b -> Dict.foldl (\_ (Can.Forall _ t) b2 -> TypeTable.add t b2) b data.annotations)
-
-
-{-| Returns the builder with every type of a global graph's nodes and type
-schemes interned.
--}
-internTypesFromGlobalGraph : GlobalGraph Name -> TypeTable.Builder -> TypeTable.Builder
-internTypesFromGlobalGraph (GlobalGraph nodes _ annotations _ _) tb =
-    tb
-        |> (\b -> Data.Map.foldl (\_ node b2 -> internTypesFromNode node b2) b nodes)
-        |> (\b -> Data.Map.foldl (\_ (Can.Forall _ t) b2 -> TypeTable.add t b2) b annotations)
-
-
-{-| Returns the builder with every type a node's encoding writes interned.
--}
-internTypesFromNode : Node Name -> TypeTable.Builder -> TypeTable.Builder
-internTypesFromNode node tb =
-    case node of
-        Define expr _ meta ->
-            tb |> internTypesFromExpr expr |> TypeTable.add meta.tipe
-
-        TrackedDefine _ expr _ meta ->
-            tb |> internTypesFromExpr expr |> TypeTable.add meta.tipe
-
-        Ctor _ _ tipe ->
-            TypeTable.add tipe tb
-
-        Enum _ tipe ->
-            TypeTable.add tipe tb
-
-        Box tipe ->
-            TypeTable.add tipe tb
-
-        Link _ ->
-            tb
-
-        Cycle _ values funcs _ ->
-            List.foldl internTypesFromDef
-                (List.foldl (\( _, e ) b -> internTypesFromExpr e b) tb values)
-                funcs
-
-        Manager ->
-            tb
-
-        PortIncoming expr _ meta ->
-            tb |> internTypesFromExpr expr |> TypeTable.add meta.tipe
-
-        PortOutgoing expr _ meta ->
-            tb |> internTypesFromExpr expr |> TypeTable.add meta.tipe
-
-
-{-| Returns the builder with every type a definition's encoding writes interned.
--}
-internTypesFromDef : Def Name -> TypeTable.Builder -> TypeTable.Builder
-internTypesFromDef def tb =
-    case def of
-        Def _ _ expr tipe ->
-            tb |> internTypesFromExpr expr |> TypeTable.add tipe
-
-        TailDef _ _ args expr tipe _ ->
-            List.foldl (\( _, t ) b -> TypeTable.add t b) tb args
-                |> internTypesFromExpr expr
-                |> TypeTable.add tipe
-
-
-{-| Returns the builder with every type an expression's encoding writes interned:
-its own, those of its subexpressions, of its parameters and of its
-destructors.
--}
-internTypesFromExpr : Expr Name -> TypeTable.Builder -> TypeTable.Builder
-internTypesFromExpr expr tb =
-    case expr of
-        List _ values meta ->
-            List.foldl internTypesFromExpr (TypeTable.add meta.tipe tb) values
-
-        Function _ args body meta ->
-            List.foldl (\( _, t ) b -> TypeTable.add t b) tb args
-                |> internTypesFromExpr body
-                |> TypeTable.add meta.tipe
-
-        TrackedFunction _ args body meta ->
-            List.foldl (\( _, t ) b -> TypeTable.add t b) tb args
-                |> internTypesFromExpr body
-                |> TypeTable.add meta.tipe
-
-        Call _ func args meta ->
-            List.foldl internTypesFromExpr
-                (tb |> internTypesFromExpr func |> TypeTable.add meta.tipe)
-                args
-
-        TailCall _ args meta ->
-            List.foldl (\( _, e ) b -> internTypesFromExpr e b) (TypeTable.add meta.tipe tb) args
-
-        If branches final meta ->
-            List.foldl
-                (\( c, e ) b -> b |> internTypesFromExpr c |> internTypesFromExpr e)
-                (tb |> internTypesFromExpr final |> TypeTable.add meta.tipe)
-                branches
-
-        Let def body meta ->
-            tb |> internTypesFromDef def |> internTypesFromExpr body |> TypeTable.add meta.tipe
-
-        Destruct (Destructor _ _ dmeta) body meta ->
-            tb |> TypeTable.add dmeta.tipe |> internTypesFromExpr body |> TypeTable.add meta.tipe
-
-        Case _ _ decider jumps meta ->
-            List.foldl (\( _, e ) b -> internTypesFromExpr e b)
-                (internTypesFromDecider decider tb)
-                jumps
-                |> TypeTable.add meta.tipe
-
-        Access record _ _ meta ->
-            tb |> internTypesFromExpr record |> TypeTable.add meta.tipe
-
-        Update _ record fields meta ->
-            Data.Map.foldl
-                (\_ e b -> internTypesFromExpr e b)
-                (internTypesFromExpr record tb)
-                fields
-                |> TypeTable.add meta.tipe
-
-        Record value meta ->
-            Dict.foldl (\_ e b -> internTypesFromExpr e b) tb value
-                |> TypeTable.add meta.tipe
-
-        TrackedRecord _ value meta ->
-            Data.Map.foldl (\_ e b -> internTypesFromExpr e b) tb value
-                |> TypeTable.add meta.tipe
-
-        Tuple _ a b maybeC meta ->
-            let
-                withAB : TypeTable.Builder
-                withAB =
-                    tb |> internTypesFromExpr a |> internTypesFromExpr b |> TypeTable.add meta.tipe
-            in
-            case maybeC of
-                Just c ->
-                    internTypesFromExpr c withAB
-
-                Nothing ->
-                    withAB
-
-        _ ->
-            TypeTable.add (typeOf expr) tb
-
-
-{-| Returns the builder with the types of every branch body placed in a decision
-tree interned. Paths and tests carry no types.
--}
-internTypesFromDecider : Decider (Choice Name) -> TypeTable.Builder -> TypeTable.Builder
-internTypesFromDecider decider tb =
-    case decider of
-        Leaf (Inline value) ->
-            internTypesFromExpr value tb
-
-        Leaf (Jump _) ->
-            tb
-
-        Chain _ success failure ->
-            tb |> internTypesFromDecider success |> internTypesFromDecider failure
-
-        FanOut _ edges fallback ->
-            List.foldl (\( _, d ) b -> internTypesFromDecider d b) tb (NE.toList edges)
-                |> internTypesFromDecider fallback
-
-
-
--- ====== VAR SUPERS COMPUTATION ======
-
-
-{-| Returns the super constraint a name's prefix denotes, by the rule
-`Compiler.Core.Name` states, or `Nothing`.
-
-This decides the varSupers map. `StringTable.isSuperName`, which the
-`collectSupers` collector uses to pick the names this sees, must be true
-exactly where this returns `Just`.
-
--}
-superOfName : Name -> Maybe Vars.SuperType
-superOfName name =
-    if Name.isNumberType name then
-        Just Vars.Number
-
-    else if Name.isComparableType name then
-        Just Vars.Comparable
-
-    else if Name.isAppendableType name then
-        Just Vars.Appendable
-
-    else if Name.isCompappendType name then
-        Just Vars.CompAppend
-
-    else
-        Nothing
-
-
-{-| Returns `acc` with `name` mapped to its super constraint, if it has one.
--}
-insertSuperOfName : Name -> Dict Name Vars.SuperType -> Dict Name Vars.SuperType
-insertSuperOfName name acc =
-    case superOfName name of
-        Just s ->
-            Dict.insert name s acc
-
-        Nothing ->
-            acc
-
-
-{-| Returns the varSupers map of a local graph: every string its encoding would
-write, from the body or from a type, that has a super-constraint prefix,
-mapped to that constraint.
-
-Because it walks what the encoders write, it sees every type variable in the
-graph. It also takes any other string with such a prefix, such as a local
-variable named `numbers` or a record field named `comparableKey`.
-
--}
-computeVarSupers : LocalGraph Name -> Dict Name Vars.SuperType
-computeVarSupers graph =
-    let
-        tb : TypeTable.Builder
-        tb =
-            internTypesFromLocalGraph graph TypeTable.empty
-    in
-    Set.foldl insertSuperOfName
-        Dict.empty
-        (StringTable.collected
-            (TypeTable.collectStrings tb (collectStringsFromLocalGraph graph StringTable.collectSupers))
-        )
 
 
 {-| Returns the collector after giving it a global's home module and name.

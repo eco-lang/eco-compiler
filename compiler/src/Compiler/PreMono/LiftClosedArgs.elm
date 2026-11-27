@@ -170,7 +170,7 @@ hold no expressions to classify.
 
 -}
 census : TOpt.GlobalGraph TypeIds.MVarId -> Metrics
-census ((TOpt.GlobalGraph nodes _ _ _ _) as graph) =
+census ((TOpt.GlobalGraph nodes _ _ _) as graph) =
     let
         rec =
             recursiveNames graph
@@ -433,7 +433,7 @@ contributes one entry per member.
 
 -}
 buildLoopifiable : CoreDict.Dict String () -> TOpt.GlobalGraph TypeIds.MVarId -> CoreDict.Dict String ()
-buildLoopifiable rec (TOpt.GlobalGraph nodes _ _ _ _) =
+buildLoopifiable rec (TOpt.GlobalGraph nodes _ _ _) =
     Dict.foldl
         (\g node acc ->
             List.foldl
@@ -558,7 +558,7 @@ contain the definition itself.
 
 -}
 recursiveNames : TOpt.GlobalGraph TypeIds.MVarId -> CoreDict.Dict String ()
-recursiveNames (TOpt.GlobalGraph nodes _ _ _ _) =
+recursiveNames (TOpt.GlobalGraph nodes _ _ _) =
     let
         depsOf node =
             case node of
