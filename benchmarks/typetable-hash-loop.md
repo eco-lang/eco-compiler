@@ -642,3 +642,81 @@ TH7c is in the tree, cleaned up:
   - `bootstrap`: the JS (4b) and native (8c) fixed points hold;
   - `run-aot-e2e` 1,530 / 0; `run-js-e2e` green; `run-js-kernel-override-tests` 25 / 0; `stress` 114 / 0.
   - The heap-validate build wasn't run: there was no disk room for a `build-validate` tree.
+
+## 9. Round 3 (2026-11-28)
+
+**Base: the committed TH7c (`R3B`)**, snapshot `tt-base3`, built with the round 2 TH7c binary (`eco-opt-prev`).
+Every round 3 experiment starts from `tt-base3`. Artifacts (MLIR, LLVM, asm) weren't extracted this round, for
+lack of disk (4 GB free); the timed runs, profiles and DWARF splits were.
+
+| id | change | wall (s) | Δ wall | pcb (s) | max RSS (GB) | lookup path (DWARF samples) | verdict |
+|---|---|---:|---:|---:|---:|---|---|
+| R3B | committed TH7c, against TH0 | 69.17 vs 68.85 | +0.5 % | 21.4 vs 21.3 | 6.72 vs 7.36 | encode 432, stamp 1,007 | **flat in wall, RSS −636 MB** |
+| R3B2 | the same, a second set | 69.45 vs 69.31 | +0.2 % | 21.5 vs 21.6 | 6.75 vs 7.33 | — | **flat in wall, RSS −589 MB** |
+| TH7e | alias over its stamped body | 68.62 vs 68.51 (R3B) | +0.2 % | 21.0 vs 20.9 | 6.73 vs 6.77 | encode 426, structural 264 (R3B 309) | flat; not kept |
+| TH7f | names as ids in `Row` | — | — | — | — | bound: ≤ 57 samples | dropped (bound under noise) |
+| TH7g | GC split, R3B against TH0 | — | — | — | — | — | memory effect real, no wall effect |
+
+**The round 2 wall gain doesn't reproduce.** Two sets this session put the committed code level with TH0
+(+0.5 %, +0.2 %). Round 2's −2.6 % came from a session where TH0's median was 70.61 s; today it is 68.85 and
+69.31 s, while TH7c/R3B stayed at 68.5–69.5 s. Read it as noise of about ±1.5 % between sessions, larger than the
+±1 % noted in round 1. What does reproduce: byte-identical output, no `Data.HashMap` and no `hashT` in TypeTable,
+and max RSS about −600 MB.
+
+### R3C: census of the encoder's misses (untimed, `try-tt-R3census`)
+
+`internMeta` classifies each lookup (`local-dev/typetable-hash-loop/R3C/census.txt`): 338,136 match. The misses:
+
+- **LocalOpt-built functions with no variable** (all `NoArrow`): 10,799.
+- **An alias whose variable's stamped type is the bare aliased type** (`aliasVsBare`): record 8,314, `type0`
+  2,825, `typeN` 743. Dealiased, they equal a stamped entry.
+- **Functions whose variable has no stamped entries:** 3,288.
+- **Functions that differ only in arrow slots:** 2,914. These are different types; structural interning is right.
+- Everything else under 1.2k each.
+
+### TH7e: an alias filed over its variable's stamped body
+
+- **Change:** in `internMeta`, a miss on `TAlias home name args (Filled body)` tries `findStamped body`. On a
+  hit, the arguments are interned structurally and the alias row over the body's id (`internAliasOver`); the
+  body isn't walked. Same ids and rows as structural interning, so the output is byte-identical. `TypeTableTest`
+  gained two tests (26 / 0), one a negative control.
+- **Runs:** wall 68.62 vs 68.51 s (+0.2 %), pcb 21.0 vs 20.9 s. Fixed point, `.ecot` identical.
+- **DWARF:** the structural path falls 309 → 264 samples, but the encoder as a whole only 432 → 426: the extra
+  `findStamped body` `==` on the other misses takes most of it back. `internAliasOver` itself: 1 sample.
+- **Verdict:** flat; not kept. Snapshot `try-tt-TH7e`, patch `patches/TH7e.py`.
+
+### TH7f: dropped by its bound
+
+All String hashing on the lookup path of R3B is `Hasher::string` + `fmix32` + `stringHashSlot`: 35 samples under
+the encoder and 22 under stamping, 57 in all (≈0.23 s of CPU, and some `fmix32` is for `Int`s). That is under the
+0.4 s pcb noise even if names hashed for free. And they wouldn't: names have no ids upstream, so a name interner
+would hash each String once per probe, as the `Row` hash does now. The whole generic `Row` hash (`Hasher::*`,
+`Kv_getHelp`) is about 140 samples, and `==` on hits another 120; neither is a name cost.
+
+### TH7g: where the memory saving goes
+
+GC statistics from the timed runs (`benchmarks/tt-gc-sum.py`), medians of the two R3B sets against TH0:
+
+| | R3B | TH0 |
+|---|---:|---:|
+| minor GCs | 1,513 | 1,446 |
+| objects promoted | 205.4 M | 209.7 M |
+| tenured | 7,359 MB | 7,585 MB |
+| minor GC time | 3.1–3.2 s | 3.1 s |
+| major GC time | 0.21–0.23 s | 0.26–0.30 s |
+| GC/alloc total | 3.39–3.43 s | 3.37–3.40 s |
+| user CPU | 99.8, 100.0 s | 99.2, 100.2 s |
+
+Stamping now shares one type object per (variable, input), so fewer objects survive (−4.3 M promoted, −226 MB
+tenured) and peak RSS falls about 600 MB. But the interning allocates more (+67 minors), and the GC time is the
+same within 0.05 s. The memory saving doesn't turn into wall time. The round 2 hypothesis (the 1.4 s wall gain
+beyond the CPU-sample gain is GC) is refuted; there is no wall gain to explain.
+
+**What round 3 showed:**
+
+1. TypeTable on interned ids is **wall-neutral against `Data.HashMap` + `hashT`**, with **≈ −600 MB peak RSS**
+   and byte-identical output.
+2. The remaining encoder misses are worth little: fixing the largest fixable class (TH7e) moves 45 samples.
+3. The lookup path's cost now sits in stamping (≈1,000 samples, TH0's `stampArrowRoots` was 458): `resolve`,
+   `resolveVariable`, the memo's `Array.get`/`Array.set`, and one `Kv` probe per distinct (variable, input).
+   A further win would have to come from there, not from the encoder or the hash.
