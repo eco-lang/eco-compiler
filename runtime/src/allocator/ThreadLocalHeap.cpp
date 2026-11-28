@@ -115,10 +115,10 @@ void initHeaderForTag(Header* hdr, Tag tag, size_t size) {
 
     switch (tag) {
         case Tag_String:
-            // An upper bound on the length (callers set the exact one). A String with a hash slot word has
-            // at least kStringHashSlotMinUnits units; the slot is the object's last word, zeroed here.
-            h.size = (size >= 16 && (size - 16) / sizeof(u16) >= kStringHashSlotMinUnits)
-                ? static_cast<u32>((size - 16) / sizeof(u16))
+            // An upper bound on the length (callers set the exact one). A String of at least
+            // kStringHashSlotMinUnits units has a hash slot in its last 4 bytes, zeroed here with the last word.
+            h.size = (size >= 12 && (size - 12) / sizeof(u16) >= kStringHashSlotMinUnits)
+                ? static_cast<u32>((size - 12) / sizeof(u16))
                 : static_cast<u32>((size - sizeof(ElmString)) / sizeof(u16));
             if (size >= 16) std::memset(reinterpret_cast<char*>(hdr) + size - 8, 0, 8);
             break;
@@ -133,9 +133,9 @@ void initHeaderForTag(Header* hdr, Tag tag, size_t size) {
             h.size = 0;
             break;
         case Tag_StringUtf8Leaf:
-            // One unit per payload byte, as an upper bound and with the hash slot word, as for Tag_String.
-            h.size = (size >= 16 && size - 16 >= kStringHashSlotMinUnits)
-                ? static_cast<u32>(size - 16)
+            // One unit per payload byte, as an upper bound and with the hash slot, as for Tag_String.
+            h.size = (size >= 12 && size - 12 >= kStringHashSlotMinUnits)
+                ? static_cast<u32>(size - 12)
                 : static_cast<u32>(size - sizeof(ElmStringUtf8Leaf));
             if (size >= 16) std::memset(reinterpret_cast<char*>(hdr) + size - 8, 0, 8);
             break;

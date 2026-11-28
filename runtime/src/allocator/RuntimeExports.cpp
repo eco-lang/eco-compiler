@@ -775,6 +775,14 @@ inline void* allocInternObject(Elm::Tag tag, size_t size) {
     return Allocator::instance().allocatePermanent(size, tag);
 }
 
+// Gives the new flat literal String `s`, whose header holds its length, a hash slot whatever its length
+// (`kHashSlotFlag` below `kStringHashSlotMinUnits`, HEAP_088); its size must count the slot word
+// (`flatStringByteSize(n, unit, true)`). Literals are hashed often and live for the whole run.
+inline void markLiteralSlot(void* s) {
+    Header* h = static_cast<Header*>(s);
+    if (h->size < kStringHashSlotMinUnits) h->refcount = kHashSlotFlag;
+}
+
 // Stores the raw hash state of the new literal String `s` in its hash slot, if it has one, before the
 // literal is published (HEAP_088): literals are hashed often (as keys and nested in keys) and live for the whole run.
 inline void fillLiteralHashSlot(void* s) {
@@ -817,11 +825,12 @@ inline HPtr internLiteral(const void* key, AllocFn&& alloc) {
 
 extern "C" HPtr eco_alloc_string_literal(const uint16_t* chars, uint32_t length) {
     return internLiteral(chars, [&]() -> HPtr {
-        size_t size = flatStringByteSize(length, sizeof(u16));
+        size_t size = flatStringByteSize(length, sizeof(u16), true);
         void* obj = allocInternObject(Tag_String, size);
         if (!obj) return HPtr::fromBits(0);
         ElmString* str = static_cast<ElmString*>(obj);
         str->header.size = length;
+        markLiteralSlot(str);
         initStringHashSlot(str);
         std::memcpy(str->chars, chars, length * sizeof(u16));
         fillLiteralHashSlot(str);
@@ -833,23 +842,25 @@ extern "C" HPtr eco_alloc_string_literal_utf8(const uint8_t* bytes,
                                               uint32_t byteLen) {
     return internLiteral(bytes, [&]() -> HPtr {
         if (!Allocator::instance().getConfig().utf8_strings_enabled) {
-            size_t size = flatStringByteSize(byteLen, sizeof(u16));
+            size_t size = flatStringByteSize(byteLen, sizeof(u16), true);
             void* obj = allocInternObject(Tag_String, size);
             if (!obj) return HPtr::fromBits(0);
             ElmString* str = static_cast<ElmString*>(obj);
             str->header.size = byteLen;
+            markLiteralSlot(str);
             initStringHashSlot(str);
             for (uint32_t i = 0; i < byteLen; ++i)
                 str->chars[i] = static_cast<u16>(bytes[i]);
             fillLiteralHashSlot(str);
             return ptrToHPointer(obj);
         }
-        size_t size = flatStringByteSize(byteLen, sizeof(u8));
+        size_t size = flatStringByteSize(byteLen, sizeof(u8), true);
         void* obj =
             allocInternObject(Tag_StringUtf8Leaf, size);
         if (!obj) return HPtr::fromBits(0);
         ElmStringUtf8Leaf* leaf = static_cast<ElmStringUtf8Leaf*>(obj);
         leaf->header.size = byteLen;
+        markLiteralSlot(leaf);
         initStringHashSlot(leaf);
         std::memcpy(leaf->bytes, bytes, byteLen);
         fillLiteralHashSlot(leaf);

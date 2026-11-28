@@ -151,7 +151,8 @@ typedef enum {
  * `refcount` holds no reference count. On a `Tag_Free` cell the old generation keeps free-list
  * link bits in it (OldGenSpace.hpp). On a `Custom` or `Record`, bit 14 (`kHashSlotFlag`) says the
  * object ends in a hash slot (`hashSlotPtr`, HEAP_090), and bits 0-13 hold the constructor-census id
- * of a `Custom` while the census is on (GCStats.hpp).
+ * of a `Custom` while the census is on (GCStats.hpp). On a flat String (`String`, `StringUtf8Leaf`),
+ * bit 14 says a String shorter than `kStringHashSlotMinUnits` has a hash slot word (HEAP_088).
  */
 typedef struct {
     u32 tag : TAG_BITS;
@@ -507,8 +508,9 @@ typedef struct {
  * A String stored as UTF-16 code units in the object.
  *
  * `header.size` is the length in UTF-16 units. A String of length 0 is never allocated; the empty
- * String is the Empty constant (HEAP_071). A String of at least `kStringHashSlotMinUnits` units has
- * a hash slot word after its padded units (`flatStringByteSize`, `stringHashSlot`).
+ * String is the Empty constant (HEAP_071). A String of at least `kStringHashSlotMinUnits` units, or one
+ * whose header has `kHashSlotFlag`, has a 4-byte hash slot as its last 4 bytes, after its units
+ * (`flatStringByteSize`, `stringHashSlot`).
  */
 struct ALIGN(8) elm_string {
     Header header; // header.size = length in UTF-16 units.
@@ -897,7 +899,8 @@ static_assert(sizeof(Record) + (RECORD_MAX_FIELDS + 63) * 8 < 32 * 1024, "wide R
 // `getObjectSizeFromHeader` counts it, and nothing that walks the fields (tracing, `==`, the hash
 // walker, `Debug.toString`) reaches it, since they stop at `header.size` fields.
 
-// The `Header.refcount` bit of a Custom or Record that ends in a hash slot.
+// The `Header.refcount` bit of a Custom or Record that ends in a hash slot, and of a flat String shorter
+// than `kStringHashSlotMinUnits` that has one (HEAP_088).
 constexpr u32 kHashSlotFlag = 1u << 14;
 
 // Returns whether the object whose header is `h` ends in a hash slot. Only a Custom or Record can.
@@ -1107,8 +1110,8 @@ static_assert(sizeof(ElmStringUtf8View) == 24, "ElmStringUtf8View must be 24 byt
 /**
  * An all-ASCII String held in the object, one byte per character, with no terminating nul.
  * `header.size` is both the length in bytes and in UTF-16 units. It holds no HPointers. A leaf of at
- * least `kStringHashSlotMinUnits` bytes has a hash slot word after its padded bytes
- * (`flatStringByteSize`, `stringHashSlot`).
+ * least `kStringHashSlotMinUnits` bytes, or one whose header has `kHashSlotFlag`, has a 4-byte hash slot
+ * as its last 4 bytes, after its bytes (`flatStringByteSize`, `stringHashSlot`).
  */
 struct ALIGN(8) elm_string_utf8_leaf {
     Header header;  // header.size = byte count == UTF-16 unit count
@@ -1122,43 +1125,54 @@ typedef struct elm_string_utf8_leaf ElmStringUtf8Leaf;
 //
 // A String may cache `stringHash` of its units (design_docs/theory/runtime/value-hash.md) in a 32-bit
 // hash slot: slices, ropes, UTF-8 views and large Strings always have one, in a field; a flat UTF-16
-// String or UTF-8 leaf has one when it is at least `kStringHashSlotMinUnits` long, in a tail word after
-// its padded payload (the slot is that word's low half, and its high half is 0). 0 means not computed.
+// String or UTF-8 leaf has one when it is at least `kStringHashSlotMinUnits` long or its header has
+// `kHashSlotFlag` (a short String a builder expects to be hashed: an identifier cut from source or decoded,
+// or a literal), in the object's last 4 bytes: after its payload, in the padding up to the next 8 bytes when
+// it fits there, so the slot costs a word only when the payload leaves fewer than 4 bytes of padding.
+// 0 means not computed.
 // Every allocation writes 0; the value hash fills the slot the first time it hashes the String, with
 // relaxed atomic accesses, and the value depends only on the units, so every writer writes the same
 // number. A collector copies the slot with the object.
 
 // The shortest flat String with a hash slot. Shorter ones hash in a few nanoseconds; a slot would add
-// 8 bytes to each of them (plans/hash-reuse-explicit-vs-cached.md B0).
+// up to 8 bytes to each of them (plans/hash-reuse-explicit-vs-cached.md B0), so only the builders whose Strings
+// are hashed again and again give one, with `kHashSlotFlag` (plans/hashed-self-hashing-constructors.md 4.2).
 constexpr u32 kStringHashSlotMinUnits = 32;
 // The greatest rope height `header.unboxed` holds; greater heights are stored as this.
 constexpr u32 kRopeHeightMax = 63;
 
-// Returns the offset of the tail word of a flat String of `n` units of `unit` bytes each: its header and
-// payload, rounded up to 8.
-constexpr size_t flatStringTailOffset(size_t n, size_t unit) {
-    return (sizeof(Header) + n * unit + 7) & ~static_cast<size_t>(7);
-}
 // Returns the size in bytes of a flat String of `n` units of `unit` bytes each (2 for an `ElmString`, 1
-// for an `ElmStringUtf8Leaf`), hash slot word included when it has one.
-constexpr size_t flatStringByteSize(size_t n, size_t unit) {
-    return flatStringTailOffset(n, unit) + (n >= kStringHashSlotMinUnits ? 8 : 0);
+// for an `ElmStringUtf8Leaf`): its header, its payload and, when it has a hash slot (`n` at least
+// `kStringHashSlotMinUnits`, or `flagged`: its header has `kHashSlotFlag`), the 4-byte slot, rounded up to 8.
+constexpr size_t flatStringByteSize(size_t n, size_t unit, bool flagged = false) {
+    const size_t slot = n >= kStringHashSlotMinUnits || flagged ? 4 : 0;
+    return (sizeof(Header) + n * unit + slot + 7) & ~static_cast<size_t>(7);
+}
+
+// Returns whether the flat String (UTF-16 or UTF-8 leaf) whose header is `h` has a hash slot word.
+inline bool flatStringHasSlot(const Header* h) {
+    return h->size >= kStringHashSlotMinUnits || (h->refcount & kHashSlotFlag) != 0;
 }
 static_assert(flatStringByteSize(31, 2) == 72 && flatStringByteSize(32, 2) == 80 &&
-              flatStringByteSize(31, 1) == 40 && flatStringByteSize(32, 1) == 48);
+              flatStringByteSize(34, 2) == 80 && flatStringByteSize(35, 2) == 88 &&
+              flatStringByteSize(31, 1) == 40 && flatStringByteSize(32, 1) == 48 &&
+              flatStringByteSize(36, 1) == 48 && flatStringByteSize(37, 1) == 56 &&
+              flatStringByteSize(3, 1, true) == 16 && flatStringByteSize(4, 1, true) == 16 &&
+              flatStringByteSize(5, 1, true) == 24 && flatStringByteSize(1, 2, true) == 16 &&
+              flatStringByteSize(3, 2, true) == 24);
 
 // Returns the hash slot of the String object `s`, or null when it has none (a flat String shorter than
-// `kStringHashSlotMinUnits`, or an object that is not a String).
+// `kStringHashSlotMinUnits` without `kHashSlotFlag`, or an object that is not a String).
 inline u32* stringHashSlot(void* s) {
     Header* h = static_cast<Header*>(s);
     char* p = static_cast<char*>(s);
     switch (h->tag) {
         case Tag_String:
-            return h->size >= kStringHashSlotMinUnits
-                ? reinterpret_cast<u32*>(p + flatStringTailOffset(h->size, sizeof(u16))) : nullptr;
+            return flatStringHasSlot(h)
+                ? reinterpret_cast<u32*>(p + flatStringByteSize(h->size, sizeof(u16), true) - 4) : nullptr;
         case Tag_StringUtf8Leaf:
-            return h->size >= kStringHashSlotMinUnits
-                ? reinterpret_cast<u32*>(p + flatStringTailOffset(h->size, sizeof(u8))) : nullptr;
+            return flatStringHasSlot(h)
+                ? reinterpret_cast<u32*>(p + flatStringByteSize(h->size, sizeof(u8), true) - 4) : nullptr;
         case Tag_StringSlice: return &static_cast<ElmStringSlice*>(s)->hashSlot;
         case Tag_StringRope: return &static_cast<ElmStringRope*>(s)->hashSlot;
         case Tag_StringUtf8View: return &static_cast<ElmStringUtf8View*>(s)->hashSlot;
@@ -1167,15 +1181,12 @@ inline u32* stringHashSlot(void* s) {
     }
 }
 
-// Writes 0 to the hash slot of the new String `s`, and the whole tail word of a flat one, whose header
-// must already hold the String's tag and length. Every String allocation calls it (or zeroes the tail word
-// another way, as `initHeaderForTag` does) before the String can be read.
+// Writes 0 to the hash slot of the new String `s`, whose header must already hold the String's tag, length
+// and `kHashSlotFlag`, if it has it. Every String allocation calls it (or zeroes the object's last word
+// another way, as `initHeaderForTag` does) before the String can be read. A flat String's slot follows its
+// payload, so the payload may be written before or after.
 inline void initStringHashSlot(void* s) {
-    if (u32* slot = stringHashSlot(s)) {
-        const u32 tag = static_cast<Header*>(s)->tag;
-        if (tag == Tag_String || tag == Tag_StringUtf8Leaf) *reinterpret_cast<u64*>(slot) = 0;
-        else *slot = 0;
-    }
+    if (u32* slot = stringHashSlot(s)) *slot = 0;
 }
 
 // Returns the cached hash of the String `s` (0 when not computed or when `s` has no slot).

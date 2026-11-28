@@ -68,12 +68,14 @@ static_assert(eco::detail::value_enc::NullCons == Elm::Const_NullCons,
 // 32 KiB, EcoGCPrepare's `GroupLargeObjectThreshold`.
 static_assert(eco::detail::layout::CustomHdrSlots == Elm::CUSTOM_HDR_SLOTS);
 static_assert(eco::detail::layout::RecordHdrSlots == Elm::RECORD_HDR_SLOTS);
-// The flat String size, hash slot word included (HEAP_088).
+// The flat String size, hash slot included (HEAP_088).
 static_assert(eco::detail::layout::StringHashSlotMinUnits == Elm::kStringHashSlotMinUnits);
 static_assert(eco::detail::layout::utf16StringByteSize(1) == Elm::flatStringByteSize(1, 2) &&
               eco::detail::layout::utf16StringByteSize(31) == Elm::flatStringByteSize(31, 2) &&
               eco::detail::layout::utf16StringByteSize(32) == Elm::flatStringByteSize(32, 2) &&
               eco::detail::layout::utf16StringByteSize(33) == Elm::flatStringByteSize(33, 2) &&
+              eco::detail::layout::utf16StringByteSize(34) == Elm::flatStringByteSize(34, 2) &&
+              eco::detail::layout::utf16StringByteSize(35) == Elm::flatStringByteSize(35, 2) &&
               eco::detail::layout::utf16StringByteSize(1000) == Elm::flatStringByteSize(1000, 2));
 static_assert(eco::detail::layout::SlotsPerExtWord == Elm::SLOTS_PER_EXT_WORD);
 static_assert(eco::detail::layout::recordByteSize(Elm::RECORD_MAX_FIELDS) < 32 * 1024,

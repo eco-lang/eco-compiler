@@ -529,8 +529,8 @@ const char* Elm::checkStringHashSlot(void* obj) {
     u32* slot = stringHashSlot(obj);
     if (slot == nullptr) return nullptr;
     const u32 tag = static_cast<Header*>(obj)->tag;
-    if ((tag == Tag_String || tag == Tag_StringUtf8Leaf) && slot[1] != 0)
-        return "the high half of a flat String's hash slot word is not 0 (an allocation left it unwritten)";
+    // An allocation that left the slot unwritten reads as a wrong number below (with ECO_NURSERY_POISON=1,
+    // 0xD8D8D8D8).
     const u32 v = __atomic_load_n(slot, __ATOMIC_RELAXED);
     if (v == 0) return nullptr;
     if (tag == Tag_LargeStringHeader && largeBodyAddr(static_cast<LargeStringHeader*>(obj)) == nullptr)

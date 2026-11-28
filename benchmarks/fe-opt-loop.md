@@ -1651,6 +1651,33 @@ Same source (the Phase 2 tree), cold, interleaved (wall s; parse/check/build s):
   construction (each name's CRC: names are short Strings without a slot) and the view reads, the cost that
   made ct2 +2.0 %. The RSS rise is the slot word on long-lived types.
 
+### hts / hv2s: plans/hashed-self-hashing-constructors.md 4.2 (short Strings a builder expects to be hashed get a hash slot, `kHashSlotFlag`), Phase 5 re-measured: **3 interleaved cold self-compiles x 4 arms, same session, all compiling the Phase 5 tree: HV2 68.49, HT 70.99, HV2S 69.63, HTS 71.28 s (medians); the slots change nothing measurable; Phase 5 still +2.4 % over its same-runtime baseline, REVERTED again**
+
+- Arms: `eco-optHV2` and `eco-optHT` (old runtime), `eco-optHV2S` and `eco-optHTS` (the same MLIR, `ecoHV2.mlir` and
+  `ecoHT.mlir`, relowered with the 4.2 runtime). Runs: HV2 70.12 / 68.07 / 68.49, HT 71.38 / 70.99 / 70.75,
+  HV2S 70.02 / 69.63 / 68.88, HTS 71.28 / 71.35 / 70.60. Max RSS (GB): HV2 7.52, HT 7.94, HV2S 7.53, HTS 8.01.
+  All 12 outputs byte-identical to `ecoHT.mlir`. The Phase 5 tree needs `Hash.hash` (TypeTable buckets by the
+  stored hash), which Phase 6 hid; it was re-exposed in `system-kernel-cpp/src/Hash.elm` for these runs only.
+- `ECO_HASH_CENSUS=1` on HT: 216 M String hashes, 214 M of them repeats of the same object, 214 M under 32 units
+  (UTF-8 leaves in the old generation and PermanentSpace: names); 1.9 M served by a slot. On HTS: 220.2 M of
+  220.7 M served by a slot. UTF-8 leaf allocation 2757 -> 2817 MiB.
+- So the slots work and save the CRC of every name, but that CRC (about 6.5 units) was never the cost: the perf
+  profile of HT against HV2 (one run each) has +2,700 samples in String hashing (`Hasher::string`, `rawFromUnits`,
+  `rawFill`, the CRC loops) against the baseline's `stringWithSeed`/`hashT`/`hashName` 1,950, +1,100 in the walker
+  (`Hasher::boxed`, `eco_hash_walk`) and +500 in `unwrapHashedViews`; what remains is the call per String field per
+  construction, the walk of the fields that are not inline, and view equality.
+
+### hv2t: plans/hashed-self-hashing-constructors.md 4.2 with the slot in a flat String's last 4 bytes (in the padding when it fits), not a whole extra tail word: **3 interleaved cold self-compiles x 3 arms, same session, the current compiler (`Can.Type` plain): HV2 68.38, HV2S 70.29, HV2T 69.03 s (medians); HV2T allocates LESS than HV2 (-21 MB) and is flat on wall**
+
+- Arms: `eco-optHV2` (no short-String slots, whole-word slot on 32+ units), `eco-optHV2S` (4.2, whole-word
+  slots), `eco-optHV2T` (4.2, trailing 4-byte slots, every flat String with a slot); one MLIR (`ecoHV2.mlir`).
+  Runs: HV2 68.38 / 67.78 / 69.29, HV2S 69.27 / 70.29 / 70.83, HV2T 69.93 / 68.66 / 69.03 s.
+- Bytes allocated (runs 2-3; HV2's run 1 also rebuilt the eco/system package cache): HV2 30,281.8 MB, HV2S
+  30,333.4 (+51.6), HV2T 30,260.9 (-20.9). UTF-8 leaf allocation 2,757 / 2,808 / 2,736 MiB. Max RSS median
+  7.44 / 7.44 / 7.35 GB. Minors 1444 / 1446 / 1442, majors 8. All 9 outputs byte-identical.
+- The trailing slot pays for the short-String slots and then some, since 32+-unit Strings save a word on
+  half their lengths too. Wall: HV2T +0.65 s over HV2's median, inside the run-to-run spread (1.5 s for HV2).
+
 ## 6a. Batched end-of-series gates (run once each, after S8)
 
 - **G5 `TypedOptimizedCodecTest` (new):** 135/135 standard-suite modules round-trip the v2 codec
@@ -1964,3 +1991,6 @@ same-sitting control run, not the `ref` row's recorded wall. Details live in eac
 | ct2 | 69.26 | +1.36 | 1475 | 8 | 7871 | 7616400 | REVERTED (can-type-interning Phase 2: Hash.hash stored per composite Can.Type node; FIXED INPUT, 3 rounds: +2.0 % vs ct14; output identical; rolled back for a typed Hashed design) | ct14 |
 | hv2 | 69.15 | — | 1456 | 8 | 7722 | 7555920 | — (hashed-self-hashing-constructors Phases 1, 2, 4; Can.Type unchanged; 3 rounds, baseline of ht; other session than ct14) | ct14 |
 | ht | 71.33 | +2.18 | 1470 | 8 | 8092 | 7977052 | REVERTED (hashed-self-hashing-constructors Phase 5: Can.Type = Hashed (Node id); 3 interleaved rounds vs hv2: +3.2 % wall, RSS +5.6 %; fixed point) | hv2 |
+| hv2s | 69.63 | — | 1462 | 9 | — | 7526484 | 4.2 runtime (slotted short Strings), Can.Type unchanged; baseline of hts; HV2 same session 68.49 | hv2 |
+| hts | 71.28 | +1.65 | 1464 | 8 | — | 8007612 | REVERTED (Phase 5 on the 4.2 runtime: +2.4 % vs hv2s; slots serve 99.8 % of String hashes but save no wall) | hv2s |
+| hv2t | 69.03 | — | 1442 | 8 | — | 7349616 | 4.2 with a trailing 4-byte slot: allocation -21 MB vs hv2 (2nd session), wall flat (hv2 68.38, hv2s 70.29 same session) | hv2 |

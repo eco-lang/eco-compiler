@@ -471,7 +471,7 @@ inline size_t getObjectSizeFromHeader(const Header *hdr) {
             size = sizeof(ElmChar);
             break;
         case Tag_String:
-            size = flatStringByteSize(hdr->size, sizeof(u16));
+            size = flatStringByteSize(hdr->size, sizeof(u16), (hdr->refcount & kHashSlotFlag) != 0);
             break;
         case Tag_StringSlice:
             size = sizeof(ElmStringSlice);
@@ -553,7 +553,7 @@ inline size_t getObjectSizeFromHeader(const Header *hdr) {
             size = sizeof(ElmStringUtf8View);
             break;
         case Tag_StringUtf8Leaf:
-            size = flatStringByteSize(hdr->size, sizeof(u8));
+            size = flatStringByteSize(hdr->size, sizeof(u8), (hdr->refcount & kHashSlotFlag) != 0);
             break;
         default:
             size = sizeof(Header);

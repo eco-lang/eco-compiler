@@ -652,9 +652,10 @@ HPtr Elm_Kernel_Bytes_read_string(int64_t length, HPtr bytes, int64_t offset) {
                 srcHP, static_cast<u32>(offset), static_cast<u32>(length));
         } else {
             // makeUtf8LeafFromBytes copies `src` out of the heap before allocating, so no rooting is needed at
-            // this call site.
+            // this call site. The leaf has a hash slot (HEAP_088): a short decoded String is most often a
+            // name or key read back from a file, hashed again each time a type or key holding it is.
             result = Elm::StringOps::makeUtf8LeafFromBytes(
-                src, static_cast<u32>(length));
+                src, static_cast<u32>(length), /*slot=*/true);
         }
         return HPtr::fromBits(makeTuple2_ip(offset + length, result));
     }

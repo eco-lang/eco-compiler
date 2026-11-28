@@ -42,7 +42,7 @@ extern "C" Elm::HPtr Eco_Kernel_FNV_hashed(Elm::HPtr value) {
     if (!isConstantBits(bits) && !isViewBits(bits)) {
         void* obj = Allocator::instance().resolve(hpFromBits(bits));
         if (hasHashSlot(static_cast<Header*>(obj))) return Elm::HPtr::fromBits(bits | VIEW_BIT);
-        if (alloc::isString(obj) && stringHashSlot(obj) != nullptr && StringOps::length(obj) > 0) {
+        if (alloc::isString(obj) && stringHashSlot(obj) && StringOps::length(obj) > 0) {
             (void)stringRaw(obj);   // fills the slot (HEAP_088 (b))
             return Elm::HPtr::fromBits(bits | VIEW_BIT);
         }
@@ -66,7 +66,7 @@ extern "C" Elm::HPtr Eco_Kernel_FNV_value(Elm::HPtr hashedValue) {
     if (isViewBits(bits)) {
         assert([&] {
             void* o = Allocator::instance().resolve(hpFromBits(bits));
-            return hasHashSlot(static_cast<Header*>(o)) || (alloc::isString(o) && stringHashSlot(o) != nullptr);
+            return hasHashSlot(static_cast<Header*>(o)) || (alloc::isString(o) && stringHashSlot(o));
         }() && "a Hashed view refers to an object without a hash slot (HEAP_091)");
         return Elm::HPtr::fromBits(stripView(bits));
     }

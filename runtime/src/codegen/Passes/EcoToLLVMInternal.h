@@ -557,11 +557,10 @@ constexpr uint64_t customByteSize(uint64_t n) {
 }
 // The shortest flat String with a hash slot word (Heap.hpp `kStringHashSlotMinUnits`, HEAP_088).
 constexpr uint64_t StringHashSlotMinUnits = 32;
-// Returns the size in bytes of a flat UTF-16 String of `n` units: header and units rounded up to 8,
-// and the hash slot word when `n` is at least `StringHashSlotMinUnits` (Heap.hpp
-// `flatStringByteSize(n, 2)`).
+// Returns the size in bytes of a flat UTF-16 String of `n` units: header, units and, when `n` is at least
+// `StringHashSlotMinUnits`, the 4-byte hash slot, rounded up to 8 (Heap.hpp `flatStringByteSize(n, 2)`).
 constexpr uint64_t utf16StringByteSize(uint64_t n) {
-    return ((HeaderSize + n * 2 + 7) & ~uint64_t{7}) + (n >= StringHashSlotMinUnits ? PtrSize : 0);
+    return (HeaderSize + n * 2 + (n >= StringHashSlotMinUnits ? 4 : 0) + 7) & ~uint64_t{7};
 }
 static_assert(recordByteSize(32) == 16 + 32 * 8 && recordByteSize(33) == 16 + 34 * 8);
 static_assert(customByteSize(24) == 16 + 24 * 8 && customByteSize(60) == 16 + 62 * 8);

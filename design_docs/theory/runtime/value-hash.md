@@ -181,13 +181,18 @@ cold call (`eco_hashed_view_hash`) for a String view.
 ## Cached String hashes (HEAP_088)
 
 `stringHash(s)` is cached in the String: slices, ropes, UTF-8 views and large Strings have a 32-bit
-hash slot in a field, and a flat UTF-16 String or UTF-8 leaf has one in a tail word when it is at least
+hash slot in a field, and a flat UTF-16 String or UTF-8 leaf has one in its last 4 bytes (in its padding when
+there is room, so it costs a word only on some lengths) when it is at least
 `kStringHashSlotMinUnits` = 32 units long (shorter ones hash in a few nanoseconds, and a slot would add
-8 bytes to each). Under v4 the slot holds `raw(s)`, or 0 when not yet computed (a String whose raw state
+up to 8 bytes to each), or when its builder gave it one (`kHashSlotFlag` in the header): a short copy made by
+`String.slice`, a short String decoded from Bytes, and every literal. Those are the short Strings a program
+hashes again and again (names read from source or from a file, kept in types and keys): a compiler
+self-compile hashed the same short String object 214 million times (plans/hashed-self-hashing-constructors.md
+4.2). Under v4 the slot holds `raw(s)`, or 0 when not yet computed (a String whose raw state
 is 0 is never cached). The walker's String step (`mix(kString); mix(stringHash(s))`, and so
 `eco_hash_string`, `eco_hash_mix_string`, the typed chains' String fields and nested Strings) reads a
 filled slot instead of the units and fills an empty one; a rope's raw state is composed from its
-children's, whose slots are filled on the way; literals of 32+ units are filled when they are interned.
+children's, whose slots are filled on the way; literals are filled when they are interned.
 A String built from parts (`++`, `concat`, `join`, `cons`, a rope) is given its raw state at build by
 composing its parts' when they are known (a filled slot, or a part short enough to hash on the spot), and
 a long part whose slot is empty is hashed on the way and its slot filled; a new form of a String

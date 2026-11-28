@@ -55,9 +55,9 @@ void ComposeCheck::add(void* s, const BuildHashConfig& hc) {
     const u32 n = h->size;
     if (n == 0) return;
     if (n < kStringHashSlotMinUnits) {
-        // A short flat String has no slot; a short slice, view or rope may have a filled one.
-        const bool flat = h->tag == Tag_String || h->tag == Tag_StringUtf8Leaf;
-        if (!flat && slotRaw(s) != 0) {
+        // A short String may have a filled slot (a slice, view or rope, or a flat String with
+        // `kHashSlotFlag`); `slotRaw` is 0 for one without a slot.
+        if (slotRaw(s) != 0) {
             anchors++;
         } else {
             shortUnits += n;
@@ -212,7 +212,7 @@ HPointer makeUtf8View(HPointer base, u32 byteOffset, u32 len) {
     return allocator.wrap(v);
 }
 
-HPointer makeUtf8LeafFromBytes(const u8* bytes, u32 len) {
+HPointer makeUtf8LeafFromBytes(const u8* bytes, u32 len, bool slot) {
     if (len == 0) return alloc::emptyString();
     auto& allocator = Allocator::instance();
 
@@ -222,7 +222,8 @@ HPointer makeUtf8LeafFromBytes(const u8* bytes, u32 len) {
         return alloc::allocString(wide.data(), len);
     }
 
-    size_t total_size = flatStringByteSize(len, sizeof(u8));
+    const bool flagged = slot && len < kStringHashSlotMinUnits;
+    size_t total_size = flatStringByteSize(len, sizeof(u8), flagged);
     if (total_size >= allocator.getLargeObjectThreshold()) {
         // There is no large UTF-8 form, so this becomes a large UTF-16 String. `bytes` is copied
         // into `wide` before the allocation, so a collection cannot invalidate it.
@@ -249,6 +250,7 @@ HPointer makeUtf8LeafFromBytes(const u8* bytes, u32 len) {
     void* obj = eco_alloc_with_roots(Tag_StringUtf8Leaf, total_size, nullptr, 0, 0);
     ElmStringUtf8Leaf* leaf = static_cast<ElmStringUtf8Leaf*>(obj);
     leaf->header.size = len;
+    if (flagged) leaf->header.refcount = kHashSlotFlag;
     initStringHashSlot(leaf);
     std::memcpy(leaf->bytes, src, len);
 #if ECO_HEAP_VALIDATE
@@ -360,7 +362,8 @@ HPointer ensureFlat(HPointer s) {
 // String. The UTF-8 path copies the units to the stack before it allocates. The UTF-16 path roots
 // `owner` across its allocation and reads the units afterwards from `owner` re-resolved, so a
 // collection there neither moves the source under the copy nor, for a large String, frees its
-// body. A GC point.
+// body. The UTF-8 leaf has a hash slot (HEAP_088): a short slice is most often an identifier cut from
+// source, which is hashed every time a type or key holding it is. A GC point.
 static HPointer tinyFromFlat(HPointer owner, size_t off, size_t n) {
     auto& allocator = Allocator::instance();
     if (n <= 512 && allocator.getConfig().utf8_strings_enabled) {
@@ -370,7 +373,7 @@ static HPointer tinyFromFlat(HPointer owner, size_t off, size_t n) {
         if (acc < 0x80) {
             u8 buf[512];
             for (size_t i = 0; i < n; ++i) buf[i] = static_cast<u8>(p[i]);
-            return makeUtf8LeafFromBytes(buf, static_cast<u32>(n));
+            return makeUtf8LeafFromBytes(buf, static_cast<u32>(n), /*slot=*/true);
         }
     }
     alloc::BlankString out;
@@ -402,13 +405,13 @@ HPointer slice(void* str, i64 start, i64 end) {
     auto& allocator = Allocator::instance();
 
     // UTF-8 (ASCII) forms: the unit index is the byte offset. Tiny ranges copy
-    // a fresh UTF-8 leaf; larger ranges share the source via a UTF-8 view. No
-    // transcode, result stays UTF-8.
+    // a fresh UTF-8 leaf, with a hash slot as in tinyFromFlat; larger ranges share
+    // the source via a UTF-8 view. No transcode, result stays UTF-8.
     if (hdr->tag == Tag_StringUtf8View || hdr->tag == Tag_StringUtf8Leaf) {
         if (slice_len <= allocator.getConfig().string_tiny_slice_limit) {
             auto pr = utf8Bytes(str);
             return makeUtf8LeafFromBytes(pr.first + start,
-                                         static_cast<u32>(slice_len));
+                                         static_cast<u32>(slice_len), /*slot=*/true);
         }
         if (hdr->tag == Tag_StringUtf8Leaf) {
             HPointer baseHp = allocator.wrap(str);

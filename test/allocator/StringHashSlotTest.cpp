@@ -2,11 +2,12 @@
  * Tests for String hash slots (HEAP_088, plans/hash-reuse-explicit-vs-cached.md Part B).
  *
  * Every allocation route gives a String whose object size is what `getObjectSize` computes and whose
- * hash slot, when its form has one, is 0 (and a flat String's whole tail word is 0). The nursery is
+ * hash slot, when its form has one, is 0 (a flat String's is its last 4 bytes). The nursery is
  * dirtied first with Strings whose slots are filled, so a route that leaves the slot unwritten reads
  * garbage rather than a lucky 0. The value hash fills a slot with `stringRawUncached` (the raw CRC32C
  * of definition v4), reads it back, and the slot survives minor and major collections.
- * `checkStringHashSlot` rejects a wrong slot.
+ * `checkStringHashSlot` rejects a wrong slot. A short flat String has a slot only when its builder gives
+ * it one (`kHashSlotFlag`: short slices, decoded Strings, literals), and then it behaves as a long one.
  */
 
 #include "StringHashSlotTest.hpp"
@@ -78,7 +79,7 @@ void dirtyNursery() {
 }
 
 // Checks that the String `o` has the object size its header gives, that it has a slot exactly when
-// `wantSlot`, and that the slot (and a flat String's whole tail word) is 0.
+// `wantSlot`, and that the slot is 0 and, in a flat String, the object's last 4 bytes, after its units.
 void checkFresh(void* o, bool wantSlot, const std::string& what) {
     Header* h = getHeader(o);
     u32* slot = stringHashSlot(o);
@@ -86,14 +87,16 @@ void checkFresh(void* o, bool wantSlot, const std::string& what) {
         TEST_FAIL(what + ": hash slot " + (slot ? "present" : "absent") + ", expected the opposite");
     if (!slot) return;
     if (*slot != 0) TEST_FAIL(what + ": hash slot of a new String is not 0");
-    if ((h->tag == Tag_String || h->tag == Tag_StringUtf8Leaf) && slot[1] != 0)
-        TEST_FAIL(what + ": high half of the tail word of a new String is not 0");
     if (h->tag == Tag_String || h->tag == Tag_StringUtf8Leaf) {
         const size_t unit = h->tag == Tag_String ? 2 : 1;
-        if (getObjectSize(o) != flatStringByteSize(h->size, unit))
+        if (getObjectSize(o) != flatStringByteSize(h->size, unit, (h->refcount & kHashSlotFlag) != 0))
             TEST_FAIL(what + ": getObjectSize disagrees with flatStringByteSize");
-        if (reinterpret_cast<char*>(slot) + 8 != static_cast<char*>(o) + getObjectSize(o))
-            TEST_FAIL(what + ": the tail word is not the object's last word");
+        if (reinterpret_cast<char*>(slot) + 4 != static_cast<char*>(o) + getObjectSize(o))
+            TEST_FAIL(what + ": the slot is not the object's last 4 bytes");
+        if (reinterpret_cast<char*>(slot) < static_cast<char*>(o) + sizeof(Header) + h->size * unit)
+            TEST_FAIL(what + ": the slot overlaps the units");
+        if (getObjectSize(o) - (sizeof(Header) + h->size * unit) > 11)
+            TEST_FAIL(what + ": more than 7 bytes of padding besides the slot");
     }
     if (const char* bad = checkStringHashSlot(o)) TEST_FAIL(what + ": " + bad);
 }
@@ -243,7 +246,7 @@ void test_rope_height_saturates() {
     if (StringOps::length(p.obj(acc)) != 10 * (kRopeHeightMax + 11)) TEST_FAIL("rope length wrong");
 }
 
-// Negative control: checkStringHashSlot rejects a wrong number and a dirty tail word.
+// Negative control: checkStringHashSlot rejects a wrong number.
 void test_check_rejects_wrong_slot() {
     initAllocator();
     Pool p;
@@ -255,10 +258,9 @@ void test_check_rejects_wrong_slot() {
     if (checkStringHashSlot(p.obj(i)) != nullptr) TEST_FAIL("a correct slot was rejected");
     slot[0] += 1;
     if (checkStringHashSlot(p.obj(i)) == nullptr) TEST_FAIL("a wrong hash was accepted");
+    slot[0] = 0xD8D8D8D8u;  // what an unwritten slot reads in a poisoned nursery
+    if (checkStringHashSlot(p.obj(i)) == nullptr) TEST_FAIL("an unwritten (poisoned) slot was accepted");
     slot[0] = 0;
-    slot[1] = 0xD8D8D8D8u;
-    if (checkStringHashSlot(p.obj(i)) == nullptr) TEST_FAIL("a dirty tail word was accepted");
-    slot[1] = 0;
 }
 
 // `StringOps::equal` answers from two filled, different slots without reading units; equal units in
@@ -310,6 +312,88 @@ void test_fill_after_survival() {
     }
 }
 
+// A short flat String with `kHashSlotFlag` (plans/hashed-self-hashing-constructors.md 4.2): the builders that
+// give one (`makeUtf8LeafFromBytes` with `slot`, a short slice of a UTF-8 or UTF-16 String, a literal) and
+// those that do not; its size counts the slot word; the value hash fills the slot and then reads it (a
+// planted number changes the hash: the negative control); its hash, `==` and `Hash.hashed` view agree with
+// an unflagged String of the same units; and the flag and slot survive minor and major collections.
+void test_short_flagged_slot() {
+    initAllocator();
+    dirtyNursery();
+    Pool p;
+    for (size_t n : {size_t{1}, size_t{7}, size_t{8}, size_t{T - 1}, size_t{T}}) {
+        const std::string s = text(n, 12);
+        const std::string tagN = " n=" + std::to_string(n);
+        unsigned plain = p.put(StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(s.data()),
+                                                                static_cast<u32>(n)));
+        unsigned slotted = p.put(StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(s.data()),
+                                                                  static_cast<u32>(n), /*slot=*/true));
+        checkFresh(p.obj(plain), n >= T, "unslotted leaf" + tagN);
+        checkFresh(p.obj(slotted), true, "slotted leaf" + tagN);
+        const bool flagged = (getHeader(p.obj(slotted))->refcount & kHashSlotFlag) != 0;
+        if (flagged != (n < T)) TEST_FAIL("kHashSlotFlag set " + std::string(flagged ? "" : "not ") + "on a leaf" + tagN);
+        if (getObjectSize(p.obj(slotted)) != ((8 + n + 4 + 7) & ~size_t{7}))
+            TEST_FAIL("slotted leaf size is not header + bytes + 4-byte slot, rounded to 8" + tagN);
+
+        const int64_t h = eco_hash_string(HPtr::fromHPointer(p.slot[plain]));
+        if (eco_hash_string(HPtr::fromHPointer(p.slot[slotted])) != h) TEST_FAIL("a slot changed the hash" + tagN);
+        if (loadStringHashSlot(p.obj(slotted)) != stringRawUncached(p.obj(slotted)))
+            TEST_FAIL("the hash did not fill the slot" + tagN);
+        if (!StringOps::equal(p.obj(plain), p.obj(slotted))) TEST_FAIL("slotted and unslotted compare unequal" + tagN);
+        // Negative control: a planted raw state is what the next hash reads.
+        u32* slot = stringHashSlot(p.obj(slotted));
+        const u32 real = *slot;
+        *slot = real ^ 0x5A5A5A5Au;
+        if (eco_hash_string(HPtr::fromHPointer(p.slot[slotted])) == h) TEST_FAIL("the hash did not read the slot" + tagN);
+        *slot = real;
+    }
+
+    // Short slices are slotted UTF-8 leaves, of a UTF-8 leaf and of a UTF-16 String alike.
+    const std::string src = text(200, 13);
+    const std::u16string srcW = wide(src);
+    unsigned b8 = p.put(StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(src.data()), 200));
+    unsigned b16 = p.put(alloc::allocString(reinterpret_cast<const u16*>(srcW.data()), srcW.size()));
+    for (unsigned b : {b8, b16}) {
+        unsigned sl = p.put(StringOps::slice(p.obj(b), 5, 11));
+        Header* h = getHeader(p.obj(sl));
+        if (h->tag != Tag_StringUtf8Leaf || h->size != 6 || (h->refcount & kHashSlotFlag) == 0)
+            TEST_FAIL("a 6-unit slice is not a slotted UTF-8 leaf");
+        checkFresh(p.obj(sl), true, "short slice");
+    }
+
+    // A short literal has a slot, filled at intern.
+    static std::string lit8 = text(5, 14);
+    static std::u16string lit16 = wide(text(6, 15));
+    for (HPtr l : {eco_alloc_string_literal_utf8(reinterpret_cast<const uint8_t*>(lit8.data()), 5),
+                   eco_alloc_string_literal(reinterpret_cast<const uint16_t*>(lit16.data()), 6)}) {
+        void* o = Allocator::instance().resolve(l.toHPointer());
+        if ((getHeader(o)->refcount & kHashSlotFlag) == 0) TEST_FAIL("a short literal has no kHashSlotFlag");
+        if (loadStringHashSlot(o) != stringRawUncached(o)) TEST_FAIL("a short literal's slot is not filled");
+        if (const char* bad = checkStringHashSlot(o)) TEST_FAIL(std::string("short literal: ") + bad);
+    }
+
+    // The flag and the filled slot survive collections, nursery and promoted.
+    std::vector<unsigned> ids;
+    std::vector<int64_t> want;
+    for (int i = 0; i < 30; ++i) {
+        const std::string s = text(1 + i % (T - 1), static_cast<char>(i));
+        ids.push_back(p.put(StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(s.data()),
+                                                             static_cast<u32>(s.size()), true)));
+        want.push_back(eco_hash_string(HPtr::fromHPointer(p.slot[ids.back()])));
+    }
+    for (int gc = 0; gc < 4; ++gc) {
+        if (gc == 3) Allocator::instance().majorGC();
+        else Allocator::instance().minorGC();
+        for (size_t k = 0; k < ids.size(); ++k) {
+            void* o = p.obj(ids[k]);
+            if ((getHeader(o)->refcount & kHashSlotFlag) == 0) TEST_FAIL("a collection dropped kHashSlotFlag");
+            if (loadStringHashSlot(o) != stringRawUncached(o)) TEST_FAIL("a collection lost a short String's slot");
+            if (const char* bad = checkStringHashSlot(o)) TEST_FAIL(bad);
+            if (eco_hash_string(HPtr::fromHPointer(p.slot[ids[k]])) != want[k]) TEST_FAIL("hash changed after a collection");
+        }
+    }
+}
+
 } // namespace
 
 void registerStringHashSlotTests(Testing::TestSuite& suite) {
@@ -326,4 +410,6 @@ void registerStringHashSlotTests(Testing::TestSuite& suite) {
                                 test_equal_fast_reject));
     suite.add(Testing::TestCase("HEAP_088 a slot filled after its String survived is not a P1 violation",
                                 test_fill_after_survival));
+    suite.add(Testing::TestCase("HEAP_088 a short String a builder flags has a slot that works as a long one's",
+                                test_short_flagged_slot));
 }

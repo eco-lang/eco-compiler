@@ -157,9 +157,9 @@ Testing::TestCase testGetObjectSizeString("getObjectSize returns correct size fo
         hdr->size = num_chars;
 
         size_t base_size = sizeof(ElmString);  // Just the header
-        size_t expected = (base_size + num_chars * sizeof(u16) + 7) & ~7;
-        // A String of kStringHashSlotMinUnits units or more has a hash slot word (HEAP_088).
-        if (num_chars >= kStringHashSlotMinUnits) expected += 8;
+        // A String of kStringHashSlotMinUnits units or more has a 4-byte hash slot (HEAP_088).
+        const size_t slot = num_chars >= kStringHashSlotMinUnits ? 4 : 0;
+        size_t expected = (base_size + num_chars * sizeof(u16) + slot + 7) & ~7;
         RC_ASSERT(getObjectSize(obj) == expected);
     });
 });
@@ -190,11 +190,15 @@ Testing::TestCase testGetObjectSizeStringEdgeCases("getObjectSize handles ElmStr
         RC_ASSERT(getObjectSize(obj) == ((sizeof(ElmString) + 5 * sizeof(u16) + 7) & ~7));
         RC_ASSERT(getObjectSize(obj) == 24);  // 8 + 10 = 18, rounded to 24
 
-        // The shortest String with a hash slot word (HEAP_088), and the longest without.
+        // The shortest String with a hash slot (HEAP_088), and the longest without.
         hdr->size = 31;
         RC_ASSERT(getObjectSize(obj) == 72);  // 8 + 62 = 70, rounded to 72
         hdr->size = 32;
-        RC_ASSERT(getObjectSize(obj) == 80);  // 8 + 64 = 72, plus the slot word
+        RC_ASSERT(getObjectSize(obj) == 80);  // 8 + 64 + the 4-byte slot = 76, rounded to 80
+        hdr->size = 34;
+        RC_ASSERT(getObjectSize(obj) == 80);  // 8 + 68 + 4 = 80: the slot fills the padding
+        hdr->size = 35;
+        RC_ASSERT(getObjectSize(obj) == 88);  // 8 + 70 + 4 = 82, rounded to 88
     });
 });
 

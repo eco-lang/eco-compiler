@@ -365,6 +365,24 @@ void strings() {
     HPointer w31 = ptr(Eco_Kernel_FNV_hashed(hp(s31)));
     roots.addRoot(&w31);
     TEST_ASSERT(!isViewBits(hpBits(w31)) && getHeader(a.resolve(w31))->tag == Tag_Hashed);
+    // A short String a builder gave a slot (kHashSlotFlag, 4.2): a view, equal to the unslotted String's
+    // wrapper and hashing as it does.
+    const std::string u5 = units(5, 4);
+    HPointer s5 = StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(u5.data()), 5, /*slot=*/true);
+    roots.addRoot(&s5);
+    HPointer p5 = str(u5);
+    roots.addRoot(&p5);
+    HPointer v5 = ptr(Eco_Kernel_FNV_hashed(hp(s5)));
+    roots.addRoot(&v5);
+    HPointer w5 = ptr(Eco_Kernel_FNV_hashed(hp(p5)));
+    roots.addRoot(&w5);
+    TEST_ASSERT(hpBits(v5) == (hpBits(s5) | VIEW_BIT));
+    TEST_ASSERT(!isViewBits(hpBits(w5)));
+    TEST_ASSERT(valueHash(v5) == valueHash(w5) && eco_hashed_view_hash(hp(v5)) == valueHash(p5));
+    TEST_ASSERT(equal(v5, w5) && equal(w5, v5));
+    a.minorGC();
+    TEST_ASSERT(isViewBits(hpBits(v5)) && valueHash(v5) == valueHash(p5) && equal(v5, w5));
+    for (HPointer* r : {&w5, &v5, &p5, &s5}) roots.removeRoot(r);
     // 32 units, 10,000 units and a rope: views, nothing allocated, the slot filled.
     std::vector<HPointer*> longs = {&s32, &big, &rope};
     std::vector<HPointer> views(longs.size());
@@ -445,5 +463,5 @@ void registerHashSlotViewTests(Testing::TestSuite& suite) {
     suite.add(Testing::UnitTest("HashSlotView: a view hashes as a wrapper, a slotted object as plain", walker));
     suite.add(Testing::UnitTest("HashSlotView: == over views and wrappers", equality));
     suite.add(Testing::UnitTest("HashSlotView: FNV.hashed views slotted objects, FNV.value strips", kernels));
-    suite.add(Testing::UnitTest("HashSlotView: a String of 32+ units or a rope is its own Hashed", strings));
+    suite.add(Testing::UnitTest("HashSlotView: a String with a slot (32+ units, a rope, a flagged short one) is its own Hashed", strings));
 }

@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-11-27
-remaining: "All phases settled: 1, 2, 4, 6 done and tested; G1 passed; 3 skipped (no client); 5 implemented, measured +3.2 % wall and reverted by its own rule. Owed: the full gate, with the validate build (the GC changed)"
+updated: 2026-11-28
+remaining: "All phases settled: 1, 2, 4, 6 done and tested; G1 passed; 3 skipped (no client); 5 implemented, measured +3.2 % wall and reverted by its own rule; 4.2 (slotted short Strings) implemented, measured FLAT, Phase 5 re-measured on it +2.4 % and reverted again; 4.2 then moved to a trailing 4-byte slot (allocation -21 MB vs no short slots, wall flat); whether 4.2 stays is open. Owed: E2E for 4.2, the full gate, with the validate build (the GC changed)"
 ---
 
 # Self-hashing objects: a `Hashed` is the object itself, marked on the reference
@@ -63,7 +63,26 @@ The outline was checked against the runtime, the codegen and eco/system. Finding
 - **Phase 3 skipped**: no client needs record views (`Can.Type` has none).
 - **Phase 4 done** (4.1): `FNV.hashed` views a String with a HEAP_088 slot; `hashedViewHash` /
   `eco_hashed_view_hash`; tests in `HashSlotViewTest` (31, 32, 10,000 units, a rope) and
-  `HashedViewTest` (`strings`). 4.2 left as the plan says.
+  `HashedViewTest` (`strings`).
+- **4.2 implemented, measured flat** (fe-opt-loop `hv2s` / `hts`). A short flat String may have a hash slot,
+  flagged by `kHashSlotFlag` in its header (HEAP_088 amended): `makeUtf8LeafFromBytes(..., slot)` gives one to
+  `String.slice`'s short copies and to Bytes `read_string`'s short leaves, and every literal has one. The
+  literal "only hashed Strings" cannot be done: a String is hashed long after it is built, cannot grow, and the
+  hashed names live in the old generation and PermanentSpace, which never move, so the builder decides.
+  Census of a Phase 5 self-compile: 216 M String hashes, 214 M repeats of one object, all short UTF-8 leaves;
+  with 4.2, 99.8 % are served by a slot. Wall: HV2 68.49 / HV2S 69.63 s (the baseline, old / new runtime), HT
+  70.99 / HTS 71.28 s (Phase 5): no gain, since the CRC of a ~6-unit name was never the cost; the call per
+  String field, the field walk and view equality are. Phase 5 on 4.2 is +2.4 % over HV2S: reverted again
+  (5.3). Tests: `StringHashSlotTest` (flagged leaves, short slices, short literals, a planted slot as the
+  negative control, collections) and `HashSlotViewTest` (`strings`: a flagged 5-unit String is a view).
+- **4.2 trailing slot (2026-11-28, fe-opt-loop `hv2t`).** A flat String's slot is now its last 4 bytes, in its
+  padding when 4 bytes are left (`flatStringByteSize` = round8(8 + n·unit + 4)), not the low half of a whole
+  extra word: at most 7 bytes of padding instead of 11, for every flat String with a slot (32+ units too). On
+  the current compiler: allocation 30,281.8 (HV2) / 30,333.4 (HV2S, word slot) / 30,260.9 MB (HV2T), wall
+  68.38 / 70.29 / 69.03 s: the short-String slots now cost nothing in allocation, and wall is flat. Tests:
+  `StringHashSlotTest` (the slot is the last 4 bytes, does not overlap the units, at most 7 bytes of other
+  padding; a poisoned slot is rejected), `AllocatorCommonTest` sizes (31, 32, 34, 35 units), the codegen
+  static_asserts; unit 3,192 / 3,192, codegen 476 / 476.
 
 - **Phase 5 implemented, measured, reverted** (fe-opt-loop `hv2` / `ht`). `type alias Type id = Hashed (Node id)`
   with smart constructors `tLambdaS`/`tVar`/`tType`/`tRecord`/`tUnit`/`tTuple`/`tAlias` (fused natively),

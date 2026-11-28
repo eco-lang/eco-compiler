@@ -182,8 +182,10 @@ HPointer makeUtf8View(HPointer base, u32 byteOffset, u32 len);
 // The bytes must all be below 0x80; only `ECO_HEAP_VALIDATE` builds check it. The result is a
 // UTF-8 leaf, except that it is a UTF-16 String when UTF-8 Strings are disabled or when the leaf
 // would reach the large-object threshold, since there is no large UTF-8 form. `bytes` may point
-// into the collected heap: it is copied before the allocation. A GC point.
-HPointer makeUtf8LeafFromBytes(const u8* bytes, u32 len);
+// into the collected heap: it is copied before the allocation. With `slot`, a leaf shorter than
+// `kStringHashSlotMinUnits` gets a hash slot anyway (`kHashSlotFlag`, HEAP_088): for builders whose
+// Strings are identifiers that get hashed again and again, so that the hash is computed once. A GC point.
+HPointer makeUtf8LeafFromBytes(const u8* bytes, u32 len, bool slot = false);
 
 /**
  * A UTF-8 form allocated but not yet written: the means by which an operation that knows its
