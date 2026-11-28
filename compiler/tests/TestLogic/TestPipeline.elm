@@ -453,7 +453,8 @@ typedOptFrom { canonical, annotations, nodeTypesPost, kernelEnv, nodeVars, solve
 
 {-| Does what `Compiler.Compile.typeCheckTyped` does between PostSolve and the
 typed optimizer, which that module does not expose: resolves the node and
-annotation variables to their union-find roots, stamps each node type and each
+annotation variables to their union-find roots, stamps each node type (with
+`SolverRoots.stampAndInternNodes`, whose interned types it drops) and each
 annotation with the solver roots of its arrows, and computes the scheme roots
 the typed optimizer is given. A definition's scheme roots are the normalized
 `schemeBinderVars` when its annotation is written, and otherwise the binder
@@ -517,17 +518,9 @@ stampLikeCompile input =
                 annotatedSchemeRoots
                 input.annotations
 
+        -- Stamped as `Compile.typeCheckTyped` stamps them; the interned types are not needed here.
         stampedNodeTypes =
-            Array.indexedMap
-                (\i maybeType ->
-                    case ( maybeType, Maybe.withDefault Nothing (Array.get i rootedNodeVars) ) of
-                        ( Just t, Just v ) ->
-                            Just (SolverRoots.stampArrowRoots solverState t v)
-
-                        _ ->
-                            maybeType
-                )
-                input.nodeTypes
+            Tuple.first (SolverRoots.stampAndInternNodes solverState input.nodeTypes rootedNodeVars)
 
         stampedAnnotations =
             Dict.map

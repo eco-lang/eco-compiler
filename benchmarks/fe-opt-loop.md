@@ -1678,6 +1678,25 @@ Same source (the Phase 2 tree), cold, interleaved (wall s; parse/check/build s):
 - The trailing slot pays for the short-String slots and then some, since 32+-unit Strings save a word on
   half their lengths too. Wall: HV2T +0.65 s over HV2's median, inside the run-to-run spread (1.5 s for HV2).
 
+### p5r / ttvar: two ways to cut TypeTable's hashing, side by side (plans/hashed-self-hashing-constructors.md Phase 5 rewritten: the typed graph's types as `Hashed`, TypeTable on `Kv`; plans/typetable-solver-variable-keys.md: a verified solver-variable memo in front of `hashT`): **3 interleaved cold self-compiles x 3 arms, same session, all compiling the same tree: base 69.44, P5R 71.01 (+2.3 %), TTVAR 69.46 s (flat); all 9 outputs byte-identical; P5R REVERTED (5.7), TTVAR flat, REVERTED (user: only a cache; tree in local-dev/typetable-var-keys/)**
+
+- Arms: `eco-optHV2T` (the current compiler, 4.2 trailing-slot runtime), `eco-optP5R`, `eco-optALT` (TTVAR), each
+  built by `eco-optHV2T` and lowered on the same runtime. Runs: base 68.53 / 69.44 / 69.62, P5R 71.01 / 70.34 /
+  71.51, TTVAR 69.79 / 69.46 / 69.06 s. Max RSS (GB): 7.44 / 7.74 / 7.33. Bytes allocated: 30,264.8 / 30,329.5
+  (+64.8 MB, +443 k objects) / 30,264.8 MB. Minors 1480 / 1468 / 1441, majors 8.
+- Both candidates: fixed point, `.ecot`/`.eci` byte-identical to the base compiler's for the same tree, elm-tests
+  22,187 / 0 (P5R) and 22,190 / 0 (TTVAR, 3 new tests). P5R: `TypeTable.intern` is one inline `eco.hash` of kind
+  `hashed` then `Kv_getEntry`/`Kv_insertWithHash` (checked in the text MLIR); 1 `Tag_Hashed` wrapper in all.
+- Step-0 census (both plans), current compiler: 372,447 expression filings, 359,539 with a root variable, 174,302
+  of them repeats (46.8 %), **5,193 repeats whose type differs** (a type vs its alias, e.g. `String` vs
+  `Name`; arrows with different stamped roots), 776,653 interns, 613,201 hits, 163,452 distinct types, **41.4 M
+  nodes walked by `hashT`**. So "same variable, same type" is false and TTVAR verifies each hit with `==`.
+- Profile, one run each at 999 Hz (samples ~ ms of CPU, all threads): TypeTable hashing (`hashT`/`hashName` +
+  `stringWithSeed`) base 2,054, P5R 4, TTVAR 1,586. P5R adds String hashing +650, the walker +552 (`Hasher::boxed`,
+  `eco_hash_walk`: record `Dict`s, alias argument lists), view equality (`unwrapHashedViews`) +529, the `TType`
+  module (`fromCan`, dealiasing) +235, and GC (tenure, marking) about +1,500: it removes TypeTable's ~2 s and adds
+  more. TTVAR removes ~0.47 s of hashing (its hits still walk once, in `==`), below the noise of the wall time.
+
 ## 6a. Batched end-of-series gates (run once each, after S8)
 
 - **G5 `TypedOptimizedCodecTest` (new):** 135/135 standard-suite modules round-trip the v2 codec
@@ -1994,3 +2013,5 @@ same-sitting control run, not the `ref` row's recorded wall. Details live in eac
 | hv2s | 69.63 | — | 1462 | 9 | — | 7526484 | 4.2 runtime (slotted short Strings), Can.Type unchanged; baseline of hts; HV2 same session 68.49 | hv2 |
 | hts | 71.28 | +1.65 | 1464 | 8 | — | 8007612 | REVERTED (Phase 5 on the 4.2 runtime: +2.4 % vs hv2s; slots serve 99.8 % of String hashes but save no wall) | hv2s |
 | hv2t | 69.03 | — | 1442 | 8 | — | 7349616 | 4.2 with a trailing 4-byte slot: allocation -21 MB vs hv2 (2nd session), wall flat (hv2 68.38, hv2s 70.29 same session) | hv2 |
+| p5r | 71.01 | +1.57 | 1468 | 8 | — | 7737728 | REVERTED (hashed-self-hashing-constructors Phase 5 rewritten: typed-graph types as Hashed, TypeTable on Kv; +2.3 % vs base same session, RSS +4 %; fixed point, .ecot identical) | hv2t |
+| ttvar | 69.46 | +0.02 | 1441 | 8 | — | 7332312 | FLAT, REVERTED (typetable-solver-variable-keys: verified var memo; hashing −0.47 s CPU; fixed point, .ecot identical; only a cache in front of hashT) | hv2t |

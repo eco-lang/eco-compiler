@@ -53,6 +53,7 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Optimized as Opt
 import Compiler.IR.Source as Src
+import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.IR.Typed.Canonical as TCan
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
@@ -201,7 +202,7 @@ compileTyped pkg ifaces modul =
                             |> Task.andThen
                                 (\census ->
                                     case typeCheckTyped modul canonical census of
-                                        Ok { annotations, typedCanonical, nodeTypes, kernelEnv, nodeVars, annotationVars, allSchemeRoots, stampWalked, stampSkipped, annWalked } ->
+                                        Ok { annotations, typedCanonical, nodeTypes, kernelEnv, nodeVars, annotationVars, allSchemeRoots, stampWalked, stampSkipped, annWalked, typeIds } ->
                                             emitStampGuard census modName stampWalked stampSkipped annWalked
                                                 |> Task.andThen
                                                     (\_ -> phase)
@@ -215,7 +216,13 @@ compileTyped pkg ifaces modul =
                                                                         (\_ ->
                                                                             typedOptimizeFromTyped modul annotations nodeTypes nodeVars kernelEnv annotationVars allSchemeRoots typedCanonical
                                                                                 |> Result.map
-                                                                                    (\typedObjects ->
+                                                                                    (\typedObjects0 ->
+                                                                                        let
+                                                                                            typedObjects =
+                                                                                                case typedObjects0 of
+                                                                                                    TOpt.LocalGraph d ->
+                                                                                                        TOpt.LocalGraph { d | typeIds = typeIds }
+                                                                                        in
                                                                                         TypedArtifacts
                                                                                             { canonical = canonical
                                                                                             , annotations = annotations
@@ -310,6 +317,7 @@ typeCheckTyped :
             , stampWalked : Int
             , stampSkipped : Int
             , annWalked : Int
+            , typeIds : TypeIntern.TypeIds
             }
 typeCheckTyped modul canonical census =
     let
@@ -381,17 +389,9 @@ typeCheckTyped modul canonical census =
 
                 -- Stamped here because this is the last point where `solverState`
                 -- is live. Unconditional: the stamps are part of the cached artifact.
-                stampedNodeTypes =
-                    Array.indexedMap
-                        (\i maybeType ->
-                            case ( maybeType, Maybe.withDefault Nothing (Array.get i rootedNodeVars) ) of
-                                ( Just t, Just v ) ->
-                                    Just (SolverRoots.stampArrowRoots solverState t v)
-
-                                _ ->
-                                    maybeType
-                        )
-                        fixedNodeTypes
+                -- Each stamped type is interned too, for the typed-graph encoder.
+                ( stampedNodeTypes, typeIds ) =
+                    SolverRoots.stampAndInternNodes solverState fixedNodeTypes rootedNodeVars
 
                 -- Counted with the same condition as the stamping above.
                 stampGuardCounts =
@@ -447,6 +447,7 @@ typeCheckTyped modul canonical census =
                 , stampWalked = Tuple.first stampGuardCounts
                 , stampSkipped = Tuple.second stampGuardCounts
                 , annWalked = annWalkedCount
+                , typeIds = typeIds
                 }
 
 

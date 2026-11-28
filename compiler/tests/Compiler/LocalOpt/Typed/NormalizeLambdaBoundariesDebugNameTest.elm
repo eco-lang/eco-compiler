@@ -38,6 +38,7 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.DecisionTree.Test as DT
 import Compiler.IR.DecisionTree.TypedPath as DTPath
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.LocalOpt.Typed.NormalizeLambdaBoundaries as NLB
 import Data.Map
 import Data.NonEmptyList as NE
@@ -139,6 +140,7 @@ graph =
         , fields = Dict.empty
         , annotations = Dict.empty
         , schemeRoots = Dict.empty
+        , typeIds = TypeIntern.emptyIds
         }
 
 

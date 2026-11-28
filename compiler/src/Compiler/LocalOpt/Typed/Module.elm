@@ -68,6 +68,7 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Canonical.Alias as Type
 import Compiler.IR.Runtime.EcoEnvironment as EcoEnvironment
 import Compiler.IR.Source as Src
+import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.IR.Typed.Canonical as TCan exposing (ExprTypes, ExprVars)
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeVars as Vars
@@ -153,6 +154,7 @@ optimizeTyped annotations exprTypes exprVars kernelEnv annotationVars allSchemeR
         , fields = Dict.empty
         , annotations = annotations
         , schemeRoots = allSchemeRoots
+        , typeIds = TypeIntern.emptyIds
         }
         |> addAliases tData.name tData.aliases
         |> addUnions tData.name tData.unions

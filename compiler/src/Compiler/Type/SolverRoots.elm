@@ -3,6 +3,7 @@ module Compiler.Type.SolverRoots exposing
     , normalizeNodeVars, normalizeAnnotationVars, normalizeAllSchemeRoots
     , extractBinderRootsFromInferred
     , stampArrowRoots, stampArrowRootsInAnnotation
+    , stampAndInternNodes
     )
 
 {-| Code that runs after the type checker needs to know which type variables,
@@ -37,6 +38,9 @@ The module produces three things from a snapshot.
     solver unified can get different indices.
     `Compiler.Core.TypeIds.ArrowSlot` says what the index means, and that it
     means something only together with its module.
+    `stampAndInternNodes` stamps a module's node types the same way and
+    interns each stamped type (`Compiler.IR.Typed.TypeIntern`), so that the
+    typed-graph encoder finds their type-table rows by interned id.
 
 The last two rest on a _lockstep walk_, which descends a `Can.Type` and a
 solver variable together, matching the type's children with the children of
@@ -63,6 +67,7 @@ import Array exposing (Array)
 import Compiler.Core.Name as Name
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.IR.Canonical as Can
+import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Type.SolverSnapshot as SolverSnapshot exposing (SolverState)
 import Dict exposing (Dict)
@@ -473,3 +478,294 @@ lookupFlatType state rootIdx =
 
         _ ->
             Nothing
+
+
+-- STAMPING AND INTERNING
+
+
+{-| The state of `stampAndInternNodes`: the module's interned types, and for
+each root variable, indexed by the variable, every `( input, stamped, id )` it
+has been stamped with: the type given, the stamped type made from it, and that
+type's interned id.
+-}
+type alias StampIntern =
+    { types : TypeIntern.Types
+    , memo : Array (List ( Can.Type Name.Name, Can.Type Name.Name, Int ))
+    }
+
+
+{-| Returns the node types with each one that has a variable stamped as
+`stampArrowRoots` stamps it, and the `TypeIds` the typed-graph encoder interns
+into: every stamped type interned bottom-up, and the stamped types of each
+root variable with their ids.
+
+A variable met again with a type equal to one it was already stamped from
+gives back that stamped type, the same object, and its id, without walking it
+again. The solver's conversion shares one type object between the nodes of a
+variable, so the `==` that finds it is usually one pointer compare. Stamping
+depends only on the type and the variable, so the result is the one
+`stampArrowRoots` would give, and nodes of one variable share it.
+
+-}
+stampAndInternNodes : SolverState -> Array (Maybe (Can.Type Name.Name)) -> Array (Maybe Vars.Variable) -> ( Array (Maybe (Can.Type Name.Name)), TypeIntern.TypeIds )
+stampAndInternNodes state nodeTypes nodeVars =
+    let
+        ( revOut, st ) =
+            Array.foldl
+                (\maybeType ( ( i, acc ), s ) ->
+                    case ( maybeType, Maybe.withDefault Nothing (Array.get i nodeVars) ) of
+                        ( Just t, Just v ) ->
+                            let
+                                ( out, _, s1 ) =
+                                    stampIntern state t v s
+                            in
+                            ( ( i + 1, Just out :: acc ), s1 )
+
+                        _ ->
+                            ( ( i + 1, maybeType :: acc ), s )
+                )
+                ( ( 0, [] ), { types = TypeIntern.emptyTypes, memo = Array.repeat (Array.length state.cells) [] } )
+                nodeTypes
+    in
+    ( Array.fromList (List.reverse (Tuple.second revOut))
+    , { types = st.types, byVar = Array.map (List.map (\( _, out, gid ) -> ( out, gid ))) st.memo }
+    )
+
+
+{-| Returns the stamped type and id of the first of `entries` stamped from a
+type equal to `t`.
+-}
+memoFind : Can.Type Name.Name -> List ( Can.Type Name.Name, Can.Type Name.Name, Int ) -> Maybe ( Can.Type Name.Name, Int )
+memoFind t entries =
+    case entries of
+        [] ->
+            Nothing
+
+        ( input, out, gid ) :: rest ->
+            if input == t then
+                Just ( out, gid )
+
+            else
+                memoFind t rest
+
+
+{-| Returns `stampArrowRoots state canType var`, its interned id, and the state
+with it interned and remembered for the variable's root.
+-}
+stampIntern : SolverState -> Can.Type Name.Name -> Vars.Variable -> StampIntern -> ( Can.Type Name.Name, Int, StampIntern )
+stampIntern state canType var st =
+    let
+        (Vars.Pt rootIdx) =
+            SolverSnapshot.resolveVariable state var
+    in
+    case memoFind canType (Maybe.withDefault [] (Array.get rootIdx st.memo)) of
+        Just ( out, gid ) ->
+            ( out, gid, st )
+
+        Nothing ->
+            let
+                ( out, gid, st1 ) =
+                    stampInternMiss state canType rootIdx var st
+            in
+            -- A root past the store's end (one with no cell) is not remembered.
+            case Array.get rootIdx st1.memo of
+                Just entries ->
+                    ( out, gid, { st1 | memo = Array.set rootIdx (( canType, out, gid ) :: entries) st1.memo } )
+
+                Nothing ->
+                    ( out, gid, st1 )
+
+
+{-| Returns `t`, a type the stamping leaves as it is, with its interned id and
+the state with it interned structurally.
+-}
+plain : Can.Type Name.Name -> StampIntern -> ( Can.Type Name.Name, Int, StampIntern )
+plain t st =
+    let
+        ( gid, types1 ) =
+            TypeIntern.internType t st.types
+    in
+    ( t, gid, { st | types = types1 } )
+
+
+{-| Returns `out`, a stamped type whose row (its children's ids) is `r`, with
+the id of `r` and the state with `r` interned.
+-}
+row : TypeIntern.Row -> Can.Type Name.Name -> StampIntern -> ( Can.Type Name.Name, Int, StampIntern )
+row r out st =
+    let
+        ( gid, types1 ) =
+            TypeIntern.internRow r st.types
+    in
+    ( out, gid, { st | types = types1 } )
+
+
+{-| Stamps and interns `canType` against the variable `var`, whose root has
+index `rootIdx` and nothing remembered for `canType`: each case stamps as the
+same case of `stampArrowRoots` does, its children against the variables the
+root's content pairs them with, and interns the stamped node from its
+children's ids. A part `stampArrowRoots` leaves as it is is interned
+structurally.
+-}
+stampInternMiss : SolverState -> Can.Type Name.Name -> Int -> Vars.Variable -> StampIntern -> ( Can.Type Name.Name, Int, StampIntern )
+stampInternMiss state canType rootIdx var st =
+    case canType of
+        Can.TVar n ->
+            row (TypeIntern.RVar n) canType st
+
+        Can.TLambda _ argType resType ->
+            case lookupFlatType state rootIdx of
+                Just (Vars.Fun1 argVar resVar) ->
+                    let
+                        ( a, ia, st1 ) =
+                            stampIntern state argType argVar st
+
+                        ( r, ir, st2 ) =
+                            stampIntern state resType resVar st1
+
+                        slot =
+                            TypeIds.SolverRoot rootIdx
+                    in
+                    row (TypeIntern.RLambda slot ia ir) (Can.TLambda slot a r) st2
+
+                _ ->
+                    plain canType st
+
+        Can.TType home name args ->
+            case lookupFlatType state rootIdx of
+                Just (Vars.App1 _ _ childVars) ->
+                    let
+                        ( outArgs, ids, st1 ) =
+                            stampInternList state args childVars st
+                    in
+                    row (TypeIntern.RType home name ids) (Can.TType home name outArgs) st1
+
+                _ ->
+                    plain canType st
+
+        Can.TRecord fields maybeExt ->
+            case lookupFlatType state rootIdx of
+                Just (Vars.Record1 fieldVars _) ->
+                    let
+                        ( ( outFields, revIds ), st1 ) =
+                            Dict.foldl
+                                (\fieldName (Can.FieldType idx fieldType) ( ( accF, accI ), s ) ->
+                                    let
+                                        ( ft, fid, s1 ) =
+                                            case Dict.get fieldName fieldVars of
+                                                Just fieldVar ->
+                                                    stampIntern state fieldType fieldVar s
+
+                                                Nothing ->
+                                                    plain fieldType s
+                                    in
+                                    ( ( Dict.insert fieldName (Can.FieldType idx ft) accF, ( fieldName, idx, fid ) :: accI ), s1 )
+                                )
+                                ( ( Dict.empty, [] ), st )
+                                fields
+                    in
+                    row (TypeIntern.RRecord (List.reverse revIds) maybeExt) (Can.TRecord outFields maybeExt) st1
+
+                _ ->
+                    plain canType st
+
+        Can.TTuple a b rest ->
+            case lookupFlatType state rootIdx of
+                Just (Vars.Tuple1 aVar bVar restVars) ->
+                    let
+                        ( oa, ia, st1 ) =
+                            stampIntern state a aVar st
+
+                        ( ob, ib, st2 ) =
+                            stampIntern state b bVar st1
+                    in
+                    case ( rest, restVars ) of
+                        ( Just c, Just cVar ) ->
+                            let
+                                ( oc, ic, st3 ) =
+                                    stampIntern state c cVar st2
+                            in
+                            row (TypeIntern.RTuple ia ib (Just ic)) (Can.TTuple oa ob (Just oc)) st3
+
+                        ( Just c, Nothing ) ->
+                            let
+                                ( oc, ic, st3 ) =
+                                    plain c st2
+                            in
+                            row (TypeIntern.RTuple ia ib (Just ic)) (Can.TTuple oa ob (Just oc)) st3
+
+                        ( Nothing, _ ) ->
+                            row (TypeIntern.RTuple ia ib Nothing) (Can.TTuple oa ob Nothing) st2
+
+                _ ->
+                    plain canType st
+
+        Can.TUnit ->
+            row TypeIntern.RUnit canType st
+
+        Can.TAlias home name args (Can.Filled innerType) ->
+            let
+                ( revArgs, st1 ) =
+                    List.foldl (\( n, a ) ( acc, s ) -> let ( _, ia, s1 ) = plain a s in ( ( n, ia ) :: acc, s1 )) ( [], st ) args
+
+                ( inner, ii, st2 ) =
+                    stampIntern state innerType var st1
+            in
+            row (TypeIntern.RAlias home name (List.reverse revArgs) True ii) (Can.TAlias home name args (Can.Filled inner)) st2
+
+        Can.TAlias home name args (Can.Holey innerType) ->
+            case lookupContent state rootIdx of
+                Just (Vars.Alias _ _ solverAliasArgs _) ->
+                    let
+                        pairs =
+                            List.map2 Tuple.pair args solverAliasArgs
+
+                        ( revOut, st1 ) =
+                            List.foldl
+                                (\( ( argName, canArg ), ( _, solverVar ) ) ( acc, s ) ->
+                                    let
+                                        ( oa, ia, s1 ) =
+                                            stampIntern state canArg solverVar s
+                                    in
+                                    ( ( argName, oa, ia ) :: acc, s1 )
+                                )
+                                ( [], st )
+                                pairs
+
+                        outArgs =
+                            List.reverse revOut
+
+                        ( _, ib, st2 ) =
+                            plain innerType st1
+                    in
+                    row (TypeIntern.RAlias home name (List.map (\( n, _, i ) -> ( n, i )) outArgs) False ib)
+                        (Can.TAlias home name (List.map (\( n, o, _ ) -> ( n, o )) outArgs) (Can.Holey innerType))
+                        st2
+
+                _ ->
+                    plain canType st
+
+
+{-| Stamps and interns each of `types` against the variable at the same
+position in `vars`, as `stampArrowRootsList` does; types beyond the end of
+`vars` are interned as they are. Returns the types and their ids in order.
+-}
+stampInternList : SolverState -> List (Can.Type Name.Name) -> List Vars.Variable -> StampIntern -> ( List (Can.Type Name.Name), List Int, StampIntern )
+stampInternList state types vars st =
+    case ( types, vars ) of
+        ( t :: ts, v :: vs ) ->
+            let
+                ( o, i, st1 ) =
+                    stampIntern state t v st
+
+                ( os, is, st2 ) =
+                    stampInternList state ts vs st1
+            in
+            ( o :: os, i :: is, st2 )
+
+        _ ->
+            let
+                ( revIds, st1 ) =
+                    List.foldl (\t ( acc, s ) -> let ( _, i, s1 ) = plain t s in ( i :: acc, s1 )) ( [], st ) types
+            in
+            ( types, List.reverse revIds, st1 )

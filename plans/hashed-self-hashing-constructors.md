@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-11-28
-remaining: "All phases settled: 1, 2, 4, 6 done and tested; G1 passed; 3 skipped (no client); 5 implemented, measured +3.2 % wall and reverted by its own rule; 4.2 (slotted short Strings) implemented, measured FLAT, Phase 5 re-measured on it +2.4 % and reverted again; 4.2 then moved to a trailing 4-byte slot (allocation -21 MB vs no short slots, wall flat); whether 4.2 stays is open. Owed: E2E for 4.2, the full gate, with the validate build (the GC changed)"
+remaining: "1, 2, 4, 6 done and tested; G1 passed; 3 skipped (no client); 4.2 done (slotted short Strings, trailing 4-byte slot). Phase 5 rewritten (typed-graph types as Hashed, TypeTable on Kv) implemented 2026-11-28, measured +2.3 % (fe-opt-loop p5r) and reverted by 5.7; tree saved. Owed: E2E for 4.2, the full gate, with the validate build (the GC changed)"
 ---
 
 # Self-hashing objects: a `Hashed` is the object itself, marked on the reference
@@ -73,7 +73,7 @@ The outline was checked against the runtime, the codegen and eco/system. Finding
   with 4.2, 99.8 % are served by a slot. Wall: HV2 68.49 / HV2S 69.63 s (the baseline, old / new runtime), HT
   70.99 / HTS 71.28 s (Phase 5): no gain, since the CRC of a ~6-unit name was never the cost; the call per
   String field, the field walk and view equality are. Phase 5 on 4.2 is +2.4 % over HV2S: reverted again
-  (5.3). Tests: `StringHashSlotTest` (flagged leaves, short slices, short literals, a planted slot as the
+  (the first attempt's 5.3, now 5.7). Tests: `StringHashSlotTest` (flagged leaves, short slices, short literals, a planted slot as the
   negative control, collections) and `HashSlotViewTest` (`strings`: a flagged 5-unit String is a view).
 - **4.2 trailing slot (2026-11-28, fe-opt-loop `hv2t`).** A flat String's slot is now its last 4 bytes, in its
   padding when 4 bytes are left (`flatStringByteSize` = round8(8 + n·unit + 4)), not the low half of a whole
@@ -84,7 +84,7 @@ The outline was checked against the runtime, the codegen and eco/system. Finding
   padding; a poisoned slot is rejected), `AllocatorCommonTest` sizes (31, 32, 34, 35 units), the codegen
   static_asserts; unit 3,192 / 3,192, codegen 476 / 476.
 
-- **Phase 5 implemented, measured, reverted** (fe-opt-loop `hv2` / `ht`). `type alias Type id = Hashed (Node id)`
+- **Phase 5, first attempt (every `Can.Type` as `Hashed`; superseded by the rewritten Phase 5 of §3, not started), implemented, measured, reverted** (fe-opt-loop `hv2` / `ht`). `type alias Type id = Hashed (Node id)`
   with smart constructors `tLambdaS`/`tVar`/`tType`/`tRecord`/`tUnit`/`tTuple`/`tAlias` (fused natively),
   ~630 compiler sites and the tests migrated by `local-dev/hashed-bench/phase5/hashmig*.py` plus about a
   dozen hand edits (tuple cases, a cons pattern, `Just (Can.TVar _)`), TypeTable bucketing by `Hash.hash`
@@ -92,10 +92,21 @@ The outline was checked against the runtime, the codegen and eco/system. Finding
   same session: 71.33 s vs 69.15 s (+3.2 %), max RSS +5.6 %**; allocation +0.03 %, minor GC +0.16 s, 209 k
   wrappers (5 MiB, mostly `TVar`, R7). The cost is hashing at every `Can.Type` construction (the names are
   short Strings, so each is CRC'd) plus the view reads: the same cost that made can-type-interning Phase 2
-  +2.0 %. By 5.3 it is reverted; the migrated tree is kept in
+  +2.0 %. By its 5.3 (now 5.7) it is reverted; the migrated tree is kept in
   `local-dev/hashed-bench/phase5/compiler-phase5-cantype-hashed.tgz`. TypeTable keeps `hashT` and its
   hashing-rule exception. What would change the verdict: a cheaper short-String hash (4.2 / R6 note), or a
   client whose values are built far less often than they are compared or interned.
+- **Phase 5 (rewritten) implemented, measured, reverted** (2026-11-28, fe-opt-loop `p5r`). `Compiler.IR.Typed.TType`
+  (`TType = Hashed TNode`, fused smart constructors, `fromCan`/`toCan`, dealiasing); the typed IR takes the type as
+  its parameter (`TOpt.Expr TType` before `AssignMVarIds`, `TOpt.Expr (Can.Type MVarId)` after, annotations
+  `TOpt.Forall`), `SolverRoots.stampArrowRootsT` builds the typed graph's types, LocalOpt reads and builds `TType`,
+  `AssignMVarIds` converts to `Can.Type MVarId` (the rebuild it already did), so Monomorphize and MonoOpt were left
+  as they were; TypeTable on `Kv TType Int` with `hashT` and `Data.HashMap` gone, its decoder building `TType`s.
+  About 900 signature mentions in 44 files rewritten by script, LocalOpt by `ttmig.py`, ~25 hand edits. 5.0's
+  count: 41.4 M nodes walked by `hashT`. Results: elm-tests 22,187 / 0, fixed point, `.ecot`/`.eci` byte-identical,
+  `intern` one inline `hashed` read; **71.01 s vs 69.44 s (+2.3 %), RSS +4 %**. It removes TypeTable's ~2 s of
+  hashing and adds more: String and walker hashing at every typed-graph node, view equality, `fromCan` and GC.
+  Reverted by 5.7; the tree is `local-dev/hashed-bench/phase5/compiler-phase5r-typedgraph-tt.tgz`.
 - **Phase 6 done.** `Hash` exposes only `Hashed`, `hashed`, `value` (docs.json updated); eco/system already
   hashed through the internal `FNV` (R8 was over-scoped: only doc comments named `Hash.hash`). The eco/system
   tests read hashes through `test/eco-system/src/TestHash.elm` (`hash`: the stored hash of a one-element
@@ -264,15 +275,66 @@ the `kRecord` marker. Size S. Skip unless a client needs it.
 - **Test:** identity and equality tests as in 1.3 and 1.4 for Strings of 31, 32 and 10,000 units and a rope.
 - **Size:** S (4.1).
 
-### Phase 5: client, `Can.Type`
+### Phase 5: client, the typed graph's types (`meta.tipe` as `Hashed`)
 
-- **5.1** `type alias Type id = Hashed (Node id)`; smart constructors are `Hash.hashed (Ctor ...)`; ~600 sites migrated
-  by the stock `elm make --report=json` loop used for `can-type-interning` Phase 2 (`case Hash.value t of`).
-- **5.2** TypeTable keys a `HashedDict (Type Name) Int` (or keeps `Data.HashMap` with `Hash.hash`), `hashT` and its
-  hashing-rule exception deleted.
-- **5.3 Measure** against fe-opt-loop `ct14`; count wrapper allocations from `TVar` and `TUnit` leaves (R7). Revert
-  5.1-5.2 if not at least flat.
-- **Size:** L (mechanical).
+Rewritten 2026-11-28. The first attempt made every `Can.Type` a `Hashed` (`type alias Type id = Hashed (Node id)`)
+and was reverted twice (+3.2 %, then +2.4 % on the 4.2 runtime; §0.2): it hashed every type the parser,
+canonicaliser, solver and `PostSolve` built, though only TypeTable reads the hash. This version makes `Hashed`
+only the types TypeTable files.
+
+**Where those types come from (traced 2026-11-28).** TypeTable's only user is the typed-graph encoder
+(`IR/Typed/Optimized.elm`: `globalGraphEncoder` and the local-graph encoder). It files every expression's
+`meta.tipe` and every annotation of the typed graph. They are built by the solver's variable-to-type conversion,
+then `PostSolve.postSolve`, and last by `SolverRoots.stampArrowRoots` / `stampArrowRootsInAnnotation`
+(`Compile.elm` ~330-430), which rebuilds every `TLambda`, `TType`, `TRecord` and `TTuple` node (`TVar` leaves are
+shared); `LocalOpt/Typed` copies them into `meta.tipe` and builds a few itself (`Bool`, `Char`, `String` literal
+types, peeled function types, case result types). The decoder (`TypeTable.resolve` / `refDecoder`) builds them
+for modules read from cache. They are read by `LocalOpt/Typed`, `PreMono`, `Monomorphize` and `MonoOpt`: about 300
+`Can.T*` constructor and pattern sites in 17 files (`Monomorphize/Solver/Translate.elm` 67, `PreMono/Fresh.elm`
+38, `LocalOpt/Typed/Port.elm` 38, `PreMono/InlineSimplify.elm` 37, `PreMono/EtaExpand.elm` 30, ...).
+
+- **5.0 Count first (gate).** On the current compiler, count in one cold self-compile: `Can.Type` nodes built in
+  all; nodes built by `stampArrowRoots`, `LocalOpt/Typed` and the decoder (what 5.2-5.4 will hash, one hash per
+  node); `TypeTable.intern` calls, hits and misses, and the nodes `hashT` visits (what 5.5 saves). Record them in
+  fe-opt-loop. Go on only if the nodes to be hashed are fewer than the nodes `hashT` visits; otherwise stop here
+  and record why.
+- **5.1 The type.** A module `Compiler.IR.Typed.TType` with `type alias TType = Hashed TNode` and `TNode`
+  mirroring `Can.Type Name` constructor for constructor, children `TType` (`TLambda ArrowSlot TType TType`,
+  `TVar Name`, `TType ModuleName.Canonical Name (List TType)`, `TRecord (Dict Name (FieldType TType)) (Maybe Name)`,
+  `TUnit`, `TTuple TType TType (Maybe TType)`, `TAlias` with its alias body). Smart constructors are
+  `Hash.hashed (Ctor ...)`, so each is fused (Phase 2) and hashes only its own fields. Add `fromCan : Can.Type Name
+  -> TType` (bottom-up) and `toCan : TType -> Can.Type Name` for the few boundaries that still need a
+  `Can.Type`. First check how `Meta id` and `Can.Annotation id` are instantiated: if every typed-graph use is at
+  `id = Name`, `Meta` drops the parameter and holds `tipe : TType`; otherwise `TType` takes the same parameter.
+  The typed graph's annotations become `Forall freeVars TType`, so TypeTable has one key type. `TRecord`'s field
+  `Dict` is walked by the bounded walker (R10), but its values are `Hashed`, so only records of more than 256
+  fields can collide.
+- **5.2 Producers.** `stampArrowRoots` and `stampArrowRootsInAnnotation` return `TType` built with the smart
+  constructors (a `TVar` leaf is now built too, not shared); where they return `canType` unchanged today (no
+  flat type for the root), they return `fromCan canType`. `LocalOpt/Typed`'s own types use the smart
+  constructors; the constant ones (`Bool`, `Char`, `String`) are top-level values, built once. `PostSolve` and
+  the solver keep `Can.Type`.
+- **5.3 Readers.** Migrate `LocalOpt/Typed`, `PreMono`, `Monomorphize` and `MonoOpt` to `TType`: pattern matches
+  become `case Hash.value t of`, constructions the smart constructors. Use the stock `elm make --report=json`
+  loop and the scripts kept in `local-dev/hashed-bench/phase5/` (`hashmig*.py`), retargeted from `Can.Type` to
+  `TType`. A helper on `Can.Type` that both sides share gets a `TType` version; convert with `toCan` only where a
+  type leaves the typed graph for good.
+- **5.4 Decoder.** `TypeTable.resolve` builds each table entry once with the smart constructors, children taken
+  from the array, so a decoded table costs one hash per distinct type. The hash is not written to `.ecot`
+  files: native and JavaScript hashes differ.
+- **5.5 TypeTable.** `Builder.ids : Kv TType Int`; `intern` looks up the whole `TType` (its stored hash; a hit
+  compares stored hashes before structure) and on a miss interns the children first, as now, each a slot read
+  instead of a walk. Delete `hashType`, `hashTypeElm`, `hashT`, `hashName`, `hashHome`, `mix`, the
+  `Data.HashMap` import and the hashing-rule exception. Check in the self-compile's MLIR that Kv's key hash at
+  `TType` is the inline `hashed` read (`eco.hash` of kind `hashed`), not a walk.
+- **5.6 Tests.** `TypeTableTest` (including `NoArrow` vs `Arrow`), the typed-graph round-trip tests, elm-tests;
+  ids are given in the same order (children first), so `.ecot` bytes must be identical to the current
+  compiler's (`diff -r` of two cold `eco-stuff` trees excluding `d.dat`, and the package typed artifacts); the
+  self-compile output is a fixed point.
+- **5.7 Measure** with three interleaved cold self-compiles, same session, against the current compiler on the
+  same runtime (fe-opt-loop protocol); record wall, RSS, allocation and the `Tag_Hashed` wrappers from `TVar`
+  and `TUnit` leaves (R7). Revert 5.1-5.5 if not at least flat.
+- **Size:** L (mechanical, about 300 sites, smaller than the first attempt's 630).
 
 ### Phase 6: hide `Hash.hash` (API change)
 
@@ -300,7 +362,9 @@ exposing `hash`; migrate `examples/benchmarks`, the eco/system tests and `local-
 - A missed §0.1 site that re-forms a word drops the view bit silently: the next `Hash.value` then treats a view as a
   wrapper and reads garbage. Step 1.2's GC test must cover every collector path; add a debug assertion in
   `Eco_Kernel_FNV_value`'s view branch that the object is flagged.
-- If wrapper fallbacks dominate a client (`TVar`, `TUnit` in `Can.Type`), the saving shrinks; 5.3 counts them.
+- If wrapper fallbacks dominate a client (`TVar`, `TUnit` in `TType`), the saving shrinks; 5.7 counts them.
+- Phase 5 adds a hash per typed-graph type node built (5.2, 5.4) to save `hashT`'s walks (5.5); 5.0 checks the
+  counts before any migration.
 - Short-String hashing stays the largest single cost of building hashes (benchmark and Phase 2 profile); Phase 4.2
   or a cheaper short-String hash is the follow-up.
 
@@ -308,4 +372,8 @@ exposing `hash`; migrate `examples/benchmarks`, the eco/system tests and `local-
 
 - Lists as views (R6: `Cons`/`ConsChunk` fixed sizes, kernel allocation); tuples and arrays.
 - An inline Dict loop (R10).
+- `MonoType`'s packed hash (`IR/Mono.elm` `packHashes`: a 26-bit layout hash for `eqKeyLayout` and a 26-bit spec
+  hash for `eqKeySpec`). A `Hashed` carries one hash tied to the value's own `==`; the layout and spec tables need
+  two, for two coarser equalities, so `MonoType` keeps its own fields. Phase 5 changes only what `Translate.elm`
+  reads (`TType` instead of `Can.Type`), not how `MonoType`s are built or hashed.
 - The unboxed two-word design (`plans/hashed-unboxed-pair.md`).

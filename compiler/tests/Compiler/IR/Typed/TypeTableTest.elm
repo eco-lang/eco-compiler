@@ -43,6 +43,13 @@ The tests establish:
     `Int`, and for `Int -> List Int` against one holding `Int` and `List Int`.
   - Ids: adding `Int -> List a` numbers `Int`, `a`, `List a` and the arrow 0
     to 3, children first in row order.
+  - Stamped ids: with `TypeTable.fromIds` and `internMeta`, a type found
+    through its variable's stamped types, as that object or an equal copy, gets
+    the ids `intern` gives into an empty builder. A type that is not its
+    variable's stamped type, a variable with none, and a variable past the
+    table are interned as themselves (the negative control: filing the stamped
+    type's id instead would add its rows), and a type interned after the
+    stamping gets its rows too.
 
 Among what is not tested: the encoded bytes themselves, since nothing is
 compared with a fixed byte sequence; four-byte references; the round trip of
@@ -59,7 +66,9 @@ import Compiler.Core.StringTable as StringTable exposing (StringTable)
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
+import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.IR.Typed.TypeTable as TypeTable
+import Compiler.IR.Typed.TypeVars as Vars
 import Dict
 import Expect
 import Fuzz exposing (Fuzzer)
@@ -373,4 +382,85 @@ suite =
                 in
                 Expect.equal [ Just 0, Just 1, Just 2, Just 3 ]
                     (List.map (TypeTable.refMaybe tt) [ int, Can.TVar "a", listOf (Can.TVar "a"), Can.TLambda TypeIds.NoArrow int (listOf (Can.TVar "a")) ])
+        , stampedIdsTests
+        ]
+
+
+{-| The stamped type of variable 1, `Int -> List Int`, and the `TypeIds` the stamping would hand the
+encoder for it: the type interned, and variable 1's entry pointing at it.
+-}
+stamped : Can.Type Name
+stamped =
+    Can.TLambda (TypeIds.SolverRoot 1) int (listOf int)
+
+
+stampedIds : TypeIntern.TypeIds
+stampedIds =
+    let
+        ( gid, types ) =
+            TypeIntern.internType stamped TypeIntern.emptyTypes
+    in
+    { types = types, byVar = Array.fromList [ [], [ ( stamped, gid ) ] ] }
+
+
+{-| Returns the ids and the entry count of filing each `( variable, type )` in order with
+`internMeta` into `TypeTable.fromIds stampedIds`.
+-}
+fileMeta : List ( Maybe Int, Can.Type Name ) -> ( List Int, Int )
+fileMeta xs =
+    let
+        ( rev, b ) =
+            List.foldl
+                (\( v, t ) ( acc, bb ) ->
+                    let
+                        ( i, bb1 ) =
+                            TypeTable.internMeta (Maybe.map Vars.Pt v) t bb
+                    in
+                    ( i :: acc, bb1 )
+                )
+                ( [], TypeTable.fromIds stampedIds )
+                xs
+    in
+    ( List.reverse rev, TypeTable.size b )
+
+
+{-| Returns the ids and the entry count of interning each type in order into an empty builder: what
+`fileMeta` must give.
+-}
+fileStructural : List (Can.Type Name) -> ( List Int, Int )
+fileStructural ts =
+    let
+        ( rev, b ) =
+            List.foldl (\t ( acc, bb ) -> let ( i, bb1 ) = TypeTable.intern t bb in ( i :: acc, bb1 )) ( [], TypeTable.empty ) ts
+    in
+    ( List.reverse rev, TypeTable.size b )
+
+
+{-| `fromIds` and `internMeta`: a type found through its variable's stamped types gets the id
+structural interning gives it, and a type that is not one of them is interned as itself.
+-}
+stampedIdsTests : Test
+stampedIdsTests =
+    Test.describe "stamped ids (fromIds, internMeta)"
+        [ Test.test "the stamped type found by its variable gets intern's ids" <|
+            \_ ->
+                Expect.equal (fileStructural [ stamped, int, stamped ])
+                    (fileMeta [ ( Just 1, stamped ), ( Nothing, int ), ( Just 1, stamped ) ])
+        , Test.test "an equal copy of the stamped type is found too" <|
+            \_ ->
+                Expect.equal (fileStructural [ stamped ])
+                    (fileMeta [ ( Just 1, Can.TLambda (TypeIds.SolverRoot 1) int (listOf int) ) ])
+        , Test.test "a type that is not its variable's stamped type is interned as itself (negative control)" <|
+            \_ ->
+                Expect.equal (fileStructural [ listOf int ]) (fileMeta [ ( Just 1, listOf int ) ])
+        , Test.test "a variable with no stamped type, or past the table, is interned structurally" <|
+            \_ ->
+                Expect.equal (fileStructural [ int, listOf int ]) (fileMeta [ ( Just 0, int ), ( Just 9, listOf int ) ])
+        , Test.test "types interned after the stamping get rows past the interner's first ids" <|
+            \_ ->
+                let
+                    later =
+                        Can.TTuple stamped (Can.TVar "z") Nothing
+                in
+                Expect.equal (fileStructural [ later, stamped ]) (fileMeta [ ( Nothing, later ), ( Just 1, stamped ) ])
         ]

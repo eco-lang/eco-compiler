@@ -1,5 +1,5 @@
 module Compiler.IR.Typed.TypeTable exposing
-    ( Builder, empty, intern, add, size, collectStrings
+    ( Builder, empty, fromIds, intern, internMeta, add, size, collectStrings
     , TypeTable, freeze, reference, refMaybe, encoder
     , Decoded, decoder, refDecoder, decodedTypes
     )
@@ -41,14 +41,20 @@ the rows in id order. The width is 1, 2 or 4 bytes, by the rule
 back into a `Decoded` in one forward pass, and `refDecoder` reads a reference
 against it.
 
-`hashType` chooses the bucket a type is filed under while the table is built.
-It never decides whether two types are the same or which id a type gets, so
-the bytes written do not depend on it.
+A builder finds a type's id through the module's interned types
+(`Compiler.IR.Typed.TypeIntern`), which number each distinct type once: a
+type's interned id says which row it is, and an `Array` maps interned ids to
+row ids. The arrow-root stamping interns every node type as it stamps it and
+hands the builder those types, by root solver variable, as `TypeIds`
+(`fromIds`), so `internMeta` usually finds an expression's id with one pointer
+compare and no walk. A type it does not find there is interned structurally.
+Interned ids never reach the bytes: rows are numbered in the order the body
+first finishes each type, as described above.
 
 
 # Building
 
-@docs Builder, empty, intern, add, size, collectStrings
+@docs Builder, empty, fromIds, intern, internMeta, add, size, collectStrings
 
 
 # Encoding
@@ -60,9 +66,6 @@ the bytes written do not depend on it.
 
 @docs Decoded, decoder, refDecoder, decodedTypes
 
-
-# Hashing
-
 -}
 
 import Array exposing (Array)
@@ -73,9 +76,9 @@ import Compiler.Core.Name exposing (Name)
 import Compiler.Core.StringTable as StringTable exposing (StringTable)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
-import Data.HashMap as HashMap exposing (HashMap)
+import Compiler.IR.Typed.TypeIntern as TypeIntern
+import Compiler.IR.Typed.TypeVars as Vars
 import Dict
-import Eco.Hash
 import Utils.Bytes.Decode as UBD
 import Utils.Bytes.Encode as UBE
 
@@ -120,14 +123,20 @@ type Entry
 {-| A type table being filled: the distinct types interned so far, each with
 its id.
 
-A builder starts as `empty` and grows by `add` and `intern`. It holds each
-`==`-distinct type once, its ids run from 0 upward without gaps, and every type
-has a larger id than each of its children.
+A builder starts as `empty` or `fromIds` and grows by `add`, `intern` and
+`internMeta`. It holds each `==`-distinct type once, its ids run from 0 upward
+without gaps, and every type has a larger id than each of its children.
+
+It keeps the module's interned types, the stamped types of each root solver
+variable (indexed by the variable) with their interned ids, and for each
+interned id the row id it was given, or -1.
 
 -}
 type Builder
     = Builder
-        { ids : HashMap (Can.Type Name) Int
+        { types : TypeIntern.Types
+        , byVar : Array (List ( Can.Type Name, Int ))
+        , rowOf : Array Int
         , rev : List Entry
         , count : Int
         }
@@ -137,7 +146,16 @@ type Builder
 -}
 empty : Builder
 empty =
-    Builder { ids = HashMap.empty, rev = [], count = 0 }
+    fromIds TypeIntern.emptyIds
+
+
+{-| The builder with no types in it that interns into `ids`, the interned
+types and the stamped types by root variable that the arrow-root stamping made
+for the module (`SolverRoots.stampAndInternNodes`).
+-}
+fromIds : TypeIntern.TypeIds -> Builder
+fromIds ids =
+    Builder { types = ids.types, byVar = ids.byVar, rowOf = Array.repeat (TypeIntern.size ids.types) (-1), rev = [], count = 0 }
 
 
 {-| Returns the number of distinct types interned so far.
@@ -163,155 +181,193 @@ add t b =
 
 {-| Returns the id of `t` and the builder with `t` in it.
 
-A type already present keeps its id and leaves the builder unchanged. It is
-found by looking up the whole type, so its children are not interned again one
-by one. A new type has its children interned first, in the order its row
-lists them (a record's fields in field-name order), and then gets the next id.
+The type is interned structurally (`TypeIntern.internType`), which gives
+equal types one interned id. A type whose interned id already has a row keeps
+that row's id and adds nothing. A new type has its children given rows first,
+in the order its row lists them (a record's fields in field-name order), and
+then gets the next id.
 
 -}
 intern : Can.Type Name -> Builder -> ( Int, Builder )
-intern t ((Builder r) as b) =
+intern t (Builder r) =
     let
-        h : Int
-        h =
-            hashType t
+        ( gid, types1 ) =
+            TypeIntern.internType t r.types
     in
-    case HashMap.getHashed h (==) t r.ids of
-        Just id ->
-            ( id, b )
+    fileGid gid (Builder { r | types = types1 })
+
+
+{-| Returns the id of `t`, the type of an expression whose root solver
+variable is `maybeVar`, and the builder with `t` in it, as `intern` does.
+
+When `t` is one of the types the stamping made for that variable, their
+interned id is used, found with `==`, which is one pointer compare when `t` is
+that very object, as it is for an expression the stamping typed. Otherwise
+`t` is interned structurally.
+
+-}
+internMeta : Maybe Vars.Variable -> Can.Type Name -> Builder -> ( Int, Builder )
+internMeta maybeVar t ((Builder r) as b) =
+    case maybeVar of
+        Just (Vars.Pt v) ->
+            case findStamped t (Maybe.withDefault [] (Array.get v r.byVar)) of
+                Just gid ->
+                    fileGid gid b
+
+                Nothing ->
+                    intern t b
 
         Nothing ->
+            intern t b
+
+
+{-| Returns the interned id of the first of `entries` whose type is `t`.
+-}
+findStamped : Can.Type Name -> List ( Can.Type Name, Int ) -> Maybe Int
+findStamped t entries =
+    case entries of
+        [] ->
+            Nothing
+
+        ( t0, gid ) :: rest ->
+            if t0 == t then
+                Just gid
+
+            else
+                findStamped t rest
+
+
+{-| Returns the row id of the interned type `gid` and the builder with it,
+adding its row, children first, if it has none yet.
+-}
+fileGid : Int -> Builder -> ( Int, Builder )
+fileGid gid ((Builder r) as b) =
+    case Array.get gid r.rowOf of
+        Just lid ->
+            if lid >= 0 then
+                ( lid, b )
+
+            else
+                fileNew gid b
+
+        Nothing ->
+            fileNew gid b
+
+
+{-| Adds the row of the interned type `gid`, which has none yet, after its
+children's rows, and returns its id. Every id the interner gave has a type, so
+the `Nothing` case never happens.
+-}
+fileNew : Int -> Builder -> ( Int, Builder )
+fileNew gid ((Builder r) as b) =
+    case TypeIntern.row gid r.types of
+        Just rw ->
             let
                 ( entry, Builder r1 ) =
-                    internChildren t b
+                    fileChildren rw b
 
                 id : Int
                 id =
                     r1.count
             in
-            ( id
-            , Builder
-                { ids = HashMap.insertNew h t id r1.ids
-                , rev = entry :: r1.rev
-                , count = id + 1
-                }
-            )
+            ( id, Builder { r1 | rowOf = setGrow gid id r1.rowOf, rev = entry :: r1.rev, count = id + 1 } )
+
+        Nothing ->
+            ( 0, b )
 
 
-{-| Interns each of `ts` in order, and returns their ids in the same order with
-the builder after the last.
+{-| Returns `arr` with `v` at index `i`, first growing it with -1s if it is
+shorter than `i + 1`: types interned after the stamping have ids past its end.
 -}
-internList : List (Can.Type Name) -> Builder -> ( List Int, Builder )
-internList ts b =
+setGrow : Int -> Int -> Array Int -> Array Int
+setGrow i v arr =
+    let
+        n : Int
+        n =
+            Array.length arr
+    in
+    if i < n then
+        Array.set i v arr
+
+    else
+        Array.set i v (Array.append arr (Array.repeat (i + 1 - n) (-1)))
+
+
+{-| Returns the row ids of the interned types `gids`, in order, adding rows as
+`fileGid` does.
+-}
+fileList : List Int -> Builder -> ( List Int, Builder )
+fileList gids b =
     let
         ( rev, b1 ) =
-            List.foldl
-                (\t ( acc, bb ) ->
-                    let
-                        ( id, bb1 ) =
-                            intern t bb
-                    in
-                    ( id :: acc, bb1 )
-                )
-                ( [], b )
-                ts
+            List.foldl (\g ( acc, bb ) -> let ( l, bb1 ) = fileGid g bb in ( l :: acc, bb1 )) ( [], b ) gids
     in
     ( List.reverse rev, b1 )
 
 
-{-| Interns the child types of `t` and returns the row for `t`, which refers to
-them by id, with the builder after the last child. `t` itself is not added.
-
-The children are interned in the order the row lists them: a record's fields
-in field-name order, an alias's arguments before its body.
-
+{-| Gives the children of the interned row `rw` their rows, in the order the
+table's row lists them, and returns that row with the children's row ids.
 -}
-internChildren : Can.Type Name -> Builder -> ( Entry, Builder )
-internChildren t b =
-    case t of
-        Can.TLambda slot x y ->
+fileChildren : TypeIntern.Row -> Builder -> ( Entry, Builder )
+fileChildren rw b =
+    case rw of
+        TypeIntern.RLambda slot x y ->
             let
                 ( ix, b1 ) =
-                    intern x b
+                    fileGid x b
 
                 ( iy, b2 ) =
-                    intern y b1
+                    fileGid y b1
             in
             ( ELambda (Can.arrowSlotToInt slot) ix iy, b2 )
 
-        Can.TVar n ->
+        TypeIntern.RVar n ->
             ( EVar n, b )
 
-        Can.TType home name args ->
+        TypeIntern.RType home name args ->
             let
                 ( is, b1 ) =
-                    internList args b
+                    fileList args b
             in
             ( EType home name is, b1 )
 
-        Can.TRecord fields ext ->
+        TypeIntern.RRecord fields ext ->
             let
                 ( rev, b1 ) =
-                    Dict.foldl
-                        (\k (Can.FieldType i ft) ( acc, bb ) ->
-                            let
-                                ( id, bb1 ) =
-                                    intern ft bb
-                            in
-                            ( ( k, i, id ) :: acc, bb1 )
-                        )
-                        ( [], b )
-                        fields
+                    List.foldl (\( k, i, g ) ( acc, bb ) -> let ( l, bb1 ) = fileGid g bb in ( ( k, i, l ) :: acc, bb1 )) ( [], b ) fields
             in
             ( ERecord (List.reverse rev) ext, b1 )
 
-        Can.TUnit ->
+        TypeIntern.RUnit ->
             ( EUnit, b )
 
-        Can.TTuple x y cs ->
+        TypeIntern.RTuple x y cs ->
             let
                 ( ix, b1 ) =
-                    intern x b
+                    fileGid x b
 
                 ( iy, b2 ) =
-                    intern y b1
+                    fileGid y b1
 
                 ( ic, b3 ) =
                     case cs of
                         Just c ->
-                            Tuple.mapFirst Just (intern c b2)
+                            Tuple.mapFirst Just (fileGid c b2)
 
                         Nothing ->
                             ( Nothing, b2 )
             in
             ( ETuple ix iy ic, b3 )
 
-        Can.TAlias home name args at ->
+        TypeIntern.RAlias home name args filled body ->
             let
-                ( revArgs, b1 ) =
-                    List.foldl
-                        (\( n, a ) ( acc, bb ) ->
-                            let
-                                ( id, bb1 ) =
-                                    intern a bb
-                            in
-                            ( ( n, id ) :: acc, bb1 )
-                        )
-                        ( [], b )
-                        args
-
-                ( filled, body ) =
-                    case at of
-                        Can.Holey x ->
-                            ( False, x )
-
-                        Can.Filled x ->
-                            ( True, x )
+                ( rev, b1 ) =
+                    List.foldl (\( n, g ) ( acc, bb ) -> let ( l, bb1 ) = fileGid g bb in ( ( n, l ) :: acc, bb1 )) ( [], b ) args
 
                 ( ib, b2 ) =
-                    intern body b1
+                    fileGid body b1
             in
-            ( EAlias home name (List.reverse revArgs) filled ib, b2 )
+            ( EAlias home name (List.reverse rev) filled ib, b2 )
 
 
 {-| Returns the collector after giving it the strings the rows of the builder
@@ -381,7 +437,8 @@ with the same ids.
 -}
 type TypeTable
     = TypeTable
-        { ids : HashMap (Can.Type Name) Int
+        { types : TypeIntern.Types
+        , rowOf : Array Int
         , entries : List Entry
         , count : Int
         , width : Int
@@ -398,7 +455,8 @@ that, the rule `Compiler.Core.StringTable` uses for its index width.
 freeze : Builder -> TypeTable
 freeze (Builder r) =
     TypeTable
-        { ids = r.ids
+        { types = r.types
+        , rowOf = r.rowOf
         , entries = List.reverse r.rev
         , count = r.count
         , width = widthFor r.count
@@ -427,7 +485,20 @@ Test hook: no production code calls it. `TypeTableTest` checks ids with it.
 -}
 refMaybe : TypeTable -> Can.Type Name -> Maybe Int
 refMaybe (TypeTable r) t =
-    HashMap.getHashed (hashType t) (==) t r.ids
+    let
+        ( gid, _ ) =
+            TypeIntern.internType t r.types
+    in
+    case Array.get gid r.rowOf of
+        Just lid ->
+            if lid >= 0 then
+                Just lid
+
+            else
+                Nothing
+
+        Nothing ->
+            Nothing
 
 
 {-| Encodes the id `id`, as `intern` gave it for the builder this table was
@@ -692,118 +763,3 @@ refDecoder : Decoded -> BD.Decoder (Can.Type Name)
 refDecoder (Decoded arr width) =
     rawRef width |> BD.andThen (resolve arr)
 
-
-
--- HASHING
-
-
-{-| Returns the hash that chooses the bucket `t` is filed under while a table
-is built. It is `hashTypeElm`, so types equal under `==` have equal hashes.
--}
-hashType : Can.Type Name -> Int
-hashType =
-    hashTypeElm
-
-
-{-| Returns a hash of `t` from 0 to 2^26 - 1. Types equal under `==` have
-equal hashes.
-
-A record's fields are folded in in field-name order, so, as with `==`, the
-order they were inserted in does not matter. Names are hashed by their
-contents with `Eco.Hash.string`.
-
--}
-hashTypeElm : Can.Type Name -> Int
-hashTypeElm t =
-    hashT 17 t
-
-
-{-| Returns the hash `h` combined with the number `x`, reduced modulo 2^26.
-
-For an `h` below 2^26, as every hash in this module is, no intermediate value
-reaches 2^32, so the arithmetic is exact in JavaScript's floating-point
-numbers.
-
--}
-mix : Int -> Int -> Int
-mix h x =
-    modBy 67108864 (h * 33 + modBy 67108864 x + 7)
-
-
-{-| Returns the hash `h` combined with the hash of the name `n`.
--}
-hashName : Int -> Name -> Int
-hashName h n =
-    mix h (Eco.Hash.string n)
-
-
-{-| Returns the hash `h` combined with a home module's author, project and
-module name, in that order.
--}
-hashHome : Int -> ModuleName.Canonical -> Int
-hashHome h (ModuleName.Canonical ( author, project ) name) =
-    hashName (hashName (hashName h author) project) name
-
-
-{-| Returns the hash `h` combined with a hash of `t`: a number from 1 to 7
-identifying the constructor, then its data in order, with child types hashed in
-turn.
-
-Everything `==` compares is mixed in, except that an arrow slot goes in as
-`Can.arrowSlotToInt` gives it, which gives some different slots the same
-number, such as an `Arrow` and `NoArrow`.
-
--}
-hashT : Int -> Can.Type Name -> Int
-hashT h t =
-    case t of
-        Can.TLambda slot a b ->
-            hashT (hashT (mix (mix h 1) (Can.arrowSlotToInt slot)) a) b
-
-        Can.TVar n ->
-            hashName (mix h 2) n
-
-        Can.TType home name args ->
-            List.foldl (\a acc -> hashT acc a) (hashName (hashHome (mix h 3) home) name) args
-
-        Can.TRecord fields ext ->
-            let
-                hf : Int
-                hf =
-                    Dict.foldl (\k (Can.FieldType i ft) acc -> hashT (mix (hashName acc k) i) ft) (mix h 4) fields
-            in
-            case ext of
-                Just e ->
-                    hashName (mix hf 1) e
-
-                Nothing ->
-                    mix hf 0
-
-        Can.TUnit ->
-            mix h 5
-
-        Can.TTuple a b cs ->
-            let
-                hab : Int
-                hab =
-                    hashT (hashT (mix h 6) a) b
-            in
-            case cs of
-                Just c ->
-                    hashT hab c
-
-                Nothing ->
-                    hab
-
-        Can.TAlias home name args at ->
-            let
-                ha : Int
-                ha =
-                    List.foldl (\( n, a ) acc -> hashT (hashName acc n) a) (hashName (hashHome (mix h 7) home) name) args
-            in
-            case at of
-                Can.Holey x ->
-                    hashT (mix ha 0) x
-
-                Can.Filled x ->
-                    hashT (mix ha 1) x
