@@ -1,7 +1,6 @@
 module Compiler.IR.Mono.Intern exposing
     ( Intern, empty, disabled, readOnly, size, entries
     , hashCons, widenSets
-    , eqExact
     )
 
 {-| Monomorphization builds the same `MonoType` structures over and over, and
@@ -20,8 +19,8 @@ Canonicalisation is by exact structure, `==`, never by comparable-key equality
 structures that differ: an `MVar _ CNumber` keys as `MInt`, and variable ids
 are erased. Sharing by key would hand back a type that keys the same but has a
 different shape. So two types whose only difference is an arrow labelled
-`LTop` in one and `LVar` in the other are two entries. The bucket hash is
-`Mono.specHashOf`, which equal structures always share; `==` decides.
+`LTop` in one and `LVar` in the other are two entries. The tables are `Kv`s,
+which hash a key with eco's value hash, consistent with `==`, and decide with `==`.
 
 Only composites are canonicalised: `MList`, `MTuple`, `MRecord`, `MCustom` and
 `MFunction`. Leaves and `MVar`s pass through unchanged. `hashCons` looks only
@@ -40,13 +39,12 @@ The table also memoises `widenSets`, the table-threading form of
 
 @docs Intern, empty, disabled, readOnly, size, entries
 @docs hashCons, widenSets
-@docs eqExact
 
 -}
 
 import Compiler.IR.Mono as Mono exposing (MonoType)
-import Data.HashMap as HashMap
 import Dict
+import Kv exposing (Kv)
 
 
 {-| A hash-consing table, in one of three modes, together with the memo of
@@ -65,58 +63,16 @@ is for a traversal with no table to use, and costs nothing per node.
 
 -}
 type Intern
-    = Intern (HashMap.HashMap Canon MonoType) (HashMap.HashMap MonoType MonoType)
-    | ReadOnly (HashMap.HashMap Canon MonoType) (HashMap.HashMap MonoType MonoType)
+    = Intern (Kv MonoType MonoType) (Kv MonoType MonoType)
+    | ReadOnly (Kv MonoType MonoType) (Kv MonoType MonoType)
     | Disabled
-
-
-{-| The key under which a canonical type is stored: the type itself, and, for a
-record, its fields in ascending name order.
-
-The field list lets a lookup compare a freshly built record against the stored
-one by walking the fresh record's fields in the same order, without a
-`Dict.get` per field. `fields` is `[]` for every type other than a record. A
-lookup in the table compares the bare type it was given against the stored
-keys.
-
--}
-type alias Canon =
-    { node : MonoType
-    , fields : List ( String, MonoType )
-    }
-
-
-{-| Builds the table key for a type.
--}
-canonOf : MonoType -> Canon
-canonOf mt =
-    case mt of
-        Mono.MRecord _ fields ->
-            { node = mt, fields = Dict.toList fields }
-
-        _ ->
-            { node = mt, fields = [] }
-
-
-{-| Returns the bucket hash of a key, the spec hash of its type.
--}
-canonHash : Canon -> Int
-canonHash c =
-    Mono.specHashOf c.node
-
-
-{-| Returns whether two keys hold exactly equal (`==`) types.
--}
-canonEq : Canon -> Canon -> Bool
-canonEq a b =
-    eqExactAgainst a.node b
 
 
 {-| An empty live table.
 -}
 empty : Intern
 empty =
-    Intern HashMap.empty HashMap.empty
+    Intern Kv.empty Kv.empty
 
 
 {-| A table that shares nothing: `hashCons` returns its input, and `widenSets`
@@ -161,10 +117,10 @@ size : Intern -> Int
 size intern =
     case intern of
         Intern m _ ->
-            HashMap.size m
+            Kv.size m
 
         ReadOnly m _ ->
-            HashMap.size m
+            Kv.size m
 
         Disabled ->
             0
@@ -237,167 +193,28 @@ registered on a miss.
 as it is instead of building a new wrapper.
 
 -}
-probe : MonoType -> HashMap.HashMap Canon MonoType -> HashMap.HashMap MonoType MonoType -> Intern -> ( MonoType, Intern )
+probe : MonoType -> Kv MonoType MonoType -> Kv MonoType MonoType -> Intern -> ( MonoType, Intern )
 probe mt m w intern =
-    case HashMap.getBy Mono.specHashOf eqExactAgainst mt m of
+    case Kv.get mt m of
         Just canonical ->
             ( canonical, intern )
 
         Nothing ->
-            ( mt, Intern (HashMap.insert canonHash canonEq (canonOf mt) mt m) w )
+            ( mt, Intern (Kv.insert mt mt m) w )
 
 
 {-| Looks a composite up in a read-only view's map `m`, returning the stored copy
 on a hit and the type as given on a miss. `intern` is returned unchanged
 either way.
 -}
-probeRO : MonoType -> HashMap.HashMap Canon MonoType -> Intern -> ( MonoType, Intern )
+probeRO : MonoType -> Kv MonoType MonoType -> Intern -> ( MonoType, Intern )
 probeRO mt m intern =
-    case HashMap.getBy Mono.specHashOf eqExactAgainst mt m of
+    case Kv.get mt m of
         Just canonical ->
             ( canonical, intern )
 
         Nothing ->
             ( mt, intern )
-
-
-{-| Returns whether two types are equal under `==`, the equality the table
-shares by.
-
-It answers as `==` does, not as `Mono.eqKeySpec` does, so types that differ
-only in an arrow's lambda set annotation, or only in a variable's id, are not
-equal.
-
-Test hook: no production code calls it. `MonoComparableKeyEncodingTest` checks
-through it that the private `eqExactAgainst`, which the table looks types up
-with, decides as `==` does.
-
--}
-eqExact : MonoType -> MonoType -> Bool
-eqExact a b =
-    eqExactAgainst a (canonOf b)
-
-
-{-| Returns whether type `a` is equal under `==` to the type stored in key `c`.
-
-It gives the same answer as `==`. A composite's stored hash is computed from
-its children's hashes, so equal types always have equal hashes and comparing
-the hashes first never rejects an equal pair. The remaining tests are the ones
-`==` makes, in a different order. A record's fields are compared in ascending
-name order against the key's field list, which compares contents as `==` on a
-`Dict` does, without walking the second dictionary.
-
-Children are compared with `==`, not with this function. That is fast when a
-child is the same object as the stored one, and still correct when it is an
-equal but separately built copy.
-
--}
-eqExactAgainst : MonoType -> Canon -> Bool
-eqExactAgainst a c =
-    case a of
-        Mono.MRecord ha fa ->
-            case c.node of
-                Mono.MRecord hb _ ->
-                    ha == hb && eqFieldsAgainst fa c.fields
-
-                _ ->
-                    False
-
-        Mono.MCustom ha homeA nameA argsA ->
-            case c.node of
-                Mono.MCustom hb homeB nameB argsB ->
-                    ha == hb && nameA == nameB && homeA == homeB && eqChildren argsA argsB
-
-                _ ->
-                    False
-
-        Mono.MFunction ha annoA argsA retA ->
-            case c.node of
-                Mono.MFunction hb annoB argsB retB ->
-                    ha == hb && annoA == annoB && retA == retB && eqChildren argsA argsB
-
-                _ ->
-                    False
-
-        Mono.MTuple ha xs ->
-            case c.node of
-                Mono.MTuple hb ys ->
-                    ha == hb && eqChildren (Mono.tupleToList xs) (Mono.tupleToList ys)
-
-                _ ->
-                    False
-
-        Mono.MList ha x ->
-            case c.node of
-                Mono.MList hb y ->
-                    ha == hb && x == y
-
-                _ ->
-                    False
-
-        _ ->
-            -- Leaves never reach a lookup, but `eqExact` can be given one.
-            a == c.node
-
-
-{-| Returns whether two lists of types have the same length and are equal
-element by element under `==`.
--}
-eqChildren : List MonoType -> List MonoType -> Bool
-eqChildren xs ys =
-    case xs of
-        [] ->
-            List.isEmpty ys
-
-        x :: restX ->
-            case ys of
-                y :: restY ->
-                    x == y && eqChildren restX restY
-
-                [] ->
-                    False
-
-
-{-| The remainder that marks a failed field comparison in `eqFieldsAgainst`.
-
-It is non-empty, so a fold that ends with it fails. Its one field is named
-`""`, which no record field is, so every later step of the fold meets a
-mismatch and returns it again.
-
--}
-failedFields : List ( String, MonoType )
-failedFields =
-    [ ( "", Mono.MUnit ) ]
-
-
-{-| Returns whether the fields of `fresh` are exactly the `stored` list, which is
-in ascending name order.
-
-Each of `fresh`'s fields, taken in ascending name order, must match the head of
-what remains of `stored`, and the fields are equal when nothing remains. Fewer
-fields in `fresh` leave a remainder; more find nothing left to match.
-
--}
-eqFieldsAgainst : Dict.Dict String MonoType -> List ( String, MonoType ) -> Bool
-eqFieldsAgainst fresh stored =
-    List.isEmpty (Dict.foldl eqFieldStep stored fresh)
-
-
-{-| Returns the rest of `remaining` when its head is field `name` with type `t`,
-and `failedFields` otherwise.
--}
-eqFieldStep : String -> MonoType -> List ( String, MonoType ) -> List ( String, MonoType )
-eqFieldStep name t remaining =
-    case remaining of
-        ( n, ct ) :: more ->
-            if n == name && ct == t then
-                more
-
-            else
-                failedFields
-
-        [] ->
-            failedFields
 
 
 {-| Returns the number of canonical structures plus the number of `widenSets`
@@ -412,10 +229,10 @@ entries : Intern -> Int
 entries intern =
     case intern of
         Intern m w ->
-            HashMap.size m + HashMap.size w
+            Kv.size m + Kv.size w
 
         ReadOnly m w ->
-            HashMap.size m + HashMap.size w
+            Kv.size m + Kv.size w
 
         Disabled ->
             0
@@ -445,7 +262,7 @@ widenSets monoType intern0 =
     -- Widening is a pure function of the input, so the memo is keyed on it.
     case intern0 of
         Intern _ w ->
-            case HashMap.get Mono.specHashOf widenEq monoType w of
+            case Kv.get monoType w of
                 Just widened ->
                     ( widened, intern0 )
 
@@ -461,17 +278,6 @@ widenSets monoType intern0 =
             widenSetsGo monoType intern0
 
 
-{-| The key equality of the `widenSets` memo, `==` on the input type.
-
-Two inputs that differ only in an arrow's annotation are therefore two memo
-entries, which both map to the same widened type.
-
--}
-widenEq : MonoType -> MonoType -> Bool
-widenEq a b =
-    a == b
-
-
 {-| Records in a live table's memo that `key` widens to `widened`. Any other
 table is returned unchanged.
 -}
@@ -479,7 +285,7 @@ putWiden : MonoType -> MonoType -> Intern -> Intern
 putWiden key widened intern =
     case intern of
         Intern m w ->
-            Intern m (HashMap.insert Mono.specHashOf widenEq key widened w)
+            Intern m (Kv.insert key widened w)
 
         _ ->
             intern

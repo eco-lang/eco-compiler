@@ -68,8 +68,9 @@ What the tests establish:
     of two and four elements, a record, a custom type and a function) and
     every form of arrow annotation (`LTop`, `LVar`, `LSet`, `LPartial`), so
     every arm of the encoder runs.
-  - On every pair, `Intern.eqExact` agrees with `==`, and on the record pairs
-    of `recordProbeCases` both give the expected answer.
+  - On every pair of composites, a live table files the two types as one
+    entry exactly when they are `==` (leaves are never filed), and on the record pairs of `recordProbeCases` it gives the
+    expected answer.
 
 Among what is not tested: `eqKeySpec` and `LPartial` beyond the soundness
 direction above; how well `layoutHashOf` discriminates; whether a hit returns
@@ -341,10 +342,11 @@ suite =
                 [ "MInt", "MFloat", "MBool", "MChar", "MString", "MUnit", "MVar CEcoValue", "MVar CNumber", "MList", "MTuple 2", "MTuple 3", "MRecord", "MCustom", "LTop", "LSet", "LVar", "LPartial" ]
                     |> List.filter (\tag -> not (List.member tag present))
                     |> Expect.equalLists []
-        , Test.test "K6: Intern.eqExact decides exactly (==) over the pair corpus" <|
+        , Test.test "K6: the table merges a pair of composites exactly when it is ==" <|
             \_ ->
                 pairs
-                    |> List.filter (\( a, b ) -> Intern.eqExact a b /= (a == b))
+                    |> List.filter (\( a, b ) -> consCount [ a ] == 1 && consCount [ b ] == 1)
+                    |> List.filter (\( a, b ) -> mergesPair a b /= (a == b))
                     |> List.map describePair
                     |> Expect.equalLists []
         , Test.test "K6: record probes are content-exact and shape-blind" <|
@@ -352,7 +354,7 @@ suite =
                 recordProbeCases
                     |> List.filter
                         (\( _, ( a, b ), expected ) ->
-                            not (Intern.eqExact a b == expected && (a == b) == expected)
+                            not (mergesPair a b == expected && (a == b) == expected)
                         )
                     |> List.map (\( label, _, _ ) -> label)
                     |> Expect.equalLists []
@@ -1017,3 +1019,19 @@ referenceHelper annoSensitive work acc =
                                 args
                     in
                     referenceHelper annoSensitive newWork (annoKey :: acc)
+
+
+{-| Returns the number of entries a live table holds after consing `ts`, in
+order: one per distinct composite, none for a leaf.
+-}
+consCount : List MonoType -> Int
+consCount ts =
+    Intern.size (List.foldl (\t i -> Tuple.second (Intern.hashCons t i)) Intern.empty ts)
+
+
+{-| Returns whether a live table files composites `a` and `b` as one entry:
+consing both adds no more entries than consing `a` alone.
+-}
+mergesPair : MonoType -> MonoType -> Bool
+mergesPair a b =
+    consCount [ a, b ] == consCount [ a ]
