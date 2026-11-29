@@ -18,7 +18,7 @@ module Compiler.IR.Mono exposing
     , hashChild, mCustom, mFunction
     , mList, mRecord, mTuple, monoTypeToDebugString, nodeType, overlayAnnotations
     , recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
-    , specHashOf, specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList
+    , specHashOf, specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList, specKeyType
     , specMapEmpty, specMapFoldl
     , specMapGet, specMapInsert, specMapIsEmpty, specMapRemove, specMapSingleton, specMapSize
     , specMapToList, specMapValues, stageParamTypes, stageReturnType, tkClassCall, tkClassCase
@@ -59,15 +59,18 @@ _packed hash_ in its first field: two hashes, each in `[0, 2^26)`, packed as
 layout hash times 2^26 plus spec hash. They are computed from the children's
 hashes when the type is built, so a composite must be built with `mList`,
 `mTuple`, `mRecord`, `mCustom` or `mFunction`. The constructors are exposed,
-so nothing prevents a hand-built `MList 0 t`, which carries a wrong hash and is
-silently missed by every hash-keyed map. There are two keys on `MonoType`. The
+so nothing prevents a hand-built `MList 0 t`, which carries a wrong hash, is
+not `==` to the same type built properly, and can be missed by every map keyed
+by a `MonoType`. There are two keys on `MonoType`. The
 _spec key_ (`eqKeySpec`, `specHashOf`, `toComparableMonoType`, and the
 `SpecMap` and `SpecKeyMap` maps) tells arrows apart by their lambda sets. The
 _layout key_ (`eqKeyLayout`, `layoutHashOf`, and the `LayoutMap` maps)
 ignores lambda sets. Both keys treat `MVar _ CNumber` as `MInt`, treat every
 `MVar _ CEcoValue` alike whatever its id, and ignore a ⊤'s provenance code.
 Types with equal keys have equal hashes, but not the other way round, so every
-hash hit is confirmed with the key equality. `==` is finer than either key.
+hash hit is confirmed with the key equality. `==` is finer than either key. The
+maps key a `Kv` by a projection of the type (`specKeyOf`, `layoutKeyOf`), a
+type normalized so that `==` on projections is exactly the key equality.
 
 The second is lambda sets. Every arrow of a function type carries a
 `LambdaSetAnno` saying which function values can flow through it, so that a
@@ -111,7 +114,7 @@ made.
 @docs hashChild, mCustom, mFunction
 @docs mList, mRecord, mTuple, monoTypeToDebugString, nodeType, overlayAnnotations
 @docs recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
-@docs specHashOf, specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList
+@docs specHashOf, specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList, specKeyType
 @docs specMapEmpty, specMapFoldl
 @docs specMapGet, specMapInsert, specMapIsEmpty, specMapRemove, specMapSingleton, specMapSize
 @docs specMapToList, specMapValues, stageParamTypes, stageReturnType, tkClassCall, tkClassCase
@@ -132,10 +135,8 @@ import Compiler.Core.TypeIds as TypeIds exposing (MVarId)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.DecisionTree.Test as DT
 import Data.BitSet as BitSet exposing (BitSet)
-import Data.HashMap as HashMap
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
-import Eco.Hash
 import Hash exposing (Hashed)
 import Kv exposing (Kv)
 
@@ -495,11 +496,12 @@ leafKeyTag mt =
 the spec hash.
 
 It must never separate two annotations that the spec key treats as one
-(`toComparableFragments`, `annoKeyEq`). If it did, two types with one key would
-land in different buckets of a spec-keyed map, the key equality would never
-compare them, and the map would hold two entries for one key. Nothing in the
+(`toComparableFragments`, `annoKeyEq`). If it did, two types with one spec
+key would have different spec hashes, breaking what `specHashOf` promises; a
+table that bucketed on it would hold two entries for one key. Nothing in the
 types catches this. Merging two annotations that the key separates costs only a
-bucket collision.
+bucket collision. (The spec-keyed maps here do not bucket on it: they key a
+`Kv` by `specKeyOf`, whose `==` is exact.)
 
 So every ⊤ hashes alike, whatever its provenance code; `LVar n` hashes by `n`,
 not as ⊤; and `LPartial xs` hashes as `LSet xs`.
@@ -710,7 +712,8 @@ mFunction anno args ret =
 
 {-| Returns whether two types have the same spec key, the key that tells arrows
 apart by their lambda sets. It builds nothing and stops at the first
-difference, and it is what confirms a hit in a spec-keyed map.
+difference. The spec-keyed maps do not call it: they compare `specKeyOf`
+projections with `==`, which agrees with it exactly.
 
 It is meant to agree with comparing `toComparableMonoType` strings, and it
 does except in two cases. An `LPartial` arrow in a pair of types that are not
@@ -728,7 +731,8 @@ eqKeySpec a b =
 
 
 {-| Returns whether two types have the same layout key, the key that ignores
-lambda sets. It is what confirms a hit in a layout-keyed map.
+lambda sets. The layout-keyed maps do not call it: they compare `layoutKeyOf`
+projections with `==`, which agrees with it exactly.
 
 `eqLayout` also ignores lambda sets but is finer than this: it compares leaves
 with `==`, so it tells apart `MVar` ids, and `MVar _ CNumber` from `MInt`,
@@ -871,49 +875,414 @@ two types that differ only in the annotations on their arrows are one key.
 It is opaque, and so are `SpecMap` and `SpecKeyMap`: each is built and read only
 with its own family of functions (`layoutMap*` here), so a layout-keyed map
 cannot be read with the spec key by mistake. Under the hood each is a
-`Data.HashMap`, hashed with `layoutHashOf` and confirmed with `eqKeyLayout`.
+`KeyedTable`: a `Kv` keyed by the `Hashed` projection of the key type,
+`layoutKeyOf` here, which is `==` for two types exactly when `eqKeyLayout`
+holds between them.
 
 -}
 type LayoutMap v
-    = LayoutMap (HashMap.HashMap MonoType v)
+    = LayoutMap (KeyedTable (Hashed MonoType) MonoType v)
 
 
 {-| A table keyed by `MonoType` under the spec key, which tells arrows apart by
 their lambda sets, as `toComparableMonoType` does. Build and read it with the
-`specMap*` functions; it is hashed with `specHashOf` and confirmed with
-`eqKeySpec`.
+`specMap*` functions; it is a `KeyedTable` keyed by `specKeyOf`, which is `==`
+for two types exactly when `eqKeySpec` holds between them.
 -}
 type SpecMap v
-    = SpecMap (HashMap.HashMap MonoType v)
+    = SpecMap (KeyedTable (Hashed MonoType) MonoType v)
+
+
+{-| The store under the three `MonoType`-keyed maps: a `Kv` keyed by a
+projection `pk` of each key, whose `==` is the map's key equality, holding for
+each entry the key it was first inserted with (`k`), its value, and a sequence
+number.
+
+The `Int` is the next sequence number. Every insert takes one, and an insert
+that replaces the value of a key already present keeps the entry's own number
+and stored key, so sorting the entries on their numbers gives insertion order,
+a key removed and inserted again counting as new. A `Kv` iterates in hash
+order, so every iteration sorts.
+
+-}
+type KeyedTable pk k v
+    = KeyedTable Int (Kv pk (KeyedEntry k v))
+
+
+{-| One entry of a `KeyedTable`: its sequence number, the key it was first
+inserted with, and its value.
+-}
+type KeyedEntry k v
+    = KeyedEntry Int k v
+
+
+{-| The empty table.
+-}
+tableEmpty : KeyedTable pk k v
+tableEmpty =
+    KeyedTable 0 Kv.empty
+
+
+{-| Returns the value stored under the projected key `pk`, if any.
+-}
+tableGet : pk -> KeyedTable pk k v -> Maybe v
+tableGet pk (KeyedTable _ kv) =
+    case Kv.get pk kv of
+        Just (KeyedEntry _ _ v) ->
+            Just v
+
+        Nothing ->
+            Nothing
+
+
+{-| Returns whether a value is stored under the projected key `pk`.
+-}
+tableMember : pk -> KeyedTable pk k v -> Bool
+tableMember pk (KeyedTable _ kv) =
+    Kv.member pk kv
+
+
+{-| Stores `value` under the projected key `pk` of `key`. If the key is already
+present, only its value is replaced: the stored key and its place in insertion
+order stay as they were.
+-}
+tableInsert : pk -> k -> v -> KeyedTable pk k v -> KeyedTable pk k v
+tableInsert pk key value (KeyedTable nextSeq kv) =
+    KeyedTable (nextSeq + 1)
+        (Kv.update pk
+            (\old ->
+                case old of
+                    Just (KeyedEntry seq storedKey _) ->
+                        Just (KeyedEntry seq storedKey value)
+
+                    Nothing ->
+                        Just (KeyedEntry nextSeq key value)
+            )
+            kv
+        )
+
+
+{-| Removes the entry under the projected key `pk`, if any.
+-}
+tableRemove : pk -> KeyedTable pk k v -> KeyedTable pk k v
+tableRemove pk (KeyedTable nextSeq kv) =
+    KeyedTable nextSeq (Kv.remove pk kv)
+
+
+{-| The number of entries.
+-}
+tableSize : KeyedTable pk k v -> Int
+tableSize (KeyedTable _ kv) =
+    Kv.size kv
+
+
+{-| Returns whether the table has no entries.
+-}
+tableIsEmpty : KeyedTable pk k v -> Bool
+tableIsEmpty (KeyedTable _ kv) =
+    Kv.isEmpty kv
+
+
+{-| Returns every entry in insertion order, by sorting on the sequence numbers.
+-}
+tableEntries : KeyedTable pk k v -> List (KeyedEntry k v)
+tableEntries (KeyedTable _ kv) =
+    Kv.foldl (\_ entry acc -> entry :: acc) [] kv
+        |> List.sortBy (\(KeyedEntry seq _ _) -> seq)
+
+
+{-| Folds `step` over the stored keys and values in insertion order.
+-}
+tableFoldl : (k -> v -> b -> b) -> b -> KeyedTable pk k v -> b
+tableFoldl step init table =
+    List.foldl (\(KeyedEntry _ k v) acc -> step k v acc) init (tableEntries table)
+
+
+{-| Applies `f` to every value, with its stored key. Keys and order are
+unchanged.
+-}
+tableMap : (k -> a -> b) -> KeyedTable pk k a -> KeyedTable pk k b
+tableMap f (KeyedTable nextSeq kv) =
+    KeyedTable nextSeq (Kv.map (\_ (KeyedEntry seq k v) -> KeyedEntry seq k (f k v)) kv)
+
+
+{-| Returns the stored keys and values in insertion order.
+-}
+tableToList : KeyedTable pk k v -> List ( k, v )
+tableToList table =
+    List.map (\(KeyedEntry _ k v) -> ( k, v )) (tableEntries table)
+
+
+{-| Returns the values in insertion order.
+-}
+tableValues : KeyedTable pk k v -> List v
+tableValues table =
+    List.map (\(KeyedEntry _ _ v) -> v) (tableEntries table)
+
+
+{-| What normalizing a type to a map key gave: the type is already its own
+key (`KeySame`), its key is another type (`KeyChanged`), or, under the spec key
+only, it has an `LPartial` arrow and is its own key unnormalized
+(`KeyPartial`, see `specKeyOf`).
+-}
+type KeyNorm
+    = KeySame
+    | KeyChanged MonoType
+    | KeyPartial
+
+
+{-| The ⊤ every normalized key carries in place of any ⊤ (spec key) or of any
+annotation (layout key).
+-}
+keyTop : LambdaSetAnno
+keyTop =
+    LTop tkPoison
+
+
+{-| Returns the layout key of a type, as a `Hashed` value: the type with
+every arrow annotation replaced by `keyTop`, every `MVar _ CNumber` by `MInt`
+and every `MVar _ CEcoValue` given the id `firstMVarId`, rebuilt with the smart
+constructors. Two types have `==` layout keys exactly when `eqKeyLayout` holds
+between them. A type that is already its own key is returned as it is, which
+allocates nothing.
+-}
+layoutKeyOf : MonoType -> Hashed MonoType
+layoutKeyOf t =
+    case normKey False t of
+        KeyChanged k ->
+            hashChild k
+
+        _ ->
+            hashChild t
+
+
+{-| Returns the spec key of a type, as a `Hashed` value: the type with every
+⊤ given the provenance code of `keyTop`, every `MVar _ CNumber` replaced by
+`MInt` and every `MVar _ CEcoValue` given the id `firstMVarId`, rebuilt with
+the smart constructors; `LVar` and `LSet` annotations are kept.
+
+A type with an `LPartial` arrow anywhere is its own key, unnormalized, because
+`eqKeySpec` matches such a type only to a `==` type (`annoKeyEq` has no
+`LPartial` case, so the walk fails and only the `==` test can succeed). Such a
+key still contains its `LPartial`, so it is never `==` to a normalized key,
+which contains none.
+
+-}
+specKeyOf : MonoType -> Hashed MonoType
+specKeyOf t =
+    case normKey True t of
+        KeyChanged k ->
+            hashChild k
+
+        _ ->
+            hashChild t
+
+
+{-| Normalizes a type to its spec key (`annoSensitive` is `True`) or its
+layout key (`False`), as `layoutKeyOf` and `specKeyOf` describe.
+-}
+normKey : Bool -> MonoType -> KeyNorm
+normKey annoSensitive t =
+    case t of
+        MVar id constraint ->
+            case constraint of
+                CNumber ->
+                    KeyChanged MInt
+
+                CEcoValue ->
+                    if id == TypeIds.firstMVarId then
+                        KeySame
+
+                    else
+                        KeyChanged (MVar TypeIds.firstMVarId CEcoValue)
+
+        MList _ x ->
+            case normKey annoSensitive (Hash.value x) of
+                KeyChanged inner ->
+                    KeyChanged (mList inner)
+
+                other ->
+                    other
+
+        MTuple _ shape ->
+            let
+                elems =
+                    tupleToList shape
+
+                results =
+                    List.map (\x -> normKey annoSensitive (Hash.value x)) elems
+            in
+            fromNormRank (normRankList results 0)
+                (\() ->
+                    case List.map2 keyOr elems results of
+                        [ a, b ] ->
+                            mTuple (T2 a b)
+
+                        [ a, b, c ] ->
+                            mTuple (T3 a b c)
+
+                        _ ->
+                            -- Unreachable: a tuple has two or three elements.
+                            t
+                )
+
+        MRecord _ fields ->
+            let
+                results =
+                    Dict.map (\_ x -> normKey annoSensitive (Hash.value x)) fields
+
+                rank =
+                    Dict.foldl (\_ r acc -> max (normRank r) acc) 0 results
+            in
+            fromNormRank rank
+                (\() ->
+                    mRecord
+                        (Dict.map
+                            (\name x ->
+                                case Dict.get name results of
+                                    Just r ->
+                                        keyOr x r
+
+                                    Nothing ->
+                                        Hash.value x
+                            )
+                            fields
+                        )
+                )
+
+        MCustom _ home name args ->
+            let
+                results =
+                    List.map (\x -> normKey annoSensitive (Hash.value x)) args
+            in
+            fromNormRank (normRankList results 0)
+                (\() -> mCustom home name (List.map2 keyOr args results))
+
+        MFunction _ anno args ret ->
+            let
+                ( annoRank, keyAnno ) =
+                    normAnno annoSensitive anno
+
+                argResults =
+                    List.map (\x -> normKey annoSensitive (Hash.value x)) args
+
+                retResult =
+                    normKey annoSensitive (Hash.value ret)
+            in
+            fromNormRank (normRankList argResults (max annoRank (normRank retResult)))
+                (\() -> mFunction keyAnno (List.map2 keyOr args argResults) (keyOr ret retResult))
+
+        _ ->
+            KeySame
+
+
+{-| Normalizes an arrow annotation, returning its rank (as `normRank`) and the
+annotation the key carries. The layout key replaces every annotation with
+`keyTop`. The spec key gives every ⊤ the code of `keyTop`, keeps `LVar` and
+`LSet`, and gives an `LPartial` rank 2.
+-}
+normAnno : Bool -> LambdaSetAnno -> ( Int, LambdaSetAnno )
+normAnno annoSensitive anno =
+    if not annoSensitive then
+        if anno == keyTop then
+            ( 0, anno )
+
+        else
+            ( 1, keyTop )
+
+    else
+        case anno of
+            LTop _ ->
+                if anno == keyTop then
+                    ( 0, anno )
+
+                else
+                    ( 1, keyTop )
+
+            LPartial _ ->
+                ( 2, anno )
+
+            _ ->
+                ( 0, anno )
+
+
+{-| Ranks a `KeyNorm`: 0 for `KeySame`, 1 for `KeyChanged`, 2 for
+`KeyPartial`. A node's rank is the highest of its own and its children's.
+-}
+normRank : KeyNorm -> Int
+normRank r =
+    case r of
+        KeySame ->
+            0
+
+        KeyChanged _ ->
+            1
+
+        KeyPartial ->
+            2
+
+
+{-| The highest of `acc` and the ranks of `results`.
+-}
+normRankList : List KeyNorm -> Int -> Int
+normRankList results acc =
+    List.foldl (\r m -> max (normRank r) m) acc results
+
+
+{-| The `KeyNorm` of a node of rank `rank`, calling `rebuild` only for rank 1.
+-}
+fromNormRank : Int -> (() -> MonoType) -> KeyNorm
+fromNormRank rank rebuild =
+    if rank == 0 then
+        KeySame
+
+    else if rank == 1 then
+        KeyChanged (rebuild ())
+
+    else
+        KeyPartial
+
+
+{-| The key of child `x` given its `KeyNorm`: the changed type, or the child
+itself.
+-}
+keyOr : Hashed MonoType -> KeyNorm -> MonoType
+keyOr x r =
+    case r of
+        KeyChanged k ->
+            k
+
+        _ ->
+            Hash.value x
 
 
 {-| An empty layout-keyed map.
 -}
 layoutMapEmpty : LayoutMap v
 layoutMapEmpty =
-    LayoutMap HashMap.empty
+    LayoutMap tableEmpty
 
 
 {-| Returns the value stored under the layout key of `key`, if any.
 -}
 layoutMapGet : MonoType -> LayoutMap v -> Maybe v
 layoutMapGet key (LayoutMap m) =
-    HashMap.get layoutHashOf eqKeyLayout key m
+    tableGet (layoutKeyOf key) m
 
 
 {-| Returns whether a value is stored under the layout key of `key`.
 -}
 layoutMapMember : MonoType -> LayoutMap v -> Bool
 layoutMapMember key (LayoutMap m) =
-    HashMap.member layoutHashOf eqKeyLayout key m
+    tableMember (layoutKeyOf key) m
 
 
 {-| Returns the map with `value` stored under the layout key of `key`, replacing
-any value already there.
+any value already there (the key first stored is kept).
 -}
 layoutMapInsert : MonoType -> v -> LayoutMap v -> LayoutMap v
 layoutMapInsert key value (LayoutMap m) =
-    LayoutMap (HashMap.insert layoutHashOf eqKeyLayout key value m)
+    LayoutMap (tableInsert (layoutKeyOf key) key value m)
 
 
 {-| Folds `step` over the entries of a layout-keyed map, in insertion order, a
@@ -921,14 +1290,14 @@ key removed and inserted again counting as new.
 -}
 layoutMapFoldl : (MonoType -> v -> b -> b) -> b -> LayoutMap v -> b
 layoutMapFoldl step init (LayoutMap m) =
-    HashMap.foldl step init m
+    tableFoldl step init m
 
 
 {-| Returns the map with each value replaced by `f` of its key and value.
 -}
 layoutMapMap : (MonoType -> a -> b) -> LayoutMap a -> LayoutMap b
 layoutMapMap f (LayoutMap m) =
-    LayoutMap (HashMap.map f m)
+    LayoutMap (tableMap f m)
 
 
 {-| Returns the values of a layout-keyed map, in insertion order, a key
@@ -936,27 +1305,28 @@ removed and inserted again counting as new.
 -}
 layoutMapValues : LayoutMap v -> List v
 layoutMapValues (LayoutMap m) =
-    HashMap.values m
+    tableValues m
 
 
 {-| The number of entries of a layout-keyed map.
 -}
 layoutMapSize : LayoutMap v -> Int
 layoutMapSize (LayoutMap m) =
-    HashMap.size m
+    tableSize m
 
 
 {-| Returns whether a layout-keyed map has no entries.
 -}
 layoutMapIsEmpty : LayoutMap v -> Bool
 layoutMapIsEmpty (LayoutMap m) =
-    HashMap.isEmpty m
+    tableIsEmpty m
 
 
 {-| A set of types under the layout key: a `LayoutMap` with nothing stored.
-Membership costs a hash of the type (read off the type, not built) and an
-`eqKeyLayout` on a collision, where a `Set String` of
-`toComparableLayoutType` keys builds the whole key string each time.
+Membership costs a projection of the type to its layout key (`layoutKeyOf`,
+which allocates only for a type that is not its own key) and a `Kv` lookup,
+where a `Set String` of `toComparableLayoutType` keys builds the whole key
+string each time.
 -}
 type alias LayoutSet =
     LayoutMap ()
@@ -1008,87 +1378,52 @@ layoutSetSize =
     layoutMapSize
 
 
-{-| Returns a hash of a global, for tables keyed by globals. Equal globals have
-equal hashes.
-
-The definition or field name is hashed character by character; the module's
-author, project and module name enter only by their lengths, so building the
-hash walks one short string.
-
--}
-globalHash : Global -> Int
-globalHash g =
-    case g of
-        Global (ModuleName.Canonical ( author, project ) modName) name ->
-            mixHash
-                (mixHash
-                    (mixHash (mixHash 21 (String.length author)) (String.length project))
-                    (String.length modName)
-                )
-                (stringHash name)
-
-        Accessor name ->
-            mixHash 22 (stringHash name)
-
-
-{-| Returns the narrow hash of `s` from `Eco.Hash.stringWithSeed`, with seed 23.
--}
-stringHash : String -> Int
-stringHash s =
-    Eco.Hash.stringWithSeed 23 s
-
-
 {-| A table keyed by `SpecKey`. Two keys are the same entry when their globals are
 `==` and their types have the same spec key, so two arrows that differ only in
 their lambda sets give different entries. It is opaque, built and read with the
-`specKeyMap*` functions only.
+`specKeyMap*` functions only. It is a `KeyedTable` keyed by the global paired
+with `specKeyOf` of the type, which is `==` exactly when the globals are `==`
+and `eqKeySpec` holds between the types.
 -}
 type SpecKeyMap v
-    = SpecKeyMap (HashMap.HashMap SpecKey v)
+    = SpecKeyMap (KeyedTable ( Global, Hashed MonoType ) SpecKey v)
 
 
-{-| Returns the hash of a `SpecKey`, from the hash of its global and the spec hash
-of its type.
+{-| Returns the projected key of a `SpecKey`: its global and the spec key of
+its type.
 -}
-specKeyHash : SpecKey -> Int
-specKeyHash (SpecKey global monoType) =
-    mixHash (globalHash global) (specHashOf monoType)
-
-
-{-| Returns whether two `SpecKey`s are the same entry of a `SpecKeyMap`.
--}
-specKeyEq : SpecKey -> SpecKey -> Bool
-specKeyEq (SpecKey g1 t1) (SpecKey g2 t2) =
-    g1 == g2 && eqKeySpec t1 t2
+specKeyKey : SpecKey -> ( Global, Hashed MonoType )
+specKeyKey (SpecKey global monoType) =
+    ( global, specKeyOf monoType )
 
 
 {-| An empty map keyed by `SpecKey`.
 -}
 specKeyMapEmpty : SpecKeyMap v
 specKeyMapEmpty =
-    SpecKeyMap HashMap.empty
+    SpecKeyMap tableEmpty
 
 
 {-| Returns the value stored under `key`, if any.
 -}
 specKeyMapGet : SpecKey -> SpecKeyMap v -> Maybe v
 specKeyMapGet key (SpecKeyMap m) =
-    HashMap.get specKeyHash specKeyEq key m
+    tableGet (specKeyKey key) m
 
 
 {-| Returns the map with `value` stored under `key`, replacing any value already
-there.
+there (the key first stored is kept).
 -}
 specKeyMapInsert : SpecKey -> v -> SpecKeyMap v -> SpecKeyMap v
 specKeyMapInsert key value (SpecKeyMap m) =
-    SpecKeyMap (HashMap.insert specKeyHash specKeyEq key value m)
+    SpecKeyMap (tableInsert (specKeyKey key) key value m)
 
 
 {-| Returns whether a map keyed by `SpecKey` has no entries.
 -}
 specKeyMapIsEmpty : SpecKeyMap v -> Bool
 specKeyMapIsEmpty (SpecKeyMap m) =
-    HashMap.isEmpty m
+    tableIsEmpty m
 
 
 {-| Returns the entries of a map keyed by `SpecKey`, in insertion order.
@@ -1099,43 +1434,43 @@ Test hook: no production code builds output from it.
 -}
 specKeyMapToList : SpecKeyMap v -> List ( SpecKey, v )
 specKeyMapToList (SpecKeyMap m) =
-    HashMap.toList m
+    tableToList m
 
 
 {-| An empty spec-keyed map.
 -}
 specMapEmpty : SpecMap v
 specMapEmpty =
-    SpecMap HashMap.empty
+    SpecMap tableEmpty
 
 
 {-| Returns the value stored under the spec key of `key`, if any.
 -}
 specMapGet : MonoType -> SpecMap v -> Maybe v
 specMapGet key (SpecMap m) =
-    HashMap.get specHashOf eqKeySpec key m
+    tableGet (specKeyOf key) m
 
 
 {-| Returns the map with `value` stored under the spec key of `key`, replacing any
-value already there.
+value already there (the key first stored is kept).
 -}
 specMapInsert : MonoType -> v -> SpecMap v -> SpecMap v
 specMapInsert key value (SpecMap m) =
-    SpecMap (HashMap.insert specHashOf eqKeySpec key value m)
+    SpecMap (tableInsert (specKeyOf key) key value m)
 
 
 {-| Returns the number of entries in a spec-keyed map.
 -}
 specMapSize : SpecMap v -> Int
 specMapSize (SpecMap m) =
-    HashMap.size m
+    tableSize m
 
 
 {-| Returns whether a spec-keyed map has no entries.
 -}
 specMapIsEmpty : SpecMap v -> Bool
 specMapIsEmpty (SpecMap m) =
-    HashMap.isEmpty m
+    tableIsEmpty m
 
 
 {-| Folds `step` over the entries of a spec-keyed map, in insertion order, a key
@@ -1143,14 +1478,14 @@ removed and inserted again counting as new.
 -}
 specMapFoldl : (MonoType -> v -> b -> b) -> b -> SpecMap v -> b
 specMapFoldl step init (SpecMap m) =
-    HashMap.foldl step init m
+    tableFoldl step init m
 
 
 {-| Returns the map without the entry stored under the spec key of `key`.
 -}
 specMapRemove : MonoType -> SpecMap v -> SpecMap v
 specMapRemove key (SpecMap m) =
-    SpecMap (HashMap.remove specHashOf eqKeySpec key m)
+    SpecMap (tableRemove (specKeyOf key) m)
 
 
 {-| Builds a spec-keyed map holding one entry.
@@ -1165,7 +1500,7 @@ removed and inserted again counting as new.
 -}
 specMapToList : SpecMap v -> List ( MonoType, v )
 specMapToList (SpecMap m) =
-    HashMap.toList m
+    tableToList m
 
 
 {-| Returns the values of a spec-keyed map, in insertion order, a key
@@ -1173,7 +1508,7 @@ removed and inserted again counting as new.
 -}
 specMapValues : SpecMap v -> List v
 specMapValues (SpecMap m) =
-    HashMap.values m
+    tableValues m
 
 
 
@@ -3985,6 +4320,146 @@ between them; `eqKeySpec` tells them apart.
 toComparableMonoType : MonoType -> String
 toComparableMonoType monoType =
     String.concat (toComparableFragments True monoType [])
+
+
+{-| Returns the representative of a type's spec key string: two types get `==`
+representatives exactly when `toComparableMonoType` writes them alike, except
+for the record ambiguity that function's docstring describes, which the
+representatives keep apart. A table keyed by `hashChild (specKeyType t)` in a
+`Kv` therefore holds one entry per spec key string without building the string.
+
+It makes the merges the string makes and no others: `MVar _ CNumber` becomes
+`MInt`; every `MVar _ CEcoValue` gets the id `TypeIds.firstMVarId`; every ⊤
+becomes `topWiden`; and `LPartial xs` becomes `LSet xs`. A type needing none of
+them is returned as it is, so it keeps its hash slot and nothing is built; a
+composite that is rebuilt is built with the smart constructors, and its
+unchanged children are passed through as they are.
+
+-}
+specKeyType : MonoType -> MonoType
+specKeyType monoType =
+    case specKeyTypeChanged monoType of
+        Just normalized ->
+            normalized
+
+        Nothing ->
+            monoType
+
+
+{-| Returns `specKeyType` of a type, or `Nothing` when that is the type itself.
+-}
+specKeyTypeChanged : MonoType -> Maybe MonoType
+specKeyTypeChanged monoType =
+    case monoType of
+        MVar id constraint ->
+            case constraint of
+                CNumber ->
+                    Just MInt
+
+                CEcoValue ->
+                    if id == TypeIds.firstMVarId then
+                        Nothing
+
+                    else
+                        Just (MVar TypeIds.firstMVarId CEcoValue)
+
+        MList _ inner ->
+            Maybe.map mList (specKeyTypeChanged (Hash.value inner))
+
+        MTuple _ elems ->
+            case specKeyChildrenChanged (tupleToList elems) of
+                Nothing ->
+                    Nothing
+
+                Just elems1 ->
+                    case elems1 of
+                        [ a, b ] ->
+                            Just (mTuple (T2 a b))
+
+                        [ a, b, c ] ->
+                            Just (mTuple (T3 a b c))
+
+                        _ ->
+                            Nothing
+
+        MRecord _ fields ->
+            if Dict.foldl (\_ t changed -> changed || specKeyTypeChanged (Hash.value t) /= Nothing) False fields then
+                Just (mRecord (Dict.map (\_ t -> specKeyType (Hash.value t)) fields))
+
+            else
+                Nothing
+
+        MCustom _ home name args ->
+            Maybe.map (mCustom home name) (specKeyChildrenChanged args)
+
+        MFunction _ anno args ret ->
+            let
+                anno1 =
+                    specKeyAnno anno
+
+                argsChanged =
+                    specKeyChildrenChanged args
+
+                retChanged =
+                    specKeyTypeChanged (Hash.value ret)
+            in
+            if anno1 == anno && argsChanged == Nothing && retChanged == Nothing then
+                Nothing
+
+            else
+                Just
+                    (mFunction anno1
+                        (Maybe.withDefault (List.map Hash.value args) argsChanged)
+                        (Maybe.withDefault (Hash.value ret) retChanged)
+                    )
+
+        _ ->
+            Nothing
+
+
+{-| Returns `specKeyType` of each child, or `Nothing` when that is every child
+itself.
+-}
+specKeyChildrenChanged : List (Hashed MonoType) -> Maybe (List MonoType)
+specKeyChildrenChanged children =
+    case children of
+        [] ->
+            Nothing
+
+        child :: rest ->
+            case specKeyTypeChanged (Hash.value child) of
+                Just child1 ->
+                    case specKeyChildrenChanged rest of
+                        Just rest1 ->
+                            Just (child1 :: rest1)
+
+                        Nothing ->
+                            Just (child1 :: List.map Hash.value rest)
+
+                Nothing ->
+                    case specKeyChildrenChanged rest of
+                        Just rest1 ->
+                            Just (Hash.value child :: rest1)
+
+                        Nothing ->
+                            Nothing
+
+
+{-| Returns the representative of an arrow annotation in the spec key string:
+`topWiden` for every ⊤, `LSet xs` for `LPartial xs`, and the annotation itself
+otherwise.
+-}
+specKeyAnno : LambdaSetAnno -> LambdaSetAnno
+specKeyAnno anno =
+    case anno of
+        LTop _ ->
+            topWiden
+
+        LPartial members ->
+            LSet members
+
+        _ ->
+            anno
 
 
 {-| Returns the layout key of a type as a string: `toComparableMonoType` with

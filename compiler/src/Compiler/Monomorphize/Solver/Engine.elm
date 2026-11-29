@@ -5,7 +5,7 @@ module Compiler.Monomorphize.Solver.Engine exposing
     , freshStore, resetItem
     , mvarIdKey, pointKey
     , GlobalRef, globalIdOf, globalRef, mintGlobalId, nodeOf, nodeOfMono, nodeOfId, nodeGlobals, annotationOf, annotationOfId, lssSignatureOf, putLssSignature
-    , AliasKey, AliasVerdict(..), ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, MemberSource(..), MonoMemo, NodeResolution, NumberInstance, NumberMultiEntry, QEntry(..), QPre(..), QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, consS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, harvestSuperTableExcept, insertVar, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, markFlexCtorSpec, memberIdFor, memberTokens, membersClass, memoizedSignatureTrivial, mixTag, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
+    , AliasKey, AliasVerdict(..), ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey(..), KeyQualifier(..), MemberKey(..), MemberSource(..), MonoMemo, NodeResolution, NumberInstance, NumberMultiEntry, QEntry(..), QPre(..), QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, consS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, harvestSuperTableExcept, insertVar, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, markFlexCtorSpec, memberIdFor, memberKeyToString, memberTokens, membersClass, memoizedSignatureTrivial, mixTag, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
     )
 
 {-| The state the solver-based monomorphizer threads through all of its work,
@@ -49,7 +49,8 @@ cannot.
 type carries a _lambda set_: the function values that can reach that position.
 Each such value is a _member_, named by an integer _member id_. Member ids come
 from one supply, `nextMemberId`, and one key table, `LssMemberTable.byKey`, so
-minting a member is get-or-create on its key. The key forms are:
+minting a member is get-or-create on its key, a `MemberKey`. The key forms,
+written as the strings `memberKeyToString` renders them, are:
 
   - `g|<global>`, a reference to a global function, and `c|<global>`, a
     constructor used as a value. These are _provisional_: when a set is read
@@ -80,7 +81,7 @@ always. Two fields of `LssStats` are also read by the engine (see `LssStats`).
 @docs freshStore, resetItem
 @docs mvarIdKey, pointKey
 @docs GlobalRef, globalIdOf, globalRef, mintGlobalId, nodeOf, nodeOfMono, nodeOfId, nodeGlobals, annotationOf, annotationOfId, lssSignatureOf, putLssSignature
-@docs AliasKey, AliasVerdict, ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, MemberSource, MonoMemo, NodeResolution, NumberInstance, NumberMultiEntry, QEntry, QPre, QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, consS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, harvestSuperTableExcept, insertVar, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, markFlexCtorSpec, memberIdFor, memberTokens, membersClass, memoizedSignatureTrivial, mixTag, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
+@docs AliasKey, AliasVerdict, ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey, KeyQualifier, MemberKey, MemberSource, MonoMemo, NodeResolution, NumberInstance, NumberMultiEntry, QEntry, QPre, QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, consS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, harvestSuperTableExcept, insertVar, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, markFlexCtorSpec, memberIdFor, memberKeyToString, memberTokens, membersClass, memoizedSignatureTrivial, mixTag, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
 
 -}
 
@@ -104,7 +105,7 @@ import Data.BitSet as BitSet exposing (BitSet)
 import Data.NonEmptyList as NE
 import Data.Set as EverySet
 import Dict as CoreDict exposing (Dict)
-import Hash
+import Hash exposing (Hashed)
 import Kv exposing (Kv)
 import System.Crash as Crash
 
@@ -432,9 +433,116 @@ type MemberSource
     | SourcePap TOpt.Global Int
 
 
+{-| The key a member is interned under in `LssMemberTable.byKey`, one
+constructor per key form of the module docstring.
+
+`KeyGlobal` is `g|<global>` and `KeyCtor` is `c|<global>`, the provisional
+forms. `KeyGround` is `g|<global>|<qualifier>`, a ground member and a
+definition's root lambda. `KeyKernel` is `k|<home>.<name>`, `KeyAccessor` is
+`a|<field>`, and `KeyPap` is `p|<global>|<n>`. `KeyLambda` is a lambda
+instance: its family key followed by its capture signature, `|c:<sig>`, when
+the signature is not empty.
+
+Two keys are one entry exactly when they are `==`, which is when their strings
+(`memberKeyToString`) are equal, given that a type in a `KeyQualifier` is
+built by `specWidenedKeyOf` (see `Mono.specKeyType` for the one theoretical
+difference, in record types). Hashing a key reads the stored hash of its type
+and builds no string.
+
+-}
+type MemberKey
+    = KeyGlobal TOpt.Global
+    | KeyCtor TOpt.Global
+    | KeyGround TOpt.Global KeyQualifier
+    | KeyKernel String String
+    | KeyAccessor String
+    | KeyPap TOpt.Global Int
+    | KeyLambda FamilyKey String
+
+
+{-| The family key of a lambda instance, `l|<raw>|<qualifier>`, followed by
+`|#<tag>` when its instance tag is not 0 (`layoutQualKey`).
+-}
+type FamilyKey
+    = FamilyKey Int KeyQualifier Int
+
+
+{-| What qualifies a lambda or ground member by the spec or arrow it belongs
+to: `QualType`, an annotation-widened type, as `specWidenedKeyOf` builds it;
+or `QualSpecId`, the `SpecId` of a spec with no recorded widened key. A
+rendered type never starts with a digit, so the two forms never shared a
+string either.
+-}
+type KeyQualifier
+    = QualType (Hashed Mono.MonoType)
+    | QualSpecId Int
+
+
+{-| Returns the key of an annotation-widened type, as it qualifies member keys:
+the type normalized by `Mono.specKeyType`, as a `Hashed`. Equal keys are equal
+`toComparableMonoType` strings of the type.
+-}
+specWidenedKeyOf : Mono.MonoType -> Hashed Mono.MonoType
+specWidenedKeyOf widened =
+    Mono.hashChild (Mono.specKeyType widened)
+
+
+{-| Renders a member key as the string the key form stands for (see the
+module docstring), for reports and the LSS census.
+-}
+memberKeyToString : MemberKey -> String
+memberKeyToString key =
+    case key of
+        KeyGlobal g ->
+            "g|" ++ TOpt.toComparableGlobal g
+
+        KeyCtor g ->
+            "c|" ++ TOpt.toComparableGlobal g
+
+        KeyGround g qualifier ->
+            "g|" ++ TOpt.toComparableGlobal g ++ "|" ++ keyQualifierToString qualifier
+
+        KeyKernel home name ->
+            "k|" ++ home ++ "." ++ name
+
+        KeyAccessor field ->
+            "a|" ++ field
+
+        KeyPap g argCount ->
+            "p|" ++ TOpt.toComparableGlobal g ++ "|" ++ String.fromInt argCount
+
+        KeyLambda familyKey sig ->
+            if sig == "" then
+                familyKeyToString familyKey
+
+            else
+                familyKeyToString familyKey ++ "|c:" ++ sig
+
+
+{-| Renders a family key as `l|<raw>|<qualifier>`, with `|#<tag>` appended when
+the tag is not 0.
+-}
+familyKeyToString : FamilyKey -> String
+familyKeyToString (FamilyKey raw qualifier instTag) =
+    withInstTag instTag ("l|" ++ String.fromInt raw ++ "|" ++ keyQualifierToString qualifier)
+
+
+{-| Renders a qualifier: the widened type's `toComparableMonoType` string, or
+the `SpecId`.
+-}
+keyQualifierToString : KeyQualifier -> String
+keyQualifierToString qualifier =
+    case qualifier of
+        QualType t ->
+            Mono.toComparableMonoType (Hash.value t)
+
+        QualSpecId specId ->
+            String.fromInt specId
+
+
 {-| The run's table of member keys and what is known about each member id.
 
-`byKey` is the interning table: key to member id. Only `internMemberKey`
+`byKey` is the interning table: `MemberKey` to member id. Only `internMemberKey`
 writes it, giving each new key a fresh id, so the table is injective and its
 inversions (key by member id) do not depend on its fold order. `sources` says
 what a non-lambda member stands for. `lambdaQualified` maps a qualified lambda
@@ -444,7 +552,7 @@ share the id, so the spec is only the first. `muTied` holds the ids a μ-tie has
 reused (see `lambdaInstanceMemberId`). `provisionalStandalone` holds exactly the
 provisional `g|`/`c|` ids, with their global, and is what `groundSetMembers`
 rewrites; ground ids are never in it. `specWidenedKeys` holds, at the index of
-a `SpecId`, the annotation-widened rendering of its creation type, recorded
+a `SpecId`, the key of its annotation-widened creation type (`specWidenedKeyOf`), recorded
 once when the spec is created; a spec with none recorded is `Nothing` or past
 the end. `rootLamOf` maps a raw lambda id to the global whose definition it is
 the root lambda of; a lambda absent from it mints an `l|` key.
@@ -461,16 +569,16 @@ its family number (`memberTokens`).
 
 -}
 type alias LssMemberTable =
-    { byKey : Kv String Int
+    { byKey : Kv MemberKey Int
     , sources : Kv Int MemberSource
     , lambdaQualified : Kv Int ( Int, Int )
     , muTied : CoreDict.Dict Int ()
     , provisionalStandalone : Kv Int TOpt.Global
-    , specWidenedKeys : Array (Maybe String)
+    , specWidenedKeys : Array (Maybe (Hashed Mono.MonoType))
     , rootLamOf : Kv Int TOpt.Global
-    , firstMint : Kv ( Int, Int ) ( Int, String )
+    , firstMint : Kv ( Int, Int ) ( Int, MemberKey )
     , familyOf : Kv Int Int
-    , families : Kv String Int
+    , families : Kv FamilyKey Int
     , familyCount : Int
     }
 
@@ -549,7 +657,7 @@ emptyMemberTable =
 
 {-| Adds a key and its member id to the interning table.
 -}
-insertMemberKey : String -> Int -> LssMemberTable -> LssMemberTable
+insertMemberKey : MemberKey -> Int -> LssMemberTable -> LssMemberTable
 insertMemberKey key mid t =
     { t | byKey = Kv.insert key mid t.byKey }
 
@@ -857,8 +965,8 @@ root lambda this is, whose `g|` key `key` then is; `sig` is the capture
 signature, empty for a root lambda.
 -}
 type alias MintKey =
-    { key : String
-    , familyKey : String
+    { key : MemberKey
+    , familyKey : FamilyKey
     , isFallback : Bool
     , foldedTo : Maybe TOpt.Global
     , sig : String
@@ -880,10 +988,13 @@ mintKeyFor raw instTag specId s0 =
     in
     case Kv.get raw s0.lssMemberTable.rootLamOf of
         Just g ->
-            ( { key =
-                    "g|"
-                        ++ TOpt.toComparableGlobal g
-                        ++ String.dropLeft (String.length ("l|" ++ String.fromInt raw)) familyKey
+            let
+                -- A root lambda's instance tag is always 0 (`instanceQualTagFor`), so its
+                -- family key is `l|<raw>|<qualifier>` and the `g|` key keeps the qualifier.
+                (FamilyKey _ qualifier _) =
+                    familyKey
+            in
+            ( { key = KeyGround g qualifier
               , familyKey = familyKey
               , isFallback = isFallback
               , foldedTo = Just g
@@ -955,7 +1066,7 @@ also renders the key afresh and counts `sigDrift` when the key differs from
 `mintedKey`, the key the recorded id was minted under; the capture counters the
 fresh rendering bumps are restored, so they count each instance once.
 -}
-noteMemoHit : Int -> Int -> Int -> String -> S -> S
+noteMemoHit : Int -> Int -> Int -> MemberKey -> S -> S
 noteMemoHit raw instTag specId mintedKey s0 =
     let
         s1 =
@@ -981,19 +1092,16 @@ noteMemoHit raw instTag specId mintedKey s0 =
                     bumpInstanceQual (\lq -> restore { lq | sigDrift = lq.sigDrift + 1 }) s2
 
 
-{-| Returns `familyKey` with the capture signature `sig` appended as
-`|c:<sig>`, or `familyKey` unchanged when `sig` is empty, so that a lambda that
-captures no function value keeps the key it had before capture signatures.
-A family key never contains `|c:` (it is `l|`, digits, a type rendering and an
-optional `|#<tag>`), so a signed key never equals another lambda's family key.
+{-| Returns the member key of a lambda with family key `familyKey` and capture
+signature `sig`. It is written `familyKey` followed by `|c:<sig>`, or
+`familyKey` alone when `sig` is empty, so that a lambda that captures no
+function value keeps the key it had before capture signatures. A family key
+never contains `|c:` (it is `l|`, digits, a type rendering and an optional
+`|#<tag>`), so a signed key never equals another lambda's family key.
 -}
-withCaptureSig : String -> String -> String
+withCaptureSig : FamilyKey -> String -> MemberKey
 withCaptureSig familyKey sig =
-    if sig == "" then
-        familyKey
-
-    else
-        familyKey ++ "|c:" ++ sig
+    KeyLambda familyKey sig
 
 
 {-| Returns the capture signature of source lambda `raw`, from its free locals
@@ -1144,23 +1252,23 @@ sortedUnique xs =
         (List.sort xs)
 
 
-{-| Returns the key a lambda mint interns, and whether it fell back to the
+{-| Returns the family key of a lambda mint, and whether it fell back to the
 `SpecId`.
 
-Given the table of recorded widened keys, the key for lambda `raw` in spec
-`specId` is `l|<raw>|<widened key>` when that spec has a recorded key, and
-`l|<raw>|<specId>` with `True` when it has none. A non-zero `instTag` is
-appended as `|#<instTag>`.
+Given the table of recorded widened keys, the family key for lambda `raw` in
+spec `specId` is `l|<raw>|<widened key>` (`QualType`) when that spec has a
+recorded key, and `l|<raw>|<specId>` (`QualSpecId`) with `True` when it has
+none. A non-zero `instTag` is appended as `|#<instTag>`.
 
 -}
-layoutQualKey : Array (Maybe String) -> Int -> Int -> Int -> ( String, Bool )
+layoutQualKey : Array (Maybe (Hashed Mono.MonoType)) -> Int -> Int -> Int -> ( FamilyKey, Bool )
 layoutQualKey specWidenedKeys raw instTag specId =
     case Array.get specId specWidenedKeys |> Maybe.andThen identity of
         Just wkey ->
-            ( withInstTag instTag ("l|" ++ String.fromInt raw ++ "|" ++ wkey), False )
+            ( FamilyKey raw (QualType wkey) instTag, False )
 
         Nothing ->
-            ( withInstTag instTag ("l|" ++ String.fromInt raw ++ "|" ++ String.fromInt specId), True )
+            ( FamilyKey raw (QualSpecId specId) instTag, True )
 
 
 {-| Mints `key` as `mintLayoutQualified` does and, when the key is a root
@@ -1168,7 +1276,7 @@ lambda's (`foldedTo` is the global), records the id as a `SourceGlobal` of that
 global unless it already has a source. The id is not marked provisional.
 Under `lss.report`, each root-lambda mint is counted as `rootFold|folded`.
 -}
-mintLayoutQualifiedFold : Maybe TOpt.Global -> String -> Int -> Int -> Int -> Bool -> Bool -> S -> ( Int, S )
+mintLayoutQualifiedFold : Maybe TOpt.Global -> MemberKey -> Int -> Int -> Int -> Bool -> Bool -> S -> ( Int, S )
 mintLayoutQualifiedFold foldedTo key raw instTag specId isFallback isTieBypass s0 =
     case mintLayoutQualified key raw instTag specId isFallback isTieBypass s0 of
         ( mid, s1 ) ->
@@ -1192,7 +1300,7 @@ lambda key and spec of the first mint of that id, and counting the mint in the
 `layoutQual` census. `shared` is counted when the id's first mint was in a
 different spec.
 -}
-mintLayoutQualified : String -> Int -> Int -> Int -> Bool -> Bool -> S -> ( Int, S )
+mintLayoutQualified : MemberKey -> Int -> Int -> Int -> Bool -> Bool -> S -> ( Int, S )
 mintLayoutQualified key raw instTag specId isFallback isTieBypass s0 =
     case memberIdFor key s0 of
         ( mid, s1 ) ->
@@ -1261,11 +1369,12 @@ mintLayoutQualified key raw instTag specId isFallback isTieBypass s0 =
                 ( mid, { s2 | lssMemberTable = { table | lambdaQualified = Kv.insert mid ( qualifiedRawKey raw instTag, specId ) table.lambdaQualified } } )
 
 
-{-| Records `wkey` as the annotation-widened creation key of spec `specId`.
-It is called once per spec, when the spec is created (a seed, or a new spec
-in `enqueueSpecKeyed`).
+{-| Records `wkey` as the annotation-widened creation key of spec `specId`, as
+`specWidenedKeyOf` builds it from the widened creation type. It is called once
+per spec, when the spec is created (a seed, or a new spec in
+`enqueueSpecKeyed`).
 -}
-recordSpecWidenedKey : Int -> String -> S -> S
+recordSpecWidenedKey : Int -> Hashed Mono.MonoType -> S -> S
 recordSpecWidenedKey specId wkey s =
     let
         table =
@@ -2415,7 +2524,7 @@ Every member is interned through this function. It takes the table and supply
 rather than `S` so that read-back code holding them outside `S` can use it.
 
 -}
-internMemberKey : String -> LssMemberTable -> Int -> ( Int, LssMemberTable, Int )
+internMemberKey : MemberKey -> LssMemberTable -> Int -> ( Int, LssMemberTable, Int )
 internMemberKey key table nextId =
     case Kv.get key table.byKey of
         Just mid ->
@@ -2429,7 +2538,7 @@ internMemberKey key table nextId =
 is new. The key forms are listed in the module docstring. This records nothing
 about what the member stands for; the `*MemberIdFor` functions below add that.
 -}
-memberIdFor : String -> S -> ( Int, S )
+memberIdFor : MemberKey -> S -> ( Int, S )
 memberIdFor key s =
     let
         ( mid, table1, next1 ) =
@@ -2446,9 +2555,9 @@ memberIdFor key s =
 `argCount` arguments supplied, `p|<global>|<argCount>`. Every place that names
 such a member builds the key here, so that they all agree.
 -}
-papMemberKey : TOpt.Global -> Int -> String
+papMemberKey : TOpt.Global -> Int -> MemberKey
 papMemberKey global argCount =
-    "p|" ++ TOpt.toComparableGlobal global ++ "|" ++ String.fromInt argCount
+    KeyPap global argCount
 
 
 {-| Returns the member id for a partial application of `global` with
@@ -2474,7 +2583,7 @@ papMemberIdFor global argCount s0 =
                 ( mid, { s1 | lssMemberTable = { t | sources = Kv.insert mid (SourcePap global argCount) t.sources } } )
 
 
-{-| Returns the member id for `key`, a `g|` or `c|` key for global `g`, and,
+{-| Returns the member id for `key`, a `KeyGlobal` or `KeyCtor` key for global `g`, and,
 unless the id already has a source, records it as a `SourceGlobal` of `g` and
 marks it provisional, so that `groundSetMembers` will rewrite it.
 
@@ -2482,7 +2591,7 @@ The check is on the id's source, not on whether the key is new: a key interned
 earlier without a source is still recorded and marked.
 
 -}
-standaloneMemberIdFor : String -> TOpt.Global -> S -> ( Int, S )
+standaloneMemberIdFor : MemberKey -> TOpt.Global -> S -> ( Int, S )
 standaloneMemberIdFor key g s0 =
     case memberIdFor key s0 of
         ( mid, s1 ) ->
@@ -2514,16 +2623,17 @@ table and next free id to continue with, recording a newly interned id as a
 `SourceGlobal` of `g`.
 
 Ground ids are never marked provisional, so grounding a set a second time
-leaves them as they are. `typeKey` is expected to be the annotation-widened
-rendering of the arrow type (`groundSetMembers` builds it that way), so that
-the lambda set of the arrow is not part of its own members' identity.
+leaves them as they are. `typeKey` is expected to be the key of the
+annotation-widened arrow type (`specWidenedKeyOf`; `groundSetMembers` builds
+it that way), so that the lambda set of the arrow is not part of its own
+members' identity.
 
 -}
-groundStandaloneMemberIdFor : TOpt.Global -> String -> LssMemberTable -> Int -> ( Int, LssMemberTable, Int )
+groundStandaloneMemberIdFor : TOpt.Global -> Hashed Mono.MonoType -> LssMemberTable -> Int -> ( Int, LssMemberTable, Int )
 groundStandaloneMemberIdFor g typeKey table nextId =
     let
         ( mid, table1, next1 ) =
-            internMemberKey ("g|" ++ TOpt.toComparableGlobal g ++ "|" ++ typeKey) table nextId
+            internMemberKey (KeyGround g (QualType typeKey)) table nextId
     in
     if next1 == nextId then
         ( mid, table1, next1 )
@@ -2537,8 +2647,8 @@ groundStandaloneMemberIdFor g typeKey table nextId =
 member, together with the table and next free id to continue with and the
 counts for the grounding census.
 
-A ground member is `g|<global>|<typeKey>`, where `typeKey` renders the arrow
-type with its own lambda sets widened, so one global gets one ground id per
+A ground member is `g|<global>|<typeKey>`, where `typeKey` is the key of the
+arrow type with its own lambda sets widened, so one global gets one ground id per
 layout it is instantiated at. Members that are not provisional are kept as
 they are.
 
@@ -2575,8 +2685,11 @@ groundSetMembers paramT resultT members table0 nextId0 =
 
     else
         let
+            -- `specWidenedKeyOf` without its normalization: the arrow has no `MVar` (tested
+            -- above) and every annotation is `topWiden` once widened, so `Mono.specKeyType`
+            -- would return it unchanged.
             typeKey =
-                Mono.toComparableMonoType (Mono.widenSets (Mono.mFunction Mono.topWiden [ paramT ] resultT))
+                Mono.hashChild (Mono.widenSets (Mono.mFunction Mono.topWiden [ paramT ] resultT))
 
             rewritten =
                 List.foldl
@@ -2624,13 +2737,13 @@ dedupAscending xs =
             xs
 
 
-{-| Returns the member id for a kernel's `k|` key and, unless the id already has
-a source, records it as a `SourceKernel` with the kernel's prefix, home and
-name.
+{-| Returns the member id for kernel `k`, given as its prefix, home and name,
+under its `k|<home>.<name>` key and, unless the id already has a source,
+records it as a `SourceKernel` of `k`.
 -}
-kernelMemberIdFor : String -> ( String, String, String ) -> S -> ( Int, S )
-kernelMemberIdFor key k s0 =
-    case memberIdFor key s0 of
+kernelMemberIdFor : ( String, String, String ) -> S -> ( Int, S )
+kernelMemberIdFor (( _, home, name ) as k) s0 =
+    case memberIdFor (KeyKernel home name) s0 of
         ( mid, s1 ) ->
             if Kv.member mid s1.lssMemberTable.sources then
                 ( mid, s1 )
@@ -2949,7 +3062,7 @@ enqueueSpecKeyed global monoType sIn =
         s2 =
             case ( created, maybeWidened ) of
                 ( True, Just keyType ) ->
-                    recordSpecWidenedKey specId (Mono.toComparableMonoType keyType) s1
+                    recordSpecWidenedKey specId (specWidenedKeyOf keyType) s1
 
                 _ ->
                     s1

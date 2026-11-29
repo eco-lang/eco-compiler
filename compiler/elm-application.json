@@ -261,7 +261,6 @@
         "Data.Bag",
         "Data.BitSet",
         "Data.Graph",
-        "Data.HashMap",
         "Data.Map",
         "Data.Map.Utils",
         "Data.NonEmptyList",

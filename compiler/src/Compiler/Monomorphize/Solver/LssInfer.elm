@@ -1275,13 +1275,13 @@ walkExpr letEnv expr s0 =
                     -- value with two ids would never read as a singleton.
                     -- The `p|` members below the head are keyed by the alias.
                     withPapSuccessors g
-                        (standaloneMemberWith (Engine.kernelMemberIdFor ("k|" ++ home ++ "." ++ name) ( kernelPrefix, home, name )) meta)
+                        (standaloneMemberWith (Engine.kernelMemberIdFor ( kernelPrefix, home, name )) meta)
                         s0
 
                 Nothing ->
                     case
                         withPapSuccessors g
-                            (standaloneMemberWith (Engine.standaloneMemberIdFor ("g|" ++ TOpt.toComparableGlobal g) g) meta)
+                            (standaloneMemberWith (Engine.standaloneMemberIdFor (Engine.KeyGlobal g) g) meta)
                             s0
                     of
                         ( wp, sW ) ->
@@ -1289,26 +1289,26 @@ walkExpr letEnv expr s0 =
 
         TOpt.VarEnum _ g _ meta ->
             withPapSuccessors g
-                (standaloneMemberWith (Engine.standaloneMemberIdFor ("c|" ++ TOpt.toComparableGlobal g) g) meta)
+                (standaloneMemberWith (Engine.standaloneMemberIdFor (Engine.KeyCtor g) g) meta)
                 s0
 
         TOpt.VarBox _ g meta ->
             withPapSuccessors g
-                (standaloneMemberWith (Engine.standaloneMemberIdFor ("c|" ++ TOpt.toComparableGlobal g) g) meta)
+                (standaloneMemberWith (Engine.standaloneMemberIdFor (Engine.KeyCtor g) g) meta)
                 s0
 
         TOpt.VarCycle _ home name meta ->
             -- The `g|` member goes on the head arrow only; the arrows below
             -- hold partial applications, which have `p|` members.
             withPapSuccessors (TOpt.Global home name)
-                (standaloneMemberWith (Engine.standaloneMemberIdFor ("g|" ++ TOpt.toComparableGlobal (TOpt.Global home name)) (TOpt.Global home name)) meta)
+                (standaloneMemberWith (Engine.standaloneMemberIdFor (Engine.KeyGlobal (TOpt.Global home name)) (TOpt.Global home name)) meta)
                 s0
 
         TOpt.VarKernel _ kernelPrefix home name meta ->
-            standaloneMemberWith (Engine.kernelMemberIdFor ("k|" ++ home ++ "." ++ name) ( kernelPrefix, home, name )) meta s0
+            standaloneMemberWith (Engine.kernelMemberIdFor ( kernelPrefix, home, name )) meta s0
 
         TOpt.Accessor _ field meta ->
-            standaloneMember ("a|" ++ field) meta s0
+            standaloneMember (Engine.KeyAccessor field) meta s0
 
         TOpt.VarLocal name meta ->
             joinLetUse letEnv name meta s0
@@ -2023,7 +2023,7 @@ poisonArgList args s0 =
 {-| Writes the member interned for `key` on the head arrow of the referenced
 value's type, as `standaloneMemberWith` does. Used for record accessors.
 -}
-standaloneMember : String -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( WalkPoint, Engine.S )
+standaloneMember : Engine.MemberKey -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( WalkPoint, Engine.S )
 standaloneMember key =
     standaloneMemberWith (Engine.memberIdFor key)
 
@@ -2251,7 +2251,7 @@ withPapSuccessors g step s0 =
 a global, as `Engine.papMemberKey` builds it. Each number of supplied arguments
 is a different value, and none is the global itself.
 -}
-papMemberKey : TOpt.Global -> Int -> String
+papMemberKey : TOpt.Global -> Int -> Engine.MemberKey
 papMemberKey =
     Engine.papMemberKey
 

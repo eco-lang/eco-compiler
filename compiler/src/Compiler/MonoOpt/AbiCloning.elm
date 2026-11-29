@@ -1,6 +1,6 @@
 module Compiler.MonoOpt.AbiCloning exposing
     ( AbiCloningStats, abiCloningPass
-    , instanceFingerprint, peelStages
+    , Fingerprint, instanceFingerprint, peelStages
     )
 
 {-| Lets a call through a closure value jump straight to the closure's code when
@@ -37,9 +37,9 @@ of a group in node order is its _representative_, the one a stamp names. A
 group is stamped only while every instance in it has the representative's
 capture types, apart from arrow annotations, there is no `Char` capture, and
 every instance with another lambda id has the representative's
-_fingerprint_. The fingerprint (`instanceFingerprint`) is a text rendering of a
-closure in which the details that differ between copies of the same code are
-left out or renumbered.
+_fingerprint_. The fingerprint (`instanceFingerprint`) is a rendering of a
+closure, as text with its types held apart, in which the details that differ
+between copies of the same code are left out or renumbered.
 
 The second half walks the graph and decides each call. Only nodes that contain
 a singleton site are walked; the others are kept as they are. At a singleton
@@ -67,7 +67,7 @@ decision.
 # API
 
 @docs AbiCloningStats, abiCloningPass
-@docs instanceFingerprint, peelStages
+@docs Fingerprint, instanceFingerprint, peelStages
 
 -}
 
@@ -243,7 +243,7 @@ type alias LayoutGroup =
     , charFree : Bool
     , multi : Bool -- statistics only
     , fpUnanimous : Bool
-    , repFp : Maybe String -- computed on first need
+    , repFp : Maybe Fingerprint -- computed on first need
     , count : Int -- statistics only
     }
 
@@ -2853,19 +2853,41 @@ bumpBodyMismatch ctx =
 
 {-| Returns the fingerprint of an instance (`instanceFingerprint`).
 -}
-fpOf : Instance -> String
+fpOf : Instance -> Fingerprint
 fpOf inst =
     instanceFingerprint inst.info inst.body
 
 
-{-| Returns a text rendering of a closure, from its header and body, that two
-closures share when one is a copy of the other's code.
+{-| A rendering of a closure, from its header and body, that two closures share
+when one is a copy of the other's code (`instanceFingerprint`). Two
+fingerprints are compared with `==`.
+
+`text` is the rendering with each type left out and `fpTypeMark` in its place.
+`types` holds those types, last first, each as its `Mono.specKeyType`
+representative, so no type is written out as text. Two fingerprints are equal
+exactly when their texts would be equal with each mark replaced by its type's
+`Mono.toComparableMonoType` string, except in two cases. The string writes the
+field names and field types of a record one after the other, so two record
+types can share it (see `Mono.specKeyType`); here they differ. And string and character
+literals are written without quotes, so a literal whose characters look like
+the rest of the text, or include `fpTypeMark`, could make two texts with types
+written out equal and these not, or the other way round.
+
+-}
+type alias Fingerprint =
+    { text : String
+    , types : List (Hashed Mono.MonoType)
+    }
+
+
+{-| Returns the fingerprint of a closure, from its header and body.
 
 Source regions are left out. Local names, and the lambda ids of the closure and
 of the closures inside it, are replaced by numbers in order of first appearance,
 so copies that differ only in freshly chosen names and ids render alike. Types
-are rendered by `Mono.toComparableMonoType`, so the fingerprint conflates
-whatever that key conflates (for example `LPartial` and `LSet`).
+are held as their `Mono.specKeyType` representatives, so the fingerprint
+conflates whatever `Mono.toComparableMonoType` conflates (for example
+`LPartial` and `LSet`), apart from the record case described on `Fingerprint`.
 
 Some things are not rendered at all: the closure's own type (the types of
 closures inside it are), the home module of lambda ids and the
@@ -2874,25 +2896,26 @@ and that has not been numbered yet is written as `x` followed by its uid.
 String and character literals are written without quotes.
 
 -}
-instanceFingerprint : Mono.ClosureInfo -> Mono.MonoExpr -> String
+instanceFingerprint : Mono.ClosureInfo -> Mono.MonoExpr -> Fingerprint
 instanceFingerprint info body =
     let
-        ( frags, _ ) =
-            fpClosureParts info body ( [], { lamMap = Dict.empty, nextLam = 0, nameMap = Dict.empty, nextName = 0 } )
+        ( frags, types, _ ) =
+            fpClosureParts info body ( [], [], { lamMap = Dict.empty, nextLam = 0, nameMap = Dict.empty, nextName = 0 } )
     in
-    String.concat (List.reverse frags)
+    { text = String.concat (List.reverse frags), types = types }
 
 
 {-| Appends a local name as its number, numbering it on first appearance.
 -}
 fpName : String -> FpState -> FpState
-fpName name ( acc, ctx ) =
+fpName name ( acc, types, ctx ) =
     case Dict.get name ctx.nameMap of
         Just pos ->
-            ( ("n" ++ String.fromInt pos) :: acc, ctx )
+            ( ("n" ++ String.fromInt pos) :: acc, types, ctx )
 
         Nothing ->
             ( ("n" ++ String.fromInt ctx.nextName) :: acc
+            , types
             , { ctx | nameMap = Dict.insert name ctx.nextName ctx.nameMap, nextName = ctx.nextName + 1 }
             )
 
@@ -2908,25 +2931,35 @@ type alias FpCtx =
     }
 
 
-{-| A fingerprint being built: its fragments so far, newest first, and the
-numbering.
+{-| A fingerprint being built: its text fragments so far and its types so far,
+each newest first, and the numbering.
 -}
 type alias FpState =
-    ( List String, FpCtx )
+    ( List String, List (Hashed Mono.MonoType), FpCtx )
 
 
 {-| Appends a fragment of text.
 -}
 fpStr : String -> FpState -> FpState
-fpStr s ( acc, ctx ) =
-    ( s :: acc, ctx )
+fpStr s ( acc, types, ctx ) =
+    ( s :: acc, types, ctx )
 
 
-{-| Appends a type, rendered by `Mono.toComparableMonoType`.
+{-| Appends a type: `fpTypeMark` to the text, and the type's `Mono.specKeyType`
+representative to the types. `Mono.hashChild` of a composite the smart
+constructors built is a view of it, so a type that is its own representative
+costs no copy and no walk beyond `Mono.specKeyType`'s check.
 -}
 fpTy : Mono.MonoType -> FpState -> FpState
-fpTy t st =
-    fpStr (Mono.toComparableMonoType t) st
+fpTy t ( acc, types, ctx ) =
+    ( fpTypeMark :: acc, Mono.hashChild (Mono.specKeyType t) :: types, ctx )
+
+
+{-| The text that stands for a type in a fingerprint's `text`.
+-}
+fpTypeMark : String
+fpTypeMark =
+    "\u{0001}"
 
 
 {-| Appends the lambda id of a closure being rendered as the next number, and
@@ -2934,8 +2967,9 @@ records the number for `fpLamRef`. Lambda ids are unique in the graph, so a
 rendered body holds each closure once and every closure gets a new number.
 -}
 fpLam : Mono.LambdaId -> FpState -> FpState
-fpLam (Mono.AnonymousLambda _ uid) ( acc, ctx ) =
+fpLam (Mono.AnonymousLambda _ uid) ( acc, types, ctx ) =
     ( ("l" ++ String.fromInt ctx.nextLam) :: acc
+    , types
     , { ctx | lamMap = Dict.insert uid ctx.nextLam ctx.lamMap, nextLam = ctx.nextLam + 1 }
     )
 
@@ -2944,7 +2978,7 @@ fpLam (Mono.AnonymousLambda _ uid) ( acc, ctx ) =
 and otherwise `x` followed by its raw uid.
 -}
 fpLamRef : Mono.LambdaId -> FpState -> FpState
-fpLamRef (Mono.AnonymousLambda _ uid) (( _, ctx ) as st) =
+fpLamRef (Mono.AnonymousLambda _ uid) (( _, _, ctx ) as st) =
     case Dict.get uid ctx.lamMap of
         Just pos ->
             fpStr ("l" ++ String.fromInt pos) st

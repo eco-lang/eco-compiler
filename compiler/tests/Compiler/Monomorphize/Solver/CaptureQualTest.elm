@@ -153,10 +153,18 @@ renderPins =
                     [ ( "a", intFn (Mono.LSet [ 1 ]) ), ( "b", Mono.MInt ), ( "c", intFn (Mono.LSet [ 2 ]) ) ]
                 )
     , Test.test "withCaptureSig leaves a key unchanged for the empty signature" <|
-        \() -> Expect.equal "l|1|A(I->I)" (Engine.withCaptureSig "l|1|A(I->I)" "")
+        \() -> Expect.equal "l|1|A(I->I)" (Engine.memberKeyToString (Engine.withCaptureSig familyKeyOfLambda1 ""))
     , Test.test "withCaptureSig appends |c: and the signature" <|
-        \() -> Expect.equal "l|1|A(I->I)|c:f=[1]" (Engine.withCaptureSig "l|1|A(I->I)" "f=[1]")
+        \() -> Expect.equal "l|1|A(I->I)|c:f=[1]" (Engine.memberKeyToString (Engine.withCaptureSig familyKeyOfLambda1 "f=[1]"))
     ]
+
+
+{-| The family key `l|1|A(I->I)`: lambda 1, qualified by the widened type
+`Int -> Int`, with no instance tag.
+-}
+familyKeyOfLambda1 : Engine.FamilyKey
+familyKeyOfLambda1 =
+    Engine.FamilyKey 1 (Engine.QualType (Engine.specWidenedKeyOf (Mono.mFunction Mono.topWiden [ Mono.MInt ] Mono.MInt))) 0
 
 
 

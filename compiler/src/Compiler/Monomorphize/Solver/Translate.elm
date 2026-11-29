@@ -3603,10 +3603,10 @@ injectArgLambdaMemberGo arg canVar s =
             case
                 case LssInfer.kernelAliasOf g s of
                     Just ( kernelPrefix, home, name ) ->
-                        standaloneArgKernelMember ("k|" ++ home ++ "." ++ name) ( kernelPrefix, home, name ) canVar s
+                        standaloneArgKernelMember ( kernelPrefix, home, name ) canVar s
 
                     Nothing ->
-                        standaloneArgMember ("g|" ++ TOpt.toComparableGlobal g) g canVar s
+                        standaloneArgMember (Engine.KeyGlobal g) g canVar s
             of
                 s1 ->
                     LssInfer.injectPapSuccessors g canVar s1
@@ -3614,20 +3614,20 @@ injectArgLambdaMemberGo arg canVar s =
         TOpt.VarEnum _ g _ _ ->
             LssInfer.injectPapSuccessors g
                 canVar
-                (standaloneArgMember ("c|" ++ TOpt.toComparableGlobal g) g canVar s)
+                (standaloneArgMember (Engine.KeyCtor g) g canVar s)
 
         TOpt.VarBox _ g _ ->
             LssInfer.injectPapSuccessors g
                 canVar
-                (standaloneArgMember ("c|" ++ TOpt.toComparableGlobal g) g canVar s)
+                (standaloneArgMember (Engine.KeyCtor g) g canVar s)
 
         TOpt.VarCycle _ home name _ ->
             LssInfer.injectPapSuccessors (TOpt.Global home name)
                 canVar
-                (standaloneArgMember ("g|" ++ TOpt.toComparableGlobal (TOpt.Global home name)) (TOpt.Global home name) canVar s)
+                (standaloneArgMember (Engine.KeyGlobal (TOpt.Global home name)) (TOpt.Global home name) canVar s)
 
         TOpt.Accessor _ field _ ->
-            case Engine.memberIdFor ("a|" ++ field) (Engine.bumpArgFlowCensus "argArm|accessor" s) of
+            case Engine.memberIdFor (Engine.KeyAccessor field) (Engine.bumpArgFlowCensus "argArm|accessor" s) of
                 ( mid, s1 ) ->
                     LssInfer.injectSpineMemberId 1 mid canVar s1
 
@@ -3638,7 +3638,7 @@ injectArgLambdaMemberGo arg canVar s =
             injectRetranslatingSelf name canVar s
 
         TOpt.VarKernel _ kernelPrefix home name _ ->
-            standaloneArgKernelMember ("k|" ++ home ++ "." ++ name) ( kernelPrefix, home, name ) canVar (Engine.bumpArgFlowCensus "argArm|kernel" s)
+            standaloneArgKernelMember ( kernelPrefix, home, name ) canVar (Engine.bumpArgFlowCensus "argArm|kernel" s)
 
         _ ->
             s
@@ -3649,19 +3649,19 @@ head set only. Signature inference in `LssInfer` writes the same member at the
 same depth; at different depths the two would name different sets for one
 value.
 -}
-standaloneArgMember : String -> TOpt.Global -> Vars.Variable -> Engine.S -> Engine.S
+standaloneArgMember : Engine.MemberKey -> TOpt.Global -> Vars.Variable -> Engine.S -> Engine.S
 standaloneArgMember key g canVar s =
     case Engine.standaloneMemberIdFor key g s of
         ( mid, s1 ) ->
             LssInfer.injectSpineMemberId 1 mid canVar s1
 
 
-{-| Writes the kernel member under `key` for kernel `k` into `canVar`'s head
-set only. A kernel member is never put on inner arrows, as in `LssInfer`.
+{-| Writes the kernel member of kernel `k` into `canVar`'s head set only. A
+kernel member is never put on inner arrows, as in `LssInfer`.
 -}
-standaloneArgKernelMember : String -> ( Name, Name, Name ) -> Vars.Variable -> Engine.S -> Engine.S
-standaloneArgKernelMember key k canVar s =
-    case Engine.kernelMemberIdFor key k s of
+standaloneArgKernelMember : ( Name, Name, Name ) -> Vars.Variable -> Engine.S -> Engine.S
+standaloneArgKernelMember k canVar s =
+    case Engine.kernelMemberIdFor k s of
         ( mid, s1 ) ->
             LssInfer.injectSpineMemberId 1 mid canVar s1
 
@@ -3752,7 +3752,7 @@ manager or port node, or a global with no node, has no member at depth 0
 (`Nothing`).
 
 -}
-memberIdForDepth : TOpt.Global -> Int -> Maybe (() -> String) -> Step (Maybe Int)
+memberIdForDepth : TOpt.Global -> Int -> Maybe (() -> Hashed Mono.MonoType) -> Step (Maybe Int)
 memberIdForDepth g d groundKey s0 =
     if d > 0 then
         case Engine.papMemberIdFor g d s0 of
@@ -3762,19 +3762,19 @@ memberIdForDepth g d groundKey s0 =
     else
         case LssInfer.kernelAliasOf g s0 of
             Just ( kernelPrefix, home, name ) ->
-                case Engine.kernelMemberIdFor ("k|" ++ home ++ "." ++ name) ( kernelPrefix, home, name ) s0 of
+                case Engine.kernelMemberIdFor ( kernelPrefix, home, name ) s0 of
                     ( mid, s1 ) ->
                         ( Just mid, s1 )
 
             Nothing ->
                 case Engine.nodeOf g s0.env of
                     Just (TOpt.Ctor _ _ _) ->
-                        case Engine.standaloneMemberIdFor ("c|" ++ TOpt.toComparableGlobal g) g s0 of
+                        case Engine.standaloneMemberIdFor (Engine.KeyCtor g) g s0 of
                             ( mid, s1 ) ->
                                 ( Just mid, s1 )
 
                     Just (TOpt.Box _) ->
-                        case Engine.standaloneMemberIdFor ("c|" ++ TOpt.toComparableGlobal g) g s0 of
+                        case Engine.standaloneMemberIdFor (Engine.KeyCtor g) g s0 of
                             ( mid, s1 ) ->
                                 ( Just mid, s1 )
 
@@ -3802,7 +3802,7 @@ memberIdForDepth g d groundKey s0 =
                                 ( Just mid, { s0 | lssMemberTable = table1, nextMemberId = next1 } )
 
                             Nothing ->
-                                case Engine.standaloneMemberIdFor ("g|" ++ TOpt.toComparableGlobal g) g s0 of
+                                case Engine.standaloneMemberIdFor (Engine.KeyGlobal g) g s0 of
                                     ( mid, s1 ) ->
                                         ( Just mid, s1 )
 
@@ -3837,9 +3837,10 @@ stampSelfSpine g monoType s0 =
 
     else
         let
-            -- Deferred: rendering the key is costly and only the head arrow of a plain global reads it.
+            -- Deferred: widening and normalizing the type cost a walk, and only the head arrow
+            -- of a plain global reads the key.
             groundKey =
-                Just (\() -> Mono.toComparableMonoType (Mono.widenSets monoType))
+                Just (\() -> Engine.specWidenedKeyOf (Mono.widenSets monoType))
         in
         stampSpineGo g groundKey (LssInfer.declaredArityOf g s0) 0 monoType s0
 
@@ -3848,7 +3849,7 @@ stampSelfSpine g monoType s0 =
 `arity`, for `stampSelfSpine`. Where a depth has no member, that arrow and the
 ones below it are left as they are; only depth 0 can lack one.
 -}
-stampSpineGo : TOpt.Global -> Maybe (() -> String) -> Int -> Int -> Mono.MonoType -> Step Mono.MonoType
+stampSpineGo : TOpt.Global -> Maybe (() -> Hashed Mono.MonoType) -> Int -> Int -> Mono.MonoType -> Step Mono.MonoType
 stampSpineGo g groundKey arity d monoType s0 =
     if d >= arity then
         ( monoType, s0 )

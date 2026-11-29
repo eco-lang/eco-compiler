@@ -65,3 +65,32 @@ Tests: MH4's 28 files, 176/176. Profile: hashCons 2.45 %, widen 0.33 %, erase 0.
 (MH3 1.36, MH4 0.86), `viewHash` 0.13 %, `Eco_Kernel_FNV_hashed` 0.04 %, fillSlots below 0.04 %. Keying by
 the Hashed turns MH4's +1.0 % into a win: the probe reads the top node's slot, and with lazy slots nothing is
 hashed at construction. Code: snapshot `try-mh-MH7`, `local-dev/mono-hash-loop/MH7/step.patch`, `MH7-files/`.
+
+## Round 4 (2026-11-29): lazy Hashed in five more places
+
+Base: snapshot `try-mh-MH7`, compiler `eco-optMH7`. Each experiment was benchmarked alone, one after
+another, with nothing else running: three cold self-compiles interleaved with MH7, then a 999 Hz
+profile. All five produce byte-identical output, reach a fixed point and pass their tests. MH12's
+first set overlapped other work (+2.0 %) and is discarded; the rerun below replaces it.
+
+| ID | Change | Wall (vs MH7) | Mono | RSS | Tests | Verdict |
+|---|---|---|---|---|---|---|
+| MH10 | AbiCloning fingerprint holds `Hashed MonoType` | 62.42 vs 63.62 s (−1.9 %) | 23.7 vs 24.1 s | flat | 205/205 | win (fp 0.73 % → 0.11 %) |
+| MH8 | spec keys via `Hashed` instead of `toComparableMonoType` | 62.57 vs 62.72 s (−0.2 %) | 22.9 vs 23.8 s | −94 MB | 65/65 | flat (mono −0.9 s, pcb +0.4 s) |
+| MH12 | EraseWrappers memo keyed by `Mono.hashChild` | 62.81 vs 62.93 s (−0.2 %) | 24.0 vs 23.8 s | flat | 14/14 | flat |
+| MH11 | Data.HashMap retired (layout map on KeyedTable) | 64.18 vs 64.02 s (+0.2 %) | 24.3 vs 24.6 s | flat | 59/59 | flat; retires HashMap |
+| MH9 | typechecker types as `Hashed TNode` | 65.18 vs 63.60 s (+2.5 %) | 23.9 vs 24.2 s | +920 MB | 208/208 | loss (pcb +1.8 s) |
+
+### Round 4 applied (2026-11-29): MH8 + MH10 + MH11 + MH12, Data.HashMap removed
+
+Snapshot `mh-r4-applied`, compiler `eco-optR4A`. MH8 and MH10 each added a `Mono.specKeyType`; MH8's
+single-pass version is kept. 305/305 unit tests. R4A and MH7 compile the tree to byte-identical
+MLIR, each deterministic. (The script's "fixed point: DIFF" compared against ecoR4A.mlir, which a
+hand-run fe-loop-build made with eco-opt-prev → TH7c, not MH7.)
+
+| arm | wall | pcb | mono | mlir | RSS |
+|---|---|---|---|---|---|
+| R4A | 62.43 s | 21.0 s | 23.0 s | 10.4 s | 6.68 GB |
+| MH7 | 63.98 s | 21.0 s | 24.4 s | 10.2 s | 6.75 GB |
+
+Wall −1.55 s (−2.4 %), all in mono (−1.4 s); RSS −72 MB.

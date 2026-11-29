@@ -91,7 +91,7 @@ expectCopyInvariant srcModule =
                     Expect.pass
 
                 ( info, body ) :: _ ->
-                    Expect.fail ("fingerprint depends on the home of the closure's id: " ++ AbiCloning.instanceFingerprint info body)
+                    Expect.fail ("fingerprint depends on the home of the closure's id: " ++ (AbiCloning.instanceFingerprint info body).text)
 
 
 {-| Adds `expr` to the list when it is a closure.

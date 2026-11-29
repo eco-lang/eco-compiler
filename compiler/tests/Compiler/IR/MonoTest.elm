@@ -22,11 +22,26 @@ What the tests establish:
 
   - A fuzzed type and the same type with every arrow annotation and every hash
     replaced are `eqLayout`, and their keys at depth 4 are equal.
+
   - For two independently fuzzed types, either they are not `eqLayout` or their
     keys at depth 4 are equal.
 
+  - `Mono.specKeyType` keeps a type's `Mono.toComparableMonoType` string, is
+    its own representative, and two fuzzed types have `==` representatives
+    exactly when their strings are equal. The record field names of the
+    universe are single lower-case letters, so no two record types here share
+    a string, the one conflation `specKeyType` does not map.
+
   - `Mono.peelArgs` rebuilds a stage it cuts with `mFunction`, so its result is
     `==` to the shorter stage built directly, stored hash included.
+
+  - For two independently fuzzed types, a spec-keyed map holding one finds the
+    other exactly when `Mono.eqKeySpec` holds between them, and a layout-keyed
+    map exactly when `Mono.eqKeyLayout` does; the maps key a `Kv` by a
+    projection of the type, which must agree with those equalities.
+
+  - The maps iterate in insertion order, and replacing the value of a key
+    already present keeps the key first stored and its place.
 
 Among what is not tested: that types that are not `eqLayout` get different
 keys, which the bucketing does not need and which fails by design below the
@@ -51,6 +66,8 @@ suite : Test
 suite =
     Test.describe "Compiler.IR.Mono"
         [ eqLayoutKeys
+        , specKeyTypes
+        , mapKeys
         , Test.test "peelArgs rebuilds a cut stage with its own stored hash" <|
             \() ->
                 let
@@ -86,6 +103,70 @@ eqLayoutKeys =
 
                 else
                     Expect.pass
+        ]
+
+
+{-| `specKeyType` representatives are `==` exactly when the spec-key strings are
+equal.
+-}
+specKeyTypes : Test
+specKeyTypes =
+    Test.describe "Mono.specKeyType stands for toComparableMonoType"
+        [ Test.fuzz (monoType 4) "a representative keeps the string and is its own representative" <|
+            \t ->
+                let
+                    r =
+                        Mono.specKeyType t
+                in
+                Expect.equal
+                    ( Mono.toComparableMonoType r, Mono.specKeyType r == r, Mono.hashChild r == Mono.hashChild (Mono.specKeyType r) )
+                    ( Mono.toComparableMonoType t, True, True )
+        , Test.fuzz (Fuzz.pair (monoType 2) (monoType 2)) "representatives are equal exactly when the strings are" <|
+            \( a, b ) ->
+                Expect.equal
+                    (Mono.hashChild (Mono.specKeyType a) == Mono.hashChild (Mono.specKeyType b))
+                    (Mono.toComparableMonoType a == Mono.toComparableMonoType b)
+        ]
+
+
+{-| The `MonoType`-keyed maps match keys exactly as the key equalities do, and
+iterate in insertion order.
+-}
+mapKeys : Test
+mapKeys =
+    Test.describe "MonoType-keyed maps"
+        [ Test.fuzz (Fuzz.pair (monoType 2) (monoType 2)) "a spec-keyed map matches exactly the eqKeySpec types" <|
+            \( a, b ) ->
+                Expect.equal (Mono.eqKeySpec a b) (Mono.specMapGet b (Mono.specMapSingleton a ()) /= Nothing)
+        , Test.fuzz (Fuzz.pair (monoType 2) (monoType 2)) "a layout-keyed map matches exactly the eqKeyLayout types" <|
+            \( a, b ) ->
+                Expect.equal (Mono.eqKeyLayout a b) (Mono.layoutMapMember b (Mono.layoutMapInsert a () Mono.layoutMapEmpty))
+        , Test.test "iteration is in insertion order and a replaced key keeps its place" <|
+            \() ->
+                let
+                    v0 =
+                        Mono.MVar TypeIds.firstMVarId Mono.CEcoValue
+
+                    v1 =
+                        Mono.MVar (Id.succ TypeIds.firstMVarId) Mono.CEcoValue
+
+                    f anno_ =
+                        Mono.mFunction anno_ [ Mono.MInt ] Mono.MInt
+
+                    m =
+                        Mono.specMapEmpty
+                            |> Mono.specMapInsert (Mono.mList Mono.MString) 1
+                            |> Mono.specMapInsert (f Mono.topLegacy) 2
+                            |> Mono.specMapInsert Mono.MUnit 3
+                            |> Mono.specMapInsert v0 4
+                            |> Mono.specMapInsert (f Mono.topPoison) 5
+                            |> Mono.specMapInsert v1 6
+                            |> Mono.specMapRemove Mono.MUnit
+                            |> Mono.specMapInsert Mono.MUnit 7
+                in
+                Expect.equal
+                    [ ( Mono.mList Mono.MString, 1 ), ( f Mono.topLegacy, 5 ), ( v0, 6 ), ( Mono.MUnit, 7 ) ]
+                    (Mono.specMapToList m)
         ]
 
 
@@ -142,7 +223,7 @@ leaf =
 -}
 anno : Fuzzer Mono.LambdaSetAnno
 anno =
-    Fuzz.oneOfValues [ Mono.topLegacy, Mono.LVar 3, Mono.LSet [ 1 ], Mono.LSet [ 1, 2 ], Mono.LPartial [ 2 ] ]
+    Fuzz.oneOfValues [ Mono.topLegacy, Mono.topPoison, Mono.LTop Mono.tkWiden, Mono.LVar 3, Mono.LSet [ 1 ], Mono.LSet [ 1, 2 ], Mono.LPartial [ 1 ], Mono.LPartial [ 2 ] ]
 
 
 {-| The record field names.

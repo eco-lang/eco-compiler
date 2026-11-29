@@ -101,7 +101,7 @@ suite =
                 \() ->
                     let
                         ( midA, ( t1, n1 ) ) =
-                            mintProvisional "g|author/pkg.M.fnA" gA base
+                            mintProvisional (Engine.KeyGlobal gA) gA base
 
                         r =
                             Engine.groundSetMembers Mono.MInt Mono.MInt [ midA ] t1 n1
@@ -127,7 +127,7 @@ suite =
                 \() ->
                     let
                         ( midA, ( t1, n1 ) ) =
-                            mintProvisional "g|author/pkg.M.fnA" gA base
+                            mintProvisional (Engine.KeyGlobal gA) gA base
 
                         residual =
                             Mono.MVar TypeIds.firstMVarId Mono.CNumber
@@ -146,7 +146,7 @@ suite =
                 \() ->
                     let
                         ( midA, ( t1, n1 ) ) =
-                            mintProvisional "g|author/pkg.M.fnA" gA base
+                            mintProvisional (Engine.KeyGlobal gA) gA base
 
                         r1 =
                             Engine.groundSetMembers Mono.MInt Mono.MInt [ midA ] t1 n1
@@ -164,7 +164,7 @@ suite =
                 \() ->
                     let
                         ( midA, ( t1, n1 ) ) =
-                            mintProvisional "g|author/pkg.M.fnA" gA base
+                            mintProvisional (Engine.KeyGlobal gA) gA base
 
                         -- The inner and head arrows of an `Int -> Int -> Int` function.
                         rInner =
@@ -193,7 +193,7 @@ suite =
                 \() ->
                     let
                         ( midA, ( t1, n1 ) ) =
-                            mintProvisional "g|author/pkg.M.fnA" gA base
+                            mintProvisional (Engine.KeyGlobal gA) gA base
 
                         r1 =
                             Engine.groundSetMembers Mono.MInt Mono.MInt [ midA ] t1 n1
@@ -220,10 +220,10 @@ suite =
                 \() ->
                     let
                         ( midA, st1 ) =
-                            mintProvisional "g|author/pkg.M.fnA" gA base
+                            mintProvisional (Engine.KeyGlobal gA) gA base
 
                         ( midB, ( t2, n2 ) ) =
-                            mintProvisional "g|author/pkg.M.fnB" gB st1
+                            mintProvisional (Engine.KeyGlobal gB) gB st1
 
                         lambdaId =
                             7
@@ -341,7 +341,7 @@ and marks it provisional. Unlike that function, it writes both entries even
 when the id already has a source, which that function leaves untouched.
 
 -}
-mintProvisional : String -> TOpt.Global -> ( Engine.LssMemberTable, Int ) -> ( Int, ( Engine.LssMemberTable, Int ) )
+mintProvisional : Engine.MemberKey -> TOpt.Global -> ( Engine.LssMemberTable, Int ) -> ( Int, ( Engine.LssMemberTable, Int ) )
 mintProvisional key g ( table0, next0 ) =
     let
         ( mid, table1, next1 ) =

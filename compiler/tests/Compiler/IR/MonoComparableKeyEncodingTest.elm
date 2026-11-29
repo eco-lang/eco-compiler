@@ -45,6 +45,10 @@ What the tests establish:
     they differ (with `LPartial` it is stricter than the key, as
     `Mono.eqKeySpec` documents). `eqKeyLayout` is true exactly when the
     `referenceKey False` keys are equal.
+  - On every pair, `Mono.specKeyType` gives `==` representatives, and `==`
+    `Mono.hashChild`s of them, exactly when the specialization keys are equal.
+    On every corpus type, `specKeyType` keeps the specialization key, and
+    returns the type itself when it holds nothing the key merges.
   - On every pair, equal specialization keys give equal `specHashOf` and equal
     layout keys give equal `layoutHashOf`.
   - On every corpus type, `specHashOf` and `layoutHashOf` lie in [0, 2^26).
@@ -160,6 +164,36 @@ suite =
                                 /= (referenceKey False a == referenceKey False b)
                         )
                     |> List.map describePair
+                    |> Expect.equalLists []
+        , Test.test "specKeyType representatives are equal EXACTLY when the specialization keys are (all pairs)" <|
+            -- `Mono.specKeyType` makes the key's merges (an `MVar _ CNumber` as
+            -- `MInt`, every `MVar _ CEcoValue` alike, every `LTop` alike,
+            -- `LPartial xs` as `LSet xs`) and no others, so `==` on the
+            -- representatives, and on them as `Hashed` keys, is key equality.
+            \_ ->
+                pairs
+                    |> List.filter
+                        (\( a, b ) ->
+                            let
+                                keysEqual =
+                                    Mono.toComparableMonoType a == Mono.toComparableMonoType b
+                            in
+                            (Mono.specKeyType a == Mono.specKeyType b)
+                                /= keysEqual
+                                || (Mono.hashChild (Mono.specKeyType a) == Mono.hashChild (Mono.specKeyType b))
+                                /= keysEqual
+                        )
+                    |> List.map describePair
+                    |> Expect.equalLists []
+        , Test.test "specKeyType keeps the specialization key and changes only what the key merges" <|
+            \_ ->
+                corpus
+                    |> List.filter
+                        (\t ->
+                            (Mono.toComparableMonoType (Mono.specKeyType t) /= Mono.toComparableMonoType t)
+                                || ((Mono.specKeyType t /= t) && not (needsSpecKeyMerge t))
+                        )
+                    |> List.map Mono.monoTypeToDebugString
                     |> Expect.equalLists []
         , Test.test "K4: equal keys imply equal hashes (the only direction the hash contract claims)" <|
             \_ ->
@@ -498,6 +532,48 @@ annoTag anno =
 hasPartial : MonoType -> Bool
 hasPartial monoType =
     List.member "LPartial" (shapeTags monoType)
+
+
+{-| Returns whether a type holds something `Mono.specKeyType` replaces: an
+`MVar _ CNumber`, an `MVar _ CEcoValue` with an id other than
+`TypeIds.firstMVarId`, an `LTop` other than `Mono.topWiden`, or an `LPartial`.
+-}
+needsSpecKeyMerge : MonoType -> Bool
+needsSpecKeyMerge monoType =
+    case monoType of
+        MVar id CEcoValue ->
+            id /= TypeIds.firstMVarId
+
+        MVar _ CNumber ->
+            True
+
+        MList _ inner ->
+            needsSpecKeyMerge (Hash.value inner)
+
+        MTuple _ elems ->
+            List.any (\t -> needsSpecKeyMerge (Hash.value t)) (Mono.tupleToList elems)
+
+        MRecord _ fields ->
+            List.any (\t -> needsSpecKeyMerge (Hash.value t)) (Dict.values fields)
+
+        MCustom _ _ _ args ->
+            List.any (\t -> needsSpecKeyMerge (Hash.value t)) args
+
+        MFunction _ anno args ret ->
+            (case anno of
+                LTop _ ->
+                    anno /= Mono.topWiden
+
+                LPartial _ ->
+                    True
+
+                _ ->
+                    False
+            )
+                || List.any (\t -> needsSpecKeyMerge (Hash.value t)) (ret :: args)
+
+        _ ->
+            False
 
 
 {-| Renders a pair as the two types' debug strings separated by `VS`, for

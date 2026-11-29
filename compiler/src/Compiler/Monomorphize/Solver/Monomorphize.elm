@@ -1163,11 +1163,14 @@ varSuccPass s =
         midKeys =
             Kv.foldl (\k mid acc -> Dict.insert mid k acc) Dict.empty s.lssMemberTable.byKey
 
-        compGlobals =
-            List.foldl
-                (\vsG acc -> Dict.insert (TOpt.toComparableGlobal vsG) vsG acc)
-                Dict.empty
-                (Engine.nodeGlobals s.env)
+        -- A key's global counts only when it has a node, as `Engine.nodeGlobals` lists them.
+        withNode vsG d =
+            case Engine.nodeOf vsG s.env of
+                Just _ ->
+                    Just ( vsG, d )
+
+                Nothing ->
+                    Nothing
 
         -- Minted successors join the key map at once, so the walk can go on below them.
         succSetFor j ms sIn =
@@ -1185,15 +1188,18 @@ varSuccPass s =
                                 Just mkey ->
                                     let
                                         papable =
-                                            case String.split "|" mkey of
-                                                "p" :: gstr :: dstr :: _ ->
-                                                    Maybe.map2 Tuple.pair (Dict.get gstr compGlobals) (String.toInt dstr)
+                                            case mkey of
+                                                Engine.KeyPap vsG k ->
+                                                    withNode vsG k
 
-                                                "g" :: gstr :: _ ->
-                                                    Maybe.map (\vsG -> ( vsG, 0 )) (Dict.get gstr compGlobals)
+                                                Engine.KeyGlobal vsG ->
+                                                    withNode vsG 0
 
-                                                "c" :: gstr :: _ ->
-                                                    Maybe.map (\vsG -> ( vsG, 0 )) (Dict.get gstr compGlobals)
+                                                Engine.KeyGround vsG _ ->
+                                                    withNode vsG 0
+
+                                                Engine.KeyCtor vsG ->
+                                                    withNode vsG 0
 
                                                 _ ->
                                                     Nothing
@@ -1786,7 +1792,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
 
         -- One `pos|` row per arrow: global, path, annotation form, registry index.
         memberKeyOf =
-            Kv.foldl (\k mid acc -> Dict.insert mid k acc) Dict.empty sFinal.lssMemberTable.byKey
+            Kv.foldl (\k mid acc -> Dict.insert mid (Engine.memberKeyToString k) acc) Dict.empty sFinal.lssMemberTable.byKey
 
         posWalk path monoType acc =
             case monoType of
@@ -3475,7 +3481,7 @@ multiSetCensusBlock byArrow memberTable =
     else
         let
             keyOf =
-                Kv.foldl (\k mid acc -> Dict.insert mid k acc) Dict.empty memberTable.byKey
+                Kv.foldl (\k mid acc -> Dict.insert mid (Engine.memberKeyToString k) acc) Dict.empty memberTable.byKey
         in
         String.join "\n"
             (List.map
@@ -3643,7 +3649,7 @@ seedSpec global monoType s =
         s1 =
             if s.env.lss.enabled then
                 Engine.recordSpecWidenedKey specId
-                    (Mono.toComparableMonoType (Mono.widenSets monoType))
+                    (Engine.specWidenedKeyOf (Mono.widenSets monoType))
                     s
 
             else
@@ -4524,7 +4530,7 @@ assembleRawGraph s mainSpecId flagsDecoderSpecId flagsSchemaStr =
         , lssMemberOrigins = buildMemberOrigins s.env s.lssMemberTable
         , lssMemberKinds =
             if s.env.lss.report then
-                Kv.foldl (\key mid acc -> Dict.insert mid key acc) Dict.empty s.lssMemberTable.byKey
+                Kv.foldl (\key mid acc -> Dict.insert mid (Engine.memberKeyToString key) acc) Dict.empty s.lssMemberTable.byKey
 
             else
                 Dict.empty
@@ -4534,7 +4540,7 @@ assembleRawGraph s mainSpecId flagsDecoderSpecId flagsSchemaStr =
 
 
 {-| Returns what each member that is not a lambda stands for, by member id, from
-its key's prefix and its recorded source: a `g|` member is a global, or a
+its key's form (`Engine.MemberKey`) and its recorded source: a `g|` member is a global, or a
 constructor when `globalOrigin` finds one behind it; `c|` a constructor; `k|` a
 kernel; `a|` an accessor, named by the rest of its key; `p|` a partial
 application. Lambda (`l|`) members, and members whose recorded source is not of
@@ -4546,16 +4552,14 @@ buildMemberOrigins env table =
     -- not reach the result.
     Kv.foldl
         (\key mid acc ->
-            case String.left 2 key of
-                "g|" ->
-                    case Kv.get mid table.sources of
-                        Just (Engine.SourceGlobal g) ->
-                            Dict.insert mid (globalOrigin env g) acc
+            case key of
+                Engine.KeyGlobal _ ->
+                    globalMemberOrigin env table mid acc
 
-                        _ ->
-                            acc
+                Engine.KeyGround _ _ ->
+                    globalMemberOrigin env table mid acc
 
-                "c|" ->
+                Engine.KeyCtor _ ->
                     case Kv.get mid table.sources of
                         Just (Engine.SourceGlobal (TOpt.Global home name)) ->
                             Dict.insert mid (Mono.OriginCtor home name) acc
@@ -4563,7 +4567,7 @@ buildMemberOrigins env table =
                         _ ->
                             acc
 
-                "k|" ->
+                Engine.KeyKernel _ _ ->
                     case Kv.get mid table.sources of
                         Just (Engine.SourceKernel ( prefix, home, name )) ->
                             Dict.insert mid (Mono.OriginKernel prefix home name) acc
@@ -4571,10 +4575,10 @@ buildMemberOrigins env table =
                         _ ->
                             acc
 
-                "a|" ->
-                    Dict.insert mid (Mono.OriginAccessor (String.dropLeft 2 key)) acc
+                Engine.KeyAccessor field ->
+                    Dict.insert mid (Mono.OriginAccessor field) acc
 
-                "p|" ->
+                Engine.KeyPap _ _ ->
                     case Kv.get mid table.sources of
                         Just (Engine.SourcePap (TOpt.Global home name) supplied) ->
                             Dict.insert mid (Mono.OriginPap home name supplied) acc
@@ -4582,11 +4586,24 @@ buildMemberOrigins env table =
                         _ ->
                             acc
 
-                _ ->
+                Engine.KeyLambda _ _ ->
                     acc
         )
         Dict.empty
         table.byKey
+
+
+{-| Adds the origin of member `mid`, a `g|` member, when its recorded source is
+a global: `globalOrigin` of that global.
+-}
+globalMemberOrigin : Engine.Env -> Engine.LssMemberTable -> Int -> Dict.Dict Int Mono.MemberOrigin -> Dict.Dict Int Mono.MemberOrigin
+globalMemberOrigin env table mid acc =
+    case Kv.get mid table.sources of
+        Just (Engine.SourceGlobal g) ->
+            Dict.insert mid (globalOrigin env g) acc
+
+        _ ->
+            acc
 
 
 {-| Returns `OriginCtor` for a global that is a constructor or box, through

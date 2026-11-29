@@ -333,12 +333,13 @@ eraseTypeMaybe e t =
             Nothing
 
 
-{-| The types `eraseTypeMemo` has erased, keyed by the type under `==` (a `Kv`
-hashes it with eco's value hash, which agrees with `==`). The result keeps the
-input's lambda sets and type-variable ids, so only an equal type may share it.
+{-| The types `eraseTypeMemo` has erased, keyed by the type as a `Hashed`
+(`Mono.hashChild`), whose hash a composite built by its smart constructor keeps
+in a slot. The result keeps the input's lambda sets and type-variable ids, so
+only an equal type may share it.
 -}
 type alias EraseMemo =
-    Kv Mono.MonoType (Maybe Mono.MonoType)
+    Kv (Hashed Mono.MonoType) (Maybe Mono.MonoType)
 
 
 {-| `eraseTypeMaybe`, remembered for each composite type: the graph's types
@@ -370,7 +371,11 @@ eraseTypeMemo e t memo =
 
 eraseTypeRemember : Erasable -> Mono.MonoType -> EraseMemo -> ( Maybe Mono.MonoType, EraseMemo )
 eraseTypeRemember e t memo =
-    case Kv.get t memo of
+    let
+        key =
+            Mono.hashChild t
+    in
+    case Kv.get key memo of
         Just r ->
             ( r, memo )
 
@@ -379,7 +384,7 @@ eraseTypeRemember e t memo =
                 r =
                     eraseTypeMaybe e t
             in
-            ( r, Kv.insert t r memo )
+            ( r, Kv.insert key r memo )
 
 
 eraseList : Erasable -> List (Hashed Mono.MonoType) -> Maybe (List Mono.MonoType)

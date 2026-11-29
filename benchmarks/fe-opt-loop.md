@@ -1697,6 +1697,17 @@ Same source (the Phase 2 tree), cold, interleaved (wall s; parse/check/build s):
   module (`fromCan`, dealiasing) +235, and GC (tenure, marking) about +1,500: it removes TypeTable's ~2 s and adds
   more. TTVAR removes ~0.47 s of hashing (its hits still walk once, in `==`), below the noise of the wall time.
 
+### r4a: mono-hash loop round 4 applied (benchmarks/mono-hash-loop.md: MH8 spec keys as `Mono.specKeyType` representatives, MH10 `Hashed` AbiCloning fingerprints, MH11 `Data.HashMap` removed, MH12 EraseWrappers memo keyed by `Hashed`, on top of MH7): **3 interleaved cold self-compiles, same session, nothing else running: R4A 62.43 vs MH7 63.98 s median (−1.55 s, −2.4 %), all in mono; output byte-identical; KEPT**
+
+- Arms: `eco-optR4A` (snapshot `mh-r4-applied`) and `eco-optMH7`, both compiling the live tree (== `mh-r4-applied`).
+  Runs: R4A 62.43 / 62.37 / 62.85, MH7 63.23 / 63.98 / 64.35 s. Medians: parse/check/build 21.0 / 21.0 s, mono
+  23.0 / 24.4 s, MLIR 10.4 / 10.2 s, max RSS 6.68 / 6.75 GB. GC counters were not captured.
+- Both arms deterministic, and their `out.mlir` and `.ecot`/`.eci` are byte-identical. The harness's "fixed point:
+  DIFF" compares with `ecoR4A.mlir`, which a hand-run `fe-loop-build.sh` built with `eco-opt-prev` still on
+  TH7c, not MH7; it is not a defect of the change. Unit tests of the four experiments 305 / 0.
+- Each experiment alone vs MH7 (sequential runs): MH10 −1.9 %, MH8 −0.2 % (mono −0.9 s, pcb +0.4 s), MH12 −0.2 %,
+  MH11 +0.2 %; MH9 (`Hashed` typechecker types) +2.5 % and +920 MB, not applied.
+
 ## 6a. Batched end-of-series gates (run once each, after S8)
 
 - **G5 `TypedOptimizedCodecTest` (new):** 135/135 standard-suite modules round-trip the v2 codec
@@ -2015,3 +2026,4 @@ same-sitting control run, not the `ref` row's recorded wall. Details live in eac
 | hv2t | 69.03 | — | 1442 | 8 | — | 7349616 | 4.2 with a trailing 4-byte slot: allocation -21 MB vs hv2 (2nd session), wall flat (hv2 68.38, hv2s 70.29 same session) | hv2 |
 | p5r | 71.01 | +1.57 | 1468 | 8 | — | 7737728 | REVERTED (hashed-self-hashing-constructors Phase 5 rewritten: typed-graph types as Hashed, TypeTable on Kv; +2.3 % vs base same session, RSS +4 %; fixed point, .ecot identical) | hv2t |
 | ttvar | 69.46 | +0.02 | 1441 | 8 | — | 7332312 | FLAT, REVERTED (typetable-solver-variable-keys: verified var memo; hashing −0.47 s CPU; fixed point, .ecot identical; only a cache in front of hashT) | hv2t |
+| r4a | 62.43 | −1.55 | — | — | — | 6680116 | KEPT (mono-hash round 4: MH8 + MH10 + MH11 + MH12 together, Data.HashMap removed; 3 interleaved rounds vs MH7 63.98 same session: −2.4 %, mono 24.4 → 23.0 s, RSS −72 MB; output byte-identical) | MH7 |

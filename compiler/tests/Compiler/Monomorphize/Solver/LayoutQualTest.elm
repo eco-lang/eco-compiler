@@ -60,9 +60,10 @@ The tests establish:
   - No widened key, for a type of each `MonoType` constructor and each arrow
     annotation, starts with a digit, so none can equal a `SpecId` written in
     the same position.
-  - `layoutQualKey` gives `l|42|A(I->I)` and `False` when spec 7's widened
-    key is recorded (instance tag 0, which adds nothing), and `l|42|8` and
-    `True` for spec 8, which has none.
+  - `layoutQualKey` gives a family key rendered (`Engine.memberKeyToString`)
+    as `l|42|A(I->I)`, and `False`, when spec 7's widened key is recorded
+    (instance tag 0, which adds nothing), and `l|42|8` and `True` for spec 8,
+    which has none.
   - With instance tag 513 the key ends in `|#513`, and tags 0, 1, 2 and 513
     give four different keys.
   - `Engine.mixTag 0 1` differs from `mixTag (mixTag 0 1) 1`: ordinal 1
@@ -125,6 +126,7 @@ import Compiler.IR.Source as Src
 import Compiler.Monomorphize.Solver.Engine as Engine
 import Dict
 import Expect
+import Hash exposing (Hashed)
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -188,11 +190,23 @@ everyTypeShape =
 
 
 {-| A table of widened keys, as `LssMemberTable.specWidenedKeys` holds them,
-with `A(I->I)` recorded for spec 7 and nothing for any other spec.
+with the key of `A(I->I)` recorded for spec 7 and nothing for any other spec.
 -}
-spec7WidenedKeys : Array.Array (Maybe String)
+spec7WidenedKeys : Array.Array (Maybe (Hashed Mono.MonoType))
 spec7WidenedKeys =
-    Array.set 7 (Just "A(I->I)") (Array.repeat 8 Nothing)
+    Array.set 7
+        (Just (Engine.specWidenedKeyOf (Mono.mFunction Mono.topWiden [ Mono.MInt ] Mono.MInt)))
+        (Array.repeat 8 Nothing)
+
+
+{-| Returns `Engine.layoutQualKey`'s family key rendered as its string
+(`Engine.memberKeyToString` of the key with no capture signature), with its
+fallback flag.
+-}
+renderedLayoutQualKey : Int -> Int -> Int -> ( String, Bool )
+renderedLayoutQualKey raw instTag specId =
+    Tuple.mapFirst (\familyKey -> Engine.memberKeyToString (Engine.KeyLambda familyKey ""))
+        (Engine.layoutQualKey spec7WidenedKeys raw instTag specId)
 
 
 {-| The tests of widened keys, `Engine.layoutQualKey`, `Engine.mixTag` and
@@ -218,15 +232,15 @@ purePins =
     , Test.test "layoutQualKey: captured key qualifies by the widened key" <|
         \() ->
             Expect.equal ( "l|42|A(I->I)", False )
-                (Engine.layoutQualKey spec7WidenedKeys 42 0 7)
+                (renderedLayoutQualKey 42 0 7)
     , Test.test "layoutQualKey: missing capture falls back to SpecId qualification" <|
         \() ->
             Expect.equal ( "l|42|8", True )
-                (Engine.layoutQualKey spec7WidenedKeys 42 0 8)
+                (renderedLayoutQualKey 42 0 8)
     , Test.test "layoutQualKey: a non-zero instance tag appends an unambiguous #-marked component" <|
         \() ->
             Expect.equal ( "l|42|A(I->I)|#513", False )
-                (Engine.layoutQualKey spec7WidenedKeys 42 513 7)
+                (renderedLayoutQualKey 42 513 7)
     , Test.test "layoutQualKey: distinct instance tags never collide with each other or with the untagged key" <|
         \() ->
             let
@@ -274,11 +288,14 @@ purePins =
     , Test.test "internMemberKey: re-mint of one key is idempotent (same id, no growth)" <|
         \() ->
             let
+                key =
+                    Engine.KeyLambda (Tuple.first (Engine.layoutQualKey spec7WidenedKeys 42 0 7)) ""
+
                 ( id1, t1, n1 ) =
-                    Engine.internMemberKey "l|42|A(I->I)" Engine.emptyMemberTable 5000
+                    Engine.internMemberKey key Engine.emptyMemberTable 5000
 
                 ( id2, _, n2 ) =
-                    Engine.internMemberKey "l|42|A(I->I)" t1 n1
+                    Engine.internMemberKey key t1 n1
             in
             Expect.equal ( id1, n1 ) ( id2, n2 )
     ]
