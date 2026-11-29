@@ -27,3 +27,26 @@ Notes
   (`Hasher::boxed`/`string`/`mix`, ~1.3 % of all samples) — what storing the hash in `Hashed` children would save.
 - MH2 narrows layout and spec hashes from 26 to 18 bits; `Mono_layoutMap` stayed at 1.07 %, so no harm seen.
 - Not run: the name-content hash for `mCustom` (layout.member still does 0.585 failed compares per lookup; layoutMap ~1 %).
+
+## Round 2 (2026-11-29), base MH3 applied (snapshot `mh3-applied`, compiler `eco-optMH3b`)
+
+| ID | change | wall (median) vs MH3b, same set | mono phase | profile | output |
+|---|---|---:|---:|---|---|
+| MH5 | EraseWrappers' `eraseTypeRemember` memo on `Kv` | 64.28 vs 64.51 (−0.4 %, noise) | 24.6 vs 24.8 | erase 0.28 → 0.50 % | identical, 39/39 tests |
+| MH4 | `MonoType` children are `Hashed MonoType` (eager slots; 39 src + 44 test files, by a subagent) | 64.54 vs 63.89 (+1.0 %) | 24.8 vs 24.7 | hashCons 3.34 → 2.04 %, `Hasher::boxed` 1.36 → 0.86 % | identical, 194/194 tests |
+| MH6 | lazy constructor hash slots (runtime/codegen/front end only, applied to nothing) | 63.59 vs 63.56 (+0.0 %) | 24.3 vs 24.4 | — | identical (the compiler builds no `Hash.hashed (Ctor ...)`) |
+
+- MH5: the spec hash was already adequate for this memo (0.35 failed compares per lookup), so the per-probe value-hash
+  walk costs more than the collisions it removes.
+- MH4: the probe walk of the *children* is gone, but Intern still keys `Kv` on the plain top word, so each probe still
+  hashes the top node's own fields (module and type-name Strings), and construction now hashes them once more into the
+  slot (`eco_hash_walk`). The `Hash.value` unwraps and extra `List.map Hash.value` allocations eat the rest. Untested
+  follow-up: key the tables by `Hash.hashed mt` (free for a slotted node), so a probe reads the slot and walks nothing.
+- MH6: a Custom's/Record's slot is 0 until the hash is first read. `viewHash` fills it (`fillSlots`, ValueHash.cpp):
+  an explicit stack, a walk that meets an empty child slot pushes the child and retries, so each node is hashed once,
+  from its children's stored hashes, without deep recursion; relaxed 32-bit store as for Strings. Readers updated:
+  `unwrapHashedViews` (Utils.cpp), the inline read (`expandHashedHashMarkers`, cold call on a loaded 0); the P1 census
+  masks the slot; `generateHashedConstruct` stores 0 (`ctorHashOps` left in place, now unused). Unit suite 3,195/3,195
+  incl. two new tests (fill = eager hash, children first, `==` fills; a 200,000-long chain), Hash E2E 14/14 native + JS.
+  License re-audit lines for Eco.FNV.hash/hashed and the Utils.cpp kernels. Invariants HEAP_090, HEAP_SNAPSHOT_001,
+  CGEN_095/097 would need amending if it lands. Code: snapshot `try-mh-MH6`, `local-dev/mono-hash-loop/MH6/step.patch`.

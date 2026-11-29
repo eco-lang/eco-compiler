@@ -73,9 +73,14 @@ bool unwrapHashedViews(uint64_t& a, uint64_t& b) {
     auto parts = [](uint64_t& w) -> u32 {
         void* o = Allocator::resolveFast(hpFromBits(w));
         if (isViewBits(w)) {
+            const uint64_t view = w;
             w = stripView(w);
-            // A Custom's or Record's slot inline; a String view's value hash out of line.
-            return hasHashSlot(static_cast<Header*>(o)) ? static_cast<u32>(*hashSlotPtr(o)) : hashedViewHash(o);
+            // A Custom's or Record's filled slot inline; an empty slot or a String view's value hash out of line.
+            if (hasHashSlot(static_cast<Header*>(o))) {
+                const u32 v = __atomic_load_n(reinterpret_cast<u32*>(hashSlotPtr(o)), __ATOMIC_RELAXED);
+                if (v != 0) return v;
+            }
+            return hashedViewHash(view);
         }
         ElmHashed* hd = static_cast<ElmHashed*>(o);
         w = hpBits(hd->value);

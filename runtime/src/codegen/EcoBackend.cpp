@@ -2475,6 +2475,8 @@ static void expandStringLenMarkers(Module &m) {
 //   a view of any other object        -> call gc-leaf eco_hashed_view_hash (a String's value hash, from its
 //                                        HEAP_088 raw state)
 //
+// and a loaded 0 (a slot whose hash is not computed yet, HEAP_090) calls eco_hashed_view_hash, which fills it.
+//
 // The first two are one load at a selected offset, the third the cold edge. Marker (not an MLIR diamond)
 // because the read sits inside single-block scf regions, as for __eco_string_len_inline. MUST run before
 // expandInlineDerefs. Erases the marker declaration; stops the process with a fatal error if a use survives.
@@ -2544,7 +2546,21 @@ static void expandHashedHashMarkers(Module &m) {
         phi->addIncoming(slowHash, slowBB);
         phi->addIncoming(fastHash, fastBB);
 
-        ci->replaceAllUsesWith(phi);
+        // A Custom's or Record's slot reads 0 until its hash is first needed (HEAP_090): the cold call fills it.
+        // A wrapper's hash and every filled slot are never 0.
+        Value *empty = pb.CreateICmpEQ(phi, ConstantInt::get(i32Ty, 0), "eco.hempty");
+        Instruction *fillTerm = SplitBlockAndInsertIfThen(empty, ci, /*Unreachable=*/false,
+                                                          MDBuilder(ctx).createBranchWeights(1, 1000));
+        BasicBlock *fillBB = fillTerm->getParent();
+        IRBuilder<> eb(fillTerm);
+        Value *filled = eb.CreateTrunc(eb.CreateCall(slowFn, {v}), i32Ty, "eco.hfilled");
+        BasicBlock *readBB = phi->getParent();
+        IRBuilder<> qb(&*ci->getParent()->getFirstInsertionPt());
+        PHINode *result = qb.CreatePHI(i32Ty, 2, "eco.hhash.res");
+        result->addIncoming(filled, fillBB);
+        result->addIncoming(phi, readBB);
+
+        ci->replaceAllUsesWith(result);
         ci->eraseFromParent();
     }
 

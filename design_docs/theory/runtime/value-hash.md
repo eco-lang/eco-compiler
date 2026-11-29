@@ -165,9 +165,11 @@ A `Hashed` has a second representation that allocates no wrapper: the value's ob
 its hash in a slot, referred to by its word with bit 53 set (a *view*). The slot is one word after a
 Custom's or Record's fields and extension kind words, flagged by `Header.refcount` bit 14, holding the
 v5 hash of the object's word as the walker walks it (tag included). Compiled code makes one for
-`Hash.hashed (Ctor ...)` of a constructor built in place: the chain below, extended with an inline loop
-for a `List` field of `Hashed`, String, tuple or record elements, computes the hash before the object is
-allocated, and `eco.hashed.view` fills the slot (CGEN_097). `Eco_Kernel_FNV_hashed` views an object
+`Hash.hashed (Ctor ...)` of a constructor built in place: the construct allocates the slot and
+`eco.hashed.view` leaves it 0, so an object whose hash is never read is never hashed (CGEN_097). The
+first read fills it (`fillSlots`): children met with an empty slot are filled first, from an explicit
+stack, so each object is hashed once from its children's stored hashes; the store is a relaxed 32-bit
+atomic, as for a String's slot, and every writer writes the same number. `Eco_Kernel_FNV_hashed` views an object
 that already has a slot, and a String with a HEAP_088 slot (32+ units, or a slice, rope, UTF-8 view or
 large String), whose stored hash is its value hash computed from the raw state; everything else (an
 unslotted object, a bare tagged word, a nullary constructor, a primitive, a short String, a view) gets a
@@ -176,7 +178,7 @@ exactly as a wrapper of the same value; a slotted object reached as a plain valu
 without a slot (the walker stops at `header.size` fields). `==` compares a `Hashed` with a `Hashed` in
 either representation by hash and then value. The inline reads decide by bit 53: `Hash.value` strips it
 or loads the wrapper's value (one select), and the stored hash is one load at a selected offset, with a
-cold call (`eco_hashed_view_hash`) for a String view.
+cold call (`eco_hashed_view_hash`) for a String view or a slot that reads 0.
 
 ## Cached String hashes (HEAP_088)
 

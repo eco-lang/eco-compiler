@@ -8,7 +8,9 @@
  * tagged union's bits 43-52 under it) on root slots, fields and JIT roots, and keeps the slot; the walker
  * hashes a view as it hashes a wrapper of the same value, and a slotted object reached plainly as the plain
  * value; `==` compares views and wrappers by hash, then value; and `FNV.hashed` / `FNV.value` make and
- * read views.
+ * read views. A slot may also start empty (0) and be filled the first time its hash is read: the filled
+ * hash is the one an eager slot holds, children's empty slots are filled first, a chain of 200,000 empty
+ * views fills without deep recursion, and `==` fills empty slots before comparing them.
  */
 
 #include "HashSlotViewTest.hpp"
@@ -52,8 +54,8 @@ HPointer str(const std::string& s) { return alloc::allocString(std::u16string(s.
 // Returns a hash-slotted copy of the Custom `plain` (whose word may be tagged), with its slot holding the
 // hash of `plain`'s word, as `Hash.hashed` of a constructor stores it. The result is untagged; tag it as
 // `plain` is. `plain` must be rooted by the caller.
-HPointer slottedCopy(HPointer& plain) {
-    const u32 h = static_cast<u32>(valueHash(plain));
+HPointer slottedCopy(HPointer& plain, bool lazy = false) {
+    const u32 h = lazy ? 0 : static_cast<u32>(valueHash(plain));
     Custom* src = static_cast<Custom*>(Allocator::instance().resolve(plain));
     const u32 n = src->header.size;
     HPointer out = ptr(eco_alloc_custom_hash_slot(src->ctor, n));
@@ -243,6 +245,83 @@ void walker() {
     TEST_ASSERT(valueHash(t1) != valueHash(t2));
     *hashSlotPtr(a.resolve(slotted)) ^= 1u;
     for (HPointer* r : {&t4, &t3, &t2, &t1, &wrapper, &view, &slotted, &plain}) roots.removeRoot(r);
+}
+
+// ---- lazy slots: 0 until the hash is first read
+
+u32 slotOf(HPointer p) { return static_cast<u32>(*hashSlotPtr(Allocator::instance().resolve(p))); }
+
+void lazyFill() {
+    Allocator& a = initAllocator();
+    RootSet& roots = a.getRootSet();
+    // (a) an empty slot is filled by the first read with the hash an eager slot holds.
+    HPointer plain = withTag(smallCustom("lazy", 7), 2);
+    roots.addRoot(&plain);
+    HPointer lazy = withTag(slottedCopy(plain, true), 2);
+    roots.addRoot(&lazy);
+    TEST_ASSERT(slotOf(lazy) == 0);
+    TEST_ASSERT(valueHash(viewOf(lazy)) == valueHash(plain));
+    TEST_ASSERT(slotOf(lazy) == static_cast<u32>(valueHash(plain)));
+    // (b) an empty child slot is filled before its parent's, and the parent hashes as an eager parent.
+    HPointer innerPlain = smallCustom("inner", 1);
+    roots.addRoot(&innerPlain);
+    HPointer innerLazy = slottedCopy(innerPlain, true);
+    roots.addRoot(&innerLazy);
+    HPointer innerEager = slottedCopy(innerPlain);
+    roots.addRoot(&innerEager);
+    HPointer outerPlainL = alloc::custom(4, {alloc::boxed(viewOf(innerLazy)), alloc::unboxedInt(2)}, std::vector<u8>{0, 1});
+    roots.addRoot(&outerPlainL);
+    HPointer outerLazy = slottedCopy(outerPlainL, true);
+    roots.addRoot(&outerLazy);
+    HPointer outerPlainE = alloc::custom(4, {alloc::boxed(viewOf(innerEager)), alloc::unboxedInt(2)}, std::vector<u8>{0, 1});
+    roots.addRoot(&outerPlainE);
+    HPointer outerEager = slottedCopy(outerPlainE);
+    roots.addRoot(&outerEager);
+    TEST_ASSERT(slotOf(innerLazy) == 0 && slotOf(outerLazy) == 0);
+    TEST_ASSERT(valueHash(viewOf(outerLazy)) == static_cast<int64_t>(slotOf(outerEager)));
+    TEST_ASSERT(slotOf(innerLazy) == slotOf(innerEager));
+    // (c) == fills empty slots before comparing by them.
+    HPointer twinPlain = smallCustom("lazy", 7);
+    roots.addRoot(&twinPlain);
+    HPointer twin = slottedCopy(twinPlain, true);
+    roots.addRoot(&twin);
+    HPointer otherPlain = smallCustom("lazy", 8);
+    roots.addRoot(&otherPlain);
+    HPointer other = slottedCopy(otherPlain, true);
+    roots.addRoot(&other);
+    HPointer fresh = slottedCopy(plain, true); // untagged, like `twin`
+    roots.addRoot(&fresh);
+    TEST_ASSERT(equal(viewOf(fresh), viewOf(twin)));
+    TEST_ASSERT(!equal(viewOf(fresh), viewOf(other)));
+    TEST_ASSERT(slotOf(twin) != 0 && slotOf(other) != 0 && slotOf(fresh) == slotOf(twin));
+    for (HPointer* r : {&fresh, &other, &otherPlain, &twin, &twinPlain, &outerEager, &outerPlainE, &outerLazy,
+                        &outerPlainL, &innerEager, &innerLazy, &innerPlain, &lazy, &plain})
+        roots.removeRoot(r);
+}
+
+// (d) A chain of 200,000 views with empty slots, each holding the one before it, fills from one read without
+// recursing once per link, and gives the hash of the same chain built with eager slots.
+void lazyChain() {
+    Allocator& a = initAllocator();
+    RootSet& roots = a.getRootSet();
+    HPointer endPlain = smallCustom("end", 0);
+    roots.addRoot(&endPlain);
+    HPointer lazyTop = slottedCopy(endPlain, true);
+    roots.addRoot(&lazyTop);
+    HPointer eagerTop = slottedCopy(endPlain);
+    roots.addRoot(&eagerTop);
+    HPointer plain = endPlain;
+    roots.addRoot(&plain);
+    for (i64 i = 1; i <= 200000; ++i) {
+        plain = alloc::custom(5, {alloc::boxed(viewOf(lazyTop)), alloc::unboxedInt(i)}, std::vector<u8>{0, 1});
+        lazyTop = slottedCopy(plain, true);
+        plain = alloc::custom(5, {alloc::boxed(viewOf(eagerTop)), alloc::unboxedInt(i)}, std::vector<u8>{0, 1});
+        eagerTop = slottedCopy(plain);
+    }
+    TEST_ASSERT(slotOf(lazyTop) == 0);
+    TEST_ASSERT(valueHash(viewOf(lazyTop)) == static_cast<int64_t>(slotOf(eagerTop)));
+    TEST_ASSERT(slotOf(lazyTop) == slotOf(eagerTop));
+    for (HPointer* r : {&plain, &eagerTop, &endPlain, &lazyTop}) roots.removeRoot(r);
 }
 
 // ---- equality
@@ -462,6 +541,8 @@ void registerHashSlotViewTests(Testing::TestSuite& suite) {
     suite.add(Testing::UnitTest("HashSlotView: CAF promotion keeps views", cafPromotion));
     suite.add(Testing::UnitTest("HashSlotView: a view hashes as a wrapper, a slotted object as plain", walker));
     suite.add(Testing::UnitTest("HashSlotView: == over views and wrappers", equality));
+    suite.add(Testing::UnitTest("HashSlotView: an empty slot is filled on first read, children first", lazyFill));
+    suite.add(Testing::UnitTest("HashSlotView: a 200,000-long chain of empty slots fills iteratively", lazyChain));
     suite.add(Testing::UnitTest("HashSlotView: FNV.hashed views slotted objects, FNV.value strips", kernels));
     suite.add(Testing::UnitTest("HashSlotView: a String with a slot (32+ units, a rope, a flagged short one) is its own Hashed", strings));
 }

@@ -199,8 +199,9 @@ inline uint64_t loadWord(const char* obj, size_t i) {
     return w;
 }
 
-// The word of an object that holds a String's hash slot, and the bits of the slot in it. The slot may be
-// filled after the object survived a collection (HEAP_088), so the census ignores it.
+// The word of an object that holds a String's hash slot (HEAP_088) or a Custom's or Record's (HEAP_090), and
+// the bits of the slot in it. Either slot may be filled after the object survived a collection, so the census
+// ignores it.
 struct SlotMask {
     size_t word = SIZE_MAX;
     uint64_t bits = 0;
@@ -212,6 +213,9 @@ inline SlotMask slotMask(const char* obj) {
         const size_t at = reinterpret_cast<const char*>(slot) - obj;
         m.word = at / 8;
         m.bits = uint64_t{0xFFFFFFFF} << (8 * (at % 8));
+    } else if (hasHashSlot(reinterpret_cast<const Header*>(obj))) {
+        m.word = (reinterpret_cast<const char*>(hashSlotPtr(const_cast<char*>(obj))) - obj) / 8;
+        m.bits = uint64_t{0xFFFFFFFF};
     }
     return m;
 }

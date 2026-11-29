@@ -92,11 +92,21 @@ u32 hashFromRaw(u32 raw, i64 n) { return nonZero(fmix32(raw ^ static_cast<u32>(n
 
 u32 stringValueHash(void* s);
 
+u32 fillSlots(u64 viewBits);
+
+// Returns the low half of the hash slot (HEAP_090) of the slotted Custom or Record `o`: its value hash, or 0
+// while it is not computed.
+u32 loadSlot(void* o) { return __atomic_load_n(reinterpret_cast<u32*>(hashSlotPtr(o)), __ATOMIC_RELAXED); }
+
 // Returns the stored hash of the `Hashed` view `p` (HEAP_091): the low half of its object's hash slot
-// (HEAP_090), or for a String its value hash from the raw state in its HEAP_088 slot.
+// (HEAP_090), computed and stored first if the slot is still 0 (`fillSlots`), or for a String its value hash
+// from the raw state in its HEAP_088 slot.
 u32 viewHash(HPointer p) {
     void* o = Allocator::resolveFast(p);
-    if (hasHashSlot(static_cast<Header*>(o))) return static_cast<u32>(*hashSlotPtr(o));
+    if (hasHashSlot(static_cast<Header*>(o))) {
+        const u32 v = loadSlot(o);
+        return v != 0 ? v : fillSlots(hpBits(p));
+    }
     assert(alloc::isString(o) && stringHashSlot(o) && "a Hashed view refers to an object without a hash slot");
     return stringValueHash(o);
 }
@@ -306,6 +316,9 @@ void noteCached(int64_t n) { add(cached, static_cast<uint64_t>(n)); }
 struct Hasher {
     u32 h = 2166136261u;
     int items = kMaxItems;
+    // Set only by `fillSlots`: a view met with an empty slot is pushed here and ends the walk, instead of
+    // being filled by a nested walk, so filling a deep structure of views needs no deep C++ recursion.
+    std::vector<u64>* pending = nullptr;
 
     void mix(u32 x) { h = (h ^ x) * 16777619u; }
     void mix64(u64 x) { mix(static_cast<u32>(x)); mix(static_cast<u32>(x >> 32)); }
@@ -368,6 +381,14 @@ struct Hasher {
         // A `Hashed` view (HEAP_091) is a `Hashed` whose hash is its object's slot: hashed as a wrapper is,
         // by the stored hash, before the tag of the word it views is looked at.
         if (isViewBits(hpBits(p))) {
+            if (pending != nullptr) {
+                void* o = Allocator::resolveFast(p);
+                if (hasHashSlot(static_cast<Header*>(o)) && loadSlot(o) == 0) {
+                    pending->push_back(hpBits(p));
+                    items = 0;
+                    return;
+                }
+            }
             mix(kHashed);
             mix(viewHash(p));
             return;
@@ -491,6 +512,35 @@ struct Hasher {
 
 u32 finish(const Hasher& h) { return nonZero(fmix32(h.h)); }
 
+// Computes and stores the hash of the view `viewBits` whose slot is 0, and of every view under it, within the
+// walk's bounds, whose slot is 0 too; returns the hash. A slot holds the value hash of its object's plain word
+// (the view's word without bit 53, tag bits kept), as `Hash.hash` of the plain value gives it, so the fill
+// walks that word. A walk that meets an empty child slot stops, the child goes on the stack and is filled
+// first, and the walk is retried, so each object is filled once, from its children's stored hashes. The
+// store is a relaxed atomic 32-bit store, like a String's (HEAP_088): every writer writes the same value,
+// and the object may have survived a collection (the HEAP_SNAPSHOT_001 carve-out of HEAP_090).
+u32 fillSlots(u64 viewBits) {
+    std::vector<u64> stack{viewBits};
+    u32 top = 0;
+    while (!stack.empty()) {
+        const u64 w = stack.back();
+        void* o = Allocator::resolveFast(hpFromBits(w));
+        u32 v = loadSlot(o);
+        if (v == 0) {
+            const size_t before = stack.size();
+            Hasher hasher;
+            hasher.pending = &stack;
+            hasher.boxed(hpFromBits(stripView(w)), 0);
+            if (stack.size() != before) continue;
+            v = finish(hasher);
+            __atomic_store_n(reinterpret_cast<u32*>(hashSlotPtr(o)), v, __ATOMIC_RELAXED);
+        }
+        stack.pop_back();
+        if (stack.empty()) top = v;
+    }
+    return top;
+}
+
 // Returns the value hash of the heap String `s`, as `eco_hash_string` does: from its raw state, filling an
 // empty slot.
 u32 stringValueHash(void* s) {
@@ -553,9 +603,8 @@ extern "C" int64_t eco_hash_value(HPtr value) {
     return static_cast<int64_t>(finish(hasher));
 }
 
-uint32_t Elm::hashedViewHash(void* obj) {
-    if (hasHashSlot(static_cast<Header*>(obj))) return static_cast<u32>(*hashSlotPtr(obj));
-    return stringValueHash(obj);
+uint32_t Elm::hashedViewHash(uint64_t viewBits) {
+    return viewHash(hpFromBits(viewBits));
 }
 
 extern "C" int64_t eco_hashed_view_hash(HPtr value) {

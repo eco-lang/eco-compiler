@@ -51,9 +51,9 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.MonoOpt.KernelVisible as KernelVisible
 import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
-import Data.HashMap as HashMap
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
+import Kv exposing (Kv)
 import Set exposing (Set)
 
 
@@ -332,12 +332,12 @@ eraseTypeMaybe e t =
             Nothing
 
 
-{-| The types `eraseTypeMemo` has erased, keyed by spec hash and confirmed with
-`==`: the result keeps the input's lambda sets and type-variable ids, which the
-keys do not tell apart, so only an equal type may share it.
+{-| The types `eraseTypeMemo` has erased, keyed by the type under `==` (a `Kv`
+hashes it with eco's value hash, which agrees with `==`). The result keeps the
+input's lambda sets and type-variable ids, so only an equal type may share it.
 -}
 type alias EraseMemo =
-    HashMap.HashMap Mono.MonoType (Maybe Mono.MonoType)
+    Kv Mono.MonoType (Maybe Mono.MonoType)
 
 
 {-| `eraseTypeMaybe`, remembered for each composite type: the graph's types
@@ -369,7 +369,7 @@ eraseTypeMemo e t memo =
 
 eraseTypeRemember : Erasable -> Mono.MonoType -> EraseMemo -> ( Maybe Mono.MonoType, EraseMemo )
 eraseTypeRemember e t memo =
-    case HashMap.get Mono.specHashOf (==) t memo of
+    case Kv.get t memo of
         Just r ->
             ( r, memo )
 
@@ -378,7 +378,7 @@ eraseTypeRemember e t memo =
                 r =
                     eraseTypeMaybe e t
             in
-            ( r, HashMap.insert Mono.specHashOf (==) t r memo )
+            ( r, Kv.insert t r memo )
 
 
 eraseList : Erasable -> List Mono.MonoType -> Maybe (List Mono.MonoType)
@@ -1105,7 +1105,7 @@ rewriteNodes p extraTouches extra ctx0 (Mono.MonoGraph g) =
                         ( Nothing, _ ) ->
                             ( Array.push Nothing acc, ( i + 1, l, ( cnt, x, ( vis, memo ) ) ) )
                 )
-                ( Array.empty, ( 0, g.nextLambdaIndex, ( { calls = 0, steps = 0, lastRemoved = Nothing }, ctx0, ( Set.empty, HashMap.empty ) ) ) )
+                ( Array.empty, ( 0, g.nextLambdaIndex, ( { calls = 0, steps = 0, lastRemoved = Nothing }, ctx0, ( Set.empty, Kv.empty ) ) ) )
                 g.nodes
     in
     { nodes = nodes, nextLambda = lam, counts = counts, extra = ctx, visited = visited }
