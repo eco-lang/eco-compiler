@@ -337,7 +337,7 @@ member.
 isSingletonFn : Mono.MonoType -> Bool
 isSingletonFn t =
     case t of
-        Mono.MFunction _ (Mono.LSet [ _ ]) _ _ ->
+        Mono.MFunction (Mono.LSet [ _ ]) _ _ ->
             True
 
         _ ->

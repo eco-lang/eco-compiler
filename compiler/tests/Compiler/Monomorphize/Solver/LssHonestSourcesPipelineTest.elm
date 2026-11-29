@@ -299,7 +299,7 @@ types from `t`, or `Nothing` when `t` is not a function type.
 deepestRetAnno : Mono.MonoType -> Maybe Mono.LambdaSetAnno
 deepestRetAnno t =
     case t of
-        Mono.MFunction _ anno _ ret ->
+        Mono.MFunction anno _ ret ->
             case deepestRetAnno (Hash.value ret) of
                 Just deeper ->
                     Just deeper
@@ -326,19 +326,19 @@ arguments. Other types have none.
 annosOf : Mono.MonoType -> List Mono.LambdaSetAnno
 annosOf t =
     case t of
-        Mono.MFunction _ anno args ret ->
+        Mono.MFunction anno args ret ->
             anno :: (List.concatMap (\arg -> annosOf (Hash.value arg)) args ++ annosOf (Hash.value ret))
 
-        Mono.MList _ el ->
+        Mono.MList el ->
             annosOf (Hash.value el)
 
-        Mono.MTuple _ els ->
+        Mono.MTuple els ->
             List.concatMap (\el -> annosOf (Hash.value el)) (Mono.tupleToList els)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ ft acc -> acc ++ annosOf (Hash.value ft)) [] fields
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.concatMap (\arg -> annosOf (Hash.value arg)) args
 
         _ ->

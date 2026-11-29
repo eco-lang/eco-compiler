@@ -71,7 +71,7 @@ walked the first time it is met.
 collectCustomTypesFromMonoType : Mono.MonoType -> Mono.LayoutMap CustomType -> Mono.LayoutMap CustomType
 collectCustomTypesFromMonoType monoType acc =
     case monoType of
-        Mono.MCustom _ home name args ->
+        Mono.MCustom home name args ->
             if Mono.layoutMapMember monoType acc then
                 acc
 
@@ -80,16 +80,16 @@ collectCustomTypesFromMonoType monoType acc =
                     (Mono.layoutMapInsert monoType ( home, name, List.map Hash.value args ) acc)
                     args
 
-        Mono.MList _ elem ->
+        Mono.MList elem ->
             collectCustomTypesFromMonoType (Hash.value elem) acc
 
-        Mono.MTuple _ elementTypes ->
+        Mono.MTuple elementTypes ->
             List.foldl (\t a -> collectCustomTypesFromMonoType (Hash.value t) a) acc (Mono.tupleToList elementTypes)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ t a -> collectCustomTypesFromMonoType (Hash.value t) a) acc fields
 
-        Mono.MFunction _ _ argTypes resultType ->
+        Mono.MFunction _ argTypes resultType ->
             List.foldl (\t a -> collectCustomTypesFromMonoType (Hash.value t) a)
                 (collectCustomTypesFromMonoType (Hash.value resultType) acc)
                 argTypes
@@ -590,7 +590,7 @@ not list, such as an effect manager's command type, which only a
 ctorShapesOf : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> Maybe (List Mono.CtorShape)
 ctorShapesOf globalTypeEnv monoType =
     case monoType of
-        Mono.MCustom _ canonical typeName monoArgs ->
+        Mono.MCustom canonical typeName monoArgs ->
             case lookupUnion globalTypeEnv canonical typeName of
                 Just (Can.Union unionData) ->
                     Just

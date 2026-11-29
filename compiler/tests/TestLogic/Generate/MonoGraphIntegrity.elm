@@ -228,7 +228,7 @@ checkNodeCallability specId node =
     case node of
         Mono.MonoDefine expr monoType ->
             case monoType of
-                Mono.MFunction _ _ _ _ ->
+                Mono.MFunction _ _ _ ->
                     if isCallableExpression expr then
                         []
 
@@ -240,7 +240,7 @@ checkNodeCallability specId node =
 
         Mono.MonoTailFunc _ _ monoType ->
             case monoType of
-                Mono.MFunction _ _ _ _ ->
+                Mono.MFunction _ _ _ ->
                     []
 
                 _ ->
@@ -337,7 +337,7 @@ inlineLeaves decider =
 isFunctionType : Mono.MonoType -> Bool
 isFunctionType monoType =
     case monoType of
-        Mono.MFunction _ _ _ _ ->
+        Mono.MFunction _ _ _ ->
             True
 
         _ ->
@@ -421,19 +421,19 @@ at any depth.
 customTypesIn : Mono.MonoType -> List Mono.MonoType -> List Mono.MonoType
 customTypesIn monoType acc =
     case monoType of
-        Mono.MCustom _ _ _ typeArgs ->
+        Mono.MCustom _ _ typeArgs ->
             List.foldl (\t a -> customTypesIn (Hash.value t) a) (monoType :: acc) typeArgs
 
-        Mono.MList _ elemType ->
+        Mono.MList elemType ->
             customTypesIn (Hash.value elemType) acc
 
-        Mono.MTuple _ elemTypes ->
+        Mono.MTuple elemTypes ->
             List.foldl (\t a -> customTypesIn (Hash.value t) a) acc (Mono.tupleToList elemTypes)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             List.foldl (\t a -> customTypesIn (Hash.value t) a) acc (Dict.values fields)
 
-        Mono.MFunction _ _ paramTypes returnType ->
+        Mono.MFunction _ paramTypes returnType ->
             List.foldl (\t a -> customTypesIn (Hash.value t) a) (customTypesIn (Hash.value returnType) acc) paramTypes
 
         _ ->

@@ -358,7 +358,7 @@ resultElementSuffix resultType =
         elementSuffix : Mono.MonoType -> String
         elementSuffix arrayType =
             case arrayType of
-                Mono.MCustom _ _ "JsArray" [ elementType ] ->
+                Mono.MCustom _ "JsArray" [ elementType ] ->
                     case Hash.value elementType of
                         Mono.MInt ->
                             "_Int"
@@ -376,7 +376,7 @@ resultElementSuffix resultType =
                     ""
     in
     case resultType of
-        Mono.MTuple _ (Mono.T2 arrayType _) ->
+        Mono.MTuple (Mono.T2 arrayType _) ->
             elementSuffix (Hash.value arrayType)
 
         _ ->
@@ -391,7 +391,7 @@ included.
 listElementSuffix : Mono.MonoType -> String
 listElementSuffix resultType =
     case resultType of
-        Mono.MList _ elementType ->
+        Mono.MList elementType ->
             case Hash.value elementType of
                 Mono.MInt ->
                     "_Int"

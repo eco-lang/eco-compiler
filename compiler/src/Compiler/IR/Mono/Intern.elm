@@ -148,19 +148,19 @@ hashCons mt intern =
 
         Intern m w ->
             case mt of
-                Mono.MList _ _ ->
+                Mono.MList _ ->
                     probe mt m w intern
 
-                Mono.MTuple _ _ ->
+                Mono.MTuple _ ->
                     probe mt m w intern
 
-                Mono.MRecord _ _ ->
+                Mono.MRecord _ ->
                     probe mt m w intern
 
-                Mono.MCustom _ _ _ _ ->
+                Mono.MCustom _ _ _ ->
                     probe mt m w intern
 
-                Mono.MFunction _ _ _ _ ->
+                Mono.MFunction _ _ _ ->
                     probe mt m w intern
 
                 _ ->
@@ -169,19 +169,19 @@ hashCons mt intern =
 
         ReadOnly m _ ->
             case mt of
-                Mono.MList _ _ ->
+                Mono.MList _ ->
                     probeRO mt m intern
 
-                Mono.MTuple _ _ ->
+                Mono.MTuple _ ->
                     probeRO mt m intern
 
-                Mono.MRecord _ _ ->
+                Mono.MRecord _ ->
                     probeRO mt m intern
 
-                Mono.MCustom _ _ _ _ ->
+                Mono.MCustom _ _ _ ->
                     probeRO mt m intern
 
-                Mono.MFunction _ _ _ _ ->
+                Mono.MFunction _ _ _ ->
                     probeRO mt m intern
 
                 _ ->
@@ -309,7 +309,7 @@ unchanged.
 widenSetsGo : MonoType -> Intern -> ( MonoType, Intern )
 widenSetsGo monoType intern0 =
     case monoType of
-        Mono.MFunction _ _ args result ->
+        Mono.MFunction _ args result ->
             let
                 ( args1, i1 ) =
                     widenList args intern0
@@ -319,21 +319,21 @@ widenSetsGo monoType intern0 =
             in
             hashCons (Mono.mFunction Mono.topWiden args1 result1) i2
 
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             let
                 ( inner1, i1 ) =
                     widenSets (Hash.value inner) intern0
             in
             hashCons (Mono.mList inner1) i1
 
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             let
                 ( elems1, i1 ) =
                     Mono.tupleMapAccum (\t i -> widenSets (Hash.value t) i) intern0 elems
             in
             hashCons (Mono.mTuple elems1) i1
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             let
                 ( fields1, i1 ) =
                     Dict.foldl
@@ -349,7 +349,7 @@ widenSetsGo monoType intern0 =
             in
             hashCons (Mono.mRecord fields1) i1
 
-        Mono.MCustom _ home name args ->
+        Mono.MCustom home name args ->
             let
                 ( args1, i1 ) =
                     widenList args intern0

@@ -141,7 +141,7 @@ suite =
                                     |> List.filterMap
                                         (\( i, n ) ->
                                             case n of
-                                                Just (Mono.MonoDefine _ (Mono.MFunction _ _ [ arg ] res)) ->
+                                                Just (Mono.MonoDefine _ (Mono.MFunction _ [ arg ] res)) ->
                                                     if Hash.value arg == Mono.MInt && Hash.value res == Mono.MInt then
                                                         Just i
 

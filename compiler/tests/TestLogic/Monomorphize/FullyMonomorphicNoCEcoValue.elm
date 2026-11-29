@@ -289,20 +289,20 @@ collectTypeVars monoType =
         Mono.MVar mvarId Mono.CNumber ->
             [ String.fromInt (Id.toComparable mvarId) ++ " (number)" ]
 
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             collectTypeVars (Hash.value inner)
 
-        Mono.MFunction _ _ args result ->
+        Mono.MFunction _ args result ->
             List.concatMap (\arg -> collectTypeVars (Hash.value arg)) args
                 ++ collectTypeVars (Hash.value result)
 
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             List.concatMap (\el -> collectTypeVars (Hash.value el)) (Mono.tupleToList elems)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ fieldType acc -> acc ++ collectTypeVars (Hash.value fieldType)) [] fields
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.concatMap (\arg -> collectTypeVars (Hash.value arg)) args
 
         _ ->
@@ -354,13 +354,13 @@ monoTypeToString monoType =
         Mono.MUnit ->
             "()"
 
-        Mono.MList _ elementType ->
+        Mono.MList elementType ->
             "List " ++ monoTypeToString (Hash.value elementType)
 
-        Mono.MTuple _ elements ->
+        Mono.MTuple elements ->
             "(" ++ String.join ", " (List.map (\e -> monoTypeToString (Hash.value e)) (Mono.tupleToList elements)) ++ ")"
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             let
                 fieldStrs =
                     Dict.foldl
@@ -370,10 +370,10 @@ monoTypeToString monoType =
             in
             "{ " ++ String.join ", " fieldStrs ++ " }"
 
-        Mono.MCustom _ _ name _ ->
+        Mono.MCustom _ name _ ->
             name
 
-        Mono.MFunction _ _ params result ->
+        Mono.MFunction _ params result ->
             let
                 paramStr =
                     case params of

@@ -256,7 +256,7 @@ argument that a call passes beyond the first stage still meets its parameter.
 lookupCalleeParamTypes : Mono.SpecializationRegistry -> Int -> Maybe (List Mono.MonoType)
 lookupCalleeParamTypes registry specId =
     case Array.get specId registry.reverseMapping of
-        Just (Just ( _, (Mono.MFunction _ _ _ _) as monoType )) ->
+        Just (Just ( _, (Mono.MFunction _ _ _) as monoType )) ->
             Just (flattenParams monoType)
 
         _ ->
@@ -269,7 +269,7 @@ first; a non-function type has none.
 flattenParams : Mono.MonoType -> List Mono.MonoType
 flattenParams monoType =
     case monoType of
-        Mono.MFunction _ _ paramTypes resultType ->
+        Mono.MFunction _ paramTypes resultType ->
             List.map Hash.value paramTypes ++ flattenParams (Hash.value resultType)
 
         _ ->
@@ -299,7 +299,7 @@ context `ctx` and the callee's SpecId `calleeSpecId`.
 checkListArgConsistency : String -> Int -> Mono.MonoType -> Mono.MonoType -> List String
 checkListArgConsistency ctx calleeSpecId calleeParamType callerArgType =
     case ( calleeParamType, callerArgType ) of
-        ( Mono.MList _ calleeElemHashed, Mono.MList _ callerElemHashed ) ->
+        ( Mono.MList calleeElemHashed, Mono.MList callerElemHashed ) ->
             let
                 calleeElem =
                     Hash.value calleeElemHashed
@@ -390,7 +390,7 @@ monoTypeLabel t =
         Mono.MVar _ Mono.CNumber ->
             "MVar CNumber"
 
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             "Mono.mList (" ++ monoTypeLabel (Hash.value inner) ++ ")"
 
         _ ->

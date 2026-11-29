@@ -153,7 +153,7 @@ checkJoin label specId expr acc =
 
         Just ( kind, branches ) ->
             case Mono.typeOf expr of
-                Mono.MFunction _ (Mono.LSet js) _ _ ->
+                Mono.MFunction (Mono.LSet js) _ _ ->
                     List.foldl
                         (\( index, branch ) a ->
                             case branchProblem js (Mono.typeOf branch) of
@@ -190,7 +190,7 @@ function cannot occur under a function-typed join and is not judged.
 branchProblem : List Int -> Mono.MonoType -> Maybe String
 branchProblem js branchType =
     case branchType of
-        Mono.MFunction _ anno _ _ ->
+        Mono.MFunction anno _ _ ->
             case anno of
                 Mono.LSet ms ->
                     missing js ms |> Maybe.map (\m -> "carries LSet " ++ showMembers ms ++ ", whose member " ++ String.fromInt m ++ " the join leaves out")

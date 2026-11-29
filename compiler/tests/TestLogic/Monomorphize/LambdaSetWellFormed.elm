@@ -13,8 +13,8 @@ says that in a pruned graph `LSet []` is unrepresentable: an unconstrained slot
 is read back as ⊤, never as an empty set. An empty `LSet` would claim that no
 function can arrive where one does, and a later pass that trusts the claim acts
 on nothing. LSS\_001 also says that `LSet` and `LPartial` member lists are
-ascending-sorted without duplicates by construction; the spec key, `annoHash`
-and the set operations of `Compiler.IR.Mono` rely on it, so an unsorted list
+ascending-sorted without duplicates by construction; the spec key and the set
+operations of `Compiler.IR.Mono` rely on it, so an unsorted list
 would key two equal sets apart.
 
 The check compiles the program with `TestLogic.TestPipeline.runToGlobalOpt`
@@ -263,19 +263,19 @@ lists, tuples, records and custom-type arguments.
 annosOf : Mono.MonoType -> List Mono.LambdaSetAnno
 annosOf t =
     case t of
-        Mono.MFunction _ anno args ret ->
+        Mono.MFunction anno args ret ->
             anno :: (List.concatMap (\arg -> annosOf (Hash.value arg)) args ++ annosOf (Hash.value ret))
 
-        Mono.MList _ el ->
+        Mono.MList el ->
             annosOf (Hash.value el)
 
-        Mono.MTuple _ els ->
+        Mono.MTuple els ->
             List.concatMap (\el -> annosOf (Hash.value el)) (Mono.tupleToList els)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ ft acc -> annosOf (Hash.value ft) ++ acc) [] fields
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.concatMap (\arg -> annosOf (Hash.value arg)) args
 
         _ ->

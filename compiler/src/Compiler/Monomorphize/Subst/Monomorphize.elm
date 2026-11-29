@@ -514,9 +514,9 @@ Crashes unless `monoType` is a function of one record argument.
 specializeAccessorGlobal : Name -> Mono.MonoType -> MonoState -> ( Mono.MonoNode, MonoState )
 specializeAccessorGlobal fieldName monoType state =
     case monoType of
-        Mono.MFunction _ _ [ param ] fieldType ->
+        Mono.MFunction _ [ param ] fieldType ->
             case Hash.value param of
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     let
                         recordType =
                             Mono.mRecord (Dict.map (\_ t -> Hash.value t) fields)

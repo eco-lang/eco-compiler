@@ -479,7 +479,7 @@ planParamGroups ctx paramPairs paramMonoTypes body =
 
             else
                 case monoTy of
-                    Mono.MTuple _ ts ->
+                    Mono.MTuple ts ->
                         let
                             layout =
                                 Types.computeTupleLayout (Mono.tupleMap Hash.value ts)
@@ -488,7 +488,7 @@ planParamGroups ctx paramPairs paramMonoTypes body =
                             (Ctx.SplitTuple layout)
                             (Mono.tupleToList (Types.tupleSlotTypes layout))
 
-                    Mono.MCustom _ _ _ _ ->
+                    Mono.MCustom _ _ _ ->
                         case Mono.layoutMapGet monoTy ctx.typeRegistry.ctorShapes of
                             Just [ shape ] ->
                                 if List.length shape.fieldTypes >= 2 && List.length shape.fieldTypes <= 6 then

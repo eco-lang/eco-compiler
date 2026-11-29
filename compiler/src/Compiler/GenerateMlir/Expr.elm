@@ -928,7 +928,7 @@ generateVarKernel ctx kernelPrefix home name monoType =
 
         _ ->
             case monoType of
-                Mono.MFunction _ _ _ _ ->
+                Mono.MFunction _ _ _ ->
                     -- Kernels use total ABI arity (flattened), not stage arity
                     instanceClosureResult ctx1 var kernelPrefix home name monoType (Types.countTotalArity monoType)
 
@@ -1055,7 +1055,7 @@ generateList ctx items listType =
                 headSlotType : MlirType
                 headSlotType =
                     case listType of
-                        Mono.MList _ elemType ->
+                        Mono.MList elemType ->
                             Types.monoTypeToAbi (Hash.value elemType)
 
                         _ ->
@@ -6188,7 +6188,7 @@ spineResultMlirType ctx resultMonoType =
     case ctx.sretTailLayout of
         Just tailLayout ->
             case resultMonoType of
-                Mono.MTuple _ ts ->
+                Mono.MTuple ts ->
                     if
                         Types.tupleSlotTypes (Types.computeTupleLayout (Mono.tupleMap Hash.value ts))
                             == Types.tupleSlotTypes tailLayout
@@ -6490,7 +6490,7 @@ type crashes the compile.
 tupleLiteralLayout : Mono.TupleShape Mono.MonoExpr -> Mono.MonoType -> ( Types.TupleLayout, Mono.TupleShape ( Mono.MonoExpr, ( Mono.MonoType, Bool ) ) )
 tupleLiteralLayout elements tupleType =
     case tupleType of
-        Mono.MTuple _ elementTypes ->
+        Mono.MTuple elementTypes ->
             let
                 layout =
                     Types.computeTupleLayout (Mono.tupleMap Hash.value elementTypes)
@@ -7140,7 +7140,7 @@ psplitAllowPositions kind table =
 isFunctionMonoType : Mono.MonoType -> Bool
 isFunctionMonoType ty =
     case ty of
-        Mono.MFunction _ _ _ _ ->
+        Mono.MFunction _ _ _ ->
             True
 
         _ ->
@@ -7682,7 +7682,7 @@ compile.
 getRecordFields : Mono.MonoType -> Dict.Dict Name.Name (Hashed Mono.MonoType)
 getRecordFields monoType =
     case monoType of
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             fields
 
         _ ->
@@ -7854,7 +7854,7 @@ hashPlanFor monoType =
                 Mono.MString ->
                     HashPrim "string" Types.ecoValue
 
-                Mono.MTuple _ shape ->
+                Mono.MTuple shape ->
                     let
                         elems =
                             List.map Hash.value (Mono.tupleToList shape)
@@ -7868,7 +7868,7 @@ hashPlanFor monoType =
                     in
                     HashTuple (List.indexedMap (\i elemType -> ( \root -> Mono.MonoIndex i container elemType root, hashPlanFor elemType )) elems)
 
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     let
                         layout =
                             Types.computeRecordLayout fields
@@ -7882,7 +7882,7 @@ hashPlanFor monoType =
                             |> List.map (\f -> ( \root -> Mono.MonoField f.name f.monoType root, hashPlanFor f.monoType ))
                             |> HashRecord
 
-                Mono.MCustom _ home "Hashed" _ ->
+                Mono.MCustom home "Hashed" _ ->
                     if home == hashModule then
                         HashHashed
 

@@ -1980,7 +1980,7 @@ uncurryReturnType monoType remainingArgs =
 
     else
         case monoType of
-            Mono.MFunction _ _ params returnType ->
+            Mono.MFunction _ params returnType ->
                 let
                     consumed =
                         min (List.length params) remainingArgs

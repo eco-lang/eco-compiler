@@ -341,7 +341,7 @@ outermost arrow, and all its annotations are returned.
 belowHead : Mono.MonoType -> List Mono.LambdaSetAnno
 belowHead t =
     case t of
-        Mono.MFunction _ _ args ret ->
+        Mono.MFunction _ args ret ->
             List.concatMap (\arg -> annosOf (Hash.value arg)) args ++ annosOf (Hash.value ret)
 
         _ ->
@@ -354,19 +354,19 @@ lists, tuples, records and custom type arguments.
 annosOf : Mono.MonoType -> List Mono.LambdaSetAnno
 annosOf t =
     case t of
-        Mono.MFunction _ anno args ret ->
+        Mono.MFunction anno args ret ->
             anno :: (List.concatMap (\arg -> annosOf (Hash.value arg)) args ++ annosOf (Hash.value ret))
 
-        Mono.MList _ el ->
+        Mono.MList el ->
             annosOf (Hash.value el)
 
-        Mono.MTuple _ els ->
+        Mono.MTuple els ->
             List.concatMap (\el -> annosOf (Hash.value el)) (Mono.tupleToList els)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ ft acc -> acc ++ annosOf (Hash.value ft)) [] fields
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.concatMap (\arg -> annosOf (Hash.value arg)) args
 
         _ ->
@@ -381,9 +381,9 @@ paramHeadAnnos target graph =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ _ (param :: _) _ ->
+                Mono.MFunction _ (param :: _) _ ->
                     case Hash.value param of
-                        Mono.MFunction _ anno _ _ ->
+                        Mono.MFunction anno _ _ ->
                             Just anno
 
                         _ ->

@@ -64,7 +64,7 @@ import System.Crash
 getRecordFields : Mono.MonoType -> Dict.Dict Name.Name (Hashed Mono.MonoType)
 getRecordFields monoType =
     case monoType of
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             fields
 
         _ ->

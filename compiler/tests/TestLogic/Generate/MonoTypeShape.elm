@@ -84,19 +84,19 @@ hasNumberVar monoType =
         Mono.MVar _ Mono.CNumber ->
             True
 
-        Mono.MList _ elemType ->
+        Mono.MList elemType ->
             hasNumberVar (Hash.value elemType)
 
-        Mono.MTuple _ elemTypes ->
+        Mono.MTuple elemTypes ->
             List.any (\t -> hasNumberVar (Hash.value t)) (Mono.tupleToList elemTypes)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             List.any (\t -> hasNumberVar (Hash.value t)) (Dict.values fields)
 
-        Mono.MCustom _ _ _ typeArgs ->
+        Mono.MCustom _ _ typeArgs ->
             List.any (\t -> hasNumberVar (Hash.value t)) typeArgs
 
-        Mono.MFunction _ _ paramTypes returnType ->
+        Mono.MFunction _ paramTypes returnType ->
             List.any (\t -> hasNumberVar (Hash.value t)) paramTypes || hasNumberVar (Hash.value returnType)
 
         _ ->

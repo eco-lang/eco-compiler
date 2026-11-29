@@ -30,7 +30,7 @@ stage; once regrouped into `MFunction [ Int, Int ] Int` it gives `[ 2 ]`.
 collectStageArities : Mono.MonoType -> List Int
 collectStageArities monoType =
     case monoType of
-        Mono.MFunction _ _ paramTypes resultType ->
+        Mono.MFunction _ paramTypes resultType ->
             List.length paramTypes :: collectStageArities (Hash.value resultType)
 
         _ ->

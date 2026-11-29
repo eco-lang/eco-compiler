@@ -465,14 +465,14 @@ constructor of two or three fields, whose fields are then laid out as a tuple's
 sretInfoOf : SretEnv -> Mono.MonoType -> Maybe Ctx.SretInfo
 sretInfoOf env resultType =
     case resultType of
-        Mono.MTuple _ ts ->
+        Mono.MTuple ts ->
             let
                 layout =
                     Types.computeTupleLayout (Mono.tupleMap Hash.value ts)
             in
             Just { layout = layout, slotTypes = Types.tupleSlotTypes layout, ctor = Nothing }
 
-        Mono.MCustom _ _ _ _ ->
+        Mono.MCustom _ _ _ ->
             if env.ctors then
                 case Mono.layoutMapGet resultType env.ctorShapes of
                     Just [ shape ] ->
@@ -940,7 +940,7 @@ boxed where the result's is unboxed cannot be returned through the worker.
 sretLeafMatches : List MlirType -> Mono.MonoType -> Bool
 sretLeafMatches slotTys leafMonoType =
     case leafMonoType of
-        Mono.MTuple _ ts ->
+        Mono.MTuple ts ->
             Mono.tupleToList (Types.tupleSlotTypes (Types.computeTupleLayout (Mono.tupleMap Hash.value ts))) == slotTys
 
         _ ->
@@ -1058,7 +1058,7 @@ psplitOnePass ctorShapes ctorBySpec sretPromoted nodes prev =
     let
         planForParam ( name, monoTy ) body =
             case monoTy of
-                Mono.MTuple _ ts ->
+                Mono.MTuple ts ->
                     let
                         layout =
                             Types.computeTupleLayout (Mono.tupleMap Hash.value ts)
@@ -1069,7 +1069,7 @@ psplitOnePass ctorShapes ctorBySpec sretPromoted nodes prev =
                     else
                         Nothing
 
-                Mono.MCustom _ _ _ _ ->
+                Mono.MCustom _ _ _ ->
                     case Mono.layoutMapGet monoTy ctorShapes of
                         Just [ shape ] ->
                             if List.length shape.fieldTypes >= 2 && List.length shape.fieldTypes <= 6 then

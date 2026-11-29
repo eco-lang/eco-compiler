@@ -18,7 +18,7 @@ A `MonoType` has two keys. Its _specialization key_ is the string
 annotation. Its _layout key_ is the same string with every arrow written `A(`,
 whatever its annotation. The rules of the encoding belong to
 `Compiler.IR.Mono`. That module builds only the specialization key as
-a string; `eqKeyLayout` and `layoutHashOf` work on the type directly. So this
+a string; `eqKeyLayout` works on the type directly. So this
 module carries its own encoder, `referenceKey`, written with an explicit work
 stack rather than the recursion `toComparableMonoType` uses: `referenceKey True`
 builds the specialization key and `referenceKey False` the layout key. The
@@ -49,11 +49,6 @@ What the tests establish:
     `Mono.hashChild`s of them, exactly when the specialization keys are equal.
     On every corpus type, `specKeyType` keeps the specialization key, and
     returns the type itself when it holds nothing the key merges.
-  - On every pair, equal specialization keys give equal `specHashOf` and equal
-    layout keys give equal `layoutHashOf`.
-  - On every corpus type, `specHashOf` and `layoutHashOf` lie in [0, 2^26).
-  - Over the corpus, the number of distinct `specHashOf` values is at least
-    90 % of the number of distinct specialization keys.
   - On every corpus type, `Intern.widenSets` with an empty table gives a type
     `eqKeySpec`-equal to `Mono.widenSets`'s.
   - Each corpus type, hash-consed twice in turn through one table, comes back
@@ -77,7 +72,7 @@ What the tests establish:
     expected answer.
 
 Among what is not tested: `eqKeySpec` and `LPartial` beyond the soundness
-direction above; how well `layoutHashOf` discriminates; whether a hit returns
+direction above; whether a hit returns
 the stored object rather than an equal one, which Elm cannot observe; a memo
 hit carried over from an earlier `Intern.widenSets` call, and
 `Intern.widenSets` on a read-only or disabled table; `Intern.entries`.
@@ -195,53 +190,6 @@ suite =
                         )
                     |> List.map Mono.monoTypeToDebugString
                     |> Expect.equalLists []
-        , Test.test "K4: equal keys imply equal hashes (the only direction the hash contract claims)" <|
-            \_ ->
-                pairs
-                    |> List.filter
-                        (\( a, b ) ->
-                            (Mono.toComparableMonoType a == Mono.toComparableMonoType b)
-                                && (Mono.specHashOf a /= Mono.specHashOf b)
-                                || (referenceKey False a == referenceKey False b)
-                                && (Mono.layoutHashOf a /= Mono.layoutHashOf b)
-                        )
-                    |> List.map describePair
-                    |> Expect.equalLists []
-        , Test.test "K4: hashes stay inside the packing range" <|
-            \_ ->
-                corpus
-                    |> List.filter
-                        (\t ->
-                            let
-                                ( l, s ) =
-                                    ( Mono.layoutHashOf t, Mono.specHashOf t )
-                            in
-                            l < 0 || l >= 67108864 || s < 0 || s >= 67108864
-                        )
-                    |> List.map Mono.monoTypeToDebugString
-                    |> Expect.equalLists []
-        , Test.test "K4: the hash discriminates (a degenerate hash would pass the contract but destroy lookup)" <|
-            \_ ->
-                let
-                    distinctSpecHashes =
-                        List.length (dedupeInt (List.sort (List.map Mono.specHashOf corpus)))
-
-                    distinctSpecKeys =
-                        List.length (dedupe (List.sort (List.map Mono.toComparableMonoType corpus)))
-                in
-                -- Collisions are allowed; the threshold rules out a hash so
-                -- coarse that hash-keyed lookups degenerate into scans.
-                if distinctSpecHashes * 10 >= distinctSpecKeys * 9 then
-                    Expect.pass
-
-                else
-                    Expect.fail
-                        ("hash too coarse: "
-                            ++ String.fromInt distinctSpecHashes
-                            ++ " distinct hashes for "
-                            ++ String.fromInt distinctSpecKeys
-                            ++ " distinct keys"
-                        )
         , Test.test "K6: Intern.widenSets keys identically to Mono.widenSets over the corpus" <|
             -- `Intern.widenSets` is a hand copy of `Mono.widenSets` (Intern
             -- imports Monomorphized, so the copy cannot live there), and
@@ -401,7 +349,7 @@ suite =
 Two of them target a comparison that looks only at hashes or at how the field
 `Dict`s were built. Records with the same fields inserted in opposite orders
 are equal. The single-field records `ab` and `ba` are not equal but carry the
-same packed hash, because `mRecord` hashes a field name by its length only.
+same layout hash, because `mRecord` hashes a field name by its length only.
 
 -}
 recordProbeCases : List ( String, ( MonoType, MonoType ), Bool )
@@ -493,19 +441,19 @@ shapeTags monoType =
         MVar _ CNumber ->
             [ "MVar CNumber" ]
 
-        MList _ inner ->
+        MList inner ->
             "MList" :: shapeTags (Hash.value inner)
 
-        MTuple _ elements ->
+        MTuple elements ->
             ("MTuple " ++ String.fromInt (Mono.tupleArity elements)) :: List.concatMap (\e -> shapeTags (Hash.value e)) (Mono.tupleToList elements)
 
-        MRecord _ fields ->
+        MRecord fields ->
             "MRecord" :: List.concatMap (\f -> shapeTags (Hash.value f)) (Dict.values fields)
 
-        MCustom _ _ _ args ->
+        MCustom _ _ args ->
             "MCustom" :: List.concatMap (\a -> shapeTags (Hash.value a)) args
 
-        MFunction _ anno args ret ->
+        MFunction anno args ret ->
             annoTag anno :: List.concatMap (\a -> shapeTags (Hash.value a)) (ret :: args)
 
 
@@ -547,19 +495,19 @@ needsSpecKeyMerge monoType =
         MVar _ CNumber ->
             True
 
-        MList _ inner ->
+        MList inner ->
             needsSpecKeyMerge (Hash.value inner)
 
-        MTuple _ elems ->
+        MTuple elems ->
             List.any (\t -> needsSpecKeyMerge (Hash.value t)) (Mono.tupleToList elems)
 
-        MRecord _ fields ->
+        MRecord fields ->
             List.any (\t -> needsSpecKeyMerge (Hash.value t)) (Dict.values fields)
 
-        MCustom _ _ _ args ->
+        MCustom _ _ args ->
             List.any (\t -> needsSpecKeyMerge (Hash.value t)) args
 
-        MFunction _ anno args ret ->
+        MFunction anno args ret ->
             (case anno of
                 LTop _ ->
                     anno /= Mono.topWiden
@@ -582,23 +530,6 @@ failure messages.
 describePair : ( MonoType, MonoType ) -> String
 describePair ( a, b ) =
     Mono.monoTypeToDebugString a ++ "  VS  " ++ Mono.monoTypeToDebugString b
-
-
-{-| Returns `sorted` with each run of equal adjacent values reduced to one,
-which leaves one copy of each value when the list is sorted.
--}
-dedupeInt : List Int -> List Int
-dedupeInt sorted =
-    case sorted of
-        a :: b :: rest ->
-            if a == b then
-                dedupeInt (b :: rest)
-
-            else
-                a :: dedupeInt (b :: rest)
-
-        other ->
-            other
 
 
 {-| Returns `sorted` with each run of equal adjacent strings reduced to one,
@@ -1038,19 +969,19 @@ referenceHelper annoSensitive work acc =
                         CNumber ->
                             referenceHelper annoSensitive rest ("I" :: acc)
 
-                MList _ inner ->
+                MList inner ->
                     referenceHelper annoSensitive
                         (WorkType (Hash.value inner) :: WorkMarker ")" :: rest)
                         ("L(" :: acc)
 
-                MTuple _ elementTypes ->
+                MTuple elementTypes ->
                     let
                         newWork =
                             List.foldl (\t w -> WorkType (Hash.value t) :: w) (WorkMarker ")" :: rest) (Mono.tupleToList elementTypes)
                     in
                     referenceHelper annoSensitive newWork ("(" :: String.fromInt (List.length (Mono.tupleToList elementTypes)) :: "T" :: acc)
 
-                MRecord _ fields ->
+                MRecord fields ->
                     let
                         newWork =
                             List.foldl
@@ -1060,7 +991,7 @@ referenceHelper annoSensitive work acc =
                     in
                     referenceHelper annoSensitive newWork ("R(" :: acc)
 
-                MCustom _ canonical name args ->
+                MCustom canonical name args ->
                     let
                         (ModuleName.Canonical ( author, project ) modName) =
                             canonical
@@ -1070,7 +1001,7 @@ referenceHelper annoSensitive work acc =
                     in
                     referenceHelper annoSensitive newWork ("(" :: name :: "\u{0000}" :: modName :: "\u{0000}" :: project :: "\u{0000}" :: author :: "X" :: acc)
 
-                MFunction _ anno args ret ->
+                MFunction anno args ret ->
                     let
                         annoKey =
                             if annoSensitive then

@@ -137,7 +137,7 @@ canTypeToMonoWithI subst canType intern0 =
                     case maybeExtension of
                         Just extMvarId ->
                             case Dict.get (Id.toComparable extMvarId) subst of
-                                Just (Mono.MRecord _ baseFieldsDict) ->
+                                Just (Mono.MRecord baseFieldsDict) ->
                                     Dict.map (\_ ft -> Hash.value ft) baseFieldsDict
 
                                 _ ->

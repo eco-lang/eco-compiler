@@ -193,7 +193,7 @@ paramsUpTo count t =
 
     else
         case t of
-            Mono.MFunction _ _ params ret ->
+            Mono.MFunction _ params ret ->
                 List.map Hash.value (List.take count params) ++ paramsUpTo (count - List.length params) (Hash.value ret)
 
             _ ->
@@ -283,7 +283,7 @@ describes.
 checkArg : Dict.Dict String Int -> Int -> ( Mono.MonoExpr, Mono.MonoType ) -> ( Int, List String ) -> ( Int, List String )
 checkArg letClosures specId ( arg, param ) ( checked, bad ) =
     case param of
-        Mono.MFunction _ anno _ _ ->
+        Mono.MFunction anno _ _ ->
             case argMember letClosures arg of
                 Just m ->
                     case anno of

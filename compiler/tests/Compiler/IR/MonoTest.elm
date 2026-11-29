@@ -251,25 +251,25 @@ customName =
 
 
 {-| Returns `t` with every arrow annotation replaced by one chosen from `seed`
-and the depth, and every compound type's hash replaced by `seed`.
+and the depth, rebuilt without the smart constructors.
 -}
 reannotate : Int -> Mono.MonoType -> Mono.MonoType
 reannotate seed t =
     case t of
-        Mono.MList _ inner ->
-            Mono.MList seed (Mono.hashChild (reannotate (seed + 1) (Hash.value inner)))
+        Mono.MList inner ->
+            Mono.MList (Mono.hashChild (reannotate (seed + 1) (Hash.value inner)))
 
-        Mono.MTuple _ elems ->
-            Mono.MTuple seed (Mono.tupleMap (\e -> Mono.hashChild (reannotate (seed + 1) (Hash.value e))) elems)
+        Mono.MTuple elems ->
+            Mono.MTuple (Mono.tupleMap (\e -> Mono.hashChild (reannotate (seed + 1) (Hash.value e))) elems)
 
-        Mono.MRecord _ fields ->
-            Mono.MRecord seed (Dict.map (\_ ft -> Mono.hashChild (reannotate (seed + 1) (Hash.value ft))) fields)
+        Mono.MRecord fields ->
+            Mono.MRecord (Dict.map (\_ ft -> Mono.hashChild (reannotate (seed + 1) (Hash.value ft))) fields)
 
-        Mono.MCustom _ h n args ->
-            Mono.MCustom seed h n (List.map (\a -> Mono.hashChild (reannotate (seed + 1) (Hash.value a))) args)
+        Mono.MCustom h n args ->
+            Mono.MCustom h n (List.map (\a -> Mono.hashChild (reannotate (seed + 1) (Hash.value a))) args)
 
-        Mono.MFunction _ _ args ret ->
-            Mono.MFunction seed
+        Mono.MFunction _ args ret ->
+            Mono.MFunction
                 (if modBy 2 seed == 0 then
                     Mono.LSet [ seed ]
 

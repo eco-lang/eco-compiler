@@ -357,7 +357,7 @@ calleeHeads targets (Mono.MonoGraph g) =
     Array.foldl
         (\entry acc ->
             case entry of
-                Just ( Mono.Global _ name, Mono.MFunction _ _ (p0 :: _) _ ) ->
+                Just ( Mono.Global _ name, Mono.MFunction _ (p0 :: _) _ ) ->
                     if List.member name targets then
                         ( name, Mono.headAnno (Hash.value p0) ) :: acc
 

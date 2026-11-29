@@ -372,7 +372,7 @@ ensureCallableForNode :
     -> ( Mono.MonoExpr, GlobalCtx )
 ensureCallableForNode home expr monoType ctx =
     case monoType of
-        Mono.MFunction _ _ _ _ ->
+        Mono.MFunction _ _ _ ->
             let
                 stageArgTypes =
                     Mono.stageParamTypes monoType
@@ -1192,7 +1192,7 @@ function.
 firstStageArityFromType : Mono.MonoType -> Int
 firstStageArityFromType monoType =
     case monoType of
-        Mono.MFunction _ _ argTypes _ ->
+        Mono.MFunction _ argTypes _ ->
             List.length argTypes
 
         _ ->
@@ -1426,7 +1426,7 @@ peelStages n t =
 
     else
         case t of
-            Mono.MFunction _ anno params body ->
+            Mono.MFunction anno params body ->
                 let
                     np =
                         List.length params

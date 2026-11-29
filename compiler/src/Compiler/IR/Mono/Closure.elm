@@ -68,7 +68,7 @@ A type that is not a function gives no arguments and itself as the result.
 flattenFunctionType : Mono.MonoType -> ( List Mono.MonoType, Mono.MonoType )
 flattenFunctionType monoType =
     case monoType of
-        Mono.MFunction _ _ args ret ->
+        Mono.MFunction _ args ret ->
             let
                 ( moreArgs, finalRet ) =
                     flattenFunctionType (Hash.value ret)

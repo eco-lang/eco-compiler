@@ -767,7 +767,7 @@ gives 2, as does a function of two parameters.
 getFlattenedArity : Mono.MonoType -> Int
 getFlattenedArity monoType =
     case monoType of
-        Mono.MFunction _ _ params result ->
+        Mono.MFunction _ params result ->
             List.length params + getFlattenedArity (Hash.value result)
 
         _ ->

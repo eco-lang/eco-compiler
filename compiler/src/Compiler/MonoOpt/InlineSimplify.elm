@@ -468,7 +468,7 @@ fnResultSiteCensus nodes =
                     case maybeNode of
                         Just (MonoDefine (MonoClosure info body _) _) ->
                             case Mono.typeOf body of
-                                Mono.MFunction _ _ _ _ ->
+                                Mono.MFunction _ _ _ ->
                                     ( Dict.insert specId (List.length info.params) acc, specId + 1 )
 
                                 _ ->
@@ -834,7 +834,7 @@ raiseOne specId info body cty defTy =
                     -- is applied more than once runs the old first stage at
                     -- each application.
                     case Mono.typeOf body of
-                        Mono.MFunction _ _ stageTys retTy ->
+                        Mono.MFunction _ stageTys retTy ->
                             let
                                 freshParams =
                                     List.indexedMap
@@ -877,9 +877,9 @@ arrow's lambda-set annotation; the inner arrow's is dropped.
 flattenArrowOnce : Mono.MonoType -> Maybe Mono.MonoType
 flattenArrowOnce ty =
     case ty of
-        Mono.MFunction _ anno stage1 inner ->
+        Mono.MFunction anno stage1 inner ->
             case Hash.value inner of
-                Mono.MFunction _ _ stage2 ret ->
+                Mono.MFunction _ stage2 ret ->
                     Just (Mono.mFunction anno (List.map Hash.value (stage1 ++ stage2)) (Hash.value ret))
 
                 _ ->
@@ -1981,7 +1981,7 @@ hasCalledFunctionParam params body =
             List.filterMap
                 (\( n, pt ) ->
                     case pt of
-                        Mono.MFunction _ _ _ _ ->
+                        Mono.MFunction _ _ _ ->
                             Just n
 
                         _ ->
@@ -2069,7 +2069,7 @@ buildLoopifiables inlineConfig nodes =
                                         |> List.filterMap
                                             (\( i, ( pName, pType ) ) ->
                                                 case pType of
-                                                    Mono.MFunction _ _ _ _ ->
+                                                    Mono.MFunction _ _ _ ->
                                                         let
                                                             arity =
                                                                 flatArrowArity pType
@@ -2106,7 +2106,7 @@ a type that is not a function.
 flatArrowArity : Mono.MonoType -> Int
 flatArrowArity t =
     case t of
-        Mono.MFunction _ _ argTys ret ->
+        Mono.MFunction _ argTys ret ->
             List.length argTys + flatArrowArity (Hash.value ret)
 
         _ ->
@@ -3654,7 +3654,7 @@ is a function from the remaining parameters' types to `resultType`, annotated âŠ
 residualClosureType : List ( Name, Mono.MonoType ) -> Mono.MonoType -> Mono.MonoType
 residualClosureType remainingParams resultType =
     case resultType of
-        Mono.MFunction _ _ paramTypes _ ->
+        Mono.MFunction _ paramTypes _ ->
             if List.length paramTypes == List.length remainingParams then
                 resultType
 
@@ -5196,7 +5196,7 @@ tryInlineCall callRegion ctx specId args resultType =
 
                         resultIsFunctionType =
                             case resultType of
-                                Mono.MFunction _ _ _ _ ->
+                                Mono.MFunction _ _ _ ->
                                     True
 
                                 _ ->

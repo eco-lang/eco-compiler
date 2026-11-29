@@ -144,19 +144,19 @@ hasStaleConstraint env monoType =
         Mono.MVar mvarId stamped ->
             constraintOf mvarId env /= stamped
 
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             hasStaleConstraint env (Hash.value inner)
 
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             List.any (\t -> hasStaleConstraint env (Hash.value t)) (Mono.tupleToList elems)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ t acc -> acc || hasStaleConstraint env (Hash.value t)) False fields
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.any (\t -> hasStaleConstraint env (Hash.value t)) args
 
-        Mono.MFunction _ _ args result ->
+        Mono.MFunction _ args result ->
             List.any (\t -> hasStaleConstraint env (Hash.value t)) args || hasStaleConstraint env (Hash.value result)
 
         _ ->
@@ -171,19 +171,19 @@ refreshConstraintsRebuild env monoType =
         Mono.MVar mvarId _ ->
             Mono.MVar mvarId (constraintOf mvarId env)
 
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             Mono.mList (refreshConstraintsRebuild env (Hash.value inner))
 
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             Mono.mTuple (Mono.tupleMap (\t -> refreshConstraintsRebuild env (Hash.value t)) elems)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Mono.mRecord (Dict.map (\_ t -> refreshConstraintsRebuild env (Hash.value t)) fields)
 
-        Mono.MCustom _ home name args ->
+        Mono.MCustom home name args ->
             Mono.mCustom home name (List.map (\t -> refreshConstraintsRebuild env (Hash.value t)) args)
 
-        Mono.MFunction _ anno args result ->
+        Mono.MFunction anno args result ->
             Mono.mFunction anno (List.map (\t -> refreshConstraintsRebuild env (Hash.value t)) args) (refreshConstraintsRebuild env (Hash.value result))
 
         _ ->
@@ -334,7 +334,7 @@ normalizeMonoType env subst ty =
                 in
                 ( Mono.MVar root rootConstraint, subst1, env1 )
 
-        Mono.MFunction _ anno args ret ->
+        Mono.MFunction anno args ret ->
             let
                 ( argsNorm, subst1, env1 ) =
                     normalizeList env subst args
@@ -344,14 +344,14 @@ normalizeMonoType env subst ty =
             in
             ( Mono.mFunction anno argsNorm retNorm, subst2, env2 )
 
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             let
                 ( innerNorm, subst1, env1 ) =
                     normalizeMonoType env subst (Hash.value inner)
             in
             ( Mono.mList innerNorm, subst1, env1 )
 
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             let
                 ( elemsNorm, ( subst1, env1 ) ) =
                     Mono.tupleMapAccumR
@@ -367,7 +367,7 @@ normalizeMonoType env subst ty =
             in
             ( Mono.mTuple elemsNorm, subst1, env1 )
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             let
                 step k v ( accPair, s, e ) =
                     let
@@ -389,7 +389,7 @@ normalizeMonoType env subst ty =
             else
                 ( ty, subst1, env1 )
 
-        Mono.MCustom _ can name args ->
+        Mono.MCustom can name args ->
             let
                 ( argsNorm, subst1, env1 ) =
                     normalizeList env subst args
@@ -502,7 +502,7 @@ unifyHelp env canType monoType subst =
         ( Can.TType (ModuleName.Canonical ( "elm", "core" ) "String") "String" [], Mono.MString ) ->
             ( subst, env )
 
-        ( Can.TLambda _ from to, Mono.MFunction _ anno args ret ) ->
+        ( Can.TLambda _ from to, Mono.MFunction anno args ret ) ->
             case args of
                 [] ->
                     ( subst, env )
@@ -518,7 +518,7 @@ unifyHelp env canType monoType subst =
                     else
                         unifyHelp env1 to (Mono.mFunction anno (List.map Hash.value restArgs) (Hash.value ret)) subst1
 
-        ( Can.TType _ _ args, Mono.MCustom _ _ _ monoArgs ) ->
+        ( Can.TType _ _ args, Mono.MCustom _ _ monoArgs ) ->
             List.foldl
                 (\( canArg, monoArg ) ( s, e ) ->
                     unifyHelp e canArg (Hash.value monoArg) s
@@ -526,7 +526,7 @@ unifyHelp env canType monoType subst =
                 ( subst, env )
                 (List.map2 Tuple.pair args monoArgs)
 
-        ( Can.TType _ _ args, Mono.MList _ innerType ) ->
+        ( Can.TType _ _ args, Mono.MList innerType ) ->
             case args of
                 [ elemType ] ->
                     unifyHelp env elemType (Hash.value innerType) subst
@@ -534,7 +534,7 @@ unifyHelp env canType monoType subst =
                 _ ->
                     ( subst, env )
 
-        ( Can.TRecord fields maybeExtension, Mono.MRecord _ monoFields ) ->
+        ( Can.TRecord fields maybeExtension, Mono.MRecord monoFields ) ->
             let
                 ( substWithFields, env1 ) =
                     Dict.foldl
@@ -560,7 +560,7 @@ unifyHelp env canType monoType subst =
                 Nothing ->
                     ( substWithFields, env1 )
 
-        ( Can.TTuple a b rest, Mono.MTuple _ monoTypes ) ->
+        ( Can.TTuple a b rest, Mono.MTuple monoTypes ) ->
             let
                 canTypes =
                     a :: b :: Maybe.toList rest
@@ -627,7 +627,7 @@ unifyMonoMono env m1 m2 subst =
         ( _, Mono.MVar mvarId _ ) ->
             insertBinding env mvarId m1 subst
 
-        ( Mono.MFunction _ _ args1 ret1, Mono.MFunction _ _ args2 ret2 ) ->
+        ( Mono.MFunction _ args1 ret1, Mono.MFunction _ args2 ret2 ) ->
             let
                 ( substWithArgs, env1 ) =
                     List.foldl
@@ -637,16 +637,16 @@ unifyMonoMono env m1 m2 subst =
             in
             unifyMonoMono env1 (Hash.value ret1) (Hash.value ret2) substWithArgs
 
-        ( Mono.MList _ inner1, Mono.MList _ inner2 ) ->
+        ( Mono.MList inner1, Mono.MList inner2 ) ->
             unifyMonoMono env (Hash.value inner1) (Hash.value inner2) subst
 
-        ( Mono.MCustom _ _ _ args1, Mono.MCustom _ _ _ args2 ) ->
+        ( Mono.MCustom _ _ args1, Mono.MCustom _ _ args2 ) ->
             List.foldl
                 (\( a1, a2 ) ( s, e ) -> unifyMonoMono e (Hash.value a1) (Hash.value a2) s)
                 ( subst, env )
                 (List.map2 Tuple.pair args1 args2)
 
-        ( Mono.MRecord _ fields1, Mono.MRecord _ fields2 ) ->
+        ( Mono.MRecord fields1, Mono.MRecord fields2 ) ->
             -- Needed so that, e.g., `{ n : Float }` re-unified with `{ n : number }`
             -- binds the number var to Float rather than leaving it to close to Int.
             Dict.foldl
@@ -661,7 +661,7 @@ unifyMonoMono env m1 m2 subst =
                 ( subst, env )
                 fields2
 
-        ( Mono.MTuple _ ts1, Mono.MTuple _ ts2 ) ->
+        ( Mono.MTuple ts1, Mono.MTuple ts2 ) ->
             List.foldl
                 (\( t1, t2 ) ( s, e ) -> unifyMonoMono e (Hash.value t1) (Hash.value t2) s)
                 ( subst, env )
@@ -703,7 +703,7 @@ A type that is not a function gives the empty list.
 extractParamTypes : Mono.MonoType -> List Mono.MonoType
 extractParamTypes monoType =
     case monoType of
-        Mono.MFunction _ _ argTypes returnType ->
+        Mono.MFunction _ argTypes returnType ->
             List.map Hash.value argTypes ++ extractParamTypes (Hash.value returnType)
 
         _ ->
@@ -754,7 +754,7 @@ resolveMonoVarsHelp visiting subst monoType =
                             Mono.CEcoValue ->
                                 ( False, monoType )
 
-        Mono.MFunction _ anno args ret ->
+        Mono.MFunction anno args ret ->
             let
                 ( argsChanged, newArgs ) =
                     listMapChanged (resolveChildHelp visiting subst) args
@@ -768,7 +768,7 @@ resolveMonoVarsHelp visiting subst monoType =
             else
                 ( False, monoType )
 
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             let
                 ( changed, newInner ) =
                     resolveMonoVarsHelp visiting subst (Hash.value inner)
@@ -779,7 +779,7 @@ resolveMonoVarsHelp visiting subst monoType =
             else
                 ( False, monoType )
 
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             let
                 results =
                     Mono.tupleMap (\t -> resolveMonoVarsHelp visiting subst (Hash.value t)) elems
@@ -790,7 +790,7 @@ resolveMonoVarsHelp visiting subst monoType =
             else
                 ( False, monoType )
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             let
                 ( changed, newFields ) =
                     dictMapChanged (resolveChildHelp visiting subst) fields
@@ -801,7 +801,7 @@ resolveMonoVarsHelp visiting subst monoType =
             else
                 ( False, monoType )
 
-        Mono.MCustom _ can name args ->
+        Mono.MCustom can name args ->
             let
                 ( changed, newArgs ) =
                     listMapChanged (resolveChildHelp visiting subst) args
@@ -944,7 +944,7 @@ applySubstPureI env subst canType intern =
                     case maybeExtension of
                         Just extMvarId ->
                             case Dict.get (Id.toComparable extMvarId) subst of
-                                Just (Mono.MRecord _ baseFieldsDict) ->
+                                Just (Mono.MRecord baseFieldsDict) ->
                                     Dict.map (\_ ft -> Hash.value ft) baseFieldsDict
 
                                 _ ->
@@ -1124,23 +1124,23 @@ collectMVarIdsFromMonoHelp monoType (( acc, seen ) as pair) =
             else
                 ( mvarId :: acc, Set.insert key seen )
 
-        Mono.MFunction _ _ args result ->
+        Mono.MFunction _ args result ->
             let
                 argsPair =
                     List.foldl (\a accPair -> collectMVarIdsFromMonoHelp (Hash.value a) accPair) pair args
             in
             collectMVarIdsFromMonoHelp (Hash.value result) argsPair
 
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             collectMVarIdsFromMonoHelp (Hash.value inner) pair
 
-        Mono.MTuple _ elements ->
+        Mono.MTuple elements ->
             List.foldl (\e accPair -> collectMVarIdsFromMonoHelp (Hash.value e) accPair) pair (Mono.tupleToList elements)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ t accPair -> collectMVarIdsFromMonoHelp (Hash.value t) accPair) pair fields
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.foldl (\a accPair -> collectMVarIdsFromMonoHelp (Hash.value a) accPair) pair args
 
         _ ->
@@ -1703,7 +1703,7 @@ normalizeAndOccursCheck env targetId subst ty =
                 in
                 Just ( Mono.MVar root rootConstraint, subst1, env1 )
 
-        Mono.MFunction _ anno args ret ->
+        Mono.MFunction anno args ret ->
             case normalizeAndOccursCheckList env targetId subst args of
                 Nothing ->
                     Nothing
@@ -1716,7 +1716,7 @@ normalizeAndOccursCheck env targetId subst ty =
                         Just ( retNorm, subst2, env2 ) ->
                             Just ( Mono.mFunction anno argsNorm retNorm, subst2, env2 )
 
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             case normalizeAndOccursCheck env targetId subst (Hash.value inner) of
                 Nothing ->
                     Nothing
@@ -1724,7 +1724,7 @@ normalizeAndOccursCheck env targetId subst ty =
                 Just ( innerNorm, subst1, env1 ) ->
                     Just ( Mono.mList innerNorm, subst1, env1 )
 
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             let
                 step hashedT acc =
                     let
@@ -1748,7 +1748,7 @@ normalizeAndOccursCheck env targetId subst ty =
             in
             Maybe.map (\( subst1, env1 ) -> ( Mono.mTuple elemsNorm, subst1, env1 )) final
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             case normalizeAndOccursCheckDict env targetId subst fields of
                 Nothing ->
                     Nothing
@@ -1756,7 +1756,7 @@ normalizeAndOccursCheck env targetId subst ty =
                 Just ( fieldsNorm, subst1, env1 ) ->
                     Just ( Mono.mRecord (Dict.map (\_ t -> Hash.value t) fieldsNorm), subst1, env1 )
 
-        Mono.MCustom _ can name args ->
+        Mono.MCustom can name args ->
             case normalizeAndOccursCheckList env targetId subst args of
                 Nothing ->
                     Nothing

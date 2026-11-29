@@ -1069,7 +1069,7 @@ specializePortBody incoming home name expr canType requestedMonoType paramType r
                                 let
                                     encodedType =
                                         case Mono.typeOf encoderMono of
-                                            Mono.MFunction _ _ _ r ->
+                                            Mono.MFunction _ _ r ->
                                                 Hash.value r
 
                                             t ->
@@ -1095,7 +1095,7 @@ tagger type `taggerType` takes.
 incomingSchema : Mono.MonoType -> String
 incomingSchema taggerType =
     case taggerType of
-        Mono.MFunction _ _ (payload :: _) _ ->
+        Mono.MFunction _ (payload :: _) _ ->
             Mono.payloadSchema (Hash.value payload)
 
         _ ->
@@ -1278,7 +1278,7 @@ extractFieldTypes n monoType =
 
     else
         case monoType of
-            Mono.MFunction _ _ args result ->
+            Mono.MFunction _ args result ->
                 List.map Hash.value args ++ extractFieldTypes (n - List.length args) (Hash.value result)
 
             _ ->
@@ -1296,7 +1296,7 @@ extractCtorResultType n monoType =
 
     else
         case monoType of
-            Mono.MFunction _ _ _ result ->
+            Mono.MFunction _ _ result ->
                 extractCtorResultType (n - 1) (Hash.value result)
 
             _ ->
@@ -1513,19 +1513,19 @@ monoTypeMentionsEco mt =
         Mono.MVar _ Mono.CEcoValue ->
             True
 
-        Mono.MFunction _ _ args r ->
+        Mono.MFunction _ args r ->
             List.any (\child -> monoTypeMentionsEco (Hash.value child)) args || monoTypeMentionsEco (Hash.value r)
 
-        Mono.MList _ t ->
+        Mono.MList t ->
             monoTypeMentionsEco (Hash.value t)
 
-        Mono.MTuple _ ts ->
+        Mono.MTuple ts ->
             List.any (\child -> monoTypeMentionsEco (Hash.value child)) (Mono.tupleToList ts)
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.any (\child -> monoTypeMentionsEco (Hash.value child)) args
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ t acc -> acc || monoTypeMentionsEco (Hash.value t)) False fields
 
         _ ->
@@ -1854,7 +1854,7 @@ peelArrowGo remaining tipe acc =
 
     else
         case tipe of
-            Mono.MFunction _ _ argTypes result ->
+            Mono.MFunction _ argTypes result ->
                 let
                     taken =
                         List.length argTypes
@@ -1910,19 +1910,19 @@ containsCNumber t =
         Mono.MVar _ Mono.CNumber ->
             True
 
-        Mono.MFunction _ _ argTypes result ->
+        Mono.MFunction _ argTypes result ->
             List.any (\child -> containsCNumber (Hash.value child)) argTypes || containsCNumber (Hash.value result)
 
-        Mono.MList _ elem ->
+        Mono.MList elem ->
             containsCNumber (Hash.value elem)
 
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             List.any (\child -> containsCNumber (Hash.value child)) (Mono.tupleToList elems)
 
-        Mono.MCustom _ _ _ typeArgs ->
+        Mono.MCustom _ _ typeArgs ->
             List.any (\child -> containsCNumber (Hash.value child)) typeArgs
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ ft acc -> acc || containsCNumber (Hash.value ft)) False fields
 
         _ ->
@@ -2287,7 +2287,7 @@ peelResultAnno n t =
 
     else
         case t of
-            Mono.MFunction _ anno params ret ->
+            Mono.MFunction anno params ret ->
                 let
                     np =
                         List.length params
@@ -2497,7 +2497,7 @@ mFunctionParams n mt =
 
     else
         case mt of
-            Mono.MFunction _ _ (p :: _) result ->
+            Mono.MFunction _ (p :: _) result ->
                 Hash.value p :: mFunctionParams (n - 1) (Hash.value result)
 
             _ ->
@@ -2983,7 +2983,7 @@ peelResult n monoType =
 
     else
         case monoType of
-            Mono.MFunction _ _ _ result ->
+            Mono.MFunction _ _ result ->
                 peelResult (n - 1) (Hash.value result)
 
             _ ->
@@ -3856,7 +3856,7 @@ stampSpineGo g groundKey arity d monoType s0 =
 
     else
         case monoType of
-            Mono.MFunction _ anno args ret ->
+            Mono.MFunction anno args ret ->
                 case
                     memberIdForDepth g
                         d
@@ -3992,7 +3992,7 @@ enrichFromEnv arg canVar s0 =
 
                                         else
                                             case Engine.lookupVar rname s1 of
-                                                ( Just (Mono.MRecord _ fields), s2 ) ->
+                                                ( Just (Mono.MRecord fields), s2 ) ->
                                                     case Dict.get fieldName fields of
                                                         Just fieldType ->
                                                             if Store.groundNoArrowWith s2.monoMemo.aliasMemo (TOpt.typeOf arg) then
@@ -4355,7 +4355,7 @@ the record type has no such field, the classified type is kept.
 refineAccessType : Bool -> Mono.MonoType -> Mono.MonoType -> Name -> Mono.MonoType
 refineAccessType overlay classified recordType fieldName =
     case recordType of
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             case Maybe.map Hash.value (Dict.get fieldName fields) of
                 Just fieldType ->
                     if Mono.containsAnyMVar classified then
@@ -4416,19 +4416,19 @@ sameShapeModuloNumeric a b =
         ( Mono.MFloat, Mono.MVar _ Mono.CNumber ) ->
             True
 
-        ( Mono.MFunction _ _ args1 r1, Mono.MFunction _ _ args2 r2 ) ->
+        ( Mono.MFunction _ args1 r1, Mono.MFunction _ args2 r2 ) ->
             allPairs sameShapeModuloNumericHashed args1 args2 && sameShapeModuloNumeric (Hash.value r1) (Hash.value r2)
 
-        ( Mono.MList _ e1, Mono.MList _ e2 ) ->
+        ( Mono.MList e1, Mono.MList e2 ) ->
             sameShapeModuloNumeric (Hash.value e1) (Hash.value e2)
 
-        ( Mono.MTuple _ es1, Mono.MTuple _ es2 ) ->
+        ( Mono.MTuple es1, Mono.MTuple es2 ) ->
             allPairs sameShapeModuloNumericHashed (Mono.tupleToList es1) (Mono.tupleToList es2)
 
-        ( Mono.MCustom _ h1 n1 args1, Mono.MCustom _ h2 n2 args2 ) ->
+        ( Mono.MCustom h1 n1 args1, Mono.MCustom h2 n2 args2 ) ->
             h1 == h2 && n1 == n2 && allPairs sameShapeModuloNumericHashed args1 args2
 
-        ( Mono.MRecord _ f1, Mono.MRecord _ f2 ) ->
+        ( Mono.MRecord f1, Mono.MRecord f2 ) ->
             (Dict.size f1 == Dict.size f2)
                 && Dict.foldl
                     (\name t1 ok ->
@@ -4477,7 +4477,7 @@ subset of `full`'s.
 recordKeySubset : Mono.MonoType -> Mono.MonoType -> Bool
 recordKeySubset narrow full =
     case ( narrow, full ) of
-        ( Mono.MRecord _ nf, Mono.MRecord _ ff ) ->
+        ( Mono.MRecord nf, Mono.MRecord ff ) ->
             Dict.size nf < Dict.size ff && List.all (\k -> Dict.member k ff) (Dict.keys nf)
 
         _ ->
@@ -4523,10 +4523,10 @@ is not a record, returns `classified`.
 unionRecordTypes : Mono.MonoType -> Mono.MonoType -> Mono.MonoType
 unionRecordTypes classified recordType =
     case ( classified, recordType ) of
-        ( Mono.MRecord _ resultFields, Mono.MRecord _ recordFields ) ->
+        ( Mono.MRecord resultFields, Mono.MRecord recordFields ) ->
             Mono.mRecord (Dict.map (\_ t -> Hash.value t) (Dict.union resultFields recordFields))
 
-        ( Mono.MRecord _ _, _ ) ->
+        ( Mono.MRecord _, _ ) ->
             classified
 
         _ ->
@@ -5038,16 +5038,16 @@ isNumericFixableShape monoType =
         Mono.MVar _ Mono.CNumber ->
             True
 
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             List.all (\child -> isNumericFixableShape (Hash.value child)) (Mono.tupleToList elems)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             not (Dict.isEmpty fields) && List.all (\child -> isNumericFixableShape (Hash.value child)) (Dict.values fields)
 
-        Mono.MList _ elem ->
+        Mono.MList elem ->
             isNumericFixableShape (Hash.value elem)
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.any (\child -> isNumericFixableShape (Hash.value child)) args
                 && List.all (\a -> isNumericFixableShape (Hash.value a) || not (monoTypeMentionsNumeric (Hash.value a))) args
 
@@ -5070,19 +5070,19 @@ monoTypeMentionsNumeric mt =
         Mono.MVar _ Mono.CNumber ->
             True
 
-        Mono.MList _ t ->
+        Mono.MList t ->
             monoTypeMentionsNumeric (Hash.value t)
 
-        Mono.MTuple _ ts ->
+        Mono.MTuple ts ->
             List.any (\child -> monoTypeMentionsNumeric (Hash.value child)) (Mono.tupleToList ts)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ t acc -> acc || monoTypeMentionsNumeric (Hash.value t)) False fields
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.any (\child -> monoTypeMentionsNumeric (Hash.value child)) args
 
-        Mono.MFunction _ _ args r ->
+        Mono.MFunction _ args r ->
             List.any (\child -> monoTypeMentionsNumeric (Hash.value child)) args || monoTypeMentionsNumeric (Hash.value r)
 
         _ ->
@@ -5389,10 +5389,10 @@ have one type, so setting one element sets them all. `Nothing` when
 replaceListSlot : Mono.MonoType -> Int -> Mono.MonoType -> Maybe Mono.MonoType
 replaceListSlot container idx leaf =
     case ( container, idx, leaf ) of
-        ( Mono.MList _ _, 0, _ ) ->
+        ( Mono.MList _, 0, _ ) ->
             Just (Mono.mList leaf)
 
-        ( Mono.MList _ _, 1, Mono.MList _ _ ) ->
+        ( Mono.MList _, 1, Mono.MList _ ) ->
             Just leaf
 
         _ ->
@@ -5407,7 +5407,7 @@ becomes `leaf` (`rebindTypeArgs`); `Nothing` when the field is missing or
 replaceCustomSlot : TypeEnv.GlobalTypeEnv -> Name -> Int -> Mono.MonoType -> Mono.MonoType -> Maybe Mono.MonoType
 replaceCustomSlot gte ctorName idx container leaf =
     case container of
-        Mono.MCustom _ home typeName typeArgs ->
+        Mono.MCustom home typeName typeArgs ->
             case Analysis.lookupUnion gte home typeName of
                 Just (Can.Union unionData) ->
                     findCtorArg ctorName idx unionData.alts
@@ -5464,22 +5464,22 @@ matchParams canType mono acc =
                     else
                         Nothing
 
-        ( Can.TType _ _ args, Mono.MCustom _ _ _ margs ) ->
+        ( Can.TType _ _ args, Mono.MCustom _ _ margs ) ->
             matchList args margs acc
 
-        ( Can.TType _ _ [ a ], Mono.MList _ m ) ->
+        ( Can.TType _ _ [ a ], Mono.MList m ) ->
             matchParams a (Hash.value m) acc
 
         ( Can.TType _ _ [], _ ) ->
             Just acc
 
-        ( Can.TTuple a b rest, Mono.MTuple _ ms ) ->
+        ( Can.TTuple a b rest, Mono.MTuple ms ) ->
             matchList (a :: b :: Maybe.toList rest) (Mono.tupleToList ms) acc
 
         ( Can.TUnit, _ ) ->
             Just acc
 
-        ( Can.TRecord fields _, Mono.MRecord _ mfields ) ->
+        ( Can.TRecord fields _, Mono.MRecord mfields ) ->
             Dict.foldl
                 (\fname (Can.FieldType _ ft) ma ->
                     case Dict.get fname mfields of
@@ -5492,7 +5492,7 @@ matchParams canType mono acc =
                 (Just acc)
                 fields
 
-        ( Can.TLambda _ a b, Mono.MFunction _ anno (m :: ms) r ) ->
+        ( Can.TLambda _ a b, Mono.MFunction anno (m :: ms) r ) ->
             matchParams a (Hash.value m) acc
                 |> Maybe.andThen
                     (matchParams b
@@ -5535,7 +5535,7 @@ constructor's single field mentions rebound so that the field's type becomes
 replaceUnboxSlot : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> Mono.MonoType -> Maybe Mono.MonoType
 replaceUnboxSlot gte container leaf =
     case container of
-        Mono.MCustom _ home typeName typeArgs ->
+        Mono.MCustom home typeName typeArgs ->
             case Analysis.lookupUnion gte home typeName of
                 Just (Can.Union unionData) ->
                     case unionData.alts of
@@ -5598,7 +5598,7 @@ arguments (`Analysis.instantiateCtorField`).
 customSlot : TypeEnv.GlobalTypeEnv -> Name -> Int -> Mono.MonoType -> Maybe Mono.MonoType
 customSlot gte ctorName idx container =
     case container of
-        Mono.MCustom _ home typeName typeArgs ->
+        Mono.MCustom home typeName typeArgs ->
             case Analysis.lookupUnion gte home typeName of
                 Just (Can.Union unionData) ->
                     findCtorArg ctorName idx unionData.alts
@@ -5618,7 +5618,7 @@ arguments (`Analysis.instantiateCtorField`).
 unboxSlot : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> Maybe Mono.MonoType
 unboxSlot gte container =
     case container of
-        Mono.MCustom _ home typeName typeArgs ->
+        Mono.MCustom home typeName typeArgs ->
             case Analysis.lookupUnion gte home typeName of
                 Just (Can.Union unionData) ->
                     case unionData.alts of
@@ -5645,7 +5645,7 @@ unboxSlot gte container =
 tupleSlot : Mono.MonoType -> Int -> Maybe Mono.MonoType
 tupleSlot t i =
     case t of
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             Maybe.map Hash.value (List.head (List.drop i (Mono.tupleToList elems)))
 
         _ ->
@@ -5658,7 +5658,7 @@ when `i` is out of range or the type is not a tuple.
 replaceIndexSlot : Mono.MonoType -> Int -> Mono.MonoType -> Maybe Mono.MonoType
 replaceIndexSlot t i leaf =
     case t of
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             case List.head (List.drop i (Mono.tupleToList elems)) of
                 Just old ->
                     Just
@@ -5690,7 +5690,7 @@ missing.
 replaceRecordSlot : Mono.MonoType -> String -> Mono.MonoType -> Maybe Mono.MonoType
 replaceRecordSlot t f leaf =
     case t of
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             let
                 bindings =
                     case Dict.get f fields of
@@ -5727,13 +5727,13 @@ bindNumberVars old new acc =
             else
                 Dict.insert key new acc
 
-        ( Mono.MList _ a, Mono.MList _ b ) ->
+        ( Mono.MList a, Mono.MList b ) ->
             bindNumberVars (Hash.value a) (Hash.value b) acc
 
-        ( Mono.MTuple _ xs, Mono.MTuple _ ys ) ->
+        ( Mono.MTuple xs, Mono.MTuple ys ) ->
             bindNumberVarsList (Mono.tupleToList xs) (Mono.tupleToList ys) acc
 
-        ( Mono.MRecord _ fa, Mono.MRecord _ fb ) ->
+        ( Mono.MRecord fa, Mono.MRecord fb ) ->
             Dict.foldl
                 (\k ta a ->
                     case Dict.get k fb of
@@ -5746,14 +5746,14 @@ bindNumberVars old new acc =
                 acc
                 fa
 
-        ( Mono.MCustom _ h1 n1 xs, Mono.MCustom _ h2 n2 ys ) ->
+        ( Mono.MCustom h1 n1 xs, Mono.MCustom h2 n2 ys ) ->
             if h1 == h2 && n1 == n2 then
                 bindNumberVarsList xs ys acc
 
             else
                 acc
 
-        ( Mono.MFunction _ _ xs r1, Mono.MFunction _ _ ys r2 ) ->
+        ( Mono.MFunction _ xs r1, Mono.MFunction _ ys r2 ) ->
             if List.length xs == List.length ys then
                 bindNumberVars (Hash.value r1) (Hash.value r2) (bindNumberVarsList xs ys acc)
 
@@ -5789,19 +5789,19 @@ substNumberVars bindings t =
             Mono.MVar id Mono.CNumber ->
                 Maybe.withDefault t (Dict.get (Id.toComparable id) bindings)
 
-            Mono.MList _ e ->
+            Mono.MList e ->
                 Mono.mList (substNumberVars bindings (Hash.value e))
 
-            Mono.MTuple _ es ->
+            Mono.MTuple es ->
                 Mono.mTuple (Mono.tupleMap (\child -> substNumberVars bindings (Hash.value child)) es)
 
-            Mono.MRecord _ fields ->
+            Mono.MRecord fields ->
                 Mono.mRecord (Dict.map (\_ ft -> substNumberVars bindings (Hash.value ft)) fields)
 
-            Mono.MCustom _ home name args ->
+            Mono.MCustom home name args ->
                 Mono.mCustom home name (List.map (\child -> substNumberVars bindings (Hash.value child)) args)
 
-            Mono.MFunction _ anno args r ->
+            Mono.MFunction anno args r ->
                 Mono.mFunction anno (List.map (\child -> substNumberVars bindings (Hash.value child)) args) (substNumberVars bindings (Hash.value r))
 
             _ ->
@@ -5876,19 +5876,19 @@ mentionsNumberVar mt =
         Mono.MVar _ Mono.CNumber ->
             True
 
-        Mono.MList _ t ->
+        Mono.MList t ->
             mentionsNumberVar (Hash.value t)
 
-        Mono.MTuple _ ts ->
+        Mono.MTuple ts ->
             List.any (\child -> mentionsNumberVar (Hash.value child)) (Mono.tupleToList ts)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ t acc -> acc || mentionsNumberVar (Hash.value t)) False fields
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.any (\child -> mentionsNumberVar (Hash.value child)) args
 
-        Mono.MFunction _ _ args r ->
+        Mono.MFunction _ args r ->
             List.any (\child -> mentionsNumberVar (Hash.value child)) args || mentionsNumberVar (Hash.value r)
 
         _ ->
@@ -6732,7 +6732,7 @@ custom types where their shapes agree and skipping where they do not.
 annoPairFoldWith : String -> Mono.MonoType -> Mono.MonoType -> Engine.S -> Engine.S
 annoPairFoldWith prefix a b s =
     case ( a, b ) of
-        ( Mono.MFunction _ annoA argsA retA, Mono.MFunction _ annoB argsB retB ) ->
+        ( Mono.MFunction annoA argsA retA, Mono.MFunction annoB argsB retB ) ->
             if List.length argsA == List.length argsB then
                 List.foldl (\( x, y ) acc -> annoPairFoldWith prefix (Hash.value x) (Hash.value y) acc)
                     (annoPairFoldWith prefix (Hash.value retA) (Hash.value retB) (bumpAnnoCell prefix annoA annoB s))
@@ -6741,17 +6741,17 @@ annoPairFoldWith prefix a b s =
             else
                 s
 
-        ( Mono.MList _ xa, Mono.MList _ xb ) ->
+        ( Mono.MList xa, Mono.MList xb ) ->
             annoPairFoldWith prefix (Hash.value xa) (Hash.value xb) s
 
-        ( Mono.MTuple _ xsa, Mono.MTuple _ xsb ) ->
+        ( Mono.MTuple xsa, Mono.MTuple xsb ) ->
             if Mono.tupleArity xsa == Mono.tupleArity xsb then
                 List.foldl (\( x, y ) acc -> annoPairFoldWith prefix (Hash.value x) (Hash.value y) acc) s (List.map2 Tuple.pair (Mono.tupleToList xsa) (Mono.tupleToList xsb))
 
             else
                 s
 
-        ( Mono.MRecord _ fa, Mono.MRecord _ fb ) ->
+        ( Mono.MRecord fa, Mono.MRecord fb ) ->
             Dict.foldl
                 (\k va acc ->
                     case Dict.get k fb of
@@ -6764,7 +6764,7 @@ annoPairFoldWith prefix a b s =
                 s
                 fa
 
-        ( Mono.MCustom _ _ _ xsa, Mono.MCustom _ _ _ xsb ) ->
+        ( Mono.MCustom _ _ xsa, Mono.MCustom _ _ xsb ) ->
             if List.length xsa == List.length xsb then
                 List.foldl (\( x, y ) acc -> annoPairFoldWith prefix (Hash.value x) (Hash.value y) acc) s (List.map2 Tuple.pair xsa xsb)
 
@@ -6810,7 +6810,7 @@ destrBNowCensus classified monoPath s =
         case monoPath of
             Mono.MonoIndex fieldIx (Mono.CustomContainer ctorName) _ subPath ->
                 case Mono.getMonoPathType subPath of
-                    Mono.MCustom _ ctorHome _ _ ->
+                    Mono.MCustom ctorHome _ _ ->
                         case ctorFieldUnion ctorHome ctorName fieldIx s of
                             Just unionT ->
                                 annoPairFoldWith "destrBnow" classified unionT s
@@ -6864,7 +6864,7 @@ ctorFieldUnion ctorHome ctorName fieldIx s =
 ctorFieldAt : Int -> Mono.MonoType -> Maybe Mono.MonoType
 ctorFieldAt i t =
     case t of
-        Mono.MFunction _ _ (a :: _) r ->
+        Mono.MFunction _ (a :: _) r ->
             if i <= 0 then
                 Just (Hash.value a)
 
@@ -6949,17 +6949,17 @@ and joining them would give ⊤ for no reason.
 joinBranchTypes : Mono.MonoType -> Mono.MonoType -> Mono.MonoType
 joinBranchTypes acc next =
     case ( acc, next ) of
-        ( Mono.MFunction _ annoA argsA retA, Mono.MFunction _ annoB argsB retB ) ->
+        ( Mono.MFunction annoA argsA retA, Mono.MFunction annoB argsB retB ) ->
             if List.length argsA == List.length argsB then
                 Mono.mFunction (joinBranchAnno annoA annoB) (List.map2 joinBranchChildren argsA argsB) (joinBranchChildren retA retB)
 
             else
                 acc
 
-        ( Mono.MList _ xa, Mono.MList _ xb ) ->
+        ( Mono.MList xa, Mono.MList xb ) ->
             Mono.mList (joinBranchChildren xa xb)
 
-        ( Mono.MTuple _ xsa, Mono.MTuple _ xsb ) ->
+        ( Mono.MTuple xsa, Mono.MTuple xsb ) ->
             case Mono.tupleMap2 joinBranchChildren xsa xsb of
                 Just xs ->
                     Mono.mTuple xs
@@ -6967,14 +6967,14 @@ joinBranchTypes acc next =
                 Nothing ->
                     acc
 
-        ( Mono.MRecord _ fieldsA, Mono.MRecord _ fieldsB ) ->
+        ( Mono.MRecord fieldsA, Mono.MRecord fieldsB ) ->
             if Dict.keys fieldsA == Dict.keys fieldsB then
                 Mono.mRecord (Dict.map (\k ta -> joinBranchChildren ta (Maybe.withDefault ta (Dict.get k fieldsB))) fieldsA)
 
             else
                 acc
 
-        ( Mono.MCustom _ homeA nameA argsA, Mono.MCustom _ homeB nameB argsB ) ->
+        ( Mono.MCustom homeA nameA argsA, Mono.MCustom homeB nameB argsB ) ->
             if homeA == homeB && nameA == nameB && List.length argsA == List.length argsB then
                 Mono.mCustom homeA nameA (List.map2 joinBranchChildren argsA argsB)
 
@@ -7114,7 +7114,7 @@ specializePath path s0 =
             case specializePath subPath s0 of
                 ( monoSubPath, s1 ) ->
                     case Mono.getMonoPathType monoSubPath of
-                        Mono.MRecord _ fields ->
+                        Mono.MRecord fields ->
                             case Dict.get fieldName fields of
                                 Just t ->
                                     ( Mono.MonoField fieldName (Hash.value t) monoSubPath, s1 )
@@ -7155,7 +7155,7 @@ projIndexType kind index container s0 =
     case kind of
         PList ->
             case container of
-                Mono.MList _ elem ->
+                Mono.MList elem ->
                     if index == 0 then
                         ( Hash.value elem, s0 )
 
@@ -7167,7 +7167,7 @@ projIndexType kind index container s0 =
 
         PTuple ->
             case container of
-                Mono.MTuple _ elems ->
+                Mono.MTuple elems ->
                     case List.head (List.drop index (Mono.tupleToList elems)) of
                         Just t ->
                             ( Hash.value t, s0 )
@@ -7189,7 +7189,7 @@ the container is not a custom type, or the type or field is not found.
 computeCustomFieldType : Name -> Int -> Mono.MonoType -> Step Mono.MonoType
 computeCustomFieldType ctorName index container s0 =
     case container of
-        Mono.MCustom _ home typeName typeArgs ->
+        Mono.MCustom home typeName typeArgs ->
             case Analysis.lookupUnion s0.env.globalTypeEnv home typeName of
                 Just (Can.Union unionData) ->
                     case findCtorArg ctorName index unionData.alts of
@@ -7213,7 +7213,7 @@ build for any other type.
 computeUnboxResultType : Mono.MonoType -> Step Mono.MonoType
 computeUnboxResultType container s0 =
     case container of
-        Mono.MCustom _ home typeName typeArgs ->
+        Mono.MCustom home typeName typeArgs ->
             case Analysis.lookupUnion s0.env.globalTypeEnv home typeName of
                 Just (Can.Union unionData) ->
                     case unionData.alts of

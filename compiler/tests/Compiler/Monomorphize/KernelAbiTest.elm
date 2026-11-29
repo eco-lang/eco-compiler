@@ -874,10 +874,10 @@ kernelAbiPreservationTests =
                             Mono.MInt ->
                                 True
 
-                            Mono.MFunction _ _ args ret ->
+                            Mono.MFunction _ args ret ->
                                 List.any (\arg -> containsMInt (Hash.value arg)) args || containsMInt (Hash.value ret)
 
-                            Mono.MList _ inner ->
+                            Mono.MList inner ->
                                 containsMInt (Hash.value inner)
 
                             _ ->

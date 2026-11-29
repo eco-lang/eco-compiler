@@ -130,7 +130,7 @@ returnTypeAfter n monoType =
 
     else
         case monoType of
-            Mono.MFunction _ _ paramTypes result ->
+            Mono.MFunction _ paramTypes result ->
                 if List.length paramTypes <= n then
                     returnTypeAfter (n - List.length paramTypes) (Hash.value result)
 

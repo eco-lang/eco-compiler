@@ -769,14 +769,14 @@ monoTypeToVarC lssOn monoType es =
         Mono.MUnit ->
             structE Vars.Unit1 es
 
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             let
                 ( p, es1 ) =
                     monoTypeToVarC lssOn (Hash.value inner) es
             in
             structE (Vars.App1 ModuleName.list "List" [ p ]) es1
 
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             case elems of
                 Mono.T2 a b ->
                     let
@@ -801,7 +801,7 @@ monoTypeToVarC lssOn monoType es =
                     in
                     structE (Vars.Tuple1 pa pb (Just pc)) es3
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             let
                 ( pFields, es1 ) =
                     recordFieldPointsC lssOn (Dict.toList fields) es
@@ -811,14 +811,14 @@ monoTypeToVarC lssOn monoType es =
             in
             structE (Vars.Record1 pFields ext) es2
 
-        Mono.MCustom _ home name args ->
+        Mono.MCustom home name args ->
             let
                 ( pArgs, es1 ) =
                     monoListToVarC lssOn args es
             in
             structE (Vars.App1 home name pArgs) es1
 
-        Mono.MFunction _ anno args result ->
+        Mono.MFunction anno args result ->
             -- One arrow per argument, built from the result outwards.
             let
                 ( pResult, es1 ) =
@@ -3134,7 +3134,7 @@ zonkRecordExtC superTable revMemo ext c0 =
     case zonkToMonoC superTable revMemo ext c0 of
         ( mt, c1 ) ->
             case mt of
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     ( Dict.map (\_ t -> Hash.value t) fields, c1 )
 
                 _ ->
@@ -3555,7 +3555,7 @@ classifyRecordExt topKind s aliasSubst maybeExtension =
             case classifyGo topKind s aliasSubst (Can.TVar extVar) of
                 ( mt, s1 ) ->
                     case mt of
-                        Mono.MRecord _ baseFields ->
+                        Mono.MRecord baseFields ->
                             ( Dict.map (\_ t -> Hash.value t) baseFields, s1 )
 
                         _ ->

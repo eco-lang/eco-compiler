@@ -430,7 +430,7 @@ parameters and the type itself for any other type.
 decompose : Mono.MonoType -> ( List Mono.MonoType, Mono.MonoType )
 decompose ty =
     case ty of
-        Mono.MFunction _ _ params result ->
+        Mono.MFunction _ params result ->
             ( List.map Hash.value params, Hash.value result )
 
         _ ->

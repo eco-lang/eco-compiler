@@ -390,7 +390,7 @@ headAnnos target graph =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ anno _ _ ->
+                Mono.MFunction anno _ _ ->
                     Just anno
 
                 _ ->
@@ -406,9 +406,9 @@ not a function gives `Nothing`.
 spineAnnos : Mono.MonoType -> Maybe ( Mono.LambdaSetAnno, Maybe Mono.LambdaSetAnno )
 spineAnnos t =
     case t of
-        Mono.MFunction _ anno _ ret ->
+        Mono.MFunction anno _ ret ->
             case Hash.value ret of
-                Mono.MFunction _ rAnno _ _ ->
+                Mono.MFunction rAnno _ _ ->
                     Just ( anno, Just rAnno )
 
                 _ ->
@@ -426,11 +426,11 @@ paramAnnos target graph =
     List.concatMap
         (\t ->
             case t of
-                Mono.MFunction _ _ args _ ->
+                Mono.MFunction _ args _ ->
                     List.filterMap
                         (\a ->
                             case Hash.value a of
-                                Mono.MFunction _ anno _ _ ->
+                                Mono.MFunction anno _ _ ->
                                     Just anno
 
                                 _ ->

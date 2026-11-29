@@ -278,7 +278,7 @@ calleeHeads target g =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ _ (p0 :: _) _ ->
+                Mono.MFunction _ (p0 :: _) _ ->
                     Just (Mono.headAnno (Hash.value p0))
 
                 _ ->
@@ -295,9 +295,9 @@ fieldHeads target field g =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ _ (p0 :: _) _ ->
+                Mono.MFunction _ (p0 :: _) _ ->
                     case Hash.value p0 of
-                        Mono.MRecord _ fs ->
+                        Mono.MRecord fs ->
                             Maybe.map (\ft -> Mono.headAnno (Hash.value ft)) (Dict.get field fs)
 
                         _ ->
@@ -317,9 +317,9 @@ listElemHeads target g =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ _ (p0 :: _) _ ->
+                Mono.MFunction _ (p0 :: _) _ ->
                     case Hash.value p0 of
-                        Mono.MList _ inner ->
+                        Mono.MList inner ->
                             Just (Mono.headAnno (Hash.value inner))
 
                         _ ->

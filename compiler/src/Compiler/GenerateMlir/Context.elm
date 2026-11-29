@@ -566,7 +566,7 @@ when `t` is a tagged union (`Compiler.MonoOpt.TaggedUnions`, HEAP_086), and
 tagFormOf : Context -> Mono.MonoType -> Name.Name -> Maybe ( Int, Mono.TagForm )
 tagFormOf ctx t ctorName =
     case t of
-        Mono.MCustom _ _ _ _ ->
+        Mono.MCustom _ _ _ ->
             case Mono.layoutMapGet t ctx.tagged of
                 Just forms ->
                     case ( List.filter (\( n, _ ) -> n == ctorName) forms, Mono.layoutMapGet t ctx.typeRegistry.ctorShapes ) of
@@ -593,7 +593,7 @@ tagFormOf ctx t ctorName =
 isTagged : Context -> Mono.MonoType -> Bool
 isTagged ctx t =
     case t of
-        Mono.MCustom _ _ _ _ ->
+        Mono.MCustom _ _ _ ->
             Mono.layoutMapMember t ctx.tagged
 
         _ ->
@@ -607,7 +607,7 @@ does for nullable types (and, as there, `Nothing` for an erased wrapper).
 taggedOfPrintType : TypeRegistry -> Mono.MonoType -> Maybe (List ( Name.Name, Mono.TagForm ))
 taggedOfPrintType reg printType =
     case printType of
-        Mono.MCustom _ _ _ _ ->
+        Mono.MCustom _ _ _ ->
             if Mono.layoutMapMember printType reg.erasedKeys then
                 Nothing
 
@@ -629,7 +629,7 @@ its constructor although its erased form is nullable.
 nullableOfPrintType : TypeRegistry -> Mono.MonoType -> Maybe Mono.NullableInfo
 nullableOfPrintType reg printType =
     case printType of
-        Mono.MCustom _ _ _ _ ->
+        Mono.MCustom _ _ _ ->
             if Mono.layoutMapMember printType reg.erasedKeys then
                 Nothing
 
@@ -646,7 +646,7 @@ nullable (REP_CONSTANT_003), and `Nothing` otherwise.
 nullableInfo : Context -> Mono.MonoType -> Maybe Mono.NullableInfo
 nullableInfo ctx t =
     case t of
-        Mono.MCustom _ _ _ _ ->
+        Mono.MCustom _ _ _ ->
             Mono.layoutMapGet t ctx.nullable
 
         _ ->
@@ -669,16 +669,16 @@ getOrCreateTypeIdForMonoType monoType ctx =
         getNestedTypes : Mono.MonoType -> Context -> List Mono.MonoType
         getNestedTypes mt c =
             case mt of
-                Mono.MList _ elemType ->
+                Mono.MList elemType ->
                     [ Hash.value elemType ]
 
-                Mono.MTuple _ elementTypes ->
+                Mono.MTuple elementTypes ->
                     List.map Hash.value (Mono.tupleToList elementTypes)
 
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     List.map Hash.value (Dict.values fields)
 
-                Mono.MCustom _ _ _ args ->
+                Mono.MCustom _ _ args ->
                     let
                         ctorShapesForType =
                             printShapesOf c.typeRegistry mt
@@ -692,7 +692,7 @@ getOrCreateTypeIdForMonoType monoType ctx =
                     in
                     List.map Hash.value args ++ fieldTypes
 
-                Mono.MFunction _ _ argTypes resultType ->
+                Mono.MFunction _ argTypes resultType ->
                     List.map Hash.value (argTypes ++ [ resultType ])
 
                 Mono.MInt ->
@@ -999,7 +999,7 @@ or a `monoType` that is not a function, the result is the final result type.
 residualResultType : Int -> Mono.MonoType -> Mono.MonoType
 residualResultType numParams monoType =
     case monoType of
-        Mono.MFunction _ anno _ _ ->
+        Mono.MFunction anno _ _ ->
             let
                 ( allArgTypes, finalLeaf ) =
                     Mono.decomposeFunctionType monoType
@@ -1022,7 +1022,7 @@ type. A closure's type is always a function type.
 closureResultType : Mono.MonoType -> Mono.MonoType
 closureResultType monoType =
     case monoType of
-        Mono.MFunction _ _ _ retType ->
+        Mono.MFunction _ _ retType ->
             Hash.value retType
 
         _ ->
@@ -1059,7 +1059,7 @@ extractNodeSignature node =
         external : Mono.MonoType -> FuncSignature
         external monoType =
             case monoType of
-                Mono.MFunction _ _ _ _ ->
+                Mono.MFunction _ _ _ ->
                     let
                         ( argMonoTypes, resultMonoType ) =
                             Mono.decomposeFunctionType monoType

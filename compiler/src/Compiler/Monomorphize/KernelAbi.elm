@@ -413,7 +413,7 @@ remapEcoVarsFresh nextId0 abiType =
                 Mono.MVar _ _ ->
                     ( t, ( mapping, nextId ) )
 
-                Mono.MFunction _ anno args r ->
+                Mono.MFunction anno args r ->
                     let
                         ( args1, acc1 ) =
                             List.foldr
@@ -432,21 +432,21 @@ remapEcoVarsFresh nextId0 abiType =
                     in
                     ( Mono.mFunction anno args1 r1, acc2 )
 
-                Mono.MList _ e ->
+                Mono.MList e ->
                     let
                         ( e1, acc1 ) =
                             go (Hash.value e) ( mapping, nextId )
                     in
                     ( Mono.mList e1, acc1 )
 
-                Mono.MTuple _ es ->
+                Mono.MTuple es ->
                     let
                         ( es1, acc1 ) =
                             Mono.tupleMapAccumR (\e s -> go (Hash.value e) s) ( mapping, nextId ) es
                     in
                     ( Mono.mTuple es1, acc1 )
 
-                Mono.MCustom _ h n args ->
+                Mono.MCustom h n args ->
                     let
                         ( args1, acc1 ) =
                             List.foldr
@@ -462,7 +462,7 @@ remapEcoVarsFresh nextId0 abiType =
                     in
                     ( Mono.mCustom h n args1, acc1 )
 
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     let
                         ( fields1, acc1 ) =
                             Dict.foldr

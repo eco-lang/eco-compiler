@@ -166,7 +166,7 @@ build on kernelVisible tagCensus ctorShapes =
                 Mono.layoutMapFoldl
                     (\key shapes acc ->
                         case key of
-                            Mono.MCustom _ home typeName _ ->
+                            Mono.MCustom home typeName _ ->
                                 List.filterMap
                                     (\shape ->
                                         if List.isEmpty shape.fieldTypes then

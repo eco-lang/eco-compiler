@@ -256,11 +256,11 @@ unboxArgAnnos (Mono.MonoGraph g) =
                         case monoType of
                             -- The field's arrow is the one parameter of the
                             -- arrow that Mk's first application returns.
-                            Mono.MFunction _ _ [ _ ] result ->
+                            Mono.MFunction _ [ _ ] result ->
                                 case Hash.value result of
-                                    Mono.MFunction _ _ [ field ] _ ->
+                                    Mono.MFunction _ [ field ] _ ->
                                         case Hash.value field of
-                                            Mono.MFunction _ anno _ _ ->
+                                            Mono.MFunction anno _ _ ->
                                                 anno :: acc
 
                                             _ ->

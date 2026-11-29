@@ -121,7 +121,7 @@ memberArities (Mono.MonoGraph mono) =
 
         flatArity t =
             case t of
-                Mono.MFunction _ _ argTypes result ->
+                Mono.MFunction _ argTypes result ->
                     List.length argTypes + flatArity (Hash.value result)
 
                 _ ->

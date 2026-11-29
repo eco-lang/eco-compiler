@@ -1845,19 +1845,19 @@ sameShape a b =
         ( Mono.MVar _ c1, Mono.MVar _ c2 ) ->
             c1 == c2
 
-        ( Mono.MList _ x, Mono.MList _ y ) ->
+        ( Mono.MList x, Mono.MList y ) ->
             sameShape (Hash.value x) (Hash.value y)
 
-        ( Mono.MTuple _ xs, Mono.MTuple _ ys ) ->
+        ( Mono.MTuple xs, Mono.MTuple ys ) ->
             pairwise (Mono.tupleToList xs) (Mono.tupleToList ys)
 
-        ( Mono.MRecord _ fa, Mono.MRecord _ fb ) ->
+        ( Mono.MRecord fa, Mono.MRecord fb ) ->
             CoreDict.keys fa == CoreDict.keys fb && pairwise (CoreDict.values fa) (CoreDict.values fb)
 
-        ( Mono.MCustom _ h1 n1 xs, Mono.MCustom _ h2 n2 ys ) ->
+        ( Mono.MCustom h1 n1 xs, Mono.MCustom h2 n2 ys ) ->
             h1 == h2 && n1 == n2 && pairwise xs ys
 
-        ( Mono.MFunction _ _ xs r1, Mono.MFunction _ _ ys r2 ) ->
+        ( Mono.MFunction _ xs r1, Mono.MFunction _ ys r2 ) ->
             pairwise (xs ++ [ r1 ]) (ys ++ [ r2 ])
 
         _ ->
@@ -1875,19 +1875,19 @@ couples small big =
             List.length xs == List.length ys && List.all identity (List.map2 (\x y -> embeds (Hash.value x) (Hash.value y)) xs ys)
     in
     case ( small, big ) of
-        ( Mono.MList _ a, Mono.MList _ b ) ->
+        ( Mono.MList a, Mono.MList b ) ->
             embeds (Hash.value a) (Hash.value b)
 
-        ( Mono.MTuple _ xs, Mono.MTuple _ ys ) ->
+        ( Mono.MTuple xs, Mono.MTuple ys ) ->
             pairwise (Mono.tupleToList xs) (Mono.tupleToList ys)
 
-        ( Mono.MRecord _ fa, Mono.MRecord _ fb ) ->
+        ( Mono.MRecord fa, Mono.MRecord fb ) ->
             CoreDict.keys fa == CoreDict.keys fb && pairwise (CoreDict.values fa) (CoreDict.values fb)
 
-        ( Mono.MCustom _ h1 n1 xs, Mono.MCustom _ h2 n2 ys ) ->
+        ( Mono.MCustom h1 n1 xs, Mono.MCustom h2 n2 ys ) ->
             h1 == h2 && n1 == n2 && pairwise xs ys
 
-        ( Mono.MFunction _ _ xs r1, Mono.MFunction _ _ ys r2 ) ->
+        ( Mono.MFunction _ xs r1, Mono.MFunction _ ys r2 ) ->
             pairwise (xs ++ [ r1 ]) (ys ++ [ r2 ])
 
         _ ->
@@ -1899,19 +1899,19 @@ couples small big =
 monoTypeChildren : Mono.MonoType -> List Mono.MonoType
 monoTypeChildren t =
     case t of
-        Mono.MList _ e ->
+        Mono.MList e ->
             [ Hash.value e ]
 
-        Mono.MTuple _ es ->
+        Mono.MTuple es ->
             List.map Hash.value (Mono.tupleToList es)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             List.map Hash.value (CoreDict.values fields)
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.map Hash.value args
 
-        Mono.MFunction _ _ args r ->
+        Mono.MFunction _ args r ->
             List.map Hash.value (args ++ [ r ])
 
         _ ->

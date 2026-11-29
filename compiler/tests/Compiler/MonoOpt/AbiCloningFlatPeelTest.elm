@@ -121,7 +121,7 @@ curried params ret =
 isArrow : Mono.MonoType -> Bool
 isArrow t =
     case t of
-        Mono.MFunction _ _ _ _ ->
+        Mono.MFunction _ _ _ ->
             True
 
         _ ->

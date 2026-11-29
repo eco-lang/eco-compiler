@@ -136,7 +136,7 @@ checkShapeList typeEnv keyType shapes =
             { context = context, message = "MONO_013 violation: " ++ message }
     in
     case keyType of
-        Mono.MCustom _ home typeName _ ->
+        Mono.MCustom home typeName _ ->
             case Analysis.lookupUnion typeEnv home typeName of
                 Nothing ->
                     [ violation "no declaration for this custom type in the global type environment" ]

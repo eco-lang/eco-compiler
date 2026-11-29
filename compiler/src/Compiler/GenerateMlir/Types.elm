@@ -147,7 +147,7 @@ monoTypeToAbi monoType =
 isFunctionType : Mono.MonoType -> Bool
 isFunctionType monoType =
     case monoType of
-        Mono.MFunction _ _ _ _ ->
+        Mono.MFunction _ _ _ ->
             True
 
         _ ->
@@ -161,7 +161,7 @@ not a function has 0.
 countTotalArity : Mono.MonoType -> Int
 countTotalArity monoType =
     case monoType of
-        Mono.MFunction _ _ argTypes result ->
+        Mono.MFunction _ argTypes result ->
             List.length argTypes + countTotalArity (Hash.value result)
 
         _ ->

@@ -344,7 +344,7 @@ monoParams n tipe =
 
     else
         case tipe of
-            Mono.MFunction _ _ params result ->
+            Mono.MFunction _ params result ->
                 List.map Hash.value (List.take n params) ++ monoParams (n - List.length params) (Hash.value result)
 
             _ ->

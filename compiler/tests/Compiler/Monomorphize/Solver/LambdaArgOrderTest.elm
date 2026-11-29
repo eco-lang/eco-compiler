@@ -110,7 +110,7 @@ maAnnos (Mono.MonoGraph g) =
             case entry of
                 Just ( Mono.Global _ "andThen", t ) ->
                     case params 2 t of
-                        [ _, Mono.MFunction _ anno _ _ ] ->
+                        [ _, Mono.MFunction anno _ _ ] ->
                             anno :: acc
 
                         _ ->
@@ -132,7 +132,7 @@ params count t =
 
     else
         case t of
-            Mono.MFunction _ _ ps ret ->
+            Mono.MFunction _ ps ret ->
                 List.map Hash.value (List.take count ps) ++ params (count - List.length ps) (Hash.value ret)
 
             _ ->

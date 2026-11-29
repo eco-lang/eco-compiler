@@ -432,9 +432,9 @@ paramSlots name g =
     Array.foldl
         (\entry acc ->
             case entry of
-                Just ( Mono.Global _ n, Mono.MFunction _ _ [ param ] _ ) ->
+                Just ( Mono.Global _ n, Mono.MFunction _ [ param ] _ ) ->
                     case Hash.value param of
-                        Mono.MFunction _ anno _ _ ->
+                        Mono.MFunction anno _ _ ->
                             if n == name then
                                 anno :: acc
 

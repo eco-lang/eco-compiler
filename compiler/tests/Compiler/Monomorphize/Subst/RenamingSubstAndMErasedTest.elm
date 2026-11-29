@@ -440,10 +440,10 @@ expectOneSpecOfLayout name expected graph =
 elementTypes : Mono.MonoType -> List Mono.MonoType
 elementTypes t =
     case t of
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             Hash.value inner :: elementTypes (Hash.value inner)
 
-        Mono.MFunction _ _ args ret ->
+        Mono.MFunction _ args ret ->
             List.concatMap (\arg -> elementTypes (Hash.value arg)) args ++ elementTypes (Hash.value ret)
 
         _ ->

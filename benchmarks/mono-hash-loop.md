@@ -83,6 +83,9 @@ first set overlapped other work (+2.0 %) and is discarded; the rerun below repla
 
 ### Round 4 applied (2026-11-29): MH8 + MH10 + MH11 + MH12, Data.HashMap removed
 
+**Superseded by the R4B rerun below**: `eco-optR4A` was built by TH7c (pre-MH6 code generation), not MH7.
+R4B, built by MH7: 62.89 vs MH7 64.40 s (−2.3 %), mono 23.7 vs 24.5 s, RSS 6.66 vs 6.76 GB, fixed point.
+
 Snapshot `mh-r4-applied`, compiler `eco-optR4A`. MH8 and MH10 each added a `Mono.specKeyType`; MH8's
 single-pass version is kept. 305/305 unit tests. R4A and MH7 compile the tree to byte-identical
 MLIR, each deterministic. (The script's "fixed point: DIFF" compared against ecoR4A.mlir, which a
@@ -94,3 +97,19 @@ hand-run fe-loop-build made with eco-opt-prev → TH7c, not MH7.)
 | MH7 | 63.98 s | 21.0 s | 24.4 s | 10.2 s | 6.75 GB |
 
 Wall −1.55 s (−2.4 %), all in mono (−1.4 s); RSS −72 MB.
+
+## Round 5 (2026-11-29): the packed hash on composite MonoTypes
+
+Base: snapshot `mh-r4-applied`, compiler `eco-optR4B` (built by MH7). Experiments built by R4B, run one after
+another with nothing else running, 3 cold self-compiles interleaved with R4B each. All deterministic, fixed
+point, byte-identical.
+
+| ID | Change | Wall (vs R4B) | Mono | Tests | Verdict |
+|---|---|---|---|---|---|
+| MH13 | spec half removed (`specHashOf`, `annoHash`, packing); 26-bit layout hash kept | 62.37 vs 62.29 s (+0.1 %) | 23.3 vs 23.5 s | 921/921 | flat |
+| MH14 | no hash field at all (on MH13); `eqKeyLayout` = `==` then the walk; 93 files rewritten | 61.96 vs 62.26 s (−0.5 %) | 22.6 vs 23.6 s | 5352/5352 | flat, mono −1.0 s |
+
+Profile shares under the probe roots are unchanged (8.3 % for both, 8.4 % R4B). MH14 leaves
+`MonoLayoutIntegrity.expectLayoutsCanonical` (MONO_014 hash check) with nothing to check; delete it if MH14 is kept.
+
+MH14 applied (2026-11-29): live tree = snapshot `mh14-applied` (MH14 plus `expectLayoutsCanonical` and its test group deleted; MonoLayoutIntegrityTest 513/0).

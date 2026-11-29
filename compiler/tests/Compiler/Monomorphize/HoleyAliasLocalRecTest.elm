@@ -115,7 +115,7 @@ shapesOf name (Mono.MonoGraph g) =
 isPairIntFloat : Mono.MonoType -> Bool
 isPairIntFloat t =
     case t of
-        Mono.MTuple _ (Mono.T2 first second) ->
+        Mono.MTuple (Mono.T2 first second) ->
             Hash.value first == Mono.MInt && Hash.value second == Mono.MFloat
 
         _ ->
@@ -125,7 +125,7 @@ isPairIntFloat t =
 isRecIntFloat : Mono.MonoType -> Bool
 isRecIntFloat t =
     case t of
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Maybe.map Hash.value (Dict.get "first" fields) == Just Mono.MInt && Maybe.map Hash.value (Dict.get "second" fields) == Just Mono.MFloat
 
         _ ->
@@ -135,7 +135,7 @@ isRecIntFloat t =
 isRecFloatInt : Mono.MonoType -> Bool
 isRecFloatInt t =
     case t of
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Maybe.map Hash.value (Dict.get "first" fields) == Just Mono.MFloat && Maybe.map Hash.value (Dict.get "second" fields) == Just Mono.MInt
 
         _ ->

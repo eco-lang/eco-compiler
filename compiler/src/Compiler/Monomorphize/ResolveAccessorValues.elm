@@ -72,11 +72,11 @@ its arity would not match the type.
 accessorTypeNeedsDefer : MonoType -> Bool
 accessorTypeNeedsDefer monoType =
     case monoType of
-        MFunction _ _ (firstParam :: _) resultType ->
+        MFunction _ (firstParam :: _) resultType ->
             case Hash.value firstParam of
-                MRecord _ _ ->
+                MRecord _ ->
                     case Hash.value resultType of
-                        MFunction _ _ _ _ ->
+                        MFunction _ _ _ ->
                             True
 
                         _ ->
@@ -257,9 +257,9 @@ contains a type variable, and `Nothing` otherwise.
 maybeAccessorSigFromExpected : MonoType -> Maybe ( MonoType, MonoType )
 maybeAccessorSigFromExpected expectedType =
     case expectedType of
-        MFunction _ _ [ param ] hashedFieldType ->
+        MFunction _ [ param ] hashedFieldType ->
             case Hash.value param of
-                MRecord _ hashedFields ->
+                MRecord hashedFields ->
                     let
                         fields =
                             Dict.map (\_ t -> Hash.value t) hashedFields
@@ -365,7 +365,7 @@ rewriteExpr home counter env maybeExpected expr =
             let
                 fieldTypes =
                     case monoType of
-                        MRecord _ ft ->
+                        MRecord ft ->
                             ft
 
                         _ ->
@@ -416,7 +416,7 @@ rewriteExpr home counter env maybeExpected expr =
             let
                 updateFieldType n =
                     case monoType of
-                        MRecord _ ft ->
+                        MRecord ft ->
                             Maybe.map Hash.value (Dict.get n ft)
 
                         _ ->
@@ -499,7 +499,7 @@ rewriteExpr home counter env maybeExpected expr =
             case ( funcInfo, newArgs ) of
                 ( VI_Accessor (AO_Field fieldName), firstArg :: [] ) ->
                     case Mono.typeOf firstArg of
-                        MRecord _ fields ->
+                        MRecord fields ->
                             let
                                 fieldType =
                                     Maybe.withDefault resultType (Maybe.map Hash.value (Dict.get fieldName fields))
@@ -517,12 +517,12 @@ rewriteExpr home counter env maybeExpected expr =
 
                 ( VI_Accessor (AO_Field fieldName), firstArg :: restArgs ) ->
                     case Mono.typeOf firstArg of
-                        MRecord _ fields ->
+                        MRecord fields ->
                             let
                                 intermediateType =
                                     Maybe.withDefault
                                         (case Mono.typeOf funcExpr1 of
-                                            MFunction _ _ _ rt ->
+                                            MFunction _ _ rt ->
                                                 Hash.value rt
 
                                             _ ->
@@ -625,7 +625,7 @@ rewriteExpr home counter env maybeExpected expr =
 
                 bodyExpected =
                     case closureType of
-                        MFunction _ _ _ rt ->
+                        MFunction _ _ rt ->
                             Just (Hash.value rt)
 
                         _ ->
@@ -655,7 +655,7 @@ rewriteExpr home counter env maybeExpected expr =
 
                 elemExpected =
                     case t of
-                        MList _ elemType ->
+                        MList elemType ->
                             Just (Hash.value elemType)
 
                         _ ->
@@ -667,7 +667,7 @@ rewriteExpr home counter env maybeExpected expr =
             let
                 withExpected =
                     case t of
-                        MTuple _ elemTypes ->
+                        MTuple elemTypes ->
                             Mono.tupleMap2 (\ty e -> ( Just (Hash.value ty), e )) elemTypes elements
                                 |> Maybe.withDefault (Mono.tupleMap (Tuple.pair Nothing) elements)
 
@@ -788,7 +788,7 @@ paramTypes count funcType =
 
     else
         case funcType of
-            MFunction _ _ params result ->
+            MFunction _ params result ->
                 let
                     here =
                         List.map (\p -> Just (Hash.value p)) (List.take count params)

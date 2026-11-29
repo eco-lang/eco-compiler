@@ -239,7 +239,7 @@ reports nothing.
 checkShape : String -> Mono.MonoType -> Mono.MonoType -> List Violation
 checkShape ctx recordType resultType =
     case ( recordType, resultType ) of
-        ( Mono.MRecord _ rFields, Mono.MRecord _ resFields ) ->
+        ( Mono.MRecord rFields, Mono.MRecord resFields ) ->
             let
                 missing =
                     Dict.keys rFields
@@ -263,7 +263,7 @@ checkShape ctx recordType resultType =
                   }
                 ]
 
-        ( Mono.MRecord _ _, _ ) ->
+        ( Mono.MRecord _, _ ) ->
             [ { context = ctx
               , message =
                     "MonoRecordUpdate shape violation: result type is not Mono.mRecord\n"

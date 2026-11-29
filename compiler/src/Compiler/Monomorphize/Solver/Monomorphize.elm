@@ -451,7 +451,7 @@ settleVarCtorRows s =
 
             collectWalk marked gname path t acc =
                 case t of
-                    Mono.MFunction _ anno args result ->
+                    Mono.MFunction anno args result ->
                         let
                             acc1 =
                                 Dict.update (gname ++ "|" ++ path)
@@ -466,19 +466,19 @@ settleVarCtorRows s =
                             accR
                             (List.indexedMap Tuple.pair args)
 
-                    Mono.MList _ inner ->
+                    Mono.MList inner ->
                         collectWalk marked gname (path ++ "/l") (Hash.value inner) acc
 
-                    Mono.MTuple _ elems ->
+                    Mono.MTuple elems ->
                         List.foldl
                             (\( i, e ) accE -> collectWalk marked gname (path ++ "/t" ++ String.fromInt i) (Hash.value e) accE)
                             acc
                             (List.indexedMap Tuple.pair (Mono.tupleToList elems))
 
-                    Mono.MRecord _ fields ->
+                    Mono.MRecord fields ->
                         Dict.foldl (\fname ft a -> collectWalk marked gname (path ++ "/f:" ++ fname) (Hash.value ft) a) acc fields
 
-                    Mono.MCustom _ _ _ args ->
+                    Mono.MCustom _ _ args ->
                         List.foldl
                             (\( i, a ) accA -> collectWalk marked gname (path ++ "/c" ++ String.fromInt i) (Hash.value a) accA)
                             acc
@@ -502,7 +502,7 @@ settleVarCtorRows s =
 
             rewriteWalk gname path t st =
                 case t of
-                    Mono.MFunction _ anno args result ->
+                    Mono.MFunction anno args result ->
                         let
                             ( args1, st1 ) =
                                 List.foldr
@@ -546,14 +546,14 @@ settleVarCtorRows s =
                         in
                         ( Mono.mFunction anno1 args1 result1, st3 )
 
-                    Mono.MList _ inner ->
+                    Mono.MList inner ->
                         let
                             ( inner1, st1 ) =
                                 rewriteWalk gname (path ++ "/l") (Hash.value inner) st
                         in
                         ( Mono.mList inner1, st1 )
 
-                    Mono.MTuple _ elems ->
+                    Mono.MTuple elems ->
                         let
                             ( elems1, st1 ) =
                                 Mono.tupleMapAccumR
@@ -565,7 +565,7 @@ settleVarCtorRows s =
                         in
                         ( Mono.mTuple elems1, st1 )
 
-                    Mono.MRecord _ fields ->
+                    Mono.MRecord fields ->
                         let
                             ( fields1, st1 ) =
                                 Dict.foldl
@@ -581,7 +581,7 @@ settleVarCtorRows s =
                         in
                         ( Mono.mRecord fields1, st1 )
 
-                    Mono.MCustom _ vcHome vcName args ->
+                    Mono.MCustom vcHome vcName args ->
                         let
                             ( args1, st1 ) =
                                 List.foldr
@@ -706,7 +706,7 @@ settleVarLambda s =
 
             rewrite t ctx st =
                 case t of
-                    Mono.MFunction _ anno args result ->
+                    Mono.MFunction anno args result ->
                         let
                             ( anno1, st1 ) =
                                 case ( anno, ctx ) of
@@ -756,14 +756,14 @@ settleVarLambda s =
                         in
                         ( Mono.mFunction anno1 args1 result1, st3 )
 
-                    Mono.MList _ inner ->
+                    Mono.MList inner ->
                         let
                             ( inner1, st1 ) =
                                 rewrite (Hash.value inner) (Maybe.map (\( cm, rp ) -> ( cm, rp ++ "/l" )) ctx) st
                         in
                         ( Mono.mList inner1, st1 )
 
-                    Mono.MTuple _ elems ->
+                    Mono.MTuple elems ->
                         let
                             ( elems1, st1 ) =
                                 Mono.tupleMapAccumR
@@ -777,7 +777,7 @@ settleVarLambda s =
                         in
                         ( Mono.mTuple elems1, st1 )
 
-                    Mono.MRecord _ fields ->
+                    Mono.MRecord fields ->
                         let
                             ( fields1, st1 ) =
                                 Dict.foldl
@@ -795,7 +795,7 @@ settleVarLambda s =
                         in
                         ( Mono.mRecord fields1, st1 )
 
-                    Mono.MCustom _ vlHome vlName args ->
+                    Mono.MCustom vlHome vlName args ->
                         let
                             ( args1, st1 ) =
                                 List.foldr
@@ -1050,7 +1050,7 @@ its position path, `t` itself being at `path`.
 varCellWalk : String -> Mono.MonoType -> Dict.Dict String VarCell -> Dict.Dict String VarCell
 varCellWalk path t acc =
     case t of
-        Mono.MFunction _ anno args result ->
+        Mono.MFunction anno args result ->
             let
                 acc1 =
                     Dict.update path
@@ -1084,18 +1084,18 @@ varCellWalk path t acc =
                 accR
                 (List.indexedMap Tuple.pair args)
 
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             varCellWalk (path ++ "/l") (Hash.value inner) acc
 
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             List.foldl (\( i, e ) aa -> varCellWalk (path ++ "/t" ++ String.fromInt i) (Hash.value e) aa)
                 acc
                 (List.indexedMap Tuple.pair (Mono.tupleToList elems))
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\fn ft aa -> varCellWalk (path ++ "/f:" ++ fn) (Hash.value ft) aa) acc fields
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.foldl (\( i, a ) aa -> varCellWalk (path ++ "/c" ++ String.fromInt i) (Hash.value a) aa)
                 acc
                 (List.indexedMap Tuple.pair args)
@@ -1228,11 +1228,11 @@ varSuccPass s =
 
         succType t sIn =
             case t of
-                Mono.MFunction _ anno args result ->
+                Mono.MFunction anno args result ->
                     let
                         ( resultW, sW, chW ) =
                             case ( anno, Hash.value result ) of
-                                ( Mono.LSet ms, Mono.MFunction _ (Mono.LVar _) rArgs rRes ) ->
+                                ( Mono.LSet ms, Mono.MFunction (Mono.LVar _) rArgs rRes ) ->
                                     case succSetFor (List.length args) ms sIn of
                                         ( Just succ, ( s1, k1 ) ) ->
                                             ( Mono.mFunction (Mono.LSet succ) (List.map Hash.value rArgs) (Hash.value rRes)
@@ -1277,7 +1277,7 @@ varSuccPass s =
                     else
                         ( t, sA, False )
 
-                Mono.MList _ inner ->
+                Mono.MList inner ->
                     let
                         ( inner1, s1, ch ) =
                             succType (Hash.value inner) sIn
@@ -1288,7 +1288,7 @@ varSuccPass s =
                     else
                         ( t, s1, False )
 
-                Mono.MTuple _ elems ->
+                Mono.MTuple elems ->
                     let
                         ( elems1, ( s1, ch ) ) =
                             Mono.tupleMapAccumR
@@ -1308,7 +1308,7 @@ varSuccPass s =
                     else
                         ( t, s1, False )
 
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     let
                         ( fields1, s1, ch ) =
                             Dict.foldl
@@ -1332,7 +1332,7 @@ varSuccPass s =
                     else
                         ( t, s1, False )
 
-                Mono.MCustom _ vsHome vsName args ->
+                Mono.MCustom vsHome vsName args ->
                     let
                         ( args1, s1, ch ) =
                             List.foldr
@@ -1796,7 +1796,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
 
         posWalk path monoType acc =
             case monoType of
-                Mono.MFunction _ anno args result ->
+                Mono.MFunction anno args result ->
                     let
                         acc1 =
                             case anno of
@@ -1836,10 +1836,10 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                         accR
                         (List.indexedMap Tuple.pair args)
 
-                Mono.MList _ inner ->
+                Mono.MList inner ->
                     posWalk (path ++ "/l") (Hash.value inner) acc
 
-                Mono.MTuple _ elems ->
+                Mono.MTuple elems ->
                     List.foldl
                         (\( i, e ) accE ->
                             posWalk (path ++ "/t" ++ String.fromInt i) (Hash.value e) accE
@@ -1847,10 +1847,10 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                         acc
                         (List.indexedMap Tuple.pair (Mono.tupleToList elems))
 
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     Dict.foldl (\fname t a -> posWalk (path ++ "/f:" ++ fname) (Hash.value t) a) acc fields
 
-                Mono.MCustom _ _ _ args ->
+                Mono.MCustom _ _ args ->
                     List.foldl
                         (\( i, a ) accA ->
                             posWalk (path ++ "/c" ++ String.fromInt i) (Hash.value a) accA
@@ -1931,11 +1931,11 @@ renderLssReport sFinal (Mono.MonoGraph g) =
         -- Set arrows whose result is an `LVar`: 0 successor writable, 1 past arity, 2 no successor.
         varfixWalk rowG t acc =
             case t of
-                Mono.MFunction _ anno args result ->
+                Mono.MFunction anno args result ->
                     let
                         accCand =
                             case ( anno, Hash.value result ) of
-                                ( Mono.LSet ms, Mono.MFunction _ (Mono.LVar _) _ _ ) ->
+                                ( Mono.LSet ms, Mono.MFunction (Mono.LVar _) _ _ ) ->
                                     let
                                         j =
                                             List.length args
@@ -1979,16 +1979,16 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                     in
                     varfixWalk rowG (Hash.value result) (List.foldl (\child a -> varfixWalk rowG (Hash.value child) a) accCand args)
 
-                Mono.MList _ inner ->
+                Mono.MList inner ->
                     varfixWalk rowG (Hash.value inner) acc
 
-                Mono.MTuple _ elems ->
+                Mono.MTuple elems ->
                     List.foldl (\child a -> varfixWalk rowG (Hash.value child) a) acc (Mono.tupleToList elems)
 
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     Dict.foldl (\_ ft a -> varfixWalk rowG (Hash.value ft) a) acc fields
 
-                Mono.MCustom _ _ _ args ->
+                Mono.MCustom _ _ args ->
                     List.foldl (\child a -> varfixWalk rowG (Hash.value child) a) acc args
 
                 _ ->
@@ -2049,7 +2049,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
 
         varfixCountFlips ta tb =
             case ( ta, tb ) of
-                ( Mono.MFunction _ annoA argsA resA, Mono.MFunction _ annoB argsB resB ) ->
+                ( Mono.MFunction annoA argsA resA, Mono.MFunction annoB argsB resB ) ->
                     (case ( annoA, annoB ) of
                         ( Mono.LVar _, Mono.LSet _ ) ->
                             1
@@ -2060,13 +2060,13 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                         + varfixCountFlips (Hash.value resA) (Hash.value resB)
                         + List.sum (List.map2 (\x y -> varfixCountFlips (Hash.value x) (Hash.value y)) argsA argsB)
 
-                ( Mono.MList _ xa, Mono.MList _ xb ) ->
+                ( Mono.MList xa, Mono.MList xb ) ->
                     varfixCountFlips (Hash.value xa) (Hash.value xb)
 
-                ( Mono.MTuple _ xsa, Mono.MTuple _ xsb ) ->
+                ( Mono.MTuple xsa, Mono.MTuple xsb ) ->
                     List.sum (List.map2 (\x y -> varfixCountFlips (Hash.value x) (Hash.value y)) (Mono.tupleToList xsa) (Mono.tupleToList xsb))
 
-                ( Mono.MRecord _ fa, Mono.MRecord _ fb ) ->
+                ( Mono.MRecord fa, Mono.MRecord fb ) ->
                     Dict.foldl
                         (\fk fta n ->
                             n
@@ -2081,7 +2081,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                         0
                         fa
 
-                ( Mono.MCustom _ _ _ xsa, Mono.MCustom _ _ _ xsb ) ->
+                ( Mono.MCustom _ _ xsa, Mono.MCustom _ _ xsb ) ->
                     List.sum (List.map2 (\x y -> varfixCountFlips (Hash.value x) (Hash.value y)) xsa xsb)
 
                 _ ->
@@ -2166,7 +2166,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
         -- `LVar` ids met under an argument; one also met result-side is a parameter passed through.
         vf3ArgIds underArg t acc =
             case t of
-                Mono.MFunction _ anno args result ->
+                Mono.MFunction anno args result ->
                     let
                         acc1 =
                             case ( underArg, anno ) of
@@ -2178,16 +2178,16 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                     in
                     List.foldl (\a aa -> vf3ArgIds True (Hash.value a) aa) (vf3ArgIds underArg (Hash.value result) acc1) args
 
-                Mono.MList _ inner ->
+                Mono.MList inner ->
                     vf3ArgIds underArg (Hash.value inner) acc
 
-                Mono.MTuple _ elems ->
+                Mono.MTuple elems ->
                     List.foldl (\e aa -> vf3ArgIds underArg (Hash.value e) aa) acc (Mono.tupleToList elems)
 
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     Dict.foldl (\_ ft aa -> vf3ArgIds underArg (Hash.value ft) aa) acc fields
 
-                Mono.MCustom _ _ _ args ->
+                Mono.MCustom _ _ args ->
                     List.foldl (\a aa -> vf3ArgIds underArg (Hash.value a) aa) acc args
 
                 _ ->
@@ -2195,7 +2195,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
 
         vf3CellWalk argIds path t acc =
             case t of
-                Mono.MFunction _ anno args result ->
+                Mono.MFunction anno args result ->
                     let
                         acc1 =
                             Dict.update path
@@ -2228,18 +2228,18 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                         accR
                         (List.indexedMap Tuple.pair args)
 
-                Mono.MList _ inner ->
+                Mono.MList inner ->
                     vf3CellWalk argIds (path ++ "/l") (Hash.value inner) acc
 
-                Mono.MTuple _ elems ->
+                Mono.MTuple elems ->
                     List.foldl (\( i, e ) aa -> vf3CellWalk argIds (path ++ "/t" ++ String.fromInt i) (Hash.value e) aa)
                         acc
                         (List.indexedMap Tuple.pair (Mono.tupleToList elems))
 
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     Dict.foldl (\fn ft aa -> vf3CellWalk argIds (path ++ "/f:" ++ fn) (Hash.value ft) aa) acc fields
 
-                Mono.MCustom _ _ _ args ->
+                Mono.MCustom _ _ args ->
                     List.foldl (\( i, a ) aa -> vf3CellWalk argIds (path ++ "/c" ++ String.fromInt i) (Hash.value a) aa)
                         acc
                         (List.indexedMap Tuple.pair args)
@@ -2276,7 +2276,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
 
             else
                 case t of
-                    Mono.MFunction _ _ args result ->
+                    Mono.MFunction _ args result ->
                         let
                             j =
                                 List.length args
@@ -2547,7 +2547,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
 
         vf3Scan rowG t ctx ( tally, cache ) =
             case t of
-                Mono.MFunction _ anno args result ->
+                Mono.MFunction anno args result ->
                     let
                         tally1 =
                             case anno of
@@ -2613,22 +2613,22 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                     in
                     List.foldl (\a aa -> vf3Scan rowG (Hash.value a) Nothing aa) acc2 args
 
-                Mono.MList _ inner ->
+                Mono.MList inner ->
                     vf3Scan rowG (Hash.value inner) (Maybe.map (\( r, p ) -> ( r, p ++ "/l" )) ctx) ( tally, cache )
 
-                Mono.MTuple _ elems ->
+                Mono.MTuple elems ->
                     List.foldl
                         (\( i, e ) aa -> vf3Scan rowG (Hash.value e) (Maybe.map (\( r, p ) -> ( r, p ++ "/t" ++ String.fromInt i )) ctx) aa)
                         ( tally, cache )
                         (List.indexedMap Tuple.pair (Mono.tupleToList elems))
 
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     Dict.foldl
                         (\fn ft aa -> vf3Scan rowG (Hash.value ft) (Maybe.map (\( r, p ) -> ( r, p ++ "/f:" ++ fn )) ctx) aa)
                         ( tally, cache )
                         fields
 
-                Mono.MCustom _ _ _ args ->
+                Mono.MCustom _ _ args ->
                     List.foldl
                         (\( i, a ) aa -> vf3Scan rowG (Hash.value a) (Maybe.map (\( r, p ) -> ( r, p ++ "/c" ++ String.fromInt i )) ctx) aa)
                         ( tally, cache )
@@ -2643,11 +2643,11 @@ renderLssReport sFinal (Mono.MonoGraph g) =
 
         m2StageWalk t acc =
             case t of
-                Mono.MFunction _ anno args result ->
+                Mono.MFunction anno args result ->
                     let
                         acc1 =
                             case ( anno, Hash.value result ) of
-                                ( Mono.LSet [ m ], Mono.MFunction _ (Mono.LVar _) _ _ ) ->
+                                ( Mono.LSet [ m ], Mono.MFunction (Mono.LVar _) _ _ ) ->
                                     case Dict.get m memberKeyOf of
                                         Just mk ->
                                             if String.startsWith "l|" mk then
@@ -2678,16 +2678,16 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                     in
                     List.foldl (\child a -> m2StageWalk (Hash.value child) a) (m2StageWalk (Hash.value result) acc1) args
 
-                Mono.MList _ inner ->
+                Mono.MList inner ->
                     m2StageWalk (Hash.value inner) acc
 
-                Mono.MTuple _ elems ->
+                Mono.MTuple elems ->
                     List.foldl (\child a -> m2StageWalk (Hash.value child) a) acc (Mono.tupleToList elems)
 
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     Dict.foldl (\_ ft a -> m2StageWalk (Hash.value ft) a) acc fields
 
-                Mono.MCustom _ _ _ args ->
+                Mono.MCustom _ _ args ->
                     List.foldl (\child a -> m2StageWalk (Hash.value child) a) acc args
 
                 _ ->
@@ -2813,21 +2813,21 @@ renderLssReport sFinal (Mono.MonoGraph g) =
         -- Each remaining `LVar` position against its global's signature: trivial, or fewer arrows.
         sigArrowCountOf t n =
             case t of
-                Mono.MFunction _ _ args result ->
+                Mono.MFunction _ args result ->
                     List.foldl (\a acc -> sigArrowCountOf (Hash.value a) acc)
                         (sigArrowCountOf (Hash.value result) (n + 1))
                         args
 
-                Mono.MList _ inner ->
+                Mono.MList inner ->
                     sigArrowCountOf (Hash.value inner) n
 
-                Mono.MTuple _ elems ->
+                Mono.MTuple elems ->
                     List.foldl (\e acc -> sigArrowCountOf (Hash.value e) acc) n (Mono.tupleToList elems)
 
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     Dict.foldl (\_ ft acc -> sigArrowCountOf (Hash.value ft) acc) n fields
 
-                Mono.MCustom _ _ _ args ->
+                Mono.MCustom _ _ args ->
                     List.foldl (\a acc -> sigArrowCountOf (Hash.value a) acc) n args
 
                 _ ->
@@ -2835,7 +2835,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
 
         sigVarCountOf t n =
             case t of
-                Mono.MFunction _ anno args result ->
+                Mono.MFunction anno args result ->
                     List.foldl (\a acc -> sigVarCountOf (Hash.value a) acc)
                         (sigVarCountOf (Hash.value result)
                             (case anno of
@@ -2848,16 +2848,16 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                         )
                         args
 
-                Mono.MList _ inner ->
+                Mono.MList inner ->
                     sigVarCountOf (Hash.value inner) n
 
-                Mono.MTuple _ elems ->
+                Mono.MTuple elems ->
                     List.foldl (\e acc -> sigVarCountOf (Hash.value e) acc) n (Mono.tupleToList elems)
 
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     Dict.foldl (\_ ft acc -> sigVarCountOf (Hash.value ft) acc) n fields
 
-                Mono.MCustom _ _ _ args ->
+                Mono.MCustom _ _ args ->
                     List.foldl (\a acc -> sigVarCountOf (Hash.value a) acc) n args
 
                 _ ->
@@ -3213,7 +3213,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
 
         countTopCells a b acc =
             case ( a, b ) of
-                ( Mono.MFunction _ annoA argsA retA, Mono.MFunction _ annoB argsB retB ) ->
+                ( Mono.MFunction annoA argsA retA, Mono.MFunction annoB argsB retB ) ->
                     if List.length argsA == List.length argsB then
                         List.foldl (\( x, y ) ac -> countTopCells (Hash.value x) (Hash.value y) ac)
                             (countTopCells (Hash.value retA) (Hash.value retB) (countTopCell annoA annoB acc))
@@ -3222,17 +3222,17 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                     else
                         acc
 
-                ( Mono.MList _ xa, Mono.MList _ xb ) ->
+                ( Mono.MList xa, Mono.MList xb ) ->
                     countTopCells (Hash.value xa) (Hash.value xb) acc
 
-                ( Mono.MTuple _ xsa, Mono.MTuple _ xsb ) ->
+                ( Mono.MTuple xsa, Mono.MTuple xsb ) ->
                     if Mono.tupleArity xsa == Mono.tupleArity xsb then
                         List.foldl (\( x, y ) ac -> countTopCells (Hash.value x) (Hash.value y) ac) acc (List.map2 Tuple.pair (Mono.tupleToList xsa) (Mono.tupleToList xsb))
 
                     else
                         acc
 
-                ( Mono.MRecord _ fa, Mono.MRecord _ fb ) ->
+                ( Mono.MRecord fa, Mono.MRecord fb ) ->
                     Dict.foldl
                         (\k va ac ->
                             case Dict.get k fb of
@@ -3245,7 +3245,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                         acc
                         fa
 
-                ( Mono.MCustom _ _ _ xsa, Mono.MCustom _ _ _ xsb ) ->
+                ( Mono.MCustom _ _ xsa, Mono.MCustom _ _ xsb ) ->
                     if List.length xsa == List.length xsb then
                         List.foldl (\( x, y ) ac -> countTopCells (Hash.value x) (Hash.value y) ac) acc (List.map2 Tuple.pair xsa xsb)
 
@@ -3839,9 +3839,9 @@ processItem specId s =
                 case global of
                     Mono.Accessor fieldName ->
                         case monoType of
-                            Mono.MFunction _ _ [ param ] fieldType ->
+                            Mono.MFunction _ [ param ] fieldType ->
                                 case Hash.value param of
-                                    Mono.MRecord _ fields ->
+                                    Mono.MRecord fields ->
                                         let
                                             recordType =
                                                 Mono.mRecord (Dict.map (\_ t -> Hash.value t) fields)
@@ -4118,7 +4118,7 @@ specializeNode reqName name home node monoType s =
 
         TOpt.PortIncoming expr _ meta ->
             case monoType of
-                Mono.MFunction _ _ _ _ ->
+                Mono.MFunction _ _ _ ->
                     portNode True home name expr meta.tipe monoType s
 
                 _ ->
@@ -4137,7 +4137,7 @@ stage, so any other demand is an engine bug and aborts the build.
 portNode : Bool -> ModuleName.Canonical -> Name -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Mono.MonoType -> S -> ( Mono.MonoNode, S )
 portNode incoming home name expr canType monoType s =
     case monoType of
-        Mono.MFunction _ _ [ paramType ] resultType ->
+        Mono.MFunction _ [ paramType ] resultType ->
             Translate.specializePort incoming home name expr canType monoType (Hash.value paramType) (Hash.value resultType) s
 
         _ ->

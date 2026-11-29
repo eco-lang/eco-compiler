@@ -299,9 +299,9 @@ a0Annos target graph =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ _ (param :: _) _ ->
+                Mono.MFunction _ (param :: _) _ ->
                     case Hash.value param of
-                        Mono.MFunction _ anno _ _ ->
+                        Mono.MFunction anno _ _ ->
                             Just anno
 
                         _ ->
@@ -322,11 +322,11 @@ a0rAnnos target graph =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ _ (param :: _) _ ->
+                Mono.MFunction _ (param :: _) _ ->
                     case Hash.value param of
-                        Mono.MFunction _ _ _ paramResult ->
+                        Mono.MFunction _ _ paramResult ->
                             case Hash.value paramResult of
-                                Mono.MFunction _ rAnno _ _ ->
+                                Mono.MFunction rAnno _ _ ->
                                     Just rAnno
 
                                 _ ->

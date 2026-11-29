@@ -151,7 +151,7 @@ checkExpr specId frames expr acc =
 
         Mono.MonoTupleCreate _ elems nodeType ->
             case nodeType of
-                Mono.MTuple _ slotTypes ->
+                Mono.MTuple slotTypes ->
                     List.foldl
                         (\( i, ( elemExpr, slotType ) ) a ->
                             if abiKind (Mono.typeOf elemExpr) /= abiKind slotType then
@@ -220,7 +220,7 @@ checkPathChain specId name path acc =
             let
                 acc1 =
                     case Mono.getMonoPathType subPath of
-                        Mono.MTuple _ slotTypes ->
+                        Mono.MTuple slotTypes ->
                             case Maybe.map Hash.value (List.head (List.drop i (Mono.tupleToList slotTypes))) of
                                 Just slotType ->
                                     if abiKind slotType /= abiKind elemType then

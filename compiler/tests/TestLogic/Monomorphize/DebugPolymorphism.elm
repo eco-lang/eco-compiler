@@ -151,7 +151,7 @@ first.
 flattenParams : Mono.MonoType -> List Mono.MonoType
 flattenParams monoType =
     case monoType of
-        Mono.MFunction _ _ paramTypes resultType ->
+        Mono.MFunction _ paramTypes resultType ->
             List.map Hash.value paramTypes ++ flattenParams (Hash.value resultType)
 
         _ ->
@@ -169,21 +169,21 @@ agrees param arg =
         ( Mono.MVar _ Mono.CEcoValue, _ ) ->
             True
 
-        ( Mono.MList _ p, Mono.MList _ a ) ->
+        ( Mono.MList p, Mono.MList a ) ->
             agrees (Hash.value p) (Hash.value a)
 
-        ( Mono.MTuple _ ps, Mono.MTuple _ as_ ) ->
+        ( Mono.MTuple ps, Mono.MTuple as_ ) ->
             List.length (Mono.tupleToList ps) == List.length (Mono.tupleToList as_) && List.all identity (List.map2 (\x y -> agrees (Hash.value x) (Hash.value y)) (Mono.tupleToList ps) (Mono.tupleToList as_))
 
-        ( Mono.MRecord _ ps, Mono.MRecord _ as_ ) ->
+        ( Mono.MRecord ps, Mono.MRecord as_ ) ->
             Dict.keys ps
                 == Dict.keys as_
                 && List.all identity (List.map2 (\x y -> agrees (Hash.value x) (Hash.value y)) (Dict.values ps) (Dict.values as_))
 
-        ( Mono.MCustom _ ph pn ps, Mono.MCustom _ ah an as_ ) ->
+        ( Mono.MCustom ph pn ps, Mono.MCustom ah an as_ ) ->
             ph == ah && pn == an && List.length ps == List.length as_ && List.all identity (List.map2 (\x y -> agrees (Hash.value x) (Hash.value y)) ps as_)
 
-        ( Mono.MFunction _ _ ps pr, Mono.MFunction _ _ as_ ar ) ->
+        ( Mono.MFunction _ ps pr, Mono.MFunction _ as_ ar ) ->
             List.length ps == List.length as_ && List.all identity (List.map2 (\x y -> agrees (Hash.value x) (Hash.value y)) ps as_) && agrees (Hash.value pr) (Hash.value ar)
 
         _ ->
@@ -213,19 +213,19 @@ typeLabel monoType =
         Mono.MUnit ->
             "()"
 
-        Mono.MList _ elemType ->
+        Mono.MList elemType ->
             "List (" ++ typeLabel (Hash.value elemType) ++ ")"
 
-        Mono.MTuple _ elemTypes ->
+        Mono.MTuple elemTypes ->
             "( " ++ String.join ", " (List.map (\t -> typeLabel (Hash.value t)) (Mono.tupleToList elemTypes)) ++ " )"
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             "{ " ++ String.join ", " (List.map (\( n, t ) -> n ++ " : " ++ typeLabel (Hash.value t)) (Dict.toList fields)) ++ " }"
 
-        Mono.MCustom _ _ name typeArgs ->
+        Mono.MCustom _ name typeArgs ->
             String.join " " (name :: List.map (\t -> "(" ++ typeLabel (Hash.value t) ++ ")") typeArgs)
 
-        Mono.MFunction _ _ paramTypes returnType ->
+        Mono.MFunction _ paramTypes returnType ->
             "(" ++ String.join ", " (List.map (\t -> typeLabel (Hash.value t)) paramTypes) ++ ") -> " ++ typeLabel (Hash.value returnType)
 
         Mono.MVar _ Mono.CEcoValue ->

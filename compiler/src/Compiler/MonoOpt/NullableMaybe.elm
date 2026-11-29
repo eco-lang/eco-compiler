@@ -41,7 +41,7 @@ import Set
 isMaybeType : Mono.MonoType -> Bool
 isMaybeType t =
     case t of
-        Mono.MCustom _ home name _ ->
+        Mono.MCustom home name _ ->
             home == ModuleName.maybe && name == "Maybe"
 
         _ ->
@@ -84,17 +84,17 @@ plainWords shapesOf t =
         Mono.MUnit ->
             { noWords | empty = True }
 
-        Mono.MList _ _ ->
+        Mono.MList _ ->
             { noWords | empty = True }
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             if Dict.isEmpty fields then
                 { noWords | empty = True }
 
             else
                 noWords
 
-        Mono.MCustom _ home name _ ->
+        Mono.MCustom home name _ ->
             if isMaybeType t then
                 { noWords | empty = True }
 
@@ -133,7 +133,7 @@ admissiblePayload t =
         Mono.MVar _ _ ->
             False
 
-        Mono.MCustom _ home name _ ->
+        Mono.MCustom home name _ ->
             not (Visibility.isKernelOwned (ModuleName.toComparableCanonical home) name)
 
         _ ->
@@ -417,7 +417,7 @@ choose opts kv meets ctorShapes =
             Mono.layoutMapFoldl
                 (\key shapes acc ->
                     case ( key, maybeShape shapes ) of
-                        ( Mono.MCustom _ home name _, Just ( nullShape, valueShape ) ) ->
+                        ( Mono.MCustom home name _, Just ( nullShape, valueShape ) ) ->
                             let
                                 payload =
                                     List.head valueShape.fieldTypes |> Maybe.withDefault Mono.MUnit
@@ -461,7 +461,7 @@ choose opts kv meets ctorShapes =
 
         isCand t =
             case t of
-                Mono.MCustom _ _ _ _ ->
+                Mono.MCustom _ _ _ ->
                     Mono.layoutSetMember t candKeys
 
                 _ ->

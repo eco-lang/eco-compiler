@@ -111,7 +111,7 @@ ctorList (KvSet kv) =
 isVisible : KvSet -> Mono.MonoType -> Bool
 isVisible kv t =
     case t of
-        Mono.MCustom _ home name _ ->
+        Mono.MCustom home name _ ->
             isVisibleCtor kv home name
 
         _ ->
@@ -190,7 +190,7 @@ compute typeEnv ((Mono.MonoGraph g) as graph) =
             Mono.layoutMapFoldl
                 (\key _ acc ->
                     case key of
-                        Mono.MCustom _ home name _ ->
+                        Mono.MCustom home name _ ->
                             if Visibility.isKernelOwned (ModuleName.toComparableCanonical home) name then
                                 ( Declared (Set.singleton ( ModuleName.toComparableCanonical home, name )), key ) :: acc
 
@@ -357,7 +357,7 @@ addCtor home name t acc =
 denyAll : Env -> Mono.MonoType -> Acc -> Acc
 denyAll env t acc =
     case t of
-        Mono.MCustom _ home name args ->
+        Mono.MCustom home name args ->
             if Mono.layoutSetMember t acc.seenDeny then
                 acc
 
@@ -376,16 +376,16 @@ denyAll env t acc =
                     Nothing ->
                         acc2
 
-        Mono.MList _ e ->
+        Mono.MList e ->
             denyAll env (Hash.value e) acc
 
-        Mono.MTuple _ shape ->
+        Mono.MTuple shape ->
             List.foldl (\child a -> denyAll env (Hash.value child) a) acc (Mono.tupleToList shape)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ ft a -> denyAll env (Hash.value ft) a) acc fields
 
-        Mono.MFunction _ _ params result ->
+        Mono.MFunction _ params result ->
             List.foldl (\child a -> denyAll env (Hash.value child) a) (denyAll env (Hash.value result) acc) params
 
         _ ->
@@ -398,7 +398,7 @@ denyAll env t acc =
 declared : Env -> Set Visibility.TypeRef -> Mono.MonoType -> Acc -> Acc
 declared env refs t acc =
     case t of
-        Mono.MCustom _ home name args ->
+        Mono.MCustom home name args ->
             let
                 acc1 =
                     if Set.member ( ModuleName.toComparableCanonical home, name ) refs then
@@ -409,16 +409,16 @@ declared env refs t acc =
             in
             List.foldl (\child a -> declared env refs (Hash.value child) a) acc1 args
 
-        Mono.MList _ e ->
+        Mono.MList e ->
             declared env refs (Hash.value e) acc
 
-        Mono.MTuple _ shape ->
+        Mono.MTuple shape ->
             List.foldl (\child a -> declared env refs (Hash.value child) a) acc (Mono.tupleToList shape)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ ft a -> declared env refs (Hash.value ft) a) acc fields
 
-        Mono.MFunction _ _ params result ->
+        Mono.MFunction _ params result ->
             List.foldl (\child a -> declared env refs (Hash.value child) a) (declared env refs (Hash.value result) acc) params
 
         _ ->
@@ -436,7 +436,7 @@ type variable.
 fieldClosure : Env -> Mono.MonoType -> Acc -> Acc
 fieldClosure env t acc =
     case t of
-        Mono.MCustom _ home name _ ->
+        Mono.MCustom home name _ ->
             if Mono.layoutSetMember t acc.seenField then
                 acc
 
@@ -470,16 +470,16 @@ fieldClosure env t acc =
                         Nothing ->
                             acc1
 
-        Mono.MList _ e ->
+        Mono.MList e ->
             fieldClosure env (Hash.value e) acc
 
-        Mono.MTuple _ shape ->
+        Mono.MTuple shape ->
             List.foldl (\child a -> fieldClosure env (Hash.value child) a) acc (Mono.tupleToList shape)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ ft a -> fieldClosure env (Hash.value ft) a) acc fields
 
-        Mono.MFunction _ _ params _ ->
+        Mono.MFunction _ params _ ->
             List.foldl (\child a -> fieldClosure env (Hash.value child) a) acc params
 
         _ ->

@@ -279,15 +279,15 @@ splitAt site a b root acc =
             ( _, Mono.MVar _ _ ) ->
                 { a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc
 
-            ( Mono.MList _ x, Mono.MList _ y ) ->
+            ( Mono.MList x, Mono.MList y ) ->
                 splitAt site (Hash.value x) (Hash.value y) False ({ a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc)
 
-            ( Mono.MTuple _ xs, Mono.MTuple _ ys ) ->
+            ( Mono.MTuple xs, Mono.MTuple ys ) ->
                 List.foldl (\( x, y ) ac -> splitAt site (Hash.value x) (Hash.value y) False ac)
                     ({ a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc)
                     (List.map2 Tuple.pair (Mono.tupleToList xs) (Mono.tupleToList ys))
 
-            ( Mono.MRecord _ xs, Mono.MRecord _ ys ) ->
+            ( Mono.MRecord xs, Mono.MRecord ys ) ->
                 Dict.foldl
                     (\name x ac ->
                         case Dict.get name ys of
@@ -300,7 +300,7 @@ splitAt site a b root acc =
                     ({ a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc)
                     xs
 
-            ( Mono.MCustom _ h1 n1 xs, Mono.MCustom _ h2 n2 ys ) ->
+            ( Mono.MCustom h1 n1 xs, Mono.MCustom h2 n2 ys ) ->
                 if h1 == h2 && n1 == n2 then
                     List.foldl (\( x, y ) ac -> splitAt site (Hash.value x) (Hash.value y) False ac)
                         ({ a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc)
@@ -309,7 +309,7 @@ splitAt site a b root acc =
                 else
                     { a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc
 
-            ( Mono.MFunction _ _ ps r, Mono.MFunction _ _ qs s ) ->
+            ( Mono.MFunction _ ps r, Mono.MFunction _ qs s ) ->
                 if List.length ps == List.length qs then
                     List.foldl (\( x, y ) ac -> splitAt site (Hash.value x) (Hash.value y) False ac)
                         (splitAt site (Hash.value r) (Hash.value s) False ({ a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc))
@@ -332,7 +332,7 @@ applied n t =
 
     else
         case t of
-            Mono.MFunction _ _ params result ->
+            Mono.MFunction _ params result ->
                 let
                     k =
                         List.length params
@@ -463,7 +463,7 @@ exprMeets nodeTypeOf env expr acc =
 
         Mono.MonoList _ items t ->
             case t of
-                Mono.MList _ elem ->
+                Mono.MList elem ->
                     children (List.foldl (\i ac -> splitAt "list" (Mono.typeOf i) (Hash.value elem) True ac) acc items)
 
                 _ ->
@@ -471,7 +471,7 @@ exprMeets nodeTypeOf env expr acc =
 
         Mono.MonoTupleCreate _ elems t ->
             case t of
-                Mono.MTuple _ slots ->
+                Mono.MTuple slots ->
                     children (List.foldl (\( e, s ) ac -> splitAt "tuple" (Mono.typeOf e) (Hash.value s) True ac) acc (List.map2 Tuple.pair (Mono.tupleToList elems) (Mono.tupleToList slots)))
 
                 _ ->
@@ -479,7 +479,7 @@ exprMeets nodeTypeOf env expr acc =
 
         Mono.MonoRecordCreate fields t ->
             case t of
-                Mono.MRecord _ fts ->
+                Mono.MRecord fts ->
                     children
                         (List.foldl
                             (\( n, e ) ac ->
@@ -499,7 +499,7 @@ exprMeets nodeTypeOf env expr acc =
 
         Mono.MonoRecordAccess inner name t ->
             case Mono.typeOf inner of
-                Mono.MRecord _ fts ->
+                Mono.MRecord fts ->
                     case Dict.get name fts of
                         Just ft ->
                             children (splitAt "access" (Hash.value ft) t True acc)

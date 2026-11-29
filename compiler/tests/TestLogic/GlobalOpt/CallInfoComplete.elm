@@ -416,7 +416,7 @@ it is not a function type.
 firstStageArityFromMonoType : Mono.MonoType -> Int
 firstStageArityFromMonoType monoType =
     case monoType of
-        Mono.MFunction _ _ argTypes _ ->
+        Mono.MFunction _ argTypes _ ->
             List.length argTypes
 
         _ ->

@@ -166,7 +166,7 @@ ctorRowMatches fieldTypes nodeT regT =
 
         _ ->
             case regT of
-                Mono.MFunction _ _ args result ->
+                Mono.MFunction _ args result ->
                     if List.length args > List.length fieldTypes then
                         False
 
@@ -187,21 +187,21 @@ differently in a registry key and in the node it keys (seen: `Box` keyed at
 sameLayout : Mono.MonoType -> Mono.MonoType -> Bool
 sameLayout a b =
     case ( a, b ) of
-        ( Mono.MFunction _ _ argsA retA, Mono.MFunction _ _ argsB retB ) ->
+        ( Mono.MFunction _ argsA retA, Mono.MFunction _ argsB retB ) ->
             sameLayoutList (List.map Hash.value argsA) (List.map Hash.value argsB) && sameLayout (Hash.value retA) (Hash.value retB)
 
-        ( Mono.MList _ xa, Mono.MList _ xb ) ->
+        ( Mono.MList xa, Mono.MList xb ) ->
             sameLayout (Hash.value xa) (Hash.value xb)
 
-        ( Mono.MTuple _ xsa, Mono.MTuple _ xsb ) ->
+        ( Mono.MTuple xsa, Mono.MTuple xsb ) ->
             sameLayoutList (List.map Hash.value (Mono.tupleToList xsa)) (List.map Hash.value (Mono.tupleToList xsb))
 
-        ( Mono.MRecord _ fieldsA, Mono.MRecord _ fieldsB ) ->
+        ( Mono.MRecord fieldsA, Mono.MRecord fieldsB ) ->
             Dict.keys fieldsA
                 == Dict.keys fieldsB
                 && sameLayoutList (List.map Hash.value (Dict.values fieldsA)) (List.map Hash.value (Dict.values fieldsB))
 
-        ( Mono.MCustom _ homeA nameA argsA, Mono.MCustom _ homeB nameB argsB ) ->
+        ( Mono.MCustom homeA nameA argsA, Mono.MCustom homeB nameB argsB ) ->
             nameA == nameB && homeA == homeB && sameLayoutList (List.map Hash.value argsA) (List.map Hash.value argsB)
 
         ( Mono.MVar _ constraintA, Mono.MVar _ constraintB ) ->
@@ -294,13 +294,13 @@ monoTypeToString monoType =
         Mono.MUnit ->
             "()"
 
-        Mono.MList _ elementType ->
+        Mono.MList elementType ->
             "List " ++ monoTypeToString (Hash.value elementType)
 
-        Mono.MTuple _ elements ->
+        Mono.MTuple elements ->
             "(" ++ String.join ", " (List.map (\e -> monoTypeToString (Hash.value e)) (Mono.tupleToList elements)) ++ ")"
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             let
                 fieldStrs =
                     Dict.foldl
@@ -310,10 +310,10 @@ monoTypeToString monoType =
             in
             "{ " ++ String.join ", " fieldStrs ++ " }"
 
-        Mono.MCustom _ _ name _ ->
+        Mono.MCustom _ name _ ->
             name
 
-        Mono.MFunction _ _ params result ->
+        Mono.MFunction _ params result ->
             let
                 paramStr =
                     case params of

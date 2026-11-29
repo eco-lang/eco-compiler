@@ -174,7 +174,7 @@ checkHonestJoinStaging (Mono.MonoGraph data) =
 
         naturalStagingOfType t =
             case t of
-                Mono.MFunction _ _ args ret ->
+                Mono.MFunction _ args ret ->
                     List.length args :: naturalStagingOfType (Hash.value ret)
 
                 _ ->

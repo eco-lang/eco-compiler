@@ -106,23 +106,23 @@ monoTypeToLogical customMaxFields ctorShapes ty =
         Mono.MChar ->
             LI32
 
-        Mono.MTuple _ (Mono.T2 a b) ->
+        Mono.MTuple (Mono.T2 a b) ->
             LTuple2 (kindOf (Hash.value a)) (kindOf (Hash.value b))
 
-        Mono.MTuple _ (Mono.T3 a b c) ->
+        Mono.MTuple (Mono.T3 a b c) ->
             LTuple3 (kindOf (Hash.value a)) (kindOf (Hash.value b)) (kindOf (Hash.value c))
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             let
                 layout =
                     Types.computeRecordLayout fields
             in
             LRecord (List.map (kindOf << .monoType) layout.fields)
 
-        Mono.MList _ headType ->
+        Mono.MList headType ->
             LCons (kindOf (Hash.value headType)) AKValue
 
-        Mono.MCustom _ _ _ _ ->
+        Mono.MCustom _ _ _ ->
             customDescFor customMaxFields ctorShapes ty
 
         _ ->

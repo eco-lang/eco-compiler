@@ -108,35 +108,35 @@ freshRTy ty n =
             -- Not expected this late in compilation; treated as a scalar.
             ( RScalar, n )
 
-        Mono.MList _ elemT ->
+        Mono.MList elemT ->
             let
                 ( elemRty, n1 ) =
                     freshRTy (Hash.value elemT) (n + 1)
             in
             ( RList n elemRty, n1 )
 
-        Mono.MTuple _ ts ->
+        Mono.MTuple ts ->
             let
                 ( rtys, n1 ) =
                     freshRTyList (Mono.tupleToList ts) (n + 1)
             in
             ( RTuple n rtys, n1 )
 
-        Mono.MRecord _ d ->
+        Mono.MRecord d ->
             let
                 ( fields, n1 ) =
                     freshRTyFields (Dict.toList d) (n + 1)
             in
             ( RRecord n fields, n1 )
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             let
                 ( rtys, n1 ) =
                     freshRTyList args (n + 1)
             in
             ( RCustom n rtys, n1 )
 
-        Mono.MFunction _ _ _ _ ->
+        Mono.MFunction _ _ _ ->
             ( RClosure n, n + 1 )
 
 

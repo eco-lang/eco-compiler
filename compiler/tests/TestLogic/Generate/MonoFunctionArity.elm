@@ -170,7 +170,7 @@ parameters and itself.
 flattenFunctionType : Mono.MonoType -> ( List Mono.MonoType, Mono.MonoType )
 flattenFunctionType monoType =
     case monoType of
-        Mono.MFunction _ _ params result ->
+        Mono.MFunction _ params result ->
             let
                 ( innerParams, innerResult ) =
                     flattenFunctionType (Hash.value result)
@@ -203,7 +203,7 @@ flattened arity, because a closure takes only its first stage of arguments.
 getStageArity : Mono.MonoType -> Int
 getStageArity monoType =
     case monoType of
-        Mono.MFunction _ _ params _ ->
+        Mono.MFunction _ params _ ->
             List.length params
 
         _ ->

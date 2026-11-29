@@ -108,7 +108,7 @@ choose kv meets nullable ctorShapes =
         exclusion : Mono.MonoType -> List Mono.CtorShape -> Maybe String
         exclusion key shapes =
             case key of
-                Mono.MCustom _ home name _ ->
+                Mono.MCustom home name _ ->
                     if Visibility.isKernelOwned (ModuleName.toComparableCanonical home) name then
                         Just "kernel-owned"
 
@@ -177,7 +177,7 @@ choose kv meets nullable ctorShapes =
                 Mono.MVar _ _ ->
                     Boxed "alloc-var"
 
-                Mono.MCustom _ home name _ ->
+                Mono.MCustom home name _ ->
                     if Mono.layoutSetMember f tagged then
                         Boxed "alloc-nested"
 

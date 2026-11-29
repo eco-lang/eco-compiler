@@ -1365,7 +1365,7 @@ only counted.
 stampCall : Dict Int MemberInfo -> StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> ( Mono.MonoExpr, StampCtx )
 stampCall index ctx region func args resultType callInfo =
     case Mono.typeOf func of
-        Mono.MFunction _ (Mono.LSet [ m ]) fargs fret ->
+        Mono.MFunction (Mono.LSet [ m ]) fargs fret ->
             stampSingletonCall index ctx region func args resultType callInfo m (List.map Hash.value fargs) (Hash.value fret)
 
         calleeType ->
@@ -2307,7 +2307,7 @@ one list per stage, in reverse.
 peelGo : Int -> Int -> List (List (Hashed Mono.MonoType)) -> Mono.MonoType -> Maybe ( List Mono.MonoType, Mono.MonoType )
 peelGo want have acc ty =
     case ty of
-        Mono.MFunction _ _ params ret ->
+        Mono.MFunction _ params ret ->
             let
                 have1 =
                     have + List.length params

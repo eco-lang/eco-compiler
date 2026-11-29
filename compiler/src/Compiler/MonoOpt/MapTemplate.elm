@@ -491,7 +491,7 @@ not a list.
 resultElemKind : Mono.MonoType -> Int
 resultElemKind specType =
     case specType of
-        Mono.MFunction _ _ _ result ->
+        Mono.MFunction _ _ result ->
             kindOfElement (Hash.value result)
 
         _ ->
@@ -741,7 +741,7 @@ outermost function stage, or 0 when `callbackType` is not a function.
 resultKindOfCallback : Mono.MonoType -> Int
 resultKindOfCallback callbackType =
     case callbackType of
-        Mono.MFunction _ _ _ result ->
+        Mono.MFunction _ _ result ->
             kindOf (Hash.value result)
 
         _ ->
@@ -1214,19 +1214,19 @@ not found. A type variable gives `LTop`, because it may stand for a function.
 arrowAnnos : Mono.MonoType -> List Mono.LambdaSetAnno
 arrowAnnos ty =
     case ty of
-        Mono.MFunction _ anno params result ->
+        Mono.MFunction anno params result ->
             anno :: (List.concatMap (\t -> arrowAnnos (Hash.value t)) params ++ arrowAnnos (Hash.value result))
 
-        Mono.MList _ elem ->
+        Mono.MList elem ->
             arrowAnnos (Hash.value elem)
 
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             List.concatMap (\t -> arrowAnnos (Hash.value t)) (Mono.tupleToList elems)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ fieldTy acc -> arrowAnnos (Hash.value fieldTy) ++ acc) [] fields
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.concatMap (\t -> arrowAnnos (Hash.value t)) args
 
         Mono.MVar _ _ ->
@@ -1516,7 +1516,7 @@ is not a list.
 kindOfElement : Mono.MonoType -> Int
 kindOfElement ty =
     case ty of
-        Mono.MList _ elemType ->
+        Mono.MList elemType ->
             kindOf (Hash.value elemType)
 
         _ ->

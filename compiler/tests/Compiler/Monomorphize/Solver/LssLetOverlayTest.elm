@@ -238,7 +238,7 @@ calleeArrowHeads target (Mono.MonoGraph g) =
     Array.foldl
         (\entry acc ->
             case entry of
-                Just ( Mono.Global _ name, Mono.MFunction _ _ (p0 :: _) _ ) ->
+                Just ( Mono.Global _ name, Mono.MFunction _ (p0 :: _) _ ) ->
                     if name == target then
                         case firstArrowHead (Hash.value p0) of
                             Just a ->
@@ -264,10 +264,10 @@ searching its components in order, nested tuples included.
 firstArrowHead : Mono.MonoType -> Maybe Mono.LambdaSetAnno
 firstArrowHead t =
     case t of
-        Mono.MFunction _ anno _ _ ->
+        Mono.MFunction anno _ _ ->
             Just anno
 
-        Mono.MTuple _ ts ->
+        Mono.MTuple ts ->
             List.head (List.filterMap (\c -> firstArrowHead (Hash.value c)) (Mono.tupleToList ts))
 
         _ ->

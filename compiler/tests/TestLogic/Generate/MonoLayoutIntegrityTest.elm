@@ -27,8 +27,6 @@ What the tests establish, one group per checker, as
     and an access has its field's type.
   - `expectCtorLayoutsConsistent`: in every `ctorShapes` entry, each
     constructor's tag is the one `CtorTag.effective` gives its position.
-  - `expectLayoutsCanonical`: every record and tuple type carries the packed
-    hash its structure gives.
 
 Every expression is visited, including those a case holds inline in its
 decision tree.
@@ -44,13 +42,12 @@ import Test exposing (Test)
 import TestLogic.Generate.MonoLayoutIntegrity
     exposing
         ( expectCtorLayoutsConsistent
-        , expectLayoutsCanonical
         , expectRecordAccessMatchesLayout
         , expectRecordTupleLayoutsComplete
         )
 
 
-{-| The four groups of tests listed above, one per checker.
+{-| The three groups of tests listed above, one per checker.
 -}
 suite : Test
 suite =
@@ -58,7 +55,6 @@ suite =
         [ recordTupleLayoutsSuite
         , recordAccessSuite
         , ctorLayoutsSuite
-        , layoutCanonicalSuite
         ]
 
 
@@ -89,14 +85,4 @@ ctorLayoutsSuite : Test
 ctorLayoutsSuite =
     Test.describe "Constructor layouts consistent (MONO_013)"
         [ StandardTestSuites.expectSuite expectCtorLayoutsConsistent "has consistent ctor layouts"
-        ]
-
-
-{-| The group running `expectLayoutsCanonical` over the standard catalogue of
-programs.
--}
-layoutCanonicalSuite : Test
-layoutCanonicalSuite =
-    Test.describe "Layouts are canonical (MONO_014)"
-        [ StandardTestSuites.expectSuite expectLayoutsCanonical "has canonical layouts"
         ]

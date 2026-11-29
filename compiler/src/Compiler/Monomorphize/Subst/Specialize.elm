@@ -278,7 +278,7 @@ match; any one position widening is enough.
 recordWidened : Mono.MonoType -> Mono.MonoType -> Bool
 recordWidened from to =
     case ( from, to ) of
-        ( Mono.MRecord _ fromFields, Mono.MRecord _ toFields ) ->
+        ( Mono.MRecord fromFields, Mono.MRecord toFields ) ->
             let
                 fromKeys =
                     Dict.keys fromFields
@@ -290,13 +290,13 @@ recordWidened from to =
                 > List.length fromKeys
                 && List.all (\k -> Dict.member k toFields) fromKeys
 
-        ( Mono.MFunction _ _ fromArgs fromRet, Mono.MFunction _ _ toArgs toRet ) ->
+        ( Mono.MFunction _ fromArgs fromRet, Mono.MFunction _ toArgs toRet ) ->
             (List.length fromArgs == List.length toArgs)
                 && (List.any identity (List.map2 (\x y -> recordWidened (Hash.value x) (Hash.value y)) fromArgs toArgs)
                         || recordWidened (Hash.value fromRet) (Hash.value toRet)
                    )
 
-        ( Mono.MTuple _ fromElems, Mono.MTuple _ toElems ) ->
+        ( Mono.MTuple fromElems, Mono.MTuple toElems ) ->
             Mono.tupleArity fromElems
                 == Mono.tupleArity toElems
                 && List.any identity (List.map2 (\x y -> recordWidened (Hash.value x) (Hash.value y)) (Mono.tupleToList fromElems) (Mono.tupleToList toElems))
@@ -542,16 +542,16 @@ isNumericFixableShape mt =
         Mono.MFloat ->
             True
 
-        Mono.MTuple _ ts ->
+        Mono.MTuple ts ->
             List.all (\child -> isNumericFixableShape (Hash.value child)) (Mono.tupleToList ts)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             not (Dict.isEmpty fields) && List.all (\child -> isNumericFixableShape (Hash.value child)) (Dict.values fields)
 
-        Mono.MList _ t ->
+        Mono.MList t ->
             isNumericFixableShape (Hash.value t)
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.any (\child -> isNumericFixableShape (Hash.value child)) args
                 && List.all (\a -> isNumericFixableShape (Hash.value a) || not (monoTypeMentionsNumeric (Hash.value a))) args
 
@@ -591,19 +591,19 @@ monoTypeMentionsNumeric mt =
         Mono.MVar _ Mono.CNumber ->
             True
 
-        Mono.MList _ t ->
+        Mono.MList t ->
             monoTypeMentionsNumeric (Hash.value t)
 
-        Mono.MTuple _ ts ->
+        Mono.MTuple ts ->
             List.any (\child -> monoTypeMentionsNumeric (Hash.value child)) (Mono.tupleToList ts)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ t acc -> acc || monoTypeMentionsNumeric (Hash.value t)) False fields
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.any (\child -> monoTypeMentionsNumeric (Hash.value child)) args
 
-        Mono.MFunction _ _ args r ->
+        Mono.MFunction _ args r ->
             List.any (\child -> monoTypeMentionsNumeric (Hash.value child)) args || monoTypeMentionsNumeric (Hash.value r)
 
         _ ->
@@ -1166,7 +1166,7 @@ peelCallResult numArgs monoType =
 
     else
         case monoType of
-            Mono.MFunction _ anno params result ->
+            Mono.MFunction anno params result ->
                 let
                     pcount =
                         List.length params
@@ -1706,7 +1706,7 @@ specializeNode ctorName node requestedMonoType state =
 
         TOpt.PortIncoming expr _ meta ->
             case requestedMonoType of
-                Mono.MFunction _ _ _ _ ->
+                Mono.MFunction _ _ _ ->
                     specializePortNode True expr meta.tipe requestedMonoType state
 
                 _ ->
@@ -1776,7 +1776,7 @@ specializePortNode incoming expr canType requestedMonoType state =
 
         ( paramType, resultType ) =
             case requestedMonoType of
-                Mono.MFunction _ _ [ p ] r ->
+                Mono.MFunction _ [ p ] r ->
                     ( Hash.value p, Hash.value r )
 
                 _ ->
@@ -1885,7 +1885,7 @@ specializePortNode incoming expr canType requestedMonoType state =
 
             encodedType =
                 case Mono.typeOf encoderMono of
-                    Mono.MFunction _ _ _ r ->
+                    Mono.MFunction _ _ r ->
                         Hash.value r
 
                     t ->
@@ -1928,7 +1928,7 @@ type `taggerType` takes, or "" for a bytes port.
 incomingSchema : Bool -> Mono.MonoType -> String
 incomingSchema bytesPort taggerType =
     case ( bytesPort, taggerType ) of
-        ( False, Mono.MFunction _ _ (payload :: _) _ ) ->
+        ( False, Mono.MFunction _ (payload :: _) _ ) ->
             Mono.payloadSchema (Hash.value payload)
 
         _ ->
@@ -3806,7 +3806,7 @@ specializeExpr expr subst state =
                         -- substitutes to a narrower record than the value carries.
                         refinedMonoType =
                             case Mono.typeOf monoRecord of
-                                Mono.MRecord _ fields ->
+                                Mono.MRecord fields ->
                                     case Maybe.map Hash.value (Dict.get fieldName fields) of
                                         Just fieldMono ->
                                             if isMoreConcrete monoType fieldMono then
@@ -3839,7 +3839,7 @@ specializeExpr expr subst state =
 
                 getFieldMonoType fieldName =
                     case recordMonoType of
-                        Mono.MRecord _ fieldMap ->
+                        Mono.MRecord fieldMap ->
                             Maybe.map Hash.value (Dict.get fieldName fieldMap)
 
                         _ ->
@@ -3870,10 +3870,10 @@ specializeExpr expr subst state =
 
                 resultMonoType =
                     case ( recordMonoType, monoType ) of
-                        ( Mono.MRecord _ recordFields, Mono.MRecord _ resultFields ) ->
+                        ( Mono.MRecord recordFields, Mono.MRecord resultFields ) ->
                             Mono.mRecord (Dict.map (\_ t -> Hash.value t) (Dict.union resultFields recordFields))
 
-                        ( Mono.MRecord _ _, _ ) ->
+                        ( Mono.MRecord _, _ ) ->
                             System.Crash.crash "Specialize.TOpt.Update: record with non-record result type"
 
                         _ ->
@@ -3893,7 +3893,7 @@ specializeExpr expr subst state =
 
                 monoFieldTypes =
                     case refinementMonoType of
-                        Mono.MRecord _ fieldMap ->
+                        Mono.MRecord fieldMap ->
                             fieldMap
 
                         _ ->
@@ -3917,7 +3917,7 @@ specializeExpr expr subst state =
 
                 monoFieldTypes =
                     case refinementMonoType of
-                        Mono.MRecord _ fieldMap ->
+                        Mono.MRecord fieldMap ->
                             fieldMap
 
                         _ ->
@@ -4232,15 +4232,15 @@ resolveProcessedArg processedArg maybeParamType subst state =
             let
                 paramRecordFields =
                     case maybeParamType of
-                        Just (Mono.MFunction _ _ [ param ] _) ->
+                        Just (Mono.MFunction _ [ param ] _) ->
                             case Hash.value param of
-                                Mono.MRecord _ fields ->
+                                Mono.MRecord fields ->
                                     Just ( fields, "" )
 
                                 _ ->
                                     Nothing
 
-                        Just (Mono.MRecord _ fields) ->
+                        Just (Mono.MRecord fields) ->
                             Just ( fields, " (direct)" )
 
                         _ ->
@@ -4290,7 +4290,7 @@ resolveProcessedArg processedArg maybeParamType subst state =
             case maybeParamType of
                 Just paramType ->
                     case paramType of
-                        Mono.MFunction _ _ _ _ ->
+                        Mono.MFunction _ _ _ ->
                             let
                                 ( refinedSubst, refinedEnv ) =
                                     TypeSubst.unifyExtend state.ctx.mvarEnv canType paramType subst
@@ -4491,7 +4491,7 @@ extractCtorResultType n monoType =
 
     else
         case monoType of
-            Mono.MFunction _ _ args result ->
+            Mono.MFunction _ args result ->
                 extractCtorResultType (n - List.length args) (Hash.value result)
 
             _ ->
@@ -4652,7 +4652,7 @@ specializePath intern mvarEnv path varEnv globalTypeEnv currentGlobal destructor
 
                 resultType =
                     case recordType of
-                        Mono.MRecord _ fields ->
+                        Mono.MRecord fields ->
                             case Dict.get fieldName fields of
                                 Just fieldMonoType ->
                                     Hash.value fieldMonoType
@@ -4727,7 +4727,7 @@ computeIndexProjectionType intern mvarEnv globalTypeEnv hint index containerType
     case hint of
         TOpt.HintList ->
             case containerType of
-                Mono.MList _ elemType ->
+                Mono.MList elemType ->
                     if index == 0 then
                         Hash.value elemType
 
@@ -4753,7 +4753,7 @@ Crashes when it is not a tuple or the index is out of range.
 computeTupleElementType : Int -> Mono.MonoType -> Mono.MonoType
 computeTupleElementType index containerType =
     case containerType of
-        Mono.MTuple _ elementTypes ->
+        Mono.MTuple elementTypes ->
             case List.drop index (Mono.tupleToList elementTypes) of
                 elemType :: _ ->
                     Hash.value elemType
@@ -4778,7 +4778,7 @@ missing.
 computeCustomFieldType : Intern -> MVarEnv -> TypeEnv.GlobalTypeEnv -> Name -> Int -> Mono.MonoType -> Mono.MonoType
 computeCustomFieldType intern mvarEnv globalTypeEnv ctorName index containerType =
     case containerType of
-        Mono.MCustom _ moduleName typeName typeArgs ->
+        Mono.MCustom moduleName typeName typeArgs ->
             case Analysis.lookupUnion globalTypeEnv moduleName typeName of
                 Nothing ->
                     System.Crash.crash ("Specialize.computeCustomFieldType: Union not found: " ++ typeName)
@@ -4845,7 +4845,7 @@ otherwise.
 computeUnboxResultType : Intern -> MVarEnv -> TypeEnv.GlobalTypeEnv -> Mono.MonoType -> Mono.MonoType
 computeUnboxResultType intern mvarEnv globalTypeEnv containerType =
     case containerType of
-        Mono.MCustom _ moduleName typeName typeArgs ->
+        Mono.MCustom moduleName typeName typeArgs ->
             case Analysis.lookupUnion globalTypeEnv moduleName typeName of
                 Nothing ->
                     System.Crash.crash ("Specialize.computeUnboxResultType: Union not found: " ++ typeName)
@@ -5249,7 +5249,7 @@ extractFieldTypes n monoType =
 
     else
         case monoType of
-            Mono.MFunction _ _ args result ->
+            Mono.MFunction _ args result ->
                 List.map Hash.value args ++ extractFieldTypes (n - List.length args) (Hash.value result)
 
             _ ->
@@ -5269,23 +5269,23 @@ isFullyMonomorphicType monoType =
         Mono.MVar _ Mono.CEcoValue ->
             False
 
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             isFullyMonomorphicType (Hash.value inner)
 
-        Mono.MFunction _ _ args result ->
+        Mono.MFunction _ args result ->
             List.all (\child -> isFullyMonomorphicType (Hash.value child)) args
                 && isFullyMonomorphicType (Hash.value result)
 
-        Mono.MTuple _ elems ->
+        Mono.MTuple elems ->
             List.all (\child -> isFullyMonomorphicType (Hash.value child)) (Mono.tupleToList elems)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl
                 (\_ fieldType acc -> acc && isFullyMonomorphicType (Hash.value fieldType))
                 True
                 fields
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.all (\child -> isFullyMonomorphicType (Hash.value child)) args
 
         Mono.MInt ->

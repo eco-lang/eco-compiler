@@ -304,16 +304,16 @@ processType typeIds ( typeId, monoType ) accum =
         Mono.MUnit ->
             addPrimitiveType typeId PKUnit accum
 
-        Mono.MList _ elemType ->
+        Mono.MList elemType ->
             addListType typeIds typeId (Hash.value elemType) accum
 
-        Mono.MTuple _ elementTypes ->
+        Mono.MTuple elementTypes ->
             addTupleType typeIds typeId (Types.computeTupleLayout (Mono.tupleMap Hash.value elementTypes)) accum
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             addRecordType typeIds typeId (Types.computeRecordLayout fields) accum
 
-        Mono.MCustom _ _ _ _ ->
+        Mono.MCustom _ _ _ ->
             case Ctx.nullableOfPrintType accum.registry monoType of
                 Just info ->
                     addNullableType typeIds typeId monoType info accum
@@ -326,7 +326,7 @@ processType typeIds ( typeId, monoType ) accum =
                         Nothing ->
                             addCustomType typeIds typeId monoType accum
 
-        Mono.MFunction _ _ argTypes resultType ->
+        Mono.MFunction _ argTypes resultType ->
             addFunctionType typeIds typeId (List.map Hash.value argTypes) (Hash.value resultType) accum
 
         Mono.MVar _ constraint ->

@@ -449,11 +449,11 @@ Arrows inside a parameter's own type are not included.
 paramArrowAnnos : Mono.MonoType -> List Mono.LambdaSetAnno
 paramArrowAnnos t =
     case t of
-        Mono.MFunction _ _ args ret ->
+        Mono.MFunction _ args ret ->
             List.filterMap
                 (\a ->
                     case Hash.value a of
-                        Mono.MFunction _ anno _ _ ->
+                        Mono.MFunction anno _ _ ->
                             Just anno
 
                         _ ->
@@ -473,7 +473,7 @@ function.
 deepestRetAnno : Mono.MonoType -> Maybe Mono.LambdaSetAnno
 deepestRetAnno t =
     case t of
-        Mono.MFunction _ anno _ ret ->
+        Mono.MFunction anno _ ret ->
             case deepestRetAnno (Hash.value ret) of
                 Just deeper ->
                     Just deeper
@@ -492,7 +492,7 @@ order.
 tupleAnnosOnSpine : Mono.MonoType -> List (List Mono.LambdaSetAnno)
 tupleAnnosOnSpine t =
     case t of
-        Mono.MFunction _ _ args ret ->
+        Mono.MFunction _ args ret ->
             List.filterMap (\a -> tupleFnAnnos (Hash.value a)) args ++ tupleAnnosOnSpine (Hash.value ret)
 
         _ ->
@@ -505,12 +505,12 @@ tupleAnnosOnSpine t =
 tupleFnAnnos : Mono.MonoType -> Maybe (List Mono.LambdaSetAnno)
 tupleFnAnnos t =
     case t of
-        Mono.MTuple _ els ->
+        Mono.MTuple els ->
             Just
                 (List.filterMap
                     (\el ->
                         case Hash.value el of
-                            Mono.MFunction _ anno _ _ ->
+                            Mono.MFunction anno _ _ ->
                                 Just anno
 
                             _ ->
@@ -531,13 +531,13 @@ here is a function whose only argument is itself a function, such as
 hofParamInnerAnnos : Mono.MonoType -> List Mono.LambdaSetAnno
 hofParamInnerAnnos t =
     case t of
-        Mono.MFunction _ _ args ret ->
+        Mono.MFunction _ args ret ->
             List.filterMap
                 (\a ->
                     case Hash.value a of
-                        Mono.MFunction _ _ [ only ] _ ->
+                        Mono.MFunction _ [ only ] _ ->
                             case Hash.value only of
-                                Mono.MFunction _ innerAnno _ _ ->
+                                Mono.MFunction innerAnno _ _ ->
                                     Just innerAnno
 
                                 _ ->
@@ -568,20 +568,20 @@ higher-order, at every level of the return spine.
 plainFnParamAnnos : Mono.MonoType -> List Mono.LambdaSetAnno
 plainFnParamAnnos t =
     case t of
-        Mono.MFunction _ _ args ret ->
+        Mono.MFunction _ args ret ->
             List.filterMap
                 (\a ->
                     case Hash.value a of
-                        Mono.MFunction _ anno [ only ] _ ->
+                        Mono.MFunction anno [ only ] _ ->
                             case Hash.value only of
-                                Mono.MFunction _ _ _ _ ->
+                                Mono.MFunction _ _ _ ->
                                     -- a HOF param, not a plain one
                                     Nothing
 
                                 _ ->
                                     Just anno
 
-                        Mono.MFunction _ anno _ _ ->
+                        Mono.MFunction anno _ _ ->
                             Just anno
 
                         _ ->
@@ -610,13 +610,13 @@ level of the return spine.
 hofParamOuterAnnos : Mono.MonoType -> List Mono.LambdaSetAnno
 hofParamOuterAnnos t =
     case t of
-        Mono.MFunction _ _ args ret ->
+        Mono.MFunction _ args ret ->
             List.filterMap
                 (\a ->
                     case Hash.value a of
-                        Mono.MFunction _ outerAnno [ only ] _ ->
+                        Mono.MFunction outerAnno [ only ] _ ->
                             case Hash.value only of
-                                Mono.MFunction _ _ _ _ ->
+                                Mono.MFunction _ _ _ ->
                                     Just outerAnno
 
                                 _ ->

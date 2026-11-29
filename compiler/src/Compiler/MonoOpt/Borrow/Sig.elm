@@ -108,19 +108,19 @@ resCount ty =
         Mono.MVar _ Mono.CNumber ->
             0
 
-        Mono.MList _ elem ->
+        Mono.MList elem ->
             1 + resCount (Hash.value elem)
 
-        Mono.MTuple _ ts ->
+        Mono.MTuple ts ->
             1 + List.sum (List.map (\t -> resCount (Hash.value t)) (Mono.tupleToList ts))
 
-        Mono.MRecord _ d ->
+        Mono.MRecord d ->
             1 + List.sum (List.map (\t -> resCount (Hash.value t)) (Dict.values d))
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             1 + List.sum (List.map (\t -> resCount (Hash.value t)) args)
 
-        Mono.MFunction _ _ _ _ ->
+        Mono.MFunction _ _ _ ->
             1
 
 

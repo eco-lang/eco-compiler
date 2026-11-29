@@ -1697,16 +1697,23 @@ Same source (the Phase 2 tree), cold, interleaved (wall s; parse/check/build s):
   module (`fromCan`, dealiasing) +235, and GC (tenure, marking) about +1,500: it removes TypeTable's ~2 s and adds
   more. TTVAR removes ~0.47 s of hashing (its hits still walk once, in `==`), below the noise of the wall time.
 
-### r4a: mono-hash loop round 4 applied (benchmarks/mono-hash-loop.md: MH8 spec keys as `Mono.specKeyType` representatives, MH10 `Hashed` AbiCloning fingerprints, MH11 `Data.HashMap` removed, MH12 EraseWrappers memo keyed by `Hashed`, on top of MH7): **3 interleaved cold self-compiles, same session, nothing else running: R4A 62.43 vs MH7 63.98 s median (−1.55 s, −2.4 %), all in mono; output byte-identical; KEPT**
+### r4b: mono-hash loop round 4 applied (benchmarks/mono-hash-loop.md: MH8 spec keys as `Mono.specKeyType` representatives, MH10 `Hashed` AbiCloning fingerprints, MH11 `Data.HashMap` removed, MH12 EraseWrappers memo keyed by `Hashed`, on top of MH7): **3 interleaved cold self-compiles, same session, nothing else running: R4B 62.89 vs MH7 64.40 s median (−1.51 s, −2.3 %), mostly in mono; deterministic, fixed point, output byte-identical; KEPT**
 
-- Arms: `eco-optR4A` (snapshot `mh-r4-applied`) and `eco-optMH7`, both compiling the live tree (== `mh-r4-applied`).
-  Runs: R4A 62.43 / 62.37 / 62.85, MH7 63.23 / 63.98 / 64.35 s. Medians: parse/check/build 21.0 / 21.0 s, mono
-  23.0 / 24.4 s, MLIR 10.4 / 10.2 s, max RSS 6.68 / 6.75 GB. GC counters were not captured.
-- Both arms deterministic, and their `out.mlir` and `.ecot`/`.eci` are byte-identical. The harness's "fixed point:
-  DIFF" compares with `ecoR4A.mlir`, which a hand-run `fe-loop-build.sh` built with `eco-opt-prev` still on
-  TH7c, not MH7; it is not a defect of the change. Unit tests of the four experiments 305 / 0.
+- Arms: `eco-optR4B` (snapshot `mh-r4-applied`, built by `eco-optMH7`) and `eco-optMH7` (built by `eco-optM56`),
+  both compiling the live tree (== `mh-r4-applied`). Runs: R4B 62.37 / 63.70 / 62.89, MH7 64.11 / 65.08 / 64.40 s.
+  Medians: parse/check/build 20.9 / 21.1 s, mono 23.7 / 24.5 s, MLIR 10.3 / 10.2 s, max RSS 6.66 / 6.76 GB.
+  GC counters were not captured. Unit tests of the four experiments 305 / 0.
+- This replaces a first run (r4a: R4A 62.43 vs MH7 63.98 s, −2.4 %) whose `eco-optR4A` a hand-run
+  `fe-loop-build.sh` built with `eco-opt-prev` still on TH7c, a compiler from before MH6's lazy hash slots, so
+  the two arms were built by different code generators. The result held when rebuilt properly.
 - Each experiment alone vs MH7 (sequential runs): MH10 −1.9 %, MH8 −0.2 % (mono −0.9 s, pcb +0.4 s), MH12 −0.2 %,
   MH11 +0.2 %; MH9 (`Hashed` typechecker types) +2.5 % and +920 MB, not applied.
+
+### mh13 / mh14: the packed hash on composite `MonoType`s, halved and removed (benchmarks/mono-hash-loop.md round 5): **3 interleaved cold self-compiles each, vs R4B, nothing else running: MH13 (spec half removed) 62.37 vs 62.29 s (+0.1 %, flat); MH14 (no hash field at all) 61.96 vs 62.26 s (−0.5 %, flat; mono −1.0 s); all deterministic, fixed point, byte-identical**
+
+- Both built by `eco-optR4B`. Runs: MH13 62.69 / 62.34 / 62.37 vs R4B 62.29 / 62.08 / 63.79 s; MH14 61.96 / 62.67 /
+  61.42 vs R4B 62.26 / 63.11 / 61.65 s. Mono medians: MH13 23.3 vs 23.5 s, MH14 22.6 vs 23.6 s. RSS flat.
+- Tests: MH13 921 / 0, MH14 5,352 / 0 (53 test files the pattern rewrite touched).
 
 ## 6a. Batched end-of-series gates (run once each, after S8)
 
@@ -2026,4 +2033,6 @@ same-sitting control run, not the `ref` row's recorded wall. Details live in eac
 | hv2t | 69.03 | — | 1442 | 8 | — | 7349616 | 4.2 with a trailing 4-byte slot: allocation -21 MB vs hv2 (2nd session), wall flat (hv2 68.38, hv2s 70.29 same session) | hv2 |
 | p5r | 71.01 | +1.57 | 1468 | 8 | — | 7737728 | REVERTED (hashed-self-hashing-constructors Phase 5 rewritten: typed-graph types as Hashed, TypeTable on Kv; +2.3 % vs base same session, RSS +4 %; fixed point, .ecot identical) | hv2t |
 | ttvar | 69.46 | +0.02 | 1441 | 8 | — | 7332312 | FLAT, REVERTED (typetable-solver-variable-keys: verified var memo; hashing −0.47 s CPU; fixed point, .ecot identical; only a cache in front of hashT) | hv2t |
-| r4a | 62.43 | −1.55 | — | — | — | 6680116 | KEPT (mono-hash round 4: MH8 + MH10 + MH11 + MH12 together, Data.HashMap removed; 3 interleaved rounds vs MH7 63.98 same session: −2.4 %, mono 24.4 → 23.0 s, RSS −72 MB; output byte-identical) | MH7 |
+| r4b | 62.89 | −1.51 | — | — | — | 6657240 | KEPT (mono-hash round 4: MH8 + MH10 + MH11 + MH12 together, Data.HashMap removed; built by MH7; 3 interleaved rounds vs MH7 64.40 same session: −2.3 %, mono 24.5 → 23.7 s; byte-identical, fixed point; replaces r4a, whose binary TH7c built) | MH7 |
+| mh13 | 62.37 | +0.08 | — | — | — | 6667388 | FLAT (spec half of the packed MonoType hash removed; vs R4B 62.29 same session) | r4b |
+| mh14 | 61.96 | −0.30 | — | — | — | 6676312 | FLAT, −0.5 % (no hash field on composite MonoTypes; mono 23.6 → 22.6 s; vs R4B 62.26 same session) | r4b |

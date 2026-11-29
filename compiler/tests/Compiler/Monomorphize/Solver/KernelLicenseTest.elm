@@ -672,19 +672,19 @@ record fields and custom-type arguments. Any other type contributes none.
 annosOf : Mono.MonoType -> List Mono.LambdaSetAnno
 annosOf t =
     case t of
-        Mono.MFunction _ anno args ret ->
+        Mono.MFunction anno args ret ->
             anno :: (List.concatMap (\arg -> annosOf (Hash.value arg)) args ++ annosOf (Hash.value ret))
 
-        Mono.MList _ el ->
+        Mono.MList el ->
             annosOf (Hash.value el)
 
-        Mono.MTuple _ els ->
+        Mono.MTuple els ->
             List.concatMap (\el -> annosOf (Hash.value el)) (Mono.tupleToList els)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ ft acc -> acc ++ annosOf (Hash.value ft)) [] fields
 
-        Mono.MCustom _ _ _ args ->
+        Mono.MCustom _ _ args ->
             List.concatMap (\arg -> annosOf (Hash.value arg)) args
 
         _ ->
@@ -727,9 +727,9 @@ elementAnnos graph =
     List.filterMap
         (\demand ->
             case demand of
-                Mono.MFunction _ _ (first :: _) _ ->
+                Mono.MFunction _ (first :: _) _ ->
                     case Hash.value first of
-                        Mono.MFunction _ anno _ _ ->
+                        Mono.MFunction anno _ _ ->
                             Just anno
 
                         _ ->

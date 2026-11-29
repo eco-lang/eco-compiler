@@ -557,14 +557,14 @@ utilsIntrinsic name args =
         ( "append", [ ( a, Mono.MString ), ( b, Mono.MString ) ] ) ->
             Just (AppendString a b)
 
-        ( "append", [ ( a, Mono.MList _ _ ), ( b, Mono.MList _ _ ) ] ) ->
+        ( "append", [ ( a, Mono.MList _ ), ( b, Mono.MList _ ) ] ) ->
             Just (AppendList a b)
 
         -- Spelled out, though the last arm gives the same answer.
-        ( "append", [ ( _, Mono.MString ), ( _, Mono.MList _ _ ) ] ) ->
+        ( "append", [ ( _, Mono.MString ), ( _, Mono.MList _ ) ] ) ->
             Nothing
 
-        ( "append", [ ( _, Mono.MList _ _ ), ( _, Mono.MString ) ] ) ->
+        ( "append", [ ( _, Mono.MList _ ), ( _, Mono.MString ) ] ) ->
             Nothing
 
         _ ->
@@ -624,16 +624,16 @@ boxedComparable ty =
         Mono.MUnit ->
             True
 
-        Mono.MList _ _ ->
+        Mono.MList _ ->
             True
 
-        Mono.MTuple _ _ ->
+        Mono.MTuple _ ->
             True
 
-        Mono.MRecord _ _ ->
+        Mono.MRecord _ ->
             True
 
-        Mono.MCustom _ _ _ _ ->
+        Mono.MCustom _ _ _ ->
             True
 
         _ ->
@@ -665,13 +665,13 @@ other arguments and its result may not be.
 arrayElementType : Mono.MonoType -> Maybe Mono.MonoType
 arrayElementType ty =
     case ty of
-        Mono.MCustom _ _ "JsArray" [ elt ] ->
+        Mono.MCustom _ "JsArray" [ elt ] ->
             Just (Hash.value elt)
 
-        Mono.MCustom _ _ "JsArray2" [ elt ] ->
+        Mono.MCustom _ "JsArray2" [ elt ] ->
             Just (Hash.value elt)
 
-        Mono.MCustom _ _ "Array" [ elt ] ->
+        Mono.MCustom _ "Array" [ elt ] ->
             Just (Hash.value elt)
 
         _ ->

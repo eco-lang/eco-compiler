@@ -445,7 +445,7 @@ papSite argCount calleeTy =
         (Mono.MonoVarLocal "h" calleeTy)
         (List.repeat argCount (Mono.MonoLiteral (Mono.LInt 1) Mono.MInt))
         (case calleeTy of
-            Mono.MFunction _ _ _ r ->
+            Mono.MFunction _ _ r ->
                 Hash.value r
 
             other ->

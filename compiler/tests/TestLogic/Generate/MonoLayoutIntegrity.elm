@@ -1,6 +1,5 @@
 module TestLogic.Generate.MonoLayoutIntegrity exposing
     ( expectCtorLayoutsConsistent
-    , expectLayoutsCanonical
     , expectRecordAccessMatchesLayout
     , expectRecordTupleLayoutsComplete
     )
@@ -49,11 +48,6 @@ What the expectations establish:
     constructor at position `i` of the list has the tag
     `Compiler.IR.Runtime.CtorTag.effective` gives it: `i`, except for elm/core's
     `Dict.RBNode_elm_builtin`, which has a reserved tag.
-  - `expectLayoutsCanonical` (MONO\_014): every record and tuple type in the
-    graph, at any depth, carries the packed hash that `Mono.mRecord` /
-    `Mono.mTuple` give its structure. Layout tables are keyed by that hash, so
-    two structurally equal types with different hashes could be given two
-    layouts.
 
 Among what is not tested: constructor field counts and field types; the graph
 after global optimization.
@@ -99,15 +93,6 @@ from the one `CtorTag.effective` gives its position.
 expectCtorLayoutsConsistent : Src.Module -> Expect.Expectation
 expectCtorLayoutsConsistent srcModule =
     expectOnGraph srcModule collectCtorLayoutChecks
-
-
-{-| Returns an expectation that monomorphizes `srcModule` and fails if a record
-or tuple type in the graph carries a packed hash other than the one its smart
-constructor computes from its structure.
--}
-expectLayoutsCanonical : Src.Module -> Expect.Expectation
-expectLayoutsCanonical srcModule =
-    expectOnGraph srcModule collectCanonicalityChecks
 
 
 {-| Monomorphizes `srcModule` and applies `collect` to the graph.
@@ -182,19 +167,19 @@ anyTypeWithin : (Mono.MonoType -> Bool) -> Mono.MonoType -> Bool
 anyTypeWithin p monoType =
     p monoType
         || (case monoType of
-                Mono.MList _ elemType ->
+                Mono.MList elemType ->
                     anyTypeWithin p (Hash.value elemType)
 
-                Mono.MTuple _ elemTypes ->
+                Mono.MTuple elemTypes ->
                     List.any (\t -> anyTypeWithin p (Hash.value t)) (Mono.tupleToList elemTypes)
 
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     List.any (\t -> anyTypeWithin p (Hash.value t)) (Dict.values fields)
 
-                Mono.MCustom _ _ _ typeArgs ->
+                Mono.MCustom _ _ typeArgs ->
                     List.any (\t -> anyTypeWithin p (Hash.value t)) typeArgs
 
-                Mono.MFunction _ _ paramTypes returnType ->
+                Mono.MFunction _ paramTypes returnType ->
                     List.any (\t -> anyTypeWithin p (Hash.value t)) paramTypes || anyTypeWithin p (Hash.value returnType)
 
                 _ ->
@@ -237,7 +222,7 @@ checkConstruction context expr =
     case expr of
         Mono.MonoRecordCreate fieldExprs monoType ->
             case monoType of
-                Mono.MRecord _ fieldTypes ->
+                Mono.MRecord fieldTypes ->
                     let
                         created =
                             List.map Tuple.first fieldExprs
@@ -269,7 +254,7 @@ checkConstruction context expr =
 
         Mono.MonoTupleCreate _ elementExprs monoType ->
             case monoType of
-                Mono.MTuple _ elementTypes ->
+                Mono.MTuple elementTypes ->
                     if List.length (Mono.tupleToList elementTypes) /= List.length (Mono.tupleToList elementExprs) then
                         [ context
                             ++ ": tuple creation has "
@@ -306,7 +291,7 @@ collectTupleArityChecks =
     collectTypeChecks "tuple type with other than 2 or 3 elements"
         (\t ->
             case t of
-                Mono.MTuple _ elems ->
+                Mono.MTuple elems ->
                     List.length (Mono.tupleToList elems) < 2 || List.length (Mono.tupleToList elems) > 3
 
                 _ ->
@@ -328,7 +313,7 @@ checkRecordAccess context expr =
     case expr of
         Mono.MonoRecordAccess recordExpr fieldName accessType ->
             case Mono.typeOf recordExpr of
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     case Dict.get fieldName fields of
                         Just fieldType ->
                             if Mono.eqLayout (Hash.value fieldType) accessType then
@@ -345,7 +330,7 @@ checkRecordAccess context expr =
 
         Mono.MonoRecordUpdate recordExpr updates _ ->
             case Mono.typeOf recordExpr of
-                Mono.MRecord _ fields ->
+                Mono.MRecord fields ->
                     List.filterMap
                         (\( fName, _ ) ->
                             if Dict.member fName fields then
@@ -378,7 +363,7 @@ collectCtorLayoutChecks (Mono.MonoGraph data) =
     Mono.layoutMapFoldl
         (\customType ctors acc ->
             case customType of
-                Mono.MCustom _ home typeName _ ->
+                Mono.MCustom home typeName _ ->
                     List.indexedMap
                         (\idx shape ->
                             let
@@ -425,38 +410,3 @@ indexFromInt n =
 
     else
         Index.next (indexFromInt (n - 1))
-
-
-
--- ============================================================================
--- LAYOUT CANONICALITY (MONO_014)
--- ============================================================================
-
-
-{-| One failing check per node holding a record or tuple type whose packed hash
-is not the one its smart constructor computes from its structure.
--}
-collectCanonicalityChecks : Mono.MonoGraph -> List (() -> Expect.Expectation)
-collectCanonicalityChecks =
-    collectTypeChecks "record or tuple type whose packed hash does not match its structure (MONO_014)"
-        (\t ->
-            case t of
-                Mono.MRecord hash fields ->
-                    case Mono.mRecord (Dict.map (\_ ft -> Hash.value ft) fields) of
-                        Mono.MRecord rebuilt _ ->
-                            hash /= rebuilt
-
-                        _ ->
-                            True
-
-                Mono.MTuple hash elems ->
-                    case Mono.mTuple (Mono.tupleMap Hash.value elems) of
-                        Mono.MTuple rebuilt _ ->
-                            hash /= rebuilt
-
-                        _ ->
-                            True
-
-                _ ->
-                    False
-        )

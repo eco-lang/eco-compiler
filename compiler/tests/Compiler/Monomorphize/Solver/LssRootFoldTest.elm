@@ -379,7 +379,7 @@ headAnnos target graph =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ anno _ _ ->
+                Mono.MFunction anno _ _ ->
                     Just anno
 
                 _ ->
@@ -396,9 +396,9 @@ depth1Annos target graph =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ _ _ result ->
+                Mono.MFunction _ _ result ->
                     case Hash.value result of
-                        Mono.MFunction _ rAnno _ _ ->
+                        Mono.MFunction rAnno _ _ ->
                             Just rAnno
 
                         _ ->
@@ -418,11 +418,11 @@ paramAnnos target graph =
     List.concatMap
         (\t ->
             case t of
-                Mono.MFunction _ _ args _ ->
+                Mono.MFunction _ args _ ->
                     List.filterMap
                         (\a ->
                             case Hash.value a of
-                                Mono.MFunction _ anno _ _ ->
+                                Mono.MFunction anno _ _ ->
                                     Just anno
 
                                 _ ->

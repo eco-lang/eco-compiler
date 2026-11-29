@@ -317,7 +317,7 @@ a function gives no parameters and itself.
 flattenMFunction : Mono.MonoType -> ( List Mono.MonoType, Mono.MonoType )
 flattenMFunction monoType =
     case monoType of
-        Mono.MFunction _ _ params result ->
+        Mono.MFunction _ params result ->
             let
                 ( restParams, finalResult ) =
                     flattenMFunction (Hash.value result)
@@ -357,19 +357,19 @@ monoTypeEq a b =
         ( Mono.MUnit, Mono.MUnit ) ->
             True
 
-        ( Mono.MList _ a1, Mono.MList _ b1 ) ->
+        ( Mono.MList a1, Mono.MList b1 ) ->
             monoTypeEq (Hash.value a1) (Hash.value b1)
 
-        ( Mono.MFunction _ _ aParams aResult, Mono.MFunction _ _ bParams bResult ) ->
+        ( Mono.MFunction _ aParams aResult, Mono.MFunction _ bParams bResult ) ->
             listEq (\p q -> monoTypeEq (Hash.value p) (Hash.value q)) aParams bParams && monoTypeEq (Hash.value aResult) (Hash.value bResult)
 
-        ( Mono.MTuple _ aElems, Mono.MTuple _ bElems ) ->
+        ( Mono.MTuple aElems, Mono.MTuple bElems ) ->
             listEq (\p q -> monoTypeEq (Hash.value p) (Hash.value q)) (Mono.tupleToList aElems) (Mono.tupleToList bElems)
 
-        ( Mono.MRecord _ aFields, Mono.MRecord _ bFields ) ->
+        ( Mono.MRecord aFields, Mono.MRecord bFields ) ->
             dictEq (\p q -> monoTypeEq (Hash.value p) (Hash.value q)) aFields bFields
 
-        ( Mono.MCustom _ aHome aName aArgs, Mono.MCustom _ bHome bName bArgs ) ->
+        ( Mono.MCustom aHome aName aArgs, Mono.MCustom bHome bName bArgs ) ->
             aHome == bHome && aName == bName && listEq (\p q -> monoTypeEq (Hash.value p) (Hash.value q)) aArgs bArgs
 
         ( Mono.MVar aId _, Mono.MVar bId _ ) ->
@@ -478,13 +478,13 @@ monoTypeToString monoType =
         Mono.MUnit ->
             "()"
 
-        Mono.MList _ elementType ->
+        Mono.MList elementType ->
             "List " ++ monoTypeToString (Hash.value elementType)
 
-        Mono.MTuple _ elements ->
+        Mono.MTuple elements ->
             "(" ++ String.join ", " (List.map (\e -> monoTypeToString (Hash.value e)) (Mono.tupleToList elements)) ++ ")"
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             let
                 fieldStrs =
                     Dict.foldl
@@ -494,10 +494,10 @@ monoTypeToString monoType =
             in
             "{ " ++ String.join ", " fieldStrs ++ " }"
 
-        Mono.MCustom _ _ name _ ->
+        Mono.MCustom _ name _ ->
             name
 
-        Mono.MFunction _ _ params result ->
+        Mono.MFunction _ params result ->
             let
                 paramStr =
                     case params of

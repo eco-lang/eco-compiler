@@ -153,7 +153,7 @@ with an `LSet`, of any size, the empty set included.
 headIsSet : Mono.MonoType -> Bool
 headIsSet t =
     case t of
-        Mono.MFunction _ (Mono.LSet _) _ _ ->
+        Mono.MFunction (Mono.LSet _) _ _ ->
             True
 
         _ ->

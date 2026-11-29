@@ -335,11 +335,11 @@ mkPayloadAnnos (Mono.MonoGraph g) =
                 Just ( Mono.Global _ name, monoType ) ->
                     if name == "Mk" then
                         case monoType of
-                            Mono.MFunction _ _ [ _ ] result ->
+                            Mono.MFunction _ [ _ ] result ->
                                 case Hash.value result of
-                                    Mono.MFunction _ _ [ field ] _ ->
+                                    Mono.MFunction _ [ field ] _ ->
                                         case Hash.value field of
-                                            Mono.MFunction _ anno _ _ ->
+                                            Mono.MFunction anno _ _ ->
                                                 Just anno :: acc
 
                                             _ ->
@@ -348,9 +348,9 @@ mkPayloadAnnos (Mono.MonoGraph g) =
                                     _ ->
                                         Nothing :: acc
 
-                            Mono.MFunction _ _ [ _, field ] _ ->
+                            Mono.MFunction _ [ _, field ] _ ->
                                 case Hash.value field of
-                                    Mono.MFunction _ anno _ _ ->
+                                    Mono.MFunction anno _ _ ->
                                         Just anno :: acc
 
                                     _ ->

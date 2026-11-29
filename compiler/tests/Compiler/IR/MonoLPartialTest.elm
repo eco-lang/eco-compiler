@@ -40,8 +40,7 @@ What the tests establish:
   - `enrichAnnotations` with a base headed by `LPartial [ 1 ]` and a source
     headed by `LSet [ 2 ]` gives a head annotation of `LPartial [ 1, 2 ]`.
 
-Among what is not tested: hashing (`specHashOf`) of a partial against the
-same-membered set, despite the fifth test's title; `eqKeySpec` on partials;
+Among what is not tested: `eqKeySpec` on partials;
 `enrichAnnotations` with an `LSet` base and an `LPartial` source, or any other
 base; and `unionAnno` of two `LSet`s.
 
@@ -91,7 +90,7 @@ suite =
                 Expect.equal
                     (Mono.singletonHeadMember (Mono.mFunction (Mono.LPartial [ 5 ]) [ Mono.MInt ] Mono.MInt))
                     Nothing
-        , Test.test "5. IDENTITY-BLIND: partial hashes and keys exactly as the same-membered set" <|
+        , Test.test "5. IDENTITY-BLIND: partial keys exactly as the same-membered set" <|
             \() ->
                 let
                     setTy =

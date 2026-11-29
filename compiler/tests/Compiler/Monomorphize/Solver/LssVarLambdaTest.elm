@@ -241,11 +241,11 @@ annoPairs (Mono.MonoGraph g) =
                 Just ( Mono.Global _ name, monoType ) ->
                     if name == "applyTwice" then
                         case monoType of
-                            Mono.MFunction _ _ (param :: _) _ ->
+                            Mono.MFunction _ (param :: _) _ ->
                                 case Hash.value param of
-                                    Mono.MFunction _ headA _ paramResult ->
+                                    Mono.MFunction headA _ paramResult ->
                                         case Hash.value paramResult of
-                                            Mono.MFunction _ resA _ _ ->
+                                            Mono.MFunction resA _ _ ->
                                                 ( headA, resA ) :: acc
 
                                             _ ->

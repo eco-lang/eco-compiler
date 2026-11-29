@@ -1087,7 +1087,7 @@ type variable is never treated as a function type, whatever it stands for.
 isFnType : Mono.MonoType -> Bool
 isFnType t =
     case t of
-        Mono.MFunction _ _ _ _ ->
+        Mono.MFunction _ _ _ ->
             True
 
         _ ->
@@ -1101,19 +1101,19 @@ function types: a function returning an encoder does not count.
 typeTouchesBytes : Mono.MonoType -> Bool
 typeTouchesBytes t =
     case t of
-        Mono.MCustom _ (ModuleName.Canonical pkg _) _ args ->
+        Mono.MCustom (ModuleName.Canonical pkg _) _ args ->
             pkg == ( "elm", "bytes" ) || List.any (\child -> typeTouchesBytes (Hash.value child)) args
 
-        Mono.MList _ inner ->
+        Mono.MList inner ->
             typeTouchesBytes (Hash.value inner)
 
-        Mono.MTuple _ items ->
+        Mono.MTuple items ->
             List.any (\child -> typeTouchesBytes (Hash.value child)) (Mono.tupleToList items)
 
-        Mono.MRecord _ fields ->
+        Mono.MRecord fields ->
             Dict.foldl (\_ ft acc -> acc || typeTouchesBytes (Hash.value ft)) False fields
 
-        Mono.MFunction _ _ _ _ ->
+        Mono.MFunction _ _ _ ->
             False
 
         _ ->
