@@ -44,6 +44,7 @@ import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
 import Data.NonEmptyList as NE
 import Expect exposing (Expectation)
+import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
@@ -174,7 +175,7 @@ checkHonestJoinStaging (Mono.MonoGraph data) =
         naturalStagingOfType t =
             case t of
                 Mono.MFunction _ _ args ret ->
-                    List.length args :: naturalStagingOfType ret
+                    List.length args :: naturalStagingOfType (Hash.value ret)
 
                 _ ->
                     []

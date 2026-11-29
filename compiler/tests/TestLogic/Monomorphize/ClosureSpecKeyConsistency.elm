@@ -53,6 +53,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Dict
 import Expect exposing (Expectation)
+import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
@@ -319,9 +320,9 @@ flattenMFunction monoType =
         Mono.MFunction _ _ params result ->
             let
                 ( restParams, finalResult ) =
-                    flattenMFunction result
+                    flattenMFunction (Hash.value result)
             in
-            ( params ++ restParams, finalResult )
+            ( List.map Hash.value params ++ restParams, finalResult )
 
         _ ->
             ( [], monoType )
@@ -357,19 +358,19 @@ monoTypeEq a b =
             True
 
         ( Mono.MList _ a1, Mono.MList _ b1 ) ->
-            monoTypeEq a1 b1
+            monoTypeEq (Hash.value a1) (Hash.value b1)
 
         ( Mono.MFunction _ _ aParams aResult, Mono.MFunction _ _ bParams bResult ) ->
-            listEq monoTypeEq aParams bParams && monoTypeEq aResult bResult
+            listEq (\p q -> monoTypeEq (Hash.value p) (Hash.value q)) aParams bParams && monoTypeEq (Hash.value aResult) (Hash.value bResult)
 
         ( Mono.MTuple _ aElems, Mono.MTuple _ bElems ) ->
-            listEq monoTypeEq (Mono.tupleToList aElems) (Mono.tupleToList bElems)
+            listEq (\p q -> monoTypeEq (Hash.value p) (Hash.value q)) (Mono.tupleToList aElems) (Mono.tupleToList bElems)
 
         ( Mono.MRecord _ aFields, Mono.MRecord _ bFields ) ->
-            dictEq monoTypeEq aFields bFields
+            dictEq (\p q -> monoTypeEq (Hash.value p) (Hash.value q)) aFields bFields
 
         ( Mono.MCustom _ aHome aName aArgs, Mono.MCustom _ bHome bName bArgs ) ->
-            aHome == bHome && aName == bName && listEq monoTypeEq aArgs bArgs
+            aHome == bHome && aName == bName && listEq (\p q -> monoTypeEq (Hash.value p) (Hash.value q)) aArgs bArgs
 
         ( Mono.MVar aId _, Mono.MVar bId _ ) ->
             Id.toComparable aId == Id.toComparable bId
@@ -478,16 +479,16 @@ monoTypeToString monoType =
             "()"
 
         Mono.MList _ elementType ->
-            "List " ++ monoTypeToString elementType
+            "List " ++ monoTypeToString (Hash.value elementType)
 
         Mono.MTuple _ elements ->
-            "(" ++ String.join ", " (List.map monoTypeToString (Mono.tupleToList elements)) ++ ")"
+            "(" ++ String.join ", " (List.map (\e -> monoTypeToString (Hash.value e)) (Mono.tupleToList elements)) ++ ")"
 
         Mono.MRecord _ fields ->
             let
                 fieldStrs =
                     Dict.foldl
-                        (\name ty acc -> (name ++ " : " ++ monoTypeToString ty) :: acc)
+                        (\name ty acc -> (name ++ " : " ++ monoTypeToString (Hash.value ty)) :: acc)
                         []
                         fields
             in
@@ -501,12 +502,12 @@ monoTypeToString monoType =
                 paramStr =
                     case params of
                         [ single ] ->
-                            monoTypeToString single
+                            monoTypeToString (Hash.value single)
 
                         multiple ->
-                            "(" ++ String.join ", " (List.map monoTypeToString multiple) ++ ")"
+                            "(" ++ String.join ", " (List.map (\p -> monoTypeToString (Hash.value p)) multiple) ++ ")"
             in
-            paramStr ++ " -> " ++ monoTypeToString result
+            paramStr ++ " -> " ++ monoTypeToString (Hash.value result)
 
         Mono.MVar mvarId _ ->
             String.fromInt (Id.toComparable mvarId)

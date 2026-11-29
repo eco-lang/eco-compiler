@@ -21,6 +21,7 @@ import Compiler.IR.Source as Src
 import Compiler.Parse.Module as Parse
 import Dict
 import Expect
+import Hash
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -114,8 +115,8 @@ shapesOf name (Mono.MonoGraph g) =
 isPairIntFloat : Mono.MonoType -> Bool
 isPairIntFloat t =
     case t of
-        Mono.MTuple _ (Mono.T2 Mono.MInt Mono.MFloat) ->
-            True
+        Mono.MTuple _ (Mono.T2 first second) ->
+            Hash.value first == Mono.MInt && Hash.value second == Mono.MFloat
 
         _ ->
             False
@@ -125,7 +126,7 @@ isRecIntFloat : Mono.MonoType -> Bool
 isRecIntFloat t =
     case t of
         Mono.MRecord _ fields ->
-            Dict.get "first" fields == Just Mono.MInt && Dict.get "second" fields == Just Mono.MFloat
+            Maybe.map Hash.value (Dict.get "first" fields) == Just Mono.MInt && Maybe.map Hash.value (Dict.get "second" fields) == Just Mono.MFloat
 
         _ ->
             False
@@ -135,7 +136,7 @@ isRecFloatInt : Mono.MonoType -> Bool
 isRecFloatInt t =
     case t of
         Mono.MRecord _ fields ->
-            Dict.get "first" fields == Just Mono.MFloat && Dict.get "second" fields == Just Mono.MInt
+            Maybe.map Hash.value (Dict.get "first" fields) == Just Mono.MFloat && Maybe.map Hash.value (Dict.get "second" fields) == Just Mono.MInt
 
         _ ->
             False

@@ -56,6 +56,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Data.NonEmptyList as NE
 import Expect
+import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
@@ -172,9 +173,9 @@ flattenFunctionType monoType =
         Mono.MFunction _ _ params result ->
             let
                 ( innerParams, innerResult ) =
-                    flattenFunctionType result
+                    flattenFunctionType (Hash.value result)
             in
-            ( params ++ innerParams, innerResult )
+            ( List.map Hash.value params ++ innerParams, innerResult )
 
         _ ->
             ( [], monoType )

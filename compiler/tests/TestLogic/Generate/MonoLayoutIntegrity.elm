@@ -68,6 +68,7 @@ import Compiler.IR.Runtime.CtorTag as CtorTag
 import Compiler.IR.Source as Src
 import Dict
 import Expect
+import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
@@ -182,19 +183,19 @@ anyTypeWithin p monoType =
     p monoType
         || (case monoType of
                 Mono.MList _ elemType ->
-                    anyTypeWithin p elemType
+                    anyTypeWithin p (Hash.value elemType)
 
                 Mono.MTuple _ elemTypes ->
-                    List.any (anyTypeWithin p) (Mono.tupleToList elemTypes)
+                    List.any (\t -> anyTypeWithin p (Hash.value t)) (Mono.tupleToList elemTypes)
 
                 Mono.MRecord _ fields ->
-                    List.any (anyTypeWithin p) (Dict.values fields)
+                    List.any (\t -> anyTypeWithin p (Hash.value t)) (Dict.values fields)
 
                 Mono.MCustom _ _ _ typeArgs ->
-                    List.any (anyTypeWithin p) typeArgs
+                    List.any (\t -> anyTypeWithin p (Hash.value t)) typeArgs
 
                 Mono.MFunction _ _ paramTypes returnType ->
-                    List.any (anyTypeWithin p) paramTypes || anyTypeWithin p returnType
+                    List.any (\t -> anyTypeWithin p (Hash.value t)) paramTypes || anyTypeWithin p (Hash.value returnType)
 
                 _ ->
                     False
@@ -252,7 +253,7 @@ checkConstruction context expr =
                                             Just (context ++ ": record creation has field " ++ name ++ " that its type lacks")
 
                                         Just t ->
-                                            if Mono.eqLayout (Mono.typeOf e) t then
+                                            if Mono.eqLayout (Mono.typeOf e) (Hash.value t) then
                                                 Nothing
 
                                             else
@@ -277,7 +278,7 @@ checkConstruction context expr =
                             ++ String.fromInt (List.length (Mono.tupleToList elementTypes))
                         ]
 
-                    else if not (List.all identity (List.map2 Mono.eqLayout (List.map Mono.typeOf (Mono.tupleToList elementExprs)) (Mono.tupleToList elementTypes))) then
+                    else if not (List.all identity (List.map2 Mono.eqLayout (List.map Mono.typeOf (Mono.tupleToList elementExprs)) (List.map Hash.value (Mono.tupleToList elementTypes)))) then
                         [ context ++ ": tuple creation element types differ from its type's" ]
 
                     else
@@ -330,7 +331,7 @@ checkRecordAccess context expr =
                 Mono.MRecord _ fields ->
                     case Dict.get fieldName fields of
                         Just fieldType ->
-                            if Mono.eqLayout fieldType accessType then
+                            if Mono.eqLayout (Hash.value fieldType) accessType then
                                 []
 
                             else
@@ -441,7 +442,7 @@ collectCanonicalityChecks =
         (\t ->
             case t of
                 Mono.MRecord hash fields ->
-                    case Mono.mRecord fields of
+                    case Mono.mRecord (Dict.map (\_ ft -> Hash.value ft) fields) of
                         Mono.MRecord rebuilt _ ->
                             hash /= rebuilt
 
@@ -449,7 +450,7 @@ collectCanonicalityChecks =
                             True
 
                 Mono.MTuple hash elems ->
-                    case Mono.mTuple elems of
+                    case Mono.mTuple (Mono.tupleMap Hash.value elems) of
                         Mono.MTuple rebuilt _ ->
                             hash /= rebuilt
 

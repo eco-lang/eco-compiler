@@ -50,6 +50,7 @@ import Compiler.IR.Mono as Mono
         )
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
+import Hash
 
 
 
@@ -71,13 +72,18 @@ its arity would not match the type.
 accessorTypeNeedsDefer : MonoType -> Bool
 accessorTypeNeedsDefer monoType =
     case monoType of
-        MFunction _ _ ((MRecord _ _) :: _) resultType ->
-            case resultType of
-                MFunction _ _ _ _ ->
-                    True
+        MFunction _ _ (firstParam :: _) resultType ->
+            case Hash.value firstParam of
+                MRecord _ _ ->
+                    case Hash.value resultType of
+                        MFunction _ _ _ _ ->
+                            True
+
+                        _ ->
+                            False
 
                 _ ->
-                    False
+                    True
 
         _ ->
             True
@@ -251,12 +257,24 @@ contains a type variable, and `Nothing` otherwise.
 maybeAccessorSigFromExpected : MonoType -> Maybe ( MonoType, MonoType )
 maybeAccessorSigFromExpected expectedType =
     case expectedType of
-        MFunction _ _ ((MRecord _ fields) :: []) fieldType ->
-            if not (Mono.containsAnyMVar (Mono.mRecord fields)) && not (Mono.containsAnyMVar fieldType) then
-                Just ( Mono.mRecord fields, fieldType )
+        MFunction _ _ [ param ] hashedFieldType ->
+            case Hash.value param of
+                MRecord _ hashedFields ->
+                    let
+                        fields =
+                            Dict.map (\_ t -> Hash.value t) hashedFields
 
-            else
-                Nothing
+                        fieldType =
+                            Hash.value hashedFieldType
+                    in
+                    if not (Mono.containsAnyMVar (Mono.mRecord fields)) && not (Mono.containsAnyMVar fieldType) then
+                        Just ( Mono.mRecord fields, fieldType )
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
 
         _ ->
             Nothing
@@ -358,7 +376,7 @@ rewriteExpr home counter env maybeExpected expr =
                         (\( name, fieldExpr ) ( accFields, accInfos, c ) ->
                             let
                                 fieldExpected =
-                                    Dict.get name fieldTypes
+                                    Maybe.map Hash.value (Dict.get name fieldTypes)
 
                                 ( fieldExpr1, fieldInfo, c2 ) =
                                     rewriteExpr home c env fieldExpected fieldExpr
@@ -399,7 +417,7 @@ rewriteExpr home counter env maybeExpected expr =
                 updateFieldType n =
                     case monoType of
                         MRecord _ ft ->
-                            Dict.get n ft
+                            Maybe.map Hash.value (Dict.get n ft)
 
                         _ ->
                             Nothing
@@ -484,7 +502,7 @@ rewriteExpr home counter env maybeExpected expr =
                         MRecord _ fields ->
                             let
                                 fieldType =
-                                    Maybe.withDefault resultType (Dict.get fieldName fields)
+                                    Maybe.withDefault resultType (Maybe.map Hash.value (Dict.get fieldName fields))
                             in
                             ( MonoRecordAccess firstArg fieldName fieldType
                             , VI_Unknown
@@ -505,12 +523,12 @@ rewriteExpr home counter env maybeExpected expr =
                                     Maybe.withDefault
                                         (case Mono.typeOf funcExpr1 of
                                             MFunction _ _ _ rt ->
-                                                rt
+                                                Hash.value rt
 
                                             _ ->
                                                 resultType
                                         )
-                                        (Dict.get fieldName fields)
+                                        (Maybe.map Hash.value (Dict.get fieldName fields))
 
                                 accessResult =
                                     MonoRecordAccess firstArg fieldName intermediateType
@@ -608,7 +626,7 @@ rewriteExpr home counter env maybeExpected expr =
                 bodyExpected =
                     case closureType of
                         MFunction _ _ _ rt ->
-                            Just rt
+                            Just (Hash.value rt)
 
                         _ ->
                             Nothing
@@ -638,7 +656,7 @@ rewriteExpr home counter env maybeExpected expr =
                 elemExpected =
                     case t of
                         MList _ elemType ->
-                            Just elemType
+                            Just (Hash.value elemType)
 
                         _ ->
                             Nothing
@@ -650,7 +668,7 @@ rewriteExpr home counter env maybeExpected expr =
                 withExpected =
                     case t of
                         MTuple _ elemTypes ->
-                            Mono.tupleMap2 (\ty e -> ( Just ty, e )) elemTypes elements
+                            Mono.tupleMap2 (\ty e -> ( Just (Hash.value ty), e )) elemTypes elements
                                 |> Maybe.withDefault (Mono.tupleMap (Tuple.pair Nothing) elements)
 
                         _ ->
@@ -773,9 +791,9 @@ paramTypes count funcType =
             MFunction _ _ params result ->
                 let
                     here =
-                        List.map Just (List.take count params)
+                        List.map (\p -> Just (Hash.value p)) (List.take count params)
                 in
-                here ++ paramTypes (count - List.length here) result
+                here ++ paramTypes (count - List.length here) (Hash.value result)
 
             _ ->
                 List.repeat count Nothing

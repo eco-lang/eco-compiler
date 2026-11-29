@@ -27,6 +27,7 @@ module has chosen.
 import Compiler.Core.Name as Name
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Abi as MonoAbi
+import Hash
 import Mlir.Mlir exposing (MlirType)
 
 
@@ -665,13 +666,13 @@ arrayElementType : Mono.MonoType -> Maybe Mono.MonoType
 arrayElementType ty =
     case ty of
         Mono.MCustom _ _ "JsArray" [ elt ] ->
-            Just elt
+            Just (Hash.value elt)
 
         Mono.MCustom _ _ "JsArray2" [ elt ] ->
-            Just elt
+            Just (Hash.value elt)
 
         Mono.MCustom _ _ "Array" [ elt ] ->
-            Just elt
+            Just (Hash.value elt)
 
         _ ->
             Nothing

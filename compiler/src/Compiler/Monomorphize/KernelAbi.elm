@@ -72,6 +72,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.Monomorphize.State exposing (MVarEnv)
 import Data.Set as EverySet
 import Dict
+import Hash
 import Maybe.Extra as Maybe
 import Set exposing (Set)
 
@@ -419,7 +420,7 @@ remapEcoVarsFresh nextId0 abiType =
                                 (\a ( accL, accS ) ->
                                     let
                                         ( a1, accS1 ) =
-                                            go a accS
+                                            go (Hash.value a) accS
                                     in
                                     ( a1 :: accL, accS1 )
                                 )
@@ -427,21 +428,21 @@ remapEcoVarsFresh nextId0 abiType =
                                 args
 
                         ( r1, acc2 ) =
-                            go r acc1
+                            go (Hash.value r) acc1
                     in
                     ( Mono.mFunction anno args1 r1, acc2 )
 
                 Mono.MList _ e ->
                     let
                         ( e1, acc1 ) =
-                            go e ( mapping, nextId )
+                            go (Hash.value e) ( mapping, nextId )
                     in
                     ( Mono.mList e1, acc1 )
 
                 Mono.MTuple _ es ->
                     let
                         ( es1, acc1 ) =
-                            Mono.tupleMapAccumR go ( mapping, nextId ) es
+                            Mono.tupleMapAccumR (\e s -> go (Hash.value e) s) ( mapping, nextId ) es
                     in
                     ( Mono.mTuple es1, acc1 )
 
@@ -452,7 +453,7 @@ remapEcoVarsFresh nextId0 abiType =
                                 (\a ( accL, accS ) ->
                                     let
                                         ( a1, accS1 ) =
-                                            go a accS
+                                            go (Hash.value a) accS
                                     in
                                     ( a1 :: accL, accS1 )
                                 )
@@ -468,7 +469,7 @@ remapEcoVarsFresh nextId0 abiType =
                                 (\k v ( accD, accS ) ->
                                     let
                                         ( v1, accS1 ) =
-                                            go v accS
+                                            go (Hash.value v) accS
                                     in
                                     ( Dict.insert k v1 accD, accS1 )
                                 )

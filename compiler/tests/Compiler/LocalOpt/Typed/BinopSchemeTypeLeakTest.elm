@@ -63,6 +63,7 @@ import Compiler.PreMono.EntryPrep as EntryPrep
 import Data.Map
 import Data.Set
 import Expect
+import Hash
 import Maybe.Extra as Maybe
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
@@ -344,7 +345,7 @@ monoParams n tipe =
     else
         case tipe of
             Mono.MFunction _ _ params result ->
-                List.take n params ++ monoParams (n - List.length params) result
+                List.map Hash.value (List.take n params) ++ monoParams (n - List.length params) (Hash.value result)
 
             _ ->
                 []

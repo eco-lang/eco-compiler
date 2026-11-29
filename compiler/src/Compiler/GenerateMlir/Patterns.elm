@@ -49,6 +49,7 @@ import Compiler.IR.Runtime.CtorTag as CtorTag
 import Compiler.IR.Source.StringLiteral as StringLiteral
 import Compiler.LocalOpt.Typed.DecisionTree as DT
 import Dict
+import Hash exposing (Hashed)
 import Mlir.Mlir exposing (MlirOp, MlirType(..))
 import System.Crash
 
@@ -60,7 +61,7 @@ import System.Crash
 {-| Returns the fields of a record type. A `MonoField` step reads a record
 (MONO\_001), so any other type crashes the compile.
 -}
-getRecordFields : Mono.MonoType -> Dict.Dict Name.Name Mono.MonoType
+getRecordFields : Mono.MonoType -> Dict.Dict Name.Name (Hashed Mono.MonoType)
 getRecordFields monoType =
     case monoType of
         Mono.MRecord _ fields ->

@@ -74,6 +74,7 @@ import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
 import Compiler.MonoOpt.MapTemplate as MapTemplate
 import Data.NonEmptyList as NE
 import Dict
+import Hash
 import Kv exposing (Kv)
 import Mlir.Bytecode.StreamEncode as StreamEncode
 import Mlir.Loc as Loc
@@ -467,7 +468,7 @@ sretInfoOf env resultType =
         Mono.MTuple _ ts ->
             let
                 layout =
-                    Types.computeTupleLayout ts
+                    Types.computeTupleLayout (Mono.tupleMap Hash.value ts)
             in
             Just { layout = layout, slotTypes = Types.tupleSlotTypes layout, ctor = Nothing }
 
@@ -940,7 +941,7 @@ sretLeafMatches : List MlirType -> Mono.MonoType -> Bool
 sretLeafMatches slotTys leafMonoType =
     case leafMonoType of
         Mono.MTuple _ ts ->
-            Mono.tupleToList (Types.tupleSlotTypes (Types.computeTupleLayout ts)) == slotTys
+            Mono.tupleToList (Types.tupleSlotTypes (Types.computeTupleLayout (Mono.tupleMap Hash.value ts))) == slotTys
 
         _ ->
             False
@@ -1060,7 +1061,7 @@ psplitOnePass ctorShapes ctorBySpec sretPromoted nodes prev =
                 Mono.MTuple _ ts ->
                     let
                         layout =
-                            Types.computeTupleLayout ts
+                            Types.computeTupleLayout (Mono.tupleMap Hash.value ts)
                     in
                     if Expr.paramSplitAdmissible prev (Mono.tupleContainerKind ts) name body then
                         Just { spec = Ctx.SplitTuple layout, slotTypes = Mono.tupleToList (Types.tupleSlotTypes layout) }

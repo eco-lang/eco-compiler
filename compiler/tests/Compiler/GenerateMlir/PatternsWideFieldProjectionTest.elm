@@ -211,7 +211,7 @@ expectRecordField27 =
         layout : Types.RecordLayout
         layout =
             Types.computeRecordLayout
-                (Dict.fromList (List.map (\name -> ( name, Mono.MInt )) fieldNames))
+                (Dict.fromList (List.map (\name -> ( name, Mono.hashChild Mono.MInt )) fieldNames))
 
         viaPatDef : TypedDef
         viaPatDef =

@@ -42,6 +42,7 @@ import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
 import Dict
 import Expect
+import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
@@ -115,19 +116,19 @@ hasNumberVar monoType =
             True
 
         Mono.MList _ elemType ->
-            hasNumberVar elemType
+            hasNumberVar (Hash.value elemType)
 
         Mono.MTuple _ elemTypes ->
-            List.any hasNumberVar (Mono.tupleToList elemTypes)
+            List.any (\t -> hasNumberVar (Hash.value t)) (Mono.tupleToList elemTypes)
 
         Mono.MRecord _ fields ->
-            List.any hasNumberVar (Dict.values fields)
+            List.any (\t -> hasNumberVar (Hash.value t)) (Dict.values fields)
 
         Mono.MCustom _ _ _ typeArgs ->
-            List.any hasNumberVar typeArgs
+            List.any (\t -> hasNumberVar (Hash.value t)) typeArgs
 
         Mono.MFunction _ _ paramTypes returnType ->
-            List.any hasNumberVar paramTypes || hasNumberVar returnType
+            List.any (\t -> hasNumberVar (Hash.value t)) paramTypes || hasNumberVar (Hash.value returnType)
 
         _ ->
             False
@@ -232,7 +233,7 @@ flattenParams : Mono.MonoType -> List Mono.MonoType
 flattenParams monoType =
     case monoType of
         Mono.MFunction _ _ paramTypes resultType ->
-            paramTypes ++ flattenParams resultType
+            List.map Hash.value paramTypes ++ flattenParams (Hash.value resultType)
 
         _ ->
             []
@@ -253,10 +254,10 @@ numericConflict a b =
             True
 
         ( Mono.MList _ x, Mono.MList _ y ) ->
-            numericConflict x y
+            numericConflict (Hash.value x) (Hash.value y)
 
         ( Mono.MTuple _ xs, Mono.MTuple _ ys ) ->
-            List.any identity (List.map2 numericConflict (Mono.tupleToList xs) (Mono.tupleToList ys))
+            List.any identity (List.map2 (\p q -> numericConflict (Hash.value p) (Hash.value q)) (Mono.tupleToList xs) (Mono.tupleToList ys))
 
         ( Mono.MRecord _ xs, Mono.MRecord _ ys ) ->
             Dict.foldl
@@ -264,7 +265,7 @@ numericConflict a b =
                     found
                         || (case Dict.get name ys of
                                 Just y ->
-                                    numericConflict x y
+                                    numericConflict (Hash.value x) (Hash.value y)
 
                                 Nothing ->
                                     False
@@ -274,10 +275,10 @@ numericConflict a b =
                 xs
 
         ( Mono.MCustom _ _ _ xs, Mono.MCustom _ _ _ ys ) ->
-            List.any identity (List.map2 numericConflict xs ys)
+            List.any identity (List.map2 (\p q -> numericConflict (Hash.value p) (Hash.value q)) xs ys)
 
         ( Mono.MFunction _ _ xs x, Mono.MFunction _ _ ys y ) ->
-            List.any identity (List.map2 numericConflict xs ys) || numericConflict x y
+            List.any identity (List.map2 (\p q -> numericConflict (Hash.value p) (Hash.value q)) xs ys) || numericConflict (Hash.value x) (Hash.value y)
 
         _ ->
             False

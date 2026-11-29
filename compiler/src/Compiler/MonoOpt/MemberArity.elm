@@ -26,6 +26,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Dict exposing (Dict)
+import Hash
 import Set exposing (Set)
 
 
@@ -121,7 +122,7 @@ memberArities (Mono.MonoGraph mono) =
         flatArity t =
             case t of
                 Mono.MFunction _ _ argTypes result ->
-                    List.length argTypes + flatArity result
+                    List.length argTypes + flatArity (Hash.value result)
 
                 _ ->
                     0

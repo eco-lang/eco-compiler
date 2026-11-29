@@ -53,6 +53,7 @@ import Compiler.MonoOpt.KernelVisible as KernelVisible
 import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
+import Hash exposing (Hashed)
 import Kv exposing (Kv)
 import Set exposing (Set)
 
@@ -220,19 +221,19 @@ mentions : Erasable -> Mono.MonoType -> Bool
 mentions e t =
     case t of
         Mono.MCustom _ _ _ args ->
-            isErasable e t || List.any (mentions e) args
+            isErasable e t || List.any (\child -> mentions e (Hash.value child)) args
 
         Mono.MList _ inner ->
-            mentions e inner
+            mentions e (Hash.value inner)
 
         Mono.MTuple _ shape ->
-            List.any (mentions e) (Mono.tupleToList shape)
+            List.any (\child -> mentions e (Hash.value child)) (Mono.tupleToList shape)
 
         Mono.MRecord _ fields ->
-            Dict.foldl (\_ ft acc -> acc || mentions e ft) False fields
+            Dict.foldl (\_ ft acc -> acc || mentions e (Hash.value ft)) False fields
 
         Mono.MFunction _ _ params result ->
-            mentions e result || List.any (mentions e) params
+            mentions e (Hash.value result) || List.any (\child -> mentions e (Hash.value child)) params
 
         _ ->
             False
@@ -278,25 +279,25 @@ eraseTypeMaybe e t =
                     Maybe.map (Mono.mCustom home name) (eraseList e args)
 
         Mono.MList _ inner ->
-            Maybe.map Mono.mList (eraseTypeMaybe e inner)
+            Maybe.map Mono.mList (eraseTypeMaybe e (Hash.value inner))
 
         Mono.MTuple _ shape ->
             case shape of
                 Mono.T2 a b ->
-                    case ( eraseTypeMaybe e a, eraseTypeMaybe e b ) of
+                    case ( eraseTypeMaybe e (Hash.value a), eraseTypeMaybe e (Hash.value b) ) of
                         ( Nothing, Nothing ) ->
                             Nothing
 
                         ( ma, mb ) ->
-                            Just (Mono.mTuple (Mono.T2 (Maybe.withDefault a ma) (Maybe.withDefault b mb)))
+                            Just (Mono.mTuple (Mono.T2 (Maybe.withDefault (Hash.value a) ma) (Maybe.withDefault (Hash.value b) mb)))
 
                 Mono.T3 a b c ->
-                    case ( eraseTypeMaybe e a, eraseTypeMaybe e b, eraseTypeMaybe e c ) of
+                    case ( eraseTypeMaybe e (Hash.value a), eraseTypeMaybe e (Hash.value b), eraseTypeMaybe e (Hash.value c) ) of
                         ( Nothing, Nothing, Nothing ) ->
                             Nothing
 
                         ( ma, mb, mc ) ->
-                            Just (Mono.mTuple (Mono.T3 (Maybe.withDefault a ma) (Maybe.withDefault b mb) (Maybe.withDefault c mc)))
+                            Just (Mono.mTuple (Mono.T3 (Maybe.withDefault (Hash.value a) ma) (Maybe.withDefault (Hash.value b) mb) (Maybe.withDefault (Hash.value c) mc)))
 
         Mono.MRecord _ fields ->
             -- Only a field that changes is written back; an unchanged record allocates nothing.
@@ -304,9 +305,9 @@ eraseTypeMaybe e t =
                 ( changed, fields1 ) =
                     Dict.foldl
                         (\name ft ( ch, acc ) ->
-                            case eraseTypeMaybe e ft of
+                            case eraseTypeMaybe e (Hash.value ft) of
                                 Just ft1 ->
-                                    ( True, Dict.insert name ft1 acc )
+                                    ( True, Dict.insert name (Mono.hashChild ft1) acc )
 
                                 Nothing ->
                                     ( ch, acc )
@@ -315,18 +316,18 @@ eraseTypeMaybe e t =
                         fields
             in
             if changed then
-                Just (Mono.mRecord fields1)
+                Just (Mono.mRecord (Dict.map (\_ ft -> Hash.value ft) fields1))
 
             else
                 Nothing
 
         Mono.MFunction _ anno params result ->
-            case ( eraseList e params, eraseTypeMaybe e result ) of
+            case ( eraseList e params, eraseTypeMaybe e (Hash.value result) ) of
                 ( Nothing, Nothing ) ->
                     Nothing
 
                 ( ps, res ) ->
-                    Just (Mono.mFunction anno (Maybe.withDefault params ps) (Maybe.withDefault result res))
+                    Just (Mono.mFunction anno (Maybe.withDefault (List.map Hash.value params) ps) (Maybe.withDefault (Hash.value result) res))
 
         _ ->
             Nothing
@@ -381,19 +382,19 @@ eraseTypeRemember e t memo =
             ( r, Kv.insert t r memo )
 
 
-eraseList : Erasable -> List Mono.MonoType -> Maybe (List Mono.MonoType)
+eraseList : Erasable -> List (Hashed Mono.MonoType) -> Maybe (List Mono.MonoType)
 eraseList e ts =
     case ts of
         [] ->
             Nothing
 
         t :: rest ->
-            case ( eraseTypeMaybe e t, eraseList e rest ) of
+            case ( eraseTypeMaybe e (Hash.value t), eraseList e rest ) of
                 ( Nothing, Nothing ) ->
                     Nothing
 
                 ( mt, mr ) ->
-                    Just (Maybe.withDefault t mt :: Maybe.withDefault rest mr)
+                    Just (Maybe.withDefault (Hash.value t) mt :: Maybe.withDefault (List.map Hash.value rest) mr)
 
 
 
@@ -411,20 +412,20 @@ instantiateLike listed actual payload =
                     Dict.insert (Id.toComparable id) b acc
 
                 ( Mono.MCustom _ _ _ xs, Mono.MCustom _ _ _ ys ) ->
-                    List.foldl (\( x, y ) d -> bind x y d) acc (List.map2 Tuple.pair xs ys)
+                    List.foldl (\( x, y ) d -> bind (Hash.value x) (Hash.value y) d) acc (List.map2 Tuple.pair xs ys)
 
                 ( Mono.MList _ x, Mono.MList _ y ) ->
-                    bind x y acc
+                    bind (Hash.value x) (Hash.value y) acc
 
                 ( Mono.MTuple _ xs, Mono.MTuple _ ys ) ->
-                    List.foldl (\( x, y ) d -> bind x y d) acc (List.map2 Tuple.pair (Mono.tupleToList xs) (Mono.tupleToList ys))
+                    List.foldl (\( x, y ) d -> bind (Hash.value x) (Hash.value y) d) acc (List.map2 Tuple.pair (Mono.tupleToList xs) (Mono.tupleToList ys))
 
                 ( Mono.MRecord _ xs, Mono.MRecord _ ys ) ->
                     Dict.foldl
                         (\n x d ->
                             case Dict.get n ys of
                                 Just y ->
-                                    bind x y d
+                                    bind (Hash.value x) (Hash.value y) d
 
                                 Nothing ->
                                     d
@@ -433,7 +434,7 @@ instantiateLike listed actual payload =
                         xs
 
                 ( Mono.MFunction _ _ ps r, Mono.MFunction _ _ qs u ) ->
-                    List.foldl (\( x, y ) d -> bind x y d) (bind r u acc) (List.map2 Tuple.pair ps qs)
+                    List.foldl (\( x, y ) d -> bind (Hash.value x) (Hash.value y) d) (bind (Hash.value r) (Hash.value u) acc) (List.map2 Tuple.pair ps qs)
 
                 _ ->
                     acc
@@ -447,19 +448,19 @@ instantiateLike listed actual payload =
                     Dict.get (Id.toComparable id) subst |> Maybe.withDefault t
 
                 Mono.MCustom _ home name args ->
-                    Mono.mCustom home name (List.map apply args)
+                    Mono.mCustom home name (List.map (\child -> apply (Hash.value child)) args)
 
                 Mono.MList _ x ->
-                    Mono.mList (apply x)
+                    Mono.mList (apply (Hash.value x))
 
                 Mono.MTuple _ shape ->
-                    Mono.mTuple (Mono.tupleMap apply shape)
+                    Mono.mTuple (Mono.tupleMap (\child -> apply (Hash.value child)) shape)
 
                 Mono.MRecord _ fields ->
-                    Mono.mRecord (Dict.map (\_ ft -> apply ft) fields)
+                    Mono.mRecord (Dict.map (\_ ft -> apply (Hash.value ft)) fields)
 
                 Mono.MFunction _ anno ps r ->
-                    Mono.mFunction anno (List.map apply ps) (apply r)
+                    Mono.mFunction anno (List.map (\child -> apply (Hash.value child)) ps) (apply (Hash.value r))
 
                 _ ->
                     t
@@ -573,19 +574,19 @@ erasedWithin e t =
         inner =
             case t of
                 Mono.MCustom _ _ _ args ->
-                    List.concatMap (erasedWithin e) args
+                    List.concatMap (\child -> erasedWithin e (Hash.value child)) args
 
                 Mono.MList _ x ->
-                    erasedWithin e x
+                    erasedWithin e (Hash.value x)
 
                 Mono.MTuple _ shape ->
-                    List.concatMap (erasedWithin e) (Mono.tupleToList shape)
+                    List.concatMap (\child -> erasedWithin e (Hash.value child)) (Mono.tupleToList shape)
 
                 Mono.MRecord _ fields ->
-                    List.concatMap (erasedWithin e) (Dict.values fields)
+                    List.concatMap (\child -> erasedWithin e (Hash.value child)) (Dict.values fields)
 
                 Mono.MFunction _ _ ps r ->
-                    List.concatMap (erasedWithin e) (r :: ps)
+                    List.concatMap (\child -> erasedWithin e (Hash.value child)) (r :: ps)
 
                 _ ->
                     []
@@ -603,19 +604,19 @@ customsWithin : Mono.MonoType -> List Mono.MonoType
 customsWithin t =
     case t of
         Mono.MCustom _ _ _ args ->
-            t :: List.concatMap customsWithin args
+            t :: List.concatMap (\child -> customsWithin (Hash.value child)) args
 
         Mono.MList _ x ->
-            customsWithin x
+            customsWithin (Hash.value x)
 
         Mono.MTuple _ shape ->
-            List.concatMap customsWithin (Mono.tupleToList shape)
+            List.concatMap (\child -> customsWithin (Hash.value child)) (Mono.tupleToList shape)
 
         Mono.MRecord _ fields ->
-            List.concatMap customsWithin (Dict.values fields)
+            List.concatMap (\child -> customsWithin (Hash.value child)) (Dict.values fields)
 
         Mono.MFunction _ _ ps r ->
-            List.concatMap customsWithin (r :: ps)
+            List.concatMap (\child -> customsWithin (Hash.value child)) (r :: ps)
 
         _ ->
             []
@@ -701,7 +702,7 @@ cyclic groups =
         collect t acc =
             case t of
                 Mono.MCustom _ _ _ args ->
-                    List.foldl collect
+                    List.foldl (\child a -> collect (Hash.value child) a)
                         (if Mono.layoutMapMember t insts then
                             Mono.layoutSetInsert t acc
 
@@ -711,16 +712,16 @@ cyclic groups =
                         args
 
                 Mono.MList _ inner ->
-                    collect inner acc
+                    collect (Hash.value inner) acc
 
                 Mono.MTuple _ shape ->
-                    List.foldl collect acc (Mono.tupleToList shape)
+                    List.foldl (\child a -> collect (Hash.value child) a) acc (Mono.tupleToList shape)
 
                 Mono.MRecord _ fields ->
-                    List.foldl collect acc (Dict.values fields)
+                    List.foldl (\child a -> collect (Hash.value child) a) acc (Dict.values fields)
 
                 Mono.MFunction _ _ params result ->
-                    List.foldl collect (collect result acc) params
+                    List.foldl (\child a -> collect (Hash.value child) a) (collect (Hash.value result) acc) params
 
                 _ ->
                     acc
@@ -1070,7 +1071,7 @@ rewriteNodes p extraTouches extra ctx0 (Mono.MonoGraph g) =
                                 payload =
                                     case Array.get i g.registry.reverseMapping |> Maybe.andThen identity of
                                         Just ( _, Mono.MFunction _ _ [ par ] _ ) ->
-                                            par
+                                            Hash.value par
 
                                         _ ->
                                             List.head shape.fieldTypes |> Maybe.withDefault Mono.MUnit

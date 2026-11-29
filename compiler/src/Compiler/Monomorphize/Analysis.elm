@@ -45,6 +45,7 @@ import Compiler.Monomorphize.TypeSubst as TypeSubst
 import Data.Map
 import Data.NonEmptyList as NE
 import Dict
+import Hash
 import System.Crash
 
 
@@ -75,22 +76,22 @@ collectCustomTypesFromMonoType monoType acc =
                 acc
 
             else
-                List.foldl collectCustomTypesFromMonoType
-                    (Mono.layoutMapInsert monoType ( home, name, args ) acc)
+                List.foldl (\t a -> collectCustomTypesFromMonoType (Hash.value t) a)
+                    (Mono.layoutMapInsert monoType ( home, name, List.map Hash.value args ) acc)
                     args
 
         Mono.MList _ elem ->
-            collectCustomTypesFromMonoType elem acc
+            collectCustomTypesFromMonoType (Hash.value elem) acc
 
         Mono.MTuple _ elementTypes ->
-            List.foldl collectCustomTypesFromMonoType acc (Mono.tupleToList elementTypes)
+            List.foldl (\t a -> collectCustomTypesFromMonoType (Hash.value t) a) acc (Mono.tupleToList elementTypes)
 
         Mono.MRecord _ fields ->
-            Dict.foldl (\_ t a -> collectCustomTypesFromMonoType t a) acc fields
+            Dict.foldl (\_ t a -> collectCustomTypesFromMonoType (Hash.value t) a) acc fields
 
         Mono.MFunction _ _ argTypes resultType ->
-            List.foldl collectCustomTypesFromMonoType
-                (collectCustomTypesFromMonoType resultType acc)
+            List.foldl (\t a -> collectCustomTypesFromMonoType (Hash.value t) a)
+                (collectCustomTypesFromMonoType (Hash.value resultType) acc)
                 argTypes
 
         _ ->
@@ -594,7 +595,7 @@ ctorShapesOf globalTypeEnv monoType =
                 Just (Can.Union unionData) ->
                     Just
                         (Tuple.first
-                            (buildCompleteCtorShapes canonical (State.initMVarEnv TypeIds.firstMVarId Dict.empty) unionData.vars monoArgs unionData.alts)
+                            (buildCompleteCtorShapes canonical (State.initMVarEnv TypeIds.firstMVarId Dict.empty) unionData.vars (List.map Hash.value monoArgs) unionData.alts)
                         )
 
                 Nothing ->

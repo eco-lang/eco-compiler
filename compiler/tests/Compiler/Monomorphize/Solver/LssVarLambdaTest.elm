@@ -79,6 +79,7 @@ import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
 import Dict
 import Expect
+import Hash
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -240,8 +241,18 @@ annoPairs (Mono.MonoGraph g) =
                 Just ( Mono.Global _ name, monoType ) ->
                     if name == "applyTwice" then
                         case monoType of
-                            Mono.MFunction _ _ ((Mono.MFunction _ headA _ (Mono.MFunction _ resA _ _)) :: _) _ ->
-                                ( headA, resA ) :: acc
+                            Mono.MFunction _ _ (param :: _) _ ->
+                                case Hash.value param of
+                                    Mono.MFunction _ headA _ paramResult ->
+                                        case Hash.value paramResult of
+                                            Mono.MFunction _ resA _ _ ->
+                                                ( headA, resA ) :: acc
+
+                                            _ ->
+                                                acc
+
+                                    _ ->
+                                        acc
 
                             _ ->
                                 acc

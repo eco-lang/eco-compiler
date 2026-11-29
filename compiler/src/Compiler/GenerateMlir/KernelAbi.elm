@@ -62,6 +62,7 @@ backend.
 
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
+import Hash
 import Mlir.Mlir exposing (MlirType)
 
 
@@ -357,21 +358,26 @@ resultElementSuffix resultType =
         elementSuffix : Mono.MonoType -> String
         elementSuffix arrayType =
             case arrayType of
-                Mono.MCustom _ _ "JsArray" [ Mono.MInt ] ->
-                    "_Int"
+                Mono.MCustom _ _ "JsArray" [ elementType ] ->
+                    case Hash.value elementType of
+                        Mono.MInt ->
+                            "_Int"
 
-                Mono.MCustom _ _ "JsArray" [ Mono.MFloat ] ->
-                    "_Float"
+                        Mono.MFloat ->
+                            "_Float"
 
-                Mono.MCustom _ _ "JsArray" [ Mono.MChar ] ->
-                    "_Char"
+                        Mono.MChar ->
+                            "_Char"
+
+                        _ ->
+                            ""
 
                 _ ->
                     ""
     in
     case resultType of
         Mono.MTuple _ (Mono.T2 arrayType _) ->
-            elementSuffix arrayType
+            elementSuffix (Hash.value arrayType)
 
         _ ->
             elementSuffix resultType
@@ -385,14 +391,19 @@ included.
 listElementSuffix : Mono.MonoType -> String
 listElementSuffix resultType =
     case resultType of
-        Mono.MList _ Mono.MInt ->
-            "_Int"
+        Mono.MList _ elementType ->
+            case Hash.value elementType of
+                Mono.MInt ->
+                    "_Int"
 
-        Mono.MList _ Mono.MFloat ->
-            "_Float"
+                Mono.MFloat ->
+                    "_Float"
 
-        Mono.MList _ Mono.MChar ->
-            "_Char"
+                Mono.MChar ->
+                    "_Char"
+
+                _ ->
+                    ""
 
         _ ->
             ""

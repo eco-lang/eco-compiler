@@ -42,6 +42,7 @@ import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
 import Dict
 import Expect
+import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
@@ -203,19 +204,19 @@ hasNumberVar monoType =
             True
 
         Mono.MList _ elemType ->
-            hasNumberVar elemType
+            hasNumberVar (Hash.value elemType)
 
         Mono.MTuple _ elementTypes ->
-            List.any hasNumberVar (Mono.tupleToList elementTypes)
+            List.any (\t -> hasNumberVar (Hash.value t)) (Mono.tupleToList elementTypes)
 
         Mono.MRecord _ fields ->
-            List.any hasNumberVar (Dict.values fields)
+            List.any (\t -> hasNumberVar (Hash.value t)) (Dict.values fields)
 
         Mono.MCustom _ _ _ typeArgs ->
-            List.any hasNumberVar typeArgs
+            List.any (\t -> hasNumberVar (Hash.value t)) typeArgs
 
         Mono.MFunction _ _ paramTypes returnType ->
-            List.any hasNumberVar paramTypes || hasNumberVar returnType
+            List.any (\t -> hasNumberVar (Hash.value t)) paramTypes || hasNumberVar (Hash.value returnType)
 
         _ ->
             False

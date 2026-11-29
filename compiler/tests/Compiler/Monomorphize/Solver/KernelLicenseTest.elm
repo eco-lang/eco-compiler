@@ -112,6 +112,7 @@ import Compiler.Monomorphize.Solver.KernelSetFacts as KernelSetFacts exposing (T
 import Compiler.Type.KernelIntrinsics as KernelIntrinsics
 import Dict
 import Expect
+import Hash
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -672,19 +673,19 @@ annosOf : Mono.MonoType -> List Mono.LambdaSetAnno
 annosOf t =
     case t of
         Mono.MFunction _ anno args ret ->
-            anno :: (List.concatMap annosOf args ++ annosOf ret)
+            anno :: (List.concatMap (\arg -> annosOf (Hash.value arg)) args ++ annosOf (Hash.value ret))
 
         Mono.MList _ el ->
-            annosOf el
+            annosOf (Hash.value el)
 
         Mono.MTuple _ els ->
-            List.concatMap annosOf (Mono.tupleToList els)
+            List.concatMap (\el -> annosOf (Hash.value el)) (Mono.tupleToList els)
 
         Mono.MRecord _ fields ->
-            Dict.foldl (\_ ft acc -> acc ++ annosOf ft) [] fields
+            Dict.foldl (\_ ft acc -> acc ++ annosOf (Hash.value ft)) [] fields
 
         Mono.MCustom _ _ _ args ->
-            List.concatMap annosOf args
+            List.concatMap (\arg -> annosOf (Hash.value arg)) args
 
         _ ->
             []
@@ -726,8 +727,13 @@ elementAnnos graph =
     List.filterMap
         (\demand ->
             case demand of
-                Mono.MFunction _ _ ((Mono.MFunction _ anno _ _) :: _) _ ->
-                    Just anno
+                Mono.MFunction _ _ (first :: _) _ ->
+                    case Hash.value first of
+                        Mono.MFunction _ anno _ _ ->
+                            Just anno
+
+                        _ ->
+                            Nothing
 
                 _ ->
                     Nothing

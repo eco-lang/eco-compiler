@@ -83,6 +83,7 @@ import Compiler.Monomorphize.State as State
 import Compiler.PreMono.AssignMVarIdsHelpers as AssignMVarIdsHelpers
 import Dict
 import Expect
+import Hash
 import Test exposing (Test)
 
 
@@ -874,10 +875,10 @@ kernelAbiPreservationTests =
                                 True
 
                             Mono.MFunction _ _ args ret ->
-                                List.any containsMInt args || containsMInt ret
+                                List.any (\arg -> containsMInt (Hash.value arg)) args || containsMInt (Hash.value ret)
 
                             Mono.MList _ inner ->
-                                containsMInt inner
+                                containsMInt (Hash.value inner)
 
                             _ ->
                                 False

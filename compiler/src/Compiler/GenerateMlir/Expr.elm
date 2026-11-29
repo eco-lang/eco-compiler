@@ -115,6 +115,7 @@ import Compiler.IR.Source.StringLiteral as StringLiteral
 import Compiler.LocalOpt.Typed.DecisionTree as DT
 import Data.NonEmptyList as NE
 import Dict
+import Hash exposing (Hashed)
 import Kv
 import List.Extra as ListX
 import Mlir.Mlir exposing (MlirAttr(..), MlirBlock, MlirOp, MlirRegion(..), MlirType(..))
@@ -1055,7 +1056,7 @@ generateList ctx items listType =
                 headSlotType =
                     case listType of
                         Mono.MList _ elemType ->
-                            Types.monoTypeToAbi elemType
+                            Types.monoTypeToAbi (Hash.value elemType)
 
                         _ ->
                             Types.ecoValue
@@ -6189,7 +6190,7 @@ spineResultMlirType ctx resultMonoType =
             case resultMonoType of
                 Mono.MTuple _ ts ->
                     if
-                        Types.tupleSlotTypes (Types.computeTupleLayout ts)
+                        Types.tupleSlotTypes (Types.computeTupleLayout (Mono.tupleMap Hash.value ts))
                             == Types.tupleSlotTypes tailLayout
                     then
                         Ops.aggTupleType (Mono.tupleToList (Types.tupleSlotTypes tailLayout))
@@ -6492,7 +6493,7 @@ tupleLiteralLayout elements tupleType =
         Mono.MTuple _ elementTypes ->
             let
                 layout =
-                    Types.computeTupleLayout elementTypes
+                    Types.computeTupleLayout (Mono.tupleMap Hash.value elementTypes)
             in
             case Mono.tupleMap2 Tuple.pair elements layout.elements of
                 Just paired ->
@@ -7678,7 +7679,7 @@ decodeCharLiteral value =
 update are typed by an `MRecord` (MONO\_001), so any other type crashes the
 compile.
 -}
-getRecordFields : Mono.MonoType -> Dict.Dict Name.Name Mono.MonoType
+getRecordFields : Mono.MonoType -> Dict.Dict Name.Name (Hashed Mono.MonoType)
 getRecordFields monoType =
     case monoType of
         Mono.MRecord _ fields ->
@@ -7856,7 +7857,7 @@ hashPlanFor monoType =
                 Mono.MTuple _ shape ->
                     let
                         elems =
-                            Mono.tupleToList shape
+                            List.map Hash.value (Mono.tupleToList shape)
 
                         container =
                             if List.length elems == 2 then

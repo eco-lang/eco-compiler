@@ -59,6 +59,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Data.NonEmptyList as NE
 import Expect
+import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
@@ -767,7 +768,7 @@ getFlattenedArity : Mono.MonoType -> Int
 getFlattenedArity monoType =
     case monoType of
         Mono.MFunction _ _ params result ->
-            List.length params + getFlattenedArity result
+            List.length params + getFlattenedArity (Hash.value result)
 
         _ ->
             0

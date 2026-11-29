@@ -68,6 +68,7 @@ import Compiler.Config as Config
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Expect
+import Hash
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -239,7 +240,7 @@ calleeArrowHeads target (Mono.MonoGraph g) =
             case entry of
                 Just ( Mono.Global _ name, Mono.MFunction _ _ (p0 :: _) _ ) ->
                     if name == target then
-                        case firstArrowHead p0 of
+                        case firstArrowHead (Hash.value p0) of
                             Just a ->
                                 a :: acc
 
@@ -267,7 +268,7 @@ firstArrowHead t =
             Just anno
 
         Mono.MTuple _ ts ->
-            List.head (List.filterMap firstArrowHead (Mono.tupleToList ts))
+            List.head (List.filterMap (\c -> firstArrowHead (Hash.value c)) (Mono.tupleToList ts))
 
         _ ->
             Nothing

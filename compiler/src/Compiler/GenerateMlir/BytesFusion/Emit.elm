@@ -42,6 +42,7 @@ import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Runtime.CtorTag as CtorTag
 import Dict
+import Hash
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType(..))
 import System.Crash as Crash
 
@@ -1984,7 +1985,7 @@ uncurryReturnType monoType remainingArgs =
                     consumed =
                         min (List.length params) remainingArgs
                 in
-                uncurryReturnType returnType (remainingArgs - consumed)
+                uncurryReturnType (Hash.value returnType) (remainingArgs - consumed)
 
             _ ->
                 monoType

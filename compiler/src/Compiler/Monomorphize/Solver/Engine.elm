@@ -104,6 +104,7 @@ import Data.BitSet as BitSet exposing (BitSet)
 import Data.NonEmptyList as NE
 import Data.Set as EverySet
 import Dict as CoreDict exposing (Dict)
+import Hash
 import Kv exposing (Kv)
 import System.Crash as Crash
 
@@ -1729,14 +1730,14 @@ sameShape : Mono.MonoType -> Mono.MonoType -> Bool
 sameShape a b =
     let
         pairwise xs ys =
-            List.length xs == List.length ys && List.all identity (List.map2 sameShape xs ys)
+            List.length xs == List.length ys && List.all identity (List.map2 (\x y -> sameShape (Hash.value x) (Hash.value y)) xs ys)
     in
     case ( a, b ) of
         ( Mono.MVar _ c1, Mono.MVar _ c2 ) ->
             c1 == c2
 
         ( Mono.MList _ x, Mono.MList _ y ) ->
-            sameShape x y
+            sameShape (Hash.value x) (Hash.value y)
 
         ( Mono.MTuple _ xs, Mono.MTuple _ ys ) ->
             pairwise (Mono.tupleToList xs) (Mono.tupleToList ys)
@@ -1762,11 +1763,11 @@ couples : Mono.MonoType -> Mono.MonoType -> Bool
 couples small big =
     let
         pairwise xs ys =
-            List.length xs == List.length ys && List.all identity (List.map2 embeds xs ys)
+            List.length xs == List.length ys && List.all identity (List.map2 (\x y -> embeds (Hash.value x) (Hash.value y)) xs ys)
     in
     case ( small, big ) of
         ( Mono.MList _ a, Mono.MList _ b ) ->
-            embeds a b
+            embeds (Hash.value a) (Hash.value b)
 
         ( Mono.MTuple _ xs, Mono.MTuple _ ys ) ->
             pairwise (Mono.tupleToList xs) (Mono.tupleToList ys)
@@ -1790,19 +1791,19 @@ monoTypeChildren : Mono.MonoType -> List Mono.MonoType
 monoTypeChildren t =
     case t of
         Mono.MList _ e ->
-            [ e ]
+            [ Hash.value e ]
 
         Mono.MTuple _ es ->
-            Mono.tupleToList es
+            List.map Hash.value (Mono.tupleToList es)
 
         Mono.MRecord _ fields ->
-            CoreDict.values fields
+            List.map Hash.value (CoreDict.values fields)
 
         Mono.MCustom _ _ _ args ->
-            args
+            List.map Hash.value args
 
         Mono.MFunction _ _ args r ->
-            args ++ [ r ]
+            List.map Hash.value (args ++ [ r ])
 
         _ ->
             []

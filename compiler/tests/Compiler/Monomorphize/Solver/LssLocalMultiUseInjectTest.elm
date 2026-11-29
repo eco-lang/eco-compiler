@@ -78,6 +78,7 @@ import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
 import Dict
 import Expect
+import Hash
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -358,7 +359,7 @@ calleeHeads targets (Mono.MonoGraph g) =
             case entry of
                 Just ( Mono.Global _ name, Mono.MFunction _ _ (p0 :: _) _ ) ->
                     if List.member name targets then
-                        ( name, Mono.headAnno p0 ) :: acc
+                        ( name, Mono.headAnno (Hash.value p0) ) :: acc
 
                     else
                         acc

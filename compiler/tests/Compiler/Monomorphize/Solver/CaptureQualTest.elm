@@ -86,6 +86,7 @@ import Compiler.IR.Source as Src
 import Compiler.Monomorphize.Solver.Engine as Engine
 import Dict
 import Expect
+import Hash
 import Kv
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
@@ -185,7 +186,7 @@ paramsUpTo count t =
     else
         case t of
             Mono.MFunction _ _ params ret ->
-                List.take count params ++ paramsUpTo (count - List.length params) ret
+                List.map Hash.value (List.take count params) ++ paramsUpTo (count - List.length params) (Hash.value ret)
 
             _ ->
                 []

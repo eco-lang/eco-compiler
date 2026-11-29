@@ -50,3 +50,18 @@ Notes
   incl. two new tests (fill = eager hash, children first, `==` fills; a 200,000-long chain), Hash E2E 14/14 native + JS.
   License re-audit lines for Eco.FNV.hash/hashed and the Utils.cpp kernels. Invariants HEAP_090, HEAP_SNAPSHOT_001,
   CGEN_095/097 would need amending if it lands. Code: snapshot `try-mh-MH6`, `local-dev/mono-hash-loop/MH6/step.patch`.
+
+## Round 3 (2026-11-29): MH7 on mh56-applied (MH3 + MH5 + MH6 kept)
+
+Base compiler M56 = eco-optM56 built from snapshot `mh56-applied`; MH7 is compiled BY eco-optM56, so the
+compiler's own `Hash.hashed (Ctor ...)` get MH6's lazy slots. Three cold self-compiles interleaved.
+
+| ID | change | wall (median) | mono | RSS | output |
+|---|---|---:|---:|---:|---|
+| M56 | base | 63.53 s | 24.6 s | 6.63 GB | — |
+| MH7 | MH4's `Hashed MonoType` children + Intern's Kv tables keyed by `Mono.hashChild mt` | 62.34 s (**−1.9 %**) | 23.8 s | 6.73 GB | byte-identical, fixed point |
+
+Tests: MH4's 28 files, 176/176. Profile: hashCons 2.45 %, widen 0.33 %, erase 0.34 %; `Hasher::boxed` 0.66 %
+(MH3 1.36, MH4 0.86), `viewHash` 0.13 %, `Eco_Kernel_FNV_hashed` 0.04 %, fillSlots below 0.04 %. Keying by
+the Hashed turns MH4's +1.0 % into a win: the probe reads the top node's slot, and with lazy slots nothing is
+hashed at construction. Code: snapshot `try-mh-MH7`, `local-dev/mono-hash-loop/MH7/step.patch`, `MH7-files/`.

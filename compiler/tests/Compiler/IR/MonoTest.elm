@@ -41,6 +41,7 @@ import Compiler.IR.Mono as Mono
 import Dict
 import Expect
 import Fuzz exposing (Fuzzer)
+import Hash
 import Test exposing (Test)
 
 
@@ -175,16 +176,16 @@ reannotate : Int -> Mono.MonoType -> Mono.MonoType
 reannotate seed t =
     case t of
         Mono.MList _ inner ->
-            Mono.MList seed (reannotate (seed + 1) inner)
+            Mono.MList seed (Mono.hashChild (reannotate (seed + 1) (Hash.value inner)))
 
         Mono.MTuple _ elems ->
-            Mono.MTuple seed (Mono.tupleMap (reannotate (seed + 1)) elems)
+            Mono.MTuple seed (Mono.tupleMap (\e -> Mono.hashChild (reannotate (seed + 1) (Hash.value e))) elems)
 
         Mono.MRecord _ fields ->
-            Mono.MRecord seed (Dict.map (\_ ft -> reannotate (seed + 1) ft) fields)
+            Mono.MRecord seed (Dict.map (\_ ft -> Mono.hashChild (reannotate (seed + 1) (Hash.value ft))) fields)
 
         Mono.MCustom _ h n args ->
-            Mono.MCustom seed h n (List.map (reannotate (seed + 1)) args)
+            Mono.MCustom seed h n (List.map (\a -> Mono.hashChild (reannotate (seed + 1) (Hash.value a))) args)
 
         Mono.MFunction _ _ args ret ->
             Mono.MFunction seed
@@ -194,8 +195,8 @@ reannotate seed t =
                  else
                     Mono.LVar seed
                 )
-                (List.map (reannotate (seed + 1)) args)
-                (reannotate (seed + 1) ret)
+                (List.map (\a -> Mono.hashChild (reannotate (seed + 1) (Hash.value a))) args)
+                (Mono.hashChild (reannotate (seed + 1) (Hash.value ret)))
 
         _ ->
             t

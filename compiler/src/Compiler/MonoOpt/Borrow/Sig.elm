@@ -31,6 +31,7 @@ import Array exposing (Array)
 import Compiler.IR.Mono as Mono
 import Compiler.MonoOpt.Borrow.Mode exposing (Mode(..))
 import Dict
+import Hash
 import Set exposing (Set)
 
 
@@ -108,16 +109,16 @@ resCount ty =
             0
 
         Mono.MList _ elem ->
-            1 + resCount elem
+            1 + resCount (Hash.value elem)
 
         Mono.MTuple _ ts ->
-            1 + List.sum (List.map resCount (Mono.tupleToList ts))
+            1 + List.sum (List.map (\t -> resCount (Hash.value t)) (Mono.tupleToList ts))
 
         Mono.MRecord _ d ->
-            1 + List.sum (List.map resCount (Dict.values d))
+            1 + List.sum (List.map (\t -> resCount (Hash.value t)) (Dict.values d))
 
         Mono.MCustom _ _ _ args ->
-            1 + List.sum (List.map resCount args)
+            1 + List.sum (List.map (\t -> resCount (Hash.value t)) args)
 
         Mono.MFunction _ _ _ _ ->
             1

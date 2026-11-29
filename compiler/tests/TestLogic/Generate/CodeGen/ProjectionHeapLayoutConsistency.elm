@@ -46,6 +46,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Data.NonEmptyList as NE
 import Expect exposing (Expectation)
+import Hash
 import TestLogic.TestPipeline exposing (runToMlir)
 
 
@@ -269,7 +270,7 @@ flattenParams : Mono.MonoType -> List Mono.MonoType
 flattenParams monoType =
     case monoType of
         Mono.MFunction _ _ paramTypes resultType ->
-            paramTypes ++ flattenParams resultType
+            List.map Hash.value paramTypes ++ flattenParams (Hash.value resultType)
 
         _ ->
             []
@@ -298,8 +299,14 @@ context `ctx` and the callee's SpecId `calleeSpecId`.
 checkListArgConsistency : String -> Int -> Mono.MonoType -> Mono.MonoType -> List String
 checkListArgConsistency ctx calleeSpecId calleeParamType callerArgType =
     case ( calleeParamType, callerArgType ) of
-        ( Mono.MList _ calleeElem, Mono.MList _ callerElem ) ->
+        ( Mono.MList _ calleeElemHashed, Mono.MList _ callerElemHashed ) ->
             let
+                calleeElem =
+                    Hash.value calleeElemHashed
+
+                callerElem =
+                    Hash.value callerElemHashed
+
                 calleeUnboxed =
                     isUnboxableElem calleeElem
 
@@ -384,7 +391,7 @@ monoTypeLabel t =
             "MVar CNumber"
 
         Mono.MList _ inner ->
-            "Mono.mList (" ++ monoTypeLabel inner ++ ")"
+            "Mono.mList (" ++ monoTypeLabel (Hash.value inner) ++ ")"
 
         _ ->
             "composite"

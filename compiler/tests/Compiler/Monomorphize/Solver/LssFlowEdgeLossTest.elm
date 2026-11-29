@@ -67,6 +67,7 @@ import Compiler.Config as Config
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Expect
+import Hash
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -244,8 +245,18 @@ useStepAnnos (Mono.MonoGraph g) =
                 Just ( Mono.Global _ name, monoType ) ->
                     if name == "useStep" then
                         case monoType of
-                            Mono.MFunction _ _ ((Mono.MFunction _ headA _ (Mono.MFunction _ resA _ _)) :: _) _ ->
-                                ( headA, resA ) :: acc
+                            Mono.MFunction _ _ (param :: _) _ ->
+                                case Hash.value param of
+                                    Mono.MFunction _ headA _ paramResult ->
+                                        case Hash.value paramResult of
+                                            Mono.MFunction _ resA _ _ ->
+                                                ( headA, resA ) :: acc
+
+                                            _ ->
+                                                acc
+
+                                    _ ->
+                                        acc
 
                             _ ->
                                 acc
@@ -289,7 +300,7 @@ curriedAnnos : Mono.MonoType -> List Mono.LambdaSetAnno
 curriedAnnos t =
     case t of
         Mono.MFunction _ anno [ _ ] result ->
-            anno :: curriedAnnos result
+            anno :: curriedAnnos (Hash.value result)
 
         _ ->
             []

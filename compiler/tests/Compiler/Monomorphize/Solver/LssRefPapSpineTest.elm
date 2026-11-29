@@ -69,6 +69,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Dict
 import Expect
+import Hash
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -270,8 +271,13 @@ a0Annos target graph =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ _ ((Mono.MFunction _ anno _ _) :: _) _ ->
-                    Just anno
+                Mono.MFunction _ _ (param :: _) _ ->
+                    case Hash.value param of
+                        Mono.MFunction _ anno _ _ ->
+                            Just anno
+
+                        _ ->
+                            Nothing
 
                 _ ->
                     Nothing
@@ -287,8 +293,18 @@ a0rAnnos target graph =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ _ ((Mono.MFunction _ _ _ (Mono.MFunction _ rAnno _ _)) :: _) _ ->
-                    Just rAnno
+                Mono.MFunction _ _ (param :: _) _ ->
+                    case Hash.value param of
+                        Mono.MFunction _ _ _ paramResult ->
+                            case Hash.value paramResult of
+                                Mono.MFunction _ rAnno _ _ ->
+                                    Just rAnno
+
+                                _ ->
+                                    Nothing
+
+                        _ ->
+                            Nothing
 
                 _ ->
                     Nothing

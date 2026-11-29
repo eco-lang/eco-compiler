@@ -58,6 +58,7 @@ import Compiler.Config as Config
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Expect
+import Hash
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -132,7 +133,7 @@ params count t =
     else
         case t of
             Mono.MFunction _ _ ps ret ->
-                List.take count ps ++ params (count - List.length ps) ret
+                List.map Hash.value (List.take count ps) ++ params (count - List.length ps) (Hash.value ret)
 
             _ ->
                 []

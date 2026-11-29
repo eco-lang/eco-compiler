@@ -85,6 +85,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Dict
 import Expect
+import Hash
 import Test exposing (Test)
 import TestLogic.Monomorphize.LambdaSetWellFormed as LambdaSetWellFormed
 import TestLogic.TestPipeline as Pipeline
@@ -341,7 +342,7 @@ belowHead : Mono.MonoType -> List Mono.LambdaSetAnno
 belowHead t =
     case t of
         Mono.MFunction _ _ args ret ->
-            List.concatMap annosOf args ++ annosOf ret
+            List.concatMap (\arg -> annosOf (Hash.value arg)) args ++ annosOf (Hash.value ret)
 
         _ ->
             annosOf t
@@ -354,19 +355,19 @@ annosOf : Mono.MonoType -> List Mono.LambdaSetAnno
 annosOf t =
     case t of
         Mono.MFunction _ anno args ret ->
-            anno :: (List.concatMap annosOf args ++ annosOf ret)
+            anno :: (List.concatMap (\arg -> annosOf (Hash.value arg)) args ++ annosOf (Hash.value ret))
 
         Mono.MList _ el ->
-            annosOf el
+            annosOf (Hash.value el)
 
         Mono.MTuple _ els ->
-            List.concatMap annosOf (Mono.tupleToList els)
+            List.concatMap (\el -> annosOf (Hash.value el)) (Mono.tupleToList els)
 
         Mono.MRecord _ fields ->
-            Dict.foldl (\_ ft acc -> acc ++ annosOf ft) [] fields
+            Dict.foldl (\_ ft acc -> acc ++ annosOf (Hash.value ft)) [] fields
 
         Mono.MCustom _ _ _ args ->
-            List.concatMap annosOf args
+            List.concatMap (\arg -> annosOf (Hash.value arg)) args
 
         _ ->
             []
@@ -380,8 +381,13 @@ paramHeadAnnos target graph =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ _ ((Mono.MFunction _ anno _ _) :: _) _ ->
-                    Just anno
+                Mono.MFunction _ _ (param :: _) _ ->
+                    case Hash.value param of
+                        Mono.MFunction _ anno _ _ ->
+                            Just anno
+
+                        _ ->
+                            Nothing
 
                 _ ->
                     Nothing

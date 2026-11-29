@@ -53,6 +53,7 @@ import Compiler.PreMono.EntryPrep as EntryPrep
 import Data.BitSet as BitSet
 import Data.Map as DMap
 import Dict
+import Hash
 import Kv
 import System.Crash
 
@@ -513,21 +514,26 @@ Crashes unless `monoType` is a function of one record argument.
 specializeAccessorGlobal : Name -> Mono.MonoType -> MonoState -> ( Mono.MonoNode, MonoState )
 specializeAccessorGlobal fieldName monoType state =
     case monoType of
-        Mono.MFunction _ _ [ Mono.MRecord _ fields ] fieldType ->
-            let
-                recordType =
-                    Mono.mRecord fields
+        Mono.MFunction _ _ [ param ] fieldType ->
+            case Hash.value param of
+                Mono.MRecord _ fields ->
+                    let
+                        recordType =
+                            Mono.mRecord (Dict.map (\_ t -> Hash.value t) fields)
 
-                paramName =
-                    "record"
+                        paramName =
+                            "record"
 
-                bodyExpr =
-                    Mono.MonoRecordAccess
-                        (Mono.MonoVarLocal paramName recordType)
-                        fieldName
-                        fieldType
-            in
-            ( Mono.MonoTailFunc [ ( paramName, recordType ) ] bodyExpr monoType, state )
+                        bodyExpr =
+                            Mono.MonoRecordAccess
+                                (Mono.MonoVarLocal paramName recordType)
+                                fieldName
+                                (Hash.value fieldType)
+                    in
+                    ( Mono.MonoTailFunc [ ( paramName, recordType ) ] bodyExpr monoType, state )
+
+                _ ->
+                    System.Crash.crash "Monomorphize" "specializeAccessorGlobal" "Expected Mono.mFunction [Mono.mRecord ...] fieldType"
 
         _ ->
             System.Crash.crash "Monomorphize" "specializeAccessorGlobal" "Expected Mono.mFunction [Mono.mRecord ...] fieldType"

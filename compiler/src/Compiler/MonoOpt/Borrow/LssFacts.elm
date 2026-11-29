@@ -54,6 +54,7 @@ import Compiler.MonoOpt.Borrow.KernelSigs as KernelSigs
 import Compiler.MonoOpt.Borrow.Mode exposing (Mode(..))
 import Compiler.MonoOpt.Borrow.Sig as Sig exposing (BorrowSig)
 import Dict exposing (Dict)
+import Hash
 import Set exposing (Set)
 
 
@@ -430,7 +431,7 @@ decompose : Mono.MonoType -> ( List Mono.MonoType, Mono.MonoType )
 decompose ty =
     case ty of
         Mono.MFunction _ _ params result ->
-            ( params, result )
+            ( List.map Hash.value params, Hash.value result )
 
         _ ->
             ( [], ty )

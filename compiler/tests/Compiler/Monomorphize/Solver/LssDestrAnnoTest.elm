@@ -78,6 +78,7 @@ import Compiler.Config as Config
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Expect
+import Hash
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -255,8 +256,18 @@ unboxArgAnnos (Mono.MonoGraph g) =
                         case monoType of
                             -- The field's arrow is the one parameter of the
                             -- arrow that Mk's first application returns.
-                            Mono.MFunction _ _ [ _ ] (Mono.MFunction _ _ [ Mono.MFunction _ anno _ _ ] _) ->
-                                anno :: acc
+                            Mono.MFunction _ _ [ _ ] result ->
+                                case Hash.value result of
+                                    Mono.MFunction _ _ [ field ] _ ->
+                                        case Hash.value field of
+                                            Mono.MFunction _ anno _ _ ->
+                                                anno :: acc
+
+                                            _ ->
+                                                acc
+
+                                    _ ->
+                                        acc
 
                             _ ->
                                 acc

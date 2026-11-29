@@ -37,6 +37,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Dict
 import Expect exposing (Expectation)
+import Hash
 import Mlir.Mlir exposing (MlirModule, MlirOp, MlirType(..))
 import TestLogic.Generate.CodeGen.Invariants
     exposing
@@ -131,7 +132,7 @@ returnTypeAfter n monoType =
         case monoType of
             Mono.MFunction _ _ paramTypes result ->
                 if List.length paramTypes <= n then
-                    returnTypeAfter (n - List.length paramTypes) result
+                    returnTypeAfter (n - List.length paramTypes) (Hash.value result)
 
                 else
                     monoType

@@ -82,6 +82,7 @@ import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Data.BitSet as BitSet
 import Dict
 import Expect
+import Hash
 import Kv
 import Test exposing (Test)
 
@@ -445,7 +446,7 @@ papSite argCount calleeTy =
         (List.repeat argCount (Mono.MonoLiteral (Mono.LInt 1) Mono.MInt))
         (case calleeTy of
             Mono.MFunction _ _ _ r ->
-                r
+                Hash.value r
 
             other ->
                 other

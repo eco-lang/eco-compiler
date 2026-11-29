@@ -27,6 +27,7 @@ back, so this module needs nothing from the modules that use it.
 import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Mono as Mono
 import Dict
+import Hash exposing (Hashed)
 
 
 {-| A number naming one resource in one analysis.
@@ -110,7 +111,7 @@ freshRTy ty n =
         Mono.MList _ elemT ->
             let
                 ( elemRty, n1 ) =
-                    freshRTy elemT (n + 1)
+                    freshRTy (Hash.value elemT) (n + 1)
             in
             ( RList n elemRty, n1 )
 
@@ -142,7 +143,7 @@ freshRTy ty n =
 {-| Builds the skeletons of `tys` in order, numbering from `n`, and returns them
 with the next unused number.
 -}
-freshRTyList : List Mono.MonoType -> Int -> ( List RTy, Int )
+freshRTyList : List (Hashed Mono.MonoType) -> Int -> ( List RTy, Int )
 freshRTyList tys n =
     case tys of
         [] ->
@@ -151,7 +152,7 @@ freshRTyList tys n =
         t :: rest ->
             let
                 ( rty, n1 ) =
-                    freshRTy t n
+                    freshRTy (Hash.value t) n
 
                 ( rtys, n2 ) =
                     freshRTyList rest n1
@@ -163,7 +164,7 @@ freshRTyList tys n =
 and returns them, still paired with the field names, with the next unused
 number.
 -}
-freshRTyFields : List ( Name, Mono.MonoType ) -> Int -> ( List ( Name, RTy ), Int )
+freshRTyFields : List ( Name, Hashed Mono.MonoType ) -> Int -> ( List ( Name, RTy ), Int )
 freshRTyFields fields n =
     case fields of
         [] ->
@@ -172,7 +173,7 @@ freshRTyFields fields n =
         ( name, t ) :: rest ->
             let
                 ( rty, n1 ) =
-                    freshRTy t n
+                    freshRTy (Hash.value t) n
 
                 ( rtys, n2 ) =
                     freshRTyFields rest n1

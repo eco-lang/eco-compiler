@@ -76,6 +76,7 @@ import Compiler.MonoOpt.CsePurity as CsePurity
 import Data.BitSet as BitSet exposing (BitSet)
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
+import Hash
 import Set exposing (Set)
 
 
@@ -1101,16 +1102,16 @@ typeTouchesBytes : Mono.MonoType -> Bool
 typeTouchesBytes t =
     case t of
         Mono.MCustom _ (ModuleName.Canonical pkg _) _ args ->
-            pkg == ( "elm", "bytes" ) || List.any typeTouchesBytes args
+            pkg == ( "elm", "bytes" ) || List.any (\child -> typeTouchesBytes (Hash.value child)) args
 
         Mono.MList _ inner ->
-            typeTouchesBytes inner
+            typeTouchesBytes (Hash.value inner)
 
         Mono.MTuple _ items ->
-            List.any typeTouchesBytes (Mono.tupleToList items)
+            List.any (\child -> typeTouchesBytes (Hash.value child)) (Mono.tupleToList items)
 
         Mono.MRecord _ fields ->
-            Dict.foldl (\_ ft acc -> acc || typeTouchesBytes ft) False fields
+            Dict.foldl (\_ ft acc -> acc || typeTouchesBytes (Hash.value ft)) False fields
 
         Mono.MFunction _ _ _ _ ->
             False

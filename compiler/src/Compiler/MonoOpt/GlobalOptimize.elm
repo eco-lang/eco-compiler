@@ -68,6 +68,7 @@ import Compiler.MonoOpt.ReturnArity as MonoReturnArity
 import Compiler.MonoOpt.Staging as Staging
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
+import Hash
 import Set exposing (Set)
 
 
@@ -1431,10 +1432,10 @@ peelStages n t =
                         List.length params
                 in
                 if n >= np then
-                    peelStages (n - np) body
+                    peelStages (n - np) (Hash.value body)
 
                 else
-                    Mono.mFunction anno (List.drop n params) body
+                    Mono.mFunction anno (List.map Hash.value (List.drop n params)) (Hash.value body)
 
             _ ->
                 t

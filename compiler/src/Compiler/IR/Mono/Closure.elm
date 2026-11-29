@@ -50,6 +50,7 @@ import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Mono as Mono
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
+import Hash
 import Set exposing (Set)
 import System.Crash
 
@@ -70,9 +71,9 @@ flattenFunctionType monoType =
         Mono.MFunction _ _ args ret ->
             let
                 ( moreArgs, finalRet ) =
-                    flattenFunctionType ret
+                    flattenFunctionType (Hash.value ret)
             in
-            ( args ++ moreArgs, finalRet )
+            ( List.map Hash.value args ++ moreArgs, finalRet )
 
         _ ->
             ( [], monoType )

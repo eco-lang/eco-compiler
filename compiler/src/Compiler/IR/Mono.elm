@@ -15,7 +15,7 @@ module Compiler.IR.Mono exposing
     , joinAnnotationsChanged, joinCollisionCells, layoutHashOf, layoutMapEmpty, layoutMapFoldl, layoutMapGet
     , layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
     , LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
-    , mCustom, mFunction
+    , hashChild, mCustom, mFunction
     , mList, mRecord, mTuple, monoTypeToDebugString, nodeType, overlayAnnotations
     , recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
     , specHashOf, specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList
@@ -108,7 +108,7 @@ made.
 @docs joinAnnotationsChanged, joinCollisionCells, layoutHashOf, layoutMapEmpty, layoutMapFoldl, layoutMapGet
 @docs layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
 @docs LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
-@docs mCustom, mFunction
+@docs hashChild, mCustom, mFunction
 @docs mList, mRecord, mTuple, monoTypeToDebugString, nodeType, overlayAnnotations
 @docs recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
 @docs specHashOf, specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList
@@ -136,6 +136,7 @@ import Data.HashMap as HashMap
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Eco.Hash
+import Hash exposing (Hashed)
 import Kv exposing (Kv)
 
 
@@ -154,6 +155,12 @@ types of those names.
 types. The `Int` each carries first is its packed hash, described in the
 module docstring, and is correct only in a type built with the matching smart
 constructor (`mList`, `mTuple`, `mRecord`, `mCustom`, `mFunction`).
+
+Every child type of a composite is held as a `Hashed MonoType` (built with
+`hashChild`), so that hashing a node, as a `Kv` key does, reads each child's
+stored hash instead of walking it, and costs only the node's own fields. The
+smart constructors take plain children and wrap them; code that reads a child
+unwraps it with `Hash.value`.
 
 `MTuple` carries its two or three element types in order. `MRecord` carries its field types
 by name; it says nothing about the order or layout of the fields at run time,
@@ -179,11 +186,11 @@ type MonoType
     | MChar
     | MString
     | MUnit
-    | MList Int MonoType
-    | MTuple Int (TupleShape MonoType)
-    | MRecord Int (Dict Name MonoType)
-    | MCustom Int ModuleName.Canonical Name (List MonoType)
-    | MFunction Int LambdaSetAnno (List MonoType) MonoType
+    | MList Int (Hashed MonoType)
+    | MTuple Int (TupleShape (Hashed MonoType))
+    | MRecord Int (Dict Name (Hashed MonoType))
+    | MCustom Int ModuleName.Canonical Name (List (Hashed MonoType))
+    | MFunction Int LambdaSetAnno (List (Hashed MonoType)) (Hashed MonoType)
     | MVar MVarId Constraint
 
 
@@ -514,13 +521,76 @@ annoHash anno =
             List.foldl (\m h -> mixHash h m) 5 members
 
 
+{-| Wraps a child type for a composite node, as `Hash.hashed`. Each of the
+six nullary leaves is wrapped once, in a top-level constant, so wrapping one
+allocates nothing.
+-}
+hashChild : MonoType -> Hashed MonoType
+hashChild t =
+    case t of
+        MInt ->
+            hashedMInt
+
+        MFloat ->
+            hashedMFloat
+
+        MBool ->
+            hashedMBool
+
+        MChar ->
+            hashedMChar
+
+        MString ->
+            hashedMString
+
+        MUnit ->
+            hashedMUnit
+
+        _ ->
+            Hash.hashed t
+
+
+hashedMInt : Hashed MonoType
+hashedMInt =
+    Hash.hashed MInt
+
+
+hashedMFloat : Hashed MonoType
+hashedMFloat =
+    Hash.hashed MFloat
+
+
+hashedMBool : Hashed MonoType
+hashedMBool =
+    Hash.hashed MBool
+
+
+hashedMChar : Hashed MonoType
+hashedMChar =
+    Hash.hashed MChar
+
+
+hashedMString : Hashed MonoType
+hashedMString =
+    Hash.hashed MString
+
+
+hashedMUnit : Hashed MonoType
+hashedMUnit =
+    Hash.hashed MUnit
+
+
 {-| Builds the list type of `inner`, with its packed hash.
 -}
 mList : MonoType -> MonoType
 mList inner =
-    MList
-        (packHashes (mixHash 11 (layoutHashOf inner)) (mixHash 11 (specHashOf inner)))
-        inner
+    Hash.value
+        (Hash.hashed
+            (MList
+                (packHashes (mixHash 11 (layoutHashOf inner)) (mixHash 11 (specHashOf inner)))
+                (hashChild inner)
+            )
+        )
 
 
 {-| Builds the tuple type of `elementTypes`, with its packed hash.
@@ -534,12 +604,16 @@ mTuple shape =
         seed =
             mixHash 12 (tupleArity shape)
     in
-    MTuple
-        (packHashes
-            (List.foldl (\t h -> mixHash h (layoutHashOf t)) seed elementTypes)
-            (List.foldl (\t h -> mixHash h (specHashOf t)) seed elementTypes)
+    Hash.value
+        (Hash.hashed
+            (MTuple
+                (packHashes
+                    (List.foldl (\t h -> mixHash h (layoutHashOf t)) seed elementTypes)
+                    (List.foldl (\t h -> mixHash h (specHashOf t)) seed elementTypes)
+                )
+                (tupleMap hashChild shape)
+            )
         )
-        shape
 
 
 {-| Builds the record type with `fields`, with its packed hash. Only the
@@ -558,7 +632,10 @@ mRecord fields =
                 seed
                 fields
     in
-    MRecord (packHashes (fold layoutHashOf) (fold specHashOf)) fields
+    Hash.value
+        (Hash.hashed
+            (MRecord (packHashes (fold layoutHashOf) (fold specHashOf)) (Dict.map (\_ t -> hashChild t) fields))
+        )
 
 
 {-| Builds the custom type `name` from module `canonical`, applied to `args`,
@@ -586,14 +663,18 @@ mCustom canonical name args =
                 )
                 (List.length args)
     in
-    MCustom
-        (packHashes
-            (List.foldl (\t h -> mixHash h (layoutHashOf t)) seed args)
-            (List.foldl (\t h -> mixHash h (specHashOf t)) seed args)
+    Hash.value
+        (Hash.hashed
+            (MCustom
+                (packHashes
+                    (List.foldl (\t h -> mixHash h (layoutHashOf t)) seed args)
+                    (List.foldl (\t h -> mixHash h (specHashOf t)) seed args)
+                )
+                canonical
+                name
+                (List.map hashChild args)
+            )
         )
-        canonical
-        name
-        args
 
 
 {-| Builds the function stage that takes `args` and returns `ret`, with lambda
@@ -613,14 +694,18 @@ mFunction anno args ret =
         specSeed =
             mixHash (mixHash arity (specHashOf ret)) (annoHash anno)
     in
-    MFunction
-        (packHashes
-            (List.foldl (\t h -> mixHash h (layoutHashOf t)) layoutSeed args)
-            (List.foldl (\t h -> mixHash h (specHashOf t)) specSeed args)
+    Hash.value
+        (Hash.hashed
+            (MFunction
+                (packHashes
+                    (List.foldl (\t h -> mixHash h (layoutHashOf t)) layoutSeed args)
+                    (List.foldl (\t h -> mixHash h (specHashOf t)) specSeed args)
+                )
+                anno
+                (List.map hashChild args)
+                (hashChild ret)
+            )
         )
-        anno
-        args
-        ret
 
 
 {-| Returns whether two types have the same spec key, the key that tells arrows
@@ -680,7 +765,7 @@ eqKeyWith : Bool -> MonoType -> MonoType -> Bool
 eqKeyWith annoSensitive a b =
     case ( a, b ) of
         ( MList _ xa, MList _ xb ) ->
-            eqKeyWith annoSensitive xa xb
+            eqKeyWith annoSensitive (Hash.value xa) (Hash.value xb)
 
         ( MTuple _ xsa, MTuple _ xsb ) ->
             eqKeyList annoSensitive (tupleToList xsa) (tupleToList xsb)
@@ -694,7 +779,7 @@ eqKeyWith annoSensitive a b =
         ( MFunction _ annoA argsA retA, MFunction _ annoB argsB retB ) ->
             (not annoSensitive || annoKeyEq annoA annoB)
                 && eqKeyList annoSensitive argsA argsB
-                && eqKeyWith annoSensitive retA retB
+                && eqKeyWith annoSensitive (Hash.value retA) (Hash.value retB)
 
         _ ->
             let
@@ -733,14 +818,14 @@ annoKeyEq a b =
 {-| Returns whether two type lists have the same length and the same key at
 each position, as `eqKeyWith` decides it.
 -}
-eqKeyList : Bool -> List MonoType -> List MonoType -> Bool
+eqKeyList : Bool -> List (Hashed MonoType) -> List (Hashed MonoType) -> Bool
 eqKeyList annoSensitive xs ys =
     case ( xs, ys ) of
         ( [], [] ) ->
             True
 
         ( x :: restX, y :: restY ) ->
-            eqKeyWith annoSensitive x y && eqKeyList annoSensitive restX restY
+            eqKeyWith annoSensitive (Hash.value x) (Hash.value y) && eqKeyList annoSensitive restX restY
 
         _ ->
             False
@@ -754,7 +839,7 @@ The size test is needed: the lookups only show that the names of `fieldsA` are
 among those of `fieldsB`, and equal sizes make the two sets of names the same.
 
 -}
-eqFieldsBy : (MonoType -> MonoType -> Bool) -> Dict Name MonoType -> Dict Name MonoType -> Bool
+eqFieldsBy : (MonoType -> MonoType -> Bool) -> Dict Name (Hashed MonoType) -> Dict Name (Hashed MonoType) -> Bool
 eqFieldsBy eq fieldsA fieldsB =
     (Dict.size fieldsA == Dict.size fieldsB)
         && Dict.foldl
@@ -762,7 +847,7 @@ eqFieldsBy eq fieldsA fieldsB =
                 ok
                     && (case Dict.get name fieldsB of
                             Just tb ->
-                                eq ta tb
+                                eq (Hash.value ta) (Hash.value tb)
 
                             Nothing ->
                                 False
@@ -1568,16 +1653,16 @@ typeNodesGo monoType budget =
     else
         case monoType of
             MFunction _ _ args result ->
-                typeNodesGoList args (typeNodesGo result (budget - 1))
+                typeNodesGoList args (typeNodesGo (Hash.value result) (budget - 1))
 
             MList _ inner ->
-                typeNodesGo inner (budget - 1)
+                typeNodesGo (Hash.value inner) (budget - 1)
 
             MTuple _ elems ->
                 typeNodesGoList (tupleToList elems) (budget - 1)
 
             MRecord _ fields ->
-                Dict.foldl (\_ t b -> typeNodesGoStep t b) (budget - 1) fields
+                Dict.foldl (\_ t b -> typeNodesGoStep (Hash.value t) b) (budget - 1) fields
 
             MCustom _ _ _ args ->
                 typeNodesGoList args (budget - 1)
@@ -1601,9 +1686,9 @@ typeNodesGoStep t b =
 {-| Returns what is left of budget `b` after counting the nodes of every type in
 `ts`.
 -}
-typeNodesGoList : List MonoType -> Int -> Int
+typeNodesGoList : List (Hashed MonoType) -> Int -> Int
 typeNodesGoList ts b =
-    List.foldl typeNodesGoStep b ts
+    List.foldl (\t acc -> typeNodesGoStep (Hash.value t) acc) b ts
 
 
 {-| Returns the annotation of every arrow in the type, in a fixed order: for a
@@ -1629,19 +1714,19 @@ arrowAnnosGo : MonoType -> List LambdaSetAnno -> List LambdaSetAnno
 arrowAnnosGo monoType acc =
     case monoType of
         MFunction _ anno args result ->
-            arrowAnnosGo result (List.foldl arrowAnnosGo (anno :: acc) args)
+            arrowAnnosGo (Hash.value result) (List.foldl (\t a -> arrowAnnosGo (Hash.value t) a) (anno :: acc) args)
 
         MList _ inner ->
-            arrowAnnosGo inner acc
+            arrowAnnosGo (Hash.value inner) acc
 
         MTuple _ elems ->
-            List.foldl arrowAnnosGo acc (tupleToList elems)
+            List.foldl (\t a -> arrowAnnosGo (Hash.value t) a) acc (tupleToList elems)
 
         MRecord _ fields ->
-            Dict.foldl (\_ t a -> arrowAnnosGo t a) acc fields
+            Dict.foldl (\_ t a -> arrowAnnosGo (Hash.value t) a) acc fields
 
         MCustom _ _ _ args ->
-            List.foldl arrowAnnosGo acc args
+            List.foldl (\t a -> arrowAnnosGo (Hash.value t) a) acc args
 
         _ ->
             acc
@@ -1677,19 +1762,19 @@ collectAnnoGo monoType acc =
                         LPartial ms ->
                             ms ++ acc
             in
-            List.foldl collectAnnoGo (collectAnnoGo result acc1) args
+            List.foldl (\t a -> collectAnnoGo (Hash.value t) a) (collectAnnoGo (Hash.value result) acc1) args
 
         MList _ inner ->
-            collectAnnoGo inner acc
+            collectAnnoGo (Hash.value inner) acc
 
         MTuple _ elems ->
-            List.foldl collectAnnoGo acc (tupleToList elems)
+            List.foldl (\t a -> collectAnnoGo (Hash.value t) a) acc (tupleToList elems)
 
         MRecord _ fields ->
-            Dict.foldl (\_ t a -> collectAnnoGo t a) acc fields
+            Dict.foldl (\_ t a -> collectAnnoGo (Hash.value t) a) acc fields
 
         MCustom _ _ _ args ->
-            List.foldl collectAnnoGo acc args
+            List.foldl (\t a -> collectAnnoGo (Hash.value t) a) acc args
 
         _ ->
             acc
@@ -1769,17 +1854,17 @@ enrichAnnotationsWith merge structural annoSource =
         ( MFunction _ annoA argsA retA, MFunction _ annoB argsB retB ) ->
             if List.length argsA == List.length argsB then
                 mFunction (merge annoA annoB)
-                    (List.map2 (enrichAnnotationsWith merge) argsA argsB)
-                    (enrichAnnotationsWith merge retA retB)
+                    (List.map2 (\a b -> enrichAnnotationsWith merge (Hash.value a) (Hash.value b)) argsA argsB)
+                    (enrichAnnotationsWith merge (Hash.value retA) (Hash.value retB))
 
             else
                 structural
 
         ( MList _ xa, MList _ xb ) ->
-            mList (enrichAnnotationsWith merge xa xb)
+            mList (enrichAnnotationsWith merge (Hash.value xa) (Hash.value xb))
 
         ( MTuple _ xsa, MTuple _ xsb ) ->
-            case tupleMap2 (enrichAnnotationsWith merge) xsa xsb of
+            case tupleMap2 (\a b -> enrichAnnotationsWith merge (Hash.value a) (Hash.value b)) xsa xsb of
                 Just xs ->
                     mTuple xs
 
@@ -1788,14 +1873,14 @@ enrichAnnotationsWith merge structural annoSource =
 
         ( MRecord _ fieldsA, MRecord _ fieldsB ) ->
             if sameFieldKeys fieldsA fieldsB then
-                mRecord (Dict.map (\k ta -> enrichAnnotationsWith merge ta (Maybe.withDefault ta (Dict.get k fieldsB))) fieldsA)
+                mRecord (Dict.map (\k ta -> enrichAnnotationsWith merge (Hash.value ta) (Hash.value (Maybe.withDefault ta (Dict.get k fieldsB)))) fieldsA)
 
             else
                 structural
 
         ( MCustom _ homeA nameA argsA, MCustom _ homeB nameB argsB ) ->
             if homeA == homeB && nameA == nameB && List.length argsA == List.length argsB then
-                mCustom homeA nameA (List.map2 (enrichAnnotationsWith merge) argsA argsB)
+                mCustom homeA nameA (List.map2 (\a b -> enrichAnnotationsWith merge (Hash.value a) (Hash.value b)) argsA argsB)
 
             else
                 structural
@@ -1861,20 +1946,20 @@ hasVarAnno monoType =
                 _ ->
                     False
             )
-                || hasVarAnno result
-                || List.any hasVarAnno args
+                || hasVarAnno (Hash.value result)
+                || List.any (\t -> hasVarAnno (Hash.value t)) args
 
         MList _ inner ->
-            hasVarAnno inner
+            hasVarAnno (Hash.value inner)
 
         MTuple _ elems ->
-            List.any hasVarAnno (tupleToList elems)
+            List.any (\t -> hasVarAnno (Hash.value t)) (tupleToList elems)
 
         MRecord _ fields ->
-            Dict.foldl (\_ t a -> a || hasVarAnno t) False fields
+            Dict.foldl (\_ t a -> a || hasVarAnno (Hash.value t)) False fields
 
         MCustom _ _ _ args ->
-            List.any hasVarAnno args
+            List.any (\t -> hasVarAnno (Hash.value t)) args
 
         _ ->
             False
@@ -1886,19 +1971,19 @@ hasTopAnno : MonoType -> Bool
 hasTopAnno monoType =
     case monoType of
         MFunction _ anno args result ->
-            isTopAnno anno || hasTopAnno result || List.any hasTopAnno args
+            isTopAnno anno || hasTopAnno (Hash.value result) || List.any (\t -> hasTopAnno (Hash.value t)) args
 
         MList _ inner ->
-            hasTopAnno inner
+            hasTopAnno (Hash.value inner)
 
         MTuple _ elems ->
-            List.any hasTopAnno (tupleToList elems)
+            List.any (\t -> hasTopAnno (Hash.value t)) (tupleToList elems)
 
         MRecord _ fields ->
-            Dict.foldl (\_ t a -> a || hasTopAnno t) False fields
+            Dict.foldl (\_ t a -> a || hasTopAnno (Hash.value t)) False fields
 
         MCustom _ _ _ args ->
-            List.any hasTopAnno args
+            List.any (\t -> hasTopAnno (Hash.value t)) args
 
         _ ->
             False
@@ -1936,7 +2021,7 @@ recoverStoredSets joined stored =
                         (\( aj, asx ) ( accL, accN ) ->
                             let
                                 ( a1, n1 ) =
-                                    recoverStoredSets aj asx
+                                    recoverStoredSets (Hash.value aj) (Hash.value asx)
                             in
                             ( a1 :: accL, accN + n1 )
                         )
@@ -1944,19 +2029,19 @@ recoverStoredSets joined stored =
                         (List.map2 Tuple.pair argsJ argsS)
 
                 ( res1, nR ) =
-                    recoverStoredSets resJ resS
+                    recoverStoredSets (Hash.value resJ) (Hash.value resS)
             in
             ( mFunction anno1 args1 res1, n0 + nA + nR )
 
         ( MList _ xj, MList _ xs ) ->
             let
                 ( x1, n ) =
-                    recoverStoredSets xj xs
+                    recoverStoredSets (Hash.value xj) (Hash.value xs)
             in
             ( mList x1, n )
 
         ( MTuple _ xsJ, MTuple _ xsS ) ->
-            case tupleMap2 recoverStoredSets xsJ xsS of
+            case tupleMap2 (\a b -> recoverStoredSets (Hash.value a) (Hash.value b)) xsJ xsS of
                 Just results ->
                     ( mTuple (tupleMap Tuple.first results)
                     , List.sum (List.map Tuple.second (tupleToList results))
@@ -1974,12 +2059,12 @@ recoverStoredSets joined stored =
                                 Just vs ->
                                     let
                                         ( v1, n1 ) =
-                                            recoverStoredSets vj vs
+                                            recoverStoredSets (Hash.value vj) (Hash.value vs)
                                     in
                                     ( Dict.insert k v1 accD, accN + n1 )
 
                                 Nothing ->
-                                    ( Dict.insert k vj accD, accN )
+                                    ( Dict.insert k (Hash.value vj) accD, accN )
                         )
                         ( Dict.empty, 0 )
                         fj
@@ -1993,7 +2078,7 @@ recoverStoredSets joined stored =
                         (\( a, b ) ( accL, accN ) ->
                             let
                                 ( x1, n1 ) =
-                                    recoverStoredSets a b
+                                    recoverStoredSets (Hash.value a) (Hash.value b)
                             in
                             ( x1 :: accL, accN + n1 )
                         )
@@ -2062,24 +2147,24 @@ joinCollisionCells arity ta tb =
                             cellOf (posName depth nested) annoA annoB ++ acc
 
                         accArgs =
-                            List.foldl (\( x, y ) accX -> go 0 True x y accX)
+                            List.foldl (\( x, y ) accX -> go 0 True (Hash.value x) (Hash.value y) accX)
                                 acc1
                                 (List.map2 Tuple.pair argsA argsB)
                     in
-                    go (depth + 1) nested resA resB accArgs
+                    go (depth + 1) nested (Hash.value resA) (Hash.value resB) accArgs
 
                 ( MList _ xa, MList _ xb ) ->
-                    go 0 True xa xb acc
+                    go 0 True (Hash.value xa) (Hash.value xb) acc
 
                 ( MTuple _ xsA, MTuple _ xsB ) ->
-                    List.foldl (\( x, y ) accX -> go 0 True x y accX) acc (List.map2 Tuple.pair (tupleToList xsA) (tupleToList xsB))
+                    List.foldl (\( x, y ) accX -> go 0 True (Hash.value x) (Hash.value y) accX) acc (List.map2 Tuple.pair (tupleToList xsA) (tupleToList xsB))
 
                 ( MRecord _ fa, MRecord _ fb ) ->
                     Dict.foldl
                         (\k va accX ->
                             case Dict.get k fb of
                                 Just vb ->
-                                    go 0 True va vb accX
+                                    go 0 True (Hash.value va) (Hash.value vb) accX
 
                                 Nothing ->
                                     accX
@@ -2088,7 +2173,7 @@ joinCollisionCells arity ta tb =
                         fa
 
                 ( MCustom _ _ _ xsA, MCustom _ _ _ xsB ) ->
-                    List.foldl (\( x, y ) accX -> go 0 True x y accX) acc (List.map2 Tuple.pair xsA xsB)
+                    List.foldl (\( x, y ) accX -> go 0 True (Hash.value x) (Hash.value y) accX) acc (List.map2 Tuple.pair xsA xsB)
 
                 _ ->
                     acc
@@ -2125,19 +2210,19 @@ annoCoverage monoType acc =
                         LPartial _ ->
                             { acc | part = acc.part + 1 }
             in
-            List.foldl annoCoverage (annoCoverage result acc1) args
+            List.foldl (\t a -> annoCoverage (Hash.value t) a) (annoCoverage (Hash.value result) acc1) args
 
         MList _ inner ->
-            annoCoverage inner acc
+            annoCoverage (Hash.value inner) acc
 
         MTuple _ elems ->
-            List.foldl annoCoverage acc (tupleToList elems)
+            List.foldl (\t a -> annoCoverage (Hash.value t) a) acc (tupleToList elems)
 
         MRecord _ fields ->
-            Dict.foldl (\_ t a -> annoCoverage t a) acc fields
+            Dict.foldl (\_ t a -> annoCoverage (Hash.value t) a) acc fields
 
         MCustom _ _ _ args ->
-            List.foldl annoCoverage acc args
+            List.foldl (\t a -> annoCoverage (Hash.value t) a) acc args
 
         _ ->
             acc
@@ -2173,20 +2258,20 @@ hasUnknownAnno monoType =
     case monoType of
         MFunction _ anno args result ->
             isVarAnno anno
-                || List.any hasUnknownAnno args
-                || hasUnknownAnno result
+                || List.any (\t -> hasUnknownAnno (Hash.value t)) args
+                || hasUnknownAnno (Hash.value result)
 
         MList _ inner ->
-            hasUnknownAnno inner
+            hasUnknownAnno (Hash.value inner)
 
         MTuple _ elems ->
-            List.any hasUnknownAnno (tupleToList elems)
+            List.any (\t -> hasUnknownAnno (Hash.value t)) (tupleToList elems)
 
         MRecord _ fields ->
-            Dict.foldl (\_ t acc -> acc || hasUnknownAnno t) False fields
+            Dict.foldl (\_ t acc -> acc || hasUnknownAnno (Hash.value t)) False fields
 
         MCustom _ _ _ args ->
-            List.any hasUnknownAnno args
+            List.any (\t -> hasUnknownAnno (Hash.value t)) args
 
         _ ->
             False
@@ -2226,20 +2311,20 @@ normalizeTopLabels monoType =
                     other ->
                         other
                 )
-                (List.map normalizeTopLabels args)
-                (normalizeTopLabels result)
+                (List.map (\t -> normalizeTopLabels (Hash.value t)) args)
+                (normalizeTopLabels (Hash.value result))
 
         MList _ inner ->
-            mList (normalizeTopLabels inner)
+            mList (normalizeTopLabels (Hash.value inner))
 
         MTuple _ elems ->
-            mTuple (tupleMap normalizeTopLabels elems)
+            mTuple (tupleMap (\t -> normalizeTopLabels (Hash.value t)) elems)
 
         MRecord _ fields ->
-            mRecord (Dict.map (\_ t -> normalizeTopLabels t) fields)
+            mRecord (Dict.map (\_ t -> normalizeTopLabels (Hash.value t)) fields)
 
         MCustom _ home name args ->
-            mCustom home name (List.map normalizeTopLabels args)
+            mCustom home name (List.map (\t -> normalizeTopLabels (Hash.value t)) args)
 
         _ ->
             monoType
@@ -2258,19 +2343,19 @@ widenSets : MonoType -> MonoType
 widenSets monoType =
     case monoType of
         MFunction _ _ args result ->
-            mFunction topWiden (List.map widenSets args) (widenSets result)
+            mFunction topWiden (List.map (\t -> widenSets (Hash.value t)) args) (widenSets (Hash.value result))
 
         MList _ inner ->
-            mList (widenSets inner)
+            mList (widenSets (Hash.value inner))
 
         MTuple _ elems ->
-            mTuple (tupleMap widenSets elems)
+            mTuple (tupleMap (\t -> widenSets (Hash.value t)) elems)
 
         MRecord _ fields ->
-            mRecord (Dict.map (\_ t -> widenSets t) fields)
+            mRecord (Dict.map (\_ t -> widenSets (Hash.value t)) fields)
 
         MCustom _ home name args ->
-            mCustom home name (List.map widenSets args)
+            mCustom home name (List.map (\t -> widenSets (Hash.value t)) args)
 
         _ ->
             monoType
@@ -2287,10 +2372,10 @@ eqLayout : MonoType -> MonoType -> Bool
 eqLayout a b =
     case ( a, b ) of
         ( MFunction _ _ argsA retA, MFunction _ _ argsB retB ) ->
-            eqLayoutList argsA argsB && eqLayout retA retB
+            eqLayoutList argsA argsB && eqLayout (Hash.value retA) (Hash.value retB)
 
         ( MList _ xa, MList _ xb ) ->
-            eqLayout xa xb
+            eqLayout (Hash.value xa) (Hash.value xb)
 
         ( MTuple _ xsa, MTuple _ xsb ) ->
             eqLayoutList (tupleToList xsa) (tupleToList xsb)
@@ -2308,14 +2393,14 @@ eqLayout a b =
 {-| Returns whether two lists of types have the same length and are `eqLayout` at
 each position.
 -}
-eqLayoutList : List MonoType -> List MonoType -> Bool
+eqLayoutList : List (Hashed MonoType) -> List (Hashed MonoType) -> Bool
 eqLayoutList xs ys =
     case ( xs, ys ) of
         ( [], [] ) ->
             True
 
         ( x :: restX, y :: restY ) ->
-            eqLayout x y && eqLayoutList restX restY
+            eqLayout (Hash.value x) (Hash.value y) && eqLayoutList restX restY
 
         _ ->
             False
@@ -2362,19 +2447,19 @@ shallowLayoutKey depth monoType =
                 "I"
 
             MList _ inner ->
-                "L(" ++ shallowLayoutKey (depth - 1) inner ++ ")"
+                "L(" ++ shallowLayoutKey (depth - 1) (Hash.value inner) ++ ")"
 
             MTuple _ elems ->
-                "T" ++ String.fromInt (tupleArity elems) ++ "(" ++ String.join "," (List.map (shallowLayoutKey (depth - 1)) (tupleToList elems)) ++ ")"
+                "T" ++ String.fromInt (tupleArity elems) ++ "(" ++ String.join "," (List.map (\t -> shallowLayoutKey (depth - 1) (Hash.value t)) (tupleToList elems)) ++ ")"
 
             MRecord _ fields ->
                 "R" ++ String.fromInt (Dict.size fields) ++ "(" ++ String.join "," (Dict.keys fields) ++ ")"
 
             MCustom _ _ name args ->
-                "X" ++ name ++ String.fromInt (List.length args) ++ "(" ++ String.join "," (List.map (shallowLayoutKey (depth - 1)) args) ++ ")"
+                "X" ++ name ++ String.fromInt (List.length args) ++ "(" ++ String.join "," (List.map (\t -> shallowLayoutKey (depth - 1) (Hash.value t)) args) ++ ")"
 
             MFunction _ _ args ret ->
-                "A" ++ String.fromInt (List.length args) ++ "(" ++ String.join "," (List.map (shallowLayoutKey (depth - 1)) args) ++ "->" ++ shallowLayoutKey (depth - 1) ret ++ ")"
+                "A" ++ String.fromInt (List.length args) ++ "(" ++ String.join "," (List.map (\t -> shallowLayoutKey (depth - 1) (Hash.value t)) args) ++ "->" ++ shallowLayoutKey (depth - 1) (Hash.value ret) ++ ")"
 
 
 {-| Returns the annotation on the type's outermost arrow, or `topLegacy` for a type
@@ -2421,23 +2506,23 @@ joinAnnotationsChanged a b =
                             joinListChanged argsA argsB
 
                         ( retChanged, ret ) =
-                            joinAnnotationsChanged retA retB
+                            joinAnnotationsChanged (Hash.value retA) (Hash.value retB)
                     in
                     if annoCovers annoA annoB then
                         if argsChanged || retChanged then
-                            ( True, mFunction annoA args ret )
+                            ( True, mFunction annoA (List.map Hash.value args) ret )
 
                         else
                             ( False, a )
 
                     else
-                        ( True, mFunction (unionAnno annoA annoB) args ret )
+                        ( True, mFunction (unionAnno annoA annoB) (List.map Hash.value args) ret )
 
                 else
                     joinWidened a
 
             ( MList _ xa, MList _ xb ) ->
-                case joinAnnotationsChanged xa xb of
+                case joinAnnotationsChanged (Hash.value xa) (Hash.value xb) of
                     ( True, x ) ->
                         ( True, mList x )
 
@@ -2445,7 +2530,7 @@ joinAnnotationsChanged a b =
                         ( False, a )
 
             ( MTuple _ xsa, MTuple _ xsb ) ->
-                case tupleMap2 joinAnnotationsChanged xsa xsb of
+                case tupleMap2 (\x y -> joinAnnotationsChanged (Hash.value x) (Hash.value y)) xsa xsb of
                     Just results ->
                         if List.any Tuple.first (tupleToList results) then
                             ( True, mTuple (tupleMap Tuple.second results) )
@@ -2460,7 +2545,7 @@ joinAnnotationsChanged a b =
                 if sameFieldKeys fieldsA fieldsB then
                     case joinFieldsChanged fieldsA fieldsB of
                         ( True, fields ) ->
-                            ( True, mRecord fields )
+                            ( True, mRecord (Dict.map (\_ t -> Hash.value t) fields) )
 
                         ( False, _ ) ->
                             ( False, a )
@@ -2472,7 +2557,7 @@ joinAnnotationsChanged a b =
                 if homeA == homeB && nameA == nameB && List.length argsA == List.length argsB then
                     case joinListChanged argsA argsB of
                         ( True, args ) ->
-                            ( True, mCustom homeA nameA args )
+                            ( True, mCustom homeA nameA (List.map Hash.value args) )
 
                         ( False, _ ) ->
                             ( False, a )
@@ -2506,7 +2591,7 @@ whether any element changed. When none did, the list returned is `xsA` itself.
 The lists are meant to have the same length; the walk stops at the end of the
 shorter.
 -}
-joinListChanged : List MonoType -> List MonoType -> ( Bool, List MonoType )
+joinListChanged : List (Hashed MonoType) -> List (Hashed MonoType) -> ( Bool, List (Hashed MonoType) )
 joinListChanged xsA xsB =
     joinListChangedHelp xsA xsB xsA False []
 
@@ -2514,15 +2599,23 @@ joinListChanged xsA xsB =
 {-| Does the work of `joinListChanged`: `acc` holds the joined elements so far in
 reverse, and `original` is returned when no element changed.
 -}
-joinListChangedHelp : List MonoType -> List MonoType -> List MonoType -> Bool -> List MonoType -> ( Bool, List MonoType )
+joinListChangedHelp : List (Hashed MonoType) -> List (Hashed MonoType) -> List (Hashed MonoType) -> Bool -> List (Hashed MonoType) -> ( Bool, List (Hashed MonoType) )
 joinListChangedHelp remA remB original anyChanged acc =
     case ( remA, remB ) of
         ( x :: restA, y :: restB ) ->
             let
                 ( changed, joined ) =
-                    joinAnnotationsChanged x y
+                    joinAnnotationsChanged (Hash.value x) (Hash.value y)
+
+                -- An unchanged element is `==` to `x`, so `x` is kept and not wrapped again.
+                joinedChild =
+                    if changed then
+                        hashChild joined
+
+                    else
+                        x
             in
-            joinListChangedHelp restA restB original (anyChanged || changed) (joined :: acc)
+            joinListChangedHelp restA restB original (anyChanged || changed) (joinedChild :: acc)
 
         _ ->
             if anyChanged then
@@ -2537,16 +2630,16 @@ paired with whether any field changed. Changed fields are inserted into
 `fieldsA`, and when none changed the map returned is `fieldsA` itself. A field
 missing from `fieldsB` is joined with itself.
 -}
-joinFieldsChanged : Dict Name MonoType -> Dict Name MonoType -> ( Bool, Dict Name MonoType )
+joinFieldsChanged : Dict Name (Hashed MonoType) -> Dict Name (Hashed MonoType) -> ( Bool, Dict Name (Hashed MonoType) )
 joinFieldsChanged fieldsA fieldsB =
     let
         fold key ta accPair =
             let
                 ( changed, joined ) =
-                    joinAnnotationsChanged ta (Maybe.withDefault ta (Dict.get key fieldsB))
+                    joinAnnotationsChanged (Hash.value ta) (Hash.value (Maybe.withDefault ta (Dict.get key fieldsB)))
             in
             if changed then
-                ( True, Dict.insert key joined (Tuple.second accPair) )
+                ( True, Dict.insert key (hashChild joined) (Tuple.second accPair) )
 
             else
                 accPair
@@ -2659,10 +2752,10 @@ overlayAnnotationsChanged structural annoSource =
                             overlayListChanged argsA argsB
 
                         ( retChanged, ret ) =
-                            overlayAnnotationsChanged retA retB
+                            overlayAnnotationsChanged (Hash.value retA) (Hash.value retB)
                     in
                     if argsChanged || retChanged || annoA /= annoB then
-                        ( True, mFunction annoB args ret )
+                        ( True, mFunction annoB (List.map Hash.value args) ret )
 
                     else
                         ( False, structural )
@@ -2671,7 +2764,7 @@ overlayAnnotationsChanged structural annoSource =
                     ( False, structural )
 
             ( MList _ xa, MList _ xb ) ->
-                case overlayAnnotationsChanged xa xb of
+                case overlayAnnotationsChanged (Hash.value xa) (Hash.value xb) of
                     ( True, x ) ->
                         ( True, mList x )
 
@@ -2679,7 +2772,7 @@ overlayAnnotationsChanged structural annoSource =
                         ( False, structural )
 
             ( MTuple _ xsa, MTuple _ xsb ) ->
-                case tupleMap2 overlayAnnotationsChanged xsa xsb of
+                case tupleMap2 (\x y -> overlayAnnotationsChanged (Hash.value x) (Hash.value y)) xsa xsb of
                     Just results ->
                         if List.any Tuple.first (tupleToList results) then
                             ( True, mTuple (tupleMap Tuple.second results) )
@@ -2694,7 +2787,7 @@ overlayAnnotationsChanged structural annoSource =
                 if sameFieldKeys fieldsA fieldsB then
                     case overlayFieldsChanged fieldsA fieldsB of
                         ( True, fields ) ->
-                            ( True, mRecord fields )
+                            ( True, mRecord (Dict.map (\_ t -> Hash.value t) fields) )
 
                         ( False, _ ) ->
                             ( False, structural )
@@ -2706,7 +2799,7 @@ overlayAnnotationsChanged structural annoSource =
                 if homeA == homeB && nameA == nameB && List.length argsA == List.length argsB then
                     case overlayListChanged argsA argsB of
                         ( True, args ) ->
-                            ( True, mCustom homeA nameA args )
+                            ( True, mCustom homeA nameA (List.map Hash.value args) )
 
                         ( False, _ ) ->
                             ( False, structural )
@@ -2722,19 +2815,27 @@ overlayAnnotationsChanged structural annoSource =
 whether any element changed. When none did, the list returned is `xsA` itself.
 Elements of `xsA` beyond the end of `xsB` are kept as they are.
 -}
-overlayListChanged : List MonoType -> List MonoType -> ( Bool, List MonoType )
+overlayListChanged : List (Hashed MonoType) -> List (Hashed MonoType) -> ( Bool, List (Hashed MonoType) )
 overlayListChanged xsA xsB =
     case ( xsA, xsB ) of
         ( x :: ra, y :: rb ) ->
             let
                 ( c1, x1 ) =
-                    overlayAnnotationsChanged x y
+                    overlayAnnotationsChanged (Hash.value x) (Hash.value y)
 
                 ( c2, rest ) =
                     overlayListChanged ra rb
+
+                -- An unchanged element is `x` itself, so it is kept and not wrapped again.
+                overlaidChild =
+                    if c1 then
+                        hashChild x1
+
+                    else
+                        x
             in
             if c1 || c2 then
-                ( True, x1 :: rest )
+                ( True, overlaidChild :: rest )
 
             else
                 ( False, xsA )
@@ -2747,16 +2848,16 @@ overlayListChanged xsA xsB =
 paired with whether any field changed. Changed fields are inserted into
 `fieldsA`, and when none changed the map returned is `fieldsA` itself.
 -}
-overlayFieldsChanged : Dict Name MonoType -> Dict Name MonoType -> ( Bool, Dict Name MonoType )
+overlayFieldsChanged : Dict Name (Hashed MonoType) -> Dict Name (Hashed MonoType) -> ( Bool, Dict Name (Hashed MonoType) )
 overlayFieldsChanged fieldsA fieldsB =
     let
         fold key ta accPair =
             let
                 ( changed, overlaid ) =
-                    overlayAnnotationsChanged ta (Maybe.withDefault ta (Dict.get key fieldsB))
+                    overlayAnnotationsChanged (Hash.value ta) (Hash.value (Maybe.withDefault ta (Dict.get key fieldsB)))
             in
             if changed then
-                ( True, Dict.insert key overlaid (Tuple.second accPair) )
+                ( True, Dict.insert key (hashChild overlaid) (Tuple.second accPair) )
 
             else
                 accPair
@@ -2916,19 +3017,19 @@ typeHasResidualNumber isNumber monoType =
                     isNumber mvarId
 
         MList _ inner ->
-            typeHasResidualNumber isNumber inner
+            typeHasResidualNumber isNumber (Hash.value inner)
 
         MTuple _ elems ->
             anyResidualNumber isNumber (tupleToList elems)
 
         MRecord _ fields ->
-            Dict.foldl (\_ t acc -> acc || typeHasResidualNumber isNumber t) False fields
+            Dict.foldl (\_ t acc -> acc || typeHasResidualNumber isNumber (Hash.value t)) False fields
 
         MCustom _ _ _ args ->
             anyResidualNumber isNumber args
 
         MFunction _ _ args result ->
-            anyResidualNumber isNumber args || typeHasResidualNumber isNumber result
+            anyResidualNumber isNumber args || typeHasResidualNumber isNumber (Hash.value result)
 
         _ ->
             False
@@ -2936,14 +3037,14 @@ typeHasResidualNumber isNumber monoType =
 
 {-| Returns whether any type in `xs` contains a residual number variable.
 -}
-anyResidualNumber : (MVarId -> Bool) -> List MonoType -> Bool
+anyResidualNumber : (MVarId -> Bool) -> List (Hashed MonoType) -> Bool
 anyResidualNumber isNumber xs =
     case xs of
         [] ->
             False
 
         x :: rest ->
-            typeHasResidualNumber isNumber x || anyResidualNumber isNumber rest
+            typeHasResidualNumber isNumber (Hash.value x) || anyResidualNumber isNumber rest
 
 
 {-| Returns the type with its residual number variables replaced by `MInt`, as
@@ -2961,19 +3062,19 @@ resolveNumberTypeRebuild isNumber monoType =
             MInt
 
         MList _ inner ->
-            mList (resolveNumberType isNumber inner)
+            mList (resolveNumberType isNumber (Hash.value inner))
 
         MTuple _ elems ->
-            mTuple (tupleMap (resolveNumberType isNumber) elems)
+            mTuple (tupleMap (\t -> resolveNumberType isNumber (Hash.value t)) elems)
 
         MRecord _ fields ->
-            mRecord (Dict.map (\_ t -> resolveNumberType isNumber t) fields)
+            mRecord (Dict.map (\_ t -> resolveNumberType isNumber (Hash.value t)) fields)
 
         MCustom _ home name args ->
-            mCustom home name (List.map (resolveNumberType isNumber) args)
+            mCustom home name (List.map (\t -> resolveNumberType isNumber (Hash.value t)) args)
 
         MFunction _ anno args result ->
-            mFunction anno (List.map (resolveNumberType isNumber) args) (resolveNumberType isNumber result)
+            mFunction anno (List.map (\t -> resolveNumberType isNumber (Hash.value t)) args) (resolveNumberType isNumber (Hash.value result))
 
         _ ->
             monoType
@@ -2987,7 +3088,7 @@ resultTypeOf : MonoType -> MonoType
 resultTypeOf monoType =
     case monoType of
         MFunction _ _ _ result ->
-            resultTypeOf result
+            resultTypeOf (Hash.value result)
 
         _ ->
             monoType
@@ -3002,16 +3103,16 @@ containsAnyMVar monoType =
             True
 
         MList _ t ->
-            containsAnyMVar t
+            containsAnyMVar (Hash.value t)
 
         MFunction _ _ args result ->
-            containsAnyMVarList args || containsAnyMVar result
+            containsAnyMVarList args || containsAnyMVar (Hash.value result)
 
         MTuple _ elems ->
             containsAnyMVarList (tupleToList elems)
 
         MRecord _ fields ->
-            Dict.foldl (\_ t acc -> acc || containsAnyMVar t) False fields
+            Dict.foldl (\_ t acc -> acc || containsAnyMVar (Hash.value t)) False fields
 
         MCustom _ _ _ args ->
             containsAnyMVarList args
@@ -3022,14 +3123,14 @@ containsAnyMVar monoType =
 
 {-| Returns whether any type in `types` contains an `MVar`.
 -}
-containsAnyMVarList : List MonoType -> Bool
+containsAnyMVarList : List (Hashed MonoType) -> Bool
 containsAnyMVarList types =
     case types of
         [] ->
             False
 
         t :: rest ->
-            containsAnyMVar t || containsAnyMVarList rest
+            containsAnyMVar (Hash.value t) || containsAnyMVarList rest
 
 
 {-| The identity of one closure: the module its code belongs to and a number that
@@ -3362,26 +3463,26 @@ payloadSchema monoType =
             "u"
 
         MList _ element ->
-            "L" ++ payloadSchema element
+            "L" ++ payloadSchema (Hash.value element)
 
         MTuple _ shape ->
-            "(" ++ String.concat (List.map payloadSchema (tupleToList shape)) ++ ")"
+            "(" ++ String.concat (List.map (\t -> payloadSchema (Hash.value t)) (tupleToList shape)) ++ ")"
 
         MRecord _ fields ->
             "{"
                 ++ String.concat
                     (List.map
-                        (\( name, fieldType ) -> String.fromInt (String.length name) ++ ":" ++ name ++ payloadSchema fieldType)
+                        (\( name, fieldType ) -> String.fromInt (String.length name) ++ ":" ++ name ++ payloadSchema (Hash.value fieldType))
                         (Dict.toList fields)
                     )
                 ++ "}"
 
         MCustom _ home name [ arg ] ->
             if home == ModuleName.maybe && name == "Maybe" then
-                "M" ++ payloadSchema arg
+                "M" ++ payloadSchema (Hash.value arg)
 
             else if home == ModuleName.array && name == "Array" then
-                "A" ++ payloadSchema arg
+                "A" ++ payloadSchema (Hash.value arg)
 
             else
                 "v"
@@ -3398,11 +3499,12 @@ JSON, and the flags type's descriptor otherwise.
 flagsSchema : Bool -> MonoType -> String
 flagsSchema fromJson decoderType =
     case ( fromJson, decoderType ) of
-        ( True, MCustom _ _ _ [ MUnit ] ) ->
-            "v"
-
         ( True, MCustom _ _ _ [ flags ] ) ->
-            payloadSchema flags
+            if Hash.value flags == MUnit then
+                "v"
+
+            else
+                payloadSchema (Hash.value flags)
 
         _ ->
             "v"
@@ -3427,7 +3529,7 @@ portCarriesBytes incoming paramType =
     if incoming then
         case paramType of
             MFunction _ _ (arg :: _) _ ->
-                isBytes arg
+                isBytes (Hash.value arg)
 
             _ ->
                 False
@@ -3936,7 +4038,7 @@ toComparableFragments annoSensitive mt tail =
                     "I" :: tail
 
         MList _ inner ->
-            "L(" :: toComparableFragments annoSensitive inner (")" :: tail)
+            "L(" :: toComparableFragments annoSensitive (Hash.value inner) (")" :: tail)
 
         MTuple _ elementTypes ->
             "T"
@@ -3947,7 +4049,7 @@ toComparableFragments annoSensitive mt tail =
         MRecord _ fields ->
             "R("
                 :: Dict.foldl
-                    (\name ty acc -> name :: toComparableFragments annoSensitive ty acc)
+                    (\name ty acc -> name :: toComparableFragments annoSensitive (Hash.value ty) acc)
                     (")" :: tail)
                     fields
 
@@ -3990,20 +4092,20 @@ toComparableFragments annoSensitive mt tail =
             annoKey
                 :: toComparableFragmentsRev annoSensitive
                     args
-                    ("->" :: toComparableFragments annoSensitive ret (")" :: tail))
+                    ("->" :: toComparableFragments annoSensitive (Hash.value ret) (")" :: tail))
 
 
 {-| Returns the pieces for each type in `types`, the last type first, put in front
 of `tail`.
 -}
-toComparableFragmentsRev : Bool -> List MonoType -> List String -> List String
+toComparableFragmentsRev : Bool -> List (Hashed MonoType) -> List String -> List String
 toComparableFragmentsRev annoSensitive types tail =
     case types of
         [] ->
             tail
 
         ty :: rest ->
-            toComparableFragmentsRev annoSensitive rest (toComparableFragments annoSensitive ty tail)
+            toComparableFragmentsRev annoSensitive rest (toComparableFragments annoSensitive (Hash.value ty) tail)
 
 
 
@@ -4031,7 +4133,7 @@ stageParamTypes : MonoType -> List MonoType
 stageParamTypes monoType =
     case monoType of
         MFunction _ _ argTypes _ ->
-            argTypes
+            List.map Hash.value argTypes
 
         _ ->
             []
@@ -4047,7 +4149,7 @@ stageReturnType : MonoType -> MonoType
 stageReturnType monoType =
     case monoType of
         MFunction _ _ _ result ->
-            result
+            Hash.value result
 
         other ->
             other
@@ -4062,9 +4164,9 @@ decomposeFunctionType monoType =
         MFunction _ _ argTypes result ->
             let
                 ( nestedArgs, finalResult ) =
-                    decomposeFunctionType result
+                    decomposeFunctionType (Hash.value result)
             in
-            ( argTypes ++ nestedArgs, finalResult )
+            ( List.map Hash.value argTypes ++ nestedArgs, finalResult )
 
         other ->
             ( [], other )
@@ -4089,10 +4191,10 @@ peelArgs k monoType =
                         List.length argTypes
                 in
                 if k >= p then
-                    peelArgs (k - p) result
+                    peelArgs (k - p) (Hash.value result)
 
                 else
-                    mFunction anno (List.drop k argTypes) result
+                    mFunction anno (List.map Hash.value (List.drop k argTypes)) (Hash.value result)
 
             other ->
                 other

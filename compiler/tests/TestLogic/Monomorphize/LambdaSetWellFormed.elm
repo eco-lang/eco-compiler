@@ -53,6 +53,7 @@ import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
 import Dict
 import Expect exposing (Expectation)
+import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
@@ -263,19 +264,19 @@ annosOf : Mono.MonoType -> List Mono.LambdaSetAnno
 annosOf t =
     case t of
         Mono.MFunction _ anno args ret ->
-            anno :: (List.concatMap annosOf args ++ annosOf ret)
+            anno :: (List.concatMap (\arg -> annosOf (Hash.value arg)) args ++ annosOf (Hash.value ret))
 
         Mono.MList _ el ->
-            annosOf el
+            annosOf (Hash.value el)
 
         Mono.MTuple _ els ->
-            List.concatMap annosOf (Mono.tupleToList els)
+            List.concatMap (\el -> annosOf (Hash.value el)) (Mono.tupleToList els)
 
         Mono.MRecord _ fields ->
-            Dict.foldl (\_ ft acc -> annosOf ft ++ acc) [] fields
+            Dict.foldl (\_ ft acc -> annosOf (Hash.value ft) ++ acc) [] fields
 
         Mono.MCustom _ _ _ args ->
-            List.concatMap annosOf args
+            List.concatMap (\arg -> annosOf (Hash.value arg)) args
 
         _ ->
             []

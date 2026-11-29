@@ -67,6 +67,7 @@ import Compiler.MonoOpt.ListCombinators as ListCombinators
 import Data.BitSet as BitSet
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
+import Hash
 import Set exposing (Set)
 
 
@@ -491,7 +492,7 @@ resultElemKind : Mono.MonoType -> Int
 resultElemKind specType =
     case specType of
         Mono.MFunction _ _ _ result ->
-            kindOfElement result
+            kindOfElement (Hash.value result)
 
         _ ->
             0
@@ -741,7 +742,7 @@ resultKindOfCallback : Mono.MonoType -> Int
 resultKindOfCallback callbackType =
     case callbackType of
         Mono.MFunction _ _ _ result ->
-            kindOf result
+            kindOf (Hash.value result)
 
         _ ->
             0
@@ -1214,19 +1215,19 @@ arrowAnnos : Mono.MonoType -> List Mono.LambdaSetAnno
 arrowAnnos ty =
     case ty of
         Mono.MFunction _ anno params result ->
-            anno :: (List.concatMap arrowAnnos params ++ arrowAnnos result)
+            anno :: (List.concatMap (\t -> arrowAnnos (Hash.value t)) params ++ arrowAnnos (Hash.value result))
 
         Mono.MList _ elem ->
-            arrowAnnos elem
+            arrowAnnos (Hash.value elem)
 
         Mono.MTuple _ elems ->
-            List.concatMap arrowAnnos (Mono.tupleToList elems)
+            List.concatMap (\t -> arrowAnnos (Hash.value t)) (Mono.tupleToList elems)
 
         Mono.MRecord _ fields ->
-            Dict.foldl (\_ fieldTy acc -> arrowAnnos fieldTy ++ acc) [] fields
+            Dict.foldl (\_ fieldTy acc -> arrowAnnos (Hash.value fieldTy) ++ acc) [] fields
 
         Mono.MCustom _ _ _ args ->
-            List.concatMap arrowAnnos args
+            List.concatMap (\t -> arrowAnnos (Hash.value t)) args
 
         Mono.MVar _ _ ->
             [ Mono.topSynth ]
@@ -1516,7 +1517,7 @@ kindOfElement : Mono.MonoType -> Int
 kindOfElement ty =
     case ty of
         Mono.MList _ elemType ->
-            kindOf elemType
+            kindOf (Hash.value elemType)
 
         _ ->
             0

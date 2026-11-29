@@ -80,6 +80,7 @@ import Compiler.Type.Type as Type
 import Compiler.Type.Unify as Unify
 import Compiler.Type.UnionFind as UF
 import Dict
+import Hash exposing (Hashed)
 import Kv exposing (Kv)
 import Maybe.Extra as Maybe
 
@@ -771,7 +772,7 @@ monoTypeToVarC lssOn monoType es =
         Mono.MList _ inner ->
             let
                 ( p, es1 ) =
-                    monoTypeToVarC lssOn inner es
+                    monoTypeToVarC lssOn (Hash.value inner) es
             in
             structE (Vars.App1 ModuleName.list "List" [ p ]) es1
 
@@ -780,23 +781,23 @@ monoTypeToVarC lssOn monoType es =
                 Mono.T2 a b ->
                     let
                         ( pa, es1 ) =
-                            monoTypeToVarC lssOn a es
+                            monoTypeToVarC lssOn (Hash.value a) es
 
                         ( pb, es2 ) =
-                            monoTypeToVarC lssOn b es1
+                            monoTypeToVarC lssOn (Hash.value b) es1
                     in
                     structE (Vars.Tuple1 pa pb Nothing) es2
 
                 Mono.T3 a b c ->
                     let
                         ( pa, es1 ) =
-                            monoTypeToVarC lssOn a es
+                            monoTypeToVarC lssOn (Hash.value a) es
 
                         ( pb, es2 ) =
-                            monoTypeToVarC lssOn b es1
+                            monoTypeToVarC lssOn (Hash.value b) es1
 
                         ( pc, es3 ) =
-                            monoTypeToVarC lssOn c es2
+                            monoTypeToVarC lssOn (Hash.value c) es2
                     in
                     structE (Vars.Tuple1 pa pb (Just pc)) es3
 
@@ -821,7 +822,7 @@ monoTypeToVarC lssOn monoType es =
             -- One arrow per argument, built from the result outwards.
             let
                 ( pResult, es1 ) =
-                    monoTypeToVarC lssOn result es
+                    monoTypeToVarC lssOn (Hash.value result) es
             in
             if lssOn then
                 let
@@ -856,7 +857,7 @@ monoTypeToVarC lssOn monoType es =
                     (\argType ( accPoint, esA ) ->
                         let
                             ( pa, esA1 ) =
-                                monoTypeToVarC lssOn argType esA
+                                monoTypeToVarC lssOn (Hash.value argType) esA
 
                             ( pSet, esA2 ) =
                                 mintSlot esA1
@@ -871,7 +872,7 @@ monoTypeToVarC lssOn monoType es =
                     (\argType ( accPoint, esA ) ->
                         let
                             ( pa, esA1 ) =
-                                monoTypeToVarC lssOn argType esA
+                                monoTypeToVarC lssOn (Hash.value argType) esA
                         in
                         structE (Vars.Fun1 pa accPoint) esA1
                     )
@@ -887,7 +888,7 @@ monoTypeToVarC lssOn monoType es =
 
 {-| Encodes each type in order, returning their Points.
 -}
-monoListToVarC : Bool -> List Mono.MonoType -> EncodeState -> ( List Vars.Variable, EncodeState )
+monoListToVarC : Bool -> List (Hashed Mono.MonoType) -> EncodeState -> ( List Vars.Variable, EncodeState )
 monoListToVarC lssOn types es =
     case types of
         [] ->
@@ -896,7 +897,7 @@ monoListToVarC lssOn types es =
         t :: rest ->
             let
                 ( p, es1 ) =
-                    monoTypeToVarC lssOn t es
+                    monoTypeToVarC lssOn (Hash.value t) es
 
                 ( ps, es2 ) =
                     monoListToVarC lssOn rest es1
@@ -906,13 +907,13 @@ monoListToVarC lssOn types es =
 
 {-| Encodes each record field's type, returning the field Points by name.
 -}
-recordFieldPointsC : Bool -> List ( String, Mono.MonoType ) -> EncodeState -> ( Dict.Dict String Vars.Variable, EncodeState )
+recordFieldPointsC : Bool -> List ( String, Hashed Mono.MonoType ) -> EncodeState -> ( Dict.Dict String Vars.Variable, EncodeState )
 recordFieldPointsC lssOn fields es =
     List.foldl
         (\( k, t ) ( acc, esA ) ->
             let
                 ( pt, esA1 ) =
-                    monoTypeToVarC lssOn t esA
+                    monoTypeToVarC lssOn (Hash.value t) esA
             in
             ( Dict.insert k pt acc, esA1 )
         )
@@ -3134,7 +3135,7 @@ zonkRecordExtC superTable revMemo ext c0 =
         ( mt, c1 ) ->
             case mt of
                 Mono.MRecord _ fields ->
-                    ( fields, c1 )
+                    ( Dict.map (\_ t -> Hash.value t) fields, c1 )
 
                 _ ->
                     ( Dict.empty, c1 )
@@ -3555,7 +3556,7 @@ classifyRecordExt topKind s aliasSubst maybeExtension =
                 ( mt, s1 ) ->
                     case mt of
                         Mono.MRecord _ baseFields ->
-                            ( baseFields, s1 )
+                            ( Dict.map (\_ t -> Hash.value t) baseFields, s1 )
 
                         _ ->
                             ( Dict.empty, s1 )

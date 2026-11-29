@@ -15,6 +15,7 @@ decide where the arguments of one stage end and the next begin.
 -}
 
 import Compiler.IR.Mono as Mono
+import Hash
 
 
 {-| Returns the stage arities of `monoType`, outermost stage first, or `[]` when
@@ -30,7 +31,7 @@ collectStageArities : Mono.MonoType -> List Int
 collectStageArities monoType =
     case monoType of
         Mono.MFunction _ _ paramTypes resultType ->
-            List.length paramTypes :: collectStageArities resultType
+            List.length paramTypes :: collectStageArities (Hash.value resultType)
 
         _ ->
             []

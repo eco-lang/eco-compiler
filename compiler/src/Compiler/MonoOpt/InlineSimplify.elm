@@ -94,6 +94,7 @@ import Data.BitSet as BitSet exposing (BitSet)
 import Data.Graph as Graph
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
+import Hash
 import Kv exposing (Kv)
 import Set
 
@@ -837,7 +838,7 @@ raiseOne specId info body cty defTy =
                             let
                                 freshParams =
                                     List.indexedMap
-                                        (\i ty -> ( "_h62ar" ++ String.fromInt specId ++ "_" ++ String.fromInt i, ty ))
+                                        (\i ty -> ( "_h62ar" ++ String.fromInt specId ++ "_" ++ String.fromInt i, Hash.value ty ))
                                         stageTys
 
                                 argRefs =
@@ -853,7 +854,7 @@ raiseOne specId info body cty defTy =
                                             , closureKind = Nothing
                                             , captureAbi = Nothing
                                         }
-                                        (MonoCall region body argRefs retTy Mono.defaultCallInfo)
+                                        (MonoCall region body argRefs (Hash.value retTy) Mono.defaultCallInfo)
                                         ctyFlat
                                     )
                                     defTyFlat
@@ -876,8 +877,13 @@ arrow's lambda-set annotation; the inner arrow's is dropped.
 flattenArrowOnce : Mono.MonoType -> Maybe Mono.MonoType
 flattenArrowOnce ty =
     case ty of
-        Mono.MFunction _ anno stage1 (Mono.MFunction _ _ stage2 ret) ->
-            Just (Mono.mFunction anno (stage1 ++ stage2) ret)
+        Mono.MFunction _ anno stage1 inner ->
+            case Hash.value inner of
+                Mono.MFunction _ _ stage2 ret ->
+                    Just (Mono.mFunction anno (List.map Hash.value (stage1 ++ stage2)) (Hash.value ret))
+
+                _ ->
+                    Nothing
 
         _ ->
             Nothing
@@ -2101,7 +2107,7 @@ flatArrowArity : Mono.MonoType -> Int
 flatArrowArity t =
     case t of
         Mono.MFunction _ _ argTys ret ->
-            List.length argTys + flatArrowArity ret
+            List.length argTys + flatArrowArity (Hash.value ret)
 
         _ ->
             0

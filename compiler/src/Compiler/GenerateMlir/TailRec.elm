@@ -58,6 +58,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.LocalOpt.Typed.DecisionTree as DT
 import Data.NonEmptyList as NE
 import Dict
+import Hash
 import Kv
 import Mlir.Mlir exposing (MlirOp, MlirRegion(..), MlirType(..))
 import OrderedDict
@@ -481,7 +482,7 @@ planParamGroups ctx paramPairs paramMonoTypes body =
                     Mono.MTuple _ ts ->
                         let
                             layout =
-                                Types.computeTupleLayout ts
+                                Types.computeTupleLayout (Mono.tupleMap Hash.value ts)
                         in
                         gated (Mono.tupleContainerKind ts)
                             (Ctx.SplitTuple layout)

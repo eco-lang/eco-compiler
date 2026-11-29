@@ -81,6 +81,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
+import Hash exposing (Hashed)
 
 
 
@@ -1365,7 +1366,7 @@ stampCall : Dict Int MemberInfo -> StampCtx -> Region -> Mono.MonoExpr -> List M
 stampCall index ctx region func args resultType callInfo =
     case Mono.typeOf func of
         Mono.MFunction _ (Mono.LSet [ m ]) fargs fret ->
-            stampSingletonCall index ctx region func args resultType callInfo m fargs fret
+            stampSingletonCall index ctx region func args resultType callInfo m (List.map Hash.value fargs) (Hash.value fret)
 
         calleeType ->
             stampUnresolvedCall index ctx region func args resultType callInfo (Mono.headAnno calleeType)
@@ -2303,7 +2304,7 @@ peelStages want ty =
 {-| Continues `peelStages` with `have` parameters collected so far, held in `acc`
 one list per stage, in reverse.
 -}
-peelGo : Int -> Int -> List (List Mono.MonoType) -> Mono.MonoType -> Maybe ( List Mono.MonoType, Mono.MonoType )
+peelGo : Int -> Int -> List (List (Hashed Mono.MonoType)) -> Mono.MonoType -> Maybe ( List Mono.MonoType, Mono.MonoType )
 peelGo want have acc ty =
     case ty of
         Mono.MFunction _ _ params ret ->
@@ -2315,13 +2316,13 @@ peelGo want have acc ty =
                     params :: acc
             in
             if have1 == want then
-                Just ( List.concat (List.reverse acc1), ret )
+                Just ( List.map Hash.value (List.concat (List.reverse acc1)), Hash.value ret )
 
             else if have1 > want then
                 Nothing
 
             else
-                peelGo want have1 acc1 ret
+                peelGo want have1 acc1 (Hash.value ret)
 
         _ ->
             Nothing

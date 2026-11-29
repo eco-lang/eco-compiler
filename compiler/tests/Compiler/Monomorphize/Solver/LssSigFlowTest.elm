@@ -104,6 +104,7 @@ import Compiler.Config as Config
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Expect
+import Hash
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -451,7 +452,7 @@ paramArrowAnnos t =
         Mono.MFunction _ _ args ret ->
             List.filterMap
                 (\a ->
-                    case a of
+                    case Hash.value a of
                         Mono.MFunction _ anno _ _ ->
                             Just anno
 
@@ -459,7 +460,7 @@ paramArrowAnnos t =
                             Nothing
                 )
                 args
-                ++ paramArrowAnnos ret
+                ++ paramArrowAnnos (Hash.value ret)
 
         _ ->
             []
@@ -473,7 +474,7 @@ deepestRetAnno : Mono.MonoType -> Maybe Mono.LambdaSetAnno
 deepestRetAnno t =
     case t of
         Mono.MFunction _ anno _ ret ->
-            case deepestRetAnno ret of
+            case deepestRetAnno (Hash.value ret) of
                 Just deeper ->
                     Just deeper
 
@@ -492,7 +493,7 @@ tupleAnnosOnSpine : Mono.MonoType -> List (List Mono.LambdaSetAnno)
 tupleAnnosOnSpine t =
     case t of
         Mono.MFunction _ _ args ret ->
-            List.filterMap tupleFnAnnos args ++ tupleAnnosOnSpine ret
+            List.filterMap (\a -> tupleFnAnnos (Hash.value a)) args ++ tupleAnnosOnSpine (Hash.value ret)
 
         _ ->
             List.filterMap tupleFnAnnos [ t ]
@@ -508,7 +509,7 @@ tupleFnAnnos t =
             Just
                 (List.filterMap
                     (\el ->
-                        case el of
+                        case Hash.value el of
                             Mono.MFunction _ anno _ _ ->
                                 Just anno
 
@@ -533,15 +534,20 @@ hofParamInnerAnnos t =
         Mono.MFunction _ _ args ret ->
             List.filterMap
                 (\a ->
-                    case a of
-                        Mono.MFunction _ _ [ Mono.MFunction _ innerAnno _ _ ] _ ->
-                            Just innerAnno
+                    case Hash.value a of
+                        Mono.MFunction _ _ [ only ] _ ->
+                            case Hash.value only of
+                                Mono.MFunction _ innerAnno _ _ ->
+                                    Just innerAnno
+
+                                _ ->
+                                    Nothing
 
                         _ ->
                             Nothing
                 )
                 args
-                ++ hofParamInnerAnnos ret
+                ++ hofParamInnerAnnos (Hash.value ret)
 
         _ ->
             []
@@ -565,10 +571,15 @@ plainFnParamAnnos t =
         Mono.MFunction _ _ args ret ->
             List.filterMap
                 (\a ->
-                    case a of
-                        Mono.MFunction _ _ [ Mono.MFunction _ _ _ _ ] _ ->
-                            -- a HOF param, not a plain one
-                            Nothing
+                    case Hash.value a of
+                        Mono.MFunction _ anno [ only ] _ ->
+                            case Hash.value only of
+                                Mono.MFunction _ _ _ _ ->
+                                    -- a HOF param, not a plain one
+                                    Nothing
+
+                                _ ->
+                                    Just anno
 
                         Mono.MFunction _ anno _ _ ->
                             Just anno
@@ -577,7 +588,7 @@ plainFnParamAnnos t =
                             Nothing
                 )
                 args
-                ++ plainFnParamAnnos ret
+                ++ plainFnParamAnnos (Hash.value ret)
 
         _ ->
             []
@@ -602,15 +613,20 @@ hofParamOuterAnnos t =
         Mono.MFunction _ _ args ret ->
             List.filterMap
                 (\a ->
-                    case a of
-                        Mono.MFunction _ outerAnno [ Mono.MFunction _ _ _ _ ] _ ->
-                            Just outerAnno
+                    case Hash.value a of
+                        Mono.MFunction _ outerAnno [ only ] _ ->
+                            case Hash.value only of
+                                Mono.MFunction _ _ _ _ ->
+                                    Just outerAnno
+
+                                _ ->
+                                    Nothing
 
                         _ ->
                             Nothing
                 )
                 args
-                ++ hofParamOuterAnnos ret
+                ++ hofParamOuterAnnos (Hash.value ret)
 
         _ ->
             []

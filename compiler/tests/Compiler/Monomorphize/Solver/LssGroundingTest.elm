@@ -84,6 +84,7 @@ import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.Monomorphize.Solver.Engine as Engine
 import Dict
 import Expect
+import Hash
 import Kv
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
@@ -431,12 +432,17 @@ paramSlots name g =
     Array.foldl
         (\entry acc ->
             case entry of
-                Just ( Mono.Global _ n, Mono.MFunction _ _ [ Mono.MFunction _ anno _ _ ] _ ) ->
-                    if n == name then
-                        anno :: acc
+                Just ( Mono.Global _ n, Mono.MFunction _ _ [ param ] _ ) ->
+                    case Hash.value param of
+                        Mono.MFunction _ anno _ _ ->
+                            if n == name then
+                                anno :: acc
 
-                    else
-                        acc
+                            else
+                                acc
+
+                        _ ->
+                            acc
 
                 _ ->
                     acc

@@ -44,6 +44,7 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Intern as Intern exposing (Intern)
 import Dict exposing (Dict)
+import Hash
 import Maybe.Extra as Maybe
 
 
@@ -137,7 +138,7 @@ canTypeToMonoWithI subst canType intern0 =
                         Just extMvarId ->
                             case Dict.get (Id.toComparable extMvarId) subst of
                                 Just (Mono.MRecord _ baseFieldsDict) ->
-                                    baseFieldsDict
+                                    Dict.map (\_ ft -> Hash.value ft) baseFieldsDict
 
                                 _ ->
                                     Dict.empty

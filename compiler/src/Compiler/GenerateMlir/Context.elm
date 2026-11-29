@@ -99,6 +99,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
 import Compiler.MonoOpt.MapTemplate as MapTemplate
 import Dict
+import Hash
 import Kv exposing (Kv)
 import Mlir.Mlir exposing (MlirOp, MlirType)
 import Set
@@ -669,13 +670,13 @@ getOrCreateTypeIdForMonoType monoType ctx =
         getNestedTypes mt c =
             case mt of
                 Mono.MList _ elemType ->
-                    [ elemType ]
+                    [ Hash.value elemType ]
 
                 Mono.MTuple _ elementTypes ->
-                    Mono.tupleToList elementTypes
+                    List.map Hash.value (Mono.tupleToList elementTypes)
 
                 Mono.MRecord _ fields ->
-                    Dict.values fields
+                    List.map Hash.value (Dict.values fields)
 
                 Mono.MCustom _ _ _ args ->
                     let
@@ -689,10 +690,10 @@ getOrCreateTypeIdForMonoType monoType ctx =
                                         not (Mono.eqKeyLayout ft mt)
                                     )
                     in
-                    args ++ fieldTypes
+                    List.map Hash.value args ++ fieldTypes
 
                 Mono.MFunction _ _ argTypes resultType ->
-                    argTypes ++ [ resultType ]
+                    List.map Hash.value (argTypes ++ [ resultType ])
 
                 Mono.MInt ->
                     []
@@ -1022,7 +1023,7 @@ closureResultType : Mono.MonoType -> Mono.MonoType
 closureResultType monoType =
     case monoType of
         Mono.MFunction _ _ _ retType ->
-            retType
+            Hash.value retType
 
         _ ->
             monoType

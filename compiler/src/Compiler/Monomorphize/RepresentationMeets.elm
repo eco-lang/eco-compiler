@@ -38,6 +38,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as Traverse
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
+import Hash
 import Set exposing (Set)
 
 
@@ -279,10 +280,10 @@ splitAt site a b root acc =
                 { a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc
 
             ( Mono.MList _ x, Mono.MList _ y ) ->
-                splitAt site x y False ({ a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc)
+                splitAt site (Hash.value x) (Hash.value y) False ({ a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc)
 
             ( Mono.MTuple _ xs, Mono.MTuple _ ys ) ->
-                List.foldl (\( x, y ) ac -> splitAt site x y False ac)
+                List.foldl (\( x, y ) ac -> splitAt site (Hash.value x) (Hash.value y) False ac)
                     ({ a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc)
                     (List.map2 Tuple.pair (Mono.tupleToList xs) (Mono.tupleToList ys))
 
@@ -291,7 +292,7 @@ splitAt site a b root acc =
                     (\name x ac ->
                         case Dict.get name ys of
                             Just y ->
-                                splitAt site x y False ac
+                                splitAt site (Hash.value x) (Hash.value y) False ac
 
                             Nothing ->
                                 ac
@@ -301,7 +302,7 @@ splitAt site a b root acc =
 
             ( Mono.MCustom _ h1 n1 xs, Mono.MCustom _ h2 n2 ys ) ->
                 if h1 == h2 && n1 == n2 then
-                    List.foldl (\( x, y ) ac -> splitAt site x y False ac)
+                    List.foldl (\( x, y ) ac -> splitAt site (Hash.value x) (Hash.value y) False ac)
                         ({ a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc)
                         (List.map2 Tuple.pair xs ys)
 
@@ -310,8 +311,8 @@ splitAt site a b root acc =
 
             ( Mono.MFunction _ _ ps r, Mono.MFunction _ _ qs s ) ->
                 if List.length ps == List.length qs then
-                    List.foldl (\( x, y ) ac -> splitAt site x y False ac)
-                        (splitAt site r s False ({ a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc))
+                    List.foldl (\( x, y ) ac -> splitAt site (Hash.value x) (Hash.value y) False ac)
+                        (splitAt site (Hash.value r) (Hash.value s) False ({ a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc))
                         (List.map2 Tuple.pair ps qs)
 
                 else
@@ -337,7 +338,7 @@ applied n t =
                         List.length params
                 in
                 if n >= k then
-                    applied (n - k) result
+                    applied (n - k) (Hash.value result)
 
                 else
                     Nothing
@@ -463,7 +464,7 @@ exprMeets nodeTypeOf env expr acc =
         Mono.MonoList _ items t ->
             case t of
                 Mono.MList _ elem ->
-                    children (List.foldl (\i ac -> splitAt "list" (Mono.typeOf i) elem True ac) acc items)
+                    children (List.foldl (\i ac -> splitAt "list" (Mono.typeOf i) (Hash.value elem) True ac) acc items)
 
                 _ ->
                     children acc
@@ -471,7 +472,7 @@ exprMeets nodeTypeOf env expr acc =
         Mono.MonoTupleCreate _ elems t ->
             case t of
                 Mono.MTuple _ slots ->
-                    children (List.foldl (\( e, s ) ac -> splitAt "tuple" (Mono.typeOf e) s True ac) acc (List.map2 Tuple.pair (Mono.tupleToList elems) (Mono.tupleToList slots)))
+                    children (List.foldl (\( e, s ) ac -> splitAt "tuple" (Mono.typeOf e) (Hash.value s) True ac) acc (List.map2 Tuple.pair (Mono.tupleToList elems) (Mono.tupleToList slots)))
 
                 _ ->
                     children acc
@@ -484,7 +485,7 @@ exprMeets nodeTypeOf env expr acc =
                             (\( n, e ) ac ->
                                 case Dict.get n fts of
                                     Just ft ->
-                                        splitAt "record" (Mono.typeOf e) ft True ac
+                                        splitAt "record" (Mono.typeOf e) (Hash.value ft) True ac
 
                                     Nothing ->
                                         ac
@@ -501,7 +502,7 @@ exprMeets nodeTypeOf env expr acc =
                 Mono.MRecord _ fts ->
                     case Dict.get name fts of
                         Just ft ->
-                            children (splitAt "access" ft t True acc)
+                            children (splitAt "access" (Hash.value ft) t True acc)
 
                         Nothing ->
                             children acc

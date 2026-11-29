@@ -40,6 +40,7 @@ import Compiler.IR.Source as Src
 import Data.NonEmptyList as NE
 import Dict
 import Expect exposing (Expectation)
+import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
@@ -225,19 +226,19 @@ hasNumberVar monoType =
             True
 
         Mono.MList _ inner ->
-            hasNumberVar inner
+            hasNumberVar (Hash.value inner)
 
         Mono.MFunction _ _ args result ->
-            List.any hasNumberVar args || hasNumberVar result
+            List.any (\t -> hasNumberVar (Hash.value t)) args || hasNumberVar (Hash.value result)
 
         Mono.MTuple _ elems ->
-            List.any hasNumberVar (Mono.tupleToList elems)
+            List.any (\t -> hasNumberVar (Hash.value t)) (Mono.tupleToList elems)
 
         Mono.MRecord _ fields ->
-            List.any hasNumberVar (Dict.values fields)
+            List.any (\t -> hasNumberVar (Hash.value t)) (Dict.values fields)
 
         Mono.MCustom _ _ _ args ->
-            List.any hasNumberVar args
+            List.any (\t -> hasNumberVar (Hash.value t)) args
 
         _ ->
             False

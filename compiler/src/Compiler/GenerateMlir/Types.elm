@@ -64,6 +64,7 @@ import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Abi as MonoAbi
 import Dict exposing (Dict)
+import Hash exposing (Hashed)
 import Mlir.Mlir exposing (MlirType(..))
 
 
@@ -161,7 +162,7 @@ countTotalArity : Mono.MonoType -> Int
 countTotalArity monoType =
     case monoType of
         Mono.MFunction _ _ argTypes result ->
-            List.length argTypes + countTotalArity result
+            List.length argTypes + countTotalArity (Hash.value result)
 
         _ ->
             0
@@ -406,11 +407,11 @@ field name by string comparison, and the indices follow that order. Every Int,
 Float or Char field is unboxed, whatever its index.
 
 -}
-computeRecordLayout : Dict Name Mono.MonoType -> RecordLayout
+computeRecordLayout : Dict Name (Hashed Mono.MonoType) -> RecordLayout
 computeRecordLayout fields =
     let
         allFields =
-            Dict.toList fields
+            List.map (\( name, t ) -> ( name, Hash.value t )) (Dict.toList fields)
 
         ( unboxedFields, boxedFields ) =
             List.partition (\( _, ty ) -> canUnbox ty) allFields

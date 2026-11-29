@@ -69,6 +69,7 @@ import Compiler.Config as Config
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Expect
+import Hash
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -334,11 +335,26 @@ mkPayloadAnnos (Mono.MonoGraph g) =
                 Just ( Mono.Global _ name, monoType ) ->
                     if name == "Mk" then
                         case monoType of
-                            Mono.MFunction _ _ [ _ ] (Mono.MFunction _ _ [ Mono.MFunction _ anno _ _ ] _) ->
-                                Just anno :: acc
+                            Mono.MFunction _ _ [ _ ] result ->
+                                case Hash.value result of
+                                    Mono.MFunction _ _ [ field ] _ ->
+                                        case Hash.value field of
+                                            Mono.MFunction _ anno _ _ ->
+                                                Just anno :: acc
 
-                            Mono.MFunction _ _ [ _, Mono.MFunction _ anno _ _ ] _ ->
-                                Just anno :: acc
+                                            _ ->
+                                                Nothing :: acc
+
+                                    _ ->
+                                        Nothing :: acc
+
+                            Mono.MFunction _ _ [ _, field ] _ ->
+                                case Hash.value field of
+                                    Mono.MFunction _ anno _ _ ->
+                                        Just anno :: acc
+
+                                    _ ->
+                                        Nothing :: acc
 
                             _ ->
                                 Nothing :: acc

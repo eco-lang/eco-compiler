@@ -52,6 +52,7 @@ import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.Monomorphize.Analysis as Analysis
 import Dict
+import Hash
 import Set exposing (Set)
 
 
@@ -366,7 +367,7 @@ denyAll env t acc =
                         addCtor home name t { acc | seenDeny = Mono.layoutSetInsert t acc.seenDeny }
 
                     acc2 =
-                        List.foldl (denyAll env) acc1 args
+                        List.foldl (\child a -> denyAll env (Hash.value child) a) acc1 args
                 in
                 case shapesOf env t of
                     Just shapes ->
@@ -376,16 +377,16 @@ denyAll env t acc =
                         acc2
 
         Mono.MList _ e ->
-            denyAll env e acc
+            denyAll env (Hash.value e) acc
 
         Mono.MTuple _ shape ->
-            List.foldl (denyAll env) acc (Mono.tupleToList shape)
+            List.foldl (\child a -> denyAll env (Hash.value child) a) acc (Mono.tupleToList shape)
 
         Mono.MRecord _ fields ->
-            Dict.foldl (\_ ft a -> denyAll env ft a) acc fields
+            Dict.foldl (\_ ft a -> denyAll env (Hash.value ft) a) acc fields
 
         Mono.MFunction _ _ params result ->
-            List.foldl (denyAll env) (denyAll env result acc) params
+            List.foldl (\child a -> denyAll env (Hash.value child) a) (denyAll env (Hash.value result) acc) params
 
         _ ->
             acc
@@ -406,19 +407,19 @@ declared env refs t acc =
                     else
                         acc
             in
-            List.foldl (declared env refs) acc1 args
+            List.foldl (\child a -> declared env refs (Hash.value child) a) acc1 args
 
         Mono.MList _ e ->
-            declared env refs e acc
+            declared env refs (Hash.value e) acc
 
         Mono.MTuple _ shape ->
-            List.foldl (declared env refs) acc (Mono.tupleToList shape)
+            List.foldl (\child a -> declared env refs (Hash.value child) a) acc (Mono.tupleToList shape)
 
         Mono.MRecord _ fields ->
-            Dict.foldl (\_ ft a -> declared env refs ft a) acc fields
+            Dict.foldl (\_ ft a -> declared env refs (Hash.value ft) a) acc fields
 
         Mono.MFunction _ _ params result ->
-            List.foldl (declared env refs) (declared env refs result acc) params
+            List.foldl (\child a -> declared env refs (Hash.value child) a) (declared env refs (Hash.value result) acc) params
 
         _ ->
             acc
@@ -470,16 +471,16 @@ fieldClosure env t acc =
                             acc1
 
         Mono.MList _ e ->
-            fieldClosure env e acc
+            fieldClosure env (Hash.value e) acc
 
         Mono.MTuple _ shape ->
-            List.foldl (fieldClosure env) acc (Mono.tupleToList shape)
+            List.foldl (\child a -> fieldClosure env (Hash.value child) a) acc (Mono.tupleToList shape)
 
         Mono.MRecord _ fields ->
-            Dict.foldl (\_ ft a -> fieldClosure env ft a) acc fields
+            Dict.foldl (\_ ft a -> fieldClosure env (Hash.value ft) a) acc fields
 
         Mono.MFunction _ _ params _ ->
-            List.foldl (fieldClosure env) acc params
+            List.foldl (\child a -> fieldClosure env (Hash.value child) a) acc params
 
         _ ->
             acc

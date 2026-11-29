@@ -88,6 +88,7 @@ import Compiler.IR.Mono as Mono exposing (Constraint(..), LambdaSetAnno(..), Mon
 import Compiler.IR.Mono.Intern as Intern
 import Dict
 import Expect
+import Hash
 import Test exposing (Test)
 
 
@@ -459,19 +460,19 @@ shapeTags monoType =
             [ "MVar CNumber" ]
 
         MList _ inner ->
-            "MList" :: shapeTags inner
+            "MList" :: shapeTags (Hash.value inner)
 
         MTuple _ elements ->
-            ("MTuple " ++ String.fromInt (Mono.tupleArity elements)) :: List.concatMap shapeTags (Mono.tupleToList elements)
+            ("MTuple " ++ String.fromInt (Mono.tupleArity elements)) :: List.concatMap (\e -> shapeTags (Hash.value e)) (Mono.tupleToList elements)
 
         MRecord _ fields ->
-            "MRecord" :: List.concatMap shapeTags (Dict.values fields)
+            "MRecord" :: List.concatMap (\f -> shapeTags (Hash.value f)) (Dict.values fields)
 
         MCustom _ _ _ args ->
-            "MCustom" :: List.concatMap shapeTags args
+            "MCustom" :: List.concatMap (\a -> shapeTags (Hash.value a)) args
 
         MFunction _ anno args ret ->
-            annoTag anno :: List.concatMap shapeTags (ret :: args)
+            annoTag anno :: List.concatMap (\a -> shapeTags (Hash.value a)) (ret :: args)
 
 
 {-| Returns the name of an arrow annotation's form.
@@ -963,13 +964,13 @@ referenceHelper annoSensitive work acc =
 
                 MList _ inner ->
                     referenceHelper annoSensitive
-                        (WorkType inner :: WorkMarker ")" :: rest)
+                        (WorkType (Hash.value inner) :: WorkMarker ")" :: rest)
                         ("L(" :: acc)
 
                 MTuple _ elementTypes ->
                     let
                         newWork =
-                            List.foldl (\t w -> WorkType t :: w) (WorkMarker ")" :: rest) (Mono.tupleToList elementTypes)
+                            List.foldl (\t w -> WorkType (Hash.value t) :: w) (WorkMarker ")" :: rest) (Mono.tupleToList elementTypes)
                     in
                     referenceHelper annoSensitive newWork ("(" :: String.fromInt (List.length (Mono.tupleToList elementTypes)) :: "T" :: acc)
 
@@ -977,7 +978,7 @@ referenceHelper annoSensitive work acc =
                     let
                         newWork =
                             List.foldl
-                                (\( name, ty ) w -> WorkMarker name :: WorkType ty :: w)
+                                (\( name, ty ) w -> WorkMarker name :: WorkType (Hash.value ty) :: w)
                                 (WorkMarker ")" :: rest)
                                 (Dict.toList fields)
                     in
@@ -989,7 +990,7 @@ referenceHelper annoSensitive work acc =
                             canonical
 
                         newWork =
-                            List.foldl (\t w -> WorkType t :: w) (WorkMarker ")" :: rest) args
+                            List.foldl (\t w -> WorkType (Hash.value t) :: w) (WorkMarker ")" :: rest) args
                     in
                     referenceHelper annoSensitive newWork ("(" :: name :: "\u{0000}" :: modName :: "\u{0000}" :: project :: "\u{0000}" :: author :: "X" :: acc)
 
@@ -1014,8 +1015,8 @@ referenceHelper annoSensitive work acc =
                                 "A("
 
                         newWork =
-                            List.foldl (\t w -> WorkType t :: w)
-                                (WorkMarker "->" :: WorkType ret :: WorkMarker ")" :: rest)
+                            List.foldl (\t w -> WorkType (Hash.value t) :: w)
+                                (WorkMarker "->" :: WorkType (Hash.value ret) :: WorkMarker ")" :: rest)
                                 args
                     in
                     referenceHelper annoSensitive newWork (annoKey :: acc)

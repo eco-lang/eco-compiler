@@ -53,6 +53,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Dict
 import Expect exposing (Expectation)
+import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
@@ -170,8 +171,8 @@ ctorRowMatches fieldTypes nodeT regT =
                         False
 
                     else
-                        sameLayoutList args (List.take (List.length args) fieldTypes)
-                            && ctorRowMatches (List.drop (List.length args) fieldTypes) nodeT result
+                        sameLayoutList (List.map Hash.value args) (List.take (List.length args) fieldTypes)
+                            && ctorRowMatches (List.drop (List.length args) fieldTypes) nodeT (Hash.value result)
 
                 _ ->
                     False
@@ -187,21 +188,21 @@ sameLayout : Mono.MonoType -> Mono.MonoType -> Bool
 sameLayout a b =
     case ( a, b ) of
         ( Mono.MFunction _ _ argsA retA, Mono.MFunction _ _ argsB retB ) ->
-            sameLayoutList argsA argsB && sameLayout retA retB
+            sameLayoutList (List.map Hash.value argsA) (List.map Hash.value argsB) && sameLayout (Hash.value retA) (Hash.value retB)
 
         ( Mono.MList _ xa, Mono.MList _ xb ) ->
-            sameLayout xa xb
+            sameLayout (Hash.value xa) (Hash.value xb)
 
         ( Mono.MTuple _ xsa, Mono.MTuple _ xsb ) ->
-            sameLayoutList (Mono.tupleToList xsa) (Mono.tupleToList xsb)
+            sameLayoutList (List.map Hash.value (Mono.tupleToList xsa)) (List.map Hash.value (Mono.tupleToList xsb))
 
         ( Mono.MRecord _ fieldsA, Mono.MRecord _ fieldsB ) ->
             Dict.keys fieldsA
                 == Dict.keys fieldsB
-                && sameLayoutList (Dict.values fieldsA) (Dict.values fieldsB)
+                && sameLayoutList (List.map Hash.value (Dict.values fieldsA)) (List.map Hash.value (Dict.values fieldsB))
 
         ( Mono.MCustom _ homeA nameA argsA, Mono.MCustom _ homeB nameB argsB ) ->
-            nameA == nameB && homeA == homeB && sameLayoutList argsA argsB
+            nameA == nameB && homeA == homeB && sameLayoutList (List.map Hash.value argsA) (List.map Hash.value argsB)
 
         ( Mono.MVar _ constraintA, Mono.MVar _ constraintB ) ->
             constraintA == constraintB
@@ -294,16 +295,16 @@ monoTypeToString monoType =
             "()"
 
         Mono.MList _ elementType ->
-            "List " ++ monoTypeToString elementType
+            "List " ++ monoTypeToString (Hash.value elementType)
 
         Mono.MTuple _ elements ->
-            "(" ++ String.join ", " (List.map monoTypeToString (Mono.tupleToList elements)) ++ ")"
+            "(" ++ String.join ", " (List.map (\e -> monoTypeToString (Hash.value e)) (Mono.tupleToList elements)) ++ ")"
 
         Mono.MRecord _ fields ->
             let
                 fieldStrs =
                     Dict.foldl
-                        (\name ty acc -> (name ++ " : " ++ monoTypeToString ty) :: acc)
+                        (\name ty acc -> (name ++ " : " ++ monoTypeToString (Hash.value ty)) :: acc)
                         []
                         fields
             in
@@ -317,12 +318,12 @@ monoTypeToString monoType =
                 paramStr =
                     case params of
                         [ single ] ->
-                            monoTypeToString single
+                            monoTypeToString (Hash.value single)
 
                         multiple ->
-                            "(" ++ String.join ", " (List.map monoTypeToString multiple) ++ ")"
+                            "(" ++ String.join ", " (List.map (\p -> monoTypeToString (Hash.value p)) multiple) ++ ")"
             in
-            paramStr ++ " -> " ++ monoTypeToString result
+            paramStr ++ " -> " ++ monoTypeToString (Hash.value result)
 
         Mono.MVar mvarId _ ->
             String.fromInt (Id.toComparable mvarId)

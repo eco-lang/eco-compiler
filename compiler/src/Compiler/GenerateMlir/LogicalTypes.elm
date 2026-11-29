@@ -43,6 +43,7 @@ how a heap object stores it.
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
 import Dict
+import Hash
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType(..))
 
 
@@ -106,10 +107,10 @@ monoTypeToLogical customMaxFields ctorShapes ty =
             LI32
 
         Mono.MTuple _ (Mono.T2 a b) ->
-            LTuple2 (kindOf a) (kindOf b)
+            LTuple2 (kindOf (Hash.value a)) (kindOf (Hash.value b))
 
         Mono.MTuple _ (Mono.T3 a b c) ->
-            LTuple3 (kindOf a) (kindOf b) (kindOf c)
+            LTuple3 (kindOf (Hash.value a)) (kindOf (Hash.value b)) (kindOf (Hash.value c))
 
         Mono.MRecord _ fields ->
             let
@@ -119,7 +120,7 @@ monoTypeToLogical customMaxFields ctorShapes ty =
             LRecord (List.map (kindOf << .monoType) layout.fields)
 
         Mono.MList _ headType ->
-            LCons (kindOf headType) AKValue
+            LCons (kindOf (Hash.value headType)) AKValue
 
         Mono.MCustom _ _ _ _ ->
             customDescFor customMaxFields ctorShapes ty

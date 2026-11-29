@@ -48,6 +48,7 @@ import Compiler.MonoOpt.NullableMaybe as NullableMaybe
 import Compiler.MonoOpt.Representation as Representation
 import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Expect
+import Hash
 import Set
 import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
@@ -140,8 +141,12 @@ suite =
                                     |> List.filterMap
                                         (\( i, n ) ->
                                             case n of
-                                                Just (Mono.MonoDefine _ (Mono.MFunction _ _ [ Mono.MInt ] Mono.MInt)) ->
-                                                    Just i
+                                                Just (Mono.MonoDefine _ (Mono.MFunction _ _ [ arg ] res)) ->
+                                                    if Hash.value arg == Mono.MInt && Hash.value res == Mono.MInt then
+                                                        Just i
+
+                                                    else
+                                                        Nothing
 
                                                 _ ->
                                                     Nothing

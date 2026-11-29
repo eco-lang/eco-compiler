@@ -69,6 +69,7 @@ import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Source as Src
 import Dict
 import Expect
+import Hash
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -278,7 +279,7 @@ calleeHeads target g =
         (\t ->
             case t of
                 Mono.MFunction _ _ (p0 :: _) _ ->
-                    Just (Mono.headAnno p0)
+                    Just (Mono.headAnno (Hash.value p0))
 
                 _ ->
                     Nothing
@@ -294,8 +295,13 @@ fieldHeads target field g =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ _ ((Mono.MRecord _ fs) :: _) _ ->
-                    Maybe.map Mono.headAnno (Dict.get field fs)
+                Mono.MFunction _ _ (p0 :: _) _ ->
+                    case Hash.value p0 of
+                        Mono.MRecord _ fs ->
+                            Maybe.map (\ft -> Mono.headAnno (Hash.value ft)) (Dict.get field fs)
+
+                        _ ->
+                            Nothing
 
                 _ ->
                     Nothing
@@ -311,8 +317,13 @@ listElemHeads target g =
     List.filterMap
         (\t ->
             case t of
-                Mono.MFunction _ _ ((Mono.MList _ inner) :: _) _ ->
-                    Just (Mono.headAnno inner)
+                Mono.MFunction _ _ (p0 :: _) _ ->
+                    case Hash.value p0 of
+                        Mono.MList _ inner ->
+                            Just (Mono.headAnno (Hash.value inner))
+
+                        _ ->
+                            Nothing
 
                 _ ->
                     Nothing

@@ -44,6 +44,7 @@ import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
 import Dict
+import Hash
 import Mlir.Loc as Loc
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp)
 import System.Crash
@@ -304,10 +305,10 @@ processType typeIds ( typeId, monoType ) accum =
             addPrimitiveType typeId PKUnit accum
 
         Mono.MList _ elemType ->
-            addListType typeIds typeId elemType accum
+            addListType typeIds typeId (Hash.value elemType) accum
 
         Mono.MTuple _ elementTypes ->
-            addTupleType typeIds typeId (Types.computeTupleLayout elementTypes) accum
+            addTupleType typeIds typeId (Types.computeTupleLayout (Mono.tupleMap Hash.value elementTypes)) accum
 
         Mono.MRecord _ fields ->
             addRecordType typeIds typeId (Types.computeRecordLayout fields) accum
@@ -326,7 +327,7 @@ processType typeIds ( typeId, monoType ) accum =
                             addCustomType typeIds typeId monoType accum
 
         Mono.MFunction _ _ argTypes resultType ->
-            addFunctionType typeIds typeId argTypes resultType accum
+            addFunctionType typeIds typeId (List.map Hash.value argTypes) (Hash.value resultType) accum
 
         Mono.MVar _ constraint ->
             addPolymorphicType typeId constraint accum

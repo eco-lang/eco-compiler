@@ -19,8 +19,10 @@ Canonicalisation is by exact structure, `==`, never by comparable-key equality
 structures that differ: an `MVar _ CNumber` keys as `MInt`, and variable ids
 are erased. Sharing by key would hand back a type that keys the same but has a
 different shape. So two types whose only difference is an arrow labelled
-`LTop` in one and `LVar` in the other are two entries. The tables are `Kv`s,
-which hash a key with eco's value hash, consistent with `==`, and decide with `==`.
+`LTop` in one and `LVar` in the other are two entries. The tables are `Kv`s
+keyed by the type as a `Hashed` (`Mono.hashChild`): a composite built by its smart
+constructor already carries its hash in a slot, so a probe reads the slot instead
+of walking the type, and a match is decided by the hash and then `==`.
 
 Only composites are canonicalised: `MList`, `MTuple`, `MRecord`, `MCustom` and
 `MFunction`. Leaves and `MVar`s pass through unchanged. `hashCons` looks only
@@ -44,6 +46,7 @@ The table also memoises `widenSets`, the table-threading form of
 
 import Compiler.IR.Mono as Mono exposing (MonoType)
 import Dict
+import Hash exposing (Hashed)
 import Kv exposing (Kv)
 
 
@@ -63,8 +66,8 @@ is for a traversal with no table to use, and costs nothing per node.
 
 -}
 type Intern
-    = Intern (Kv MonoType MonoType) (Kv MonoType MonoType)
-    | ReadOnly (Kv MonoType MonoType) (Kv MonoType MonoType)
+    = Intern (Kv (Hashed MonoType) MonoType) (Kv (Hashed MonoType) MonoType)
+    | ReadOnly (Kv (Hashed MonoType) MonoType) (Kv (Hashed MonoType) MonoType)
     | Disabled
 
 
@@ -193,23 +196,27 @@ registered on a miss.
 as it is instead of building a new wrapper.
 
 -}
-probe : MonoType -> Kv MonoType MonoType -> Kv MonoType MonoType -> Intern -> ( MonoType, Intern )
+probe : MonoType -> Kv (Hashed MonoType) MonoType -> Kv (Hashed MonoType) MonoType -> Intern -> ( MonoType, Intern )
 probe mt m w intern =
-    case Kv.get mt m of
+    let
+        key =
+            Mono.hashChild mt
+    in
+    case Kv.get key m of
         Just canonical ->
             ( canonical, intern )
 
         Nothing ->
-            ( mt, Intern (Kv.insert mt mt m) w )
+            ( mt, Intern (Kv.insert key mt m) w )
 
 
 {-| Looks a composite up in a read-only view's map `m`, returning the stored copy
 on a hit and the type as given on a miss. `intern` is returned unchanged
 either way.
 -}
-probeRO : MonoType -> Kv MonoType MonoType -> Intern -> ( MonoType, Intern )
+probeRO : MonoType -> Kv (Hashed MonoType) MonoType -> Intern -> ( MonoType, Intern )
 probeRO mt m intern =
-    case Kv.get mt m of
+    case Kv.get (Mono.hashChild mt) m of
         Just canonical ->
             ( canonical, intern )
 
@@ -262,7 +269,11 @@ widenSets monoType intern0 =
     -- Widening is a pure function of the input, so the memo is keyed on it.
     case intern0 of
         Intern _ w ->
-            case Kv.get monoType w of
+            let
+                key =
+                    Mono.hashChild monoType
+            in
+            case Kv.get key w of
                 Just widened ->
                     ( widened, intern0 )
 
@@ -271,7 +282,7 @@ widenSets monoType intern0 =
                         ( widened, intern1 ) =
                             widenSetsGo monoType intern0
                     in
-                    ( widened, putWiden monoType widened intern1 )
+                    ( widened, putWiden key widened intern1 )
 
         _ ->
             -- A read-only view must not grow.
@@ -281,7 +292,7 @@ widenSets monoType intern0 =
 {-| Records in a live table's memo that `key` widens to `widened`. Any other
 table is returned unchanged.
 -}
-putWiden : MonoType -> MonoType -> Intern -> Intern
+putWiden : Hashed MonoType -> MonoType -> Intern -> Intern
 putWiden key widened intern =
     case intern of
         Intern m w ->
@@ -304,21 +315,21 @@ widenSetsGo monoType intern0 =
                     widenList args intern0
 
                 ( result1, i2 ) =
-                    widenSets result i1
+                    widenSets (Hash.value result) i1
             in
             hashCons (Mono.mFunction Mono.topWiden args1 result1) i2
 
         Mono.MList _ inner ->
             let
                 ( inner1, i1 ) =
-                    widenSets inner intern0
+                    widenSets (Hash.value inner) intern0
             in
             hashCons (Mono.mList inner1) i1
 
         Mono.MTuple _ elems ->
             let
                 ( elems1, i1 ) =
-                    Mono.tupleMapAccum widenSets intern0 elems
+                    Mono.tupleMapAccum (\t i -> widenSets (Hash.value t) i) intern0 elems
             in
             hashCons (Mono.mTuple elems1) i1
 
@@ -329,7 +340,7 @@ widenSetsGo monoType intern0 =
                         (\k t ( acc, i ) ->
                             let
                                 ( t1, i2 ) =
-                                    widenSets t i
+                                    widenSets (Hash.value t) i
                             in
                             ( Dict.insert k t1 acc, i2 )
                         )
@@ -352,7 +363,7 @@ widenSetsGo monoType intern0 =
 {-| Widens each type of a list through `widenSets`, in order, threading the
 table.
 -}
-widenList : List MonoType -> Intern -> ( List MonoType, Intern )
+widenList : List (Hashed MonoType) -> Intern -> ( List MonoType, Intern )
 widenList types intern0 =
     case types of
         [] ->
@@ -361,7 +372,7 @@ widenList types intern0 =
         t :: rest ->
             let
                 ( t1, i1 ) =
-                    widenSets t intern0
+                    widenSets (Hash.value t) intern0
 
                 ( rest1, i2 ) =
                     widenList rest i1

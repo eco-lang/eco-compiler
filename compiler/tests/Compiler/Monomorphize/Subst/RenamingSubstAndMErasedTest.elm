@@ -74,6 +74,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
 import Expect exposing (Expectation)
+import Hash
 import Test exposing (Test)
 import TestLogic.Monomorphize.NoCEcoValueInUserFunctions as NoNumberVars
 import TestLogic.TestPipeline as Pipeline
@@ -440,10 +441,10 @@ elementTypes : Mono.MonoType -> List Mono.MonoType
 elementTypes t =
     case t of
         Mono.MList _ inner ->
-            inner :: elementTypes inner
+            Hash.value inner :: elementTypes (Hash.value inner)
 
         Mono.MFunction _ _ args ret ->
-            List.concatMap elementTypes args ++ elementTypes ret
+            List.concatMap (\arg -> elementTypes (Hash.value arg)) args ++ elementTypes (Hash.value ret)
 
         _ ->
             []

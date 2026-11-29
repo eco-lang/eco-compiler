@@ -52,6 +52,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Dict
 import Expect exposing (Expectation)
+import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
@@ -289,20 +290,20 @@ collectTypeVars monoType =
             [ String.fromInt (Id.toComparable mvarId) ++ " (number)" ]
 
         Mono.MList _ inner ->
-            collectTypeVars inner
+            collectTypeVars (Hash.value inner)
 
         Mono.MFunction _ _ args result ->
-            List.concatMap collectTypeVars args
-                ++ collectTypeVars result
+            List.concatMap (\arg -> collectTypeVars (Hash.value arg)) args
+                ++ collectTypeVars (Hash.value result)
 
         Mono.MTuple _ elems ->
-            List.concatMap collectTypeVars (Mono.tupleToList elems)
+            List.concatMap (\el -> collectTypeVars (Hash.value el)) (Mono.tupleToList elems)
 
         Mono.MRecord _ fields ->
-            Dict.foldl (\_ fieldType acc -> acc ++ collectTypeVars fieldType) [] fields
+            Dict.foldl (\_ fieldType acc -> acc ++ collectTypeVars (Hash.value fieldType)) [] fields
 
         Mono.MCustom _ _ _ args ->
-            List.concatMap collectTypeVars args
+            List.concatMap (\arg -> collectTypeVars (Hash.value arg)) args
 
         _ ->
             []
@@ -354,16 +355,16 @@ monoTypeToString monoType =
             "()"
 
         Mono.MList _ elementType ->
-            "List " ++ monoTypeToString elementType
+            "List " ++ monoTypeToString (Hash.value elementType)
 
         Mono.MTuple _ elements ->
-            "(" ++ String.join ", " (List.map monoTypeToString (Mono.tupleToList elements)) ++ ")"
+            "(" ++ String.join ", " (List.map (\e -> monoTypeToString (Hash.value e)) (Mono.tupleToList elements)) ++ ")"
 
         Mono.MRecord _ fields ->
             let
                 fieldStrs =
                     Dict.foldl
-                        (\name ty acc -> (name ++ " : " ++ monoTypeToString ty) :: acc)
+                        (\name ty acc -> (name ++ " : " ++ monoTypeToString (Hash.value ty)) :: acc)
                         []
                         fields
             in
@@ -377,12 +378,12 @@ monoTypeToString monoType =
                 paramStr =
                     case params of
                         [ single ] ->
-                            monoTypeToString single
+                            monoTypeToString (Hash.value single)
 
                         multiple ->
-                            "(" ++ String.join ", " (List.map monoTypeToString multiple) ++ ")"
+                            "(" ++ String.join ", " (List.map (\p -> monoTypeToString (Hash.value p)) multiple) ++ ")"
             in
-            paramStr ++ " -> " ++ monoTypeToString result
+            paramStr ++ " -> " ++ monoTypeToString (Hash.value result)
 
         Mono.MVar mvarId _ ->
             String.fromInt (Id.toComparable mvarId)

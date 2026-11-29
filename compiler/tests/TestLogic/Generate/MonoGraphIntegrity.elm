@@ -56,6 +56,7 @@ import Data.NonEmptyList as NE
 import Data.Set as Set exposing (EverySet)
 import Dict
 import Expect
+import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
@@ -421,19 +422,19 @@ customTypesIn : Mono.MonoType -> List Mono.MonoType -> List Mono.MonoType
 customTypesIn monoType acc =
     case monoType of
         Mono.MCustom _ _ _ typeArgs ->
-            List.foldl customTypesIn (monoType :: acc) typeArgs
+            List.foldl (\t a -> customTypesIn (Hash.value t) a) (monoType :: acc) typeArgs
 
         Mono.MList _ elemType ->
-            customTypesIn elemType acc
+            customTypesIn (Hash.value elemType) acc
 
         Mono.MTuple _ elemTypes ->
-            List.foldl customTypesIn acc (Mono.tupleToList elemTypes)
+            List.foldl (\t a -> customTypesIn (Hash.value t) a) acc (Mono.tupleToList elemTypes)
 
         Mono.MRecord _ fields ->
-            List.foldl customTypesIn acc (Dict.values fields)
+            List.foldl (\t a -> customTypesIn (Hash.value t) a) acc (Dict.values fields)
 
         Mono.MFunction _ _ paramTypes returnType ->
-            List.foldl customTypesIn (customTypesIn returnType acc) paramTypes
+            List.foldl (\t a -> customTypesIn (Hash.value t) a) (customTypesIn (Hash.value returnType) acc) paramTypes
 
         _ ->
             acc
