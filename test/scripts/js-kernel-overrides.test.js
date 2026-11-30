@@ -276,7 +276,7 @@ const SEQDICT_EQ_EXPECTED = [true, false, false, true, true, false, true, true, 
 for (const [label, args] of [["development", []], ["--optimize", ["--optimize"]]]) {
   test(`SeqDict == compares entries in a ${label} build`, async () => {
     const js = compile(SEQDICT_EQ_MAIN, [...args, ...SYSTEM_PACKAGE], SYSTEM_ELM_JSON);
-    assert.strictEqual(count(js, "\n_Utils_eqHelp = function("), 1, "SeqDictEquality.js must be emitted once");
+    assert.strictEqual(count(js, "\nvar _KernelOverride_stockEqHelp = _Utils_eqHelp;"), 1, "SeqDictEquality.js must be emitted once");
     if (args.includes("--optimize")) {
       assert.match(js, /\$: -3\b/, "an --optimize build tags SeqDict_elm_builtin -3 (ctorToInt)");
     }
@@ -374,10 +374,91 @@ for (const [label, args] of [["development", []], ["--optimize", ["--optimize"]]
   });
 }
 
-test("a program without SeqDict gets no _Utils_eqHelp rebinding", () => {
+// ====== FlatArray `==` (compiler/kernel-overrides/FlatArrayEquality.js) and the FlatArray API ======
+
+// A FlatArray is a JS array in a JS build: `==` must tell a prefix from the whole array, as natively.
+// The API results are shown with String.fromInt so that one port carries them all.
+const FLATARRAY_MAIN = `port module Main exposing (main)
+
+import Array
+import FlatArray exposing (FlatArray)
+
+
+port results : List String -> Cmd msg
+
+
+main : Program () () ()
+main =
+    Platform.worker
+        { init = \\_ -> ( (), results checks )
+        , update = \\_ m -> ( m, Cmd.none )
+        , subscriptions = \\_ -> Sub.none
+        }
+
+
+ints : List Int -> String
+ints xs =
+    String.join "," (List.map String.fromInt xs)
+
+
+show : FlatArray Int -> String
+show a =
+    ints (FlatArray.toList a)
+
+
+checks : List String
+checks =
+    let
+        a =
+            FlatArray.fromList [ 10, 20, 30, 40, 50 ]
+    in
+    [ show a
+    , ints (List.filterMap (\\i -> FlatArray.get i a) [ -1, 0, 4, 5 ])
+    , show (FlatArray.slice 1 -1 a)
+    , show (FlatArray.slice -2 99 a)
+    , show (FlatArray.slice 3 1 a)
+    , show (FlatArray.append a (FlatArray.repeat 2 7))
+    , show (FlatArray.indexedMap (\\i x -> i + x) a)
+    , show (FlatArray.initialize 4 (\\i -> i * i))
+    , show (FlatArray.initialize -1 identity)
+    , ints (List.map (\\( i, x ) -> i * 100 + x) (FlatArray.toIndexedList (FlatArray.map (\\x -> x // 10) a)))
+    , ints (Array.toList (FlatArray.toArray a))
+    , ints (Array.toList (Array.map Tuple.first (FlatArray.toIndexedArray a)))
+    , show (FlatArray.fromArray (Array.fromList [ 3, 2, 1 ]))
+    , ints [ FlatArray.foldl (\\x acc -> acc * 2 + x) 0 (FlatArray.fromList [ 1, 0, 0 ]), FlatArray.foldr (\\x acc -> acc * 2 + x) 0 (FlatArray.fromList [ 1, 0, 0 ]) ]
+    , ints [ FlatArray.length a, FlatArray.length FlatArray.empty ]
+    , String.join "," (List.map (\\b -> if b then "T" else "F")
+        [ FlatArray.isEmpty FlatArray.empty
+        , FlatArray.isEmpty a
+        , FlatArray.fromList [ 1 ] == FlatArray.fromList [ 1, 2 ]
+        , FlatArray.fromList [ 1, 2 ] == FlatArray.fromList [ 1 ]
+        , FlatArray.fromList [ 1, 2 ] == FlatArray.slice 0 2 (FlatArray.fromList [ 1, 2, 3 ])
+        , ( 1, FlatArray.fromList [ [ 1 ] ] ) == ( 1, FlatArray.fromList [ [ 1 ], [] ] )
+        , FlatArray.empty == FlatArray.fromList []
+        ])
+    ]
+`;
+
+const FLATARRAY_EXPECTED = [
+  "10,20,30,40,50", "10,50", "20,30,40", "40,50", "", "10,20,30,40,50,7,7", "10,21,32,43,54", "0,1,4,9", "",
+  "1,102,203,304,405", "10,20,30,40,50", "0,1,2,3,4", "3,2,1", "4,1", "5,0", "T,F,F,F,T,F,T",
+];
+
+for (const [label, args] of [["development", []], ["--optimize", ["--optimize"]]]) {
+  test(`FlatArray works and == compares lengths in a ${label} build`, async () => {
+    const js = compile(FLATARRAY_MAIN, [...args, ...SYSTEM_PACKAGE], SYSTEM_ELM_JSON);
+    assert.strictEqual(count(js, "\nvar _KernelOverride_flatArrayStockEqHelp = _Utils_eqHelp;"), 1, "FlatArrayEquality.js must be emitted once");
+    const app = load(js).Main.init();
+    const got = await new Promise((resolve) => app.ports.results.subscribe(resolve));
+    assert.deepStrictEqual(got, FLATARRAY_EXPECTED);
+  });
+}
+
+test("a program without SeqDict gets no SeqDict _Utils_eqHelp rebinding", () => {
   const js = compile(NO_BYTES_MAIN);
-  assert.strictEqual(count(js, "_Utils_eqHelp = function("), 0);
+  // FlatArrayEquality.js still rebinds it: every program has the JsArray kernel.
   assert.strictEqual(count(js, "_KernelOverride_stockEqHelp"), 0);
+  assert.strictEqual(count(js, "\nvar _KernelOverride_flatArrayStockEqHelp = _Utils_eqHelp;"), 1);
 });
 
 // ====== apply-overrides.js on small synthetic stock-Elm outputs ======
