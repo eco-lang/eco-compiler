@@ -1,15 +1,14 @@
 /*
 
-import Array exposing (foldl)
-import Elm.Kernel.List exposing (fromArray)
-import Elm.Kernel.Utils exposing (Tuple2)
-
 */
 
 // FNV.hash for the JavaScript backend: FNV-1a over a value's content, in [0, 2^32). Equal values must hash
-// alike, so a Dict is hashed by its entries in key order and a SeqDict by its entries in insertion order,
-// not by their trees' shapes. The native kernel (src/eco-system/FNV/FNVExports.cpp) gives other numbers;
-// nothing compares the two.
+// alike, so a Dict is hashed by its entries in key order, a SeqDict by its entries in insertion order,
+// Bytes by their bytes and a record by its fields in name order, not by their trees' shapes, windows or
+// property order. The native kernel (src/eco-system/FNV/FNVExports.cpp) gives other numbers; nothing
+// compares the two. Its bounds are the native ones (runtime/src/allocator/ValueHash.cpp): 16 levels of
+// nesting, a list's elements one level down, and 256 list elements, Dict and SeqDict entries, array
+// elements and fields in all; Strings, Bytes and numbers are read whole, and a Hashed is its stored hash.
 //
 // isSeqDict and seqDictEntryArray are also what compiler/kernel-overrides/SeqDictEquality.js calls (as
 // _Eco_FNV_isSeqDict and _Eco_FNV_seqDictEntryArray) to make elm/core's `==` compare SeqDicts by their
@@ -17,10 +16,16 @@ import Elm.Kernel.Utils exposing (Tuple2)
 
 var _FNV_prime = 16777619;
 var _FNV_offset = 2166136261;
+var _FNV_maxDepth = 16;
+var _FNV_maxItems = 256;
+
+// The items the running hash may still read. A hash calls no Elm code, so one counter serves.
+var _FNV_items = 0;
 
 function _FNV_hash(object) {
     // A Hashed is its stored hash, as natively: Hash.hash (Hash.hashed x) == Hash.hash x.
     if (_FNV_isHashed(object)) return object.a;
+    _FNV_items = _FNV_maxItems;
     return _FNV_hashHelp(_FNV_offset, object, 0) >>> 0;
 }
 
@@ -59,17 +64,36 @@ function _FNV_hashHelp(h, value, depth) {
     case 'boolean':
         return _FNV_mix(h, value ? 2 : 3);
     case 'object':
-        if (value === null || depth > 16) return h;
+        if (value === null) return h;
         if (value instanceof String) return _FNV_hashHelp(h, value.valueOf(), depth);
         // A Hashed contributes its stored hash; its value is not walked (as natively, marker 18).
         if (value.$ === 'Hashed_elm_builtin') return _FNV_mix(_FNV_mix(h, 18), value.a);
+        // Bytes (a DataView, maybe a window on a larger buffer) by content, as natively (marker 17).
+        if (value instanceof DataView) return _FNV_hashBytes(_FNV_mix(h, 17), value);
+        if (depth >= _FNV_maxDepth || _FNV_items <= 0) return h;
         if (value.$ === 'RBNode_elm_builtin' || value.$ === -1) {
             return _FNV_hashDict(_FNV_mix(h, 5), value, depth);
         }
         if (_FNV_isSeqDict(value)) {
-            return _FNV_hashHelp(_FNV_mix(h, 6), _FNV_seqDictEntries(value), depth + 1);
+            var array = value.b.__$array;
+            return _FNV_hashSeqDictLeaf(_FNV_hashSeqDictTree(_FNV_mix(h, 6), array.c, depth), array.d, depth);
         }
+        if (_FNV_isCons(value)) return _FNV_hashList(_FNV_mix(h, 8), value, depth);
+        if (Array.isArray(value)) {
+            h = _FNV_mix(h, 12);
+            for (var j = 0; j < value.length && _FNV_items > 0; j++) {
+                _FNV_items--;
+                h = _FNV_hashHelp(h, value[j], depth + 1);
+            }
+            return h;
+        }
+        if (value.$ === undefined) return _FNV_hashRecord(_FNV_mix(h, 11), value, depth);
+        // A custom type's value: its constructor, then its fields a, b, c, ... in order.
+        h = _FNV_hashHelp(_FNV_mix(h, 10), value.$, depth);
         for (var key in value) {
+            if (key === '$') continue;
+            if (_FNV_items <= 0) break;
+            _FNV_items--;
             h = _FNV_hashHelp(h, value[key], depth + 1);
         }
         return h;
@@ -78,14 +102,80 @@ function _FNV_hashHelp(h, value, depth) {
     }
 }
 
-// Hashes the entries of the Dict tree `node` in key order. A node's fields are color, key, value, left
-// and right, a to e.
+function _FNV_hashBytes(h, bytes) {
+    var n = bytes.byteLength;
+    h = _FNV_mix(h, n);
+    for (var i = 0; i < n; i++) {
+        h = _FNV_mix(h, bytes.getUint8(i));
+    }
+    return h;
+}
+
+// Whether `value`, an object, is a list cell: '::' in a development build, tag 1 with fields a and b in an
+// --optimize build, where a constructor of another type can look the same and is walked as a list too,
+// which is as good: equal values look alike.
+function _FNV_isCons(value) {
+    return value.$ === '::' || (value.$ === 1 && value.b !== undefined && value.c === undefined);
+}
+
+// Hashes the elements of the list starting at the cell `node`, each one level down and one item, without
+// recursing down the spine, then whatever ends it ([] or, for a look-alike, its last field).
+function _FNV_hashList(h, node, depth) {
+    while (_FNV_isCons(node) && _FNV_items > 0) {
+        _FNV_items--;
+        h = _FNV_hashHelp(h, node.a, depth + 1);
+        node = node.b;
+    }
+    if (!_FNV_isCons(node)) h = _FNV_hashHelp(h, node, depth + 1);
+    return _FNV_mix(h, 9);
+}
+
+// Hashes the fields of a record (an object without `$`) in name order: records built by the compiler
+// list their fields in that order, but kernel code builds some in another (elm/http's Metadata), and
+// `==` ignores the order. JSON objects come here too.
+function _FNV_hashRecord(h, record, depth) {
+    var keys = Object.keys(record).sort();
+    for (var i = 0; i < keys.length && _FNV_items > 0; i++) {
+        _FNV_items--;
+        h = _FNV_hashHelp(h, record[keys[i]], depth + 1);
+    }
+    return h;
+}
+
+// Hashes the entries of the Dict tree `node` in key order, one item each. A node's fields are color, key,
+// value, left and right, a to e.
 function _FNV_hashDict(h, node, depth) {
-    while (node.$ === 'RBNode_elm_builtin' || node.$ === -1) {
+    while (_FNV_items > 0 && (node.$ === 'RBNode_elm_builtin' || node.$ === -1)) {
         h = _FNV_hashDict(h, node.d, depth);
+        if (_FNV_items <= 0) return h;
+        _FNV_items--;
         h = _FNV_hashHelp(h, node.b, depth + 1);
         h = _FNV_hashHelp(h, node.c, depth + 1);
         node = node.e;
+    }
+    return h;
+}
+
+// Hash the entries of a SeqDict's order Array in insertion order, one item each, as
+// _FNV_seqDictEntryArray lists them (its tree, then its tail; see there).
+function _FNV_hashSeqDictTree(h, tree, depth) {
+    for (var i = 0; i < tree.length && _FNV_items > 0; i++) {
+        var node = tree[i];
+        h = node.$ === 'SubTree' || node.$ === 0
+            ? _FNV_hashSeqDictTree(h, node.a, depth)
+            : _FNV_hashSeqDictLeaf(h, node.a, depth);
+    }
+    return h;
+}
+
+function _FNV_hashSeqDictLeaf(h, leaf, depth) {
+    for (var i = 0; i < leaf.length && _FNV_items > 0; i++) {
+        var slot = leaf[i];
+        if (slot.a !== undefined) {
+            _FNV_items--;
+            h = _FNV_hashHelp(h, slot.a.c, depth + 1);
+            h = _FNV_hashHelp(h, slot.a.d, depth + 1);
+        }
     }
     return h;
 }
@@ -127,18 +217,4 @@ function _FNV_collectLeaf(leaf, out) {
             out.push(slot.a);
         }
     }
-}
-
-// The entries of the SeqDict `seqDict` in insertion order, as an Elm List ( k, v ). A SeqDict's fields are
-// its trie's root and, second (b), the record whose `array` holds Maybe (Entry hash index key value) in
-// insertion order, Nothing where an entry was removed; an Entry's key and value are its fields c and d.
-// `__$array` follows --optimize's field renaming.
-function _FNV_seqDictEntries(seqDict) {
-    var entries = A3(__Array_foldl, F2(function (slot, acc) {
-        if (slot.a !== undefined) {
-            acc.push(__Utils_Tuple2(slot.a.c, slot.a.d));
-        }
-        return acc;
-    }), [], seqDict.b.__$array);
-    return __List_fromArray(entries);
 }

@@ -3,7 +3,8 @@ module HashBytesTest exposing (main)
 {-| `TestHash.hash` of Bytes follows `==`, which compares Bytes by content in every form: a whole buffer
 and a slice of a larger buffer (`Bytes.Decode.bytes` of 32 or more bytes makes one) with the same 64
 bytes are equal, so they must hash alike (plans/hashed-values-and-hash-consing.md §2.1, definition
-v5 row 3). On JavaScript every Bytes value hashes alike, so the checks hold there too.
+v5 row 3). JavaScript hashes and compares Bytes by content too (src/Eco/Kernel/FNV.js,
+compiler/kernel-overrides/BytesEquality.js).
 
 -}
 

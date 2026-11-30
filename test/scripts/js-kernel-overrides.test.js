@@ -286,6 +286,94 @@ for (const [label, args] of [["development", []], ["--optimize", ["--optimize"]]
   });
 }
 
+// ====== Bytes `==` (compiler/kernel-overrides/BytesEquality.js) and Hash.hashed (src/Eco/Kernel/FNV.js) ======
+
+// Bytes compare and hash by content, through a window's own offset; `hashed` follows `==` for lists past
+// 16 cells, Dicts of another tree shape, records and tuples, in both build modes (an --optimize build
+// tags list cells 1 and has no `$` on tuples). `sameHash` is a SeqSet lookup, which compares hashes first.
+const HASHED_MAIN = `port module Main exposing (main)
+
+import Bytes exposing (Bytes)
+import Bytes.Decode as Decode
+import Bytes.Encode as Encode
+import Dict
+import Hash exposing (hashed)
+import SeqSet
+
+
+port results : List Bool -> Cmd msg
+
+
+main : Program () () ()
+main =
+    Platform.worker
+        { init = \\_ -> ( (), results checks )
+        , update = \\_ m -> ( m, Cmd.none )
+        , subscriptions = \\_ -> Sub.none
+        }
+
+
+bytesOf : List Int -> Bytes
+bytesOf xs =
+    Encode.encode (Encode.sequence (List.map Encode.unsignedInt8 xs))
+
+
+sameHash : a -> a -> Bool
+sameHash a b =
+    SeqSet.member b (SeqSet.insert a SeqSet.empty)
+
+
+checks : List Bool
+checks =
+    let
+        payload =
+            List.range 0 39
+
+        reversed =
+            bytesOf (List.reverse payload)
+
+        window =
+            Decode.decode (Decode.map2 (\\_ b -> b) (Decode.bytes 8) (Decode.bytes 40)) (bytesOf (List.range 1 8 ++ payload))
+                |> Maybe.withDefault reversed
+
+        long =
+            List.range 0 399
+
+        rebuilt =
+            List.foldr (::) [] (List.map identity long)
+
+        dictOf keys =
+            Dict.fromList (List.map (\\k -> ( k, String.fromInt k )) keys)
+
+        record =
+            { b = 1, a = "x", c = ( 1, [ 2 ] ) }
+    in
+    [ bytesOf payload == reversed
+    , hashed (bytesOf payload) == hashed reversed
+    , bytesOf payload == window
+    , hashed (bytesOf payload) == hashed window
+    , sameHash (bytesOf payload) window
+    , hashed long == hashed rebuilt
+    , hashed (dictOf long) == hashed (dictOf (List.reverse long))
+    , hashed record == hashed { record | b = 1 }
+    , hashed ( long, record ) == hashed ( rebuilt, { a = "x", b = 1, c = ( 1, [ 2 ] ) } )
+    , hashed long == hashed (List.drop 1 long)
+    ]
+`;
+
+// different, its Hashed, window, its Hashed, window sameHash, long list, Dict shape, record, tuple, unequal
+const HASHED_EXPECTED = [false, false, true, true, true, true, true, true, true, false];
+
+for (const [label, args] of [["development", []], ["--optimize", ["--optimize"]]]) {
+  test(`Bytes == and Hash.hashed follow content in a ${label} build`, async () => {
+    const js = compile(HASHED_MAIN, [...args, ...SYSTEM_PACKAGE], SYSTEM_ELM_JSON);
+    assert.strictEqual(count(js, "\nvar _KernelOverride_bytesStockEqHelp = _Utils_eqHelp;"), 1, "BytesEquality.js must be emitted once");
+    const app = load(js).Main.init();
+    const got = await new Promise((resolve) => app.ports.results.subscribe(resolve));
+    assert.deepStrictEqual(got, HASHED_EXPECTED);
+  });
+}
+
 test("a program without SeqDict gets no _Utils_eqHelp rebinding", () => {
   const js = compile(NO_BYTES_MAIN);
   assert.strictEqual(count(js, "_Utils_eqHelp = function("), 0);
