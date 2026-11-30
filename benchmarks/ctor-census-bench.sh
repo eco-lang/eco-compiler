@@ -2,7 +2,7 @@
 # ctor-census-bench.sh LABEL [ENV=VAL ...]
 #
 # The constructor census of the user-program benchmarks (plans/constructor-representation-followups.md
-# F1.0, gate F1-D). Compiles examples/benchmarks/src/Bench.elm to MLIR with ECO_CTOR_CENSUS set and the
+# F1.0, gate F1-D). Compiles examples/benchmarks/src/Bench.elm to MLIR with ECO_REPORT_CTOR set and the
 # given environment, using ECO_CENSUS_COMPILER (default: the bootstrap's native compiler), lowers it with
 # eco-boot-native into a census binary, runs each workload once at its default size in a process of
 # its own with ECO_CTOR_CENSUS_OUT, and prints scripts/ctor-census.py --by tagged over all the counts.
@@ -20,7 +20,7 @@ rm -f "$OUT"/counts-*.tsv
 ulimit -c 0
 cd "$BENCH"
 echo "[$label] compiling Bench.elm with $COMPILER"
-env "$@" ECO_CTOR_CENSUS="$OUT/table.tsv" "$COMPILER" make --optimize src/Bench.elm \
+env "$@" ECO_REPORT_CTOR="$OUT/table.tsv" "$COMPILER" make --optimize src/Bench.elm \
     --output="$OUT/bench.mlir" > "$OUT/compile.log" 2>&1
 echo "[$label] lowering"
 "$NATIVE" "$OUT/bench.mlir" -o "$OUT/bench-bin" > "$OUT/lower.log" 2>&1

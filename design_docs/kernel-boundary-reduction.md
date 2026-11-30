@@ -236,7 +236,7 @@ suites; no pass may hard-code a kernel judgement by name.
 
 | Op | Displaced kernel | Notes |
 |---|---|---|
-| `eco.construct.list` (saturated cons) | `List_cons*` (4,157 sites, 192M calls → 0) | HEAP_034 inline bump; `ECO_LIST_CONS_INTRINSIC=0` escapes |
+| `eco.construct.list` (saturated cons) | `List_cons*` (4,157 sites, 192M calls → 0) | HEAP_034 inline bump; `list.consIntrinsic = 0` escapes |
 | `eco.string.length` | `String_length` (101 sites, 76M calls → 0) | inline `Header.size` load; one word serves all six string forms |
 | `eco.string.code_unit_at` | — (no Elm emission yet) | landed for future String-HOF work |
 | `eco.string.append` / `eco.list.append` | `Utils_append` (3,468 → 67 sites) | type-split at mono; MVar-operand residue keeps the kernel |
@@ -285,7 +285,7 @@ to win.
   non-reflexive leaf). Sound enablement = the float-reachability design in
   `plans/kernel-opt-15-float-free-cse-soundness.md`. CSE_001 binds every
   future merge consumer to a no-Float-reachable-in-result guard.
-- **Mono-level CSE** (`ECO_CSE`, **dark**): built and correct, but the
+- **Mono-level CSE** (`cse.enabled`, **dark**): built and correct, but the
   admissible pool on this codebase is 82 occurrences in 147,860 call sites
   (87.6% of Elm-level redundancy is branch-guarded on both sides), and the
   pass's own analysis costs +1.66% allocations. The same NaN guard applies.

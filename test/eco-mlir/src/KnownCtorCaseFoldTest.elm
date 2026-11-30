@@ -16,7 +16,7 @@ matching on it.
 ## eco
 
 Exercises `Compiler.MonoOpt.KnownCtorCase` (plans/constructor-representation-levels.md K1,
-`ECO_KNOWN_CTOR_CASE`). The CHECK-MLIR-NOT lines assert that the folded sites build no value:
+`repr.knownCtorCase`). The CHECK-MLIR-NOT lines assert that the folded sites build no value:
 each of `KcPair`, `KcRect`, `KcLit` and `KcStep` is built only where the pass folds it, so no
 `eco.construct.custom` names them. `KcKeep` is still built (`kept`), which a CHECK-MLIR line
 asserts, since the fold must not drop a binding that is used after the `case`.

@@ -235,7 +235,7 @@ type alias Group =
 -- ENTRY
 
 
-{-| What the pass merges: every candidate (`General`, `ECO_CSE`), or only hash
+{-| What the pass merges: every candidate (`General`, `cse.enabled`), or only hash
 calls (`HashOnly`, `cse.hashMerge`). The module docstring describes both.
 -}
 type Mode

@@ -9,7 +9,7 @@ ulimit -c 0
 for P in all post-build post-merge post-assign post-mono post-inline post-globalopt post-codegen-nodes; do
   ARM="gcp-$P"
   rm -rf "$BK/eco-stuff"; touch "$REG"
-  ( cd "$BK" && env -u ECO_HEAP_CONFIG $ENV ECO_GC_POINTS=$P ECO_GC_REPORT=1 \
+  ( cd "$BK" && env -u ECO_HEAP_CONFIG $ENV ECO_GC_POINTS=$P ECO_REPORT_GC=1 \
       /usr/bin/time -v -o "$OUT/$ARM.time" ./bin/eco-optFHR make --optimize \
         --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp \
         --output="$OUT/$ARM-out.mlir" /work/compiler/src/Terminal/Main.elm \

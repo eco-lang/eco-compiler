@@ -9,7 +9,7 @@ passes the operator `(+)` to `List.foldl` with a starting value of 0, logging 6.
 
 Exercises two arrow positions that lambda-set specialization (LSS,
 plans/lss-lambda-set-specialization.md) does not stamp, isolated in one module. Run with
-`ECO_MONO_LSS_REPORT=1 ECO_MONO_LSS_ARROW_CENSUS=1` and grep `^pos|` to read the census rows
+`ECO_REPORT_LSS=1 ECO_REPORT_LSS_ARROW=1` and grep `^pos|` to read the census rows
 (path syntax: `a<n>` is argument n, `r` is the result).
 
 The returned closure: `adder` has declared arity 1, so spine injection (LSS_013 in

@@ -21,30 +21,45 @@ namespace Eco::Kernel::NativeDriver {
 // stand-ins returning -1 are compiled into those, and `EcoNativeDriverStatic`'s definitions replace them when linked.
 extern "C" {
 int eco_native_lower_and_link(const char *mlirPath, const char *outputPath,
-                              const char *rootModule);
+                              const char *rootModule, int optLevel,
+                              int splitCodegen, int parallelOpt);
 int eco_native_lower_and_link_bytes(const char *bytes, size_t len,
                                      const char *outputPath);
 }
 
 namespace {
 
-// Runs the file form of the driver on the `( mlirPath, outputPath, rootModule )` tuple of Strings `captured` and
-// returns the Task described on `lowerAndLink`.
+// Runs the file form of the driver on `captured`, a pair of the `( mlirPath, outputPath, rootModule )` tuple of
+// Strings and the `( optLevel, splitCodegen, parallelOpt )` tuple of unboxed Ints, and returns the Task described on
+// `lowerAndLink`.
 HPointer lowerAndLinkBody(HPointer captured) {
     HPointer mlirPathHP;
     HPointer outputPathHP;
     HPointer rootModuleHP;
+    int64_t optLevel;
+    int64_t splitCodegen;
+    int64_t parallelOpt;
     {
-        Tuple3* tup = static_cast<Tuple3*>(
+        Tuple2* pair = static_cast<Tuple2*>(
             Elm::Allocator::instance().resolve(captured));
-        mlirPathHP = tup->a.p;
-        outputPathHP = tup->b.p;
-        rootModuleHP = tup->c.p;
+        Tuple3* paths = static_cast<Tuple3*>(
+            Elm::Allocator::instance().resolve(pair->a.p));
+        Tuple3* settings = static_cast<Tuple3*>(
+            Elm::Allocator::instance().resolve(pair->b.p));
+        mlirPathHP = paths->a.p;
+        outputPathHP = paths->b.p;
+        rootModuleHP = paths->c.p;
+        optLevel = settings->a.i;
+        splitCodegen = settings->b.i;
+        parallelOpt = settings->c.i;
     }
     std::string mp = toString(Export::encode(mlirPathHP));
     std::string op = toString(Export::encode(outputPathHP));
     std::string rm = toString(Export::encode(rootModuleHP));
-    int rc = eco_native_lower_and_link(mp.c_str(), op.c_str(), rm.c_str());
+    int rc = eco_native_lower_and_link(mp.c_str(), op.c_str(), rm.c_str(),
+                                       static_cast<int>(optLevel),
+                                       static_cast<int>(splitCodegen),
+                                       static_cast<int>(parallelOpt));
     if (rc != 0) {
         return failString(
             "Eco.NativeDriver.lowerAndLink: lowering/linking failed "
@@ -87,15 +102,22 @@ HPointer lowerAndLinkBytesBody(HPointer captured) {
 
 } // anonymous namespace
 
-uint64_t lowerAndLink(uint64_t mlirPath, uint64_t outputPath,
-                      uint64_t rootModule) {
+uint64_t lowerAndLink(int64_t optLevel, int64_t splitCodegen,
+                      int64_t parallelOpt, uint64_t mlirPath,
+                      uint64_t outputPath, uint64_t rootModule) {
     HPointer mlirPathHP = Export::decode(mlirPath);
     HPointer outputPathHP = Export::decode(outputPath);
     HPointer rootModuleHP = Export::decode(rootModule);
     Elm::StackRootGuard g(&mlirPathHP, &outputPathHP, &rootModuleHP);
-    HPointer payload = Elm::alloc::tuple3(
+    HPointer settings = Elm::alloc::tuple3(
+        Elm::alloc::unboxedInt(optLevel), Elm::alloc::unboxedInt(splitCodegen),
+        Elm::alloc::unboxedInt(parallelOpt), 0x7);
+    Elm::StackRootGuard gs(&settings);
+    HPointer paths = Elm::alloc::tuple3(
         Elm::alloc::boxed(mlirPathHP), Elm::alloc::boxed(outputPathHP),
         Elm::alloc::boxed(rootModuleHP), 0);
+    HPointer payload = Elm::alloc::tuple2(
+        Elm::alloc::boxed(paths), Elm::alloc::boxed(settings), 0);
     return Export::encode(Eco::Kernel::makeBinding<lowerAndLinkBody>(payload));
 }
 

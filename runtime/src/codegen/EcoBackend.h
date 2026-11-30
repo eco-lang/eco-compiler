@@ -255,8 +255,9 @@ struct EcoBackendJob {
 
     // The requested number of emission partitions: 0 for automatic, 1 for
     // none, or an explicit count. A module with fewer defined functions than
-    // 4000 (or `ECO_SPLIT_MIN_FUNCS`) is never split. Otherwise the count is
-    // the request, or the number of hardware threads for 0, capped at one
+    // 4000 (or `ECO_SPLIT_MIN_FUNCS`) is never split. Otherwise an explicit
+    // count is taken as given, but never above the number of defined
+    // functions, and 0 gives the number of hardware threads capped at one
     // partition per 2000 functions, with at least 2. See
     // `choosePartitionCountForCount`.
     unsigned splitCodegen = 1;
@@ -275,16 +276,6 @@ struct EcoBackendJob {
     // applies. Under `Dev` or `Cgu`, RS4GC also runs per partition, unless
     // an RS4GC dump was asked for.
     ParallelOpt parallelOpt = ParallelOpt::None;
-
-    // Under `ParallelOpt::Dev`, the codegen level for the target machine of
-    // each thread `llvm::SplitModule` emission starts: 0 None, 1 Less,
-    // 2 Default. `~0u` follows `optLevel`. Emission without that split uses
-    // `tm` and ignores this.
-    unsigned devEmitCodeGenLevel = ~0u;
-
-    // Under `ParallelOpt::Dev`, run the per-partition simplification
-    // pipeline at O1 instead of the level `optLevel` gives.
-    bool devOptO1 = false;
 
     // Where to record the time of each backend sub-phase, or null for no
     // recording. Partition threads record into it concurrently, which
@@ -391,8 +382,9 @@ llvm::Error finishReachability(llvm::Module &m,
 // functions, given the request `request` (0 automatic, 1 none, or a count).
 // Returns 1 when `eligible` is false, the request is 1, or there are fewer
 // functions than 4000 (or than `ECO_SPLIT_MIN_FUNCS`, read once). Otherwise
-// returns the request, or the number of hardware threads for 0, capped at
-// `numDefinedFns / 2000` but never below 2.
+// returns an explicit request as given but at most `numDefinedFns`, or for 0
+// the number of hardware threads capped at `numDefinedFns / 2000` but never
+// below 2.
 unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
                                       bool eligible);
 // Records, for the calling thread only, that it lowers partition `i`, or no

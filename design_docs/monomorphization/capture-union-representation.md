@@ -181,4 +181,4 @@ CLOSED; `maxSetSize` stays 8 (the GAP-5 rider fires only when a default-on
 multi-member consumer exists, and none does — the G-1 MapTemplate arm is
 default-off and Borrow's meet is call-site-only). §5's revisit conditions
 remain the reopening criteria, now with condition 1's census available for
-free via `ECO_MONO_LSS_REPORT=1` (`sizeHist` + `multiSetSites`).
+free via `ECO_REPORT_LSS=1` (`sizeHist` + `multiSetSites`).

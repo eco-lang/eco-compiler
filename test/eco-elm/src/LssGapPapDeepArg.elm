@@ -14,7 +14,7 @@ supplied 1) has residual depth 2: its member lands on `/a0` and `/a0/r` stays
 unresolved. `add2 10`, residual depth 1, is the control and must be fully
 covered.
 
-Expected census rows (`ECO_MONO_LSS_REPORT=1 ECO_MONO_LSS_ARROW_CENSUS=1`):
+Expected census rows (`ECO_REPORT_LSS=1 ECO_REPORT_LSS_ARROW=1`):
 `pos|useIt|/a0/r|var`, and no `var` rows for `useOne`.
 
 -}

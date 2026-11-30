@@ -28,7 +28,7 @@ arrow, as happens when a combinator is typed over a function-typed alias like
 function as a call result, a lambda literal and a let-bound local (the
 `enrichFromEnv` path).
 
-Read the analysis with `ECO_MONO_LSS_REPORT=1 ECO_MONO_LSS_ARROW_CENSUS=1` and
+Read the analysis with `ECO_REPORT_LSS=1 ECO_REPORT_LSS_ARROW=1` and
 grep `^pos|`; the decisive rows are `andThenP|/a0/r` and `runP|/a0`.
 
 -}

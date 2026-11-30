@@ -134,7 +134,7 @@ optional fields over defaults); the config-hash discipline is the existing
 one — emit a hash token **only for non-default values** so default builds
 keep byte-identical cache hashes. Env overrides go beside `ECO_MONO_ENGINE`
 in `Builder/Eco/Config.elm:78–118` (`applyEnvOverrides`):
-`ECO_MONO_LSS=0|1|keyed`, `ECO_MONO_LSS_REPORT=1`.
+`ECO_MONO_LSS=0|1|keyed`, `ECO_REPORT_LSS=1`.
 
 ### 2.2 Engine entry plumbing
 

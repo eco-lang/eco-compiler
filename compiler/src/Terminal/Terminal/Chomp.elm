@@ -1,6 +1,6 @@
 module Terminal.Terminal.Chomp exposing
     ( Chomper, Chunk, Suggest
-    , chomp, chompExactly, chompMultiple
+    , chomp, chompExactly, chompMultiple, expandShortFlags
     , chompArg
     , chompNormalFlag, chompRepeatableFlag, chompOnOffFlag, checkForUnknownFlags
     , map, pure, apply, andThen
@@ -46,7 +46,7 @@ by the first chomper that finds completions for that position.
 
 # Parsing
 
-@docs chomp, chompExactly, chompMultiple
+@docs chomp, chompExactly, chompMultiple, expandShortFlags
 
 
 # Argument Chompers
@@ -108,6 +108,66 @@ chomp maybeIndex strings args (Chomper flagChomper) =
 
         ChomperErr suggest flagError ->
             ( addSuggest (Task.succeed []) suggest, Err (BadFlag flagError) )
+
+
+{-| Rewrites the one-letter aliases of value flags in `strings` into their long
+form, before `chomp` sees them. `aliases` pairs each letter with the long name
+it stands for, both without dashes. For the pair `( "O", "opt-level" )`, `-O2`
+and `-O=2` become `--opt-level=2`, and `-O 2` becomes `--opt-level=2` too,
+taking the next string as the value unless it starts with `-`; a lone `-O` with
+no value becomes `--opt-level`, which the flag's chomper reports as missing its
+value. Any other string is left as it is, so an unknown short flag is still
+refused by `checkForUnknownFlags`. Positions are those of the rewritten list.
+-}
+expandShortFlags : List ( String, String ) -> List String -> List String
+expandShortFlags aliases strings =
+    let
+        aliasOf string =
+            if String.startsWith "--" string then
+                Nothing
+
+            else
+                aliases
+                    |> List.filter (\( short, _ ) -> String.startsWith ("-" ++ short) string)
+                    |> List.head
+                    |> Maybe.map
+                        (\( short, long ) ->
+                            let
+                                rest =
+                                    String.dropLeft (1 + String.length short) string
+                            in
+                            ( long
+                            , if String.startsWith "=" rest then
+                                String.dropLeft 1 rest
+
+                              else
+                                rest
+                            )
+                        )
+    in
+    case strings of
+        [] ->
+            []
+
+        string :: rest ->
+            case aliasOf string of
+                Nothing ->
+                    string :: expandShortFlags aliases rest
+
+                Just ( long, "" ) ->
+                    case rest of
+                        value :: restOfRest ->
+                            if String.startsWith "-" value then
+                                ("--" ++ long) :: expandShortFlags aliases rest
+
+                            else
+                                ("--" ++ long ++ "=" ++ value) :: expandShortFlags aliases restOfRest
+
+                        [] ->
+                            [ "--" ++ long ]
+
+                Just ( long, value ) ->
+                    ("--" ++ long ++ "=" ++ value) :: expandShortFlags aliases rest
 
 
 {-| Pairs each string with its position in the list, counting from 0.

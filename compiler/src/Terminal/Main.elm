@@ -10,7 +10,10 @@ Those shapes only describe; they parse nothing. Parsing is done inside each
 positional arguments and flags, rejects any flag the command does not declare,
 and hands the result to the command module's own `run`. So each flag appears
 twice in this file, once in the declared flags for help and once in the
-chomper chain, and the two lists are kept in step by hand.
+chomper chain, and the two lists are kept in step by hand. The exception is
+`make`'s compiler-setting flags, which `Terminal.Make.addSettingFlags` and
+`Terminal.Make.settingsChomper` both build from the one list
+`Builder.Eco.Config.subset`.
 
 The available commands are `init`, `make`, `install`, `uninstall`, `bump` and
 `diff`. Two further slots in the command list are `Terminal.Terminal.disabled`,
@@ -279,6 +282,7 @@ make =
                     (Terminal.onOff "no-cache"
                         "Do not write per-module caches (.eci/.eco/.ecot) or the local build state (d.dat); the next build sees nothing compiled by this one."
                     )
+                |> Make.addSettingFlags
     in
     Terminal.Command
         { name = "make"
@@ -290,10 +294,10 @@ make =
         , run =
             \chunks ->
                 Chomp.chomp Nothing
-                    chunks
+                    (Chomp.expandShortFlags Make.shortFlags chunks)
                     [ Chomp.chompMultiple (Chomp.pure identity) Terminal.elmFile Terminal.parseElmFile
                     ]
-                    (Chomp.pure (\debug_ optimize_ withSourceMaps_ output_ report_ docs_ showPackageErrors_ buildDir_ kernelPackage_ localPackage_ textMlir_ refreshRegistry_ configPath_ stats_ noCache_ -> Make.Flags { debug = debug_, optimize = optimize_, withSourceMaps = withSourceMaps_, output = output_, report = report_, docs = docs_, showPackageErrors = showPackageErrors_, buildDir = buildDir_, kernelPackage = kernelPackage_, localPackage = localPackage_, textMlir = textMlir_, refreshRegistry = refreshRegistry_, configPath = configPath_, stats = stats_, noCache = noCache_ })
+                    (Chomp.pure (\debug_ optimize_ withSourceMaps_ output_ report_ docs_ showPackageErrors_ buildDir_ kernelPackage_ localPackage_ textMlir_ refreshRegistry_ configPath_ stats_ noCache_ settings_ -> Make.Flags { debug = debug_, optimize = optimize_, withSourceMaps = withSourceMaps_, output = output_, report = report_, docs = docs_, showPackageErrors = showPackageErrors_, buildDir = buildDir_, kernelPackage = kernelPackage_, localPackage = localPackage_, textMlir = textMlir_, refreshRegistry = refreshRegistry_, configPath = configPath_, stats = stats_, noCache = noCache_, settings = settings_ })
                         |> Chomp.apply (Chomp.chompOnOffFlag "debug")
                         |> Chomp.apply (Chomp.chompOnOffFlag "optimize")
                         |> Chomp.apply (Chomp.chompOnOffFlag "sourcemaps")
@@ -309,6 +313,7 @@ make =
                         |> Chomp.apply (Chomp.chompNormalFlag "config" Make.configFlag Make.parseConfig)
                         |> Chomp.apply (Chomp.chompOnOffFlag "stats")
                         |> Chomp.apply (Chomp.chompOnOffFlag "no-cache")
+                        |> Chomp.apply Make.settingsChomper
                         |> Chomp.andThen
                             (\value ->
                                 Chomp.checkForUnknownFlags makeFlags

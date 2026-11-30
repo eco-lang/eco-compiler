@@ -486,7 +486,7 @@ translation. Audit bar is high: no transitive `alloc::` reach."*
 
 **`plans/cse-pure-calls.md` status: PROPOSED, unimplemented, unsized.**
 Line 3 verbatim: `**Status: NEW 2026-08-05, UNSIZED. Census (C1) before anything
-else.**` No code exists (`ECO_CSE_REPORT` is not in `Config.elm`). The design is a
+else.**` No code exists (`ECO_REPORT_CSE` is not in `Config.elm`). The design is a
 Mono-level (pre-MLIR) pass slotted into `globalOptimizeWithStats`
 (`MonoGlobalOptimize.elm:128`) after inlining and before phase-5 call staging.
 

@@ -17,15 +17,15 @@ module HashCons exposing (benchBuildHashed, benchHashConsHashed, benchHashConsPl
     its leaves `size` times over.
   - `benchTraverseHashed` (traverse-hashed) does the same with `Hashed` children, reaching each child
     through `Hash.value`: the cost of traversing a hash-consed structure. The timed part hashes
-    nothing, so building it with `ECO_HASH_INTRINSIC=0` changes only `Hash.value` (a kernel call
+    nothing, so building it with `hashIntrinsic = 0` changes only `Hash.value` (a kernel call
     instead of an inline load, plans/hashed-values-and-hash-consing.md F4).
   - `benchBuildHashed` (hashed-build) builds a balanced tree of 2^12 leaves `size` times over through
     the recursive `buildHashedTree`, whose children are `hashed (buildHashedTree ...)`, and sums each:
     natively the builder's `$hashed` worker gives each child a hash slot instead of a wrapper
-    (plans/hashed-result-workers.md); building with `ECO_HASHED_SPINE=0` measures the wrappers.
+    (plans/hashed-result-workers.md); building with `hashedSpine = 0` measures the wrappers.
   - `benchSpineHashed` (hashed-spine) makes `size` values `hashed (case ... of ...)`, two of whose
     three branches build a constructor with fields, and sums them through `Hash.value`: natively the
-    `Hash.hashed` is pushed into the branches (plans/hashed-result-workers.md); `ECO_HASHED_SPINE=0`
+    `Hash.hashed` is pushed into the branches (plans/hashed-result-workers.md); `hashedSpine = 0`
     measures the wrappers.
 
 Checked: a second hash-consing pass leaves the table's size unchanged and gives equal results; the

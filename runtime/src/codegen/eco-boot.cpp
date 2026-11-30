@@ -19,8 +19,7 @@
 //      `eco::lowerMlirSplit`.
 //   4. The object files are linked with the runtime and kernel libraries by
 //      `eco::linkExecutable`, or, for object output split into partitions,
-//      joined into one object by a relocatable link (`-r`) with the system
-//      linker that `EcoBootConfig.h` names.
+//      joined into one object by `eco::relocatableLink`.
 //
 // A `.o` input goes straight to step 4, so an object built earlier can be
 // re-linked against rebuilt runtime and kernel libraries without lowering it
@@ -219,9 +218,10 @@ static cl::opt<bool> gcSections(
 // may be made in MLIR before optimization; see `eco::mlirSplitPartitionCount`.
 static cl::opt<unsigned> splitCodegen(
     "split-codegen",
-    cl::desc("Parallel object emission: split the optimized module into N "
-             "partitions emitted concurrently (executable output only). "
-             "0 = auto (cores), 1 = off"),
+    cl::desc("Parallel lowering: split the module into N partitions "
+             "lowered concurrently (executable and object output). "
+             "0 = auto (cores), 1 = off; an explicit N is used as given, "
+             "up to one partition per function"),
     cl::init(0));
 
 // The parallel-optimization tier, as `eco::ParallelOpt` defines it.
@@ -240,19 +240,6 @@ static cl::opt<eco::ParallelOpt> parallelOpt(
                    "keeps intra-partition inlining; default)")),
     cl::init(eco::ParallelOpt::Cgu));
 
-static cl::opt<unsigned> devEmitCG(
-    "dev-emit-cg",
-    cl::desc("Dev tier only: override the per-partition object-emission CodeGen "
-             "opt level (0=None/FastISel, 1=Less, 2=Default). Default: follow "
-             "-O. Only affects --parallel-opt=dev split workers"),
-    cl::init(~0u));
-
-static cl::opt<bool> devOptO1(
-    "dev-opt-o1",
-    cl::desc("Dev tier only: run the no-inline per-partition simplification "
-             "pipeline at OptimizationLevel::O1 instead of the -O-derived "
-             "level. Off by default"),
-    cl::init(false));
 
 static cl::opt<bool> rs4gcAfterOpt(
     "rs4gc-after-opt",
@@ -615,16 +602,6 @@ static std::string getOutputPath() {
 // Main
 //===----------------------------------------------------------------------===//
 
-// Whether partition objects can be joined into the one requested object with
-// a relocatable link (`systemLinker -r`). COFF linkers have no `-r`, so on
-// Windows object output is not split-eligible; executables still are, since
-// the final link takes every partition object.
-#if defined(_WIN32)
-static constexpr bool kCanRelinkObjects = false;
-#else
-static constexpr bool kCanRelinkObjects = true;
-#endif
-
 // Flushes the output streams and, unless LLVM's timing or statistics reports
 // are on (POSIX only), ends the process with exit status `rc` without running
 // static destructors or freeing what is still allocated.
@@ -870,12 +847,10 @@ int main(int argc, char **argv) {
         job.postRS4GCDumpPath = dumpRS4GCIR;
         job.rs4gcAfterOpt = rs4gcAfterOpt;
         job.splitCodegen = splitCodegen;
-        job.splitEligible = isExe || (objOnly && kCanRelinkObjects);
+        job.splitEligible = isExe || (objOnly && eco::kCanRelocatableLink);
         job.capClosedWorld = capClosedWorld(output);
         job.parallelOpt = parallelOpt;
         job.stats = &stats;
-        job.devEmitCodeGenLevel = devEmitCG;
-        job.devOptO1 = devOptO1;
         const unsigned parts = eco::mlirSplitPartitionCount(*module, job);
         if (parts > 1) {
             std::string objFile;
@@ -917,17 +892,7 @@ int main(int argc, char **argv) {
             if (objOnly) {
                 eco::LoweringStats::Scope scope(stats,
                                                 "Relocatable link (ld -r)");
-                std::string linker = eco::config::systemLinker;
-                llvm::SmallVector<llvm::StringRef> args = {linker, "-r", "-o",
-                                                           objFile};
-                for (const std::string &f : backendResult.objectFiles)
-                    args.push_back(f);
-                std::string errMsg;
-                rc = llvm::sys::ExecuteAndWait(linker, args, std::nullopt, {},
-                                               0, 0, &errMsg);
-                if (rc != 0)
-                    llvm::errs() << "Error: relocatable link failed (rc=" << rc
-                                 << "): " << errMsg << "\n";
+                rc = eco::relocatableLink(backendResult.objectFiles, objFile);
                 for (const std::string &f : backendResult.objectFiles)
                     llvm::sys::fs::remove(f);
             } else {
@@ -1114,12 +1079,10 @@ int main(int argc, char **argv) {
         job.postRS4GCDumpPath = dumpRS4GCIR;
         job.rs4gcAfterOpt = rs4gcAfterOpt;
         job.splitCodegen = splitCodegen;
-        job.splitEligible = isExecutable || (emitObjOnly && kCanRelinkObjects);
+        job.splitEligible = isExecutable || (emitObjOnly && eco::kCanRelocatableLink);
         job.capClosedWorld = capClosedWorld(output);
         job.parallelOpt = parallelOpt;
         job.stats = &stats;
-        job.devEmitCodeGenLevel = devEmitCG;
-        job.devOptO1 = devOptO1;
         job.objectFilePath = emitObjOnly ? objPartsBase : objFile;
         if (auto err = eco::runEcoBackend(*llvmModule, job, &backendResult)) {
             llvm::errs() << "Error: backend pipeline failed: " << llvm::toString(std::move(err)) << "\n";
@@ -1150,17 +1113,7 @@ int main(int argc, char **argv) {
             }
         } else {
             eco::LoweringStats::Scope scope(stats, "Relocatable link (ld -r)");
-            std::string linker = eco::config::systemLinker;
-            llvm::SmallVector<llvm::StringRef> args = {linker, "-r", "-o",
-                                                       objFile};
-            for (const std::string &f : backendResult.objectFiles)
-                args.push_back(f);
-            std::string errMsg;
-            rc = llvm::sys::ExecuteAndWait(linker, args, std::nullopt, {}, 0,
-                                           0, &errMsg);
-            if (rc != 0)
-                llvm::errs() << "Error: relocatable link failed (rc=" << rc
-                             << "): " << errMsg << "\n";
+            rc = eco::relocatableLink(backendResult.objectFiles, objFile);
             for (const std::string &f : backendResult.objectFiles)
                 llvm::sys::fs::remove(f);
         }

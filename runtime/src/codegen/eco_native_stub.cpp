@@ -19,7 +19,10 @@ extern "C" {
 // Returns -1 without reading its arguments.
 __attribute__((weak)) int eco_native_lower_and_link(const char * /*mlirPath*/,
                                                      const char * /*outputPath*/,
-                                                     const char * /*rootModule*/) {
+                                                     const char * /*rootModule*/,
+                                                     int /*optLevel*/,
+                                                     int /*splitCodegen*/,
+                                                     int /*parallelOpt*/) {
     return -1;
 }
 

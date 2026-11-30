@@ -120,7 +120,7 @@ Parent: [invariants-and-design.md](invariants-and-design.md).
 - `runtime/src/codegen/EcoOps.cpp` (`CaseOp::verify`, `PapExtendOp::verify`, `ToHeapOp::verify`, `FromHeapOp::verify`) and `runtime/src/codegen/Ops.td`: verifiers that enforce rows and name some of them.
 - `compiler/tests/TestLogic/`: the Elm checkers, one directory per phase. `TestLogic/Generate/CodeGen/Invariants.elm` holds the syntax tree helpers; `CaseTagsCount.elm` and `CaseTagsCountTest.elm` beside it show the checker pair. The corpus is `SourceIR.Suite.StandardTestSuites`.
 - `compiler/tests/TestLogic/TestPipeline.elm`, `compiler/src/Compiler/Pipeline/Steps.elm`, `test/scripts/check-test-pipeline-production.sh`: how tests compile like production.
-- In-compiler validators under `ECO_MONO_VALIDATE=1`: `Compiler.Monomorphize.ValidateLayout`, `Steps.checkClosureStaging`.
+- In-compiler validators under `ECO_VALIDATE_MONO=1`: `Compiler.Monomorphize.ValidateLayout`, `Steps.checkClosureStaging`.
 - `test/codegen/`: FileCheck fixtures.
 - `test/scripts/check-tla-manifest.sh`, `test/scripts/check-kernel-license-manifest.sh`, `test/scripts/check-large-body-access.sh`: the guard scripts. `test/tla/README.md` ("The canary") and `test/tla/manifest.txt`: the collector models' drift check.
 - `design_docs/invariant-test-logic.md`: the per-rule test design.

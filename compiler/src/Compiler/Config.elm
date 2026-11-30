@@ -1,5 +1,6 @@
 module Compiler.Config exposing
     ( EcoConfig, InlineConfig, BytesFusionConfig, LogicalTypesConfig
+    , NativeConfig, ParallelOpt(..), defaultNative, parallelOptFromString, parallelOptToString
     , default, decoder, hash, clamp
     , InlineName, parseInlineName
     , ReprConfig, defaultRepr
@@ -17,7 +18,8 @@ lambda-set settings `LssConfig` and the watchdog limits `SpecLimits`), CAF
 memoization (`CafMemoConfig`), borrow inference (`BorrowConfig`), chunked lists
 (`ListConfig`), common-subexpression elimination (`CseConfig`), the garbage
 collection before linking (`GcConfig`), bytes fusion (`BytesFusionConfig`),
-the logical-type descriptions (`LogicalTypesConfig`), and a set of switches on
+the logical-type descriptions (`LogicalTypesConfig`), the native backend that
+lowers the MLIR and links the binary (`NativeConfig`), and a set of switches on
 `EcoConfig` itself, most of them each gating one rewrite in the MLIR code
 generator.
 
@@ -38,9 +40,8 @@ settings are the exception: the censuses `qCensus` and `arrowCensus` in
 each adds a token when on.
 
 The second is that the file is a partial override of `default`. Every key is
-optional, a missing key usually takes its value from `default`, and unknown keys
-are ignored. `decoder` lists the exceptions: five settings cannot be set from
-the file at all.
+optional, a missing key takes its value from `default`, and unknown keys are
+ignored. `decoder` lists the few keys read in some other way.
 
 Each block's decoder applies a function, the record's constructor or a lambda,
 to one key after another, so the order of its `D.apply` lines must follow the
@@ -48,6 +49,7 @@ order of that function's parameters. Two of the same type listed in the wrong
 order swap their values and still compile.
 
 @docs EcoConfig, InlineConfig, BytesFusionConfig, LogicalTypesConfig
+@docs NativeConfig, ParallelOpt, defaultNative, parallelOptFromString, parallelOptToString
 @docs default, decoder, hash, clamp
 @docs InlineName, parseInlineName
 @docs ReprConfig, defaultRepr
@@ -129,6 +131,7 @@ type alias EcoConfig =
     , cse : CseConfig
     , gc : GcConfig
     , repr : ReprConfig
+    , native : NativeConfig
     }
 
 
@@ -136,31 +139,31 @@ type alias EcoConfig =
 how values of custom types are represented. Each switch puts a token in `hash`
 when on.
 
-`eraseWrappers` (`ECO_ERASE_WRAPPERS`) represents a value of a type with one
+`eraseWrappers` represents a value of a type with one
 constructor of one field as its field (`Compiler.MonoOpt.EraseWrappers`).
-`eraseUnboxed` (`ECO_ERASE_UNBOXED`) extends it to a wrapper of an Int, Float or
+`eraseUnboxed` extends it to a wrapper of an Int, Float or
 Char, per instantiation, where every view of the value agrees
 (`EraseWrappers.consistentWith`); it does nothing while `eraseWrappers` is
 off.
-`nullableMaybe` (`ECO_NULLABLE_MAYBE`) represents `Just x` as `x` where `x`
+`nullableMaybe` represents `Just x` as `x` where `x`
 can never be the Empty constant (`Compiler.MonoOpt.NullableMaybe`);
-`nullableUser` (`ECO_NULLABLE_USER`) extends it to Maybe-shaped user types whose
+`nullableUser` extends it to Maybe-shaped user types whose
 field holds no embedded constant, and does nothing while `nullableMaybe` is
 off.
-`knownCtorCase` (`ECO_KNOWN_CTOR_CASE`) folds a `case` on a value built by a
-known constructor in the inliner. `sretCtors` (`ECO_SRET_CTORS`) extends
+`knownCtorCase` folds a `case` on a value built by a
+known constructor in the inliner. `sretCtors` extends
 `sretResults` to returned single-constructor values with two or three fields.
-`taggedUnions` (`ECO_TAGGED_UNIONS`) represents a constructor of a
+`taggedUnions` represents a constructor of a
 multi-constructor type whose one field is boxed as that field's word tagged
 with its index (`Compiler.MonoOpt.TaggedUnions`,
 plans/constructor-representation-followups.md F1).
 
-`validate` (`ECO_REPR_VALIDATE=1`, also on under `mono.validate`) checks the
+`validate` (`ECO_VALIDATE_REPR=1`, also on under `mono.validate`) checks the
 graph after the passes: MONO_031 and the representation-meets check of
 `Compiler.Monomorphize.ValidateRepresentation`. It changes no output and has
 no token.
 
-`census` (`ECO_CTOR_CENSUS=<path>`) tags every constructor the program builds
+`census` (`ECO_REPORT_CTOR=<path>`) tags every constructor the program builds
 with its census class and writes the class table to the path
 (`Compiler.GenerateMlir.CtorCensus`); it has the token `ctorc=1`.
 
@@ -197,7 +200,7 @@ and reuses the result.
 
 `minCost` is the cost below which a repeated expression is not worth a binding,
 and `maxPerDef` caps the groups of repeats merged in one definition. `report`
-prints a census on stderr and cannot be set from the file.
+prints a census on stderr.
 
 `enabled` is off by default. When it is on, `hash` gets `cse=1`, and a token
 for each of the two limits that differs from `default`. `report` has no token.
@@ -230,7 +233,7 @@ it. `mapTemplate`, off by default,
 replaces the body of each licensed `List.map` specialization with an
 `eco.list.map` op; `Compiler.MonoOpt.MapTemplate` decides which are licensed,
 and it licenses none unless `chunks` is also on. `report` prints a census of
-recognized list combinators on stderr and cannot be set from the file.
+recognized list combinators on stderr.
 
 `chunks`, `consIntrinsic` and `mapTemplate` each have a token in `hash` when
 on. `report` has none.
@@ -299,11 +302,11 @@ type MonoEngine
 {-| The settings of monomorphization: which engine runs, the LSS settings the
 solver engine reads, and the watchdog limits.
 
-`diffDump`, `validate` and `stagingReport` cannot be set from the file, and
-none has a token in `hash`. `diffDump` adds the first differing node to the
+None of `diffDump`, `validate` and `stagingReport` has a token in `hash`.
+`diffDump` adds the first differing node to the
 error `EngineDiff` gives on a mismatch. `validate` runs validators on the
 program before and after monomorphization and fails the compile on a
-violation. `stagingReport` (`ECO_STAGING_REPORT=1`) prints the staging and
+violation. `stagingReport` (`ECO_REPORT_STAGING=1`) prints the staging and
 generic-call census after global optimization and tags generic calls in the
 MLIR with their reason
 (plans/staging-honesty-and-production-test-pipeline.md P0); it changes no
@@ -565,6 +568,91 @@ type alias LogicalTypesConfig =
     { customMaxFields : Int }
 
 
+{-| The settings of the native backend, which lowers the program's MLIR to
+machine code and links the binary (`Eco.NativeDriver.lowerAndLink`, and
+`EcoNativeOptions` in `runtime/src/codegen/EcoNativeDriver.h`). They apply only
+to native output, and none has a token in `hash`: they change no MLIR, and the
+binary is rebuilt on every build.
+
+`optLevel` is the LLVM optimization level, 0 to 3, for both the IR pipeline
+and the code generator; `clamp` keeps it in range. At 0 the program is not
+split into partitions, and nothing is optimized.
+
+`splitCodegen` is the number of partitions the program is split into and
+lowered in parallel: 0 chooses one per core, capped at one per 2000 functions,
+1 splits nothing, and any other count is used as given, up to one partition per
+function. A program with fewer than 4000 functions is never split. `clamp`
+makes a negative count 0.
+
+`parallelOpt` is how a split program is optimized; see `ParallelOpt`.
+
+-}
+type alias NativeConfig =
+    { optLevel : Int
+    , splitCodegen : Int
+    , parallelOpt : ParallelOpt
+    }
+
+
+{-| How the native backend optimizes a program split into partitions
+(`eco::ParallelOpt`). `ParallelNone` optimizes the whole program on one thread
+and splits only the emission of machine code. `ParallelDev` gives each
+partition only the per-function simplification pipeline, without the inliner:
+the fastest build and the slowest code. `ParallelCgu`, the default, gives each
+partition the full pipeline, inlining included. In the file and the environment
+they are `"none"`, `"dev"` and `"cgu"`.
+-}
+type ParallelOpt
+    = ParallelNone
+    | ParallelDev
+    | ParallelCgu
+
+
+{-| The native settings of `default`: the backend's own defaults, `-O2`, the
+partition count chosen automatically, and `ParallelCgu`.
+-}
+defaultNative : NativeConfig
+defaultNative =
+    { optLevel = 2
+    , splitCodegen = 0
+    , parallelOpt = ParallelCgu
+    }
+
+
+{-| Returns the tier that `s` names, `"none"`, `"dev"` or `"cgu"`, ignoring
+case and surrounding whitespace, or `Nothing` for any other string.
+-}
+parallelOptFromString : String -> Maybe ParallelOpt
+parallelOptFromString s =
+    case String.toLower (String.trim s) of
+        "none" ->
+            Just ParallelNone
+
+        "dev" ->
+            Just ParallelDev
+
+        "cgu" ->
+            Just ParallelCgu
+
+        _ ->
+            Nothing
+
+
+{-| Returns the name of a tier, as `parallelOptFromString` reads it.
+-}
+parallelOptToString : ParallelOpt -> String
+parallelOptToString p =
+    case p of
+        ParallelNone ->
+            "none"
+
+        ParallelDev ->
+            "dev"
+
+        ParallelCgu ->
+            "cgu"
+
+
 {-| The built-in configuration, and the value each key missing from
 `eco-config.json` falls back to.
 
@@ -631,6 +719,7 @@ default =
     , constThunks = 2
     , constThunksReport = False
     , repr = defaultRepr
+    , native = defaultNative
     }
 
 
@@ -661,10 +750,8 @@ Every key is optional, in the document and in each object within it, and a
 missing key takes its value from `default`. Unknown keys are ignored. The
 exceptions are these:
 
-  - An `engine` or `borrow.reify` string that is not recognized gives the
-    default.
-  - `list.report`, `cse.report`, `mono.diffDump`, `mono.validate` and
-    `mono.stagingReport` are not read; they always take their default.
+  - An `engine`, `borrow.reify` or `native.parallelOpt` string that is not
+    recognized gives the default.
   - The two `LssStampConfig` settings are read from the `mono.lss` object
     itself, as `instanceQualMaxInstances` and `census`.
 
@@ -702,6 +789,25 @@ decoder =
         |> D.apply (D.optionalField "cse" cseDecoder default.cse)
         |> D.apply (D.optionalField "gc" gcDecoder default.gc)
         |> D.apply (D.optionalField "repr" reprDecoder default.repr)
+        |> D.apply (D.optionalField "native" nativeDecoder default.native)
+
+
+{-| A decoder for the `native` object, each key falling back to `default`. A
+`parallelOpt` string that `parallelOptFromString` does not recognize gives the
+default. It does not check the ranges of the numbers; `clamp` does.
+-}
+nativeDecoder : D.Decoder x NativeConfig
+nativeDecoder =
+    D.pure
+        (\optLevel splitCodegen parallelOpt ->
+            { optLevel = optLevel
+            , splitCodegen = splitCodegen
+            , parallelOpt = Maybe.withDefault default.native.parallelOpt parallelOpt
+            }
+        )
+        |> D.apply (D.optionalField "optLevel" D.int default.native.optLevel)
+        |> D.apply (D.optionalField "splitCodegen" D.int default.native.splitCodegen)
+        |> D.apply (D.optionalField "parallelOpt" (D.map parallelOptFromString D.string) Nothing)
 
 
 {-| A decoder for the `repr` object, each key falling back to `default`.
@@ -730,30 +836,23 @@ gcDecoder =
 
 
 {-| A decoder for the `list` object, each key falling back to `default`.
-`report` is not read and keeps its default.
 -}
 listDecoder : D.Decoder x ListConfig
 listDecoder =
-    D.pure
-        (\chunks consIntrinsic mapTemplate ->
-            { chunks = chunks
-            , consIntrinsic = consIntrinsic
-            , mapTemplate = mapTemplate
-            , report = default.list.report
-            }
-        )
+    D.pure ListConfig
         |> D.apply (D.optionalField "chunks" D.bool default.list.chunks)
         |> D.apply (D.optionalField "consIntrinsic" D.bool default.list.consIntrinsic)
         |> D.apply (D.optionalField "mapTemplate" D.bool default.list.mapTemplate)
+        |> D.apply (D.optionalField "report" D.bool default.list.report)
 
 
 {-| A decoder for the `cse` object, each key falling back to `default`.
-`report` is not read and keeps its default.
 -}
 cseDecoder : D.Decoder x CseConfig
 cseDecoder =
-    D.pure (\enabled minCost maxPerDef hashMerge -> CseConfig enabled default.cse.report minCost maxPerDef hashMerge)
+    D.pure CseConfig
         |> D.apply (D.optionalField "enabled" D.bool default.cse.enabled)
+        |> D.apply (D.optionalField "report" D.bool default.cse.report)
         |> D.apply (D.optionalField "minCost" D.int default.cse.minCost)
         |> D.apply (D.optionalField "maxPerDef" D.int default.cse.maxPerDef)
         |> D.apply (D.optionalField "hashMerge" D.bool default.cse.hashMerge)
@@ -870,27 +969,28 @@ borrowReifyFromString s =
             Nothing
 
 
-{-| A decoder for the `mono` object, which has the keys `engine`, `lss` and
-`limits`.
+{-| A decoder for the `mono` object, which has the keys `engine`, `diffDump`,
+`validate`, `stagingReport`, `lss` and `limits`.
 
 A missing `engine`, or one that is not recognized, gives `default`'s engine.
-`diffDump`, `validate` and `stagingReport` are not read and keep their
-defaults.
 
 -}
 monoDecoder : D.Decoder x MonoConfig
 monoDecoder =
     D.pure
-        (\engine lss limits ->
+        (\engine diffDump validate stagingReport lss limits ->
             { engine = Maybe.withDefault default.mono.engine engine
-            , diffDump = default.mono.diffDump
-            , validate = default.mono.validate
-            , stagingReport = default.mono.stagingReport
+            , diffDump = diffDump
+            , validate = validate
+            , stagingReport = stagingReport
             , lss = lss
             , limits = limits
             }
         )
         |> D.apply (D.optionalField "engine" (D.map monoEngineFromString D.string) Nothing)
+        |> D.apply (D.optionalField "diffDump" D.bool default.mono.diffDump)
+        |> D.apply (D.optionalField "validate" D.bool default.mono.validate)
+        |> D.apply (D.optionalField "stagingReport" D.bool default.mono.stagingReport)
         |> D.apply (D.optionalField "lss" lssDecoder defaultLss)
         |> D.apply (D.optionalField "limits" specLimitsDecoder defaultLimits)
 
@@ -954,9 +1054,9 @@ monoEngineFromString s =
 {-| Returns `cfg` with every setting that has hard bounds brought within them,
 together with a warning for each setting it changed.
 
-`logicalTypes.customMaxFields` is brought within 1 to 24, and an
-`inline.whitelist` or `inline.blacklist` entry that `parseInlineName` rejects
-is dropped.
+`logicalTypes.customMaxFields` is brought within 1 to 24, `native.optLevel`
+within 0 to 3, a negative `native.splitCodegen` to 0, and an `inline.whitelist`
+or `inline.blacklist` entry that `parseInlineName` rejects is dropped.
 
 -}
 clamp : EcoConfig -> ( EcoConfig, List String )
@@ -991,9 +1091,49 @@ clamp cfg =
 
         inline =
             cfg1.inline
+
+        ( native, nativeWarnings ) =
+            clampNative cfg1.native
     in
-    ( { cfg1 | inline = { inline | whitelist = whitelist, blacklist = blacklist } }
-    , cmfWarnings ++ whitelistWarnings ++ blacklistWarnings
+    ( { cfg1 | inline = { inline | whitelist = whitelist, blacklist = blacklist }, native = native }
+    , cmfWarnings ++ whitelistWarnings ++ blacklistWarnings ++ nativeWarnings
+    )
+
+
+{-| Returns `native` with `optLevel` brought within 0 to 3 and a negative
+`splitCodegen` made 0, and a warning for each one changed.
+-}
+clampNative : NativeConfig -> ( NativeConfig, List String )
+clampNative native =
+    let
+        optLevel =
+            Basics.clamp 0 3 native.optLevel
+
+        splitCodegen =
+            max 0 native.splitCodegen
+
+        warn key from to =
+            "eco-config.json: native."
+                ++ key
+                ++ " "
+                ++ String.fromInt from
+                ++ " is out of range; clamped to "
+                ++ String.fromInt to
+                ++ "."
+    in
+    ( { native | optLevel = optLevel, splitCodegen = splitCodegen }
+    , List.filterMap identity
+        [ if optLevel /= native.optLevel then
+            Just (warn "optLevel" native.optLevel optLevel)
+
+          else
+            Nothing
+        , if splitCodegen /= native.splitCodegen then
+            Just (warn "splitCodegen" native.splitCodegen splitCodegen)
+
+          else
+            Nothing
+        ]
     )
 
 
@@ -1095,7 +1235,7 @@ by `|`.
 The key depends on nothing else, so a file that spells out `default` gets the
 same key as no file at all. No token comes from any `report` setting,
 `cafMemo.census`, `constThunksReport`, `hashedCensus`, `mono.diffDump`, `mono.validate`,
-`mono.limits`, `gc`, or any `borrow` setting.
+`mono.limits`, `gc`, any `borrow` setting, or any `native` setting.
 
 Many switches have a token only when on, and many limits only when they
 differ from `default`. Among the engines, `EngineSolver` and `EngineDiff` have

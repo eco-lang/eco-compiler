@@ -3,7 +3,7 @@
 #
 # The constructor census of the self-compile (plans/constructor-representation-levels.md, M0 and
 # the gates that use it). Uses the bootstrap's native compiler (build/compiler/build-kernel/bin/
-# eco-compiler-boot) to compile the compiler to MLIR with ECO_CTOR_CENSUS set and the given
+# eco-compiler-boot) to compile the compiler to MLIR with ECO_REPORT_CTOR set and the given
 # environment (for example ECO_ERASE_WRAPPERS=0 for a baseline), lowers it with eco-boot-native into
 # a census binary, and runs that binary on the Stage 7a workload (the compiler compiling itself,
 # solver and LSS, cold project cache), writing the class table and the runtime counts under
@@ -23,7 +23,7 @@ COMPILER=${ECO_CENSUS_COMPILER:-$BK/bin/eco-compiler-boot}
 ulimit -c 0
 cd "$BK"
 echo "[$label] compiling the census compiler with $COMPILER"
-env "$@" ECO_CTOR_CENSUS="$OUT/table.tsv" "$COMPILER" make --optimize \
+env "$@" ECO_REPORT_CTOR="$OUT/table.tsv" "$COMPILER" make --optimize \
     --kernel-package eco/compiler --local-package eco/kernel="$ROOT/eco-kernel-cpp" \
     --output="$OUT/census.mlir" "$ENTRY" > "$OUT/compile.log" 2>&1
 echo "[$label] lowering"

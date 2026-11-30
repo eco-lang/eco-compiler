@@ -174,36 +174,6 @@ bool pathEndsWith(const std::string &path, const char *suffix) {
            path.compare(path.size() - n, n, suffix) == 0;
 }
 
-// Joins `objectFiles` into the one object `outputPath` with a relocatable
-// link: `$ECO_LD -r` if that variable is set, otherwise the ld.lld in the
-// installation's lib/eco-runtime if there is one, otherwise the host linker
-// found at configure time. Returns 0 on success and 1 on failure.
-int relocatableLink(const std::vector<std::string> &objectFiles,
-                    const std::string &outputPath) {
-    std::string linker;
-    if (const char *e = ::getenv("ECO_LD"); e && *e) {
-        linker = e;
-    } else {
-        std::string dir = eco::config::runtimeDir();
-        if (!dir.empty() && llvm::sys::fs::exists(dir + "/ld.lld"))
-            linker = dir + "/ld.lld";
-        else
-            linker = eco::config::systemLinker;
-    }
-    llvm::SmallVector<llvm::StringRef> args = {linker, "-r", "-o", outputPath};
-    for (const std::string &f : objectFiles)
-        args.push_back(f);
-    std::string errMsg;
-    int rc = llvm::sys::ExecuteAndWait(linker, args, std::nullopt, {}, 0, 0,
-                                       &errMsg);
-    if (rc != 0) {
-        llvm::errs() << "Error: relocatable link with " << linker
-                     << " failed (rc=" << rc << "): " << errMsg << "\n";
-        return 1;
-    }
-    return 0;
-}
-
 // Lowers the parsed `module` and links it at `outputPath`, as
 // `compileMlirFileToExecutable` describes, and returns 0 or 1. Takes
 // ownership of `module` and frees it before returning; its MLIRContext must
@@ -235,8 +205,8 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
 
     // EcoSplit: partition in MLIR and translate and lower every
     // partition in parallel. Executables are split-eligible, and so are
-    // objects outside Windows: their partitions are joined into the one
-    // object asked for by a relocatable link (`ld -r`), as eco-boot does.
+    // objects where `eco::relocatableLink` exists (outside Windows): their
+    // partitions are joined into the one object asked for, as eco-boot does.
     {
         const bool objOnly = pathEndsWith(outputPath, ".o");
         const bool shared = pathEndsWith(outputPath, ".so") ||
@@ -251,18 +221,12 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
         job.preRS4GCDumpPath = opts.preRS4GCDumpPath;
         job.postRS4GCDumpPath = opts.postRS4GCDumpPath;
         job.splitCodegen = opts.splitCodegen;
-#if defined(_WIN32)
-        job.splitEligible = !objOnly && !shared;
-#else
-        job.splitEligible = !shared;
-#endif
+        job.splitEligible = !shared && (!objOnly || eco::kCanRelocatableLink);
         job.capClosedWorld = !objOnly && !shared;
         job.parallelOpt = opts.parallelOpt == 1   ? eco::ParallelOpt::Dev
                           : opts.parallelOpt == 2 ? eco::ParallelOpt::Cgu
                                                   : eco::ParallelOpt::None;
         job.stats = opts.stats;
-        job.devEmitCodeGenLevel = opts.devEmitCodeGenLevel;
-        job.devOptO1 = opts.devOptO1;
         const unsigned parts =
             job.splitEligible ? eco::mlirSplitPartitionCount(*module, job) : 1;
         if (parts > 1) {
@@ -297,7 +261,7 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
                 if (opts.stats)
                     scope = std::make_unique<eco::LoweringStats::Scope>(
                         *opts.stats, "Relocatable link (ld -r)");
-                rc = relocatableLink(backendResult.objectFiles, outputPath);
+                rc = eco::relocatableLink(backendResult.objectFiles, outputPath);
                 for (const std::string &f : backendResult.objectFiles)
                     llvm::sys::fs::remove(f);
             } else {
@@ -443,8 +407,6 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
                           : opts.parallelOpt == 2 ? eco::ParallelOpt::Cgu
                                                   : eco::ParallelOpt::None;
         job.stats = opts.stats;
-        job.devEmitCodeGenLevel = opts.devEmitCodeGenLevel;
-        job.devOptO1 = opts.devOptO1;
         if (auto err = eco::runEcoBackend(*llvmModule, job, &backendResult)) {
             llvm::errs() << "Error: backend pipeline failed: " << llvm::toString(std::move(err)) << "\n";
             llvm::sys::fs::remove(objFile);
@@ -1455,50 +1417,80 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
 #endif // _WIN32 / __APPLE__ / else
 }
 
+int relocatableLink(const std::vector<std::string> &objectFiles,
+                    const std::string &outputPath) {
+#if defined(_WIN32)
+    (void)objectFiles;
+    (void)outputPath;
+    llvm::errs() << "Error: a relocatable link (-r) is not supported on "
+                    "Windows\n";
+    return 1;
+#else
+    std::deque<std::string> owned;
+    llvm::SmallVector<llvm::StringRef> args;
+#if defined(__APPLE__)
+    // The clang driver passes -r to ld64; -nostdlib keeps it from adding
+    // the startup objects and libraries an executable link would get.
+    const DarwinToolchain &tc = darwinToolchain();
+    if (tc.clang.empty()) {
+        llvm::errs() << "Error: a relocatable link needs the Xcode Command "
+                        "Line Tools, and xcrun could not find clang. Install "
+                        "them with:\n    xcode-select --install\n";
+        return 1;
+    }
+    args = {tc.clang, "-r", "-nostdlib", "-arch", eco::config::darwinArch};
+#else
+    // The linker `linkExecutable` uses for an executable: the bundled
+    // ld.lld in the static-musl bundle, the host linker otherwise.
+    owned.push_back(eco::config::ecoStaticMusl
+                        ? eco::config::resolveFile(eco::config::bundledLinker)
+                        : std::string(eco::config::systemLinker));
+    args = {owned.back(), "-r"};
+#endif
+    const std::string program = args[0].str();
+    args.push_back("-o");
+    args.push_back(outputPath);
+    for (const std::string &f : objectFiles)
+        args.push_back(f);
+    std::string errMsg;
+    int rc = llvm::sys::ExecuteAndWait(program, args, std::nullopt, {}, 0, 0,
+                                       &errMsg);
+    if (rc != 0) {
+        llvm::errs() << "Error: relocatable link with " << program
+                     << " failed (rc=" << rc << "): " << errMsg << "\n";
+        llvm::sys::fs::remove(outputPath);
+        return 1;
+    }
+    return 0;
+#endif
+}
+
 } // namespace eco
 
 //===----------------------------------------------------------------------===//
-// C ABI implementation: default EcoNativeOptions, plus `rootModule` if given.
+// C ABI implementation: `EcoNativeAPI.h` gives the contracts.
 //===----------------------------------------------------------------------===//
-
-// The options `eco make` lowers with: the defaults, changed by environment
-// variables, since `eco make` has no flags for them.
-//
-//   ECO_OPT_LEVEL=0..3     the LLVM optimization level (default 2)
-//   ECO_SPLIT_CODEGEN=N    the partition count: 0 automatic (default), 1 none
-//   ECO_PARALLEL_OPT=dev   the Dev parallel-optimization tier (no cross-
-//                          function inlining), `none`, or `cgu` (default)
-//   ECO_DEV_OPT_O1=1       under the Dev tier, optimize each partition at O1
-static eco::EcoNativeOptions envNativeOptions() {
-    eco::EcoNativeOptions opts;
-    auto num = [](const char *name, unsigned &out) {
-        if (const char *e = ::getenv(name); e && *e)
-            out = (unsigned)strtoul(e, nullptr, 10);
-    };
-    num("ECO_OPT_LEVEL", opts.optLevel);
-    num("ECO_SPLIT_CODEGEN", opts.splitCodegen);
-    if (const char *e = ::getenv("ECO_PARALLEL_OPT"); e && *e) {
-        std::string_view v(e);
-        opts.parallelOpt = v == "dev" ? 1 : v == "cgu" ? 2 : 0;
-    }
-    if (const char *e = ::getenv("ECO_DEV_OPT_O1"); e && *e && *e != '0')
-        opts.devOptO1 = true;
-    return opts;
-}
 
 extern "C" int eco_native_lower_and_link(const char *mlirPath,
                                           const char *outputPath,
-                                          const char *rootModule) {
-    eco::EcoNativeOptions opts = envNativeOptions();
+                                          const char *rootModule, int optLevel,
+                                          int splitCodegen, int parallelOpt) {
+    eco::EcoNativeOptions opts;
     if (rootModule != nullptr)
         opts.rootModule = rootModule;
+    if (optLevel >= 0)
+        opts.optLevel = static_cast<unsigned>(optLevel);
+    if (splitCodegen >= 0)
+        opts.splitCodegen = static_cast<unsigned>(splitCodegen);
+    if (parallelOpt >= 0)
+        opts.parallelOpt = static_cast<unsigned>(parallelOpt);
     return eco::compileMlirFileToExecutable(mlirPath, outputPath, opts);
 }
 
 extern "C" int eco_native_lower_and_link_bytes(const char *mlirBytes,
                                                 size_t mlirLen,
                                                 const char *outputPath) {
-    eco::EcoNativeOptions opts = envNativeOptions();
+    eco::EcoNativeOptions opts;
     return eco::compileMlirBytesToExecutable(mlirBytes, mlirLen, outputPath,
                                               opts);
 }

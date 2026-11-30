@@ -36,13 +36,21 @@ extern "C" {
 // binary as the symbol `__eco_root_module`, and otherwise it is ignored. The
 // driver's errors are written to standard error. The stub definition returns
 // -1 without doing anything.
+//
+// The last three arguments are the `eco::EcoNativeOptions` fields of the
+// same names: `optLevel` 0 to 3 (above 3 is 3), `splitCodegen` 0 for
+// automatic, 1 for none or a partition count, and `parallelOpt` 0 for the
+// None tier, 1 for Dev and 2 for Cgu. A negative value leaves that field at
+// its default.
 int eco_native_lower_and_link(const char *mlirPath, const char *outputPath,
-                              const char *rootModule);
+                              const char *rootModule, int optLevel,
+                              int splitCodegen, int parallelOpt);
 
 // Lowers the `mlirLen` bytes of MLIR at `mlirBytes` and links them into a
 // native binary at `outputPath`, as `eco_native_lower_and_link` does for a
-// file, except that no root module name can be given. The bytes are read
-// only during the call.
+// file, except that no root module name or settings can be given: it
+// lowers with the default `eco::EcoNativeOptions`. The bytes are read only
+// during the call.
 int eco_native_lower_and_link_bytes(const char *mlirBytes, size_t mlirLen,
                                     const char *outputPath);
 

@@ -20,7 +20,7 @@ Exercises aggregate promotion and its follow-ons (plans/opt-tier1-aggregate-prom
 
 The helpers cover each promotion route: loop-local and loop-carried values in tail-recursive functions (scalar-split loop variables, compiler/src/Compiler/GenerateMlir/TailRec.elm); pair-returning functions that gain a `$sret` worker and pair-consuming functions that gain a `$psplit` worker (compiler/src/Compiler/GenerateMlir/Expr.elm); the selection fixpoint that admits forwarding chains; and inline constructor calls. Helpers marked NEGATIVE in their docstrings must stay on the heap path (the value escapes, is returned or is used whole).
 
-The flags in compiler/src/Builder/Eco/Config.elm (`ECO_AGG_PROMOTE`, `ECO_SRET_RESULTS`, ...) change only the encoding, so every CHECK line must print the same with promotion on or off.
+The flags in compiler/src/Builder/Eco/Config.elm (`aggPromote`, `sretResults`, ...) change only the encoding, so every CHECK line must print the same with promotion on or off.
 
 -}
 

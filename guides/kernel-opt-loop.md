@@ -55,18 +55,18 @@ consumer), and puts each item's Phase-0 census after the siblings that would per
 | # | item | why here | flag(s) | change surface |
 |---|---|---|---|---|
 | 1 | **07** kernel-facts-table | spine: unblocks 03/08/11/12/13; landing it before 05/14 saves a `KernelSigs`→`KernelFacts` row migration | none (inert table) | Elm (+**new .elm ⇒ reconfigure**), one C++ deletion |
-| 2 | **01** list-cons → construct.list | independent; highest-confidence wall bet; must precede 14 (chunk-counter parity) and 10 (census population) | `ECO_LIST_CONS_INTRINSIC` | Elm front-end |
+| 2 | **01** list-cons → construct.list | independent; highest-confidence wall bet; must precede 14 (chunk-counter parity) and 10 (census population) | `list.consIntrinsic` | Elm front-end |
 | 3 | **02** array-push churn | independent; census-first, then a compiler-source rewrite with a byte-identity gate | `ECO_ARRAY_PUSH_CENSUS` (P0 only) | C++ census, then Elm compiler source |
-| 4 | **04** string.length / code_unit_at | independent; hard blocker for 14 Phase 6 | `ECO_STRING_LENGTH_OP`, `ECO_STRING_LEN_INLINE` | Elm + backend + kernel C++ |
-| 5 | **05** Utils_append type split | independent; 07 already shipped ⇒ borrow axes go straight into `KernelFacts`; enables 14's `String_cons` rider | `ECO_APPEND_SPLIT`, `ECO_APPEND_CENSUS` | Elm + backend + kernel C++ |
-| 6 | **06** string ordering cmp3 | must precede 03 (03's Phase 5 is gated on 06's residue numbers) and lands first in the shared `Intrinsics.elm` region | `ECO_STRING_ORDER_INTRINSIC` | Elm front-end only |
-| 7 | **03** value.eq fast path | needs 07 Phase 5 (the fprintf deletion) and 06's residue numbers; merges on top of 06 in `Intrinsics.elm`/`Config.elm` | `ECO_VALUE_EQ`, `_STRCASE`, `_INLINE`, `_GCLEAF` | Elm + backend + kernel C++ |
-| 8 | **08** kernel gc-leaf stamp | needs 07's facts rows; carries `KERNEL_FACTS_001` | `ECO_KERNEL_GCLEAF_EMIT`, `ECO_KERNEL_GCLEAF` | Elm + backend + new C++ test |
+| 4 | **04** string.length / code_unit_at | independent; hard blocker for 14 Phase 6 | `stringLengthOp`, `ECO_STRING_LEN_INLINE` | Elm + backend + kernel C++ |
+| 5 | **05** Utils_append type split | independent; 07 already shipped ⇒ borrow axes go straight into `KernelFacts`; enables 14's `String_cons` rider | `appendSplit`, `ECO_APPEND_CENSUS` | Elm + backend + kernel C++ |
+| 6 | **06** string ordering cmp3 | must precede 03 (03's Phase 5 is gated on 06's residue numbers) and lands first in the shared `Intrinsics.elm` region | `stringOrderIntrinsic` | Elm front-end only |
+| 7 | **03** value.eq fast path | needs 07 Phase 5 (the fprintf deletion) and 06's residue numbers; merges on top of 06 in `Intrinsics.elm`/`Config.elm` | `valueEq`, `_STRCASE`, `_INLINE`, `_GCLEAF` | Elm + backend + kernel C++ |
+| 8 | **08** kernel gc-leaf stamp | needs 07's facts rows; carries `KERNEL_FACTS_001` | `kernelGcLeaf`, `ECO_KERNEL_GCLEAF` | Elm + backend + new C++ test |
 | 9 | **09** GCPrepare barrier relaxation | consumes 08's `eco.gc_leaf`; census (Phase 1) before any transform | `ECO_GCPREPARE_{CENSUS,MERGE,GROUP_INLINE,LEAF_SAFEPOINT}` (LEAF_SAFEPOINT since removed with the MLIR root operands) | backend only |
-| 10 | **11** mono DCE + cost model | needs 07; authors `debug-log-ordering-policy.md` that 13 waits on (13's census ride-along has a stated fallback) | `ECO_KERNEL_FACTS_DCE`, `ECO_KERNEL_COST_*` | Elm front-end |
-| 11 | **13** mono CSE | needs 07 + 11's policy doc; census-gated at every step | `ECO_CSE*` | Elm (+**new .elm ⇒ reconfigure**) |
+| 10 | **11** mono DCE + cost model | needs 07; authors `debug-log-ordering-policy.md` that 13 waits on (13's census ride-along has a stated fallback) | `inline.kernelFactsDce`, `ECO_KERNEL_COST_*` | Elm front-end |
+| 11 | **13** mono CSE | needs 07 + 11's policy doc; census-gated at every step | `cse.enabled*` | Elm (+**new .elm ⇒ reconfigure**) |
 | 12 | **10** MLIR CSE + folders | its Phase-0 census must reflect 13's residual; lands second vs 09 ⇒ keeps the order fold → CSE → mark → GCPrepare | `ECO_MLIR_CSE`, `ECO_MLIR_FOLD` | backend only |
-| 13 | **12** eco.call purity attr | needs 07; lands second vs 09 ⇒ owes the `eco.cse_safe` strip move above the `isCallSafepoint` guard; 10 is already in so fixture F5 ships with it | `ECO_CALL_PURITY` | Elm + backend |
+| 13 | **12** eco.call purity attr | needs 07; lands second vs 09 ⇒ owes the `eco.cse_safe` strip move above the `isCallSafepoint` guard; 10 is already in so fixture F5 ships with it | `callPurityAttrs` | Elm + backend |
 | 14 | **14** Elm-source List HOFs | Phase 6 needs 04 + 05; parity baseline needs 01; row deletions need 07 | `ECO_LIST_SHUNT_REVERSE`, CMake `ECO_CORE_OVERLAY` | Elm + elm/core overlay + kernel deletions |
 
 Track state in `@kernel-opt-status.md` — one row per item, one sub-row per benchmarked phase.
@@ -109,7 +109,7 @@ mkdir -p "$SCRATCH"
 # 1. Loop-entry baseline binary, built with the standard track env (benchmarks/kernel-opt.md §Methodology).
 rm -f "$BK/bin/eco-compiler.mlir" "$BK/bin/eco-compiler"        # ninja is env-blind; force Stage 5
 rm -rf "$BK/eco-stuff"
-ECO_MONO_ENGINE=solver ECO_MONO_LSS=1 ECO_BORROW=1 ECO_AGG_PROMOTE=1 \
+ECO_MONO_ENGINE=solver ECO_MONO_LSS=1 ECO_BORROW=1 \
     cmake --build build --target eco-compiler
 cp -p "$BK/bin/eco-compiler" "$BK/bin/eco-kopt-base"
 cp -p "$BK/bin/eco-compiler.mlir" "$SCRATCH/base-eco-compiler.mlir"   # flag-off byte-identity reference
@@ -156,7 +156,7 @@ code.
 ```bash
 rm -f "$BK/bin/eco-compiler.mlir" "$BK/bin/eco-compiler"        # ninja env-blindness
 rm -rf "$BK/eco-stuff"
-ECO_MONO_ENGINE=solver ECO_MONO_LSS=1 ECO_BORROW=1 ECO_AGG_PROMOTE=1 \
+ECO_MONO_ENGINE=solver ECO_MONO_LSS=1 ECO_BORROW=1 \
     <TRACK_FLAG>=1 cmake --build build --target eco-compiler
 cp -p "$BK/bin/eco-compiler" "$BK/bin/eco-kopt<NN>-on"
 ```

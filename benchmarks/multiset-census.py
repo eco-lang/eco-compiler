@@ -5,7 +5,7 @@ Usage:
     benchmarks/multiset-census.py <off.stderr> <on.stderr>
 
 Reads the `MSET` block that `Monomorphize.renderLssReport` emits under
-`ECO_MONO_LSS_REPORT=1` from two arms of ONE corpus, and joins them.
+`ECO_REPORT_LSS=1` from two arms of ONE corpus, and joins them.
 
 Why this join is valid when a symbol join is not
 ------------------------------------------------

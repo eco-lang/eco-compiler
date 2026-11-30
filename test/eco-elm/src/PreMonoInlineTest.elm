@@ -17,7 +17,7 @@ Runtime differential for the pre-monomorphization inliner
 (plans/pre-mono-inline-simplify.md,
 compiler/src/Compiler/PreMono/InlineSimplify.elm). It must print the same
 numbers with the defaults (post-mono inlining) and with
-`ECO_INLINE_PRE_MONO=1 ECO_INLINE_POST_MONO=0`. The pre-mono inliner copies a
+`inline.preMono = 1 inline.postMono = 0`. The pre-mono inliner copies a
 callee's body while it still has polymorphic types and solver variables; if two
 call sites at different types shared one copy's type nodes they would collapse
 onto one instantiation and silently compute wrong answers. Hence every helper

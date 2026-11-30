@@ -15,7 +15,7 @@ works inside a `List.foldl` accumulator and when passed as a function value to
 
 Exercises the cons intrinsic (plans/kernel-opt-01-list-cons-construct-list.md):
 a saturated `x :: xs` lowers to `eco.construct.list` when
-`ECO_LIST_CONS_INTRINSIC` is set (compiler/src/Builder/Eco/Config.elm), and to
+`list.consIntrinsic` is set (compiler/src/Builder/Eco/Config.elm), and to
 an `Elm_Kernel_List_cons*` kernel call otherwise; behaviour must be identical
 either way. The CHECK-MLIR line holds in both modes, since list literals
 already emit `eco.construct.list`, so head-kind encoding is checked by

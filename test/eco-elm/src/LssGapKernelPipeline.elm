@@ -17,7 +17,7 @@ a syntactic payload arrow and whose body computes the member through the kernel
 `Json.Decode.map`; `consume` reads that payload one hop away, so it is covered
 only if `decodePair`'s signature published the fact.
 
-Read with `ECO_MONO_LSS_REPORT=1 ECO_MONO_LSS_ARROW_CENSUS=1`, grep `^pos|`.
+Read with `ECO_REPORT_LSS=1 ECO_REPORT_LSS_ARROW=1`, grep `^pos|`.
 
 -}
 

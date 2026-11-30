@@ -19,7 +19,7 @@ the argument injection at `pureD Pair`, the tie between the stored field arrow
 and the container's type argument, the crossing into `applyD`'s and `runD`'s
 items, and the readback at the consumer.
 
-Read with `ECO_MONO_LSS_REPORT=1 ECO_MONO_LSS_ARROW_CENSUS=1`, grep `^pos|`; the
+Read with `ECO_REPORT_LSS=1 ECO_REPORT_LSS_ARROW=1`, grep `^pos|`; the
 interesting rows are `pureD|/a0...` and every `.../c1...` row.
 
 -}

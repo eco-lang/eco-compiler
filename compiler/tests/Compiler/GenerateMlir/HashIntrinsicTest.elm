@@ -3,7 +3,7 @@ module Compiler.GenerateMlir.HashIntrinsicTest exposing (suite)
 {-| Tests that a call of eco/system's value hash (`Eco.Kernel.FNV.hash`) at a
 known type is emitted as the `eco.hash` op while `hashIntrinsic` is on, and as a
 call of the kernel while it is off (plans/seq-data-structures-performance.md D1,
-`ECO_HASH_INTRINSIC`).
+`hashIntrinsic`).
 
 Each fixture is a graph whose static main is `Main.main`, defined as the hash of
 one literal, printed with `Compiler.GenerateMlir.BackendModule.generateProgram`;

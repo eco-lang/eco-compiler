@@ -43,10 +43,10 @@ The tests establish:
     type.
   - The solver engine, with `Config.defaultLss`, fails on `manyTypesModule` at
     `specBreadth = 3` with a message containing
-    `"specialization budget exceeded"` and `"ECO_SPEC_BREADTH_LIMIT"`.
+    `"specialization budget exceeded"` and `"mono.limits.specBreadth"`.
   - The solver engine fails on `bigTypeModule` at `specTypeNodes = 40` with a
     message containing `"specialization type too large"` and
-    `"ECO_SPEC_TYPE_NODE_LIMIT"`.
+    `"mono.limits.specTypeNodes"`.
   - The substitution engine fails on `polyRecModule` at `specBreadth = 8` with
     the breadth message's two phrases.
   - The solver engine succeeds on `benignModule` at `specTypeNodes = 200` and
@@ -158,7 +158,7 @@ suite =
                         manyTypesModule
                         |> expectErrContaining
                             [ "specialization budget exceeded"
-                            , "ECO_SPEC_BREADTH_LIMIT"
+                            , "mono.limits.specBreadth"
                             ]
             , Test.test "solver: type-node limit → clean LimitExceeded" <|
                 \() ->
@@ -168,7 +168,7 @@ suite =
                         bigTypeModule
                         |> expectErrContaining
                             [ "specialization type too large"
-                            , "ECO_SPEC_TYPE_NODE_LIMIT"
+                            , "mono.limits.specTypeNodes"
                             ]
             , Test.test "subst: breadth limit → clean Err (drain-level check)" <|
                 \() ->
@@ -177,7 +177,7 @@ suite =
                         polyRecModule
                         |> expectErrContaining
                             [ "specialization budget exceeded"
-                            , "ECO_SPEC_BREADTH_LIMIT"
+                            , "mono.limits.specBreadth"
                             ]
             , Test.test "benign module passes with tiny limits (no false positive)" <|
                 \() ->

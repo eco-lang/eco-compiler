@@ -93,7 +93,7 @@ or any Debug-tainted member ⇒ no licence ⇒ the source-order lowering.
 `--optimize` was passed. Acquiring that latitude requires first making the native path
 run `checkForDebugUses` — a separate, deliberate change with its own gates.
 
-**Pinned by** two fixtures, both run in both `ECO_KERNEL_FACTS_DCE` flavors, and by
+**Pinned by** two fixtures, both run in both `inline.kernelFactsDce` flavors, and by
 invariant `OPT_DEBUG_ORDER_001`:
 `test/elm/src/DebugLogNoDropTest.elm` pins **D-1** — a dead named binding whose bound
 expression is a droppable kernel call applied to a logging argument must keep its line;

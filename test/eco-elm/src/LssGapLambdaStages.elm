@@ -15,7 +15,7 @@ passed on, and called with their remaining arguments.
 
 A lambda-set specialization (LSS) probe isolating three lambda-stage shapes
 from the var-chain roots work (plans/lss-var-chain-roots.md). Read with
-`ECO_MONO_LSS_REPORT=1 ECO_MONO_LSS_ARROW_CENSUS=1`, grep `^pos|`.
+`ECO_REPORT_LSS=1 ECO_REPORT_LSS_ARROW=1`, grep `^pos|`.
 
 `mkAdd3v` is an arity-2 lambda whose result is itself a closure. Spine injection
 (LSS_013 in design_docs/invariants.csv) writes the lambda's own member on arrows

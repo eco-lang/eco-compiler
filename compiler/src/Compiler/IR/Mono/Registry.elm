@@ -31,7 +31,7 @@ keep the recorded type wide enough for all of them, and `KeyedHit` reports
 what it did.
 
 The rest of the module serves the specialization budget: the limits, named
-by `ECO_SPEC_BREADTH_LIMIT` and `ECO_SPEC_TYPE_NODE_LIMIT`, on how many
+by `mono.limits.specBreadth` and `mono.limits.specTypeNodes`, on how many
 specializations one global may get and on how large a demanded type may be.
 The registry counts the specializations created for each global
 (`createdCount`), and both engines report an exceeded limit with the messages
@@ -226,7 +226,7 @@ prettyGlobal global =
 
 {-| Builds the error message for `global` having had `count` specializations
 created, more than the breadth `limit` allows. It names the global, the count,
-the limit and the environment variable `ECO_SPEC_BREADTH_LIMIT`, and ends with
+the limit and the `eco-config.json` key `mono.limits.specBreadth`, and ends with
 advice on the usual cause and the remedies.
 -}
 breadthLimitMessage : Global -> Int -> Int -> String
@@ -237,13 +237,13 @@ breadthLimitMessage global count limit =
         ++ String.fromInt count
         ++ " specializations created (limit "
         ++ String.fromInt limit
-        ++ ", ECO_SPEC_BREADTH_LIMIT)"
+        ++ ", mono.limits.specBreadth)"
         ++ watchdogAdvice
 
 
 {-| Builds the error message for a type demanded of `global` having more than
-`limit` nodes. It names the global, the limit and the environment variable
-`ECO_SPEC_TYPE_NODE_LIMIT`, and ends with advice on the usual cause and
+`limit` nodes. It names the global, the limit and the `eco-config.json` key
+`mono.limits.specTypeNodes`, and ends with advice on the usual cause and
 the remedies.
 -}
 typeNodesLimitMessage : Global -> Int -> String
@@ -252,7 +252,7 @@ typeNodesLimitMessage global limit =
         ++ prettyGlobal global
         ++ "\n  a demanded type exceeds "
         ++ String.fromInt limit
-        ++ " logical nodes (ECO_SPEC_TYPE_NODE_LIMIT)"
+        ++ " logical nodes (mono.limits.specTypeNodes)"
         ++ watchdogAdvice
 
 
@@ -267,7 +267,7 @@ watchdogAdvice =
         ++ "\n  type instantiations — or unbounded type growth. Break the chain with a concrete"
         ++ "\n  type annotation at the recursive call site, or raise the limit if the program"
         ++ "\n  is legitimately this large."
-        ++ "\n  Inspect with ECO_MONO_LSS_REPORT=1 (see \"top specs/global\")."
+        ++ "\n  Inspect with ECO_REPORT_LSS=1 (see \"top specs/global\")."
 
 
 {-| Returns the registry with `actualType` recorded as the type of `specId`,

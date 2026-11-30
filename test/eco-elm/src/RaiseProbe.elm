@@ -13,7 +13,7 @@ nested `andThen` calls.
 
 ## eco
 
-Probe for arity raising (`ECO_ARITY_RAISE`, read in
+Probe for arity raising (`inline.arityRaise`, read in
 compiler/src/Builder/Eco/Config.elm). The shape is that of the type checker's
 `System.TypeCheck.IO` monad. With the flag on, `andThen`, `pure` and `bump`
 (closure-literal bodies) and `chain` (a cheap call) are raised to flat arity

@@ -231,7 +231,7 @@ Code:
 - `compiler/src/Compiler/Type/Unify.elm`: the unifier shared with the type checker.
 - `compiler/CMakeLists.txt`: the self-compilation stage that pins the substitution engine.
 
-Settings: `mono.engine`, `mono.lss`, `mono.limits`, `mono.validate` (`ECO_MONO_VALIDATE=1`); watchdog limits `ECO_SPEC_BREADTH_LIMIT` (default 50,000 specializations per global) and `ECO_SPEC_TYPE_NODE_LIMIT` (default 400,000 type nodes), where 0 disables a check.
+Settings: `mono.engine`, `mono.lss`, `mono.limits`, `mono.validate` (`ECO_VALIDATE_MONO=1`); watchdog limits `mono.limits.specBreadth` (default 50,000 specializations per global) and `mono.limits.specTypeNodes` (default 400,000 type nodes), where 0 disables a check.
 
 Documents: `design_docs/monomorphization/design-recovery.md` and `design_docs/monomorphization/solver-reuse-evaluation.md` hold the design reasoning. Both are stale on the engine, the key and where `number` is defaulted.
 

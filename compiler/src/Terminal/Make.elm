@@ -5,6 +5,7 @@ module Terminal.Make exposing
     , parseOutput, parseReportType, parseDocsFile
     , buildDir, parseBuildDir
     , configFlag, parseConfig
+    , addSettingFlags, settingsChomper, shortFlags
     , kernelPackage, parseKernelPackage
     , localPackage, parseLocalPackage
     )
@@ -66,6 +67,11 @@ the parsers for the flags' values.
 @docs configFlag, parseConfig
 
 
+# Compiler Settings
+
+@docs addSettingFlags, settingsChomper, shortFlags
+
+
 # Kernel and Local Packages
 
 @docs kernelPackage, parseKernelPackage
@@ -99,7 +105,8 @@ import Eco.NativeDriver
 import Maybe.Extra as Maybe
 import System.IO exposing (FilePath)
 import Task exposing (Task)
-import Terminal.Terminal.Internal exposing (Parser(..))
+import Terminal.Terminal.Chomp as Chomp
+import Terminal.Terminal.Internal as Internal exposing (Parser(..))
 import Utils.Main as Utils
 import Utils.Task.Extra as Task
 
@@ -112,7 +119,9 @@ import Utils.Task.Extra as Task
 
 `docs` is only used when no files are named, since only a package build writes
 documentation. `localPackage` holds the `--local-package` mappings, each from a
-package name to the directory the package is read from.
+package name to the directory the package is read from. `settings` holds the
+compiler settings given as flags (`Builder.Eco.Config.subset`), each as the
+change it makes, in the order they are applied after the environment's.
 
 -}
 type alias FlagsData =
@@ -129,6 +138,7 @@ type alias FlagsData =
     , textMlir : Bool
     , refreshRegistry : Bool
     , configPath : Maybe String
+    , settings : List (Config.EcoConfig -> Config.EcoConfig)
     , stats : Bool
     , noCache : Bool
     }
@@ -256,7 +266,7 @@ runHelp root paths style stats (Flags flagsData) =
     Stuff.resolveBundledPackages flagsData.localPackage
         |> Task.andThen
             (\localPackages ->
-                BW.withScope (runHelpWithScope root paths style stats flagsData.noCache flagsData.debug flagsData.optimize flagsData.withSourceMaps flagsData.output flagsData.docs flagsData.showPackageErrors flagsData.buildDir flagsData.kernelPackage localPackages flagsData.textMlir flagsData.configPath registryPolicy)
+                BW.withScope (runHelpWithScope root paths style stats flagsData.noCache flagsData.debug flagsData.optimize flagsData.withSourceMaps flagsData.output flagsData.docs flagsData.showPackageErrors flagsData.buildDir flagsData.kernelPackage localPackages flagsData.textMlir { configPath = flagsData.configPath, commandLine = flagsData.settings } registryPolicy)
             )
 
 
@@ -264,23 +274,23 @@ runHelp root paths style stats (Flags flagsData) =
 `--docs` is not given with files named and that `--debug` and `--optimize` are
 not both given.
 -}
-runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> Maybe String -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make ())
-runHelpWithScope root paths style stats noCache debug optimize withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir maybeConfigPath registryPolicy scope =
+runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make ())
+runHelpWithScope root paths style stats noCache debug optimize withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope =
     Stuff.withRootLockBuildDir root
         maybeBuildDir
         (Task.run
             (checkDocsWithPaths paths maybeDocs
                 |> Task.andThen (\_ -> getMode debug optimize)
-                |> Task.andThen (loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir maybeConfigPath registryPolicy scope)
+                |> Task.andThen (loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope)
             )
         )
 
 
 {-| Loads the eco config and the project details, then builds.
 -}
-loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> Maybe String -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> Task Exit.Make ()
-loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir maybeConfigPath registryPolicy scope desiredMode =
-    EcoConfigLoader.load maybeConfigPath root
+loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> Task Exit.Make ()
+loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode =
+    EcoConfigLoader.load configSource root
         |> Task.andThen
             (\ecoConfig ->
                 FEStats.withPhase stats
@@ -468,6 +478,25 @@ handleMlirOutput ctx target artifacts =
             Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
 
 
+{-| The driver settings of the configuration's `native` settings.
+-}
+nativeSettings : Config.NativeConfig -> Eco.NativeDriver.Settings
+nativeSettings native =
+    { optLevel = native.optLevel
+    , splitCodegen = native.splitCodegen
+    , parallelOpt =
+        case native.parallelOpt of
+            Config.ParallelNone ->
+                0
+
+            Config.ParallelDev ->
+                1
+
+            Config.ParallelCgu ->
+                2
+    }
+
+
 {-| Builds a native executable at `target`. Fails with
 `MakeNonMainFilesIntoJavaScript` when any root does not define `main`.
 
@@ -476,8 +505,8 @@ otherwise, to `eco-<name>.mlir` in the `build` directory of the build dir, or of
 the project's stuff directory when no build dir is given, where `<name>` is the
 file name of `target`. After the pre-link collection that
 `Builder.GcPoints.preLink` describes, that file is handed to
-`Eco.NativeDriver.lowerAndLink` along with `target` and the first root's module
-name. A failure there is reported as `GenerateNativeDriverError`. The temporary
+`Eco.NativeDriver.lowerAndLink` along with `target`, the first root's module
+name and the configuration's `native` settings. A failure there is reported as `GenerateNativeDriverError`. The temporary
 file is removed only on success, so after a failure it is still there to
 reproduce the problem with.
 
@@ -555,7 +584,7 @@ handleElfOutput ctx target artifacts =
                     (\_ ->
                         -- On failure the temporary file is deliberately
                         -- kept, so the lowering can be reproduced from it.
-                        Eco.NativeDriver.lowerAndLink tempMlirPath target rootModuleName
+                        Eco.NativeDriver.lowerAndLink (nativeSettings ctx.ecoConfig.native) tempMlirPath target rootModuleName
                             |> Task.mapError
                                 (Exit.MakeBadGenerate << Exit.GenerateNativeDriverError)
                     )
@@ -987,6 +1016,88 @@ parseConfig path =
 
     else
         Just path
+
+
+{-| Returns `flags` with a flag added for each setting of
+`Builder.Eco.Config.subset` that has one, in that order, for `--help` and the
+unknown-flag check.
+-}
+addSettingFlags : Internal.Flags -> Internal.Flags
+addSettingFlags flags =
+    List.foldl
+        (\setting acc ->
+            case setting.flag of
+                Just cli ->
+                    if cli.switch then
+                        Internal.FMore acc (Internal.OnOff cli.name cli.help)
+
+                    else
+                        Internal.FMore acc (Internal.Flag cli.name (settingParser cli.value setting) cli.help)
+
+                Nothing ->
+                    acc
+        )
+        flags
+        EcoConfigLoader.subset
+
+
+{-| The chomper of the setting flags `addSettingFlags` adds. It gives the change
+each flag that is present makes, in the order of `Builder.Eco.Config.subset`.
+A switch flag makes the change its setting makes for `1`. A value its setting
+does not accept is a flag error, as for any other flag.
+-}
+settingsChomper : Chomp.Chomper Internal.FlagError (List (Config.EcoConfig -> Config.EcoConfig))
+settingsChomper =
+    List.foldr
+        (\setting acc ->
+            case setting.flag of
+                Just cli ->
+                    let
+                        one =
+                            if cli.switch then
+                                Chomp.chompOnOffFlag cli.name
+                                    |> Chomp.map
+                                        (\on ->
+                                            if on then
+                                                setting.parse "1"
+
+                                            else
+                                                Nothing
+                                        )
+
+                            else
+                                Chomp.chompNormalFlag cli.name (settingParser cli.value setting) setting.parse
+                    in
+                    Chomp.pure (\maybeSet rest -> Maybe.withDefault [] (Maybe.map List.singleton maybeSet) ++ rest)
+                        |> Chomp.apply one
+                        |> Chomp.apply acc
+
+                Nothing ->
+                    acc
+        )
+        (Chomp.pure [])
+        EcoConfigLoader.subset
+
+
+{-| The one-letter aliases of the `make` flags, for `Chomp.expandShortFlags`:
+`-O` for `--opt-level`.
+-}
+shortFlags : List ( String, String )
+shortFlags =
+    [ ( "O", "opt-level" ) ]
+
+
+{-| The description of a setting flag's value, named `value`, for its help and
+error messages, which show the setting's example values.
+-}
+settingParser : String -> EcoConfigLoader.Setting -> Parser
+settingParser value setting =
+    Parser
+        { singular = value
+        , plural = value ++ "s"
+        , suggest = \_ -> Task.succeed setting.examples
+        , examples = \_ -> Task.succeed setting.examples
+        }
 
 
 {-| The parser for the value of `--kernel-package`, a package name written

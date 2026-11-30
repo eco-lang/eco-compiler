@@ -14,7 +14,7 @@ point-free alias, the kernel `Bitwise.and` or a user alias of it, must merge int
 call and become the `eco.int.and` intrinsic, as the direct call does. Before `specArities` covered
 point-free defines, `calleeArity` found no arity for these and each call emitted `papCreate`
 followed by two `papExtend`s, the shape of `Array.setHelp`. Kernel types are stored staged, so the
-merge bound is the flat arity. With `ECO_INLINE_REPORT` this module reports `partialMerges=2`
+merge bound is the flat arity. With `ECO_REPORT_INLINE` this module reports `partialMerges=2`
 (compiler/src/Builder/Generate.elm).
 
 -}

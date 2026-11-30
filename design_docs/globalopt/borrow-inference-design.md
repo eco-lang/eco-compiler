@@ -513,7 +513,7 @@ Directly reusable as-is:
 - `Data.BitSet` for SpecId sets.
 - The census pattern (§13): pass returns `(graph, BorrowStats)`;
   `GlobalOptStats` gains a nested field; `runGlobalOptPhase` prints one
-  gated stderr line; flag in `Config.elm` + `ECO_BORROW_REPORT` env
+  gated stderr line; flag in `Config.elm` + `ECO_REPORT_BORROW` env
   override, excluded from the config hash (output-only).
 - `FEStats.withPhase` timing (borrow lives inside `PhaseGlobalOpt`).
 
@@ -582,7 +582,7 @@ with env overrides, following the `lss`/`inline` blocks):
 type alias BorrowConfig =
     { enabled : Bool          -- run the analysis (default False until B2 ships its gates)
     , reify : BorrowReify     -- ROff (analysis/census only) | RRc (emit RC ops)
-    , report : Bool           -- census line on stderr; env ECO_BORROW_REPORT
+    , report : Bool           -- census line on stderr; env ECO_REPORT_BORROW
     , validate : Bool         -- run Borrow/Check after reification
     }
 ```
@@ -1289,7 +1289,7 @@ the analysis milestones.
 
 ## 13. Census: the analysis-only deliverable
 
-The B2/B3/B3.5 census (`ECO_BORROW_REPORT=1`, one stderr `key=value`
+The B2/B3/B3.5 census (`ECO_REPORT_BORROW=1`, one stderr `key=value`
 line per the house pattern) is a first-class deliverable — it is the
 evidence for every later milestone's go/no-go:
 

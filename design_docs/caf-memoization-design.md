@@ -444,7 +444,7 @@ Measurement (M3):
   (1,215→1,489); E2E 1634/1634 (new `caf_memo_enum.mlir` fixture) +
   byte-exact bootstrap fixed points.** `MonoEnum` thunks are stamped in
   `generateNodeInner` (same `cafMemo` flag rather than a separate gate —
-  `ECO_CAF_MEMO=0` escapes both); well-known constants (True/False/Nothing
+  `cafMemo.enabled = 0` escapes both); well-known constants (True/False/Nothing
   → embedded immediates) stay unstamped, and `monoTypeHasEffects` applies
   to the enum result type. Identity audit held: constructed customs are
   immutable once escaped (HEAP_031), equality/dispatch are tag-based.
@@ -475,7 +475,7 @@ Measurement (M3):
   hash-consed to re-merge inliner duplicates; slots do the rest). Lazy
   slots preserve evaluation timing exactly (no GHC full-laziness
   eagerness hazard); space cost is the accepted immortality tradeoff.
-  Estimated win: low single-digit % — run an ECO_INLINE_REPORT-style mono
+  Estimated win: low single-digit % — run an ECO_REPORT_INLINE-style mono
   census first, decide on its numbers.
   **OUTCOME (Jul 24 2026): implemented (CafHoist.elm, CGEN_069), all
   gates green, measured NEGATIVE on the self-compile wall (+1.5 %/+0.9 %
@@ -485,7 +485,7 @@ Measurement (M3):
   large ones are cold, and the dispatch-heavy bodies were bytes-excluded
   (dispatch-neutral to the digit). benchmarks/runtime-calls.md Run V.
   Revisit with the caller-side fast path or profile-guided selection.**
-  **Mono census RUN (Jul 24 2026, `ECO_CAF_CENSUS=1` →
+  **Mono census RUN (Jul 24 2026, `ECO_REPORT_CAF=1` →
   `Compiler/MonoOpt/CafCensus.elm`, reported from `runGlobalOptPhase`
   over the final graph; full report was /work/caf-mono-census.md):
   6,083 maximal closed subexpressions across 38,267 specs (~360× the

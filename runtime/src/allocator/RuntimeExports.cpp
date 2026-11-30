@@ -1342,7 +1342,7 @@ extern "C" void eco_call_census_dump(void) { callCensusDumpImpl(); }
 // Constructor census (plans/constructor-representation-levels.md, unit M0)
 //===----------------------------------------------------------------------===//
 
-// The counters `GCStats.hpp` declares. Compiled code built with `ECO_CTOR_CENSUS` increments the
+// The counters `GCStats.hpp` declares. Compiled code built with `ECO_REPORT_CTOR` increments the
 // first two, non-atomically (one mutator, HEAP_007); the promotion paths increment the third. They are
 // always defined, so census-compiled code links against every build of the runtime.
 extern "C" {

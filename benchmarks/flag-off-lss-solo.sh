@@ -115,7 +115,7 @@ measure() {
     cd "$BK" || exit 1
     rm -rf eco-stuff
     echo "[$(date -Is)] $tag: env: ${*:-<defaults>}" >&2
-    env "$@" ECO_MONO_ENGINE=solver ECO_DISPATCH_STATS=1 ECO_MONO_LSS_REPORT=1 \
+    env "$@" ECO_MONO_ENGINE=solver ECO_DISPATCH_STATS=1 ECO_REPORT_LSS=1 \
         /usr/bin/time -v -o "$BK/$tag.time" \
         "$STD" make --optimize \
             --kernel-package eco/compiler \
@@ -223,7 +223,7 @@ render_table() {
         echo
         echo "Each row is ONE run of the fixed shipping-compiler instrument"
         echo "(\`bin/eco-opt-solo-census\`) self-compiling with exactly ONE flag off,"
-        echo "under \`ECO_DISPATCH_STATS=1 ECO_MONO_LSS_REPORT=1\`."
+        echo "under \`ECO_DISPATCH_STATS=1 ECO_REPORT_LSS=1\`."
         echo
         echo "**Groups 2 and 3 are the flag's EFFECT** (what the analysis concluded)."
         echo "**Groups 1 and 4 are COST** (what computing it took, on the shipping compiler)."

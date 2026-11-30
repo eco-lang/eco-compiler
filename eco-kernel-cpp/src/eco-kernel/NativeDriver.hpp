@@ -23,13 +23,15 @@ namespace Eco::Kernel::NativeDriver {
 
 /// Returns a Task that lowers the MLIR file named by the Elm String `mlirPath` and links it into a native binary at
 /// the Elm String `outputPath`, then succeeds with Unit. `rootModule` is an Elm String passed to the driver as the
-/// program's root module name; `EcoNativeAPI.h` says when the driver uses it. The arguments and the result are
-/// kernel ABI words.
+/// program's root module name; `EcoNativeAPI.h` says when the driver uses it, and what the Ints `optLevel`,
+/// `splitCodegen` and `parallelOpt` mean (a negative one keeps the driver's default). The String arguments and the
+/// result are kernel ABI words.
 ///
 /// The Task fails with the String `Eco.NativeDriver.lowerAndLink: lowering/linking failed (rc=<code>)` when the
 /// driver returns a non-zero code. Calling this allocates the binding, so it is a GC point.
-uint64_t lowerAndLink(uint64_t mlirPath, uint64_t outputPath,
-                      uint64_t rootModule);
+uint64_t lowerAndLink(int64_t optLevel, int64_t splitCodegen,
+                      int64_t parallelOpt, uint64_t mlirPath,
+                      uint64_t outputPath, uint64_t rootModule);
 
 /// Returns a Task like `lowerAndLink`, except that the MLIR is the contents of the Elm Bytes value `bytes` and no
 /// root module name is passed. Its failure message begins `Eco.NativeDriver.lowerAndLinkBytes:`. Empty Bytes (the

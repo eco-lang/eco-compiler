@@ -6,11 +6,14 @@
 using namespace Eco::Kernel;
 using Elm::HPtr;
 
-HPtr Eco_Kernel_NativeDriver_lowerAndLink(HPtr mlirPath, HPtr outputPath,
-                                          HPtr rootModule) {
+HPtr Eco_Kernel_NativeDriver_lowerAndLink(int64_t optLevel,
+                                          int64_t splitCodegen,
+                                          int64_t parallelOpt, HPtr mlirPath,
+                                          HPtr outputPath, HPtr rootModule) {
     ECO_KERNEL_GUARD(
         return HPtr::fromBits(NativeDriver::lowerAndLink(
-            mlirPath.toBits(), outputPath.toBits(), rootModule.toBits()));
+            optLevel, splitCodegen, parallelOpt, mlirPath.toBits(),
+            outputPath.toBits(), rootModule.toBits()));
     )
 }
 

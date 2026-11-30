@@ -18,16 +18,16 @@ Every default was read from the source; `Source` columns give `path:line`, check
 | Lowering (MLIR → LLVM → object) | tool flags, `ECO_*` env | `eco-boot-native`, `ecoc`, the JIT test runner, and `eco` in-process | [C++ backend tools](#c-backend-tools-and-native-driver) |
 | Program run time | `ECO_HEAP_CONFIG` (a JSON file path), `ECO_GC_*` / `ECO_NURSERY_*` / `ECO_TENURE_*` env | the runtime, on the first heap initialization | [Runtime: heap and GC](#runtime-heap-and-gc) |
 
-Precedence in each stage: the front-end applies env **over** `eco-config.json` **over** built-in defaults; the runtime applies env **over** the `ECO_HEAP_CONFIG` file **over** the struct defaults. Environment variables set on `eco` itself affect both its own compile and, through lowering, the code it generates; heap variables affect only the process whose heap they configure (the compiler, or the compiled program when you run it).
+Precedence in each stage: the front-end applies `eco make` flags **over** env **over** `eco-config.json` **over** built-in defaults; the runtime applies env **over** the `ECO_HEAP_CONFIG` file **over** the struct defaults. Environment variables set on `eco` itself affect both its own compile and, through lowering, the code it generates; heap variables affect only the process whose heap they configure (the compiler, or the compiled program when you run it).
 
 ## Gotchas
 
 These are the places where a setting does not do what its name suggests. Each is described in more detail in its section.
 
-- **Boolean env values are not parsed uniformly.** Front-end switches use four rules (`B4`, `B3`, `SET`, and a one-way off switch); backend switches use five (`presence`, `0 = off`, `1 = on`, …). For example `ECO_VALUE_EQ=false` leaves value equality **on** (only `0`/`off` turn it off), and `ECO_FCA_SCAN=0` turns the scan **on** (any value enables it). Check the Values column.
-- **`eco-config.json`: a `"mono"` object without `"engine"` selects the `subst` engine**, not the built-in default `solver`.
+- **Most compiler settings are set only in `eco-config.json`.** The front end reads a small set of `ECO_*` variables (§2): the common settings, which `eco make` flags set too, and the `ECO_REPORT_*` / `ECO_VALIDATE_*` diagnostics. A variable it no longer reads prints a warning naming its replacement (plans/native-options-tidy-up.md).
+- **Backend boolean env values are not parsed uniformly.** The front end's switches all take `1|true|yes|on` and `0|false|no|off` and warn on anything else; backend switches use five rules (`presence`, `0 = off`, `1 = on`, …). For example `ECO_FCA_SCAN=0` turns the scan **on** (any value enables it). Check the Values column.
 - **`eco make --debug`, `--optimize` and `--sourcemaps` affect only JS/HTML output.** The MLIR and native paths ignore them.
-- **The unified `eco` binary cannot reach backend CLI options** (opt level, split, gc-sections, IR dumps). It always uses the defaults; only the lowering env variables change what it emits.
+- **The unified `eco` binary reaches only three backend options**: the optimization level, the partition count and the parallel-optimization tier (`native.*` in `eco-config.json`, `--opt-level`/`-O`, `--split-codegen`, `--parallel-opt`). `--gc-sections` and the IR dumps exist only in `eco-boot-native`.
 - **`ECO_HEAP_CONFIG` is a file path, not inline JSON.** An unknown key or an out-of-range value aborts heap initialization.
 - **Only 10 of the 88 heap keys have an env override** (`ECO_GC_*`, `ECO_NURSERY_*`, `ECO_TENURE_*`); the rest need a JSON file.
 - **No heap config JSON is compiled in.** `build/compiler/build-kernel/heap-config.json` is used only when a harness points `ECO_HEAP_CONFIG` at it.
@@ -93,6 +93,16 @@ Flag syntax, from `compiler/src/Terminal/Terminal/Chomp.elm:404-442`: a value fl
 | `--refresh-registry` | on/off; off | Ignores the 30-minute registry TTL (`Registry.ForceRefresh`) | compiler/src/Terminal/Main.elm:300; compiler/src/Builder/Deps/Registry.elm:94 |
 | `--config` | any non-empty path; default `<root>/eco-config.json` | Path to the tunable `eco-config.json` (see §3). A missing explicit path is a hard error; a missing default file is silently ignored | compiler/src/Terminal/Main.elm:304; compiler/src/Builder/Eco/Config.elm:36-72 |
 | `--stats` | on/off; off | Collects front-end per-phase and per-module timing stats and prints them to stderr | compiler/src/Terminal/Main.elm:309 |
+| `--no-cache` | on/off; off | Writes no per-module caches and no local build state | compiler/src/Terminal/Main.elm |
+| `--opt-level`, `-O` | `0`..`3`; 2 | `native.optLevel`: the LLVM optimization level of native output. `-O2`, `-O=2` and `-O 2` are `--opt-level=2` (`Chomp.expandShortFlags`) | compiler/src/Builder/Eco/Config.elm (`subset`) |
+| `--split-codegen` | int >= 0; 0 | `native.splitCodegen`: partitions native output is lowered in, in parallel. `0` chooses, `1` splits nothing | compiler/src/Builder/Eco/Config.elm |
+| `--parallel-opt` | `none\|dev\|cgu`; cgu | `native.parallelOpt`: how a split program is optimized | compiler/src/Builder/Eco/Config.elm |
+| `--mono-engine` | `subst\|solver\|diff`; solver | `mono.engine` | compiler/src/Builder/Eco/Config.elm |
+| `--mono-lss` | on/off value; on | `mono.lss.enabled` | compiler/src/Builder/Eco/Config.elm |
+| `--mono-lss-report` | switch | `mono.lss.report`: the LSS census on stderr | compiler/src/Builder/Eco/Config.elm |
+| `--inline-threshold` | int >= 0; 10 | The three inliner budgets `inline.{preMono,postMono,eta}Threshold` together | compiler/src/Builder/Eco/Config.elm |
+| `--inline-report` | switch | `inline.report`: the inliner census on stderr | compiler/src/Builder/Eco/Config.elm |
+| `--borrow` | `on\|off\|rc`; off | `borrow.enabled` (and `borrow.reify` for `rc`) | compiler/src/Builder/Eco/Config.elm |
 
 **Other command flags**
 
@@ -122,108 +132,50 @@ Flag syntax, from `compiler/src/Terminal/Terminal/Chomp.elm:404-442`: a value fl
 
 ### 2. Environment variables read by the front-end
 
-Every `ECO_*` variable except `ECO_HOME` and `ECO_STAMP_GUARD_CENSUS` is read once per `make`, in `applyEnvOverrides` (`compiler/src/Builder/Eco/Config.elm:115-458`). The overrides apply **on top of** `eco-config.json` or the built-in defaults, in the listed order, so a later variable wins over an earlier broadcast. The value then feeds `Config.hash`, which keys the Details/artifact cache. Rows tagged **(hash)** add a cache token when non-default or enabled. Rows tagged **(no-hash)** are output-only or failure-only.
+`Builder.Eco.Config` (`compiler/src/Builder/Eco/Config.elm`) reads two lists of variables once per `make`, after `eco-config.json` and before the `eco make` flags (plans/native-options-tidy-up.md):
+
+- `subset`: the commonly used settings, each with an `eco make` flag of the same meaning (§1).
+- `diagnostics`: every report and census under `ECO_REPORT_<NAME>` and every validator under `ECO_VALIDATE_<NAME>`, with no flag.
+
+Every other setting is set in `eco-config.json` (§3). Values are trimmed and matched without regard to case. A switch takes `1|true|yes|on` and `0|false|no|off`; a blank value is ignored; any other value is ignored with a warning on stderr naming what the variable accepts. A variable the front end no longer reads (`Builder.Eco.Config.retired`) prints a warning naming the variable or `eco-config.json` key that replaced it. The values feed `Config.hash` as file values do; rows tagged **(no-hash)** add no cache token.
 
 All reads go through `Utils.envLookupEnv`, which reads eco/system's `System.environmentVariables` (natively the process environment, on JS `process.env`; Stage 1 runs eco/system's JS kernels).
 
-Parsing classes (inputs are trimmed and lower-cased unless stated otherwise):
-- **B4**: `1|true|yes|on` turns on, `0|off` turns off, anything else is ignored. **`false`/`no` are NOT recognized as off.**
-- **B3**: `1|true|yes` turns on, `0|false|no` turns off, anything else is ignored.
-- **SET**: `1|true|yes` turns on. Anything else leaves the config unchanged (the variable cannot turn anything off).
-- **INT**: `String.toInt` after trim. Non-numeric values are ignored.
+#### 2a. Settings (environment and `eco make` flags)
 
-#### 2a. Monomorphizer / LSS
-
-| Name | Values / default | Effect | Source |
+| Name | Flag | Values / default | Setting |
 |---|---|---|---|
-| `ECO_MONO_ENGINE` | `subst\|solver\|diff` (case-insensitive); default `solver` | Feature: picks the monomorphizer engine. `diff` runs both engines and asserts they match. An unknown value prints a stderr warning and keeps the current engine. (hash, when non-default) | compiler/src/Builder/Eco/Config.elm:117 |
-| `ECO_MONO_DIFF_DUMP` | SET; off | Debug: EngineDiff embeds full renderings on a mismatch | compiler/src/Builder/Eco/Config.elm:121 |
-| `ECO_MONO_LSS` | exactly `0` \| `1` (`keyed`/`unkeyed` act as `1`); on | Feature: lambda-set specialization (solver engine only). `0` is the escape hatch | compiler/src/Builder/Eco/Config.elm:126 |
-| `ECO_MONO_LSS_REPORT` | SET; off | Census: prints the LSS census to stderr after mono (no-hash) | compiler/src/Builder/Eco/Config.elm:131 |
-| `ECO_MONO_LSS_MAX_SPECS` | INT (no range check); 0 = unlimited | Tuning: per-global keyed spec budget `maxSpecsPerGlobal` (hash `lssB=`) | compiler/src/Builder/Eco/Config.elm:136 |
-| `ECO_MONO_LSS_MAX_SET_SIZE` | INT; 0 = unlimited | Tuning: a lambda set larger than this widens to LTop (hash) | compiler/src/Builder/Eco/Config.elm:141 |
-| `ECO_MONO_LSS_INSTANCE_QUAL_MAX` | INT >= 0 (negative ignored); 8 | Tuning: cap on distinct member ids per local-multi let-function; 0 = unlimited (hash `lssIQM=`) | compiler/src/Builder/Eco/Config.elm:146 |
-| `ECO_MONO_LSS_QCENSUS` | B3; off | Census: records, solves and scores the shadow inclusion constraints `Q`; costs compile time (hash `lssQC=`) | compiler/src/Builder/Eco/Config.elm:151 |
-| `ECO_MONO_LSS_CENSUS` | B3; off | Census: collects the AbiCloning per-site census Dicts (byHost/niGuard/shape/papSites) (hash `lssCen=`) | compiler/src/Builder/Eco/Config.elm:156 |
-| `ECO_MONO_LSS_ARROW_CENSUS` | B3; off | Census: applied vs never-applied arrow split. **Needs `ECO_MONO_LSS_REPORT` too** (hash `lssAC=`) | compiler/src/Builder/Eco/Config.elm:161 |
-| `ECO_SPEC_TYPE_NODE_LIMIT` | INT; 400000; 0 disables | Watchdog (MONO_030): maximum MonoType nodes in one spec key; the compile fails above it (no-hash) | compiler/src/Builder/Eco/Config.elm:166 |
-| `ECO_SPEC_BREADTH_LIMIT` | INT; 50000; 0 disables | Watchdog (MONO_030): maximum created specs per global (no-hash) | compiler/src/Builder/Eco/Config.elm:171 |
-| `ECO_MONO_VALIDATE` | SET; off | Debug/CI: runs the MONO_029 layout validator, pre-mono `assertMinted` and the post-prune checks, and fails the compile on a violation. Env-only, not settable from JSON (no-hash) | compiler/src/Builder/Eco/Config.elm:176 |
-| `ECO_STAMP_GUARD_CENSUS` | exact `1\|true\|yes`, **case-sensitive, not trimmed**; off | Census: per-module `[stampguard] walked= skipped= annWalked= module=` line on stderr, read once per module in the type-check phase. Not part of EcoConfig | compiler/src/Compiler/Compile.elm:466 |
+| `ECO_OPT_LEVEL` | `--opt-level`, `-O` | `0`..`3`; 2 | `native.optLevel` (no-hash) |
+| `ECO_SPLIT_CODEGEN` | `--split-codegen` | int >= 0; 0 | `native.splitCodegen` (no-hash) |
+| `ECO_PARALLEL_OPT` | `--parallel-opt` | `none\|dev\|cgu`; cgu | `native.parallelOpt` (no-hash) |
+| `ECO_MONO_ENGINE` | `--mono-engine` | `subst\|solver\|diff`; solver | `mono.engine`; `diff` runs both engines and asserts they match |
+| `ECO_MONO_LSS` | `--mono-lss` | switch; on | `mono.lss.enabled` |
+| `ECO_REPORT_LSS` | `--mono-lss-report` | switch; off | `mono.lss.report` (no-hash) |
+| `ECO_INLINE_THRESHOLD` | `--inline-threshold` | int >= 0; 10 | `inline.preMonoThreshold`, `inline.postMonoThreshold` and `inline.etaThreshold` together; `0` means no inlining |
+| `ECO_REPORT_INLINE` | `--inline-report` | switch; off | `inline.report` (no-hash) |
+| `ECO_BORROW` | `--borrow` | switch, or `rc`; off | `borrow.enabled`; `rc` also sets `borrow.reify` to `rc` (no-hash) |
 
-#### 2b. Inliner / pre-mono transforms
+#### 2b. Diagnostics (environment only)
 
-| Name | Values / default | Effect | Source |
-|---|---|---|---|
-| `ECO_INLINE_REPORT` | SET; off | Census: prints the inline census to stderr (no-hash) | compiler/src/Builder/Eco/Config.elm:181 |
-| `ECO_INLINE_HOF_THRESHOLD` | INT (no clamp); 25 | Tuning: post-mono budget for candidates with a called function parameter; effective budget = `max postMonoThreshold hofThreshold` (hash `hthr=`) | compiler/src/Builder/Eco/Config.elm:186 |
-| `ECO_INLINE_FPI` | INT (no clamp); 4 | Tuning: BROADCAST that sets both the pre- and post-mono fixpoint round counts | compiler/src/Builder/Eco/Config.elm:191 |
-| `ECO_INLINE_LOOPIFY` | only `0\|false\|no` does anything (turns it off); on | Feature: recursive-HOF loopification (hash `loop=`) | compiler/src/Builder/Eco/Config.elm:196 |
-| `ECO_ARITY_RAISE` | SET; off | Experimental: staged-spec arity raising (H6.2 U2b) (hash `ar=`) | compiler/src/Builder/Eco/Config.elm:201 |
-| `ECO_ARITY_RAISE_MIN_APPLIED` | INT, clamped to 0..100; 0 | Tuning: raise only when at least this % of results are applied. Only matters with `ECO_ARITY_RAISE` (hash `arm=`) | compiler/src/Builder/Eco/Config.elm:206 |
-| `ECO_INLINE_PARTIAL_HOF` | B3; off | Feature: lets HOF-budget candidates inline at strictly-partial call sites (hash `phof=`) | compiler/src/Builder/Eco/Config.elm:211 |
-| `ECO_INLINE_PRESERVE_SETS` | B3; on | Feature: post-mono inliner declines the strictly-partial inline that clears an LSS member; overrides PARTIAL_HOF (hash `psets=`) | compiler/src/Builder/Eco/Config.elm:216 |
-| `ECO_INLINE_PRUNE_DEAD` | B3; on | Feature: prunes dead specs after MonoInlineSimplify (hash `prune=`) | compiler/src/Builder/Eco/Config.elm:221 |
-| `ECO_INLINE_THRESHOLD` | INT, `max 0`; 10 | Tuning: BROADCAST that sets the pre-mono, post-mono and eta thresholds. `0` means "no inlining anywhere" (hash `thr=`) | compiler/src/Builder/Eco/Config.elm:226 |
-| `ECO_INLINE_PRE_MONO` | B3; **off** (since 2026-09-15) | Feature: runs `InlineSimplify` before mono (hash `preInl=`) | compiler/src/Builder/Eco/Config.elm:231 |
-| `ECO_INLINE_POST_MONO` | B3; on | Feature: runs `MonoInlineSimplify` after mono (hash `postInl=`) | compiler/src/Builder/Eco/Config.elm:236 |
-| `ECO_INLINE_ETA_EXPAND` | B3; on | Feature: `PreMono.EtaExpand` (eta-expansion to declared arity) (hash `eta=`) | compiler/src/Builder/Eco/Config.elm:241 |
-| `ECO_INLINE_ETA_ONLY` | comma list of module-name prefixes; unset or empty = all | Debug/bisect: restricts EtaExpand to matching modules. Setting it to `""` overrides a JSON `etaOnly` | compiler/src/Builder/Eco/Config.elm:246 |
-| `ECO_INLINE_ALIAS_FORWARD` | B3; on | Feature: `PreMono.AliasForward` (hash `afwd=`) | compiler/src/Builder/Eco/Config.elm:251 |
-| `ECO_INLINE_PRE_MONO_THRESHOLD` | INT, `max 0`; 10 | Tuning: InlineSimplify size gate; overrides the broadcast (hash `preThr=`) | compiler/src/Builder/Eco/Config.elm:256 |
-| `ECO_INLINE_POST_MONO_THRESHOLD` | INT, `max 0`; 10 | Tuning: MonoInlineSimplify budget (hash `postThr=`) | compiler/src/Builder/Eco/Config.elm:261 |
-| `ECO_ETA_THRESHOLD` | INT, `max 0`; 10 | Tuning: EtaExpand cheapness gate (not an inline budget) (hash `etaThr=`) | compiler/src/Builder/Eco/Config.elm:266 |
-| `ECO_INLINE_PRE_MONO_FPI` | INT; 4 | Tuning: pre-mono inliner round count (hash `preFpi=`) | compiler/src/Builder/Eco/Config.elm:271 |
-| `ECO_INLINE_POST_MONO_FPI` | INT; 4 | Tuning: post-mono inliner round count (hash `postFpi=`) | compiler/src/Builder/Eco/Config.elm:276 |
-
-#### 2c. CAF / borrow / list / aggregate / kernel-op / CSE
-
-| Name | Values / default | Effect | Source |
-|---|---|---|---|
-| `ECO_CAF_MEMO` | B3; on | Feature: CAF memoization, a lazy once-init `eco.global` slot per nullary SpecId (hash `cafm=`) | compiler/src/Builder/Eco/Config.elm:281 |
-| `ECO_CAF_CENSUS` | SET; off | Census: inner-CAF opportunity census to stderr (no-hash) | compiler/src/Builder/Eco/Config.elm:286 |
-| `ECO_CAF_HOIST` | B3; off | Feature: hoists closed inner expressions into memoized CAF slots (hash `cafh=`) | compiler/src/Builder/Eco/Config.elm:291 |
-| `ECO_CAF_HOIST_MIN_NODES` | INT; 3 | Tuning: size floor for hoisting (hash `cafhN=`) | compiler/src/Builder/Eco/Config.elm:296 |
-| `ECO_CAF_HOIST_MAX` | INT; 8192 | Tuning: global hoist budget (hash `cafhM=`) | compiler/src/Builder/Eco/Config.elm:301 |
-| `ECO_CAF_DEDUPE` | B3; off | Feature: merges structurally identical nullary specs (hash `cafd=`) | compiler/src/Builder/Eco/Config.elm:306 |
-| `ECO_BORROW` | `1\|true\|yes\|on` gives census oracle (reify off); `rc` gives reify=RRc (currently a no-op); `0\|off` disables; off | Feature/analysis: borrow inference (GlobalOpt Phase 6) | compiler/src/Builder/Eco/Config.elm:311 |
-| `ECO_BORROW_REPORT` | SET (`1\|true\|yes`); off | Census: borrow census to stderr. **Also enables the borrow pass** (no-hash) | compiler/src/Builder/Eco/Config.elm:316 |
-| `ECO_LIST_CHUNKS` | B4; on | Feature: chunked-list codegen (hash `lchunks=`) | compiler/src/Builder/Eco/Config.elm:321 |
-| `ECO_LIST_REPORT` | SET; off | Census: List-combinator recognition census to stderr (no-hash) | compiler/src/Builder/Eco/Config.elm:326 |
-| `ECO_LIST_CONS_INTRINSIC` | B4; on | Feature: `x :: xs` lowers to `eco.construct.list` (hash `lcons=`) | compiler/src/Builder/Eco/Config.elm:331 |
-| `ECO_LIST_MAP_TEMPLATE` | B4; off | Feature: licensed `List.map` specs use the `eco.list.map` op. Inert unless chunks is on (hash `lmapt=`) | compiler/src/Builder/Eco/Config.elm:336 |
-| `ECO_AGG_PROMOTE` | B4; on | Feature: non-escaping let tuples become `eco.make.tuple2/3` (hash `aggp`) | compiler/src/Builder/Eco/Config.elm:341 |
-| `ECO_CTOR_INLINE` | B4; on | Feature: saturated constructor calls are inlined as `eco.construct.custom` (hash `ctori`) | compiler/src/Builder/Eco/Config.elm:346 |
-| `ECO_SRET_RESULTS` | B4; on | Feature: tuple-returning functions get a multi-result `$sret` worker (hash `sretr`) | compiler/src/Builder/Eco/Config.elm:351 |
-| `ECO_PSPLIT_PARAMS` | B4; on | Feature: projection-only aggregate params get a `$psplit` worker (hash `psplit`) | compiler/src/Builder/Eco/Config.elm:356 |
-| `ECO_SRET_TAILFUNC` | B4; on | Feature: widens sret to tail funcs; no-op unless SRET_RESULTS (hash `srtf=`) | compiler/src/Builder/Eco/Config.elm:361 |
-| `ECO_SRET_FRESH` | B4; on | Feature: widens sret to helper-mediated results; no-op unless SRET_RESULTS (hash `sretf=`) | compiler/src/Builder/Eco/Config.elm:366 |
-| `ECO_ERASE_WRAPPERS` | B4; on | Feature: values of one-constructor one-field types are represented as their field (`Compiler.MonoOpt.EraseWrappers`, MONO_031; hash `ew=`) | compiler/src/Builder/Eco/Config.elm (`applyReprBoolEnv`) |
-| `ECO_ERASE_UNBOXED` | B4; on | Feature: extends `ECO_ERASE_WRAPPERS` to Int/Float/Char fields per instantiation; no-op without it (hash `ewu=`) | compiler/src/Builder/Eco/Config.elm |
-| `ECO_NULLABLE_MAYBE` | B4; on | Feature: `Just x` is represented as `x` where `x` can never be Empty (`Compiler.MonoOpt.NullableMaybe`, MONO_033, REP_CONSTANT_003; hash `nm=`) | compiler/src/Builder/Eco/Config.elm |
-| `ECO_NULLABLE_USER` | B4; on | Feature: extends `ECO_NULLABLE_MAYBE` to Maybe-shaped user types whose field holds no constant; no-op without it (hash `nmu=`) | compiler/src/Builder/Eco/Config.elm |
-| `ECO_KNOWN_CTOR_CASE` | B4; off | Feature: a `case` on a value built by a known constructor in the same function is folded after inlining (`Compiler.MonoOpt.KnownCtorCase`; hash `kcc=`). Its census line prints under `ECO_INLINE_REPORT` either way | compiler/src/Builder/Eco/Config.elm |
-| `ECO_SRET_CTORS` | B4; on | Feature: extends sret to returned one-constructor customs with 2-3 fields (CGEN_088); no-op unless SRET_RESULTS (hash `sretc=`) | compiler/src/Builder/Eco/Config.elm |
-| `ECO_REPR_VALIDATE` | B4; off | Check: MONO_031 and the representation-meets check after the representation passes (also on under `mono.validate`). With every pass off it reports the pre-existing differing-slot-kind meets under `ECO_INLINE_REPORT` (no-hash) | compiler/src/Builder/Eco/Config.elm |
-| `ECO_CTOR_CENSUS` | path; unset | Census: tags every constructor the program builds with its census class and writes the class table to the path (`Compiler.GenerateMlir.CtorCensus`; hash `ctorc=`). Join with the runtime's `ECO_CTOR_CENSUS_OUT` by `scripts/ctor-census.py` | compiler/src/Builder/Eco/Config.elm (`applyCtorCensusOverride`) |
-| `ECO_STRING_LENGTH_OP` | B4; on | Feature: emits the inline `eco.string.length` op (hash `strlen=`) | compiler/src/Builder/Eco/Config.elm:376 |
-| `ECO_APPEND_SPLIT` | B4; on | Feature: typed `eco.string.append` / `eco.list.append` where the type is known (hash `apsplit=`) | compiler/src/Builder/Eco/Config.elm:381 |
-| `ECO_STRING_ORDER_INTRINSIC` | B4; on | Feature: String `lt/le/gt/ge` lower to `eco.string.cmp3` (hash `strord=`) | compiler/src/Builder/Eco/Config.elm:386 |
-| `ECO_VALUE_EQ` | B4; on | Feature: boxed structural `==` lowers to `eco.value.eq` (hash `veq=`) | compiler/src/Builder/Eco/Config.elm:391 |
-| `ECO_HASH_INTRINSIC` | B4; on | Feature: eco/system's value hash (`FNV.hash`, internal to eco/system; SeqDict, SeqSet, Kv) at a known type lowers to `eco.hash` (and typed `eco.hash.mix` chains); off = every call goes to the kernel (hash `hash=`) | compiler/src/Builder/Eco/Config.elm:381 |
-| `ECO_KERNEL_GCLEAF_EMIT` | B4; on | Feature: stamps `eco.gc_leaf` on eligible kernel declarations. This is the front-end switch; the backend switch is `ECO_KERNEL_GCLEAF` (hash `kgcl=`) | compiler/src/Builder/Eco/Config.elm:396 |
-| `ECO_KERNEL_FACTS_DCE` | B4; on | Feature: the dead-let gate may drop droppable kernel calls (hash `kfdce=`) | compiler/src/Builder/Eco/Config.elm:401 |
-| `ECO_KERNEL_COST_CLASSES` | B4; on | Feature: the inliner prices kernel calls by KernelFacts cost class instead of a flat 6 (hash `kcc=`) | compiler/src/Builder/Eco/Config.elm:406 |
-| `ECO_KERNEL_COST_INLINE` | INT >= 0; 1 | Tuning: cost of a kernel call that lowers to an op | compiler/src/Builder/Eco/Config.elm:411 |
-| `ECO_KERNEL_COST_GCLEAF` | INT >= 0; 4 | Tuning: cost of a CGcLeaf kernel call | compiler/src/Builder/Eco/Config.elm:416 |
-| `ECO_KERNEL_COST_ALLOC` | INT >= 0; 8 | Tuning: cost of a CAlloc kernel call | compiler/src/Builder/Eco/Config.elm:421 |
-| `ECO_KERNEL_COST_HOF` | INT >= 0; 20 | Tuning: cost of a CHof kernel call | compiler/src/Builder/Eco/Config.elm:426 |
-| `ECO_CSE` | `1\|true\|yes\|on` / `0\|false\|no\|off`; off | Feature: Mono-level CSE of pure calls (hash `cse=`) | compiler/src/Builder/Eco/Config.elm:431 |
-| `ECO_CSE_REPORT` | same as ECO_CSE; off | Census: CSE C1 census to stderr, and the `mono-cse:` stats line of either mode (no-hash). Without it no stats line is printed, also under `ECO_CSE=1` | compiler/src/Builder/Eco/Config.elm:436 |
-| `ECO_HASH_CSE` | same as ECO_CSE; **on** | Feature: the CSE hash mode, `cse.hashMerge`: repeated `FNV.hash` calls of one value in a function are merged (plans/seqdict-hash-once-per-function.md) (hash `hcse=`) | compiler/src/Builder/Eco/Config.elm |
-| `ECO_CSE_MIN_COST` | INT >= 0; 5 | Tuning: cost floor for a CSE candidate (hash only when CSE is on) | compiler/src/Builder/Eco/Config.elm:441 |
-| `ECO_CSE_MAX_PER_DEF` | INT >= 0; 64 | Tuning: cap on merge groups per definition (hash only when CSE is on) | compiler/src/Builder/Eco/Config.elm:446 |
-| `ECO_CALL_PURITY` | B4; on | Feature: stamps `eco.cse_safe` on droppable direct kernel calls (hash `cpur=`) | compiler/src/Builder/Eco/Config.elm:451 |
+| Name | Values / default | Setting |
+|---|---|---|
+| `ECO_REPORT_CSE` | switch; off | `cse.report`: the CSE census and the `mono-cse:` stats line (no-hash) |
+| `ECO_REPORT_LIST` | switch; off | `list.report`: the list-combinator census (no-hash) |
+| `ECO_REPORT_GC` | switch; off | `gc.report`: a line about the pre-link collection (no-hash) |
+| `ECO_REPORT_BORROW` | switch; off | `borrow.report`; switching it on also switches borrow inference on (no-hash) |
+| `ECO_REPORT_CAF` | switch; off | `cafMemo.census` (no-hash) |
+| `ECO_REPORT_HASHED` | switch; off | `hashedCensus`: the `Hash.hashed` call-site census (no-hash) |
+| `ECO_REPORT_CONST_THUNKS` | switch; off | `constThunksReport` (no-hash) |
+| `ECO_REPORT_LSS_ARROW` | switch; off | `mono.lss.arrowCensus`; needs `ECO_REPORT_LSS` too (hash `lssAC=`) |
+| `ECO_REPORT_LSS_CONSTRAINTS` | switch; off | `mono.lss.qCensus`: records, solves and scores the shadow inclusion constraints (hash `lssQC=`) |
+| `ECO_REPORT_ABI_CLONE` | switch; off | `mono.lss.census`: ABI cloning's per-site census (hash `lssCen=`) |
+| `ECO_REPORT_STAGING` | switch; off | `mono.stagingReport` (no-hash) |
+| `ECO_REPORT_MONO_DIFF` | switch; off | `mono.diffDump`: the first differing node in an `EngineDiff` error (no-hash) |
+| `ECO_REPORT_CTOR` | path, or `0` to unset; unset | `repr.census`: the constructor census table; join with the runtime's `ECO_CTOR_CENSUS_OUT` by `scripts/ctor-census.py` (hash `ctorc=`) |
+| `ECO_VALIDATE_MONO` | switch; off | `mono.validate` (no-hash) |
+| `ECO_VALIDATE_REPR` | switch; off | `repr.validate` (no-hash) |
+| `ECO_VALIDATE_BORROW` | switch; off | `borrow.validate`; switching it on also switches borrow inference on (no-hash) |
+| `ECO_STAMP_GUARD_CENSUS` | exact `1\|true\|yes`, **case-sensitive, not trimmed**; off | Census: per-module `[stampguard]` line on stderr, read in the type-check phase. Not part of EcoConfig (compiler/src/Compiler/Compile.elm) |
 
 #### 2d. Paths, registry, JS glue
 
@@ -236,11 +188,11 @@ Parsing classes (inputs are trimmed and lower-cased unless stated otherwise):
 | `ECO_STOCK_ELM` | path; `build/toolchain/bin/elm` (`elm.exe` on Windows) | The real stock `elm` that `compiler/scripts/elm-stock-post-processed` runs before post-processing (the `elm-tests` target and `cov.py` set it); never looked up on `PATH` | compiler/scripts/elm-stock-post-processed.js |
 | `ECO_STAGE1_GENERATED` | path; `build/compiler/build-xhr/src-stage1` | The generated stub directory whose `kernels.json` `post-process-stock-elm.js` links against | compiler/scripts/post-process-stock-elm.js |
 
-**Mentioned in front-end comments but NOT read by the front-end:** `ECO_KERNEL_GCLEAF` and `ECO_STRING_LEN_INLINE` (backend knobs), `ECO_DISPATCH_STATS` (runtime), `ECO_VERSION_OVERRIDE` (a CMake `-D` define that feeds the generated `Version_Build.elm`), and `ECO_MONO_DIFF` (a stderr message prefix, not a variable). None of the 70 variables that are read is dead: each one flows into an EcoConfig field or a Task that is used.
+**Mentioned in front-end comments but NOT read by the front-end:** `ECO_KERNEL_GCLEAF` and `ECO_STRING_LEN_INLINE` (backend knobs), `ECO_DISPATCH_STATS` (runtime), `ECO_VERSION_OVERRIDE` (a CMake `-D` define that feeds the generated `Version_Build.elm`), and `ECO_MONO_DIFF` (a stderr message prefix, not a variable).
 
 ### 3. `eco-config.json` keys and compile-time defaults
 
-`Compiler.Config.default` is at `compiler/src/Compiler/Config.elm:650-724`; the decoder is at `:731-937`. Every JSON field is optional and merges over the default; unknown keys, including `version`, are ignored. The env vars in §2 override these values.
+`Compiler.Config.default` and `Compiler.Config.decoder` are in `compiler/src/Compiler/Config.elm`. Every JSON field is optional and merges over the default; unknown keys, including `version`, are ignored. Numbers cannot be negative. The env vars in §2, then the `eco make` flags, override these values.
 
 | Name | Values / default | Effect | Source |
 |---|---|---|---|
@@ -249,8 +201,8 @@ Parsing classes (inputs are trimmed and lower-cased unless stated otherwise):
 | `inline.maxPerFunction` | int; 1000 | Maximum inlines per function | compiler/src/Compiler/Config.elm:795 |
 | `inline.{pre,post}MonoFixpointIterations` | int; 4 / 4 | Round counts | compiler/src/Compiler/Config.elm:796-797 |
 | `inline.hofThreshold` | int; 25 | HOF budget | compiler/src/Compiler/Config.elm:798 |
-| `inline.loopify` / `arityRaise` / `raiseAppliedShareMin` | true / false / 0 | See the matching env rows | compiler/src/Compiler/Config.elm:799-801 |
-| `inline.partialHof` / `preserveSets` / `pruneDead` | false / true / true | See the matching env rows | compiler/src/Compiler/Config.elm:802-804 |
+| `inline.loopify` / `arityRaise` / `raiseAppliedShareMin` | true / false / 0 | Recursive-HOF loopification; staged-spec arity raising; the % of applied results needed to raise (0..100) | compiler/src/Compiler/Config.elm |
+| `inline.partialHof` / `preserveSets` / `pruneDead` | false / true / true | HOF-budget inlines at partial call sites; decline the partial inline that clears an LSS member (wins over `partialHof`); prune dead specs after the post-mono inliner | compiler/src/Compiler/Config.elm |
 | `inline.preMono` / `postMono` / `etaExpand` / `aliasForward` | false / true / true / true | Pass switches | compiler/src/Compiler/Config.elm:805-807,816 |
 | `inline.etaOnly` / `inline.report` | [] / false | Debug | compiler/src/Compiler/Config.elm:808-809 |
 | `inline.kernelFactsDce` / `kernelCostClasses` | true / true | Kernel-opt-11 | compiler/src/Compiler/Config.elm:810-811 |
@@ -259,17 +211,21 @@ Parsing classes (inputs are trimmed and lower-cased unless stated otherwise):
 | `logicalTypes.customMaxFields` | int; 8, clamped to [1,24] with a stderr warning | **JSON-only.** Maximum fields for unboxed-aggregate single-ctor custom types | compiler/src/Compiler/Config.elm:845,963 |
 | `cafMemo.{enabled,census,dedupe}` | true / false / false | CAF memoization | compiler/src/Compiler/Config.elm:828-830 |
 | `cafMemo.hoist.{enabled,minNodes,maxHoists}` | false / 3 / 8192 | CAF hoisting | compiler/src/Compiler/Config.elm:837-839 |
-| `mono.engine` | `subst\|solver\|diff`; built-in default `solver` | Engine. **Quirk: if the `mono` object is present but has no `engine`, the decoder's fallback string is `"subst"`, so the engine silently becomes subst.** An unknown string gives solver | compiler/src/Compiler/Config.elm:899 |
+| `mono.engine` | `subst\|solver\|diff`; `solver` | Engine. A missing or unknown string gives the default | compiler/src/Compiler/Config.elm |
+| `mono.diffDump` / `mono.validate` / `mono.stagingReport` | false / false / false | Diagnostics; also `ECO_REPORT_MONO_DIFF`, `ECO_VALIDATE_MONO`, `ECO_REPORT_STAGING` | compiler/src/Compiler/Config.elm |
 | `mono.lss.{enabled,maxSetSize,maxSpecsPerGlobal,report,qCensus,arrowCensus}` | true / 0 / 0 / false / false / false | LSS knobs | compiler/src/Compiler/Config.elm:919-927 |
 | `mono.lss.instanceQualMaxInstances` / `mono.lss.census` | 8 / false | Stamp config | compiler/src/Compiler/Config.elm:936-937 |
 | `mono.limits.{specTypeNodes,specBreadth}` | 400000 / 50000 | Watchdogs | compiler/src/Compiler/Config.elm:909-910 |
-| `borrow.{enabled,reify,report,validate}` | false / `"off"` (`off\|rc`) / false / false | Borrow. **`validate` is JSON-only** | compiler/src/Compiler/Config.elm:735-738 |
-| `list.{chunks,consIntrinsic,mapTemplate}` | true / true / false | `list.report` is env-only | compiler/src/Compiler/Config.elm:769-771 |
-| `cse.{enabled,minCost,maxPerDef,hashMerge}` | false / 5 / 64 / true | `cse.report` is env-only; `hashMerge` is the hash-only mode (`ECO_HASH_CSE`) | compiler/src/Compiler/Config.elm |
-| `aggPromote`, `ctorInline`, `sretResults`, `psplitParams`, `sretFresh`, `sretTailFuncs`, `stringLengthOp`, `appendSplit`, `stringOrderIntrinsic`, `valueEq`, `kernelGcLeaf`, `callPurityAttrs` | bool; all true | Top-level feature switches (see the env rows) | compiler/src/Compiler/Config.elm:741-752 |
-| `repr.eraseWrappers`, `repr.eraseUnboxed`, `repr.nullableMaybe`, `repr.nullableUser`, `repr.knownCtorCase`, `repr.sretCtors`, `repr.validate` | bool; all true but `knownCtorCase` and `validate` | The representation switches of plans/constructor-representation-levels.md (see the env rows) | compiler/src/Compiler/Config.elm (`defaultRepr`) |
-| `repr.census` | string; unset | The constructor census table path (see `ECO_CTOR_CENSUS`) | compiler/src/Compiler/Config.elm |
-| (env-only fields) `mono.diffDump`, `mono.validate` | false | Only the env vars can set these | compiler/src/Compiler/Config.elm:893-894 |
+| `borrow.{enabled,reify,report,validate}` | false / `"off"` (`off\|rc`) / false / false | Borrow inference | compiler/src/Compiler/Config.elm |
+| `list.{chunks,consIntrinsic,mapTemplate,report}` | true / true / false / false | Chunked lists, `eco.construct.list` for `::`, the `eco.list.map` template (inert unless `chunks`), the combinator census | compiler/src/Compiler/Config.elm |
+| `cse.{enabled,report,minCost,maxPerDef,hashMerge}` | false / false / 5 / 64 / true | Mono-level CSE; `hashMerge` is the hash-only mode | compiler/src/Compiler/Config.elm |
+| `aggPromote`, `ctorInline`, `sretResults`, `psplitParams`, `sretFresh`, `sretTailFuncs`, `stringLengthOp`, `appendSplit`, `stringOrderIntrinsic`, `valueEq`, `hashIntrinsic`, `hashedSpine`, `kernelGcLeaf`, `callPurityAttrs` | bool; all true | Top-level code-generator rewrites (`Compiler.Config.EcoConfig` documents each) | compiler/src/Compiler/Config.elm |
+| `hashedCensus`, `constThunksReport` | false / false | Censuses on stderr | compiler/src/Compiler/Config.elm |
+| `constThunks` | 0..2; 2 | Constant-thunk folding level | compiler/src/Compiler/Config.elm |
+| `gc.{preLink,report}` | true / false | The pre-link collection and its report line | compiler/src/Compiler/Config.elm |
+| `repr.eraseWrappers`, `repr.eraseUnboxed`, `repr.nullableMaybe`, `repr.nullableUser`, `repr.knownCtorCase`, `repr.sretCtors`, `repr.taggedUnions`, `repr.validate` | bool; all true but `validate` | The representation switches of plans/constructor-representation-levels.md | compiler/src/Compiler/Config.elm (`defaultRepr`) |
+| `repr.census` | string; unset | The constructor census table path (also `ECO_REPORT_CTOR`) | compiler/src/Compiler/Config.elm |
+| `native.{optLevel,splitCodegen,parallelOpt}` | 2 / 0 / `"cgu"` (`none\|dev\|cgu`) | The native backend's settings, passed to `Eco.NativeDriver.lowerAndLink`; `optLevel` is clamped to 0..3. No cache token | compiler/src/Compiler/Config.elm (`NativeConfig`) |
 
 Hard-coded source constants that behave like tuning knobs but have no switch:
 
@@ -326,11 +282,8 @@ The CLI uses LLVM `cl::opt`, so options accept either `-opt` or `--opt`, and boo
 | `--workdir=<path>` | default: auto (walks up from the input to the nearest `elm.json`) | Elm project root the frontend runs in (cwd) | `runtime/src/codegen/eco-boot.cpp:153` |
 | `--verbose` | bool, default `false` | Echo frontend/link subcommands and the emitted object file(s) to stderr | `runtime/src/codegen/eco-boot.cpp:159` |
 | `--gc-sections` | bool, default `false` | Link with `--gc-sections` (plus a `.llvm_stackmaps` KEEP script) to strip dead sections; binary size only; Linux executables only | `runtime/src/codegen/eco-boot.cpp:164` |
-| `--split-codegen=<N>` | unsigned, default `0` (auto: cores, gated at about 4000 functions); `1` = off | Split the optimised module into N partitions emitted in parallel; executable output only | `runtime/src/codegen/eco-boot.cpp:170` |
-| `--parallel-opt=` | `none` (default) \| `dev` \| `cgu` | Parallelise LLVM opt across partitions: `none` = whole-module -O then a codegen-only split; `dev` = cheap IPO + no-inline per-partition pipeline (fastest, lower quality); `cgu` = cheap IPO + full -O2 per partition | `runtime/src/codegen/eco-boot.cpp:177` |
-| `--lazy-split` | bool, default `true` | Extract partitions lazily from one shared bitcode (ThinLTO-importer style); `=0` falls back to `llvm::SplitModule` | `runtime/src/codegen/eco-boot.cpp:192` |
-| `--dev-emit-cg=<n>` | default `~0u` (follow `-O`); `0` None/FastISel, `1` Less, `2` Default | Overrides the per-partition CodeGen opt level; only takes effect with `--parallel-opt=dev` | `runtime/src/codegen/eco-boot.cpp:200` |
-| `--dev-opt-o1` | bool, default `false` | Dev tier only: run the per-partition no-inline pipeline at O1 | `runtime/src/codegen/eco-boot.cpp:207` |
+| `--split-codegen=<N>` | unsigned, default `0` (auto: cores, at most one partition per 2000 functions); `1` = off | Split the module into N partitions lowered in parallel, for executable output and (outside Windows) object output, whose partitions are joined by a relocatable link (`eco::relocatableLink`). A module under 4000 functions (`ECO_SPLIT_MIN_FUNCS`) is never split; an explicit N is used as given, up to one partition per function | `runtime/src/codegen/eco-boot.cpp` |
+| `--parallel-opt=` | `none` \| `dev` \| `cgu` (default) | Parallelise LLVM opt across partitions: `none` = whole-module -O then a codegen-only split; `dev` = cheap IPO + no-inline per-partition pipeline at the `-O` level (fastest, lower quality); `cgu` = cheap IPO + full -O per partition | `runtime/src/codegen/eco-boot.cpp` |
 | `--rs4gc-after-opt` | bool, default `false` | EXPERIMENTAL: run RewriteStatepointsForGC after the O2 pipeline instead of before (risks REP_LLVM_001(a)) | `runtime/src/codegen/eco-boot.cpp:214` |
 | `--dump-rs4gc-ir=<file>` | default empty | Write the LLVM IR after RS4GC to a file | `runtime/src/codegen/eco-boot.cpp:221` |
 | `--dump-pre-rs4gc-ir=<file>` | default empty | Write the LLVM IR before RS4GC to a file | `runtime/src/codegen/eco-boot.cpp:227` |
@@ -371,18 +324,15 @@ Source: `runtime/src/ecogen.cpp`, target at `runtime/src/codegen/CMakeLists.txt:
 
 ### Unified `eco` binary: in-process native driver
 
-The unified `eco` binary (`compiler/CMakeLists.txt:876`, plus `eco-quick` at `:941`) gets its CLI from the Elm compiler, which another section covers. For `--output` to a native target, `Terminal/Make.elm` calls the kernel intrinsic `Eco.NativeDriver.lowerAndLink mlirPath outputPath rootModule` (`eco-kernel-cpp/src/Eco/NativeDriver.elm:46`). That goes through `Eco::Kernel::NativeDriver` (`eco-kernel-cpp/src/eco-kernel/NativeDriver.cpp`) to the C ABI `eco_native_lower_and_link` / `eco_native_lower_and_link_bytes` (`runtime/src/codegen/EcoNativeAPI.h`, `runtime/src/codegen/EcoNativeDriver.cpp:1206`, `:1215`). Both build a **default** `EcoNativeOptions`. None of the options below can be set from the `eco` command line; only `rootModule` is passed through. Binaries linked without `EcoNativeDriverStatic` get weak stubs that return -1 (`runtime/src/codegen/eco_native_stub.cpp`).
+The unified `eco` binary (`compiler/CMakeLists.txt`, plus `eco-quick`) gets its CLI from the Elm compiler, which another section covers. For `--output` to a native target, `Terminal/Make.elm` calls the kernel intrinsic `Eco.NativeDriver.lowerAndLink settings mlirPath outputPath rootModule` (`eco-kernel-cpp/src/Eco/NativeDriver.elm`), with `settings` from the configuration's `native` settings (§3, and `--opt-level`/`-O`, `--split-codegen`, `--parallel-opt` or their env variables, §2). That goes through `Eco::Kernel::NativeDriver` (`eco-kernel-cpp/src/eco-kernel/NativeDriver.cpp`) to the C ABI `eco_native_lower_and_link` (`runtime/src/codegen/EcoNativeAPI.h`), which sets those three fields of `EcoNativeOptions` and leaves the rest at their defaults. `eco_native_lower_and_link_bytes` takes no settings. Binaries linked without `EcoNativeDriverStatic` get weak stubs that return -1 (`runtime/src/codegen/eco_native_stub.cpp`).
 
 `EcoNativeOptions` (`runtime/src/codegen/EcoNativeDriver.h:24`):
 
-| Field | Default (fixed for `eco`) | `eco-boot-native` equivalent | Effect |
+| Field | Default | `eco-boot-native` equivalent | Effect |
 |---|---|---|---|
-| `optLevel` | `2` | `-O` | LLVM opt level |
-| `splitCodegen` | `0` (auto) | `--split-codegen` | Parallel object emission |
-| `parallelOpt` | `0` = none (`1` = dev, `2` = cgu) | `--parallel-opt` | Parallel opt tier |
-| `lazySplit` | `true` | `--lazy-split` | Lazy partition extraction |
-| `devEmitCodeGenLevel` | `~0u` | `--dev-emit-cg` | Dev-tier codegen level |
-| `devOptO1` | `false` | `--dev-opt-o1` | Dev-tier O1 |
+| `optLevel` | `2`; set by `native.optLevel` | `-O` | LLVM opt level |
+| `splitCodegen` | `0` (auto); set by `native.splitCodegen` | `--split-codegen` | Parallel lowering |
+| `parallelOpt` | `2` = cgu (`0` = none, `1` = dev); set by `native.parallelOpt` | `--parallel-opt` | Parallel opt tier |
 | `verbose` | `false` | `--verbose` | Echo link command |
 | `preRS4GCDumpPath` / `postRS4GCDumpPath` | empty | `--dump-pre-rs4gc-ir` / `--dump-rs4gc-ir` | IR dumps |
 | `rootModule` | from caller (empty = omit) | none | Baked in as the `__eco_root_module` symbol, which names the `Elm.<Root>` N-API export |
@@ -476,7 +426,7 @@ These are read by the runtime (`runtime/src/allocator/RuntimeExports.cpp`) when 
 | Name | Values / default | Effect | Source |
 |---|---|---|---|
 | `ECO_DISPATCH_STATS` | non-empty, not `0` | At exit, dumps the per-closure-evaluator sat/gen/fast dispatch table, plus the `ECO_CALL_CENSUS` tables if they were compiled in | `runtime/src/allocator/RuntimeExports.cpp:1043`, `:1141` |
-| `ECO_CTOR_CENSUS_OUT` | path | Writes the constructor census counts (`id alloc ssa promoted` per census id) at exit, for a program compiled with `ECO_CTOR_CENSUS`. Promotions are counted only in builds with GC stats (`ECO_GC_STATS`) | `runtime/src/allocator/RuntimeExports.cpp` (`ctorCensusDump`) |
+| `ECO_CTOR_CENSUS_OUT` | path | Writes the constructor census counts (`id alloc ssa promoted` per census id) at exit, for a program compiled with `ECO_REPORT_CTOR`. Promotions are counted only in builds with GC stats (`ECO_GC_STATS`) | `runtime/src/allocator/RuntimeExports.cpp` (`ctorCensusDump`) |
 | `ECO_CLOSURE_STATS` | non-empty, not `0` | At exit, dumps per-evaluator closure creates/extends (blind at inline-alloc sites; build with `ECO_INLINE_ALLOC=0`) | `runtime/src/allocator/RuntimeExports.cpp:877` |
 | `ECO_HASH_CENSUS` | `1` | At exit, prints the value hash's String census to stderr: String hashes and units read by form, length, where the String lived at hash time (nursery age 0, survived, old generation, PermanentSpace) and nesting, and repeated hashes of the same object within a minor epoch (plans/seq-data-structures-performance.md D4) | `runtime/src/allocator/ValueHash.cpp` (`census`) |
 | `ECO_CONS_SITES` | presence | Tallies cons allocations per site and dumps them at exit | `runtime/src/allocator/RuntimeExports.cpp:368` |

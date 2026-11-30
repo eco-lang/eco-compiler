@@ -34,7 +34,7 @@ G1** for Phase 5 (the RC-optimization track); it does **not** gate Phases
 ### Implementation
 
 `ECO_BORROW_CENSUS0=1` is an output-only, **hash-inert** flag (mirrors
-`mono.validate` / `ECO_INLINE_REPORT`; never referenced in `Config.hash`,
+`mono.validate` / `ECO_REPORT_INLINE`; never referenced in `Config.hash`,
 so flag-off caches are unaffected). Five wiring edits + one fold helper:
 
 - `compiler/src/Compiler/Config.elm` — `MonoConfig.borrowCensus0 : Bool` field (+ `default.mono` = `False`, + `monoDecoder` env-only pass-through).
@@ -469,13 +469,13 @@ test).
 (18-constructor walker → constraints), `Borrow/Solve.elm` (Stage A–D
 solver), `Borrow.elm` (driver + `BorrowStats`), wired through
 `MonoGlobalOptimize` Phase 6 and `Builder/Generate`. Config: top-level
-`borrow` block; env `ECO_BORROW=off|1|rc`, `ECO_BORROW_REPORT=1`. Invariant
+`borrow` block; env `ECO_BORROW=off|1|rc`, `ECO_REPORT_BORROW=1`. Invariant
 `BORROW_001` landed. Default **disabled** (zero cost / byte-identical);
 enabling it is graph-inert.
 
 ### Gates
 - **Byte-identity (graph-inertness): PASS.** Self-compile with
-  `ECO_BORROW_REPORT=1` vs off → **byte-identical MLIR** (both 13,007,671 B).
+  `ECO_REPORT_BORROW=1` vs off → **byte-identical MLIR** (both 13,007,671 B).
   No `borrow:` line leaks with the flag off.
 - **Full E2E** (`--target full`, default = borrow off): **1636/1636 PASSED**
   (FULL_EXIT=0) — borrow default-off ⇒ behavior unchanged, no regression.
@@ -809,7 +809,7 @@ arrays/lists justify it (v2 backlog item 2).
 
 Two diagnostic questions asked of the oracle, answered by adding **graph-inert
 census counters** (report-on == report-off byte-identical, 120,653,919 B; full
-E2E 1636/1636). Both live behind `ECO_BORROW_REPORT`.
+E2E 1636/1636). Both live behind `ECO_REPORT_BORROW`.
 
 ### 15.1 Does the oracle already do escape analysis? Yes.
 
@@ -917,7 +917,7 @@ at the kernel-default site). Graph-inert; census-only.
 
 The complete Strategy-B oracle census was re-run on the standing self-compile
 workload (native `eco-compiler` compiling `Terminal/Main.elm`, `--optimize`,
-solver/all-keyed, `ECO_BORROW_REPORT=1`) after the 2026-07-27→07-30 refinements
+solver/all-keyed, `ECO_REPORT_BORROW=1`) after the 2026-07-27→07-30 refinements
 to `Borrow/{Solve,Constrain}.elm` + `Borrow.elm`. **Result: the census is
 stable — every counter is within noise of the last recorded (§14/§15) values,
 and provably-borrowable holds at 32%.** The post-07-26 source edits did not move
@@ -1146,7 +1146,7 @@ set). **REJECTED as Task-binding capturers** (Console.write precedent —
 `POwned`, never allowlist): `File.fileExists`/`dirExists` (`File.cpp:679/684`),
 `Env.lookup` (`Env.cpp:52`), `Scheduler.spawn` (`Scheduler.cpp:467`).
 
-### 18.2 Census (self-compile, solver/all-keyed, `ECO_BORROW_REPORT=1`)
+### 18.2 Census (self-compile, solver/all-keyed, `ECO_REPORT_BORROW=1`)
 
 ```
 borrow: defs=31431 resources=4209320 borrowed=1382579 (32%) wouldDup=205371

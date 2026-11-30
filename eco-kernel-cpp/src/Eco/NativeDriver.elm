@@ -1,5 +1,6 @@
 module Eco.NativeDriver exposing
-    ( lowerAndLink
+    ( Settings, defaultSettings
+    , lowerAndLink
     , lowerAndLinkBytes
     )
 
@@ -13,6 +14,11 @@ returns a Task failure if these are invoked. The bootstrap stages never
 reach the call site, so the stubs stay unexercised.
 
 
+# Settings
+
+@docs Settings, defaultSettings
+
+
 # Lowering
 
 @docs lowerAndLink, lowerAndLinkBytes
@@ -24,7 +30,28 @@ import Eco.Kernel.NativeDriver
 import Task exposing (Task)
 
 
-{-| Lower the MLIR text at `mlirPath` to an ELF executable at `outputPath`.
+{-| The backend settings of one lowering, `EcoNativeOptions` in
+`runtime/src/codegen/EcoNativeDriver.h`: `optLevel` 0 to 3 (above 3 is 3),
+`splitCodegen` 0 for automatic, 1 for none or a partition count, and
+`parallelOpt` 0 for the None tier, 1 for Dev and 2 for Cgu. A negative value
+keeps the driver's default for that setting.
+-}
+type alias Settings =
+    { optLevel : Int
+    , splitCodegen : Int
+    , parallelOpt : Int
+    }
+
+
+{-| The driver's defaults: every setting -1.
+-}
+defaultSettings : Settings
+defaultSettings =
+    { optLevel = -1, splitCodegen = -1, parallelOpt = -1 }
+
+
+{-| Lower the MLIR text at `mlirPath` to an ELF executable at `outputPath`,
+with the backend `settings`.
 
 `rootModule` is the program's root module name (e.g. "Top"). It is baked
 into the output as the `__eco_root_module` symbol so the N-API addon
@@ -43,14 +70,20 @@ EcoNativeDriverStatic and only the weak stub of
 `eco_native_lower_and_link` is present (e.g. eco-compiler, or any
 AOT-compiled user program produced by `eco`).
 -}
-lowerAndLink : String -> String -> String -> Task String ()
-lowerAndLink mlirPath outputPath rootModule =
-    Eco.Kernel.NativeDriver.lowerAndLink mlirPath outputPath rootModule
+lowerAndLink : Settings -> String -> String -> String -> Task String ()
+lowerAndLink settings mlirPath outputPath rootModule =
+    Eco.Kernel.NativeDriver.lowerAndLink
+        settings.optLevel
+        settings.splitCodegen
+        settings.parallelOpt
+        mlirPath
+        outputPath
+        rootModule
 
 
 {-| In-memory MLIR variant: lower MLIR text bytes directly to an ELF at
-`outputPath` without a temp `.mlir` file on disk. Used by Phase 2 of the
-single-binary plan.
+`outputPath` without a temp `.mlir` file on disk, with the driver's default
+settings. Used by Phase 2 of the single-binary plan.
 
 Same failure semantics as `lowerAndLink` — fails with a `String` error
 message on any pipeline-stage failure.

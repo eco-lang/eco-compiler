@@ -663,11 +663,8 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
                     ++failures;
                     return;
                 }
-            unsigned emitLevel = static_cast<unsigned>(base.optLevel);
-            if (base.parallelOpt == ParallelOpt::Dev &&
-                base.devEmitCodeGenLevel != ~0u)
-                emitLevel = base.devEmitCodeGenLevel;
-            auto tm = createEcoTargetMachine(*lm, emitLevel);
+            auto tm = createEcoTargetMachine(*lm,
+                                             static_cast<unsigned>(base.optLevel));
             if (!tm) {
                 errs[i] = "createEcoTargetMachine failed for partition " +
                           std::to_string(i);

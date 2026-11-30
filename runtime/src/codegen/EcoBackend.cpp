@@ -523,12 +523,11 @@ struct OptPassTimer {
 };
 // Optimizes `m` in place with the Dev tier's pipeline: `alwaysinline` calls
 // are inlined, then the standard per-function simplification pipeline runs at
-// O1 when `devOptO1` is set and otherwise at the level `toOptLevel` gives for
-// `optLevel`. No cost-model inliner runs. The fused inliner and simplification
+// the level `toOptLevel` gives for `optLevel`. No cost-model inliner runs. The fused inliner and simplification
 // is most of an -O2 pipeline's time, and without it each function is
 // optimized on its own. Always returns success.
 Error runNoInlineFunctionPipeline(Module &m, TargetMachine *tm,
-                                  CodeGenOptLevel optLevel, bool devOptO1) {
+                                  CodeGenOptLevel optLevel) {
     PassInstrumentationCallbacks pic;
     std::optional<OptPassTimer> timer;
     if (optPassTimesEnabled()) {
@@ -550,7 +549,7 @@ Error runNoInlineFunctionPipeline(Module &m, TargetMachine *tm,
     MPM.addPass(AlwaysInlinerPass());
     MPM.addPass(createModuleToFunctionPassAdaptor(
         PB.buildFunctionSimplificationPipeline(
-            devOptO1 ? OptimizationLevel::O1 : toOptLevel(optLevel),
+            toOptLevel(optLevel),
             ThinOrFullLTOPhase::None)));
     MPM.run(m, MAM);
     return Error::success();
@@ -606,11 +605,11 @@ Error runEcoModuleOpt(Module &m, TargetMachine *tm, CodeGenOptLevel optLevel) {
 // Optimizes one partition module in place for the tier `mode`: `Cgu` runs
 // `runEcoModuleOpt`, and any other value runs `runNoInlineFunctionPipeline`.
 Error optimizePartitionModule(Module &m, TargetMachine *tm, ParallelOpt mode,
-                              CodeGenOptLevel optLevel, bool devOptO1) {
+                              CodeGenOptLevel optLevel) {
     if (mode == ParallelOpt::Cgu) {
         return runEcoModuleOpt(m, tm, optLevel);
     }
-    return runNoInlineFunctionPipeline(m, tm, optLevel, devOptO1);
+    return runNoInlineFunctionPipeline(m, tm, optLevel);
 }
 
 // The (X) join. With GC-free stamping, a `gc-leaf-function` declaration in
@@ -687,9 +686,7 @@ Error checkCrossPartitionGcLeaf(
 //     caller must have run RS4GC on `m` already, and statepoints and
 //     frame-pointer attributes carry through bitcode unchanged;
 //   - the per-partition optimization for `perPartitionMode`, unless it is
-//     `None`; under `Dev`, `devEmitCG` (when not `~0u`) replaces `optLevel`
-//     for the worker's target machine, and `devOptO1` is as for
-//     `runNoInlineFunctionPipeline`;
+//     `None`;
 //   - object emission.
 // After every worker has finished, the gc-leaf reports are joined as
 // `checkCrossPartitionGcLeaf` describes. Returns the first worker error in
@@ -707,7 +704,6 @@ Error emitObjectFilesSplit(Module &m, unsigned numPartitions,
                            const std::vector<std::string> &paths,
                            CodeGenOptLevel optLevel,
                            ParallelOpt perPartitionMode,
-                           unsigned devEmitCG, bool devOptO1,
                            eco::LoweringStats *stats,
                            const RS4GCOptions *partitionRS4GC) {
     if (paths.size() != numPartitions)
@@ -726,7 +722,7 @@ Error emitObjectFilesSplit(Module &m, unsigned numPartitions,
     threads.reserve(numPartitions);
     std::vector<GcLeafPartitionReport> gcReports(numPartitions);
 
-    auto worker = [&, optLevel, perPartitionMode, devEmitCG, devOptO1](unsigned i) {
+    auto worker = [&, optLevel, perPartitionMode](unsigned i) {
         LLVMContext ctx;
         auto buf = MemoryBuffer::getMemBuffer(
             StringRef(bitcodes[i].data(), bitcodes[i].size()),
@@ -739,12 +735,7 @@ Error emitObjectFilesSplit(Module &m, unsigned numPartitions,
             return;
         }
         std::unique_ptr<Module> mod = std::move(*modOr);
-        // Dev tier may emit at a cheaper CodeGen level than optLevel; this TM
-        // also feeds runNoInlineFunctionPipeline's PassBuilder TTI (acceptable).
-        unsigned emitLevel = static_cast<unsigned>(optLevel);
-        if (perPartitionMode == ParallelOpt::Dev && devEmitCG != ~0u)
-            emitLevel = devEmitCG;
-        auto tm = createEcoTargetMachine(*mod, emitLevel);
+        auto tm = createEcoTargetMachine(*mod, static_cast<unsigned>(optLevel));
         if (!tm) {
             errs[i] = "createEcoTargetMachine failed for partition " +
                       std::to_string(i);
@@ -765,7 +756,7 @@ Error emitObjectFilesSplit(Module &m, unsigned numPartitions,
         if (perPartitionMode != ParallelOpt::None) {
             MaybeScope s(stats, "  partition opt (sum over workers)");
             if (auto err = optimizePartitionModule(
-                    *mod, tm.get(), perPartitionMode, optLevel, devOptO1)) {
+                    *mod, tm.get(), perPartitionMode, optLevel)) {
                 errs[i] = "partition opt failed for partition " +
                           std::to_string(i) + ": " +
                           toString(std::move(err));
@@ -887,10 +878,11 @@ unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
     unsigned cores = std::max(1u, std::thread::hardware_concurrency());
     // Auto uses every core, with no fixed cap.
     unsigned want = (request == 0) ? cores : request;
-    // An explicit count is taken as given. Auto makes ~1 partition per 2000
-    // functions, at least 2 once we've decided to split.
+    // An explicit count is taken as given, but a partition never has no
+    // function to hold. Auto makes ~1 partition per 2000 functions, at least
+    // 2 once we've decided to split.
     if (request != 0)
-        return want;
+        return std::max(1u, std::min(want, numDefinedFns));
     unsigned bySize = std::max(2u, numDefinedFns / 2000u);
     return std::min(want, bySize);
 }
@@ -4554,8 +4546,7 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
             // This SplitModule path is the fallback for a module that was
             // not already partitioned in MLIR by EcoSplit.
             if (auto err = emitObjectFilesSplit(
-                    m, numParts, paths, job.optLevel, perPart,
-                    job.devEmitCodeGenLevel, job.devOptO1, job.stats,
+                    m, numParts, paths, job.optLevel, perPart, job.stats,
                     rs4gcInWorkers ? &rs4gcOpts : nullptr)) {
                 for (auto &f : owned)
                     sys::fs::remove(f);
@@ -4584,7 +4575,7 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
         if (perPart != ParallelOpt::None) {
             MaybeScope s(workerStats, "  partition opt (sum over workers)");
             if (auto err = optimizePartitionModule(
-                    m, job.tm, perPart, job.optLevel, job.devOptO1))
+                    m, job.tm, perPart, job.optLevel))
                 return err;
         }
         if (!job.objectFilePath.empty()) {

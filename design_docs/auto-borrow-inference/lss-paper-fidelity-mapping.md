@@ -498,7 +498,7 @@ termination is a theorem. **Eco:** the set-parameter half is enforced (Σ rule, 
 type-level half rests on "Elm HM cannot express it" with **zero** enforcement — the drain
 has no fuel, spec-count, or type-size cap (verified 2026-08-16); the subst engine has no
 limits at all; a front-end regression admitting poly-rec means a silent hang/OOM. The
-designed watchdogs (`ECO_SPEC_TYPE_NODE_LIMIT` 400k, `ECO_SPEC_BREADTH_LIMIT` 50k, Aug 4
+designed watchdogs (`mono.limits.specTypeNodes` 400k, `mono.limits.specBreadth` 50k, Aug 4
 2026) were never implemented, and their plan file (`plans/mono-perf-and-watchdogs.md`)
 does not exist in this checkout — the design survives only in session memory.
 **Repair:** implement the two watchdogs with clean use-site-annotating errors. They are

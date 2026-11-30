@@ -20,8 +20,10 @@
 // loader written beside it. Anything else is an executable, linked with the
 // standalone entry point. Only an executable is closed-world: nothing outside
 // the binary can call into it, so the lowering may internalize and delete
-// every function that `main` and `__eco_init_globals` cannot reach, and may
-// split the program into partitions lowered on separate threads.
+// every function that `main` and `__eco_init_globals` cannot reach. An
+// executable may be split into partitions lowered on separate threads, and so
+// may an object file where `relocatableLink` exists, which joins the
+// partitions into the one object.
 //
 // How the link is done is decided per platform: a direct invocation of
 // `ld.lld` or the configured system linker on Linux, the clang driver on
@@ -56,22 +58,14 @@ struct EcoNativeOptions {
 
     // The requested number of partitions to emit in parallel: 0 for
     // automatic, 1 for none, or an explicit count, with the meaning
-    // `EcoBackendJob::splitCodegen` gives it. Applies to executable output
-    // only.
+    // `EcoBackendJob::splitCodegen` gives it. Applies to executable output,
+    // and to object output where `relocatableLink` exists.
     unsigned splitCodegen = 0;
 
     // The parallel-optimization tier: 1 for `ParallelOpt::Dev`, 2 for
     // `ParallelOpt::Cgu`, and any other value for `ParallelOpt::None`.
-    // Applies to executable output only.
+    // Applies where `splitCodegen` does.
     unsigned parallelOpt = 2;
-
-    // Under the Dev tier, the codegen level that
-    // `EcoBackendJob::devEmitCodeGenLevel` describes: 0 None, 1 Less,
-    // 2 Default, or `~0u` to follow `optLevel`.
-    unsigned devEmitCodeGenLevel = ~0u;
-
-    // Under the Dev tier, run the per-partition optimization at O1.
-    bool devOptO1 = false;
 
     // Write progress lines, including the linker command line, to standard
     // error.
@@ -132,6 +126,22 @@ int linkExecutable(const std::string &objectFile,
                    const std::string &outputPath,
                    const EcoNativeOptions &opts,
                    bool sharedLib = false);
+
+// Whether `relocatableLink` exists on this platform: everywhere but Windows,
+// whose COFF linkers have no `-r`.
+#if defined(_WIN32)
+inline constexpr bool kCanRelocatableLink = false;
+#else
+inline constexpr bool kCanRelocatableLink = true;
+#endif
+
+// Joins `objectFiles` into the one relocatable object `outputPath` with a
+// relocatable link (`-r`): on Linux with the linker `linkExecutable` uses for
+// an executable, on macOS with the clang driver xcrun finds. Returns 0 on
+// success and 1 on failure, with the reason written to standard error and no
+// output left behind. On Windows it always fails. The inputs are not removed.
+int relocatableLink(const std::vector<std::string> &objectFiles,
+                    const std::string &outputPath);
 
 // Links `objectFiles` with the runtime and kernel archives into an
 // executable at `outputPath`, or into a shared library when `sharedLib` is

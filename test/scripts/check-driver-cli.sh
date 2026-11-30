@@ -54,6 +54,37 @@ else
 fi
 rm -f "$d/-"
 
+# plans/native-options-tidy-up.md step 1.7: object output is split into partitions and joined by a
+# relocatable link (eco::relocatableLink), and an explicit --split-codegen is used as given, but never
+# above one partition per function. ECO_SPLIT_MIN_FUNCS=1 lets this small program split. Each object
+# must link into an executable whose output, the program's `[eco.dbg]` lines on stderr, is the unsplit
+# build's (the GC statistics on stdout hold timings, which differ from run to run).
+d="$WORK/split-object"
+mkdir -p "$d"
+fixture="$ROOT/test/codegen/order_from_sign.mlir"
+for cfg in plain:1 split:3 many:1000000; do
+    n=${cfg%%:*}
+    k=${cfg#*:}
+    rc=0
+    ECO_SPLIT_MIN_FUNCS=1 "$DRIVER" "$fixture" --emit=obj --internalize-keep=eco_main,__eco_init_globals \
+        --split-codegen="$k" -o "$d/$n.o" > "$d/$n.lower" 2>&1 || rc=$?
+    [ "$rc" -eq 0 ] && { "$DRIVER" "$d/$n.o" -o "$d/$n.exe" > "$d/$n.link" 2>&1 || rc=$?; }
+    [ "$rc" -eq 0 ] && { "$d/$n.exe" > /dev/null 2> "$d/$n.err" || rc=$?; }
+    grep '^\[eco.dbg\]' "$d/$n.err" > "$d/$n.out" || true
+    echo "$rc" > "$d/$n.rc"
+done
+for n in split many; do
+    if [ "$(cat "$d/$n.rc")" -ne 0 ] || [ "$(cat "$d/plain.rc")" -ne 0 ]; then
+        result "split-object-$n" 0 0 "exit $(cat "$d/$n.rc") (unsplit: exit $(cat "$d/plain.rc"))"
+    elif ! grep -q 'Relocatable link' "$d/$n.lower"; then
+        result "split-object-$n" 0 0 "the object was not split (no relocatable link)"
+    elif [ ! -s "$d/plain.out" ] || ! cmp -s "$d/$n.out" "$d/plain.out"; then
+        result "split-object-$n" 0 0 "its output differs from the unsplit build's, or there is none"
+    else
+        result "split-object-$n" 0 1 "linked and ran as the unsplit build"
+    fi
+done
+
 if [ "$failed" -ne 0 ]; then
     echo "driver-cli: $failed FAILED"
     exit 1

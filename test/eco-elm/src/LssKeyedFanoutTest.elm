@@ -14,7 +14,7 @@ Exercises keyed specialization in lambda-set specialization
 (plans/lss-lambda-set-specialization.md). Without keying, the shared `applyN` specialization's set
 joins to all three lambdas (LSS_010 in design_docs/invariants.csv) and no call is upgraded. Keyed
 under budget, each lambda gets its own `applyN` specialization with a singleton set, and all three
-internal `f acc` sites fast-dispatch. With `ECO_MONO_LSS_MAX_SPECS` exhausted mid-global, later
+internal `f acc` sites fast-dispatch. With `mono.lss.maxSpecsPerGlobal` exhausted mid-global, later
 demands fall back to the widened key and the join. Output must be the same in every configuration.
 
 -}

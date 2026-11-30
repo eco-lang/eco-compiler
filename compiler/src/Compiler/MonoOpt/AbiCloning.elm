@@ -2021,7 +2021,7 @@ noteMultiSite memberKinds censusOn ms stats =
             iq =
                 stats.instQual
         in
-        { stats | instQual = { iq | multiSites = bumpDictStr "DISARMED|set ECO_MONO_LSS_REPORT=1 too" iq.multiSites } }
+        { stats | instQual = { iq | multiSites = bumpDictStr "DISARMED|set ECO_REPORT_LSS=1 too" iq.multiSites } }
 
     else
         let

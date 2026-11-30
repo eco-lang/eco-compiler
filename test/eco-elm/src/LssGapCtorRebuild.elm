@@ -29,7 +29,7 @@ than an arrow; `wrapped` passes the function through a bare type variable;
 `direct` is the control and should be covered; `viaId` crosses an item boundary
 through a polymorphic identity.
 
-Read with `ECO_MONO_LSS_REPORT=1 ECO_MONO_LSS_ARROW_CENSUS=1`, grep `^pos|`; the
+Read with `ECO_REPORT_LSS=1 ECO_REPORT_LSS_ARROW=1`, grep `^pos|`; the
 decisive rows are `Cerr2|/r/a0` and `Box|/a0`.
 
 -}

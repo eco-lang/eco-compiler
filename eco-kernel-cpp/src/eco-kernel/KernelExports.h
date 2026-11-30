@@ -173,10 +173,12 @@ void Eco_Kernel_register_all_gc_roots();
 // thread running the Task, and blocks it until the driver returns.
 
 /// Returns a Task that lowers the MLIR file at `mlirPath` to a native executable at `outputPath` and succeeds with
-/// Unit. `rootModule` is the name of the program's root module, passed to the driver. It fails with a plain String,
+/// Unit. `rootModule` is the name of the program's root module, passed to the driver, and so are the settings
+/// `optLevel`, `splitCodegen` and `parallelOpt` (`EcoNativeAPI.h`). It fails with a plain String,
 /// `lowering/linking failed (rc=<code>)` after a prefix naming the function, when the driver returns non-zero.
-HPtr Eco_Kernel_NativeDriver_lowerAndLink(HPtr mlirPath, HPtr outputPath,
-                                          HPtr rootModule);
+HPtr Eco_Kernel_NativeDriver_lowerAndLink(int64_t optLevel, int64_t splitCodegen,
+                                          int64_t parallelOpt, HPtr mlirPath,
+                                          HPtr outputPath, HPtr rootModule);
 
 /// Returns a Task like `Eco_Kernel_NativeDriver_lowerAndLink`, except that the MLIR is the contents of the Bytes
 /// value `bytes` instead of a file, and no root module name is passed.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Report the constructor census (plans/constructor-representation-levels.md, unit M0).
 
-Joins the compiler's class table (written to the path in ECO_CTOR_CENSUS when the program is
+Joins the compiler's class table (written to the path in ECO_REPORT_CTOR when the program is
 compiled) with the runtime's counts (written to the path in ECO_CTOR_CENSUS_OUT when it exits).
 
     ctor-census.py TABLE.tsv COUNTS.tsv [COUNTS.tsv ...] [--top N] [--by payload|tagged]

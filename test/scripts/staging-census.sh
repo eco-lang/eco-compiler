@@ -7,7 +7,7 @@
 # Usage: test/scripts/staging-census.sh <native-eco-compiler> [out-dir]
 #
 # Compiles every test/<pkg>/src/*Test.elm that defines `main` with the given
-# native compiler under ECO_STAGING_REPORT=1, keeps each test's
+# native compiler under ECO_REPORT_STAGING=1, keeps each test's
 # `lss gencall:` line, and prints the per-counter sums. Compiles happen in a scratch copy of each package (so no eco-stuff is
 # written into the source tree); a test that fails to compile is counted and
 # listed, not fatal.
@@ -34,7 +34,7 @@ for pkgdir in "$REPO"/test/*/; do
         stem="$(basename "$f" .elm)"
         log="$OUT/logs/$pkg-$stem.log"
         mkdir -p "$OUT/logs"
-        ( cd "$shadow" && ECO_STAGING_REPORT=1 "$COMPILER" make \
+        ( cd "$shadow" && ECO_REPORT_STAGING=1 "$COMPILER" make \
               --builddir=staging-census --kernel-package eco/compiler \
               --local-package "eco/kernel=$REPO/eco-kernel-cpp" \
               --output="$OUT/out.mlir" "src/$stem.elm" ) > "$log" 2>&1

@@ -322,7 +322,7 @@ checkLayout ecoConfig g =
 
             violations ->
                 Err
-                    ("ECO_MONO_VALIDATE: "
+                    ("ECO_VALIDATE_MONO: "
                         ++ String.fromInt (List.length violations)
                         ++ " MONO_029 layout violations\n"
                         ++ String.join "\n" violations
@@ -655,7 +655,7 @@ representation ecoConfig typeEnv graph =
 
             _ ->
                 Err
-                    ("ECO_REPR_VALIDATE: "
+                    ("ECO_VALIDATE_REPR: "
                         ++ String.fromInt (List.length violations)
                         ++ " representation violations\n"
                         ++ String.join "\n" violations
@@ -987,7 +987,7 @@ checkClosureStaging ecoConfig g =
                 Ok g
 
             violations ->
-                Err ("ECO_MONO_VALIDATE: " ++ String.fromInt (List.length violations) ++ " GOPT_001 violations\n" ++ String.join "\n" violations)
+                Err ("ECO_VALIDATE_MONO: " ++ String.fromInt (List.length violations) ++ " GOPT_001 violations\n" ++ String.join "\n" violations)
 
     else
         Ok g
