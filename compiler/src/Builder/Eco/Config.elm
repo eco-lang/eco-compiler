@@ -382,6 +382,16 @@ applyEnvOverrides cfg =
                     |> Task.map (\v -> applyHashIntrinsicOverride v cfgHash)
             )
         |> Task.andThen
+            (\cfgHsp ->
+                (Utils.envLookupEnv "ECO_HASHED_SPINE" |> Task.mapError never)
+                    |> Task.map (\v -> applyHashedSpineOverride v cfgHsp)
+            )
+        |> Task.andThen
+            (\cfgHcen ->
+                (Utils.envLookupEnv "ECO_HASHED_CENSUS" |> Task.mapError never)
+                    |> Task.map (\v -> applyHashedCensusOverride v cfgHcen)
+            )
+        |> Task.andThen
             (\cfg33b ->
                 (Utils.envLookupEnv "ECO_CONST_THUNKS" |> Task.mapError never)
                     |> Task.map (\ctVal -> applyConstThunksOverride ctVal cfg33b)
@@ -934,6 +944,47 @@ applyHashIntrinsicOverride maybeVal cfg =
 
             else
                 cfg
+
+
+{-| Returns `cfg` with `hashedSpine` switched on when `ECO_HASHED_SPINE` is `1`,
+`true`, `yes` or `on`, and off when it is `0` or `off`.
+-}
+applyHashedSpineOverride : Maybe String -> EcoConfig -> EcoConfig
+applyHashedSpineOverride maybeVal cfg =
+    case maybeVal of
+        Nothing ->
+            cfg
+
+        Just raw ->
+            let
+                t =
+                    String.toLower (String.trim raw)
+            in
+            if t == "1" || t == "true" || t == "yes" || t == "on" then
+                { cfg | hashedSpine = True }
+
+            else if t == "0" || t == "off" then
+                { cfg | hashedSpine = False }
+
+            else
+                cfg
+
+
+{-| Returns `cfg` with `hashedCensus` set from `ECO_HASHED_CENSUS`: `1`, `true`,
+`yes` or `on` switches it on, and anything else that is set switches it off.
+-}
+applyHashedCensusOverride : Maybe String -> EcoConfig -> EcoConfig
+applyHashedCensusOverride maybeVal cfg =
+    case maybeVal of
+        Nothing ->
+            cfg
+
+        Just raw ->
+            let
+                t =
+                    String.toLower (String.trim raw)
+            in
+            { cfg | hashedCensus = t == "1" || t == "true" || t == "yes" || t == "on" }
 
 
 {-| Returns `cfg` with `appendSplit` switched on when `ECO_APPEND_SPLIT` is `1`,

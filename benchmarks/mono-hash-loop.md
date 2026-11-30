@@ -113,3 +113,16 @@ Profile shares under the probe roots are unchanged (8.3 % for both, 8.4 % R4B). 
 `MonoLayoutIntegrity.expectLayoutsCanonical` (MONO_014 hash check) with nothing to check; delete it if MH14 is kept.
 
 MH14 applied (2026-11-29): live tree = snapshot `mh14-applied` (MH14 plus `expectLayoutsCanonical` and its test group deleted; MonoLayoutIntegrityTest 513/0).
+
+## plans/hashed-result-workers.md (2026-11-29): `$hashed` workers and the call-site spine
+
+Compiler `eco-optHSW1` (built by MH14), tree = `mh14-applied` plus the plan. Measured with the same
+compiler, `ECO_HASHED_SPINE` on and off, each workload in its own process, 5 interleaved rounds:
+hashed-build 213 vs 885 ms (-75.9 %), hashed-spine 460 vs 521 ms (-11.7 %), traverse-hashed 14 vs
+19 ms (-26.3 %), the other hash workloads flat. Self-compile vs MH14, 3 interleaved rounds: 64.34 vs
+63.93 s (+0.6 %, noise; the compiler promotes nothing), output byte-identical, fixed point. Details in
+the plan, section 3.
+
+Full gate + heap-validate gate on `hsw-applied` (2026-11-29, `local-dev/mono-hash-loop/gate-hsw/`), all
+green: JIT E2E 3197, elm-tests 22210 + 918, bootstrap, AOT 277, JS 267 + 35, overrides 25, stress 114;
+validate unit 3198, E2E 3198, stress 114.

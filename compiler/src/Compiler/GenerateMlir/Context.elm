@@ -6,7 +6,7 @@ module Compiler.GenerateMlir.Context exposing
     , buildSignatures, signatureOf, kernelFuncSignatureFromType
     , KernelDeclInfo
     , registerKernelInstance
-    , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref(..), withArity0BySpec, withCtorCensus, withReprInfo, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted
+    , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref(..), withArity0BySpec, withCtorCensus, withReprInfo, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted, withHashedPromoted
     )
 
 {-| MLIR code generation is a pure fold over each function's expression
@@ -91,6 +91,7 @@ type before the type itself.
 import Array exposing (Array)
 import Compiler.Config as Config
 import Compiler.GenerateMlir.CtorCensus as CtorCensus
+import Compiler.GenerateMlir.HashedSpine as HashedSpine
 import Compiler.Core.Name as Name
 import Compiler.GenerateMlir.KernelAbi as KernelAbi
 import Compiler.GenerateMlir.Types as Types
@@ -214,6 +215,15 @@ withSretPromoted d ctx =
     { ctx | sretPromoted = d }
 
 
+{-| Returns the context with the `$hashed` workers installed: for each SpecId
+that has one, the `Hash.hashed` template its result leaves are hashed with
+(`Compiler.GenerateMlir.HashedSpine.promote`).
+-}
+withHashedPromoted : Kv Int HashedSpine.Template -> Context -> Context
+withHashedPromoted d ctx =
+    { ctx | hashedPromoted = d }
+
+
 {-| The parameter promotion of one function that has a `$psplit` worker: a
 version of the function that takes some boxed parameters as their fields.
 
@@ -320,6 +330,7 @@ type alias Context =
     , splitAggParams : Dict.Dict String SplitParamInfo
     , sretPromoted : Kv Int SretInfo
     , psplitPromoted : Dict.Dict Int PsplitInfo
+    , hashedPromoted : Kv Int HashedSpine.Template -- the specs with a `$hashed` worker (Compiler.GenerateMlir.HashedSpine)
     , sretTailLayout : Maybe Types.TupleLayout
     , sretTailCtor : Maybe Name.Name -- the constructor of a custom `$sret` result (S1), with `sretTailLayout`
     , ecoConfig : Config.EcoConfig
@@ -410,6 +421,7 @@ initContext registry signatures initialCtorShapes =
     , splitAggParams = Dict.empty
     , sretPromoted = Kv.empty
     , psplitPromoted = Dict.empty
+    , hashedPromoted = Kv.empty
     , sretTailLayout = Nothing
     , sretTailCtor = Nothing
     , ecoConfig = Config.default

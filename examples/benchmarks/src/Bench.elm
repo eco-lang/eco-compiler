@@ -272,6 +272,8 @@ ecoOnlyWorkloads =
     , Workload "hasheddict-structkeys" "the same keys made Hashed once in a HashedDict, every lookup probing with the same Hashed objects" HashCons.benchStructKeysHashed 20000 Nothing
     , Workload "traverse-plain" "a balanced tree of 2^14 leaves built once, its leaves summed size times" HashCons.benchTraversePlain 200 Nothing
     , Workload "traverse-hashed" "the same tree with Hashed children, each reached through Hash.value" HashCons.benchTraverseHashed 200 Nothing
+    , Workload "hashed-build" "a tree of 2^12 leaves built size times through a recursive builder whose children are hashed (builder ...), each summed" HashCons.benchBuildHashed 200 Nothing
+    , Workload "hashed-spine" "size values hashed (case ... of ...), two branches of three building a constructor, summed through Hash.value" HashCons.benchSpineHashed 1000000 Nothing
     , Workload "seqset-prefixkey-rounds" "size 500-character keys sharing all but their last 6 in a SeqSet, member-tested 32 times over" SeqLargeKeys.benchSetPrefixRounds 15000 Nothing
     ]
 

@@ -99,6 +99,7 @@ import Compiler.GenerateMlir.BytesFusion.Emit as BFEmit
 import Compiler.GenerateMlir.BytesFusion.Reify as BFReify
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.CtorCensus as CtorCensus
+import Compiler.GenerateMlir.HashedSpine as HashedSpine
 import Compiler.GenerateMlir.Intrinsics as Intrinsics
 import Compiler.GenerateMlir.KernelAbi as KernelAbi
 import Compiler.GenerateMlir.Names as Names
@@ -3692,6 +3693,87 @@ tryCtorInlineHeap ctx func args resultType =
                 Nothing
 
 
+{-| Generates a saturated call, first as a `Hash.hashed` whose argument has a
+spine or calls a function with a `$hashed` worker (`tryHashedSpineCall`), and
+otherwise through `generateSaturatedCallPlain`.
+-}
+generateSaturatedCallNoFusion : Ctx.Context -> DirectCallKind -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> ExprResult
+generateSaturatedCallNoFusion ctx kind func args resultType callInfo =
+    case tryHashedSpineCall ctx func args resultType callInfo of
+        Just result ->
+            result
+
+        Nothing ->
+            generateSaturatedCallPlain ctx kind func args resultType callInfo
+
+
+{-| Generates `Hash.hashed arg` (plans/hashed-result-workers.md) when `hashedSpine`
+and `hashIntrinsic` are on and either `arg` is a saturated direct call to a
+function with a `$hashed` worker, which is then called instead and returns the
+view, or pushing `Hash.hashed` into `arg`'s spine slots something
+(`HashedSpine.worthPushing`), in which case the pushed expression is generated:
+its leaves are `Hash.hashed` calls of their own, which this does not push again
+because a leaf has no spine. `Nothing` for any other call.
+-}
+tryHashedSpineCall : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> Maybe ExprResult
+tryHashedSpineCall ctx func args resultType callInfo =
+    if ctx.ecoConfig.hashIntrinsic && ctx.ecoConfig.hashedSpine then
+        case ( func, args ) of
+            ( Mono.MonoVarKernel region _ "FNV" "hashed" _, [ arg ] ) ->
+                case ( HashedSpine.promotedCallee ctx.hashedPromoted arg, arg ) of
+                    ( Just specId, Mono.MonoCall _ _ calleeArgs _ _ ) ->
+                        Just (generateHashedWorkerCall ctx specId calleeArgs)
+
+                    _ ->
+                        if HashedSpine.worthPushing ctx.ctorBySpec ctx.hashedPromoted arg then
+                            Just
+                                (generateExpr ctx
+                                    (HashedSpine.push
+                                        { region = region, func = func, resultType = resultType, callInfo = callInfo }
+                                        arg
+                                    )
+                                )
+
+                        else
+                            Nothing
+
+            _ ->
+                Nothing
+
+    else
+        Nothing
+
+
+{-| Generates a call to the `$hashed` worker of `specId` with `args`: the
+arguments boxed to the function's signature, as for a call to the function
+itself, and a result that is already a `Hashed` view, `!eco.value`.
+-}
+generateHashedWorkerCall : Ctx.Context -> Mono.SpecId -> List Mono.MonoExpr -> ExprResult
+generateHashedWorkerCall ctx specId args =
+    let
+        ( argOps, argsWithTypes, ctx1 ) =
+            generateExprListTyped ctx args
+
+        sig : Ctx.FuncSignature
+        sig =
+            Ctx.signatureOf specId ctx
+
+        ( boxOps, argVarPairs, ctx2 ) =
+            boxToMatchSignatureTyped ctx1 argsWithTypes sig.paramTypes
+
+        ( resultVar, ctx3 ) =
+            Ctx.freshVar ctx2
+
+        ( ctx4, callOp ) =
+            Ops.ecoCallNamed ctx3 resultVar (specIdToFuncName ctx.registry specId ++ "$hashed") argVarPairs Types.ecoValue
+    in
+    { ops = argOps ++ boxOps ++ [ callOp ]
+    , resultVar = resultVar
+    , resultType = Types.ecoValue
+    , ctx = ctx4
+    }
+
+
 {-| Generates a call that supplies all its callee's arguments, by the shape of
 the callee.
 
@@ -3728,8 +3810,8 @@ value has the type of what they call: the function's signature, the kernel
 instance or the intrinsic.
 
 -}
-generateSaturatedCallNoFusion : Ctx.Context -> DirectCallKind -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> ExprResult
-generateSaturatedCallNoFusion ctx kind func args resultType callInfo =
+generateSaturatedCallPlain : Ctx.Context -> DirectCallKind -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> ExprResult
+generateSaturatedCallPlain ctx kind func args resultType callInfo =
     case func of
         Mono.MonoVarGlobal _ specId funcType ->
             let

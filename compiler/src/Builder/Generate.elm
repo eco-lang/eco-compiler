@@ -2181,6 +2181,19 @@ constThunkCensus ecoConfig monoGraph =
         Task.succeed ()
     )
         |> Task.andThen (\_ -> ctorCensusTable ecoConfig monoGraph)
+        |> Task.andThen (\_ -> hashedCensus ecoConfig monoGraph)
+
+
+{-| Writes the `Hash.hashed` census (`Compiler.GenerateMlir.Backend.hashedCensusReport`)
+to stderr when `hashedCensus` is on.
+-}
+hashedCensus : Config.EcoConfig -> Mono.MonoGraph -> Task x ()
+hashedCensus ecoConfig monoGraph =
+    if ecoConfig.hashedCensus then
+        Task.io (System.IO.writeLn System.IO.stderr (MLIR.hashedCensusReport ecoConfig monoGraph))
+
+    else
+        Task.succeed ()
 
 
 {-| Writes the constructor census table (`Compiler.GenerateMlir.CtorCensus`) to

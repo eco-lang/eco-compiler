@@ -1715,6 +1715,11 @@ Same source (the Phase 2 tree), cold, interleaved (wall s; parse/check/build s):
   61.42 vs R4B 62.26 / 63.11 / 61.65 s. Mono medians: MH13 23.3 vs 23.5 s, MH14 22.6 vs 23.6 s. RSS flat.
 - Tests: MH13 921 / 0, MH14 5,352 / 0 (53 test files the pattern rewrite touched).
 
+### hsw: plans/hashed-result-workers.md (`$hashed` workers and the call-site `Hash.hashed` spine): **3 interleaved cold self-compiles vs MH14, same session, nothing else running: HSW1 64.34 vs 63.93 s (+0.6 %, noise); output byte-identical, fixed point; the compiler itself promotes nothing (census: 5 constructor sites, 8 others); KEPT for the library workloads (hashed-build -75.9 %)**
+
+- Runs: HSW1 64.76 / 64.33 / 64.34, MH14 63.14 / 64.23 / 63.93 s. Medians: parse/check/build 21.7 / 21.7 s,
+  mono 23.9 / 23.7 s, MLIR 10.4 / 10.4 s, max RSS 6.90 / 6.83 GB.
+
 ## 6a. Batched end-of-series gates (run once each, after S8)
 
 - **G5 `TypedOptimizedCodecTest` (new):** 135/135 standard-suite modules round-trip the v2 codec
@@ -2036,3 +2041,4 @@ same-sitting control run, not the `ref` row's recorded wall. Details live in eac
 | r4b | 62.89 | −1.51 | — | — | — | 6657240 | KEPT (mono-hash round 4: MH8 + MH10 + MH11 + MH12 together, Data.HashMap removed; built by MH7; 3 interleaved rounds vs MH7 64.40 same session: −2.3 %, mono 24.5 → 23.7 s; byte-identical, fixed point; replaces r4a, whose binary TH7c built) | MH7 |
 | mh13 | 62.37 | +0.08 | — | — | — | 6667388 | FLAT (spec half of the packed MonoType hash removed; vs R4B 62.29 same session) | r4b |
 | mh14 | 61.96 | −0.30 | — | — | — | 6676312 | FLAT, −0.5 % (no hash field on composite MonoTypes; mono 23.6 → 22.6 s; vs R4B 62.26 same session) | r4b |
+| hsw | 64.34 | +0.41 | — | — | — | 6900864 | KEPT (hashed-result-workers: self-compile flat vs MH14 63.93 same session, byte-identical; library workloads hashed-build -75.9 %, hashed-spine -11.7 %) | mh14 |

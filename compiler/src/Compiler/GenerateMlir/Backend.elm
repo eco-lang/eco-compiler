@@ -1,7 +1,7 @@
 module Compiler.GenerateMlir.Backend exposing
     ( streamMlirToWriter, streamMlirBytecode
     , buildContext, generateNodeOps, Trailer, generateTrailer
-    , constThunkReport, ctorCensusText
+    , constThunkReport, ctorCensusText, hashedCensusReport
     )
 
 {-| The entry point of MLIR generation: it turns a whole monomorphized program
@@ -51,7 +51,7 @@ module in memory.
 
 @docs streamMlirToWriter, streamMlirBytecode
 @docs buildContext, generateNodeOps, Trailer, generateTrailer
-@docs constThunkReport, ctorCensusText
+@docs constThunkReport, ctorCensusText, hashedCensusReport
 
 -}
 
@@ -64,6 +64,7 @@ import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.Expr as Expr
 import Compiler.GenerateMlir.Functions as Functions
+import Compiler.GenerateMlir.HashedSpine as HashedSpine
 import Compiler.GenerateMlir.Lambdas as Lambdas
 import Compiler.GenerateMlir.TypeTable as TypeTable
 import Compiler.GenerateMlir.Types as Types
@@ -118,6 +119,9 @@ buildContext ecoConfig monoGraph0 =
         sretPromoted =
             buildSretPromoted ecoConfig ctorShapes ctorBySpec nodes
 
+        psplitPromoted =
+            buildPsplitPromoted ecoConfig ctorShapes ctorBySpec sretPromoted nodes
+
         -- A spec in several of the arity-0 tables gets the first
         -- `Ctx.Arity0Ref` alternative that applies: each table below
         -- overwrites the ones before it. Each fold writes every key once, so
@@ -152,7 +156,8 @@ buildContext ecoConfig monoGraph0 =
         |> Ctx.withCtorBySpec ctorBySpec
         |> Ctx.withArity0BySpec arity0BySpec
         |> Ctx.withSretPromoted sretPromoted
-        |> Ctx.withPsplitPromoted (buildPsplitPromoted ecoConfig ctorShapes ctorBySpec sretPromoted nodes)
+        |> Ctx.withPsplitPromoted psplitPromoted
+        |> Ctx.withHashedPromoted (hashedPromotion ecoConfig nodes ctorBySpec sretPromoted psplitPromoted).promoted
         |> Ctx.withMapTemplates (MapTemplate.derive ecoConfig monoGraph0)
         |> Ctx.withEntryMain main
         |> Ctx.withCtorCensus (ctorCensusTable ecoConfig monoGraph0)
@@ -1569,3 +1574,35 @@ writes it, for the file named by `repr.census`.
 ctorCensusText : Config.EcoConfig -> Mono.MonoGraph -> String
 ctorCensusText ecoConfig monoGraph =
     CtorCensus.render (ctorCensusTable ecoConfig monoGraph)
+
+
+{-| The `$hashed` worker promotion of the program
+(`Compiler.GenerateMlir.HashedSpine.promote`), leaving out the specs that have a
+`$sret` or `$psplit` worker: their entry points do not take or return the plain
+ABI a worker copies.
+-}
+hashedPromotion : Config.EcoConfig -> Array (Maybe Mono.MonoNode) -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Dict.Dict Int Ctx.PsplitInfo -> HashedSpine.Promotion
+hashedPromotion ecoConfig nodes ctorBySpec sretPromoted psplitPromoted =
+    HashedSpine.promote ecoConfig
+        nodes
+        ctorBySpec
+        (\specId -> Kv.member specId sretPromoted || Dict.member specId psplitPromoted)
+
+
+{-| The census of the program's `Hash.hashed` call sites and `$hashed` workers
+(`Compiler.GenerateMlir.HashedSpine.census`), one line per count, for the
+`hashedCensus` report.
+-}
+hashedCensusReport : Config.EcoConfig -> Mono.MonoGraph -> String
+hashedCensusReport ecoConfig (Mono.MonoGraph { nodes, ctorShapes }) =
+    let
+        ctorBySpec =
+            buildCtorBySpec nodes
+
+        sretPromoted =
+            buildSretPromoted ecoConfig ctorShapes ctorBySpec nodes
+
+        psplitPromoted =
+            buildPsplitPromoted ecoConfig ctorShapes ctorBySpec sretPromoted nodes
+    in
+    HashedSpine.census nodes ctorBySpec (hashedPromotion ecoConfig nodes ctorBySpec sretPromoted psplitPromoted)

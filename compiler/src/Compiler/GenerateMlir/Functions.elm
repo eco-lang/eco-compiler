@@ -8,7 +8,8 @@ a tail-recursive function, a constructor, an enum constructor, an extern, an
 effect-manager leaf or a port. `generateNode` turns one node into its function
 ops. A node's name is `<Module>_<name>_$_<specId>` (`accessor_<field>_$_<specId>`
 for a record accessor), so a reference to a specialization can be named from its SpecId alone. A worker
-function appends `$sret` or `$psplit` to that name.
+function appends `$sret` or `$psplit` to that name, and a `$hashed` worker
+(`Compiler.GenerateMlir.HashedSpine`) appends `$hashed`.
 `generateNode` clears `varMappings`, `sretTailLayout` and
 `splitAggParams` before returning the context, so the next node cannot see this
 node's variables.
@@ -44,6 +45,7 @@ import Compiler.Elm.Package as Pkg
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.Expr as Expr
+import Compiler.GenerateMlir.HashedSpine as HashedSpine
 import Compiler.GenerateMlir.LogicalTypes as LogicalTypes
 import Compiler.GenerateMlir.Names as Names
 import Compiler.GenerateMlir.Ops as Ops
@@ -54,6 +56,7 @@ import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Runtime.CtorTag as CtorTag
 import Compiler.MonoOpt.MapTemplate as MapTemplate
 import Dict
+import Hash
 import Kv
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirRegion, MlirType(..), Visibility(..))
 import Set
@@ -528,11 +531,27 @@ generateNode ctx specId node =
         funcName =
             specIdToFuncName ctx.registry specId
 
-        ( ops, dirtyCtx ) =
+        ( nodeOps, nodeCtx ) =
             generateNodeInner { ctx | currentFuncName = funcName }
                 funcName
                 specId
                 (listChunksShunt ctx specId node)
+
+        ( ops, dirtyCtx ) =
+            case Kv.get specId ctx.hashedPromoted of
+                Just template ->
+                    let
+                        ( workerOps, workerCtx ) =
+                            generateHashedWorker
+                                { nodeCtx | varMappings = Dict.empty, sretTailLayout = Nothing, splitAggParams = Dict.empty }
+                                funcName
+                                template
+                                node
+                    in
+                    ( nodeOps ++ workerOps, workerCtx )
+
+                Nothing ->
+                    ( nodeOps, nodeCtx )
 
         isMainEntry =
             ctx.entryMainSpec == Just specId
@@ -552,6 +571,47 @@ generateNode ctx specId node =
             { dirtyCtx | varMappings = Dict.empty, sretTailLayout = Nothing, splitAggParams = Dict.empty }
     in
     ( finalOps, cleanCtx )
+
+
+{-| Builds the `$hashed` worker of the function `funcName` (`node`), which
+`Compiler.GenerateMlir.HashedSpine.promote` chose: the same parameters, the body
+with `Hash.hashed` pushed onto each leaf of its result spine with `template`,
+and the result `Hashed T`, `!eco.value`. The function itself is generated as
+usual, for every other caller. A tail-recursive function's loop is compiled as
+for the function: its self tail calls are jumps, which `push` leaves alone.
+-}
+generateHashedWorker : Ctx.Context -> String -> HashedSpine.Template -> Mono.MonoNode -> ( List MlirOp, Ctx.Context )
+generateHashedWorker ctx funcName template node =
+    case node of
+        Mono.MonoDefine (Mono.MonoClosure closureInfo body _) monoType ->
+            case monoType of
+                Mono.MFunction anno args _ ->
+                    generateClosureFunc ctx
+                        (funcName ++ "$hashed")
+                        closureInfo
+                        (HashedSpine.push template body)
+                        (Mono.mFunction anno (List.map Hash.value args) template.resultType)
+                        Nothing
+                        Nothing
+
+                _ ->
+                    ( [], ctx )
+
+        Mono.MonoTailFunc params body monoType ->
+            case monoType of
+                Mono.MFunction anno _ _ ->
+                    generateTailFunc ctx
+                        (funcName ++ "$hashed")
+                        params
+                        (HashedSpine.push template body)
+                        (Mono.mFunction anno (Tuple.first (Mono.decomposeFunctionType monoType)) template.resultType)
+                        Nothing
+
+                _ ->
+                    ( [], ctx )
+
+        _ ->
+            ( [], ctx )
 
 
 {-| Builds the ops for `node`, named `funcName`, choosing the generator by

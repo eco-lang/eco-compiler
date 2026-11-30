@@ -83,6 +83,13 @@ length, string or list append, string ordering comparisons, structural equality
 of two boxed values, and eco/system's value hash (`eco.hash`). `valueEq` also
 applies to the tests of string-literal patterns.
 
+`hashedSpine` lets `Hash.hashed` of an `if`, `case` or `let` slot the
+constructors its branches build, and gives a function whose result is hashed a
+`$hashed` worker that builds its result with a hash slot
+(plans/hashed-result-workers.md); it does nothing while `hashIntrinsic` is off,
+and has a token only when off. `hashedCensus` prints a census of `Hash.hashed`
+call sites on stderr and has no token.
+
 `kernelGcLeaf` marks the declarations of kernels that cannot trigger garbage
 collection with `eco.gc_leaf`, and `callPurityAttrs` marks direct calls to
 kernels whose calls may be dropped with `eco.cse_safe`.
@@ -113,6 +120,8 @@ type alias EcoConfig =
     , stringOrderIntrinsic : Bool
     , valueEq : Bool
     , hashIntrinsic : Bool
+    , hashedSpine : Bool
+    , hashedCensus : Bool
     , kernelGcLeaf : Bool
     , callPurityAttrs : Bool
     , constThunks : Int
@@ -560,7 +569,7 @@ type alias LogicalTypesConfig =
 `eco-config.json` falls back to.
 
 Every switch on `EcoConfig` itself is on, except the `constThunksReport`
-census. Among the passes that are off are the pre-monomorphization inliner,
+and `hashedCensus` censuses. Among the passes that are off are the pre-monomorphization inliner,
 arity raising, CSE, CAF hoisting and deduplication, borrow inference and the
 list map template.
 
@@ -616,6 +625,8 @@ default =
     , stringOrderIntrinsic = True
     , valueEq = True
     , hashIntrinsic = True
+    , hashedSpine = True
+    , hashedCensus = False
     , kernelGcLeaf = True
     , constThunks = 2
     , constThunksReport = False
@@ -682,6 +693,8 @@ decoder =
         |> D.apply (D.optionalField "stringOrderIntrinsic" D.bool default.stringOrderIntrinsic)
         |> D.apply (D.optionalField "valueEq" D.bool default.valueEq)
         |> D.apply (D.optionalField "hashIntrinsic" D.bool default.hashIntrinsic)
+        |> D.apply (D.optionalField "hashedSpine" D.bool default.hashedSpine)
+        |> D.apply (D.optionalField "hashedCensus" D.bool default.hashedCensus)
         |> D.apply (D.optionalField "kernelGcLeaf" D.bool default.kernelGcLeaf)
         |> D.apply (D.optionalField "callPurityAttrs" D.bool default.callPurityAttrs)
         |> D.apply (D.optionalField "constThunks" D.int default.constThunks)
@@ -1081,7 +1094,7 @@ by `|`.
 
 The key depends on nothing else, so a file that spells out `default` gets the
 same key as no file at all. No token comes from any `report` setting,
-`cafMemo.census`, `constThunksReport`, `mono.diffDump`, `mono.validate`,
+`cafMemo.census`, `constThunksReport`, `hashedCensus`, `mono.diffDump`, `mono.validate`,
 `mono.limits`, `gc`, or any `borrow` setting.
 
 Many switches have a token only when on, and many limits only when they
@@ -1416,6 +1429,12 @@ hash cfg =
 
                 else
                     []
+               )
+            ++ (if cfg.hashedSpine then
+                    []
+
+                else
+                    [ "hsp=0" ]
                )
             ++ (if cfg.cse.hashMerge then
                     [ "hcse=1" ]

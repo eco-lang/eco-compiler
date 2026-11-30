@@ -1,4 +1,4 @@
-module HashCons exposing (benchHashConsHashed, benchHashConsPlain, benchStructKeysHashed, benchStructKeysPlain, benchTraverseHashed, benchTraversePlain)
+module HashCons exposing (benchBuildHashed, benchHashConsHashed, benchHashConsPlain, benchSpineHashed, benchStructKeysHashed, benchStructKeysPlain, benchTraverseHashed, benchTraversePlain)
 
 {-| eco/system's `Hash.Hashed` against plain keys (plans/hashed-values-and-hash-consing.md H8).
 
@@ -19,10 +19,19 @@ module HashCons exposing (benchHashConsHashed, benchHashConsPlain, benchStructKe
     through `Hash.value`: the cost of traversing a hash-consed structure. The timed part hashes
     nothing, so building it with `ECO_HASH_INTRINSIC=0` changes only `Hash.value` (a kernel call
     instead of an inline load, plans/hashed-values-and-hash-consing.md F4).
+  - `benchBuildHashed` (hashed-build) builds a balanced tree of 2^12 leaves `size` times over through
+    the recursive `buildHashedTree`, whose children are `hashed (buildHashedTree ...)`, and sums each:
+    natively the builder's `$hashed` worker gives each child a hash slot instead of a wrapper
+    (plans/hashed-result-workers.md); building with `ECO_HASHED_SPINE=0` measures the wrappers.
+  - `benchSpineHashed` (hashed-spine) makes `size` values `hashed (case ... of ...)`, two of whose
+    three branches build a constructor with fields, and sums them through `Hash.value`: natively the
+    `Hash.hashed` is pushed into the branches (plans/hashed-result-workers.md); `ECO_HASHED_SPINE=0`
+    measures the wrappers.
 
 Checked: a second hash-consing pass leaves the table's size unchanged and gives equal results; the
 lookups find every key, their values summing to 20 times the triangle number; each traversal sums the
-leaves to the triangle number of 2^14 - 1.
+leaves to the triangle number of 2^14 - 1; each built tree sums to the triangle number of 2^12 - 1; the
+spine values sum to the same figure computed from plain values.
 
 -}
 
@@ -286,3 +295,71 @@ benchTraverseHashed size =
             buildHashedTree treeDepth 0
     in
     List.all (\_ -> sumHashed tree == triangle (2 ^ treeDepth - 1)) (List.range 1 size)
+
+
+{-| The depth of the trees `benchBuildHashed` builds: 2^12 leaves.
+-}
+buildDepth : Int
+buildDepth =
+    12
+
+
+benchBuildHashed : Int -> Bool
+benchBuildHashed size =
+    List.all (\i -> sumHashed (buildHashedTree buildDepth (i - i)) == triangle (2 ^ buildDepth - 1)) (List.range 1 size)
+
+
+type Shape
+    = Circle Int
+    | Square Int Int
+    | Empty
+
+
+shapeOf : Int -> Hashed Shape
+shapeOf i =
+    hashed
+        (case modBy 3 i of
+            0 ->
+                Circle i
+
+            1 ->
+                Square i (i + 1)
+
+            _ ->
+                Empty
+        )
+
+
+plainShapeOf : Int -> Shape
+plainShapeOf i =
+    case modBy 3 i of
+        0 ->
+            Circle i
+
+        1 ->
+            Square i (i + 1)
+
+        _ ->
+            Empty
+
+
+measure : Shape -> Int
+measure shape =
+    case shape of
+        Circle r ->
+            r
+
+        Square a b ->
+            a + b
+
+        Empty ->
+            1
+
+
+benchSpineHashed : Int -> Bool
+benchSpineHashed size =
+    let
+        total =
+            List.foldl (\i acc -> acc + measure (value (shapeOf i))) 0 (List.range 1 size)
+    in
+    total == List.foldl (\i acc -> acc + measure (plainShapeOf i)) 0 (List.range 1 size)

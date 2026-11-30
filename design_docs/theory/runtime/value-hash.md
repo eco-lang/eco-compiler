@@ -167,6 +167,9 @@ Custom's or Record's fields and extension kind words, flagged by `Header.refcoun
 v5 hash of the object's word as the walker walks it (tag included). Compiled code makes one for
 `Hash.hashed (Ctor ...)` of a constructor built in place: the construct allocates the slot and
 `eco.hashed.view` leaves it 0, so an object whose hash is never read is never hashed (CGEN_097). The
+constructor may also be built further away (plans/hashed-result-workers.md): `Hash.hashed` of an
+`if`, `case` or `let` of a custom type is pushed onto each branch, and a function whose result is
+hashed gets a `$hashed` worker that builds its result slotted and returns the view (CGEN_098). The
 first read fills it (`fillSlots`): children met with an empty slot are filled first, from an explicit
 stack, so each object is hashed once from its children's stored hashes; the store is a relaxed 32-bit
 atomic, as for a String's slot, and every writer writes the same number. `Eco_Kernel_FNV_hashed` views an object
