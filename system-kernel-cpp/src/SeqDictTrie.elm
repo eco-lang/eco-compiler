@@ -8,13 +8,13 @@ module SeqDictTrie exposing (remap)
 -}
 
 import Eco.Kernel.SeqDictTrie
-import JsArray2 exposing (JsArray2)
+import JsArray exposing (JsArray)
 
 
 {-| `remap flat probe root` copies the trie `root`, putting in place of each entry the entry at its
 order index in `flat`. `probe` is any `Sub` slot of the result's slot type: the native kernel builds
 its slots in the probe's representation.
 -}
-remap : JsArray2 (Maybe entryB) -> slotB -> nodeA -> nodeB
+remap : JsArray (Maybe entryB) -> slotB -> nodeA -> nodeB
 remap =
     Eco.Kernel.SeqDictTrie.remap

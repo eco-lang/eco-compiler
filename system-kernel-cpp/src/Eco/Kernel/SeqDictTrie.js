@@ -5,7 +5,7 @@ import Elm.Kernel.List exposing (fromArray, toArray)
 */
 
 // SeqDictTrie.remap for the JavaScript backend: a copy of the SeqDict trie `root` with every entry
-// replaced by the entry at its order index in `flat` (a JsArray2, here a JS array, of Maybe entries), as
+// replaced by the entry at its order index in `flat` (a JsArray, here a JS array, of Maybe entries), as
 // the native kernel (src/eco-system/SeqDictTrie/SeqDictTrieExports.cpp) builds it. Nodes and slots keep
 // their own constructor tags (`$`, a name or, under --optimize, a number), so the copy needs no names.
 // A Branch's second field is the slot array, a Collision's the entry list; a Data slot holds an Entry

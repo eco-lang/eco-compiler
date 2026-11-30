@@ -412,6 +412,13 @@ HPtr Elm_Kernel_JsArray_slice(HPtr start, HPtr end, HPtr array);
 /// Returns `dest` followed by the leading elements of `source`, as many as bring the length up to `n`, or `dest`'s
 /// elements alone when it already has `n` or more. `n` is read as its low 32 bits, unsigned.
 HPtr Elm_Kernel_JsArray_appendN(HPtr n, HPtr dest, HPtr source);
+/// Returns a copy of `array` with `value` inserted as element `index`; an index below 0 inserts at the front, one
+/// beyond the length at the end. Not in elm/core's JsArray: eco/system's JsArray module calls it (the JavaScript
+/// backend gets it from the kernel override JsArrayEdit.js). `value` arrives boxed and is stored in the array's kind.
+HPtr Elm_Kernel_JsArray_unsafeInsert(int64_t index, HPtr value, HPtr array);
+/// Returns a copy of `array` without element `index`, or an unchanged copy when `index` is outside it. Not in
+/// elm/core's JsArray: eco/system's JsArray module calls it, as `unsafeInsert`.
+HPtr Elm_Kernel_JsArray_removeIndex(int64_t index, HPtr array);
 /// Implements kernel `JsArray.singleton` for Int: the Int-typed parameters arrive as raw `int64_t`.
 HPtr Elm_Kernel_JsArray_singleton_Int  (int64_t  v);
 /// Implements kernel `JsArray.singleton` for Float: the Float-typed parameters arrive as raw `double`.

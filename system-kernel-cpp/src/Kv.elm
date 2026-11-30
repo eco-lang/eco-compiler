@@ -45,7 +45,7 @@ be built in it. Use `SeqDict` for insertion order, `Dict` for sorted order.
 import Bitmap
 import Bitwise
 import FNV
-import JsArray2 exposing (JsArray2)
+import JsArray exposing (JsArray)
 
 
 {-| A dictionary from keys `k` to values `v`.
@@ -73,7 +73,7 @@ bucket holds only its own hash, as in `SeqDict`.
 
 -}
 type Node k v
-    = Branch Int (JsArray2 (Slot k v))
+    = Branch Int (JsArray (Slot k v))
     | Collision Int (List (Entry k v))
 
 
@@ -107,7 +107,7 @@ entryHash (Entry hash _ _) =
 -}
 empty : Kv k v
 empty =
-    Kv 0 (Branch 0 JsArray2.empty)
+    Kv 0 (Branch 0 JsArray.empty)
 
 
 {-| A dictionary of one key-value pair.
@@ -169,7 +169,7 @@ getEntry hash key root =
                 Nothing
 
 
-getHelp : Int -> Int -> k -> Int -> JsArray2 (Slot k v) -> Maybe (Entry k v)
+getHelp : Int -> Int -> k -> Int -> JsArray (Slot k v) -> Maybe (Entry k v)
 getHelp shift hash key bitmap slots =
     let
         chunk =
@@ -179,7 +179,7 @@ getHelp shift hash key bitmap slots =
         Nothing
 
     else
-        case JsArray2.unsafeGet (Bitmap.index bitmap chunk) slots of
+        case JsArray.unsafeGet (Bitmap.index bitmap chunk) slots of
             Data ((Entry h k _) as entry) ->
                 -- The stored hash first: almost every mismatch costs one integer comparison.
                 if h == hash && k == key then
@@ -242,7 +242,7 @@ insertWithHash hash key value n root =
 {-| Inserts `entry` under the branch at `shift`. Returns whether the key is new, and the branch's new
 bitmap and slots.
 -}
-insertHelp : Int -> Entry k v -> Int -> JsArray2 (Slot k v) -> ( Bool, Int, JsArray2 (Slot k v) )
+insertHelp : Int -> Entry k v -> Int -> JsArray (Slot k v) -> ( Bool, Int, JsArray (Slot k v) )
 insertHelp shift ((Entry hash key _) as entry) bitmap slots =
     let
         chunk =
@@ -255,27 +255,27 @@ insertHelp shift ((Entry hash key _) as entry) bitmap slots =
             Bitmap.index bitmap chunk
     in
     if Bitwise.and bitmap bit == 0 then
-        ( True, Bitwise.or bitmap bit, JsArray2.unsafeInsert pos (Data entry) slots )
+        ( True, Bitwise.or bitmap bit, JsArray.unsafeInsert pos (Data entry) slots )
 
     else
-        case JsArray2.unsafeGet pos slots of
+        case JsArray.unsafeGet pos slots of
             Data ((Entry h k _) as existing) ->
                 if h == hash then
                     if k == key then
-                        ( False, bitmap, JsArray2.unsafeSet pos (Data entry) slots )
+                        ( False, bitmap, JsArray.unsafeSet pos (Data entry) slots )
 
                     else
-                        ( True, bitmap, JsArray2.unsafeSet pos (Sub (Collision hash [ existing, entry ])) slots )
+                        ( True, bitmap, JsArray.unsafeSet pos (Sub (Collision hash [ existing, entry ])) slots )
 
                 else
-                    ( True, bitmap, JsArray2.unsafeSet pos (Sub (pairNode (shift + shiftStep) existing entry)) slots )
+                    ( True, bitmap, JsArray.unsafeSet pos (Sub (pairNode (shift + shiftStep) existing entry)) slots )
 
             Sub (Branch subBitmap subSlots) ->
                 let
                     ( added, newSubBitmap, newSubSlots ) =
                         insertHelp (shift + shiftStep) entry subBitmap subSlots
                 in
-                ( added, bitmap, JsArray2.unsafeSet pos (Sub (Branch newSubBitmap newSubSlots)) slots )
+                ( added, bitmap, JsArray.unsafeSet pos (Sub (Branch newSubBitmap newSubSlots)) slots )
 
             Sub (Collision h entries) ->
                 if h == hash then
@@ -283,10 +283,10 @@ insertHelp shift ((Entry hash key _) as entry) bitmap slots =
                         ( added, newEntries ) =
                             collisionInsert entry entries
                     in
-                    ( added, bitmap, JsArray2.unsafeSet pos (Sub (Collision h newEntries)) slots )
+                    ( added, bitmap, JsArray.unsafeSet pos (Sub (Collision h newEntries)) slots )
 
                 else
-                    ( True, bitmap, JsArray2.unsafeSet pos (Sub (collisionAndEntry (shift + shiftStep) h entries entry)) slots )
+                    ( True, bitmap, JsArray.unsafeSet pos (Sub (collisionAndEntry (shift + shiftStep) h entries entry)) slots )
 
 
 {-| Replaces the entry of `entry`'s key in a collision list, or appends `entry`. Returns whether the
@@ -324,7 +324,7 @@ pairNode shift a b =
             chunkAt shift (entryHash b)
     in
     if ca == cb then
-        Branch (Bitwise.shiftLeftBy ca 1) (JsArray2.singleton (Sub (pairNode (shift + shiftStep) a b)))
+        Branch (Bitwise.shiftLeftBy ca 1) (JsArray.singleton (Sub (pairNode (shift + shiftStep) a b)))
 
     else
         twoSlots ca (Data a) cb (Data b)
@@ -343,7 +343,7 @@ collisionAndEntry shift h entries entry =
             chunkAt shift (entryHash entry)
     in
     if cc == ce then
-        Branch (Bitwise.shiftLeftBy cc 1) (JsArray2.singleton (Sub (collisionAndEntry (shift + shiftStep) h entries entry)))
+        Branch (Bitwise.shiftLeftBy cc 1) (JsArray.singleton (Sub (collisionAndEntry (shift + shiftStep) h entries entry)))
 
     else
         twoSlots cc (Sub (Collision h entries)) ce (Data entry)
@@ -356,10 +356,10 @@ twoSlots ca a cb b =
             Bitwise.or (Bitwise.shiftLeftBy ca 1) (Bitwise.shiftLeftBy cb 1)
     in
     if ca < cb then
-        Branch bitmap (JsArray2.push b (JsArray2.singleton a))
+        Branch bitmap (JsArray.push b (JsArray.singleton a))
 
     else
-        Branch bitmap (JsArray2.push a (JsArray2.singleton b))
+        Branch bitmap (JsArray.push a (JsArray.singleton b))
 
 
 {-| Remove `key`. An absent key leaves the dictionary as it is, with nothing copied.
@@ -387,7 +387,7 @@ removeWithHash hash key ((Kv n root) as dict) =
 {-| The branch's new bitmap and slots after removing `key`, or `Nothing` when the key is absent.
 Every branch below the root is put back in canonical form (`normalize`).
 -}
-removeHelp : Int -> Int -> k -> Int -> JsArray2 (Slot k v) -> Maybe ( Int, JsArray2 (Slot k v) )
+removeHelp : Int -> Int -> k -> Int -> JsArray (Slot k v) -> Maybe ( Int, JsArray (Slot k v) )
 removeHelp shift hash key bitmap slots =
     let
         chunk =
@@ -403,10 +403,10 @@ removeHelp shift hash key bitmap slots =
         Nothing
 
     else
-        case JsArray2.unsafeGet pos slots of
+        case JsArray.unsafeGet pos slots of
             Data (Entry h k _) ->
                 if h == hash && k == key then
-                    Just ( Bitwise.xor bitmap bit, JsArray2.removeIndex pos slots )
+                    Just ( Bitwise.xor bitmap bit, JsArray.removeIndex pos slots )
 
                 else
                     Nothing
@@ -414,7 +414,7 @@ removeHelp shift hash key bitmap slots =
             Sub (Branch subBitmap subSlots) ->
                 case removeHelp (shift + shiftStep) hash key subBitmap subSlots of
                     Just ( newSubBitmap, newSubSlots ) ->
-                        Just ( bitmap, JsArray2.unsafeSet pos (normalize newSubBitmap newSubSlots) slots )
+                        Just ( bitmap, JsArray.unsafeSet pos (normalize newSubBitmap newSubSlots) slots )
 
                     Nothing ->
                         Nothing
@@ -423,7 +423,7 @@ removeHelp shift hash key bitmap slots =
                 if h == hash then
                     case collisionFind key entries of
                         Just _ ->
-                            Just ( bitmap, JsArray2.unsafeSet pos (collisionSlot h (List.filter (\(Entry _ k _) -> k /= key) entries)) slots )
+                            Just ( bitmap, JsArray.unsafeSet pos (collisionSlot h (List.filter (\(Entry _ k _) -> k /= key) entries)) slots )
 
                         Nothing ->
                             Nothing
@@ -435,10 +435,10 @@ removeHelp shift hash key bitmap slots =
 {-| The slot for a branch below the root after a removal: a branch left with a single `Data` or a
 single `Sub (Collision …)` is replaced by that slot.
 -}
-normalize : Int -> JsArray2 (Slot k v) -> Slot k v
+normalize : Int -> JsArray (Slot k v) -> Slot k v
 normalize bitmap slots =
-    if JsArray2.length slots == 1 then
-        case JsArray2.unsafeGet 0 slots of
+    if JsArray.length slots == 1 then
+        case JsArray.unsafeGet 0 slots of
             Sub (Branch _ _) ->
                 Sub (Branch bitmap slots)
 
@@ -502,7 +502,7 @@ foldNode : (k -> v -> b -> b) -> b -> Node k v -> b
 foldNode func acc node =
     case node of
         Branch _ slots ->
-            JsArray2.foldl
+            JsArray.foldl
                 (\slot a ->
                     case slot of
                         Data (Entry _ k v) ->
@@ -530,7 +530,7 @@ mapNode func node =
     case node of
         Branch bitmap slots ->
             Branch bitmap
-                (JsArray2.map
+                (JsArray.map
                     (\slot ->
                         case slot of
                             Data (Entry h k v) ->

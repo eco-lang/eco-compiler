@@ -2,7 +2,7 @@
 //
 // `SeqDictTrie.remap flat probe root` copies the hash trie `root` of a SeqDict (KERN_009,
 // system-kernel-cpp/src/SeqDict.elm) with every entry replaced by the entry at its order index in `flat`,
-// a `JsArray2 (Maybe (Entry k b))`. `SeqDict.map` builds the new entries in insertion order in Elm (so
+// a `JsArray (Maybe (Entry k b))`. `SeqDict.map` builds the new entries in insertion order in Elm (so
 // `f` runs once per entry, in that order) and calls this to copy the trie, so that the trie and the
 // order array share the new entries without a closure call per slot.
 //

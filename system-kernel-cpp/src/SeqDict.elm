@@ -56,7 +56,7 @@ import Array exposing (Array)
 import Bitmap
 import Bitwise
 import FNV
-import JsArray2 exposing (JsArray2)
+import JsArray exposing (JsArray)
 import SeqDictTrie
 
 
@@ -97,7 +97,7 @@ and their indices, not on the operations that built it.
 
 -}
 type Node k v
-    = Branch Int (JsArray2 (Slot k v))
+    = Branch Int (JsArray (Slot k v))
     | Collision Int (List (Entry k v))
 
 
@@ -143,7 +143,7 @@ empty =
 
 emptyRoot : Node k v
 emptyRoot =
-    Branch 0 JsArray2.empty
+    Branch 0 JsArray.empty
 
 
 {-| Create a dictionary with one key-value pair.
@@ -224,7 +224,7 @@ getEntry hash key root =
                 Nothing
 
 
-getHelp : Int -> Int -> k -> Int -> JsArray2 (Slot k v) -> Maybe (Entry k v)
+getHelp : Int -> Int -> k -> Int -> JsArray (Slot k v) -> Maybe (Entry k v)
 getHelp shift hash key bitmap slots =
     let
         chunk =
@@ -234,7 +234,7 @@ getHelp shift hash key bitmap slots =
         Nothing
 
     else
-        case JsArray2.unsafeGet (Bitmap.index bitmap chunk) slots of
+        case JsArray.unsafeGet (Bitmap.index bitmap chunk) slots of
             Data ((Entry h _ k _) as entry) ->
                 -- The stored hash first: almost every mismatch costs one integer comparison.
                 if h == hash && k == key then
@@ -306,7 +306,7 @@ insertWithHash hash key value root order =
             SeqDict_elm_builtin root order
 
 
-insertHelp : Int -> Int -> k -> v -> Int -> JsArray2 (Slot k v) -> IntDict k v -> ( Int, JsArray2 (Slot k v), IntDict k v )
+insertHelp : Int -> Int -> k -> v -> Int -> JsArray (Slot k v) -> IntDict k v -> ( Int, JsArray (Slot k v), IntDict k v )
 insertHelp shift hash key value bitmap slots order =
     let
         chunk =
@@ -323,10 +323,10 @@ insertHelp shift hash key value bitmap slots order =
             entry =
                 Entry hash (Array.length order.array) key value
         in
-        ( Bitwise.or bitmap bit, JsArray2.unsafeInsert pos (Data entry) slots, intDictPush entry order )
+        ( Bitwise.or bitmap bit, JsArray.unsafeInsert pos (Data entry) slots, intDictPush entry order )
 
     else
-        case JsArray2.unsafeGet pos slots of
+        case JsArray.unsafeGet pos slots of
             Data ((Entry h i k _) as existing) ->
                 if h == hash then
                     if k == key then
@@ -334,28 +334,28 @@ insertHelp shift hash key value bitmap slots order =
                             entry =
                                 Entry hash i key value
                         in
-                        ( bitmap, JsArray2.unsafeSet pos (Data entry) slots, intDictSet entry order )
+                        ( bitmap, JsArray.unsafeSet pos (Data entry) slots, intDictSet entry order )
 
                     else
                         let
                             entry =
                                 Entry hash (Array.length order.array) key value
                         in
-                        ( bitmap, JsArray2.unsafeSet pos (Sub (Collision hash [ existing, entry ])) slots, intDictPush entry order )
+                        ( bitmap, JsArray.unsafeSet pos (Sub (Collision hash [ existing, entry ])) slots, intDictPush entry order )
 
                 else
                     let
                         entry =
                             Entry hash (Array.length order.array) key value
                     in
-                    ( bitmap, JsArray2.unsafeSet pos (Sub (pairNode (shift + shiftStep) existing entry)) slots, intDictPush entry order )
+                    ( bitmap, JsArray.unsafeSet pos (Sub (pairNode (shift + shiftStep) existing entry)) slots, intDictPush entry order )
 
             Sub (Branch subBitmap subSlots) ->
                 let
                     ( newSubBitmap, newSubSlots, newOrder ) =
                         insertHelp (shift + shiftStep) hash key value subBitmap subSlots order
                 in
-                ( bitmap, JsArray2.unsafeSet pos (Sub (Branch newSubBitmap newSubSlots)) slots, newOrder )
+                ( bitmap, JsArray.unsafeSet pos (Sub (Branch newSubBitmap newSubSlots)) slots, newOrder )
 
             Sub (Collision h entries) ->
                 if h == hash then
@@ -363,14 +363,14 @@ insertHelp shift hash key value bitmap slots order =
                         ( newEntries, newOrder ) =
                             collisionInsert hash key value entries order
                     in
-                    ( bitmap, JsArray2.unsafeSet pos (Sub (Collision h newEntries)) slots, newOrder )
+                    ( bitmap, JsArray.unsafeSet pos (Sub (Collision h newEntries)) slots, newOrder )
 
                 else
                     let
                         entry =
                             Entry hash (Array.length order.array) key value
                     in
-                    ( bitmap, JsArray2.unsafeSet pos (Sub (collisionAndEntry (shift + shiftStep) h entries entry)) slots, intDictPush entry order )
+                    ( bitmap, JsArray.unsafeSet pos (Sub (collisionAndEntry (shift + shiftStep) h entries entry)) slots, intDictPush entry order )
 
 
 {-| Replaces `key`'s entry in a collision list, keeping its index and place, or appends a new entry
@@ -416,7 +416,7 @@ pairNode shift a b =
             chunkAt shift (entryHash b)
     in
     if ca == cb then
-        Branch (Bitwise.shiftLeftBy ca 1) (JsArray2.singleton (Sub (pairNode (shift + shiftStep) a b)))
+        Branch (Bitwise.shiftLeftBy ca 1) (JsArray.singleton (Sub (pairNode (shift + shiftStep) a b)))
 
     else
         twoSlots ca (Data a) cb (Data b)
@@ -435,7 +435,7 @@ collisionAndEntry shift h entries entry =
             chunkAt shift (entryHash entry)
     in
     if cc == ce then
-        Branch (Bitwise.shiftLeftBy cc 1) (JsArray2.singleton (Sub (collisionAndEntry (shift + shiftStep) h entries entry)))
+        Branch (Bitwise.shiftLeftBy cc 1) (JsArray.singleton (Sub (collisionAndEntry (shift + shiftStep) h entries entry)))
 
     else
         twoSlots cc (Sub (Collision h entries)) ce (Data entry)
@@ -448,10 +448,10 @@ twoSlots ca a cb b =
             Bitwise.or (Bitwise.shiftLeftBy ca 1) (Bitwise.shiftLeftBy cb 1)
     in
     if ca < cb then
-        Branch bitmap (JsArray2.push b (JsArray2.singleton a))
+        Branch bitmap (JsArray.push b (JsArray.singleton a))
 
     else
-        Branch bitmap (JsArray2.push a (JsArray2.singleton b))
+        Branch bitmap (JsArray.push a (JsArray.singleton b))
 
 
 {-| Compacts the order array when, before a removal, fewer than half of its slots are live:
@@ -499,7 +499,7 @@ removeWithHash hash key ((SeqDict_elm_builtin root order) as dict) =
 {-| Returns the removed entry's index and the branch's new bitmap and slots, or `Nothing` when the
 key is absent. Every branch below the root is put back in canonical form (`normalize`).
 -}
-removeHelp : Int -> Int -> k -> Int -> JsArray2 (Slot k v) -> Maybe ( Int, Int, JsArray2 (Slot k v) )
+removeHelp : Int -> Int -> k -> Int -> JsArray (Slot k v) -> Maybe ( Int, Int, JsArray (Slot k v) )
 removeHelp shift hash key bitmap slots =
     let
         chunk =
@@ -515,10 +515,10 @@ removeHelp shift hash key bitmap slots =
         Nothing
 
     else
-        case JsArray2.unsafeGet pos slots of
+        case JsArray.unsafeGet pos slots of
             Data (Entry h i k _) ->
                 if h == hash && k == key then
-                    Just ( i, Bitwise.xor bitmap bit, JsArray2.removeIndex pos slots )
+                    Just ( i, Bitwise.xor bitmap bit, JsArray.removeIndex pos slots )
 
                 else
                     Nothing
@@ -526,7 +526,7 @@ removeHelp shift hash key bitmap slots =
             Sub (Branch subBitmap subSlots) ->
                 case removeHelp (shift + shiftStep) hash key subBitmap subSlots of
                     Just ( i, newSubBitmap, newSubSlots ) ->
-                        Just ( i, bitmap, JsArray2.unsafeSet pos (normalize newSubBitmap newSubSlots) slots )
+                        Just ( i, bitmap, JsArray.unsafeSet pos (normalize newSubBitmap newSubSlots) slots )
 
                     Nothing ->
                         Nothing
@@ -539,7 +539,7 @@ removeHelp shift hash key bitmap slots =
                                 rest =
                                     List.filter (\(Entry _ j _ _) -> j /= i) entries
                             in
-                            Just ( i, bitmap, JsArray2.unsafeSet pos (collisionSlot h rest) slots )
+                            Just ( i, bitmap, JsArray.unsafeSet pos (collisionSlot h rest) slots )
 
                         Nothing ->
                             Nothing
@@ -551,10 +551,10 @@ removeHelp shift hash key bitmap slots =
 {-| The slot for a branch below the root after a removal: a branch left with a single `Data` or a
 single `Sub (Collision …)` is replaced by that slot.
 -}
-normalize : Int -> JsArray2 (Slot k v) -> Slot k v
+normalize : Int -> JsArray (Slot k v) -> Slot k v
 normalize bitmap slots =
-    if JsArray2.length slots == 1 then
-        case JsArray2.unsafeGet 0 slots of
+    if JsArray.length slots == 1 then
+        case JsArray.unsafeGet 0 slots of
             Sub (Branch _ _) ->
                 Sub (Branch bitmap slots)
 
@@ -663,7 +663,7 @@ rebuildWith pick root order =
 {-| The root with every entry replaced by `remap` (a flat array) at its old index (`Nothing` drops it). The root
 stays a `Branch`, whatever it holds.
 -}
-remapRoot : JsArray2 (Maybe (Entry k b)) -> Node k a -> Node k b
+remapRoot : JsArray (Maybe (Entry k b)) -> Node k a -> Node k b
 remapRoot remap root =
     case root of
         Branch bitmap slots ->
@@ -677,15 +677,15 @@ remapRoot remap root =
             emptyRoot
 
 
-slotArray : List (Slot k v) -> JsArray2 (Slot k v)
+slotArray : List (Slot k v) -> JsArray (Slot k v)
 slotArray slots =
-    Tuple.first (JsArray2.initializeFromList 32 slots)
+    Tuple.first (JsArray.initializeFromList 32 slots)
 
 
 {-| Walks the chunks 0-31 of a branch, `j` being the index of the next slot, and collects the
 remapped slots that remain, with their bitmap.
 -}
-remapSlots : JsArray2 (Maybe (Entry k b)) -> Int -> JsArray2 (Slot k a) -> Int -> Int -> Int -> List (Slot k b) -> ( Int, List (Slot k b) )
+remapSlots : JsArray (Maybe (Entry k b)) -> Int -> JsArray (Slot k a) -> Int -> Int -> Int -> List (Slot k b) -> ( Int, List (Slot k b) )
 remapSlots remap bitmap slots chunk j newBitmap acc =
     if chunk > 31 then
         ( newBitmap, List.reverse acc )
@@ -699,7 +699,7 @@ remapSlots remap bitmap slots chunk j newBitmap acc =
             remapSlots remap bitmap slots (chunk + 1) j newBitmap acc
 
         else
-            case remapSlot remap (JsArray2.unsafeGet j slots) of
+            case remapSlot remap (JsArray.unsafeGet j slots) of
                 Sub (Branch 0 _) ->
                     -- nothing remains of the slot (`gone`)
                     remapSlots remap bitmap slots (chunk + 1) (j + 1) newBitmap acc
@@ -713,7 +713,7 @@ a branch left with one `Data` or one collision is replaced by it, a collision le
 becomes `Data`. (It returns a `Slot`, not a `Maybe Slot`: a nullable `Maybe (Slot k v)` would make
 `Slot` a nullable payload, which the tagged-union pass excludes, MONO_035.)
 -}
-remapSlot : JsArray2 (Maybe (Entry k b)) -> Slot k a -> Slot k b
+remapSlot : JsArray (Maybe (Entry k b)) -> Slot k a -> Slot k b
 remapSlot remap slot =
     case slot of
         Data entry ->
@@ -758,16 +758,16 @@ gone =
     Sub emptyRoot
 
 
-remapEntry : JsArray2 (Maybe (Entry k b)) -> Entry k a -> Maybe (Entry k b)
+remapEntry : JsArray (Maybe (Entry k b)) -> Entry k a -> Maybe (Entry k b)
 remapEntry remap (Entry _ index _ _) =
-    JsArray2.unsafeGet index remap
+    JsArray.unsafeGet index remap
 
 
 {-| A flat array of `list`, which has `length` elements: indexed in one step, unlike an `Array`.
 -}
-flatArray : Int -> List a -> JsArray2 a
+flatArray : Int -> List a -> JsArray a
 flatArray length list =
-    Tuple.first (JsArray2.initializeFromList length list)
+    Tuple.first (JsArray.initializeFromList length list)
 
 -- LISTS
 
@@ -842,7 +842,7 @@ map fn (SeqDict_elm_builtin root order) =
 kernel (`SeqDictTrie.remap`: no closure call per slot). `gone` tells the native kernel how the result's
 slots are represented, as `probe`.
 -}
-remapTrie : JsArray2 (Maybe (Entry k b)) -> Slot k b -> Node k a -> Node k b
+remapTrie : JsArray (Maybe (Entry k b)) -> Slot k b -> Node k a -> Node k b
 remapTrie newArray probe root =
     SeqDictTrie.remap newArray probe root
 

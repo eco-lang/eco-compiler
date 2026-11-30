@@ -16,7 +16,9 @@
 //     defined once at the end of the module as the stub. Stock Elm generalizes an unannotated top-level
 //     definition, so one stub serves every use.
 // kernels.json lists each such definition by its JavaScript global; post-process-stock-elm.js replaces it
-// with the real kernel after `elm make`.
+// with the real kernel after `elm make`. An `Elm.Kernel.<Home>.<fn>` reference (an eco package calling an
+// elm/core kernel) is stubbed the same way, its lifted name is `ecoKernelStubElm<Home><Fn>`, and its entry
+// carries `"author": "Elm"`, so that the link pass binds it to elm/core's `_<Home>_<fn>`.
 //
 // The modules: every module imported by compiler/src or compiler/tests whose file is in exactly one of the
 // two packages and in none of the project's source directories (other than <outDir>), and the modules those
@@ -76,13 +78,16 @@ function capitalised(name) {
 function generateModule(name, pkg, source) {
     const refs = [];
     const rewritten = rewrite(source, {
-        kernelRef: (home, fn) => {
-            refs.push({ home, fn });
+        kernelRef: (home, fn, author) => {
+            refs.push({ home, fn, author });
             return `ECO_KERNEL_REF_${refs.length - 1}_`;
         },
     });
     const globalOf = (defName) => "$author$project$" + name.replace(/\./g, "$") + "$" + defName;
     const stubText = (r) => `Debug.todo "${STUB_TOKEN} ${r.home}.${r.fn}"`;
+    // An `Elm.Kernel` reference is marked so that the link pass binds it to elm/core's `_<Home>_<fn>`.
+    const entryOf = (global, r) =>
+        Object.assign({ global, package: pkg.name, home: r.home, fn: r.fn }, r.author === "Elm" ? { author: "Elm" } : {});
     const entries = [];
 
     // Whole-body references keep their definition. The reference must end the body: after it come only
@@ -94,7 +99,7 @@ function generateModule(name, pkg, source) {
         if (rest.trim() !== "" && !/^\n?\S/.test(rest)) continue;
         const r = refs[Number(m[2])];
         wrapped.add(Number(m[2]));
-        entries.push({ global: globalOf(m[1]), package: pkg.name, home: r.home, fn: r.fn });
+        entries.push(entryOf(globalOf(m[1]), r));
     }
 
     // Every other reference names a lifted stub.
@@ -102,7 +107,7 @@ function generateModule(name, pkg, source) {
     let text = rewritten.replace(/ECO_KERNEL_REF_(\d+)_/g, (_, i) => {
         const r = refs[Number(i)];
         if (wrapped.has(Number(i))) return `(${stubText(r)})`;
-        const stub = `ecoKernelStub${r.home}${capitalised(r.fn)}`;
+        const stub = `ecoKernelStub${r.author === "Elm" ? "Elm" : ""}${r.home}${capitalised(r.fn)}`;
         lifted.set(stub, r);
         return stub;
     });
@@ -111,7 +116,7 @@ function generateModule(name, pkg, source) {
             throw new GenerateError(`${name}: the lifted stub name ${stub} is already defined in the module`);
         }
         text = text.replace(/\n*$/, "\n") + `\n\n${stub} =\n    ${stubText(r)}\n`;
-        entries.push({ global: globalOf(stub), package: pkg.name, home: r.home, fn: r.fn });
+        entries.push(entryOf(globalOf(stub), r));
     }
     return { text, entries };
 }

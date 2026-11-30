@@ -332,6 +332,78 @@ void testHeap046ProducersBindPrimitiveKind() {
     eco_gc_remove_value_root(&roots[1]);
     if (defect) TEST_FAIL("HEAP_046: " + how.str());
 }
+
+// ---- unsafeInsert / removeIndex ---------------------------------------------
+
+// unsafeInsert and removeIndex (plans/retire-jsarray2.md W2), which eco/system's JsArray module calls for
+// SeqDict's and Kv's trie nodes: insertion at the front, middle and end and with an out-of-range index,
+// removal of each position and of an out-of-range one, each element kind, an empty array taking the
+// inserted value's kind, and the input left unchanged. The results survive a minor collection.
+void testUnsafeInsertRemoveIndex() {
+    initAllocator();
+    std::ostringstream how;
+    bool defect = false;
+    // Raw words of `a`, for kinds 1 to 3, or the Int value each boxed element names, for kind 0.
+    auto ints = [&](HPtr a) {
+        std::vector<int64_t> out;
+        ElmArray* arr = arrayOf(a);
+        for (uint32_t i = 0; i < arr->length; i++) {
+            if ((arr->header.unboxed & 0x3) == 0)
+                out.push_back(static_cast<ElmInt*>(Ex::toPtr(Ex::encode(arr->elements[i].p)))->value);
+            else
+                out.push_back(arr->elements[i].i);
+        }
+        return out;
+    };
+    auto expect = [&](const char* what, HPtr a, uint32_t wantKind, std::vector<int64_t> want) {
+        if (kindOf(a) != wantKind || ints(a) != want) {
+            defect = true;
+            how << what << ": " << describeArray(a) << " (want kind " << wantKind << "); ";
+        }
+    };
+
+    // An Int array [10, 20, 30].
+    HPtr base = elm_array_push_int(30, elm_array_push_int(20, elm_array_push_int(10, Elm_Kernel_JsArray_empty())));
+    expect("insert front", Elm_Kernel_JsArray_unsafeInsert(0, boxedInt(5), base), 1, {5, 10, 20, 30});
+    expect("insert middle", Elm_Kernel_JsArray_unsafeInsert(2, boxedInt(25), base), 1, {10, 20, 25, 30});
+    expect("insert end", Elm_Kernel_JsArray_unsafeInsert(3, boxedInt(35), base), 1, {10, 20, 30, 35});
+    expect("insert below 0", Elm_Kernel_JsArray_unsafeInsert(-4, boxedInt(1), base), 1, {1, 10, 20, 30});
+    expect("insert past end", Elm_Kernel_JsArray_unsafeInsert(kWideIndex, boxedInt(99), base), 1, {10, 20, 30, 99});
+    expect("remove front", Elm_Kernel_JsArray_removeIndex(0, base), 1, {20, 30});
+    expect("remove middle", Elm_Kernel_JsArray_removeIndex(1, base), 1, {10, 30});
+    expect("remove end", Elm_Kernel_JsArray_removeIndex(2, base), 1, {10, 20});
+    expect("remove out of range", Elm_Kernel_JsArray_removeIndex(kWideIndex, base), 1, {10, 20, 30});
+    expect("input unchanged", base, 1, {10, 20, 30});
+
+    // An empty array takes the inserted value's kind; a boxed array keeps the value as a pointer.
+    expect("insert Int into empty", Elm_Kernel_JsArray_unsafeInsert(0, boxedInt(7), Elm_Kernel_JsArray_empty()), 1, {7});
+    HPtr f = Elm_Kernel_JsArray_unsafeInsert(0, boxedFloat(2.5), Elm_Kernel_JsArray_empty());
+    if (kindOf(f) != 2 || arrayOf(f)->elements[0].f != 2.5) { defect = true; how << "insert Float into empty: " << describeArray(f) << "; "; }
+    HPtr c = Elm_Kernel_JsArray_unsafeInsert(1, boxedChar('x'), Elm_Kernel_JsArray_singleton_Char('a'));
+    if (kindOf(c) != 3 || arrayOf(c)->length != 2 || arrayOf(c)->elements[1].c != 'x') {
+        defect = true; how << "insert Char: " << describeArray(c) << "; ";
+    }
+    HPtr s1 = enc(alloc::allocStringFromUTF8("one"));
+    HPtr s2 = enc(alloc::allocStringFromUTF8("two"));
+    HPtr strs = Elm_Kernel_JsArray_unsafeInsert(0, s1, Elm_Kernel_JsArray_singleton(s2));
+    if (kindOf(strs) != 0 || arrayOf(strs)->length != 2 ||
+        Ex::encode(arrayOf(strs)->elements[0].p) != s1.toBits() || Ex::encode(arrayOf(strs)->elements[1].p) != s2.toBits()) {
+        defect = true; how << "insert String: " << describeArray(strs) << "; ";
+    }
+    expect("remove only element", Elm_Kernel_JsArray_removeIndex(0, Elm_Kernel_JsArray_singleton(boxedInt(3))), 1, {});
+
+    // The results survive a minor collection: a boxed array's pointers are traced.
+    HPtr boxedInts = Elm_Kernel_JsArray_unsafeInsert(1, s1, strs);
+    uint64_t root = boxedInts.toBits();
+    eco_gc_add_value_root(&root);
+    eco_minor_gc();
+    ElmArray* after = arrayOf(HPtr::fromBits(root));
+    if (after->length != 3 || (after->header.unboxed & 0x3) != 0) {
+        defect = true; how << "after GC: " << describeArray(HPtr::fromBits(root)) << "; ";
+    }
+    eco_gc_remove_value_root(&root);
+    if (defect) TEST_FAIL("unsafeInsert/removeIndex: " + how.str());
+}
 }  // namespace
 
 void registerJsArrayKernelTests(IsolatedTestRunner::IsolatedTestCaseSuite& suite) {
@@ -340,4 +412,5 @@ void registerJsArrayKernelTests(IsolatedTestRunner::IsolatedTestCaseSuite& suite
     suite.add(Testing::TestCase("js-array-kernel/boxed-push-keeps-kind-and-zero-char-padding", testArray03BoxedPushKind));
     suite.add(Testing::TestCase("js-array-kernel/push-int-into-nonempty-boxed-array", testArray05PushIntIntoBoxed));
     suite.add(Testing::TestCase("js-array-kernel/producers-bind-primitive-kind", testHeap046ProducersBindPrimitiveKind));
+    suite.add(Testing::TestCase("js-array-kernel/unsafe-insert-remove-index", testUnsafeInsertRemoveIndex));
 }

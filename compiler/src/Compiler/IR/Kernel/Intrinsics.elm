@@ -164,9 +164,6 @@ kernelIntrinsicOn home name args resultType =
         "JsArray" ->
             jsArrayIntrinsic name args resultType |> Maybe.map Operation
 
-        "JsArray2" ->
-            jsArray2Intrinsic name args resultType |> Maybe.map Operation
-
         "List" ->
             listIntrinsic name args resultType
 
@@ -654,8 +651,9 @@ concreteArraySet elt index value array =
             Just (ArraySet { elementMlirType = MonoAbi.monoTypeToAbi elt } index value array)
 
 
-{-| Returns the element type of `ty` when it is a `JsArray`, eco/system's `JsArray2` or an `Array` with
-its one type argument, and `Nothing` for any other type.
+{-| Returns the element type of `ty` when it is a `JsArray` (elm/core's, or eco/system's, which is the
+same heap object on the same kernel) or an `Array` with its one type argument, and `Nothing` for any
+other type.
 
 The element type of a `JsArray` call is read from here, because the array
 arguments of a `JsArray` function are specialized per element type while its
@@ -668,31 +666,11 @@ arrayElementType ty =
         Mono.MCustom _ "JsArray" [ elt ] ->
             Just (Hash.value elt)
 
-        Mono.MCustom _ "JsArray2" [ elt ] ->
-            Just (Hash.value elt)
-
         Mono.MCustom _ "Array" [ elt ] ->
             Just (Hash.value elt)
 
         _ ->
             Nothing
-
-
-{-| Returns the intrinsic for a call of eco/system's `JsArray2` kernel function `name`
-(`system-kernel-cpp/src/JsArray2.elm`, plans/seq-data-structures-performance.md A2). A `JsArray2` is
-the same heap object as a `JsArray`, and its `unsafeGet`, `unsafeSet`, `length`, `push` and
-`singleton` mean what `JsArray`'s do, so they take `jsArrayIntrinsic`'s operations; its element type
-is read from the `JsArray2` type (`arrayElementType`). `unsafeInsert`, `removeIndex` and the rest stay
-kernel calls. Like `JsArray`'s, `unsafeSet` is only called in range (SeqDict's trie): out of range, the
-inline `eco.array.set` does not check, where the C++ export returns a copy.
--}
-jsArray2Intrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Mono.MonoType -> Maybe (Operation a)
-jsArray2Intrinsic name args resultType =
-    if List.member name [ "unsafeGet", "unsafeSet", "length", "push", "singleton" ] then
-        jsArrayIntrinsic name args resultType
-
-    else
-        Nothing
 
 
 {-| Returns the intrinsic for a call of the `JsArray` kernel function `name`.

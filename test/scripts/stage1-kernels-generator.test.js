@@ -88,3 +88,18 @@ test("a lifted stub name the module already defines is refused", () => {
   assert.throws(() => run(["Eco.Lib"], { "eco/kernel": { "Eco/Lib.elm": clash } }),
     (e) => e instanceof GenerateError && /already defined/.test(e.message));
 });
+
+test("an Elm.Kernel reference is stubbed like an Eco one and its entry is marked author Elm", () => {
+  const elmKernel =
+    "module Arr exposing (len, sum)\n\nimport Elm.Kernel.JsArray\n\n\nlen : Int -> Int\nlen =\n    Elm.Kernel.JsArray.length\n\n\n" +
+    "sum : Int -> Int\nsum x =\n    Elm.Kernel.JsArray.foldl x\n";
+  const { out, entries } = run(["Arr"], { "eco/system": { "Arr.elm": elmKernel } });
+  assert.deepStrictEqual(entries, [
+    { global: "$author$project$Arr$ecoKernelStubElmJsArrayFoldl", package: "eco/system", home: "JsArray", fn: "foldl", author: "Elm" },
+    { global: "$author$project$Arr$len", package: "eco/system", home: "JsArray", fn: "length", author: "Elm" },
+  ]);
+  const text = fs.readFileSync(path.join(out, "Arr.elm"), "utf8");
+  assert.doesNotMatch(text, /import Elm\.Kernel/);
+  assert.match(text, /^len =\n {4}\(Debug\.todo "ECO_STAGE1_KERNEL_STUB JsArray\.length"\)$/m);
+  assert.match(text, /^ {4}ecoKernelStubElmJsArrayFoldl x$/m);
+});

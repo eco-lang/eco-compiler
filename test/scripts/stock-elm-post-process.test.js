@@ -113,3 +113,30 @@ test("a kernel home in two kernel directories is refused", () => {
   assert.throws(() => postProcess(output([]), generated([STUB_ENTRY]), [a, b], overrides()),
     (e) => e instanceof LinkError && /two kernel directories/.test(e.message));
 });
+
+// A stock-Elm-like output whose one stub, $author$project$M$kLen, is an `Elm.Kernel.JsArray.length` reference.
+function elmStubOutput(kernel) {
+  return output(kernel).replace("$author$project$M$kGo", "$author$project$M$kLen").replace("Foo.go", "JsArray.length");
+}
+const ELM_STUB_ENTRY = { global: "$author$project$M$kLen", package: "eco/test", home: "JsArray", fn: "length", author: "Elm" };
+
+test("an Elm.Kernel stub is bound to the output's elm/core kernel name and links no kernel file", () => {
+  const out = postProcess(elmStubOutput(["function _JsArray_length(array) { return array.length; }"]),
+    generated([ELM_STUB_ENTRY]), [kernelDir({})], overrides());
+  assert.match(out, /^var \$author\$project\$M\$kLen = _JsArray_length;$/m);
+  assert.doesNotMatch(out, /_Eco_JsArray_/);
+});
+
+test("an Elm.Kernel stub may be defined by a kernel override instead", () => {
+  const over = overrides({
+    "JsArrayLength.js": "/*\nkind kernel\nrequires Elm.Kernel.JsArray\npackage elm/core 1.0.5\n*/\nvar _JsArray_length = 7;\n",
+  });
+  const out = postProcess(elmStubOutput(["var _JsArray_push = 1;"]), generated([ELM_STUB_ENTRY]), [kernelDir({})], over);
+  assert.match(out, /^var \$author\$project\$M\$kLen = _JsArray_length;$/m);
+  assert.match(out, /^var _JsArray_length = 7;$/m);
+});
+
+test("an Elm.Kernel stub whose name nothing defines is refused", () => {
+  assert.throws(() => postProcess(elmStubOutput(["var _JsArray_push = 1;"]), generated([ELM_STUB_ENTRY]), [kernelDir({})], overrides()),
+    (e) => e instanceof LinkError && /_JsArray_length .*defined neither/.test(e.message));
+});

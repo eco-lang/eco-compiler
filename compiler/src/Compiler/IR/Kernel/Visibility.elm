@@ -108,7 +108,7 @@ kernelOwned =
         , ( "eco/system:Http.Server", "Server" )
         , ( "eco/system:Http.Stream", "Expect" )
         , ( "eco/system:Http.Stream", "Resolver" )
-        , ( "eco/system:JsArray2", "JsArray2" )
+        , ( "eco/system:JsArray", "JsArray" )
         , ( "eco/system:Socket", "Event" )
         , ( "eco/system:Socket", "MySub" )
         , ( "eco/system:Socket.Udp", "Event" )
@@ -335,13 +335,12 @@ inspectingKernels =
       List.map (\n -> ( ( "HttpServer", n ), Inspects [ ( "elm/core:Maybe", "Maybe" ) ] )) [ "createServerWith" ]
     , -- HttpStream: system-kernel-cpp/src/eco-system/HttpStream/HttpStreamExports.cpp
       List.map (\n -> ( ( "HttpStream", n ), Inspects [ ( "elm/bytes:Bytes", "Bytes" ), ( "elm/http:Http", "Header" ) ] )) [ "send" ]
-    , -- JsArray: elm-kernel-cpp/src/core/JsArrayExports.cpp
-      List.map (\n -> ( ( "JsArray", n ), Inspects [ ( "elm/core:Elm.JsArray", "JsArray" ) ] )) [ "appendN", "empty", "foldl", "foldr", "indexedMap", "initialize", "initializeFromList", "length", "map", "push", "singleton", "slice", "unsafeGet", "unsafeSet" ]
+    , -- JsArray: elm-kernel-cpp/src/core/JsArrayExports.cpp. eco/system's JsArray module calls the same kernel on
+      -- its own array type (plans/retire-jsarray2.md), with `unsafeInsert` and `removeIndex`, eco's additions.
+      List.map (\n -> ( ( "JsArray", n ), Inspects [ ( "elm/core:Elm.JsArray", "JsArray" ), ( "eco/system:JsArray", "JsArray" ) ] )) [ "appendN", "empty", "foldl", "foldr", "indexedMap", "initialize", "initializeFromList", "length", "map", "push", "removeIndex", "singleton", "slice", "unsafeGet", "unsafeInsert", "unsafeSet" ]
     , -- FNV: system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp builds and reads Hash.Hashed (HEAP_089);
       -- its value is a type-variable value only moved.
       List.map (\n -> ( ( "FNV", n ), Inspects [ ( "eco/system:Hash", "Hashed" ) ] )) [ "hashed", "value" ]
-    , -- JsArray2: system-kernel-cpp/src/eco-system/JsArray2/JsArray2Exports.cpp
-      List.map (\n -> ( ( "JsArray2", n ), Inspects [ ( "eco/system:JsArray2", "JsArray2" ) ] )) [ "appendN", "empty", "foldl", "foldr", "indexedMap", "initialize", "initializeFromList", "length", "map", "push", "removeIndex", "singleton", "slice", "unsafeGet", "unsafeInsert", "unsafeSet" ]
     , -- Json: elm-kernel-cpp/src/json/JsonExports.cpp
       List.map (\n -> ( ( "Json", n ), Inspects [ ( "elm/core:Array", "Array" ), ( "elm/core:Array", "Node" ), ( "elm/core:Elm.JsArray", "JsArray" ), ( "elm/core:Result", "Result" ), ( "elm/json:Json.Decode", "Decoder" ), ( "elm/json:Json.Decode", "Error" ), ( "elm/json:Json.Encode", "Value" ) ] )) [ "run", "runOnString" ]
     , -- Json: elm-kernel-cpp/src/json/JsonExports.cpp

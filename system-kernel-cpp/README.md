@@ -48,8 +48,10 @@ an HTTP client, use [elm/http](https://package.elm-lang.org/packages/elm/http/la
   lamdera/codecs encoders). The implementation is eco's (plans/seq-data-structures-performance.md in
   the eco repository): a canonical hash trie keyed by `FNV.hash` whose slots are tagged words, and an
   insertion-order `Array`, the two sharing one `Entry` object per key. `Bitmap` counts trie bits
-  (a hardware popcount natively, `src/eco-system/Bitmap/`), and `JsArray2` is elm/core's `JsArray`
-  plus the `unsafeSet`, `unsafeInsert` and `removeIndex` SeqDict needs (`src/eco-system/JsArray2/`).
+  (a hardware popcount natively, `src/eco-system/Bitmap/`), and the trie nodes are elm/core's
+  `JsArray`s, through the `JsArray` module (`src/JsArray.elm`) over elm/core's own `JsArray` kernel.
+  Its `unsafeInsert` and `removeIndex` are eco's additions to that kernel, in elm-kernel-cpp and, for
+  JavaScript, the kernel override `compiler/kernel-overrides/JsArrayEdit.js` in the eco repository.
   `SeqDict.map` builds the new entries in Elm and copies the trie in the `SeqDictTrie` kernel
   (`src/eco-system/SeqDictTrie/`, `src/Eco/Kernel/SeqDictTrie.js`), which builds slots in the form
   the compiler chose for the result's type.
@@ -117,7 +119,8 @@ Both are distributed under the MIT License:
     DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-`SeqDict`, `SeqSet`, `FNV` and `JsArray2` (Elm and JavaScript) are derived from
+`SeqDict`, `SeqSet`, `FNV` and `JsArray` (Elm), and the JavaScript of `unsafeInsert` and `removeIndex`
+(`compiler/kernel-overrides/JsArrayEdit.js` in the eco repository), are derived from
 [lamdera/containers](https://github.com/lamdera/containers), distributed under this license:
 
     Copyright (c) 2018, Robin Heggelund Hansen

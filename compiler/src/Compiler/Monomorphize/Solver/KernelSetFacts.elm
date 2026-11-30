@@ -921,6 +921,11 @@ facts =
                 { scope = Transports
                 }
           )
+        , ( ( "Elm", "JsArray", "removeIndex" )
+          , TypeFaithful
+                { scope = Transports
+                }
+          )
         , ( ( "Elm", "JsArray", "singleton" )
           , TypeFaithful
                 { scope = Transports
@@ -932,6 +937,11 @@ facts =
                 }
           )
         , ( ( "Elm", "JsArray", "unsafeGet" )
+          , TypeFaithful
+                { scope = Transports
+                }
+          )
+        , ( ( "Elm", "JsArray", "unsafeInsert" )
           , TypeFaithful
                 { scope = Transports
                 }

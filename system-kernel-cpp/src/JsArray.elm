@@ -1,5 +1,5 @@
-module JsArray2 exposing
-    ( JsArray2
+module JsArray exposing
+    ( JsArray
     , empty, singleton, initialize
     , length, unsafeGet, unsafeSet, unsafeInsert, removeIndex, push
     , foldl, foldr, map, slice
@@ -11,10 +11,16 @@ module JsArray2 exposing
 NOTE: All manipulations causes a copy of the entire array, this can be slow.
 For general purpose use, try the `Array` module instead.
 
+It is elm/core's internal `Elm.JsArray` module, which elm/core does not expose, over the same kernel,
+`Elm.Kernel.JsArray`, plus `unsafeInsert` and `removeIndex` for SeqDict's and Kv's trie nodes. Those
+two are eco's additions to that kernel: `Elm_Kernel_JsArray_unsafeInsert` and `removeIndex` in
+elm-kernel-cpp's `JsArrayExports.cpp`, and the kernel override `compiler/kernel-overrides/JsArrayEdit.js`
+for JavaScript (plans/retire-jsarray2.md).
+
 
 # Arrays
 
-@docs JsArray2
+@docs JsArray
 
 
 # Creation
@@ -33,34 +39,34 @@ For general purpose use, try the `Array` module instead.
 
 -}
 
-import Eco.Kernel.JsArray2
+import Elm.Kernel.JsArray
 
 
 {-| Representation of a javascript array.
 -}
-type JsArray2 a
-    = JsArray2 a
+type JsArray a
+    = JsArray a
 
 
 {-| Return an empty array.
 -}
-empty : JsArray2 a
+empty : JsArray a
 empty =
-    Eco.Kernel.JsArray2.empty
+    Elm.Kernel.JsArray.empty
 
 
 {-| Return an array containing a single value.
 -}
-singleton : a -> JsArray2 a
+singleton : a -> JsArray a
 singleton =
-    Eco.Kernel.JsArray2.singleton
+    Elm.Kernel.JsArray.singleton
 
 
 {-| Return the length of the array.
 -}
-length : JsArray2 a -> Int
+length : JsArray a -> Int
 length =
-    Eco.Kernel.JsArray2.length
+    Elm.Kernel.JsArray.length
 
 
 {-| Initialize an array. `initalize n offset fn` creates an array of length `n`
@@ -72,9 +78,9 @@ case. This is an optimization that has proved useful in the `Array` module.
     initialize 3 5 identity == [ 5, 6, 7 ]
 
 -}
-initialize : Int -> Int -> (Int -> a) -> JsArray2 a
+initialize : Int -> Int -> (Int -> a) -> JsArray a
 initialize =
-    Eco.Kernel.JsArray2.initialize
+    Elm.Kernel.JsArray.initialize
 
 
 {-| Initialize an array from a list. `initializeFromList n ls` creates an array of,
@@ -82,15 +88,15 @@ at most, `n` elements from the list. The return value is a tuple containing the
 created array as well as a list without the first `n` elements.
 
 This function was created specifically for the `Array` module, which never wants
-to create `JsArray2`s above a certain size. That being said, because every
-manipulation of `JsArray2` results in a copy, users should always try to keep
+to create `JsArray`s above a certain size. That being said, because every
+manipulation of `JsArray` results in a copy, users should always try to keep
 these as small as possible. The `n` parameter should always be set to a
 reasonably small value.
 
 -}
-initializeFromList : Int -> List a -> ( JsArray2 a, List a )
+initializeFromList : Int -> List a -> ( JsArray a, List a )
 initializeFromList =
-    Eco.Kernel.JsArray2.initializeFromList
+    Elm.Kernel.JsArray.initializeFromList
 
 
 {-| Returns the element at the given index.
@@ -99,9 +105,9 @@ WARNING: This function does not perform bounds checking.
 Make sure you know the index is within bounds when using this function.
 
 -}
-unsafeGet : Int -> JsArray2 a -> a
+unsafeGet : Int -> JsArray a -> a
 unsafeGet =
-    Eco.Kernel.JsArray2.unsafeGet
+    Elm.Kernel.JsArray.unsafeGet
 
 
 {-| Sets the element at the given index.
@@ -110,9 +116,9 @@ WARNING: This function does not perform bounds checking.
 Make sure you know the index is within bounds when using this function.
 
 -}
-unsafeSet : Int -> a -> JsArray2 a -> JsArray2 a
+unsafeSet : Int -> a -> JsArray a -> JsArray a
 unsafeSet =
-    Eco.Kernel.JsArray2.unsafeSet
+    Elm.Kernel.JsArray.unsafeSet
 
 
 {-| Inserts element at given index.
@@ -121,45 +127,45 @@ WARNING: This function does not perform bounds checking.
 Make sure you know the index is within bounds when using this function.
 
 -}
-unsafeInsert : Int -> a -> JsArray2 a -> JsArray2 a
+unsafeInsert : Int -> a -> JsArray a -> JsArray a
 unsafeInsert =
-    Eco.Kernel.JsArray2.unsafeInsert
+    Elm.Kernel.JsArray.unsafeInsert
 
 
 {-| Returns an array without the element stored at index n. If index is out of range, a copy
 of the same array is returned.
 -}
-removeIndex : Int -> JsArray2 a -> JsArray2 a
+removeIndex : Int -> JsArray a -> JsArray a
 removeIndex =
-    Eco.Kernel.JsArray2.removeIndex
+    Elm.Kernel.JsArray.removeIndex
 
 
 {-| Push an element onto the array.
 -}
-push : a -> JsArray2 a -> JsArray2 a
+push : a -> JsArray a -> JsArray a
 push =
-    Eco.Kernel.JsArray2.push
+    Elm.Kernel.JsArray.push
 
 
 {-| Reduce the array from the left.
 -}
-foldl : (a -> b -> b) -> b -> JsArray2 a -> b
+foldl : (a -> b -> b) -> b -> JsArray a -> b
 foldl =
-    Eco.Kernel.JsArray2.foldl
+    Elm.Kernel.JsArray.foldl
 
 
 {-| Reduce the array from the right.
 -}
-foldr : (a -> b -> b) -> b -> JsArray2 a -> b
+foldr : (a -> b -> b) -> b -> JsArray a -> b
 foldr =
-    Eco.Kernel.JsArray2.foldr
+    Elm.Kernel.JsArray.foldr
 
 
 {-| Apply a function on every element in an array.
 -}
-map : (a -> b) -> JsArray2 a -> JsArray2 b
+map : (a -> b) -> JsArray a -> JsArray b
 map =
-    Eco.Kernel.JsArray2.map
+    Elm.Kernel.JsArray.map
 
 
 {-| Apply a function on every element and its index in an array.
@@ -168,9 +174,9 @@ An offset allows to modify the index passed to the function.
     indexedMap (,) 5 (repeat 3 3) == Array [ ( 5, 3 ), ( 6, 3 ), ( 7, 3 ) ]
 
 -}
-indexedMap : (Int -> a -> b) -> Int -> JsArray2 a -> JsArray2 b
+indexedMap : (Int -> a -> b) -> Int -> JsArray a -> JsArray b
 indexedMap =
-    Eco.Kernel.JsArray2.indexedMap
+    Elm.Kernel.JsArray.indexedMap
 
 
 {-| Get a sub section of an array: `(slice start end array)`.
@@ -185,17 +191,17 @@ of the array. Popping the last element of the array is therefore:
 In the case of an impossible slice, the empty array is returned.
 
 -}
-slice : Int -> Int -> JsArray2 a -> JsArray2 a
+slice : Int -> Int -> JsArray a -> JsArray a
 slice =
-    Eco.Kernel.JsArray2.slice
+    Elm.Kernel.JsArray.slice
 
 
 {-| Appends `n` elements from array `b` onto array `a`: `(appendN n a b)`.
 
 The `n` parameter is required by the `Array` module, which never wants to
-create `JsArray2`s above a certain size, even when appending.
+create `JsArray`s above a certain size, even when appending.
 
 -}
-appendN : Int -> JsArray2 a -> JsArray2 a -> JsArray2 a
+appendN : Int -> JsArray a -> JsArray a -> JsArray a
 appendN =
-    Eco.Kernel.JsArray2.appendN
+    Elm.Kernel.JsArray.appendN

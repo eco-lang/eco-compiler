@@ -358,6 +358,37 @@ static void bindPrimitiveKind(ElmArray* dst, uint32_t len, uint32_t kind, uint32
     dst->header.unboxed = wanted;
 }
 
+// Returns a new array, the copy of `array` with its slot `skip` left out (when `skip` is an index of it)
+// and `extra` free slots added at the end, and stores the source length in `outLen` and its kind in
+// `outKind`. The copy's `length` is the number of slots copied; the caller fills the extra ones. A GC
+// point, so the caller roots whatever it uses afterwards.
+HPointer copySkipping(HPtr array, int64_t skip, uint32_t extra, uint32_t& outLen, uint32_t& outKind) {
+    auto& allocator = Allocator::instance();
+    HPointer srcHP = Export::decode(array.toBits());
+    StackRootGuard guard(&srcHP);
+
+    ElmArray* src = static_cast<ElmArray*>(allocator.resolve(srcHP));
+    alloc::validateArrayKind(src, "JsArray copySkipping");
+    uint32_t len = src->length;
+    uint32_t kind = src->header.unboxed & 0x3;
+    bool skipping = inRange(skip, len);
+
+    HPointer result = alloc::allocArray(len - (skipping ? 1 : 0) + extra);
+    src = static_cast<ElmArray*>(allocator.resolve(srcHP));
+    ElmArray* dst = static_cast<ElmArray*>(allocator.resolve(result));
+
+    uint32_t j = 0;
+    for (uint32_t i = 0; i < len; i++) {
+        if (skipping && i == skip) continue;
+        dst->elements[j++] = src->elements[i];
+    }
+    dst->length = j;
+    dst->header.unboxed = kind;
+    outLen = len;
+    outKind = kind;
+    return result;
+}
+
 } // anonymous namespace
 
 extern "C" {
@@ -904,6 +935,49 @@ HPtr Elm_Kernel_JsArray_unsafeSet_Char(int64_t idx, uint64_t value_raw, HPtr arr
     bindPrimitiveKind(dst, len, kind, 3);
     if (inRange(idx, len))
         dst->elements[idx] = alloc::unboxedChar(static_cast<u32>(value_raw & 0xFFFFFFFFu));
+    return HPtr::fromBits(Export::encode(result));
+}
+
+// unsafeInsert and removeIndex, which elm/core's own JsArray does not have: eco/system's JsArray module
+// calls them for SeqDict's and Kv's trie nodes (plans/retire-jsarray2.md). The JavaScript backend gets
+// them from the kernel override compiler/kernel-overrides/JsArrayEdit.js. The index arrives raw, the
+// value boxed (`unsafeInsert` is not a suffix-selecting kernel, Compiler.IR.Kernel.Abi), and the value is
+// stored in the array's kind.
+
+// Returns a copy of `array` with `value` inserted before element `index`, so that it is element `index`
+// of the result. An index below 0 inserts at the front, one beyond the length at the end. An empty array
+// takes its kind from the value: a boxed Int, Float or Char binds its primitive kind (HEAP_046).
+HPtr Elm_Kernel_JsArray_unsafeInsert(int64_t index, HPtr value, HPtr array) {
+    auto& allocator = Allocator::instance();
+    HPointer valHP = Export::decode(value.toBits());
+    StackRootGuard guard(&valHP);
+
+    uint32_t len, kind;
+    HPointer result = copySkipping(array, -1, 1, len, kind);
+    ElmArray* dst = static_cast<ElmArray*>(allocator.resolve(result));
+    uint32_t at = index < 0 ? 0 : (static_cast<uint64_t>(index) > len ? len : static_cast<uint32_t>(index));
+    for (uint32_t i = len; i > at; i--) {
+        dst->elements[i] = dst->elements[i - 1];
+    }
+    uint32_t k = (len == 0) ? alloc::arrayKindOf(alloc::boxed(valHP), 0) : kind;
+    dst->elements[at] = alloc::convertToKind(alloc::boxed(valHP), 0, static_cast<u8>(k));
+    dst->header.unboxed = k;
+    dst->length = len + 1;
+
+#if ECO_HEAP_VALIDATE
+    if (k == 0) {
+        for (uint32_t i = 0; i <= len; i++)
+            alloc::validateNurseryHPtr(dst->elements[i].p);
+    }
+#endif
+
+    return HPtr::fromBits(Export::encode(result));
+}
+
+// Returns a copy of `array` without element `index`. An index outside the array gives an unchanged copy.
+HPtr Elm_Kernel_JsArray_removeIndex(int64_t index, HPtr array) {
+    uint32_t len, kind;
+    HPointer result = copySkipping(array, index, 0, len, kind);
     return HPtr::fromBits(Export::encode(result));
 }
 

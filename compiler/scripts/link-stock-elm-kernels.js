@@ -7,7 +7,11 @@
 // `Debug.todo "ECO_STAGE1_KERNEL_STUB <Home>.<fn>"`, which is the whole body of a top-level definition
 // listed in the generated kernels.json. `link`:
 //   1. replaces the compiled definition of each listed stub that the output still holds (stock Elm drops
-//      unused definitions) with `var <global> = _Eco_<Home>_<fn>;`, as eco's own JS backend emits it;
+//      unused definitions) with `var <global> = _Eco_<Home>_<fn>;`, as eco's own JS backend emits it. A stub
+//      of an `Elm.Kernel.<Home>` reference (`"author": "Elm"` in kernels.json; a kernel package may call an
+//      elm/core kernel, as eco/system's JsArray module calls Elm.Kernel.JsArray) becomes
+//      `var <global> = _<Home>_<fn>;` instead, and links no kernel file: the name is the stock output's own
+//      elm/core kernel code, or a kernel override's (compiler/kernel-overrides, applied after this pass);
 //   2. emits, just before the first Elm definition, the kernel files Eco/Kernel/<Home>.js of the kernel
 //      directories that those stubs need and every Eco kernel they import, dependencies first, rendered the
 //      way eco's JS backend renders a kernel in development mode (Compiler.Parse.Kernel,
@@ -21,8 +25,9 @@
 //          `$k<n>`, numbered per file in order of first use; `__<digit>name` is an enumeration number,
 //          numbered per file and per digit; `__DEBUG` disappears and `__PROD` is `_UNUSED`;
 //   3. fails, changing nothing, if a stub is left (a reachable kernel reference with no listed stub), if a
-//      linked name or an elm/core kernel name a linked kernel imports is not defined, if a kernel home is
-//      in two kernel directories, or if the kernels were already linked.
+//      linked name, an elm/core kernel name a linked kernel imports, or the elm/core kernel name of an
+//      `Elm.Kernel` stub is not defined (the last also by the overrides), if a kernel home is in two kernel
+//      directories, or if the kernels were already linked.
 // Kernels the program does not reach are not linked.
 "use strict";
 
@@ -171,8 +176,10 @@ function definedIn(text, name) {
 }
 
 // Returns `output` with the Eco kernels linked, or throws LinkError. `entries` are the kernels.json
-// entries ({ global, home, fn, package? }); `kernelDirs` the directories holding Eco/Kernel/<Home>.js files.
-function link(output, entries, kernelDirs) {
+// entries ({ global, home, fn, package?, author? }); `kernelDirs` the directories holding
+// Eco/Kernel/<Home>.js files; `overrides` the kernel overrides (kernel-overrides-lib.js `load`) that
+// post-process-stock-elm.js applies next, whose bodies may define an `Elm.Kernel` stub's name.
+function link(output, entries, kernelDirs, overrides = []) {
     const lines = output.split("\n");
     if (lines.includes(MARKER)) throw new LinkError("the Eco kernels are already linked (the marker line is there)");
     const files = kernelFiles(kernelDirs);
@@ -188,6 +195,10 @@ function link(output, entries, kernelDirs) {
             throw new LinkError(err.message);
         }
         if (span === null) continue;
+        if (e.author === "Elm") {
+            replacements.push([span, `var ${e.global} = _${e.home}_${e.fn};`, e]);
+            continue;
+        }
         replacements.push([span, `var ${e.global} = _Eco_${e.home}_${e.fn};`, e]);
         homes.add(e.home);
     }
@@ -217,10 +228,15 @@ function link(output, entries, kernelDirs) {
         block.push(...text.replace(/\n+$/, "").split("\n"));
     }
     const kernelText = block.join("\n");
+    const overrideText = overrides.map((o) => o.body).join("\n");
     for (const [, text, e] of replacements) {
-        const name = text.match(/= (_Eco_\w+);$/)[1];
-        if (!definedIn(kernelText, name)) {
-            const pkg = e.package ? ` (${e.package})` : "";
+        const name = text.match(/= (_\w+);$/)[1];
+        const pkg = e.package ? ` (${e.package})` : "";
+        if (e.author === "Elm") {
+            if (!definedIn(stockKernelText, name) && !definedIn(overrideText, name)) {
+                throw new LinkError(`${name}${pkg} is defined neither by the output's elm/core kernel code nor by a kernel override`);
+            }
+        } else if (!definedIn(kernelText, name)) {
             throw new LinkError(`${name}${pkg} is not defined by the linked kernels (${order.join(", ")})`);
         }
     }

@@ -40,7 +40,8 @@ function postProcess(text, generatedDir, kernelDirs = KERNEL_DIRS, overridesDir 
     const listing = path.join(generatedDir, "kernels.json");
     if (!fs.existsSync(listing)) throw new LinkError(`no ${listing}; build the guida target, which generates it`);
     const entries = JSON.parse(fs.readFileSync(listing, "utf8"));
-    return apply(link(text, entries, kernelDirs), lib.load(overridesDir));
+    const overrides = lib.load(overridesDir);
+    return apply(link(text, entries, kernelDirs, overrides), overrides);
 }
 
 // Post-processes the file `file` in place. Returns an exit status, printing any error.

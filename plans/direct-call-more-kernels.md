@@ -7,9 +7,12 @@ updated: 2026-11-30
 
 PR #22 (eco-lang/eco-compiler, commit "Call fold steps through DirectCall in String and Array
 folds") added `Elm::DirectCall` (`elm-kernel-cpp/src/DirectCall.hpp`) and used it in
-`String.foldl`/`foldr` and `JsArray.foldl`/`foldr`. It measured 31 → 4 ms for `String.foldl` and
-35 → 6 ms for `Array.foldl` over 1M elements with an Int accumulator. This plan applies it to the
-other kernels that call **one closure many times within a single kernel call**.
+`String.foldl`/`foldr` and `JsArray.foldl`/`foldr`. It measured 31 → 4 ms for `String.foldl` and 35
+→ 6 ms for `Array.foldl` over 1M elements with an Int accumulator. This plan applies it to the other
+kernels that call **one closure many times within a single kernel call**: String
+`map`/`filter`/`any`/`all`, the JsArray builders (which eco/system's SeqDict and Kv also use),
+`List.sortWith`/`sortBy`, `List.map2`–`map5`, `Regex.replace`, and Json decoder callbacks under a
+collection decoder.
 
 Depends on PR #22 being merged.
 
@@ -45,11 +48,18 @@ a loop, gains nothing from `DirectCall` alone.
 | D | `List.sortBy` | `core/ListExports.cpp:741` | n (key extraction) | `callUnaryClosure` → `eco_apply_closure` | High, plus an unboxed-key bonus (§3 D) |
 | E | `List.map2`–`map5` (+ kind variants) | `core/ListExports.cpp:~380–410` (`listMap2`…) | one per element | builds a layout per element, `eco_apply_closure_eval` | Medium; 2–5 args, often the array path, not `sat` |
 | F | `Regex.replace` | `regex/RegexExports.cpp:427` | one per match | `eco_apply_closure` | Low; each call builds a Match record and a String. Measure first. |
+| G | `Json.Decode` `map`–`map8` and `andThen` callbacks under `list`, `array`, `dict`/`keyValuePairs` (run by `Json.run` / `runOnString`) | `json/JsonExports.cpp:1237–1465` (loops), `:1475–1620` (callback calls) | one per element, for the element decoder's callback | `eco_apply_closure`, boxed args | Medium–high: `list (map3 Record ...)` is the commonest decoder shape; hoisting saves the per-call derivation |
 
 **Not candidates** (one call per kernel invocation, or a different closure each call):
 `Parser.isSubChar` (`parser/ParserExports.cpp:162`; elm/parser loops in Elm), `Json.addEntry`
-(`json/JsonExports.cpp:2556`; called per element from an Elm fold), `Bytes.decode`,
-`TaskEffectManager`, `Scheduler`, `VirtualDom` `applyNow`, the HTTP and Time effect managers.
+(`json/JsonExports.cpp:2556`; called per element from an Elm fold), `Bytes.decode` (one
+decoder call per kernel call; its loops, `Decode.loop` and `andThen` chains, run in compiled Elm),
+`VirtualDom` `applyNow` (one view call), a `Json.Decode.map`/`andThen` that is not under a
+`list`/`array`/`keyValuePairs` decoder (one call per decode), and everything event-driven:
+`TaskEffectManager`, `Scheduler` (`update`, `Task.andThen`), port and `Cmd`/`Sub.map` taggers, the
+HTTP and Time effect managers, the eco/system managers' taggers, `Stream.custom`'s step action and
+WebSocket's `fromWire`/`toWire`. Those run once per event, from a different kernel call each time,
+so there is no loop to amortize over.
 
 Getting the parser case would need a new kernel that runs the whole `chompWhile` loop natively,
 which changes elm/parser's kernel surface. That is a separate plan, not this one (§7).
@@ -105,17 +115,48 @@ converted as in B. The result is appended with the same `appendClosureResult` lo
 **F. Regex.replace.** Only if W-bench shows the call overhead is ≥ 10 % of a replace-heavy
 benchmark. Otherwise drop it and record the number.
 
+**G. Json decoder callbacks under a collection.** `runDecoder` is a recursive interpreter, and the
+callback lives in the element decoder (`DEC_MAP1`…`DEC_MAP8`: `values[0]`; `DEC_ANDTHEN`: its
+callback slot), so the same closure is applied once per element of the enclosing `DEC_LIST`,
+`DEC_ARRAY` or `DEC_KEYVALUE` loop. Hoist it:
+
+- In each of those three loops (both `DEC_LIST` paths, chunked and cons), when the element decoder's
+  ctor is `DEC_MAP1`…`DEC_MAP8` or `DEC_ANDTHEN`, root its callback in a local `HPointer` and
+  construct a `DirectCall` on it (nargs = the map's arity, 1 for `andThen`) before the loop.
+- Pass it down with a new `runDecoder(decoderHP, jval, DirectCall* hoisted)` overload (default
+  null), used only for the element decoder itself; nested decoders get null, and an inner
+  collection hoists its own. The `MAPn`/`ANDTHEN` cases call `hoisted->call` when `hoisted &&
+  hoisted->ok()`, else `eco_apply_closure` as now.
+- Arguments are decoded values, always boxed. Fit: for each `argKind(i)` ≠ 0, `DirectCall::unbox`
+  the boxed value (a record constructor with Int/Float fields wants them raw). The result must be
+  boxed for `makeOk`: `DirectCall::box` it when `resultKind()` ≠ 0. For `andThen` the result is a
+  decoder (kind 0).
+- Root rule: the `DirectCall` is constructed after the loop's own `StackRootGuard`s/ranges and is
+  destroyed before they pop (LIFO). The `DEC_ARRAY` and `DEC_KEYVALUE` loops restore with
+  `rs.restoreStackRangePoint(saved)`, including on early `return`s: the `DirectCall` must be
+  destroyed **before** those restores (scope it in a block that ends before them, or restore after
+  its destructor), otherwise the restore pops its range and its destructor releases a stale mark.
+- The `MAPn` case's per-sub-decoder re-push of `results` stays; `DirectCall` roots only what it is
+  passed at call time.
+- `map4`…`map8` exceed `sat`'s 3-argument limit and take the array path, which still drops the
+  per-call layout derivation. `Json.Decode.Pipeline`-style decoders (`andThen`/`map2` chains) mostly
+  hit `map2`, which is `sat`-eligible.
+
+Gain is bounded by the JSON tree walk itself; measure on W0's JSON case and keep G only if the
+decode of a 100k-element `list (map5 ...)` improves by ≥ 5 %.
+
 ## 4. Shared groundwork (W0)
 
 - Fix `DirectCall.hpp`'s header comment (it names `List.map`/`List.foldl`).
 - Add, if two or more packages need them, small helpers to `DirectCall.hpp`:
   `bool argsFit(std::initializer_list<uint32_t> kinds)`, and a `convertArg(word, haveKind,
   wantKind)` that boxes or unboxes. These only refactor what B and E would otherwise duplicate.
-- A benchmark program, `test/stress-elm` style, or a standalone Elm `main` under the scratch
-  area (whichever the earlier PR's numbers came from; ask the PR author if unknown). One case
-  per candidate, 1M elements, with closures of each kind (Int, Float, Char, boxed accumulator/
-  result), run natively in the `build` preset (asserts on, no validation) and recorded before
-  any package lands.
+- A benchmark program, `test/stress-elm` style, or a standalone Elm `main` under the scratch area
+  (whichever the earlier PR's numbers came from; ask the PR author if unknown). One case per
+  candidate, 1M elements, with closures of each kind (Int, Float, Char, boxed accumulator/result),
+  plus a JSON case (a 100k-element array of 5-field objects decoded with `list (map5 Record ...)`,
+  and `array`/`dict` of `map2`), run natively in the `build` preset (asserts on, no validation) and
+  recorded before any package lands.
 
 ## 5. Work packages
 
@@ -140,6 +181,7 @@ kernel file:
 | W5 | D2: raw-key sort for unboxed keys | W4 |
 | W6 | E: List.map2–map5 | W0 (+ W2's conversion helper) |
 | W7 | F: Regex.replace, only if the measurement justifies it | W0 |
+| W8 | G: hoisted `DirectCall` for Json decoder callbacks under `list`/`array`/`keyValuePairs` | W0 |
 
 W1–W4 are independent and can land in any order. W1 and W2 are the lowest risk, since they use the
 same files and pattern as PR #22; do them first.
@@ -159,6 +201,11 @@ For every converted kernel, an Elm test in `test/elm-core/src/` (some may alread
   under the GC-stress configuration used by `test/stress-elm`, so a missed root shows up;
 - for sort: stability (equal keys keep order), and for D2 Float keys including `NaN`, `-0.0` and
   `0.0`, compared against the JS runner's output.
+- for G: `list`, `array` and `dict` of `map`…`map8` with a record constructor taking Int, Float and
+  String fields; `andThen` under a `list`; a list whose element decoder fails part way (the
+  `firstFailingElement` / `wrapIndex` paths must still report the same error); nested collections
+  (`list (field "xs" (list (map2 ...)))`), so an inner hoist nests inside an outer one; and both
+  `DEC_LIST` paths, chunked (`eco_g_list_chunks`) and cons.
 
 Every test runs under both the native and the JS runner (`-- CHECK:` lines), so native results are
 compared with elm/core's.
@@ -168,8 +215,9 @@ compared with elm/core's.
 - A native `chompWhile`/`chompUntil` kernel for elm/parser (the one-closure-per-kernel-call case
   of §2). This is a bigger change, since it adds a kernel to elm/parser's surface, so it gets its
   own plan if the parser benchmark shows `isSubChar` call overhead is significant.
-- Teaching `DirectCall` to handle unsaturated multi-stage closures by pre-applying the earlier stages
-  once. Do it only if the tests in §6 show partially applied comparators are common in real code.
+- Teaching `DirectCall` to handle unsaturated multi-stage closures by pre-applying the earlier
+  stages once. Do it only if the tests in §6 show partially applied comparators are common in real
+  code.
 - Float arguments on the `sat` path (needs the FP-register calling convention; `DirectCall` uses
   only integer registers today).
 
