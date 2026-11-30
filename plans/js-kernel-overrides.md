@@ -107,6 +107,7 @@ Directory `compiler/kernel-overrides/`, one file per override, named `<Name>.js`
 | `MVarStash.js`, `MVarUnstashing.js`, `MVarUnstashingTaken.js` | value; `group mvar-stash` | `R`'s `replaceDefinition` texts for `stash`, `unstashing`, `unstashingTaken` (expand `unstashingDefinition(name, taken)` into two literal files) |
 | `HashedDebug.js` (added 2026-11-25, plans/hashed-values-and-hash-consing.md) | kernel; `requires Elm.Kernel.Debug`, `requires Eco.Kernel.FNV`; `package elm/core 1.0.5` | rebinds `_Debug_toAnsiString` so that eco/system's `Hash.Hashed` (the JS kernel's `{ $: 'Hashed_elm_builtin', a, b }`) prints as its value `b`, as natively |
 | `BytesEquality.js` (added 2026-11-30, JS/native parity of `Hash.hashed`) | kernel; `requires Elm.Kernel.Bytes`, `requires Elm.Kernel.Utils`; `package elm/core 1.0.5` | rebinds `_Utils_eqHelp` (wrapping whatever is bound, SeqDictEquality.js's wrapper included) so that `==` compares Bytes (DataViews) by content, as natively; eco/system's FNV.js hashes them by content too |
+| `FlatArrayEquality.js` (added 2026-11-30, eco/system's `FlatArray`) | kernel; `requires Elm.Kernel.JsArray`, `requires Elm.Kernel.Utils`; `package elm/core 1.0.5` | rebinds `_Utils_eqHelp` (wrapping whatever is bound) so that `==` finds two JS arrays of different lengths unequal, as natively; stock elm/core walks only the first operand's keys, so a `FlatArray` equalled any longer one it is a prefix of; elm/core's Arrays compare their length first, so they are unaffected |
 
 ## 3. eco's JS backend
 

@@ -59,6 +59,12 @@ an HTTP client, use [elm/http](https://package.elm-lang.org/packages/elm/http/la
   Removing an entry leaves a hole in the insertion-order `Array`, so the compiler gives
   `SeqDict_elm_builtin` a reserved constructor tag (0xFFFB natively, -3 in JavaScript) and `==`
   compares two SeqDicts by their entries in insertion order on both backends.
+- `FlatArray`: an immutable array kept in one flat heap array (the elements side by side, an Int,
+  Float or Char array's unboxed), for data that is built once and then read: `get` is a bounds check
+  and one load where elm/core's `Array` walks a tree. Nothing changes one in place, so it has no `set`
+  or `push`; every function that returns a `FlatArray` copies it. It is a `JsArray` underneath (a
+  JavaScript array in a JS build, where `compiler/kernel-overrides/FlatArrayEquality.js` makes `==`
+  compare lengths, as natively).
 - `Hash`: `Hash.hashed` makes a value that carries its hash, by content as `==` compares it
   (`FNV.hash` underneath: `src/eco-system/FNV/FNVExports.cpp`, and `src/Eco/Kernel/FNV.js` in
   JavaScript), so that hashing it again, or anything built from it, walks nothing. The hash itself is

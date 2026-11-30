@@ -26,6 +26,7 @@
         "Html.Dom",
         "SeqDict",
         "SeqSet",
+        "FlatArray",
         "Kv",
         "Hash",
         "HashedDict",
