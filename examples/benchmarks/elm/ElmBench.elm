@@ -73,6 +73,8 @@ import SpectralNorm
 import StringBuild
 import StringCallbacks
 import StringCompare
+import StringInPlace
+import StringSearch
 import Sudoku
 import TypeKeys
 import UnicodeString
@@ -349,6 +351,54 @@ bench name =
 
         "string-compare-prefix" ->
             Just StringCompare.benchComparePrefix
+
+        "string-search-contains-flat" ->
+            Just (StringSearch.benchContains StringSearch.Flat)
+
+        "string-search-contains-utf8" ->
+            Just (StringSearch.benchContains StringSearch.Utf8)
+
+        "string-search-contains-rope" ->
+            Just (StringSearch.benchContains StringSearch.Rope)
+
+        "string-search-indexes-flat" ->
+            Just (StringSearch.benchIndexes StringSearch.Flat)
+
+        "string-search-indexes-utf8" ->
+            Just (StringSearch.benchIndexes StringSearch.Utf8)
+
+        "string-search-indexes-rope" ->
+            Just (StringSearch.benchIndexes StringSearch.Rope)
+
+        "string-search-split-flat" ->
+            Just (StringSearch.benchSplit StringSearch.Flat)
+
+        "string-search-split-utf8" ->
+            Just (StringSearch.benchSplit StringSearch.Utf8)
+
+        "string-search-split-rope" ->
+            Just (StringSearch.benchSplit StringSearch.Rope)
+
+        "string-search-affix-flat" ->
+            Just (StringSearch.benchAffix StringSearch.Flat)
+
+        "string-search-affix-utf8" ->
+            Just (StringSearch.benchAffix StringSearch.Utf8)
+
+        "string-search-affix-rope" ->
+            Just (StringSearch.benchAffix StringSearch.Rope)
+
+        "string-search-rope-tiny-leaves" ->
+            Just StringSearch.benchRopeTinyLeaves
+
+        "string-html-scan" ->
+            Just StringSearch.benchHtmlScan
+
+        "string-slice-walk" ->
+            Just StringInPlace.benchSliceWalk
+
+        "string-eq-mixed" ->
+            Just StringInPlace.benchEqMixed
 
         _ ->
             Nothing

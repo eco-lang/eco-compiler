@@ -37,7 +37,10 @@ Each workload checks itself as strongly as it can, at whatever size it runs:
   size and coordinate sums), kernel-callbacks (closed forms and a `List.foldl` recount) and
   hot-lambda (a closed form), and ctor-wrapper, ctor-maybe, ctor-step, ctor-tokens, ctor-sret and
   ctor-known (the same figure computed with `Int`s only), string-eq-prefix, string-eq-same and
-  string-compare-prefix (the pair counts, and the sorted keys against the keys built in order), and
+  string-compare-prefix (the pair counts, and the sorted keys against the keys built in order), the
+  string-search-* workloads and string-html-scan (every position, part length and answer computed
+  from the generator, which places every match), string-slice-walk (every chunk's tail and the count
+  of `|` from the generator), string-eq-mixed (the answers the texts were built to give), and
   the seqdict-* and seqset-* workloads (each module's documentation says how). spectral-norm must lie within `6 / n^3` of its limit (a bound
   measured with a C program from 1 to 5,500).
 - Exactly against a table that covers every feasible size: fannkuch-redux (1-12 items, from the
@@ -81,7 +84,15 @@ the figure to watch: bytes-static and bytes-dynamic, and list-walk-map and list-
 built by `List.map` against an equal one built by `List.take`). decoded-snapshot is mostly
 about its peak RSS. string-eq-prefix, string-eq-same, string-compare-prefix and their SeqDict
 counterparts (seqdict-prefixkey, seqdict-prefixkey-fresh, seqdict-collide) compare and hash long
-Strings that share a long prefix, the worst case for both. seqdict-multi-lookup uses one type-tree key in several
+Strings that share a long prefix, the worst case for both. The string-search-* workloads come in
+threes, one per form eco can keep the haystack in: `-flat` (one UTF-16 String), `-utf8` (ASCII
+decoded from Bytes) and `-rope` (built by `++`, a tree of chunks); the same search on the three
+shows what each form costs, and string-search-rope-tiny-leaves is a rope's worst case. Together with
+string-html-scan, string-slice-walk and string-eq-mixed they measure the String operations eco does
+without copying (plans/string-rope-search-in-place.md, W0). The string-search-contains-* workloads
+and string-html-scan are sized by eco native's rope case, which took seconds per round before that
+plan (a rope's `contains` read it one `charAt` at a time), so on the official compiler's JavaScript
+they take less than the usual 200 ms. seqdict-multi-lookup uses one type-tree key in several
 SeqDict operations per function, the case where the compiler can hash a key once. The seqdict-* and seqset-* workloads exercise eco/system's `SeqDict` and
 `SeqSet`, which the official compiler cannot build, so they run on eco's two backends only and
 their elm column shows `-`; where one mirrors a portable workload (seqdict-int and dict-int,

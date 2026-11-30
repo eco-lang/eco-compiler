@@ -106,6 +106,8 @@ import Stream
 import StringBuild
 import StringCallbacks
 import StringCompare
+import StringInPlace
+import StringSearch
 import Sudoku
 import System
 import Task exposing (Task)
@@ -228,6 +230,22 @@ portableWorkloads =
     , Workload "string-eq-prefix" "== of 2,000 distinct 4,000-character keys sharing all but their last 6, size rounds" StringCompare.benchEqPrefix 400 Nothing
     , Workload "string-eq-same" "== of the same keys with equal copies, size rounds" StringCompare.benchEqSame 300 Nothing
     , Workload "string-compare-prefix" "List.sort of size 2,000-character keys sharing all but their last 6" StringCompare.benchComparePrefix 30000 Nothing
+    , Workload "string-search-contains-flat" "String.contains of 4 needles (early, late, absent) in a 1 Mi-unit haystack, size rounds, a UTF-16 String" (StringSearch.benchContains StringSearch.Flat) 4 Nothing
+    , Workload "string-search-contains-utf8" "String.contains of 4 needles (early, late, absent) in a 1 Mi-unit haystack, size rounds, a UTF-8 String" (StringSearch.benchContains StringSearch.Utf8) 4 Nothing
+    , Workload "string-search-contains-rope" "String.contains of 4 needles (early, late, absent) in a 1 Mi-unit haystack, size rounds, a rope of 4 Ki-unit chunks" (StringSearch.benchContains StringSearch.Rope) 4 Nothing
+    , Workload "string-search-indexes-flat" "String.indexes of 4 needles (1-8 units) in a 1 Mi-unit haystack, size rounds, a UTF-16 String" (StringSearch.benchIndexes StringSearch.Flat) 100 Nothing
+    , Workload "string-search-indexes-utf8" "String.indexes of 4 needles (1-8 units) in a 1 Mi-unit haystack, size rounds, a UTF-8 String" (StringSearch.benchIndexes StringSearch.Utf8) 100 Nothing
+    , Workload "string-search-indexes-rope" "String.indexes of 4 needles (1-8 units) in a 1 Mi-unit haystack, size rounds, a rope of 4 Ki-unit chunks" (StringSearch.benchIndexes StringSearch.Rope) 100 Nothing
+    , Workload "string-search-split-flat" "String.split on | of a 1 Mi-unit haystack, size rounds, a UTF-16 String" (StringSearch.benchSplit StringSearch.Flat) 100 Nothing
+    , Workload "string-search-split-utf8" "String.split on | of a 1 Mi-unit haystack, size rounds, a UTF-8 String" (StringSearch.benchSplit StringSearch.Utf8) 100 Nothing
+    , Workload "string-search-split-rope" "String.split on | of a 1 Mi-unit haystack, size rounds, a rope of 4 Ki-unit chunks" (StringSearch.benchSplit StringSearch.Rope) 100 Nothing
+    , Workload "string-search-affix-flat" "startsWith/endsWith with 16- and 1,024-unit affixes on a 1 Mi-unit haystack, size rounds, a UTF-16 String" (StringSearch.benchAffix StringSearch.Flat) 200 Nothing
+    , Workload "string-search-affix-utf8" "startsWith/endsWith with 16- and 1,024-unit affixes on a 1 Mi-unit haystack, size rounds, a UTF-8 String" (StringSearch.benchAffix StringSearch.Utf8) 200 Nothing
+    , Workload "string-search-affix-rope" "startsWith/endsWith with 16- and 1,024-unit affixes on a 1 Mi-unit haystack, size rounds, a rope of 4 Ki-unit chunks" (StringSearch.benchAffix StringSearch.Rope) 200 Nothing
+    , Workload "string-search-rope-tiny-leaves" "String.indexes and contains on a 1 Mi-unit rope of 16,384 64-unit chunks, size rounds" StringSearch.benchRopeTinyLeaves 60 Nothing
+    , Workload "string-html-scan" "indexes, split, startsWith and contains over a page of 8,000 elements built by ++, size rounds" StringSearch.benchHtmlScan 2 Nothing
+    , Workload "string-slice-walk" "walk a 256 Ki-unit String by left/dropLeft, slice and uncons, size rounds" StringInPlace.benchSliceWalk 600 Nothing
+    , Workload "string-eq-mixed" "== and compare of a 1 Mi-unit text as a rope, UTF-8 and a slice, size rounds" StringInPlace.benchEqMixed 10 Nothing
     ]
 
 
