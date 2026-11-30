@@ -1,5 +1,5 @@
 ---
-status: not-started
+status: done
 updated: 2026-11-30
 ---
 
@@ -269,54 +269,128 @@ form of `split`'s result.
 ### W0 baseline (2026-11-30)
 
 `examples/benchmarks/run.mjs`, 3 warm-up and 11 timed runs, each workload and backend in a process of
-its own; medians in ms, peak RSS in MiB. The tree is the rebased branch with PR #22 (runtime libraries
+its own; medians in ms, peak RSS in MiB; saved as `local-dev/pre-string-rope-opt-bench.json`. The sizes were
+raised after a first recording, so that each workload takes about 200 ms natively as well as on the
+official compiler's JavaScript, except where the rope case forbids it (README). The tree is the rebased branch with PR #22 (runtime libraries
 rebuilt from it). `eco` was the Stage 1 compiler (`compiler/bin/index.js`) for JS and Stage 1 to MLIR,
 then `eco-boot-native`, for native, since no Stage 9 `eco` was built; the official `elm` is
 `build/toolchain/bin/elm`. All 22 workloads passed their checks on all three backends.
 
 | Workload | Size | elm JS | eco JS | eco native | Peak elm / native |
 |---|---|---|---|---|---|
-| `string-search-contains-flat` | 4 | 31 | 32 | 20 | 160.9 / 103.5 |
-| `string-search-contains-utf8` | 4 | 58 | 49 | 9 | 214.7 / 87.3 |
-| `string-search-contains-rope` | 4 | 6 | 6 | 6026 | 65.9 / 71.4 |
-| `string-search-indexes-flat` | 100 | 34 | 35 | 143 | 167.5 / 114 |
-| `string-search-indexes-utf8` | 100 | 59 | 52 | 51 | 209.5 / 98.1 |
-| `string-search-indexes-rope` | 100 | 11 | 10 | 257 | 89.3 / 83.6 |
-| `string-search-split-flat` | 100 | 31 | 31 | 52 | 169.5 / 272.6 |
-| `string-search-split-utf8` | 100 | 55 | 50 | 8 | 212.7 / 258.5 |
-| `string-search-split-rope` | 100 | 9 | 6 | 79 | 90 / 265.3 |
-| `string-search-affix-flat` | 200 | 308 | 307 | 15 | 160.9 / 115.9 |
-| `string-search-affix-utf8` | 200 | 334 | 325 | 5 | 209 / 95.7 |
-| `string-search-affix-rope` | 200 | 282 | 282 | 209 | 68.3 / 79.5 |
-| `string-search-rope-tiny-leaves` | 60 | 105 | 112 | 648 | 116.8 / 258 |
-| `string-html-scan` | 2 | 8 | 8 | 9034 | 98.9 / 247.2 |
-| `string-slice-walk` | 600 | 82 | 82 | 558 | 102.4 / 239.8 |
-| `string-eq-mixed` | 10 | 198 | 147 | 280 | 355.7 / 237 |
-| `string-append` | 300000 | 235 | 250 | 207 | 327.6 / 599 |
-| `string-join` | 300000 | 232 | 229 | 129 | 235.7 / 358.5 |
-| `string-concat` | 250000 | 242 | 244 | 115 | 303.2 / 343.1 |
-| `string-eq-prefix` | 400 | 164 | 173 | 10 | 154.8 / 219.4 |
-| `string-eq-same` | 300 | 184 | 183 | 169 | 201.9 / 267.5 |
-| `string-compare-prefix` | 30000 | 142 | 139 | 89 | 499.5 / 1454 |
+| `string-search-contains-flat` | 40 | 79 | 80 | 64 | 160.4 / 103.7 |
+| `string-search-contains-utf8` | 100 | 187 | 176 | 121 | 218.8 / 87.1 |
+| `string-search-contains-rope` | 4 | 6 | 6 | 6024 | 66.6 / 71.3 |
+| `string-search-indexes-flat` | 600 | 79 | 83 | 796 | 188 / 274.8 |
+| `string-search-indexes-utf8` | 600 | 102 | 98 | 282 | 212.2 / 260.5 |
+| `string-search-indexes-rope` | 600 | 52 | 52 | 1509 | 99.1 / 248.7 |
+| `string-search-split-flat` | 600 | 55 | 57 | 233 | 187.2 / 249.9 |
+| `string-search-split-utf8` | 2500 | 168 | 167 | 87 | 262.1 / 245.6 |
+| `string-search-split-rope` | 600 | 30 | 31 | 440 | 98.3 / 265.5 |
+| `string-search-affix-flat` | 3000 | 4246 | 4243 | 20 | 163.8 / 259.4 |
+| `string-search-affix-utf8` | 8000 | 11294 | 11287 | 13 | 151.2 / 245.7 |
+| `string-search-affix-rope` | 200 | 282 | 282 | 210 | 69.6 / 79.5 |
+| `string-search-rope-tiny-leaves` | 60 | 105 | 110 | 662 | 117.2 / 258.1 |
+| `string-html-scan` | 2 | 8 | 8 | 9042 | 100 / 247 |
+| `string-slice-walk` | 600 | 82 | 83 | 553 | 102.5 / 239.6 |
+| `string-eq-mixed` | 10 | 203 | 149 | 280 | 371.5 / 236.9 |
+| `string-append` | 300000 | 244 | 236 | 209 | 308.7 / 598 |
+| `string-join` | 300000 | 233 | 231 | 129 | 241.3 / 359 |
+| `string-concat` | 250000 | 246 | 243 | 114 | 281.6 / 343 |
+| `string-eq-prefix` | 400 | 167 | 171 | 10 | 155.2 / 219.1 |
+| `string-eq-same` | 300 | 193 | 192 | 169 | 201.5 / 267.5 |
+| `string-compare-prefix` | 30000 | 145 | 140 | 90 | 557.4 / 1456.4 |
 
 Forms seen: the `-utf8` workloads widen no unit (`Widened code units: 0` in the GC statistics), so
 they run on PR #22's UTF-8 paths. The `-rope` workloads, `string-search-rope-tiny-leaves` and
 `string-html-scan` show the rope paths' costs (below); W1's census will confirm the forms directly.
 
-What the baseline shows, natively:
+What the baseline shows, natively (per round: median / size):
 
 - **Rope `contains` is the outlier:** 1.5 s per round of four calls on a 1 Mi-unit rope, against
-  5 ms flat and 2 ms UTF-8, and `string-html-scan` takes 4.5 s per round against 4 ms in the official
-  compiler's JavaScript. The `charAt` loop of §2.4 is the whole cost.
-- **Rope `indexes`, `split` and affixes** cost 1.5-40x their flat or UTF-8 twins (the copies and `charAt` loops of §1),
-  and the tiny-leaves rope 11 ms per round.
-- **A UTF-16 haystack searches slower than UTF-8:** `indexes` 1.4 ms per round flat against
-  0.5 ms UTF-8, `split` 0.5 ms against 0.08 ms. Not this plan's subject; noted for later.
-- **Outside search:** `string-slice-walk` (558 ms native against 82 ms JS) and `string-eq-mixed`
-  (280 against 198) are slower natively than in JavaScript; also not this plan's subject.
-- Several workloads take less than 200 ms on the official compiler's JavaScript at these sizes,
-  because V8's search is fast once warm: the `contains` ones and `string-html-scan` by design
-  (README), and `-indexes`/`-split` flat and UTF-8 too. Their sizes stay as they are, so later runs
-  compare with this baseline.
+  1.6 ms flat and 1.2 ms UTF-8, and `string-html-scan` takes 4.5 s per round against 4 ms in the
+  official compiler's JavaScript. The `charAt` loop of §2.4 is the whole cost.
+- **Rope `indexes`, `split` and affixes** cost 2-650x their flat or UTF-8 twins (the copies and
+  `charAt` loops of §1): `indexes` 2.5 ms per round against 1.3 flat and 0.5 UTF-8, `split` 0.7 against
+  0.4 and 0.03, affixes 1.05 ms against 0.007 and 0.002. The tiny-leaves rope takes 11 ms per round.
+- **A UTF-16 haystack searches slower than UTF-8** (`indexes` 1.3 against 0.5 ms, `split` 0.4 against
+  0.03): not this plan's subject; noted for later.
+- **Outside search:** `string-slice-walk` (553 ms native against 82 ms JS) and `string-eq-mixed`
+  (280 against 203) are slower natively than in JavaScript; also not this plan's subject.
+- **Still short of 200 ms natively:** `-affix-flat` (20 ms), `-affix-utf8` (13 ms) and
+  `-contains-flat` (64 ms), whose per-round costs were overestimated; their JavaScript times (4.2 s and
+  11.3 s for the affixes: elm/core's `startsWith` is `indexOf(sub) === 0`, which scans the whole
+  haystack on a mismatch) stop them growing. They time paths this plan does not change.
 
-(W1 and W5 fill in the rest.)
+### W1 census (2026-11-30)
+
+`ECO_STRING_SEARCH_CENSUS=1`, calls (rope haystack / rope needle):
+
+| Run | contains | startsWith | endsWith | indexes | split |
+|---|---|---|---|---|---|
+| compiler self-compile (Stage 9 `eco`, `--no-cache`) | 64,694 (0 / 0) | 757,010 (0 / 0) | 20,301 (0 / 0) | 2,875,121 (0 / 0) | 200,302 (0 / 0) |
+| `string-html-scan`, one round | 2 (2 / 0) | 64,007 (0 / 0) | 0 | 2 (1 / 0) | 3 (1 / 0) |
+
+The compiler never searches a rope, so this plan does not speed up the self-compile; a parser over text
+built by appending does (`string-html-scan`). The exit rule of W1 (stop if both show about zero) does
+not apply.
+
+### W5 results (2026-11-30)
+
+The same protocol as the W0 baseline, on the tree the full gate passed; saved as
+`local-dev/post-string-rope-opt-bench.json`. Native medians in ms. All 22 workloads pass on all
+three backends; the JavaScript times do not change.
+
+| Workload | Size | Before | After | Change |
+|---|---|---|---|---|
+| `string-search-contains-flat` | 40 | 64 | 64 | +0 % |
+| `string-search-contains-utf8` | 100 | 121 | 121 | +0 % |
+| `string-search-contains-rope` | 4 | 6024 | 6 | -100 % |
+| `string-search-indexes-flat` | 600 | 796 | 811 | +2 % |
+| `string-search-indexes-utf8` | 600 | 282 | 285 | +1 % |
+| `string-search-indexes-rope` | 600 | 1509 | 287 | -81 % |
+| `string-search-split-flat` | 600 | 233 | 253 | +9 % |
+| `string-search-split-utf8` | 2500 | 87 | 87 | +0 % |
+| `string-search-split-rope` | 600 | 440 | 160 | -64 % |
+| `string-search-affix-flat` | 3000 | 20 | 20 | +0 % |
+| `string-search-affix-utf8` | 8000 | 13 | 13 | +0 % |
+| `string-search-affix-rope` | 200 | 210 | 2 | -99 % |
+| `string-search-rope-tiny-leaves` | 60 | 662 | 234 | -65 % |
+| `string-html-scan` | 2 | 9042 | 27 | -100 % |
+| `string-slice-walk` | 600 | 553 | 551 | -0 % |
+| `string-eq-mixed` | 10 | 280 | 278 | -1 % |
+| `string-append` | 300000 | 209 | 212 | +1 % |
+| `string-join` | 300000 | 129 | 130 | +1 % |
+| `string-concat` | 250000 | 114 | 114 | +0 % |
+| `string-eq-prefix` | 400 | 10 | 10 | +0 % |
+| `string-eq-same` | 300 | 169 | 169 | +0 % |
+| `string-compare-prefix` | 30000 | 90 | 93 | +3 % |
+
+- `string-search-split-flat`'s +9 % is noise: five more runs of the same binary gave medians of 227 to
+  260 ms. Every other flat, UTF-8 and non-search workload is within 3 %.
+- The first post-W4 run had `string-search-split-rope` at 7,577 ms (+1,622 %): `split`'s phase 2 cut
+  each part from the rope with `slice()`, and `slice()` copied a short range of a rope by reading every
+  segment before it, so splitting a long rope into many parts was quadratic (and so was
+  `string-html-scan`, at 3,192 ms). Two fixes, both in W4's commit: `split` slices a part from the leaf
+  that holds it (`collectRopeLeaves`), and `slice()`'s short-range rope path seeks with
+  `forEachSegmentFrom` instead of skipping segments from the start, which helps every `String.slice`,
+  `left` and `dropLeft` of a rope too.
+
+## 7. Implementation notes (2026-11-30)
+
+- **W1:** the census is env-gated (`ECO_STRING_SEARCH_CENSUS=1`) and printed at exit, as the
+  value-hash String census is, rather than a `GC_STATS` counter. Its `std::atexit` fired the TLA+
+  canary's `F.atexit` pin; M6's MAPPING.md and AUDIT.md record it (no model change), and the manifest
+  was updated.
+- **W2:** `forEachSegmentEx` is unchanged; the early stop lives in the new `forEachSegmentFrom`, whose
+  callbacks may return `bool`, and which every new path uses.
+- **W4:** the Elm E2E test is `test/elm-conformance/src/StringRopeSearchTest.elm`, so that both the
+  native and the JavaScript runner check it (its CHECK lines were recorded from JavaScript, i.e.
+  elm/core). The `UTF8_WIDEN_INDEXES` and `UTF8_WIDEN_SPLIT_MIXED` counters no longer count anything:
+  no search path copies a UTF-8 operand now.
+- **W5:** no separate 64/1,024/16,384-leaf microbenchmark; `-rope` (about 225 leaves) and
+  `string-search-rope-tiny-leaves` (about 14,000) cover the range.
+- **Tests:** `test/allocator/StringRopeSearchTest.cpp` (segment walk from an offset; 100,000
+  differential cases of the segmented search against a naive search of the flattened text; the five
+  operations and `slice` on random ropes). A negative control (the cross-segment window switched off)
+  fails on the first case.

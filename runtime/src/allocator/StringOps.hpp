@@ -57,6 +57,8 @@
 #include <cstdlib>
 #include <limits>
 #include <sstream>
+#include <string>
+#include <type_traits>
 #include <iomanip>
 #include <utility>
 #include <vector>
@@ -814,6 +816,220 @@ inline bool unitsEqual(const A* a, const B* b, size_t n) {
             if (static_cast<u16>(a[i]) != static_cast<u16>(b[i])) return false;
         return true;
     }
+}
+
+// Calls `u16cb(p, n)` for each UTF-16 segment and `u8cb(p, n)` for each UTF-8 segment of the units
+// [off, off + len) of `str`, in order, as `forEachSegmentEx` does for all of a String's units: the
+// first and the last segment are trimmed to the range, and a rope is entered only where a child
+// overlaps the range, so reaching `off` costs one walk down the rope. `off + len` must not exceed
+// the length of `str`. A callback may return `bool`, `false` to stop the walk; one that returns
+// nothing never stops it. Returns `false` when a callback stopped the walk, `true` otherwise.
+//
+// The pointers are valid as `forEachSegmentEx`'s are, and the callbacks must not allocate on the
+// Elm heap. A rope is walked with an explicit stack in C++ memory, so a deep rope uses no recursion.
+template <class F16, class F8>
+inline bool forEachSegmentFrom(void* str, size_t off, size_t len, F16&& u16cb, F8&& u8cb) {
+    if (!str || len == 0) return true;
+    const size_t end = off + len;
+    auto call = [](auto& cb, auto p, size_t n) -> bool {
+        if constexpr (std::is_void_v<decltype(cb(p, n))>) {
+            cb(p, n);
+            return true;
+        } else {
+            return cb(p, n);
+        }
+    };
+    // Calls the callback for the part of the non-rope form `o`, starting at unit `start` of `str`,
+    // that lies in the range.
+    auto leaf = [&](void* o, size_t start) -> bool {
+        Header* h = static_cast<Header*>(o);
+        const size_t lo = std::max(off, start);
+        const size_t hi = std::min(end, start + static_cast<size_t>(h->size));
+        if (lo >= hi) return true;
+        const size_t a = lo - start;
+        const size_t k = hi - lo;
+        switch (h->tag) {
+            case Tag_String:
+                return call(u16cb, static_cast<const u16*>(static_cast<ElmString*>(o)->chars) + a, k);
+            case Tag_LargeStringHeader:
+                return call(u16cb,
+                            static_cast<const u16*>(largeStringChars(static_cast<LargeStringHeader*>(o))) + a,
+                            k);
+            case Tag_StringSlice: {
+                ElmStringSlice* slc = static_cast<ElmStringSlice*>(o);
+                void* base = Allocator::resolveFast(slc->base);
+                if (!base) return true;
+                return call(u16cb, static_cast<const u16*>(flatStringChars(base) + slc->offset) + a, k);
+            }
+            case Tag_StringUtf8Leaf:
+            case Tag_StringUtf8View: {
+                auto pr = utf8Bytes(o);
+                if (!pr.first) return true;
+                return call(u8cb, pr.first + a, k);
+            }
+            default:
+                return true;
+        }
+    };
+    if (static_cast<Header*>(str)->tag != Tag_StringRope) return leaf(str, 0);
+
+    struct Item {
+        void* obj;
+        size_t start;
+    };
+    std::vector<Item> stack;
+    stack.reserve(32);
+    stack.push_back({str, 0});
+    while (!stack.empty()) {
+        Item it = stack.back();
+        stack.pop_back();
+        // Items come off the stack in order of their start, so nothing after this one is in range.
+        if (it.start >= end) break;
+        Header* h = static_cast<Header*>(it.obj);
+        if (h->tag != Tag_StringRope) {
+            if (!leaf(it.obj, it.start)) return false;
+            continue;
+        }
+        ElmStringRope* r = static_cast<ElmStringRope*>(it.obj);
+        void* leftObj = Allocator::resolveFast(r->left);
+        void* rightObj = Allocator::resolveFast(r->right);
+        const size_t leftLen = leftObj ? static_cast<Header*>(leftObj)->size : 0;
+        const size_t mid = it.start + leftLen;
+        if (rightObj && mid < end && it.start + h->size > off) stack.push_back({rightObj, mid});
+        if (leftObj && mid > off) stack.push_back({leftObj, it.start});
+    }
+    return true;
+}
+
+// A needle's units as one contiguous `UnitRun`: in place when the needle is contiguous
+// (`unitRun`), and otherwise (a rope) a UTF-16 copy that this object owns. Needles are short in
+// practice, so copying the rare rope needle keeps the searches' width dispatch to the haystack.
+// `run` points into the owned copy, so a `NeedleRun` is neither copied nor moved. Building one does
+// not allocate on the Elm heap; an in-place `run` is valid as `unitRun`'s is.
+struct NeedleRun {
+    UnitRun run;
+    std::u16string owned;
+
+    explicit NeedleRun(void* s) {
+        run = unitRun(s);
+        if (!run.ok() && s) {
+            owned = toStdU16String(s);
+            run.wide = reinterpret_cast<const u16*>(owned.data());
+            run.bytes = nullptr;
+            run.n = static_cast<u32>(owned.size());
+        }
+    }
+    NeedleRun(const NeedleRun&) = delete;
+    NeedleRun& operator=(const NeedleRun&) = delete;
+};
+
+// Calls `onMatch(i)` for each index `i` at which the `nd.n` units of `nd` occur in the haystack `hay`
+// of any form, in increasing order, and stops early when it returns false: the matches, order and
+// overlap rule that `forEachUnitMatch` gives on the haystack's units laid end to end, without
+// copying the haystack (plans/string-rope-search-in-place.md §2.2).
+//
+// The haystack is searched segment by segment. A match wholly inside a segment is found there; one
+// that spans segments is found in a window of the last `nd.n - 1` units seen (kept as UTF-16, so a
+// UTF-8 segment is widened by at most that many units) followed by the first `nd.n - 1` units of the
+// next segment. `nd` must be `ok()` (a `NeedleRun`'s is). Nothing allocates on the Elm heap; a
+// needle over 128 units puts the window in C++ memory.
+template <class F>
+inline void forEachUnitMatchSegmented(void* hay, const UnitRun& nd, bool overlapping, F&& onMatch) {
+    const size_t nn = nd.n;
+    if (nn == 0 || !hay) return;
+    const size_t hn = static_cast<Header*>(hay)->size;
+    if (nn > hn) return;
+    const size_t step = overlapping ? 1 : nn;
+    const size_t keep = nn - 1;  // The carry's capacity.
+
+    constexpr size_t kStack = 128;
+    u16 carryStack[kStack];
+    u16 windowStack[2 * kStack];
+    std::vector<u16> carryHeap, windowHeap;
+    u16* carry = carryStack;
+    u16* window = windowStack;
+    if (keep > kStack) {
+        carryHeap.resize(keep);
+        windowHeap.resize(2 * keep);
+        carry = carryHeap.data();
+        window = windowHeap.data();
+    }
+    size_t carryLen = 0;    // Units in `carry`: the last ones seen, at most `keep`.
+    size_t carryStart = 0;  // The index of `carry[0]` in the haystack.
+    size_t pos = 0;         // The index of the current segment's first unit.
+    size_t next = 0;        // The earliest index a match may start at.
+
+    auto needleAt = [&](size_t k) -> u16 { return nd.bytes ? nd.bytes[k] : nd.wide[k]; };
+
+    auto segment = [&](auto p, size_t k) -> bool {
+        // (a) Matches that start in the carry and end in this segment.
+        if (carryLen > 0) {
+            const size_t take = std::min(k, keep);
+            std::memcpy(window, carry, carryLen * sizeof(u16));
+            for (size_t i = 0; i < take; ++i) window[carryLen + i] = static_cast<u16>(p[i]);
+            const size_t wlen = carryLen + take;
+            for (size_t i = 0; i < carryLen && i + nn <= wlen; ++i) {
+                const size_t g = carryStart + i;
+                if (g < next) continue;
+                size_t j = 0;
+                while (j < nn && window[i + j] == needleAt(j)) ++j;
+                if (j == nn) {
+                    if (!onMatch(g)) return false;
+                    next = g + step;
+                }
+            }
+        }
+        // (b) Matches wholly inside this segment, from `next` on.
+        const size_t s0 = next > pos ? next - pos : 0;
+        bool go = true;
+        if (s0 < k) {
+            auto inSeg = [&](size_t j) {
+                const size_t g = pos + s0 + j;
+                next = g + step;
+                go = onMatch(g);
+                return go;
+            };
+            if (nd.bytes)
+                forEachUnitMatch(p + s0, k - s0, nd.bytes, nn, overlapping, inSeg);
+            else
+                forEachUnitMatch(p + s0, k - s0, nd.wide, nn, overlapping, inSeg);
+            if (!go) return false;
+        }
+        // (c) The carry becomes the last `keep` units of the carry followed by this segment.
+        if (keep > 0) {
+            if (k >= keep) {
+                for (size_t i = 0; i < keep; ++i) carry[i] = static_cast<u16>(p[k - keep + i]);
+                carryLen = keep;
+            } else {
+                const size_t fromCarry = std::min(carryLen, keep - k);
+                std::memmove(carry, carry + (carryLen - fromCarry), fromCarry * sizeof(u16));
+                for (size_t i = 0; i < k; ++i) carry[fromCarry + i] = static_cast<u16>(p[i]);
+                carryLen = fromCarry + k;
+            }
+            carryStart = pos + k - carryLen;
+        }
+        pos += k;
+        return true;
+    };
+    forEachSegmentFrom(
+        hay, 0, hn, [&](const u16* p, size_t k) { return segment(p, k); },
+        [&](const u8* p, size_t k) { return segment(p, k); });
+}
+
+// Returns whether units [off, off + affix.n) of `str`, a String of any form, equal the units of
+// `affix`, read segment by segment without copying `str`. `off + affix.n` must not exceed the length
+// of `str`, and `affix` must be `ok()`. Does not allocate on the Elm heap.
+inline bool unitsEqualAt(void* str, size_t off, const UnitRun& affix) {
+    size_t done = 0;
+    auto cmp = [&](auto p, size_t k) -> bool {
+        const bool eq = affix.bytes ? unitsEqual(p, affix.bytes + done, k) : unitsEqual(p, affix.wide + done, k);
+        done += k;
+        return eq;
+    };
+    const bool all = forEachSegmentFrom(
+        str, off, affix.n, [&](const u16* p, size_t k) { return cmp(p, k); },
+        [&](const u8* p, size_t k) { return cmp(p, k); });
+    return all && done == affix.n;
 }
 
 // Returns whether the units of `needle` occur in `haystack`. A null `needle` occurs in anything, and

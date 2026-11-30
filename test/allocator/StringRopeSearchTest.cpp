@@ -1,0 +1,380 @@
+/**
+ * The rope search of plans/string-rope-search-in-place.md (W2-W4): `forEachSegmentFrom`,
+ * `forEachUnitMatchSegmented`, `unitsEqualAt`, and `contains`, `startsWith`, `endsWith`, `indexes`
+ * and `split` on ropes.
+ *
+ * Haystacks are random rope trees (left spines, right spines and balanced trees, up to 96 leaves, so
+ * deeper than the saturated height 63) over leaves of every non-rope form: UTF-16 leaves, slices,
+ * UTF-8 leaves and UTF-8 views, now and then a large String, with leaves of one unit and others
+ * shorter than the needle. The text uses a small alphabet (so matches are many and straddle
+ * leaves), `é`, and surrogate pairs that a leaf boundary may split. Needles are drawn from the
+ * text (lengths 1 to 8, and 200), plus the self-overlapping `aa` and `aba`, and are flat UTF-16,
+ * UTF-8, or ropes themselves.
+ *
+ * The oracle is a naive search of the text as a `std::u16string`, overlapping and not, and with an
+ * early stop after k matches. A fixed seed runs at least 100,000 (haystack, needle) cases; a
+ * failure names the seed and the case.
+ */
+
+#include "StringRopeSearchTest.hpp"
+#include "../../runtime/src/allocator/StringOps.hpp"
+#include "../../runtime/src/allocator/HeapHelpers.hpp"
+#include "../../runtime/src/allocator/Allocator.hpp"
+#include "../../runtime/src/allocator/RootSet.hpp"
+#include "TestHelpers.hpp"
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace Elm;
+using namespace Elm::TestHelpers;
+
+namespace {
+
+constexpr uint64_t kSeed = 0x5eed2026113000ULL;
+
+// HPointer slots rooted as one range record, so builders can keep intermediates across allocations.
+struct RootedPool {
+    static constexpr unsigned kMax = 1024;
+    HPointer slot[kMax];
+    unsigned used = 0;
+    EcoRootMark mark;
+    RootedPool() {
+        for (auto& s : slot) s = alloc::emptyString();
+        mark = ecoRootMark();
+        ecoRootRangePush(slot, kMax, ~0ULL);
+    }
+    ~RootedPool() { ecoRootRelease(mark); }
+    RootedPool(const RootedPool&) = delete;
+    RootedPool& operator=(const RootedPool&) = delete;
+    unsigned put(HPointer h) {
+        if (used >= kMax) TEST_FAIL("RootedPool full");
+        slot[used] = h;
+        return used++;
+    }
+    void reset() {
+        for (unsigned i = 0; i < used; ++i) slot[i] = alloc::emptyString();
+        used = 0;
+    }
+};
+
+void* rz(HPointer hp) {
+    if (alloc::isConstant(hp)) return nullptr;
+    return Allocator::instance().resolve(hp);
+}
+
+bool isAscii(const std::u16string& s) {
+    for (char16_t c : s)
+        if (c >= 0x80) return false;
+    return true;
+}
+
+std::string bytesOf(const std::u16string& s) {
+    std::string b;
+    for (char16_t c : s) b.push_back(static_cast<char>(c));
+    return b;
+}
+
+std::vector<size_t> naive(const std::u16string& h, const std::u16string& n, bool overlapping, size_t limit = SIZE_MAX) {
+    std::vector<size_t> out;
+    if (n.empty() || n.size() > h.size()) return out;
+    size_t i = 0;
+    while (i + n.size() <= h.size() && out.size() < limit) {
+        if (h.compare(i, n.size(), n) == 0) {
+            out.push_back(i);
+            i += overlapping ? 1 : n.size();
+        } else {
+            ++i;
+        }
+    }
+    return out;
+}
+
+struct Gen {
+    std::mt19937_64 rng;
+    explicit Gen(uint64_t seed) : rng(seed) {}
+    size_t below(size_t n) { return static_cast<size_t>(rng() % n); }
+    bool chance(unsigned pct) { return below(100) < pct; }
+
+    // A piece of text: ASCII from a small alphabet, or (when `wide`) with `é` and surrogate pairs.
+    std::u16string piece(size_t len, bool wide) {
+        std::u16string s;
+        while (s.size() < len) {
+            size_t r = below(wide ? 10 : 8);
+            if (r < 4) s.push_back(u'a');
+            else if (r < 6) s.push_back(u'b');
+            else if (r < 8) s.push_back(u'c');
+            else if (r == 8) s.push_back(u'é');
+            else {
+                s.push_back(0xD83D);
+                if (s.size() < len) s.push_back(0xDE00);
+            }
+        }
+        return s;
+    }
+};
+
+// Builds a leaf holding `c` in a form chosen at random among those that can hold it.
+HPointer buildLeaf(Gen& g, RootedPool& pool, const std::u16string& c) {
+    const bool ascii = isAscii(c);
+    const size_t kind = g.below(ascii ? 4 : 2);
+    switch (kind) {
+        case 0:
+            return alloc::allocString(c);
+        case 1: {
+            std::u16string base = std::u16string(3, u'#') + c + std::u16string(2, u'~');
+            unsigned s = pool.put(alloc::allocString(base));
+            return StringOps::makeSlice(pool.slot[s], 3, static_cast<u32>(c.size()));
+        }
+        case 2: {
+            std::string b = bytesOf(c);
+            return StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(b.data()),
+                                                    static_cast<u32>(b.size()));
+        }
+        default: {
+            std::string b = "##" + bytesOf(c) + "~";
+            unsigned s = pool.put(alloc::allocByteBuffer(reinterpret_cast<const u8*>(b.data()), b.size()));
+            return StringOps::makeUtf8View(pool.slot[s], 2, static_cast<u32>(c.size()));
+        }
+    }
+}
+
+// A random rope over `leaves` (pool slots, in order), as a left spine, a right spine or a balanced
+// tree; returns its slot.
+unsigned buildTree(Gen& g, RootedPool& pool, std::vector<unsigned> leaves) {
+    const size_t shape = g.below(3);
+    if (shape == 0) {
+        unsigned acc = leaves[0];
+        for (size_t i = 1; i < leaves.size(); ++i)
+            acc = pool.put(StringOps::makeRope(pool.slot[acc], pool.slot[leaves[i]]));
+        return acc;
+    }
+    if (shape == 1) {
+        unsigned acc = leaves.back();
+        for (size_t i = leaves.size() - 1; i-- > 0;)
+            acc = pool.put(StringOps::makeRope(pool.slot[leaves[i]], pool.slot[acc]));
+        return acc;
+    }
+    while (leaves.size() > 1) {
+        std::vector<unsigned> next;
+        for (size_t i = 0; i + 1 < leaves.size(); i += 2)
+            next.push_back(pool.put(StringOps::makeRope(pool.slot[leaves[i]], pool.slot[leaves[i + 1]])));
+        if (leaves.size() % 2) next.push_back(leaves.back());
+        leaves.swap(next);
+    }
+    return leaves[0];
+}
+
+struct Hay {
+    unsigned slot;
+    std::u16string text;
+};
+
+// A random rope haystack of 2 to 96 leaves.
+Hay buildHay(Gen& g, RootedPool& pool) {
+    const size_t nLeaves = 2 + g.below(95);
+    const bool large = g.chance(2);
+    std::u16string text;
+    std::vector<unsigned> leaves;
+    for (size_t i = 0; i < nLeaves; ++i) {
+        size_t len;
+        if (large && i == nLeaves / 2) len = 4200;  // a large String (or a slice of one)
+        else if (g.chance(25)) len = 1;
+        else if (g.chance(25)) len = 2 + g.below(6);
+        else len = 8 + g.below(120);
+        std::u16string c = g.piece(len, g.chance(30));
+        text += c;
+        leaves.push_back(pool.put(buildLeaf(g, pool, c)));
+    }
+    return Hay{buildTree(g, pool, leaves), text};
+}
+
+// A needle drawn from `text` (or a fixed self-overlapping one), in a random form.
+std::u16string needleText(Gen& g, const std::u16string& text) {
+    if (g.chance(10)) return g.chance(50) ? u"aa" : u"aba";
+    size_t len = g.chance(5) ? 200 : 1 + g.below(8);
+    if (len > text.size()) len = text.size();
+    size_t off = g.below(text.size() - len + 1);
+    std::u16string n = text.substr(off, len);
+    if (g.chance(15)) n.back() = (n.back() == u'a') ? u'b' : u'a';  // often absent
+    return n;
+}
+
+HPointer buildNeedle(Gen& g, RootedPool& pool, const std::u16string& n) {
+    if (n.size() >= 2 && g.chance(15)) {
+        size_t cut = 1 + g.below(n.size() - 1);
+        unsigned a = pool.put(buildLeaf(g, pool, n.substr(0, cut)));
+        unsigned b = pool.put(buildLeaf(g, pool, n.substr(cut)));
+        return StringOps::makeRope(pool.slot[a], pool.slot[b]);
+    }
+    return buildLeaf(g, pool, n);
+}
+
+std::string show(const std::vector<size_t>& v) {
+    std::string s = "[";
+    for (size_t i = 0; i < v.size() && i < 12; ++i) s += (i ? "," : "") + std::to_string(v[i]);
+    if (v.size() > 12) s += ",...(" + std::to_string(v.size()) + ")";
+    return s + "]";
+}
+
+// ---------------------------------------------------------------------------------------------
+
+void test_segment_walk_from() {
+    initAllocator();
+    Gen g(kSeed);
+    RootedPool pool;
+    for (int round = 0; round < 200; ++round) {
+        pool.reset();
+        Hay hay = buildHay(g, pool);
+        const size_t n = hay.text.size();
+        for (int k = 0; k < 40; ++k) {
+            size_t off = g.below(n + 1);
+            size_t len = g.below(n - off + 1);
+            std::u16string got;
+            StringOps::forEachSegmentFrom(
+                rz(pool.slot[hay.slot]), off, len,
+                [&](const u16* p, size_t m) { got.append(reinterpret_cast<const char16_t*>(p), m); },
+                [&](const u8* p, size_t m) {
+                    for (size_t i = 0; i < m; ++i) got.push_back(p[i]);
+                });
+            if (got != hay.text.substr(off, len))
+                TEST_FAIL("forEachSegmentFrom: round " + std::to_string(round) + " off " + std::to_string(off) +
+                          " len " + std::to_string(len) + " gave " + std::to_string(got.size()) + " units, wrong");
+        }
+        // Early stop: a callback returning false ends the walk after its segment.
+        int calls = 0;
+        bool all = StringOps::forEachSegmentFrom(
+            rz(pool.slot[hay.slot]), 0, n, [&](const u16*, size_t) { return ++calls < 1; },
+            [&](const u8*, size_t) { return ++calls < 1; });
+        if (all || calls != 1) TEST_FAIL("forEachSegmentFrom: early stop did not stop after the first segment");
+    }
+}
+
+void test_segmented_search_differential() {
+    initAllocator();
+    Gen g(kSeed + 1);
+    RootedPool pool;
+    size_t cases = 0;
+    for (int round = 0; cases < 100000; ++round) {
+        pool.reset();
+        Hay hay = buildHay(g, pool);
+        for (int k = 0; k < 50; ++k, ++cases) {
+            std::u16string nt = needleText(g, hay.text);
+            unsigned ns = pool.put(buildNeedle(g, pool, nt));
+            const bool overlapping = g.chance(50);
+            const size_t limit = g.chance(20) ? 1 + g.below(3) : SIZE_MAX;
+            std::vector<size_t> want = naive(hay.text, nt, overlapping, limit);
+            std::vector<size_t> got;
+            {
+                StringOps::NeedleRun nd(rz(pool.slot[ns]));
+                StringOps::forEachUnitMatchSegmented(rz(pool.slot[hay.slot]), nd.run, overlapping, [&](size_t i) {
+                    got.push_back(i);
+                    return got.size() < limit;
+                });
+            }
+            if (got != want)
+                TEST_FAIL("forEachUnitMatchSegmented (seed " + std::to_string(kSeed + 1) + ", round " +
+                          std::to_string(round) + ", case " + std::to_string(k) + ", needle length " +
+                          std::to_string(nt.size()) + (overlapping ? ", overlapping" : "") + "): got " +
+                          show(got) + ", want " + show(want));
+        }
+    }
+    std::cout << "    segmented search: " << cases << " cases\n";
+}
+
+std::vector<i64> intList(HPointer list) {
+    std::vector<i64> out;
+    for (alloc::ListCursor c(list); !c.done(); c.next()) {
+        Unboxable u = c.current();
+        if (c.currentKind() == 1) out.push_back(u.i);
+        else out.push_back(static_cast<ElmInt*>(Allocator::instance().resolve(u.p))->value);
+    }
+    return out;
+}
+
+std::vector<std::u16string> stringList(HPointer list) {
+    std::vector<std::u16string> out;
+    for (alloc::ListCursor c(list); !c.done(); c.next()) {
+        HPointer p = c.current().p;
+        out.push_back(alloc::isConstant(p) ? std::u16string() : StringOps::toStdU16String(rz(p)));
+    }
+    return out;
+}
+
+void test_operations_on_ropes() {
+    initAllocator();
+    Gen g(kSeed + 2);
+    RootedPool pool;
+    for (int round = 0; round < 400; ++round) {
+        pool.reset();
+        Hay hay = buildHay(g, pool);
+        const std::u16string& t = hay.text;
+        auto where = [&](const char* op, int k) {
+            return std::string(op) + " (seed " + std::to_string(kSeed + 2) + ", round " + std::to_string(round) +
+                   ", case " + std::to_string(k) + ")";
+        };
+        for (int k = 0; k < 20; ++k) {
+            std::u16string nt = needleText(g, t);
+            unsigned ns = pool.put(buildNeedle(g, pool, nt));
+            if (StringOps::contains(rz(pool.slot[ns]), rz(pool.slot[hay.slot])) != !naive(t, nt, false, 1).empty())
+                TEST_FAIL(where("contains", k));
+
+            std::vector<size_t> want = naive(t, nt, false);
+            std::vector<i64> got = intList(StringOps::indexes(rz(pool.slot[ns]), rz(pool.slot[hay.slot])));
+            if (got != std::vector<i64>(want.begin(), want.end())) TEST_FAIL(where("indexes", k));
+
+            HPointer parts = StringOps::split(rz(pool.slot[ns]), rz(pool.slot[hay.slot]));
+            unsigned ps = pool.put(parts);
+            std::vector<std::u16string> wantParts;
+            size_t start = 0;
+            for (size_t i : want) {
+                wantParts.push_back(t.substr(start, i - start));
+                start = i + nt.size();
+            }
+            wantParts.push_back(t.substr(start));
+            if (stringList(pool.slot[ps]) != wantParts) TEST_FAIL(where("split", k));
+
+            // Affixes: a prefix and a suffix of the text, and each spoiled at one end.
+            size_t m = 1 + g.below(std::min<size_t>(t.size(), 300));
+            std::u16string pre = t.substr(0, m), suf = t.substr(t.size() - m);
+            const bool spoil = g.chance(40);
+            if (spoil) {
+                pre.back() = pre.back() == u'a' ? u'b' : u'a';
+                suf.front() = suf.front() == u'a' ? u'b' : u'a';
+            }
+            unsigned pss = pool.put(buildNeedle(g, pool, pre));
+            unsigned sss = pool.put(buildNeedle(g, pool, suf));
+            if (StringOps::startsWith(rz(pool.slot[pss]), rz(pool.slot[hay.slot])) != !spoil)
+                TEST_FAIL(where("startsWith", k));
+            if (StringOps::endsWith(rz(pool.slot[sss]), rz(pool.slot[hay.slot])) != !spoil)
+                TEST_FAIL(where("endsWith", k));
+
+            // slice, which split uses and which seeks into a rope with forEachSegmentFrom: a short
+            // range (copied) and any range.
+            for (size_t r = 0; r < 2; ++r) {
+                size_t a = g.below(t.size() + 1);
+                size_t len = r == 0 ? g.below(129) : g.below(t.size() - a + 1);
+                size_t b = std::min(t.size(), a + len);
+                unsigned sl = pool.put(StringOps::slice(rz(pool.slot[hay.slot]), static_cast<i64>(a), static_cast<i64>(b)));
+                std::u16string got = alloc::isConstant(pool.slot[sl]) ? std::u16string()
+                                                                       : StringOps::toStdU16String(rz(pool.slot[sl]));
+                if (got != t.substr(a, b - a)) TEST_FAIL(where("slice", k));
+            }
+        }
+    }
+}
+
+} // namespace
+
+void registerStringRopeSearchTests(Testing::TestSuite& suite) {
+    suite.add(Testing::TestCase("forEachSegmentFrom walks exactly the units of a range of a rope, and stops early",
+                                test_segment_walk_from));
+    suite.add(Testing::TestCase(
+        "forEachUnitMatchSegmented finds what a search of the flattened text finds (100,000 cases)",
+        test_segmented_search_differential));
+    suite.add(Testing::TestCase("contains, indexes, split, startsWith, endsWith and slice on ropes agree with the text",
+                                test_operations_on_ropes));
+}

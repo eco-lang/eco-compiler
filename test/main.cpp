@@ -51,6 +51,7 @@
 #include "codegen/RuntimeSymbolMapTest.hpp"
 #include "allocator/CaseMapTest.hpp"
 #include "allocator/StringFormsCompareTest.hpp"
+#include "allocator/StringRopeSearchTest.hpp"
 #include "allocator/ListOpsTest.hpp"
 #include "allocator/ChunkedListTest.hpp"
 #include "allocator/BytesOpsTest.hpp"
@@ -1247,6 +1248,10 @@ int main(int argc, char* argv[]) {
     Testing::TestSuite stringFormsCompareTests("StringFormsCompare");
     registerStringFormsCompareTests(stringFormsCompareTests);
 
+    // plans/string-rope-search-in-place.md: the rope search
+    Testing::TestSuite stringRopeSearchTests("StringRopeSearch");
+    registerStringRopeSearchTests(stringRopeSearchTests);
+
     // List operations tests
     Testing::TestSuite listOpsTests("ListOps");
     registerListOpsTests(listOpsTests);
@@ -1482,6 +1487,7 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(runtimeSymbolMapTests));
     suite.add(std::move(caseMapTests));
     suite.add(std::move(stringFormsCompareTests));
+    suite.add(std::move(stringRopeSearchTests));
     suite.add(std::move(listOpsTests));
     suite.add(std::move(chunkedListTests));
     suite.add(std::move(bytesOpsTests));

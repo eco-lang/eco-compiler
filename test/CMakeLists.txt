@@ -144,6 +144,7 @@ add_executable(test
         codegen/RuntimeSymbolMapTest.cpp
         allocator/CaseMapTest.cpp
         allocator/StringFormsCompareTest.cpp
+        allocator/StringRopeSearchTest.cpp
         allocator/ListOpsTest.cpp
         allocator/ChunkedListTest.cpp
         allocator/BytesOpsTest.cpp

@@ -1,4 +1,7 @@
 #include "StringOps.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 namespace Elm {
@@ -444,30 +447,25 @@ HPointer slice(void* str, i64 start, i64 end) {
             return tinyFromFlat(slc->base, static_cast<size_t>(baseOffset) + static_cast<size_t>(start),
                                 slice_len);
         }
-        // A rope: skip `start` units of its segments and copy the next `slice_len`.
+        // A rope: copy the `slice_len` units from `start`, reached by one walk down the rope rather
+        // than by reading every segment before it.
         HPointer srcHp = allocator.wrap(str);
         alloc::BlankString out;
         {
             Elm::StackRootGuard guard(&srcHp);
             out = alloc::allocStringBlank(slice_len);
         }
-        i64 remaining_skip = start;
-        u32 written = 0;
-        forEachSegment(Allocator::resolveFast(srcHp), [&](const u16* p, u32 n) {
-            if (written >= slice_len) return;
-            u32 segOff = 0;
-            if (remaining_skip > 0) {
-                if (static_cast<i64>(n) <= remaining_skip) {
-                    remaining_skip -= n;
-                    return;
-                }
-                segOff = static_cast<u32>(remaining_skip);
-                remaining_skip = 0;
-            }
-            u32 take = std::min<u32>(n - segOff, slice_len - written);
-            std::memcpy(out.chars + written, p + segOff, take * sizeof(u16));
-            written += take;
-        });
+        size_t written = 0;
+        forEachSegmentFrom(
+            Allocator::resolveFast(srcHp), static_cast<size_t>(start), slice_len,
+            [&](const u16* p, size_t n) {
+                std::memcpy(out.chars + written, p, n * sizeof(u16));
+                written += n;
+            },
+            [&](const u8* p, size_t n) {
+                for (size_t i = 0; i < n; ++i) out.chars[written + i] = p[i];
+                written += n;
+            });
         return out.hp;
     }
 
@@ -845,7 +843,65 @@ HPointer join(void* sep, HPointer stringList) {
     return buildBalancedRope(parts);
 }
 
+// ===== String search rope census (ECO_STRING_SEARCH_CENSUS=1, plans/string-rope-search-in-place.md W1) =====
+//
+// Counts, for each of the five search operations, its calls and those whose haystack or needle is a
+// rope, and prints the table to stderr at exit. Off unless the variable is `1`; the runtime has one
+// mutator thread, so plain counters suffice.
+namespace search_census {
+
+enum Op { Contains, StartsWith, EndsWith, Indexes, Split, OpCount };
+const char* const kOpNames[OpCount] = {"contains", "startsWith", "endsWith", "indexes", "split"};
+
+struct Counts {
+    uint64_t calls = 0, ropeHaystack = 0, ropeNeedle = 0, ropeHaystackUnits = 0;
+};
+Counts counts[OpCount];
+
+bool enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("ECO_STRING_SEARCH_CENSUS");
+        return v != nullptr && std::string(v) == "1";
+    }();
+    return on;
+}
+
+void print() {
+    std::fprintf(stderr, "\n=== String search rope census (ECO_STRING_SEARCH_CENSUS) ===\n");
+    std::fprintf(stderr, "  %-11s %12s %14s %12s %16s\n", "op", "calls", "rope haystack", "rope needle",
+                 "rope hay units");
+    for (int i = 0; i < OpCount; ++i) {
+        const Counts& c = counts[i];
+        std::fprintf(stderr, "  %-11s %12llu %14llu %12llu %16llu\n", kOpNames[i],
+                     static_cast<unsigned long long>(c.calls), static_cast<unsigned long long>(c.ropeHaystack),
+                     static_cast<unsigned long long>(c.ropeNeedle),
+                     static_cast<unsigned long long>(c.ropeHaystackUnits));
+    }
+}
+
+bool isRope(void* s) { return s && static_cast<Header*>(s)->tag == Tag_StringRope; }
+
+// Counts one call of `op` with operands `needle` and `haystack` (either may be null).
+void note(Op op, void* needle, void* haystack) {
+    if (!enabled()) return;
+    static bool registered = false;
+    if (!registered) {
+        registered = true;
+        std::atexit(print);
+    }
+    Counts& c = counts[op];
+    c.calls++;
+    if (isRope(haystack)) {
+        c.ropeHaystack++;
+        c.ropeHaystackUnits += static_cast<Header*>(haystack)->size;
+    }
+    if (isRope(needle)) c.ropeNeedle++;
+}
+
+} // namespace search_census
+
 bool contains(void* needle, void* haystack) {
+    search_census::note(search_census::Contains, needle, haystack);
     if (!needle) return true;
     if (!haystack) return false;
 
@@ -865,19 +921,15 @@ bool contains(void* needle, void* haystack) {
         return found;
     }
 
-    // A rope: compare unit by unit through charAt.
-    for (size_t i = 0; i <= haystack_len - needle_len; ++i) {
-        bool match = true;
-        for (size_t j = 0; j < needle_len && match; ++j) {
-            if (charAt(haystack, static_cast<i64>(i + j)) !=
-                charAt(needle, static_cast<i64>(j))) match = false;
-        }
-        if (match) return true;
-    }
-    return false;
+    // A rope on either side: search the haystack segment by segment, a rope needle copied.
+    NeedleRun nd(needle);
+    bool found = false;
+    forEachUnitMatchSegmented(haystack, nd.run, false, [&](size_t) { found = true; return false; });
+    return found;
 }
 
 bool startsWith(void* prefix, void* str) {
+    search_census::note(search_census::StartsWith, prefix, str);
     if (!prefix) return true;
     if (!str) return false;
 
@@ -892,13 +944,13 @@ bool startsWith(void* prefix, void* str) {
         return withUnitRuns(s, p, [&](auto sp, auto pp) { return unitsEqual(sp, pp, prefix_len); });
     }
 
-    for (size_t i = 0; i < prefix_len; ++i) {
-        if (charAt(str, static_cast<i64>(i)) != charAt(prefix, static_cast<i64>(i))) return false;
-    }
-    return true;
+    // A rope on either side: compare segment by segment, a rope prefix copied.
+    NeedleRun nd(prefix);
+    return unitsEqualAt(str, 0, nd.run);
 }
 
 bool endsWith(void* suffix, void* str) {
+    search_census::note(search_census::EndsWith, suffix, str);
     if (!suffix) return true;
     if (!str) return false;
 
@@ -915,14 +967,13 @@ bool endsWith(void* suffix, void* str) {
         return withUnitRuns(s, x, [&](auto sp, auto xp) { return unitsEqual(sp + offset, xp, suffix_len); });
     }
 
-    for (size_t i = 0; i < suffix_len; ++i) {
-        if (charAt(str, static_cast<i64>(offset + i)) !=
-            charAt(suffix, static_cast<i64>(i))) return false;
-    }
-    return true;
+    // A rope on either side: one walk down the rope to `offset`, then segment by segment.
+    NeedleRun nd(suffix);
+    return unitsEqualAt(str, offset, nd.run);
 }
 
 HPointer indexes(void* needle, void* haystack) {
+    search_census::note(search_census::Indexes, needle, haystack);
     // An empty needle has no index, as elm/core's `_String_indexes` returns [] when the needle's length is
     // below 1. A null pointer is the empty string.
     if (!haystack || !needle) return alloc::listNil();
@@ -961,21 +1012,45 @@ HPointer indexes(void* needle, void* haystack) {
         return result;
     }
 
-    // A rope: copy both into C++ memory and search the copies.
-    if (isUtf8(needle))
-        GC_STATS_UTF8_WIDEN_SITE(UTF8_WIDEN_INDEXES, static_cast<Header*>(needle)->size);
-    if (isUtf8(haystack))
-        GC_STATS_UTF8_WIDEN_SITE(UTF8_WIDEN_INDEXES, static_cast<Header*>(haystack)->size);
-    auto needleBuf = toStdU16String(needle);
-    auto haystackBuf = toStdU16String(haystack);
+    // A rope on either side: search the haystack segment by segment, a rope needle copied; the
+    // list is built after the search.
     std::vector<i64> indices;
-    forEachUnitMatch(reinterpret_cast<const u16*>(haystackBuf.data()), haystackBuf.size(),
-                     reinterpret_cast<const u16*>(needleBuf.data()), needleBuf.size(), false,
-                     [&](size_t i) { indices.push_back(static_cast<i64>(i)); return true; });
+    {
+        NeedleRun nd(needle);
+        if (nd.run.n == 0) return alloc::listNil();
+        forEachUnitMatchSegmented(haystack, nd.run, false,
+                                  [&](size_t i) { indices.push_back(static_cast<i64>(i)); return true; });
+    }
     return alloc::listFromInts(indices);
 }
 
+// Appends the leaves of the rope `rope` to `leaves`, in order, and the index of each one's first unit
+// to `starts`. Walks with an explicit stack in C++ memory and does not allocate on the Elm heap.
+static void collectRopeLeaves(void* rope, std::vector<HPointer>& leaves, std::vector<size_t>& starts) {
+    auto& allocator = Allocator::instance();
+    std::vector<void*> stack;
+    stack.push_back(rope);
+    size_t pos = 0;
+    while (!stack.empty()) {
+        void* top = stack.back();
+        stack.pop_back();
+        Header* h = static_cast<Header*>(top);
+        if (h->tag == Tag_StringRope) {
+            ElmStringRope* r = static_cast<ElmStringRope*>(top);
+            void* rightObj = Allocator::resolveFast(r->right);
+            void* leftObj = Allocator::resolveFast(r->left);
+            if (rightObj) stack.push_back(rightObj);
+            if (leftObj) stack.push_back(leftObj);
+        } else if (h->size > 0) {
+            leaves.push_back(allocator.wrap(top));
+            starts.push_back(pos);
+            pos += h->size;
+        }
+    }
+}
+
 HPointer split(void* sep, void* str) {
+    search_census::note(search_census::Split, sep, str);
     if (!str) {
         return alloc::cons(alloc::boxed(alloc::emptyString()), alloc::listNil(), true);
     }
@@ -991,75 +1066,62 @@ HPointer split(void* sep, void* str) {
         return toList(str);
     }
 
-    // Any pairing of flat, slice and UTF-8 forms: search the units where they lie, and make each
-    // piece with slice(), so long pieces share the source and short ASCII ones are UTF-8 leaves.
-    // A rope falls through to the UTF-16 copy below.
+    // Phase 1: find the separators without allocating on the Elm heap, so the units' pointers stay
+    // valid for the whole search: in place for any pairing of flat, slice and UTF-8 forms, and
+    // segment by segment when either side is a rope (a rope separator copied).
+    std::vector<size_t> splitPositions;
     UnitRun strRun = unitRun(str);
     UnitRun sepRun = unitRun(sep);
+    // For a rope, also its leaves in order, with the index of each one's first unit: phase 2 slices a
+    // part from the leaf that holds it, since slicing the rope would walk down (or along) it again
+    // for every part, which is quadratic for a long rope built by appending.
+    std::vector<HPointer> leaves;
+    std::vector<size_t> leafStarts;
     if (strRun.ok() && sepRun.ok()) {
-        auto& allocator = Allocator::instance();
-        // Phase 1: search the units in place. No Elm allocation here, so the
-        // payload pointers stay valid for the whole scan.
-        std::vector<size_t> splitPositions;
         withUnitRuns(strRun, sepRun, [&](auto hp, auto np) {
             forEachUnitMatch(hp, strRun.n, np, sepRun.n, false,
                              [&](size_t i) { splitPositions.push_back(i); return true; });
         });
-        // Phase 2: build parts via slice(). slice allocates,
-        // so root the source + parts and re-resolve the source each iteration.
-        size_t numParts = splitPositions.size() + 1;
-        std::vector<HPointer> parts(numParts, alloc::listNil());
-        HPointer srcHp = allocator.wrap(str);
-        auto& rs = allocator.getRootSet();
-        size_t saved = rs.stackRangePoint();
-        // One record roots the whole buffer: an all-ones mask covers a range of any length, and
-        // the slots not yet filled hold the Empty constant, which a collection skips.
-        rs.pushStackRootRange(parts.data(), parts.size(), ~0ULL);
-        rs.pushStackRootRange(&srcHp, 1, ~0ULL);
-        size_t start = 0;
-        for (size_t idx = 0; idx < splitPositions.size(); ++idx) {
-            parts[idx] = slice(Allocator::resolveFast(srcHp),
-                               static_cast<i64>(start),
-                               static_cast<i64>(splitPositions[idx]));
-            start = splitPositions[idx] + sep_len;
-        }
-        parts[splitPositions.size()] = slice(Allocator::resolveFast(srcHp),
-                                             static_cast<i64>(start),
-                                             static_cast<i64>(str_len));
-        rs.restoreStackRangePoint(saved);
-        return alloc::listFromPointers(parts);
+    } else {
+        NeedleRun nd(sep);
+        forEachUnitMatchSegmented(str, nd.run, false,
+                                  [&](size_t i) { splitPositions.push_back(i); return true; });
+        if (static_cast<Header*>(str)->tag == Tag_StringRope) collectRopeLeaves(str, leaves, leafStarts);
     }
 
-    // Copy both into C++ memory before anything allocates.
-    if (isUtf8(str))
-        GC_STATS_UTF8_WIDEN_SITE(UTF8_WIDEN_SPLIT_MIXED, str_len);
-    if (isUtf8(sep))
-        GC_STATS_UTF8_WIDEN_SITE(UTF8_WIDEN_SPLIT_MIXED, sep_len);
-    auto strU16 = toStdU16String(str);
-    auto sepU16 = toStdU16String(sep);
-    const u16* strData = reinterpret_cast<const u16*>(strU16.data());
-    const u16* sepData = reinterpret_cast<const u16*>(sepU16.data());
-
-    std::vector<size_t> splitPositions;
-    forEachUnitMatch(strData, strU16.size(), sepData, sepU16.size(), false,
-                     [&](size_t i) { splitPositions.push_back(i); return true; });
-
+    // Phase 2: build the parts with slice(), so long parts share the source (slices of its leaves,
+    // or ropes) and short ASCII ones are UTF-8 leaves. slice allocates, so the source and the parts
+    // are rooted and the source is re-resolved for each part.
+    auto& allocator = Allocator::instance();
     size_t numParts = splitPositions.size() + 1;
     std::vector<HPointer> parts(numParts, alloc::listNil());
-    auto& rs = Allocator::instance().getRootSet();
+    HPointer srcHp = allocator.wrap(str);
+    auto& rs = allocator.getRootSet();
     size_t saved = rs.stackRangePoint();
-    // One record roots the whole buffer; unfilled slots hold the Empty constant.
+    // One record roots the whole buffer: an all-ones mask covers a range of any length, and
+    // the slots not yet filled hold the Empty constant, which a collection skips.
     rs.pushStackRootRange(parts.data(), parts.size(), ~0ULL);
-
+    rs.pushStackRootRange(&srcHp, 1, ~0ULL);
+    if (!leaves.empty()) rs.pushStackRootRange(leaves.data(), leaves.size(), ~0ULL);
+    // The part [s, e): from the one leaf that holds it when there is one, otherwise from the source.
+    // Parts come in order, so the leaf index only moves forward.
+    size_t li = 0;
+    auto part = [&](size_t s, size_t e) -> HPointer {
+        if (!leaves.empty() && s < e) {
+            while (li + 1 < leaves.size() && leafStarts[li + 1] <= s) ++li;
+            void* leaf = Allocator::resolveFast(leaves[li]);
+            const size_t ls = leafStarts[li];
+            if (e <= ls + static_cast<Header*>(leaf)->size)
+                return slice(leaf, static_cast<i64>(s - ls), static_cast<i64>(e - ls));
+        }
+        return slice(Allocator::resolveFast(srcHp), static_cast<i64>(s), static_cast<i64>(e));
+    };
     size_t start = 0;
     for (size_t idx = 0; idx < splitPositions.size(); ++idx) {
-        parts[idx] = alloc::allocString(strData + start,
-                                         splitPositions[idx] - start);
+        parts[idx] = part(start, splitPositions[idx]);
         start = splitPositions[idx] + sep_len;
     }
-    parts[splitPositions.size()] = alloc::allocString(strData + start,
-                                                       str_len - start);
-
+    parts[splitPositions.size()] = part(start, str_len);
     rs.restoreStackRangePoint(saved);
     return alloc::listFromPointers(parts);
 }

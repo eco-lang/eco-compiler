@@ -89,10 +89,13 @@ threes, one per form eco can keep the haystack in: `-flat` (one UTF-16 String), 
 decoded from Bytes) and `-rope` (built by `++`, a tree of chunks); the same search on the three
 shows what each form costs, and string-search-rope-tiny-leaves is a rope's worst case. Together with
 string-html-scan, string-slice-walk and string-eq-mixed they measure the String operations eco does
-without copying (plans/string-rope-search-in-place.md, W0). The string-search-contains-* workloads
-and string-html-scan are sized by eco native's rope case, which took seconds per round before that
-plan (a rope's `contains` read it one `charAt` at a time), so on the official compiler's JavaScript
-they take less than the usual 200 ms. seqdict-multi-lookup uses one type-tree key in several
+without copying (plans/string-rope-search-in-place.md, W0). Each of them is sized on its own, to take at least about 200 ms
+natively as well as on the official compiler's JavaScript (`Time.now` times eco to 1 ms), so the
+three forms of one operation compare per round, not per run. The exceptions are
+string-search-contains-rope and string-html-scan, sized by eco native's rope case, which took
+seconds per round before that plan (a rope's `contains` read it one `charAt` at a time): on the
+official compiler's JavaScript they take less than 200 ms, and so do the other
+string-search-contains-* workloads, whose JavaScript time is mostly building the haystack. seqdict-multi-lookup uses one type-tree key in several
 SeqDict operations per function, the case where the compiler can hash a key once. The seqdict-* and seqset-* workloads exercise eco/system's `SeqDict` and
 `SeqSet`, which the official compiler cannot build, so they run on eco's two backends only and
 their elm column shows `-`; where one mirrors a portable workload (seqdict-int and dict-int,

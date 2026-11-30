@@ -738,3 +738,19 @@ No atomic step, lock, shared heap location or memory order of any modelled proto
 MAPPING.md's row for the other `std::atexit` handlers now names the value-hash census dump. **Verdict: no model
 change needed.**
 
+
+## 2026-11-30 — String search rope census dump (test/tla/README.md "The canary")
+
+`F.atexit` grep, new hash prefix 4dc2fee22d5f. `runtime/src/allocator/StringOps.cpp` gains the census of
+plans/string-rope-search-in-place.md W1 (`ECO_STRING_SEARCH_CENSUS=1`): plain counters of the five String search
+operations' calls and rope operands, written only by the mutator (the operations run only on the mutator; no GC
+thread calls them), and registers, lazily at the first counted call, `std::atexit(search_census::print)`. Like the
+value-hash census dump above, it may therefore be registered after the first gang's constructor and run BEFORE
+`stopAllAtExit`, while members may still run. The handler only reads those mutator-owned counters and writes to
+stderr: it takes no gang, registry, pool or allocator lock, reads or writes no gang state and touches no heap
+object, and it runs on the exiting mutator, which is the only writer of what it reads. So it commutes with every M6
+step and cannot block one. Off (the default), nothing is registered.
+
+No atomic step, lock, shared heap location or memory order of any modelled protocol is added, removed or reordered.
+MAPPING.md's row for the other `std::atexit` handlers now names the String search census dump too. **Verdict: no
+model change needed.**
