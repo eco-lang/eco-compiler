@@ -31,6 +31,8 @@
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
+#else
+#include <io.h>
 #endif
 
 namespace Eco::System {
@@ -218,9 +220,14 @@ HPointer terminalGetConfigurationBody(HPointer) {
         "eco/system: Terminal.getConfiguration is not supported on Windows yet");
 }
 
-HPointer terminalIsTerminalBody(HPointer) {
-    ::Eco::Kernel::reportFatal(
-        "eco/system: Terminal.isTerminal is not supported on Windows yet");
+// isTerminal : Int -> Task Never Bool  — payload: the file descriptor, a boxed Int. The CRT's descriptors
+// 0/1/2 are the standard streams, as on POSIX; the compiler asks this on every run to choose coloured output.
+HPointer terminalIsTerminalBody(HPointer captured) {
+    ECO_SYSTEM_BODY_GUARD(Never,
+        int fd = static_cast<int>(
+            static_cast<ElmInt*>(Allocator::instance().resolve(captured))->value);
+        return succeed(::_isatty(fd) ? alloc::elmTrue() : alloc::elmFalse());
+    )
 }
 
 HPointer terminalSetStdInRawModeBody(HPointer) {

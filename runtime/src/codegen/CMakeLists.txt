@@ -1639,6 +1639,13 @@ if(ECO_STATIC_MUSL)
     # (eco::config::mimallocObjStatic, memfuncsObjStatic).
     list(APPEND ECO_BOOT_NATIVE_RUNTIME_DEPS mimalloc-obj eco-memfuncs-obj)
 endif()
+if(ECO_STATIC OR APPLE OR WIN32)
+    # The vendored libzip.a ($<TARGET_FILE:zip>, eco-kernel-cpp/CMakeLists.txt) is on the AOT link line
+    # (libzipStaticA / darwinLibzipA), but no kernel links `zip` since EcoKernel_Http went, so only `all`
+    # built it: `--target eco` (the static bundle) then failed to link without it. Defined in a later
+    # subdirectory, which add_dependencies allows. Dropping libzip from the link lines removes this.
+    list(APPEND ECO_BOOT_NATIVE_RUNTIME_DEPS zip)
+endif()
 add_dependencies(eco-boot-native ${ECO_BOOT_NATIVE_RUNTIME_DEPS})
 
 target_compile_features(eco-boot-native PRIVATE cxx_std_20)
