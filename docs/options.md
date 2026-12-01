@@ -589,6 +589,7 @@ The test binaries (`test`, `stress-test`) run every isolated test and every E2E 
 | Name | Type / units | Default | Effect | Source |
 |---|---|---|---|---|
 | `string_flatten_limit` | UTF-16 units (byte-size parser) | **128K** (131072; 32K until 2026-09-29) | Concat results at or below this flatten to a leaf; larger ones build a rope. | `AllocatorCommon.hpp:110,655` |
+| `string_append_rope_min` | UTF-16 units (byte-size parser) | 16K (16384) | `++` builds a rope, whatever the total, once either operand is at least this long, so a String grown by appends is not copied at each one (plans/string-native-slow-cases.md). | `AllocatorCommon.hpp` (`STRING_APPEND_ROPE_MIN`) |
 | `string_tiny_slice_limit` | UTF-16 units | 128 | Slices at or below this are copied instead of allocating a `StringSlice`. | `:111,638` |
 | `utf8_view_min_len` | bytes | 32 | Minimum ASCII payload for a zero-copy `StringUtf8View`. | `:116,642` |
 | `utf8_strings_enabled` | bool | true | Master switch for UTF-8 string forms. | `:120,645` |

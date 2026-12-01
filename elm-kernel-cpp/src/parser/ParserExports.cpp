@@ -12,10 +12,9 @@
 // Positions are tracked as a row and a column. A newline moves to column 1 of the
 // next row, and any other character, a surrogate pair included, moves one column.
 //
-// Getting a view of a rope or slice copies it, whatever its length, which allocates
-// and so is a GC point. Each export therefore passes every string through `parserFlatten`
-// first, with any heap value it still needs rooted, and only then takes raw views,
-// which it uses before anything else can allocate.
+// A slice is read in place through its base, and a rope one leaf at a time, found
+// by walking down from its root, so taking a view never copies or allocates. A view holds raw pointers,
+// which each export uses before anything else can allocate.
 //
 //===----------------------------------------------------------------------===//
 
@@ -42,61 +41,95 @@ constexpr u32 TUPLE3_INT_INT_INT   = 0x15;
 
 // A read-only view of a string as a run of `len` UTF-16 code units.
 //
-// The units are either UTF-16 (`wide`) or ASCII bytes (`narrow`), and `at` widens
-// a byte to the unit it equals. Reading an ASCII string's bytes in place means a
-// parse over it does not copy the whole source at every primitive call. A view
-// with both pointers null is empty. It does not own what it points at, which
-// stays valid only until the next allocation. `at` does no bounds check.
+// A contiguous string (a UTF-16 leaf, a large String, a slice or a UTF-8 form) is
+// one run: UTF-16 units (`wide`) or ASCII bytes (`narrow`), and `at` widens a byte
+// to the unit it equals. A rope (`rope`) is read one leaf at a time: `at` keeps the
+// leaf it last read, and for a unit outside it walks down from the root to the leaf
+// that holds the unit, by the left children's lengths. That is one step per level,
+// about the logarithm of the leaf count for a rope built by `concat` or `join`, and
+// a parser reads mostly forwards, so most reads stay in the current leaf. Reading in
+// place means a parse does not copy the source at every primitive call. A view with
+// no run and no rope is empty. It does not own what it points at, which stays valid
+// only until the next allocation. `at` does no bounds check.
 struct ParserStr {
     const u16* wide = nullptr;
     const u8* narrow = nullptr;
+    void* rope = nullptr;
     int64_t len = 0;
+
     // Returns the unit at index `i`, which must be in [0, len).
     u16 at(int64_t i) const {
-        return wide ? wide[i] : static_cast<u16>(narrow[i]);
+        if (wide) return wide[i];
+        if (narrow) return static_cast<u16>(narrow[i]);
+        if (i < segStart || i >= segEnd) seek(i);
+        const int64_t j = i - segStart;
+        return segWide ? segWide[j] : static_cast<u16>(segNarrow[j]);
     }
-    // Returns whether either pointer is non-null. A default (empty-constant) view has
-    // neither; a zero-length view of a heap string may still be valid.
-    bool valid() const { return wide != nullptr || narrow != nullptr; }
+    // Returns whether the view reads a heap string. A default (empty-constant) view
+    // does not; a zero-length view of a heap string may still be valid.
+    bool valid() const { return wide != nullptr || narrow != nullptr || rope != nullptr; }
+
+private:
+    // The rope leaf `at` last read: its units and the range of the string it covers.
+    mutable const u16* segWide = nullptr;
+    mutable const u8* segNarrow = nullptr;
+    mutable int64_t segStart = 0;
+    mutable int64_t segEnd = 0;
+
+    // Makes the leaf holding unit `i` of the rope the current one.
+    void seek(int64_t i) const {
+        void* obj = rope;
+        int64_t base = 0;
+        while (alloc::getTag(obj) == Tag_StringRope) {
+            ElmStringRope* r = static_cast<ElmStringRope*>(obj);
+            void* left = Allocator::resolveFast(r->left);
+            const int64_t leftLen = left ? static_cast<Header*>(left)->size : 0;
+            if (i - base < leftLen) {
+                obj = left;
+            } else {
+                base += leftLen;
+                obj = Allocator::resolveFast(r->right);
+            }
+        }
+        StringOps::UnitRun run = StringOps::unitRun(obj);
+        segWide = run.wide;
+        segNarrow = run.bytes;
+        segStart = base;
+        segEnd = base + run.n;
+    }
 };
 
-// Prepares `hp` for `parserView`. An embedded constant, which here is the empty
-// string, and a UTF-8 form are returned as they are; anything else goes through
-// `StringOps::flattenToLeaf`, which returns a UTF-16 leaf or a large String as it is
-// and copies a slice or rope of any length into one. (`StringOps::ensureFlat` would
-// leave a slice or rope above `string_flatten_limit` as it is, which `parserView`
-// cannot read.) A long rope is therefore copied at every primitive call that reads
-// it. `flattenToLeaf` may allocate, so this is a GC point: a raw pointer or unrooted
-// heap value held across it must be re-derived afterwards.
-inline HPointer parserFlatten(HPointer hp) {
-    if (alloc::isEmbeddedConstant(hp)) return hp;  // empty string
-    if (StringOps::isUtf8(Allocator::instance().resolve(hp))) return hp;
-    return StringOps::flattenToLeaf(hp);
-}
-
-// Returns a view of `hp`, which must be an embedded constant (giving an empty view),
-// a UTF-8 form, a UTF-16 leaf or a large String; anything else is asserted against.
-// Does not allocate.
+// Returns a view of `hp`: empty for an embedded constant (here the empty string),
+// one run for a UTF-8 form, a UTF-16 leaf, a large String or a slice, and the rope
+// itself for a rope. Does not allocate.
 inline ParserStr parserView(HPointer hp) {
-    if (alloc::isEmbeddedConstant(hp)) return {};  // empty string
+    ParserStr v;
+    if (alloc::isEmbeddedConstant(hp)) return v;  // empty string
     void* obj = Allocator::instance().resolve(hp);
     if (StringOps::isUtf8(obj)) {
         auto pr = StringOps::utf8Bytes(obj);
-        return ParserStr{nullptr, pr.first, static_cast<int64_t>(pr.second)};
+        v.narrow = pr.first;
+        v.len = static_cast<int64_t>(pr.second);
+        return v;
     }
-    assert((alloc::getTag(obj) == Tag_String || alloc::getTag(obj) == Tag_LargeStringHeader) &&
-           "parserView: a slice or rope reached the view without parserFlatten");
-    alloc::U16View s = alloc::flatStringView(obj);
-    return ParserStr{s.chars, nullptr, static_cast<int64_t>(s.length)};
+    auto [p, n] = StringOps::singleSegmentView(obj);
+    if (p) {
+        v.wide = p;
+        v.len = static_cast<int64_t>(n);
+        return v;
+    }
+    assert(alloc::getTag(obj) == Tag_StringRope && "parserView: not a String");
+    v.rope = obj;
+    v.len = static_cast<Header*>(obj)->size;
+    return v;
 }
 
-// Returns a view of the string `str`, passed through `parserFlatten` first, so
-// this is a GC point.
+// Returns a view of the string `str`. Does not allocate.
 inline ParserStr resolveString(HPtr str) {
     HPointer hp;
     uint64_t bits = str.toBits();
     std::memcpy(&hp, &bits, sizeof(hp));
-    return parserView(parserFlatten(hp));
+    return parserView(hp);
 }
 
 // Returns the length of `s` in UTF-16 units.
@@ -160,11 +193,6 @@ HPtr Elm_Kernel_Parser_isAsciiCode(int64_t code, int64_t offset, HPtr str) {
 // `substr(offset, 2)` as the Char, a lone surrogate also advances 2, even at the
 // last unit, where the result is then past the end.
 int64_t Elm_Kernel_Parser_isSubChar(HPtr closure, int64_t offset, HPtr str) {
-    // The closure is rooted because resolveString can collect, which would leave
-    // the closure's bits stale.
-    HPointer closureHP = Export::decode(closure.toBits());
-    Elm::StackRootGuard closureRoot(&closureHP);
-
     ParserStr s = resolveString(str);
     i64 len = stringLen(s);
     if (offset < 0 || offset >= len) {
@@ -190,8 +218,7 @@ int64_t Elm_Kernel_Parser_isSubChar(HPtr closure, int64_t offset, HPtr str) {
     static constexpr auto kLayoutChar1 = Elm::makeEvalParamLayout<1>(0, {3});
     const auto* layout = Elm::asLayout(&kLayoutChar1);
     int64_t args[1] = { static_cast<int64_t>(codePoint) };
-    HPtr cl = HPtr::fromBits(Export::encode(closureHP));
-    HPtr result = eco_apply_closure_typed(cl, args, 1, layout);
+    HPtr result = eco_apply_closure_typed(closure, args, 1, layout);
     if (!Export::decodeBoxedBool(result.toBits())) {
         return -1;
     }
@@ -210,15 +237,8 @@ int64_t Elm_Kernel_Parser_isSubChar(HPtr closure, int64_t offset, HPtr str) {
 // that matched before the first that did not.
 HPtr Elm_Kernel_Parser_isSubString(HPtr target, int64_t offset, int64_t row,
                                    int64_t col, HPtr str) {
-    // Both strings are passed through `parserFlatten` before either view is taken,
-    // because either flatten can collect. Both are rooted so each survives the other's flatten.
-    HPointer targetHP = Export::decode(target.toBits());
-    HPointer strHP = Export::decode(str.toBits());
-    Elm::StackRootGuard guard(&targetHP, &strHP);
-    targetHP = parserFlatten(targetHP);
-    strHP = parserFlatten(strHP);
-    ParserStr small = parserView(targetHP);
-    ParserStr big = parserView(strHP);
+    ParserStr small = resolveString(target);
+    ParserStr big = resolveString(str);
     i64 smallLen = stringLen(small);
     i64 bigLen = stringLen(big);
 
@@ -253,15 +273,8 @@ HPtr Elm_Kernel_Parser_isSubString(HPtr target, int64_t offset, int64_t row,
 // A negative `offset`, or one past the end, leaves `row` and `col` unchanged.
 HPtr Elm_Kernel_Parser_findSubString(HPtr target, int64_t offset, int64_t row,
                                      int64_t col, HPtr str) {
-    // As in isSubString, both strings are passed through `parserFlatten` before either
-    // view is taken.
-    HPointer targetHP = Export::decode(target.toBits());
-    HPointer strHP = Export::decode(str.toBits());
-    Elm::StackRootGuard guard(&targetHP, &strHP);
-    targetHP = parserFlatten(targetHP);
-    strHP = parserFlatten(strHP);
-    ParserStr small = parserView(targetHP);
-    ParserStr big = parserView(strHP);
+    ParserStr small = resolveString(target);
+    ParserStr big = resolveString(str);
     i64 smallLen = stringLen(small);
     i64 bigLen = stringLen(big);
 

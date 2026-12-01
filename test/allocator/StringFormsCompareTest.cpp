@@ -403,6 +403,12 @@ void test_six_forms_equal_and_compare() {
            "sHigh:rope(utf8+u16+utf8)");
     B.slice(sCjk, 2, 2, Tag_String, "sCjk:slice");
     B.rope(sLow, {150}, {Builder::P_UTF8LEAF, Builder::P_U16}, true, "sLow:rope");
+    // A surrogate unit (orders above every BMP letter) deep in a long text, so the mixed-width
+    // run comparison finds it past several whole blocks.
+    const std::u16string lSurr = withUnit(L, 4000, static_cast<char16_t>(0xD83D));
+    B.u16(lSurr, Tag_LargeStringHeader, "lSurr:largeheader");
+    B.rope(lSurr, {3990, 4010},
+           {Builder::P_UTF8LEAF, Builder::P_U16, Builder::P_UTF8VIEW}, false, "lSurr:rope");
     scratch.reset();
 
     // Every one of the six tags is present.

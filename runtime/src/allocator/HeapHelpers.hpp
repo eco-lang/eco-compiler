@@ -1396,11 +1396,24 @@ inline HPointer custom(u16 ctor, const std::vector<Unboxable>& values, u64 unbox
     return Allocator::instance().wrap(obj);
 }
 
+// Returns constructor `ctor` of a custom type with the one field `value`, of slot kind `kind` (low 2
+// bits used): what `custom` returns for one field, allocated as `tuple2` is, without its vectors. A
+// boxed field is rooted across the allocation. A GC point.
+inline HPointer custom1(u16 ctor, Unboxable value, u8 kind) {
+    const u64 k = static_cast<u64>(kind) & 0x3;
+    uint64_t root = static_cast<uint64_t>(value.i);
+    Custom* obj = static_cast<Custom*>(
+        eco_alloc_with_roots(Tag_Custom, wideByteSize(Tag_Custom, 1), &root, 1, k == 0 ? 0x1 : 0x0));
+    assert(obj->header.size == 1 && obj->header.unboxed == extWords(1, CUSTOM_HDR_SLOTS));
+    obj->ctor = ctor;
+    obj->unboxed = k;
+    std::memcpy(&obj->values[0], &root, sizeof(Unboxable));
+    return Allocator::instance().wrap(obj);
+}
+
 // Returns `Just value`, where `value` has slot kind `kind` (low 2 bits used). A GC point.
 inline HPointer justKind(Unboxable value, u8 kind) {
-    std::vector<Unboxable> vals = {value};
-    u64 mask = static_cast<u64>(kind) & 0x3;
-    return custom(0, vals, mask);
+    return custom1(0, value, kind);
 }
 
 // Returns `Just value`, with the value boxed when `is_boxed` is true and an Int when it is false. A GC
@@ -1412,17 +1425,13 @@ inline HPointer just(Unboxable value, bool is_boxed) {
 // Returns `Ok value` (constructor 0), with the value boxed when `is_boxed` is true and an Int when it is
 // false. A GC point.
 inline HPointer ok(Unboxable value, bool is_boxed) {
-    std::vector<Unboxable> vals = {value};
-    u64 mask = is_boxed ? 0 : 1;
-    return custom(0, vals, mask);  // Ok is ctor 0
+    return custom1(0, value, is_boxed ? 0 : 1);  // Ok is ctor 0
 }
 
 // Returns `Err value` (constructor 1), with the value boxed when `is_boxed` is true and an Int when it is
 // false. A GC point.
 inline HPointer err(Unboxable value, bool is_boxed) {
-    std::vector<Unboxable> vals = {value};
-    u64 mask = is_boxed ? 0 : 1;
-    return custom(1, vals, mask);  // Err is ctor 1
+    return custom1(1, value, is_boxed ? 0 : 1);  // Err is ctor 1
 }
 
 // ============================================================================

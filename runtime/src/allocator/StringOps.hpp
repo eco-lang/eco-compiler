@@ -169,6 +169,18 @@ HPointer makeSlice(HPointer base, u32 offset, u32 len);
 // children's. Both arguments are kept alive across the allocation. A GC point.
 HPointer makeRope(HPointer left, HPointer right);
 
+// The longest leaf, in UTF-16 units, that `++` makes by merging a short operand into the leaf at
+// the near end of a rope (see `appendRope`).
+constexpr u32 kRopeLeafMergeMax = 1024;
+
+// Returns `a` followed by `b` as a rope, for `append` when the result is not copied. When `b` is at
+// most `kRopeLeafMergeMax` units and `a` is a rope whose right child is not a rope and would stay
+// within that bound with `b` added, the result is `a`'s left child followed by that child and `b`
+// copied into one leaf; symmetrically for a short `a` and a rope `b` whose left child is not a rope.
+// Otherwise it is a new rope over `a` and `b`. So a String grown by many short appends has leaves
+// of up to that bound rather than one per append. Both must be non-empty Strings. A GC point.
+HPointer appendRope(HPointer a, HPointer b);
+
 // Returns a new UTF-8 view of the `len` bytes of `base` starting at byte `byteOffset`, or the Empty
 // constant when `len` is 0.
 //
@@ -265,6 +277,12 @@ inline std::u16string toStdU16String(void* str);
 // reads `str` through raw pointers. A rope is walked with an explicit stack in a `std::vector`, so
 // a deep rope uses no recursion; that vector is the walk's only allocation, and it is in C++
 // memory, not the Elm heap.
+// The capacity to reserve for an explicit stack walking the rope `str`: its leaf count, which
+// bounds the stack's depth, capped so a huge rope does not reserve more than it is likely to need.
+inline size_t ropeWalkReserve(void* str) {
+    return std::min<size_t>(static_cast<ElmStringRope*>(str)->leafCount + 1u, 4096);
+}
+
 template <class F16, class F8>
 inline void forEachSegmentEx(void* str, F16&& u16cb, F8&& u8cb) {
     if (!str) return;
@@ -298,7 +316,7 @@ inline void forEachSegmentEx(void* str, F16&& u16cb, F8&& u8cb) {
 
     // In-order walk: the right child is pushed first so that the left is visited first.
     std::vector<void*> stack;
-    stack.reserve(32);
+    stack.reserve(ropeWalkReserve(str));
     stack.push_back(str);
     while (!stack.empty()) {
         void* top = stack.back();
@@ -539,10 +557,11 @@ HPointer giveBuiltHash(HPointer r, u32 raw, int site, u64 hashed);
 // Returns `a` followed by `b`.
 //
 // When either is null or empty, the other is returned as it is. When the total length is at most
-// `string_flatten_limit` the result is a new copy: a UTF-8 form when UTF-8 Strings are enabled and
-// either both are UTF-8 forms or the units are all ASCII, and a UTF-16 String otherwise.
-// Above that length the result is a rope sharing `a` and `b`, built without copying either. A GC
-// point.
+// `string_flatten_limit` and both are shorter than `string_append_rope_min`, the result is a new
+// copy: a UTF-8 form when UTF-8 Strings are enabled and either both are UTF-8 forms or the units are
+// all ASCII, and a UTF-16 String otherwise. Otherwise the result is a rope sharing `a` and `b`
+// (`appendRope`, which may copy a short operand into a short leaf), so a long String grown by
+// appends is not copied at each one. A GC point.
 inline HPointer append(void* a, void* b) {
     if (!a && !b) return alloc::emptyString();
     if (!a) return Allocator::instance().wrap(b);
@@ -555,7 +574,9 @@ inline HPointer append(void* a, void* b) {
     if (len_b == 0) return Allocator::instance().wrap(a);
 
     size_t total_len = len_a + len_b;
-    if (total_len <= Allocator::instance().getConfig().string_flatten_limit) {
+    const HeapConfig& cfg = Allocator::instance().getConfig();
+    if (total_len <= cfg.string_flatten_limit &&
+        std::max(len_a, len_b) < cfg.string_append_rope_min) {
         // The result's raw state from the parts' (policy 4), computed before anything allocates.
         u32 raw = 0;
         u64 hashed = 0;
@@ -608,12 +629,12 @@ inline HPointer append(void* a, void* b) {
         return giveBuiltHash(alloc::allocString(data.data(), total_len), raw, kBuildAppend, hashed);
     }
 
-    // makeRope keeps its HPointer arguments alive across its allocation; the raw `a` and `b`
+    // appendRope keeps its HPointer arguments alive across its allocations; the raw `a` and `b`
     // would not be updated by a collection.
     auto& allocator = Allocator::instance();
     HPointer aHp = allocator.wrap(a);
     HPointer bHp = allocator.wrap(b);
-    return makeRope(aHp, bHp);
+    return appendRope(aHp, bHp);
 }
 
 // Returns the Strings of the Elm list `stringList` joined in order.
@@ -878,7 +899,7 @@ inline bool forEachSegmentFrom(void* str, size_t off, size_t len, F16&& u16cb, F
         size_t start;
     };
     std::vector<Item> stack;
-    stack.reserve(32);
+    stack.reserve(ropeWalkReserve(str));
     stack.push_back({str, 0});
     while (!stack.empty()) {
         Item it = stack.back();
@@ -1858,7 +1879,7 @@ inline std::u16string toStdU16String(void* str) {
     char16_t* dst = reinterpret_cast<char16_t*>(out.data());
 
     std::vector<void*> stack;
-    stack.reserve(32);
+    stack.reserve(ropeWalkReserve(str));
     stack.push_back(str);
     while (!stack.empty()) {
         void* top = stack.back();

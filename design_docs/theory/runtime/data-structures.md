@@ -39,7 +39,8 @@ The thresholds choose only between sharing and copying, and the build rules for 
 append(a, b):
   if a or b is empty: return the other            # no new object
   n = len(a) + len(b)
-  if n > string_flatten_limit: return makeRope(a, b)
+  if n > string_flatten_limit or max(len(a), len(b)) >= string_append_rope_min:
+    return appendRope(a, b)
   if a and b are UTF-8: return ASCII result of bytes(a) ++ bytes(b)
   data = units(a) ++ units(b)                      # C-heap buffer
   if every unit < 0x80: return ASCII result(data)  # chain healing
@@ -53,9 +54,15 @@ slice(s, start, end):                              # after clamping
   slice:  makeSlice(s.base, s.offset + start, k)   # no slice chains
   rope:   recurse into the child holding the range, or
           makeRope(slice(left, start, |left|), slice(right, 0, end - |left|))
+
+appendRope(a, b):                                  # StringOps.cpp
+  if |b| <= kRopeLeafMergeMax and a is a rope whose right child r is not a rope
+     and |r| + |b| <= kRopeLeafMergeMax: return makeRope(a.left, r ++ b)
+  (the same for a short a and a rope b's left child)
+  return makeRope(a, b)
 ```
 
-Notice that a rope appears only above the flatten limit, which is 128 Ki code units by default. Below it, everyday strings stay on the flat path: `append`, `concat` and `join` copy into one leaf, and kernel loops, UTF-8 encoding and the parser get one contiguous buffer. Notice also that a slice of at most 128 code units is copied. Below that size a slice's own metadata is not worth having, and a short slice that is kept would otherwise hold a large buffer alive. The limit is low so that longer ranges, such as the substrings the parser takes, are shared rather than copied.
+Notice that a rope appears only above the flatten limit, which is 128 Ki code units by default, or, for `append`, once one operand is at least `string_append_rope_min` (16 Ki units): a String grown by repeated `++` is then copied only until it reaches that length, not at every append up to 128 Ki. Below both, everyday strings stay on the flat path: `append`, `concat` and `join` copy into one leaf, and kernel loops and UTF-8 encoding get one contiguous buffer. The parser reads a slice through its base and a rope one leaf at a time, walking down from the root to the leaf holding each offset it reads, so it never copies its source. `appendRope` merges a short operand into the leaf at the near end of a rope, up to `kRopeLeafMergeMax` (1 Ki units), so a String built from many short pieces has leaves of about that size rather than one per piece, and its rope is that much shallower. Notice also that a slice of at most 128 code units is copied. Below that size a slice's own metadata is not worth having, and a short slice that is kept would otherwise hold a large buffer alive. The limit is low so that longer ranges, such as the substrings the parser takes, are shared rather than copied.
 
 `concat` and `join` build a rope in one pass with a merge stack: each part is pushed, and the top two are merged while the top is no longer than the one below it. Folding left with `++` would give a rope that leans to one side, and walking that is quadratic, while the merge stack keeps the rope balanced in linear time. Ropes are not rebalanced afterward: `ensureFlat`, the one function that decides whether to flatten, has no rebalance branch, so a long chain of separate `++` calls can stay tall.
 

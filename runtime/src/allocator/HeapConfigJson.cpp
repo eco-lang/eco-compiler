@@ -258,6 +258,7 @@ void applyHeapConfigJsonFile(HeapConfig &cfg, const char *path) {
         "small_class_heap_budget_bytes",
         "small_class_cell_max_bytes",
         "string_flatten_limit",
+        "string_append_rope_min",
         "string_tiny_slice_limit",
         "utf8_view_min_len",
         "utf8_strings_enabled",
@@ -455,6 +456,9 @@ void applyHeapConfigJsonFile(HeapConfig &cfg, const char *path) {
     if (auto it = doc.find("string_flatten_limit"); it != doc.end())
         cfg.string_flatten_limit =
             parseByteSize(*it, "string_flatten_limit");
+    if (auto it = doc.find("string_append_rope_min"); it != doc.end())
+        cfg.string_append_rope_min =
+            parseByteSize(*it, "string_append_rope_min");
     if (auto it = doc.find("string_tiny_slice_limit"); it != doc.end())
         cfg.string_tiny_slice_limit =
             parseByteSize(*it, "string_tiny_slice_limit");

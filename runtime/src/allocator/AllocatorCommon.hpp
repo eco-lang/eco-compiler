@@ -129,6 +129,10 @@ constexpr size_t LARGE_PTR_NURSERY_MAX_SIZE = 128 * 1024;
 // one flat string; a longer result is built as a rope (`Tag_StringRope`).
 constexpr size_t STRING_FLATTEN_LIMIT = 128 * 1024;
 
+// The default length, in UTF-16 code units, from which an operand of `++` makes the result a rope
+// whatever the total, so that a long String grown by repeated appends is not copied at each one.
+constexpr size_t STRING_APPEND_ROPE_MIN = 16 * 1024;
+
 // The default length, in UTF-16 code units, up to which a String slice is copied into a flat string
 // instead of being made a `Tag_StringSlice` view.
 constexpr size_t STRING_TINY_SLICE_LIMIT = 128;
@@ -701,6 +705,8 @@ struct HeapConfig {
     // ---- String / rope heuristics ----
 
     size_t string_flatten_limit = STRING_FLATTEN_LIMIT;
+
+    size_t string_append_rope_min = STRING_APPEND_ROPE_MIN;
 
     size_t string_tiny_slice_limit = STRING_TINY_SLICE_LIMIT;
 

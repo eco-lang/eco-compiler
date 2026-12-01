@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace Elm {
@@ -108,6 +109,38 @@ HPointer makeSlice(HPointer base, u32 offset, u32 len) {
     slc->offset = offset;
     slc->hashSlot = 0;
     return Allocator::instance().wrap(slc);
+}
+
+HPointer appendRope(HPointer a, HPointer b) {
+    void* ao = Allocator::resolveFast(a);
+    void* bo = Allocator::resolveFast(b);
+    const u32 la = static_cast<Header*>(ao)->size;
+    const u32 lb = static_cast<Header*>(bo)->size;
+    auto isRope = [](void* o) { return static_cast<Header*>(o)->tag == Tag_StringRope; };
+
+    // A short `b` joins `a`'s right leaf.
+    if (lb <= kRopeLeafMergeMax && isRope(ao)) {
+        ElmStringRope* r = static_cast<ElmStringRope*>(ao);
+        HPointer left = r->left;
+        void* ro = Allocator::resolveFast(r->right);
+        if (ro && !isRope(ro) && static_cast<Header*>(ro)->size + lb <= kRopeLeafMergeMax) {
+            Elm::StackRootGuard guard(&left);
+            HPointer leaf = append(ro, bo);
+            return makeRope(left, leaf);
+        }
+    }
+    // A short `a` joins `b`'s left leaf.
+    if (la <= kRopeLeafMergeMax && isRope(bo)) {
+        ElmStringRope* r = static_cast<ElmStringRope*>(bo);
+        HPointer right = r->right;
+        void* lo = Allocator::resolveFast(r->left);
+        if (lo && !isRope(lo) && static_cast<Header*>(lo)->size + la <= kRopeLeafMergeMax) {
+            Elm::StackRootGuard guard(&right);
+            HPointer leaf = append(ao, lo);
+            return makeRope(leaf, right);
+        }
+    }
+    return makeRope(a, b);
 }
 
 HPointer makeRope(HPointer left, HPointer right) {
@@ -1103,16 +1136,29 @@ HPointer split(void* sep, void* str) {
     rs.pushStackRootRange(parts.data(), parts.size(), ~0ULL);
     rs.pushStackRootRange(&srcHp, 1, ~0ULL);
     if (!leaves.empty()) rs.pushStackRootRange(leaves.data(), leaves.size(), ~0ULL);
-    // The part [s, e): from the one leaf that holds it when there is one, otherwise from the source.
-    // Parts come in order, so the leaf index only moves forward.
+    // The part [s, e): from the one leaf that holds it when there is one, otherwise appended from
+    // the pieces of the leaves it covers, so no part walks down the rope from its root (a rope
+    // built by appending is one level deeper per leaf). Parts come in order, so the leaf index only
+    // moves forward.
     size_t li = 0;
     auto part = [&](size_t s, size_t e) -> HPointer {
         if (!leaves.empty() && s < e) {
             while (li + 1 < leaves.size() && leafStarts[li + 1] <= s) ++li;
             void* leaf = Allocator::resolveFast(leaves[li]);
             const size_t ls = leafStarts[li];
-            if (e <= ls + static_cast<Header*>(leaf)->size)
+            const size_t le = ls + static_cast<Header*>(leaf)->size;
+            if (e <= le)
                 return slice(leaf, static_cast<i64>(s - ls), static_cast<i64>(e - ls));
+            HPointer acc = slice(leaf, static_cast<i64>(s - ls), static_cast<i64>(le - ls));
+            Elm::StackRootGuard accRoot(&acc);
+            for (size_t k = li + 1; k < leaves.size() && leafStarts[k] < e; ++k) {
+                void* lk = Allocator::resolveFast(leaves[k]);
+                const size_t ks = leafStarts[k];
+                const size_t ke = std::min(e, ks + static_cast<size_t>(static_cast<Header*>(lk)->size));
+                HPointer piece = slice(lk, 0, static_cast<i64>(ke - ks));
+                acc = append(Allocator::resolveFast(acc), Allocator::resolveFast(piece));
+            }
+            return acc;
         }
         return slice(Allocator::resolveFast(srcHp), static_cast<i64>(s), static_cast<i64>(e));
     };
@@ -1366,6 +1412,132 @@ std::string toStdString(void* str) {
 // The out-of-line halves of equal and compare
 // ============================================================================
 
+namespace {
+
+// Returns the index of the first of the `n` units at which `a` and `b`, each of width `TA`/`TB`
+// (`u8` for a UTF-8 run, whose bytes are its units, or `u16`), differ, or `n` when they agree.
+// Same widths take `memcmp` first; mixed widths compare blocks of 32 units without a branch per
+// unit, then find the unit within the first block that differs.
+template <class TA, class TB>
+inline size_t firstDiff(const TA* a, const TB* b, size_t n) {
+    if constexpr (std::is_same_v<TA, TB>) {
+        if (std::memcmp(a, b, n * sizeof(TA)) == 0) return n;
+    } else {
+        constexpr size_t kBlock = 32;
+        size_t i = 0;
+        for (; i + kBlock <= n; i += kBlock) {
+            u16 diff = 0;
+            for (size_t j = 0; j < kBlock; ++j)
+                diff |= static_cast<u16>(static_cast<u16>(a[i + j]) ^ static_cast<u16>(b[i + j]));
+            if (diff) break;
+        }
+        for (; i < n; ++i)
+            if (static_cast<u16>(a[i]) != static_cast<u16>(b[i])) return i;
+        return n;
+    }
+    for (size_t i = 0; i < n; ++i)
+        if (static_cast<u16>(a[i]) != static_cast<u16>(b[i])) return i;
+    return n;
+}
+
+// The segments of a String, produced one at a time, in order: a rope's leaves come from an
+// in-order walk with an explicit stack, so a comparison that stops early never visits the rest. The
+// stack holds at most the rope's height plus one entries; a rope whose stored height is below
+// `kRopeHeightMax` (63, where the stored height stops counting) fits the 64 entries on the C++ stack,
+// and only a taller one uses a `std::vector`. Does not allocate on the Elm heap, so the pointers stay
+// valid while it is used.
+class SegCursor {
+public:
+    explicit SegCursor(void* str) {
+        if (!str) return;
+        Header* h = static_cast<Header*>(str);
+        if (h->tag == Tag_StringRope && h->unboxed >= kRopeHeightMax) {
+            deep_.reserve(ropeWalkReserve(str));
+            useDeep_ = true;
+        }
+        push(str);
+    }
+    // Moves to the next non-empty segment, into `seg`; false when there is none.
+    bool next(SegView& seg) {
+        while (void* top = pop()) {
+            if (static_cast<Header*>(top)->tag == Tag_StringRope) {
+                ElmStringRope* r = static_cast<ElmStringRope*>(top);
+                // The right child is pushed first so that the left is visited first.
+                if (void* right = Allocator::resolveFast(r->right)) push(right);
+                if (void* left = Allocator::resolveFast(r->left)) push(left);
+                continue;
+            }
+            UnitRun run = unitRun(top);
+            if (run.n == 0) continue;
+            seg = run.wide ? SegView{run.wide, run.n, true} : SegView{run.bytes, run.n, false};
+            return true;
+        }
+        return false;
+    }
+
+private:
+    static constexpr u32 kFixed = 64;
+    void* fixed_[kFixed];
+    u32 n_ = 0;
+    bool useDeep_ = false;
+    std::vector<void*> deep_;
+
+    void push(void* o) {
+        if (useDeep_) {
+            deep_.push_back(o);
+        } else {
+            assert(n_ < kFixed && "SegCursor: rope deeper than its stored height");
+            fixed_[n_++] = o;
+        }
+    }
+    void* pop() {
+        if (useDeep_) {
+            if (deep_.empty()) return nullptr;
+            void* o = deep_.back();
+            deep_.pop_back();
+            return o;
+        }
+        return n_ ? fixed_[--n_] : nullptr;
+    }
+};
+
+// Walks the segments of `a` and `b` side by side, comparing the overlap of the current two as one
+// run. Returns true with the two differing units in `ca` and `cb` at the first unit where they
+// differ, and false when one runs out first or both end together. Segments are taken one at a time,
+// so a difference near the start costs no walk over the rest of a rope. Does not allocate on the Elm
+// heap, so the segment pointers stay valid.
+bool firstMismatch(void* a, void* b, u16& ca, u16& cb) {
+    SegCursor ac(a), bc(b);
+    SegView sa{}, sb{};
+    bool haveA = ac.next(sa), haveB = bc.next(sb);
+    u32 aOff = 0, bOff = 0;
+    while (haveA && haveB) {
+        const u32 n = std::min(sa.len - aOff, sb.len - bOff);
+        size_t d;
+        if (sa.isU16) {
+            const u16* pa = static_cast<const u16*>(sa.p) + aOff;
+            d = sb.isU16 ? firstDiff(pa, static_cast<const u16*>(sb.p) + bOff, n)
+                         : firstDiff(pa, static_cast<const u8*>(sb.p) + bOff, n);
+        } else {
+            const u8* pa = static_cast<const u8*>(sa.p) + aOff;
+            d = sb.isU16 ? firstDiff(pa, static_cast<const u16*>(sb.p) + bOff, n)
+                         : firstDiff(pa, static_cast<const u8*>(sb.p) + bOff, n);
+        }
+        if (d < n) {
+            ca = segElemAt(sa, aOff + static_cast<u32>(d));
+            cb = segElemAt(sb, bOff + static_cast<u32>(d));
+            return true;
+        }
+        aOff += n;
+        bOff += n;
+        if (aOff == sa.len) { haveA = ac.next(sa); aOff = 0; }
+        if (bOff == sb.len) { haveB = bc.next(sb); bOff = 0; }
+    }
+    return false;
+}
+
+} // namespace
+
 bool equalSlow(void* a, void* b) {
     Header* ha = static_cast<Header*>(a);
     // Each side one contiguous run of UTF-16 units. singleSegmentView gives null for a UTF-8 form
@@ -1375,60 +1547,17 @@ bool equalSlow(void* a, void* b) {
     if (aPtr && bPtr) {
         return std::memcmp(aPtr, bPtr, ha->size * sizeof(u16)) == 0;
     }
-
-    // Walk both Strings' segments side by side, unit by unit. Nothing here allocates on the Elm
-    // heap, so the segment pointers stay valid.
-    std::vector<SegView> aSegs, bSegs;
-    aSegs.reserve(16); bSegs.reserve(16);
-    collectSegs(a, aSegs);
-    collectSegs(b, bSegs);
-
-    size_t ai = 0, bi = 0;
-    u32 aOff = 0, bOff = 0;
-    while (ai < aSegs.size() && bi < bSegs.size()) {
-        if (segElemAt(aSegs[ai], aOff) != segElemAt(bSegs[bi], bOff)) return false;
-        if (++aOff == aSegs[ai].len) { ++ai; aOff = 0; }
-        if (++bOff == bSegs[bi].len) { ++bi; bOff = 0; }
-    }
-    return ai == aSegs.size() && bi == bSegs.size();
+    // The lengths are equal (the caller's precondition), so no mismatch means equal.
+    u16 ca, cb;
+    return !firstMismatch(a, b, ca, cb);
 }
 
 int compareSlow(void* a, void* b) {
     Header* ha = static_cast<Header*>(a);
     Header* hb = static_cast<Header*>(b);
-    auto charCompare = [](const u16* pa, const u16* pb, size_t n) -> int {
-        for (size_t i = 0; i < n; ++i) {
-            if (pa[i] != pb[i]) {
-                return static_cast<int>(pa[i]) - static_cast<int>(pb[i]);
-            }
-        }
-        return 0;
-    };
-
-    auto [aPtr, aLen] = singleSegmentView(a);
-    auto [bPtr, bLen] = singleSegmentView(b);
-    if (aPtr && bPtr) {
-        size_t min_len = std::min<size_t>(aLen, bLen);
-        int c = charCompare(aPtr, bPtr, min_len);
-        if (c != 0) return c;
-        return static_cast<int>(aLen) - static_cast<int>(bLen);
-    }
-
-    // As in equalSlow. A byte compares as the unit it stands for.
-    std::vector<SegView> aSegs, bSegs;
-    aSegs.reserve(16); bSegs.reserve(16);
-    collectSegs(a, aSegs);
-    collectSegs(b, bSegs);
-
-    size_t ai = 0, bi = 0;
-    u32 aOff = 0, bOff = 0;
-    while (ai < aSegs.size() && bi < bSegs.size()) {
-        u16 ca = segElemAt(aSegs[ai], aOff);
-        u16 cb = segElemAt(bSegs[bi], bOff);
-        if (ca != cb) return static_cast<int>(ca) - static_cast<int>(cb);
-        if (++aOff == aSegs[ai].len) { ++ai; aOff = 0; }
-        if (++bOff == bSegs[bi].len) { ++bi; bOff = 0; }
-    }
+    // A byte compares as the unit it stands for; a String orders before a longer one it begins.
+    u16 ca, cb;
+    if (firstMismatch(a, b, ca, cb)) return static_cast<int>(ca) - static_cast<int>(cb);
     return static_cast<int>(ha->size) - static_cast<int>(hb->size);
 }
 

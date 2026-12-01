@@ -641,6 +641,78 @@ static void test_rope_chain_of_appends_survives_gc() {
     });
 }
 
+// The leaf count of `obj`: 1 for a non-rope String.
+static u32 leafCountOf(void* obj) {
+    if (alloc::getTag(obj) != Tag_StringRope) return 1;
+    return static_cast<ElmStringRope*>(obj)->leafCount;
+}
+
+static void test_append_short_operands_stay_flat() {
+    rc::check("append of two operands below string_append_rope_min copies", []() {
+        auto& alloc = initAllocator();
+        const size_t n = alloc.getConfig().string_append_rope_min - 1;
+        HPointer a = makeString(makeAsciiPattern(n));
+        HPointer b = makeString(makeAsciiPattern(n));
+        HPointer r = StringOps::append(alloc.resolve(a), alloc.resolve(b));
+        RC_ASSERT(alloc::getTag(alloc.resolve(r)) != Tag_StringRope);
+        RC_ASSERT(getString(r) == makeAsciiPattern(n) + makeAsciiPattern(n));
+    });
+}
+
+static void test_append_long_operand_builds_rope() {
+    rc::check("append with one operand at string_append_rope_min builds a rope", []() {
+        auto& alloc = initAllocator();
+        const size_t n = alloc.getConfig().string_append_rope_min;
+        if (2 * n > alloc.getConfig().string_flatten_limit) RC_FAIL("precondition: limits overlap");
+        HPointer a = makeString(makeAsciiPattern(n));
+        // Longer than a merged leaf, so it is not folded into one.
+        HPointer b = makeString(makeAsciiPattern(StringOps::kRopeLeafMergeMax + 1));
+        HPointer r = StringOps::append(alloc.resolve(a), alloc.resolve(b));
+        RC_ASSERT(alloc::getTag(alloc.resolve(r)) == Tag_StringRope);
+        RC_ASSERT(getString(r) ==
+                  makeAsciiPattern(n) + makeAsciiPattern(StringOps::kRopeLeafMergeMax + 1));
+    });
+}
+
+// Grows a String by `steps` appends of short pieces, prepending when `prepend` is set, with a
+// minor GC every 500 steps, and checks the units and that the leaves were merged.
+static void growByShortPieces(bool prepend) {
+    auto& alloc = initAllocator();
+    const int steps = 3000;
+    HPointer running = alloc::emptyString();
+    std::string expected;
+    alloc.getRootSet().addRoot(&running);
+    for (int i = 0; i < steps; ++i) {
+        std::string piece = "<p" + std::to_string(i) + ">" + makeAsciiPattern(20 + i % 17);
+        HPointer p = makeString(piece);
+        void* po = alloc.resolve(p);
+        void* ro = alloc::isConstant(running) ? nullptr : alloc.resolve(running);
+        running = prepend ? StringOps::append(po, ro) : StringOps::append(ro, po);
+        expected = prepend ? piece + expected : expected + piece;
+        if (i % 500 == 499) alloc.minorGC();
+    }
+    void* obj = alloc.resolve(running);
+    RC_ASSERT(alloc::getTag(obj) == Tag_StringRope);
+    RC_ASSERT(getString(running) == expected);
+    // Everything past the first string_append_rope_min units went into merged leaves of about
+    // kRopeLeafMergeMax / 2 units or more, not one leaf per piece.
+    const size_t tail = expected.size() - alloc.getConfig().string_append_rope_min;
+    RC_ASSERT(leafCountOf(obj) <= 2 * tail / StringOps::kRopeLeafMergeMax + 2);
+    alloc.getRootSet().removeRoot(&running);
+}
+
+static void test_append_merges_short_pieces() {
+    rc::check("appending short pieces to a rope merges them into leaves", []() {
+        growByShortPieces(false);
+    });
+}
+
+static void test_prepend_merges_short_pieces() {
+    rc::check("prepending short pieces to a rope merges them into leaves", []() {
+        growByShortPieces(true);
+    });
+}
+
 static void test_rope_slice_yields_correct_substring() {
     rc::check("slicing across a rope boundary returns the right substring", []() {
         auto& alloc = initAllocator();
@@ -750,6 +822,14 @@ void registerStringOpsTests(Testing::TestSuite& suite) {
                                 test_rope_toStdU16String_round_trip));
     suite.add(Testing::TestCase("StringOps: rope from many appends survives GC",
                                 test_rope_chain_of_appends_survives_gc));
+    suite.add(Testing::TestCase("StringOps::append of short operands copies",
+                                test_append_short_operands_stay_flat));
+    suite.add(Testing::TestCase("StringOps::append with a long operand builds a rope",
+                                test_append_long_operand_builds_rope));
+    suite.add(Testing::TestCase("StringOps::append merges short pieces into rope leaves",
+                                test_append_merges_short_pieces));
+    suite.add(Testing::TestCase("StringOps::append merges prepended short pieces",
+                                test_prepend_merges_short_pieces));
     suite.add(Testing::TestCase("StringOps::slice across rope boundary",
                                 test_rope_slice_yields_correct_substring));
 
