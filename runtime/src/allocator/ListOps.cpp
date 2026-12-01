@@ -42,9 +42,8 @@ bool chunkEligible(const SpineShape& s) {
 // Returns the backing of the chunk view `view`, resolved now. A raw backing pointer taken before the view
 // was allocated may be stale. Nothing in this file calls it.
 ListBacking* resolveViewBacking(HPointer view) {
-    auto& allocator = Allocator::instance();
-    return static_cast<ListBacking*>(allocator.resolve(
-        static_cast<ConsChunk*>(allocator.resolve(view))->backing));
+    return static_cast<ListBacking*>(Allocator::resolveFast(
+        static_cast<ConsChunk*>(Allocator::resolveFast(view))->backing));
 }
 
 } // namespace
@@ -62,8 +61,7 @@ HPointer tail(HPointer list) {
         return alloc::nothing();
     }
 
-    auto& allocator = Allocator::instance();
-    void* cell = allocator.resolve(list);
+    void* cell = Allocator::resolveFast(list);
 
     return alloc::just(alloc::boxed(alloc::listTailOf(list)), true);
 }
@@ -175,7 +173,6 @@ HPointer filter(Predicate pred, HPointer list) {
 HPointer filterMap(FilterMapper mapper, HPointer list) {
     if (alloc::isNil(list)) return alloc::listNil();
 
-    auto& allocator = Allocator::instance();
 
     // Rooted as in `map`.
     alloc::RootedElems results(static_cast<size_t>(length(list)));
@@ -194,7 +191,7 @@ HPointer filterMap(FilterMapper mapper, HPointer list) {
 
         // `maybeResult` is fresh from `mapper`, and nothing below allocates before its value is copied out.
         if (!alloc::isConstant(maybeResult)) {
-            void* justCell = allocator.resolve(maybeResult);
+            void* justCell = Allocator::resolveFast(maybeResult);
             Custom* just = static_cast<Custom*>(justCell);
             if (just->header.tag == Tag_Custom && just->ctor == 0) {
                 u8 val_kind = static_cast<u8>(fieldKind(just->unboxed, 0));
@@ -331,12 +328,11 @@ HPointer drop(i64 n, HPointer list) {
     if (n <= 0) return list;
     if (alloc::isNil(list)) return alloc::listNil();
 
-    auto& allocator = Allocator::instance();
     HPointer current = list;
     i64 remaining = n;
 
     while (remaining > 0 && !alloc::isNil(current) && current.ptr_ind == 0) {
-        void* node = allocator.resolve(current);
+        void* node = Allocator::resolveFast(current);
         Header* hdr = getHeader(node);
         if (hdr->tag == Tag_Cons) {
             current = static_cast<Cons*>(node)->tail;
@@ -344,7 +340,7 @@ HPointer drop(i64 n, HPointer list) {
         } else if (hdr->tag == Tag_ConsChunk) {
             ConsChunk* cv = static_cast<ConsChunk*>(node);
             ListBacking* lb = static_cast<ListBacking*>(
-                allocator.resolve(cv->backing));
+                Allocator::resolveFast(cv->backing));
             u32 run = lb->header.size - cv->offset;
             if (cv->len < run) run = cv->len;
             if (remaining >= static_cast<i64>(run)) {

@@ -399,7 +399,6 @@ inline void copyInto(void* str, u16* dst) {
 // cost grows with the rope's depth. Does not allocate.
 inline u16 charAt(void* str, i64 index) {
     if (!str) return 0;
-    auto& allocator = Allocator::instance();
 
     while (true) {
         Header* hdr = static_cast<Header*>(str);
@@ -416,7 +415,7 @@ inline u16 charAt(void* str, i64 index) {
         }
         if (hdr->tag == Tag_StringSlice) {
             ElmStringSlice* slc = static_cast<ElmStringSlice*>(str);
-            void* base = allocator.resolve(slc->base);
+            void* base = Allocator::resolveFast(slc->base);
             // The base may be a large String; flatStringChars reads either flat form.
             return flatStringChars(base)[slc->offset + index];
         }
@@ -428,13 +427,13 @@ inline u16 charAt(void* str, i64 index) {
         }
         // Tag_StringRope: descend.
         ElmStringRope* r = static_cast<ElmStringRope*>(str);
-        void* leftObj = allocator.resolve(r->left);
+        void* leftObj = Allocator::resolveFast(r->left);
         u32 leftLen = static_cast<Header*>(leftObj)->size;
         if (static_cast<u64>(index) < leftLen) {
             str = leftObj;
         } else {
             index -= leftLen;
-            str = allocator.resolve(r->right);
+            str = Allocator::resolveFast(r->right);
         }
     }
 }
@@ -605,8 +604,8 @@ inline HPointer append(void* a, void* b) {
             HPointer bHp = allocator.wrap(b);
             AsciiOut out;
             { Elm::StackRootGuard g(&aHp, &bHp); out = allocAsciiOut(total_len); }
-            auto pa = utf8Bytes(allocator.resolve(aHp));
-            auto pb = utf8Bytes(allocator.resolve(bHp));
+            auto pa = utf8Bytes(Allocator::resolveFast(aHp));
+            auto pb = utf8Bytes(Allocator::resolveFast(bHp));
             std::memcpy(out.dst, pa.first, pa.second);
             std::memcpy(out.dst + pa.second, pb.first, pb.second);
             return giveBuiltHash(finishAsciiOut(out), raw, kBuildAppend, hashed);
@@ -1226,7 +1225,7 @@ inline HPointer toUpper(void* str) {
         HPointer srcHp = allocator.wrap(str);
         AsciiOut out;
         { Elm::StackRootGuard guard(&srcHp); out = allocAsciiOut(len); }
-        auto pr = utf8Bytes(allocator.resolve(srcHp));
+        auto pr = utf8Bytes(Allocator::resolveFast(srcHp));
         for (u32 i = 0; i < len; ++i) {
             u8 c = pr.first[i];
             out.dst[i] = (c >= 'a' && c <= 'z') ? static_cast<u8>(c - 32) : c;
@@ -1244,7 +1243,7 @@ inline HPointer toUpper(void* str) {
         Elm::StackRootGuard guard(&srcHp);
         out = alloc::allocStringBlank(len);
     }
-    copyInto(allocator.resolve(srcHp), out.chars);
+    copyInto(Allocator::resolveFast(srcHp), out.chars);
     for (u32 i = 0; i < out.length; ++i) {
         u16 c = out.chars[i];
         if (c >= 'a' && c <= 'z') out.chars[i] = c - 32;
@@ -1268,7 +1267,7 @@ inline HPointer toLower(void* str) {
         HPointer srcHp = allocator.wrap(str);
         AsciiOut out;
         { Elm::StackRootGuard guard(&srcHp); out = allocAsciiOut(len); }
-        auto pr = utf8Bytes(allocator.resolve(srcHp));
+        auto pr = utf8Bytes(Allocator::resolveFast(srcHp));
         for (u32 i = 0; i < len; ++i) {
             u8 c = pr.first[i];
             out.dst[i] = (c >= 'A' && c <= 'Z') ? static_cast<u8>(c + 32) : c;
@@ -1286,7 +1285,7 @@ inline HPointer toLower(void* str) {
         Elm::StackRootGuard guard(&srcHp);
         out = alloc::allocStringBlank(len);
     }
-    copyInto(allocator.resolve(srcHp), out.chars);
+    copyInto(Allocator::resolveFast(srcHp), out.chars);
     for (u32 i = 0; i < out.length; ++i) {
         u16 c = out.chars[i];
         if (c >= 'A' && c <= 'Z') out.chars[i] = c + 32;
@@ -1311,7 +1310,7 @@ inline HPointer reverse(void* str) {
         HPointer srcHp = allocator.wrap(str);
         AsciiOut out;
         { Elm::StackRootGuard guard(&srcHp); out = allocAsciiOut(len); }
-        auto pr = utf8Bytes(allocator.resolve(srcHp));
+        auto pr = utf8Bytes(Allocator::resolveFast(srcHp));
         for (u32 i = 0; i < len; ++i) out.dst[i] = pr.first[len - 1 - i];
         return finishAsciiOut(out);
     }
@@ -1324,7 +1323,7 @@ inline HPointer reverse(void* str) {
         out = alloc::allocStringBlank(len);
     }
     u32 written = 0;
-    forEachSegment(allocator.resolve(srcHp), [&](const u16* p, u32 n) {
+    forEachSegment(Allocator::resolveFast(srcHp), [&](const u16* p, u32 n) {
         // Each segment, reversed, goes just before the segments already written.
         u16* dst = out.chars + (out.length - written - n);
         for (u32 i = 0; i < n; ++i) dst[i] = p[n - 1 - i];
@@ -1434,7 +1433,7 @@ inline HPointer repeat(void* str, i64 n) {
         HPointer srcHp = allocator.wrap(str);
         AsciiOut out;
         { Elm::StackRootGuard guard(&srcHp); out = allocAsciiOut(total); }
-        auto pr = utf8Bytes(allocator.resolve(srcHp));
+        auto pr = utf8Bytes(Allocator::resolveFast(srcHp));
         std::memcpy(out.dst, pr.first, srcLen);
         for (i64 i = 1; i < n; ++i)
             std::memcpy(out.dst + static_cast<size_t>(i) * srcLen, out.dst, srcLen);
@@ -1449,7 +1448,7 @@ inline HPointer repeat(void* str, i64 n) {
         Elm::StackRootGuard guard(&srcHp);
         out = alloc::allocStringBlank(total_len);
     }
-    void* src = allocator.resolve(srcHp);
+    void* src = Allocator::resolveFast(srcHp);
     // Copy the source once, then copy that first copy forward.
     copyInto(src, out.chars);
     for (i64 i = 1; i < n; ++i) {
@@ -1490,7 +1489,7 @@ inline HPointer padLeft(void* str, i64 n, u16 padChar) {
         AsciiOut out;
         { Elm::StackRootGuard guard(&srcHp); out = allocAsciiOut(static_cast<size_t>(n)); }
         for (size_t i = 0; i < pad_count; ++i) out.dst[i] = static_cast<u8>(padChar);
-        auto pr = utf8Bytes(allocator.resolve(srcHp));
+        auto pr = utf8Bytes(Allocator::resolveFast(srcHp));
         std::memcpy(out.dst + pad_count, pr.first, len);
         return finishAsciiOut(out);
     }
@@ -1503,7 +1502,7 @@ inline HPointer padLeft(void* str, i64 n, u16 padChar) {
         out = alloc::allocStringBlank(static_cast<size_t>(n));
     }
     for (size_t i = 0; i < pad_count; ++i) out.chars[i] = padChar;
-    copyInto(allocator.resolve(srcHp), out.chars + pad_count);
+    copyInto(Allocator::resolveFast(srcHp), out.chars + pad_count);
     return out.hp;
 }
 
@@ -1532,7 +1531,7 @@ inline HPointer padRight(void* str, i64 n, u16 padChar) {
         HPointer srcHp = allocator.wrap(str);
         AsciiOut out;
         { Elm::StackRootGuard guard(&srcHp); out = allocAsciiOut(static_cast<size_t>(n)); }
-        auto pr = utf8Bytes(allocator.resolve(srcHp));
+        auto pr = utf8Bytes(Allocator::resolveFast(srcHp));
         std::memcpy(out.dst, pr.first, len);
         for (u32 i = len; i < out.len; ++i) out.dst[i] = static_cast<u8>(padChar);
         return finishAsciiOut(out);
@@ -1545,7 +1544,7 @@ inline HPointer padRight(void* str, i64 n, u16 padChar) {
         Elm::StackRootGuard guard(&srcHp);
         out = alloc::allocStringBlank(static_cast<size_t>(n));
     }
-    copyInto(allocator.resolve(srcHp), out.chars);
+    copyInto(Allocator::resolveFast(srcHp), out.chars);
     for (u32 i = len; i < out.length; ++i) out.chars[i] = padChar;
     return out.hp;
 }
@@ -1837,7 +1836,7 @@ inline HPointer cons(u32 c, void* str) {
         AsciiOut out;
         { Elm::StackRootGuard guard(&srcHp); out = allocAsciiOut(total_len); }
         out.dst[0] = static_cast<u8>(c);
-        auto pr = utf8Bytes(allocator.resolve(srcHp));
+        auto pr = utf8Bytes(Allocator::resolveFast(srcHp));
         std::memcpy(out.dst + 1, pr.first, pr.second);
         return giveBuiltHash(finishAsciiOut(out), raw, kBuildCons, hashed);
     }
@@ -1849,7 +1848,7 @@ inline HPointer cons(u32 c, void* str) {
         out = alloc::allocStringBlank(total_len);
     }
     for (u32 k = 0; k < n; ++k) out.chars[k] = units[k];
-    if (len > 0) copyInto(allocator.resolve(srcHp), out.chars + n);
+    if (len > 0) copyInto(Allocator::resolveFast(srcHp), out.chars + n);
     return giveBuiltHash(out.hp, raw, kBuildCons, hashed);
 }
 
@@ -1956,7 +1955,7 @@ inline std::u16string toStdU16String(void* str) {
         ElmStringSlice* slc = static_cast<ElmStringSlice*>(str);
         u32 len = slc->header.size;
         u32 offset = slc->offset;
-        void* base = Allocator::instance().resolve(slc->base);
+        void* base = Allocator::resolveFast(slc->base);
         // The base may be a large String; flatStringChars reads either flat form.
         return std::u16string(reinterpret_cast<const char16_t*>(flatStringChars(base) + offset), len);
     }
@@ -1970,7 +1969,6 @@ inline std::u16string toStdU16String(void* str) {
     }
     // A rope: an in-order walk with an explicit stack, as in forEachSegmentEx, copying into a
     // result sized from the rope's length.
-    auto& allocator = Allocator::instance();
     std::u16string out;
     out.resize(hdr->size);
     char16_t* dst = reinterpret_cast<char16_t*>(out.data());
@@ -1992,7 +1990,7 @@ inline std::u16string toStdU16String(void* str) {
             dst += lh->header.size;
         } else if (h->tag == Tag_StringSlice) {
             ElmStringSlice* slc = static_cast<ElmStringSlice*>(top);
-            void* base = allocator.resolve(slc->base);
+            void* base = Allocator::resolveFast(slc->base);
             std::memcpy(dst, flatStringChars(base) + slc->offset, slc->header.size * sizeof(u16));
             dst += slc->header.size;
         } else if (h->tag == Tag_StringUtf8View || h->tag == Tag_StringUtf8Leaf) {
@@ -2003,8 +2001,8 @@ inline std::u16string toStdU16String(void* str) {
             dst += pr.second;
         } else if (h->tag == Tag_StringRope) {
             ElmStringRope* r = static_cast<ElmStringRope*>(top);
-            void* rightObj = allocator.resolve(r->right);
-            void* leftObj = allocator.resolve(r->left);
+            void* rightObj = Allocator::resolveFast(r->right);
+            void* leftObj = Allocator::resolveFast(r->left);
             stack.push_back(rightObj);
             stack.push_back(leftObj);
         }

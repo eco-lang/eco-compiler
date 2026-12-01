@@ -124,7 +124,7 @@ void* onEffectsEval(void* args[]) {
     // The walk does not allocate, so `obj` stays valid while it is read.
     std::vector<uint64_t> wanted;
     for (alloc::ListCursor c(subs); !c.done(); c.next()) {
-        void* obj = Allocator::instance().resolve(c.current().p);
+        void* obj = Allocator::resolveFast(c.current().p);
         Custom* sub = static_cast<Custom*>(obj);
         if (sub->ctor == CTOR_ON_RESIZE) wanted.push_back(enc(sub->values[ON_RESIZE_TAGGER_FIELD].p));
     }
@@ -175,13 +175,13 @@ void* subMapEval(void* args[]) {
     HPointer composed = alloc::listNil();
     Elm::StackRootGuard g({&f, &sub, &tagger, &composed});
     {
-        Custom* s = static_cast<Custom*>(Allocator::instance().resolve(sub));
+        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));
         if (s->ctor != CTOR_ON_RESIZE) return args[1];
         tagger = s->values[ON_RESIZE_TAGGER_FIELD].p;
     }
     composed = alloc::allocClosure(&composedTaggerEval, 3);
     {
-        void* p = Allocator::instance().resolve(composed);   // no allocation until both captures are stored
+        void* p = Allocator::resolveFast(composed);   // no allocation until both captures are stored
         alloc::closureCapture(p, alloc::boxed(f), PK_Boxed);
         alloc::closureCapture(p, alloc::boxed(tagger), PK_Boxed);
     }

@@ -18,7 +18,7 @@ using namespace Elm;
 // ============================================================================
 
 static void test_isEmpty_nil() {
-    rc::check("isEmpty returns true for nil", []() {
+    Testing::rcCheck("isEmpty returns true for nil", []() {
         initAllocator();
 
         HPointer nil = alloc::listNil();
@@ -27,7 +27,7 @@ static void test_isEmpty_nil() {
 }
 
 static void test_isEmpty_cons() {
-    rc::check("isEmpty returns false for cons", []() {
+    Testing::rcCheck("isEmpty returns false for cons", []() {
         initAllocator();
 
         i64 n = *rc::gen::arbitrary<i64>();
@@ -42,7 +42,7 @@ static void test_isEmpty_cons() {
 // ============================================================================
 
 static void test_length_empty() {
-    rc::check("length of empty list is 0", []() {
+    Testing::rcCheck("length of empty list is 0", []() {
         initAllocator();
 
         HPointer nil = alloc::listNil();
@@ -51,7 +51,7 @@ static void test_length_empty() {
 }
 
 static void test_length_matches_input() {
-    rc::check("length matches number of elements", []() {
+    Testing::rcCheck("length matches number of elements", []() {
         initAllocator();
 
         std::vector<i64> nums = *rc::gen::container<std::vector<i64>>(
@@ -69,7 +69,7 @@ static void test_length_matches_input() {
 // ============================================================================
 
 static void test_range_creates_sequence() {
-    rc::check("range creates ascending sequence", []() {
+    Testing::rcCheck("range creates ascending sequence", []() {
         initAllocator();
 
         i64 low = *rc::gen::inRange<i64>(-100, 100);
@@ -87,7 +87,7 @@ static void test_range_creates_sequence() {
 }
 
 static void test_range_empty_when_low_greater() {
-    rc::check("range is empty when low > high", []() {
+    Testing::rcCheck("range is empty when low > high", []() {
         initAllocator();
 
         i64 low = *rc::gen::inRange<i64>(1, 100);
@@ -103,7 +103,7 @@ static void test_range_empty_when_low_greater() {
 // ============================================================================
 
 static void test_sum_empty() {
-    rc::check("sum of empty list is 0", []() {
+    Testing::rcCheck("sum of empty list is 0", []() {
         initAllocator();
 
         HPointer nil = alloc::listNil();
@@ -112,7 +112,7 @@ static void test_sum_empty() {
 }
 
 static void test_sum_matches_std() {
-    rc::check("sum matches std::accumulate", []() {
+    Testing::rcCheck("sum matches std::accumulate", []() {
         initAllocator();
 
         std::vector<i64> nums = *rc::gen::container<std::vector<i64>>(
@@ -132,7 +132,7 @@ static void test_sum_matches_std() {
 // ============================================================================
 
 static void test_reverse_empty() {
-    rc::check("reverse of empty is empty", []() {
+    Testing::rcCheck("reverse of empty is empty", []() {
         initAllocator();
 
         HPointer nil = alloc::listNil();
@@ -142,7 +142,7 @@ static void test_reverse_empty() {
 }
 
 static void test_reverse_twice_is_identity() {
-    rc::check("reverse(reverse(list)) == list", []() {
+    Testing::rcCheck("reverse(reverse(list)) == list", []() {
         initAllocator();
 
         std::vector<i64> nums = *rc::gen::container<std::vector<i64>>(
@@ -160,7 +160,7 @@ static void test_reverse_twice_is_identity() {
 }
 
 static void test_reverse_reverses_order() {
-    rc::check("reverse reverses element order", []() {
+    Testing::rcCheck("reverse reverses element order", []() {
         initAllocator();
 
         std::vector<i64> nums = *rc::gen::container<std::vector<i64>>(
@@ -183,7 +183,7 @@ static void test_reverse_reverses_order() {
 // ============================================================================
 
 static void test_append_empty_left() {
-    rc::check("append with empty left returns right", []() {
+    Testing::rcCheck("append with empty left returns right", []() {
         initAllocator();
 
         std::vector<i64> nums = *rc::gen::container<std::vector<i64>>(
@@ -199,7 +199,7 @@ static void test_append_empty_left() {
 }
 
 static void test_append_concatenates() {
-    rc::check("append concatenates lists", []() {
+    Testing::rcCheck("append concatenates lists", []() {
         initAllocator();
 
         std::vector<i64> a = *rc::gen::container<std::vector<i64>>(
@@ -225,7 +225,7 @@ static void test_append_concatenates() {
 // ============================================================================
 
 static void test_take_zero() {
-    rc::check("take 0 gives empty list", []() {
+    Testing::rcCheck("take 0 gives empty list", []() {
         initAllocator();
 
         std::vector<i64> nums = *rc::gen::container<std::vector<i64>>(
@@ -240,7 +240,7 @@ static void test_take_zero() {
 }
 
 static void test_take_partial() {
-    rc::check("take n gives first n elements", []() {
+    Testing::rcCheck("take n gives first n elements", []() {
         initAllocator();
 
         std::vector<i64> nums = *rc::gen::container<std::vector<i64>>(
@@ -263,7 +263,7 @@ static void test_take_partial() {
 // ============================================================================
 
 static void test_filter_positive() {
-    rc::check("filter positive numbers", []() {
+    Testing::rcCheck("filter positive numbers", []() {
         initAllocator();
 
         std::vector<i64> nums = *rc::gen::container<std::vector<i64>>(
@@ -287,7 +287,7 @@ static void test_filter_positive() {
 // ============================================================================
 
 static void test_sort_empty() {
-    rc::check("sort of empty is empty", []() {
+    Testing::rcCheck("sort of empty is empty", []() {
         initAllocator();
 
         HPointer nil = alloc::listNil();
@@ -298,7 +298,7 @@ static void test_sort_empty() {
 }
 
 static void test_sort_orders_elements() {
-    rc::check("sort orders elements ascending", []() {
+    Testing::rcCheck("sort orders elements ascending", []() {
         initAllocator();
 
         std::vector<i64> nums = *rc::gen::container<std::vector<i64>>(
@@ -320,7 +320,7 @@ static void test_sort_orders_elements() {
 // ============================================================================
 
 static void test_list_survives_gc() {
-    rc::check("list survives GC", []() {
+    Testing::rcCheck("list survives GC", []() {
         auto& alloc = initAllocator();
 
         std::vector<i64> nums = *rc::gen::container<std::vector<i64>>(
@@ -340,7 +340,7 @@ static void test_list_survives_gc() {
 }
 
 static void test_appended_list_survives_gc() {
-    rc::check("appended list survives GC", []() {
+    Testing::rcCheck("appended list survives GC", []() {
         auto& alloc = initAllocator();
 
         std::vector<i64> a = *rc::gen::container<std::vector<i64>>(

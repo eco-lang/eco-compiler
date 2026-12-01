@@ -27,7 +27,7 @@ HPointer fromList(HPointer list) {
             StackRootRangeGuard guard(&list, 1, 0x1);
             hp = allocator.allocLargeByteBuffer(nullptr, count);
         }
-        u8* dst = largeBytesData(static_cast<LargeByteHeader*>(allocator.resolve(hp)));
+        u8* dst = largeBytesData(static_cast<LargeByteHeader*>(Allocator::resolveFast(hp)));
         size_t i = 0;
         for (alloc::ListCursor lc(list); !lc.done() && i < count; lc.next()) {
             dst[i++] = static_cast<u8>(lc.current().i & 0xFF);
@@ -100,7 +100,7 @@ HPointer decodeUtf8(void* buf) {
 
     // Nothing allocates in this loop, so both src2.data and bs.chars stay valid. Pass 1 has checked every
     // sequence, so the continuation bytes read here exist.
-    auto src2 = alloc::byteBufferView(allocator.resolve(srcHP));
+    auto src2 = alloc::byteBufferView(Allocator::resolveFast(srcHP));
     size_t dst = 0;
     for (size_t i = 0; i < len; ) {
         u8 c = src2.data[i];

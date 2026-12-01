@@ -82,7 +82,7 @@ void* onEffectsEval(void* args[]) {
     // The walk allocates nothing, so the resolved pointers stay valid while the fields are copied out.
     std::map<int64_t, std::vector<uint64_t>> wanted;
     for (alloc::ListCursor c(subs); !c.done(); c.next()) {
-        void* obj = Allocator::instance().resolve(c.current().p);
+        void* obj = Allocator::resolveFast(c.current().p);
         Custom* sub = static_cast<Custom*>(obj);
         if (sub->ctor != CTOR_ON_CONNECTION) continue;
         wanted[sub->values[ON_CONNECTION_LISTENER_FIELD].i].push_back(
@@ -136,7 +136,7 @@ void* subMapEval(void* args[]) {
     int64_t listenerId = 0;
     Elm::StackRootGuard g({&f, &sub, &old, &composed});
     {
-        Custom* s = static_cast<Custom*>(Allocator::instance().resolve(sub));   // no allocation in scope
+        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));   // no allocation in scope
         if (s->ctor != CTOR_ON_CONNECTION) return reinterpret_cast<void*>(enc(sub));
         listenerId = s->values[ON_CONNECTION_LISTENER_FIELD].i;
         old = s->values[ON_CONNECTION_TAGGER_FIELD].p;
@@ -144,7 +144,7 @@ void* subMapEval(void* args[]) {
     composed = alloc::allocClosure(&composedTaggerEval, 3);
     {
         // Nothing allocates between resolving `composed` and storing both captures, so `p` stays valid.
-        void* p = Allocator::instance().resolve(composed);
+        void* p = Allocator::resolveFast(composed);
         alloc::closureCapture(p, alloc::boxed(f), PK_Boxed);
         alloc::closureCapture(p, alloc::boxed(old), PK_Boxed);
     }

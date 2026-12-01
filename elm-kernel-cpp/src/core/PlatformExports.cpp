@@ -28,7 +28,7 @@ namespace {
 // may collect; toStdString itself does not allocate on the Elm heap.
 std::string portNameOf(HPtr name) {
     HPointer nameHP = decode(name.toBits());
-    void* namePtr = (nameHP.ptr_ind != 0) ? nullptr : Allocator::instance().resolve(nameHP);
+    void* namePtr = (nameHP.ptr_ind != 0) ? nullptr : Allocator::resolveFast(nameHP);
     return namePtr ? Elm::StringOps::toStdString(namePtr) : std::string();
 }
 
@@ -47,7 +47,7 @@ HPointer captureSend(HPtr router, HPtr msg) {
 
 // Reads the router and the message out of a send Task's captured tuple.
 void unpackSend(HPointer captured, HPointer& router, HPointer& msg) {
-    Tuple2* t = static_cast<Tuple2*>(Allocator::instance().resolve(captured));
+    Tuple2* t = static_cast<Tuple2*>(Allocator::resolveFast(captured));
     router = t->a.p;
     msg = t->b.p;
 }

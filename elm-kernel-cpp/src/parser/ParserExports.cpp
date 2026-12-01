@@ -105,7 +105,7 @@ private:
 inline ParserStr parserView(HPointer hp) {
     ParserStr v;
     if (alloc::isEmbeddedConstant(hp)) return v;  // empty string
-    void* obj = Allocator::instance().resolve(hp);
+    void* obj = Allocator::resolveFast(hp);
     if (StringOps::isUtf8(obj)) {
         auto pr = StringOps::utf8Bytes(obj);
         v.narrow = pr.first;

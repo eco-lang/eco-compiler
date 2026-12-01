@@ -43,7 +43,7 @@ HPointer uncons(void* str) {
 // not allocate.
 static u32 elemChar(Allocator& allocator, Elm::Unboxable v, u8 kind) {
     if (kind != 0) return v.c;
-    void* charObj = allocator.resolve(v.p);
+    void* charObj = Allocator::resolveFast(v.p);
     return static_cast<ElmChar*>(charObj)->value;
 }
 
@@ -165,7 +165,7 @@ HPointer lines(void* str) {
         rs.pushStackRootRange(parts.data(), parts.size(), ~0ULL);
         rs.pushStackRootRange(&srcHp, 1, ~0ULL);
         for (size_t i = 0; i < ranges.size(); ++i) {
-            parts[i] = StringOps::slice(allocator.resolve(srcHp),
+            parts[i] = StringOps::slice(Allocator::resolveFast(srcHp),
                                         static_cast<i64>(ranges[i].start),
                                         static_cast<i64>(ranges[i].start + ranges[i].len));
         }
@@ -240,10 +240,10 @@ HPointer words(void* str) {
     auto& allocator = Allocator::instance();
 
     // A UTF-8 form: scan its bytes and cut each word with slice rather than widening the String.
-    if (StringOps::isUtf8(allocator.resolve(trimmed)) &&
+    if (StringOps::isUtf8(Allocator::resolveFast(trimmed)) &&
         allocator.getConfig().utf8_strings_enabled) {
         HPointer trimmedHp = trimmed;
-        auto pr = StringOps::utf8Bytes(allocator.resolve(trimmedHp));
+        auto pr = StringOps::utf8Bytes(Allocator::resolveFast(trimmedHp));
         const u8* d = pr.first;
         size_t len = pr.second;
         struct WordRange { size_t start; size_t len; };
@@ -270,7 +270,7 @@ HPointer words(void* str) {
         rs.pushStackRootRange(parts.data(), parts.size(), ~0ULL);
         rs.pushStackRootRange(&trimmedHp, 1, ~0ULL);
         for (size_t i = 0; i < ranges.size(); ++i) {
-            parts[i] = StringOps::slice(allocator.resolve(trimmedHp),
+            parts[i] = StringOps::slice(Allocator::resolveFast(trimmedHp),
                                         static_cast<i64>(ranges[i].start),
                                         static_cast<i64>(ranges[i].start + ranges[i].len));
         }
@@ -278,7 +278,7 @@ HPointer words(void* str) {
         return alloc::listFromPointers(parts);
     }
 
-    void* trimmedObj = allocator.resolve(trimmed);
+    void* trimmedObj = Allocator::resolveFast(trimmed);
     auto snapshot = StringOps::toStdU16String(trimmedObj);
     size_t len = snapshot.size();
 

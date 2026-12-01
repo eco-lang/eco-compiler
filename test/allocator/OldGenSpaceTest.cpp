@@ -34,7 +34,7 @@ static GCStats& getStats(Allocator& alloc) {
 // ============================================================================
 
 Testing::TestCase testOldGenAllocate("OldGenSpace allocate returns valid objects", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
@@ -63,7 +63,7 @@ Testing::TestCase testOldGenAllocate("OldGenSpace allocate returns valid objects
 });
 
 Testing::TestCase testRootsMarkedAtStart("startMark pushes roots to mark stack", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -122,7 +122,7 @@ Testing::TestCase testRootsMarkedAtStart("startMark pushes roots to mark stack",
 });
 
 Testing::TestCase testRootsPreservedAfterIncrementalMark("Roots remain marked Black after incremental mark steps", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
@@ -170,7 +170,7 @@ Testing::TestCase testRootsPreservedAfterIncrementalMark("Roots remain marked Bl
 });
 
 Testing::TestCase testRootsPreservedAfterSweep("Root objects survive full GC cycle with values intact", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -213,7 +213,7 @@ Testing::TestCase testRootsPreservedAfterSweep("Root objects survive full GC cyc
 });
 
 Testing::TestCase testGarbageUnmarkedInIncrementalSteps("Objects with no roots remain White after incremental marking", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
@@ -252,7 +252,7 @@ Testing::TestCase testGarbageUnmarkedInIncrementalSteps("Objects with no roots r
 });
 
 Testing::TestCase testGarbageReclaimedAfterSweep("Unreachable objects are reclaimed by sweep", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
@@ -273,7 +273,7 @@ Testing::TestCase testGarbageReclaimedAfterSweep("Unreachable objects are reclai
 // ============================================================================
 
 Testing::TestCase testSizeClassCorrectness("Size class and class-to-size are consistent", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         // Test sizes from 1 to 512 bytes.
         size_t size = *rc::gen::inRange<size_t>(1, 513);
 
@@ -296,7 +296,7 @@ Testing::TestCase testSizeClassCorrectness("Size class and class-to-size are con
 });
 
 Testing::TestCase testFreeListRoundTrip("Free list recycles memory after GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -360,7 +360,7 @@ Testing::TestCase testFreeListRoundTrip("Free list recycles memory after GC", []
 });
 
 Testing::TestCase testMixedSizeAllocation("Mixed size allocations survive GC correctly", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -421,7 +421,7 @@ Testing::TestCase testMixedSizeAllocation("Mixed size allocations survive GC cor
 // ============================================================================
 
 Testing::TestCase testLazySweepPreservesLive("Lazy sweep preserves all live objects", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
@@ -472,7 +472,7 @@ Testing::TestCase testLazySweepPreservesLive("Lazy sweep preserves all live obje
 });
 
 Testing::TestCase testSweepProgressMonotonicity("Sweep progress only moves forward", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
@@ -523,7 +523,7 @@ Testing::TestCase testSweepProgressMonotonicity("Sweep progress only moves forwa
 });
 
 Testing::TestCase testAllocationDuringSweep("Allocations during sweep are correctly handled", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -588,7 +588,7 @@ Testing::TestCase testAllocationDuringSweep("Allocations during sweep are correc
 // ============================================================================
 
 Testing::TestCase testIncrementalMarkEquivalence("Incremental marking produces same result as full marking", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
@@ -637,7 +637,7 @@ Testing::TestCase testIncrementalMarkEquivalence("Incremental marking produces s
 });
 
 Testing::TestCase testMarkingWithAllocation("New allocations during marking survive", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -731,7 +731,7 @@ Testing::TestCase testMarkingWithAllocation("New allocations during marking surv
 // ============================================================================
 
 Testing::TestCase testUtilizationCalculation("Fragmentation stats are computed correctly", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -780,7 +780,7 @@ Testing::TestCase testUtilizationCalculation("Fragmentation stats are computed c
 });
 
 Testing::TestCase testLiveBytesAccuracy("Live bytes matches actual live objects", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -828,7 +828,7 @@ Testing::TestCase testLiveBytesAccuracy("Live bytes matches actual live objects"
 // ============================================================================
 
 Testing::TestCase testEvacuationPreservesValues("Evacuated objects have correct values", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -875,7 +875,7 @@ Testing::TestCase testEvacuationPreservesValues("Evacuated objects have correct 
 });
 
 Testing::TestCase testForwardingPointerCorrectness("Forwarding pointers point to valid objects", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -940,7 +940,7 @@ Testing::TestCase testForwardingPointerCorrectness("Forwarding pointers point to
 // ============================================================================
 
 Testing::TestCase testMultipleCycleStability("Multiple GC cycles maintain heap stability", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -990,7 +990,7 @@ Testing::TestCase testMultipleCycleStability("Multiple GC cycles maintain heap s
 });
 
 Testing::TestCase testHeaderConsistency("Rooted object headers remain valid after GC", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
@@ -1032,7 +1032,7 @@ Testing::TestCase testHeaderConsistency("Rooted object headers remain valid afte
 });
 
 Testing::TestCase testEmptyHeapBehavior("GC on empty heap completes without error", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // Run GC on empty old gen - should complete without error.
@@ -1045,7 +1045,7 @@ Testing::TestCase testEmptyHeapBehavior("GC on empty heap completes without erro
 });
 
 Testing::TestCase testAllGarbageHeap("GC reclaims all objects when none are rooted", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
@@ -1065,7 +1065,7 @@ Testing::TestCase testAllGarbageHeap("GC reclaims all objects when none are root
 });
 
 Testing::TestCase testAllLiveHeap("GC preserves all objects when all are rooted", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -1155,7 +1155,7 @@ HPointer makeEmbeddedConstant(u64 constant_index) {
 Testing::TestCase testStartMarkSkipsEmbeddedConstantRoot(
     "startMark does not crash when an embedded-constant HPointer is in the root set",
     []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -1198,7 +1198,7 @@ Testing::TestCase testStartMarkSkipsEmbeddedConstantRoot(
 Testing::TestCase testStartMarkAcceptsAllEmbeddedConstantTags(
     "startMark accepts all seven embedded-constant tags as roots",
     []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -1247,7 +1247,7 @@ Testing::TestCase testStartMarkAcceptsAllEmbeddedConstantTags(
 Testing::TestCase testMarkConsTailIsEmbeddedNil(
     "Mark traversal skips Nil embedded constant in Cons.tail",
     []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -1285,7 +1285,7 @@ Testing::TestCase testMarkConsTailIsEmbeddedNil(
 Testing::TestCase testMarkDynRecordWithEmbeddedConstants(
     "Mark traversal handles DynRecord with embedded-constant fieldgroup and values",
     []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
@@ -1332,7 +1332,7 @@ Testing::TestCase testMarkDynRecordWithEmbeddedConstants(
 Testing::TestCase testMarkClosureCapturesEmbeddedConstant(
     "Mark traversal handles Closure capturing an embedded-constant boolean",
     []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();

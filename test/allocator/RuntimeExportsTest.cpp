@@ -40,7 +40,7 @@ static uint64_t nilHPtr() {
 // ============================================================================
 
 static void test_eco_alloc_int_stores_value() {
-    rc::check("eco_alloc_int stores correct value", []() {
+    Testing::rcCheck("eco_alloc_int stores correct value", []() {
         initAllocator();
         i64 value = *rc::gen::arbitrary<i64>();
 
@@ -57,7 +57,7 @@ static void test_eco_alloc_int_stores_value() {
 }
 
 static void test_eco_alloc_float_stores_value() {
-    rc::check("eco_alloc_float stores correct value", []() {
+    Testing::rcCheck("eco_alloc_float stores correct value", []() {
         initAllocator();
         // Generate finite floats to avoid NaN comparison issues
         double value = *rc::gen::map(rc::gen::arbitrary<int>(), [](int x) {
@@ -77,7 +77,7 @@ static void test_eco_alloc_float_stores_value() {
 }
 
 static void test_eco_alloc_char_stores_value() {
-    rc::check("eco_alloc_char stores correct value", []() {
+    Testing::rcCheck("eco_alloc_char stores correct value", []() {
         initAllocator();
         // Any Unicode code point, astral included (a Char is 32 bits).
         uint32_t value = *rc::gen::inRange<uint32_t>(0, 0x110000);
@@ -95,7 +95,7 @@ static void test_eco_alloc_char_stores_value() {
 }
 
 static void test_eco_alloc_cons_correct_tag() {
-    rc::check("eco_alloc_cons creates object with Tag_Cons", []() {
+    Testing::rcCheck("eco_alloc_cons creates object with Tag_Cons", []() {
         initAllocator();
 
         // eco_alloc_cons takes (head, tail, head_unboxed) - use Nil for empty values
@@ -112,7 +112,7 @@ static void test_eco_alloc_cons_correct_tag() {
 }
 
 static void test_eco_alloc_tuple2_correct_tag() {
-    rc::check("eco_alloc_tuple2 creates object with Tag_Tuple2", []() {
+    Testing::rcCheck("eco_alloc_tuple2 creates object with Tag_Tuple2", []() {
         initAllocator();
 
         // eco_alloc_tuple2 takes (a, b, unboxed_mask) - use 0 for null values
@@ -128,7 +128,7 @@ static void test_eco_alloc_tuple2_correct_tag() {
 }
 
 static void test_eco_alloc_tuple3_correct_tag() {
-    rc::check("eco_alloc_tuple3 creates object with Tag_Tuple3", []() {
+    Testing::rcCheck("eco_alloc_tuple3 creates object with Tag_Tuple3", []() {
         initAllocator();
 
         // eco_alloc_tuple3 takes (a, b, c, unboxed_mask)
@@ -144,7 +144,7 @@ static void test_eco_alloc_tuple3_correct_tag() {
 }
 
 static void test_eco_alloc_custom_fields() {
-    rc::check("eco_alloc_custom allocates with correct ctor and fields", []() {
+    Testing::rcCheck("eco_alloc_custom allocates with correct ctor and fields", []() {
         initAllocator();
         uint32_t ctor_tag = *rc::gen::inRange<uint32_t>(0, 100);
         // At least 1 field: a 0-field heap Custom is not a legal shape
@@ -166,7 +166,7 @@ static void test_eco_alloc_custom_fields() {
 }
 
 static void test_eco_alloc_string_length() {
-    rc::check("eco_alloc_string sets header.size to length", []() {
+    Testing::rcCheck("eco_alloc_string sets header.size to length", []() {
         initAllocator();
         uint32_t length = *rc::gen::inRange<uint32_t>(1, 1000);
 
@@ -183,7 +183,7 @@ static void test_eco_alloc_string_length() {
 }
 
 static void test_eco_alloc_closure_metadata() {
-    rc::check("eco_alloc_closure sets metadata correctly", []() {
+    Testing::rcCheck("eco_alloc_closure sets metadata correctly", []() {
         initAllocator();
         uint32_t num_captures = *rc::gen::inRange<uint32_t>(0, 10);
 
@@ -213,7 +213,7 @@ static void test_eco_alloc_closure_metadata() {
 }
 
 static void test_eco_allocate_generic() {
-    rc::check("eco_allocate works with various tags", []() {
+    Testing::rcCheck("eco_allocate works with various tags", []() {
         initAllocator();
 
         // Test with Tag_Int
@@ -244,7 +244,7 @@ static void test_eco_allocate_generic() {
 // ============================================================================
 
 static void test_eco_store_field_custom() {
-    rc::check("eco_store_field stores values in Custom object fields", []() {
+    Testing::rcCheck("eco_store_field stores values in Custom object fields", []() {
         initAllocator();
         uint32_t field_count = *rc::gen::inRange<uint32_t>(1, 5);
         uint32_t index = *rc::gen::inRange<uint32_t>(0, field_count);
@@ -267,7 +267,7 @@ static void test_eco_store_field_custom() {
 }
 
 static void test_eco_store_field_tuple2() {
-    rc::check("eco_alloc_tuple2 initializes values correctly", []() {
+    Testing::rcCheck("eco_alloc_tuple2 initializes values correctly", []() {
         initAllocator();
         uint64_t val_a = *rc::gen::arbitrary<uint64_t>();
         uint64_t val_b = *rc::gen::arbitrary<uint64_t>();
@@ -284,7 +284,7 @@ static void test_eco_store_field_tuple2() {
 }
 
 static void test_eco_store_field_tuple3() {
-    rc::check("eco_alloc_tuple3 initializes values correctly", []() {
+    Testing::rcCheck("eco_alloc_tuple3 initializes values correctly", []() {
         initAllocator();
         uint64_t val_a = *rc::gen::arbitrary<uint64_t>();
         uint64_t val_b = *rc::gen::arbitrary<uint64_t>();
@@ -303,7 +303,7 @@ static void test_eco_store_field_tuple3() {
 }
 
 static void test_eco_store_field_cons() {
-    rc::check("eco_alloc_cons initializes head correctly", []() {
+    Testing::rcCheck("eco_alloc_cons initializes head correctly", []() {
         initAllocator();
         uint64_t head_val = *rc::gen::arbitrary<uint64_t>();
         uint64_t nil = nilHPtr();
@@ -319,7 +319,7 @@ static void test_eco_store_field_cons() {
 }
 
 static void test_eco_store_field_i64() {
-    rc::check("eco_store_field_i64 stores int64 values correctly", []() {
+    Testing::rcCheck("eco_store_field_i64 stores int64 values correctly", []() {
         initAllocator();
         i64 value = *rc::gen::arbitrary<i64>();
 
@@ -335,7 +335,7 @@ static void test_eco_store_field_i64() {
 }
 
 static void test_eco_store_field_f64() {
-    rc::check("eco_store_field_f64 stores double values correctly", []() {
+    Testing::rcCheck("eco_store_field_f64 stores double values correctly", []() {
         initAllocator();
         // Generate finite floats
         double value = *rc::gen::map(rc::gen::arbitrary<int>(), [](int x) {
@@ -358,7 +358,7 @@ static void test_eco_store_field_f64() {
 // ============================================================================
 
 static void test_eco_get_header_tag() {
-    rc::check("eco_get_header_tag returns correct tag", []() {
+    Testing::rcCheck("eco_get_header_tag returns correct tag", []() {
         initAllocator();
         uint64_t nil = nilHPtr();
 
@@ -393,7 +393,7 @@ static void test_eco_get_header_tag() {
 }
 
 static void test_eco_get_custom_ctor() {
-    rc::check("eco_get_custom_ctor returns correct constructor tag", []() {
+    Testing::rcCheck("eco_get_custom_ctor returns correct constructor tag", []() {
         initAllocator();
         uint32_t ctor_tag = *rc::gen::inRange<uint32_t>(0, 1000);
 
@@ -412,7 +412,7 @@ static void test_eco_get_custom_ctor() {
 // ============================================================================
 
 static void test_allocated_objects_survive_minor_gc() {
-    rc::check("objects allocated via eco_alloc_* survive minor GC when rooted", []() {
+    Testing::rcCheck("objects allocated via eco_alloc_* survive minor GC when rooted", []() {
         auto& alloc = initAllocator();
         i64 value = *rc::gen::arbitrary<i64>();
 
@@ -441,7 +441,7 @@ static void test_allocated_objects_survive_minor_gc() {
 }
 
 static void test_allocated_objects_survive_major_gc() {
-    rc::check("objects survive major GC when rooted", []() {
+    Testing::rcCheck("objects survive major GC when rooted", []() {
         auto& alloc = initAllocator();
         i64 value = *rc::gen::arbitrary<i64>();
 
@@ -470,7 +470,7 @@ static void test_allocated_objects_survive_major_gc() {
 }
 
 static void test_field_values_preserved_after_gc() {
-    rc::check("field values stored via eco_store_field preserved after GC", []() {
+    Testing::rcCheck("field values stored via eco_store_field preserved after GC", []() {
         auto& alloc = initAllocator();
 
         // Create a tuple2 - allocators now initialize fields directly
@@ -523,7 +523,7 @@ static void test_field_values_preserved_after_gc() {
 }
 
 static void test_multiple_alloc_types_survive_gc() {
-    rc::check("multiple object types allocated via eco_alloc_* survive GC", []() {
+    Testing::rcCheck("multiple object types allocated via eco_alloc_* survive GC", []() {
         auto& alloc = initAllocator();
         uint64_t nil = nilHPtr();
 

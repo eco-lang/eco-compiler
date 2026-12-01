@@ -225,7 +225,7 @@ HPointer terminalGetConfigurationBody(HPointer) {
 HPointer terminalIsTerminalBody(HPointer captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         int fd = static_cast<int>(
-            static_cast<ElmInt*>(Allocator::instance().resolve(captured))->value);
+            static_cast<ElmInt*>(Allocator::resolveFast(captured))->value);
         return succeed(::_isatty(fd) ? alloc::elmTrue() : alloc::elmFalse());
     )
 }
@@ -262,7 +262,7 @@ HPointer terminalGetConfigurationBody(HPointer /*captured*/) {
 HPointer terminalIsTerminalBody(HPointer captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         int fd = static_cast<int>(
-            static_cast<ElmInt*>(Allocator::instance().resolve(captured))->value);
+            static_cast<ElmInt*>(Allocator::resolveFast(captured))->value);
         return succeed(::isatty(fd) ? alloc::elmTrue() : alloc::elmFalse());
     )
 }

@@ -48,7 +48,7 @@ inline std::string toString(uint64_t val) {
     if (Elm::alloc::isEmptyString(h)) {
         return "";
     }
-    void* ptr = Allocator::instance().resolve(h);
+    void* ptr = Allocator::resolveFast(h);
     return StringOps::toStdString(ptr);
 }
 

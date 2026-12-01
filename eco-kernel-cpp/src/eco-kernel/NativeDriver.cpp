@@ -41,11 +41,11 @@ HPointer lowerAndLinkBody(HPointer captured) {
     int64_t parallelOpt;
     {
         Tuple2* pair = static_cast<Tuple2*>(
-            Elm::Allocator::instance().resolve(captured));
+            Elm::Allocator::resolveFast(captured));
         Tuple3* paths = static_cast<Tuple3*>(
-            Elm::Allocator::instance().resolve(pair->a.p));
+            Elm::Allocator::resolveFast(pair->a.p));
         Tuple3* settings = static_cast<Tuple3*>(
-            Elm::Allocator::instance().resolve(pair->b.p));
+            Elm::Allocator::resolveFast(pair->b.p));
         mlirPathHP = paths->a.p;
         outputPathHP = paths->b.p;
         rootModuleHP = paths->c.p;
@@ -76,7 +76,7 @@ HPointer lowerAndLinkBytesBody(HPointer captured) {
     HPointer outputPathHP;
     {
         Tuple2* tup = static_cast<Tuple2*>(
-            Elm::Allocator::instance().resolve(captured));
+            Elm::Allocator::resolveFast(captured));
         bytesHP = tup->a.p;
         outputPathHP = tup->b.p;
     }

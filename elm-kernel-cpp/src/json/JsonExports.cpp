@@ -614,20 +614,19 @@ static void rootBuffer(RootSet& rs, std::vector<HPointer>& v) {
 // passes `count` of at most 32.
 static HPointer jsArrayFromSlice(std::vector<HPointer>& elems, size_t start, size_t count,
                                  u8 kind) {
-    auto& allocator = Allocator::instance();
     HPointer jsArr = alloc::allocArray(count);
-    void* arrObj = allocator.resolve(jsArr);
+    void* arrObj = Allocator::resolveFast(jsArr);
     for (size_t i = 0; i < count; ++i) {
         if (kind == 1) {
-            ElmInt* ei = static_cast<ElmInt*>(allocator.resolve(elems[start + i]));
+            ElmInt* ei = static_cast<ElmInt*>(Allocator::resolveFast(elems[start + i]));
             Unboxable u; u.i = ei->value;
             alloc::arrayPushKind(arrObj, u, 1);
         } else if (kind == 2) {
-            ElmFloat* ef = static_cast<ElmFloat*>(allocator.resolve(elems[start + i]));
+            ElmFloat* ef = static_cast<ElmFloat*>(Allocator::resolveFast(elems[start + i]));
             Unboxable u; u.f = ef->value;
             alloc::arrayPushKind(arrObj, u, 2);
         } else if (kind == 3) {
-            ElmChar* ec = static_cast<ElmChar*>(allocator.resolve(elems[start + i]));
+            ElmChar* ec = static_cast<ElmChar*>(Allocator::resolveFast(elems[start + i]));
             alloc::arrayPushKind(arrObj, alloc::unboxedChar(ec->value), 3);
         } else {
             Unboxable u; u.p = elems[start + i];
@@ -809,7 +808,7 @@ static bool isJsonArrayCtor(u16 ctor) {
 // Returns the number of elements of the JSON array `jarr`, of either form. Does not allocate.
 static u32 jsonArrayLength(Custom* jarr) {
     if (jarr->ctor == CTOR_JSON_ARRAY_CHUNKED) return static_cast<u32>(jarr->values[1].i);
-    return static_cast<ElmArray*>(Allocator::instance().resolve(jarr->values[0].p))->length;
+    return static_cast<ElmArray*>(Allocator::resolveFast(jarr->values[0].p))->length;
 }
 
 // Returns element `i` of the JSON array `jarr`, of either form. `i` must be less than
@@ -818,11 +817,10 @@ static u32 jsonArrayLength(Custom* jarr) {
 // The chunk size is read from chunk 0, which is full whenever there is more than one chunk, so an
 // array built under one large-object threshold reads correctly under another.
 static HPointer jsonArrayAt(Custom* jarr, u32 i) {
-    auto& allocator = Allocator::instance();
-    ElmArray* top = static_cast<ElmArray*>(allocator.resolve(jarr->values[0].p));
+    ElmArray* top = static_cast<ElmArray*>(Allocator::resolveFast(jarr->values[0].p));
     if (jarr->ctor != CTOR_JSON_ARRAY_CHUNKED) return top->elements[i].p;
-    const u32 F = static_cast<ElmArray*>(allocator.resolve(top->elements[0].p))->length;
-    ElmArray* chunk = static_cast<ElmArray*>(allocator.resolve(top->elements[i / F].p));
+    const u32 F = static_cast<ElmArray*>(Allocator::resolveFast(top->elements[0].p))->length;
+    ElmArray* chunk = static_cast<ElmArray*>(Allocator::resolveFast(top->elements[i / F].p));
     return chunk->elements[i % F].p;
 }
 
@@ -925,7 +923,6 @@ static HPointer jsonToHeap(const json& j) {
 // Returns the nlohmann value for the decoder-family value `jvalEnc`. Anything that is not a
 // decoder-family value becomes JSON null. Does not allocate on the GC heap.
 static json heapJsonToNlohmann(uint64_t jvalEnc) {
-    auto& allocator = Allocator::instance();
 
     if (isNullConsBits(jvalEnc)) return json(nullptr);
 
@@ -969,7 +966,7 @@ static json heapJsonToNlohmann(uint64_t jvalEnc) {
         case CTOR_JSON_OBJECT: {
             json obj = json::object();
             for (alloc::ListCursor kv(c->values[0].p); !kv.done(); kv.next()) {
-                void* tuplePtr = allocator.resolve(kv.current().p);
+                void* tuplePtr = Allocator::resolveFast(kv.current().p);
                 Tuple2* tup = static_cast<Tuple2*>(tuplePtr);
 
                 appendMember(obj, elmStringToStd(Export::encode(tup->a.p)),
@@ -1005,7 +1002,7 @@ static uint64_t makeDecoder0(u16 ctor) {
 static u8 decodedSlot(Allocator& allocator, HPointer v, Unboxable& slot) {
     slot.p = v;
     if (isEmbeddedConstant(v)) return 0;
-    void* obj = allocator.resolve(v);
+    void* obj = Allocator::resolveFast(v);
     switch (getTag(obj)) {
         case Tag_Int:
             slot.i = static_cast<ElmInt*>(obj)->value;
@@ -1094,10 +1091,9 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn);
 // Allocates `Err (Index i e)` for the first element `i` of the JSON array `arrayHP`, of `len`
 // elements, that `elemDecHP` fails on with `e`. A GC point.
 static uint64_t firstFailingElement(HPointer elemDecHP, HPointer arrayHP, u32 len) {
-    auto& allocator = Allocator::instance();
     StackRootGuard roots(&elemDecHP, &arrayHP);
     for (u32 i = 0; i < len; i++) {
-        Custom* array = static_cast<Custom*>(allocator.resolve(arrayHP));
+        Custom* array = static_cast<Custom*>(Allocator::resolveFast(arrayHP));
         uint64_t result = runDecoder(elemDecHP, Export::encode(jsonArrayAt(array, i)));
         if (!isOk(result)) return wrapIndex(i, result);
     }
@@ -1108,14 +1104,13 @@ static uint64_t firstFailingElement(HPointer elemDecHP, HPointer arrayHP, u32 le
 // Allocates `Err (Field key e)` for the first member `key` of the JSON object `objectHP` whose value
 // `valDecHP` fails on with `e`. A GC point.
 static uint64_t firstFailingField(HPointer valDecHP, HPointer objectHP) {
-    auto& allocator = Allocator::instance();
     StackRootGuard roots(&valDecHP, &objectHP);
-    Custom* object = static_cast<Custom*>(allocator.resolve(objectHP));
+    Custom* object = static_cast<Custom*>(Allocator::resolveFast(objectHP));
     alloc::RootedListCursor kv(object->values[0].p);
     Unboxable kvHead;
     u8 kvKind;
     while (kv.read(kvHead, kvKind)) {
-        Tuple2* tup = static_cast<Tuple2*>(allocator.resolve(kvHead.p));
+        Tuple2* tup = static_cast<Tuple2*>(Allocator::resolveFast(kvHead.p));
         HPointer keyHP = tup->a.p;
         StackRootGuard keyRoot(&keyHP);
         uint64_t result = runDecoder(valDecHP, Export::encode(tup->b.p));
@@ -1149,11 +1144,11 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
     auto resolveDecoder = [&]() -> Custom* {
         // The arms for decoders with no arguments never dereference `decoder`.
         if (decoderHP.ptr_ind != 0) return nullptr;
-        return static_cast<Custom*>(allocator.resolve(decoderHP));
+        return static_cast<Custom*>(Allocator::resolveFast(decoderHP));
     };
     auto resolveJval = [&]() -> Custom* {
         if (jvalHP.ptr_ind != 0) return nullptr;
-        void* p = allocator.resolve(jvalHP);
+        void* p = Allocator::resolveFast(jvalHP);
         if (static_cast<Header*>(p)->tag != Tag_Custom) return nullptr;
         return static_cast<Custom*>(p);
     };
@@ -1362,7 +1357,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             u8 kvKind;
 
             while (kv.read(kvHead, kvKind)) {
-                Tuple2* tup = static_cast<Tuple2*>(allocator.resolve(kvHead.p));
+                Tuple2* tup = static_cast<Tuple2*>(Allocator::resolveFast(kvHead.p));
                 HPointer keyHP = tup->a.p;
                 HPointer valHP = tup->b.p;
 
@@ -1430,7 +1425,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             pushBaseRoots();
 
             for (auto it = tuples.rbegin(); it != tuples.rend(); ++it) {
-                Tuple2* srcTup = static_cast<Tuple2*>(allocator.resolve(*it));
+                Tuple2* srcTup = static_cast<Tuple2*>(Allocator::resolveFast(*it));
                 uint64_t valEnc = Export::encode(srcTup->b.p);
                 keyStr = srcTup->a.p;
 
@@ -1646,7 +1641,6 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
 // Float or String that is not wrapped in an `ENC_*` Custom is emitted as that primitive, a Bool
 // constant as a boolean, and anything else unrecognised as null.
 static json elmToJson(uint64_t valueEnc) {
-    auto& allocator = Allocator::instance();
     HPointer h = Export::decode(valueEnc);
 
     // `Json.wrap` puts every primitive in an `ENC_*` Custom, so in well-typed use a constant here is
@@ -1701,7 +1695,7 @@ static json elmToJson(uint64_t valueEnc) {
                 }
                 json obj = json::object();
                 for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
-                    Tuple2* tuple = static_cast<Tuple2*>(allocator.resolve(*it));
+                    Tuple2* tuple = static_cast<Tuple2*>(Allocator::resolveFast(*it));
                     appendMember(obj, elmStringToStd(Export::encode(tuple->a.p)),
                                  elmToJson(Export::encode(tuple->b.p)));
                 }
@@ -2284,7 +2278,7 @@ static uint64_t rewrapEscapingResult(uint64_t result) {
     }
     HPointer payload = c->values[0].p;
     if (isConstant(payload)) return result;
-    void* p = Allocator::instance().resolve(payload);
+    void* p = Allocator::resolveFast(payload);
     Header* h = static_cast<Header*>(p);
     // The number is copied out before the allocation, and the old box and `Ok` are not used after it,
     // so nothing needs rooting.
@@ -2315,7 +2309,7 @@ HPtr Elm_Kernel_Json_run(HPtr decoder, HPtr value) {
     HPointer decoderHP = Export::decode(decoder.toBits());
     if (!isNullConsBits(decoder.toBits()) &&
         (decoderHP.ptr_ind != 0 ||
-         !Allocator::instance().resolve(decoderHP))) {
+         !Allocator::resolveFast(decoderHP))) {
         return HPtr::fromBits(makeFailure("Invalid decoder", Export::decode(value.toBits())));
     }
     uint64_t valueBits = value.toBits();
@@ -2567,7 +2561,7 @@ HPtr Elm_Kernel_Json_addEntry(HPtr func, HPtr entry, HPtr array) {
     HPointer newList;
     {
         StackRootGuard guard(&arrayHP, &encodedHP);
-        Custom* arr = static_cast<Custom*>(allocator.resolve(arrayHP));
+        Custom* arr = static_cast<Custom*>(Allocator::resolveFast(arrayHP));
         HPointer tailHP = arr->values[0].p;
         StackRootGuard guard2(&tailHP);
         newList = cons(boxed(encodedHP), tailHP, true);
@@ -2616,7 +2610,7 @@ HPtr Elm_Kernel_Json_addField(HPtr key, HPtr value, HPtr object) {
     HPointer newList;
     {
         StackRootGuard guard(&tupleHP, &objectHP);
-        Custom* obj = static_cast<Custom*>(allocator.resolve(objectHP));
+        Custom* obj = static_cast<Custom*>(Allocator::resolveFast(objectHP));
         HPointer tailHP = obj->values[0].p;
         StackRootGuard guard2(&tailHP);
         newList = cons(boxed(tupleHP), tailHP, true);

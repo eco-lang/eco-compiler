@@ -102,7 +102,7 @@ size_t measureListLocality(HPointer head) {
 }
 
 Testing::TestCase testMinorGCPreservesRoots("Minor GC preserves all reachable objects from roots", []() {
-        rc::check([](const HeapGraphDesc &graph) {
+        Testing::rcCheck([](const HeapGraphDesc &graph) {
             auto &alloc = initLegacyAllocator();
 
             // Allocate heap from description (RapidCheck can shrink this!)
@@ -127,7 +127,7 @@ Testing::TestCase testMinorGCPreservesRoots("Minor GC preserves all reachable ob
 });
 
 Testing::TestCase testMultipleMinorGCCycles("Multiple minor GC cycles preserve roots correctly", []() {
-        rc::check([](const HeapGraphDesc &graph) {
+        Testing::rcCheck([](const HeapGraphDesc &graph) {
             // Size-scaled: num_cycles 2-5 at size 0, up to 2-15 at size 1000
             int num_cycles = *rc::sizedRange<int>(2, 5, 0.01);
 
@@ -160,7 +160,7 @@ Testing::TestCase testMultipleMinorGCCycles("Multiple minor GC cycles preserve r
 });
 
 Testing::TestCase testContinuousGarbageAllocation("Continuous garbage allocation triggers automatic GC and recycles space", []() {
-        rc::check([](const HeapGraphDesc &graph) {
+        Testing::rcCheck([](const HeapGraphDesc &graph) {
             // Use heap size scaled to RapidCheck size to handle larger test inputs.
             int rc_size = *rc::currentSize();
             auto& alloc = initLegacyAllocator(scaledHeapConfig(rc_size));
@@ -220,7 +220,7 @@ Testing::TestCase testContinuousGarbageAllocation("Continuous garbage allocation
 // ============================================================================
 
 Testing::TestCase testListSurvivesGCWithHybridDFS("List survives minor GC with hybrid DFS enabled", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         // Size-scaled list length: 10-50 at size 0, up to 10-500 at size 1000
         size_t list_length = *rc::sizedRange<size_t>(10, 50, 0.45);
 
@@ -250,7 +250,7 @@ Testing::TestCase testListSurvivesGCWithHybridDFS("List survives minor GC with h
 });
 
 Testing::TestCase testListSurvivesGCWithBFS("List survives minor GC with BFS only (hybrid DFS disabled)", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         // Size-scaled list length
         size_t list_length = *rc::sizedRange<size_t>(10, 50, 0.45);
 
@@ -280,7 +280,7 @@ Testing::TestCase testListSurvivesGCWithBFS("List survives minor GC with BFS onl
 });
 
 Testing::TestCase testMultipleListsSurviveGCWithHybridDFS("Multiple lists survive minor GC with hybrid DFS", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         // Size-scaled: 2-5 lists at size 0, up to 2-20 at size 1000
         size_t num_lists = *rc::sizedRange<size_t>(2, 5, 0.015);
         size_t list_length = *rc::sizedRange<size_t>(5, 20, 0.05);
@@ -322,7 +322,7 @@ Testing::TestCase testMultipleListsSurviveGCWithHybridDFS("Multiple lists surviv
 });
 
 Testing::TestCase testMultipleListsSurviveGCWithBFS("Multiple lists survive minor GC with BFS only", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         size_t num_lists = *rc::sizedRange<size_t>(2, 5, 0.015);
         size_t list_length = *rc::sizedRange<size_t>(5, 20, 0.05);
 
@@ -363,7 +363,7 @@ Testing::TestCase testMultipleListsSurviveGCWithBFS("Multiple lists survive mino
 });
 
 Testing::TestCase testListLocalityImprovedByHybridDFS("Hybrid DFS improves list locality after GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         const size_t LIST_LENGTH = 100;
 
         // Test with hybrid DFS enabled
@@ -413,7 +413,7 @@ Testing::TestCase testListLocalityImprovedByHybridDFS("Hybrid DFS improves list 
 });
 
 Testing::TestCase testListSurvivesMultipleGCCyclesWithHybridDFS("List survives multiple GC cycles with hybrid DFS", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         size_t list_length = *rc::sizedRange<size_t>(20, 50, 0.1);
         int num_cycles = *rc::sizedRange<int>(2, 5, 0.01);
 
@@ -439,7 +439,7 @@ Testing::TestCase testListSurvivesMultipleGCCyclesWithHybridDFS("List survives m
 });
 
 Testing::TestCase testListSurvivesMultipleGCCyclesWithBFS("List survives multiple GC cycles with BFS only", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         size_t list_length = *rc::sizedRange<size_t>(20, 50, 0.1);
         int num_cycles = *rc::sizedRange<int>(2, 5, 0.01);
 
@@ -465,7 +465,7 @@ Testing::TestCase testListSurvivesMultipleGCCyclesWithBFS("List survives multipl
 });
 
 Testing::TestCase testDeepListLocalityCopying("Deep list with two-pass spine copying works correctly", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         // Create a long list to test two-pass spine copying for locality optimization.
         const size_t LIST_LENGTH = 300;
 

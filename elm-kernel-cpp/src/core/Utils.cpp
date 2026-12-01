@@ -64,7 +64,7 @@ static Tag getTag(void* obj) {
 /// Returns the address of the object the slot word `p` refers to, or null when `p` is an embedded constant.
 static void* safeResolve(Allocator& allocator, HPointer p) {
     if (alloc::isConstant(p)) return nullptr;
-    return allocator.resolve(p);
+    return Allocator::resolveFast(p);
 }
 
 bool unwrapHashedViews(uint64_t& a, uint64_t& b) {
@@ -125,7 +125,7 @@ static int resolveAndCompare(Allocator& allocator, HPointer ap, HPointer bp,
             // String, and a bare `A ""` (a tagged Empty, HEAP_086) equals a bare `A` over a String of length 0.
             *eqResult = wordTag(hpBits(c)) == wordTag(hpBits(h)) &&
                         isExactEmptyBits(hpBits(c) & ~WORD_TAG_MASK) &&
-                        alloc::isZeroLengthString(allocator.resolve(h));
+                        alloc::isZeroLengthString(Allocator::resolveFast(h));
         }
         return 0;
     }
@@ -135,8 +135,8 @@ static int resolveAndCompare(Allocator& allocator, HPointer ap, HPointer bp,
         return 0;
     }
 
-    *aOut = allocator.resolve(ap);
-    *bOut = allocator.resolve(bp);
+    *aOut = Allocator::resolveFast(ap);
+    *bOut = Allocator::resolveFast(bp);
     return 1;
 }
 
@@ -242,13 +242,13 @@ static int compareUnboxableSlot(Allocator& allocator,
 
                 // `header.size` is the length in UTF-16 units in every String form.
                 if (isExactEmptyBits(hpBits(a.p)) && !bConst) {
-                    void* bo2 = allocator.resolve(b.p);
+                    void* bo2 = Allocator::resolveFast(b.p);
                     if (alloc::isString(bo2)) {
                         return static_cast<Header*>(bo2)->size == 0 ? 0 : -1;
                     }
                 }
                 if (isExactEmptyBits(hpBits(b.p)) && !aConst) {
-                    void* ao2 = allocator.resolve(a.p);
+                    void* ao2 = Allocator::resolveFast(a.p);
                     if (alloc::isString(ao2)) {
                         return static_cast<Header*>(ao2)->size == 0 ? 0 : 1;
                     }
@@ -845,7 +845,7 @@ static bool dictEq(void* a, void* b, int depth, EqDeferred& deferred) {
     // heap object that is not a Custom.
     auto resolveCustom = [&allocator](HPointer hp) -> Custom* {
         if (alloc::isConstant(hp)) return nullptr;
-        void* obj = allocator.resolve(hp);
+        void* obj = Allocator::resolveFast(hp);
         Header* hdr = static_cast<Header*>(obj);
         if (hdr->tag != Tag_Custom) return nullptr;
         return static_cast<Custom*>(obj);

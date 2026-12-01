@@ -95,7 +95,7 @@ Testing::UnitTest testAllConstantsDistinct("There are exactly three distinct con
 // ============================================================================
 
 Testing::TestCase testAllocIntPreservesValue("allocInt preserves value", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         i64 value = *rc::gen::arbitrary<i64>();
@@ -113,7 +113,7 @@ Testing::TestCase testAllocIntPreservesValue("allocInt preserves value", []() {
 });
 
 Testing::TestCase testAllocFloatPreservesValue("allocFloat preserves value", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // Generate finite floats only
@@ -133,7 +133,7 @@ Testing::TestCase testAllocFloatPreservesValue("allocFloat preserves value", [](
 });
 
 Testing::TestCase testAllocCharPreservesValue("allocChar preserves value", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         u32 value = *rc::gen::inRange<u32>(0, 0x110000);
@@ -153,7 +153,7 @@ Testing::TestCase testAllocCharPreservesValue("allocChar preserves value", []() 
 // ============================================================================
 
 Testing::TestCase testUnboxedIntValue("unboxedInt creates correct Unboxable", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         i64 value = *rc::gen::arbitrary<i64>();
         Unboxable u = unboxedInt(value);
         RC_ASSERT(u.i == value);
@@ -161,7 +161,7 @@ Testing::TestCase testUnboxedIntValue("unboxedInt creates correct Unboxable", []
 });
 
 Testing::TestCase testUnboxedFloatValue("unboxedFloat creates correct Unboxable", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         f64 value = *rc::gen::suchThat(rc::gen::arbitrary<f64>(), [](f64 f) {
             return std::isfinite(f);
         });
@@ -171,7 +171,7 @@ Testing::TestCase testUnboxedFloatValue("unboxedFloat creates correct Unboxable"
 });
 
 Testing::TestCase testUnboxedCharValue("unboxedChar creates correct Unboxable", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         u32 value = *rc::gen::inRange<u32>(0, 0x110000);
         // Start from a dirty word: unboxedChar must set all 64 bits so the
         // slot holds the code point zero-extended (raw-word readers rely on it).
@@ -197,7 +197,7 @@ Testing::UnitTest testEmptyStringReturnsConstant("Empty string returns constant"
 });
 
 Testing::TestCase testStringLengthPreserved("String length preserved", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(1, 100);
@@ -217,7 +217,7 @@ Testing::TestCase testStringLengthPreserved("String length preserved", []() {
 });
 
 Testing::TestCase testStringDataPreserved("String data preserved", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(1, 50);
@@ -237,7 +237,7 @@ Testing::TestCase testStringDataPreserved("String data preserved", []() {
 });
 
 Testing::TestCase testAllocStringFromUTF8("UTF-8 string allocation works", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // Generate ASCII string for simplicity
@@ -281,7 +281,7 @@ Testing::UnitTest testConsCreatesValidCell("cons creates valid Cons cell", []() 
 });
 
 Testing::TestCase testConsPreservesHeadAndTail("cons preserves head and tail", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         i64 value = *rc::gen::arbitrary<i64>();
@@ -297,7 +297,7 @@ Testing::TestCase testConsPreservesHeadAndTail("cons preserves head and tail", [
 });
 
 Testing::TestCase testListFromIntsRoundtrip("listFromInts roundtrip", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(0, 20);
@@ -325,7 +325,7 @@ Testing::TestCase testListFromIntsRoundtrip("listFromInts roundtrip", []() {
 });
 
 Testing::TestCase testUnboxedFlagSetCorrectly("Unboxed flag set correctly for cons", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         i64 value = *rc::gen::arbitrary<i64>();
@@ -350,7 +350,7 @@ Testing::TestCase testUnboxedFlagSetCorrectly("Unboxed flag set correctly for co
 // ============================================================================
 
 Testing::TestCase testTuple2PreservesValues("tuple2 preserves values", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         i64 a = *rc::gen::arbitrary<i64>();
@@ -371,7 +371,7 @@ Testing::TestCase testTuple2PreservesValues("tuple2 preserves values", []() {
 });
 
 Testing::TestCase testTuple3PreservesValues("tuple3 preserves values", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         i64 a = *rc::gen::arbitrary<i64>();
@@ -397,7 +397,7 @@ Testing::TestCase testTuple3PreservesValues("tuple3 preserves values", []() {
 // ============================================================================
 
 Testing::TestCase testAllocArrayCapacity("allocArray creates correct capacity", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t capacity = *rc::gen::inRange<size_t>(1, 64);
@@ -411,7 +411,7 @@ Testing::TestCase testAllocArrayCapacity("allocArray creates correct capacity", 
 });
 
 Testing::TestCase testArrayPushIncrementsLength("arrayPush increments length", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t capacity = *rc::gen::inRange<size_t>(5, 20);
@@ -430,7 +430,7 @@ Testing::TestCase testArrayPushIncrementsLength("arrayPush increments length", [
 });
 
 Testing::TestCase testArrayPushRespectsCapacity("arrayPush respects capacity", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t capacity = *rc::gen::inRange<size_t>(1, 10);
@@ -449,7 +449,7 @@ Testing::TestCase testArrayPushRespectsCapacity("arrayPush respects capacity", [
 });
 
 Testing::TestCase testArrayFromIntsRoundtrip("arrayFromInts roundtrip", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(1, 30);
@@ -471,7 +471,7 @@ Testing::TestCase testArrayFromIntsRoundtrip("arrayFromInts roundtrip", []() {
 });
 
 Testing::TestCase testCreateBoxedArrayRoundtrip("createBoxedArray roundtrip", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(1, 20);
@@ -499,7 +499,7 @@ Testing::TestCase testCreateBoxedArrayRoundtrip("createBoxedArray roundtrip", []
 });
 
 Testing::TestCase testBoxedArrayPush("boxedArrayPush keeps unboxed flag 0", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t capacity = *rc::gen::inRange<size_t>(3, 10);
@@ -519,7 +519,7 @@ Testing::TestCase testBoxedArrayPush("boxedArrayPush keeps unboxed flag 0", []()
 });
 
 Testing::TestCase testArrayUnboxedFlagInHeader("array unboxed flag stored in header", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // Boxed array
@@ -541,7 +541,7 @@ Testing::TestCase testArrayUnboxedFlagInHeader("array unboxed flag stored in hea
 // ============================================================================
 
 Testing::TestCase testAllocByteBufferPreservesData("allocByteBuffer preserves data", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(1, 100);
@@ -563,7 +563,7 @@ Testing::TestCase testAllocByteBufferPreservesData("allocByteBuffer preserves da
 });
 
 Testing::TestCase testAllocByteBufferZeroIsZeroed("allocByteBufferZero is zeroed", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(1, 100);
@@ -584,7 +584,7 @@ Testing::TestCase testAllocByteBufferZeroIsZeroed("allocByteBufferZero is zeroed
 // ============================================================================
 
 Testing::TestCase testJustPreservesValue("just preserves value", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         i64 value = *rc::gen::arbitrary<i64>();
@@ -627,7 +627,7 @@ Testing::UnitTest testGetTagReturnsCorrectTag("getTag returns correct tag", []()
 // ============================================================================
 
 Testing::TestCase testAllocatedStringSurvivesMinorGC("Allocated string survives minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(1, 50);
@@ -659,7 +659,7 @@ Testing::TestCase testAllocatedStringSurvivesMinorGC("Allocated string survives 
 });
 
 Testing::TestCase testAllocatedListSurvivesMinorGC("Allocated list survives minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(1, 20);
@@ -691,7 +691,7 @@ Testing::TestCase testAllocatedListSurvivesMinorGC("Allocated list survives mino
 });
 
 Testing::TestCase testAllocatedArraySurvivesMinorGC("Allocated array survives minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(1, 30);
@@ -718,7 +718,7 @@ Testing::TestCase testAllocatedArraySurvivesMinorGC("Allocated array survives mi
 });
 
 Testing::TestCase testBoxedArraySurvivesMinorGC("Boxed array survives minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(2, 15);
@@ -755,7 +755,7 @@ Testing::TestCase testBoxedArraySurvivesMinorGC("Boxed array survives minor GC",
 });
 
 Testing::TestCase testBoxedArrayElementsTracedByGC("Boxed array elements all traced by GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // Create several ElmInts that are ONLY reachable through the array
@@ -792,7 +792,7 @@ Testing::TestCase testBoxedArrayElementsTracedByGC("Boxed array elements all tra
 });
 
 Testing::TestCase testUnboxedArrayElementsNotTracedByGC("Unboxed array elements not traced as pointers", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // Create unboxed array with arbitrary integer values
@@ -821,7 +821,7 @@ Testing::TestCase testUnboxedArrayElementsNotTracedByGC("Unboxed array elements 
 });
 
 Testing::TestCase testArrayUnboxedFlagPreservedAcrossGC("Array unboxed flag preserved across GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // Create one boxed and one unboxed array
@@ -848,7 +848,7 @@ Testing::TestCase testArrayUnboxedFlagPreservedAcrossGC("Array unboxed flag pres
 });
 
 Testing::TestCase testEmptyArraySurvivesGC("Empty array survives GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         HPointer arr = allocArray(0);
@@ -865,7 +865,7 @@ Testing::TestCase testEmptyArraySurvivesGC("Empty array survives GC", []() {
 });
 
 Testing::TestCase testLargeBoxedArraySurvivesGC("Large boxed array (100+ elements) survives GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(100, 150);
@@ -898,7 +898,7 @@ Testing::TestCase testLargeBoxedArraySurvivesGC("Large boxed array (100+ element
 });
 
 Testing::TestCase testAllocatedByteBufferSurvivesMinorGC("Allocated ByteBuffer survives minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(1, 100);
@@ -926,7 +926,7 @@ Testing::TestCase testAllocatedByteBufferSurvivesMinorGC("Allocated ByteBuffer s
 });
 
 Testing::TestCase testMixedStructuresSurviveGC("Mixed structures survive GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // Create a string
@@ -968,7 +968,7 @@ Testing::TestCase testMixedStructuresSurviveGC("Mixed structures survive GC", []
 // ============================================================================
 
 Testing::TestCase testAllocatedFloatSurvivesMinorGC("Allocated float survives minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         f64 value = *rc::gen::suchThat<f64>([](f64 v) { return std::isfinite(v); });
@@ -992,7 +992,7 @@ Testing::TestCase testAllocatedFloatSurvivesMinorGC("Allocated float survives mi
 // ============================================================================
 
 Testing::TestCase testAllocatedCharSurvivesMinorGC("Allocated char survives minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         u32 value = *rc::gen::inRange<u32>(0, 0x110000);
@@ -1016,7 +1016,7 @@ Testing::TestCase testAllocatedCharSurvivesMinorGC("Allocated char survives mino
 // ============================================================================
 
 Testing::TestCase testTuple3BoxedSurvivesMinorGC("Tuple3 boxed children survive minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         i64 va = *rc::gen::inRange<i64>(-1000, 1000);
@@ -1049,7 +1049,7 @@ Testing::TestCase testTuple3BoxedSurvivesMinorGC("Tuple3 boxed children survive 
 });
 
 Testing::TestCase testTuple3UnboxedSurvivesMinorGC("Tuple3 unboxed fields survive minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         i64 va = *rc::gen::inRange<i64>(-1000, 1000);
@@ -1074,7 +1074,7 @@ Testing::TestCase testTuple3UnboxedSurvivesMinorGC("Tuple3 unboxed fields surviv
 });
 
 Testing::TestCase testTuple3MixedSurvivesMinorGC("Tuple3 mixed boxed/unboxed survive minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         i64 va = *rc::gen::inRange<i64>(-1000, 1000);
@@ -1107,7 +1107,7 @@ Testing::TestCase testTuple3MixedSurvivesMinorGC("Tuple3 mixed boxed/unboxed sur
 // ============================================================================
 
 Testing::TestCase testCustomBoxedFieldsSurviveMinorGC("Custom boxed fields survive minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t n = *rc::gen::inRange<size_t>(2, 6);
@@ -1140,7 +1140,7 @@ Testing::TestCase testCustomBoxedFieldsSurviveMinorGC("Custom boxed fields survi
 });
 
 Testing::TestCase testCustomUnboxedFieldsSurviveMinorGC("Custom unboxed fields survive minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t n = *rc::gen::inRange<size_t>(1, 6);
@@ -1173,7 +1173,7 @@ Testing::TestCase testCustomUnboxedFieldsSurviveMinorGC("Custom unboxed fields s
 });
 
 Testing::TestCase testCustomMixedFieldsSurviveMinorGC("Custom mixed boxed/unboxed fields survive minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // 4 fields: 0,2 boxed(kind=0); 1,3 Int(kind=1)
@@ -1214,7 +1214,7 @@ Testing::TestCase testCustomMixedFieldsSurviveMinorGC("Custom mixed boxed/unboxe
 // ============================================================================
 
 Testing::TestCase testRecordBoxedFieldsSurviveMinorGC("Record boxed fields survive minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t n = *rc::gen::inRange<size_t>(1, 5);
@@ -1247,7 +1247,7 @@ Testing::TestCase testRecordBoxedFieldsSurviveMinorGC("Record boxed fields survi
 });
 
 Testing::TestCase testRecordMixedFieldsSurviveMinorGC("Record mixed boxed/unboxed fields survive minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // 4 fields: 0,2 boxed(kind=0); 1,3 Int(kind=1)
@@ -1288,7 +1288,7 @@ Testing::TestCase testRecordMixedFieldsSurviveMinorGC("Record mixed boxed/unboxe
 // ============================================================================
 
 Testing::TestCase testClosureBoxedCapturesSurviveMinorGC("Closure boxed captures survive minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t n = *rc::gen::inRange<size_t>(1, 5);
@@ -1323,7 +1323,7 @@ Testing::TestCase testClosureBoxedCapturesSurviveMinorGC("Closure boxed captures
 });
 
 Testing::TestCase testClosureMixedCapturesSurviveMinorGC("Closure mixed captures survive minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // 3 captures: 0=boxed, 1=unboxed, 2=unboxed
@@ -1367,7 +1367,7 @@ Testing::TestCase testClosureMixedCapturesSurviveMinorGC("Closure mixed captures
 // ============================================================================
 
 Testing::TestCase testProcessChildrenSurviveMinorGC("Process children survive minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         i64 vr = *rc::gen::inRange<i64>(-1000, 1000);
@@ -1404,7 +1404,7 @@ Testing::TestCase testProcessChildrenSurviveMinorGC("Process children survive mi
 // ============================================================================
 
 Testing::TestCase testTaskChildrenSurviveMinorGC("Task children survive minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         i64 vv = *rc::gen::inRange<i64>(-1000, 1000);
@@ -1444,7 +1444,7 @@ Testing::TestCase testTaskChildrenSurviveMinorGC("Task children survive minor GC
 // ============================================================================
 
 Testing::TestCase testDynRecordSurvivesMinorGC("DynRecord with fieldgroup survives minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // Allocate a FieldGroup with 2 field IDs.
@@ -1507,7 +1507,7 @@ Testing::TestCase testDynRecordSurvivesMinorGC("DynRecord with fieldgroup surviv
 // ============================================================================
 
 Testing::TestCase testFieldGroupSurvivesMinorGC("FieldGroup survives minor GC", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         u32 count = *rc::gen::inRange<u32>(1, 10);

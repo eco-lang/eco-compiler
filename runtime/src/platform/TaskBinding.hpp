@@ -162,7 +162,7 @@ inline HPointer makeBinding(HPointer captured) {
         reinterpret_cast<EvalFunction>(&detail::bindingTrampoline<Body>),
         /*max_values=*/2, PK_Boxed);
 
-    alloc::closureCapture(Allocator::instance().resolve(cb), alloc::boxed(captured), /*is_boxed=*/true);
+    alloc::closureCapture(Allocator::resolveFast(cb), alloc::boxed(captured), /*is_boxed=*/true);
 
     return Scheduler::instance().taskBinding(cb);
 }
@@ -187,7 +187,7 @@ inline HPointer makeAsyncBinding(HPointer captured) {
         reinterpret_cast<EvalFunction>(&detail::asyncBindingTrampoline<Body>),
         /*max_values=*/2, PK_Boxed);
 
-    alloc::closureCapture(Allocator::instance().resolve(cb), alloc::boxed(captured), /*is_boxed=*/true);
+    alloc::closureCapture(Allocator::resolveFast(cb), alloc::boxed(captured), /*is_boxed=*/true);
 
     return Scheduler::instance().taskBinding(cb);
 }

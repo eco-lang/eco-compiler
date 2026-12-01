@@ -321,7 +321,7 @@ void* runDurationEval(void* args[]) {
 /// id captured, waiting for the one argument the Scheduler supplies.
 HPointer makeTimerClosure(int64_t jobId) {
     HPointer cl = alloc::allocClosureK(&runDurationEval, /*max_values=*/2, PK_Boxed);
-    void* p = Allocator::instance().resolve(cl);   // Valid: nothing allocates before the capture.
+    void* p = Allocator::resolveFast(cl);   // Valid: nothing allocates before the capture.
     alloc::closureCapture(p, alloc::unboxedInt(jobId), PK_Int);
     return cl;
 }

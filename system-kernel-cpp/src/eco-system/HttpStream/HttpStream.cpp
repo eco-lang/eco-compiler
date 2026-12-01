@@ -53,7 +53,7 @@ bool isElmTrue(HPointer b) {
 // the kind is 1 (unboxed Int), otherwise the boxed `ElmInt` it points to.
 int64_t slotInt(const Unboxable& u, u32 kind) {
     if (kind == 1) return u.i;
-    return static_cast<ElmInt*>(Allocator::instance().resolve(u.p))->value;
+    return static_cast<ElmInt*>(Allocator::resolveFast(u.p))->value;
 }
 
 // Copies the payload `captured` (laid out as `httpStreamSendBody` describes)
@@ -93,7 +93,7 @@ void decodeSend(HPointer captured, HttpRequestSpec& spec, int64_t& streamId) {
     if (spec.timeoutMs < 0) spec.timeoutMs = 0;
 
     for (alloc::ListCursor c(headers); !c.done(); c.next()) {
-        void* hp = Allocator::instance().resolve(c.current().p);
+        void* hp = Allocator::resolveFast(c.current().p);
         Custom* h = static_cast<Custom*>(hp);
         HPointer nameHP = h->values[0].p;
         HPointer valueHP = h->values[1].p;

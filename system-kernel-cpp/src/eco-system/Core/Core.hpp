@@ -81,11 +81,11 @@ inline HPointer dec(void* w) { return Export::decode(reinterpret_cast<uint64_t>(
 /// `h` must be a 2-tuple. Does not allocate. The pointer is valid only until the next allocation on the Elm
 /// heap or call into Elm, either of which may move the object.
 inline Tuple2* asTuple2(HPointer h) {
-    return static_cast<Tuple2*>(Allocator::instance().resolve(h));
+    return static_cast<Tuple2*>(Allocator::resolveFast(h));
 }
 /// Returns the heap object of the Elm 3-tuple `h`, with the same requirement and lifetime as `asTuple2`.
 inline Tuple3* asTuple3(HPointer h) {
-    return static_cast<Tuple3*>(Allocator::instance().resolve(h));
+    return static_cast<Tuple3*>(Allocator::resolveFast(h));
 }
 
 // ---------------------------------------------------------------------------

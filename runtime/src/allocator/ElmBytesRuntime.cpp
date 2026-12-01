@@ -37,7 +37,7 @@ inline void* u64ToPtr(uint64_t val) {
     if (hp.ptr_ind != 0) {
         return nullptr;
     }
-    return Elm::Allocator::instance().resolve(hp);
+    return Elm::Allocator::resolveFast(hp);
 }
 
 } // anonymous namespace

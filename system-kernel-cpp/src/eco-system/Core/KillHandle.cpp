@@ -53,7 +53,7 @@ HPointer makeKillHandle(uint64_t token, CancelFn cancel) {
 #endif
     HPointer cl = alloc::allocClosureK(&killEval, /*max_values=*/3, PK_Boxed);
     // `p` stays valid only while nothing allocates; closureCapture does not.
-    void* p = Allocator::instance().resolve(cl);
+    void* p = Allocator::resolveFast(cl);
     alloc::closureCapture(p, alloc::unboxedInt(static_cast<int64_t>(token)), PK_Int);
     alloc::closureCapture(
         p,

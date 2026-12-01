@@ -367,7 +367,7 @@ struct Hasher {
     // Hashes the entries of the Dict tree at `p` in key order: left subtree, key, value, right subtree.
     void dict(HPointer p, int depth) {
         while (items > 0 && !alloc::isConstant(p)) {
-            auto* n = static_cast<Custom*>(Allocator::instance().resolve(p));
+            auto* n = static_cast<Custom*>(Allocator::resolveFast(p));
             dict(n->values[3].p, depth);
             if (items <= 0) return;
             items--;
@@ -409,7 +409,7 @@ struct Hasher {
             mix64(bits);
             return;
         }
-        void* o = Allocator::instance().resolve(p);
+        void* o = Allocator::resolveFast(p);
         if (alloc::isString(o)) { string(o, depth == 0); return; }
         if (alloc::isByteBuffer(o)) {
             // Bytes by content, as `==` compares them, whatever the form (definition v5).
@@ -595,7 +595,7 @@ extern "C" int64_t eco_hash_value(HPtr value) {
     // A Hashed is its stored hash (HEAP_089): `Hash.hash (Hash.hashed x) == Hash.hash x`.
     if (isViewBits(hpBits(p))) return static_cast<int64_t>(viewHash(p));
     if (!alloc::isConstant(p) && wordTag(hpBits(p)) == 0) {
-        void* o = Allocator::instance().resolve(p);
+        void* o = Allocator::resolveFast(p);
         if (static_cast<Header*>(o)->tag == Tag_Hashed) return static_cast<int64_t>(static_cast<ElmHashed*>(o)->hash);
     }
     Hasher hasher;
@@ -617,7 +617,7 @@ extern "C" int64_t eco_hash_string(HPtr value) {
     if (alloc::isConstant(p)) {
         hasher.boxed(p, 0); // the Empty constant
     } else {
-        hasher.string(Allocator::instance().resolve(p), true);
+        hasher.string(Allocator::resolveFast(p), true);
     }
     return static_cast<int64_t>(finish(hasher));
 }
@@ -651,7 +651,7 @@ extern "C" int64_t eco_hash_mix_string(int64_t h, HPtr value) {
     if (alloc::isConstant(p)) {
         hasher.boxed(p, 0); // the Empty constant: mix(kEmpty)
     } else {
-        hasher.string(Allocator::instance().resolve(p));
+        hasher.string(Allocator::resolveFast(p));
     }
     return static_cast<int64_t>(hasher.h);
 }

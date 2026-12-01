@@ -45,7 +45,7 @@ static std::string getString(HPointer ptr) {
 // ============================================================================
 
 static void test_length_matches_input() {
-    rc::check("length matches input string length", []() {
+    Testing::rcCheck("length matches input string length", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
 
@@ -61,7 +61,7 @@ static void test_length_matches_input() {
 }
 
 static void test_empty_string_has_length_zero() {
-    rc::check("empty string has length zero", []() {
+    Testing::rcCheck("empty string has length zero", []() {
         initAllocator();
 
         HPointer str = alloc::emptyString();
@@ -83,7 +83,7 @@ static std::string formatFloat(double x) {
 // std::to_chars alone picks the shorter notation ("1e+09"), which made the self-hosted compiler
 // emit the JS literal `1e+09.0`.
 static void test_formatFloat_matches_javascript() {
-    rc::check("formatFloatShortest matches JavaScript's Number::toString", []() {
+    Testing::rcCheck("formatFloatShortest matches JavaScript's Number::toString", []() {
         const std::pair<double, const char*> cases[] = {
             {0.0, "0"},
             {-0.0, "0"},
@@ -117,7 +117,7 @@ static void test_formatFloat_matches_javascript() {
 }
 
 static void test_formatFloat_round_trips() {
-    rc::check("formatFloatShortest text parses back to the same double", []() {
+    Testing::rcCheck("formatFloatShortest text parses back to the same double", []() {
         const u64 bits = *rc::gen::arbitrary<u64>();
         double x;
         std::memcpy(&x, &bits, sizeof x);
@@ -132,7 +132,7 @@ static void test_formatFloat_round_trips() {
 // ============================================================================
 
 static void test_append_concatenates_strings() {
-    rc::check("append concatenates two strings", []() {
+    Testing::rcCheck("append concatenates two strings", []() {
         initAllocator();
         std::string a = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
         std::string b = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
@@ -155,7 +155,7 @@ static void test_append_concatenates_strings() {
 }
 
 static void test_append_empty_left_returns_right() {
-    rc::check("append with empty left returns right", []() {
+    Testing::rcCheck("append with empty left returns right", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
 
@@ -178,7 +178,7 @@ static void test_append_empty_left_returns_right() {
 // ============================================================================
 
 static void test_slice_extracts_substring() {
-    rc::check("slice extracts correct substring", []() {
+    Testing::rcCheck("slice extracts correct substring", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
         if (s.size() < 2) return;
@@ -202,7 +202,7 @@ static void test_slice_extracts_substring() {
 // ============================================================================
 
 static void test_left_takes_first_n() {
-    rc::check("left takes first n characters", []() {
+    Testing::rcCheck("left takes first n characters", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
         if (s.empty()) return;
@@ -225,7 +225,7 @@ static void test_left_takes_first_n() {
 // ============================================================================
 
 static void test_toUpper_converts_lowercase() {
-    rc::check("toUpper converts lowercase to uppercase", []() {
+    Testing::rcCheck("toUpper converts lowercase to uppercase", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>('a', 'z' + 1));
         if (s.empty()) return;
@@ -244,7 +244,7 @@ static void test_toUpper_converts_lowercase() {
 }
 
 static void test_reverse_twice_is_identity() {
-    rc::check("reverse(reverse(s)) == s", []() {
+    Testing::rcCheck("reverse(reverse(s)) == s", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
         if (s.empty()) return;
@@ -264,7 +264,7 @@ static void test_reverse_twice_is_identity() {
 // ============================================================================
 
 static void test_toInt_parses_integers() {
-    rc::check("toInt parses valid integers", []() {
+    Testing::rcCheck("toInt parses valid integers", []() {
         initAllocator();
         i64 n = *rc::gen::inRange<i64>(-1000000, 1000000);
 
@@ -286,7 +286,7 @@ static void test_toInt_parses_integers() {
 }
 
 static void test_fromInt_toInt_roundtrip() {
-    rc::check("fromInt then toInt roundtrips", []() {
+    Testing::rcCheck("fromInt then toInt roundtrips", []() {
         initAllocator();
         i64 n = *rc::gen::inRange<i64>(-1000000, 1000000);
 
@@ -306,7 +306,7 @@ static void test_fromInt_toInt_roundtrip() {
 // ============================================================================
 
 static void test_split_splits_on_separator() {
-    rc::check("split splits string on separator", []() {
+    Testing::rcCheck("split splits string on separator", []() {
         initAllocator();
 
         // Create a string with known separators
@@ -339,7 +339,7 @@ static void test_split_splits_on_separator() {
 // ============================================================================
 
 static void test_equal_reflexive() {
-    rc::check("equal is reflexive", []() {
+    Testing::rcCheck("equal is reflexive", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
         if (s.empty()) return;
@@ -357,7 +357,7 @@ static void test_equal_reflexive() {
 // ============================================================================
 
 static void test_slice_returns_slice_tag_for_large_range() {
-    rc::check("slice over large range produces Tag_StringSlice", []() {
+    Testing::rcCheck("slice over large range produces Tag_StringSlice", []() {
         auto& alloc = initAllocator();
         // Pick a string size large enough to skip the tiny-slice flatten path.
         size_t baseLen = *rc::gen::inRange<size_t>(20000, 30000);
@@ -379,7 +379,7 @@ static void test_slice_returns_slice_tag_for_large_range() {
 }
 
 static void test_slice_tiny_returns_leaf() {
-    rc::check("slice over tiny range produces a flat leaf", []() {
+    Testing::rcCheck("slice over tiny range produces a flat leaf", []() {
         auto& alloc = initAllocator();
         std::string s(200, 'b');
         HPointer base = makeString(s);
@@ -396,7 +396,7 @@ static void test_slice_tiny_returns_leaf() {
 }
 
 static void test_slice_round_trip_via_toStdU16String() {
-    rc::check("slice content matches reference substring", []() {
+    Testing::rcCheck("slice content matches reference substring", []() {
         auto& alloc = initAllocator();
         // ASCII characters; exercise both leaf and slice with same content.
         std::string s(*rc::gen::inRange<size_t>(50, 1500), '.');
@@ -418,7 +418,7 @@ static void test_slice_round_trip_via_toStdU16String() {
 }
 
 static void test_slice_of_slice_collapses() {
-    rc::check("slice of slice still produces the right substring", []() {
+    Testing::rcCheck("slice of slice still produces the right substring", []() {
         auto& alloc = initAllocator();
         std::string s(20000, 'X');
         for (size_t i = 0; i < s.size(); ++i) {
@@ -460,7 +460,7 @@ static void test_slice_of_slice_collapses() {
 }
 
 static void test_slice_equal_to_flat_substring() {
-    rc::check("slice and flat substring compare equal via StringOps::equal", []() {
+    Testing::rcCheck("slice and flat substring compare equal via StringOps::equal", []() {
         auto& alloc = initAllocator();
         std::string s(20000, '.');
         for (size_t i = 0; i < s.size(); ++i) {
@@ -482,7 +482,7 @@ static void test_slice_equal_to_flat_substring() {
 }
 
 static void test_slice_charAt_matches_source() {
-    rc::check("charAt on a slice matches direct char read on the source", []() {
+    Testing::rcCheck("charAt on a slice matches direct char read on the source", []() {
         auto& alloc = initAllocator();
         std::string s(*rc::gen::inRange<size_t>(20000, 25000), '.');
         for (size_t i = 0; i < s.size(); ++i) {
@@ -502,7 +502,7 @@ static void test_slice_charAt_matches_source() {
 }
 
 static void test_slice_survives_gc() {
-    rc::check("slice contents preserved across minor GC", []() {
+    Testing::rcCheck("slice contents preserved across minor GC", []() {
         auto& alloc = initAllocator();
         std::string s(20000, '.');
         for (size_t i = 0; i < s.size(); ++i) {
@@ -538,7 +538,7 @@ static std::string makeAsciiPattern(size_t len) {
 }
 
 static void test_append_above_flatten_limit_builds_rope() {
-    rc::check("append over FLATTEN_LIMIT produces a rope", []() {
+    Testing::rcCheck("append over FLATTEN_LIMIT produces a rope", []() {
         auto& alloc = initAllocator();
         // Each side just over half FLATTEN_LIMIT so total > FLATTEN_LIMIT.
         // Derived from the config: a literal broke when the default moved
@@ -562,7 +562,7 @@ static void test_append_above_flatten_limit_builds_rope() {
 }
 
 static void test_rope_charAt_matches_concatenation() {
-    rc::check("charAt on a rope follows the logical concatenation", []() {
+    Testing::rcCheck("charAt on a rope follows the logical concatenation", []() {
         auto& alloc = initAllocator();
         std::string left = makeAsciiPattern(20000);
         std::string right = makeAsciiPattern(15000);
@@ -583,7 +583,7 @@ static void test_rope_charAt_matches_concatenation() {
 }
 
 static void test_rope_equal_flat_with_same_content() {
-    rc::check("rope and flat string with same content compare equal", []() {
+    Testing::rcCheck("rope and flat string with same content compare equal", []() {
         auto& alloc = initAllocator();
         std::string left = makeAsciiPattern(20000);
         std::string right = makeAsciiPattern(15000);
@@ -602,7 +602,7 @@ static void test_rope_equal_flat_with_same_content() {
 }
 
 static void test_rope_toStdU16String_round_trip() {
-    rc::check("toStdU16String on a rope reproduces the logical content", []() {
+    Testing::rcCheck("toStdU16String on a rope reproduces the logical content", []() {
         auto& alloc = initAllocator();
         std::string left = makeAsciiPattern(*rc::gen::inRange<size_t>(15000, 25000));
         std::string right = makeAsciiPattern(*rc::gen::inRange<size_t>(15000, 25000));
@@ -618,7 +618,7 @@ static void test_rope_toStdU16String_round_trip() {
 }
 
 static void test_rope_chain_of_appends_survives_gc() {
-    rc::check("a tall rope from many appends survives minor GC", []() {
+    Testing::rcCheck("a tall rope from many appends survives minor GC", []() {
         auto& alloc = initAllocator();
         // Build a rope by chaining many small appends. Each append is
         // small (< FLATTEN_LIMIT), so we artificially force ropes by
@@ -649,7 +649,7 @@ static u32 leafCountOf(void* obj) {
 }
 
 static void test_append_short_operands_stay_flat() {
-    rc::check("append of two operands below string_append_rope_min copies", []() {
+    Testing::rcCheck("append of two operands below string_append_rope_min copies", []() {
         auto& alloc = initAllocator();
         const size_t n = alloc.getConfig().string_append_rope_min - 1;
         HPointer a = makeString(makeAsciiPattern(n));
@@ -661,7 +661,7 @@ static void test_append_short_operands_stay_flat() {
 }
 
 static void test_append_long_operand_builds_rope() {
-    rc::check("append with one operand at string_append_rope_min builds a rope", []() {
+    Testing::rcCheck("append with one operand at string_append_rope_min builds a rope", []() {
         auto& alloc = initAllocator();
         const size_t n = alloc.getConfig().string_append_rope_min;
         if (2 * n > alloc.getConfig().string_flatten_limit) RC_FAIL("precondition: limits overlap");
@@ -703,19 +703,19 @@ static void growByShortPieces(bool prepend) {
 }
 
 static void test_append_merges_short_pieces() {
-    rc::check("appending short pieces to a rope merges them into leaves", []() {
+    Testing::rcCheck("appending short pieces to a rope merges them into leaves", []() {
         growByShortPieces(false);
     });
 }
 
 static void test_prepend_merges_short_pieces() {
-    rc::check("prepending short pieces to a rope merges them into leaves", []() {
+    Testing::rcCheck("prepending short pieces to a rope merges them into leaves", []() {
         growByShortPieces(true);
     });
 }
 
 static void test_split_spanning_parts() {
-    rc::check("split of a rope: parts spanning leaves have the right units, long ones as ropes", []() {
+    Testing::rcCheck("split of a rope: parts spanning leaves have the right units, long ones as ropes", []() {
         auto& alloc = initAllocator();
         // Three leaves of 2,000 units. Separators make a short part spanning leaves 0-1 and a long
         // part spanning leaves 1-2 (about 2,000 units), then a part spanning all three is checked
@@ -772,7 +772,7 @@ static std::vector<u32> unconsAll(HPointer str) {
 }
 
 static void test_uncons_walks_every_form() {
-    rc::check("uncons walks a String of each form to its end, one code point at a time", []() {
+    Testing::rcCheck("uncons walks a String of each form to its end, one code point at a time", []() {
         // The minimum nursery (64 KB), so the walks collect and uncons's region is also taken after
         // a collection.
         auto& alloc = initAllocatorScaled(0);
@@ -791,10 +791,13 @@ static void test_uncons_walks_every_form() {
             }
         }
         HPointer flat = alloc::allocString(wide);
+        // Each walk collects, so every String kept across one is rooted.
+        Elm::StackRootGuard flatRoot(&flat);
         RC_ASSERT(unconsAll(flat) == want);
 
-        // A slice of it.
-        HPointer sl = StringOps::slice(alloc.resolve(flat), 1, static_cast<i64>(wide.size()));
+        // A slice of it from unit 2, after the surrogate pair that is its first Char.
+        HPointer sl = StringOps::slice(alloc.resolve(flat), 2, static_cast<i64>(wide.size()));
+        Elm::StackRootGuard slRoot(&sl);
         RC_ASSERT(alloc::getTag(alloc.resolve(sl)) == Tag_StringSlice);
         RC_ASSERT(unconsAll(sl) == std::vector<u32>(want.begin() + 1, want.end()));
 
@@ -802,10 +805,14 @@ static void test_uncons_walks_every_form() {
         std::string ascii = makeAsciiPattern(3000);
         HPointer leaf = StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(ascii.data()),
                                                          static_cast<u32>(ascii.size()));
+        Elm::StackRootGuard leafRoot(&leaf);
         RC_ASSERT(alloc::getTag(alloc.resolve(leaf)) == Tag_StringUtf8Leaf);
         std::vector<u32> wantAscii(ascii.begin(), ascii.end());
         RC_ASSERT(unconsAll(leaf) == wantAscii);
-        HPointer rope = StringOps::makeRope(makeString(ascii), makeString("xyz"));
+        HPointer ropeLeft = makeString(ascii);
+        Elm::StackRootGuard ropeLeftRoot(&ropeLeft);
+        HPointer ropeRight = makeString("xyz");
+        HPointer rope = StringOps::makeRope(ropeLeft, ropeRight);
         std::vector<u32> wantRope = wantAscii;
         for (char c : std::string("xyz")) wantRope.push_back(static_cast<u32>(c));
         RC_ASSERT(unconsAll(rope) == wantRope);
@@ -817,7 +824,7 @@ static void test_uncons_walks_every_form() {
 }
 
 static void test_rope_slice_yields_correct_substring() {
-    rc::check("slicing across a rope boundary returns the right substring", []() {
+    Testing::rcCheck("slicing across a rope boundary returns the right substring", []() {
         auto& alloc = initAllocator();
         std::string left = makeAsciiPattern(20000);
         std::string right = makeAsciiPattern(15000);
@@ -841,7 +848,7 @@ static void test_rope_slice_yields_correct_substring() {
 // ============================================================================
 
 static void test_strings_survive_gc() {
-    rc::check("strings survive GC", []() {
+    Testing::rcCheck("strings survive GC", []() {
         auto& alloc = initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
         if (s.empty()) return;

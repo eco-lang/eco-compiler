@@ -78,7 +78,7 @@ inline HPointer decodeHP(uint64_t val) {
 // constant.
 inline void* resolveHP(HPointer h) {
     if (h.ptr_ind != 0) return nullptr;
-    return Allocator::instance().resolve(h);
+    return Allocator::resolveFast(h);
 }
 
 // Appends the elements of the boxed list `list` to `slots`, first to last. Does
@@ -861,7 +861,7 @@ int PortRuntime::emit(PortInfo* port, size_t capacity, EcoBytesFill fill, void* 
                 if (isLargeLength(capacity) && isLargeLength(n) && 2 * n >= capacity) {
                     // A large header's size is only the logical length; the
                     // header has not survived a collection, so it may change.
-                    static_cast<LargeByteHeader*>(Allocator::instance().resolve(blank.hp))
+                    static_cast<LargeByteHeader*>(Allocator::resolveFast(blank.hp))
                         ->header.size = static_cast<u32>(n);
                     value = blank.hp;
                     emitStats_.shrunk.fetch_add(1, std::memory_order_relaxed);

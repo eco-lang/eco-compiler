@@ -140,7 +140,7 @@ static void scheduleTimerTick(double intervalMs, uint64_t generation) {
     {
         Elm::StackRootGuard guard({ &intervalHP, &genHP, &tickCl });
         tickCl = allocClosure(timerTickEvaluator, /*max_values=*/3);
-        if (void* clPtr = Allocator::instance().resolve(tickCl)) {
+        if (void* clPtr = Allocator::resolveFast(tickCl)) {
             closureCapture(clPtr, boxed(intervalHP), /*is_boxed=*/true);
             closureCapture(clPtr, boxed(genHP),      /*is_boxed=*/true);
         }
@@ -170,9 +170,8 @@ static void* timerTickEvaluator(void* args[]) {
     HPointer genHP      = Export::decode(reinterpret_cast<uint64_t>(args[1]));
     (void)args[2];
 
-    auto& allocator = Allocator::instance();
-    void* intervalPtr = allocator.resolve(intervalHP);
-    void* genPtr      = allocator.resolve(genHP);
+    void* intervalPtr = Allocator::resolveFast(intervalHP);
+    void* genPtr      = Allocator::resolveFast(genHP);
     if (!intervalPtr || !genPtr) {
         return reinterpret_cast<void*>(
             Export::encode(Scheduler::instance().taskSucceed(unit())));
@@ -367,7 +366,6 @@ static void* composedTaggerEvaluator(void* args[]) {
 /// The new subscription is built with kind bitmap `0b10`, which makes the interval slot a Float and the tagger
 /// slot boxed.
 static void* timeSubMapEvaluator(void* args[]) {
-    auto& allocator = Allocator::instance();
 
     // Every allocation below may move these values, so all three are rooted; origTagger is filled in from
     // origSub.
@@ -376,7 +374,7 @@ static void* timeSubMapEvaluator(void* args[]) {
     HPointer origTagger = listNil();
     Elm::StackRootGuard guards(&mapper, &origSub, &origTagger);
 
-    void* subPtr = allocator.resolve(origSub);
+    void* subPtr = Allocator::resolveFast(origSub);
 
     Custom* sub = static_cast<Custom*>(subPtr);
     if (sub->ctor != CTOR_TIME_EVERY) {
@@ -389,10 +387,10 @@ static void* timeSubMapEvaluator(void* args[]) {
 
     HPointer composedTagger = allocClosure(composedTaggerEvaluator, 3);
     Elm::StackRootGuard ctRoot(&composedTagger);
-    void* clPtr = allocator.resolve(composedTagger);
+    void* clPtr = Allocator::resolveFast(composedTagger);
     closureCapture(clPtr, boxed(mapper), true);
     // Re-resolved in case the first capture allocated and moved the closure.
-    clPtr = allocator.resolve(composedTagger);
+    clPtr = Allocator::resolveFast(composedTagger);
     closureCapture(clPtr, boxed(origTagger), true);
 
     std::vector<Unboxable> values(2);

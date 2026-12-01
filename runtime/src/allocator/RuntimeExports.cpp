@@ -75,7 +75,7 @@ inline void* hpointerToPtr(uint64_t val) {
         return nullptr;
     }
 #if ECO_HEAP_VALIDATE
-    return Allocator::instance().resolve(hp);
+    return Allocator::resolveFast(hp);
 #else
     // Inline unless the object has been forwarded, which happens only during a collection: this runs
     // several times on every closure call.
@@ -4645,7 +4645,7 @@ extern "C" uint32_t eco_get_tag(HPtr val) {
         return static_cast<uint32_t>(boolValueBits(val.bits));
     }
 
-    void* obj = Allocator::instance().resolve(hp);
+    void* obj = Allocator::resolveFast(hp);
 
     Header* header = static_cast<Header*>(obj);
 
@@ -4677,7 +4677,7 @@ static inline bool listFirstElem(void* obj, Unboxable& out, uint32_t& kind) {
     if (hdr->tag == Tag_ConsChunk) {
         ConsChunk* cv = static_cast<ConsChunk*>(obj);
         ListBacking* lb = static_cast<ListBacking*>(
-            Allocator::instance().resolve(cv->backing));
+            Allocator::resolveFast(cv->backing));
         out = lb->elems[cv->offset];
         kind = hdr->unboxed & 0x3;
         return true;
@@ -4688,7 +4688,7 @@ static inline bool listFirstElem(void* obj, Unboxable& out, uint32_t& kind) {
 extern "C" int64_t eco_cons_head_i64(HPtr cons) {
     HPointer hp = cons.toHPointer();
 
-    void* obj = Allocator::instance().resolve(hp);
+    void* obj = Allocator::resolveFast(hp);
 
     Unboxable head;
     uint32_t kind;
@@ -4697,7 +4697,7 @@ extern "C" int64_t eco_cons_head_i64(HPtr cons) {
     if (kind != 0) {
         return head.i;
     } else {
-        void* headObj = Allocator::instance().resolve(head.p);
+        void* headObj = Allocator::resolveFast(head.p);
         return static_cast<ElmInt*>(headObj)->value;
     }
 }
@@ -4705,7 +4705,7 @@ extern "C" int64_t eco_cons_head_i64(HPtr cons) {
 extern "C" double eco_cons_head_f64(HPtr cons) {
     HPointer hp = cons.toHPointer();
 
-    void* obj = Allocator::instance().resolve(hp);
+    void* obj = Allocator::resolveFast(hp);
 
     Unboxable head;
     uint32_t kind;
@@ -4714,7 +4714,7 @@ extern "C" double eco_cons_head_f64(HPtr cons) {
     if (kind != 0) {
         return head.f;
     } else {
-        void* headObj = Allocator::instance().resolve(head.p);
+        void* headObj = Allocator::resolveFast(head.p);
         return static_cast<ElmFloat*>(headObj)->value;
     }
 }
@@ -4722,7 +4722,7 @@ extern "C" double eco_cons_head_f64(HPtr cons) {
 extern "C" uint32_t eco_cons_head_char(HPtr cons) {
     HPointer hp = cons.toHPointer();
 
-    void* obj = Allocator::instance().resolve(hp);
+    void* obj = Allocator::resolveFast(hp);
 
     Unboxable head;
     uint32_t kind;
@@ -4731,7 +4731,7 @@ extern "C" uint32_t eco_cons_head_char(HPtr cons) {
     if (kind != 0) {
         return head.c;
     } else {
-        void* headObj = Allocator::instance().resolve(head.p);
+        void* headObj = Allocator::resolveFast(head.p);
         return static_cast<uint32_t>(static_cast<ElmChar*>(headObj)->value);
     }
 }
@@ -4741,7 +4741,7 @@ extern "C" uint32_t eco_cons_head_char(HPtr cons) {
 // another kind. Never allocates. `list` must not be an embedded constant. Not declared in a header:
 // generated code calls it by name.
 extern "C" HPtr eco_list_head_hybrid(HPtr list) {
-    void* obj = Allocator::instance().resolve(list.toHPointer());
+    void* obj = Allocator::resolveFast(list.toHPointer());
     Unboxable head;
     uint32_t kind;
     if (!listFirstElem(obj, head, kind)) return HPtr::fromBits(0);
@@ -4772,9 +4772,8 @@ extern "C" HPtr eco_string_uncons_rest(HPtr s) {
 
 extern "C" HPtr eco_list_pos_view(HPtr node, int64_t idx) {
     if (idx == 0) return node;
-    auto& allocator = Allocator::instance();
     HPointer hp = node.toHPointer();
-    ConsChunk* cv = static_cast<ConsChunk*>(allocator.resolve(hp));
+    ConsChunk* cv = static_cast<ConsChunk*>(Allocator::resolveFast(hp));
     assert(getHeader(cv)->tag == Tag_ConsChunk &&
            "eco_list_pos_view: idx > 0 on a non-chunk node");
     u8 kind = static_cast<u8>(getHeader(cv)->unboxed & 0x3);
@@ -4956,148 +4955,148 @@ extern "C" HPtr eco_scratch_finish(int64_t mark, HPtr next, int64_t kind) {
 //===----------------------------------------------------------------------===//
 
 extern "C" int64_t eco_tuple2_get0_i64(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple2_get0_i64: null resolve");
     return static_cast<Tuple2*>(obj)->a.i;
 }
 
 extern "C" int64_t eco_tuple2_get1_i64(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple2_get1_i64: null resolve");
     return static_cast<Tuple2*>(obj)->b.i;
 }
 
 extern "C" double eco_tuple2_get0_f64(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple2_get0_f64: null resolve");
     return static_cast<Tuple2*>(obj)->a.f;
 }
 
 extern "C" double eco_tuple2_get1_f64(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple2_get1_f64: null resolve");
     return static_cast<Tuple2*>(obj)->b.f;
 }
 
 extern "C" uint32_t eco_tuple2_get0_char(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple2_get0_char: null resolve");
     return static_cast<uint32_t>(static_cast<Tuple2*>(obj)->a.c);
 }
 
 extern "C" uint32_t eco_tuple2_get1_char(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple2_get1_char: null resolve");
     return static_cast<uint32_t>(static_cast<Tuple2*>(obj)->b.c);
 }
 
 extern "C" int64_t eco_tuple3_get0_i64(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple3_get0_i64: null resolve");
     return static_cast<Tuple3*>(obj)->a.i;
 }
 
 extern "C" int64_t eco_tuple3_get1_i64(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple3_get1_i64: null resolve");
     return static_cast<Tuple3*>(obj)->b.i;
 }
 
 extern "C" int64_t eco_tuple3_get2_i64(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple3_get2_i64: null resolve");
     return static_cast<Tuple3*>(obj)->c.i;
 }
 
 extern "C" double eco_tuple3_get0_f64(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple3_get0_f64: null resolve");
     return static_cast<Tuple3*>(obj)->a.f;
 }
 
 extern "C" double eco_tuple3_get1_f64(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple3_get1_f64: null resolve");
     return static_cast<Tuple3*>(obj)->b.f;
 }
 
 extern "C" double eco_tuple3_get2_f64(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple3_get2_f64: null resolve");
     return static_cast<Tuple3*>(obj)->c.f;
 }
 
 extern "C" uint32_t eco_tuple3_get0_char(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple3_get0_char: null resolve");
     return static_cast<uint32_t>(static_cast<Tuple3*>(obj)->a.c);
 }
 
 extern "C" uint32_t eco_tuple3_get1_char(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple3_get1_char: null resolve");
     return static_cast<uint32_t>(static_cast<Tuple3*>(obj)->b.c);
 }
 
 extern "C" uint32_t eco_tuple3_get2_char(HPtr tup) {
-    void* obj = Allocator::instance().resolve(tup.toHPointer());
+    void* obj = Allocator::resolveFast(tup.toHPointer());
     assert(obj != nullptr && "eco_tuple3_get2_char: null resolve");
     return static_cast<uint32_t>(static_cast<Tuple3*>(obj)->c.c);
 }
 
 extern "C" int64_t eco_record_get_i64(HPtr rec, uint32_t field_index) {
-    void* obj = Allocator::instance().resolve(rec.toHPointer());
+    void* obj = Allocator::resolveFast(rec.toHPointer());
     assert(obj != nullptr && "eco_record_get_i64: null resolve");
     return static_cast<Record*>(obj)->values[field_index].i;
 }
 
 extern "C" double eco_record_get_f64(HPtr rec, uint32_t field_index) {
-    void* obj = Allocator::instance().resolve(rec.toHPointer());
+    void* obj = Allocator::resolveFast(rec.toHPointer());
     assert(obj != nullptr && "eco_record_get_f64: null resolve");
     return static_cast<Record*>(obj)->values[field_index].f;
 }
 
 extern "C" uint32_t eco_record_get_char(HPtr rec, uint32_t field_index) {
-    void* obj = Allocator::instance().resolve(rec.toHPointer());
+    void* obj = Allocator::resolveFast(rec.toHPointer());
     assert(obj != nullptr && "eco_record_get_char: null resolve");
     return static_cast<uint32_t>(static_cast<Record*>(obj)->values[field_index].c);
 }
 
 extern "C" int64_t eco_custom_get_i64(HPtr val, uint32_t field_index) {
     assertUntaggedHeapWord(val.bits, "eco_custom_get_i64");
-    void* obj = Allocator::instance().resolve(val.toHPointer());
+    void* obj = Allocator::resolveFast(val.toHPointer());
     assert(obj != nullptr && "eco_custom_get_i64: null resolve");
     return static_cast<Custom*>(obj)->values[field_index].i;
 }
 
 extern "C" double eco_custom_get_f64(HPtr val, uint32_t field_index) {
     assertUntaggedHeapWord(val.bits, "eco_custom_get_f64");
-    void* obj = Allocator::instance().resolve(val.toHPointer());
+    void* obj = Allocator::resolveFast(val.toHPointer());
     assert(obj != nullptr && "eco_custom_get_f64: null resolve");
     return static_cast<Custom*>(obj)->values[field_index].f;
 }
 
 extern "C" uint32_t eco_custom_get_char(HPtr val, uint32_t field_index) {
     assertUntaggedHeapWord(val.bits, "eco_custom_get_char");
-    void* obj = Allocator::instance().resolve(val.toHPointer());
+    void* obj = Allocator::resolveFast(val.toHPointer());
     assert(obj != nullptr && "eco_custom_get_char: null resolve");
     return static_cast<uint32_t>(static_cast<Custom*>(obj)->values[field_index].c);
 }
 
 extern "C" int64_t eco_array_get_i64(HPtr arr, int64_t index) {
-    void* obj = Allocator::instance().resolve(arr.toHPointer());
+    void* obj = Allocator::resolveFast(arr.toHPointer());
     assert(obj != nullptr && "eco_array_get_i64: null resolve");
     return static_cast<ElmArray*>(obj)->elements[index].i;
 }
 
 extern "C" double eco_array_get_f64(HPtr arr, int64_t index) {
-    void* obj = Allocator::instance().resolve(arr.toHPointer());
+    void* obj = Allocator::resolveFast(arr.toHPointer());
     assert(obj != nullptr && "eco_array_get_f64: null resolve");
     return static_cast<ElmArray*>(obj)->elements[index].f;
 }
 
 extern "C" uint32_t eco_array_get_char(HPtr arr, int64_t index) {
-    void* obj = Allocator::instance().resolve(arr.toHPointer());
+    void* obj = Allocator::resolveFast(arr.toHPointer());
     assert(obj != nullptr && "eco_array_get_char: null resolve");
     return static_cast<uint32_t>(static_cast<ElmArray*>(obj)->elements[index].c);
 }
@@ -5140,7 +5139,7 @@ extern "C" void eco_array_check_kind([[maybe_unused]] HPtr array_hptr, [[maybe_u
     uint64_t bits = array_hptr.toBits();
     std::memcpy(&hp, &bits, sizeof(hp));
     if (hp.ptr_ind != 0) return;
-    [[maybe_unused]] ElmArray* arr = static_cast<ElmArray*>(Allocator::instance().resolve(hp));
+    [[maybe_unused]] ElmArray* arr = static_cast<ElmArray*>(Allocator::resolveFast(hp));
     assert((arr->length == 0 || (arr->header.unboxed & 0x3) == (intended_kind & 0x3)) &&
            "eco.array.set: the array is not of the stored value's kind (HEAP_046)");
     alloc::validateArrayKind(arr, "eco.array.set");
@@ -5165,7 +5164,7 @@ extern "C" HPtr eco_clone_array(HPtr array_hptr) {
 
     rs.restoreStackRangePoint(saved);
 
-    void* dstPtr = Allocator::instance().resolve(resultHp);
+    void* dstPtr = Allocator::resolveFast(resultHp);
     ElmArray* dst = static_cast<ElmArray*>(dstPtr);
 
     dst->header.unboxed = src->header.unboxed;

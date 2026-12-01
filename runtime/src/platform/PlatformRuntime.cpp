@@ -42,7 +42,7 @@ static inline bool hpIsConstant(HPointer h) {
 // constant.
 static inline void* resolveHP(HPointer h) {
     if (hpIsConstant(h)) return nullptr;
-    return Allocator::instance().resolve(h);
+    return Allocator::resolveFast(h);
 }
 
 // Returns the String at `ptr`, in any of its forms, as UTF-8.
@@ -78,7 +78,7 @@ static void* applyTaggersEvaluator(void* args[]) {
 static HPointer makeApplyTaggersClosure(HPointer taggers) {
     Elm::StackRootGuard guard(&taggers);
     HPointer cl = allocClosure(applyTaggersEvaluator, 2);
-    if (void* clPtr = Allocator::instance().resolve(cl)) {
+    if (void* clPtr = Allocator::resolveFast(cl)) {
         closureCapture(clPtr, boxed(taggers), true);
     }
     return cl;

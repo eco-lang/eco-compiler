@@ -178,7 +178,7 @@ void* onEffectsEval(void* args[]) {
     // Subscriptions: a walk that does not allocate, so the raw pointers stay valid, then the registry update.
     std::vector<uint64_t> wanted[SUB_CTOR_COUNT];
     for (alloc::ListCursor c(subs); !c.done(); c.next()) {
-        void* obj = Allocator::instance().resolve(c.current().p);
+        void* obj = Allocator::resolveFast(c.current().p);
         Custom* sub = static_cast<Custom*>(obj);
         if (sub->ctor < SUB_CTOR_COUNT) {
             wanted[sub->ctor].push_back(enc(sub->values[SUB_MSG_FIELD].p));
@@ -206,7 +206,7 @@ void* onEffectsEval(void* args[]) {
         while (c.read(head, kind)) {
             HPointer task;
             {
-                Custom* cmd = static_cast<Custom*>(Allocator::instance().resolve(head.p));
+                Custom* cmd = static_cast<Custom*>(Allocator::resolveFast(head.p));
                 task = cmd->values[EXECUTE_TASK_FIELD].p;   // no allocation in scope
             }
             Scheduler::instance().rawSpawn(task);           // allocProcess roots `task`
@@ -240,7 +240,7 @@ void* subMapEval(void* args[]) {
     Elm::StackRootGuard g({&f, &sub, &msg, &mapped});
     uint16_t ctor;
     {
-        Custom* s = static_cast<Custom*>(Allocator::instance().resolve(sub));
+        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));
         ctor = static_cast<uint16_t>(s->ctor);
         msg = s->values[SUB_MSG_FIELD].p;
     }

@@ -83,7 +83,7 @@ static inline bool inRange(int64_t idx, uint32_t len) {
 // heap closure.
 static uint8_t readClosureResultKind(HPointer closureHP, uint32_t nArgs) {
     auto* cl = static_cast<Elm::Closure*>(
-        Elm::Allocator::instance().resolve(closureHP));
+        Elm::Allocator::resolveFast(closureHP));
     if (cl->n_values + nArgs < cl->max_values) return 0;
     return static_cast<uint8_t>(cl->result_kind);
 }
@@ -231,7 +231,7 @@ static void directResultToSlot(ResultSlot* slot, uint64_t word, uint32_t rk, uin
 // `argKind` (`srcKind` itself, or 0): raw for a primitive array passed raw, an encoded HPointer for a
 // boxed array, or a primitive element boxed (which allocates; the array is re-read through `srcHP`).
 static uint64_t directElementArg(HPointer srcHP, uint32_t i, uint32_t srcKind, uint32_t argKind) {
-    Unboxable u = static_cast<ElmArray*>(Allocator::instance().resolve(srcHP))->elements[i];
+    Unboxable u = static_cast<ElmArray*>(Allocator::resolveFast(srcHP))->elements[i];
     if (srcKind == 0) return Export::encode(u.p);
     if (argKind == srcKind) return (srcKind == 3) ? (static_cast<uint64_t>(u.i) & 0xFFFFFFFFu) : static_cast<uint64_t>(u.i);
     return Export::encode(alloc::boxElement(u, srcKind));
@@ -255,7 +255,6 @@ static HPtr initializeImpl(int64_t size, int64_t offset, HPtr closure, int wante
     // the half-built array, and the next write would store a young HPointer in an old object.
     arr = alloc::allocArrayBuilder(static_cast<size_t>(size));
     alloc::BuilderGuard builderGuard(&arr);
-    auto& allocator = Allocator::instance();
 
     ResultSlot slot{};
     bool direct = false;
@@ -267,13 +266,13 @@ static HPtr initializeImpl(int64_t size, int64_t offset, HPtr closure, int wante
             for (int64_t i = 0; i < size; i++) {
                 uint64_t args[1] = { static_cast<uint64_t>(offset + i) };
                 directResultToSlot(&slot, dc.call(args), dc.resultKind(), storeKind);
-                pushTypedResult(allocator.resolve(arr), slot, storeKind);
+                pushTypedResult(Allocator::resolveFast(arr), slot, storeKind);
             }
         }
     }
     for (int64_t i = 0; !direct && i < size; i++) {
         uint8_t rk = callUnaryInitClosureTyped(closureHP, offset + i, &slot, wantedKind);
-        void* arrObj = allocator.resolve(arr);
+        void* arrObj = Allocator::resolveFast(arr);
         pushTypedResult(arrObj, slot, rk);
     }
     builderGuard.clear();
@@ -283,14 +282,13 @@ static HPtr initializeImpl(int64_t size, int64_t offset, HPtr closure, int wante
 // The array of the results of `closure` applied to each element of `array`, in order. With `indexed`, the
 // closure is also given the element's index plus `offset` as its first argument (indexedMap).
 static HPtr mapImpl(HPtr closure, HPtr array, bool indexed, int64_t offset, int wantedKind) {
-    auto& allocator = Allocator::instance();
     HPointer srcHP = Export::decode(array.toBits());
     HPointer closureHP = Export::decode(closure.toBits());
 
     uint32_t len;
     uint32_t srcKind;
     {
-        ElmArray* src0 = static_cast<ElmArray*>(allocator.resolve(srcHP));
+        ElmArray* src0 = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
         alloc::validateArrayKind(src0, "JsArray map/fold");
         len = src0->length;
         srcKind = src0->header.unboxed & 0x3;
@@ -324,12 +322,12 @@ static HPtr mapImpl(HPtr closure, HPtr array, bool indexed, int64_t offset, int 
                 uint64_t elem = directElementArg(srcHP, i, srcKind, ek);
                 uint64_t args[2] = { indexed ? static_cast<uint64_t>(offset + i) : elem, elem };
                 directResultToSlot(&slot, dc.call(args), dc.resultKind(), storeKind);
-                pushTypedResult(allocator.resolve(arr), slot, storeKind);
+                pushTypedResult(Allocator::resolveFast(arr), slot, storeKind);
             }
         }
     }
     for (uint32_t i = 0; !direct && i < len; i++) {
-        ElmArray* src = static_cast<ElmArray*>(allocator.resolve(srcHP));
+        ElmArray* src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
         // The element is passed in the array's kind: a raw Int, Float or Char is boxed by the runtime only
         // if the closure takes it boxed (REP_CLOSURE_002).
         uint64_t elem = (srcKind != 0) ? static_cast<uint64_t>(src->elements[i].i)
@@ -338,7 +336,7 @@ static HPtr mapImpl(HPtr closure, HPtr array, bool indexed, int64_t offset, int 
         uint8_t rk = indexed
                          ? callBinaryIndexMapClosureTyped(closureHP, offset + i, elem, ek, &slot, wantedKind)
                          : callUnaryMapClosureTyped(closureHP, elem, ek, &slot, wantedKind);
-        void* arrObj = allocator.resolve(arr);
+        void* arrObj = Allocator::resolveFast(arr);
         pushTypedResult(arrObj, slot, rk);
     }
     builderGuard.clear();
@@ -351,18 +349,17 @@ static HPtr mapImpl(HPtr closure, HPtr array, bool indexed, int64_t offset, int 
 // next allocation. A GC point.
 static HPointer copyAndExtendForPush(HPtr array, uint32_t &outSrcLen,
                                      uint32_t &outSrcKind) {
-    auto& allocator = Allocator::instance();
     HPointer srcHP = Export::decode(array.toBits());
     StackRootGuard guard(&srcHP);
 
-    ElmArray* src = static_cast<ElmArray*>(allocator.resolve(srcHP));
+    ElmArray* src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
     alloc::validateArrayKind(src, "JsArray push (copyAndExtendForPush)");
     uint32_t len = src->length;
     uint32_t srcKind = src->header.unboxed & 0x3;
 
     HPointer result = alloc::allocArray(len + 1);
-    src = static_cast<ElmArray*>(allocator.resolve(srcHP));
-    ElmArray* dst = static_cast<ElmArray*>(allocator.resolve(result));
+    src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
+    ElmArray* dst = static_cast<ElmArray*>(Allocator::resolveFast(result));
 
     for (uint32_t i = 0; i < len; i++) {
         dst->elements[i] = src->elements[i];
@@ -385,20 +382,19 @@ static HPointer copyAndExtendForPush(HPtr array, uint32_t &outSrcLen,
 // Returns a copy of `array`, with the same length and kind, and stores that length and kind in `outLen`
 // and `outKind`. The caller may then overwrite one element. A GC point.
 static HPointer copyForUnsafeSet(HPtr array, uint32_t &outLen, uint32_t &outKind) {
-    auto& allocator = Allocator::instance();
     // The `array` word is not rooted, so it is decoded into a rooted local before `allocArray` can move
     // the array.
     HPointer srcHP = Export::decode(array.toBits());
     StackRootGuard guard(&srcHP);
 
-    ElmArray* src = static_cast<ElmArray*>(allocator.resolve(srcHP));
+    ElmArray* src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
     alloc::validateArrayKind(src, "JsArray unsafeSet (copyForUnsafeSet)");
     uint32_t len = src->length;
     uint32_t kind = src->header.unboxed & 0x3;
 
     HPointer result = alloc::allocArray(len);
-    src = static_cast<ElmArray*>(allocator.resolve(srcHP));
-    void* dstPtr = allocator.resolve(result);
+    src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
+    void* dstPtr = Allocator::resolveFast(result);
     ElmArray* dst = static_cast<ElmArray*>(dstPtr);
 
     for (uint32_t i = 0; i < len; i++) {
@@ -434,19 +430,18 @@ static void bindPrimitiveKind(ElmArray* dst, uint32_t len, uint32_t kind, uint32
 // `outKind`. The copy's `length` is the number of slots copied; the caller fills the extra ones. A GC
 // point, so the caller roots whatever it uses afterwards.
 HPointer copySkipping(HPtr array, int64_t skip, uint32_t extra, uint32_t& outLen, uint32_t& outKind) {
-    auto& allocator = Allocator::instance();
     HPointer srcHP = Export::decode(array.toBits());
     StackRootGuard guard(&srcHP);
 
-    ElmArray* src = static_cast<ElmArray*>(allocator.resolve(srcHP));
+    ElmArray* src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
     alloc::validateArrayKind(src, "JsArray copySkipping");
     uint32_t len = src->length;
     uint32_t kind = src->header.unboxed & 0x3;
     bool skipping = inRange(skip, len);
 
     HPointer result = alloc::allocArray(len - (skipping ? 1 : 0) + extra);
-    src = static_cast<ElmArray*>(allocator.resolve(srcHP));
-    ElmArray* dst = static_cast<ElmArray*>(allocator.resolve(result));
+    src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
+    ElmArray* dst = static_cast<ElmArray*>(Allocator::resolveFast(result));
 
     uint32_t j = 0;
     for (uint32_t i = 0; i < len; i++) {
@@ -490,7 +485,6 @@ HPtr Elm_Kernel_JsArray_unsafeGet(HPtr index_val, HPtr array) {
 // copy as it was.
 HPtr Elm_Kernel_JsArray_unsafeSet(HPtr index_val, HPtr value, HPtr array) {
     int64_t idx = unboxInt(index_val);
-    auto& allocator = Allocator::instance();
 
     // `valHP` is rooted across the allocation in `copyForUnsafeSet`: a by-value HPtr would be stale
     // after the GC the allocation may trigger.
@@ -499,7 +493,7 @@ HPtr Elm_Kernel_JsArray_unsafeSet(HPtr index_val, HPtr value, HPtr array) {
 
     uint32_t len, kind;
     HPointer result = copyForUnsafeSet(array, len, kind);
-    ElmArray* dst = static_cast<ElmArray*>(allocator.resolve(result));
+    ElmArray* dst = static_cast<ElmArray*>(Allocator::resolveFast(result));
     if (inRange(idx, len)) {
         dst->elements[idx] = (kind == 0) ? alloc::boxed(valHP) : JsArray::unboxByKind(valHP, kind);
     }
@@ -517,7 +511,6 @@ HPtr Elm_Kernel_JsArray_unsafeSet(HPtr index_val, HPtr value, HPtr array) {
 // The boxed root takes the value boxed. Into a primitive (kind 1 to 3) array the value is unboxed in the
 // array's kind; into a boxed array, or an empty one (whose kind is not bound yet), it is stored boxed.
 HPtr Elm_Kernel_JsArray_push(HPtr value, HPtr array) {
-    auto& allocator = Allocator::instance();
 
     // `valHP` is rooted across the allocation in `copyAndExtendForPush`.
     HPointer valHP = Export::decode(value.toBits());
@@ -525,7 +518,7 @@ HPtr Elm_Kernel_JsArray_push(HPtr value, HPtr array) {
 
     uint32_t len, kind;
     HPointer result = copyAndExtendForPush(array, len, kind);
-    ElmArray* dst = static_cast<ElmArray*>(allocator.resolve(result));
+    ElmArray* dst = static_cast<ElmArray*>(Allocator::resolveFast(result));
     // HEAP_046: onto an empty array the value binds the kind (a boxed Int, Float or Char its primitive
     // kind); onto a nonempty one it is converted to the array's kind.
     Unboxable v = alloc::boxed(valHP);
@@ -546,12 +539,11 @@ HPtr Elm_Kernel_JsArray_push(HPtr value, HPtr array) {
 HPtr Elm_Kernel_JsArray_slice(HPtr start_val, HPtr end_val, HPtr array) {
     int64_t start = unboxInt(start_val);
     int64_t end = unboxInt(end_val);
-    auto& allocator = Allocator::instance();
 
     HPointer srcHP = Export::decode(array.toBits());
     StackRootGuard guard(&srcHP);
 
-    ElmArray* src = static_cast<ElmArray*>(allocator.resolve(srcHP));
+    ElmArray* src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
     alloc::validateArrayKind(src, "JsArray slice");
     int64_t len = static_cast<int64_t>(src->length);
 
@@ -563,8 +555,8 @@ HPtr Elm_Kernel_JsArray_slice(HPtr start_val, HPtr end_val, HPtr array) {
 
     int64_t newLen = end - start;
     HPointer result = alloc::allocArray(static_cast<size_t>(newLen));
-    src = static_cast<ElmArray*>(allocator.resolve(srcHP));
-    ElmArray* dst = static_cast<ElmArray*>(allocator.resolve(result));
+    src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
+    ElmArray* dst = static_cast<ElmArray*>(Allocator::resolveFast(result));
 
     for (int64_t i = 0; i < newLen; i++) {
         dst->elements[i] = src->elements[start + i];
@@ -584,14 +576,13 @@ HPtr Elm_Kernel_JsArray_slice(HPtr start_val, HPtr end_val, HPtr array) {
 
 HPtr Elm_Kernel_JsArray_appendN(HPtr n_val, HPtr dest, HPtr source) {
     uint32_t n = static_cast<uint32_t>(unboxInt(n_val));
-    auto& allocator = Allocator::instance();
 
     HPointer destHP = Export::decode(dest.toBits());
     HPointer srcHP  = Export::decode(source.toBits());
     StackRootGuard guard(&destHP, &srcHP);
 
-    ElmArray* destArr = static_cast<ElmArray*>(allocator.resolve(destHP));
-    ElmArray* srcArr  = static_cast<ElmArray*>(allocator.resolve(srcHP));
+    ElmArray* destArr = static_cast<ElmArray*>(Allocator::resolveFast(destHP));
+    ElmArray* srcArr  = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
     alloc::validateArrayKind(destArr, "JsArray appendN (dest)");
     alloc::validateArrayKind(srcArr, "JsArray appendN (source)");
 
@@ -604,9 +595,9 @@ HPtr Elm_Kernel_JsArray_appendN(HPtr n_val, HPtr dest, HPtr source) {
     uint32_t newLen = destLen + toCopy;
 
     HPointer result = alloc::allocArray(newLen);
-    destArr = static_cast<ElmArray*>(allocator.resolve(destHP));
-    srcArr  = static_cast<ElmArray*>(allocator.resolve(srcHP));
-    ElmArray* resultArr = static_cast<ElmArray*>(allocator.resolve(result));
+    destArr = static_cast<ElmArray*>(Allocator::resolveFast(destHP));
+    srcArr  = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
+    ElmArray* resultArr = static_cast<ElmArray*>(Allocator::resolveFast(result));
 
     for (uint32_t i = 0; i < destLen; i++) {
         resultArr->elements[i] = destArr->elements[i];
@@ -685,7 +676,7 @@ static HPtr foldImpl(HPtr closure, HPtr acc, HPtr array, bool forward) {
     uint32_t len;
     uint32_t srcKind;
     {
-        ElmArray* src0 = static_cast<ElmArray*>(allocator.resolve(srcHP));
+        ElmArray* src0 = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
         alloc::validateArrayKind(src0, "JsArray map/fold");
         len = src0->length;
         srcKind = src0->header.unboxed & 0x3;
@@ -705,13 +696,13 @@ static HPtr foldImpl(HPtr closure, HPtr acc, HPtr array, bool forward) {
                 uint32_t idx = forward ? step : (len - 1 - step);
                 uint64_t elem;
                 if (srcKind == 0) {
-                    elem = Export::encode(static_cast<ElmArray*>(allocator.resolve(srcHP))->elements[idx].p);
+                    elem = Export::encode(static_cast<ElmArray*>(Allocator::resolveFast(srcHP))->elements[idx].p);
                 } else if (ek == srcKind) {
-                    Unboxable u = static_cast<ElmArray*>(allocator.resolve(srcHP))->elements[idx];
+                    Unboxable u = static_cast<ElmArray*>(Allocator::resolveFast(srcHP))->elements[idx];
                     elem = (srcKind == 3) ? (static_cast<uint64_t>(u.i) & 0xFFFFFFFFu) : static_cast<uint64_t>(u.i);
                 } else {
                     // Boxing allocates; a boxed accumulator is kept current in the rooted accHP.
-                    Unboxable u = static_cast<ElmArray*>(allocator.resolve(srcHP))->elements[idx];
+                    Unboxable u = static_cast<ElmArray*>(Allocator::resolveFast(srcHP))->elements[idx];
                     elem = Export::encode(alloc::boxElement(u, srcKind));
                 }
                 uint64_t args[2] = { elem, ak == 0 ? Export::encode(accHP) : a };
@@ -737,7 +728,7 @@ static HPtr foldImpl(HPtr closure, HPtr acc, HPtr array, bool forward) {
 
     for (uint32_t step = 0; step < len; ++step) {
         uint32_t idx = forward ? step : (len - 1 - step);
-        ElmArray* src = static_cast<ElmArray*>(allocator.resolve(srcHP));
+        ElmArray* src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
         // The element is passed in the array's kind: a raw Int, Float or Char is boxed by the runtime only
         // if the closure takes it boxed (REP_CLOSURE_002).
         uint64_t elem = (srcKind != 0) ? static_cast<uint64_t>(src->elements[idx].i)
@@ -798,7 +789,7 @@ HPtr elm_array_empty() {
 
 HPtr elm_array_singleton_int(int64_t v) {
     HPointer arr = alloc::allocArray(1);
-    void* arrObj = Allocator::instance().resolve(arr);
+    void* arrObj = Allocator::resolveFast(arr);
     Unboxable u; u.i = v;
     alloc::arrayPushKind(arrObj, u, 1);
     return HPtr::fromBits(Export::encode(arr));
@@ -806,7 +797,7 @@ HPtr elm_array_singleton_int(int64_t v) {
 
 HPtr elm_array_singleton_float(double v) {
     HPointer arr = alloc::allocArray(1);
-    void* arrObj = Allocator::instance().resolve(arr);
+    void* arrObj = Allocator::resolveFast(arr);
     Unboxable u; u.f = v;
     alloc::arrayPushKind(arrObj, u, 2);
     return HPtr::fromBits(Export::encode(arr));
@@ -816,7 +807,7 @@ HPtr elm_array_singleton_float(double v) {
 // does not promise to zero-extend a narrow argument (`core/Char` owns this rule).
 HPtr elm_array_singleton_char(uint64_t v_raw) {
     HPointer arr = alloc::allocArray(1);
-    void* arrObj = Allocator::instance().resolve(arr);
+    void* arrObj = Allocator::resolveFast(arr);
     Unboxable u = alloc::unboxedChar(static_cast<u32>(v_raw & 0xFFFFFFFFu));
     alloc::arrayPushKind(arrObj, u, 3);
     return HPtr::fromBits(Export::encode(arr));
@@ -828,7 +819,7 @@ HPtr elm_array_singleton_box(HPtr value) {
     HPointer hp = Export::decode(value_bits);
     StackRootGuard guard(&hp);
     HPointer arr = alloc::allocArray(1);
-    void* arrObj = Allocator::instance().resolve(arr);
+    void* arrObj = Allocator::resolveFast(arr);
     // HEAP_046: a boxed Int, Float or Char binds its primitive kind and is stored unboxed.
     alloc::arrayPushConverted(arrObj, alloc::boxed(hp), 0);
     return HPtr::fromBits(Export::encode(arr));
@@ -839,7 +830,7 @@ HPtr elm_array_singleton_box(HPtr value) {
 HPtr elm_array_push_int(int64_t v, HPtr array) {
     uint32_t len, kind;
     HPointer result = copyAndExtendForPush(array, len, kind);
-    void* dstPtr = Allocator::instance().resolve(result);
+    void* dstPtr = Allocator::resolveFast(result);
     ElmArray* dst = static_cast<ElmArray*>(dstPtr);
     if (kind != 1 || len == 0) bindPrimitiveKind(dst, len, kind, 1);
     dst->elements[len].i = v;
@@ -849,7 +840,7 @@ HPtr elm_array_push_int(int64_t v, HPtr array) {
 HPtr elm_array_push_float(double v, HPtr array) {
     uint32_t len, kind;
     HPointer result = copyAndExtendForPush(array, len, kind);
-    void* dstPtr = Allocator::instance().resolve(result);
+    void* dstPtr = Allocator::resolveFast(result);
     ElmArray* dst = static_cast<ElmArray*>(dstPtr);
     if (kind != 2 || len == 0) bindPrimitiveKind(dst, len, kind, 2);
     dst->elements[len].f = v;
@@ -859,7 +850,7 @@ HPtr elm_array_push_float(double v, HPtr array) {
 HPtr elm_array_push_char(uint64_t v_raw, HPtr array) {
     uint32_t len, kind;
     HPointer result = copyAndExtendForPush(array, len, kind);
-    void* dstPtr = Allocator::instance().resolve(result);
+    void* dstPtr = Allocator::resolveFast(result);
     ElmArray* dst = static_cast<ElmArray*>(dstPtr);
     if (kind != 3 || len == 0) bindPrimitiveKind(dst, len, kind, 3);
     dst->elements[len] = alloc::unboxedChar(static_cast<u32>(v_raw & 0xFFFFFFFFu));
@@ -869,15 +860,14 @@ HPtr elm_array_push_char(uint64_t v_raw, HPtr array) {
 HPtr elm_array_push_box(HPtr value, HPtr array) {
     HPointer valHP = Export::decode(value.toBits());
     HPointer srcHP = Export::decode(array.toBits());
-    auto& allocator = Allocator::instance();
     StackRootGuard guard(&srcHP, &valHP);
 
-    ElmArray* src0 = static_cast<ElmArray*>(allocator.resolve(srcHP));
+    ElmArray* src0 = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
     alloc::validateArrayKind(src0, "elm_array_push_box");
     uint32_t len = src0->length;
     HPointer result = alloc::allocArray(len + 1);
-    ElmArray* src = static_cast<ElmArray*>(allocator.resolve(srcHP));
-    ElmArray* dst = static_cast<ElmArray*>(allocator.resolve(result));
+    ElmArray* src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
+    ElmArray* dst = static_cast<ElmArray*>(Allocator::resolveFast(result));
     for (uint32_t i = 0; i < len; i++) dst->elements[i] = src->elements[i];
     dst->length = len + 1;
     // HEAP_046: the value is converted to the source's kind, or binds the kind of an empty source; a
@@ -898,11 +888,10 @@ HPtr elm_array_push_box(HPtr value, HPtr array) {
 }
 
 HPtr elm_array_slice(int64_t start, int64_t end, HPtr array) {
-    auto& allocator = Allocator::instance();
     HPointer srcHP = Export::decode(array.toBits());
     StackRootGuard guard(&srcHP);
 
-    ElmArray* src = static_cast<ElmArray*>(allocator.resolve(srcHP));
+    ElmArray* src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
     alloc::validateArrayKind(src, "JsArray slice");
     int64_t len = static_cast<int64_t>(src->length);
 
@@ -914,8 +903,8 @@ HPtr elm_array_slice(int64_t start, int64_t end, HPtr array) {
 
     int64_t newLen = end - start;
     HPointer result = alloc::allocArray(static_cast<size_t>(newLen));
-    src = static_cast<ElmArray*>(allocator.resolve(srcHP));
-    ElmArray* dst = static_cast<ElmArray*>(allocator.resolve(result));
+    src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
+    ElmArray* dst = static_cast<ElmArray*>(Allocator::resolveFast(result));
 
     for (int64_t i = 0; i < newLen; i++) {
         dst->elements[i] = src->elements[start + i];
@@ -981,7 +970,7 @@ HPtr Elm_Kernel_JsArray_unsafeGet_Int(int64_t idx, HPtr array) {
 HPtr Elm_Kernel_JsArray_unsafeSet_Int(int64_t idx, int64_t value, HPtr array) {
     uint32_t len, kind;
     HPointer result = copyForUnsafeSet(array, len, kind);
-    void* dstPtr = Allocator::instance().resolve(result);
+    void* dstPtr = Allocator::resolveFast(result);
     ElmArray* dst = static_cast<ElmArray*>(dstPtr);
     bindPrimitiveKind(dst, len, kind, 1);
     if (inRange(idx, len)) dst->elements[idx].i = value;
@@ -991,7 +980,7 @@ HPtr Elm_Kernel_JsArray_unsafeSet_Int(int64_t idx, int64_t value, HPtr array) {
 HPtr Elm_Kernel_JsArray_unsafeSet_Float(int64_t idx, double value, HPtr array) {
     uint32_t len, kind;
     HPointer result = copyForUnsafeSet(array, len, kind);
-    void* dstPtr = Allocator::instance().resolve(result);
+    void* dstPtr = Allocator::resolveFast(result);
     ElmArray* dst = static_cast<ElmArray*>(dstPtr);
     bindPrimitiveKind(dst, len, kind, 2);
     if (inRange(idx, len)) dst->elements[idx].f = value;
@@ -1001,7 +990,7 @@ HPtr Elm_Kernel_JsArray_unsafeSet_Float(int64_t idx, double value, HPtr array) {
 HPtr Elm_Kernel_JsArray_unsafeSet_Char(int64_t idx, uint64_t value_raw, HPtr array) {
     uint32_t len, kind;
     HPointer result = copyForUnsafeSet(array, len, kind);
-    void* dstPtr = Allocator::instance().resolve(result);
+    void* dstPtr = Allocator::resolveFast(result);
     ElmArray* dst = static_cast<ElmArray*>(dstPtr);
     bindPrimitiveKind(dst, len, kind, 3);
     if (inRange(idx, len))
@@ -1019,13 +1008,12 @@ HPtr Elm_Kernel_JsArray_unsafeSet_Char(int64_t idx, uint64_t value_raw, HPtr arr
 // of the result. An index below 0 inserts at the front, one beyond the length at the end. An empty array
 // takes its kind from the value: a boxed Int, Float or Char binds its primitive kind (HEAP_046).
 HPtr Elm_Kernel_JsArray_unsafeInsert(int64_t index, HPtr value, HPtr array) {
-    auto& allocator = Allocator::instance();
     HPointer valHP = Export::decode(value.toBits());
     StackRootGuard guard(&valHP);
 
     uint32_t len, kind;
     HPointer result = copySkipping(array, -1, 1, len, kind);
-    ElmArray* dst = static_cast<ElmArray*>(allocator.resolve(result));
+    ElmArray* dst = static_cast<ElmArray*>(Allocator::resolveFast(result));
     uint32_t at = index < 0 ? 0 : (static_cast<uint64_t>(index) > len ? len : static_cast<uint32_t>(index));
     for (uint32_t i = len; i > at; i--) {
         dst->elements[i] = dst->elements[i - 1];
@@ -1109,14 +1097,13 @@ HPtr Elm_Kernel_JsArray_initializeFromList_Int_Char(int64_t max, HPtr list) {
 
 HPtr elm_array_append_n(int64_t n_signed, HPtr dest, HPtr source) {
     uint32_t n = static_cast<uint32_t>(n_signed);
-    auto& allocator = Allocator::instance();
 
     HPointer destHP = Export::decode(dest.toBits());
     HPointer srcHP  = Export::decode(source.toBits());
     StackRootGuard guard(&destHP, &srcHP);
 
-    ElmArray* destArr = static_cast<ElmArray*>(allocator.resolve(destHP));
-    ElmArray* srcArr  = static_cast<ElmArray*>(allocator.resolve(srcHP));
+    ElmArray* destArr = static_cast<ElmArray*>(Allocator::resolveFast(destHP));
+    ElmArray* srcArr  = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
     alloc::validateArrayKind(destArr, "JsArray appendN (dest)");
     alloc::validateArrayKind(srcArr, "JsArray appendN (source)");
 
@@ -1127,9 +1114,9 @@ HPtr elm_array_append_n(int64_t n_signed, HPtr dest, HPtr source) {
     uint32_t newLen = destLen + toCopy;
 
     HPointer result = alloc::allocArray(newLen);
-    destArr = static_cast<ElmArray*>(allocator.resolve(destHP));
-    srcArr  = static_cast<ElmArray*>(allocator.resolve(srcHP));
-    ElmArray* resultArr = static_cast<ElmArray*>(allocator.resolve(result));
+    destArr = static_cast<ElmArray*>(Allocator::resolveFast(destHP));
+    srcArr  = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
+    ElmArray* resultArr = static_cast<ElmArray*>(Allocator::resolveFast(result));
 
     for (uint32_t i = 0; i < destLen; i++) {
         resultArr->elements[i] = destArr->elements[i];

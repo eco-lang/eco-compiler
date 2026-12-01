@@ -1154,7 +1154,7 @@ struct PRNG {
 Testing::TestCase testRandomizedPressureWorkload(
     "Pressure: rapidcheck-driven random eco_alloc_* workload preserves rooted state",
     []() {
-        rc::check([](uint64_t seed, uint16_t op_count_raw) {
+        Testing::rcCheck([](uint64_t seed, uint16_t op_count_raw) {
             auto& alloc = initAllocator(pressureHeapConfig());
             PRNG rng(seed);
 

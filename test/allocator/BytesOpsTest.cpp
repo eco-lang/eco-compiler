@@ -19,7 +19,7 @@ using namespace Elm;
 // ============================================================================
 
 static void test_empty_has_zero_length() {
-    rc::check("empty ByteBuffer has zero length", []() {
+    Testing::rcCheck("empty ByteBuffer has zero length", []() {
         initAllocator();
 
         HPointer buf = BytesOps::empty();
@@ -32,7 +32,7 @@ static void test_empty_has_zero_length() {
 // HEAP_071 (plans/empty-bytes-embedded-constant.md): no producer makes an
 // 8-byte header-only ByteBuffer; empty Bytes is always the Empty constant.
 static void test_empty_bytes_is_constant() {
-    rc::check("every empty-Bytes producer returns the embedded constant", []() {
+    Testing::rcCheck("every empty-Bytes producer returns the embedded constant", []() {
         initAllocator();
 
         RC_ASSERT(alloc::isConstant(BytesOps::empty()));
@@ -61,7 +61,7 @@ static void test_empty_bytes_is_constant() {
 // ============================================================================
 
 static void test_fromData_preserves_bytes() {
-    rc::check("fromData preserves all bytes", []() {
+    Testing::rcCheck("fromData preserves all bytes", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -78,7 +78,7 @@ static void test_fromData_preserves_bytes() {
 }
 
 static void test_fromVector_preserves_bytes() {
-    rc::check("fromVector preserves all bytes", []() {
+    Testing::rcCheck("fromVector preserves all bytes", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -99,7 +99,7 @@ static void test_fromVector_preserves_bytes() {
 // ============================================================================
 
 static void test_length_matches_input() {
-    rc::check("length matches input size", []() {
+    Testing::rcCheck("length matches input size", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -118,7 +118,7 @@ static void test_length_matches_input() {
 // ============================================================================
 
 static void test_getAt_returns_correct_byte() {
-    rc::check("getAt returns correct byte", []() {
+    Testing::rcCheck("getAt returns correct byte", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -138,7 +138,7 @@ static void test_getAt_returns_correct_byte() {
 }
 
 static void test_getAt_out_of_bounds_returns_minus_one() {
-    rc::check("getAt out of bounds returns -1", []() {
+    Testing::rcCheck("getAt out of bounds returns -1", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -161,7 +161,7 @@ static void test_getAt_out_of_bounds_returns_minus_one() {
 // ============================================================================
 
 static void test_slice_extracts_subbuffer() {
-    rc::check("slice extracts correct subbuffer", []() {
+    Testing::rcCheck("slice extracts correct subbuffer", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -186,7 +186,7 @@ static void test_slice_extracts_subbuffer() {
 }
 
 static void test_slice_clamps_to_bounds() {
-    rc::check("slice clamps to bounds", []() {
+    Testing::rcCheck("slice clamps to bounds", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -209,7 +209,7 @@ static void test_slice_clamps_to_bounds() {
 // ============================================================================
 
 static void test_encode_decode_unsigned_int_8() {
-    rc::check("encode/decode unsigned 8-bit roundtrips", []() {
+    Testing::rcCheck("encode/decode unsigned 8-bit roundtrips", []() {
         initAllocator();
 
         u64 val = *rc::gen::inRange<u64>(0, 256);
@@ -230,7 +230,7 @@ static void test_encode_decode_unsigned_int_8() {
 }
 
 static void test_encode_decode_unsigned_int_16() {
-    rc::check("encode/decode unsigned 16-bit roundtrips", []() {
+    Testing::rcCheck("encode/decode unsigned 16-bit roundtrips", []() {
         initAllocator();
 
         u64 val = *rc::gen::inRange<u64>(0, 65536);
@@ -250,7 +250,7 @@ static void test_encode_decode_unsigned_int_16() {
 }
 
 static void test_encode_decode_unsigned_int_32() {
-    rc::check("encode/decode unsigned 32-bit roundtrips", []() {
+    Testing::rcCheck("encode/decode unsigned 32-bit roundtrips", []() {
         initAllocator();
 
         u64 val = *rc::gen::inRange<u64>(0, 0xFFFFFFFFULL);
@@ -270,7 +270,7 @@ static void test_encode_decode_unsigned_int_32() {
 }
 
 static void test_encode_decode_signed_int_8() {
-    rc::check("encode/decode signed 8-bit roundtrips", []() {
+    Testing::rcCheck("encode/decode signed 8-bit roundtrips", []() {
         initAllocator();
 
         i64 val = *rc::gen::inRange<i64>(-128, 128);
@@ -290,7 +290,7 @@ static void test_encode_decode_signed_int_8() {
 }
 
 static void test_encode_decode_signed_int_16() {
-    rc::check("encode/decode signed 16-bit roundtrips", []() {
+    Testing::rcCheck("encode/decode signed 16-bit roundtrips", []() {
         initAllocator();
 
         i64 val = *rc::gen::inRange<i64>(-32768, 32768);
@@ -314,7 +314,7 @@ static void test_encode_decode_signed_int_16() {
 // ============================================================================
 
 static void test_encode_decode_float32() {
-    rc::check("encode/decode float32 roundtrips", []() {
+    Testing::rcCheck("encode/decode float32 roundtrips", []() {
         initAllocator();
 
         // Generate an integer and convert to float to avoid RapidCheck double issues
@@ -337,7 +337,7 @@ static void test_encode_decode_float32() {
 }
 
 static void test_encode_decode_float64() {
-    rc::check("encode/decode float64 roundtrips", []() {
+    Testing::rcCheck("encode/decode float64 roundtrips", []() {
         initAllocator();
 
         // Generate an integer and convert to double
@@ -363,7 +363,7 @@ static void test_encode_decode_float64() {
 // ============================================================================
 
 static void test_append_concatenates() {
-    rc::check("append concatenates two buffers", []() {
+    Testing::rcCheck("append concatenates two buffers", []() {
         initAllocator();
 
         std::vector<u8> a = *rc::gen::container<std::vector<u8>>(
@@ -387,7 +387,7 @@ static void test_append_concatenates() {
 }
 
 static void test_append_empty_left() {
-    rc::check("append with empty left returns right", []() {
+    Testing::rcCheck("append with empty left returns right", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -405,7 +405,7 @@ static void test_append_empty_left() {
 }
 
 static void test_append_empty_right() {
-    rc::check("append with empty right returns left", []() {
+    Testing::rcCheck("append with empty right returns left", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -427,7 +427,7 @@ static void test_append_empty_right() {
 // ============================================================================
 
 static void test_equal_reflexive() {
-    rc::check("equal is reflexive", []() {
+    Testing::rcCheck("equal is reflexive", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -442,7 +442,7 @@ static void test_equal_reflexive() {
 }
 
 static void test_equal_symmetric() {
-    rc::check("equal is symmetric", []() {
+    Testing::rcCheck("equal is symmetric", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -461,7 +461,7 @@ static void test_equal_symmetric() {
 }
 
 static void test_equal_detects_different() {
-    rc::check("equal detects different buffers", []() {
+    Testing::rcCheck("equal detects different buffers", []() {
         initAllocator();
 
         std::vector<u8> a = *rc::gen::container<std::vector<u8>>(
@@ -486,7 +486,7 @@ static void test_equal_detects_different() {
 // ============================================================================
 
 static void test_hash_consistent() {
-    rc::check("hash is consistent for same data", []() {
+    Testing::rcCheck("hash is consistent for same data", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -509,7 +509,7 @@ static void test_hash_consistent() {
 // ============================================================================
 
 static void test_base64_roundtrip() {
-    rc::check("toBase64/fromBase64 roundtrips", []() {
+    Testing::rcCheck("toBase64/fromBase64 roundtrips", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -536,7 +536,7 @@ static void test_base64_roundtrip() {
 }
 
 static void test_base64_empty() {
-    rc::check("toBase64 of empty is empty string", []() {
+    Testing::rcCheck("toBase64 of empty is empty string", []() {
         initAllocator();
 
         HPointer buf = BytesOps::empty();
@@ -551,7 +551,7 @@ static void test_base64_empty() {
 }
 
 static void test_base64_invalid_returns_nothing() {
-    rc::check("fromBase64 with invalid input returns Nothing", []() {
+    Testing::rcCheck("fromBase64 with invalid input returns Nothing", []() {
         initAllocator();
 
         // Invalid base64: wrong length
@@ -572,7 +572,7 @@ static void test_base64_invalid_returns_nothing() {
 // ============================================================================
 
 static void test_hex_roundtrip() {
-    rc::check("toHex/fromHex roundtrips", []() {
+    Testing::rcCheck("toHex/fromHex roundtrips", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -599,7 +599,7 @@ static void test_hex_roundtrip() {
 }
 
 static void test_hex_empty() {
-    rc::check("toHex of empty is empty string", []() {
+    Testing::rcCheck("toHex of empty is empty string", []() {
         initAllocator();
 
         HPointer buf = BytesOps::empty();
@@ -614,7 +614,7 @@ static void test_hex_empty() {
 }
 
 static void test_hex_length_is_double() {
-    rc::check("toHex length is double input length", []() {
+    Testing::rcCheck("toHex length is double input length", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -635,7 +635,7 @@ static void test_hex_length_is_double() {
 }
 
 static void test_hex_invalid_returns_nothing() {
-    rc::check("fromHex with invalid input returns Nothing", []() {
+    Testing::rcCheck("fromHex with invalid input returns Nothing", []() {
         initAllocator();
 
         // Invalid hex: contains 'g'
@@ -652,7 +652,7 @@ static void test_hex_invalid_returns_nothing() {
 }
 
 static void test_hex_odd_length_returns_nothing() {
-    rc::check("fromHex with odd length returns Nothing", []() {
+    Testing::rcCheck("fromHex with odd length returns Nothing", []() {
         initAllocator();
 
         std::u16string invalid = u"abc";  // Odd length
@@ -671,7 +671,7 @@ static void test_hex_odd_length_returns_nothing() {
 // ============================================================================
 
 static void test_toList_fromList_roundtrip() {
-    rc::check("toList/fromList roundtrips", []() {
+    Testing::rcCheck("toList/fromList roundtrips", []() {
         initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -689,7 +689,7 @@ static void test_toList_fromList_roundtrip() {
 }
 
 static void test_toList_empty() {
-    rc::check("toList of empty is empty list", []() {
+    Testing::rcCheck("toList of empty is empty list", []() {
         initAllocator();
 
         HPointer buf = BytesOps::empty();
@@ -706,7 +706,7 @@ static void test_toList_empty() {
 // ============================================================================
 
 static void test_utf8_roundtrip_ascii() {
-    rc::check("encodeUtf8/decodeUtf8 roundtrips ASCII", []() {
+    Testing::rcCheck("encodeUtf8/decodeUtf8 roundtrips ASCII", []() {
         initAllocator();
 
         // Generate ASCII string
@@ -741,7 +741,7 @@ static void test_utf8_roundtrip_ascii() {
 // ============================================================================
 
 static void test_bytebuffer_survives_gc() {
-    rc::check("ByteBuffer survives GC", []() {
+    Testing::rcCheck("ByteBuffer survives GC", []() {
         auto& alloc = initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(
@@ -761,7 +761,7 @@ static void test_bytebuffer_survives_gc() {
 }
 
 static void test_appended_buffer_survives_gc() {
-    rc::check("appended ByteBuffer survives GC", []() {
+    Testing::rcCheck("appended ByteBuffer survives GC", []() {
         auto& alloc = initAllocator();
 
         std::vector<u8> a = *rc::gen::container<std::vector<u8>>(
@@ -790,7 +790,7 @@ static void test_appended_buffer_survives_gc() {
 }
 
 static void test_encoded_buffer_survives_gc() {
-    rc::check("encoded ByteBuffer survives GC", []() {
+    Testing::rcCheck("encoded ByteBuffer survives GC", []() {
         auto& alloc = initAllocator();
 
         std::vector<u8> data = *rc::gen::container<std::vector<u8>>(

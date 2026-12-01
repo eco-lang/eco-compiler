@@ -108,7 +108,7 @@ extern "C" std::uint64_t eco_caf_promote(std::uint64_t bits,
         return bits;
     }
 
-    void *root = alloc.resolve(hpFromBits(bits));
+    void *root = Allocator::resolveFast(hpFromBits(bits));
     if (!alloc.isInHeap(root)) {
         perm.stats.values_constant++;
         return bits;
@@ -136,7 +136,7 @@ extern "C" std::uint64_t eco_caf_promote(std::uint64_t bits,
         supported = visitHeapChildren(o, [&](HPointer &hp) {
             if (hp.ptr_ind != 0 || hp.ptr == 0)
                 return; // constant or null
-            void *c = alloc.resolve(hp);
+            void *c = Allocator::resolveFast(hp);
             if (!alloc.isInHeap(c))
                 return;
             if (visited.insert(c).second)
@@ -174,7 +174,7 @@ extern "C" std::uint64_t eco_caf_promote(std::uint64_t bits,
         bool r = visitHeapChildren(c, [&](HPointer &hp) {
             if (!fixed || hp.ptr_ind != 0 || hp.ptr == 0)
                 return; // constant or null, kept as copied
-            void *t = alloc.resolve(hp);
+            void *t = Allocator::resolveFast(hp);
             if (!alloc.isInHeap(t))
                 return;
             auto it = map.find(t);

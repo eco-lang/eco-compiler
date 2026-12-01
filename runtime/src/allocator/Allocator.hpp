@@ -112,12 +112,17 @@ public:
     //
     // The common case, a header that is not `Tag_Forward`, is the word read as an address; otherwise this
     // calls `resolve`. `ptr` must not be an embedded constant (its `ptr_ind` must be 0), and nothing checks
-    // it except an assertion.
+    // it except an assertion. In `ECO_HEAP_VALIDATE` builds it always calls `resolve`, so every caller
+    // gets the stale-pointer checks there and the two can be swapped freely (resolve-fast-follow-up.md).
     static inline void* resolveFast(HPointer ptr) {
+#if ECO_HEAP_VALIDATE
+        return Allocator::instance().resolve(ptr);
+#else
         void* obj = fromPointerRaw(ptr);
         if (__builtin_expect(getHeader(obj)->tag == Tag_Forward, 0))
             return Allocator::instance().resolve(ptr);
         return obj;
+#endif
     }
 
     // Returns the HPointer for the object at `obj`, which is the address as a word.

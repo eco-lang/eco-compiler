@@ -312,7 +312,7 @@ void* onEffectsEval(void* args[]) {
     // Nothing allocates during the walk, so the resolved objects stay valid while their fields are copied out.
     std::map<int64_t, Subs> wanted;
     for (alloc::ListCursor c(subs); !c.done(); c.next()) {
-        void* obj = Allocator::instance().resolve(c.current().p);
+        void* obj = Allocator::resolveFast(c.current().p);
         Custom* sub = static_cast<Custom*>(obj);
         if (sub->ctor != CTOR_ON_MESSAGE && sub->ctor != CTOR_ON_CLOSE) continue;
         Subs& s = wanted[sub->values[SUB_WS_FIELD].i];
@@ -368,7 +368,7 @@ void* subMapEval(void* args[]) {
     uint16_t ctor = 0;
     Elm::StackRootGuard g({&f, &sub, &old, &composed});
     {
-        Custom* s = static_cast<Custom*>(Allocator::instance().resolve(sub));   // no allocation in scope
+        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));   // no allocation in scope
         if (s->ctor != CTOR_ON_MESSAGE && s->ctor != CTOR_ON_CLOSE)
             return reinterpret_cast<void*>(enc(sub));
         ctor = s->ctor;
@@ -378,7 +378,7 @@ void* subMapEval(void* args[]) {
     composed = alloc::allocClosure(&composedTaggerEval, 3);
     {
         // Nothing allocates between resolving the closure and the captures.
-        void* p = Allocator::instance().resolve(composed);
+        void* p = Allocator::resolveFast(composed);
         alloc::closureCapture(p, alloc::boxed(f), PK_Boxed);
         alloc::closureCapture(p, alloc::boxed(old), PK_Boxed);
     }

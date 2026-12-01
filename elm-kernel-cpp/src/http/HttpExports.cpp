@@ -535,7 +535,7 @@ void httpDrain() {
         // The bundle is re-resolved after every allocation, since it may move.
         bool wantBytes;
         {
-            void* bp = Allocator::instance().resolve(bundle);
+            void* bp = Allocator::resolveFast(bundle);
             HPointer typeHP = static_cast<Custom*>(bp)->values[4].p;
             wantBytes = (elmStringToUTF8(Export::encode(typeHP)) == "arraybuffer");
         }
@@ -550,7 +550,7 @@ void httpDrain() {
 
         HPointer body;
         {
-            void* bp = Allocator::instance().resolve(bundle);
+            void* bp = Allocator::resolveFast(bundle);
             HPointer toBody = static_cast<Custom*>(bp)->values[2].p;
             body = Scheduler::instance().callClosure1(toBody, rawBody);
         }
@@ -561,7 +561,7 @@ void httpDrain() {
 
         HPointer value;
         {
-            void* bp = Allocator::instance().resolve(bundle);
+            void* bp = Allocator::resolveFast(bundle);
             HPointer toValue = static_cast<Custom*>(bp)->values[3].p;
             value = Scheduler::instance().callClosure1(toValue, response);
         }
@@ -569,14 +569,14 @@ void httpDrain() {
 
         HPointer resultTask;
         {
-            void* bp = Allocator::instance().resolve(bundle);
+            void* bp = Allocator::resolveFast(bundle);
             HPointer resultToTask = static_cast<Custom*>(bp)->values[1].p;
             resultTask = Scheduler::instance().callClosure1(resultToTask, value);
         }
         Elm::StackRootGuard taskRoot(&resultTask);
 
         {
-            void* bp = Allocator::instance().resolve(bundle);
+            void* bp = Allocator::resolveFast(bundle);
             HPointer resume = static_cast<Custom*>(bp)->values[0].p;
             Scheduler::instance().callClosure1(resume, resultTask);
         }
@@ -627,7 +627,7 @@ struct ExtractedRequest {
 /// whole milliseconds.
 ExtractedRequest extractRequest(HPointer requestHP) {
     ExtractedRequest out;
-    void* ptr = Allocator::instance().resolve(requestHP);
+    void* ptr = Allocator::resolveFast(requestHP);
     Record* req = static_cast<Record*>(ptr);
 
     out.pod.method = elmStringToUTF8(Export::encode(req->values[REQ_METHOD].p));
@@ -740,7 +740,7 @@ void* httpKillEval(void* args[]) {
 /// `httpKillEval` when applied to `()`.
 HPointer makeHttpKillHandle(uint64_t token) {
     HPointer cl = allocClosureK(httpKillEval, /*max_values=*/2, Elm::PK_Boxed);
-    void* p = Allocator::instance().resolve(cl);   // nothing allocates before the capture
+    void* p = Allocator::resolveFast(cl);   // nothing allocates before the capture
     closureCapture(p, unboxedInt(static_cast<i64>(token)), Elm::PK_Int);
     return cl;
 }
@@ -830,7 +830,7 @@ HPointer httpMakeTask(HPointer routerHP, HPointer rttHP, HPointer reqHP, uint64_
 
     // Four captures, plus the resume argument the scheduler supplies.
     HPointer bindingCallback = allocClosureK(httpBindingEval, 5, Elm::PK_Boxed);
-    void* clPtr = Allocator::instance().resolve(bindingCallback);
+    void* clPtr = Allocator::resolveFast(bindingCallback);
     closureCapture(clPtr, boxed(reqHP), true);
     closureCapture(clPtr, boxed(rttHP), true);
     closureCapture(clPtr, boxed(routerHP), true);
@@ -990,7 +990,7 @@ HPtr Elm_Kernel_Http_mapExpect(HPtr closure, HPtr expectVal) {
 
     Elm::StackRootGuard g(&type, &toBody, &oldTV, &func);
     HPointer composed = allocClosureK(mapExpectEvaluator, 3, Elm::PK_Boxed);
-    void* clPtr = Allocator::instance().resolve(composed);
+    void* clPtr = Allocator::resolveFast(composed);
     closureCapture(clPtr, boxed(func), true);
     closureCapture(clPtr, boxed(oldTV), true);
     Elm::StackRootGuard cg(&composed);

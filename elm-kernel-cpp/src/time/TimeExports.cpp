@@ -289,7 +289,7 @@ HPtr Elm_Kernel_Time_now(HPtr millisToPosix) {
             reinterpret_cast<EvalFunction>(timeNowBindingEvaluator),
             /*max_values=*/2,
             Elm::PK_Boxed);
-        void* clPtr = Allocator::instance().resolve(bindingCB);
+        void* clPtr = Allocator::resolveFast(bindingCB);
         Elm::alloc::closureCapture(clPtr, Elm::alloc::boxed(mtpHP), true);
         task = Scheduler::instance().taskBinding(bindingCB);
     }

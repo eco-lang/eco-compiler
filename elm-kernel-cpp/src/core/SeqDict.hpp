@@ -31,7 +31,7 @@ namespace Elm::Kernel {
 
 namespace SeqDictValidate {
 
-inline void* res(HPointer p) { return Allocator::instance().resolve(p); }
+inline void* res(HPointer p) { return Allocator::resolveFast(p); }
 
 /// Reads an Int held in a slot of kind `kind`: unboxed, or a boxed `ElmInt`.
 inline bool readInt(Unboxable s, u32 kind, i64& out) {

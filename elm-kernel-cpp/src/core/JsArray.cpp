@@ -4,7 +4,6 @@
 namespace Elm::Kernel::JsArray {
 
 HPointer initializeFromList(u32 max, HPointer list, int wantedKind) {
-    auto& allocator = Allocator::instance();
 
     // `list` arrives unrooted, so it is copied into a rooted local before `allocArray` can move it. `arr`
     // is rooted too, for the allocations after the walk.
@@ -21,7 +20,7 @@ HPointer initializeFromList(u32 max, HPointer list, int wantedKind) {
     Unboxable head;
     u8 kind;
     while (count < max && cursor.read(head, kind)) {
-        void* arrObj = allocator.resolve(arr);
+        void* arrObj = Allocator::resolveFast(arr);
         if (wantedKind > 0) {
             // A boxed head of an Int, Float or Char list (one a kernel built from a boxed closure result)
             // is unboxed, so the array has the element type's kind whatever kinds the cells carry.
@@ -43,11 +42,11 @@ HPointer initializeFromList(u32 max, HPointer list, int wantedKind) {
     // `idx` elements later, or the view's `next` if its run is used up.
     HPointer remaining = cursor.node;
     if (cursor.idx > 0 && !alloc::isNil(remaining) && remaining.ptr_ind == 0) {
-        void* obj = allocator.resolve(remaining);
+        void* obj = Allocator::resolveFast(remaining);
         if (getHeader(obj)->tag == Tag_ConsChunk) {
             ConsChunk* cv = static_cast<ConsChunk*>(obj);
             ListBacking* lb = static_cast<ListBacking*>(
-                allocator.resolve(cv->backing));
+                Allocator::resolveFast(cv->backing));
             u32 run = lb->header.size - cv->offset;
             if (cv->len < run) run = cv->len;
             if (cursor.idx >= run) {

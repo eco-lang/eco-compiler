@@ -223,7 +223,7 @@ HPointer stringPairList(const std::vector<std::pair<std::string, std::string>>& 
 
 // Returns the value of the boxed Int `captured`.
 int64_t payloadInt(HPointer captured) {
-    return static_cast<ElmInt*>(Allocator::instance().resolve(captured))->value;
+    return static_cast<ElmInt*>(Allocator::resolveFast(captured))->value;
 }
 
 } // namespace

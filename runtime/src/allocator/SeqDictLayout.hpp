@@ -44,10 +44,9 @@ constexpr u16 kArraySubTree = 0;
 /// The `Entry` held by an order-array element that is not `Nothing`: the element itself (a nullable
 /// `Just`) or the one field of a `Just` Custom. Null when it is neither.
 inline Custom* entryOf(HPointer elem) {
-    auto& allocator = Allocator::instance();
-    auto* obj = static_cast<Custom*>(allocator.resolve(elem));
+    auto* obj = static_cast<Custom*>(Allocator::resolveFast(elem));
     if (obj->header.tag != Tag_Custom) return nullptr;
-    if (obj->header.size == 1) obj = static_cast<Custom*>(allocator.resolve(obj->values[0].p));
+    if (obj->header.size == 1) obj = static_cast<Custom*>(Allocator::resolveFast(obj->values[0].p));
     if (obj->header.tag != Tag_Custom || obj->header.size != 4) return nullptr;
     return obj;
 }
@@ -57,7 +56,7 @@ inline Custom* entryOf(HPointer elem) {
 template <typename F>
 bool eachEntryIn(HPointer hp, F& f) {
     if (alloc::isConstant(hp)) return true;
-    auto* arr = static_cast<ElmArray*>(Allocator::instance().resolve(hp));
+    auto* arr = static_cast<ElmArray*>(Allocator::resolveFast(hp));
     for (u32 i = 0; i < arr->length; ++i) {
         HPointer elem = arr->elements[i].p; // `Maybe` elements are boxed.
         if (alloc::isConstant(elem)) continue; // Nothing: a removed entry.
@@ -72,9 +71,9 @@ bool eachEntryIn(HPointer hp, F& f) {
 template <typename F>
 bool eachEntryInTree(HPointer hp, F& f) {
     if (alloc::isConstant(hp)) return true;
-    auto* nodes = static_cast<ElmArray*>(Allocator::instance().resolve(hp));
+    auto* nodes = static_cast<ElmArray*>(Allocator::resolveFast(hp));
     for (u32 i = 0; i < nodes->length; ++i) {
-        auto* node = static_cast<Custom*>(Allocator::instance().resolve(nodes->elements[i].p));
+        auto* node = static_cast<Custom*>(Allocator::resolveFast(nodes->elements[i].p));
         bool ok = node->ctor == kArraySubTree ? eachEntryInTree(node->values[0].p, f)
                                               : eachEntryIn(node->values[0].p, f);
         if (!ok) return false;
@@ -84,12 +83,11 @@ bool eachEntryInTree(HPointer hp, F& f) {
 
 /// The order record's `Array` (the field that is a heap Custom; `size` is an Int, unboxed or boxed).
 inline Custom* orderArray(Custom* seqDict) {
-    auto& allocator = Allocator::instance();
-    auto* order = static_cast<Record*>(allocator.resolve(seqDict->values[1].p));
+    auto* order = static_cast<Record*>(Allocator::resolveFast(seqDict->values[1].p));
     Custom* array = nullptr;
     for (u32 i = 0; i < order->header.size; ++i) {
         if (recordSlotKind(order, i) != 0 || alloc::isConstant(order->values[i].p)) continue;
-        void* o = allocator.resolve(order->values[i].p);
+        void* o = Allocator::resolveFast(order->values[i].p);
         if (static_cast<Header*>(o)->tag == Tag_Custom) array = static_cast<Custom*>(o);
     }
     return array;

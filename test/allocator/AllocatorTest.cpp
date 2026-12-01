@@ -17,7 +17,7 @@ using namespace Elm;
 // ============================================================================
 
 Testing::TestCase testPromotionToOldGen("Objects surviving PROMOTION_AGE minor GCs are promoted", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
 
         // Allocate complex heap graph in nursery.
@@ -38,12 +38,14 @@ Testing::TestCase testPromotionToOldGen("Objects surviving PROMOTION_AGE minor G
             RC_ASSERT(alloc.isInNursery(obj));
         }
 
-        // Run enough minor GCs to trigger promotion (PROMOTION_AGE + 1).
+        // Run enough minor GCs to trigger promotion, with some garbage so each one does work. In region
+        // mode the tenure job promotes the generation one minor after the hand-over, so `tenureMerge`
+        // runs that minor (as `promoteToOldGen` does).
         for (u32 i = 0; i <= PROMOTION_AGE; i++) {
-            // Allocate some garbage to ensure GC does work.
             allocateGarbageInts(alloc, 10);
             alloc.minorGC();
         }
+        tenureMerge(alloc);
 
         // All rooted objects should now be in old gen.
         for (auto* root_ptr : roots.ptrs) {
@@ -58,7 +60,7 @@ Testing::TestCase testPromotionToOldGen("Objects surviving PROMOTION_AGE minor G
 });
 
 Testing::TestCase testMinorThenMajorGCSequence("Roots survive minor then major GC sequence", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
 
         // Allocate complex heap graph in nursery.
@@ -88,7 +90,7 @@ Testing::TestCase testMinorThenMajorGCSequence("Roots survive minor then major G
 });
 
 Testing::TestCase testLongLivedObjectsSurviveMajorGC("Promoted objects survive major GC with values intact", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
 
         // Allocate complex heap graph in nursery.
@@ -103,10 +105,8 @@ Testing::TestCase testLongLivedObjectsSurviveMajorGC("Promoted objects survive m
         HeapSnapshot snapshot;
         snapshot.capture(objects, roots.ptrs);
 
-        // Promote to old gen.
-        for (u32 i = 0; i <= PROMOTION_AGE; i++) {
-            alloc.minorGC();
-        }
+        // Promote to old gen (in region mode, including the minor that merges the tenure job).
+        promoteToOldGen(alloc);
 
         // Verify rooted objects are in old gen.
         for (auto* root_ptr : roots.ptrs) {
@@ -124,7 +124,7 @@ Testing::TestCase testLongLivedObjectsSurviveMajorGC("Promoted objects survive m
 });
 
 Testing::TestCase testMajorGCReclaimsOldGenGarbage("Unrooted objects in old gen are reclaimed by major GC", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
 
         // Allocate complex heap graph in nursery.
@@ -164,7 +164,7 @@ Testing::TestCase testMajorGCReclaimsOldGenGarbage("Unrooted objects in old gen 
 });
 
 Testing::TestCase testFullGCCycle("Objects survive full GC cycle", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
 
         // Allocate complex heap graph in nursery.
@@ -194,7 +194,7 @@ Testing::TestCase testFullGCCycle("Objects survive full GC cycle", []() {
 });
 
 Testing::TestCase testMixedAllocationWorkload("Roots survive mixed minor and major GC workload", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         // Use heap scaled to RapidCheck size to handle larger test inputs.
         int rc_size = *rc::currentSize();
         auto& alloc = initAllocatorScaled(rc_size);
@@ -240,7 +240,7 @@ Testing::TestCase testMixedAllocationWorkload("Roots survive mixed minor and maj
 });
 
 Testing::TestCase testObjectGraphSpanningPromotions("Linked list survives with nodes in different generations", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // Build a linked list (size-scaled: 4-10 at size 0, up to 4-110 at size 1000)
@@ -322,7 +322,7 @@ Testing::TestCase testObjectGraphSpanningPromotions("Linked list survives with n
 });
 
 Testing::TestCase testMultipleMajorGCCycles("Long-lived roots survive multiple major GC cycles", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
 
         // Allocate complex heap graph in nursery.
@@ -365,7 +365,7 @@ Testing::TestCase testMultipleMajorGCCycles("Long-lived roots survive multiple m
 });
 
 Testing::TestCase testStressTestBothGenerations("High allocation rate with both minor and major GCs", []() {
-    rc::check([](const HeapGraphDesc& graph) {
+    Testing::rcCheck([](const HeapGraphDesc& graph) {
         // Use heap scaled to RapidCheck size to handle larger test inputs.
         int rc_size = *rc::currentSize();
         auto& alloc = initAllocatorScaled(rc_size);

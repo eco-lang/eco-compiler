@@ -81,7 +81,7 @@ static void* taskOnEffectsEvaluator(void* args[]) {
 
     // Two slots: the captured router, then the value the Task succeeds with.
     HPointer sendToAppCl = allocClosure(taskSendToAppEvaluator, 2);
-    void* clPtr = Allocator::instance().resolve(sendToAppCl);
+    void* clPtr = Allocator::resolveFast(sendToAppCl);
     closureCapture(clPtr, boxed(router), true);
 
     // The commands are gathered first, into rooted slots, so that they can be spawned last first. The walk
@@ -101,7 +101,7 @@ static void* taskOnEffectsEvaluator(void* args[]) {
         }
 
         for (size_t i = commands.size(); i > 0; --i) {
-            void* cmdPtr = Allocator::instance().resolve(commands[i - 1]);
+            void* cmdPtr = Allocator::resolveFast(commands[i - 1]);
             Custom* cmd = static_cast<Custom*>(cmdPtr);
             HPointer innerTask = cmd->values[0].p;
 
@@ -150,7 +150,7 @@ static void* taskCmdMapEvaluator(void* args[]) {
     HPointer innerTask = listNil();
     Elm::StackRootGuard guard(&mapper, &origCmd, &innerTask);
 
-    void* cmdPtr = Allocator::instance().resolve(origCmd);
+    void* cmdPtr = Allocator::resolveFast(origCmd);
 
     Custom* cmd = static_cast<Custom*>(cmdPtr);
     innerTask = cmd->values[0].p;
@@ -158,7 +158,7 @@ static void* taskCmdMapEvaluator(void* args[]) {
 
     HPointer continuation = allocClosure(taskMapContinuationEvaluator, 2);
     Elm::StackRootGuard contGuard(&continuation);
-    if (void* clPtr = Allocator::instance().resolve(continuation)) {
+    if (void* clPtr = Allocator::resolveFast(continuation)) {
         closureCapture(clPtr, boxed(mapper), true);
     }
 

@@ -100,7 +100,7 @@ HPointer makeBytes(const std::string& b) {
 
 /// Returns the value of the boxed Int `captured`.
 int64_t payloadInt(HPointer captured) {
-    return static_cast<ElmInt*>(Allocator::instance().resolve(captured))->value;
+    return static_cast<ElmInt*>(Allocator::resolveFast(captured))->value;
 }
 
 /// Reads the payload `tuple2( boxed x, Int id )` (kind mask 0x4: slot 1 is an unboxed Int) into `x` and `id`.
@@ -396,7 +396,7 @@ void pushCodecOutputs(int64_t id, const std::vector<std::string>& outs, bool asS
 /// Returns a copy of the UTF-16 code units of the String `s`. No heap allocation.
 std::u16string stringUnits(HPointer s) {
     if (alloc::isEmptyString(s)) return {};
-    return StringOps::toStdU16String(Allocator::instance().resolve(s));
+    return StringOps::toStdU16String(Allocator::resolveFast(s));
 }
 
 /// Appends the elements of the Elm list `outs` to the `readQ` of pair `id`, boxing unboxed Int, Float and
@@ -445,7 +445,7 @@ void transformCustom(int64_t id, const PendingWrite& pw) {
         if (Elm::tupleFieldKind(ub, 0) == 1) {
             ctor = t3->a.i;
         } else {
-            ctor = static_cast<ElmInt*>(Allocator::instance().resolve(t3->a.p))->value;
+            ctor = static_cast<ElmInt*>(Allocator::resolveFast(t3->a.p))->value;
         }
         stSlot = t3->b;
         stKind = Elm::tupleFieldKind(ub, 1);
@@ -1030,7 +1030,7 @@ void streamMapForSink(uint64_t toWireEnc, HPointer value, int64_t& tag, bool& te
     if (Elm::tupleFieldKind(ub, 0) == 1) {
         tag = t3->a.i;
     } else {
-        tag = static_cast<ElmInt*>(Allocator::instance().resolve(t3->a.p))->value;
+        tag = static_cast<ElmInt*>(Allocator::resolveFast(t3->a.p))->value;
     }
     std::string str = toStdString(t3->b.p);
     if (!str.empty()) {

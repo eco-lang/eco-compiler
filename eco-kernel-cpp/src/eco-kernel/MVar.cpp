@@ -260,7 +260,7 @@ uint64_t read(uint64_t id) {
     HPointer cb = allocClosureK(
         reinterpret_cast<Elm::EvalFunction>(readBindingEvaluator), 2,
         Elm::PK_Boxed);
-    if (void* clPtr = Elm::Allocator::instance().resolve(cb)) {
+    if (void* clPtr = Elm::Allocator::resolveFast(cb)) {
         closureCapture(clPtr, unboxedInt(mvarId), Elm::PK_Int);
     }
     HPointer task = Elm::Platform::Scheduler::instance().taskBinding(cb);
@@ -273,7 +273,7 @@ uint64_t take(uint64_t id) {
     HPointer cb = allocClosureK(
         reinterpret_cast<Elm::EvalFunction>(takeBindingEvaluator), 2,
         Elm::PK_Boxed);
-    if (void* clPtr = Elm::Allocator::instance().resolve(cb)) {
+    if (void* clPtr = Elm::Allocator::resolveFast(cb)) {
         closureCapture(clPtr, unboxedInt(mvarId), Elm::PK_Int);
     }
     HPointer task = Elm::Platform::Scheduler::instance().taskBinding(cb);
@@ -288,7 +288,7 @@ uint64_t put(uint64_t id, uint64_t value) {
     HPointer cb = allocClosureK(
         reinterpret_cast<Elm::EvalFunction>(putBindingEvaluator), 3,
         Elm::PK_Boxed);
-    if (void* clPtr = Elm::Allocator::instance().resolve(cb)) {
+    if (void* clPtr = Elm::Allocator::resolveFast(cb)) {
         closureCapture(clPtr, unboxedInt(mvarId), Elm::PK_Int);
         closureCapture(clPtr, boxed(valueHP), true);
     }
@@ -300,7 +300,7 @@ uint64_t put(uint64_t id, uint64_t value) {
 // unboxed in field `a` (mask 0x1), unit in `b`.
 static HPointer dropBody(HPointer captured) {
     Tuple2* tup =
-        static_cast<Tuple2*>(Elm::Allocator::instance().resolve(captured));
+        static_cast<Tuple2*>(Elm::Allocator::resolveFast(captured));
     int64_t mvarId = tup->a.i;
     auto& mvars = currentMVars();
     auto it = mvars.find(mvarId);

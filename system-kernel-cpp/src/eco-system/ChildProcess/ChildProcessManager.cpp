@@ -58,7 +58,7 @@ HPointer childBody(HPointer captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
     ECO_SYSTEM_ASYNC_GUARD(Never, resume, token, counted,
-        int64_t jobId = static_cast<ElmInt*>(Allocator::instance().resolve(captured))->value;
+        int64_t jobId = static_cast<ElmInt*>(Allocator::resolveFast(captured))->value;
         if (!childJobs().find(jobId)) {
             HPointer task = succeedUnit();
             Elm::StackRootGuard g(&task);
@@ -247,7 +247,7 @@ void* onEffectsEval(void* args[]) {
     while (c.read(head, kind)) {
         bool isSpawn = false;
         {
-            Custom* cmd = static_cast<Custom*>(Allocator::instance().resolve(head.p));
+            Custom* cmd = static_cast<Custom*>(Allocator::resolveFast(head.p));
             if (cmd->ctor == CTOR_SPAWN) {   // `cmd` is a raw pointer: nothing in this scope allocates.
                 specHP = cmd->values[SPAWN_SPEC_FIELD].p;
                 onInit = cmd->values[SPAWN_ON_INIT_FIELD].p;
@@ -287,7 +287,7 @@ void* composedTaggerEval(void* args[]) {
 // the closure is allocated.
 HPointer compose(HPointer& f, HPointer& tagger) {
     HPointer cl = alloc::allocClosure(&composedTaggerEval, 3);
-    void* p = Allocator::instance().resolve(cl);
+    void* p = Allocator::resolveFast(cl);
     alloc::closureCapture(p, alloc::boxed(f), PK_Boxed);
     alloc::closureCapture(p, alloc::boxed(tagger), PK_Boxed);
     return cl;
@@ -305,7 +305,7 @@ void* cmdMapEval(void* args[]) {
     HPointer newExit = alloc::listNil();
     Elm::StackRootGuard g({&f, &cmd, &spec, &onInit, &onExit, &newInit, &newExit});
     {
-        Custom* c = static_cast<Custom*>(Allocator::instance().resolve(cmd));
+        Custom* c = static_cast<Custom*>(Allocator::resolveFast(cmd));
         if (c->ctor != CTOR_SPAWN) return args[1];
         spec = c->values[SPAWN_SPEC_FIELD].p;
         onInit = c->values[SPAWN_ON_INIT_FIELD].p;

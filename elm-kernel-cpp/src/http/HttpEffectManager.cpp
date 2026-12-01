@@ -64,7 +64,7 @@ static std::string trackerToStd(HPointer hp) {
     // Checked before `resolve`, which asserts on a constant in validating
     // builds.
     if (hp.ptr_ind != 0) return "";
-    void* ptr = Allocator::instance().resolve(hp);
+    void* ptr = Allocator::resolveFast(hp);
     return Elm::StringOps::toStdString(ptr);
 }
 
@@ -129,7 +129,6 @@ static void* httpMapHandler(void* args[]) {
 /// caller must keep the `args` buffer rooted, as `eco_apply_closure` does.
 static void* httpOnEffectsEvaluator(void* args[]) {
     auto& sched = Scheduler::instance();
-    auto& allocator = Allocator::instance();
 
     // The loop body allocates (allocClosure, Eco_Http_toTaskForSpawn,
     // taskAndThen, rawSpawn), so `router` and the list position must be rooted
@@ -169,7 +168,7 @@ static void* httpOnEffectsEvaluator(void* args[]) {
 
                 HPointer successCl = allocClosure(httpSuccessHandler, 2);
                 Elm::StackRootGuard clRoot(&successCl);
-                void* clPtr = allocator.resolve(successCl);
+                void* clPtr = Allocator::resolveFast(successCl);
                 closureCapture(clPtr, boxed(router), true);
 
                 // The Request record's `tracker` is a `Maybe String`.
@@ -177,10 +176,10 @@ static void* httpOnEffectsEvaluator(void* args[]) {
                 // field 0 is the String. The word is read after the last
                 // allocation above, and the call reads it before it allocates.
                 uint64_t trackerEnc = 0;
-                if (void* rp = allocator.resolve(req)) {
+                if (void* rp = Allocator::resolveFast(req)) {
                     HPointer mt = static_cast<Record*>(rp)->values[REQ_TRACKER].p;
                     if (mt.ptr_ind == 0) {
-                        if (void* mp = allocator.resolve(mt)) {
+                        if (void* mp = Allocator::resolveFast(mt)) {
                             trackerEnc = Export::encode(static_cast<Custom*>(mp)->values[0].p);
                         }
                     }
@@ -198,7 +197,7 @@ static void* httpOnEffectsEvaluator(void* args[]) {
             } else if (header->tag == Tag_Task) {
                 HPointer successCl = allocClosure(httpSuccessHandler, 2);
                 Elm::StackRootGuard clRoot(&successCl);
-                void* clPtr = allocator.resolve(successCl);
+                void* clPtr = Allocator::resolveFast(successCl);
                 closureCapture(clPtr, boxed(router), true);
                 HPointer wrappedTask = sched.taskAndThen(successCl, cmdHP);
                 sched.rawSpawn(wrappedTask);
@@ -288,14 +287,13 @@ static void* httpOnSelfMsgEvaluator(void* args[]) {
 /// `Cancel` and a `Request` whose field is not a record, is returned
 /// unchanged.
 static void* httpCmdMapEvaluator(void* args[]) {
-    auto& allocator = Allocator::instance();
 
     // mapExpect, the new records and allocClosure / taskAndThen all allocate.
     HPointer mapper = Export::decode(reinterpret_cast<uint64_t>(args[0]));
     HPointer origCmd = Export::decode(reinterpret_cast<uint64_t>(args[1]));
     Elm::StackRootGuard guards(&mapper, &origCmd);
 
-    void* cmdPtr = allocator.resolve(origCmd);
+    void* cmdPtr = Allocator::resolveFast(origCmd);
 
     Header* header = static_cast<Header*>(cmdPtr);
     if (header->tag == Tag_Custom) {
@@ -305,7 +303,7 @@ static void* httpCmdMapEvaluator(void* args[]) {
         }
         HPointer reqHP = cmd->values[0].p;
         Elm::StackRootGuard reqRoot(&reqHP);
-        void* reqPtr = allocator.resolve(reqHP);
+        void* reqPtr = Allocator::resolveFast(reqHP);
         if (static_cast<Header*>(reqPtr)->tag != Tag_Record) {
             return reinterpret_cast<void*>(Export::encode(origCmd));
         }
@@ -315,7 +313,7 @@ static void* httpCmdMapEvaluator(void* args[]) {
         Elm::StackRootGuard expectRoot(&mappedExpect);
 
         // mapExpect allocated, so the record is resolved again.
-        Record* req = static_cast<Record*>(allocator.resolve(reqHP));
+        Record* req = static_cast<Record*>(Allocator::resolveFast(reqHP));
         const u32 n = req->header.size;
         std::vector<Unboxable> fields(req->values, req->values + n);
         fields[REQ_EXPECT].p = mappedExpect;
@@ -333,7 +331,7 @@ static void* httpCmdMapEvaluator(void* args[]) {
 
     HPointer mapCl = allocClosure(httpMapHandler, 2);
     Elm::StackRootGuard mapClRoot(&mapCl);
-    void* clPtr = allocator.resolve(mapCl);
+    void* clPtr = Allocator::resolveFast(mapCl);
     closureCapture(clPtr, boxed(mapper), true);
 
     HPointer mappedTask = Scheduler::instance().taskAndThen(mapCl, origCmd);
@@ -362,12 +360,11 @@ static void* httpSubComposeEvaluator(void* args[]) {
 /// itself, and progress under `Sub.map` would not reach the app. A
 /// subscription that is not a Custom is returned unchanged.
 static void* httpSubMapEvaluator(void* args[]) {
-    auto& allocator = Allocator::instance();
     HPointer func = Export::decode(reinterpret_cast<uint64_t>(args[0]));
     HPointer sub = Export::decode(reinterpret_cast<uint64_t>(args[1]));
     Elm::StackRootGuard guards(&func, &sub);
 
-    void* subPtr = allocator.resolve(sub);
+    void* subPtr = Allocator::resolveFast(sub);
     if (static_cast<Header*>(subPtr)->tag != Tag_Custom) {
         return reinterpret_cast<void*>(Export::encode(sub));
     }
@@ -377,7 +374,7 @@ static void* httpSubMapEvaluator(void* args[]) {
 
     HPointer composed = allocClosure(httpSubComposeEvaluator, 3);
     Elm::StackRootGuard composedRoot(&composed);
-    if (void* clPtr = allocator.resolve(composed)) {
+    if (void* clPtr = Allocator::resolveFast(composed)) {
         closureCapture(clPtr, boxed(func), true);
         closureCapture(clPtr, boxed(toMsg), true);
     }

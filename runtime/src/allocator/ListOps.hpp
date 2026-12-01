@@ -91,12 +91,11 @@ inline bool isEmpty(HPointer list) {
 // nor a chunk view. Walks cons cells one at a time and takes the rest from the first chunk view's
 // length. Does not allocate.
 inline i64 length(HPointer list) {
-    auto& allocator = Allocator::instance();
     i64 count = 0;
     HPointer current = list;
 
     while (!alloc::isNil(current) && current.ptr_ind == 0) {
-        void* node = allocator.resolve(current);
+        void* node = Allocator::resolveFast(current);
         Header* hdr = getHeader(node);
         if (hdr->tag == Tag_ConsChunk) {
             // A view's `len` counts every element from it to the end of the list, so the walk stops here.

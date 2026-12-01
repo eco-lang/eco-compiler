@@ -215,7 +215,7 @@ Testing::UnitTest testElmConsAllocation("Cons cell is allocated correctly", []()
 });
 
 Testing::TestCase testElmListFromInts("List from ints has correct structure", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         (void)alloc;  // alloc not used directly but needed for initialization
 
@@ -264,7 +264,7 @@ Testing::UnitTest testElmReverseSingle("Reverse of [x] is [x]", []() {
 });
 
 Testing::TestCase testElmReverseMultiple("Reverse of [1,2,3,..] is [..,3,2,1]", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         size_t len = *rc::gen::inRange<size_t>(2, 10);
@@ -335,7 +335,7 @@ Testing::UnitTest testElmReverseSurvivesGC("Reversed list survives minor and maj
 });
 
 Testing::TestCase testElmReverseLargeList("Reverse of large list is correct", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         // Create a list with 100-500 elements with random values.

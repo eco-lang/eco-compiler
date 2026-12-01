@@ -54,7 +54,7 @@ static Utf8::ScanResult scanVec(const std::vector<u8>& v) {
 // A sequence of valid scalar values, encoded, scans as valid with the exact
 // UTF-16 unit count, and reports ascii iff every scalar is < 0x80.
 static void test_valid_sequences_scan_valid() {
-    rc::check("encoded scalar sequences scan valid with correct unit count", []() {
+    Testing::rcCheck("encoded scalar sequences scan valid with correct unit count", []() {
         auto cps = *rc::gen::container<std::vector<uint32_t>>(
             rc::gen::suchThat(
                 rc::gen::inRange<uint32_t>(0, 0x110000),
@@ -83,7 +83,7 @@ static void test_valid_sequences_scan_valid() {
 // allAscii agrees with "every byte < 0x80" for arbitrary byte vectors, and for
 // all-ASCII input scan is valid+ascii with units==len.
 static void test_all_ascii_predicate() {
-    rc::check("allAscii <=> every byte < 0x80", []() {
+    Testing::rcCheck("allAscii <=> every byte < 0x80", []() {
         auto bytes = *rc::gen::container<std::vector<u8>>(rc::gen::arbitrary<u8>());
         bool ref = true;
         for (u8 b : bytes) if (b & 0x80) { ref = false; break; }
@@ -100,7 +100,7 @@ static void test_all_ascii_predicate() {
 
 // widenAscii zero-extends bytes to units.
 static void test_widen_ascii() {
-    rc::check("widenAscii zero-extends", []() {
+    Testing::rcCheck("widenAscii zero-extends", []() {
         auto bytes = *rc::gen::container<std::vector<u8>>(
             rc::gen::inRange<u8>(0, 128));
         std::vector<u16> out(bytes.size());

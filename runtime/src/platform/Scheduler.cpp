@@ -37,7 +37,7 @@ static inline bool isConstant(HPointer h) {
 // Returns the address of the heap object `h` points to, or null if `h` is an embedded constant.
 static inline void* resolveHP(HPointer h) {
     if (isConstant(h)) return nullptr;
-    return Allocator::instance().resolve(h);
+    return Allocator::resolveFast(h);
 }
 
 // ============================================================================

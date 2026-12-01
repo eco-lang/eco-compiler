@@ -40,12 +40,12 @@ bool isElmTrue(HPointer b) { return ::Elm::hpBits(b) == ::Elm::hpBits(alloc::elm
 // value when the slot is unboxed, else the value of the boxed `ElmInt` it points to.
 int64_t slotInt(const Unboxable& u, u32 mask, int slot) {
     if (Elm::tupleFieldKind(mask, slot) == 1) return u.i;
-    return static_cast<ElmInt*>(Allocator::instance().resolve(u.p))->value;
+    return static_cast<ElmInt*>(Allocator::resolveFast(u.p))->value;
 }
 
 // Returns the value of `captured`, which must be a boxed `ElmInt`.
 int64_t payloadInt(HPointer captured) {
-    return static_cast<ElmInt*>(Allocator::instance().resolve(captured))->value;
+    return static_cast<ElmInt*>(Allocator::resolveFast(captured))->value;
 }
 
 // Completes an async body's Task now by passing `task` to `resume`, and returns `()` as the kill handle. Runs Elm

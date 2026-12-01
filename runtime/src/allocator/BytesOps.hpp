@@ -375,8 +375,8 @@ inline HPointer append(void* a, void* b) {
     }
 
     // Nothing allocates from here on, so dst.bytes and both views stay valid for the copies.
-    auto va = alloc::byteBufferView(allocator.resolve(aHP));
-    auto vb = alloc::byteBufferView(allocator.resolve(bHP));
+    auto va = alloc::byteBufferView(Allocator::resolveFast(aHP));
+    auto vb = alloc::byteBufferView(Allocator::resolveFast(bHP));
     std::memcpy(dst.bytes, va.data, len_a);
     std::memcpy(dst.bytes + len_a, vb.data, len_b);
     return dst.hp;

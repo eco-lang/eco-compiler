@@ -49,12 +49,12 @@ bool isElmTrue(HPointer b) { return ::Elm::hpBits(b) == ::Elm::hpBits(alloc::elm
 /// stored unboxed or as a boxed Int. Does not allocate.
 int64_t slotInt(const Unboxable& u, u32 mask, int slot) {
     if (Elm::tupleFieldKind(mask, slot) == 1) return u.i;
-    return static_cast<ElmInt*>(Allocator::instance().resolve(u.p))->value;
+    return static_cast<ElmInt*>(Allocator::resolveFast(u.p))->value;
 }
 
 /// Returns the value of the boxed Int `captured`. Does not allocate.
 int64_t payloadInt(HPointer captured) {
-    return static_cast<ElmInt*>(Allocator::instance().resolve(captured))->value;
+    return static_cast<ElmInt*>(Allocator::resolveFast(captured))->value;
 }
 
 /// Copies the Elm `List ( String, String )` `list` into a `HeaderList`, in order. Does not allocate on the Elm heap.

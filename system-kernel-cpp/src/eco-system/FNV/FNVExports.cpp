@@ -40,7 +40,7 @@ extern "C" int64_t Eco_Kernel_FNV_hash(Elm::HPtr value) {
 extern "C" Elm::HPtr Eco_Kernel_FNV_hashed(Elm::HPtr value) {
     const u64 bits = value.toBits();
     if (!isConstantBits(bits) && !isViewBits(bits)) {
-        void* obj = Allocator::instance().resolve(hpFromBits(bits));
+        void* obj = Allocator::resolveFast(hpFromBits(bits));
         if (hasHashSlot(static_cast<Header*>(obj))) return Elm::HPtr::fromBits(bits | VIEW_BIT);
         if (alloc::isString(obj) && stringHashSlot(obj) && StringOps::length(obj) > 0) {
             (void)stringRaw(obj);   // fills the slot (HEAP_088 (b))
@@ -65,11 +65,11 @@ extern "C" Elm::HPtr Eco_Kernel_FNV_value(Elm::HPtr hashedValue) {
     const u64 bits = hashedValue.toBits();
     if (isViewBits(bits)) {
         assert([&] {
-            void* o = Allocator::instance().resolve(hpFromBits(bits));
+            void* o = Allocator::resolveFast(hpFromBits(bits));
             return hasHashSlot(static_cast<Header*>(o)) || (alloc::isString(o) && stringHashSlot(o));
         }() && "a Hashed view refers to an object without a hash slot (HEAP_091)");
         return Elm::HPtr::fromBits(stripView(bits));
     }
-    auto* hd = static_cast<ElmHashed*>(Allocator::instance().resolve(hashedValue.toHPointer()));
+    auto* hd = static_cast<ElmHashed*>(Allocator::resolveFast(hashedValue.toHPointer()));
     return Elm::HPtr::fromBits(hpBits(hd->value));
 }

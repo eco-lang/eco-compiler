@@ -177,7 +177,6 @@ static size_t encoderSize(Custom* c) {
 /// `buf` must have room for `encoderSize(encoder)` bytes from `offset`. Does not allocate, so `buf`
 /// and `encoder` stay valid throughout.
 static void writeEncoder(Custom* encoder, u8* buf, size_t& offset) {
-    auto& allocator = Allocator::instance();
 
     // For the multi-byte numbers field 0 is the `Endianness` (a boxed slot holding a null-cons word)
     // and field 1 is the unboxed Int or Float.
@@ -228,7 +227,7 @@ static void writeEncoder(Custom* encoder, u8* buf, size_t& offset) {
         case ENC_SEQ: {
             // ListCursor walks the list without allocating.
             for (alloc::ListCursor l(encoder->values[1].p); !l.done(); l.next()) {
-                void* subPtr = allocator.resolve(l.current().p);
+                void* subPtr = Allocator::resolveFast(l.current().p);
                 writeEncoder(static_cast<Custom*>(subPtr), buf, offset);
             }
             break;
@@ -239,7 +238,7 @@ static void writeEncoder(Custom* encoder, u8* buf, size_t& offset) {
             if (alloc::isEmptyString(encoder->values[1].p)) {
                 break;
             }
-            void* strPtr = allocator.resolve(encoder->values[1].p);
+            void* strPtr = Allocator::resolveFast(encoder->values[1].p);
 
             // A UTF-8 form holds only ASCII, so its bytes are already the encoding.
             if (Elm::StringOps::isUtf8(strPtr)) {
@@ -409,16 +408,14 @@ static size_t checkedEncodingSize(size_t size) {
 // `UINT32_MAX` does not fit the u32 result or a Bytes value, and aborts (`bytesTooLarge`).
 
 extern "C" u32 elm_encoder_size(HPtr encoderVal) {
-    auto& allocator = Allocator::instance();
     HPointer h = Export::decode(encoderVal.toBits());
-    Custom* enc = static_cast<Custom*>(allocator.resolve(h));
+    Custom* enc = static_cast<Custom*>(Allocator::resolveFast(h));
     return static_cast<u32>(checkedEncodingSize(encoderSize(enc)));
 }
 
 extern "C" u32 elm_encoder_write_into(HPtr encoderVal, u8* dst) {
-    auto& allocator = Allocator::instance();
     HPointer h = Export::decode(encoderVal.toBits());
-    Custom* enc = static_cast<Custom*>(allocator.resolve(h));
+    Custom* enc = static_cast<Custom*>(Allocator::resolveFast(h));
     size_t offset = 0;
     writeEncoder(enc, dst, offset);
     // A backstop: the caller sized `dst` with elm_encoder_size, which already refused such a width.
@@ -426,10 +423,9 @@ extern "C" u32 elm_encoder_write_into(HPtr encoderVal, u8* dst) {
 }
 
 HPtr Elm_Kernel_Bytes_encode(HPtr encoderVal) {
-    auto& allocator = Allocator::instance();
     HPointer h = Export::decode(encoderVal.toBits());
 
-    size_t totalSize = checkedEncodingSize(encoderSize(static_cast<Custom*>(allocator.resolve(h))));
+    size_t totalSize = checkedEncodingSize(encoderSize(static_cast<Custom*>(Allocator::resolveFast(h))));
 
     // The encoder tree is rooted across the allocByteBufferBlank allocation and resolved again after it.
     alloc::BlankByteBuffer dst;
@@ -438,7 +434,7 @@ HPtr Elm_Kernel_Bytes_encode(HPtr encoderVal) {
         dst = alloc::allocByteBufferBlank(totalSize);
     }
 
-    Custom* encoder = static_cast<Custom*>(allocator.resolve(h));
+    Custom* encoder = static_cast<Custom*>(Allocator::resolveFast(h));
     size_t offset = 0;
     writeEncoder(encoder, dst.bytes, offset);
     return HPtr::fromBits(Export::encode(dst.hp));
@@ -491,7 +487,7 @@ HPtr Elm_Kernel_Bytes_decode(HPtr decoder, HPtr bytes) {
     just->header.size = 1;
     just->ctor = 0;  // Just
 
-    Tuple2* tuple = static_cast<Tuple2*>(allocator.resolve(resultHP));
+    Tuple2* tuple = static_cast<Tuple2*>(Allocator::resolveFast(resultHP));
 
     uint32_t bKind = Elm::tupleFieldKind(tuple->header.unboxed, 1);
     just->unboxed = bKind;  // slot 0 kind matches source slot 1 kind
@@ -672,7 +668,7 @@ HPtr Elm_Kernel_Bytes_read_string(int64_t length, HPtr bytes, int64_t offset) {
     str->header.size = static_cast<u32>(utf16Count);
     initStringHashSlot(str);
 
-    src_view = alloc::byteBufferView(allocator.resolve(srcHP));
+    src_view = alloc::byteBufferView(Allocator::resolveFast(srcHP));
     src = src_view.data + offset;
 
     size_t srcPos = 0, dstPos = 0;

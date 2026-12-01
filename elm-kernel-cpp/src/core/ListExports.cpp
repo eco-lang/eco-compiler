@@ -133,10 +133,9 @@ struct ConsBits {
 /// node that is neither a cons cell nor a chunk view. For a chunk view `out.tail` is set to Nil. Does not
 /// allocate.
 inline bool listCurrentAt(HPointer& node, uint32_t& idx, ConsBits& out) {
-    auto& allocator = Elm::Allocator::instance();
     while (true) {
         if (alloc::isNil(node) || node.ptr_ind != 0) return false;
-        void* obj = allocator.resolve(node);
+        void* obj = Allocator::resolveFast(node);
         Header* hdr = static_cast<Header*>(obj);
         if (hdr->tag == Tag_Cons) {
             Cons* c = static_cast<Cons*>(obj);
@@ -149,7 +148,7 @@ inline bool listCurrentAt(HPointer& node, uint32_t& idx, ConsBits& out) {
         if (hdr->tag == Tag_ConsChunk) {
             ConsChunk* cv = static_cast<ConsChunk*>(obj);
             ListBacking* lb = static_cast<ListBacking*>(
-                allocator.resolve(cv->backing));
+                Allocator::resolveFast(cv->backing));
             uint32_t run = lb->header.size - cv->offset;
             if (cv->len < run) run = cv->len;
             if (idx >= run) {
@@ -171,7 +170,7 @@ inline bool listCurrentAt(HPointer& node, uint32_t& idx, ConsBits& out) {
 /// that is neither ends the list by setting `node` to Nil. Does not allocate.
 inline void listStepAt(HPointer& node, uint32_t& idx) {
     if (alloc::isNil(node) || node.ptr_ind != 0) return;
-    void* obj = Elm::Allocator::instance().resolve(node);
+    void* obj = Elm::Allocator::resolveFast(node);
     Header* hdr = static_cast<Header*>(obj);
     if (hdr->tag == Tag_Cons) {
         node = static_cast<Cons*>(obj)->tail;
@@ -206,7 +205,7 @@ struct ClosureMeta {
 /// allocate.
 inline ClosureMeta readClosureMeta(HPointer closureHP) {
     auto* cl = static_cast<Closure*>(
-        Elm::Allocator::instance().resolve(closureHP));
+        Elm::Allocator::resolveFast(closureHP));
     ClosureMeta m;
     Elm::snapshotClosureKinds(cl, m.ks);
     m.result_kind = static_cast<uint8_t>(cl->result_kind);
@@ -729,7 +728,7 @@ HPtr Elm_Kernel_List_toArray(HPtr list) {
     }
 
     HPointer arr = alloc::allocArray(static_cast<u32>(rooted.size()));
-    void* arr_ptr = Allocator::instance().resolve(arr);
+    void* arr_ptr = Allocator::resolveFast(arr);
     ElmArray* elmArr = static_cast<ElmArray*>(arr_ptr);
 
     for (size_t i = 0; i < rooted.size(); i++) {
@@ -914,9 +913,9 @@ HPtr Elm_Kernel_List_sortBy(HPtr closure, HPtr list) {
         // must not be given, so a constant key is passed as null. `Utils::cmp3` orders a null below any
         // non-null value except a String of length 0, which it equals.
         void* keyA = alloc::isConstant(keys[a]) ? nullptr
-                                                : allocator.resolve(keys[a]);
+                                                : Allocator::resolveFast(keys[a]);
         void* keyB = alloc::isConstant(keys[b]) ? nullptr
-                                                : allocator.resolve(keys[b]);
+                                                : Allocator::resolveFast(keys[b]);
         HPointer orderHP = Utils::compare(keyA, keyB);
         // The Order is an embedded constant; its constructor is read from the word, not resolved.
         return eco_get_tag(HPtr::fromHPointer(orderHP)) == 0;  // LT

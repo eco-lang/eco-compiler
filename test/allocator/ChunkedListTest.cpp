@@ -44,7 +44,7 @@ std::vector<i64> intsOf(HPointer list) {
 } // namespace
 
 static void test_chunk_cursor_roundtrip() {
-    rc::check("cursor yields a chunk's elements in order", []() {
+    Testing::rcCheck("cursor yields a chunk's elements in order", []() {
         initAllocator();
         auto vals = *rc::gen::suchThat(
             rc::gen::container<std::vector<i64>>(rc::gen::arbitrary<i64>()),
@@ -55,7 +55,7 @@ static void test_chunk_cursor_roundtrip() {
 }
 
 static void test_mixed_spine_cursor() {
-    rc::check("cells consed onto a chunk iterate in order", []() {
+    Testing::rcCheck("cells consed onto a chunk iterate in order", []() {
         initAllocator();
         auto chunkVals = *rc::gen::suchThat(
             rc::gen::container<std::vector<i64>>(rc::gen::arbitrary<i64>()),
@@ -82,7 +82,7 @@ static void test_mixed_spine_cursor() {
 }
 
 static void test_multi_chunk_spine() {
-    rc::check("view chaining via next preserves order and len invariant", []() {
+    Testing::rcCheck("view chaining via next preserves order and len invariant", []() {
         initAllocator();
         auto a = *rc::gen::suchThat(
             rc::gen::container<std::vector<i64>>(rc::gen::arbitrary<i64>()),
@@ -111,7 +111,7 @@ static void test_multi_chunk_spine() {
 }
 
 static void test_boxed_chunk_gc_survival() {
-    rc::check("boxed-element chunks survive minor GC and promotion", []() {
+    Testing::rcCheck("boxed-element chunks survive minor GC and promotion", []() {
         auto& alloc_ = initAllocator();
         auto vals = *rc::gen::suchThat(
             rc::gen::container<std::vector<i64>>(rc::gen::arbitrary<i64>()),
@@ -156,7 +156,7 @@ static void test_boxed_chunk_gc_survival() {
 }
 
 static void test_unboxed_chunk_gc_survival() {
-    rc::check("unboxed-element chunks survive minor GC unscanned", []() {
+    Testing::rcCheck("unboxed-element chunks survive minor GC unscanned", []() {
         auto& alloc_ = initAllocator();
         auto vals = *rc::gen::suchThat(
             rc::gen::container<std::vector<i64>>(rc::gen::arbitrary<i64>()),
@@ -177,7 +177,7 @@ static void test_unboxed_chunk_gc_survival() {
 }
 
 static void test_over_cap_chain() {
-    rc::check("over-cap batches build multi-backing chains (§6 L2)", []() {
+    Testing::rcCheck("over-cap batches build multi-backing chains (§6 L2)", []() {
         initAllocator();
         bool savedFlag = eco_g_list_chunks;
         eco_g_list_chunks = true;
@@ -223,7 +223,7 @@ static void test_over_cap_chain() {
 }
 
 static void test_over_cap_reversed_and_scratch() {
-    rc::check("reversed chain fills and scratch finish agree (§6 L2)", []() {
+    Testing::rcCheck("reversed chain fills and scratch finish agree (§6 L2)", []() {
         initAllocator();
         bool savedFlag = eco_g_list_chunks;
         eco_g_list_chunks = true;
@@ -293,7 +293,7 @@ static void test_scratch_survives_heap_reset() {
 }
 
 static void test_backward_cursor_foldr() {
-    rc::check("backward cursor folds mixed over-cap spines right-to-left",
+    Testing::rcCheck("backward cursor folds mixed over-cap spines right-to-left",
               []() {
         initAllocator();
         bool savedFlag = eco_g_list_chunks;

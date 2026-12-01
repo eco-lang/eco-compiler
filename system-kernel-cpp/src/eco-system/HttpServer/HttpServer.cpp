@@ -224,7 +224,7 @@ HPointer httpServerCreateServerWithBody(HPointer captured, HPointer resume) {
             hasTls = !alloc::isConstant(tlsHP);   // Nothing is an embedded constant
             if (hasTls) {
                 // Just ( certificateChain, privateKey ): ctor 0, one boxed value.
-                auto* just = static_cast<Custom*>(Allocator::instance().resolve(tlsHP));
+                auto* just = static_cast<Custom*>(Allocator::resolveFast(tlsHP));
                 Tuple2* pair = asTuple2(just->values[0].p);
                 spec.certificateChain = toStdString(pair->a.p);
                 spec.privateKey = toStdString(pair->b.p);

@@ -144,7 +144,7 @@ static std::string genAscii() {
 }
 
 static void test_forms_agree_single() {
-    rc::check("all UTF-8 forms agree with UTF-16 (single-operand ops)", []() {
+    Testing::rcCheck("all UTF-8 forms agree with UTF-16 (single-operand ops)", []() {
         initAllocator();
         std::string s = genAscii();
         if (s.empty()) return;  // empty is the shared constant; trivial
@@ -156,7 +156,7 @@ static void test_forms_agree_single() {
 }
 
 static void test_large_view_agrees() {
-    rc::check("large UTF-8 view agrees with UTF-16", [](){
+    Testing::rcCheck("large UTF-8 view agrees with UTF-16", [](){
         initAllocator();
         // Force a Tag_LargeByteHeader backing buffer (> 8 KiB).
         size_t len = 9000 + *rc::gen::inRange<size_t>(0, 200);
@@ -175,7 +175,7 @@ static void test_large_view_agrees() {
 static int sign(int x) { return (x > 0) - (x < 0); }
 
 static void test_binary_ops_cross_form() {
-    rc::check("append/equal/compare/search agree across forms", []() {
+    Testing::rcCheck("append/equal/compare/search agree across forms", []() {
         initAllocator();
         std::string a = genAscii();
         std::string b = genAscii();

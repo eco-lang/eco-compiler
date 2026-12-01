@@ -33,7 +33,7 @@ static void* getTestObject() {
 // ============================================================================
 
 Testing::TestCase testGetObjectSizeInt("getObjectSize returns correct size for ElmInt", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_Int;
@@ -45,7 +45,7 @@ Testing::TestCase testGetObjectSizeInt("getObjectSize returns correct size for E
 });
 
 Testing::TestCase testGetObjectSizeFloat("getObjectSize returns correct size for ElmFloat", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_Float;
@@ -57,7 +57,7 @@ Testing::TestCase testGetObjectSizeFloat("getObjectSize returns correct size for
 });
 
 Testing::TestCase testGetObjectSizeChar("getObjectSize returns correct size for ElmChar", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_Char;
@@ -69,7 +69,7 @@ Testing::TestCase testGetObjectSizeChar("getObjectSize returns correct size for 
 });
 
 Testing::TestCase testGetObjectSizeTuple2("getObjectSize returns correct size for Tuple2", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_Tuple2;
@@ -81,7 +81,7 @@ Testing::TestCase testGetObjectSizeTuple2("getObjectSize returns correct size fo
 });
 
 Testing::TestCase testGetObjectSizeTuple3("getObjectSize returns correct size for Tuple3", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_Tuple3;
@@ -93,7 +93,7 @@ Testing::TestCase testGetObjectSizeTuple3("getObjectSize returns correct size fo
 });
 
 Testing::TestCase testGetObjectSizeCons("getObjectSize returns correct size for Cons", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_Cons;
@@ -105,7 +105,7 @@ Testing::TestCase testGetObjectSizeCons("getObjectSize returns correct size for 
 });
 
 Testing::TestCase testGetObjectSizeProcess("getObjectSize returns correct size for Process", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_Process;
@@ -118,7 +118,7 @@ Testing::TestCase testGetObjectSizeProcess("getObjectSize returns correct size f
 });
 
 Testing::TestCase testGetObjectSizeTask("getObjectSize returns correct size for Task", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_Task;
@@ -131,7 +131,7 @@ Testing::TestCase testGetObjectSizeTask("getObjectSize returns correct size for 
 });
 
 Testing::TestCase testGetObjectSizeForward("getObjectSize returns correct size for Forward", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_Forward;
@@ -147,7 +147,7 @@ Testing::TestCase testGetObjectSizeForward("getObjectSize returns correct size f
 // ============================================================================
 
 Testing::TestCase testGetObjectSizeString("getObjectSize returns correct size for ElmString with varying lengths", []() {
-    rc::check([](u32 num_chars) {
+    Testing::rcCheck([](u32 num_chars) {
         // Limit to reasonable size to avoid buffer overflow in test
         num_chars = num_chars % 100;
 
@@ -165,7 +165,7 @@ Testing::TestCase testGetObjectSizeString("getObjectSize returns correct size fo
 });
 
 Testing::TestCase testGetObjectSizeStringEdgeCases("getObjectSize handles ElmString edge cases", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_String;
@@ -203,7 +203,7 @@ Testing::TestCase testGetObjectSizeStringEdgeCases("getObjectSize handles ElmStr
 });
 
 Testing::TestCase testGetObjectSizeCustom("getObjectSize returns correct size for Custom with varying field counts", []() {
-    rc::check([](u32 num_values) {
+    Testing::rcCheck([](u32 num_values) {
         // Limit to reasonable size
         num_values = num_values % 50;
 
@@ -219,7 +219,7 @@ Testing::TestCase testGetObjectSizeCustom("getObjectSize returns correct size fo
 });
 
 Testing::TestCase testGetObjectSizeCustomEdgeCases("getObjectSize handles Custom edge cases", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_Custom;
@@ -243,7 +243,7 @@ Testing::TestCase testGetObjectSizeCustomEdgeCases("getObjectSize handles Custom
 });
 
 Testing::TestCase testGetObjectSizeRecord("getObjectSize returns correct size for Record with varying field counts", []() {
-    rc::check([](u32 num_values) {
+    Testing::rcCheck([](u32 num_values) {
         // Limit to reasonable size
         num_values = num_values % 50;
 
@@ -259,7 +259,7 @@ Testing::TestCase testGetObjectSizeRecord("getObjectSize returns correct size fo
 });
 
 Testing::TestCase testGetObjectSizeRecordEdgeCases("getObjectSize handles Record edge cases", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_Record;
@@ -282,7 +282,7 @@ Testing::TestCase testGetObjectSizeRecordEdgeCases("getObjectSize handles Record
 });
 
 Testing::TestCase testGetObjectSizeDynRecord("getObjectSize returns correct size for DynRecord with varying field counts", []() {
-    rc::check([](u32 num_values) {
+    Testing::rcCheck([](u32 num_values) {
         // Limit to reasonable size
         num_values = num_values % 50;
 
@@ -298,7 +298,7 @@ Testing::TestCase testGetObjectSizeDynRecord("getObjectSize returns correct size
 });
 
 Testing::TestCase testGetObjectSizeDynRecordEdgeCases("getObjectSize handles DynRecord edge cases", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_DynRecord;
@@ -321,7 +321,7 @@ Testing::TestCase testGetObjectSizeDynRecordEdgeCases("getObjectSize handles Dyn
 });
 
 Testing::TestCase testGetObjectSizeFieldGroup("getObjectSize returns correct size for FieldGroup with varying field counts", []() {
-    rc::check([](u32 num_fields) {
+    Testing::rcCheck([](u32 num_fields) {
         // Limit to reasonable size
         num_fields = num_fields % 50;
 
@@ -337,7 +337,7 @@ Testing::TestCase testGetObjectSizeFieldGroup("getObjectSize returns correct siz
 });
 
 Testing::TestCase testGetObjectSizeFieldGroupEdgeCases("getObjectSize handles FieldGroup edge cases", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_FieldGroup;
@@ -369,7 +369,7 @@ Testing::TestCase testGetObjectSizeFieldGroupEdgeCases("getObjectSize handles Fi
 // ============================================================================
 
 Testing::TestCase testGetObjectSizeByteBuffer("getObjectSize returns correct size for ByteBuffer with varying byte counts", []() {
-    rc::check([](u32 num_bytes) {
+    Testing::rcCheck([](u32 num_bytes) {
         // Limit to reasonable size to avoid buffer overflow in test
         num_bytes = num_bytes % 500;
 
@@ -385,7 +385,7 @@ Testing::TestCase testGetObjectSizeByteBuffer("getObjectSize returns correct siz
 });
 
 Testing::TestCase testGetObjectSizeByteBufferEdgeCases("getObjectSize handles ByteBuffer edge cases", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_ByteBuffer;
@@ -424,7 +424,7 @@ Testing::TestCase testGetObjectSizeByteBufferEdgeCases("getObjectSize handles By
 // ============================================================================
 
 Testing::TestCase testGetObjectSizeArray("getObjectSize returns correct size for ElmArray based on capacity", []() {
-    rc::check([](u32 cap) {
+    Testing::rcCheck([](u32 cap) {
         // Limit to reasonable size
         cap = cap % 50;
 
@@ -445,7 +445,7 @@ Testing::TestCase testGetObjectSizeArray("getObjectSize returns correct size for
 });
 
 Testing::TestCase testGetObjectSizeArrayEdgeCases("getObjectSize handles ElmArray edge cases", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_Array;
@@ -490,7 +490,7 @@ Testing::TestCase testGetObjectSizeArrayEdgeCases("getObjectSize handles ElmArra
 // ============================================================================
 
 Testing::TestCase testGetObjectSizeClosure("getObjectSize returns correct size for Closure based on hdr->size (allocated capacity)", []() {
-    rc::check([](u32 max_values) {
+    Testing::rcCheck([](u32 max_values) {
         // Limit to 63 (the test object's capacity); the field holds 11 bits.
         max_values = max_values % 64;
         const u32 K = extWords(max_values, CLOSURE_HDR_SLOTS);
@@ -513,7 +513,7 @@ Testing::TestCase testGetObjectSizeClosure("getObjectSize returns correct size f
 });
 
 Testing::TestCase testGetObjectSizeClosureEdgeCases("getObjectSize handles Closure edge cases", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
         hdr->tag = Tag_Closure;
@@ -544,7 +544,7 @@ Testing::TestCase testGetObjectSizeClosureEdgeCases("getObjectSize handles Closu
 });
 
 Testing::TestCase testGetObjectSizeClosurePartialApplication("getObjectSize uses allocated capacity for partially-applied closures", []() {
-    rc::check([](u32 max_values, u32 n_values) {
+    Testing::rcCheck([](u32 max_values, u32 n_values) {
         // max_values in [1..63], n_values in [0..max_values-1]
         max_values = (max_values % 63) + 1;
         n_values = n_values % max_values;  // strictly less than max_values
@@ -572,7 +572,7 @@ Testing::TestCase testGetObjectSizeClosurePartialApplication("getObjectSize uses
 // ============================================================================
 
 Testing::TestCase testGetObjectSizeAlwaysAligned("getObjectSize always returns 8-byte aligned size", []() {
-    rc::check([](u32 tag_val, u32 size_val) {
+    Testing::rcCheck([](u32 tag_val, u32 size_val) {
         // Test all valid tags
         tag_val = tag_val % (Tag_Forward + 1);
         // Limit size to reasonable value
@@ -602,7 +602,7 @@ Testing::TestCase testGetObjectSizeAlwaysAligned("getObjectSize always returns 8
 // ============================================================================
 
 Testing::TestCase testGetObjectSizeUnknownTag("getObjectSize returns header size for unknown tags", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
 
@@ -620,7 +620,7 @@ Testing::TestCase testGetObjectSizeUnknownTag("getObjectSize returns header size
 // ============================================================================
 
 Testing::TestCase testGetObjectSizeAllTagsExhaustive("getObjectSize handles all valid tags correctly", []() {
-    rc::check([]() {
+    Testing::rcCheck([]() {
         void* obj = getTestObject();
         Header* hdr = getHeader(obj);
 

@@ -181,7 +181,7 @@ void* onEffectsEval(void* args[]) {
     // Nothing in this walk allocates, so the resolved objects stay put.
     std::map<WatchKey, std::vector<uint64_t>> wanted;
     for (alloc::ListCursor c(subs); !c.done(); c.next()) {
-        void* obj = Allocator::instance().resolve(c.current().p);
+        void* obj = Allocator::resolveFast(c.current().p);
         Custom* sub = static_cast<Custom*>(obj);
         if (sub->ctor != CTOR_WATCH) continue;
         std::string path = toStdString(sub->values[WATCH_PATH_FIELD].p);
@@ -255,7 +255,7 @@ void* subMapEval(void* args[]) {
     HPointer composed = alloc::listNil();
     Elm::StackRootGuard g({&f, &sub, &path, &recursive, &old, &composed});
     {
-        Custom* s = static_cast<Custom*>(Allocator::instance().resolve(sub));   // no allocation in scope
+        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));   // no allocation in scope
         if (s->ctor != CTOR_WATCH) return reinterpret_cast<void*>(enc(sub));
         path = s->values[WATCH_PATH_FIELD].p;
         recursive = s->values[WATCH_RECURSIVE_FIELD].p;
@@ -264,7 +264,7 @@ void* subMapEval(void* args[]) {
     composed = alloc::allocClosure(&composedTaggerEval, 3);
     {
         // Both captures go in before anything else allocates.
-        void* p = Allocator::instance().resolve(composed);
+        void* p = Allocator::resolveFast(composed);
         alloc::closureCapture(p, alloc::boxed(f), true);
         alloc::closureCapture(p, alloc::boxed(old), true);
     }

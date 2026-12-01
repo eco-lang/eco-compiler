@@ -268,7 +268,7 @@ inline bool isEmbeddedConstant(HPointer ptr) {
 // this is the call for a value that may be one; a null test after a plain `resolve` is dead code.
 inline void* resolveOrNull(HPointer ptr) {
     if (ptr.ptr_ind != 0) return nullptr;
-    return Allocator::instance().resolve(ptr);
+    return Allocator::resolveFast(ptr);
 }
 
 // ============================================================================
@@ -458,7 +458,7 @@ inline BlankString allocStringBlank(size_t length) {
     if (total_size >= allocator.getLargeObjectThreshold()) {
         // With null `chars`, allocLargeString leaves the body unwritten.
         HPointer hp = allocator.allocLargeString(nullptr, length);
-        void* header_obj = allocator.resolve(hp);
+        void* header_obj = Allocator::resolveFast(hp);
         LargeStringHeader* lh = static_cast<LargeStringHeader*>(header_obj);
         return BlankString{hp, largeStringChars(lh), static_cast<u32>(length)};
     }
@@ -655,7 +655,7 @@ inline HPointer consChunkView(HPointer backing, u32 offset, u32 len,
 // a GC point. The fields it needs are read before that allocation, and `consChunkView` roots them.
 // `list` must not be a constant: it is resolved without a check.
 inline HPointer listTailOf(HPointer list) {
-    void* obj = Allocator::instance().resolve(list);
+    void* obj = Allocator::resolveFast(list);
     Header* hdr = getHeader(obj);
     if (hdr->tag == Tag_Cons) {
         return static_cast<Cons*>(obj)->tail;
@@ -663,7 +663,7 @@ inline HPointer listTailOf(HPointer list) {
     if (hdr->tag == Tag_ConsChunk) {
         ConsChunk* cv = static_cast<ConsChunk*>(obj);
         ListBacking* lb = static_cast<ListBacking*>(
-            Allocator::instance().resolve(cv->backing));
+            Allocator::resolveFast(cv->backing));
         u32 run = lb->header.size - cv->offset;
         if (cv->len < run) run = cv->len;
         if (run <= 1) return cv->next;
@@ -693,12 +693,11 @@ inline HPointer listTailOf(HPointer list) {
 struct RootedListCursor {
     HPointer node;  // The current node; `[]` when the walk is over.
     u32 idx;        // The current element's index within a chunk view's run; 0 in a cons cell.
-    Allocator* alloc_;   // The process's allocator; not null.
     Elm::StackRootGuard guard;  // Roots `node`.
 
     // Starts at the first element of `list`, which must be current.
     explicit RootedListCursor(HPointer list)
-        : node(list), idx(0), alloc_(&Allocator::instance()), guard(&node) {}
+        : node(list), idx(0), guard(&node) {}
 
     // Stores the current element and its slot kind in `head` and `kind` and returns true, or returns
     // false at the end of the list. Does not allocate. Calling it again without `advance` returns the
@@ -706,7 +705,7 @@ struct RootedListCursor {
     bool read(Unboxable& head, u8& kind) {
         while (true) {
             if (isNil(node) || node.ptr_ind != 0) return false;
-            void* obj = alloc_->resolve(node);
+            void* obj = Allocator::resolveFast(node);
             Header* hdr = getHeader(obj);
             if (hdr->tag == Tag_Cons) {
                 Cons* c = static_cast<Cons*>(obj);
@@ -717,7 +716,7 @@ struct RootedListCursor {
             if (hdr->tag == Tag_ConsChunk) {
                 ConsChunk* cv = static_cast<ConsChunk*>(obj);
                 ListBacking* lb = static_cast<ListBacking*>(
-                    alloc_->resolve(cv->backing));
+                    Allocator::resolveFast(cv->backing));
                 u32 run = lb->header.size - cv->offset;
                 if (cv->len < run) run = cv->len;
                 if (idx >= run) {
@@ -737,7 +736,7 @@ struct RootedListCursor {
     // when a chunk view's run is used up.
     void advance() {
         if (isNil(node) || node.ptr_ind != 0) return;
-        void* obj = alloc_->resolve(node);
+        void* obj = Allocator::resolveFast(node);
         Header* hdr = getHeader(obj);
         if (hdr->tag == Tag_Cons) {
             node = static_cast<Cons*>(obj)->tail;
@@ -759,7 +758,6 @@ struct RootedListCursor {
  * rooted list. A node that is not a cons cell or chunk view ends the walk.
  */
 struct ListCursor {
-    Allocator* alloc_;   // The process's allocator; not null.
     HPointer rest;      // The nodes not yet entered; `[]` at the end.
     ListBacking* lb;    // The current chunk's backing; null in a cons cell.
     u32 idx;            // The current element's index in `lb->elems`.
@@ -770,7 +768,7 @@ struct ListCursor {
     bool done_;
 
     // Starts at the first element of `list`, which must be current.
-    explicit ListCursor(HPointer list) : alloc_(&Allocator::instance()) {
+    explicit ListCursor(HPointer list) {
         reset(list);
     }
 
@@ -816,7 +814,7 @@ private:
                 done_ = true;
                 return;
             }
-            void* obj = alloc_->resolve(rest);
+            void* obj = Allocator::resolveFast(rest);
             Header* hdr = getHeader(obj);
             if (hdr->tag == Tag_Cons) {
                 Cons* c = static_cast<Cons*>(obj);
@@ -829,7 +827,7 @@ private:
             if (hdr->tag == Tag_ConsChunk) {
                 ConsChunk* cv = static_cast<ConsChunk*>(obj);
                 ListBacking* backing = static_cast<ListBacking*>(
-                    alloc_->resolve(cv->backing));
+                    Allocator::resolveFast(cv->backing));
                 u32 cap = backing->header.size;
                 u32 run = cap - cv->offset;
                 u32 total = cv->len;
@@ -861,7 +859,7 @@ inline u32 listLogicalLen(HPointer list) {
     u32 n = 0;
     HPointer cur = list;
     while (!isNil(cur) && cur.ptr_ind == 0) {
-        void* obj = Allocator::instance().resolve(cur);
+        void* obj = Allocator::resolveFast(cur);
         Header* hdr = getHeader(obj);
         if (hdr->tag == Tag_Cons) {
             ++n;
@@ -925,15 +923,14 @@ inline HPointer listChunkChain(u32 n, u8 kind, HPointer next) {
     StackRootGuard guard(&chain);
     u32 len = isNil(next) ? 0 : listLogicalLen(next);
     u32 remaining = n;
-    auto& allocator = Allocator::instance();
     while (remaining > 0) {
         u32 run = remaining % maxElems;
         if (run == 0) run = maxElems;
         HPointer backing = listBacking(run, kind);
-        mark_as_builder(getHeader(allocator.resolve(backing)));
+        mark_as_builder(getHeader(Allocator::resolveFast(backing)));
         len += run;
         chain = consChunkView(backing, 0, len, chain, kind);
-        mark_as_builder(getHeader(allocator.resolve(chain)));
+        mark_as_builder(getHeader(Allocator::resolveFast(chain)));
         remaining -= run;
     }
     return chain;
@@ -943,12 +940,11 @@ inline HPointer listChunkChain(u32 n, u8 kind, HPointer next) {
 // `head`, leaving the list that follows them untouched. `n` must be the count the chain was built for.
 // Does not allocate.
 inline void finishChunkChain(HPointer head, u32 n) {
-    auto& allocator = Allocator::instance();
     u32 seen = 0;
     HPointer v = head;
     while (seen < n) {
-        ConsChunk* cv = static_cast<ConsChunk*>(allocator.resolve(v));
-        ListBacking* lb = static_cast<ListBacking*>(allocator.resolve(cv->backing));
+        ConsChunk* cv = static_cast<ConsChunk*>(Allocator::resolveFast(v));
+        ListBacking* lb = static_cast<ListBacking*>(Allocator::resolveFast(cv->backing));
         clear_builder(getHeader(cv));
         clear_builder(getHeader(lb));
         seen += lb->header.size;
@@ -964,22 +960,20 @@ inline void finishChunkChain(HPointer head, u32 n) {
  * elements than the chain holds; nothing checks.
  */
 struct ListChainWriter {
-    Allocator* alloc_;   // The process's allocator; not null.
     ListBacking* lb;     // The backing being filled; null before the first `put`.
     HPointer nextView;   // The view whose backing is filled next.
     u32 idx, run;        // The next index in `lb`, and `lb`'s capacity.
 
     // Starts at the first element of the chain whose first view is `headView`.
     explicit ListChainWriter(HPointer headView)
-        : alloc_(&Allocator::instance()), lb(nullptr), nextView(headView),
-          idx(0), run(0) {}
+        : lb(nullptr), nextView(headView), idx(0), run(0) {}
 
     // Stores `v` as the next element.
     void put(Unboxable v) {
         if (idx == run) {
             ConsChunk* cv =
-                static_cast<ConsChunk*>(alloc_->resolve(nextView));
-            lb = static_cast<ListBacking*>(alloc_->resolve(cv->backing));
+                static_cast<ConsChunk*>(Allocator::resolveFast(nextView));
+            lb = static_cast<ListBacking*>(Allocator::resolveFast(cv->backing));
             nextView = cv->next;
             idx = 0;
             run = lb->header.size;
@@ -1004,14 +998,13 @@ struct ListBackwardCursor {
     std::vector<HPointer> nodes;  // The list's nodes, first to last.
     size_t ni;                    // The node being read; counts down.
     i64 idx;                      // The next element's index in node `ni`'s run, or -1 to move to the node before.
-    Allocator* alloc_;   // The process's allocator; not null.
 
     // Records the nodes of `list`, which must be current. Allocates C++ memory only.
     explicit ListBackwardCursor(HPointer list)
-        : ni(0), idx(-1), alloc_(&Allocator::instance()) {
+        : ni(0), idx(-1) {
         HPointer cur = list;
         while (!isNil(cur) && cur.ptr_ind == 0) {
-            void* obj = alloc_->resolve(cur);
+            void* obj = Allocator::resolveFast(cur);
             Header* h = getHeader(obj);
             if (h->tag == Tag_Cons) {
                 nodes.push_back(cur);
@@ -1040,21 +1033,21 @@ struct ListBackwardCursor {
             if (idx < 0) {
                 if (ni == 0) return false;
                 --ni;
-                void* obj = alloc_->resolve(nodes[ni]);
+                void* obj = Allocator::resolveFast(nodes[ni]);
                 Header* h = getHeader(obj);
                 if (h->tag == Tag_Cons) {
                     idx = 0;
                 } else {
                     ConsChunk* cv = static_cast<ConsChunk*>(obj);
                     ListBacking* lb = static_cast<ListBacking*>(
-                        alloc_->resolve(cv->backing));
+                        Allocator::resolveFast(cv->backing));
                     u32 avail = lb->header.size - cv->offset;
                     u32 run = cv->len < avail ? cv->len : avail;
                     idx = static_cast<i64>(run) - 1;
                 }
                 if (idx < 0) continue;
             }
-            void* obj = alloc_->resolve(nodes[ni]);
+            void* obj = Allocator::resolveFast(nodes[ni]);
             Header* h = getHeader(obj);
             if (h->tag == Tag_Cons) {
                 Cons* c = static_cast<Cons*>(obj);
@@ -1065,7 +1058,7 @@ struct ListBackwardCursor {
             }
             ConsChunk* cv = static_cast<ConsChunk*>(obj);
             ListBacking* lb =
-                static_cast<ListBacking*>(alloc_->resolve(cv->backing));
+                static_cast<ListBacking*>(Allocator::resolveFast(cv->backing));
             out = lb->elems[cv->offset + static_cast<u32>(idx)];
             kind = static_cast<u8>(h->unboxed & 0x3);
             --idx;
@@ -1089,13 +1082,12 @@ struct ListChainReverseWriter {
     // Starts at the last element of the chain `listChunkChain(n, ...)` returned as `headView`. `n` must be
     // the count the chain was built for, and not 0. Allocates C++ memory only.
     ListChainReverseWriter(HPointer headView, u32 n) : ci(0), idx(0) {
-        auto& allocator = Allocator::instance();
         u32 seen = 0;
         HPointer v = headView;
         while (seen < n) {
-            ConsChunk* cv = static_cast<ConsChunk*>(allocator.resolve(v));
+            ConsChunk* cv = static_cast<ConsChunk*>(Allocator::resolveFast(v));
             ListBacking* lb =
-                static_cast<ListBacking*>(allocator.resolve(cv->backing));
+                static_cast<ListBacking*>(Allocator::resolveFast(cv->backing));
 #if P1_CENSUS_COMPILED
             p1::noteWrite(lb, "listChainFill");   // A builder, so the write is legal.
 #endif
@@ -1537,7 +1529,7 @@ inline BlankByteBuffer allocByteBufferBlank(size_t length) {
 
     if (total_size >= allocator.getLargeObjectThreshold()) {
         HPointer hp = allocator.allocLargeByteBuffer(nullptr, length);
-        void* header_obj = allocator.resolve(hp);
+        void* header_obj = Allocator::resolveFast(hp);
         LargeByteHeader* lh = static_cast<LargeByteHeader*>(header_obj);
         return BlankByteBuffer{hp, largeBytesData(lh), static_cast<u32>(length)};
     }
@@ -1589,7 +1581,7 @@ inline const u8* byteBufferData(void* buf) {
     Header* hdr = static_cast<Header*>(buf);
     if (hdr->tag == Tag_ByteBufferSlice) {
         ElmByteBufferSlice* slc = static_cast<ElmByteBufferSlice*>(buf);
-        void* base = Allocator::instance().resolve(slc->base);
+        void* base = Allocator::resolveFast(slc->base);
         // A slice made by `makeByteBufferSlice` never has a slice as its base.
         Header* basehdr = static_cast<Header*>(base);
         if (basehdr->tag == Tag_LargeByteHeader) {
@@ -1664,7 +1656,7 @@ class BuilderGuard {
 public:
     // Makes the object `*hp` names a builder. `*hp` must be a young heap object, not a constant.
     explicit BuilderGuard(HPointer* hp) : hp_(hp), active_(true) {
-        void* obj = Allocator::instance().resolve(*hp_);
+        void* obj = Allocator::resolveFast(*hp_);
         assert(obj && "BuilderGuard: object must resolve at construction");
         mark_as_builder(static_cast<Header*>(obj));
     }
@@ -1677,7 +1669,7 @@ public:
     void clear() {
         if (!active_) return;
         active_ = false;
-        void* obj = Allocator::instance().resolve(*hp_);
+        void* obj = Allocator::resolveFast(*hp_);
         clear_builder(static_cast<Header*>(obj));
     }
 
@@ -1694,7 +1686,7 @@ private:
 // Elm code can reach the array (HEAP_BUILDER_003). A GC point.
 inline HPointer allocArrayBuilder(size_t capacity) {
     HPointer hp = allocArray(capacity);
-    void* obj = Allocator::instance().resolve(hp);
+    void* obj = Allocator::resolveFast(hp);
     assert(obj && "allocArrayBuilder: array allocation resolved to null");
     mark_as_builder(static_cast<Header*>(obj));
     return hp;
@@ -2196,7 +2188,7 @@ inline ByteBufferView byteBufferView(void* obj) {
     Header* hdr = static_cast<Header*>(obj);
     if (hdr->tag == Tag_ByteBufferSlice) {
         ElmByteBufferSlice* slc = static_cast<ElmByteBufferSlice*>(obj);
-        void* base = Allocator::instance().resolve(slc->base);
+        void* base = Allocator::resolveFast(slc->base);
         // A slice made by `makeByteBufferSlice` never has a slice as its base.
         return ByteBufferView{flatBytesView(base).data + slc->offset, slc->header.size};
     }
@@ -2208,7 +2200,7 @@ inline ByteBufferView byteBufferView(void* obj) {
 // `byteBufferLength` and `byteBufferData` read null as the empty Bytes.
 inline void* resolveBytesOrNull(HPointer hp) {
     if (hp.ptr_ind != 0) return nullptr;
-    return Allocator::instance().resolve(hp);
+    return Allocator::resolveFast(hp);
 }
 
 // The length in bytes below which `makeByteBufferSlice` copies the bytes rather than make a slice.
@@ -2225,7 +2217,7 @@ inline HPointer makeByteBufferSlice(HPointer base, u32 offset, u32 length) {
     auto& allocator = Allocator::instance();
     if (length == 0) return emptyBytes();
 
-    void* base_obj = allocator.resolve(base);
+    void* base_obj = Allocator::resolveFast(base);
     Header* h = static_cast<Header*>(base_obj);
     if (h->tag == Tag_ByteBufferSlice) {
         ElmByteBufferSlice* inner = static_cast<ElmByteBufferSlice*>(base_obj);
@@ -2236,7 +2228,7 @@ inline HPointer makeByteBufferSlice(HPointer base, u32 offset, u32 length) {
     // The bytes are copied to the C++ stack first because allocByteBuffer copies only after it allocates,
     // and the source is not rooted (Pattern 3).
     if (length < MAKE_BYTEBUFFER_SLICE_MIN_LEN) {
-        void* obj = allocator.resolve(base);
+        void* obj = Allocator::resolveFast(base);
         const u8* src = flatBytesView(obj).data;
         u8 tmp[MAKE_BYTEBUFFER_SLICE_MIN_LEN];
         std::memcpy(tmp, src + offset, length);

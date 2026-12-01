@@ -15,7 +15,10 @@
 #define STDOUT_FILENO _fileno(stdout)
 #endif
 #include <cstdlib>
+#include <stdexcept>
+#include <utility>
 #include <vector>
+#include <rapidcheck.h>
 
 /// Returns " --text-mlir" if the ECO_TEXT_MLIR environment variable is set,
 /// otherwise returns "" (bytecode is the default).
@@ -26,6 +29,16 @@ inline std::string getTextMlirFlag() {
 }
 
 namespace Testing {
+
+// Runs a RapidCheck property as `rc::check` does, and throws when it fails. `rc::check` reports a failed
+// property only by returning false, which a test body ignores, so without this a falsified property let its
+// TestCase pass; the throw makes `TestCase::runWithResult` count it as failed. Takes `rc::check`'s arguments
+// (an optional description, then the property).
+template <class... Args>
+void rcCheck(Args&&... args) {
+    if (!rc::check(std::forward<Args>(args)...))
+        throw std::runtime_error("RapidCheck property falsified (counterexample above)");
+}
 
 // ============================================================================
 // ANSI Color Support
@@ -232,7 +245,7 @@ public:
 /**
  * A single test case with a name and test function.
  *
- * This is typically a property-based test that uses rc::check() internally.
+ * This is typically a property-based test that uses Testing::rcCheck() internally.
  * The number of iterations is controlled by the -n parameter.
  */
 class TestCase : public Test {
@@ -299,7 +312,7 @@ private:
 /**
  * A unit test that always runs exactly once.
  *
- * Unlike TestCase (which wraps rc::check()), UnitTest ignores the -n parameter
+ * Unlike TestCase (which wraps Testing::rcCheck()), UnitTest ignores the -n parameter
  * and runs its test function a single time. Use this for tests that don't
  * benefit from property-based testing (fixed inputs, code path verification).
  *

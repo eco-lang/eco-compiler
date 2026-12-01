@@ -23,18 +23,17 @@ namespace {
 //
 // The chunk length is read from chunk 0, which is full whenever there is more than one chunk.
 uint64_t jsonArrayAt(Custom* jarr, u32 i) {
-    auto& allocator = Allocator::instance();
-    ElmArray* top = static_cast<ElmArray*>(allocator.resolve(jarr->values[0].p));
+    ElmArray* top = static_cast<ElmArray*>(Allocator::resolveFast(jarr->values[0].p));
     if (jarr->ctor != CTOR_JSON_ARRAY_CHUNKED) return Export::encode(top->elements[i].p);
-    const u32 F = static_cast<ElmArray*>(allocator.resolve(top->elements[0].p))->length;
-    ElmArray* chunk = static_cast<ElmArray*>(allocator.resolve(top->elements[i / F].p));
+    const u32 F = static_cast<ElmArray*>(Allocator::resolveFast(top->elements[0].p))->length;
+    ElmArray* chunk = static_cast<ElmArray*>(Allocator::resolveFast(top->elements[i / F].p));
     return Export::encode(chunk->elements[i % F].p);
 }
 
 // Returns the number of elements of the decoder-family array `jarr`, chunked or not.
 u32 jsonArrayLength(Custom* jarr) {
     if (jarr->ctor == CTOR_JSON_ARRAY_CHUNKED) return static_cast<u32>(jarr->values[1].i);
-    return static_cast<ElmArray*>(Allocator::instance().resolve(jarr->values[0].p))->length;
+    return static_cast<ElmArray*>(Allocator::resolveFast(jarr->values[0].p))->length;
 }
 
 // Appends the `n` ASCII characters at `s` to `out`, one UTF-16 unit each.
