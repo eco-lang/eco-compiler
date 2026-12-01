@@ -1720,6 +1720,30 @@ Same source (the Phase 2 tree), cold, interleaved (wall s; parse/check/build s):
 - Runs: HSW1 64.76 / 64.33 / 64.34, MH14 63.14 / 64.23 / 63.93 s. Medians: parse/check/build 21.7 / 21.7 s,
   mono 23.9 / 23.7 s, MLIR 10.4 / 10.4 s, max RSS 6.90 / 6.83 GB.
 
+### str: the tree of 2026-12-01 (plans/direct-call-more-kernels.md, plans/string-native-slow-cases.md, plans/string-search-split-uncons.md): **regression check, single run: wall −2.16 s (−3.4 % vs hsw), FLAT-to-better; every phase down or flat; fixed point**
+
+| run | wall (s) | parse/check/build (s) | mono (s) | representation (s) | MLIR codegen (s) | GC time (s) | minor GC | major GC | promoted MiB | max RSS (kB) | out.mlir (B) | fixed point |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| r1 | 62.18 | 20.6 | 23.5 | 1.9 | 10.1 | 3.54 | 1644 | 8 | 7613 | 6808072 | 14093109 | same |
+| Δ vs hsw (HSW1 median, other session) | −2.16 (−3.4 %) | −1.1 | −0.4 | — | −0.3 | — | — | — | — | −92,792 (−1.3 %) | — | |
+
+- **What:** not a front-end step: the tree after DirectCall for more kernels and the two String rounds (`++`
+  ropes with leaf merging, run-by-run `==`/`compare` with a segment cursor, the parser reading ropes and slices
+  in place, `Just`/`Ok`/`Err` without `std::vector`, SIMD `forEachUnitMatch`, `split` spanning parts as ropes,
+  `uncons` in one nursery region and the `EcoUnconsFusion` pass). The compiler's Elm source is unchanged since
+  the 01:10 bootstrap: the candidate MLIR `ecoSTR.mlir`, compiled by the bootstrapped `build-kernel/bin/eco`
+  (untimed, cold `eco-stuff`), is byte-identical to that bootstrap's `eco-compiler-boot-2.mlir`. It was lowered by
+  today's `eco-boot-native` (runtime and backend with all the String work) to `eco-optSTR` and timed once under §2
+  (`ECO_MONO_ENGINE=solver ECO_MONO_LSS=1`, cold `eco-stuff`, `~/.eco/0.2.0/packages/registry.dat` touched).
+  **One timed run only, by request.**
+- **Checks:** rc 0, no `[gc-stats] SIG`, r1 equals `ecoSTR.mlir` (fixed point). `.ecot` 9,009,290 B.
+- **Verdict:** −2.16 s against hsw, inside the ~3 % session-to-session drift seen between rows measured on
+  different days, so FLAT-to-better: no regression from the String or DirectCall work. Every phase is at or below
+  hsw's medians (parse/check/build −1.1 s, mono −0.4 s, codegen −0.3 s) and RSS is −93 MB. The `EcoUnconsFusion`
+  census on the compiler was not taken; the compiler's String work (literal interning, `++` in name building,
+  `==` on names) is where the runtime changes could reach it. One run, no same-session control, so unattributed.
+- **Gates:** none run for this row; the full gate for the String plans is still owed.
+
 ## 6a. Batched end-of-series gates (run once each, after S8)
 
 - **G5 `TypedOptimizedCodecTest` (new):** 135/135 standard-suite modules round-trip the v2 codec
@@ -2042,3 +2066,4 @@ same-sitting control run, not the `ref` row's recorded wall. Details live in eac
 | mh13 | 62.37 | +0.08 | — | — | — | 6667388 | FLAT (spec half of the packed MonoType hash removed; vs R4B 62.29 same session) | r4b |
 | mh14 | 61.96 | −0.30 | — | — | — | 6676312 | FLAT, −0.5 % (no hash field on composite MonoTypes; mono 23.6 → 22.6 s; vs R4B 62.26 same session) | r4b |
 | hsw | 64.34 | +0.41 | — | — | — | 6900864 | KEPT (hashed-result-workers: self-compile flat vs MH14 63.93 same session, byte-identical; library workloads hashed-build -75.9 %, hashed-spine -11.7 %) | mh14 |
+| str | 62.18 | −2.16 | 1644 | 8 | 7613 | 6808072 | — (regression check, ONE run, across a moved tree: DirectCall more kernels + String rounds 1-2 (ropes with leaf merge, SegCursor ==, parser on ropes, SIMD search, split spanning ropes, uncons region + EcoUnconsFusion); FLAT-to-better, −3.4 % vs hsw (other session); parse/check/build 20.6 s (−1.1), mono 23.5 s (−0.4), codegen 10.1 s (−0.3), RSS −93 MB; Elm source unchanged, MLIR byte-identical to the bootstrap; fixed point) | hsw |
