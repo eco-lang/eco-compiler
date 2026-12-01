@@ -197,6 +197,46 @@ static uint8_t callUnaryMapClosureTyped(HPointer closureHP, uint64_t elem, uint8
     return resultKind;
 }
 
+// The DirectCall fast path of initialize, map and indexedMap (DirectCall.hpp): one closure called once
+// per element, with its kinds read once. Returns whether the results of `dc` can be stored as
+// `wantedKind` asks, and the kind each is stored in, in `storeKind`: the closure's own result kind
+// for `JsArray::kKeepElementKind`, otherwise `wantedKind`, from a result in that kind or boxed (then
+// unboxed). Any other combination takes the general path.
+static bool directResultFits(const Elm::DirectCall& dc, int wantedKind, uint8_t& storeKind) {
+    const uint32_t rk = dc.resultKind();
+    if (wantedKind == JsArray::kKeepElementKind) {
+        storeKind = static_cast<uint8_t>(rk);
+        return true;
+    }
+    if (rk == static_cast<uint32_t>(wantedKind) || rk == 0) {
+        storeKind = static_cast<uint8_t>(wantedKind);
+        return true;
+    }
+    return false;
+}
+
+// Writes the result word `word` of a DirectCall whose result kind is `rk` to `*slot` in kind
+// `storeKind` (`directResultFits`), unboxing a boxed result into a primitive `storeKind`.
+static void directResultToSlot(ResultSlot* slot, uint64_t word, uint32_t rk, uint8_t storeKind) {
+    if (rk == 0 && storeKind != 0) word = Elm::DirectCall::unbox(word, storeKind);
+    switch (storeKind) {
+        case 0: slot->p = Elm::HPtr::fromBits(word); break;
+        case 1: slot->i = static_cast<int64_t>(word); break;
+        case 2: std::memcpy(&slot->f, &word, sizeof(double)); break;
+        default: slot->c = static_cast<uint32_t>(word); break;
+    }
+}
+
+// Returns element `i` of the array `srcHP` names, of kind `srcKind`, as a call argument of kind
+// `argKind` (`srcKind` itself, or 0): raw for a primitive array passed raw, an encoded HPointer for a
+// boxed array, or a primitive element boxed (which allocates; the array is re-read through `srcHP`).
+static uint64_t directElementArg(HPointer srcHP, uint32_t i, uint32_t srcKind, uint32_t argKind) {
+    Unboxable u = static_cast<ElmArray*>(Allocator::instance().resolve(srcHP))->elements[i];
+    if (srcKind == 0) return Export::encode(u.p);
+    if (argKind == srcKind) return (srcKind == 3) ? (static_cast<uint64_t>(u.i) & 0xFFFFFFFFu) : static_cast<uint64_t>(u.i);
+    return Export::encode(alloc::boxElement(u, srcKind));
+}
+
 //===----------------------------------------------------------------------===//
 // The loops of initialize, map and indexedMap, shared by their forms. `wantedKind` is the slot kind every
 // result is stored in, or `JsArray::kKeepElementKind` for each closure result's own kind (see the
@@ -218,7 +258,20 @@ static HPtr initializeImpl(int64_t size, int64_t offset, HPtr closure, int wante
     auto& allocator = Allocator::instance();
 
     ResultSlot slot{};
-    for (int64_t i = 0; i < size; i++) {
+    bool direct = false;
+    {
+        Elm::DirectCall dc(&closureHP, 1);
+        uint8_t storeKind;
+        if (dc.ok() && dc.argKind(0) == 1 && directResultFits(dc, wantedKind, storeKind)) {
+            direct = true;
+            for (int64_t i = 0; i < size; i++) {
+                uint64_t args[1] = { static_cast<uint64_t>(offset + i) };
+                directResultToSlot(&slot, dc.call(args), dc.resultKind(), storeKind);
+                pushTypedResult(allocator.resolve(arr), slot, storeKind);
+            }
+        }
+    }
+    for (int64_t i = 0; !direct && i < size; i++) {
         uint8_t rk = callUnaryInitClosureTyped(closureHP, offset + i, &slot, wantedKind);
         void* arrObj = allocator.resolve(arr);
         pushTypedResult(arrObj, slot, rk);
@@ -257,7 +310,25 @@ static HPtr mapImpl(HPtr closure, HPtr array, bool indexed, int64_t offset, int 
     StackRootGuard loopRoots(&srcHP, &arr, &closureHP);
     alloc::BuilderGuard builderGuard(&arr);
     ResultSlot slot{};
-    for (uint32_t i = 0; i < len; i++) {
+    bool direct = false;
+    {
+        // The element goes in the array's own kind, or boxed when the closure takes it boxed; the
+        // index, for indexedMap, as a raw Int.
+        Elm::DirectCall dc(&closureHP, indexed ? 2 : 1);
+        const uint32_t ek = dc.ok() ? dc.argKind(indexed ? 1 : 0) : 0;
+        uint8_t storeKind;
+        if (dc.ok() && (!indexed || dc.argKind(0) == 1) && (ek == srcKind || ek == 0) &&
+            directResultFits(dc, wantedKind, storeKind)) {
+            direct = true;
+            for (uint32_t i = 0; i < len; i++) {
+                uint64_t elem = directElementArg(srcHP, i, srcKind, ek);
+                uint64_t args[2] = { indexed ? static_cast<uint64_t>(offset + i) : elem, elem };
+                directResultToSlot(&slot, dc.call(args), dc.resultKind(), storeKind);
+                pushTypedResult(allocator.resolve(arr), slot, storeKind);
+            }
+        }
+    }
+    for (uint32_t i = 0; !direct && i < len; i++) {
         ElmArray* src = static_cast<ElmArray*>(allocator.resolve(srcHP));
         // The element is passed in the array's kind: a raw Int, Float or Char is boxed by the runtime only
         // if the closure takes it boxed (REP_CLOSURE_002).

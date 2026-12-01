@@ -51,6 +51,7 @@ import DictAlgebra
 import DictKeys
 import DictOps
 import Dijkstra
+import DirectCallKernels
 import ExprParser
 import FannkuchRedux
 import HashCons
@@ -245,7 +246,19 @@ portableWorkloads =
     , Workload "string-search-rope-tiny-leaves" "String.indexes and contains on a 1 Mi-unit rope of 16,384 64-unit chunks, size rounds" StringSearch.benchRopeTinyLeaves 60 Nothing
     , Workload "string-html-scan" "indexes, split, startsWith and contains over a page of 8,000 elements built by ++, size rounds" StringSearch.benchHtmlScan 2 Nothing
     , Workload "string-slice-walk" "walk a 256 Ki-unit String by left/dropLeft, slice and uncons, size rounds" StringInPlace.benchSliceWalk 600 Nothing
-    , Workload "string-eq-mixed" "== and compare of a 1 Mi-unit text as a rope, UTF-8 and a slice, size rounds" StringInPlace.benchEqMixed 10 Nothing
+    , Workload "string-eq-mixed" "== and compare of a 1 Mi-unit text as a rope, UTF-8 and a slice, size rounds" StringInPlace.benchEqMixed 10 Nothing    , Workload "dc-string-map-filter" "String.map, filter, any and all over size * 1,000 characters" DirectCallKernels.benchStringMapFilter 3400 Nothing
+    , Workload "dc-array-map-int" "Array.initialize, map and indexedMap over size Ints" DirectCallKernels.benchArrayMapInt 1000000 Nothing
+    , Workload "dc-array-map-float" "Array.initialize, map and indexedMap over size Floats" DirectCallKernels.benchArrayMapFloat 1000000 Nothing
+    , Workload "dc-array-map-boxed" "Array.initialize, map and indexedMap over size records" DirectCallKernels.benchArrayMapBoxed 1000000 Nothing
+    , Workload "dc-sortwith" "List.sortWith on a record field of size records" DirectCallKernels.benchSortWith 200000 Nothing
+    , Workload "dc-sortby-int" "List.sortBy an Int field of size records" DirectCallKernels.benchSortByInt 280000 Nothing
+    , Workload "dc-sortby-float" "List.sortBy a Float field of size records" DirectCallKernels.benchSortByFloat 280000 Nothing
+    , Workload "dc-sortby-string" "List.sortBy a String field of size records" DirectCallKernels.benchSortByString 230000 Nothing
+    , Workload "dc-list-mapn" "List.map2, map3, map4 and map5 over size Ints" DirectCallKernels.benchListMapN 550000 Nothing
+    , Workload "dc-list-mapn-float" "List.map2, map3 and map5 over size Floats" DirectCallKernels.benchListMapNFloat 600000 Nothing
+    , Workload "dc-regex-replace" "Regex.replace with a function over size * 200 words" DirectCallKernels.benchRegexReplace 9000 Nothing
+    , Workload "dc-json-list-map5" "decode a 20,000-element list of 5-field objects with map5, size rounds" DirectCallKernels.benchJsonListMap5 18 Nothing
+    , Workload "dc-json-array-dict" "decode 20,000 pairs with dict (map2 ...) and array (map2 ...), size rounds" DirectCallKernels.benchJsonArrayDict 8 Nothing
     ]
 
 

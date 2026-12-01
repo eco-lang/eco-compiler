@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-11-30
-remaining: "gates (full, bootstrap, heap-validate) to confirm; JS kv-churn +12 % accepted for now"
+remaining: "full gate and bootstrap GREEN; AOT, JS-override, stress and heap-validate gates not run (stopped by the user); JS kv-churn +12 % accepted for now"
 ---
 
 # Retire eco/system's `JsArray2`; call elm/core's `JsArray` kernel directly

@@ -28,6 +28,7 @@
 // wraps in either conversion passes through.
 
 #include "../KernelExports.h"
+#include "../DirectCall.hpp"
 #include "../ExportHelpers.hpp"
 #include "List.hpp"
 #include "Utils.hpp"
@@ -272,6 +273,98 @@ constexpr int kKeepResultKind = -1;
 /// `wantedKind` (0 to 3), each closure result being asked for in it, or, for `kKeepResultKind`, the kind
 /// the closure returns, read once from its header.
 ///
+/// The DirectCall fast path of `kernelListMapN` (DirectCall.hpp): the closure, saturated by `n_args`
+/// arguments, is called through one `DirectCall` for every position. Returns false, having done
+/// nothing, when the closure does not fit it or its result cannot be stored in `resultKind` without
+/// boxing (a raw result for a boxed list); `kernelListMapN` then takes its general path.
+///
+/// Each element is passed in the kind the closure takes: raw from a cell of that kind, unboxed from a
+/// boxed cell, or boxed from a raw cell when the closure takes it boxed. Those boxings are done first,
+/// into the rooted `prebox`, and only then, after an allocation, are the elements read again, so that
+/// no allocation falls between reading them and the call. `lists`, `closureHP` and `prebox` are rooted
+/// before the `DirectCall` and popped after it. The results go into `results`, grown by doubling and,
+/// for a boxed result kind, Nil-filled past `count` and rooted whole above the `DirectCall`, its range
+/// pushed again (from `afterCall`) whenever it grows.
+static bool listMapNDirect(int n_args, HPointer* lists, HPointer& closureHP, uint8_t resultKind,
+                           HPointer& out) {
+    constexpr int kMaxArgs = 5;
+    auto& rs = Allocator::instance().getRootSet();
+
+    size_t saved = rs.stackRangePoint();
+    rs.pushStackRootRange(lists, n_args, /*hpointer_mask=*/~uint64_t(0));
+    rs.pushStackRootRange(&closureHP, 1, 1);
+    HPointer prebox[kMaxArgs];
+    for (int i = 0; i < kMaxArgs; ++i) prebox[i] = alloc::listNil();
+    rs.pushStackRootRange(prebox, kMaxArgs, /*hpointer_mask=*/~uint64_t(0));
+    std::vector<Unboxable> results;
+    size_t count = 0;
+    Unboxable nilSlot;
+    nilSlot.p = alloc::listNil();
+
+    bool fits = false;
+    {
+        Elm::DirectCall dc(&closureHP, static_cast<uint32_t>(n_args));
+        const uint32_t rc = dc.ok() ? dc.resultKind() : 0;
+        fits = dc.ok() && (rc == resultKind || (rc == 0 && resultKind != 0));
+        const size_t afterCall = rs.stackRangePoint();
+        uint32_t idxs[kMaxArgs] = {0};
+        ConsBits cb[kMaxArgs];
+        auto readAll = [&]() -> bool {
+            for (int i = 0; i < n_args; ++i)
+                if (!listCurrentAt(lists[i], idxs[i], cb[i])) return false;
+            return true;
+        };
+        while (fits && readAll()) {
+            bool boxed = false;
+            for (int i = 0; i < n_args; ++i) {
+                if (cb[i].kind != 0 && dc.argKind(static_cast<uint32_t>(i)) == 0) {
+                    prebox[i] = alloc::boxElement(cb[i].head, cb[i].kind);
+                    boxed = true;
+                }
+            }
+            if (boxed) readAll();   // current again after the boxings
+            uint64_t args[kMaxArgs];
+            for (int i = 0; i < n_args; ++i) {
+                const uint32_t ak = dc.argKind(static_cast<uint32_t>(i));
+                if (ak == 0) {
+                    args[i] = Export::encode(cb[i].kind == 0 ? cb[i].head.p : prebox[i]);
+                } else if (cb[i].kind == 0) {
+                    args[i] = Elm::DirectCall::unbox(Export::encode(cb[i].head.p), ak);
+                } else {
+                    args[i] = (ak == 3) ? cb[i].head.c : static_cast<uint64_t>(cb[i].head.i);
+                }
+            }
+            uint64_t r = dc.call(args);
+            if (rc == 0 && resultKind != 0) r = Elm::DirectCall::unbox(r, resultKind);
+            Unboxable v;
+            switch (resultKind) {
+                case 0: v.p = Export::decode(r); break;
+                case 3: v = alloc::unboxedChar(static_cast<uint32_t>(r)); break;
+                default: v.i = static_cast<int64_t>(r); break;
+            }
+            if (count == results.size()) {
+                results.resize(count < 16 ? 16 : 2 * count, nilSlot);
+                if (resultKind == 0) {
+                    rs.restoreStackRangePoint(afterCall);
+                    rs.pushStackRootRange(reinterpret_cast<HPointer*>(results.data()), results.size(),
+                                          /*hpointer_mask=*/~uint64_t(0));
+                }
+            }
+            results[count++] = v;
+            for (int i = 0; i < n_args; ++i) {
+                if (boxed) prebox[i] = alloc::listNil();
+                listStepAt(lists[i], idxs[i]);
+            }
+        }
+        // Shrinking keeps the buffer where it is, so its range stays valid for the build below.
+        results.resize(count);
+        if (fits) out = unboxableVectorToList(results, resultKind);
+        rs.restoreStackRangePoint(afterCall);
+    }
+    rs.restoreStackRangePoint(saved);
+    return fits;
+}
+
 /// `lists` and `closureHP` are rooted for the call and written to: each `lists[i]` is advanced along its
 /// list, and both are updated by any GC.
 HPointer kernelListMapN(int n_args, HPointer* lists, HPointer& closureHP, int wantedKind) {
@@ -296,6 +389,11 @@ HPointer kernelListMapN(int n_args, HPointer* lists, HPointer& closureHP, int wa
     const uint8_t resultKind =
         wantedKind == kKeepResultKind ? (saturates ? meta.result_kind : uint8_t{0})
                                       : static_cast<uint8_t>(wantedKind);
+
+    if (saturates) {
+        HPointer direct;
+        if (listMapNDirect(n_args, lists, closureHP, resultKind, direct)) return direct;
+    }
 
     std::vector<Unboxable> results;
 
@@ -758,27 +856,60 @@ HPtr Elm_Kernel_List_sortBy(HPtr closure, HPtr list) {
                           /*hpointer_mask=*/~uint64_t(0));
     rs.pushStackRootRange(&closureHP, 1, 1);
 
-    std::vector<HPointer> keys;
-    keys.reserve(elements.size());
-    for (size_t i = 0; i < elements.size(); ++i) {
-        HPtr cl = HPtr::fromBits(Export::encode(closureHP));
-        uint64_t k = callUnaryClosure(cl, Export::encode(elements[i]));
-        keys.push_back(Export::decode(k));
+    // `keys` has its final size from the start, Nil-filled (a constant, which a collection skips), so
+    // one root range covers it throughout.
+    const size_t n = elements.size();
+    std::vector<HPointer> keys(n, alloc::listNil());
+    rs.pushStackRootRange(keys.data(), n, /*hpointer_mask=*/~uint64_t(0));
 
-        // Pushed again to cover the new key; `keys` may also have reallocated.
-        rs.restoreStackRangePoint(saved);
-        rs.pushStackRootRange(elements.data(), elements.size(),
-                              /*hpointer_mask=*/~uint64_t(0));
-        rs.pushStackRootRange(&closureHP, 1, 1);
-        rs.pushStackRootRange(keys.data(), keys.size(),
-                              /*hpointer_mask=*/~uint64_t(0));
+    // The key of every element. Through DirectCall (DirectCall.hpp) when the key function fits it: each
+    // element is passed in the kind the function takes (unboxed from its boxed view when that kind is
+    // an Int, Float or Char), and an Int, Float or Char key comes back raw and is kept raw in `rawKeys`,
+    // `keyKind` saying which; otherwise every key is boxed, in `keys`.
+    std::vector<uint64_t> rawKeys;
+    uint32_t keyKind = 0;
+    bool direct = false;
+    {
+        Elm::DirectCall dc(&closureHP, 1);
+        if (dc.ok()) {
+            direct = true;
+            const uint32_t ak = dc.argKind(0);
+            keyKind = dc.resultKind();
+            if (keyKind != 0) rawKeys.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                uint64_t args[1] = { Elm::DirectCall::unbox(Export::encode(elements[i]), ak) };
+                uint64_t k = dc.call(args);
+                if (keyKind == 0) keys[i] = Export::decode(k);
+                else rawKeys[i] = k;
+            }
+        }
+    }
+    for (size_t i = 0; !direct && i < n; ++i) {
+        HPtr cl = HPtr::fromBits(Export::encode(closureHP));
+        keys[i] = Export::decode(callUnaryClosure(cl, Export::encode(elements[i])));
     }
 
     // Indices are sorted rather than the elements, and stably, so elements with equal keys keep their
-    // order. `Utils::compare` returns an embedded Order constant and does not allocate it.
-    std::vector<size_t> indices(elements.size());
+    // order. Raw keys are ordered as `Utils::compare` orders their boxed values: Ints signed, Floats by
+    // `Utils::compareFloat` (NaN above everything, -0.0 equal to 0.0), Chars by code point.
+    std::vector<size_t> indices(n);
     std::iota(indices.begin(), indices.end(), 0);
-    std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+    if (keyKind == 1) {
+        std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+            return static_cast<int64_t>(rawKeys[a]) < static_cast<int64_t>(rawKeys[b]);
+        });
+    } else if (keyKind == 2) {
+        std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+            double x, y;
+            std::memcpy(&x, &rawKeys[a], sizeof(x));
+            std::memcpy(&y, &rawKeys[b], sizeof(y));
+            return Utils::compareFloat(x, y) < 0;
+        });
+    } else if (keyKind == 3) {
+        std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+            return static_cast<uint32_t>(rawKeys[a]) < static_cast<uint32_t>(rawKeys[b]);
+        });
+    } else std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
         // A key may be an embedded constant, such as the empty String or `[]`, which `Allocator::resolve`
         // must not be given, so a constant key is passed as null. `Utils::cmp3` orders a null below any
         // non-null value except a String of length 0, which it equals.
@@ -822,7 +953,34 @@ HPtr Elm_Kernel_List_sortWith(HPtr closure, HPtr list) {
     // temporary buffer the root set cannot see, which a GC inside the comparator would leave stale.
     std::vector<size_t> indices(elements.size());
     std::iota(indices.begin(), indices.end(), 0);
-    std::stable_sort(indices.begin(), indices.end(),
+
+    // Through DirectCall (DirectCall.hpp) when the comparator fits it: each element is passed in the
+    // kind the comparator takes, unboxed from its boxed view when that is an Int, Float or Char. The
+    // Order comes back as its constant word. The DirectCall's root range is pushed after `saved`'s and
+    // popped before them; the comparator's own ranges nest inside it.
+    bool direct = false;
+    {
+        Elm::DirectCall dc(&closureHP, 2);
+        if (dc.ok() && dc.resultKind() == 0) {
+            direct = true;
+            const uint32_t ka = dc.argKind(0);
+            const uint32_t kb = dc.argKind(1);
+            std::stable_sort(indices.begin(), indices.end(), [&](size_t ia, size_t ib) {
+                // The copies passed to the closure are rooted too, since the call may move them.
+                HPointer aRoot = elements[ia];
+                HPointer bRoot = elements[ib];
+                size_t innerSaved = rs.stackRangePoint();
+                rs.pushStackRootRange(&aRoot, 1, 1);
+                rs.pushStackRootRange(&bRoot, 1, 1);
+                uint64_t args[2] = { Elm::DirectCall::unbox(Export::encode(aRoot), ka),
+                                     Elm::DirectCall::unbox(Export::encode(bRoot), kb) };
+                bool lt = eco_get_tag(HPtr::fromBits(dc.call(args))) == 0;  // LT means a < b
+                rs.restoreStackRangePoint(innerSaved);
+                return lt;
+            });
+        }
+    }
+    if (!direct) std::stable_sort(indices.begin(), indices.end(),
                      [&](size_t ia, size_t ib) {
         // The copies passed to the closure are rooted too, since the call may move them.
         HPointer aRoot = elements[ia];

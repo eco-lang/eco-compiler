@@ -1,6 +1,7 @@
 // DirectCall: one closure, called many times by a kernel that calls it once per element.
 //
-// Kernels such as String.foldl, List.map and List.foldl call the same closure for every element.
+// Kernels such as String.foldl and map, Array.foldl and map, List.sortBy and List.map2 call the same
+// closure for every element (plans/direct-call-more-kernels.md lists them all).
 // `eco_apply_closure_eval` works out on each call what `DirectCall` works out once: whether the
 // arguments exactly fill the closure, the kind of every slot, the result kind, which slots hold
 // pointers, and the root range for the argument array. Each call then calls the descriptor's

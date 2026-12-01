@@ -26,6 +26,7 @@ import DictAlgebra
 import DictKeys
 import DictOps
 import Dijkstra
+import DirectCallKernels
 import ExprParser
 import FannkuchRedux
 import Fasta
@@ -399,6 +400,45 @@ bench name =
 
         "string-eq-mixed" ->
             Just StringInPlace.benchEqMixed
+
+        "dc-string-map-filter" ->
+            Just DirectCallKernels.benchStringMapFilter
+
+        "dc-array-map-int" ->
+            Just DirectCallKernels.benchArrayMapInt
+
+        "dc-array-map-float" ->
+            Just DirectCallKernels.benchArrayMapFloat
+
+        "dc-array-map-boxed" ->
+            Just DirectCallKernels.benchArrayMapBoxed
+
+        "dc-sortwith" ->
+            Just DirectCallKernels.benchSortWith
+
+        "dc-sortby-int" ->
+            Just DirectCallKernels.benchSortByInt
+
+        "dc-sortby-float" ->
+            Just DirectCallKernels.benchSortByFloat
+
+        "dc-sortby-string" ->
+            Just DirectCallKernels.benchSortByString
+
+        "dc-list-mapn" ->
+            Just DirectCallKernels.benchListMapN
+
+        "dc-list-mapn-float" ->
+            Just DirectCallKernels.benchListMapNFloat
+
+        "dc-regex-replace" ->
+            Just DirectCallKernels.benchRegexReplace
+
+        "dc-json-list-map5" ->
+            Just DirectCallKernels.benchJsonListMap5
+
+        "dc-json-array-dict" ->
+            Just DirectCallKernels.benchJsonArrayDict
 
         _ ->
             Nothing

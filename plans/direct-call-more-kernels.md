@@ -1,6 +1,6 @@
 ---
-status: not-started
-updated: 2026-11-30
+status: done
+updated: 2026-12-01
 ---
 
 # Use `DirectCall` in more callback kernels
@@ -223,4 +223,104 @@ compared with elm/core's.
 
 ## 8. Results
 
-(Baseline from W0 and after-numbers per package, filled in as they land.)
+### Implementation notes (2026-11-30)
+
+- **W0:**
+  - Benchmarks: `examples/benchmarks/src/DirectCallKernels.elm` adds 13 workloads, `dc-*`, one per
+    candidate (and per key kind for sortBy, per element kind for Array, Int/Float for mapN). They are
+    sized to about 200 ms or more on the official compiler's JavaScript, and registered in both
+    `Bench.elm` and `ElmBench.elm`.
+  - `elm/regex` is added to both benchmark projects.
+  - The `DirectCall.hpp` header comment is fixed. No shared helpers were added: each package's fit
+    check is a few lines and differs per kernel.
+- **W1 (A):** `charCallFits` covers all four kernels: the Char goes raw, and the result is a Char
+  (raw, or a boxed `ElmChar` unboxed) or a Bool constant word.
+- **W2 (B):**
+  - `directResultFits`, `directResultToSlot` and `directElementArg` serve `initializeImpl` and
+    `mapImpl`.
+  - The builder array and `pushTypedResult` are unchanged.
+  - A primitive element going to a boxed slot is boxed per element, rather than falling back.
+- **W3 (C):** the comparator's `aRoot`/`bRoot` ranges are kept, as §3 says.
+- **W4+W5 (D1, D2):**
+  - `keys` is sized up front, Nil-filled, and rooted once; the per-call re-push is gone.
+  - Raw keys use `Utils::compareFloat` for Floats, so NaN and `-0.0` order as `Utils::compare` does.
+- **W6 (E):**
+  - Done as `listMapNDirect`, tried first by `kernelListMapN` for a saturating closure.
+  - It counts the shortest list first, so the results vector never reallocates and is rooted
+    once. That avoids the general path's per-element restore-and-re-push, which would pop the
+    `DirectCall`'s range.
+  - Boxings go into a rooted `prebox` array before the other elements are read.
+- **W7 (F): dropped.**
+  - The baseline profile of `dc-regex-replace` (`perf`, native) shows `eco_apply_closure_eval` +
+    `eco_apply_closure` at 3.8 % of samples, under the 10 % bar.
+  - The time is in String appends, allocation and the regex engine.
+- **W8 (G): built, measured, dropped.**
+  - Implemented as `HoistedCallback`, an RAII object that roots the element decoder's callback and
+    holds its `DirectCall`.
+  - Interleaved re-runs (3 × 21 samples, old and new binaries) gave `dc-json-list-map5` −1.0 % and
+    `dc-json-array-dict` −1.6 %. That is under §3's 5 % keep rule: the JSON tree walk dominates.
+  - `JsonExports.cpp` is restored byte for byte (its sha256 is the pre-plan pin again) and
+    re-audited as a revert. The JSON test cases stay, as checks of the general path. The notes below
+    describe the dropped design, for the record:
+  - The key-value and array loops restore their root stacks to a saved point on every iteration and
+    early return. The object is therefore made **before** that saved point, so its range lies below
+    every restore.
+  - `applyCallback` replaces the four `eco_apply_closure` sites.
+- **Licences:** the four kernel files are re-audited, with 89 lines: 15 describe the new application
+  paths, the rest are "lines move".
+- **Tests:** where they live differs from §6.
+  - The JS-vs-native cases are `test/elm-conformance/src/DirectCallKernelsTest.elm`. That suite's
+    CHECK lines are recorded from the JavaScript backend, and it runs on both the native and the JS
+    runner. It covers every kind, captures, partial application and curried stages (the fallback),
+    17 captures (the fallback), stability, `-0.0`/`0.0`, a NaN agreement check, and the JSON
+    list/array/dict/andThen/map5/failure/nested cases.
+  - The GC case is `test/stress-elm/src/DirectCallKernels.elm`: every converted kernel with a
+    callback that allocates per call, run by the stress gate under
+    `heap-config-gc-pressure.json` (466 minors in a targeted run).
+  - `test/elm-core` cannot set a heap config, so it is not used.
+  - The `DirectCall` paths are off in `ECO_HEAP_VALIDATE` builds (`ok()` is false), so the
+    heap-validate gate checks only the fallbacks.
+
+### Measurements (2026-11-30/12-01)
+
+- **Protocol:**
+  - Full `examples/benchmarks` run (`run.mjs`, 3 warm-up + 11 timed runs per process) before and
+    after: `local-dev/pre-direct-call-bench.json` and `local-dev/post-direct-call-bench.json`. The
+    post file is the final code, with E reworked and G reverted; the first after-run is kept in
+    `local-dev/direct-call/post-first-run-withG.json`.
+  - One cold self-compile per arm (`benchmarks/fe-opt-loop.md` Phase 2, C++-only step): one compiler
+    MLIR, `ecoDC.mlir`, lowered against the old runtime (`eco-optDCB`) and the new one
+    (`eco-optDCA`). Logs are in `local-dev/direct-call/runs/`.
+
+Native medians, ms (eco-native column):
+
+| Workload | Before | After | Change |
+|---|---|---|---|
+| `sort` (`List.sort` = `sortBy identity`) | 290 | 92 | −68 % |
+| `shuffle-sort` | 159 | 96 | −40 % |
+| `kernel-callbacks` | 122 | 55 | −55 % |
+| `string-callbacks` | 162 | 136 | −16 % |
+| `dc-string-map-filter` (A) | 143 | 68 | −52 % |
+| `dc-array-map-int` / `-float` / `-boxed` (B) | 78 / 80 / 112 | 64 / 69 / 83 | −18 / −14 / −26 % |
+| `dc-sortwith` (C) | 169 | 123 | −27 % |
+| `dc-sortby-int` / `-float` (D1+D2) | 141 / 137 | 76 / 79 | −46 / −42 % |
+| `dc-sortby-string` (D1; boxed keys) | 146 | 144 | −1 % |
+| `dc-list-mapn` / `-float` (E) | 124 / 108 | 104 / 89 | −16 / −18 % |
+| `dc-regex-replace` (F, not built) | 414 | 415 | 0 % |
+| `dc-json-list-map5` / `-array-dict` (G, reverted) | 786 / 305 | 767 / 310 | noise |
+
+- **The other 126 workloads:** median change 0.0 %, 116 of them within ±5 %. The outliers are
+  `nbody` +18 % (33 → 39 ms), `sudoku` −18 %, `string-search-contains-flat` −8 % and
+  `string-html-scan` +7 %. Interleaved re-runs of the before and after binaries show the same kind
+  of shift on workloads that call none of these kernels (`fib` −14 %), so these are code layout, not
+  the change.
+- **JS:** unchanged, since the change is C++ only.
+- **Self-compile (cold, wall):** before 62.35 s; after 62.40 s with the first build and 63.14 s with
+  the final one; same-session controls of the before compiler 62.08 s and 62.82 s. Flat, and the
+  output MLIR is byte-identical. The compiler's own kernel use (sortBy and the like on small
+  collections) does not show at this scale.
+
+
+Full gate, 2026-12-01, green: `full` (conformance 37/37), elm-tests 22,249/0, bootstrap, AOT 280/0,
+kernel overrides 31/0, GC-pressure stress 115/0; heap-validate unit 3,207/0, E2E 3,207/0, stress
+115/0 (the six `[heap-validate]` lines are the negative-control unit tests, as in earlier gates).

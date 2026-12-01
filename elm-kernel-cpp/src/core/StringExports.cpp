@@ -224,6 +224,13 @@ static bool foldCallFits(const Elm::DirectCall& dc, uint32_t& accKind) {
     return true;
 }
 
+// Whether a `Char -> b` closure can be called through `dc` with its Char unboxed: then each call
+// takes one register argument, and its result comes back in `dc.resultKind()` (a Char raw or boxed,
+// a Bool always as its True/False constant word).
+static bool charCallFits(const Elm::DirectCall& dc) {
+    return dc.ok() && dc.argKind(0) == 3;
+}
+
 // A copy of the UTF-16 units of the String `str`, of any form, empty for null. The copy is C++
 // memory, outside the collected heap, so closures called while it is walked may allocate without
 // invalidating it. A UTF-8 form's bytes are ASCII, so each is copied as one unit.
@@ -299,6 +306,18 @@ HPtr Elm_Kernel_String_map(HPtr closure, HPtr str) {
     std::vector<u16> result;
     result.reserve(chars.size());
     const size_t n = chars.size();
+    {
+        Elm::DirectCall dc(&closureHP, 1);
+        if (charCallFits(dc) && (dc.resultKind() == 3 || dc.resultKind() == 0)) {
+            const uint32_t rk = dc.resultKind();
+            for (size_t i = 0; i < n;) {
+                uint64_t args[1] = { Elm::StringOps::nextCodePoint(chars.data(), n, i) };
+                uint64_t r = Elm::DirectCall::unbox(dc.call(args), rk == 0 ? 3 : 0);
+                Elm::StringOps::appendCodePoint(result, static_cast<uint32_t>(r));
+            }
+            return materializeString(result);
+        }
+    }
     for (size_t i = 0; i < n;) {
         uint32_t c = Elm::StringOps::nextCodePoint(chars.data(), n, i);
         HPtr cl = HPtr::fromBits(Export::encode(closureHP));
@@ -319,6 +338,18 @@ HPtr Elm_Kernel_String_filter(HPtr closure, HPtr str) {
     std::vector<u16> result;
     result.reserve(chars.size());
     const size_t n = chars.size();
+    {
+        Elm::DirectCall dc(&closureHP, 1);
+        if (charCallFits(dc)) {
+            for (size_t i = 0; i < n;) {
+                size_t start = i;
+                uint64_t args[1] = { Elm::StringOps::nextCodePoint(chars.data(), n, i) };
+                if (Export::decodeBoxedBool(dc.call(args)))
+                    result.insert(result.end(), chars.data() + start, chars.data() + i);
+            }
+            return materializeString(result);
+        }
+    }
     for (size_t i = 0; i < n;) {
         size_t start = i;
         uint32_t c = Elm::StringOps::nextCodePoint(chars.data(), n, i);
@@ -340,6 +371,16 @@ HPtr Elm_Kernel_String_any(HPtr closure, HPtr str) {
     Elm::StackRootGuard closureRoot(&closureHP);
 
     const size_t n = chars.size();
+    {
+        Elm::DirectCall dc(&closureHP, 1);
+        if (charCallFits(dc)) {
+            for (size_t i = 0; i < n;) {
+                uint64_t args[1] = { Elm::StringOps::nextCodePoint(chars.data(), n, i) };
+                if (Export::decodeBoxedBool(dc.call(args))) return HPtr::fromBits(Export::encodeBoxedBool(true));
+            }
+            return HPtr::fromBits(Export::encodeBoxedBool(false));
+        }
+    }
     for (size_t i = 0; i < n;) {
         uint32_t c = Elm::StringOps::nextCodePoint(chars.data(), n, i);
         HPtr cl = HPtr::fromBits(Export::encode(closureHP));
@@ -360,6 +401,16 @@ HPtr Elm_Kernel_String_all(HPtr closure, HPtr str) {
     Elm::StackRootGuard closureRoot(&closureHP);
 
     const size_t n = chars.size();
+    {
+        Elm::DirectCall dc(&closureHP, 1);
+        if (charCallFits(dc)) {
+            for (size_t i = 0; i < n;) {
+                uint64_t args[1] = { Elm::StringOps::nextCodePoint(chars.data(), n, i) };
+                if (!Export::decodeBoxedBool(dc.call(args))) return HPtr::fromBits(Export::encodeBoxedBool(false));
+            }
+            return HPtr::fromBits(Export::encodeBoxedBool(true));
+        }
+    }
     for (size_t i = 0; i < n;) {
         uint32_t c = Elm::StringOps::nextCodePoint(chars.data(), n, i);
         HPtr cl = HPtr::fromBits(Export::encode(closureHP));
