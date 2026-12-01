@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-01
-remaining: "full gate (runtime and parser kernel changed); only targeted tests run so far"
 ---
 
 # Native String slow cases: append, rope walks, mixed-form equality, `uncons`

@@ -1744,6 +1744,23 @@ Same source (the Phase 2 tree), cold, interleaved (wall s; parse/check/build s):
   `==` on names) is where the runtime changes could reach it. One run, no same-session control, so unattributed.
 - **Gates:** none run for this row; the full gate for the String plans is still owed.
 
+### rf: `resolveFast` across the kernels and runtime, and the `Testing::rcCheck` harness fix (resolve-fast-follow-up.md, 2026-12-01): **regression check, single run: wall −0.47 s (−0.8 % vs str), FLAT; fixed point**
+
+| run | wall (s) | parse/check/build (s) | mono (s) | representation (s) | MLIR codegen (s) | GC time (s) | minor GC | major GC | promoted MiB | max RSS (kB) | out.mlir (B) | fixed point |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| r1 | 61.71 | 20.1 | 23.7 | 1.9 | 10.0 | 3.50 | 1645 | 8 | 7602 | 6733064 | 14093109 | same |
+| Δ vs str (one run each, same day) | −0.47 (−0.8 %) | −0.5 | +0.2 | 0.0 | −0.1 | −0.04 | +1 | 0 | −11 | −75,008 (−1.1 %) | 0 | |
+
+- **What:** a runtime-only change. `Allocator::resolveFast` calls `resolve` when `ECO_HEAP_VALIDATE` is on, and the
+  kernels (209 calls) and runtime (126) call `resolveFast` in place of `resolve`; the collector's stack-map scan
+  keeps `resolve`. The compiler's Elm source is unchanged: `ecoRF.mlir` (compiled by `build-kernel/bin/eco`, untimed,
+  cold `eco-stuff`) is byte-identical to `ecoSTR.mlir`, so the arms differ only in the runtime `eco-boot-native`
+  linked. Timed once under §2. **One timed run only, by request.**
+- **Checks:** rc 0, no `[gc-stats] SIG`, r1 equals `ecoRF.mlir` (fixed point). `.ecot` 9,009,290 B (identical to str).
+- **Verdict:** −0.47 s, inside one run's noise: **FLAT.** The saved call per resolve does not show at the
+  self-compile's scale (most of its time is compiled Elm code, not kernel or runtime calls); GC counters and the
+  phase split are unchanged within 0.5 s, RSS −75 MB.
+
 ## 6a. Batched end-of-series gates (run once each, after S8)
 
 - **G5 `TypedOptimizedCodecTest` (new):** 135/135 standard-suite modules round-trip the v2 codec
@@ -2067,3 +2084,4 @@ same-sitting control run, not the `ref` row's recorded wall. Details live in eac
 | mh14 | 61.96 | −0.30 | — | — | — | 6676312 | FLAT, −0.5 % (no hash field on composite MonoTypes; mono 23.6 → 22.6 s; vs R4B 62.26 same session) | r4b |
 | hsw | 64.34 | +0.41 | — | — | — | 6900864 | KEPT (hashed-result-workers: self-compile flat vs MH14 63.93 same session, byte-identical; library workloads hashed-build -75.9 %, hashed-spine -11.7 %) | mh14 |
 | str | 62.18 | −2.16 | 1644 | 8 | 7613 | 6808072 | — (regression check, ONE run, across a moved tree: DirectCall more kernels + String rounds 1-2 (ropes with leaf merge, SegCursor ==, parser on ropes, SIMD search, split spanning ropes, uncons region + EcoUnconsFusion); FLAT-to-better, −3.4 % vs hsw (other session); parse/check/build 20.6 s (−1.1), mono 23.5 s (−0.4), codegen 10.1 s (−0.3), RSS −93 MB; Elm source unchanged, MLIR byte-identical to the bootstrap; fixed point) | hsw |
+| rf | 61.71 | −0.47 | 1645 | 8 | 7602 | 6733064 | — (regression check, ONE run: resolveFast in all kernels and runtime (335 calls; validate builds route it to resolve) + Testing::rcCheck harness fix; FLAT, −0.8 % vs str same day; parse/check/build 20.1 s, mono 23.7 s, codegen 10.0 s; Elm source unchanged, MLIR identical to ecoSTR; fixed point) | str |

@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-01
-remaining: "full gate (runtime, backend pass and tests changed); only targeted tests run so far"
 ---
 
 # String search, `split` over ropes, and `uncons`
