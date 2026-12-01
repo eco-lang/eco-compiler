@@ -62,6 +62,11 @@
 #include <iomanip>
 #include <utility>
 #include <vector>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace Elm {
 namespace StringOps {
@@ -774,59 +779,6 @@ inline decltype(auto) withUnitRuns(const UnitRun& h, const UnitRun& n, F&& f) {
     return f(h.wide, n.wide);
 }
 
-// Calls `onMatch(i)` for each index `i` at which the `nn` units of `nd` occur in the `hn` units of
-// `h`, in increasing order, and stops early when it returns false. Units compare by value, so an
-// ASCII byte matches the UTF-16 unit of the same value. With `overlapping` the search resumes one
-// unit after a match, otherwise after its end. `nn` must be positive.
-//
-// A needle of 4 or more units is found with Boyer-Moore-Horspool, its skip table indexed by a unit's
-// low byte; a shorter one by scanning for its first unit, with memchr over bytes. Neither allocates.
-template <class H, class N, class F>
-inline void forEachUnitMatch(const H* h, size_t hn, const N* nd, size_t nn, bool overlapping,
-                             F&& onMatch) {
-    if (nn == 0 || nn > hn) return;
-    const size_t step = overlapping ? 1 : nn;
-    if (nn >= 4) {
-        u32 skip[256];
-        for (u32 i = 0; i < 256; ++i) skip[i] = static_cast<u32>(nn);
-        for (size_t i = 0; i + 1 < nn; ++i) skip[nd[i] & 0xFF] = static_cast<u32>(nn - 1 - i);
-        size_t i = 0;
-        while (i + nn <= hn) {
-            size_t j = nn;
-            while (j > 0 && static_cast<u16>(h[i + j - 1]) == static_cast<u16>(nd[j - 1])) --j;
-            if (j == 0) {
-                if (!onMatch(i)) return;
-                i += step;
-            } else {
-                i += skip[h[i + nn - 1] & 0xFF];
-            }
-        }
-        return;
-    }
-    const u16 first = static_cast<u16>(nd[0]);
-    const size_t last = hn - nn;
-    size_t i = 0;
-    while (i <= last) {
-        if constexpr (sizeof(H) == 1) {
-            if (first >= 0x80) return;  // An ASCII haystack has no such unit.
-            const void* hit = std::memchr(h + i, first, last - i + 1);
-            if (!hit) return;
-            i = static_cast<size_t>(static_cast<const H*>(hit) - h);
-        } else {
-            while (i <= last && h[i] != first) ++i;
-            if (i > last) return;
-        }
-        size_t j = 1;
-        while (j < nn && static_cast<u16>(h[i + j]) == static_cast<u16>(nd[j])) ++j;
-        if (j == nn) {
-            if (!onMatch(i)) return;
-            i += step;
-        } else {
-            ++i;
-        }
-    }
-}
-
 // Returns whether the `n` units at `a` equal those at `b`, units compared by value.
 template <class A, class B>
 inline bool unitsEqual(const A* a, const B* b, size_t n) {
@@ -836,6 +788,144 @@ inline bool unitsEqual(const A* a, const B* b, size_t n) {
         for (size_t i = 0; i < n; ++i)
             if (static_cast<u16>(a[i]) != static_cast<u16>(b[i])) return false;
         return true;
+    }
+}
+
+namespace unit_search {
+
+// The candidate filter of `forEachUnitMatch`, `kBlock` haystack positions at a time:
+// `candidates<One>(h, off, first, last)` marks each k in [0, kBlock) where h[k] == first and
+// h[k + off] == last, reading h[0 .. kBlock + off); with `One` (a one-unit needle, `off` 0) it tests
+// `first` alone. Position k is the group of `kBits` bits from bit k * kBits: one bit on SSE2, a nibble
+// on NEON, which has no movemask. SSE2 is part of x86-64, so it needs no dispatch.
+#if defined(__SSE2__) || defined(_M_X64)
+#define ECO_UNIT_SEARCH_SIMD 1
+constexpr unsigned kBits = 1;
+constexpr size_t kBlock = 64;
+template <bool One>
+inline u64 candidates(const u8* h, size_t off, u16 first, u16 last) {
+    const __m128i f = _mm_set1_epi8(static_cast<char>(first));
+    const __m128i l = _mm_set1_epi8(static_cast<char>(last));
+    auto at = [](const u8* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); };
+    u64 m = 0;
+    for (unsigned j = 0; j < 4; ++j) {
+        __m128i c = _mm_cmpeq_epi8(at(h + 16 * j), f);
+        if constexpr (!One) c = _mm_and_si128(c, _mm_cmpeq_epi8(at(h + off + 16 * j), l));
+        m |= static_cast<u64>(static_cast<u32>(_mm_movemask_epi8(c))) << (16 * j);
+    }
+    return m;
+}
+template <bool One>
+inline u64 candidates(const u16* h, size_t off, u16 first, u16 last) {
+    const __m128i f = _mm_set1_epi16(static_cast<short>(first));
+    const __m128i l = _mm_set1_epi16(static_cast<short>(last));
+    auto at = [](const u16* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); };
+    auto eight = [&](const u16* p) {
+        __m128i c = _mm_cmpeq_epi16(at(p), f);
+        if constexpr (!One) c = _mm_and_si128(c, _mm_cmpeq_epi16(at(p + off), l));
+        return c;
+    };
+    u64 m = 0;
+    for (unsigned j = 0; j < 4; ++j) {
+        // Each lane is 0 or -1, which the signed saturating pack keeps as one byte.
+        const __m128i c = _mm_packs_epi16(eight(h + 16 * j), eight(h + 16 * j + 8));
+        m |= static_cast<u64>(static_cast<u32>(_mm_movemask_epi8(c))) << (16 * j);
+    }
+    return m;
+}
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+#define ECO_UNIT_SEARCH_SIMD 1
+constexpr unsigned kBits = 4;
+constexpr size_t kBlock = 16;
+inline u64 nibbles(uint8x16_t m) {
+    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0);
+}
+template <bool One>
+inline u64 candidates(const u8* h, size_t off, u16 first, u16 last) {
+    uint8x16_t c = vceqq_u8(vld1q_u8(h), vdupq_n_u8(static_cast<u8>(first)));
+    if constexpr (!One) c = vandq_u8(c, vceqq_u8(vld1q_u8(h + off), vdupq_n_u8(static_cast<u8>(last))));
+    return nibbles(c);
+}
+template <bool One>
+inline u64 candidates(const u16* h, size_t off, u16 first, u16 last) {
+    const uint16x8_t f = vdupq_n_u16(first), l = vdupq_n_u16(last);
+    uint16x8_t lo = vceqq_u16(vld1q_u16(h), f), hi = vceqq_u16(vld1q_u16(h + 8), f);
+    if constexpr (!One) {
+        lo = vandq_u16(lo, vceqq_u16(vld1q_u16(h + off), l));
+        hi = vandq_u16(hi, vceqq_u16(vld1q_u16(h + off + 8), l));
+    }
+    return nibbles(vcombine_u8(vmovn_u16(lo), vmovn_u16(hi)));
+}
+#endif
+
+}  // namespace unit_search
+
+// Calls `onMatch(i)` for each index `i` at which the `nn` units of `nd` occur in the `hn` units of
+// `h`, in increasing order, and stops early when it returns false. Units compare by value, so an
+// ASCII byte matches the UTF-16 unit of the same value. With `overlapping` the search resumes one
+// unit after a match, otherwise after its end. `nn` must be positive.
+//
+// A needle of any length is found by testing its first and last units together, 16 haystack
+// positions at a time (`unit_search::candidates`, SSE2 or NEON), and comparing the units between
+// only at a position where both match; a scalar loop does the positions a block cannot cover, and
+// all of them where there is no SIMD. Nothing allocates.
+template <class H, class N, class F>
+inline void forEachUnitMatch(const H* h, size_t hn, const N* nd, size_t nn, bool overlapping,
+                             F&& onMatch) {
+    if (nn == 0 || nn > hn) return;
+    const size_t step = overlapping ? 1 : nn;
+    const u16 first = static_cast<u16>(nd[0]);
+    const u16 lastUnit = static_cast<u16>(nd[nn - 1]);
+    if constexpr (sizeof(H) == 1) {
+        if (first >= 0x80 || lastUnit >= 0x80) return;  // An ASCII haystack has no such unit.
+    }
+    const size_t off = nn - 1;
+    const size_t lastStart = hn - nn;
+    auto middleMatches = [&](size_t p) { return nn <= 2 || unitsEqual(h + p + 1, nd + 1, nn - 2); };
+    size_t i = 0;     // The next position to test.
+    size_t next = 0;  // The earliest position a match may start at.
+    if constexpr (sizeof(H) == 1) {
+        // One byte: the C library's memchr, which is vectorized more widely than the block below.
+        if (nn == 1) {
+            while (i <= lastStart) {
+                const void* hit = std::memchr(h + i, first, lastStart - i + 1);
+                if (!hit) return;
+                i = static_cast<size_t>(static_cast<const H*>(hit) - h);
+                if (!onMatch(i)) return;
+                i += 1;
+            }
+            return;
+        }
+    }
+#ifdef ECO_UNIT_SEARCH_SIMD
+    auto blocks = [&](auto one) {
+        constexpr bool One = decltype(one)::value;
+        constexpr unsigned B = unit_search::kBits;
+        constexpr size_t W = unit_search::kBlock;
+        constexpr u64 group = (u64{1} << B) - 1;
+        while (i + W - 1 <= lastStart) {
+            const size_t base = i;
+            u64 m = unit_search::candidates<One>(h + base, off, first, lastUnit);
+            i += W;
+            while (m != 0) {
+                const unsigned k = static_cast<unsigned>(__builtin_ctzll(m)) / B;
+                m &= ~(group << (k * B));
+                const size_t p = base + k;
+                if (p < next || !middleMatches(p)) continue;
+                if (!onMatch(p)) return false;
+                next = p + step;
+            }
+            if (next > i) i = next;
+        }
+        return true;
+    };
+    if (!(nn == 1 ? blocks(std::true_type{}) : blocks(std::false_type{}))) return;
+#endif
+    for (i = std::max(i, next); i <= lastStart; ++i) {
+        if (static_cast<u16>(h[i]) != first || static_cast<u16>(h[i + off]) != lastUnit || !middleMatches(i))
+            continue;
+        if (!onMatch(i)) return;
+        i += step - 1;
     }
 }
 
@@ -1772,6 +1862,13 @@ inline HPointer cons(u32 c, void* str) {
 // of each `rest` in turn does not copy the String each time. For a rope, `rest` is what `slice`
 // gives. A GC point.
 HPointer uncons(void* str);
+
+// The parts of `uncons` for compiled code that reads them without the `Maybe` and the tuple
+// (EcoUnconsFusion, plans/string-search-split-uncons.md F3b): `unconsChar` is the first code point
+// of `str`, or -1 when `str` is empty, and does not allocate; `unconsRest` is the rest `uncons` gives
+// (the Empty constant when there is none), and is a GC point.
+int32_t unconsChar(void* str);
+HPointer unconsRest(void* str);
 
 // ============================================================================
 // Higher-Order Operations

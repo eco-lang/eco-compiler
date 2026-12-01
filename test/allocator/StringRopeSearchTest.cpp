@@ -285,6 +285,67 @@ void test_segmented_search_differential() {
     std::cout << "    segmented search: " << cases << " cases\n";
 }
 
+// forEachUnitMatch over one run, against the oracle: haystacks of 0 to 300 units (so matches fall at
+// every position of a 16-unit block, across block edges and in the scalar tail), of both widths,
+// needles of both widths and of 1 to 40 units, with a needle unit at or above 0x80 against a byte
+// haystack too.
+void test_run_search_differential() {
+    Gen g(kSeed + 3);
+    size_t cases = 0;
+    for (int round = 0; cases < 200000; ++round) {
+        const bool wide = g.chance(50);
+        std::u16string text = g.piece(g.below(301), wide);
+        for (int k = 0; k < 20; ++k, ++cases) {
+            std::u16string nt;
+            const size_t len = 1 + (g.chance(80) ? g.below(6) : g.below(40));
+            if (!text.empty() && g.chance(70)) {
+                const size_t at = g.below(text.size());
+                nt = text.substr(at, len);
+            } else {
+                nt = g.piece(len, g.chance(20));
+            }
+            if (nt.empty()) continue;
+            const bool overlapping = g.chance(50);
+            const size_t limit = g.chance(20) ? 1 + g.below(3) : SIZE_MAX;
+            std::vector<size_t> want = naive(text, nt, overlapping, limit);
+            std::vector<size_t> got;
+            auto onMatch = [&](size_t i) {
+                got.push_back(i);
+                return got.size() < limit;
+            };
+            const std::string hb = bytesOf(text), nb = bytesOf(nt);
+            const auto* hw = reinterpret_cast<const u16*>(text.data());
+            const auto* nw = reinterpret_cast<const u16*>(nt.data());
+            const auto* h8 = reinterpret_cast<const u8*>(hb.data());
+            const auto* n8 = reinterpret_cast<const u8*>(nb.data());
+            const bool hAscii = isAscii(text), nAscii = isAscii(nt);
+            auto check = [&](const char* forms) {
+                if (got != want)
+                    TEST_FAIL(std::string("forEachUnitMatch ") + forms + " (seed " + std::to_string(kSeed + 3) +
+                              ", round " + std::to_string(round) + ", case " + std::to_string(k) +
+                              ", needle length " + std::to_string(nt.size()) +
+                              (overlapping ? ", overlapping" : "") + "): got " + show(got) + ", want " + show(want));
+                got.clear();
+            };
+            StringOps::forEachUnitMatch(hw, text.size(), nw, nt.size(), overlapping, onMatch);
+            check("u16 in u16");
+            if (nAscii) {
+                StringOps::forEachUnitMatch(hw, text.size(), n8, nt.size(), overlapping, onMatch);
+                check("u8 in u16");
+            }
+            if (hAscii) {
+                StringOps::forEachUnitMatch(h8, text.size(), nw, nt.size(), overlapping, onMatch);
+                check("u16 in u8");
+            }
+            if (hAscii && nAscii) {
+                StringOps::forEachUnitMatch(h8, text.size(), n8, nt.size(), overlapping, onMatch);
+                check("u8 in u8");
+            }
+        }
+    }
+    std::cout << "    run search: " << cases << " cases\n";
+}
+
 std::vector<i64> intList(HPointer list) {
     std::vector<i64> out;
     for (alloc::ListCursor c(list); !c.done(); c.next()) {
@@ -375,6 +436,9 @@ void registerStringRopeSearchTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase(
         "forEachUnitMatchSegmented finds what a search of the flattened text finds (100,000 cases)",
         test_segmented_search_differential));
+    suite.add(Testing::TestCase(
+        "forEachUnitMatch finds what a naive search finds, in every pairing of widths (200,000 cases)",
+        test_run_search_differential));
     suite.add(Testing::TestCase("contains, indexes, split, startsWith, endsWith and slice on ropes agree with the text",
                                 test_operations_on_ropes));
 }

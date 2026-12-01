@@ -52,6 +52,11 @@ std::unique_ptr<mlir::Pass> createEcoPAPSimplifyPass();
 // must run before the pass from createUndefinedFunctionPass.
 std::unique_ptr<mlir::Pass> createEcoCompareCaseRewritePass();
 
+// Creates a pass that rewrites a `String.uncons` call whose result is only tag-tested and projected into
+// `eco_string_uncons_char` and `eco_string_uncons_rest` calls, so its Maybe and tuple are never built. It
+// declares those two functions, so it must run before the pass from createUndefinedFunctionPass.
+std::unique_ptr<mlir::Pass> createEcoUnconsFusionPass();
+
 // ========== Stage 2: Eco -> Standard MLIR (scf) ==========
 // Eligible eco.case/eco.joinpoint become scf ops. No cf is produced here: cf
 // first appears in Stage 3 (EcoToLLVM's control-flow patterns, and the scf->cf

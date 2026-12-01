@@ -633,6 +633,16 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
                 llvm::orc::ExecutorAddr::fromPtr(&eco_validate_nursery_hptr_bits),
                 llvm::JITSymbolFlags::Exported);
 
+        // String.uncons without its Maybe (EcoUnconsFusion).
+        symbolMap[interner("eco_string_uncons_char")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_uncons_char),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_uncons_rest")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_uncons_rest),
+                llvm::JITSymbolFlags::Exported);
+
         // Constructor tag extraction (handles both heap objects and embedded constants).
         symbolMap[interner("eco_get_tag")] =
             llvm::orc::ExecutorSymbolDef(

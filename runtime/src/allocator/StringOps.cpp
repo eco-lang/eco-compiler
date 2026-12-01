@@ -1136,10 +1136,11 @@ HPointer split(void* sep, void* str) {
     rs.pushStackRootRange(parts.data(), parts.size(), ~0ULL);
     rs.pushStackRootRange(&srcHp, 1, ~0ULL);
     if (!leaves.empty()) rs.pushStackRootRange(leaves.data(), leaves.size(), ~0ULL);
-    // The part [s, e): from the one leaf that holds it when there is one, otherwise appended from
-    // the pieces of the leaves it covers, so no part walks down the rope from its root (a rope
-    // built by appending is one level deeper per leaf). Parts come in order, so the leaf index only
-    // moves forward.
+    // The part [s, e): from the one leaf that holds it when there is one, otherwise joined from the
+    // pieces of the leaves it covers, so no part walks down the rope from its root (a rope built by
+    // appending is one level deeper per leaf). A part longer than kRopeLeafMergeMax is a rope of
+    // those pieces, so that it is neither copied nor hashed; a shorter one is appended (copied).
+    // Parts come in order, so the leaf index only moves forward.
     size_t li = 0;
     auto part = [&](size_t s, size_t e) -> HPointer {
         if (!leaves.empty() && s < e) {
@@ -1149,6 +1150,7 @@ HPointer split(void* sep, void* str) {
             const size_t le = ls + static_cast<Header*>(leaf)->size;
             if (e <= le)
                 return slice(leaf, static_cast<i64>(s - ls), static_cast<i64>(e - ls));
+            const bool asRope = e - s > kRopeLeafMergeMax;
             HPointer acc = slice(leaf, static_cast<i64>(s - ls), static_cast<i64>(le - ls));
             Elm::StackRootGuard accRoot(&acc);
             for (size_t k = li + 1; k < leaves.size() && leafStarts[k] < e; ++k) {
@@ -1156,7 +1158,8 @@ HPointer split(void* sep, void* str) {
                 const size_t ks = leafStarts[k];
                 const size_t ke = std::min(e, ks + static_cast<size_t>(static_cast<Header*>(lk)->size));
                 HPointer piece = slice(lk, 0, static_cast<i64>(ke - ks));
-                acc = append(Allocator::resolveFast(acc), Allocator::resolveFast(piece));
+                acc = asRope ? makeRope(acc, piece)
+                            : append(Allocator::resolveFast(acc), Allocator::resolveFast(piece));
             }
             return acc;
         }
@@ -1198,6 +1201,61 @@ HPointer toList(void* str) {
     return alloc::listFromPointers(charPtrs);
 }
 
+// The first code point of the non-empty `str`, and in `used` the units it takes: read from the units
+// in place when `str` has one run of them, as codePointAt reads them otherwise.
+static u32 firstCodePoint(void* str, size_t& used) {
+    UnitRun r = unitRun(str);
+    if (r.ok() && r.n > 0) {
+        used = 1;
+        if (r.bytes) return r.bytes[0];
+        const u32 u = r.wide[0];
+        if (isHighSurrogate(u) && r.n > 1 && isLowSurrogate(r.wide[1])) {
+            used = 2;
+            return combineSurrogates(u, r.wide[1]);
+        }
+        return u;
+    }
+    used = 0;
+    return codePointAt(str, static_cast<Header*>(str)->size, used);
+}
+
+int32_t unconsChar(void* str) {
+    if (!str) return -1;
+    const u32 n = static_cast<Header*>(str)->size;
+    if (n == 0) return -1;
+    size_t used = 0;
+    return static_cast<int32_t>(firstCodePoint(str, used));
+}
+
+HPointer unconsRest(void* str) {
+    if (!str) return alloc::emptyString();
+    Header* hdr = static_cast<Header*>(str);
+    if (hdr->size == 0) return alloc::emptyString();
+    size_t used = 0;
+    (void)firstCodePoint(str, used);
+    const u32 restLen = hdr->size - static_cast<u32>(used);
+    if (restLen == 0) return alloc::emptyString();
+    // As uncons: a slice or UTF-8 view sharing the units, never a copy.
+    auto& allocator = Allocator::instance();
+    switch (hdr->tag) {
+        case Tag_String:
+        case Tag_LargeStringHeader:
+            return makeSlice(allocator.wrap(str), static_cast<u32>(used), restLen);
+        case Tag_StringSlice: {
+            ElmStringSlice* slc = static_cast<ElmStringSlice*>(str);
+            return makeSlice(slc->base, slc->offset + static_cast<u32>(used), restLen);
+        }
+        case Tag_StringUtf8Leaf:
+            return makeUtf8View(allocator.wrap(str), 1, restLen);
+        case Tag_StringUtf8View: {
+            ElmStringUtf8View* v = static_cast<ElmStringUtf8View*>(str);
+            return makeUtf8View(v->base, v->offset + 1, restLen);
+        }
+        default:
+            return slice(str, static_cast<i64>(used), static_cast<i64>(hdr->size));
+    }
+}
+
 HPointer uncons(void* str) {
     if (!str) return alloc::nothing();
     Header* hdr = static_cast<Header*>(str);
@@ -1206,42 +1264,98 @@ HPointer uncons(void* str) {
     // Read the first code point before anything allocates. A UTF-8 form is ASCII (HEAP_032), so
     // `used` is 1 there, which the UTF-8 branches below rely on.
     size_t used = 0;
-    u32 firstChar = codePointAt(str, hdr->size, used);
+    u32 firstChar = firstCodePoint(str, used);
     u32 restLen = hdr->size - static_cast<u32>(used);
 
     // Share rather than going through slice(), which would copy a short rest. Uncons applied to
     // each rest in turn then allocates in total in proportion to the length, not its square.
-    HPointer rest;
     if (restLen == 0) {
-        rest = alloc::emptyString();
-    } else {
-        auto& allocator = Allocator::instance();
-        if (hdr->tag == Tag_String || hdr->tag == Tag_LargeStringHeader) {
-            HPointer baseHp = allocator.wrap(str);
-            rest = makeSlice(baseHp, static_cast<u32>(used), restLen);
-        } else if (hdr->tag == Tag_StringSlice) {
+        HPointer tuple = alloc::tuple2(alloc::unboxedChar(firstChar), alloc::boxed(alloc::emptyString()), 0x3);
+        return alloc::just(alloc::boxed(tuple), true);
+    }
+    auto& allocator = Allocator::instance();
+    HPointer baseHp;
+    u32 restOffset;
+    Tag restTag;
+    switch (hdr->tag) {
+        case Tag_String:
+        case Tag_LargeStringHeader:
+            baseHp = allocator.wrap(str);
+            restOffset = static_cast<u32>(used);
+            restTag = Tag_StringSlice;
+            break;
+        case Tag_StringSlice: {
             ElmStringSlice* slc = static_cast<ElmStringSlice*>(str);
-            HPointer baseHp = slc->base;
-            u32 newOffset = slc->offset + static_cast<u32>(used);
-            rest = makeSlice(baseHp, newOffset, restLen);
-        } else if (hdr->tag == Tag_StringUtf8Leaf) {
-            HPointer baseHp = allocator.wrap(str);
-            rest = makeUtf8View(baseHp, 1, restLen);
-        } else if (hdr->tag == Tag_StringUtf8View) {
+            baseHp = slc->base;
+            restOffset = slc->offset + static_cast<u32>(used);
+            restTag = Tag_StringSlice;
+            break;
+        }
+        case Tag_StringUtf8Leaf:
+            baseHp = allocator.wrap(str);
+            restOffset = 1;
+            restTag = Tag_StringUtf8View;
+            break;
+        case Tag_StringUtf8View: {
             ElmStringUtf8View* v = static_cast<ElmStringUtf8View*>(str);
-            rest = makeUtf8View(v->base, v->offset + 1, restLen);
-        } else {
-            rest = slice(str, static_cast<i64>(used), static_cast<i64>(hdr->size));
+            baseHp = v->base;
+            restOffset = v->offset + 1;
+            restTag = Tag_StringUtf8View;
+            break;
+        }
+        default: {
+            // A rope: the rest as slice() makes it.
+            HPointer rest = slice(str, static_cast<i64>(used), static_cast<i64>(hdr->size));
+            HPointer tuple = alloc::tuple2(alloc::unboxedChar(firstChar), alloc::boxed(rest), 0x3);
+            return alloc::just(alloc::boxed(tuple), true);
         }
     }
 
-    Unboxable charVal = alloc::unboxedChar(firstChar);
-    Unboxable restVal = alloc::boxed(rest);
+    // The rest, the tuple and the `Just` in one nursery region (as a closure group is), so one
+    // capacity check and at most one collection, across which only the base needs rooting. The rest
+    // is a slice or a UTF-8 view of the base; a base that is itself one was replaced by its base
+    // above, as makeSlice and makeUtf8View require.
+    static_assert(sizeof(ElmStringSlice) == sizeof(ElmStringUtf8View), "one rest size for both forms");
+    constexpr size_t kRest = (sizeof(ElmStringSlice) + 7) & ~size_t{7};
+    constexpr size_t kTuple = (sizeof(Tuple2) + 7) & ~size_t{7};
+    const size_t kJust = wideByteSize(Tag_Custom, 1);
+    const size_t total = kRest + kTuple + kJust;
+    char* region = static_cast<char*>(allocator.allocateFast(total));
+    if (!region) {
+        Elm::StackRootGuard guard(&baseHp);
+        region = static_cast<char*>(allocator.allocateRegionSlow(total));
+    }
+
+    initHeaderForTag(getHeader(region), restTag, kRest);
+    if (restTag == Tag_StringSlice) {
+        ElmStringSlice* slc = reinterpret_cast<ElmStringSlice*>(region);
+        slc->header.size = restLen;
+        slc->base = baseHp;
+        slc->offset = restOffset;
+        slc->hashSlot = 0;
+    } else {
+        ElmStringUtf8View* v = reinterpret_cast<ElmStringUtf8View*>(region);
+        v->header.size = restLen;
+        v->base = baseHp;
+        v->offset = restOffset;
+        v->hashSlot = 0;
+    }
 
     // 2-bit-per-slot bitmap: field 0 = kind 3 (Char), field 1 = kind 0 (boxed HPointer)
     // bits[1:0]=11, bits[3:2]=00 => 0x3
-    HPointer tuple = alloc::tuple2(charVal, restVal, 0x3);
-    return alloc::just(alloc::boxed(tuple), true);
+    Tuple2* tuple = reinterpret_cast<Tuple2*>(region + kRest);
+    initHeaderForTag(getHeader(tuple), Tag_Tuple2, kTuple);
+    tuple->header.unboxed = 0x3;
+    tuple->a = alloc::unboxedChar(firstChar);
+    tuple->b = alloc::boxed(allocator.wrap(region));
+
+    Custom* just = reinterpret_cast<Custom*>(region + kRest + kTuple);
+    initHeaderForTag(getHeader(just), Tag_Custom, kJust);
+    assert(just->header.size == 1 && just->header.unboxed == extWords(1, CUSTOM_HDR_SLOTS));
+    just->ctor = 0;
+    just->unboxed = 0;
+    just->values[0] = alloc::boxed(allocator.wrap(tuple));
+    return allocator.wrap(just);
 }
 
 HPointer map(CharToCharMapper mapFunc, void* str) {

@@ -191,6 +191,15 @@ void eco_scratch_abandon(int64_t mark);
 // A nonzero `idx` requires `node` to be a chunk view (asserted) whose list is longer than `idx`.
 HPtr eco_list_pos_view(HPtr node, int64_t idx);
 
+// The first code point of the String `s`, or -1 when `s` is empty. Does not allocate. With
+// `eco_string_uncons_rest`, what compiled code calls in place of `String.uncons` when it reads only
+// the code point and the rest (EcoUnconsFusion).
+int32_t eco_string_uncons_char(HPtr s);
+
+// The rest of the non-empty String `s` after its first code point, as `String.uncons` gives it. May
+// collect.
+HPtr eco_string_uncons_rest(HPtr s);
+
 // Allocates a 2-tuple holding `a` and `b`, and returns it. May collect.
 //
 // `unboxed_mask` is the slots' kind bitmap (slot 0 in bits 1..0, slot 1 in bits 3..2); a slot of kind 0

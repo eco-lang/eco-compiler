@@ -4756,6 +4756,20 @@ extern "C" HPtr eco_list_tail_hybrid(HPtr list) {
     return HPtr::fromBits(hpBits(tail));
 }
 
+// The first code point of the String `s`, or -1 when it is empty, for compiled code that reads
+// `String.uncons` without its `Maybe` (EcoUnconsFusion). Does not allocate.
+extern "C" int32_t eco_string_uncons_char(HPtr s) {
+    if (isConstantBits(s.bits)) return -1;
+    return StringOps::unconsChar(Allocator::resolveFast(s.toHPointer()));
+}
+
+// The rest of the String `s` after its first code point, as `String.uncons` gives it, for the same
+// compiled code. `s` must not be empty. A GC point.
+extern "C" HPtr eco_string_uncons_rest(HPtr s) {
+    if (isConstantBits(s.bits)) return s;
+    return HPtr::fromBits(hpBits(StringOps::unconsRest(Allocator::resolveFast(s.toHPointer()))));
+}
+
 extern "C" HPtr eco_list_pos_view(HPtr node, int64_t idx) {
     if (idx == 0) return node;
     auto& allocator = Allocator::instance();

@@ -96,6 +96,8 @@ void buildEcoToEcoPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     // direct calls; before UndefinedFunction, which checks the
     // Elm_Kernel_Utils_cmp3 declaration this pass may insert.
     pm.addPass(eco::createEcoCompareCaseRewritePass());
+    // Also declares the runtime functions it calls, so also before UndefinedFunction.
+    pm.addPass(eco::createEcoUnconsFusionPass());
 
     pm.addPass(eco::createUndefinedFunctionPass());
 }

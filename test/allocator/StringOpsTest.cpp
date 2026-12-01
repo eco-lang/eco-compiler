@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 using namespace Elm;
 
@@ -713,6 +714,108 @@ static void test_prepend_merges_short_pieces() {
     });
 }
 
+static void test_split_spanning_parts() {
+    rc::check("split of a rope: parts spanning leaves have the right units, long ones as ropes", []() {
+        auto& alloc = initAllocator();
+        // Three leaves of 2,000 units. Separators make a short part spanning leaves 0-1 and a long
+        // part spanning leaves 1-2 (about 2,000 units), then a part spanning all three is checked
+        // with separators only at the ends.
+        std::string l0 = makeAsciiPattern(2000), l1 = makeAsciiPattern(2000), l2 = makeAsciiPattern(2000);
+        for (char* c : {&l0[1990], &l1[10], &l2[1900]}) *c = '|';
+        HPointer r01 = StringOps::makeRope(makeString(l0), makeString(l1));
+        HPointer rope = StringOps::makeRope(r01, makeString(l2));
+        const std::string text = l0 + l1 + l2;
+
+        std::vector<std::string> want;
+        size_t at = 0;
+        for (size_t k; (k = text.find('|', at)) != std::string::npos; at = k + 1) want.push_back(text.substr(at, k - at));
+        want.push_back(text.substr(at));
+
+        HPointer parts = StringOps::split(alloc.resolve(makeString("|")), alloc.resolve(rope));
+        std::vector<HPointer> got;
+        for (alloc::ListCursor c(parts); !c.done(); c.next()) got.push_back(c.current().p);
+        RC_ASSERT(got.size() == want.size());
+        for (size_t i = 0; i < got.size(); ++i) RC_ASSERT(getString(got[i]) == want[i]);
+        // Part 1 ([1991, 2010)) spans leaves 0-1 and is short; part 2 ([2011, 5900)) spans 1-2.
+        RC_ASSERT(alloc::getTag(alloc.resolve(got[1])) != Tag_StringRope);
+        RC_ASSERT(alloc::getTag(alloc.resolve(got[2])) == Tag_StringRope);
+    });
+}
+
+// Walks `str` to its end by StringOps::uncons, returning the code points read and checking that each
+// rest has the length left. `str` is rooted across the walk; a long walk fills the nursery, so the
+// region uncons allocates is taken after a collection too.
+static std::vector<u32> unconsAll(HPointer str) {
+    auto& alloc = Allocator::instance();
+    std::vector<u32> out;
+    HPointer cur = str;
+    Elm::StackRootGuard guard(&cur);
+    for (;;) {
+        if (alloc::isConstant(cur)) {
+            RC_ASSERT(StringOps::isEmpty(cur));
+            break;
+        }
+        const u32 len = static_cast<Header*>(alloc.resolve(cur))->size;
+        HPointer m = StringOps::uncons(alloc.resolve(cur));
+        RC_ASSERT(!alloc::isConstant(m));
+        Custom* just = static_cast<Custom*>(alloc.resolve(m));
+        RC_ASSERT(just->ctor == 0 && just->header.size == 1 && just->unboxed == 0);
+        Tuple2* t = static_cast<Tuple2*>(alloc.resolve(just->values[0].p));
+        RC_ASSERT(t->header.unboxed == 0x3);
+        const u32 c = static_cast<u32>(t->a.i);
+        out.push_back(c);
+        cur = t->b.p;
+        const u32 restLen = alloc::isConstant(cur) ? 0 : static_cast<Header*>(alloc.resolve(cur))->size;
+        RC_ASSERT(restLen == len - (c > 0xFFFF ? 2 : 1));
+    }
+    return out;
+}
+
+static void test_uncons_walks_every_form() {
+    rc::check("uncons walks a String of each form to its end, one code point at a time", []() {
+        // The minimum nursery (64 KB), so the walks collect and uncons's region is also taken after
+        // a collection.
+        auto& alloc = initAllocatorScaled(0);
+        // UTF-16 with é and a surrogate pair, long enough to need collections.
+        std::u16string wide;
+        for (int i = 0; i < 20000; ++i) wide += (i % 97 == 0) ? std::u16string(u"\U0001F600") : std::u16string(1, u'a' + i % 26);
+        wide += u"é";
+        std::vector<u32> want;
+        for (size_t i = 0; i < wide.size(); ++i) {
+            const u16 c = wide[i];
+            if (c >= 0xD800 && c < 0xDC00 && i + 1 < wide.size()) {
+                want.push_back(0x10000 + ((c - 0xD800) << 10) + (wide[i + 1] - 0xDC00));
+                ++i;
+            } else {
+                want.push_back(c);
+            }
+        }
+        HPointer flat = alloc::allocString(wide);
+        RC_ASSERT(unconsAll(flat) == want);
+
+        // A slice of it.
+        HPointer sl = StringOps::slice(alloc.resolve(flat), 1, static_cast<i64>(wide.size()));
+        RC_ASSERT(alloc::getTag(alloc.resolve(sl)) == Tag_StringSlice);
+        RC_ASSERT(unconsAll(sl) == std::vector<u32>(want.begin() + 1, want.end()));
+
+        // A UTF-8 leaf, and a rope.
+        std::string ascii = makeAsciiPattern(3000);
+        HPointer leaf = StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(ascii.data()),
+                                                         static_cast<u32>(ascii.size()));
+        RC_ASSERT(alloc::getTag(alloc.resolve(leaf)) == Tag_StringUtf8Leaf);
+        std::vector<u32> wantAscii(ascii.begin(), ascii.end());
+        RC_ASSERT(unconsAll(leaf) == wantAscii);
+        HPointer rope = StringOps::makeRope(makeString(ascii), makeString("xyz"));
+        std::vector<u32> wantRope = wantAscii;
+        for (char c : std::string("xyz")) wantRope.push_back(static_cast<u32>(c));
+        RC_ASSERT(unconsAll(rope) == wantRope);
+
+        // One unit, and empty.
+        RC_ASSERT(unconsAll(makeString("q")) == std::vector<u32>{'q'});
+        RC_ASSERT(alloc::isConstant(StringOps::uncons(nullptr)));
+    });
+}
+
 static void test_rope_slice_yields_correct_substring() {
     rc::check("slicing across a rope boundary returns the right substring", []() {
         auto& alloc = initAllocator();
@@ -826,6 +929,10 @@ void registerStringOpsTests(Testing::TestSuite& suite) {
                                 test_append_short_operands_stay_flat));
     suite.add(Testing::TestCase("StringOps::append with a long operand builds a rope",
                                 test_append_long_operand_builds_rope));
+    suite.add(Testing::TestCase("StringOps::uncons walks every String form to its end",
+                                test_uncons_walks_every_form));
+    suite.add(Testing::TestCase("StringOps::split builds parts spanning rope leaves from the leaves",
+                                test_split_spanning_parts));
     suite.add(Testing::TestCase("StringOps::append merges short pieces into rope leaves",
                                 test_append_merges_short_pieces));
     suite.add(Testing::TestCase("StringOps::append merges prepended short pieces",

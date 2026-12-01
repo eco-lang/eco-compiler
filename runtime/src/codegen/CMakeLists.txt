@@ -324,6 +324,7 @@ set_source_files_properties(
     Passes/RCElimination.cpp
     Passes/EcoPAPSimplify.cpp
     Passes/EcoCompareCaseRewrite.cpp
+    Passes/EcoUnconsFusion.cpp
     Passes/JoinpointNormalization.cpp
     Passes/EcoControlFlowToSCF.cpp
     Passes/EcoListTemplate.cpp
@@ -395,6 +396,7 @@ add_mlir_library(EcoPasses
     Passes/RCElimination.cpp
     Passes/EcoPAPSimplify.cpp
     Passes/EcoCompareCaseRewrite.cpp
+    Passes/EcoUnconsFusion.cpp
     Passes/JoinpointNormalization.cpp
     Passes/EcoControlFlowToSCF.cpp
     Passes/EcoListTemplate.cpp
