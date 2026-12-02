@@ -15,6 +15,11 @@
 //   node run.mjs --skip-elm              without the official compiler (also --skip-js)
 //   node run.mjs --no-build              reuse the programs in build/
 //
+// Sizes: each workload has a JavaScript size (at least 200 ms on the official compiler's JavaScript)
+// and a native size (about 100-200 ms on eco native). With --skip-elm --skip-js only eco native runs,
+// and every workload runs at its native size; otherwise every backend runs the JavaScript size, so
+// that all of them do the same work. NAME=SIZE overrides either.
+//
 // Workloads that `--list --json` marks `ecoOnly` (eco/system's SeqDict and SeqSet) run on eco's
 // two backends only; their elm column shows "-".
 //
@@ -203,16 +208,20 @@ function runElm(w) {
 // ---- the workloads ---------------------------------------------------------------------------
 
 const all = runJson(nativeBin, ["--list", "--json"], "eco native --list").workloads;
+// Only eco native runs: each workload's native size. Otherwise its JavaScript size, on every backend.
+const nativeOnly = opts.skipElm && opts.skipJs;
+const sizeOf = (w) => (nativeOnly ? w.nativeSize : w.size);
 const chosen = opts.selected.length
   ? opts.selected.map((arg) => {
       const [name, size] = arg.split("=");
       const w = all.find((x) => x.name === name.toLowerCase());
       if (!w) fail(`unknown workload ${name} (see ${path.relative(process.cwd(), nativeBin) || "bench"} --list)`);
-      const n = size === undefined ? w.size : Number(size);
+      const n = size === undefined ? sizeOf(w) : Number(size);
       if (!Number.isInteger(n) || n < 1) fail(`${name} needs a whole-number size of at least 1`);
       return { name: w.name, size: n, ecoOnly: !!w.ecoOnly };
     })
-  : all.map((w) => ({ name: w.name, size: w.size, ecoOnly: !!w.ecoOnly }));
+  : all.map((w) => ({ name: w.name, size: sizeOf(w), ecoOnly: !!w.ecoOnly }));
+console.log(`sizes: ${nativeOnly ? "native (eco native only)" : "JavaScript (every backend the same)"}`);
 
 const mib = (kib) => (kib == null ? null : Math.round(kib / 102.4) / 10);
 const problems = [];
@@ -252,7 +261,7 @@ for (const r of rows) {
   const mem = gnuTime ? fmtMiB(r.elmPeakMiB) + fmtMiB(r.ecoNativePeakMiB).padStart(11) : "";
   console.log(r.name.padEnd(18) + String(r.size).padStart(9) + (r.ok ? "ok" : "WRONG").padStart(7) + fmt(r.elm) + fmt(r.ecoJs) + fmt(r.ecoNative) + ratio(r) + mem);
 }
-fs.writeFileSync(path.join(build, "results.json"), JSON.stringify({ warmup: opts.warmup, runs: opts.runs, workloads: rows }, null, 2) + "\n");
+fs.writeFileSync(path.join(build, "results.json"), JSON.stringify({ warmup: opts.warmup, runs: opts.runs, sizes: nativeOnly ? "native" : "javascript", workloads: rows }, null, 2) + "\n");
 console.log(`\nwrote ${path.relative(process.cwd(), path.join(build, "results.json")) || "build/results.json"}`);
 
 if (problems.length) {

@@ -5,8 +5,17 @@ workload in `src/` is a module exposing `bench : Int -> Bool` that uses only `el
 `elm/json`, `elm/bytes` and `elm/parser`, so the same source builds with both compilers. `bench`
 does the work at the given size and checks its own result.
 
-The default sizes make every workload take at least 200 ms on the official compiler's
-JavaScript, each run in a process of its own.
+Each workload has two default sizes, each run in a process of its own:
+- **The JavaScript size** makes it take at least 200 ms on the official compiler's JavaScript. Every
+  backend runs it whenever the official compiler or eco's JavaScript is in the run, so all backends
+  do the same work and their ratios mean something.
+- **The native size** makes it take about 100-200 ms on eco's native code, which is much faster
+  on most workloads. `node run.mjs --skip-elm --skip-js` (eco native alone) uses it, as does
+  `./bench --native-sizes`.
+
+`./bench --list` shows both sizes. A few workloads time in steps, not smoothly, as their size grows
+(`list-map`, `list-filter`, `list-fold`, `crc32`, `popcount`, `hashed-spine`): a collection starts
+partway through. Their native sizes sit well inside a step, not at its edge.
 
 ## How results are checked
 

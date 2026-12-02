@@ -10,6 +10,7 @@ module Bench exposing (main)
     ./bench --print nbody=1000           # a workload's standard benchmark output, untimed
     ./bench --json                       # the results as JSON (what run.mjs reads)
     ./bench --list --json                # the workloads as JSON
+    ./bench --native-sizes               # every workload at its native size
 
 Each workload is a module exposing `bench : Int -> Bool`: it does its work at the given size and
 checks its own result, giving `True` if it is right. How each one checks is in its module's
@@ -19,9 +20,12 @@ times timed (the check included); the table shows the median and fastest run in 
 (lower is better; `Time.now` has 1 ms resolution). The program exits with status 1 if any run of
 any workload fails its check.
 
-The default sizes make every workload take at least 200 ms on the official Elm compiler's
-JavaScript, each run in a process of its own (as `run.mjs` does), so that timer resolution and
-start-up costs stay small next to the work.
+Each workload has two default sizes. The JavaScript size (`size`) makes it take at least 200 ms on
+the official Elm compiler's JavaScript, each run in a process of its own (as `run.mjs` does), so that
+timer resolution and start-up costs stay small next to the work. The native size (`nativeSize`)
+makes it take about 100-200 ms on eco's native backend, which is much faster on most workloads.
+Without options the JavaScript size is used; `--native-sizes` takes the native one. `--list` shows
+both.
 
 All the chosen workloads run one after another in this one program, so a workload's timings can
 depend on what ran before it (heap state, for one). `run.mjs` runs each workload in a program
@@ -123,11 +127,18 @@ import WordFreq
 -- WORKLOADS
 
 
+{-| A workload has two default sizes. `size` makes it take at least 200 ms on the official Elm
+compiler's JavaScript, and is what every backend runs when the official compiler or eco's
+JavaScript is among them, so that the backends do the same work. `nativeSize` makes it take about
+100-200 ms on eco's native backend, and is what `--native-sizes` (and `run.mjs` when it runs eco
+native alone) uses. Where the native time at `size` is already in that range, the two are equal.
+-}
 type alias Workload =
     { name : String
     , about : String
     , bench : Int -> Bool
     , size : Int
+    , nativeSize : Int
     , output : Maybe (Int -> String)
     }
 
@@ -144,121 +155,121 @@ also runs on the official compiler.
 -}
 portableWorkloads : List Workload
 portableWorkloads =
-    [ Workload "fib" "naive recursion: calls and integer arithmetic" Fib.bench 38 Nothing
-    , Workload "binary-trees" "allocation and GC churn: trees of depth 14, size times" BinaryTrees.bench 1100 Nothing
-    , Workload "list-map" "range, map, sum" ListMap.bench 2000000 Nothing
-    , Workload "list-filter" "range, filter, sum" ListFilter.bench 2000000 Nothing
-    , Workload "list-fold" "range, fold" ListFold.bench 3000000 Nothing
-    , Workload "dict" "Dict build, lookup and fold" DictOps.bench 350000 Nothing
-    , Workload "mandelbrot" "float arithmetic on a size x size grid" Mandelbrot.bench 2200 Nothing
-    , Workload "sort" "List.sort of pseudo-random Ints" Sort.bench 600000 Nothing
-    , Workload "float-sum" "List Float map and fold" FloatSum.bench 1000000 Nothing
-    , Workload "nbody" "planet simulation: Float records, size steps" NBody.bench 100000 (Just NBody.output)
-    , Workload "spectral-norm" "power method on a size x size matrix: Float loops" SpectralNorm.bench 1000 (Just SpectralNorm.output)
-    , Workload "fannkuch-redux" "pancake flips over every permutation of size items" FannkuchRedux.bench 9 (Just FannkuchRedux.output)
-    , Workload "nsieve" "three sieves of Eratosthenes on Array Bool" NSieve.bench 5 (Just NSieve.output)
-    , Workload "merkletrees" "hashed binary trees of depth up to size" MerkleTrees.bench 16 (Just MerkleTrees.output)
-    , Workload "lru" "100-entry LRU cache on Dict, size rounds" Lru.bench 120000 (Just Lru.output)
-    , Workload "fasta" "generate 10 x size DNA characters as text" Fasta.bench 350000 (Just Fasta.output)
-    , Workload "nqueens" "count the solutions on a size x size board" NQueens.bench 12 Nothing
-    , Workload "k-nucleotide" "Dict String Int counts of k-mers in fasta's output" KNucleotide.bench 9000 (Just KNucleotide.output)
-    , Workload "life" "Game of Life from an R-pentomino: Set and Dict of (Int, Int)" Life.bench 700 Nothing
-    , Workload "brainfuck" "interpreter on Array Int, size runs of a 965k-step program" Brainfuck.bench 4 (Just Brainfuck.output)
-    , Workload "revcomp" "reverse-complement fasta's output: String.reverse and map" RevComp.bench 70000 (Just RevComp.output)
-    , Workload "sha256" "SHA-256 hash chain of size digests: Bitwise on 32-bit words" Sha256.bench 5000 (Just Sha256.output)
-    , Workload "bytes-static" "encode and decode size records, decoder known at compile time" BytesCodec.benchStatic 500000 Nothing
-    , Workload "bytes-dynamic" "the same, decoder chosen at run time" BytesCodec.benchDynamic 500000 Nothing
-    , Workload "json" "encode, decode and average size coordinate objects" JsonCoords.bench 90000 Nothing
-    , Workload "expr-parser" "elm/parser: parse and evaluate size expressions of 1,000 numbers" ExprParser.bench 160 Nothing
-    , Workload "dijkstra" "shortest paths on a size x size grid: Dict of (Int, Int)" Dijkstra.bench 240 Nothing
-    , Workload "word-freq" "word counts of size words: String.words and Dict String Int" WordFreq.bench 220000 Nothing
-    , Workload "sudoku" "solve size puzzles: Set Int candidates, propagation and search" Sudoku.bench 340 Nothing
-    , Workload "flood-fill" "flood fill of a size x size grid: Set (Int, Int)" FloodFill.bench 300 Nothing
-    , Workload "matmul" "multiply two size x size Array (Array Float)" MatMul.bench 165 Nothing
-    , Workload "floyd-warshall" "all-pairs shortest paths on a flat Array Int, size nodes" FloydWarshall.bench 130 Nothing
-    , Workload "levenshtein" "edit distance of size pairs of ~300-character strings" Levenshtein.bench 70 Nothing
-    , Workload "unicode-string" "String functions on size words of non-ASCII text" UnicodeString.bench 52000 Nothing
-    , Workload "nsieve-bits" "nsieve with flags packed 32 to an Int: Bitwise" NSieveBits.bench 5 Nothing
-    , Workload "crc32" "CRC-32 of size bytes: Bitwise and a table lookup" Crc32.bench 1000000 Nothing
-    , Workload "base64" "Base64 encode and decode size bytes" Base64.bench 190000 Nothing
-    , Workload "utf8-bytes" "Encode.string and Decode.string of size code points" Utf8Bytes.bench 500000 Nothing
-    , Workload "json-shapes" "canada, twitter and citm-shaped JSON round trips, scaled by size" JsonShapes.bench 6000 Nothing
-    , Workload "json-decoders" "andMap, andThen, oneOf and lazy decoders over size items" JsonDecoders.bench 35000 Nothing
-    , Workload "json-parser" "elm/parser JSON parser on json's document of size objects" JsonParser.bench 10000 Nothing
-    , Workload "sexpr" "read and evaluate size Lisp programs with elm/parser" SExpr.bench 230 Nothing
-    , Workload "dict-algebra" "Dict union, intersect, diff and merge over size keys" DictAlgebra.bench 56000 Nothing
-    , Workload "dict-int" "Dict build and lookup of size Int keys" DictKeys.benchInt 200000 Nothing
-    , Workload "dict-string" "the same with String keys" DictKeys.benchString 130000 Nothing
-    , Workload "dict-tuple" "the same with (Int, Int) keys" DictKeys.benchTuple 150000 Nothing
-    , Workload "set-algebra" "Set union, intersect, diff and filter over size members" SetAlgebra.bench 70000 Nothing
-    , Workload "set-distinct" "Set.fromList of size values, mostly duplicates" SetDistinct.bench 230000 Nothing
-    , Workload "shuffle-sort" "Fisher-Yates shuffle of an Array of size, then List.sort" ShuffleSort.bench 210000 Nothing
-    , Workload "array-build" "Array.push size elements, then slice and append rounds" ArrayBuild.bench 140000 Nothing
-    , Workload "csv-split" "String.split CSV: size documents of 400 rows" CsvSplit.bench 800 Nothing
-    , Workload "string-append" "build text from size pieces with ++" StringBuild.benchAppend 300000 Nothing
-    , Workload "string-join" "the same with String.join" StringBuild.benchJoin 300000 Nothing
-    , Workload "string-concat" "the same with String.concat" StringBuild.benchConcat 250000 Nothing
-    , Workload "prng" "xorshift32 and xorshift128, size steps: Bitwise" Prng.bench 2000000 Nothing
-    , Workload "popcount" "popcount, trailing zeros and bit reversal over 0 .. size-1" Popcount.bench 1200000 Nothing
-    , Workload "binary-format" "encode and decode a chunked binary file of size chunks" BinaryFormat.bench 13000 Nothing
-    , Workload "adler32" "Adler-32 of size bytes, read with Decode.loop" Adler32.bench 1000000 Nothing
-    , Workload "json-dict" "Decode.dict and keyValuePairs over an object of size keys" JsonDict.bench 43000 Nothing
-    , Workload "json-encode" "Encode.encode 0 and 4 of size nested objects" JsonEncode.bench 7000 Nothing
-    , Workload "csv-parser" "elm/parser CSV: size documents of 400 rows" CsvParser.bench 340 Nothing
-    , Workload "lexer" "elm/parser lexer: size documents of 600 tokens" Lexer.bench 125 Nothing
-    , Workload "list-walk-map" "dot product walked size times over a List Float from List.map" ListOrigin.benchMap 160000 Nothing
-    , Workload "list-walk-take" "the same over an equal list from List.take" ListOrigin.benchTake 160000 Nothing
-    , Workload "bytes-f32-rows" "encode and decode size rows of 384 float32s, a loop per row" BytesRows.benchF32 1000 Nothing
-    , Workload "bytes-u8-rows" "the same with unsignedInt8s" BytesRows.benchU8 1200 Nothing
-    , Workload "decoded-snapshot" "decode size records into a Dict String of records, all live" DecodedSnapshot.bench 5500 Nothing
-    , Workload "bytes-frame" "encode a scene of 2,000 16-byte records size times: sequence (List.map f xs)" BytesFrame.bench 15000 Nothing
-    , Workload "bytes-frame-prefixed" "the same with a u32 length before the records" BytesFrame.benchPrefixed 15000 Nothing
-    , Workload "string-callbacks" "String.foldl, any, all, filter and map over 2,000 short words, size passes" StringCallbacks.bench 150 Nothing
-    , Workload "dict-char-pairs" "bigram counts of size characters in a Dict (Char, Char) Int" PairKeys.benchCharPairs 1000000 Nothing
-    , Workload "set-float-pairs" "Set.fromList of size (Float, Float) points, a quarter distinct" PairKeys.benchFloatPairs 600000 Nothing
-    , Workload "kernel-callbacks" "List.sortBy, Array.initialize/map/foldl and List.map2 over size elements" KernelCallbacks.bench 300000 Nothing
-    , Workload "hot-lambda" "size calls that build capture-free functions for List.map/filter/foldl" HotLambda.bench 2000000 Nothing
-    , Workload "ctor-wrapper" "size iterations through two one-constructor wrappers, Total Int and Label String" CtorLoops.benchWrapper 10000000 Nothing
-    , Workload "ctor-maybe" "size iterations that get, andThen and match a Maybe of a record" CtorLoops.benchMaybe 10000000 Nothing
-    , Workload "ctor-step" "a Continue s | Finish a driver run for size steps over a record state" CtorLoops.benchStep 10000000 Nothing
-    , Workload "ctor-tokens" "a list of size tokens of a four-constructor type, built and scored" CtorLoops.benchTokens 2000000 Nothing
-    , Workload "ctor-sret" "digit count and sum of 0 .. size-1 by a recursion returning a Pair Int Int" CtorLoops.benchSret 3000000 Nothing
-    , Workload "ctor-known" "size iterations of a case on Rect and Square values built in place" CtorLoops.benchKnown 10000000 Nothing
-    , Workload "dict-union-small" "Dict union of 64 small dicts into one of size keys, and diff by 64 small ones" DictAlgebra.benchUnionSmall 200000 Nothing
-    , Workload "dict-longkey" "Dict String build and lookup of size 190-character member-key Strings" TypeKeys.benchDictLongKey 40000 Nothing
-    , Workload "intern-cached-hash" "hash-cons size type trees, each node's hash stored when it is built" TypeKeys.benchInternCached 40000 Nothing
-    , Workload "intern-rehash" "the same, each node's hash recomputed by walking it at every probe" TypeKeys.benchInternRehash 40000 Nothing
-    , Workload "string-eq-prefix" "== of 2,000 distinct 4,000-character keys sharing all but their last 6, size rounds" StringCompare.benchEqPrefix 400 Nothing
-    , Workload "string-eq-same" "== of the same keys with equal copies, size rounds" StringCompare.benchEqSame 300 Nothing
-    , Workload "string-compare-prefix" "List.sort of size 2,000-character keys sharing all but their last 6" StringCompare.benchComparePrefix 30000 Nothing
-    , Workload "string-search-contains-flat" "String.contains of 4 needles (early, late, absent) in a 1 Mi-unit haystack, size rounds, a UTF-16 String" (StringSearch.benchContains StringSearch.Flat) 40 Nothing
-    , Workload "string-search-contains-utf8" "String.contains of 4 needles (early, late, absent) in a 1 Mi-unit haystack, size rounds, a UTF-8 String" (StringSearch.benchContains StringSearch.Utf8) 100 Nothing
-    , Workload "string-search-contains-rope" "String.contains of 4 needles (early, late, absent) in a 1 Mi-unit haystack, size rounds, a rope of 4 Ki-unit chunks" (StringSearch.benchContains StringSearch.Rope) 4 Nothing
-    , Workload "string-search-indexes-flat" "String.indexes of 4 needles (1-8 units) in a 1 Mi-unit haystack, size rounds, a UTF-16 String" (StringSearch.benchIndexes StringSearch.Flat) 600 Nothing
-    , Workload "string-search-indexes-utf8" "String.indexes of 4 needles (1-8 units) in a 1 Mi-unit haystack, size rounds, a UTF-8 String" (StringSearch.benchIndexes StringSearch.Utf8) 600 Nothing
-    , Workload "string-search-indexes-rope" "String.indexes of 4 needles (1-8 units) in a 1 Mi-unit haystack, size rounds, a rope of 4 Ki-unit chunks" (StringSearch.benchIndexes StringSearch.Rope) 600 Nothing
-    , Workload "string-search-split-flat" "String.split on | of a 1 Mi-unit haystack, size rounds, a UTF-16 String" (StringSearch.benchSplit StringSearch.Flat) 600 Nothing
-    , Workload "string-search-split-utf8" "String.split on | of a 1 Mi-unit haystack, size rounds, a UTF-8 String" (StringSearch.benchSplit StringSearch.Utf8) 2500 Nothing
-    , Workload "string-search-split-rope" "String.split on | of a 1 Mi-unit haystack, size rounds, a rope of 4 Ki-unit chunks" (StringSearch.benchSplit StringSearch.Rope) 600 Nothing
-    , Workload "string-search-affix-flat" "startsWith/endsWith with 16- and 1,024-unit affixes on a 1 Mi-unit haystack, size rounds, a UTF-16 String" (StringSearch.benchAffix StringSearch.Flat) 3000 Nothing
-    , Workload "string-search-affix-utf8" "startsWith/endsWith with 16- and 1,024-unit affixes on a 1 Mi-unit haystack, size rounds, a UTF-8 String" (StringSearch.benchAffix StringSearch.Utf8) 8000 Nothing
-    , Workload "string-search-affix-rope" "startsWith/endsWith with 16- and 1,024-unit affixes on a 1 Mi-unit haystack, size rounds, a rope of 4 Ki-unit chunks" (StringSearch.benchAffix StringSearch.Rope) 200 Nothing
-    , Workload "string-search-rope-tiny-leaves" "String.indexes and contains on a 1 Mi-unit rope of 16,384 64-unit chunks, size rounds" StringSearch.benchRopeTinyLeaves 60 Nothing
-    , Workload "string-html-scan" "indexes, split, startsWith and contains over a page of 8,000 elements built by ++, size rounds" StringSearch.benchHtmlScan 2 Nothing
-    , Workload "string-slice-walk" "walk a 256 Ki-unit String by left/dropLeft, slice and uncons, size rounds" StringInPlace.benchSliceWalk 600 Nothing
-    , Workload "string-eq-mixed" "== and compare of a 1 Mi-unit text as a rope, UTF-8 and a slice, size rounds" StringInPlace.benchEqMixed 10 Nothing    , Workload "dc-string-map-filter" "String.map, filter, any and all over size * 1,000 characters" DirectCallKernels.benchStringMapFilter 3400 Nothing
-    , Workload "dc-array-map-int" "Array.initialize, map and indexedMap over size Ints" DirectCallKernels.benchArrayMapInt 1000000 Nothing
-    , Workload "dc-array-map-float" "Array.initialize, map and indexedMap over size Floats" DirectCallKernels.benchArrayMapFloat 1000000 Nothing
-    , Workload "dc-array-map-boxed" "Array.initialize, map and indexedMap over size records" DirectCallKernels.benchArrayMapBoxed 1000000 Nothing
-    , Workload "dc-sortwith" "List.sortWith on a record field of size records" DirectCallKernels.benchSortWith 200000 Nothing
-    , Workload "dc-sortby-int" "List.sortBy an Int field of size records" DirectCallKernels.benchSortByInt 280000 Nothing
-    , Workload "dc-sortby-float" "List.sortBy a Float field of size records" DirectCallKernels.benchSortByFloat 280000 Nothing
-    , Workload "dc-sortby-string" "List.sortBy a String field of size records" DirectCallKernels.benchSortByString 230000 Nothing
-    , Workload "dc-list-mapn" "List.map2, map3, map4 and map5 over size Ints" DirectCallKernels.benchListMapN 550000 Nothing
-    , Workload "dc-list-mapn-float" "List.map2, map3 and map5 over size Floats" DirectCallKernels.benchListMapNFloat 600000 Nothing
-    , Workload "dc-regex-replace" "Regex.replace with a function over size * 200 words" DirectCallKernels.benchRegexReplace 9000 Nothing
-    , Workload "dc-json-list-map5" "decode a 20,000-element list of 5-field objects with map5, size rounds" DirectCallKernels.benchJsonListMap5 18 Nothing
-    , Workload "dc-json-array-dict" "decode 20,000 pairs with dict (map2 ...) and array (map2 ...), size rounds" DirectCallKernels.benchJsonArrayDict 8 Nothing
+    [ Workload "fib" "naive recursion: calls and integer arithmetic" Fib.bench 38 39 Nothing
+    , Workload "binary-trees" "allocation and GC churn: trees of depth 14, size times" BinaryTrees.bench 1100 1100 Nothing
+    , Workload "list-map" "range, map, sum" ListMap.bench 2000000 2600000 Nothing
+    , Workload "list-filter" "range, filter, sum" ListFilter.bench 2000000 2600000 Nothing
+    , Workload "list-fold" "range, fold" ListFold.bench 3000000 4400000 Nothing
+    , Workload "dict" "Dict build, lookup and fold" DictOps.bench 350000 350000 Nothing
+    , Workload "mandelbrot" "float arithmetic on a size x size grid" Mandelbrot.bench 2200 2200 Nothing
+    , Workload "sort" "List.sort of pseudo-random Ints" Sort.bench 600000 940000 Nothing
+    , Workload "float-sum" "List Float map and fold" FloatSum.bench 1000000 1800000 Nothing
+    , Workload "nbody" "planet simulation: Float records, size steps" NBody.bench 100000 440000 (Just NBody.output)
+    , Workload "spectral-norm" "power method on a size x size matrix: Float loops" SpectralNorm.bench 1000 1400 (Just SpectralNorm.output)
+    , Workload "fannkuch-redux" "pancake flips over every permutation of size items" FannkuchRedux.bench 9 9 (Just FannkuchRedux.output)
+    , Workload "nsieve" "three sieves of Eratosthenes on Array Bool" NSieve.bench 5 5 (Just NSieve.output)
+    , Workload "merkletrees" "hashed binary trees of depth up to size" MerkleTrees.bench 16 16 (Just MerkleTrees.output)
+    , Workload "lru" "100-entry LRU cache on Dict, size rounds" Lru.bench 120000 120000 (Just Lru.output)
+    , Workload "fasta" "generate 10 x size DNA characters as text" Fasta.bench 350000 350000 (Just Fasta.output)
+    , Workload "nqueens" "count the solutions on a size x size board" NQueens.bench 12 12 Nothing
+    , Workload "k-nucleotide" "Dict String Int counts of k-mers in fasta's output" KNucleotide.bench 9000 9000 (Just KNucleotide.output)
+    , Workload "life" "Game of Life from an R-pentomino: Set and Dict of (Int, Int)" Life.bench 700 700 Nothing
+    , Workload "brainfuck" "interpreter on Array Int, size runs of a 965k-step program" Brainfuck.bench 4 4 (Just Brainfuck.output)
+    , Workload "revcomp" "reverse-complement fasta's output: String.reverse and map" RevComp.bench 70000 130000 (Just RevComp.output)
+    , Workload "sha256" "SHA-256 hash chain of size digests: Bitwise on 32-bit words" Sha256.bench 5000 22000 (Just Sha256.output)
+    , Workload "bytes-static" "encode and decode size records, decoder known at compile time" BytesCodec.benchStatic 500000 1100000 Nothing
+    , Workload "bytes-dynamic" "the same, decoder chosen at run time" BytesCodec.benchDynamic 500000 840000 Nothing
+    , Workload "json" "encode, decode and average size coordinate objects" JsonCoords.bench 90000 25000 Nothing
+    , Workload "expr-parser" "elm/parser: parse and evaluate size expressions of 1,000 numbers" ExprParser.bench 160 160 Nothing
+    , Workload "dijkstra" "shortest paths on a size x size grid: Dict of (Int, Int)" Dijkstra.bench 240 240 Nothing
+    , Workload "word-freq" "word counts of size words: String.words and Dict String Int" WordFreq.bench 220000 220000 Nothing
+    , Workload "sudoku" "solve size puzzles: Set Int candidates, propagation and search" Sudoku.bench 340 340 Nothing
+    , Workload "flood-fill" "flood fill of a size x size grid: Set (Int, Int)" FloodFill.bench 300 400 Nothing
+    , Workload "matmul" "multiply two size x size Array (Array Float)" MatMul.bench 165 250 Nothing
+    , Workload "floyd-warshall" "all-pairs shortest paths on a flat Array Int, size nodes" FloydWarshall.bench 130 200 Nothing
+    , Workload "levenshtein" "edit distance of size pairs of ~300-character strings" Levenshtein.bench 70 70 Nothing
+    , Workload "unicode-string" "String functions on size words of non-ASCII text" UnicodeString.bench 52000 85000 Nothing
+    , Workload "nsieve-bits" "nsieve with flags packed 32 to an Int: Bitwise" NSieveBits.bench 5 5 Nothing
+    , Workload "crc32" "CRC-32 of size bytes: Bitwise and a table lookup" Crc32.bench 1000000 2400000 Nothing
+    , Workload "base64" "Base64 encode and decode size bytes" Base64.bench 190000 770000 Nothing
+    , Workload "utf8-bytes" "Encode.string and Decode.string of size code points" Utf8Bytes.bench 500000 1300000 Nothing
+    , Workload "json-shapes" "canada, twitter and citm-shaped JSON round trips, scaled by size" JsonShapes.bench 6000 6000 Nothing
+    , Workload "json-decoders" "andMap, andThen, oneOf and lazy decoders over size items" JsonDecoders.bench 35000 10000 Nothing
+    , Workload "json-parser" "elm/parser JSON parser on json's document of size objects" JsonParser.bench 10000 10000 Nothing
+    , Workload "sexpr" "read and evaluate size Lisp programs with elm/parser" SExpr.bench 230 230 Nothing
+    , Workload "dict-algebra" "Dict union, intersect, diff and merge over size keys" DictAlgebra.bench 56000 56000 Nothing
+    , Workload "dict-int" "Dict build and lookup of size Int keys" DictKeys.benchInt 200000 200000 Nothing
+    , Workload "dict-string" "the same with String keys" DictKeys.benchString 130000 130000 Nothing
+    , Workload "dict-tuple" "the same with (Int, Int) keys" DictKeys.benchTuple 150000 150000 Nothing
+    , Workload "set-algebra" "Set union, intersect, diff and filter over size members" SetAlgebra.bench 70000 70000 Nothing
+    , Workload "set-distinct" "Set.fromList of size values, mostly duplicates" SetDistinct.bench 230000 230000 Nothing
+    , Workload "shuffle-sort" "Fisher-Yates shuffle of an Array of size, then List.sort" ShuffleSort.bench 210000 210000 Nothing
+    , Workload "array-build" "Array.push size elements, then slice and append rounds" ArrayBuild.bench 140000 510000 Nothing
+    , Workload "csv-split" "String.split CSV: size documents of 400 rows" CsvSplit.bench 800 800 Nothing
+    , Workload "string-append" "build text from size pieces with ++" StringBuild.benchAppend 300000 300000 Nothing
+    , Workload "string-join" "the same with String.join" StringBuild.benchJoin 300000 300000 Nothing
+    , Workload "string-concat" "the same with String.concat" StringBuild.benchConcat 250000 250000 Nothing
+    , Workload "prng" "xorshift32 and xorshift128, size steps: Bitwise" Prng.bench 2000000 30000000 Nothing
+    , Workload "popcount" "popcount, trailing zeros and bit reversal over 0 .. size-1" Popcount.bench 1200000 2800000 Nothing
+    , Workload "binary-format" "encode and decode a chunked binary file of size chunks" BinaryFormat.bench 13000 13000 Nothing
+    , Workload "adler32" "Adler-32 of size bytes, read with Decode.loop" Adler32.bench 1000000 1800000 Nothing
+    , Workload "json-dict" "Decode.dict and keyValuePairs over an object of size keys" JsonDict.bench 43000 43000 Nothing
+    , Workload "json-encode" "Encode.encode 0 and 4 of size nested objects" JsonEncode.bench 7000 7000 Nothing
+    , Workload "csv-parser" "elm/parser CSV: size documents of 400 rows" CsvParser.bench 340 340 Nothing
+    , Workload "lexer" "elm/parser lexer: size documents of 600 tokens" Lexer.bench 125 125 Nothing
+    , Workload "list-walk-map" "dot product walked size times over a List Float from List.map" ListOrigin.benchMap 160000 160000 Nothing
+    , Workload "list-walk-take" "the same over an equal list from List.take" ListOrigin.benchTake 160000 160000 Nothing
+    , Workload "bytes-f32-rows" "encode and decode size rows of 384 float32s, a loop per row" BytesRows.benchF32 1000 3200 Nothing
+    , Workload "bytes-u8-rows" "the same with unsignedInt8s" BytesRows.benchU8 1200 3500 Nothing
+    , Workload "decoded-snapshot" "decode size records into a Dict String of records, all live" DecodedSnapshot.bench 5500 11000 Nothing
+    , Workload "bytes-frame" "encode a scene of 2,000 16-byte records size times: sequence (List.map f xs)" BytesFrame.bench 1000 15000 Nothing
+    , Workload "bytes-frame-prefixed" "the same with a u32 length before the records" BytesFrame.benchPrefixed 830 15000 Nothing
+    , Workload "string-callbacks" "String.foldl, any, all, filter and map over 2,000 short words, size passes" StringCallbacks.bench 150 150 Nothing
+    , Workload "dict-char-pairs" "bigram counts of size characters in a Dict (Char, Char) Int" PairKeys.benchCharPairs 1000000 1000000 Nothing
+    , Workload "set-float-pairs" "Set.fromList of size (Float, Float) points, a quarter distinct" PairKeys.benchFloatPairs 600000 600000 Nothing
+    , Workload "kernel-callbacks" "List.sortBy, Array.initialize/map/foldl and List.map2 over size elements" KernelCallbacks.bench 300000 820000 Nothing
+    , Workload "hot-lambda" "size calls that build capture-free functions for List.map/filter/foldl" HotLambda.bench 2000000 4100000 Nothing
+    , Workload "ctor-wrapper" "size iterations through two one-constructor wrappers, Total Int and Label String" CtorLoops.benchWrapper 10000000 88000000 Nothing
+    , Workload "ctor-maybe" "size iterations that get, andThen and match a Maybe of a record" CtorLoops.benchMaybe 10000000 35000000 Nothing
+    , Workload "ctor-step" "a Continue s | Finish a driver run for size steps over a record state" CtorLoops.benchStep 10000000 41000000 Nothing
+    , Workload "ctor-tokens" "a list of size tokens of a four-constructor type, built and scored" CtorLoops.benchTokens 2000000 2000000 Nothing
+    , Workload "ctor-sret" "digit count and sum of 0 .. size-1 by a recursion returning a Pair Int Int" CtorLoops.benchSret 3000000 7300000 Nothing
+    , Workload "ctor-known" "size iterations of a case on Rect and Square values built in place" CtorLoops.benchKnown 10000000 27000000 Nothing
+    , Workload "dict-union-small" "Dict union of 64 small dicts into one of size keys, and diff by 64 small ones" DictAlgebra.benchUnionSmall 200000 200000 Nothing
+    , Workload "dict-longkey" "Dict String build and lookup of size 190-character member-key Strings" TypeKeys.benchDictLongKey 40000 40000 Nothing
+    , Workload "intern-cached-hash" "hash-cons size type trees, each node's hash stored when it is built" TypeKeys.benchInternCached 40000 40000 Nothing
+    , Workload "intern-rehash" "the same, each node's hash recomputed by walking it at every probe" TypeKeys.benchInternRehash 9200 20000 Nothing
+    , Workload "string-eq-prefix" "== of 2,000 distinct 4,000-character keys sharing all but their last 6, size rounds" StringCompare.benchEqPrefix 400 5500 Nothing
+    , Workload "string-eq-same" "== of the same keys with equal copies, size rounds" StringCompare.benchEqSame 300 300 Nothing
+    , Workload "string-compare-prefix" "List.sort of size 2,000-character keys sharing all but their last 6" StringCompare.benchComparePrefix 30000 45000 Nothing
+    , Workload "string-search-contains-flat" "String.contains of 4 needles (early, late, absent) in a 1 Mi-unit haystack, size rounds, a UTF-16 String" (StringSearch.benchContains StringSearch.Flat) 170 620 Nothing
+    , Workload "string-search-contains-utf8" "String.contains of 4 needles (early, late, absent) in a 1 Mi-unit haystack, size rounds, a UTF-8 String" (StringSearch.benchContains StringSearch.Utf8) 100 1100 Nothing
+    , Workload "string-search-contains-rope" "String.contains of 4 needles (early, late, absent) in a 1 Mi-unit haystack, size rounds, a rope of 4 Ki-unit chunks" (StringSearch.benchContains StringSearch.Rope) 170 970 Nothing
+    , Workload "string-search-indexes-flat" "String.indexes of 4 needles (1-8 units) in a 1 Mi-unit haystack, size rounds, a UTF-16 String" (StringSearch.benchIndexes StringSearch.Flat) 2700 600 Nothing
+    , Workload "string-search-indexes-utf8" "String.indexes of 4 needles (1-8 units) in a 1 Mi-unit haystack, size rounds, a UTF-8 String" (StringSearch.benchIndexes StringSearch.Utf8) 2400 1100 Nothing
+    , Workload "string-search-indexes-rope" "String.indexes of 4 needles (1-8 units) in a 1 Mi-unit haystack, size rounds, a rope of 4 Ki-unit chunks" (StringSearch.benchIndexes StringSearch.Rope) 2900 600 Nothing
+    , Workload "string-search-split-flat" "String.split on | of a 1 Mi-unit haystack, size rounds, a UTF-16 String" (StringSearch.benchSplit StringSearch.Flat) 4900 1400 Nothing
+    , Workload "string-search-split-utf8" "String.split on | of a 1 Mi-unit haystack, size rounds, a UTF-8 String" (StringSearch.benchSplit StringSearch.Utf8) 2500 4600 Nothing
+    , Workload "string-search-split-rope" "String.split on | of a 1 Mi-unit haystack, size rounds, a rope of 4 Ki-unit chunks" (StringSearch.benchSplit StringSearch.Rope) 5400 2900 Nothing
+    , Workload "string-search-affix-flat" "startsWith/endsWith with 16- and 1,024-unit affixes on a 1 Mi-unit haystack, size rounds, a UTF-16 String" (StringSearch.benchAffix StringSearch.Flat) 180 55000 Nothing
+    , Workload "string-search-affix-utf8" "startsWith/endsWith with 16- and 1,024-unit affixes on a 1 Mi-unit haystack, size rounds, a UTF-8 String" (StringSearch.benchAffix StringSearch.Utf8) 180 130000 Nothing
+    , Workload "string-search-affix-rope" "startsWith/endsWith with 16- and 1,024-unit affixes on a 1 Mi-unit haystack, size rounds, a rope of 4 Ki-unit chunks" (StringSearch.benchAffix StringSearch.Rope) 200 38000 Nothing
+    , Workload "string-search-rope-tiny-leaves" "String.indexes and contains on a 1 Mi-unit rope of 16,384 64-unit chunks, size rounds" StringSearch.benchRopeTinyLeaves 150 150 Nothing
+    , Workload "string-html-scan" "indexes, split, startsWith and contains over a page of 8,000 elements built by ++, size rounds" StringSearch.benchHtmlScan 62 62 Nothing
+    , Workload "string-slice-walk" "walk a 256 Ki-unit String by left/dropLeft, slice and uncons, size rounds" StringInPlace.benchSliceWalk 1800 600 Nothing
+    , Workload "string-eq-mixed" "== and compare of a 1 Mi-unit text as a rope, UTF-8 and a slice, size rounds" StringInPlace.benchEqMixed 10 110 Nothing    , Workload "dc-string-map-filter" "String.map, filter, any and all over size * 1,000 characters" DirectCallKernels.benchStringMapFilter 3400 7500 Nothing
+    , Workload "dc-array-map-int" "Array.initialize, map and indexedMap over size Ints" DirectCallKernels.benchArrayMapInt 1000000 1600000 Nothing
+    , Workload "dc-array-map-float" "Array.initialize, map and indexedMap over size Floats" DirectCallKernels.benchArrayMapFloat 1000000 2300000 Nothing
+    , Workload "dc-array-map-boxed" "Array.initialize, map and indexedMap over size records" DirectCallKernels.benchArrayMapBoxed 1000000 1400000 Nothing
+    , Workload "dc-sortwith" "List.sortWith on a record field of size records" DirectCallKernels.benchSortWith 200000 200000 Nothing
+    , Workload "dc-sortby-int" "List.sortBy an Int field of size records" DirectCallKernels.benchSortByInt 280000 580000 Nothing
+    , Workload "dc-sortby-float" "List.sortBy a Float field of size records" DirectCallKernels.benchSortByFloat 280000 560000 Nothing
+    , Workload "dc-sortby-string" "List.sortBy a String field of size records" DirectCallKernels.benchSortByString 230000 230000 Nothing
+    , Workload "dc-list-mapn" "List.map2, map3, map4 and map5 over size Ints" DirectCallKernels.benchListMapN 550000 1000000 Nothing
+    , Workload "dc-list-mapn-float" "List.map2, map3 and map5 over size Floats" DirectCallKernels.benchListMapNFloat 600000 1000000 Nothing
+    , Workload "dc-regex-replace" "Regex.replace with a function over size * 200 words" DirectCallKernels.benchRegexReplace 9000 9000 Nothing
+    , Workload "dc-json-list-map5" "decode a 20,000-element list of 5-field objects with map5, size rounds" DirectCallKernels.benchJsonListMap5 18 4 Nothing
+    , Workload "dc-json-array-dict" "decode 20,000 pairs with dict (map2 ...) and array (map2 ...), size rounds" DirectCallKernels.benchJsonArrayDict 8 8 Nothing
     ]
 
 
@@ -268,44 +279,44 @@ workload's default size, so the two figures can be compared.
 -}
 ecoOnlyWorkloads : List Workload
 ecoOnlyWorkloads =
-    [ Workload "seqdict-int" "SeqDict build and lookup of size Int keys (dict-int's work)" SeqDictKeys.benchInt 200000 Nothing
-    , Workload "seqdict-string" "the same with String keys (dict-string's)" SeqDictKeys.benchString 130000 Nothing
-    , Workload "seqdict-tuple" "the same with (Int, Int) keys (dict-tuple's)" SeqDictKeys.benchTuple 150000 Nothing
-    , Workload "seqdict-custom" "the same with Cell Int Int | Label String keys, which Dict cannot take" SeqDictKeys.benchCustom 150000 Nothing
-    , Workload "seqdict-churn" "size inserts into a sliding window of 1,024 keys, each with a remove and a get" SeqDictOps.benchChurn 300000 Nothing
-    , Workload "seqdict-update" "SeqDict.update counts of size keys from a range of size / 16" SeqDictOps.benchUpdate 300000 Nothing
-    , Workload "seqdict-iterate" "ten passes of foldl, foldr, toList, keys, values, map and filter over size entries" SeqDictOps.benchIterate 100000 Nothing
-    , Workload "seqdict-small" "size dicts of 1 to 8 entries, each built and probed" SeqDictOps.benchSmall 300000 Nothing
-    , Workload "seqdict-equality" "== and unorderedEquals, ten times, on dicts of size entries" SeqDictOps.benchEquality 100000 Nothing
-    , Workload "seqdict-algebra" "SeqDict union, intersect, diff and merge over size keys (dict-algebra's work)" SeqDictAlgebra.bench 56000 Nothing
-    , Workload "seqset-distinct" "SeqSet.fromList of size values, mostly duplicates (set-distinct's work)" SeqSetOps.benchDistinct 230000 Nothing
-    , Workload "seqset-algebra" "SeqSet union, intersect, diff and filter over size members (set-algebra's work)" SeqSetOps.benchAlgebra 70000 Nothing
-    , Workload "seqdict-union-small" "dict-union-small's work on SeqDict: small into large, insert-sized" SeqDictAlgebra.benchUnionSmall 200000 Nothing
-    , Workload "seqset-union-small" "the same on SeqSet" SeqSetOps.benchUnionSmall 200000 Nothing
-    , Workload "seqdict-longkey" "dict-longkey's work on SeqDict String: every key hashed in full" SeqLargeKeys.benchLongKey 40000 Nothing
-    , Workload "seqdict-longkey-reuse" "size long key Strings built once, then looked up four times over" SeqLargeKeys.benchLongKeyReuse 40000 Nothing
-    , Workload "seqdict-intern" "intern-cached-hash's work with a SeqDict keyed by the type trees" SeqLargeKeys.benchIntern 40000 Nothing
-    , Workload "seqdict-prefixkey" "size 2,000-character keys sharing all but their last 6, built once, looked up four times over" SeqLargeKeys.benchPrefixKey 20000 Nothing
-    , Workload "seqdict-prefixkey-fresh" "the same, each lookup key freshly built" SeqLargeKeys.benchPrefixKeyFresh 20000 Nothing
-    , Workload "seqdict-collide" "size 4,200-character keys differing only after unit 4,096, past a prefix-only String hash" SeqLargeKeys.benchCollide 1500 Nothing
-    , Workload "seqdict-multi-lookup" "size type-tree keys, each looked up in three dicts and then got-or-inserted: one key, several operations per function" SeqLargeKeys.benchMultiLookup 40000 Nothing
-    , Workload "seqdict-built-keys" "size keys built as prefix ++ middle ++ code from long parts that are keys themselves, each lookup building its key again" SeqLargeKeys.benchBuiltKeys 20000 Nothing
-    , Workload "kv-int" "seqdict-int's work on Kv, the unordered hash trie" KvOps.benchInt 200000 Nothing
-    , Workload "kv-string" "seqdict-string's work on Kv" KvOps.benchString 130000 Nothing
-    , Workload "kv-tuple" "seqdict-tuple's work on Kv" KvOps.benchTuple 150000 Nothing
-    , Workload "kv-custom" "seqdict-custom's work on Kv" KvOps.benchCustom 150000 Nothing
-    , Workload "kv-churn" "seqdict-churn's sliding window on Kv" KvOps.benchChurn 300000 Nothing
-    , Workload "kv-update" "seqdict-update's counts with Kv.update" KvOps.benchUpdate 300000 Nothing
-    , Workload "kv-intern" "seqdict-intern's hash-consing of type trees with a Kv Ty Ty" KvOps.benchIntern 40000 Nothing
-    , Workload "hashcons-plain" "size type terms hash-consed twice through a SeqDict PTy PTy table: every lookup hashes the node's whole subtree" HashCons.benchHashConsPlain 100000 Nothing
-    , Workload "hashcons-hashed" "the same terms with Hashed children and HashedSet.intern: every node hashes from its children's stored hashes" HashCons.benchHashConsHashed 100000 Nothing
-    , Workload "seqdict-structkeys" "size keys (List Int, String) with 50-element lists in a SeqDict, each looked up 20 times: every lookup hashes the list" HashCons.benchStructKeysPlain 20000 Nothing
-    , Workload "hasheddict-structkeys" "the same keys made Hashed once in a HashedDict, every lookup probing with the same Hashed objects" HashCons.benchStructKeysHashed 20000 Nothing
-    , Workload "traverse-plain" "a balanced tree of 2^14 leaves built once, its leaves summed size times" HashCons.benchTraversePlain 200 Nothing
-    , Workload "traverse-hashed" "the same tree with Hashed children, each reached through Hash.value" HashCons.benchTraverseHashed 200 Nothing
-    , Workload "hashed-build" "a tree of 2^12 leaves built size times through a recursive builder whose children are hashed (builder ...), each summed" HashCons.benchBuildHashed 200 Nothing
-    , Workload "hashed-spine" "size values hashed (case ... of ...), two branches of three building a constructor, summed through Hash.value" HashCons.benchSpineHashed 1000000 Nothing
-    , Workload "seqset-prefixkey-rounds" "size 500-character keys sharing all but their last 6 in a SeqSet, member-tested 32 times over" SeqLargeKeys.benchSetPrefixRounds 15000 Nothing
+    [ Workload "seqdict-int" "SeqDict build and lookup of size Int keys (dict-int's work)" SeqDictKeys.benchInt 200000 200000 Nothing
+    , Workload "seqdict-string" "the same with String keys (dict-string's)" SeqDictKeys.benchString 130000 250000 Nothing
+    , Workload "seqdict-tuple" "the same with (Int, Int) keys (dict-tuple's)" SeqDictKeys.benchTuple 150000 300000 Nothing
+    , Workload "seqdict-custom" "the same with Cell Int Int | Label String keys, which Dict cannot take" SeqDictKeys.benchCustom 150000 250000 Nothing
+    , Workload "seqdict-churn" "size inserts into a sliding window of 1,024 keys, each with a remove and a get" SeqDictOps.benchChurn 300000 300000 Nothing
+    , Workload "seqdict-update" "SeqDict.update counts of size keys from a range of size / 16" SeqDictOps.benchUpdate 300000 300000 Nothing
+    , Workload "seqdict-iterate" "ten passes of foldl, foldr, toList, keys, values, map and filter over size entries" SeqDictOps.benchIterate 100000 100000 Nothing
+    , Workload "seqdict-small" "size dicts of 1 to 8 entries, each built and probed" SeqDictOps.benchSmall 300000 300000 Nothing
+    , Workload "seqdict-equality" "== and unorderedEquals, ten times, on dicts of size entries" SeqDictOps.benchEquality 100000 100000 Nothing
+    , Workload "seqdict-algebra" "SeqDict union, intersect, diff and merge over size keys (dict-algebra's work)" SeqDictAlgebra.bench 56000 56000 Nothing
+    , Workload "seqset-distinct" "SeqSet.fromList of size values, mostly duplicates (set-distinct's work)" SeqSetOps.benchDistinct 230000 230000 Nothing
+    , Workload "seqset-algebra" "SeqSet union, intersect, diff and filter over size members (set-algebra's work)" SeqSetOps.benchAlgebra 70000 70000 Nothing
+    , Workload "seqdict-union-small" "dict-union-small's work on SeqDict: small into large, insert-sized" SeqDictAlgebra.benchUnionSmall 200000 200000 Nothing
+    , Workload "seqset-union-small" "the same on SeqSet" SeqSetOps.benchUnionSmall 200000 200000 Nothing
+    , Workload "seqdict-longkey" "dict-longkey's work on SeqDict String: every key hashed in full" SeqLargeKeys.benchLongKey 40000 40000 Nothing
+    , Workload "seqdict-longkey-reuse" "size long key Strings built once, then looked up four times over" SeqLargeKeys.benchLongKeyReuse 40000 40000 Nothing
+    , Workload "seqdict-intern" "intern-cached-hash's work with a SeqDict keyed by the type trees" SeqLargeKeys.benchIntern 40000 40000 Nothing
+    , Workload "seqdict-prefixkey" "size 2,000-character keys sharing all but their last 6, built once, looked up four times over" SeqLargeKeys.benchPrefixKey 20000 65000 Nothing
+    , Workload "seqdict-prefixkey-fresh" "the same, each lookup key freshly built" SeqLargeKeys.benchPrefixKeyFresh 20000 31000 Nothing
+    , Workload "seqdict-collide" "size 4,200-character keys differing only after unit 4,096, past a prefix-only String hash" SeqLargeKeys.benchCollide 1500 19000 Nothing
+    , Workload "seqdict-multi-lookup" "size type-tree keys, each looked up in three dicts and then got-or-inserted: one key, several operations per function" SeqLargeKeys.benchMultiLookup 40000 40000 Nothing
+    , Workload "seqdict-built-keys" "size keys built as prefix ++ middle ++ code from long parts that are keys themselves, each lookup building its key again" SeqLargeKeys.benchBuiltKeys 20000 43000 Nothing
+    , Workload "kv-int" "seqdict-int's work on Kv, the unordered hash trie" KvOps.benchInt 200000 360000 Nothing
+    , Workload "kv-string" "seqdict-string's work on Kv" KvOps.benchString 130000 270000 Nothing
+    , Workload "kv-tuple" "seqdict-tuple's work on Kv" KvOps.benchTuple 150000 340000 Nothing
+    , Workload "kv-custom" "seqdict-custom's work on Kv" KvOps.benchCustom 150000 260000 Nothing
+    , Workload "kv-churn" "seqdict-churn's sliding window on Kv" KvOps.benchChurn 300000 620000 Nothing
+    , Workload "kv-update" "seqdict-update's counts with Kv.update" KvOps.benchUpdate 300000 460000 Nothing
+    , Workload "kv-intern" "seqdict-intern's hash-consing of type trees with a Kv Ty Ty" KvOps.benchIntern 40000 40000 Nothing
+    , Workload "hashcons-plain" "size type terms hash-consed twice through a SeqDict PTy PTy table: every lookup hashes the node's whole subtree" HashCons.benchHashConsPlain 100000 100000 Nothing
+    , Workload "hashcons-hashed" "the same terms with Hashed children and HashedSet.intern: every node hashes from its children's stored hashes" HashCons.benchHashConsHashed 100000 100000 Nothing
+    , Workload "seqdict-structkeys" "size keys (List Int, String) with 50-element lists in a SeqDict, each looked up 20 times: every lookup hashes the list" HashCons.benchStructKeysPlain 20000 20000 Nothing
+    , Workload "hasheddict-structkeys" "the same keys made Hashed once in a HashedDict, every lookup probing with the same Hashed objects" HashCons.benchStructKeysHashed 20000 75000 Nothing
+    , Workload "traverse-plain" "a balanced tree of 2^14 leaves built once, its leaves summed size times" HashCons.benchTraversePlain 200 2700 Nothing
+    , Workload "traverse-hashed" "the same tree with Hashed children, each reached through Hash.value" HashCons.benchTraverseHashed 200 2100 Nothing
+    , Workload "hashed-build" "a tree of 2^12 leaves built size times through a recursive builder whose children are hashed (builder ...), each summed" HashCons.benchBuildHashed 200 2500 Nothing
+    , Workload "hashed-spine" "size values hashed (case ... of ...), two branches of three building a constructor, summed through Hash.value" HashCons.benchSpineHashed 1000000 2600000 Nothing
+    , Workload "seqset-prefixkey-rounds" "size 500-character keys sharing all but their last 6 in a SeqSet, member-tested 32 times over" SeqLargeKeys.benchSetPrefixRounds 15000 39000 Nothing
     ]
 
 
@@ -319,6 +330,7 @@ type alias Options =
     , list : Bool
     , print : Bool
     , json : Bool
+    , nativeSizes : Bool
     , selected : List ( Workload, Int )
     }
 
@@ -338,6 +350,10 @@ parseArgs args options =
         "--json" :: rest ->
             parseArgs rest { options | json = True }
 
+        "--native-sizes" :: rest ->
+            -- Already set by `main`, before any workload is selected, so it applies wherever it is.
+            parseArgs rest { options | nativeSizes = True }
+
         "--warmup" :: n :: rest ->
             count "--warmup" 0 n |> Result.andThen (\w -> parseArgs rest { options | warmup = w })
 
@@ -349,13 +365,13 @@ parseArgs args options =
                 Err ("unknown option " ++ arg)
 
             else
-                selection arg |> Result.andThen (\s -> parseArgs rest { options | selected = options.selected ++ [ s ] })
+                selection options arg |> Result.andThen (\s -> parseArgs rest { options | selected = options.selected ++ [ s ] })
 
 
-{-| `NAME` or `NAME=SIZE`.
+{-| `NAME` or `NAME=SIZE`; a bare `NAME` takes the workload's default size (`defaultSize`).
 -}
-selection : String -> Result String ( Workload, Int )
-selection arg =
+selection : Options -> String -> Result String ( Workload, Int )
+selection options arg =
     let
         ( name, size ) =
             case String.split "=" arg of
@@ -369,13 +385,24 @@ selection arg =
         w :: _ ->
             case size of
                 Nothing ->
-                    Ok ( w, w.size )
+                    Ok ( w, defaultSize options w )
 
                 Just s ->
                     count name 1 s |> Result.map (\n -> ( w, n ))
 
         [] ->
             Err ("unknown workload " ++ name ++ " (see --list)")
+
+
+{-| The size a workload runs at when none is given: its native size under `--native-sizes`.
+-}
+defaultSize : Options -> Workload -> Int
+defaultSize options w =
+    if options.nativeSizes then
+        w.nativeSize
+
+    else
+        w.size
 
 
 count : String -> Int -> String -> Result String Int
@@ -535,7 +562,7 @@ runAll env options =
     let
         chosen =
             if List.isEmpty options.selected then
-                List.map (\w -> ( w, w.size )) workloads
+                List.map (\w -> ( w, defaultSize options w )) workloads
 
             else
                 options.selected
@@ -590,6 +617,7 @@ listWorkloads env options =
                         Encode.object
                             [ ( "name", Encode.string w.name )
                             , ( "size", Encode.int w.size )
+                            , ( "nativeSize", Encode.int w.nativeSize )
                             , ( "about", Encode.string w.about )
                             , ( "ecoOnly", Encode.bool (List.member w.name (List.map .name ecoOnlyWorkloads)) )
                             ]
@@ -602,7 +630,7 @@ listWorkloads env options =
 
     else
         workloads
-            |> List.map (\w -> String.padRight 17 ' ' w.name ++ String.padLeft 9 ' ' (String.fromInt w.size) ++ "  " ++ w.about)
+            |> List.map (\w -> String.padRight 17 ' ' w.name ++ String.padLeft 9 ' ' (String.fromInt w.size) ++ String.padLeft 9 ' ' (String.fromInt w.nativeSize) ++ "  " ++ w.about)
             |> String.join "\n"
             |> (\listing -> Stream.logLine listing env.stdout)
 
@@ -638,7 +666,7 @@ main : Platform.Program System.Environment () ()
 main =
     System.simpleProgram
         (\env ->
-            case parseArgs (List.drop 1 env.args) (Options 3 11 False False False []) of
+            case parseArgs (List.drop 1 env.args) (Options 3 11 False False False (List.member "--native-sizes" (List.drop 1 env.args)) []) of
                 Ok options ->
                     if options.list then
                         listWorkloads env options
