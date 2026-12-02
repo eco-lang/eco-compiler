@@ -9,21 +9,21 @@ module {
 
     // Write as big-endian
     %size = arith.constant 16 : i32
-    %be_buf = bf.alloc %size : !eco.value
-    %be_c0 = bf.cursor.init %be_buf : !eco.value -> !bf.cursor
-    %be_c1 = bf.write.f64 %be_c0, %val (be) : !bf.cursor
+    %be_buf = eco.bf.alloc %size : !eco.value
+    %be_c0 = eco.bf.cursor.init %be_buf : !eco.value -> !eco.bf.cursor
+    %be_c1 = eco.bf.write.f64 %be_c0, %val (be) : !eco.bf.cursor
 
     // Write as little-endian
-    %le_buf = bf.alloc %size : !eco.value
-    %le_c0 = bf.cursor.init %le_buf : !eco.value -> !bf.cursor
-    %le_c1 = bf.write.f64 %le_c0, %val (le) : !bf.cursor
+    %le_buf = eco.bf.alloc %size : !eco.value
+    %le_c0 = eco.bf.cursor.init %le_buf : !eco.value -> !eco.bf.cursor
+    %le_c1 = eco.bf.write.f64 %le_c0, %val (le) : !eco.bf.cursor
 
     // Read first byte of each
-    %be_rc0 = bf.decoder.cursor.init %be_buf : !eco.value -> !bf.cursor
-    %be_b1, %be_rc1 = bf.read.u8 %be_rc0 : i64, !bf.cursor
+    %be_rc0 = eco.bf.decoder.cursor.init %be_buf : !eco.value -> !eco.bf.cursor
+    %be_b1, %be_rc1 = eco.bf.read.u8 %be_rc0 : i64, !eco.bf.cursor
 
-    %le_rc0 = bf.decoder.cursor.init %le_buf : !eco.value -> !bf.cursor
-    %le_b1, %le_rc1 = bf.read.u8 %le_rc0 : i64, !bf.cursor
+    %le_rc0 = eco.bf.decoder.cursor.init %le_buf : !eco.value -> !eco.bf.cursor
+    %le_b1, %le_rc1 = eco.bf.read.u8 %le_rc0 : i64, !eco.bf.cursor
 
     // BE: first byte is 0x3F (63)
     eco.dbg %be_b1 : i64

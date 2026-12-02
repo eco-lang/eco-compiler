@@ -1,10 +1,11 @@
-//===- BFToLLVM.cpp - BF dialect to LLVM dialect lowering -----------------===//
+//===- BFToLLVM.cpp - eco.bf ops to LLVM dialect lowering -----------------===//
 //
-// The BF (ByteFusion) dialect describes fused Bytes encoders and decoders as
-// straight-line reads and writes through a cursor, and this pass turns it into
-// LLVM dialect so that those reads and writes become plain loads and stores.
+// The eco.bf (BytesFusion) ops of the eco dialect (EcoBFOps.td) describe fused
+// Bytes encoders and decoders as straight-line reads and writes through a
+// cursor, and this pass turns them into LLVM dialect so that those reads and
+// writes become plain loads and stores. It runs just before EcoToLLVM.
 //
-// A cursor (`bf.cursor`) is a position in a ByteBuffer's body together with the
+// A cursor (`eco.bf.cursor`) is a position in a ByteBuffer's body together with the
 // end of that body. It lowers to an LLVM struct of two raw pointers,
 // `{current, end}`. Most bf ops lower to inline LLVM ops on that struct: a load
 // or store at `current`, then a new cursor with `current` advanced. The rest
@@ -22,9 +23,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "../BF/BFDialect.h"
-#include "../BF/BFOps.h"
-#include "../BF/BFTypes.h"
 #include "../EcoDialect.h"
 #include "../EcoOps.h"
 #include "../Passes.h"
@@ -52,16 +50,20 @@ static_assert(llvm::endianness::native == llvm::endianness::little,
               "Eco assumes a little-endian host (Bytes swaps, HPointer layout)");
 
 using namespace mlir;
-using namespace bf;
 
 namespace {
+
+// Returns whether `op` is one of the eco.bf ops this pass lowers.
+bool isBFOp(Operation *op) {
+    return op->getName().getStringRef().starts_with("eco.bf.");
+}
 
 //===----------------------------------------------------------------------===//
 // Type Converter
 //===----------------------------------------------------------------------===//
 
 /**
- * The type converter for this pass: a `bf.cursor` becomes the LLVM struct
+ * The type converter for this pass: a `eco.bf.cursor` becomes the LLVM struct
  * `{ptr, ptr}` (current, end), and an `eco.value` becomes ptr addrspace(1).
  *
  * The `eco.value` conversion must agree with the one EcoToLLVM uses, since
@@ -70,7 +72,7 @@ namespace {
 class BFTypeConverter : public LLVMTypeConverter {
 public:
     explicit BFTypeConverter(MLIRContext *ctx) : LLVMTypeConverter(ctx) {
-        addConversion([](bf::CursorType type) -> Type {
+        addConversion([](eco::BFCursorType type) -> Type {
             auto ptrType = LLVM::LLVMPointerType::get(type.getContext());
             return LLVM::LLVMStructType::getLiteral(type.getContext(),
                                                      {ptrType, ptrType});
@@ -223,20 +225,20 @@ static Value advanceCursor(OpBuilder &builder, Location loc, Value cursor,
 //
 // A GC point here is an op that may run a GC, as `mayCollect` decides. Every
 // cursor that is live across a GC point is re-derived from its buffer:
-// bf.cursor.offsets before the op records the cursor's two offsets from the
-// start of the buffer's body, and bf.cursor.rebase after it builds a new
+// eco.bf.cursor.offsets before the op records the cursor's two offsets from the
+// start of the buffer's body, and eco.bf.cursor.rebase after it builds a new
 // cursor at those offsets in the (possibly moved) body. A structural check
 // then rejects any cursor use still reachable from its definition through a
 // GC point.
 //
 // To re-derive a cursor, its buffer must be known. Cursors are grouped into
-// classes with a union-find: a cursor made by bf.cursor.init or
-// bf.decoder.cursor.init starts a class whose buffer is that op's operand, and
+// classes with a union-find: a cursor made by eco.bf.cursor.init or
+// eco.bf.decoder.cursor.init starts a class whose buffer is that op's operand, and
 // a cursor that a bf op, a loop, a region result or a branch argument passes
 // along joins the class of the cursor it came from. A class reached from two
 // different buffers is ambiguous and has no known buffer.
 //
-// bf.read.bytes and bf.read.utf8 are GC points themselves. Their own
+// eco.bf.read.bytes and eco.bf.read.utf8 are GC points themselves. Their own
 // lowerings re-derive the cursor (and, for read.bytes, the source pointer)
 // from the buffer this analysis finds for their cursor, after the allocation;
 // elm_utf8_decode re-derives its own source pointer.
@@ -258,8 +260,8 @@ public:
     // Rewrites `top` so that no cursor is live across a GC point, then checks
     // that none is. Emits an error on the offending op and fails when a
     // cursor that must be re-derived has no single buffer in scope, when an
-    // encoder buffer that must be a builder was not made by bf.alloc or has a
-    // cursor used outside the bf.alloc's block or by a terminator, or when the
+    // encoder buffer that must be a builder was not made by eco.bf.alloc or has a
+    // cursor used outside the eco.bf.alloc's block or by a terminator, or when the
     // check finds a cursor use reachable through a GC point. On failure `top`
     // may already be partly rewritten.
     LogicalResult run(Operation *top) {
@@ -280,8 +282,8 @@ public:
     // Returns whether `op`, or an op nested in it, may run a GC.
     //
     // The answer is conservative: an op not known to be GC-free counts as a GC
-    // point. A bf op is one only if it is bf.alloc, bf.read.bytes or
-    // bf.read.utf8. An `eco.call` is not one if it carries
+    // point. A bf op is one only if it is eco.bf.alloc, eco.bf.read.bytes or
+    // eco.bf.read.utf8. An `eco.call` is not one if it carries
     // `eco.callee_gc_leaf`, and neither is any `eco.call`, `func.call` or
     // `llvm.call` whose callee is a scratch helper, a cursor marker (as
     // `eco::markers` defines them) or an LLVM function declared with the
@@ -310,8 +312,8 @@ private:
     SmallVector<Value> cursors;           // Every cursor value seen, including rebased ones.
     SmallVector<Value> rebasedCursors;    // One member per rebase inserted.
 
-    // Returns whether `v` is a `bf.cursor`.
-    static bool isCursor(Value v) { return isa<bf::CursorType>(v.getType()); }
+    // Returns whether `v` is a `eco.bf.cursor`.
+    static bool isCursor(Value v) { return isa<eco::BFCursorType>(v.getType()); }
 
     // Returns whether `op` belongs to the dialect with namespace `ns`.
     static bool inDialect(Operation *op, StringRef ns) {
@@ -348,8 +350,8 @@ private:
                             return true;
             return false;
         }
-        if (inDialect(op, "bf"))
-            return isa<bf::AllocOp, bf::ReadBytesOp, bf::ReadUtf8Op>(op);
+        if (isBFOp(op))
+            return isa<eco::BFAllocOp, eco::BFReadBytesOp, eco::BFReadUtf8Op>(op);
         if (isa<eco::CallOp>(op)) {
             if (op->hasAttr("eco.callee_gc_leaf"))
                 return false;
@@ -432,13 +434,13 @@ private:
                     cursors.push_back(r);
         });
         top->walk([&](Operation *op) {
-            if (auto init = dyn_cast<bf::CursorInitOp>(op)) {
+            if (auto init = dyn_cast<eco::BFCursorInitOp>(op)) {
                 parent.try_emplace(init.getCursor(), init.getCursor());
                 setBuffer(find(init.getCursor()), init.getBuffer());
-            } else if (auto init = dyn_cast<bf::DecoderCursorInitOp>(op)) {
+            } else if (auto init = dyn_cast<eco::BFDecoderCursorInitOp>(op)) {
                 parent.try_emplace(init.getCursor(), init.getCursor());
                 setBuffer(find(init.getCursor()), init.getBytes());
-            } else if (inDialect(op, "bf")) {
+            } else if (isBFOp(op)) {
                 // A cursor-threading op: its new cursor points into the
                 // same buffer as the cursor it consumed.
                 for (Value in : op->getOperands())
@@ -516,10 +518,10 @@ private:
         return success();
     }
 
-    // Brackets each GC point in `top` with bf.cursor.offsets and
-    // bf.cursor.rebase for every cursor visible at it and used after it, and
+    // Brackets each GC point in `top` with eco.bf.cursor.offsets and
+    // eco.bf.cursor.rebase for every cursor visible at it and used after it, and
     // redirects those later uses to the rebased cursor. Also requires a known
-    // buffer for the cursor of every bf.read.bytes and bf.read.utf8. Fails,
+    // buffer for the cursor of every eco.bf.read.bytes and eco.bf.read.utf8. Fails,
     // with an error emitted, as `bufferFor` does.
     //
     // A cursor used inside a nested op after the GC point is redirected too.
@@ -536,7 +538,7 @@ private:
             for (Operation *gcPoint : ops) {
                 if (!mayCollect(gcPoint))
                     continue;
-                // The cursor results of bf.read.bytes / bf.read.utf8 are
+                // The cursor results of eco.bf.read.bytes / eco.bf.read.utf8 are
                 // re-derived by their own lowering; only cursors defined
                 // before the op need a rebase.
                 for (size_t i = 0; i < cursors.size(); ++i) {
@@ -548,10 +550,10 @@ private:
                         return failure();
                     Location loc = gcPoint->getLoc();
                     builder.setInsertionPoint(gcPoint);
-                    auto offsets = bf::CursorOffsetsOp::create(builder,
+                    auto offsets = eco::BFCursorOffsetsOp::create(builder,
                         loc, builder.getI64Type(), builder.getI64Type(), cursor, buffer);
                     builder.setInsertionPointAfter(gcPoint);
-                    auto rebase = bf::CursorRebaseOp::create(builder,
+                    auto rebase = eco::BFCursorRebaseOp::create(builder,
                         loc, cursor.getType(), buffer, offsets.getPos(), offsets.getEnd());
                     Value fresh = rebase.getCursor();
                     cursor.replaceUsesWithIf(fresh, [&](OpOperand &use) {
@@ -568,7 +570,7 @@ private:
         // The two allocating reads need their cursor's buffer whether or not
         // a cursor is live across them: their lowerings re-derive from it.
         WalkResult wr = top->walk([&](Operation *op) {
-            if (!isa<bf::ReadBytesOp, bf::ReadUtf8Op>(op))
+            if (!isa<eco::BFReadBytesOp, eco::BFReadUtf8Op>(op))
                 return WalkResult::advance();
             Value buffer;
             if (failed(bufferFor(op->getOperand(0), op, buffer)))
@@ -579,33 +581,33 @@ private:
     }
 
     // Marks as a builder each buffer that an encoder writes after a GC point,
-    // by inserting bf.builder.begin right after its bf.alloc and
-    // bf.builder.end after the last op in that block that uses one of its
+    // by inserting eco.bf.builder.begin right after its eco.bf.alloc and
+    // eco.bf.builder.end after the last op in that block that uses one of its
     // rebased cursor classes.
     //
     // A buffer written after a GC point has survived a GC. HEAP_SNAPSHOT_001
     // forbids writing into an object that has survived a GC unless its
     // builder bit is set, and a builder is kept young until the bit is
     // cleared (HEAP_BUILDER_001). An encoder buffer is one reached from a
-    // bf.cursor.init, not a bf.decoder.cursor.init. Fails with an error when
-    // such a buffer is not the result of bf.alloc, or when one of its cursors
-    // is used outside the bf.alloc's block or by a terminator.
+    // eco.bf.cursor.init, not a eco.bf.decoder.cursor.init. Fails with an error when
+    // such a buffer is not the result of eco.bf.alloc, or when one of its cursors
+    // is used outside the eco.bf.alloc's block or by a terminator.
     LogicalResult insertBuilders(Operation *top) {
         llvm::DenseSet<Value> rebasedReps;
         for (Value v : rebasedCursors)
             rebasedReps.insert(find(v));
         llvm::MapVector<Value, SmallVector<Value, 2>> writers; // buffer -> classes
-        top->walk([&](bf::CursorInitOp init) {
+        top->walk([&](eco::BFCursorInitOp init) {
             Value rep = find(init.getCursor());
             if (rebasedReps.contains(rep))
                 writers[init.getBuffer()].push_back(rep);
         });
         OpBuilder builder(top->getContext());
         for (auto &[buffer, reps] : writers) {
-            auto alloc = buffer.getDefiningOp<bf::AllocOp>();
+            auto alloc = buffer.getDefiningOp<eco::BFAllocOp>();
             if (!alloc) {
                 top->emitError("bf: an encoder writes after a GC point into a buffer "
-                               "not allocated by bf.alloc, which cannot be a builder "
+                               "not allocated by eco.bf.alloc, which cannot be a builder "
                                "(BFOPS_039)");
                 return failure();
             }
@@ -618,7 +620,7 @@ private:
                     Operation *anc = block->findAncestorOpInBlock(*user);
                     if (!anc || anc->hasTrait<OpTrait::IsTerminator>()) {
                         user->emitError("bf: an encoder cursor that crosses a GC point "
-                                        "leaves the block of its bf.alloc (BFOPS_039)");
+                                        "leaves the block of its eco.bf.alloc (BFOPS_039)");
                         return failure();
                     }
                     if (!last || last->isBeforeInBlock(anc))
@@ -626,9 +628,9 @@ private:
                 }
             }
             builder.setInsertionPointAfter(alloc);
-            bf::BuilderBeginOp::create(builder, alloc.getLoc(), buffer);
+            eco::BFBuilderBeginOp::create(builder, alloc.getLoc(), buffer);
             builder.setInsertionPointAfter(last);
-            bf::BuilderEndOp::create(builder, last->getLoc(), buffer);
+            eco::BFBuilderEndOp::create(builder, last->getLoc(), buffer);
         }
         return success();
     }
@@ -699,20 +701,20 @@ private:
 //===----------------------------------------------------------------------===//
 
 /**
- * Lowers bf.alloc to a call of `elm_alloc_bytebuffer`, whose ptr addrspace(1)
+ * Lowers eco.bf.alloc to a call of `elm_alloc_bytebuffer`, whose ptr addrspace(1)
  * result is the converted `eco.value` with no cast.
  *
  * Like every pattern here that takes `rt`, it keeps a reference to it, which
  * must outlive the pattern.
  */
-struct AllocOpLowering : public OpConversionPattern<bf::AllocOp> {
+struct AllocOpLowering : public OpConversionPattern<eco::BFAllocOp> {
     const BFRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations.
     AllocOpLowering(const TypeConverter &tc, MLIRContext *ctx, const BFRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
-    matchAndRewrite(AllocOp op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFAllocOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
 
@@ -725,17 +727,17 @@ struct AllocOpLowering : public OpConversionPattern<bf::AllocOp> {
 };
 
 /**
- * Lowers bf.cursor.init to a cursor from the buffer's data pointer to that
+ * Lowers eco.bf.cursor.init to a cursor from the buffer's data pointer to that
  * pointer plus its length, both read from the runtime.
  */
-struct CursorInitOpLowering : public OpConversionPattern<bf::CursorInitOp> {
+struct CursorInitOpLowering : public OpConversionPattern<eco::BFCursorInitOp> {
     const BFRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations, which must outlive it.
     CursorInitOpLowering(const TypeConverter &tc, MLIRContext *ctx, const BFRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
-    matchAndRewrite(CursorInitOp op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFCursorInitOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
 
@@ -759,14 +761,14 @@ struct CursorInitOpLowering : public OpConversionPattern<bf::CursorInitOp> {
 };
 
 /**
- * Lowers bf.write.u8 to a store of the value's low byte and a cursor one byte
+ * Lowers eco.bf.write.u8 to a store of the value's low byte and a cursor one byte
  * further on.
  */
-struct WriteU8OpLowering : public OpConversionPattern<bf::WriteU8Op> {
+struct WriteU8OpLowering : public OpConversionPattern<eco::BFWriteU8Op> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(WriteU8Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFWriteU8Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getType());
@@ -789,18 +791,18 @@ struct WriteU8OpLowering : public OpConversionPattern<bf::WriteU8Op> {
 };
 
 /**
- * Lowers bf.write.u16 to an unaligned store of the value's low 16 bits and a
+ * Lowers eco.bf.write.u16 to an unaligned store of the value's low 16 bits and a
  * cursor two bytes further on.
  *
  * The bytes are swapped for big-endian and stored as they are otherwise, so
  * the result is right only on a little-endian target. The 32-bit and float
  * writes below do the same.
  */
-struct WriteU16OpLowering : public OpConversionPattern<bf::WriteU16Op> {
+struct WriteU16OpLowering : public OpConversionPattern<eco::BFWriteU16Op> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(WriteU16Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFWriteU16Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getType());
@@ -810,7 +812,7 @@ struct WriteU16OpLowering : public OpConversionPattern<bf::WriteU16Op> {
         Value val16 = LLVM::TruncOp::create(rewriter,
             loc, rewriter.getI16Type(), adaptor.getValue());
 
-        if (op.getEndianness() == bf::Endianness::BE) {
+        if (op.getEndianness() == eco::BFEndianness::BE) {
             val16 = LLVM::ByteSwapOp::create(rewriter, loc, val16);
         }
 
@@ -827,14 +829,14 @@ struct WriteU16OpLowering : public OpConversionPattern<bf::WriteU16Op> {
 };
 
 /**
- * Lowers bf.write.u32 to an unaligned store of the value's low 32 bits and a
+ * Lowers eco.bf.write.u32 to an unaligned store of the value's low 32 bits and a
  * cursor four bytes further on.
  */
-struct WriteU32OpLowering : public OpConversionPattern<bf::WriteU32Op> {
+struct WriteU32OpLowering : public OpConversionPattern<eco::BFWriteU32Op> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(WriteU32Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFWriteU32Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getType());
@@ -844,7 +846,7 @@ struct WriteU32OpLowering : public OpConversionPattern<bf::WriteU32Op> {
         Value val32 = LLVM::TruncOp::create(rewriter,
             loc, rewriter.getI32Type(), adaptor.getValue());
 
-        if (op.getEndianness() == bf::Endianness::BE) {
+        if (op.getEndianness() == eco::BFEndianness::BE) {
             val32 = LLVM::ByteSwapOp::create(rewriter, loc, val32);
         }
 
@@ -861,14 +863,14 @@ struct WriteU32OpLowering : public OpConversionPattern<bf::WriteU32Op> {
 };
 
 /**
- * Lowers bf.write.f32 to an unaligned store of the f64 value rounded to f32,
+ * Lowers eco.bf.write.f32 to an unaligned store of the f64 value rounded to f32,
  * and a cursor four bytes further on.
  */
-struct WriteF32OpLowering : public OpConversionPattern<bf::WriteF32Op> {
+struct WriteF32OpLowering : public OpConversionPattern<eco::BFWriteF32Op> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(WriteF32Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFWriteF32Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getType());
@@ -882,7 +884,7 @@ struct WriteF32OpLowering : public OpConversionPattern<bf::WriteF32Op> {
         Value asInt = LLVM::BitcastOp::create(rewriter,
             loc, rewriter.getI32Type(), val32);
 
-        if (op.getEndianness() == bf::Endianness::BE) {
+        if (op.getEndianness() == eco::BFEndianness::BE) {
             asInt = LLVM::ByteSwapOp::create(rewriter, loc, asInt);
         }
 
@@ -901,14 +903,14 @@ struct WriteF32OpLowering : public OpConversionPattern<bf::WriteF32Op> {
 };
 
 /**
- * Lowers bf.write.f64 to an unaligned store of the value and a cursor eight
+ * Lowers eco.bf.write.f64 to an unaligned store of the value and a cursor eight
  * bytes further on.
  */
-struct WriteF64OpLowering : public OpConversionPattern<bf::WriteF64Op> {
+struct WriteF64OpLowering : public OpConversionPattern<eco::BFWriteF64Op> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(WriteF64Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFWriteF64Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getType());
@@ -920,7 +922,7 @@ struct WriteF64OpLowering : public OpConversionPattern<bf::WriteF64Op> {
         Value asInt = LLVM::BitcastOp::create(rewriter,
             loc, rewriter.getI64Type(), val64);
 
-        if (op.getEndianness() == bf::Endianness::BE) {
+        if (op.getEndianness() == eco::BFEndianness::BE) {
             asInt = LLVM::ByteSwapOp::create(rewriter, loc, asInt);
         }
 
@@ -939,17 +941,17 @@ struct WriteF64OpLowering : public OpConversionPattern<bf::WriteF64Op> {
 };
 
 /**
- * Lowers bf.write.bytes to a memcpy of the source buffer's whole contents and
+ * Lowers eco.bf.write.bytes to a memcpy of the source buffer's whole contents and
  * a cursor that many bytes further on.
  */
-struct WriteBytesOpLowering : public OpConversionPattern<bf::WriteBytesOp> {
+struct WriteBytesOpLowering : public OpConversionPattern<eco::BFWriteBytesOp> {
     const BFRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations, which must outlive it.
     WriteBytesOpLowering(const TypeConverter &tc, MLIRContext *ctx, const BFRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
-    matchAndRewrite(WriteBytesOp op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFWriteBytesOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getType());
@@ -979,17 +981,17 @@ struct WriteBytesOpLowering : public OpConversionPattern<bf::WriteBytesOp> {
 };
 
 /**
- * Lowers bf.write.utf8 to a call of `elm_utf8_copy`, and a cursor advanced by
+ * Lowers eco.bf.write.utf8 to a call of `elm_utf8_copy`, and a cursor advanced by
  * the byte count it returns.
  */
-struct WriteUtf8OpLowering : public OpConversionPattern<bf::WriteUtf8Op> {
+struct WriteUtf8OpLowering : public OpConversionPattern<eco::BFWriteUtf8Op> {
     const BFRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations, which must outlive it.
     WriteUtf8OpLowering(const TypeConverter &tc, MLIRContext *ctx, const BFRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
-    matchAndRewrite(WriteUtf8Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFWriteUtf8Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getType());
@@ -1009,16 +1011,16 @@ struct WriteUtf8OpLowering : public OpConversionPattern<bf::WriteUtf8Op> {
 };
 
 /**
- * Lowers bf.utf8_width to a call of `elm_utf8_width`.
+ * Lowers eco.bf.utf8_width to a call of `elm_utf8_width`.
  */
-struct Utf8WidthOpLowering : public OpConversionPattern<bf::Utf8WidthOp> {
+struct Utf8WidthOpLowering : public OpConversionPattern<eco::BFUtf8WidthOp> {
     const BFRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations, which must outlive it.
     Utf8WidthOpLowering(const TypeConverter &tc, MLIRContext *ctx, const BFRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
-    matchAndRewrite(Utf8WidthOp op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFUtf8WidthOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
 
@@ -1030,16 +1032,16 @@ struct Utf8WidthOpLowering : public OpConversionPattern<bf::Utf8WidthOp> {
 };
 
 /**
- * Lowers bf.bytes_width to a call of `elm_bytebuffer_len`.
+ * Lowers eco.bf.bytes_width to a call of `elm_bytebuffer_len`.
  */
-struct BytesWidthOpLowering : public OpConversionPattern<bf::BytesWidthOp> {
+struct BytesWidthOpLowering : public OpConversionPattern<eco::BFBytesWidthOp> {
     const BFRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations, which must outlive it.
     BytesWidthOpLowering(const TypeConverter &tc, MLIRContext *ctx, const BFRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
-    matchAndRewrite(BytesWidthOp op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFBytesWidthOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
 
@@ -1051,17 +1053,17 @@ struct BytesWidthOpLowering : public OpConversionPattern<bf::BytesWidthOp> {
 };
 
 /**
- * Lowers bf.encoder.width to a call of `elm_encoder_size`, the runtime walker
+ * Lowers eco.bf.encoder.width to a call of `elm_encoder_size`, the runtime walker
  * that measures an encoder tree's width in bytes.
  */
-struct EncoderWidthOpLowering : public OpConversionPattern<bf::EncoderWidthOp> {
+struct EncoderWidthOpLowering : public OpConversionPattern<eco::BFEncoderWidthOp> {
     const BFRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations, which must outlive it.
     EncoderWidthOpLowering(const TypeConverter &tc, MLIRContext *ctx, const BFRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
-    matchAndRewrite(EncoderWidthOp op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFEncoderWidthOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
 
@@ -1073,21 +1075,21 @@ struct EncoderWidthOpLowering : public OpConversionPattern<bf::EncoderWidthOp> {
 };
 
 /**
- * Lowers bf.write.encoder to a call of `elm_encoder_write_into` at the
+ * Lowers eco.bf.write.encoder to a call of `elm_encoder_write_into` at the
  * cursor's current pointer, and a cursor advanced by the byte count it
  * returns.
  *
  * `mayCollect` does not count this op as a GC point, so the walker must not
  * run a GC.
  */
-struct WriteEncoderOpLowering : public OpConversionPattern<bf::WriteEncoderOp> {
+struct WriteEncoderOpLowering : public OpConversionPattern<eco::BFWriteEncoderOp> {
     const BFRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations, which must outlive it.
     WriteEncoderOpLowering(const TypeConverter &tc, MLIRContext *ctx, const BFRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
-    matchAndRewrite(WriteEncoderOp op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFWriteEncoderOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getType());
@@ -1107,14 +1109,14 @@ struct WriteEncoderOpLowering : public OpConversionPattern<bf::WriteEncoderOp> {
 };
 
 /**
- * Lowers bf.require to an i1 that is true when the cursor's current pointer
+ * Lowers eco.bf.require to an i1 that is true when the cursor's current pointer
  * plus the required byte count does not pass its end, compared unsigned.
  */
-struct RequireOpLowering : public OpConversionPattern<bf::RequireOp> {
+struct RequireOpLowering : public OpConversionPattern<eco::BFRequireOp> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(RequireOp op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFRequireOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
 
@@ -1140,16 +1142,16 @@ struct RequireOpLowering : public OpConversionPattern<bf::RequireOp> {
 // the requested byte order, so it is independent of the target's endianness
 // and alignment. Integers are widened to i64 and floats to f64, and each read
 // yields the value and a cursor past it. No read checks the end; a preceding
-// bf.require is what checks the end.
+// eco.bf.require is what checks the end.
 
 /**
- * Lowers bf.read.u8 to a byte load zero-extended to i64.
+ * Lowers eco.bf.read.u8 to a byte load zero-extended to i64.
  */
-struct ReadU8OpLowering : public OpConversionPattern<bf::ReadU8Op> {
+struct ReadU8OpLowering : public OpConversionPattern<eco::BFReadU8Op> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(ReadU8Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFReadU8Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getNewCursor().getType());
@@ -1169,13 +1171,13 @@ struct ReadU8OpLowering : public OpConversionPattern<bf::ReadU8Op> {
 };
 
 /**
- * Lowers bf.read.i8 to a byte load sign-extended to i64.
+ * Lowers eco.bf.read.i8 to a byte load sign-extended to i64.
  */
-struct ReadI8OpLowering : public OpConversionPattern<bf::ReadI8Op> {
+struct ReadI8OpLowering : public OpConversionPattern<eco::BFReadI8Op> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(ReadI8Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFReadI8Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getNewCursor().getType());
@@ -1195,13 +1197,13 @@ struct ReadI8OpLowering : public OpConversionPattern<bf::ReadI8Op> {
 };
 
 /**
- * Lowers bf.read.u16 to a 16-bit value zero-extended to i64.
+ * Lowers eco.bf.read.u16 to a 16-bit value zero-extended to i64.
  */
-struct ReadU16OpLowering : public OpConversionPattern<bf::ReadU16Op> {
+struct ReadU16OpLowering : public OpConversionPattern<eco::BFReadU16Op> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(ReadU16Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFReadU16Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getNewCursor().getType());
@@ -1219,7 +1221,7 @@ struct ReadU16OpLowering : public OpConversionPattern<bf::ReadU16Op> {
 
         Value eight = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI16Type(), 8);
         Value val16;
-        if (op.getEndianness() == bf::Endianness::BE) {
+        if (op.getEndianness() == eco::BFEndianness::BE) {
             // Big-endian: (b0 << 8) | b1
             Value shifted = LLVM::ShlOp::create(rewriter, loc, b0_16, eight);
             val16 = LLVM::OrOp::create(rewriter, loc, shifted, b1_16);
@@ -1240,13 +1242,13 @@ struct ReadU16OpLowering : public OpConversionPattern<bf::ReadU16Op> {
 };
 
 /**
- * Lowers bf.read.i16 to a 16-bit value sign-extended to i64.
+ * Lowers eco.bf.read.i16 to a 16-bit value sign-extended to i64.
  */
-struct ReadI16OpLowering : public OpConversionPattern<bf::ReadI16Op> {
+struct ReadI16OpLowering : public OpConversionPattern<eco::BFReadI16Op> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(ReadI16Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFReadI16Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getNewCursor().getType());
@@ -1264,7 +1266,7 @@ struct ReadI16OpLowering : public OpConversionPattern<bf::ReadI16Op> {
 
         Value eight = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI16Type(), 8);
         Value val16;
-        if (op.getEndianness() == bf::Endianness::BE) {
+        if (op.getEndianness() == eco::BFEndianness::BE) {
             Value shifted = LLVM::ShlOp::create(rewriter, loc, b0_16, eight);
             val16 = LLVM::OrOp::create(rewriter, loc, shifted, b1_16);
         } else {
@@ -1283,13 +1285,13 @@ struct ReadI16OpLowering : public OpConversionPattern<bf::ReadI16Op> {
 };
 
 /**
- * Lowers bf.read.u32 to a 32-bit value zero-extended to i64.
+ * Lowers eco.bf.read.u32 to a 32-bit value zero-extended to i64.
  */
-struct ReadU32OpLowering : public OpConversionPattern<bf::ReadU32Op> {
+struct ReadU32OpLowering : public OpConversionPattern<eco::BFReadU32Op> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(ReadU32Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFReadU32Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getNewCursor().getType());
@@ -1306,7 +1308,7 @@ struct ReadU32OpLowering : public OpConversionPattern<bf::ReadU32Op> {
 
         Value val32 = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(), 0);
         for (int i = 0; i < 4; ++i) {
-            int byteIdx = (op.getEndianness() == bf::Endianness::BE) ? i : (3 - i);
+            int byteIdx = (op.getEndianness() == eco::BFEndianness::BE) ? i : (3 - i);
             Value ext = LLVM::ZExtOp::create(rewriter, loc, rewriter.getI32Type(), bytes[byteIdx]);
             int shift = (3 - i) * 8;
             if (shift > 0) {
@@ -1328,13 +1330,13 @@ struct ReadU32OpLowering : public OpConversionPattern<bf::ReadU32Op> {
 };
 
 /**
- * Lowers bf.read.i32 to a 32-bit value sign-extended to i64.
+ * Lowers eco.bf.read.i32 to a 32-bit value sign-extended to i64.
  */
-struct ReadI32OpLowering : public OpConversionPattern<bf::ReadI32Op> {
+struct ReadI32OpLowering : public OpConversionPattern<eco::BFReadI32Op> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(ReadI32Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFReadI32Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getNewCursor().getType());
@@ -1351,7 +1353,7 @@ struct ReadI32OpLowering : public OpConversionPattern<bf::ReadI32Op> {
 
         Value val32 = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(), 0);
         for (int i = 0; i < 4; ++i) {
-            int byteIdx = (op.getEndianness() == bf::Endianness::BE) ? i : (3 - i);
+            int byteIdx = (op.getEndianness() == eco::BFEndianness::BE) ? i : (3 - i);
             Value ext = LLVM::ZExtOp::create(rewriter, loc, rewriter.getI32Type(), bytes[byteIdx]);
             int shift = (3 - i) * 8;
             if (shift > 0) {
@@ -1373,13 +1375,13 @@ struct ReadI32OpLowering : public OpConversionPattern<bf::ReadI32Op> {
 };
 
 /**
- * Lowers bf.read.f32 to a 32-bit pattern read as f32 and extended to f64.
+ * Lowers eco.bf.read.f32 to a 32-bit pattern read as f32 and extended to f64.
  */
-struct ReadF32OpLowering : public OpConversionPattern<bf::ReadF32Op> {
+struct ReadF32OpLowering : public OpConversionPattern<eco::BFReadF32Op> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(ReadF32Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFReadF32Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getNewCursor().getType());
@@ -1396,7 +1398,7 @@ struct ReadF32OpLowering : public OpConversionPattern<bf::ReadF32Op> {
 
         Value val32 = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(), 0);
         for (int i = 0; i < 4; ++i) {
-            int byteIdx = (op.getEndianness() == bf::Endianness::BE) ? i : (3 - i);
+            int byteIdx = (op.getEndianness() == eco::BFEndianness::BE) ? i : (3 - i);
             Value ext = LLVM::ZExtOp::create(rewriter, loc, rewriter.getI32Type(), bytes[byteIdx]);
             int shift = (3 - i) * 8;
             if (shift > 0) {
@@ -1420,13 +1422,13 @@ struct ReadF32OpLowering : public OpConversionPattern<bf::ReadF32Op> {
 };
 
 /**
- * Lowers bf.read.f64 to a 64-bit pattern read as f64.
+ * Lowers eco.bf.read.f64 to a 64-bit pattern read as f64.
  */
-struct ReadF64OpLowering : public OpConversionPattern<bf::ReadF64Op> {
+struct ReadF64OpLowering : public OpConversionPattern<eco::BFReadF64Op> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(ReadF64Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFReadF64Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getNewCursor().getType());
@@ -1443,7 +1445,7 @@ struct ReadF64OpLowering : public OpConversionPattern<bf::ReadF64Op> {
 
         Value val64 = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(), 0);
         for (int i = 0; i < 8; ++i) {
-            int byteIdx = (op.getEndianness() == bf::Endianness::BE) ? i : (7 - i);
+            int byteIdx = (op.getEndianness() == eco::BFEndianness::BE) ? i : (7 - i);
             Value ext = LLVM::ZExtOp::create(rewriter, loc, rewriter.getI64Type(), bytes[byteIdx]);
             int shift = (7 - i) * 8;
             if (shift > 0) {
@@ -1485,17 +1487,17 @@ static std::pair<Value, Value> cursorOffsets(OpBuilder &builder, Location loc,
 }
 
 /**
- * Lowers bf.cursor.offsets to the cursor's two offsets from the start of its
+ * Lowers eco.bf.cursor.offsets to the cursor's two offsets from the start of its
  * buffer's body.
  */
-struct CursorOffsetsOpLowering : public OpConversionPattern<bf::CursorOffsetsOp> {
+struct CursorOffsetsOpLowering : public OpConversionPattern<eco::BFCursorOffsetsOp> {
     const BFRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations, which must outlive it.
     CursorOffsetsOpLowering(const TypeConverter &tc, MLIRContext *ctx, const BFRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
-    matchAndRewrite(bf::CursorOffsetsOp op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFCursorOffsetsOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Value data = LLVM::CallOp::create(rewriter,
@@ -1507,17 +1509,17 @@ struct CursorOffsetsOpLowering : public OpConversionPattern<bf::CursorOffsetsOp>
 };
 
 /**
- * Lowers bf.cursor.rebase to a cursor at the given offsets from the start of
+ * Lowers eco.bf.cursor.rebase to a cursor at the given offsets from the start of
  * the buffer's body, as the body is at that point.
  */
-struct CursorRebaseOpLowering : public OpConversionPattern<bf::CursorRebaseOp> {
+struct CursorRebaseOpLowering : public OpConversionPattern<eco::BFCursorRebaseOp> {
     const BFRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations, which must outlive it.
     CursorRebaseOpLowering(const TypeConverter &tc, MLIRContext *ctx, const BFRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
-    matchAndRewrite(bf::CursorRebaseOp op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFCursorRebaseOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Value data = LLVM::CallOp::create(rewriter,
@@ -1533,7 +1535,7 @@ struct CursorRebaseOpLowering : public OpConversionPattern<bf::CursorRebaseOp> {
 };
 
 /**
- * Lowers bf.builder.begin or bf.builder.end, whichever `OpT` is, to a call of
+ * Lowers eco.bf.builder.begin or eco.bf.builder.end, whichever `OpT` is, to a call of
  * `fn` on the buffer. `fn` is the runtime function that sets or clears the
  * buffer's builder bit, as `elm_bytebuffer_builder_begin` describes.
  */
@@ -1554,7 +1556,7 @@ struct BuilderBitOpLowering : public OpConversionPattern<OpT> {
 };
 
 /**
- * Lowers bf.read.bytes to a new ByteBuffer holding the next `len` bytes, a
+ * Lowers eco.bf.read.bytes to a new ByteBuffer holding the next `len` bytes, a
  * cursor past them, and an `ok` that is always true.
  *
  * The allocation may run a GC that moves the source buffer, so the cursor's
@@ -1563,7 +1565,7 @@ struct BuilderBitOpLowering : public OpConversionPattern<OpT> {
  * `gc` knows no buffer for the cursor. It keeps references to `rt` and `gc`,
  * which must outlive it.
  */
-struct ReadBytesOpLowering : public OpConversionPattern<bf::ReadBytesOp> {
+struct ReadBytesOpLowering : public OpConversionPattern<eco::BFReadBytesOp> {
     const BFRuntimeFuncs &rt;
     CursorGCSafety &gc;
     // Creates the pattern over `rt`'s declarations and `gc`'s buffers.
@@ -1572,7 +1574,7 @@ struct ReadBytesOpLowering : public OpConversionPattern<bf::ReadBytesOp> {
         : OpConversionPattern(tc, ctx), rt(rt), gc(gc) {}
 
     LogicalResult
-    matchAndRewrite(ReadBytesOp op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFReadBytesOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getNewCursor().getType());
@@ -1619,7 +1621,7 @@ struct ReadBytesOpLowering : public OpConversionPattern<bf::ReadBytesOp> {
 };
 
 /**
- * Lowers bf.read.utf8 to a call of `elm_utf8_decode` on the next `len`
+ * Lowers eco.bf.read.utf8 to a call of `elm_utf8_decode` on the next `len`
  * bytes, a cursor past them, and an `ok` that is true when the result is not
  * null.
  *
@@ -1629,7 +1631,7 @@ struct ReadBytesOpLowering : public OpConversionPattern<bf::ReadBytesOp> {
  * truncated to 32 bits. The pattern fails to match when `gc` knows no buffer
  * for the cursor. It keeps references to `rt` and `gc`, which must outlive it.
  */
-struct ReadUtf8OpLowering : public OpConversionPattern<bf::ReadUtf8Op> {
+struct ReadUtf8OpLowering : public OpConversionPattern<eco::BFReadUtf8Op> {
     const BFRuntimeFuncs &rt;
     CursorGCSafety &gc;
     // Creates the pattern over `rt`'s declarations and `gc`'s buffers.
@@ -1638,7 +1640,7 @@ struct ReadUtf8OpLowering : public OpConversionPattern<bf::ReadUtf8Op> {
         : OpConversionPattern(tc, ctx), rt(rt), gc(gc) {}
 
     LogicalResult
-    matchAndRewrite(ReadUtf8Op op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFReadUtf8Op op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getNewCursor().getType());
@@ -1678,16 +1680,16 @@ struct ReadUtf8OpLowering : public OpConversionPattern<bf::ReadUtf8Op> {
 };
 
 /**
- * Lowers bf.decoder.cursor.init the same way as bf.cursor.init.
+ * Lowers eco.bf.decoder.cursor.init the same way as eco.bf.cursor.init.
  */
-struct DecoderCursorInitOpLowering : public OpConversionPattern<bf::DecoderCursorInitOp> {
+struct DecoderCursorInitOpLowering : public OpConversionPattern<eco::BFDecoderCursorInitOp> {
     const BFRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations, which must outlive it.
     DecoderCursorInitOpLowering(const TypeConverter &tc, MLIRContext *ctx, const BFRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
-    matchAndRewrite(DecoderCursorInitOp op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFDecoderCursorInitOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
 
@@ -1711,13 +1713,13 @@ struct DecoderCursorInitOpLowering : public OpConversionPattern<bf::DecoderCurso
 };
 
 /**
- * Lowers bf.cursor.ptr to the cursor's current pointer as an i64.
+ * Lowers eco.bf.cursor.ptr to the cursor's current pointer as an i64.
  */
-struct CursorPtrOpLowering : public OpConversionPattern<bf::CursorPtrOp> {
+struct CursorPtrOpLowering : public OpConversionPattern<eco::BFCursorPtrOp> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult
-    matchAndRewrite(CursorPtrOp op, OpAdaptor adaptor,
+    matchAndRewrite(eco::BFCursorPtrOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Value ptr = extractPtr(rewriter, loc, adaptor.getCursor());
@@ -1744,12 +1746,12 @@ struct BFToLLVMPass : public PassWrapper<BFToLLVMPass, OperationPass<ModuleOp>> 
 
     StringRef getArgument() const override { return "bf-to-llvm"; }
     StringRef getDescription() const override {
-        return "Lower BF dialect to LLVM dialect";
+        return "Lower the eco.bf ops to LLVM dialect";
     }
 
     void getDependentDialects(DialectRegistry &registry) const override {
         registry.insert<LLVM::LLVMDialect>();
-        registry.insert<bf::BFDialect>();
+        registry.insert<eco::EcoDialect>();
     }
 
     void runOnOperation() override {
@@ -1760,7 +1762,6 @@ struct BFToLLVMPass : public PassWrapper<BFToLLVMPass, OperationPass<ModuleOp>> 
         // chunks; each index's flag is written only by the chunk that holds
         // it. Only those ops are analysed and converted, and a module with
         // none gets no symbol table and none of the 12 runtime declarations.
-        Dialect *bfDialect = ctx->getLoadedDialect<bf::BFDialect>();
         SmallVector<Operation *> tops;
         for (Operation &op : *module.getBody())
             tops.push_back(&op);
@@ -1768,7 +1769,7 @@ struct BFToLLVMPass : public PassWrapper<BFToLLVMPass, OperationPass<ModuleOp>> 
         eco::forEachChunk(ctx, tops.size(), [&](size_t lo, size_t hi) {
             for (size_t i = lo; i < hi; ++i)
                 tops[i]->walk([&](Operation *op) {
-                    if (op->getDialect() == bfDialect) {
+                    if (isBFOp(op)) {
                         hasBf[i] = 1;
                         return WalkResult::interrupt();
                     }
@@ -1800,9 +1801,9 @@ struct BFToLLVMPass : public PassWrapper<BFToLLVMPass, OperationPass<ModuleOp>> 
 
         ConversionTarget target(*ctx);
         target.addLegalDialect<LLVM::LLVMDialect>();
-        target.addIllegalDialect<bf::BFDialect>();
-        // No non-bf op is converted; later passes lower them.
-        target.markUnknownOpDynamicallyLegal([](Operation *op) { return true; });
+        // Every eco.bf op is converted; no other op is, as later passes
+        // lower them.
+        target.markUnknownOpDynamicallyLegal([](Operation *op) { return !isBFOp(op); });
 
         RewritePatternSet patterns(ctx);
 
@@ -1819,9 +1820,9 @@ struct BFToLLVMPass : public PassWrapper<BFToLLVMPass, OperationPass<ModuleOp>> 
         patterns.add<ReadUtf8OpLowering>(typeConverter, ctx, rtFuncs, gcSafety);
         patterns.add<CursorOffsetsOpLowering>(typeConverter, ctx, rtFuncs);
         patterns.add<CursorRebaseOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<BuilderBitOpLowering<bf::BuilderBeginOp>>(typeConverter, ctx,
+        patterns.add<BuilderBitOpLowering<eco::BFBuilderBeginOp>>(typeConverter, ctx,
                                                                 rtFuncs.builderBegin);
-        patterns.add<BuilderBitOpLowering<bf::BuilderEndOp>>(typeConverter, ctx,
+        patterns.add<BuilderBitOpLowering<eco::BFBuilderEndOp>>(typeConverter, ctx,
                                                               rtFuncs.builderEnd);
 
         patterns.add<

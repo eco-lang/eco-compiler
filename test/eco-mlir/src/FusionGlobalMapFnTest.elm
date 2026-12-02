@@ -11,7 +11,7 @@ encoded bytes are `[ 0, 0, 0, 3, 7, 8, 9 ]` and `Bytes.width` is 7.
 
 Exercises the `MonoVarGlobal` case of `reifyMapBody` in compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm: the map
 function is a named top-level function, which the body lookup beta-reduces, so the encoder
-fuses into an `ELoop` that lowers to `scf.while` with `bf.write.u8` inside (the CHECK-MLIR
+fuses into an `ELoop` that lowers to `scf.while` with `eco.bf.write.u8` inside (the CHECK-MLIR
 lines). The reifier once rejected global map functions and fell back to the kernel encoder. The
 header is `unsignedInt32 BE (List.length xs)`, the length-prefix shape `reifyLengthPrefixedLoop`
 expects.
@@ -26,7 +26,7 @@ post-inline constructor forms (`U8 n`) the way the header recogniser accepts `U3
 
 -- CHECK: FusionGlobalMapFnTest: 7
 -- CHECK-MLIR: scf.while
--- CHECK-MLIR: bf.write.u8
+-- CHECK-MLIR: eco.bf.write.u8
 
 import Bytes exposing (Bytes, Endianness(..))
 import Bytes.Encode as E

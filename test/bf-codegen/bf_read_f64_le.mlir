@@ -1,21 +1,21 @@
 // RUN: %ecoc %s -emit=jit 2>&1 | %FileCheck %s
 //
-// Test bf.read.f64 with little-endian
+// Test eco.bf.read.f64 with little-endian
 
 module {
   func.func @main() -> i64 {
     // Create buffer
     %size = arith.constant 16 : i32
-    %buffer = bf.alloc %size : !eco.value
-    %cursor0 = bf.cursor.init %buffer : !eco.value -> !bf.cursor
+    %buffer = eco.bf.alloc %size : !eco.value
+    %cursor0 = eco.bf.cursor.init %buffer : !eco.value -> !eco.bf.cursor
 
     // Write f64 little-endian
     %val = arith.constant -9.87654321098765 : f64
-    %cursor1 = bf.write.f64 %cursor0, %val (le) : !bf.cursor
+    %cursor1 = eco.bf.write.f64 %cursor0, %val (le) : !eco.bf.cursor
 
     // Read back
-    %read_cursor0 = bf.decoder.cursor.init %buffer : !eco.value -> !bf.cursor
-    %read_val, %read_cursor1 = bf.read.f64 %read_cursor0 (le) : f64, !bf.cursor
+    %read_cursor0 = eco.bf.decoder.cursor.init %buffer : !eco.value -> !eco.bf.cursor
+    %read_val, %read_cursor1 = eco.bf.read.f64 %read_cursor0 (le) : f64, !eco.bf.cursor
 
     eco.dbg %read_val : f64
     // CHECK: -9.87654

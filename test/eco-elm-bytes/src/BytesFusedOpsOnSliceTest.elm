@@ -11,7 +11,7 @@ bytes. Its first 40 bytes are taken as a new `Bytes` value, and a `map2` of two
 
 Exercises a fused decoder over a `Tag_ByteBufferSlice` input. If the bytes-fusion pass
 (`compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm`) fuses the `map2`, the decoder
-cursor is set up by `bf.decoder.cursor.init`, lowered in
+cursor is set up by `eco.bf.decoder.cursor.init`, lowered in
 `runtime/src/codegen/Passes/BFToLLVM.cpp`, which once read the length through
 `elm_bytebuffer_len` and asserted on slices (finding F3 / gap G7 in `plans/string-bytes-
 testing-gap.md`). Assert-enabled builds then aborted; unfused reads were always slice-

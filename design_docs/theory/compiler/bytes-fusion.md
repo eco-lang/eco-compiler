@@ -1,6 +1,6 @@
 # Bytes fusion
 
-Bytes fusion compiles a call to `Bytes.Encode.encode` or `Bytes.Decode.decode` into code that writes or reads the buffer directly, whenever MLIR generation can read the encoder's or decoder's shape from the program after inlining. A fused encoder works out the exact size of its output, allocates one buffer of that size and writes each value through a cursor, in order. A fused decoder checks that enough bytes remain before each read and produces `Nothing` as soon as a check fails. The fused code is written in a small dialect of its own, `bf`, built around that cursor, and is lowered to loads, stores and calls to runtime helpers. When part of an encoder cannot be read, that part is built as an ordinary `Encoder` value and written into the same buffer by the kernel's own walker. When nothing in an encoder can be read, or a decoder cannot be read whole, the call stays a plain call to the C++ kernel that implements elm/bytes. That fallback is always correct, because the kernel is the reference for what elm/bytes means.
+Bytes fusion compiles a call to `Bytes.Encode.encode` or `Bytes.Decode.decode` into code that writes or reads the buffer directly, whenever MLIR generation can read the encoder's or decoder's shape from the program after inlining. A fused encoder works out the exact size of its output, allocates one buffer of that size and writes each value through a cursor, in order. A fused decoder checks that enough bytes remain before each read and produces `Nothing` as soon as a check fails. The fused code is written in a small family of eco operations, `eco.bf.*`, built around that cursor, and is lowered to loads, stores and calls to runtime helpers. When part of an encoder cannot be read, that part is built as an ordinary `Encoder` value and written into the same buffer by the kernel's own walker. When nothing in an encoder can be read, or a decoder cannot be read whole, the call stays a plain call to the C++ kernel that implements elm/bytes. That fallback is always correct, because the kernel is the reference for what elm/bytes means.
 
 ## The kernel is the reference
 
@@ -20,7 +20,7 @@ The recognizer matches elm/bytes by name and nothing else. It accepts globals wh
 
 ## Three stages
 
-Fusion runs in three stages over three modules. The first, in `Reify`, reads an expression and returns the encoder as a list of nodes or the decoder as a tree, or returns nothing. The second, also in `Reify`, flattens that structure into a short list of cursor operations, a small form whose types `LoopIR` defines. The third, `Emit`, turns the operations into `bf` operations, structured control flow and a few eco operations. The values inside the operations, such as the integer to write, a length or the function given to `map`, stay as unlowered Elm expressions until emission compiles them through a callback into the ordinary expression generator, so the emitter never depends on the expression generator's module.
+Fusion runs in three stages over three modules. The first, in `Reify`, reads an expression and returns the encoder as a list of nodes or the decoder as a tree, or returns nothing. The second, also in `Reify`, flattens that structure into a short list of cursor operations, a small form whose types `LoopIR` defines. The third, `Emit`, turns the operations into `eco.bf` operations, structured control flow and a few eco operations. The values inside the operations, such as the integer to write, a length or the function given to `map`, stay as unlowered Elm expressions until emission compiles them through a callback into the ordinary expression generator, so the emitter never depends on the expression generator's module.
 
 The middle form exists to separate what the shape is from how it is emitted. It holds no pointers and no MLIR, so recognition can be tested without MLIR, and emission does not depend on the patterns of the program graph. Sizes have a small type of their own in it, so that terms known at compile time and terms known only at run time can be mixed and the constants folded together.
 
@@ -73,9 +73,9 @@ A decoder fuses from fixed-width reads, `bytes n`, `string n`, `succeed`, `fail`
 Each read is guarded by its own bounds check, and failure is a branch. The shape of one fused read is:
 
 ```
-%ok = bf.require %cur, N
+%ok = eco.bf.require %cur, N
 %r  = scf.if %ok -> !eco.value {
-        %v, %cur2 = bf.read.* %cur
+        %v, %cur2 = eco.bf.read.* %cur
         ... the rest of the decoder on %cur2 ...
         scf.yield %inner
       } else {
@@ -90,17 +90,17 @@ The fused code and the kernel must agree on failure, and they do: both give `Not
 
 Fewer decoders reach the recognizer than its patterns cover. A decoder that takes arguments, such as `unsignedInt16 LE`, `float64 BE` or `string n`, has already been inlined into a decoder wrapped around a kernel read by the time MLIR generation runs, and the recognizer does not read that form, so it does not fuse. Decoders with no arguments, such as `unsignedInt8`, stay as named globals and do fuse.
 
-## The bf dialect
+## The eco.bf operations
 
-The `bf` dialect is the language fused code is written in. Its one type, `!bf.cursor`, is a position in a buffer, held as a pair of plain pointers: the current position and the end of the buffer. Every read or write takes a cursor and returns the advanced one, so the order of the accesses is explicit in the data flow and the emitter threads a single cursor through them. Its 30 operations allocate a buffer and place a cursor in it, read and write fixed-width values, copy bytes and UTF-8 strings, compute the run-time widths that an encoder's size needs, check bounds, and hand an opaque `Encoder` value to the kernel's walker for sizing and writing; four more are inserted by the lowering itself, to rebuild a cursor across a point that may collect and to mark a buffer as a builder. All of them are declared in one TableGen file.
+The `eco.bf.*` operations, a family within the eco dialect, are the language fused code is written in. Their one type, `!eco.bf.cursor`, is a position in a buffer, held as a pair of plain pointers: the current position and the end of the buffer. Every read or write takes a cursor and returns the advanced one, so the order of the accesses is explicit in the data flow and the emitter threads a single cursor through them. Its 30 operations allocate a buffer and place a cursor in it, read and write fixed-width values, copy bytes and UTF-8 strings, compute the run-time widths that an encoder's size needs, check bounds, and hand an opaque `Encoder` value to the kernel's walker for sizing and writing; four more are inserted by the lowering itself, to rebuild a cursor across a point that may collect and to mark a buffer as a builder. All of them are declared in one TableGen file, `EcoBFOps.td`, which `Ops.td` includes.
 
-Reads are unchecked loads. A bounds check operation, `bf.require`, says whether a given number of bytes remain, and every read must sit inside a region that a passing check dominates. Separating the check from the read lets one check cover many reads, as the count loop's does, and lets the emitter decide where the failure branch goes. The dialect has no hand-written verifiers, so the rule that every read follows a passing check is kept by the emitter, and nothing in the dialect checks it.
+Reads are unchecked loads. A bounds check operation, `eco.bf.require`, says whether a given number of bytes remain, and every read must sit inside a region that a passing check dominates. Separating the check from the read lets one check cover many reads, as the count loop's does, and lets the emitter decide where the failure branch goes. The operations have no hand-written verifiers, so the rule that every read follows a passing check is kept by the emitter, and nothing in the IR checks it.
 
 Generated code never computes an address inside a buffer or string header. It calls runtime helpers for a buffer's length and data pointer, a string's UTF-8 width and its copy into the buffer, strict UTF-8 decoding (which returns null on invalid input), and allocating a buffer. A byte buffer has flat, large-header and slice forms, and a string has UTF-16, rope, slice and UTF-8 forms. Because only the helpers know them, adding a form changes only the helpers. How those values are stored is described in [runtime-data-structures.md](../runtime/data-structures.md).
 
 A lowering pass of its own, `BFToLLVM`, turns the operations into loads, stores, byte swaps and calls to those helpers; where it runs among the other passes is described in [lowering-passes.md](../backend/lowering-passes.md). The hand-written MLIR fixtures that pin each operation's lowering are described in [codegen-tests.md](../verification/codegen-tests.md).
 
-The dialect is separate from eco so that the eco dialect stays stable and byte fusion can be switched on or off without touching it. The cursor type stays private to `bf`, and its lowering is one pass rather than patterns mixed into the eco lowering. The emitter gives every heap operand of a `bf` operation eco's boxed value type, so the two dialects meet only at heap values. The operations themselves declare those operands as any type, so nothing in `bf` enforces this. The eco dialect itself is described in [eco-dialect.md](../backend/eco-dialect.md).
+The operations were once a separate `bf` dialect; they now belong to eco, in a file of their own. Their lowering is still one pass, `BFToLLVM`, run just before the eco lowering, rather than patterns mixed into it; it picks out its operations by the `eco.bf.` prefix of their names. Every heap operand and result of an `eco.bf` operation is declared as eco's boxed value type, `!eco.value`, so the verifier checks what the emitter produces. The eco dialect itself is described in [eco-dialect.md](../backend/eco-dialect.md).
 
 ## The cursor and the collector
 
@@ -122,7 +122,7 @@ The emitter compiles the expression of a string, a `Bytes` value or an opaque le
 
 ## Examples of changes that fit the theory
 
-- Another elm/bytes primitive or combinator: a node in `Reify`, an operation in the middle form, an emitter case, a `bf` operation with a runtime helper for any layout detail, and a lowering pattern in `BFToLLVM`. The opaque leaf follows exactly this path.
+- Another elm/bytes primitive or combinator: a node in `Reify`, an operation in the middle form, an emitter case, an `eco.bf` operation with a runtime helper for any layout detail, and a lowering pattern in `BFToLLVM`. The opaque leaf follows exactly this path.
 - Another shape that inlining produces: teach the recognizer to look through it, as it looks through `let` bindings, local variables and eta-expanded helpers, rather than naming the helper that produced it.
 - Carrying a fact from recognition to emission: put it in the node, as the loop's element type is carried, rather than working it out again in the emitter.
 - Another buffer or string representation: change only the runtime helpers. Buffer slices and the UTF-8 string forms are handled this way, in the helpers alone.
@@ -150,11 +150,11 @@ Code:
 
 - `compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm`: recognition, the node types (`EncoderNode`, `DecoderNode`), `reifyEncoderWith`, `reifyEncoderHelp`, `reifyLoop`, and conversion to the middle form (`nodesToOps`, `decoderNodeToOps`).
 - `compiler/src/Compiler/GenerateMlir/BytesFusion/LoopIR.elm`: the program, operation and width types (`EncoderProgram`, `Op`, `DecoderProgram`, `DecoderOp`, `FixedRead`, `WidthExpr`).
-- `compiler/src/Compiler/GenerateMlir/BytesFusion/Emit.elm`: emission to `bf` and `scf` (`emitDecoderOpsNested`, `addNodeWidth`).
+- `compiler/src/Compiler/GenerateMlir/BytesFusion/Emit.elm`: emission to `eco.bf` and `scf` (`emitDecoderOpsNested`, `addNodeWidth`).
 - `compiler/src/Compiler/GenerateMlir/Expr.elm`: `generateSaturatedCallFusionGate`, `tryBytesEncodeFusion`, `tryEncoderFusionWithBindings`, `tryInlinedDecodeFusion`, `bfExprCompiler`, and the kernel fallbacks in `generateSaturatedCallNoFusion`.
 - `compiler/src/Compiler/MonoOpt/InlineSimplify.elm`: `defaultWhitelist`, `buildBodyLookup`.
 - `compiler/src/Compiler/Config.elm`: `BytesFusionConfig` (`bytesFusion.enabled`, hash token `bf=`).
-- `runtime/src/codegen/BF/BFOps.td`: the dialect and `!bf.cursor`; `runtime/src/codegen/Passes/BFToLLVM.cpp`: `BFToLLVM`, including the rebuilding of cursors across points that may collect (`CursorGCSafety`).
+- `runtime/src/codegen/EcoBFOps.td`: the `eco.bf` operations and `!eco.bf.cursor`; `runtime/src/codegen/Passes/BFToLLVM.cpp`: `BFToLLVM`, including the rebuilding of cursors across points that may collect (`CursorGCSafety`).
 - `runtime/src/allocator/ElmBytesRuntime.h`, `runtime/src/allocator/ElmBytesRuntime.cpp`: the helper interface (`elm_alloc_bytebuffer`, `elm_utf8_decode`, the buffer and UTF-8 helpers).
 - `elm-kernel-cpp/src/bytes/BytesExports.cpp`: `elm_encoder_size`, `elm_encoder_write_into`, and the kernel `Elm_Kernel_Bytes_encode` and `Elm_Kernel_Bytes_decode` used as the fallback.
 - `test/elm-bytes/src/` (for example `FusionPartialOpaqueTest`, `BytesLoopFusionShapesTest`, `DecodeFailureInCombinatorTest`, `DecodeStringStrictFusedTest`, `BytesLoopFusionGcStressTest`), pinned with `CHECK-MLIR` where fusion must fire; `test/bf-codegen/` for the dialect.

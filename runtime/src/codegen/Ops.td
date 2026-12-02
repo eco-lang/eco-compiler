@@ -3507,3 +3507,9 @@ def Eco_MakeClosureOp : Eco_Op<"make.closure", [
     "$function `,` $env prop-dict attr-dict "
     "`:` functional-type($env, $result)";
 }
+
+//===----------------------------------------------------------------------===//
+// BytesFusion operations (eco.bf.*)
+//===----------------------------------------------------------------------===//
+
+include "EcoBFOps.td"

@@ -1,6 +1,6 @@
 // RUN: %ecoc %s -emit=jit 2>&1 | %FileCheck %s
 //
-// bf.read.utf8 (the fused Bytes.Decode.string lowering -> elm_utf8_decode) is
+// eco.bf.read.utf8 (the fused Bytes.Decode.string lowering -> elm_utf8_decode) is
 // STRICT: it reads only the `len` bytes it is given and fails (ok = 0) on any
 // truncated sequence, stray continuation / 0xF8+ lead, overlong form,
 // surrogate or cp > U+10FFFF. The non-fused kernel decoder
@@ -55,13 +55,13 @@ module {
   func.func @main() -> i64 {
     // case 1: truncated 2-byte at end of buffer [C3]
     %c1_size = arith.constant 1 : i32
-    %c1_buf = bf.alloc %c1_size : !eco.value
-    %c1_w0 = bf.cursor.init %c1_buf : !eco.value -> !bf.cursor
+    %c1_buf = eco.bf.alloc %c1_size : !eco.value
+    %c1_w0 = eco.bf.cursor.init %c1_buf : !eco.value -> !eco.bf.cursor
     %c1_b0 = arith.constant 195 : i64
-    %c1_w1 = bf.write.u8 %c1_w0, %c1_b0 : !bf.cursor
-    %c1_r0 = bf.decoder.cursor.init %c1_buf : !eco.value -> !bf.cursor
+    %c1_w1 = eco.bf.write.u8 %c1_w0, %c1_b0 : !eco.bf.cursor
+    %c1_r0 = eco.bf.decoder.cursor.init %c1_buf : !eco.value -> !eco.bf.cursor
     %c1_len = arith.constant 1 : i32
-    %c1_str, %c1_r1, %c1_ok = bf.read.utf8 %c1_r0, %c1_len : !eco.value, !bf.cursor, i1
+    %c1_str, %c1_r1, %c1_ok = eco.bf.read.utf8 %c1_r0, %c1_len : !eco.value, !eco.bf.cursor, i1
     %c1_ok64 = arith.extui %c1_ok : i1 to i64
     %c1_base = arith.constant 1010 : i64
     %c1_code = arith.addi %c1_base, %c1_ok64 : i64
@@ -69,15 +69,15 @@ module {
 
     // case 2: truncated inside range: [C3 A9], read 1
     %c2_size = arith.constant 2 : i32
-    %c2_buf = bf.alloc %c2_size : !eco.value
-    %c2_w0 = bf.cursor.init %c2_buf : !eco.value -> !bf.cursor
+    %c2_buf = eco.bf.alloc %c2_size : !eco.value
+    %c2_w0 = eco.bf.cursor.init %c2_buf : !eco.value -> !eco.bf.cursor
     %c2_b0 = arith.constant 195 : i64
-    %c2_w1 = bf.write.u8 %c2_w0, %c2_b0 : !bf.cursor
+    %c2_w1 = eco.bf.write.u8 %c2_w0, %c2_b0 : !eco.bf.cursor
     %c2_b1 = arith.constant 169 : i64
-    %c2_w2 = bf.write.u8 %c2_w1, %c2_b1 : !bf.cursor
-    %c2_r0 = bf.decoder.cursor.init %c2_buf : !eco.value -> !bf.cursor
+    %c2_w2 = eco.bf.write.u8 %c2_w1, %c2_b1 : !eco.bf.cursor
+    %c2_r0 = eco.bf.decoder.cursor.init %c2_buf : !eco.value -> !eco.bf.cursor
     %c2_len = arith.constant 1 : i32
-    %c2_str, %c2_r1, %c2_ok = bf.read.utf8 %c2_r0, %c2_len : !eco.value, !bf.cursor, i1
+    %c2_str, %c2_r1, %c2_ok = eco.bf.read.utf8 %c2_r0, %c2_len : !eco.value, !eco.bf.cursor, i1
     %c2_ok64 = arith.extui %c2_ok : i1 to i64
     %c2_base = arith.constant 1020 : i64
     %c2_code = arith.addi %c2_base, %c2_ok64 : i64
@@ -85,17 +85,17 @@ module {
 
     // case 3: truncated 4-byte at end of buffer [F0 9F 98]
     %c3_size = arith.constant 3 : i32
-    %c3_buf = bf.alloc %c3_size : !eco.value
-    %c3_w0 = bf.cursor.init %c3_buf : !eco.value -> !bf.cursor
+    %c3_buf = eco.bf.alloc %c3_size : !eco.value
+    %c3_w0 = eco.bf.cursor.init %c3_buf : !eco.value -> !eco.bf.cursor
     %c3_b0 = arith.constant 240 : i64
-    %c3_w1 = bf.write.u8 %c3_w0, %c3_b0 : !bf.cursor
+    %c3_w1 = eco.bf.write.u8 %c3_w0, %c3_b0 : !eco.bf.cursor
     %c3_b1 = arith.constant 159 : i64
-    %c3_w2 = bf.write.u8 %c3_w1, %c3_b1 : !bf.cursor
+    %c3_w2 = eco.bf.write.u8 %c3_w1, %c3_b1 : !eco.bf.cursor
     %c3_b2 = arith.constant 152 : i64
-    %c3_w3 = bf.write.u8 %c3_w2, %c3_b2 : !bf.cursor
-    %c3_r0 = bf.decoder.cursor.init %c3_buf : !eco.value -> !bf.cursor
+    %c3_w3 = eco.bf.write.u8 %c3_w2, %c3_b2 : !eco.bf.cursor
+    %c3_r0 = eco.bf.decoder.cursor.init %c3_buf : !eco.value -> !eco.bf.cursor
     %c3_len = arith.constant 3 : i32
-    %c3_str, %c3_r1, %c3_ok = bf.read.utf8 %c3_r0, %c3_len : !eco.value, !bf.cursor, i1
+    %c3_str, %c3_r1, %c3_ok = eco.bf.read.utf8 %c3_r0, %c3_len : !eco.value, !eco.bf.cursor, i1
     %c3_ok64 = arith.extui %c3_ok : i1 to i64
     %c3_base = arith.constant 1030 : i64
     %c3_code = arith.addi %c3_base, %c3_ok64 : i64
@@ -103,15 +103,15 @@ module {
 
     // case 4: ASCII then truncated [41 C3]
     %c4_size = arith.constant 2 : i32
-    %c4_buf = bf.alloc %c4_size : !eco.value
-    %c4_w0 = bf.cursor.init %c4_buf : !eco.value -> !bf.cursor
+    %c4_buf = eco.bf.alloc %c4_size : !eco.value
+    %c4_w0 = eco.bf.cursor.init %c4_buf : !eco.value -> !eco.bf.cursor
     %c4_b0 = arith.constant 65 : i64
-    %c4_w1 = bf.write.u8 %c4_w0, %c4_b0 : !bf.cursor
+    %c4_w1 = eco.bf.write.u8 %c4_w0, %c4_b0 : !eco.bf.cursor
     %c4_b1 = arith.constant 195 : i64
-    %c4_w2 = bf.write.u8 %c4_w1, %c4_b1 : !bf.cursor
-    %c4_r0 = bf.decoder.cursor.init %c4_buf : !eco.value -> !bf.cursor
+    %c4_w2 = eco.bf.write.u8 %c4_w1, %c4_b1 : !eco.bf.cursor
+    %c4_r0 = eco.bf.decoder.cursor.init %c4_buf : !eco.value -> !eco.bf.cursor
     %c4_len = arith.constant 2 : i32
-    %c4_str, %c4_r1, %c4_ok = bf.read.utf8 %c4_r0, %c4_len : !eco.value, !bf.cursor, i1
+    %c4_str, %c4_r1, %c4_ok = eco.bf.read.utf8 %c4_r0, %c4_len : !eco.value, !eco.bf.cursor, i1
     %c4_ok64 = arith.extui %c4_ok : i1 to i64
     %c4_base = arith.constant 1040 : i64
     %c4_code = arith.addi %c4_base, %c4_ok64 : i64
@@ -119,13 +119,13 @@ module {
 
     // case 5: stray continuation [80]
     %c5_size = arith.constant 1 : i32
-    %c5_buf = bf.alloc %c5_size : !eco.value
-    %c5_w0 = bf.cursor.init %c5_buf : !eco.value -> !bf.cursor
+    %c5_buf = eco.bf.alloc %c5_size : !eco.value
+    %c5_w0 = eco.bf.cursor.init %c5_buf : !eco.value -> !eco.bf.cursor
     %c5_b0 = arith.constant 128 : i64
-    %c5_w1 = bf.write.u8 %c5_w0, %c5_b0 : !bf.cursor
-    %c5_r0 = bf.decoder.cursor.init %c5_buf : !eco.value -> !bf.cursor
+    %c5_w1 = eco.bf.write.u8 %c5_w0, %c5_b0 : !eco.bf.cursor
+    %c5_r0 = eco.bf.decoder.cursor.init %c5_buf : !eco.value -> !eco.bf.cursor
     %c5_len = arith.constant 1 : i32
-    %c5_str, %c5_r1, %c5_ok = bf.read.utf8 %c5_r0, %c5_len : !eco.value, !bf.cursor, i1
+    %c5_str, %c5_r1, %c5_ok = eco.bf.read.utf8 %c5_r0, %c5_len : !eco.value, !eco.bf.cursor, i1
     %c5_ok64 = arith.extui %c5_ok : i1 to i64
     %c5_base = arith.constant 1050 : i64
     %c5_code = arith.addi %c5_base, %c5_ok64 : i64
@@ -133,13 +133,13 @@ module {
 
     // case 6: invalid lead [F8]
     %c6_size = arith.constant 1 : i32
-    %c6_buf = bf.alloc %c6_size : !eco.value
-    %c6_w0 = bf.cursor.init %c6_buf : !eco.value -> !bf.cursor
+    %c6_buf = eco.bf.alloc %c6_size : !eco.value
+    %c6_w0 = eco.bf.cursor.init %c6_buf : !eco.value -> !eco.bf.cursor
     %c6_b0 = arith.constant 248 : i64
-    %c6_w1 = bf.write.u8 %c6_w0, %c6_b0 : !bf.cursor
-    %c6_r0 = bf.decoder.cursor.init %c6_buf : !eco.value -> !bf.cursor
+    %c6_w1 = eco.bf.write.u8 %c6_w0, %c6_b0 : !eco.bf.cursor
+    %c6_r0 = eco.bf.decoder.cursor.init %c6_buf : !eco.value -> !eco.bf.cursor
     %c6_len = arith.constant 1 : i32
-    %c6_str, %c6_r1, %c6_ok = bf.read.utf8 %c6_r0, %c6_len : !eco.value, !bf.cursor, i1
+    %c6_str, %c6_r1, %c6_ok = eco.bf.read.utf8 %c6_r0, %c6_len : !eco.value, !eco.bf.cursor, i1
     %c6_ok64 = arith.extui %c6_ok : i1 to i64
     %c6_base = arith.constant 1060 : i64
     %c6_code = arith.addi %c6_base, %c6_ok64 : i64
@@ -147,15 +147,15 @@ module {
 
     // case 7: overlong 2-byte [C0 80]
     %c7_size = arith.constant 2 : i32
-    %c7_buf = bf.alloc %c7_size : !eco.value
-    %c7_w0 = bf.cursor.init %c7_buf : !eco.value -> !bf.cursor
+    %c7_buf = eco.bf.alloc %c7_size : !eco.value
+    %c7_w0 = eco.bf.cursor.init %c7_buf : !eco.value -> !eco.bf.cursor
     %c7_b0 = arith.constant 192 : i64
-    %c7_w1 = bf.write.u8 %c7_w0, %c7_b0 : !bf.cursor
+    %c7_w1 = eco.bf.write.u8 %c7_w0, %c7_b0 : !eco.bf.cursor
     %c7_b1 = arith.constant 128 : i64
-    %c7_w2 = bf.write.u8 %c7_w1, %c7_b1 : !bf.cursor
-    %c7_r0 = bf.decoder.cursor.init %c7_buf : !eco.value -> !bf.cursor
+    %c7_w2 = eco.bf.write.u8 %c7_w1, %c7_b1 : !eco.bf.cursor
+    %c7_r0 = eco.bf.decoder.cursor.init %c7_buf : !eco.value -> !eco.bf.cursor
     %c7_len = arith.constant 2 : i32
-    %c7_str, %c7_r1, %c7_ok = bf.read.utf8 %c7_r0, %c7_len : !eco.value, !bf.cursor, i1
+    %c7_str, %c7_r1, %c7_ok = eco.bf.read.utf8 %c7_r0, %c7_len : !eco.value, !eco.bf.cursor, i1
     %c7_ok64 = arith.extui %c7_ok : i1 to i64
     %c7_base = arith.constant 1070 : i64
     %c7_code = arith.addi %c7_base, %c7_ok64 : i64
@@ -163,17 +163,17 @@ module {
 
     // case 8: surrogate [ED A0 80]
     %c8_size = arith.constant 3 : i32
-    %c8_buf = bf.alloc %c8_size : !eco.value
-    %c8_w0 = bf.cursor.init %c8_buf : !eco.value -> !bf.cursor
+    %c8_buf = eco.bf.alloc %c8_size : !eco.value
+    %c8_w0 = eco.bf.cursor.init %c8_buf : !eco.value -> !eco.bf.cursor
     %c8_b0 = arith.constant 237 : i64
-    %c8_w1 = bf.write.u8 %c8_w0, %c8_b0 : !bf.cursor
+    %c8_w1 = eco.bf.write.u8 %c8_w0, %c8_b0 : !eco.bf.cursor
     %c8_b1 = arith.constant 160 : i64
-    %c8_w2 = bf.write.u8 %c8_w1, %c8_b1 : !bf.cursor
+    %c8_w2 = eco.bf.write.u8 %c8_w1, %c8_b1 : !eco.bf.cursor
     %c8_b2 = arith.constant 128 : i64
-    %c8_w3 = bf.write.u8 %c8_w2, %c8_b2 : !bf.cursor
-    %c8_r0 = bf.decoder.cursor.init %c8_buf : !eco.value -> !bf.cursor
+    %c8_w3 = eco.bf.write.u8 %c8_w2, %c8_b2 : !eco.bf.cursor
+    %c8_r0 = eco.bf.decoder.cursor.init %c8_buf : !eco.value -> !eco.bf.cursor
     %c8_len = arith.constant 3 : i32
-    %c8_str, %c8_r1, %c8_ok = bf.read.utf8 %c8_r0, %c8_len : !eco.value, !bf.cursor, i1
+    %c8_str, %c8_r1, %c8_ok = eco.bf.read.utf8 %c8_r0, %c8_len : !eco.value, !eco.bf.cursor, i1
     %c8_ok64 = arith.extui %c8_ok : i1 to i64
     %c8_base = arith.constant 1080 : i64
     %c8_code = arith.addi %c8_base, %c8_ok64 : i64
@@ -181,19 +181,19 @@ module {
 
     // case 9: above U+10FFFF [F4 90 80 80]
     %c9_size = arith.constant 4 : i32
-    %c9_buf = bf.alloc %c9_size : !eco.value
-    %c9_w0 = bf.cursor.init %c9_buf : !eco.value -> !bf.cursor
+    %c9_buf = eco.bf.alloc %c9_size : !eco.value
+    %c9_w0 = eco.bf.cursor.init %c9_buf : !eco.value -> !eco.bf.cursor
     %c9_b0 = arith.constant 244 : i64
-    %c9_w1 = bf.write.u8 %c9_w0, %c9_b0 : !bf.cursor
+    %c9_w1 = eco.bf.write.u8 %c9_w0, %c9_b0 : !eco.bf.cursor
     %c9_b1 = arith.constant 144 : i64
-    %c9_w2 = bf.write.u8 %c9_w1, %c9_b1 : !bf.cursor
+    %c9_w2 = eco.bf.write.u8 %c9_w1, %c9_b1 : !eco.bf.cursor
     %c9_b2 = arith.constant 128 : i64
-    %c9_w3 = bf.write.u8 %c9_w2, %c9_b2 : !bf.cursor
+    %c9_w3 = eco.bf.write.u8 %c9_w2, %c9_b2 : !eco.bf.cursor
     %c9_b3 = arith.constant 128 : i64
-    %c9_w4 = bf.write.u8 %c9_w3, %c9_b3 : !bf.cursor
-    %c9_r0 = bf.decoder.cursor.init %c9_buf : !eco.value -> !bf.cursor
+    %c9_w4 = eco.bf.write.u8 %c9_w3, %c9_b3 : !eco.bf.cursor
+    %c9_r0 = eco.bf.decoder.cursor.init %c9_buf : !eco.value -> !eco.bf.cursor
     %c9_len = arith.constant 4 : i32
-    %c9_str, %c9_r1, %c9_ok = bf.read.utf8 %c9_r0, %c9_len : !eco.value, !bf.cursor, i1
+    %c9_str, %c9_r1, %c9_ok = eco.bf.read.utf8 %c9_r0, %c9_len : !eco.value, !eco.bf.cursor, i1
     %c9_ok64 = arith.extui %c9_ok : i1 to i64
     %c9_base = arith.constant 1090 : i64
     %c9_code = arith.addi %c9_base, %c9_ok64 : i64
@@ -201,15 +201,15 @@ module {
 
     // case 10: bad continuation [C3 41]
     %c10_size = arith.constant 2 : i32
-    %c10_buf = bf.alloc %c10_size : !eco.value
-    %c10_w0 = bf.cursor.init %c10_buf : !eco.value -> !bf.cursor
+    %c10_buf = eco.bf.alloc %c10_size : !eco.value
+    %c10_w0 = eco.bf.cursor.init %c10_buf : !eco.value -> !eco.bf.cursor
     %c10_b0 = arith.constant 195 : i64
-    %c10_w1 = bf.write.u8 %c10_w0, %c10_b0 : !bf.cursor
+    %c10_w1 = eco.bf.write.u8 %c10_w0, %c10_b0 : !eco.bf.cursor
     %c10_b1 = arith.constant 65 : i64
-    %c10_w2 = bf.write.u8 %c10_w1, %c10_b1 : !bf.cursor
-    %c10_r0 = bf.decoder.cursor.init %c10_buf : !eco.value -> !bf.cursor
+    %c10_w2 = eco.bf.write.u8 %c10_w1, %c10_b1 : !eco.bf.cursor
+    %c10_r0 = eco.bf.decoder.cursor.init %c10_buf : !eco.value -> !eco.bf.cursor
     %c10_len = arith.constant 2 : i32
-    %c10_str, %c10_r1, %c10_ok = bf.read.utf8 %c10_r0, %c10_len : !eco.value, !bf.cursor, i1
+    %c10_str, %c10_r1, %c10_ok = eco.bf.read.utf8 %c10_r0, %c10_len : !eco.value, !eco.bf.cursor, i1
     %c10_ok64 = arith.extui %c10_ok : i1 to i64
     %c10_base = arith.constant 1100 : i64
     %c10_code = arith.addi %c10_base, %c10_ok64 : i64
@@ -217,15 +217,15 @@ module {
 
     // case 11: control: [C3 A9] read 2 = U+00E9
     %c11_size = arith.constant 2 : i32
-    %c11_buf = bf.alloc %c11_size : !eco.value
-    %c11_w0 = bf.cursor.init %c11_buf : !eco.value -> !bf.cursor
+    %c11_buf = eco.bf.alloc %c11_size : !eco.value
+    %c11_w0 = eco.bf.cursor.init %c11_buf : !eco.value -> !eco.bf.cursor
     %c11_b0 = arith.constant 195 : i64
-    %c11_w1 = bf.write.u8 %c11_w0, %c11_b0 : !bf.cursor
+    %c11_w1 = eco.bf.write.u8 %c11_w0, %c11_b0 : !eco.bf.cursor
     %c11_b1 = arith.constant 169 : i64
-    %c11_w2 = bf.write.u8 %c11_w1, %c11_b1 : !bf.cursor
-    %c11_r0 = bf.decoder.cursor.init %c11_buf : !eco.value -> !bf.cursor
+    %c11_w2 = eco.bf.write.u8 %c11_w1, %c11_b1 : !eco.bf.cursor
+    %c11_r0 = eco.bf.decoder.cursor.init %c11_buf : !eco.value -> !eco.bf.cursor
     %c11_len = arith.constant 2 : i32
-    %c11_str, %c11_r1, %c11_ok = bf.read.utf8 %c11_r0, %c11_len : !eco.value, !bf.cursor, i1
+    %c11_str, %c11_r1, %c11_ok = eco.bf.read.utf8 %c11_r0, %c11_len : !eco.value, !eco.bf.cursor, i1
     %c11_ok64 = arith.extui %c11_ok : i1 to i64
     %c11_base = arith.constant 1110 : i64
     %c11_code = arith.addi %c11_base, %c11_ok64 : i64
@@ -233,19 +233,19 @@ module {
 
     // case 12: control: [F0 9F 98 80] read 4 = U+1F600
     %c12_size = arith.constant 4 : i32
-    %c12_buf = bf.alloc %c12_size : !eco.value
-    %c12_w0 = bf.cursor.init %c12_buf : !eco.value -> !bf.cursor
+    %c12_buf = eco.bf.alloc %c12_size : !eco.value
+    %c12_w0 = eco.bf.cursor.init %c12_buf : !eco.value -> !eco.bf.cursor
     %c12_b0 = arith.constant 240 : i64
-    %c12_w1 = bf.write.u8 %c12_w0, %c12_b0 : !bf.cursor
+    %c12_w1 = eco.bf.write.u8 %c12_w0, %c12_b0 : !eco.bf.cursor
     %c12_b1 = arith.constant 159 : i64
-    %c12_w2 = bf.write.u8 %c12_w1, %c12_b1 : !bf.cursor
+    %c12_w2 = eco.bf.write.u8 %c12_w1, %c12_b1 : !eco.bf.cursor
     %c12_b2 = arith.constant 152 : i64
-    %c12_w3 = bf.write.u8 %c12_w2, %c12_b2 : !bf.cursor
+    %c12_w3 = eco.bf.write.u8 %c12_w2, %c12_b2 : !eco.bf.cursor
     %c12_b3 = arith.constant 128 : i64
-    %c12_w4 = bf.write.u8 %c12_w3, %c12_b3 : !bf.cursor
-    %c12_r0 = bf.decoder.cursor.init %c12_buf : !eco.value -> !bf.cursor
+    %c12_w4 = eco.bf.write.u8 %c12_w3, %c12_b3 : !eco.bf.cursor
+    %c12_r0 = eco.bf.decoder.cursor.init %c12_buf : !eco.value -> !eco.bf.cursor
     %c12_len = arith.constant 4 : i32
-    %c12_str, %c12_r1, %c12_ok = bf.read.utf8 %c12_r0, %c12_len : !eco.value, !bf.cursor, i1
+    %c12_str, %c12_r1, %c12_ok = eco.bf.read.utf8 %c12_r0, %c12_len : !eco.value, !eco.bf.cursor, i1
     %c12_ok64 = arith.extui %c12_ok : i1 to i64
     %c12_base = arith.constant 1120 : i64
     %c12_code = arith.addi %c12_base, %c12_ok64 : i64
@@ -253,10 +253,10 @@ module {
 
     // case 13: bounds guard
     %c13_size = arith.constant 1 : i32
-    %c13_buf = bf.alloc %c13_size : !eco.value
-    %c13_r0 = bf.decoder.cursor.init %c13_buf : !eco.value -> !bf.cursor
+    %c13_buf = eco.bf.alloc %c13_size : !eco.value
+    %c13_r0 = eco.bf.decoder.cursor.init %c13_buf : !eco.value -> !eco.bf.cursor
     %c13_need = arith.constant 2 : i32
-    %c13_ok = bf.require %c13_r0, %c13_need : i1
+    %c13_ok = eco.bf.require %c13_r0, %c13_need : i1
     %c13_ok64 = arith.extui %c13_ok : i1 to i64
     %c13_base = arith.constant 1130 : i64
     %c13_code = arith.addi %c13_base, %c13_ok64 : i64

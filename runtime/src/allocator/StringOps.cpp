@@ -346,7 +346,6 @@ HPointer finishAsciiOut(const AsciiOut& out) {
 HPointer flattenToLeaf(HPointer s) {
     if (alloc::isEmbeddedConstant(s)) return s;
 
-    auto& allocator = Allocator::instance();
     void* obj = Allocator::resolveFast(s);
     if (!obj) return alloc::emptyString();
 
@@ -569,7 +568,6 @@ static HPointer buildBalancedRope(std::vector<HPointer>& parts) {
     if (parts.empty()) return alloc::emptyString();
     if (parts.size() == 1) return parts[0];
 
-    auto& allocator = Allocator::instance();
     auto rawSize = [&](HPointer hp) -> u32 {
         if (alloc::isEmbeddedConstant(hp)) return 0;
         void* obj = Allocator::resolveFast(hp);

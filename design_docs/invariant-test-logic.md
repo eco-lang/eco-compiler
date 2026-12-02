@@ -2440,9 +2440,9 @@ tests: test/eco-mlir/src/FusionPartialOpaqueTest.elm (pins the elm_encoder_write
 name: No raw cursor pointer is live across a GC point
 phase: bytes fusion
 invariants: BFOPS_039
-ir: bf dialect before BFToLLVM's conversion; LLVM IR of fused kernels
+ir: eco.bf ops before BFToLLVM's conversion; LLVM IR of fused kernels
 logic: Make a GC happen while cursors are live and check the bytes:
-  * Explicit minor GCs (and fresh nursery allocations that reuse the evacuated memory) between decoder cursor reads, before a bf.read.bytes and between encoder writes must leave every read and write correct.
+  * Explicit minor GCs (and fresh nursery allocations that reuse the evacuated memory) between decoder cursor reads, before an eco.bf.read.bytes and between encoder writes must leave every read and write correct.
   * A fused list encoder whose per-item value allocates must produce the same bytes as the values computed directly, across many minor GCs (re-derived cursor plus builder bit).
   * A cursor with no known buffer, or one used inside a collecting loop it is not threaded through, is a compile error.
 inputs: Hand-written bf fixtures; an Elm program with a fused length-prefixed list encoder

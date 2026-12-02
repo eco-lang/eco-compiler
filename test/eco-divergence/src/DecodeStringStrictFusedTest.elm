@@ -1,6 +1,6 @@
 module DecodeStringStrictFusedTest exposing (main)
 
-{-| Bytes.Decode.string strictness — FUSED (bf.read.utf8 -> elm_utf8_decode).
+{-| Bytes.Decode.string strictness — FUSED (eco.bf.read.utf8 -> elm_utf8_decode).
 
 Target semantics (shared by BOTH decode paths): `string n` succeeds only if
 the n bytes at the cursor lie inside the buffer AND are complete, valid
@@ -17,7 +17,7 @@ UTF-8, T8 length-prefixed, T9 controls. Every line must say "ok".
 NOTE (2026-10-08): with the current compiler `Bytes.Decode.string` never
 fuses — the inliner expands `D.decode`/`D.string` into kernel calls
 before bytes fusion runs, so no decode in this file reaches
-bf.read.utf8 and the whole file exercises the kernel path. It is kept
+eco.bf.read.utf8 and the whole file exercises the kernel path. It is kept
 WITHOUT CHECK-MLIR pins so it starts covering the fused path as soon as
 string decodes fuse; the fused lowering itself is covered meanwhile by
 test/bf-codegen/bf_read_utf8_strict.mlir and by K8d (kernel vs

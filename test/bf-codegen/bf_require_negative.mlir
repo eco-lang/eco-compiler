@@ -1,6 +1,6 @@
 // RUN: %ecoc %s -emit=jit 2>&1 | %FileCheck %s
 //
-// XFAIL: cpp-review-bugs.md "elm_utf8_decode has no bounds check" (latent part: bf.require passes a negative length) -- not fixed yet
+// XFAIL: cpp-review-bugs.md "elm_utf8_decode has no bounds check" (latent part: eco.bf.require passes a negative length) -- not fixed yet
 //
 // RequireOpLowering (BFToLLVM.cpp) computes end = GEP(ptr, len) with len an i32 and tests
 // `end ule buffer end`. A negative length sign-extends, so the "end" lies BEFORE the cursor and the
@@ -18,11 +18,11 @@
 module {
   func.func @main() -> i64 {
     %size = arith.constant 4 : i32
-    %buffer = bf.alloc %size : !eco.value
-    %cursor = bf.decoder.cursor.init %buffer : !eco.value -> !bf.cursor
+    %buffer = eco.bf.alloc %size : !eco.value
+    %cursor = eco.bf.decoder.cursor.init %buffer : !eco.value -> !eco.bf.cursor
 
     %neg = arith.constant -1 : i32
-    %ok = bf.require %cursor, %neg : i1
+    %ok = eco.bf.require %cursor, %neg : i1
 
     %ok_int = arith.extui %ok : i1 to i64
     eco.dbg %ok_int : i64

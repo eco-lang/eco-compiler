@@ -39,8 +39,8 @@ does not recognise, so they are not fused.
 -- CHECK: sentinel_in_order: "[1,2]"
 -- CHECK: sentinel_reversed: "[2,1]"
 -- CHECK: sentinel_missing: "Nothing"
--- CHECK-MLIR: bf.read.u8
--- CHECK-MLIR: bf.require
+-- CHECK-MLIR: eco.bf.read.u8
+-- CHECK-MLIR: eco.bf.require
 
 import Bytes exposing (Bytes, Endianness(..))
 import Bytes.Decode as D

@@ -260,65 +260,8 @@ target_compile_features(obj.EcoDialect PRIVATE cxx_std_17)
 # Suppress C++20 ambiguous operator warning from MLIR headers
 target_compile_options(obj.EcoDialect PRIVATE -Wno-ambiguous-reversed-operator)
 
-#------------------------------------------------------------------------------
-# Generate BF (ByteFusion) dialect from BFOps.td
-#------------------------------------------------------------------------------
-
-# Set output directory for bf dialect generated files. The relative
-# subdir is what we pass to `mlir_tablegen()` (which prepends
-# `${CMAKE_CURRENT_BINARY_DIR}`); the absolute variant is used by
-# OBJECT_DEPENDS / ADDITIONAL_HEADER_DIRS callers below.
-set(BF_TABLEGEN_OUTPUT_SUBDIR include/bf)
-set(BF_TABLEGEN_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/${BF_TABLEGEN_OUTPUT_SUBDIR})
-file(MAKE_DIRECTORY ${BF_TABLEGEN_OUTPUT_DIR})
-
-set(LLVM_TARGET_DEFINITIONS BF/BFOps.td)
-
-# Generate BF Op class declarations (header file)
-mlir_tablegen(${BF_TABLEGEN_OUTPUT_SUBDIR}/BFOps.h.inc -gen-op-decls)
-
-# Generate BF Op class definitions (implementation file)
-mlir_tablegen(${BF_TABLEGEN_OUTPUT_SUBDIR}/BFOps.cpp.inc -gen-op-defs)
-
-# Generate BF dialect declarations
-mlir_tablegen(${BF_TABLEGEN_OUTPUT_SUBDIR}/BFDialect.h.inc -gen-dialect-decls)
-
-# Generate BF dialect definitions
-mlir_tablegen(${BF_TABLEGEN_OUTPUT_SUBDIR}/BFDialect.cpp.inc -gen-dialect-defs)
-
-# Generate BF type declarations
-mlir_tablegen(${BF_TABLEGEN_OUTPUT_SUBDIR}/BFTypes.h.inc -gen-typedef-decls)
-
-# Generate BF type definitions
-mlir_tablegen(${BF_TABLEGEN_OUTPUT_SUBDIR}/BFTypes.cpp.inc -gen-typedef-defs)
-
-# Generate BF enum attribute declarations
-mlir_tablegen(${BF_TABLEGEN_OUTPUT_SUBDIR}/BFEnums.h.inc -gen-enum-decls)
-
-# Generate BF enum attribute definitions
-mlir_tablegen(${BF_TABLEGEN_OUTPUT_SUBDIR}/BFEnums.cpp.inc -gen-enum-defs)
-
-# Create a target that depends on all generated BF files
-add_public_tablegen_target(BFOpsIncGen)
-
-set(BF_TABLEGEN_OUTPUTS
-    ${BF_TABLEGEN_OUTPUT_DIR}/BFOps.h.inc
-    ${BF_TABLEGEN_OUTPUT_DIR}/BFOps.cpp.inc
-    ${BF_TABLEGEN_OUTPUT_DIR}/BFDialect.h.inc
-    ${BF_TABLEGEN_OUTPUT_DIR}/BFDialect.cpp.inc
-    ${BF_TABLEGEN_OUTPUT_DIR}/BFTypes.h.inc
-    ${BF_TABLEGEN_OUTPUT_DIR}/BFTypes.cpp.inc
-    ${BF_TABLEGEN_OUTPUT_DIR}/BFEnums.h.inc
-    ${BF_TABLEGEN_OUTPUT_DIR}/BFEnums.cpp.inc
-)
-
-set_source_files_properties(
-    BF/BFDialect.cpp BF/BFOps.cpp BF/BFTypes.cpp
-    PROPERTIES OBJECT_DEPENDS "${BF_TABLEGEN_OUTPUTS}"
-)
-
 # All EcoPasses sources transitively include EcoOps.cpp.inc / EcoOps.h.inc via
-# EcoDialect.h, and the EcoToLLVM* sources also pull in BF op headers. Re-declaring
+# EcoDialect.h (the eco.bf ops among them, from EcoBFOps.td). Re-declaring
 # the dependency explicitly guards against stale ninja depfiles after .td edits.
 set_source_files_properties(
     Passes/RCElimination.cpp
@@ -350,37 +293,8 @@ set_source_files_properties(
     Passes/EcoPtrIntVerify.cpp
     Passes/EcoBoxedStoreVerify.cpp
     Passes/BFToLLVM.cpp
-    PROPERTIES OBJECT_DEPENDS "${ECO_TABLEGEN_OUTPUTS};${BF_TABLEGEN_OUTPUTS}"
+    PROPERTIES OBJECT_DEPENDS "${ECO_TABLEGEN_OUTPUTS}"
 )
-
-#------------------------------------------------------------------------------
-# Create BF dialect library
-#------------------------------------------------------------------------------
-
-set(ECO_BFDIALECT_MLIR_LIBS MLIRIR MLIRSupport MLIRSideEffectInterfaces)
-
-add_mlir_dialect_library(BFDialect
-    BF/BFDialect.cpp
-    BF/BFOps.cpp
-    BF/BFTypes.cpp
-
-    PARTIAL_SOURCES_INTENDED
-
-    ADDITIONAL_HEADER_DIRS
-    ${CMAKE_CURRENT_BINARY_DIR}/include/bf
-
-    DEPENDS
-    BFOpsIncGen
-
-    LINK_LIBS PUBLIC
-    ${ECO_BFDIALECT_MLIR_LIBS}
-)
-
-# Include directory for BF source headers
-target_include_directories(obj.BFDialect PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/BF)
-
-target_compile_features(obj.BFDialect PRIVATE cxx_std_17)
-target_compile_options(obj.BFDialect PRIVATE -Wno-ambiguous-reversed-operator)
 
 #------------------------------------------------------------------------------
 # Create a library for Eco passes
@@ -434,22 +348,19 @@ add_mlir_library(EcoPasses
     Passes/EcoPtrIntVerify.cpp
     # Pre-store stale-HPointer barrier on direct boxed-slot stores (gated by ECO_LOWERING_VALIDATION)
     Passes/EcoBoxedStoreVerify.cpp
-    # BF (ByteFusion) dialect lowering
+    # eco.bf (BytesFusion) lowering
     Passes/BFToLLVM.cpp
 
     PARTIAL_SOURCES_INTENDED
 
     ADDITIONAL_HEADER_DIRS
     ${CMAKE_CURRENT_BINARY_DIR}/include/eco
-    ${CMAKE_CURRENT_BINARY_DIR}/include/bf
 
     DEPENDS
     EcoOpsIncGen
-    BFOpsIncGen
 
     LINK_LIBS PUBLIC
     EcoDialect
-    BFDialect
     ${ECO_ECOPASSES_MLIR_LIBS}
 )
 
@@ -551,7 +462,6 @@ set(ECO_JIT_MLIR_LLVM_LIBS
 
 target_link_libraries(ecoc PRIVATE
     EcoDialect
-    BFDialect
     EcoPasses
     ElmKernel
     ${ECO_JIT_MLIR_LLVM_LIBS}
@@ -638,15 +548,12 @@ add_mlir_library(EcoRunner
 
     ADDITIONAL_HEADER_DIRS
     ${CMAKE_CURRENT_BINARY_DIR}/include/eco
-    ${CMAKE_CURRENT_BINARY_DIR}/include/bf
 
     DEPENDS
     EcoOpsIncGen
-    BFOpsIncGen
 
     LINK_LIBS PUBLIC
     EcoDialect
-    BFDialect
     EcoPasses
     ElmKernel
     ${ECO_JIT_MLIR_LLVM_LIBS}
@@ -655,7 +562,6 @@ add_mlir_library(EcoRunner
 target_include_directories(obj.EcoRunner PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../elm-kernel-cpp/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../jit
-    ${CMAKE_CURRENT_SOURCE_DIR}/BF
 )
 
 target_compile_features(obj.EcoRunner PRIVATE cxx_std_20)
@@ -888,7 +794,6 @@ set(ECO_AOT_MLIR_LLVM_LIBS
 
 target_link_libraries(EcoNativeDriverStatic PUBLIC
     EcoDialect
-    BFDialect
     EcoPasses
     ${ECO_AOT_MLIR_LLVM_LIBS}
 )

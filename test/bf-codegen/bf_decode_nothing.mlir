@@ -6,12 +6,12 @@ module {
   func.func @main() -> i64 {
     // Create empty buffer
     %size = arith.constant 0 : i32
-    %buffer = bf.alloc %size : !eco.value
+    %buffer = eco.bf.alloc %size : !eco.value
 
     // Try to decode with bounds check
-    %rc0 = bf.decoder.cursor.init %buffer : !eco.value -> !bf.cursor
+    %rc0 = eco.bf.decoder.cursor.init %buffer : !eco.value -> !eco.bf.cursor
     %needed = arith.constant 1 : i32
-    %ok = bf.require %rc0, %needed : i1
+    %ok = eco.bf.require %rc0, %needed : i1
 
     // Fail = 0 (Nothing semantics)
     %ok_int = arith.extui %ok : i1 to i64

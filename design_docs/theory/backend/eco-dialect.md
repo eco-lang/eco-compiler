@@ -178,7 +178,7 @@ Building a closure has its own operation. It is the only aggregate operation tha
 
 ## The byte-sequence dialect
 
-Fused encoding and decoding of byte sequences uses a separate dialect, `bf`, described in [bytes-fusion.md](../compiler/bytes-fusion.md). It is kept apart so that the eco operations stay stable and byte fusion can be switched on or off without touching them.
+Fused encoding and decoding of byte sequences uses the `eco.bf.*` operations and the `!eco.bf.cursor` type, declared in their own file, `EcoBFOps.td`, which `Ops.td` includes, and described in [bytes-fusion.md](../compiler/bytes-fusion.md). They were once a separate `bf` dialect. Their own pass, `BFToLLVM`, lowers them just before the rest of the dialect.
 
 ## Reference-counting placeholders
 

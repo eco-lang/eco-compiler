@@ -4915,7 +4915,6 @@ extern "C" HPtr eco_scratch_finish(int64_t mark, HPtr next, int64_t kind) {
 
     HPointer acc = next.toHPointer();
     u8 k = static_cast<u8>(kind & 0x3);
-    auto& allocator = Allocator::instance();
 
     if (eco_g_list_chunks && n >= 4 && alloc::chunkChainFits(static_cast<u32>(n))) {
         StackRootGuard guard(&acc);

@@ -120,10 +120,10 @@ std::unique_ptr<mlir::Pass> createEcoToLLVMPass();
 // createEcoToLLVMPass, and does nothing unless built with ECO_LOWERING_VALIDATION.
 std::unique_ptr<mlir::Pass> createEcoBoxedStoreVerifyPass();
 
-// ========== BF (ByteFusion) Dialect Lowering ==========
+// ========== eco.bf (BytesFusion) Lowering ==========
 
-// Creates the pass that lowers the BF dialect to the LLVM dialect. A bf.cursor becomes an LLVM struct of two
-// pointers, and bf.alloc, bf.cursor.init and bf.write.* become runtime helper calls and inline LLVM ops. A cursor
+// Creates the pass that lowers the eco.bf ops to the LLVM dialect. An !eco.bf.cursor becomes an LLVM struct of two
+// pointers, and eco.bf.alloc, eco.bf.cursor.init and eco.bf.write.* become runtime helper calls and inline LLVM ops. A cursor
 // live across an op that may run a GC is first re-derived from its buffer.
 std::unique_ptr<mlir::Pass> createBFToLLVMPass();
 

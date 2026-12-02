@@ -289,8 +289,6 @@ HPointer concat(HPointer listOfLists) {
 HPointer intersperse(Unboxable sep, bool sep_is_boxed, HPointer list) {
     if (alloc::isNil(list)) return alloc::listNil();
 
-    auto& allocator = Allocator::instance();
-
     std::vector<std::pair<Unboxable, u8>> elements;
     for (alloc::ListCursor c(list); !c.done(); c.next()) {
         elements.emplace_back(c.current(), c.currentKind());
@@ -312,8 +310,6 @@ HPointer intersperse(Unboxable sep, bool sep_is_boxed, HPointer list) {
 
 HPointer take(i64 n, HPointer list) {
     if (n <= 0 || alloc::isNil(list)) return alloc::listNil();
-
-    auto& allocator = Allocator::instance();
 
     std::vector<std::pair<Unboxable, u8>> elements;
     i64 count = 0;
@@ -561,8 +557,6 @@ HPointer minimum(HPointer list) {
 HPointer map2(HPointer listA, HPointer listB) {
     if (alloc::isNil(listA) || alloc::isNil(listB)) return alloc::listNil();
 
-    auto& allocator = Allocator::instance();
-
     // Copy the elements and their slot kinds out without allocating.
     struct RawPair { Unboxable a; u8 a_kind; Unboxable b; u8 b_kind; };
     std::vector<RawPair> raw;
@@ -603,8 +597,6 @@ HPointer map3(HPointer listA, HPointer listB, HPointer listC) {
     if (alloc::isNil(listA) || alloc::isNil(listB) || alloc::isNil(listC)) {
         return alloc::listNil();
     }
-
-    auto& allocator = Allocator::instance();
 
     // Copy the elements and their slot kinds out without allocating.
     struct RawTriple {
@@ -658,7 +650,6 @@ HPointer unzip(HPointer listOfPairs) {
                              alloc::boxed(alloc::listNil()), 0);
     }
 
-    auto& allocator = Allocator::instance();
     // Both columns are rooted before either list is built, because building the first allocates.
     alloc::RootedElems firsts;
     alloc::RootedElems seconds;

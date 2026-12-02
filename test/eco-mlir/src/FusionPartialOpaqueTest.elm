@@ -11,24 +11,24 @@ and `Bytes.width` is 4.
 
 Exercises the bytes fusion escape hatch (plans/bytes-fusion-escape-hatch.md): an unrecognised
 subtree becomes an `EOpaque` (compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm) written
-with `bf.write.encoder`, which delegates to the runtime walker `elm_encoder_write_into`
+with `eco.bf.write.encoder`, which delegates to the runtime walker `elm_encoder_write_into`
 (runtime/src/allocator/ElmBytesRuntime.h), while the rest of the encoder stays fused. Before the
 escape hatch, any unfusable subtree made the whole encoder fall back to `Elm_Kernel_Bytes_encode`.
-The CHECK-MLIR lines assert one `bf.alloc` with `bf.write.u8`, `bf.write.encoder` and
-`bf.write.utf8` writes.
+The CHECK-MLIR lines assert one `eco.bf.alloc` with `eco.bf.write.u8`, `eco.bf.write.encoder` and
+`eco.bf.write.utf8` writes.
 
 `pickEnc` chooses between two encoders at run time. Passing `unsignedInt8` directly would be a
 single-member set that the function-global devirtualisation (`devirtFnGlobals`, configured in
 compiler/src/Builder/Generate.elm) resolves, making the whole encoder fuse and the
-`bf.write.encoder` this test pins disappear.
+`eco.bf.write.encoder` this test pins disappear.
 
 -}
 
 -- CHECK: FusionPartialOpaqueTest: 4
--- CHECK-MLIR: bf.alloc
--- CHECK-MLIR: bf.write.encoder
--- CHECK-MLIR: bf.write.u8
--- CHECK-MLIR: bf.write.utf8
+-- CHECK-MLIR: eco.bf.alloc
+-- CHECK-MLIR: eco.bf.write.encoder
+-- CHECK-MLIR: eco.bf.write.u8
+-- CHECK-MLIR: eco.bf.write.utf8
 
 import Bytes exposing (Bytes)
 import Bytes.Encode as E

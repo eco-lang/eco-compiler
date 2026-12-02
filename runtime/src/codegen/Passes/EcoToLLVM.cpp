@@ -36,7 +36,6 @@
 #include "EcoParallel.h"
 #include "../EcoDialect.h"
 #include "../EcoOps.h"
-#include "../BF/BFOps.h"
 #include "../Passes.h"
 
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"

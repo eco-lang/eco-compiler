@@ -10,10 +10,10 @@
 module {
   llvm.func @eco_minor_gc()
 
-  func.func @write_after_gc(%c0: !bf.cursor) -> i64 {
+  func.func @write_after_gc(%c0: !eco.bf.cursor) -> i64 {
     llvm.call @eco_minor_gc() : () -> ()
     %v = arith.constant 7 : i64
-    %c1 = bf.write.u8 %c0, %v : !bf.cursor
+    %c1 = eco.bf.write.u8 %c0, %v : !eco.bf.cursor
     %zero = arith.constant 0 : i64
     return %zero : i64
   }

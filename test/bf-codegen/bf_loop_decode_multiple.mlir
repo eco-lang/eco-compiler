@@ -6,33 +6,33 @@ module {
   func.func @main() -> i64 {
     // Create buffer: count (4 bytes) + 5 u8 items
     %size = arith.constant 16 : i32
-    %buffer = bf.alloc %size : !eco.value
-    %cursor0 = bf.cursor.init %buffer : !eco.value -> !bf.cursor
+    %buffer = eco.bf.alloc %size : !eco.value
+    %cursor0 = eco.bf.cursor.init %buffer : !eco.value -> !eco.bf.cursor
 
     // Write count = 5
     %count = arith.constant 5 : i64
-    %cursor1 = bf.write.u32 %cursor0, %count (le) : !bf.cursor
+    %cursor1 = eco.bf.write.u32 %cursor0, %count (le) : !eco.bf.cursor
 
     // Write 5 items: 10, 20, 30, 40, 50
     %v1 = arith.constant 10 : i64
-    %cursor2 = bf.write.u8 %cursor1, %v1 : !bf.cursor
+    %cursor2 = eco.bf.write.u8 %cursor1, %v1 : !eco.bf.cursor
     %v2 = arith.constant 20 : i64
-    %cursor3 = bf.write.u8 %cursor2, %v2 : !bf.cursor
+    %cursor3 = eco.bf.write.u8 %cursor2, %v2 : !eco.bf.cursor
     %v3 = arith.constant 30 : i64
-    %cursor4 = bf.write.u8 %cursor3, %v3 : !bf.cursor
+    %cursor4 = eco.bf.write.u8 %cursor3, %v3 : !eco.bf.cursor
     %v4 = arith.constant 40 : i64
-    %cursor5 = bf.write.u8 %cursor4, %v4 : !bf.cursor
+    %cursor5 = eco.bf.write.u8 %cursor4, %v4 : !eco.bf.cursor
     %v5 = arith.constant 50 : i64
-    %cursor6 = bf.write.u8 %cursor5, %v5 : !bf.cursor
+    %cursor6 = eco.bf.write.u8 %cursor5, %v5 : !eco.bf.cursor
 
     // Read count and items
-    %rc0 = bf.decoder.cursor.init %buffer : !eco.value -> !bf.cursor
-    %read_count, %rc1 = bf.read.u32 %rc0 (le) : i64, !bf.cursor
-    %r1, %rc2 = bf.read.u8 %rc1 : i64, !bf.cursor
-    %r2, %rc3 = bf.read.u8 %rc2 : i64, !bf.cursor
-    %r3, %rc4 = bf.read.u8 %rc3 : i64, !bf.cursor
-    %r4, %rc5 = bf.read.u8 %rc4 : i64, !bf.cursor
-    %r5, %rc6 = bf.read.u8 %rc5 : i64, !bf.cursor
+    %rc0 = eco.bf.decoder.cursor.init %buffer : !eco.value -> !eco.bf.cursor
+    %read_count, %rc1 = eco.bf.read.u32 %rc0 (le) : i64, !eco.bf.cursor
+    %r1, %rc2 = eco.bf.read.u8 %rc1 : i64, !eco.bf.cursor
+    %r2, %rc3 = eco.bf.read.u8 %rc2 : i64, !eco.bf.cursor
+    %r3, %rc4 = eco.bf.read.u8 %rc3 : i64, !eco.bf.cursor
+    %r4, %rc5 = eco.bf.read.u8 %rc4 : i64, !eco.bf.cursor
+    %r5, %rc6 = eco.bf.read.u8 %rc5 : i64, !eco.bf.cursor
 
     eco.dbg %read_count : i64
     // CHECK: 5

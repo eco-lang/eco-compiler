@@ -15,7 +15,6 @@
 
 #include "EcoToLLVMInternal.h"
 #include "../EcoDialect.h"
-#include "../BF/BFTypes.h"
 
 using namespace mlir;
 using namespace eco::detail;
@@ -85,10 +84,10 @@ EcoTypeConverter::EcoTypeConverter(MLIRContext *ctx)
         return LLVM::LLVMStructType::getLiteral(ctx, body);
     });
 
-    // A `!bf.cursor` can be an `scf.while` iter_arg. BFToLLVM lowers the bf.*
+    // A `!eco.bf.cursor` can be an `scf.while` iter_arg. BFToLLVM lowers the eco.bf.*
     // ops but does not rewrite those loop types, so the structural SCF
     // conversion needs this entry. It must match BFTypeConverter's lowering.
-    addConversion([ctx](bf::CursorType) -> Type {
+    addConversion([ctx](eco::BFCursorType) -> Type {
         auto ptrType = LLVM::LLVMPointerType::get(ctx);
         return LLVM::LLVMStructType::getLiteral(ctx, { ptrType, ptrType });
     });

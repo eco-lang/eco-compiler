@@ -32,8 +32,8 @@ the decode loop was fused.
 -}
 
 -- CHECK: BytesLoopFusionGcStressTest: "mismatches=0 total=8000000"
--- CHECK-MLIR: bf.decoder.cursor.init
--- CHECK-MLIR: bf.read.u8
+-- CHECK-MLIR: eco.bf.decoder.cursor.init
+-- CHECK-MLIR: eco.bf.read.u8
 
 import Bytes exposing (Bytes)
 import Bytes.Decode as D

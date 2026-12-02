@@ -8,13 +8,13 @@ module {
 
     // Create buffer and write
     %size = arith.constant 4 : i32
-    %buffer = bf.alloc %size : !eco.value
-    %cursor0 = bf.cursor.init %buffer : !eco.value -> !bf.cursor
-    %cursor1 = bf.write.u16 %cursor0, %val (be) : !bf.cursor
+    %buffer = eco.bf.alloc %size : !eco.value
+    %cursor0 = eco.bf.cursor.init %buffer : !eco.value -> !eco.bf.cursor
+    %cursor1 = eco.bf.write.u16 %cursor0, %val (be) : !eco.bf.cursor
 
     // Read back
-    %read_cursor0 = bf.decoder.cursor.init %buffer : !eco.value -> !bf.cursor
-    %result, %read_cursor1 = bf.read.u16 %read_cursor0 (be) : i64, !bf.cursor
+    %read_cursor0 = eco.bf.decoder.cursor.init %buffer : !eco.value -> !eco.bf.cursor
+    %result, %read_cursor1 = eco.bf.read.u16 %read_cursor0 (be) : i64, !eco.bf.cursor
 
     // Verify match
     %match = arith.cmpi eq, %val, %result : i64
