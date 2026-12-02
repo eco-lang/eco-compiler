@@ -32,6 +32,8 @@
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 
@@ -44,6 +46,10 @@ __attribute__((weak)) void Eco_Kernel_Order_register_gc_roots();
 void Eco_Kernel_Order_register_gc_roots();
 #endif
 }
+
+// Strong definition overriding the weak stub in eco_native_stub.cpp so only
+// the unified `eco` binary intercepts `--jit-exec`, never user AOT binaries.
+extern "C" int eco_native_has_jit_runner() { return 1; }
 
 extern "C" int eco_native_run_jit_file(const char *mlirPath, int optLevel) {
     if (!mlirPath || !*mlirPath) {
@@ -75,11 +81,20 @@ extern "C" int eco_native_run_jit_file(const char *mlirPath, int optLevel) {
         return 1;
     }
 
+    unsigned opt = optLevel > 0 ? static_cast<unsigned>(std::min(optLevel, 3))
+                                : 0u;
+
     mlir::PassManager pm((*module)->getName());
 #ifndef ECO_LOWERING_VALIDATION
     pm.enableVerifier(false);
 #endif
+    // Match AOT executable closed-world reachability so dead elm/core
+    // functions are pruned before JIT compilation.
     eco::EcoPipelineOptions pipeOpts;
+    pipeOpts.capClosedWorld = true;
+    pipeOpts.capRoots = {"main", "__eco_init_globals"};
+    pipeOpts.reachability = true;
+    pipeOpts.optLevel = opt;
     eco::buildEcoToLLVMPipeline(pm, pipeOpts);
     if (mlir::failed(pm.run(*module))) {
         llvm::errs() << "Error: MLIR lowering failed for JIT execution\n";
@@ -89,10 +104,8 @@ extern "C" int eco_native_run_jit_file(const char *mlirPath, int optLevel) {
     mlir::registerBuiltinDialectTranslation(context);
     mlir::registerLLVMDialectTranslation(context);
 
-    auto cgOpt = optLevel > 0
-                     ? static_cast<llvm::CodeGenOptLevel>(
-                           std::min(optLevel, 3))
-                     : llvm::CodeGenOptLevel::None;
+    auto cgOpt = opt > 0 ? static_cast<llvm::CodeGenOptLevel>(opt)
+                         : llvm::CodeGenOptLevel::None;
 
     eco::EcoJITOptions jitOptions;
     jitOptions.transformer = [cgOpt](llvm::Module *m) -> llvm::Error {
@@ -100,6 +113,7 @@ extern "C" int eco_native_run_jit_file(const char *mlirPath, int optLevel) {
         job.kind = eco::BackendKind::JITInvokePacked;
         job.tm = nullptr;
         job.optLevel = cgOpt;
+        job.capClosedWorld = true;
         job.needsFramePointerAttr = true;
         return eco::runEcoBackend(*m, job);
     };
@@ -119,6 +133,23 @@ extern "C" int eco_native_run_jit_file(const char *mlirPath, int optLevel) {
         return 1;
     }
 
+    // Trigger JIT compilation and parse the stack map BEFORE running any Elm
+    // code (including __eco_init_globals), so GC roots are visible if global
+    // initialization triggers a collection.
+    auto mainLookup = engine->lookup("main");
+    if (!mainLookup) {
+        llvm::errs() << "Error: Could not find `main` in JIT module: "
+                     << llvm::toString(mainLookup.takeError()) << "\n";
+        return 1;
+    }
+    const auto &smData = engine->getStackMapData();
+    if (!smData.empty()) {
+        if (!Elm::globalStackMap().parse(smData.data(), smData.size())) {
+            llvm::errs() << "Error: Failed to parse JIT stack map\n";
+            return 1;
+        }
+    }
+
     Elm::Allocator::instance().initialize();
     Elm::Allocator::instance().initThread();
 
@@ -135,22 +166,15 @@ extern "C" int eco_native_run_jit_file(const char *mlirPath, int optLevel) {
 
     eco_register_all_effect_managers();
 
-    auto mainLookup = engine->lookup("main");
-    if (mainLookup) {
-        const auto &smData = engine->getStackMapData();
-        if (!smData.empty()) {
-            Elm::globalStackMap().parse(smData.data(), smData.size());
-        }
-    } else {
-        llvm::errs() << "Error: Could not find `main` in JIT module: "
-                     << llvm::toString(mainLookup.takeError()) << "\n";
-        return 1;
-    }
-
     eco_set_exit_code(0);
-    if (llvm::Error err = engine->invokePacked("main")) {
+    // Generated `main` returns `!eco.value`; the packed wrapper writes the
+    // return value through args[0] (matching EcoRunner.cpp).
+    int64_t returnValue = 0;
+    void *packedArgs[] = {&returnValue};
+    if (llvm::Error err = engine->invokePacked("main", packedArgs)) {
         llvm::errs() << "Error: JIT execution failed: "
                      << llvm::toString(std::move(err)) << "\n";
+        Elm::Allocator::instance().cleanupThread();
         return 1;
     }
 

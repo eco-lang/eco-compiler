@@ -821,6 +821,10 @@ target_link_libraries(EcoJitRunnerStatic PUBLIC
 target_compile_features(EcoJitRunnerStatic PRIVATE cxx_std_20)
 target_compile_options(EcoJitRunnerStatic PRIVATE
     -Wno-ambiguous-reversed-operator $<IF:$<PLATFORM_ID:Windows>,/EHsc,-fexceptions>)
+if(ECO_LOWERING_VALIDATION)
+    target_compile_definitions(EcoJitRunnerStatic PRIVATE
+        ECO_LOWERING_VALIDATION=1)
+endif()
 
 target_compile_features(EcoNativeDriverStatic PRIVATE cxx_std_20)
 target_compile_options(EcoNativeDriverStatic PRIVATE

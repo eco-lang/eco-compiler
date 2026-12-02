@@ -757,6 +757,53 @@ int main(int argc, char **argv) {
     // translation, so that they are freed before the LLVM backend runs.
     // `llvmContext` and `llvmModule` are declared outside it to outlive it;
     // `llvmContext` comes first so that the module is destroyed before its
+    std::string errorMessage;
+    auto inputFile = openInputFile(mlirFile, &errorMessage);
+    if (!inputFile) {
+        llvm::errs() << "Error: " << errorMessage << "\n";
+        if (!tempMlirFile.empty())
+            llvm::sys::fs::remove(tempMlirFile);
+        return 1;
+    }
+
+    std::string manifestHash;
+    if ((emitAction == EmitExe || emitAction == EmitObj) &&
+        !outputIsSharedLib(output) && eco::objCacheActive() &&
+        dumpPreRS4GCIR.empty() && dumpRS4GCIR.empty() && !rs4gcAfterOpt) {
+        const bool objOnly = capOutputObjOnly(output);
+        manifestHash = eco::computeBackendManifestHash(
+            inputFile->getBuffer(), objOnly, optLevel.getValue(), splitCodegen,
+            static_cast<unsigned>(parallelOpt.getValue()),
+            capClosedWorld(output));
+        std::vector<std::string> cachedObjs;
+        if (eco::lookupBackendManifest(manifestHash, cachedObjs)) {
+            if (!tempMlirFile.empty())
+                llvm::sys::fs::remove(tempMlirFile);
+            int rc = 0;
+            if (objOnly) {
+                eco::LoweringStats::Scope scope(stats,
+                                                "Relocatable link (ld -r)");
+                if (cachedObjs.size() == 1) {
+                    if (auto ec = llvm::sys::fs::copy_file(cachedObjs[0],
+                                                           output)) {
+                        llvm::errs() << "Error: Could not copy cached object: "
+                                     << ec.message() << "\n";
+                        return 1;
+                    }
+                } else {
+                    rc = eco::relocatableLink(cachedObjs, output);
+                }
+            } else {
+                eco::LoweringStats::Scope scope(stats, "Link (clang++ driver)");
+                rc = linkExecutable(cachedObjs, output);
+            }
+            if (printStats) {
+                stats.print(llvm::errs());
+            }
+            return rc;
+        }
+    }
+
     // context.
     llvm::LLVMContext llvmContext;
     llvm::StringMap<bool> reachTaken;
@@ -774,15 +821,6 @@ int main(int argc, char **argv) {
 #endif
     eco::loadRequiredDialects(context);
     context.allowUnregisteredDialects();
-
-    std::string errorMessage;
-    auto inputFile = openInputFile(mlirFile, &errorMessage);
-    if (!inputFile) {
-        llvm::errs() << "Error: " << errorMessage << "\n";
-        if (!tempMlirFile.empty())
-            llvm::sys::fs::remove(tempMlirFile);
-        return 1;
-    }
 
     llvm::SourceMgr sourceMgr;
     sourceMgr.AddNewSourceBuffer(std::move(inputFile), llvm::SMLoc());
@@ -811,7 +849,9 @@ int main(int argc, char **argv) {
 
     {
         eco::LoweringStats::Scope scope(stats, "MLIR lowering pipeline");
-        if (runPipeline(*module, stats, capPipelineOptions(output)) != 0) {
+        auto pipeOpts = capPipelineOptions(output);
+        pipeOpts.optLevel = optLevel.getValue();
+        if (runPipeline(*module, stats, pipeOpts) != 0) {
             if (!tempMlirFile.empty())
                 llvm::sys::fs::remove(tempMlirFile);
             return 1;
@@ -888,13 +928,17 @@ int main(int argc, char **argv) {
             }
             if (!tempMlirFile.empty())
                 llvm::sys::fs::remove(tempMlirFile);
+            if (!manifestHash.empty())
+                eco::storeBackendManifest(manifestHash,
+                                          backendResult.objectFiles);
             int rc = 0;
             if (objOnly) {
                 eco::LoweringStats::Scope scope(stats,
                                                 "Relocatable link (ld -r)");
                 rc = eco::relocatableLink(backendResult.objectFiles, objFile);
-                for (const std::string &f : backendResult.objectFiles)
-                    llvm::sys::fs::remove(f);
+                if (!llvm::StringRef(job.objectFilePath)
+                         .starts_with(eco::objCacheDir()))
+                    llvm::sys::fs::remove(job.objectFilePath);
             } else {
                 eco::LoweringStats::Scope scope(stats, "Link (clang++ driver)");
                 rc = linkExecutable(backendResult.objectFiles, output);

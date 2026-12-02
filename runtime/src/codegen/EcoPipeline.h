@@ -85,6 +85,10 @@ struct EcoPipelineOptions {
     // the environment variable `ECO_REACH_MLIR` set to exactly `0` suppresses
     // it.
     bool reachability = false;
+    // Optimization level (0..3). At 0 (dev builds), optimization-only MLIR
+    // rewrites (compare-case, uncons fusion, list template, fold-project,
+    // list cursor) are skipped while GC-leaf stamping stays on.
+    unsigned optLevel = 2;
 };
 
 // Adds the Stage 1 passes to `pm`, in order: `RCElimination`, which fails

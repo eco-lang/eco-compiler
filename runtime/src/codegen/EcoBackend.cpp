@@ -879,12 +879,18 @@ unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
     // Auto uses every core, with no fixed cap.
     unsigned want = (request == 0) ? cores : request;
     // An explicit count is taken as given, but a partition never has no
-    // function to hold. Auto makes ~1 partition per 256 functions, at least
-    // 2 once we've decided to split.
+    // function to hold. Auto snaps to a stable power-of-2 bucket count (or
+    // cores) once above kMinFnsToSplit so adding/removing a few functions does
+    // not shift N and invalidate every cached `.o` partition.
     if (request != 0)
         return std::max(1u, std::min(want, numDefinedFns));
-    unsigned bySize = std::max(2u, numDefinedFns / 256u);
-    return std::min(want, bySize);
+    unsigned rawBuckets = std::max(2u, numDefinedFns / 256u);
+    unsigned stable = 2u;
+    while (stable * 2u <= rawBuckets && stable * 2u <= want)
+        stable *= 2u;
+    if (rawBuckets >= want)
+        stable = want;
+    return std::min(want, stable);
 }
 
 namespace {
@@ -4595,16 +4601,13 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     }
 
     case BackendKind::JITInvokePacked: {
-        // JIT path: always run makeOptimizingTransformer at job.optLevel
-        // (level 0 does little). `job.tm` may be null.
-        //
-        // `job` must stay alive for the whole call: a caller that reaches
-        // this through a non-owning callable bound to a temporary reads a
-        // dead `job` and passes a garbage opt level here. The Windows skip
-        // below is kept until it has been tested on Windows.
+        // JIT path: skip constructing LLVM's PassBuilder/ModulePassManager at
+        // -O0 since level 0 does nothing useful and costs startup time.
 #if defined(_WIN32)
         return Error::success();
 #else
+        if (job.optLevel == CodeGenOptLevel::None)
+            return Error::success();
         auto optPipeline = mlir::makeOptimizingTransformer(
             static_cast<unsigned>(job.optLevel), /*sizeLevel=*/0, job.tm);
         if (auto err = optPipeline(&m))

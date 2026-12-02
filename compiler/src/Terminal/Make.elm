@@ -95,18 +95,21 @@ import Compiler.Config as Config
 import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
+import Compiler.Elm.Version as V
 import Compiler.GenerateJs.CodeGen as CodeGen
 import Compiler.GenerateJs.Html as Html
 import Compiler.IR.Optimized as Opt
 import Compiler.IR.Typed.ModuleArtifact as TMod
 import Compiler.IR.Typed.Optimized as TOpt
 import Data.NonEmptyList as NE
+import Dict
 import Eco.NativeDriver
 import Maybe.Extra as Maybe
 import System.IO exposing (FilePath)
 import Task exposing (Task)
 import Terminal.Terminal.Chomp as Chomp
 import Terminal.Terminal.Internal as Internal exposing (Parser(..))
+import Time
 import Utils.Main as Utils
 import Utils.Task.Extra as Task
 
@@ -598,26 +601,56 @@ handleElfOutput ctx target artifacts =
                     in
                     String.fromInt (String.foldl step 5381 s)
 
+                fmt : String
+                fmt =
+                    if ctx.textMlir then
+                        "txt"
+
+                    else
+                        "bc"
+
+                allRootsStr : String
+                allRootsStr =
+                    String.join "," (NE.toList rootNames)
+
                 monoCacheKey : String
                 monoCacheKey =
+                    shortHash (allRootsStr ++ "|" ++ fmt ++ "|" ++ Config.hash ctx.ecoConfig)
+
+                monoSig : String
+                monoSig =
                     let
                         (Details.Details detData) =
                             ctx.details
 
-                        fmt =
-                            if ctx.textMlir then
-                                "txt"
+                        timeStr (File.Time posix) =
+                            String.fromInt (Time.posixToMillis posix)
 
-                            else
-                                "bc"
+                        depsStr =
+                            detData.deps
+                                |> Dict.toList
+                                |> List.map (\( pkg, ver ) -> Pkg.toChars pkg ++ "=" ++ V.toChars ver)
+                                |> String.join ";"
+
+                        localsStr =
+                            detData.locals
+                                |> Dict.toList
+                                |> List.map
+                                    (\( modName, Details.Local ld ) ->
+                                        modName ++ ":" ++ ld.path ++ "@" ++ timeStr ld.time
+                                    )
+                                |> String.join ";"
                     in
-                    rootModuleName
-                        ++ "-"
-                        ++ fmt
-                        ++ "-"
-                        ++ String.fromInt detData.buildID
-                        ++ "-"
-                        ++ shortHash (Config.hash ctx.ecoConfig)
+                    String.join "\n"
+                        [ "eco-mono-sig-v2"
+                        , allRootsStr
+                        , fmt
+                        , timeStr detData.time
+                        , detData.localFingerprint
+                        , depsStr
+                        , localsStr
+                        , Config.hash ctx.ecoConfig
+                        ]
 
                 mlirPath : FilePath
                 mlirPath =
@@ -626,6 +659,10 @@ handleElfOutput ctx target artifacts =
 
                     else
                         tempMlirDir ++ "/eco-mono-" ++ monoCacheKey ++ ".mlir"
+
+                sigPath : FilePath
+                sigPath =
+                    mlirPath ++ ".sig"
 
                 writeMlirTask : Task Exit.Make ()
                 writeMlirTask =
@@ -653,21 +690,63 @@ handleElfOutput ctx target artifacts =
                             mlirPath
                             |> Task.mapError Exit.MakeBadGenerate
 
-                ensureMlirTask : Task Exit.Make ()
+                -- Returns True on a verified cache hit (skipping mono, MLIR
+                -- codegen, and the pre-link major GC); False after regenerating.
+                ensureMlirTask : Task Exit.Make Bool
                 ensureMlirTask =
+                    let
+                        regenerate =
+                            Task.io
+                                (Utils.dirDoesFileExist sigPath
+                                    |> Task.andThen
+                                        (\sigExists ->
+                                            if sigExists then
+                                                Utils.dirRemoveFile sigPath
+
+                                            else
+                                                Task.succeed ()
+                                        )
+                                )
+                                |> Task.andThen (\_ -> writeMlirTask)
+                                |> Task.andThen
+                                    (\_ ->
+                                        if ctx.noCache then
+                                            Task.succeed False
+
+                                        else
+                                            Task.io (File.writeUtf8 sigPath monoSig)
+                                                |> Task.map (\_ -> False)
+                                    )
+                    in
                     if not ctx.noCache && allModulesCached then
                         Task.io (Utils.dirDoesFileExist mlirPath)
                             |> Task.andThen
-                                (\exists ->
-                                    if exists then
-                                        Task.succeed ()
+                                (\mlirExists ->
+                                    if not mlirExists then
+                                        regenerate
 
                                     else
-                                        writeMlirTask
+                                        Task.io (Utils.dirDoesFileExist sigPath)
+                                            |> Task.andThen
+                                                (\sigExists ->
+                                                    if not sigExists then
+                                                        regenerate
+
+                                                    else
+                                                        Task.io (File.readUtf8 sigPath)
+                                                            |> Task.andThen
+                                                                (\savedSig ->
+                                                                    if savedSig == monoSig then
+                                                                        Task.succeed True
+
+                                                                    else
+                                                                        regenerate
+                                                                )
+                                                )
                                 )
 
                     else
-                        writeMlirTask
+                        regenerate
             in
             (if isJit then
                 Task.succeed ()
@@ -684,10 +763,15 @@ handleElfOutput ctx target artifacts =
                             (Utils.dirCreateDirectoryIfMissing True tempMlirDir)
                     )
                 |> Task.andThen (\_ -> ensureMlirTask)
-                -- The collection is its own step: the step holding
-                -- `writeMlirTask`, and with it `artifacts`, has returned, so
-                -- codegen's values are unreachable.
-                |> Task.andThen (\_ -> GcPoints.preLink gcCfg)
+                -- Only run the pre-link major GC when mono/MLIR actually ran.
+                |> Task.andThen
+                    (\wasHit ->
+                        if wasHit then
+                            Task.succeed ()
+
+                        else
+                            GcPoints.preLink gcCfg
+                    )
                 |> Task.andThen
                     (\_ ->
                         -- On failure the temporary file is deliberately
