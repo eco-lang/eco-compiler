@@ -981,13 +981,15 @@ function(eco_apply_unified_link target)
             /INCREMENTAL:NO
             "/WHOLEARCHIVE:$<TARGET_FILE:EcoEntryStatic>"
             "/WHOLEARCHIVE:$<TARGET_FILE:ElmKernel_Utils>"
-            "/WHOLEARCHIVE:$<TARGET_FILE:EcoNativeDriverStatic>")
+            "/WHOLEARCHIVE:$<TARGET_FILE:EcoNativeDriverStatic>"
+            "/WHOLEARCHIVE:$<TARGET_FILE:EcoJitRunnerStatic>")
         target_link_libraries(${target} PRIVATE
             # Bare targets propagate INTERFACE_LINK_LIBRARIES; the
             # /WHOLEARCHIVE: directives above carry the force-load semantics.
             EcoEntryStatic
             ElmKernel_Utils
             EcoNativeDriverStatic
+            EcoJitRunnerStatic
             EcoRuntimeStatic
             ElmKernel_Basics ElmKernel_Bitwise ElmKernel_Char ElmKernel_String
             ElmKernel_List ElmKernel_JsArray ElmKernel_Debug ElmKernel_Scheduler
@@ -1041,6 +1043,7 @@ function(eco_apply_unified_link target)
         # over weak from later archives in the group, but that's not portable.
         "-Wl,--whole-archive"
         EcoNativeDriverStatic
+        EcoJitRunnerStatic
         "-Wl,--no-whole-archive"
         "-Wl,--end-group"
         pthread m

@@ -793,18 +793,31 @@ effectiveRegistryPolicy policy locals outline =
                                     localSet =
                                         Dict.fromList locals
 
+                                    hasExactVersion pkg ver =
+                                        case Registry.getVersions pkg reg of
+                                            Just (Registry.KnownVersions latest prev) ->
+                                                ver == latest || List.member ver prev
+
+                                            Nothing ->
+                                                False
+
                                     hasAll deps =
                                         Dict.foldl
-                                            (\pkg _ ok ->
+                                            (\pkg ver ok ->
                                                 ok
                                                     && (Dict.member pkg localSet
-                                                            || (Registry.getVersions pkg reg /= Nothing)
+                                                            || hasExactVersion pkg ver
                                                        )
                                             )
                                             True
                                             deps
                                 in
-                                if hasAll appData.depsDirect && hasAll appData.depsIndirect then
+                                if
+                                    hasAll appData.depsDirect
+                                        && hasAll appData.depsIndirect
+                                        && hasAll appData.testDirect
+                                        && hasAll appData.testIndirect
+                                then
                                     Registry.CachedOnly
 
                                 else

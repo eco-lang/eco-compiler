@@ -51,6 +51,7 @@
 #include "llvm/Support/FileUtilities.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/Program.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
@@ -106,7 +107,7 @@ OwningOpRef<ModuleOp> loadMLIRFromSourceMgr(MLIRContext &context,
 // treat the module as a closed world rooted at `main` and
 // `__eco_init_globals`, and asks for MLIR reachability.
 int runPipeline(ModuleOp module, eco::LoweringStats *stats,
-                bool capClosedWorld) {
+                bool capClosedWorld, unsigned optLevel) {
     PassManager pm(module->getName());
 
     // applyPassManagerCLOptions is not called: the pass-manager command-line
@@ -129,6 +130,7 @@ int runPipeline(ModuleOp module, eco::LoweringStats *stats,
     if (capClosedWorld)
         pipeOpts.capRoots = {"main", "__eco_init_globals"};
     pipeOpts.reachability = capClosedWorld;
+    pipeOpts.optLevel = optLevel;
     eco::buildEcoToLLVMPipeline(pm, pipeOpts);
 
     if (failed(pm.run(module)))
@@ -181,7 +183,8 @@ bool pathEndsWith(const std::string &path, const char *suffix) {
 // outlive the call.
 int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
                            const std::string &outputPath,
-                           const eco::EcoNativeOptions &opts) {
+                           const eco::EcoNativeOptions &opts,
+                           const std::string &manifestHash = "") {
 #ifdef ECO_LOWERING_VALIDATION
     // Redundant in release: the module was already verified when parsed
     // (compileMlirFileToExecutable / compileMlirBytesToExecutable). Kept in
@@ -200,7 +203,7 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
         const bool capClosedWorld = !pathEndsWith(outputPath, ".o") &&
                                     !pathEndsWith(outputPath, ".so") &&
                                     !pathEndsWith(outputPath, ".node");
-        if (runPipeline(*module, opts.stats, capClosedWorld) != 0)
+        if (runPipeline(*module, opts.stats, capClosedWorld, opts.optLevel) != 0)
             return 1;
     }
 
@@ -256,6 +259,9 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
                 }
             }
             module = nullptr;
+            if (!manifestHash.empty())
+                eco::storeBackendManifest(manifestHash,
+                                          backendResult.objectFiles);
             int rc;
             if (objOnly) {
                 std::unique_ptr<eco::LoweringStats::Scope> scope;
@@ -263,8 +269,6 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
                     scope = std::make_unique<eco::LoweringStats::Scope>(
                         *opts.stats, "Relocatable link (ld -r)");
                 rc = eco::relocatableLink(backendResult.objectFiles, outputPath);
-                for (const std::string &f : backendResult.objectFiles)
-                    llvm::sys::fs::remove(f);
             } else {
                 std::unique_ptr<eco::LoweringStats::Scope> scope;
                 if (opts.stats)
@@ -415,6 +419,9 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
         }
     }
 
+    if (!manifestHash.empty())
+        eco::storeBackendManifest(manifestHash, backendResult.objectFiles);
+
     if (emitObjOnly)
         return 0;
 
@@ -452,6 +459,41 @@ void initializeLLVMNativeTarget() {
 int compileMlirFileToExecutable(const std::string &mlirPath,
                                 const std::string &outputPath,
                                 const EcoNativeOptions &opts) {
+    std::string errorMessage;
+    auto inputFile = openInputFile(mlirPath, &errorMessage);
+    if (!inputFile) {
+        llvm::errs() << "Error: " << errorMessage << "\n";
+        return 1;
+    }
+
+    const bool objOnly = pathEndsWith(outputPath, ".o");
+    const bool shared = pathEndsWith(outputPath, ".so") ||
+                        pathEndsWith(outputPath, ".node");
+    const bool capClosedWorld = !objOnly && !shared;
+    std::string manifestHash;
+    if (!shared && eco::objCacheActive() && opts.preRS4GCDumpPath.empty() &&
+        opts.postRS4GCDumpPath.empty()) {
+        manifestHash = eco::computeBackendManifestHash(
+            inputFile->getBuffer(), objOnly, opts.optLevel, opts.splitCodegen,
+            opts.parallelOpt, capClosedWorld);
+        std::vector<std::string> cachedObjs;
+        if (eco::lookupBackendManifest(manifestHash, cachedObjs)) {
+            if (objOnly) {
+                if (cachedObjs.size() == 1) {
+                    if (auto ec = llvm::sys::fs::copy_file(cachedObjs[0],
+                                                           outputPath)) {
+                        llvm::errs() << "Error: Could not copy cached object: "
+                                     << ec.message() << "\n";
+                        return 1;
+                    }
+                    return 0;
+                }
+                return eco::relocatableLink(cachedObjs, outputPath);
+            }
+            return eco::linkExecutable(cachedObjs, outputPath, opts, false);
+        }
+    }
+
     initializeLLVMNativeTarget();
 
     DialectRegistry registry;
@@ -465,13 +507,6 @@ int compileMlirFileToExecutable(const std::string &mlirPath,
 #endif
     eco::loadRequiredDialects(context);
     context.allowUnregisteredDialects();
-
-    std::string errorMessage;
-    auto inputFile = openInputFile(mlirPath, &errorMessage);
-    if (!inputFile) {
-        llvm::errs() << "Error: " << errorMessage << "\n";
-        return 1;
-    }
 
     llvm::SourceMgr sourceMgr;
     sourceMgr.AddNewSourceBuffer(std::move(inputFile), llvm::SMLoc());
@@ -487,7 +522,8 @@ int compileMlirFileToExecutable(const std::string &mlirPath,
             return 1;
     }
 
-    return pipelineFromMlirModule(std::move(module), outputPath, opts);
+    return pipelineFromMlirModule(std::move(module), outputPath, opts,
+                                  manifestHash);
 }
 
 int compileMlirBytesToExecutable(const char *mlirBytes, size_t mlirLen,
@@ -565,39 +601,44 @@ struct DarwinToolchain {
     std::string clang;
     std::string ld;
     std::string sdkRoot;
+    std::string sdkVersion;
     std::string clangRt;
 };
 
 // Returns the Darwin toolchain, cached on disk under the system temp directory
-// across `eco` invocations so we do not spawn `xcrun` twice per build.
-// Invalidated automatically if $SDKROOT or $DEVELOPER_DIR changes or any
-// cached path disappears.
+// across `eco` invocations so we do not spawn `xcrun` on every build.
+// Invalidated if $SDKROOT, $DEVELOPER_DIR, or the active xcode-select symlink
+// changes, or if any cached path disappears.
 static const DarwinToolchain &darwinToolchain() {
     static const DarwinToolchain tc = [] {
         DarwinToolchain t;
         const char *sdkEnv = std::getenv("SDKROOT");
         const char *devEnv = std::getenv("DEVELOPER_DIR");
+        llvm::SmallString<256> xcodeSelLink;
+        llvm::sys::fs::real_path("/var/db/xcode_select_link", xcodeSelLink);
         std::string envKey = std::string(sdkEnv ? sdkEnv : "") + "|" +
-                             std::string(devEnv ? devEnv : "");
+                             std::string(devEnv ? devEnv : "") + "|" +
+                             xcodeSelLink.str().str();
 
         llvm::SmallString<256> cachePath;
         llvm::sys::path::system_temp_directory(/*erasedOnReboot=*/true,
                                                cachePath);
-        llvm::sys::path::append(cachePath, "eco-darwin-toolchain-v1.cache");
+        llvm::sys::path::append(cachePath, "eco-darwin-toolchain-v2.cache");
 
         {
             std::ifstream in(cachePath.str().str());
-            std::string k, c, l, s, r;
+            std::string k, c, l, s, v, r;
             if (in && std::getline(in, k) && k == envKey &&
                 std::getline(in, c) && std::getline(in, l) &&
-                std::getline(in, s) && std::getline(in, r) &&
-                !c.empty() && !l.empty() && !s.empty() &&
-                llvm::sys::fs::exists(c) && llvm::sys::fs::exists(l) &&
-                llvm::sys::fs::exists(s) &&
+                std::getline(in, s) && std::getline(in, v) &&
+                std::getline(in, r) && !c.empty() && !l.empty() &&
+                !s.empty() && !v.empty() && llvm::sys::fs::exists(c) &&
+                llvm::sys::fs::exists(l) && llvm::sys::fs::exists(s) &&
                 (r.empty() || llvm::sys::fs::exists(r))) {
                 t.clang = std::move(c);
                 t.ld = std::move(l);
                 t.sdkRoot = std::move(s);
+                t.sdkVersion = std::move(v);
                 t.clangRt = std::move(r);
                 return t;
             }
@@ -609,6 +650,9 @@ static const DarwinToolchain &darwinToolchain() {
             t.sdkRoot = sdkEnv;
         else
             t.sdkRoot = runXcrun({"--sdk", "macosx", "--show-sdk-path"});
+        t.sdkVersion = runXcrun({"--sdk", "macosx", "--show-sdk-version"});
+        if (t.sdkVersion.empty())
+            t.sdkVersion = eco::config::darwinMacosMin;
 
         // Locate AppleClang's libclang_rt.osx.a so direct ld64 invocations
         // resolve compiler-rt helpers without spawning the clang driver.
@@ -632,16 +676,20 @@ static const DarwinToolchain &darwinToolchain() {
         }
 
         if (!t.clang.empty() && !t.ld.empty() && !t.sdkRoot.empty()) {
-            std::string tmpPath = cachePath.str().str() + ".tmp";
+            auto pid = llvm::sys::Process::getProcessId();
+            std::string tmpPath =
+                cachePath.str().str() + ".tmp." + std::to_string(pid);
             std::ofstream out(tmpPath, std::ios::trunc);
             if (out) {
                 out << envKey << '\n'
                     << t.clang << '\n'
                     << t.ld << '\n'
                     << t.sdkRoot << '\n'
+                    << t.sdkVersion << '\n'
                     << t.clangRt << '\n';
                 out.close();
-                llvm::sys::fs::rename(tmpPath, cachePath);
+                if (llvm::sys::fs::rename(tmpPath, cachePath))
+                    llvm::sys::fs::remove(tmpPath);
             }
         }
         return t;
@@ -704,7 +752,7 @@ static int linkExecutableDarwin(const std::vector<std::string> &objectFiles,
         args.push_back("-platform_version");
         args.push_back("macos");
         args.push_back(eco::config::darwinMacosMin);
-        args.push_back(eco::config::darwinMacosMin);
+        args.push_back(tc.sdkVersion);
         args.push_back("-syslibroot");
         args.push_back(tc.sdkRoot);
     } else {
@@ -1508,16 +1556,18 @@ int relocatableLink(const std::vector<std::string> &objectFiles,
     std::deque<std::string> owned;
     llvm::SmallVector<llvm::StringRef> args;
 #if defined(__APPLE__)
-    // The clang driver passes -r to ld64; -nostdlib keeps it from adding
-    // the startup objects and libraries an executable link would get.
+    // Direct ld64 -r avoids spawning the clang driver wrapper.
     const DarwinToolchain &tc = darwinToolchain();
-    if (tc.clang.empty()) {
+    if (tc.ld.empty() && tc.clang.empty()) {
         llvm::errs() << "Error: a relocatable link needs the Xcode Command "
-                        "Line Tools, and xcrun could not find clang. Install "
+                        "Line Tools, and xcrun could not find ld/clang. Install "
                         "them with:\n    xcode-select --install\n";
         return 1;
     }
-    args = {tc.clang, "-r", "-nostdlib", "-arch", eco::config::darwinArch};
+    if (!tc.ld.empty())
+        args = {tc.ld, "-r", "-arch", eco::config::darwinArch};
+    else
+        args = {tc.clang, "-r", "-nostdlib", "-arch", eco::config::darwinArch};
 #else
     // The linker `linkExecutable` uses for an executable: the bundled
     // ld.lld in the static-musl bundle, the host linker otherwise.
@@ -1554,9 +1604,7 @@ extern "C" int eco_native_lower_and_link(const char *mlirPath,
                                           const char *outputPath,
                                           const char *rootModule, int optLevel,
                                           int splitCodegen, int parallelOpt) {
-    if (outputPath &&
-        (std::strcmp(outputPath, ":jit:") == 0 ||
-         pathEndsWith(outputPath, ".jit"))) {
+    if (outputPath && std::strcmp(outputPath, ":jit:") == 0) {
         static int mainExeAnchor = 0;
         std::string selfExe = llvm::sys::fs::getMainExecutable(
             "eco", reinterpret_cast<void *>(&mainExeAnchor));
