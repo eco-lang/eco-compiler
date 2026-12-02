@@ -607,106 +607,26 @@ HPtr Elm_Kernel_Bytes_read_bytes(int64_t length, HPtr bytes, int64_t offset) {
 }
 
 HPtr Elm_Kernel_Bytes_read_string(int64_t length, HPtr bytes, int64_t offset) {
-    auto& allocator = Allocator::instance();
-
     // An empty string is the empty-String constant, not a zero-length heap String, which equality
     // would not treat as equal to it. A zero length is accepted at any offset, with no bounds check.
     if (length == 0) {
         return HPtr::fromBits(makeTuple2_ip(offset, alloc::emptyString()));
     }
 
-    // `src` is read through a raw pointer until the first allocation; after it the source is resolved
-    // again through the rooted handle.
     HPointer srcHP = Export::decode(bytes.toBits());
     auto src_view = alloc::byteBufferView(alloc::resolveBytesOrNull(srcHP));
     if (offset < 0 || length < 0 ||
         static_cast<size_t>(offset) + static_cast<size_t>(length) > src_view.length) {
         return decoderNothing();
     }
-    const u8* src = src_view.data + offset;
 
-    // Utf8::scan rejects malformed input: a truncated sequence, a stray continuation or 0xF8+ lead
-    // byte, an overlong form, a surrogate, or a code point above 0x10FFFF. Rejected input fails the
-    // read. Because every multi-byte sequence then lies wholly inside [offset, offset + length), the
-    // transcode below reads no byte outside that range, neither past the buffer nor past a slice into
-    // its parent.
-    Elm::Utf8::ScanResult scan = Elm::Utf8::scan(src, static_cast<size_t>(length));
-    if (!scan.valid) {
+    // The decode itself is shared with the fused decoders' elm_utf8_decode (ElmBytesRuntime.cpp), so the
+    // two paths reject the same input and return the same String forms.
+    HPointer result;
+    if (!Elm::decodeUtf8Bytes(srcHP, static_cast<u32>(offset), static_cast<u32>(length), result)) {
         return decoderNothing();
     }
-
-    // When UTF-8 strings are enabled, all-ASCII input becomes a UTF-8 String with no transcode: a view
-    // over the source for at least utf8_view_min_len bytes, otherwise a small UTF-8 leaf. Other input
-    // is transcoded to UTF-16 below.
-    const auto& cfg = allocator.getConfig();
-    if (cfg.utf8_strings_enabled && scan.ascii) {
-        HPointer result;
-        if (static_cast<size_t>(length) >= cfg.utf8_view_min_len) {
-            // makeUtf8View takes `offset` relative to the Bytes value, as byteBufferView does, for
-            // a flat, large or slice source alike.
-            result = Elm::StringOps::makeUtf8View(
-                srcHP, static_cast<u32>(offset), static_cast<u32>(length));
-        } else {
-            // makeUtf8LeafFromBytes copies `src` out of the heap before allocating, so no rooting is needed at
-            // this call site. The leaf has a hash slot (HEAP_088): a short decoded String is most often a
-            // name or key read back from a file, hashed again each time a type or key holding it is.
-            result = Elm::StringOps::makeUtf8LeafFromBytes(
-                src, static_cast<u32>(length), /*slot=*/true);
-        }
-        return HPtr::fromBits(makeTuple2_ip(offset + length, result));
-    }
-
-    size_t utf16Count = scan.utf16Units;
-
-    size_t strAllocSize = flatStringByteSize(utf16Count, sizeof(u16));
-
-    uint64_t roots[1];
-    std::memcpy(&roots[0], &srcHP, sizeof(srcHP));
-    ElmString* str = static_cast<ElmString*>(
-        eco_alloc_with_roots(Tag_String, strAllocSize, roots, 1, 0x1));
-    std::memcpy(&srcHP, &roots[0], sizeof(srcHP));
-    str->header.size = static_cast<u32>(utf16Count);
-    initStringHashSlot(str);
-
-    src_view = alloc::byteBufferView(Allocator::resolveFast(srcHP));
-    src = src_view.data + offset;
-
-    size_t srcPos = 0, dstPos = 0;
-    while (srcPos < static_cast<size_t>(length)) {
-        uint8_t byte = src[srcPos];
-        uint32_t codepoint;
-        if (byte < 0x80) {
-            codepoint = byte;
-            srcPos++;
-        } else if (byte < 0xE0) {
-            codepoint = (byte & 0x1F) << 6;
-            codepoint |= (src[srcPos + 1] & 0x3F);
-            srcPos += 2;
-        } else if (byte < 0xF0) {
-            codepoint = (byte & 0x0F) << 12;
-            codepoint |= (src[srcPos + 1] & 0x3F) << 6;
-            codepoint |= (src[srcPos + 2] & 0x3F);
-            srcPos += 3;
-        } else {
-            codepoint = (byte & 0x07) << 18;
-            codepoint |= (src[srcPos + 1] & 0x3F) << 12;
-            codepoint |= (src[srcPos + 2] & 0x3F) << 6;
-            codepoint |= (src[srcPos + 3] & 0x3F);
-            srcPos += 4;
-        }
-
-        if (codepoint <= 0xFFFF) {
-            str->chars[dstPos++] = static_cast<u16>(codepoint);
-        } else {
-            codepoint -= 0x10000;
-            str->chars[dstPos++] = static_cast<u16>(0xD800 + (codepoint >> 10));
-            str->chars[dstPos++] = static_cast<u16>(0xDC00 + (codepoint & 0x3FF));
-        }
-    }
-    // The input is valid UTF-8, so the transcode wrote exactly scan.utf16Units units.
-    assert(dstPos == utf16Count);
-
-    return HPtr::fromBits(makeTuple2_ip(offset + length, allocator.wrap(str)));
+    return HPtr::fromBits(makeTuple2_ip(offset + length, result));
 }
 
 // --- write functions: create Encoder tree nodes (Custom types) ---

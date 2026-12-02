@@ -261,7 +261,7 @@ target_compile_features(obj.EcoDialect PRIVATE cxx_std_17)
 target_compile_options(obj.EcoDialect PRIVATE -Wno-ambiguous-reversed-operator)
 
 # All EcoPasses sources transitively include EcoOps.cpp.inc / EcoOps.h.inc via
-# EcoDialect.h (the eco.bf ops among them, from EcoBFOps.td). Re-declaring
+# EcoDialect.h (the span ops among them, from EcoSpanOps.td). Re-declaring
 # the dependency explicitly guards against stale ninja depfiles after .td edits.
 set_source_files_properties(
     Passes/RCElimination.cpp
@@ -292,7 +292,7 @@ set_source_files_properties(
     Passes/EcoGCStrategy.cpp
     Passes/EcoPtrIntVerify.cpp
     Passes/EcoBoxedStoreVerify.cpp
-    Passes/BFToLLVM.cpp
+    Passes/SpanToLLVM.cpp
     PROPERTIES OBJECT_DEPENDS "${ECO_TABLEGEN_OUTPUTS}"
 )
 
@@ -348,8 +348,8 @@ add_mlir_library(EcoPasses
     Passes/EcoPtrIntVerify.cpp
     # Pre-store stale-HPointer barrier on direct boxed-slot stores (gated by ECO_LOWERING_VALIDATION)
     Passes/EcoBoxedStoreVerify.cpp
-    # eco.bf (BytesFusion) lowering
-    Passes/BFToLLVM.cpp
+    # eco.span (span fusion) lowering
+    Passes/SpanToLLVM.cpp
 
     PARTIAL_SOURCES_INTENDED
 

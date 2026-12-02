@@ -3,8 +3,8 @@ module Compiler.GenerateMlir.BytesFusion.EmitReadUtf8OkTest exposing (suite)
 {-| Checks that a fused decoder turns invalid UTF-8 into `Nothing` rather than
 `Just` a string.
 
-`eco.bf.read.utf8` has three results: the string, the advanced cursor and `ok`, an
-`i1` that is false when the bytes are not valid UTF-8. A separate `eco.bf.require`
+`eco.string.utf8_decode` has three results: the string, the advanced cursor and `ok`, an
+`i1` that is false when the bytes are not valid UTF-8. A separate `eco.span.require`
 only checks that enough bytes remain, so if the emitter dropped `ok` an invalid
 string would still decode to `Just` and nothing else would notice. Here
 `Emit.emitFusedDecoder` is driven directly with hand-built Loop IR (the
@@ -12,7 +12,7 @@ decoder operations of `Compiler.GenerateMlir.BytesFusion.LoopIR`) and a stub
 expression compiler.
 
   - `ReadUtf8` with its length given by an expression: the emitted ops contain a
-    `eco.bf.read.utf8`, and the third result of each one is an operand of some op.
+    `eco.string.utf8_decode`, and the third result of each one is an operand of some op.
   - `ReadUtf8Var` with its length read earlier by `ReadU8`: the same assertion.
 
 Among what is not tested: which op consumes `ok`, or that it makes the decoder
@@ -37,7 +37,7 @@ import Test exposing (Test)
 -}
 suite : Test
 suite =
-    Test.describe "SD-23: fused eco.bf.read.utf8 validity flag is used"
+    Test.describe "SD-23: fused eco.string.utf8_decode validity flag is used"
         [ Test.test "ReadUtf8 (length from an expression): ok result is consumed" <|
             \_ ->
                 expectOkUsed
@@ -79,7 +79,7 @@ freshContext =
 
 
 {-| Emits a fused decoder for `program` and passes if it contains at least one
-`eco.bf.read.utf8` and the third result of every one is an operand of some emitted
+`eco.string.utf8_decode` and the third result of every one is an operand of some emitted
 op, at any nesting depth. Fails naming each unused result, or
 `<no ok result>` for a read with fewer than three results.
 -}
@@ -93,14 +93,14 @@ expectOkUsed program =
             List.concatMap flatten ops
 
         reads =
-            List.filter (\o -> o.name == "eco.bf.read.utf8") all
+            List.filter (\o -> o.name == "eco.string.utf8_decode") all
 
         used =
             List.concatMap .operands all
     in
     case reads of
         [] ->
-            Expect.fail "no eco.bf.read.utf8 emitted"
+            Expect.fail "no eco.string.utf8_decode emitted"
 
         _ ->
             let
@@ -125,7 +125,7 @@ expectOkUsed program =
 
             else
                 Expect.fail
-                    ("SD-23: the ok (UTF-8 validity) result of eco.bf.read.utf8 is never used, "
+                    ("SD-23: the ok (UTF-8 validity) result of eco.string.utf8_decode is never used, "
                         ++ "so invalid UTF-8 decodes to Just: "
                         ++ String.join ", " unused
                     )

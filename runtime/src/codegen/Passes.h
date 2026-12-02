@@ -91,7 +91,7 @@ std::unique_ptr<mlir::Pass> createEcoFoldProjectPass();
 
 // Creates a pass that copies `eco.gc_leaf` from a kernel func.func declaration (one also marked `is_kernel`) onto
 // each direct, non-musttail eco.call of it, as the call-local unit attribute `eco.callee_gc_leaf`. The attribute
-// records that the callee cannot run a GC; the pass from createBFToLLVMPass reads it. The pass stamps nothing when
+// records that the callee cannot run a GC; the pass from createSpanToLLVMPass reads it. The pass stamps nothing when
 // `ECO_KERNEL_GCLEAF=0` or `ECO_GCLEAF_MARK=0`. It must run after every pass that can add a kernel declaration or
 // a kernel call site, and before the pass from createEcoGCPreparePass.
 std::unique_ptr<mlir::Pass> createEcoMarkGCLeafCallsPass();
@@ -120,12 +120,12 @@ std::unique_ptr<mlir::Pass> createEcoToLLVMPass();
 // createEcoToLLVMPass, and does nothing unless built with ECO_LOWERING_VALIDATION.
 std::unique_ptr<mlir::Pass> createEcoBoxedStoreVerifyPass();
 
-// ========== eco.bf (BytesFusion) Lowering ==========
+// ========== Span (BytesFusion) Lowering ==========
 
-// Creates the pass that lowers the eco.bf ops to the LLVM dialect. An !eco.bf.cursor becomes an LLVM struct of two
-// pointers, and eco.bf.alloc, eco.bf.cursor.init and eco.bf.write.* become runtime helper calls and inline LLVM ops. A cursor
-// live across an op that may run a GC is first re-derived from its buffer.
-std::unique_ptr<mlir::Pass> createBFToLLVMPass();
+// Creates the pass that lowers the span ops (eco.span.*, eco.string.utf8_* and eco.bytes.encoder_*) to the LLVM dialect.
+// An !eco.span.cursor<u8> becomes an LLVM struct of two pointers, and the ops become runtime helper calls and inline
+// LLVM ops. A cursor live across an op that may run a GC is first re-derived from its buffer (BFOPS_039).
+std::unique_ptr<mlir::Pass> createSpanToLLVMPass();
 
 // ========== Tail Conversions (post-EcoToLLVM) ==========
 

@@ -1,7 +1,7 @@
 #pragma once
 
 // Driver for the codegen .mlir suite (test/codegen/*.mlir), run in-process from test/test. The
-// bf-codegen suite (test/bf-codegen/BFCodegenTest.hpp) uses the same fixture runner.
+// span-codegen suite (test/span-codegen/SpanCodegenTest.hpp) uses the same fixture runner.
 //
 // There is no lit config: this driver interprets the fixtures' `// RUN:` lines itself, and runs
 // EVERY one of them. A RUN line has the form
@@ -433,7 +433,7 @@ inline void runSubprocessTest(const std::string& testPath, const std::string& co
 }
 
 /**
- * Run every RUN line of one fixture (codegen and bf-codegen suites).
+ * Run every RUN line of one fixture (codegen and span-codegen suites).
  * Throws std::runtime_error on the first failing line.
  *
  * An XFAIL fixture (isExpectedFail) asserts the correct behaviour of an open defect, the

@@ -1767,6 +1767,102 @@ ParseResult JoinpointOp::parse(OpAsmParser &parser, OperationState &result) {
 }
 
 //===----------------------------------------------------------------------===//
+// eco.span
+//===----------------------------------------------------------------------===//
+//
+// The span ops of plans/eco-span-01 accept only u8 cursors and the bytes
+// family (SPAN_001); the other elements and families arrive with
+// plans/eco-span-03..05, which relax these checks.
+
+// Fails with an error on `op` when `type`, a cursor type, is not over u8.
+static LogicalResult verifySpanElem(Operation *op, Type type) {
+    auto cursor = llvm::dyn_cast<SpanCursorType>(type);
+    if (cursor && cursor.getElem() == SpanElem::U8)
+        return success();
+    return op->emitOpError("supports only !eco.span.cursor<u8> so far, not ")
+           << type << " (other elements arrive with plans/eco-span-03..05; SPAN_001)";
+}
+
+// Fails with an error on `op` when any of its cursor operands or results is
+// not over u8.
+static LogicalResult verifySpanCursors(Operation *op) {
+    for (Type t : op->getOperandTypes())
+        if (llvm::isa<SpanCursorType>(t) && failed(verifySpanElem(op, t)))
+            return failure();
+    for (Type t : op->getResultTypes())
+        if (llvm::isa<SpanCursorType>(t) && failed(verifySpanElem(op, t)))
+            return failure();
+    return success();
+}
+
+// Fails with an error on `op` unless its cursors are over u8 and `family` is
+// bytes.
+static LogicalResult verifySpanBytes(Operation *op, SpanFamily family) {
+    if (family != SpanFamily::Bytes)
+        return op->emitOpError("supports only the bytes family so far, not ")
+               << stringifySpanFamily(family)
+               << " (other families arrive with plans/eco-span-03..05; SPAN_001)";
+    return verifySpanCursors(op);
+}
+
+// Returns whether `scalar` is wider than one byte, and so takes a byte order.
+static bool spanScalarIsMultiByte(SpanScalar scalar) {
+    return scalar != SpanScalar::I8;
+}
+
+// Returns whether `scalar` is a float, carried as f64.
+static bool spanScalarIsFloat(SpanScalar scalar) {
+    return scalar == SpanScalar::F32 || scalar == SpanScalar::F64;
+}
+
+// Checks what read_scalar and write_scalar share: `endian` is present exactly
+// when the scalar is wider than one byte, and `valueType` is f64 for a float
+// scalar and i64 otherwise.
+static LogicalResult verifySpanScalar(Operation *op, SpanScalar scalar,
+                                      std::optional<SpanEndian> endian, Type valueType) {
+    if (spanScalarIsMultiByte(scalar) != endian.has_value())
+        return op->emitOpError("takes a byte order exactly when the scalar is wider than "
+                               "one byte; ")
+               << stringifySpanScalar(scalar)
+               << (endian ? " must not have one" : " needs one");
+    bool isFloat = spanScalarIsFloat(scalar);
+    if (isFloat ? !valueType.isF64() : !valueType.isInteger(64))
+        return op->emitOpError("carries scalar ")
+               << stringifySpanScalar(scalar) << " as " << (isFloat ? "f64" : "i64")
+               << ", not " << valueType;
+    return success();
+}
+
+LogicalResult SpanAllocOp::verify() { return verifySpanBytes(*this, getFamily()); }
+LogicalResult SpanCursorOp::verify() { return verifySpanBytes(*this, getFamily()); }
+LogicalResult SpanLengthOp::verify() { return verifySpanBytes(*this, getFamily()); }
+LogicalResult SpanCopyOp::verify() { return verifySpanBytes(*this, getFamily()); }
+LogicalResult SpanExtractOp::verify() { return verifySpanBytes(*this, getFamily()); }
+LogicalResult SpanRequireOp::verify() { return verifySpanCursors(*this); }
+LogicalResult SpanReadOp::verify() { return verifySpanCursors(*this); }
+LogicalResult SpanWriteOp::verify() { return verifySpanCursors(*this); }
+LogicalResult SpanFinishOp::verify() { return verifySpanCursors(*this); }
+LogicalResult SpanCursorOffsetsOp::verify() { return verifySpanCursors(*this); }
+LogicalResult SpanCursorRebaseOp::verify() { return verifySpanCursors(*this); }
+LogicalResult StringUtf8EncodeOp::verify() { return verifySpanCursors(*this); }
+LogicalResult StringUtf8DecodeOp::verify() { return verifySpanCursors(*this); }
+LogicalResult BytesEncoderWriteOp::verify() { return verifySpanCursors(*this); }
+
+LogicalResult SpanReadScalarOp::verify() {
+    if (failed(verifySpanCursors(*this)))
+        return failure();
+    return verifySpanScalar(*this, getScalar(), getEndian(), getValue().getType());
+}
+
+LogicalResult SpanWriteScalarOp::verify() {
+    if (failed(verifySpanCursors(*this)))
+        return failure();
+    if (!spanScalarIsMultiByte(getScalar()))
+        return emitOpError("cannot write a one-byte scalar; use eco.span.write");
+    return verifySpanScalar(*this, getScalar(), getEndian(), getValue().getType());
+}
+
+//===----------------------------------------------------------------------===//
 // Auto-generated Definitions
 //===----------------------------------------------------------------------===//
 

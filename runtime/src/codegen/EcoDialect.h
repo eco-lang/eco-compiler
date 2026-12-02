@@ -26,6 +26,10 @@
 
 #include "eco/EcoDialect.h.inc"
 
+// Generated enum declarations. They come before the types because a type
+// can take an enum parameter (`!eco.span.cursor<u8>`).
+#include "eco/EcoEnums.h.inc"
+
 // Generated type declarations. Their definitions are compiled in
 // `EcoDialect.cpp`.
 #define GET_TYPEDEF_CLASSES

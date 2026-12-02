@@ -4,6 +4,9 @@
 #include "Allocator.hpp"
 #include "ListOps.hpp"
 #include "StringOps.hpp"
+#include "BytesOps.hpp"
+#include "RuntimeExports.h"
+#include "Utf8.hpp"
 #include <cstring>
 #include <string>
 #include <vector>
@@ -201,85 +204,11 @@ u32 elm_utf8_copy(HPtr strVal, u8* dst) {
 }
 
 HPtr elm_utf8_decode(HPtr buffer, u32 offset, u32 len) {
-    if (len == 0) {
-        Elm::HPointer empty = Elm::alloc::emptyString();
-        return Elm::HPtr::fromBits(hpointerToU64(empty));
+    Elm::HPointer result;
+    if (!Elm::decodeUtf8Bytes(u64ToHPointer(buffer.toBits()), offset, len, result)) {
+        return Elm::HPtr::fromBits(0);
     }
-
-    // Pass 1 validates and counts UTF-16 units. `src` may point into a nursery buffer, so it is valid only
-    // until the allocation below.
-    const u8* src = elm_bytebuffer_data(buffer) + offset;
-    size_t units = 0;
-    for (u32 i = 0; i < len; ) {
-        u8 c = src[i];
-        if ((c & 0x80) == 0) {
-            ++units; i += 1;
-        } else if ((c & 0xE0) == 0xC0) {
-            if (i + 1 >= len) return Elm::HPtr::fromBits(0);
-            u8 c2 = src[i + 1];
-            if ((c2 & 0xC0) != 0x80) return Elm::HPtr::fromBits(0);
-            u32 cp = ((c & 0x1F) << 6) | (c2 & 0x3F);
-            if (cp < 0x80) return Elm::HPtr::fromBits(0);
-            ++units; i += 2;
-        } else if ((c & 0xF0) == 0xE0) {
-            if (i + 2 >= len) return Elm::HPtr::fromBits(0);
-            u8 c2 = src[i + 1], c3 = src[i + 2];
-            if ((c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80)
-                return Elm::HPtr::fromBits(0);
-            u32 cp = ((c & 0x0F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
-            if (cp < 0x800) return Elm::HPtr::fromBits(0);
-            if (cp >= 0xD800 && cp <= 0xDFFF) return Elm::HPtr::fromBits(0);
-            ++units; i += 3;
-        } else if ((c & 0xF8) == 0xF0) {
-            if (i + 3 >= len) return Elm::HPtr::fromBits(0);
-            u8 c2 = src[i + 1], c3 = src[i + 2], c4 = src[i + 3];
-            if ((c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80 || (c4 & 0xC0) != 0x80)
-                return Elm::HPtr::fromBits(0);
-            u32 cp = ((c & 0x07) << 18) | ((c2 & 0x3F) << 12) |
-                     ((c3 & 0x3F) << 6) | (c4 & 0x3F);
-            if (cp < 0x10000 || cp > 0x10FFFF) return Elm::HPtr::fromBits(0);
-            units += 2; i += 4;
-        } else {
-            return Elm::HPtr::fromBits(0);
-        }
-    }
-
-    // Pass 2 decodes straight into the new String. The allocation may move a nursery buffer, so the buffer is
-    // rooted across it and `src` is found again afterwards. The bytes were validated by pass 1, so this pass
-    // checks nothing.
-    Elm::HPointer bufHp = u64ToHPointer(buffer.toBits());
-    Elm::alloc::BlankString bs;
-    {
-        Elm::StackRootGuard guard(&bufHp);
-        bs = Elm::alloc::allocStringBlank(units);
-    }
-    src = elm_bytebuffer_data(Elm::HPtr::fromBits(hpointerToU64(bufHp))) + offset;
-    size_t dst = 0;
-    for (u32 i = 0; i < len; ) {
-        u8 c = src[i];
-        u32 cp;
-        if ((c & 0x80) == 0) {
-            cp = c; i += 1;
-        } else if ((c & 0xE0) == 0xC0) {
-            cp = ((c & 0x1F) << 6) | (src[i + 1] & 0x3F);
-            i += 2;
-        } else if ((c & 0xF0) == 0xE0) {
-            cp = ((c & 0x0F) << 12) | ((src[i + 1] & 0x3F) << 6) | (src[i + 2] & 0x3F);
-            i += 3;
-        } else {
-            cp = ((c & 0x07) << 18) | ((src[i + 1] & 0x3F) << 12) |
-                 ((src[i + 2] & 0x3F) << 6) | (src[i + 3] & 0x3F);
-            i += 4;
-        }
-        if (cp <= 0xFFFF) {
-            bs.chars[dst++] = static_cast<char16_t>(cp);
-        } else {
-            cp -= 0x10000;
-            bs.chars[dst++] = static_cast<char16_t>(0xD800 | (cp >> 10));
-            bs.chars[dst++] = static_cast<char16_t>(0xDC00 | (cp & 0x3FF));
-        }
-    }
-    return Elm::HPtr::fromBits(hpointerToU64(bs.hp));
+    return Elm::HPtr::fromBits(hpointerToU64(result));
 }
 
 // ============================================================================
@@ -314,3 +243,109 @@ HPtr elm_list_reverse(HPtr listVal) {
 }
 
 } // extern "C"
+
+// ============================================================================
+// UTF-8 decoding shared with the Bytes kernel
+// ============================================================================
+
+namespace Elm {
+
+bool decodeUtf8Bytes(HPointer srcHP, u32 offset, u32 length, HPointer& out) {
+    if (length == 0) {
+        out = alloc::emptyString();
+        return true;
+    }
+    auto& allocator = Allocator::instance();
+
+    // `src` is read through a raw pointer until the first allocation; after it the source is resolved
+    // again through the rooted handle.
+    auto src_view = alloc::byteBufferView(alloc::resolveBytesOrNull(srcHP));
+    const u8* src = src_view.data + offset;
+
+    // Utf8::scan rejects malformed input: a truncated sequence, a stray continuation or 0xF8+ lead
+    // byte, an overlong form, a surrogate, or a code point above 0x10FFFF. Rejected input fails the
+    // read. Because every multi-byte sequence then lies wholly inside [offset, offset + length), the
+    // transcode below reads no byte outside that range, neither past the buffer nor past a slice into
+    // its parent.
+    Elm::Utf8::ScanResult scan = Elm::Utf8::scan(src, static_cast<size_t>(length));
+    if (!scan.valid) {
+        return false;
+    }
+
+    // When UTF-8 strings are enabled, all-ASCII input becomes a UTF-8 String with no transcode: a view
+    // over the source for at least utf8_view_min_len bytes, otherwise a small UTF-8 leaf. Other input
+    // is transcoded to UTF-16 below.
+    const auto& cfg = allocator.getConfig();
+    if (cfg.utf8_strings_enabled && scan.ascii) {
+        HPointer result;
+        if (static_cast<size_t>(length) >= cfg.utf8_view_min_len) {
+            // makeUtf8View takes `offset` relative to the Bytes value, as byteBufferView does, for
+            // a flat, large or slice source alike.
+            result = Elm::StringOps::makeUtf8View(
+                srcHP, static_cast<u32>(offset), static_cast<u32>(length));
+        } else {
+            // makeUtf8LeafFromBytes copies `src` out of the heap before allocating, so no rooting is needed at
+            // this call site. The leaf has a hash slot (HEAP_088): a short decoded String is most often a
+            // name or key read back from a file, hashed again each time a type or key holding it is.
+            result = Elm::StringOps::makeUtf8LeafFromBytes(
+                src, static_cast<u32>(length), /*slot=*/true);
+        }
+        out = result;
+        return true;
+    }
+
+    size_t utf16Count = scan.utf16Units;
+
+    size_t strAllocSize = flatStringByteSize(utf16Count, sizeof(u16));
+
+    uint64_t roots[1];
+    std::memcpy(&roots[0], &srcHP, sizeof(srcHP));
+    ElmString* str = static_cast<ElmString*>(
+        eco_alloc_with_roots(Tag_String, strAllocSize, roots, 1, 0x1));
+    std::memcpy(&srcHP, &roots[0], sizeof(srcHP));
+    str->header.size = static_cast<u32>(utf16Count);
+    initStringHashSlot(str);
+
+    src_view = alloc::byteBufferView(Allocator::resolveFast(srcHP));
+    src = src_view.data + offset;
+
+    size_t srcPos = 0, dstPos = 0;
+    while (srcPos < static_cast<size_t>(length)) {
+        uint8_t byte = src[srcPos];
+        uint32_t codepoint;
+        if (byte < 0x80) {
+            codepoint = byte;
+            srcPos++;
+        } else if (byte < 0xE0) {
+            codepoint = (byte & 0x1F) << 6;
+            codepoint |= (src[srcPos + 1] & 0x3F);
+            srcPos += 2;
+        } else if (byte < 0xF0) {
+            codepoint = (byte & 0x0F) << 12;
+            codepoint |= (src[srcPos + 1] & 0x3F) << 6;
+            codepoint |= (src[srcPos + 2] & 0x3F);
+            srcPos += 3;
+        } else {
+            codepoint = (byte & 0x07) << 18;
+            codepoint |= (src[srcPos + 1] & 0x3F) << 12;
+            codepoint |= (src[srcPos + 2] & 0x3F) << 6;
+            codepoint |= (src[srcPos + 3] & 0x3F);
+            srcPos += 4;
+        }
+
+        if (codepoint <= 0xFFFF) {
+            str->chars[dstPos++] = static_cast<u16>(codepoint);
+        } else {
+            codepoint -= 0x10000;
+            str->chars[dstPos++] = static_cast<u16>(0xD800 + (codepoint >> 10));
+            str->chars[dstPos++] = static_cast<u16>(0xDC00 + (codepoint & 0x3FF));
+        }
+    }
+    // The input is valid UTF-8, so the transcode wrote exactly scan.utf16Units units.
+    assert(dstPos == utf16Count);
+
+    out = allocator.wrap(str);
+    return true;
+}
+
+} // namespace Elm

@@ -84,10 +84,10 @@ EcoTypeConverter::EcoTypeConverter(MLIRContext *ctx)
         return LLVM::LLVMStructType::getLiteral(ctx, body);
     });
 
-    // A `!eco.bf.cursor` can be an `scf.while` iter_arg. BFToLLVM lowers the eco.bf.*
-    // ops but does not rewrite those loop types, so the structural SCF
-    // conversion needs this entry. It must match BFTypeConverter's lowering.
-    addConversion([ctx](eco::BFCursorType) -> Type {
+    // A `!eco.span.cursor<u8>` can be an `scf.while` iter_arg. SpanToLLVM lowers the
+    // span ops but does not rewrite those loop types, so the structural SCF
+    // conversion needs this entry. It must match SpanTypeConverter's lowering.
+    addConversion([ctx](eco::SpanCursorType) -> Type {
         auto ptrType = LLVM::LLVMPointerType::get(ctx);
         return LLVM::LLVMStructType::getLiteral(ctx, { ptrType, ptrType });
     });

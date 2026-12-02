@@ -71,7 +71,7 @@ it and the program must fall back to the kernel decoder.
 -- CHECK: t5_big_slice_cut: "ok"
 -- CHECK: t6_cut_sweep_bad: 0
 -- CHECK: t6_ok_sweep_bad: 0
--- CHECK-MLIR-NOT: eco.bf.read.utf8
+-- CHECK-MLIR-NOT: eco.string.utf8_decode
 
 import Bytes exposing (Bytes)
 import Bytes.Decode as D

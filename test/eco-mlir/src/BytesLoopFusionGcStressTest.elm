@@ -26,14 +26,14 @@ runtime/src/codegen/Passes/EcoListTemplate.cpp turns its cons cells into
 `eco_scratch_push_scalar` calls (gc-leaf), and `eco_scratch_finish`
 (runtime/src/allocator/RuntimeExports.h) builds the list after the loop. A GC with a live
 encoder cursor is test/eco-mlir/src/BytesFusedEncodeCursorSurvivesGCTest.elm; one with live
-decoder cursors is test/bf-codegen/bf_cursor_survives_minor_gc.mlir. The CHECK-MLIR lines assert
+decoder cursors is test/span-codegen/span_cursor_survives_minor_gc.mlir. The CHECK-MLIR lines assert
 the decode loop was fused.
 
 -}
 
 -- CHECK: BytesLoopFusionGcStressTest: "mismatches=0 total=8000000"
--- CHECK-MLIR: eco.bf.decoder.cursor.init
--- CHECK-MLIR: eco.bf.read.u8
+-- CHECK-MLIR: eco.span.cursor bytes
+-- CHECK-MLIR: eco.span.read %
 
 import Bytes exposing (Bytes)
 import Bytes.Decode as D

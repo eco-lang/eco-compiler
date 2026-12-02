@@ -137,7 +137,7 @@ Instead, one entry op resolves the tag, and the loop body depends only on width 
     - **Bytes:** resolved by the existing runtime helpers (`elm_bytebuffer_data` and `_len`), so for
       Bytes `eco.span.cursor` and `eco.span.length` are enough and plan 01 needs no `view`.
     - **Other families:** whether the switch is emitted inline or goes through helpers is decided in
-      plans 02 and 03. An inline switch must keep the rules the helpers keep today:
+      plans 03 and 04. An inline switch must keep the rules the helpers keep today:
       - follow a forwarded object (HEAP_030);
       - treat the Empty constant as an empty span (HEAP_071);
       - never read a large body except through its accessor (HEAP_081);
@@ -314,7 +314,7 @@ cross the ABI as `!eco.value`. That allows two things:
 - **A polymorphic kernel is used as a function value** (`List.map (Debug.log "x") ints`). The closure
   names the C++ kernel, so it takes and returns a boxed `a`, and `eco_apply_closure_eval` converts.
 
-**How the guarantees are kept** (plan `plans/eco-span-01b-canonical-kinds.md`):
+**How the guarantees are kept** (plan `plans/eco-span-02-canonical-kinds.md`):
 - **One check rule, with no static type.** By MONO_028, a boxed `ElmInt` only ever has the static type
   Int, so a kind-00 container slot holding a primitive-tagged object is always a violation. Validate
   builds check it at the list stores and when the collector copies a container, as they already do
@@ -407,7 +407,7 @@ generated callbacks.
   `EcoGcFreePropagation` must stay last.
 
 **Decisions:**
-1. **D is the baseline** (plan 02). The span lowering emits plain-arithmetic rebuilds for every span
+1. **D is the baseline** (plan 03). The span lowering emits plain-arithmetic rebuilds for every span
    family except Bytes, and nothing earlier in the pipeline needs to know GC freedom.
 2. **Measure before building A.** Run A in census mode on the self-compile and the E2E corpus, and
    compare the number of functions it marks GC-free with the late stamps. Build it only when a template
@@ -415,6 +415,9 @@ generated callbacks.
 3. **`MapTemplate`'s `allocationFree` is retired,** or, if A is built, reduced to counting A's verdicts.
 
 ## 4. Retiring `eco.bf`
+
+**Status: done** (plans/eco-span-01-core-and-bf-migration.md, 2026-12-02). `EcoBFOps.td`,
+`BFToLLVM` and `test/bf-codegen/` are gone; the ops below are as built.
 
 `eco.span` replaces `eco.bf` entirely. Of its 30 ops:
 - 20 map onto 10 public `eco.span` ops (plus `finish`, which is new). The 11 multi-byte and signed reads and
@@ -469,7 +472,7 @@ every fused encoder (§3.4).
 - **Invariants.** The `BFOPS_*` rows are restated over `eco.span` as they move:
   - BFOPS_013 (checks dominate loads) and the cursor-threading rows carry over unchanged.
   - BFOPS_021 (the cursor type is opaque) applies to `!eco.span.cursor`.
-  - BFOPS_025 (the u8 cursor lowers to a two-pointer struct) keeps holding for u8; plans 02–04 state
+  - BFOPS_025 (the u8 cursor lowers to a two-pointer struct) keeps holding for u8; plans 03–05 state
     the lowering for the other elements.
   - BFOPS_028 (rebuilding a cursor recomputes its end) and BFOPS_039 (raw cursors are rebuilt across
     GC points) describe the carried-over analysis and its internal ops (§3.1).
@@ -481,11 +484,20 @@ every fused encoder (§3.4).
   `LoopIR`) do not change.
 - **Tests.** The 93 fixtures in `test/bf-codegen` (91 run under JIT, 2 check rejection messages) are
   the regression suite for the move.
-  - Most are rewritten op by op, with their expected output unchanged.
-  - Five need hand edits: four print the removed `ok`, and one checks `cursor.ptr`.
+  - Most are rewritten op by op, with their expected output unchanged (as built: 92 translated by a
+    script, `test/span-codegen/span_*.mlir`).
+  - Three need hand edits: two print the removed `ok`, and one checks `cursor.ptr` (rewritten to check
+    the cursor through a write, a read and two requires).
   - The XFAIL `bf_require_negative.mlir` passes once `require` is unsigned, so its XFAIL line goes.
+  - New: `span_require_huge` (the 2^32 + 4 truncation), `span_alloc_zero_finish`,
+    `span_alloc_large_gc_reads`, `span_finish_after_gc` (builder placement) and four `span_verify_*`
+    verifier rejections.
+  - One semantic note on the `require` fix: under Elm on JavaScript, `Bytes.Decode.string` with a
+    negative length gives `Just ""` (its read loop runs no iteration). eco gives `Nothing`, from both
+    the kernel and a fused `string`, as Elm does for `bytes`; that is kept as a recorded divergence
+    (`test/eco-divergence/src/DecodeStringNegativeLengthTest.elm`).
 
-  Plans 02–04 add span fixtures over the String, JsArray and list layouts.
+  Plans 03–05 add span fixtures over the String, JsArray and list layouts.
 
 ## 5. Vectorization
 
@@ -587,7 +599,7 @@ instead of copying. It is not needed for anything here.
   scheme bounds this to one backing; other templates should do the same, writing at most one bounded
   builder at a time. A Bytes encoder's buffer is sized once and filled in one pass, as today.
 - **Cursors across GC points in the new families.** For Bytes, the carried-over analysis rebuilds
-  cursors exactly as BFToLLVM does today, so the generated code is unchanged. Plans 02–04 extend it to
+  cursors exactly as BFToLLVM does today, so the generated code is unchanged. Plans 03–05 extend it to
   cursors over u16 and 8-byte slots, and to loops whose callbacks may collect. Each extension needs
   GC-pressure fixtures like `bf_cursor_survives_minor_gc`.
 - **Undiscovered producers of boxed primitives** (§3.7). Canonical kinds rest on every list producer
@@ -596,7 +608,7 @@ instead of copying. It is not needed for anything here.
   release code keeps no silent fallback, and the check stays in validate builds.
 - **The fold-away baseline relies on LLVM** (§3.8, option D). The rebuild folds only when the
   callee is stamped gc-leaf and LLVM can see that `base` is unchanged across the call: reliably once the
-  callee is inlined, not always otherwise. Plan 02 pins the inlined case with an LLVM-IR fixture.
+  callee is inlined, not always otherwise. Plan 03 pins the inlined case with an LLVM-IR fixture.
 - **Code size.** Two widths for every String template, times every callback specialization, times one
   loop copy per member under entry dispatch. This needs measuring once the first templates land, and
   the member cap for dispatch should come from that measurement.
@@ -621,11 +633,11 @@ instead of copying. It is not needed for anything here.
    Switch the BytesFusion emitter over and rewrite the bf-codegen fixtures, keeping the Bytes E2E tests
    and benchmarks green. Then delete `EcoBFOps.td` and `BFToLLVM`.
 
-   **1b. Canonical kinds** (§3.7, `plans/eco-span-01b-canonical-kinds.md`): checked unboxed element
+   **1b. Canonical kinds** (§3.7, `plans/eco-span-02-canonical-kinds.md`): checked unboxed element
    kinds in lists, typed adapters for polymorphic kernel function values, and removal of the runtime's
    tolerance for boxed primitives. This is independent of step 1 and required before step 4.
 2. **`eco.span.view` and `load`** over the other families' tags in §1, with fixtures over every tag,
-   as plans 02 and 03 first need them.
+   as plans 03 and 04 first need them.
 3. **`eco.span.for_each`**, then the first String templates (`foldl`, `any`, `all`, `contains`).
 4. **JsArray `map`/`foldl` and the segmented `List.map`, with the shared callback description of
    §3.6.** First the single-member and unknown-callback tiers, which reuse the existing `$cap` stamps and

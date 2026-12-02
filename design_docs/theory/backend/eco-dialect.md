@@ -178,7 +178,7 @@ Building a closure has its own operation. It is the only aggregate operation tha
 
 ## The byte-sequence dialect
 
-Fused encoding and decoding of byte sequences uses the `eco.bf.*` operations and the `!eco.bf.cursor` type, declared in their own file, `EcoBFOps.td`, which `Ops.td` includes, and described in [bytes-fusion.md](../compiler/bytes-fusion.md). They were once a separate `bf` dialect. Their own pass, `BFToLLVM`, lowers them just before the rest of the dialect.
+Fused encoding and decoding of byte sequences uses the span operations: `eco.span.*`, the `eco.string.utf8_*` and `eco.bytes.encoder_*` operations, and the `!eco.span.cursor<elem>` type, a cursor over a span of `elem`s whose enums (`SpanElem`, `SpanFamily`, `SpanScalar`, `SpanEndian`) are declared before the types in `EcoDialect.h` because the type takes one as a parameter. They are declared in `EcoSpanOps.td`, `EcoStringOps.td` and `EcoBytesOps.td`, which `Ops.td` includes, with verifiers in `EcoOps.cpp` that so far accept only the `u8` element and the `bytes` family (SPAN_001), and are described in [bytes-fusion.md](../compiler/bytes-fusion.md) and design_docs/span-fusion.md. Three of them (`cursor_offsets`, `cursor_rebase`, `builder_end`) are internal, made only by the lowering (SPAN_002). Their own pass, `SpanToLLVM`, lowers them just before the rest of the dialect.
 
 ## Reference-counting placeholders
 

@@ -2440,14 +2440,15 @@ tests: test/eco-mlir/src/FusionPartialOpaqueTest.elm (pins the elm_encoder_write
 name: No raw cursor pointer is live across a GC point
 phase: bytes fusion
 invariants: BFOPS_039
-ir: eco.bf ops before BFToLLVM's conversion; LLVM IR of fused kernels
+ir: span ops (eco.span.*, eco.string.utf8_decode) before SpanToLLVM's conversion; LLVM IR of fused kernels
 logic: Make a GC happen while cursors are live and check the bytes:
-  * Explicit minor GCs (and fresh nursery allocations that reuse the evacuated memory) between decoder cursor reads, before an eco.bf.read.bytes and between encoder writes must leave every read and write correct.
+  * Explicit minor GCs (and fresh nursery allocations that reuse the evacuated memory) between decoder cursor reads, before an eco.span.extract and between encoder writes must leave every read and write correct, for a nursery buffer and for one above the large-object threshold.
   * A fused list encoder whose per-item value allocates must produce the same bytes as the values computed directly, across many minor GCs (re-derived cursor plus builder bit).
+  * An encoder written across a GC point gets elm_bytebuffer_builder_begin after its allocation and elm_bytebuffer_builder_end after its eco.span.finish.
   * A cursor with no known buffer, or one used inside a collecting loop it is not threaded through, is a compile error.
-inputs: Hand-written bf fixtures; an Elm program with a fused length-prefixed list encoder
+inputs: Hand-written span fixtures; an Elm program with a fused length-prefixed list encoder
 oracle: Correct bytes; rejection fixtures fail with the BFOPS_039 diagnostic.
-tests: test/bf-codegen/bf_cursor_survives_minor_gc.mlir, test/eco-mlir/src/BytesFusedEncodeCursorSurvivesGCTest.elm, test/bf-codegen/bf_cursor_gc_unknown_buffer_rejected.mlir, test/bf-codegen/bf_cursor_gc_loop_outer_cursor_rejected.mlir
+tests: test/span-codegen/span_cursor_survives_minor_gc.mlir, test/span-codegen/span_alloc_large_gc_reads.mlir, test/span-codegen/span_finish_after_gc.mlir, test/eco-mlir/src/BytesFusedEncodeCursorSurvivesGCTest.elm, test/span-codegen/span_cursor_gc_unknown_buffer_rejected.mlir, test/span-codegen/span_cursor_gc_loop_outer_cursor_rejected.mlir
 --
 
 ---

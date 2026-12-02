@@ -2818,17 +2818,20 @@ bfExprCompiler fusedLets monoExpr compilerCtx =
 
 
 {-| Returns `expr` with each local variable that has no entry in `varMappings`,
-and that no destructuring inside `expr` binds, replaced by the expression it is
-bound to in `fusedLets`, recursively. A variable not found there is left as it
+and that nothing inside `expr` binds (a destructuring, a `let` or a closure
+parameter), replaced by the expression it is bound to in `fusedLets`,
+recursively. A variable not found there is left as it
 is. (The lets of an inlined loop item's body are substituted by the reifier,
 `Reify.inlineSpineLets`.)
 -}
 resolveFusedLets : Dict.Dict Name.Name Mono.MonoExpr -> Ctx.Context -> Mono.MonoExpr -> Mono.MonoExpr
 resolveFusedLets fusedLets ctx expr =
     let
-        -- A name a destructuring inside `expr` binds is defined where it is
-        -- used, so it is not looked up elsewhere: a let of the same name in
-        -- some inlined body is a different variable.
+        -- A name bound inside `expr` is defined where it is used, so it is not
+        -- looked up elsewhere: a let of the same name in some inlined body is
+        -- a different variable. Leaving it also keeps a closure inside `expr`
+        -- exactly as written, so that a lambda compiled both here and from its
+        -- own binding is the same lambda (MONO_019), not an inlined variant.
         destructured : Set.Set Name.Name
         destructured =
             MonoTraverse.foldExpr
@@ -2836,6 +2839,15 @@ resolveFusedLets fusedLets ctx expr =
                     case e of
                         Mono.MonoDestruct (Mono.MonoDestructor n _ _) _ _ ->
                             Set.insert n acc
+
+                        Mono.MonoLet (Mono.MonoDef n _) _ _ ->
+                            Set.insert n acc
+
+                        Mono.MonoLet (Mono.MonoTailDef n params _) _ _ ->
+                            List.foldl (\( p, _ ) a -> Set.insert p a) (Set.insert n acc) params
+
+                        Mono.MonoClosure info _ _ ->
+                            List.foldl (\( p, _ ) a -> Set.insert p a) acc info.params
 
                         _ ->
                             acc
@@ -2891,6 +2903,41 @@ fusedLetsFromChain chain body =
         (\( n, b ) acc -> Dict.union (collectFusedLets b) (Dict.insert n b acc))
         (collectFusedLets body)
         chain
+
+
+{-| Returns the non-recursive let bindings inside the decoder `expr` is, for
+the expressions a fused decoder leaves to `bfExprCompiler`. A local variable is
+followed through the context's decoder expressions (`decoderExprs`) to the
+expression it names.
+
+A decoder that reached fusion inlined keeps the arguments of its combinators in
+`let`s of its own body (`map`'s function, `succeed`'s value). When the decoder is
+passed to `decode` through a variable, that body was compiled as the variable's
+value, not here, so those names are not in scope where the fused decoder is
+emitted; `resolveFusedLets` takes them from here.
+
+-}
+decoderLets : Ctx.Context -> Mono.MonoExpr -> Dict.Dict Name.Name Mono.MonoExpr
+decoderLets ctx expr =
+    let
+        follow fuel e =
+            case e of
+                Mono.MonoVarLocal name _ ->
+                    if fuel <= 0 then
+                        Dict.empty
+
+                    else
+                        case Dict.get name ctx.decoderExprs of
+                            Just bound ->
+                                follow (fuel - 1) bound
+
+                            Nothing ->
+                                Dict.empty
+
+                _ ->
+                    collectFusedLets e
+    in
+    follow 8 expr
 
 
 {-| Returns the non-recursive let bindings inside any of `exprs`, by name.
@@ -3876,7 +3923,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
 
                                 exprCompiler : BFEmit.ExprCompiler
                                 exprCompiler =
-                                    bfExprCompiler (fusedLetsFromExprs args)
+                                    bfExprCompiler (Dict.union (fusedLetsFromExprs args) (decoderLets ctx decoderExpr))
 
                                 ( mlirOps, resultVar, ctx2 ) =
                                     BFEmit.emitFusedDecoder exprCompiler ctx1 (Tuple.first bytesArg) decoderOps
@@ -4260,7 +4307,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
 
                                 exprCompiler : BFEmit.ExprCompiler
                                 exprCompiler =
-                                    bfExprCompiler (fusedLetsFromExprs args)
+                                    bfExprCompiler (Dict.union (fusedLetsFromExprs args) (decoderLets ctx decoderExpr))
 
                                 ( mlirOps, resultVar, ctx2 ) =
                                     BFEmit.emitFusedDecoder exprCompiler ctx1 bytesVar decoderOps

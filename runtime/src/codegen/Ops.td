@@ -3509,7 +3509,9 @@ def Eco_MakeClosureOp : Eco_Op<"make.closure", [
 }
 
 //===----------------------------------------------------------------------===//
-// BytesFusion operations (eco.bf.*)
+// Span operations (eco.span.*, eco.string.utf8_*, eco.bytes.encoder_*)
 //===----------------------------------------------------------------------===//
 
-include "EcoBFOps.td"
+include "EcoSpanOps.td"
+include "EcoStringOps.td"
+include "EcoBytesOps.td"

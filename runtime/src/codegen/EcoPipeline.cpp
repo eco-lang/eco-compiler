@@ -161,7 +161,7 @@ void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
 #endif
 
     // Stage 3.
-    pm.addPass(eco::createBFToLLVMPass());
+    pm.addPass(eco::createSpanToLLVMPass());
     pm.addPass(eco::createEcoToLLVMPass());
     // After EcoToLLVM, which has turned list projections into marker calls,
     // and after EcoGCPrepare, so the per-step ops it adds are not grouped

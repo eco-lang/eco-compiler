@@ -91,7 +91,7 @@ namespace detail {
  * heap, closure or ABI positions. `!eco.value` becomes `ptr addrspace(1)`. A
  * value-level aggregate (tuple, record, custom, cons, closure environment)
  * becomes an LLVM literal struct of its converted element types, which is not
- * the heap layout of the same value. A `!eco.bf.cursor` becomes a struct of two
+ * the heap layout of the same value. A `!eco.span.cursor<u8>` becomes a struct of two
  * plain pointers. Casts between unconverted and converted values are
  * `unrealized_conversion_cast`s.
  */

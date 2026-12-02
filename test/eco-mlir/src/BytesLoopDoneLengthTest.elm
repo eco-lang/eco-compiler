@@ -12,14 +12,14 @@ Exercises the soundness of `Bytes.Decode.loop` fusion: `reifyLoop` in
 compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm must honour the `Done` expression, so that `Done acc`,
 `Done (List.reverse acc)` and `Done (List.length acc)` are fused to distinct, correct forms or
 not fused at all. An earlier recogniser looked only at the item decoder and would have fused all
-three to the same list. This one is not fused (`reifyLoop` fuses only `Done acc` and `Done (List.reverse acc)`); the CHECK-MLIR-NOT line asserts no `eco.bf.read.u8` appears. The siblings are
+three to the same list. This one is not fused (`reifyLoop` fuses only `Done acc` and `Done (List.reverse acc)`); the CHECK-MLIR-NOT line asserts no `eco.span.read` appears. The siblings are
 test/eco-mlir/src/BytesLoopDoneAccTest.elm, test/eco-mlir/src/BytesLoopDoneReverseTest.elm and
 test/eco-mlir/src/BytesLoopDoneLengthTest.elm.
 
 -}
 
 -- CHECK: BytesLoopDoneLengthTest: "3"
--- CHECK-MLIR-NOT: eco.bf.read.u8
+-- CHECK-MLIR-NOT: eco.span.read %
 
 import Bytes exposing (Bytes)
 import Bytes.Decode as D
