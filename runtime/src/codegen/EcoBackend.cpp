@@ -871,7 +871,7 @@ unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
     static const unsigned kMinFnsToSplit = [] {
         if (const char *e = ::getenv("ECO_SPLIT_MIN_FUNCS"))
             return (unsigned)strtoul(e, nullptr, 10);
-        return 4000u;
+        return 256u;
     }();
     if (numDefinedFns < kMinFnsToSplit)
         return 1;
@@ -879,11 +879,11 @@ unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
     // Auto uses every core, with no fixed cap.
     unsigned want = (request == 0) ? cores : request;
     // An explicit count is taken as given, but a partition never has no
-    // function to hold. Auto makes ~1 partition per 2000 functions, at least
+    // function to hold. Auto makes ~1 partition per 256 functions, at least
     // 2 once we've decided to split.
     if (request != 0)
         return std::max(1u, std::min(want, numDefinedFns));
-    unsigned bySize = std::max(2u, numDefinedFns / 2000u);
+    unsigned bySize = std::max(2u, numDefinedFns / 256u);
     return std::min(want, bySize);
 }
 
@@ -963,6 +963,9 @@ std::unique_ptr<TargetMachine> createEcoTargetMachine(Module &module,
     targetOpts.FunctionSections = true;
     targetOpts.DataSections = true;
     auto codeGenOpt = static_cast<CodeGenOptLevel>(std::min(optLevel, 3u));
+    if (codeGenOpt == CodeGenOptLevel::None) {
+        targetOpts.EnableFastISel = true;
+    }
 
     // Pinned CPU and features, never the host's: see kEcoTargetCPU.
     TargetMachine *tm = target->createTargetMachine(

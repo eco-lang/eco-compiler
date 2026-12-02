@@ -71,6 +71,7 @@
 #include "eco/EcoBootConfig.h"
 
 #include <deque>
+#include <fstream>
 #include <string_view>
 
 namespace eco {
@@ -562,21 +563,87 @@ static std::string runXcrun(llvm::ArrayRef<llvm::StringRef> xcrunArgs) {
  */
 struct DarwinToolchain {
     std::string clang;
+    std::string ld;
     std::string sdkRoot;
+    std::string clangRt;
 };
 
-// Returns the Darwin toolchain, looked up through xcrun on the first call
-// and reused for the life of the process. A non-empty `$SDKROOT` overrides
-// the SDK path, as it does for Apple's own tools.
+// Returns the Darwin toolchain, cached on disk under the system temp directory
+// across `eco` invocations so we do not spawn `xcrun` twice per build.
+// Invalidated automatically if $SDKROOT or $DEVELOPER_DIR changes or any
+// cached path disappears.
 static const DarwinToolchain &darwinToolchain() {
     static const DarwinToolchain tc = [] {
         DarwinToolchain t;
-        t.clang = runXcrun({"--sdk", "macosx", "-f", "clang"});
         const char *sdkEnv = std::getenv("SDKROOT");
+        const char *devEnv = std::getenv("DEVELOPER_DIR");
+        std::string envKey = std::string(sdkEnv ? sdkEnv : "") + "|" +
+                             std::string(devEnv ? devEnv : "");
+
+        llvm::SmallString<256> cachePath;
+        llvm::sys::path::system_temp_directory(/*erasedOnReboot=*/true,
+                                               cachePath);
+        llvm::sys::path::append(cachePath, "eco-darwin-toolchain-v1.cache");
+
+        {
+            std::ifstream in(cachePath.str().str());
+            std::string k, c, l, s, r;
+            if (in && std::getline(in, k) && k == envKey &&
+                std::getline(in, c) && std::getline(in, l) &&
+                std::getline(in, s) && std::getline(in, r) &&
+                !c.empty() && !l.empty() && !s.empty() &&
+                llvm::sys::fs::exists(c) && llvm::sys::fs::exists(l) &&
+                llvm::sys::fs::exists(s) &&
+                (r.empty() || llvm::sys::fs::exists(r))) {
+                t.clang = std::move(c);
+                t.ld = std::move(l);
+                t.sdkRoot = std::move(s);
+                t.clangRt = std::move(r);
+                return t;
+            }
+        }
+
+        t.clang = runXcrun({"--sdk", "macosx", "-f", "clang"});
+        t.ld = runXcrun({"--sdk", "macosx", "-f", "ld"});
         if (sdkEnv && *sdkEnv)
             t.sdkRoot = sdkEnv;
         else
             t.sdkRoot = runXcrun({"--sdk", "macosx", "--show-sdk-path"});
+
+        // Locate AppleClang's libclang_rt.osx.a so direct ld64 invocations
+        // resolve compiler-rt helpers without spawning the clang driver.
+        if (!t.clang.empty()) {
+            llvm::SmallString<256> outPath;
+            if (!llvm::sys::fs::createTemporaryFile("eco-rt", "txt", outPath)) {
+                llvm::FileRemover cleanup(outPath);
+                std::optional<llvm::StringRef> redirects[] = {
+                    std::nullopt, llvm::StringRef(outPath), std::nullopt};
+                llvm::SmallVector<llvm::StringRef> a{
+                    t.clang, "--print-file-name=lib/darwin/libclang_rt.osx.a"};
+                if (llvm::sys::ExecuteAndWait(t.clang, a, std::nullopt,
+                                              redirects) == 0) {
+                    if (auto buf = llvm::MemoryBuffer::getFile(outPath)) {
+                        std::string p = (*buf)->getBuffer().rtrim().str();
+                        if (!p.empty() && llvm::sys::fs::exists(p))
+                            t.clangRt = std::move(p);
+                    }
+                }
+            }
+        }
+
+        if (!t.clang.empty() && !t.ld.empty() && !t.sdkRoot.empty()) {
+            std::string tmpPath = cachePath.str().str() + ".tmp";
+            std::ofstream out(tmpPath, std::ios::trunc);
+            if (out) {
+                out << envKey << '\n'
+                    << t.clang << '\n'
+                    << t.ld << '\n'
+                    << t.sdkRoot << '\n'
+                    << t.clangRt << '\n';
+                out.close();
+                llvm::sys::fs::rename(tmpPath, cachePath);
+            }
+        }
         return t;
     }();
     return tc;
@@ -612,7 +679,11 @@ static int linkExecutableDarwin(const std::vector<std::string> &objectFiles,
     };
 
     const DarwinToolchain &tc = darwinToolchain();
-    if (tc.clang.empty() || tc.sdkRoot.empty()) {
+    const bool useDirectLd =
+        !tc.ld.empty() && !tc.sdkRoot.empty() &&
+        !(std::getenv("ECO_DARWIN_USE_CLANG") &&
+          std::getenv("ECO_DARWIN_USE_CLANG")[0] == '1');
+    if ((!useDirectLd && tc.clang.empty()) || tc.sdkRoot.empty()) {
         llvm::errs()
             << "Error: building a macOS executable needs the Xcode Command "
                "Line Tools (the linker and the macOS SDK), and xcrun could "
@@ -622,19 +693,28 @@ static int linkExecutableDarwin(const std::vector<std::string> &objectFiles,
     }
 
     llvm::SmallVector<llvm::StringRef> args;
-    args.push_back(tc.clang);
+    const std::string &linkerBin = useDirectLd ? tc.ld : tc.clang;
+    args.push_back(linkerBin);
 
-    // SDK + arch. -isysroot tells clang where to find libSystem/libc++/
-    // libcurl/libz .tbd stubs; -arch is set explicitly so the link is
-    // robust under Rosetta / cross-arch scenarios. The minimum macOS version
-    // matches the one stamped into the objects (createEcoTargetMachine) and
-    // into the runtime archives (CMAKE_OSX_DEPLOYMENT_TARGET).
-    args.push_back("-isysroot");
-    args.push_back(tc.sdkRoot);
-    args.push_back("-arch");
-    args.push_back(eco::config::darwinArch);
-    args.push_back(push(std::string("-mmacosx-version-min=") +
-                        eco::config::darwinMacosMin));
+    if (useDirectLd) {
+        args.push_back("-demangle");
+        args.push_back("-dynamic");
+        args.push_back("-arch");
+        args.push_back(eco::config::darwinArch);
+        args.push_back("-platform_version");
+        args.push_back("macos");
+        args.push_back(eco::config::darwinMacosMin);
+        args.push_back(eco::config::darwinMacosMin);
+        args.push_back("-syslibroot");
+        args.push_back(tc.sdkRoot);
+    } else {
+        args.push_back("-isysroot");
+        args.push_back(tc.sdkRoot);
+        args.push_back("-arch");
+        args.push_back(eco::config::darwinArch);
+        args.push_back(push(std::string("-mmacosx-version-min=") +
+                            eco::config::darwinMacosMin));
+    }
 
     args.push_back("-o");
     args.push_back(outputPath);
@@ -647,8 +727,13 @@ static int linkExecutableDarwin(const std::vector<std::string> &objectFiles,
     // Similarly EcoKernel_Utils carries the Order LT/EQ/GT singletons that
     // user code may reference indirectly through Basics.compare.
     auto forceLoad = [&](const eco::config::RuntimeFile &f) {
-        args.push_back(
-            push(std::string("-Wl,-force_load,") + resolveFile(f)));
+        if (useDirectLd) {
+            args.push_back("-force_load");
+            args.push_back(push(resolveFile(f)));
+        } else {
+            args.push_back(
+                push(std::string("-Wl,-force_load,") + resolveFile(f)));
+        }
     };
 
     forceLoad(eco::config::entryLib);
@@ -670,35 +755,29 @@ static int linkExecutableDarwin(const std::vector<std::string> &objectFiles,
         args.push_back(push(resolveFile(lib)));
     }
 
-    // libzip + OpenSSL (libssl, libcrypto) — not in the macOS SDK. libzip
-    // is vendored statically via FetchContent. OpenSSL is brew's openssl@3
-    // keg statics: required because (a) the vendored libzip's configure pulls in
-    // zip_crypto_openssl.c on a brew-equipped host even with
-    // ENABLE_OPENSSL=OFF (auto-detect fallback), and (b) Http.cpp's
-    // SHA1-hashing of downloaded zips uses <openssl/sha.h>.
-    //
-    // Order matters: libzip first (drags in EVP_* refs), then libssl,
-    // then libcrypto (the EVP_* symbols live in libcrypto).
     args.push_back(push(resolveFile(eco::config::darwinLibzipA)));
     args.push_back(push(resolveFile(eco::config::darwinLibsslA)));
     args.push_back(push(resolveFile(eco::config::darwinLibcryptoA)));
 
-    // System libs from the SDK. Clang's driver always links libSystem
-    // (libc / pthread / libm / dlsym all live there); we just need to
-    // ask explicitly for the higher-level pieces.
     args.push_back("-lc++");
     args.push_back("-lcurl");
     args.push_back("-lz");
+    if (useDirectLd) {
+        args.push_back("-lSystem");
+        if (!tc.clangRt.empty())
+            args.push_back(tc.clangRt);
+    }
 
     if (opts.verbose) {
-        llvm::errs() << "[eco-native] link (Darwin, clang driver):";
+        llvm::errs() << "[eco-native] link (Darwin, "
+                     << (useDirectLd ? "direct ld64" : "clang driver") << "):";
         for (auto &a : args)
             llvm::errs() << " " << a;
         llvm::errs() << "\n";
     }
 
     std::string errMsg;
-    int rc = llvm::sys::ExecuteAndWait(tc.clang, args,
+    int rc = llvm::sys::ExecuteAndWait(linkerBin, args,
                                        /*env=*/std::nullopt,
                                        /*redirects=*/{},
                                        /*secondsToWait=*/0,
@@ -1475,6 +1554,31 @@ extern "C" int eco_native_lower_and_link(const char *mlirPath,
                                           const char *outputPath,
                                           const char *rootModule, int optLevel,
                                           int splitCodegen, int parallelOpt) {
+    if (outputPath &&
+        (std::strcmp(outputPath, ":jit:") == 0 ||
+         pathEndsWith(outputPath, ".jit"))) {
+        static int mainExeAnchor = 0;
+        std::string selfExe = llvm::sys::fs::getMainExecutable(
+            "eco", reinterpret_cast<void *>(&mainExeAnchor));
+        if (selfExe.empty()) {
+            llvm::errs() << "Error: Could not resolve path to eco executable "
+                            "for JIT execution\n";
+            return 1;
+        }
+        std::string optStr = std::to_string(optLevel >= 0 ? optLevel : 0);
+        llvm::SmallVector<llvm::StringRef> args{selfExe, "--jit-exec",
+                                                mlirPath ? mlirPath : "",
+                                                optStr};
+        std::string errMsg;
+        int rc = llvm::sys::ExecuteAndWait(selfExe, args, std::nullopt, {}, 0,
+                                           0, &errMsg);
+        if (rc < 0 && !errMsg.empty()) {
+            llvm::errs() << "Error: JIT child process failed: " << errMsg
+                         << "\n";
+        }
+        return rc;
+    }
+
     eco::EcoNativeOptions opts;
     if (rootModule != nullptr)
         opts.rootModule = rootModule;

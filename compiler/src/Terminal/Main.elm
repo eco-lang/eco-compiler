@@ -71,11 +71,11 @@ app =
         [ Terminal.disabled
         , Terminal.enabled init
         , Terminal.enabled make
+        , Terminal.enabled runCmd
         , Terminal.enabled install
         , Terminal.enabled uninstall
         , Terminal.enabled bump
         , Terminal.enabled diff
-        , Terminal.disabled
         ]
 
 
@@ -116,6 +116,74 @@ outro =
                 "Be sure to ask on the Elm slack if you run into trouble! Folks are friendly and happy to help out. They hang out there because it is fun, so be kind to get the best results!"
         )
 
+
+
+-- ====== RUN ======
+
+
+{-| The `run` command: compiles an Elm entry point and runs it immediately via
+EcoJIT, skipping object file emission and external linking.
+-}
+runCmd : Terminal.Command
+runCmd =
+    let
+        summary : String
+        summary =
+            "Compile and execute an Elm program immediately via EcoJIT, skipping linking."
+
+        details : String
+        details =
+            "The `run` command compiles and executes an Elm file directly in memory via EcoJIT:"
+
+        example : D.Doc
+        example =
+            D.vcat
+                [ D.indent 4 (D.green (D.fromChars "eco run src/Main.elm"))
+                , D.fromChars ""
+                , reflow "This skips .o emission and external linking for fast edit-run loops."
+                ]
+
+        runFlags : Terminal.Flags
+        runFlags =
+            Terminal.flags
+                |> Terminal.more (Terminal.onOff "optimize" "Turn on optimizations for the JIT execution.")
+                |> Terminal.more (Terminal.flag "builddir" Make.buildDir "Specify a subdirectory under eco-stuff/<version>/ for build artifacts.")
+                |> Terminal.more (Terminal.flag "local-package" Make.localPackage "Resolve a package dependency from a local filesystem path.")
+                |> Terminal.more (Terminal.flag "config" Make.configFlag "Path to an eco-config.json with tunable compiler settings.")
+                |> Terminal.more (Terminal.onOff "stats" "Collect front-end timing stats and print a summary to stderr.")
+                |> Terminal.more (Terminal.onOff "no-cache" "Do not write per-module caches.")
+                |> Make.addSettingFlags
+    in
+    Terminal.Command
+        { name = "run"
+        , summary = Terminal.Common summary
+        , details = details
+        , example = example
+        , args = Terminal.zeroOrMore Terminal.elmFile
+        , flags = runFlags
+        , run =
+            \chunks ->
+                Chomp.chomp Nothing
+                    (Chomp.expandShortFlags Make.shortFlags chunks)
+                    [ Chomp.chompMultiple (Chomp.pure identity) Terminal.elmFile Terminal.parseElmFile
+                    ]
+                    (Chomp.pure (\optimize_ buildDir_ localPackage_ configPath_ stats_ noCache_ settings_ -> Make.Flags { debug = False, optimize = optimize_, withSourceMaps = False, output = Just (Make.ELF ":jit:"), report = Nothing, docs = Nothing, showPackageErrors = False, buildDir = buildDir_, kernelPackage = Nothing, localPackage = localPackage_, textMlir = False, refreshRegistry = False, configPath = configPath_, stats = stats_, noCache = noCache_, settings = settings_ })
+                        |> Chomp.apply (Chomp.chompOnOffFlag "optimize")
+                        |> Chomp.apply (Chomp.chompNormalFlag "builddir" Make.buildDir Make.parseBuildDir)
+                        |> Chomp.apply (Chomp.chompRepeatableFlag "local-package" Make.localPackage Make.parseLocalPackage)
+                        |> Chomp.apply (Chomp.chompNormalFlag "config" Make.configFlag Make.parseConfig)
+                        |> Chomp.apply (Chomp.chompOnOffFlag "stats")
+                        |> Chomp.apply (Chomp.chompOnOffFlag "no-cache")
+                        |> Chomp.apply Make.settingsChomper
+                        |> Chomp.andThen
+                            (\value ->
+                                Chomp.checkForUnknownFlags runFlags
+                                    |> Chomp.map (\_ -> value)
+                            )
+                    )
+                    |> Tuple.second
+                    |> Result.map (\( args, flags ) -> Make.run args flags)
+        }
 
 
 -- ====== INIT ======

@@ -32,4 +32,10 @@ __attribute__((weak)) int eco_native_lower_and_link_bytes(
     return -1;
 }
 
+// Returns -1 without reading its arguments (overridden by EcoJitRunnerStatic).
+__attribute__((weak)) int eco_native_run_jit_file(const char * /*mlirPath*/,
+                                                   int /*optLevel*/) {
+    return -1;
+}
+
 } // extern "C"

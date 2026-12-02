@@ -613,7 +613,7 @@ partition count chosen automatically, and `ParallelCgu`.
 -}
 defaultNative : NativeConfig
 defaultNative =
-    { optLevel = 2
+    { optLevel = -1
     , splitCodegen = 0
     , parallelOpt = ParallelCgu
     }
@@ -1107,7 +1107,11 @@ clampNative : NativeConfig -> ( NativeConfig, List String )
 clampNative native =
     let
         optLevel =
-            Basics.clamp 0 3 native.optLevel
+            if native.optLevel == -1 then
+                -1
+
+            else
+                Basics.clamp 0 3 native.optLevel
 
         splitCodegen =
             max 0 native.splitCodegen
