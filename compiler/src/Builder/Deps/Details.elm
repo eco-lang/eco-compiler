@@ -758,8 +758,77 @@ registry on a forked thread while `elm.json` is read.
 -}
 initEnv : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
 initEnv key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors locals registryPolicy =
-    fork resultRegistryProblemEnvEncoder (Solver.initEnv registryPolicy locals)
-        |> Task.andThen (initEnvWithMVar key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors)
+    Outline.read root
+        |> Task.andThen
+            (\eitherOutline ->
+                case eitherOutline of
+                    Err problem ->
+                        Task.succeed (Err (Exit.DetailsBadOutline problem))
+
+                    Ok outline ->
+                        effectiveRegistryPolicy registryPolicy locals outline
+                            |> Task.andThen
+                                (\effPolicy ->
+                                    Solver.initEnv effPolicy locals
+                                        |> Task.map (combineEnvAndOutline key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors outline)
+                                )
+            )
+
+
+{-| Under `Normal`, skips the network registry refresh for an application
+outline when a cached `registry.dat` already knows every direct and indirect
+package listed in `elm.json`.
+-}
+effectiveRegistryPolicy : Registry.RegistryPolicy -> List ( Pkg.Name, FilePath ) -> Outline.Outline -> Task Never Registry.RegistryPolicy
+effectiveRegistryPolicy policy locals outline =
+    case ( policy, outline ) of
+        ( Registry.Normal, Outline.App (Outline.AppOutline appData) ) ->
+            Stuff.getPackageCache locals
+                |> Task.andThen Registry.read
+                |> Task.map
+                    (\maybeReg ->
+                        case maybeReg of
+                            Just reg ->
+                                let
+                                    localSet =
+                                        Dict.fromList locals
+
+                                    hasExactVersion pkg ver =
+                                        case Registry.getVersions pkg reg of
+                                            Just (Registry.KnownVersions latest prev) ->
+                                                ver == latest || List.member ver prev
+
+                                            Nothing ->
+                                                False
+
+                                    hasAll deps =
+                                        Dict.foldl
+                                            (\pkg ver ok ->
+                                                ok
+                                                    && (Dict.member pkg localSet
+                                                            || hasExactVersion pkg ver
+                                                       )
+                                            )
+                                            True
+                                            deps
+                                in
+                                if
+                                    hasAll appData.depsDirect
+                                        && hasAll appData.depsIndirect
+                                        && hasAll appData.testDirect
+                                        && hasAll appData.testIndirect
+                                then
+                                    Registry.CachedOnly
+
+                                else
+                                    Registry.Normal
+
+                            Nothing ->
+                                Registry.Normal
+                    )
+
+        _ ->
+            Task.succeed policy
 
 
 {-| Reads the project's outline and then combines it with the registry result

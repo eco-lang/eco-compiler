@@ -795,8 +795,36 @@ set(ECO_AOT_MLIR_LLVM_LIBS
 target_link_libraries(EcoNativeDriverStatic PUBLIC
     EcoDialect
     EcoPasses
+    MLIRBytecodeWriter
     ${ECO_AOT_MLIR_LLVM_LIBS}
 )
+
+add_library(EcoJitRunnerStatic STATIC
+    EcoJitExec.cpp
+    RuntimeSymbols.cpp
+    ../jit/EcoJIT.cpp
+)
+target_include_directories(EcoJitRunnerStatic PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../jit
+    ${CMAKE_CURRENT_BINARY_DIR}/include
+    ${CMAKE_SOURCE_DIR}/elm-kernel-cpp/src
+    ${CMAKE_SOURCE_DIR}/eco-kernel-cpp/src
+    ${CMAKE_SOURCE_DIR}/system-kernel-cpp/src
+)
+target_link_libraries(EcoJitRunnerStatic PUBLIC
+    EcoNativeDriverStatic
+    LLVMOrcJIT
+    LLVMRuntimeDyld
+)
+target_compile_features(EcoJitRunnerStatic PRIVATE cxx_std_20)
+target_compile_options(EcoJitRunnerStatic PRIVATE
+    -Wno-ambiguous-reversed-operator $<IF:$<PLATFORM_ID:Windows>,/EHsc,-fexceptions>)
+if(ECO_LOWERING_VALIDATION)
+    target_compile_definitions(EcoJitRunnerStatic PRIVATE
+        ECO_LOWERING_VALIDATION=1)
+endif()
 
 target_compile_features(EcoNativeDriverStatic PRIVATE cxx_std_20)
 target_compile_options(EcoNativeDriverStatic PRIVATE

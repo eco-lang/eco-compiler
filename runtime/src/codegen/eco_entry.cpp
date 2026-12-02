@@ -110,6 +110,13 @@ void eco_register_all_effect_managers();
 // Registers the Eco kernel's own GC roots.
 void Eco_Kernel_register_all_gc_roots();
 
+// Optional in-process EcoJIT runner, linked into the unified `eco` binary via
+// EcoJitRunnerStatic. Used when `eco` is spawned with `--jit-exec <mlirPath>`.
+#if !defined(_WIN32)
+__attribute__((weak)) int eco_native_has_jit_runner();
+__attribute__((weak)) int eco_native_run_jit_file(const char *mlirPath, int optLevel);
+#endif
+
 } // extern "C"
 
 /**
@@ -139,6 +146,17 @@ struct MainArgs {
 // residency it leaves), and nothing the program computes.
 static void *eco_main_thread(void *arg) {
     auto *args = static_cast<MainArgs *>(arg);
+
+    if (args->argc >= 3 && std::strcmp(args->argv[1], "--jit-exec") == 0) {
+#if !defined(_WIN32)
+        if (eco_native_has_jit_runner && eco_native_has_jit_runner() != 0 &&
+            eco_native_run_jit_file) {
+            int optLevel = args->argc >= 4 ? std::atoi(args->argv[3]) : 0;
+            args->result = eco_native_run_jit_file(args->argv[2], optLevel);
+            return nullptr;
+        }
+#endif
+    }
 
     Elm::Allocator::instance().initialize();
     Elm::Allocator::instance().initThread();

@@ -110,6 +110,38 @@ unsigned mlirSplitPartitionCount(mlir::ModuleOp module,
 llvm::Error lowerMlirSplit(mlir::ModuleOp module, const EcoBackendJob &base,
                            unsigned numPartitions, EcoBackendResult *result);
 
+// Returns whether the content-addressed backend `.o` and manifest cache is
+// active (off when ECO_OBJ_CACHE=0 or diagnostic/census env switches are set).
+bool objCacheActive();
+
+// Returns the directory storing cached `.o`, `.meta`, and `.manifest` files.
+std::string objCacheDir();
+
+// Returns a stable producer fingerprint covering the running compiler binary's
+// path/size/mtime, full target triple, target CPU/features, macOS floor, and
+// all codegen-affecting ECO_* environment switches.
+const std::string &backendProducerFingerprint();
+
+// Computes a whole-input manifest hash from raw MLIR input bytes plus backend
+// lowering parameters and producer fingerprint.
+std::string computeBackendManifestHash(llvm::StringRef inputBytes,
+                                       bool objOnly, unsigned optLevel,
+                                       unsigned splitCodegen,
+                                       unsigned parallelOpt,
+                                       bool capClosedWorld);
+
+// Probes the whole-input backend manifest cache. On hit, fills `objectFiles`
+// with existing cached `.o` paths and returns true (letting the caller skip
+// MLIRContext creation, parsing, all MLIR passes, and EcoSplit).
+bool lookupBackendManifest(llvm::StringRef manifestHash,
+                           std::vector<std::string> &objectFiles);
+
+// Atomically publishes a whole-input manifest mapping `manifestHash` to the
+// ordered list of cached `.o` paths (caching any `.o` file not already inside
+// `objCacheDir()` first).
+void storeBackendManifest(llvm::StringRef manifestHash,
+                          const std::vector<std::string> &objectFiles);
+
 } // namespace eco
 
 #endif // ECO_SPLIT_H

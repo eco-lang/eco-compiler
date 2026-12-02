@@ -17,6 +17,7 @@
 #include "Passes/EcoSymbolGraph.h"
 #include "Passes/EcoParallel.h"
 
+#include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/SymbolTable.h"
@@ -27,11 +28,16 @@
 
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
+#include "llvm/TargetParser/Host.h"
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +46,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <queue>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -155,6 +162,223 @@ void dropPassthrough(Operation *op, StringRef key) {
     op->setAttr("passthrough", ArrayAttr::get(op->getContext(), keep));
 }
 
+// Zero-allocation raw_ostream that feeds written bytes straight into SHA256.
+class SHA256OStream : public llvm::raw_ostream {
+    llvm::SHA256 &hasher_;
+    uint64_t pos_ = 0;
+    void write_impl(const char *ptr, size_t size) override {
+        hasher_.update(llvm::ArrayRef<uint8_t>(
+            reinterpret_cast<const uint8_t *>(ptr), size));
+        pos_ += size;
+    }
+    uint64_t current_pos() const override { return pos_; }
+public:
+    explicit SHA256OStream(llvm::SHA256 &h) : hasher_(h) { SetUnbuffered(); }
+};
+
+// Returns whether the content-addressed backend object & manifest cache is
+// active (disabled when ECO_OBJ_CACHE=0 or when diagnostic/census env switches
+// require backend passes to execute).
+bool objCacheActiveImpl() {
+    if (envZero("ECO_OBJ_CACHE"))
+        return false;
+    static const char *const kBypassEnv[] = {
+        "ECO_CALL_CENSUS",      "ECO_PAP_HISTO",         "ECO_GCFREE_PLAN_STATS",
+        "ECO_OPT_PASS_TIMES",   "ECO_CAP_INLINE_DEBUG",  "ECO_MLIR_SPLIT_OWNERS",
+        "ECO_REACH_VALIDATE",   "ECO_CAPHOIST_VALIDATE", "ECO_SYMREF_VALIDATE",
+        "ECO_GCFREE_LEAF_DUMP", "ECO_GCFREE_ALL_DUMP",   "ECO_ALLOC_HOIST_DUMP",
+        "ECO_DUMP_LOWERED_MLIR",
+    };
+    for (const char *k : kBypassEnv)
+        if (envOn(k))
+            return false;
+    return true;
+}
+
+std::string objCacheDirImpl() {
+    if (const char *e = ::getenv("ECO_OBJ_CACHE_DIR"); e && *e)
+        return std::string(e);
+    if (const char *h = ::getenv("HOME"); h && *h) {
+        llvm::SmallString<256> p(h);
+        llvm::sys::path::append(p, ".cache", "eco", "obj");
+        return std::string(p);
+    }
+    llvm::SmallString<256> tmp;
+    llvm::sys::path::system_temp_directory(/*erasedOnReboot=*/true, tmp);
+    llvm::sys::path::append(tmp, "eco-obj-cache");
+    return std::string(tmp);
+}
+
+const std::string &backendProducerFingerprintImpl() {
+    static const std::string fp = [] {
+        llvm::SHA256 h;
+        auto feed = [&](StringRef s) {
+            h.update(s);
+            h.update(StringRef("\0", 1));
+        };
+        feed("eco-obj-v2");
+        static int anchor = 0;
+        std::string exe = llvm::sys::fs::getMainExecutable(
+            "eco", reinterpret_cast<void *>(&anchor));
+        feed(exe);
+        llvm::sys::fs::file_status st;
+        if (!exe.empty() && !llvm::sys::fs::status(exe, st)) {
+            feed(std::to_string(st.getSize()));
+            auto mt = st.getLastModificationTime().time_since_epoch().count();
+            feed(std::to_string(mt));
+        }
+        feed(llvm::sys::getDefaultTargetTriple());
+        feed(kEcoTargetCPU);
+        feed(kEcoTargetFeatures);
+#if defined(__APPLE__) && defined(ECO_MACOS_MIN)
+        feed(ECO_MACOS_MIN);
+#endif
+#ifdef ECO_LOWERING_VALIDATION
+        feed("val=1");
+#else
+        feed("val=0");
+#endif
+        static const char *const kCodegenEnv[] = {
+            "ECO_GCFREE_LEAF",
+            "ECO_ALLOC_HOIST",
+            "ECO_FP_LEAF",
+            "ECO_INLINE_BUMP_STATE",
+            "ECO_TLS_ROOT_STACK",
+            "ECO_SAT_FAST",
+            "ECO_VALUE_EQ_INLINE",
+            "ECO_CAP_INLINE_MAX_INSTS",
+            "ECO_CAP_INLINE_GCFREE_ONLY",
+            "ECO_CAP_INLINE_LIST",
+            "ECO_SPLIT_KEEP_LEAF_CAP_COPIES",
+            "ECO_SPLIT_IMPORT_LEAF_MAX_OPS",
+            "ECO_SPLIT_SOLO_INLINE_THRESHOLD",
+            "ECO_SPLIT_MIN_FUNCS",
+            "ECO_SPLIT_LPT",
+            "ECO_SPIKE_THUNK_FOLD",
+            "ECO_MLIR_CSE",
+            "ECO_MLIR_FOLD",
+            "ECO_REACH_MLIR",
+            "ECO_CMPCASE",
+            "ECO_UNCONS_FUSION",
+            "ECO_LIST_MAP_EXPAND",
+            "ECO_HASH_INLINE",
+            "ECO_ORDER_FROM_SIGN",
+            "ECO_STRLIT_CACHE",
+            "ECO_VALUE_EQ_STRCASE",
+        };
+        for (const char *k : kCodegenEnv) {
+            const char *v = ::getenv(k);
+            feed(k);
+            feed(v ? v : "");
+        }
+        return llvm::toHex(h.final(), /*LowerCase=*/true);
+    }();
+    return fp;
+}
+
+// Extracts a stable Elm module prefix from a lowered MLIR symbol name so edits
+// inside one module keep unrelated modules in the same partitions across builds.
+StringRef stableModuleKey(StringRef sym) {
+    if (sym.starts_with("__eco_caf$"))
+        sym = sym.drop_front(10);
+    size_t specPos = sym.find("_$_");
+    if (specPos != StringRef::npos)
+        sym = sym.slice(0, specPos);
+    size_t lastUs = sym.rfind('_');
+    if (lastUs != StringRef::npos && lastUs > 0)
+        return sym.slice(0, lastUs);
+    return sym;
+}
+
+uint64_t fnv1a64(StringRef s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+void writeVec(std::ostream &os, const std::vector<std::string> &v) {
+    os << v.size() << '\n';
+    for (const auto &s : v)
+        os << s << '\n';
+}
+
+bool readVec(std::istream &is, std::vector<std::string> &v) {
+    size_t n = 0;
+    if (!(is >> n) || n > 2000000)
+        return false;
+    std::string dummy;
+    std::getline(is, dummy);
+    v.clear();
+    v.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        std::string line;
+        if (!std::getline(is, line))
+            return false;
+        v.push_back(std::move(line));
+    }
+    return true;
+}
+
+bool writePartitionMeta(const std::string &path, const PartitionWorkerInfo &pi) {
+    std::ofstream os(path, std::ios::binary | std::ios::trunc);
+    if (!os)
+        return false;
+    os << "eco-meta-v2\n";
+    writeVec(os, pi.deletedLate);
+    writeVec(os, pi.markedSurvivors);
+    writeVec(os, pi.gcReport.stampedDefs);
+    writeVec(os, pi.gcReport.allDefs);
+    writeVec(os, pi.gcReport.leafDecls);
+    return os.good();
+}
+
+bool readPartitionMeta(const std::string &path, PartitionWorkerInfo &pi) {
+    std::ifstream is(path, std::ios::binary);
+    if (!is)
+        return false;
+    std::string magic;
+    if (!std::getline(is, magic) || magic != "eco-meta-v2")
+        return false;
+    PartitionWorkerInfo tmp;
+    if (!readVec(is, tmp.deletedLate) || !readVec(is, tmp.markedSurvivors) ||
+        !readVec(is, tmp.gcReport.stampedDefs) ||
+        !readVec(is, tmp.gcReport.allDefs) ||
+        !readVec(is, tmp.gcReport.leafDecls))
+        return false;
+    pi.deletedLate = std::move(tmp.deletedLate);
+    pi.markedSurvivors = std::move(tmp.markedSurvivors);
+    pi.gcReport = std::move(tmp.gcReport);
+    return true;
+}
+
+std::string computePartitionHash(ModuleOp mod, const EcoBackendJob &base,
+                                 const PartitionWorkerInfo &pi) {
+    llvm::SHA256 hasher;
+    auto feed = [&](StringRef s) {
+        hasher.update(s);
+        hasher.update(StringRef("\0", 1));
+    };
+    feed(backendProducerFingerprintImpl());
+    feed(std::to_string(static_cast<unsigned>(base.optLevel)));
+    feed(std::to_string(static_cast<unsigned>(base.parallelOpt)));
+    feed(base.capClosedWorld ? "1" : "0");
+    feed(base.needsFramePointerAttr ? "1" : "0");
+    for (const auto &e : pi.exports)
+        feed(e);
+    feed("--exportsLate--");
+    for (const auto &e : pi.exportsLate)
+        feed(e);
+    feed("--bc--");
+    SHA256OStream shaOs(hasher);
+    mlir::BytecodeWriterConfig cfg("eco-obj-v2");
+    if (failed(mlir::writeBytecodeToFile(mod, shaOs, cfg)))
+        return "";
+    return llvm::toHex(hasher.final(), /*LowerCase=*/true);
+}
+
 // The clock the split's timings use.
 using Clock = std::chrono::steady_clock;
 // Returns the seconds elapsed since `t`.
@@ -207,9 +431,26 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
         }
     });
 
-    // Ownership: LPT over functions (cost desc, then name), deterministic.
+    // Ownership: stable hash partitioning (decoupled from ECO_OBJ_CACHE so
+    // cache on/off produces identical binaries; pass ECO_SPLIT_LPT=1 to force
+    // LPT). Small/medium modules stay grouped by module prefix; mega-modules
+    // above a fixed 8192-op threshold hash per function name so no single
+    // module creates a straggler partition and edits never flip unrelated
+    // modules across a dynamic threshold.
     std::vector<int> owner(n, -1);
-    {
+    if (!envOn("ECO_SPLIT_LPT")) {
+        static constexpr uint64_t kFixedMaxModOps = 8192;
+        llvm::StringMap<uint64_t> modOps;
+        for (uint32_t f : defFns)
+            modOps[stableModuleKey(g.nodes[f].name.getValue())] += cost[f];
+        for (uint32_t f : defFns) {
+            StringRef sym = g.nodes[f].name.getValue();
+            StringRef key = stableModuleKey(sym);
+            uint64_t h = (modOps.lookup(key) > kFixedMaxModOps) ? fnv1a64(sym)
+                                                                : fnv1a64(key);
+            owner[f] = static_cast<int>(h % N);
+        }
+    } else {
         std::vector<uint32_t> order = defFns;
         std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
             if (cost[a] != cost[b])
@@ -557,8 +798,8 @@ unsigned mlirSplitPartitionCount(ModuleOp module, const EcoBackendJob &job) {
     if (envZero("ECO_MLIR_SPLIT"))
         return 1;
     if (job.kind != BackendKind::EmitObjectFile || job.rs4gcAfterOpt ||
-        job.optLevel == llvm::CodeGenOptLevel::None ||
-        (job.parallelOpt != ParallelOpt::Cgu &&
+        (job.optLevel != llvm::CodeGenOptLevel::None &&
+         job.parallelOpt != ParallelOpt::Cgu &&
          job.parallelOpt != ParallelOpt::Dev) ||
         !module.getContext()->isMultithreadingEnabled())
         return 1;
@@ -578,6 +819,8 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
 
     const bool imports =
         base.optLevel != llvm::CodeGenOptLevel::None && capInlineMaxInsts() != 0;
+    const bool useCgu = base.optLevel != llvm::CodeGenOptLevel::None &&
+                        base.parallelOpt == ParallelOpt::Cgu;
 
     SplitPlan plan;
     {
@@ -587,8 +830,8 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
                 *base.stats, "  EcoSplit build (parallel clone)");
         auto planOr = buildPartitions(
             module, N, imports,
-            base.parallelOpt == ParallelOpt::Cgu ? importLeafMaxOps() : 0,
-            base.parallelOpt == ParallelOpt::Cgu ? soloInlineThreshold() : 0);
+            useCgu ? importLeafMaxOps() : 0,
+            useCgu ? soloInlineThreshold() : 0);
         if (!planOr)
             return planOr.takeError();
         plan = std::move(*planOr);
@@ -604,22 +847,22 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
         }
     });
 
-    // Object paths: the caller's for partition 0, temporaries for the rest.
-    std::vector<std::string> paths{base.objectFilePath};
-    std::vector<std::string> owned;
-    for (unsigned i = 1; i < N; ++i) {
-        llvm::SmallString<256> p;
-        if (auto ec = llvm::sys::fs::createTemporaryFile("eco-part", "o", p)) {
-            teardown.join();
-            for (auto &f : owned)
-                llvm::sys::fs::remove(f);
-            return llvm::createStringError(
-                ec, "Could not create temp object file for partition");
-        }
-        paths.emplace_back(p.str());
-        owned.emplace_back(p.str());
+    const bool useCache = objCacheActiveImpl() &&
+                          base.preRS4GCDumpPath.empty() &&
+                          base.postRS4GCDumpPath.empty();
+    std::string cacheDir;
+    if (useCache) {
+        cacheDir = objCacheDirImpl();
+        llvm::sys::fs::create_directories(cacheDir);
     }
+    const auto pid = llvm::sys::Process::getProcessId();
+    std::atomic<unsigned> cacheHits{0};
 
+    // Per-partition output paths: on cache hit we point directly at the
+    // immutable cached `.o` (zero-copy, no temp file churn); on cache miss we
+    // allocate a temp file (or write directly to the cache path on rename).
+    std::vector<std::string> paths(N);
+    std::vector<std::string> ownedTemp(N);
     std::vector<PartitionWorkerInfo> info(N);
     std::vector<std::string> errs(N);
     std::atomic<unsigned> failures{0};
@@ -631,6 +874,34 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
         info[i].exportsLate = std::move(plan.exportsLate[i]);
         threads.emplace_back([&, i] {
             setPartitionIndex((int)i);
+            std::string cacheObjPath;
+            std::string cacheMetaPath;
+            if (useCache) {
+                std::string hash = computePartitionHash(*plan.mods[i], base, info[i]);
+                if (!hash.empty()) {
+                    cacheObjPath = cacheDir + "/" + hash + ".o";
+                    cacheMetaPath = cacheDir + "/" + hash + ".meta";
+                    if (llvm::sys::fs::exists(cacheObjPath) &&
+                        readPartitionMeta(cacheMetaPath, info[i])) {
+                        paths[i] = cacheObjPath;
+                        plan.mods[i] = nullptr;
+                        ++cacheHits;
+                        return;
+                    }
+                }
+            }
+            if (i == 0 && !useCache) {
+                paths[i] = base.objectFilePath;
+            } else {
+                llvm::SmallString<256> p;
+                if (auto ec = llvm::sys::fs::createTemporaryFile("eco-part", "o", p)) {
+                    errs[i] = "Could not create temp object file: " + ec.message();
+                    ++failures;
+                    return;
+                }
+                paths[i] = p.str().str();
+                ownedTemp[i] = paths[i];
+            }
             llvm::LLVMContext lctx;
             std::unique_ptr<llvm::Module> lm;
             {
@@ -684,6 +955,29 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
                 ++failures;
                 return;
             }
+            if (useCache && !cacheObjPath.empty()) {
+                std::string suffix = ".tmp." + std::to_string(pid) + "." +
+                                     std::to_string(i);
+                std::string tmpObj = cacheObjPath + suffix;
+                std::string tmpMeta = cacheMetaPath + suffix;
+                if (!llvm::sys::fs::copy_file(paths[i], tmpObj) &&
+                    writePartitionMeta(tmpMeta, info[i])) {
+                    if (!llvm::sys::fs::rename(tmpObj, cacheObjPath) &&
+                        !llvm::sys::fs::rename(tmpMeta, cacheMetaPath)) {
+                        // Point directly at the immutable cached object so the
+                        // whole-input manifest can reference it cleanly.
+                        llvm::sys::fs::remove(paths[i]);
+                        paths[i] = cacheObjPath;
+                        ownedTemp[i].clear();
+                    } else {
+                        llvm::sys::fs::remove(tmpObj);
+                        llvm::sys::fs::remove(tmpMeta);
+                    }
+                } else {
+                    llvm::sys::fs::remove(tmpObj);
+                    llvm::sys::fs::remove(tmpMeta);
+                }
+            }
         });
     }
     {
@@ -695,6 +989,14 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
             t.join();
     }
     teardown.join();
+    std::vector<std::string> owned;
+    for (auto &f : ownedTemp)
+        if (!f.empty())
+            owned.push_back(std::move(f));
+    if (useCache && envOn("ECO_MLIR_SPLIT_STATS")) {
+        llvm::errs() << "[obj-cache] hits=" << cacheHits.load() << "/" << N
+                     << " dir=" << cacheDir << "\n";
+    }
 
     if (failures.load()) {
         for (auto &f : owned)
@@ -738,6 +1040,110 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
         result->ownedTempFiles = std::move(owned);
     }
     return llvm::Error::success();
+}
+
+bool objCacheActive() { return objCacheActiveImpl(); }
+
+std::string objCacheDir() { return objCacheDirImpl(); }
+
+const std::string &backendProducerFingerprint() {
+    return backendProducerFingerprintImpl();
+}
+
+std::string computeBackendManifestHash(llvm::StringRef inputBytes,
+                                       bool objOnly, unsigned optLevel,
+                                       unsigned splitCodegen,
+                                       unsigned parallelOpt,
+                                       bool capClosedWorld) {
+    llvm::SHA256 h;
+    auto feed = [&](StringRef s) {
+        h.update(s);
+        h.update(StringRef("\0", 1));
+    };
+    feed("eco-manifest-v1");
+    feed(backendProducerFingerprintImpl());
+    feed(objOnly ? "obj" : "exe");
+    feed(std::to_string(optLevel));
+    feed(std::to_string(splitCodegen));
+    feed(std::to_string(parallelOpt));
+    feed(capClosedWorld ? "1" : "0");
+    h.update(inputBytes);
+    return llvm::toHex(h.final(), /*LowerCase=*/true);
+}
+
+bool lookupBackendManifest(llvm::StringRef manifestHash,
+                           std::vector<std::string> &objectFiles) {
+    if (!objCacheActiveImpl() || manifestHash.empty())
+        return false;
+    std::string mpath = objCacheDirImpl() + "/m-" + manifestHash.str() + ".manifest";
+    std::ifstream in(mpath, std::ios::binary);
+    if (!in)
+        return false;
+    std::string magic;
+    if (!std::getline(in, magic) || magic != "eco-manifest-v1")
+        return false;
+    std::vector<std::string> objs;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty())
+            continue;
+        if (!llvm::sys::fs::exists(line))
+            return false;
+        objs.push_back(std::move(line));
+    }
+    if (objs.empty())
+        return false;
+    objectFiles = std::move(objs);
+    if (envOn("ECO_MLIR_SPLIT_STATS")) {
+        llvm::errs() << "[manifest-cache] HIT objects=" << objectFiles.size()
+                     << "\n";
+    }
+    return true;
+}
+
+void storeBackendManifest(llvm::StringRef manifestHash,
+                          const std::vector<std::string> &objectFiles) {
+    if (!objCacheActiveImpl() || manifestHash.empty() || objectFiles.empty())
+        return;
+    std::string dir = objCacheDirImpl();
+    llvm::sys::fs::create_directories(dir);
+    auto pid = llvm::sys::Process::getProcessId();
+    std::vector<std::string> stored;
+    stored.reserve(objectFiles.size());
+    for (size_t i = 0; i < objectFiles.size(); ++i) {
+        const std::string &src = objectFiles[i];
+        if (llvm::StringRef(src).starts_with(dir)) {
+            stored.push_back(src);
+        } else {
+            std::string dst = dir + "/s-" + manifestHash.str() + "-" +
+                              std::to_string(i) + ".o";
+            std::string tmp = dst + ".tmp." + std::to_string(pid);
+            if (!llvm::sys::fs::copy_file(src, tmp) &&
+                !llvm::sys::fs::rename(tmp, dst)) {
+                stored.push_back(dst);
+            } else {
+                llvm::sys::fs::remove(tmp);
+                return;
+            }
+        }
+    }
+    std::string mpath = dir + "/m-" + manifestHash.str() + ".manifest";
+    std::string mtmp = mpath + ".tmp." + std::to_string(pid);
+    {
+        std::ofstream out(mtmp, std::ios::binary | std::ios::trunc);
+        if (!out)
+            return;
+        out << "eco-manifest-v1\n";
+        for (const auto &p : stored)
+            out << p << '\n';
+        if (!out.good()) {
+            out.close();
+            llvm::sys::fs::remove(mtmp);
+            return;
+        }
+    }
+    if (llvm::sys::fs::rename(mtmp, mpath))
+        llvm::sys::fs::remove(mtmp);
 }
 
 } // namespace eco
