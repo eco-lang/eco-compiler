@@ -920,10 +920,12 @@ function(eco_apply_unified_link target)
             "-Wl,-force_load,$<TARGET_FILE:EcoEntryStatic>"
             "-Wl,-force_load,$<TARGET_FILE:ElmKernel_Utils>"
             "-Wl,-force_load,$<TARGET_FILE:EcoNativeDriverStatic>"
+            "-Wl,-force_load,$<TARGET_FILE:EcoJitRunnerStatic>"
             # Same targets listed bare — propagates INTERFACE_LINK_LIBRARIES.
             EcoEntryStatic
             ElmKernel_Utils
             EcoNativeDriverStatic
+            EcoJitRunnerStatic
             # Regular archives — pulled by undefined-symbol resolution AND
             # bring their own INTERFACE deps through CMake.
             EcoRuntimeStatic

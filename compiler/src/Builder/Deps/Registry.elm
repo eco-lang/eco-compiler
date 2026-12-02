@@ -115,6 +115,7 @@ Under `ForceRefresh`, the server is always asked.
 type RegistryPolicy
     = Normal
     | ForceRefresh
+    | CachedOnly
 
 
 {-| How long, in milliseconds, a cached registry is used without asking the
@@ -256,6 +257,9 @@ update manager cache policy ((Registry size packages) as oldRegistry) =
     case policy of
         ForceRefresh ->
             doFetch
+
+        CachedOnly ->
+            Task.succeed (Ok oldRegistry)
 
         Normal ->
             Utils.dirGetModificationTime registryPath

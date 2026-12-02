@@ -1,6 +1,6 @@
 module Terminal.Make exposing
     ( run
-    , Flags(..), FlagsData, Output, ReportType
+    , Flags(..), FlagsData, Output(..), ReportType
     , output, reportType, docsFile
     , parseOutput, parseReportType, parseDocsFile
     , buildDir, parseBuildDir
@@ -246,6 +246,7 @@ type alias BuildContext =
     , textMlir : Bool
     , ecoConfig : Config.EcoConfig
     , stats : FEStats.Handle
+    , noCache : Bool
     }
 
 
@@ -308,7 +309,7 @@ buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybe
     let
         ctx : BuildContext
         ctx =
-            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeBuildDir desiredMode details localPackages textMlir ecoConfig stats
+            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeBuildDir desiredMode details localPackages textMlir ecoConfig stats noCache
     in
     case paths of
         [] ->
@@ -478,23 +479,44 @@ handleMlirOutput ctx target artifacts =
             Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
 
 
-{-| The driver settings of the configuration's `native` settings.
+{-| The driver settings of the configuration's `native` settings. When
+`native.optLevel < 0` (the default auto mode), `--optimize` (`Prod`) selects
+`-O2` with `native.parallelOpt` (default `cgu`), while dev/debug builds select
+`-O0` with `dev` parallel tier for fast iteration.
 -}
-nativeSettings : Config.NativeConfig -> Eco.NativeDriver.Settings
-nativeSettings native =
-    { optLevel = native.optLevel
-    , splitCodegen = native.splitCodegen
-    , parallelOpt =
-        case native.parallelOpt of
-            Config.ParallelNone ->
-                0
+nativeSettings : DesiredMode -> Config.NativeConfig -> Eco.NativeDriver.Settings
+nativeSettings desiredMode native =
+    let
+        parallelInt p =
+            case p of
+                Config.ParallelNone ->
+                    0
 
-            Config.ParallelDev ->
-                1
+                Config.ParallelDev ->
+                    1
 
-            Config.ParallelCgu ->
-                2
-    }
+                Config.ParallelCgu ->
+                    2
+    in
+    if native.optLevel < 0 then
+        case desiredMode of
+            Prod ->
+                { optLevel = 2
+                , splitCodegen = native.splitCodegen
+                , parallelOpt = parallelInt native.parallelOpt
+                }
+
+            _ ->
+                { optLevel = 0
+                , splitCodegen = native.splitCodegen
+                , parallelOpt = 1
+                }
+
+    else
+        { optLevel = native.optLevel
+        , splitCodegen = native.splitCodegen
+        , parallelOpt = parallelInt native.parallelOpt
+        }
 
 
 {-| Builds a native executable at `target`. Fails with
@@ -536,9 +558,74 @@ handleElfOutput ctx target artifacts =
                     Stuff.stuffWithBuildDir ctx.root ctx.maybeBuildDir
                         ++ "/build"
 
+                isJit : Bool
+                isJit =
+                    target == ":jit:"
+
                 tempMlirPath : FilePath
                 tempMlirPath =
-                    tempMlirDir ++ "/eco-" ++ Utils.fpTakeFileName target ++ ".mlir"
+                    tempMlirDir
+                        ++ "/eco-"
+                        ++ (if isJit then
+                                "jit"
+
+                            else
+                                Utils.fpTakeFileName target
+                           )
+                        ++ ".mlir"
+
+                allModulesCached : Bool
+                allModulesCached =
+                    let
+                        (Build.Artifacts artData) =
+                            artifacts
+
+                        isCached m =
+                            case m of
+                                Build.Cached _ _ _ ->
+                                    True
+
+                                Build.Fresh _ _ _ _ ->
+                                    False
+                    in
+                    List.all isCached artData.modules
+
+                shortHash : String -> String
+                shortHash s =
+                    let
+                        step ch acc =
+                            modBy 2147483647 (acc * 33 + Char.toCode ch)
+                    in
+                    String.fromInt (String.foldl step 5381 s)
+
+                monoCacheKey : String
+                monoCacheKey =
+                    let
+                        (Details.Details detData) =
+                            ctx.details
+
+                        fmt =
+                            if ctx.textMlir then
+                                "txt"
+
+                            else
+                                "bc"
+                    in
+                    rootModuleName
+                        ++ "-"
+                        ++ fmt
+                        ++ "-"
+                        ++ String.fromInt detData.buildID
+                        ++ "-"
+                        ++ shortHash (Config.hash ctx.ecoConfig)
+
+                mlirPath : FilePath
+                mlirPath =
+                    if ctx.noCache then
+                        tempMlirPath
+
+                    else
+                        tempMlirDir ++ "/eco-mono-" ++ monoCacheKey ++ ".mlir"
 
                 writeMlirTask : Task Exit.Make ()
                 writeMlirTask =
@@ -551,7 +638,7 @@ handleElfOutput ctx target artifacts =
                             ctx.localPackage
                             ctx.details
                             artifacts
-                            tempMlirPath
+                            mlirPath
                             |> Task.mapError Exit.MakeBadGenerate
 
                     else
@@ -563,19 +650,40 @@ handleElfOutput ctx target artifacts =
                             ctx.localPackage
                             ctx.details
                             artifacts
-                            tempMlirPath
+                            mlirPath
                             |> Task.mapError Exit.MakeBadGenerate
+
+                ensureMlirTask : Task Exit.Make ()
+                ensureMlirTask =
+                    if not ctx.noCache && allModulesCached then
+                        Task.io (Utils.dirDoesFileExist mlirPath)
+                            |> Task.andThen
+                                (\exists ->
+                                    if exists then
+                                        Task.succeed ()
+
+                                    else
+                                        writeMlirTask
+                                )
+
+                    else
+                        writeMlirTask
             in
-            Task.io
-                (Utils.dirCreateDirectoryIfMissing True
-                    (Utils.fpTakeDirectory target)
-                )
+            (if isJit then
+                Task.succeed ()
+
+             else
+                Task.io
+                    (Utils.dirCreateDirectoryIfMissing True
+                        (Utils.fpTakeDirectory target)
+                    )
+            )
                 |> Task.andThen
                     (\_ ->
                         Task.io
                             (Utils.dirCreateDirectoryIfMissing True tempMlirDir)
                     )
-                |> Task.andThen (\_ -> writeMlirTask)
+                |> Task.andThen (\_ -> ensureMlirTask)
                 -- The collection is its own step: the step holding
                 -- `writeMlirTask`, and with it `artifacts`, has returned, so
                 -- codegen's values are unreachable.
@@ -584,17 +692,25 @@ handleElfOutput ctx target artifacts =
                     (\_ ->
                         -- On failure the temporary file is deliberately
                         -- kept, so the lowering can be reproduced from it.
-                        Eco.NativeDriver.lowerAndLink (nativeSettings ctx.ecoConfig.native) tempMlirPath target rootModuleName
+                        Eco.NativeDriver.lowerAndLink (nativeSettings ctx.desiredMode ctx.ecoConfig.native) mlirPath target rootModuleName
                             |> Task.mapError
                                 (Exit.MakeBadGenerate << Exit.GenerateNativeDriverError)
                     )
                 |> Task.andThen
                     (\_ ->
-                        Task.io (Utils.dirRemoveFile tempMlirPath)
+                        if ctx.noCache then
+                            Task.io (Utils.dirRemoveFile mlirPath)
+
+                        else
+                            Task.succeed ()
                     )
                 |> Task.andThen
                     (\_ ->
-                        Task.io (Reporting.reportGenerate style rootNames target)
+                        if isJit then
+                            Task.succeed ()
+
+                        else
+                            Task.io (Reporting.reportGenerate style rootNames target)
                     )
 
         name :: names ->
