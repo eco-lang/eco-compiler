@@ -1,3 +1,5 @@
+> **Follow-on (2026-12-02):** [span-fusion.md](span-fusion.md) generalizes this design's cursor from Bytes to every contiguous run (Strings, JsArrays, list chunks) as the `eco.span.*` ops, which replace `eco.bf`. The `bf` dialect described here is now the `eco.bf.*` family of the eco dialect (`runtime/src/codegen/EcoBFOps.td`).
+
 ## Constraints / what I can ground in *your* repo vs extrapolate
 
 I can see (from the uploaded repo inventory + docs) that:
