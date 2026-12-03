@@ -176,6 +176,20 @@ extern "C" int eco_native_run_jit_file(const char *mlirPath, int optLevel,
         return -1;
     }
 
+    // The runner owns process exit status. These runtime entry points are not process exports.
+    if (llvm::Error err = engine->registerSymbols([](llvm::orc::MangleAndInterner interner) {
+            llvm::orc::SymbolMap symbols;
+            symbols[interner("eco_set_exit_code")] = llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_set_exit_code), llvm::JITSymbolFlags::Exported);
+            symbols[interner("eco_get_exit_code")] = llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_get_exit_code), llvm::JITSymbolFlags::Exported);
+            return symbols;
+        })) {
+        llvm::errs() << "Error: JIT exit symbol registration failed: "
+                     << llvm::toString(std::move(err)) << "\n";
+        return -1;
+    }
+
     phase.reset();
     phase = report.phase("JIT main lookup + materialization");
     // Trigger JIT compilation and parse the stack map BEFORE running any Elm

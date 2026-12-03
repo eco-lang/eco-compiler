@@ -29,6 +29,16 @@ def main():
         assert status.read_bytes() == b"ready\n", "Guest entry was not acknowledged"
         print("PASS: JIT runtime exit and ready channel")
 
+        # Preserve guest status 255 as a guest result, not a reserved compiler-failure code.
+        exit255 = Path(directory) / "exit255.mlir"
+        exit255.write_text(fixture.read_text().replace("37 : i32", "255 : i32"))
+        status.write_bytes(b"")
+        argv[2] = str(exit255)
+        result = spawn(argv, os.environ.copy())
+        assert result == 255, f"Guest status 255 was changed to {result}"
+        assert status.read_bytes() == b"ready\n", "Guest status 255 lost ready marker"
+        print("PASS: guest status 255 is distinct from compiler failure")
+
         status.write_bytes(b"")
         argv[2] = str(Path(directory) / "missing.mlir")
         result = spawn(argv, os.environ.copy())
