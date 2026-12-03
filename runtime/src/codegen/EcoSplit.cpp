@@ -11,6 +11,7 @@
 //
 //===----------------------------------------------------------------------===//
 #include "EcoSplit.h"
+#include "EcoArtifactCache.h"
 #include "LoweringStats.h"
 
 #include "Passes/EcoCapHoistCore.h"
@@ -32,6 +33,7 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/SHA256.h"
@@ -42,9 +44,12 @@
 #include <algorithm>
 #include <atomic>
 #include <fstream>
-#include <functional>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <queue>
 #include <sstream>
 #include <string>
@@ -76,33 +81,6 @@ unsigned capInlineMaxInsts() {
     if (const char *e = ::getenv("ECO_CAP_INLINE_MAX_INSTS"))
         return (unsigned)strtoul(e, nullptr, 10);
     return 64;
-}
-
-// Returns plan 08 option P's op cap, from `ECO_SPLIT_IMPORT_LEAF_MAX_OPS`, or
-// 128 by default; 0 turns leaf import copies off. With a cap K above 0, a
-// function stamped `gc-leaf-function` with at most K MLIR ops is also
-// import-copied into every partition that reaches it by direct calls, as
-// `EcoSplit.h` describes.
-unsigned importLeafMaxOps() {
-    static const unsigned k = [] {
-        if (const char *e = ::getenv("ECO_SPLIT_IMPORT_LEAF_MAX_OPS"))
-            return (unsigned)strtoul(e, nullptr, 10);
-        return 128u;
-    }();
-    return k;
-}
-
-// Returns the inline threshold stamped on solo callees (plan 08 §2d), from
-// `ECO_SPLIT_SOLO_INLINE_THRESHOLD`, or 15225 by default (LLVM's default
-// threshold of 225 plus its 15,000 bonus for the last call to a local
-// function); 0 turns the stamp off.
-unsigned soloInlineThreshold() {
-    static const unsigned t = [] {
-        if (const char *e = ::getenv("ECO_SPLIT_SOLO_INLINE_THRESHOLD"))
-            return (unsigned)strtoul(e, nullptr, 10);
-        return 15225u;
-    }();
-    return t;
 }
 
 // Appends the passthrough entry `key`=`value` to `op`.
@@ -176,11 +154,13 @@ public:
     explicit SHA256OStream(llvm::SHA256 &h) : hasher_(h) { SetUnbuffered(); }
 };
 
-// Returns whether the content-addressed backend object & manifest cache is
-// active (disabled when ECO_OBJ_CACHE=0 or when diagnostic/census env switches
-// require backend passes to execute).
-bool objCacheActiveImpl() {
-    if (envZero("ECO_OBJ_CACHE"))
+// Returns whether the object cache is active for a job with `options`: not
+// when `options.cache.enabled` is false, when `ECO_OBJ_CACHE` is `0` (an
+// off switch kept for scripts that predate the typed option; it can only
+// disable), or when a diagnostic or census switch needs the backend passes
+// to run. Diagnostics force misses; they never change a key.
+bool objCacheActiveImpl(const EcoBackendOptions &options) {
+    if (!options.cache.enabled || envZero("ECO_OBJ_CACHE"))
         return false;
     static const char *const kBypassEnv[] = {
         "ECO_CALL_CENSUS",      "ECO_PAP_HISTO",         "ECO_GCFREE_PLAN_STATS",
@@ -195,7 +175,12 @@ bool objCacheActiveImpl() {
     return true;
 }
 
-std::string objCacheDirImpl() {
+// Returns the store root for `options`: `options.cache.directory`, else
+// `ECO_OBJ_CACHE_DIR`, else `~/.cache/eco/obj`, else a directory under the
+// system temporary directory. Storage location only; never part of a key.
+std::string objCacheDirImpl(const EcoBackendOptions &options) {
+    if (!options.cache.directory.empty())
+        return options.cache.directory;
     if (const char *e = ::getenv("ECO_OBJ_CACHE_DIR"); e && *e)
         return std::string(e);
     if (const char *h = ::getenv("HOME"); h && *h) {
@@ -209,6 +194,107 @@ std::string objCacheDirImpl() {
     return std::string(tmp);
 }
 
+// Returns this process's handle on the object store for `options`, or null
+// when the cache is off or its directory cannot be created. One handle per
+// store root, opened on first use with that use's size budget; its lease
+// directory goes when the process exits normally, and otherwise at the next
+// eviction pass after the process is gone.
+artifact::Store *processStore(const EcoBackendOptions &options) {
+    if (!objCacheActiveImpl(options))
+        return nullptr;
+    static std::mutex mu;
+    static std::map<std::string, std::unique_ptr<artifact::Store>> stores;
+    std::string root = objCacheDirImpl(options);
+    std::lock_guard<std::mutex> g(mu);
+    auto it = stores.find(root);
+    if (it == stores.end()) {
+        artifact::StoreOptions o;
+        o.root = root;
+        o.maxBytes = options.cache.maxBytes;
+        it = stores.emplace(root, artifact::Store::open(std::move(o))).first;
+    }
+    return it->second.get();
+}
+
+// Feeds the semantic (non-storage) backend options into a key: the split
+// policy decides partition contents, import copies and inline thresholds.
+template <typename Feed>
+void feedSemanticOptions(Feed &&feed, const EcoBackendOptions &o) {
+    feed("split-min-functions=" + std::to_string(o.splitMinFunctions));
+    feed(std::string("split-lpt=") + (o.splitLpt ? "1" : "0"));
+    feed(std::string("split-keep-leaf-cap-copies=") +
+         (o.splitKeepLeafCapCopies ? "1" : "0"));
+    feed("split-import-leaf-max-ops=" + std::to_string(o.splitImportLeafMaxOps));
+    feed("split-solo-inline-threshold=" +
+         std::to_string(o.splitSoloInlineThreshold));
+}
+
+// The first list of a unit object's payload, naming its format.
+constexpr const char *kUnitMetaTag = "eco-unit-meta-1";
+// The first list of an object stored whole (not split), with no side reports.
+constexpr const char *kWholeObjectTag = "eco-whole-object-1";
+
+// Encodes the side reports of partition `pi`, made for unit `unitId`, as an
+// object payload.
+std::string encodeUnitMeta(StringRef unitId, const PartitionWorkerInfo &pi) {
+    return artifact::encodeStringLists(
+        {{kUnitMetaTag, unitId.str()}, pi.deletedLate, pi.markedSurvivors,
+         pi.gcReport.stampedDefs, pi.gcReport.allDefs, pi.gcReport.leafDecls});
+}
+
+// Decodes `encodeUnitMeta`'s output into `pi`'s side reports. Returns false,
+// leaving `pi` unchanged, unless `payload` is a well-formed encoding for
+// `unitId`.
+bool decodeUnitMeta(StringRef payload, StringRef unitId,
+                    PartitionWorkerInfo &pi) {
+    auto lists = artifact::decodeStringLists(payload, 6);
+    if (!lists || (*lists)[0].size() != 2 || (*lists)[0][0] != kUnitMetaTag ||
+        (*lists)[0][1] != unitId)
+        return false;
+    pi.deletedLate = std::move((*lists)[1]);
+    pi.markedSurvivors = std::move((*lists)[2]);
+    pi.gcReport.stampedDefs = std::move((*lists)[3]);
+    pi.gcReport.allDefs = std::move((*lists)[4]);
+    pi.gcReport.leafDecls = std::move((*lists)[5]);
+    return true;
+}
+
+// Appends `line` to the file `ECO_REPORT_OBJ_CACHE` names, if set. The report
+// is diagnostic only; nothing reads it back.
+void reportObjCache(const std::string &text) {
+    const char *p = ::getenv("ECO_REPORT_OBJ_CACHE");
+    if (!p || !*p)
+        return;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> g(mu);
+    std::ofstream os(p, std::ios::app);
+    os << text;
+}
+
+// The cross-partition checks every set of partition objects must pass,
+// whether lowered now or reused: B4 (no importer kept a marked copy of a body
+// its owner deleted) and the (X) gc-leaf join. `info` holds each partition's
+// side reports.
+llvm::Error checkPartitionReports(std::vector<PartitionWorkerInfo> &info) {
+    llvm::StringSet<> deleted;
+    for (auto &pi : info)
+        for (auto &d : pi.deletedLate)
+            deleted.insert(d);
+    for (auto &pi : info)
+        for (auto &sv : pi.markedSurvivors)
+            if (deleted.contains(sv))
+                return llvm::createStringError(
+                    std::errc::invalid_argument,
+                    "EcoSplit B4: partition %u kept a marked copy of '%s', "
+                    "whose owner deleted the body",
+                    pi.index, sv.c_str());
+    std::vector<GcLeafPartitionReport> reports;
+    reports.reserve(info.size());
+    for (auto &pi : info)
+        reports.push_back(pi.gcReport);
+    return joinPartitionGcLeafReports(reports);
+}
+
 const std::string &backendProducerFingerprintImpl() {
     static const std::string fp = [] {
         llvm::SHA256 h;
@@ -216,7 +302,7 @@ const std::string &backendProducerFingerprintImpl() {
             h.update(s);
             h.update(StringRef("\0", 1));
         };
-        feed("eco-obj-v2");
+        feed("eco-obj-v3");
         static int anchor = 0;
         std::string exe = llvm::sys::fs::getMainExecutable(
             "eco", reinterpret_cast<void *>(&anchor));
@@ -249,11 +335,6 @@ const std::string &backendProducerFingerprintImpl() {
             "ECO_CAP_INLINE_MAX_INSTS",
             "ECO_CAP_INLINE_GCFREE_ONLY",
             "ECO_CAP_INLINE_LIST",
-            "ECO_SPLIT_KEEP_LEAF_CAP_COPIES",
-            "ECO_SPLIT_IMPORT_LEAF_MAX_OPS",
-            "ECO_SPLIT_SOLO_INLINE_THRESHOLD",
-            "ECO_SPLIT_MIN_FUNCS",
-            "ECO_SPLIT_LPT",
             "ECO_SPIKE_THUNK_FOLD",
             "ECO_MLIR_CSE",
             "ECO_MLIR_FOLD",
@@ -299,84 +380,47 @@ uint64_t fnv1a64(StringRef s) {
     return h;
 }
 
-void writeVec(std::ostream &os, const std::vector<std::string> &v) {
-    os << v.size() << '\n';
-    for (const auto &s : v)
-        os << s << '\n';
-}
-
-bool readVec(std::istream &is, std::vector<std::string> &v) {
-    size_t n = 0;
-    if (!(is >> n) || n > 2000000)
-        return false;
-    std::string dummy;
-    std::getline(is, dummy);
-    v.clear();
-    v.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        std::string line;
-        if (!std::getline(is, line))
-            return false;
-        v.push_back(std::move(line));
-    }
-    return true;
-}
-
-bool writePartitionMeta(const std::string &path, const PartitionWorkerInfo &pi) {
-    std::ofstream os(path, std::ios::binary | std::ios::trunc);
-    if (!os)
-        return false;
-    os << "eco-meta-v2\n";
-    writeVec(os, pi.deletedLate);
-    writeVec(os, pi.markedSurvivors);
-    writeVec(os, pi.gcReport.stampedDefs);
-    writeVec(os, pi.gcReport.allDefs);
-    writeVec(os, pi.gcReport.leafDecls);
-    return os.good();
-}
-
-bool readPartitionMeta(const std::string &path, PartitionWorkerInfo &pi) {
-    std::ifstream is(path, std::ios::binary);
-    if (!is)
-        return false;
-    std::string magic;
-    if (!std::getline(is, magic) || magic != "eco-meta-v2")
-        return false;
-    PartitionWorkerInfo tmp;
-    if (!readVec(is, tmp.deletedLate) || !readVec(is, tmp.markedSurvivors) ||
-        !readVec(is, tmp.gcReport.stampedDefs) ||
-        !readVec(is, tmp.gcReport.allDefs) ||
-        !readVec(is, tmp.gcReport.leafDecls))
-        return false;
-    pi.deletedLate = std::move(tmp.deletedLate);
-    pi.markedSurvivors = std::move(tmp.markedSurvivors);
-    pi.gcReport = std::move(tmp.gcReport);
-    return true;
-}
-
-std::string computePartitionHash(ModuleOp mod, const EcoBackendJob &base,
-                                 const PartitionWorkerInfo &pi) {
+// Returns the store key of partition `mod`'s object: a SHA-256 over the
+// store layout, the producer fingerprint, every job setting a partition
+// worker's output depends on, the LLVM module name `moduleName` (it reaches
+// the object's `STT_FILE` symbol), the partition's export lists, and the
+// module's bytecode, which carries every fact copied onto its declarations
+// and import copies. Every variable-length field is length-prefixed, so
+// distinct inputs never feed the same bytes. Returns nothing if the module
+// cannot be serialized.
+std::optional<artifact::Key>
+computePartitionKey(ModuleOp mod, StringRef moduleName,
+                    const EcoBackendJob &base, const PartitionWorkerInfo &pi) {
     llvm::SHA256 hasher;
     auto feed = [&](StringRef s) {
+        std::string len = std::to_string(s.size());
+        hasher.update(len);
+        hasher.update(StringRef(":", 1));
         hasher.update(s);
-        hasher.update(StringRef("\0", 1));
     };
+    feed("eco-unit-key-v1");
+    feed(artifact::kLayoutDir);
     feed(backendProducerFingerprintImpl());
     feed(std::to_string(static_cast<unsigned>(base.optLevel)));
     feed(std::to_string(static_cast<unsigned>(base.parallelOpt)));
     feed(base.capClosedWorld ? "1" : "0");
     feed(base.needsFramePointerAttr ? "1" : "0");
+    feed(base.rs4gcAfterOpt ? "1" : "0");
+    feedSemanticOptions(feed, base.options);
+    feed(moduleName);
+    feed(std::to_string(pi.exports.size()));
     for (const auto &e : pi.exports)
         feed(e);
-    feed("--exportsLate--");
+    feed(std::to_string(pi.exportsLate.size()));
     for (const auto &e : pi.exportsLate)
         feed(e);
-    feed("--bc--");
+    feed("bytecode");
     SHA256OStream shaOs(hasher);
-    mlir::BytecodeWriterConfig cfg("eco-obj-v2");
+    mlir::BytecodeWriterConfig cfg("eco-unit-v1");
     if (failed(mlir::writeBytecodeToFile(mod, shaOs, cfg)))
-        return "";
-    return llvm::toHex(hasher.final(), /*LowerCase=*/true);
+        return std::nullopt;
+    return artifact::Key::parse(
+        llvm::toHex(hasher.final(), /*LowerCase=*/true));
 }
 
 // The clock the split's timings use.
@@ -410,7 +454,7 @@ struct SplitPlan {
 // `0`, prints a summary of the split to stderr.
 llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports,
                                           unsigned leafMaxOps,
-                                          unsigned soloThreshold) {
+                                          unsigned soloThreshold, bool lpt) {
     auto T0 = Clock::now();
     MLIRContext *ctx = src.getContext();
     symgraph::Graph g = symgraph::build(src, /*keepUnusedAddressOf=*/true);
@@ -431,14 +475,14 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
         }
     });
 
-    // Ownership: stable hash partitioning (decoupled from ECO_OBJ_CACHE so
-    // cache on/off produces identical binaries; pass ECO_SPLIT_LPT=1 to force
+    // Ownership: stable hash partitioning (decoupled from the object cache
+    // so cache on/off produces identical binaries; `options.splitLpt` forces
     // LPT). Small/medium modules stay grouped by module prefix; mega-modules
     // above a fixed 8192-op threshold hash per function name so no single
     // module creates a straggler partition and edits never flip unrelated
     // modules across a dynamic threshold.
     std::vector<int> owner(n, -1);
-    if (!envOn("ECO_SPLIT_LPT")) {
+    if (!lpt) {
         static constexpr uint64_t kFixedMaxModOps = 8192;
         llvm::StringMap<uint64_t> modOps;
         for (uint32_t f : defFns)
@@ -807,7 +851,8 @@ unsigned mlirSplitPartitionCount(ModuleOp module, const EcoBackendJob &job) {
     for (auto f : module.getOps<LLVM::LLVMFuncOp>())
         defined += !f.isExternal();
     return choosePartitionCountForCount(defined, job.splitCodegen,
-                                        job.splitEligible);
+                                        job.splitEligible,
+                                        job.options.splitMinFunctions);
 }
 
 llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
@@ -830,8 +875,9 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
                 *base.stats, "  EcoSplit build (parallel clone)");
         auto planOr = buildPartitions(
             module, N, imports,
-            useCgu ? importLeafMaxOps() : 0,
-            useCgu ? soloInlineThreshold() : 0);
+            useCgu ? base.options.splitImportLeafMaxOps : 0,
+            useCgu ? base.options.splitSoloInlineThreshold : 0,
+            base.options.splitLpt);
         if (!planOr)
             return planOr.takeError();
         plan = std::move(*planOr);
@@ -847,24 +893,22 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
         }
     });
 
-    const bool useCache = objCacheActiveImpl() &&
-                          base.preRS4GCDumpPath.empty() &&
-                          base.postRS4GCDumpPath.empty();
-    std::string cacheDir;
-    if (useCache) {
-        cacheDir = objCacheDirImpl();
-        llvm::sys::fs::create_directories(cacheDir);
-    }
-    const auto pid = llvm::sys::Process::getProcessId();
-    std::atomic<unsigned> cacheHits{0};
+    artifact::Store *store = base.preRS4GCDumpPath.empty() &&
+                                     base.postRS4GCDumpPath.empty()
+                                 ? processStore(base.options)
+                                 : nullptr;
+    std::atomic<unsigned> cacheHits{0}, cacheRejected{0};
 
-    // Per-partition output paths: on cache hit we point directly at the
-    // immutable cached `.o` (zero-copy, no temp file churn); on cache miss we
-    // allocate a temp file (or write directly to the cache path on rename).
+    // Per-partition output paths. With the store, a hit is this process's
+    // verified private link to the cached object and a miss is a scratch
+    // file in the store's lease directory, published once lowered; both are
+    // owned temporaries the caller removes after linking. Without it,
+    // partition 0 goes to `base.objectFilePath` and the rest to temporaries.
     std::vector<std::string> paths(N);
     std::vector<std::string> ownedTemp(N);
     std::vector<PartitionWorkerInfo> info(N);
     std::vector<std::string> errs(N);
+    std::vector<std::string> reportLines(N);
     std::atomic<unsigned> failures{0};
     std::vector<std::thread> threads;
     threads.reserve(N);
@@ -874,32 +918,58 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
         info[i].exportsLate = std::move(plan.exportsLate[i]);
         threads.emplace_back([&, i] {
             setPartitionIndex((int)i);
-            std::string cacheObjPath;
-            std::string cacheMetaPath;
-            if (useCache) {
-                std::string hash = computePartitionHash(*plan.mods[i], base, info[i]);
-                if (!hash.empty()) {
-                    cacheObjPath = cacheDir + "/" + hash + ".o";
-                    cacheMetaPath = cacheDir + "/" + hash + ".meta";
-                    if (llvm::sys::fs::exists(cacheObjPath) &&
-                        readPartitionMeta(cacheMetaPath, info[i])) {
-                        paths[i] = cacheObjPath;
-                        plan.mods[i] = nullptr;
-                        ++cacheHits;
-                        return;
+            const std::string moduleName = "eco-part-" + std::to_string(i);
+            std::optional<artifact::Key> key;
+            const char *outcome = "uncached";
+            auto T0 = Clock::now();
+            if (store) {
+                key = computePartitionKey(*plan.mods[i], moduleName, base,
+                                          info[i]);
+                if (key) {
+                    auto r = store->lookupObject(*key);
+                    if (auto *hit = std::get_if<artifact::ObjectHit>(&r)) {
+                        if (decodeUnitMeta(hit->payload, moduleName, info[i])) {
+                            paths[i] = hit->path;
+                            ownedTemp[i] = hit->path;
+                            plan.mods[i] = nullptr;
+                            ++cacheHits;
+                            reportLines[i] = moduleName + "\thit\t" +
+                                             key->hex() + "\n";
+                            return;
+                        }
+                        // A verified entry this build cannot read was made
+                        // by another payload format; lower and replace it.
+                        llvm::sys::fs::remove(hit->path);
+                        outcome = "miss-payload";
+                    } else {
+                        const auto &m = std::get<artifact::Miss>(r);
+                        if (m.reason == artifact::MissReason::Rejected)
+                            ++cacheRejected;
+                        outcome = m.reason == artifact::MissReason::Absent
+                                      ? "miss"
+                                      : artifact::missReasonName(m.reason);
                     }
                 }
             }
-            if (i == 0 && !useCache) {
+            if (i == 0 && !store) {
                 paths[i] = base.objectFilePath;
             } else {
-                llvm::SmallString<256> p;
-                if (auto ec = llvm::sys::fs::createTemporaryFile("eco-part", "o", p)) {
-                    errs[i] = "Could not create temp object file: " + ec.message();
-                    ++failures;
-                    return;
+                std::optional<std::string> scratch;
+                if (store && key)
+                    scratch = store->createScratchFile(moduleName);
+                if (scratch) {
+                    paths[i] = *scratch;
+                } else {
+                    llvm::SmallString<256> p;
+                    if (auto ec = llvm::sys::fs::createTemporaryFile(
+                            "eco-part", "o", p)) {
+                        errs[i] =
+                            "Could not create temp object file: " + ec.message();
+                        ++failures;
+                        return;
+                    }
+                    paths[i] = p.str().str();
                 }
-                paths[i] = p.str().str();
                 ownedTemp[i] = paths[i];
             }
             llvm::LLVMContext lctx;
@@ -914,8 +984,7 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
 #else
                 constexpr bool kDisableLLVMVerify = true;
 #endif
-                lm = translateModuleToLLVMIR(*plan.mods[i], lctx,
-                                             "eco-part-" + std::to_string(i),
+                lm = translateModuleToLLVMIR(*plan.mods[i], lctx, moduleName,
                                              kDisableLLVMVerify);
                 plan.mods[i] = nullptr; // free this partition's MLIR now
             }
@@ -955,29 +1024,15 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
                 ++failures;
                 return;
             }
-            if (useCache && !cacheObjPath.empty()) {
-                std::string suffix = ".tmp." + std::to_string(pid) + "." +
-                                     std::to_string(i);
-                std::string tmpObj = cacheObjPath + suffix;
-                std::string tmpMeta = cacheMetaPath + suffix;
-                if (!llvm::sys::fs::copy_file(paths[i], tmpObj) &&
-                    writePartitionMeta(tmpMeta, info[i])) {
-                    if (!llvm::sys::fs::rename(tmpObj, cacheObjPath) &&
-                        !llvm::sys::fs::rename(tmpMeta, cacheMetaPath)) {
-                        // Point directly at the immutable cached object so the
-                        // whole-input manifest can reference it cleanly.
-                        llvm::sys::fs::remove(paths[i]);
-                        paths[i] = cacheObjPath;
-                        ownedTemp[i].clear();
-                    } else {
-                        llvm::sys::fs::remove(tmpObj);
-                        llvm::sys::fs::remove(tmpMeta);
-                    }
-                } else {
-                    llvm::sys::fs::remove(tmpObj);
-                    llvm::sys::fs::remove(tmpMeta);
-                }
-            }
+            // Published as soon as it is lowered (doc 11 §4.2): the key
+            // covers everything the object depends on, so it is valid even
+            // if another partition or the link fails.
+            if (store && key)
+                store->publishObject(*key, paths[i],
+                                     encodeUnitMeta(moduleName, info[i]));
+            reportLines[i] = moduleName + "\t" + outcome + "\t" +
+                             (key ? key->hex() : std::string("-")) + "\t" +
+                             std::to_string(secs(T0)) + "\n";
         });
     }
     {
@@ -993,48 +1048,38 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
     for (auto &f : ownedTemp)
         if (!f.empty())
             owned.push_back(std::move(f));
-    if (useCache && envOn("ECO_MLIR_SPLIT_STATS")) {
-        llvm::errs() << "[obj-cache] hits=" << cacheHits.load() << "/" << N
-                     << " dir=" << cacheDir << "\n";
+    {
+        std::string rep;
+        for (auto &l : reportLines)
+            rep += l;
+        reportObjCache(rep);
+    }
+    if (store) {
+        if (envOn("ECO_MLIR_SPLIT_STATS"))
+            llvm::errs() << "[obj-cache] hits=" << cacheHits.load() << "/" << N
+                         << " rejected=" << cacheRejected.load()
+                         << " dir=" << store->options().root << "\n";
     }
 
-    if (failures.load()) {
+    auto removeOwned = [&] {
         for (auto &f : owned)
             llvm::sys::fs::remove(f);
+    };
+    if (failures.load()) {
+        removeOwned();
         for (auto &e : errs)
             if (!e.empty())
                 return llvm::createStringError(std::errc::io_error, "%s",
                                                e.c_str());
     }
-    // An importer that could not fully inline a marked copy of a body its
-    // owner deleted would leave an undefined reference at link; name it here
-    // instead.
-    {
-        llvm::StringSet<> deleted;
-        for (auto &pi : info)
-            for (auto &d : pi.deletedLate)
-                deleted.insert(d);
-        for (auto &pi : info)
-            for (auto &sv : pi.markedSurvivors)
-                if (deleted.contains(sv)) {
-                    for (auto &f : owned)
-                        llvm::sys::fs::remove(f);
-                    return llvm::createStringError(
-                        std::errc::invalid_argument,
-                        "EcoSplit B4: partition %u kept a marked copy of '%s', "
-                        "whose owner deleted the body",
-                        pi.index, sv.c_str());
-                }
-    }
-    std::vector<GcLeafPartitionReport> reports;
-    reports.reserve(N);
-    for (auto &pi : info)
-        reports.push_back(std::move(pi.gcReport));
-    if (auto err = joinPartitionGcLeafReports(reports)) {
-        for (auto &f : owned)
-            llvm::sys::fs::remove(f);
+    // B4 and the gc-leaf join run over every partition's reports, reused or
+    // fresh, so a hit is checked exactly as a cold build would be.
+    if (auto err = checkPartitionReports(info)) {
+        removeOwned();
         return err;
     }
+    if (store)
+        store->prune();
     if (result) {
         result->objectFiles = std::move(paths);
         result->ownedTempFiles = std::move(owned);
@@ -1042,9 +1087,13 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
     return llvm::Error::success();
 }
 
-bool objCacheActive() { return objCacheActiveImpl(); }
+bool objCacheActive(const EcoBackendOptions &options) {
+    return objCacheActiveImpl(options);
+}
 
-std::string objCacheDir() { return objCacheDirImpl(); }
+std::string objCacheDir(const EcoBackendOptions &options) {
+    return objCacheDirImpl(options);
+}
 
 const std::string &backendProducerFingerprint() {
     return backendProducerFingerprintImpl();
@@ -1054,96 +1103,127 @@ std::string computeBackendManifestHash(llvm::StringRef inputBytes,
                                        bool objOnly, unsigned optLevel,
                                        unsigned splitCodegen,
                                        unsigned parallelOpt,
-                                       bool capClosedWorld) {
+                                       bool capClosedWorld,
+                                       const EcoBackendOptions &options) {
     llvm::SHA256 h;
     auto feed = [&](StringRef s) {
         h.update(s);
         h.update(StringRef("\0", 1));
     };
-    feed("eco-manifest-v1");
+    feed("eco-manifest-v2");
+    feed(artifact::kLayoutDir);
     feed(backendProducerFingerprintImpl());
     feed(objOnly ? "obj" : "exe");
     feed(std::to_string(optLevel));
     feed(std::to_string(splitCodegen));
     feed(std::to_string(parallelOpt));
     feed(capClosedWorld ? "1" : "0");
+    feedSemanticOptions(feed, options);
     h.update(inputBytes);
     return llvm::toHex(h.final(), /*LowerCase=*/true);
 }
 
+namespace {
+// A manifest's payload: whether its objects are partitions with side reports
+// (which a hit re-checks) or one whole-module object.
+constexpr const char *kManifestSplit = "split";
+constexpr const char *kManifestWhole = "whole";
+} // namespace
+
 bool lookupBackendManifest(llvm::StringRef manifestHash,
-                           std::vector<std::string> &objectFiles) {
-    if (!objCacheActiveImpl() || manifestHash.empty())
+                           std::vector<std::string> &objectFiles,
+                           const EcoBackendOptions &options) {
+    artifact::Store *store = processStore(options);
+    auto key = artifact::Key::parse(manifestHash);
+    if (!store || !key)
         return false;
-    std::string mpath = objCacheDirImpl() + "/m-" + manifestHash.str() + ".manifest";
-    std::ifstream in(mpath, std::ios::binary);
-    if (!in)
+    auto r = store->lookupManifest(*key);
+    if (auto *m = std::get_if<artifact::Miss>(&r)) {
+        reportObjCache(std::string("manifest\t") +
+                       artifact::missReasonName(m->reason) + "\t" +
+                       key->hex() + "\n");
         return false;
-    std::string magic;
-    if (!std::getline(in, magic) || magic != "eco-manifest-v1")
-        return false;
-    std::vector<std::string> objs;
-    std::string line;
-    while (std::getline(in, line)) {
-        if (line.empty())
-            continue;
-        if (!llvm::sys::fs::exists(line))
-            return false;
-        objs.push_back(std::move(line));
     }
-    if (objs.empty())
+    auto &hit = std::get<artifact::ManifestHit>(r);
+    auto reject = [&](StringRef why) {
+        for (auto &o : hit.objects)
+            llvm::sys::fs::remove(o.path);
+        store->purgeManifest(*key);
+        reportObjCache("manifest\trejected\t" + key->hex() + "\t" + why.str() +
+                       "\n");
         return false;
-    objectFiles = std::move(objs);
-    if (envOn("ECO_MLIR_SPLIT_STATS")) {
+    };
+    if (hit.payload == kManifestSplit) {
+        // Re-run the cross-partition checks over the stored side reports,
+        // as the build that published the manifest did.
+        std::vector<PartitionWorkerInfo> info(hit.objects.size());
+        for (size_t i = 0; i < hit.objects.size(); ++i) {
+            info[i].index = static_cast<unsigned>(i);
+            auto lists = artifact::decodeStringLists(hit.objects[i].payload, 6);
+            if (!lists || (*lists)[0].size() != 2 ||
+                (*lists)[0][0] != kUnitMetaTag ||
+                !decodeUnitMeta(hit.objects[i].payload, (*lists)[0][1], info[i]))
+                return reject("object payload is not a unit report");
+        }
+        if (auto err = checkPartitionReports(info))
+            return reject(llvm::toString(std::move(err)));
+    } else if (hit.payload != kManifestWhole) {
+        return reject("unknown manifest payload");
+    }
+    objectFiles.clear();
+    for (auto &o : hit.objects)
+        objectFiles.push_back(std::move(o.path));
+    reportObjCache("manifest\thit\t" + key->hex() + "\n");
+    if (envOn("ECO_MLIR_SPLIT_STATS"))
         llvm::errs() << "[manifest-cache] HIT objects=" << objectFiles.size()
                      << "\n";
-    }
     return true;
 }
 
 void storeBackendManifest(llvm::StringRef manifestHash,
-                          const std::vector<std::string> &objectFiles) {
-    if (!objCacheActiveImpl() || manifestHash.empty() || objectFiles.empty())
+                          const std::vector<std::string> &objectFiles,
+                          const EcoBackendOptions &options) {
+    artifact::Store *store = processStore(options);
+    auto key = artifact::Key::parse(manifestHash);
+    if (!store || !key || objectFiles.empty())
         return;
-    std::string dir = objCacheDirImpl();
-    llvm::sys::fs::create_directories(dir);
-    auto pid = llvm::sys::Process::getProcessId();
-    std::vector<std::string> stored;
-    stored.reserve(objectFiles.size());
-    for (size_t i = 0; i < objectFiles.size(); ++i) {
-        const std::string &src = objectFiles[i];
-        if (llvm::StringRef(src).starts_with(dir)) {
-            stored.push_back(src);
-        } else {
-            std::string dst = dir + "/s-" + manifestHash.str() + "-" +
-                              std::to_string(i) + ".o";
-            std::string tmp = dst + ".tmp." + std::to_string(pid);
-            if (!llvm::sys::fs::copy_file(src, tmp) &&
-                !llvm::sys::fs::rename(tmp, dst)) {
-                stored.push_back(dst);
-            } else {
-                llvm::sys::fs::remove(tmp);
-                return;
-            }
+    std::vector<artifact::Key> keys;
+    keys.reserve(objectFiles.size());
+    size_t known = 0;
+    for (const auto &path : objectFiles) {
+        if (auto k = store->keyOfPath(path)) {
+            keys.push_back(*k);
+            ++known;
+            continue;
         }
-    }
-    std::string mpath = dir + "/m-" + manifestHash.str() + ".manifest";
-    std::string mtmp = mpath + ".tmp." + std::to_string(pid);
-    {
-        std::ofstream out(mtmp, std::ios::binary | std::ios::trunc);
-        if (!out)
+        // An object the store did not make (the whole-module path, possibly
+        // split by `llvm::SplitModule`): store it under the hash of its
+        // content.
+        auto buf = llvm::MemoryBuffer::getFile(path, /*IsText=*/false,
+                                               /*RequiresNullTerminator=*/false);
+        if (!buf)
             return;
-        out << "eco-manifest-v1\n";
-        for (const auto &p : stored)
-            out << p << '\n';
-        if (!out.good()) {
-            out.close();
-            llvm::sys::fs::remove(mtmp);
+        auto k = artifact::Key::sha256Of("eco-whole-object-v1\n" +
+                                         (*buf)->getBuffer().str());
+        if (!store->publishObject(
+                k, path, artifact::encodeStringLists({{kWholeObjectTag}})))
             return;
-        }
+        keys.push_back(k);
     }
-    if (llvm::sys::fs::rename(mtmp, mpath))
-        llvm::sys::fs::remove(mtmp);
+    // A manifest mixes no kinds: every object is a partition or none is.
+    if (known != 0 && known != keys.size())
+        return;
+    store->publishManifest(*key, keys,
+                           known != 0 ? kManifestSplit : kManifestWhole);
+    store->prune();
+}
+
+void purgeBackendManifest(llvm::StringRef manifestHash,
+                          const EcoBackendOptions &options) {
+    artifact::Store *store = processStore(options);
+    auto key = artifact::Key::parse(manifestHash);
+    if (store && key)
+        store->purgeManifest(*key);
 }
 
 } // namespace eco

@@ -26,15 +26,15 @@
 //
 // A *leaf import copy* (plan 08, option P) is an `available_externally` clone
 // of a function owned elsewhere that is stamped `gc-leaf-function`, is not a
-// `$cap`, and has at most K MLIR operations, where K comes from
-// `ECO_SPLIT_IMPORT_LEAF_MAX_OPS` (default 128; 0 turns them off). They are
+// `$cap`, and has at most K MLIR operations, where K is the job's
+// `options.splitImportLeafMaxOps` (default 128; 0 turns them off). They are
 // made only under parallel-opt `cgu`, for every such function reachable
 // through direct calls from the partition's own definitions or copies. Unlike
 // `$cap` copies they survive the prepass and RS4GC, which gives them no
 // statepoint, so the -O2 inliner can inline them; the rest are discarded and
 // never emitted. Under `cgu` the backend also keeps a `$cap` import copy
-// stamped `gc-leaf-function` the same way, unless
-// `ECO_SPLIT_KEEP_LEAF_CAP_COPIES` is `0`.
+// stamped `gc-leaf-function` the same way, unless the job's
+// `options.splitKeepLeafCapCopies` is false.
 //
 // A *solo callee* is a GC-free function other than `main` with exactly one
 // direct call site in the module, no address taken and no reference from a
@@ -42,8 +42,8 @@
 // any size, as the last use of a local function; in a partition it is often
 // exported, which loses that bonus. So under `cgu` every definition of a solo
 // callee, owned or copied, carries `function-inline-threshold`, 15225 by
-// default (LLVM's 225 plus its 15,000 bonus), from
-// `ECO_SPLIT_SOLO_INLINE_THRESHOLD`; 0 turns the stamp off.
+// default (LLVM's 225 plus its 15,000 bonus), from the job's
+// `options.splitSoloInlineThreshold`; 0 turns the stamp off.
 //
 // The backend's capacity-check hoisting reads the `eco-cap-*` function
 // attributes of callees, and a declaration or import copy missing one of its
@@ -110,12 +110,25 @@ unsigned mlirSplitPartitionCount(mlir::ModuleOp module,
 llvm::Error lowerMlirSplit(mlir::ModuleOp module, const EcoBackendJob &base,
                            unsigned numPartitions, EcoBackendResult *result);
 
-// Returns whether the content-addressed backend `.o` and manifest cache is
-// active (off when ECO_OBJ_CACHE=0 or diagnostic/census env switches are set).
-bool objCacheActive();
+// The backend object cache. Objects, their side reports and whole-input
+// manifests live in the verified store `EcoArtifactCache.h` describes, under
+// `objCacheDir()`. Every hit is checksum-verified and leased into a private
+// path; a corrupt, torn or old-format entry is a miss and is removed; and
+// nothing a cache operation does can fail a build that would succeed
+// without it.
 
-// Returns the directory storing cached `.o`, `.meta`, and `.manifest` files.
-std::string objCacheDir();
+// Returns whether the backend object and manifest cache is active for a job
+// with `options`: not when `options.cache.enabled` is false or the legacy
+// off switch `ECO_OBJ_CACHE` is `0`, nor when a diagnostic or census switch
+// needs the backend passes to run.
+bool objCacheActive(const EcoBackendOptions &options = {});
+
+// Returns the store root for `options`: `options.cache.directory`, else
+// `ECO_OBJ_CACHE_DIR`, else `~/.cache/eco/obj`, else a directory under the
+// system temporary directory. Least-recently-used eviction keeps it under
+// `options.cache.maxBytes` (as first opened in this process). Neither the
+// location nor the budget is part of any key.
+std::string objCacheDir(const EcoBackendOptions &options = {});
 
 // Returns a stable producer fingerprint covering the running compiler binary's
 // path/size/mtime, full target triple, target CPU/features, macOS floor, and
@@ -123,24 +136,39 @@ std::string objCacheDir();
 const std::string &backendProducerFingerprint();
 
 // Computes a whole-input manifest hash from raw MLIR input bytes plus backend
-// lowering parameters and producer fingerprint.
+// lowering parameters, the semantic (split) fields of `options`, the store
+// layout and the producer fingerprint.
 std::string computeBackendManifestHash(llvm::StringRef inputBytes,
                                        bool objOnly, unsigned optLevel,
                                        unsigned splitCodegen,
                                        unsigned parallelOpt,
-                                       bool capClosedWorld);
+                                       bool capClosedWorld,
+                                       const EcoBackendOptions &options = {});
 
-// Probes the whole-input backend manifest cache. On hit, fills `objectFiles`
-// with existing cached `.o` paths and returns true (letting the caller skip
-// MLIRContext creation, parsing, all MLIR passes, and EcoSplit).
+// Probes the whole-input backend manifest cache. On a hit, fills
+// `objectFiles` with this process's verified private links to the cached
+// objects, in link order, and returns true, letting the caller skip
+// MLIRContext creation, parsing, all MLIR passes and EcoSplit. A split
+// manifest's objects must also pass B4 and the gc-leaf join again, from
+// their stored side reports. The caller may remove the paths after linking;
+// any it leaves go when the process exits. If the link of a hit fails, the
+// caller should call `purgeBackendManifest` and rebuild once without it.
 bool lookupBackendManifest(llvm::StringRef manifestHash,
-                           std::vector<std::string> &objectFiles);
+                           std::vector<std::string> &objectFiles,
+                           const EcoBackendOptions &options = {});
 
-// Atomically publishes a whole-input manifest mapping `manifestHash` to the
-// ordered list of cached `.o` paths (caching any `.o` file not already inside
-// `objCacheDir()` first).
+// Publishes a whole-input manifest mapping `manifestHash` to the ordered
+// objects `objectFiles`, which are either all paths `lowerMlirSplit` returned
+// (already in the store) or all whole-module objects, which are stored first
+// under the hash of their content. Failures leave the cache without the
+// manifest and are otherwise ignored.
 void storeBackendManifest(llvm::StringRef manifestHash,
-                          const std::vector<std::string> &objectFiles);
+                          const std::vector<std::string> &objectFiles,
+                          const EcoBackendOptions &options = {});
+
+// Removes the manifest for `manifestHash`, if any.
+void purgeBackendManifest(llvm::StringRef manifestHash,
+                          const EcoBackendOptions &options = {});
 
 } // namespace eco
 
