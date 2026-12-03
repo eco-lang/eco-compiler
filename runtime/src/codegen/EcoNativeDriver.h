@@ -59,6 +59,7 @@ struct EcoNativeOptions {
 
     // Use the clang driver instead of the direct Darwin linker.
     bool darwinUseClang = false;
+
     // The LLVM optimization level, 0 to 3. A value above 3 is treated as 3.
     unsigned optLevel = 2;
 

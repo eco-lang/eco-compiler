@@ -715,7 +715,7 @@ int main(int argc, char **argv) {
         }
         int rc;
         {
-            eco::LoweringStats::Scope scope(stats, "Link (clang++ driver)");
+            eco::LoweringStats::Scope scope(stats, "Link (system ld)");
             rc = linkExecutable(inputFilename, output);
         }
         if (printStats) {
@@ -818,7 +818,7 @@ int main(int argc, char **argv) {
                     rc = eco::relocatableLink(cachedObjs, output);
                 }
             } else {
-                eco::LoweringStats::Scope scope(stats, "Link (clang++ driver)");
+                eco::LoweringStats::Scope scope(stats, "Link (system ld)");
                 rc = linkExecutable(cachedObjs, output);
             }
             for (const auto &path : cachedObjs) { llvm::sys::fs::remove(path); }
@@ -968,7 +968,7 @@ int main(int argc, char **argv) {
                          .starts_with(eco::objCacheDir(backendOptions())))
                     llvm::sys::fs::remove(job.objectFilePath);
             } else {
-                eco::LoweringStats::Scope scope(stats, "Link (clang++ driver)");
+                eco::LoweringStats::Scope scope(stats, "Link (system ld)");
                 rc = linkExecutable(backendResult.objectFiles, output);
                 if (!tempObjFile.empty())
                     llvm::sys::fs::remove(tempObjFile);
@@ -1202,7 +1202,7 @@ int main(int argc, char **argv) {
 
     int rc;
     {
-        eco::LoweringStats::Scope scope(stats, "Link (clang++ driver)");
+        eco::LoweringStats::Scope scope(stats, "Link (system ld)");
         rc = linkExecutable(backendResult.objectFiles, output);
     }
 

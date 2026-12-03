@@ -19,3 +19,15 @@ link-phase evidence and stackmap/PIE/output-profile correctness.
 Required gates: option precedence/hash regressions, source-cache stability, corrupt/stale signature
 misses, guest arguments/status, all output profiles, bootstrap Stage 4b/8c, elm-tests, full E2E and
 cache-enabled/disabled byte parity. Build and benchmark commands use the shared locked-build gate.
+
+
+The previous whole-MLIR signature records source timestamps and dependency versions, but neither
+compiler-content identity nor MLIR integrity. It cannot reject same-timestamp input replacement or
+corrupted MLIR reliably, so this implementation removes its reuse path. This is a correctness fix
+with an expected warm no-op frontend cost, not a claimed latency win. Reintroducing it requires a
+complete content/producer/dependency proof and atomic artifact-plus-signature publication.
+
+The native bridge preserves all guest exit statuses through a private readiness file. The child
+publishes readiness only after compilation/materialization/initialization succeeds and immediately
+before guest entry, so exit code 255 is not repurposed as a compiler error. The parent owns and
+removes the unique file. No second mutator, fork, or global mutable compiler policy is introduced.
