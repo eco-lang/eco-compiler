@@ -85,6 +85,21 @@ for n in split many; do
     fi
 done
 
+# A whole-input manifest cannot identify custom --internalize-keep root sets.
+# In particular, never let the new unsplit-object publication path cache one
+# custom root set and silently hand it to another invocation.
+d="$WORK/custom-roots-cache"
+mkdir -p "$d"
+rc=0
+ECO_REPORT_OBJ_CACHE="$d/report.tsv" "$DRIVER" "$ROOT/test/codegen/order_from_sign.mlir" \
+    --emit=obj --internalize-keep=eco_main,__eco_init_globals --split-codegen=1 \
+    --object-cache=true --object-cache-directory="$d/store" -o "$d/roots.o" \
+    > "$d/lower.log" 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && ! grep -q '^manifest' "$d/report.tsv" 2>/dev/null; then
+    result custom-roots-cache 0 1 "custom roots bypass unkeyed whole-input manifests"
+else
+    result custom-roots-cache 0 0 "exit $rc or manifest reuse enabled without root-set key"
+fi
 if [ "$failed" -ne 0 ]; then
     echo "driver-cli: $failed FAILED"
     exit 1
