@@ -23,6 +23,7 @@ import Array
 import Compiler.Config as Config
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as IdentityRegistry
 import Compiler.MonoOpt.InlineSimplify as InlineSimplify
 import Data.BitSet as BitSet
 import Dict
@@ -100,6 +101,8 @@ testGraph =
                     , Just ( Mono.Global seqDict "member", ty )
                     ]
             , countByGlobal = Kv.empty
+            , creationKeys = Array.empty
+            , identityTables = IdentityRegistry.emptyRegistry.identityTables
             }
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = 0

@@ -10,7 +10,7 @@ The expectation compiles a program with `TestLogic.TestPipeline.runToMlir` and
 reads both the monomorphized graph MLIR was generated from and the MLIR. For
 each function node of the graph (a `MonoTailFunc`, or a `MonoDefine` whose
 expression is a closure) it finds the top-level `func.func` generated for it,
-the one whose `sym_name` ends in `_$_<SpecId>`, and checks its
+the one named by the registry's explicit stable identity map, and checks its
 `function_type`:
 
   - when the function has as many inputs as the node has parameters, every
@@ -35,6 +35,7 @@ and SSA values inside function bodies.
 import Array
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
+import Compiler.StableIdentity as Identity
 import Dict
 import Expect exposing (Expectation)
 import Hash
@@ -72,18 +73,11 @@ function in `mlirModule`.
 checkCEcoValueLowering : Mono.MonoGraph -> MlirModule -> List Violation
 checkCEcoValueLowering (Mono.MonoGraph data) mlirModule =
     let
+        symbolsByName = Identity.build data.registry |> Dict.toList |> List.map (\( sid, identity ) -> ( identity.symbol, sid )) |> Dict.fromList
         funcsBySpec =
             findSymbolOps mlirModule
                 |> List.filter (\( _, op ) -> op.name == "func.func")
-                |> List.filterMap
-                    (\( name, op ) ->
-                        case String.split "_$_" name |> List.reverse of
-                            last :: _ :: _ ->
-                                String.toInt last |> Maybe.map (\specId -> ( specId, op ))
-
-                            _ ->
-                                Nothing
-                    )
+                |> List.filterMap (\( name, op ) -> Dict.get name symbolsByName |> Maybe.map (\sid -> ( sid, op )))
                 |> Dict.fromList
     in
     Array.toIndexedList data.nodes

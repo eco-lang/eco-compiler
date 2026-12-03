@@ -12,8 +12,7 @@ The fixture is that catalogue: the programs built by the case modules that
 An _extern placeholder_ and a _base name_ are as
 `TestLogic.Generate.CodeGen.CallTargetValidity` defines them. In short, an
 extern placeholder is the `func.func` generated for a `MonoExtern` node of the
-monomorphized graph, and the base name of a symbol is the part before its last
-`_$_`, or the whole symbol when it has none.
+monomorphized graph, and its base identity is the package-qualified source global retained in the registry.
 
 What the tests establish, for each program, through
 `TestLogic.Generate.CodeGen.CallTargetValidity.expectCallTargetValidity`:

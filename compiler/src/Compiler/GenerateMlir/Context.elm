@@ -1,12 +1,14 @@
 module Compiler.GenerateMlir.Context exposing
     ( Context, FuncSignature, PendingLambda, TypeRegistry, VarInfo
+    , withIdentityGraph, lambdaIdentityName, freshTailIdentity, identityForName
     , initContext, withInlineBodies, withEcoConfig, withCtorBySpec, withMapTemplates, withEntryMain, withFlagsSchema
     , freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, ctxForSiblingRegion, ctxAfterBranchOp
     , getOrCreateTypeIdForMonoType, registerKernelCall
     , buildSignatures, signatureOf, kernelFuncSignatureFromType
     , KernelDeclInfo
     , registerKernelInstance
-    , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref(..), withArity0BySpec, withCtorCensus, withReprInfo, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted, withHashedPromoted
+    , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref(..), withArity0BySpec, withCtorCensus, withReprInfo, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted
+    , withHashedPromoted
     )
 
 {-| MLIR code generation is a pure fold over each function's expression
@@ -54,6 +56,7 @@ type before the type itself.
 
 # Building a context
 
+@docs withIdentityGraph, lambdaIdentityName, freshTailIdentity, identityForName
 @docs initContext, withInlineBodies, withEcoConfig, withCtorBySpec, withMapTemplates, withEntryMain, withFlagsSchema
 
 
@@ -90,15 +93,17 @@ type before the type itself.
 
 import Array exposing (Array)
 import Compiler.Config as Config
+import Compiler.Core.Name as Name
 import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.HashedSpine as HashedSpine
-import Compiler.Core.Name as Name
 import Compiler.GenerateMlir.KernelAbi as KernelAbi
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
 import Compiler.MonoOpt.MapTemplate as MapTemplate
+import Compiler.StableIdentity as StableIdentity
 import Dict
 import Hash
 import Kv exposing (Kv)
@@ -177,7 +182,7 @@ type alias SretInfo =
 {-| What a reference to an arity-0 spec emits in place of a call.
 
 `NullWordRef` is the null word of the nullary constructor of a nullable type
-(HEAP_085); `NullConsRef` the tag of a nullary constructor or enum that is a
+(HEAP\_085); `NullConsRef` the tag of a nullary constructor or enum that is a
 null-cons constant; `ConstCtorRef` marks a nullary constructor that is a
 well-known constant (`Nothing`); `ConstThunkRef` carries the body of a
 constant thunk. A spec that several apply to gets the first in that order.
@@ -309,6 +314,12 @@ of any other module is an ordinary top-level value.
 type alias Context =
     { nextVar : Int
     , nextOpId : Int
+    , stableSymbols : StableIdentity.SymbolTable
+    , lambdaIdentities : Kv Mono.LambdaId String
+    , lambdaDefinitions : Kv Mono.LambdaId ( String, Mono.MonoExpr )
+    , privateIdentities : Dict.Dict String StableIdentity.Identity
+    , identityCollisionKeys : Dict.Dict String String
+    , nextPrivateOrdinal : Int
     , registry : Mono.SpecializationRegistry
     , pendingLambdas : List PendingLambda
     , pendingFuncOps : List MlirOp
@@ -350,7 +361,7 @@ constructors of each custom type, so that their field types are registered
 too.
 
 `printShapes` and `erasedKeys` are the graph's `repr` tables from
-`EraseWrappers` (MONO_031): the constructors of the types as they were before
+`EraseWrappers` (MONO\_031): the constructors of the types as they were before
 erasure, and the types it erased. The debug type graph describes a type by
 `printShapes` first, so that a `Debug.toString` type from before erasure
 (`CallInfo.printType`) is described in full, and an erased type as a wrapper.
@@ -395,8 +406,18 @@ Every other table is empty, `ecoConfig` is `Config.default` and
 -}
 initContext : Mono.SpecializationRegistry -> Array (Maybe FuncSignature) -> Mono.LayoutMap (List Mono.CtorShape) -> Context
 initContext registry signatures initialCtorShapes =
+    let
+        stableSymbols =
+            StableIdentity.build registry
+    in
     { nextVar = 0
     , nextOpId = 0
+    , stableSymbols = stableSymbols
+    , lambdaIdentities = Kv.empty
+    , lambdaDefinitions = Kv.empty
+    , privateIdentities = Dict.fromList (List.map (\i -> ( i.symbol, i )) (Dict.values stableSymbols))
+    , identityCollisionKeys = Dict.fromList (List.map (\i -> ( i.symbol, i.key )) (Dict.values stableSymbols))
+    , nextPrivateOrdinal = 0
     , registry = registry
     , pendingLambdas = []
     , pendingFuncOps = []
@@ -431,6 +452,116 @@ initContext registry signatures initialCtorShapes =
     , nullable = Mono.layoutMapEmpty
     , tagged = Mono.layoutMapEmpty
     }
+
+
+{-| Installs whole-graph lambda identities before any forward reference is emitted.
+A lambda's dense id is a lookup handle; its key is its enclosing specialization
+symbol and deterministic definition-local traversal ordinal.
+-}
+withIdentityGraph : Mono.MonoGraph -> Context -> Context
+withIdentityGraph (Mono.MonoGraph graph) ctx =
+    let
+        visit owner work ordinal c =
+            case work of
+                [] -> c
+                expr :: rest ->
+                    let
+                        ( nextOrdinal, c1 ) =
+                            case expr of
+                                Mono.MonoClosure info _ _ ->
+                                    case Kv.get info.lambdaId c.lambdaDefinitions of
+                                        Just ( previousOwner, previousExpr ) ->
+                                            if previousOwner == owner.symbol && previousExpr == expr then
+                                                ( ordinal, c )
+
+                                            else
+                                                crash "A lambda id has multiple stable owners or bodies"
+
+                                        Nothing ->
+                                            let
+                                                ( identity, seen ) =
+                                                    StableIdentity.derived "lambda" owner ordinal c.identityCollisionKeys
+                                            in
+                                            ( ordinal + 1
+                                            , { c
+                                                | lambdaIdentities = Kv.insert info.lambdaId identity.symbol c.lambdaIdentities
+                                                , lambdaDefinitions = Kv.insert info.lambdaId ( owner.symbol, expr ) c.lambdaDefinitions
+                                                , privateIdentities = Dict.insert identity.symbol identity c.privateIdentities
+                                                , identityCollisionKeys = seen
+                                              }
+                                            )
+
+                                _ ->
+                                    ( ordinal, c )
+                    in
+                    visit owner (Traverse.childrenOf expr ++ rest) nextOrdinal c1
+
+        body node =
+            case node of
+                Mono.MonoDefine expr _ ->
+                    Just expr
+
+                Mono.MonoTailFunc _ expr _ ->
+                    Just expr
+
+                Mono.MonoPortIncoming expr _ ->
+                    Just expr
+
+                Mono.MonoPortOutgoing expr _ ->
+                    Just expr
+
+                _ ->
+                    Nothing
+    in
+    Array.toIndexedList graph.nodes
+        |> List.foldl
+            (\( sid, entry ) c ->
+                case entry |> Maybe.andThen body of
+                    Just expr ->
+                        visit (StableIdentity.identityFor c.stableSymbols sid) [ expr ] 0 c
+
+                    Nothing ->
+                        c
+            )
+            ctx
+
+
+{-| Returns the precomputed external name of a lambda, including forward refs.
+-}
+lambdaIdentityName : Context -> Mono.LambdaId -> String
+lambdaIdentityName ctx lambda =
+    case Kv.get lambda ctx.lambdaIdentities of
+        Just name ->
+            name
+
+        Nothing ->
+            crash "Missing stable lambda identity; install withIdentityGraph at codegen entry"
+
+
+{-| Allocates a local tail name under the stable enclosing function.
+-}
+freshTailIdentity : Context -> ( String, Context )
+freshTailIdentity ctx =
+    let
+        owner =
+            identityForName ctx ctx.currentFuncName
+
+        ( identity, seen ) =
+            StableIdentity.derived "tail" owner ctx.nextPrivateOrdinal ctx.identityCollisionKeys
+    in
+    ( identity.symbol, { ctx | nextPrivateOrdinal = ctx.nextPrivateOrdinal + 1, identityCollisionKeys = seen, privateIdentities = Dict.insert identity.symbol identity ctx.privateIdentities } )
+
+
+{-| The explicit source identity of a function currently being emitted.
+-}
+identityForName : Context -> String -> StableIdentity.Identity
+identityForName ctx name =
+    case Dict.get name ctx.privateIdentities of
+        Just identity ->
+            identity
+
+        Nothing ->
+            crash ("Missing source ownership for " ++ name)
 
 
 {-| Returns the context with the table of inlinable function bodies
@@ -474,7 +605,7 @@ withEcoConfig cfg ctx =
 
 
 {-| Returns the context with the program's flags descriptor, `Mono.flagsSchema`,
-installed (PORT_009).
+installed (PORT\_009).
 -}
 withFlagsSchema : String -> Context -> Context
 withFlagsSchema schema ctx =
@@ -572,7 +703,7 @@ erasableOf repr =
 
 
 {-| Returns the declaration index and form of the constructor `ctorName` of `t`
-when `t` is a tagged union (`Compiler.MonoOpt.TaggedUnions`, HEAP_086), and
+when `t` is a tagged union (`Compiler.MonoOpt.TaggedUnions`, HEAP\_086), and
 `Nothing` otherwise.
 -}
 tagFormOf : Context -> Mono.MonoType -> Name.Name -> Maybe ( Int, Mono.TagForm )
@@ -600,7 +731,7 @@ tagFormOf ctx t ctorName =
             Nothing
 
 
-{-| Returns whether `t` is a tagged union (HEAP_086).
+{-| Returns whether `t` is a tagged union (HEAP\_086).
 -}
 isTagged : Context -> Mono.MonoType -> Bool
 isTagged ctx t =
@@ -613,7 +744,7 @@ isTagged ctx t =
 
 
 {-| Returns the constructor forms of the type `printType` of the debug type graph
-when its erased form is a tagged union (HEAP_086), as `nullableOfPrintType`
+when its erased form is a tagged union (HEAP\_086), as `nullableOfPrintType`
 does for nullable types (and, as there, `Nothing` for an erased wrapper).
 -}
 taggedOfPrintType : TypeRegistry -> Mono.MonoType -> Maybe (List ( Name.Name, Mono.TagForm ))
@@ -653,7 +784,7 @@ nullableOfPrintType reg printType =
 
 
 {-| Returns how the type `t` is represented when `NullableMaybe` made it
-nullable (REP_CONSTANT_003), and `Nothing` otherwise.
+nullable (REP\_CONSTANT\_003), and `Nothing` otherwise.
 -}
 nullableInfo : Context -> Mono.MonoType -> Maybe Mono.NullableInfo
 nullableInfo ctx t =

@@ -89,6 +89,7 @@ import Compiler.Monomorphize.Solver.Zonk as Zonk
 import Compiler.Monomorphize.State as State
 import Compiler.PreMono.AssignMVarIds as AssignMVarIds
 import Compiler.PreMono.EntryPrep as EntryPrep
+import Compiler.StableIdentity as StableIdentity
 import Compiler.Type.State.IO as IO
 import Compiler.Type.UnionFind as UF
 import Data.BitSet as BitSet
@@ -3538,7 +3539,12 @@ initState lssConfig limits currentModule nodes annotations globalTypeEnv mvarSta
     , globalIds = seeded.globalIds
     , lssSignatures = Array.empty
     , lssInProgress = BitSet.empty
-    , lssMemberTable = Engine.emptyMemberTable
+    , lssMemberTable =
+        let
+            table =
+                Engine.emptyMemberTable
+        in
+        { table | identityTables = { sources = StableIdentity.sourceTable nodes, members = Dict.empty, families = Dict.empty, instances = Dict.empty, lambdas = Kv.empty } }
     , nextMemberId = Id.toComparable mvarState.nextLam
     , lssStats = Engine.emptyLssStats
     , monoMemo = Engine.emptyMonoMemo
@@ -4517,7 +4523,7 @@ assembleRawGraph s mainSpecId flagsDecoderSpecId flagsSchemaStr =
     in
     Mono.MonoGraph
         { nodes = nodesArray
-        , registry = { nextId = nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = s.registry.reverseMapping, countByGlobal = Kv.empty }
+        , registry = { nextId = nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = s.registry.reverseMapping, countByGlobal = Kv.empty, creationKeys = s.registry.creationKeys, identityTables = s.lssMemberTable.identityTables }
         , main = Mono.StaticMain mainSpecId
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = s.lambdaCounter

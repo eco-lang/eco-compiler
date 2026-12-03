@@ -24,7 +24,7 @@ Among what is not tested:
 
   - `CEcoValue` variables nested inside other types, SSA values inside
     function bodies, and nodes whose function is not generated under its
-    `_$_<SpecId>` name; `CEcoValueLowering` lists the exact limits.
+    stable registry identity; `CEcoValueLowering` lists the exact limits.
 
 -}
 

@@ -57,7 +57,9 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as IdentityRegistry
 import Compiler.MonoOpt.CafHoist as CafHoist
+import Compiler.StableIdentity as StableIdentity
 import Data.BitSet as BitSet
 import Dict
 import Expect
@@ -70,7 +72,65 @@ import Test exposing (Test)
 suite : Test
 suite =
     Test.describe "CafHoist"
-        [ Test.test "closed call is hoisted; duplicate site dedupes; scalar site excluded" <|
+        [ Test.test "synthetic hoists retain explicit owner provenance after graph reconstruction" <|
+            \_ ->
+                let
+                    ( Mono.MonoGraph graph, _ ) =
+                        CafHoist.run { minNodes = 3, maxHoists = 100 } testGraph
+
+                    symbols =
+                        StableIdentity.build graph.registry
+
+                    hoisted =
+                        StableIdentity.identityFor symbols 3
+                in
+                Expect.equal ( StableIdentity.unitId (Mono.Global (ModuleName.Canonical ( "eco", "hoisted" ) "CafHoist") "$shared"), "eco/hoisted", ( "CafHoist", 4 ) ) ( hoisted.unit, hoisted.package, ( hoisted.moduleName, Dict.size symbols ) )
+        , Test.test "early identical shared hoist does not change its external identity or ownership" <|
+            \_ ->
+                let
+                    (Mono.MonoGraph base) =
+                        testGraph
+
+                    registry =
+                        base.registry
+
+                    extra =
+                        Mono.Global home "aaaIndependent"
+
+                    inserted =
+                        Mono.MonoGraph
+                            { base
+                                | nodes = Array.append (Array.fromList [ Just (funcNode 99 "new" closedCall) ]) base.nodes
+                                , registry =
+                                    { registry
+                                        | nextId = registry.nextId + 1
+                                        , reverseMapping = Array.append (Array.fromList [ Just ( extra, fnTy ) ]) registry.reverseMapping
+                                        , creationKeys = Array.append (Array.fromList [ Just (Mono.IdentityParts [ Mono.IdentityAtom "spec", Mono.IdentityGlobal extra, Mono.IdentityType fnTy ]) ]) registry.creationKeys
+                                    }
+                            }
+
+                    ( Mono.MonoGraph before, _ ) =
+                        CafHoist.run { minNodes = 3, maxHoists = 100 } testGraph
+
+                    ( Mono.MonoGraph after, _ ) =
+                        CafHoist.run { minNodes = 3, maxHoists = 100 } inserted
+                in
+                Expect.equal (StableIdentity.identityFor (StableIdentity.build before.registry) 3) (StableIdentity.identityFor (StableIdentity.build after.registry) 4)
+        , Test.test "shared closure-free CAF resolves its non-spec fast lambda evaluator" <|
+            \_ ->
+                let
+                    (Mono.MonoGraph base) = testGraph
+                    lambda = Mono.AnonymousLambda home 0
+                    info0 = Mono.defaultCallInfo
+                    info = { info0 | fastEvaluator = Just lambda }
+                    fastCall = case closedCall of
+                        Mono.MonoCall region fn args tipe _ -> Mono.MonoCall region fn args tipe info
+                        other -> other
+                    graph = Mono.MonoGraph { base | nodes = Array.fromList [ Just (funcNode 0 "x" fastCall), Array.get 1 base.nodes |> Maybe.andThen identity, Array.get 2 base.nodes |> Maybe.andThen identity ] }
+                    ( Mono.MonoGraph result, _ ) = CafHoist.run { minNodes = 3, maxHoists = 100 } graph
+                    symbols = StableIdentity.build result.registry
+                in Expect.equal True (String.startsWith "eco_spec_" (StableIdentity.identityFor symbols 3).symbol)
+        , Test.test "closed call is hoisted; duplicate site dedupes; scalar site excluded" <|
             \_ ->
                 let
                     ( Mono.MonoGraph g1, stats ) =
@@ -289,6 +349,8 @@ testGraph =
                     , Just ( Mono.Global home "n", fnTy )
                     ]
             , countByGlobal = Kv.empty
+            , creationKeys = Array.fromList (List.map (\name -> Just (Mono.IdentityParts [ Mono.IdentityAtom "spec", Mono.IdentityGlobal (Mono.Global home name), Mono.IdentityType fnTy ])) [ "f", "h", "n" ])
+            , identityTables = IdentityRegistry.emptyRegistry.identityTables
             }
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = 3
@@ -421,6 +483,8 @@ debugGraph =
                 , reverseMapping =
                     Array.fromList (List.map (\n -> Just ( Mono.Global home n, fnTy )) names)
                 , countByGlobal = Kv.empty
+                , creationKeys = Array.fromList (List.map (\name -> Just (Mono.IdentityParts [ Mono.IdentityAtom "spec", Mono.IdentityGlobal (Mono.Global home name), Mono.IdentityType fnTy ])) names)
+                , identityTables = IdentityRegistry.emptyRegistry.identityTables
                 }
             , nextLambdaIndex = 17
         }

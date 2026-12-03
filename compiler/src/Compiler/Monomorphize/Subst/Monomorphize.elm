@@ -50,6 +50,7 @@ import Compiler.Monomorphize.State as State exposing (WorkItem(..))
 import Compiler.Monomorphize.Subst.Specialize as Specialize
 import Compiler.Monomorphize.TypeSubst as TypeSubst
 import Compiler.PreMono.EntryPrep as EntryPrep
+import Compiler.StableIdentity as StableIdentity
 import Data.BitSet as BitSet
 import Data.Map as DMap
 import Dict
@@ -102,8 +103,20 @@ created before draining starts and are never checked against the limits.
 monomorphizeFromEntryWith : Config.SpecLimits -> Maybe EntryPrep.FlagsDecoder -> TOpt.Global -> Can.Type TypeIds.MVarId -> TypeEnv.GlobalTypeEnv -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> TOpt.AnnotationsByGlobal TypeIds.MVarId -> State.MVarEnv -> Result String Mono.MonoGraph
 monomorphizeFromEntryWith limits maybeFlags mainGlobal mainType globalTypeEnv nodes annotations mvarEnv =
     let
-        ( stateWithMain, mainSpecIdVal ) =
+        ( initialState, mainSpecIdVal ) =
             initSpecialization mainGlobal mainType globalTypeEnv nodes annotations mvarEnv
+
+        accum0 =
+            initialState.accum
+
+        registry0 =
+            accum0.registry
+
+        tables0 =
+            registry0.identityTables
+
+        stateWithMain =
+            { initialState | accum = { accum0 | registry = { registry0 | identityTables = { tables0 | sources = StableIdentity.sourceTable nodes } } } }
 
         flagsSchemaStr =
             case maybeFlags of
@@ -277,7 +290,7 @@ assembleRawGraphFrom finalAccum lambdaCounter mainSpecIdVal flagsDecoderSpecId f
     in
     Mono.MonoGraph
         { nodes = nodesArray
-        , registry = { nextId = finalAccum.registry.nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = finalAccum.registry.reverseMapping, countByGlobal = Kv.empty }
+        , registry = { nextId = finalAccum.registry.nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = finalAccum.registry.reverseMapping, countByGlobal = Kv.empty, creationKeys = finalAccum.registry.creationKeys, identityTables = finalAccum.registry.identityTables }
         , main = mainInfo
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = lambdaCounter

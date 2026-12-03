@@ -102,7 +102,6 @@ import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.HashedSpine as HashedSpine
 import Compiler.GenerateMlir.Intrinsics as Intrinsics
 import Compiler.GenerateMlir.KernelAbi as KernelAbi
-import Compiler.GenerateMlir.Names as Names
 import Compiler.GenerateMlir.Ops as Ops
 import Compiler.GenerateMlir.Patterns as Patterns
 import Compiler.GenerateMlir.Types as Types
@@ -114,6 +113,7 @@ import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source.StringLiteral as StringLiteral
 import Compiler.LocalOpt.Typed.DecisionTree as DT
+import Compiler.StableIdentity as StableIdentity
 import Data.NonEmptyList as NE
 import Dict
 import Hash exposing (Hashed)
@@ -340,25 +340,18 @@ fastRefBaseName : Ctx.Context -> FastRef -> String
 fastRefBaseName ctx ( lambdaId, maybeSpec ) =
     case maybeSpec of
         Just specId ->
-            specIdToFuncName ctx.registry specId
+            specIdToFuncName ctx specId
 
         Nothing ->
-            lambdaIdToString lambdaId
+            lambdaIdToString ctx lambdaId
 
 
-{-| Returns the MLIR function name of a specialization: the global's mangled
-home and name (or `accessor_` and the field name), then `_$_` and the
-specialization id. An id missing from the registry crashes
-(`Registry.keyOf`).
+{-| Looks up the stable external specialization symbol. Dense SpecIds never
+enter the spelling; the map is built once when the context is initialized.
 -}
-specIdToFuncName : Mono.SpecializationRegistry -> Mono.SpecId -> String
-specIdToFuncName registry specId =
-    case Registry.keyOf specId registry of
-        ( Mono.Global home name, _ ) ->
-            Names.canonicalToMLIRName home ++ "_" ++ Names.sanitizeName name ++ "_$_" ++ String.fromInt specId
-
-        ( Mono.Accessor fieldName, _ ) ->
-            "accessor_" ++ Names.sanitizeName fieldName ++ "_$_" ++ String.fromInt specId
+specIdToFuncName : Ctx.Context -> Mono.SpecId -> String
+specIdToFuncName ctx specId =
+    (StableIdentity.identityFor ctx.stableSymbols specId).symbol
 
 
 {-| Creates a placeholder value of `mlirType`, for a place that needs a value
@@ -795,7 +788,7 @@ generateVarGlobal ctx specId monoType =
 
         funcName : String
         funcName =
-            specIdToFuncName ctx.registry specId
+            specIdToFuncName ctx specId
 
         sig : Ctx.FuncSignature
         sig =
@@ -1183,7 +1176,7 @@ generateClosure ctx closureInfo body monoType =
 
         pendingLambda : Ctx.PendingLambda
         pendingLambda =
-            { name = lambdaIdToString closureInfo.lambdaId
+            { name = lambdaIdToString ctx closureInfo.lambdaId
             , captures = captureTypes
             , params = closureInfo.params
             , body = body
@@ -1203,7 +1196,7 @@ generateClosure ctx closureInfo body monoType =
                 Types.monoTypeToAbi monoType
 
             ( ctx4, callOp ) =
-                Ops.ecoCallNamed ctx3 resultVar (lambdaIdToString closureInfo.lambdaId) [] closureResultType
+                Ops.ecoCallNamed ctx3 resultVar (lambdaIdToString ctx closureInfo.lambdaId) [] closureResultType
         in
         { ops = captureOps ++ boxOps ++ [ callOp ]
         , resultVar = resultVar
@@ -1217,7 +1210,7 @@ generateClosure ctx closureInfo body monoType =
                 not (List.isEmpty closureInfo.captures)
 
             baseFuncName =
-                lambdaIdToString closureInfo.lambdaId
+                lambdaIdToString ctx closureInfo.lambdaId
 
             functionName =
                 if hasCaptures then
@@ -1296,14 +1289,11 @@ generateClosure ctx closureInfo body monoType =
         }
 
 
-{-| Returns the MLIR function name of an anonymous lambda: its home module's
-MLIR name, then `_lambda_` and the lambda's unique id.
+{-| Looks up the owner-private stable lambda symbol installed before codegen.
 -}
-lambdaIdToString : Mono.LambdaId -> String
-lambdaIdToString lambdaId =
-    case lambdaId of
-        Mono.AnonymousLambda home uid ->
-            Names.canonicalToMLIRName home ++ "_lambda_" ++ String.fromInt uid
+lambdaIdToString : Ctx.Context -> Mono.LambdaId -> String
+lambdaIdToString ctx lambdaId =
+    Ctx.lambdaIdentityName ctx lambdaId
 
 
 
@@ -1410,7 +1400,7 @@ kernel (`Elm.JsArray.unsafeGet = Elm.Kernel.JsArray.unsafeGet`), so a call of
 one is matched as a call of the kernel, with the call's own argument and result
 types: `Array.get` on an `Array Int` becomes an inline `eco.array.get`. That
 read is a plain load, sound because a primitive `JsArray` is always of its
-primitive kind (HEAP_046). Every other module is its own home.
+primitive kind (HEAP\_046). Every other module is its own home.
 -}
 coreIntrinsicHome : String -> String
 coreIntrinsicHome moduleName =
@@ -1615,7 +1605,7 @@ generically (`generateStagedFastDispatchCall`). Without a usable stamp:
   - `CallGenericApply` becomes a generic `eco.papExtend`
     (`generateGenericApply`), split in two when the callee's lambda set says
     its first stage takes fewer arguments than the call passes
-    (`hintedGenericCall`, CGEN_094).
+    (`hintedGenericCall`, CGEN\_094).
   - `CallSegmentationUnknown` becomes an `eco.papExtend` without
     `remaining_arity` whose arguments are boxed to what the callee's evaluator
     takes, if that is known (`generateUnknownSegmentationCall`), and is
@@ -1817,7 +1807,7 @@ that the runtime decides from the closure whether the call is saturated.
 
 Only Bool arguments are boxed; Int, Float and Char arguments are passed
 unboxed, with their kinds in `slot_kinds`. A `stageHint` is written as
-`_stage_hint` (CGEN_094). The op's result type follows the ABI
+`_stage_hint` (CGEN\_094). The op's result type follows the ABI
 of `resultType`: a primitive, with the matching `_result_kind`, when that is
 `i64`, `f64` or `i32`, and `!eco.value` otherwise. The result is not coerced
 further.
@@ -1851,7 +1841,7 @@ closure `( closureVar, closureType )` to the prepared `args`.
 
 `callKind` is the `_call_kind`, `reason` the `_gencall_reason` (written only
 under the census, `gencallReasonAttr`) and `stageHint` the `_stage_hint`
-(CGEN_094), written when present. The op's result type follows the ABI of
+(CGEN\_094), written when present. The op's result type follows the ABI of
 `resultType`: a primitive, with the matching `_result_kind`, when that is
 `i64`, `f64` or `i32`, and `!eco.value` otherwise.
 
@@ -2089,7 +2079,7 @@ type GenericArm
 
 
 {-| Generates a generic call using `setArity`, the first-stage arity all
-members of the callee's lambda set agree on (CGEN_094). A hint `h` of 1 to
+members of the callee's lambda set agree on (CGEN\_094). A hint `h` of 1 to
 `stageHintMaxArgs` is written as `_stage_hint = h` on the extend, so that
 EcoPAPSimplify does not fuse a following extend past it; when the call passes
 more than `h` arguments it is split there (`generateHintedSplitCall`). Every
@@ -2141,7 +2131,7 @@ the arity its callee's lambda set agrees on, as two extends: one of the first
 `h` arguments, carrying `_stage_hint = h`, which can take the guarded `sat[h]`
 edge, and a `segmentation_unknown` extend of the rest applied to its result
 (`_gencall_reason` 11). That is what the runtime's generic apply does with the
-unsplit call (CGEN_058), so the two agree whatever the closure's arity.
+unsplit call (CGEN\_058), so the two agree whatever the closure's arity.
 
 All the arguments are evaluated before either extend, as in the unsplit call,
 so a `Debug.log` in the closure's first stage still logs after them. The first
@@ -3467,7 +3457,7 @@ emitPsplitCall : Ctx.Context -> Int -> List PsplitCallArg -> ExprResult
 emitPsplitCall ctx specId callArgs =
     let
         funcName =
-            specIdToFuncName ctx.registry specId
+            specIdToFuncName ctx specId
 
         sig =
             Ctx.signatureOf specId ctx
@@ -3765,7 +3755,7 @@ generateHashedWorkerCall ctx specId args =
             Ctx.freshVar ctx2
 
         ( ctx4, callOp ) =
-            Ops.ecoCallNamed ctx3 resultVar (specIdToFuncName ctx.registry specId ++ "$hashed") argVarPairs Types.ecoValue
+            Ops.ecoCallNamed ctx3 resultVar (specIdToFuncName ctx specId ++ "$hashed") argVarPairs Types.ecoValue
     in
     { ops = argOps ++ boxOps ++ [ callOp ]
     , resultVar = resultVar
@@ -3944,7 +3934,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                             let
                                 funcName : String
                                 funcName =
-                                    specIdToFuncName ctx.registry specId
+                                    specIdToFuncName ctx specId
 
                                 sig : Ctx.FuncSignature
                                 sig =
@@ -4290,7 +4280,6 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
 
                 _ ->
                     genericKernelCall ()
-
 
         Mono.MonoVarLocal name _ ->
             let
@@ -5412,8 +5401,8 @@ generateLetSingle ctx def body =
                 captureMlirTypes =
                     List.map Tuple.second boxedCaptures
 
-                tailFuncName =
-                    "_tail_" ++ name ++ "_" ++ String.fromInt ctxWithPlaceholders.nextOpId
+                ( tailFuncName, ctxWithTailIdentity ) =
+                    Ctx.freshTailIdentity ctxBoxed
 
                 pendingLambda : Ctx.PendingLambda
                 pendingLambda =
@@ -5427,8 +5416,8 @@ generateLetSingle ctx def body =
                     }
 
                 ctx1 =
-                    { ctxBoxed
-                        | pendingLambdas = pendingLambda :: ctxBoxed.pendingLambdas
+                    { ctxWithTailIdentity
+                        | pendingLambdas = pendingLambda :: ctxWithTailIdentity.pendingLambdas
                     }
 
                 hasCaptures =
@@ -5662,7 +5651,7 @@ generateLetGroup ctx members body =
                     captureTypes ++ List.repeat (List.length siblingCaptures) Types.ecoValue
 
                 baseFuncName =
-                    lambdaIdToString closureInfo.lambdaId
+                    lambdaIdToString ctx closureInfo.lambdaId
 
                 bodyAbi =
                     Types.monoTypeToAbi (Mono.typeOf member.lambdaBody)
@@ -5751,7 +5740,7 @@ generateLetGroup ctx members body =
                             List.map toNameType nonSibCapEntries
                                 ++ List.map toNameType sibCapEntries
                     in
-                    { name = lambdaIdToString closureInfo.lambdaId
+                    { name = lambdaIdToString ctx closureInfo.lambdaId
                     , captures = capturesOrdered
                     , params = closureInfo.params
                     , body = member.lambdaBody
@@ -6970,7 +6959,7 @@ emitSretCallMulti ctx specId cargs info =
             generateExprListTyped ctx cargs
 
         funcName =
-            specIdToFuncName ctx.registry specId
+            specIdToFuncName ctx specId
 
         ( boxOps, argVarPairs, ctxB ) =
             boxToMatchSignatureTyped ctxA argsWithTypes (Ctx.signatureOf specId ctx).paramTypes
@@ -7621,7 +7610,7 @@ generateCustomCreateHeap ctx shape args =
 
 
 {-| Generates a call of the constructor `shape`, of declaration index `index`,
-of a tagged union (HEAP_086): a `Bare` constructor's one field, tagged with
+of a tagged union (HEAP\_086): a `Bare` constructor's one field, tagged with
 `eco.tag_word`, allocating nothing; a `Boxed` one's `eco.construct.custom`,
 tagged when `index` is not 0.
 -}
@@ -7815,8 +7804,8 @@ generateHashOp ctx argOps valueExpr valueVar valueType =
 
 
 {-| `Hash.hashed (Ctor ...)` when `argOps` end in the `eco.construct.custom` that builds `valueVar`
-(possibly tagged by an `eco.tag_word`, HEAP_086): the construct gets `hash_slot` (HEAP_090), and an
-`eco.hashed.view` of the constructed word follows it (HEAP_091, CGEN_097), storing 0, so the slot is
+(possibly tagged by an `eco.tag_word`, HEAP\_086): the construct gets `hash_slot` (HEAP\_090), and an
+`eco.hashed.view` of the constructed word follows it (HEAP\_091, CGEN\_097), storing 0, so the slot is
 filled the first time the hash is read. Nothing allocates between the construct and the view.
 `Nothing` when `argOps` end otherwise.
 -}
@@ -7893,13 +7882,13 @@ generateHashedConstruct ctx argOps valueVar =
 
 
 {-| How a typed chain hashes a value of a given type, in the order the runtime walker visits it
-(plans/seq-data-structures-performance.md D2, design_docs/theory/runtime/value-hash.md):
+(plans/seq-data-structures-performance.md D2, design\_docs/theory/runtime/value-hash.md):
 
   - `HashPrim kind mlirType`: an Int, Float or Char (by its ABI type), a Bool (`boolword`, its True or
     False constant word) or a String, mixed by one `eco.hash.mix` of that kind;
   - `HashTuple` / `HashRecord`: the fields, each with its path from the value, a record's in heap slot
     order; unrolled inline;
-  - `HashHashed`: an eco/system `Hash.Hashed` (HEAP_089), its stored hash loaded inline: on its own
+  - `HashHashed`: an eco/system `Hash.Hashed` (HEAP\_089), its stored hash loaded inline: on its own
     the hash itself, in a chain the walker's `kHashed` marker and then the hash (`eco.hash.mix` of kind
     `hashed`);
   - `HashWalk`: anything else (a list, a custom type in any representation, unit, a function), read as

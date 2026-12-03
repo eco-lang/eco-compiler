@@ -42,6 +42,7 @@ import Compiler.Config as Config
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as IdentityRegistry
 import Compiler.MonoOpt.Borrow as Borrow
 import Data.BitSet as BitSet
 import Dict
@@ -164,6 +165,8 @@ graphOf exprs =
             , mapping = Mono.specKeyMapEmpty
             , reverseMapping = Array.empty
             , countByGlobal = Kv.empty
+            , creationKeys = Array.empty
+            , identityTables = IdentityRegistry.emptyRegistry.identityTables
             }
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = 100

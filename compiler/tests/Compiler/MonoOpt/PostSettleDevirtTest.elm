@@ -70,6 +70,7 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as IdentityRegistry
 import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Data.BitSet as BitSet
 import Dict
@@ -347,6 +348,8 @@ registryOf entries =
     , mapping = Mono.specKeyMapEmpty
     , reverseMapping = Array.fromList entries
     , countByGlobal = Kv.empty
+    , creationKeys = Array.empty
+    , identityTables = IdentityRegistry.emptyRegistry.identityTables
     }
 
 
@@ -383,7 +386,8 @@ statistics. The graph has no blocked members and no member kinds.
 -}
 run : Dict.Dict Int Mono.MemberOrigin -> Mono.SpecializationRegistry -> List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
 run memberOrigins registry exprs =
-    AbiCloning.abiCloningPass True True
+    AbiCloning.abiCloningPass True
+        True
         (Mono.MonoGraph
             { nodes =
                 Array.fromList

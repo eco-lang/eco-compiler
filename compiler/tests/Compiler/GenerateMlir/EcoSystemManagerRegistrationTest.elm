@@ -37,6 +37,7 @@ import Compiler.Elm.Package as Pkg
 import Compiler.GenerateMlir.BackendModule as Backend
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
+import Compiler.StableIdentity as Identity
 import Data.BitSet as BitSet
 import Dict
 import Expect
@@ -71,14 +72,14 @@ suite =
                     Just body ->
                         -- The flags decoder's value thunk is the leaf spec here.
                         Expect.equal
-                            [ "Eco_System_registerManager_System", "System_command_$_0", "Elm_Kernel_Platform_registerFlagsDecoder" ]
+                            [ "Eco_System_registerManager_System", stableName (Mono.Global (ModuleName.Canonical Pkg.ecoSystem "System") "command") leafType, "Elm_Kernel_Platform_registerFlagsDecoder" ]
                             (callees body)
         , Test.test "the main entry calls the preamble when only a manager needs it" <|
             \_ ->
                 generate [ ecoSystemLeaf "System" "command" ] False
                     |> funcBody "main"
                     |> Maybe.map callees
-                    |> Expect.equal (Just [ "__eco_register_ports", "Main_main_$_1" ])
+                    |> Expect.equal (Just [ "__eco_register_ports", stableName (Mono.Global (ModuleName.Canonical Pkg.dummyName "Main") "main") Mono.MUnit ])
         , Test.test "a non-eco/system leaf (elm/time Time) emits no registration and no preamble" <|
             \_ ->
                 let
@@ -88,7 +89,7 @@ suite =
                 Expect.all
                     [ \t -> Expect.equal [] (String.indexes "Eco_System_registerManager_" t)
                     , \t -> Expect.equal Nothing (registerPortsBody t)
-                    , \t -> Expect.equal (Just [ "Main_main_$_1" ]) (Maybe.map callees (funcBody "main" t))
+                    , \t -> Expect.equal (Just [ stableName (Mono.Global (ModuleName.Canonical Pkg.dummyName "Main") "main") Mono.MUnit ]) (Maybe.map callees (funcBody "main" t))
                     ]
                     text
         ]
@@ -230,3 +231,9 @@ callees body =
 isManagerRegistration : String -> Bool
 isManagerRegistration =
     String.startsWith "Eco_System_registerManager_"
+
+
+stableName : Mono.Global -> Mono.MonoType -> String
+stableName global tipe =
+    let ( sid, registry ) = Registry.getOrCreateSpecId global tipe Registry.emptyRegistry
+    in (Identity.identityFor (Identity.build registry) sid).symbol

@@ -37,7 +37,7 @@ suggests.
     arity, the stages left after the first, and how the call is to be made. A
     generic call also gets the arity its callee's lambda set agrees on
     (`setArity`), a hint that code generation uses only behind run-time guards
-    (CGEN_094).
+    (CGEN\_094).
 6.  Borrow inference runs, when it is enabled.
 
 Most of the file is step 5. Its rule is to trust only what a producer shows:
@@ -511,6 +511,7 @@ wrapTopLevelCallables (Mono.MonoGraph record0) =
             , registry =
                 { registry0
                     | nextId = finalCtx.nextSpecId
+                    , creationKeys = List.foldl (\c acc -> Array.push (Just (Mono.IdentityParts [ Mono.IdentityAtom "callable-caf", Mono.IdentitySpec c.specId ])) acc) registry0.creationKeys cafsInOrder
                     , reverseMapping =
                         List.foldl (\c acc -> Array.push (Just ( c.global, c.tipe )) acc)
                             registry0.reverseMapping
@@ -567,7 +568,6 @@ wrapNodeCallables home specId node ctx =
 
         Mono.MonoManagerLeaf leafHome tipe ->
             ( Mono.MonoManagerLeaf leafHome tipe, ctx )
-
 
 
 {-| Returns the expression of define `specId` made a closure, as

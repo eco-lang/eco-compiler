@@ -32,6 +32,7 @@ import Compiler.GenerateMlir.Ops as Ops
 import Compiler.GenerateMlir.TailRec as TailRec
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
+import Compiler.StableIdentity as StableIdentity
 import Dict
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirRegion, MlirType(..))
 import Set
@@ -163,7 +164,14 @@ function name set to the lambda's name.
 -}
 generateLambdaFunc : Ctx.Context -> Ctx.PendingLambda -> ( List MlirOp, Ctx.Context )
 generateLambdaFunc ctxIn lambda =
-    generateLambdaFuncNamed { ctxIn | currentFuncName = lambda.name } lambda
+    let
+        owner =
+            Ctx.identityForName ctxIn lambda.name
+
+        ( ops, ctx ) =
+            generateLambdaFuncNamed { ctxIn | currentFuncName = lambda.name, nextPrivateOrdinal = 0 } lambda
+    in
+    ( List.map (StableIdentity.stamp owner) ops, ctx )
 
 
 {-| Builds the function definition of `lambda`: one `func.func`, carrying

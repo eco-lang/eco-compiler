@@ -127,6 +127,7 @@ import Compiler.Monomorphize.Solver.Engine as Engine
 import Dict
 import Expect
 import Hash exposing (Hashed)
+import Kv
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -292,7 +293,14 @@ purePins =
                     Engine.KeyLambda (Tuple.first (Engine.layoutQualKey spec7WidenedKeys 42 0 7)) ""
 
                 ( id1, t1, n1 ) =
-                    Engine.internMemberKey key Engine.emptyMemberTable 5000
+                    Engine.internMemberKey key
+                        (let
+                            table =
+                                Engine.emptyMemberTable
+                         in
+                         { table | captureProvenance = Kv.singleton key (Mono.IdentityParts []) }
+                        )
+                        5000
 
                 ( id2, _, n2 ) =
                     Engine.internMemberKey key t1 n1
@@ -376,7 +384,6 @@ expectSameMembers count perSpec =
             Expect.fail ("expected " ++ String.fromInt count ++ " specs carrying two closure members each, got " ++ Debug.toString perSpec)
 
 
-
 {-| Passes when there are `count` lists in `perSpec`, each holding two distinct
 member ids, exactly one id is carried by every spec, and the other ids are all
 different. Each spec of the split fixtures holds two closures with member ids,
@@ -425,6 +432,7 @@ expectSplitInner count perSpec =
 
     else
         Expect.fail ("expected " ++ String.fromInt count ++ " specs sharing one closure member and each with its own second member, got " ++ Debug.toString perSpec)
+
 
 
 -- ====== 2. SPIRAL PINS (MuTieTest fixture) ======

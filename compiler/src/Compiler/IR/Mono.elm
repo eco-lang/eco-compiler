@@ -5,7 +5,7 @@ module Compiler.IR.Mono exposing
     , MaybeClosureKind, MemberOrigin(..), MonoChoice(..), MonoDef(..), MonoDestructor(..), MonoDtPath(..)
     , MonoExpr(..), MonoGraph(..), MonoNode(..), MonoPath(..), MonoType(..), PortRegistration
     , TupleShape(..), tupleArity, tupleContainerKind, tupleIndexedMap, tupleMap, tupleMap2, tupleMapAccum, tupleMapAccumR, tupleOf, tupleToList
-    , SpecId, SpecKey(..), SpecKeyMap, SpecMap, SpecializationRegistry
+    , SpecId, SpecKey(..), SpecKeyMap, SpecMap, SpecializationRegistry, IdentityProvenance(..), IdentityTables
     , ReprInfo, NullableInfo, NullWord, emptyNullWord, nullWordMaxIndex, TagForm(..), emptyReprInfo
     , annoCoverage, annoCovers, arrowAnnosInOrder, clearLssTables, collectAnnoMembers
     , containsAnyMVar, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
@@ -92,7 +92,7 @@ made.
 @docs MaybeClosureKind, MemberOrigin, MonoChoice, MonoDef, MonoDestructor, MonoDtPath
 @docs MonoExpr, MonoGraph, MonoNode, MonoPath, MonoType, PortRegistration
 @docs TupleShape, tupleArity, tupleContainerKind, tupleIndexedMap, tupleMap, tupleMap2, tupleMapAccum, tupleMapAccumR, tupleOf, tupleToList
-@docs SpecId, SpecKey, SpecKeyMap, SpecMap, SpecializationRegistry
+@docs SpecId, SpecKey, SpecKeyMap, SpecMap, SpecializationRegistry, IdentityProvenance, IdentityTables
 @docs ReprInfo, NullableInfo, NullWord, emptyNullWord, nullWordMaxIndex, TagForm, emptyReprInfo
 
 
@@ -644,8 +644,6 @@ eqFieldsBy eq fieldsA fieldsB =
             )
             True
             fieldsA
-
-
 
 
 
@@ -3297,6 +3295,40 @@ type alias SpecId =
     Int
 
 
+{-| Immutable external-name provenance. Integer references are lookup handles only;
+`Compiler.StableIdentity` resolves them before encoding a key. They are never
+rendered as external identity. Types are snapshots taken at creation, not settled
+registry types. `IdentityParts` frames every child independently.
+-}
+type IdentityProvenance
+    = IdentityAtom String
+    | IdentityGlobal Global
+    | IdentityType MonoType
+    | IdentityExpr MonoExpr
+    | IdentitySpec SpecId
+    | IdentityLambda LambdaId
+    | IdentityMember Int
+    | IdentityFamily Int
+    | IdentitySource Int
+    | IdentityInstance Int
+    | IdentityParts (List IdentityProvenance)
+    | IdentitySet (List IdentityProvenance)
+
+
+{-| Side tables retained after LSS and registry pruning. Source lambdas are named
+by a package-qualified enclosing definition and its local traversal ordinal.
+Member and family entries capture typed provenance before interning strings lose
+it. Instance paths are owner-local, not the solver's mixed integer tags.
+-}
+type alias IdentityTables =
+    { sources : Dict Int ( Global, Int )
+    , members : Dict Int IdentityProvenance
+    , families : Dict Int IdentityProvenance
+    , instances : Dict Int IdentityProvenance
+    , lambdas : Kv LambdaId IdentityProvenance
+    }
+
+
 {-| The record of which specializations exist.
 
 `nextId` is the SpecId the next new specialization will get. `mapping` finds a
@@ -3305,8 +3337,13 @@ SpecId's index, the global and type recorded for that specialization, or
 `Nothing`. `countByGlobal` counts the specializations created for each global;
 it is only read and updated per global, never listed.
 
-`mapping` and `countByGlobal` may be empty in a finished graph, where only
-`reverseMapping` is kept (`clearLssTables` empties them too).
+`creationKeys` snapshots every original request key before any annotation join,
+settling or pruning. `identityTables` retains typed provenance for all handles
+those keys reference, even when the referenced node is no longer live.
+
+`mapping` and `countByGlobal` may be empty in a finished graph. `reverseMapping`,
+`creationKeys` and `identityTables` survive (`clearLssTables` empties only the
+lookup/count tables).
 
 -}
 type alias SpecializationRegistry =
@@ -3314,6 +3351,8 @@ type alias SpecializationRegistry =
     , mapping : SpecKeyMap SpecId
     , reverseMapping : Array (Maybe ( Global, MonoType ))
     , countByGlobal : Kv Global Int
+    , creationKeys : Array (Maybe IdentityProvenance)
+    , identityTables : IdentityTables
     }
 
 
@@ -3383,11 +3422,11 @@ changed in a graph, for the code generator and the type table.
 
 `printShapes` is the graph's `ctorShapes` from before `EraseWrappers`, and
 `erasedKeys` every custom type it erased, by its type from before erasure: the
-type table describes those as wrappers (MONO_031), so that `Debug.toString`
+type table describes those as wrappers (MONO\_031), so that `Debug.toString`
 still prints the constructor. `nullable` holds every `Maybe`-shaped type
 `NullableMaybe` represents as its payload, with its constructor names
-(MONO_033, REP_CONSTANT_003). `kernelVisible` lists the kernel-visible type
-constructors (MONO_032), by home and name, for the constructor census, and
+(MONO\_033, REP\_CONSTANT\_003). `kernelVisible` lists the kernel-visible type
+constructors (MONO\_032), by home and name, for the constructor census, and
 `tagCensus` the F1 tagged-word form of each constructor of every
 multi-constructor type (`Compiler.MonoOpt.TaggedUnions.censusLabels`); both are
 filled only when the census is on. `tagged` holds every tagged union
@@ -3406,7 +3445,7 @@ type alias ReprInfo =
 
 
 {-| How a constructor of a tagged union is represented
-(plans/constructor-representation-followups.md F1, MONO_035, HEAP_086): every
+(plans/constructor-representation-followups.md F1, MONO\_035, HEAP\_086): every
 word of the type carries the constructor's declaration index in bits 43-52.
 `TagNullary` is the constructor's null-cons word, which holds its index already;
 `TagBare` is its one boxed field's word, tagged (`eco.tag_word`), with no heap
@@ -3431,7 +3470,7 @@ type alias NullableInfo =
 
 
 {-| The null word of a nullable type (plans/constructor-representation-followups.md
-F2, HEAP_085): `(index << 43) | 0b1_00 | constant`, where `constant` is 3 for a
+F2, HEAP\_085): `(index << 43) | 0b1_00 | constant`, where `constant` is 3 for a
 null-cons word (`nullCons`, `index` the nullary constructor's declaration
 index) and 2 otherwise: the Empty constant at `index` 0, and the spare word of
 level `index` above it.
@@ -3534,10 +3573,10 @@ specialization that holds the decoder for the values it receives; it is
 `bytes` marks a _bytes port_, one whose whole payload is `Bytes`
 (`portCarriesBytes`). It has no JSON codec: an outgoing one puts the Bytes
 value itself in its effect leaf, and the runtime hands the host the bytes as
-they are (PORT_008).
+they are (PORT\_008).
 
 `schema` is the `payloadSchema` of an incoming JSON port's payload type, which
-the runtime checks a host's sends against (PORT_009); it is empty for any other
+the runtime checks a host's sends against (PORT\_009); it is empty for any other
 port.
 
 -}
@@ -3552,7 +3591,7 @@ type alias PortRegistration =
 
 
 {-| Returns the descriptor of a port or flags payload type, which the runtime
-checks host JSON against before handing it to the program (PORT_009):
+checks host JSON against before handing it to the program (PORT\_009):
 
     i Int    f Float    b Bool    s String    u unit (null)    v anything
     M<x> Maybe    L<x> List    A<x> Array    (<x><y>) and (<x><y><z>) tuples
@@ -4574,6 +4613,7 @@ defaultCallInfo =
     , printType = Nothing
     , setArity = Nothing
     }
+
 
 
 -- ============================================================================

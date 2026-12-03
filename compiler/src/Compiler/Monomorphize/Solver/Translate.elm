@@ -101,6 +101,7 @@ import Hash exposing (Hashed)
 import Kv exposing (Kv)
 import Maybe.Extra as Maybe
 import Set
+import System.Crash exposing (crash)
 
 
 {-| Returns the MonoType of `canType` as `Store.classifyDirect` reads it,
@@ -966,7 +967,7 @@ decoder (`expr`) is enqueued as a spec of the port global at the decoder's
 type; its id is recorded with the port. For an outgoing port the value is the
 argument passed through the encoder, which is translated inline. A bytes port
 (`Mono.portCarriesBytes`) has no codec: an incoming one enqueues no decoder,
-and an outgoing one puts its argument in the leaf as it is (PORT_008). With LSS on,
+and an outgoing one puts its argument in the leaf as it is (PORT\_008). With LSS on,
 every lambda set in the port's type is made ⊤ first, since the port's functions
 are handed to the runtime.
 
@@ -3336,7 +3337,7 @@ injectLocalMultiUseMember localName ord v s0 =
                 injectLocalMultiUsePap localName v s0
 
             Just ( lam, arity ) ->
-                case Engine.localInstanceTagFor ord s0 of
+                case Engine.localInstanceTagFor localName (localIdentityInstanceType localName ord s0) ord s0 of
                     ( instTag, s1 ) ->
                         let
                             aux1 =
@@ -3352,6 +3353,23 @@ injectLocalMultiUseMember localName ord v s0 =
                                         s2.itemAux
                                 in
                                 Engine.bumpArgFlowCensus "lmInject|use" { s2 | itemAux = { aux2 | currentLocalInstance = outerTag } }
+
+
+{-| Reads the original demanded type of a local instance for external provenance.
+-}
+localIdentityInstanceType : String -> Int -> Engine.S -> Mono.MonoType
+localIdentityInstanceType name ordinal s =
+    case List.filter (\entry -> entry.defName == name) s.localMulti |> List.head of
+        Just entry ->
+            case Mono.specMapToList entry.instances |> List.filter (\( _, instance ) -> instance.ordinal == ordinal) |> List.head of
+                Just ( _, instance ) ->
+                    instance.monoType
+
+                Nothing ->
+                    crash "Missing local instance creation provenance"
+
+        Nothing ->
+            crash "Missing local definition creation provenance"
 
 
 {-| Writes, when the let-bound function `localName`'s right-hand side is a
@@ -4756,7 +4774,7 @@ under the function's bare name.
 -}
 retranslateTailAtInstance : Name -> Int -> List ( A.Located Name, Can.Type TypeIds.MVarId ) -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Mono.MonoType -> Step ( List ( Name, Mono.MonoType ), Mono.MonoExpr )
 retranslateTailAtInstance name ord typedArgs tailBody defCanType instType s0 =
-    case Engine.localInstanceTagFor ord s0 of
+    case Engine.localInstanceTagFor name instType ord s0 of
         ( instTag, sT ) ->
             let
                 clearedA =
@@ -4955,7 +4973,7 @@ lambda, a reference to `name` inside it is given this instance's member
 -}
 retranslateAtInstance : Name -> Int -> TOpt.Expr TypeIds.MVarId -> Mono.MonoType -> Step Mono.MonoExpr
 retranslateAtInstance name ord defBody instType s0 =
-    case Engine.localInstanceTagFor ord s0 of
+    case Engine.localInstanceTagFor name instType ord s0 of
         ( instTag, s1 ) ->
             retranslateWithTag instTag (Maybe.map (\( lam, arity ) -> ( name, lam, arity )) (rhsLamOf defBody)) defBody instType s1
 

@@ -19,14 +19,11 @@ of the monomorphized graph: a body that only returns a default value, standing
 in for an implementation the linker provides. It is recognised through the
 graph, not by the shape of its body, so a real function whose body happens to
 fold to a constant is not mistaken for one. A function is matched to its node
-by the `_$_<SpecId>` suffix of its symbol; one that is not, such as a kernel
+by the registry's explicit stable identity map; one that is not, such as a kernel
 declaration, is never a placeholder.
 
-The _base name_ of a symbol is the part before its last `_$_`, or the whole
-symbol when it has none. `Compiler.GenerateMlir.Functions` names a
-specialized function with its module-qualified name, then `_$_`, then a
-specialization id, so functions that share a base name are specializations of
-one source function.
+The _base name_ is the package-qualified source global from immutable registry
+provenance. No symbol parser establishes ownership.
 
 An `eco.call` with no `callee` attribute is not checked.
 
@@ -37,6 +34,7 @@ An `eco.call` with no `callee` attribute is not checked.
 import Array
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
+import Compiler.StableIdentity as Identity
 import Dict exposing (Dict)
 import Expect exposing (Expectation)
 import Mlir.Mlir exposing (MlirModule, MlirOp)
@@ -68,7 +66,13 @@ expectCallTargetValidity srcModule =
             Expect.fail ("Compilation failed: " ++ err)
 
         Ok { mlirModule, monoGraph } ->
-            violationsToExpectation (checkCallTargetValidity (externSpecIds monoGraph) mlirModule)
+            let
+                (Mono.MonoGraph graph) = monoGraph
+                symbols = Identity.build graph.registry
+                externs = Set.toList (externSpecIds monoGraph) |> List.map (\sid -> (Identity.identityFor symbols sid).symbol) |> Set.fromList
+                globals = Array.toIndexedList graph.registry.reverseMapping |> List.filterMap (\( sid, entry ) -> entry |> Maybe.map (\( global, _ ) -> ( (Identity.identityFor symbols sid).symbol, Identity.globalKey global ))) |> Dict.fromList
+            in
+            violationsToExpectation (checkCallTargetValidity externs globals mlirModule)
 
 
 {-| The SpecIds of the `MonoExtern` nodes of `monoGraph`.
@@ -93,8 +97,8 @@ undefined, or is an extern placeholder (its SpecId is in `externs`) while a
 function with its base name is a real definition, in the order the calls are
 found.
 -}
-checkCallTargetValidity : Set Int -> MlirModule -> List Violation
-checkCallTargetValidity externs mlirModule =
+checkCallTargetValidity : Set String -> Dict String String -> MlirModule -> List Violation
+checkCallTargetValidity externs globals mlirModule =
     let
         funcDefs =
             buildFuncDefMap mlirModule
@@ -102,7 +106,7 @@ checkCallTargetValidity externs mlirModule =
         callOps =
             findOpsNamed "eco.call" mlirModule
     in
-    List.filterMap (checkCallOp externs funcDefs) callOps
+    List.filterMap (checkCallOp externs globals funcDefs) callOps
 
 
 {-| Returns the module's top-level `func.func` ops keyed by their `sym_name`.
@@ -133,8 +137,8 @@ A leading `@` is dropped from the callee before it is looked up. An op with no
 `callee` attribute gives `Nothing`.
 
 -}
-checkCallOp : Set Int -> Dict String MlirOp -> MlirOp -> Maybe Violation
-checkCallOp externs funcDefs op =
+checkCallOp : Set String -> Dict String String -> Dict String MlirOp -> MlirOp -> Maybe Violation
+checkCallOp externs globals funcDefs op =
     case getStringAttr "callee" op of
         Nothing ->
             Nothing
@@ -158,7 +162,7 @@ checkCallOp externs funcDefs op =
 
                 Just _ ->
                     if isExternPlaceholder externs calleeName then
-                        case findRealDefinition externs calleeName funcDefs of
+                        case findRealDefinition externs globals calleeName funcDefs of
                             Nothing ->
                                 Nothing
 
@@ -178,66 +182,29 @@ checkCallOp externs funcDefs op =
                         Nothing
 
 
-{-| Returns `True` when the symbol `name` ends in `_$_<SpecId>` for a SpecId in
-`externs`.
--}
-isExternPlaceholder : Set Int -> String -> Bool
-isExternPlaceholder externs name =
-    case specIdOf name of
-        Just specId ->
-            Set.member specId externs
-
-        Nothing ->
-            False
-
-
-{-| The SpecId after the last `_$_` of `name`, if it is a number.
--}
-specIdOf : String -> Maybe Int
-specIdOf name =
-    case List.reverse (String.split "_$_" name) of
-        last :: _ :: _ ->
-            String.toInt last
-
-        _ ->
-            Nothing
+{-| The explicit stable symbol of a node known to be an extern. -}
+isExternPlaceholder : Set String -> String -> Bool
+isExternPlaceholder externs name = Set.member name externs
 
 
 {-| Returns the name of a function in `funcDefs`, other than `stubName`, that
 has the same base name as `stubName` and is not an extern placeholder. Of
 several, the first in name order is returned.
 -}
-findRealDefinition : Set Int -> String -> Dict String MlirOp -> Maybe String
-findRealDefinition externs stubName funcDefs =
+findRealDefinition : Set String -> Dict String String -> String -> Dict String MlirOp -> Maybe String
+findRealDefinition externs globals stubName funcDefs =
     let
         baseName =
-            extractBaseName stubName
+            Dict.get stubName globals
     in
     Dict.keys funcDefs
         |> List.filter
             (\funcName ->
                 funcName
                     /= stubName
-                    && extractBaseName funcName
+                    && Dict.get funcName globals
                     == baseName
+                    && baseName /= Nothing
                     && not (isExternPlaceholder externs funcName)
             )
         |> List.head
-
-
-{-| Returns `name` up to but not including its last `_$_`, or the whole of
-`name` when it contains none.
--}
-extractBaseName : String -> String
-extractBaseName name =
-    case String.indices "_$_" name of
-        [] ->
-            name
-
-        indices ->
-            case List.maximum indices of
-                Nothing ->
-                    name
-
-                Just lastIdx ->
-                    String.left lastIdx name
