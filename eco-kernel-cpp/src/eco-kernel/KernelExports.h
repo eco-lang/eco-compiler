@@ -184,6 +184,10 @@ HPtr Eco_Kernel_NativeDriver_lowerAndLink(int64_t optLevel, int64_t splitCodegen
 /// value `bytes` instead of a file, and no root module name is passed.
 HPtr Eco_Kernel_NativeDriver_lowerAndLinkBytes(HPtr bytes, HPtr outputPath);
 
+// Versioned native policy JSON; succeeds with the guest exit status.
+HPtr Eco_Kernel_NativeDriver_lowerAndLinkConfigured(HPtr optionsJson, HPtr mlirPath,
+                                                    HPtr outputPath, HPtr rootModule);
+
 } // extern "C"
 
 #endif // ECO_KERNEL_EXPORTS_H

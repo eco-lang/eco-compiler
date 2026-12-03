@@ -41,7 +41,22 @@ suite =
             \_ ->
                 decode """{ "native": { "optLevel": 1, "splitCodegen": 4, "parallelOpt": "dev" } }"""
                     |> Result.map .native
-                    |> Expect.equal (Ok { optLevel = 1, splitCodegen = 4, parallelOpt = Config.ParallelDev })
+                    |> Expect.equal (Ok { native | optLevel = 1, splitCodegen = 4, parallelOpt = Config.ParallelDev })
+        , test "every semantic native setting decodes without changing MLIR identity" <|
+            \_ ->
+                decode """{ "native": { "cacheEnabled": false, "cacheMaxBytes": 4096, "cacheDirectory": "cache", "splitMinFunctions": 7, "splitKeepLeafCapCopies": false, "splitImportLeafMaxOps": 8, "splitSoloInlineThreshold": 9, "splitLpt": true, "darwinUseClang": true } }"""
+                    |> Result.map (\cfg -> ( cfg.native, Config.hash cfg ))
+                    |> Expect.equal (Ok ( { native | cacheEnabled = False, cacheMaxBytes = 4096, cacheDirectory = "cache", splitMinFunctions = 7, splitKeepLeafCapCopies = False, splitImportLeafMaxOps = 8, splitSoloInlineThreshold = 9, splitLpt = True, darwinUseClang = True }, Config.hash default ))
+        , test "native cache directories decode host path escapes exactly once" <|
+            \_ ->
+                decode """{ "native": { "cacheDirectory": "C:\\\\cache\\\\quoted\\"path" } }"""
+                    |> Result.map (.native >> .cacheDirectory)
+                    |> Expect.equal (Ok "C:\\cache\\quoted\"path")
+        , test "clamp preserves auto and bounds object cache bytes at zero" <|
+            \_ ->
+                Config.clamp { default | native = { native | cacheMaxBytes = -1 } }
+                    |> Tuple.mapBoth (\cfg -> ( cfg.native.optLevel, cfg.native.cacheMaxBytes )) List.length
+                    |> Expect.equal ( ( -1, 0 ), 1 )
         , test "an unknown parallelOpt keeps the default" <|
             \_ ->
                 decode """{ "native": { "parallelOpt": "fast" } }"""
@@ -50,9 +65,25 @@ suite =
         , test "clamp brings optLevel and splitCodegen into range, with a warning each" <|
             \_ ->
                 -- The file's numbers cannot be negative (Compiler.Json.Decode), so the record is built here.
-                Config.clamp { default | native = { optLevel = 7, splitCodegen = -2, parallelOpt = Config.ParallelCgu } }
+                Config.clamp { default | native = { native | optLevel = 7, splitCodegen = -2, parallelOpt = Config.ParallelCgu } }
                     |> Tuple.mapBoth (.native >> (\nc -> ( nc.optLevel, nc.splitCodegen ))) List.length
                     |> Expect.equal ( ( 3, 0 ), 2 )
+        , test "a file can explicitly restore automatic optimization" <|
+            \_ ->
+                decode """{ "native": { "optLevel": "auto" } }"""
+                    |> Result.map (.native >> .optLevel)
+                    |> Expect.equal (Ok -1)
+        , test "an invalid automatic optimization spelling is rejected" <|
+            \_ ->
+                decode """{ "native": { "optLevel": "automatic" } }"""
+                    |> Result.map (\_ -> ())
+                    |> Result.toMaybe
+                    |> Expect.equal Nothing
+        , test "all negative native tuning counts are clamped independently" <|
+            \_ ->
+                Config.clamp { default | native = { native | splitMinFunctions = -1, splitImportLeafMaxOps = -2, splitSoloInlineThreshold = -3 } }
+                    |> Tuple.mapBoth (\cfg -> [ cfg.native.splitMinFunctions, cfg.native.splitImportLeafMaxOps, cfg.native.splitSoloInlineThreshold ]) List.length
+                    |> Expect.equal ( [ 0, 0, 0 ], 3 )
         , test "a file's optLevel above 3 is clamped" <|
             \_ ->
                 decode """{ "native": { "optLevel": 7 } }"""
@@ -63,7 +94,7 @@ suite =
                 Config.clamp Config.default |> Tuple.second |> Expect.equal []
         , test "the native settings are not in the cache key" <|
             \_ ->
-                Config.hash { default | native = { optLevel = 0, splitCodegen = 7, parallelOpt = Config.ParallelNone } }
+                Config.hash { default | native = { native | optLevel = 0, splitCodegen = 7, parallelOpt = Config.ParallelNone, cacheEnabled = False, cacheMaxBytes = 0, cacheDirectory = "cache", splitMinFunctions = 7, splitKeepLeafCapCopies = False, splitImportLeafMaxOps = 8, splitSoloInlineThreshold = 9, splitLpt = True, darwinUseClang = True } }
                     |> Expect.equal (Config.hash default)
         , test "the five settings the decoder used to ignore decode from the file" <|
             \_ ->
@@ -91,3 +122,10 @@ decode src =
     in
     D.fromByteString decoder src
         |> Result.mapError (\_ -> "did not decode: " ++ src)
+
+
+{-| Defaults under a name usable in record updates.
+-}
+native : Config.NativeConfig
+native =
+    Config.defaultNative

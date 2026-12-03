@@ -56,7 +56,7 @@ rm -f "$d/-"
 
 # plans/native-options-tidy-up.md step 1.7: object output is split into partitions and joined by a
 # relocatable link (eco::relocatableLink), and an explicit --split-codegen is used as given, but never
-# above one partition per function. ECO_SPLIT_MIN_FUNCS=1 lets this small program split. Each object
+# above one partition per function. --split-min-functions=1 lets this small program split. Each object
 # must link into an executable whose output, the program's `[eco.dbg]` lines on stderr, is the unsplit
 # build's (the GC statistics on stdout hold timings, which differ from run to run).
 d="$WORK/split-object"
@@ -66,7 +66,7 @@ for cfg in plain:1 split:3 many:1000000; do
     n=${cfg%%:*}
     k=${cfg#*:}
     rc=0
-    ECO_SPLIT_MIN_FUNCS=1 "$DRIVER" "$fixture" --emit=obj --internalize-keep=eco_main,__eco_init_globals \
+    "$DRIVER" "$fixture" --split-min-functions=1 --emit=obj --internalize-keep=eco_main,__eco_init_globals \
         --split-codegen="$k" -o "$d/$n.o" > "$d/$n.lower" 2>&1 || rc=$?
     [ "$rc" -eq 0 ] && { "$DRIVER" "$d/$n.o" -o "$d/$n.exe" > "$d/$n.link" 2>&1 || rc=$?; }
     [ "$rc" -eq 0 ] && { "$d/$n.exe" > /dev/null 2> "$d/$n.err" || rc=$?; }

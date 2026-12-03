@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <type_traits>
 #include "EcoNativeAPI.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -50,6 +51,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FileUtilities.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/Program.h"
@@ -216,6 +218,7 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
         const bool shared = pathEndsWith(outputPath, ".so") ||
                             pathEndsWith(outputPath, ".node");
         eco::EcoBackendJob job;
+        job.options = opts.backendOptions;
         job.kind = eco::BackendKind::EmitObjectFile;
         job.optLevel = opts.optLevel > 0
                            ? static_cast<llvm::CodeGenOptLevel>(
@@ -261,7 +264,7 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
             module = nullptr;
             if (!manifestHash.empty())
                 eco::storeBackendManifest(manifestHash,
-                                          backendResult.objectFiles);
+                                          backendResult.objectFiles, opts.backendOptions);
             int rc;
             if (objOnly) {
                 std::unique_ptr<eco::LoweringStats::Scope> scope;
@@ -395,6 +398,7 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
                 "LLVM backend (RS4GC + opt + object emission)");
         llvm::errs() << "[eco-native::pipeline] runEcoBackend begin\n";
         eco::EcoBackendJob job;
+        job.options = opts.backendOptions;
         job.kind = eco::BackendKind::EmitObjectFile;
         job.tm = tm.get();
         job.optLevel = opts.optLevel > 0
@@ -420,7 +424,7 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
     }
 
     if (!manifestHash.empty())
-        eco::storeBackendManifest(manifestHash, backendResult.objectFiles);
+        eco::storeBackendManifest(manifestHash, backendResult.objectFiles, opts.backendOptions);
 
     if (emitObjOnly)
         return 0;
@@ -471,26 +475,28 @@ int compileMlirFileToExecutable(const std::string &mlirPath,
                         pathEndsWith(outputPath, ".node");
     const bool capClosedWorld = !objOnly && !shared;
     std::string manifestHash;
-    if (!shared && eco::objCacheActive() && opts.preRS4GCDumpPath.empty() &&
+    if (!shared && eco::objCacheActive(opts.backendOptions) && opts.preRS4GCDumpPath.empty() &&
         opts.postRS4GCDumpPath.empty()) {
         manifestHash = eco::computeBackendManifestHash(
             inputFile->getBuffer(), objOnly, opts.optLevel, opts.splitCodegen,
-            opts.parallelOpt, capClosedWorld);
+            opts.parallelOpt, capClosedWorld, opts.backendOptions);
         std::vector<std::string> cachedObjs;
-        if (eco::lookupBackendManifest(manifestHash, cachedObjs)) {
+        if (eco::lookupBackendManifest(manifestHash, cachedObjs, opts.backendOptions)) {
+            int cachedStatus = 1;
             if (objOnly) {
                 if (cachedObjs.size() == 1) {
-                    if (auto ec = llvm::sys::fs::copy_file(cachedObjs[0],
-                                                           outputPath)) {
-                        llvm::errs() << "Error: Could not copy cached object: "
-                                     << ec.message() << "\n";
-                        return 1;
-                    }
-                    return 0;
+                    cachedStatus = llvm::sys::fs::copy_file(cachedObjs[0], outputPath) ? 1 : 0;
+                } else {
+                    cachedStatus = eco::relocatableLink(cachedObjs, outputPath);
                 }
-                return eco::relocatableLink(cachedObjs, outputPath);
+            } else {
+                cachedStatus = eco::linkExecutable(cachedObjs, outputPath, opts, false);
             }
-            return eco::linkExecutable(cachedObjs, outputPath, opts, false);
+            for (const auto &path : cachedObjs) { llvm::sys::fs::remove(path); }
+            if (cachedStatus == 0) { return 0; }
+            // A cache hit is advisory. Invalidate once, then preserve the real
+            // compiler/linker error if the independently regenerated build fails.
+            eco::purgeBackendManifest(manifestHash, opts.backendOptions);
         }
     }
 
@@ -729,8 +735,7 @@ static int linkExecutableDarwin(const std::vector<std::string> &objectFiles,
     const DarwinToolchain &tc = darwinToolchain();
     const bool useDirectLd =
         !tc.ld.empty() && !tc.sdkRoot.empty() &&
-        !(std::getenv("ECO_DARWIN_USE_CLANG") &&
-          std::getenv("ECO_DARWIN_USE_CLANG")[0] == '1');
+        !opts.darwinUseClang;
     if ((!useDirectLd && tc.clang.empty()) || tc.sdkRoot.empty()) {
         llvm::errs()
             << "Error: building a macOS executable needs the Xcode Command "
@@ -1645,4 +1650,103 @@ extern "C" int eco_native_lower_and_link_bytes(const char *mlirBytes,
     eco::EcoNativeOptions opts;
     return eco::compileMlirBytesToExecutable(mlirBytes, mlirLen, outputPath,
                                               opts);
+}
+
+extern "C" int eco_native_lower_and_link_configured(const char *optionsJson,
+                                                      const char *mlirPath,
+                                                      const char *outputPath,
+                                                      const char *rootModule) {
+    if (!optionsJson || !mlirPath || !outputPath) {
+        llvm::errs() << "Error: Missing native driver input\n";
+        return -1;
+    }
+    auto parsed = llvm::json::parse(optionsJson);
+    if (!parsed) {
+        llvm::errs() << "Error: Invalid native options: "
+                     << llvm::toString(parsed.takeError()) << "\n";
+        return -1;
+    }
+    auto *object = parsed->getAsObject();
+    if (!object || object->getInteger("version") != 1) {
+        llvm::errs() << "Error: Unsupported native options version\n";
+        return -1;
+    }
+    eco::EcoNativeOptions opts;
+    opts.rootModule = rootModule ? rootModule : "";
+    bool valid = true;
+    auto boolean = [&](const char *key, bool &value) {
+        if (!object->get(key)) { return; }
+        auto field = object->getBoolean(key);
+        if (!field) { valid = false; return; }
+        value = *field;
+    };
+    auto number = [&](const char *key, auto &value, uint64_t maximum) {
+        if (!object->get(key)) { return; }
+        auto field = object->getInteger(key);
+        if (!field || *field < 0 || static_cast<uint64_t>(*field) > maximum) {
+            valid = false;
+            return;
+        }
+        value = static_cast<std::remove_reference_t<decltype(value)>>(*field);
+    };
+    auto &backend = opts.backendOptions;
+    number("optLevel", opts.optLevel, 3);
+    number("splitCodegen", opts.splitCodegen, UINT32_MAX);
+    number("parallelOpt", opts.parallelOpt, 2);
+    boolean("cacheEnabled", backend.cache.enabled);
+    number("cacheMaxBytes", backend.cache.maxBytes, INT64_MAX);
+    if (object->get("cacheDirectory")) {
+        auto directory = object->getString("cacheDirectory");
+        if (directory && !directory->contains('\0')) { backend.cache.directory = directory->str(); }
+        else { valid = false; }
+    }
+    number("splitMinFunctions", backend.splitMinFunctions, UINT32_MAX);
+    boolean("splitLpt", backend.splitLpt);
+    boolean("splitKeepLeafCapCopies", backend.splitKeepLeafCapCopies);
+    number("splitImportLeafMaxOps", backend.splitImportLeafMaxOps, UINT32_MAX);
+    number("splitSoloInlineThreshold", backend.splitSoloInlineThreshold, UINT32_MAX);
+    boolean("darwinUseClang", opts.darwinUseClang);
+    std::vector<std::string> guestArgs;
+    if (object->get("guestArgs")) {
+        auto *arguments = object->getArray("guestArgs");
+        if (!arguments) { valid = false; }
+        else {
+            for (const auto &argument : *arguments) {
+                auto text = argument.getAsString();
+                if (!text || text->contains('\0')) { valid = false; break; }
+                guestArgs.push_back(text->str());
+            }
+        }
+    }
+    if (!valid) {
+        llvm::errs() << "Error: Invalid native option value\n";
+        return -1;
+    }
+    if (std::strcmp(outputPath, ":jit:") == 0) {
+        static int anchor = 0;
+        std::string self = llvm::sys::fs::getMainExecutable("eco", &anchor);
+        if (self.empty()) {
+            llvm::errs() << "Error: Could not resolve eco executable\n";
+            return -1;
+        }
+        std::string level = std::to_string(opts.optLevel);
+        llvm::SmallString<256> statusPath;
+        if (auto error = llvm::sys::fs::createTemporaryFile("eco-jit-status", "txt", statusPath)) {
+            llvm::errs() << "Error: Could not create guest status channel: " << error.message() << "\n";
+            return -1;
+        }
+        llvm::FileRemover statusRemover(statusPath);
+        llvm::SmallVector<llvm::StringRef> args{
+            self, "--jit-exec", mlirPath, level, "--jit-status", statusPath, "--"};
+        for (const auto &argument : guestArgs) { args.push_back(argument); }
+        std::string error;
+        int status = llvm::sys::ExecuteAndWait(self, args, std::nullopt, {}, 0, 0, &error);
+        auto readiness = llvm::MemoryBuffer::getFile(statusPath);
+        if (status < 0 || !readiness || (*readiness)->getBuffer() != "ready\n") {
+            llvm::errs() << "Error: JIT child failed before guest execution: " << error << "\n";
+            return -1;
+        }
+        return status;
+    }
+    return eco::compileMlirFileToExecutable(mlirPath, outputPath, opts) == 0 ? 0 : -1;
 }

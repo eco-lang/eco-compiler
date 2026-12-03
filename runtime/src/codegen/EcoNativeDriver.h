@@ -35,6 +35,8 @@
 #ifndef ECO_NATIVE_DRIVER_H
 #define ECO_NATIVE_DRIVER_H
 
+#include "EcoNativeOptions.h"
+
 #include <string>
 #include <vector>
 
@@ -53,6 +55,10 @@ class LoweringStats;
  * that a value is in range.
  */
 struct EcoNativeOptions {
+    EcoBackendOptions backendOptions;
+
+    // Use the clang driver instead of the direct Darwin linker.
+    bool darwinUseClang = false;
     // The LLVM optimization level, 0 to 3. A value above 3 is treated as 3.
     unsigned optLevel = 2;
 

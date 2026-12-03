@@ -1,4 +1,4 @@
-module Terminal.Main exposing (main)
+module Terminal.Main exposing (main, splitGuestArgs)
 
 {-| The program behind the `eco` command: it says which subcommands exist, what
 each one accepts, and which command module runs it.
@@ -25,7 +25,7 @@ Some help text is worded as for the Elm compiler: the `diff` example runs
 
 # Program Entry
 
-@docs main
+@docs main, splitGuestArgs
 
 -}
 
@@ -138,7 +138,7 @@ runCmd =
         example : D.Doc
         example =
             D.vcat
-                [ D.indent 4 (D.green (D.fromChars "eco run src/Main.elm"))
+                [ D.indent 4 (D.green (D.fromChars "eco run src/Main.elm -- guest-arguments"))
                 , D.fromChars ""
                 , reflow "This skips .o emission and external linking for fast edit-run loops."
                 ]
@@ -163,11 +163,15 @@ runCmd =
         , flags = runFlags
         , run =
             \chunks ->
+                let
+                    ( compilerArgs, guestArgs ) =
+                        splitGuestArgs chunks
+                in
                 Chomp.chomp Nothing
-                    (Chomp.expandShortFlags Make.shortFlags chunks)
+                    (Chomp.expandShortFlags Make.shortFlags compilerArgs)
                     [ Chomp.chompMultiple (Chomp.pure identity) Terminal.elmFile Terminal.parseElmFile
                     ]
-                    (Chomp.pure (\optimize_ buildDir_ localPackage_ configPath_ stats_ noCache_ settings_ -> Make.Flags { debug = False, optimize = optimize_, withSourceMaps = False, output = Just (Make.ELF ":jit:"), report = Nothing, docs = Nothing, showPackageErrors = False, buildDir = buildDir_, kernelPackage = Nothing, localPackage = localPackage_, textMlir = False, refreshRegistry = False, configPath = configPath_, stats = stats_, noCache = noCache_, settings = settings_ })
+                    (Chomp.pure (\optimize_ buildDir_ localPackage_ configPath_ stats_ noCache_ settings_ -> Make.Flags { debug = False, optimize = optimize_, withSourceMaps = False, output = Just (Make.Run guestArgs), report = Nothing, docs = Nothing, showPackageErrors = False, buildDir = buildDir_, kernelPackage = Nothing, localPackage = localPackage_, textMlir = False, refreshRegistry = False, configPath = configPath_, stats = stats_, noCache = noCache_, settings = settings_ })
                         |> Chomp.apply (Chomp.chompOnOffFlag "optimize")
                         |> Chomp.apply (Chomp.chompNormalFlag "builddir" Make.buildDir Make.parseBuildDir)
                         |> Chomp.apply (Chomp.chompRepeatableFlag "local-package" Make.localPackage Make.parseLocalPackage)
@@ -184,6 +188,30 @@ runCmd =
                     |> Tuple.second
                     |> Result.map (\( args, flags ) -> Make.run args flags)
         }
+
+
+{-| Split at the first literal `--`, before flag expansion or parsing. Everything
+after it belongs to the guest, including flags, empty arguments and later `--`.
+-}
+splitGuestArgs : List String -> ( List String, List String )
+splitGuestArgs args =
+    splitGuestArgsHelp [] args
+
+
+{-| Accumulate in reverse so even a long compiler argument prefix is stack safe.
+-}
+splitGuestArgsHelp : List String -> List String -> ( List String, List String )
+splitGuestArgsHelp reversed args =
+    case args of
+        [] ->
+            ( List.reverse reversed, [] )
+
+        "--" :: guestArgs ->
+            ( List.reverse reversed, guestArgs )
+
+        arg :: rest ->
+            splitGuestArgsHelp (arg :: reversed) rest
+
 
 
 -- ====== INIT ======

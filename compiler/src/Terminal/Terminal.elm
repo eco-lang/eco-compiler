@@ -1,5 +1,5 @@
 module Terminal.Terminal exposing
-    ( app
+    ( app, compilerArgsBeforeSeparator
     , enabled, disabled
     , flags, noFlags, more, flag, onOff
     , noArgs, zeroOrMore, oneOf, require0, require1, require2, require3
@@ -24,7 +24,7 @@ of the program. `app` drops the disabled ones before doing anything else.
 
 # Application
 
-@docs app
+@docs app, compilerArgsBeforeSeparator
 
 
 # Command registration
@@ -100,7 +100,15 @@ app intro outro registrations =
                                 Error.exitWithUnknown command (List.map toName commands)
 
                             Just (Command cmdData) ->
-                                if List.member "--help" chunks then
+                                if
+                                    List.member "--help"
+                                        (if command == "run" then
+                                            compilerArgsBeforeSeparator chunks
+
+                                         else
+                                            chunks
+                                        )
+                                then
                                     Error.exitWithHelp (Just command) cmdData.details cmdData.example cmdData.args cmdData.flags
 
                                 else
@@ -111,6 +119,29 @@ app intro outro registrations =
                                         Err err ->
                                             Error.exitWithError err
             )
+
+
+{-| Only compiler arguments participate in run-command help detection. Guest
+arguments, including `--help`, start after the first literal separator.
+-}
+compilerArgsBeforeSeparator : List String -> List String
+compilerArgsBeforeSeparator chunks =
+    compilerArgsBeforeSeparatorHelp [] chunks
+
+
+{-| Build the prefix without consuming stack on long argument lists.
+-}
+compilerArgsBeforeSeparatorHelp : List String -> List String -> List String
+compilerArgsBeforeSeparatorHelp reversed chunks =
+    case chunks of
+        [] ->
+            List.reverse reversed
+
+        "--" :: _ ->
+            List.reverse reversed
+
+        arg :: rest ->
+            compilerArgsBeforeSeparatorHelp (arg :: reversed) rest
 
 
 

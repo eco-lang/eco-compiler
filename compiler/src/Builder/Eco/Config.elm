@@ -158,11 +158,12 @@ switchFlag name help =
 {-| The commonly used settings, which the environment and the command line both
 set, with the same meaning (plans/native-options-tidy-up.md):
 
-  - `--opt-level` / `ECO_OPT_LEVEL`: `native.optLevel`, 0 to 3. `-O` is a
+  - `--opt-level` / `ECO_OPT_LEVEL`: `native.optLevel`, auto or 0 to 3. `-O` is a
     short alias of the flag.
   - `--split-codegen` / `ECO_SPLIT_CODEGEN`: `native.splitCodegen`, 0 or more.
   - `--parallel-opt` / `ECO_PARALLEL_OPT`: `native.parallelOpt`, `none`, `dev`
     or `cgu`.
+  - `--object-cache` / `ECO_OBJECT_CACHE`: `native.cacheEnabled`, on or off.
   - `--mono-engine` / `ECO_MONO_ENGINE`: `mono.engine`, `subst`, `solver` or
     `diff`.
   - `--mono-lss` / `ECO_MONO_LSS`: `mono.lss.enabled`, a switch.
@@ -178,7 +179,30 @@ set, with the same meaning (plans/native-options-tidy-up.md):
 -}
 subset : List Setting
 subset =
-    [ intSetting (valueFlag "opt-level" "level" "The LLVM optimization level of native output, 0 to 3 (default 2). -O is short for it: -O1 or -O 1.") "ECO_OPT_LEVEL" "native.optLevel" 0 (Just 3) [ "0", "1", "2", "3" ] (\n cfg -> updateNative (\nc -> { nc | optLevel = n }) cfg)
+    [ { flag = valueFlag "opt-level" "level" "The LLVM optimization level: auto (default, dev/debug O0, optimize O2) or 0 to 3. -O is short for it: -O1 or -O 1."
+      , env = "ECO_OPT_LEVEL"
+      , key = "native.optLevel"
+      , expects = "auto or 0 to 3"
+      , examples = [ "auto", "0", "1", "2", "3" ]
+      , parse =
+            \raw ->
+                (if String.toLower (String.trim raw) == "auto" then
+                    Just -1
+
+                 else
+                    String.toInt (String.trim raw)
+                        |> Maybe.andThen
+                            (\n ->
+                                if n >= 0 && n <= 3 then
+                                    Just n
+
+                                else
+                                    Nothing
+                            )
+                )
+                    |> Maybe.map (\n -> updateNative (\nc -> { nc | optLevel = n }))
+      }
+    , boolSetting (valueFlag "object-cache" "on-or-off" "Cache native object files, on (default) or off.") "ECO_OBJECT_CACHE" "native.cacheEnabled" (\b -> updateNative (\nc -> { nc | cacheEnabled = b }))
     , intSetting (valueFlag "split-codegen" "count" "How many partitions native output is split into and lowered in parallel: 0 chooses (default), 1 splits nothing.") "ECO_SPLIT_CODEGEN" "native.splitCodegen" 0 Nothing [ "0", "1", "8" ] (\n cfg -> updateNative (\nc -> { nc | splitCodegen = n }) cfg)
     , { flag = valueFlag "parallel-opt" "tier" "How native output split into partitions is optimized: none, dev (fastest, no inlining) or cgu (default)."
       , env = "ECO_PARALLEL_OPT"
@@ -288,7 +312,8 @@ set in `eco-config.json`.
 retired : List ( String, String )
 retired =
     List.map (\( old, new ) -> ( old, "use " ++ new ))
-        [ ( "ECO_MONO_LSS_REPORT", "ECO_REPORT_LSS" )
+        [ ( "ECO_OBJ_CACHE", "ECO_OBJECT_CACHE" )
+        , ( "ECO_MONO_LSS_REPORT", "ECO_REPORT_LSS" )
         , ( "ECO_INLINE_REPORT", "ECO_REPORT_INLINE" )
         , ( "ECO_CSE_REPORT", "ECO_REPORT_CSE" )
         , ( "ECO_LIST_REPORT", "ECO_REPORT_LIST" )
@@ -308,7 +333,16 @@ retired =
         , ( "ECO_DEV_OPT_O1", "ECO_OPT_LEVEL=1 with ECO_PARALLEL_OPT=dev" )
         ]
         ++ List.map (\( old, key ) -> ( old, "set " ++ key ++ " in eco-config.json" ))
-            [ ( "ECO_MONO_LSS_MAX_SPECS", "mono.lss.maxSpecsPerGlobal" )
+            [ ( "ECO_MLIR_SPLIT", "native.splitCodegen=1 to disable splitting" )
+            , ( "ECO_OBJ_CACHE_DIR", "native.cacheDirectory" )
+            , ( "ECO_OBJ_CACHE_MAX_SIZE", "native.cacheMaxBytes" )
+            , ( "ECO_SPLIT_MIN_FUNCS", "native.splitMinFunctions" )
+            , ( "ECO_SPLIT_LPT", "native.splitLpt" )
+            , ( "ECO_SPLIT_KEEP_LEAF_CAP_COPIES", "native.splitKeepLeafCapCopies" )
+            , ( "ECO_SPLIT_IMPORT_LEAF_MAX_OPS", "native.splitImportLeafMaxOps" )
+            , ( "ECO_SPLIT_SOLO_INLINE_THRESHOLD", "native.splitSoloInlineThreshold" )
+            , ( "ECO_DARWIN_USE_CLANG", "native.darwinUseClang" )
+            , ( "ECO_MONO_LSS_MAX_SPECS", "mono.lss.maxSpecsPerGlobal" )
             , ( "ECO_MONO_LSS_MAX_SET_SIZE", "mono.lss.maxSetSize" )
             , ( "ECO_MONO_LSS_INSTANCE_QUAL_MAX", "mono.lss.instanceQualMaxInstances" )
             , ( "ECO_SPEC_TYPE_NODE_LIMIT", "mono.limits.specTypeNodes" )

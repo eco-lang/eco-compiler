@@ -1,7 +1,6 @@
 module Eco.NativeDriver exposing
     ( Settings, defaultSettings
-    , lowerAndLink
-    , lowerAndLinkBytes
+    , lowerAndLink, lowerAndLinkConfigured, lowerAndLinkBytes
     )
 
 {-| In-process MLIR lowering and native linking.
@@ -9,7 +8,7 @@ module Eco.NativeDriver exposing
 These functions are only meaningful when called from the unified `eco`
 binary, which statically links the `EcoNativeDriverStatic` library that
 provides the actual MLIR → ELF pipeline. Other front-end builds (Stage 1
-guida.js, Stages 2–4 eco-boot*.js, eco-compiler) link only a stub that
+guida.js, Stages 2–4 eco-boot\*.js, eco-compiler) link only a stub that
 returns a Task failure if these are invoked. The bootstrap stages never
 reach the call site, so the stubs stay unexercised.
 
@@ -21,7 +20,7 @@ reach the call site, so the stubs stay unexercised.
 
 # Lowering
 
-@docs lowerAndLink, lowerAndLinkBytes
+@docs lowerAndLink, lowerAndLinkConfigured, lowerAndLinkBytes
 
 -}
 
@@ -69,6 +68,7 @@ case (rc=-1) — returned when this binary doesn't link
 EcoNativeDriverStatic and only the weak stub of
 `eco_native_lower_and_link` is present (e.g. eco-compiler, or any
 AOT-compiled user program produced by `eco`).
+
 -}
 lowerAndLink : Settings -> String -> String -> String -> Task String ()
 lowerAndLink settings mlirPath outputPath rootModule =
@@ -81,12 +81,26 @@ lowerAndLink settings mlirPath outputPath rootModule =
         rootModule
 
 
+{-| Lower or run MLIR with the complete native options encoded as a flat JSON
+object. `guestArgs` is a JSON string array forwarded only to the guest program.
+
+Driver failures fail the task. Successful native output returns 0; JIT execution
+returns the guest's nonnegative exit status, which is not a driver failure.
+The original `lowerAndLink` API remains available for existing callers.
+
+-}
+lowerAndLinkConfigured : String -> String -> String -> String -> Task String Int
+lowerAndLinkConfigured optionsJson mlirPath outputPath rootModule =
+    Eco.Kernel.NativeDriver.lowerAndLinkConfigured optionsJson mlirPath outputPath rootModule
+
+
 {-| In-memory MLIR variant: lower MLIR text bytes directly to an ELF at
 `outputPath` without a temp `.mlir` file on disk, with the driver's default
 settings. Used by Phase 2 of the single-binary plan.
 
 Same failure semantics as `lowerAndLink` — fails with a `String` error
 message on any pipeline-stage failure.
+
 -}
 lowerAndLinkBytes : Bytes -> String -> Task String ()
 lowerAndLinkBytes bytes outputPath =
