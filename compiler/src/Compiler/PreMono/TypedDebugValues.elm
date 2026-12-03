@@ -33,13 +33,12 @@ reference `Elm.Kernel.Debug.toString`/`log` (`TOpt.VarKernel`), except a node
 whose whole body is such a reference (a kernel alias, such as elm/core's own
 `toString = Elm.Kernel.Debug.toString`).
 
-A `VarDebug` carries the generic type of `Debug`'s annotation, whose variables
-`AssignMVarIds` resolves by name in the enclosing node's scope, so they may be
-the enclosing definition's own `a` or `number`. The reference's type is
-therefore freshened first (`Fresh.freshenType`), and the lambda's parameters
-take the freshened types: monomorphization then fixes them from the context the
-lambda is used in. Where the context leaves a parameter a type variable (a
-let-bound value, a record field), the body prints untyped, as before.
+A `VarDebug` carries its type at the use, as a kernel reference does, and the
+lambda's parameters and result take that type unchanged: its variables are the
+enclosing definition's own, so the lambda is specialized with its context even
+where it is returned from another lambda (`\_ -> Debug.log`). It used to carry
+`Debug`'s generic annotation, which this pass freshened, and such a lambda was
+specialized with its types erased (plans/eco-span-02-canonical-kinds.md P7).
 
 Every node this pass builds goes through `Fresh.mintNewNode`, and a type it
 places at a new position has its arrow slots cleared first, as in
@@ -425,11 +424,11 @@ not the expected arrow spine is left as it is (`original`).
 valueLambda : Ctx -> DebugRef -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 valueLambda ctx ref original =
     let
-        ( freshened, state1 ) =
-            Fresh.freshenType CoreDict.empty ctx.state ref.meta.tipe
+        useType =
+            ref.meta.tipe
 
         ( paramTypes, resultType ) =
-            spine freshened
+            spine useType
 
         arity =
             if ref.name == "log" then
@@ -444,16 +443,16 @@ valueLambda ctx ref original =
     else
         let
             ( binders, ctx1 ) =
-                freshBinders { ctx | state = state1 } paramTypes
+                freshBinders ctx paramTypes
 
             body =
                 TOpt.Call A.zero
-                    (ref.rebuild { tipe = freshened, tvar = ref.meta.tvar })
+                    (ref.rebuild { tipe = useType, tvar = ref.meta.tvar })
                     (List.map binderRef binders)
                     (plainMeta (clearArrows resultType))
 
             lambda =
-                TOpt.Function Nothing binders body (plainMeta (clearArrows freshened))
+                TOpt.Function Nothing binders body (plainMeta (clearArrows useType))
         in
         mint (bump (\m -> { m | rewritten = m.rewritten + 1 }) ctx1) lambda
 
@@ -464,14 +463,14 @@ with a non-trivial `label` let-bound outside the lambda.
 partialLog : Ctx -> A.Region -> DebugRef -> TOpt.Expr TypeIds.MVarId -> TOpt.Meta TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 partialLog ctx region ref label callMeta =
     let
-        ( freshened, state1 ) =
-            Fresh.freshenType CoreDict.empty ctx.state ref.meta.tipe
+        useType =
+            ref.meta.tipe
     in
-    case spine freshened of
+    case spine useType of
         ( [ _, valueType ], resultType ) ->
             let
                 ( binders, ctx1 ) =
-                    freshBinders { ctx | state = state1 } [ valueType ]
+                    freshBinders ctx [ valueType ]
 
                 ( labelRef, wrap, ctx2 ) =
                     if trivial label then
@@ -492,7 +491,7 @@ partialLog ctx region ref label callMeta =
 
                 body =
                     TOpt.Call region
-                        (ref.rebuild { tipe = freshened, tvar = ref.meta.tvar })
+                        (ref.rebuild { tipe = useType, tvar = ref.meta.tvar })
                         (labelRef :: List.map binderRef binders)
                         (plainMeta (clearArrows resultType))
 
@@ -549,7 +548,7 @@ mint ctx expr =
         ( minted, state1 ) =
             Fresh.mintNewNode ctx.state expr
     in
-    ( minted, { ctx | state = state1 } )
+    ( minted, ctx )
 
 
 bump : (Metrics -> Metrics) -> Ctx -> Ctx

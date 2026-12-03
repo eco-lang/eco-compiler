@@ -3102,7 +3102,8 @@ fpInts xs =
     String.join "," (List.map String.fromInt xs)
 
 
-{-| Appends every field of a `CallInfo` except `fastEvaluatorSpec`.
+{-| Appends every field of a `CallInfo` except `fastEvaluatorSpec` and the advisory
+`setArity`.
 -}
 fpCallInfo : Mono.CallInfo -> FpState -> FpState
 fpCallInfo ci st =
@@ -3161,6 +3162,17 @@ fpCallInfo ci st =
                 ++ "|rt="
             )
         |> fpTy ci.evaluatorReturnType
+        -- The pre-erasure type a `Debug` call prints: after `EraseWrappers` it is
+        -- the only difference between `Debug.toString` at `String` and at an
+        -- erased `Box String`, whose closures must not be interchanged.
+        |> (\a ->
+                case ci.printType of
+                    Just pt ->
+                        a |> fpStr "|pt=" |> fpTy pt
+
+                    Nothing ->
+                        a
+           )
 
 
 {-| Appends an expression, with the type of each node that has one, leaving out

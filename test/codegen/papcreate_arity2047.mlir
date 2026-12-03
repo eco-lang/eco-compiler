@@ -8209,7 +8209,7 @@ module {
   }
 
   func.func @main() -> i64 {
-    %pap = "eco.papCreate"() {slot_kinds = array<i8>, function = @sum2047,
+    %pap = "eco.papCreate"() {_result_kind = 1 : i8, slot_kinds = array<i8>, function = @sum2047,
       arity = 2047 : i64,
       num_captured = 0 : i64
     } : () -> !eco.value

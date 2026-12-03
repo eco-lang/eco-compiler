@@ -30,7 +30,7 @@ module {
     %c20 = arith.constant 20 : i64
 
     // --- P6 then P1: create + non-saturating extend + saturating extend.
-    %pap = "eco.papCreate"() {
+    %pap = "eco.papCreate"() {_result_kind = 1 : i8, 
       function = @add3,
       arity = 3 : i64,
       num_captured = 0 : i64,
@@ -54,7 +54,7 @@ module {
     // CHECK: [eco.dbg] 6
 
     // --- Fused partial saturated through the GENERIC apply path.
-    %pap2 = "eco.papCreate"() {
+    %pap2 = "eco.papCreate"() {_result_kind = 1 : i8, 
       function = @add3,
       arity = 3 : i64,
       num_captured = 0 : i64,
@@ -77,7 +77,7 @@ module {
     // CHECK: [eco.dbg] 15
 
     // --- Negative: multi-use create — P6 must not fire; both correct.
-    %pap3 = "eco.papCreate"() {
+    %pap3 = "eco.papCreate"() {_result_kind = 1 : i8, 
       function = @add3,
       arity = 3 : i64,
       num_captured = 0 : i64,

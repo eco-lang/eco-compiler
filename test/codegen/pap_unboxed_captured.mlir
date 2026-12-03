@@ -20,7 +20,7 @@ module {
     // Create PAP with two unboxed captured values
     // arity = 3 (2 captured + 1 remaining)
     // slot_kinds = [1, 1] (both captures are i64)
-    %pap = "eco.papCreate"(%i10, %i20) {
+    %pap = "eco.papCreate"(%i10, %i20) {_result_kind = 1 : i8, 
       function = @add_three_ints,
       arity = 3 : i64,
       num_captured = 2 : i64,
@@ -43,7 +43,7 @@ module {
     // Test with different captured values
     %i100 = arith.constant 100 : i64
     %i200 = arith.constant 200 : i64
-    %pap2 = "eco.papCreate"(%i100, %i200) {
+    %pap2 = "eco.papCreate"(%i100, %i200) {_result_kind = 1 : i8, 
       function = @add_three_ints,
       arity = 3 : i64,
       num_captured = 2 : i64,

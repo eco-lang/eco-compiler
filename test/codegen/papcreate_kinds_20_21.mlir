@@ -241,7 +241,7 @@ module {
     %a18 = arith.constant 19 : i64
     %a19 = arith.constant 19.25 : f64
     %a20 = arith.constant 20.25 : f64
-    %pap = "eco.papCreate"(%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7, %a8, %a9, %a10, %a11, %a12, %a13, %a14, %a15, %a16, %a17, %a18, %a19, %a20) {slot_kinds = array<i8: 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2>, function = @k53,
+    %pap = "eco.papCreate"(%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7, %a8, %a9, %a10, %a11, %a12, %a13, %a14, %a15, %a16, %a17, %a18, %a19, %a20) {_result_kind = 1 : i8, slot_kinds = array<i8: 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2>, function = @k53,
       arity = 53 : i64,
       num_captured = 21 : i64
     } : (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f64, f64) -> !eco.value

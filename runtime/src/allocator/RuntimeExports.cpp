@@ -2343,39 +2343,11 @@ inline Closure* spliceArgsForSaturatedCall(uint64_t& closure_bits_inout,
                                             uint32_t& max_values_out,
                                             ClosureKinds& kinds_out);
 
-// Writes the value of the boxed Int, Float or Char `boxed` to `result_slot` as the type `desired_kind`
-// (1 to 3) names. `boxed` must be a heap object (asserted) of the kind `desired_kind` names; that is not
-// checked, the value is read from the word after the header.
-//
-// A closure returns boxed where its caller wants a primitive when it was specialized under an erased
-// type variable: a compiled lambda whose Elm result is an Int at the use, but whose specialization lost
-// that type (`List.map3 (\_ -> Debug.log) ...`, test/eco-elm-conformance/ListMapNKernelClosureKindTest.elm).
-// Kernel values no longer do (REP_CLOSURE_003), so this conversion stays only for that case
-// (plans/eco-span-02-canonical-kinds.md, P5 findings).
-void deliverPrimitiveFromBoxed(HPtr boxed, uint8_t desired_kind, void* result_slot) {
-    void* obj = hpointerToPtr(boxed.toBits());
-    assert(obj && "deliverPrimitiveFromBoxed: cannot un-box null/embedded HPointer");
-    const char* base = static_cast<const char*>(obj) + sizeof(Header);
-    switch (desired_kind) {
-        case 1: {
-            int64_t v;
-            memcpy(&v, base, sizeof(v));
-            *static_cast<int64_t*>(result_slot) = v;
-            break;
-        }
-        case 2: {
-            double f;
-            memcpy(&f, base, sizeof(f));
-            *static_cast<double*>(result_slot) = f;
-            break;
-        }
-        default: {
-            uint32_t c;
-            memcpy(&c, base, sizeof(c));
-            *static_cast<uint32_t*>(result_slot) = c;
-            break;
-        }
-    }
+// A closure has the kinds of its Elm type (REP_CLOSURE_003), so one whose evaluator returns boxed never
+// has an Int, Float or Char result its caller wants raw. Aborts in every build; there is no conversion
+// (plans/eco-span-02-canonical-kinds.md, P7).
+[[noreturn]] static void boxedPrimitiveResultDefect() {
+    canonicalKindDefect("a closure returned an Int, Float or Char boxed", "eco_apply_closure_eval");
 }
 
 // Calls the closure `closure_bits`, whose evaluator returns kind `K`, with its captured values and the
@@ -2444,8 +2416,8 @@ inline bool tryInvokeSaturatedDirect(Closure* closure,
             using FnT = void* (*)(void**);
             HPtr boxed = HPtr::fromBits(reinterpret_cast<uint64_t>(reinterpret_cast<FnT>(eval)(argv)));
             ecoRootRelease(saved_range);
-            if (desired_kind == 0) *static_cast<HPtr*>(result_slot) = boxed;
-            else deliverPrimitiveFromBoxed(boxed, desired_kind, result_slot);
+            if (desired_kind != 0) boxedPrimitiveResultDefect();
+            *static_cast<HPtr*>(result_slot) = boxed;
             return true;
         }
         case 1: {
@@ -2990,11 +2962,8 @@ void invokeSaturatedTyped(uint64_t closure_bits,
             using FnT = void* (*)(void**);
             void* r = reinterpret_cast<FnT>(eval)(combined_args);
             HPtr boxed = HPtr::fromBits(reinterpret_cast<uint64_t>(r));
-            if (desired_kind == 0) {
-                *static_cast<HPtr*>(result_slot) = boxed;
-            } else {
-                deliverPrimitiveFromBoxed(boxed, desired_kind, result_slot);
-            }
+            if (desired_kind != 0) boxedPrimitiveResultDefect();
+            *static_cast<HPtr*>(result_slot) = boxed;
             break;
         }
         case 1: {  // PK_Int (i64)

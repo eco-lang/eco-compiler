@@ -513,11 +513,9 @@ Kernel licences re-audited (95 + 56 + 56 lines).
   `ListMapNKernelClosureKindTest`/`ListMapNFunctionValueKindTest`, where real compiled code does it:
   `List.map3 (\_ -> Debug.log) … [1.5, 2.5]` specializes the inner `Debug.log` lambda with its type variable
   erased (`(!eco.value, !eco.value) -> !eco.value`), so a closure whose Elm result is a Float returns it
-  boxed. G2 therefore holds for kernel values (checked at compile time) but not for compiled lambdas
-  specialized under an erased type variable. `deliverPrimitiveFromBoxed` and the boxed-result unboxing in
-  `kernelListMapN`, JsArray's `directResultToSlot` and `String.map` are kept. **Follow-up** (before plans
-  03–05 assume a callback's result kind): make monomorphization connect the inner lambda's type through a
-  function-returning lambda, then retire the result conversion.
+  boxed. G2 therefore holds for kernel values (checked at compile time) but not for the lambdas the
+  pre-mono passes build for `Debug` values (§P7: a user-written lambda of the same shape is typed). `deliverPrimitiveFromBoxed` and the boxed-result unboxing in
+  `kernelListMapN`, JsArray's `directResultToSlot` and `String.map` are kept. Fixed by §P7.
 
 **P6.** HEAP_046 and REP_CLOSURE_002 amended, REP_CLOSURE_003 added (with the known gap),
 `value-representation.md`, `closures-and-calls.md`, `lambda-set-specialization.md`, `span-fusion.md` §3.7.
@@ -575,3 +573,42 @@ Errors fixed in this revision:
   native-only. P0 paths fixed.
 - Benchmark names were module names; replaced by workload names; no Task workload exists (added to P5).
 - `Debug.log`/`toString` are canonical as a side effect of `TypedDebugValues`, not by design.
+
+## P7. Typed `Debug` value lambdas and the closure-result conversion removed (2026-12-03)
+
+**Finding (corrects §Implementation P4/P5).** The G2 gap is not a monomorphization limit. Compiled over
+`List.map3 … [1.5, 2.5]`, `\_ -> \s x -> x` and a local `pick _ = \_ x -> x` both give an inner lambda
+returning `f64`; only `\_ -> Debug.log` gives `(!eco.value, !eco.value) -> !eco.value`. `TOpt.VarDebug`
+carries the generic type of `Debug`'s annotation (`LocalOpt/Typed/Expression.elm`, "The annotation's
+generic type, not the type at this use"), so `TypedDebugValues` freshens it and gives its lambda fresh
+type variables, which monomorphization ties to the context only where the lambda is passed directly; a
+lambda returned from another lambda stays erased. `TypedKernelValues` does the same for `Debug.todo`, and
+freshens use-site types too, which disconnects a type that names the enclosing definition's variables.
+`_Int`/`_Float`/`_Char` variants of `Debug.log` would not help: the lambda's body is an inline `eco.dbg`,
+not a kernel call, and the missing piece is the lambda's own type.
+
+**Steps.**
+1. Test first: `test/eco-mlir/src/DebugValueKindTest.elm`. `Debug.log` and `Debug.log label` returned from
+   lambdas at `Float`, `Int` and `Char`, and `Debug.toString` at `Int`; `CHECK-MLIR` pins the inner
+   lambdas' raw signatures and forbids `(!eco.value…) -> (!eco.value)` for a `Main` lambda. Fails before.
+2. `LocalOpt/Typed/Expression.elm`: `VarDebug` gets the use-site type (`tipe`), as `VarKernel` does. Both
+   engines already type a saturated `Debug` call as a kernel call from that type, and `Debug`'s kernel ABI
+   is boxed regardless (`deriveKernelAbiType`), so only the value lambdas change.
+3. `TypedDebugValues` and `TypedKernelValues`: build the lambda from the reference's own type, not a
+   freshened copy (its variables are the enclosing definition's, which is what connects them). For
+   `Debug.todo`, the candidate check uses `Debug.todo`'s declared shape (`String -> a`) instead of the
+   reference's type, which no longer has a bare variable. Docs of both modules updated.
+4. Retire the closure-result conversion (P5 as planned): `deliverPrimitiveFromBoxed` and the boxed-result
+   unboxing in `kernelListMapN`, JsArray's `directResultToSlot` and `String.map` call `canonicalKindDefect`
+   instead; the 8 hand-written codegen fixtures get `_result_kind` on their `papCreate`s.
+4b. **Found by the gate:** `DebugToStringAsValueTest` printed `List.map Debug.toString [ Box "x" ]` as
+   `["\"x\""]`. With the Debug lambdas typed concretely, `EraseWrappers` now erases `Box` (it used to be
+   kept because a type variable viewed it), and the `String` and `Box String` toString lambdas then differ
+   only in their call's `printType`. `AbiCloning`'s instance fingerprint left `printType` out, so the two
+   counted as interchangeable and the `boxes` site was stamped with the `strings` lambda: a silent
+   miscompile, latent before P7. `fpCallInfo` now includes `printType`;
+   `compiler/tests/Compiler/MonoOpt/AbiCloningFenceTest.elm` has a case for it (fails without the fix).
+5. REP_CLOSURE_002/003 lose the known-gap wording; `closures-and-calls.md` and `span-fusion.md` §3.7
+   likewise. Gates: elm-tests, `full`, bootstrap, AOT, stress, and the validate E2E + stress (the aborts
+   are release-build aborts too, so the normal gate already exercises them).
+

@@ -15,7 +15,7 @@ module {
   func.func @main() -> i64 {
     // Create a closure wrapping @double_float
     // arity = 1, expects unboxed f64 argument
-    %closure = "eco.papCreate"() {
+    %closure = "eco.papCreate"() {_result_kind = 2 : i8, 
       function = @double_float,
       arity = 1 : i64,
       num_captured = 0 : i64,

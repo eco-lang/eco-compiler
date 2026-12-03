@@ -15,9 +15,9 @@ result. A reference to such a kernel used as a value does not: the closure it
 makes has the kernel's boxed parameter and result kinds even where its Elm type
 says `Int`, `Float` or `Char`. `List.map Json.Decode.succeed ints` passed a
 closure taking a boxed `a`; `Hash.value` as a value returned its `Int` boxed.
-The runtime converted at each call (REP_CLOSURE_002, `deliverPrimitiveFromBoxed`).
+The runtime used to convert at each call; it now aborts on such a closure.
 This pass gives every such value the shape `\x -> succeed x` already has: a
-lambda whose parameters monomorphization types from the context, and whose body
+lambda typed with the reference's type at the use, and whose body
 is the saturated call that does the boxing.
 
 A reference is rewritten when it is not the function of a saturated call, and
@@ -48,9 +48,11 @@ The rules, applied bottom-up in every expression of every node:
 Saturated calls are left alone, and so is an alias node itself (a node whose
 whole body is a kernel reference): later passes treat such a node as the kernel.
 
-The reference's type is freshened first (`Fresh.freshenType`), as in
-`TypedDebugValues`, and the lambda's parameters take the freshened types, so
-monomorphization fixes them from the context the lambda is used in. Every node
+The lambda's parameters and result take the reference's type at the use
+unchanged, as in `TypedDebugValues`: a copy with fresh variables would lose its
+tie to the enclosing definition's variables. For `Debug.todo` the check above
+reads `Debug.todo`'s declared shape (`String -> a`), since the reference's type
+is the use's; its result is a bare variable, so it always matches. Every node
 this pass builds goes through `Fresh.mintNewNode`, and a type it places at a new
 position has its arrow slots cleared first.
 
@@ -461,7 +463,12 @@ kernelRef ctx expr =
                 candidate (List.length (Tuple.first (spine meta.tipe))) meta.tipe meta (TOpt.VarKernel region prefix home name)
 
         TOpt.VarDebug region "todo" home unused meta ->
-            candidate 1 meta.tipe meta (TOpt.VarDebug region "todo" home unused)
+            -- `Debug.todo : String -> a`: its result is a bare variable.
+            if List.length (Tuple.first (spine meta.tipe)) == 1 then
+                Just { arity = 1, meta = meta, rebuild = TOpt.VarDebug region "todo" home unused }
+
+            else
+                Nothing
 
         _ ->
             Nothing
@@ -525,16 +532,16 @@ valueOrSelf ctx expr =
 
 
 {-| `\_kvN … -> K _kvN …`, one parameter per spine argument. A reference whose
-freshened type is not the expected arrow spine is left as it is (`original`).
+type is not the expected arrow spine is left as it is (`original`).
 -}
 valueLambda : Ctx -> KernelRef -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 valueLambda ctx ref original =
     let
-        ( freshened, state1 ) =
-            Fresh.freshenType CoreDict.empty ctx.state ref.meta.tipe
+        useType =
+            ref.meta.tipe
 
         ( paramTypes, resultType ) =
-            spine freshened
+            spine useType
     in
     if List.length paramTypes /= ref.arity then
         ( original, ctx )
@@ -542,16 +549,16 @@ valueLambda ctx ref original =
     else
         let
             ( binders, ctx1 ) =
-                freshBinders { ctx | state = state1 } paramTypes
+                freshBinders ctx paramTypes
 
             body =
                 TOpt.Call A.zero
-                    (ref.rebuild { tipe = freshened, tvar = ref.meta.tvar })
+                    (ref.rebuild { tipe = useType, tvar = ref.meta.tvar })
                     (List.map binderRef binders)
                     (plainMeta (clearArrows resultType))
 
             lambda =
-                TOpt.Function Nothing binders body (plainMeta (clearArrows freshened))
+                TOpt.Function Nothing binders body (plainMeta (clearArrows useType))
         in
         mint (bump (\m -> { m | values = m.values + 1 }) ctx1) lambda
 
@@ -562,11 +569,11 @@ non-trivial supplied argument let-bound outside the lambda.
 partialLambda : Ctx -> A.Region -> KernelRef -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 partialLambda ctx region ref args callMeta =
     let
-        ( freshened, state1 ) =
-            Fresh.freshenType CoreDict.empty ctx.state ref.meta.tipe
+        useType =
+            ref.meta.tipe
 
         ( paramTypes, resultType ) =
-            spine freshened
+            spine useType
 
         supplied =
             List.length args
@@ -580,7 +587,7 @@ partialLambda ctx region ref args callMeta =
                 List.drop supplied paramTypes
 
             ( binders, ctx1 ) =
-                freshBinders { ctx | state = state1 } missing
+                freshBinders ctx missing
 
             ( argRefs, wraps, ctx2 ) =
                 List.foldl
@@ -606,7 +613,7 @@ partialLambda ctx region ref args callMeta =
 
             body =
                 TOpt.Call region
-                    (ref.rebuild { tipe = freshened, tvar = ref.meta.tvar })
+                    (ref.rebuild { tipe = useType, tvar = ref.meta.tvar })
                     (List.reverse argRefs ++ List.map binderRef binders)
                     (plainMeta (clearArrows resultType))
 
@@ -664,7 +671,7 @@ mint ctx expr =
         ( minted, state1 ) =
             Fresh.mintNewNode ctx.state expr
     in
-    ( minted, { ctx | state = state1 } )
+    ( minted, ctx )
 
 
 bump : (Metrics -> Metrics) -> Ctx -> Ctx

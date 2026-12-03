@@ -109,7 +109,7 @@ apply(closure, args[0..n), argKinds, desiredKind):
     return apply(next, args[remaining..n), argKinds[remaining..n), desiredKind)
 ```
 
-Notice that the over-application branch needs nothing from the caller about how `next` is staged. The saturated branch converts the arguments into the slots' declared kinds. It also converts the result from the closure's real kind into the kind the caller asked for. Kernel values have the kinds of their Elm types (REP_CLOSURE_003), but a compiled lambda specialized under an erased type variable can still return an Int boxed where its use wants it raw, so unboxing a result stays.
+Notice that the over-application branch needs nothing from the caller about how `next` is staged. The saturated branch converts the arguments into the slots' declared kinds. It boxes a raw result where the caller asked for a boxed one, but never unboxes: every closure has the kinds of its Elm types (REP_CLOSURE_003), so a boxed result where the caller wants an Int, Float or Char is a defect and aborts.
 
 Extension, `eco_pap_extend_l`, never mutates a closure. It allocates a fresh closure with room for the applied slots only, copies the existing captures and extension words, converts each added argument to its slot's kind, and shares the descriptor. Conversion can box, and boxing can collect, so it happens before the fresh closure is allocated, while only the old closure and the arguments need rooting. Because extension copies, a closure is never written after it is built: a zero-capture closure can be an interned singleton, and every closure stays valid as a published object, the rule the collector rests on.
 

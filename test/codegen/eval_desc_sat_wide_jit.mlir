@@ -2157,10 +2157,10 @@ module {
   }
 
   func.func @main() -> i64 {
-    %f21 = "eco.papCreate"() {slot_kinds = array<i8>, function = @sum21, arity = 21 : i64, num_captured = 0 : i64} : () -> !eco.value
+    %f21 = "eco.papCreate"() {_result_kind = 1 : i8, slot_kinds = array<i8>, function = @sum21, arity = 21 : i64, num_captured = 0 : i64} : () -> !eco.value
     %r21 = func.call @apply21(%f21) : (!eco.value) -> i64
     eco.dbg %r21 : i64
-    %f2047 = "eco.papCreate"() {slot_kinds = array<i8>, function = @first2047, arity = 2047 : i64, num_captured = 0 : i64} : () -> !eco.value
+    %f2047 = "eco.papCreate"() {_result_kind = 1 : i8, slot_kinds = array<i8>, function = @first2047, arity = 2047 : i64, num_captured = 0 : i64} : () -> !eco.value
     %r2047 = func.call @apply2047(%f2047) : (!eco.value) -> i64
     eco.dbg %r2047 : i64
     %zero = arith.constant 0 : i64

@@ -289,7 +289,7 @@ tiers identical across `map`, `foldl`, `filter`, `indexedMap`, `initialize` and 
 
 ### 3.7 Int, Float and Char are always unboxed
 
-**Implemented 2026-12-03** (plans/eco-span-02-canonical-kinds.md): G1 is checked in heap-validating builds at the list stores and in the collectors (HEAP_046), G2 by the typed kernel values pass and a compile-time check in both engines (REP_CLOSURE_003), and the list-head conversions that tolerated boxed primitives are gone. Closure-result conversion stays: a compiled lambda specialized under an erased type variable can still return a primitive boxed, so a template calling a callback must not yet assume its result kind (plans/eco-span-02, P5 findings).
+**Implemented 2026-12-03** (plans/eco-span-02-canonical-kinds.md): G1 is checked in heap-validating builds at the list stores and in the collectors (HEAP_046), G2 by the typed kernel values pass and a compile-time check in both engines (REP_CLOSURE_003), and the list-head conversions that tolerated boxed primitives are gone. The closure-result conversion is gone too (P7: the `Debug` value lambdas are typed at their use), so a template calling a callback may assume its result has the kind of its Elm type; a boxed one aborts.
 
 Templates depend on two guarantees:
 - **Canonical element kinds.** Every list cell, list backing slot and JsArray slot that holds an Int,

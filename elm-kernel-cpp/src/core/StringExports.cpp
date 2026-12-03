@@ -308,14 +308,12 @@ HPtr Elm_Kernel_String_map(HPtr closure, HPtr str) {
     const size_t n = chars.size();
     {
         Elm::DirectCall dc(&closureHP, 1);
-        // A closure specialized under an erased type variable returns its Char boxed (see
-        // deliverPrimitiveFromBoxed), so both result kinds are read.
-        if (charCallFits(dc) && (dc.resultKind() == 3 || dc.resultKind() == 0)) {
-            const uint32_t rk = dc.resultKind();
+        // A Char-returning closure returns its Char raw (REP_CLOSURE_003); any other closure takes the
+        // general path, whose eco_apply_closure_eval aborts on a boxed result.
+        if (charCallFits(dc) && dc.resultKind() == 3) {
             for (size_t i = 0; i < n;) {
                 uint64_t args[1] = { Elm::StringOps::nextCodePoint(chars.data(), n, i) };
-                uint64_t r = Elm::DirectCall::unbox(dc.call(args), rk == 0 ? 3 : 0);
-                Elm::StringOps::appendCodePoint(result, static_cast<uint32_t>(r));
+                Elm::StringOps::appendCodePoint(result, static_cast<uint32_t>(dc.call(args)));
             }
             return materializeString(result);
         }

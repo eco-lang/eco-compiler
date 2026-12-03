@@ -334,8 +334,9 @@ static bool listMapNDirect(int n_args, HPointer* lists, HPointer& closureHP, uin
                 }
             }
             uint64_t r = dc.call(args);
-            // A closure specialized under an erased type variable returns boxed (deliverPrimitiveFromBoxed).
-            if (rc == 0 && resultKind != 0) r = Elm::DirectCall::unbox(r, resultKind);
+            // A closure has the kinds of its Elm type (REP_CLOSURE_003): a boxed result where the list
+            // holds a primitive is a defect, not converted.
+            if (rc == 0 && resultKind != 0) canonicalKindDefect("a closure returned an Int, Float or Char boxed", "kernelListMapN");
             Unboxable v;
             switch (resultKind) {
                 case 0: v.p = Export::decode(r); break;
