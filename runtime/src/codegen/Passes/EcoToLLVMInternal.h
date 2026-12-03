@@ -700,10 +700,6 @@ struct EcoRuntime {
     // with `llvm.func`s. A function that is not in it was never a `func.func`.
     llvm::StringMap<mlir::FunctionType> origFuncTypes;
 
-    // The index the next string-literal global `__eco_str_N` gets. It starts
-    // at 0 in each `EcoRuntime`, so the names depend only on the module.
-    mutable uint64_t stringLiteralCounter = 0;
-
     // Unused: nothing fills or reads it.
     mutable llvm::StringMap<std::vector<uint16_t>> utf16PatternCache;
 
@@ -753,17 +749,16 @@ struct EcoRuntime {
         return topLog && pendingSymbols.contains(name);
     }
 
-    // The index N of the global `__eco_str_N` that holds each non-empty
-    // `eco.string_literal`, by operation. Filled by
-    // `preMaterializeStringLiterals`. Keyed by operations the body conversion
-    // erases, so it is valid only until then.
-    mutable llvm::DenseMap<mlir::Operation *, uint64_t> stringLiteralIndexForOp;
+    // Per-site immutable string-data symbols, filled serially and read only
+    // during frozen conversion. Equal content must keep distinct addresses:
+    // both the runtime interning table and __eco_strlit$ slots use the address
+    // or symbol as their identity key. Operation keys are valid until erased.
+    mutable llvm::DenseMap<mlir::Operation *, mlir::StringAttr> stringLiteralGlobalForOp;
+    mutable llvm::DenseMap<mlir::Operation *, llvm::SmallVector<mlir::StringAttr>> stringCaseGlobalsForOp;
 
-    // The id each string `eco.case` was given, by operation; its pattern
-    // globals are named `__eco_str_case_<id>_<i>`. Filled by
-    // `preMaterializeStringCases`. Keyed by operations the body conversion
-    // erases, so it is valid only until then.
-    mutable llvm::DenseMap<mlir::Operation *, uint64_t> caseIdForOp;
+    // Stable symbol -> complete canonical content key. Unequal keys must fail,
+    // never gain an encounter-order suffix, even if their SHA-256 digests collide.
+    mutable llvm::StringMap<std::string> stringGlobalKeys;
 
     // Fills the symbol cache from the module if it is empty, then makes the
     // object frozen.
@@ -1776,16 +1771,24 @@ void collectPreMatDemand(mlir::MLIRContext *ctx,
                          llvm::ArrayRef<mlir::LLVM::LLVMFuncOp> funcs,
                          std::vector<PreMatDemand> &out);
 
-// Creates, in demand order, the global `__eco_str_N` holding each non-empty
-// string literal in `demand`, and records N in
-// `runtime.stringLiteralIndexForOp`. An all-ASCII literal is stored as bytes,
-// any other as UTF-16. The globals' initializers go through `deferOrBuild`.
+// Serially creates one site's immutable string data. Keys combine the contract's
+// Unicode scalar content frame, owning function symbol, site kind, and the
+// owner-local occurrence of this same content. SHA-256 gives 64 lowercase hex
+// digits. Different sites retain distinct addresses and mutable literal slots.
+// Malformed UTF-8 uses a separate byte frame, preserving existing decoding.
+// Source identity attributes come from the owning function; legacy input belongs
+// explicitly to the backend link unit. Empty strings must not be passed here.
+// Initializers use deferOrBuild and only mutate their own global's region.
+mlir::StringAttr preMaterializeStringData(
+    mlir::OpBuilder &builder, const EcoRuntime &runtime,
+    mlir::Operation *site, mlir::StringAttr value,
+    llvm::StringRef kind, uint64_t sameContentOrdinal);
+
+// Creates each non-empty literal's immutable data before parallel conversion.
 void preMaterializeStringLiterals(
     mlir::OpBuilder &builder, const EcoRuntime &runtime,
     llvm::ArrayRef<PreMatDemand> demand);
-// Gives each string `eco.case` in `demand` an id, in demand order, records it in
-// `runtime.caseIdForOp`, and creates a global `__eco_str_case_<id>_<i>` for each
-// non-empty pattern i, built at once.
+// Creates each non-empty string-case pattern's data through the same path.
 void preMaterializeStringCases(
     mlir::OpBuilder &builder, const EcoRuntime &runtime,
     llvm::ArrayRef<PreMatDemand> demand);

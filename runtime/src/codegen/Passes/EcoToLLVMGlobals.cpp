@@ -794,7 +794,7 @@ void eco::detail::materializeStringLiteralSlots(ModuleOp module,
     // Collected first, in module order, because the slots are appended to the
     // block being iterated. `slots` also serves as the check for an existing
     // slot, instead of a `lookupSymbol` per literal.
-    SmallVector<StringRef> literals;
+    SmallVector<LLVM::GlobalOp> literals;
     for (auto globalOp : module.getOps<LLVM::GlobalOp>()) {
         StringRef name = globalOp.getSymName();
         if (name.starts_with("__eco_strlit$")) {
@@ -807,20 +807,28 @@ void eco::detail::materializeStringLiteralSlots(ModuleOp module,
             continue;
         if (!isa<LLVM::LLVMArrayType>(globalOp.getGlobalType()))
             continue;
-        literals.push_back(name);
+        literals.push_back(globalOp);
     }
     if (literals.empty())
         return;
 
     auto loc = module.getLoc();
     OpBuilder builder = OpBuilder::atBlockEnd(module.getBody());
-    for (StringRef name : literals) {
-        std::string slotName = ("__eco_strlit$" + name).str();
+    for (LLVM::GlobalOp data : literals) {
+        std::string slotName = ("__eco_strlit$" + data.getSymName()).str();
         if (!slots.insert(slotName).second)
             continue;
-        LLVM::GlobalOp::create(builder, loc, i64Ty, /*isConstant=*/false,
-                                       LLVM::Linkage::Internal, slotName,
-                                       builder.getI64IntegerAttr(0));
+        auto slot = LLVM::GlobalOp::create(builder, loc, i64Ty, /*isConstant=*/false,
+                                          LLVM::Linkage::Internal, slotName,
+                                          builder.getI64IntegerAttr(0));
+        // A cache slot belongs to the same unit and source owner as its data,
+        // but its external identity is its own symbol, not the data symbol.
+        for (StringRef attr : {"eco.unit_id", "eco.owner", "eco.module", "eco.package", "eco.identity_version"}) {
+            if (auto value = data->getAttrOfType<StringAttr>(attr)) {
+                slot->setAttr(attr, value);
+            }
+        }
+        slot->setAttr("eco.symbol_id", builder.getStringAttr(slotName));
     }
 
     // Declared here rather than with the other runtime declarations, so that
