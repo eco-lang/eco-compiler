@@ -39,8 +39,16 @@ __attribute__((weak)) int eco_native_has_jit_runner() {
 
 // Returns -1 without reading its arguments (overridden by EcoJitRunnerStatic).
 __attribute__((weak)) int eco_native_run_jit_file(const char * /*mlirPath*/,
-                                                   int /*optLevel*/) {
+                                                   int /*optLevel*/,
+                                                   const char * /*statusPath*/) {
     return -1;
 }
 
 } // extern "C"
+
+// Returns -1 when the configured native driver is not linked into an AOT program.
+extern "C" __attribute__((weak)) int eco_native_lower_and_link_configured(
+    const char * /*optionsJson*/, const char * /*mlirPath*/,
+    const char * /*outputPath*/, const char * /*rootModule*/) {
+    return -1;
+}

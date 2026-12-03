@@ -34,6 +34,8 @@
 #include <cstdio>
 #include <cstring>
 #include <atomic>
+#include <charconv>
+#include <vector>
 #include <csignal>
 #include <iostream>
 
@@ -112,10 +114,8 @@ void Eco_Kernel_register_all_gc_roots();
 
 // Optional in-process EcoJIT runner, linked into the unified `eco` binary via
 // EcoJitRunnerStatic. Used when `eco` is spawned with `--jit-exec <mlirPath>`.
-#if !defined(_WIN32)
-__attribute__((weak)) int eco_native_has_jit_runner();
-__attribute__((weak)) int eco_native_run_jit_file(const char *mlirPath, int optLevel);
-#endif
+int eco_native_has_jit_runner();
+int eco_native_run_jit_file(const char *mlirPath, int optLevel, const char *statusPath);
 
 } // extern "C"
 
@@ -128,6 +128,19 @@ struct MainArgs {
     char **argv;
     int result;
 };
+
+namespace {
+// A guest view is installed only on the one mutator before any guest Elm code runs.
+std::vector<char *> guestArgs;
+} // namespace
+
+// Returns the guest's full argv, or -1 to retain the operating system's argv for AOT and embedding.
+extern "C" int eco_runtime_get_guest_args(char ***argv) {
+    if (guestArgs.empty())
+        return -1;
+    *argv = guestArgs.data();
+    return static_cast<int>(guestArgs.size()) - 1;
+}
 
 // Runs the Elm program on the calling thread, making it the mutator, and
 // stores the exit code in `arg`'s `result`.
@@ -147,15 +160,48 @@ struct MainArgs {
 static void *eco_main_thread(void *arg) {
     auto *args = static_cast<MainArgs *>(arg);
 
-    if (args->argc >= 3 && std::strcmp(args->argv[1], "--jit-exec") == 0) {
-#if !defined(_WIN32)
-        if (eco_native_has_jit_runner && eco_native_has_jit_runner() != 0 &&
-            eco_native_run_jit_file) {
-            int optLevel = args->argc >= 4 ? std::atoi(args->argv[3]) : 0;
-            args->result = eco_native_run_jit_file(args->argv[2], optLevel);
+    if (args->argc >= 2 && std::strcmp(args->argv[1], "--jit-exec") == 0 &&
+        eco_native_has_jit_runner() != 0) {
+        // The capability check must precede parsing: --jit-exec is ordinary guest data in AOT.
+        if (args->argc < 3 || args->argv[2][0] == '\0') {
+            std::fprintf(stderr, "Error: --jit-exec requires an MLIR file path\n");
+            args->result = -1;
             return nullptr;
         }
-#endif
+        int optLevel = 0;
+        if (args->argc >= 4) {
+            const char *text = args->argv[3];
+            const char *end = text + std::strlen(text);
+            auto parsed = std::from_chars(text, end, optLevel);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || optLevel < 0 || optLevel > 3) {
+                std::fprintf(stderr, "Error: --jit-exec optimization level must be 0 through 3\n");
+                args->result = -1;
+                return nullptr;
+            }
+        }
+        int next = 4;
+        const char *statusPath = nullptr;
+        if (args->argc > next && std::strcmp(args->argv[next], "--jit-status") == 0) {
+            if (args->argc <= next + 1 || args->argv[next + 1][0] == '\0') {
+                std::fprintf(stderr, "Error: --jit-status requires a file path\n");
+                args->result = -1;
+                return nullptr;
+            }
+            statusPath = args->argv[next + 1];
+            next += 2;
+        }
+        if (args->argc > next && std::strcmp(args->argv[next], "--") != 0) {
+            std::fprintf(stderr, "Error: --jit-exec guest arguments must follow --\n");
+            args->result = -1;
+            return nullptr;
+        }
+        guestArgs.push_back(args->argv[2]);
+        for (int i = next + 1; i < args->argc; ++i)
+            guestArgs.push_back(args->argv[i]);
+        guestArgs.push_back(nullptr);
+        args->result = eco_native_run_jit_file(args->argv[2], optLevel, statusPath);
+        guestArgs.clear();
+        return nullptr;
     }
 
     Elm::Allocator::instance().initialize();

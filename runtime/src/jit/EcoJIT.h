@@ -154,13 +154,16 @@ public:
     // the translated module defines without local linkage have a wrapper.
     llvm::Expected<void (*)(void **)> lookupPacked(llvm::StringRef name) const;
 
+    // Runs the module initializers once, returning any materialization or initialization error.
+    // The caller must install stack maps and runtime roots before this can run guest code.
+    llvm::Error initialize();
+
     // Calls the function `name` through its packed wrapper with `args`,
     // laid out as `lookupPacked` describes.
     //
     // Runs the module's initializers first, on the first call only; a
-    // failure in them is not reported (see `initialize`). Returns an error if
-    // the wrapper cannot be found. `args` must have an element for every
-    // argument and, for a function that returns a value, for the result;
+    // failure in them is returned, as is a missing wrapper. `args` must have an
+    // element for every argument and, for a function that returns a value, for the result;
     // nothing checks this.
     llvm::Error invokePacked(llvm::StringRef name,
                              llvm::MutableArrayRef<void *> args = {});
@@ -190,11 +193,6 @@ public:
 private:
     // Creates an empty engine; `create` fills it in.
     EcoJIT();
-
-    // Runs the module's initializers if they have not run yet. A failure is
-    // not reported: it is treated as impossible, which aborts when assertions
-    // are on and is undefined behaviour otherwise.
-    void initialize();
 
     std::unique_ptr<llvm::orc::LLJIT> jit_;
 

@@ -1,0 +1,41 @@
+"""Spawn-only runtime smoke test. Invoke through locked-build.sh with the unified eco path."""
+import argparse
+import os
+from pathlib import Path
+import tempfile
+
+
+def spawn(argv, env):
+    # posix_spawn cannot copy an initialized Elm heap, unlike fork-based helpers.
+    if os.name == "nt":
+        import subprocess
+        return subprocess.run(argv, env=env, check=False).returncode
+    pid = os.posix_spawn(str(argv[0]), list(map(str, argv)), env)
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("eco", type=Path)
+    args = parser.parse_args()
+    fixture = Path(__file__).with_name("guest_contract.mlir").resolve()
+    with tempfile.TemporaryDirectory(prefix="eco-jit-contract-") as directory:
+        status = Path(directory) / "status"
+        status.write_bytes(b"")
+        argv = [str(args.eco.resolve()), "--jit-exec", str(fixture), "0",
+                "--jit-status", str(status), "--", "", "two words", "--jit-exec", "λ"]
+        result = spawn(argv, dict(os.environ, ECO_REPORT_LOWERING="1"))
+        assert result == 37, f"Runtime exit was {result}, expected 37 rather than Elm return 999"
+        assert status.read_bytes() == b"ready\n", "Guest entry was not acknowledged"
+        print("PASS: JIT runtime exit and ready channel")
+
+        status.write_bytes(b"")
+        argv[2] = str(Path(directory) / "missing.mlir")
+        result = spawn(argv, os.environ.copy())
+        assert result != 0, "Missing MLIR did not fail"
+        assert status.read_bytes() == b"", "Compiler failure was reported as guest entry"
+        print("PASS: compilation failure does not create a ready marker")
+
+
+if __name__ == "__main__":
+    main()
