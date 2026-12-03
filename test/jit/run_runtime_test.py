@@ -46,6 +46,17 @@ def main():
         assert status.read_bytes() == b"", "Compiler failure was reported as guest entry"
         print("PASS: compilation failure does not create a ready marker")
 
+        # GC runs during the initializer while a heap pointer is live in its stack frame.
+        globals_fixture = Path(__file__).with_name("globals_stackmap_gc.mlir").resolve()
+        for opt in (0, 2):
+            status.write_bytes(b"")
+            argv[2] = str(globals_fixture)
+            argv[3] = str(opt)
+            result = spawn(argv, os.environ.copy())
+            assert result == 0, f"Globals/stackmap GC regression at O{opt}: exit {result}"
+            assert status.read_bytes() == b"ready\n", f"Globals startup did not complete at O{opt}"
+            print(f"PASS: O{opt} live initializer pointer survives GC before main; global root survives GC in main")
+
 
 if __name__ == "__main__":
     main()
