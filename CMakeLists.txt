@@ -298,16 +298,20 @@ if(ECO_GLIBC_OUTPUT_RUNTIME)
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-stdlib=libc++>)
 endif()
 
-# Linker for the `eco` target. The Elm-compiled Stage-9 object carries
-# R_X86_64_64 relocations in its .llvm_stackmaps section that lld rejects when
-# producing a PIE, so the glibc builds force GNU ld (bfd). The Stage B MUSL
-# build is non-PIE static, where lld accepts those relocs (verified — see the
-# plan), so the musl preset flips this OFF. Kept as an explicit knob so a
-# future lld regression can fall back to bfd (binutils is present in the
-# Alpine image) without a code change.
+# Native dev links retain LLVM stackmap absolute relocations with -z notext.
+# Historically BFD was forced because LLD rejects these relocations in PIE by
+# default (c14565e6). This is not a GC layout requirement: both loaders relocate
+# the allocated stackmap addresses before the runtime parses them. Keep the
+# conservative release/static choice; dev builds prefer LLD and keep the same
+# runtime-placement and stackmap-KEEP scripts.
+set(_eco_bfd_default ON)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ECO_STATIC AND
+   (CMAKE_BUILD_TYPE STREQUAL "Debug" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo"))
+    set(_eco_bfd_default OFF)
+endif()
 option(ECO_LINK_WITH_BFD
-       "Link the eco binary with GNU ld (bfd) instead of the preset's default linker"
-       ON)
+       "Use GNU ld for native links (release/static default; dev prefers LLD)"
+       ${_eco_bfd_default})
 
 # Kernel-side stderr tracing for HTTP requests and responses. Defined as
 # ECO_KERNEL_DEBUG in the affected kernel libs (ElmKernel_Http, the HttpService

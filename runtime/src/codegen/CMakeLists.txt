@@ -896,36 +896,29 @@ set(ECO_SYSTEM_MODS Core System Stream FileSystem ChildProcess Terminal HttpServ
 #------------------------------------------------------------------------------
 # Phase 3: linker + crt path discovery for direct ld invocation.
 #
-# We invoke the system linker (ld.bfd) directly instead of going through the
-# clang++ driver. This means we need to know exactly where crt1.o / crti.o /
-# crtn.o / libgcc.a / libstdc++ / the dynamic linker live — paths the driver
-# normally figures out for us. Discover them once at configure time via
-# `clang -print-file-name=…` and bake the results into EcoBootConfig.h. lld
-# can't be embedded as a library (eco's Debian LLVM install doesn't ship lld dev
-# files); we use ld.bfd because it's what `-fuse-ld=bfd` uses and it
-# successfully handles the absolute R_X86_64_64 relocations the Elm-compiled
-# object carries in .llvm_stackmaps (lld rejects those in PIE mode).
-#------------------------------------------------------------------------------
-
-# Linker choice for the AOT path.
-#   - Glibc (Stage A.5): ld.bfd. lld-14 on Debian rejects our PIE stackmap
-#     relocations, and eco's own LLVM build has no lld on the Debian image.
-#   - musl/Stage B.5: ld.lld. Q3 RESOLVED in lld's favour for Stage B (non-PIE
-#     static — lld accepts the stackmap relocs there). BFD is the documented
-#     fallback (binutils is in the Stage B image) if ld.lld is absent.
-#   - Windows: skipped. The AOT path on Win64 invokes clang-cl/lld-link via
-#     EcoNativeDriver::linkExecutableWindows (currently a v1 stub — see
-#     plans/build-on-windows.md W4 item 17); the crt/libgcc/ld discovery
-#     below is all glibc-specific and produces nonsense on Windows.
+# Development ELF links prefer LLD. The driver passes -z notext for dynamic
+# outputs because LLVM stackmaps contain absolute function addresses. BFD did
+# the same dynamic relocations with a DT_TEXTREL warning. Retain the augmenting
+# runtime-placement and stackmap-KEEP scripts on both linkers; mold does not
+# implement the script syntax and is not selected automatically.
+# ECO_SYSTEM_LD remains an explicit FILEPATH override. Clear that cache entry
+# when changing a previously configured build's linker policy.
 if(NOT WIN32)
     if(ECO_STATIC_MUSL)
         find_program(ECO_SYSTEM_LD NAMES ld.lld lld ld REQUIRED)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ECO_LINK_WITH_BFD)
+        find_program(ECO_SYSTEM_LD NAMES ld.lld ld.bfd ld
+            HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
+        get_filename_component(_eco_linker_name "${ECO_SYSTEM_LD}" NAME)
+        if(NOT _eco_linker_name STREQUAL "ld.lld")
+            message(WARNING "LLD is unavailable; native dev links use ${ECO_SYSTEM_LD}")
+        endif()
     else()
-        find_program(ECO_SYSTEM_LD ld REQUIRED)
+        find_program(ECO_SYSTEM_LD NAMES ld.bfd ld REQUIRED)
     endif()
-    message(STATUS "Eco AOT linker (direct, no clang++ driver): ${ECO_SYSTEM_LD}")
+    message(STATUS "Eco AOT linker (direct): ${ECO_SYSTEM_LD}")
 else()
-    set(ECO_SYSTEM_LD "lld-link.exe")  # placeholder; linkExecutableWindows stub
+    set(ECO_SYSTEM_LD "lld-link.exe")
 endif()
 
 # Discover crt object files + libgcc via clang. These are absolute paths into
