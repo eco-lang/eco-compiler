@@ -46,6 +46,8 @@
 #include <string>
 #include <vector>
 
+#include "EcoNativeOptions.h"
+
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/CodeGen.h"
@@ -228,6 +230,9 @@ struct PartitionWorkerInfo {
 struct EcoBackendJob {
     BackendKind kind = BackendKind::DumpLLVMText;
 
+    // Per-job backend policy, copied unchanged into independent partition workers.
+    EcoBackendOptions options;
+
     // The target machine to optimize for and emit with. Needed for single
     // object emission, which fails without it, and for whole-module
     // optimization, which is skipped without it. May be null otherwise. Must
@@ -255,10 +260,10 @@ struct EcoBackendJob {
 
     // The requested number of emission partitions: 0 for automatic, 1 for
     // none, or an explicit count. A module with fewer defined functions than
-    // 4000 (or `ECO_SPLIT_MIN_FUNCS`) is never split. Otherwise an explicit
-    // count is taken as given, but never above the number of defined
-    // functions, and 0 gives the number of hardware threads capped at one
-    // partition per 2000 functions, with at least 2. See
+    // options.splitMinFunctions is never split. Otherwise an explicit count
+    // is taken as given, but never above the number of defined functions,
+    // and 0 gives a stable bucket count based on groups of 256 functions,
+    // capped at the number of hardware threads, with at least 2. See
     // `choosePartitionCountForCount`.
     unsigned splitCodegen = 1;
 
@@ -381,12 +386,11 @@ llvm::Error finishReachability(llvm::Module &m,
 // Returns the number of partitions for a module with `numDefinedFns` defined
 // functions, given the request `request` (0 automatic, 1 none, or a count).
 // Returns 1 when `eligible` is false, the request is 1, or there are fewer
-// functions than 4000 (or than `ECO_SPLIT_MIN_FUNCS`, read once). Otherwise
-// returns an explicit request as given but at most `numDefinedFns`, or for 0
-// the number of hardware threads capped at `numDefinedFns / 2000` but never
-// below 2.
+// functions than `minFunctions`. Otherwise returns an explicit request capped
+// at `numDefinedFns`, or for 0 a stable bucket count based on groups of 256
+// functions, capped at the number of hardware threads and never below 2.
 unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
-                                      bool eligible);
+                                      bool eligible, unsigned minFunctions = 256);
 // Records, for the calling thread only, that it lowers partition `i`, or no
 // partition when `i` is -1. Only `partitionDumpPath` reads it.
 void setPartitionIndex(int i);
