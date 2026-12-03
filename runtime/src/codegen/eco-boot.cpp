@@ -795,9 +795,13 @@ int main(int argc, char **argv) {
     }
 
     std::string manifestHash;
+    // Custom object roots are not encoded by the common manifest schema.
+    // Retain unit-object reuse, but never reuse a whole-input manifest that
+    // cannot distinguish two different --internalize-keep root sets.
     if ((emitAction == EmitExe || emitAction == EmitObj) &&
         !outputIsSharedLib(output) && eco::objCacheActive(backendOptions()) &&
-        dumpPreRS4GCIR.empty() && dumpRS4GCIR.empty() && !rs4gcAfterOpt) {
+        dumpPreRS4GCIR.empty() && dumpRS4GCIR.empty() && !rs4gcAfterOpt &&
+        internalizeKeep.empty()) {
         const bool objOnly = capOutputObjOnly(output);
         manifestHash = eco::computeBackendManifestHash(
             inputFile->getBuffer(), objOnly, optLevel.getValue(), splitCodegen,
