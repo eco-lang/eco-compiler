@@ -1276,6 +1276,12 @@ set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES
 
 # Keep native-policy regressions in the full gate without duplicating its build.
 function(eco_register_native_contract_gates)
+    if(TARGET full AND TARGET run-unit-plan-test)
+        add_dependencies(full run-unit-plan-test)
+    endif()
+    if(TARGET check AND TARGET run-unit-plan-test)
+        add_dependencies(check run-unit-plan-test)
+    endif()
     if(TARGET full AND TARGET run-artifact-cache-test)
         add_dependencies(full run-artifact-cache-test)
     endif()

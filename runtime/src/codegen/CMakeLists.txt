@@ -765,6 +765,7 @@ add_library(EcoNativeDriverStatic STATIC
     EcoBackend.cpp
     EcoSplit.cpp  # plans/mlir-split-backend-05-ecosplit.md
     EcoArtifactCache.cpp  # plans/backend-artifact-cache.md
+    EcoUnitPlan.cpp  # plans/backend-artifact-cache.md
     EcoPipeline.cpp
     LoweringStats.cpp
     EcoBootConfig.cpp
@@ -810,6 +811,18 @@ target_link_libraries(eco-artifact-cache-test PRIVATE LLVMSupport rapidcheck)
 add_custom_target(run-artifact-cache-test
     COMMAND $<TARGET_FILE:eco-artifact-cache-test>
     DEPENDS eco-artifact-cache-test
+    USES_TERMINAL)
+
+# Stage A membership is independent of worker count, source order and edits elsewhere.
+add_executable(eco-unit-plan-test EXCLUDE_FROM_ALL
+    ${CMAKE_SOURCE_DIR}/test/codegen/EcoUnitPlanTest.cpp
+    EcoUnitPlan.cpp)
+target_include_directories(eco-unit-plan-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(eco-unit-plan-test PRIVATE cxx_std_20)
+target_link_libraries(eco-unit-plan-test PRIVATE LLVMSupport rapidcheck)
+add_custom_target(run-unit-plan-test
+    COMMAND $<TARGET_FILE:eco-unit-plan-test>
+    DEPENDS eco-unit-plan-test
     USES_TERMINAL)
 
 # Strict versioned native policy validation, without MLIR lowering or a linker.
