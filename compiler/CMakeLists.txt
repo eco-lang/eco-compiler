@@ -1026,6 +1026,26 @@ function(eco_apply_unified_link target)
             -Wl,--allow-multiple-definition)
     endif()
 
+    # `eco run` JIT-compiles the user's program inside eco and resolves its
+    # kernel calls with a DynamicLibrarySearchGenerator on the eco process
+    # (runtime/src/jit/EcoJIT.cpp). A Mach-O executable exports its globals,
+    # but a glibc ELF one does not, so the glibc eco exports the kernel
+    # symbols explicitly, and whole-archives the kernel libraries so that
+    # kernels the compiler itself never calls are in eco too. The static musl
+    # eco has no dynamic symbol table to search, so `eco run` there would need
+    # the symbols registered with the JIT instead.
+    if(NOT ECO_STATIC_MUSL)
+        target_link_options(${target} PRIVATE
+            "LINKER:--export-dynamic-symbol=Elm_Kernel_*"
+            "LINKER:--export-dynamic-symbol=Eco_Kernel_*"
+            "LINKER:--export-dynamic-symbol=Eco_System_*")
+        set(_eco_kernel_whole "-Wl,--whole-archive")
+        set(_eco_kernel_whole_end "-Wl,--no-whole-archive")
+    else()
+        set(_eco_kernel_whole "")
+        set(_eco_kernel_whole_end "")
+    endif()
+
     target_link_libraries(${target} PRIVATE
         "-Wl,--start-group"
         EcoEntryStatic
@@ -1033,6 +1053,7 @@ function(eco_apply_unified_link target)
         "-Wl,--whole-archive"
         ElmKernel_Utils
         "-Wl,--no-whole-archive"
+        ${_eco_kernel_whole}
         ElmKernel_Basics ElmKernel_Bitwise ElmKernel_Char ElmKernel_String
         ElmKernel_List ElmKernel_JsArray ElmKernel_Debug ElmKernel_Scheduler
         ElmKernel_Platform ElmKernel_Process ElmKernel_VirtualDom ElmKernel_Json
@@ -1042,6 +1063,7 @@ function(eco_apply_unified_link target)
         EcoKernel_MVar EcoKernel_Hash EcoKernel_NativeDriver EcoKernel_GC
         EcoKernel_Crash
         ${_eco_system_libs}
+        ${_eco_kernel_whole_end}
         # --whole-archive forces every object in EcoNativeDriverStatic into
         # the link so the strong eco_native_lower_and_link overrides the weak
         # stub in EcoEntryStatic. Required for lld (ECO_STATIC_MUSL preset),
