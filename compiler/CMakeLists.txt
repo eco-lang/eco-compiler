@@ -1318,3 +1318,13 @@ add_custom_target(run-native-policy-integration-tests
     DEPENDS eco
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     USES_TERMINAL)
+
+# Bootstrap object-cache parity must exercise both a genuine cold miss and warm hit.
+if(UNIX AND TARGET eco-boot-native)
+    add_custom_target(run-native-cache-parity-tests
+        COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/codegen/native_cache_parity_test.py
+            --build-dir ${CMAKE_BINARY_DIR} --boot $<TARGET_FILE:eco-boot-native>
+        DEPENDS eco
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL)
+endif()
