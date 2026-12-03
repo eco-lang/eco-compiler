@@ -115,9 +115,7 @@ field. When `list.chunks` is off, `recognized` stays 0 and only
 equals `recognized`.
 `argTaintCauses` and `unresolvedCauses` split `declinedArgTaint` and
 `declinedUnresolvedMember` by cause and are not part of that sum.
-`declinedCalleeLocalLSet` is never incremented. `allocFreeCallbacks` counts
-licensed closure callbacks that `allocationFree` judges not to allocate; it only
-feeds the census.
+`declinedCalleeLocalLSet` is never incremented.
 
 -}
 type alias Stats =
@@ -137,7 +135,6 @@ type alias Stats =
     , declinedChunksOff : Int
     , declinedShape : Int
     , declinedNoStamp : Int
-    , allocFreeCallbacks : Int
 
     -- Splits of one counter each, outside the sum
     , argTaintCauses : ArgTaintCauses
@@ -217,7 +214,6 @@ emptyStats =
     , declinedChunksOff = 0
     , declinedShape = 0
     , declinedNoStamp = 0
-    , allocFreeCallbacks = 0
     , argTaintCauses = { ltop = 0, opaqueGlobal = 0, memberPoison = 0, closurePoison = 0 }
     , unresolvedCauses = { blocked = 0, global = 0, missing = 0 }
     }
@@ -305,8 +301,7 @@ report { stats } =
         ++ String.fromInt stats.declinedShape
         ++ " declinedNoStamp="
         ++ String.fromInt stats.declinedNoStamp
-        ++ "} allocFreeCallbacks="
-        ++ String.fromInt stats.allocFreeCallbacks
+        ++ "}"
         ++ (if stats.declinedArgTaint == 0 then
                 ""
 
@@ -622,7 +617,6 @@ licenseGeneric env specId members listType resultKind acc =
                     , inKind = kindOfElement listType
                     , outKind = 0
                     }
-                    0
                     acc
 
             else
@@ -655,7 +649,6 @@ license env specId member callbackName callbackType listType body acc =
                         , inKind = kindOfElement listType
                         , outKind = 0
                         }
-                        0
                         acc
 
                 Nothing ->
@@ -672,30 +665,20 @@ license env specId member callbackName callbackType listType body acc =
                         , inKind = kindOfElement listType
                         , outKind = kindOf abi.returnType
                         }
-                        (if allocationFree env member then
-                            1
-
-                         else
-                            0
-                        )
                         acc
 
 
-{-| Returns `acc` with `info` recorded for `specId`, `licensed` raised by one and
-`allocFreeCallbacks` raised by `allocFreeInc`.
+{-| Returns `acc` with `info` recorded for `specId` and `licensed` raised by one.
 -}
-licenseWith : Int -> Info -> Int -> Templates -> Templates
-licenseWith specId info allocFreeInc acc =
+licenseWith : Int -> Info -> Templates -> Templates
+licenseWith specId info acc =
     { bySpec = Dict.insert specId info acc.bySpec
     , stats =
         let
             s =
                 acc.stats
         in
-        { s
-            | licensed = s.licensed + 1
-            , allocFreeCallbacks = s.allocFreeCallbacks + allocFreeInc
-        }
+        { s | licensed = s.licensed + 1 }
     }
 
 
@@ -722,7 +705,6 @@ licenseResolvedGlobal env specId member callbackType listType acc =
                             , inKind = kindOfElement listType
                             , outKind = resultKindOfCallback callbackType
                             }
-                            0
                             acc
 
                     else
@@ -1431,60 +1413,6 @@ settle entries =
 debugFreedom : Env -> Int -> Verdict
 debugFreedom env member =
     Maybe.withDefault (PoisonUnresolved UnresolvedMissing) (Dict.get member env.verdicts)
-
-
-
--- ALLOCATION-FREEDOM (census only)
-
-
-{-| Returns whether `member` is a lambda member with at least one instance and
-no instance body that `noAllocIn` finds allocating.
-
-It is used only for the `allocFreeCallbacks` count. It is a syntactic
-approximation: allocation inside a called function is not seen.
-
--}
-allocationFree : Env -> Int -> Bool
-allocationFree env member =
-    case Dict.get member env.info of
-        Just (LssFacts.MemberInstances (first :: rest)) ->
-            List.all (\ref -> noAllocIn ref.body) (first :: rest)
-
-        _ ->
-            False
-
-
-{-| Returns whether `root` contains no list literal, record creation or update,
-tuple creation or closure.
--}
-noAllocIn : MonoExpr -> Bool
-noAllocIn root =
-    let
-        go expr ok =
-            if not ok then
-                False
-
-            else
-                case expr of
-                    MonoList _ _ _ ->
-                        False
-
-                    MonoRecordCreate _ _ ->
-                        False
-
-                    MonoRecordUpdate _ _ _ ->
-                        False
-
-                    MonoTupleCreate _ _ _ ->
-                        False
-
-                    MonoClosure _ _ _ ->
-                        False
-
-                    _ ->
-                        foldChildren go ok expr
-    in
-    go root True
 
 
 

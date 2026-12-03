@@ -3975,45 +3975,50 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                             }
 
                 _ ->
-                    let
-                        maybeIntrinsic =
-                            maybeCoreInfo
-                                |> Maybe.andThen
-                                    (\( moduleName, name ) ->
-                                        admittedIntrinsic ctx1 moduleName name argTypes argsWithTypes resultType
-                                    )
-                    in
-                    case maybeIntrinsic of
-                        Just intrinsic ->
-                            generateIntrinsic ctx1 argOps intrinsic
+                    case maybeCoreInfo |> Maybe.andThen (\( kHome, kName ) -> generateArrayTemplate ctx1 argOps kHome kName args argsWithTypes resultType callInfo) of
+                        Just templateResult ->
+                            templateResult
 
                         Nothing ->
                             let
-                                funcName : String
-                                funcName =
-                                    specIdToFuncName ctx.registry specId
-
-                                sig : Ctx.FuncSignature
-                                sig =
-                                    Ctx.signatureOf specId ctx
-
-                                ( boxOps, argVarPairs, ctx1b ) =
-                                    boxToMatchSignatureTyped ctx1 argsWithTypes sig.paramTypes
-
-                                ( resultVar, ctx2 ) =
-                                    Ctx.freshVar ctx1b
-
-                                resultMlirType =
-                                    Types.monoTypeToAbi sig.returnType
-
-                                ( ctx3, callOp ) =
-                                    Ops.ecoCallNamed ctx2 resultVar funcName argVarPairs resultMlirType
+                                maybeIntrinsic =
+                                    maybeCoreInfo
+                                        |> Maybe.andThen
+                                            (\( moduleName, name ) ->
+                                                admittedIntrinsic ctx1 moduleName name argTypes argsWithTypes resultType
+                                            )
                             in
-                            { ops = argOps ++ boxOps ++ [ callOp ]
-                            , resultVar = resultVar
-                            , resultType = resultMlirType
-                            , ctx = ctx3
-                            }
+                            case maybeIntrinsic of
+                                Just intrinsic ->
+                                    generateIntrinsic ctx1 argOps intrinsic
+
+                                Nothing ->
+                                    let
+                                        funcName : String
+                                        funcName =
+                                            specIdToFuncName ctx.registry specId
+
+                                        sig : Ctx.FuncSignature
+                                        sig =
+                                            Ctx.signatureOf specId ctx
+
+                                        ( boxOps, argVarPairs, ctx1b ) =
+                                            boxToMatchSignatureTyped ctx1 argsWithTypes sig.paramTypes
+
+                                        ( resultVar, ctx2 ) =
+                                            Ctx.freshVar ctx1b
+
+                                        resultMlirType =
+                                            Types.monoTypeToAbi sig.returnType
+
+                                        ( ctx3, callOp ) =
+                                            Ops.ecoCallNamed ctx2 resultVar funcName argVarPairs resultMlirType
+                                    in
+                                    { ops = argOps ++ boxOps ++ [ callOp ]
+                                    , resultVar = resultVar
+                                    , resultType = resultMlirType
+                                    , ctx = ctx3
+                                    }
 
         Mono.MonoVarKernel _ kernelPrefix home name funcType ->
             let
@@ -4336,7 +4341,12 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                             }
 
                 _ ->
-                    genericKernelCall ()
+                    case generateArrayTemplate ctx1 argOps home name args argsWithTypes resultType callInfo of
+                        Just templateResult ->
+                            templateResult
+
+                        Nothing ->
+                            genericKernelCall ()
 
 
         Mono.MonoVarLocal name _ ->
@@ -8377,4 +8387,223 @@ generateHashOpWhole ctx argOps valueExpr valueVar valueType =
     , resultVar = resultVar
     , resultType = I64
     , ctx = ctx3
+    }
+
+
+
+-- ====== JSARRAY SPAN TEMPLATES ======
+
+
+{-| The template for a saturated call of `JsArray` kernel `name` (module `home`)
+that calls back into Elm, or `Nothing` to call the kernel: an
+`eco.array.template` op, which `EcoSpanTemplate` expands into a loop over the
+array (plans/eco-span-03-jsarray.md). `args` are the call's arguments in the
+kernel's order, already generated as `argsWithTypes` after `argOps`.
+
+The op takes the closure, then its other operands (the array for `map`; the
+offset and the array for `indexedMap`; the size and the offset for
+`initialize`; the accumulator and the array for `foldl` and `foldr`), then the
+callee's captures. With a `callbackStamp`, the callee is named in `callee` and
+its captures are projected out of the closure here, once; without one the
+expansion applies the closure. `elem_kind` and `result_kind` are the slot kinds
+of the element read and of the callback's result, those of their ABI types.
+
+Nothing is emitted while `arrayTemplates` is off, or when the callback's type
+does not take the kernel's number of arguments in its stages.
+-}
+generateArrayTemplate : Ctx.Context -> List MlirOp -> String -> String -> List Mono.MonoExpr -> List ( String, MlirType ) -> Mono.MonoType -> Mono.CallInfo -> Maybe ExprResult
+generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInfo =
+    let
+        shape =
+            if home /= "JsArray" || not ctx.ecoConfig.arrayTemplates then
+                Nothing
+
+            else
+                case ( name, List.map2 Tuple.pair args argsWithTypes ) of
+                    ( "map", [ cb, arr ] ) ->
+                        Just { kind = 0, callback = cb, others = [ ( arr, Nothing ) ], appArity = 1, elemParam = Just 0 }
+
+                    ( "indexedMap", [ cb, offset, arr ] ) ->
+                        Just { kind = 1, callback = cb, others = [ ( offset, Just Mono.MInt ), ( arr, Nothing ) ], appArity = 2, elemParam = Just 1 }
+
+                    ( "initialize", [ size, offset, cb ] ) ->
+                        Just { kind = 2, callback = cb, others = [ ( size, Just Mono.MInt ), ( offset, Just Mono.MInt ) ], appArity = 1, elemParam = Nothing }
+
+                    ( "foldl", [ cb, acc, arr ] ) ->
+                        Just { kind = 3, callback = cb, others = [ ( acc, Just (Mono.typeOf (Tuple.first acc)) ), ( arr, Nothing ) ], appArity = 2, elemParam = Just 0 }
+
+                    ( "foldr", [ cb, acc, arr ] ) ->
+                        Just { kind = 4, callback = cb, others = [ ( acc, Just (Mono.typeOf (Tuple.first acc)) ), ( arr, Nothing ) ], appArity = 2, elemParam = Just 0 }
+
+                    _ ->
+                        Nothing
+    in
+    shape
+        |> Maybe.andThen
+            (\sh ->
+                peelCallbackParams sh.appArity (Mono.typeOf (Tuple.first sh.callback))
+                    |> Maybe.map (\( params, ret ) -> generateArrayTemplateOp ctx argOps sh params ret callInfo)
+            )
+
+
+{-| The parameter types and the result of a callback of type `t` applied to `n`
+arguments across its stages, or `Nothing` when its stages take fewer.
+-}
+peelCallbackParams : Int -> Mono.MonoType -> Maybe ( List Mono.MonoType, Mono.MonoType )
+peelCallbackParams n t =
+    if n == 0 then
+        Just ( [], t )
+
+    else
+        case t of
+            Mono.MFunction _ fargs fret ->
+                let
+                    params =
+                        List.map Hash.value fargs
+                in
+                if List.length params > n then
+                    Nothing
+
+                else
+                    peelCallbackParams (n - List.length params) (Hash.value fret)
+                        |> Maybe.map (\( rest, ret ) -> ( params ++ rest, ret ))
+
+            _ ->
+                Nothing
+
+
+{-| Emits the `eco.array.template` for `generateArrayTemplate`, given the
+callback's parameter types `params` and result `ret`.
+-}
+generateArrayTemplateOp :
+    Ctx.Context
+    -> List MlirOp
+    ->
+        { kind : Int
+        , callback : ( Mono.MonoExpr, ( String, MlirType ) )
+        , others : List ( ( Mono.MonoExpr, ( String, MlirType ) ), Maybe Mono.MonoType )
+        , appArity : Int
+        , elemParam : Maybe Int
+        }
+    -> List Mono.MonoType
+    -> Mono.MonoType
+    -> Mono.CallInfo
+    -> ExprResult
+generateArrayTemplateOp ctx argOps sh params ret callInfo =
+    let
+        ( callbackVar, _ ) =
+            Tuple.second sh.callback
+
+        -- Each other operand in the ABI type of its Elm type (an Int as i64, an
+        -- accumulator as monoTypeToAbi of its type); the array is an !eco.value.
+        ( coerceOpsRev, operandsRev, ctx1 ) =
+            List.foldl
+                (\( ( _, ( var, ty ) ), wanted ) ( accOps, accVars, c ) ->
+                    let
+                        target =
+                            case wanted of
+                                Just mt ->
+                                    Types.monoTypeToAbi mt
+
+                                Nothing ->
+                                    Types.ecoValue
+
+                        ( ops, v, c1 ) =
+                            coerceResultToType c var ty target
+                    in
+                    ( List.reverse ops ++ accOps, ( v, target ) :: accVars, c1 )
+                )
+                ( [], [], ctx )
+                sh.others
+
+        ( calleeAttrs, captureTypes ) =
+            case callInfo.callbackStamp of
+                Just (Mono.CallbackLambda lambdaId maybeSpec caps) ->
+                    ( [ ( "callee"
+                        , SymbolRefAttr
+                            (if List.isEmpty caps then
+                                fastRefBaseName ctx ( lambdaId, maybeSpec )
+
+                             else
+                                fastRefBaseName ctx ( lambdaId, maybeSpec ) ++ "$cap"
+                            )
+                        )
+                      ]
+                    , List.map Types.monoTypeToAbi caps
+                    )
+
+                Just (Mono.CallbackSpec specId) ->
+                    ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx.registry specId) ) ], [] )
+
+                Nothing ->
+                    ( [], [] )
+
+        ( projectOpsRev, captureVarsRev, ctx2 ) =
+            List.foldl
+                (\( idx, capTy ) ( accOps, accVars, c ) ->
+                    let
+                        ( capVar, cA ) =
+                            Ctx.freshVar c
+
+                        ( cB, projectOp ) =
+                            Ops.mlirOp cA "eco.project.closure"
+                                |> Ops.opBuilder.withOperands [ callbackVar ]
+                                |> Ops.opBuilder.withResults [ ( capVar, capTy ) ]
+                                |> Ops.opBuilder.withAttrs
+                                    (Dict.fromList
+                                        [ ( "index", IntAttr Nothing idx )
+                                        , ( "is_unboxed", BoolAttr (not (Types.isEcoValueType capTy)) )
+                                        ]
+                                    )
+                                |> Ops.opBuilder.build
+                    in
+                    ( projectOp :: accOps, ( capVar, capTy ) :: accVars, cB )
+                )
+                ( [], [], ctx1 )
+                (List.indexedMap Tuple.pair captureTypes)
+
+        operands =
+            List.reverse operandsRev ++ List.reverse captureVarsRev
+
+        elemKind =
+            case sh.elemParam of
+                Just i ->
+                    List.drop i params |> List.head |> Maybe.map (Types.mlirTypeToKind << Types.monoTypeToAbi) |> Maybe.withDefault 0
+
+                Nothing ->
+                    0
+
+        resultMlirType =
+            if sh.kind >= 3 then
+                Types.monoTypeToAbi ret
+
+            else
+                Types.ecoValue
+
+        ( resultVar, ctx3 ) =
+            Ctx.freshVar ctx2
+
+        ( ctx4, templateOp ) =
+            Ops.mlirOp ctx3 "eco.array.template"
+                |> Ops.opBuilder.withOperands (callbackVar :: List.map Tuple.first operands)
+                |> Ops.opBuilder.withResults [ ( resultVar, resultMlirType ) ]
+                |> Ops.opBuilder.withAttrs
+                    (Dict.fromList
+                        (calleeAttrs
+                            ++ [ ( "kind", IntAttr Nothing sh.kind )
+                               , ( "num_args", IntAttr Nothing (List.length sh.others) )
+                               , ( "elem_kind", IntAttr Nothing elemKind )
+                               , ( "result_kind", IntAttr Nothing (Types.mlirTypeToKind (Types.monoTypeToAbi ret)) )
+                               , ( "_operand_types"
+                                 , ArrayAttr Nothing (List.map TypeAttr (Types.ecoValue :: List.map Tuple.second operands))
+                                 )
+                               ]
+                        )
+                    )
+                |> Ops.opBuilder.build
+    in
+    { ops = argOps ++ List.reverse coerceOpsRev ++ List.reverse projectOpsRev ++ [ templateOp ]
+    , resultVar = resultVar
+    , resultType = resultMlirType
+    , ctx = ctx4
     }

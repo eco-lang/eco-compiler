@@ -343,7 +343,9 @@ static int dumpLLVMIR(ModuleOp module) {
     }
 
     if (enableOpt) {
-        auto optPipeline = makeOptimizingTransformer(3, 0, nullptr);
+        // With the host target machine, so that the vectorizer sees the host's
+        // vector registers, as the real backend's optimization does.
+        auto optPipeline = makeOptimizingTransformer(3, 0, tm.get());
         if (auto err = optPipeline(llvmModule.get())) {
             llvm::errs() << "Failed to optimize LLVM IR: " << llvm::toString(std::move(err)) << "\n";
             return 1;

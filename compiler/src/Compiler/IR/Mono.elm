@@ -1,5 +1,5 @@
 module Compiler.IR.Mono exposing
-    ( AnnoCoverage, CallInfo, CallKind(..), CallModel(..), CaptureABI, ClosureInfo
+    ( AnnoCoverage, CallInfo, CallKind(..), CallModel(..), CallbackStamp(..), CaptureABI, ClosureInfo
     , ClosureKind(..), ClosureKindId(..), Constraint(..), ContainerKind(..), CtorShape, Decider(..)
     , Global(..), LambdaId(..), LambdaSetAnno(..), LayoutMap, Literal(..), MainInfo(..)
     , MaybeClosureKind, MemberOrigin(..), MonoChoice(..), MonoDef(..), MonoDestructor(..), MonoDtPath(..)
@@ -86,7 +86,7 @@ made.
 
 # Types
 
-@docs AnnoCoverage, CallInfo, CallKind, CallModel, CaptureABI, ClosureInfo
+@docs AnnoCoverage, CallInfo, CallKind, CallModel, CallbackStamp, CaptureABI, ClosureInfo
 @docs ClosureKind, ClosureKindId, Constraint, ContainerKind, CtorShape, Decider
 @docs Global, LambdaId, LambdaSetAnno, LayoutMap, Literal, MainInfo
 @docs MaybeClosureKind, MemberOrigin, MonoChoice, MonoDef, MonoDestructor, MonoDtPath
@@ -4550,7 +4550,27 @@ type alias CallInfo =
     -- (`MemberArity.setArity`). Advisory: code generation uses it only behind
     -- run-time guards (CGEN_094).
     , setArity : Maybe Int
+
+    -- For a saturated call of a JsArray kernel that calls back into Elm (`map`,
+    -- `indexedMap`, `initialize`, `foldl`, `foldr`): the code its callback
+    -- argument can only be, which AbiCloning proved, so that code generation's
+    -- span template calls it directly (plans/eco-span-03 D3). Trusted like
+    -- `fastEvaluator`.
+    , callbackStamp : Maybe CallbackStamp
     }
+
+
+{-| The code the callback argument of a JsArray template kernel call can only be
+(`CallInfo.callbackStamp`): either a lambda instance, with the specialization
+whose top-level closure it is, if any (it is then emitted under that
+specialization's name, as `fastEvaluatorSpec` says), and the types of its
+captures, which the template projects out of the closure once and passes
+before the arguments; or a specialization of a global, called with the
+arguments alone.
+-}
+type CallbackStamp
+    = CallbackLambda LambdaId (Maybe SpecId) (List MonoType)
+    | CallbackSpec SpecId
 
 
 {-| A placeholder `CallInfo` for a call made before anything is known about how to
@@ -4573,6 +4593,7 @@ defaultCallInfo =
     , evaluatorReturnType = MUnit
     , printType = Nothing
     , setArity = Nothing
+    , callbackStamp = Nothing
     }
 
 

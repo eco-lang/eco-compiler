@@ -40,6 +40,7 @@ files. n-queens counts the solutions of the n-queens puzzle.
 
 import Adler32
 import ArrayBuild
+import ArrayCallbacks
 import Base64
 import BinaryFormat
 import BinaryTrees
@@ -270,6 +271,13 @@ portableWorkloads =
     , Workload "dc-regex-replace" "Regex.replace with a function over size * 200 words" DirectCallKernels.benchRegexReplace 9000 9000 Nothing
     , Workload "dc-json-list-map5" "decode a 20,000-element list of 5-field objects with map5, size rounds" DirectCallKernels.benchJsonListMap5 18 4 Nothing
     , Workload "dc-json-array-dict" "decode 20,000 pairs with dict (map2 ...) and array (map2 ...), size rounds" DirectCallKernels.benchJsonArrayDict 8 8 Nothing
+    , Workload "array-foldr-int" "Array.foldr with a lambda and with (+), and Array.toList, over size Ints, ten passes" ArrayCallbacks.benchFoldrInt 400000 800000 Nothing
+    , Workload "array-foldl-float" "Array.foldl with a Float accumulator over size Floats, ten passes" ArrayCallbacks.benchFoldlFloat 3500000 2200000 Nothing
+    , Workload "array-foldl-boxed-acc" "Array.foldl with a record accumulator over size Ints, ten passes" ArrayCallbacks.benchFoldlBoxedAcc 1500000 2000000 Nothing
+    , Workload "array-map-string" "Array.map String.length over size Strings, summed, ten passes" ArrayCallbacks.benchMapString 1000000 900000 Nothing
+    , Workload "array-map-char" "Array.map to upper case over an Array Char of size letters, counted, ten passes" ArrayCallbacks.benchMapChar 800000 900000 Nothing
+    , Workload "array-map-captured" "Array.map and indexedMap with capturing lambdas over size Ints, summed, ten passes" ArrayCallbacks.benchMapCaptured 800000 600000 Nothing
+    , Workload "array-map-unknown" "Array.map with each of three functions from a list over size Ints, ten rounds" ArrayCallbacks.benchMapUnknown 1000000 700000 Nothing
     ]
 
 
@@ -308,6 +316,7 @@ ecoOnlyWorkloads =
     , Workload "kv-churn" "seqdict-churn's sliding window on Kv" KvOps.benchChurn 300000 620000 Nothing
     , Workload "kv-update" "seqdict-update's counts with Kv.update" KvOps.benchUpdate 300000 460000 Nothing
     , Workload "kv-intern" "seqdict-intern's hash-consing of type trees with a Kv Ty Ty" KvOps.benchIntern 40000 40000 Nothing
+    , Workload "kv-map-fold" "Kv.map and Kv.foldl over a Kv Int Int of size entries, ten passes" KvOps.benchMapFold 170000 170000 Nothing
     , Workload "hashcons-plain" "size type terms hash-consed twice through a SeqDict PTy PTy table: every lookup hashes the node's whole subtree" HashCons.benchHashConsPlain 100000 100000 Nothing
     , Workload "hashcons-hashed" "the same terms with Hashed children and HashedSet.intern: every node hashes from its children's stored hashes" HashCons.benchHashConsHashed 100000 100000 Nothing
     , Workload "seqdict-structkeys" "size keys (List Int, String) with 50-element lists in a SeqDict, each looked up 20 times: every lookup hashes the list" HashCons.benchStructKeysPlain 20000 20000 Nothing

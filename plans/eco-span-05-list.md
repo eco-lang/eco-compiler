@@ -20,6 +20,9 @@ it, with LSS choosing only the call form.
 ## Scope
 
 **In:**
+- **`JsArray.initializeFromList`** (moved from plan 03, 2026-12-03): it takes no callback, walks a list
+  (`RootedListCursor`, `elm-kernel-cpp/src/core/JsArray.cpp:6-65`) and returns `(array, rest)`, where the
+  rest may be a fresh chunk view; a template needs this plan's chunk spans and plan 03's array builder.
 - **`eco.span.view {chunk}`** over one `ConsChunk` run, and **`eco.span.for_each {chunk}`** over a
   spine: chunk runs in order, with a lone `Cons` cell as a span of length 1.
 - **The segmented `List.map`:**

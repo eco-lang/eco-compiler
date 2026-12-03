@@ -1767,12 +1767,67 @@ ParseResult JoinpointOp::parse(OpAsmParser &parser, OperationState &result) {
 }
 
 //===----------------------------------------------------------------------===//
+// eco.array.template
+//===----------------------------------------------------------------------===//
+
+// The type a slot of kind `kind` (0 boxed, 1 Int, 2 Float, 3 Char) is carried as.
+static bool slotKindTypeMatches(int64_t kind, Type t) {
+    switch (kind) {
+    case 0: return llvm::isa<ValueType>(t);
+    case 1: return t.isInteger(64);
+    case 2: return t.isF64();
+    case 3: return isEcoCharType(t);
+    default: return false;
+    }
+}
+
+LogicalResult ArrayTemplateOp::verify() {
+    int64_t kind = getKind(), numArgs = getNumArgs();
+    if (kind < 0 || kind > 4)
+        return emitOpError("kind must be 0 (map) to 4 (foldr), not ") << kind;
+    int64_t wanted = kind == 0 ? 1 : 2;
+    if (numArgs != wanted)
+        return emitOpError("kind ") << kind << " takes " << wanted << " kernel operands, not " << numArgs;
+    if (static_cast<int64_t>(getInputs().size()) < numArgs)
+        return emitOpError("has fewer operands than num_args");
+    if (getElemKind() < 0 || getElemKind() > 3 || getResultKind() < 0 || getResultKind() > 3)
+        return emitOpError("elem_kind and result_kind must be 0 to 3");
+    if (!getCallee() && static_cast<int64_t>(getInputs().size()) != numArgs)
+        return emitOpError("has captures but no callee");
+    auto ops = getInputs();
+    auto isI64 = [](Value v) { return v.getType().isInteger(64); };
+    auto isValue = [](Value v) { return llvm::isa<ValueType>(v.getType()); };
+    switch (kind) {
+    case 0:
+        if (!isValue(ops[0])) return emitOpError("map takes an array");
+        break;
+    case 1:
+        if (!isI64(ops[0]) || !isValue(ops[1])) return emitOpError("indexed_map takes an i64 offset and an array");
+        break;
+    case 2:
+        if (!isI64(ops[0]) || !isI64(ops[1])) return emitOpError("initialize takes an i64 size and an i64 offset");
+        break;
+    default:
+        if (!isValue(ops[1])) return emitOpError("a fold takes an accumulator and an array");
+        if (ops[0].getType() != getResult().getType())
+            return emitOpError("a fold's result has its accumulator's type");
+        if (!slotKindTypeMatches(getResultKind(), ops[0].getType()))
+            return emitOpError("a fold's accumulator is not of result_kind");
+        break;
+    }
+    if (kind <= 2 && !isValue(getResult()))
+        return emitOpError("map, indexed_map and initialize return an array");
+    return success();
+}
+
+//===----------------------------------------------------------------------===//
 // eco.span
 //===----------------------------------------------------------------------===//
 //
-// The span ops of plans/eco-span-01 accept only u8 cursors and the bytes
-// family (SPAN_001); the other elements and families arrive with
-// plans/eco-span-03..05, which relax these checks.
+// The span ops accept u8 cursors with the bytes family (plans/eco-span-01)
+// and int, float, char and boxed cursors with the array family
+// (plans/eco-span-03); the other elements and families arrive with
+// plans/eco-span-04..05 (SPAN_001).
 
 // Fails with an error on `op` when `type`, a cursor type, is not over u8.
 static LogicalResult verifySpanElem(Operation *op, Type type) {
@@ -1833,15 +1888,87 @@ static LogicalResult verifySpanScalar(Operation *op, SpanScalar scalar,
     return success();
 }
 
-LogicalResult SpanAllocOp::verify() { return verifySpanBytes(*this, getFamily()); }
-LogicalResult SpanCursorOp::verify() { return verifySpanBytes(*this, getFamily()); }
-LogicalResult SpanLengthOp::verify() { return verifySpanBytes(*this, getFamily()); }
+// Returns whether `elem` is an element of the array family.
+static bool isArraySpanElem(SpanElem elem) {
+    return elem == SpanElem::Int || elem == SpanElem::Float || elem == SpanElem::Char ||
+           elem == SpanElem::Boxed;
+}
+
+// Fails with an error on `op` unless `cursorType` is an array-family cursor
+// (int, float, char or boxed).
+static LogicalResult verifyArrayCursor(Operation *op, Type cursorType) {
+    auto cursor = llvm::dyn_cast<SpanCursorType>(cursorType);
+    if (cursor && isArraySpanElem(cursor.getElem()))
+        return success();
+    return op->emitOpError("over the array family needs an int, float, char or boxed cursor, not ")
+           << cursorType << " (SPAN_001)";
+}
+
+// Fails with an error on `op` unless it is over the bytes family with u8
+// cursors, or over the array family with `cursorType` an array cursor. Ops
+// without a cursor (eco.span.length) pass a null `cursorType`.
+static LogicalResult verifySpanFamily(Operation *op, SpanFamily family, Type cursorType) {
+    if (family == SpanFamily::Bytes)
+        return verifySpanCursors(op);
+    if (family == SpanFamily::Array)
+        return cursorType ? verifyArrayCursor(op, cursorType) : success();
+    return op->emitOpError("supports only the bytes and array families so far, not ")
+           << stringifySpanFamily(family)
+           << " (the other families arrive with plans/eco-span-04..05; SPAN_001)";
+}
+
+// The value type an element of `elem` is carried as: i64, f64, i32 (Char) or `!eco.value`.
+static bool arrayElemTypeMatches(SpanElem elem, Type t) {
+    switch (elem) {
+    case SpanElem::Int: return t.isInteger(64);
+    case SpanElem::Float: return t.isF64();
+    case SpanElem::Char: return isEcoCharType(t);
+    case SpanElem::Boxed: return llvm::isa<ValueType>(t);
+    default: return false;
+    }
+}
+
+// Checks what eco.span.load and eco.span.store share: the array family, an
+// array cursor, and a value of the cursor's element type.
+static LogicalResult verifyArrayAccess(Operation *op, SpanFamily family, Type cursorType,
+                                       Type valueType) {
+    if (family != SpanFamily::Array)
+        return op->emitOpError("supports only the array family, not ")
+               << stringifySpanFamily(family) << " (SPAN_001)";
+    if (failed(verifyArrayCursor(op, cursorType)))
+        return failure();
+    auto elem = llvm::cast<SpanCursorType>(cursorType).getElem();
+    if (!arrayElemTypeMatches(elem, valueType))
+        return op->emitOpError("carries a ")
+               << stringifySpanElem(elem) << " element as " << valueType
+               << "; it must be i64 (int), f64 (float), i32 (char) or !eco.value (boxed)";
+    return success();
+}
+
+LogicalResult SpanAllocOp::verify() {
+    return verifySpanFamily(*this, getFamily(), getCursor().getType());
+}
+LogicalResult SpanCursorOp::verify() {
+    return verifySpanFamily(*this, getFamily(), getCursor().getType());
+}
+LogicalResult SpanLengthOp::verify() { return verifySpanFamily(*this, getFamily(), Type()); }
+LogicalResult SpanLoadOp::verify() {
+    return verifyArrayAccess(*this, getFamily(), getCursor().getType(), getValue().getType());
+}
+LogicalResult SpanStoreOp::verify() {
+    return verifyArrayAccess(*this, getFamily(), getCursor().getType(), getValue().getType());
+}
 LogicalResult SpanCopyOp::verify() { return verifySpanBytes(*this, getFamily()); }
 LogicalResult SpanExtractOp::verify() { return verifySpanBytes(*this, getFamily()); }
 LogicalResult SpanRequireOp::verify() { return verifySpanCursors(*this); }
 LogicalResult SpanReadOp::verify() { return verifySpanCursors(*this); }
 LogicalResult SpanWriteOp::verify() { return verifySpanCursors(*this); }
-LogicalResult SpanFinishOp::verify() { return verifySpanCursors(*this); }
+LogicalResult SpanFinishOp::verify() {
+    auto cursor = llvm::cast<SpanCursorType>(getCursor().getType());
+    if (isArraySpanElem(cursor.getElem()))
+        return success();
+    return verifySpanCursors(*this);
+}
 LogicalResult SpanCursorOffsetsOp::verify() { return verifySpanCursors(*this); }
 LogicalResult SpanCursorRebaseOp::verify() { return verifySpanCursors(*this); }
 LogicalResult StringUtf8EncodeOp::verify() { return verifySpanCursors(*this); }

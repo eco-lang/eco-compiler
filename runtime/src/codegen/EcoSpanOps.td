@@ -16,8 +16,12 @@
 // family lowers to `{ptr, ptr}` (current, end); runtime helpers handle the
 // heap layout, so no generated code reads a header.
 //
-// This file accepts only element `u8` and family `bytes` (SPAN_001). The
-// other elements and families arrive with plans/eco-span-03..05.
+// This file accepts element `u8` with family `bytes`, and the elements `int`,
+// `float`, `char` and `boxed` with family `array` (SPAN_001, plans/eco-span-03).
+// An array cursor lowers to `{i64, i64}` (position, end): it holds no pointer,
+// so nothing re-derives it across a GC point, and every element access takes
+// the array value and goes through the forwarding check (HEAP_030). The other
+// elements and families arrive with plans/eco-span-04..05.
 //
 // Three ops are internal: eco.span.cursor_offsets, eco.span.cursor_rebase and
 // eco.span.builder_end are inserted only by SpanToLLVM's GC-safety analysis,
@@ -93,6 +97,11 @@ def Eco_SpanAllocOp : Eco_Op<"span.alloc", [MemoryEffects<[MemWrite]>]> {
     SpanToLLVM sets the unit attribute `eco.builder` when the encoder writes
     across a GC point; the lowering then calls elm_bytebuffer_builder_begin
     right after the allocation (BFOPS_039, HEAP_BUILDER_001).
+
+    For `array`, this calls eco_array_builder_alloc(size, kind), which returns
+    an array of capacity `size` and length 0, of the cursor's element kind
+    (kind 0 when `size` is 0), already a builder: its fill may call back into
+    Elm (HEAP_BUILDER_001). The cursor is `{0, size}`.
   }];
 
   let arguments = (ins Eco_SpanFamily:$family, I32:$size);
@@ -108,7 +117,10 @@ def Eco_SpanCursorOp : Eco_Op<"span.cursor", []> {
   let description = [{
     Returns a cursor over the whole body of `buffer`, an object of the
     family. For `bytes`, from elm_bytebuffer_data and elm_bytebuffer_len, so
-    a ByteBuffer, a ByteBufferSlice and the Empty constant all work.
+    a ByteBuffer, a ByteBufferSlice and the Empty constant all work. For
+    `array`, `{0, length}`, the length read through the forwarding check; a
+    heap-validating build also checks that a non-empty array has the
+    cursor's element kind (eco_array_check_kind, HEAP_046).
   }];
 
   let arguments = (ins Eco_SpanFamily:$family, Eco_Value:$buffer);
@@ -121,7 +133,8 @@ def Eco_SpanCursorOp : Eco_Op<"span.cursor", []> {
 def Eco_SpanLengthOp : Eco_Op<"span.length", [MemoryEffects<[MemRead]>]> {
   let summary = "Number of elements in a span";
   let description = [{
-    Returns the length of `buffer`'s span. For `bytes`, elm_bytebuffer_len.
+    Returns the length of `buffer`'s span. For `bytes`, elm_bytebuffer_len;
+    for `array`, the array's length, read through the forwarding check.
   }];
 
   let arguments = (ins Eco_SpanFamily:$family, Eco_Value:$buffer);
@@ -184,6 +197,51 @@ def Eco_SpanWriteOp : Eco_Op<"span.write", [MemoryEffects<[MemWrite]>,
   let results = (outs Eco_SpanCursor:$result);
 
   let assemblyFormat = "$cursor `,` $value attr-dict `:` qualified(type($result))";
+  let hasVerifier = 1;
+}
+
+def Eco_SpanLoadOp : Eco_Op<"span.load", [MemoryEffects<[MemRead]>]> {
+  let summary = "Read the element at an index of an array span";
+  let description = [{
+    For the `array` family: returns element `position + index` of `buffer`,
+    whose cursor is `cursor`, as an i64 (`int`), f64 (`float`), i32 (`char`)
+    or `!eco.value` (`boxed`). The slot is addressed through the forwarding
+    check, like eco.array.get, and a boxed slot becomes a GC value through
+    the slot-cast barrier. Nothing checks the index against the end.
+
+    With `resolved`, `buffer` is already the result of eco.span.resolve and
+    the slot is addressed from it directly, with no forwarding check per
+    access (plans/eco-span-03 P3.7).
+  }];
+
+  let arguments = (ins Eco_SpanFamily:$family, Eco_Value:$buffer,
+                       Eco_SpanCursor:$cursor, I64:$index, UnitAttr:$resolved);
+  let results = (outs Eco_AnyValue:$value);
+
+  let assemblyFormat =
+    "$family $buffer `,` $cursor `,` $index (`resolved` $resolved^)? attr-dict `:` qualified(type($cursor)) `->` type($value)";
+  let hasVerifier = 1;
+}
+
+def Eco_SpanStoreOp : Eco_Op<"span.store", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Write the element at an index of an array span being built";
+  let description = [{
+    For the `array` family: stores `value` as element `position + index` of
+    `buffer`, an array from eco.span.alloc that eco.span.finish has not yet
+    published. For `boxed` it then sets the array's length to that index plus
+    one, so the collector, which traces a boxed array up to its length, sees
+    every element stored so far (plans/eco-span-03 D2). For `int`, `float`
+    and `char` the length is set by eco.span.finish. Elements must be stored
+    in index order. With `resolved`, `buffer` is the result of
+    eco.span.resolve, as for eco.span.load.
+  }];
+
+  let arguments = (ins Eco_SpanFamily:$family, Eco_Value:$buffer,
+                       Eco_SpanCursor:$cursor, I64:$index, Eco_AnyValue:$value,
+                       UnitAttr:$resolved);
+
+  let assemblyFormat =
+    "$family $buffer `,` $cursor `,` $index `,` $value (`resolved` $resolved^)? attr-dict `:` qualified(type($cursor)) `,` type($value)";
   let hasVerifier = 1;
 }
 
@@ -283,7 +341,9 @@ def Eco_SpanFinishOp : Eco_Op<"span.finish", [MemoryEffects<[MemWrite]>]> {
     it is the last use of the encoder's cursor class. Nothing writes into
     `buffer` after it (SPAN_003). For `bytes` it lowers to nothing; when
     SpanToLLVM marked the buffer a builder, eco.span.builder_end is placed
-    right after it.
+    right after it. For an array cursor it calls
+    eco_array_builder_finish(buffer, end), which sets the array's length to
+    the cursor's end and clears its builder bit (HEAP_BUILDER_003).
   }];
 
   let arguments = (ins Eco_Value:$buffer, Eco_SpanCursor:$cursor);
@@ -340,6 +400,30 @@ def Eco_SpanCursorRebaseOp : Eco_Op<"span.cursor_rebase", [MemoryEffects<[MemRea
 
   let assemblyFormat = "$buffer `,` $pos `,` $end attr-dict `:` type($buffer) `->` qualified(type($cursor))";
   let hasVerifier = 1;
+}
+
+def Eco_SpanResolveOp : Eco_Op<"span.resolve", [MemoryEffects<[MemRead]>]> {
+  let summary = "Follow a forwarding word once for many accesses (internal)";
+  let description = [{
+    Returns `buffer`, an array, after the forwarding check (HEAP_030), for
+    eco.span.load and eco.span.store marked `resolved`. A forward is only
+    written during a collection, so the result stays resolved until the next
+    op that may run a GC; SpanGCSafety re-resolves after each such op, as it
+    re-derives a u8 cursor (plans/eco-span-03 P3.7). Emitted by
+    EcoSpanTemplate and SpanGCSafety only. Lowers to the `__eco_resolve_fwd`
+    marker, whose result RS4GC relocates like any heap pointer.
+
+    A re-resolve SpanGCSafety places after an op that may collect names the
+    resolved base it replaces as `prev`, and lowers to the
+    `__eco_reresolve_fwd` marker: the backend keeps `prev` when no call that
+    may collect lies between them (the op turned out GC-free, CGEN_072), and
+    resolves `buffer` again otherwise.
+  }];
+
+  let arguments = (ins Eco_SpanFamily:$family, Eco_Value:$buffer, Optional<Eco_Value>:$prev);
+  let results = (outs Eco_Value:$base);
+
+  let assemblyFormat = "$family $buffer (`after` $prev^)? attr-dict";
 }
 
 def Eco_SpanBuilderEndOp : Eco_Op<"span.builder_end", [MemoryEffects<[MemWrite]>]> {

@@ -141,6 +141,10 @@ turned away, `absentL` rows per site and per member, and `multiSites` the
 make-up of sets of other than one member. `flatStamped` is counted whether or
 not `census` is on.
 
+Callback arguments of the JsArray template kernels (`stampCallbackArg`):
+`callbackStamped` counts those stamped with a lambda instance, `callbackSpec`
+those stamped with a global's specialization, and `callbackDeclined` the rest.
+
 -}
 type alias AbiCloningStats =
     { dispatchUpgraded : Int
@@ -168,6 +172,9 @@ type alias AbiCloningStats =
     , varSiteShapes : Dict String Int
     , instQual : { byHost : Dict String Int, flatStamped : Int, shape : Dict String Int, niGuard : Dict String Int, absentL : Dict String Int, multiSites : Dict String Int }
     , blockedMembers : List ( Int, Maybe Mono.LambdaId )
+    , callbackStamped : Int
+    , callbackSpec : Int
+    , callbackDeclined : Int
     }
 
 
@@ -200,6 +207,9 @@ emptyStats =
     , varSiteShapes = Dict.empty
     , instQual = { byHost = Dict.empty, flatStamped = 0, shape = Dict.empty, niGuard = Dict.empty, absentL = Dict.empty, multiSites = Dict.empty }
     , blockedMembers = []
+    , callbackStamped = 0
+    , callbackSpec = 0
+    , callbackDeclined = 0
     }
 
 
@@ -694,6 +704,7 @@ type alias StampCtx =
     , hostGlobal : String -- the global owning the node walked; "?" off census
     , hostSpecId : Int
     , specNodes : Array.Array (Maybe Mono.MonoNode) -- the graph's nodes, by SpecId
+    , specGlobals : Array.Array (Maybe ( Mono.Global, Mono.MonoType )) -- the registry's reverse mapping
     , memberKinds : Dict Int String -- the graph's lssMemberKinds
     , srcIndex : Dict Int (List (Maybe Int)) -- empty off census; see collectSrcIndex
     , census : Bool
@@ -814,6 +825,7 @@ abiCloningPass census report ((Mono.MonoGraph record) as graph) =
                       , hostGlobal = "?"
                       , hostSpecId = -1
                       , specNodes = record.nodes
+                      , specGlobals = record.registry.reverseMapping
                       , memberKinds = record.lssMemberKinds
                       , srcIndex =
                             if census then
@@ -925,7 +937,8 @@ scanExpr : Dict Int MemberInfo -> Mono.MonoExpr -> Bool
 scanExpr index expr =
     case expr of
         Mono.MonoCall _ func args _ _ ->
-            isSingletonHead func || scanExpr index func || List.any (scanExpr index) args
+            -- A singleton argument may be a template kernel's callback (`stampCallbackArg`).
+            isSingletonHead func || List.any isSingletonHead args || scanExpr index func || List.any (scanExpr index) args
 
         Mono.MonoClosure info body _ ->
             List.any (\( _, e, _ ) -> scanExpr index e) info.captures || scanExpr index body
@@ -1045,8 +1058,10 @@ goExpr index ctx expr =
 
                 ( newArgs, ctx2 ) =
                     goList index ctx1 args
+                ( stamped, ctx3 ) =
+                    stampCall index ctx2 region newFunc newArgs resultType callInfo
             in
-            stampCall index ctx2 region newFunc newArgs resultType callInfo
+            stampCallbackArg index ctx3 stamped
 
         Mono.MonoClosure info body closureType ->
             let
@@ -1370,6 +1385,142 @@ stampCall index ctx region func args resultType callInfo =
 
         calleeType ->
             stampUnresolvedCall index ctx region func args resultType callInfo (Mono.headAnno calleeType)
+
+
+{-| For a call of one of the JsArray kernels that call back into Elm, the
+position of the callback among the arguments, the number of arguments the
+kernel applies it to, and the kernel's own argument count: `map` (callback
+first, 1 of 2), `indexedMap` (first, 2 of 3), `initialize` (last, 1 of 3),
+`foldl` and `foldr` (first, 2 of 3). The kernel is reached directly or, as in
+`Array.elm`, through an `Elm.JsArray` alias.
+-}
+templateKernel : StampCtx -> Mono.MonoExpr -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
+templateKernel ctx func =
+    let
+        name =
+            case func of
+                Mono.MonoVarKernel _ _ "JsArray" n _ ->
+                    Just n
+
+                Mono.MonoVarGlobal _ specId _ ->
+                    case Array.get specId ctx.specGlobals |> Maybe.andThen identity of
+                        Just ( Mono.Global (ModuleName.Canonical _ "Elm.JsArray") n, _ ) ->
+                            Just n
+
+                        _ ->
+                            Nothing
+
+                _ ->
+                    Nothing
+    in
+    case name of
+        Just "map" ->
+            Just { callbackIndex = 0, appArity = 1, kernelArity = 2 }
+
+        Just "indexedMap" ->
+            Just { callbackIndex = 0, appArity = 2, kernelArity = 3 }
+
+        Just "initialize" ->
+            Just { callbackIndex = 2, appArity = 1, kernelArity = 3 }
+
+        Just "foldl" ->
+            Just { callbackIndex = 0, appArity = 2, kernelArity = 3 }
+
+        Just "foldr" ->
+            Just { callbackIndex = 0, appArity = 2, kernelArity = 3 }
+
+        _ ->
+            Nothing
+
+
+{-| Sets `callbackStamp` on `expr` when it is a saturated call of a JsArray
+template kernel (`templateKernel`) whose callback argument can only be one
+piece of code (plans/eco-span-03 D3). The callback's type must have a singleton
+outermost set `{m}`. With instances of `m`, the stamp is the instance
+`resolveRepresentative` picks for a call of the kernel's application arity,
+under the same decline rules as a call site (blocked member, `Char` capture,
+capture or fingerprint disagreement); only a `Stamp` or `StampFlat` is used,
+since the template calls the instance with all of its parameters. Without instances, a global
+function or constructor that `postSettleTarget` resolves to one specialization
+is used. Anything else leaves `expr` as it was.
+-}
+stampCallbackArg : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
+stampCallbackArg index ctx expr =
+    case expr of
+        Mono.MonoCall region func args resultType callInfo ->
+            case templateKernel ctx func of
+                Just k ->
+                    if List.length args /= k.kernelArity then
+                        ( expr, ctx )
+
+                    else
+                        case List.drop k.callbackIndex args |> List.head of
+                            Just callback ->
+                                let
+                                    stamp =
+                                        callbackStampFor index ctx callback k.appArity
+
+                                    stats =
+                                        ctx.stats
+
+                                    stats1 =
+                                        case stamp of
+                                            Just (Mono.CallbackLambda _ _ _) ->
+                                                { stats | callbackStamped = stats.callbackStamped + 1 }
+
+                                            Just (Mono.CallbackSpec _) ->
+                                                { stats | callbackSpec = stats.callbackSpec + 1 }
+
+                                            Nothing ->
+                                                { stats | callbackDeclined = stats.callbackDeclined + 1 }
+                                in
+                                ( Mono.MonoCall region func args resultType { callInfo | callbackStamp = stamp }
+                                , { ctx | stats = stats1 }
+                                )
+
+                            Nothing ->
+                                ( expr, ctx )
+
+                Nothing ->
+                    ( expr, ctx )
+
+        _ ->
+            ( expr, ctx )
+
+
+{-| The `callbackStamp` for `callback`, applied to `appArity` arguments by a
+template kernel, as `stampCallbackArg` describes, or `Nothing`.
+-}
+callbackStampFor : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
+callbackStampFor index ctx callback appArity =
+    case Mono.typeOf callback of
+        (Mono.MFunction (Mono.LSet [ m ]) fargs fret) as calleeType ->
+            case Dict.get m index of
+                Just memberInfo ->
+                    let
+                        lambda inst =
+                            Just (Mono.CallbackLambda inst.lambdaId inst.topLevelSpec inst.captureTypes)
+                    in
+                    case resolveRepresentative calleeType (List.map Hash.value fargs) (Hash.value fret) appArity memberInfo of
+                        Stamp inst ->
+                            lambda inst
+
+                        StampFlat inst ->
+                            lambda inst
+
+                        _ ->
+                            Nothing
+
+                Nothing ->
+                    case postSettleTarget m callback (List.length fargs) appArity ctx of
+                        PsStamp specId _ ->
+                            Just (Mono.CallbackSpec specId)
+
+                        _ ->
+                            Nothing
+
+        _ ->
+            Nothing
 
 
 {-| Decides a call whose callee type's outermost arrow, from `fargs` to `fret`,
@@ -3169,6 +3320,18 @@ fpCallInfo ci st =
                 case ci.printType of
                     Just pt ->
                         a |> fpStr "|pt=" |> fpTy pt
+
+                    Nothing ->
+                        a
+           )
+        -- The callback a template kernel call calls directly (plans/eco-span-03 D3).
+        |> (\a ->
+                case ci.callbackStamp of
+                    Just (Mono.CallbackLambda lid spec caps) ->
+                        List.foldl fpTy (a |> fpStr ("|cb" ++ fpMaybeInt spec ++ "=") |> fpLamRef lid) caps
+
+                    Just (Mono.CallbackSpec specId) ->
+                        a |> fpStr ("|cbs=" ++ String.fromInt specId)
 
                     Nothing ->
                         a

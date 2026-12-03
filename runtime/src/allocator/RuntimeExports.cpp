@@ -5125,6 +5125,26 @@ extern "C" void eco_array_check_kind([[maybe_unused]] HPtr array_hptr, [[maybe_u
     alloc::validateArrayKind(arr, "eco.array.set");
 }
 
+extern "C" HPtr eco_array_builder_alloc(int64_t capacity, uint32_t kind) {
+    assert(capacity >= 0 && capacity <= static_cast<int64_t>(UINT32_MAX) &&
+           "eco_array_builder_alloc: capacity out of range");
+    HPointer hp = alloc::allocArrayBuilder(static_cast<size_t>(capacity));
+    if (capacity > 0) {
+        auto* arr = static_cast<ElmArray*>(Allocator::resolveFast(hp));
+        arr->header.unboxed = kind & 0x3;
+    }
+    return HPtr::fromHPointer(hp);
+}
+
+extern "C" void eco_array_builder_finish(HPtr array_hptr, int64_t length) {
+    auto* arr = static_cast<ElmArray*>(hpointerToPtr(array_hptr.toBits()));
+    assert(length >= 0 && static_cast<uint64_t>(length) <= arr->header.size &&
+           "eco_array_builder_finish: length exceeds the capacity");
+    arr->length = static_cast<u32>(length);
+    alloc::clear_builder(&arr->header);
+    alloc::validateArrayKind(arr, "eco_array_builder_finish");
+}
+
 extern "C" HPtr eco_clone_array(HPtr array_hptr) {
     uint64_t array_bits = array_hptr.toBits();
 

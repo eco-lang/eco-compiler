@@ -76,6 +76,16 @@ std::unique_ptr<mlir::Pass> createEcoControlFlowToSCFPass();
 // some function carries the `eco.list_chunks` attribute.
 std::unique_ptr<mlir::Pass> createEcoListTemplatePass();
 
+// Expands eco.array.template, the JsArray kernels that call back into Elm, into span loops
+// (plans/eco-span-03-jsarray.md). Runs right after EcoListTemplate.
+std::unique_ptr<mlir::Pass> createEcoSpanTemplatePass();
+
+// The early GC-freedom census (plans/eco-span-03-jsarray.md P4, design_docs/span-fusion.md §3.8 option A),
+// measurement only and active only with ECO_GCFREE_CENSUS: the first records eco-op verdicts before
+// EcoSpanTemplate, the second compares them with EcoGcFreePropagation's stamps and prints the result.
+std::unique_ptr<mlir::Pass> createEcoEarlyGcFreeCensusPass();
+std::unique_ptr<mlir::Pass> createEcoEarlyGcFreeCensusReportPass();
+
 // Creates a pass that rewrites list-walking scf.while loops to step a non-allocating (node, index) cursor. It runs on
 // LLVM-dialect bodies after the pass from createEcoToLLVMPass and before the one from createEcoTailConversionsPass.
 // It does nothing unless the module declares `__eco_list_tail_inline`.

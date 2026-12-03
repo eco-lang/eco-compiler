@@ -1,6 +1,6 @@
 module Compiler.PreMono.Fresh exposing
     ( Subst
-    , freshenCopy, freshenType, mintNewNode
+    , freshenCopy, freshenType, freshenArrows, mintNewNode
     , assertMinted
     )
 
@@ -30,7 +30,8 @@ validator.
 copy is re-minted, and every type variable is either replaced by the type the
 caller supplies for it in a `Subst` or re-minted, except a record extension
 variable whose substitution is not a variable, which keeps its original id.
-`freshenType` does the same for a single type.
+`freshenType` does the same for a single type, and `freshenArrows` copies a
+type with new arrow slots but its own type variables.
 
 `mintNewNode` has new-node semantics. A pass builds its nodes with
 `Function Nothing` and `Can.tLambda` (which leaves the slot `NoArrow`), then
@@ -45,7 +46,7 @@ Every id comes from `AssignMVarIds`'s own supplies (`freshMVarId`, `mintLamId`,
 names are not renamed here; a caller that copies binders renames them itself.
 
 @docs Subst
-@docs freshenCopy, freshenType, mintNewNode
+@docs freshenCopy, freshenType, freshenArrows, mintNewNode
 @docs assertMinted
 
 -}
@@ -117,6 +118,63 @@ freshenCopy subst state expr =
             copyExpr { subst = subst, renamed = Dict.empty, state = state } expr
     in
     ( copied, env.state )
+
+
+{-| Returns a copy of `tipe` with a new `ArrowId` in every arrow slot and the
+same type variables, together with the advanced id state: `freshenType` with
+every variable of `tipe` substituted by itself. A pass that places a type it
+read at a new position uses this when the variables must stay those of their
+scope, as the typed Debug and kernel value lambdas do
+(plans/eco-span-02-canonical-kinds.md P7).
+-}
+freshenArrows : AssignMVarIds.GlobalMVarState -> Can.Type TypeIds.MVarId -> ( Can.Type TypeIds.MVarId, AssignMVarIds.GlobalMVarState )
+freshenArrows state tipe =
+    freshenType (identitySubst tipe Dict.empty) state tipe
+
+
+{-| Adds to `acc` an entry mapping each type variable of `tipe` to itself.
+-}
+identitySubst : Can.Type TypeIds.MVarId -> Subst -> Subst
+identitySubst tipe acc =
+    case tipe of
+        Can.TLambda _ a b ->
+            identitySubst b (identitySubst a acc)
+
+        Can.TVar v ->
+            Dict.insert (Id.toComparable v) (Can.TVar v) acc
+
+        Can.TType _ _ args ->
+            List.foldl identitySubst acc args
+
+        Can.TRecord fields ext ->
+            let
+                withFields =
+                    Dict.foldl (\_ (Can.FieldType _ t) a -> identitySubst t a) acc fields
+            in
+            case ext of
+                Just v ->
+                    Dict.insert (Id.toComparable v) (Can.TVar v) withFields
+
+                Nothing ->
+                    withFields
+
+        Can.TUnit ->
+            acc
+
+        Can.TTuple a b c ->
+            identitySubst a (identitySubst b (Maybe.withDefault acc (Maybe.map (\t -> identitySubst t acc) c)))
+
+        Can.TAlias _ _ args aliased ->
+            let
+                inner =
+                    case aliased of
+                        Can.Holey t ->
+                            t
+
+                        Can.Filled t ->
+                            t
+            in
+            identitySubst inner (List.foldl (\( _, t ) a -> identitySubst t a) acc args)
 
 
 {-| Returns a copy of one type, freshened as `freshenCopy` freshens the types

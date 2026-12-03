@@ -271,6 +271,8 @@ set_source_files_properties(
     Passes/JoinpointNormalization.cpp
     Passes/EcoControlFlowToSCF.cpp
     Passes/EcoListTemplate.cpp
+    Passes/EcoSpanTemplate.cpp
+    Passes/EcoEarlyGcFreeCensus.cpp
     Passes/EcoListCursor.cpp
     Passes/UndefinedFunction.cpp
     Passes/CheckEcoClosureCaptures.cpp
@@ -314,6 +316,8 @@ add_mlir_library(EcoPasses
     Passes/JoinpointNormalization.cpp
     Passes/EcoControlFlowToSCF.cpp
     Passes/EcoListTemplate.cpp
+    Passes/EcoSpanTemplate.cpp
+    Passes/EcoEarlyGcFreeCensus.cpp
     Passes/EcoListCursor.cpp
     Passes/EcoTailConversions.cpp
     Passes/EcoCapHoistCore.cpp

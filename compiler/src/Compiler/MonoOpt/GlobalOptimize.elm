@@ -732,6 +732,7 @@ annotateExprCalls graph env expr =
                         , fastEvaluatorSpec = existingCallInfo.fastEvaluatorSpec
                         , fastPapPrefix = existingCallInfo.fastPapPrefix
                         , printType = existingCallInfo.printType
+                        , callbackStamp = existingCallInfo.callbackStamp
                     }
             in
             Mono.MonoCall region newFunc newArgs resultType callInfo
@@ -1512,6 +1513,7 @@ computeCallInfo graph env func args resultType =
             , callKind = Mono.CallDirectFlat
             , evaluatorReturnType = resultType
             , printType = Nothing
+            , callbackStamp = Nothing
             , setArity = Nothing
             }
 
@@ -1629,5 +1631,6 @@ computeCallInfo graph env func args resultType =
             , callKind = callKind
             , evaluatorReturnType = evaluatorReturnType
             , printType = Nothing
+            , callbackStamp = Nothing
             , setArity = setArity
             }

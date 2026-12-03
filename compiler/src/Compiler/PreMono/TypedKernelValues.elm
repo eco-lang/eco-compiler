@@ -48,9 +48,10 @@ The rules, applied bottom-up in every expression of every node:
 Saturated calls are left alone, and so is an alias node itself (a node whose
 whole body is a kernel reference): later passes treat such a node as the kernel.
 
-The lambda's parameters and result take the reference's type at the use
-unchanged, as in `TypedDebugValues`: a copy with fresh variables would lose its
-tie to the enclosing definition's variables. For `Debug.todo` the check above
+The lambda's parameters and result take the reference's type at the use with
+new arrow slots but the same variables (`Fresh.freshenArrows`), as in
+`TypedDebugValues`: a copy with fresh variables would lose its tie to the
+enclosing definition's variables. For `Debug.todo` the check above
 reads `Debug.todo`'s declared shape (`String -> a`), since the reference's type
 is the use's; its result is a bare variable, so it always matches. Every node
 this pass builds goes through `Fresh.mintNewNode`, and a type it places at a new
@@ -537,8 +538,8 @@ type is not the expected arrow spine is left as it is (`original`).
 valueLambda : Ctx -> KernelRef -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 valueLambda ctx ref original =
     let
-        useType =
-            ref.meta.tipe
+        ( useType, state1 ) =
+            Fresh.freshenArrows ctx.state ref.meta.tipe
 
         ( paramTypes, resultType ) =
             spine useType
@@ -549,7 +550,7 @@ valueLambda ctx ref original =
     else
         let
             ( binders, ctx1 ) =
-                freshBinders ctx paramTypes
+                freshBinders { ctx | state = state1 } paramTypes
 
             body =
                 TOpt.Call A.zero
@@ -569,8 +570,8 @@ non-trivial supplied argument let-bound outside the lambda.
 partialLambda : Ctx -> A.Region -> KernelRef -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 partialLambda ctx region ref args callMeta =
     let
-        useType =
-            ref.meta.tipe
+        ( useType, state1 ) =
+            Fresh.freshenArrows ctx.state ref.meta.tipe
 
         ( paramTypes, resultType ) =
             spine useType
@@ -587,7 +588,7 @@ partialLambda ctx region ref args callMeta =
                 List.drop supplied paramTypes
 
             ( binders, ctx1 ) =
-                freshBinders ctx missing
+                freshBinders { ctx | state = state1 } missing
 
             ( argRefs, wraps, ctx2 ) =
                 List.foldl

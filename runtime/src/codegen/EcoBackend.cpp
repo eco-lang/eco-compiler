@@ -1029,9 +1029,43 @@ static void checkStampedBodies(Module &m) {
     }
 }
 
+// Returns whether every scope in the `!noalias` list `md` belongs to the
+// alias scope domain SpanToLLVM gives the array builders ("eco.span.array").
+static bool isSpanArrayNoalias(const MDNode *md) {
+    if (!md || md->getNumOperands() == 0)
+        return false;
+    for (const MDOperand &op : md->operands()) {
+        auto *scope = dyn_cast<MDNode>(op.get());
+        if (!scope || scope->getNumOperands() < 2)
+            return false;
+        // The domain is `!{!self, ..., !"eco.span.array"}`: its name is the
+        // last operand.
+        auto *domain = dyn_cast<MDNode>(scope->getOperand(1).get());
+        if (!domain || domain->getNumOperands() < 2)
+            return false;
+        auto *name = dyn_cast<MDString>(domain->getOperand(domain->getNumOperands() - 1).get());
+        if (!name || name->getString() != "eco.span.array")
+            return false;
+    }
+    return true;
+}
+
 void runRS4GCAndMaybeFramePointers(Module &m, const RS4GCOptions &opts) {
     if (!opts.preDumpPath.empty())
         dumpIRTo(m, opts.preDumpPath, "pre-rs4gc");
+
+    // RS4GC drops `!noalias` from every load and store, since a statepoint
+    // touches the whole heap. A span template's load is `noalias` with the
+    // stores into an array allocated after the loaded array existed, a
+    // property no statepoint changes (plans/eco-span-03 P3.7), so those lists
+    // are put back afterwards; the scope declarations are calls RS4GC keeps.
+    SmallVector<std::pair<WeakVH, MDNode *>, 32> spanNoalias;
+    for (Function &f : m)
+        for (BasicBlock &bb : f)
+            for (Instruction &i : bb)
+                if (isa<LoadInst>(i))
+                    if (MDNode *md = i.getMetadata(LLVMContext::MD_noalias); isSpanArrayNoalias(md))
+                        spanNoalias.emplace_back(WeakVH(&i), md);
 
     if (gcFreeLeafMode() == GcFreeMode::Stamp)
         checkStampedBodies(m);
@@ -1052,6 +1086,10 @@ void runRS4GCAndMaybeFramePointers(Module &m, const RS4GCOptions &opts) {
     ModulePassManager MPM;
     addEcoGCPipeline(MPM);
     MPM.run(m, MAM);
+
+    for (auto &[vh, md] : spanNoalias)
+        if (auto *i = dyn_cast_or_null<Instruction>(vh))
+            i->setMetadata(LLVMContext::MD_noalias, md);
 
     if (!opts.postDumpPath.empty())
         dumpIRTo(m, opts.postDumpPath, "rs4gc");
@@ -1238,6 +1276,78 @@ void internalizeAndDCE(Module &m, ArrayRef<std::string> keep) {
     ModulePassManager MPM;
     MPM.addPass(GlobalDCEPass());
     MPM.run(m, MAM);
+}
+
+// Returns whether a call `cb` may run a GC: it does unless its callee is an
+// LLVM intrinsic or a function declared or stamped `gc-leaf-function`. An
+// indirect call may.
+static bool reresolveCallMayCollect(const CallBase &cb) {
+    const Function *f = cb.getCalledFunction();
+    if (!f)
+        return !cb.isInlineAsm();
+    return !(f->isIntrinsic() || f->hasFnAttribute("gc-leaf-function"));
+}
+
+// Returns whether no call that may run a GC lies on the way back from `at` to
+// the definition of `prev`, following unique predecessors from the start of a
+// block; false when the walk leaves a block with several predecessors, reaches
+// the entry without finding `prev`, or runs past a bound.
+static bool noGcPointSince(Value *prev, Instruction *at) {
+    BasicBlock *bb = at->getParent();
+    BasicBlock::reverse_iterator it(at->getIterator());
+    unsigned budget = 4096;
+    while (bb && budget > 0) {
+        for (auto e = bb->rend(); it != e && budget > 0; ++it, --budget) {
+            Instruction &inst = *it;
+            if (&inst == prev)
+                return true;
+            if (auto *cb = dyn_cast<CallBase>(&inst))
+                if (reresolveCallMayCollect(*cb))
+                    return false;
+        }
+        if (auto *arg = dyn_cast<Argument>(prev))
+            if (bb == &bb->getParent()->getEntryBlock())
+                return arg->getParent() == bb->getParent();
+        bb = bb->getUniquePredecessor();
+        if (bb)
+            it = bb->rbegin();
+    }
+    return false;
+}
+
+// Replaces each `__eco_reresolve_fwd(buffer, prev)` marker call in `m`, which
+// SpanGCSafety placed after an op that might collect to re-resolve an array
+// base (plans/eco-span-03 P3.7): with `prev` itself when no call that may
+// collect lies between `prev`'s definition and the marker (the op turned out
+// GC-free, CGEN_072), and with a `__eco_resolve_fwd(buffer)` marker otherwise,
+// which `expandInlineDerefs` then expands. A forwarding word is written only
+// during a collection, so `prev` stays resolved while none can run.
+static void expandReresolveMarkers(Module &m) {
+    Function *marker = m.getFunction("__eco_reresolve_fwd");
+    if (!marker || marker->use_empty())
+        return;
+    PointerType *as1 = PointerType::get(m.getContext(), 1);
+    FunctionCallee resolve = m.getOrInsertFunction(
+        "__eco_resolve_fwd", FunctionType::get(as1, {as1}, /*isVarArg=*/false));
+    if (auto *rf = dyn_cast<Function>(resolve.getCallee()))
+        rf->addFnAttr("gc-leaf-function");
+    SmallVector<CallInst *, 32> calls;
+    for (User *u : marker->users())
+        if (auto *ci = dyn_cast<CallInst>(u))
+            calls.push_back(ci);
+    for (CallInst *ci : calls) {
+        Value *buffer = ci->getArgOperand(0);
+        Value *prev = ci->getArgOperand(1);
+        Value *replacement;
+        if (noGcPointSince(prev, ci)) {
+            replacement = prev;
+        } else {
+            IRBuilder<> b(ci);
+            replacement = b.CreateCall(resolve, {buffer}, "eco.reresolved");
+        }
+        ci->replaceAllUsesWith(replacement);
+        ci->eraseFromParent();
+    }
 }
 
 // Replaces each `__eco_resolve_fwd` marker call in `m` with an inline
@@ -4282,7 +4392,10 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
         if (Function *lf = m.getFunction(leaf))
             lf->addFnAttr("gc-leaf-function");
     }
-    // Expand inline-deref markers, after every expansion that emits them.
+    // Re-resolve markers become their previous base or a resolve marker
+    // (plans/eco-span-03 P3.7); then expand inline-deref markers, after every
+    // expansion that emits them.
+    expandReresolveMarkers(m);
     expandInlineDerefs(m);
 
     // Capacity-check hoisting (CGEN_074): must run HERE — after every other marker expansion (so all remaining

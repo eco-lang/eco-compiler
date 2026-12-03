@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-03
-remaining: "G2 for compiled lambdas specialized under an erased type variable: closure-result conversion (deliverPrimitiveFromBoxed and the kernel result unboxing) kept in release code; see §Implementation P4/P5. task-chain workload not added."
+remaining: "P7 (typed Debug value lambdas, closure-result conversion removed, AbiCloning printType fix) implemented 2026-12-03; its full gate and heap-validate gate are owed. task-chain workload not added."
 ---
 
 # eco.span 02: Int, Float and Char always unboxed in containers, callbacks, Tasks and Decoders

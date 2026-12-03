@@ -11,6 +11,7 @@ are those of `Bench.elm`.
 
 import Adler32
 import ArrayBuild
+import ArrayCallbacks
 import Base64
 import BinaryFormat
 import BinaryTrees
@@ -439,6 +440,27 @@ bench name =
 
         "dc-json-array-dict" ->
             Just DirectCallKernels.benchJsonArrayDict
+
+        "array-foldr-int" ->
+            Just ArrayCallbacks.benchFoldrInt
+
+        "array-foldl-float" ->
+            Just ArrayCallbacks.benchFoldlFloat
+
+        "array-foldl-boxed-acc" ->
+            Just ArrayCallbacks.benchFoldlBoxedAcc
+
+        "array-map-string" ->
+            Just ArrayCallbacks.benchMapString
+
+        "array-map-char" ->
+            Just ArrayCallbacks.benchMapChar
+
+        "array-map-captured" ->
+            Just ArrayCallbacks.benchMapCaptured
+
+        "array-map-unknown" ->
+            Just ArrayCallbacks.benchMapUnknown
 
         _ ->
             Nothing

@@ -191,7 +191,7 @@ There is one protocol in place of today's three. It is the HEAP_BUILDER_001..003
 |---|---|
 | `eco.span.alloc %n {family} -> (!eco.value, !eco.span.cursor)` | Allocate an object with room for `n` elements and return a write cursor. The family's layout is used: `ByteBuffer`, `ElmString` or `StringUtf8Leaf`, `ElmArray`, `ListBacking`. It is a GC point. |
 | `eco.span.write %c, %v -> cursor` | Store one element and advance. `ListBacking` writes go from the end, matching its `hd` rule. |
-| `eco.span.finish %obj, %c` | The publication point, after the last write. It takes the final cursor, so it is the last use of the object's write cursor. It sets the live range where the layout records one (`ElmArray.length`, `ListBacking.hd`) and a String's hash slot state. For Bytes it has nothing to do and lowers to nothing. Nothing may write through the cursor after it. |
+| `eco.span.finish %obj, %c` | The publication point, after the last write. It takes the final cursor, so it is the last use of the object's write cursor. It sets the live range where the layout records one (`ElmArray.length`, `ListBacking.hd`) and a String's hash slot state. A boxed `ElmArray` builder is the exception: the collector traces it only up to its length, so each write sets the length and `finish` has nothing left to set (plans/eco-span-03 D2, SPAN_005). For Bytes it has nothing to do and lowers to nothing. Nothing may write through the cursor after it. |
 
 **Builder marking.** The object becomes a builder only when the lowering's analysis finds it written
 across a GC point. This is today's BFToLLVM behaviour: the analysis sets a unit attribute on the
@@ -239,9 +239,9 @@ The template's call form follows from the set, in tiers:
 
 | Lambda set of the callback | Call form in the loop body | Inlining |
 |---|---|---|
-| One lambda (`CalleeLambda`) | A direct call to its `$cap` clone, with the captures as loop-invariant arguments | `$cap` bodies of at most 64 LLVM instructions are `alwaysinline` before RS4GC (`ECO_CAP_INLINE_MAX_INSTS`, EcoBackend) |
-| One global function or constructor (`CalleeSpec`) | A direct call to the spec; a constructor becomes its `eco.construct.*` op in the body (`List.map Just`) | as above for small globals; a constructor is already inline |
-| Several known members, a complete `LSet` | **New:** dispatch once at loop entry. The callback is loop-invariant, so its closure's evaluator is compared with each member's before the loop, and one specialized copy of the loop runs per member (loop unswitching), with a generic copy as the fallback | each copy as in the single-member rows |
+| One lambda (`CalleeLambda`) | A direct call to its `$cap` clone, with the captures as loop-invariant arguments, or to the lambda itself when it captures nothing | `$cap` bodies of at most 64 LLVM instructions are `alwaysinline` before RS4GC (`ECO_CAP_INLINE_MAX_INSTS`, EcoBackend); a lambda with no captures has no `$cap` clone and is inlined only after RS4GC, once stamped gc-leaf (CGEN_072(d)) |
+| One global function or constructor (`CalleeSpec`) | A direct call to the spec; a constructor is a call to its spec function too (an inline `eco.construct.*` in the body is a later step) | as above for small globals |
+| Several known members, a complete `LSet` | **New:** dispatch once at loop entry. The callback is loop-invariant, so its closure's evaluator is compared with each member's before the loop, and one specialized copy of the loop runs per member (loop unswitching), with a generic copy as the fallback. Not built yet (after plan 05): until then such a set, and an `LVar`, takes the unknown tier | each copy as in the single-member rows |
 | Partly known or unknown (`LPartial`, `LTop`) | **New for compiled code:** read the closure's descriptor once at loop entry (arity and the `sat[]` fast edge), then call that entry directly for every element, with arguments and result in the kinds of the callback's Elm type (§3.7) | none; one indirect call per element, with none of the per-call arity and kind checks of `eco_apply_closure_eval` and no boxing |
 
 Notes on the tiers:
@@ -365,7 +365,10 @@ generated callbacks.
 
 **The options:**
 
-- **D. The GC-safe shape folds away when the call cannot collect. This is the baseline.**
+- **D. The GC-safe shape folds away when the call cannot collect. This is the baseline.** (As built for
+  arrays by plans/eco-span-03: an array cursor is an index, D1, so there is no rebuild arithmetic; each
+  array is instead resolved once before the loop and re-resolved after each call that may collect, and the
+  backend drops a re-resolve whose call turned out GC-free, SPAN_007. Bytes keeps the rebuild below.)
   - **What:** the span lowering always treats a call to a generated callback as a GC point and emits
     the rebuild around it. The rebuild is plain arithmetic on the span's object pointer: the
     offsets are `ptr − payload(base)` before the call and `payload(base) + offset` after it, where
@@ -595,7 +598,9 @@ instead of copying. It is not needed for anything here.
 - **Boxed reads across GC points.** A boxed element read through a raw address becomes a GC value. That
   is safe only if the address computation and the load sit between the same pair of statepoints, as
   the list cursor's markers ensure today by expanding before RS4GC. The span ops need the same
-  expansion point and an equivalent of the `EcoGCLivenessAudit` check.
+  expansion point. (`EcoGCLivenessAudit`, despite its name, checks no liveness; the guards are
+  `SpanGCSafety::verify` and EcoPtrIntVerify. For arrays, index cursors and resolved bases, SPAN_004 and
+  SPAN_007, made this risk moot: no raw element address exists before lowering.)
 - **Builders written by compiled code across collections.** Region mode copies builders at every
   minor collection, so a large builder filled across many minors is copied each time. The segmented
   scheme bounds this to one backing; other templates should do the same, writing at most one bounded

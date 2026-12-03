@@ -85,6 +85,11 @@ length, string or list append, string ordering comparisons, structural equality
 of two boxed values, and eco/system's value hash (`eco.hash`). `valueEq` also
 applies to the tests of string-literal patterns.
 
+`arrayTemplates` emits a saturated call of a JsArray kernel that calls back into
+Elm (`map`, `indexedMap`, `initialize`, `foldl`, `foldr`) as an
+`eco.array.template` op, which compiled code expands into a loop over the array
+instead of calling the kernel (plans/eco-span-03-jsarray.md).
+
 `hashedSpine` lets `Hash.hashed` of an `if`, `case` or `let` slot the
 constructors its branches build, and gives a function whose result is hashed a
 `$hashed` worker that builds its result with a hash slot
@@ -121,6 +126,7 @@ type alias EcoConfig =
     , appendSplit : Bool
     , stringOrderIntrinsic : Bool
     , valueEq : Bool
+    , arrayTemplates : Bool
     , hashIntrinsic : Bool
     , hashedSpine : Bool
     , hashedCensus : Bool
@@ -712,6 +718,7 @@ default =
     , appendSplit = True
     , stringOrderIntrinsic = True
     , valueEq = True
+    , arrayTemplates = True
     , hashIntrinsic = True
     , hashedSpine = True
     , hashedCensus = False
@@ -779,6 +786,7 @@ decoder =
         |> D.apply (D.optionalField "appendSplit" D.bool default.appendSplit)
         |> D.apply (D.optionalField "stringOrderIntrinsic" D.bool default.stringOrderIntrinsic)
         |> D.apply (D.optionalField "valueEq" D.bool default.valueEq)
+        |> D.apply (D.optionalField "arrayTemplates" D.bool default.arrayTemplates)
         |> D.apply (D.optionalField "hashIntrinsic" D.bool default.hashIntrinsic)
         |> D.apply (D.optionalField "hashedSpine" D.bool default.hashedSpine)
         |> D.apply (D.optionalField "hashedCensus" D.bool default.hashedCensus)
@@ -1560,6 +1568,12 @@ hash cfg =
                )
             ++ (if cfg.valueEq then
                     [ "veq=1" ]
+
+                else
+                    []
+               )
+            ++ (if cfg.arrayTemplates then
+                    [ "arrtmpl=1" ]
 
                 else
                     []

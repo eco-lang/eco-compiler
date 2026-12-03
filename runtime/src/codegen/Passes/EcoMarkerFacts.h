@@ -162,7 +162,7 @@ inline Final finalView(llvm::StringRef c) {
         return Final::Poison;
     if (c == "__eco_value_eq")
         return Final::ValueEq;
-    if (c == "__eco_resolve_fwd" || c == "__eco_get_tag_inline" ||
+    if (c == "__eco_resolve_fwd" || c == "__eco_reresolve_fwd" || c == "__eco_get_tag_inline" ||
         c == "__eco_list_head_inline" || c == "__eco_string_len_inline" ||
         c == "__eco_hashed_hash_inline" ||
         c == "__eco_slot_to_hptr" || c == "__eco_hptr_to_slot" ||
@@ -183,7 +183,8 @@ inline int expansionCalleeLeaf(llvm::StringRef c, bool veq) {
     if (c == "eco_list_tail_hybrid" || c == "eco_alloc_inline_slow" ||
         c == "eco_ensure_nursery_slow")
         return 0;
-    if (c == "eco_list_head_hybrid" || c == "__eco_resolve_fwd" || c == "eco_hashed_view_hash" ||
+    if (c == "eco_list_head_hybrid" || c == "__eco_resolve_fwd" || c == "__eco_reresolve_fwd" ||
+        c == "eco_hashed_view_hash" ||
         c == "eco_follow_forward" || c == "__eco_slot_to_hptr" ||
         c == "eco_bump_state" || isScratchHelper(c))
         return 1;

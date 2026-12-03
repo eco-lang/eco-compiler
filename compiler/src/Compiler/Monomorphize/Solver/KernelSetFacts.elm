@@ -48,6 +48,12 @@ then names the wrong function, which becomes a wrong direct call. A wrong
 license therefore miscompiles, while a missing one only costs precision, and an
 audit in doubt gives the kernel a `Positional` row or none.
 
+The licenses of `JsArray.map`, `indexedMap`, `initialize`, `foldl` and `foldr`
+also bind the span templates code generation emits in place of their saturated
+calls (plans/eco-span-03-jsarray.md, SPAN_008): `EcoSpanTemplate`'s loop must keep
+what the audit found in the C++ kernel, applying the function once per element,
+in the kernel's order, and keeping no function value past the call.
+
 
 ## What rules a license out
 

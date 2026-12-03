@@ -936,6 +936,16 @@ HPtr eco_clone_array(HPtr array_hptr);
 // ECO_HEAP_VALIDATE emits calls of it.
 void eco_array_check_kind(HPtr array_hptr, uint32_t intended_kind);
 
+// Allocates the result array of a JsArray span template (plans/eco-span-03): capacity `capacity`,
+// length 0, element kind `kind` (0 boxed, 1 Int, 2 Float, 3 Char; 0 when `capacity` is 0, HEAP_046), and
+// a builder, since its fill calls back into Elm (HEAP_BUILDER_001). Compiled code fills it with
+// eco.span.store and publishes it with `eco_array_builder_finish`. A GC point.
+HPtr eco_array_builder_alloc(int64_t capacity, uint32_t kind);
+
+// Publishes an array from `eco_array_builder_alloc`: sets its length to `length` (at most its
+// capacity) and clears its builder bit (HEAP_BUILDER_003). Never allocates or collects.
+void eco_array_builder_finish(HPtr array_hptr, int64_t length);
+
 } // extern "C"
 
 namespace Elm {

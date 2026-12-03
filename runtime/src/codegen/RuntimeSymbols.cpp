@@ -612,6 +612,16 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
                 llvm::orc::ExecutorAddr::fromPtr(&eco_array_check_kind),
                 llvm::JITSymbolFlags::Exported);
 
+        // The result arrays of the JsArray span templates (plans/eco-span-03).
+        symbolMap[interner("eco_array_builder_alloc")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_array_builder_alloc),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_array_builder_finish")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_array_builder_finish),
+                llvm::JITSymbolFlags::Exported);
+
         // HPointer conversion.
         symbolMap[interner("eco_resolve_hptr")] =
             llvm::orc::ExecutorSymbolDef(

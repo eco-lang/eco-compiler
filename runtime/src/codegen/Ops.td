@@ -857,6 +857,51 @@ def Eco_ListMapOp : Eco_Op<"list.map"> {
   let hasVerifier = 1;
 }
 
+def Eco_ArrayTemplateOp : Eco_Op<"array.template"> {
+  let summary = "A JsArray kernel that calls back into Elm, as a span template";
+  let description = [{
+    A saturated call of `JsArray.map`, `indexedMap`, `initialize`, `foldl` or
+    `foldr` (`kind` 0 to 4), which `EcoSpanTemplate` expands into a loop over
+    the array's span that calls `$callback` once per element, in the kernel's
+    order, and fills the result with an array builder
+    (plans/eco-span-03-jsarray.md). Emitted by code generation in place of the
+    kernel call when `arrayTemplates` is on.
+
+    `$inputs` holds `num_args` kernel operands, then the callee's captures:
+    `map` (array); `indexed_map` (offset : i64, array); `initialize`
+    (size : i64, offset : i64); `foldl` and `foldr` (accumulator, array). The
+    result is the new array (`!eco.value`) or, for a fold, the accumulator, of
+    the accumulator's type.
+
+    `$callee`, when present, is the code the callback can only be, from
+    AbiCloning's `callbackStamp` (D3): a lambda's own name or its `$cap` clone,
+    or a specialization's function. It is called directly with the captures
+    and then the arguments. Without it the expansion applies `$callback` with
+    a `segmentation_unknown` `eco.papExtend`, as the kernel applies it through
+    `eco_apply_closure_eval`.
+
+    `elem_kind` and `result_kind` are the slot kinds (0 boxed, 1 Int, 2 Float,
+    3 Char) of the element read and of the callback's result, from the mono
+    types (HEAP_046, REP_CLOSURE_003): the element and result are carried in
+    those kinds, never boxed and unboxed.
+
+    Not `Pure`: it allocates its result and runs Elm code.
+  }];
+
+  let arguments = (ins
+    Eco_Value:$callback,
+    Variadic<Eco_AnyValueOrAggregate>:$inputs,
+    I64Attr:$kind,
+    I64Attr:$num_args,
+    I64Attr:$elem_kind,
+    I64Attr:$result_kind,
+    OptionalAttr<FlatSymbolRefAttr>:$callee
+  );
+  let results = (outs Eco_AnyValue:$result);
+
+  let hasVerifier = 1;
+}
+
 //===----------------------------------------------------------------------===//
 // Tuple Operations
 //===----------------------------------------------------------------------===//

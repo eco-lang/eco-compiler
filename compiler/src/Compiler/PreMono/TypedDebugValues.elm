@@ -34,8 +34,9 @@ whose whole body is such a reference (a kernel alias, such as elm/core's own
 `toString = Elm.Kernel.Debug.toString`).
 
 A `VarDebug` carries its type at the use, as a kernel reference does, and the
-lambda's parameters and result take that type unchanged: its variables are the
-enclosing definition's own, so the lambda is specialized with its context even
+lambda's parameters and result take that type with new arrow slots but the same
+variables (`Fresh.freshenArrows`): its variables are the enclosing definition's
+own, so the lambda is specialized with its context even
 where it is returned from another lambda (`\_ -> Debug.log`). It used to carry
 `Debug`'s generic annotation, which this pass freshened, and such a lambda was
 specialized with its types erased (plans/eco-span-02-canonical-kinds.md P7).
@@ -424,8 +425,8 @@ not the expected arrow spine is left as it is (`original`).
 valueLambda : Ctx -> DebugRef -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 valueLambda ctx ref original =
     let
-        useType =
-            ref.meta.tipe
+        ( useType, state1 ) =
+            Fresh.freshenArrows ctx.state ref.meta.tipe
 
         ( paramTypes, resultType ) =
             spine useType
@@ -443,7 +444,7 @@ valueLambda ctx ref original =
     else
         let
             ( binders, ctx1 ) =
-                freshBinders ctx paramTypes
+                freshBinders { ctx | state = state1 } paramTypes
 
             body =
                 TOpt.Call A.zero
@@ -463,14 +464,14 @@ with a non-trivial `label` let-bound outside the lambda.
 partialLog : Ctx -> A.Region -> DebugRef -> TOpt.Expr TypeIds.MVarId -> TOpt.Meta TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 partialLog ctx region ref label callMeta =
     let
-        useType =
-            ref.meta.tipe
+        ( useType, state1 ) =
+            Fresh.freshenArrows ctx.state ref.meta.tipe
     in
     case spine useType of
         ( [ _, valueType ], resultType ) ->
             let
                 ( binders, ctx1 ) =
-                    freshBinders ctx [ valueType ]
+                    freshBinders { ctx | state = state1 } [ valueType ]
 
                 ( labelRef, wrap, ctx2 ) =
                     if trivial label then

@@ -49,7 +49,9 @@ Each workload checks itself as strongly as it can, at whatever size it runs:
   string-compare-prefix (the pair counts, and the sorted keys against the keys built in order), the
   string-search-* workloads and string-html-scan (every position, part length and answer computed
   from the generator, which places every match), string-slice-walk (every chunk's tail and the count
-  of `|` from the generator), string-eq-mixed (the answers the texts were built to give), and
+  of `|` from the generator), string-eq-mixed (the answers the texts were built to give), the
+  array-foldr-int, array-foldl-* and array-map-* workloads and kv-map-fold (closed forms, or a
+  recount over a `List` that does not use the kernel under test), and
   the seqdict-* and seqset-* workloads (each module's documentation says how). spectral-norm must lie within `6 / n^3` of its limit (a bound
   measured with a C program from 1 to 5,500).
 - Exactly against a table that covers every feasible size: fannkuch-redux (1-12 items, from the

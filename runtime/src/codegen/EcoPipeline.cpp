@@ -133,6 +133,12 @@ void buildEcoToOptPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     // before EcoGCPrepare, so the runtime calls it inserts are grouped with
     // the other allocations.
     pm.addPass(eco::createEcoListTemplatePass());
+    // JsArray span templates (plans/eco-span-03): before EcoMarkGCLeafCalls, EcoGCPrepare
+    // and SpanToLLVM, which lower the span ops it emits.
+    // Measurement only, with ECO_GCFREE_CENSUS (plans/eco-span-03 P4): before the
+    // templates expand, as an early GC-freedom analysis would run.
+    pm.addPass(eco::createEcoEarlyGcFreeCensusPass());
+    pm.addPass(eco::createEcoSpanTemplatePass());
 
     // The M4 slot. No canonicalizer runs between Stage 2 and the slot: LLVM
     // canonicalizes again later, and GC roots are found by RS4GC in the
@@ -193,6 +199,8 @@ void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     // the last pass that changes llvm-dialect bodies: a later rewrite could
     // invalidate a stamp.
     pm.addPass(eco::createEcoGcFreePropagationPass());
+    // Compares the early census with the stamps just made; changes no body.
+    pm.addPass(eco::createEcoEarlyGcFreeCensusReportPass());
 }
 
 } // namespace eco

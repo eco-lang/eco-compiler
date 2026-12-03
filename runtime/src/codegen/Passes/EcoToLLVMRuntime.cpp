@@ -84,10 +84,17 @@ EcoTypeConverter::EcoTypeConverter(MLIRContext *ctx)
         return LLVM::LLVMStructType::getLiteral(ctx, body);
     });
 
-    // A `!eco.span.cursor<u8>` can be an `scf.while` iter_arg. SpanToLLVM lowers the
+    // A `!eco.span.cursor<…>` can be an `scf.while` iter_arg. SpanToLLVM lowers the
     // span ops but does not rewrite those loop types, so the structural SCF
-    // conversion needs this entry. It must match SpanTypeConverter's lowering.
-    addConversion([ctx](eco::SpanCursorType) -> Type {
+    // conversion needs this entry. It must match SpanTypeConverter's lowering:
+    // `{ptr, ptr}` for u8, `{i64, i64}` for an array element (plans/eco-span-03 D1).
+    addConversion([ctx](eco::SpanCursorType type) -> Type {
+        auto e = type.getElem();
+        if (e == eco::SpanElem::Int || e == eco::SpanElem::Float || e == eco::SpanElem::Char ||
+            e == eco::SpanElem::Boxed) {
+            auto i64 = IntegerType::get(ctx, 64);
+            return LLVM::LLVMStructType::getLiteral(ctx, { i64, i64 });
+        }
         auto ptrType = LLVM::LLVMPointerType::get(ctx);
         return LLVM::LLVMStructType::getLiteral(ctx, { ptrType, ptrType });
     });
