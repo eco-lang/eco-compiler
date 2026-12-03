@@ -172,6 +172,7 @@ add_executable(test
         allocator/ReservedArrayTest.cpp
         allocator/OldGenScaleTest.cpp
         allocator/BitmapScanTest.cpp
+        allocator/StackMapTest.cpp
         allocator/GCHelperTest.cpp
         allocator/P1CensusTest.cpp
         allocator/LargePtrPlacementTest.cpp
