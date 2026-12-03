@@ -75,6 +75,9 @@ public:
     // Returns a Task that succeeds with an unboxed `value` of slot kind `kind` (1 Int, 2 Float, 3 Char; only the
     // low two bits are read). With kind 0, `value.p` is stored as a boxed HPointer, as `taskSucceed` does.
     HPointer taskSucceedKind(Unboxable value, u8 kind);
+    // Returns a Fail Task as `taskSucceedKind` returns a Succeed one: `value` raw with slot kind `kind` (1 to
+    // 3), or boxed for kind 0. The stepper hands a raw payload to its handler with its kind (G3).
+    HPointer taskFailKind(Unboxable value, u8 kind);
     // Returns a Task that fails with `error`.
     HPointer taskFail(HPointer error);
     // Returns a Binding Task. When stepped, `callback` is called with a resume closure, and its result is

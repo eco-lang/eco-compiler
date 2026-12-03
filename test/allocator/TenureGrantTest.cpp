@@ -80,7 +80,7 @@ struct PartialBlocks {
 
 Testing::TestCase testGrantCoversCounts(
     "threaded-gc-07: a grant covers every class count, reuse (partial_ front) before virgin blocks",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         auto& a = initAllocator(grantConfig());
         OldGenSpace& og = oldgenOf(a);
         PartialBlocks pb(a, 20000, 7);
@@ -124,7 +124,7 @@ Testing::TestCase testGrantCoversCounts(
 
 Testing::TestCase testGrantReturnToFront(
     "threaded-gc-07: after a partial use the grant's blocks sit at the partial_ front in grant order",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         auto& a = initAllocator(grantConfig());
         OldGenSpace& og = oldgenOf(a);
         PartialBlocks pb(a, 20000, 5);
@@ -154,7 +154,7 @@ Testing::TestCase testGrantReturnToFront(
 
 Testing::TestCase testGrantAccountingMerge(
     "threaded-gc-07: allocated_bytes after a grant's return equals cursor allocation of the same cells",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         size_t via_grant = 0, via_cursor = 0;
         for (int arm = 0; arm < 2; ++arm) {
             auto& a = initAllocator(grantConfig());
@@ -181,7 +181,7 @@ Testing::TestCase testGrantAccountingMerge(
 
 Testing::TestCase testShrinkSkipsGranted(
     "threaded-gc-07: the light shrink and the empty-block flip skip a granted block (trap 4)",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         auto& a = initAllocator(grantConfig());
         OldGenSpace& og = oldgenOf(a);
         const size_t cls = OA::sizeClass(64);

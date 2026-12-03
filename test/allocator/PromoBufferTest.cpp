@@ -107,7 +107,7 @@ Outcome runScript(bool via_ctx, uint64_t seed, size_t steps) {
 
 Testing::TestCase testPromoViaCtxMatchesSerial(
     "threaded-gc-06: promotion through worker 0 of a context reproduces allocate() exactly",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         for (uint64_t seed : {1ull, 2ull, 3ull}) {
             const Outcome a = runScript(false, seed, 60000);
             const Outcome b = runScript(true, seed, 60000);
@@ -128,7 +128,7 @@ Testing::TestCase testPromoViaCtxMatchesSerial(
 
 Testing::TestCase testWorkerCursorReturnedToFront(
     "threaded-gc-06: chunked promotion shares a block; a retired block with cells left goes to the FRONT (W6)",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         auto& a = initLegacyAllocator(promoConfig());
         OldGenSpace& g = og(a);
         const size_t cls = OA::sizeClass(sizeof(Tuple2));
@@ -168,7 +168,7 @@ Testing::TestCase testWorkerCursorReturnedToFront(
 
 Testing::TestCase testLadderUnderMutexAccounting(
     "threaded-gc-06: every promotion byte is accounted after the merge (PM6)",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         auto& a = initLegacyAllocator(promoConfig());
         OldGenSpace& g = og(a);
         const size_t before = OA::allocatedBytes(g);

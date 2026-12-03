@@ -519,3 +519,14 @@ Pins fired: region `NR.minorGCRegion` (**41a2e6dcdb60**); region `NT.TenureParEn
 Change: the region minor's validate-only eden pre-walk (`#if ECO_HEAP_VALIDATE`) also calls `checkStringHashSlot` on each young object: reads only, in the exclusive pause. And the concurrent parallel tenure engine copies an object with `copyObjectForTenure` instead of `memcpy`: the same bytes, except that a String's 32-bit hash slot is read with a relaxed atomic load because the mutator may fill it concurrently (HEAP_088). Full argument in test/tla/M5-tenuring/AUDIT.md (same date): the hash slot is a non-pointer
 word outside this model's state; no atomic step, lock, shared location of a modelled protocol or memory order
 is added, removed or reordered. **Verdict: no model change needed.**
+
+
+## 2026-12-02 — G1 canonical list/array kinds check (plans/eco-span-02-canonical-kinds.md P1)
+
+Pin fired: region `NP.minorGCParallel` (**2a8243aac89c**).
+
+Change: the parallel minor's validate-only PM walk over to-space (`#if ECO_HEAP_VALIDATE`, after the gang has
+joined, single-threaded in the exclusive pause) also calls `validateCanonicalKinds` on each copy: it reads the
+copy's header and the headers its kind-0 list/array slots point at, and aborts on a boxed Int, Float or Char
+(HEAP_046, G1). Reads only; no atomic step, lock, shared location of a modelled protocol or memory order is
+added, removed or reordered. **Verdict: no model change needed.**

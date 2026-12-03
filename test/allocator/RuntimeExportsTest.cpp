@@ -39,7 +39,7 @@ static uint64_t nilHPtr() {
 // Allocation Function Tests
 // ============================================================================
 
-static void test_eco_alloc_int_stores_value() {
+static void test_eco_alloc_int_stores_value() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_alloc_int stores correct value", []() {
         initAllocator();
         i64 value = *rc::gen::arbitrary<i64>();
@@ -56,7 +56,7 @@ static void test_eco_alloc_int_stores_value() {
     });
 }
 
-static void test_eco_alloc_float_stores_value() {
+static void test_eco_alloc_float_stores_value() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_alloc_float stores correct value", []() {
         initAllocator();
         // Generate finite floats to avoid NaN comparison issues
@@ -76,7 +76,7 @@ static void test_eco_alloc_float_stores_value() {
     });
 }
 
-static void test_eco_alloc_char_stores_value() {
+static void test_eco_alloc_char_stores_value() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_alloc_char stores correct value", []() {
         initAllocator();
         // Any Unicode code point, astral included (a Char is 32 bits).
@@ -94,7 +94,7 @@ static void test_eco_alloc_char_stores_value() {
     });
 }
 
-static void test_eco_alloc_cons_correct_tag() {
+static void test_eco_alloc_cons_correct_tag() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_alloc_cons creates object with Tag_Cons", []() {
         initAllocator();
 
@@ -111,7 +111,7 @@ static void test_eco_alloc_cons_correct_tag() {
     });
 }
 
-static void test_eco_alloc_tuple2_correct_tag() {
+static void test_eco_alloc_tuple2_correct_tag() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_alloc_tuple2 creates object with Tag_Tuple2", []() {
         initAllocator();
 
@@ -127,7 +127,7 @@ static void test_eco_alloc_tuple2_correct_tag() {
     });
 }
 
-static void test_eco_alloc_tuple3_correct_tag() {
+static void test_eco_alloc_tuple3_correct_tag() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_alloc_tuple3 creates object with Tag_Tuple3", []() {
         initAllocator();
 
@@ -143,7 +143,7 @@ static void test_eco_alloc_tuple3_correct_tag() {
     });
 }
 
-static void test_eco_alloc_custom_fields() {
+static void test_eco_alloc_custom_fields() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_alloc_custom allocates with correct ctor and fields", []() {
         initAllocator();
         uint32_t ctor_tag = *rc::gen::inRange<uint32_t>(0, 100);
@@ -165,7 +165,7 @@ static void test_eco_alloc_custom_fields() {
     });
 }
 
-static void test_eco_alloc_string_length() {
+static void test_eco_alloc_string_length() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_alloc_string sets header.size to length", []() {
         initAllocator();
         uint32_t length = *rc::gen::inRange<uint32_t>(1, 1000);
@@ -182,7 +182,7 @@ static void test_eco_alloc_string_length() {
     });
 }
 
-static void test_eco_alloc_closure_metadata() {
+static void test_eco_alloc_closure_metadata() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_alloc_closure sets metadata correctly", []() {
         initAllocator();
         uint32_t num_captures = *rc::gen::inRange<uint32_t>(0, 10);
@@ -212,7 +212,7 @@ static void test_eco_alloc_closure_metadata() {
     });
 }
 
-static void test_eco_allocate_generic() {
+static void test_eco_allocate_generic() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_allocate works with various tags", []() {
         initAllocator();
 
@@ -243,7 +243,7 @@ static void test_eco_allocate_generic() {
 // Field Store Function Tests
 // ============================================================================
 
-static void test_eco_store_field_custom() {
+static void test_eco_store_field_custom() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_store_field stores values in Custom object fields", []() {
         initAllocator();
         uint32_t field_count = *rc::gen::inRange<uint32_t>(1, 5);
@@ -266,7 +266,7 @@ static void test_eco_store_field_custom() {
     });
 }
 
-static void test_eco_store_field_tuple2() {
+static void test_eco_store_field_tuple2() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_alloc_tuple2 initializes values correctly", []() {
         initAllocator();
         uint64_t val_a = *rc::gen::arbitrary<uint64_t>();
@@ -283,7 +283,7 @@ static void test_eco_store_field_tuple2() {
     });
 }
 
-static void test_eco_store_field_tuple3() {
+static void test_eco_store_field_tuple3() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_alloc_tuple3 initializes values correctly", []() {
         initAllocator();
         uint64_t val_a = *rc::gen::arbitrary<uint64_t>();
@@ -302,7 +302,7 @@ static void test_eco_store_field_tuple3() {
     });
 }
 
-static void test_eco_store_field_cons() {
+static void test_eco_store_field_cons() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_alloc_cons initializes head correctly", []() {
         initAllocator();
         uint64_t head_val = *rc::gen::arbitrary<uint64_t>();
@@ -318,7 +318,7 @@ static void test_eco_store_field_cons() {
     });
 }
 
-static void test_eco_store_field_i64() {
+static void test_eco_store_field_i64() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_store_field_i64 stores int64 values correctly", []() {
         initAllocator();
         i64 value = *rc::gen::arbitrary<i64>();
@@ -334,7 +334,7 @@ static void test_eco_store_field_i64() {
     });
 }
 
-static void test_eco_store_field_f64() {
+static void test_eco_store_field_f64() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_store_field_f64 stores double values correctly", []() {
         initAllocator();
         // Generate finite floats
@@ -357,7 +357,7 @@ static void test_eco_store_field_f64() {
 // Tag Extraction Tests
 // ============================================================================
 
-static void test_eco_get_header_tag() {
+static void test_eco_get_header_tag() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_get_header_tag returns correct tag", []() {
         initAllocator();
         uint64_t nil = nilHPtr();
@@ -392,7 +392,7 @@ static void test_eco_get_header_tag() {
     });
 }
 
-static void test_eco_get_custom_ctor() {
+static void test_eco_get_custom_ctor() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("eco_get_custom_ctor returns correct constructor tag", []() {
         initAllocator();
         uint32_t ctor_tag = *rc::gen::inRange<uint32_t>(0, 1000);
@@ -411,7 +411,7 @@ static void test_eco_get_custom_ctor() {
 // GC Integration Tests
 // ============================================================================
 
-static void test_allocated_objects_survive_minor_gc() {
+static void test_allocated_objects_survive_minor_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("objects allocated via eco_alloc_* survive minor GC when rooted", []() {
         auto& alloc = initAllocator();
         i64 value = *rc::gen::arbitrary<i64>();
@@ -440,7 +440,7 @@ static void test_allocated_objects_survive_minor_gc() {
     });
 }
 
-static void test_allocated_objects_survive_major_gc() {
+static void test_allocated_objects_survive_major_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("objects survive major GC when rooted", []() {
         auto& alloc = initAllocator();
         i64 value = *rc::gen::arbitrary<i64>();
@@ -469,7 +469,7 @@ static void test_allocated_objects_survive_major_gc() {
     });
 }
 
-static void test_field_values_preserved_after_gc() {
+static void test_field_values_preserved_after_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("field values stored via eco_store_field preserved after GC", []() {
         auto& alloc = initAllocator();
 
@@ -522,7 +522,7 @@ static void test_field_values_preserved_after_gc() {
     });
 }
 
-static void test_multiple_alloc_types_survive_gc() {
+static void test_multiple_alloc_types_survive_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("multiple object types allocated via eco_alloc_* survive GC", []() {
         auto& alloc = initAllocator();
         uint64_t nil = nilHPtr();
@@ -598,7 +598,7 @@ static void test_multiple_alloc_types_survive_gc() {
 // String-literal interning: repeated calls with the same global address are
 // interned to one object; distinct addresses stay distinct; content survives a
 // major GC (the cached slot is a long-lived root).
-static void test_string_literal_interning() {
+static void test_string_literal_interning() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
     static const uint16_t litA[] = {'h', 'e', 'l', 'l', 'o'};
@@ -628,7 +628,7 @@ static void test_string_literal_interning() {
 // After a heap reset (which destroys all thread heaps + RootSets) the cache
 // must self-invalidate: the same global address must yield a fresh, valid
 // object rather than a dangling stale pointer.
-static void test_string_literal_interning_survives_reset() {
+static void test_string_literal_interning_survives_reset() { G1SyntheticHeapScope g1Synthetic;
     static const uint16_t lit[] = {'r', 'e', 's', 'e', 't', '!'};
 
     initAllocator();

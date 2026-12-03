@@ -13,6 +13,7 @@
 #include "NurserySpace.hpp"
 #include "ValueHash.hpp"
 #include "HeapChildWalk.hpp"
+#include "ListKindCheck.hpp"
 #if !defined(_WIN32)
 #include <sys/resource.h>
 #include <dlfcn.h>
@@ -1497,6 +1498,7 @@ void NurserySpace::validateYoungLarge(OldGenSpace& oldgen) const {
 void NurserySpace::validatePromotedHaveNoYoungChildren(
         OldGenSpace& oldgen, const std::vector<void*>& promoted) const {
     for (void* parent : promoted) {
+        validateCanonicalKinds(parent, "serial minor (promoted)");   // G1
         visitHeapChildren(parent, [&](HPointer& hp) {
             if (hp.ptr_ind != 0 || hp.ptr == 0) return;
             void* child = Allocator::fromPointerRaw(hp);
@@ -1810,6 +1812,9 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
         default:
             break;
     }
+#if ECO_HEAP_VALIDATE
+    validateCanonicalKinds(obj, "serial minor (scanned copy)");   // G1: its slots are current now
+#endif
 }
 
 // ============================================================================
@@ -1969,6 +1974,9 @@ void NurserySpace::evacuateListHeads(void* first_cons, OldGenSpace &oldgen,
         if (head_is_boxed) {
             evacuate(cons->head.p, oldgen, promoted_objects);
         }
+#if ECO_HEAP_VALIDATE
+        validateCanonicalKinds(current, "serial minor (list spine)");   // G1
+#endif
 
         // Move to next cell in spine
         if (cons->tail.ptr_ind != 0) {

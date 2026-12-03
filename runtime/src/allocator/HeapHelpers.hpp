@@ -50,6 +50,7 @@
 #include "Allocator.hpp"
 #include "AllocatorCommon.hpp"
 #include "Heap.hpp"
+#include "ListKindCheck.hpp"
 #include "P1Census.hpp"
 #include "RootSet.hpp"
 #include "RootedSlots.hpp"
@@ -574,8 +575,10 @@ inline const u16* stringData(void* str) {
 // ============================================================================
 
 // Returns the list `head :: tail`, as one cons cell whose head has slot kind `head_kind` (low 2 bits
-// used). `head`, when boxed, and `tail` are rooted across the allocation. A GC point.
-inline HPointer cons(Unboxable head, HPointer tail, u8 head_kind) {
+// used). `head`, when boxed, and `tail` are rooted across the allocation. A GC point. Under
+// ECO_HEAP_VALIDATE a kind-0 head that is a boxed Int, Float or Char aborts, naming `loc` (G1).
+inline HPointer cons(Unboxable head, HPointer tail, u8 head_kind ECO_G1_SITE_PARAM) {
+    validateListSlotKind(head, head_kind ECO_G1_SITE);
     if (__builtin_expect(eco_g_cons_sites, 0))
         eco_cons_site_tally(__builtin_return_address(0));
     uint64_t roots[2] = { static_cast<uint64_t>(head.i), 0 };
@@ -593,8 +596,8 @@ inline HPointer cons(Unboxable head, HPointer tail, u8 head_kind) {
 
 // Returns `head :: tail` with the head's kind boxed when `head_is_boxed` is true and Int when it is
 // false. A Float or Char head needs the kind overload. A GC point.
-inline HPointer cons(Unboxable head, HPointer tail, bool head_is_boxed) {
-    return cons(head, tail, static_cast<u8>(head_is_boxed ? 0 : 1));
+inline HPointer cons(Unboxable head, HPointer tail, bool head_is_boxed ECO_G1_SITE_PARAM) {
+    return cons(head, tail, static_cast<u8>(head_is_boxed ? 0 : 1) ECO_G1_SITE);
 }
 
 // ============================================================================
@@ -968,8 +971,9 @@ struct ListChainWriter {
     explicit ListChainWriter(HPointer headView)
         : lb(nullptr), nextView(headView), idx(0), run(0) {}
 
-    // Stores `v` as the next element.
-    void put(Unboxable v) {
+    // Stores `v` as the next element. Under ECO_HEAP_VALIDATE a boxed Int, Float or Char stored in a
+    // kind-0 backing aborts, naming `loc` (G1).
+    void put(Unboxable v ECO_G1_SITE_PARAM) {
         if (idx == run) {
             ConsChunk* cv =
                 static_cast<ConsChunk*>(Allocator::resolveFast(nextView));
@@ -981,6 +985,7 @@ struct ListChainWriter {
             p1::noteWrite(lb, "listChainFill");   // A builder, so the write is legal.
 #endif
         }
+        validateListSlotKind(v, static_cast<u8>(lb->header.unboxed & 0x3) ECO_G1_SITE);
         lb->elems[idx++] = v;
     }
 };
@@ -1099,12 +1104,13 @@ struct ListChainReverseWriter {
         idx = chunks[ci]->header.size;
     }
 
-    // Stores `v` as the element before the one stored last.
-    void put(Unboxable v) {
+    // Stores `v` as the element before the one stored last. Checked as `ListChainWriter::put` is.
+    void put(Unboxable v ECO_G1_SITE_PARAM) {
         if (idx == 0) {
             --ci;
             idx = chunks[ci]->header.size;
         }
+        validateListSlotKind(v, static_cast<u8>(chunks[ci]->header.unboxed & 0x3) ECO_G1_SITE);
         chunks[ci]->elems[--idx] = v;
     }
 };
@@ -1114,7 +1120,7 @@ struct ListChainReverseWriter {
 //
 // When `eco_g_list_chunks` is set, there are at least 4 values and `chunkChainFits` allows, the list is
 // one chunk chain; otherwise it is cons cells. A GC point.
-inline HPointer listFromPointers(const RootedSlots& rooted) {
+inline HPointer listFromPointers(const RootedSlots& rooted ECO_G1_SITE_PARAM) {
     HPointer result = listNil();
     auto& rs = Allocator::instance().getRootSet();
     size_t saved = rs.stackRangePoint();
@@ -1128,7 +1134,7 @@ inline HPointer listFromPointers(const RootedSlots& rooted) {
         for (u32 i = 0; i < n; ++i) {
             Unboxable v;
             v.p = rooted[i];
-            w.put(v);
+            w.put(v ECO_G1_SITE);
         }
         finishChunkChain(head, n);
         rs.restoreStackRangePoint(saved);
@@ -1136,7 +1142,7 @@ inline HPointer listFromPointers(const RootedSlots& rooted) {
     }
 
     for (u32 i = n; i > 0; --i) {
-        result = cons(boxed(rooted[i - 1]), result, true);
+        result = cons(boxed(rooted[i - 1]), result, true ECO_G1_SITE);
     }
     rs.restoreStackRangePoint(saved);
     return result;
@@ -1145,10 +1151,10 @@ inline HPointer listFromPointers(const RootedSlots& rooted) {
 // Returns the list of the HPointers in `elements`, first to last, or `[]` when it is empty, as the
 // `RootedSlots` overload does. The values must be current on entry; they are copied into a rooted
 // buffer before anything heap-allocates. A GC point.
-inline HPointer listFromPointers(const std::vector<HPointer>& elements) {
+inline HPointer listFromPointers(const std::vector<HPointer>& elements ECO_G1_SITE_PARAM) {
     RootedSlots rooted(elements.size());
     for (HPointer hp : elements) rooted.push(hp);
-    return listFromPointers(rooted);
+    return listFromPointers(rooted ECO_G1_SITE);
 }
 
 // Returns the list of Ints in `elements`, first to last, or `[]` when it is empty. The list is one chunk
@@ -1206,7 +1212,7 @@ inline u8 kindFromBoxedFlag(bool is_boxed) {
 inline HPointer listFromUnboxables(
         const RootedElems& elems,
         HPointer tail = listNil(),
-        bool reversed = false) {
+        bool reversed = false ECO_G1_SITE_PARAM) {
     if (elems.empty()) return tail;
 
     // `elems` roots the boxed values; `result` is the one other root.
@@ -1222,9 +1228,9 @@ inline HPointer listFromUnboxables(
         HPointer head = listChunkChain(n, kind, result);
         ListChainWriter w(head);
         if (reversed) {
-            for (u32 i = n; i > 0; --i) w.put(elems.get(i - 1));
+            for (u32 i = n; i > 0; --i) w.put(elems.get(i - 1) ECO_G1_SITE);
         } else {
-            for (u32 i = 0; i < n; ++i) w.put(elems.get(i));
+            for (u32 i = 0; i < n; ++i) w.put(elems.get(i) ECO_G1_SITE);
         }
         finishChunkChain(head, n);
         rs.restoreStackRangePoint(saved);
@@ -1233,11 +1239,11 @@ inline HPointer listFromUnboxables(
 
     if (reversed) {
         for (u32 i = 0; i < n; ++i) {
-            result = cons(elems.get(i), result, elems.kind(i));
+            result = cons(elems.get(i), result, elems.kind(i) ECO_G1_SITE);
         }
     } else {
         for (u32 i = n; i > 0; --i) {
-            result = cons(elems.get(i - 1), result, elems.kind(i - 1));
+            result = cons(elems.get(i - 1), result, elems.kind(i - 1) ECO_G1_SITE);
         }
     }
 
@@ -1251,11 +1257,11 @@ inline HPointer listFromUnboxables(
 inline HPointer listFromUnboxables(
         const std::vector<std::pair<Unboxable, u8>>& elems,
         HPointer tail = listNil(),
-        bool reversed = false) {
+        bool reversed = false ECO_G1_SITE_PARAM) {
     if (elems.empty()) return tail;
     RootedElems rooted(elems.size());
     for (const auto& [val, kind] : elems) rooted.push(val, kind);
-    return listFromUnboxables(rooted, tail, reversed);
+    return listFromUnboxables(rooted, tail, reversed ECO_G1_SITE);
 }
 
 // ============================================================================
@@ -1984,6 +1990,15 @@ inline bool arrayPushConverted(void* arr, Unboxable v, u8 srcKind) {
     ElmArray* a = static_cast<ElmArray*>(arr);
     u8 kind = (a->length == 0) ? arrayKindOf(v, srcKind) : static_cast<u8>(a->header.unboxed & 0x3);
     return arrayPushKind(arr, convertToKind(v, srcKind, kind), kind);
+}
+
+// Returns `v :: tail` for `v`, a boxed word that a producer polymorphic in its element received (G1,
+// HEAP_046): a boxed Int, Float or Char is stored raw with its primitive's slot kind (`arrayKindOf`),
+// anything else boxed. Costs one header load; used only where the element may be a primitive, never
+// where it is known boxed. `tail` and a boxed `v` are rooted across the allocation. A GC point.
+inline HPointer consConverted(Unboxable v, HPointer tail ECO_G1_SITE_PARAM) {
+    const u8 kind = arrayKindOf(v, 0);
+    return cons(convertToKind(v, 0, kind), tail, kind ECO_G1_SITE);
 }
 
 // Under ECO_HEAP_VALIDATE, asserts that the array object `arr` keeps HEAP_046: a non-empty kind-0 array

@@ -222,7 +222,7 @@ std::string show(const std::vector<size_t>& v) {
 
 // ---------------------------------------------------------------------------------------------
 
-void test_segment_walk_from() {
+void test_segment_walk_from() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Gen g(kSeed);
     RootedPool pool;
@@ -253,7 +253,7 @@ void test_segment_walk_from() {
     }
 }
 
-void test_segmented_search_differential() {
+void test_segmented_search_differential() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Gen g(kSeed + 1);
     RootedPool pool;
@@ -289,7 +289,7 @@ void test_segmented_search_differential() {
 // every position of a 16-unit block, across block edges and in the scalar tail), of both widths,
 // needles of both widths and of 1 to 40 units, with a needle unit at or above 0x80 against a byte
 // haystack too.
-void test_run_search_differential() {
+void test_run_search_differential() { G1SyntheticHeapScope g1Synthetic;
     Gen g(kSeed + 3);
     size_t cases = 0;
     for (int round = 0; cases < 200000; ++round) {
@@ -365,7 +365,7 @@ std::vector<std::u16string> stringList(HPointer list) {
     return out;
 }
 
-void test_operations_on_ropes() {
+void test_operations_on_ropes() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Gen g(kSeed + 2);
     RootedPool pool;

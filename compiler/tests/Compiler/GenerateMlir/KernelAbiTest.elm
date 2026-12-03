@@ -607,6 +607,31 @@ suite =
                     Expect.equal Mono.MUnit
                         (KernelAbi.callInstanceResultType "Debug" "log" Mono.MUnit Mono.MInt)
             ]
+        , describe "deriveKernelInstanceAbi for the raw-payload Task and Decoder kernels (G3)"
+            [ test "Scheduler.succeed at Int selects _Int with an i64 argument" <|
+                \_ ->
+                    Expect.equal
+                        { symbolName = "Elm_Kernel_Scheduler_succeed_Int", abiArgTypes = [ ecoInt ], abiResultType = ecoValue }
+                        (KernelAbi.deriveKernelInstanceAbi (payloadKey "Scheduler" "succeed" Mono.MInt))
+            , test "Scheduler.fail at Char selects _Char with an i32 argument" <|
+                \_ ->
+                    Expect.equal
+                        { symbolName = "Elm_Kernel_Scheduler_fail_Char", abiArgTypes = [ ecoChar ], abiResultType = ecoValue }
+                        (KernelAbi.deriveKernelInstanceAbi (payloadKey "Scheduler" "fail" Mono.MChar))
+            , test "Json.succeed at Float selects _Float with an f64 argument" <|
+                \_ ->
+                    Expect.equal
+                        { symbolName = "Elm_Kernel_Json_succeed_Float", abiArgTypes = [ ecoFloat ], abiResultType = ecoValue }
+                        (KernelAbi.deriveKernelInstanceAbi (payloadKey "Json" "succeed" Mono.MFloat))
+            , test "Json.decodeNull at Int selects _Int" <|
+                \_ ->
+                    Expect.equal "Elm_Kernel_Json_decodeNull_Int"
+                        (KernelAbi.deriveKernelInstanceAbi (payloadKey "Json" "decodeNull" Mono.MInt)).symbolName
+            , test "Json.succeed at String keeps the root symbol" <|
+                \_ ->
+                    Expect.equal "Elm_Kernel_Json_succeed"
+                        (KernelAbi.deriveKernelInstanceAbi (payloadKey "Json" "succeed" Mono.MString)).symbolName
+            ]
         ]
 
 
@@ -624,6 +649,19 @@ utilsCompareKey args =
     , name = "compare"
     , argTypes = args
     , resultType = orderType
+    }
+
+
+{-| Builds the key for the one-argument kernel `home.name` (a Task or decoder
+constructor), at the payload type `payload`, with a boxed result.
+-}
+payloadKey : String -> String -> Mono.MonoType -> KernelAbi.KernelInstanceKey
+payloadKey home name payload =
+    { prefix = "Elm"
+    , home = home
+    , name = name
+    , argTypes = [ payload ]
+    , resultType = Mono.MUnit
     }
 
 

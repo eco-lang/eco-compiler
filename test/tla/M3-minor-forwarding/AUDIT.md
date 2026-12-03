@@ -605,3 +605,14 @@ forward word's layout, the claim and the publish are unchanged: only the constan
 `Hashed` is written once, before publication, and never again (HEAP_089), so it adds no mutator write to race with.
 No atomic step, lock, shared location of a modelled protocol or memory order is added, removed or reordered.
 **Verdict: no model change needed.**
+
+
+## 2026-12-02 — G1 canonical list/array kinds check (plans/eco-span-02-canonical-kinds.md P1)
+
+Pin fired: region `NP.minorGCParallel` (**2a8243aac89c**).
+
+Change: the parallel minor's validate-only PM walk over to-space (`#if ECO_HEAP_VALIDATE`, after the gang has
+joined, single-threaded in the exclusive pause) also calls `validateCanonicalKinds` on each copy: it reads the
+copy's header and the headers its kind-0 list/array slots point at, and aborts on a boxed Int, Float or Char
+(HEAP_046, G1). Reads only; no atomic step, lock, shared location of a modelled protocol or memory order is
+added, removed or reordered. **Verdict: no model change needed.**

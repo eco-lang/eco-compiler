@@ -901,6 +901,15 @@ runMonoOptPipeline ecoConfig stats globalTypeEnv assignedRaw =
                         ++ String.fromInt pre.debugValues.flattened
                     )
             )
+        |> Task.andThen
+            (\_ ->
+                writeReport
+                    ("pre-kernel-values: values="
+                        ++ String.fromInt pre.kernelValues.values
+                        ++ " partials="
+                        ++ String.fromInt pre.kernelValues.partials
+                    )
+            )
         |> Task.andThen (\_ -> writeReport (renderPreInlineReport pre.inline))
         |> Task.andThen (\_ -> preLiftReport ())
         |> Task.andThen (\_ -> validateMinted ecoConfig assigned1)

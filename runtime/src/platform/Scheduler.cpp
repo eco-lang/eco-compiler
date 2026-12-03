@@ -213,6 +213,14 @@ HPointer Scheduler::taskSucceedKind(Unboxable value, u8 kind) {
     return allocTaskUnboxed(Task_Succeed, value, kind, nil, nil, nil);
 }
 
+HPointer Scheduler::taskFailKind(Unboxable value, u8 kind) {
+    HPointer nil = listNil();
+    if ((kind & 0x3) == 0) {
+        return allocTask(Task_Fail, value.p, nil, nil, nil);
+    }
+    return allocTaskUnboxed(Task_Fail, value, kind, nil, nil, nil);
+}
+
 HPointer Scheduler::taskFail(HPointer error) {
     HPointer nil = listNil();
     return allocTask(Task_Fail, error, nil, nil, nil);
@@ -349,7 +357,8 @@ HPointer Scheduler::mailboxPushBack(HPointer procHP, HPointer msg) {
     // guard in the caller roots only the caller's own copy. cons roots its
     // own arguments.
     Elm::StackRootGuard guard(&procHP);
-    HPointer newCell = cons(boxed(msg), oldMailbox, true);
+    // A primitive message is stored raw with its kind (G1, HEAP_046); mailboxPopFront boxes it again.
+    HPointer newCell = alloc::consConverted(boxed(msg), oldMailbox);
     return procWithMailbox(procHP, newCell);
 }
 
@@ -377,8 +386,9 @@ Scheduler::MailboxPopResult Scheduler::mailboxPopFront(HPointer procHP) {
             // Snapshot head/tail BEFORE cons allocates — `cell` becomes stale
             // afterwards.
             Unboxable head = cell->head;
+            const u8 kind = static_cast<u8>(cell->header.unboxed & 0x3);
             next = cell->tail;
-            reversed = cons(head, reversed, true);
+            reversed = cons(head, reversed, kind);
             current = next;
         }
     }
@@ -387,7 +397,10 @@ Scheduler::MailboxPopResult Scheduler::mailboxPopFront(HPointer procHP) {
     void* revPtr = resolveHP(reversed);
     if (!revPtr) return {false, procHP, listNil()};
     Cons* revCell = static_cast<Cons*>(revPtr);
-    HPointer outMsg = revCell->head.p;
+    // A raw primitive message is boxed again at the end, once nothing else allocates.
+    const Unboxable outVal = revCell->head;
+    const u8 outKind = static_cast<u8>(revCell->header.unboxed & 0x3);
+    HPointer outMsg = outKind == 0 ? outVal.p : listNil();
 
     // Rest of reversed becomes the new mailbox (re-reversed back to LIFO order).
     HPointer rest = revCell->tail;
@@ -403,12 +416,17 @@ Scheduler::MailboxPopResult Scheduler::mailboxPopFront(HPointer procHP) {
             if (!p) break;
             Cons* c = static_cast<Cons*>(p);
             Unboxable head = c->head;
+            const u8 kind = static_cast<u8>(c->header.unboxed & 0x3);
             next2 = c->tail;
-            newMailbox = cons(head, newMailbox, true);
+            newMailbox = cons(head, newMailbox, kind);
             cur2 = next2;
         }
     }
     HPointer newProcHP = procWithMailbox(procHP, newMailbox);
+    if (outKind != 0) {
+        Elm::StackRootGuard guard(&newProcHP);
+        outMsg = alloc::boxElement(outVal, outKind);
+    }
     return {true, newProcHP, outMsg};
 }
 

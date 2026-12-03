@@ -20,7 +20,7 @@
 using namespace Elm;
 
 Testing::TestCase testHPointerGoldenWords(
-    "HPointer constants encode to their canonical words", []() {
+    "HPointer constants encode to their canonical words", []() { G1SyntheticHeapScope g1Synthetic;
         TEST_ASSERT(hpBits(alloc::elmFalse()) == 0x4ULL);
         TEST_ASSERT(hpBits(alloc::elmTrue()) == 0x5ULL);
         TEST_ASSERT(hpBits(alloc::empty()) == 0x6ULL);
@@ -35,7 +35,7 @@ Testing::TestCase testHPointerGoldenWords(
     });
 
 Testing::TestCase testHPointerConstantPredicates(
-    "HPointer classifier helpers agree with the golden words", []() {
+    "HPointer classifier helpers agree with the golden words", []() { G1SyntheticHeapScope g1Synthetic;
         uint64_t f = 0x4, t = 0x5, e = 0x6, nul = 0x0;
 
         // isConstantBits: True/False/Empty are constants; null and a pointer are not.
@@ -67,7 +67,7 @@ Testing::TestCase testHPointerConstantPredicates(
     });
 
 Testing::TestCase testHPointerNullConsWords(
-    "null-cons embedded constants encode/decode/classify (HEAP_044)", []() {
+    "null-cons embedded constants encode/decode/classify (HEAP_044)", []() { G1SyntheticHeapScope g1Synthetic;
         // Golden words: (idx << 43) | 0b111 for the corpus-relevant indices —
         // ctor 0, RBEmpty's declaration index 1, and the 10-bit capacity edge.
         TEST_ASSERT(nullConsWordFor(0) == 0x7ULL);
@@ -111,7 +111,7 @@ Testing::TestCase testHPointerNullConsWords(
     });
 
 Testing::TestCase testHPointerPointerRoundTrip(
-    "a heap pointer's HPointer word equals its raw address", []() {
+    "a heap pointer's HPointer word equals its raw address", []() { G1SyntheticHeapScope g1Synthetic;
         // 8-byte-aligned addresses spanning the whole in-range space (< 2^43).
         for (uintptr_t a = 0x8; a < (1ULL << 43); a = (a << 1) | 0x8) {
             void* obj = reinterpret_cast<void*>(a);
@@ -127,7 +127,7 @@ Testing::TestCase testHPointerPointerRoundTrip(
     });
 
 Testing::TestCase testHPointerForwardPtrRoundTrip(
-    "forwarding pointer encode/decode round-trips (no heap_base)", []() {
+    "forwarding pointer encode/decode round-trips (no heap_base)", []() { G1SyntheticHeapScope g1Synthetic;
         // heap_base is irrelevant to the new forwarding encoding (plan D8); pass
         // an arbitrary value to confirm it is ignored.
         char* dummyBase = reinterpret_cast<char*>(0x123456000ULL);
@@ -142,7 +142,7 @@ Testing::TestCase testHPointerForwardPtrRoundTrip(
     });
 
 Testing::TestCase testHPointerBitsRoundTrip(
-    "hpBits / hpFromBits are inverse", []() {
+    "hpBits / hpFromBits are inverse", []() { G1SyntheticHeapScope g1Synthetic;
         uint64_t words[] = {0x0, 0x4, 0x5, 0x6, 0x8, 0x2468AC8, 0x7FFFFFFFFF8ULL};
         for (uint64_t w : words) {
             TEST_ASSERT(hpBits(hpFromBits(w)) == w);
@@ -174,7 +174,7 @@ static constexpr uint64_t headerWordViaFormula(uint64_t tag, uint64_t unboxed,
 
 Testing::TestCase testHeaderWordComposition(
     "inline-alloc header formula matches the Header bitfield layout (HEAP_034)",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         // One case per inline-allocated class (plan §1.3 table).
         struct Case { Tag tag; uint32_t unboxed; uint32_t size; };
         Case cases[] = {
@@ -229,7 +229,7 @@ Testing::TestCase testHeaderWordComposition(
 // layout offsets the codegen emitters hard-code (EvaluatorDesc stage_arity is
 // a u16 at +18, sat at +24; EvalParamLayout kinds at +4).
 Testing::TestCase testEvaluatorDescOffsets(
-    "EvaluatorDesc offsets", []() {
+    "EvaluatorDesc offsets", []() { G1SyntheticHeapScope g1Synthetic;
         TEST_ASSERT(offsetof(EvaluatorDesc, generic) == 0);
         TEST_ASSERT(offsetof(EvaluatorDesc, kinds) == 8);
         TEST_ASSERT(offsetof(EvaluatorDesc, result_kind) == 17);

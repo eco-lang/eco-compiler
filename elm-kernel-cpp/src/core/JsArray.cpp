@@ -22,10 +22,9 @@ HPointer initializeFromList(u32 max, HPointer list, int wantedKind) {
     while (count < max && cursor.read(head, kind)) {
         void* arrObj = Allocator::resolveFast(arr);
         if (wantedKind > 0) {
-            // A boxed head of an Int, Float or Char list (one a kernel built from a boxed closure result)
-            // is unboxed, so the array has the element type's kind whatever kinds the cells carry.
-            Unboxable v = (kind == 0) ? unboxByKind(head.p, static_cast<u32>(wantedKind)) : head;
-            assert((kind == 0 || kind == wantedKind) && "JsArray.initializeFromList: list head kind mismatch");
+            // A list of Ints, Floats or Chars holds them raw (G1, HEAP_046), in the element type's kind.
+            if (kind != wantedKind) canonicalKindDefect("a list head of the wrong kind", "JsArray.initializeFromList");
+            Unboxable v = head;
             alloc::arrayPushKind(arrObj, v, static_cast<u8>(wantedKind));
         } else {
             // The element type is boxed or not known: the first head binds the array's kind, a boxed

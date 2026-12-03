@@ -77,7 +77,7 @@ HPtr toHPtr(HPointer p) {
 }
 
 // ---- B6 (green P1): closureCapture must not store a typed value it cannot describe ----
-void test_b6_closure_capture_typed_beyond_slot_aborts() {
+void test_b6_closure_capture_typed_beyond_slot_aborts() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
     int r = runInChild([] {
         initAllocator();
@@ -93,14 +93,14 @@ void test_b6_closure_capture_typed_beyond_slot_aborts() {
 }
 
 // ---- B7 (green P1): kind reads at slot >= 32 must not shift by >= 64 ----
-void test_b7_pointer_mask_slots_beyond_32_boxed() {
+void test_b7_pointer_mask_slots_beyond_32_boxed() { G1SyntheticHeapScope g1Synthetic;
     volatile u64 bm = 1;       // slot 0 = Int, every other slot boxed
     volatile unsigned n = 40;
     u64 m = pointerMaskFromKindBitmap(bm, n);
     TEST_ASSERT(m == ((1ULL << 40) - 2));
 }
 
-void test_b7_record_equality_slots_beyond_32() {
+void test_b7_record_equality_slots_beyond_32() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     // A 40-field Record is wider than its header bitmap: slots 32.. keep their
     // kinds in a tail kind word (HEAP_019).
@@ -116,7 +116,7 @@ void test_b7_record_equality_slots_beyond_32() {
     TEST_ASSERT(eq.toBits() == Elm::Kernel::Export::encodeBoxedBool(true));
 }
 
-void test_b7_closure_captures_beyond_32_survive_minor_gc() {
+void test_b7_closure_captures_beyond_32_survive_minor_gc() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
     int r = runInChild([] {
         auto& a = initAllocator();
@@ -141,7 +141,7 @@ void test_b7_closure_captures_beyond_32_survive_minor_gc() {
 }
 
 // ---- B8 (green P1): custom() must root every boxed slot on the slow path ----
-void test_b8_custom_70_boxed_roots_every_slot() {
+void test_b8_custom_70_boxed_roots_every_slot() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
     int r = runInChild([] {
         auto& a = initAllocator();
@@ -168,7 +168,7 @@ void test_b8_custom_70_boxed_roots_every_slot() {
 // ---- B8b (green P1, step 1d): Custom slots >= 24 must be traced by the GC ----
 // Built on the fast path (no slow-path rooting involved), so the only failure
 // mode left is the Custom walker stopping at slot 24.
-void test_b8b_custom_slots_beyond_24_survive_minor_gc() {
+void test_b8b_custom_slots_beyond_24_survive_minor_gc() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
     int r = runInChild([] {
         auto& a = initAllocator();
@@ -188,7 +188,7 @@ void test_b8b_custom_slots_beyond_24_survive_minor_gc() {
 }
 
 // ---- B11 (green P1): eco_set_unboxed must reject a Record ----
-void test_b11_set_unboxed_on_record_aborts() {
+void test_b11_set_unboxed_on_record_aborts() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
     int r = runInChild([] {
         initAllocator();

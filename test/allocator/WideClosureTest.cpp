@@ -232,16 +232,16 @@ void runArity(u32 max, const HeapConfig* cfg) {
 #endif
 }
 
-void test_wide_closure_20() { runArity(20, nullptr); }
-void test_wide_closure_21() { runArity(21, nullptr); }
-void test_wide_closure_52() { runArity(52, nullptr); }
-void test_wide_closure_53() { runArity(53, nullptr); }
-void test_wide_closure_300() { runArity(300, nullptr); }
-void test_wide_closure_2047() { runArity(2047, nullptr); }
+void test_wide_closure_20() { G1SyntheticHeapScope g1Synthetic; runArity(20, nullptr); }
+void test_wide_closure_21() { G1SyntheticHeapScope g1Synthetic; runArity(21, nullptr); }
+void test_wide_closure_52() { G1SyntheticHeapScope g1Synthetic; runArity(52, nullptr); }
+void test_wide_closure_53() { G1SyntheticHeapScope g1Synthetic; runArity(53, nullptr); }
+void test_wide_closure_300() { G1SyntheticHeapScope g1Synthetic; runArity(300, nullptr); }
+void test_wide_closure_2047() { G1SyntheticHeapScope g1Synthetic; runArity(2047, nullptr); }
 
 // Arity 1100 (an 8.8 KiB object) with the large-pointer nursery cap at 0: every
 // large closure is placed in the YLOS (HEAP_062).
-void test_wide_closure_1100_ylos() {
+void test_wide_closure_1100_ylos() { G1SyntheticHeapScope g1Synthetic;
     HeapConfig cfg;
     cfg.alloc_buffer_size = 32 * 1024;
     cfg.nursery_block_count = 4;
@@ -257,7 +257,7 @@ void test_wide_closure_1100_ylos() {
 }
 
 // eco_alloc_closure_k / allocClosureK write all K ext words, zeros included.
-void test_alloc_writes_zero_ext_words() {
+void test_alloc_writes_zero_ext_words() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
     int r = runInChild([] {
         initAllocator();
@@ -280,7 +280,7 @@ void test_alloc_writes_zero_ext_words() {
 }
 
 // HEAP_077: kernel closure slots >= 20 are boxed; a typed capture at idx 20 aborts.
-void test_closure_capture_typed_at_20_aborts() {
+void test_closure_capture_typed_at_20_aborts() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
     int r = runInChild([] {
         initAllocator();
@@ -308,7 +308,7 @@ i64 g_sum = 0;
     return reinterpret_cast<void*>(eco_alloc_int(s).toBits());
 }
 
-void test_kernel_desc_above_sat_max() {
+void test_kernel_desc_above_sat_max() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
     int r = runInChild([] {
         initAllocator();
@@ -343,7 +343,7 @@ void test_kernel_desc_above_sat_max() {
 }
 
 // B19: getAllBoxedLayout no longer clamps n to 63.
-void test_all_boxed_layout_100() {
+void test_all_boxed_layout_100() { G1SyntheticHeapScope g1Synthetic;
     for (uint8_t K = 0; K < 4; ++K) {
         const EvalParamLayout* l = getAllBoxedLayout(100, K);
         TEST_ASSERT(l != nullptr);
@@ -359,7 +359,7 @@ void test_all_boxed_layout_100() {
 }
 
 // makeEvalParamLayout is layout-compatible with EvalParamLayout.
-void test_make_eval_param_layout() {
+void test_make_eval_param_layout() { G1SyntheticHeapScope g1Synthetic;
     static constexpr auto l = makeEvalParamLayout<3>(2, {1, 0, 3});
     const EvalParamLayout* p = asLayout(&l);
     TEST_ASSERT(p->num_params == 3);

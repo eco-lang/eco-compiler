@@ -23,6 +23,7 @@
 #include "Allocator.hpp"
 #include "GCHelperPool.hpp"
 #include "HeapChildWalk.hpp"
+#include "ListKindCheck.hpp"
 #include "OldGenSpace.hpp"
 #include "StackMapRoots.hpp"
 
@@ -881,6 +882,7 @@ void NurserySpace::minorGCParallel(OldGenSpace& oldgen, const StackMapRoots& sta
             } else {
                 ++objs;
                 bytes += sz;
+                validateCanonicalKinds(p, "parallel minor (to-space copy)");   // G1
                 visitHeapChildren(p, [&](HPointer& hp) {   // PM2: every slot updated
                     if (hp.ptr_ind != 0 || hp.ptr == 0) return;
                     void* c = Allocator::fromPointerRaw(hp);

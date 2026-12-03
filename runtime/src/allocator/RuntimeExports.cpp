@@ -486,6 +486,11 @@ extern "C" void eco_cons_site_tally(void *ra) {
 extern "C" HPtr eco_alloc_cons(uint64_t head, HPtr tail, uint32_t head_kind) {
     if (__builtin_expect(eco_g_cons_sites, 0))
         eco_cons_site_tally(__builtin_return_address(0));
+    {
+        Unboxable h;
+        h.i = static_cast<i64>(head);
+        validateListSlotKind(h, static_cast<u8>(head_kind));   // G1, validate builds only
+    }
     uint64_t roots[2] = { head, tail.toBits() };
     uint64_t mask = (head_kind != 0) ? 0x2 : 0x3;
 
@@ -633,6 +638,11 @@ extern "C" void eco_store_cons_head(HPtr cons_hptr, HPtr value) {
     alloc::validateNurseryHPtrBits(value.toBits());
     void* cons = hpointerToPtr(cons_hptr.toBits());
     if (!cons) return;
+    {
+        Unboxable h;
+        h.i = static_cast<i64>(value.toBits());
+        validateListSlotKind(h, static_cast<u8>(getHeader(cons)->unboxed & 0x3));   // G1
+    }
     static_cast<Cons*>(cons)->head.i = static_cast<i64>(value.toBits());
 }
 
@@ -2333,6 +2343,41 @@ inline Closure* spliceArgsForSaturatedCall(uint64_t& closure_bits_inout,
                                             uint32_t& max_values_out,
                                             ClosureKinds& kinds_out);
 
+// Writes the value of the boxed Int, Float or Char `boxed` to `result_slot` as the type `desired_kind`
+// (1 to 3) names. `boxed` must be a heap object (asserted) of the kind `desired_kind` names; that is not
+// checked, the value is read from the word after the header.
+//
+// A closure returns boxed where its caller wants a primitive when it was specialized under an erased
+// type variable: a compiled lambda whose Elm result is an Int at the use, but whose specialization lost
+// that type (`List.map3 (\_ -> Debug.log) ...`, test/eco-elm-conformance/ListMapNKernelClosureKindTest.elm).
+// Kernel values no longer do (REP_CLOSURE_003), so this conversion stays only for that case
+// (plans/eco-span-02-canonical-kinds.md, P5 findings).
+void deliverPrimitiveFromBoxed(HPtr boxed, uint8_t desired_kind, void* result_slot) {
+    void* obj = hpointerToPtr(boxed.toBits());
+    assert(obj && "deliverPrimitiveFromBoxed: cannot un-box null/embedded HPointer");
+    const char* base = static_cast<const char*>(obj) + sizeof(Header);
+    switch (desired_kind) {
+        case 1: {
+            int64_t v;
+            memcpy(&v, base, sizeof(v));
+            *static_cast<int64_t*>(result_slot) = v;
+            break;
+        }
+        case 2: {
+            double f;
+            memcpy(&f, base, sizeof(f));
+            *static_cast<double*>(result_slot) = f;
+            break;
+        }
+        default: {
+            uint32_t c;
+            memcpy(&c, base, sizeof(c));
+            *static_cast<uint32_t*>(result_slot) = c;
+            break;
+        }
+    }
+}
+
 // Calls the closure `closure_bits`, whose evaluator returns kind `K`, with its captured values and the
 // `num_args` arguments in `typed_args` (kinds from `args_layout`), and writes the result, converted to
 // `desired_kind`, to `result_slot` as `eco_apply_closure_eval` does. May collect.
@@ -2346,38 +2391,6 @@ void invokeSaturatedTyped(uint64_t closure_bits,
                           uint8_t K,
                           uint8_t desired_kind,
                           void* result_slot);
-
-// Writes the value of the boxed Int, Float or Char `boxed` to `result_slot` as the type `desired_kind`
-// (1 to 3) names. `boxed` must be a heap object (asserted) of the kind `desired_kind` names; that is not
-// checked, the value is read from the word after the header.
-void deliverPrimitiveFromBoxed(HPtr boxed, uint8_t desired_kind, void* result_slot) {
-    void* obj = hpointerToPtr(boxed.toBits());
-    assert(obj && "deliverPrimitiveFromBoxed: cannot un-box null/embedded HPointer");
-    const char* base = static_cast<const char*>(obj) + sizeof(Header);
-    switch (desired_kind) {
-        case 1: { // PK_Int
-            int64_t v;
-            memcpy(&v, base, sizeof(v));
-            *static_cast<int64_t*>(result_slot) = v;
-            break;
-        }
-        case 2: { // PK_Float
-            double f;
-            memcpy(&f, base, sizeof(f));
-            *static_cast<double*>(result_slot) = f;
-            break;
-        }
-        case 3: { // PK_Char
-            uint32_t c;
-            memcpy(&c, base, sizeof(c));
-            *static_cast<uint32_t*>(result_slot) = c;
-            break;
-        }
-        default:
-            assert(false && "deliverPrimitiveFromBoxed: unreachable desired_kind");
-            __builtin_unreachable();
-    }
-}
 
 // The common case of `eco_apply_closure_eval`: the arguments exactly fill the closure, each already has the
 // kind of its slot, and the result needs no conversion that the general path would reject. Calls the
@@ -4685,55 +4698,38 @@ static inline bool listFirstElem(void* obj, Unboxable& out, uint32_t& kind) {
     return false;
 }
 
-extern "C" int64_t eco_cons_head_i64(HPtr cons) {
-    HPointer hp = cons.toHPointer();
-
-    void* obj = Allocator::resolveFast(hp);
-
+// Returns the first element of the list node `cons`, whose element type is Int, Float or Char. G1
+// (HEAP_046) makes such an element's slot kind that primitive's, so the slot is read raw; compiled list
+// loops read it the same way (`expandListCursorMarker`). A kind-0 slot is a defect: validate builds abort,
+// naming `fn` (plans/eco-span-02-canonical-kinds.md, P4/P5). A node that is not a list cell gives 0.
+static inline Unboxable primitiveListHead(HPtr cons, [[maybe_unused]] const char* fn) {
+    void* obj = Allocator::resolveFast(cons.toHPointer());
     Unboxable head;
     uint32_t kind;
-    if (!listFirstElem(obj, head, kind)) return 0;
-
-    if (kind != 0) {
-        return head.i;
-    } else {
-        void* headObj = Allocator::resolveFast(head.p);
-        return static_cast<ElmInt*>(headObj)->value;
+    if (!listFirstElem(obj, head, kind)) {
+        head.i = 0;
+        return head;
     }
+#if ECO_HEAP_VALIDATE
+    if (kind == 0) {
+        std::fprintf(stderr, "[heap-validate] G1 (HEAP_046): %s read a primitive list head stored boxed\n", fn);
+        std::fflush(stderr);
+        std::abort();
+    }
+#endif
+    return head;
+}
+
+extern "C" int64_t eco_cons_head_i64(HPtr cons) {
+    return primitiveListHead(cons, "eco_cons_head_i64").i;
 }
 
 extern "C" double eco_cons_head_f64(HPtr cons) {
-    HPointer hp = cons.toHPointer();
-
-    void* obj = Allocator::resolveFast(hp);
-
-    Unboxable head;
-    uint32_t kind;
-    if (!listFirstElem(obj, head, kind)) return 0.0;
-
-    if (kind != 0) {
-        return head.f;
-    } else {
-        void* headObj = Allocator::resolveFast(head.p);
-        return static_cast<ElmFloat*>(headObj)->value;
-    }
+    return primitiveListHead(cons, "eco_cons_head_f64").f;
 }
 
 extern "C" uint32_t eco_cons_head_char(HPtr cons) {
-    HPointer hp = cons.toHPointer();
-
-    void* obj = Allocator::resolveFast(hp);
-
-    Unboxable head;
-    uint32_t kind;
-    if (!listFirstElem(obj, head, kind)) return 0;
-
-    if (kind != 0) {
-        return head.c;
-    } else {
-        void* headObj = Allocator::resolveFast(head.p);
-        return static_cast<uint32_t>(static_cast<ElmChar*>(headObj)->value);
-    }
+    return primitiveListHead(cons, "eco_cons_head_char").c;
 }
 
 // Returns the raw word of the first element of the list node `list`, a cons cell or chunk view: an
@@ -4839,6 +4835,20 @@ ListScratch& listScratch() {
 
 }  // namespace
 
+// Under ECO_HEAP_VALIDATE, aborts when a scratch entry pushed with kind `entryKind` is about to be stored
+// in a chunk chain of kind `chainKind`: the chain stores every element under one kind (G1, HEAP_046).
+static inline void validateScratchKind([[maybe_unused]] u8 entryKind, [[maybe_unused]] u8 chainKind,
+                                       [[maybe_unused]] const char* where) {
+#if ECO_HEAP_VALIDATE
+    if ((entryKind & 0x3) != (chainKind & 0x3)) {
+        std::fprintf(stderr, "[heap-validate] G1 (HEAP_046): %s: entry of kind %u in a chunk chain of kind %u\n",
+                     where, static_cast<unsigned>(entryKind & 0x3), static_cast<unsigned>(chainKind & 0x3));
+        std::fflush(stderr);
+        std::abort();
+    }
+#endif
+}
+
 extern "C" int64_t eco_scratch_mark(void) {
     return static_cast<int64_t>(listScratchRegistered().bits.size());
 }
@@ -4884,6 +4894,7 @@ extern "C" HPtr eco_scratch_finish_fwd(int64_t mark, HPtr rest,
         for (size_t i = m; i < end; ++i) {
             Unboxable v;
             v.i = static_cast<i64>(s.bits[i]);
+            validateScratchKind(s.kinds[i], k, "eco_scratch_finish_fwd");
             w.put(v);
         }
         alloc::finishChunkChain(head, nn);
@@ -4926,6 +4937,7 @@ extern "C" HPtr eco_scratch_finish(int64_t mark, HPtr next, int64_t kind) {
         for (u32 i = 0; i < nn; ++i) {
             Unboxable v;
             v.i = static_cast<i64>(s.bits[end - 1 - i]);
+            validateScratchKind(s.kinds[end - 1 - i], k, "eco_scratch_finish");
             w.put(v);
         }
         alloc::finishChunkChain(head, nn);

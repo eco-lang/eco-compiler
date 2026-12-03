@@ -100,6 +100,7 @@ import Compiler.PreMono.EtaExpand as EtaExpand
 import Compiler.PreMono.Fresh as Fresh
 import Compiler.PreMono.InlineSimplify as InlineSimplify
 import Compiler.PreMono.TypedDebugValues as TypedDebugValues
+import Compiler.PreMono.TypedKernelValues as TypedKernelValues
 import Dict
 import Set
 
@@ -157,6 +158,7 @@ type alias PreMono =
     , aliasForward : AliasForward.Metrics
     , etaExpand : EtaExpand.Metrics
     , debugValues : TypedDebugValues.Metrics
+    , kernelValues : TypedKernelValues.Metrics
     , inline : InlineSimplify.Metrics
     }
 
@@ -176,6 +178,10 @@ The passes run in this order, each on the output of the one before:
     correctness rewrite that makes `Debug.toString`/`Debug.log` used as function
     values print through the type table
     (plans/constructor-representation-followups.md F3).
+  - Typed kernel values (`Compiler.PreMono.TypedKernelValues`), always run: a
+    representation rewrite that makes a polymorphic kernel used as a function
+    value a lambda around a saturated call, so its closure has the kinds of its
+    Elm type (plans/eco-span-02-canonical-kinds.md, REP_CLOSURE_003).
   - The pre-mono inliner (`Compiler.PreMono.InlineSimplify`), run only when
     `inline.preMono` is on.
 
@@ -217,21 +223,29 @@ preMono ecoConfig assignedRaw =
             in
             ( { assignedEta | graph = gDebug, mvarState = stateDebug }, metrics )
 
+        ( assignedKernel, kernelMetrics ) =
+            let
+                ( gKernel, stateKernel, metrics ) =
+                    TypedKernelValues.run assignedDebug.mvarState assignedDebug.graph
+            in
+            ( { assignedDebug | graph = gKernel, mvarState = stateKernel }, metrics )
+
         ( assigned1, preInlineMetrics ) =
             if ecoConfig.inline.preMono then
                 let
                     ( g1, state1, metrics ) =
-                        InlineSimplify.optimize ecoConfig.inline assignedDebug.mvarState assignedDebug.graph
+                        InlineSimplify.optimize ecoConfig.inline assignedKernel.mvarState assignedKernel.graph
                 in
-                ( { assignedDebug | graph = g1, mvarState = state1 }, metrics )
+                ( { assignedKernel | graph = g1, mvarState = state1 }, metrics )
 
             else
-                ( assignedDebug, InlineSimplify.emptyMetrics )
+                ( assignedKernel, InlineSimplify.emptyMetrics )
     in
     { assigned = assigned1
     , aliasForward = afwdMetrics
     , etaExpand = etaMetrics
     , debugValues = debugMetrics
+    , kernelValues = kernelMetrics
     , inline = preInlineMetrics
     }
 

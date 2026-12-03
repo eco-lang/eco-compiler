@@ -216,7 +216,8 @@ static bool directResultFits(const Elm::DirectCall& dc, int wantedKind, uint8_t&
 }
 
 // Writes the result word `word` of a DirectCall whose result kind is `rk` to `*slot` in kind
-// `storeKind` (`directResultFits`), unboxing a boxed result into a primitive `storeKind`.
+// `storeKind` (`directResultFits`), unboxing a boxed result into a primitive `storeKind` (a closure
+// specialized under an erased type variable returns boxed; see deliverPrimitiveFromBoxed).
 static void directResultToSlot(ResultSlot* slot, uint64_t word, uint32_t rk, uint8_t storeKind) {
     if (rk == 0 && storeKind != 0) word = Elm::DirectCall::unbox(word, storeKind);
     switch (storeKind) {

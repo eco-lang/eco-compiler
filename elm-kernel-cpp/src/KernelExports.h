@@ -561,6 +561,18 @@ HPtr Elm_Kernel_Process_sleep(double time);
 HPtr Elm_Kernel_Scheduler_succeed(HPtr value);
 /// Implements kernel `Scheduler.fail`.
 HPtr Elm_Kernel_Scheduler_fail(HPtr error);
+/// Implements kernel `Scheduler.succeed` for Int: the payload arrives raw and the Task holds it raw (G3).
+HPtr Elm_Kernel_Scheduler_succeed_Int  (int64_t  value);
+/// Implements kernel `Scheduler.succeed` for Float: the payload arrives raw and the Task holds it raw (G3).
+HPtr Elm_Kernel_Scheduler_succeed_Float(double   value);
+/// Implements kernel `Scheduler.succeed` for Char: the payload arrives raw as `uint64_t` (G3).
+HPtr Elm_Kernel_Scheduler_succeed_Char (uint64_t value_raw);
+/// Implements kernel `Scheduler.fail` for Int: the error arrives raw and the Task holds it raw (G3).
+HPtr Elm_Kernel_Scheduler_fail_Int  (int64_t  error);
+/// Implements kernel `Scheduler.fail` for Float: the error arrives raw and the Task holds it raw (G3).
+HPtr Elm_Kernel_Scheduler_fail_Float(double   error);
+/// Implements kernel `Scheduler.fail` for Char: the error arrives raw as `uint64_t` (G3).
+HPtr Elm_Kernel_Scheduler_fail_Char (uint64_t error_raw);
 /// Implements kernel `Scheduler.andThen`.
 HPtr Elm_Kernel_Scheduler_andThen(HPtr closure, HPtr task);
 /// Implements kernel `Scheduler.onError`.
@@ -718,6 +730,10 @@ HPtr Elm_Kernel_Json_decodeInt();
 HPtr Elm_Kernel_Json_decodeFloat();
 /// Implements kernel `Json.decodeNull`.
 HPtr Elm_Kernel_Json_decodeNull(HPtr fallback);
+/// Implements kernel `Json.decodeNull` for Int, Float and Char: the fallback arrives raw (G3).
+HPtr Elm_Kernel_Json_decodeNull_Int  (int64_t  fallback);
+HPtr Elm_Kernel_Json_decodeNull_Float(double   fallback);
+HPtr Elm_Kernel_Json_decodeNull_Char (uint64_t fallback_raw);
 /// Implements kernel `Json.decodeList`.
 HPtr Elm_Kernel_Json_decodeList(HPtr decoder);
 /// Implements kernel `Json.decodeArray`.
@@ -732,6 +748,10 @@ HPtr Elm_Kernel_Json_decodeKeyValuePairs(HPtr decoder);
 HPtr Elm_Kernel_Json_decodeValue();
 /// Implements kernel `Json.succeed`.
 HPtr Elm_Kernel_Json_succeed(HPtr value);
+/// Implements kernel `Json.succeed` for Int, Float and Char: the value arrives raw and the decoder holds it raw (G3).
+HPtr Elm_Kernel_Json_succeed_Int  (int64_t  value);
+HPtr Elm_Kernel_Json_succeed_Float(double   value);
+HPtr Elm_Kernel_Json_succeed_Char (uint64_t value_raw);
 /// Implements kernel `Json.fail`.
 HPtr Elm_Kernel_Json_fail(HPtr message);
 /// Implements kernel `Json.andThen`.

@@ -2834,7 +2834,7 @@ specializeExpr expr subst state =
                 ( funcMonoType, state1 ) =
                     freshenDebugAbi "Debug" (deriveKernelAbiType state.accum.intern state.ctx.mvarEnv ( "Debug", name ) canType subst) state
             in
-            ( Mono.MonoVarKernel region "Elm" "Debug" name funcMonoType, state1 )
+            ( Mono.MonoVarKernel region "Elm" "Debug" name (checkKernelValueAbi "Debug" name funcMonoType canType subst state), state1 )
 
         TOpt.VarKernel region kernelPrefix home name meta ->
             let
@@ -2844,7 +2844,7 @@ specializeExpr expr subst state =
                 ( funcMonoType, state1 ) =
                     freshenDebugAbi home (deriveKernelAbiType state.accum.intern state.ctx.mvarEnv ( home, name ) canType subst) state
             in
-            ( Mono.MonoVarKernel region kernelPrefix home name funcMonoType, state1 )
+            ( Mono.MonoVarKernel region kernelPrefix home name (checkKernelValueAbi home name funcMonoType canType subst state), state1 )
 
         TOpt.List region exprs meta ->
             let
@@ -5584,3 +5584,49 @@ arraySetGrowing index value arr =
 
     else
         Array.set index value (Array.append arr (Array.repeat (index - len + 1) Nothing))
+
+
+{-| Returns `abiType`, the type a kernel used as a function value gets, after
+checking REP_CLOSURE_003, as `Compiler.Monomorphize.Solver.Translate`'s
+`checkKernelValueAbi` does: every `Int`, `Float` or `Char` argument and result
+at the use (`useCanType` under `subst`) is one in `abiType` too, else this
+crashes. The body of a kernel alias is exempt, and the state the use type is
+read with is discarded.
+-}
+checkKernelValueAbi : String -> String -> Mono.MonoType -> Can.Type MVarId -> Substitution -> MonoState -> Mono.MonoType
+checkKernelValueAbi home name abiType useCanType subst state =
+    let
+        inAliasBody =
+            case state.ctx.currentGlobal of
+                Just (Mono.Global gHome gName) ->
+                    case Data.Map.get TOpt.toComparableGlobal (TOpt.Global gHome gName) state.ctx.toptNodes of
+                        Just (TOpt.Define (TOpt.VarKernel _ _ _ _ _) _ _) ->
+                            True
+
+                        Just (TOpt.TrackedDefine _ (TOpt.VarKernel _ _ _ _ _) _ _) ->
+                            True
+
+                        _ ->
+                            False
+
+                _ ->
+                    False
+    in
+    if inAliasBody then
+        abiType
+
+    else
+        case applySubstFV state subst useCanType of
+            ( useType, _ ) ->
+                if KernelAbi.keepsUsePrimitives abiType useType then
+                    abiType
+
+                else
+                    System.Crash.crash
+                        ("REP_CLOSURE_003: kernel "
+                            ++ home
+                            ++ "."
+                            ++ name
+                            ++ " used as a function value at a type whose Int, Float or Char arguments or result its ABI boxes; "
+                            ++ "Compiler.PreMono.TypedKernelValues should have made it a lambda"
+                        )

@@ -1250,7 +1250,7 @@ std::vector<uint16_t> eco::detail::utf8ToUtf16(StringRef utf8) {
 void EcoRuntime::materializeAllRuntimeDecls(OpBuilder &b) const {
     getOrCreateAllocInt(b); getOrCreateAllocFloat(b); getOrCreateAllocChar(b);
     getOrCreateAllocCons(b); getOrCreateAllocTuple2(b); getOrCreateAllocTuple3(b);
-    getOrCreateAllocRecord(b); getOrCreateAllocCustom(b); getOrCreateAllocString(b);
+    getOrCreateAllocRecord(b); getOrCreateAllocCustom(b); getOrCreateAllocCustomHashSlot(b); getOrCreateAllocString(b);
     getOrCreateAllocStringLiteral(b); getOrCreateAllocStringLiteralUtf8(b);
     getOrCreateAllocClosure(b);
     getOrCreateAllocClosureK(b); getOrCreateInternClosure0(b);

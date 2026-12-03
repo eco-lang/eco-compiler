@@ -76,6 +76,7 @@ struct Root {
 Testing::TestCase testPromoRateEwmaDeterministic(
     "threaded-gc-05c: P_hat is the exact integer EWMA of old-gen bytes per minor",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(pacingConfig());
         OldGenSpace& o = og(a);
         o.notePacingMinorEnd();                    // align with the current total
@@ -92,6 +93,7 @@ Testing::TestCase testPromoRateEwmaDeterministic(
 Testing::TestCase testOldAllocTotalMonotone(
     "threaded-gc-05c: the old-gen allocation total never decreases across GCs",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(pacingConfig());
         OldGenSpace& o = og(a);
         uint64_t prev = o.oldAllocTotal();
@@ -121,6 +123,7 @@ Testing::TestCase testOldAllocTotalMonotone(
 Testing::TestCase testHeadroomTriggerThreshold(
     "threaded-gc-05c: Headroom fires exactly when committed + margin * H_c * P_hat reaches the line",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig cfg = pacingConfig();
         cfg.major_gc_headroom_margin = 1.5;
         cfg.validate();
@@ -146,6 +149,7 @@ Testing::TestCase testHeadroomTriggerThreshold(
 Testing::TestCase testHeadroomFiresBeforePressure(
     "threaded-gc-05c: on a small cap, Headroom starts cycles before a pressure finish",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto scenario = [](double margin, uint64_t* pressure, uint64_t* headroom) {
             HeapConfig cfg = pacingConfig();
             cfg.max_heap_size = 48ULL * MiB;
@@ -194,6 +198,7 @@ Testing::TestCase testHeadroomFiresBeforePressure(
 Testing::TestCase testPacedLiveBudgetFiresEarlierByHorizon(
     "threaded-gc-05c: the paced LiveBudget fires H_c * P_hat earlier",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (bool paced : {false, true}) {
             HeapConfig cfg = pacingConfig();
             cfg.major_gc_live_budget = 4.0;
@@ -223,6 +228,7 @@ Testing::TestCase testPacedLiveBudgetFiresEarlierByHorizon(
 Testing::TestCase testGarbageBackstop(
     "threaded-gc-05c: the garbage-fraction backstop raises the threshold while LiveBudget is on",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (float backstop : {0.0f, 0.99f}) {
             HeapConfig cfg = pacingConfig();
             cfg.major_gc_garbage_fraction = 0.01f;
@@ -248,6 +254,7 @@ Testing::TestCase testGarbageBackstop(
 Testing::TestCase testPacingIgnoresMarkProgress(
     "threaded-gc-05c: paced triggers decide identically in mode 0 and mode 2 (+ jitter)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto scenario = [](uint32_t mode) {
             HeapConfig cfg = pacingConfig();
             cfg.max_heap_size = 64ULL * MiB;

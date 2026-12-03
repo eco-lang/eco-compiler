@@ -101,7 +101,7 @@ void checkFresh(void* o, bool wantSlot, const std::string& what) {
     if (const char* bad = checkStringHashSlot(o)) TEST_FAIL(what + ": " + bad);
 }
 
-void test_every_route_writes_a_zero_slot() {
+void test_every_route_writes_a_zero_slot() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     dirtyNursery();
     Pool p;
@@ -161,7 +161,7 @@ void test_every_route_writes_a_zero_slot() {
 
 // The value hash fills a slot with the uncached hash, reads it back, and the same units in another
 // form hash alike; the slot survives a minor and a major collection.
-void test_fill_and_survive_gc() {
+void test_fill_and_survive_gc() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     dirtyNursery();
     Pool p;
@@ -219,7 +219,7 @@ void test_fill_and_survive_gc() {
 }
 
 // A literal of at least T units has its slot filled (at intern, in PermanentSpace).
-void test_literal_fills() {
+void test_literal_fills() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     static std::string lit = text(T * 3, 11);
     HPtr h = eco_alloc_string_literal_utf8(reinterpret_cast<const uint8_t*>(lit.data()),
@@ -230,7 +230,7 @@ void test_literal_fills() {
 }
 
 // A rope's height saturates at kRopeHeightMax instead of overflowing header.unboxed.
-void test_rope_height_saturates() {
+void test_rope_height_saturates() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Pool p;
     const std::string s = text(10, 1);
@@ -247,7 +247,7 @@ void test_rope_height_saturates() {
 }
 
 // Negative control: checkStringHashSlot rejects a wrong number.
-void test_check_rejects_wrong_slot() {
+void test_check_rejects_wrong_slot() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Pool p;
     const std::string s = text(T + 3, 2);
@@ -265,7 +265,7 @@ void test_check_rejects_wrong_slot() {
 
 // `StringOps::equal` answers from two filled, different slots without reading units; equal units in
 // different forms with filled slots still compare equal.
-void test_equal_fast_reject() {
+void test_equal_fast_reject() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Pool p;
     const std::string x = text(T + 20, 1);
@@ -290,7 +290,7 @@ void test_equal_fast_reject() {
 
 // A slot filled after its String survived collections (in the nursery and promoted) is a write the P1
 // census must ignore: in validate builds (census mode 2 aborts) this test dies if the masking is missing.
-void test_fill_after_survival() {
+void test_fill_after_survival() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Pool p;
     std::vector<unsigned> ids;
@@ -317,7 +317,7 @@ void test_fill_after_survival() {
 // those that do not; its size counts the slot word; the value hash fills the slot and then reads it (a
 // planted number changes the hash: the negative control); its hash, `==` and `Hash.hashed` view agree with
 // an unflagged String of the same units; and the flag and slot survive minor and major collections.
-void test_short_flagged_slot() {
+void test_short_flagged_slot() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     dirtyNursery();
     Pool p;

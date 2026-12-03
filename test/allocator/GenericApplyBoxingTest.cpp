@@ -98,7 +98,7 @@ static void reset_tracking() {
 // Evaluator must receive two valid boxed HPointers.
 // ============================================================================
 
-static void test_generic_apply_boxes_captured_unboxed_int_equal() {
+static void test_generic_apply_boxes_captured_unboxed_int_equal() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     reset_tracking();
 
@@ -144,7 +144,7 @@ static void test_generic_apply_boxes_captured_unboxed_int_equal() {
 // Simulates: ((==) 5) 7
 // ============================================================================
 
-static void test_generic_apply_boxes_captured_unboxed_int_not_equal() {
+static void test_generic_apply_boxes_captured_unboxed_int_not_equal() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     reset_tracking();
 
@@ -191,7 +191,7 @@ static void* real_eq_evaluator_all_boxed(void* args[]) {
     return reinterpret_cast<void*>(result.toBits());
 }
 
-static void test_generic_apply_with_real_kernel_equal() {
+static void test_generic_apply_with_real_kernel_equal() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
 
     // Create (==) closure, capture unboxed 42, then apply boxed 42.
@@ -223,7 +223,7 @@ static void test_generic_apply_with_real_kernel_equal() {
 // codegen time and calls eco_apply_closure directly.
 // ============================================================================
 
-static void test_generic_apply_both_args_boxed_at_callsite() {
+static void test_generic_apply_both_args_boxed_at_callsite() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
 
     HPtr eq_closure = eco_alloc_closure_fn(
@@ -274,7 +274,7 @@ static void* eval70(void* args[]) {
     return reinterpret_cast<void*>(eco_alloc_int(ok ? 1 : 0).toBits());
 }
 
-static void test_generic_apply_70_args_roots_slots_beyond_64() {
+static void test_generic_apply_70_args_roots_slots_beyond_64() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     HPointer c = alloc::allocClosureK(eval70, 70, PK_Boxed);
     StackRootGuard guard(&c);

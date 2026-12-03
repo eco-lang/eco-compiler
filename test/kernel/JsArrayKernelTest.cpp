@@ -308,9 +308,14 @@ void testHeap046ProducersBindPrimitiveKind() {
     check("push_box onto kind 1", pushed, 1, 3);
     if (arrayOf(pushed)->elements[2].i != 9) { defect = true; how << "push_box element 2 not 9; "; }
 
-    // kKeep: a list of boxed Ints gives an Int array.
+    // kKeep: a list of boxed Ints gives an Int array. An Elm heap never holds such a list (G1, HEAP_046);
+    // the unboxing it exercises is kept, so this synthetic one still tests it.
     std::vector<HPointer> heads = {alloc::allocInt(10), alloc::allocInt(11), alloc::allocInt(12)};
-    HPointer list = alloc::listFromPointers(heads);
+    HPointer list;
+    {
+        G1SyntheticHeapScope g1Synthetic;
+        list = alloc::listFromPointers(heads);
+    }
     HPtr pair = Elm_Kernel_JsArray_initializeFromList(boxedInt(8), enc(list));
     HPtr fromList = enc(static_cast<Tuple2*>(Ex::toPtr(pair.toBits()))->a.p);
     check("initializeFromList kKeep", fromList, 1, 3);

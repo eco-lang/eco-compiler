@@ -328,12 +328,13 @@ static bool listMapNDirect(int n_args, HPointer* lists, HPointer& closureHP, uin
                 if (ak == 0) {
                     args[i] = Export::encode(cb[i].kind == 0 ? cb[i].head.p : prebox[i]);
                 } else if (cb[i].kind == 0) {
-                    args[i] = Elm::DirectCall::unbox(Export::encode(cb[i].head.p), ak);
+                    canonicalKindDefect("a primitive list head stored boxed", "kernelListMapN");
                 } else {
                     args[i] = (ak == 3) ? cb[i].head.c : static_cast<uint64_t>(cb[i].head.i);
                 }
             }
             uint64_t r = dc.call(args);
+            // A closure specialized under an erased type variable returns boxed (deliverPrimitiveFromBoxed).
             if (rc == 0 && resultKind != 0) r = Elm::DirectCall::unbox(r, resultKind);
             Unboxable v;
             switch (resultKind) {

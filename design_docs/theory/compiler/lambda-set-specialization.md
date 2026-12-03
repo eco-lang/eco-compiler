@@ -43,7 +43,7 @@ A member is a small integer, interned for the run from a key that says which cod
 
 - a source lambda, qualified by the specialization that created it and by the lambda sets of the function values it captures;
 - a top-level function, qualified by the arrow type it is demanded at;
-- a constructor, a kernel (a global that only aliases a kernel folds to the kernel), or a record accessor;
+- a constructor, a kernel (a global that only aliases a kernel folds to the kernel), or a record accessor. A polymorphic kernel used as a value whose type has a bare type variable at a parameter or the result reaches this analysis as a lambda around a saturated call (`Compiler.PreMono.TypedKernelValues`, REP_CLOSURE_003), so it is a lambda member, not a kernel member;
 - a partial application of a top-level function to a given number of arguments.
 
 A member is written onto every arrow of the value's result spine, up to its declared arity, so a partial application of a function carries the same member as the function.

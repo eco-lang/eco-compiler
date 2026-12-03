@@ -32,6 +32,7 @@
 #include "Allocator.hpp"
 #include "GCHelperPool.hpp"
 #include "HeapChildWalk.hpp"
+#include "ListKindCheck.hpp"
 #include "NurseryChildWalk.hpp"
 #include "OldGenSpace.hpp"
 #include "PermanentSpace.hpp"
@@ -1303,6 +1304,7 @@ void NurserySpace::regionEndMinorValidate(OldGenSpace& oldgen) {
             for (char* p = lo; p < hi;) {
                 const size_t sz = getObjectSize(p);
                 if (getHeader(p)->tag != Tag_Free) {
+                    validateCanonicalKinds(p, "region minor (young survivor)");   // G1
                     forEachChildSlot(p, [&](HPointer& hp) {
                         if (hp.ptr_ind != 0 || hp.ptr == 0) return;
                         char* c = static_cast<char*>(Allocator::fromPointerRaw(hp));
@@ -1326,6 +1328,7 @@ void NurserySpace::regionEndMinorValidate(OldGenSpace& oldgen) {
         for (char* p = X.base; p < X.surv_top;) {
             const size_t sz = getObjectSize(p);
             if (getHeader(p)->tag != Tag_Free) {
+                validateCanonicalKinds(p, "region minor (tenuring survivor)");   // G1
                 forEachChildSlot(p, [&](HPointer& hp) {
                     if (hp.ptr_ind != 0 || hp.ptr == 0) return;
                     char* c = static_cast<char*>(Allocator::fromPointerRaw(hp));
@@ -1358,6 +1361,9 @@ void NurserySpace::regionEndMinorValidate(OldGenSpace& oldgen) {
             std::memcpy(&raw, p, sizeof(raw));
             if (raw == 0 || getHeader(p)->tag >= Tag_Forward) continue;
             if (oldgen.youngLargeMeta(p) != nullptr) continue;   // young (YLOS)
+            // G1 (HEAP_046), over the old generation; its children are old too (HEAP_005, below).
+            validateCanonicalKinds(p, "region minor (old gen, every 64th)",
+                                   [&](const void* c) { return !R.contains(static_cast<const char*>(c)); });
             forEachChildSlot(p, [&](HPointer& hp) {
                 if (hp.ptr_ind != 0 || hp.ptr == 0) return;
                 char* c = static_cast<char*>(Allocator::fromPointerRaw(hp));

@@ -168,6 +168,7 @@ Run runInChild(const HeapConfig& cfg, uint64_t seed, uint64_t stop_after, uint64
 Testing::TestCase testTenureStopResumeSameLayout(
     "threaded-gc-07: a job stopped after k items and finished in the pause places every copy as mode 1",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         const Run ref = runInChild(tenureConfig(1), 31, 0, 0);
         TEST_ASSERT(ref.layout[1] > 0);
@@ -184,6 +185,7 @@ Testing::TestCase testTenureStopResumeSameLayout(
 Testing::TestCase testTenureModesAgreeOnCounters(
     "threaded-gc-07: E2 in a unit test: modes 1 and 2 agree on every counter and placement (1 worker)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         for (uint64_t seed : {41ull, 42ull}) {
             const Run m1 = runInChild(tenureConfig(1), seed, 0, 0);
@@ -201,6 +203,7 @@ Testing::TestCase testTenureModesAgreeOnCounters(
 Testing::TestCase testTenureLateHelpParallel(
     "threaded-gc-07: a slowed collector is stopped and its job finished by help (objects equal mode 1)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         const Run m1 = runScript(tenureConfig(1, 1), 51, 0, 0, /*majors=*/false);
         const Run slow = runScript(tenureConfig(2, 1, 4), 51, 0, 20, /*majors=*/false);
         TEST_ASSERT(slow.checksum == m1.checksum && slow.survived == m1.survived &&
@@ -213,6 +216,7 @@ Testing::TestCase testTenureLateHelpParallel(
 Testing::TestCase testTenureForkChild(
     "threaded-gc-07: fork while a tenure job runs: parent and child each finish it and continue",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         auto& a = initAllocator(tenureConfig(2));
         NurserySpace& ns = nurseryOf(a);
@@ -249,6 +253,7 @@ Testing::TestCase testTenureForkChild(
 Testing::TestCase testTenureExitWhileRunning(
     "threaded-gc-07: process exit with a running tenure job (a child process) is clean",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         const pid_t pid = fork();
         if (pid == 0) {
@@ -302,6 +307,7 @@ uint64_t cycleScript(uint32_t mode, uint32_t threads) {
 Testing::TestCase testTenureDuringCycle(
     "threaded-gc-07: tenure jobs (modes 1, 2) under running concurrent mark cycles keep every value",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         const uint64_t ref = cycleScript(1, 1);
         TEST_ASSERT(cycleScript(2, 1) == ref);
         TEST_ASSERT(cycleScript(2, 4) == ref);
@@ -336,6 +342,7 @@ bool childAbortsT(uint32_t mode, const std::function<void(Allocator&)>& arm) {
 Testing::TestCase testTenureNegativeControls(
     "threaded-gc-07: TV1 / TV7 / the body check / TV5 fire on a skipped start, heal, re-mark, grant",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         for (uint32_t mode : {1u, 2u}) {
             // TV1 (every build): a skipped start entry leaves a live object untenured.
@@ -353,6 +360,7 @@ Testing::TestCase testTenureNegativeControls(
 Testing::TestCase testTenureBodyRemarkControl(
     "threaded-gc-07: skipping the hand-over body re-mark is caught at the merge",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         const pid_t pid = fork();
         if (pid == 0) {
@@ -376,6 +384,7 @@ Testing::TestCase testTenureBodyRemarkControl(
 Testing::TestCase testTenureShrinkSkipsGranted(
     "threaded-gc-07: a granted block is never released, detached or reused before the merge",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(tenureConfig(1));
         OldGenSpace& og = oldgenOf(a);
         {
@@ -396,6 +405,7 @@ Testing::TestCase testTenureShrinkSkipsGranted(
 Testing::TestCase testTenureCollectorThreads(
     "threaded-gc-07 L3: B = 2 / 4 collector threads reproduce mode 1's objects (placement free)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         for (uint64_t seed : {101ull, 102ull}) {
             const Run m1 = runInChild(tenureConfig(1), seed, 0, 0);
@@ -445,6 +455,7 @@ size_t threadCount() {
 Testing::TestCase testTenureRespawnAndForkStorm(
     "threaded-gc-07 E11: 100 spawned heaps and 100 forks in mode 2: no failure, no leaked collector threads",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         HeapConfig cfg = tenureConfig(2, 1, 0);
         cfg.tenure_collector_threads = 2;
@@ -509,6 +520,7 @@ Testing::TestCase testTenureRespawnAndForkStorm(
 Testing::TestCase testTenureFifoOrder(
     "threaded-gc-07: breadth-first (FIFO) tenure order keeps objects, and stop/resume placement is exact",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         HeapConfig m1 = tenureConfig(1);
         m1.tenure_fifo_order = true;
@@ -537,6 +549,7 @@ Testing::TestCase testTenureFifoOrder(
 Testing::TestCase testTenureYlosCellReuse(
     "threaded-gc-07: a new YLOS object in a generation member's freed cell stays young (HEAP_072)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(tenureConfig(1));
         OldGenSpace& og = oldgenOf(a);
         constexpr size_t kElems = 1600;   // 12.8 KB > large_object_threshold: a YLOS array

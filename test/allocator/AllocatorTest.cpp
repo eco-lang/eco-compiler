@@ -16,7 +16,7 @@ using namespace Elm;
 // Tests
 // ============================================================================
 
-Testing::TestCase testPromotionToOldGen("Objects surviving PROMOTION_AGE minor GCs are promoted", []() {
+Testing::TestCase testPromotionToOldGen("Objects surviving PROMOTION_AGE minor GCs are promoted", []() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
 
@@ -59,7 +59,7 @@ Testing::TestCase testPromotionToOldGen("Objects surviving PROMOTION_AGE minor G
     });
 });
 
-Testing::TestCase testMinorThenMajorGCSequence("Roots survive minor then major GC sequence", []() {
+Testing::TestCase testMinorThenMajorGCSequence("Roots survive minor then major GC sequence", []() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
 
@@ -89,7 +89,7 @@ Testing::TestCase testMinorThenMajorGCSequence("Roots survive minor then major G
     });
 });
 
-Testing::TestCase testLongLivedObjectsSurviveMajorGC("Promoted objects survive major GC with values intact", []() {
+Testing::TestCase testLongLivedObjectsSurviveMajorGC("Promoted objects survive major GC with values intact", []() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
 
@@ -123,7 +123,7 @@ Testing::TestCase testLongLivedObjectsSurviveMajorGC("Promoted objects survive m
     });
 });
 
-Testing::TestCase testMajorGCReclaimsOldGenGarbage("Unrooted objects in old gen are reclaimed by major GC", []() {
+Testing::TestCase testMajorGCReclaimsOldGenGarbage("Unrooted objects in old gen are reclaimed by major GC", []() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
 
@@ -163,7 +163,7 @@ Testing::TestCase testMajorGCReclaimsOldGenGarbage("Unrooted objects in old gen 
     });
 });
 
-Testing::TestCase testFullGCCycle("Objects survive full GC cycle", []() {
+Testing::TestCase testFullGCCycle("Objects survive full GC cycle", []() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
 
@@ -193,7 +193,7 @@ Testing::TestCase testFullGCCycle("Objects survive full GC cycle", []() {
     });
 });
 
-Testing::TestCase testMixedAllocationWorkload("Roots survive mixed minor and major GC workload", []() {
+Testing::TestCase testMixedAllocationWorkload("Roots survive mixed minor and major GC workload", []() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         // Use heap scaled to RapidCheck size to handle larger test inputs.
         int rc_size = *rc::currentSize();
@@ -239,7 +239,7 @@ Testing::TestCase testMixedAllocationWorkload("Roots survive mixed minor and maj
     });
 });
 
-Testing::TestCase testObjectGraphSpanningPromotions("Linked list survives with nodes in different generations", []() {
+Testing::TestCase testObjectGraphSpanningPromotions("Linked list survives with nodes in different generations", []() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -321,7 +321,7 @@ Testing::TestCase testObjectGraphSpanningPromotions("Linked list survives with n
     });
 });
 
-Testing::TestCase testMultipleMajorGCCycles("Long-lived roots survive multiple major GC cycles", []() {
+Testing::TestCase testMultipleMajorGCCycles("Long-lived roots survive multiple major GC cycles", []() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
 
@@ -364,7 +364,7 @@ Testing::TestCase testMultipleMajorGCCycles("Long-lived roots survive multiple m
     });
 });
 
-Testing::TestCase testStressTestBothGenerations("High allocation rate with both minor and major GCs", []() {
+Testing::TestCase testStressTestBothGenerations("High allocation rate with both minor and major GCs", []() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         // Use heap scaled to RapidCheck size to handle larger test inputs.
         int rc_size = *rc::currentSize();
@@ -494,7 +494,7 @@ void runFullGCCycle(Allocator& alloc) {
 // ----- Small ByteBuffer ----------------------------------------------------
 
 Testing::TestCase testSmallByteBufferSurvivesMajorGCWhenRooted(
-    "Small ByteBuffer (rooted) survives major GC with bytes intact", []() {
+    "Small ByteBuffer (rooted) survives major GC with bytes intact", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
     HPointer buf = allocPatternedByteBuffer(SMALL_BYTEBUFFER_BYTES);
@@ -509,7 +509,7 @@ Testing::TestCase testSmallByteBufferSurvivesMajorGCWhenRooted(
 });
 
 Testing::TestCase testSmallByteBufferReclaimedWhenUnreachable(
-    "Small ByteBuffer (unrooted) is reclaimed by major GC; rooted control survives", []() {
+    "Small ByteBuffer (unrooted) is reclaimed by major GC; rooted control survives", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
     HPointer control = allocPatternedByteBuffer(SMALL_BYTEBUFFER_BYTES);
@@ -527,7 +527,7 @@ Testing::TestCase testSmallByteBufferReclaimedWhenUnreachable(
 // ----- Small ElmArray ------------------------------------------------------
 
 Testing::TestCase testSmallElmArraySurvivesMajorGCWhenRooted(
-    "Small ElmArray (rooted) survives major GC with elements intact", []() {
+    "Small ElmArray (rooted) survives major GC with elements intact", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
     HPointer arr = allocPatternedArray(SMALL_ARRAY_LENGTH);
@@ -542,7 +542,7 @@ Testing::TestCase testSmallElmArraySurvivesMajorGCWhenRooted(
 });
 
 Testing::TestCase testSmallElmArrayReclaimedWhenUnreachable(
-    "Small ElmArray (unrooted) is reclaimed by major GC; rooted control survives", []() {
+    "Small ElmArray (unrooted) is reclaimed by major GC; rooted control survives", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
     HPointer control = allocPatternedArray(SMALL_ARRAY_LENGTH);
@@ -561,7 +561,7 @@ Testing::TestCase testSmallElmArrayReclaimedWhenUnreachable(
 // Expected to fail until a large-object path exists.
 
 Testing::TestCase testLargeByteBufferSurvivesMajorGCWhenRooted(
-    "Large (>256KiB) ByteBuffer (rooted) survives major GC with bytes intact", []() {
+    "Large (>256KiB) ByteBuffer (rooted) survives major GC with bytes intact", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocatorScaled(1000);
 
     HPointer buf = allocPatternedByteBuffer(LARGE_BYTEBUFFER_BYTES);
@@ -575,7 +575,7 @@ Testing::TestCase testLargeByteBufferSurvivesMajorGCWhenRooted(
 });
 
 Testing::TestCase testLargeByteBufferReclaimedWhenUnreachable(
-    "Large (>256KiB) ByteBuffer (unrooted) is reclaimed; rooted control survives", []() {
+    "Large (>256KiB) ByteBuffer (unrooted) is reclaimed; rooted control survives", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocatorScaled(1000);
 
     HPointer control = allocPatternedByteBuffer(LARGE_BYTEBUFFER_BYTES);
@@ -594,7 +594,7 @@ Testing::TestCase testLargeByteBufferReclaimedWhenUnreachable(
 // Expected to fail until a large-object path exists.
 
 Testing::TestCase testLargeElmArraySurvivesMajorGCWhenRooted(
-    "Large (>256KiB) ElmArray (rooted) survives major GC with elements intact", []() {
+    "Large (>256KiB) ElmArray (rooted) survives major GC with elements intact", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocatorScaled(1000);
 
     HPointer arr = allocPatternedArray(LARGE_ARRAY_LENGTH);
@@ -608,7 +608,7 @@ Testing::TestCase testLargeElmArraySurvivesMajorGCWhenRooted(
 });
 
 Testing::TestCase testLargeElmArrayReclaimedWhenUnreachable(
-    "Large (>256KiB) ElmArray (unrooted) is reclaimed; rooted control survives", []() {
+    "Large (>256KiB) ElmArray (unrooted) is reclaimed; rooted control survives", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocatorScaled(1000);
 
     HPointer control = allocPatternedArray(LARGE_ARRAY_LENGTH);
@@ -671,7 +671,7 @@ bool verifyPatternedSplitString(HPointer root, size_t expected_length) {
 }  // namespace
 
 Testing::TestCase testLargeStringSplitHeaderLayout(
-    "Split string: header in nursery, body pinned in old gen, sizes match", []() {
+    "Split string: header in nursery, body pinned in old gen, sizes match", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
     HPointer hp = allocPatternedSplitString(SPLIT_STRING_LEN);
@@ -697,7 +697,7 @@ Testing::TestCase testLargeStringSplitHeaderLayout(
 });
 
 Testing::TestCase testLargeByteSplitHeaderLayout(
-    "Split byte buffer: header in nursery, body pinned in old gen", []() {
+    "Split byte buffer: header in nursery, body pinned in old gen", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
     std::vector<u8> data(SPLIT_BYTE_LEN);
@@ -725,7 +725,7 @@ Testing::TestCase testLargeByteSplitHeaderLayout(
 });
 
 Testing::TestCase testSplitBodySurvivesMinorGCWithoutCopy(
-    "Split body's old-gen address is stable across multiple minor GCs", []() {
+    "Split body's old-gen address is stable across multiple minor GCs", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
     HPointer hp = allocPatternedSplitString(SPLIT_STRING_LEN);
@@ -759,7 +759,7 @@ Testing::TestCase testSplitBodySurvivesMinorGCWithoutCopy(
 });
 
 Testing::TestCase testSplitBodyEarlyReclamationOnDeadHeader(
-    "Split body is reclaimed at end of minor GC when nursery header dies", []() {
+    "Split body is reclaimed at end of minor GC when nursery header dies", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
     // Allocate a split byte buffer but DO NOT root it. The header will die
@@ -782,7 +782,7 @@ Testing::TestCase testSplitBodyEarlyReclamationOnDeadHeader(
 });
 
 Testing::TestCase testSplitPromotionTransfersOwnership(
-    "Promotion removes the body from nursery_owned_bodies_", []() {
+    "Promotion removes the body from nursery_owned_bodies_", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
     HPointer hp = allocPatternedSplitString(SPLIT_STRING_LEN);
@@ -819,7 +819,7 @@ Testing::TestCase testSplitPromotionTransfersOwnership(
 });
 
 Testing::TestCase testSplitPromotedBodyReclaimedByMajorGC(
-    "Promoted split body is reclaimed by major GC when its header dies", []() {
+    "Promoted split body is reclaimed by major GC when its header dies", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
     HPointer hp = allocPatternedSplitString(SPLIT_STRING_LEN);
@@ -840,7 +840,7 @@ Testing::TestCase testSplitPromotedBodyReclaimedByMajorGC(
 });
 
 Testing::TestCase testSplitThresholdBoundary(
-    "Split path activates exactly at HeapConfig::large_object_threshold", []() {
+    "Split path activates exactly at HeapConfig::large_object_threshold", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     const size_t threshold = alloc.getLargeObjectThreshold();
 
@@ -871,7 +871,7 @@ Testing::TestCase testSplitThresholdBoundary(
 });
 
 Testing::TestCase testSplitStressBoundedOldGenGrowth(
-    "Repeatedly allocating + dropping split bodies keeps old-gen bounded", []() {
+    "Repeatedly allocating + dropping split bodies keeps old-gen bounded", []() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
     const size_t initial_old_gen_alloc = alloc.getOldGenAllocatedBytes();

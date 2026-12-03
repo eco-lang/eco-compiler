@@ -18,7 +18,7 @@ using namespace Elm;
 // Empty Tests
 // ============================================================================
 
-static void test_empty_has_zero_length() {
+static void test_empty_has_zero_length() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("empty ByteBuffer has zero length", []() {
         initAllocator();
 
@@ -31,7 +31,7 @@ static void test_empty_has_zero_length() {
 
 // HEAP_071 (plans/empty-bytes-embedded-constant.md): no producer makes an
 // 8-byte header-only ByteBuffer; empty Bytes is always the Empty constant.
-static void test_empty_bytes_is_constant() {
+static void test_empty_bytes_is_constant() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("every empty-Bytes producer returns the embedded constant", []() {
         initAllocator();
 
@@ -60,7 +60,7 @@ static void test_empty_bytes_is_constant() {
 // fromData/toVector Tests
 // ============================================================================
 
-static void test_fromData_preserves_bytes() {
+static void test_fromData_preserves_bytes() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("fromData preserves all bytes", []() {
         initAllocator();
 
@@ -77,7 +77,7 @@ static void test_fromData_preserves_bytes() {
     });
 }
 
-static void test_fromVector_preserves_bytes() {
+static void test_fromVector_preserves_bytes() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("fromVector preserves all bytes", []() {
         initAllocator();
 
@@ -98,7 +98,7 @@ static void test_fromVector_preserves_bytes() {
 // Length Tests
 // ============================================================================
 
-static void test_length_matches_input() {
+static void test_length_matches_input() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("length matches input size", []() {
         initAllocator();
 
@@ -117,7 +117,7 @@ static void test_length_matches_input() {
 // getAt Tests
 // ============================================================================
 
-static void test_getAt_returns_correct_byte() {
+static void test_getAt_returns_correct_byte() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("getAt returns correct byte", []() {
         initAllocator();
 
@@ -137,7 +137,7 @@ static void test_getAt_returns_correct_byte() {
     });
 }
 
-static void test_getAt_out_of_bounds_returns_minus_one() {
+static void test_getAt_out_of_bounds_returns_minus_one() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("getAt out of bounds returns -1", []() {
         initAllocator();
 
@@ -160,7 +160,7 @@ static void test_getAt_out_of_bounds_returns_minus_one() {
 // Slice Tests
 // ============================================================================
 
-static void test_slice_extracts_subbuffer() {
+static void test_slice_extracts_subbuffer() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice extracts correct subbuffer", []() {
         initAllocator();
 
@@ -185,7 +185,7 @@ static void test_slice_extracts_subbuffer() {
     });
 }
 
-static void test_slice_clamps_to_bounds() {
+static void test_slice_clamps_to_bounds() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice clamps to bounds", []() {
         initAllocator();
 
@@ -208,7 +208,7 @@ static void test_slice_clamps_to_bounds() {
 // Integer Encoding/Decoding Tests
 // ============================================================================
 
-static void test_encode_decode_unsigned_int_8() {
+static void test_encode_decode_unsigned_int_8() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode unsigned 8-bit roundtrips", []() {
         initAllocator();
 
@@ -229,7 +229,7 @@ static void test_encode_decode_unsigned_int_8() {
     });
 }
 
-static void test_encode_decode_unsigned_int_16() {
+static void test_encode_decode_unsigned_int_16() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode unsigned 16-bit roundtrips", []() {
         initAllocator();
 
@@ -249,7 +249,7 @@ static void test_encode_decode_unsigned_int_16() {
     });
 }
 
-static void test_encode_decode_unsigned_int_32() {
+static void test_encode_decode_unsigned_int_32() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode unsigned 32-bit roundtrips", []() {
         initAllocator();
 
@@ -269,7 +269,7 @@ static void test_encode_decode_unsigned_int_32() {
     });
 }
 
-static void test_encode_decode_signed_int_8() {
+static void test_encode_decode_signed_int_8() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode signed 8-bit roundtrips", []() {
         initAllocator();
 
@@ -289,7 +289,7 @@ static void test_encode_decode_signed_int_8() {
     });
 }
 
-static void test_encode_decode_signed_int_16() {
+static void test_encode_decode_signed_int_16() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode signed 16-bit roundtrips", []() {
         initAllocator();
 
@@ -313,7 +313,7 @@ static void test_encode_decode_signed_int_16() {
 // Float Encoding/Decoding Tests
 // ============================================================================
 
-static void test_encode_decode_float32() {
+static void test_encode_decode_float32() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode float32 roundtrips", []() {
         initAllocator();
 
@@ -336,7 +336,7 @@ static void test_encode_decode_float32() {
     });
 }
 
-static void test_encode_decode_float64() {
+static void test_encode_decode_float64() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode float64 roundtrips", []() {
         initAllocator();
 
@@ -362,7 +362,7 @@ static void test_encode_decode_float64() {
 // Append Tests
 // ============================================================================
 
-static void test_append_concatenates() {
+static void test_append_concatenates() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append concatenates two buffers", []() {
         initAllocator();
 
@@ -386,7 +386,7 @@ static void test_append_concatenates() {
     });
 }
 
-static void test_append_empty_left() {
+static void test_append_empty_left() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append with empty left returns right", []() {
         initAllocator();
 
@@ -404,7 +404,7 @@ static void test_append_empty_left() {
     });
 }
 
-static void test_append_empty_right() {
+static void test_append_empty_right() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append with empty right returns left", []() {
         initAllocator();
 
@@ -426,7 +426,7 @@ static void test_append_empty_right() {
 // Equal Tests
 // ============================================================================
 
-static void test_equal_reflexive() {
+static void test_equal_reflexive() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("equal is reflexive", []() {
         initAllocator();
 
@@ -441,7 +441,7 @@ static void test_equal_reflexive() {
     });
 }
 
-static void test_equal_symmetric() {
+static void test_equal_symmetric() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("equal is symmetric", []() {
         initAllocator();
 
@@ -460,7 +460,7 @@ static void test_equal_symmetric() {
     });
 }
 
-static void test_equal_detects_different() {
+static void test_equal_detects_different() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("equal detects different buffers", []() {
         initAllocator();
 
@@ -485,7 +485,7 @@ static void test_equal_detects_different() {
 // Hash Tests
 // ============================================================================
 
-static void test_hash_consistent() {
+static void test_hash_consistent() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("hash is consistent for same data", []() {
         initAllocator();
 
@@ -508,7 +508,7 @@ static void test_hash_consistent() {
 // Base64 Tests
 // ============================================================================
 
-static void test_base64_roundtrip() {
+static void test_base64_roundtrip() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toBase64/fromBase64 roundtrips", []() {
         initAllocator();
 
@@ -535,7 +535,7 @@ static void test_base64_roundtrip() {
     });
 }
 
-static void test_base64_empty() {
+static void test_base64_empty() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toBase64 of empty is empty string", []() {
         initAllocator();
 
@@ -550,7 +550,7 @@ static void test_base64_empty() {
     });
 }
 
-static void test_base64_invalid_returns_nothing() {
+static void test_base64_invalid_returns_nothing() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("fromBase64 with invalid input returns Nothing", []() {
         initAllocator();
 
@@ -571,7 +571,7 @@ static void test_base64_invalid_returns_nothing() {
 // Hex Tests
 // ============================================================================
 
-static void test_hex_roundtrip() {
+static void test_hex_roundtrip() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toHex/fromHex roundtrips", []() {
         initAllocator();
 
@@ -598,7 +598,7 @@ static void test_hex_roundtrip() {
     });
 }
 
-static void test_hex_empty() {
+static void test_hex_empty() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toHex of empty is empty string", []() {
         initAllocator();
 
@@ -613,7 +613,7 @@ static void test_hex_empty() {
     });
 }
 
-static void test_hex_length_is_double() {
+static void test_hex_length_is_double() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toHex length is double input length", []() {
         initAllocator();
 
@@ -634,7 +634,7 @@ static void test_hex_length_is_double() {
     });
 }
 
-static void test_hex_invalid_returns_nothing() {
+static void test_hex_invalid_returns_nothing() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("fromHex with invalid input returns Nothing", []() {
         initAllocator();
 
@@ -651,7 +651,7 @@ static void test_hex_invalid_returns_nothing() {
     });
 }
 
-static void test_hex_odd_length_returns_nothing() {
+static void test_hex_odd_length_returns_nothing() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("fromHex with odd length returns Nothing", []() {
         initAllocator();
 
@@ -670,7 +670,7 @@ static void test_hex_odd_length_returns_nothing() {
 // toList/fromList Tests
 // ============================================================================
 
-static void test_toList_fromList_roundtrip() {
+static void test_toList_fromList_roundtrip() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toList/fromList roundtrips", []() {
         initAllocator();
 
@@ -688,7 +688,7 @@ static void test_toList_fromList_roundtrip() {
     });
 }
 
-static void test_toList_empty() {
+static void test_toList_empty() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toList of empty is empty list", []() {
         initAllocator();
 
@@ -705,7 +705,7 @@ static void test_toList_empty() {
 // UTF-8 Encoding/Decoding Tests
 // ============================================================================
 
-static void test_utf8_roundtrip_ascii() {
+static void test_utf8_roundtrip_ascii() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encodeUtf8/decodeUtf8 roundtrips ASCII", []() {
         initAllocator();
 
@@ -740,7 +740,7 @@ static void test_utf8_roundtrip_ascii() {
 // GC Survival Tests
 // ============================================================================
 
-static void test_bytebuffer_survives_gc() {
+static void test_bytebuffer_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("ByteBuffer survives GC", []() {
         auto& alloc = initAllocator();
 
@@ -760,7 +760,7 @@ static void test_bytebuffer_survives_gc() {
     });
 }
 
-static void test_appended_buffer_survives_gc() {
+static void test_appended_buffer_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("appended ByteBuffer survives GC", []() {
         auto& alloc = initAllocator();
 
@@ -789,7 +789,7 @@ static void test_appended_buffer_survives_gc() {
     });
 }
 
-static void test_encoded_buffer_survives_gc() {
+static void test_encoded_buffer_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encoded ByteBuffer survives GC", []() {
         auto& alloc = initAllocator();
 

@@ -135,7 +135,7 @@ region  7a2ae0cfa0edc7e0f12753828a16149beccd9428f124c4f17a75f7b04f4f11a9  runtim
 region  2b3de37fd8f0c8d4cf7c933faba78f86c234a3b45a915a20d506bd3021a54b62  runtime/src/allocator/NurseryParallel.cpp  NP.reachYoungLargeP  M3
 region  b86f9b71a54c6d6f8dbbcdfbbecfc6d1e82110eea297240e7ec387b526cd9327  runtime/src/allocator/NurseryParallel.cpp  NP.spineRunP  M3
 region  799a0f09e7a39429524911a9c7362b3780fd38f529a77d60838f25a01e54307f  runtime/src/allocator/NurseryParallel.cpp  NP.scanEntryP  M3
-region  da28facd24d58e94fa954afa8d89d931d287a2ddb1f79288243ec506c1391921  runtime/src/allocator/NurseryParallel.cpp  NP.minorGCParallel  M2,M3
+region  2a8243aac89c5c9b0a66c2423af0a24bb0b3613da178e7c9cebc3d39fbbcf187  runtime/src/allocator/NurseryParallel.cpp  NP.minorGCParallel  M2,M3
 region  a85e18fdce4ac8c8ae3f9a1b497877566edbd068236fbd4025034183d9d391d3  runtime/src/allocator/NurseryRegion.cpp  NR.RegionEnv  M2,M3
 region  73761e70e69c09f96e34d4c230e75ba46f2447453e8e2a48880e3d41e4a4baf3  runtime/src/allocator/NurseryRegion.cpp  NR.resolveRetire  M3,M5
 region  325187bc686f764b75abf92262d9b4d4728f7d3b9f849f81d82e322d73d87a4f  runtime/src/allocator/NurseryRegion.cpp  NR.copyClaimedR  M3,M5

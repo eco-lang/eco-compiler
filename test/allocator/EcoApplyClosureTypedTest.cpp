@@ -113,7 +113,7 @@ void* mock_recording_evaluator(void* args[]) {
 // Test: mixed primitive kinds in one call (Int, Float, Char, Boxed)
 // ============================================================================
 
-static void test_eco_apply_closure_typed_mixed_kinds() {
+static void test_eco_apply_closure_typed_mixed_kinds() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     resetRecord();
 
@@ -169,7 +169,7 @@ static void test_eco_apply_closure_typed_mixed_kinds() {
 // Test: null layout = legacy all-boxed semantics
 // ============================================================================
 
-static void test_eco_apply_closure_typed_null_layout_treats_all_as_boxed() {
+static void test_eco_apply_closure_typed_null_layout_treats_all_as_boxed() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     resetRecord();
 
@@ -197,7 +197,7 @@ static void test_eco_apply_closure_typed_null_layout_treats_all_as_boxed() {
 // Test: zero-arg call short-circuits to eco_apply_closure
 // ============================================================================
 
-static void test_eco_apply_closure_typed_zero_args() {
+static void test_eco_apply_closure_typed_zero_args() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     resetRecord();
 
@@ -263,7 +263,7 @@ void* mock_typed_evaluator(void* args[]) {
 
 }  // namespace
 
-static void test_typed_newargs_skips_reboxing() {
+static void test_typed_newargs_skips_reboxing() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     resetTypedRecord();
 
@@ -333,7 +333,7 @@ static void test_typed_newargs_skips_reboxing() {
 // Negative control: same closure config but WITHOUT the flag → re-boxing
 // happens, counter delta is non-zero. This proves the previous test isn't
 // trivially passing because no boxing would have occurred.
-static void test_legacy_path_still_reboxes() {
+static void test_legacy_path_still_reboxes() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     resetRecord();
 

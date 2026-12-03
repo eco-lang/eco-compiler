@@ -113,6 +113,7 @@ bool inRegionNursery(Allocator& a, HPointer hp) {
 Testing::TestCase testRegionConfigValidation(
     "threaded-gc-07: region config parses (JSON, env) and validates",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig c = regionConfig(1, 1);
         TEST_ASSERT(c.nursery_regions == 1 && c.tenure_mode == 1);
         applyRegionEnv(c, "0", "2", "1");
@@ -209,6 +210,7 @@ Testing::TestCase testRegionConfigValidation(
 Testing::TestCase testRegionGeometry(
     "threaded-gc-07: region slice sets: n extents at a power-of-two stride; retained commit reused",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (int flip : {0, 1}) {
             HeapConfig cfg = regionConfig(1, 1);
             cfg.nursery_region_eden_flip = flip;
@@ -240,6 +242,7 @@ Testing::TestCase testRegionGeometry(
 Testing::TestCase testRegionLegacyGeometryUnchanged(
     "threaded-gc-07: with regions off the slot table is the legacy table",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig cfg = regionConfig(0, 1);
         auto& a = initAllocator(cfg);
         TEST_ASSERT(!nurseryOf(a).regionMode());
@@ -252,6 +255,7 @@ Testing::TestCase testRegionLegacyGeometryUnchanged(
 Testing::TestCase testRegionObjectsMatchLegacy(
     "threaded-gc-07: E1 in a unit test: region mode 1 reproduces the legacy object counters (1, 4 workers)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (uint64_t seed : {21ull, 22ull}) {
             for (uint32_t n : {1u, 4u}) {
                 const Counts ref = workloadCounts(regionConfig(0, n), seed, 60000);
@@ -283,6 +287,7 @@ Testing::TestCase testRegionObjectsMatchLegacy(
 Testing::TestCase testRegionLongListTenured(
     "threaded-gc-07: a 100,000-cell list is copied, handed over and tenured in spine runs",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (uint32_t n : {1u, 4u}) {
             auto& a = initAllocator(regionConfig(1, n));
             HPointer l = alloc::listNil();
@@ -325,6 +330,7 @@ Testing::TestCase testRegionLongListTenured(
 Testing::TestCase testRegionRootResolve(
     "threaded-gc-07: a root holding a hand-over object ends up at its old copy; heals from Fresh",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(regionConfig(1, 1));
         HPointer old_obj = alloc::allocInt(4242);
         HPointer holder = alloc::listNil();
@@ -350,6 +356,7 @@ Testing::TestCase testRegionRootResolve(
 Testing::TestCase testRegionEveryTagTenured(
     "threaded-gc-07: every shape survives fill -> hand-over -> tenured -> old with its contents",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (uint32_t n : {1u, 4u}) {
             auto& a = initAllocator(regionConfig(1, n));
             minortest::Workload w(a, 64, 7 + n);
@@ -370,6 +377,7 @@ Testing::TestCase testRegionEveryTagTenured(
 Testing::TestCase testRegionBuilderStaysInArea(
     "threaded-gc-07: a builder lives in builder areas at age 0, then ages and tenures once cleared",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(regionConfig(1, 4));
         HPointer b = alloc::allocArrayBuilder(16);
         a.getRootSet().addRoot(&b);
@@ -407,6 +415,7 @@ std::u16string readU16R(HPointer hp) {
 Testing::TestCase testRegionLargeBodies(
     "threaded-gc-07: split-header bodies follow their headers through hand-over and tenure",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (uint32_t n : {1u, 4u}) {
             auto& a = initAllocator(regionConfig(1, n));
             std::u16string big(40000, u'x');
@@ -436,6 +445,7 @@ Testing::TestCase testRegionLargeBodies(
 Testing::TestCase testRegionYlosGenerations(
     "threaded-gc-07: YLOS generations: reached from a root, only through a tenuring object, or not at all",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(regionConfig(1, 1));
         OldGenSpace& og = oldgenOf(a);
         auto makeArray = [&](size_t len, i64 base) {
@@ -490,6 +500,7 @@ Testing::TestCase testRegionYlosGenerations(
 Testing::TestCase testRegionRetentionBound(
     "threaded-gc-07: at most two survivor extents are in use between minors (200+ minors)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(regionConfig(1, 4));
         {
             minortest::Workload w(a, 256, 99);
@@ -507,6 +518,7 @@ Testing::TestCase testRegionRetentionBound(
 Testing::TestCase testRegionStwMajorBetweenMinors(
     "threaded-gc-07: a STW major between minors merges the job and keeps the tenured copies",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig cfg = regionConfig(1, 1);
         cfg.incremental_mark = false;
         auto& a = initAllocator(cfg);
@@ -535,6 +547,7 @@ Testing::TestCase testRegionStwMajorBetweenMinors(
 Testing::TestCase testParallelTenureObjectsEqualExact(
     "threaded-gc-07: the parallel tenure engine (sync, 4 threads) matches the exact engine's objects",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (uint64_t seed : {23ull, 24ull}) {
             HeapConfig ex = regionConfig(1, 4);
             HeapConfig par = regionConfig(1, 4);
@@ -564,6 +577,7 @@ Testing::TestCase testParallelTenureObjectsEqualExact(
 Testing::TestCase testRegionParallelSuite(
     "threaded-gc-07: the long-list, root, YLOS and body scripts with the parallel tenure engine",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (uint32_t sync : {0u, 4u}) {
             HeapConfig cfg = regionConfig(1, 4);
             cfg.tenure_sync_threads = sync;
@@ -640,6 +654,7 @@ namespace {
 Testing::TestCase testRegionT0CoversTenuring(
     "threaded-gc-07: the t0 young walk covers the Tenuring extent (an old object reachable only from it survives)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         TEST_ASSERT(t0CoversTenuringScript(false) == 4242);
 #if ECO_HEAP_VALIDATE

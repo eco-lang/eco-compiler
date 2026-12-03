@@ -260,6 +260,7 @@ const IncrMarkStats& im(Allocator& a) { return og(a).getStats().im; }
 Testing::TestCase testBgGangLaunchJoinEveryMemberOnce(
     "threaded-gc-05c: GCBackgroundGang runs every member once per launch",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (unsigned m = 1; m <= 8; ++m) {
             gc::GCBackgroundGang::Options o;
             o.members = m;
@@ -286,6 +287,7 @@ Testing::TestCase testBgGangLaunchJoinEveryMemberOnce(
 Testing::TestCase testBgGangStopAndJoinBounded(
     "threaded-gc-05c: GCBackgroundGang stopAndJoin returns promptly",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         gc::GCBackgroundGang::Options o;
         o.members = 4;
         gc::GCBackgroundGang g(o);
@@ -307,6 +309,7 @@ Testing::TestCase testBgGangStopAndJoinBounded(
 Testing::TestCase testBgGangPriorityApplied(
     "threaded-gc-05c: GCBackgroundGang applies its priority once per thread",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if defined(__linux__)
         for (int prio : {10, 20}) {
             gc::GCBackgroundGang::Options o;
@@ -335,6 +338,7 @@ Testing::TestCase testBgGangPriorityApplied(
 Testing::TestCase testBgGangForkWhileRunning(
     "threaded-gc-05c: fork stops a running GCBackgroundGang; both sides relaunch",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         gc::GCBackgroundGang::Options o;
         o.members = 3;
@@ -370,6 +374,7 @@ Testing::TestCase testBgGangForkWhileRunning(
 Testing::TestCase testBgGangDestructorStops(
     "threaded-gc-05c: destroying a running GCBackgroundGang stops and joins it",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         std::atomic<bool> stop{false};
         std::atomic<uint32_t> exited{0};
         struct Ctx { std::atomic<bool>* s; std::atomic<uint32_t>* e; } ctx{&stop, &exited};
@@ -393,6 +398,7 @@ Testing::TestCase testBgGangDestructorStops(
 Testing::TestCase testConcMarkConfigJson(
     "threaded-gc-05c: conc_mark_* and Part B JSON keys and validation",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig def;
         TEST_ASSERT(def.conc_mark == CONC_MARK);
         TEST_ASSERT(def.conc_mark_threads_cap == CONC_MARK_THREADS_CAP);
@@ -433,6 +439,7 @@ Testing::TestCase testConcMarkConfigJson(
 Testing::TestCase testConcMarkEnvOverrides(
     "threaded-gc-05c: ECO_GC_CONC_MARK / ECO_GC_CONC_MARK_THREADS parse and win",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig c;
         applyConcMarkEnv(c, "2", "6");
         TEST_ASSERT(c.conc_mark == 2 && c.conc_mark_threads == 6);
@@ -452,6 +459,7 @@ Testing::TestCase testConcMarkEnvOverrides(
 Testing::TestCase testConcMarkThreadsResolution(
     "threaded-gc-05c: background marker count resolution and clamping",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig c = concConfig(2, 4, 3);
         TEST_ASSERT(OldGenSpace::resolveConcMarkThreads(c, 4) == 3);
         TEST_ASSERT(OldGenSpace::resolveConcMarkThreads(c, 62) == 2);   // F + B <= 64
@@ -490,6 +498,7 @@ Testing::TestCase testConcMarkThreadsResolution(
 Testing::TestCase testConcMarkMatchesPauseMark(
     "threaded-gc-05c: mode 2 marks exactly what mode 0 marks (same decisions)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         EnvGuard env;
         const Decisions ref = graphScenario(0, 0, 60000, 2);
         const Decisions got = graphScenario(2, 4, 60000, 2);
@@ -501,6 +510,7 @@ Testing::TestCase testConcMarkMatchesPauseMark(
 Testing::TestCase testConcMarkRunsDuringMinorGCs(
     "threaded-gc-05c: background marking runs while minors promote into the old gen",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         EnvGuard env;
         auto& a = initAllocator(concConfig(2, 2, 2, 16));
         std::vector<HPointer> roots;
@@ -553,6 +563,7 @@ Testing::TestCase testConcMarkRunsDuringMinorGCs(
 Testing::TestCase testConcMarkUnitsExactAcrossB(
     "threaded-gc-05c: decisions and cycle units identical at every B and mode",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         EnvGuard env;
         const Decisions ref = graphScenario(0, 0, 30000, 3);
         for (uint32_t b : {1u, 2u, 4u, 8u}) {
@@ -563,6 +574,7 @@ Testing::TestCase testConcMarkUnitsExactAcrossB(
 Testing::TestCase testConcMarkAssistWhenLate(
     "threaded-gc-05c: a held background gets assists; the handoff stays at T + 1",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         EnvGuard env;
         const Decisions ref = graphScenario(0, 0, 60000, 1, 16);
         HeapConfig cfg = concConfig(2, 2, 2, 16);
@@ -597,6 +609,7 @@ Testing::TestCase testConcMarkAssistWhenLate(
 Testing::TestCase testConcMarkClosingJoinsRunningEpisode(
     "threaded-gc-05c: the closing step joins a running episode until termination",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         EnvGuard env;
         const Decisions ref = graphScenario(0, 0, 40000, 1, 6);
         HeapConfig cfg = concConfig(2, 2, 2, 6);
@@ -627,6 +640,7 @@ Testing::TestCase testConcMarkClosingJoinsRunningEpisode(
 Testing::TestCase testConcMarkNoAssistWhenOnTime(
     "threaded-gc-05c: a background that finishes early needs no in-pause work",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         EnvGuard env;
         auto& a = initAllocator(concConfig(2, 2, 2, 16));
         std::vector<HPointer> roots;
@@ -657,6 +671,7 @@ Testing::TestCase testConcMarkNoAssistWhenOnTime(
 Testing::TestCase testConcMarkStoppedEpisodeRelaunches(
     "threaded-gc-05c: a stopped episode is relaunched at the next step",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         EnvGuard env;
         const Decisions ref = graphScenario(0, 0, 40000, 1, 8);
         auto& a = initAllocator(concConfig(2, 2, 3, 8));
@@ -685,6 +700,7 @@ Testing::TestCase testConcMarkStoppedEpisodeRelaunches(
 Testing::TestCase testConcMarkJoinOnExplicitMajor(
     "threaded-gc-05c: an explicit major joins a running background episode",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         EnvGuard env;
         auto& a = initAllocator(concConfig(2, 2, 2, 16));
         std::vector<HPointer> roots;
@@ -711,6 +727,7 @@ Testing::TestCase testConcMarkJoinOnExplicitMajor(
 Testing::TestCase testConcMarkPressureFinish(
     "threaded-gc-05c: old-gen pressure finishes a concurrent cycle through the closing join",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         EnvGuard env;
         HeapConfig cfg = concConfig(2, 2, 2, 8);
         cfg.major_gc_global_pressure_fraction = 0.0005f;
@@ -739,6 +756,7 @@ Testing::TestCase testConcMarkPressureFinish(
 Testing::TestCase testConcMarkResetMidEpisode(
     "threaded-gc-05c: an allocator reset stops a running episode",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         EnvGuard env;
         HeapConfig cfg = concConfig(2, 2, 2, 8);
         {
@@ -762,6 +780,7 @@ Testing::TestCase testConcMarkResetMidEpisode(
 Testing::TestCase testConcMarkForkDuringEpisode(
     "threaded-gc-05c: fork during a running episode; both sides finish the cycle",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         EnvGuard env;
         const Decisions ref = graphScenario(0, 0, 40000, 1, 8);
@@ -795,6 +814,7 @@ Testing::TestCase testConcMarkForkDuringEpisode(
 Testing::TestCase testConcMarkSyncModeMarksAtT0(
     "threaded-gc-05c: mode 1 (sync) marks everything at t0 without background threads",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         EnvGuard env;
         auto& a = initAllocator(concConfig(1, 2, 2, 8));
         std::vector<HPointer> roots;
@@ -812,6 +832,7 @@ Testing::TestCase testConcMarkSyncModeMarksAtT0(
 Testing::TestCase testConcMarkT0DistributesToBackground(
     "threaded-gc-05c: the t0 greys are distributed over the background deques",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         EnvGuard env;
         auto& a = initAllocator(concConfig(2, 2, 3, 8));
         std::vector<HPointer> roots;
@@ -832,6 +853,7 @@ Testing::TestCase testConcMarkT0DistributesToBackground(
 Testing::TestCase testConcMarkIncrementalOffNoBackground(
     "threaded-gc-05c: incremental off never creates background markers",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         EnvGuard env;
         HeapConfig cfg = concConfig(2, 4, 2, 8);
         cfg.incremental_mark = false;
@@ -853,6 +875,7 @@ Testing::TestCase testConcMarkIncrementalOffNoBackground(
 Testing::TestCase testConcMarkNegativeSkipBgMerge(
     "threaded-gc-05c: negative control — skipping a background merge is caught",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         EnvGuard env;
         const Decisions ref = graphScenario(0, 0, 40000, 1, 8);
@@ -890,6 +913,7 @@ Testing::TestCase testConcMarkNegativeSkipBgMerge(
 Testing::TestCase testConcMarkNegativeLeavePrivate(
     "threaded-gc-05c: negative control — private work left after a run is caught (IM15)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         EnvGuard env;
         // Budgeted foreground runs (mode 0, tiny slices): members routinely
@@ -916,6 +940,7 @@ Testing::TestCase testConcMarkNegativeLeavePrivate(
 Testing::TestCase testConcMarkNegativeCursorT0Block(
     "threaded-gc-05c: negative control — the cursor taking a t0 block is caught (IM13)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32) && ECO_HEAP_VALIDATE
         EnvGuard env;
         const int st = runInChild([]() -> int {
@@ -945,6 +970,7 @@ Testing::TestCase testConcMarkNegativeCursorT0Block(
 Testing::TestCase testConcMarkNegativePlainAllocateBlack(
     "threaded-gc-05c: negative control — plain allocate-black under a running episode (rate)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32) && ECO_HEAP_VALIDATE
         EnvGuard env;
         int fired = 0;
@@ -1042,6 +1068,7 @@ int assistWhileBackgroundRuns(bool reset_bg_ctr) {
 Testing::TestCase testConcMarkNegativeAssistResetsBgCounter(
     "threaded-gc-05c: negative control — an assist resetting a background slot's counter is caught (IM14, CR-010)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32) && ECO_HEAP_VALIDATE
         EnvGuard env;
         char path[] = "/tmp/eco-cr010-XXXXXX";
@@ -1079,6 +1106,7 @@ Testing::TestCase testConcMarkNegativeAssistResetsBgCounter(
 Testing::TestCase testConcMarkScaleBench(
     "threaded-gc-05c: E7 scale bench (ECO_CONC_SCALE_BENCH=1)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         if (std::getenv("ECO_CONC_SCALE_BENCH") == nullptr) return;
         EnvGuard env;
         const double gb = std::getenv("ECO_CONC_SCALE_GB") ? std::atof(std::getenv("ECO_CONC_SCALE_GB")) : 1.0;

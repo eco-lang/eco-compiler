@@ -223,6 +223,7 @@ int runInChild(const std::function<int()>& fn) {
 Testing::TestCase testIncrConfigJson(
     "threaded-gc-05a: incremental_mark_* JSON keys and validation",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig def;
         TEST_ASSERT(def.incremental_mark == INCREMENTAL_MARK);
         TEST_ASSERT(def.incremental_mark_slices == INCREMENTAL_MARK_SLICES);
@@ -275,6 +276,7 @@ Testing::TestCase testIncrConfigJson(
 Testing::TestCase testPauseKindsCounted(
     "threaded-gc-05a: pause kinds 0-5 are counted",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if ENABLE_GC_STATS
         GCPhaseTotals t;
         for (uint8_t k = 0; k < 6; ++k) t.addPause(1000 * k, 10, k);
@@ -328,6 +330,7 @@ T0Result t0Scenario(bool incremental) {
 Testing::TestCase testIncrT0MatchesStwLiveSet(
     "threaded-gc-05a: T = 0 marks exactly what the STW major marks",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         const T0Result stw = t0Scenario(false);
         const T0Result inc = t0Scenario(true);
         TEST_ASSERT(stw.o_marked && inc.o_marked);
@@ -343,6 +346,7 @@ Testing::TestCase testIncrT0MatchesStwLiveSet(
 Testing::TestCase testIncrT0YlosCellMarked(
     "threaded-gc-05a: a YLOS object reachable through a young object is marked at t0",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(1, true, /*divisor=*/0));
         HPointer arr0 = makeLargeIntArray(a, 1500, 3);
         Root arr(a, arr0);
@@ -368,6 +372,7 @@ Testing::TestCase testIncrT0YlosCellMarked(
 Testing::TestCase testIncrT0BuilderChildrenSurvive(
     "threaded-gc-05a: a nursery builder holding the only reference to an old object",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(1));
         HPointer o = oldInt(a, 77);
         void* o_ptr = a.resolve(o);
@@ -388,6 +393,7 @@ Testing::TestCase testIncrT0BuilderChildrenSurvive(
 Testing::TestCase testIncrScheduleFixed(
     "threaded-gc-05a: the handoff is at minor t0 + T + 1 whatever the progress",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(4));
         Root keep(a, alloc::listNil());
         for (i64 i = 0; i < 2000; ++i)
@@ -434,6 +440,7 @@ Testing::TestCase testIncrScheduleFixed(
 Testing::TestCase testIncrOldReachableOnlyFromSurvivor(
     "threaded-gc-05a: an old object reachable only through a t0 survivor survives",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(4));
         HPointer o = oldInt(a, 31337);
         void* o_ptr = a.resolve(o);
@@ -460,6 +467,7 @@ Testing::TestCase testIncrOldReachableOnlyFromSurvivor(
 Testing::TestCase testIncrRootOverwrittenAfterT0(
     "threaded-gc-05a: a root overwritten after t0 cannot lose its old target",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(4));
         Root r(a, oldInt(a, 555));
         void* o_ptr = a.resolve(r.h);
@@ -506,6 +514,7 @@ HPointer hpOf(uint64_t b) {
 Testing::TestCase testIncrExternalStoreOverwrittenAfterT0(
     "threaded-gc-05a: an off-heap store overwritten after t0 cannot lose its old target",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(4));
         g_test_store.assign(1, bitsOf(alloc::listNil()));
         registerTestStore(a);
@@ -525,6 +534,7 @@ Testing::TestCase testIncrExternalStoreOverwrittenAfterT0(
 Testing::TestCase testIncrAllocateBlackEveryEntryPoint(
     "threaded-gc-05a: every old-gen allocation during a cycle is black",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(16, true, /*divisor=*/0));
         Root seed(a, oldInt(a, 1));
         startCycle(a);
@@ -566,6 +576,7 @@ Testing::TestCase testIncrAllocateBlackEveryEntryPoint(
 Testing::TestCase testIncrNoPreT0UniformReuse(
     "threaded-gc-05a: free cells of pre-t0 uniform blocks are not reused mid-cycle",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(8));
         const size_t n = 3000;
         std::vector<HPointer> v(n, alloc::listNil());
@@ -614,6 +625,7 @@ Testing::TestCase testIncrNoPreT0UniformReuse(
 Testing::TestCase testIncrTriggersSuppressed(
     "threaded-gc-05a: no major trigger fires while a cycle is active",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig cfg = incrConfig(4);
         cfg.major_gc_garbage_fraction = 0.0001f;    // would fire at every minor end
         cfg.validate();
@@ -637,6 +649,7 @@ Testing::TestCase testIncrTriggersSuppressed(
 Testing::TestCase testIncrLiveBudgetUsesTracedLive(
     "threaded-gc-05a: the LiveBudget reference and trigger baseline exclude allocate-black bytes",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(4));
         Root keep(a, alloc::listNil());
         for (i64 i = 0; i < 2000; ++i)
@@ -658,6 +671,7 @@ Testing::TestCase testIncrLiveBudgetUsesTracedLive(
 Testing::TestCase testIncrBuilderFilledDuringCycle(
     "threaded-gc-05a: a t0 builder filled during the cycle keeps its elements",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(4));
         const size_t n = 32;
         std::vector<HPointer> olds(n, alloc::listNil());
@@ -689,6 +703,7 @@ Testing::TestCase testIncrBuilderFilledDuringCycle(
 Testing::TestCase testIncrDeferredBodyFree(
     "threaded-gc-05a: a body whose header dies mid-cycle is freed at the handoff",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(6));
         Root s(a, bigString(5000, 'x'));
         startCycle(a);
@@ -712,6 +727,7 @@ Testing::TestCase testIncrDeferredBodyFree(
 Testing::TestCase testIncrDeferredYlosFree(
     "threaded-gc-05a: a YLOS object that dies mid-cycle is freed at the handoff",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(6, true, /*divisor=*/0));
         Root y(a, makeLargeIntArray(a, 1500, 2));
         startCycle(a);
@@ -730,6 +746,7 @@ Testing::TestCase testIncrDeferredYlosFree(
 Testing::TestCase testIncrYlosPromotedInPlaceDuringCycle(
     "threaded-gc-05a: a t0 YLOS object promoted in place mid-cycle survives",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(6, true, /*divisor=*/0));
         Root y(a, makeLargeIntArray(a, 1500, 9));
         void* y_ptr = a.resolve(y.h);
@@ -751,6 +768,7 @@ Testing::TestCase testIncrYlosPromotedInPlaceDuringCycle(
 Testing::TestCase testIncrNoReleaseDuringCycle(
     "threaded-gc-05a: dead blocks at t0 are released only at the handoff",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(6));
         {
             Root big(a, alloc::listNil());
@@ -778,6 +796,7 @@ Testing::TestCase testIncrNoReleaseDuringCycle(
 Testing::TestCase testIncrJoinOnExplicitMajor(
     "threaded-gc-05a: an explicit major joins the cycle, then runs a STW major",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(8));
         Root o(a, oldInt(a, 64));
         void* o_ptr = a.resolve(o.h);
@@ -798,6 +817,7 @@ Testing::TestCase testIncrJoinOnExplicitMajor(
 Testing::TestCase testIncrJoinOnYlosAllocFailure(
     "threaded-gc-05a: an allocation-failure major joins the cycle",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(incrConfig(8));
         Root keep(a, oldInt(a, 5));
         startCycle(a);
@@ -816,6 +836,7 @@ Testing::TestCase testIncrJoinOnYlosAllocFailure(
 Testing::TestCase testIncrPressureFinish(
     "threaded-gc-05a: old-gen pressure finishes the cycle early",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig cfg = incrConfig(8);
         cfg.major_gc_global_pressure_fraction = 0.0005f;
         cfg.incremental_mark_finish_fraction = 0.0009;   // already exceeded at t0
@@ -836,6 +857,7 @@ Testing::TestCase testIncrPressureFinish(
 Testing::TestCase testIncrResetMidCycle(
     "threaded-gc-05a: an allocator reset mid-cycle drops the cycle",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig cfg = incrConfig(6);
         {
             auto& a = initAllocator(cfg);
@@ -879,6 +901,7 @@ bool expectHole(const std::function<int()>& scenario) {
 Testing::TestCase testIncrNegativeSkipYoungWalk(
     "threaded-gc-05a: negative control — no young walk at t0 loses an object",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         TEST_ASSERT(expectHole([]() -> int {
             auto& a = initAllocator(incrConfig(4));
             HPointer o = oldInt(a, 1);
@@ -897,6 +920,7 @@ Testing::TestCase testIncrNegativeSkipYoungWalk(
 Testing::TestCase testIncrNegativeSkipExternal(
     "threaded-gc-05a: negative control — no external roots at t0 loses an object",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         TEST_ASSERT(expectHole([]() -> int {
             auto& a = initAllocator(incrConfig(4));
             g_test_store.assign(1, bitsOf(alloc::listNil()));
@@ -918,6 +942,7 @@ Testing::TestCase testIncrNegativeSkipExternal(
 Testing::TestCase testIncrNegativeSkipAllocateBlack(
     "threaded-gc-05a: negative control — no allocate-black leaves promotions white",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         // The hook removes the LEGACY promotion path's allocate-black, so this
         // control runs the legacy nursery explicitly. The region tenure job's
         // allocation bit IS the mark (a post-t0 grant block, OldGenTenure.cpp);

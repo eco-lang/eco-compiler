@@ -164,6 +164,7 @@ HeapConfig holdChurnConfig(double deferred_finish) {
 
 Testing::TestCase testLargeBodyChurnRunsMinors(
     "LargeBodyChurn: dropped split bodies are swept by debt-requested minors", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     auto& alloc = initAllocator(churnHeapConfig());
     ThreadLocalHeap* heap = alloc.getCurrentThreadHeap();
     const size_t budget = heap->directAllocBudget();
@@ -189,6 +190,7 @@ Testing::TestCase testLargeBodyChurnRunsMinors(
 
 Testing::TestCase testLargeBodyPromotedGarbageRunsMajors(
     "LargeBodyChurn: bodies of promoted headers are reclaimed by majors", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     auto& alloc = initAllocator(churnHeapConfig());
 
     constexpr size_t kRing = 64;
@@ -218,6 +220,7 @@ Testing::TestCase testLargeBodyPromotedGarbageRunsMajors(
 
 Testing::TestCase testLargeBodyRecoveryWithoutBudget(
     "LargeBodyChurn: a failed body allocation recovers with a minor (budget 0)", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     HeapConfig cfg = churnHeapConfig();
     cfg.direct_alloc_minor_budget = 0;
     cfg.validate();
@@ -255,6 +258,7 @@ Testing::TestCase testLargeBodyRecoveryWithoutBudget(
 
 Testing::TestCase testLargeBodyBudgetZeroIsOff(
     "LargeBodyChurn: direct_alloc_minor_budget = 0 requests no minor", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     // 64 bodies = ~4 MiB: many budgets' worth at the default, far below the
     // 32 MiB cap, and 64 headers + 1000 small objects stay below the
     // nursery's own threshold after a fresh minor.
@@ -296,6 +300,7 @@ Testing::TestCase testLargeBodyBudgetZeroIsOff(
 
 Testing::TestCase testDirectAllocMinorBudgetConfig(
     "LargeBodyChurn: direct_alloc_minor_budget parses and validates", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     HeapConfig d;
     TEST_ASSERT(d.direct_alloc_minor_budget == DIRECT_ALLOC_MINOR_BUDGET);
 
@@ -338,6 +343,7 @@ Testing::TestCase testDirectAllocMinorBudgetConfig(
 
 Testing::TestCase testDeferredFinishBoundsCycle(
     "LargeBodyChurn: a cycle's deferred large bodies stay bounded (HEAP_084)", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     const HoldChurnRun on = runHoldChurn(holdChurnConfig(INCREMENTAL_MARK_DEFERRED_FINISH));
     TEST_ASSERT(on.budget > 0);
     TEST_ASSERT(on.bound > on.floor);   // the live estimate (the held list) sets the bound
@@ -369,6 +375,7 @@ Testing::TestCase testDeferredFinishBoundsCycle(
 
 Testing::TestCase testDeferredFinishDeterministic(
     "LargeBodyChurn: the deferred-bytes finish is deterministic (GC_DET_001)", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     HeapConfig inline_cfg = holdChurnConfig(INCREMENTAL_MARK_DEFERRED_FINISH);
     inline_cfg.gc_thread_mode = 0;
     inline_cfg.conc_mark = 0;
@@ -391,6 +398,7 @@ Testing::TestCase testDeferredFinishDeterministic(
 
 Testing::TestCase testDeferredFinishConfig(
     "LargeBodyChurn: incremental_mark_deferred_finish / _floor parse and validate", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     HeapConfig d;
     TEST_ASSERT(d.incremental_mark_deferred_finish == INCREMENTAL_MARK_DEFERRED_FINISH);
     TEST_ASSERT(d.incremental_mark_deferred_floor == INCREMENTAL_MARK_DEFERRED_FLOOR);

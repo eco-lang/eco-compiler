@@ -308,6 +308,8 @@ HPtr Elm_Kernel_String_map(HPtr closure, HPtr str) {
     const size_t n = chars.size();
     {
         Elm::DirectCall dc(&closureHP, 1);
+        // A closure specialized under an erased type variable returns its Char boxed (see
+        // deliverPrimitiveFromBoxed), so both result kinds are read.
         if (charCallFits(dc) && (dc.resultKind() == 3 || dc.resultKind() == 0)) {
             const uint32_t rk = dc.resultKind();
             for (size_t i = 0; i < n;) {

@@ -44,7 +44,7 @@ static std::string getString(HPointer ptr) {
 // Length Tests
 // ============================================================================
 
-static void test_length_matches_input() {
+static void test_length_matches_input() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("length matches input string length", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
@@ -60,7 +60,7 @@ static void test_length_matches_input() {
     });
 }
 
-static void test_empty_string_has_length_zero() {
+static void test_empty_string_has_length_zero() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("empty string has length zero", []() {
         initAllocator();
 
@@ -82,7 +82,7 @@ static std::string formatFloat(double x) {
 // Expected text from node's String(x): plain digits from 1e-7 up to 1e21, exponent form outside.
 // std::to_chars alone picks the shorter notation ("1e+09"), which made the self-hosted compiler
 // emit the JS literal `1e+09.0`.
-static void test_formatFloat_matches_javascript() {
+static void test_formatFloat_matches_javascript() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("formatFloatShortest matches JavaScript's Number::toString", []() {
         const std::pair<double, const char*> cases[] = {
             {0.0, "0"},
@@ -116,7 +116,7 @@ static void test_formatFloat_matches_javascript() {
     });
 }
 
-static void test_formatFloat_round_trips() {
+static void test_formatFloat_round_trips() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("formatFloatShortest text parses back to the same double", []() {
         const u64 bits = *rc::gen::arbitrary<u64>();
         double x;
@@ -131,7 +131,7 @@ static void test_formatFloat_round_trips() {
 // Append Tests
 // ============================================================================
 
-static void test_append_concatenates_strings() {
+static void test_append_concatenates_strings() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append concatenates two strings", []() {
         initAllocator();
         std::string a = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
@@ -154,7 +154,7 @@ static void test_append_concatenates_strings() {
     });
 }
 
-static void test_append_empty_left_returns_right() {
+static void test_append_empty_left_returns_right() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append with empty left returns right", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
@@ -177,7 +177,7 @@ static void test_append_empty_left_returns_right() {
 // Slice Tests
 // ============================================================================
 
-static void test_slice_extracts_substring() {
+static void test_slice_extracts_substring() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice extracts correct substring", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
@@ -201,7 +201,7 @@ static void test_slice_extracts_substring() {
 // Left/Right Tests
 // ============================================================================
 
-static void test_left_takes_first_n() {
+static void test_left_takes_first_n() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("left takes first n characters", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
@@ -224,7 +224,7 @@ static void test_left_takes_first_n() {
 // Transformation Tests
 // ============================================================================
 
-static void test_toUpper_converts_lowercase() {
+static void test_toUpper_converts_lowercase() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toUpper converts lowercase to uppercase", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>('a', 'z' + 1));
@@ -243,7 +243,7 @@ static void test_toUpper_converts_lowercase() {
     });
 }
 
-static void test_reverse_twice_is_identity() {
+static void test_reverse_twice_is_identity() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("reverse(reverse(s)) == s", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
@@ -263,7 +263,7 @@ static void test_reverse_twice_is_identity() {
 // Conversion Tests
 // ============================================================================
 
-static void test_toInt_parses_integers() {
+static void test_toInt_parses_integers() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toInt parses valid integers", []() {
         initAllocator();
         i64 n = *rc::gen::inRange<i64>(-1000000, 1000000);
@@ -285,7 +285,7 @@ static void test_toInt_parses_integers() {
     });
 }
 
-static void test_fromInt_toInt_roundtrip() {
+static void test_fromInt_toInt_roundtrip() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("fromInt then toInt roundtrips", []() {
         initAllocator();
         i64 n = *rc::gen::inRange<i64>(-1000000, 1000000);
@@ -305,7 +305,7 @@ static void test_fromInt_toInt_roundtrip() {
 // Split/Join Tests
 // ============================================================================
 
-static void test_split_splits_on_separator() {
+static void test_split_splits_on_separator() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("split splits string on separator", []() {
         initAllocator();
 
@@ -338,7 +338,7 @@ static void test_split_splits_on_separator() {
 // Comparison Tests
 // ============================================================================
 
-static void test_equal_reflexive() {
+static void test_equal_reflexive() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("equal is reflexive", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
@@ -356,7 +356,7 @@ static void test_equal_reflexive() {
 // Slice Tests (Phase 1)
 // ============================================================================
 
-static void test_slice_returns_slice_tag_for_large_range() {
+static void test_slice_returns_slice_tag_for_large_range() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice over large range produces Tag_StringSlice", []() {
         auto& alloc = initAllocator();
         // Pick a string size large enough to skip the tiny-slice flatten path.
@@ -378,7 +378,7 @@ static void test_slice_returns_slice_tag_for_large_range() {
     });
 }
 
-static void test_slice_tiny_returns_leaf() {
+static void test_slice_tiny_returns_leaf() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice over tiny range produces a flat leaf", []() {
         auto& alloc = initAllocator();
         std::string s(200, 'b');
@@ -395,7 +395,7 @@ static void test_slice_tiny_returns_leaf() {
     });
 }
 
-static void test_slice_round_trip_via_toStdU16String() {
+static void test_slice_round_trip_via_toStdU16String() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice content matches reference substring", []() {
         auto& alloc = initAllocator();
         // ASCII characters; exercise both leaf and slice with same content.
@@ -417,7 +417,7 @@ static void test_slice_round_trip_via_toStdU16String() {
     });
 }
 
-static void test_slice_of_slice_collapses() {
+static void test_slice_of_slice_collapses() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice of slice still produces the right substring", []() {
         auto& alloc = initAllocator();
         std::string s(20000, 'X');
@@ -459,7 +459,7 @@ static void test_slice_of_slice_collapses() {
     });
 }
 
-static void test_slice_equal_to_flat_substring() {
+static void test_slice_equal_to_flat_substring() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice and flat substring compare equal via StringOps::equal", []() {
         auto& alloc = initAllocator();
         std::string s(20000, '.');
@@ -481,7 +481,7 @@ static void test_slice_equal_to_flat_substring() {
     });
 }
 
-static void test_slice_charAt_matches_source() {
+static void test_slice_charAt_matches_source() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("charAt on a slice matches direct char read on the source", []() {
         auto& alloc = initAllocator();
         std::string s(*rc::gen::inRange<size_t>(20000, 25000), '.');
@@ -501,7 +501,7 @@ static void test_slice_charAt_matches_source() {
     });
 }
 
-static void test_slice_survives_gc() {
+static void test_slice_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice contents preserved across minor GC", []() {
         auto& alloc = initAllocator();
         std::string s(20000, '.');
@@ -537,7 +537,7 @@ static std::string makeAsciiPattern(size_t len) {
     return s;
 }
 
-static void test_append_above_flatten_limit_builds_rope() {
+static void test_append_above_flatten_limit_builds_rope() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append over FLATTEN_LIMIT produces a rope", []() {
         auto& alloc = initAllocator();
         // Each side just over half FLATTEN_LIMIT so total > FLATTEN_LIMIT.
@@ -561,7 +561,7 @@ static void test_append_above_flatten_limit_builds_rope() {
     });
 }
 
-static void test_rope_charAt_matches_concatenation() {
+static void test_rope_charAt_matches_concatenation() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("charAt on a rope follows the logical concatenation", []() {
         auto& alloc = initAllocator();
         std::string left = makeAsciiPattern(20000);
@@ -582,7 +582,7 @@ static void test_rope_charAt_matches_concatenation() {
     });
 }
 
-static void test_rope_equal_flat_with_same_content() {
+static void test_rope_equal_flat_with_same_content() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("rope and flat string with same content compare equal", []() {
         auto& alloc = initAllocator();
         std::string left = makeAsciiPattern(20000);
@@ -601,7 +601,7 @@ static void test_rope_equal_flat_with_same_content() {
     });
 }
 
-static void test_rope_toStdU16String_round_trip() {
+static void test_rope_toStdU16String_round_trip() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toStdU16String on a rope reproduces the logical content", []() {
         auto& alloc = initAllocator();
         std::string left = makeAsciiPattern(*rc::gen::inRange<size_t>(15000, 25000));
@@ -617,7 +617,7 @@ static void test_rope_toStdU16String_round_trip() {
     });
 }
 
-static void test_rope_chain_of_appends_survives_gc() {
+static void test_rope_chain_of_appends_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("a tall rope from many appends survives minor GC", []() {
         auto& alloc = initAllocator();
         // Build a rope by chaining many small appends. Each append is
@@ -648,7 +648,7 @@ static u32 leafCountOf(void* obj) {
     return static_cast<ElmStringRope*>(obj)->leafCount;
 }
 
-static void test_append_short_operands_stay_flat() {
+static void test_append_short_operands_stay_flat() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append of two operands below string_append_rope_min copies", []() {
         auto& alloc = initAllocator();
         const size_t n = alloc.getConfig().string_append_rope_min - 1;
@@ -660,7 +660,7 @@ static void test_append_short_operands_stay_flat() {
     });
 }
 
-static void test_append_long_operand_builds_rope() {
+static void test_append_long_operand_builds_rope() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append with one operand at string_append_rope_min builds a rope", []() {
         auto& alloc = initAllocator();
         const size_t n = alloc.getConfig().string_append_rope_min;
@@ -702,19 +702,19 @@ static void growByShortPieces(bool prepend) {
     alloc.getRootSet().removeRoot(&running);
 }
 
-static void test_append_merges_short_pieces() {
+static void test_append_merges_short_pieces() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("appending short pieces to a rope merges them into leaves", []() {
         growByShortPieces(false);
     });
 }
 
-static void test_prepend_merges_short_pieces() {
+static void test_prepend_merges_short_pieces() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("prepending short pieces to a rope merges them into leaves", []() {
         growByShortPieces(true);
     });
 }
 
-static void test_split_spanning_parts() {
+static void test_split_spanning_parts() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("split of a rope: parts spanning leaves have the right units, long ones as ropes", []() {
         auto& alloc = initAllocator();
         // Three leaves of 2,000 units. Separators make a short part spanning leaves 0-1 and a long
@@ -771,7 +771,7 @@ static std::vector<u32> unconsAll(HPointer str) {
     return out;
 }
 
-static void test_uncons_walks_every_form() {
+static void test_uncons_walks_every_form() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("uncons walks a String of each form to its end, one code point at a time", []() {
         // The minimum nursery (64 KB), so the walks collect and uncons's region is also taken after
         // a collection.
@@ -823,7 +823,7 @@ static void test_uncons_walks_every_form() {
     });
 }
 
-static void test_rope_slice_yields_correct_substring() {
+static void test_rope_slice_yields_correct_substring() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slicing across a rope boundary returns the right substring", []() {
         auto& alloc = initAllocator();
         std::string left = makeAsciiPattern(20000);
@@ -847,7 +847,7 @@ static void test_rope_slice_yields_correct_substring() {
 // GC Survival Tests
 // ============================================================================
 
-static void test_strings_survive_gc() {
+static void test_strings_survive_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("strings survive GC", []() {
         auto& alloc = initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));

@@ -22,8 +22,8 @@ symbol carries a `_Int`, `_Float` or `_Char` suffix: `Utils.compare`, `equal`,
 `notEqual`, `lt`, `le`, `gt` and `ge` on two arguments of the same primitive
 type; `String.fromNumber` and `Json.wrap` by their argument; `Basics.add`,
 `sub`, `mul` and `pow` on two Ints or two Floats; `List.cons` by its head;
-`JsArray.singleton`, `push` and `unsafeSet` by the element; `MVar.put` by the
-value; and `JsArray.unsafeGet`, `slice`, `appendN`, `initialize`,
+`JsArray.singleton`, `push` and `unsafeSet` by the element; `Scheduler.succeed`
+and `fail` and `Json.succeed` and `decodeNull` by the payload; `MVar.put` by the value; and `JsArray.unsafeGet`, `slice`, `appendN`, `initialize`,
 `initializeFromList` and `indexedMap`, which take `_Int` from an Int
 parameter. `JsArray.map`, `initialize`, `indexedMap` and `initializeFromList`
 also take a second suffix, `_Int`, `_Float` or `_Char`, from the element type
@@ -266,6 +266,44 @@ kernelInstanceSymbol key =
             suffixed "_Float"
 
         ( "Json", "wrap", [ Mono.MChar ] ) ->
+            suffixed "_Char"
+
+        -- A decoder holds an Int, Float or Char value raw (plans/eco-span-02, G3).
+        ( "Json", "succeed", [ Mono.MInt ] ) ->
+            suffixed "_Int"
+
+        ( "Json", "succeed", [ Mono.MFloat ] ) ->
+            suffixed "_Float"
+
+        ( "Json", "succeed", [ Mono.MChar ] ) ->
+            suffixed "_Char"
+
+        ( "Json", "decodeNull", [ Mono.MInt ] ) ->
+            suffixed "_Int"
+
+        ( "Json", "decodeNull", [ Mono.MFloat ] ) ->
+            suffixed "_Float"
+
+        ( "Json", "decodeNull", [ Mono.MChar ] ) ->
+            suffixed "_Char"
+
+        -- A Task holds an Int, Float or Char payload raw (plans/eco-span-02, G3).
+        ( "Scheduler", "succeed", [ Mono.MInt ] ) ->
+            suffixed "_Int"
+
+        ( "Scheduler", "succeed", [ Mono.MFloat ] ) ->
+            suffixed "_Float"
+
+        ( "Scheduler", "succeed", [ Mono.MChar ] ) ->
+            suffixed "_Char"
+
+        ( "Scheduler", "fail", [ Mono.MInt ] ) ->
+            suffixed "_Int"
+
+        ( "Scheduler", "fail", [ Mono.MFloat ] ) ->
+            suffixed "_Float"
+
+        ( "Scheduler", "fail", [ Mono.MChar ] ) ->
             suffixed "_Char"
 
         ( "JsArray", "singleton", [ Mono.MInt ] ) ->

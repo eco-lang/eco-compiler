@@ -193,7 +193,7 @@ void inBothModes(F&& f) {
 
 Testing::TestCase testHelperConfigValidation(
     "threaded-gc-03: HeapConfig helper keys parse, validate, and ECO_GC_THREAD overrides",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         HeapConfig cfg;
         TEST_ASSERT(cfg.gc_thread_mode == GC_THREAD_MODE);
         cfg.validate();
@@ -259,7 +259,7 @@ Testing::TestCase testHelperConfigValidation(
 
 Testing::TestCase testHelperPoolSyncRunsInline(
     "threaded-gc-03: Sync mode runs a posted job inline on the caller",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         freshPool(HelperMode::Sync);
         std::thread::id ran_on;
         FnJob j([&] { ran_on = std::this_thread::get_id(); });
@@ -274,7 +274,7 @@ Testing::TestCase testHelperPoolSyncRunsInline(
 
 Testing::TestCase testHelperPoolConcurrentRunsOnWorker(
     "threaded-gc-03: Concurrent mode runs a posted job on a worker",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         auto& pool = freshPool(HelperMode::Concurrent);
         std::thread::id ran_on;
         FnJob j([&] { ran_on = std::this_thread::get_id(); });
@@ -292,7 +292,7 @@ Testing::TestCase testHelperPoolConcurrentRunsOnWorker(
 
 Testing::TestCase testHelperPoolFifoAndDrain(
     "threaded-gc-03: jobs run FIFO on one worker; drain waits for all (1 and 4 workers)",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         for (unsigned threads : {1u, 4u}) {
             auto& pool = freshPool(HelperMode::Concurrent, threads);
             std::mutex m;
@@ -317,7 +317,7 @@ Testing::TestCase testHelperPoolFifoAndDrain(
 
 Testing::TestCase testHelperPoolStallAccounting(
     "threaded-gc-03: a wait that blocks is a stall; a wait on a Done job is not",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         auto& pool = freshPool(HelperMode::Concurrent);
         FnJob slow([] { std::this_thread::sleep_for(std::chrono::milliseconds(20)); });
         pool.post(slow);
@@ -335,7 +335,7 @@ Testing::TestCase testHelperPoolStallAccounting(
 
 Testing::TestCase testHelperPoolJitterKeepsFifo(
     "threaded-gc-03: jitter delays jobs but one worker still runs them FIFO",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         auto& pool = freshPool(HelperMode::Concurrent, 1, 500);
         std::vector<int> order;
         std::deque<FnJob> jobs;
@@ -349,7 +349,7 @@ Testing::TestCase testHelperPoolJitterKeepsFifo(
 
 Testing::TestCase testHelperPoolStateMachineAsserts(
     "threaded-gc-03: posting a job that is not Idle aborts",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         TEST_ASSERT(childAborts([] {
             freshPool(HelperMode::Sync);
@@ -370,7 +370,7 @@ Testing::TestCase testHelperPoolStateMachineAsserts(
 
 Testing::TestCase testPageWorkReleaseThenCancel(
     "HEAP_059: a reuse before the discard is posted cancels it (no discard, pages resident)",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         inBothModes([](GCHelperPool& pool, HelperMode) {
             FakeOps f;
             PageWork pw(f.ops(), pwConfig(1), pool);
@@ -390,7 +390,7 @@ Testing::TestCase testPageWorkReleaseThenCancel(
 
 Testing::TestCase testPageWorkDelaySemantics(
     "HEAP_059: an extent released at epoch e is posted at sync point e + D + 1",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         inBothModes([](GCHelperPool& pool, HelperMode m) {
             for (uint32_t d : {0u, 1u, 4u}) {
                 FakeOps f;
@@ -420,7 +420,7 @@ Testing::TestCase testPageWorkDelaySemantics(
 
 Testing::TestCase testPageWorkDelayMajors(
     "HEAP_059: with decommit_delay_majors = 1 an extent survives one major cycle unused, then is posted",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         inBothModes([](GCHelperPool& pool, HelperMode) {
             FakeOps f;
             gc::PageWorkConfig c = pwConfig(UINT32_MAX);
@@ -442,7 +442,7 @@ Testing::TestCase testPageWorkDelayMajors(
 
 Testing::TestCase testPageWorkReuseWaitsForPostedDiscard(
     "HEAP_059: reusing an extent whose discard is in flight waits for the job",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         auto& pool = freshPool(HelperMode::Concurrent);
         FakeOps f;
         f.block_discard = true;
@@ -475,7 +475,7 @@ Testing::TestCase testPageWorkReuseWaitsForPostedDiscard(
 
 Testing::TestCase testPageWorkPendingCap(
     "HEAP_059: pending bytes over the cap are posted oldest-first regardless of age",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         inBothModes([](GCHelperPool& pool, HelperMode) {
             FakeOps f;
             PageWork pw(f.ops(), pwConfig(UINT32_MAX, 1024 * 1024), pool);
@@ -496,7 +496,7 @@ Testing::TestCase testPageWorkPendingCap(
 
 Testing::TestCase testPageWorkReleaseWaitsForOverlappingPopulate(
     "HEAP_060: a release overlapping an in-flight populate waits; others do not",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         auto& pool = freshPool(HelperMode::Concurrent);
         FakeOps f;
         f.block_populate = true;
@@ -529,7 +529,7 @@ Testing::TestCase testPageWorkReleaseWaitsForOverlappingPopulate(
 
 Testing::TestCase testPageWorkFreshBumpWindow(
     "HEAP_060: bumps inside the commit-ahead window commit nothing; a straddle commits the rest",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         inBothModes([](GCHelperPool& pool, HelperMode) {
             FakeOps f;
             const size_t ahead = 2 * 1024 * 1024;
@@ -561,7 +561,7 @@ Testing::TestCase testPageWorkFreshBumpWindow(
 
 Testing::TestCase testPageWorkSlotFullWaits(
     "threaded-gc-03: a ninth in-flight job waits for the oldest slot",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         auto& pool = freshPool(HelperMode::Concurrent);
         FakeOps f;
         f.block_discard = true;
@@ -589,7 +589,7 @@ Testing::TestCase testPageWorkSlotFullWaits(
 
 Testing::TestCase testPageWorkDrainAllDiscardsPending(
     "HEAP_059: drainAll(true) discards every pending extent and leaves nothing tracked",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         inBothModes([](GCHelperPool& pool, HelperMode) {
             FakeOps f;
             PageWork pw(f.ops(), pwConfig(UINT32_MAX), pool);
@@ -606,7 +606,7 @@ Testing::TestCase testPageWorkDrainAllDiscardsPending(
 
 Testing::TestCase testPageWorkPopulateUnsupported(
     "HEAP_060: without MADV_POPULATE_WRITE no window is ever opened",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         inBothModes([](GCHelperPool& pool, HelperMode) {
             FakeOps f;
             f.populate_ok = false;
@@ -773,7 +773,7 @@ ModeRun runModeWorkload(uint32_t mode, uint32_t jitter, size_t ahead = 0,
 
 Testing::TestCase testDecommitModesAgreeOnCounters(
     "GC_DET_001: modes 0, 1, 2 and 2+jitter make identical GC decisions",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
 #if ENABLE_GC_STATS
         const ModeRun m0 = runModeWorkload(0, 0);
         const ModeRun m1 = runModeWorkload(1, 0);
@@ -823,7 +823,7 @@ Testing::TestCase testDecommitModesAgreeOnCounters(
 
 Testing::TestCase testExplicitReleaseModesAgree(
     "GC_DET_001: collectMajorAndRelease makes identical decisions in modes 0, 1, 2 and 2+jitter",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
 #if ENABLE_GC_STATS
         const ModeRun m0 = runModeWorkload(0, 0, 0, 6);
         const ModeRun m1 = runModeWorkload(1, 0, 0, 6);
@@ -862,7 +862,7 @@ Testing::TestCase testExplicitReleaseModesAgree(
 
 Testing::TestCase testExplicitReleaseReturnsMemory(
     "HEAP_076: collectMajorAndRelease returns a dead 256 MB old gen to the OS (statm)",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
 #if defined(__linux__)
         auto statmResident = []() -> size_t {
             FILE* f = std::fopen("/proc/self/statm", "r");
@@ -950,7 +950,7 @@ void recordCommit(char* p, size_t n) { g_commits.emplace_back(p, n); }
 
 Testing::TestCase testCommitAheadNeverRemapsWindow(
     "HEAP_060: with commit-ahead on, no commitAt range overlaps an earlier one",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
 #if defined(__linux__) && ENABLE_GC_STATS
         initAllocator(modeConfig(0));   // settle: no pool, nothing in flight
         closePool();
@@ -975,7 +975,7 @@ Testing::TestCase testCommitAheadNeverRemapsWindow(
 
 Testing::TestCase testPageWorkValidatorCatchesOwnedTrackedExtent(
     "HEAP_059 V2: a tracked (pending) extent that a heap owns aborts at the next sync point",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
 #if ECO_HEAP_VALIDATE && !defined(_WIN32) && ENABLE_GC_STATS
         // Clean run first: the validator stays quiet on a correct workload.
         runModeWorkload(1, 0);
@@ -1012,7 +1012,7 @@ Testing::TestCase testPageWorkValidatorCatchesOwnedTrackedExtent(
 
 Testing::TestCase testMmuIncludesHelperStalls(
     "threaded-gc-03: the MMU over pauses + outside-pause stalls matches a hand computation",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
 #if ENABLE_GC_STATS
         const uint64_t ms = 1000000;
         GCPhaseTotals t;
@@ -1034,7 +1034,7 @@ Testing::TestCase testMmuIncludesHelperStalls(
 
 Testing::TestCase testHelperPoolSurvivesFork(
     "threaded-gc-03: after fork() the child restarts its helper workers (no lost jobs)",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         auto& pool = freshPool(HelperMode::Concurrent, 2);
         FnJob warm([] {});

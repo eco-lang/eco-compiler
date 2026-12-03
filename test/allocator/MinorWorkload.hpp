@@ -23,6 +23,9 @@ namespace Elm::minortest {
 
 struct Workload {
 private:
+    // The working set is a synthetic heap: lists and arrays of arbitrary objects, boxed Ints among
+    // them, which an Elm heap never holds (G1, HEAP_046). The G1 validate checks are off while it lives.
+    G1SyntheticHeapScope g1Synthetic_;
     // The root slots live at FIXED addresses. RootSet keeps long-lived roots in an
     // unordered_set of slot addresses, so the order a GC scans them in, and with it every
     // promotion and tenure placement, depends on those addresses. The determinism tests run

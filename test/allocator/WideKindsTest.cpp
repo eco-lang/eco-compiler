@@ -94,7 +94,7 @@ template <class T> T* inBuffer(std::vector<u64>& buf, u32 slots) {
 }
 
 // ---- 1c.1 ----
-void test_ext_words_boundaries() {
+void test_ext_words_boundaries() { G1SyntheticHeapScope g1Synthetic;
     static_assert(extWords(24, 24) == 0);
     TEST_ASSERT(extWords(24, 24) == 0);
     TEST_ASSERT(extWords(25, 24) == 1);
@@ -105,7 +105,7 @@ void test_ext_words_boundaries() {
     TEST_ASSERT(extWords(2047, 20) == 64);
 }
 
-void test_accessors_boxed_past_header() {
+void test_accessors_boxed_past_header() { G1SyntheticHeapScope g1Synthetic;
     constexpr u64 allInt = 0x5555555555555555ULL;
     std::vector<u64> cb, rb, kb;
 
@@ -136,7 +136,7 @@ void test_accessors_boxed_past_header() {
 }
 
 // ---- 1c.2 ----
-void test_debug_to_string_40_field_record_slot_32() {
+void test_debug_to_string_40_field_record_slot_32() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     auto& a = Allocator::instance();
     std::vector<HPointer> strs(40);
@@ -156,7 +156,7 @@ void test_debug_to_string_40_field_record_slot_32() {
 }
 
 // ---- 1c.4 ----
-void test_closure_kinds_past_31_snapshot() {
+void test_closure_kinds_past_31_snapshot() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     std::vector<u64> kb;
     Closure* k = inBuffer<Closure>(kb, 41);
@@ -199,7 +199,7 @@ void test_closure_kinds_past_31_snapshot() {
     return args[39];
 }
 
-void test_closure_call_saturated_roots_40_slots() {
+void test_closure_call_saturated_roots_40_slots() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
     int r = runInChild([] {
         auto& a = initAllocator(pressureHeapConfig());
@@ -228,7 +228,7 @@ void test_closure_call_saturated_roots_40_slots() {
 }
 
 // ---- 1c.5 (record() twins of the B8 / B8b pins) ----
-void test_record_70_boxed_roots_every_slot() {
+void test_record_70_boxed_roots_every_slot() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
     int r = runInChild([] {
         auto& a = initAllocator();   // as the B8 / B8b pins
@@ -252,7 +252,7 @@ void test_record_70_boxed_roots_every_slot() {
 #endif
 }
 
-void test_record_slots_beyond_32_survive_minor_gc() {
+void test_record_slots_beyond_32_survive_minor_gc() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
     int r = runInChild([] {
         auto& a = initAllocator();   // as the B8 / B8b pins

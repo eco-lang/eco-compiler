@@ -32,7 +32,7 @@ static bool sameHP(HPointer a, HPointer b) {
 // ---------------------------------------------------------------------------
 
 // U4: a slice of length >= 32 is a real Tag_ByteBufferSlice with correct length.
-static void test_bytebuffer_slice_tag() {
+static void test_bytebuffer_slice_tag() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(64);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<u8>(i);
@@ -45,7 +45,7 @@ static void test_bytebuffer_slice_tag() {
 
 // U5: slice-of-slice collapses to a single slice over the underlying leaf,
 // absorbing the offset.
-static void test_bytebuffer_slice_of_slice_collapses() {
+static void test_bytebuffer_slice_of_slice_collapses() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(64);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<u8>(i);
@@ -64,7 +64,7 @@ static void test_bytebuffer_slice_of_slice_collapses() {
 }
 
 // U7: byteBufferView / getAt / toVector read through the slice offset.
-static void test_bytebuffer_slice_reads_through_offset() {
+static void test_bytebuffer_slice_reads_through_offset() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(64);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<u8>(i);
@@ -80,7 +80,7 @@ static void test_bytebuffer_slice_reads_through_offset() {
 }
 
 // U9: operations on a Tag_LargeByteHeader (>= 8 KiB) buffer.
-static void test_large_bytebuffer_ops() {
+static void test_large_bytebuffer_ops() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(10000);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<u8>(i & 0xFF);
@@ -100,7 +100,7 @@ static void test_large_bytebuffer_ops() {
 }
 
 // U10: appending two large (>= 8 KiB) buffers.
-static void test_large_bytebuffer_append() {
+static void test_large_bytebuffer_append() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer ha = BytesOps::fromVector(std::vector<u8>(9000, 0xAA));
     HPointer hb = BytesOps::fromVector(std::vector<u8>(9000, 0xBB));
@@ -118,7 +118,7 @@ static void test_large_bytebuffer_append() {
 }
 
 // U11 (fail-now, F1): getObjectSize must report a slice as 24 bytes, not 8.
-static void test_getObjectSize_bytebuffer_slice() {
+static void test_getObjectSize_bytebuffer_slice() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer buf = BytesOps::fromVector(std::vector<u8>(64, 7));
     void* sliceObj = alloc.resolve(BytesOps::slice(alloc.resolve(buf), 10, 50));
@@ -134,7 +134,7 @@ static void test_getObjectSize_bytebuffer_slice() {
 // ---------------------------------------------------------------------------
 
 // U13: a Tag_StringRope survives minor + major GC with content intact.
-static void test_string_rope_survives_gc() {
+static void test_string_rope_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer left = alloc::allocString(std::u16string(2000, u'a'));
     HPointer right = alloc::allocString(std::u16string(2000, u'b'));
@@ -157,7 +157,7 @@ static void test_string_rope_survives_gc() {
 
 // U14: a Tag_StringSlice survives GC (string slices HAVE a getObjectSize case,
 // unlike byte slices — this should pass, contrasting with U6).
-static void test_string_slice_survives_gc() {
+static void test_string_slice_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer base = alloc::allocString(std::u16string(6000, u'z'));
     alloc.getRootSet().addRoot(&base);
@@ -175,7 +175,7 @@ static void test_string_slice_survives_gc() {
 }
 
 // U16: large split-headers (string + byte) survive minor + major GC.
-static void test_large_headers_survive_gc() {
+static void test_large_headers_survive_gc() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer bigStr = alloc::allocString(std::u16string(6000, u's'));
     HPointer bigBuf = BytesOps::fromVector(std::vector<u8>(10000, 0xCC));
@@ -198,7 +198,7 @@ static void test_large_headers_survive_gc() {
 // ---------------------------------------------------------------------------
 
 // U17: encodeUtf8 emits correct multi-byte UTF-8 for 2- and 3-byte code points.
-static void test_encode_utf8_multibyte() {
+static void test_encode_utf8_multibyte() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::u16string s16;
     s16.push_back(0x00E9);  // é -> C3 A9
@@ -211,7 +211,7 @@ static void test_encode_utf8_multibyte() {
 }
 
 // U18: 32-bit encode, both endiannesses, plus a signed (two's complement) value.
-static void test_encode_int32_endianness() {
+static void test_encode_int32_endianness() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     using BytesOps::Width;
     using BytesOps::Endianness;
@@ -227,7 +227,7 @@ static void test_encode_int32_endianness() {
 }
 
 // U20: decode at a non-zero offset returns Just; past-end returns Nothing.
-static void test_decode_nonzero_offset_and_bounds() {
+static void test_decode_nonzero_offset_and_bounds() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     using BytesOps::Width;
     using BytesOps::Endianness;
@@ -244,7 +244,7 @@ static void test_decode_nonzero_offset_and_bounds() {
 }
 
 // U21: different buffers hash differently; same buffer hashes consistently.
-static void test_hash_distinguishes_buffers() {
+static void test_hash_distinguishes_buffers() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer a = BytesOps::fromVector({1, 2, 3});
     HPointer b = BytesOps::fromVector({1, 2, 4});
@@ -258,7 +258,7 @@ static void test_hash_distinguishes_buffers() {
 // ---------------------------------------------------------------------------
 
 // U22: a top-level Tag_LargeStringHeader answers length/charAt/slice/toStdString.
-static void test_large_string_header_ops() {
+static void test_large_string_header_ops() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer str = alloc::allocString(std::u16string(5000, u'a'));
     void* s = alloc.resolve(str);
@@ -274,7 +274,7 @@ static void test_large_string_header_ops() {
 
 // U23: equal/compare are correct across flat vs slice representations, and
 // ordering works (not just equality).
-static void test_string_compare_across_representations() {
+static void test_string_compare_across_representations() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer flat200 = alloc::allocString(std::u16string(200, u'a'));
     HPointer base = alloc::allocString(std::u16string(500, u'a'));
@@ -294,7 +294,7 @@ static void test_string_compare_across_representations() {
 }
 
 // U24: run length/toStdString/charAt against flat, large, slice, and rope forms.
-static void test_string_op_matrix() {
+static void test_string_op_matrix() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     // flat leaf
     void* f = alloc.resolve(alloc::allocString(std::u16string(u"hello world")));
@@ -335,7 +335,7 @@ static void test_string_op_matrix() {
 // ---------------------------------------------------------------------------
 
 // U6 (fail-now, F1): a byte slice survives a minor GC.
-static void test_bytebuffer_slice_survives_minor_gc() {
+static void test_bytebuffer_slice_survives_minor_gc() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(64);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<u8>(i);
@@ -357,7 +357,7 @@ static void test_bytebuffer_slice_survives_minor_gc() {
 
 // U15 (fail-now, F1): byte slice with a live neighbour survives a minor GC
 // (targets the Cheney scan stride, which mis-steps by 8 vs 24).
-static void test_bytebuffer_slice_scan_stride() {
+static void test_bytebuffer_slice_scan_stride() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(64);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<u8>(i);
@@ -379,7 +379,7 @@ static void test_bytebuffer_slice_scan_stride() {
 }
 
 // U25 (fail-now, F1): a byte slice survives promotion to old gen + major GC.
-static void test_bytebuffer_slice_survives_promotion() {
+static void test_bytebuffer_slice_survives_promotion() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(64);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<u8>(i);
