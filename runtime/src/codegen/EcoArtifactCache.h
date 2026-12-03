@@ -44,8 +44,10 @@
 // Eviction is size-bounded LRU on the records' modification times, which a
 // hit refreshes. It runs at most once per prune interval, skips objects in
 // use, removes unreferenced halves of torn entries after a grace period,
-// removes earlier layout versions and the files of the PR #32 flat layout,
-// and never touches a file whose name the store did not make.
+// removes earlier layout versions and the files of the PR #32 flat layout
+// once they are older than that grace period too (an old compiler may share
+// the directory), and never touches a file whose name the store did not
+// make.
 //
 //===----------------------------------------------------------------------===//
 #ifndef ECO_ARTIFACT_CACHE_H

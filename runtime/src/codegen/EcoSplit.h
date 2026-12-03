@@ -6,18 +6,24 @@
 //
 // A *partition* is a self-contained module made from part of the source
 // module. Every defined symbol has exactly one *owner*, the partition that
-// holds its definition. Functions are assigned by longest-processing-time
-// scheduling on their MLIR operation counts: largest first, each to the
-// partition with the least work so far, ties broken by name, so the result is
-// deterministic. A global goes with the first function, or global already
-// placed, in module order that references it; anything else defined goes to
-// partition 0. Partition 0 also holds the module's non-symbol top-level
-// operations and declares what they name. Within a partition, every symbol it
-// does not own but names, other than an import copy (below), becomes a
-// *declaration*: a function or global with external linkage, default
-// visibility and no body or initializer, but otherwise with all of the
-// definition's attributes. An *import copy*, as `EcoBackend.h` defines it, is
-// an `available_externally` clone of a `$cap` function owned elsewhere, made
+// holds its definition. By default the partitions are the module's *units*
+// (`EcoUnitPlan.h`): source-module-aligned, from the stable-identity
+// metadata, with oversized units split by owner and a *link unit* holding
+// entry points, shared helpers and the module's non-symbol top-level
+// operations, which it also declares the targets of. The unit set is
+// independent of the worker count and of the object cache, and each unit is
+// cached on its own (`EcoArtifactCache.h`). With the job's
+// `options.splitLpt`, functions are instead assigned to a fixed number of
+// partitions by longest-processing-time scheduling on their MLIR operation
+// counts (largest first, each to the partition with the least work so far,
+// ties broken by name); a global goes with the first function, or global
+// already placed, in module order that references it; anything else defined
+// goes to partition 0, which then plays the link unit's part. Within a
+// partition, every symbol it does not own but names, other than an import
+// copy (below), becomes a *declaration*: a function or global with external
+// linkage, default visibility and no body or initializer, but otherwise with
+// all of the definition's attributes. An *import copy*, as `EcoBackend.h`
+// defines it, is an `available_externally` clone of a `$cap` function owned elsewhere, made
 // so the backend's `$cap` inline prepass can inline it. Import copies are
 // made only at an optimization level above `None` and when
 // `ECO_CAP_INLINE_MAX_INSTS` is not 0 (default 64), and they cover every
@@ -69,28 +75,36 @@
 
 namespace eco {
 
-// Returns how many partitions `lowerMlirSplit` should make of `module` for
-// `job`, where 1 means that the module should not be split in MLIR.
+// Returns how many worker threads `lowerMlirSplit` should use for `module`
+// and `job`, where 1 means that the module should not be split in MLIR at
+// all. Under the default unit policy this is only the worker count: the
+// number of partitions is the number of units. Under `options.splitLpt` it is
+// also the number of partitions.
 //
 // The result is 1 when the environment variable `ECO_MLIR_SPLIT` is `0`, when
 // `job` is not an `EmitObjectFile` job at an optimization level above `None`
 // with `parallelOpt` `Cgu` or `Dev` and without `rs4gcAfterOpt`, or when the
 // module's MLIRContext has multithreading disabled. Otherwise it is what
 // `choosePartitionCountForCount` gives for the module's defined functions,
-// `job.splitCodegen` and `job.splitEligible`.
+// `job.splitCodegen`, `job.splitEligible` and `job.options.splitMinFunctions`.
 unsigned mlirSplitPartitionCount(mlir::ModuleOp module,
                                  const EcoBackendJob &job);
 
-// Splits `module` into `numPartitions` partitions and lowers each to an
-// object file on its own thread, as `runEcoBackend` would lower the whole
-// module for `base`. A function named `main` is renamed `eco_main` in the
-// objects; the caller must not rename it beforehand.
+// Splits `module` into partitions (its units, or with `options.splitLpt`
+// `workers` LPT partitions) and lowers each to an object file, as
+// `runEcoBackend` would lower the whole module for `base`, on a pool of
+// `workers` threads, largest partition first. Which thread lowers a
+// partition never changes its bytes. A function named `main` is renamed
+// `eco_main` in the objects; the caller must not rename it beforehand.
 //
-// `numPartitions` must be at least 1, normally the count from
-// `mlirSplitPartitionCount`. Partition 0 is written to `base.objectFilePath`
-// and the others to new temporary files. On success, if `result` is not null,
-// its `objectFiles` lists all of them, partition 0 first, and its
-// `ownedTempFiles` the temporary ones, which the caller must delete.
+// `workers` must be at least 1, normally the count from
+// `mlirSplitPartitionCount`. With the object cache off, partition 0 is
+// written to `base.objectFilePath` and the others to new temporary files;
+// with it on, every partition is either a verified private link to its
+// cached object or a scratch file in the store, published once lowered. On
+// success, if `result` is not null, its `objectFiles` lists one object per
+// partition, in unit-id order, and its `ownedTempFiles` those the caller
+// must delete after linking.
 //
 // Once the partitions are built, the operations in `module`'s body are erased
 // on another thread, which is joined before the call returns. The caller must
@@ -98,17 +112,19 @@ unsigned mlirSplitPartitionCount(mlir::ModuleOp module,
 // building the partitions fails is the module left as it was. Its
 // MLIRContext is shared by the partitions and must outlive the call.
 //
-// Returns an error if a declaration or import copy does not carry its
-// owner's `eco-cap-*` attributes, if a temporary file cannot be created, if
-// translating, finishing reachability, creating the target machine or
-// `runEcoBackend` fails for a partition (the error of the lowest-numbered
-// failing partition is returned), if a partition kept an import copy whose
-// owner's prepass deleted the body, which would leave an undefined reference
-// at link time, or if `joinPartitionGcLeafReports` fails. On any
-// error after the partitions are built, the temporary files are removed;
-// `base.objectFilePath` is not.
+// Returns an error if a definition's identity metadata is incomplete, of an
+// unknown version, or names another symbol, if a declaration or import copy
+// does not carry its owner's `eco-cap-*` attributes, if a temporary file
+// cannot be created, if translating, finishing reachability, creating the
+// target machine or `runEcoBackend` fails for a partition (the error of the
+// lowest-numbered failing partition is returned), if a partition kept an
+// import copy whose owner's prepass deleted the body, which would leave an
+// undefined reference at link time, or if `joinPartitionGcLeafReports`
+// fails. The last two checks run over every partition, reused or lowered.
+// On any error after the partitions are built, the temporary files are
+// removed; `base.objectFilePath` is not.
 llvm::Error lowerMlirSplit(mlir::ModuleOp module, const EcoBackendJob &base,
-                           unsigned numPartitions, EcoBackendResult *result);
+                           unsigned workers, EcoBackendResult *result);
 
 // The backend object cache. Objects, their side reports and whole-input
 // manifests live in the verified store `EcoArtifactCache.h` describes, under

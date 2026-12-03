@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 #include "EcoSplit.h"
 #include "EcoArtifactCache.h"
+#include "EcoUnitPlan.h"
 #include "LoweringStats.h"
 
 #include "Passes/EcoCapHoistCore.h"
@@ -357,28 +358,13 @@ const std::string &backendProducerFingerprintImpl() {
     return fp;
 }
 
-// Extracts a stable Elm module prefix from a lowered MLIR symbol name so edits
-// inside one module keep unrelated modules in the same partitions across builds.
-StringRef stableModuleKey(StringRef sym) {
-    if (sym.starts_with("__eco_caf$"))
-        sym = sym.drop_front(10);
-    size_t specPos = sym.find("_$_");
-    if (specPos != StringRef::npos)
-        sym = sym.slice(0, specPos);
-    size_t lastUs = sym.rfind('_');
-    if (lastUs != StringRef::npos && lastUs > 0)
-        return sym.slice(0, lastUs);
-    return sym;
-}
-
-uint64_t fnv1a64(StringRef s) {
-    uint64_t h = 14695981039346656037ULL;
-    for (unsigned char c : s) {
-        h ^= c;
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+// The identity metadata of contract-stable-ids.txt revision 1, on each
+// generated definition.
+constexpr const char *kAttrUnitId = "eco.unit_id";
+constexpr const char *kAttrSymbolId = "eco.symbol_id";
+constexpr const char *kAttrOwner = "eco.owner";
+constexpr const char *kAttrIdentityVersion = "eco.identity_version";
+constexpr const char *kIdentityVersion = "1";
 
 // Returns the store key of partition `mod`'s object: a SHA-256 over the
 // store layout, the producer fingerprint, every job setting a partition
@@ -435,6 +421,12 @@ double secs(Clock::time_point t) {
  * one entry per partition.
  */
 struct SplitPlan {
+    // Which unit policy made the partitions (`EcoUnitPlan.h`), or `lpt`.
+    std::string policy;
+    // Each partition's unit id and LLVM module name.
+    std::vector<std::string> unitIds, moduleNames;
+    // Each partition's function operation count, for scheduling.
+    std::vector<uint64_t> ops;
     std::vector<OwningOpRef<ModuleOp>> mods;
     // Owned functions another partition declares or copies, other than those
     // in `exportsLate`.
@@ -443,17 +435,19 @@ struct SplitPlan {
     std::vector<std::vector<std::string>> exportsLate;
 };
 
-// Builds `N` partitions of `src`, as `EcoSplit.h`'s file comment describes,
-// making `$cap` import copies only when `imports` is set, and leaf import
-// copies of at most `leafMaxOps` ops only when it is above 0. When
-// `soloThreshold` is above 0, every definition of a solo callee in the
-// partitions, owned or copied, gets `function-inline-threshold` set to it.
-// `N` must be at least 1.
-// `src` is not changed. Returns an error if a declaration or copy fails the
-// fact check. With `ECO_MLIR_SPLIT_STATS` set to a value other than empty or
-// `0`, prints a summary of the split to stderr.
-llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports,
-                                          unsigned leafMaxOps,
+// Partitions `src` into its units (`EcoUnitPlan.h`), or with `lpt` into
+// `lptCount` partitions by longest-processing-time scheduling, as
+// `EcoSplit.h`'s file comment describes, making `$cap` import copies only
+// when `imports` is set, and leaf import copies of at most `leafMaxOps` ops
+// only when it is above 0. When `soloThreshold` is above 0, every definition
+// of a solo callee in the partitions, owned or copied, gets
+// `function-inline-threshold` set to it. `lptCount` must be at least 1.
+// `src` is not changed. Returns an error if a definition's identity
+// metadata is inconsistent or a declaration or copy fails the fact check.
+// With `ECO_MLIR_SPLIT_STATS` set to a value other than empty or `0`, prints
+// a summary of the split to stderr.
+llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned lptCount,
+                                          bool imports, unsigned leafMaxOps,
                                           unsigned soloThreshold, bool lpt) {
     auto T0 = Clock::now();
     MLIRContext *ctx = src.getContext();
@@ -475,26 +469,76 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
         }
     });
 
-    // Ownership: stable hash partitioning (decoupled from the object cache
-    // so cache on/off produces identical binaries; `options.splitLpt` forces
-    // LPT). Small/medium modules stay grouped by module prefix; mega-modules
-    // above a fixed 8192-op threshold hash per function name so no single
-    // module creates a straggler partition and edits never flip unrelated
-    // modules across a dynamic threshold.
+    // Ownership: each defined symbol's unit, or with `lpt` its LPT
+    // partition. Neither depends on the object cache, so cache on and off
+    // give identical binaries; units do not depend on the worker count.
     std::vector<int> owner(n, -1);
+    SplitPlan plan;
+    unsigned N = 0;
+    int linkPart = 0;
     if (!lpt) {
-        static constexpr uint64_t kFixedMaxModOps = 8192;
-        llvm::StringMap<uint64_t> modOps;
-        for (uint32_t f : defFns)
-            modOps[stableModuleKey(g.nodes[f].name.getValue())] += cost[f];
-        for (uint32_t f : defFns) {
-            StringRef sym = g.nodes[f].name.getValue();
-            StringRef key = stableModuleKey(sym);
-            uint64_t h = (modOps.lookup(key) > kFixedMaxModOps) ? fnv1a64(sym)
-                                                                : fnv1a64(key);
-            owner[f] = static_cast<int>(h % N);
+        units::PlanInput in;
+        in.symbols.resize(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            units::SymbolFacts &f = in.symbols[i];
+            Operation *op = g.nodes[i].op;
+            f.name = g.nodes[i].name.getValue().str();
+            f.isDef = g.nodes[i].isDef;
+            f.isFunc = g.nodes[i].isFunc;
+            f.cost = cost[i];
+            if (!f.isDef)
+                continue;
+            auto attr = [&](StringRef k) -> std::optional<StringRef> {
+                if (auto a = op->getAttrOfType<StringAttr>(k))
+                    return a.getValue();
+                return std::nullopt;
+            };
+            auto unitId = attr(kAttrUnitId);
+            auto version = attr(kAttrIdentityVersion);
+            if (!unitId && !version)
+                continue;
+            // Identity metadata is all or nothing per definition, and must
+            // name this very symbol (contract-stable-ids.txt revision 1).
+            if (!unitId || !version || *version != kIdentityVersion ||
+                unitId->empty())
+                return llvm::createStringError(
+                    std::errc::invalid_argument,
+                    "EcoSplit: '%s' carries incomplete or unknown identity "
+                    "metadata (%s=%s, %s=%s)",
+                    f.name.c_str(), kAttrUnitId,
+                    unitId ? unitId->str().c_str() : "<none>",
+                    kAttrIdentityVersion,
+                    version ? version->str().c_str() : "<none>");
+            if (auto sid = attr(kAttrSymbolId); sid && *sid != f.name)
+                return llvm::createStringError(
+                    std::errc::invalid_argument,
+                    "EcoSplit: '%s' carries %s '%s'", f.name.c_str(),
+                    kAttrSymbolId, sid->str().c_str());
+            f.unitId = unitId->str();
+            if (auto o = attr(kAttrOwner))
+                f.ownerKey = o->str();
         }
+        in.outBegin = g.outBegin;
+        in.outTarget = g.outTarget;
+        in.extraRoots = g.extraRoots;
+        for (Operation &op : *src.getBody())
+            if (!op.getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName()) &&
+                !isa<LLVM::ModuleFlagsOp>(op))
+                in.hasNonSymbolOps = true;
+        units::UnitPlan up = units::planUnits(in);
+        N = static_cast<unsigned>(up.unitIds.size());
+        if (N == 0) {
+            // Nothing defined at all: one empty link unit keeps the shape.
+            up.unitIds.push_back(units::kLinkUnitId);
+            up.linkUnit = 0;
+            N = 1;
+        }
+        owner = std::move(up.unitOf);
+        linkPart = up.linkUnit;
+        plan.policy = up.policy;
+        plan.unitIds = std::move(up.unitIds);
     } else {
+        N = lptCount;
         std::vector<uint32_t> order = defFns;
         std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
             if (cost[a] != cost[b])
@@ -511,21 +555,33 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
             owner[f] = (int)l.second;
             heap.push({l.first + cost[f], l.second});
         }
-    }
-    // Globals: the owner of their first already-placed referrer in module
-    // order, else 0.
-    for (uint32_t i = 0; i < n; ++i) {
-        if (owner[i] < 0)
-            continue;
-        for (uint32_t e = g.outBegin[i]; e < g.outBegin[i + 1]; ++e) {
-            uint32_t t = g.outTarget[e];
-            if (g.nodes[t].isGlobal && g.nodes[t].isDef && owner[t] < 0)
-                owner[t] = owner[i];
+        // Globals: the owner of their first already-placed referrer in
+        // module order, else 0.
+        for (uint32_t i = 0; i < n; ++i) {
+            if (owner[i] < 0)
+                continue;
+            for (uint32_t e = g.outBegin[i]; e < g.outBegin[i + 1]; ++e) {
+                uint32_t t = g.outTarget[e];
+                if (g.nodes[t].isGlobal && g.nodes[t].isDef && owner[t] < 0)
+                    owner[t] = owner[i];
+            }
         }
+        for (uint32_t i = 0; i < n; ++i)
+            if (g.nodes[i].isDef && owner[i] < 0)
+                owner[i] = 0;
+        plan.policy = "lpt";
+        for (unsigned p = 0; p < N; ++p)
+            plan.unitIds.push_back("eco.lpt:" + std::to_string(p) + "/" +
+                                   std::to_string(N));
     }
-    for (uint32_t i = 0; i < n; ++i)
-        if (g.nodes[i].isDef && owner[i] < 0)
-            owner[i] = 0;
+    // With no link unit, non-symbol operations and their references have no
+    // home; the planner guarantees one whenever such operations exist.
+    const bool hasLink = linkPart >= 0;
+    for (const auto &id : plan.unitIds)
+        plan.moduleNames.push_back(units::unitModuleName(id));
+    plan.ops.assign(N, 0);
+    for (uint32_t i : defFns)
+        plan.ops[owner[i]] += cost[i];
 
     auto isCap = [&](uint32_t i) {
         return g.nodes[i].isFunc && g.nodes[i].isDef &&
@@ -632,10 +688,10 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
                     role[p][t] = 3;
             }
         }
-        if (p == 0)
+        if (hasLink && (int)p == linkPart)
             for (uint32_t t : g.extraRoots)
-                if (role[0][t] == 0)
-                    role[0][t] = 3;
+                if (role[p][t] == 0)
+                    role[p][t] = 3;
     });
 
     // Exports: owned functions some other partition declares or imports
@@ -684,7 +740,6 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
                (StringRef(faultCovered) == "*" || name == faultCovered);
     };
 
-    SplitPlan plan;
     plan.mods.resize(N);
     plan.exports.resize(N);
     plan.exportsLate.resize(N);
@@ -754,7 +809,7 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
                     c.setFlagsAttr(ArrayAttr::get(ctx, flags));
                 }
                 sawFlags = true;
-            } else if (p == 0) {
+            } else if (hasLink && (int)p == linkPart) {
                 b.clone(*op);
             }
         }
@@ -793,7 +848,8 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
         std::ofstream os(path);
         for (uint32_t i : defFns) {
             bool leaf = isGcLeafOp(g.nodes[i].op);
-            os << g.nodes[i].name.getValue().str() << ' ' << owner[i] << ' '
+            os << g.nodes[i].name.getValue().str() << ' '
+               << plan.unitIds[owner[i]] << ' '
                << cost[i] << ' ' << (leaf ? "leaf" : "gc") << ' ';
             bool any = false;
             for (unsigned p = 0; p < N; ++p)
@@ -823,7 +879,8 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
             load[owner[i]] += cost[i];
         uint64_t lmin = *std::min_element(load.begin(), load.end());
         uint64_t lmax = *std::max_element(load.begin(), load.end());
-        llvm::errs() << "[mlir-split] N=" << N << " defined=" << defFns.size()
+        llvm::errs() << "[mlir-split] policy=" << plan.policy << " units=" << N
+                     << " defined=" << defFns.size()
                      << " imports(min/avg/max)=" << imin << "/" << isum / N
                      << "/" << imax << " leafImports(avg/max)=" << lsum / N
                      << "/" << lmax0 << " solo="
@@ -856,7 +913,7 @@ unsigned mlirSplitPartitionCount(ModuleOp module, const EcoBackendJob &job) {
 }
 
 llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
-                           unsigned N, EcoBackendResult *result) {
+                           unsigned workers, EcoBackendResult *result) {
     MLIRContext *ctx = module.getContext();
     // Registered once, before any worker translates concurrently.
     registerBuiltinDialectTranslation(*ctx);
@@ -874,7 +931,7 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
             s = std::make_unique<LoweringStats::Scope>(
                 *base.stats, "  EcoSplit build (parallel clone)");
         auto planOr = buildPartitions(
-            module, N, imports,
+            module, workers, imports,
             useCgu ? base.options.splitImportLeafMaxOps : 0,
             useCgu ? base.options.splitSoloInlineThreshold : 0,
             base.options.splitLpt);
@@ -882,6 +939,7 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
             return planOr.takeError();
         plan = std::move(*planOr);
     }
+    const unsigned N = static_cast<unsigned>(plan.mods.size());
 
     // The source module is no longer needed: destroy its body off the
     // critical path. The partitions are independent clones; attributes and
@@ -910,131 +968,154 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
     std::vector<std::string> errs(N);
     std::vector<std::string> reportLines(N);
     std::atomic<unsigned> failures{0};
-    std::vector<std::thread> threads;
-    threads.reserve(N);
     for (unsigned i = 0; i < N; ++i) {
         info[i].index = i;
         info[i].exports = std::move(plan.exports[i]);
         info[i].exportsLate = std::move(plan.exportsLate[i]);
-        threads.emplace_back([&, i] {
-            setPartitionIndex((int)i);
-            const std::string moduleName = "eco-part-" + std::to_string(i);
-            std::optional<artifact::Key> key;
-            const char *outcome = "uncached";
-            auto T0 = Clock::now();
-            if (store) {
-                key = computePartitionKey(*plan.mods[i], moduleName, base,
-                                          info[i]);
-                if (key) {
-                    auto r = store->lookupObject(*key);
-                    if (auto *hit = std::get_if<artifact::ObjectHit>(&r)) {
-                        if (decodeUnitMeta(hit->payload, moduleName, info[i])) {
-                            paths[i] = hit->path;
-                            ownedTemp[i] = hit->path;
-                            plan.mods[i] = nullptr;
-                            ++cacheHits;
-                            reportLines[i] = moduleName + "\thit\t" +
-                                             key->hex() + "\n";
-                            return;
-                        }
-                        // A verified entry this build cannot read was made
-                        // by another payload format; lower and replace it.
-                        llvm::sys::fs::remove(hit->path);
-                        outcome = "miss-payload";
-                    } else {
-                        const auto &m = std::get<artifact::Miss>(r);
-                        if (m.reason == artifact::MissReason::Rejected)
-                            ++cacheRejected;
-                        outcome = m.reason == artifact::MissReason::Absent
-                                      ? "miss"
-                                      : artifact::missReasonName(m.reason);
-                    }
-                }
-            }
-            if (i == 0 && !store) {
-                paths[i] = base.objectFilePath;
-            } else {
-                std::optional<std::string> scratch;
-                if (store && key)
-                    scratch = store->createScratchFile(moduleName);
-                if (scratch) {
-                    paths[i] = *scratch;
-                } else {
-                    llvm::SmallString<256> p;
-                    if (auto ec = llvm::sys::fs::createTemporaryFile(
-                            "eco-part", "o", p)) {
-                        errs[i] =
-                            "Could not create temp object file: " + ec.message();
-                        ++failures;
+    }
+    // Lowers unit `i` into `paths[i]`, or reuses its cached object.
+    auto lowerUnit = [&](unsigned i) {
+        const std::string &moduleName = plan.moduleNames[i];
+        std::optional<artifact::Key> key;
+        const char *outcome = "uncached";
+        auto T0 = Clock::now();
+        if (store) {
+            key = computePartitionKey(*plan.mods[i], moduleName, base,
+                                      info[i]);
+            if (key) {
+                auto r = store->lookupObject(*key);
+                if (auto *hit = std::get_if<artifact::ObjectHit>(&r)) {
+                    if (decodeUnitMeta(hit->payload, moduleName, info[i])) {
+                        paths[i] = hit->path;
+                        ownedTemp[i] = hit->path;
+                        plan.mods[i] = nullptr;
+                        ++cacheHits;
+                        reportLines[i] = plan.unitIds[i] + "\thit\t" +
+                                         key->hex() + "\t" +
+                                         std::to_string(plan.ops[i]) + "\t" +
+                                         std::to_string(secs(T0)) + "\n";
                         return;
                     }
-                    paths[i] = p.str().str();
+                    // A verified entry this build cannot read was made
+                    // by another payload format; lower and replace it.
+                    llvm::sys::fs::remove(hit->path);
+                    outcome = "miss-payload";
+                } else {
+                    const auto &m = std::get<artifact::Miss>(r);
+                    if (m.reason == artifact::MissReason::Rejected)
+                        ++cacheRejected;
+                    outcome = m.reason == artifact::MissReason::Absent
+                                  ? "miss"
+                                  : artifact::missReasonName(m.reason);
                 }
-                ownedTemp[i] = paths[i];
             }
-            llvm::LLVMContext lctx;
-            std::unique_ptr<llvm::Module> lm;
-            {
-                std::unique_ptr<LoweringStats::Scope> s;
-                if (base.stats)
-                    s = std::make_unique<LoweringStats::Scope>(
-                        *base.stats, "  partition translate (sum over workers)");
-#ifdef ECO_LOWERING_VALIDATION
-                constexpr bool kDisableLLVMVerify = false;
-#else
-                constexpr bool kDisableLLVMVerify = true;
-#endif
-                lm = translateModuleToLLVMIR(*plan.mods[i], lctx, moduleName,
-                                             kDisableLLVMVerify);
-                plan.mods[i] = nullptr; // free this partition's MLIR now
-            }
-            if (!lm) {
-                errs[i] = "translation failed for partition " +
-                          std::to_string(i);
-                ++failures;
-                return;
-            }
-            // The C entry wrapper owns `main`.
-            if (llvm::Function *mf = lm->getFunction("main"))
-                mf->setName("eco_main");
-            if (hasReachabilityStamp(*lm))
-                if (auto err = finishReachability(*lm, {}, /*partition=*/true)) {
-                    errs[i] = llvm::toString(std::move(err));
+        }
+        if (i == 0 && !store) {
+            paths[i] = base.objectFilePath;
+        } else {
+            std::optional<std::string> scratch;
+            if (store && key)
+                scratch = store->createScratchFile(moduleName);
+            if (scratch) {
+                paths[i] = *scratch;
+            } else {
+                llvm::SmallString<256> p;
+                if (auto ec = llvm::sys::fs::createTemporaryFile(
+                        "eco-part", "o", p)) {
+                    errs[i] =
+                        "Could not create temp object file: " + ec.message();
                     ++failures;
                     return;
                 }
-            auto tm = createEcoTargetMachine(*lm,
-                                             static_cast<unsigned>(base.optLevel));
-            if (!tm) {
-                errs[i] = "createEcoTargetMachine failed for partition " +
-                          std::to_string(i);
+                paths[i] = p.str().str();
+            }
+            ownedTemp[i] = paths[i];
+        }
+        llvm::LLVMContext lctx;
+        std::unique_ptr<llvm::Module> lm;
+        {
+            std::unique_ptr<LoweringStats::Scope> s;
+            if (base.stats)
+                s = std::make_unique<LoweringStats::Scope>(
+                    *base.stats, "  partition translate (sum over workers)");
+#ifdef ECO_LOWERING_VALIDATION
+            constexpr bool kDisableLLVMVerify = false;
+#else
+            constexpr bool kDisableLLVMVerify = true;
+#endif
+            lm = translateModuleToLLVMIR(*plan.mods[i], lctx, moduleName,
+                                         kDisableLLVMVerify);
+            plan.mods[i] = nullptr; // free this partition's MLIR now
+        }
+        if (!lm) {
+            errs[i] = "translation failed for partition " +
+                      std::to_string(i);
+            ++failures;
+            return;
+        }
+        // The C entry wrapper owns `main`.
+        if (llvm::Function *mf = lm->getFunction("main"))
+            mf->setName("eco_main");
+        if (hasReachabilityStamp(*lm))
+            if (auto err = finishReachability(*lm, {}, /*partition=*/true)) {
+                errs[i] = llvm::toString(std::move(err));
                 ++failures;
                 return;
             }
-            EcoBackendJob job = base;
-            job.tm = tm.get();
-            job.objectFilePath = paths[i];
-            job.splitEligible = true; // keeps the parallel tier
-            job.splitCodegen = 1;     // ... but never split again
-            job.partition = &info[i];
-            EcoBackendResult r;
-            if (auto err = runEcoBackend(*lm, job, &r)) {
-                errs[i] = "partition " + std::to_string(i) + ": " +
-                          llvm::toString(std::move(err));
-                ++failures;
-                return;
+        auto tm = createEcoTargetMachine(*lm,
+                                         static_cast<unsigned>(base.optLevel));
+        if (!tm) {
+            errs[i] = "createEcoTargetMachine failed for partition " +
+                      std::to_string(i);
+            ++failures;
+            return;
+        }
+        EcoBackendJob job = base;
+        job.tm = tm.get();
+        job.objectFilePath = paths[i];
+        job.splitEligible = true; // keeps the parallel tier
+        job.splitCodegen = 1;     // ... but never split again
+        job.partition = &info[i];
+        EcoBackendResult r;
+        if (auto err = runEcoBackend(*lm, job, &r)) {
+            errs[i] = "partition " + std::to_string(i) + ": " +
+                      llvm::toString(std::move(err));
+            ++failures;
+            return;
+        }
+        // Published as soon as it is lowered (doc 11 §4.2): the key
+        // covers everything the object depends on, so it is valid even
+        // if another partition or the link fails.
+        if (store && key)
+            store->publishObject(*key, paths[i],
+                                 encodeUnitMeta(moduleName, info[i]));
+        reportLines[i] = plan.unitIds[i] + "\t" + outcome + "\t" +
+                         (key ? key->hex() : std::string("-")) + "\t" +
+                         std::to_string(plan.ops[i]) + "\t" +
+                         std::to_string(secs(T0)) + "\n";
+    };
+    // A bounded pool: units are many, workers are `workers`. Each worker
+    // takes the next unit, largest first, so the biggest units do not
+    // straggle at the end. Which worker lowers a unit never affects its
+    // bytes.
+    std::vector<unsigned> order(N);
+    for (unsigned i = 0; i < N; ++i)
+        order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](unsigned a, unsigned b) {
+        return plan.ops[a] > plan.ops[b];
+    });
+    std::atomic<unsigned> next{0};
+    const unsigned poolSize = std::max(1u, std::min(workers, N));
+    std::vector<std::thread> threads;
+    threads.reserve(poolSize);
+    for (unsigned w = 0; w < poolSize; ++w)
+        threads.emplace_back([&] {
+            for (unsigned k; (k = next.fetch_add(1)) < N;) {
+                setPartitionIndex((int)order[k]);
+                lowerUnit(order[k]);
             }
-            // Published as soon as it is lowered (doc 11 §4.2): the key
-            // covers everything the object depends on, so it is valid even
-            // if another partition or the link fails.
-            if (store && key)
-                store->publishObject(*key, paths[i],
-                                     encodeUnitMeta(moduleName, info[i]));
-            reportLines[i] = moduleName + "\t" + outcome + "\t" +
-                             (key ? key->hex() : std::string("-")) + "\t" +
-                             std::to_string(secs(T0)) + "\n";
+            setPartitionIndex(-1);
         });
-    }
     {
         std::unique_ptr<LoweringStats::Scope> s;
         if (base.stats)
@@ -1077,6 +1158,17 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
     if (auto err = checkPartitionReports(info)) {
         removeOwned();
         return err;
+    }
+    if (::getenv("ECO_REPORT_OBJ_CACHE")) {
+        // What the checks ran over, so a test can see that reused side
+        // reports equal freshly computed ones.
+        std::string all;
+        for (unsigned i = 0; i < N; ++i)
+            all += plan.unitIds[i] + "\n" + encodeUnitMeta(plan.moduleNames[i], info[i]);
+        reportObjCache("checks\t" + std::to_string(N) + "\t" +
+                       std::to_string(cacheHits.load()) + "\t" +
+                       artifact::Key::sha256Of(all).hex() + "\t" + plan.policy +
+                       "\n");
     }
     if (store)
         store->prune();

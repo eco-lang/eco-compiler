@@ -784,17 +784,24 @@ PruneReport Store::prune(bool force) {
             ++rep.leasesRemoved;
         }
 
-    // The PR #32 flat layout and earlier versioned layouts.
+    // The PR #32 flat layout and earlier versioned layouts, once they are
+    // older than the grace period: a compiler of the old version may still
+    // be sharing the directory and linking what it just looked up.
+    auto oldEnough = [&](const std::string &p) {
+        fs::file_status st;
+        return !fs::status(p, st) &&
+               now - st.getLastModificationTime() > opts_.orphanGrace;
+    };
     for (const auto &name : listDir(opts_.root)) {
         std::string p = join(opts_.root, name);
         if (isLegacyName(name)) {
-            if (!fs::remove(p))
+            if (oldEnough(p) && !fs::remove(p))
                 ++rep.legacyRemoved;
         } else if (name.size() > 1 && name[0] == 'v' &&
                    isDigits(StringRef(name).drop_front())) {
             unsigned v = 0;
             if (!StringRef(name).drop_front().getAsInteger(10, v) &&
-                v < kLayoutVersion && fs::is_directory(p)) {
+                v < kLayoutVersion && fs::is_directory(p) && oldEnough(p)) {
                 removeLayout(p);
                 ++rep.legacyRemoved;
             }
