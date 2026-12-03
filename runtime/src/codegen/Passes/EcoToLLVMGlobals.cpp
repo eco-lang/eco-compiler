@@ -69,13 +69,16 @@ struct GlobalOpLowering : public OpConversionPattern<GlobalOp> {
 
         auto zeroAttr = rewriter.getI64IntegerAttr(0);
 
-        rewriter.replaceOpWithNewOp<LLVM::GlobalOp>(
-            op,
-            i64Ty,
-            /*isConstant=*/false,
-            LLVM::Linkage::Internal,
-            op.getSymName(),
-            zeroAttr);
+        auto global = LLVM::GlobalOp::create(rewriter, op.getLoc(), i64Ty,
+            /*isConstant=*/false, LLVM::Linkage::Internal, op.getSymName(), zeroAttr);
+        // Preserve explicit frontend ownership when replacing a CAF slot.
+        for (StringRef key : {"eco.unit_id", "eco.symbol_id", "eco.owner", "eco.module",
+                              "eco.package", "eco.identity_version"}) {
+            if (auto attr = op->getAttr(key)) {
+                global->setAttr(key, attr);
+            }
+        }
+        rewriter.eraseOp(op);
 
         return success();
     }

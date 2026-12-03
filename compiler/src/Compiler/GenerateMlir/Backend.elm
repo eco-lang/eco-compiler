@@ -150,6 +150,7 @@ buildContext ecoConfig monoGraph0 =
                 (buildNullWordBySpec repr.nullable nodes)
     in
     Ctx.initContext registry signatures ctorShapes
+        |> Ctx.withIdentityGraph monoGraph0
         |> Ctx.withInlineBodies (MonoInlineSimplify.buildBodyLookup monoGraph0)
         |> Ctx.withEcoConfig ecoConfig
         |> Ctx.withFlagsSchema flagsSchema
