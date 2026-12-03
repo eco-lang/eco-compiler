@@ -15,18 +15,18 @@ module {
 
     // Allocate buffer and write
     %size = arith.constant 8 : i32
-    %buffer, %cursor0 = eco.span.alloc bytes %size : i32 -> !eco.value, !eco.span.cursor<u8>
+    %buffer, %cursor0 = eco.span.alloc %size : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
 
-    %cursor1 = eco.string.utf8_encode %cursor0, %str : (!eco.value) -> !eco.span.cursor<u8>
+    %cursor1 = eco.string.utf8_encode %cursor0, %str : (!eco.value) -> !eco.span.cursor<bytes, u8>
 
     // Read back first byte (0xC3 = 195)
-    %read_cursor0 = eco.span.cursor bytes %buffer : !eco.value -> !eco.span.cursor<u8>
-    %r1, %read_cursor1 = eco.span.read %read_cursor0 : i64, !eco.span.cursor<u8>
+    %read_cursor0 = eco.span.cursor %buffer : !eco.value -> !eco.span.cursor<bytes, u8>
+    %r1, %read_cursor1 = eco.span.read %buffer, %read_cursor0 : i64, !eco.span.cursor<bytes, u8>
     eco.dbg %r1 : i64
     // CHECK: 195
 
     // Read second byte (0xA9 = 169)
-    %r2, %read_cursor2 = eco.span.read %read_cursor1 : i64, !eco.span.cursor<u8>
+    %r2, %read_cursor2 = eco.span.read %buffer, %read_cursor1 : i64, !eco.span.cursor<bytes, u8>
     eco.dbg %r2 : i64
     // CHECK: 169
 

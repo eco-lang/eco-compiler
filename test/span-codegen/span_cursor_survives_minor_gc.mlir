@@ -1,6 +1,6 @@
 // RUN: %ecoc %s -emit=jit 2>&1 | %FileCheck %s
 //
-// SD-22 (plans/review-bug-list-fixes.md): a !eco.span.cursor<u8> is a pair of RAW pointers into the
+// SD-22 (plans/review-bug-list-fixes.md): a !eco.span.cursor<bytes, u8> is a pair of RAW pointers into the
 // ByteBuffer body ({ptr, end}, BFOPS_025). A buffer under the 8 KiB large-
 // object threshold is allocated in the nursery (allocByteBufferBlank), and
 // fused code allocates while a cursor is live: every cons cell of a fused
@@ -48,12 +48,12 @@ module {
 
   func.func @fill_ee() -> !eco.value {
     %n = arith.constant 16 : i32
-    %b, %c0 = eco.span.alloc bytes %n : i32 -> !eco.value, !eco.span.cursor<u8>
+    %b, %c0 = eco.span.alloc %n : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
     %v = arith.constant 4008636142 : i64
-    %c1 = eco.span.write_scalar %c0, %v u32 (le) : i64 -> !eco.span.cursor<u8>
-    %c2 = eco.span.write_scalar %c1, %v u32 (le) : i64 -> !eco.span.cursor<u8>
-    %c3 = eco.span.write_scalar %c2, %v u32 (le) : i64 -> !eco.span.cursor<u8>
-    %c4 = eco.span.write_scalar %c3, %v u32 (le) : i64 -> !eco.span.cursor<u8>
+    %c1 = eco.span.write_scalar %b, %c0, %v u32 (le) : i64 -> !eco.span.cursor<bytes, u8>
+    %c2 = eco.span.write_scalar %b, %c1, %v u32 (le) : i64 -> !eco.span.cursor<bytes, u8>
+    %c3 = eco.span.write_scalar %b, %c2, %v u32 (le) : i64 -> !eco.span.cursor<bytes, u8>
+    %c4 = eco.span.write_scalar %b, %c3, %v u32 (le) : i64 -> !eco.span.cursor<bytes, u8>
     return %b : !eco.value
   }
 
@@ -77,18 +77,18 @@ module {
     %nfill = arith.constant 256 : i64
     // ---- A/B: decoder cursor across a minor GC ----
     %size = arith.constant 16 : i32
-    %buf, %w0 = eco.span.alloc bytes %size : i32 -> !eco.value, !eco.span.cursor<u8>
+    %buf, %w0 = eco.span.alloc %size : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
     %v11 = arith.constant 17 : i64
     %v22 = arith.constant 34 : i64
     %v33 = arith.constant 51 : i64
     %v44 = arith.constant 68 : i64
-    %w1 = eco.span.write %w0, %v11 : !eco.span.cursor<u8>
-    %w2 = eco.span.write %w1, %v22 : !eco.span.cursor<u8>
-    %w3 = eco.span.write %w2, %v33 : !eco.span.cursor<u8>
-    %w4 = eco.span.write %w3, %v44 : !eco.span.cursor<u8>
+    %w1 = eco.span.write %buf, %w0, %v11 : i64, !eco.span.cursor<bytes, u8>
+    %w2 = eco.span.write %buf, %w1, %v22 : i64, !eco.span.cursor<bytes, u8>
+    %w3 = eco.span.write %buf, %w2, %v33 : i64, !eco.span.cursor<bytes, u8>
+    %w4 = eco.span.write %buf, %w3, %v44 : i64, !eco.span.cursor<bytes, u8>
 
-    %r0 = eco.span.cursor bytes %buf : !eco.value -> !eco.span.cursor<u8>
-    %rb0 = eco.span.cursor bytes %buf : !eco.value -> !eco.span.cursor<u8>
+    %r0 = eco.span.cursor %buf : !eco.value -> !eco.span.cursor<bytes, u8>
+    %rb0 = eco.span.cursor %buf : !eco.value -> !eco.span.cursor<bytes, u8>
 
     // A GC point inside fused code (a cons cell, a read.bytes buffer, ...).
     // Two minors: under the region nursery (HEAP_069) one is enough for the
@@ -102,10 +102,10 @@ module {
     %f4 = func.call @fill_ee() : () -> !eco.value
     %fn1 = func.call @fill_n(%nfill) : (i64) -> i64
 
-    %a1, %r1 = eco.span.read %r0 : i64, !eco.span.cursor<u8>
-    %a2, %r2 = eco.span.read %r1 : i64, !eco.span.cursor<u8>
-    %a3, %r3 = eco.span.read %r2 : i64, !eco.span.cursor<u8>
-    %a4, %r4 = eco.span.read %r3 : i64, !eco.span.cursor<u8>
+    %a1, %r1 = eco.span.read %buf, %r0 : i64, !eco.span.cursor<bytes, u8>
+    %a2, %r2 = eco.span.read %buf, %r1 : i64, !eco.span.cursor<bytes, u8>
+    %a3, %r3 = eco.span.read %buf, %r2 : i64, !eco.span.cursor<bytes, u8>
+    %a4, %r4 = eco.span.read %buf, %r3 : i64, !eco.span.cursor<bytes, u8>
     %base2 = arith.constant 2000 : i64
     %p1 = arith.addi %base2, %a1 : i64
     %p2 = arith.addi %base2, %a2 : i64
@@ -117,22 +117,22 @@ module {
     eco.dbg %p4 : i64
 
     %four = arith.constant 4 : i32
-    %copied, %rb1 = eco.span.extract bytes %rb0, %four : !eco.value, !eco.span.cursor<u8>
-    %cc0 = eco.span.cursor bytes %copied : !eco.value -> !eco.span.cursor<u8>
-    %b1, %cc1 = eco.span.read %cc0 : i64, !eco.span.cursor<u8>
+    %copied, %rb1 = eco.span.extract %buf, %rb0, %four : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
+    %cc0 = eco.span.cursor %copied : !eco.value -> !eco.span.cursor<bytes, u8>
+    %b1, %cc1 = eco.span.read %copied, %cc0 : i64, !eco.span.cursor<bytes, u8>
     %base3 = arith.constant 3000 : i64
     %q1 = arith.addi %base3, %b1 : i64
     eco.dbg %q1 : i64
 
     // ---- C: encoder cursor across a minor GC ----
     %esize = arith.constant 16 : i32
-    %ebuf, %e0 = eco.span.alloc bytes %esize : i32 -> !eco.value, !eco.span.cursor<u8>
+    %ebuf, %e0 = eco.span.alloc %esize : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
     %va1 = arith.constant 161 : i64
     %va2 = arith.constant 162 : i64
     %va3 = arith.constant 163 : i64
     %va4 = arith.constant 164 : i64
-    %e1 = eco.span.write %e0, %va1 : !eco.span.cursor<u8>
-    %e2 = eco.span.write %e1, %va2 : !eco.span.cursor<u8>
+    %e1 = eco.span.write %ebuf, %e0, %va1 : i64, !eco.span.cursor<bytes, u8>
+    %e2 = eco.span.write %ebuf, %e1, %va2 : i64, !eco.span.cursor<bytes, u8>
 
     // A GC point between two writes of a fused encoder (an allocating
     // value expression compiled after eco.span.alloc).
@@ -142,14 +142,14 @@ module {
     %g2 = func.call @fill_ee() : () -> !eco.value
     %fn2 = func.call @fill_n(%nfill) : (i64) -> i64
 
-    %e3 = eco.span.write %e2, %va3 : !eco.span.cursor<u8>
-    %e4 = eco.span.write %e3, %va4 : !eco.span.cursor<u8>
+    %e3 = eco.span.write %ebuf, %e2, %va3 : i64, !eco.span.cursor<bytes, u8>
+    %e4 = eco.span.write %ebuf, %e3, %va4 : i64, !eco.span.cursor<bytes, u8>
 
-    %d0 = eco.span.cursor bytes %ebuf : !eco.value -> !eco.span.cursor<u8>
-    %x1, %d1 = eco.span.read %d0 : i64, !eco.span.cursor<u8>
-    %x2, %d2 = eco.span.read %d1 : i64, !eco.span.cursor<u8>
-    %x3, %d3 = eco.span.read %d2 : i64, !eco.span.cursor<u8>
-    %x4, %d4 = eco.span.read %d3 : i64, !eco.span.cursor<u8>
+    %d0 = eco.span.cursor %ebuf : !eco.value -> !eco.span.cursor<bytes, u8>
+    %x1, %d1 = eco.span.read %ebuf, %d0 : i64, !eco.span.cursor<bytes, u8>
+    %x2, %d2 = eco.span.read %ebuf, %d1 : i64, !eco.span.cursor<bytes, u8>
+    %x3, %d3 = eco.span.read %ebuf, %d2 : i64, !eco.span.cursor<bytes, u8>
+    %x4, %d4 = eco.span.read %ebuf, %d3 : i64, !eco.span.cursor<bytes, u8>
     %base4 = arith.constant 4000 : i64
     %y1 = arith.addi %base4, %x1 : i64
     %y2 = arith.addi %base4, %x2 : i64

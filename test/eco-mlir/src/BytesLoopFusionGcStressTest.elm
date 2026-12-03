@@ -32,7 +32,7 @@ the decode loop was fused.
 -}
 
 -- CHECK: BytesLoopFusionGcStressTest: "mismatches=0 total=8000000"
--- CHECK-MLIR: eco.span.cursor bytes
+-- CHECK-MLIR: eco.span.cursor %{{.*}}!eco.span.cursor<bytes, u8>
 -- CHECK-MLIR: eco.span.read %
 
 import Bytes exposing (Bytes)

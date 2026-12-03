@@ -18,7 +18,7 @@ module {
     return %r : !eco.value
   }
   func.func @map_alloc(%f: !eco.value, %arr: !eco.value) -> !eco.value {
-    %r = "eco.array.template"(%f, %arr) {kind = 0 : i64, num_args = 1 : i64, elem_kind = 0 : i64, result_kind = 0 : i64, callee = @bang} : (!eco.value, !eco.value) -> !eco.value
+    %r = "eco.array.map"(%f, %arr) {elem_kind = 0 : i64, result_kind = 0 : i64, callee = @bang} : (!eco.value, !eco.value) -> !eco.value
     return %r : !eco.value
   }
   func.func @main() -> i64 {

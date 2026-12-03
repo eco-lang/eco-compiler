@@ -6,18 +6,18 @@ module {
   func.func @main() -> i64 {
     // Create buffer with ASCII UTF-8 bytes "Hi"
     %size = arith.constant 8 : i32
-    %buffer, %cursor0 = eco.span.alloc bytes %size : i32 -> !eco.value, !eco.span.cursor<u8>
+    %buffer, %cursor0 = eco.span.alloc %size : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
 
     // Write "Hi" as UTF-8 bytes (ASCII)
     %h = arith.constant 72 : i64   // 'H'
-    %cursor1 = eco.span.write %cursor0, %h : !eco.span.cursor<u8>
+    %cursor1 = eco.span.write %buffer, %cursor0, %h : i64, !eco.span.cursor<bytes, u8>
     %i = arith.constant 105 : i64  // 'i'
-    %cursor2 = eco.span.write %cursor1, %i : !eco.span.cursor<u8>
+    %cursor2 = eco.span.write %buffer, %cursor1, %i : i64, !eco.span.cursor<bytes, u8>
 
     // Read 2 bytes as UTF-8
-    %read_cursor0 = eco.span.cursor bytes %buffer : !eco.value -> !eco.span.cursor<u8>
+    %read_cursor0 = eco.span.cursor %buffer : !eco.value -> !eco.span.cursor<bytes, u8>
     %len = arith.constant 2 : i32
-    %string, %read_cursor1, %ok = eco.string.utf8_decode %read_cursor0, %len : !eco.value, !eco.span.cursor<u8>, i1
+    %string, %read_cursor1, %ok = eco.string.utf8_decode %read_cursor0, %len : !eco.value, !eco.span.cursor<bytes, u8>, i1
 
     // Verify ok flag
     %ok_int = arith.extui %ok : i1 to i64

@@ -13,17 +13,17 @@
 module {
   func.func @main() -> i64 {
     %size = arith.constant 16 : i32
-    %buffer, %unused = eco.span.alloc bytes %size : i32 -> !eco.value, !eco.span.cursor<u8>
-    %cursor = eco.span.cursor bytes %buffer : !eco.value -> !eco.span.cursor<u8>
+    %buffer, %unused = eco.span.alloc %size : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
+    %cursor = eco.span.cursor %buffer : !eco.value -> !eco.span.cursor<bytes, u8>
 
     %huge = arith.constant 4294967300 : i64
     %four = arith.constant 4 : i64
     %sixteen = arith.constant 16 : i64
     %seventeen = arith.constant 17 : i64
-    %ok0 = eco.span.require %cursor, %huge : !eco.span.cursor<u8>, i64
-    %ok1 = eco.span.require %cursor, %four : !eco.span.cursor<u8>, i64
-    %ok2 = eco.span.require %cursor, %sixteen : !eco.span.cursor<u8>, i64
-    %ok3 = eco.span.require %cursor, %seventeen : !eco.span.cursor<u8>, i64
+    %ok0 = eco.span.require %cursor, %huge : !eco.span.cursor<bytes, u8>, i64
+    %ok1 = eco.span.require %cursor, %four : !eco.span.cursor<bytes, u8>, i64
+    %ok2 = eco.span.require %cursor, %sixteen : !eco.span.cursor<bytes, u8>, i64
+    %ok3 = eco.span.require %cursor, %seventeen : !eco.span.cursor<bytes, u8>, i64
     %i0 = arith.extui %ok0 : i1 to i64
     %i1 = arith.extui %ok1 : i1 to i64
     %i2 = arith.extui %ok2 : i1 to i64

@@ -18,13 +18,10 @@ HEAP_032) and one for u16, selected once at entry. It never has one body per for
 ## Scope
 
 **In:**
-- **Span ops:**
-  - the u16 width;
-  - `eco.span.view {string}`, returning the width as well as the span;
-  - `eco.span.for_each` over ropes (the `forEachSegmentEx` walk);
-  - `eco.span.find` (the SIMD search, `forEachUnitMatch`) and `eco.span.compare` (`memcmp`).
-- **A code-point read** over a u8 or u16 span, handling surrogate pairs in u16. This is either a
-  `read` mode or an `eco.string.code_point` op; decide in P1.
+- **Span ops: the `string` family of the unified vocabulary** (`design_docs/span-fusion.md` §3.3a; see
+  §Span vocabulary below). No String-only access ops beyond the three §3.3a allows.
+- **A code-point read and write:** `eco.span.read_char` / `write_char` (decided 2026-12-03, §3.3a), handling
+  surrogate pairs in u16.
 - **The String builder:** `eco.span.alloc {ElmString | StringUtf8Leaf}`. It starts as ASCII, widens to
   u16 on the first non-ASCII code point, and writes the hash slot state at `finish` (HEAP_088).
 - **Templates:**
@@ -44,18 +41,39 @@ HEAP_032) and one for u16, selected once at entry. It never has one body per for
 - a Latin-1 or other new String form (design §6);
 - the rope-building policy and the thresholds in `AllocatorCommon.hpp`.
 
+## Span vocabulary (2026-12-03)
+
+This plan fills the `string` cells of the op × family matrix in `design_docs/span-fusion.md` §3.3a; it needs
+plan 03's follow-up step A (the cursor type carries the family, access ops take `%buf`) done first.
+
+- **Cursor:** `!eco.span.cursor<string, u8>` for the all-ASCII UTF-8 forms (HEAP_032) and
+  `!eco.span.cursor<string, u16>` for the others; the index representation `{i64, i64}` with a resolved base
+  (SPAN_004, SPAN_007), since a String body is a movable heap object.
+- **Width query:** `%isU16 = eco.span.width %v` (string only, the one place the width is decided at run time),
+  selecting the template's u8 or u16 body once at entry. This replaces the `eco.span.view {string}` of the
+  original sketch: a template branches on the width and then makes its cursor. A rope reports its segments'
+  widths through `for_each`.
+- **Generic ops, string cells:** `cursor`, `length`, `alloc` (`ElmString` or `StringUtf8Leaf`), `finish` (the hash
+  slot state, HEAP_088), `require`, `index` / `remaining` / `advance`, `read` / `write`, `load` / `store`
+  (`published` for a String that is not a builder), `copy`, `extract` (`String.slice`, `left`, `right`),
+  `fill` (`repeat`, `pad*`), `find`, `compare`, `for_each` over ropes (`forEachSegmentEx`, `reverse` for
+  `foldr`).
+- **String-specific (§3.3a):** `read_char` / `write_char` and `width`.
+- Tests: the span-codegen matrix fixtures gain a `string` row (each op, both widths, a slice at a non-zero
+  offset, a rope walked forward and backward, a GC between accesses).
+
 ## Phases
 
 ### P1. u16 spans and the String view
 
-- **`eco.span.view {string}`** over the six forms:
+- **`eco.span.width` and `eco.span.cursor` over the six forms** (§Span vocabulary):
   - leaf, large header and slice give u16;
   - UTF-8 leaf and UTF-8 view give u8;
-  - for a rope the view reports "not one span", and the template uses `for_each` or flattens.
+  - a rope is walked with `for_each` (or flattened), each segment with its own width.
 - **Fixtures** over every form, including slices at non-zero offsets and UTF-8 views over each kind
   of base.
-- **The code-point read.** Decide its shape. Add fixtures for surrogate pairs and for a lone surrogate
-  (Elm `String` may hold one in UTF-16).
+- **`read_char` / `write_char`.** Fixtures for surrogate pairs and for a lone surrogate (Elm `String` may
+  hold one in UTF-16).
 
 ### P2. Search and compare
 

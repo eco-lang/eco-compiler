@@ -8,44 +8,44 @@ module {
     // Group 1: count=2, items [1, 2]
     // Group 2: count=3, items [3, 4, 5]
     %size = arith.constant 32 : i32
-    %buffer, %c0 = eco.span.alloc bytes %size : i32 -> !eco.value, !eco.span.cursor<u8>
+    %buffer, %c0 = eco.span.alloc %size : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
 
     // Outer count = 2 (two groups)
     %outer_count = arith.constant 2 : i64
-    %c1 = eco.span.write_scalar %c0, %outer_count u32 (le) : i64 -> !eco.span.cursor<u8>
+    %c1 = eco.span.write_scalar %buffer, %c0, %outer_count u32 (le) : i64 -> !eco.span.cursor<bytes, u8>
 
     // Group 1: count=2, items [1, 2]
     %g1_count = arith.constant 2 : i64
-    %c2 = eco.span.write_scalar %c1, %g1_count u32 (le) : i64 -> !eco.span.cursor<u8>
+    %c2 = eco.span.write_scalar %buffer, %c1, %g1_count u32 (le) : i64 -> !eco.span.cursor<bytes, u8>
     %g1_v1 = arith.constant 1 : i64
-    %c3 = eco.span.write %c2, %g1_v1 : !eco.span.cursor<u8>
+    %c3 = eco.span.write %buffer, %c2, %g1_v1 : i64, !eco.span.cursor<bytes, u8>
     %g1_v2 = arith.constant 2 : i64
-    %c4 = eco.span.write %c3, %g1_v2 : !eco.span.cursor<u8>
+    %c4 = eco.span.write %buffer, %c3, %g1_v2 : i64, !eco.span.cursor<bytes, u8>
 
     // Group 2: count=3, items [3, 4, 5]
     %g2_count = arith.constant 3 : i64
-    %c5 = eco.span.write_scalar %c4, %g2_count u32 (le) : i64 -> !eco.span.cursor<u8>
+    %c5 = eco.span.write_scalar %buffer, %c4, %g2_count u32 (le) : i64 -> !eco.span.cursor<bytes, u8>
     %g2_v1 = arith.constant 3 : i64
-    %c6 = eco.span.write %c5, %g2_v1 : !eco.span.cursor<u8>
+    %c6 = eco.span.write %buffer, %c5, %g2_v1 : i64, !eco.span.cursor<bytes, u8>
     %g2_v2 = arith.constant 4 : i64
-    %c7 = eco.span.write %c6, %g2_v2 : !eco.span.cursor<u8>
+    %c7 = eco.span.write %buffer, %c6, %g2_v2 : i64, !eco.span.cursor<bytes, u8>
     %g2_v3 = arith.constant 5 : i64
-    %c8 = eco.span.write %c7, %g2_v3 : !eco.span.cursor<u8>
+    %c8 = eco.span.write %buffer, %c7, %g2_v3 : i64, !eco.span.cursor<bytes, u8>
 
     // Read back
-    %rc0 = eco.span.cursor bytes %buffer : !eco.value -> !eco.span.cursor<u8>
-    %r_outer, %rc1 = eco.span.read_scalar %rc0 u32 (le) : i64, !eco.span.cursor<u8>
+    %rc0 = eco.span.cursor %buffer : !eco.value -> !eco.span.cursor<bytes, u8>
+    %r_outer, %rc1 = eco.span.read_scalar %buffer, %rc0 u32 (le) : i64, !eco.span.cursor<bytes, u8>
 
     // Group 1
-    %r_g1_count, %rc2 = eco.span.read_scalar %rc1 u32 (le) : i64, !eco.span.cursor<u8>
-    %r_g1_v1, %rc3 = eco.span.read %rc2 : i64, !eco.span.cursor<u8>
-    %r_g1_v2, %rc4 = eco.span.read %rc3 : i64, !eco.span.cursor<u8>
+    %r_g1_count, %rc2 = eco.span.read_scalar %buffer, %rc1 u32 (le) : i64, !eco.span.cursor<bytes, u8>
+    %r_g1_v1, %rc3 = eco.span.read %buffer, %rc2 : i64, !eco.span.cursor<bytes, u8>
+    %r_g1_v2, %rc4 = eco.span.read %buffer, %rc3 : i64, !eco.span.cursor<bytes, u8>
 
     // Group 2
-    %r_g2_count, %rc5 = eco.span.read_scalar %rc4 u32 (le) : i64, !eco.span.cursor<u8>
-    %r_g2_v1, %rc6 = eco.span.read %rc5 : i64, !eco.span.cursor<u8>
-    %r_g2_v2, %rc7 = eco.span.read %rc6 : i64, !eco.span.cursor<u8>
-    %r_g2_v3, %rc8 = eco.span.read %rc7 : i64, !eco.span.cursor<u8>
+    %r_g2_count, %rc5 = eco.span.read_scalar %buffer, %rc4 u32 (le) : i64, !eco.span.cursor<bytes, u8>
+    %r_g2_v1, %rc6 = eco.span.read %buffer, %rc5 : i64, !eco.span.cursor<bytes, u8>
+    %r_g2_v2, %rc7 = eco.span.read %buffer, %rc6 : i64, !eco.span.cursor<bytes, u8>
+    %r_g2_v3, %rc8 = eco.span.read %buffer, %rc7 : i64, !eco.span.cursor<bytes, u8>
 
     eco.dbg %r_outer : i64
     // CHECK: 2

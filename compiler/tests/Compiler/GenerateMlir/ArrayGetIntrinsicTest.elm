@@ -1,7 +1,8 @@
 module Compiler.GenerateMlir.ArrayGetIntrinsicTest exposing (suite)
 
 {-| Tests that a call of elm/core's `Elm.JsArray.unsafeGet` alias on a `JsArray Int`
-is emitted as the inline `eco.array.get`, not as a call of the alias's shared
+is emitted as an inline `eco.span.load` over an `!eco.span.cursor<array, int>` (the
+`eco.array.get` of before plans/eco-span-03 follow-up 2), not as a call of the alias's shared
 specialization and the boxing kernel (plans/constructor-representation-followups.md
 F5b, `Expr.coreIntrinsicHome`).
 
@@ -31,7 +32,7 @@ import TestLogic.TestPipeline as Pipeline
 suite : Test
 suite =
     describe "Compiler.GenerateMlir: Elm.JsArray alias calls reach the JsArray intrinsics"
-        [ test "JsArray.unsafeGet on a JsArray Int is an inline eco.array.get" <|
+        [ test "JsArray.unsafeGet on a JsArray Int is an inline eco.span.load" <|
             \_ ->
                 case Pipeline.runToMlirWith noPostMonoInline program of
                     Err msg ->
@@ -39,7 +40,8 @@ suite =
 
                     Ok { mlirOutput } ->
                         Expect.all
-                            [ \out -> String.contains "eco.array.get" out |> Expect.equal True
+                            [ \out -> String.contains "eco.span.load" out |> Expect.equal True
+                            , \out -> String.contains "eco.span.cursor<array, int>" out |> Expect.equal True
                             , \out -> String.contains "Elm_Kernel_JsArray_unsafeGet_Int" out |> Expect.equal False
                             ]
                             mlirOutput

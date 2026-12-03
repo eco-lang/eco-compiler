@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-03
-remaining: "P2.4 (the unknown-callback guard hoisted to loop entry) not built, by the decision in §Implementation; the full gate and the heap-validate gate are owed."
+remaining: "P2.4 (the unknown-callback guard hoisted to loop entry) not built, by the decision in §Implementation; the full gate and the heap-validate gate are owed for the plan and both follow-ups."
 ---
 
 # eco.span 03: JsArray on spans, and the callback tiers
@@ -526,3 +526,117 @@ Adversarial review against the code. Corrected:
 - Kind check: reuse `eco_array_check_kind`, exempt length 0; the Goal now cites HEAP_046, not REP_HEAP_002.
 - `EcoListTemplate` is gated on list chunks: new pass (D5).
 - Invariant amendments listed; "Done when" restated so it is not true by construction.
+
+## Follow-up: one template op per kernel (agreed 2026-12-03)
+
+Replace `eco.array.template` and its `kind` / `num_args` attributes with one op per kernel, following
+`eco.list.map`: `eco.array.map`, `eco.array.indexed_map`, `eco.array.initialize`, `eco.array.foldl` and
+`eco.array.foldr`. Each has named operands (`map`: array; `indexed_map`: offset, array; `initialize`: size,
+offset; `foldl`/`foldr`: accumulator, array), then the callee's captures, and the same `elem_kind`,
+`result_kind` and optional `callee`, so each verifier checks only its own operands.
+
+1. `Ops.td`: the five ops, sharing the description; delete `Eco_ArrayTemplateOp`.
+2. `EcoOps.cpp`: one verifier per op (operand types, the fold's accumulator against `result_kind`, no captures
+   without `callee`).
+3. `Passes/EcoSpanTemplate.cpp`: walk the five ops and dispatch by op type instead of `kind`; the census line
+   keeps its per-kernel names.
+4. `GenerateMlir/Expr.elm` (`generateArrayTemplateOp`): emit the op for the kernel by name; drop `kind` and
+   `num_args`.
+5. Fixtures and tests: `test/span-codegen/span_array_template.mlir`, `array_map_int_fold.mlir`,
+   `array_map_alloc_keeps_statepoint.mlir`, and the `CHECK-MLIR` lines of
+   `test/eco-mlir/src/ArrayTemplateTiersTest.elm`.
+6. Docs: SPAN_006 and SPAN_008 in `design_docs/invariants.csv`, this plan's §Implementation, the
+   `KernelSetFacts` note.
+
+No behaviour changes: the expansion, the tiers and the benchmarks stay as they are.
+
+**Done (2026-12-03).** `Ops.td` has the class `Eco_ArrayCallbackOp` and the five ops; `EcoOps.cpp` one
+`verifyArrayCallback` shared by five verifiers; `EcoSpanTemplate.cpp` a `TemplateExpander` templated on the op
+type; `Expr.generateArrayTemplateOp` names the op by kernel. Fixtures, `ArrayTemplateTiersTest` and SPAN_006 /
+SPAN_008 / HEAP_046 updated; the span-codegen set and the Array E2E subset pass.
+
+## Follow-up: move the eco.array ops onto the unified span ops (agreed 2026-12-03)
+
+The span ops converge on one vocabulary over every family (`design_docs/span-fusion.md` §3.3a); the eco.array
+element ops move onto it rather than onto array-only span ops. The eco.array ops (`Ops.td`) each implement one
+`JsArray` kernel on one `ElmArray` object, and plan 03 already made two of them duplicates (`get` =
+`eco.span.load`, `length` = `eco.span.length`). Do this after the per-kernel template follow-up above. Each
+step keeps the existing E2E tests green plus a span-codegen fixture, and each retirement of an eco.array op is
+kept only if the PB workloads and the suite do not regress (inline code replaces a runtime call).
+
+**Step A, the shared prerequisite (§3.3a, migration step 1).** The cursor type becomes
+`!eco.span.cursor<family, elem>` with the verifier's family × elem table; every access op (`read`, `write`,
+`load`, `store`, `require`, `copy`, `extract`, the scalar ops) takes `%buf, %c`; the family attribute leaves the
+access ops. Mechanical: `EcoSpanOps.td`, `EcoOps.cpp`, `SpanToLLVM.cpp` (both cursor type converters keyed on
+the family's representation, §3.3a), `EcoSpanTemplate.cpp`, BytesFusion's emitter
+(`compiler/src/Compiler/GenerateMlir/BytesFusion/`), and the fixtures in `test/span-codegen/`. No behaviour
+change; the full span-codegen set and the Bytes E2E tests are the check.
+
+**Step B, the cells the array family needs** (§3.3a's matrix):
+- `eco.span.length` returns `i64` for every family.
+- `eco.span.load … published`: the op reports no memory effect (`getEffects`) when `published` is set, so it
+  folds and CSEs as `get` (`Pure`) does; the `get` folder (through a dominating construct) moves with it. A load
+  from a builder never carries it.
+- `eco.span.read` / `write` on array cursors (`load` / `store` at the position, then advance).
+- `eco.span.copy %dst, %dc, %src, %sc, %n` for the array family: one `llvm.memcpy` of 8-byte slots through
+  resolved bases (no GC point inside), then `length = position + n` on a boxed builder (SPAN_005). Safe because
+  the destination is a young builder (HEAP_BUILDER_001, HEAP_SNAPSHOT_001: no write barrier), the source keeps
+  every copied pointer reachable during concurrent marking, and the result has the source's kind (HEAP_046).
+  The bytes whole-span copy becomes the `n = length` case.
+- `eco.span.extract` for the array family: a new array of the next `n` elements (allocate, copy, finish).
+- `eco.span.fill` for the array family (`Array.repeat`, today `initialize` with a constant callback).
+
+**Step C, retire the eco.array element ops onto them:**
+
+| eco.array op | becomes |
+|---|---|
+| `get` | `eco.span.cursor` + `eco.span.load … published` |
+| `length` | `eco.span.length` |
+| `empty` | a shared empty-array constant: `elm_array_empty` allocates a new array per call (`JsArrayExports.cpp:786`); add one permanent empty `ElmArray` (kind 0, HEAP_046 exempts empty arrays) and an `eco.constant` kind for it |
+| `singleton` | `alloc 1`, `write`, `finish` (retires `elm_array_singleton_*` from codegen) |
+| `set` | `alloc n`, `copy` all, `store` at `i`, `finish` (retires `eco_clone_array` from codegen) |
+| `push` | `alloc n+1`, `copy` all, `write`, `finish` (retires `elm_array_push_*`) |
+| `slice` | normalise `start`/`end` as the kernel does (JavaScript semantics: negative from the end, clamped), `advance` to `start`, `extract end - start` (retires `elm_array_slice` from codegen) |
+| `append_n` | `alloc`, `copy` `dest`, `copy` the first `min(n, length src)` of `src`, `finish` (retires `elm_array_append_n` from codegen) |
+
+The intrinsic emission in `GenerateMlir/Intrinsics.elm` (or an expansion in `EcoSpanTemplate`'s style) emits the
+span sequences; each `eco.array.*` element op and its pattern in `EcoToLLVMHeap.cpp` is deleted once nothing
+emits it, leaving eco.array as the five callback ops of the follow-up above. The C++ exports stay for JsArray
+kernels used as function values. Invariants: HEAP_046's `eco.array.set` clause, SPAN_001 (the family × elem
+table), SPAN_004 (cursor type), SPAN_005 (`write` and `copy` keep the live range), the REP_HEAP_* rows naming
+the deleted ops. Plans 04 and 05 reuse `copy`, `extract`, `fill`, `read`/`write` for their families.
+
+
+**Done (2026-12-03): Steps A, B and C.**
+
+- *Step A.* `EcoSpanOps.td`: `!eco.span.cursor<family, elem>`; `%buf` on `read`, `write`, `read_scalar`,
+  `write_scalar`, `extract` (as well as `load`/`store`); `copy %dst, %dc, %src, %sc, %n -> (dc', sc')`; the
+  family attribute only on `length` and `resolve`. `EcoOps.cpp`: one table, `spanPairLegal`, plus the families
+  each op is lowered for. `SpanToLLVM.cpp`: the representation is keyed on the family; `SpanGCSafety` unites
+  only cursors (the buffer operand and an extracted object had joined the cursor classes and made them
+  ambiguous) and pairs `copy`'s two cursors; `extract` takes its buffer from its operand. BytesFusion's emitter
+  and all 108 span-codegen fixtures moved (a script, four by hand); a whole-Bytes write is now `cursor` +
+  `length` + `copy`.
+- *Step B.* `length` returns `i32` or `i64`; `published` on `cursor`, `length` and `load` (`getEffects`: none);
+  array `read`, `write`, `copy` (inline memcpy, boxed length raised), `extract`, `fill` (`eco_array_fill`, a
+  gc-leaf export), and `advance` (bytes and array). Pinned by `test/span-codegen/span_array_bulk_ops.mlir`, whose
+  boxed half fails with the copy's length update removed. No `get` folder existed to move.
+- *Step C.* `Compiler.GenerateMlir.ArraySpan` emits `get`, `set`, `length`, `singleton`, `push`, `slice` and
+  `appendN` as span sequences; `IR.Kernel.Intrinsics` gives `ArraySlice` / `ArrayAppendN` an element type and
+  declines `singleton`/`push`/`slice`/`appendN` to the kernel when the element is a type variable (the kernel
+  binds the kind at run time; a span sequence takes it from the static type). `empty` needed nothing: no code
+  emitted `eco.array.empty` (`JsArray.empty` is a kernel value), so the shared empty constant is not built.
+  Deleted: the eight `eco.array` element ops (`Ops.td`), their `EcoToLLVMHeap` patterns, their runtime
+  declarations (`eco_clone_array`, `elm_array_singleton_*`, `push_*`, `slice`, `append_n`, `empty` in codegen;
+  the C++ exports stay for the kernels), `Ops.ecoArrayGet/Set/Length`, `ecoTernaryOp`. `test/codegen/
+  cse_pure_dedup.mlir` and `array_kind_set.mlir` were rewritten in the span form.
+- *Two lowering fixes the benchmark forced.* The first A/B (20 workloads, 15 runs, on/off/on) had matmul
+  +13 %, floyd-warshall +11 %, seqdict-iterate +8 %: a `get`'s cursor read the length through a forwarding check
+  LLVM cannot delete (the `eco_follow_forward` call), and `set` checked a builder allocated a moment before.
+  SpanToLLVM now marks an array cursor whose end nothing reads (`eco.end_unused`: no length read) and an access
+  to a builder allocated earlier in the block with no GC point between (`eco.fresh_builder`: addressed
+  directly). Round 2 (8 workloads, on vs off): matmul +2.0 %, floyd-warshall −1.1 %, seqdict-iterate −2.1 %,
+  shuffle-sort −1.1 %, array-build −1.9 %, seqdict-update −8.5 %, brainfuck −7.0 %, nsieve-bits −11.1 %;
+  round 1's others were within ±5 %.
+- Not done: `eco.span.finish` on an array is still a runtime call (`eco_array_builder_finish`); inlining it is
+  the next small win for `set`/`push`. The memcpy is emitted `align 1`.

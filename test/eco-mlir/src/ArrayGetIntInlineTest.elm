@@ -4,8 +4,9 @@ module ArrayGetIntInlineTest exposing (main)
 
 ## eco
 
-`Array.get` on an `Array Int` compiles to the inline `eco.array.get`, a plain load
-of the raw slot that HEAP_046 makes sound, and never to a call of the boxing
+`Array.get` on an `Array Int` compiles to an inline `eco.span.load … published`
+over an `!eco.span.cursor<array, int>` (it was `eco.array.get` before
+plans/eco-span-03 follow-up 2), a plain load of the raw slot that HEAP_046 makes sound, and never to a call of the boxing
 kernel `Elm_Kernel_JsArray_unsafeGet_Int`. A regression lock: the post-mono
 inliner already turns the `JsArray.unsafeGet` alias call into a direct kernel
 call that reaches the intrinsic, and `Expr.coreIntrinsicHome`
@@ -15,7 +16,7 @@ the inliner leaves in place (`Compiler.GenerateMlir.ArrayGetIntrinsicTest`).
 -}
 
 -- CHECK: sum: 38
--- CHECK-MLIR: eco.array.get
+-- CHECK-MLIR: eco.span.load {{.*}} published : !eco.span.cursor<array, int> -> i64
 -- CHECK-MLIR-NOT: Elm_Kernel_JsArray_unsafeGet_Int
 
 import Array

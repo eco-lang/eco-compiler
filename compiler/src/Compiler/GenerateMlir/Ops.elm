@@ -3,8 +3,7 @@ module Compiler.GenerateMlir.Ops exposing
     , ecoConstantUnit, ecoConstantEmptyRec, ecoConstantNil, ecoConstantNothing, ecoConstantEmptyString, ecoConstantNullCons, ecoConstantSpare, ecoNullWord
     , ecoConstructList, ecoConstructTuple2, ecoConstructTuple3, ecoConstructRecord, ecoConstructCustom, withCensusId
     , ecoProjectListHead, ecoProjectListTail, ecoProjectTuple2, ecoProjectTuple3, ecoProjectRecord, ecoProjectCustom
-    , ecoCallNamed, ecoReturn, ecoYield, ecoStringLiteral, ecoUnaryOp, ecoBinaryOp, ecoTernaryOp, ecoCase, ecoCaseString, ecoGetTag, ecoIsWord, ecoWordTag, ecoTagWord, ecoUntag
-    , ecoArrayGet, ecoArraySet, ecoArrayLength
+    , ecoCallNamed, ecoReturn, ecoYield, ecoStringLiteral, ecoUnaryOp, ecoBinaryOp, ecoCase, ecoCaseString, ecoGetTag, ecoIsWord, ecoWordTag, ecoTagWord, ecoUntag
     , arithConstantInt, arithConstantInt32, arithConstantFloat, arithConstantBool, arithConstantChar, CmpIPred(..), arithCmpI
     , scfWhile, scfCondition
     , ecoCaseMany, ecoCaseStringMany, ecoYieldMany, scfYieldMany
@@ -64,12 +63,8 @@ Several facts recur across the builders:
 
 # Eco Operations
 
-@docs ecoCallNamed, ecoReturn, ecoYield, ecoStringLiteral, ecoUnaryOp, ecoBinaryOp, ecoTernaryOp, ecoCase, ecoCaseString, ecoGetTag, ecoIsWord, ecoWordTag, ecoTagWord, ecoUntag
+@docs ecoCallNamed, ecoReturn, ecoYield, ecoStringLiteral, ecoUnaryOp, ecoBinaryOp, ecoCase, ecoCaseString, ecoGetTag, ecoIsWord, ecoWordTag, ecoTagWord, ecoUntag
 
-
-# Eco Array Operations
-
-@docs ecoArrayGet, ecoArraySet, ecoArrayLength
 
 
 # Arith Operations
@@ -991,79 +986,6 @@ ecoBinaryOp ctx opName resultVar ( lhs, lhsTy ) ( rhs, rhsTy ) resultTy =
         |> opBuilder.withResults [ ( resultVar, resultTy ) ]
         |> opBuilder.withAttrs attrs
         |> opBuilder.build
-
-
-{-| Builds the eco op named `opName`, such as `eco.array.slice`, with three
-operands.
--}
-ecoTernaryOp :
-    Ctx.Context
-    -> String
-    -> String
-    -> ( String, MlirType )
-    -> ( String, MlirType )
-    -> ( String, MlirType )
-    -> MlirType
-    -> ( Ctx.Context, MlirOp )
-ecoTernaryOp ctx opName resultVar ( a, aTy ) ( b, bTy ) ( c, cTy ) resultTy =
-    let
-        attrs =
-            Dict.singleton "_operand_types"
-                (ArrayAttr Nothing [ TypeAttr aTy, TypeAttr bTy, TypeAttr cTy ])
-    in
-    mlirOp ctx opName
-        |> opBuilder.withOperands [ a, b, c ]
-        |> opBuilder.withResults [ ( resultVar, resultTy ) ]
-        |> opBuilder.withAttrs attrs
-        |> opBuilder.build
-
-
-{-| Builds an `eco.array.get` reading the element at an `i64` index at
-`elementType`.
--}
-ecoArrayGet : Ctx.Context -> String -> String -> String -> MlirType -> ( Ctx.Context, MlirOp )
-ecoArrayGet ctx resultVar arrayVar indexVar elementType =
-    let
-        attrs =
-            Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr I64 ])
-    in
-    mlirOp ctx "eco.array.get"
-        |> opBuilder.withOperands [ arrayVar, indexVar ]
-        |> opBuilder.withResults [ ( resultVar, elementType ) ]
-        |> opBuilder.withAttrs attrs
-        |> opBuilder.build
-
-
-{-| Builds an `eco.array.set`, whose result is an array with the element at an
-`i64` index set to the value.
--}
-ecoArraySet : Ctx.Context -> String -> String -> String -> String -> MlirType -> ( Ctx.Context, MlirOp )
-ecoArraySet ctx resultVar arrayVar indexVar valueVar valueType =
-    let
-        attrs =
-            Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr I64, TypeAttr valueType ])
-    in
-    mlirOp ctx "eco.array.set"
-        |> opBuilder.withOperands [ arrayVar, indexVar, valueVar ]
-        |> opBuilder.withResults [ ( resultVar, Types.ecoValue ) ]
-        |> opBuilder.withAttrs attrs
-        |> opBuilder.build
-
-
-{-| Builds an `eco.array.length`, with an `i64` result.
--}
-ecoArrayLength : Ctx.Context -> String -> String -> ( Ctx.Context, MlirOp )
-ecoArrayLength ctx resultVar arrayVar =
-    let
-        attrs =
-            Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr Types.ecoValue ])
-    in
-    mlirOp ctx "eco.array.length"
-        |> opBuilder.withOperands [ arrayVar ]
-        |> opBuilder.withResults [ ( resultVar, I64 ) ]
-        |> opBuilder.withAttrs attrs
-        |> opBuilder.build
-
 
 
 -- ====== REGIONS AND FUNCTIONS ======

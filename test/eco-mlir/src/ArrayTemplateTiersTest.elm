@@ -1,7 +1,7 @@
 module ArrayTemplateTiersTest exposing (main)
 
 {-| The call forms of the JsArray span templates (plans/eco-span-03-jsarray.md, P2/P3): a
-saturated `JsArray.map`, reached through `Array.map`, becomes an `eco.array.template` whose
+saturated `JsArray.map`, reached through `Array.map`, becomes an `eco.array.map` whose
 callback is
 
   - a known lambda with captures, called directly as its `$cap` clone (`Array.map (\x -> x * k + j)`);
@@ -15,9 +15,9 @@ No call of the `Elm_Kernel_JsArray_map` kernel is left. The sums are checked too
 -- CHECK: captured: 4720
 -- CHECK: double: 4680
 -- CHECK: unknown: [2380,7140]
--- CHECK-MLIR: callee = @ArrayTemplateTiersTest_lambda_{{[0-9]+}}$cap, elem_kind = 1 : i64, kind = 0 : i64
--- CHECK-MLIR: callee = @ArrayTemplateTiersTest_double_{{[^,]*}}, elem_kind = 1 : i64, kind = 0 : i64
--- CHECK-MLIR: "eco.array.template"({{[^)]*}}) <{elem_kind = 1 : i64, kind = 0 : i64
+-- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{callee = @ArrayTemplateTiersTest_lambda_{{[0-9]+}}$cap, elem_kind = 1 : i64
+-- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{callee = @ArrayTemplateTiersTest_double_{{[^,]*}}, elem_kind = 1 : i64
+-- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{elem_kind = 1 : i64
 -- CHECK-MLIR-NOT: @Elm_Kernel_JsArray_map
 
 import Array exposing (Array)

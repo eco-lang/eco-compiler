@@ -160,6 +160,9 @@ kind at `view`.
 
 ### 3.3 Cursor ops
 
+(§3.3a below, agreed 2026-12-03, is the vocabulary the span ops converge on: one set of ops over every family.
+This section is the original sketch it refines.)
+
 | Op | Meaning |
 |---|---|
 | `eco.span.cursor %v {family} : !eco.span.cursor<elem>` | A cursor over the whole span of `%v`. `elem` is one of `u8`, `u16`, `boxed`, `int`, `float` or `char`. A form with a sub-range (`[offset, end)`) is added when a template first needs one. |
@@ -182,6 +185,110 @@ wider than one element, at any byte offset:
 
 The verifier accepts them only on `!eco.span.cursor<u8>`. A multi-byte read at an arbitrary offset is a
 byte-span concept; the other spans are read element by element.
+
+### 3.3a The unified span vocabulary
+
+Plans 01 and 03 each added the span ops their client needed: Bytes the streaming ops (`read`/`write`,
+`require`, scalar reads), Array the indexed ones (`load`/`store`). The difference between the families is the
+cursor's lowered representation, not the meaning of the ops. So the span ops are one vocabulary over all four
+families. A cell of the op × family matrix below is filled when a client first needs it (plans 03 follow-ups,
+04, 05), never speculatively.
+
+**The cursor type carries the family:** `!eco.span.cursor<family, elem>`. Legal pairs, in one verifier table:
+
+| family | elems |
+|---|---|
+| `bytes` | `u8` |
+| `string` | `u8` (the all-ASCII UTF-8 forms, HEAP_032), `u16` |
+| `array`, `chunk` | `int`, `float`, `char`, `boxed` |
+
+Every access op takes the buffer value as well as the cursor (`%buf, %c`), so the lowering always has the heap
+object to resolve or re-derive; the bytes lowering may ignore it. No access op carries a family attribute: the
+cursor type says which lowering applies.
+
+**Creating and publishing**
+
+| Op | Meaning |
+|---|---|
+| `%c = eco.span.cursor %v [%from, %to]?` | a cursor over `v`'s live range, or a sub-range |
+| `%buf, %c = eco.span.alloc %n` | a new object of `n` elements, a builder: ByteBuffer, String leaf, `ElmArray`, `ListBacking` |
+| `%n = eco.span.length %v` | the element count, `i64` |
+| `eco.span.finish %buf, %c` | publication: the live range (`ElmArray.length`, `ListBacking.hd`), a String's hash slot state, the builder bit cleared (§3.4) |
+
+**Position**
+
+| Op | Meaning |
+|---|---|
+| `%ok = eco.span.require %c, %n` | at least `n` elements remain, unsigned 64-bit (BFOPS_013) |
+| `%i = eco.span.index %c`, `%r = eco.span.remaining %c` | position queries (`indexes`, `uncons` rest, `dropWhile`) |
+| `%c2 = eco.span.advance %c, %n` | skip `n` elements |
+
+**Elements, sequential and random**
+
+| Op | Meaning |
+|---|---|
+| `%x, %c2 = eco.span.read %buf, %c` | read one element and advance |
+| `%c2 = eco.span.write %buf, %c, %x` | write one element and advance |
+| `%x = eco.span.load %buf, %c, %i [published] [resolved]` | the element at `position + i` |
+| `eco.span.store %buf, %c, %i, %x [resolved]` | write at `position + i`, into a builder |
+
+`%x` has the element's SSA type: `u8` → `i64`, `u16` → `i32`, `int` → `i64`, `float` → `f64`, `char` → `i32`,
+`boxed` → `!eco.value`. A write or store to a boxed builder keeps its live range current (SPAN_005). `published`
+says the buffer is immutable (not a builder): the load then has no memory effect and folds like `eco.array.get`.
+`resolved` says the buffer operand is an `eco.span.resolve` result (SPAN_007). A `ListBacking` filled back to
+front is `store` at `n - 1 - i`; no op of its own.
+
+**Bulk**
+
+| Op | Meaning |
+|---|---|
+| `%d2, %s2 = eco.span.copy %dst, %dc, %src, %sc, %n` | copy `n` elements cursor to cursor, both advancing: a `memcpy`, then a boxed builder's live range; same element type both sides. Bytes' whole-span copy is `n = length` from a start cursor. |
+| `%v, %c2 = eco.span.extract %buf, %c, %n` | a new object of the same family holding the next `n` elements (`Bytes` read, `String.slice`, `Array` slice) |
+| `%c2 = eco.span.fill %buf, %c, %x, %n` | write `x` `n` times (`repeat`, padding) |
+| `%i = eco.span.find %buf, %c, %nbuf, %nc` | the index of the next match or −1 (the SIMD search, `forEachUnitMatch`) |
+| `%o = eco.span.compare %a, %ca, %b, %cb, %n` | −1, 0, 1 (`memcmp`, or kind-aware for boxed) |
+
+**Several segments.** `eco.span.for_each %v [reverse] { ^seg(%buf, %c): … }` visits each segment of a rope or a
+list chunk chain in order (or reversed, for `foldr`); a lone `Cons` cell is a segment of length 1 and a flat
+object is one segment, so a template is written once over segments.
+
+**Family-specific ops, deliberately few:** `read_scalar` / `write_scalar` (bytes: a wider scalar at any byte
+offset, with a byte order), and for strings `read_char` / `write_char` (one code point, a surrogate pair on
+`u16`) and `width` (whether a String's body is `u8` or `u16`, the one width decided at run time; a template
+branches on it once at entry, then makes its cursor).
+`eco.string.utf8_*` and `eco.bytes.encoder_*` cross families and stay ops of their own.
+
+**Internal** (inserted by passes only): `eco.span.resolve %buf [after %prev]`, `cursor_offsets` /
+`cursor_rebase`, `builder_end`.
+
+**Lowering is by representation, not by op:**
+
+| family | cursor | element address | across a GC point |
+|---|---|---|---|
+| `bytes` | `{ptr, ptr}` raw (the payload is behind `elm_bytebuffer_data`: slices, large bytes) | the pointer | rebuilt (`cursor_offsets` / `cursor_rebase`, BFOPS_039) |
+| `string`, `array`, `chunk` | `{i64 pos, i64 end}` (SPAN_004) | resolved base + header + elem size × index, an `addrspace(1)` GEP | re-resolved (SPAN_007); RS4GC relocates the base |
+
+`SpanGCSafety` keys its rules on these two representations, so a new family only says which it uses; the alias
+scopes of builders (SPAN_007) apply to every builder family.
+
+**A template reads the same over every family.** `map` is `length`, `alloc`, `cursor`, then a loop of `load`,
+the callback and `store` (or, for String, `read_char` and `write_char`), then `finish`; List wraps it in
+`for_each` over the chunk chain and String over the rope.
+
+**Order of migration.** (1) The cursor type gains its family and every access op its `%buf` operand, a
+mechanical change to today's ops, BytesFusion's output and the fixtures. (2) Each later step fills cells:
+plan 03's array follow-up (`copy`, `fill`, `load published`, the `eco.array` ops retired onto these), plan 04
+(the `string` family, `read_char` / `write_char`, `for_each` over ropes, `find`, `compare`), plan 05 (the `chunk`
+family, `for_each` over chains).
+
+**Filled so far (2026-12-03, plan 03 follow-up 2).** Step (1) is done: `EcoSpanOps.td` has the
+`<family, elem>` cursor, `%buf` on `read`, `write`, `read_scalar`, `write_scalar`, `load`, `store`, `copy`,
+`extract` and `fill`, and one legality table in `EcoOps.cpp` (`spanPairLegal`, SPAN_001), which also rejects an
+op on a family it has no lowering for yet. Cells filled: `bytes` and `array` for `alloc`, `cursor`, `length`
+(`i32` or `i64`), `finish`, `require`, `advance`, `read`, `write`, `copy` and `extract`; `array` for `load`,
+`store` and `fill`; `bytes` for the scalar ops. `published` is on `cursor` and `length` as well as `load` (no
+memory effect, as `eco.array.get` and `length` were `Pure`). Not yet built: `index`, `remaining`, `find`,
+`compare`, `for_each`, the sub-range form of `cursor`, and every `string` and `chunk` cell.
 
 ### 3.4 Builder ops
 

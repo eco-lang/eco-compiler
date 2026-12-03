@@ -5,8 +5,8 @@
 // CHECK: cannot write a one-byte scalar; use eco.span.write
 
 module {
-  func.func @f(%b: !eco.value, %c: !eco.span.cursor<u8>, %i: i64) {
-    %c1 = eco.span.write_scalar %c, %i i8 : i64 -> !eco.span.cursor<u8>
+  func.func @f(%b: !eco.value, %c: !eco.span.cursor<bytes, u8>, %i: i64) {
+    %c1 = eco.span.write_scalar %b, %c, %i i8 : i64 -> !eco.span.cursor<bytes, u8>
     return
   }
 

@@ -16,11 +16,11 @@
 module {
   func.func @main() -> i64 {
     %size = arith.constant 4 : i32
-    %buffer, %unused = eco.span.alloc bytes %size : i32 -> !eco.value, !eco.span.cursor<u8>
-    %cursor = eco.span.cursor bytes %buffer : !eco.value -> !eco.span.cursor<u8>
+    %buffer, %unused = eco.span.alloc %size : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
+    %cursor = eco.span.cursor %buffer : !eco.value -> !eco.span.cursor<bytes, u8>
 
     %neg = arith.constant -1 : i32
-    %ok = eco.span.require %cursor, %neg : !eco.span.cursor<u8>, i32
+    %ok = eco.span.require %cursor, %neg : !eco.span.cursor<bytes, u8>, i32
 
     %ok_int = arith.extui %ok : i1 to i64
     eco.dbg %ok_int : i64

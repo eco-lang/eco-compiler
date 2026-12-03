@@ -19,26 +19,26 @@ module {
 
   func.func @main() -> i64 {
     %size = arith.constant 20000 : i32
-    %buffer, %e0 = eco.span.alloc bytes %size : i32 -> !eco.value, !eco.span.cursor<u8>
+    %buffer, %e0 = eco.span.alloc %size : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
     %v0 = arith.constant 90 : i64
     %v1 = arith.constant 165 : i64
     %v2 = arith.constant 60 : i64
-    %e1 = eco.span.write %e0, %v0 : !eco.span.cursor<u8>
-    %e2 = eco.span.write %e1, %v1 : !eco.span.cursor<u8>
+    %e1 = eco.span.write %buffer, %e0, %v0 : i64, !eco.span.cursor<bytes, u8>
+    %e2 = eco.span.write %buffer, %e1, %v1 : i64, !eco.span.cursor<bytes, u8>
 
-    %r0 = eco.span.cursor bytes %buffer : !eco.value -> !eco.span.cursor<u8>
+    %r0 = eco.span.cursor %buffer : !eco.value -> !eco.span.cursor<bytes, u8>
 
     llvm.call @eco_minor_gc() : () -> ()
     llvm.call @eco_minor_gc() : () -> ()
 
-    %e3 = eco.span.write %e2, %v2 : !eco.span.cursor<u8>
-    eco.span.finish %buffer, %e3 : !eco.value, !eco.span.cursor<u8>
+    %e3 = eco.span.write %buffer, %e2, %v2 : i64, !eco.span.cursor<bytes, u8>
+    eco.span.finish %buffer, %e3 : !eco.value, !eco.span.cursor<bytes, u8>
 
     %three = arith.constant 3 : i32
-    %ok = eco.span.require %r0, %three : !eco.span.cursor<u8>, i32
-    %a, %r1 = eco.span.read %r0 : i64, !eco.span.cursor<u8>
-    %b, %r2 = eco.span.read %r1 : i64, !eco.span.cursor<u8>
-    %c, %r3 = eco.span.read %r2 : i64, !eco.span.cursor<u8>
+    %ok = eco.span.require %r0, %three : !eco.span.cursor<bytes, u8>, i32
+    %a, %r1 = eco.span.read %buffer, %r0 : i64, !eco.span.cursor<bytes, u8>
+    %b, %r2 = eco.span.read %buffer, %r1 : i64, !eco.span.cursor<bytes, u8>
+    %c, %r3 = eco.span.read %buffer, %r2 : i64, !eco.span.cursor<bytes, u8>
     eco.dbg %a : i64
     eco.dbg %b : i64
     eco.dbg %c : i64

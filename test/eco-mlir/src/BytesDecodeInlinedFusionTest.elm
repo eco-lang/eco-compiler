@@ -24,7 +24,7 @@ cannot compile, so it stays on the kernel path; its result must be the same eith
 -- CHECK: lengthOf: Just 2
 -- CHECK-MLIR: eco.span.read_scalar {{.*}} u16(be)
 -- CHECK-MLIR: eco.span.read_scalar {{.*}} f32(le)
--- CHECK-MLIR: eco.span.extract bytes
+-- CHECK-MLIR: eco.span.extract %{{.*}}!eco.span.cursor<bytes, u8>
 -- CHECK-MLIR: eco.string.utf8_decode
 
 import Bytes exposing (Bytes, Endianness(..))

@@ -5,8 +5,8 @@
 // CHECK: takes a byte order exactly when the scalar is wider than one byte; u16 needs one
 
 module {
-  func.func @f(%b: !eco.value, %c: !eco.span.cursor<u8>, %i: i64) {
-    %v, %d1 = eco.span.read_scalar %c u16 : i64, !eco.span.cursor<u8>
+  func.func @f(%b: !eco.value, %c: !eco.span.cursor<bytes, u8>, %i: i64) {
+    %v, %d1 = eco.span.read_scalar %b, %c u16 : i64, !eco.span.cursor<bytes, u8>
     return
   }
 

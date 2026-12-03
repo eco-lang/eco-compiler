@@ -6,12 +6,12 @@ module {
   func.func @main() -> i64 {
     // Create buffer
     %size = arith.constant 8 : i32
-    %buffer, %unused = eco.span.alloc bytes %size : i32 -> !eco.value, !eco.span.cursor<u8>
+    %buffer, %unused = eco.span.alloc %size : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
 
     // Read 0 bytes as UTF-8
-    %read_cursor0 = eco.span.cursor bytes %buffer : !eco.value -> !eco.span.cursor<u8>
+    %read_cursor0 = eco.span.cursor %buffer : !eco.value -> !eco.span.cursor<bytes, u8>
     %len = arith.constant 0 : i32
-    %string, %read_cursor1, %ok = eco.string.utf8_decode %read_cursor0, %len : !eco.value, !eco.span.cursor<u8>, i1
+    %string, %read_cursor1, %ok = eco.string.utf8_decode %read_cursor0, %len : !eco.value, !eco.span.cursor<bytes, u8>, i1
 
     // Verify ok flag
     %ok_int = arith.extui %ok : i1 to i64

@@ -62,8 +62,9 @@ Bool, as does `FloatClassify` from one Float. `IntToFloat` is `toFloat`;
 The `Array` constructors are the `JsArray` kernel functions: `ArrayGet` is
 `unsafeGet`, `ArraySet` is `unsafeSet`, and the others share their names.
 Where one carries `elementMlirType`, it is the ABI type of the array's
-elements, which decides whether a slot is read or written unboxed.
-`ArrayLength`, `ArraySlice` and `ArrayAppendN` do not need it.
+elements, which decides whether a slot is read or written unboxed and, for the
+ones that build an array, the new array's element kind (HEAP_046). Only
+`ArrayLength` does not need it.
 
 `AppendString` and `AppendList` are `++` on two Strings and on two Lists.
 
@@ -108,8 +109,8 @@ type Operation a
     | ArrayLength a
     | ArraySingleton { elementMlirType : MlirType } a
     | ArrayPush { elementMlirType : MlirType } a a
-    | ArraySlice a a a
-    | ArrayAppendN a a a
+    | ArraySlice { elementMlirType : MlirType } a a a
+    | ArrayAppendN { elementMlirType : MlirType } a a a
     | AppendString a a
     | AppendList a a
     | CompareToOrder { kind : CompareKind } a a
@@ -673,11 +674,34 @@ arrayElementType ty =
             Nothing
 
 
+{-| Returns the ABI type of an array element of type `elt`, or `Nothing` when
+`elt` is a type variable other than `number`, whose slot kind is only known at
+run time.
+-}
+knownElementAbi : Mono.MonoType -> Maybe MlirType
+knownElementAbi elt =
+    case elt of
+        Mono.MVar _ Mono.CNumber ->
+            Just (MonoAbi.monoTypeToAbi elt)
+
+        Mono.MVar _ _ ->
+            Nothing
+
+        _ ->
+            Just (MonoAbi.monoTypeToAbi elt)
+
+
 {-| Returns the intrinsic for a call of the `JsArray` kernel function `name`.
 
 The intrinsics that touch an element need its ABI type, because an Int, Float
 or Char element is stored unboxed. `unsafeGet` and `unsafeSet` take it from
 the array argument where they can (see `arrayElementType`).
+
+`singleton`, `push`, `slice` and `appendN` build a new array whose element kind
+compiled code sets from that type (plans/eco-span-03 follow-up 2): they take it
+from the array argument or the result (`push` falls back on its value
+argument), and decline when it is a type variable, leaving the call to the
+kernel, which binds the kind from the elements at run time.
 
 `unsafeGet` declines when the array's element is a type variable. When the
 array's element type cannot be read at all it falls back on the result type,
@@ -691,33 +715,46 @@ jsArrayIntrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Mono.MonoType -> Ma
 jsArrayIntrinsic name args resultType =
     case name of
         "singleton" ->
-            case ( args, arrayElementType resultType ) of
-                ( [ ( value, _ ) ], Just elt ) ->
-                    Just (ArraySingleton { elementMlirType = MonoAbi.monoTypeToAbi elt } value)
+            case ( args, Maybe.andThen knownElementAbi (arrayElementType resultType) ) of
+                ( [ ( value, _ ) ], Just abi ) ->
+                    Just (ArraySingleton { elementMlirType = abi } value)
 
                 _ ->
                     Nothing
 
         "push" ->
             case args of
-                [ ( value, elt ), ( array, _ ) ] ->
-                    Just (ArrayPush { elementMlirType = MonoAbi.monoTypeToAbi elt } value array)
+                [ ( value, valueTy ), ( array, arrayTy ) ] ->
+                    arrayElementType arrayTy
+                        |> Maybe.withDefault valueTy
+                        |> knownElementAbi
+                        |> Maybe.map (\abi -> ArrayPush { elementMlirType = abi } value array)
 
                 _ ->
                     Nothing
 
         "slice" ->
             case args of
-                [ ( start, Mono.MInt ), ( end, Mono.MInt ), ( array, _ ) ] ->
-                    Just (ArraySlice start end array)
+                [ ( start, Mono.MInt ), ( end, Mono.MInt ), ( array, arrayTy ) ] ->
+                    arrayElementType arrayTy
+                        |> Maybe.andThen knownElementAbi
+                        |> Maybe.map (\abi -> ArraySlice { elementMlirType = abi } start end array)
 
                 _ ->
                     Nothing
 
         "appendN" ->
             case args of
-                [ ( n, Mono.MInt ), ( dest, _ ), ( source, _ ) ] ->
-                    Just (ArrayAppendN n dest source)
+                [ ( n, Mono.MInt ), ( dest, destTy ), ( source, sourceTy ) ] ->
+                    (case arrayElementType destTy of
+                        Just elt ->
+                            Just elt
+
+                        Nothing ->
+                            arrayElementType sourceTy
+                    )
+                        |> Maybe.andThen knownElementAbi
+                        |> Maybe.map (\abi -> ArrayAppendN { elementMlirType = abi } n dest source)
 
                 _ ->
                     Nothing

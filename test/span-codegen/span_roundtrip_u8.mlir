@@ -11,16 +11,16 @@ module {
 
     // Create buffer and write
     %size = arith.constant 4 : i32
-    %buffer, %cursor0 = eco.span.alloc bytes %size : i32 -> !eco.value, !eco.span.cursor<u8>
-    %cursor1 = eco.span.write %cursor0, %val1 : !eco.span.cursor<u8>
-    %cursor2 = eco.span.write %cursor1, %val2 : !eco.span.cursor<u8>
-    %cursor3 = eco.span.write %cursor2, %val3 : !eco.span.cursor<u8>
+    %buffer, %cursor0 = eco.span.alloc %size : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
+    %cursor1 = eco.span.write %buffer, %cursor0, %val1 : i64, !eco.span.cursor<bytes, u8>
+    %cursor2 = eco.span.write %buffer, %cursor1, %val2 : i64, !eco.span.cursor<bytes, u8>
+    %cursor3 = eco.span.write %buffer, %cursor2, %val3 : i64, !eco.span.cursor<bytes, u8>
 
     // Read back
-    %read_cursor0 = eco.span.cursor bytes %buffer : !eco.value -> !eco.span.cursor<u8>
-    %r1, %read_cursor1 = eco.span.read %read_cursor0 : i64, !eco.span.cursor<u8>
-    %r2, %read_cursor2 = eco.span.read %read_cursor1 : i64, !eco.span.cursor<u8>
-    %r3, %read_cursor3 = eco.span.read %read_cursor2 : i64, !eco.span.cursor<u8>
+    %read_cursor0 = eco.span.cursor %buffer : !eco.value -> !eco.span.cursor<bytes, u8>
+    %r1, %read_cursor1 = eco.span.read %buffer, %read_cursor0 : i64, !eco.span.cursor<bytes, u8>
+    %r2, %read_cursor2 = eco.span.read %buffer, %read_cursor1 : i64, !eco.span.cursor<bytes, u8>
+    %r3, %read_cursor3 = eco.span.read %buffer, %read_cursor2 : i64, !eco.span.cursor<bytes, u8>
 
     // Verify match
     %match1 = arith.cmpi eq, %val1, %r1 : i64

@@ -16,12 +16,14 @@
 // family lowers to `{ptr, ptr}` (current, end); runtime helpers handle the
 // heap layout, so no generated code reads a header.
 //
-// This file accepts element `u8` with family `bytes`, and the elements `int`,
-// `float`, `char` and `boxed` with family `array` (SPAN_001, plans/eco-span-03).
-// An array cursor lowers to `{i64, i64}` (position, end): it holds no pointer,
-// so nothing re-derives it across a GC point, and every element access takes
-// the array value and goes through the forwarding check (HEAP_030). The other
-// elements and families arrive with plans/eco-span-04..05.
+// The ops are one vocabulary over every family (design_docs/span-fusion.md
+// §3.3a): the cursor type `!eco.span.cursor<family, elem>` says which object
+// a span is in and what it holds, and every access op takes the object
+// (`buffer`) as well as the cursor. Today `bytes` with `u8` and `array` with
+// `int`, `float`, `char` or `boxed` are accepted (SPAN_001); `string` and
+// `chunk` arrive with plans/eco-span-04..05. A `bytes` cursor lowers to raw
+// pointers that SpanToLLVM re-derives across GC points; any other cursor is
+// an index pair, `{i64, i64}`, that holds no pointer (SPAN_004).
 //
 // Three ops are internal: eco.span.cursor_offsets, eco.span.cursor_rebase and
 // eco.span.builder_end are inserted only by SpanToLLVM's GC-safety analysis,
@@ -68,13 +70,16 @@ def Eco_SpanEndian : I32EnumAttr<"SpanEndian", "byte order", [
 def Eco_SpanCursorType : Eco_Type<"SpanCursor", "span.cursor"> {
   let summary = "Cursor over a span of elements";
   let description = [{
-    A position in a span together with the end of that span. The parameter
-    is the element the span holds. A `u8` cursor lowers to `{ ptr, ptr }`
-    (current, end) in LLVM IR; raw pointers exist only after lowering,
-    between GC points (BFOPS_025, BFOPS_039).
+    A position in a span together with the end of that span. The parameters
+    are the family of the object the span is in and the element it holds
+    (design_docs/span-fusion.md §3.3a). A `bytes` cursor lowers to
+    `{ ptr, ptr }` (current, end), raw pointers that exist only after
+    lowering, between GC points (BFOPS_025, BFOPS_039); a cursor of any other
+    family lowers to `{ i64, i64 }` (position, end) and holds no pointer
+    (SPAN_004).
   }];
-  let parameters = (ins EnumParameter<Eco_SpanElem>:$elem);
-  let assemblyFormat = "`<` $elem `>`";
+  let parameters = (ins EnumParameter<Eco_SpanFamily>:$family, EnumParameter<Eco_SpanElem>:$elem);
+  let assemblyFormat = "`<` $family `,` $elem `>`";
 }
 
 // Not a BuildableType: a parameterized type cannot be built without its
@@ -89,11 +94,11 @@ def Eco_SpanCursor : Type<CPred<"llvm::isa<eco::SpanCursorType>($_self)">,
 def Eco_SpanAllocOp : Eco_Op<"span.alloc", [MemoryEffects<[MemWrite]>]> {
   let summary = "Allocate a span's object and a cursor at its start";
   let description = [{
-    Allocates an object of the family holding `size` elements, and returns
-    it with a cursor over its whole body. For `bytes`, this calls
-    elm_alloc_bytebuffer(size) (which returns the Empty constant for 0),
-    then elm_bytebuffer_data and elm_bytebuffer_len. It may run a GC.
+    Allocates an object of the cursor's family holding `size` elements, and
+    returns it with a cursor over its whole body. It may run a GC.
 
+    For `bytes`, this calls elm_alloc_bytebuffer(size) (which returns the
+    Empty constant for 0), then elm_bytebuffer_data and elm_bytebuffer_len.
     SpanToLLVM sets the unit attribute `eco.builder` when the encoder writes
     across a GC point; the lowering then calls elm_bytebuffer_builder_begin
     right after the allocation (BFOPS_039, HEAP_BUILDER_001).
@@ -104,43 +109,50 @@ def Eco_SpanAllocOp : Eco_Op<"span.alloc", [MemoryEffects<[MemWrite]>]> {
     Elm (HEAP_BUILDER_001). The cursor is `{0, size}`.
   }];
 
-  let arguments = (ins Eco_SpanFamily:$family, I32:$size);
+  let arguments = (ins I32:$size);
   let results = (outs Eco_Value:$buffer, Eco_SpanCursor:$cursor);
 
   let assemblyFormat =
-    "$family $size attr-dict `:` type($size) `->` type($buffer) `,` qualified(type($cursor))";
+    "$size attr-dict `:` type($size) `->` type($buffer) `,` qualified(type($cursor))";
   let hasVerifier = 1;
 }
 
-def Eco_SpanCursorOp : Eco_Op<"span.cursor", []> {
+def Eco_SpanCursorOp : Eco_Op<"span.cursor",
+    [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "A cursor over an existing span";
   let description = [{
     Returns a cursor over the whole body of `buffer`, an object of the
-    family. For `bytes`, from elm_bytebuffer_data and elm_bytebuffer_len, so
-    a ByteBuffer, a ByteBufferSlice and the Empty constant all work. For
-    `array`, `{0, length}`, the length read through the forwarding check; a
-    heap-validating build also checks that a non-empty array has the
-    cursor's element kind (eco_array_check_kind, HEAP_046).
+    cursor's family. For `bytes`, from elm_bytebuffer_data and
+    elm_bytebuffer_len, so a ByteBuffer, a ByteBufferSlice and the Empty
+    constant all work. For `array`, `{0, length}`, the length read through
+    the forwarding check; a heap-validating build also checks that a
+    non-empty array has the cursor's element kind (eco_array_check_kind,
+    HEAP_046). With `published`, `buffer` is immutable and the op has no
+    memory effect, as eco.span.load `published`.
   }];
 
-  let arguments = (ins Eco_SpanFamily:$family, Eco_Value:$buffer);
+  let arguments = (ins Eco_Value:$buffer, UnitAttr:$published);
   let results = (outs Eco_SpanCursor:$cursor);
 
-  let assemblyFormat = "$family $buffer attr-dict `:` type($buffer) `->` qualified(type($cursor))";
+  let assemblyFormat = "$buffer (`published` $published^)? attr-dict `:` type($buffer) `->` qualified(type($cursor))";
   let hasVerifier = 1;
 }
 
-def Eco_SpanLengthOp : Eco_Op<"span.length", [MemoryEffects<[MemRead]>]> {
+def Eco_SpanLengthOp : Eco_Op<"span.length",
+    [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Number of elements in a span";
   let description = [{
-    Returns the length of `buffer`'s span. For `bytes`, elm_bytebuffer_len;
-    for `array`, the array's length, read through the forwarding check.
+    Returns the length of `buffer`'s span, as an i32 or an i64. For `bytes`,
+    elm_bytebuffer_len; for `array`, the array's length, read through the
+    forwarding check. It has no cursor, so it names its family. With
+    `published`, `buffer` is immutable and the op has no memory effect, as
+    eco.span.load `published`.
   }];
 
-  let arguments = (ins Eco_SpanFamily:$family, Eco_Value:$buffer);
-  let results = (outs I32:$length);
+  let arguments = (ins Eco_SpanFamily:$family, Eco_Value:$buffer, UnitAttr:$published);
+  let results = (outs AnyTypeOf<[I32, I64]>:$length);
 
-  let assemblyFormat = "$family $buffer attr-dict `:` type($buffer) `->` type($length)";
+  let assemblyFormat = "$family $buffer (`published` $published^)? attr-dict `:` type($buffer) `->` type($length)";
   let hasVerifier = 1;
 }
 
@@ -167,81 +179,104 @@ def Eco_SpanRequireOp : Eco_Op<"span.require", []> {
   let hasVerifier = 1;
 }
 
+def Eco_SpanAdvanceOp : Eco_Op<"span.advance", [Pure, AllTypesMatch<["cursor", "result"]>]> {
+  let summary = "Move a cursor forward";
+  let description = [{
+    Returns the cursor `count` elements further on, with the same end. The
+    caller guarantees that many remain (`Array.slice`'s start, a skipped
+    field).
+  }];
+
+  let arguments = (ins Eco_SpanCursor:$cursor, AnyTypeOf<[I32, I64]>:$count);
+  let results = (outs Eco_SpanCursor:$result);
+
+  let assemblyFormat = "$cursor `,` $count attr-dict `:` qualified(type($cursor)) `,` type($count)";
+  let hasVerifier = 1;
+}
+
 //===----------------------------------------------------------------------===//
 // Element reads and writes
 //===----------------------------------------------------------------------===//
 
 def Eco_SpanReadOp : Eco_Op<"span.read", [AllTypesMatch<["cursor", "result"]>]> {
-  let summary = "Read one element";
+  let summary = "Read one element and advance";
   let description = [{
-    For a u8 span, loads one byte zero-extended to i64 and advances the
-    cursor by one. The caller guarantees the bounds with eco.span.require.
+    Reads the element at the cursor of `buffer` and advances the cursor by
+    one. A `u8` element is zero-extended to i64; an array element is an i64
+    (`int`), f64 (`float`), i32 (`char`) or `!eco.value` (`boxed`), read as
+    eco.span.load reads it. The caller guarantees the bounds (eco.span.require
+    or a counted loop).
   }];
 
-  let arguments = (ins Eco_SpanCursor:$cursor);
-  let results = (outs I64:$value, Eco_SpanCursor:$result);
+  let arguments = (ins Eco_Value:$buffer, Eco_SpanCursor:$cursor);
+  let results = (outs Eco_AnyValue:$value, Eco_SpanCursor:$result);
 
-  let assemblyFormat = "$cursor attr-dict `:` type($value) `,` qualified(type($result))";
+  let assemblyFormat = "$buffer `,` $cursor attr-dict `:` type($value) `,` qualified(type($result))";
   let hasVerifier = 1;
 }
 
 def Eco_SpanWriteOp : Eco_Op<"span.write", [MemoryEffects<[MemWrite]>,
                                              AllTypesMatch<["cursor", "result"]>]> {
-  let summary = "Write one element";
+  let summary = "Write one element and advance";
   let description = [{
-    For a u8 span, stores the low byte of `value` and advances the cursor by
-    one.
+    Writes `value` at the cursor of `buffer` and advances the cursor by one.
+    For `u8`, the low byte of an i64. For an array cursor, as eco.span.store
+    writes it, into a builder; a boxed array's length then covers it
+    (SPAN_005).
   }];
 
-  let arguments = (ins Eco_SpanCursor:$cursor, I64:$value);
+  let arguments = (ins Eco_Value:$buffer, Eco_SpanCursor:$cursor, Eco_AnyValue:$value);
   let results = (outs Eco_SpanCursor:$result);
 
-  let assemblyFormat = "$cursor `,` $value attr-dict `:` qualified(type($result))";
+  let assemblyFormat =
+    "$buffer `,` $cursor `,` $value attr-dict `:` type($value) `,` qualified(type($result))";
   let hasVerifier = 1;
 }
 
-def Eco_SpanLoadOp : Eco_Op<"span.load", [MemoryEffects<[MemRead]>]> {
-  let summary = "Read the element at an index of an array span";
+def Eco_SpanLoadOp : Eco_Op<"span.load",
+    [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "Read the element at an index";
   let description = [{
-    For the `array` family: returns element `position + index` of `buffer`,
-    whose cursor is `cursor`, as an i64 (`int`), f64 (`float`), i32 (`char`)
-    or `!eco.value` (`boxed`). The slot is addressed through the forwarding
-    check, like eco.array.get, and a boxed slot becomes a GC value through
-    the slot-cast barrier. Nothing checks the index against the end.
+    Returns element `position + index` of `buffer`, whose cursor is `cursor`,
+    as an i64 (`int`), f64 (`float`), i32 (`char`) or `!eco.value` (`boxed`).
+    The slot is addressed through the forwarding check, and a boxed slot
+    becomes a GC value through the slot-cast barrier. Nothing checks the
+    index against the end.
 
     With `resolved`, `buffer` is already the result of eco.span.resolve and
     the slot is addressed from it directly, with no forwarding check per
-    access (plans/eco-span-03 P3.7).
+    access (plans/eco-span-03 P3.7). With `published`, `buffer` is an
+    immutable object, not a builder, and the op has no memory effect, so it
+    folds and CSEs as eco.array.get did (`Pure`).
   }];
 
-  let arguments = (ins Eco_SpanFamily:$family, Eco_Value:$buffer,
-                       Eco_SpanCursor:$cursor, I64:$index, UnitAttr:$resolved);
+  let arguments = (ins Eco_Value:$buffer, Eco_SpanCursor:$cursor, I64:$index,
+                       UnitAttr:$resolved, UnitAttr:$published);
   let results = (outs Eco_AnyValue:$value);
 
   let assemblyFormat =
-    "$family $buffer `,` $cursor `,` $index (`resolved` $resolved^)? attr-dict `:` qualified(type($cursor)) `->` type($value)";
+    "$buffer `,` $cursor `,` $index (`resolved` $resolved^)? (`published` $published^)? attr-dict `:` qualified(type($cursor)) `->` type($value)";
   let hasVerifier = 1;
 }
 
 def Eco_SpanStoreOp : Eco_Op<"span.store", [MemoryEffects<[MemWrite]>]> {
-  let summary = "Write the element at an index of an array span being built";
+  let summary = "Write the element at an index of a span being built";
   let description = [{
-    For the `array` family: stores `value` as element `position + index` of
-    `buffer`, an array from eco.span.alloc that eco.span.finish has not yet
-    published. For `boxed` it then sets the array's length to that index plus
-    one, so the collector, which traces a boxed array up to its length, sees
-    every element stored so far (plans/eco-span-03 D2). For `int`, `float`
-    and `char` the length is set by eco.span.finish. Elements must be stored
-    in index order. With `resolved`, `buffer` is the result of
+    Stores `value` as element `position + index` of `buffer`, an object from
+    eco.span.alloc that eco.span.finish has not yet published. For a `boxed`
+    array it then sets the array's length to that index plus one, so the
+    collector, which traces a boxed array up to its length, sees every
+    element stored so far (plans/eco-span-03 D2, SPAN_005). For `int`,
+    `float` and `char` the length is set by eco.span.finish. Elements must be
+    stored in index order. With `resolved`, `buffer` is the result of
     eco.span.resolve, as for eco.span.load.
   }];
 
-  let arguments = (ins Eco_SpanFamily:$family, Eco_Value:$buffer,
-                       Eco_SpanCursor:$cursor, I64:$index, Eco_AnyValue:$value,
-                       UnitAttr:$resolved);
+  let arguments = (ins Eco_Value:$buffer, Eco_SpanCursor:$cursor, I64:$index,
+                       Eco_AnyValue:$value, UnitAttr:$resolved);
 
   let assemblyFormat =
-    "$family $buffer `,` $cursor `,` $index `,` $value (`resolved` $resolved^)? attr-dict `:` qualified(type($cursor)) `,` type($value)";
+    "$buffer `,` $cursor `,` $index `,` $value (`resolved` $resolved^)? attr-dict `:` qualified(type($cursor)) `,` type($value)";
   let hasVerifier = 1;
 }
 
@@ -250,20 +285,20 @@ def Eco_SpanReadScalarOp : Eco_Op<"span.read_scalar",
   let summary = "Read a multi-byte scalar from a byte span";
   let description = [{
     Reads the scalar `scalar` (i8, u16, i16, u32, i32, f32 or f64) at the
-    cursor, in byte order `endian`, which is present exactly when the
-    scalar is wider than one byte. Integers are extended to i64 (signed or
+    cursor of `buffer`, in byte order `endian`, which is present exactly when
+    the scalar is wider than one byte. Integers are extended to i64 (signed or
     unsigned as named) and floats to f64. The bytes are loaded one at a
     time, so the read is independent of alignment. Advances the cursor by
-    the scalar's width. The caller guarantees the bounds with
-    eco.span.require.
+    the scalar's width. Bytes only (§3.3a). The caller guarantees the bounds
+    with eco.span.require.
   }];
 
-  let arguments = (ins Eco_SpanCursor:$cursor, Eco_SpanScalar:$scalar,
+  let arguments = (ins Eco_Value:$buffer, Eco_SpanCursor:$cursor, Eco_SpanScalar:$scalar,
                        OptionalAttr<Eco_SpanEndian>:$endian);
   let results = (outs AnyTypeOf<[I64, F64]>:$value, Eco_SpanCursor:$result);
 
   let assemblyFormat =
-    "$cursor $scalar (`(` $endian^ `)`)? attr-dict `:` type($value) `,` qualified(type($result))";
+    "$buffer `,` $cursor $scalar (`(` $endian^ `)`)? attr-dict `:` type($value) `,` qualified(type($result))";
   let hasVerifier = 1;
 }
 
@@ -274,38 +309,47 @@ def Eco_SpanWriteScalarOp : Eco_Op<"span.write_scalar",
   let description = [{
     Writes `value` as the scalar `scalar` (u16, i16, u32, i32, f32 or f64;
     a signed and an unsigned integer of one width write the same bits) in
-    byte order `endian`, with an unaligned store, and advances the cursor by
-    the scalar's width. An f32 is rounded from the f64 value. A one-byte
-    write is eco.span.write.
+    byte order `endian`, with an unaligned store, at the cursor of `buffer`,
+    and advances the cursor by the scalar's width. An f32 is rounded from the
+    f64 value. A one-byte write is eco.span.write. Bytes only (§3.3a).
   }];
 
-  let arguments = (ins Eco_SpanCursor:$cursor, AnyTypeOf<[I64, F64]>:$value,
+  let arguments = (ins Eco_Value:$buffer, Eco_SpanCursor:$cursor, AnyTypeOf<[I64, F64]>:$value,
                        Eco_SpanScalar:$scalar, OptionalAttr<Eco_SpanEndian>:$endian);
   let results = (outs Eco_SpanCursor:$result);
 
   let assemblyFormat =
-    "$cursor `,` $value $scalar (`(` $endian^ `)`)? attr-dict `:` type($value) `->` qualified(type($result))";
+    "$buffer `,` $cursor `,` $value $scalar (`(` $endian^ `)`)? attr-dict `:` type($value) `->` qualified(type($result))";
   let hasVerifier = 1;
 }
 
 //===----------------------------------------------------------------------===//
-// Whole-span copies
+// Bulk ops
 //===----------------------------------------------------------------------===//
 
 def Eco_SpanCopyOp : Eco_Op<"span.copy", [MemoryEffects<[MemRead, MemWrite]>,
-                                           AllTypesMatch<["cursor", "result"]>]> {
-  let summary = "Copy a whole span to the cursor";
+                                           AllTypesMatch<["dstCursor", "dstResult"]>,
+                                           AllTypesMatch<["srcCursor", "srcResult"]>]> {
+  let summary = "Copy elements from one cursor to another";
   let description = [{
-    Copies every element of `source`, an object of the family, to the
-    cursor's position and advances the cursor past them. For `bytes`, a
-    memcpy of elm_bytebuffer_len(source) bytes from elm_bytebuffer_data.
+    Copies `count` elements from `src` at `srcCursor` to `dst` at
+    `dstCursor`, and advances both cursors past them. Both cursors have the
+    same family and element. One memcpy, with no GC point inside: for
+    `bytes`, of `count` bytes between the raw cursors; for `array`, of
+    `count` 8-byte slots through the arrays' resolved bases, after which a
+    `boxed` destination's length covers them (SPAN_005). The destination is
+    an object being built (a young builder for arrays, so no write barrier
+    is needed, HEAP_BUILDER_001); the source keeps every copied pointer
+    reachable. The caller guarantees both bounds.
   }];
 
-  let arguments = (ins Eco_SpanFamily:$family, Eco_SpanCursor:$cursor, Eco_Value:$source);
-  let results = (outs Eco_SpanCursor:$result);
+  let arguments = (ins Eco_Value:$dst, Eco_SpanCursor:$dstCursor,
+                       Eco_Value:$src, Eco_SpanCursor:$srcCursor,
+                       AnyTypeOf<[I32, I64]>:$count);
+  let results = (outs Eco_SpanCursor:$dstResult, Eco_SpanCursor:$srcResult);
 
   let assemblyFormat =
-    "$family $cursor `,` $source attr-dict `:` `(` type($source) `)` `->` qualified(type($result))";
+    "$dst `,` $dstCursor `,` $src `,` $srcCursor `,` $count attr-dict `:` qualified(type($dstCursor)) `,` qualified(type($srcCursor)) `,` type($count)";
   let hasVerifier = 1;
 }
 
@@ -313,18 +357,36 @@ def Eco_SpanExtractOp : Eco_Op<"span.extract", [MemoryEffects<[MemRead, MemWrite
                                                  AllTypesMatch<["cursor", "result"]>]> {
   let summary = "Copy the next elements into a new object";
   let description = [{
-    Allocates a new object of the family holding the next `count` elements,
-    copies them, and advances the cursor past them. The allocation may run a
-    GC; the lowering re-derives the cursor and the source pointer from the
-    cursor's buffer afterwards (BFOPS_039). The caller guarantees the bounds
-    with eco.span.require.
+    Allocates a new object of the cursor's family holding the next `count`
+    elements of `buffer`, copies them, and advances the cursor past them. The
+    allocation may run a GC; for `bytes` the lowering re-derives the cursor
+    and the source pointer from the cursor's buffer afterwards (BFOPS_039),
+    and for `array` the index cursor needs nothing (SPAN_004). The caller
+    guarantees the bounds.
   }];
 
-  let arguments = (ins Eco_SpanFamily:$family, Eco_SpanCursor:$cursor, I32:$count);
+  let arguments = (ins Eco_Value:$buffer, Eco_SpanCursor:$cursor, AnyTypeOf<[I32, I64]>:$count);
   let results = (outs Eco_Value:$value, Eco_SpanCursor:$result);
 
   let assemblyFormat =
-    "$family $cursor `,` $count attr-dict `:` type($value) `,` qualified(type($result))";
+    "$buffer `,` $cursor `,` $count attr-dict `:` type($count) `->` type($value) `,` qualified(type($result))";
+  let hasVerifier = 1;
+}
+
+def Eco_SpanFillOp : Eco_Op<"span.fill", [MemoryEffects<[MemWrite]>,
+                                           AllTypesMatch<["cursor", "result"]>]> {
+  let summary = "Write one value a number of times";
+  let description = [{
+    Writes `value` `count` times at the cursor of `buffer`, an object being
+    built, and advances the cursor past them; a `boxed` array's length then
+    covers them (SPAN_005). For `Array.repeat`, String padding, List.repeat.
+  }];
+
+  let arguments = (ins Eco_Value:$buffer, Eco_SpanCursor:$cursor, Eco_AnyValue:$value, I64:$count);
+  let results = (outs Eco_SpanCursor:$result);
+
+  let assemblyFormat =
+    "$buffer `,` $cursor `,` $value `,` $count attr-dict `:` type($value) `,` qualified(type($result))";
   let hasVerifier = 1;
 }
 

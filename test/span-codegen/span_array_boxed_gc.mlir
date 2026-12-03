@@ -28,25 +28,25 @@ module {
     %e = eco.string_literal "e" : !eco.value
     %f = eco.string_literal "f" : !eco.value
 
-    %arr, %w = eco.span.alloc array %n3 : i32 -> !eco.value, !eco.span.cursor<boxed>
+    %arr, %w = eco.span.alloc %n3 : i32 -> !eco.value, !eco.span.cursor<array, boxed>
     %s0 = eco.string.append %a, %b : !eco.value
-    eco.span.store array %arr, %w, %i0, %s0 : !eco.span.cursor<boxed>, !eco.value
+    eco.span.store %arr, %w, %i0, %s0 : !eco.span.cursor<array, boxed>, !eco.value
     llvm.call @eco_minor_gc() : () -> ()
     llvm.call @eco_minor_gc() : () -> ()
     %s1 = eco.string.append %c, %d : !eco.value
-    eco.span.store array %arr, %w, %i1, %s1 : !eco.span.cursor<boxed>, !eco.value
+    eco.span.store %arr, %w, %i1, %s1 : !eco.span.cursor<array, boxed>, !eco.value
     llvm.call @eco_minor_gc() : () -> ()
     llvm.call @eco_minor_gc() : () -> ()
     %s2 = eco.string.append %e, %f : !eco.value
-    eco.span.store array %arr, %w, %i2, %s2 : !eco.span.cursor<boxed>, !eco.value
+    eco.span.store %arr, %w, %i2, %s2 : !eco.span.cursor<array, boxed>, !eco.value
     llvm.call @eco_minor_gc() : () -> ()
-    eco.span.finish %arr, %w : !eco.value, !eco.span.cursor<boxed>
+    eco.span.finish %arr, %w : !eco.value, !eco.span.cursor<array, boxed>
     llvm.call @eco_minor_gc() : () -> ()
 
-    %rc = eco.span.cursor array %arr : !eco.value -> !eco.span.cursor<boxed>
-    %x0 = eco.span.load array %arr, %rc, %i0 : !eco.span.cursor<boxed> -> !eco.value
-    %x1 = eco.span.load array %arr, %rc, %i1 : !eco.span.cursor<boxed> -> !eco.value
-    %x2 = eco.span.load array %arr, %rc, %i2 : !eco.span.cursor<boxed> -> !eco.value
+    %rc = eco.span.cursor %arr : !eco.value -> !eco.span.cursor<array, boxed>
+    %x0 = eco.span.load %arr, %rc, %i0 : !eco.span.cursor<array, boxed> -> !eco.value
+    %x1 = eco.span.load %arr, %rc, %i1 : !eco.span.cursor<array, boxed> -> !eco.value
+    %x2 = eco.span.load %arr, %rc, %i2 : !eco.span.cursor<array, boxed> -> !eco.value
     eco.dbg %x0 : !eco.value
     eco.dbg %x1 : !eco.value
     eco.dbg %x2 : !eco.value

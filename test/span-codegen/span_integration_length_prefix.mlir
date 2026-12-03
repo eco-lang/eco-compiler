@@ -15,24 +15,24 @@ module {
     // Allocate buffer: 4 (length) + width
     %four = arith.constant 4 : i32
     %total = arith.addi %four, %width : i32
-    %buffer, %c0 = eco.span.alloc bytes %total : i32 -> !eco.value, !eco.span.cursor<u8>
+    %buffer, %c0 = eco.span.alloc %total : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
 
     // Write length prefix
-    %c1 = eco.span.write_scalar %c0, %width64 u32 (le) : i64 -> !eco.span.cursor<u8>
+    %c1 = eco.span.write_scalar %buffer, %c0, %width64 u32 (le) : i64 -> !eco.span.cursor<bytes, u8>
 
     // Write UTF-8 string
-    %c2 = eco.string.utf8_encode %c1, %str : (!eco.value) -> !eco.span.cursor<u8>
+    %c2 = eco.string.utf8_encode %c1, %str : (!eco.value) -> !eco.span.cursor<bytes, u8>
 
     // Decode: read length then string
-    %rc0 = eco.span.cursor bytes %buffer : !eco.value -> !eco.span.cursor<u8>
-    %read_len, %rc1 = eco.span.read_scalar %rc0 u32 (le) : i64, !eco.span.cursor<u8>
+    %rc0 = eco.span.cursor %buffer : !eco.value -> !eco.span.cursor<bytes, u8>
+    %read_len, %rc1 = eco.span.read_scalar %buffer, %rc0 u32 (le) : i64, !eco.span.cursor<bytes, u8>
 
     eco.dbg %read_len : i64
     // CHECK: 3
 
     // Read UTF-8 string
     %read_len32 = arith.trunci %read_len : i64 to i32
-    %read_str, %rc2, %ok = eco.string.utf8_decode %rc1, %read_len32 : !eco.value, !eco.span.cursor<u8>, i1
+    %read_str, %rc2, %ok = eco.string.utf8_decode %rc1, %read_len32 : !eco.value, !eco.span.cursor<bytes, u8>, i1
 
     %ok_int = arith.extui %ok : i1 to i64
     eco.dbg %ok_int : i64

@@ -65,12 +65,10 @@ namespace {
 constexpr llvm::StringLiteral kBuilderAttr = "eco.builder";
 
 // Returns whether a cursor of type `type` is an index cursor, `{i64, i64}`
-// (position, end): a cursor over array elements (int, float, char, boxed).
-// It holds no pointer, so a GC does not invalidate it (plans/eco-span-03 D1).
+// (position, end): any family but bytes (design_docs/span-fusion.md §3.3a).
+// It holds no pointer, so a GC does not invalidate it (SPAN_004).
 bool isIndexCursor(eco::SpanCursorType type) {
-    auto e = type.getElem();
-    return e == eco::SpanElem::Int || e == eco::SpanElem::Float || e == eco::SpanElem::Char ||
-           e == eco::SpanElem::Boxed;
+    return type.getFamily() != eco::SpanFamily::Bytes;
 }
 
 // Returns whether `v` is an index cursor (`isIndexCursor`).
@@ -121,8 +119,8 @@ public:
                 auto i64 = IntegerType::get(type.getContext(), 64);
                 return LLVM::LLVMStructType::getLiteral(type.getContext(), {i64, i64});
             }
-            assert(type.getElem() == eco::SpanElem::U8 &&
-                   "only u8 and array span cursors are lowered so far (SPAN_001)");
+            assert(type.getFamily() == eco::SpanFamily::Bytes &&
+                   "only bytes cursors are pointer cursors (SPAN_001)");
             auto ptrType = LLVM::LLVMPointerType::get(type.getContext());
             return LLVM::LLVMStructType::getLiteral(type.getContext(),
                                                      {ptrType, ptrType});
@@ -174,6 +172,7 @@ struct SpanRuntimeFuncs {
     LLVM::LLVMFuncOp arrayBuilderAlloc;  // eco_array_builder_alloc (plans/eco-span-03)
     LLVM::LLVMFuncOp arrayBuilderFinish; // eco_array_builder_finish, gc-leaf
     LLVM::LLVMFuncOp arrayCheckKind;     // eco_array_check_kind, gc-leaf
+    LLVM::LLVMFuncOp arrayFill;          // eco_array_fill, gc-leaf
     LLVM::LLVMFuncOp resolveFwd;         // the __eco_resolve_fwd marker (HEAP_030), gc-leaf
     LLVM::LLVMFuncOp reresolveFwd;       // the __eco_reresolve_fwd marker (P3.7), gc-leaf
 };
@@ -238,6 +237,7 @@ static SpanRuntimeFuncs ensureRuntimeFunctions(ModuleOp module, OpBuilder &build
     funcs.arrayBuilderAlloc = declareFunc("eco_array_builder_alloc", hptr, {i64, i32});
     funcs.arrayBuilderFinish = gcLeaf(declareFunc("eco_array_builder_finish", voidTy, {hptr, i64}));
     funcs.arrayCheckKind = gcLeaf(declareFunc("eco_array_check_kind", voidTy, {hptr, i32}));
+    funcs.arrayFill = gcLeaf(declareFunc("eco_array_fill", voidTy, {hptr, i64, i64, i64}));
     funcs.resolveFwd = gcLeaf(declareFunc("__eco_resolve_fwd", hptr, {hptr}));
     funcs.reresolveFwd = gcLeaf(declareFunc("__eco_reresolve_fwd", hptr, {hptr, hptr}));
     // The slot-cast barriers eco.span.load and eco.span.store use for a boxed slot.
@@ -551,12 +551,19 @@ private:
                 // A resolved base's buffer is the value it resolves.
                 parent.try_emplace(res.getBase(), res.getBase());
                 setBuffer(find(res.getBase()), res.getBuffer());
+            } else if (auto copy = dyn_cast<eco::SpanCopyOp>(op)) {
+                // Two cursors, each threaded into its own result.
+                unite(copy.getDstResult(), copy.getDstCursor());
+                unite(copy.getSrcResult(), copy.getSrcCursor());
             } else if (isSpanFamilyOp(op)) {
                 // A cursor-threading op: its new cursor points into the
-                // same buffer as the cursor it consumed.
+                // same buffer as the cursor it consumed. Only cursors join a
+                // class: the `buffer` operand and an extracted object do not.
                 for (Value in : op->getOperands())
-                    for (Value out : op->getResults())
-                        unite(out, in);
+                    if (isCursor(in))
+                        for (Value out : op->getResults())
+                            if (isCursor(out))
+                                unite(out, in);
             } else if (auto w = dyn_cast<scf::WhileOp>(op)) {
                 uniteRange(w.getInits(), w.getBeforeArguments());
                 auto cond = w.getConditionOp();
@@ -632,8 +639,7 @@ private:
     // Brackets each GC point in `top` with eco.span.cursor_offsets and
     // eco.span.cursor_rebase for every cursor visible at it and used after it,
     // and redirects those later uses to the rebased cursor. Also requires a
-    // known buffer for the cursor of every eco.span.extract and
-    // eco.string.utf8_decode. Fails,
+    // known buffer for the cursor of every eco.string.utf8_decode. Fails,
     // with an error emitted, as `bufferFor` does.
     //
     // A cursor used inside a nested op after the GC point is redirected too.
@@ -697,10 +703,11 @@ private:
                 }
             }
         }
-        // The two allocating reads need their cursor's buffer whether or not
-        // a cursor is live across them: their lowerings re-derive from it.
+        // eco.string.utf8_decode allocates and needs its cursor's buffer whether
+        // or not a cursor is live across it: its lowering re-derives from it.
+        // eco.span.extract names its buffer as an operand.
         WalkResult wr = top->walk([&](Operation *op) {
-            if (!isa<eco::SpanExtractOp, eco::StringUtf8DecodeOp>(op))
+            if (!isa<eco::StringUtf8DecodeOp>(op))
                 return WalkResult::advance();
             Value buffer;
             if (failed(bufferFor(op->getOperand(0), op, buffer)))
@@ -856,6 +863,17 @@ struct ArrayAliasScopes {
     DenseMap<Operation *, ArrayAttr> loadNoalias;           // eco.span.load -> scopes it is noalias with
 };
 
+// The unit attribute SpanToLLVM sets on an array eco.span.cursor whose end no
+// op reads: its lowering then reads no length, and so emits no forwarding check
+// for it (an unused `eco_follow_forward` call is not removed by LLVM).
+constexpr const char *kEndUnusedAttr = "eco.end_unused";
+
+// The unit attribute SpanToLLVM sets on an access (eco.span.store, write, copy)
+// whose buffer (copy: destination) is an array from an eco.span.alloc earlier in
+// the same block with no op that may collect in between: the builder cannot have
+// been forwarded, so the access addresses it with no forwarding check.
+constexpr const char *kFreshBuilderAttr = "eco.fresh_builder";
+
 // Builds an index cursor of LLVM type `cursorType` from `pos` and `end` (i64).
 static Value createIndexCursor(OpBuilder &b, Location loc, Value pos, Value end,
                                Type cursorType) {
@@ -902,6 +920,57 @@ static Value arrayLength32(OpBuilder &b, Location loc, const SpanRuntimeFuncs &r
     return LLVM::LoadOp::create(b, loc, b.getI32Type(), ptr, 4);
 }
 
+// Returns the element of SSA type `valueType` in slot `idx` (i64) of the array
+// `arr` (`resolved` as for `arraySlotPtr`), its load tagged `noalias` with
+// `noalias` when given. A boxed slot's word becomes a pointer through the
+// slot-cast barrier (heapLoadI64ToValue).
+static Value loadArraySlot(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt, Value arr, Value idx,
+                           Type valueType, const TypeConverter *tc, bool resolved, ArrayAttr noalias) {
+    auto i64 = b.getI64Type();
+    Value slot = arraySlotPtr(b, loc, rt, arr, idx, resolved);
+    bool boxed = isa<eco::ValueType>(valueType);
+    Type t = boxed ? i64 : tc->convertType(valueType);
+    auto ld = LLVM::LoadOp::create(b, loc, t, slot, layout::Alignment);
+    if (noalias)
+        ld.setNoaliasScopesAttr(noalias);
+    return boxed ? eco::detail::heapLoadI64ToValue(b, loc, ld.getResult()) : ld.getResult();
+}
+
+// Stores `v`, of SSA type `valueType`, in slot `idx` (i64) of the array `arr`
+// being built, as an i64 word (a Float bitcast, a Char zero-extended, a boxed
+// value through the slot-cast barrier and tagged `eco.boxed_slot`), its stores
+// in the alias scopes `own` when given. For a boxed value the array's length
+// then becomes `idx + 1` (SPAN_005).
+static void storeArraySlot(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt, Value arr, Value idx,
+                           Value v, Type valueType, bool resolved, ArrayAttr own) {
+    auto i64 = b.getI64Type();
+    Value slot = arraySlotPtr(b, loc, rt, arr, idx, resolved);
+    bool boxed = isa<eco::ValueType>(valueType);
+    Value word;
+    if (boxed)
+        word = eco::detail::heapStoreValueToI64(b, loc, v);
+    else if (valueType.isF64())
+        word = LLVM::BitcastOp::create(b, loc, i64, v);
+    else if (eco::isEcoCharType(valueType))
+        word = LLVM::ZExtOp::create(b, loc, i64, v);
+    else
+        word = v;
+    auto store = LLVM::StoreOp::create(b, loc, word, slot, layout::Alignment);
+    if (own)
+        store.setAliasScopesAttr(own);
+    if (boxed) {
+        store->setAttr("eco.boxed_slot", b.getUnitAttr());
+        Value next = LLVM::AddOp::create(b, loc, i64, idx, LLVM::ConstantOp::create(b, loc, i64, 1));
+        Value next32 = LLVM::TruncOp::create(b, loc, b.getI32Type(), next);
+        Value lenPtr = arrayFieldPtr(b, loc, rt, arr,
+            LLVM::ConstantOp::create(b, loc, i64, static_cast<int64_t>(layout::ArrayLengthOffset)),
+            resolved);
+        auto lenStore = LLVM::StoreOp::create(b, loc, next32, lenPtr, 4);
+        if (own)
+            lenStore.setAliasScopesAttr(own);
+    }
+}
+
 /**
  * Lowers eco.span.load: the slot at the cursor's position plus `index`, loaded as
  * the element's type. A boxed slot's word becomes a pointer through the slot-cast
@@ -922,18 +991,9 @@ struct SpanLoadOpLowering : public OpConversionPattern<eco::SpanLoadOp> {
         auto i64 = rewriter.getI64Type();
         Value pos = indexCursorField(rewriter, loc, adaptor.getCursor(), 0);
         Value idx = LLVM::AddOp::create(rewriter, loc, i64, pos, adaptor.getIndex());
-        Value slot = arraySlotPtr(rewriter, loc, rt, adaptor.getBuffer(), idx, op.getResolved());
-        Type valueType = op.getValue().getType();
-        ArrayAttr noalias = scopes.loadNoalias.lookup(op);
-        bool boxed = isa<eco::ValueType>(valueType);
-        Type t = boxed ? i64 : getTypeConverter()->convertType(valueType);
-        auto ld = LLVM::LoadOp::create(rewriter, loc, t, slot, layout::Alignment);
-        if (noalias)
-            ld.setNoaliasScopesAttr(noalias);
-        if (boxed)
-            rewriter.replaceOp(op, eco::detail::heapLoadI64ToValue(rewriter, loc, ld.getResult()));
-        else
-            rewriter.replaceOp(op, ld.getResult());
+        rewriter.replaceOp(op, loadArraySlot(rewriter, loc, rt, adaptor.getBuffer(), idx,
+                                             op.getValue().getType(), getTypeConverter(),
+                                             op.getResolved(), scopes.loadNoalias.lookup(op)));
         return success();
     }
 };
@@ -959,36 +1019,9 @@ struct SpanStoreOpLowering : public OpConversionPattern<eco::SpanStoreOp> {
         auto i64 = rewriter.getI64Type();
         Value pos = indexCursorField(rewriter, loc, adaptor.getCursor(), 0);
         Value idx = LLVM::AddOp::create(rewriter, loc, i64, pos, adaptor.getIndex());
-        Value slot = arraySlotPtr(rewriter, loc, rt, adaptor.getBuffer(), idx, op.getResolved());
-        Type valueType = op.getValue().getType();
-        Value v = adaptor.getValue();
-        bool boxed = isa<eco::ValueType>(valueType);
-        Value word;
-        if (boxed)
-            word = eco::detail::heapStoreValueToI64(rewriter, loc, v);
-        else if (valueType.isF64())
-            word = LLVM::BitcastOp::create(rewriter, loc, i64, v);
-        else if (eco::isEcoCharType(valueType))
-            word = LLVM::ZExtOp::create(rewriter, loc, i64, v);
-        else
-            word = v;
-        auto store = LLVM::StoreOp::create(rewriter, loc, word, slot, layout::Alignment);
-        ArrayAttr own = scopes.storeScopes.lookup(op);
-        if (own)
-            store.setAliasScopesAttr(own);
-        if (boxed) {
-            store->setAttr("eco.boxed_slot", rewriter.getUnitAttr());
-            Value next = LLVM::AddOp::create(rewriter, loc, i64, idx,
-                                             LLVM::ConstantOp::create(rewriter, loc, i64, 1));
-            Value next32 = LLVM::TruncOp::create(rewriter, loc, rewriter.getI32Type(), next);
-            Value lenPtr = arrayFieldPtr(rewriter, loc, rt, adaptor.getBuffer(),
-                LLVM::ConstantOp::create(rewriter, loc, i64,
-                                         static_cast<int64_t>(layout::ArrayLengthOffset)),
-                op.getResolved());
-            auto lenStore = LLVM::StoreOp::create(rewriter, loc, next32, lenPtr, 4);
-            if (own)
-                lenStore.setAliasScopesAttr(own);
-        }
+        storeArraySlot(rewriter, loc, rt, adaptor.getBuffer(), idx, adaptor.getValue(),
+                       op.getValue().getType(), op.getResolved() || op->hasAttr(kFreshBuilderAttr),
+                       scopes.storeScopes.lookup(op));
         rewriter.eraseOp(op);
         return success();
     }
@@ -1095,6 +1128,37 @@ struct SpanAllocOpLowering : public OpConversionPattern<eco::SpanAllocOp> {
  * Lowers eco.span.cursor to a cursor from the buffer's data pointer to that
  * pointer plus its length, both read from the runtime.
  */
+
+
+// Returns whether no op reads the end of the index cursor `cursor`, following it
+// through the ops that thread it into a new cursor (read, write, advance,
+// extract, copy). Any other user, `require` and `finish` among them, reads it,
+// as does a use the walk does not know (a loop or a branch).
+static bool indexCursorEndUnused(Value cursor) {
+    SmallVector<Value, 8> work{cursor};
+    while (!work.empty()) {
+        Value c = work.pop_back_val();
+        for (OpOperand &use : c.getUses()) {
+            Operation *u = use.getOwner();
+            if (isa<eco::SpanLoadOp, eco::SpanStoreOp>(u))
+                continue;
+            if (auto r = dyn_cast<eco::SpanReadOp>(u))
+                work.push_back(r.getResult());
+            else if (auto w = dyn_cast<eco::SpanWriteOp>(u))
+                work.push_back(w.getResult());
+            else if (auto a = dyn_cast<eco::SpanAdvanceOp>(u))
+                work.push_back(a.getResult());
+            else if (auto x = dyn_cast<eco::SpanExtractOp>(u))
+                work.push_back(x.getResult());
+            else if (auto cp = dyn_cast<eco::SpanCopyOp>(u))
+                work.push_back(use.get() == cp.getDstCursor() ? cp.getDstResult() : cp.getSrcResult());
+            else
+                return false;
+        }
+    }
+    return true;
+}
+
 struct SpanCursorOpLowering : public OpConversionPattern<eco::SpanCursorOp> {
     const SpanRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations, which must outlive it.
@@ -1109,8 +1173,10 @@ struct SpanCursorOpLowering : public OpConversionPattern<eco::SpanCursorOp> {
         auto cursorEcoType = cast<eco::SpanCursorType>(op.getType());
         if (isIndexCursor(cursorEcoType)) {
             auto i64 = rewriter.getI64Type();
-            Value len = LLVM::ZExtOp::create(rewriter, loc, i64,
-                arrayLength32(rewriter, loc, rt, adaptor.getBuffer()));
+            Value len = op->hasAttr(kEndUnusedAttr)
+                ? LLVM::ConstantOp::create(rewriter, loc, i64, 0).getResult()
+                : LLVM::ZExtOp::create(rewriter, loc, i64,
+                      arrayLength32(rewriter, loc, rt, adaptor.getBuffer())).getResult();
 #if ECO_HEAP_VALIDATE
             // HEAP_046: a non-empty array has the element kind its Elm type gives.
             Value kind = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(),
@@ -1155,13 +1221,13 @@ struct SpanLengthOpLowering : public OpConversionPattern<eco::SpanLengthOp> {
     LogicalResult
     matchAndRewrite(eco::SpanLengthOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
-        if (op.getFamily() == eco::SpanFamily::Array) {
-            rewriter.replaceOp(op, arrayLength32(rewriter, op.getLoc(), rt, adaptor.getBuffer()));
-            return success();
-        }
-        auto result = LLVM::CallOp::create(rewriter,
-            op.getLoc(), rt.bytebufferLen, ValueRange{adaptor.getBuffer()});
-        rewriter.replaceOp(op, result.getResult());
+        Value len32 = op.getFamily() == eco::SpanFamily::Array
+            ? arrayLength32(rewriter, op.getLoc(), rt, adaptor.getBuffer())
+            : LLVM::CallOp::create(rewriter, op.getLoc(), rt.bytebufferLen,
+                                   ValueRange{adaptor.getBuffer()}).getResult();
+        if (op.getLength().getType().isInteger(64))
+            len32 = LLVM::ZExtOp::create(rewriter, op.getLoc(), rewriter.getI64Type(), len32);
+        rewriter.replaceOp(op, len32);
         return success();
     }
 };
@@ -1182,11 +1248,18 @@ struct SpanRequireOpLowering : public OpConversionPattern<eco::SpanRequireOp> {
         auto loc = op.getLoc();
         auto i64 = rewriter.getI64Type();
 
-        Value ptr = extractPtr(rewriter, loc, adaptor.getCursor());
-        Value end = extractEnd(rewriter, loc, adaptor.getCursor());
-        Value ptrInt = LLVM::PtrToIntOp::create(rewriter, loc, i64, ptr);
-        Value endInt = LLVM::PtrToIntOp::create(rewriter, loc, i64, end);
-        Value avail = LLVM::SubOp::create(rewriter, loc, endInt, ptrInt);
+        Value avail;
+        if (isIndexCursorValue(op.getCursor())) {
+            avail = LLVM::SubOp::create(rewriter, loc,
+                indexCursorField(rewriter, loc, adaptor.getCursor(), 1),
+                indexCursorField(rewriter, loc, adaptor.getCursor(), 0));
+        } else {
+            Value ptr = extractPtr(rewriter, loc, adaptor.getCursor());
+            Value end = extractEnd(rewriter, loc, adaptor.getCursor());
+            Value ptrInt = LLVM::PtrToIntOp::create(rewriter, loc, i64, ptr);
+            Value endInt = LLVM::PtrToIntOp::create(rewriter, loc, i64, end);
+            avail = LLVM::SubOp::create(rewriter, loc, endInt, ptrInt);
+        }
 
         Value count = adaptor.getCount();
         if (count.getType() != i64)
@@ -1201,17 +1274,60 @@ struct SpanRequireOpLowering : public OpConversionPattern<eco::SpanRequireOp> {
 };
 
 /**
+ * Lowers eco.span.advance: an index cursor's position plus `count`, or a byte
+ * cursor's pointer `count` bytes on.
+ */
+struct SpanAdvanceOpLowering : public OpConversionPattern<eco::SpanAdvanceOp> {
+    using OpConversionPattern::OpConversionPattern;
+
+    LogicalResult
+    matchAndRewrite(eco::SpanAdvanceOp op, OpAdaptor adaptor,
+                    ConversionPatternRewriter &rewriter) const override {
+        auto loc = op.getLoc();
+        auto i64 = rewriter.getI64Type();
+        Type cursorType = getTypeConverter()->convertType(op.getType());
+        Value n = adaptor.getCount();
+        if (n.getType() != i64)
+            n = LLVM::ZExtOp::create(rewriter, loc, i64, n);
+        if (isIndexCursorValue(op.getCursor())) {
+            Value pos = LLVM::AddOp::create(rewriter, loc, i64,
+                indexCursorField(rewriter, loc, adaptor.getCursor(), 0), n);
+            rewriter.replaceOp(op, createIndexCursor(rewriter, loc, pos,
+                indexCursorField(rewriter, loc, adaptor.getCursor(), 1), cursorType));
+        } else {
+            rewriter.replaceOp(op, advanceCursor(rewriter, loc, adaptor.getCursor(), n, cursorType));
+        }
+        return success();
+    }
+};
+
+/**
  * Lowers eco.span.write to a store of the value's low byte and a cursor one
  * byte further on.
  */
 struct SpanWriteOpLowering : public OpConversionPattern<eco::SpanWriteOp> {
-    using OpConversionPattern::OpConversionPattern;
+    const SpanRuntimeFuncs &rt;
+    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    SpanWriteOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
+        : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
     matchAndRewrite(eco::SpanWriteOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getType());
+
+        if (isIndexCursorValue(op.getCursor())) {
+            // An array cursor: a store at the position, then the position one on.
+            Value pos = indexCursorField(rewriter, loc, adaptor.getCursor(), 0);
+            storeArraySlot(rewriter, loc, rt, adaptor.getBuffer(), pos, adaptor.getValue(),
+                           op.getValue().getType(), op->hasAttr(kFreshBuilderAttr), ArrayAttr());
+            Value next = LLVM::AddOp::create(rewriter, loc, pos,
+                LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(), 1));
+            rewriter.replaceOp(op, createIndexCursor(rewriter, loc, next,
+                indexCursorField(rewriter, loc, adaptor.getCursor(), 1), cursorType));
+            return success();
+        }
 
         Value ptr = extractPtr(rewriter, loc, adaptor.getCursor());
 
@@ -1305,8 +1421,10 @@ struct SpanWriteScalarOpLowering : public OpConversionPattern<eco::SpanWriteScal
 };
 
 /**
- * Lowers eco.span.copy to a memcpy of the source buffer's whole contents and
- * a cursor that many bytes further on.
+ * Lowers eco.span.copy to one memcpy of `count` elements and both cursors that
+ * many elements further on. For bytes, between the raw cursors; for an array,
+ * between the slots at the cursors' positions, each base resolved once, after
+ * which a boxed destination's length covers the copied slots (SPAN_005).
  */
 struct SpanCopyOpLowering : public OpConversionPattern<eco::SpanCopyOp> {
     const SpanRuntimeFuncs &rt;
@@ -1318,28 +1436,87 @@ struct SpanCopyOpLowering : public OpConversionPattern<eco::SpanCopyOp> {
     matchAndRewrite(eco::SpanCopyOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
-        Type cursorType = getTypeConverter()->convertType(op.getType());
+        auto i64 = rewriter.getI64Type();
+        Type cursorType = getTypeConverter()->convertType(op.getDstResult().getType());
+        Value n = adaptor.getCount();
+        Value n64 = n.getType() == i64 ? n : LLVM::ZExtOp::create(rewriter, loc, i64, n).getResult();
 
-        Value ptr = extractPtr(rewriter, loc, adaptor.getCursor());
+        if (isIndexCursorValue(op.getDstCursor())) {
+            Value dpos = indexCursorField(rewriter, loc, adaptor.getDstCursor(), 0);
+            Value spos = indexCursorField(rewriter, loc, adaptor.getSrcCursor(), 0);
+            bool fresh = op->hasAttr(kFreshBuilderAttr);
+            Value dst = arraySlotPtr(rewriter, loc, rt, adaptor.getDst(), dpos, fresh);
+            Value src = arraySlotPtr(rewriter, loc, rt, adaptor.getSrc(), spos);
+            Value bytes = LLVM::MulOp::create(rewriter, loc, i64, n64,
+                LLVM::ConstantOp::create(rewriter, loc, i64, static_cast<int64_t>(layout::PtrSize)));
+            LLVM::MemcpyOp::create(rewriter, loc, dst, src, bytes, /*isVolatile=*/false);
+            Value dnext = LLVM::AddOp::create(rewriter, loc, i64, dpos, n64);
+            Value snext = LLVM::AddOp::create(rewriter, loc, i64, spos, n64);
+            if (cast<eco::SpanCursorType>(op.getDstCursor().getType()).getElem() == eco::SpanElem::Boxed) {
+                // The length is raised only when something was copied: a zero copy into
+                // an empty builder leaves the length the builder has.
+                Value lenPtr = arrayFieldPtr(rewriter, loc, rt, adaptor.getDst(),
+                    LLVM::ConstantOp::create(rewriter, loc, i64,
+                                             static_cast<int64_t>(layout::ArrayLengthOffset)),
+                    fresh);
+                Value old = LLVM::ZExtOp::create(rewriter, loc, i64,
+                    LLVM::LoadOp::create(rewriter, loc, rewriter.getI32Type(), lenPtr, 4));
+                Value grows = LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::ugt, dnext, old);
+                Value len = LLVM::SelectOp::create(rewriter, loc, grows, dnext, old);
+                LLVM::StoreOp::create(rewriter, loc,
+                    LLVM::TruncOp::create(rewriter, loc, rewriter.getI32Type(), len), lenPtr, 4);
+            }
+            rewriter.replaceOp(op, {
+                createIndexCursor(rewriter, loc, dnext,
+                    indexCursorField(rewriter, loc, adaptor.getDstCursor(), 1), cursorType),
+                createIndexCursor(rewriter, loc, snext,
+                    indexCursorField(rewriter, loc, adaptor.getSrcCursor(), 1), cursorType)});
+            return success();
+        }
 
-        auto srcDataCall = LLVM::CallOp::create(rewriter,
-            loc, rt.bytebufferData, ValueRange{adaptor.getSource()});
-        Value srcPtr = srcDataCall.getResult();
+        Value dptr = extractPtr(rewriter, loc, adaptor.getDstCursor());
+        Value sptr = extractPtr(rewriter, loc, adaptor.getSrcCursor());
+        LLVM::MemcpyOp::create(rewriter, loc, dptr, sptr, n64, /*isVolatile=*/false);
+        rewriter.replaceOp(op, {
+            advanceCursor(rewriter, loc, adaptor.getDstCursor(), n64, cursorType),
+            advanceCursor(rewriter, loc, adaptor.getSrcCursor(), n64, cursorType)});
+        return success();
+    }
+};
 
-        auto srcLenCall = LLVM::CallOp::create(rewriter,
-            loc, rt.bytebufferLen, ValueRange{adaptor.getSource()});
-        Value len = srcLenCall.getResult();
+/**
+ * Lowers eco.span.fill on an array builder to `eco_array_fill` with the value's
+ * slot word, and the cursor `count` elements on.
+ */
+struct SpanFillOpLowering : public OpConversionPattern<eco::SpanFillOp> {
+    const SpanRuntimeFuncs &rt;
+    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    SpanFillOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
+        : OpConversionPattern(tc, ctx), rt(rt) {}
 
-        Value len64 = LLVM::ZExtOp::create(rewriter,
-            loc, rewriter.getI64Type(), len);
-
-        LLVM::MemcpyOp::create(rewriter,
-            loc, ptr, srcPtr, len64, /*isVolatile=*/false);
-
-        Value newCursor = advanceCursor(rewriter, loc, adaptor.getCursor(),
-                                        len, cursorType);
-
-        rewriter.replaceOp(op, newCursor);
+    LogicalResult
+    matchAndRewrite(eco::SpanFillOp op, OpAdaptor adaptor,
+                    ConversionPatternRewriter &rewriter) const override {
+        auto loc = op.getLoc();
+        auto i64 = rewriter.getI64Type();
+        Type valueType = op.getValue().getType();
+        Value v = adaptor.getValue();
+        Value word;
+        if (isa<eco::ValueType>(valueType))
+            word = eco::detail::heapStoreValueToI64(rewriter, loc, v);
+        else if (valueType.isF64())
+            word = LLVM::BitcastOp::create(rewriter, loc, i64, v);
+        else if (eco::isEcoCharType(valueType))
+            word = LLVM::ZExtOp::create(rewriter, loc, i64, v);
+        else
+            word = v;
+        Value pos = indexCursorField(rewriter, loc, adaptor.getCursor(), 0);
+        LLVM::CallOp::create(rewriter, loc, rt.arrayFill,
+                             ValueRange{adaptor.getBuffer(), pos, adaptor.getCount(), word});
+        Value next = LLVM::AddOp::create(rewriter, loc, i64, pos, adaptor.getCount());
+        rewriter.replaceOp(op, createIndexCursor(rewriter, loc, next,
+            indexCursorField(rewriter, loc, adaptor.getCursor(), 1),
+            getTypeConverter()->convertType(op.getResult().getType())));
         return success();
     }
 };
@@ -1447,13 +1624,28 @@ struct BytesEncoderWriteOpLowering : public OpConversionPattern<eco::BytesEncode
  * Lowers eco.span.read to a byte load zero-extended to i64.
  */
 struct SpanReadOpLowering : public OpConversionPattern<eco::SpanReadOp> {
-    using OpConversionPattern::OpConversionPattern;
+    const SpanRuntimeFuncs &rt;
+    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    SpanReadOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
+        : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
     matchAndRewrite(eco::SpanReadOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
         Type cursorType = getTypeConverter()->convertType(op.getResult().getType());
+
+        if (isIndexCursorValue(op.getCursor())) {
+            // An array cursor: the slot at the position, then the position one on.
+            Value pos = indexCursorField(rewriter, loc, adaptor.getCursor(), 0);
+            Value x = loadArraySlot(rewriter, loc, rt, adaptor.getBuffer(), pos, op.getValue().getType(),
+                                    getTypeConverter(), /*resolved=*/false, ArrayAttr());
+            Value next = LLVM::AddOp::create(rewriter, loc, pos,
+                LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(), 1));
+            rewriter.replaceOp(op, {x, createIndexCursor(rewriter, loc, next,
+                indexCursorField(rewriter, loc, adaptor.getCursor(), 1), cursorType)});
+            return success();
+        }
 
         Value ptr = extractPtr(rewriter, loc, adaptor.getCursor());
 
@@ -1701,31 +1893,54 @@ struct SpanFinishOpLowering : public OpConversionPattern<eco::SpanFinishOp> {
 };
 
 /**
- * Lowers eco.span.extract to a new ByteBuffer holding the next `count` bytes
- * and a cursor past them.
+ * Lowers eco.span.extract to a new object holding the next `count` elements
+ * of `buffer` and a cursor past them.
  *
- * The allocation may run a GC that moves the source buffer, so the cursor's
- * offsets are taken before it and the source pointer and new cursor are
- * rebuilt from the source buffer after it. The pattern fails to match when
- * `gc` knows no buffer for the cursor. It keeps references to `rt` and `gc`,
- * which must outlive it.
+ * For bytes, the allocation may run a GC that moves the source buffer, so the
+ * cursor's offsets are taken before it and the source pointer and new cursor
+ * are rebuilt from the source buffer, an `!eco.value` RS4GC relocates, after
+ * it. An array's index cursor needs nothing (SPAN_004). It keeps a reference
+ * to `rt`, which must outlive it.
  */
 struct SpanExtractOpLowering : public OpConversionPattern<eco::SpanExtractOp> {
     const SpanRuntimeFuncs &rt;
-    SpanGCSafety &gc;
-    // Creates the pattern over `rt`'s declarations and `gc`'s buffers.
-    SpanExtractOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt,
-                          SpanGCSafety &gc)
-        : OpConversionPattern(tc, ctx), rt(rt), gc(gc) {}
+    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    SpanExtractOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
+        : OpConversionPattern(tc, ctx), rt(rt) {}
 
     LogicalResult
     matchAndRewrite(eco::SpanExtractOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         auto loc = op.getLoc();
+        auto i64 = rewriter.getI64Type();
         Type cursorType = getTypeConverter()->convertType(op.getResult().getType());
-        Value source = convertedBufferOf(gc, op.getCursor(), rewriter);
-        if (!source)
-            return rewriter.notifyMatchFailure(op, "buffer of the cursor unknown");
+        Value count = adaptor.getCount();
+        Value count64 = count.getType() == i64 ? count
+                                               : LLVM::ZExtOp::create(rewriter, loc, i64, count).getResult();
+
+        if (isIndexCursorValue(op.getCursor())) {
+            // A new array builder of `count` slots, one memcpy from the source's slots
+            // at the position, published. The source is a GC value across the
+            // allocation and the index cursor holds no pointer (SPAN_004).
+            auto ct = cast<eco::SpanCursorType>(op.getCursor().getType());
+            Value kind = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(), arrayKindOf(ct));
+            Value fresh = LLVM::CallOp::create(rewriter, loc, rt.arrayBuilderAlloc,
+                                               ValueRange{count64, kind}).getResult();
+            Value pos = indexCursorField(rewriter, loc, adaptor.getCursor(), 0);
+            Value zero = LLVM::ConstantOp::create(rewriter, loc, i64, 0);
+            Value dst = arraySlotPtr(rewriter, loc, rt, fresh, zero);
+            Value src = arraySlotPtr(rewriter, loc, rt, adaptor.getBuffer(), pos);
+            Value bytes = LLVM::MulOp::create(rewriter, loc, i64, count64,
+                LLVM::ConstantOp::create(rewriter, loc, i64, static_cast<int64_t>(layout::PtrSize)));
+            LLVM::MemcpyOp::create(rewriter, loc, dst, src, bytes, /*isVolatile=*/false);
+            LLVM::CallOp::create(rewriter, loc, rt.arrayBuilderFinish, ValueRange{fresh, count64});
+            Value next = LLVM::AddOp::create(rewriter, loc, i64, pos, count64);
+            rewriter.replaceOp(op, {fresh, createIndexCursor(rewriter, loc, next,
+                indexCursorField(rewriter, loc, adaptor.getCursor(), 1), cursorType)});
+            return success();
+        }
+
+        Value source = adaptor.getBuffer();
 
         // Offsets of the cursor in the source, before the allocation.
         Value data0 = LLVM::CallOp::create(rewriter,
@@ -1733,7 +1948,9 @@ struct SpanExtractOpLowering : public OpConversionPattern<eco::SpanExtractOp> {
         auto [pos, endOff] = cursorOffsets(rewriter, loc, adaptor.getCursor(), data0);
 
         auto allocCall = LLVM::CallOp::create(rewriter,
-            loc, rt.allocBytebuffer, ValueRange{adaptor.getCount()});
+            loc, rt.allocBytebuffer, ValueRange{count.getType() == i64
+                ? LLVM::TruncOp::create(rewriter, loc, rewriter.getI32Type(), count).getResult()
+                : count});
         Value newBuffer = allocCall.getResult();
 
         // Re-derive the source pointer from the relocated buffer.
@@ -1748,9 +1965,7 @@ struct SpanExtractOpLowering : public OpConversionPattern<eco::SpanExtractOp> {
             loc, rt.bytebufferData, ValueRange{newBuffer});
         Value dstPtr = dataCall.getResult();
 
-        Value len64 = LLVM::ZExtOp::create(rewriter,
-            loc, rewriter.getI64Type(), adaptor.getCount());
-        LLVM::MemcpyOp::create(rewriter, loc, dstPtr, srcPtr, len64, /*isVolatile=*/false);
+        LLVM::MemcpyOp::create(rewriter, loc, dstPtr, srcPtr, count64, /*isVolatile=*/false);
 
         Value newCursor = advanceCursor(
             rewriter, loc, createCursor(rewriter, loc, srcPtr, end, cursorType),
@@ -1889,6 +2104,34 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
                 return;
             }
 
+        // Accesses to a builder allocated earlier in the block, no GC point between.
+        for (Operation *top : spanTops)
+            top->walk([&](eco::SpanAllocOp a) {
+                if (!isIndexCursor(cast<eco::SpanCursorType>(a.getCursor().getType())))
+                    return;
+                Value buf = a.getBuffer();
+                for (Operation *op = a->getNextNode(); op; op = op->getNextNode()) {
+                    Value target;
+                    if (auto st = dyn_cast<eco::SpanStoreOp>(op))
+                        target = st.getBuffer();
+                    else if (auto w = dyn_cast<eco::SpanWriteOp>(op))
+                        target = w.getBuffer();
+                    else if (auto cp = dyn_cast<eco::SpanCopyOp>(op))
+                        target = cp.getDst();
+                    if (target == buf)
+                        op->setAttr(kFreshBuilderAttr, UnitAttr::get(ctx));
+                    if (gcSafety.mayCollect(op))
+                        break;
+                }
+            });
+
+        // Array cursors whose end nothing reads (an Array.get's) skip the length read.
+        for (Operation *top : spanTops)
+            top->walk([&](eco::SpanCursorOp c) {
+                if (isIndexCursor(cast<eco::SpanCursorType>(c.getType())) && indexCursorEndUnused(c.getCursor()))
+                    c->setAttr(kEndUnusedAttr, UnitAttr::get(ctx));
+            });
+
         // The array builders' alias scopes (P3.7), read from the unconverted ops.
         ArrayAliasScopes scopes;
         {
@@ -1896,7 +2139,7 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
             SmallVector<std::pair<Value, LLVM::AliasScopeAttr>> allocs; // per function, below
             for (Operation *top : spanTops) {
                 top->walk([&](eco::SpanAllocOp a) {
-                    if (a.getFamily() != eco::SpanFamily::Array)
+                    if (!isIndexCursor(cast<eco::SpanCursorType>(a.getCursor().getType())))
                         return;
                     scopes.allocScope[a] = LLVM::AliasScopeAttr::get(domain);
                 });
@@ -1945,14 +2188,15 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
         patterns.add<SpanAllocOpLowering>(typeConverter, ctx, rtFuncs, &scopes);
         patterns.add<SpanCursorOpLowering>(typeConverter, ctx, rtFuncs);
         patterns.add<SpanLengthOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<SpanCopyOpLowering>(typeConverter, ctx, rtFuncs);
+        patterns.add<SpanCopyOpLowering, SpanFillOpLowering, SpanReadOpLowering,
+                     SpanWriteOpLowering>(typeConverter, ctx, rtFuncs);
         patterns.add<StringUtf8EncodeOpLowering>(typeConverter, ctx, rtFuncs);
         patterns.add<WidthCallOpLowering<eco::StringUtf8WidthOp>>(typeConverter, ctx,
                                                                   rtFuncs.utf8Width);
         patterns.add<WidthCallOpLowering<eco::BytesEncoderWidthOp>>(typeConverter, ctx,
                                                                    rtFuncs.encoderSize);
         patterns.add<BytesEncoderWriteOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<SpanExtractOpLowering>(typeConverter, ctx, rtFuncs, gcSafety);
+        patterns.add<SpanExtractOpLowering>(typeConverter, ctx, rtFuncs);
         patterns.add<StringUtf8DecodeOpLowering>(typeConverter, ctx, rtFuncs, gcSafety);
         patterns.add<SpanCursorOffsetsOpLowering>(typeConverter, ctx, rtFuncs);
         patterns.add<SpanCursorRebaseOpLowering>(typeConverter, ctx, rtFuncs);
@@ -1964,8 +2208,7 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
 
         patterns.add<
             SpanRequireOpLowering,
-            SpanReadOpLowering,
-            SpanWriteOpLowering,
+            SpanAdvanceOpLowering,
             SpanReadScalarOpLowering,
             SpanWriteScalarOpLowering
         >(typeConverter, ctx);

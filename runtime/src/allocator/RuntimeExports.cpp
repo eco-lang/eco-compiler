@@ -5121,8 +5121,8 @@ extern "C" void eco_array_check_kind([[maybe_unused]] HPtr array_hptr, [[maybe_u
     if (hp.ptr_ind != 0) return;
     [[maybe_unused]] ElmArray* arr = static_cast<ElmArray*>(Allocator::resolveFast(hp));
     assert((arr->length == 0 || (arr->header.unboxed & 0x3) == (intended_kind & 0x3)) &&
-           "eco.array.set: the array is not of the stored value's kind (HEAP_046)");
-    alloc::validateArrayKind(arr, "eco.array.set");
+           "eco.span.cursor: the array is not of the cursor's element kind (HEAP_046)");
+    alloc::validateArrayKind(arr, "eco_array_check_kind");
 }
 
 extern "C" HPtr eco_array_builder_alloc(int64_t capacity, uint32_t kind) {
@@ -5143,6 +5143,17 @@ extern "C" void eco_array_builder_finish(HPtr array_hptr, int64_t length) {
     arr->length = static_cast<u32>(length);
     alloc::clear_builder(&arr->header);
     alloc::validateArrayKind(arr, "eco_array_builder_finish");
+}
+
+extern "C" void eco_array_fill(HPtr array_hptr, int64_t pos, int64_t count, int64_t word) {
+    auto* arr = static_cast<ElmArray*>(hpointerToPtr(array_hptr.toBits()));
+    assert(pos >= 0 && count >= 0 && static_cast<uint64_t>(pos + count) <= arr->header.size &&
+           "eco_array_fill: the fill runs past the capacity");
+    for (int64_t i = 0; i < count; i++)
+        arr->elements[pos + i].i = word;
+    // SPAN_005: a boxed builder's length covers every element written.
+    if ((arr->header.unboxed & 0x3) == 0 && count > 0)
+        arr->length = static_cast<u32>(pos + count);
 }
 
 extern "C" HPtr eco_clone_array(HPtr array_hptr) {

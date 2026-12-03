@@ -86,9 +86,9 @@ of two boxed values, and eco/system's value hash (`eco.hash`). `valueEq` also
 applies to the tests of string-literal patterns.
 
 `arrayTemplates` emits a saturated call of a JsArray kernel that calls back into
-Elm (`map`, `indexedMap`, `initialize`, `foldl`, `foldr`) as an
-`eco.array.template` op, which compiled code expands into a loop over the array
-instead of calling the kernel (plans/eco-span-03-jsarray.md).
+Elm (`map`, `indexedMap`, `initialize`, `foldl`, `foldr`) as that kernel's
+callback op (`eco.array.map`, ...), which compiled code expands into a loop over
+the array instead of calling the kernel (plans/eco-span-03-jsarray.md).
 
 `hashedSpine` lets `Hash.hashed` of an `if`, `case` or `let` slot the
 constructors its branches build, and gives a function whose result is hashed a

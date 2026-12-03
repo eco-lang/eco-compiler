@@ -12,18 +12,18 @@
 module {
   func.func @main() -> i64 {
     %size = arith.constant 0 : i32
-    %buffer, %cursor = eco.span.alloc bytes %size : i32 -> !eco.value, !eco.span.cursor<u8>
-    eco.span.finish %buffer, %cursor : !eco.value, !eco.span.cursor<u8>
+    %buffer, %cursor = eco.span.alloc %size : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
+    eco.span.finish %buffer, %cursor : !eco.value, !eco.span.cursor<bytes, u8>
 
     %len = eco.span.length bytes %buffer : !eco.value -> i32
     %len64 = arith.extui %len : i32 to i64
     eco.dbg %len64 : i64
 
-    %r = eco.span.cursor bytes %buffer : !eco.value -> !eco.span.cursor<u8>
+    %r = eco.span.cursor %buffer : !eco.value -> !eco.span.cursor<bytes, u8>
     %z = arith.constant 0 : i32
     %one = arith.constant 1 : i32
-    %ok0 = eco.span.require %r, %z : !eco.span.cursor<u8>, i32
-    %ok1 = eco.span.require %r, %one : !eco.span.cursor<u8>, i32
+    %ok0 = eco.span.require %r, %z : !eco.span.cursor<bytes, u8>, i32
+    %ok1 = eco.span.require %r, %one : !eco.span.cursor<bytes, u8>, i32
     %i0 = arith.extui %ok0 : i1 to i64
     %i1 = arith.extui %ok1 : i1 to i64
     eco.dbg %i0 : i64

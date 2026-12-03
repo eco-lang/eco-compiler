@@ -7,7 +7,7 @@ No encoder or decoder value is walked at run time, except for a subtree that
 was not recognised.
 
 The output is mostly span operations (`eco.span.*`, design_docs/span-fusion.md),
-whose central value is the _cursor_ (`!eco.span.cursor<u8>`): a position in a
+whose central value is the _cursor_ (`!eco.span.cursor<bytes, u8>`): a position in a
 buffer. Every span read or write takes a cursor and returns a new one, moved on by
 the bytes it covered, so the module threads the current cursor's SSA name through
 everything it emits. Values that
@@ -90,10 +90,11 @@ type alias EmitState =
 -}
 spanCursorType : MlirType
 spanCursorType =
-    NamedStruct "eco.span.cursor<u8>"
+    NamedStruct "eco.span.cursor<bytes, u8>"
 
 
-{-| The `family` attribute of the span ops that take one: the `i32` 0, `bytes`.
+{-| The `family` attribute of `eco.span.length`, the one span op with no cursor
+to name its family: the `i32` 0, `bytes`.
 -}
 bytesFamilyAttr : MlirAttr
 bytesFamilyAttr =
@@ -276,10 +277,7 @@ emitInitCursor widthExpr state =
             Context.freshVar ctx2
 
         allocAttrs =
-            Dict.fromList
-                [ ( "family", bytesFamilyAttr )
-                , ( "_operand_types", ArrayAttr Nothing [ TypeAttr I32 ] )
-                ]
+            Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr I32 ])
 
         ( ctx4, allocOp ) =
             Ops.mlirOp ctx3 "eco.span.alloc"
@@ -701,11 +699,11 @@ emitWriteU8 valueExpr state =
 
         writeAttrs =
             Dict.singleton "_operand_types"
-                (ArrayAttr Nothing [ TypeAttr spanCursorType, TypeAttr I64 ])
+                (ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr spanCursorType, TypeAttr I64 ])
 
         ( ctx3, writeOp ) =
             Ops.mlirOp ctx2 "eco.span.write"
-                |> Ops.opBuilder.withOperands [ state.cursor, valueVar ]
+                |> Ops.opBuilder.withOperands [ state.bufferVar, state.cursor, valueVar ]
                 |> Ops.opBuilder.withResults [ ( newCursor, spanCursorType ) ]
                 |> Ops.opBuilder.withAttrs writeAttrs
                 |> Ops.opBuilder.build
@@ -739,12 +737,12 @@ emitWriteScalar scalar valueType endian valueExpr state =
             Dict.fromList
                 [ ( "scalar", IntAttr (Just I32) scalar )
                 , ( "endian", endianToAttr endian )
-                , ( "_operand_types", ArrayAttr Nothing [ TypeAttr spanCursorType, TypeAttr valueType ] )
+                , ( "_operand_types", ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr spanCursorType, TypeAttr valueType ] )
                 ]
 
         ( ctx3, writeOp ) =
             Ops.mlirOp ctx2 "eco.span.write_scalar"
-                |> Ops.opBuilder.withOperands [ state.cursor, valueVar ]
+                |> Ops.opBuilder.withOperands [ state.bufferVar, state.cursor, valueVar ]
                 |> Ops.opBuilder.withResults [ ( newCursor, spanCursorType ) ]
                 |> Ops.opBuilder.withAttrs writeAttrs
                 |> Ops.opBuilder.build
@@ -757,8 +755,9 @@ emitWriteScalar scalar valueType endian valueExpr state =
     }
 
 
-{-| Emits an `eco.span.copy` copying the bytes value of `bytesExpr` into the
-buffer, and moves the cursor past it.
+{-| Emits a copy of the whole bytes value of `bytesExpr` into the buffer: an
+`eco.span.cursor` over it, its `eco.span.length`, and an `eco.span.copy` of that
+many bytes from that cursor to the buffer's, and moves the cursor past them.
 -}
 emitWriteBytes : Mono.MonoExpr -> EmitState -> EmitState
 emitWriteBytes bytesExpr state =
@@ -766,27 +765,60 @@ emitWriteBytes bytesExpr state =
         ( exprResult, hoisted ) =
             compileValue bytesExpr state
 
-        ( newCursor, ctx2 ) =
+        srcVar =
+            exprResult.resultVar
+
+        srcType =
+            exprResult.resultType
+
+        ( srcCursor, ctx1 ) =
             Context.freshVar exprResult.ctx
 
-        writeAttrs =
-            Dict.fromList
-                [ ( "family", bytesFamilyAttr )
-                , ( "_operand_types", ArrayAttr Nothing [ TypeAttr spanCursorType, TypeAttr exprResult.resultType ] )
-                ]
+        ( lenVar, ctx2 ) =
+            Context.freshVar ctx1
 
-        ( ctx3, writeOp ) =
-            Ops.mlirOp ctx2 "eco.span.copy"
-                |> Ops.opBuilder.withOperands [ state.cursor, exprResult.resultVar ]
-                |> Ops.opBuilder.withResults [ ( newCursor, spanCursorType ) ]
-                |> Ops.opBuilder.withAttrs writeAttrs
+        ( newCursor, ctx3 ) =
+            Context.freshVar ctx2
+
+        ( srcAfter, ctx4 ) =
+            Context.freshVar ctx3
+
+        ( ctx5, cursorOp ) =
+            Ops.mlirOp ctx4 "eco.span.cursor"
+                |> Ops.opBuilder.withOperands [ srcVar ]
+                |> Ops.opBuilder.withResults [ ( srcCursor, spanCursorType ) ]
+                |> Ops.opBuilder.withAttrs (Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr srcType ]))
+                |> Ops.opBuilder.build
+
+        ( ctx6, lengthOp ) =
+            Ops.mlirOp ctx5 "eco.span.length"
+                |> Ops.opBuilder.withOperands [ srcVar ]
+                |> Ops.opBuilder.withResults [ ( lenVar, I32 ) ]
+                |> Ops.opBuilder.withAttrs
+                    (Dict.fromList
+                        [ ( "family", bytesFamilyAttr )
+                        , ( "_operand_types", ArrayAttr Nothing [ TypeAttr srcType ] )
+                        ]
+                    )
+                |> Ops.opBuilder.build
+
+        ( ctx7, copyOp ) =
+            Ops.mlirOp ctx6 "eco.span.copy"
+                |> Ops.opBuilder.withOperands [ state.bufferVar, state.cursor, srcVar, srcCursor, lenVar ]
+                |> Ops.opBuilder.withResults [ ( newCursor, spanCursorType ), ( srcAfter, spanCursorType ) ]
+                |> Ops.opBuilder.withAttrs
+                    (Dict.singleton "_operand_types"
+                        (ArrayAttr Nothing
+                            [ TypeAttr Types.ecoValue, TypeAttr spanCursorType, TypeAttr srcType, TypeAttr spanCursorType, TypeAttr I32 ]
+                        )
+                    )
                 |> Ops.opBuilder.build
     in
     { state
-        | ctx = ctx3
+        | ctx = ctx7
         , cursor = newCursor
         , hoisted = hoisted
-        , ops = writeOp :: (List.reverse exprResult.ops ++ state.ops)
+        , ops = copyOp :: lengthOp :: cursorOp :: (List.reverse exprResult.ops ++ state.ops)
     }
 
 
@@ -1134,10 +1166,7 @@ emitFusedDecoder compileExpr ctx bytesVar program =
             Context.freshVar ctx
 
         initAttrs =
-            Dict.fromList
-                [ ( "family", bytesFamilyAttr )
-                , ( "_operand_types", ArrayAttr Nothing [ TypeAttr Types.ecoValue ] )
-                ]
+            Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr Types.ecoValue ])
 
         ( ctx2, initOp ) =
             Ops.mlirOp ctx1 "eco.span.cursor"
@@ -1303,7 +1332,7 @@ emitReadWithNestedScfIf read placeholderVar restOps state =
 
         ( ctx5, readOp ) =
             Ops.mlirOp ctx4 read.opName
-                |> Ops.opBuilder.withOperands [ state.cursor ]
+                |> Ops.opBuilder.withOperands [ state.bytesVar, state.cursor ]
                 |> Ops.opBuilder.withAttrs (fixedReadAttrs read)
                 |> Ops.opBuilder.withResults [ ( valueVar, read.valueType ), ( newCursor, spanCursorType ) ]
                 |> Ops.opBuilder.build
@@ -1403,14 +1432,12 @@ emitReadBytesNested lenExpr placeholderVar restOps state =
             Context.freshVar ctx3
 
         readAttrs =
-            Dict.fromList
-                [ ( "family", bytesFamilyAttr )
-                , ( "_operand_types", ArrayAttr Nothing [ TypeAttr spanCursorType, TypeAttr I32 ] )
-                ]
+            Dict.singleton "_operand_types"
+                (ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr spanCursorType, TypeAttr I32 ])
 
         ( ctx5, readOp ) =
             Ops.mlirOp ctx4 "eco.span.extract"
-                |> Ops.opBuilder.withOperands [ state.cursor, lenI32Var ]
+                |> Ops.opBuilder.withOperands [ state.bytesVar, state.cursor, lenI32Var ]
                 |> Ops.opBuilder.withAttrs readAttrs
                 |> Ops.opBuilder.withResults [ ( bytesVar, Types.ecoValue ), ( newCursor, spanCursorType ) ]
                 |> Ops.opBuilder.build
@@ -1625,14 +1652,12 @@ emitReadBytesVarNested lenPlaceholderVar resultPlaceholderVar restOps state =
             Context.freshVar ctx3
 
         readAttrs =
-            Dict.fromList
-                [ ( "family", bytesFamilyAttr )
-                , ( "_operand_types", ArrayAttr Nothing [ TypeAttr spanCursorType, TypeAttr I32 ] )
-                ]
+            Dict.singleton "_operand_types"
+                (ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr spanCursorType, TypeAttr I32 ])
 
         ( ctx5, readOp ) =
             Ops.mlirOp ctx4 "eco.span.extract"
-                |> Ops.opBuilder.withOperands [ state.cursor, lenI32Var ]
+                |> Ops.opBuilder.withOperands [ state.bytesVar, state.cursor, lenI32Var ]
                 |> Ops.opBuilder.withAttrs readAttrs
                 |> Ops.opBuilder.withResults [ ( bytesVar, Types.ecoValue ), ( newCursor, spanCursorType ) ]
                 |> Ops.opBuilder.build
@@ -2135,18 +2160,18 @@ fixedReadAttrs : FixedReadOp -> Dict.Dict String MlirAttr
 fixedReadAttrs read =
     [ Maybe.map (\code -> ( "scalar", IntAttr (Just I32) code )) read.scalar
     , Maybe.map (\endian -> ( "endian", endianToAttr endian )) read.endian
-    , Just ( "_operand_types", ArrayAttr Nothing [ TypeAttr spanCursorType ] )
+    , Just ( "_operand_types", ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr spanCursorType ] )
     ]
         |> List.filterMap identity
         |> Dict.fromList
 
 
-{-| Emits `read` at `cursor` with no bounds check. Returns the ops, the value
-and the new cursor. The caller must already have checked that `read.width` bytes
-are there.
+{-| Emits `read` at `cursor` into the bytes `buffer` with no bounds check.
+Returns the ops, the value and the new cursor. The caller must already have
+checked that `read.width` bytes are there.
 -}
-emitFixedRead : FixedReadOp -> String -> Context -> ( List MlirOp, ( String, String ), Context )
-emitFixedRead read cursor ctx0 =
+emitFixedRead : FixedReadOp -> String -> String -> Context -> ( List MlirOp, ( String, String ), Context )
+emitFixedRead read buffer cursor ctx0 =
     let
         ( valueVar, ctx1 ) =
             Context.freshVar ctx0
@@ -2156,7 +2181,7 @@ emitFixedRead read cursor ctx0 =
 
         ( ctx3, readOp ) =
             Ops.mlirOp ctx2 read.opName
-                |> Ops.opBuilder.withOperands [ cursor ]
+                |> Ops.opBuilder.withOperands [ buffer, cursor ]
                 |> Ops.opBuilder.withAttrs (fixedReadAttrs read)
                 |> Ops.opBuilder.withResults [ ( valueVar, read.valueType ), ( newCursor, spanCursorType ) ]
                 |> Ops.opBuilder.build
@@ -2415,7 +2440,7 @@ emitLoopDecodeListNested count read order resultPlaceholder restOps state =
             Context.freshVar ctx22
 
         ( readOps, ( valueVar, nextCursor ), ctx24 ) =
-            emitFixedRead read afterCursor ctx23
+            emitFixedRead read state.bytesVar afterCursor ctx23
 
         ( oneOp, oneVar, ctx25 ) =
             emitI64Const 1 ctx24
@@ -2592,7 +2617,7 @@ emitLoopSentinelDecodeListNested sentinel read order resultPlaceholder restOps s
             Context.freshVar ctx18
 
         ( readOps, ( valueVar, nextCursor ), ctx20 ) =
-            emitFixedRead read afterCursor ctx19
+            emitFixedRead read state.bytesVar afterCursor ctx19
 
         ( isSentinelVar, ctx21 ) =
             Context.freshVar ctx20

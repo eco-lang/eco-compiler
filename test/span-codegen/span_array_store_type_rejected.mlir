@@ -9,9 +9,9 @@ module {
   func.func @main() -> i64 {
     %n = arith.constant 1 : i32
     %i0 = arith.constant 0 : i64
-    %a, %c = eco.span.alloc array %n : i32 -> !eco.value, !eco.span.cursor<int>
+    %a, %c = eco.span.alloc %n : i32 -> !eco.value, !eco.span.cursor<array, int>
     %f = arith.constant 1.5 : f64
-    eco.span.store array %a, %c, %i0, %f : !eco.span.cursor<int>, f64
+    eco.span.store %a, %c, %i0, %f : !eco.span.cursor<array, int>, f64
     return %i0 : i64
   }
 }

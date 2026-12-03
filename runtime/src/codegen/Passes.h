@@ -76,7 +76,7 @@ std::unique_ptr<mlir::Pass> createEcoControlFlowToSCFPass();
 // some function carries the `eco.list_chunks` attribute.
 std::unique_ptr<mlir::Pass> createEcoListTemplatePass();
 
-// Expands eco.array.template, the JsArray kernels that call back into Elm, into span loops
+// Expands the JsArray callback ops (eco.array.map, indexed_map, initialize, foldl, foldr) into span loops
 // (plans/eco-span-03-jsarray.md). Runs right after EcoListTemplate.
 std::unique_ptr<mlir::Pass> createEcoSpanTemplatePass();
 
@@ -125,7 +125,7 @@ std::unique_ptr<mlir::Pass> createEcoGCLivenessAuditPass();
 std::unique_ptr<mlir::Pass> createEcoToLLVMPass();
 
 // Creates a pass that inserts a call to `eco_validate_nursery_hptr_bits` in front of each LLVM store tagged
-// `eco.boxed_slot` (the boxed-field stores of eco.array.set and fresh-object construct lowering). A store of a stale
+// `eco.boxed_slot` (the boxed slot stores of eco.span.store / write and fresh-object construct lowering). A store of a stale
 // nursery HPointer from compiled Elm then fails at the store, not at a later read. It runs after the pass from
 // createEcoToLLVMPass, and does nothing unless built with ECO_LOWERING_VALIDATION.
 std::unique_ptr<mlir::Pass> createEcoBoxedStoreVerifyPass();

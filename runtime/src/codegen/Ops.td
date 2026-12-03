@@ -857,50 +857,44 @@ def Eco_ListMapOp : Eco_Op<"list.map"> {
   let hasVerifier = 1;
 }
 
-def Eco_ArrayTemplateOp : Eco_Op<"array.template"> {
-  let summary = "A JsArray kernel that calls back into Elm, as a span template";
-  let description = [{
-    A saturated call of `JsArray.map`, `indexedMap`, `initialize`, `foldl` or
-    `foldr` (`kind` 0 to 4), which `EcoSpanTemplate` expands into a loop over
-    the array's span that calls `$callback` once per element, in the kernel's
-    order, and fills the result with an array builder
-    (plans/eco-span-03-jsarray.md). Emitted by code generation in place of the
-    kernel call when `arrayTemplates` is on.
-
-    `$inputs` holds `num_args` kernel operands, then the callee's captures:
-    `map` (array); `indexed_map` (offset : i64, array); `initialize`
-    (size : i64, offset : i64); `foldl` and `foldr` (accumulator, array). The
-    result is the new array (`!eco.value`) or, for a fold, the accumulator, of
-    the accumulator's type.
-
-    `$callee`, when present, is the code the callback can only be, from
-    AbiCloning's `callbackStamp` (D3): a lambda's own name or its `$cap` clone,
-    or a specialization's function. It is called directly with the captures
-    and then the arguments. Without it the expansion applies `$callback` with
-    a `segmentation_unknown` `eco.papExtend`, as the kernel applies it through
-    `eco_apply_closure_eval`.
-
-    `elem_kind` and `result_kind` are the slot kinds (0 boxed, 1 Int, 2 Float,
-    3 Char) of the element read and of the callback's result, from the mono
-    types (HEAP_046, REP_CLOSURE_003): the element and result are carried in
-    those kinds, never boxed and unboxed.
-
-    Not `Pure`: it allocates its result and runs Elm code.
-  }];
-
-  let arguments = (ins
-    Eco_Value:$callback,
-    Variadic<Eco_AnyValueOrAggregate>:$inputs,
-    I64Attr:$kind,
-    I64Attr:$num_args,
-    I64Attr:$elem_kind,
-    I64Attr:$result_kind,
-    OptionalAttr<FlatSymbolRefAttr>:$callee
-  );
+// The JsArray kernels that call back into Elm, as span templates (plans/eco-span-03-jsarray.md, SPAN_008):
+// one op per kernel. Code generation emits one in place of a saturated kernel call when `arrayTemplates` is
+// on; EcoSpanTemplate expands it into a loop over the array's span that calls `$callback` once per element,
+// in the kernel's order (map, indexed_map, initialize and foldl first to last, foldr last to first), and
+// fills the result through an array builder.
+//
+// `$callee`, when present, is the code the callback can only be, from AbiCloning's `callbackStamp`
+// (SPAN_006): a lambda's own name or its `$cap` clone, or a specialization's function. It is called directly
+// with `$captures` (projected out of the closure once, at emission) and then the arguments. Without it the
+// expansion applies `$callback` with a `segmentation_unknown` eco.papExtend, as the kernel applies it through
+// `eco_apply_closure_eval`. `elem_kind` and `result_kind` are the slot kinds (0 boxed, 1 Int, 2 Float,
+// 3 Char) of the element read and of the callback's result, from the mono types (HEAP_046,
+// REP_CLOSURE_003). Not `Pure`: they allocate and run Elm code.
+class Eco_ArrayCallbackOp<string mnemonic, dag kernelOperands, string summ>
+    : Eco_Op<mnemonic> {
+  let summary = summ;
+  let arguments = !con((ins Eco_Value:$callback), kernelOperands,
+                       (ins Variadic<Eco_AnyValueOrAggregate>:$captures,
+                            I64Attr:$elem_kind, I64Attr:$result_kind,
+                            OptionalAttr<FlatSymbolRefAttr>:$callee));
   let results = (outs Eco_AnyValue:$result);
-
   let hasVerifier = 1;
 }
+
+def Eco_ArrayMapOp : Eco_ArrayCallbackOp<"array.map", (ins Eco_Value:$array),
+    "JsArray.map as a span template: the array of f(a[i])">;
+def Eco_ArrayIndexedMapOp : Eco_ArrayCallbackOp<"array.indexed_map",
+    (ins I64:$offset, Eco_Value:$array),
+    "JsArray.indexedMap as a span template: the array of f(offset + i, a[i])">;
+def Eco_ArrayInitializeOp : Eco_ArrayCallbackOp<"array.initialize",
+    (ins I64:$size, I64:$offset),
+    "JsArray.initialize as a span template: the array of f(offset + i) for i below size">;
+def Eco_ArrayFoldlOp : Eco_ArrayCallbackOp<"array.foldl",
+    (ins Eco_AnyValue:$acc, Eco_Value:$array),
+    "JsArray.foldl as a span template: f over the elements first to last; the result has acc's type">;
+def Eco_ArrayFoldrOp : Eco_ArrayCallbackOp<"array.foldr",
+    (ins Eco_AnyValue:$acc, Eco_Value:$array),
+    "JsArray.foldr as a span template: f over the elements last to first; the result has acc's type">;
 
 //===----------------------------------------------------------------------===//
 // Tuple Operations
@@ -1146,130 +1140,11 @@ def Eco_CustomProjectOp : Eco_Op<"project.custom", [Pure]> {
 }
 
 //===----------------------------------------------------------------------===//
-// 2b. Array Operations (ElmArray intrinsics)
+// 2b. Array element operations: none. The JsArray element intrinsics (get, set,
+// length, singleton, push, slice, appendN) are emitted as eco.span sequences over
+// the array family (EcoSpanOps.td, Compiler.GenerateMlir.ArraySpan; plans/eco-span-03
+// follow-up 2). The JsArray callback ops are eco.array.map ... foldr above.
 //===----------------------------------------------------------------------===//
-
-def Eco_ArrayGetOp : Eco_Op<"array.get", [Pure]> {
-  let summary = "Get element from Elm array by index";
-  let description = [{
-    Load element at index from an ElmArray. The result type is determined
-    by the monomorphized element type:
-    - i64 for Int elements (read unboxed from elements[])
-    - f64 for Float elements (bitcast from i64 in elements[])
-    - i32 for Char elements (truncate from i64 in elements[])
-    - !eco.value for boxed elements (pointer from elements[])
-
-    No bounds checking is performed (mirrors JsArray.unsafeGet semantics).
-
-    Example:
-    ```mlir
-    %elt = eco.array.get %arr[%i] : i64
-    %boxed = eco.array.get %arr[%i] : !eco.value
-    ```
-  }];
-
-  let arguments = (ins Eco_Value:$array, Eco_Int:$index);
-  let results = (outs Eco_AnyValue:$result);
-  let assemblyFormat = "$array `[` $index `]` attr-dict `:` type($result)";
-}
-
-def Eco_ArraySetOp : Eco_Op<"array.set"> {
-  let summary = "Functional update of Elm array element";
-  let description = [{
-    Return a new ElmArray with element at index replaced by value.
-    Allocates a new array (Elm arrays are immutable). The value type
-    determines how it is stored in elements[]:
-    - i64 stored directly
-    - f64 bitcast to i64
-    - i32 (Char) zero-extended to i64
-    - !eco.value stored as pointer bits
-
-    No bounds checking (mirrors JsArray.unsafeSet semantics).
-
-    Example:
-    ```mlir
-    %arr2 = eco.array.set %arr[%i] = %v : i64
-    %arr3 = eco.array.set %arr[%i] = %boxed_v : !eco.value
-    ```
-  }];
-
-  let arguments = (ins Eco_Value:$array, Eco_Int:$index, Eco_AnyValue:$value);
-  let results = (outs Eco_Value:$result);
-  let assemblyFormat =
-    "$array `[` $index `]` `=` $value attr-dict `:` type($value)";
-}
-
-def Eco_ArrayLengthOp : Eco_Op<"array.length", [Pure]> {
-  let summary = "Get length of Elm array";
-  let description = [{
-    Read the length field from an ElmArray header. Returns the count
-    of elements currently in use (not capacity).
-
-    Example:
-    ```mlir
-    %len = eco.array.length %arr
-    ```
-  }];
-
-  let arguments = (ins Eco_Value:$array);
-  let results = (outs Eco_Int:$result);
-  let assemblyFormat = "$array attr-dict";
-}
-
-def Eco_ArrayEmptyOp : Eco_Op<"array.empty"> {
-  let summary = "Allocate empty Elm array";
-  let description = [{
-    Allocate an empty ElmArray. Element kind is unbound — fixed by the first
-    `eco.array.set` / `eco.array.push` write.
-  }];
-  let arguments = (ins);
-  let results = (outs Eco_Value:$result);
-  let assemblyFormat = "attr-dict `:` type($result)";
-}
-
-def Eco_ArraySingletonOp : Eco_Op<"array.singleton"> {
-  let summary = "Allocate single-element Elm array";
-  let description = [{
-    Allocate a 1-element ElmArray. Element kind comes from the operand's
-    MLIR type (i64/f64/i32 unboxed, !eco.value boxed).
-  }];
-  let arguments = (ins Eco_AnyValue:$value);
-  let results = (outs Eco_Value:$result);
-  let assemblyFormat = "$value attr-dict `:` type($value) `->` type($result)";
-}
-
-def Eco_ArrayPushOp : Eco_Op<"array.push"> {
-  let summary = "Push value onto Elm array (returns new array)";
-  let description = [{
-    Functional push: returns a new ElmArray with `value` appended. Element
-    kind comes from the operand MLIR type, mirroring `eco.array.set`.
-  }];
-  let arguments = (ins Eco_AnyValue:$value, Eco_Value:$array);
-  let results = (outs Eco_Value:$result);
-  let assemblyFormat = "$value `,` $array attr-dict `:` type($value) `->` type($result)";
-}
-
-def Eco_ArraySliceOp : Eco_Op<"array.slice"> {
-  let summary = "Slice an Elm array";
-  let description = [{
-    Allocate a new ElmArray containing array[start:end]. Element kind is
-    inherited from the source array at runtime.
-  }];
-  let arguments = (ins Eco_Int:$start, Eco_Int:$end, Eco_Value:$array);
-  let results = (outs Eco_Value:$result);
-  let assemblyFormat = "$start `,` $end `,` $array attr-dict `:` type($result)";
-}
-
-def Eco_ArrayAppendNOp : Eco_Op<"array.append_n"> {
-  let summary = "Append up to N elements from source onto dest";
-  let description = [{
-    Allocate a new ElmArray with up to `n` total elements from `dest` then
-    `source`. Element kind inherited at runtime.
-  }];
-  let arguments = (ins Eco_Int:$n, Eco_Value:$dest, Eco_Value:$source);
-  let results = (outs Eco_Value:$result);
-  let assemblyFormat = "$n `,` $dest `,` $source attr-dict `:` type($result)";
-}
 
 //===----------------------------------------------------------------------===//
 // 3. String Operations

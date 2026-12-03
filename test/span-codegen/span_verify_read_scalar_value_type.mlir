@@ -5,8 +5,8 @@
 // CHECK: carries scalar f64 as f64, not 'i64'
 
 module {
-  func.func @f(%b: !eco.value, %c: !eco.span.cursor<u8>, %i: i64) {
-    %v, %d1 = eco.span.read_scalar %c f64 (le) : i64, !eco.span.cursor<u8>
+  func.func @f(%b: !eco.value, %c: !eco.span.cursor<bytes, u8>, %i: i64) {
+    %v, %d1 = eco.span.read_scalar %b, %c f64 (le) : i64, !eco.span.cursor<bytes, u8>
     return
   }
 

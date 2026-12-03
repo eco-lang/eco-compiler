@@ -880,7 +880,7 @@ uint32_t eco_custom_get_char(HPtr val, uint32_t field_index);
 
 //===----------------------------------------------------------------------===//
 // Array element access (gc-leaf, non-allocating).
-// Index is `int64_t` to mirror the `Eco_Int` SSA operand on `eco.array.get`.
+// Index is `int64_t` to mirror the i64 index operand of `eco.span.load`.
 //===----------------------------------------------------------------------===//
 
 // As the tuple getters: element `index` of an Array, read as the named type. `index` is not checked.
@@ -930,7 +930,7 @@ void eco_validate_nursery_hptr_bits(uint64_t bits);
 // `array_hptr` must be a heap Array, not an embedded constant.
 HPtr eco_clone_array(HPtr array_hptr);
 
-// Checks HEAP_046 on the copy an `eco.array.set` stores into: the Array `array_hptr` is empty, or its
+// Checks HEAP_046 on an array an `eco.span.cursor` is made over: the Array `array_hptr` is empty, or its
 // element kind is `intended_kind` (0 boxed, 1 Int, 2 Float, 3 Char), and a kind-0 array holds no boxed
 // Int, Float or Char. Asserts; never writes, allocates or collects. Only a codegen built with
 // ECO_HEAP_VALIDATE emits calls of it.
@@ -945,6 +945,10 @@ HPtr eco_array_builder_alloc(int64_t capacity, uint32_t kind);
 // Publishes an array from `eco_array_builder_alloc`: sets its length to `length` (at most its
 // capacity) and clears its builder bit (HEAP_BUILDER_003). Never allocates or collects.
 void eco_array_builder_finish(HPtr array_hptr, int64_t length);
+
+// Writes the slot word `word` into slots [pos, pos + count) of an array builder, for eco.span.fill;
+// a boxed builder's length then becomes pos + count (SPAN_005). Never collects.
+void eco_array_fill(HPtr array_hptr, int64_t pos, int64_t count, int64_t word);
 
 } // extern "C"
 

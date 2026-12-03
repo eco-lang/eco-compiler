@@ -13,14 +13,14 @@ module {
 
   func.func @main() -> i64 {
     %n = arith.constant 4 : i32
-    %buf, %unused = eco.span.alloc bytes %n : i32 -> !eco.value, !eco.span.cursor<u8>
-    %c0 = eco.span.cursor bytes %buf : !eco.value -> !eco.span.cursor<u8>
+    %buf, %unused = eco.span.alloc %n : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
+    %c0 = eco.span.cursor %buf : !eco.value -> !eco.span.cursor<bytes, u8>
     %lb = arith.constant 0 : index
     %ub = arith.constant 2 : index
     %step = arith.constant 1 : index
     %zero = arith.constant 0 : i64
     %r = scf.for %i = %lb to %ub step %step iter_args(%acc = %zero) -> (i64) {
-      %a, %c1 = eco.span.read %c0 : i64, !eco.span.cursor<u8>
+      %a, %c1 = eco.span.read %buf, %c0 : i64, !eco.span.cursor<bytes, u8>
       llvm.call @eco_minor_gc() : () -> ()
       %s = arith.addi %acc, %a : i64
       scf.yield %s : i64

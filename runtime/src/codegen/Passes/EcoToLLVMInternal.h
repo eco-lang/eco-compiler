@@ -1212,33 +1212,6 @@ struct EcoRuntime {
     // i64 whose sign is the result. It is not gc-leaf.
     mlir::LLVM::LLVMFuncOp getOrCreateUtilsCmp3(mlir::OpBuilder &builder) const;
 
-    // Declares `eco_clone_array`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateCloneArray(mlir::OpBuilder &builder) const;
-    // Declares `eco_array_check_kind`, a HEAP_046 check that never allocates (gc-leaf).
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayCheckKind(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_empty`. It is not gc-leaf.
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayEmpty(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_singleton_int`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArraySingletonInt(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_singleton_float`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArraySingletonFloat(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_singleton_char`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArraySingletonChar(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_singleton_box`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArraySingletonBox(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_push_int`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayPushInt(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_push_float`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayPushFloat(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_push_char`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayPushChar(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_push_box`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayPushBox(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_slice`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArraySlice(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_append_n`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayAppendN(mlir::OpBuilder &builder) const;
-
     // Declares `elm_string_from_int`, which may collect.
     mlir::LLVM::LLVMFuncOp getOrCreateStringFromInt(mlir::OpBuilder &builder) const;
     // Declares `elm_string_from_double`, which may collect.

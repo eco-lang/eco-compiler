@@ -28,6 +28,7 @@ operation, these included.
 
 -}
 
+import Compiler.GenerateMlir.ArraySpan as ArraySpan
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.Ops as Ops
 import Compiler.GenerateMlir.Types as Types
@@ -116,10 +117,10 @@ operationResultMlirType operation =
         ArrayPush _ _ _ ->
             Types.ecoValue
 
-        ArraySlice _ _ _ ->
+        ArraySlice _ _ _ _ ->
             Types.ecoValue
 
-        ArrayAppendN _ _ _ ->
+        ArrayAppendN _ _ _ _ ->
             Types.ecoValue
 
         AppendString _ _ ->
@@ -285,11 +286,11 @@ unboxOperands ctx operation =
         ArrayPush r value array ->
             unbox2 ctx (ArrayPush r) ( value, r.elementMlirType ) ( array, Types.ecoValue )
 
-        ArraySlice start end array ->
-            unbox3 ctx ArraySlice ( start, I64 ) ( end, I64 ) ( array, Types.ecoValue )
+        ArraySlice r start end array ->
+            unbox3 ctx (ArraySlice r) ( start, I64 ) ( end, I64 ) ( array, Types.ecoValue )
 
-        ArrayAppendN n dest source ->
-            unbox3 ctx ArrayAppendN ( n, I64 ) ( dest, Types.ecoValue ) ( source, Types.ecoValue )
+        ArrayAppendN r n dest source ->
+            unbox3 ctx (ArrayAppendN r) ( n, I64 ) ( dest, Types.ecoValue ) ( source, Types.ecoValue )
 
         AppendString a b ->
             unbox2 ctx AppendString ( a, Types.ecoValue ) ( b, Types.ecoValue )
@@ -424,13 +425,13 @@ generateOperationOps ctx operation resultVar =
             single (Ops.ecoUnaryOp ctx op resultVar ( a, F64 ) I1)
 
         ArrayGet { elementMlirType } index array ->
-            single (Ops.ecoArrayGet ctx resultVar array index elementMlirType)
+            ArraySpan.get ctx resultVar array index elementMlirType
 
         ArraySet { elementMlirType } index value array ->
-            single (Ops.ecoArraySet ctx resultVar array index value elementMlirType)
+            ArraySpan.set ctx resultVar array index value elementMlirType
 
         ArrayLength array ->
-            single (Ops.ecoArrayLength ctx resultVar array)
+            ArraySpan.length ctx resultVar array
 
         CharComparison { op } a b ->
             single (Ops.ecoBinaryOp ctx op resultVar ( a, Types.ecoChar ) ( b, Types.ecoChar ) I1)
@@ -451,16 +452,16 @@ generateOperationOps ctx operation resultVar =
             single (Ops.ecoUnaryOp ctx "eco.string.from_float" resultVar ( a, F64 ) Types.ecoValue)
 
         ArraySingleton { elementMlirType } value ->
-            single (Ops.ecoUnaryOp ctx "eco.array.singleton" resultVar ( value, elementMlirType ) Types.ecoValue)
+            ArraySpan.singleton ctx resultVar value elementMlirType
 
         ArrayPush { elementMlirType } value array ->
-            single (Ops.ecoBinaryOp ctx "eco.array.push" resultVar ( value, elementMlirType ) ( array, Types.ecoValue ) Types.ecoValue)
+            ArraySpan.push ctx resultVar value array elementMlirType
 
-        ArraySlice start end array ->
-            single (Ops.ecoTernaryOp ctx "eco.array.slice" resultVar ( start, I64 ) ( end, I64 ) ( array, Types.ecoValue ) Types.ecoValue)
+        ArraySlice { elementMlirType } start end array ->
+            ArraySpan.slice ctx resultVar start end array elementMlirType
 
-        ArrayAppendN n dest source ->
-            single (Ops.ecoTernaryOp ctx "eco.array.append_n" resultVar ( n, I64 ) ( dest, Types.ecoValue ) ( source, Types.ecoValue ) Types.ecoValue)
+        ArrayAppendN { elementMlirType } n dest source ->
+            ArraySpan.appendN ctx resultVar n dest source elementMlirType
 
         AppendString a b ->
             single (Ops.ecoBinaryOp ctx "eco.string.append" resultVar ( a, Types.ecoValue ) ( b, Types.ecoValue ) Types.ecoValue)

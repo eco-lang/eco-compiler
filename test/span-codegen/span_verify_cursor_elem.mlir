@@ -1,12 +1,13 @@
 // RUN: not %ecoc %s -emit=mlir 2>&1 | %FileCheck %s
 //
-// The eco.span verifiers (EcoOps.cpp) reject a <u16> cursor (SPAN_001).
+// The eco.span verifiers (EcoOps.cpp) reject a cursor over u16 in the bytes family, not a legal
+// (family, elem) pair (SPAN_001).
 
-// CHECK: supports only !eco.span.cursor<u8> so far
+// CHECK: has a cursor over u16 in the bytes family, which is not a legal pair
 
 module {
-  func.func @f(%b: !eco.value, %c: !eco.span.cursor<u8>, %i: i64) {
-    %d = eco.span.cursor bytes %b : !eco.value -> !eco.span.cursor<u16>
+  func.func @f(%b: !eco.value, %c: !eco.span.cursor<bytes, u8>, %i: i64) {
+    %d = eco.span.cursor %b : !eco.value -> !eco.span.cursor<bytes, u16>
     return
   }
 

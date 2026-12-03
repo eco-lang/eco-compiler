@@ -1,7 +1,7 @@
 // RUN: %ecoc %s -emit=llvm -opt 2>&1 | %FileCheck %s
 //
 // plans/eco-span-03 P3.6/P3.7: Array.map (\x -> x * 2 + 1) over an Array Int, as the
-// eco.array.template EcoSpanTemplate expands. The callback is GC-free, so after
+// the JsArray callback op EcoSpanTemplate expands. The callback is GC-free, so after
 // EcoGcFreePropagation, RS4GC and -O3 with the host target:
 //   - the re-resolve after the callback keeps the previous base
 //     (expandReresolveMarkers), so the loop does no forwarding check per element;
@@ -27,7 +27,7 @@ module {
     return %r : i64
   }
   func.func @map_it(%f: !eco.value, %arr: !eco.value) -> !eco.value {
-    %r = "eco.array.template"(%f, %arr) {kind = 0 : i64, num_args = 1 : i64, elem_kind = 1 : i64, result_kind = 1 : i64, callee = @twice_plus1} : (!eco.value, !eco.value) -> !eco.value
+    %r = "eco.array.map"(%f, %arr) {elem_kind = 1 : i64, result_kind = 1 : i64, callee = @twice_plus1} : (!eco.value, !eco.value) -> !eco.value
     return %r : !eco.value
   }
   func.func @main() -> i64 {

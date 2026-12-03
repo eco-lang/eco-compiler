@@ -23,8 +23,9 @@ it, with LSS choosing only the call form.
 - **`JsArray.initializeFromList`** (moved from plan 03, 2026-12-03): it takes no callback, walks a list
   (`RootedListCursor`, `elm-kernel-cpp/src/core/JsArray.cpp:6-65`) and returns `(array, rest)`, where the
   rest may be a fresh chunk view; a template needs this plan's chunk spans and plan 03's array builder.
-- **`eco.span.view {chunk}`** over one `ConsChunk` run, and **`eco.span.for_each {chunk}`** over a
-  spine: chunk runs in order, with a lone `Cons` cell as a span of length 1.
+- **The `chunk` family of the unified span vocabulary** (`design_docs/span-fusion.md` §3.3a; see
+  §Span vocabulary below): a cursor over one `ConsChunk` run, and `eco.span.for_each` over a spine, chunk
+  runs in order, with a lone `Cons` cell as a span of length 1.
 - **The segmented `List.map`:**
   1. a checkpoint walk records one position every `listBackingMaxElems()` elements, in about n / C
      scratch entries;
@@ -46,12 +47,31 @@ it, with LSS choosing only the call form.
 - multi-member entry dispatch and MLIR-level callback inlining: measured follow-ups after this plan;
 - narrow-element list chunks and no-op String → `List Char` conversion (design §6).
 
+## Span vocabulary (2026-12-03)
+
+This plan fills the `chunk` cells of the op × family matrix in `design_docs/span-fusion.md` §3.3a; it needs
+plan 03's follow-up step A (the cursor type carries the family, access ops take `%buf`) and reuses the array
+family's `copy`, `extract` and `fill` from plan 03's step B.
+
+- **Cursor:** `!eco.span.cursor<chunk, int|float|char|boxed>` over one run `[offset, offset + k)` of a
+  `ListBacking`, the index representation with a resolved base (SPAN_004, SPAN_007). It replaces the
+  `eco.span.view {chunk}` of the original sketch.
+- **Generic ops, chunk cells:** `cursor`, `length`, `alloc` (a `ListBacking`), `finish` (`ListBacking.hd`),
+  `read` / `write`, `load` / `store` (`published` for a published backing; the back-to-front fill is `store`
+  at `n - 1 - i`), `copy` (`take` / `drop` runs, `append`, `List.fromArray` / `toArray` between the `array` and
+  `chunk` families of one element kind), `extract`, `fill` (`List.repeat`), `for_each` over chains (`reverse`
+  for `foldr` order).
+- **No chunk-specific ops.** `ConsChunk` linking stays in the builder protocol of §3.4.
+- Tests: the span-codegen matrix fixtures gain a `chunk` row (mixed spines, shared backings, a walk across a
+  minor GC).
+
 ## Phases
 
 ### P1. Chunk spans
 
-- `eco.span.view {chunk}`: the backing, `[offset, offset + k)`, and the kind.
-- `eco.span.for_each {chunk}` stepping `next`.
+- `eco.span.cursor` over a chunk run (§Span vocabulary): the backing, `[offset, offset + k)`, the kind from the
+  cursor type.
+- `eco.span.for_each` over a spine, stepping `next`.
 - Fixtures over:
   - mixed spines of cells and chunks;
   - chunks that share a backing;

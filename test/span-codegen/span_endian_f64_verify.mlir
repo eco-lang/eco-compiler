@@ -9,19 +9,19 @@ module {
 
     // Write as big-endian
     %size = arith.constant 16 : i32
-    %be_buf, %be_c0 = eco.span.alloc bytes %size : i32 -> !eco.value, !eco.span.cursor<u8>
-    %be_c1 = eco.span.write_scalar %be_c0, %val f64 (be) : f64 -> !eco.span.cursor<u8>
+    %be_buf, %be_c0 = eco.span.alloc %size : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
+    %be_c1 = eco.span.write_scalar %be_buf, %be_c0, %val f64 (be) : f64 -> !eco.span.cursor<bytes, u8>
 
     // Write as little-endian
-    %le_buf, %le_c0 = eco.span.alloc bytes %size : i32 -> !eco.value, !eco.span.cursor<u8>
-    %le_c1 = eco.span.write_scalar %le_c0, %val f64 (le) : f64 -> !eco.span.cursor<u8>
+    %le_buf, %le_c0 = eco.span.alloc %size : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
+    %le_c1 = eco.span.write_scalar %le_buf, %le_c0, %val f64 (le) : f64 -> !eco.span.cursor<bytes, u8>
 
     // Read first byte of each
-    %be_rc0 = eco.span.cursor bytes %be_buf : !eco.value -> !eco.span.cursor<u8>
-    %be_b1, %be_rc1 = eco.span.read %be_rc0 : i64, !eco.span.cursor<u8>
+    %be_rc0 = eco.span.cursor %be_buf : !eco.value -> !eco.span.cursor<bytes, u8>
+    %be_b1, %be_rc1 = eco.span.read %be_buf, %be_rc0 : i64, !eco.span.cursor<bytes, u8>
 
-    %le_rc0 = eco.span.cursor bytes %le_buf : !eco.value -> !eco.span.cursor<u8>
-    %le_b1, %le_rc1 = eco.span.read %le_rc0 : i64, !eco.span.cursor<u8>
+    %le_rc0 = eco.span.cursor %le_buf : !eco.value -> !eco.span.cursor<bytes, u8>
+    %le_b1, %le_rc1 = eco.span.read %le_buf, %le_rc0 : i64, !eco.span.cursor<bytes, u8>
 
     // BE: first byte is 0x3F (63)
     eco.dbg %be_b1 : i64

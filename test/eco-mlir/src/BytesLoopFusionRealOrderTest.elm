@@ -22,7 +22,7 @@ test/eco-mlir/src/BytesLoopDoneReverseTest.elm and test/eco-mlir/src/BytesLoopDo
 -}
 
 -- CHECK: BytesLoopFusionRealOrderTest: "[3,2,1]"
--- CHECK-MLIR: eco.span.cursor bytes
+-- CHECK-MLIR: eco.span.cursor %{{.*}}!eco.span.cursor<bytes, u8>
 -- CHECK-MLIR: eco.span.read %
 -- CHECK-MLIR: eco.span.require
 

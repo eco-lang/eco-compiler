@@ -1,6 +1,7 @@
 //===- EcoSpanTemplate.cpp - JsArray span templates to loops ---------------===//
 //
-// Expands each `eco.array.template` (plans/eco-span-03-jsarray.md) into a loop
+// Expands each JsArray callback op (eco.array.map, indexed_map, initialize, foldl,
+// foldr; plans/eco-span-03-jsarray.md) into a loop
 // over the array's span that calls the callback once per element, in the
 // order of the JsArray kernel it replaces, and fills the result through an
 // array builder:
@@ -57,7 +58,7 @@ using namespace ::eco;
 
 namespace {
 
-// The kinds of eco.array.template, in the order of its `kind` attribute.
+// The JsArray callback ops, for the census.
 enum TemplateKind : int64_t { kMap = 0, kIndexedMap = 1, kInitialize = 2, kFoldl = 3, kFoldr = 4 };
 
 const char *const kKindNames[] = {"map", "indexed_map", "initialize", "foldl", "foldr"};
@@ -91,62 +92,60 @@ int8_t kindOfType(Type t) {
 }
 
 /**
- * Expands one eco.array.template in place.
+ * Expands one JsArray callback op (eco.array.map, indexed_map, initialize, foldl, foldr) in place.
  */
 class TemplateExpander {
 public:
-    explicit TemplateExpander(ArrayTemplateOp op)
-        : op(op), b(op), loc(op.getLoc()), ctx(op.getContext()) {}
-
-    // Replaces the op with its loop.
-    void run() {
-        int64_t numArgs = op.getNumArgs();
-        auto operands = op.getInputs();
-        for (Value v : operands.drop_front(numArgs))
+    // Reads what every callback op carries from `typedOp`.
+    template <typename OpT>
+    explicit TemplateExpander(OpT typedOp)
+        : op(typedOp.getOperation()), b(typedOp), loc(typedOp.getLoc()), ctx(typedOp.getContext()),
+          callback(typedOp.getCallback()), callee(typedOp.getCalleeAttr()),
+          elemKind(typedOp.getElemKind()), resultKind(typedOp.getResultKind()) {
+        for (Value v : typedOp.getCaptures())
             captures.push_back(v);
-        Value result;
-        switch (op.getKind()) {
-        case kMap: result = mapLike(operands[0], Value()); break;
-        case kIndexedMap: result = mapLike(operands[1], operands[0]); break;
-        case kInitialize: result = initialize(operands[0], operands[1]); break;
-        case kFoldl: result = fold(operands[0], operands[1], /*reverse=*/false); break;
-        default: result = fold(operands[0], operands[1], /*reverse=*/true); break;
-        }
-        op.getResult().replaceAllUsesWith(result);
-        op.erase();
+    }
+
+    // Replaces the op with its loop, built by the kernel's expansion `result`.
+    void replaceWith(Value result) {
+        op->getResult(0).replaceAllUsesWith(result);
+        op->erase();
     }
 
 private:
-    ArrayTemplateOp op;
+    Operation *op;
     OpBuilder b;
     Location loc;
     MLIRContext *ctx;
-    SmallVector<Value, 4> captures;
+    Value callback;                 // The closure value.
+    FlatSymbolRefAttr callee;       // The proven callee, or null.
+    int64_t elemKind, resultKind;   // Slot kinds of the element read and the callback's result.
+    SmallVector<Value, 4> captures; // The callee's captures, after the kernel operands.
 
     Type i64() { return b.getI64Type(); }
     Type i32() { return b.getI32Type(); }
     Value i64Const(OpBuilder &bb, int64_t v) {
         return arith::ConstantOp::create(bb, loc, bb.getI64IntegerAttr(v));
     }
-    SpanCursorType cursorOfKind(int64_t kind) { return SpanCursorType::get(ctx, elemOfKind(kind)); }
+    SpanCursorType cursorOfKind(int64_t kind) { return SpanCursorType::get(ctx, SpanFamily::Array, elemOfKind(kind)); }
 
     // The array `v` resolved for `resolved` accesses (eco.span.resolve).
     Value resolve(Value v) { return SpanResolveOp::create(b, loc, v.getType(), SpanFamily::Array, v, Value()); }
 
     // eco.span.load and eco.span.store through a resolved base.
     Value load(OpBuilder &bb, Location l, Type t, Value base, Value cursor, Value i) {
-        auto ld = SpanLoadOp::create(bb, l, t, SpanFamily::Array, base, cursor, i);
+        auto ld = SpanLoadOp::create(bb, l, t, base, cursor, i);
         ld.setResolved(true);
         return ld;
     }
     void store(OpBuilder &bb, Location l, Value base, Value cursor, Value i, Value v) {
-        auto st = SpanStoreOp::create(bb, l, SpanFamily::Array, base, cursor, i, v);
+        auto st = SpanStoreOp::create(bb, l, base, cursor, i, v);
         st.setResolved(true);
     }
 
     // Calls the callback on `args`, returning a `resultType`.
     Value call(OpBuilder &bb, ValueRange args, Type resultType) {
-        if (auto callee = op.getCalleeAttr()) {
+        if (callee) {
             SmallVector<Value, 6> all(captures.begin(), captures.end());
             all.append(args.begin(), args.end());
             auto c = CallOp::create(bb, loc, TypeRange{resultType}, all, callee, nullptr, nullptr);
@@ -160,15 +159,24 @@ private:
             bb.getNamedAttr("_call_kind", bb.getStringAttr("segmentation_unknown")),
             bb.getNamedAttr("_result_kind",
                             bb.getIntegerAttr(bb.getIntegerType(8), kindOfType(resultType)))};
-        SmallVector<Value, 4> operands{op.getCallback()};
+        SmallVector<Value, 4> operands{callback};
         operands.append(args.begin(), args.end());
         auto ext = PapExtendOp::create(bb, loc, TypeRange{resultType}, operands, attrs);
         return ext.getResult();
     }
 
+    // A cursor over the whole of `array`, an immutable input.
+    Value publishedCursor(Value array) {
+        auto c = SpanCursorOp::create(b, loc, cursorOfKind(elemKind), array);
+        c.setPublished(true);
+        return c;
+    }
+
     // The length of `array` as an i32 and as an i64.
     std::pair<Value, Value> lengthOf(Value array) {
-        Value n32 = SpanLengthOp::create(b, loc, i32(), SpanFamily::Array, array);
+        auto len = SpanLengthOp::create(b, loc, i32(), SpanFamily::Array, array);
+        len.setPublished(true);
+        Value n32 = len;
         Value n64 = arith::ExtUIOp::create(b, loc, i64(), n32);
         return {n32, n64};
     }
@@ -176,19 +184,20 @@ private:
     // Allocates the result array for `n32` elements and returns it with its cursor.
     std::pair<Value, Value> allocResult(Value n32) {
         auto alloc = SpanAllocOp::create(b, loc, ValueType::get(ctx),
-                                         cursorOfKind(op.getResultKind()), SpanFamily::Array, n32);
+                                         cursorOfKind(resultKind), n32);
         return {alloc.getBuffer(), alloc.getCursor()};
     }
 
+public:
     // map, or indexed_map when `offset` is set: the result's element i is f(a[i]),
     // or f(offset + i, a[i]).
     Value mapLike(Value array, Value offset) {
         auto [n32, n64] = lengthOf(array);
-        Value in = SpanCursorOp::create(b, loc, cursorOfKind(op.getElemKind()), SpanFamily::Array, array);
+        Value in = publishedCursor(array);
         auto ow = allocResult(n32);
         Value out = ow.first, w = ow.second;
-        Type elemTy = typeOfKind(ctx, op.getElemKind());
-        Type resTy = typeOfKind(ctx, op.getResultKind());
+        Type elemTy = typeOfKind(ctx, elemKind);
+        Type resTy = typeOfKind(ctx, resultKind);
         Value rin = resolve(array), rout = resolve(out);
         scf::ForOp::create(b, loc, i64Const(b, 0), n64, i64Const(b, 1), ValueRange{rin, rout},
             [&](OpBuilder &bb, Location l, Value i, ValueRange bases) {
@@ -214,7 +223,7 @@ private:
         Value n32 = arith::TruncIOp::create(b, loc, i32(), n64);
         auto ow = allocResult(n32);
         Value out = ow.first, w = ow.second;
-        Type resTy = typeOfKind(ctx, op.getResultKind());
+        Type resTy = typeOfKind(ctx, resultKind);
         Value rout = resolve(out);
         scf::ForOp::create(b, loc, i64Const(b, 0), n64, i64Const(b, 1), ValueRange{rout},
             [&](OpBuilder &bb, Location l, Value i, ValueRange bases) {
@@ -232,8 +241,8 @@ private:
     Value fold(Value acc0, Value array, bool reverse) {
         auto [n32, n64] = lengthOf(array);
         (void)n32;
-        Value in = SpanCursorOp::create(b, loc, cursorOfKind(op.getElemKind()), SpanFamily::Array, array);
-        Type elemTy = typeOfKind(ctx, op.getElemKind());
+        Value in = publishedCursor(array);
+        Type elemTy = typeOfKind(ctx, elemKind);
         Type accTy = acc0.getType();
         Value last = arith::SubIOp::create(b, loc, n64, i64Const(b, 1));
         Value rin = resolve(array);
@@ -254,22 +263,42 @@ struct EcoSpanTemplatePass
 
     StringRef getArgument() const override { return "eco-span-template"; }
     StringRef getDescription() const override {
-        return "Expand eco.array.template (JsArray kernels that call back into Elm) into span loops";
+        return "Expand the JsArray callback ops (eco.array.map, ...) into span loops";
     }
     void getDependentDialects(DialectRegistry &registry) const override {
         registry.insert<arith::ArithDialect, scf::SCFDialect>();
     }
 
     void runOnOperation() override {
-        SmallVector<ArrayTemplateOp> ops;
-        getOperation().walk([&](ArrayTemplateOp op) { ops.push_back(op); });
+        SmallVector<Operation *> ops;
+        getOperation().walk([&](Operation *op) {
+            if (isa<ArrayMapOp, ArrayIndexedMapOp, ArrayInitializeOp, ArrayFoldlOp, ArrayFoldrOp>(op))
+                ops.push_back(op);
+        });
         if (ops.empty())
             return;
         int64_t direct[5] = {0, 0, 0, 0, 0}, generic[5] = {0, 0, 0, 0, 0};
-        for (ArrayTemplateOp op : ops) {
-            int64_t k = op.getKind();
-            (op.getCalleeAttr() ? direct : generic)[k]++;
-            TemplateExpander(op).run();
+        for (Operation *op : ops) {
+            int k = isa<ArrayMapOp>(op) ? kMap : isa<ArrayIndexedMapOp>(op) ? kIndexedMap
+                  : isa<ArrayInitializeOp>(op) ? kInitialize : isa<ArrayFoldlOp>(op) ? kFoldl : kFoldr;
+            (op->getAttr("callee") ? direct : generic)[k]++;
+            if (auto m = dyn_cast<ArrayMapOp>(op)) {
+                TemplateExpander e(m);
+                e.replaceWith(e.mapLike(m.getArray(), Value()));
+            } else if (auto m = dyn_cast<ArrayIndexedMapOp>(op)) {
+                TemplateExpander e(m);
+                e.replaceWith(e.mapLike(m.getArray(), m.getOffset()));
+            } else if (auto m = dyn_cast<ArrayInitializeOp>(op)) {
+                TemplateExpander e(m);
+                e.replaceWith(e.initialize(m.getSize(), m.getOffset()));
+            } else if (auto m = dyn_cast<ArrayFoldlOp>(op)) {
+                TemplateExpander e(m);
+                e.replaceWith(e.fold(m.getAcc(), m.getArray(), /*reverse=*/false));
+            } else {
+                auto f = cast<ArrayFoldrOp>(op);
+                TemplateExpander e(f);
+                e.replaceWith(e.fold(f.getAcc(), f.getArray(), /*reverse=*/true));
+            }
         }
         if (::getenv("ECO_SPAN_TEMPLATE_REPORT")) {
             for (int k = 0; k < 5; ++k)

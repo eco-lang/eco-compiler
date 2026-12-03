@@ -8,12 +8,12 @@ module {
 
     // Create buffer and write
     %size = arith.constant 16 : i32
-    %buffer, %cursor0 = eco.span.alloc bytes %size : i32 -> !eco.value, !eco.span.cursor<u8>
-    %cursor1 = eco.span.write_scalar %cursor0, %val f64 (le) : f64 -> !eco.span.cursor<u8>
+    %buffer, %cursor0 = eco.span.alloc %size : i32 -> !eco.value, !eco.span.cursor<bytes, u8>
+    %cursor1 = eco.span.write_scalar %buffer, %cursor0, %val f64 (le) : f64 -> !eco.span.cursor<bytes, u8>
 
     // Read back
-    %read_cursor0 = eco.span.cursor bytes %buffer : !eco.value -> !eco.span.cursor<u8>
-    %result, %read_cursor1 = eco.span.read_scalar %read_cursor0 f64 (le) : f64, !eco.span.cursor<u8>
+    %read_cursor0 = eco.span.cursor %buffer : !eco.value -> !eco.span.cursor<bytes, u8>
+    %result, %read_cursor1 = eco.span.read_scalar %buffer, %read_cursor0 f64 (le) : f64, !eco.span.cursor<bytes, u8>
 
     // Verify match
     %match = arith.cmpf oeq, %val, %result : f64

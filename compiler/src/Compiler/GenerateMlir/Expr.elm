@@ -1408,7 +1408,7 @@ gateIntrinsic ctx intrinsic =
 `moduleName` may use. `Elm.JsArray`'s definitions are aliases of the `JsArray`
 kernel (`Elm.JsArray.unsafeGet = Elm.Kernel.JsArray.unsafeGet`), so a call of
 one is matched as a call of the kernel, with the call's own argument and result
-types: `Array.get` on an `Array Int` becomes an inline `eco.array.get`. That
+types: `Array.get` on an `Array Int` becomes an inline `eco.span.load` (Compiler.GenerateMlir.ArraySpan). That
 read is a plain load, sound because a primitive `JsArray` is always of its
 primitive kind (HEAP_046). Every other module is its own home.
 -}
@@ -8395,10 +8395,11 @@ generateHashOpWhole ctx argOps valueExpr valueVar valueType =
 
 
 {-| The template for a saturated call of `JsArray` kernel `name` (module `home`)
-that calls back into Elm, or `Nothing` to call the kernel: an
-`eco.array.template` op, which `EcoSpanTemplate` expands into a loop over the
+that calls back into Elm, or `Nothing` to call the kernel: one of the JsArray
+callback ops, which `EcoSpanTemplate` expands into a loop over the
 array (plans/eco-span-03-jsarray.md). `args` are the call's arguments in the
-kernel's order, already generated as `argsWithTypes` after `argOps`.
+kernel's order, already generated as `argsWithTypes` after `argOps`. The op is
+the kernel's own: `eco.array.map`, `indexed_map`, `initialize`, `foldl` or `foldr`.
 
 The op takes the closure, then its other operands (the array for `map`; the
 offset and the array for `indexedMap`; the size and the offset for
@@ -8472,7 +8473,7 @@ peelCallbackParams n t =
                 Nothing
 
 
-{-| Emits the `eco.array.template` for `generateArrayTemplate`, given the
+{-| Emits the JsArray callback op for `generateArrayTemplate`, given the
 callback's parameter types `params` and result `ret`.
 -}
 generateArrayTemplateOp :
@@ -8584,15 +8585,29 @@ generateArrayTemplateOp ctx argOps sh params ret callInfo =
             Ctx.freshVar ctx2
 
         ( ctx4, templateOp ) =
-            Ops.mlirOp ctx3 "eco.array.template"
+            Ops.mlirOp ctx3
+                (case sh.kind of
+                    0 ->
+                        "eco.array.map"
+
+                    1 ->
+                        "eco.array.indexed_map"
+
+                    2 ->
+                        "eco.array.initialize"
+
+                    3 ->
+                        "eco.array.foldl"
+
+                    _ ->
+                        "eco.array.foldr"
+                )
                 |> Ops.opBuilder.withOperands (callbackVar :: List.map Tuple.first operands)
                 |> Ops.opBuilder.withResults [ ( resultVar, resultMlirType ) ]
                 |> Ops.opBuilder.withAttrs
                     (Dict.fromList
                         (calleeAttrs
-                            ++ [ ( "kind", IntAttr Nothing sh.kind )
-                               , ( "num_args", IntAttr Nothing (List.length sh.others) )
-                               , ( "elem_kind", IntAttr Nothing elemKind )
+                            ++ [ ( "elem_kind", IntAttr Nothing elemKind )
                                , ( "result_kind", IntAttr Nothing (Types.mlirTypeToKind (Types.monoTypeToAbi ret)) )
                                , ( "_operand_types"
                                  , ArrayAttr Nothing (List.map TypeAttr (Types.ecoValue :: List.map Tuple.second operands))

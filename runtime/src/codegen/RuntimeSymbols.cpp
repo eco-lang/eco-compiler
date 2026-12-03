@@ -621,6 +621,10 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
             llvm::orc::ExecutorSymbolDef(
                 llvm::orc::ExecutorAddr::fromPtr(&eco_array_builder_finish),
                 llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_array_fill")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_array_fill),
+                llvm::JITSymbolFlags::Exported);
 
         // HPointer conversion.
         symbolMap[interner("eco_resolve_hptr")] =
