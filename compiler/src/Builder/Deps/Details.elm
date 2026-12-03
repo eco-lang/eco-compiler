@@ -1,11 +1,15 @@
 module Builder.Deps.Details exposing
     ( Details(..), DetailsData, BuildID, ValidOutline(..)
     , Local(..), LocalData, Foreign(..), Status
-    , Extras, Interfaces
+    , Extras(..), Interfaces
     , PackageTypedArtifacts, packageTypedArtifactsDecoder
+    , TypedArtifactCache(..), TypedArtifactMeta(..)
     , load, verifyInstall
     , loadObjects, loadTypedObjects, loadInterfaces
-    , detailsEncoder, localEncoder, localDecoder
+    , contentHash, outlineHashFromString
+    , detailsEncoder, detailsDecoder, localEncoder, localDecoder, interfacesDecoder
+    , typedArtifactCacheEncoder, typedArtifactCacheDecoder
+    , typedArtifactCacheMetaDecoder, typedArtifactCacheBodyDecoder
     )
 
 {-| A project's own modules can only be compiled once every package it depends
@@ -73,7 +77,7 @@ MVars, which are stored in binary form.
 
 # Typed Artifacts
 
-@docs PackageTypedArtifacts, packageTypedArtifactsDecoder
+@docs PackageTypedArtifacts, packageTypedArtifactsDecoder, TypedArtifactCache, TypedArtifactMeta
 
 
 # Loading and Verification
@@ -86,9 +90,15 @@ MVars, which are stored in binary form.
 @docs loadObjects, loadTypedObjects, loadInterfaces
 
 
+# Content Hashing
+
+@docs contentHash, outlineHashFromString
+
+
 # Serialization
 
-@docs detailsEncoder, localEncoder, localDecoder
+@docs detailsEncoder, detailsDecoder, localEncoder, localDecoder, interfacesDecoder
+@docs typedArtifactCacheEncoder, typedArtifactCacheDecoder, typedArtifactCacheMetaDecoder, typedArtifactCacheBodyDecoder
 
 -}
 
@@ -105,8 +115,10 @@ import Builder.Reporting.Exit as Exit
 import Builder.Reporting.Exit.Help as Help
 import Builder.Reporting.ModuleError as ModuleError
 import Builder.Stuff as Stuff
+import Bytes
 import Bytes.Decode
 import Bytes.Encode
+import Codec.Sha1 as Sha1
 import Compiler.Compile as Compile
 import Compiler.Config as Config
 import Compiler.Core.Annotation as A
@@ -135,6 +147,7 @@ import Data.NonEmptyList as NE
 import Data.OneOrMore as OneOrMore
 import Data.Set as EverySet exposing (EverySet)
 import Dict exposing (Dict)
+import Eco.Hash
 import Result.Extra
 import System.Crash exposing (crash)
 import System.IO exposing (FilePath, MVar)
@@ -265,6 +278,7 @@ linked with `--local-package`; `load` compares both with the current ones.
 -}
 type alias DetailsData =
     { time : File.Time
+    , outlineHash : String
     , outline : ValidOutline
     , buildID : BuildID
     , locals : Dict ModuleName.Raw Local
@@ -327,6 +341,7 @@ compiled less often than their imports. `Builder.Build` applies these rules.
 type alias LocalData =
     { path : FilePath
     , time : File.Time
+    , contentHash : String
     , deps : List ModuleName.Raw
     , hasMain : Bool
     , lastChange : BuildID
@@ -351,18 +366,16 @@ type Foreign
     = Foreign Pkg.Name (List Pkg.Name)
 
 
-{-| The interfaces and object graph of the dependencies, as the details carry
-them: the interfaces of every module of every dependency, and the dependencies'
-merged object graph. This module writes the whole of both into `d.dat`.
+{-| The interfaces and object graph of the dependencies, either already in
+memory from a fresh verification (`ArtifactsFresh`) or stored on disk in
+`i.dat` and `o.dat` (`ArtifactsCached`) and loaded lazily only when needed.
 
-After a typed build the object graph is empty, because typed dependencies are
-loaded with `loadTypedObjects` instead.
-
+`d.dat` does not duplicate `i.dat` or `o.dat`; decoding `d.dat` always yields
+`ArtifactsCached`.
 -}
-type alias Extras =
-    { interfaces : Interfaces
-    , objects : Opt.GlobalGraph
-    }
+type Extras
+    = ArtifactsCached
+    | ArtifactsFresh Interfaces Opt.GlobalGraph
 
 
 {-| The interfaces of every module of every dependency, keyed by canonical module
@@ -378,12 +391,19 @@ type alias Interfaces =
 -- ====== LOAD ARTIFACTS ======
 
 
-{-| Returns an MVar holding the dependencies' merged object graph, filled at
-once from the details. It always holds `Just` the graph.
+{-| Returns an MVar holding the dependencies' merged object graph: already
+filled when the details are fresh, or filled by a forked read of `o.dat` when
+the details were loaded from `d.dat`.
 -}
-loadObjects : Details -> Task Never (MVar (Maybe Opt.GlobalGraph))
-loadObjects (Details detailsData) =
-    Utils.newMVar (Utils.maybeEncoder Opt.globalGraphEncoder) (Just detailsData.extras.objects)
+loadObjects : FilePath -> Maybe String -> Details -> Task Never (MVar (Maybe Opt.GlobalGraph))
+loadObjects root maybeBuildDir (Details detailsData) =
+    case detailsData.extras of
+        ArtifactsFresh _ objs ->
+            Utils.newMVar (Utils.maybeEncoder Opt.globalGraphEncoder) (Just objs)
+
+        ArtifactsCached ->
+            fork (Utils.maybeEncoder Opt.globalGraphEncoder)
+                (File.readBinary Opt.globalGraphDecoder (Stuff.objectsWithBuildDir root maybeBuildDir))
 
 
 {-| Returns an MVar that a forked thread fills with the typed object graph and
@@ -442,7 +462,8 @@ loadPackageTypedArtifacts deps cache =
 
 {-| Returns the typed object graph and type environment of one package, or the
 path of its `typed-artifacts.dat` if that file is missing or cannot be decoded.
-The file also holds fingerprints and interfaces, which are dropped here.
+The sectioned decoder skips the fingerprints and interfaces prefix in O(1)
+without decoding any interface ASTs.
 -}
 loadSinglePackageTypedArtifacts : Stuff.PackageCache -> Pkg.Name -> V.Version -> Task Never (Result FilePath PackageTypedArtifacts)
 loadSinglePackageTypedArtifacts cache pkg vsn =
@@ -450,13 +471,9 @@ loadSinglePackageTypedArtifacts cache pkg vsn =
         path : String
         path =
             Stuff.typedPackageArtifacts cache pkg vsn
-
-        project : TypedArtifactCache -> PackageTypedArtifacts
-        project (TypedArtifactCache _ _ typedGraph typeEnv) =
-            { typedGraph = typedGraph, typeEnv = typeEnv }
     in
-    File.readBinary typedArtifactCacheDecoder path
-        |> Task.map (Maybe.map project >> Result.fromMaybe path)
+    File.readBinary typedArtifactCacheBodyDecoder path
+        |> Task.map (Result.fromMaybe path)
 
 
 
@@ -495,12 +512,85 @@ packageTypedArtifactsDecoder =
 -- ====== LOAD TYPE ENVIRONMENTS ======
 
 
-{-| Returns an MVar holding the interfaces of every dependency module, filled
-at once from the details. It always holds `Just` the interfaces.
+{-| Returns an MVar holding the interfaces of every dependency module: already
+filled when the details are fresh, or filled by a forked read of `i.dat` when
+the details were loaded from `d.dat`.
 -}
-loadInterfaces : Details -> Task Never (MVar (Maybe Interfaces))
-loadInterfaces (Details detailsData) =
-    Utils.newMVar (Utils.maybeEncoder interfacesEncoder) (Just detailsData.extras.interfaces)
+loadInterfaces : FilePath -> Maybe String -> Details -> Task Never (MVar (Maybe Interfaces))
+loadInterfaces root maybeBuildDir (Details detailsData) =
+    case detailsData.extras of
+        ArtifactsFresh ifaces _ ->
+            Utils.newMVar (Utils.maybeEncoder interfacesEncoder) (Just ifaces)
+
+        ArtifactsCached ->
+            fork (Utils.maybeEncoder interfacesEncoder)
+                (File.readBinary interfacesDecoder (Stuff.interfacesWithBuildDir root maybeBuildDir))
+
+
+-- ====== CONTENT HASHING ======
+
+
+{-| Returns a fast, deterministic content fingerprint for an Elm source file
+combining its exact length with four `Eco.Hash.stringWithSeed` passes (forward,
+reverse, left half, right half).
+
+Because `Eco.Hash.stringWithSeed` iterates UTF-16 code units with base 2^26,
+this gives bit-identical results on both the JavaScript and native back ends
+while hashing megabytes of compiler source in milliseconds.
+-}
+contentHash : String -> String
+contentHash source =
+    let
+        len : Int
+        len =
+            String.length source
+
+        half : Int
+        half =
+            len // 2
+
+        hFwd : Int
+        hFwd =
+            Eco.Hash.stringWithSeed 23 source
+
+        hRev : Int
+        hRev =
+            Eco.Hash.stringWithSeed 7919 (String.reverse source)
+
+        hLeft : Int
+        hLeft =
+            Eco.Hash.stringWithSeed 104729 (String.slice 0 half source)
+
+        hRight : Int
+        hRight =
+            Eco.Hash.stringWithSeed 65537 (String.slice half len source)
+    in
+    String.fromInt len
+        ++ ":"
+        ++ String.fromInt hFwd
+        ++ ":"
+        ++ String.fromInt hRev
+        ++ ":"
+        ++ String.fromInt hLeft
+        ++ ":"
+        ++ String.fromInt hRight
+
+
+{-| Returns the SHA-1 hex digest of an `elm.json` file's UTF-8 text.
+-}
+outlineHashFromString : String -> String
+outlineHashFromString content =
+    Sha1.hex (Bytes.Encode.encode (Bytes.Encode.string content))
+
+
+{-| Reads `root/elm.json` and returns its SHA-1 digest, or the empty string if
+the file cannot be read.
+-}
+readOutlineHash : FilePath -> Task Never String
+readOutlineHash root =
+    File.readUtf8OrError (root ++ "/elm.json")
+        |> Task.map outlineHashFromString
+        |> Task.onError (\_ -> Task.succeed "")
 
 
 
@@ -523,15 +613,19 @@ verifyInstall scope root (Solver.Env env) outline =
         |> Task.andThen
             (\localFingerprint ->
                 File.getTime (root ++ "/elm.json")
-                    |> Task.andThen (runVerifyInstall scope root env.cache env.manager env.connection env.registry localFingerprint outline)
+                    |> Task.andThen
+                        (\time ->
+                            readOutlineHash root
+                                |> Task.andThen (runVerifyInstall scope root env.cache env.manager env.connection env.registry localFingerprint outline time)
+                        )
             )
 
 
-{-| Runs `verifyInstall` once `elm.json`'s modification time `time` and the
-local packages' fingerprint are known.
+{-| Runs `verifyInstall` once `elm.json`'s modification time `time`, its
+content hash `outlineHash`, and the local packages' fingerprint are known.
 -}
-runVerifyInstall : BW.Scope -> FilePath -> Stuff.PackageCache -> Http.Manager -> Solver.Connection -> Registry.Registry -> String -> Outline.Outline -> File.Time -> Task Never (Result Exit.Details ())
-runVerifyInstall scope root cache manager connection registry localFingerprint outline time =
+runVerifyInstall : BW.Scope -> FilePath -> Stuff.PackageCache -> Http.Manager -> Solver.Connection -> Registry.Registry -> String -> Outline.Outline -> File.Time -> String -> Task Never (Result Exit.Details ())
+runVerifyInstall scope root cache manager connection registry localFingerprint outline time outlineHash =
     let
         key : Reporting.Key msg
         key =
@@ -539,7 +633,7 @@ runVerifyInstall scope root cache manager connection registry localFingerprint o
 
         env : Env
         env =
-            Env { key = key, scope = scope, root = root, maybeBuildDir = Nothing, cache = cache, manager = manager, connection = connection, registry = registry, needsTypedOpt = False, showPackageErrors = False, configHash = Config.hash Config.default, localFingerprint = localFingerprint }
+            Env { key = key, scope = scope, root = root, maybeBuildDir = Nothing, cache = cache, manager = manager, connection = connection, registry = registry, needsTypedOpt = False, showPackageErrors = False, configHash = Config.hash Config.default, localFingerprint = localFingerprint, outlineHash = outlineHash }
     in
     case outline of
         Outline.Pkg pkg ->
@@ -609,16 +703,45 @@ handleCachedDetailsWithFingerprint style scope root maybeBuildDir maybeConfigHas
         regenerate : Task Never (Result Exit.Details Details)
         regenerate =
             generate style scope root maybeBuildDir resolvedConfigHash localFingerprint needsTypedOpt showPackageErrors locals registryPolicy newTime
+
+        checkArtifactsAndReuse : DetailsData -> Task Never (Result Exit.Details Details)
+        checkArtifactsAndReuse detailsData =
+            File.exists (Stuff.interfacesWithBuildDir root maybeBuildDir)
+                |> Task.andThen
+                    (\ifacesExist ->
+                        if not ifacesExist then
+                            regenerate
+
+                        else if needsTypedOpt then
+                            -- The package cache can lose these files while d.dat stays valid.
+                            typedPackageArtifactsExist locals detailsData.deps
+                                |> Task.andThen
+                                    (\allExist ->
+                                        if allExist then
+                                            Task.succeed (Ok (Details { detailsData | buildID = detailsData.buildID + 1 }))
+
+                                        else
+                                            regenerate
+                                    )
+
+                        else
+                            File.exists (Stuff.objectsWithBuildDir root maybeBuildDir)
+                                |> Task.andThen
+                                    (\objsExist ->
+                                        if objsExist then
+                                            Task.succeed (Ok (Details { detailsData | buildID = detailsData.buildID + 1 }))
+
+                                        else
+                                            regenerate
+                                    )
+                    )
     in
     case maybeDetails of
         Nothing ->
             regenerate
 
         Just (Details detailsData) ->
-            if detailsData.time /= newTime then
-                regenerate
-
-            else if needsTypedOpt /= detailsData.hasTypedOpt then
+            if needsTypedOpt /= detailsData.hasTypedOpt then
                 -- Details made for one path lack the other path's artifacts.
                 regenerate
 
@@ -628,20 +751,21 @@ handleCachedDetailsWithFingerprint style scope root maybeBuildDir maybeConfigHas
             else if localFingerprint /= detailsData.localFingerprint then
                 regenerate
 
-            else if needsTypedOpt then
-                -- The package cache can lose these files while d.dat stays valid.
-                typedPackageArtifactsExist locals detailsData.deps
+            else if detailsData.time /= newTime then
+                -- Avoid invalidating the whole project when elm.json is touched or
+                -- rewritten with identical content.
+                readOutlineHash root
                     |> Task.andThen
-                        (\allExist ->
-                            if allExist then
-                                Task.succeed (Ok (Details { detailsData | buildID = detailsData.buildID + 1 }))
+                        (\currentHash ->
+                            if not (String.isEmpty currentHash) && currentHash == detailsData.outlineHash then
+                                checkArtifactsAndReuse detailsData
 
                             else
                                 regenerate
                         )
 
             else
-                Task.succeed (Ok (Details { detailsData | buildID = detailsData.buildID + 1 }))
+                checkArtifactsAndReuse detailsData
 
 
 {-| Returns whether the package cache holds a `typed-artifacts.dat` for every
@@ -744,6 +868,7 @@ type alias EnvData =
     , showPackageErrors : Bool
     , configHash : String
     , localFingerprint : String
+    , outlineHash : String
     }
 
 
@@ -758,20 +883,24 @@ registry on a forked thread while `elm.json` is read.
 -}
 initEnv : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
 initEnv key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors locals registryPolicy =
-    Outline.read root
+    readOutlineHash root
         |> Task.andThen
-            (\eitherOutline ->
-                case eitherOutline of
-                    Err problem ->
-                        Task.succeed (Err (Exit.DetailsBadOutline problem))
+            (\outlineHash ->
+                Outline.read root
+                    |> Task.andThen
+                        (\eitherOutline ->
+                            case eitherOutline of
+                                Err problem ->
+                                    Task.succeed (Err (Exit.DetailsBadOutline problem))
 
-                    Ok outline ->
-                        effectiveRegistryPolicy registryPolicy locals outline
-                            |> Task.andThen
-                                (\effPolicy ->
-                                    Solver.initEnv effPolicy locals
-                                        |> Task.map (combineEnvAndOutline key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors outline)
-                                )
+                                Ok outline ->
+                                    effectiveRegistryPolicy registryPolicy locals outline
+                                        |> Task.andThen
+                                            (\effPolicy ->
+                                                Solver.initEnv effPolicy locals
+                                                    |> Task.map (combineEnvAndOutline key scope root maybeBuildDir configHash localFingerprint outlineHash needsTypedOpt showPackageErrors outline)
+                                            )
+                        )
             )
 
 
@@ -834,37 +963,37 @@ effectiveRegistryPolicy policy locals outline =
 {-| Reads the project's outline and then combines it with the registry result
 that `mvar` will hold.
 -}
-initEnvWithMVar : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> Bool -> Bool -> MVar (Result Exit.RegistryProblem Solver.Env) -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
-initEnvWithMVar key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors mvar =
+initEnvWithMVar : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> String -> Bool -> Bool -> MVar (Result Exit.RegistryProblem Solver.Env) -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
+initEnvWithMVar key scope root maybeBuildDir configHash localFingerprint outlineHash needsTypedOpt showPackageErrors mvar =
     Outline.read root
-        |> Task.andThen (handleOutlineForEnv key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors mvar)
+        |> Task.andThen (handleOutlineForEnv key scope root maybeBuildDir configHash localFingerprint outlineHash needsTypedOpt showPackageErrors mvar)
 
 
 {-| Returns the environment and outline once the outline is read, or the
 outline's problem.
 -}
-handleOutlineForEnv : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> Bool -> Bool -> MVar (Result Exit.RegistryProblem Solver.Env) -> Result Exit.Outline Outline.Outline -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
-handleOutlineForEnv key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors mvar eitherOutline =
+handleOutlineForEnv : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> String -> Bool -> Bool -> MVar (Result Exit.RegistryProblem Solver.Env) -> Result Exit.Outline Outline.Outline -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
+handleOutlineForEnv key scope root maybeBuildDir configHash localFingerprint outlineHash needsTypedOpt showPackageErrors mvar eitherOutline =
     case eitherOutline of
         Err problem ->
             Task.succeed (Err (Exit.DetailsBadOutline problem))
 
         Ok outline ->
             Utils.readMVar resultRegistryProblemEnvDecoder mvar
-                |> Task.map (combineEnvAndOutline key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors outline)
+                |> Task.map (combineEnvAndOutline key scope root maybeBuildDir configHash localFingerprint outlineHash needsTypedOpt showPackageErrors outline)
 
 
 {-| Builds the environment from the solver environment and the settings, or
 reports that the registry could not be read.
 -}
-combineEnvAndOutline : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> Bool -> Bool -> Outline.Outline -> Result Exit.RegistryProblem Solver.Env -> Result Exit.Details ( Env, Outline.Outline )
-combineEnvAndOutline key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors outline maybeEnv =
+combineEnvAndOutline : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> String -> Bool -> Bool -> Outline.Outline -> Result Exit.RegistryProblem Solver.Env -> Result Exit.Details ( Env, Outline.Outline )
+combineEnvAndOutline key scope root maybeBuildDir configHash localFingerprint outlineHash needsTypedOpt showPackageErrors outline maybeEnv =
     case maybeEnv of
         Err problem ->
             Err (Exit.DetailsCannotGetRegistry problem)
 
         Ok (Solver.Env env) ->
-            Ok ( Env { key = key, scope = scope, root = root, maybeBuildDir = maybeBuildDir, cache = env.cache, manager = env.manager, connection = env.connection, registry = env.registry, needsTypedOpt = needsTypedOpt, showPackageErrors = showPackageErrors, configHash = configHash, localFingerprint = localFingerprint }, outline )
+            Ok ( Env { key = key, scope = scope, root = root, maybeBuildDir = maybeBuildDir, cache = env.cache, manager = env.manager, connection = env.connection, registry = env.registry, needsTypedOpt = needsTypedOpt, showPackageErrors = showPackageErrors, configHash = configHash, localFingerprint = localFingerprint, outlineHash = outlineHash }, outline )
 
 
 
@@ -1089,7 +1218,7 @@ verifyDependencies ((Env envData) as env) time outline solution directDeps =
         (Reporting.report envData.key (Reporting.DStart (Dict.size solution))
             |> Task.andThen (\_ -> Utils.newEmptyMVar)
             |> Task.andThen (verifyAllDeps env solution)
-            |> Task.andThen (finalizeDependencies envData.scope envData.root envData.maybeBuildDir envData.configHash envData.localFingerprint envData.needsTypedOpt time outline directDeps depVersions)
+            |> Task.andThen (finalizeDependencies envData.scope envData.root envData.maybeBuildDir envData.configHash envData.localFingerprint envData.outlineHash envData.needsTypedOpt time outline directDeps depVersions)
         )
 
 
@@ -1112,8 +1241,8 @@ verifyAllDeps ((Env envData) as env) solution mvar =
 package problem found. A package that failed only because one of its
 dependencies did is not reported itself.
 -}
-finalizeDependencies : BW.Scope -> FilePath -> Maybe String -> String -> String -> Bool -> File.Time -> ValidOutline -> Dict Pkg.Name a -> Dict Pkg.Name V.Version -> Dict Pkg.Name Dep -> Task Never (Result Exit.Details Details)
-finalizeDependencies scope root maybeBuildDir configHash localFingerprint needsTypedOpt time outline directDeps depVersions deps =
+finalizeDependencies : BW.Scope -> FilePath -> Maybe String -> String -> String -> String -> Bool -> File.Time -> ValidOutline -> Dict Pkg.Name a -> Dict Pkg.Name V.Version -> Dict Pkg.Name Dep -> Task Never (Result Exit.Details Details)
+finalizeDependencies scope root maybeBuildDir configHash localFingerprint outlineHash needsTypedOpt time outline directDeps depVersions deps =
     case Utils.dictSequenceResult deps of
         Err _ ->
             Stuff.getElmHome
@@ -1126,7 +1255,7 @@ finalizeDependencies scope root maybeBuildDir configHash localFingerprint needsT
                     )
 
         Ok artifacts ->
-            writeVerifiedArtifacts scope root maybeBuildDir configHash localFingerprint needsTypedOpt time outline directDeps artifacts depVersions
+            writeVerifiedArtifacts scope root maybeBuildDir configHash localFingerprint outlineHash needsTypedOpt time outline directDeps artifacts depVersions
 
 
 {-| Builds fresh details from the verified packages and writes `o.dat`, `i.dat`
@@ -1143,6 +1272,7 @@ writeVerifiedArtifacts :
     -> Maybe String
     -> String
     -> String
+    -> String
     -> Bool
     -> File.Time
     -> ValidOutline
@@ -1150,7 +1280,7 @@ writeVerifiedArtifacts :
     -> Dict Pkg.Name Artifacts
     -> Dict Pkg.Name V.Version
     -> Task Never (Result Exit.Details Details)
-writeVerifiedArtifacts scope root maybeBuildDir configHash localFingerprint needsTypedOpt time outline directDeps artifacts depVersions =
+writeVerifiedArtifacts scope root maybeBuildDir configHash localFingerprint outlineHash needsTypedOpt time outline directDeps artifacts depVersions =
     let
         objs : Opt.GlobalGraph
         objs =
@@ -1168,11 +1298,12 @@ writeVerifiedArtifacts scope root maybeBuildDir configHash localFingerprint need
         details =
             Details
                 { time = time
+                , outlineHash = outlineHash
                 , outline = outline
                 , buildID = 0
                 , locals = Dict.empty
                 , foreigns = foreigns
-                , extras = { interfaces = ifaces, objects = objs }
+                , extras = ArtifactsFresh ifaces objs
                 , deps = depVersions
                 , hasTypedOpt = needsTypedOpt
                 , configHash = configHash
@@ -1439,7 +1570,7 @@ rebuilds them.
 checkArtifactCache : VerifyDepContext -> Task Never Dep
 checkArtifactCache ctx =
     if ctx.needsTypedOpt then
-        File.readBinary typedArtifactCacheDecoder (Stuff.typedPackageArtifacts ctx.cache ctx.pkg ctx.vsn)
+        File.readBinary typedArtifactCacheMetaDecoder (Stuff.typedPackageArtifacts ctx.cache ctx.pkg ctx.vsn)
             |> Task.andThen (handleTypedArtifactCache ctx)
 
     else
@@ -1470,13 +1601,13 @@ solved versions of the package's dependencies, and builds the package
 otherwise. The object graph in the returned `Artifacts` is empty, because the
 typed path loads typed objects with `loadTypedObjects` instead.
 -}
-handleTypedArtifactCache : VerifyDepContext -> Maybe TypedArtifactCache -> Task Never Dep
-handleTypedArtifactCache ctx maybeCache =
-    case maybeCache of
+handleTypedArtifactCache : VerifyDepContext -> Maybe TypedArtifactMeta -> Task Never Dep
+handleTypedArtifactCache ctx maybeMeta =
+    case maybeMeta of
         Nothing ->
             build ctx.key ctx.cache ctx.depsMVar ctx.pkg ctx.details ctx.fingerprint EverySet.empty ctx.needsTypedOpt ctx.showPackageErrors
 
-        Just (TypedArtifactCache fingerprints ifaces _ _) ->
+        Just (TypedArtifactMeta fingerprints ifaces) ->
             if EverySet.member toComparableFingerprint ctx.fingerprint fingerprints then
                 Task.map (\_ -> Ok (Artifacts ifaces Opt.empty)) (Reporting.report ctx.key Reporting.DBuilt)
 
@@ -1536,6 +1667,14 @@ file, and one built for the JavaScript path writes only `artifacts.dat`.
 -}
 type TypedArtifactCache
     = TypedArtifactCache (EverySet (List ( ( String, String ), ( Int, Int, Int ) )) Fingerprint) (Dict ModuleName.Raw I.DependencyInterface) (TOpt.GlobalGraph Name) TypeEnv.GlobalTypeEnv
+
+
+{-| The fingerprints and dependency interfaces prefix of a package's
+`typed-artifacts.dat`, decoded without deserializing the typed graph or type
+environment.
+-}
+type TypedArtifactMeta
+    = TypedArtifactMeta (EverySet (List ( ( String, String ), ( Int, Int, Int ) )) Fingerprint) (Dict ModuleName.Raw I.DependencyInterface)
 
 
 {-| The exact version of each of a package's direct dependencies, as one build of
@@ -2604,18 +2743,19 @@ endpointDecoder =
 
 
 {-| Encodes project details in the format of `d.dat`, starting with
-`detailsFormatVersion`.
+`detailsFormatVersion`. `extras` (interfaces and object graph) are stored
+separately in `i.dat` and `o.dat` and are not duplicated here.
 -}
 detailsEncoder : Details -> Bytes.Encode.Encoder
 detailsEncoder (Details detailsData) =
     Bytes.Encode.sequence
         [ Bytes.Encode.unsignedInt8 detailsFormatVersion
         , File.timeEncoder detailsData.time
+        , BE.string detailsData.outlineHash
         , validOutlineEncoder detailsData.outline
         , BE.int detailsData.buildID
         , BE.stdDict ModuleName.rawEncoder localEncoder detailsData.locals
         , BE.stdDict ModuleName.rawEncoder foreignEncoder detailsData.foreigns
-        , extrasEncoder detailsData.extras
         , BE.stdDict Pkg.nameEncoder V.versionEncoder detailsData.deps
         , BE.bool detailsData.hasTypedOpt
         , BE.string detailsData.configHash
@@ -2633,21 +2773,21 @@ detailsDecoder =
         |> Bytes.Decode.andThen (\() -> File.timeDecoder)
         |> Bytes.Decode.andThen
             (\time ->
-                validOutlineDecoder
+                BD.string
                     |> Bytes.Decode.andThen
-                        (\outline ->
-                            BD.int
+                        (\outlineHash ->
+                            validOutlineDecoder
                                 |> Bytes.Decode.andThen
-                                    (\buildID ->
-                                        BD.stdDict ModuleName.rawDecoder localDecoder
+                                    (\outline ->
+                                        BD.int
                                             |> Bytes.Decode.andThen
-                                                (\locals ->
-                                                    BD.stdDict ModuleName.rawDecoder foreignDecoder
+                                                (\buildID ->
+                                                    BD.stdDict ModuleName.rawDecoder localDecoder
                                                         |> Bytes.Decode.andThen
-                                                            (\foreigns ->
-                                                                extrasDecoder
+                                                            (\locals ->
+                                                                BD.stdDict ModuleName.rawDecoder foreignDecoder
                                                                     |> Bytes.Decode.andThen
-                                                                        (\extras ->
+                                                                        (\foreigns ->
                                                                             BD.stdDict Pkg.nameDecoder V.versionDecoder
                                                                                 |> Bytes.Decode.andThen
                                                                                     (\deps ->
@@ -2659,11 +2799,12 @@ detailsDecoder =
                                                                                                             (\( configHash, localFingerprint ) ->
                                                                                                                 Details
                                                                                                                     { time = time
+                                                                                                                    , outlineHash = outlineHash
                                                                                                                     , outline = outline
                                                                                                                     , buildID = buildID
                                                                                                                     , locals = locals
                                                                                                                     , foreigns = foreigns
-                                                                                                                    , extras = extras
+                                                                                                                    , extras = ArtifactsCached
                                                                                                                     , deps = deps
                                                                                                                     , hasTypedOpt = hasTypedOpt
                                                                                                                     , configHash = configHash
@@ -2686,7 +2827,7 @@ layout fail to decode rather than decoding into the wrong values.
 -}
 detailsFormatVersion : Int
 detailsFormatVersion =
-    1
+    2
 
 
 {-| A decoder that reads the format-version byte and fails unless it is
@@ -2794,27 +2935,116 @@ artifactCacheDecoder =
         artifactsDecoder
 
 
-{-| Encodes the contents of `typed-artifacts.dat`.
+{-| Magic bytes and format version for sectioned `typed-artifacts.dat` files.
+-}
+typedArtifactCacheFormatMagic0 : Int
+typedArtifactCacheFormatMagic0 =
+    0xEC
+
+
+typedArtifactCacheFormatMagic1 : Int
+typedArtifactCacheFormatMagic1 =
+    0x54
+
+
+typedArtifactCacheFormatVersion : Int
+typedArtifactCacheFormatVersion =
+    2
+
+
+{-| Decodes the 3-byte header and 4-byte metadata section length of a sectioned
+`typed-artifacts.dat` file, failing on old-format or corrupt headers.
+-}
+typedArtifactCacheHeaderDecoder : Bytes.Decode.Decoder Int
+typedArtifactCacheHeaderDecoder =
+    Bytes.Decode.map3 (\m0 m1 ver -> ( m0, m1, ver ))
+        Bytes.Decode.unsignedInt8
+        Bytes.Decode.unsignedInt8
+        Bytes.Decode.unsignedInt8
+        |> Bytes.Decode.andThen
+            (\( m0, m1, ver ) ->
+                if m0 == typedArtifactCacheFormatMagic0 && m1 == typedArtifactCacheFormatMagic1 && ver == typedArtifactCacheFormatVersion then
+                    Bytes.Decode.unsignedInt32 Bytes.BE
+
+                else
+                    Bytes.Decode.fail
+            )
+
+
+{-| Encodes the contents of `typed-artifacts.dat` with a length-prefixed
+metadata section (`fingerprints` and `ifaces`) ahead of `typedGraph` and
+`typeEnv`, so dependency checks decode only the metadata and monomorphization
+skips straight to the typed graph.
 -}
 typedArtifactCacheEncoder : TypedArtifactCache -> Bytes.Encode.Encoder
 typedArtifactCacheEncoder (TypedArtifactCache fingerprints ifaces typedGraph typeEnv) =
+    let
+        metaBytes : Bytes.Bytes
+        metaBytes =
+            Bytes.Encode.encode
+                (Bytes.Encode.sequence
+                    [ BE.everySet fingerprintEncoder fingerprints
+                    , BE.stdDict ModuleName.rawEncoder I.dependencyInterfaceEncoder ifaces
+                    ]
+                )
+    in
     Bytes.Encode.sequence
-        [ BE.everySet fingerprintEncoder fingerprints
-        , BE.stdDict ModuleName.rawEncoder I.dependencyInterfaceEncoder ifaces
+        [ Bytes.Encode.unsignedInt8 typedArtifactCacheFormatMagic0
+        , Bytes.Encode.unsignedInt8 typedArtifactCacheFormatMagic1
+        , Bytes.Encode.unsignedInt8 typedArtifactCacheFormatVersion
+        , Bytes.Encode.unsignedInt32 Bytes.BE (Bytes.width metaBytes)
+        , Bytes.Encode.bytes metaBytes
         , TOpt.globalGraphEncoder typedGraph
         , TypeEnv.globalTypeEnvEncoder typeEnv
         ]
 
 
-{-| A decoder for the contents of `typed-artifacts.dat`.
+{-| Decodes only the fingerprints and dependency interfaces prefix of
+`typed-artifacts.dat`, skipping the typed graph and type environment.
+-}
+typedArtifactCacheMetaDecoder : Bytes.Decode.Decoder TypedArtifactMeta
+typedArtifactCacheMetaDecoder =
+    typedArtifactCacheHeaderDecoder
+        |> Bytes.Decode.andThen
+            (\_ ->
+                Bytes.Decode.map2 TypedArtifactMeta
+                    (BD.everySet toComparableFingerprint fingerprintDecoder)
+                    (BD.stdDict ModuleName.rawDecoder I.dependencyInterfaceDecoder)
+            )
+
+
+{-| Skips the fingerprints and dependency interfaces prefix of
+`typed-artifacts.dat` in one step and decodes only the typed graph and global
+type environment.
+-}
+typedArtifactCacheBodyDecoder : Bytes.Decode.Decoder PackageTypedArtifacts
+typedArtifactCacheBodyDecoder =
+    typedArtifactCacheHeaderDecoder
+        |> Bytes.Decode.andThen
+            (\metaLen ->
+                Bytes.Decode.bytes metaLen
+                    |> Bytes.Decode.andThen
+                        (\_ ->
+                            Bytes.Decode.map2 PackageTypedArtifacts
+                                TOpt.globalGraphDecoder
+                                TypeEnv.globalTypeEnvDecoder
+                        )
+            )
+
+
+{-| A full decoder for the contents of `typed-artifacts.dat`.
 -}
 typedArtifactCacheDecoder : Bytes.Decode.Decoder TypedArtifactCache
 typedArtifactCacheDecoder =
-    Bytes.Decode.map4 TypedArtifactCache
-        (BD.everySet toComparableFingerprint fingerprintDecoder)
-        (BD.stdDict ModuleName.rawDecoder I.dependencyInterfaceDecoder)
-        TOpt.globalGraphDecoder
-        TypeEnv.globalTypeEnvDecoder
+    typedArtifactCacheHeaderDecoder
+        |> Bytes.Decode.andThen
+            (\_ ->
+                Bytes.Decode.map4 TypedArtifactCache
+                    (BD.everySet toComparableFingerprint fingerprintDecoder)
+                    (BD.stdDict ModuleName.rawDecoder I.dependencyInterfaceDecoder)
+                    TOpt.globalGraphDecoder
+                    TypeEnv.globalTypeEnvDecoder
+            )
 
 
 {-| A decoder for the map from package name to the MVar of its verification
@@ -3026,6 +3256,7 @@ localEncoder (Local localData) =
     Bytes.Encode.sequence
         [ BE.string localData.path
         , File.timeEncoder localData.time
+        , BE.string localData.contentHash
         , BE.list ModuleName.rawEncoder localData.deps
         , BE.bool localData.hasMain
         , BE.int localData.lastChange
@@ -3038,13 +3269,18 @@ modules, in the format `localEncoder` writes.
 -}
 localDecoder : Bytes.Decode.Decoder Local
 localDecoder =
-    BD.map6 (\path time deps hasMain lastChange lastCompile -> Local { path = path, time = time, deps = deps, hasMain = hasMain, lastChange = lastChange, lastCompile = lastCompile })
+    BD.map6
+        (\path time hash deps hasMain lastChange ->
+            \lastCompile ->
+                Local { path = path, time = time, contentHash = hash, deps = deps, hasMain = hasMain, lastChange = lastChange, lastCompile = lastCompile }
+        )
         BD.string
         File.timeDecoder
+        BD.string
         (BD.list ModuleName.rawDecoder)
         BD.bool
         BD.int
-        BD.int
+        |> Bytes.Decode.andThen (\f -> Bytes.Decode.map f BD.int)
 
 
 {-| Encodes a verified outline.
@@ -3106,26 +3342,6 @@ foreignDecoder =
     Bytes.Decode.map2 Foreign
         Pkg.nameDecoder
         (BD.list Pkg.nameDecoder)
-
-
-{-| Encodes the dependencies' artifacts as the details carry them: every
-interface, then the whole object graph.
--}
-extrasEncoder : Extras -> Bytes.Encode.Encoder
-extrasEncoder extras =
-    Bytes.Encode.sequence
-        [ interfacesEncoder extras.interfaces
-        , Opt.globalGraphEncoder extras.objects
-        ]
-
-
-{-| A decoder for the dependencies' artifacts as `extrasEncoder` writes them.
--}
-extrasDecoder : Bytes.Decode.Decoder Extras
-extrasDecoder =
-    Bytes.Decode.map2 Extras
-        interfacesDecoder
-        Opt.globalGraphDecoder
 
 
 {-| Encodes a fingerprint.

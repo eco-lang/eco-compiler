@@ -323,13 +323,13 @@ need documentation when `docsGoal` does, and returns every crawled module's
 status with the MVar the interfaces will arrive in.
 -}
 crawlExposed : Details.Details -> DocsGoal docs -> List ModuleName.Raw -> Env -> Task Never { dmvar : MVar (Maybe Dependencies), statuses : Dict ModuleName.Raw Status, env : Env }
-crawlExposed details docsGoal modules env =
+crawlExposed details docsGoal modules ((Env envData) as env) =
     let
         docsNeed : DocsNeed
         docsNeed =
             toDocsNeed docsGoal
     in
-    Details.loadInterfaces details
+    Details.loadInterfaces envData.root envData.maybeBuildDir details
         |> Task.andThen (crawlExposedModules env docsNeed modules)
         |> Task.map (buildCrawlResult env)
 
@@ -575,45 +575,37 @@ handleFoundRoots root maybeBuildDir details env elroots =
             Task.succeed (Err (Exit.BuildProjectProblem problem))
 
         Ok lroots ->
-            crawlPaths details env lroots
+            crawlPaths env lroots
                 |> Task.andThen (compilePaths root maybeBuildDir details env)
 
 
-{-| What the crawl of a build from paths passes to its compile phase: the MVar
-the dependency interfaces will arrive in, every crawled module's status, and
-each root's status in the order the roots were given.
+{-| What the crawl of a build from paths passes to its compile phase: every
+crawled module's status and each root's status in the order the roots were
+given. Dependency interfaces are loaded lazily only if a module must be
+compiled.
 -}
 type alias PathsBuildContext =
-    { dmvar : MVar (Maybe Dependencies)
-    , statuses : Dict ModuleName.Raw Status
+    { statuses : Dict ModuleName.Raw Status
     , sroots : NE.Nonempty RootStatus
     }
 
 
-{-| Starts loading the dependency interfaces and crawls from the roots.
--}
-crawlPaths : Details.Details -> Env -> NE.Nonempty RootLocation -> Task Never PathsBuildContext
-crawlPaths details env lroots =
-    Details.loadInterfaces details
-        |> Task.andThen (crawlPathRoots env lroots)
-
-
 {-| Crawls from the roots, starting from an empty status dict.
 -}
-crawlPathRoots : Env -> NE.Nonempty RootLocation -> MVar (Maybe Dependencies) -> Task Never PathsBuildContext
-crawlPathRoots env lroots dmvar =
+crawlPaths : Env -> NE.Nonempty RootLocation -> Task Never PathsBuildContext
+crawlPaths env lroots =
     Utils.newMVar statusDictEncoder Dict.empty
-        |> Task.andThen (crawlRootsAndCollect env lroots dmvar)
+        |> Task.andThen (crawlRootsAndCollect env lroots)
 
 
 {-| Forks a crawler for each root and returns the roots' statuses and every
 crawled module's status, dropping their MVars once read.
 -}
-crawlRootsAndCollect : Env -> NE.Nonempty RootLocation -> MVar (Maybe Dependencies) -> MVar StatusDict -> Task Never PathsBuildContext
-crawlRootsAndCollect env lroots dmvar smvar =
+crawlRootsAndCollect : Env -> NE.Nonempty RootLocation -> MVar StatusDict -> Task Never PathsBuildContext
+crawlRootsAndCollect env lroots smvar =
     Utils.nonEmptyListTraverse (fork rootStatusEncoder << crawlRoot env smvar) lroots
         |> Task.andThen readAndDropRootStatuses
-        |> Task.andThen (collectPathStatuses dmvar smvar)
+        |> Task.andThen (collectPathStatuses smvar)
 
 
 {-| Waits for every root's status, then drops the roots' MVars and returns the
@@ -631,35 +623,199 @@ readAndDropRootStatuses rootMVars =
 
 
 {-| Reads every crawled module's status (see `takeAndDropStatuses`) and returns
-it with `dmvar` and `sroots` for the compile phase.
+it with `sroots` for the compile phase.
 -}
-collectPathStatuses : MVar (Maybe Dependencies) -> MVar StatusDict -> NE.Nonempty RootStatus -> Task Never PathsBuildContext
-collectPathStatuses dmvar smvar sroots =
+collectPathStatuses : MVar StatusDict -> NE.Nonempty RootStatus -> Task Never PathsBuildContext
+collectPathStatuses smvar sroots =
     takeAndDropStatuses smvar
-        |> Task.map (\statuses -> { dmvar = dmvar, statuses = statuses, sroots = sroots })
+        |> Task.map (\statuses -> { statuses = statuses, sroots = sroots })
 
 
-{-| Checks the crawl for an import cycle, for two roots with one module name and
-for the dependency interfaces and, if none fails, compiles and returns the
-artifacts.
+{-| Checks the crawl for an import cycle and root problems. When every root is
+an inside root, every module is cached with up-to-date dependencies and its
+required artifact file is on disk, returns cached `Artifacts` directly without
+loading `i.dat` or rewriting `d.dat`. Otherwise loads `i.dat` and runs the full
+compile phase.
 -}
 compilePaths : FilePath -> Maybe String -> Details.Details -> Env -> PathsBuildContext -> Task Never (Result Exit.BuildProblem Artifacts)
-compilePaths root maybeBuildDir details env { dmvar, statuses, sroots } =
-    checkMidpointAndRoots dmvar statuses sroots
-        |> Task.andThen (handlePathsMidpoint root maybeBuildDir details env statuses sroots)
+compilePaths root maybeBuildDir details env { statuses, sroots } =
+    case checkForCycles statuses of
+        Just (NE.Nonempty name names) ->
+            Task.succeed (Err (Exit.BuildProjectProblem (Exit.BP_Cycle name names)))
+
+        Nothing ->
+            case firstRootProblem statuses sroots of
+                Just problem ->
+                    Task.succeed (Err (Exit.BuildProjectProblem problem))
+
+                Nothing ->
+                    case allCachedInsidePlan statuses sroots of
+                        Just ( insideRootNames, cachedLocals ) ->
+                            allCachedArtifactsExist env cachedLocals
+                                |> Task.andThen
+                                    (\allExist ->
+                                        if allExist then
+                                            buildCachedArtifactsFast env insideRootNames cachedLocals
+
+                                        else
+                                            loadInterfacesAndCompilePaths root maybeBuildDir details env statuses sroots
+                                    )
+
+                        Nothing ->
+                            loadInterfacesAndCompilePaths root maybeBuildDir details env statuses sroots
 
 
-{-| Returns the problem the midpoint check found, or compiles every crawled
-module and root and returns the artifacts.
+{-| Loads the dependency interfaces from `i.dat` (or memory when fresh) and runs
+the normal module compile phase.
 -}
-handlePathsMidpoint : FilePath -> Maybe String -> Details.Details -> Env -> Dict ModuleName.Raw Status -> NE.Nonempty RootStatus -> Result Exit.BuildProjectProblem Dependencies -> Task Never (Result Exit.BuildProblem Artifacts)
-handlePathsMidpoint root maybeBuildDir details env statuses sroots midpoint =
-    case midpoint of
-        Err problem ->
-            Task.succeed (Err (Exit.BuildProjectProblem problem))
+loadInterfacesAndCompilePaths : FilePath -> Maybe String -> Details.Details -> Env -> Dict ModuleName.Raw Status -> NE.Nonempty RootStatus -> Task Never (Result Exit.BuildProblem Artifacts)
+loadInterfacesAndCompilePaths root maybeBuildDir details env statuses sroots =
+    Details.loadInterfaces root maybeBuildDir details
+        |> Task.andThen takeAndDropDependencies
+        |> Task.andThen
+            (\maybeForeigns ->
+                case maybeForeigns of
+                    Nothing ->
+                        Task.succeed (Err (Exit.BuildProjectProblem Exit.BP_CannotLoadDependencies))
 
-        Ok foreigns ->
-            compilePathModules root maybeBuildDir details env foreigns statuses sroots
+                    Just foreigns ->
+                        compilePathModules root maybeBuildDir details env foreigns statuses sroots
+            )
+
+
+{-| Returns `Just (insideRoots, cachedLocals)` when every root is an inside
+root, every crawled module is `SCached`, `SForeign` or `SKernel`, and no cached
+module's dependency changed after that module was last compiled.
+`cachedLocals` is ordered by ascending module name, matching `gatherModule`.
+-}
+allCachedInsidePlan : Dict ModuleName.Raw Status -> NE.Nonempty RootStatus -> Maybe ( NE.Nonempty Root, List ( ModuleName.Raw, Details.Local ) )
+allCachedInsidePlan statuses sroots =
+    let
+        extractInsideRoots : List RootStatus -> List Root -> Maybe (List Root)
+        extractInsideRoots remaining acc =
+            case remaining of
+                [] ->
+                    Just (List.reverse acc)
+
+                (SInside name) :: rest ->
+                    extractInsideRoots rest (Inside name :: acc)
+
+                _ ->
+                    Nothing
+
+        (NE.Nonempty r0 rs) =
+            sroots
+    in
+    case extractInsideRoots (r0 :: rs) [] of
+        Just (root0 :: rootRest) ->
+            let
+                depsAreFresh : Details.LocalData -> Bool
+                depsAreFresh ld =
+                    List.all
+                        (\depName ->
+                            case Dict.get depName statuses of
+                                Just (SCached (Details.Local depLd)) ->
+                                    depLd.lastChange <= ld.lastCompile
+
+                                Just (SForeign _) ->
+                                    True
+
+                                Just SKernel ->
+                                    True
+
+                                _ ->
+                                    False
+                        )
+                        ld.deps
+
+                collectCached : ModuleName.Raw -> Status -> Maybe (List ( ModuleName.Raw, Details.Local )) -> Maybe (List ( ModuleName.Raw, Details.Local ))
+                collectCached name status maybeAcc =
+                    case maybeAcc of
+                        Nothing ->
+                            Nothing
+
+                        Just acc ->
+                            case status of
+                                SCached ((Details.Local ld) as local) ->
+                                    if depsAreFresh ld then
+                                        Just (( name, local ) :: acc)
+
+                                    else
+                                        Nothing
+
+                                SForeign _ ->
+                                    Just acc
+
+                                SKernel ->
+                                    Just acc
+
+                                _ ->
+                                    Nothing
+            in
+            Dict.foldr collectCached (Just []) statuses
+                |> Maybe.map (\cachedLocals -> ( NE.Nonempty root0 rootRest, cachedLocals ))
+
+        _ ->
+            Nothing
+
+
+{-| Checks whether every cached module in `cachedLocals` has its required
+artifact file (`.ecot` on a typed build, `.eco` on an untyped build) on disk.
+-}
+allCachedArtifactsExist : Env -> List ( ModuleName.Raw, Details.Local ) -> Task Never Bool
+allCachedArtifactsExist (Env envData) cachedLocals =
+    let
+        artifactPath : ModuleName.Raw -> FilePath
+        artifactPath name =
+            if envData.needsTypedOpt then
+                Stuff.ecotWithBuildDir envData.root envData.maybeBuildDir name
+
+            else
+                Stuff.ecoWithBuildDir envData.root envData.maybeBuildDir name
+
+        checkLoop : List ( ModuleName.Raw, Details.Local ) -> Task Never Bool
+        checkLoop remaining =
+            case remaining of
+                [] ->
+                    Task.succeed True
+
+                ( name, _ ) :: rest ->
+                    File.exists (artifactPath name)
+                        |> Task.andThen
+                            (\exists ->
+                                if exists then
+                                    checkLoop rest
+
+                                else
+                                    Task.succeed False
+                            )
+    in
+    checkLoop cachedLocals
+
+
+{-| Builds `Artifacts` directly for a fully cached build with zero modules
+recompiled. `deps` is left empty; `Builder.Generate.debug` loads `i.dat` lazily
+when needed.
+-}
+buildCachedArtifactsFast : Env -> NE.Nonempty Root -> List ( ModuleName.Raw, Details.Local ) -> Task Never (Result Exit.BuildProblem Artifacts)
+buildCachedArtifactsFast (Env envData) roots cachedLocals =
+    Utils.listTraverse
+        (\( name, Details.Local ld ) ->
+            Utils.newMVar cachedInterfaceEncoder Unneeded
+                |> Task.map (\mvar -> Cached name ld.hasMain mvar)
+        )
+        cachedLocals
+        |> Task.map
+            (\modules ->
+                Ok
+                    (Artifacts
+                        { pkg = projectTypeToPkg envData.projectType
+                        , deps = Data.Map.empty
+                        , roots = roots
+                        , modules = modules
+                        }
+                    )
+            )
 
 
 {-| Compiles every crawled module and every outside root, writes the details
@@ -943,8 +1099,11 @@ crawlWithTime env mvar docsNeed name needsDocs buildID locals path newTime =
             crawlFile env mvar docsNeed name path newTime buildID
 
         Just ((Details.Local localData) as local) ->
-            if path /= localData.path || localData.time /= newTime || needsDocs then
+            if path /= localData.path || needsDocs then
                 crawlFile env mvar docsNeed name path newTime localData.lastChange
+
+            else if localData.time /= newTime then
+                crawlCheckContent env mvar docsNeed name path newTime local
 
             else
                 crawlDeps env mvar localData.deps (SCached local)
@@ -1019,6 +1178,28 @@ checkKernelExistsInDirs name pkg foreignHomes srcDirs =
                     )
 
 
+{-| Reads the file at `path` when its mtime changed, and reuses `local` as
+`SCached` if its content fingerprint matches `localData.contentHash`; otherwise
+parses the already-read source as `SChanged`.
+-}
+crawlCheckContent : Env -> MVar StatusDict -> DocsNeed -> ModuleName.Raw -> FilePath -> File.Time -> Details.Local -> Task Never Status
+crawlCheckContent ((Env envData) as env) mvar docsNeed expectedName path newTime ((Details.Local localData) as local) =
+    File.readUtf8 (Utils.fpCombine envData.root path)
+        |> Task.andThen
+            (\source ->
+                let
+                    newHash : String
+                    newHash =
+                        Details.contentHash source
+                in
+                if not (String.isEmpty localData.contentHash) && newHash == localData.contentHash then
+                    crawlDeps env mvar localData.deps (SCached local)
+
+                else
+                    crawlFileSource env mvar docsNeed expectedName path newTime localData.lastChange newHash source
+            )
+
+
 {-| Reads and parses the module file at `path`. Returns `SChanged`, with a new
 details entry carrying `lastChange` and the current build as `lastCompile`,
 after crawling the module's imports. Returns `SBadSyntax` when the file does
@@ -1029,38 +1210,47 @@ crawlFile ((Env envData) as env) mvar docsNeed expectedName path time lastChange
     File.readUtf8 (Utils.fpCombine envData.root path)
         |> Task.andThen
             (\source ->
-                case Parse.fromByteString envData.projectType source of
-                    Err err ->
-                        SBadSyntax path time source err |> Task.succeed
-
-                    Ok ((Src.Module srcData) as modul) ->
-                        case srcData.name of
-                            Nothing ->
-                                SBadSyntax path time source (Syntax.ModuleNameUnspecified expectedName) |> Task.succeed
-
-                            Just ((A.At _ actualName) as name) ->
-                                if expectedName == actualName then
-                                    let
-                                        deps : List Name.Name
-                                        deps =
-                                            List.map Src.getImportName srcData.imports
-
-                                        local : Details.Local
-                                        local =
-                                            Details.Local
-                                                { path = path
-                                                , time = time
-                                                , deps = deps
-                                                , hasMain = List.any isMain srcData.values
-                                                , lastChange = lastChange
-                                                , lastCompile = envData.buildID
-                                                }
-                                    in
-                                    crawlDeps env mvar deps (SChanged local source modul docsNeed)
-
-                                else
-                                    SBadSyntax path time source (Syntax.ModuleNameMismatch expectedName name) |> Task.succeed
+                crawlFileSource env mvar docsNeed expectedName path time lastChange (Details.contentHash source) source
             )
+
+
+{-| Parses already-read `source` for `expectedName` and records its
+`contentHash` in the new `Details.Local`.
+-}
+crawlFileSource : Env -> MVar StatusDict -> DocsNeed -> ModuleName.Raw -> FilePath -> File.Time -> Details.BuildID -> String -> String -> Task Never Status
+crawlFileSource ((Env envData) as env) mvar docsNeed expectedName path time lastChange contentHash source =
+    case Parse.fromByteString envData.projectType source of
+        Err err ->
+            SBadSyntax path time source err |> Task.succeed
+
+        Ok ((Src.Module srcData) as modul) ->
+            case srcData.name of
+                Nothing ->
+                    SBadSyntax path time source (Syntax.ModuleNameUnspecified expectedName) |> Task.succeed
+
+                Just ((A.At _ actualName) as name) ->
+                    if expectedName == actualName then
+                        let
+                            deps : List Name.Name
+                            deps =
+                                List.map Src.getImportName srcData.imports
+
+                            local : Details.Local
+                            local =
+                                Details.Local
+                                    { path = path
+                                    , time = time
+                                    , contentHash = contentHash
+                                    , deps = deps
+                                    , hasMain = List.any isMain srcData.values
+                                    , lastChange = lastChange
+                                    , lastCompile = envData.buildID
+                                    }
+                        in
+                        crawlDeps env mvar deps (SChanged local source modul docsNeed)
+
+                    else
+                        SBadSyntax path time source (Syntax.ModuleNameMismatch expectedName name) |> Task.succeed
 
 
 {-| Tells whether a top-level value is named `main`.
@@ -1343,6 +1533,7 @@ recompileCachedModule env projectType name path time deps ifaces source =
                     Details.Local
                         { path = path
                         , time = time
+                        , contentHash = Details.contentHash source
                         , deps = deps
                         , hasMain = List.any isMain srcData.values
                         , lastChange = 0
@@ -1712,38 +1903,6 @@ checkMidpoint dmvar statuses =
                 |> Task.map (\_ -> Err (Exit.BP_Cycle name names))
 
 
-{-| Does what `checkMidpoint` does, and also checks for two roots with one
-module name (see `checkUniqueRoots`) and for an inside root whose name a
-dependency also exposes (see `checkAmbiguousRoots`) before taking the
-interfaces.
--}
-checkMidpointAndRoots : MVar (Maybe Dependencies) -> Dict ModuleName.Raw Status -> NE.Nonempty RootStatus -> Task Never (Result Exit.BuildProjectProblem Dependencies)
-checkMidpointAndRoots dmvar statuses sroots =
-    case checkForCycles statuses of
-        Nothing ->
-            case firstRootProblem statuses sroots of
-                Nothing ->
-                    takeAndDropDependencies dmvar
-                        |> Task.map
-                            (\maybeForeigns ->
-                                case maybeForeigns of
-                                    Nothing ->
-                                        Err Exit.BP_CannotLoadDependencies
-
-                                    Just fs ->
-                                        Ok fs
-                            )
-
-                Just problem ->
-                    takeAndDropDependencies dmvar
-                        |> Task.map (\_ -> Err problem)
-
-        Just (NE.Nonempty name names) ->
-            takeAndDropDependencies dmvar
-                |> Task.map (\_ -> Err (Exit.BP_Cycle name names))
-
-
-
 -- ====== CHECK FOR CYCLES ======
 
 
@@ -1964,10 +2123,10 @@ compile (Env envData) docsNeed (Details.Local localData) source ifaces modul =
     in
     FEStats.withModuleStage envData.stats FEStats.Build modName <|
         if envData.needsTypedOpt then
-            compileWithTypedOpt envData.key envData.root envData.maybeBuildDir envData.cacheMode pkg envData.buildID docsNeed localData.path localData.time localData.deps localData.hasMain localData.lastChange source ifaces modul
+            compileWithTypedOpt envData.key envData.root envData.maybeBuildDir envData.cacheMode pkg envData.buildID docsNeed localData.path localData.time localData.contentHash localData.deps localData.hasMain localData.lastChange source ifaces modul
 
         else
-            compileWithoutTypedOpt envData.key envData.root envData.maybeBuildDir envData.cacheMode pkg envData.buildID docsNeed localData.path localData.time localData.deps localData.hasMain localData.lastChange source ifaces modul
+            compileWithoutTypedOpt envData.key envData.root envData.maybeBuildDir envData.cacheMode pkg envData.buildID docsNeed localData.path localData.time localData.contentHash localData.deps localData.hasMain localData.lastChange source ifaces modul
 
 
 {-| Everything needed to write a compiled module's artifacts and build its
@@ -1982,6 +2141,7 @@ type alias CompileResultContext =
     , buildID : Details.BuildID
     , path : FilePath
     , time : File.Time
+    , contentHash : String
     , deps : List ModuleName.Raw
     , main : Bool
     , lastChange : Details.BuildID
@@ -2006,6 +2166,7 @@ compileWithoutTypedOpt :
     -> DocsNeed
     -> FilePath
     -> File.Time
+    -> String
     -> List ModuleName.Raw
     -> Bool
     -> Details.BuildID
@@ -2013,9 +2174,9 @@ compileWithoutTypedOpt :
     -> Dict ModuleName.Raw I.Interface
     -> Src.Module
     -> Task Never BResult
-compileWithoutTypedOpt key root maybeBuildDir cacheMode pkg buildID docsNeed path time deps main lastChange source ifaces modul =
+compileWithoutTypedOpt key root maybeBuildDir cacheMode pkg buildID docsNeed path time contentHash deps main lastChange source ifaces modul =
     Compile.compile pkg ifaces modul
-        |> Task.andThen (handleCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path time deps main lastChange source modul)
+        |> Task.andThen (handleCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path time contentHash deps main lastChange source modul)
 
 
 {-| Turns the outcome of compiling a module into its result. Errors, and
@@ -2032,6 +2193,7 @@ handleCompileResult :
     -> DocsNeed
     -> FilePath
     -> File.Time
+    -> String
     -> List ModuleName.Raw
     -> Bool
     -> Details.BuildID
@@ -2039,7 +2201,7 @@ handleCompileResult :
     -> Src.Module
     -> Result Error.Error Compile.Artifacts
     -> Task Never BResult
-handleCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path time deps main lastChange source modul result =
+handleCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path time contentHash deps main lastChange source modul result =
     case result of
         Err err ->
             ModuleError.Module (Src.getName modul) path time source err |> RProblem |> Task.succeed
@@ -2059,6 +2221,7 @@ handleCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path t
                             , buildID = buildID
                             , path = path
                             , time = time
+                            , contentHash = contentHash
                             , deps = deps
                             , main = main
                             , lastChange = lastChange
@@ -2157,6 +2320,7 @@ buildRSame ctx =
             Details.Local
                 { path = ctx.path
                 , time = ctx.time
+                , contentHash = ctx.contentHash
                 , deps = ctx.deps
                 , hasMain = ctx.main
                 , lastChange = ctx.lastChange
@@ -2176,6 +2340,7 @@ buildRNew ctx =
             Details.Local
                 { path = ctx.path
                 , time = ctx.time
+                , contentHash = ctx.contentHash
                 , deps = ctx.deps
                 , hasMain = ctx.main
                 , lastChange = ctx.buildID
@@ -2198,6 +2363,7 @@ compileWithTypedOpt :
     -> DocsNeed
     -> FilePath
     -> File.Time
+    -> String
     -> List ModuleName.Raw
     -> Bool
     -> Details.BuildID
@@ -2205,9 +2371,9 @@ compileWithTypedOpt :
     -> Dict ModuleName.Raw I.Interface
     -> Src.Module
     -> Task Never BResult
-compileWithTypedOpt key root maybeBuildDir cacheMode pkg buildID docsNeed path time deps main lastChange source ifaces modul =
+compileWithTypedOpt key root maybeBuildDir cacheMode pkg buildID docsNeed path time contentHash deps main lastChange source ifaces modul =
     Compile.compileTyped pkg ifaces modul
-        |> Task.andThen (handleTypedCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path time deps main lastChange source modul)
+        |> Task.andThen (handleTypedCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path time contentHash deps main lastChange source modul)
 
 
 {-| Does what `handleCompileResult` does for the outcome of a typed compile,
@@ -2223,6 +2389,7 @@ handleTypedCompileResult :
     -> DocsNeed
     -> FilePath
     -> File.Time
+    -> String
     -> List ModuleName.Raw
     -> Bool
     -> Details.BuildID
@@ -2230,7 +2397,7 @@ handleTypedCompileResult :
     -> Src.Module
     -> Result Error.Error Compile.TypedArtifacts
     -> Task Never BResult
-handleTypedCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path time deps main lastChange source modul result =
+handleTypedCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path time contentHash deps main lastChange source modul result =
     case result of
         Err err ->
             ModuleError.Module (Src.getName modul) path time source err |> RProblem |> Task.succeed
@@ -2250,6 +2417,7 @@ handleTypedCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed p
                             , buildID = buildID
                             , path = path
                             , time = time
+                            , contentHash = contentHash
                             , deps = deps
                             , main = main
                             , lastChange = lastChange
@@ -2285,11 +2453,31 @@ projectTypeToPkg projectType =
 
 
 {-| Writes `d.dat` with the entries of the modules compiled in `results`
-replaced. Every other entry is kept as it was.
+replaced. When no module was compiled in this build, skips rewriting `d.dat`.
 -}
 writeDetails : FilePath -> Maybe String -> Details.Details -> Dict ModuleName.Raw BResult -> Task Never ()
 writeDetails root maybeBuildDir (Details.Details detailsData) results =
-    Details.Details { detailsData | locals = Dict.foldr addNewLocal detailsData.locals results } |> File.writeBinary Details.detailsEncoder (Stuff.detailsWithBuildDir root maybeBuildDir)
+    if Dict.foldl (\_ r acc -> acc || isCompiledResult r) False results then
+        Details.Details { detailsData | locals = Dict.foldr addNewLocal detailsData.locals results }
+            |> File.writeBinary Details.detailsEncoder (Stuff.detailsWithBuildDir root maybeBuildDir)
+
+    else
+        Task.succeed ()
+
+
+{-| Returns whether `result` represents a module compiled in this build.
+-}
+isCompiledResult : BResult -> Bool
+isCompiledResult result =
+    case result of
+        RNew _ _ _ _ _ ->
+            True
+
+        RSame _ _ _ _ _ ->
+            True
+
+        _ ->
+            False
 
 
 {-| Records a module's new details entry when it was compiled in this build.
@@ -2826,6 +3014,7 @@ crawlRoot ((Env envData) as env) mvar root =
                                                     Details.Local
                                                         { path = path
                                                         , time = time
+                                                        , contentHash = ""
                                                         , deps = deps
                                                         , hasMain = List.any isMain srcData.values
                                                         , lastChange = envData.buildID
