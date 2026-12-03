@@ -512,7 +512,8 @@ struct FcaScanPass : public OptionalPassInfoMixin<FcaScanPass> {
 };
 
 /**
- * A module pass that replaces every call to a slot-cast barrier with the plain
+ * A module pass that replaces every call to a slot-cast barrier, or to the
+ * raw-pointer barrier `__eco_hptr_to_raw` (an `addrspacecast` to `ptr`), with the plain
  * cast it stands for, then deletes the barrier's declaration (REP_LLVM_002).
  *
  * The barriers, named in `EcoSlotCastBarriers.h`, keep boxed-slot crossings
@@ -530,7 +531,7 @@ struct StripEcoCastBarriersPass : public RequiredPassInfoMixin<StripEcoCastBarri
     // Replaces the calls to the barrier named `name` in `M` with `inttoptr`
     // to `ptr addrspace(1)` when `toPtr` is set, or `ptrtoint` to `i64`
     // otherwise, deletes it, and returns whether it was declared.
-    static bool stripOne(Module &M, StringRef name, bool toPtr) {
+    static bool stripOne(Module &M, StringRef name, bool toPtr, bool toRaw = false) {
         Function *barrier = M.getFunction(name);
         if (!barrier)
             return false;
@@ -546,8 +547,9 @@ struct StripEcoCastBarriersPass : public RequiredPassInfoMixin<StripEcoCastBarri
             IRBuilder<> b(ci);
             Value *arg = ci->getArgOperand(0);
             Value *cast =
-                toPtr ? b.CreateIntToPtr(arg, PointerType::get(M.getContext(), 1))
-                      : b.CreatePtrToInt(arg, Type::getInt64Ty(M.getContext()));
+                toRaw ? b.CreateAddrSpaceCast(arg, PointerType::get(M.getContext(), 0))
+                : toPtr ? b.CreateIntToPtr(arg, PointerType::get(M.getContext(), 1))
+                        : b.CreatePtrToInt(arg, Type::getInt64Ty(M.getContext()));
             ci->replaceAllUsesWith(cast);
             ci->eraseFromParent();
         }
@@ -558,11 +560,12 @@ struct StripEcoCastBarriersPass : public RequiredPassInfoMixin<StripEcoCastBarri
         return true;
     }
 
-    // Strips both barriers from `M`.
+    // Strips the slot barriers and the raw-pointer barrier from `M`.
     PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
         bool a = stripOne(M, eco::kSlotToHPtrSym, /*toPtr=*/true);
         bool b = stripOne(M, eco::kHPtrToSlotSym, /*toPtr=*/false);
-        return (a || b) ? PreservedAnalyses::none() : PreservedAnalyses::all();
+        bool c = stripOne(M, eco::kHPtrToRawSym, /*toPtr=*/false, /*toRaw=*/true);
+        return (a || b || c) ? PreservedAnalyses::none() : PreservedAnalyses::all();
     }
 };
 

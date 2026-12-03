@@ -67,25 +67,6 @@ def Eco_StringFromFloatOp : Eco_Op<"string.from_float"> {
 // The one later write into a String, its hash slot (HEAP_088), is invisible to
 // Elm: it caches a number that depends only on the units, which never change.
 
-def Eco_StringLengthOp : Eco_Op<"string.length", [Pure]> {
-  let summary = "Logical UTF-16 length of a String (String.length)";
-  let description = [{
-    Reads `header.size`, which HEAP_025/HEAP_032 define as the logical UTF-16 unit
-    count for ALL SIX String forms (Tag_String, Tag_StringRope, Tag_StringSlice,
-    Tag_LargeStringHeader, Tag_StringUtf8View, Tag_StringUtf8Leaf) - so there is no
-    per-tag dispatch. Any embedded constant (ptr_ind set) yields 0. Result is an
-    unboxed Elm Int; the observable result is IDENTICAL to Elm_Kernel_String_length
-    (elm-kernel-cpp/src/core/StringExports.cpp:18-27).
-
-    ```mlir
-    %len = eco.string.length %s
-    ```
-  }];
-  let arguments = (ins Eco_Value:$str);
-  let results = (outs Eco_Int:$result);
-  let assemblyFormat = "$str attr-dict";
-}
-
 def Eco_StringAppendOp : Eco_Op<"string.append"> {
   let summary = "Concatenate two Strings (a ++ b), typed";
   let description = [{
@@ -105,6 +86,163 @@ def Eco_StringAppendOp : Eco_Op<"string.append"> {
   let results = (outs Eco_Value:$result);
   let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($lhs)";
 }
+
+// String compare ops. Unlike the primitive cmp_order ops (EcoArithOps.td, EcoCharOps.td) (which read no
+// heap), these read string CONTENTS through their operands. [Pure] — i.e.
+// CSE/hoist/DCE-able — is sound only because Eco strings are immutable after
+// construction: every chars[]/byte write in StringOps.hpp targets a freshly
+// allocated, not-yet-published `out` object, and SSA dominance already prevents
+// motion above the operands' defs. If a mutable string form (in-place builder)
+// is ever added, revisit these traits FIRST. The hash slot fill (HEAP_088) is
+// invisible to Elm and to these ops: equality only uses a filled slot to answer
+// False sooner, and a slot holds the hash of units that never change.
+
+def Eco_StringCmpOrderOp : Eco_Op<"string.cmp_order", [Pure]> {
+  let summary = "Compare two strings; return Order singleton (LT/EQ/GT)";
+  let description = [{
+    Returns a pre-allocated Order Custom value as `!eco.value`. Operands are
+    boxed strings (REP_ABI_001: String crosses every ABI as `!eco.value`).
+    Empty is the embedded constant, ordered below every non-empty string.
+
+    ```mlir
+    %ord = eco.string.cmp_order %a, %b : !eco.value
+    ```
+  }];
+  let arguments = (ins Eco_Value:$lhs, Eco_Value:$rhs);
+  let results = (outs Eco_Value:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($lhs)";
+}
+
+def Eco_StringCmp3Op : Eco_Op<"string.cmp3", [Pure]> {
+  let summary = "Three-way compare of two strings; return an UNCLAMPED sign";
+  let description = [{
+    Returns a sign integer: negative if lhs < rhs, zero if equal, positive if
+    lhs > rhs. The magnitude is UNCLAMPED (a code-unit difference, a memcmp
+    result, or a size difference) — consumers must test `<0` / `==0` / `>0`
+    and never compare against ±1.
+
+    Produced by the compare-case rewrite (EcoCompareCaseRewrite) as the
+    Order-free replacement for `eco.string.cmp_order` feeding a case on Order.
+
+    ```mlir
+    %sign = eco.string.cmp3 %a, %b : !eco.value -> i64
+    ```
+  }];
+  let arguments = (ins Eco_Value:$lhs, Eco_Value:$rhs);
+  let results = (outs Eco_Int:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($lhs) `->` type($result)";
+}
+
+//===----------------------------------------------------------------------===//
+// String shape ops (plans/eco-span-04)
+//===----------------------------------------------------------------------===//
+
+def Eco_StringWidthOp : Eco_Op<"string.width", [MemoryEffects<[MemRead]>]> {
+  let summary = "Whether a flat String is UTF-16";
+  let description = [{
+    True when `string`, a flat String, is a UTF-16 form (a leaf, a large
+    String, a slice); false for a UTF-8 form and for the Empty constant. A
+    rope reports true; a loop asks each leaf instead. `eco.string.shape >= 2`,
+    read inline.
+  }];
+
+  let arguments = (ins Eco_Value:$string);
+  let results = (outs I1:$isU16);
+
+  let assemblyFormat = "$string attr-dict `:` type($string)";
+}
+
+def Eco_StringShapeOp : Eco_Op<"string.shape", [MemoryEffects<[MemRead]>]> {
+  let summary = "What form a String has";
+  let description = [{
+    0 for the Empty constant, 1 for a UTF-8 form, 2 for a flat UTF-16 form
+    (a leaf, a large String, a slice), 3 for a rope: what a String template
+    needs before its loop, read from the object's tag. Lowered to the
+    `__eco_string_shape_inline` marker, which EcoBackend expands inline
+    (plans/eco-span-04, inline follow-up). Never collects.
+  }];
+
+  let arguments = (ins Eco_Value:$string);
+  let results = (outs I32:$shape);
+
+  let assemblyFormat = "$string attr-dict `:` type($string)";
+}
+
+def Eco_StringFlatOp : Eco_Op<"string.flat", [MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "A String that is not a rope";
+  let description = [{
+    Returns `string` itself when it is not a rope, and a flat UTF-16 copy of
+    a rope otherwise (eco_string_flat). The copy allocates, so a GC point.
+    Used by the elm/parser sequences; the String templates walk a rope's
+    leaves instead of flattening it.
+  }];
+
+  let arguments = (ins Eco_Value:$string);
+  let results = (outs Eco_Value:$flat);
+
+  let assemblyFormat = "$string attr-dict `:` type($string)";
+}
+
+def Eco_StringReverseOp : Eco_Op<"string.reverse"> {
+  let summary = "String.reverse";
+  let description = [{
+    The code points of `string` in reverse order, a surrogate pair kept in
+    order as one code point and a lone surrogate moved as a unit. Expanded by
+    EcoSpanTemplate (plans/eco-span-04, rope follow-up): a flat String into
+    one String of its length and width; a rope walked backward over its
+    leaves into the String unit scratch, without flattening it.
+  }];
+  let arguments = (ins Eco_Value:$string);
+  let results = (outs Eco_Value:$result);
+  let assemblyFormat = "$string attr-dict `:` type($string)";
+}
+
+//===----------------------------------------------------------------------===//
+// String callback ops (plans/eco-span-04-string.md P4)
+//===----------------------------------------------------------------------===//
+//
+// The String and Parser kernels that call back into Elm once per character, as
+// span templates: code generation emits one in place of a saturated kernel call
+// when `stringTemplates` is on; EcoSpanTemplate expands it into a loop over the
+// String's units (a rope flattened first, then a u8 or a u16 body chosen by the
+// String's width) that reads each code point with eco.span.read_char (foldr:
+// eco.span.read_char_back) and calls `$callback` on it: first to last, except
+// foldr, last to first, whose result depends on the order. any and all run
+// forward and stop at the first Char that decides them (callback order is not
+// kept for Debug.log alone, SPAN_014; elm/core walks them from the end).
+// `map` and `filter` build their result in the String unit scratch.
+//
+// `$callee`, when present, is the code the callback can only be (AbiCloning's
+// `callbackStamp`, SPAN_006), called directly with `$captures` and then the
+// arguments; without it the closure is applied with `eco.papExtend`. A Char is
+// passed as i32 (kind 3). `result_kind` is the slot kind of the callback's result:
+// 0 (a boxed Bool) for any, all, filter and is_sub_char, 3 (Char) for map, and the
+// accumulator's kind for the folds. Not `Pure`: they allocate and run Elm code.
+class Eco_StringCallbackOp<string mnemonic, dag kernelOperands, Type resultType, string summ>
+    : Eco_Op<mnemonic> {
+  let summary = summ;
+  let arguments = !con((ins Eco_Value:$callback), kernelOperands,
+                       (ins Variadic<Eco_AnyValueOrAggregate>:$captures,
+                            I64Attr:$result_kind,
+                            OptionalAttr<FlatSymbolRefAttr>:$callee));
+  let results = (outs resultType:$result);
+  let hasVerifier = 1;
+}
+
+def Eco_StringFoldlOp : Eco_StringCallbackOp<"string.foldl", (ins Eco_AnyValue:$acc, Eco_Value:$string),
+    Eco_AnyValue, "String.foldl as a span template: f over the code points first to last">;
+def Eco_StringFoldrOp : Eco_StringCallbackOp<"string.foldr", (ins Eco_AnyValue:$acc, Eco_Value:$string),
+    Eco_AnyValue, "String.foldr as a span template: f over the code points last to first">;
+def Eco_StringAnyOp : Eco_StringCallbackOp<"string.any", (ins Eco_Value:$string),
+    Eco_Value, "String.any as a span template: True at the first code point f accepts">;
+def Eco_StringAllOp : Eco_StringCallbackOp<"string.all", (ins Eco_Value:$string),
+    Eco_Value, "String.all as a span template: False at the first code point f rejects">;
+def Eco_StringMapOp : Eco_StringCallbackOp<"string.map", (ins Eco_Value:$string),
+    Eco_Value, "String.map as a span template: the String of f(c) for each code point c">;
+def Eco_StringFilterOp : Eco_StringCallbackOp<"string.filter", (ins Eco_Value:$string),
+    Eco_Value, "String.filter as a span template: the code points f accepts">;
+def Eco_ParserIsSubCharOp : Eco_StringCallbackOp<"parser.is_sub_char", (ins I64:$offset, Eco_Value:$string),
+    I64, "elm/parser isSubChar as a span template: the offset after the Char at `offset` if f accepts it">;
 
 //===----------------------------------------------------------------------===//
 // UTF-8 conversions over a u8 span

@@ -114,6 +114,7 @@ import StringCallbacks
 import StringCompare
 import StringInPlace
 import StringSearch
+import StringSpans
 import Sudoku
 import System
 import Task exposing (Task)
@@ -258,6 +259,15 @@ portableWorkloads =
     , Workload "string-search-rope-tiny-leaves" "String.indexes and contains on a 1 Mi-unit rope of 16,384 64-unit chunks, size rounds" StringSearch.benchRopeTinyLeaves 150 150 Nothing
     , Workload "string-html-scan" "indexes, split, startsWith and contains over a page of 8,000 elements built by ++, size rounds" StringSearch.benchHtmlScan 62 62 Nothing
     , Workload "string-slice-walk" "walk a 256 Ki-unit String by left/dropLeft, slice and uncons, size rounds" StringInPlace.benchSliceWalk 1800 600 Nothing
+    , Workload "string-fold-unicode" "String.foldl and foldr over 400 words, a third non-ASCII, size passes" StringSpans.benchFoldUnicode 2500 2500 Nothing
+    , Workload "string-map-filter" "String.map and filter over 400 words, a third non-ASCII, size passes" StringSpans.benchMapFilter 1000 1000 Nothing
+    , Workload "string-slice-small" "String.slice of 24 units at 674 offsets of a 64 Ki-unit String, size passes" StringSpans.benchSliceSmall 2500 2500 Nothing
+    , Workload "string-slice-large" "String.slice of 600 units at 670 offsets of a 64 Ki-unit String, size passes" StringSpans.benchSliceLarge 2600 2600 Nothing
+    , Workload "string-reverse" "String.reverse of 400 words, a third non-ASCII, size passes" StringSpans.benchReverse 3500 3500 Nothing
+    , Workload "parser-chomp" "elm/parser chompWhile lexing of a 600-token document, size runs" StringSpans.benchParserChomp 600 600 Nothing
+    , Workload "string-fold-cons" "String.foldl (::) [] over a 90 Ki-unit large String, a slice of it and a large ASCII String, size passes" StringSpans.benchFoldCons 70 70 Nothing
+    , Workload "string-rope-thrash-parse" "size short Parser.run symbol checks alternating between two 40 Ki-unit rope sources" StringSpans.benchRopeThrashParse 40000 40000 Nothing
+    , Workload "string-rope-thrash-any" "size String.any calls decided by the first Char, alternating between two 40 Ki-unit ropes" StringSpans.benchRopeThrashAny 50000 50000 Nothing
     , Workload "string-eq-mixed" "== and compare of a 1 Mi-unit text as a rope, UTF-8 and a slice, size rounds" StringInPlace.benchEqMixed 10 110 Nothing    , Workload "dc-string-map-filter" "String.map, filter, any and all over size * 1,000 characters" DirectCallKernels.benchStringMapFilter 3400 7500 Nothing
     , Workload "dc-array-map-int" "Array.initialize, map and indexedMap over size Ints" DirectCallKernels.benchArrayMapInt 1000000 1600000 Nothing
     , Workload "dc-array-map-float" "Array.initialize, map and indexedMap over size Floats" DirectCallKernels.benchArrayMapFloat 1000000 2300000 Nothing

@@ -1387,25 +1387,27 @@ stampCall index ctx region func args resultType callInfo =
             stampUnresolvedCall index ctx region func args resultType callInfo (Mono.headAnno calleeType)
 
 
-{-| For a call of one of the JsArray kernels that call back into Elm, the
-position of the callback among the arguments, the number of arguments the
-kernel applies it to, and the kernel's own argument count: `map` (callback
-first, 1 of 2), `indexedMap` (first, 2 of 3), `initialize` (last, 1 of 3),
-`foldl` and `foldr` (first, 2 of 3). The kernel is reached directly or, as in
-`Array.elm`, through an `Elm.JsArray` alias.
+{-| For a call of one of the kernels that call back into Elm and have a
+callback op, the position of the callback among the arguments, the number of
+arguments the kernel applies it to, and the kernel's own argument count.
+JsArray: `map` (callback first, 1 of 2), `indexedMap` (first, 2 of 3),
+`initialize` (last, 1 of 3), `foldl` and `foldr` (first, 2 of 3), reached
+directly or, as in `Array.elm`, through an `Elm.JsArray` alias. String
+(plans/eco-span-04): `foldl` and `foldr` (first, 2 of 3), `any`, `all`, `map`
+and `filter` (first, 1 of 2). elm/parser: `isSubChar` (first, 1 of 3).
 -}
 templateKernel : StampCtx -> Mono.MonoExpr -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
 templateKernel ctx func =
     let
-        name =
+        named =
             case func of
-                Mono.MonoVarKernel _ _ "JsArray" n _ ->
-                    Just n
+                Mono.MonoVarKernel _ _ home n _ ->
+                    Just ( home, n )
 
                 Mono.MonoVarGlobal _ specId _ ->
                     case Array.get specId ctx.specGlobals |> Maybe.andThen identity of
                         Just ( Mono.Global (ModuleName.Canonical _ "Elm.JsArray") n, _ ) ->
-                            Just n
+                            Just ( "JsArray", n )
 
                         _ ->
                             Nothing
@@ -1413,7 +1415,54 @@ templateKernel ctx func =
                 _ ->
                     Nothing
     in
+    case named of
+        Just ( "JsArray", n ) ->
+            jsArrayTemplate n
+
+        Just ( "String", n ) ->
+            stringTemplate n
+
+        Just ( "Parser", "isSubChar" ) ->
+            Just { callbackIndex = 0, appArity = 1, kernelArity = 3 }
+
+        _ ->
+            Nothing
+
+
+{-| The callback position and arities of the String kernels that are callback
+ops (plans/eco-span-04-string.md P4).
+-}
+stringTemplate : String -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
+stringTemplate name =
     case name of
+        "foldl" ->
+            Just { callbackIndex = 0, appArity = 2, kernelArity = 3 }
+
+        "foldr" ->
+            Just { callbackIndex = 0, appArity = 2, kernelArity = 3 }
+
+        "any" ->
+            Just { callbackIndex = 0, appArity = 1, kernelArity = 2 }
+
+        "all" ->
+            Just { callbackIndex = 0, appArity = 1, kernelArity = 2 }
+
+        "map" ->
+            Just { callbackIndex = 0, appArity = 1, kernelArity = 2 }
+
+        "filter" ->
+            Just { callbackIndex = 0, appArity = 1, kernelArity = 2 }
+
+        _ ->
+            Nothing
+
+
+{-| The callback position and arities of the JsArray kernels that are callback
+ops (plans/eco-span-03 D3).
+-}
+jsArrayTemplate : String -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
+jsArrayTemplate name =
+    case Just name of
         Just "map" ->
             Just { callbackIndex = 0, appArity = 1, kernelArity = 2 }
 

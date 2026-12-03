@@ -420,7 +420,10 @@ static HPointer tinyFromFlat(HPointer owner, size_t off, size_t n) {
     return out.hp;
 }
 
-HPointer slice(void* str, i64 start, i64 end) {
+// The body of `slice`, `sliceCopy` and `sliceShare`: `mode` 0 decides copy or share by the tiny
+// limit, 1 always copies, 2 always shares (a rope of shared pieces for a rope). The rope recursion
+// passes `mode` on.
+static HPointer sliceMode(void* str, i64 start, i64 end, int mode) {
     if (!str) return alloc::emptyString();
     Header* hdr = static_cast<Header*>(str);
     i64 len = static_cast<i64>(hdr->size);
@@ -438,12 +441,14 @@ HPointer slice(void* str, i64 start, i64 end) {
 
     size_t slice_len = static_cast<size_t>(end - start);
     auto& allocator = Allocator::instance();
+    const bool copyRange =
+        mode == 1 || (mode == 0 && slice_len <= allocator.getConfig().string_tiny_slice_limit);
 
     // UTF-8 (ASCII) forms: the unit index is the byte offset. Tiny ranges copy
     // a fresh UTF-8 leaf, with a hash slot as in tinyFromFlat; larger ranges share
     // the source via a UTF-8 view. No transcode, result stays UTF-8.
     if (hdr->tag == Tag_StringUtf8View || hdr->tag == Tag_StringUtf8Leaf) {
-        if (slice_len <= allocator.getConfig().string_tiny_slice_limit) {
+        if (copyRange) {
             auto pr = utf8Bytes(str);
             return makeUtf8LeafFromBytes(pr.first + start,
                                          static_cast<u32>(slice_len), /*slot=*/true);
@@ -461,7 +466,7 @@ HPointer slice(void* str, i64 start, i64 end) {
     }
 
     // A short range is copied: a slice object would cost about as much as the copy.
-    if (slice_len <= allocator.getConfig().string_tiny_slice_limit) {
+    if (copyRange) {
         if (hdr->tag == Tag_String || hdr->tag == Tag_LargeStringHeader)
             return tinyFromFlat(allocator.wrap(str), static_cast<size_t>(start), slice_len);
         if (hdr->tag == Tag_StringSlice) {
@@ -534,24 +539,30 @@ HPointer slice(void* str, i64 start, i64 end) {
     u32 leftLen = leftObj ? static_cast<Header*>(leftObj)->size : 0;
 
     if (static_cast<u64>(end) <= leftLen) {
-        return slice(leftObj, start, end);
+        return sliceMode(leftObj, start, end, mode);
     }
     if (static_cast<u64>(start) >= leftLen) {
         void* rightObj = Allocator::resolveFast(rightHp);
-        return slice(rightObj, start - leftLen, end - leftLen);
+        return sliceMode(rightObj, start - leftLen, end - leftLen, mode);
     }
 
     // Spans both children: build a rope of (left[start..leftLen) ++ right[0..end-leftLen)).
-    HPointer leftPiece = slice(leftObj, start, static_cast<i64>(leftLen));
+    HPointer leftPiece = sliceMode(leftObj, start, static_cast<i64>(leftLen), mode);
     Elm::StackRootGuard rootLeft(&leftPiece);
     // Re-derive the right child from the rooted `self`: the recursive slice
     // above allocates whenever start > 0, and a GC there moves the child —
     // the pre-recursion `rightHp` snapshot would be stale.
     rightHp = static_cast<ElmStringRope*>(Allocator::resolveFast(self))->right;
     void* rightObj = Allocator::resolveFast(rightHp);
-    HPointer rightPiece = slice(rightObj, 0, end - static_cast<i64>(leftLen));
+    HPointer rightPiece = sliceMode(rightObj, 0, end - static_cast<i64>(leftLen), mode);
     return makeRope(leftPiece, rightPiece);
 }
+
+HPointer slice(void* str, i64 start, i64 end) { return sliceMode(str, start, end, 0); }
+
+HPointer sliceCopy(void* str, i64 start, i64 n) { return sliceMode(str, start, start + n, 1); }
+
+HPointer sliceShare(void* str, i64 start, i64 n) { return sliceMode(str, start, start + n, 2); }
 
 // ============================================================================
 // The remaining operations

@@ -87,9 +87,9 @@ EcoTypeConverter::EcoTypeConverter(MLIRContext *ctx)
     // A `!eco.span.cursor<…>` can be an `scf.while` iter_arg. SpanToLLVM lowers the
     // span ops but does not rewrite those loop types, so the structural SCF
     // conversion needs this entry. It must match SpanTypeConverter's lowering:
-    // `{ptr, ptr}` for a bytes cursor, `{i64, i64}` for any other family (SPAN_004).
+    // `{ptr, ptr}` for a bytes or string cursor, `{i64, i64}` for array and chunk (SPAN_004).
     addConversion([ctx](eco::SpanCursorType type) -> Type {
-        if (type.getFamily() != eco::SpanFamily::Bytes) {
+        if (type.getFamily() == eco::SpanFamily::Array || type.getFamily() == eco::SpanFamily::Chunk) {
             auto i64 = IntegerType::get(ctx, 64);
             return LLVM::LLVMStructType::getLiteral(ctx, { i64, i64 });
         }

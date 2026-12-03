@@ -13,7 +13,8 @@
 // The JsArray kernels that call back into Elm, as span templates (plans/eco-span-03-jsarray.md, SPAN_008):
 // one op per kernel. Code generation emits one in place of a saturated kernel call when `arrayTemplates` is
 // on; EcoSpanTemplate expands it into a loop over the array's span that calls `$callback` once per element,
-// in the kernel's order (map, indexed_map, initialize and foldl first to last, foldr last to first), and
+// first to last, except foldr, last to first, whose result depends on the order (callback order is
+// not otherwise kept, SPAN_014), and
 // fills the result through an array builder.
 //
 // `$callee`, when present, is the code the callback can only be, from AbiCloning's `callbackStamp`

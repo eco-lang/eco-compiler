@@ -57,7 +57,8 @@ Bool, as does `FloatClassify` from one Float. `IntToFloat` is `toFloat`;
 
 `CharToInt` and `CharFromInt` are `Char.toCode` and `Char.fromCode`;
 `StringFromInt` and `StringFromFloat` are `String.fromNumber` at Int and Float;
-`StringLength` is `String.length`.
+`StringLength` is `String.length`, `StringSlice` `String.slice` and
+`StringReverse` `String.reverse` (plans/eco-span-04: span sequences).
 
 The `Array` constructors are the `JsArray` kernel functions: `ArrayGet` is
 `unsafeGet`, `ArraySet` is `unsafeSet`, and the others share their names.
@@ -104,6 +105,13 @@ type Operation a
     | StringFromInt a
     | StringFromFloat a
     | StringLength a
+    | StringSlice a a a
+    | StringReverse a
+    | ParserIsAsciiCode a a a
+    | ParserChompBase10 a a
+    | ParserConsumeBase a a a
+    | ParserConsumeBase16 a a
+    | ParserIsSubString a a a a a
     | ArrayGet { elementMlirType : MlirType } a a
     | ArraySet { elementMlirType : MlirType } a a a
     | ArrayLength a
@@ -173,6 +181,9 @@ kernelIntrinsicOn home name args resultType =
 
         "String" ->
             stringIntrinsic name args |> Maybe.map Operation
+
+        "Parser" ->
+            parserIntrinsic name args |> Maybe.map Operation
 
         _ ->
             Nothing
@@ -600,6 +611,38 @@ stringIntrinsic name args =
 
         ( "length", [ ( a, Mono.MString ) ] ) ->
             Just (StringLength a)
+
+        ( "slice", [ ( start, Mono.MInt ), ( end, Mono.MInt ), ( str, Mono.MString ) ] ) ->
+            Just (StringSlice start end str)
+
+        ( "reverse", [ ( str, Mono.MString ) ] ) ->
+            Just (StringReverse str)
+
+        _ ->
+            Nothing
+
+
+{-| Returns the intrinsic for elm/parser's kernel `name`: `isAsciiCode`,
+`chompBase10`, `consumeBase`, `consumeBase16` and `isSubString` read a String's
+units and become span sequences (plans/eco-span-04-string.md P5).
+-}
+parserIntrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Maybe (Operation a)
+parserIntrinsic name args =
+    case ( name, args ) of
+        ( "isAsciiCode", [ ( code, Mono.MInt ), ( offset, Mono.MInt ), ( str, Mono.MString ) ] ) ->
+            Just (ParserIsAsciiCode code offset str)
+
+        ( "chompBase10", [ ( offset, Mono.MInt ), ( str, Mono.MString ) ] ) ->
+            Just (ParserChompBase10 offset str)
+
+        ( "consumeBase", [ ( base, Mono.MInt ), ( offset, Mono.MInt ), ( str, Mono.MString ) ] ) ->
+            Just (ParserConsumeBase base offset str)
+
+        ( "consumeBase16", [ ( offset, Mono.MInt ), ( str, Mono.MString ) ] ) ->
+            Just (ParserConsumeBase16 offset str)
+
+        ( "isSubString", [ ( target, Mono.MString ), ( offset, Mono.MInt ), ( row, Mono.MInt ), ( col, Mono.MInt ), ( str, Mono.MString ) ] ) ->
+            Just (ParserIsSubString target offset row col str)
 
         _ ->
             Nothing

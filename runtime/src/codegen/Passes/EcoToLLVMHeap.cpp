@@ -1310,34 +1310,6 @@ struct ListAppendOpLowering : public OpConversionPattern<ListAppendOp> {
 };
 
 //===----------------------------------------------------------------------===//
-// eco.string.length
-//===----------------------------------------------------------------------===//
-
-/**
- * The pattern that lowers `eco.string.length` to the `__eco_string_len_inline` marker when
- * `stringLenInlineEnabled()`, and otherwise to a call of `Elm_Kernel_String_length`.
- */
-struct StringLengthOpLowering : public OpConversionPattern<StringLengthOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
-
-    // Creates the pattern, which keeps a reference to `runtime`.
-    StringLengthOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
-                           const EcoRuntime &runtime)
-        : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
-
-    LogicalResult
-    matchAndRewrite(StringLengthOp op, OpAdaptor adaptor,
-                    ConversionPatternRewriter &rewriter) const override {
-        auto fn = stringLenInlineEnabled()
-                      ? runtime.getOrCreateStringLenInlineMarker(rewriter)
-                      : runtime.getOrCreateStringLength(rewriter);
-        rewriter.replaceOpWithNewOp<LLVM::CallOp>(op, fn,
-                                                  ValueRange{adaptor.getStr()});
-        return success();
-    }
-};
-
-//===----------------------------------------------------------------------===//
 // eco.string.from_int / from_float
 //===----------------------------------------------------------------------===//
 
@@ -1917,5 +1889,4 @@ void eco::detail::populateEcoHeapPatterns(
     patterns.add<StringFromFloatOpLowering>(typeConverter, ctx, runtime);
     patterns.add<StringAppendOpLowering>(typeConverter, ctx, runtime);
     patterns.add<ListAppendOpLowering>(typeConverter, ctx, runtime);
-    patterns.add<StringLengthOpLowering>(typeConverter, ctx, runtime);
 }

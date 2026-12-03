@@ -266,10 +266,13 @@ branches on it once at entry, then makes its cursor).
 | family | cursor | element address | across a GC point |
 |---|---|---|---|
 | `bytes` | `{ptr, ptr}` raw (the payload is behind `elm_bytebuffer_data`: slices, large bytes) | the pointer | rebuilt (`cursor_offsets` / `cursor_rebase`, BFOPS_039) |
-| `string`, `array`, `chunk` | `{i64 pos, i64 end}` (SPAN_004) | resolved base + header + elem size × index, an `addrspace(1)` GEP | re-resolved (SPAN_007); RS4GC relocates the base |
+| `string` | `{ptr, ptr}` raw (the units are behind `eco_string_data`: a slice's base, a large String's pinned body, a UTF-8 view's ByteBuffer) | the pointer; 1 or 2 bytes a unit | rebuilt, as bytes (SPAN_009) |
+| `array`, `chunk` | `{i64 pos, i64 end}` (SPAN_004) | resolved base + header + elem size × index, an `addrspace(1)` GEP | re-resolved (SPAN_007); RS4GC relocates the base |
 
 `SpanGCSafety` keys its rules on these two representations, so a new family only says which it uses; the alias
-scopes of builders (SPAN_007) apply to every builder family.
+scopes of builders (SPAN_007) apply to every builder family. `string` was first planned as an index family and
+became a pointer one (plans/eco-span-04 D1): its five flat forms keep their units in four kinds of storage, two of
+them not heap objects, which one data-pointer helper covers and a resolved GC base could not.
 
 **A template reads the same over every family.** `map` is `length`, `alloc`, `cursor`, then a loop of `load`,
 the callback and `store` (or, for String, `read_char` and `write_char`), then `finish`; List wraps it in
@@ -288,7 +291,17 @@ op on a family it has no lowering for yet. Cells filled: `bytes` and `array` for
 (`i32` or `i64`), `finish`, `require`, `advance`, `read`, `write`, `copy` and `extract`; `array` for `load`,
 `store` and `fill`; `bytes` for the scalar ops. `published` is on `cursor` and `length` as well as `load` (no
 memory effect, as `eco.array.get` and `length` were `Pure`). Not yet built: `index`, `remaining`, `find`,
-`compare`, `for_each`, the sub-range form of `cursor`, and every `string` and `chunk` cell.
+`compare`, `for_each`, the sub-range form of `cursor`, and every `chunk` cell.
+
+**Plan 04 (2026-12-03).** The `string` cells: `alloc`, `cursor`, `length`, `require`, `advance`, `read`, `write`,
+`extract`, `finish`, `copy`, and the string-only `width`, `flat` (a rope flattened, the thread's last rope cached),
+`read_char`, `read_char_back` (by position, for `foldr` and `reverse`) and `write_char`; `width` and `flat` are
+String ops (`eco.string.width`, `eco.string.flat`), since a span is always contiguous. `view` is new and
+the only sharing op (`extract` always copies; SPAN_010). A String of unknown length is built in a unit scratch
+outside the heap (SPAN_012), since a String has neither spare capacity nor a builder bit. `find`, `compare` and
+`for_each` stay unbuilt as span ops: the search kernels already run SIMD over every form, ropes included, and a
+String template walks a rope's leaves itself (an outer loop over a rooted leaf stack, a span loop per leaf, a split
+surrogate pair handed from one leaf to the next), so it never flattens a rope.
 
 ### 3.4 Builder ops
 

@@ -90,6 +90,11 @@ Elm (`map`, `indexedMap`, `initialize`, `foldl`, `foldr`) as that kernel's
 callback op (`eco.array.map`, ...), which compiled code expands into a loop over
 the array instead of calling the kernel (plans/eco-span-03-jsarray.md).
 
+`stringTinySliceLimit` is the length, in UTF-16 units, up to which a compiled
+`String.slice` (plans/eco-span-04-string.md) copies its range rather than sharing
+it (D4); the runtime's `string_tiny_slice_limit` has the same default and
+governs only the kernel.
+
 `hashedSpine` lets `Hash.hashed` of an `if`, `case` or `let` slot the
 constructors its branches build, and gives a function whose result is hashed a
 `$hashed` worker that builds its result with a hash slot
@@ -127,6 +132,7 @@ type alias EcoConfig =
     , stringOrderIntrinsic : Bool
     , valueEq : Bool
     , arrayTemplates : Bool
+    , stringTinySliceLimit : Int
     , hashIntrinsic : Bool
     , hashedSpine : Bool
     , hashedCensus : Bool
@@ -719,6 +725,7 @@ default =
     , stringOrderIntrinsic = True
     , valueEq = True
     , arrayTemplates = True
+    , stringTinySliceLimit = 128
     , hashIntrinsic = True
     , hashedSpine = True
     , hashedCensus = False
@@ -787,6 +794,7 @@ decoder =
         |> D.apply (D.optionalField "stringOrderIntrinsic" D.bool default.stringOrderIntrinsic)
         |> D.apply (D.optionalField "valueEq" D.bool default.valueEq)
         |> D.apply (D.optionalField "arrayTemplates" D.bool default.arrayTemplates)
+        |> D.apply (D.optionalField "stringTinySliceLimit" D.int default.stringTinySliceLimit)
         |> D.apply (D.optionalField "hashIntrinsic" D.bool default.hashIntrinsic)
         |> D.apply (D.optionalField "hashedSpine" D.bool default.hashedSpine)
         |> D.apply (D.optionalField "hashedCensus" D.bool default.hashedCensus)
@@ -1578,6 +1586,7 @@ hash cfg =
                 else
                     []
                )
+            ++ [ "strtiny=" ++ String.fromInt cfg.stringTinySliceLimit ]
             ++ (if cfg.hashIntrinsic then
                     [ "hash=1" ]
 

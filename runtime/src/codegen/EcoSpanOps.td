@@ -390,6 +390,93 @@ def Eco_SpanFillOp : Eco_Op<"span.fill", [MemoryEffects<[MemWrite]>,
   let hasVerifier = 1;
 }
 
+def Eco_SpanViewOp : Eco_Op<"span.view", [MemoryEffects<[MemRead, MemWrite]>,
+                                           AllTypesMatch<["cursor", "result"]>]> {
+  let summary = "An object sharing the next elements";
+  let description = [{
+    Returns a new object of the cursor's family whose elements are the next
+    `count` elements of `buffer`, sharing its storage rather than copying
+    them, and advances the cursor past them. `buffer` must be published:
+    SpanToLLVM rejects a view of an eco.span.alloc result before its
+    eco.span.finish, which would publish an alias of a builder. Only
+    eco.span.view shares; eco.span.extract always copies
+    (design_docs/span-fusion.md §3.3a).
+
+    For `string`: a `StringSlice` or UTF-8 view collapsed onto the root base
+    (views never chain), a large String sliced through its header, a rope as
+    the shared slices of its children (eco_string_view). Allocates, so a GC
+    point. Other families: not yet (plans/eco-span-05).
+  }];
+
+  let arguments = (ins Eco_Value:$buffer, Eco_SpanCursor:$cursor, AnyTypeOf<[I32, I64]>:$count);
+  let results = (outs Eco_Value:$value, Eco_SpanCursor:$result);
+
+  let assemblyFormat =
+    "$buffer `,` $cursor `,` $count attr-dict `:` type($count) `->` type($value) `,` qualified(type($result))";
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// String-only ops (design_docs/span-fusion.md §3.3a; plans/eco-span-04)
+//===----------------------------------------------------------------------===//
+//
+// A String has a width decided at run time (u8 for the all-ASCII UTF-8 forms,
+// HEAP_032; u16 otherwise) and may be a rope; eco.string.width and
+// eco.string.flat (EcoStringOps.td) are String ops, since a span is always
+// contiguous. A string cursor is over one flat String or one rope leaf.
+// Positions are UTF-16 code units on both widths.
+
+def Eco_SpanReadCharOp : Eco_Op<"span.read_char", [AllTypesMatch<["cursor", "result"]>]> {
+  let summary = "Read one code point and advance";
+  let description = [{
+    Reads the code point at the cursor of `buffer`, a String cursor, and
+    advances past it. On u8 one byte. On u16 a high surrogate followed by a
+    low one before the end is one code point (two units); any other unit, a
+    lone surrogate included, is a code point of its own value
+    (StringOps::nextCodePoint). The caller guarantees one unit remains.
+  }];
+
+  let arguments = (ins Eco_Value:$buffer, Eco_SpanCursor:$cursor);
+  let results = (outs I32:$codePoint, Eco_SpanCursor:$result);
+
+  let assemblyFormat = "$buffer `,` $cursor attr-dict `:` qualified(type($result))";
+  let hasVerifier = 1;
+}
+
+def Eco_SpanReadCharBackOp : Eco_Op<"span.read_char_back", []> {
+  let summary = "Read the code point that ends at a position";
+  let description = [{
+    `cursor` is a String cursor at the start of `buffer`'s units (not
+    advanced) and `pos` a unit position, greater than 0, just past a code
+    point. Returns that code point and the position of its first unit. A low
+    surrogate combines only with a high one right before it
+    (StringOps::prevCodePoint); on u8 one byte. For foldr and reverse, which
+    walk `pos` down to 0.
+  }];
+
+  let arguments = (ins Eco_Value:$buffer, Eco_SpanCursor:$cursor, I64:$pos);
+  let results = (outs I32:$codePoint, I64:$start);
+
+  let assemblyFormat = "$buffer `,` $cursor `,` $pos attr-dict `:` qualified(type($cursor))";
+  let hasVerifier = 1;
+}
+
+def Eco_SpanWriteCharOp : Eco_Op<"span.write_char", [MemoryEffects<[MemWrite]>,
+                                                     AllTypesMatch<["cursor", "result"]>]> {
+  let summary = "Write one code point and advance";
+  let description = [{
+    Writes `codePoint` at the cursor of `buffer`, a String being built, and
+    advances past it: one byte on u8 (it must be below 0x80, HEAP_032), one
+    unit or a surrogate pair on u16.
+  }];
+
+  let arguments = (ins Eco_Value:$buffer, Eco_SpanCursor:$cursor, I32:$codePoint);
+  let results = (outs Eco_SpanCursor:$result);
+
+  let assemblyFormat = "$buffer `,` $cursor `,` $codePoint attr-dict `:` qualified(type($result))";
+  let hasVerifier = 1;
+}
+
 //===----------------------------------------------------------------------===//
 // Publication
 //===----------------------------------------------------------------------===//

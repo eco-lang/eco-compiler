@@ -82,6 +82,17 @@ suite =
                         run [ closure 1 [] plainBody, kernelCall "length" [ arrRef ] Mono.MInt ]
                 in
                 Expect.equal ( 0, 0, 0 ) ( stats.callbackStamped, stats.callbackSpec, stats.callbackDeclined )
+        , Test.test "String.map's callback is stamped as JsArray.map's is (plans/eco-span-04 P4)" <|
+            \() ->
+                let
+                    ( graph, stats ) =
+                        run [ closure 1 [] plainBody, closure 2 [] plainBody, stringMapCall ]
+                in
+                Expect.all
+                    [ \_ -> Expect.equal 1 stats.callbackStamped
+                    , \_ -> Expect.equal [ Just (Mono.CallbackLambda (Mono.AnonymousLambda home 1) Nothing []) ] (callbackStamps graph)
+                    ]
+                    ()
         , Test.test "an under-applied map is left alone" <|
             \() ->
                 let
@@ -155,12 +166,25 @@ callbackRef =
 
 
 kernelCall : String -> List Mono.MonoExpr -> Mono.MonoType -> Mono.MonoExpr
-kernelCall name args resultType =
+kernelCall =
+    kernelCallIn "JsArray"
+
+
+kernelCallIn : String -> String -> List Mono.MonoExpr -> Mono.MonoType -> Mono.MonoExpr
+kernelCallIn kernelHome name args resultType =
     Mono.MonoCall A.zero
-        (Mono.MonoVarKernel A.zero "Elm" "JsArray" name (Mono.mFunction Mono.topLegacy (List.map Mono.typeOf args) resultType))
+        (Mono.MonoVarKernel A.zero "Elm" kernelHome name (Mono.mFunction Mono.topLegacy (List.map Mono.typeOf args) resultType))
         args
         resultType
         Mono.defaultCallInfo
+
+
+{-| `String.map f s`, with `f : Int -> Int` standing in for a Char function: the stamp reads only
+the callback's set and its instances.
+-}
+stringMapCall : Mono.MonoExpr
+stringMapCall =
+    kernelCallIn "String" "map" [ callbackRef, Mono.MonoVarLocal "s" Mono.MString ] Mono.MString
 
 
 mapCall : Mono.MonoExpr

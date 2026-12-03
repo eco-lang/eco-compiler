@@ -31,6 +31,8 @@ operation, these included.
 import Compiler.GenerateMlir.ArraySpan as ArraySpan
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.Ops as Ops
+import Compiler.GenerateMlir.ParserSpan as ParserSpan
+import Compiler.GenerateMlir.StringSpan as StringSpan
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Kernel.Intrinsics exposing (CompareKind(..), Operation(..))
 import Dict
@@ -110,6 +112,27 @@ operationResultMlirType operation =
 
         StringLength _ ->
             Types.ecoInt
+
+        StringSlice _ _ _ ->
+            Types.ecoValue
+
+        StringReverse _ ->
+            Types.ecoValue
+
+        ParserIsAsciiCode _ _ _ ->
+            I1
+
+        ParserChompBase10 _ _ ->
+            I64
+
+        ParserConsumeBase _ _ _ ->
+            Types.ecoValue
+
+        ParserConsumeBase16 _ _ ->
+            Types.ecoValue
+
+        ParserIsSubString _ _ _ _ _ ->
+            Types.ecoValue
 
         ArraySingleton _ _ ->
             Types.ecoValue
@@ -280,6 +303,27 @@ unboxOperands ctx operation =
         StringLength string ->
             unbox1 ctx StringLength ( string, Types.ecoValue )
 
+        StringSlice start end string ->
+            unbox3 ctx StringSlice ( start, I64 ) ( end, I64 ) ( string, Types.ecoValue )
+
+        StringReverse string ->
+            unbox1 ctx StringReverse ( string, Types.ecoValue )
+
+        ParserIsAsciiCode code offset str ->
+            unbox3 ctx ParserIsAsciiCode ( code, I64 ) ( offset, I64 ) ( str, Types.ecoValue )
+
+        ParserChompBase10 offset str ->
+            unbox2 ctx ParserChompBase10 ( offset, I64 ) ( str, Types.ecoValue )
+
+        ParserConsumeBase base offset str ->
+            unbox3 ctx ParserConsumeBase ( base, I64 ) ( offset, I64 ) ( str, Types.ecoValue )
+
+        ParserConsumeBase16 offset str ->
+            unbox2 ctx ParserConsumeBase16 ( offset, I64 ) ( str, Types.ecoValue )
+
+        ParserIsSubString target offset row col str ->
+            unbox5 ctx ParserIsSubString ( target, Types.ecoValue ) ( offset, I64 ) ( row, I64 ) ( col, I64 ) ( str, Types.ecoValue )
+
         ArraySingleton r value ->
             unbox1 ctx (ArraySingleton r) ( value, r.elementMlirType )
 
@@ -372,6 +416,28 @@ unbox3 ctx make a b c =
     ( opsA ++ opsB ++ opsC, make varA varB varC, ctxC )
 
 
+{-| `unboxOperands` for an operation of five operands, rebuilt with `make`.
+-}
+unbox5 :
+    Ctx.Context
+    -> (String -> String -> String -> String -> String -> b)
+    -> ( ( String, MlirType ), MlirType )
+    -> ( ( String, MlirType ), MlirType )
+    -> ( ( String, MlirType ), MlirType )
+    -> ( ( String, MlirType ), MlirType )
+    -> ( ( String, MlirType ), MlirType )
+    -> ( List MlirOp, b, Ctx.Context )
+unbox5 ctx make a b c d e =
+    let
+        ( opsABC, partial, ctxC ) =
+            unbox3 ctx (\va vb vc -> make va vb vc) a b c
+
+        ( opsDE, result, ctxE ) =
+            unbox2 ctxC (\vd ve -> partial vd ve) d e
+    in
+    ( opsABC ++ opsDE, result, ctxE )
+
+
 
 -- ====== INTRINSIC OP GENERATION ======
 
@@ -446,7 +512,28 @@ generateOperationOps ctx operation resultVar =
             single (Ops.ecoUnaryOp ctx "eco.string.from_int" resultVar ( a, I64 ) Types.ecoValue)
 
         StringLength string ->
-            single (Ops.ecoUnaryOp ctx "eco.string.length" resultVar ( string, Types.ecoValue ) Types.ecoInt)
+            StringSpan.length ctx resultVar string
+
+        StringSlice start end string ->
+            StringSpan.sub ctx.ecoConfig.stringTinySliceLimit ctx resultVar start end string
+
+        StringReverse string ->
+            StringSpan.reverse ctx resultVar string
+
+        ParserIsAsciiCode code offset str ->
+            ParserSpan.isAsciiCode ctx resultVar code offset str
+
+        ParserChompBase10 offset str ->
+            ParserSpan.chompBase10 ctx resultVar offset str
+
+        ParserConsumeBase base offset str ->
+            ParserSpan.consumeBase ctx resultVar base offset str
+
+        ParserConsumeBase16 offset str ->
+            ParserSpan.consumeBase16 ctx resultVar offset str
+
+        ParserIsSubString target offset row col str ->
+            ParserSpan.isSubString ctx resultVar target offset row col str
 
         StringFromFloat a ->
             single (Ops.ecoUnaryOp ctx "eco.string.from_float" resultVar ( a, F64 ) Types.ecoValue)

@@ -25,19 +25,19 @@ module {
     // MARK: call{{.*}}@eco_string_append
     // MARK-NOT: @Elm_Kernel_Utils_append
     %s = eco.string.append %a, %b : !eco.value
-    %sl = eco.string.length %s
+    %sl = eco.span.length string %s published : !eco.value -> i64
     eco.dbg %sl : i64
     // JIT: 6
 
     // One-sided empty: StringOps::append handles the null side itself.
     %s2 = eco.string.append %a, %e : !eco.value
-    %sl2 = eco.string.length %s2
+    %sl2 = eco.span.length string %s2 published : !eco.value -> i64
     eco.dbg %sl2 : i64
     // JIT: 3
 
     // Both empty: the wrapper's own `if (!pa && !pb) return a` guard.
     %s3 = eco.string.append %e, %e : !eco.value
-    %sl3 = eco.string.length %s3
+    %sl3 = eco.span.length string %s3 published : !eco.value -> i64
     eco.dbg %sl3 : i64
     // JIT: 0
 

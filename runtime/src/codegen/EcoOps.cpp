@@ -1822,6 +1822,46 @@ LogicalResult ArrayFoldrOp::verify() {
                                getCaptures().size(), getAcc());
 }
 
+// Checks what every String callback op shares (plans/eco-span-04 P4): a result_kind
+// of 0 to 3, captures only with a callee, and for a fold an accumulator of the
+// result's type and of result_kind.
+static LogicalResult verifyStringCallback(Operation *op, int64_t resultKind, bool hasCallee,
+                                          size_t numCaptures, Value acc) {
+    if (resultKind < 0 || resultKind > 3)
+        return op->emitOpError("result_kind must be 0 to 3");
+    if (!hasCallee && numCaptures != 0)
+        return op->emitOpError("has captures but no callee");
+    if (acc) {
+        if (acc.getType() != op->getResult(0).getType())
+            return op->emitOpError("a fold's result has its accumulator's type");
+        if (!slotKindTypeMatches(resultKind, acc.getType()))
+            return op->emitOpError("a fold's accumulator is not of result_kind");
+    }
+    return success();
+}
+
+LogicalResult StringFoldlOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), getAcc());
+}
+LogicalResult StringFoldrOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), getAcc());
+}
+LogicalResult StringAnyOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
+}
+LogicalResult StringAllOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
+}
+LogicalResult StringMapOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
+}
+LogicalResult StringFilterOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
+}
+LogicalResult ParserIsSubCharOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
+}
+
 //===----------------------------------------------------------------------===//
 // eco.span
 //===----------------------------------------------------------------------===//
@@ -1843,7 +1883,8 @@ static bool spanPairLegal(SpanFamily family, SpanElem elem) {
     switch (family) {
     case SpanFamily::Bytes: return elem == SpanElem::U8;
     case SpanFamily::Array: return isArraySpanElem(elem);
-    default: return false; // string and chunk: plans/eco-span-04..05
+    case SpanFamily::String: return elem == SpanElem::U8 || elem == SpanElem::U16;
+    default: return false; // chunk: plans/eco-span-05
     }
 }
 
@@ -1857,7 +1898,7 @@ static LogicalResult verifySpanCursors(Operation *op) {
         return op->emitOpError("has a cursor over ")
                << stringifySpanElem(c.getElem()) << " in the " << stringifySpanFamily(c.getFamily())
                << " family, which is not a legal pair (bytes: u8; array: int, float, char, boxed; "
-                  "string and chunk arrive with plans/eco-span-04..05; SPAN_001)";
+                  "string: u8, u16; chunk arrives with plans/eco-span-05; SPAN_001)";
     };
     for (Type t : op->getOperandTypes())
         if (failed(check(t)))
@@ -1887,6 +1928,7 @@ static LogicalResult verifySpanOp(Operation *op, Type cursorType,
 static bool spanElemTypeMatches(SpanElem elem, Type t) {
     switch (elem) {
     case SpanElem::U8:
+    case SpanElem::U16:
     case SpanElem::Int: return t.isInteger(64);
     case SpanElem::Float: return t.isF64();
     case SpanElem::Char: return isEcoCharType(t);
@@ -1936,24 +1978,25 @@ static LogicalResult verifySpanScalar(Operation *op, SpanScalar scalar,
 
 constexpr SpanFamily kBytes = SpanFamily::Bytes;
 constexpr SpanFamily kArray = SpanFamily::Array;
+constexpr SpanFamily kString = SpanFamily::String;
 
-LogicalResult SpanAllocOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray}); }
-LogicalResult SpanCursorOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray}); }
+LogicalResult SpanAllocOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString}); }
+LogicalResult SpanCursorOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString}); }
 LogicalResult SpanLengthOp::verify() {
-    if (getFamily() == kBytes || getFamily() == kArray)
+    if (getFamily() == kBytes || getFamily() == kArray || getFamily() == kString)
         return success();
     return emitOpError("is not available for the ")
            << stringifySpanFamily(getFamily()) << " family yet (design_docs/span-fusion.md §3.3a)";
 }
-LogicalResult SpanAdvanceOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray}); }
-LogicalResult SpanRequireOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray}); }
+LogicalResult SpanAdvanceOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString}); }
+LogicalResult SpanRequireOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString}); }
 LogicalResult SpanReadOp::verify() {
-    if (failed(verifySpanOp(*this, getCursor().getType(), {kBytes, kArray})))
+    if (failed(verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString})))
         return failure();
     return verifySpanValue(*this, getCursor().getType(), getValue().getType());
 }
 LogicalResult SpanWriteOp::verify() {
-    if (failed(verifySpanOp(*this, getCursor().getType(), {kBytes, kArray})))
+    if (failed(verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString})))
         return failure();
     return verifySpanValue(*this, getCursor().getType(), getValue().getType());
 }
@@ -1973,16 +2016,20 @@ LogicalResult SpanFillOp::verify() {
     return verifySpanValue(*this, getCursor().getType(), getValue().getType());
 }
 LogicalResult SpanCopyOp::verify() {
-    if (failed(verifySpanOp(*this, getDstCursor().getType(), {kBytes, kArray})))
+    if (failed(verifySpanOp(*this, getDstCursor().getType(), {kBytes, kArray, kString})))
         return failure();
     if (getDstCursor().getType() != getSrcCursor().getType())
         return emitOpError("copies between cursors of different families or elements");
     return success();
 }
-LogicalResult SpanExtractOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray}); }
-LogicalResult SpanFinishOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray}); }
-LogicalResult SpanCursorOffsetsOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes}); }
-LogicalResult SpanCursorRebaseOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes}); }
+LogicalResult SpanExtractOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString}); }
+LogicalResult SpanFinishOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString}); }
+LogicalResult SpanCursorOffsetsOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kString}); }
+LogicalResult SpanCursorRebaseOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kString}); }
+LogicalResult SpanViewOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kString}); }
+LogicalResult SpanReadCharOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kString}); }
+LogicalResult SpanReadCharBackOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kString}); }
+LogicalResult SpanWriteCharOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kString}); }
 LogicalResult StringUtf8EncodeOp::verify() { return verifySpanCursors(*this); }
 LogicalResult StringUtf8DecodeOp::verify() { return verifySpanCursors(*this); }
 LogicalResult BytesEncoderWriteOp::verify() { return verifySpanCursors(*this); }

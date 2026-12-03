@@ -104,9 +104,10 @@ std::string ownPoison(Operation *op, const llvm::StringMap<int> &defined,
     static const char *const kFree[] = {
         "eco.get_tag", "eco.word_tag", "eco.untag", "eco.is_word", "eco.unbox",
         "eco.constant", "eco.yield", "eco.return",
-        "eco.string.length", "eco.span.load", "eco.span.length", "eco.span.cursor", "eco.span.resolve",
+        "eco.span.load", "eco.span.length", "eco.span.cursor", "eco.span.resolve",
         "eco.span.read", "eco.span.write", "eco.span.store", "eco.span.copy", "eco.span.fill",
-        "eco.span.advance", "eco.span.finish",
+        "eco.span.advance", "eco.span.finish", "eco.string.width", "eco.string.shape", "eco.span.read_char",
+        "eco.span.read_char_back", "eco.span.write_char",
         "eco.char.toInt"};
     for (const char *f : kFree)
         if (n == f)

@@ -1010,3 +1010,35 @@ def Eco_IntShiftRightZfOp : Eco_Op<"int.shru", [Pure]> {
   let results = (outs Eco_Int:$result);
   let assemblyFormat = "$amount `,` $value attr-dict `:` type($result)";
 }
+
+// Compare-to-Order: one of the three Order singletons (LT/EQ/GT) instead of an
+// Order allocated per call, for `Utils.compare` on monomorphic Int and Float.
+
+def Eco_IntCmpOrderOp : Eco_Op<"int.cmp_order", [Pure]> {
+  let summary = "Compare two ints; return Order singleton (LT/EQ/GT)";
+  let description = [{
+    Returns a pre-allocated Order Custom value as `!eco.value`.
+
+    ```mlir
+    %ord = eco.int.cmp_order %a, %b : i64
+    ```
+  }];
+  let arguments = (ins Eco_Int:$lhs, Eco_Int:$rhs);
+  let results = (outs Eco_Value:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($lhs)";
+}
+
+def Eco_FloatCmpOrderOp : Eco_Op<"float.cmp_order", [Pure]> {
+  let summary = "Compare two floats; return Order singleton (LT/EQ/GT)";
+  let description = [{
+    Returns a pre-allocated Order Custom value as `!eco.value`. Uses ordered
+    `<` and `>`, so any NaN routes to EQ (matches Elm's Basics.compare).
+
+    ```mlir
+    %ord = eco.float.cmp_order %a, %b : f64
+    ```
+  }];
+  let arguments = (ins Eco_Float:$lhs, Eco_Float:$rhs);
+  let results = (outs Eco_Value:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($lhs)";
+}

@@ -656,6 +656,62 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
             llvm::orc::ExecutorSymbolDef(
                 llvm::orc::ExecutorAddr::fromPtr(&eco_string_uncons_rest),
                 llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_data")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_data),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_leaves_mark")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_leaves_mark),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_leaves_push")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_leaves_push),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_leaf_at")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_leaf_at),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_leaves_pop")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_leaves_pop),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_check_width")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_check_width),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_flat")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_flat),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_extract")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_extract),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_view")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_view),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_builder_alloc")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_builder_alloc),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_scratch_mark")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_scratch_mark),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_scratch_push_cp")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_scratch_push_cp),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_scratch_push_unit")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_scratch_push_unit),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_scratch_finish")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_scratch_finish),
+                llvm::JITSymbolFlags::Exported);
 
         // Constructor tag extraction (handles both heap objects and embedded constants).
         symbolMap[interner("eco_get_tag")] =

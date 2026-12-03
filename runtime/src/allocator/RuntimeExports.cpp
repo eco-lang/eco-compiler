@@ -4735,6 +4735,269 @@ extern "C" HPtr eco_string_uncons_rest(HPtr s) {
     return HPtr::fromBits(hpBits(StringOps::unconsRest(Allocator::resolveFast(s.toHPointer()))));
 }
 
+//===----------------------------------------------------------------------===//
+// String spans (plans/eco-span-04-string.md)
+//
+// The helpers a `!eco.span.cursor<string, u8|u16>` is lowered through: a String cursor is a pair of
+// raw pointers into the String's units, rebuilt from the String after every GC point (BFOPS_039),
+// so the data pointer of each flat form is defined once, here.
+//===----------------------------------------------------------------------===//
+
+extern "C" void* eco_string_data(HPtr s) {
+    if (isConstantBits(s.bits)) return nullptr;
+    void* obj = Allocator::resolveFast(s.toHPointer());
+    if (StringOps::isUtf8(obj))
+        return const_cast<u8*>(StringOps::utf8Bytes(obj).first);
+    return const_cast<u16*>(StringOps::singleSegmentView(obj).first);
+}
+
+extern "C" void eco_string_check_width([[maybe_unused]] HPtr s, [[maybe_unused]] int32_t width) {
+    assert((isConstantBits(s.bits) ||
+            (StringOps::isUtf8(Allocator::resolveFast(s.toHPointer())) ? 1 : 2) == width) &&
+           "eco.span.cursor: the String is not of the cursor's width (plans/eco-span-04 D1)");
+}
+
+namespace {
+
+/**
+ * One thread's last rope flattened by `eco_string_flat` and its flat copy, both kept current across
+ * collections by a root scanner (and so both kept alive until replaced). elm/parser passes the same
+ * source String to its kernels at every step, so without this a rope source would be copied once
+ * per step.
+ */
+struct FlatCache {
+    uint64_t rope = 0;
+    uint64_t flat = 0;
+    bool registered = false;
+    uint64_t generation = 0;
+};
+
+FlatCache& flatCache() {
+    static thread_local FlatCache c;
+    const uint64_t gen = Allocator::instance().heapGeneration();
+    if (!c.registered || c.generation != gen) {
+        c.registered = true;
+        c.generation = gen;
+        c.rope = 0;
+        c.flat = 0;
+        FlatCache* cp = &c;
+        Allocator::instance().getRootSet().addExternalRootScanner(
+            [cp](RootSet::EvacuateFn evac) {
+                if (cp->rope != 0) evac(cp->rope);
+                if (cp->flat != 0) evac(cp->flat);
+            }, "string-flat-cache");
+    }
+    return c;
+}
+
+} // namespace
+
+extern "C" HPtr eco_string_flat(HPtr s) {
+    if (isConstantBits(s.bits)) return s;
+    HPointer hp = s.toHPointer();
+    if (!StringOps::isRope(Allocator::resolveFast(hp))) return s;
+    FlatCache& cache = flatCache();
+    if (cache.rope == s.bits && cache.flat != 0) return HPtr::fromBits(cache.flat);
+    uint64_t flat;
+    if (Allocator::instance().getConfig().utf8_strings_enabled &&
+        StringOps::allUnitsAscii(Allocator::resolveFast(hp))) {
+        // An all-ASCII rope flattens to a UTF-8 form: half the bytes of a UTF-16 copy, and walked by a
+        // template's u8 body. The rope is rooted across the allocation and read after it.
+        const u32 n = static_cast<Header*>(Allocator::resolveFast(hp))->size;
+        StringOps::AsciiOut out;
+        {
+            Elm::StackRootGuard guard(&hp);
+            out = StringOps::allocAsciiOut(n);
+        }
+        u32 written = 0;
+        StringOps::forEachSegmentEx(
+            Allocator::resolveFast(hp),
+            [&](const u16* p, u32 k) {
+                for (u32 i = 0; i < k; ++i) out.dst[written + i] = static_cast<u8>(p[i]);
+                written += k;
+            },
+            [&](const u8* p, u32 k) {
+                std::memcpy(out.dst + written, p, k);
+                written += k;
+            });
+        flat = hpBits(StringOps::finishAsciiOut(out));
+    } else {
+        // flattenToLeaf copies the units out before it allocates, so `s` need not be rooted here.
+        flat = hpBits(StringOps::flattenToLeaf(hp));
+    }
+    cache.rope = s.bits;
+    cache.flat = flat;
+    return HPtr::fromBits(flat);
+}
+
+extern "C" HPtr eco_string_extract(HPtr s, int64_t start, int64_t n) {
+    if (n <= 0 || isConstantBits(s.bits)) return HPtr::fromBits(hpBits(alloc::emptyString()));
+    return HPtr::fromBits(hpBits(StringOps::sliceCopy(Allocator::resolveFast(s.toHPointer()), start, n)));
+}
+
+extern "C" HPtr eco_string_view(HPtr s, int64_t start, int64_t n) {
+    if (n <= 0 || isConstantBits(s.bits)) return HPtr::fromBits(hpBits(alloc::emptyString()));
+    return HPtr::fromBits(hpBits(StringOps::sliceShare(Allocator::resolveFast(s.toHPointer()), start, n)));
+}
+
+extern "C" HPtr eco_string_builder_alloc(int64_t n, int32_t width) {
+    assert(n >= 0 && n <= static_cast<int64_t>(UINT32_MAX) && "eco_string_builder_alloc: bad length");
+    if (n == 0) return HPtr::fromBits(hpBits(alloc::emptyString()));
+    if (width == 1 && Allocator::instance().getConfig().utf8_strings_enabled) {
+        // A large one is a UTF-8 view over a pinned byte body, made now so the String is final;
+        // the cursor writes through `eco_string_data` into the body. The blank bytes are 0, ASCII.
+        StringOps::AsciiOut out = StringOps::allocAsciiOut(static_cast<size_t>(n));
+        return HPtr::fromBits(hpBits(StringOps::finishAsciiOut(out)));
+    }
+    return HPtr::fromBits(hpBits(alloc::allocStringBlank(static_cast<size_t>(n)).hp));
+}
+
+namespace {
+
+/**
+ * One thread's String unit scratch: the UTF-16 units pushed since the oldest open mark. It holds no
+ * pointers, so it needs no root scanner; it is emptied when the heap is reset.
+ */
+struct StringScratch {
+    std::vector<u16> units;
+    uint64_t generation = ~uint64_t(0);
+};
+
+StringScratch& stringScratch() {
+    static thread_local StringScratch s;
+    return s;
+}
+
+} // namespace
+
+namespace {
+
+/**
+ * One thread's stack of rope leaves for the String templates (plans/eco-span-04, rope follow-up): the
+ * flat Strings of the ropes being walked, each rope's leaves in order above a mark. Its entries are
+ * HPointer words kept current across collections by a root scanner, so a template's callback may
+ * collect while the leaves it has not reached yet wait here.
+ */
+struct LeafStack {
+    std::vector<uint64_t> leaves;
+    bool registered = false;
+    uint64_t generation = 0;
+};
+
+LeafStack& leafStack() {
+    static thread_local LeafStack s;
+    const uint64_t gen = Allocator::instance().heapGeneration();
+    if (!s.registered || s.generation != gen) {
+        s.registered = true;
+        s.generation = gen;
+        s.leaves.clear();
+        s.leaves.reserve(256);
+        LeafStack* sp = &s;
+        Allocator::instance().getRootSet().addExternalRootScanner(
+            [sp](RootSet::EvacuateFn evac) {
+                for (uint64_t& w : sp->leaves)
+                    if (w != 0) evac(w);
+            }, "string-leaf-stack");
+    }
+    return s;
+}
+
+} // namespace
+
+extern "C" int64_t eco_string_leaves_mark(void) {
+    return static_cast<int64_t>(leafStack().leaves.size());
+}
+
+extern "C" int64_t eco_string_leaves_push(HPtr s) {
+    LeafStack& st = leafStack();
+    if (isConstantBits(s.bits)) return 0;
+    const size_t before = st.leaves.size();
+    // An in-order walk with an explicit stack of rope nodes (a tall rope cannot overflow the C stack).
+    // Nothing here allocates on the heap, so the node pointers stay valid during the walk.
+    std::vector<void*> pending;
+    pending.push_back(Allocator::resolveFast(s.toHPointer()));
+    while (!pending.empty()) {
+        void* obj = pending.back();
+        pending.pop_back();
+        if (!obj) continue;
+        Header* h = static_cast<Header*>(obj);
+        if (h->tag == Tag_StringRope) {
+            ElmStringRope* r = static_cast<ElmStringRope*>(obj);
+            // Right first, so the left child is visited first.
+            if (!alloc::isEmbeddedConstant(r->right)) pending.push_back(Allocator::resolveFast(r->right));
+            if (!alloc::isEmbeddedConstant(r->left)) pending.push_back(Allocator::resolveFast(r->left));
+            continue;
+        }
+        if (h->size == 0) continue;
+        st.leaves.push_back(hpBits(Allocator::instance().wrap(obj)));
+    }
+    return static_cast<int64_t>(st.leaves.size() - before);
+}
+
+extern "C" HPtr eco_string_leaf_at(int64_t mark, int64_t i) {
+    LeafStack& st = leafStack();
+    assert(mark >= 0 && i >= 0 && static_cast<size_t>(mark + i) < st.leaves.size() &&
+           "eco_string_leaf_at: out of range");
+    return HPtr::fromBits(st.leaves[static_cast<size_t>(mark + i)]);
+}
+
+extern "C" void eco_string_leaves_pop(int64_t mark) {
+    LeafStack& st = leafStack();
+    assert(mark >= 0 && static_cast<size_t>(mark) <= st.leaves.size() && "eco_string_leaves_pop: bad mark");
+    st.leaves.resize(static_cast<size_t>(mark));
+}
+
+extern "C" int64_t eco_string_scratch_mark(void) {
+    StringScratch& s = stringScratch();
+    const uint64_t gen = Allocator::instance().heapGeneration();
+    if (s.generation != gen) {
+        s.generation = gen;
+        s.units.clear();
+        s.units.reserve(4096);
+    }
+    return static_cast<int64_t>(s.units.size());
+}
+
+extern "C" void eco_string_scratch_push_cp(int64_t cp) {
+    std::vector<u16>& u = stringScratch().units;
+    const uint32_t c = static_cast<uint32_t>(cp);
+    if (c >= 0x10000) {
+        const uint32_t v = c - 0x10000;
+        u.push_back(static_cast<u16>(0xD800 + (v >> 10)));
+        u.push_back(static_cast<u16>(0xDC00 + (v & 0x3FF)));
+    } else {
+        u.push_back(static_cast<u16>(c));
+    }
+}
+
+extern "C" void eco_string_scratch_push_unit(int64_t unit) {
+    stringScratch().units.push_back(static_cast<u16>(unit));
+}
+
+extern "C" HPtr eco_string_scratch_finish(int64_t mark) {
+    std::vector<u16>& u = stringScratch().units;
+    assert(mark >= 0 && static_cast<size_t>(mark) <= u.size() && "eco_string_scratch_finish: bad mark");
+    const size_t start = static_cast<size_t>(mark);
+    const size_t n = u.size() - start;
+    HPointer result;
+    if (n == 0) {
+        result = alloc::emptyString();
+    } else {
+        u16 acc = 0;
+        for (size_t i = start; i < u.size(); ++i) acc |= u[i];
+        if (acc < 0x80 && Allocator::instance().getConfig().utf8_strings_enabled) {
+            // Copy the bytes out first: the allocation may collect, but the scratch is not on the heap.
+            StringOps::AsciiOut out = StringOps::allocAsciiOut(n);
+            for (size_t i = 0; i < n; ++i) out.dst[i] = static_cast<u8>(u[start + i]);
+            result = StringOps::finishAsciiOut(out);
+        } else {
+            result = alloc::allocString(u.data() + start, n);
+        }
+    }
+    u.resize(start);
+    return HPtr::fromBits(hpBits(result));
+}
+
 extern "C" HPtr eco_list_pos_view(HPtr node, int64_t idx) {
     if (idx == 0) return node;
     HPointer hp = node.toHPointer();

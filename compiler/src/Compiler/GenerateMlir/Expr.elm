@@ -8394,10 +8394,13 @@ generateHashOpWhole ctx argOps valueExpr valueVar valueType =
 -- ====== JSARRAY SPAN TEMPLATES ======
 
 
-{-| The template for a saturated call of `JsArray` kernel `name` (module `home`)
-that calls back into Elm, or `Nothing` to call the kernel: one of the JsArray
-callback ops, which `EcoSpanTemplate` expands into a loop over the
-array (plans/eco-span-03-jsarray.md). `args` are the call's arguments in the
+{-| The template for a saturated call of a kernel `name` (module `home`) that
+calls back into Elm, or `Nothing` to call the kernel: one of the callback ops,
+which `EcoSpanTemplate` expands into a loop over the array or String. JsArray's
+`map`, `indexedMap`, `initialize`, `foldl` and `foldr` (plans/eco-span-03-jsarray.md,
+under `arrayTemplates`); String's `foldl`, `foldr`, `any`, `all`, `map` and
+`filter`, and elm/parser's `isSubChar` (plans/eco-span-04-string.md P4). `args`
+are the call's arguments in the
 kernel's order, already generated as `argsWithTypes` after `argOps`. The op is
 the kernel's own: `eco.array.map`, `indexed_map`, `initialize`, `foldl` or `foldr`.
 
@@ -8415,29 +8418,93 @@ does not take the kernel's number of arguments in its stages.
 generateArrayTemplate : Ctx.Context -> List MlirOp -> String -> String -> List Mono.MonoExpr -> List ( String, MlirType ) -> Mono.MonoType -> Mono.CallInfo -> Maybe ExprResult
 generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInfo =
     let
-        shape =
-            if home /= "JsArray" || not ctx.ecoConfig.arrayTemplates then
-                Nothing
+        array opName cb others appArity elemParam folds =
+            Just
+                { opName = opName
+                , callback = cb
+                , others = others
+                , appArity = appArity
+                , elemParam = elemParam
+                , withElemKind = True
+                , result =
+                    if folds then
+                        FromCallback
 
-            else
-                case ( name, List.map2 Tuple.pair args argsWithTypes ) of
+                    else
+                        Boxed
+                }
+
+        string opName cb others appArity result =
+            Just
+                { opName = opName
+                , callback = cb
+                , others = others
+                , appArity = appArity
+                , elemParam = Nothing
+                , withElemKind = False
+                , result = result
+                }
+
+        accOf acc =
+            ( acc, Just (Mono.typeOf (Tuple.first acc)) )
+
+        pairs =
+            List.map2 Tuple.pair args argsWithTypes
+
+        shape =
+            if home == "JsArray" && ctx.ecoConfig.arrayTemplates then
+                case ( name, pairs ) of
                     ( "map", [ cb, arr ] ) ->
-                        Just { kind = 0, callback = cb, others = [ ( arr, Nothing ) ], appArity = 1, elemParam = Just 0 }
+                        array "eco.array.map" cb [ ( arr, Nothing ) ] 1 (Just 0) False
 
                     ( "indexedMap", [ cb, offset, arr ] ) ->
-                        Just { kind = 1, callback = cb, others = [ ( offset, Just Mono.MInt ), ( arr, Nothing ) ], appArity = 2, elemParam = Just 1 }
+                        array "eco.array.indexed_map" cb [ ( offset, Just Mono.MInt ), ( arr, Nothing ) ] 2 (Just 1) False
 
                     ( "initialize", [ size, offset, cb ] ) ->
-                        Just { kind = 2, callback = cb, others = [ ( size, Just Mono.MInt ), ( offset, Just Mono.MInt ) ], appArity = 1, elemParam = Nothing }
+                        array "eco.array.initialize" cb [ ( size, Just Mono.MInt ), ( offset, Just Mono.MInt ) ] 1 Nothing False
 
                     ( "foldl", [ cb, acc, arr ] ) ->
-                        Just { kind = 3, callback = cb, others = [ ( acc, Just (Mono.typeOf (Tuple.first acc)) ), ( arr, Nothing ) ], appArity = 2, elemParam = Just 0 }
+                        array "eco.array.foldl" cb [ accOf acc, ( arr, Nothing ) ] 2 (Just 0) True
 
                     ( "foldr", [ cb, acc, arr ] ) ->
-                        Just { kind = 4, callback = cb, others = [ ( acc, Just (Mono.typeOf (Tuple.first acc)) ), ( arr, Nothing ) ], appArity = 2, elemParam = Just 0 }
+                        array "eco.array.foldr" cb [ accOf acc, ( arr, Nothing ) ] 2 (Just 0) True
 
                     _ ->
                         Nothing
+
+            else if home == "String" then
+                case ( name, pairs ) of
+                    ( "foldl", [ cb, acc, str ] ) ->
+                        string "eco.string.foldl" cb [ accOf acc, ( str, Nothing ) ] 2 FromCallback
+
+                    ( "foldr", [ cb, acc, str ] ) ->
+                        string "eco.string.foldr" cb [ accOf acc, ( str, Nothing ) ] 2 FromCallback
+
+                    ( "any", [ cb, str ] ) ->
+                        string "eco.string.any" cb [ ( str, Nothing ) ] 1 Boxed
+
+                    ( "all", [ cb, str ] ) ->
+                        string "eco.string.all" cb [ ( str, Nothing ) ] 1 Boxed
+
+                    ( "map", [ cb, str ] ) ->
+                        string "eco.string.map" cb [ ( str, Nothing ) ] 1 Boxed
+
+                    ( "filter", [ cb, str ] ) ->
+                        string "eco.string.filter" cb [ ( str, Nothing ) ] 1 Boxed
+
+                    _ ->
+                        Nothing
+
+            else if home == "Parser" then
+                case ( name, pairs ) of
+                    ( "isSubChar", [ cb, offset, str ] ) ->
+                        string "eco.parser.is_sub_char" cb [ ( offset, Just Mono.MInt ), ( str, Nothing ) ] 1 RawInt
+
+                    _ ->
+                        Nothing
+
+            else
+                Nothing
     in
     shape
         |> Maybe.andThen
@@ -8473,18 +8540,30 @@ peelCallbackParams n t =
                 Nothing
 
 
-{-| Emits the JsArray callback op for `generateArrayTemplate`, given the
-callback's parameter types `params` and result `ret`.
+{-| The result of a callback op: the callback's own result type (a fold, whose
+result is its accumulator), an `!eco.value` (an array, a String or a boxed Bool),
+or an `i64` (`parser.is_sub_char`).
+-}
+type TemplateResult
+    = FromCallback
+    | Boxed
+    | RawInt
+
+
+{-| Emits the callback op for `generateArrayTemplate` (JsArray, String, Parser),
+given the callback's parameter types `params` and result `ret`.
 -}
 generateArrayTemplateOp :
     Ctx.Context
     -> List MlirOp
     ->
-        { kind : Int
+        { opName : String
         , callback : ( Mono.MonoExpr, ( String, MlirType ) )
         , others : List ( ( Mono.MonoExpr, ( String, MlirType ) ), Maybe Mono.MonoType )
         , appArity : Int
         , elemParam : Maybe Int
+        , withElemKind : Bool
+        , result : TemplateResult
         }
     -> List Mono.MonoType
     -> Mono.MonoType
@@ -8575,40 +8654,33 @@ generateArrayTemplateOp ctx argOps sh params ret callInfo =
                     0
 
         resultMlirType =
-            if sh.kind >= 3 then
-                Types.monoTypeToAbi ret
+            case sh.result of
+                FromCallback ->
+                    Types.monoTypeToAbi ret
 
-            else
-                Types.ecoValue
+                Boxed ->
+                    Types.ecoValue
+
+                RawInt ->
+                    I64
 
         ( resultVar, ctx3 ) =
             Ctx.freshVar ctx2
 
         ( ctx4, templateOp ) =
-            Ops.mlirOp ctx3
-                (case sh.kind of
-                    0 ->
-                        "eco.array.map"
-
-                    1 ->
-                        "eco.array.indexed_map"
-
-                    2 ->
-                        "eco.array.initialize"
-
-                    3 ->
-                        "eco.array.foldl"
-
-                    _ ->
-                        "eco.array.foldr"
-                )
+            Ops.mlirOp ctx3 sh.opName
                 |> Ops.opBuilder.withOperands (callbackVar :: List.map Tuple.first operands)
                 |> Ops.opBuilder.withResults [ ( resultVar, resultMlirType ) ]
                 |> Ops.opBuilder.withAttrs
                     (Dict.fromList
                         (calleeAttrs
-                            ++ [ ( "elem_kind", IntAttr Nothing elemKind )
-                               , ( "result_kind", IntAttr Nothing (Types.mlirTypeToKind (Types.monoTypeToAbi ret)) )
+                            ++ (if sh.withElemKind then
+                                    [ ( "elem_kind", IntAttr Nothing elemKind ) ]
+
+                                else
+                                    []
+                               )
+                            ++ [ ( "result_kind", IntAttr Nothing (Types.mlirTypeToKind (Types.monoTypeToAbi ret)) )
                                , ( "_operand_types"
                                  , ArrayAttr Nothing (List.map TypeAttr (Types.ecoValue :: List.map Tuple.second operands))
                                  )

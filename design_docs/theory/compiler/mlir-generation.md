@@ -237,3 +237,14 @@ Invariants (`design_docs/invariants.csv`):
 - Codegen rules: CGEN_001, CGEN_008, CGEN_011, CGEN_014, CGEN_015, CGEN_038, CGEN_039, CGEN_041, CGEN_047, CGEN_048, CGEN_059, CGEN_060, CGEN_064, CGEN_065, CGEN_068, CGEN_080, CGEN_082, CGEN_CLOSURE_004. CGEN_014 names a graph field (`ctorLayouts`) that is `ctorShapes` in the code; CGEN_034, CGEN_056 and CGEN_058 say a generic partial application always returns a boxed value, but an unboxed primitive result is allowed.
 - Representation and heap: REP_ABI_001, REP_SSA_001, REP_HEAP_001, REP_HEAP_002, REP_BOUNDARY_001 to REP_BOUNDARY_003, REP_CLOSURE_001, REP_CONSTANT_001, REP_AGG_001, HEAP_019, HEAP_035.
 - Kernels and upstream: KERN_006, GOPT_001, GOPT_003.
+
+## Span sequences and callback ops
+
+Some kernel calls are emitted as sequences of `eco.span` operations instead (`design_docs/span-fusion.md` §3.3a):
+JsArray's element operations (`Compiler.GenerateMlir.ArraySpan`), `String.length`, `slice` and `reverse`
+(`StringSpan`), and elm/parser's unit-reading kernels (`ParserSpan`), each built with the small builder in
+`SpanEmit`. Kernels that call back into Elm per element become one callback op each (`eco.array.map`,
+`eco.string.foldl`, `eco.parser.is_sub_char`, ...), which `EcoSpanTemplate` in the back end expands into a loop;
+AbiCloning's `callbackStamp` names the callee when only one piece of code can be the callback, so the loop calls it
+directly. A String's slice policy (copy up to `Config.stringTinySliceLimit` units, share above) is spelled out in the
+emitted code rather than hidden in an operation (SPAN_011).

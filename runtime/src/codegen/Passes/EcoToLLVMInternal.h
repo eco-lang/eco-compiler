@@ -1306,18 +1306,6 @@ inline void attachGcLeafPassthrough(mlir::OpBuilder &builder,
     fn->setAttr("passthrough", builder.getArrayAttr(attrs));
 }
 
-// Returns whether `eco.string.length` is emitted as the
-// `__eco_string_len_inline` marker rather than a call to
-// `Elm_Kernel_String_length`. True unless `ECO_STRING_LEN_INLINE` is exactly
-// `0`.
-inline bool stringLenInlineEnabled() {
-    static const bool enabled = [] {
-        const char *e = ::getenv("ECO_STRING_LEN_INLINE");
-        return !(e && e[0] == '0' && e[1] == '\0');
-    }();
-    return enabled;
-}
-
 //===----------------------------------------------------------------------===//
 // Inline heap access
 //
