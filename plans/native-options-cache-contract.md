@@ -41,3 +41,12 @@ stackmap section and existing placement/KEEP scripts. Release/static choices rem
 conservative. The pinned LLVM distribution on this host contains no LLD executable, so the
 same discovery checks its tools directory first and then the host PATH. Changes stay partial
 until allocation-heavy GC-root checks, full E2E and the native fixed point pass.
+
+
+A prelinked universal runtime object is not retained: doc 11 section 5.2 records no BFD
+benefit from archives/grouped relocatable links, and no residual post-LLD cost has yet been
+measured. Current application-dependent lazy extraction, selective whole-archive, constructor
+order and COMDAT/weak resolution are not equivalent to forcing every member into an ET_REL.
+The runtime-placement script also selects archive members, not a replacement plain object.
+A future measured experiment must preserve those semantics and key resolved input contents,
+order, profile, scripts and linker identity in the existing verified store.
