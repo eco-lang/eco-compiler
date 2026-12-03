@@ -668,8 +668,8 @@ endif()
 add_custom_command(
     OUTPUT ${ECO_COMPILER_BOOT_ELF}
     COMMAND ${_stage7b_time_prefix}
-        ${CMAKE_COMMAND} -E env ECO_OBJ_CACHE=0
-        $<TARGET_FILE:eco-boot-native>
+        ${CMAKE_COMMAND} -E env
+        $<TARGET_FILE:eco-boot-native> --object-cache=false
         ${ECO_COMPILER_BOOT_MLIR}
         -o ${ECO_COMPILER_BOOT_ELF}
     BYPRODUCTS ${_stage7b_byproducts}
@@ -698,7 +698,7 @@ add_custom_command(
 
 # -- Stage 8b: eco-compiler-boot-2.mlir → eco-compiler-boot-2 (native ELF)
 # Stages 7b and 8b lower with the backend object/manifest cache off
-# (ECO_OBJ_CACHE=0). With it on, 8b's input is byte-identical to 7b's at a
+# (--object-cache=false). With it on, 8b's input is byte-identical to 7b's at a
 # fixed point, so 8b would be a manifest hit that relinks 7b's cached objects,
 # and the Stage 8c ELF comparison would no longer check that the lowering
 # itself is deterministic.
@@ -706,8 +706,8 @@ set(ECO_COMPILER_BOOT_2_ELF "${BUILD_KERNEL_DIR}/bin/eco-compiler-boot-2")
 
 add_custom_command(
     OUTPUT ${ECO_COMPILER_BOOT_2_ELF}
-    COMMAND ${CMAKE_COMMAND} -E env ECO_OBJ_CACHE=0
-        $<TARGET_FILE:eco-boot-native>
+    COMMAND ${CMAKE_COMMAND} -E env
+        $<TARGET_FILE:eco-boot-native> --object-cache=false
         ${ECO_COMPILER_BOOT_2_MLIR}
         -o ${ECO_COMPILER_BOOT_2_ELF}
     DEPENDS ${ECO_COMPILER_BOOT_2_MLIR} eco-boot-native
@@ -1275,3 +1275,46 @@ endif() # NOT ECO_FRONTEND_ONLY (Stages 6-9)
 set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES
     "${BUILD_KERNEL_DIR}/eco-stuff"
 )
+
+# Keep native-policy regressions in the full gate without duplicating its build.
+function(eco_register_native_contract_gates)
+    if(TARGET full AND TARGET run-artifact-cache-test)
+        add_dependencies(full run-artifact-cache-test)
+    endif()
+    if(TARGET check AND TARGET run-artifact-cache-test)
+        add_dependencies(check run-artifact-cache-test)
+    endif()
+    if(TARGET full AND TARGET run-native-options-tests)
+        add_dependencies(full run-native-options-tests)
+    endif()
+    if(TARGET full AND TARGET run-jit-contract-tests)
+        add_dependencies(full run-jit-contract-tests)
+    endif()
+endfunction()
+cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL eco_register_native_contract_gates)
+
+# Package 4's behavioral runtime seam checks do not initialize an Elm heap.
+if(EXISTS "${CMAKE_SOURCE_DIR}/test/jit/runtime_contract_test.py")
+    add_custom_target(run-jit-contract-tests
+        COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/jit/runtime_contract_test.py
+        COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/jit/dispatch_runtime_test.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL)
+    add_custom_target(run-jit-native-contract-tests
+        COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/jit/run_runtime_test.py ${BUILD_KERNEL_DIR}/bin/eco
+        DEPENDS eco
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL)
+endif()
+
+# Real configured bridge and source-cache isolation tests run after the full native bootstrap.
+add_custom_target(run-native-policy-integration-tests
+    COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/codegen/native_options_guest_test.py
+        --eco ${BUILD_KERNEL_DIR}/bin/eco --source-root ${CMAKE_SOURCE_DIR}
+        --evidence ${CMAKE_BINARY_DIR}/test/native-policy-guest
+    COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/codegen/native_cache_policy_test.py
+        --eco ${BUILD_KERNEL_DIR}/bin/eco --source-root ${CMAKE_SOURCE_DIR}
+        --evidence ${CMAKE_BINARY_DIR}/test/native-cache-policy
+    DEPENDS eco
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    USES_TERMINAL)

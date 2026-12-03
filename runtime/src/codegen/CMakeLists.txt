@@ -764,6 +764,7 @@ add_library(EcoNativeDriverStatic STATIC
     EcoNativeDriver.cpp
     EcoBackend.cpp
     EcoSplit.cpp  # plans/mlir-split-backend-05-ecosplit.md
+    EcoArtifactCache.cpp  # plans/backend-artifact-cache.md
     EcoPipeline.cpp
     LoweringStats.cpp
     EcoBootConfig.cpp
@@ -798,6 +799,30 @@ target_link_libraries(EcoNativeDriverStatic PUBLIC
     MLIRBytecodeWriter
     ${ECO_AOT_MLIR_LLVM_LIBS}
 )
+
+# Verified backend cache regression suite, standalone from the compiler bootstrap.
+add_executable(eco-artifact-cache-test EXCLUDE_FROM_ALL
+    ${CMAKE_SOURCE_DIR}/test/codegen/EcoArtifactCacheTest.cpp
+    EcoArtifactCache.cpp)
+target_include_directories(eco-artifact-cache-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(eco-artifact-cache-test PRIVATE cxx_std_20)
+target_link_libraries(eco-artifact-cache-test PRIVATE LLVMSupport rapidcheck)
+add_custom_target(run-artifact-cache-test
+    COMMAND $<TARGET_FILE:eco-artifact-cache-test>
+    DEPENDS eco-artifact-cache-test
+    USES_TERMINAL)
+
+# Strict versioned native policy validation, without MLIR lowering or a linker.
+if(NOT WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/test/codegen/NativeOptionsTest.cpp")
+    add_executable(eco-native-options-test EXCLUDE_FROM_ALL
+        ${CMAKE_SOURCE_DIR}/test/codegen/NativeOptionsTest.cpp)
+    target_link_libraries(eco-native-options-test PRIVATE EcoNativeDriverStatic)
+    target_compile_features(eco-native-options-test PRIVATE cxx_std_20)
+    add_custom_target(run-native-options-tests
+        COMMAND $<TARGET_FILE:eco-native-options-test>
+        DEPENDS eco-native-options-test
+        USES_TERMINAL)
+endif()
 
 add_library(EcoJitRunnerStatic STATIC
     EcoJitExec.cpp
