@@ -580,11 +580,10 @@ and the code generator; -1 (the default) selects O0 for dev/debug and O2 for
 optimized builds. `clamp` preserves -1 and keeps explicit levels in range. At 0 the program is not
 split into partitions, and nothing is optimized.
 
-`splitCodegen` is the number of partitions the program is split into and
-lowered in parallel: 0 chooses automatically (one per core, capped by the
-minimum functions per partition), 1 splits nothing, and any other count is used
-as given, up to one partition per function. `splitMinFunctions` defaults to 256.
-`clamp` makes negative counts 0.
+`splitCodegen` requests parallel lowering workers: 0 chooses automatically,
+1 keeps the whole-module path, and any other count sets worker parallelism.
+Module-aligned unit membership and object count are independent of worker count.
+`splitMinFunctions` defaults to 256. `clamp` makes negative counts 0.
 
 `parallelOpt` is how a split program is optimized; see `ParallelOpt`.
 
