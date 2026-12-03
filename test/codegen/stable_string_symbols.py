@@ -72,6 +72,11 @@ def main():
     args.ecoc = args.ecoc.resolve()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).with_suffix('.mlir').read_text()
+    caf_source = Path(__file__).with_name('stable_caf_metadata.mlir').read_text()
+    caf_output = run(args.ecoc, caf_source, args.output_dir, 'caf-metadata')
+    caf_symbol = '__eco_caf$stable_fixture'
+    require_metadata(definitions(caf_output)[caf_symbol], caf_symbol, 'stable_owner')
+    print('PASS CAF slot ownership survives global lowering')
     earlier_owner = '''func.func @earlier_owner() -> !eco.value {
       %v = eco.string_literal "different-owner" : !eco.value
       return %v : !eco.value
