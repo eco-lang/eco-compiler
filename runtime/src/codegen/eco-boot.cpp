@@ -1168,6 +1168,13 @@ int main(int argc, char **argv) {
         }
     }
 
+    // Whole-module jobs are cacheable too. Publish while their temporary
+    // object files still exist, before an object-only rename or final cleanup.
+    // The store records the whole-object form without partition side reports.
+    if (!manifestHash.empty()) {
+        eco::storeBackendManifest(manifestHash, backendResult.objectFiles, backendOptions());
+    }
+
     if (verbose)
         llvm::errs() << "[eco-boot] emitted object file(s): "
                      << (backendResult.objectFiles.size() > 1
