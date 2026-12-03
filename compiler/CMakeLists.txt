@@ -668,6 +668,7 @@ endif()
 add_custom_command(
     OUTPUT ${ECO_COMPILER_BOOT_ELF}
     COMMAND ${_stage7b_time_prefix}
+        ${CMAKE_COMMAND} -E env ECO_OBJ_CACHE=0
         $<TARGET_FILE:eco-boot-native>
         ${ECO_COMPILER_BOOT_MLIR}
         -o ${ECO_COMPILER_BOOT_ELF}
@@ -696,11 +697,17 @@ add_custom_command(
 )
 
 # -- Stage 8b: eco-compiler-boot-2.mlir → eco-compiler-boot-2 (native ELF)
+# Stages 7b and 8b lower with the backend object/manifest cache off
+# (ECO_OBJ_CACHE=0). With it on, 8b's input is byte-identical to 7b's at a
+# fixed point, so 8b would be a manifest hit that relinks 7b's cached objects,
+# and the Stage 8c ELF comparison would no longer check that the lowering
+# itself is deterministic.
 set(ECO_COMPILER_BOOT_2_ELF "${BUILD_KERNEL_DIR}/bin/eco-compiler-boot-2")
 
 add_custom_command(
     OUTPUT ${ECO_COMPILER_BOOT_2_ELF}
-    COMMAND $<TARGET_FILE:eco-boot-native>
+    COMMAND ${CMAKE_COMMAND} -E env ECO_OBJ_CACHE=0
+        $<TARGET_FILE:eco-boot-native>
         ${ECO_COMPILER_BOOT_2_MLIR}
         -o ${ECO_COMPILER_BOOT_2_ELF}
     DEPENDS ${ECO_COMPILER_BOOT_2_MLIR} eco-boot-native
