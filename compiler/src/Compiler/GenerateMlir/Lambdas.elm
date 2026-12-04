@@ -169,7 +169,7 @@ generateLambdaFunc ctxIn lambda =
             Ctx.identityForName ctxIn lambda.name
 
         ( ops, ctx ) =
-            generateLambdaFuncNamed { ctxIn | currentFuncName = lambda.name, nextPrivateOrdinal = 0 } lambda
+            generateLambdaFuncNamed { ctxIn | currentFuncName = lambda.name, currentOwnerName = lambda.name, nextPrivateOrdinal = 0 } lambda
     in
     ( List.map (StableIdentity.stamp owner) ops, ctx )
 

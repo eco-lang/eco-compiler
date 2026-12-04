@@ -532,7 +532,7 @@ generateNode ctx specId node =
             specIdToFuncName ctx specId
 
         ( nodeOps, nodeCtx ) =
-            generateNodeInner { ctx | currentFuncName = funcName, nextPrivateOrdinal = 0 }
+            generateNodeInner { ctx | currentFuncName = funcName, currentOwnerName = funcName, nextPrivateOrdinal = 0 }
                 funcName
                 specId
                 (listChunksShunt ctx specId node)

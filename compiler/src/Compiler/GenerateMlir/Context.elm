@@ -332,6 +332,7 @@ type alias Context =
     , typeRegistry : TypeRegistry
     , decoderExprs : Dict.Dict String Mono.MonoExpr -- let-bound expressions, by name, for decoder fusion
     , currentFuncName : String -- for crash messages only
+    , currentOwnerName : String -- canonical owning symbol for derived identities
     , localEvaluatorParams : Dict.Dict String (List MlirType) -- a local naming a known function -> its evaluator\'s parameter types
     , inlineBodies : Dict.Dict Int ( List ( Name.Name, Mono.MonoType ), Mono.MonoExpr )
     , ctorBySpec : Kv Int Mono.CtorShape
@@ -433,6 +434,7 @@ initContext registry signatures initialCtorShapes =
         }
     , decoderExprs = Dict.empty
     , currentFuncName = ""
+    , currentOwnerName = ""
     , localEvaluatorParams = Dict.empty
     , inlineBodies = Dict.empty
     , ctorBySpec = Kv.empty
@@ -544,7 +546,7 @@ freshTailIdentity : Context -> ( String, Context )
 freshTailIdentity ctx =
     let
         owner =
-            identityForName ctx ctx.currentFuncName
+            identityForName ctx ctx.currentOwnerName
 
         ( identity, seen ) =
             StableIdentity.derived "tail" owner ctx.nextPrivateOrdinal ctx.identityCollisionKeys
