@@ -275,6 +275,7 @@ graphOf body =
         , lssMemberOrigins = Dict.empty
         , lssMemberKinds = Dict.empty
         , lssBlockedMembers = Dict.empty
+        , listCallbacks = Dict.empty
         , repr = Mono.emptyReprInfo
         }
 

@@ -4535,6 +4535,7 @@ assembleRawGraph s mainSpecId flagsDecoderSpecId flagsSchemaStr =
             else
                 Dict.empty
         , lssBlockedMembers = s.lssMemberTable.muTied
+        , listCallbacks = Dict.empty
         , repr = Mono.emptyReprInfo
         }
 

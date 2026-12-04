@@ -80,6 +80,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.DecisionTree.Test as DT
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
+import Compiler.MonoOpt.ListCombinators as ListCombinators
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Hash exposing (Hashed)
@@ -838,7 +839,133 @@ abiCloningPass census report ((Mono.MonoGraph record) as graph) =
                     )
                     record.nodes
         in
-        ( Mono.MonoGraph { record | nodes = nodes1 }, finalCtx.stats )
+        ( Mono.MonoGraph { record | nodes = nodes1, listCallbacks = listCallbackStamps index finalCtx graph }, finalCtx.stats )
+
+
+{-| The `callbackStamp` of the function parameter of each specialization of an elm/core `List` function
+that code generation compiles to a template op with a callback (plans/eco-span-05-list.md), when its
+type's lambda set proves the callback, keyed by SpecId: what `callbackStampFor` gives for the parameter,
+applied to as many arguments as the template applies it to. Lambda-set specialization often makes the
+call in the body direct and the inliner then pastes the callee in, which leaves no call for
+`Compiler.MonoOpt.ListTemplate` to read the callee from, so the parameter's type is read instead.
+
+A member that is a kernel function (`(+)`, `(::)`), which call sites never stamp, gets the specialization
+whose closure only forwards its parameters to that kernel (`kernelForwarders`) at the parameter's
+layout: the closure built for the kernel as a function value, so it is the code that arrives.
+-}
+listCallbackStamps : Dict Int MemberInfo -> StampCtx -> Mono.MonoGraph -> Dict Int Mono.CallbackStamp
+listCallbackStamps index ctx ((Mono.MonoGraph record) as graph) =
+    let
+        appArity comb =
+            case comb of
+                ListCombinators.Map ->
+                    Just 1
+
+                ListCombinators.IndexedMap ->
+                    Just 2
+
+                ListCombinators.Filter ->
+                    Just 1
+
+                ListCombinators.FilterMap ->
+                    Just 1
+
+                ListCombinators.Foldl ->
+                    Just 2
+
+                ListCombinators.Foldr ->
+                    Just 2
+
+                _ ->
+                    Nothing
+
+        firstParam node =
+            case node of
+                Mono.MonoDefine (Mono.MonoClosure info _ _) _ ->
+                    List.head info.params
+
+                Mono.MonoTailFunc params _ _ ->
+                    List.head params
+
+                _ ->
+                    Nothing
+
+        firstJust found orElse =
+            case found of
+                Just _ ->
+                    found
+
+                Nothing ->
+                    orElse ()
+
+        forwarders =
+            kernelForwarders record.nodes
+
+        kernelStamp fType arity =
+            case ( fType, peelStages arity fType ) of
+                ( Mono.MFunction (Mono.LSet [ m ]) _ _, Just ( fargs, fret ) ) ->
+                    case Dict.get m ctx.origins of
+                        Just (Mono.OriginKernel prefix home name) ->
+                            Dict.get ( prefix, home, name ) forwarders
+                                |> Maybe.withDefault []
+                                |> List.filter (\( _, params, ret ) -> eqLayoutLists params fargs && Mono.eqLayout ret fret)
+                                |> List.head
+                                |> Maybe.map (\( specId, _, _ ) -> Mono.CallbackSpec specId)
+
+                        _ ->
+                            Nothing
+
+                _ ->
+                    Nothing
+    in
+    Dict.foldl
+        (\specId comb acc ->
+            case ( appArity comb, Array.get specId record.nodes ) of
+                ( Just arity, Just (Just node) ) ->
+                    case firstParam node of
+                        Just ( fName, fType ) ->
+                            case firstJust (callbackStampFor index ctx (Mono.MonoVarLocal fName fType) arity) (\() -> kernelStamp fType arity) of
+                                Just stamp ->
+                                    Dict.insert specId stamp acc
+
+                                Nothing ->
+                                    acc
+
+                        Nothing ->
+                            acc
+
+                _ ->
+                    acc
+        )
+        Dict.empty
+        (ListCombinators.recognize graph)
+
+
+{-| The specializations whose node is a closure that only calls a kernel function on its own parameters,
+in order (what global optimization makes of a definition that is a kernel function), with their
+parameter and return types, keyed by the kernel's prefix, home and name.
+-}
+kernelForwarders : Array.Array (Maybe Mono.MonoNode) -> Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType ))
+kernelForwarders nodes =
+    Tuple.second
+        (Array.foldl
+            (\maybeNode ( specId, acc ) ->
+                ( specId + 1
+                , case maybeNode of
+                    Just (Mono.MonoDefine (Mono.MonoClosure info (Mono.MonoCall _ (Mono.MonoVarKernel _ prefix home name _) args ret _) _) _) ->
+                        if args == List.map (\( n, pt ) -> Mono.MonoVarLocal n pt) info.params && List.isEmpty info.captures then
+                            Dict.update ( prefix, home, name ) (\v -> Just (( specId, List.map Tuple.second info.params, ret ) :: Maybe.withDefault [] v)) acc
+
+                        else
+                            acc
+
+                    _ ->
+                        acc
+                )
+            )
+            ( 0, Dict.empty )
+            nodes
+        )
 
 
 {-| Returns the comparable key of the global that SpecId `specId` specializes, or
@@ -1596,7 +1723,14 @@ callbackStampFor index ctx callback appArity =
                 Nothing ->
                     case postSettleTarget m callback (List.length fargs) appArity ctx of
                         PsStamp specId _ ->
-                            Just (Mono.CallbackSpec specId)
+                            -- The template calls it with `appArity` arguments, so its node must take
+                            -- exactly those: a global defined by an `if` on two lambdas moves into a
+                            -- CAF, and its specialization takes one argument and applies the closure.
+                            if Maybe.map (Tuple.first >> List.length) (specFunctionRow specId ctx) == Just appArity then
+                                Just (Mono.CallbackSpec specId)
+
+                            else
+                                Nothing
 
                         _ ->
                             Nothing
@@ -3662,3 +3796,4 @@ fpDtPath path st =
 
         Mono.DtUnbox t sub ->
             st |> fpStr "dU:" |> fpTy t |> fpStr "." |> fpDtPath sub
+

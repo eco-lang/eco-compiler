@@ -325,10 +325,17 @@ Built as specified, with these changes found while building and measuring:
   four `ConsChunk` fields) and `make_chunk`, in EcoListOps.td beside the template ops; `filter_map` has two
   regions (`is_just`, `payload`, ended by `eco.list.unwrap_yield`), because projecting `Just`'s field of a
   `Nothing` would read through a constant; `append` keeps its C++ lowering when it has no `kind`.
-- **Callee naming** (`Compiler.MonoOpt.ListTemplate`, replacing MapTemplate): the stamp on the callback's
-  application in the spec body, on a kernel template call that receives it (`indexedMap`'s `map2`), or one
-  helper down (`foldrHelper`, `maybeCons`). The replaced spec's original body is still generated and its
-  ops dropped, so the lambdas nested in it are emitted (dead specs it alone called may name them).
+- **Callee naming** (`Compiler.MonoOpt.ListTemplate`, replacing MapTemplate): first what AbiCloning
+  proves from the callback parameter's own type (`MonoGraph.listCallbacks`, `callbackStampFor` as for
+  JsArray callbacks, and for a kernel member such as `(+)` or `(::)` the specialization that only forwards
+  to that kernel); then the stamp on the callback's application in the spec body, on a kernel template call
+  that receives it (`indexedMap`'s `map2`), or one helper down (`foldrHelper`, `maybeCons`). Reading the
+  body alone missed most callees: lambda-set specialization makes the body's call direct and the inliner
+  pastes the callee in, leaving no call (2026-12-04: `List.foldl (+)` and `(::)` went through the generic
+  apply, array-foldr-int 95 -> 112 ms; with the parameter stamps 343 of 358 `foldl` specs in the benchmark
+  program name their callee, was 259, and array-foldr-int is 93 ms). The replaced spec's original body is
+  still generated and its ops dropped, so the lambdas nested in it are emitted (dead specs it alone called
+  may name them).
 - **Copies** (`append`, `take`) use the element loop of the build, not `eco.span.copy`; `take` does not
   share a prefix inside a chunk run (it returns the list itself at or past its length, else copies).
 - **Callback order.** Six E2E tests that pinned elm/core's backward `List.map` order through `Debug.log`
@@ -337,6 +344,7 @@ Built as specified, with these changes found while building and measuring:
 Tests: `test/span-codegen/list_templates_{basic,segments,kinds_gc}.mlir` (every op; segment boundaries at
 509-511 and 1021; boxed results across forced minor GCs; generic apply; map3 to the shortest; Float;
 filter_map; concat; lengths 0-4), `test/elm-conformance/src/ListTemplatesTest.elm` (recorded from node),
+`test/eco-mlir/src/ListTemplateCalleeTest.elm` (`(+)`, `(::)` and `Set.insert` callees named),
 the List E2E tests (178, including the updated six).
 
 Benchmarks, 15 runs, eco native ms (baseline `/work/local-dev/span05-list-baseline.json` -> now):

@@ -125,7 +125,7 @@ derive cfg graph =
                 (\specId comb acc ->
                     case ( opOf comb, Array.get specId g.nodes ) of
                         ( Just op, Just (Just node) ) ->
-                            case infoOf g.nodes op node of
+                            case infoOf g.nodes op (Dict.get specId g.listCallbacks) node of
                                 Just info ->
                                     { bySpec = Dict.insert specId info acc.bySpec
                                     , counts =
@@ -255,9 +255,11 @@ paramsAndBody node =
 
 
 {-| The `Info` of a specialization of `op`, or `Nothing` when its parameters are not the shape the op takes.
+Its callee is `stamp`, what AbiCloning proved from the callback parameter's type (`listCallbacks`), or
+failing that what `findStamp` finds in the body.
 -}
-infoOf : Array (Maybe Mono.MonoNode) -> Op -> Mono.MonoNode -> Maybe Info
-infoOf nodes op node =
+infoOf : Array (Maybe Mono.MonoNode) -> Op -> Maybe Mono.CallbackStamp -> Mono.MonoNode -> Maybe Info
+infoOf nodes op stamp node =
     case paramsAndBody node of
         Nothing ->
             Nothing
@@ -269,7 +271,13 @@ infoOf nodes op node =
                         ( fName, _ ) :: _ ->
                             Just
                                 { op = op
-                                , callee = findStamp nodes 2 fName arity body
+                                , callee =
+                                    case stamp of
+                                        Just _ ->
+                                            stamp
+
+                                        Nothing ->
+                                            findStamp nodes 2 fName arity body
                                 , elemKind = elemKindOf listTy
                                 , resultKind = resultKind
                                 }

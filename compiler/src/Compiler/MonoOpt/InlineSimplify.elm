@@ -1020,6 +1020,7 @@ optimizeNodes nodesList ctx main registry ctorShapes ports flagsDecoder flagsSch
         , lssMemberOrigins = lssMemberOrigins
         , lssMemberKinds = lssMemberKinds
         , lssBlockedMembers = lssBlockedMembers
+        , listCallbacks = Dict.empty
         , repr = repr
         }
     , metrics

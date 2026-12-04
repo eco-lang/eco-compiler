@@ -3374,6 +3374,7 @@ type MonoGraph
         , lssMemberOrigins : Dict Int MemberOrigin -- for members that are not lambdas
         , lssMemberKinds : Dict Int String -- member id to its interned key, for reports
         , lssBlockedMembers : Dict Int () -- members ABI cloning must not stamp
+        , listCallbacks : Dict Int CallbackStamp -- the callback a List template spec's function parameter can only be (AbiCloning)
         , repr : ReprInfo -- what the representation passes changed (plans/constructor-representation-levels.md)
         }
 
