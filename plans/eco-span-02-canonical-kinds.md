@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-12-03
-remaining: "P7 (typed Debug value lambdas, closure-result conversion removed, AbiCloning printType fix) implemented 2026-12-03; its full gate and heap-validate gate are owed. task-chain workload not added."
+updated: 2026-12-04
+remaining: "task-chain workload not added (full gate and heap-validate GREEN 2026-12-04, /tmp/gate-span05)."
 ---
 
 # eco.span 02: Int, Float and Char always unboxed in containers, callbacks, Tasks and Decoders

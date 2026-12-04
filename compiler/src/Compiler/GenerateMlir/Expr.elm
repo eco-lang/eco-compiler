@@ -5,6 +5,7 @@ module Compiler.GenerateMlir.Expr exposing
     , createDummyValue
     , collectLetBoundNames, addPlaceholderMappings, splitMutualRecGroup
     , lambdaIdToString, paramSplitAdmissible, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
+    , fastRefBaseName
     )
 
 {-| Every function body the MLIR back end emits is made of expressions, and
@@ -88,6 +89,7 @@ rebuilds the tuple after the case.
 
 @docs collectLetBoundNames, addPlaceholderMappings, splitMutualRecGroup
 @docs lambdaIdToString, paramSplitAdmissible, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
+@docs fastRefBaseName
 
 -}
 
@@ -8426,6 +8428,7 @@ generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInf
                 , appArity = appArity
                 , elemParam = elemParam
                 , withElemKind = True
+                , withInKinds = False
                 , result =
                     if folds then
                         FromCallback
@@ -8442,7 +8445,21 @@ generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInf
                 , appArity = appArity
                 , elemParam = Nothing
                 , withElemKind = False
+                , withInKinds = False
                 , result = result
+                }
+
+        -- List.map2-map5 (plans/eco-span-05): the lists, each element's kind in `in_kinds`.
+        list opName cb lists =
+            Just
+                { opName = opName
+                , callback = cb
+                , others = List.map (\l -> ( l, Nothing )) lists
+                , appArity = List.length lists
+                , elemParam = Nothing
+                , withElemKind = False
+                , withInKinds = True
+                , result = Boxed
                 }
 
         accOf acc =
@@ -8491,6 +8508,23 @@ generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInf
 
                     ( "filter", [ cb, str ] ) ->
                         string "eco.string.filter" cb [ ( str, Nothing ) ] 1 Boxed
+
+                    _ ->
+                        Nothing
+
+            else if home == "List" && ctx.ecoConfig.list.chunks then
+                case ( name, pairs ) of
+                    ( "map2", cb :: ((_ :: _ :: []) as lists) ) ->
+                        list "eco.list.map2" cb lists
+
+                    ( "map3", cb :: ((_ :: _ :: _ :: []) as lists) ) ->
+                        list "eco.list.map3" cb lists
+
+                    ( "map4", cb :: ((_ :: _ :: _ :: _ :: []) as lists) ) ->
+                        list "eco.list.map4" cb lists
+
+                    ( "map5", cb :: ((_ :: _ :: _ :: _ :: _ :: []) as lists) ) ->
+                        list "eco.list.map5" cb lists
 
                     _ ->
                         Nothing
@@ -8563,6 +8597,7 @@ generateArrayTemplateOp :
         , appArity : Int
         , elemParam : Maybe Int
         , withElemKind : Bool
+        , withInKinds : Bool
         , result : TemplateResult
         }
     -> List Mono.MonoType
@@ -8676,6 +8711,16 @@ generateArrayTemplateOp ctx argOps sh params ret callInfo =
                         (calleeAttrs
                             ++ (if sh.withElemKind then
                                     [ ( "elem_kind", IntAttr Nothing elemKind ) ]
+
+                                else
+                                    []
+                               )
+                            ++ (if sh.withInKinds then
+                                    [ ( "in_kinds"
+                                      , ArrayAttr (Just I64)
+                                            (List.map (\p -> IntAttr Nothing (Types.mlirTypeToKind (Types.monoTypeToAbi p))) params)
+                                      )
+                                    ]
 
                                 else
                                     []

@@ -161,14 +161,17 @@ inline bool isMarkerName(llvm::StringRef c) { return c.starts_with("__eco_"); }
 inline Final finalView(llvm::StringRef c) {
     if (c == "__eco_alloc_inline")
         return Final::UnlessCovered;
+    // `__eco_alloc_inline_dyn` (plans/eco-span-05 D7) is a checked bump whose slow path may collect, and
+    // capacity hoisting never covers it.
     if (c == "__eco_list_tail_inline" || c == "__eco_sat_begin" ||
-        c == "__eco_sat_end")
+        c == "__eco_sat_end" || c == "__eco_alloc_inline_dyn")
         return Final::Poison;
     if (c == "__eco_value_eq")
         return Final::ValueEq;
     if (c == "__eco_resolve_fwd" || c == "__eco_reresolve_fwd" || c == "__eco_get_tag_inline" ||
         c == "__eco_list_head_inline" || c == "__eco_string_len_inline" ||
         c == "__eco_string_shape_inline" || c == "__eco_string_data_inline" ||
+        c == "__eco_list_node_kind_inline" ||
         c == "__eco_hashed_hash_inline" || c == "__eco_hptr_to_raw" ||
         c == "__eco_slot_to_hptr" || c == "__eco_hptr_to_slot" ||
         isCursorMarker(c) || isScratchHelper(c))

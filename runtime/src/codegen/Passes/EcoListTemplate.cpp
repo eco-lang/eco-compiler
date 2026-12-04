@@ -27,13 +27,8 @@
 //
 // The pass does nothing unless some `func.func` in the module has the
 // `eco.list_chunks` attribute. When one does, it considers every function in
-// the module. It has three rewrites, called Phase 1 to 3 in the code, and runs
-// them in the order 3, 1, 2:
+// the module. It has two rewrites, called Phase 1 and 2 in the code:
 //
-// - Phase 3 replaces each `eco.list.map` with a loop that walks the input,
-//   calls the callback on each element, pushes the result, and ends with
-//   `eco_scratch_finish_fwd`. When `ECO_LIST_MAP_EXPAND` is exactly `0` it
-//   emits a loop that reverses the input and conses the results instead.
 // - Phase 1 rewrites `scf.while` loops that have a cons-accumulator: an
 //   iteration argument that every path through the loop body either passes
 //   on unchanged or extends with prepends, possibly through the results of
@@ -48,10 +43,7 @@
 //   the prepends unchanged, and every call from another function is wrapped
 //   in a mark and an `eco_scratch_finish_fwd`.
 //
-// Phase 3 runs first because its forward loop contains no prepends, so Phase
-// 1 finds nothing to rewrite in it. The loop emitted under
-// `ECO_LIST_MAP_EXPAND=0` does accumulate with `eco.construct.list` in an
-// `scf.while`, and Phase 1 may rewrite it.
+// `eco.list.map` and the other List templates are expanded by EcoSpanTemplate (plans/eco-span-05).
 //
 // The pass declares the runtime functions its rewrites call as private kernel
 // functions. Two read-only scans run in parallel through `eco::forEachChunk`;
@@ -97,8 +89,6 @@ constexpr const char *kPushScalarFn = "eco_scratch_push_scalar";
 constexpr const char *kFinishFn = "eco_scratch_finish";
 // The runtime function that builds the entries above a mark, in push order, in front of a rest.
 constexpr const char *kFinishFwdFn = "eco_scratch_finish_fwd";
-// The kernel function that reverses a list, used by the `ECO_LIST_MAP_EXPAND=0` form of Phase 3.
-constexpr const char *kReverseFn = "Elm_Kernel_List_reverse";
 
 /**
  * Counts of Phase 1 candidates and the reasons they were rejected, printed
@@ -414,15 +404,9 @@ struct EcoListTemplatePass
         BailStats bs;
         bool debug = std::getenv("ECO_LIST_TEMPLATE_DEBUG") != nullptr;
 
-        // Phase 3 runs first: eco.list.map expands into its own loop. The
-        // default expansion pushes directly and carries no cons chain, so the
-        // while-rewriter below leaves it alone; the ECO_LIST_MAP_EXPAND=0
-        // collapse loop may still be rewritten by Phase 1.
-        // One parallel pre-scan finds the functions holding an eco.list.map or an
-        // scf.while, so the serial phases below walk only those, in module order.
-        // A function with a list map is in both lists, since its expansion is a
-        // while loop.
-        SmallVector<func::FuncOp> withMap, withWhile;
+        // One parallel pre-scan finds the functions holding an scf.while, so the serial phases below walk
+        // only those, in module order.
+        SmallVector<func::FuncOp> withWhile;
         {
             SmallVector<func::FuncOp> all;
             for (auto f : m.getBody()->getOps<func::FuncOp>())
@@ -433,23 +417,15 @@ struct EcoListTemplatePass
                               [&](size_t lo, size_t hi) {
                                   for (size_t i = lo; i < hi; ++i)
                                       all[i].walk([&](Operation *op) {
-                                          if (isa<eco::ListMapOp>(op))
-                                              flags[i] |= 1;
-                                          else if (isa<scf::WhileOp>(op))
+                                          if (isa<scf::WhileOp>(op))
                                               flags[i] |= 2;
                                       });
                               });
             for (size_t i = 0; i < all.size(); ++i) {
-                if (flags[i] & 1)
-                    withMap.push_back(all[i]);
                 if (flags[i])
                     withWhile.push_back(all[i]);
             }
         }
-        unsigned mapExpanded = expandListMaps(m, withMap, declsMade);
-        if (debug)
-            fprintf(stderr, "[eco-list-template] mapExpand{expanded=%u}\n",
-                    mapExpanded);
         // Post-order walk: inner loops are transformed before outer ones,
         // which is what keeps nested mark/finish pairs balanced.
         for (func::FuncOp f : withWhile)
@@ -775,307 +751,6 @@ struct EcoListTemplatePass
         // the exit iteration; their post-rewrite value is a placeholder.
         for (unsigned q : qSlots)
             w.getResult(q).replaceAllUsesWith(fin.getResults()[0]);
-    }
-
-    //===------------------------------------------------------------------===//
-    // Phase 3: eco.list.map expansion.
-    //
-    // `eco.list.map` applies a callback to every element of a list. The op's
-    // presence is the front end's permission to apply the callback first element
-    // first; nothing here checks that this is allowed.
-    //
-    // Shape produced (one op -> one loop):
-    //
-    //   %m    = call @eco_scratch_mark()
-    //   %last = scf.while (%cur = %xs) {
-    //             %t = eco.get_tag %cur ; %c = cmpi eq %t, 1   // Cons|ConsChunk
-    //             scf.condition(%c) %cur
-    //           } do {
-    //           ^bb(%cur):
-    //             %x    = eco.project.list_head %cur      // typed per in_kind
-    //             %y    = <callback>                      // direct or generic
-    //             call @eco_scratch_push_{boxed,scalar}(%y[, out_kind])
-    //             %next = eco.project.list_tail %cur
-    //             scf.yield %next
-    //           }
-    //   %nil  = eco.constant Empty
-    //   %r    = call @eco_scratch_finish_fwd(%m, %nil, out_kind)
-    //
-    // The loop carries the list as its only argument, forwards it unchanged
-    // through scf.condition, and steps it with a tail projection. That is the
-    // loop form `EcoListCursor`, later in the pipeline, rewrites to walk a
-    // chunked list without allocating a view per element. Because the scratch
-    // entries are GC roots, the callback may allocate, and a map nested in the
-    // callback balances its own mark and finish. This pass runs before
-    // `EcoGCPrepare`, so the list being walked is an ordinary SSA value across
-    // the callback call.
-    //===------------------------------------------------------------------===//
-
-    // Returns false when `ECO_LIST_MAP_EXPAND` is exactly `0`, which selects the
-    // order-preserving collapse; any other value, or none, selects the forward
-    // loop.
-    static bool mapExpandEnabled() {
-        const char *e = ::getenv("ECO_LIST_MAP_EXPAND");
-        if (!e || !*e)
-            return true;
-        return !(e[0] == '0' && e[1] == '\0');
-    }
-
-    // Returns the entry block of `r`, creating it with arguments of types
-    // `argTys` if `r` has no block. `scf::WhileOp`'s builders differ on whether
-    // they create the region blocks, so this asks the region.
-    static Block *ensureRegionBlock(OpBuilder &b, Region &r,
-                                    ArrayRef<Type> argTys, Location loc) {
-        if (!r.empty())
-            return &r.front();
-        SmallVector<Location, 4> locs(argTys.size(), loc);
-        return b.createBlock(&r, r.end(), argTys, locs);
-    }
-
-    // Returns the SSA type of a list head with element kind `kind`: `i64`,
-    // `f64` or `i16` for 1, 2 or 3, and `!eco.value` for any other value
-    // (REP_BOUNDARY_001).
-    static Type headTypeForKind(MLIRContext *ctx, int64_t kind) {
-        switch (kind) {
-            case 1: return IntegerType::get(ctx, 64);
-            case 2: return Float64Type::get(ctx);
-            case 3: return eco::getEcoCharType(ctx);
-            default: return eco::ValueType::get(ctx);
-        }
-    }
-
-    // Emits at `b` the push of `y`, a callback result: a boxed push for an
-    // `!eco.value`, and otherwise a scalar push of `y` widened to a 64-bit
-    // pattern (an `f64` bitcast, an `i16` zero-extended) with kind `outKind`.
-    void emitPush(OpBuilder &b, Location loc, MLIRContext *ctx, Value y,
-                  int64_t outKind) {
-        Type i64 = IntegerType::get(ctx, 64);
-        if (isa<eco::ValueType>(y.getType())) {
-            eco::CallOp::create(b, loc, TypeRange{}, ValueRange{y},
-                                  FlatSymbolRefAttr::get(ctx, kPushBoxedFn),
-                                  nullptr, nullptr);
-            return;
-        }
-        Value bits = y;
-        if (y.getType().isF64())
-            bits = arith::BitcastOp::create(b, loc, i64, y);
-        else if (eco::isEcoCharType(y.getType()))
-            bits = arith::ExtUIOp::create(b, loc, i64, y);
-        Value kc = arith::ConstantOp::create(b, loc, b.getI64IntegerAttr(outKind));
-        eco::CallOp::create(b, loc, TypeRange{}, ValueRange{bits, kc},
-                              FlatSymbolRefAttr::get(ctx, kPushScalarFn),
-                              nullptr, nullptr);
-    }
-
-    // Emits at `b` the call of `op`'s callback on element `x`, returning a
-    // result of type `resultTy`.
-    //
-    // When `op` names a callee the call is direct, with the captures followed by
-    // `x` and no closure argument; such a call can later be marked gc-leaf when
-    // the callee allocates nothing (CGEN_072). Otherwise it is a saturated call
-    // of the closure value `op.getCallback()` on `x`.
-    Value emitCallback(OpBuilder &b, Location loc, MLIRContext *ctx,
-                       eco::ListMapOp op, Value x, Type resultTy) {
-        if (auto callee = op.getCalleeAttr()) {
-            SmallVector<Value, 4> args(op.getCaptures().begin(),
-                                       op.getCaptures().end());
-            args.push_back(x);
-            auto call = eco::CallOp::create(b, loc, TypeRange{resultTy}, args,
-                                              callee, nullptr, nullptr);
-            return call.getResults()[0];
-        }
-        // Generic arm: saturated indirect call through the closure value.
-        auto call = eco::CallOp::create(b,
-            loc, TypeRange{resultTy}, ValueRange{op.getCallback(), x},
-            /*callee=*/nullptr, /*musttail=*/nullptr,
-            /*remaining_arity=*/b.getI64IntegerAttr(1));
-        return call.getResults()[0];
-    }
-
-    // Emits at `b` the forward map loop over `input` shown above: each element
-    // is passed to `op`'s callback and the result pushed. The mark and the
-    // finish are emitted by the caller.
-    void emitForwardLoop(OpBuilder &b, Location loc, MLIRContext *ctx,
-                         eco::ListMapOp op, Value input, Type resultTy) {
-        Type value = eco::ValueType::get(ctx);
-        Type i32 = IntegerType::get(ctx, 32);
-
-        auto whileOp = scf::WhileOp::create(b, loc, TypeRange{value},
-                                              ValueRange{input});
-
-        // Before region: non-empty test, forwarding the cursor unchanged.
-        {
-            OpBuilder::InsertionGuard guard(b);
-            Block *before =
-                ensureRegionBlock(b, whileOp.getBefore(), {value}, loc);
-            b.setInsertionPointToEnd(before);
-            Value cur = before->getArgument(0);
-            Value tag = eco::GetTagOp::create(b, loc, i32, cur);
-            // eco_get_tag gives the list Cons tag 1 for both a cell and a chunk
-            // (RuntimeExports.cpp), and the empty list is the Empty constant, whose
-            // tag is not 1.
-            Value one = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(1));
-            Value nonEmpty = arith::CmpIOp::create(b,
-                loc, arith::CmpIPredicate::eq, tag, one);
-            scf::ConditionOp::create(b, loc, nonEmpty, ValueRange{cur});
-        }
-
-        // After region: project, apply, push, step.
-        {
-            OpBuilder::InsertionGuard guard(b);
-            Block *after =
-                ensureRegionBlock(b, whileOp.getAfter(), {value}, loc);
-            b.setInsertionPointToEnd(after);
-            Value cur = after->getArgument(0);
-            Type headTy = headTypeForKind(ctx, op.getInKind());
-            Value x = eco::ListHeadOp::create(b, loc, headTy, cur);
-            Value y = emitCallback(b, loc, ctx, op, x, resultTy);
-            emitPush(b, loc, ctx, y, op.getOutKind());
-            Value next = eco::ListTailOp::create(b, loc, value, cur);
-            scf::YieldOp::create(b, loc, ValueRange{next});
-        }
-    }
-
-    // Emits at `b` the `ECO_LIST_MAP_EXPAND=0` form of `op` and returns the
-    // resulting list: `Elm_Kernel_List_reverse` of the input, then a loop that
-    // conses the callback's result for each element of the reversed list onto
-    // an accumulator that starts empty.
-    //
-    // The callback is therefore applied last element first, and the result is
-    // in the input's order. The input is copied once by the reversal.
-    Value emitOrderPreservingCollapse(OpBuilder &b, Location loc,
-                                      MLIRContext *ctx, eco::ListMapOp op,
-                                      Type resultTy) {
-        Type value = eco::ValueType::get(ctx);
-        Type i32 = IntegerType::get(ctx, 32);
-        Type i64 = IntegerType::get(ctx, 64);
-
-        Value reversed =
-            eco::CallOp::create(b,
-                 loc, TypeRange{value}, ValueRange{op.getInput()},
-                 FlatSymbolRefAttr::get(ctx, kReverseFn), nullptr, nullptr)
-                .getResults()[0];
-
-        // Walk the reversed spine, consing each result onto the accumulator.
-        // Cons order over a reversed input reproduces the forward result.
-        Value nil = eco::ConstantOp::create(b, loc, value,
-                                              eco::ConstantKind::Empty);
-        auto whileOp = scf::WhileOp::create(b, loc, TypeRange{value, value},
-                                              ValueRange{reversed, nil});
-        {
-            OpBuilder::InsertionGuard guard(b);
-            Block *before = ensureRegionBlock(b, whileOp.getBefore(),
-                                              {value, value}, loc);
-            b.setInsertionPointToEnd(before);
-            Value cur = before->getArgument(0);
-            Value acc = before->getArgument(1);
-            Value tag = eco::GetTagOp::create(b, loc, i32, cur);
-            Value one = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(1));
-            Value nonEmpty = arith::CmpIOp::create(b,
-                loc, arith::CmpIPredicate::eq, tag, one);
-            scf::ConditionOp::create(b, loc, nonEmpty, ValueRange{cur, acc});
-        }
-        {
-            OpBuilder::InsertionGuard guard(b);
-            Block *after = ensureRegionBlock(b, whileOp.getAfter(),
-                                             {value, value}, loc);
-            b.setInsertionPointToEnd(after);
-            Value cur = after->getArgument(0);
-            Value acc = after->getArgument(1);
-            Type headTy = headTypeForKind(ctx, op.getInKind());
-            Value x = eco::ListHeadOp::create(b, loc, headTy, cur);
-            Value y = emitCallback(b, loc, ctx, op, x, resultTy);
-            Value newAcc = eco::ListConstructOp::create(b,
-                loc, value, y, acc,
-                /*head_unboxed=*/!isa<eco::ValueType>(y.getType()),
-                /*head_kind=*/op.getOutKind());
-            Value next = eco::ListTailOp::create(b, loc, value, cur);
-            scf::YieldOp::create(b, loc, ValueRange{next, newAcc});
-        }
-        (void)i64;
-        return whileOp.getResult(1);
-    }
-
-    // Expands every `eco.list.map` in the functions `fns` of `m`, declaring the
-    // runtime functions the chosen form needs, and returns how many it
-    // expanded. `declsMade` records whether the shared runtime declarations
-    // have been added.
-    unsigned expandListMaps(ModuleOp m, ArrayRef<func::FuncOp> fns,
-                            bool &declsMade) {
-        SmallVector<eco::ListMapOp, 16> ops;
-        for (func::FuncOp f : fns)
-            f.walk([&](eco::ListMapOp op) { ops.push_back(op); });
-        if (ops.empty())
-            return 0;
-
-        MLIRContext *ctx = m.getContext();
-        Type i64 = IntegerType::get(ctx, 64);
-        Type value = eco::ValueType::get(ctx);
-        bool forward = mapExpandEnabled();
-
-        if (forward) {
-            if (!declsMade) {
-                declsMade = true;
-                ensureDecl(m, kMarkFn, FunctionType::get(ctx, {}, {i64}), {},
-                           {"i64"});
-                ensureDecl(m, kPushBoxedFn,
-                           FunctionType::get(ctx, {value}, {}), {"value"}, {});
-                ensureDecl(m, kPushScalarFn,
-                           FunctionType::get(ctx, {i64, i64}, {}),
-                           {"i64", "i64"}, {});
-                ensureDecl(m, kFinishFn,
-                           FunctionType::get(ctx, {i64, value, i64}, {value}),
-                           {"i64", "value", "i64"}, {"value"});
-            } else {
-                ensureDecl(m, kMarkFn, FunctionType::get(ctx, {}, {i64}), {},
-                           {"i64"});
-                ensureDecl(m, kPushBoxedFn,
-                           FunctionType::get(ctx, {value}, {}), {"value"}, {});
-                ensureDecl(m, kPushScalarFn,
-                           FunctionType::get(ctx, {i64, i64}, {}),
-                           {"i64", "i64"}, {});
-            }
-            ensureDecl(m, kFinishFwdFn,
-                       FunctionType::get(ctx, {i64, value, i64}, {value}),
-                       {"i64", "value", "i64"}, {"value"});
-        } else {
-            ensureDecl(m, kReverseFn, FunctionType::get(ctx, {value}, {value}),
-                       {"value"}, {"value"});
-        }
-
-        for (eco::ListMapOp op : ops) {
-            OpBuilder b(op);
-            Location loc = op.getLoc();
-            // The callback's result type, the push kind and the finish kind all
-            // come from out_kind, so they cannot disagree.
-            Type resultTy = headTypeForKind(ctx, op.getOutKind());
-
-            Value replacement;
-            if (forward) {
-                auto mark = eco::CallOp::create(b,
-                    loc, TypeRange{i64}, ValueRange{},
-                    FlatSymbolRefAttr::get(ctx, kMarkFn), nullptr, nullptr);
-                emitForwardLoop(b, loc, ctx, op, op.getInput(), resultTy);
-                Value nil = eco::ConstantOp::create(b, loc, value,
-                                                      eco::ConstantKind::Empty);
-                Value kc = arith::ConstantOp::create(b,
-                    loc, b.getI64IntegerAttr(op.getOutKind()));
-                replacement =
-                    eco::CallOp::create(b,
-                         loc, TypeRange{value},
-                         ValueRange{mark.getResults()[0], nil, kc},
-                         FlatSymbolRefAttr::get(ctx, kFinishFwdFn), nullptr,
-                         nullptr)
-                        .getResults()[0];
-            } else {
-                replacement =
-                    emitOrderPreservingCollapse(b, loc, ctx, op, resultTy);
-            }
-
-            op.getResult().replaceAllUsesWith(replacement);
-            op.erase();
-        }
-        return static_cast<unsigned>(ops.size());
     }
 
     //===------------------------------------------------------------------===//

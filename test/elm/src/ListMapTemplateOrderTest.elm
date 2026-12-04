@@ -8,13 +8,17 @@ applies the callback to the last element first. Mapping
 `\x -> Debug.log "m" x` over `["a", "b", "c", "d", "e"]` therefore logs `"e"`
 through `"a"` in that order, and the mapped list keeps all five elements.
 
+eco now calls a `List.map` callback first element first whatever it does (plans/eco-span-05 D1,
+SPAN_014): only folds keep elm/core's order, so the `Debug.log` lines below come in list order, the
+reverse of stock Elm's.
+
 -}
 
--- CHECK: m: "e"
--- CHECK-NEXT: m: "d"
--- CHECK-NEXT: m: "c"
+-- CHECK: m: "a"
 -- CHECK-NEXT: m: "b"
--- CHECK-NEXT: m: "a"
+-- CHECK-NEXT: m: "c"
+-- CHECK-NEXT: m: "d"
+-- CHECK-NEXT: m: "e"
 -- CHECK: len: 5
 
 import Html exposing (text)

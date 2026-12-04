@@ -54,7 +54,11 @@ import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Runtime.CtorTag as CtorTag
-import Compiler.MonoOpt.MapTemplate as MapTemplate
+import Compiler.Core.Index as Index
+import Compiler.GenerateMlir.Patterns as Patterns
+import Compiler.IR.Canonical as Can
+import Compiler.IR.DecisionTree.Test as Test
+import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Dict
 import Hash
 import Kv
@@ -411,107 +415,10 @@ managerModuleName (ModuleName.Canonical _ modName) =
 -- ====== LIST COMBINATOR SHUNTS (chunked lists) ======
 
 
-{-| The elm/core `List` functions a shunt may replace, each with the number of
-parameters its specialization must take. Each is replaced by a call to the
-`List` kernel function of the same name.
--}
-listShuntKernels : Dict.Dict Name.Name Int
-listShuntKernels =
-    Dict.fromList
-        [ ( "reverse", 1 )
-        , ( "append", 2 )
-        , ( "concat", 1 )
-        , ( "take", 2 )
-        , ( "drop", 2 )
-        ]
-
-
-{-| Returns `node` with its body replaced by a direct kernel call, when chunked
-lists are enabled and `specId` is a specialization of one of the
-`listShuntKernels` functions of elm/core's `List` module. The function is
-recognised by the registry's key for `specId`, so a program's own function of
-the same name is never rewritten. Otherwise, and for any node `listShuntNode`
-declines, `node` is returned unchanged.
--}
-listChunksShunt : Ctx.Context -> Mono.SpecId -> Mono.MonoNode -> Mono.MonoNode
-listChunksShunt ctx specId node =
-    if not ctx.ecoConfig.list.chunks then
-        node
-
-    else
-        case Registry.lookupSpecKey specId ctx.registry of
-            Just ( Mono.Global (ModuleName.Canonical pkg "List") name, _ ) ->
-                if pkg == Pkg.core then
-                    case Dict.get name listShuntKernels of
-                        Just arity ->
-                            listShuntNode name arity node
-
-                        Nothing ->
-                            node
-
-                else
-                    node
-
-            _ ->
-                node
-
-
-{-| Returns `node` with its body replaced by a call to the `List` kernel
-`kernelName`, when `node` is a `MonoDefine` of a closure with no captures and
-exactly `arity` parameters, and `node` unchanged otherwise. A tail-recursive
-node is never rewritten.
--}
-listShuntNode : Name.Name -> Int -> Mono.MonoNode -> Mono.MonoNode
-listShuntNode kernelName arity node =
-    case node of
-        Mono.MonoDefine (Mono.MonoClosure ci body ct) nt ->
-            if List.isEmpty ci.captures && List.length ci.params == arity then
-                Mono.MonoDefine
-                    (Mono.MonoClosure ci
-                        (listShuntCall kernelName ci.params (Mono.typeOf body))
-                        ct
-                    )
-                    nt
-
-            else
-                node
-
-        _ ->
-            node
-
-
-{-| Builds a saturated call of the `List` kernel `kernelName` on `params`,
-returning `resultTy`. The call kind is `CallDirectFlat`, so each argument is
-passed at the ABI of its own type; an `Int` argument, for example, is passed
-unboxed.
--}
-listShuntCall : Name.Name -> List ( Name.Name, Mono.MonoType ) -> Mono.MonoType -> Mono.MonoExpr
-listShuntCall kernelName params resultTy =
-    let
-        kernelTy : Mono.MonoType
-        kernelTy =
-            Mono.mFunction Mono.topSynth (List.map Tuple.second params) resultTy
-
-        defaultInfo : Mono.CallInfo
-        defaultInfo =
-            Mono.defaultCallInfo
-
-        callInfo : Mono.CallInfo
-        callInfo =
-            { defaultInfo | callKind = Mono.CallDirectFlat }
-    in
-    Mono.MonoCall A.zero
-        (Mono.MonoVarKernel A.zero "Elm" "List" kernelName kernelTy)
-        (List.map (\( n, pt ) -> Mono.MonoVarLocal n pt) params)
-        resultTy
-        callInfo
-
-
-
 -- ====== GENERATE NODE ======
 
 
-{-| Builds the ops for the node `specId`, after applying the list shunt.
+{-| Builds the ops for the node `specId`.
 
 Most nodes give one function. A promoted function gives a worker and a shim,
 and a memoised thunk gives its CAF slot and the thunk.
@@ -535,7 +442,7 @@ generateNode ctx specId node =
             generateNodeInner { ctx | currentFuncName = funcName }
                 funcName
                 specId
-                (listChunksShunt ctx specId node)
+                node
 
         ( ops, dirtyCtx ) =
             case Kv.get specId ctx.hashedPromoted of
@@ -627,9 +534,11 @@ generateNodeInner : Ctx.Context -> String -> Mono.SpecId -> Mono.MonoNode -> ( L
 generateNodeInner ctx funcName specId node =
     case node of
         Mono.MonoDefine expr monoType ->
-            case ( MapTemplate.lookup specId ctx.mapTemplates, expr ) of
+            case ( listTemplateOf ctx specId, expr ) of
                 ( Just info, Mono.MonoClosure closureInfo _ _ ) ->
-                    case generateMapTemplateBody ctx funcName info closureInfo monoType of
+                    -- The original body is still generated, and its ops dropped, so that the lambdas nested in it
+                    -- are emitted: specs it alone called may still be emitted and refer to them.
+                    case generateListTemplateBody (Tuple.second (generateDefine ctx funcName True expr monoType Nothing Nothing)) funcName info closureInfo.params monoType of
                         Just result ->
                             result
 
@@ -640,7 +549,17 @@ generateNodeInner ctx funcName specId node =
                     generateDefine ctx funcName True expr monoType (Kv.get specId ctx.sretPromoted) (Dict.get specId ctx.psplitPromoted)
 
         Mono.MonoTailFunc params expr monoType ->
-            generateTailFunc ctx funcName params expr monoType (Kv.get specId ctx.sretPromoted)
+            case listTemplateOf ctx specId of
+                Just info ->
+                    case generateListTemplateBody (Tuple.second (generateTailFunc ctx funcName params expr monoType Nothing)) funcName info params monoType of
+                        Just result ->
+                            result
+
+                        Nothing ->
+                            generateTailFunc ctx funcName params expr monoType (Kv.get specId ctx.sretPromoted)
+
+                Nothing ->
+                    generateTailFunc ctx funcName params expr monoType (Kv.get specId ctx.sretPromoted)
 
         Mono.MonoCtor home ctorShape monoType ->
             let
@@ -886,165 +805,336 @@ generateClosureFunc ctx funcName closureInfo body monoType maybeSret maybePsplit
             generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sretInfo
 
 
-{-| Builds the function `funcName` of a licensed `List.map` specialization as
-one `eco.list.map` op over the list and the callback, in place of the body.
-Returns `Nothing` when the closure does not have exactly two parameters, the
-callback and then the list.
-
-The callback's captures, whose types the licence `info` records, are projected
-out of the callback once, before the op, and passed to it as operands. The op
-names the callee function in its `callee` attribute: the lambda's own name when
-it has no captures and its `$cap` fast clone when it has some, or the function
-of a specialization. A callback the licence calls generically gets no `callee`
-attribute.
-
+{-| The List template of `specId` (plans/eco-span-05 D6), unless its function was promoted to a `$sret` or
+parameter-split form, whose callers expect that form.
 -}
-generateMapTemplateBody : Ctx.Context -> String -> MapTemplate.Info -> Mono.ClosureInfo -> Mono.MonoType -> Maybe ( List MlirOp, Ctx.Context )
-generateMapTemplateBody ctx funcName info closureInfo monoType =
-    case closureInfo.params of
-        [ ( callbackName, callbackMonoTy ), ( listName, listMonoTy ) ] ->
+listTemplateOf : Ctx.Context -> Mono.SpecId -> Maybe ListTemplate.Info
+listTemplateOf ctx specId =
+    case ListTemplate.lookup specId ctx.listTemplates of
+        Just info ->
+            if Kv.get specId ctx.sretPromoted == Nothing && Dict.get specId ctx.psplitPromoted == Nothing then
+                Just info
+
+            else
+                Nothing
+
+        Nothing ->
+            Nothing
+
+
+{-| The function `funcName` whose body is one `eco.list.*` template op over its parameters `params`
+(plans/eco-span-05 D6), or `Nothing` when the parameters are not the op's shape.
+
+A callback op names the callee the stamp gives (its captures projected out of the closure first), or applies
+the closure when there is none. `filterMap`'s op carries the regions that test the callback's `Maybe` and
+read its payload, made with the pattern code (`Patterns`), which knows how the `Maybe` is represented.
+-}
+generateListTemplateBody : Ctx.Context -> String -> ListTemplate.Info -> List ( Name.Name, Mono.MonoType ) -> Mono.MonoType -> Maybe ( List MlirOp, Ctx.Context )
+generateListTemplateBody ctx funcName info params monoType =
+    let
+        argPairs : List ( String, MlirType )
+        argPairs =
+            List.map (\( name, ty ) -> ( "%" ++ name, Types.monoTypeToAbi ty )) params
+
+        resultMonoType : Mono.MonoType
+        resultMonoType =
+            Ctx.residualResultType (List.length params) monoType
+
+        returnType : MlirType
+        returnType =
+            Types.monoTypeToAbi resultMonoType
+
+        ctx0 : Ctx.Context
+        ctx0 =
+            { ctx | nextVar = List.length params + 2, varMappings = Dict.empty }
+
+        arg : Int -> ( String, MlirType )
+        arg i =
+            List.drop i argPairs |> List.head |> Maybe.withDefault ( "%_", Types.ecoValue )
+
+        ( calleeAttrs, captureTypes ) =
+            case info.callee of
+                Just (Mono.CallbackLambda lambdaId maybeSpec caps) ->
+                    ( [ ( "callee"
+                        , SymbolRefAttr
+                            (if List.isEmpty caps then
+                                Expr.fastRefBaseName ctx ( lambdaId, maybeSpec )
+
+                             else
+                                Expr.fastRefBaseName ctx ( lambdaId, maybeSpec ) ++ "$cap"
+                            )
+                        )
+                      ]
+                    , List.map Types.monoTypeToAbi caps
+                    )
+
+                Just (Mono.CallbackSpec calleeSpecId) ->
+                    ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx.registry calleeSpecId) ) ], [] )
+
+                Nothing ->
+                    ( [], [] )
+
+        projectCaptures : Ctx.Context -> ( List MlirOp, List ( String, MlirType ), Ctx.Context )
+        projectCaptures c0 =
             let
-                argPairs : List ( String, MlirType )
-                argPairs =
-                    [ ( "%" ++ callbackName, Types.monoTypeToAbi callbackMonoTy )
-                    , ( "%" ++ listName, Types.monoTypeToAbi listMonoTy )
-                    ]
-
-                extractedReturnType : Mono.MonoType
-                extractedReturnType =
-                    Ctx.closureResultType monoType
-
-                returnType : MlirType
-                returnType =
-                    Types.monoTypeToAbi extractedReturnType
-
-                ctx0 : Ctx.Context
-                ctx0 =
-                    { ctx | nextVar = 2, varMappings = Dict.empty }
-
-                captureAbiTypes : List MlirType
-                captureAbiTypes =
-                    case info.callee of
-                        MapTemplate.CalleeLambda _ captureTypes ->
-                            List.map Types.monoTypeToAbi captureTypes
-
-                        MapTemplate.CalleeSpec _ ->
-                            []
-
-                        MapTemplate.CalleeGeneric ->
-                            []
-
-                ( projectOpsRev, captureVarsRev, ctxProj ) =
+                ( opsRev, varsRev, c1 ) =
                     List.foldl
-                        (\( idx, capMlirTy ) ( accOps, accVars, accCtx ) ->
+                        (\( idx, capTy ) ( accOps, accVars, c ) ->
                             let
-                                ( capVar, ctxA ) =
-                                    Ctx.freshVar accCtx
+                                ( capVar, cA ) =
+                                    Ctx.freshVar c
 
-                                ( ctxB, projectOp ) =
-                                    Ops.mlirOp ctxA "eco.project.closure"
-                                        |> Ops.opBuilder.withOperands [ "%" ++ callbackName ]
-                                        |> Ops.opBuilder.withResults [ ( capVar, capMlirTy ) ]
+                                ( cB, projectOp ) =
+                                    Ops.mlirOp cA "eco.project.closure"
+                                        |> Ops.opBuilder.withOperands [ Tuple.first (arg 0) ]
+                                        |> Ops.opBuilder.withResults [ ( capVar, capTy ) ]
                                         |> Ops.opBuilder.withAttrs
                                             (Dict.fromList
                                                 [ ( "index", IntAttr Nothing idx )
-                                                , ( "is_unboxed"
-                                                  , BoolAttr (not (Types.isEcoValueType capMlirTy))
-                                                  )
+                                                , ( "is_unboxed", BoolAttr (not (Types.isEcoValueType capTy)) )
                                                 ]
                                             )
                                         |> Ops.opBuilder.build
                             in
-                            ( projectOp :: accOps, ( capVar, capMlirTy ) :: accVars, ctxB )
+                            ( projectOp :: accOps, ( capVar, capTy ) :: accVars, cB )
                         )
+                        ( [], [], c0 )
+                        (List.indexedMap Tuple.pair captureTypes)
+            in
+            ( List.reverse opsRev, List.reverse varsRev, c1 )
+
+        kinds : List Int -> MlirAttr
+        kinds ks =
+            ArrayAttr (Just I64) (List.map (IntAttr Nothing) ks)
+
+        -- One op over `operands` (with the captures after them for a callback op), giving `resTy`.
+        emit : String -> List ( String, MlirType ) -> MlirType -> List ( String, MlirAttr ) -> Bool -> List MlirRegion -> Maybe ( List MlirOp, Ctx.Context )
+        emit opName operands resTy attrs withCallback regions =
+            let
+                ( projOps, captureVars, ctxP ) =
+                    if withCallback then
+                        projectCaptures ctx0
+
+                    else
                         ( [], [], ctx0 )
-                        (List.indexedMap Tuple.pair captureAbiTypes)
 
-                captureVars : List ( String, MlirType )
-                captureVars =
-                    List.reverse captureVarsRev
+                allOperands =
+                    operands ++ captureVars
 
-                calleeSymbol : String
-                calleeSymbol =
-                    case info.callee of
-                        MapTemplate.CalleeLambda lambdaId captureTypes ->
-                            if List.isEmpty captureTypes then
-                                Expr.lambdaIdToString lambdaId
+                ( resultVar, ctxR ) =
+                    Ctx.freshVar ctxP
 
-                            else
-                                Expr.lambdaIdToString lambdaId ++ "$cap"
-
-                        MapTemplate.CalleeSpec calleeSpecId ->
-                            specIdToFuncName ctx.registry calleeSpecId
-
-                        MapTemplate.CalleeGeneric ->
-                            -- Unused: calleeAttrs omits the attribute.
-                            ""
-
-                -- The op's verifier accepts a missing callee only with no captures.
-                calleeAttrs : List ( String, MlirAttr )
-                calleeAttrs =
-                    case info.callee of
-                        MapTemplate.CalleeGeneric ->
-                            []
-
-                        _ ->
-                            [ ( "callee", SymbolRefAttr calleeSymbol ) ]
-
-                ( resultVar, ctxRes ) =
-                    Ctx.freshVar ctxProj
-
-                ( ctxOp, mapOp ) =
-                    Ops.mlirOp ctxRes "eco.list.map"
-                        |> Ops.opBuilder.withOperands
-                            (("%" ++ listName)
-                                :: ("%" ++ callbackName)
-                                :: List.map Tuple.first captureVars
-                            )
-                        |> Ops.opBuilder.withResults [ ( resultVar, Types.ecoValue ) ]
+                ( ctxOp, theOp ) =
+                    Ops.mlirOp ctxR opName
+                        |> Ops.opBuilder.withOperands (List.map Tuple.first allOperands)
+                        |> Ops.opBuilder.withResults [ ( resultVar, resTy ) ]
                         |> Ops.opBuilder.withAttrs
                             (Dict.fromList
-                                (calleeAttrs
-                                    ++ [ ( "in_kind", IntAttr Nothing info.inKind )
-                                       , ( "out_kind", IntAttr Nothing info.outKind )
-                                       , ( "_operand_types"
-                                         , ArrayAttr Nothing
-                                            (List.map TypeAttr
-                                                (Types.ecoValue
-                                                    :: Types.ecoValue
-                                                    :: List.map Tuple.second captureVars
-                                                )
-                                            )
-                                         )
-                                       ]
+                                (attrs
+                                    ++ (if withCallback then
+                                            calleeAttrs
+
+                                        else
+                                            []
+                                       )
+                                    ++ [ ( "_operand_types", ArrayAttr Nothing (List.map (TypeAttr << Tuple.second) allOperands) ) ]
                                 )
                             )
+                        |> Ops.opBuilder.withRegions regions
                         |> Ops.opBuilder.build
 
                 ( coerceOps, finalVar, ctxCoerce ) =
-                    Expr.coerceResultToType ctxOp resultVar Types.ecoValue returnType
+                    Expr.coerceResultToType ctxOp resultVar resTy returnType
 
                 ( ctxRet, returnOp ) =
                     Ops.ecoReturn ctxCoerce finalVar returnType
 
-                region : MlirRegion
-                region =
-                    Ops.mkRegion argPairs
-                        (List.reverse projectOpsRev ++ [ mapOp ] ++ coerceOps)
-                        returnOp
-
                 ( ctxFunc, funcOp ) =
-                    Ops.funcFunc ctxRet funcName argPairs returnType region
-
-                funcOpWithLogical =
-                    LogicalTypes.addLogicalTypesAttr
-                        ctxFunc.ecoConfig.logicalTypes.customMaxFields
-                        ctxFunc.typeRegistry.ctorShapes
-                        [ callbackMonoTy, listMonoTy ]
-                        extractedReturnType
-                        funcOp
+                    Ops.funcFunc ctxRet funcName argPairs returnType (Ops.mkRegion argPairs (projOps ++ [ theOp ] ++ coerceOps) returnOp)
             in
-            Just ( [ funcOpWithLogical ], ctxFunc )
+            Just
+                ( [ LogicalTypes.addLogicalTypesAttr ctxFunc.ecoConfig.logicalTypes.customMaxFields
+                        ctxFunc.typeRegistry.ctorShapes
+                        (List.map Tuple.second params)
+                        resultMonoType
+                        funcOp
+                  ]
+                , ctxFunc
+                )
+
+        callbackAttrs : List ( String, MlirAttr )
+        callbackAttrs =
+            [ ( "in_kinds", kinds [ info.elemKind ] ), ( "result_kind", IntAttr Nothing info.resultKind ) ]
+
+        kindAttr : List ( String, MlirAttr )
+        kindAttr =
+            [ ( "kind", IntAttr Nothing info.elemKind ) ]
+    in
+    case ( info.op, argPairs ) of
+        ( ListTemplate.TMap, [ f, xs ] ) ->
+            emit "eco.list.map" [ f, xs ] Types.ecoValue callbackAttrs True []
+
+        ( ListTemplate.TIndexedMap, [ f, xs ] ) ->
+            emit "eco.list.indexed_map" [ f, xs ] Types.ecoValue callbackAttrs True []
+
+        ( ListTemplate.TFilter, [ f, xs ] ) ->
+            emit "eco.list.filter" [ f, xs ] Types.ecoValue callbackAttrs True []
+
+        ( ListTemplate.TFilterMap, [ f, xs ] ) ->
+            case filterMapRegions ctx0 params info.resultKind of
+                Just regions ->
+                    emit "eco.list.filter_map" [ f, xs ] Types.ecoValue callbackAttrs True regions
+
+                Nothing ->
+                    Nothing
+
+        ( ListTemplate.TFoldl, [ f, acc, xs ] ) ->
+            emit "eco.list.foldl" [ f, acc, xs ] (Tuple.second acc) callbackAttrs True []
+
+        ( ListTemplate.TFoldr, [ f, acc, xs ] ) ->
+            emit "eco.list.foldr" [ f, acc, xs ] (Tuple.second acc) callbackAttrs True []
+
+        ( ListTemplate.TLength, [ xs ] ) ->
+            emit "eco.list.length" [ xs ] I64 [] False []
+
+        ( ListTemplate.TReverse, [ xs ] ) ->
+            emit "eco.list.reverse" [ xs ] Types.ecoValue kindAttr False []
+
+        ( ListTemplate.TAppend, [ xs, ys ] ) ->
+            emit "eco.list.append" [ xs, ys ] Types.ecoValue kindAttr False []
+
+        ( ListTemplate.TConcat, [ xss ] ) ->
+            emit "eco.list.concat" [ xss ] Types.ecoValue kindAttr False []
+
+        ( ListTemplate.TTake, [ n, xs ] ) ->
+            emit "eco.list.take" [ n, xs ] Types.ecoValue kindAttr False []
+
+        ( ListTemplate.TDrop, [ n, xs ] ) ->
+            emit "eco.list.drop" [ n, xs ] Types.ecoValue kindAttr False []
+
+        _ ->
+            Nothing
+
+
+{-| The `is_just` and `payload` regions of `filterMap`'s op: each takes the callback's result, a `Maybe`,
+and yields whether it is a `Just` (as the pattern code tests the `Nothing` constructor) and its field, of
+slot kind `payloadKind`. A nullable `Maybe` (MONO_033) is its field itself, and `Nothing` its null word.
+-}
+filterMapRegions : Ctx.Context -> List ( Name.Name, Mono.MonoType ) -> Int -> Maybe (List MlirRegion)
+filterMapRegions ctx params payloadKind =
+    case params of
+        ( _, Mono.MFunction _ _ maybeTyH ) :: _ ->
+            let
+                maybeTy =
+                    Hash.value maybeTyH
+
+                rootName =
+                    "_eco_fm"
+
+                rootVar =
+                    "%_eco_fm"
+
+                ctxR =
+                    Ctx.addVarMapping rootName rootVar Types.ecoValue ctx
+
+                payloadTy =
+                    case maybeTy of
+                        Mono.MCustom _ _ (t :: _) ->
+                            Just (Hash.value t)
+
+                        _ ->
+                            Nothing
+
+                yieldOf c v ty =
+                    Ops.mlirOp c "eco.list.unwrap_yield"
+                        |> Ops.opBuilder.withOperands [ v ]
+                        |> Ops.opBuilder.withAttrs (Dict.fromList [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr ty ] ) ])
+                        |> Ops.opBuilder.isTerminator True
+                        |> Ops.opBuilder.build
+            in
+            case payloadTy of
+                Nothing ->
+                    Nothing
+
+                Just pTy ->
+                    let
+                        pMlir =
+                            Types.monoTypeToAbi pTy
+                    in
+                    if Types.mlirTypeToKind pMlir /= payloadKind then
+                        Nothing
+
+                    else
+                        case Ctx.nullableInfo ctxR maybeTy of
+                            Just nullInfo ->
+                                let
+                                    ( isWordVar, c1 ) =
+                                        Ctx.freshVar ctxR
+
+                                    ( c2, isWordOp ) =
+                                        Ops.ecoIsWord c1 isWordVar rootVar nullInfo.nullWord
+
+                                    ( trueVar, c3 ) =
+                                        Ctx.freshVar c2
+
+                                    ( c4, trueOp ) =
+                                        Ops.arithConstantBool c3 trueVar True
+
+                                    ( isJustVar, c5 ) =
+                                        Ctx.freshVar c4
+
+                                    ( c6, xorOp ) =
+                                        Ops.ecoBinaryOp c5 "arith.xori" isJustVar ( isWordVar, I1 ) ( trueVar, I1 ) I1
+
+                                    ( c7, y1 ) =
+                                        yieldOf c6 isJustVar I1
+
+                                    ( coerceOps, pv, c8 ) =
+                                        Expr.coerceResultToType c7 rootVar Types.ecoValue pMlir
+
+                                    ( _, y2 ) =
+                                        yieldOf c8 pv pMlir
+                                in
+                                Just
+                                    [ Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] [ isWordOp, trueOp, xorOp ] y1
+                                    , Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] coerceOps y2
+                                    ]
+
+                            Nothing ->
+                                let
+                                    nothingTest =
+                                        Test.IsCtor (ModuleName.Canonical Pkg.core "Maybe") "Nothing" Index.second 2 Can.Normal
+
+                                    ( testOps, isNothingVar, c1 ) =
+                                        Patterns.generateMonoTest ctxR ( Mono.DtRoot rootName maybeTy, nothingTest )
+
+                                    ( trueVar, c2 ) =
+                                        Ctx.freshVar c1
+
+                                    ( c3, trueOp ) =
+                                        Ops.arithConstantBool c2 trueVar True
+
+                                    ( isJustVar, c4 ) =
+                                        Ctx.freshVar c3
+
+                                    ( c5, xorOp ) =
+                                        Ops.ecoBinaryOp c4 "arith.xori" isJustVar ( isNothingVar, I1 ) ( trueVar, I1 ) I1
+
+                                    ( c6, y1 ) =
+                                        yieldOf c5 isJustVar I1
+
+                                    ( pathOps, pv, c7 ) =
+                                        Patterns.generateMonoPath c6
+                                            (Mono.MonoIndex 0 (Mono.CustomContainer "Just") pTy (Mono.MonoRoot rootName maybeTy))
+                                            pMlir
+
+                                    ( _, y2 ) =
+                                        yieldOf c7 pv pMlir
+                                in
+                                Just
+                                    [ Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] (testOps ++ [ trueOp, xorOp ]) y1
+                                    , Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] pathOps y2
+                                    ]
 
         _ ->
             Nothing

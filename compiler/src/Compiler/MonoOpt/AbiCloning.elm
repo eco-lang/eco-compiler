@@ -75,6 +75,7 @@ import Array
 import Compiler.Core.Annotation exposing (Region)
 import Compiler.Core.Id as Id
 import Compiler.Core.Name exposing (Name)
+import Compiler.Elm.Package as Pkg
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.DecisionTree.Test as DT
 import Compiler.IR.Mono as Mono
@@ -1409,6 +1410,13 @@ templateKernel ctx func =
                         Just ( Mono.Global (ModuleName.Canonical _ "Elm.JsArray") n, _ ) ->
                             Just ( "JsArray", n )
 
+                        Just ( Mono.Global (ModuleName.Canonical pkg "List") n, _ ) ->
+                            if pkg == Pkg.core then
+                                Just ( "List", n )
+
+                            else
+                                Nothing
+
                         _ ->
                             Nothing
 
@@ -1424,6 +1432,31 @@ templateKernel ctx func =
 
         Just ( "Parser", "isSubChar" ) ->
             Just { callbackIndex = 0, appArity = 1, kernelArity = 3 }
+
+        Just ( "List", n ) ->
+            listTemplate n
+
+        _ ->
+            Nothing
+
+
+{-| The callback position and arities of the List kernels that are template ops (plans/eco-span-05-list.md):
+`map2` to `map5`.
+-}
+listTemplate : String -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
+listTemplate name =
+    case name of
+        "map2" ->
+            Just { callbackIndex = 0, appArity = 2, kernelArity = 3 }
+
+        "map3" ->
+            Just { callbackIndex = 0, appArity = 3, kernelArity = 4 }
+
+        "map4" ->
+            Just { callbackIndex = 0, appArity = 4, kernelArity = 5 }
+
+        "map5" ->
+            Just { callbackIndex = 0, appArity = 5, kernelArity = 6 }
 
         _ ->
             Nothing

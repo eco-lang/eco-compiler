@@ -24,10 +24,11 @@ module {
     %i0 = arith.constant 0 : i64
     %i1 = arith.constant 1 : i64
     %i4 = arith.constant 4 : i64
-    // "dddd" as a UTF-8 view: a UTF-8 leaf (extract narrows), viewed from its second byte.
+    // "dddd" as a UTF-8 view: an extract of the ASCII literal (a UTF-8 form, read through a u8 cursor), viewed
+    // from its second byte.
     %src = eco.string_literal "xdddddx" : !eco.value
-    %c0 = eco.span.cursor %src : !eco.value -> !eco.span.cursor<string, u16>
-    %leaf, %c1 = eco.span.extract %src, %c0, %i4 : i64 -> !eco.value, !eco.span.cursor<string, u16>
+    %c0 = eco.span.cursor %src : !eco.value -> !eco.span.cursor<string, u8>
+    %leaf, %c1 = eco.span.extract %src, %c0, %i4 : i64 -> !eco.value, !eco.span.cursor<string, u8>
     %b0 = eco.span.cursor %leaf : !eco.value -> !eco.span.cursor<string, u8>
     %b1 = eco.span.advance %b0, %i1 : !eco.span.cursor<string, u8>, i64
     %i3 = arith.constant 3 : i64

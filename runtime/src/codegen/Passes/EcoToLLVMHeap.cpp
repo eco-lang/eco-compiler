@@ -47,6 +47,14 @@ using namespace eco::detail;
 // The layout constants this file compiles into code must equal the runtime's in Heap.hpp. Each is checked
 // here at compile time, except the bit positions of the header fields: bit-field packing is
 // implementation-defined, so the test `testHeaderWordComposition` checks those at run time.
+static_assert(eco::detail::value_enc::TagConsChunk == Elm::Tag_ConsChunk &&
+                  eco::detail::value_enc::TagListBacking == Elm::Tag_ListBacking,
+              "Tag_ConsChunk / Tag_ListBacking moved; the List templates build them (plans/eco-span-05)");
+static_assert(offsetof(Elm::ListBacking, hd) == 8 && offsetof(Elm::ListBacking, elems) == 16 &&
+                  offsetof(Elm::ConsChunk, backing) == 8 && offsetof(Elm::ConsChunk, offset) == 16 &&
+                  offsetof(Elm::ConsChunk, len) == 20 && offsetof(Elm::ConsChunk, next) == 24 &&
+                  sizeof(Elm::ConsChunk) == 32 && offsetof(Elm::Cons, tail) == 16,
+              "a list node's layout moved; SpanToLLVM's List node lowerings read it (plans/eco-span-05)");
 static_assert(eco::detail::value_enc::TagForward == Elm::Tag_Forward,
               "value_enc::TagForward out of sync with Elm::Tag_Forward");
 static_assert(eco::detail::value_enc::TagBits == TAG_BITS,

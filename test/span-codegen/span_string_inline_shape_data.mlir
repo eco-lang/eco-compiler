@@ -55,10 +55,10 @@ module {
     %u16 = eco.string_literal "héllo😀x" : !eco.value
     %ascii = eco.string_literal "abcdef" : !eco.value
     // A UTF-8 leaf: extract of an ASCII run (always copies, narrowed to UTF-8).
-    %a0 = eco.span.cursor %ascii : !eco.value -> !eco.span.cursor<string, u16>
-    %u8, %ac1 = eco.span.extract %ascii, %a0, %i3 : i64 -> !eco.value, !eco.span.cursor<string, u16>
+    %a0 = eco.span.cursor %ascii : !eco.value -> !eco.span.cursor<string, u8>
+    %u8, %ac1 = eco.span.extract %ascii, %a0, %i3 : i64 -> !eco.value, !eco.span.cursor<string, u8>
     // The Empty constant.
-    %emp, %ac2 = eco.span.extract %ascii, %a0, %i0 : i64 -> !eco.value, !eco.span.cursor<string, u16>
+    %emp, %ac2 = eco.span.extract %ascii, %a0, %i0 : i64 -> !eco.value, !eco.span.cursor<string, u8>
     // A UTF-8 view: a view of the UTF-8 leaf, from its second byte.
     %b0 = eco.span.cursor %u8 : !eco.value -> !eco.span.cursor<string, u8>
     %b1 = eco.span.advance %b0, %i2 : !eco.span.cursor<string, u8>, i64

@@ -303,6 +303,15 @@ outside the heap (SPAN_012), since a String has neither spare capacity nor a bui
 String template walks a rope's leaves itself (an outer loop over a rooted leaf stack, a span loop per leaf, a split
 surrogate pair handed from one leaf to the next), so it never flattens a rope.
 
+**Plan 05 (2026-12-03).** The `chunk` cells: `alloc` (a `ListBacking` builder allocated inline with
+`__eco_alloc_inline_dyn`, at most 510 elements, boxed slots zeroed), `cursor` and `length` (its capacity),
+`load` and `store` (shared with `array`: both keep elements from byte 16; a chunk store tracks no length),
+`resolve` and `finish` (the builder bit cleared inline); SPAN_016. `for_each` is not built for chains either:
+a List template (SPAN_015) is an outer loop over spine nodes (`eco.list.node_kind`, `cons_head`, `cons_tail`,
+`chunk`; a cell is a run of one) around the per-run loop, as String's rope walk is. The map family's results are
+cons cells consed from each segment's backing, so later `x :: rest` walks in compiled Elm stay as cheap as
+elm/core's; `reverse`, `append`, `concat` and `take` link `ConsChunk`s (`eco.list.make_chunk`).
+
 ### 3.4 Builder ops
 
 There is one protocol in place of today's three. It is the HEAP_BUILDER_001..003 rules as ops:
@@ -335,7 +344,7 @@ from cursor ops, a callback (inlined, called directly, or through `eco.apply`) a
 | `String.map` / `filter` | as above | plus a String builder |
 | `String.contains` / `indexes` / `startsWith` | `eco.span.view` (flatten ropes) | `eco.span.find` / `compare` |
 | `JsArray.map` / `foldl` / `initialize` | `eco.span.view %a {array}` | loop over 64-bit slots of a known kind, array builder |
-| `List.map` (segmented, foldr order) | `eco.span.for_each %xs {chunk}` with checkpoints | `ListBacking` builder per segment |
+| `List.map` and the other List templates (plan 05) | an outer loop over spine nodes (cells and chunks) | `ListBacking` builder per segment of at most 510, then cons cells (the map family) or linked chunks |
 | Bytes decode and encode (BytesFusion) | `eco.span.cursor %b {bytes}` or `eco.span.alloc {bytes}` | `read_scalar` / `write_scalar` over a u8 cursor, `eco.string.utf8_*` for strings (§4) |
 | equality, compare, hash on unboxed or byte spans | `eco.span.view` both sides | `compare` / CRC over the span |
 

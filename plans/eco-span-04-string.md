@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-12-03
-remaining: "P6.1 (perf share of the D7 kernels, and a recorded decision per kernel) not measured; the full gate and the heap-validate gate are owed."
+updated: 2026-12-04
+remaining: "P6.1 (perf share of the D7 kernels, and a recorded decision per kernel) not measured (full gate and heap-validate GREEN 2026-12-04, /tmp/gate-span05)."
 ---
 
 # eco.span 04: String on spans

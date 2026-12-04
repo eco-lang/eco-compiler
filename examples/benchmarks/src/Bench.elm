@@ -83,6 +83,7 @@ import ListFilter
 import ListFold
 import ListMap
 import ListOrigin
+import ListSpans
 import Lru
 import Mandelbrot
 import MatMul
@@ -219,6 +220,15 @@ portableWorkloads =
     , Workload "json-encode" "Encode.encode 0 and 4 of size nested objects" JsonEncode.bench 7000 7000 Nothing
     , Workload "csv-parser" "elm/parser CSV: size documents of 400 rows" CsvParser.bench 340 340 Nothing
     , Workload "lexer" "elm/parser lexer: size documents of 600 tokens" Lexer.bench 125 125 Nothing
+    , Workload "list-indexed-map" "List.indexedMap over 20,000 Ints, a chunked list and a cons spine alternately, size rounds" ListSpans.benchIndexedMap 250 250 Nothing
+    , Workload "list-filter-map" "List.filterMap keeping a third of 20,000 Ints, chunked and cons spines alternately, size rounds" ListSpans.benchFilterMap 500 500 Nothing
+    , Workload "list-foldr" "List.foldr with an order-dependent step over 20,000 Ints, chunked and cons spines alternately, size rounds" ListSpans.benchFoldr 800 800 Nothing
+    , Workload "list-append" "++ of a 20,000-Int chunked list and a 20,000-Int cons spine, both orders, summed, size rounds" ListSpans.benchAppend 500 500 Nothing
+    , Workload "list-reverse" "List.reverse of 20,000 Ints, chunked and cons spines alternately, size rounds" ListSpans.benchReverse 900 900 Nothing
+    , Workload "list-take-drop" "List.take and drop of half of 20,000 Ints, chunked and cons spines alternately, size rounds" ListSpans.benchTakeDrop 1500 1500 Nothing
+    , Workload "list-length" "List.length of 20,000-Int chunked lists and cons spines, size rounds" ListSpans.benchLength 1400 1400 Nothing
+    , Workload "list-map-cons" "List.map over a 20,000-Int cons spine, summed, size rounds" ListSpans.benchMapCons 500 500 Nothing
+    , Workload "list-short" "1,000 lists of 4-32 Ints mapped, filtered and folded per round, size rounds" ListSpans.benchShort 160 160 Nothing
     , Workload "list-walk-map" "dot product walked size times over a List Float from List.map" ListOrigin.benchMap 160000 160000 Nothing
     , Workload "list-walk-take" "the same over an equal list from List.take" ListOrigin.benchTake 160000 160000 Nothing
     , Workload "bytes-f32-rows" "encode and decode size rows of 384 float32s, a loop per row" BytesRows.benchF32 1000 3200 Nothing

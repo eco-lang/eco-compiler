@@ -64,11 +64,11 @@ module {
     eco.dbg %bx64 : i64
     eco.dbg %be64 : i64
 
-    // extract of "bcd" from "abcdef" (a UTF-16 literal): copied and narrowed to UTF-8.
+    // extract of "bcd" from "abcdef" (an ASCII literal, so a UTF-8 form read through a u8 cursor): a UTF-8 copy.
     %a = eco.string_literal "abcdef" : !eco.value
-    %ac = eco.span.cursor %a : !eco.value -> !eco.span.cursor<string, u16>
-    %ac1 = eco.span.advance %ac, %i1 : !eco.span.cursor<string, u16>, i64
-    %bcd, %ac2 = eco.span.extract %a, %ac1, %i3 : i64 -> !eco.value, !eco.span.cursor<string, u16>
+    %ac = eco.span.cursor %a : !eco.value -> !eco.span.cursor<string, u8>
+    %ac1 = eco.span.advance %ac, %i1 : !eco.span.cursor<string, u8>, i64
+    %bcd, %ac2 = eco.span.extract %a, %ac1, %i3 : i64 -> !eco.value, !eco.span.cursor<string, u8>
     %bw = eco.string.width %bcd : !eco.value
     %bw64 = arith.extui %bw : i1 to i64
     eco.dbg %bw64 : i64
@@ -113,7 +113,7 @@ module {
     eco.dbg %v : !eco.value
 
     // The Empty constant has length 0. A cursor across minor GCs is rebased.
-    %emp, %ec = eco.span.extract %a, %ac, %i0 : i64 -> !eco.value, !eco.span.cursor<string, u16>
+    %emp, %ec = eco.span.extract %a, %ac, %i0 : i64 -> !eco.value, !eco.span.cursor<string, u8>
     %elen = eco.span.length string %emp : !eco.value -> i64
     eco.dbg %elen : i64
     %g = eco.string.append %s, %s : !eco.value

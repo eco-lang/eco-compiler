@@ -377,6 +377,12 @@ constexpr int64_t TagForward = 27;
 constexpr int64_t TagCons = 6;
 // The value of `Tag_Custom`.
 constexpr int64_t TagCustom = 7;
+// The value of `Tag_ConsChunk` (plans/eco-span-05).
+constexpr int64_t TagConsChunk = 23;
+// The value of `Tag_ListBacking` (plans/eco-span-05).
+constexpr int64_t TagListBacking = 24;
+// The bit at which the header word holds `Header.builder` (HEAP_BUILDER_001).
+constexpr unsigned HeaderBuilderShift = 31;  // tag:5 + color:2 + pin:1 + age:2 + unboxed:6 + refcount:15
 
 // The bit at which the header word holds `Header.unboxed`, assuming the
 // fields before it (tag, color, pin, age) are packed from bit 0 upwards.

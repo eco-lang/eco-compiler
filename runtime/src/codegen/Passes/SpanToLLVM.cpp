@@ -100,7 +100,8 @@ bool isSpanFamilyOp(Operation *op) {
     return op->getName().getStringRef().starts_with("eco.span.") ||
            isa<eco::StringUtf8WidthOp, eco::StringUtf8EncodeOp, eco::StringUtf8DecodeOp,
                eco::BytesEncoderWidthOp, eco::BytesEncoderWriteOp, eco::StringWidthOp,
-               eco::StringShapeOp, eco::StringFlatOp>(op);
+               eco::StringShapeOp, eco::StringFlatOp, eco::ListNodeKindOp, eco::ListConsHeadOp,
+               eco::ListConsTailOp, eco::ListChunkOp, eco::ListMakeChunkOp>(op);
 }
 
 //===----------------------------------------------------------------------===//
@@ -186,6 +187,10 @@ struct SpanRuntimeFuncs {
     // String spans (plans/eco-span-04).
     LLVM::LLVMFuncOp stringData;         // the __eco_string_data_inline marker, gc-leaf
     LLVM::LLVMFuncOp stringShape;        // the __eco_string_shape_inline marker, gc-leaf
+    // List templates (plans/eco-span-05).
+    LLVM::LLVMFuncOp allocInline;        // the __eco_alloc_inline marker (constant size)
+    LLVM::LLVMFuncOp allocInlineDyn;     // the __eco_alloc_inline_dyn marker (run-time size); may collect
+    LLVM::LLVMFuncOp listNodeKind;       // the __eco_list_node_kind_inline marker, gc-leaf
     LLVM::LLVMFuncOp stringLen;          // the __eco_string_len_inline marker, gc-leaf
     LLVM::LLVMFuncOp stringFlat;         // eco_string_flat
     LLVM::LLVMFuncOp stringExtract;      // eco_string_extract
@@ -265,6 +270,12 @@ static SpanRuntimeFuncs ensureRuntimeFunctions(ModuleOp module, OpBuilder &build
     // Markers that EcoBackend expands inline (plans/eco-span-04, inline follow-up).
     funcs.stringData = gcLeaf(declareFunc("__eco_string_data_inline", i8Ptr, {hptr}));
     funcs.stringShape = gcLeaf(declareFunc("__eco_string_shape_inline", i32, {hptr}));
+    // List templates (plans/eco-span-05): inline allocation, constant (gc-leaf as EcoToLLVM declares it; its
+    // expansion carries the collecting slow call) and run-time sized (not gc-leaf: the MLIR planners must see
+    // a call that may collect), and the node test.
+    funcs.allocInline = gcLeaf(declareFunc("__eco_alloc_inline", hptr, {i64}));
+    funcs.allocInlineDyn = declareFunc("__eco_alloc_inline_dyn", hptr, {i64});
+    funcs.listNodeKind = gcLeaf(declareFunc("__eco_list_node_kind_inline", i32, {hptr}));
     funcs.stringLen = gcLeaf(declareFunc("__eco_string_len_inline", i64, {hptr}));
     funcs.stringFlat = declareFunc("eco_string_flat", hptr, {hptr});
     funcs.stringExtract = declareFunc("eco_string_extract", hptr, {hptr, i64, i64});
@@ -514,7 +525,7 @@ private:
         }
         if (isSpanFamilyOp(op))
             return isa<eco::SpanAllocOp, eco::SpanExtractOp, eco::SpanViewOp, eco::StringFlatOp,
-                       eco::StringUtf8DecodeOp>(op);
+                       eco::StringUtf8DecodeOp, eco::ListMakeChunkOp>(op);
         if (isa<eco::CallOp>(op)) {
             if (op->hasAttr("eco.callee_gc_leaf"))
                 return false;
@@ -992,6 +1003,13 @@ static Value arraySlotPtr(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt
     return arrayFieldPtr(b, loc, rt, arr, offset, resolved);
 }
 
+// Returns the capacity (`header.size`) of the ListBacking `lb` as an i32, read through the forwarding check
+// (plans/eco-span-05).
+static Value backingCapacity32(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt, Value lb) {
+    Value ptr = arrayFieldPtr(b, loc, rt, lb, LLVM::ConstantOp::create(b, loc, b.getI64Type(), int64_t{4}));
+    return LLVM::LoadOp::create(b, loc, b.getI32Type(), ptr, 4);
+}
+
 // Returns the length of the array `arr` as an i32, read through the forwarding check.
 static Value arrayLength32(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt, Value arr) {
     Value ptr = arrayFieldPtr(b, loc, rt, arr,
@@ -1022,7 +1040,7 @@ static Value loadArraySlot(OpBuilder &b, Location loc, const SpanRuntimeFuncs &r
 // in the alias scopes `own` when given. For a boxed value the array's length
 // then becomes `idx + 1` (SPAN_005).
 static void storeArraySlot(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt, Value arr, Value idx,
-                           Value v, Type valueType, bool resolved, ArrayAttr own) {
+                           Value v, Type valueType, bool resolved, ArrayAttr own, bool trackLength = true) {
     auto i64 = b.getI64Type();
     Value slot = arraySlotPtr(b, loc, rt, arr, idx, resolved);
     bool boxed = isa<eco::ValueType>(valueType);
@@ -1038,8 +1056,11 @@ static void storeArraySlot(OpBuilder &b, Location loc, const SpanRuntimeFuncs &r
     auto store = LLVM::StoreOp::create(b, loc, word, slot, layout::Alignment);
     if (own)
         store.setAliasScopesAttr(own);
-    if (boxed) {
+    if (boxed)
         store->setAttr("eco.boxed_slot", b.getUnitAttr());
+    // A ListBacking (the chunk family) has no length to track: its boxed slots are zeroed at allocation
+    // and offset 8 holds `hd` (plans/eco-span-05 D3).
+    if (boxed && trackLength) {
         Value next = LLVM::AddOp::create(b, loc, i64, idx, LLVM::ConstantOp::create(b, loc, i64, 1));
         Value next32 = LLVM::TruncOp::create(b, loc, b.getI32Type(), next);
         Value lenPtr = arrayFieldPtr(b, loc, rt, arr,
@@ -1099,9 +1120,10 @@ struct SpanStoreOpLowering : public OpConversionPattern<eco::SpanStoreOp> {
         auto i64 = rewriter.getI64Type();
         Value pos = indexCursorField(rewriter, loc, adaptor.getCursor(), 0);
         Value idx = LLVM::AddOp::create(rewriter, loc, i64, pos, adaptor.getIndex());
+        bool chunk = cast<eco::SpanCursorType>(op.getCursor().getType()).getFamily() == eco::SpanFamily::Chunk;
         storeArraySlot(rewriter, loc, rt, adaptor.getBuffer(), idx, adaptor.getValue(),
                        op.getValue().getType(), op.getResolved() || op->hasAttr(kFreshBuilderAttr),
-                       scopes.storeScopes.lookup(op));
+                       scopes.storeScopes.lookup(op), /*trackLength=*/!chunk);
         rewriter.eraseOp(op);
         return success();
     }
@@ -1159,6 +1181,41 @@ struct SpanAllocOpLowering : public OpConversionPattern<eco::SpanAllocOp> {
         auto loc = op.getLoc();
 
         auto cursorEcoType = cast<eco::SpanCursorType>(op.getCursor().getType());
+        if (cursorEcoType.getFamily() == eco::SpanFamily::Chunk) {
+            // A ListBacking builder of `size` elements (plans/eco-span-05 D3, D7), allocated inline: the
+            // header (tag, kind, builder bit, size), `hd` 0, and a boxed backing's slots zeroed, all stored
+            // before any GC point. `size` is at most 510 (4096 bytes), as the template guarantees.
+            auto i64 = rewriter.getI64Type();
+            namespace ve = eco::detail::value_enc;
+            Value n = LLVM::ZExtOp::create(rewriter, loc, i64, adaptor.getSize());
+            Value bytes = LLVM::AddOp::create(rewriter, loc, i64,
+                LLVM::ConstantOp::create(rewriter, loc, i64, 16),
+                LLVM::ShlOp::create(rewriter, loc, i64, n, LLVM::ConstantOp::create(rewriter, loc, i64, 3)));
+            Value obj = LLVM::CallOp::create(rewriter, loc, rt.allocInlineDyn, ValueRange{bytes}).getResult();
+            uint64_t kind = arrayKindOf(cursorEcoType);
+            uint64_t low = ve::composeHeader(ve::TagListBacking, kind, 0) | (uint64_t{1} << ve::HeaderBuilderShift);
+            Value hdr = LLVM::OrOp::create(rewriter, loc, i64,
+                LLVM::ConstantOp::create(rewriter, loc, i64, static_cast<int64_t>(low)),
+                LLVM::ShlOp::create(rewriter, loc, i64, n,
+                                    LLVM::ConstantOp::create(rewriter, loc, i64, ve::HeaderSizeShift)));
+            LLVM::StoreOp::create(rewriter, loc, hdr, obj, 8);
+            auto hptrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), 1);
+            Value hdp = LLVM::GEPOp::create(rewriter, loc, hptrTy, rewriter.getI8Type(), obj,
+                                            ValueRange{LLVM::ConstantOp::create(rewriter, loc, i64, 8)});
+            LLVM::StoreOp::create(rewriter, loc, LLVM::ConstantOp::create(rewriter, loc, i64, 0), hdp, 8);
+            if (kind == 0) {
+                Value elems = LLVM::GEPOp::create(rewriter, loc, hptrTy, rewriter.getI8Type(), obj,
+                                                  ValueRange{LLVM::ConstantOp::create(rewriter, loc, i64, 16)});
+                LLVM::MemsetOp::create(rewriter, loc, elems,
+                    LLVM::ConstantOp::create(rewriter, loc, rewriter.getI8Type(), rewriter.getI8IntegerAttr(0)),
+                    LLVM::ShlOp::create(rewriter, loc, i64, n, LLVM::ConstantOp::create(rewriter, loc, i64, 3)),
+                    /*isVolatile=*/false);
+            }
+            Value zero = LLVM::ConstantOp::create(rewriter, loc, i64, 0);
+            rewriter.replaceOp(op, {obj, createIndexCursor(rewriter, loc, zero, n,
+                                         getTypeConverter()->convertType(cursorEcoType))});
+            return success();
+        }
         if (isIndexCursor(cursorEcoType)) {
             // An array builder (plans/eco-span-03): eco_array_builder_alloc makes it a builder.
             auto i64 = rewriter.getI64Type();
@@ -1268,6 +1325,18 @@ struct SpanCursorOpLowering : public OpConversionPattern<eco::SpanCursorOp> {
         auto loc = op.getLoc();
 
         auto cursorEcoType = cast<eco::SpanCursorType>(op.getType());
+        if (cursorEcoType.getFamily() == eco::SpanFamily::Chunk) {
+            // A ListBacking: {0, capacity}, the capacity being `header.size` (plans/eco-span-05).
+            auto i64 = rewriter.getI64Type();
+            Value cap = op->hasAttr(kEndUnusedAttr)
+                ? LLVM::ConstantOp::create(rewriter, loc, i64, 0).getResult()
+                : LLVM::ZExtOp::create(rewriter, loc, i64,
+                      backingCapacity32(rewriter, loc, rt, adaptor.getBuffer())).getResult();
+            Value zero = LLVM::ConstantOp::create(rewriter, loc, i64, 0);
+            rewriter.replaceOp(op, createIndexCursor(rewriter, loc, zero, cap,
+                                   getTypeConverter()->convertType(cursorEcoType)));
+            return success();
+        }
         if (isIndexCursor(cursorEcoType)) {
             auto i64 = rewriter.getI64Type();
             Value len = op->hasAttr(kEndUnusedAttr)
@@ -1339,7 +1408,9 @@ struct SpanLengthOpLowering : public OpConversionPattern<eco::SpanLengthOp> {
             rewriter.replaceOp(op, len);
             return success();
         }
-        Value len32 = op.getFamily() == eco::SpanFamily::Array
+        Value len32 = op.getFamily() == eco::SpanFamily::Chunk
+            ? backingCapacity32(rewriter, op.getLoc(), rt, adaptor.getBuffer())
+            : op.getFamily() == eco::SpanFamily::Array
             ? arrayLength32(rewriter, op.getLoc(), rt, adaptor.getBuffer())
             : LLVM::CallOp::create(rewriter, op.getLoc(), rt.bytebufferLen,
                                    ValueRange{adaptor.getBuffer()}).getResult();
@@ -2008,7 +2079,17 @@ struct SpanFinishOpLowering : public OpConversionPattern<eco::SpanFinishOp> {
     LogicalResult
     matchAndRewrite(eco::SpanFinishOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
-        if (isIndexCursorValue(op.getCursor())) {
+        auto ct = cast<eco::SpanCursorType>(op.getCursor().getType());
+        if (ct.getFamily() == eco::SpanFamily::Chunk) {
+            // A ListBacking: clear the builder bit (HEAP_BUILDER_003); `hd` stays 0 (plans/eco-span-05).
+            auto loc = op.getLoc();
+            auto i32 = rewriter.getI32Type();
+            Value base = LLVM::CallOp::create(rewriter, loc, rt.resolveFwd, ValueRange{adaptor.getBuffer()}).getResult();
+            Value w = LLVM::LoadOp::create(rewriter, loc, i32, base, 8);
+            Value cleared = LLVM::AndOp::create(rewriter, loc, i32, w,
+                LLVM::ConstantOp::create(rewriter, loc, i32, static_cast<int32_t>(0x7FFFFFFF)));
+            LLVM::StoreOp::create(rewriter, loc, cleared, base, 8);
+        } else if (isIndexCursorValue(op.getCursor())) {
             auto loc = op.getLoc();
             Value end = indexCursorField(rewriter, loc, adaptor.getCursor(), 1);
             LLVM::CallOp::create(rewriter, loc, rt.arrayBuilderFinish,
@@ -2115,6 +2196,127 @@ struct StringFlatOpLowering : public OpConversionPattern<eco::StringFlatOp> {
                     ConversionPatternRewriter &rewriter) const override {
         rewriter.replaceOp(op, LLVM::CallOp::create(rewriter, op.getLoc(), rt.stringFlat,
                                                     ValueRange{adaptor.getString()}).getResult());
+        return success();
+    }
+};
+
+//===----------------------------------------------------------------------===//
+// List nodes (plans/eco-span-05)
+//===----------------------------------------------------------------------===//
+
+// Returns the i64 word at byte `off` of the heap object `obj`, read through the forwarding check.
+static Value loadNodeWord(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt, Value obj, int64_t off,
+                          Type t = Type()) {
+    Value ptr = arrayFieldPtr(b, loc, rt, obj, LLVM::ConstantOp::create(b, loc, b.getI64Type(), off));
+    Type ty = t ? t : b.getI64Type();
+    return LLVM::LoadOp::create(b, loc, ty, ptr, ty.isInteger(32) ? 4 : 8);
+}
+
+// Converts the i64 word `w` of a slot to SSA type `valueType`: a boxed value through the slot-cast barrier, a
+// Float bitcast, a Char truncated.
+static Value slotWordAs(OpBuilder &b, Location loc, Value w, Type valueType, const TypeConverter *tc) {
+    if (isa<eco::ValueType>(valueType))
+        return eco::detail::heapLoadI64ToValue(b, loc, w);
+    if (valueType.isF64())
+        return LLVM::BitcastOp::create(b, loc, b.getF64Type(), w);
+    if (eco::isEcoCharType(valueType))
+        return LLVM::TruncOp::create(b, loc, tc->convertType(valueType), w);
+    return w;
+}
+
+/** Lowers eco.list.node_kind to the `__eco_list_node_kind_inline` marker (EcoBackend expands it). */
+struct ListNodeKindOpLowering : public OpConversionPattern<eco::ListNodeKindOp> {
+    const SpanRuntimeFuncs &rt;
+    ListNodeKindOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
+        : OpConversionPattern(tc, ctx), rt(rt) {}
+    LogicalResult matchAndRewrite(eco::ListNodeKindOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        rewriter.replaceOp(op, LLVM::CallOp::create(rewriter, op.getLoc(), rt.listNodeKind,
+                                                    ValueRange{adaptor.getNode()}).getResult());
+        return success();
+    }
+};
+
+/** Lowers eco.list.cons_head: the word at 8 as the result's type. */
+struct ListConsHeadOpLowering : public OpConversionPattern<eco::ListConsHeadOp> {
+    const SpanRuntimeFuncs &rt;
+    ListConsHeadOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
+        : OpConversionPattern(tc, ctx), rt(rt) {}
+    LogicalResult matchAndRewrite(eco::ListConsHeadOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        Value w = loadNodeWord(rewriter, op.getLoc(), rt, adaptor.getNode(), layout::ConsHeadOffset);
+        rewriter.replaceOp(op, slotWordAs(rewriter, op.getLoc(), w, op.getHead().getType(), getTypeConverter()));
+        return success();
+    }
+};
+
+/** Lowers eco.list.cons_tail: the word at 16, through the slot-cast barrier. */
+struct ListConsTailOpLowering : public OpConversionPattern<eco::ListConsTailOp> {
+    const SpanRuntimeFuncs &rt;
+    ListConsTailOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
+        : OpConversionPattern(tc, ctx), rt(rt) {}
+    LogicalResult matchAndRewrite(eco::ListConsTailOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        Value w = loadNodeWord(rewriter, op.getLoc(), rt, adaptor.getNode(), layout::ConsTailOffset);
+        rewriter.replaceOp(op, eco::detail::heapLoadI64ToValue(rewriter, op.getLoc(), w));
+        return success();
+    }
+};
+
+/** Lowers eco.list.chunk: a ConsChunk's backing (8), offset (u32 at 16), len (u32 at 20) and next (24). */
+struct ListChunkOpLowering : public OpConversionPattern<eco::ListChunkOp> {
+    const SpanRuntimeFuncs &rt;
+    ListChunkOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
+        : OpConversionPattern(tc, ctx), rt(rt) {}
+    LogicalResult matchAndRewrite(eco::ListChunkOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        auto loc = op.getLoc();
+        auto i64 = rewriter.getI64Type(), i32 = rewriter.getI32Type();
+        Value node = adaptor.getNode();
+        Value backing = eco::detail::heapLoadI64ToValue(rewriter, loc, loadNodeWord(rewriter, loc, rt, node, 8));
+        Value off = LLVM::ZExtOp::create(rewriter, loc, i64, loadNodeWord(rewriter, loc, rt, node, 16, i32));
+        Value len = LLVM::ZExtOp::create(rewriter, loc, i64, loadNodeWord(rewriter, loc, rt, node, 20, i32));
+        Value next = eco::detail::heapLoadI64ToValue(rewriter, loc, loadNodeWord(rewriter, loc, rt, node, 24));
+        rewriter.replaceOp(op, {backing, off, len, next});
+        return success();
+    }
+};
+
+/**
+ * Lowers eco.list.make_chunk to an inline 32-byte allocation (`__eco_alloc_inline`) and the stores of every
+ * field straight after it (HEAP_034(b)): the header (Tag_ConsChunk, the kind, size 0), the backing and next
+ * through the slot-cast barrier, offset and len as u32.
+ */
+struct ListMakeChunkOpLowering : public OpConversionPattern<eco::ListMakeChunkOp> {
+    const SpanRuntimeFuncs &rt;
+    ListMakeChunkOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
+        : OpConversionPattern(tc, ctx), rt(rt) {}
+    LogicalResult matchAndRewrite(eco::ListMakeChunkOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        auto loc = op.getLoc();
+        auto i64 = rewriter.getI64Type(), i32 = rewriter.getI32Type(), i8 = rewriter.getI8Type();
+        auto hptrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), 1);
+        namespace ve = eco::detail::value_enc;
+        // The pointer words after the allocation (a raw word must not be live across a GC point,
+        // REP_LLVM_001(a)); the slot-cast barriers between the bump and the stores are gc-leaf (HEAP_034(b)).
+        Value obj = LLVM::CallOp::create(rewriter, loc, rt.allocInline,
+                                         ValueRange{LLVM::ConstantOp::create(rewriter, loc, i64, 32)}).getResult();
+        Value bw = eco::detail::heapStoreValueToI64(rewriter, loc, adaptor.getBacking());
+        Value nw = eco::detail::heapStoreValueToI64(rewriter, loc, adaptor.getNext());
+        auto at = [&](int64_t off) {
+            return LLVM::GEPOp::create(rewriter, loc, hptrTy, i8, obj,
+                                       ValueRange{LLVM::ConstantOp::create(rewriter, loc, i64, off)});
+        };
+        uint64_t hdr = ve::composeHeader(ve::TagConsChunk, static_cast<uint64_t>(op.getKind()), 0);
+        LLVM::StoreOp::create(rewriter, loc, LLVM::ConstantOp::create(rewriter, loc, i64, static_cast<int64_t>(hdr)),
+                              obj, 8);
+        auto s1 = LLVM::StoreOp::create(rewriter, loc, bw, at(8), 8);
+        s1->setAttr("eco.boxed_slot", rewriter.getUnitAttr());
+        LLVM::StoreOp::create(rewriter, loc, LLVM::TruncOp::create(rewriter, loc, i32, adaptor.getOffset()), at(16), 4);
+        LLVM::StoreOp::create(rewriter, loc, LLVM::TruncOp::create(rewriter, loc, i32, adaptor.getLen()), at(20), 4);
+        auto s2 = LLVM::StoreOp::create(rewriter, loc, nw, at(24), 8);
+        s2->setAttr("eco.boxed_slot", rewriter.getUnitAttr());
+        rewriter.replaceOp(op, obj);
         return success();
     }
 };
@@ -2594,6 +2796,8 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
         patterns.add<BytesEncoderWriteOpLowering>(typeConverter, ctx, rtFuncs);
         patterns.add<SpanExtractOpLowering, SpanViewOpLowering, StringWidthOpLowering, StringShapeOpLowering,
                      StringFlatOpLowering>(typeConverter, ctx, rtFuncs);
+        patterns.add<ListNodeKindOpLowering, ListConsHeadOpLowering, ListConsTailOpLowering, ListChunkOpLowering,
+                     ListMakeChunkOpLowering>(typeConverter, ctx, rtFuncs);
         patterns.add<StringUtf8DecodeOpLowering>(typeConverter, ctx, rtFuncs, gcSafety);
         patterns.add<SpanCursorOffsetsOpLowering>(typeConverter, ctx, rtFuncs);
         patterns.add<SpanCursorRebaseOpLowering>(typeConverter, ctx, rtFuncs);

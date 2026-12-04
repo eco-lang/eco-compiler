@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-12-03
-remaining: "P2.4 (the unknown-callback guard hoisted to loop entry) not built, by the decision in §Implementation; the full gate and the heap-validate gate are owed for the plan and both follow-ups."
+updated: 2026-12-04
+remaining: "P2.4 (the unknown-callback guard hoisted to loop entry) not built, by the decision in §Implementation (full gate and heap-validate GREEN 2026-12-04, /tmp/gate-span05)."
 ---
 
 # eco.span 03: JsArray on spans, and the callback tiers

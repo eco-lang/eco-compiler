@@ -237,24 +237,21 @@ type alias CseConfig =
 built on it.
 
 `chunks`, on by default, makes code generation mark the program's `main` so
-that the back end treats lists as chunked, rewrites some elm/core `List`
-specializations into direct kernel calls, and keeps those functions from being
+that the back end treats lists as chunked, compiles the elm/core `List`
+specializations `Compiler.MonoOpt.ListTemplate` recognizes to `eco.list.*`
+template ops (plans/eco-span-05-list.md), and keeps those functions from being
 inlined. `consIntrinsic` lets a saturated `x :: xs` be lowered to an
 `eco.construct.list` op instead of a kernel call, where the head's types allow
-it. `mapTemplate`, off by default,
-replaces the body of each licensed `List.map` specialization with an
-`eco.list.map` op; `Compiler.MonoOpt.MapTemplate` decides which are licensed,
-and it licenses none unless `chunks` is also on. `report` prints a census of
-recognized list combinators on stderr.
+it. `report` prints a census of recognized list combinators and of the List
+templates on stderr.
 
-`chunks`, `consIntrinsic` and `mapTemplate` each have a token in `hash` when
-on. `report` has none.
+`chunks` and `consIntrinsic` each have a token in `hash` when on. `report` has
+none.
 
 -}
 type alias ListConfig =
     { chunks : Bool
     , consIntrinsic : Bool
-    , mapTemplate : Bool
     , report : Bool
     }
 
@@ -713,7 +710,7 @@ default =
     , cafMemo = { enabled = True, census = False, dedupe = False, hoist = { enabled = False, minNodes = 3, maxHoists = 8192 } }
     , mono = { engine = EngineSolver, diffDump = False, validate = False, stagingReport = False, lss = defaultLss, limits = defaultLimits }
     , borrow = { enabled = False, reify = ROff, report = False, validate = False }
-    , list = { chunks = True, consIntrinsic = True, mapTemplate = False, report = False }
+    , list = { chunks = True, consIntrinsic = True, report = False }
     , aggPromote = True
     , ctorInline = True
     , sretResults = True
@@ -858,7 +855,6 @@ listDecoder =
     D.pure ListConfig
         |> D.apply (D.optionalField "chunks" D.bool default.list.chunks)
         |> D.apply (D.optionalField "consIntrinsic" D.bool default.list.consIntrinsic)
-        |> D.apply (D.optionalField "mapTemplate" D.bool default.list.mapTemplate)
         |> D.apply (D.optionalField "report" D.bool default.list.report)
 
 
@@ -1509,12 +1505,6 @@ hash cfg =
                )
             ++ (if cfg.list.consIntrinsic then
                     [ "lcons=1" ]
-
-                else
-                    []
-               )
-            ++ (if cfg.list.mapTemplate then
-                    [ "lmapt=1" ]
 
                 else
                     []

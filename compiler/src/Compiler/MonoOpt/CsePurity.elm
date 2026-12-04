@@ -56,7 +56,7 @@ different questions.
 through the global specs they mention, outside closure captures and function
 values passed in. Constructor and enumeration specs are in it. This set is
 sound for the `List.map` template only together with that template's own rule
-about arguments, in `Compiler.MonoOpt.MapTemplate`.
+about arguments, as the `List.map` template licence did (removed by plans/eco-span-05).
 
 `mergeableSpecs` holds the specs two structurally equal calls of which may
 become one value. It is computed in the same way but leaves out constructor

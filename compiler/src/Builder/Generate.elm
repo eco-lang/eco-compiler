@@ -94,7 +94,7 @@ import Compiler.MonoOpt.GenCallCensus as GenCallCensus
 import Compiler.MonoOpt.GlobalOptimize as MonoGlobalOptimize
 import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
 import Compiler.MonoOpt.ListCombinators as ListCombinators
-import Compiler.MonoOpt.MapTemplate as MapTemplate
+import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Compiler.Monomorphize.Diff as MonoDiff
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.Solver.Monomorphize as MonoSolver
@@ -1757,8 +1757,8 @@ globalOptReportStep cfg ( hoistedGraph, carry ) =
                     -- Derived here from the final graph rather than taken
                     -- from the backend, which derives it again for emission.
                     writeLnErr
-                        (MapTemplate.report
-                            (MapTemplate.derive mapTemplateCfg hoistedGraph)
+                        (ListTemplate.report
+                            (ListTemplate.derive mapTemplateCfg hoistedGraph)
                         )
 
                 else

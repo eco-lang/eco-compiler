@@ -56,6 +56,7 @@
 
 #include <cstdio>
 #include <functional>
+#include "mlir/IR/IRMapping.h"
 #include <cstdlib>
 
 using namespace mlir;
@@ -867,6 +868,875 @@ private:
     }
 };
 
+//===----------------------------------------------------------------------===//
+// List templates (plans/eco-span-05-list.md)
+//===----------------------------------------------------------------------===//
+
+// The List template ops, for the census.
+enum ListKind : int { kLMap = 0, kLMapN, kLIndexedMap, kLFilter, kLFilterMap, kLFoldl, kLFoldr, kLLength,
+                      kLReverse, kLAppend, kLConcat, kLTake, kLDrop, kLCount };
+const char *const kListKindNames[] = {"list.map", "list.mapN", "list.indexed_map", "list.filter", "list.filter_map",
+                                      "list.foldl", "list.foldr", "list.length", "list.reverse", "list.append",
+                                      "list.concat", "list.take", "list.drop"};
+
+// The most elements one segment's backing holds: 16 + 8 * 510 = 4096 bytes, the largest inline allocation
+// (plans/eco-span-05 D3, HEAP_034(a)).
+constexpr int64_t kSegment = 510;
+
+/**
+ * Expands one List template op (eco.list.*) in place (plans/eco-span-05).
+ *
+ * An input list is walked by a *position*: the node's kind (0 Nil, 1 cons cell, 2 chunk), the node, the
+ * chunk's backing (the node itself for a cell), the index of the current element in it, the end of the
+ * chunk's run, and the node after the run (a cell's tail). A cell is a run of one. Every value is an SSA
+ * value, so a collection in a callback relocates the nodes and backings (RS4GC), and the indices stay valid.
+ *
+ * A result list is built forward in segments of at most `kSegment` elements (D3): each segment is sized by
+ * counting ahead (per node), allocated as a builder backing (eco.span.alloc, inline), filled, finished and
+ * pushed onto a temporary list; the chunks are then linked from the newest backing to the oldest, each new
+ * chunk pointing at the one made before it. A result of under four elements is plain cons cells.
+ */
+class ListTemplateExpander {
+public:
+    ListTemplateExpander(Operation *op) : op(op), b(op), loc(op->getLoc()), ctx(op->getContext()) {}
+
+    // Reads the callback operands of a template op with a callback.
+    template <typename OpT> void setCallback(OpT o) {
+        callback = o.getCallback();
+        callee = o.getCalleeAttr();
+        for (Value v : o.getCaptures())
+            captures.push_back(v);
+        for (int64_t k : o.getInKinds())
+            inKinds.push_back(k);
+        resultKind = o.getResultKind();
+    }
+
+    void replaceWith(Value result) {
+        op->getResult(0).replaceAllUsesWith(result);
+        op->erase();
+    }
+
+    // A position: kind (i32), node, backing, index (i64), run end (i64), next.
+    struct Pos {
+        Value kind, node, backing, i, end, next;
+        SmallVector<Value, 6> vals() const { return {kind, node, backing, i, end, next}; }
+        static Pos of(ValueRange v) { return {v[0], v[1], v[2], v[3], v[4], v[5]}; }
+    };
+    SmallVector<Type, 6> posTypes() { return {i32(), V(), V(), i64(), i64(), V()}; }
+
+    //===--- building blocks ---===//
+
+    Type i64() { return b.getI64Type(); }
+    Type i32() { return b.getI32Type(); }
+    Type i1() { return b.getI1Type(); }
+    Type V() { return ValueType::get(ctx); }
+    Value c64(OpBuilder &bb, int64_t v) { return arith::ConstantOp::create(bb, loc, bb.getI64IntegerAttr(v)); }
+    Value c32(OpBuilder &bb, int32_t v) { return arith::ConstantOp::create(bb, loc, bb.getI32IntegerAttr(v)); }
+    Value nil(OpBuilder &bb) { return eco::ConstantOp::create(bb, loc, V(), eco::ConstantKind::Empty); }
+    Value eq(OpBuilder &bb, Value a, Value c) { return arith::CmpIOp::create(bb, loc, arith::CmpIPredicate::eq, a, c); }
+    Value ne(OpBuilder &bb, Value a, Value c) { return arith::CmpIOp::create(bb, loc, arith::CmpIPredicate::ne, a, c); }
+    Value slt(OpBuilder &bb, Value a, Value c) { return arith::CmpIOp::create(bb, loc, arith::CmpIPredicate::slt, a, c); }
+    Value sle(OpBuilder &bb, Value a, Value c) { return arith::CmpIOp::create(bb, loc, arith::CmpIPredicate::sle, a, c); }
+    Value sge(OpBuilder &bb, Value a, Value c) { return arith::CmpIOp::create(bb, loc, arith::CmpIPredicate::sge, a, c); }
+    Value add(OpBuilder &bb, Value a, Value c) { return arith::AddIOp::create(bb, loc, a, c); }
+    Value sub(OpBuilder &bb, Value a, Value c) { return arith::SubIOp::create(bb, loc, a, c); }
+    Value minS(OpBuilder &bb, Value a, Value c) { return arith::MinSIOp::create(bb, loc, a, c); }
+    Value andI(OpBuilder &bb, Value a, Value c) { return arith::AndIOp::create(bb, loc, a, c); }
+    Value sel(OpBuilder &bb, Value c, Value t, Value f) { return arith::SelectOp::create(bb, loc, c, t, f); }
+    SpanCursorType cursorOf(int64_t kind) { return SpanCursorType::get(ctx, SpanFamily::Chunk, elemOfKind(kind)); }
+
+    // `scf.if` with results of `types`, the branches built by `t` and `f` (each returning its yields).
+    SmallVector<Value> ifElse(OpBuilder &bb, Value cond, TypeRange types,
+                              llvm::function_ref<SmallVector<Value>(OpBuilder &)> t,
+                              llvm::function_ref<SmallVector<Value>(OpBuilder &)> f) {
+        auto ifOp = scf::IfOp::create(bb, loc, cond,
+            [&](OpBuilder &b2, Location) { scf::YieldOp::create(b2, loc, t(b2)); },
+            [&](OpBuilder &b2, Location) { scf::YieldOp::create(b2, loc, f(b2)); });
+        (void)types;
+        return SmallVector<Value>(ifOp.getResults().begin(), ifOp.getResults().end());
+    }
+
+    Value nodeKind(OpBuilder &bb, Value node) { return ListNodeKindOp::create(bb, loc, i32(), node); }
+    // A placeholder of slot kind `kind`'s type, for a value that is never used.
+    Value dummyOf(OpBuilder &bb, int64_t kind) {
+        switch (kind) {
+        case 1: return c64(bb, 0);
+        case 2: return arith::ConstantOp::create(bb, loc, bb.getF64FloatAttr(0.0));
+        case 3: return arith::ConstantOp::create(bb, loc, bb.getIntegerAttr(typeOfKind(ctx, 3), 0));
+        default: return nil(bb);
+        }
+    }
+    Value capacity(OpBuilder &bb, Value backing) {
+        auto len = SpanLengthOp::create(bb, loc, i64(), SpanFamily::Chunk, backing);
+        len.setPublished(true);
+        return len;
+    }
+    // Element `i` (i64) of `backing`, of slot kind `kind`.
+    Value loadAt(OpBuilder &bb, Value backing, Value i, int64_t kind) {
+        auto cur = SpanCursorOp::create(bb, loc, cursorOf(kind), backing);
+        cur.setPublished(true);
+        return SpanLoadOp::create(bb, loc, typeOfKind(ctx, kind), backing, cur, i);
+    }
+    Value cons(OpBuilder &bb, Value head, int64_t kind, Value tail) {
+        auto c = ListConstructOp::create(bb, loc, V(), head, tail);
+        c.setHeadUnboxed(kind != 0);
+        c.setHeadKind(kind);
+        return c;
+    }
+    // The node after `node` (a cons cell or a chunk).
+    Value nextOf(OpBuilder &bb, Value node) {
+        Value k = nodeKind(bb, node);
+        return ifElse(bb, eq(bb, k, c32(bb, 2)), {V()},
+            [&](OpBuilder &b2) -> SmallVector<Value> { return {ListChunkOp::create(b2, loc, TypeRange{V(), i64(), i64(), V()}, node).getResult(3)}; },
+            [&](OpBuilder &b2) -> SmallVector<Value> { return {ListConsTailOp::create(b2, loc, V(), node)}; })[0];
+    }
+
+    // The position at the start of `node`.
+    Pos enter(OpBuilder &bb, Value node) {
+        Value k = nodeKind(bb, node);
+        SmallVector<Value> r = ifElse(bb, eq(bb, k, c32(bb, 2)), {V(), i64(), i64(), V()},
+            [&](OpBuilder &b2) -> SmallVector<Value> {
+                auto ch = ListChunkOp::create(b2, loc, TypeRange{V(), i64(), i64(), V()}, node);
+                Value cap = capacity(b2, ch.getBacking());
+                Value run = minS(b2, ch.getLen(), sub(b2, cap, ch.getOffset()));
+                return {ch.getBacking(), ch.getOffset(), add(b2, ch.getOffset(), run), ch.getNext()};
+            },
+            [&](OpBuilder &b2) -> SmallVector<Value> {
+                Value isCons = eq(b2, k, c32(b2, 1));
+                Value tail = ifElse(b2, isCons, {V()},
+                    [&](OpBuilder &b3) -> SmallVector<Value> { return {ListConsTailOp::create(b3, loc, V(), node)}; },
+                    [&](OpBuilder &) -> SmallVector<Value> { return {node}; })[0];
+                return {node, c64(b2, 0), sel(b2, isCons, c64(b2, 1), c64(b2, 0)), tail};
+            });
+        return {k, node, r[0], r[1], r[2], r[3]};
+    }
+    // The current element, of slot kind `kind` (the position must not be at Nil).
+    Value elem(OpBuilder &bb, const Pos &p, int64_t kind) {
+        return ifElse(bb, eq(bb, p.kind, c32(bb, 2)), {typeOfKind(ctx, kind)},
+            [&](OpBuilder &b2) -> SmallVector<Value> { return {loadAt(b2, p.backing, p.i, kind)}; },
+            [&](OpBuilder &b2) -> SmallVector<Value> {
+                return {ListConsHeadOp::create(b2, loc, typeOfKind(ctx, kind), p.node)};
+            })[0];
+    }
+    // The position one element on.
+    Pos advance(OpBuilder &bb, const Pos &p) {
+        Value i1v = add(bb, p.i, c64(bb, 1));
+        Value stay = andI(bb, eq(bb, p.kind, c32(bb, 2)), slt(bb, i1v, p.end));
+        SmallVector<Value> r = ifElse(bb, stay, posTypes(),
+            [&](OpBuilder &) -> SmallVector<Value> { return {p.kind, p.node, p.backing, i1v, p.end, p.next}; },
+            [&](OpBuilder &b2) -> SmallVector<Value> { return enter(b2, p.next).vals(); });
+        return Pos::of(r);
+    }
+    Value atNil(OpBuilder &bb, const Pos &p) { return eq(bb, p.kind, c32(bb, 0)); }
+
+
+    // How many elements are left from `p`, counted per node, up to `limit`.
+    Value countAhead(OpBuilder &bb, const Pos &p, Value limit) {
+        SmallVector<Value> inits = p.vals();
+        inits.push_back(c64(bb, 0));
+        SmallVector<Type> types = posTypes();
+        types.push_back(i64());
+        auto w = scf::WhileOp::create(bb, loc, types, inits,
+            [&](OpBuilder &b2, Location, ValueRange a) {
+                Value go = andI(b2, slt(b2, a[6], limit), ne(b2, a[0], c32(b2, 0)));
+                scf::ConditionOp::create(b2, loc, go, a);
+            },
+            [&](OpBuilder &b2, Location, ValueRange a) {
+                Pos q = Pos::of(a);
+                Value take = minS(b2, sub(b2, q.end, q.i), sub(b2, limit, a[6]));
+                SmallVector<Value> y = enter(b2, q.next).vals();
+                y.push_back(add(b2, a[6], take));
+                scf::YieldOp::create(b2, loc, y);
+            });
+        return w.getResult(6);
+    }
+
+    // The length of `list`: its leading cons cells, then the first chunk's `len` (HEAP_037).
+    Value lengthOf(OpBuilder &bb, Value list) {
+        auto w = scf::WhileOp::create(bb, loc, TypeRange{V(), i64()}, ValueRange{list, c64(bb, 0)},
+            [&](OpBuilder &b2, Location, ValueRange a) {
+                scf::ConditionOp::create(b2, loc, eq(b2, nodeKind(b2, a[0]), c32(b2, 1)), a);
+            },
+            [&](OpBuilder &b2, Location, ValueRange a) {
+                scf::YieldOp::create(b2, loc, ValueRange{ListConsTailOp::create(b2, loc, V(), a[0]),
+                                                          add(b2, a[1], c64(b2, 1))});
+            });
+        Value node = w.getResult(0), n = w.getResult(1);
+        return ifElse(bb, eq(bb, nodeKind(bb, node), c32(bb, 2)), {i64()},
+            [&](OpBuilder &b2) -> SmallVector<Value> {
+                return {add(b2, n, ListChunkOp::create(b2, loc, TypeRange{V(), i64(), i64(), V()}, node).getLen())};
+            },
+            [&](OpBuilder &) -> SmallVector<Value> { return {n}; })[0];
+    }
+
+    // Links the finished backings in `temp` (newest first; the newest holds `lastCount` elements, every other
+    // its capacity) in front of `tail`, of length `tailLen`; `total` elements in all, of slot kind `kind`.
+    // Under four elements (one backing), cons cells instead.
+    // With `consOut`, every result is cons cells, built from the newest backing's last element back (the
+    // backings are then temporary).
+    bool consOut = false;
+    Value link(OpBuilder &bb, Value temp, Value total, Value lastCount, Value tail, Value tailLen, int64_t kind) {
+        if (consOut)
+            return linkCons(bb, temp, lastCount, tail, kind);
+        return ifElse(bb, eq(bb, total, c64(bb, 0)), {V()},
+            [&](OpBuilder &) -> SmallVector<Value> { return {tail}; },
+            [&](OpBuilder &b2) -> SmallVector<Value> {
+                return {ifElse(b2, slt(b2, total, c64(b2, 4)), {V()},
+                    [&](OpBuilder &b3) -> SmallVector<Value> {
+                        Value bk = ListConsHeadOp::create(b3, loc, V(), temp);
+                        auto f = scf::ForOp::create(b3, loc, c64(b3, 0), total, c64(b3, 1), ValueRange{tail},
+                            [&](OpBuilder &b4, Location, Value j, ValueRange it) {
+                                Value idx = sub(b4, sub(b4, total, c64(b4, 1)), j);
+                                scf::YieldOp::create(b4, loc, ValueRange{cons(b4, loadAt(b4, bk, idx, kind), kind, it[0])});
+                            });
+                        return {f.getResult(0)};
+                    },
+                    [&](OpBuilder &b3) -> SmallVector<Value> {
+                        auto w = scf::WhileOp::create(b3, loc, TypeRange{V(), V(), i64(), i1()},
+                            ValueRange{temp, tail, tailLen, arith::ConstantOp::create(b3, loc, b3.getBoolAttr(true))},
+                            [&](OpBuilder &b4, Location, ValueRange a) {
+                                scf::ConditionOp::create(b4, loc, eq(b4, nodeKind(b4, a[0]), c32(b4, 1)), a);
+                            },
+                            [&](OpBuilder &b4, Location, ValueRange a) {
+                                Value bk = ListConsHeadOp::create(b4, loc, V(), a[0]);
+                                Value k = sel(b4, a[3], lastCount, capacity(b4, bk));
+                                Value len = add(b4, a[2], k);
+                                Value ch = ListMakeChunkOp::create(b4, loc, V(), bk, c64(b4, 0), len, a[1],
+                                                                   b4.getI64IntegerAttr(kind));
+                                scf::YieldOp::create(b4, loc, ValueRange{ListConsTailOp::create(b4, loc, V(), a[0]), ch, len,
+                                    arith::ConstantOp::create(b4, loc, b4.getBoolAttr(false))});
+                            });
+                        return {w.getResult(1)};
+                    })[0]};
+            })[0];
+    }
+
+    // The backings in `temp` (newest first; the newest holds `lastCount` elements, every other its capacity)
+    // as cons cells in front of `tail`.
+    Value linkCons(OpBuilder &bb, Value temp, Value lastCount, Value tail, int64_t kind) {
+        auto w = scf::WhileOp::create(bb, loc, TypeRange{V(), V(), i1()},
+            ValueRange{temp, tail, arith::ConstantOp::create(bb, loc, bb.getBoolAttr(true))},
+            [&](OpBuilder &b2, Location, ValueRange a) {
+                scf::ConditionOp::create(b2, loc, eq(b2, nodeKind(b2, a[0]), c32(b2, 1)), a);
+            },
+            [&](OpBuilder &b2, Location, ValueRange a) {
+                Value bk = ListConsHeadOp::create(b2, loc, V(), a[0]);
+                Value k = sel(b2, a[2], lastCount, capacity(b2, bk));
+                auto f = scf::ForOp::create(b2, loc, c64(b2, 0), k, c64(b2, 1), ValueRange{a[1]},
+                    [&](OpBuilder &b3, Location, Value j, ValueRange it) {
+                        Value idx = sub(b3, sub(b3, k, c64(b3, 1)), j);
+                        scf::YieldOp::create(b3, loc, ValueRange{cons(b3, loadAt(b3, bk, idx, kind), kind, it[0])});
+                    });
+                scf::YieldOp::create(b2, loc, ValueRange{ListConsTailOp::create(b2, loc, V(), a[0]), f.getResult(0),
+                                                          arith::ConstantOp::create(b2, loc, b2.getBoolAttr(false))});
+            });
+        return w.getResult(1);
+    }
+
+    // A one-to-one forward build (map, mapN, indexedMap, a copy): from the positions `ins`, `produce` gives
+    // each element of the result and the positions after it (and the carried `extras`), until the shortest
+    // input ends or, with `limit`, `limit` elements are made. The result goes in front of `tail`.
+    using Produce = llvm::function_ref<std::pair<Value, SmallVector<Value>>(OpBuilder &, ArrayRef<Pos>, ValueRange)>;
+    // Under four elements (every input ends within three, or `limit` is under four), the elements are made
+    // straight into SSA values and consed, with no backing; otherwise `buildLong`.
+    Value build(OpBuilder &bb, ArrayRef<Pos> ins, int64_t outKind, ValueRange extras, Produce produce,
+                Value tail, Value tailLen, Value limit = Value()) {
+        Value c0 = c64(bb, 4);
+        if (limit) c0 = minS(bb, c0, limit);
+        for (const Pos &p : ins) c0 = minS(bb, c0, countAhead(bb, p, c64(bb, 4)));
+        return ifElse(bb, slt(bb, c0, c64(bb, 4)), {V()},
+            [&](OpBuilder &b2) -> SmallVector<Value> {
+                SmallVector<Value> state;
+                for (const Pos &p : ins) { auto v = p.vals(); state.append(v.begin(), v.end()); }
+                state.append(extras.begin(), extras.end());
+                SmallVector<Type> stTypes;
+                for (Value v : state) stTypes.push_back(v.getType());
+                Type rt = typeOfKind(ctx, outKind);
+                size_t n = ins.size(), ne = extras.size();
+                SmallVector<Value, 3> vals, conds;
+                for (int j = 0; j < 3; ++j) {
+                    Value cj = slt(b2, c64(b2, j), c0);
+                    SmallVector<Type> ts{rt};
+                    ts.append(stTypes.begin(), stTypes.end());
+                    SmallVector<Value> r = ifElse(b2, cj, ts,
+                        [&](OpBuilder &b3) -> SmallVector<Value> {
+                            SmallVector<Pos> ps;
+                            for (size_t k = 0; k < n; ++k) ps.push_back(Pos::of(ValueRange(state).slice(k * 6, 6)));
+                            auto pr = produce(b3, ps, ValueRange(state).slice(n * 6, ne));
+                            SmallVector<Value> y{pr.first};
+                            y.append(pr.second.begin(), pr.second.end());
+                            return y;
+                        },
+                        [&](OpBuilder &b3) -> SmallVector<Value> {
+                            SmallVector<Value> y{dummyOf(b3, outKind)};
+                            y.append(state.begin(), state.end());
+                            return y;
+                        });
+                    vals.push_back(r[0]);
+                    conds.push_back(cj);
+                    state.assign(r.begin() + 1, r.end());
+                }
+                Value res = tail;
+                for (int j = 2; j >= 0; --j) {
+                    Value cur = res;
+                    res = ifElse(b2, conds[j], {V()},
+                        [&](OpBuilder &b3) -> SmallVector<Value> { return {cons(b3, vals[j], outKind, cur)}; },
+                        [&](OpBuilder &) -> SmallVector<Value> { return {cur}; })[0];
+                }
+                return {res};
+            },
+            [&](OpBuilder &b2) -> SmallVector<Value> {
+                return {buildLong(b2, ins, outKind, extras, produce, tail, tailLen, limit)};
+            })[0];
+    }
+
+    Value buildLong(OpBuilder &bb, ArrayRef<Pos> ins, int64_t outKind, ValueRange extras, Produce produce,
+                    Value tail, Value tailLen, Value limit = Value()) {
+        size_t n = ins.size(), ne = extras.size();
+        SmallVector<Value> inits;
+        SmallVector<Type> types;
+        for (const Pos &p : ins) {
+            auto v = p.vals();
+            inits.append(v.begin(), v.end());
+            auto t = posTypes();
+            types.append(t.begin(), t.end());
+        }
+        size_t base = n * 6; // temp, total, lastCount, then the extras
+        inits.append({nil(bb), c64(bb, 0), c64(bb, 0)});
+        types.append({V(), i64(), i64()});
+        inits.append(extras.begin(), extras.end());
+        for (Value e : extras) types.push_back(e.getType());
+        SmallVector<Type> condTypes(types);
+        condTypes.push_back(i64()); // the segment's size
+        auto w = scf::WhileOp::create(bb, loc, condTypes, inits,
+            [&](OpBuilder &b2, Location, ValueRange a) {
+                Value lim = c64(b2, kSegment);
+                if (limit) lim = minS(b2, lim, sub(b2, limit, a[base + 1]));
+                Value c = lim;
+                for (size_t k = 0; k < n; ++k)
+                    c = minS(b2, c, countAhead(b2, Pos::of(a.slice(k * 6, 6)), lim));
+                SmallVector<Value> fwd(a.begin(), a.end());
+                fwd.push_back(c);
+                scf::ConditionOp::create(b2, loc, sgtZero(b2, c), fwd);
+            },
+            [&](OpBuilder &b2, Location, ValueRange a) {
+                Value c = a.back();
+                auto alloc = SpanAllocOp::create(b2, loc, V(), cursorOf(outKind),
+                                                 arith::TruncIOp::create(b2, loc, i32(), c));
+                Value bk = alloc.getBuffer(), cur = alloc.getCursor();
+                SmallVector<Value> fInits(a.begin(), a.begin() + base);
+                fInits.append(a.begin() + base + 3, a.begin() + base + 3 + ne);
+                auto f = scf::ForOp::create(b2, loc, c64(b2, 0), c, c64(b2, 1), fInits,
+                    [&](OpBuilder &b3, Location, Value j, ValueRange it) {
+                        SmallVector<Pos> ps;
+                        for (size_t k = 0; k < n; ++k) ps.push_back(Pos::of(it.slice(k * 6, 6)));
+                        auto pr = produce(b3, ps, it.slice(base, ne));
+                        SpanStoreOp::create(b3, loc, bk, cur, j, pr.first);
+                        scf::YieldOp::create(b3, loc, pr.second);
+                    });
+                SpanFinishOp::create(b2, loc, bk, cur);
+                SmallVector<Value> y(f.getResults().begin(), f.getResults().begin() + base);
+                y.push_back(cons(b2, bk, 0, a[base]));
+                y.push_back(add(b2, a[base + 1], c));
+                y.push_back(c);
+                y.append(f.getResults().begin() + base, f.getResults().end());
+                scf::YieldOp::create(b2, loc, y);
+            });
+        return link(bb, w.getResult(base), w.getResult(base + 1), w.getResult(base + 2), tail, tailLen, outKind);
+    }
+
+    // A filtering forward build (filter, filterMap): from `in`, `keep` gives whether the current element is
+    // kept and what goes in the result. Each backing is sized by the input left (up to kSegment) and filled
+    // until full or the input ends, so only the last can be short of its capacity, which a list's last chunk
+    // may be (HEAP_037); a backing that kept nothing is dropped.
+    // `keep` gives whether the current element is kept, and a builder of what goes in the result, run only
+    // where it is kept.
+    using ValueFn = std::function<Value(OpBuilder &)>;
+    using Keep = llvm::function_ref<std::pair<Value, ValueFn>(OpBuilder &, const Pos &)>;
+    Value filterBuild(OpBuilder &bb, const Pos &in, int64_t outKind, Keep keep) {
+        Value c0 = countAhead(bb, in, c64(bb, 4));
+        return ifElse(bb, slt(bb, c0, c64(bb, 4)), {V()},
+            [&](OpBuilder &b2) -> SmallVector<Value> {
+                // Under four input elements: each kept value made straight into an SSA value, then consed.
+                Pos p = in;
+                Type rt = typeOfKind(ctx, outKind);
+                SmallVector<Value, 3> vals, kept;
+                for (int j = 0; j < 3; ++j) {
+                    Value cj = slt(b2, c64(b2, j), c0);
+                    SmallVector<Type> ts{i1(), rt};
+                    auto pt = posTypes();
+                    ts.append(pt.begin(), pt.end());
+                    SmallVector<Value> r = ifElse(b2, cj, ts,
+                        [&](OpBuilder &b3) -> SmallVector<Value> {
+                            auto kv = keep(b3, p);
+                            Value v = ifElse(b3, kv.first, {rt},
+                                [&](OpBuilder &b4) -> SmallVector<Value> { return {kv.second(b4)}; },
+                                [&](OpBuilder &b4) -> SmallVector<Value> { return {dummyOf(b4, outKind)}; })[0];
+                            SmallVector<Value> y{kv.first, v};
+                            auto nv = advance(b3, p).vals();
+                            y.append(nv.begin(), nv.end());
+                            return y;
+                        },
+                        [&](OpBuilder &b3) -> SmallVector<Value> {
+                            SmallVector<Value> y{arith::ConstantOp::create(b3, loc, b3.getBoolAttr(false)), dummyOf(b3, outKind)};
+                            auto pv = p.vals();
+                            y.append(pv.begin(), pv.end());
+                            return y;
+                        });
+                    kept.push_back(r[0]);
+                    vals.push_back(r[1]);
+                    p = Pos::of(ValueRange(r).slice(2, 6));
+                }
+                Value res = nil(b2);
+                for (int j = 2; j >= 0; --j) {
+                    Value cur = res;
+                    res = ifElse(b2, kept[j], {V()},
+                        [&](OpBuilder &b3) -> SmallVector<Value> { return {cons(b3, vals[j], outKind, cur)}; },
+                        [&](OpBuilder &) -> SmallVector<Value> { return {cur}; })[0];
+                }
+                return {res};
+            },
+            [&](OpBuilder &b2) -> SmallVector<Value> { return {filterBuildLong(b2, in, outKind, keep)}; })[0];
+    }
+
+    Value filterBuildLong(OpBuilder &bb, const Pos &in, int64_t outKind, Keep keep) {
+        SmallVector<Value> inits = in.vals();
+        SmallVector<Type> types = posTypes();
+        inits.append({nil(bb), c64(bb, 0), c64(bb, 0)});
+        types.append({V(), i64(), i64()});
+        SmallVector<Type> condTypes(types);
+        condTypes.push_back(i64());
+        auto w = scf::WhileOp::create(bb, loc, condTypes, inits,
+            [&](OpBuilder &b2, Location, ValueRange a) {
+                Value c = countAhead(b2, Pos::of(a.slice(0, 6)), c64(b2, kSegment));
+                SmallVector<Value> fwd(a.begin(), a.end());
+                fwd.push_back(c);
+                scf::ConditionOp::create(b2, loc, sgtZero(b2, c), fwd);
+            },
+            [&](OpBuilder &b2, Location, ValueRange a) {
+                Value cap = a.back();
+                auto alloc = SpanAllocOp::create(b2, loc, V(), cursorOf(outKind),
+                                                 arith::TruncIOp::create(b2, loc, i32(), cap));
+                Value bk = alloc.getBuffer(), cur = alloc.getCursor();
+                SmallVector<Value> iInits(a.begin(), a.begin() + 6);
+                iInits.push_back(c64(b2, 0));
+                SmallVector<Type> iTypes = posTypes();
+                iTypes.push_back(i64());
+                auto inner = scf::WhileOp::create(b2, loc, iTypes, iInits,
+                    [&](OpBuilder &b3, Location, ValueRange x) {
+                        Value go = andI(b3, slt(b3, x[6], cap), ne(b3, x[0], c32(b3, 0)));
+                        scf::ConditionOp::create(b3, loc, go, x);
+                    },
+                    [&](OpBuilder &b3, Location, ValueRange x) {
+                        Pos p = Pos::of(x.slice(0, 6));
+                        auto kv = keep(b3, p);
+                        Value k = kv.first;
+                        scf::IfOp::create(b3, loc, k, [&](OpBuilder &b4, Location) {
+                            SpanStoreOp::create(b4, loc, bk, cur, x[6], kv.second(b4));
+                            scf::YieldOp::create(b4, loc);
+                        });
+                        SmallVector<Value> y = advance(b3, p).vals();
+                        y.push_back(sel(b3, k, add(b3, x[6], c64(b3, 1)), x[6]));
+                        scf::YieldOp::create(b3, loc, y);
+                    });
+                Value kept = inner.getResult(6);
+                SmallVector<Value> r = ifElse(b2, sgtZero(b2, kept), {V(), i64(), i64()},
+                    [&](OpBuilder &b3) -> SmallVector<Value> {
+                        SpanFinishOp::create(b3, loc, bk, cur);
+                        return {cons(b3, bk, 0, a[6]), add(b3, a[7], kept), kept};
+                    },
+                    [&](OpBuilder &) -> SmallVector<Value> { return {a[6], a[7], a[8]}; });
+                SmallVector<Value> y(inner.getResults().begin(), inner.getResults().begin() + 6);
+                y.append(r.begin(), r.end());
+                scf::YieldOp::create(b2, loc, y);
+            });
+        return link(bb, w.getResult(6), w.getResult(7), w.getResult(8), nil(bb), c64(bb, 0), outKind);
+    }
+
+    // Calls the callback on `args`, returning a `resultType` (directly with the captures first, or by applying
+    // the closure).
+    Value call(OpBuilder &bb, ValueRange args, Type resultType) {
+        if (callee) {
+            SmallVector<Value, 6> all(captures.begin(), captures.end());
+            all.append(args.begin(), args.end());
+            return CallOp::create(bb, loc, TypeRange{resultType}, all, callee, nullptr, nullptr).getResults()[0];
+        }
+        SmallVector<int8_t, 4> kinds;
+        for (Value a : args)
+            kinds.push_back(kindOfType(a.getType()));
+        SmallVector<NamedAttribute, 4> attrs{
+            bb.getNamedAttr("slot_kinds", bb.getDenseI8ArrayAttr(kinds)),
+            bb.getNamedAttr("_call_kind", bb.getStringAttr("segmentation_unknown")),
+            bb.getNamedAttr("_result_kind", bb.getIntegerAttr(bb.getIntegerType(8), kindOfType(resultType)))};
+        SmallVector<Value, 4> operands{callback};
+        operands.append(args.begin(), args.end());
+        return PapExtendOp::create(bb, loc, TypeRange{resultType}, operands, attrs).getResult();
+    }
+
+    //===--- the templates ---===//
+
+    // map, map2-map5, indexedMap (`indexed`): f over the inputs in lockstep.
+    Value mapN(ValueRange lists, bool indexed) {
+        SmallVector<Pos> ins;
+        for (Value l : lists) ins.push_back(enter(b, l));
+        Type rt = typeOfKind(ctx, resultKind);
+        SmallVector<Value> extras;
+        if (indexed) extras.push_back(c64(b, 0));
+        return build(b, ins, resultKind, extras,
+            [&](OpBuilder &bb, ArrayRef<Pos> ps, ValueRange ex) -> std::pair<Value, SmallVector<Value>> {
+                SmallVector<Value> args;
+                if (indexed) args.push_back(ex[0]);
+                for (size_t k = 0; k < ps.size(); ++k) args.push_back(elem(bb, ps[k], inKinds[k]));
+                Value v = call(bb, args, rt);
+                SmallVector<Value> next;
+                for (const Pos &p : ps) {
+                    auto vv = advance(bb, p).vals();
+                    next.append(vv.begin(), vv.end());
+                }
+                if (indexed) next.push_back(add(bb, ex[0], c64(bb, 1)));
+                return {v, next};
+            },
+            nil(b), c64(b, 0));
+    }
+
+    Value filter(Value list) {
+        return filterBuild(b, enter(b, list), inKinds[0], [&](OpBuilder &bb, const Pos &p) -> std::pair<Value, ValueFn> {
+            Value x = elem(bb, p, inKinds[0]);
+            Value r = call(bb, ValueRange{x}, V());
+            return {UnboxOp::create(bb, loc, i1(), r), [x](OpBuilder &) { return x; }};
+        });
+    }
+
+    // Clones the one-block region `r` at `bb` with its argument bound to `arg`; returns the yielded value.
+    Value inlineRegion(OpBuilder &bb, Region &r, Value arg) {
+        Block &blk = r.front();
+        IRMapping map;
+        map.map(blk.getArgument(0), arg);
+        for (Operation &o : blk.without_terminator())
+            bb.clone(o, map);
+        return map.lookupOrDefault(cast<ListUnwrapYieldOp>(blk.getTerminator()).getValue());
+    }
+
+    Value filterMap(ListFilterMapOp fm) {
+        return filterBuild(b, enter(b, fm.getList()), resultKind, [&](OpBuilder &bb, const Pos &p) -> std::pair<Value, ValueFn> {
+            Value x = elem(bb, p, inKinds[0]);
+            Value r = call(bb, ValueRange{x}, V());
+            Value k = inlineRegion(bb, fm.getIsJust(), r);
+            return {k, [this, &fm, r](OpBuilder &b4) { return inlineRegion(b4, fm.getPayload(), r); }};
+        });
+    }
+
+    Value foldl(Value acc0, Value list) {
+        Pos p0 = enter(b, list);
+        Type at = acc0.getType();
+        SmallVector<Value> inits = p0.vals();
+        inits.push_back(acc0);
+        SmallVector<Type> types = posTypes();
+        types.push_back(at);
+        auto w = scf::WhileOp::create(b, loc, types, inits,
+            [&](OpBuilder &bb, Location, ValueRange a) { scf::ConditionOp::create(bb, loc, ne(bb, a[0], c32(bb, 0)), a); },
+            [&](OpBuilder &bb, Location, ValueRange a) {
+                Pos p = Pos::of(a.slice(0, 6));
+                Value acc = call(bb, ValueRange{elem(bb, p, inKinds[0]), a[6]}, at);
+                SmallVector<Value> y = advance(bb, p).vals();
+                y.push_back(acc);
+                scf::YieldOp::create(bb, loc, y);
+            });
+        return w.getResult(6);
+    }
+
+    // foldr: the spine's nodes recorded forward in boxed backings (newest first on a temporary list), then
+    // folded from the last node, each chunk's run read backwards (SPAN_014).
+    Value foldr(Value acc0, Value list) {
+        Type at = acc0.getType();
+        // Record.
+        SmallVector<Type> condTypes{V(), V(), i64()};
+        auto rec = scf::WhileOp::create(b, loc, condTypes, ValueRange{list, nil(b)},
+            [&](OpBuilder &bb, Location, ValueRange a) {
+                auto cw = scf::WhileOp::create(bb, loc, TypeRange{V(), i64()}, ValueRange{a[0], c64(bb, 0)},
+                    [&](OpBuilder &b2, Location, ValueRange x) {
+                        Value go = andI(b2, slt(b2, x[1], c64(b2, kSegment)), ne(b2, nodeKind(b2, x[0]), c32(b2, 0)));
+                        scf::ConditionOp::create(b2, loc, go, x);
+                    },
+                    [&](OpBuilder &b2, Location, ValueRange x) {
+                        scf::YieldOp::create(b2, loc, ValueRange{nextOf(b2, x[0]), add(b2, x[1], c64(b2, 1))});
+                    });
+                scf::ConditionOp::create(bb, loc, sgtZero(bb, cw.getResult(1)), ValueRange{a[0], a[1], cw.getResult(1)});
+            },
+            [&](OpBuilder &bb, Location, ValueRange a) {
+                Value c = a[2];
+                auto alloc = SpanAllocOp::create(bb, loc, V(), cursorOf(0), arith::TruncIOp::create(bb, loc, i32(), c));
+                Value bk = alloc.getBuffer(), cur = alloc.getCursor();
+                auto f = scf::ForOp::create(bb, loc, c64(bb, 0), c, c64(bb, 1), ValueRange{a[0]},
+                    [&](OpBuilder &b2, Location, Value j, ValueRange it) {
+                        SpanStoreOp::create(b2, loc, bk, cur, j, it[0]);
+                        scf::YieldOp::create(b2, loc, ValueRange{nextOf(b2, it[0])});
+                    });
+                SpanFinishOp::create(bb, loc, bk, cur);
+                scf::YieldOp::create(bb, loc, ValueRange{f.getResult(0), cons(bb, bk, 0, a[1])});
+            });
+        Value temp = rec.getResult(1);
+        // Fold.
+        auto w = scf::WhileOp::create(b, loc, TypeRange{V(), at}, ValueRange{temp, acc0},
+            [&](OpBuilder &bb, Location, ValueRange a) { scf::ConditionOp::create(bb, loc, eq(bb, nodeKind(bb, a[0]), c32(bb, 1)), a); },
+            [&](OpBuilder &bb, Location, ValueRange a) {
+                Value bk = ListConsHeadOp::create(bb, loc, V(), a[0]);
+                Value k = capacity(bb, bk);
+                auto f = scf::ForOp::create(bb, loc, c64(bb, 0), k, c64(bb, 1), ValueRange{a[1]},
+                    [&](OpBuilder &b2, Location, Value j, ValueRange it) {
+                        Value node = loadAt(b2, bk, sub(b2, sub(b2, k, c64(b2, 1)), j), 0);
+                        Value acc = ifElse(b2, eq(b2, nodeKind(b2, node), c32(b2, 1)), {at},
+                            [&](OpBuilder &b3) -> SmallVector<Value> {
+                                Value x = ListConsHeadOp::create(b3, loc, typeOfKind(ctx, inKinds[0]), node);
+                                return {call(b3, ValueRange{x, it[0]}, at)};
+                            },
+                            [&](OpBuilder &b3) -> SmallVector<Value> {
+                                Pos p = enter(b3, node);
+                                Value run = sub(b3, p.end, p.i);
+                                auto g = scf::ForOp::create(b3, loc, c64(b3, 0), run, c64(b3, 1), ValueRange{it[0]},
+                                    [&](OpBuilder &b4, Location, Value t, ValueRange it2) {
+                                        Value idx = sub(b4, sub(b4, p.end, c64(b4, 1)), t);
+                                        Value x = loadAt(b4, p.backing, idx, inKinds[0]);
+                                        scf::YieldOp::create(b4, loc, ValueRange{call(b4, ValueRange{x, it2[0]}, at)});
+                                    });
+                                return {g.getResult(0)};
+                            })[0];
+                        scf::YieldOp::create(b2, loc, ValueRange{acc});
+                    });
+                scf::YieldOp::create(bb, loc, ValueRange{ListConsTailOp::create(bb, loc, V(), a[0]), f.getResult(0)});
+            });
+        return w.getResult(1);
+    }
+
+    Value length(Value list) { return lengthOf(b, list); }
+
+    // reverse: segments counted ahead, each backing filled back to front, each chunk pointing at the one
+    // before (the first segment's chunk is the result's tail).
+    Value reverse(Value list, int64_t kind) {
+        Pos p0 = enter(b, list);
+        SmallVector<Value> inits = p0.vals();
+        inits.append({nil(b), c64(b, 0)});
+        SmallVector<Type> types = posTypes();
+        types.append({V(), i64()});
+        SmallVector<Type> condTypes(types);
+        condTypes.push_back(i64());
+        auto w = scf::WhileOp::create(b, loc, condTypes, inits,
+            [&](OpBuilder &bb, Location, ValueRange a) {
+                Value c = countAhead(bb, Pos::of(a.slice(0, 6)), c64(bb, kSegment));
+                SmallVector<Value> fwd(a.begin(), a.end());
+                fwd.push_back(c);
+                scf::ConditionOp::create(bb, loc, sgtZero(bb, c), fwd);
+            },
+            [&](OpBuilder &bb, Location, ValueRange a) {
+                Value c = a[8];
+                auto alloc = SpanAllocOp::create(bb, loc, V(), cursorOf(kind), arith::TruncIOp::create(bb, loc, i32(), c));
+                Value bk = alloc.getBuffer(), cur = alloc.getCursor();
+                auto f = scf::ForOp::create(bb, loc, c64(bb, 0), c, c64(bb, 1), a.slice(0, 6),
+                    [&](OpBuilder &b2, Location, Value j, ValueRange it) {
+                        Pos p = Pos::of(it);
+                        SpanStoreOp::create(b2, loc, bk, cur, sub(b2, sub(b2, c, c64(b2, 1)), j), elem(b2, p, kind));
+                        scf::YieldOp::create(b2, loc, advance(b2, p).vals());
+                    });
+                SpanFinishOp::create(bb, loc, bk, cur);
+                Pos after = Pos::of(f.getResults());
+                Value small = andI(bb, andI(bb, eq(bb, a[7], c64(bb, 0)), slt(bb, c, c64(bb, 4))), atNil(bb, after));
+                Value res = ifElse(bb, small, {V()},
+                    [&](OpBuilder &b2) -> SmallVector<Value> {
+                        auto g = scf::ForOp::create(b2, loc, c64(b2, 0), c, c64(b2, 1), ValueRange{a[6]},
+                            [&](OpBuilder &b3, Location, Value j, ValueRange it) {
+                                Value idx = sub(b3, sub(b3, c, c64(b3, 1)), j);
+                                scf::YieldOp::create(b3, loc, ValueRange{cons(b3, loadAt(b3, bk, idx, kind), kind, it[0])});
+                            });
+                        return {g.getResult(0)};
+                    },
+                    [&](OpBuilder &b2) -> SmallVector<Value> {
+                        return {ListMakeChunkOp::create(b2, loc, V(), bk, c64(b2, 0), add(b2, a[7], c), a[6],
+                                                        b2.getI64IntegerAttr(kind))};
+                    })[0];
+                SmallVector<Value> y = after.vals();
+                y.append({res, add(bb, a[7], c)});
+                scf::YieldOp::create(bb, loc, y);
+            });
+        return w.getResult(6);
+    }
+
+    // A copy of `xs` (all of it, or its first `limit` elements) in front of `tail`.
+    Value copyOnto(OpBuilder &bb, Value xs, int64_t kind, Value tail, Value tailLen, Value limit = Value()) {
+        Pos p = enter(bb, xs);
+        return build(bb, {p}, kind, {},
+            [&](OpBuilder &b2, ArrayRef<Pos> ps, ValueRange) -> std::pair<Value, SmallVector<Value>> {
+                Value x = elem(b2, ps[0], kind);
+                auto nv = advance(b2, ps[0]).vals();
+                return {x, SmallVector<Value>(nv.begin(), nv.end())};
+            },
+            tail, tailLen, limit);
+    }
+
+    // xs ++ ys: `ys` when xs is empty, `xs` when ys is, else xs copied in front of ys.
+    Value appendOf(OpBuilder &bb, Value xs, Value ys, int64_t kind) {
+        return ifElse(bb, eq(bb, nodeKind(bb, xs), c32(bb, 0)), {V()},
+            [&](OpBuilder &) -> SmallVector<Value> { return {ys}; },
+            [&](OpBuilder &b2) -> SmallVector<Value> {
+                return {ifElse(b2, eq(b2, nodeKind(b2, ys), c32(b2, 0)), {V()},
+                    [&](OpBuilder &) -> SmallVector<Value> { return {xs}; },
+                    [&](OpBuilder &b3) -> SmallVector<Value> { return {copyOnto(b3, xs, kind, ys, lengthOf(b3, ys))}; })[0]};
+            })[0];
+    }
+
+    // concat: one forward build across the inner lists, in segments, the last non-empty inner list shared as
+    // the tail, so the result is chunked as a single copy is (not a chain of per-list appends).
+    Value concat(Value lists, int64_t kind) {
+        // Pass 1: the last non-empty inner list, and how many elements come before it (a walk of the outer
+        // list by position, which allocates nothing).
+        Pos q0 = enter(b, lists);
+        SmallVector<Value> qi = q0.vals();
+        qi.append({nil(b), c64(b, 0), c64(b, 0)}); // last, total before last, total
+        SmallVector<Type> qt = posTypes();
+        qt.append({V(), i64(), i64()});
+        auto p1w = scf::WhileOp::create(b, loc, qt, qi,
+            [&](OpBuilder &bb, Location, ValueRange a) { scf::ConditionOp::create(bb, loc, ne(bb, a[0], c32(bb, 0)), a); },
+            [&](OpBuilder &bb, Location, ValueRange a) {
+                Pos p = Pos::of(a.slice(0, 6));
+                Value inner = elem(bb, p, 0);
+                Value len = lengthOf(bb, inner);
+                Value nonEmpty = sgtZero(bb, len);
+                SmallVector<Value> y = advance(bb, p).vals();
+                y.append({sel(bb, nonEmpty, inner, a[6]), sel(bb, nonEmpty, a[8], a[7]), add(bb, a[8], len)});
+                scf::YieldOp::create(bb, loc, y);
+            });
+        struct { Value r1, r2; Value getResult(int i) { return i == 1 ? r1 : r2; } } p1{p1w.getResult(6), p1w.getResult(7)};
+        Value last = p1.getResult(1), before = p1.getResult(2);
+        // Pass 2: `before` elements copied from the inner lists in order, in front of `last`.
+        Pos out0 = enter(b, lists);
+        Value firstInner = ifElse(b, atNil(b, out0), {V()},
+            [&](OpBuilder &bb) -> SmallVector<Value> { return {nil(bb)}; },
+            [&](OpBuilder &bb) -> SmallVector<Value> { return {elem(bb, out0, 0)}; })[0];
+        SmallVector<Value> inits = out0.vals();               // the outer position
+        auto in0 = enter(b, firstInner).vals();
+        inits.append(in0.begin(), in0.end());                  // the inner position
+        inits.append({nil(b), c64(b, 0), c64(b, 0)});          // temp, total, lastCount
+        SmallVector<Type> types = posTypes();
+        auto pt = posTypes();
+        types.append(pt.begin(), pt.end());
+        types.append({V(), i64(), i64()});
+        SmallVector<Type> condTypes(types);
+        condTypes.push_back(i64());
+        auto w = scf::WhileOp::create(b, loc, condTypes, inits,
+            [&](OpBuilder &bb, Location, ValueRange a) {
+                Value c = minS(bb, c64(bb, kSegment), sub(bb, before, a[13]));
+                SmallVector<Value> fwd(a.begin(), a.end());
+                fwd.push_back(c);
+                scf::ConditionOp::create(bb, loc, sgtZero(bb, c), fwd);
+            },
+            [&](OpBuilder &bb, Location, ValueRange a) {
+                Value c = a.back();
+                auto alloc = SpanAllocOp::create(bb, loc, V(), cursorOf(kind), arith::TruncIOp::create(bb, loc, i32(), c));
+                Value bk = alloc.getBuffer(), cur = alloc.getCursor();
+                SmallVector<Value> fi(a.begin(), a.begin() + 12);
+                fi.push_back(c64(bb, 0));
+                SmallVector<Type> ft = posTypes();
+                ft.append(pt.begin(), pt.end());
+                ft.push_back(i64());
+                auto fill = scf::WhileOp::create(bb, loc, ft, fi,
+                    [&](OpBuilder &b2, Location, ValueRange x) { scf::ConditionOp::create(b2, loc, slt(b2, x[12], c), x); },
+                    [&](OpBuilder &b2, Location, ValueRange x) {
+                        Pos outer = Pos::of(x.slice(0, 6)), inner = Pos::of(x.slice(6, 6));
+                        SmallVector<Value> y = ifElse(b2, atNil(b2, inner), ft,
+                            [&](OpBuilder &b3) -> SmallVector<Value> {
+                                // The inner list is done: the next inner list.
+                                Pos o2 = advance(b3, outer);
+                                Value nx = elem(b3, o2, 0);
+                                SmallVector<Value> r = o2.vals();
+                                auto iv = enter(b3, nx).vals();
+                                r.append(iv.begin(), iv.end());
+                                r.push_back(x[12]);
+                                return r;
+                            },
+                            [&](OpBuilder &b3) -> SmallVector<Value> {
+                                SpanStoreOp::create(b3, loc, bk, cur, x[12], elem(b3, inner, kind));
+                                SmallVector<Value> r = outer.vals();
+                                auto iv = advance(b3, inner).vals();
+                                r.append(iv.begin(), iv.end());
+                                r.push_back(add(b3, x[12], c64(b3, 1)));
+                                return r;
+                            });
+                        scf::YieldOp::create(b2, loc, y);
+                    });
+                SpanFinishOp::create(bb, loc, bk, cur);
+                SmallVector<Value> y(fill.getResults().begin(), fill.getResults().begin() + 12);
+                y.append({cons(bb, bk, 0, a[12]), add(bb, a[13], c), c});
+                scf::YieldOp::create(bb, loc, y);
+            });
+        return link(b, w.getResult(12), w.getResult(13), w.getResult(14), last, lengthOf(b, last), kind);
+    }
+
+    // take n: Nil when n <= 0, the list itself when n reaches its length, else a copy of the first n.
+    Value take(Value n, Value list, int64_t kind) {
+        return ifElse(b, sle(b, n, c64(b, 0)), {V()},
+            [&](OpBuilder &bb) -> SmallVector<Value> { return {nil(bb)}; },
+            [&](OpBuilder &bb) -> SmallVector<Value> {
+                return {ifElse(bb, sge(bb, n, lengthOf(bb, list)), {V()},
+                    [&](OpBuilder &) -> SmallVector<Value> { return {list}; },
+                    [&](OpBuilder &b2) -> SmallVector<Value> { return {copyOnto(b2, list, kind, nil(b2), c64(b2, 0), n)}; })[0]};
+            })[0];
+    }
+
+    // drop n: walks cons cells; in a chunk, Nil when n reaches `len`, a view at offset + n when n is inside
+    // the run, else the next node with n less the run.
+    Value drop(Value n, Value list, int64_t kind) {
+        auto w = scf::WhileOp::create(b, loc, TypeRange{V(), i64(), V(), i1()},
+            ValueRange{list, n, nil(b), arith::ConstantOp::create(b, loc, b.getBoolAttr(false))},
+            [&](OpBuilder &bb, Location, ValueRange a) {
+                Value go = andI(bb, andI(bb, arith::CmpIOp::create(bb, loc, arith::CmpIPredicate::sgt, a[1], c64(bb, 0)),
+                                         ne(bb, nodeKind(bb, a[0]), c32(bb, 0))),
+                                arith::XOrIOp::create(bb, loc, a[3], arith::ConstantOp::create(bb, loc, bb.getBoolAttr(true))));
+                scf::ConditionOp::create(bb, loc, go, a);
+            },
+            [&](OpBuilder &bb, Location, ValueRange a) {
+                Value node = a[0], m = a[1];
+                SmallVector<Value> y = ifElse(bb, eq(bb, nodeKind(bb, node), c32(bb, 1)), {V(), i64(), V(), i1()},
+                    [&](OpBuilder &b2) -> SmallVector<Value> {
+                        return {ListConsTailOp::create(b2, loc, V(), node), sub(b2, m, c64(b2, 1)), a[2], a[3]};
+                    },
+                    [&](OpBuilder &b2) -> SmallVector<Value> {
+                        auto ch = ListChunkOp::create(b2, loc, TypeRange{V(), i64(), i64(), V()}, node);
+                        Value run = minS(b2, ch.getLen(), sub(b2, capacity(b2, ch.getBacking()), ch.getOffset()));
+                        return ifElse(b2, sge(b2, m, ch.getLen()), {V(), i64(), V(), i1()},
+                            [&](OpBuilder &b3) -> SmallVector<Value> {
+                                return {nil(b3), c64(b3, 0), nil(b3), arith::ConstantOp::create(b3, loc, b3.getBoolAttr(false))};
+                            },
+                            [&](OpBuilder &b3) -> SmallVector<Value> {
+                                return ifElse(b3, slt(b3, m, run), {V(), i64(), V(), i1()},
+                                    [&](OpBuilder &b4) -> SmallVector<Value> {
+                                        Value view = ListMakeChunkOp::create(b4, loc, V(), ch.getBacking(),
+                                            add(b4, ch.getOffset(), m), sub(b4, ch.getLen(), m), ch.getNext(),
+                                            b4.getI64IntegerAttr(kind));
+                                        return {node, c64(b4, 0), view, arith::ConstantOp::create(b4, loc, b4.getBoolAttr(true))};
+                                    },
+                                    [&](OpBuilder &b4) -> SmallVector<Value> {
+                                        return {ch.getNext(), sub(b4, m, run), a[2], a[3]};
+                                    });
+                            });
+                    });
+                scf::YieldOp::create(bb, loc, y);
+            });
+        // A view, when one was made; else the node the walk stopped at.
+        return sel(b, w.getResult(3), w.getResult(2), w.getResult(0));
+    }
+
+    Value sgtZero(OpBuilder &bb, Value v) { return arith::CmpIOp::create(bb, loc, arith::CmpIPredicate::sgt, v, c64(bb, 0)); }
+
+    Operation *op;
+    OpBuilder b;
+    Location loc;
+    MLIRContext *ctx;
+    Value callback;
+    FlatSymbolRefAttr callee;
+    SmallVector<Value, 4> captures;
+    SmallVector<int64_t, 5> inKinds;
+    int64_t resultKind = 0;
+};
+
 struct EcoSpanTemplatePass
     : public PassWrapper<EcoSpanTemplatePass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoSpanTemplatePass)
@@ -925,6 +1795,74 @@ struct EcoSpanTemplatePass
                                  static_cast<long long>(direct[k]), static_cast<long long>(generic[k]));
         }
     }
+    // Expands the List template ops (plans/eco-span-05). An eco.list.append without `kind` keeps its C++
+    // lowering (list.chunks off, D8).
+    void expandLists() {
+        SmallVector<Operation *> ops;
+        getOperation().walk([&](Operation *op) {
+            if (isa<ListMapOp, ListMap2Op, ListMap3Op, ListMap4Op, ListMap5Op, ListIndexedMapOp, ListFilterOp,
+                    ListFilterMapOp, ListFoldlOp, ListFoldrOp, ListLengthOp, ListReverseOp, ListConcatOp,
+                    ListTakeOp, ListDropOp>(op))
+                ops.push_back(op);
+            else if (auto a = dyn_cast<ListAppendOp>(op))
+                if (a.getKind())
+                    ops.push_back(op);
+        });
+        int64_t direct[kLCount] = {}, generic[kLCount] = {};
+        // The map family builds cons cells (plans/eco-span-05, P3 measurement): a chunked result costs every
+        // later `x :: rest` walk in compiled Elm a view per element. ECO_LIST_TEMPLATE_CHUNKS=1 builds chunks.
+        const char *chunksEnv = ::getenv("ECO_LIST_TEMPLATE_CHUNKS");
+        bool consMaps = !(chunksEnv && chunksEnv[0] == '1');
+        for (Operation *op : ops) {
+            ListTemplateExpander e(op);
+            e.consOut = consMaps && isa<ListMapOp, ListMap2Op, ListMap3Op, ListMap4Op, ListMap5Op, ListIndexedMapOp,
+                                         ListFilterOp, ListFilterMapOp>(op);
+            int k = kLCount;
+            Value r;
+            if (auto o = dyn_cast<ListMapOp>(op)) {
+                e.setCallback(o); k = kLMap; r = e.mapN(ValueRange{o.getList()}, false);
+            } else if (auto o = dyn_cast<ListMap2Op>(op)) {
+                e.setCallback(o); k = kLMapN; r = e.mapN(ValueRange{o.getXs(), o.getYs()}, false);
+            } else if (auto o = dyn_cast<ListMap3Op>(op)) {
+                e.setCallback(o); k = kLMapN; r = e.mapN(ValueRange{o.getXs(), o.getYs(), o.getZs()}, false);
+            } else if (auto o = dyn_cast<ListMap4Op>(op)) {
+                e.setCallback(o); k = kLMapN; r = e.mapN(ValueRange{o.getWs(), o.getXs(), o.getYs(), o.getZs()}, false);
+            } else if (auto o = dyn_cast<ListMap5Op>(op)) {
+                e.setCallback(o); k = kLMapN;
+                r = e.mapN(ValueRange{o.getVs(), o.getWs(), o.getXs(), o.getYs(), o.getZs()}, false);
+            } else if (auto o = dyn_cast<ListIndexedMapOp>(op)) {
+                e.setCallback(o); k = kLIndexedMap; r = e.mapN(ValueRange{o.getList()}, true);
+            } else if (auto o = dyn_cast<ListFilterOp>(op)) {
+                e.setCallback(o); k = kLFilter; r = e.filter(o.getList());
+            } else if (auto o = dyn_cast<ListFilterMapOp>(op)) {
+                e.setCallback(o); k = kLFilterMap; r = e.filterMap(o);
+            } else if (auto o = dyn_cast<ListFoldlOp>(op)) {
+                e.setCallback(o); k = kLFoldl; r = e.foldl(o.getAcc(), o.getList());
+            } else if (auto o = dyn_cast<ListFoldrOp>(op)) {
+                e.setCallback(o); k = kLFoldr; r = e.foldr(o.getAcc(), o.getList());
+            } else if (auto o = dyn_cast<ListLengthOp>(op)) {
+                k = kLLength; r = e.length(o.getList());
+            } else if (auto o = dyn_cast<ListReverseOp>(op)) {
+                k = kLReverse; r = e.reverse(o.getList(), o.getKind());
+            } else if (auto o = dyn_cast<ListAppendOp>(op)) {
+                k = kLAppend; r = e.appendOf(e.b, o.getLhs(), o.getRhs(), *o.getKind());
+            } else if (auto o = dyn_cast<ListConcatOp>(op)) {
+                k = kLConcat; r = e.concat(o.getLists(), o.getKind());
+            } else if (auto o = dyn_cast<ListTakeOp>(op)) {
+                k = kLTake; r = e.take(o.getN(), o.getList(), o.getKind());
+            } else if (auto o = dyn_cast<ListDropOp>(op)) {
+                k = kLDrop; r = e.drop(o.getN(), o.getList(), o.getKind());
+            }
+            (op->getAttr("callee") ? direct : generic)[k]++;
+            e.replaceWith(r);
+        }
+        if (::getenv("ECO_SPAN_TEMPLATE_REPORT"))
+            for (int k = 0; k < kLCount; ++k)
+                if (direct[k] || generic[k])
+                    std::fprintf(stderr, "[span-template] %s direct=%lld generic=%lld\n", kListKindNames[k],
+                                 static_cast<long long>(direct[k]), static_cast<long long>(generic[k]));
+    }
+
     void getDependentDialects(DialectRegistry &registry) const override {
         registry.insert<arith::ArithDialect, scf::SCFDialect, func::FuncDialect>();
     }
@@ -936,6 +1874,7 @@ struct EcoSpanTemplatePass
                 ops.push_back(op);
         });
         expandStrings();
+        expandLists();
         if (ops.empty())
             return;
         int64_t direct[5] = {0, 0, 0, 0, 0}, generic[5] = {0, 0, 0, 0, 0};

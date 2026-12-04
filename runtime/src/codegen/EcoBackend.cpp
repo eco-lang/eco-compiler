@@ -1677,6 +1677,68 @@ static void expandInlineAllocs(Module &m,
                            "bookkeeping mismatch");
 }
 
+// Replaces each `__eco_alloc_inline_dyn(size)` marker call in `m` with the same checked bump diamond as
+// `__eco_alloc_inline`, for a size known only at run time (plans/eco-span-05 D7: a List template's backing
+// of up to 510 elements). The size must be a multiple of 8 in (0, 4096], which the slow path asserts; the
+// emitter guarantees it. Capacity hoisting never covers this marker (CGEN_074 sees an unknown size), so it
+// is always checked. Must run before RS4GC; erases the marker declaration.
+static void expandInlineAllocsDyn(Module &m, bool allowTls) {
+    Function *marker = m.getFunction("__eco_alloc_inline_dyn");
+    if (!marker)
+        return;
+    LLVMContext &ctx = m.getContext();
+    Type *i64Ty = Type::getInt64Ty(ctx);
+    Type *i8Ty = Type::getInt8Ty(ctx);
+    PointerType *as0 = PointerType::get(ctx, 0);
+    PointerType *as1 = PointerType::get(ctx, 1);
+    FunctionCallee bumpStateCallee = m.getOrInsertFunction(
+        "eco_bump_state", FunctionType::get(as0, {}, /*isVarArg=*/false));
+    if (auto *bs = dyn_cast<Function>(bumpStateCallee.getCallee())) {
+        bs->setDoesNotAccessMemory();
+        bs->setDoesNotThrow();
+        bs->setWillReturn();
+        bs->setSpeculatable();
+        bs->addFnAttr("gc-leaf-function");
+    }
+    GlobalVariable *bumpStateTls =
+        (allowTls && bumpStateInlineEnabled()) ? getOrCreateBumpStateTls(m) : nullptr;
+    FunctionCallee slowCallee = m.getOrInsertFunction(
+        "eco_alloc_inline_slow", FunctionType::get(as1, {i64Ty}, /*isVarArg=*/false));
+    if (auto *sf = dyn_cast<Function>(slowCallee.getCallee()))
+        sf->setDoesNotThrow();
+    MDNode *unlikely = MDBuilder(ctx).createBranchWeights(/*slow=*/1, /*fast=*/1u << 20);
+
+    SmallVector<CallInst *, 16> calls;
+    for (User *u : marker->users())
+        if (auto *ci = dyn_cast<CallInst>(u))
+            calls.push_back(ci);
+    for (CallInst *ci : calls) {
+        Value *size = ci->getArgOperand(0);
+        IRBuilder<> b(ci);
+        Value *state = emitBumpStateAddr(b, bumpStateTls, bumpStateCallee);
+        Value *top = b.CreateAlignedLoad(as1, state, Align(8), "eco.bump.top");
+        Value *endp = b.CreateGEP(i8Ty, state, {b.getInt64(8)}, "eco.bump.endp");
+        Value *end = b.CreateAlignedLoad(as1, endp, Align(8), "eco.bump.end");
+        Value *newTop = b.CreateGEP(i8Ty, top, {size}, "eco.bump.new");
+        Value *miss = b.CreateICmpUGT(newTop, end, "eco.bump.miss");
+        Instruction *thenTerm = nullptr, *elseTerm = nullptr;
+        SplitBlockAndInsertIfThenElse(miss, ci, &thenTerm, &elseTerm, unlikely);
+        IRBuilder<> tb(thenTerm);
+        CallInst *slowObj = tb.CreateCall(slowCallee, {size}, "eco.alloc.slow");
+        IRBuilder<> eb(elseTerm);
+        eb.CreateAlignedStore(newTop, state, Align(8));
+        IRBuilder<> pb(&*ci->getParent()->getFirstInsertionPt());
+        PHINode *phi = pb.CreatePHI(as1, 2, "eco.alloc.obj");
+        phi->addIncoming(top, elseTerm->getParent());
+        phi->addIncoming(slowObj, thenTerm->getParent());
+        ci->replaceAllUsesWith(phi);
+        ci->eraseFromParent();
+    }
+    if (!marker->use_empty())
+        report_fatal_error("expandInlineAllocsDyn: surviving __eco_alloc_inline_dyn use");
+    marker->eraseFromParent();
+}
+
 //===----------------------------------------------------------------------===//
 // GC shadow-root-stack expansion
 //
@@ -2662,6 +2724,44 @@ static void expandStringShapeMarkers(Module &m) {
     }
     if (!marker->use_empty())
         report_fatal_error("expandStringShapeMarkers: surviving marker use");
+    marker->eraseFromParent();
+}
+
+// Replaces each `__eco_list_node_kind_inline` marker call in `m` (eco.list.node_kind, plans/eco-span-05) with
+// what the list node is, read from its tag: 0 for an embedded constant (Nil) or any other tag, 1 for a cons
+// cell, 2 for a chunk. The heap arm resolves forwarding with `__eco_resolve_fwd`, so this MUST run before
+// expandInlineDerefs. Erases the marker; a surviving use is fatal.
+static void expandListNodeKindMarkers(Module &m) {
+    Function *marker = m.getFunction("__eco_list_node_kind_inline");
+    if (!marker) return;
+    LLVMContext &ctx = m.getContext();
+    Type *i32Ty = Type::getInt32Ty(ctx);
+    PointerType *as1 = PointerType::get(ctx, 1);
+    const uint64_t tagMask = (1ULL << TAG_BITS) - 1;
+    FunctionCallee fwdMarker = m.getOrInsertFunction(
+        "__eco_resolve_fwd", FunctionType::get(as1, {as1}, /*isVarArg=*/false));
+    if (auto *ff = dyn_cast<Function>(fwdMarker.getCallee()))
+        ff->addFnAttr("gc-leaf-function");
+    auto k = [&](uint64_t v) { return ConstantInt::get(i32Ty, v); };
+    for (CallInst *ci : markerCalls(marker)) {
+        Value *v = ci->getArgOperand(0);
+        auto [constTerm, heapTerm] = splitOnStringConstant(ci, v);
+        BasicBlock *contBB = ci->getParent();
+        IRBuilder<> hb(heapTerm);
+        CallInst *base = hb.CreateCall(fwdMarker, {v}, "eco.listbase");
+        Value *tag = hb.CreateAnd(hb.CreateAlignedLoad(i32Ty, base, Align(8), "eco.listhdr"), tagMask);
+        Value *kind = hb.CreateSelect(hb.CreateICmpEQ(tag, k(Elm::Tag_Cons)), k(1),
+                                      hb.CreateSelect(hb.CreateICmpEQ(tag, k(Elm::Tag_ConsChunk)), k(2), k(0)),
+                                      "eco.listkind");
+        IRBuilder<> pb(&*contBB->getFirstInsertionPt());
+        PHINode *phi = pb.CreatePHI(i32Ty, 2, "eco.listkind.phi");
+        phi->addIncoming(k(0), constTerm->getParent());
+        phi->addIncoming(kind, heapTerm->getParent());
+        ci->replaceAllUsesWith(phi);
+        ci->eraseFromParent();
+    }
+    if (!marker->use_empty())
+        report_fatal_error("expandListNodeKindMarkers: surviving marker use");
     marker->eraseFromParent();
 }
 
@@ -4702,6 +4802,8 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // String shape and data markers (plans/eco-span-04, inline follow-up): same discipline.
     expandStringShapeMarkers(m);
     expandStringDataMarkers(m);
+    // List node-kind markers (plans/eco-span-05): same discipline.
+    expandListNodeKindMarkers(m);
     // Hash.Hashed stored-hash markers: same discipline (a __eco_resolve_fwd call in the common path).
     expandHashedHashMarkers(m);
     // eco.value.eq markers. Emits no __eco_resolve_fwd, but must
@@ -4764,6 +4866,7 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // initial-exec TLS reference from JIT'd code.
     expandInlineAllocs(m, &capHoist,
                        /*allowTls=*/job.kind == BackendKind::EmitObjectFile);
+    expandInlineAllocsDyn(m, /*allowTls=*/job.kind == BackendKind::EmitObjectFile);
     // The plan's attributes and module flag are consumed.
     stripCapPlan(m);
 

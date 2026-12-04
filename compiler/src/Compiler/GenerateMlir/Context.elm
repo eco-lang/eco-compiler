@@ -1,6 +1,6 @@
 module Compiler.GenerateMlir.Context exposing
     ( Context, FuncSignature, PendingLambda, TypeRegistry, VarInfo
-    , initContext, withInlineBodies, withEcoConfig, withCtorBySpec, withMapTemplates, withEntryMain, withFlagsSchema
+    , initContext, withInlineBodies, withEcoConfig, withCtorBySpec, withListTemplates, withEntryMain, withFlagsSchema
     , freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, ctxForSiblingRegion, ctxAfterBranchOp
     , getOrCreateTypeIdForMonoType, registerKernelCall
     , buildSignatures, signatureOf, kernelFuncSignatureFromType
@@ -54,7 +54,7 @@ type before the type itself.
 
 # Building a context
 
-@docs initContext, withInlineBodies, withEcoConfig, withCtorBySpec, withMapTemplates, withEntryMain, withFlagsSchema
+@docs initContext, withInlineBodies, withEcoConfig, withCtorBySpec, withListTemplates, withEntryMain, withFlagsSchema
 
 
 # Names and scope
@@ -98,7 +98,7 @@ import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Mono as Mono
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
-import Compiler.MonoOpt.MapTemplate as MapTemplate
+import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Dict
 import Hash
 import Kv exposing (Kv)
@@ -297,9 +297,9 @@ or a constant thunk's body, in place of a call; the spec's own function is
 still emitted. It holds one `Arity0Ref` per such spec (see there for which one
 a spec gets when several apply).
 
-An absent entry in `mapTemplates` means the `List.map` spec has no licence
-for the template; the table is empty when the `list.mapTemplate` setting is
-off.
+`listTemplates` holds the elm/core `List` specs compiled as one `eco.list.*`
+template op (`Compiler.MonoOpt.ListTemplate`); it is empty when `list.chunks`
+is off.
 
 `entryMainSpec` is the SpecId of the program's `main` (`MonoGraph`'s
 `StaticMain`), the one global whose node is generated as the entry; a `main`
@@ -334,7 +334,7 @@ type alias Context =
     , sretTailLayout : Maybe Types.TupleLayout
     , sretTailCtor : Maybe Name.Name -- the constructor of a custom `$sret` result (S1), with `sretTailLayout`
     , ecoConfig : Config.EcoConfig
-    , mapTemplates : MapTemplate.Templates
+    , listTemplates : ListTemplate.Templates
     , entryMainSpec : Maybe Mono.SpecId
     , ctorCensus : CtorCensus.Table
     , nullable : Mono.LayoutMap Mono.NullableInfo
@@ -391,7 +391,7 @@ type alias PendingLambda =
 {-| Creates a context with zeroed counters, empty scope and accumulators, the
 given signature table, and the given constructor shapes in its type graph.
 Every other table is empty, `ecoConfig` is `Config.default` and
-`mapTemplates` is `MapTemplate.empty`, until a `with*` function installs it.
+`listTemplates` is `ListTemplate.empty`, until a `with*` function installs it.
 -}
 initContext : Mono.SpecializationRegistry -> Array (Maybe FuncSignature) -> Mono.LayoutMap (List Mono.CtorShape) -> Context
 initContext registry signatures initialCtorShapes =
@@ -425,7 +425,7 @@ initContext registry signatures initialCtorShapes =
     , sretTailLayout = Nothing
     , sretTailCtor = Nothing
     , ecoConfig = Config.default
-    , mapTemplates = MapTemplate.empty
+    , listTemplates = ListTemplate.empty
     , entryMainSpec = Nothing
     , ctorCensus = CtorCensus.empty
     , nullable = Mono.layoutMapEmpty
@@ -483,9 +483,9 @@ withFlagsSchema schema ctx =
 
 {-| Returns the context with the `List.map` template table installed.
 -}
-withMapTemplates : MapTemplate.Templates -> Context -> Context
-withMapTemplates t ctx =
-    { ctx | mapTemplates = t }
+withListTemplates : ListTemplate.Templates -> Context -> Context
+withListTemplates t ctx =
+    { ctx | listTemplates = t }
 
 
 {-| Returns the context knowing the SpecId of the program's `main`.
