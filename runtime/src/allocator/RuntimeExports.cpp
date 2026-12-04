@@ -4845,8 +4845,11 @@ extern "C" HPtr eco_string_builder_alloc(int64_t n, int32_t width) {
     if (n == 0) return HPtr::fromBits(hpBits(alloc::emptyString()));
     if (width == 1 && Allocator::instance().getConfig().utf8_strings_enabled) {
         // A large one is a UTF-8 view over a pinned byte body, made now so the String is final;
-        // the cursor writes through `eco_string_data` into the body. The blank bytes are 0, ASCII.
+        // the cursor writes through `eco_string_data` into the body. A final UTF-8 form must be all
+        // ASCII from the start (HEAP_032), and neither the nursery (per-site zeroing; 0xD8 poison under
+        // ECO_HEAP_VALIDATE) nor a large body is zeroed, so the blank bytes are set to 0 here.
         StringOps::AsciiOut out = StringOps::allocAsciiOut(static_cast<size_t>(n));
+        std::memset(out.dst, 0, static_cast<size_t>(n));
         return HPtr::fromBits(hpBits(StringOps::finishAsciiOut(out)));
     }
     return HPtr::fromBits(hpBits(alloc::allocStringBlank(static_cast<size_t>(n)).hp));

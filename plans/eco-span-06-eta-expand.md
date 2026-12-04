@@ -774,6 +774,13 @@ successor, HEAP_037), so every element is a GC point that the kernel's cell walk
   dict-int, seqdict-equality, seqdict-iterate, list-fold) use none of the sequences and sit inside their range
   over the last ten suite runs. string-search-affix-flat/utf8/rope 134/158/152 (were 135/156/152).
 - Self-build `span06-ext-final`: 60.97 s, spread 2.64 s (span06-final 59.60 s), deterministic, fixed point.
-- Tests: elm-tests and the full JIT E2E (results in the next line); the full gate (AOT, JS, stress,
-  heap-validate) has not run.
+- Full gate + heap-validate (2026-12-04, `/tmp/gate-span06`): full E2E, elm-tests 22,298, bootstrap, AOT
+  1,576, JS, kernel overrides, stress 115 and validate check 3,277 green; validate stress 113/115, the two
+  eco/system HTTP and WebSocket tests asserting in `finishAsciiOut` on non-ASCII bytes. Cause, from before
+  this plan: `eco_string_builder_alloc` (`eco.span.alloc` of a u8 String, plan 04) finishes the UTF-8 String
+  before the template fills it and assumed its bytes were 0, but the nursery is not zeroed and is
+  0xD8-poisoned under ECO_HEAP_VALIDATE; E4's `String.toLower` on HTTP headers was the first heavy user.
+  Test first (`Utf8StringTest` "builder alloc blank bytes are ASCII (0)", failing in both trees), then the
+  helper zeroes the bytes. After the fix: validate stress 115/115, stress 115/115, String E2E 229/229, both
+  unit trees green.
 

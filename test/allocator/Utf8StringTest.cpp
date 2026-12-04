@@ -20,12 +20,15 @@
 #include "../../elm-kernel-cpp/src/core/String.hpp"
 #include "TestHelpers.hpp"
 #include <rapidcheck.h>
+#include <cstring>
 #include <string>
 #include <algorithm>
 #include <vector>
 
 using namespace Elm;
 using namespace Elm::TestHelpers;
+
+extern "C" Elm::HPtr eco_string_builder_alloc(int64_t n, int32_t width);
 
 // ---------------------------------------------------------------------------
 // Builders
@@ -603,6 +606,33 @@ static void test_compare_split_all_forms() { G1SyntheticHeapScope g1Synthetic;
     TEST_ASSERT(pairs > 1000);
 }
 
+// eco_string_builder_alloc (eco.span.alloc of a u8 String, plans/eco-span-04) returns a String that is
+// already final, a UTF-8 form, which the template then fills through its cursor. Before the fill it must
+// already be what HEAP_032 allows: its blank bytes are 0. The nursery is not zeroed in bulk (per-site
+// zeroing) and is poisoned with 0xD8 under ECO_HEAP_VALIDATE, so the helper must zero them: the nursery is
+// dirtied with 0xFF bytes and collected first, so the Strings land on dirty memory. Large ones are views
+// over a pinned body.
+static void test_builder_alloc_blank_is_ascii() { G1SyntheticHeapScope g1Synthetic;
+    auto& alloc = initAllocator(pressureHeapConfig());
+    for (int round = 0; round < 4; ++round) {
+        for (int i = 0; i < 2000; ++i) {
+            alloc::BlankByteBuffer bb = alloc::allocByteBufferBlank(64);
+            std::memset(bb.bytes, 0xFF, 64);
+        }
+        alloc.collectAtSafepoint();
+        for (int64_t n : {1, 7, 31, 100, 5000}) {
+            HPointer s = eco_string_builder_alloc(n, 1).toHPointer();
+            void* obj = rz(s);
+            TEST_ASSERT(StringOps::isUtf8(obj));
+            TEST_ASSERT(StringOps::length(obj) == n);
+            auto pr = StringOps::utf8Bytes(obj);
+            TEST_ASSERT(pr.second == static_cast<u32>(n));
+            for (u32 k = 0; k < pr.second; ++k)
+                TEST_ASSERT(pr.first[k] == 0);
+        }
+    }
+}
+
 void registerUtf8StringTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("Utf8String: seed constructors (fromChar/cons/fromList)",
                                 test_seed_constructors));
@@ -627,4 +657,6 @@ void registerUtf8StringTests(Testing::TestSuite& suite) {
                                 test_compare_split_all_forms));
     suite.add(Testing::TestCase("Utf8String: leaf from heap bytes under GC (S11c)",
                                 test_leaf_from_heap_bytes_under_gc));
+    suite.add(Testing::TestCase("Utf8String: builder alloc blank bytes are ASCII (0)",
+                                test_builder_alloc_blank_is_ascii));
 }
