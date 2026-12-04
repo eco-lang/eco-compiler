@@ -2064,6 +2064,9 @@ ECO_LIST_CALLBACK_VERIFY(ListIndexedMapOp, 1)
 ECO_LIST_CALLBACK_VERIFY(ListFilterOp, 1)
 ECO_LIST_CALLBACK_VERIFY(ListFoldlOp, 1)
 ECO_LIST_CALLBACK_VERIFY(ListFoldrOp, 1)
+ECO_LIST_CALLBACK_VERIFY(ListAnyOp, 1)
+ECO_LIST_CALLBACK_VERIFY(ListAllOp, 1)
+ECO_LIST_CALLBACK_VERIFY(ListSortWithOp, 2)
 #undef ECO_LIST_CALLBACK_VERIFY
 
 // Checks an eco.list.filter_map: as the other callback ops, and each region takes one !eco.value (f's result)

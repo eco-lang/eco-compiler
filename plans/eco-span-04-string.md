@@ -4,6 +4,10 @@ updated: 2026-12-04
 remaining: "P6.1 (perf share of the D7 kernels, and a recorded decision per kernel) not measured (full gate and heap-validate GREEN 2026-12-04, /tmp/gate-span05)."
 ---
 
+> **Since plans/eco-span-06 (2026-12-04)** the callback's callee is resolved by one resolver for every
+> template family and for ordinary call sites: kernels (forwarders), accessors, partial applications and
+> Char captures are named too. See that plan and design_docs/span-fusion.md §3.6a.
+
 # eco.span 04: String on spans
 
 **Outline.** Series: `plans/eco-span-*.md`. Design: `design_docs/span-fusion.md` §3.2, §3.3a, §3.5.

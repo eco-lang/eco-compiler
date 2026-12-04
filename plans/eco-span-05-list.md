@@ -341,6 +341,10 @@ Built as specified, with these changes found while building and measuring:
 - **Callback order.** Six E2E tests that pinned elm/core's backward `List.map` order through `Debug.log`
   now expect forward order (SPAN_014).
 
+> **Since plans/eco-span-06 (2026-12-04)** the callback's callee is resolved by one resolver for every
+> template family and for ordinary call sites: kernels (forwarders), accessors, partial applications and
+> Char captures are named too. See that plan and design_docs/span-fusion.md §3.6a.
+
 Tests: `test/span-codegen/list_templates_{basic,segments,kinds_gc}.mlir` (every op; segment boundaries at
 509-511 and 1021; boxed results across forced minor GCs; generic apply; map3 to the shortest; Float;
 filter_map; concat; lengths 0-4), `test/elm-conformance/src/ListTemplatesTest.elm` (recorded from node),

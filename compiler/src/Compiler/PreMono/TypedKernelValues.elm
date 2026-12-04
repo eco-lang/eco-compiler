@@ -104,6 +104,8 @@ type alias Ctx =
     , metrics : Metrics
     , aliases : Kv TOpt.Global AliasForward.Target
     , declared : Kv TOpt.Global (Can.Type TypeIds.MVarId)
+    , etaKernels : Bool -- inline.etaKernels (plans/eco-span-06 D7)
+    , aliasTargets : EverySet.EverySet ( Name, Name ) ( Name, Name ) -- the kernels an alias names, by home and name
     }
 
 
@@ -115,10 +117,11 @@ type alias Ctx =
 state, and the metrics.
 -}
 run :
-    AssignMVarIds.GlobalMVarState
+    Bool
+    -> AssignMVarIds.GlobalMVarState
     -> TOpt.GlobalGraph TypeIds.MVarId
     -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
-run state graph =
+run etaKernels state graph =
     let
         (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
             graph
@@ -126,9 +129,29 @@ run state graph =
         ( aliases, _, _ ) =
             AliasForward.aliasMap graph
 
+        aliasTargets =
+            Kv.foldl
+                (\_ target acc ->
+                    case target of
+                        AliasForward.ToKernel _ home name _ _ ->
+                            EverySet.insert identity ( home, name ) acc
+
+                        _ ->
+                            acc
+                )
+                EverySet.empty
+                aliases
+
         ( newNodes, ctx1 ) =
             Dict.mapAccumL (\_ _ node c -> rewriteNode c node)
-                { state = state, fresh = 0, metrics = emptyMetrics, aliases = aliases, declared = declaredKernelTypes nodes }
+                { state = state
+                , fresh = 0
+                , metrics = emptyMetrics
+                , aliases = aliases
+                , declared = declaredKernelTypes nodes
+                , etaKernels = etaKernels
+                , aliasTargets = aliasTargets
+                }
                 nodes
     in
     ( TOpt.GlobalGraph newNodes fields annotations schemeRoots, ctx1.state, ctx1.metrics )
@@ -267,13 +290,15 @@ rewriteExpr ctx expr =
                 ( args1, ctx1 ) =
                     mapList ctx args rewriteExpr
 
+                -- A kernel reference at the head is `rewriteCall`'s, never rewritten as a value: a
+                -- saturated kernel call stays a call.
                 ( func1, ctx2 ) =
-                    case kernelRef ctx func of
-                        Just _ ->
-                            ( func, ctx1 )
-
-                        Nothing ->
+                    case ( kernelRef ctx func, kernelRefEta ctx func ) of
+                        ( Nothing, Nothing ) ->
                             rewriteExpr ctx1 func
+
+                        _ ->
+                            ( func, ctx1 )
             in
             rewriteCall ctx2 region func1 args1 meta
 
@@ -424,7 +449,88 @@ rewriteCall ctx region func args meta =
                 ( TOpt.Call region func args meta, ctx )
 
         Nothing ->
-            ( TOpt.Call region func args meta, ctx )
+            case kernelRefEta ctx func of
+                Just ref ->
+                    if List.length args < ref.arity then
+                        partialLambda ctx region ref args meta
+
+                    else
+                        ( TOpt.Call region func args meta, ctx )
+
+                Nothing ->
+                    ( TOpt.Call region func args meta, ctx )
+
+
+{-| With `inline.etaKernels` (plans/eco-span-06 D7), a reference to a kernel of a
+pure value module (`etaHomes`), directly or through an alias, whatever its ABI or
+type variables: `rewriteCall` makes its partial application a lambda around the
+saturated call, so the partial application becomes an ordinary lambda-set member
+a template or a call site can call directly. Whole values go through
+`kernelValueEta` instead. Kernels of other modules (Bytes, Json, the scheduler,
+eco/system's) are left alone: other passes recognise their partial applications
+by shape (`Decoder (Elm.Kernel.Bytes.read_u16 le)` in Bytes fusion), and effect
+code hands them to kernels as they are.
+-}
+kernelRefEta : Ctx -> TOpt.Expr TypeIds.MVarId -> Maybe KernelRef
+kernelRefEta ctx expr =
+    if not ctx.etaKernels then
+        Nothing
+
+    else
+        case expr of
+            TOpt.VarGlobal region g meta ->
+                case Kv.get g ctx.aliases of
+                    Just (AliasForward.ToKernel _ home _ arity _) ->
+                        if List.member home etaHomes && arity > 0 && List.length (Tuple.first (spine meta.tipe)) == arity then
+                            Just { arity = arity, meta = meta, rebuild = TOpt.VarGlobal region g }
+
+                        else
+                            Nothing
+
+                    _ ->
+                        Nothing
+
+            TOpt.VarKernel region prefix home name meta ->
+                let
+                    arity =
+                        List.length (Tuple.first (spine meta.tipe))
+                in
+                if prefix == "Elm" && List.member home etaHomes && arity > 0 then
+                    Just { arity = arity, meta = meta, rebuild = TOpt.VarKernel region prefix home name }
+
+                else
+                    Nothing
+
+            _ ->
+                Nothing
+
+
+{-| The kernel modules whose kernels `kernelRefEta` rewrites: elm/core's pure value
+functions, where the partial applications given to templates are
+(`String.startsWith p`, `modBy n`, `(/=) x`).
+-}
+etaHomes : List Name
+etaHomes =
+    [ "Basics", "Bitwise", "Char", "String", "Utils" ]
+
+
+{-| With `inline.etaKernels`, a direct kernel reference used as a value whose
+kernel no alias names (only kernel-package Elm code writes one): no forwarding
+specialization can exist for it (AbiCloning's `kernelForwarders`), so it becomes
+`\_kv… -> K _kv…`. A kernel an alias names is left to the forwarder.
+-}
+kernelValueEta : Ctx -> TOpt.Expr TypeIds.MVarId -> Maybe KernelRef
+kernelValueEta ctx expr =
+    case expr of
+        TOpt.VarKernel _ _ home name _ ->
+            if EverySet.member identity ( home, name ) ctx.aliasTargets then
+                Nothing
+
+            else
+                kernelRefEta ctx expr
+
+        _ ->
+            Nothing
 
 
 {-| A reference this pass rewrites, with the number of arguments on its kernel's
@@ -529,7 +635,12 @@ valueOrSelf ctx expr =
             valueLambda ctx ref expr
 
         Nothing ->
-            ( expr, ctx )
+            case kernelValueEta ctx expr of
+                Just ref ->
+                    valueLambda ctx ref expr
+
+                Nothing ->
+                    ( expr, ctx )
 
 
 {-| `\_kvN … -> K _kvN …`, one parameter per spine argument. A reference whose

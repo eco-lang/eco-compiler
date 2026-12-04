@@ -41,6 +41,8 @@ type Op
     | TFilterMap
     | TFoldl
     | TFoldr
+    | TAny
+    | TAll
     | TLength
     | TReverse
     | TAppend
@@ -90,7 +92,7 @@ blacklist : Config.EcoConfig -> List String
 blacklist cfg =
     if cfg.list.chunks then
         List.map (\n -> "elm/core:List." ++ n)
-            [ "map", "indexedMap", "filter", "filterMap", "foldl", "foldr", "length", "reverse", "append", "concat", "take", "drop" ]
+            [ "map", "indexedMap", "filter", "filterMap", "foldl", "foldr", "any", "all", "length", "reverse", "append", "concat", "take", "drop" ]
 
     else
         []
@@ -177,6 +179,12 @@ opOf comb =
         ListCombinators.Foldr ->
             Just TFoldr
 
+        ListCombinators.Any ->
+            Just TAny
+
+        ListCombinators.All ->
+            Just TAll
+
         ListCombinators.Length ->
             Just TLength
 
@@ -219,6 +227,12 @@ opName op =
 
         TFoldr ->
             "foldr"
+
+        TAny ->
+            "any"
+
+        TAll ->
+            "all"
 
         TLength ->
             "length"
@@ -317,6 +331,12 @@ infoOf nodes op stamp node =
 
                 ( TFoldr, [ _, ( _, acc ), ( _, xs ) ] ) ->
                     callbackInfo 2 xs (kindOf acc)
+
+                ( TAny, [ _, ( _, xs ) ] ) ->
+                    callbackInfo 1 xs 0
+
+                ( TAll, [ _, ( _, xs ) ] ) ->
+                    callbackInfo 1 xs 0
 
                 ( TLength, [ ( _, xs ) ] ) ->
                     copyInfo xs

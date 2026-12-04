@@ -1,5 +1,5 @@
 ---
-status: not-started
+status: done
 updated: 2026-12-04
 ---
 
@@ -114,6 +114,67 @@ closure trampoline and 6.6 % in `RootSet::pushStackRootRange`; `dc-sortby-int` s
 11. **Switch dispatch details.** A closure's `evaluator` field points to a static `EvaluatorDesc`, one per
     function; a lambda member with several instances has several. The switch lists instances and needs a new
     op to compare the pointer (D8).
+
+## Phase 0 results (2026-12-04)
+
+**Baseline.** Self-build `span06-baseline` 59.56 s (spread 0.47 s, deterministic, fixed point). Suite
+`20261204-111443-span06-baseline` (188 workloads, all ok; geomean -0.2 % against the same tree's
+`span05-callees`, single workloads within about 15 % of it, which is the 5-run noise floor). 15-run focus set
+of 50 workloads in `/work/local-dev/span06-baseline.json`. New workloads (`CallbackShapes.elm`), one per
+shape, 116-159 ms: `cb-list-accessor`, `cb-list-any-kernel`, `cb-list-filter-pap`, `cb-list-map2-kernel`,
+`cb-array-filter-kernel`, `cb-string-map-kernel`, `cb-string-filter-char`, `cb-bytes-map-lambda`.
+
+**Census.** `ECO_REPORT_LIST=1` now also prints `[template-callee]` (every template callback by template and
+outcome) and `[callsite-decline]` (ordinary singleton sites `postSettleTarget` turned away, by reason), from
+AbiCloning's always-on `templateCallbacks`/`siteDeclines` tallies. Code generation is unchanged (benchmark
+MLIR byte-identical). Corpora: the benchmark program, the compiler's own source (Stage 1, the self-build's
+flags), and 1,784 of the 1,862 E2E programs (the rest need flags the census does not pass). The MLIR-side
+counts (`eco.*` template ops with and without `callee`) match the compiler's per template exactly.
+
+Template callbacks without a callee, by what would name them:
+
+| Class (plan item) | E2E corpus | Compiler | Benchmarks |
+|---|---|---|---|
+| all template callbacks / named today | 18,582 / 15,946 (85.8 %) | 6,339 / 5,464 (86.2 %) | 1,276 / 1,089 (85.3 %) |
+| partial application, resolvable (D1.4) | **1,407** (53 % of unnamed) | **441** (50 %) | 37 (20 %) |
+| kernel at a call-site template (D1.1) | 336 (13 %) | 22 (3 %) | 40 (21 %) |
+| accessor (D1.2) | 32 | 21 | 6 |
+| Char capture (D1.5) | 6 | 0 | 0 |
+| pap declined by `papResolve` (D7 for kernels) | 92 | 63 | 7 |
+| open set (not in plan) | 546 (21 %) | 180 (21 %) | 74 (40 %) |
+| staged / over-applied lambda (not in plan) | 53 | 85 (10 %) | 3 |
+| instance body or layout mismatch (not in plan) | 126 | 54 | 20 |
+| several members (D8) | 13 | 2 | 0 |
+
+Ordinary call sites turned away by `postSettleTarget` (review 1): kernel `g1kernel` **1,018** (corpus) /
+**693** (compiler) / 53 (benchmarks); accessor 40 / 33 / 8; `papAmbiguous` 273 / 515 / 18; `papShapeMiss`
+124 / 233 / 22; `papChar` 6 / 9 / 0. (`g2global`, 5,946 / 5,516 / 127, is a call whose callee is a global,
+already a direct call.)
+
+What the sites are (from the MLIR, call sites across corpus programs):
+- **Partial applications** dominate: `List.foldr (Maybe.map2 (::))` (196) and `(Task.map2 (::))` (97), i.e.
+  `Maybe`/`Task` sequencing; `List.map (f >> g)` / `(f << g)` (`composeR`/`composeL` paps, 150);
+  `List.filter ((/=) x)` / `((==) x)` (102); `SeqDict` and Html helper paps; in the compiler, encoder and
+  pretty-printer paps (`jsonPair`, `c1Encoder`, `toDoc`) and `flip`.
+- **Kernels at call-site templates**: `String.toList` (`String.foldr (::) []`, 86 sites), `Array.toList`
+  (`foldr (::)`, 156), `List.map2 (+)`/`compare`/`modBy`, `String.map Char.toUpper`/`toLower`.
+- **Open sets**: elm/core Array's local recursive `helper` (`JsArray.foldl helper acc subTree`, one call per
+  32-element tree node, not per element) and functions passed through a `let` alias (`hex = toHex` in
+  `Socket.Address`, 333 call sites).
+- **Kernel forwarders still calling C++** (no intrinsic, so D2 inlines only the call): `String.trim`, `toInt`,
+  `toLower`, which are heavy anyway, and `Char.toUpper`/`toLower`, which cost a C++ call per character.
+- **Sort**: `sortBy` 74 and `sortWith` 32 call sites in the corpus, 14 and 4 in the compiler.
+- **Fused Bytes** generic applies: 6 in the corpus, 0 in the compiler, 1 in the benchmarks (the new workload).
+
+Consequences for the phases:
+- Phase 1 (D1.1-D1.3) and phase 2 (D1.4) are the bulk: together they name about two thirds of the unnamed
+  template callbacks and the 1,000-plus kernel call sites at ordinary sites.
+- **D8 is dropped**: 13 multi-member template sites in the corpus and 2 in the compiler, below the 20-site bar.
+- D1.5 (Char) and phase 4 (fused Bytes) are small; they stay because they are cheap, after phases 1-3.
+- D7 should first split the `papResolve` declines into kernel and global paps (only kernel ones are its job).
+- Three classes outside the plan are worth a follow-up plan: open sets (the Array `helper` recursion and
+  `let` aliases), staged or over-applied lambda callbacks (`StampStaged` is declined for templates), and a
+  `Char.toUpper`/`toLower` intrinsic.
 
 ## Design
 
@@ -299,8 +360,9 @@ whose declared type has a bare type variable (`candidate`). After D1, whole kern
 cannot reach, behind a new flag `inline.etaKernels` (default on once phase 6 passes):
 
 1. **Under-applied kernel references whose pap D1 cannot stamp**: any `VarKernel`, or alias `VarGlobal` with
-   `AliasForward.ToKernel`, applied to fewer arguments than its arity, home not `Debug`, whatever its ABI or
-   type variables. That covers `papResolve`'s declines for kernels (`papAmbiguous`, `papNonFn`, `papShapeMiss` are 99 % of
+   `AliasForward.ToKernel`, applied to fewer arguments than its arity, whatever its ABI or type variables.
+   **As built, only kernels of `Basics`, `Bitwise`, `Char`, `String` and `Utils`** (`etaHomes`): rewriting
+   every kernel broke Bytes fusion and eco/system's HTTP tests (see Implementation). That covers `papResolve`'s declines for kernels (`papAmbiguous`, `papNonFn`, `papShapeMiss` are 99 % of
    the 387 pap sites that still decline in plans/lss-pap-fast-stamp.md §11, kernels and globals together)
    and Char-bound kernel paps at ordinary sites. Paps of ordinary globals that decline stay declined here;
    §11 of that plan has their fixes. The
@@ -315,7 +377,7 @@ under-application (case 1) and by `valueOrSelf` for case 2 (precomputing the set
 passes recognise them by shape, as `EtaExpand` notes). New `Metrics` counters `etaKernelPap`,
 `etaKernelValue`.
 
-### D8. Several known members: a switch (gated)
+### D8. Several known members: a switch (gated) — DROPPED by the phase-0 census
 
 Only if the phase-0 and phase-6 census shows enough sites (proposed: 20 template sites in the self-build or
 benchmark program). Stamp `CallbackSwitch (List CallbackStamp)`, one arm per **instance** (a lambda member
@@ -454,3 +516,88 @@ capturing lambda. A change is kept per family only without regression elsewhere 
 - Kernel callbacks with an intrinsic run inline in the loop (phase-3 test).
 - `sortWith`/`sortBy` either run as templates with the gate met, or the gate's numbers are recorded here.
 - Benchmarks show no regression; the gates are green.
+
+## Implementation (2026-12-04)
+
+Built as designed, with these changes found while building and testing:
+
+- **D1 (phases 1-2).** `postSettleTarget` resolves kernel members to their forwarder (`postSettleKernel`,
+  `StampCtx.forwarders`) and accessor members to their spec, so ordinary call sites and every template get them
+  (`List.any isNaN` now compiles `isNaN`'s intrinsic in place). `callbackStampFor` first tries the callback's
+  own shape (`directCallbackStamp`: a global, a kernel, or a partial application of either written at the
+  call, such as `String.foldr (::)` in `String.toList` and `List.map2 (+)`), then the type. `CallbackPap`
+  names a partial application of a global (bound arguments projected from the pap closure, passed first).
+  Char captures and Char bound arguments are allowed for template callees only (`allowCharCaptures`,
+  `StampCtx.charOk`); `eco.project.closure` truncates a Char slot to `i32`.
+- **D2 (phase 3).** No code: `test/codegen/template_callee_inlined.mlir` pins that a named callee is inlined
+  (no `call` of it in optimized IR; 7 calls without `-opt`).
+- **D6 (phase 4).** The fused decoder applies a lambda literal in place. Two bugs found by the tests: a capture
+  of the variable of the same name must not be let-bound (`let k = k` bound `k` to itself, an undefined SSA
+  value), and a Bool body result must be boxed as a call's result would be (`DecodeStringStrictFusedTest`).
+- **D3 (phases 5, 7).** `eco.list.any`/`all` as designed. `eco.list.sort_with` as designed, gate met
+  (`dc-sortwith` 124 -> 76 ms, -39 %; `sort`, `shuffle-sort`, `kernel-callbacks`, `dc-sortby-*` flat).
+  **`sort_by` not built:** `sort` spends 60 % in `std::stable_sort` with an inline key compare and 5 % in the
+  list conversions, `dc-sortby-float` 6 % in the sort, so a template cannot meet the 10 % gate.
+- **A latent template bug found by `sort_with`.** A call-site template emitted inside a polymorphic kernel's own
+  forwarder (`List.map (List.sortWith compare) lists`) read a `List a` at a static boxed kind while its cells
+  held unboxed Int heads (SIGSEGV). Call-site templates are now not emitted when a container operand's type has
+  a type variable (SPAN_006); this also covers plan 03's JsArray and plan 05's `map2`-`map5` templates.
+- **D7 (phase 6), narrowed.** Widening `TypedKernelValues` to every kernel broke Bytes fusion (the reifier
+  recognises `Decoder (Elm.Kernel.Bytes.read_u16 le)` by shape), crashed eco/system's HTTP tests, and wrapped
+  saturated kernel calls whose head the pass visited as a value. Now: only kernels of `Basics`, `Bitwise`,
+  `Char`, `String` and `Utils` (`etaHomes`), and a kernel reference at a call's head is never rewritten as a
+  value (SPAN_018). **Off by default** (`inline.etaKernels = false`): `CallbackPap` already names the kernel
+  partial applications it would rewrite (`String.startsWith p`, `modBy n`, `(/=) c`), the declined partial
+  applications left in the census are of ordinary globals, and with it on `parser-chomp` was 75-80 ms against
+  72-73 off (A/B, 11 runs each); the code stays behind the flag, covered by `TypedKernelValuesTest`.
+- **D8 dropped** by the phase-0 census (13 multi-member template sites in the corpus, 2 in the compiler).
+
+Tests: `test/eco-mlir/src/{CallbackKernelAccessorTest,CallbackPapTest,BytesFusedCalleeTest,KernelPapCalleeTest}.elm`,
+`test/elm-conformance/src/{TemplatePapOrderTest,SortTemplatesTest}.elm` and `ListTemplatesTest`'s any/all line
+(recorded from node), `test/span-codegen/list_templates_anyall.mlir`, `test/codegen/template_callee_inlined.mlir`,
+`PostSettleDevirtTest` (kernel, no forwarder, under-applied, accessor), `AbiCloningCallbackTest` (Char capture
+now stamped), `TypedKernelValuesTest` (etaKernels cases).
+
+### Results (2026-12-04, final tree: `inline.etaKernels` off)
+
+Tests: JIT E2E 3,270 passed, 0 failed; elm-tests 22,283 passed, 0 failed; bootstrap ok. The full gate
+(AOT, JS, stress, heap-validate) has not run.
+
+Census, baseline -> after (`[template-callee]`/`[callsite-decline]` plus the MLIR's template ops; the E2E
+corpus restricted to the 1,785 programs compiled in both runs):
+
+| | E2E corpus | Compiler | Benchmarks |
+|---|---|---|---|
+| template callback ops | 18,229 -> 18,570 | 6,291 -> 6,492 | 1,283 -> 1,341 |
+| with a direct callee | 85.6 % -> 95.3 % | 86.1 % -> 93.7 % | 85.4 % -> 91.6 % |
+| no callee (closure applied generically) | 2,634 -> 876 | 874 -> 407 | 187 -> 112 |
+| kernel callee, intrinsic inlined | 4,443 -> 4,860 | 884 -> 944 | 114 -> 153 |
+| kernel callee, C++ body (direct call) | 82 -> 211 | 1 -> 3 | 1 -> 3 |
+| Elm function callee (CallbackPap included) | 1,341 -> 2,767 | 307 -> 805 | 65 -> 118 |
+| accessor callee | 0 -> 32 | 0 -> 22 | 0 -> 6 |
+| new ops (any / all / sort_with) | 152 / 155 / 32 | 95 / 81 / 11 | 14 / 40 / 4 |
+| ordinary kernel call sites turned away (`g1kernel`) | 1,018 -> 0 (86 left without a forwarder) | 693 -> 0 (13) | 53 -> 0 (33) |
+| ordinary accessor call sites turned away | 40 -> 0 | 33 -> 0 | 8 -> 0 |
+| generic applies in the whole program | 3,825 -> 3,334 | 11,179 -> 11,135 | 434 -> 411 |
+| `Elm_Kernel_List_sortWith` calls | 32 -> 0 | 11 -> 0 | 4 -> 0 |
+
+What is left without a callee is what the plan leaves out: open sets (Array's recursive `helper`, `let`
+aliases), instance body or layout mismatches, ambiguous partial applications of ordinary globals, staged lambdas.
+(Phase 0 reported 14 `sortBy` and 4 `sortWith` calls for the compiler from a file still being written; the
+full file has 93 and 11.)
+
+Performance against the baseline (`/work/local-dev/span06-baseline.json`, suite `span06-baseline`):
+- 15-run focus set, 49 workloads: geomean -15.8 %. cb-list-any-kernel 160 -> 22, cb-array-filter-kernel
+  117 -> 38, cb-string-filter-char 130 -> 51, cb-list-map2-kernel 135 -> 61, cb-list-accessor 128 -> 71,
+  array-map-captured 44 -> 25, string-fold-cons 156 -> 98, dc-sortwith 124 -> 78, cb-bytes-map-lambda 118 -> 79,
+  array-map-string 98 -> 70, array-foldr-int 92 -> 69, cb-string-map-kernel 123 -> 108 (`Char.toUpper` is
+  still a C++ call per Char), cb-list-filter-pap 123 -> 109.
+- Recorded suite `20261204-142948-span06-final`, 187 workloads: geomean -4.2 %; the worst movers (fib,
+  seqdict-*, traverse-plain) use no callbacks and sit in the 5-run noise floor; an alternating A/B of the sort
+  workloads and parser-chomp against the baseline binary shows them flat, `sort` +2-4 %.
+- Self-build `span06-final`: 59.60 s (baseline 59.56 s), deterministic, fixed point.
+
+Follow-ups: the 86/13/33 kernel call sites whose kernel has no forwarder at the call's layout; open-set
+callbacks (Array's `helper` recursion, `let` aliases); staged and over-applied lambda callbacks; a
+`Char.toUpper`/`toLower` intrinsic.
+

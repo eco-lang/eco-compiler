@@ -8526,6 +8526,20 @@ generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInf
                     ( "map5", cb :: ((_ :: _ :: _ :: _ :: _ :: []) as lists) ) ->
                         list "eco.list.map5" cb lists
 
+                    -- plans/eco-span-06 D3: the comparator takes two elements of the one list, so
+                    -- in_kinds (from its parameters) holds the element kind twice.
+                    ( "sortWith", [ cb, xs ] ) ->
+                        Just
+                            { opName = "eco.list.sort_with"
+                            , callback = cb
+                            , others = [ ( xs, Nothing ) ]
+                            , appArity = 2
+                            , elemParam = Nothing
+                            , withElemKind = False
+                            , withInKinds = True
+                            , result = Boxed
+                            }
+
                     _ ->
                         Nothing
 
@@ -8543,8 +8557,17 @@ generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInf
     shape
         |> Maybe.andThen
             (\sh ->
-                peelCallbackParams sh.appArity (Mono.typeOf (Tuple.first sh.callback))
-                    |> Maybe.map (\( params, ret ) -> generateArrayTemplateOp ctx argOps sh params ret callInfo)
+                if List.any (\( ( e, _ ), given ) -> given == Nothing && Mono.containsAnyMVar (Mono.typeOf e)) sh.others then
+                    -- A container whose element type is a type variable (the call in a
+                    -- polymorphic kernel's own forwarder, `List.sortWith` used as a value) may
+                    -- hold unboxed elements: a List Int's cells keep their Int heads when passed as
+                    -- `List a`. A template reads elements at a static kind, so the kernel, which
+                    -- reads each element's kind at run time, keeps the call.
+                    Nothing
+
+                else
+                    peelCallbackParams sh.appArity (Mono.typeOf (Tuple.first sh.callback))
+                        |> Maybe.map (\( params, ret ) -> generateArrayTemplateOp ctx argOps sh params ret callInfo)
             )
 
 
@@ -8649,6 +8672,9 @@ generateArrayTemplateOp ctx argOps sh params ret callInfo =
 
                 Just (Mono.CallbackSpec specId) ->
                     ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx.registry specId) ) ], [] )
+
+                Just (Mono.CallbackPap specId bound) ->
+                    ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx.registry specId) ) ], List.map Types.monoTypeToAbi bound )
 
                 Nothing ->
                     ( [], [] )

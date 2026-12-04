@@ -2,8 +2,9 @@ module ListTemplatesTest exposing (main)
 
 {-| The elm/core List functions eco compiles to templates (plans/eco-span-05): `map`, `map2`, `map3`,
 `indexedMap`, `filter`, `filterMap`, `foldl`, `foldr`, `length`, `reverse`, `++`, `concat`, `take` and
-`drop`, over empty, short (under four elements, built as cons cells), one-segment and many-segment lists
-(510 elements a segment), with Int, Float, Char and boxed elements, `take` and `drop` with negative and
+`drop`, and `any` and `all` (plans/eco-span-06, stopping at the first decisive element), over empty,
+short (under four elements, built as cons cells), one-segment and many-segment lists (510 elements a
+segment), with Int, Float, Char and boxed elements, `take` and `drop` with negative and
 over-length counts, `map2`/`map3` to the shortest input, `filterMap` with an unboxed and a boxed payload,
 and callbacks that are lambdas with captures, top-level functions and functions from a list (unknown at the
 call). Only the folds' results pin the order of their calls (`foldl` first to last, `foldr` last to first,
@@ -32,6 +33,7 @@ SPAN_014). Recorded from Elm on node.
 -- CHECK: floats: 359700
 -- CHECK: chars: "bcd"
 -- CHECK: unknown: [[2,3,4],[2,4,6]]
+-- CHECK: anyAll: [True,False,True,False,True,True]
 -- CHECK: empty: (([],[]),(0,[]))
 
 
@@ -141,6 +143,9 @@ main =
 
                     _ =
                         Debug.log "unknown" (List.map (\f -> List.map f [ 1, 2, 3 ]) [ (+) 1, double ])
+
+                    _ =
+                        Debug.log "anyAll" [ List.any (\x -> x > 1100) cells, List.any (\x -> x > 5000) xs, List.all (\x -> x >= 0) xs, List.all (\x -> x < 600) cells, List.all (\x -> x > 0) [], List.any isNaN [ 1, 0 / 0 ] ]
 
                     _ =
                         Debug.log "empty" ( ( List.map double [], List.filter (\x -> x > 0) [] ), ( List.foldr (+) 0 [], List.reverse [] ) )

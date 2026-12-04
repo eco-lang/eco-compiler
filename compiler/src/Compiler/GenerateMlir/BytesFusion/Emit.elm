@@ -1836,6 +1836,101 @@ applies it with a generic `eco.papExtend` instead.
 -}
 emitApplyNested : Mono.MonoExpr -> List String -> String -> List DecoderOp -> DecoderEmitState -> ( List MlirOp, String, Context )
 emitApplyNested fnExpr argPlaceholders resultPlaceholder restOps state =
+    case fnExpr of
+        Mono.MonoClosure info body _ ->
+            if List.length info.params == List.length argPlaceholders then
+                emitApplyInPlace info body argPlaceholders resultPlaceholder restOps state
+
+            else
+                emitApplyCall fnExpr argPlaceholders resultPlaceholder restOps state
+
+        _ ->
+            emitApplyCall fnExpr argPlaceholders resultPlaceholder restOps state
+
+
+{-| Applies the lambda literal `\p1 .. pn -> body` in place (plans/eco-span-06 D6):
+each parameter is bound to the value read for it, each capture to the expression
+it captures (a `let` around `body`), and `body` is compiled where the call would
+be. No closure is built and nothing is applied generically.
+-}
+emitApplyInPlace : Mono.ClosureInfo -> Mono.MonoExpr -> List String -> String -> List DecoderOp -> DecoderEmitState -> ( List MlirOp, String, Context )
+emitApplyInPlace info body argPlaceholders resultPlaceholder restOps state =
+    let
+        ctxArgs =
+            List.foldl
+                (\( placeholder, ( name, _ ) ) c ->
+                    let
+                        var =
+                            Dict.get placeholder state.varMapping
+                                |> Maybe.withDefault placeholder
+
+                        ty =
+                            Dict.get var state.varTypes
+                                |> Maybe.withDefault Types.ecoValue
+                    in
+                    Context.addVarMapping name var ty c
+                )
+                state.ctx
+                (List.map2 Tuple.pair argPlaceholders info.params)
+
+        -- A capture of the variable of the same name needs no binding: it is in scope
+        -- already, and `let k = k` would bind `k` to itself.
+        withCaptures =
+            List.foldr
+                (\( name, captured, _ ) inner ->
+                    case captured of
+                        Mono.MonoVarLocal outer _ ->
+                            if outer == name then
+                                inner
+
+                            else
+                                Mono.MonoLet (Mono.MonoDef name captured) inner (Mono.typeOf inner)
+
+                        _ ->
+                            Mono.MonoLet (Mono.MonoDef name captured) inner (Mono.typeOf inner)
+                )
+                body
+                info.captures
+
+        bodyResult =
+            state.compileExpr withCaptures ctxArgs
+
+        -- The body's value as a call would return it: a Bool boxed, as a function's
+        -- result is (REP rule: Bool is never unboxed in heap fields).
+        boxed =
+            if bodyResult.resultType == I1 then
+                let
+                    ( boxedVar, c1 ) =
+                        Context.freshVar bodyResult.ctx
+
+                    ( c2, boxOp ) =
+                        Ops.mlirOp c1 "eco.box"
+                            |> Ops.opBuilder.withOperands [ bodyResult.resultVar ]
+                            |> Ops.opBuilder.withResults [ ( boxedVar, Types.ecoValue ) ]
+                            |> Ops.opBuilder.withAttrs (Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr I1 ]))
+                            |> Ops.opBuilder.build
+                in
+                { ops = [ boxOp ], var = boxedVar, ty = Types.ecoValue, ctx = c2 }
+
+            else
+                { ops = [], var = bodyResult.resultVar, ty = bodyResult.resultType, ctx = bodyResult.ctx }
+
+        updatedState =
+            { state
+                | ctx = boxed.ctx
+                , varMapping = Dict.insert resultPlaceholder boxed.var state.varMapping
+                , varTypes = Dict.insert boxed.var boxed.ty state.varTypes
+            }
+
+        ( restBodyOps, resultVar, finalCtx ) =
+            emitDecoderOpsNested restOps updatedState
+    in
+    ( bodyResult.ops ++ boxed.ops ++ restBodyOps, resultVar, finalCtx )
+
+
+{-| `emitApplyNested` for a function that is not a lambda literal: an ordinary call. -}
+emitApplyCall : Mono.MonoExpr -> List String -> String -> List DecoderOp -> DecoderEmitState -> ( List MlirOp, String, Context )
+emitApplyCall fnExpr argPlaceholders resultPlaceholder restOps state =
     let
         nArgs =
             List.length argPlaceholders

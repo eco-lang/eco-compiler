@@ -49,6 +49,13 @@ def Eco_ListFoldlOp : Eco_ListCallbackOp<"list.foldl", (ins Eco_AnyValue:$acc, E
     "List.foldl as a template: f over the elements first to last; the result has acc's type">;
 def Eco_ListFoldrOp : Eco_ListCallbackOp<"list.foldr", (ins Eco_AnyValue:$acc, Eco_Value:$list),
     "List.foldr as a template: f over the elements last to first; the result has acc's type">;
+def Eco_ListAnyOp : Eco_ListCallbackOp<"list.any", (ins Eco_Value:$list),
+    "List.any as a template: f over the elements first to last until it returns True; a boxed Bool">;
+def Eco_ListAllOp : Eco_ListCallbackOp<"list.all", (ins Eco_Value:$list),
+    "List.all as a template: f over the elements first to last until it returns False; a boxed Bool">;
+// in_kinds holds the comparator's two parameter kinds, both the element kind.
+def Eco_ListSortWithOp : Eco_ListCallbackOp<"list.sort_with", (ins Eco_Value:$list),
+    "List.sortWith as a template: a stable merge sort calling the comparator (a -> a -> Order) directly">;
 
 def Eco_ListFilterMapOp : Eco_Op<"list.filter_map"> {
   let summary = "List.filterMap as a template";

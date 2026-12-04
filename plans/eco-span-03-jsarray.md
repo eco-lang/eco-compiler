@@ -98,6 +98,10 @@ applies the callback in the kernel's order.
   setting. The new pass runs immediately after `EcoListTemplate` in `buildEcoToOptPipeline`
   (`EcoPipeline.cpp:135`), so before `EcoMarkGCLeafCalls`, `EcoGCPrepare` and `SpanToLLVM`.
 
+> **Since plans/eco-span-06 (2026-12-04)** the callback's callee is resolved by one resolver for every
+> template family and for ordinary call sites: kernels (forwarders), accessors, partial applications and
+> Char captures are named too. See that plan and design_docs/span-fusion.md §3.6a.
+
 ## Phases
 
 ### PB. Benchmark workloads (first, before any other change)

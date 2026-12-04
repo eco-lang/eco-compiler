@@ -2450,7 +2450,7 @@ viewMap registry env0 expr =
                                         case flatCall (resolveLocal run.env applied) of
                                             Just ( mapFn, [ a ] ) ->
                                                 if isLocalNamed run.env run.valueName a then
-                                                    Just ( run.env, mapFn, run.decoder )
+                                                    Just ( run.env, appliedFunction run.env (resolveLocal run.env applied) mapFn a, run.decoder )
 
                                                 else
                                                     Nothing
@@ -2470,6 +2470,50 @@ viewMap registry env0 expr =
 
         _ ->
             Nothing
+
+
+{-| The function an inlined `map` applies, for the fused decoder to apply to the
+value it reads (plans/eco-span-06 D6). A global or kernel stays itself, which the
+emitter calls directly. Otherwise the function is applied through the closure it
+names, generically, unless the reifier hands over something the emitter applies
+in place (`Emit.emitApplyNested` beta-reduces a lambda literal): the lambda
+literal the local is bound to, or, when AbiCloning stamped the original call
+`fn a` (a lambda instance, a partial application), a one-parameter lambda around
+that call, so the call keeps its stamp.
+-}
+appliedFunction : LoopEnv -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr
+appliedFunction env call mapFn arg =
+    case mapFn of
+        Mono.MonoVarGlobal _ _ _ ->
+            mapFn
+
+        Mono.MonoVarKernel _ _ _ _ _ ->
+            mapFn
+
+        _ ->
+            case ( resolveLocal env mapFn, call, arg ) of
+                ( (Mono.MonoClosure _ _ _) as literal, _, _ ) ->
+                    literal
+
+                ( _, Mono.MonoCall _ _ [ _ ] resultType callInfo, Mono.MonoVarLocal argName argType ) ->
+                    if callInfo.fastEvaluator /= Nothing then
+                        Mono.MonoClosure
+                            { captureAbi = Nothing
+                            , captures = []
+                            , closureKind = Nothing
+                            , lambdaId = Mono.AnonymousLambda ModuleName.basics (negate 1)
+                            , lssMember = Nothing
+                            , params = [ ( argName, argType ) ]
+                            , srcLambda = Nothing
+                            }
+                            call
+                            (Mono.mFunction Mono.topSynth [ argType ] resultType)
+
+                    else
+                        mapFn
+
+                _ ->
+                    mapFn
 
 
 {-| Returns the callback and the decoder when `expr` is

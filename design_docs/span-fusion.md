@@ -416,6 +416,28 @@ The front end fills it from the LSS facts, as `MapTemplate.derive` does today. T
 the tier from what is present. A shared ODS attribute or interface for this description keeps the
 tiers identical across `map`, `foldl`, `filter`, `indexedMap`, `initialize` and the String templates.
 
+### 3.6a How the callee is named (plans/eco-span-06, 2026-12-04)
+
+One resolver, `AbiCloning.callbackStampFor`, names every template callback, and `postSettleTarget`, which
+it shares with ordinary call sites (`stampCall`), resolves members that are not lambdas. In order:
+
+| Callback | Named as | Where |
+|---|---|---|
+| Written as a global, a kernel, or a partial application of one (`String.foldr (::)`, `List.map2 (+)`) | its spec, the kernel's forwarder, or `CallbackPap` | `directCallbackStamp` |
+| A lambda instance (with or without captures, Char captures allowed for templates) | `CallbackLambda`, `$cap` when it captures | `resolveRepresentative` |
+| A global or constructor | `CallbackSpec` (the spec must take exactly the template's arguments) | `postSettleTarget` (LSS_025) |
+| A kernel (`(+)`, `isNaN`, `Char.toUpper`) | the forwarder: the spec whose closure only calls the kernel | `postSettleKernel` |
+| An accessor (`.name`) | the accessor's spec | `postSettleTarget` |
+| A partial application of a global (`add3 1`) | `CallbackPap`: the spec, bound arguments projected from the closure and passed first | `papResolve` |
+| A partial application of a kernel (`String.startsWith p`) | a lambda, made before monomorphization (`TypedKernelValues`, `inline.etaKernels`) | SPAN_018 |
+| Several known members, or an unknown set | the closure applied generically | (entry dispatch not built: the plan-06 census found 13 such template sites in the E2E corpus and 2 in the compiler) |
+
+The same kernel and accessor resolution makes ordinary calls direct, so a kernel callback inside elm/core's
+own Elm code (`isOkay x` in `List.any`, `isGood x` in `Array.filter`'s lambda) becomes its intrinsic in
+place. A fused Bytes decoder applies a lambda literal in place and keeps a stamped call (BFUSE_006).
+`List.any`, `all` and `sortWith` are templates too (SPAN_017); `sortBy` and `sort` stay on the C++ kernel,
+whose time is in `std::stable_sort` rather than in callbacks.
+
 ### 3.7 Int, Float and Char are always unboxed
 
 **Implemented 2026-12-03** (plans/eco-span-02-canonical-kinds.md): G1 is checked in heap-validating builds at the list stores and in the collectors (HEAP_046), G2 by the typed kernel values pass and a compile-time check in both engines (REP_CLOSURE_003), and the list-head conversions that tolerated boxed primitives are gone. The closure-result conversion is gone too (P7: the `Debug` value lambdas are typed at their use), so a template calling a callback may assume its result has the kind of its Elm type; a boxed one aborts.

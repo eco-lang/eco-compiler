@@ -227,7 +227,7 @@ preMono ecoConfig assignedRaw =
         ( assignedKernel, kernelMetrics ) =
             let
                 ( gKernel, stateKernel, metrics ) =
-                    TypedKernelValues.run assignedDebug.mvarState assignedDebug.graph
+                    TypedKernelValues.run ecoConfig.inline.etaKernels assignedDebug.mvarState assignedDebug.graph
             in
             ( { assignedDebug | graph = gKernel, mvarState = stateKernel }, metrics )
 

@@ -443,7 +443,11 @@ another with references to that other, with the exceptions
 when not empty, restricts eta expansion to the globals whose qualified name
 (`Module.name`) starts with one of its prefixes. With `report` on, both
 rewrites run even when switched off, as a census that leaves the program
-unchanged.
+unchanged. `etaKernels` widens `Compiler.PreMono.TypedKernelValues` to every
+under-applied kernel call of a pure value module and to kernel values no alias
+names (plans/eco-span-06 D7). Off by default: `CallbackPap` already names those
+partial applications, and the rewrite cost elm/parser's lexer 5-8 %
+(parser-chomp).
 
 The rest belong to `MonoInlineSimplify`:
 
@@ -506,6 +510,7 @@ type alias InlineConfig =
     , postMono : Bool
     , etaExpand : Bool
     , etaOnly : List String
+    , etaKernels : Bool
     , report : Bool
     , kernelFactsDce : Bool
     , kernelCostClasses : Bool
@@ -693,6 +698,7 @@ default =
         , postMono = True
         , etaExpand = True
         , etaOnly = []
+        , etaKernels = False
         , report = False
         , kernelFactsDce = True
         , kernelCostClasses = True
@@ -895,6 +901,7 @@ inlineDecoder =
         |> D.apply (D.optionalField "postMono" D.bool default.inline.postMono)
         |> D.apply (D.optionalField "etaExpand" D.bool default.inline.etaExpand)
         |> D.apply (D.optionalField "etaOnly" (D.list D.string) default.inline.etaOnly)
+        |> D.apply (D.optionalField "etaKernels" D.bool default.inline.etaKernels)
         |> D.apply (D.optionalField "report" D.bool default.inline.report)
         |> D.apply (D.optionalField "kernelFactsDce" D.bool default.inline.kernelFactsDce)
         |> D.apply (D.optionalField "kernelCostClasses" D.bool default.inline.kernelCostClasses)
@@ -1305,6 +1312,13 @@ hash cfg =
                     "0"
                )
          , "etaOnly=" ++ String.join "," cfg.inline.etaOnly
+         , "etaKernels="
+            ++ (if cfg.inline.etaKernels then
+                    "1"
+
+                else
+                    "0"
+               )
          , "afwd="
             ++ (if cfg.inline.aliasForward then
                     "1"

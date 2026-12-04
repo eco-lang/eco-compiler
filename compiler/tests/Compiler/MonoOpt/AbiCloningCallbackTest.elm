@@ -17,7 +17,9 @@ bound nowhere. The tests establish:
     `CallbackLambda` with no captures, and `callbackStamped` is 1.
   - Two closures whose bodies differ only in an inner annotation: the
     fingerprints disagree, so nothing is stamped and `callbackDeclined` is 1.
-  - A closure with a `Char` capture: declined, as at a call site.
+  - A closure with a `Char` capture: stamped, with the `Char` capture type. A call site declines it
+    (`emitFastClosureCall`'s capture load); a template projects captures with `eco.project.closure`,
+    which reads a `Char` (plans/eco-span-06 D1.5).
   - A call of `JsArray.length`, which takes no callback: left alone, counted
     nowhere.
   - A `map` call with one argument (under-applied): left alone.
@@ -63,16 +65,16 @@ suite =
                     , \_ -> Expect.equal [ Nothing ] (callbackStamps graph)
                     ]
                     ()
-        , Test.test "an instance with a Char capture: declined" <|
+        , Test.test "an instance with a Char capture: stamped for a template (plans/eco-span-06 D1.5)" <|
             \() ->
                 let
                     ( graph, stats ) =
                         run [ closure 1 [ ( "c", Mono.MonoLiteral (Mono.LChar "a") Mono.MChar, False ) ] plainBody, mapCall ]
                 in
                 Expect.all
-                    [ \_ -> Expect.equal 0 stats.callbackStamped
-                    , \_ -> Expect.equal 1 stats.callbackDeclined
-                    , \_ -> Expect.equal [ Nothing ] (callbackStamps graph)
+                    [ \_ -> Expect.equal 1 stats.callbackStamped
+                    , \_ -> Expect.equal 0 stats.callbackDeclined
+                    , \_ -> Expect.equal [ Just (Mono.CallbackLambda (Mono.AnonymousLambda home 1) Nothing [ Mono.MChar ]) ] (callbackStamps graph)
                     ]
                     ()
         , Test.test "a kernel that takes no callback is left alone" <|

@@ -4566,12 +4566,15 @@ type alias CallInfo =
 whose top-level closure it is, if any (it is then emitted under that
 specialization's name, as `fastEvaluatorSpec` says), and the types of its
 captures, which the template projects out of the closure once and passes
-before the arguments; or a specialization of a global, called with the
-arguments alone.
+before the arguments; a specialization of a global, called with the
+arguments alone; or a partial application of a global's specialization
+(plans/eco-span-06 D1.4), whose bound arguments, of the listed types, are the
+closure's values and are projected and passed first in the same way.
 -}
 type CallbackStamp
     = CallbackLambda LambdaId (Maybe SpecId) (List MonoType)
     | CallbackSpec SpecId
+    | CallbackPap SpecId (List MonoType)
 
 
 {-| A placeholder `CallInfo` for a call made before anything is known about how to

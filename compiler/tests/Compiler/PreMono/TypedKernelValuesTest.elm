@@ -15,6 +15,11 @@ reference to a kernel alias; the E2E tests `KernelValueCallbackTest` and
   - `List.map2 Basics.add`: a kernel whose ABI is fixed (it selects a typed
     variant by name), left alone;
   - every node the pass builds has fresh ids (`Fresh.assertMinted`);
+  - with `inline.etaKernels` (plans/eco-span-06 D7), an under-applied kernel
+    of a pure value module whose ABI is fixed (`Basics.add 1`) is rewritten too,
+    as is a kernel value no alias names (none does in the test environment); a
+    saturated kernel call, and a kernel of another module (`JsArray.push 1`),
+    are left alone;
   - compiled to MLIR, under the solver engine and the substitution engine, the
     value use builds no closure naming the kernel itself, and compiles at all:
     the REP_CLOSURE_003 check in both engines would crash on a kernel value
@@ -61,6 +66,26 @@ suite =
                 expectMetrics
                     (callExpr (qualVarExpr "List" "map2") [ qualVarExpr "Elm.Kernel.Basics" "add", listExpr [ intExpr 1 ], listExpr [ intExpr 2 ] ])
                     { values = 0, partials = 0 }
+        , test "with etaKernels, an under-applied fixed-ABI kernel is rewritten" <|
+            \_ ->
+                expectMetricsWith True
+                    (callExpr (qualVarExpr "List" "map") [ callExpr (qualVarExpr "Elm.Kernel.Basics" "add") [ intExpr 1 ], listExpr [ intExpr 2 ] ])
+                    { values = 0, partials = 1 }
+        , test "with etaKernels, a kernel value no alias names is rewritten" <|
+            \_ ->
+                expectMetricsWith True
+                    (callExpr (qualVarExpr "List" "map2") [ qualVarExpr "Elm.Kernel.Basics" "add", listExpr [ intExpr 1 ], listExpr [ intExpr 2 ] ])
+                    { values = 1, partials = 0 }
+        , test "with etaKernels, a saturated kernel call is left alone" <|
+            \_ ->
+                expectMetricsWith True
+                    (callExpr (qualVarExpr "Elm.Kernel.Basics" "add") [ intExpr 1, intExpr 2 ])
+                    { values = 0, partials = 0 }
+        , test "with etaKernels, a kernel outside the pure value modules is left alone" <|
+            \_ ->
+                expectMetricsWith True
+                    (callExpr (qualVarExpr "List" "map") [ callExpr (qualVarExpr "Elm.Kernel.JsArray" "push") [ intExpr 1 ], listExpr [ callExpr (qualVarExpr "Elm.Kernel.JsArray" "empty") [] ] ])
+                    { values = 0, partials = 0 }
         , test "the rewritten graph has fresh ids" <|
             \_ ->
                 case Pipeline.runToAssigned (programOf unsafeGetAsValue) of
@@ -70,7 +95,7 @@ suite =
                     Ok assigned ->
                         let
                             ( graph, _, _ ) =
-                                TypedKernelValues.run assigned.mvarState assigned.graph
+                                TypedKernelValues.run False assigned.mvarState assigned.graph
                         in
                         Fresh.assertMinted graph |> Expect.equal (Ok ())
         , test "a kernel value builds no closure over the kernel (solver engine)" <|
@@ -103,7 +128,12 @@ foldlPartial =
 
 
 expectMetrics : Src.Expr -> TypedKernelValues.Metrics -> Expect.Expectation
-expectMetrics body expected =
+expectMetrics =
+    expectMetricsWith False
+
+
+expectMetricsWith : Bool -> Src.Expr -> TypedKernelValues.Metrics -> Expect.Expectation
+expectMetricsWith etaKernels body expected =
     case Pipeline.runToAssigned (programOf body) of
         Err msg ->
             Expect.fail ("Compilation failed: " ++ msg)
@@ -111,7 +141,7 @@ expectMetrics body expected =
         Ok assigned ->
             let
                 ( _, _, metrics ) =
-                    TypedKernelValues.run assigned.mvarState assigned.graph
+                    TypedKernelValues.run etaKernels assigned.mvarState assigned.graph
             in
             metrics |> Expect.equal expected
 

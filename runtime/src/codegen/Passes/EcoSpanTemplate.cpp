@@ -874,10 +874,10 @@ private:
 
 // The List template ops, for the census.
 enum ListKind : int { kLMap = 0, kLMapN, kLIndexedMap, kLFilter, kLFilterMap, kLFoldl, kLFoldr, kLLength,
-                      kLReverse, kLAppend, kLConcat, kLTake, kLDrop, kLCount };
+                      kLReverse, kLAppend, kLConcat, kLTake, kLDrop, kLAny, kLAll, kLSortWith, kLCount };
 const char *const kListKindNames[] = {"list.map", "list.mapN", "list.indexed_map", "list.filter", "list.filter_map",
                                       "list.foldl", "list.foldr", "list.length", "list.reverse", "list.append",
-                                      "list.concat", "list.take", "list.drop"};
+                                      "list.concat", "list.take", "list.drop", "list.any", "list.all", "list.sort_with"};
 
 // The most elements one segment's backing holds: 16 + 8 * 510 = 4096 bytes, the largest inline allocation
 // (plans/eco-span-05 D3, HEAP_034(a)).
@@ -1399,6 +1399,168 @@ public:
             nil(b), c64(b, 0));
     }
 
+    // any / all (plans/eco-span-06 D3): the elements first to last, stopping at the first one f accepts (any)
+    // or rejects (all), as elm/core's own loops do. The carried i1 is the answer so far: False for any, True
+    // for all, so an empty list gives elm/core's answer too.
+    Value anyAll(Value list, bool isAll) {
+        Pos p0 = enter(b, list);
+        SmallVector<Value> inits = p0.vals();
+        inits.push_back(arith::ConstantOp::create(b, loc, b.getBoolAttr(isAll)));
+        SmallVector<Type> types = posTypes();
+        types.push_back(i1());
+        auto w = scf::WhileOp::create(b, loc, types, inits,
+            [&](OpBuilder &bb, Location, ValueRange a) {
+                Value undecided = isAll ? a[6]
+                                        : arith::XOrIOp::create(bb, loc, a[6],
+                                                                arith::ConstantOp::create(bb, loc, bb.getBoolAttr(true)));
+                scf::ConditionOp::create(bb, loc, andI(bb, ne(bb, a[0], c32(bb, 0)), undecided), a);
+            },
+            [&](OpBuilder &bb, Location, ValueRange a) {
+                Pos p = Pos::of(a.slice(0, 6));
+                Value r = call(bb, ValueRange{elem(bb, p, inKinds[0])}, V());
+                SmallVector<Value> y = advance(bb, p).vals();
+                y.push_back(UnboxOp::create(bb, loc, i1(), r));
+                scf::YieldOp::create(bb, loc, y);
+            });
+        return BoxOp::create(b, loc, V(), w.getResult(6));
+    }
+
+    // sortWith (plans/eco-span-06 D3): the elements into an array-family scratch array E (any length, through
+    // eco_array_builder_alloc), their indices into I, I sorted by a stable bottom-up merge (runs of kSortRun
+    // by insertion, then pairwise merges ping-ponging I and a second index array), and the result built from E
+    // at the sorted indices in order, the input's own positions counting it off (build, so chunks as
+    // reverse's). An element goes ahead of an earlier one only when the comparator gives GT (Order tag 2), so
+    // equal elements keep their order, as elm/core's sort does. The comparator is a GC point: E, I and the
+    // other index array are SSA values relocated across it, read and written through index cursors.
+    static constexpr int64_t kSortRun = 16;
+    Value sortWith(Value list) {
+        int64_t ek = inKinds[0];
+        Type et = typeOfKind(ctx, ek);
+        auto arrCur = [&](int64_t k) { return SpanCursorType::get(ctx, SpanFamily::Array, elemOfKind(k)); };
+        Value n = lengthOf(b, list);
+        return ifElse(b, slt(b, n, c64(b, 2)), {V()},
+            [&](OpBuilder &) -> SmallVector<Value> { return {list}; },
+            [&](OpBuilder &bb) -> SmallVector<Value> {
+                Value n32 = arith::TruncIOp::create(bb, loc, i32(), n);
+                auto ea = SpanAllocOp::create(bb, loc, V(), arrCur(ek), n32);
+                auto ia = SpanAllocOp::create(bb, loc, V(), arrCur(1), n32);
+                auto ja = SpanAllocOp::create(bb, loc, V(), arrCur(1), n32);
+                Value E = ea.getBuffer(), ec = ea.getCursor();
+                Value I = ia.getBuffer(), ic = ia.getCursor();
+                Value J = ja.getBuffer(), jc = ja.getCursor();
+                // Fill: E[i] = the i-th element, I[i] = i.
+                {
+                    Pos p0 = enter(bb, list);
+                    SmallVector<Value> inits = p0.vals();
+                    inits.push_back(c64(bb, 0));
+                    SmallVector<Type> types = posTypes();
+                    types.push_back(i64());
+                    scf::WhileOp::create(bb, loc, types, inits,
+                        [&](OpBuilder &b2, Location, ValueRange a) {
+                            scf::ConditionOp::create(b2, loc, ne(b2, a[0], c32(b2, 0)), a);
+                        },
+                        [&](OpBuilder &b2, Location, ValueRange a) {
+                            Pos p = Pos::of(a.slice(0, 6));
+                            Value i = a[6];
+                            SpanStoreOp::create(b2, loc, E, ec, i, elem(b2, p, ek));
+                            SpanStoreOp::create(b2, loc, I, ic, i, i);
+                            SmallVector<Value> y = advance(b2, p).vals();
+                            y.push_back(add(b2, i, c64(b2, 1)));
+                            scf::YieldOp::create(b2, loc, y);
+                        });
+                }
+                // Whether the comparator puts E[xa] after E[xb].
+                auto gtE = [&](OpBuilder &b3, Value xa, Value xb) -> Value {
+                    Value x = SpanLoadOp::create(b3, loc, et, E, ec, xa);
+                    Value y = SpanLoadOp::create(b3, loc, et, E, ec, xb);
+                    Value ord = call(b3, ValueRange{x, y}, V());
+                    return eq(b3, GetTagOp::create(b3, loc, i32(), ord), c32(b3, 2));
+                };
+                auto falseV = [&](OpBuilder &b3) { return arith::ConstantOp::create(b3, loc, b3.getBoolAttr(false)); };
+                // Insertion sort of each run of kSortRun.
+                scf::ForOp::create(bb, loc, c64(bb, 0), n, c64(bb, kSortRun), ValueRange{},
+                    [&](OpBuilder &b2, Location, Value s, ValueRange) {
+                        Value e = minS(b2, add(b2, s, c64(b2, kSortRun)), n);
+                        scf::ForOp::create(b2, loc, add(b2, s, c64(b2, 1)), e, c64(b2, 1), ValueRange{},
+                            [&](OpBuilder &b3, Location, Value i, ValueRange) {
+                                Value v = SpanLoadOp::create(b3, loc, i64(), I, ic, i);
+                                auto w = scf::WhileOp::create(b3, loc, TypeRange{i64()}, ValueRange{i},
+                                    [&](OpBuilder &b4, Location, ValueRange a) {
+                                        Value j = a[0];
+                                        Value go = ifElse(b4, slt(b4, s, j), {i1()},
+                                            [&](OpBuilder &b5) -> SmallVector<Value> {
+                                                Value prev = SpanLoadOp::create(b5, loc, i64(), I, ic, sub(b5, j, c64(b5, 1)));
+                                                return {gtE(b5, prev, v)};
+                                            },
+                                            [&](OpBuilder &b5) -> SmallVector<Value> { return {falseV(b5)}; })[0];
+                                        scf::ConditionOp::create(b4, loc, go, a);
+                                    },
+                                    [&](OpBuilder &b4, Location, ValueRange a) {
+                                        Value jm = sub(b4, a[0], c64(b4, 1));
+                                        SpanStoreOp::create(b4, loc, I, ic, a[0], SpanLoadOp::create(b4, loc, i64(), I, ic, jm));
+                                        scf::YieldOp::create(b4, loc, ValueRange{jm});
+                                    });
+                                SpanStoreOp::create(b3, loc, I, ic, w.getResult(0), v);
+                                scf::YieldOp::create(b3, loc);
+                            });
+                        scf::YieldOp::create(b2, loc);
+                    });
+                // Merge passes: runs of `width` from src into runs of twice that in dst, then swap.
+                SmallVector<Type> pt{i64(), V(), arrCur(1), V(), arrCur(1)};
+                auto passes = scf::WhileOp::create(bb, loc, pt, ValueRange{c64(bb, kSortRun), I, ic, J, jc},
+                    [&](OpBuilder &b2, Location, ValueRange a) {
+                        scf::ConditionOp::create(b2, loc, slt(b2, a[0], n), a);
+                    },
+                    [&](OpBuilder &b2, Location, ValueRange a) {
+                        Value width = a[0], src = a[1], sc = a[2], dst = a[3], dc = a[4];
+                        Value w2 = add(b2, width, width);
+                        scf::ForOp::create(b2, loc, c64(b2, 0), n, w2, ValueRange{},
+                            [&](OpBuilder &b3, Location, Value lo, ValueRange) {
+                                Value mid = minS(b3, add(b3, lo, width), n);
+                                Value hi = minS(b3, add(b3, lo, w2), n);
+                                scf::WhileOp::create(b3, loc, TypeRange{i64(), i64(), i64()}, ValueRange{lo, mid, lo},
+                                    [&](OpBuilder &b4, Location, ValueRange m) {
+                                        scf::ConditionOp::create(b4, loc, slt(b4, m[2], hi), m);
+                                    },
+                                    [&](OpBuilder &b4, Location, ValueRange m) {
+                                        Value i = m[0], j = m[1], k = m[2];
+                                        Value leftLive = slt(b4, i, mid);
+                                        Value takeLeft = ifElse(b4, andI(b4, leftLive, slt(b4, j, hi)), {i1()},
+                                            [&](OpBuilder &b5) -> SmallVector<Value> {
+                                                Value xi = SpanLoadOp::create(b5, loc, i64(), src, sc, i);
+                                                Value xj = SpanLoadOp::create(b5, loc, i64(), src, sc, j);
+                                                Value after = gtE(b5, xi, xj);
+                                                return {arith::XOrIOp::create(b5, loc, after,
+                                                                              arith::ConstantOp::create(b5, loc, b5.getBoolAttr(true)))};
+                                            },
+                                            [&](OpBuilder &) -> SmallVector<Value> { return {leftLive}; })[0];
+                                        Value v = ifElse(b4, takeLeft, {i64()},
+                                            [&](OpBuilder &b5) -> SmallVector<Value> { return {SpanLoadOp::create(b5, loc, i64(), src, sc, i)}; },
+                                            [&](OpBuilder &b5) -> SmallVector<Value> { return {SpanLoadOp::create(b5, loc, i64(), src, sc, j)}; })[0];
+                                        SpanStoreOp::create(b4, loc, dst, dc, k, v);
+                                        Value one = c64(b4, 1);
+                                        scf::YieldOp::create(b4, loc, ValueRange{sel(b4, takeLeft, add(b4, i, one), i),
+                                                                                 sel(b4, takeLeft, j, add(b4, j, one)),
+                                                                                 add(b4, k, one)});
+                                    });
+                                scf::YieldOp::create(b3, loc);
+                            });
+                        scf::YieldOp::create(b2, loc, ValueRange{w2, dst, dc, src, sc});
+                    });
+                Value sorted = passes.getResult(1), scur = passes.getResult(2);
+                Pos q0 = enter(bb, list);
+                return {build(bb, ArrayRef<Pos>{q0}, ek, ValueRange{c64(bb, 0)},
+                    [&](OpBuilder &b3, ArrayRef<Pos> ps, ValueRange ex) -> std::pair<Value, SmallVector<Value>> {
+                        Value idx = SpanLoadOp::create(b3, loc, i64(), sorted, scur, ex[0]);
+                        Value x = SpanLoadOp::create(b3, loc, et, E, ec, idx);
+                        SmallVector<Value> next = advance(b3, ps[0]).vals();
+                        next.push_back(add(b3, ex[0], c64(b3, 1)));
+                        return {x, next};
+                    },
+                    nil(bb), c64(bb, 0))};
+            })[0];
+    }
+
     Value filter(Value list) {
         return filterBuild(b, enter(b, list), inKinds[0], [&](OpBuilder &bb, const Pos &p) -> std::pair<Value, ValueFn> {
             Value x = elem(bb, p, inKinds[0]);
@@ -1801,8 +1963,8 @@ struct EcoSpanTemplatePass
         SmallVector<Operation *> ops;
         getOperation().walk([&](Operation *op) {
             if (isa<ListMapOp, ListMap2Op, ListMap3Op, ListMap4Op, ListMap5Op, ListIndexedMapOp, ListFilterOp,
-                    ListFilterMapOp, ListFoldlOp, ListFoldrOp, ListLengthOp, ListReverseOp, ListConcatOp,
-                    ListTakeOp, ListDropOp>(op))
+                    ListFilterMapOp, ListFoldlOp, ListFoldrOp, ListAnyOp, ListAllOp, ListSortWithOp, ListLengthOp,
+                    ListReverseOp, ListConcatOp, ListTakeOp, ListDropOp>(op))
                 ops.push_back(op);
             else if (auto a = dyn_cast<ListAppendOp>(op))
                 if (a.getKind())
@@ -1840,6 +2002,12 @@ struct EcoSpanTemplatePass
                 e.setCallback(o); k = kLFoldl; r = e.foldl(o.getAcc(), o.getList());
             } else if (auto o = dyn_cast<ListFoldrOp>(op)) {
                 e.setCallback(o); k = kLFoldr; r = e.foldr(o.getAcc(), o.getList());
+            } else if (auto o = dyn_cast<ListAnyOp>(op)) {
+                e.setCallback(o); k = kLAny; r = e.anyAll(o.getList(), false);
+            } else if (auto o = dyn_cast<ListAllOp>(op)) {
+                e.setCallback(o); k = kLAll; r = e.anyAll(o.getList(), true);
+            } else if (auto o = dyn_cast<ListSortWithOp>(op)) {
+                e.setCallback(o); k = kLSortWith; r = e.sortWith(o.getList());
             } else if (auto o = dyn_cast<ListLengthOp>(op)) {
                 k = kLLength; r = e.length(o.getList());
             } else if (auto o = dyn_cast<ListReverseOp>(op)) {

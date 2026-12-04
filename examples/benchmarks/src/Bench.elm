@@ -43,6 +43,7 @@ import ArrayBuild
 import ArrayCallbacks
 import Base64
 import BinaryFormat
+import CallbackShapes
 import BinaryTrees
 import Brainfuck
 import BytesCodec
@@ -298,6 +299,14 @@ portableWorkloads =
     , Workload "array-map-char" "Array.map to upper case over an Array Char of size letters, counted, ten passes" ArrayCallbacks.benchMapChar 800000 900000 Nothing
     , Workload "array-map-captured" "Array.map and indexedMap with capturing lambdas over size Ints, summed, ten passes" ArrayCallbacks.benchMapCaptured 800000 600000 Nothing
     , Workload "array-map-unknown" "Array.map with each of three functions from a list over size Ints, ten rounds" ArrayCallbacks.benchMapUnknown 1000000 700000 Nothing
+    , Workload "cb-list-accessor" "List.map .v over 20,000 records, cons and chunked spines alternately, summed, size rounds" CallbackShapes.benchListAccessor 900 900 Nothing
+    , Workload "cb-list-any-kernel" "List.any isNaN over 20,000 Floats, none NaN, size rounds" CallbackShapes.benchListAnyKernel 1400 1400 Nothing
+    , Workload "cb-list-filter-pap" "List.filter (String.startsWith p) over 20,000 decimal strings, size rounds" CallbackShapes.benchListFilterPap 450 450 Nothing
+    , Workload "cb-list-map2-kernel" "List.map2 (+) over two 20,000-Int lists, summed, size rounds" CallbackShapes.benchListMap2Kernel 700 700 Nothing
+    , Workload "cb-array-filter-kernel" "Array.filter isInfinite over 20,000 Floats, size rounds" CallbackShapes.benchArrayFilterKernel 1800 1800 Nothing
+    , Workload "cb-string-map-kernel" "String.map Char.toUpper over 20,000 letters, size rounds" CallbackShapes.benchStringMapKernel 800 800 Nothing
+    , Workload "cb-string-filter-char" "String.filter ((/=) sep) over 20,000 characters, sep a Char variable, size rounds" CallbackShapes.benchStringFilterCharPap 1000 1000 Nothing
+    , Workload "cb-bytes-map-lambda" "two fused one-byte decodes with capturing map lambdas, size rounds" CallbackShapes.benchBytesMapLambda 10000000 10000000 Nothing
     ]
 
 

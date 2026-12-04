@@ -871,6 +871,9 @@ generateListTemplateBody ctx funcName info params monoType =
                 Just (Mono.CallbackSpec calleeSpecId) ->
                     ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx.registry calleeSpecId) ) ], [] )
 
+                Just (Mono.CallbackPap calleeSpecId bound) ->
+                    ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx.registry calleeSpecId) ) ], List.map Types.monoTypeToAbi bound )
+
                 Nothing ->
                     ( [], [] )
 
@@ -993,6 +996,12 @@ generateListTemplateBody ctx funcName info params monoType =
 
         ( ListTemplate.TFoldr, [ f, acc, xs ] ) ->
             emit "eco.list.foldr" [ f, acc, xs ] (Tuple.second acc) callbackAttrs True []
+
+        ( ListTemplate.TAny, [ f, xs ] ) ->
+            emit "eco.list.any" [ f, xs ] Types.ecoValue callbackAttrs True []
+
+        ( ListTemplate.TAll, [ f, xs ] ) ->
+            emit "eco.list.all" [ f, xs ] Types.ecoValue callbackAttrs True []
 
         ( ListTemplate.TLength, [ xs ] ) ->
             emit "eco.list.length" [ xs ] I64 [] False []

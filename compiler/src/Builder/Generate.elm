@@ -1760,6 +1760,7 @@ globalOptReportStep cfg ( hoistedGraph, carry ) =
                         (ListTemplate.report
                             (ListTemplate.derive mapTemplateCfg hoistedGraph)
                         )
+                        |> Task.andThen (\_ -> writeLnErr (AbiCloning.renderCallbackCensus goStats.abiCloning))
 
                 else
                     Task.succeed ()
