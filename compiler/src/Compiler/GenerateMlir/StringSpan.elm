@@ -1,4 +1,4 @@
-module Compiler.GenerateMlir.StringSpan exposing (length, sub, reverse)
+module Compiler.GenerateMlir.StringSpan exposing (length, sub, reverse, affix, stringCase, toInt, cons, charCase)
 
 {-| `String` kernel intrinsics as sequences of `eco.span` ops over the `string`
 family (plans/eco-span-04-string.md, P3). Each function emits the ops for one
@@ -15,6 +15,14 @@ code points (`reverse`, and the callback templates) are ops that `EcoSpanTemplat
 expands over a rope's leaves without flattening it.
 
 @docs length, sub, reverse
+
+The extension of plans/eco-span-06-eta-expand.md adds kernels that handle their
+common inputs inline and call the kernel for the rest (ropes, non-ASCII, long
+inputs), each giving exactly the kernel's result (elm-kernel-cpp's
+`StringOps.hpp`): `affix` (`startsWith`, `endsWith`), `stringCase` (`toUpper`,
+`toLower`), `toInt`, `cons`, and `charCase` (`Char.toUpper`, `Char.toLower`).
+
+@docs affix, stringCase, toInt, cons, charCase
 
 -}
 
@@ -130,7 +138,725 @@ reverse ctx resultVar s =
 
 
 
+-- ====== KERNELS WITH A FALLBACK ======
+
+
+{-| `String.startsWith p s`, or `String.endsWith p s` when `suffix`, as an i1:
+`p` is no longer than `s` and, when not empty, equal unit for unit to the units
+of `s` at offset 0 or `length s - length p`. The units are compared one at a
+time, which only pays for a short affix: when `p` is longer than
+`affixInlineLimit` units, or either String is a rope, the kernel (a `memcmp` on
+equal widths) is called instead.
+-}
+affix : Bool -> Ctx.Context -> String -> String -> String -> ( Ctx.Context, List MlirOp )
+affix suffix ctx resultVar p s =
+    let
+        ( n, e1 ) =
+            lengthOf p (E.begin ctx)
+
+        ( m, e2 ) =
+            lengthOf s e1
+
+        ( fits, e3 ) =
+            E.cmpI 3 n m e2
+
+        units e0 =
+            let
+                ( offset, ea ) =
+                    if suffix then
+                        E.arith "arith.subi" m n I64 e0
+
+                    else
+                        E.constI64 0 e0
+            in
+            byWidth p
+                I1
+                (\ctP eb ->
+                    byWidth s
+                        I1
+                        (\ctS ec ->
+                            let
+                                ( cp, ed ) =
+                                    cursorOver p ctP ec
+
+                                ( cs, ee ) =
+                                    cursorOver s ctS ed
+
+                                ( zero, ef ) =
+                                    E.constI64 0 ee
+
+                                ( true, eg ) =
+                                    boolConst 1 ef
+
+                                ( outs, eh ) =
+                                    E.whileLoop [ ( zero, I64 ), ( true, I1 ) ]
+                                        (\args e ->
+                                            case args of
+                                                [ i, same ] ->
+                                                    let
+                                                        ( more, e_ ) =
+                                                            E.cmpI 2 i n e
+                                                    in
+                                                    E.arith "arith.andi" same more I1 e_
+
+                                                _ ->
+                                                    boolConst 0 e
+                                        )
+                                        (\args e ->
+                                            case args of
+                                                [ i, _ ] ->
+                                                    let
+                                                        ( up, l4 ) =
+                                                            unitAt p cp i ctP e
+
+                                                        ( j, l5 ) =
+                                                            E.arith "arith.addi" offset i I64 l4
+
+                                                        ( us, l6 ) =
+                                                            unitAt s cs j ctS l5
+
+                                                        ( same, l7 ) =
+                                                            E.cmpI 0 up us l6
+
+                                                        ( one, l8 ) =
+                                                            E.constI64 1 l7
+
+                                                        ( next, l9 ) =
+                                                            E.arith "arith.addi" i one I64 l8
+                                                    in
+                                                    ( [ next, same ], l9 )
+
+                                                _ ->
+                                                    ( args, e )
+                                        )
+                                        eg
+                            in
+                            ( List.drop 1 outs |> List.head |> Maybe.withDefault true, eh )
+                        )
+                        eb
+                )
+                ea
+
+        kernel e0 =
+            let
+                ( r, ea ) =
+                    kernelCall
+                        (if suffix then
+                            "Elm_Kernel_String_endsWith"
+
+                         else
+                            "Elm_Kernel_String_startsWith"
+                        )
+                        [ ( p, Types.ecoValue ), ( s, Types.ecoValue ) ]
+                        Types.ecoValue
+                        e0
+            in
+            E.op1 "eco.unbox" [ ( r, Types.ecoValue ) ] I1 [] ea
+
+        nonEmpty e0 =
+            let
+                ( rope, ea ) =
+                    eitherRope p s e0
+
+                ( limit, eb ) =
+                    E.constI64 affixInlineLimit ea
+
+                ( long, ec ) =
+                    E.cmpI 4 n limit eb
+
+                ( toKernel, ed ) =
+                    E.arith "arith.ori" rope long I1 ec
+            in
+            E.ifThenElse toKernel I1 kernel units ed
+
+        whenFits e0 =
+            let
+                ( zero, ea ) =
+                    E.constI64 0 e0
+
+                ( empty, eb ) =
+                    E.cmpI 0 n zero ea
+            in
+            E.ifThenElse empty I1 (boolConst 1) nonEmpty eb
+    in
+    E.ifThenElseTo resultVar fits I1 whenFits (boolConst 0) e3
+        |> E.done
+
+
+{-| The longest affix `affix` compares inline, in units.
+-}
+affixInlineLimit : Int
+affixInlineLimit =
+    32
+
+
+{-| `String.toUpper s`, or `String.toLower s` when not `upper`. A non-empty UTF-8
+form is all ASCII (HEAP_032), so only `a` to `z` (or `A` to `Z`) change, as
+`StringOps::toUpper`'s UTF-8 branch maps them: a new UTF-8 String of the same
+length. Every other String calls the kernel.
+-}
+stringCase : Bool -> Ctx.Context -> String -> String -> ( Ctx.Context, List MlirOp )
+stringCase upper ctx resultVar s =
+    let
+        ( isU8, e1 ) =
+            shapeIs 1 s (E.begin ctx)
+
+        ( n, e2 ) =
+            lengthOf s e1
+
+        ( zero, e3 ) =
+            E.constI64 0 e2
+
+        ( nonEmpty, e4 ) =
+            E.cmpI 4 n zero e3
+
+        ( inline, e5 ) =
+            E.arith "arith.andi" isU8 nonEmpty I1 e4
+
+        ct =
+            cursorType "u8"
+
+        mapped e0 =
+            let
+                ( n32, ea ) =
+                    E.truncI32 n e0
+
+                ( out, eb ) =
+                    E.fresh ea
+
+                ( oc, ec ) =
+                    E.fresh eb
+
+                ed =
+                    E.op "eco.span.alloc" [ ( n32, I32 ) ] [ ( out, Types.ecoValue ), ( oc, ct ) ] [] ec
+
+                ( ic, ee ) =
+                    cursorOver s ct ed
+
+                ( z, ef ) =
+                    E.constI64 0 ee
+
+                ( outs, eg ) =
+                    E.whileLoop [ ( z, I64 ), ( ic, ct ), ( oc, ct ) ]
+                        (\args e ->
+                            case args of
+                                [ i, _, _ ] ->
+                                    E.cmpI 2 i n e
+
+                                _ ->
+                                    boolConst 0 e
+                        )
+                        (\args e ->
+                            case args of
+                                [ i, c, o ] ->
+                                    let
+                                        ( u, l4 ) =
+                                            E.fresh e
+
+                                        ( c1, l5 ) =
+                                            E.fresh l4
+
+                                        l6 =
+                                            E.op "eco.span.read" [ ( s, Types.ecoValue ), ( c, ct ) ] [ ( u, I64 ), ( c1, ct ) ] [] l5
+
+                                        ( v, l7 ) =
+                                            asciiCase upper I64 u l6
+
+                                        ( o1, l8 ) =
+                                            E.op1 "eco.span.write" [ ( out, Types.ecoValue ), ( o, ct ), ( v, I64 ) ] ct [] l7
+
+                                        ( one, l9 ) =
+                                            E.constI64 1 l8
+
+                                        ( next, l10 ) =
+                                            E.arith "arith.addi" i one I64 l9
+                                    in
+                                    ( [ next, c1, o1 ], l10 )
+
+                                _ ->
+                                    ( args, e )
+                        )
+                        ef
+
+                eh =
+                    case outs of
+                        [ _, _, o ] ->
+                            E.op "eco.span.finish" [ ( out, Types.ecoValue ), ( o, ct ) ] [] [] eg
+
+                        _ ->
+                            eg
+            in
+            ( out, eh )
+
+        kernel =
+            kernelCall
+                (if upper then
+                    "Elm_Kernel_String_toUpper"
+
+                 else
+                    "Elm_Kernel_String_toLower"
+                )
+                [ ( s, Types.ecoValue ) ]
+                Types.ecoValue
+    in
+    E.ifThenElseTo resultVar inline Types.ecoValue mapped kernel e5
+        |> E.done
+
+
+{-| `String.toInt s`. A flat String of 1 to 18 units (so no value overflows 64
+bits) is read inline: an optional `+` or `-`, then at least one digit `0`-`9`
+and nothing else gives `Just` the value (an `Int` field unboxed, as
+`alloc::just`), anything else `Nothing`, as `StringOps::toInt` decides. A rope,
+the Empty constant and a longer String call the kernel.
+-}
+toInt : Ctx.Context -> String -> String -> ( Ctx.Context, List MlirOp )
+toInt ctx resultVar s =
+    let
+        ( shape, e1 ) =
+            E.op1 "eco.string.shape" [ ( s, Types.ecoValue ) ] I32 [] (E.begin ctx)
+
+        ( one32, e2 ) =
+            E.constI32 1 e1
+
+        ( two32, e3 ) =
+            E.constI32 2 e2
+
+        ( shape1, e4 ) =
+            E.arith "arith.subi" shape one32 I32 e3
+
+        ( isFlat, e5 ) =
+            E.op1 "arith.cmpi" [ ( shape1, I32 ), ( two32, I32 ) ] I1 [ ( "predicate", IntAttr (Just I64) 6 ) ] e4
+
+        ( n, e6 ) =
+            lengthOf s e5
+
+        ( one, e7 ) =
+            E.constI64 1 e6
+
+        ( eighteen, e8 ) =
+            E.constI64 18 e7
+
+        ( n1, e9 ) =
+            E.arith "arith.subi" n one I64 e8
+
+        ( short, e10 ) =
+            E.op1 "arith.cmpi" [ ( n1, I64 ), ( eighteen, I64 ) ] I1 [ ( "predicate", IntAttr (Just I64) 6 ) ] e9
+
+        ( inline, e11 ) =
+            E.arith "arith.andi" isFlat short I1 e10
+
+        parse ct e0 =
+            let
+                ( c, ea ) =
+                    cursorOver s ct e0
+
+                ( zero, eb ) =
+                    E.constI64 0 ea
+
+                ( u0, ec ) =
+                    unitAt s c zero ct eb
+
+                ( minus, ed ) =
+                    E.constI64 45 ec
+
+                ( plus, ee ) =
+                    E.constI64 43 ed
+
+                ( neg, ef ) =
+                    E.cmpI 0 u0 minus ee
+
+                ( pos, eg ) =
+                    E.cmpI 0 u0 plus ef
+
+                ( signed, eh ) =
+                    E.arith "arith.ori" neg pos I1 eg
+
+                ( start, ei ) =
+                    E.op1 "arith.extui" [ ( signed, I1 ) ] I64 [] eh
+
+                ( true, ej ) =
+                    boolConst 1 ei
+
+                ( outs, ek ) =
+                    E.whileLoop [ ( start, I64 ), ( zero, I64 ), ( true, I1 ) ]
+                        (\args e ->
+                            case args of
+                                [ i, _, good ] ->
+                                    let
+                                        ( more, e_ ) =
+                                            E.cmpI 2 i n e
+                                    in
+                                    E.arith "arith.andi" good more I1 e_
+
+                                _ ->
+                                    boolConst 0 e
+                        )
+                        (\args e ->
+                            case args of
+                                [ i, acc, _ ] ->
+                                    let
+                                        ( u, l4 ) =
+                                            unitAt s c i ct e
+
+                                        ( k48, l5 ) =
+                                            E.constI64 48 l4
+
+                                        ( d, l6 ) =
+                                            E.arith "arith.subi" u k48 I64 l5
+
+                                        ( ten, l7 ) =
+                                            E.constI64 10 l6
+
+                                        ( isDigit, l8 ) =
+                                            E.op1 "arith.cmpi" [ ( d, I64 ), ( ten, I64 ) ] I1 [ ( "predicate", IntAttr (Just I64) 6 ) ] l7
+
+                                        ( acc10, l9 ) =
+                                            E.arith "arith.muli" acc ten I64 l8
+
+                                        ( acc1, l10 ) =
+                                            E.arith "arith.addi" acc10 d I64 l9
+
+                                        ( one_, l11 ) =
+                                            E.constI64 1 l10
+
+                                        ( next, l12 ) =
+                                            E.arith "arith.addi" i one_ I64 l11
+                                    in
+                                    ( [ next, acc1, isDigit ], l12 )
+
+                                _ ->
+                                    ( args, e )
+                        )
+                        ej
+            in
+            case outs of
+                [ _, acc, good ] ->
+                    let
+                        ( hasDigit, el ) =
+                            E.cmpI 2 start n ek
+
+                        ( valid, em ) =
+                            E.arith "arith.andi" good hasDigit I1 el
+
+                        ( negated, en ) =
+                            E.arith "arith.subi" zero acc I64 em
+
+                        ( value, eo ) =
+                            E.select neg negated acc I64 en
+                    in
+                    E.ifThenElse valid
+                        Types.ecoValue
+                        (\e ->
+                            let
+                                ( v, e_ ) =
+                                    E.fresh e
+
+                                ( cx, o ) =
+                                    Ops.ecoConstructCustom e_.ctx v 0 "Just" [ ( value, I64, 1 ) ]
+                            in
+                            ( v, { ctx = cx, ops = o :: e_.ops } )
+                        )
+                        (\e ->
+                            let
+                                ( v, e_ ) =
+                                    E.fresh e
+
+                                ( cx, o ) =
+                                    Ops.ecoConstantNothing e_.ctx v
+                            in
+                            ( v, { ctx = cx, ops = o :: e_.ops } )
+                        )
+                        eo
+
+                _ ->
+                    ( zero, ek )
+    in
+    E.ifThenElseTo resultVar
+        inline
+        Types.ecoValue
+        (byWidth s Types.ecoValue parse)
+        (kernelCall "Elm_Kernel_String_toInt" [ ( s, Types.ecoValue ) ] Types.ecoValue)
+        e11
+        |> E.done
+
+
+{-| `String.cons c s`. When `c` is ASCII, `s` is the Empty constant or a UTF-8
+form, and the result is shorter than 32 units (so `StringOps::cons` composes no
+hash), a new UTF-8 String of `c` and the bytes of `s`, as `StringOps::cons`'s
+UTF-8 branch builds it; otherwise the kernel is called.
+-}
+cons : Ctx.Context -> String -> String -> String -> ( Ctx.Context, List MlirOp )
+cons ctx resultVar c s =
+    let
+        ( shape, e1 ) =
+            E.op1 "eco.string.shape" [ ( s, Types.ecoValue ) ] I32 [] (E.begin ctx)
+
+        ( two32, e2 ) =
+            E.constI32 2 e1
+
+        ( u8OrEmpty, e3 ) =
+            E.op1 "arith.cmpi" [ ( shape, I32 ), ( two32, I32 ) ] I1 [ ( "predicate", IntAttr (Just I64) 6 ) ] e2
+
+        ( k80, e4 ) =
+            E.constI32 0x80 e3
+
+        ( ascii, e5 ) =
+            E.op1 "arith.cmpi" [ ( c, Types.ecoChar ), ( k80, Types.ecoChar ) ] I1 [ ( "predicate", IntAttr (Just I64) 6 ) ] e4
+
+        ( n, e6 ) =
+            lengthOf s e5
+
+        ( k31, e7 ) =
+            E.constI64 31 e6
+
+        ( short, e8 ) =
+            E.cmpI 2 n k31 e7
+
+        ( ok1, e9 ) =
+            E.arith "arith.andi" u8OrEmpty ascii I1 e8
+
+        ( inline, e10 ) =
+            E.arith "arith.andi" ok1 short I1 e9
+
+        ct =
+            cursorType "u8"
+
+        build e0 =
+            let
+                ( one, ea ) =
+                    E.constI64 1 e0
+
+                ( total, eb ) =
+                    E.arith "arith.addi" n one I64 ea
+
+                ( t32, ec ) =
+                    E.truncI32 total eb
+
+                ( out, ed ) =
+                    E.fresh ec
+
+                ( oc, ee ) =
+                    E.fresh ed
+
+                ef =
+                    E.op "eco.span.alloc" [ ( t32, I32 ) ] [ ( out, Types.ecoValue ), ( oc, ct ) ] [] ee
+
+                ( c64, eg ) =
+                    E.op1 "arith.extui" [ ( c, Types.ecoChar ) ] I64 [] ef
+
+                ( oc1, eh ) =
+                    E.op1 "eco.span.write" [ ( out, Types.ecoValue ), ( oc, ct ), ( c64, I64 ) ] ct [] eg
+
+                ( zero, ei ) =
+                    E.constI64 0 eh
+
+                ( hasTail, ej ) =
+                    E.cmpI 4 n zero ei
+
+                -- `s` is a UTF-8 form exactly when it is not empty: only then
+                -- is there a cursor to copy from.
+                ( _, ek ) =
+                    E.ifThenElse hasTail
+                        Types.ecoValue
+                        (\e ->
+                            let
+                                ( ic, e_ ) =
+                                    cursorOver s ct e
+
+                                ( oc2, e__ ) =
+                                    E.fresh e_
+
+                                ( ic2, e___ ) =
+                                    E.fresh e__
+                            in
+                            ( out
+                            , E.op "eco.span.copy"
+                                [ ( out, Types.ecoValue ), ( oc1, ct ), ( s, Types.ecoValue ), ( ic, ct ), ( n, I64 ) ]
+                                [ ( oc2, ct ), ( ic2, ct ) ]
+                                []
+                                e___
+                            )
+                        )
+                        (\e -> ( out, e ))
+                        ej
+
+                el =
+                    E.op "eco.span.finish" [ ( out, Types.ecoValue ), ( oc1, ct ) ] [] [] ek
+            in
+            ( out, el )
+    in
+    E.ifThenElseTo resultVar
+        inline
+        Types.ecoValue
+        build
+        (kernelCall "Elm_Kernel_String_cons" [ ( c, Types.ecoChar ), ( s, Types.ecoValue ) ] Types.ecoValue)
+        e10
+        |> E.done
+
+
+{-| `Char.toUpper c`, or `Char.toLower c` when not `upper`: an ASCII Char by the
+ASCII map, as `Char::toUpper` maps it, and any other the kernel's.
+-}
+charCase : Bool -> Ctx.Context -> String -> String -> ( Ctx.Context, List MlirOp )
+charCase upper ctx resultVar c =
+    let
+        ( k80, e1 ) =
+            E.constI32 0x80 (E.begin ctx)
+
+        ( ascii, e2 ) =
+            E.op1 "arith.cmpi" [ ( c, Types.ecoChar ), ( k80, Types.ecoChar ) ] I1 [ ( "predicate", IntAttr (Just I64) 6 ) ] e1
+    in
+    E.ifThenElseTo resultVar
+        ascii
+        Types.ecoChar
+        (asciiCase upper Types.ecoChar c)
+        (kernelCall
+            (if upper then
+                "Elm_Kernel_Char_toUpper"
+
+             else
+                "Elm_Kernel_Char_toLower"
+            )
+            [ ( c, Types.ecoChar ) ]
+            Types.ecoChar
+        )
+        e2
+        |> E.done
+
+
+
 -- ====== PIECES ======
+
+
+{-| The ASCII code `u`, an integer of type `ty`, in upper case (`a`-`z` less
+32) or, when not `upper`, in lower case (`A`-`Z` plus 32); any other code as it
+is.
+-}
+asciiCase : Bool -> MlirType -> String -> Emit -> ( String, Emit )
+asciiCase upper ty u e0 =
+    let
+        konst k e =
+            let
+                ( v, e_ ) =
+                    E.fresh e
+            in
+            ( v, E.op "arith.constant" [] [ ( v, ty ) ] [ ( "value", IntAttr (Just ty) k ) ] e_ )
+
+        ( first, e1 ) =
+            konst
+                (if upper then
+                    97
+
+                 else
+                    65
+                )
+                e0
+
+        ( d, e2 ) =
+            E.arith "arith.subi" u first ty e1
+
+        ( k26, e3 ) =
+            konst 26 e2
+
+        ( isLetter, e4 ) =
+            E.op1 "arith.cmpi" [ ( d, ty ), ( k26, ty ) ] I1 [ ( "predicate", IntAttr (Just I64) 6 ) ] e3
+
+        ( k32, e5 ) =
+            konst 32 e4
+
+        ( flipped, e6 ) =
+            E.arith
+                (if upper then
+                    "arith.subi"
+
+                 else
+                    "arith.addi"
+                )
+                u
+                k32
+                ty
+                e5
+    in
+    E.select isLetter flipped u ty e6
+
+
+{-| A call of the kernel `name` on `operands`, giving a `resultType`.
+-}
+kernelCall : String -> List ( String, MlirType ) -> MlirType -> Emit -> ( String, Emit )
+kernelCall name operands resultType e0 =
+    let
+        ( v, e1 ) =
+            E.fresh e0
+
+        ( c, o ) =
+            Ops.ecoCallNamed e1.ctx v name operands resultType
+    in
+    ( v, { ctx = c, ops = o :: e1.ops } )
+
+
+{-| Whether `a` or `b` is a rope (`eco.string.shape` 3).
+-}
+eitherRope : String -> String -> Emit -> ( String, Emit )
+eitherRope a b e0 =
+    let
+        ( ra, e1 ) =
+            shapeIs 3 a e0
+
+        ( rb, e2 ) =
+            shapeIs 3 b e1
+    in
+    E.arith "arith.ori" ra rb I1 e2
+
+
+{-| Whether `eco.string.shape s` is `k`.
+-}
+shapeIs : Int -> String -> Emit -> ( String, Emit )
+shapeIs k s e0 =
+    let
+        ( shape, e1 ) =
+            E.op1 "eco.string.shape" [ ( s, Types.ecoValue ) ] I32 [] e0
+
+        ( kv, e2 ) =
+            E.constI32 k e1
+    in
+    E.op1 "arith.cmpi" [ ( shape, I32 ), ( kv, I32 ) ] I1 [ ( "predicate", IntAttr (Just I64) 0 ) ] e2
+
+
+boolConst : Int -> Emit -> ( String, Emit )
+boolConst v =
+    E.op1 "arith.constant" [] I1 [ ( "value", IntAttr (Just I1) v ) ]
+
+
+{-| Runs `body` with a cursor type of `s`'s width in each branch of an `scf.if`
+on `eco.string.width s`, each yielding one value of type `ty`.
+-}
+byWidth : String -> MlirType -> (MlirType -> Emit -> ( String, Emit )) -> Emit -> ( String, Emit )
+byWidth s ty body e0 =
+    let
+        ( isU16, e1 ) =
+            widthOf s e0
+    in
+    E.ifThenElse isU16 ty (body (cursorType "u16")) (body (cursorType "u8")) e1
+
+
+{-| The unit at position `pos` (i64) of the String `s`, through the cursor `c` at
+its start, as an i64.
+-}
+unitAt : String -> String -> String -> MlirType -> Emit -> ( String, Emit )
+unitAt s c pos ct e0 =
+    let
+        ( c1, e1 ) =
+            E.op1 "eco.span.advance" [ ( c, ct ), ( pos, I64 ) ] ct [] e0
+
+        ( u, e2 ) =
+            E.fresh e1
+
+        ( rest, e3 ) =
+            E.fresh e2
+    in
+    ( u, E.op "eco.span.read" [ ( s, Types.ecoValue ), ( c1, ct ) ] [ ( u, I64 ), ( rest, ct ) ] [] e3 )
+
+
 
 
 {-| Index `i` of `String.slice` normalised against `len`: `max(0, len + i)` when `i`

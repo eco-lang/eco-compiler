@@ -601,3 +601,179 @@ Follow-ups: the 86/13/33 kernel call sites whose kernel has no forwarder at the 
 callbacks (Array's `helper` recursion, `let` aliases); staged and over-applied lambda callbacks; a
 `Char.toUpper`/`toLower` intrinsic.
 
+## Extension (2026-12-04): kernel bodies into MLIR
+
+Phases 1-9 name the callee of almost every callback, but the after-census shows that a named kernel callee
+still ends in a C++ call when the kernel has no intrinsic at the call's types. Counting every static call of
+those kernels (template callees and ordinary call sites, E2E corpus / compiler / benchmark program):
+
+| C++ kernel | E2E | compiler | bench | here |
+|---|---|---|---|---|
+| `Utils.compare`, `lt`, `le`, `gt`, `ge` on tuples and lists | 172 | 81 | 9 | E1 |
+| `String.startsWith` / `endsWith` | 1,643 / 79 | 64 / 8 | 11 / 1 | E2 |
+| `Char.toUpper` / `toLower` | 96 / 25 | 0 / 2 | 2 / 1 | E3 |
+| `String.toLower` / `toUpper` | 1,376 / 24 | 16 / 8 | 3 / 4 | E4 (gated) |
+| `String.toInt` | 434 | 10 | 3 | E5 (gated) |
+| `String.cons` (and `fromChar`, which is `cons c ""`) | 224 | 53 | 3 | E6 (gated) |
+
+Ruled out: `String.contains` (the C++ search is the right algorithm; an inline naive search would lose), and
+`trim`, `split`, `words`, `fromList`, `uncons`, `toFloat`, whose own work far exceeds the call.
+
+Every item is a new `Operation` in `Compiler.IR.Kernel.Intrinsics` (the table decides which calls qualify)
+emitted by `Compiler.GenerateMlir.Intrinsics.generateOperationOps` as a sequence of existing ops, so it applies
+at ordinary call sites, in kernel forwarders (which then count as "kernel, inlined intrinsic" in the census),
+and therefore to template callees. Each sequence must give exactly the result the C++ kernel gives for every
+input, and falls back to calling that kernel (`Ops.ecoCallNamed`) for the inputs it does not handle (ropes,
+non-ASCII, long inputs). No runtime change is needed.
+
+A **gated** item is kept only if its workload runs at least 10 % faster with no regression elsewhere; one that
+misses is removed and its numbers recorded here.
+
+### E1. Composite compare
+
+> **As built (2026-12-04): tuples and lists, as below (user's decision).** The list loop measured
+> `ki-compare-list` +3 % against the kernel (each tail read may allocate, a chunk view's successor, so every
+> element is a GC point the kernel's cell walk does not have); kept anyway, with the tuple wins.
+
+- **Which calls.** `utilsIntrinsic` (`Basics.compare`, `<`, `<=`, `>`, `>=` are the `Utils` kernels): a new
+  `CompositeCompare { op : String, ty : Mono.MonoType } a b` when both argument types are the same
+  *composite comparable* type: `MTuple` of 2 or 3, or `MList`, whose leaves are Int, Float, Char or String,
+  nested arbitrarily, with at most 8 leaves and lists nested at most 2 deep (bigger types stay C++). A type
+  with an `MVar` anywhere is never composite (the plan-06 hazard: a polymorphic kernel forwarder's `List a`
+  may hold unboxed elements). `op` is `"compare"`, `"lt"`, `"le"`, `"gt"` or `"ge"`.
+- **Gate.** `Expr.gateIntrinsic` admits it only when both operands are already `!eco.value`, as for
+  `ValueEq` (the intrinsic path can unbox but not box, and an operand may be a value aggregate).
+- **Emission** (new `Compiler.GenerateMlir.CompareSpan`): `sign ty a b`, an i64 whose sign is the order,
+  matching `Utils.cpp`'s `cmp` slot by slot:
+  - Int: `zext(a > b) - zext(a < b)` (signed).
+  - Float: Float's total order (CGEN_086, `compareFloat`, as `eco.float.cmp_order` lowers):
+    `lt = olt(a, b) or (uno(b, b) and ord(a, a))`, `gt = ogt(a, b) or (uno(a, a) and ord(b, b))`,
+    `zext(gt) - zext(lt)`.
+  - Char: unsigned `zext(a > b) - zext(a < b)` on the i32 code points.
+  - String: `eco.string.cmp3` (unclamped sign; the Empty constant is handled by it).
+  - Tuple: project field `i` of each side at `Types.monoTypeToAbi` of its type (REP_BOUNDARY_003), then
+    `scf.if (s_i != 0) s_i else <the rest>`.
+  - List: `scf.while (x, y, s = 0)` continuing while `s == 0` and both are cons cells (`eco.get_tag == 1`,
+    as `Patterns` tests `IsCons`); the body reads both heads at the element's ABI type and both tails
+    (a tail of a chunk view allocates, HEAP_037: a GC point inside the loop, as in any Elm list walk).
+    After the loop, `s` if non-zero, else `isCons(x) - isCons(y)` (a proper prefix is below).
+  - Result: `compare` is `eco.int.cmp_order sign, 0`, an `Order` that `EcoCompareCaseRewrite` turns back
+    into two sign tests when a `case` consumes it; `lt`/`le`/`gt`/`ge` are `eco.int.lt/le/gt/ge sign, 0`.
+- **Tests.** `test/elm-conformance/src/CompositeCompareTest.elm` (recorded from node): tuples of every leaf
+  kind, nested tuples, `""` against non-empty, lists (empty, prefix, equal, chunked through
+  `List.reverse (List.reverse _)`), lists of tuples, `List (List Int)`, each of the five operations, and
+  `Dict`/`Set` with tuple and list keys. NaN and `-0` go in `test/eco-mlir/src/KernelSequenceTest.elm`,
+  recorded from the C++ path before the change (eco's Float order, CGEN_086, differs from JavaScript's), with
+  `CHECK-MLIR-NOT` on `Elm_Kernel_Utils_compare` and `Elm_Kernel_Utils_cmp3`. Codegen fixture not needed:
+  the ops are existing ones. Unit tests: `compiler/tests/Compiler/IR/Kernel/IntrinsicsSequencesTest.elm`.
+- **Measure.** `dict-tuple`, `dict-char-pairs`, `set-float-pairs`, `kv-tuple`, new `ki-compare-list`.
+
+### E2. `String.startsWith` / `endsWith`
+
+> **As built (2026-12-04): affixes up to 32 units** (`affixInlineLimit`). With no limit the unit loop lost
+> to the kernel's `memcmp` on 1,024-unit affixes (`string-search-affix-utf8` 156 -> 310 ms,
+> `string-search-affix-flat` 135 -> 159 ms); a longer affix now calls the kernel.
+
+- **Which calls.** `stringIntrinsic`: `StringAffix { suffix : Bool } p s` for `startsWith p s` /
+  `endsWith p s` on two Strings; result `i1` (boxed by the caller where a Bool value is needed).
+- **Emission** (`StringSpan.affix`): `n = length p`, `m = length s` (`eco.span.length`, every form). Result
+  `n <= m && (n == 0 || units equal)`. The unit test needs flat Strings: when either is a rope
+  (`eco.string.shape` says so) the sequence calls `Elm_Kernel_String_startsWith`/`endsWith` and unboxes its
+  Bool. Otherwise both get a cursor of their width (four width pairs, as `ParserSpan.isSubString`) and a
+  `scf.while` compares unit `i` of `p` with unit `off + i` of `s`, `off` 0 or `m - n`, stopping at the first
+  difference. Matches `StringOps::startsWith`/`endsWith` (UTF-16 units; `""` is a prefix and a suffix of
+  everything).
+- **Tests.** `test/elm-conformance/src/StringAffixTest.elm` (node): ASCII and non-ASCII (UTF-16) on either
+  side in all four width pairs, `""` on either side, prefix longer than the string, equal strings, a split
+  surrogate pair, ropes (`String.repeat`/`++` of long parts) on either side, and `List.filter
+  (String.startsWith p)`. The fallback keeps a kernel call in the MLIR, so `KernelSequenceTest` checks for
+  the sequences' `eco.string.shape` and `String.cons`'s `eco.span.copy` instead.
+- **Measure.** `cb-list-filter-pap`, new `ki-starts-with`.
+
+### E3. `Char.toUpper` / `toLower`
+
+- **Which calls.** `charIntrinsic`: `CharCase { upper : Bool } c` for `toUpper`/`toLower` on a Char.
+- **Emission.** `scf.if (c <u 0x80)` then the ASCII map (`c - 'a' <u 26` selects `c - 32` for upper,
+  `c - 'A' <u 26` selects `c + 32` for lower), else the call `Elm_Kernel_Char_toUpper`/`toLower` (i32 in,
+  i32 out, as the forwarder calls it today). `Char::toUpper` maps ASCII exactly so.
+- **Tests.** `test/elm-conformance/src/CharCaseTest.elm` (node): all 128 ASCII code points both ways, and
+  non-ASCII letters whose simple and full mappings agree (`é`, `σ`, `Ж`); `String.map Char.toUpper`.
+- **Measure.** `cb-string-map-kernel`, new `ki-char-case`.
+
+### E4. `String.toLower` / `toUpper` (gated)
+
+> **Kept (2026-12-04, user's decision)** although it measured `ki-string-case` -3 % (85.5 -> 83 ms best of
+> two), under the 10 % gate: the kernel's UTF-8 branch is the same loop, so the inline copy saves only the
+> call.
+
+- A UTF-8 form is all-ASCII (HEAP_032), so its case map is the ASCII map, which `StringOps::toLower` applies
+  in its UTF-8 branch. **Emission:** when `eco.string.width` is u8 and the length is non-zero: `eco.span.alloc`
+  a u8 String of the same length, a loop reading each byte, mapping it and writing it, `eco.span.finish`; every
+  other String (UTF-16, rope, Empty) calls the kernel.
+- **Gate:** new `ki-string-case` (short ASCII words).
+
+### E5. `String.toInt` (gated)
+
+- **Emission:** for a flat String of 1 to 18 units (at most 18 digits, so the value cannot overflow 64 bits;
+  19 unsigned digits could): a loop over the units accepting an optional leading `+`/`-` followed by at least one ASCII digit
+  and nothing else, giving `Just n` (`eco.construct.custom` of `Just` with the Int unboxed, as
+  `alloc::just(unboxedInt)`) or the `Nothing` constant; longer Strings and ropes call the kernel. Matches
+  `StringOps::toInt` (`"+5"` is `Just 5`; `"+"`, `"-"`, `"+-5"`, `" 5"` are `Nothing`).
+- **Tests:** `test/elm-conformance/src/StringToIntTest.elm` (node; up to 15 digits, since JavaScript's own
+  result is inexact near 2^53) with non-ASCII digits; 17- to 20-character values, `-9223372036854775808` and
+  overflow in `KernelSequenceTest`.
+- **Gate:** new `ki-string-to-int`.
+
+### E6. `String.cons` / `fromChar` (gated)
+
+- **Emission:** when `c < 0x80`, `s` is Empty or a UTF-8 form, and the result is shorter than
+  `kStringHashSlotMinUnits` (32, so `StringOps::cons` composes no hash): `eco.span.alloc` a u8 String of
+  `1 + length s`, write `c`, copy `s`'s bytes, `eco.span.finish`; otherwise call the kernel.
+- **Tests:** `test/elm-conformance/src/StringConsTest.elm` (node): ASCII and non-ASCII Chars on ASCII,
+  UTF-16, empty and long Strings; `String.fromChar`.
+- **Gate:** new `ki-string-cons`.
+
+### E0 and E7
+
+- **E0.** New workloads in `examples/benchmarks/src/KernelInline.elm` (`ki-compare-list`, `ki-starts-with`,
+  `ki-char-case`, `ki-string-case`, `ki-string-to-int`, `ki-string-cons`); build the benchmark with the
+  current compiler and record a 15-run baseline of them and the E1-E3 workloads above.
+- **Phases.** E1 to E6 in order, each tests first; one `full` run and `elm-tests` after all six.
+- **E7.** Re-run the benchmarks: the recorded suite and the self-build (local-dev/bench-history), and a
+  15-run A/B of the E0 set against the baseline binary; apply the gates; record the results here and rerun
+  the census's C++-callee listing.
+
+### Extension results (2026-12-04)
+
+All six built (E1 with lists and E4 kept by the user's decision, below the gate); E2 inlines affixes of at most
+32 units, after the first build without a limit lost to the kernel's `memcmp` on 1,024-unit affixes.
+
+Against the 15-run baseline recorded before the change (`bench-ext-base`, same workloads, 15 runs each):
+
+| Workload | Kernel | Before | After | Change |
+|---|---|---|---|---|
+| ki-string-to-int | `String.toInt` (E5) | 101 | 40 | -60.4 % |
+| dict-char-pairs | `compare` on `( Char, Char )` (E1) | 261 | 150 | -42.5 % |
+| ki-char-case | `Char.toUpper`/`toLower` (E3) | 89 | 56 | -37.1 % |
+| cb-list-filter-pap | `String.startsWith p` (E2) | 116 | 75 | -35.3 % |
+| ki-string-cons | `String.cons`/`fromChar` (E6) | 93 | 64 | -31.2 % |
+| dict-tuple | `compare` on `( Int, Int )` (E1) | 133 | 107 | -19.5 % |
+| ki-starts-with | `startsWith`/`endsWith` (E2) | 104 | 91 | -12.5 % |
+| set-float-pairs | `compare` on `( Float, Float )` (E1; bimodal workload) | 264 | 242 | -8.3 % |
+| ki-string-case | `String.toLower` (E4) | 86 | 80 | -7.0 % |
+| cb-string-map-kernel | `Char.toUpper` in `String.map` (E3) | 98 | 93 | -5.1 % |
+| kv-tuple / seqdict-tuple | (hashed keys, no compare) | 176 / 155 | 172 / 159 | -2.3 / +2.6 % |
+| ki-compare-list | `compare` on `List Int` (E1) | 84 | 86 | +2.4 % |
+
+Geomean of the 13: -22.4 %. The list compare is the one loss: each tail read may allocate (a chunk view's
+successor, HEAP_037), so every element is a GC point that the kernel's cell walk does not have.
+
+- Recorded suite `20261204-165027-span06-ext-final` against `span06-final`: geomean -1.4 % over 187 workloads;
+  best dict-char-pairs 254 -> 152, dijkstra 125 -> 79, cb-list-filter-pap 115 -> 74, life 215 -> 151,
+  flood-fill 158 -> 127, dict-tuple 129 -> 113 (tuple-keyed `Dict`/`Set`). The worst movers (seqdict-update,
+  dict-int, seqdict-equality, seqdict-iterate, list-fold) use none of the sequences and sit inside their range
+  over the last ten suite runs. string-search-affix-flat/utf8/rope 134/158/152 (were 135/156/152).
+- Self-build `span06-ext-final`: 60.97 s, spread 2.64 s (span06-final 59.60 s), deterministic, fixed point.
+- Tests: elm-tests and the full JIT E2E (results in the next line); the full gate (AOT, JS, stress,
+  heap-validate) has not run.
+

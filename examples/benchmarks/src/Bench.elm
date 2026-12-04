@@ -44,6 +44,7 @@ import ArrayCallbacks
 import Base64
 import BinaryFormat
 import CallbackShapes
+import KernelInline
 import BinaryTrees
 import Brainfuck
 import BytesCodec
@@ -307,6 +308,12 @@ portableWorkloads =
     , Workload "cb-string-map-kernel" "String.map Char.toUpper over 20,000 letters, size rounds" CallbackShapes.benchStringMapKernel 800 800 Nothing
     , Workload "cb-string-filter-char" "String.filter ((/=) sep) over 20,000 characters, sep a Char variable, size rounds" CallbackShapes.benchStringFilterCharPap 1000 1000 Nothing
     , Workload "cb-bytes-map-lambda" "two fused one-byte decodes with capturing map lambdas, size rounds" CallbackShapes.benchBytesMapLambda 10000000 10000000 Nothing
+    , Workload "ki-compare-list" "size updates of a Dict keyed by three-Int lists, every comparison compare on two lists" KernelInline.benchCompareList 200000 200000 Nothing
+    , Workload "ki-starts-with" "String.startsWith and String.endsWith over 20,000 ASCII and UTF-16 names, size rounds" KernelInline.benchStartsWith 60 60 Nothing
+    , Workload "ki-char-case" "Char.toUpper and Char.toLower of 20,000 ASCII letters, size rounds" KernelInline.benchCharCase 1500 1500 Nothing
+    , Workload "ki-string-case" "String.toLower of 20,000 short ASCII words, size rounds" KernelInline.benchStringCase 120 120 Nothing
+    , Workload "ki-string-to-int" "String.toInt of 20,000 decimal Strings and words, size rounds" KernelInline.benchStringToInt 250 250 Nothing
+    , Workload "ki-string-cons" "String.cons and String.fromChar of 20,000 letters on short Strings, size rounds" KernelInline.benchStringCons 120 120 Nothing
     ]
 
 

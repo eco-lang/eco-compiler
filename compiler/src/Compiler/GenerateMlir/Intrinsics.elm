@@ -21,7 +21,11 @@ Most operations are one MLIR operation. Three need more: `StringOrderCompare`
 is a three-way compare followed by a test of its sign against zero; `ValueEq`
 with `negate` (`/=`) is `eco.value.eq` followed by `eco.bool.not`; and `BoolEq`
 without `negate` (`==`) is `eco.bool.xor` followed by `eco.bool.not`, since
-`eco.bool.xor` already computes `/=`. `generateOperationOps` emits every
+`eco.bool.xor` already computes `/=`. The operations of the extension of
+plans/eco-span-06-eta-expand.md are sequences with loops and a fallback kernel
+call: `CompositeCompare` (`Compiler.GenerateMlir.CompareSpan`), and
+`StringAffix`, `CharCase`, `StringCase`, `StringToInt` and `StringCons`
+(`Compiler.GenerateMlir.StringSpan`). `generateOperationOps` emits every
 operation, these included.
 
 @docs operationResultMlirType, unboxOperands, unboxToType, boxFromType, generateOperationOps
@@ -29,6 +33,7 @@ operation, these included.
 -}
 
 import Compiler.GenerateMlir.ArraySpan as ArraySpan
+import Compiler.GenerateMlir.CompareSpan as CompareSpan
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.Ops as Ops
 import Compiler.GenerateMlir.ParserSpan as ParserSpan
@@ -163,6 +168,28 @@ operationResultMlirType operation =
 
         BoolEq _ _ _ ->
             I1
+
+        CompositeCompare { op } _ _ ->
+            if op == "compare" then
+                Types.ecoValue
+
+            else
+                I1
+
+        StringAffix _ _ _ ->
+            I1
+
+        CharCase _ _ ->
+            Types.ecoChar
+
+        StringCase _ _ ->
+            Types.ecoValue
+
+        StringToInt _ ->
+            Types.ecoValue
+
+        StringCons _ _ ->
+            Types.ecoValue
 
 
 {-| Returns the MLIR type of the two operands of a `compare` of `kind`.
@@ -353,6 +380,24 @@ unboxOperands ctx operation =
 
         BoolEq r a b ->
             unbox2 ctx (BoolEq r) ( a, I1 ) ( b, I1 )
+
+        CompositeCompare r a b ->
+            unbox2 ctx (CompositeCompare r) ( a, Types.ecoValue ) ( b, Types.ecoValue )
+
+        StringAffix r p str ->
+            unbox2 ctx (StringAffix r) ( p, Types.ecoValue ) ( str, Types.ecoValue )
+
+        CharCase r c ->
+            unbox1 ctx (CharCase r) ( c, Types.ecoChar )
+
+        StringCase r str ->
+            unbox1 ctx (StringCase r) ( str, Types.ecoValue )
+
+        StringToInt str ->
+            unbox1 ctx StringToInt ( str, Types.ecoValue )
+
+        StringCons c str ->
+            unbox2 ctx StringCons ( c, Types.ecoChar ) ( str, Types.ecoValue )
 
 
 {-| Returns the variable to pass for `operand` in a slot of type
@@ -601,6 +646,24 @@ generateOperationOps ctx operation resultVar =
 
         BoolEq { negate } a b ->
             emitEqMaybeNegated ctx "eco.bool.xor" I1 (not negate) resultVar a b
+
+        CompositeCompare { op, ty } a b ->
+            CompareSpan.composite ctx resultVar op ty a b
+
+        StringAffix { suffix } p str ->
+            StringSpan.affix suffix ctx resultVar p str
+
+        CharCase { upper } c ->
+            StringSpan.charCase upper ctx resultVar c
+
+        StringCase { upper } str ->
+            StringSpan.stringCase upper ctx resultVar str
+
+        StringToInt str ->
+            StringSpan.toInt ctx resultVar str
+
+        StringCons c str ->
+            StringSpan.cons ctx resultVar c str
 
 
 {-| Wraps the one operation of a single-operation intrinsic as a list.

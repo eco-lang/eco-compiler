@@ -1,4 +1,4 @@
-module Compiler.IR.Kernel.Intrinsics exposing (Intrinsic(..), Operation(..), CompareKind(..), kernelIntrinsicOn, kernelIntrinsic, kernelFloatConstant)
+module Compiler.IR.Kernel.Intrinsics exposing (Intrinsic(..), Operation(..), CompareKind(..), kernelIntrinsicOn, kernelIntrinsic, kernelFloatConstant, mayCallKernel)
 
 {-| Which kernel calls are _intrinsics_: calls the MLIR back end lowers to an
 inline operation instead of a call to the kernel function.
@@ -20,7 +20,7 @@ also switched by a configuration flag, or needs the operands' SSA types to
 agree with it, `Compiler.GenerateMlir.Expr` applies that test after this
 module has chosen.
 
-@docs Intrinsic, Operation, CompareKind, kernelIntrinsicOn, kernelIntrinsic, kernelFloatConstant
+@docs Intrinsic, Operation, CompareKind, kernelIntrinsicOn, kernelIntrinsic, kernelFloatConstant, mayCallKernel
 
 -}
 
@@ -77,6 +77,16 @@ tests that number against zero.
 `ValueEq` is `==` on two boxed values of the same type, and `BoolEq` is `==`
 on two Bools; with `negate` set, each is `/=` instead.
 
+`CompositeCompare` is `compare` (`op` `"compare"`, giving an `Order`) or `<`,
+`<=`, `>`, `>=` (`op` `"lt"`, `"le"`, `"gt"`, `"ge"`, giving a Bool) on two
+values of the tuple or list type `ty`, whose leaves are Int, Float, Char or
+String (`compositeComparable`). `StringAffix` is `String.startsWith` or, with
+`suffix`, `String.endsWith`; `CharCase` is `Char.toUpper` or, without `upper`,
+`Char.toLower`; `StringCase` is `String.toUpper` or `String.toLower`;
+`StringToInt` is `String.toInt`; and `StringCons` is `String.cons`, with the
+Char and the String. Each is a sequence that handles the common inputs inline
+and calls the kernel for the others (plans/eco-span-06-eta-expand.md, extension).
+
 -}
 type Intrinsic a
     = ConstructList { headMlirType : MlirType } a a
@@ -125,6 +135,43 @@ type Operation a
     | StringOrderCompare { op : String } a a
     | ValueEq { negate : Bool } a a
     | BoolEq { negate : Bool } a a
+    | CompositeCompare { op : String, ty : Mono.MonoType } a a
+    | StringAffix { suffix : Bool } a a
+    | CharCase { upper : Bool } a
+    | StringCase { upper : Bool } a
+    | StringToInt a
+    | StringCons a a
+
+
+{-| Returns whether `operation` is emitted as a sequence that may still call
+its kernel for the inputs it does not handle inline (for `CompositeCompare`,
+one that may be larger than a call): the operations of the extension of
+plans/eco-span-06-eta-expand.md. A cost model counts these as calls, not as
+one inline operation.
+-}
+mayCallKernel : Operation a -> Bool
+mayCallKernel operation =
+    case operation of
+        CompositeCompare _ _ _ ->
+            True
+
+        StringAffix _ _ _ ->
+            True
+
+        CharCase _ _ ->
+            True
+
+        StringCase _ _ ->
+            True
+
+        StringToInt _ ->
+            True
+
+        StringCons _ _ ->
+            True
+
+        _ ->
+            False
 
 
 {-| The type of the two operands of a `compare` lowered to `CompareToOrder`,
@@ -454,7 +501,9 @@ code-point order (KERN\_008). Two Bools are compared as Bools. Two
 values of the same boxed type (see `boxedComparable`) get `ValueEq`; a type
 variable or a function type gets no intrinsic and stays a kernel call.
 `compare` is an intrinsic for Int, Float, Char and
-String, and ordering for String too; every other boxed key stays a kernel call.
+String, and ordering for String too; `compare` and ordering on a tuple or list
+of those are `CompositeCompare` when `compositeComparable` admits the type;
+every other boxed key stays a kernel call.
 `++` is an intrinsic for two Strings or two Lists, and for any other pair,
 including one with a type-variable operand, stays a kernel call, which chooses
 by the values at run time.
@@ -563,6 +612,21 @@ utilsIntrinsic name args =
         ( "ge", [ ( a, Mono.MString ), ( b, Mono.MString ) ] ) ->
             Just (StringOrderCompare { op = "eco.int.ge" } a b)
 
+        ( "compare", [ ( a, x ), ( b, y ) ] ) ->
+            compositeCompare "compare" x y a b
+
+        ( "lt", [ ( a, x ), ( b, y ) ] ) ->
+            compositeCompare "lt" x y a b
+
+        ( "le", [ ( a, x ), ( b, y ) ] ) ->
+            compositeCompare "le" x y a b
+
+        ( "gt", [ ( a, x ), ( b, y ) ] ) ->
+            compositeCompare "gt" x y a b
+
+        ( "ge", [ ( a, x ), ( b, y ) ] ) ->
+            compositeCompare "ge" x y a b
+
         ( "append", [ ( a, Mono.MString ), ( b, Mono.MString ) ] ) ->
             Just (AppendString a b)
 
@@ -580,8 +644,8 @@ utilsIntrinsic name args =
             Nothing
 
 
-{-| Returns the intrinsic for `Char.toCode` on a Char or `Char.fromCode` on an
-Int.
+{-| Returns the intrinsic for `Char.toCode` on a Char, `Char.fromCode` on an
+Int, and `Char.toUpper` and `Char.toLower` on a Char.
 -}
 charIntrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Maybe (Operation a)
 charIntrinsic name args =
@@ -592,13 +656,21 @@ charIntrinsic name args =
         ( "fromCode", [ ( a, Mono.MInt ) ] ) ->
             Just (CharFromInt a)
 
+        ( "toUpper", [ ( a, Mono.MChar ) ] ) ->
+            Just (CharCase { upper = True } a)
+
+        ( "toLower", [ ( a, Mono.MChar ) ] ) ->
+            Just (CharCase { upper = False } a)
+
         _ ->
             Nothing
 
 
 {-| Returns the intrinsic for a call of the `String` kernel function `name`:
-`fromNumber` at Int or Float, and `length` applied to a String. A reference to
-`length` that is not applied has no argument types and gets none.
+`fromNumber` at Int or Float, `length`, `slice`, `reverse`, `startsWith`,
+`endsWith`, `toUpper`, `toLower`, `toInt` and `cons` applied to Strings (and
+`cons` to a Char). A reference to `length` that is not applied has no argument
+types and gets none.
 -}
 stringIntrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Maybe (Operation a)
 stringIntrinsic name args =
@@ -617,6 +689,24 @@ stringIntrinsic name args =
 
         ( "reverse", [ ( str, Mono.MString ) ] ) ->
             Just (StringReverse str)
+
+        ( "startsWith", [ ( p, Mono.MString ), ( str, Mono.MString ) ] ) ->
+            Just (StringAffix { suffix = False } p str)
+
+        ( "endsWith", [ ( p, Mono.MString ), ( str, Mono.MString ) ] ) ->
+            Just (StringAffix { suffix = True } p str)
+
+        ( "toUpper", [ ( str, Mono.MString ) ] ) ->
+            Just (StringCase { upper = True } str)
+
+        ( "toLower", [ ( str, Mono.MString ) ] ) ->
+            Just (StringCase { upper = False } str)
+
+        ( "toInt", [ ( str, Mono.MString ) ] ) ->
+            Just (StringToInt str)
+
+        ( "cons", [ ( c, Mono.MChar ), ( str, Mono.MString ) ] ) ->
+            Just (StringCons c str)
 
         _ ->
             Nothing
@@ -643,6 +733,75 @@ parserIntrinsic name args =
 
         ( "isSubString", [ ( target, Mono.MString ), ( offset, Mono.MInt ), ( row, Mono.MInt ), ( col, Mono.MInt ), ( str, Mono.MString ) ] ) ->
             Just (ParserIsSubString target offset row col str)
+
+        _ ->
+            Nothing
+
+
+{-| Returns `CompositeCompare` of `op` on `a` and `b` when both have the same
+type and `compositeComparable` admits it.
+-}
+compositeCompare : String -> Mono.MonoType -> Mono.MonoType -> a -> a -> Maybe (Operation a)
+compositeCompare op x y a b =
+    if x == y && compositeComparable x then
+        Just (CompositeCompare { op = op, ty = x } a b)
+
+    else
+        Nothing
+
+
+{-| Returns whether values of type `ty` are compared inline by
+`CompositeCompare`: a tuple or a list whose leaves are Int, Float, Char or
+String, with at most 8 leaves and lists nested at most 2 deep. A type variable
+anywhere rules it out: in a polymorphic kernel forwarder a `List a` may hold
+unboxed elements, which a read at a static kind would misread.
+-}
+compositeComparable : Mono.MonoType -> Bool
+compositeComparable ty =
+    case ( ty, comparableShape ty ) of
+        ( Mono.MTuple _, Just shape ) ->
+            shape.leaves <= 8 && shape.lists <= 2
+
+        ( Mono.MList _, Just shape ) ->
+            shape.leaves <= 8 && shape.lists <= 2
+
+        _ ->
+            False
+
+
+{-| The number of leaves of the comparable type `ty` and how deep its lists
+nest, or `Nothing` when part of it is not Int, Float, Char, String, a tuple or
+a list.
+-}
+comparableShape : Mono.MonoType -> Maybe { leaves : Int, lists : Int }
+comparableShape ty =
+    case ty of
+        Mono.MInt ->
+            Just { leaves = 1, lists = 0 }
+
+        Mono.MFloat ->
+            Just { leaves = 1, lists = 0 }
+
+        Mono.MChar ->
+            Just { leaves = 1, lists = 0 }
+
+        Mono.MString ->
+            Just { leaves = 1, lists = 0 }
+
+        Mono.MTuple shape ->
+            List.foldl
+                (\part acc ->
+                    Maybe.map2
+                        (\p q -> { leaves = p.leaves + q.leaves, lists = max p.lists q.lists })
+                        (comparableShape (Hash.value part))
+                        acc
+                )
+                (Just { leaves = 0, lists = 0 })
+                (Mono.tupleToList shape)
+
+        Mono.MList elt ->
+            comparableShape (Hash.value elt)
+                |> Maybe.map (\s -> { s | lists = s.lists + 1 })
 
         _ ->
             Nothing

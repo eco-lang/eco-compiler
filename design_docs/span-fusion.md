@@ -438,6 +438,19 @@ place. A fused Bytes decoder applies a lambda literal in place and keeps a stamp
 `List.any`, `all` and `sortWith` are templates too (SPAN_017); `sortBy` and `sort` stay on the C++ kernel,
 whose time is in `std::stable_sort` rather than in callbacks.
 
+**Kernel bodies with a fallback (plans/eco-span-06 extension, SPAN_019).** A named kernel callee only pays
+off when the kernel has an intrinsic at its types; the kernels below now have one that handles the common
+inputs inline and calls the kernel for the rest, giving the kernel's result for every input:
+
+| Kernel | Inline | Calls the kernel for |
+|---|---|---|
+| `compare`, `<`, `<=`, `>`, `>=` on tuples and lists of Int, Float, Char, String | a sign compared part by part (`CompareSpan`) | nothing; types with a type variable, over 8 leaves or lists over 2 deep stay on the kernel |
+| `String.startsWith`, `endsWith` | units compared on flat Strings, affixes up to 32 units | longer affixes (the kernel's `memcmp` wins), ropes |
+| `Char.toUpper`, `toLower` | the ASCII map | non-ASCII Chars |
+| `String.toUpper`, `toLower` | the ASCII map of a UTF-8 form into a new UTF-8 String | UTF-16, ropes, `""` |
+| `String.toInt` | flat Strings of 1 to 18 units | ropes, `""`, longer Strings |
+| `String.cons` | an ASCII Char on `""` or a UTF-8 form, result under 32 units | everything else |
+
 ### 3.7 Int, Float and Char are always unboxed
 
 **Implemented 2026-12-03** (plans/eco-span-02-canonical-kinds.md): G1 is checked in heap-validating builds at the list stores and in the collectors (HEAP_046), G2 by the typed kernel values pass and a compile-time check in both engines (REP_CLOSURE_003), and the list-head conversions that tolerated boxed primitives are gone. The closure-result conversion is gone too (P7: the `Debug` value lambdas are typed at their use), so a template calling a callback may assume its result has the kind of its Elm type; a boxed one aborts.

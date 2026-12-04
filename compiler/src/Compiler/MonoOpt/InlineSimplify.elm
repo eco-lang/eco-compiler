@@ -1563,7 +1563,9 @@ computeCostDecider cfg decider =
 use with `kernelCostClasses` on.
 
 A call that `KernelIntrinsics.kernelIntrinsic` lowers to an inline operation,
-given its argument and result types, costs `kernelCostInline`. Otherwise the
+given its argument and result types, costs `kernelCostInline`, unless the
+operation may still call the kernel (`KernelIntrinsics.mayCallKernel`): such a
+sequence is larger than a call, so it costs what the call would. Otherwise the
 kernel's `KernelFacts` cost class decides: `kernelCostGcLeaf`,
 `kernelCostAlloc` or `kernelCostHof`, and 6 for an unknown class or a kernel
 with no row, which is what every kernel call costs with the flag off.
@@ -1571,19 +1573,16 @@ with no row, which is what every kernel call costs with the flag off.
 -}
 kernelCallCost : Config.InlineConfig -> Name -> Name -> Name -> List MonoExpr -> Mono.MonoType -> Int
 kernelCallCost cfg prefix home name args resultTy =
-    case KernelIntrinsics.kernelIntrinsic home name (List.map Mono.typeOf args) resultTy of
-        Just _ ->
-            cfg.kernelCostInline
+    let
+        -- What any kernel call costs with the flag off: 5 for the call
+        -- and 1 for the callee. An unlisted kernel and one of unknown
+        -- cost class are equally unknown, so they cost the same.
+        unknownCost : Int
+        unknownCost =
+            6
 
-        Nothing ->
-            let
-                -- What any kernel call costs with the flag off: 5 for the call
-                -- and 1 for the callee. An unlisted kernel and one of unknown
-                -- cost class are equally unknown, so they cost the same.
-                unknownCost : Int
-                unknownCost =
-                    6
-            in
+        callCost : Int
+        callCost =
             case KernelFacts.lookup ( prefix, home, name ) of
                 Nothing ->
                     unknownCost
@@ -1601,6 +1600,20 @@ kernelCallCost cfg prefix home name args resultTy =
 
                         KernelFacts.CUnknown ->
                             unknownCost
+    in
+    case KernelIntrinsics.kernelIntrinsic home name (List.map Mono.typeOf args) resultTy of
+        Just (KernelIntrinsics.Operation operation) ->
+            if KernelIntrinsics.mayCallKernel operation then
+                callCost
+
+            else
+                cfg.kernelCostInline
+
+        Just _ ->
+            cfg.kernelCostInline
+
+        Nothing ->
+            callCost
 
 
 
