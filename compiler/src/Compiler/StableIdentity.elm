@@ -50,10 +50,15 @@ type alias SymbolTable =
 frame : String -> String
 frame text =
     let
-        chars =
-            String.toList text
+        ( len, pieces ) =
+            String.foldr
+                (\c ( n, acc ) ->
+                    ( n + 1, String.fromInt (Char.toCode c) :: "," :: acc )
+                )
+                ( 0, [] )
+                text
     in
-    String.fromInt (List.length chars) ++ ":" ++ String.concat (List.map (\c -> String.fromInt (Char.toCode c) ++ ",") chars)
+    String.concat (String.fromInt len :: ":" :: pieces)
 
 
 {-| A canonical source compilation unit, including its package.
@@ -124,6 +129,14 @@ build registry =
 {-| Validates collisions and duplicate definitions separately. Identical keys on
 two live dense specs are rejected rather than emitting duplicate definitions.
 -}
+type alias BuildAcc =
+    { symbols : SymbolTable
+    , seen : Dict String String
+    , owners : Dict String Int
+    , memo : EncodeMemo
+    }
+
+
 buildChecked : Mono.SpecializationRegistry -> Result String SymbolTable
 buildChecked registry =
     Array.toIndexedList registry.reverseMapping
@@ -131,36 +144,51 @@ buildChecked registry =
             (\( sid, entry ) result ->
                 result
                     |> Result.andThen
-                        (\( symbols, seen, owners ) ->
+                        (\acc ->
                             case entry of
                                 Nothing ->
-                                    Ok ( symbols, seen, owners )
+                                    Ok acc
 
                                 Just _ ->
                                     let
                                         provenance =
                                             creation registry sid
 
+                                        enc =
+                                            encodeStateMemo registry [ ( "spec", sid ) ] provenance Dict.empty acc.memo
+
+                                        memo2 =
+                                            if not enc.hasBackref then
+                                                Dict.insert ( "spec", sid ) enc.encoded enc.memo
+
+                                            else
+                                                enc.memo
+
                                         key =
-                                            "eco.identity.v1:" ++ encode registry [ ( "spec", sid ) ] provenance
+                                            "eco.identity.v1:" ++ enc.encoded
 
                                         owner =
                                             ownerGlobal registry provenance
                                     in
-                                    checkedSymbol (Encode.string >> Encode.encode >> Sha1.hex) "eco_spec_" key seen
+                                    checkedSymbol (Encode.string >> Encode.encode >> Sha1.hex) "eco_spec_" key acc.seen
                                         |> Result.andThen
                                             (\( symbol, seen1 ) ->
-                                                case Dict.get symbol owners of
+                                                case Dict.get symbol acc.owners of
                                                     Just priorSid ->
                                                         Err ("Duplicate stable identity for specs " ++ String.fromInt priorSid ++ " and " ++ String.fromInt sid ++ ": " ++ key)
 
                                                     Nothing ->
-                                                        Ok ( Dict.insert sid (fromOwner owner symbol key) symbols, seen1, Dict.insert symbol sid owners )
+                                                        Ok
+                                                            { symbols = Dict.insert sid (fromOwner owner symbol key) acc.symbols
+                                                            , seen = seen1
+                                                            , owners = Dict.insert symbol sid acc.owners
+                                                            , memo = memo2
+                                                            }
                                             )
                         )
             )
-            (Ok ( Dict.empty, Dict.empty, Dict.empty ))
-        |> Result.map (\( symbols, _, _ ) -> symbols)
+            (Ok { symbols = Dict.empty, seen = Dict.empty, owners = Dict.empty, memo = Dict.empty })
+        |> Result.map .symbols
 
 
 fromOwner : Mono.Global -> String -> String -> Identity
@@ -318,65 +346,149 @@ type alias Alpha =
     Dict ( String, Int ) Int
 
 
+type alias EncodeMemo =
+    Dict ( String, Int ) String
+
+
+type alias EncodeResult =
+    { encoded : String
+    , alpha : Alpha
+    , hasBackref : Bool
+    , memo : EncodeMemo
+    }
+
+
+type alias ChildrenAcc =
+    { reversed : List String
+    , alpha : Alpha
+    , backref : Bool
+    , memo : EncodeMemo
+    }
+
+
+type alias SetItem a =
+    { standalone : String
+    , value : a
+    , afterAlpha : Alpha
+    , backref : Bool
+    , introduces : Bool
+    }
+
+
 encode : Mono.SpecializationRegistry -> List ( String, Int ) -> Mono.IdentityProvenance -> String
 encode registry active provenance =
-    encodeState registry active provenance Dict.empty |> Tuple.first
+    (encodeStateMemo registry active provenance Dict.empty Dict.empty).encoded
 
 
-encodeState : Mono.SpecializationRegistry -> List ( String, Int ) -> Mono.IdentityProvenance -> Alpha -> ( String, Alpha )
-encodeState registry active provenance alpha =
+encodeStateMemo :
+    Mono.SpecializationRegistry
+    -> List ( String, Int )
+    -> Mono.IdentityProvenance
+    -> Alpha
+    -> EncodeMemo
+    -> EncodeResult
+encodeStateMemo registry active provenance alpha memo =
     let
         follow kind handle lookup =
             if List.member ( kind, handle ) active then
-                ( parts [ "backreference", kind, String.fromInt (ancestorDistance ( kind, handle ) active) ], alpha )
+                { encoded = parts [ "backreference", kind, String.fromInt (ancestorDistance ( kind, handle ) active) ]
+                , alpha = alpha
+                , hasBackref = True
+                , memo = memo
+                }
+
+            else if Dict.isEmpty alpha then
+                case Dict.get ( kind, handle ) memo of
+                    Just cached ->
+                        { encoded = cached, alpha = alpha, hasBackref = False, memo = memo }
+
+                    Nothing ->
+                        case lookup of
+                            Just value ->
+                                let
+                                    res =
+                                        encodeStateMemo registry (( kind, handle ) :: active) value alpha memo
+
+                                    updatedMemo =
+                                        if not res.hasBackref && Dict.isEmpty res.alpha then
+                                            Dict.insert ( kind, handle ) res.encoded res.memo
+
+                                        else
+                                            res.memo
+                                in
+                                { res | memo = updatedMemo }
+
+                            Nothing ->
+                                System.Crash.crash ("Missing stable identity provenance: " ++ kind)
 
             else
                 case lookup of
                     Just value ->
-                        encodeState registry (( kind, handle ) :: active) value alpha
+                        encodeStateMemo registry (( kind, handle ) :: active) value alpha memo
 
                     Nothing ->
                         System.Crash.crash ("Missing stable identity provenance: " ++ kind)
 
         children tag values =
-            List.foldl
-                (\value ( reversed, state ) ->
-                    let
-                        ( key, next ) =
-                            encodeState registry active value state
-                    in
-                    ( key :: reversed, next )
-                )
-                ( [], alpha )
-                values
-                |> (\( reversed, next ) -> ( parts (tag :: List.reverse reversed), next ))
+            let
+                final =
+                    List.foldl
+                        (\value acc ->
+                            let
+                                res =
+                                    encodeStateMemo registry active value acc.alpha acc.memo
+                            in
+                            { reversed = res.encoded :: acc.reversed
+                            , alpha = res.alpha
+                            , backref = acc.backref || res.hasBackref
+                            , memo = res.memo
+                            }
+                        )
+                        { reversed = [], alpha = alpha, backref = False, memo = memo }
+                        values
+            in
+            { encoded = parts (tag :: List.reverse final.reversed)
+            , alpha = final.alpha
+            , hasBackref = final.backref
+            , memo = final.memo
+            }
     in
     case provenance of
         Mono.IdentityAtom text ->
-            ( parts [ "atom", frame text ], alpha )
+            { encoded = parts [ "atom", frame text ], alpha = alpha, hasBackref = False, memo = memo }
 
         Mono.IdentityGlobal global ->
-            ( globalKey global, alpha )
+            { encoded = globalKey global, alpha = alpha, hasBackref = False, memo = memo }
 
         Mono.IdentityType tipe ->
-            canonicalTypeState (\mid state -> encodeState registry active (Mono.IdentityMember mid) state) tipe alpha
+            canonicalTypeMemo
+                (\mid state m -> encodeStateMemo registry active (Mono.IdentityMember mid) state m)
+                tipe
+                alpha
+                memo
 
         Mono.IdentityExpr expr ->
-            ( expressionKey registry active expr, alpha )
+            { encoded = expressionKey registry active expr, alpha = alpha, hasBackref = not (List.isEmpty active), memo = memo }
 
         Mono.IdentityParts values ->
             children "parts" values
 
         Mono.IdentitySet values ->
-            canonicalSet (\value state -> encodeState registry active value state) values alpha
+            canonicalSetMemo
+                (\value state m -> encodeStateMemo registry active value state m)
+                values
+                alpha
+                memo
 
         Mono.IdentitySpec sid ->
             follow "spec" sid (Array.get sid registry.creationKeys |> Maybe.andThen identity)
 
         Mono.IdentityLambda lambda ->
             let
-                raw = case lambda of
-                    Mono.AnonymousLambda _ uid -> uid
+                raw =
+                    case lambda of
+                        Mono.AnonymousLambda _ uid ->
+                            uid
             in
             follow "lambda" raw (Kv.get lambda registry.identityTables.lambdas)
 
@@ -386,14 +498,14 @@ encodeState registry active provenance alpha =
                     follow "member" mid (Just value)
 
                 Nothing ->
-                    encodeState registry active (Mono.IdentitySource mid) alpha
+                    encodeStateMemo registry active (Mono.IdentitySource mid) alpha memo
 
         Mono.IdentityFamily fid ->
             follow "family" fid (Dict.get fid registry.identityTables.families)
 
         Mono.IdentityInstance tag ->
             if tag == 0 then
-                ( parts [ "instance-root" ], alpha )
+                { encoded = parts [ "instance-root" ], alpha = alpha, hasBackref = False, memo = memo }
 
             else
                 follow "instance" tag (Dict.get tag registry.identityTables.instances)
@@ -401,7 +513,11 @@ encodeState registry active provenance alpha =
         Mono.IdentitySource raw ->
             case Dict.get raw registry.identityTables.sources of
                 Just ( global, ordinal ) ->
-                    ( parts [ "source-lambda", globalKey global, String.fromInt ordinal ], alpha )
+                    { encoded = parts [ "source-lambda", globalKey global, String.fromInt ordinal ]
+                    , alpha = alpha
+                    , hasBackref = False
+                    , memo = memo
+                    }
 
                 Nothing ->
                     System.Crash.crash "Missing source-lambda provenance"
@@ -411,24 +527,87 @@ encodeState registry active provenance alpha =
 A tie that would require choosing an unbound variable's identity cannot be
 broken with dense member order; reject it rather than merge distinct graphs.
 -}
+canonicalSetMemo :
+    (a -> Alpha -> EncodeMemo -> EncodeResult)
+    -> List a
+    -> Alpha
+    -> EncodeMemo
+    -> EncodeResult
+canonicalSetMemo encoder values alpha memo0 =
+    let
+        alphaSize =
+            Dict.size alpha
+
+        ( evaluatedRev, memoAfterOrd ) =
+            List.foldl
+                (\value ( acc, m ) ->
+                    let
+                        res =
+                            encoder value alpha m
+
+                        item =
+                            { standalone = res.encoded
+                            , value = value
+                            , afterAlpha = res.alpha
+                            , backref = res.hasBackref
+                            , introduces = Dict.size res.alpha > alphaSize
+                            }
+                    in
+                    ( item :: acc, res.memo )
+                )
+                ( [], memo0 )
+                values
+
+        ordered =
+            List.sortBy .standalone (List.reverse evaluatedRev)
+
+        go remaining previous reversed state backref m =
+            case remaining of
+                [] ->
+                    { encoded = parts ("set" :: List.reverse reversed)
+                    , alpha = state
+                    , hasBackref = backref
+                    , memo = m
+                    }
+
+                item :: rest ->
+                    let
+                        tied =
+                            previous == Just item.standalone || (List.head rest |> Maybe.map .standalone) == Just item.standalone
+                    in
+                    if tied && item.introduces then
+                        System.Crash.crash "Ambiguous alpha-normalized member set: unresolved variables under equal structural member provenance"
+
+                    else if Dict.size state == alphaSize then
+                        go rest (Just item.standalone) (item.standalone :: reversed) item.afterAlpha (backref || item.backref) m
+
+                    else
+                        let
+                            res =
+                                encoder item.value state m
+                        in
+                        go rest (Just item.standalone) (res.encoded :: reversed) res.alpha (backref || res.hasBackref) res.memo
+    in
+    go ordered Nothing [] alpha False memoAfterOrd
+
+
 canonicalSet : (a -> Alpha -> ( String, Alpha )) -> List a -> Alpha -> ( String, Alpha )
 canonicalSet encoder values alpha =
     let
-        ordered = List.map (\value -> ( encoder value alpha |> Tuple.first, value )) values |> List.sortBy Tuple.first
-        go remaining previous reversed state =
-            case remaining of
-                [] -> ( parts ("set" :: List.reverse reversed), state )
-                ( standalone, value ) :: rest ->
+        res =
+            canonicalSetMemo
+                (\value state m ->
                     let
-                        ( key, next ) = encoder value state
-                        introduces = Dict.size (encoder value alpha |> Tuple.second) > Dict.size alpha
-                        tied = previous == Just standalone || (List.head rest |> Maybe.map Tuple.first) == Just standalone
+                        ( k, st ) =
+                            encoder value state
                     in
-                    if tied && introduces then
-                        System.Crash.crash "Ambiguous alpha-normalized member set: unresolved variables under equal structural member provenance"
-                    else
-                        go rest (Just standalone) (key :: reversed) next
-    in go ordered Nothing [] alpha
+                    { encoded = k, alpha = st, hasBackref = False, memo = m }
+                )
+                values
+                alpha
+                Dict.empty
+    in
+    ( res.encoded, res.alpha )
 
 
 {-| Canonical shared-CAF body provenance. Regions, operation counters and dense
@@ -710,6 +889,30 @@ canonicalType member tipe =
 canonicalTypeState : (Int -> Alpha -> ( String, Alpha )) -> Mono.MonoType -> Alpha -> ( String, Alpha )
 canonicalTypeState member tipe initial =
     let
+        res =
+            canonicalTypeMemo
+                (\mid state m ->
+                    let
+                        ( k, st ) =
+                            member mid state
+                    in
+                    { encoded = k, alpha = st, hasBackref = False, memo = m }
+                )
+                tipe
+                initial
+                Dict.empty
+    in
+    ( res.encoded, res.alpha )
+
+
+canonicalTypeMemo :
+    (Int -> Alpha -> EncodeMemo -> EncodeResult)
+    -> Mono.MonoType
+    -> Alpha
+    -> EncodeMemo
+    -> EncodeResult
+canonicalTypeMemo member tipe initial memo0 =
+    let
         number kind raw state =
             case Dict.get ( kind, raw ) state of
                 Just n ->
@@ -722,25 +925,25 @@ canonicalTypeState member tipe initial =
                     in
                     ( String.fromInt n, Dict.insert ( kind, raw ) n state )
 
-        walk t state =
+        walk t ( state, backref, m ) =
             case t of
                 Mono.MInt ->
-                    ( "int", state )
+                    ( "int", ( state, backref, m ) )
 
                 Mono.MFloat ->
-                    ( "float", state )
+                    ( "float", ( state, backref, m ) )
 
                 Mono.MBool ->
-                    ( "bool", state )
+                    ( "bool", ( state, backref, m ) )
 
                 Mono.MChar ->
-                    ( "char", state )
+                    ( "char", ( state, backref, m ) )
 
                 Mono.MString ->
-                    ( "string", state )
+                    ( "string", ( state, backref, m ) )
 
                 Mono.MUnit ->
-                    ( "unit", state )
+                    ( "unit", ( state, backref, m ) )
 
                 Mono.MVar raw constraint ->
                     let
@@ -756,64 +959,65 @@ canonicalTypeState member tipe initial =
                           else
                             "value"
                         ]
-                    , next
+                    , ( next, backref, m )
                     )
 
                 Mono.MList child ->
-                    sequence "list" [ Hash.value child ] state
+                    sequence "list" [ Hash.value child ] ( state, backref, m )
 
                 Mono.MTuple shape ->
-                    sequence "tuple" (List.map Hash.value (Mono.tupleToList shape)) state
+                    sequence "tuple" (List.map Hash.value (Mono.tupleToList shape)) ( state, backref, m )
 
                 Mono.MRecord fields ->
                     let
                         ( values, next ) =
-                            walkList (List.map (Tuple.second >> Hash.value) (Dict.toList fields)) state
+                            walkList (List.map (Tuple.second >> Hash.value) (Dict.toList fields)) ( state, backref, m )
                     in
                     ( parts [ "record", parts (List.map frame (Dict.keys fields)), parts values ], next )
 
                 Mono.MCustom home name args ->
-                    sequence (parts [ "custom", globalKey (Mono.Global home name) ]) (List.map Hash.value args) state
+                    sequence (parts [ "custom", globalKey (Mono.Global home name) ]) (List.map Hash.value args) ( state, backref, m )
 
                 Mono.MFunction anno args result ->
                     let
-                        ( children, state1 ) =
-                            walkList (List.map Hash.value (args ++ [ result ])) state
+                        ( children, ( state1, backref1, m1 ) ) =
+                            walkList (List.map Hash.value (args ++ [ result ])) ( state, backref, m )
 
                         ( annotation, next ) =
                             case anno of
                                 Mono.LTop _ ->
-                                    ( "top", state1 )
+                                    ( "top", ( state1, backref1, m1 ) )
 
                                 Mono.LVar raw ->
                                     let
                                         ( n, annotationState ) =
                                             number "set" raw state1
                                     in
-                                    ( parts [ "set-var", n ], annotationState )
+                                    ( parts [ "set-var", n ], ( annotationState, backref1, m1 ) )
 
                                 Mono.LSet ms ->
-                                    members "set" ms state1
+                                    members "set" ms ( state1, backref1, m1 )
 
                                 Mono.LPartial ms ->
-                                    members "partial" ms state1
+                                    members "partial" ms ( state1, backref1, m1 )
                     in
                     ( parts [ "function", annotation, parts children ], next )
 
-        members tag handles state =
+        members tag handles ( state, backref, m ) =
             let
-                ( key, next ) = canonicalSet member handles state
-            in ( parts [ tag, key ], next )
+                res =
+                    canonicalSetMemo member handles state m
+            in
+            ( parts [ tag, res.encoded ], ( res.alpha, backref || res.hasBackref, res.memo ) )
 
-
-        sequence tag children state =
+        sequence tag children st =
             let
                 ( encoded, next ) =
-                    walkList children state
+                    walkList children st
             in
             ( parts (tag :: encoded), next )
 
-        walkList children state =
+        walkList children st0 =
             List.foldl
                 (\child ( acc, st ) ->
                     let
@@ -822,11 +1026,14 @@ canonicalTypeState member tipe initial =
                     in
                     ( value :: acc, next )
                 )
-                ( [], state )
+                ( [], st0 )
                 children
                 |> Tuple.mapFirst List.reverse
+
+        ( finalEncoded, ( finalAlpha, finalBackref, finalMemo ) ) =
+            walk tipe ( initial, False, memo0 )
     in
-    walk tipe initial
+    { encoded = finalEncoded, alpha = finalAlpha, hasBackref = finalBackref, memo = finalMemo }
 
 
 {-| Recovers source ownership after every PreMono clone/synthetic transform.
