@@ -1489,7 +1489,6 @@ inline mlir::Value emitInlineAllocWithHeader(mlir::OpBuilder &b,
                                              bool zeroPayload = kZeroPayloadDefault) {
     auto *ctx = b.getContext();
     auto i64Ty = mlir::IntegerType::get(ctx, 64);
-    auto hptrTy = getHPtrLLVMType(*ctx);
 
     auto marker = runtime.getOrCreateAllocInlineMarker(b);
     auto sizeConst = mlir::LLVM::ConstantOp::create(b,

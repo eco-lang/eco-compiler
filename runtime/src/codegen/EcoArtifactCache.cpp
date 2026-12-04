@@ -17,10 +17,12 @@
 #include "llvm/Support/xxhash.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -658,35 +660,86 @@ std::variant<ManifestHit, Miss> Store::lookupManifest(const Key &key) {
         poison(recPath, "");
         return Miss{MissReason::Rejected, "manifest payload malformed"};
     }
-    ManifestHit hit;
-    hit.payload = std::move((*lists)[1][0]);
-    auto releaseAll = [&] {
-        for (auto &o : hit.objects)
-            fs::remove(o.path);
-    };
-    for (const auto &hex : (*lists)[0]) {
+    const auto &hexes = (*lists)[0];
+    const size_t n = hexes.size();
+    std::vector<Key> parsedKeys;
+    parsedKeys.reserve(n);
+    for (const auto &hex : hexes) {
         auto k = Key::parse(hex);
         if (!k) {
-            releaseAll();
             poison(recPath, "");
             return Miss{MissReason::Rejected, "manifest names a bad key"};
         }
-        auto r = lookupObject(*k);
-        if (auto *m = std::get_if<Miss>(&r)) {
-            releaseAll();
-            // An unsatisfiable manifest is useless until republished; an
-            // I/O error may be transient, so it is kept.
-            if (m->reason != MissReason::IoError)
-                poison(recPath, "");
-            return Miss{m->reason == MissReason::IoError ? MissReason::IoError
-                                                         : MissReason::Absent,
-                        "object " + hex + ": " +
-                            std::string(missReasonName(m->reason)) +
-                            (m->detail.empty() ? "" : " (" + m->detail + ")")};
-        }
-        hit.keys.push_back(*k);
-        hit.objects.push_back(std::move(std::get<ObjectHit>(r)));
+        parsedKeys.push_back(*k);
     }
+
+    std::vector<std::variant<ObjectHit, Miss>> results(n, Miss{MissReason::Absent, ""});
+    std::atomic<bool> failed{false};
+
+    // Verify and lease large manifests in parallel while preserving published order.
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned numWorkers = (n >= 16 && hw > 1) ? std::min<unsigned>(hw, static_cast<unsigned>(n)) : 1u;
+
+    if (numWorkers == 1u) {
+        for (size_t i = 0; i < n; ++i) {
+            results[i] = lookupObject(parsedKeys[i]);
+            if (std::holds_alternative<Miss>(results[i])) {
+                failed.store(true, std::memory_order_relaxed);
+                break;
+            }
+        }
+    } else {
+        std::atomic<size_t> nextIdx{0};
+        std::vector<std::thread> workers;
+        workers.reserve(numWorkers);
+        for (unsigned w = 0; w < numWorkers; ++w) {
+            workers.emplace_back([&] {
+                while (!failed.load(std::memory_order_relaxed)) {
+                    size_t i = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= n)
+                        break;
+                    auto r = lookupObject(parsedKeys[i]);
+                    if (std::holds_alternative<Miss>(r))
+                        failed.store(true, std::memory_order_relaxed);
+                    results[i] = std::move(r);
+                }
+            });
+        }
+        for (auto &t : workers)
+            t.join();
+    }
+
+    if (failed.load(std::memory_order_relaxed)) {
+        // Clean up any leased objects and report the first miss in published order.
+        const Miss *firstMiss = nullptr;
+        size_t firstMissIdx = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (auto *o = std::get_if<ObjectHit>(&results[i])) {
+                fs::remove(o->path);
+            } else if (!firstMiss) {
+                firstMiss = std::get_if<Miss>(&results[i]);
+                firstMissIdx = i;
+            }
+        }
+        const MissReason reason = firstMiss ? firstMiss->reason : MissReason::Absent;
+        const std::string detail = firstMiss ? firstMiss->detail : "";
+        // An unsatisfiable manifest is useless until republished; an
+        // I/O error may be transient, so it is kept.
+        if (reason != MissReason::IoError)
+            poison(recPath, "");
+        return Miss{reason == MissReason::IoError ? MissReason::IoError
+                                                  : MissReason::Absent,
+                    "object " + hexes[firstMissIdx] + ": " +
+                        std::string(missReasonName(reason)) +
+                        (detail.empty() ? "" : " (" + detail + ")")};
+    }
+
+    ManifestHit hit;
+    hit.payload = std::move((*lists)[1][0]);
+    hit.keys = std::move(parsedKeys);
+    hit.objects.reserve(n);
+    for (size_t i = 0; i < n; ++i)
+        hit.objects.push_back(std::move(std::get<ObjectHit>(results[i])));
     touch(recPath);
     return hit;
 }
