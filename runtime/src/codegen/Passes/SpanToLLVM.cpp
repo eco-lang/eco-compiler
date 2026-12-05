@@ -34,6 +34,8 @@
 #include "EcoParallel.h"
 #include "EcoToLLVMInternal.h"
 
+#include <atomic>
+
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -422,6 +424,13 @@ public:
         return it == buffers.end() || ambiguous.contains(rep) ? Value() : it->second;
     }
 
+    // Read-only variant of `bufferOf` safe for parallel lowering after analysis.
+    Value bufferOfConst(Value cursor) const {
+        Value rep = findConst(cursor);
+        auto it = buffers.find(rep);
+        return it == buffers.end() || ambiguous.contains(rep) ? Value() : it->second;
+    }
+
     // Returns whether `op`, or an op nested in it, may run a GC.
     //
     // The answer is conservative: an op not known to be GC-free counts as a GC
@@ -558,6 +567,15 @@ private:
         Value root = find(it->second);
         parent[v] = root;
         return root;
+    }
+
+    Value findConst(Value v) const {
+        while (true) {
+            auto it = parent.find(v);
+            if (it == parent.end() || it->second == v)
+                return v;
+            v = it->second;
+        }
     }
 
     // Merges the classes of `a` and `b` when both are cursors, keeping `b`'s
@@ -1975,9 +1993,9 @@ struct SpanReadScalarOpLowering : public OpConversionPattern<eco::SpanReadScalar
 
 // Returns the converted form of the buffer `gc` found for `cursor`, or a null
 // value when it found none.
-static Value convertedBufferOf(SpanGCSafety &gc, Value cursor,
+static Value convertedBufferOf(const SpanGCSafety &gc, Value cursor,
                                ConversionPatternRewriter &rewriter) {
-    Value buffer = gc.bufferOf(cursor);
+    Value buffer = gc.bufferOfConst(cursor);
     return buffer ? rewriter.getRemappedValue(buffer) : Value();
 }
 
@@ -2587,10 +2605,10 @@ struct SpanExtractOpLowering : public OpConversionPattern<eco::SpanExtractOp> {
  */
 struct StringUtf8DecodeOpLowering : public OpConversionPattern<eco::StringUtf8DecodeOp> {
     const SpanRuntimeFuncs &rt;
-    SpanGCSafety &gc;
+    const SpanGCSafety &gc;
     // Creates the pattern over `rt`'s declarations and `gc`'s buffers.
     StringUtf8DecodeOpLowering(const TypeConverter &tc, MLIRContext *ctx,
-                               const SpanRuntimeFuncs &rt, SpanGCSafety &gc)
+                               const SpanRuntimeFuncs &rt, const SpanGCSafety &gc)
         : OpConversionPattern(tc, ctx), rt(rt), gc(gc) {}
 
     LogicalResult
@@ -2817,7 +2835,27 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
             SpanWriteScalarOpLowering
         >(typeConverter, ctx);
 
-        if (failed(applyPartialConversion(spanTops, target, std::move(patterns))))
+        FrozenRewritePatternSet frozen(std::move(patterns));
+        if (!ctx->isMultithreadingEnabled() || spanTops.size() < 8) {
+            if (failed(applyPartialConversion(spanTops, target, frozen)))
+                signalPassFailure();
+            return;
+        }
+
+        // Convert independent top-level span functions in parallel chunks.
+        // Runtime declarations were created serially above, and `gcSafety`
+        // and `scopes` are read-only during lowering.
+        std::atomic<bool> anyFailed{false};
+        eco::forEachChunk(ctx, spanTops.size(), [&](size_t lo, size_t hi) {
+            ConversionTarget chunkTarget(*ctx);
+            chunkTarget.addLegalDialect<LLVM::LLVMDialect>();
+            chunkTarget.markUnknownOpDynamicallyLegal(
+                [](Operation *op) { return !isSpanFamilyOp(op); });
+            llvm::ArrayRef<Operation *> slice(spanTops.data() + lo, hi - lo);
+            if (failed(applyPartialConversion(slice, chunkTarget, frozen)))
+                anyFailed.store(true, std::memory_order_relaxed);
+        });
+        if (anyFailed.load(std::memory_order_relaxed))
             signalPassFailure();
     }
 };
