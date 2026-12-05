@@ -1,7 +1,6 @@
 ---
-status: partial
-updated: 2026-12-03
-remaining: "Focused locked Elm gates pending; coordinator must install Backend.withIdentityGraph seam and run full bootstrap/integration gates."
+status: done
+updated: 2026-12-05
 ---
 
 # Stable frontend identity

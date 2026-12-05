@@ -960,29 +960,6 @@ effectiveRegistryPolicy policy locals outline =
             Task.succeed policy
 
 
-{-| Reads the project's outline and then combines it with the registry result
-that `mvar` will hold.
--}
-initEnvWithMVar : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> String -> Bool -> Bool -> MVar (Result Exit.RegistryProblem Solver.Env) -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
-initEnvWithMVar key scope root maybeBuildDir configHash localFingerprint outlineHash needsTypedOpt showPackageErrors mvar =
-    Outline.read root
-        |> Task.andThen (handleOutlineForEnv key scope root maybeBuildDir configHash localFingerprint outlineHash needsTypedOpt showPackageErrors mvar)
-
-
-{-| Returns the environment and outline once the outline is read, or the
-outline's problem.
--}
-handleOutlineForEnv : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> String -> Bool -> Bool -> MVar (Result Exit.RegistryProblem Solver.Env) -> Result Exit.Outline Outline.Outline -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
-handleOutlineForEnv key scope root maybeBuildDir configHash localFingerprint outlineHash needsTypedOpt showPackageErrors mvar eitherOutline =
-    case eitherOutline of
-        Err problem ->
-            Task.succeed (Err (Exit.DetailsBadOutline problem))
-
-        Ok outline ->
-            Utils.readMVar resultRegistryProblemEnvDecoder mvar
-                |> Task.map (combineEnvAndOutline key scope root maybeBuildDir configHash localFingerprint outlineHash needsTypedOpt showPackageErrors outline)
-
-
 {-| Builds the environment from the solver environment and the settings, or
 reports that the registry could not be read.
 -}

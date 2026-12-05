@@ -1,7 +1,6 @@
 ---
-status: partial
-updated: 2026-12-03
-remaining: "Focused identity regressions are queued at the shared gate; rebuild slot metadata and run integrated Package 1 gates."
+status: done
+updated: 2026-12-05
 ---
 
 # Stable string data symbols

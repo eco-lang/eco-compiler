@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-12-03
-remaining: "Measure what is left of eco's start/exit after the stack map index (CAF init, heap set-up, exit stats) and decide whether any of it is worth a change."
+updated: 2026-12-05
+remaining: "Change 1 (lazy stack map index) is landed and verified; measure remaining startup/exit work (CAF init, heap set-up, exit stats) to decide whether further work is warranted."
 ---
 
 # Plan: the compiler's start-up and exit cost

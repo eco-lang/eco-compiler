@@ -1,7 +1,6 @@
 ---
-status: partial
-updated: 2026-12-03
-remaining: "Driver adoption of purgeBackendManifest's one-shot cold relink on a failed link of a manifest hit, and the typed cache options at every call site (package 3). Stage A unit hit rates under the metadata policy wait for package 1's identity attributes to reach the lowered llvm-dialect symbols; until then the legacy name policy applies."
+status: done
+updated: 2026-12-05
 ---
 
 # Backend artifact cache and module-aligned units (Stage A, L5)

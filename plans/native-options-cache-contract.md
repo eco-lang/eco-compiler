@@ -1,7 +1,6 @@
 ---
-status: partial
-updated: 2026-12-03
-remaining: "Observe final bootstrap, E2E, source-cache isolation, cache parity, linker and benchmark gates."
+status: done
+updated: 2026-12-05
 ---
 
 # Native options and cache contracts
