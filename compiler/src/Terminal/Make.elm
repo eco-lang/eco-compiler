@@ -202,14 +202,32 @@ run paths ((Flags flagsData) as flags) =
             (\stats ->
                 getStyle flagsData.report
                     |> Task.andThen (runWithStyle paths flags stats)
-                    |> Task.andThen (\_ -> FEStats.finalize stats)
-                    |> Task.andThen (\_ -> FEStats.prettyPrint stats)
+                    |> Task.andThen
+                        (\maybeExitStatus ->
+                            FEStats.finalize stats
+                                |> Task.andThen (\_ -> FEStats.prettyPrint stats)
+                                |> Task.andThen
+                                    (\_ ->
+                                        case maybeExitStatus of
+                                            Nothing ->
+                                                Task.succeed ()
+
+                                            Just status ->
+                                                SystemExit.exitWith
+                                                    (if status == 0 then
+                                                        SystemExit.ExitSuccess
+
+                                                     else
+                                                        SystemExit.ExitFailure status
+                                                    )
+                                    )
+                        )
             )
 
 
 {-| Finds the project root and runs the build from it.
 -}
-runWithStyle : List String -> Flags -> FEStats.Handle -> Reporting.Style -> Task Never ()
+runWithStyle : List String -> Flags -> FEStats.Handle -> Reporting.Style -> Task Never (Maybe Int)
 runWithStyle paths flags stats style =
     Stuff.findRoot
         |> Task.andThen (runWithRoot paths flags stats style)
@@ -218,7 +236,7 @@ runWithStyle paths flags stats style =
 {-| Runs the build from `maybeRoot`, reporting `MakeNoOutline` when no project
 root was found, and reports any build error in `style`.
 -}
-runWithRoot : List String -> Flags -> FEStats.Handle -> Reporting.Style -> Maybe FilePath -> Task Never ()
+runWithRoot : List String -> Flags -> FEStats.Handle -> Reporting.Style -> Maybe FilePath -> Task Never (Maybe Int)
 runWithRoot paths flags stats style maybeRoot =
     Reporting.attemptWithStyle style Exit.makeToReport <|
         case maybeRoot of
@@ -262,7 +280,7 @@ type alias BuildContext =
 found and not already mapped added to the `--local-package` mappings, inside a
 background-writer scope.
 -}
-runHelp : String -> List String -> Reporting.Style -> FEStats.Handle -> Flags -> Task Never (Result Exit.Make ())
+runHelp : String -> List String -> Reporting.Style -> FEStats.Handle -> Flags -> Task Never (Result Exit.Make (Maybe Int))
 runHelp root paths style stats (Flags flagsData) =
     let
         registryPolicy =
@@ -283,7 +301,7 @@ runHelp root paths style stats (Flags flagsData) =
 `--docs` is not given with files named and that `--debug` and `--optimize` are
 not both given.
 -}
-runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make ())
+runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make (Maybe Int))
 runHelpWithScope root paths style stats noCache debug optimize withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope =
     Stuff.withRootLockBuildDir root
         maybeBuildDir
@@ -297,7 +315,7 @@ runHelpWithScope root paths style stats noCache debug optimize withSourceMaps ma
 
 {-| Loads the eco config and the project details, then builds.
 -}
-loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> Task Exit.Make ()
+loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> Task Exit.Make (Maybe Int)
 loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode =
     EcoConfigLoader.load configSource root
         |> Task.andThen
@@ -312,7 +330,7 @@ loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput ma
 {-| Builds the package's exposed modules when `paths` is empty, and otherwise
 builds `paths` and writes the output.
 -}
-buildWithDetails : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> Config.EcoConfig -> DesiredMode -> Details.Details -> Task Exit.Make ()
+buildWithDetails : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> Config.EcoConfig -> DesiredMode -> Details.Details -> Task Exit.Make (Maybe Int)
 buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode details =
     let
         ctx : BuildContext
@@ -323,6 +341,7 @@ buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybe
         [] ->
             getExposed details
                 |> Task.andThen (buildExposed style root maybeBuildDir maybeKernelPackage details maybeDocs stats)
+                |> Task.map (\_ -> Nothing)
 
         p :: ps ->
             FEStats.withPhase stats FEStats.PhaseLocal (buildPaths noCache style root maybeBuildDir maybeKernelPackage details (shouldUseTypedOpt maybeOutput) stats (NE.Nonempty p ps))
@@ -350,23 +369,23 @@ shouldUseTypedOpt maybeOutput =
 
 {-| Writes the output the context asks for from built `artifacts`.
 -}
-handleArtifacts : BuildContext -> Build.Artifacts -> Task Exit.Make ()
+handleArtifacts : BuildContext -> Build.Artifacts -> Task Exit.Make (Maybe Int)
 handleArtifacts ctx artifacts =
     case ctx.maybeOutput of
         Nothing ->
-            handleDefaultOutput ctx artifacts
+            handleDefaultOutput ctx artifacts |> Task.map (\_ -> Nothing)
 
         Just DevNull ->
-            Task.succeed ()
+            Task.succeed Nothing
 
         Just (JS target) ->
-            handleJsOutput ctx target artifacts
+            handleJsOutput ctx target artifacts |> Task.map (\_ -> Nothing)
 
         Just (Html target) ->
-            handleHtmlOutput ctx target artifacts
+            handleHtmlOutput ctx target artifacts |> Task.map (\_ -> Nothing)
 
         Just (MLIR target) ->
-            handleMlirOutput ctx target artifacts
+            handleMlirOutput ctx target artifacts |> Task.map (\_ -> Nothing)
 
         Just (ELF target) ->
             handleElfOutput ctx target [] artifacts
@@ -587,7 +606,7 @@ file is removed only on success, so after a failure it is still there to
 reproduce the problem with.
 
 -}
-handleElfOutput : BuildContext -> FilePath -> List String -> Build.Artifacts -> Task Exit.Make ()
+handleElfOutput : BuildContext -> FilePath -> List String -> Build.Artifacts -> Task Exit.Make (Maybe Int)
 handleElfOutput ctx target guestArgs artifacts =
     case getNoMains artifacts of
         [] ->
@@ -658,6 +677,12 @@ handleElfOutput ctx target guestArgs artifacts =
                             mlirPath
                             |> Task.mapError Exit.MakeBadGenerate
 
+                nativeOptsJson : String
+                nativeOptsJson =
+                    nativeOptionsJson ctx.desiredMode
+                        (nativeCachePolicy ctx.noCache ctx.ecoConfig.native)
+                        guestArgs
+
                 -- The former .sig shortcut trusted mtimes and module cache state,
                 -- neither producer identity nor the actual MLIR/source contents.
                 -- Until all inputs and output have a content proof, every request
@@ -684,10 +709,7 @@ handleElfOutput ctx target guestArgs artifacts =
                         -- On failure the temporary file is deliberately
                         -- kept, so the lowering can be reproduced from it.
                         Eco.NativeDriver.lowerAndLinkConfigured
-                            (nativeOptionsJson ctx.desiredMode
-                                (nativeCachePolicy ctx.noCache ctx.ecoConfig.native)
-                                guestArgs
-                            )
+                            nativeOptsJson
                             mlirPath
                             target
                             rootModuleName
@@ -696,29 +718,17 @@ handleElfOutput ctx target guestArgs artifacts =
                     )
                 |> Task.andThen
                     (\status ->
-                        (if ctx.noCache then
-                            Task.io (Utils.dirRemoveFile mlirPath)
-
-                         else
-                            Task.succeed ()
-                        )
+                        Task.io (Utils.dirRemoveFile mlirPath)
                             |> Task.map (\_ -> status)
                     )
                 |> Task.andThen
                     (\status ->
                         if isJit then
-                            Task.io
-                                (SystemExit.exitWith
-                                    (if status == 0 then
-                                        SystemExit.ExitSuccess
-
-                                     else
-                                        SystemExit.ExitFailure status
-                                    )
-                                )
+                            Task.succeed (Just status)
 
                         else
                             Task.io (Reporting.reportGenerate style rootNames target)
+                                |> Task.map (\_ -> Nothing)
                     )
 
         name :: names ->
