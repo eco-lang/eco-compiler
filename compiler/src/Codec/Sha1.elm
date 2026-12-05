@@ -1,4 +1,4 @@
-module Codec.Sha1 exposing (hex)
+module Codec.Sha1 exposing (hex, hexString)
 
 {-| Computes SHA-1 digests (FIPS 180-4), which the package manager uses to check a
 downloaded package archive against the hash the registry gives for it, and which
@@ -10,7 +10,7 @@ native backend (64-bit signed bitwise) produce identical results without `modBy`
 `//`, or `^`. The 16-word message schedule slides in unboxed `Int` parameters so
 each 64-byte block runs with zero heap allocations.
 
-@docs hex
+@docs hex, hexString
 
 -}
 
@@ -28,10 +28,20 @@ import Bytes.Encode as Encode
 -}
 hex : Bytes -> String
 hex message =
-    let
-        padded =
-            pad message
+    hexPadded (padBytes message)
 
+
+{-| The SHA-1 digest of a UTF-8 encoded string, as 40 lowercase hexadecimal digits.
+Encodes and pads the string in one buffer without an intermediate `Bytes` copy.
+-}
+hexString : String -> String
+hexString text =
+    hexPadded (padString text)
+
+
+hexPadded : Bytes -> String
+hexPadded padded =
+    let
         blocks =
             Bytes.width padded // 64
 
@@ -119,28 +129,52 @@ blockStep ( n, state ) =
 {-| The message followed by a 1 bit, zero bits up to 56 bytes past a multiple of 64,
 and the message's length in bits as a big-endian 64-bit number.
 -}
-pad : Bytes -> Bytes
-pad message =
-    let
-        len =
-            Bytes.width message
+padBytes : Bytes -> Bytes
+padBytes message =
+    padEncoder (Bytes.width message) (Encode.bytes message)
 
+
+padString : String -> Bytes
+padString text =
+    padEncoder (Encode.getStringWidth text) (Encode.string text)
+
+
+padEncoder : Int -> Encode.Encoder -> Bytes
+padEncoder len body =
+    let
         zeros =
             modBy 64 (55 - len)
 
         bitLength =
             len * 8
+
+        tail =
+            [ Encode.unsignedInt32 BE (bitLength // 4294967296)
+            , Encode.unsignedInt32 BE (modBy 4294967296 bitLength)
+            ]
     in
     Encode.encode
         (Encode.sequence
-            (Encode.bytes message
-                :: Encode.unsignedInt8 0x80
-                :: List.repeat zeros (Encode.unsignedInt8 0)
-                ++ [ Encode.unsignedInt32 BE (bitLength // 4294967296)
-                   , Encode.unsignedInt32 BE (modBy 4294967296 bitLength)
-                   ]
-            )
+            (body :: Encode.unsignedInt8 0x80 :: zeroEncoders zeros tail)
         )
+
+
+zeroEncoders : Int -> List Encode.Encoder -> List Encode.Encoder
+zeroEncoders n tail =
+    if n >= 4 then
+        Encode.unsignedInt32 BE 0 :: zeroEncoders (n - 4) tail
+
+    else if n == 3 then
+        Encode.unsignedInt16 BE 0 :: Encode.unsignedInt8 0 :: tail
+
+    else if n == 2 then
+        Encode.unsignedInt16 BE 0 :: tail
+
+    else if n == 1 then
+        Encode.unsignedInt8 0 :: tail
+
+    else
+        tail
 
 
 

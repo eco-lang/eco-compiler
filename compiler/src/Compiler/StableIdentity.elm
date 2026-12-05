@@ -12,7 +12,6 @@ into immutable provenance tables. No dense number is ever encoded in a name.
 -}
 
 import Array
-import Bytes.Encode as Encode
 import Codec.Sha1 as Sha1
 import Compiler.Core.Id as Id
 import Compiler.Core.Index as Index
@@ -170,7 +169,7 @@ buildChecked registry =
                                         owner =
                                             ownerGlobal registry provenance
                                     in
-                                    checkedSymbol (Encode.string >> Encode.encode >> Sha1.hex) "eco_spec_" key acc.seen
+                                    checkedSymbol Sha1.hexString "eco_spec_" key acc.seen
                                         |> Result.andThen
                                             (\( symbol, seen1 ) ->
                                                 case Dict.get symbol acc.owners of
@@ -209,7 +208,7 @@ derived category owner ordinal seen =
         key =
             "eco.identity.v1:" ++ parts [ category, owner.symbol, String.fromInt ordinal ]
     in
-    case checkedSymbol (Encode.string >> Encode.encode >> Sha1.hex) ("eco_" ++ category ++ "_") key seen of
+    case checkedSymbol Sha1.hexString ("eco_" ++ category ++ "_") key seen of
         Ok ( symbol, next ) ->
             ( { owner | symbol = symbol, key = key }, next )
 
