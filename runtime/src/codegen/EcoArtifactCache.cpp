@@ -625,15 +625,26 @@ bool Store::publishObject(const Key &key, StringRef objectPathIn,
     auto tmpRec = privateName(".pub.rec");
     if (!tmpObj || !tmpRec)
         return fail({});
-    if (fs::create_hard_link(src, *tmpObj) && fs::copy_file(src, *tmpObj))
-        return fail({*tmpObj});
+    const std::string ldir = leaseDir();
+    const bool isStoreOwned =
+        !ldir.empty() && StringRef(src).starts_with(ldir) &&
+        src.size() > ldir.size() &&
+        (src[ldir.size()] == '/' || src[ldir.size()] == '\\');
+    if (isStoreOwned) {
+        if (fs::create_hard_link(src, *tmpObj) && fs::copy_file(src, *tmpObj))
+            return fail({*tmpObj});
+    } else {
+        if (fs::copy_file(src, *tmpObj))
+            return fail({*tmpObj});
+    }
     if (fs::rename(*tmpObj, objPath))
         return fail({*tmpObj});
     if (!writeNewFile(*tmpRec, encodeRecord(rec)))
         return fail({});
     if (fs::rename(*tmpRec, recPath))
         return fail({*tmpRec});
-    remember(src, key);
+    if (isStoreOwned)
+        remember(src, key);
     ++counters_.published;
     return true;
 }
