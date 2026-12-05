@@ -1,6 +1,6 @@
 module Compiler.GenerateMlir.Context exposing
     ( Context, FuncSignature, PendingLambda, TypeRegistry, VarInfo
-    , withIdentityGraph, lambdaIdentityName, freshTailIdentity, identityForName
+    , withIdentityGraph, lambdaIdentityName, freshTailIdentity, identityForName, identityForSpec
     , initContext, withInlineBodies, withEcoConfig, withCtorBySpec, withListTemplates, withEntryMain, withFlagsSchema
     , freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, ctxForSiblingRegion, ctxAfterBranchOp
     , getOrCreateTypeIdForMonoType, registerKernelCall
@@ -56,7 +56,7 @@ type before the type itself.
 
 # Building a context
 
-@docs withIdentityGraph, lambdaIdentityName, freshTailIdentity, identityForName
+@docs withIdentityGraph, lambdaIdentityName, freshTailIdentity, identityForName, identityForSpec
 @docs initContext, withInlineBodies, withEcoConfig, withCtorBySpec, withListTemplates, withEntryMain, withFlagsSchema
 
 
@@ -315,6 +315,7 @@ type alias Context =
     { nextVar : Int
     , nextOpId : Int
     , stableSymbols : StableIdentity.SymbolTable
+    , stableSymbolArray : Array (Maybe StableIdentity.Identity)
     , lambdaIdentities : Kv Mono.LambdaId String
     , lambdaDefinitions : Kv Mono.LambdaId ( String, Mono.MonoExpr )
     , privateIdentities : Dict.Dict String StableIdentity.Identity
@@ -410,10 +411,14 @@ initContext registry signatures initialCtorShapes =
     let
         stableSymbols =
             StableIdentity.build registry
+
+        stableSymbolArray =
+            Array.indexedMap (\sid _ -> Dict.get sid stableSymbols) registry.reverseMapping
     in
     { nextVar = 0
     , nextOpId = 0
     , stableSymbols = stableSymbols
+    , stableSymbolArray = stableSymbolArray
     , lambdaIdentities = Kv.empty
     , lambdaDefinitions = Kv.empty
     , privateIdentities = Dict.fromList (List.map (\i -> ( i.symbol, i )) (Dict.values stableSymbols))
@@ -495,8 +500,36 @@ withIdentityGraph (Mono.MonoGraph graph) ctx =
 
                                 _ ->
                                     ( ordinal, c )
+
+                        nextWork =
+                            case expr of
+                                Mono.MonoLiteral _ _ ->
+                                    rest
+
+                                Mono.MonoVarLocal _ _ ->
+                                    rest
+
+                                Mono.MonoVarGlobal _ _ _ ->
+                                    rest
+
+                                Mono.MonoVarKernel _ _ _ _ _ ->
+                                    rest
+
+                                Mono.MonoUnit ->
+                                    rest
+
+                                Mono.MonoAccessorValue _ _ _ ->
+                                    rest
+
+                                _ ->
+                                    case Traverse.childrenOf expr of
+                                        [] ->
+                                            rest
+
+                                        children ->
+                                            children ++ rest
                     in
-                    visit owner (Traverse.childrenOf expr ++ rest) nextOrdinal c1
+                    visit owner nextWork nextOrdinal c1
 
         body node =
             case node of
@@ -520,7 +553,7 @@ withIdentityGraph (Mono.MonoGraph graph) ctx =
             (\( sid, entry ) c ->
                 case entry |> Maybe.andThen body of
                     Just expr ->
-                        visit (StableIdentity.identityFor c.stableSymbols sid) [ expr ] 0 c
+                        visit (identityForSpec c sid) [ expr ] 0 c
 
                     Nothing ->
                         c
@@ -552,6 +585,19 @@ freshTailIdentity ctx =
             StableIdentity.derived "tail" owner ctx.nextPrivateOrdinal ctx.identityCollisionKeys
     in
     ( identity.symbol, { ctx | nextPrivateOrdinal = ctx.nextPrivateOrdinal + 1, identityCollisionKeys = seen, privateIdentities = Dict.insert identity.symbol identity ctx.privateIdentities } )
+
+
+{-| O(1) lookup of a specialization's stable identity via `stableSymbolArray`,
+falling back to `stableSymbols` if out of bounds.
+-}
+identityForSpec : Context -> Int -> StableIdentity.Identity
+identityForSpec ctx sid =
+    case Array.get sid ctx.stableSymbolArray of
+        Just (Just identity) ->
+            identity
+
+        _ ->
+            StableIdentity.identityFor ctx.stableSymbols sid
 
 
 {-| The explicit source identity of a function currently being emitted.

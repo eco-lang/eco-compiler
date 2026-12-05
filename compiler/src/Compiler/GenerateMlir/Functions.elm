@@ -477,7 +477,7 @@ generateNode ctx specId node =
         cleanCtx =
             { dirtyCtx | varMappings = Dict.empty, sretTailLayout = Nothing, splitAggParams = Dict.empty }
     in
-    ( List.map (StableIdentity.stamp (StableIdentity.identityFor ctx.stableSymbols specId)) finalOps, cleanCtx )
+    ( List.map (StableIdentity.stamp (Ctx.identityForSpec ctx specId)) finalOps, cleanCtx )
 
 
 {-| Builds the `$hashed` worker of the function `funcName` (`node`), which
@@ -603,7 +603,7 @@ generateNodeInner ctx funcName specId node =
 -}
 specIdToFuncName : Ctx.Context -> Mono.SpecId -> String
 specIdToFuncName ctx specId =
-    (StableIdentity.identityFor ctx.stableSymbols specId).symbol
+    (Ctx.identityForSpec ctx specId).symbol
 
 
 {-| Returns `op` with the `eco.shadow_roots` attribute. It is applied to the

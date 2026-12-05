@@ -353,7 +353,7 @@ enter the spelling; the map is built once when the context is initialized.
 -}
 specIdToFuncName : Ctx.Context -> Mono.SpecId -> String
 specIdToFuncName ctx specId =
-    (StableIdentity.identityFor ctx.stableSymbols specId).symbol
+    (Ctx.identityForSpec ctx specId).symbol
 
 
 {-| Creates a placeholder value of `mlirType`, for a place that needs a value
