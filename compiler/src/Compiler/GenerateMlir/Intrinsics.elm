@@ -154,7 +154,7 @@ operationResultMlirType operation =
         AppendString _ _ ->
             Types.ecoValue
 
-        AppendList _ _ ->
+        AppendList _ _ _ ->
             Types.ecoValue
 
         CompareToOrder _ _ _ ->
@@ -366,8 +366,8 @@ unboxOperands ctx operation =
         AppendString a b ->
             unbox2 ctx AppendString ( a, Types.ecoValue ) ( b, Types.ecoValue )
 
-        AppendList a b ->
-            unbox2 ctx AppendList ( a, Types.ecoValue ) ( b, Types.ecoValue )
+        AppendList r a b ->
+            unbox2 ctx (AppendList r) ( a, Types.ecoValue ) ( b, Types.ecoValue )
 
         CompareToOrder r a b ->
             unbox2 ctx (CompareToOrder r) ( a, compareOperandType r.kind ) ( b, compareOperandType r.kind )
@@ -598,8 +598,30 @@ generateOperationOps ctx operation resultVar =
         AppendString a b ->
             single (Ops.ecoBinaryOp ctx "eco.string.append" resultVar ( a, Types.ecoValue ) ( b, Types.ecoValue ) Types.ecoValue)
 
-        AppendList a b ->
-            single (Ops.ecoBinaryOp ctx "eco.list.append" resultVar ( a, Types.ecoValue ) ( b, Types.ecoValue ) Types.ecoValue)
+        AppendList { elemKind } a b ->
+            -- With chunked lists the element kind lets the list template expand the append
+            -- (plans/native-vs-js-gaps.md N1); without, it keeps its C++ lowering (plan 05 D8).
+            let
+                kindAttrs =
+                    if ctx.ecoConfig.list.chunks then
+                        [ ( "kind", IntAttr Nothing elemKind ) ]
+
+                    else
+                        []
+
+                ( ctx1, op ) =
+                    Ops.mlirOp ctx "eco.list.append"
+                        |> Ops.opBuilder.withOperands [ a, b ]
+                        |> Ops.opBuilder.withResults [ ( resultVar, Types.ecoValue ) ]
+                        |> Ops.opBuilder.withAttrs
+                            (Dict.fromList
+                                (( "_operand_types", ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr Types.ecoValue ] )
+                                    :: kindAttrs
+                                )
+                            )
+                        |> Ops.opBuilder.build
+            in
+            ( ctx1, [ op ] )
 
         CompareToOrder { kind } a b ->
             let

@@ -14,11 +14,13 @@
 //     %c    = eco.project.tuple2 %t[0] : i32
 //     %rest = eco.project.tuple2 %t[1] : !eco.value
 //
-// The kernel allocates the rest, the tuple and the `Just`. The pass replaces the call by
-// `eco_string_uncons_char(%s)`, which returns the first code point or -1 for the empty String and does
-// not allocate, so the tag test becomes `%c >= 0` (or `%c < 0`); each `project.custom` gets one
-// `eco_string_uncons_rest(%s)` call in its place, which builds only the rest; and the projections of
-// the tuple read `%c` and that rest.
+// The kernel allocates the rest, the tuple and the `Just`. The pass replaces the call by the first code
+// point `%c`, or -1 for the empty String, so the tag test becomes `%c >= 0` (or `%c < 0`); each
+// `project.custom` gets the rest in its place, built alone; and the projections of the tuple read `%c` and
+// that rest. A flat String (eco.string.shape 1 or 2) is read inline (plans/native-vs-js-gaps.md N5): `%c`
+// through a span cursor, and the rest, when units are left, an `eco.string.rest_view` slice or UTF-8 view.
+// The Empty constant and a rope call `eco_string_uncons_char(%s)`, which does not allocate, and
+// `eco_string_uncons_rest(%s)`, as does a flat String whose rest is empty.
 //
 // A site is rewritten only when every use of the call's result is either an `eco.get_tag` all of whose
 // uses are `arith.cmpi eq` or `ne` against an i32 constant 0, or an `eco.project.custom` of field 0
@@ -38,6 +40,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 
 #include "../EcoDialect.h"
 #include "../EcoOps.h"
@@ -164,10 +167,42 @@ void rewrite(Site &s, ModuleOp module) {
     Value str = s.call.getOperand(0);
     Location loc = s.call.getLoc();
     b.setInsertionPoint(s.call);
-    Value c = eco::CallOp::create(b, loc, TypeRange{i32Ty}, ValueRange{str},
-                                  FlatSymbolRefAttr::get(ctx, kChar),
-                                  /*musttail=*/nullptr, /*remaining_arity=*/nullptr)
-                  .getResult(0);
+    // A flat String (eco.string.shape 1, UTF-8, or 2, UTF-16) is read inline: its first code point through a
+    // span cursor (plans/native-vs-js-gaps.md N5); the Empty constant (0) and a rope (3) keep the call. A flat
+    // String is never empty (HEAP_010), so it has a first code point to read.
+    auto i64Ty = b.getI64Type();
+    auto ci32 = [&](OpBuilder &ob, int64_t v) { return arith::ConstantOp::create(ob, loc, ob.getI32IntegerAttr(v)); };
+    auto ci64 = [&](OpBuilder &ob, int64_t v) { return arith::ConstantOp::create(ob, loc, ob.getI64IntegerAttr(v)); };
+    Value shape = StringShapeOp::create(b, loc, i32Ty, str);
+    Value flat = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult,
+                                       arith::SubIOp::create(b, loc, shape, ci32(b, 1)), ci32(b, 2));
+    auto charIf = scf::IfOp::create(b, loc, flat,
+        [&](OpBuilder &tb, Location l) {
+            Value isU16 = StringWidthOp::create(tb, l, tb.getI1Type(), str);
+            auto widthIf = scf::IfOp::create(tb, l, isU16,
+                [&](OpBuilder &wb, Location wl) {
+                    auto ct = SpanCursorType::get(ctx, SpanFamily::String, SpanElem::U16);
+                    auto cur = SpanCursorOp::create(wb, wl, ct, str);
+                    cur.setPublished(true);
+                    auto rc = SpanReadCharOp::create(wb, wl, wb.getI32Type(), ct, str, cur);
+                    scf::YieldOp::create(wb, wl, ValueRange{rc.getCodePoint()});
+                },
+                [&](OpBuilder &wb, Location wl) {
+                    auto ct = SpanCursorType::get(ctx, SpanFamily::String, SpanElem::U8);
+                    auto cur = SpanCursorOp::create(wb, wl, ct, str);
+                    cur.setPublished(true);
+                    auto rc = SpanReadCharOp::create(wb, wl, wb.getI32Type(), ct, str, cur);
+                    scf::YieldOp::create(wb, wl, ValueRange{rc.getCodePoint()});
+                });
+            scf::YieldOp::create(tb, l, ValueRange{widthIf.getResult(0)});
+        },
+        [&](OpBuilder &eb, Location l) {
+            Value r = eco::CallOp::create(eb, l, TypeRange{i32Ty}, ValueRange{str}, FlatSymbolRefAttr::get(ctx, kChar),
+                                          /*musttail=*/nullptr, /*remaining_arity=*/nullptr)
+                          .getResult(0);
+            scf::YieldOp::create(eb, l, ValueRange{r});
+        });
+    Value c = charIf.getResult(0);
 
     // `tag == 0` (a Just) is `c >= 0`, and `tag != 0` is `c < 0`.
     for (arith::CmpIOp cmp : s.tests) {
@@ -190,11 +225,31 @@ void rewrite(Site &s, ModuleOp module) {
             if (t.getField() == 0) {
                 t.replaceAllUsesWith(c);
             } else {
-                if (!rest)
-                    rest = eco::CallOp::create(b, proj.getLoc(), TypeRange{valueTy}, ValueRange{str},
-                                               FlatSymbolRefAttr::get(ctx, kRest),
-                                               /*musttail=*/nullptr, /*remaining_arity=*/nullptr)
-                               .getResult(0);
+                if (!rest) {
+                    // A flat String's rest is a slice or view built inline when units are left; the Empty
+                    // result and a rope's rest come from the call (N5). `c` above 0xFFFF took two units.
+                    Location pl = proj.getLoc();
+                    auto len = SpanLengthOp::create(b, pl, i64Ty, SpanFamily::String, str);
+                    len.setPublished(true);
+                    Value big = arith::CmpIOp::create(b, pl, arith::CmpIPredicate::ugt, c, ci32(b, 0xFFFF));
+                    Value used = arith::SelectOp::create(b, pl, big, ci64(b, 2), ci64(b, 1));
+                    Value rl = arith::SubIOp::create(b, pl, len, used);
+                    Value some = arith::CmpIOp::create(b, pl, arith::CmpIPredicate::sgt, rl, ci64(b, 0));
+                    Value inl = arith::AndIOp::create(b, pl, flat, some);
+                    auto restIf = scf::IfOp::create(b, pl, inl,
+                        [&](OpBuilder &tb, Location l) {
+                            Value v = StringRestViewOp::create(tb, l, valueTy, str, used, rl);
+                            scf::YieldOp::create(tb, l, ValueRange{v});
+                        },
+                        [&](OpBuilder &eb, Location l) {
+                            Value v = eco::CallOp::create(eb, l, TypeRange{valueTy}, ValueRange{str},
+                                                          FlatSymbolRefAttr::get(ctx, kRest),
+                                                          /*musttail=*/nullptr, /*remaining_arity=*/nullptr)
+                                          .getResult(0);
+                            scf::YieldOp::create(eb, l, ValueRange{v});
+                        });
+                    rest = restIf.getResult(0);
+                }
                 t.replaceAllUsesWith(rest);
             }
             t.erase();
@@ -212,6 +267,11 @@ struct EcoUnconsFusionPass : public PassWrapper<EcoUnconsFusionPass, OperationPa
 
     // Returns the pass's command-line name.
     StringRef getArgument() const override { return "eco-uncons-fusion"; }
+
+    // The rewrite creates scf.if and arith ops beside the eco ones.
+    void getDependentDialects(DialectRegistry &registry) const override {
+        registry.insert<arith::ArithDialect, scf::SCFDialect>();
+    }
 
     // Returns the pass's one-line help text.
     StringRef getDescription() const override {

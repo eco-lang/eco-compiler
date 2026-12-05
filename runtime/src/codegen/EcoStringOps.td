@@ -168,6 +168,38 @@ def Eco_StringShapeOp : Eco_Op<"string.shape", [MemoryEffects<[MemRead]>]> {
   let assemblyFormat = "$string attr-dict `:` type($string)";
 }
 
+def Eco_StringRestViewOp : Eco_Op<"string.rest_view", [MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "The units of a flat String after its first code point, shared";
+  let description = [{
+    `string` is a flat String (not a rope, not the Empty constant), `used`
+    (1 or 2) the units of its first code point and `length` (at least 1) the
+    units after them. The result is those units as a new 24-byte object that
+    shares them, as StringOps::unconsRest builds the rest of String.uncons: a
+    StringSlice of a UTF-16 form, a UTF-8 view of a UTF-8 form, collapsed onto
+    the root base (a slice's or view's own base, else `string` itself: a large
+    String's header, never its body). Allocated inline (HEAP_034), so a GC
+    point (plans/native-vs-js-gaps.md N5).
+  }];
+
+  let arguments = (ins Eco_Value:$string, I64:$used, I64:$length);
+  let results = (outs Eco_Value:$rest);
+
+  let assemblyFormat = "$string `,` $used `,` $length attr-dict `:` type($string)";
+}
+
+def Eco_StringUtf8EnabledOp : Eco_Op<"string.utf8_enabled", [Pure]> {
+  let summary = "Whether UTF-8 Strings are enabled";
+  let description = [{
+    The runtime's `utf8_strings_enabled` setting, fixed for the process
+    (eco_utf8_strings_enabled). Code that builds a UTF-8 String itself tests
+    it first (plans/native-vs-js-gaps.md N6).
+  }];
+
+  let results = (outs I1:$enabled);
+
+  let assemblyFormat = "attr-dict";
+}
+
 def Eco_StringFlatOp : Eco_Op<"string.flat", [MemoryEffects<[MemRead, MemWrite]>]> {
   let summary = "A String that is not a rope";
   let description = [{

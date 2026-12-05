@@ -615,8 +615,15 @@ cons ctx resultVar c s =
         ( ok1, e9 ) =
             E.arith "arith.andi" u8OrEmpty ascii I1 e8
 
-        ( inline, e10 ) =
+        ( ok2, e10a ) =
             E.arith "arith.andi" ok1 short I1 e9
+
+        -- A UTF-8 String is built only when UTF-8 Strings are enabled (plans/native-vs-js-gaps.md N6).
+        ( utf8On, e10b ) =
+            E.op1 "eco.string.utf8_enabled" [] I1 [] e10a
+
+        ( inline, e10 ) =
+            E.arith "arith.andi" ok2 utf8On I1 e10b
 
         ct =
             cursorType "u8"
@@ -638,8 +645,9 @@ cons ctx resultVar c s =
                 ( oc, ee ) =
                     E.fresh ed
 
+                -- At most 31 bytes, UTF-8 Strings enabled: allocated inline (eco.small_u8, N6).
                 ef =
-                    E.op "eco.span.alloc" [ ( t32, I32 ) ] [ ( out, Types.ecoValue ), ( oc, ct ) ] [] ee
+                    E.op "eco.span.alloc" [ ( t32, I32 ) ] [ ( out, Types.ecoValue ), ( oc, ct ) ] [ ( "eco.small_u8", UnitAttr ) ] ee
 
                 ( c64, eg ) =
                     E.op1 "arith.extui" [ ( c, Types.ecoChar ) ] I64 [] ef

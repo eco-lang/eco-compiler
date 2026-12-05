@@ -4760,14 +4760,33 @@ extern "C" void eco_string_check_width([[maybe_unused]] HPtr s, [[maybe_unused]]
 namespace {
 
 /**
- * One thread's last rope flattened by `eco_string_flat` and its flat copy, both kept current across
- * collections by a root scanner (and so both kept alive until replaced). elm/parser passes the same
- * source String to its kernels at every step, so without this a rope source would be copied once
- * per step.
+ * One rope `eco_string_flat` flattened and its flat copy, both kept current across collections by the
+ * cache's root scanner (and so both kept alive until the entry is replaced); `bytes` is the copy's payload
+ * size and `stamp` when the entry was last used.
  */
-struct FlatCache {
+struct FlatEntry {
     uint64_t rope = 0;
     uint64_t flat = 0;
+    uint64_t bytes = 0;
+    uint64_t stamp = 0;
+};
+
+// The entries a thread's flat cache holds, and the payload bytes its entries other than the newest may keep
+// alive (plans/native-vs-js-gaps.md N3).
+constexpr int kFlatCacheEntries = 4;
+constexpr uint64_t kFlatCacheBudget = 16ull << 20;
+
+/**
+ * One thread's last ropes flattened by `eco_string_flat`, least recently used replaced first. elm/parser
+ * passes the same source String to its kernels at every step, so without a cache a rope source would be
+ * copied once per step; with one entry, a program alternating between two sources still copied once per
+ * step (string-rope-thrash-parse). A hit is a pointer-word match (FORBID_HEAP_005 allows positive identity),
+ * which stays sound because an entry keeps its rope alive. The cache is an off-heap store its scanner reads
+ * at the root snapshot (HEAP_SNAPSHOT_002).
+ */
+struct FlatCache {
+    FlatEntry e[kFlatCacheEntries];
+    uint64_t clock = 0;
     bool registered = false;
     uint64_t generation = 0;
 };
@@ -4778,13 +4797,15 @@ FlatCache& flatCache() {
     if (!c.registered || c.generation != gen) {
         c.registered = true;
         c.generation = gen;
-        c.rope = 0;
-        c.flat = 0;
+        for (FlatEntry& x : c.e) x = FlatEntry{};
+        c.clock = 0;
         FlatCache* cp = &c;
         Allocator::instance().getRootSet().addExternalRootScanner(
             [cp](RootSet::EvacuateFn evac) {
-                if (cp->rope != 0) evac(cp->rope);
-                if (cp->flat != 0) evac(cp->flat);
+                for (FlatEntry& x : cp->e) {
+                    if (x.rope != 0) evac(x.rope);
+                    if (x.flat != 0) evac(x.flat);
+                }
             }, "string-flat-cache");
     }
     return c;
@@ -4797,7 +4818,12 @@ extern "C" HPtr eco_string_flat(HPtr s) {
     HPointer hp = s.toHPointer();
     if (!StringOps::isRope(Allocator::resolveFast(hp))) return s;
     FlatCache& cache = flatCache();
-    if (cache.rope == s.bits && cache.flat != 0) return HPtr::fromBits(cache.flat);
+    for (FlatEntry& x : cache.e) {
+        if (x.rope == s.bits && x.flat != 0) {
+            x.stamp = ++cache.clock;
+            return HPtr::fromBits(x.flat);
+        }
+    }
     uint64_t flat;
     if (Allocator::instance().getConfig().utf8_strings_enabled &&
         StringOps::allUnitsAscii(Allocator::resolveFast(hp))) {
@@ -4825,8 +4851,32 @@ extern "C" HPtr eco_string_flat(HPtr s) {
         // flattenToLeaf copies the units out before it allocates, so `s` need not be rooted here.
         flat = hpBits(StringOps::flattenToLeaf(hp));
     }
-    cache.rope = s.bits;
-    cache.flat = flat;
+    // The new entry takes an empty slot or the least recently used one, then the oldest other entries go
+    // while the others keep more than the budget alive. The copy's size is read now: the build above may
+    // have collected, and the scanner kept every entry current.
+    void* flatObj = Allocator::resolveFast(HPtr::fromBits(flat).toHPointer());
+    const uint64_t bytes = static_cast<uint64_t>(static_cast<Header*>(flatObj)->size) *
+                           (StringOps::isUtf8(flatObj) ? 1 : 2);
+    FlatEntry* slot = &cache.e[0];
+    for (FlatEntry& x : cache.e) {
+        if (x.rope == 0) {
+            slot = &x;
+            break;
+        }
+        if (x.stamp < slot->stamp) slot = &x;
+    }
+    *slot = FlatEntry{s.bits, flat, bytes, ++cache.clock};
+    for (;;) {
+        uint64_t others = 0;
+        FlatEntry* oldest = nullptr;
+        for (FlatEntry& x : cache.e) {
+            if (&x == slot || x.rope == 0) continue;
+            others += x.bytes;
+            if (!oldest || x.stamp < oldest->stamp) oldest = &x;
+        }
+        if (others <= kFlatCacheBudget || !oldest) break;
+        *oldest = FlatEntry{};
+    }
     return HPtr::fromBits(flat);
 }
 
@@ -4838,6 +4888,10 @@ extern "C" HPtr eco_string_extract(HPtr s, int64_t start, int64_t n) {
 extern "C" HPtr eco_string_view(HPtr s, int64_t start, int64_t n) {
     if (n <= 0 || isConstantBits(s.bits)) return HPtr::fromBits(hpBits(alloc::emptyString()));
     return HPtr::fromBits(hpBits(StringOps::sliceShare(Allocator::resolveFast(s.toHPointer()), start, n)));
+}
+
+extern "C" uint8_t eco_utf8_strings_enabled() {
+    return Allocator::instance().getConfig().utf8_strings_enabled ? 1 : 0;
 }
 
 extern "C" HPtr eco_string_builder_alloc(int64_t n, int32_t width) {

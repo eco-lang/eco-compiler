@@ -14,9 +14,11 @@
 //   matching `__eco_list_cur*_inline(node, idx)` marker.
 // - Each tail call in the step tree (defined below) becomes a `__eco_list_step_node_inline` /
 //   `__eco_list_step_idx_inline` pair.
-// - A tag test (`__eco_get_tag_inline` or `eco_get_tag`) on the node is left unchanged. That this still tests
-//   emptiness rests on the markers keeping positions normalized, as `expandListCursorMarker` in EcoBackend.cpp
-//   states: idx is non-zero only inside a chunk, before the end of its run.
+// - A tag test (`__eco_get_tag_inline` or `eco_get_tag`) on the node becomes `__eco_list_cur_tag_inline(node)`,
+//   which EcoBackend expands to a test of the embedded-constant bit with no load (plans/native-vs-js-gaps.md
+//   N2): a walked node is the Nil constant or a cell or chunk. That this still tests emptiness rests on the
+//   markers keeping positions normalized, as `expandListCursorMarker` in EcoBackend.cpp states: idx is non-zero
+//   only inside a chunk, before the end of its run.
 // - Where the loop's result for a walked list is used, one `eco_list_pos_view(node, idx)` call after the loop
 //   turns the final position back into a list value. That function allocates a view only when idx is non-zero,
 //   so it can collect: it is not gc-leaf, and the gc-free and capacity-hoisting planners treat it as a GC point.
@@ -78,6 +80,8 @@ namespace {
 constexpr const char *kTailMarker = "__eco_list_tail_inline";
 // The boxed head-projection marker, an element read that becomes `__eco_list_cur_inline`.
 constexpr const char *kHeadMarker = "__eco_list_head_inline";
+// The tag test on a walked list, expanded by EcoBackend to the embedded-constant bit test.
+constexpr const char *kCurTag = "__eco_list_cur_tag_inline";
 // The marker that returns the node of the position after (node, idx).
 constexpr const char *kStepNode = "__eco_list_step_node_inline";
 // The marker that returns the index of the position after (node, idx).
@@ -444,6 +448,7 @@ struct EcoListCursorPass
             ensureFn(m, "__eco_list_cur_char_inline", eco::getEcoCharType(b.getContext()),
                      {as1, i64});
             ensureFn(m, kPosView, as1, {as1, i64});
+            ensureFn(m, kCurTag, b.getI32Type(), {as1});
         }
 
         unsigned n = w.getInits().size();
@@ -506,6 +511,20 @@ struct EcoListCursorPass
                 hc->erase();
             }
         }
+
+        // Tag tests on a walked list read the embedded-constant bit (`__eco_list_cur_tag_inline`).
+        for (const WalkArg &wa : walks)
+            for (Value arg : {nw.getBefore().getArgument(wa.pos), nw.getAfterArguments()[wa.pos]})
+                for (OpOperand &use : llvm::make_early_inc_range(arg.getUses())) {
+                    auto tc = dyn_cast<LLVM::CallOp>(use.getOwner());
+                    if (!tc || !tc.getCallee() || !isGetTagCallee(*tc.getCallee()) || tc.getNumResults() != 1)
+                        continue;
+                    OpBuilder tb(tc);
+                    auto nt = LLVM::CallOp::create(tb, tc.getLoc(), TypeRange{tc->getResult(0).getType()},
+                                                   SymbolRefAttr::get(ctx, kCurTag), ValueRange{arg});
+                    tc->getResult(0).replaceAllUsesWith(nt->getResult(0));
+                    tc->erase();
+                }
 
         // The index of a carried position's after-region argument; the tail calls; the trees' interior ops.
         DenseMap<Value, Value> argIdx;

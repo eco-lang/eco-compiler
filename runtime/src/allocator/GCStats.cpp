@@ -364,10 +364,7 @@ static void printFreelistHistogramBlock(
     }
 }
 
-void GCStats::recordAllocation(size_t bytes) {
-    objects_allocated++;
-    bytes_allocated += bytes;
-
+void GCStats::recordAllocationCensus(size_t bytes) {
     size_t bucket = allocSizeBucketIndex(bytes, NURSERY_ALLOC_BUCKETS);
     nursery_alloc_size_histogram[bucket]++;
     if (bytes >= 16 && bytes < 24) nursery_alloc_size_16_24_count++;

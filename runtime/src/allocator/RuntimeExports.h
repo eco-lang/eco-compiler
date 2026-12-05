@@ -232,6 +232,11 @@ HPtr eco_string_view(HPtr s, int64_t start, int64_t n);
 // zeroed. The Empty constant for `n == 0`. A GC point.
 HPtr eco_string_builder_alloc(int64_t n, int32_t width);
 
+// 1 when UTF-8 Strings are enabled (`utf8_strings_enabled`), else 0: fixed for the process, which is why
+// the backend may treat it as reading no memory. Compiled code that builds a UTF-8 String itself tests it
+// (plans/native-vs-js-gaps.md N6). Gc-leaf.
+uint8_t eco_utf8_strings_enabled();
+
 // The rope leaf stack, for the String templates that walk a rope's leaves in place instead of
 // flattening it (plans/eco-span-04, rope follow-up): a per-thread stack of flat Strings whose entries
 // are GC roots. A walk takes `eco_string_leaves_mark`, pushes the rope's leaves in order with

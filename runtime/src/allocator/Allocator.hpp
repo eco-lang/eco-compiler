@@ -218,8 +218,9 @@ public:
     // pinned, and its header in the nursery. Returns the header (HEAP_026).
     HPointer allocLargeString(const u16* chars, size_t length);
     // Allocates a byte buffer of `length` bytes copied from `data`, laid out as `allocLargeString` lays out
-    // a String. Returns the header (HEAP_026).
-    HPointer allocLargeByteBuffer(const u8* data, size_t length);
+    // a String. Returns the header (HEAP_026). A null `data` zeroes the body, or with `blank` leaves it for the
+    // caller to fill (`ThreadLocalHeap::allocLargeByteBuffer`).
+    HPointer allocLargeByteBuffer(const u8* data, size_t length, bool blank = false);
     // Allocates a Bytes value of `length` bytes (1 to `UINT32_MAX`) without collecting, as
     // `ThreadLocalHeap::tryAllocByteBufferNoCollect` describes, or returns `{_, nullptr}` (HEAP_083).
     NoCollectBytes tryAllocByteBufferNoCollect(size_t length);

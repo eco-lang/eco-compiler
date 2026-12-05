@@ -100,7 +100,8 @@ bool isSpanFamilyOp(Operation *op) {
     return op->getName().getStringRef().starts_with("eco.span.") ||
            isa<eco::StringUtf8WidthOp, eco::StringUtf8EncodeOp, eco::StringUtf8DecodeOp,
                eco::BytesEncoderWidthOp, eco::BytesEncoderWriteOp, eco::StringWidthOp,
-               eco::StringShapeOp, eco::StringFlatOp, eco::ListNodeKindOp, eco::ListConsHeadOp,
+               eco::StringShapeOp, eco::StringFlatOp, eco::StringRestViewOp, eco::StringUtf8EnabledOp,
+               eco::ListNodeKindOp, eco::ListConsHeadOp,
                eco::ListConsTailOp, eco::ListChunkOp, eco::ListMakeChunkOp>(op);
 }
 
@@ -196,6 +197,7 @@ struct SpanRuntimeFuncs {
     LLVM::LLVMFuncOp stringExtract;      // eco_string_extract
     LLVM::LLVMFuncOp stringView;         // eco_string_view
     LLVM::LLVMFuncOp stringBuilderAlloc; // eco_string_builder_alloc
+    LLVM::LLVMFuncOp utf8Enabled;        // eco_utf8_strings_enabled, gc-leaf
     LLVM::LLVMFuncOp stringCheckWidth;   // eco_string_check_width, gc-leaf (validating builds)
 };
 
@@ -281,6 +283,7 @@ static SpanRuntimeFuncs ensureRuntimeFunctions(ModuleOp module, OpBuilder &build
     funcs.stringExtract = declareFunc("eco_string_extract", hptr, {hptr, i64, i64});
     funcs.stringView = declareFunc("eco_string_view", hptr, {hptr, i64, i64});
     funcs.stringBuilderAlloc = declareFunc("eco_string_builder_alloc", hptr, {i64, i32});
+    funcs.utf8Enabled = gcLeaf(declareFunc("eco_utf8_strings_enabled", IntegerType::get(ctx, 8), {}));
     funcs.stringCheckWidth = gcLeaf(declareFunc("eco_string_check_width", voidTy, {hptr, i32}));
 
     return funcs;
@@ -525,7 +528,7 @@ private:
         }
         if (isSpanFamilyOp(op))
             return isa<eco::SpanAllocOp, eco::SpanExtractOp, eco::SpanViewOp, eco::StringFlatOp,
-                       eco::StringUtf8DecodeOp, eco::ListMakeChunkOp>(op);
+                       eco::StringUtf8DecodeOp, eco::ListMakeChunkOp, eco::StringRestViewOp>(op);
         if (isa<eco::CallOp>(op)) {
             if (op->hasAttr("eco.callee_gc_leaf"))
                 return false;
@@ -1236,6 +1239,32 @@ struct SpanAllocOpLowering : public OpConversionPattern<eco::SpanAllocOp> {
             return success();
         }
 
+        if (isStringCursor(cursorEcoType) && op->hasAttr("eco.small_u8") && unitBytes(cursorEcoType) == 1) {
+            // A short UTF-8 leaf (1 to 31 bytes, UTF-8 Strings enabled: the emitter's guarantee), allocated
+            // inline: the full header word, and the last word zeroed (the padding after the bytes; under 32
+            // bytes a leaf has no hash slot, HEAP_088). Its bytes are the cursor's to write; nothing between
+            // here and them can collect (SpanGCSafety rejects a String builder written across a GC point).
+            auto i64 = rewriter.getI64Type();
+            namespace ve = eco::detail::value_enc;
+            auto c64 = [&](int64_t v) { return LLVM::ConstantOp::create(rewriter, loc, i64, v); };
+            Value n = LLVM::ZExtOp::create(rewriter, loc, i64, adaptor.getSize());
+            Value bytes = LLVM::AndOp::create(rewriter, loc, LLVM::AddOp::create(rewriter, loc, n, c64(15)), c64(~7ll));
+            Value buffer = LLVM::CallOp::create(rewriter, loc, rt.allocInlineDyn, ValueRange{bytes}).getResult();
+            auto hptrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), 1);
+            Value hdr = LLVM::OrOp::create(rewriter, loc,
+                c64(static_cast<int64_t>(ve::composeHeader(ve::TagStringUtf8Leaf, 0, 0))),
+                LLVM::ShlOp::create(rewriter, loc, n, c64(ve::HeaderSizeShift)));
+            LLVM::StoreOp::create(rewriter, loc, hdr, buffer, 8);
+            Value lastW = LLVM::GEPOp::create(rewriter, loc, hptrTy, rewriter.getI8Type(), buffer,
+                                              ValueRange{LLVM::SubOp::create(rewriter, loc, bytes, c64(8))});
+            LLVM::StoreOp::create(rewriter, loc, c64(0), lastW, 8);
+            Value data = bufferData(rewriter, loc, rt, cursorEcoType, buffer);
+            Value end = LLVM::GEPOp::create(rewriter, loc, data.getType(), rewriter.getI8Type(),
+                                            data, unitsToBytes(rewriter, loc, n, cursorEcoType));
+            rewriter.replaceOp(op, {buffer, createCursor(rewriter, loc, data, end,
+                getTypeConverter()->convertType(cursorEcoType))});
+            return success();
+        }
         if (isStringCursor(cursorEcoType)) {
             // A String of `size` blank units of the cursor's width, final from here
             // (eco_string_builder_alloc); the cursor writes through its data pointer.
@@ -2185,6 +2214,21 @@ struct StringShapeOpLowering : public OpConversionPattern<eco::StringShapeOp> {
     }
 };
 
+// Lowers eco.string.utf8_enabled to a call of the gc-leaf eco_utf8_strings_enabled (an i8), tested against 0.
+struct StringUtf8EnabledOpLowering : public OpConversionPattern<eco::StringUtf8EnabledOp> {
+    const SpanRuntimeFuncs &rt;
+    StringUtf8EnabledOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
+        : OpConversionPattern(tc, ctx), rt(rt) {}
+    LogicalResult matchAndRewrite(eco::StringUtf8EnabledOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        auto loc = op.getLoc();
+        Value v = LLVM::CallOp::create(rewriter, loc, rt.utf8Enabled, ValueRange{}).getResult();
+        Value z = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI8Type(), 0);
+        rewriter.replaceOp(op, LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::ne, v, z).getResult());
+        return success();
+    }
+};
+
 struct StringFlatOpLowering : public OpConversionPattern<eco::StringFlatOp> {
     const SpanRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations, which must outlive it.
@@ -2316,6 +2360,61 @@ struct ListMakeChunkOpLowering : public OpConversionPattern<eco::ListMakeChunkOp
         LLVM::StoreOp::create(rewriter, loc, LLVM::TruncOp::create(rewriter, loc, i32, adaptor.getLen()), at(20), 4);
         auto s2 = LLVM::StoreOp::create(rewriter, loc, nw, at(24), 8);
         s2->setAttr("eco.boxed_slot", rewriter.getUnitAttr());
+        rewriter.replaceOp(op, obj);
+        return success();
+    }
+};
+
+// Lowers eco.string.rest_view (plans/native-vs-js-gaps.md N5) straight-line, as StringOps::unconsRest builds
+// the rest of a String: a StringSlice of a UTF-16 form or a UTF-8 view of a UTF-8 form, 24 bytes, allocated
+// inline (HEAP_034), sharing the units with the root base. The tag and the old offset are scalars read before
+// the bump; the base word is read after it from the String resolved again, since RS4GC relocates the String
+// across the bump's slow path and a raw word must not be live across it (REP_LLVM_001(a)). A slice's or view's
+// base is its own base, anything else's is itself (a large String's header, never its body, HEAP_026). The
+// offset load selects its address too: a 16-byte leaf has nothing at +16, and every String form is at least 16
+// bytes, so +8 is in bounds. Between the bump and the stores everything is gc-leaf (HEAP_034(b)).
+struct StringRestViewOpLowering : public OpConversionPattern<eco::StringRestViewOp> {
+    const SpanRuntimeFuncs &rt;
+    StringRestViewOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
+        : OpConversionPattern(tc, ctx), rt(rt) {}
+    LogicalResult matchAndRewrite(eco::StringRestViewOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        auto loc = op.getLoc();
+        auto i64 = rewriter.getI64Type(), i32 = rewriter.getI32Type(), i8 = rewriter.getI8Type();
+        auto hptrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), 1);
+        namespace ve = eco::detail::value_enc;
+        auto c64 = [&](int64_t v) { return LLVM::ConstantOp::create(rewriter, loc, i64, v); };
+        auto c32 = [&](int64_t v) { return LLVM::ConstantOp::create(rewriter, loc, i32, v); };
+        auto at = [&](Value p, int64_t off) {
+            return LLVM::GEPOp::create(rewriter, loc, hptrTy, i8, p, ValueRange{c64(off)});
+        };
+        Value s = adaptor.getString();
+        Value b0 = LLVM::CallOp::create(rewriter, loc, rt.resolveFwd, ValueRange{s}).getResult();
+        Value hdr = LLVM::LoadOp::create(rewriter, loc, i32, b0, 8);
+        Value tag = LLVM::AndOp::create(rewriter, loc, hdr, c32((1 << ve::TagBits) - 1));
+        auto isTag = [&](int64_t t) { return LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::eq, tag, c32(t)); };
+        Value isView8 = isTag(ve::TagStringUtf8View);
+        Value isView = LLVM::OrOp::create(rewriter, loc, isTag(ve::TagStringSlice), isView8);
+        Value isU8 = LLVM::OrOp::create(rewriter, loc, isTag(ve::TagStringUtf8Leaf), isView8);
+        Value offRaw = LLVM::LoadOp::create(rewriter, loc, i32,
+                                            LLVM::SelectOp::create(rewriter, loc, isView, at(b0, 16), b0), 4);
+        Value off0 = LLVM::SelectOp::create(rewriter, loc, isView, offRaw, c32(0));
+        Value obj = LLVM::CallOp::create(rewriter, loc, rt.allocInline, ValueRange{c64(24)}).getResult();
+        Value b1 = LLVM::CallOp::create(rewriter, loc, rt.resolveFwd, ValueRange{s}).getResult();
+        Value w8 = LLVM::LoadOp::create(rewriter, loc, i64, at(b1, 8), 8);
+        Value baseVal = LLVM::SelectOp::create(rewriter, loc, isView, eco::detail::heapLoadI64ToValue(rewriter, loc, w8), s);
+        Value bw = eco::detail::heapStoreValueToI64(rewriter, loc, baseVal);
+        Value hdrW = LLVM::OrOp::create(rewriter, loc,
+            LLVM::SelectOp::create(rewriter, loc, isU8,
+                                   c64(static_cast<int64_t>(ve::composeHeader(ve::TagStringUtf8View, 0, 0))),
+                                   c64(static_cast<int64_t>(ve::composeHeader(ve::TagStringSlice, 0, 0)))),
+            LLVM::ShlOp::create(rewriter, loc, adaptor.getLength(), c64(ve::HeaderSizeShift)));
+        LLVM::StoreOp::create(rewriter, loc, hdrW, obj, 8);
+        auto sb = LLVM::StoreOp::create(rewriter, loc, bw, at(obj, 8), 8);
+        sb->setAttr("eco.boxed_slot", rewriter.getUnitAttr());
+        // The offset (u32) and a zero hash slot (u32) as one little-endian word.
+        Value offNew = LLVM::AddOp::create(rewriter, loc, LLVM::ZExtOp::create(rewriter, loc, i64, off0), adaptor.getUsed());
+        LLVM::StoreOp::create(rewriter, loc, LLVM::AndOp::create(rewriter, loc, offNew, c64(0xFFFFFFFFll)), at(obj, 16), 8);
         rewriter.replaceOp(op, obj);
         return success();
     }
@@ -2795,9 +2894,9 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
                                                                    rtFuncs.encoderSize);
         patterns.add<BytesEncoderWriteOpLowering>(typeConverter, ctx, rtFuncs);
         patterns.add<SpanExtractOpLowering, SpanViewOpLowering, StringWidthOpLowering, StringShapeOpLowering,
-                     StringFlatOpLowering>(typeConverter, ctx, rtFuncs);
+                     StringFlatOpLowering, StringUtf8EnabledOpLowering>(typeConverter, ctx, rtFuncs);
         patterns.add<ListNodeKindOpLowering, ListConsHeadOpLowering, ListConsTailOpLowering, ListChunkOpLowering,
-                     ListMakeChunkOpLowering>(typeConverter, ctx, rtFuncs);
+                     ListMakeChunkOpLowering, StringRestViewOpLowering>(typeConverter, ctx, rtFuncs);
         patterns.add<StringUtf8DecodeOpLowering>(typeConverter, ctx, rtFuncs, gcSafety);
         patterns.add<SpanCursorOffsetsOpLowering>(typeConverter, ctx, rtFuncs);
         patterns.add<SpanCursorRebaseOpLowering>(typeConverter, ctx, rtFuncs);

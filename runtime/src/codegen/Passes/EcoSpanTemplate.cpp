@@ -45,6 +45,9 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+
+#include <map>
+#include <string>
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -1957,9 +1960,62 @@ struct EcoSpanTemplatePass
                                  static_cast<long long>(direct[k]), static_cast<long long>(generic[k]));
         }
     }
+    // Replaces each eco.list.append with a `kind` that is not the whole body of its function (as it is in
+    // List.append's specializations) by a call to a private `__eco_list_append_k<kind>`, created once per kind,
+    // whose body is that append. `++` on lists carries a kind since plans/native-vs-js-gaps.md N1, and one
+    // expansion of the append template is several KB, so the many `++` sites share one copy per kind.
+    void outlineAppends() {
+        ModuleOp m = getOperation();
+        SmallVector<ListAppendOp> sites;
+        m.walk([&](ListAppendOp a) {
+            if (!a.getKind())
+                return;
+            auto f = a->getParentOfType<func::FuncOp>();
+            bool wholeBody = f && f.getBody().hasOneBlock() &&
+                             f.getBody().front().getOperations().size() == 2 &&
+                             a->getParentOp() == f.getOperation() &&
+                             llvm::is_contained(f.getArguments(), a.getLhs()) &&
+                             llvm::is_contained(f.getArguments(), a.getRhs());
+            if (!wholeBody)
+                sites.push_back(a);
+        });
+        if (sites.empty())
+            return;
+        MLIRContext *ctx = m.getContext();
+        Type v = ValueType::get(ctx);
+        std::map<int64_t, FlatSymbolRefAttr> helpers;
+        for (ListAppendOp a : sites) {
+            int64_t k = *a.getKind();
+            FlatSymbolRefAttr &sym = helpers[k];
+            if (!sym) {
+                std::string name = "__eco_list_append_k" + std::to_string(k);
+                if (!m.lookupSymbol<func::FuncOp>(name)) {
+                    OpBuilder fb(ctx);
+                    fb.setInsertionPointToEnd(m.getBody());
+                    auto f = func::FuncOp::create(fb, m.getLoc(), name, fb.getFunctionType({v, v}, {v}));
+                    f.setPrivate();
+                    f->setAttr("eco.logical_param_types", fb.getStrArrayAttr({"value", "value"}));
+                    f->setAttr("eco.logical_result_types", fb.getStrArrayAttr({"value"}));
+                    Block *entry = f.addEntryBlock();
+                    OpBuilder bb = OpBuilder::atBlockBegin(entry);
+                    auto body = ListAppendOp::create(bb, m.getLoc(), v, entry->getArgument(0), entry->getArgument(1),
+                                                     bb.getI64IntegerAttr(k));
+                    ReturnOp::create(bb, m.getLoc(), ValueRange{body.getResult()});
+                }
+                sym = FlatSymbolRefAttr::get(ctx, name);
+            }
+            OpBuilder b(a);
+            auto call = CallOp::create(b, a.getLoc(), TypeRange{v}, ValueRange{a.getLhs(), a.getRhs()}, sym, nullptr,
+                                       nullptr);
+            a.getResult().replaceAllUsesWith(call->getResult(0));
+            a.erase();
+        }
+    }
+
     // Expands the List template ops (plans/eco-span-05). An eco.list.append without `kind` keeps its C++
     // lowering (list.chunks off, D8).
     void expandLists() {
+        outlineAppends();
         SmallVector<Operation *> ops;
         getOperation().walk([&](Operation *op) {
             if (isa<ListMapOp, ListMap2Op, ListMap3Op, ListMap4Op, ListMap5Op, ListIndexedMapOp, ListFilterOp,

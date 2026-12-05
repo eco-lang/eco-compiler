@@ -381,6 +381,11 @@ constexpr int64_t TagCustom = 7;
 constexpr int64_t TagConsChunk = 23;
 // The value of `Tag_ListBacking` (plans/eco-span-05).
 constexpr int64_t TagListBacking = 24;
+// The values of `Tag_StringSlice`, `Tag_StringUtf8View` and `Tag_StringUtf8Leaf`
+// (plans/native-vs-js-gaps.md N5, N6).
+constexpr int64_t TagStringSlice = 17;
+constexpr int64_t TagStringUtf8View = 21;
+constexpr int64_t TagStringUtf8Leaf = 22;
 // The bit at which the header word holds `Header.builder` (HEAP_BUILDER_001).
 constexpr unsigned HeaderBuilderShift = 31;  // tag:5 + color:2 + pin:1 + age:2 + unboxed:6 + refcount:15
 

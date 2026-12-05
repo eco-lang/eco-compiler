@@ -1523,7 +1523,8 @@ struct BlankByteBuffer {
 // `allocByteBuffer`. A GC point,
 // so any HPointer the caller holds across it must be rooted.
 //
-// Nothing is written to the bytes on the small path; the large path zeroes them. The result's `bytes` is valid
+// Nothing is written to the bytes on either path (a large body is 0xD8-poisoned under ECO_HEAP_VALIDATE):
+// the caller writes every byte (plans/native-vs-js-gaps.md N3; the large path zeroed them before). The result's `bytes` is valid
 // only as `BlankByteBuffer` says.
 inline BlankByteBuffer allocByteBufferBlank(size_t length) {
     if (length == 0) return BlankByteBuffer{emptyBytes(), nullptr, 0};
@@ -1534,7 +1535,7 @@ inline BlankByteBuffer allocByteBufferBlank(size_t length) {
     total_size = (total_size + 7) & ~7;
 
     if (total_size >= allocator.getLargeObjectThreshold()) {
-        HPointer hp = allocator.allocLargeByteBuffer(nullptr, length);
+        HPointer hp = allocator.allocLargeByteBuffer(nullptr, length, /*blank=*/true);
         void* header_obj = Allocator::resolveFast(hp);
         LargeByteHeader* lh = static_cast<LargeByteHeader*>(header_obj);
         return BlankByteBuffer{hp, largeBytesData(lh), static_cast<u32>(length)};

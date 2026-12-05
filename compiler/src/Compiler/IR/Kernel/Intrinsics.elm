@@ -67,7 +67,10 @@ elements, which decides whether a slot is read or written unboxed and, for the
 ones that build an array, the new array's element kind (HEAP_046). Only
 `ArrayLength` does not need it.
 
-`AppendString` and `AppendList` are `++` on two Strings and on two Lists.
+`AppendString` and `AppendList` are `++` on two Strings and on two Lists;
+`elemKind` is the lists' element slot kind (`MonoAbi.slotKind`), which code
+generation gives `eco.list.append` so the list template expands it
+(plans/native-vs-js-gaps.md N1).
 
 `CompareToOrder` is `compare` on two values of the kind it carries, giving an
 `Order`. `StringOrderCompare` is `<`, `<=`, `>` or `>=` on two Strings: the
@@ -130,7 +133,7 @@ type Operation a
     | ArraySlice { elementMlirType : MlirType } a a a
     | ArrayAppendN { elementMlirType : MlirType } a a a
     | AppendString a a
-    | AppendList a a
+    | AppendList { elemKind : Int } a a
     | CompareToOrder { kind : CompareKind } a a
     | StringOrderCompare { op : String } a a
     | ValueEq { negate : Bool } a a
@@ -630,8 +633,8 @@ utilsIntrinsic name args =
         ( "append", [ ( a, Mono.MString ), ( b, Mono.MString ) ] ) ->
             Just (AppendString a b)
 
-        ( "append", [ ( a, Mono.MList _ ), ( b, Mono.MList _ ) ] ) ->
-            Just (AppendList a b)
+        ( "append", [ ( a, Mono.MList e ), ( b, Mono.MList _ ) ] ) ->
+            Just (AppendList { elemKind = MonoAbi.slotKind (Hash.value e) } a b)
 
         -- Spelled out, though the last arm gives the same answer.
         ( "append", [ ( _, Mono.MString ), ( _, Mono.MList _ ) ] ) ->

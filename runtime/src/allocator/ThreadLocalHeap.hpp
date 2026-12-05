@@ -243,8 +243,10 @@ public:
 
     // Allocates a byte buffer of `length` bytes copied from `data`, or zeroed if `data` is null, split as
     // `allocLargeString` splits a String, with a `Tag_LargeByteHeader` header object. Returns the header object.
-    // Ordering, retries and failure are as for `allocLargeString`.
-    HPointer allocLargeByteBuffer(const u8* data, size_t length);
+    // Ordering, retries and failure are as for `allocLargeString`. With `blank` (and a null `data`) the body is
+    // left for the caller to fill completely, not zeroed (0xD8-poisoned under ECO_HEAP_VALIDATE): a large body
+    // holds no pointers and is never scanned (HEAP_081).
+    HPointer allocLargeByteBuffer(const u8* data, size_t length, bool blank = false);
 
     // Allocates a Bytes value of `length` bytes (1 to `UINT32_MAX`) without collecting, in the form
     // `alloc::allocByteBuffer(length)` would give it: a nursery `Tag_ByteBuffer` below the large-object threshold,

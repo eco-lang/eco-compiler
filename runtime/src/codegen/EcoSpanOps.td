@@ -103,6 +103,12 @@ def Eco_SpanAllocOp : Eco_Op<"span.alloc", [MemoryEffects<[MemWrite]>]> {
     across a GC point; the lowering then calls elm_bytebuffer_builder_begin
     right after the allocation (BFOPS_039, HEAP_BUILDER_001).
 
+    For `string` with a u8 cursor and the unit attribute `eco.small_u8`, the
+    emitter guarantees 1 <= size <= 31 and that UTF-8 Strings are enabled
+    (eco.string.utf8_enabled): the UTF-8 leaf is allocated inline (HEAP_034,
+    the run-time sized marker), its header word and last word stored, its
+    bytes left for the cursor (plans/native-vs-js-gaps.md N6).
+
     For `array`, this calls eco_array_builder_alloc(size, kind), which returns
     an array of capacity `size` and length 0, of the cursor's element kind
     (kind 0 when `size` is 0), already a builder: its fill may call back into

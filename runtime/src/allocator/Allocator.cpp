@@ -444,9 +444,9 @@ HPointer Allocator::allocLargeString(const u16* chars, size_t length) {
     return tl_heap_->allocLargeString(chars, length);
 }
 
-HPointer Allocator::allocLargeByteBuffer(const u8* data, size_t length) {
+HPointer Allocator::allocLargeByteBuffer(const u8* data, size_t length, bool blank) {
     assert(tl_heap_ && "Thread not initialized - call initThread() first");
-    return tl_heap_->allocLargeByteBuffer(data, length);
+    return tl_heap_->allocLargeByteBuffer(data, length, blank);
 }
 
 NoCollectBytes Allocator::tryAllocByteBufferNoCollect(size_t length) {

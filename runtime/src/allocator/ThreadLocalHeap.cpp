@@ -546,7 +546,7 @@ HPointer ThreadLocalHeap::allocLargeString(const u16* chars, size_t length) {
     }
 }
 
-HPointer ThreadLocalHeap::allocLargeByteBuffer(const u8* data, size_t length) {
+HPointer ThreadLocalHeap::allocLargeByteBuffer(const u8* data, size_t length, bool blank) {
     // Ordered as allocLargeString is, for the same reason.
     const size_t body_size = (length + 7) & ~static_cast<size_t>(7);
     for (int attempt = 0;; ++attempt) {
@@ -582,9 +582,16 @@ HPointer ThreadLocalHeap::allocLargeByteBuffer(const u8* data, size_t length) {
 
         if (data && length > 0) {
             std::memcpy(body, data, length);
-        } else if (length > 0) {
+        } else if (length > 0 && !blank) {
             std::memset(body, 0, length);
         }
+#if ECO_HEAP_VALIDATE
+        else if (length > 0) {
+            // A blank body is the caller's to fill completely; poisoned, a byte it leaves is caught as
+            // non-ASCII by finishAsciiOut and stands out in a Bytes value.
+            std::memset(body, 0xD8, length);
+        }
+#endif
 
         h->body = parent_->wrap(body);
         noteDirectAlloc(body_size);

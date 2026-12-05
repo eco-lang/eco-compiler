@@ -26,6 +26,7 @@ import Array exposing (Array)
 import Compiler.Config as Config
 import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Mono as Mono exposing (MonoExpr(..))
+import Compiler.IR.Mono.Abi as MonoAbi
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.MonoOpt.ListCombinators as ListCombinators
 import Dict exposing (Dict)
@@ -381,22 +382,8 @@ finalResult t =
 else (REP_HEAP_002).
 -}
 kindOf : Mono.MonoType -> Int
-kindOf t =
-    case t of
-        Mono.MInt ->
-            1
-
-        Mono.MFloat ->
-            2
-
-        Mono.MChar ->
-            3
-
-        Mono.MVar _ Mono.CNumber ->
-            1
-
-        _ ->
-            0
+kindOf =
+    MonoAbi.slotKind
 
 
 {-| The slot kind of the elements of the list type `t`, 0 when `t` is not a list.

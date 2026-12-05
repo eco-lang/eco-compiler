@@ -1,6 +1,6 @@
 module Compiler.IR.Mono.Abi exposing
     ( ecoValue, ecoInt, ecoFloat, ecoChar
-    , monoTypeToAbi, isEcoValueType
+    , monoTypeToAbi, isEcoValueType, slotKind
     )
 
 {-| The ABI type of a monomorphic value: the MLIR type it has at a boundary
@@ -16,7 +16,7 @@ passes before the MLIR back end can use it without depending on
 and describes the operand and heap rules that complete the picture.
 
 @docs ecoValue, ecoInt, ecoFloat, ecoChar
-@docs monoTypeToAbi, isEcoValueType
+@docs monoTypeToAbi, isEcoValueType, slotKind
 
 -}
 
@@ -86,6 +86,29 @@ monoTypeToAbi monoType =
 
         _ ->
             ecoValue
+
+
+{-| Returns the 2-bit slot kind a value of the given type has in a list cell or a
+list backing: 1 for Int and a number type variable, 2 for Float, 3 for Char,
+and 0 (boxed) for everything else, as `monoTypeToAbi` unboxes them.
+-}
+slotKind : Mono.MonoType -> Int
+slotKind monoType =
+    case monoType of
+        Mono.MInt ->
+            1
+
+        Mono.MFloat ->
+            2
+
+        Mono.MChar ->
+            3
+
+        Mono.MVar _ Mono.CNumber ->
+            1
+
+        _ ->
+            0
 
 
 {-| Returns whether the MLIR type is `!eco.value`.

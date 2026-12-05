@@ -1,4 +1,10 @@
 #include "StringOps.hpp"
+#if defined(__x86_64__) || defined(_M_X64)
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+#include <cstdlib>
+#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -1683,6 +1689,169 @@ int compareSlow(void* a, void* b) {
     if (firstMismatch(a, b, ca, cb)) return static_cast<int>(ca) - static_cast<int>(cb);
     return static_cast<int>(ha->size) - static_cast<int>(hb->size);
 }
+
+
+// ============================================================================
+// Dispatched search kernels (plans/native-vs-js-gaps.md N4)
+// ============================================================================
+
+#ifdef ECO_UNIT_SEARCH_DISPATCH
+namespace unit_search {
+namespace {
+
+#define ECO_T_AVX2 __attribute__((target("avx2,bmi,bmi2,popcnt")))
+#define ECO_T_AVX512 __attribute__((target("avx2,bmi,bmi2,popcnt,avx512f,avx512bw")))
+
+struct IsaSse2 {
+    template <bool One>
+    static u64 cand(const u8* h, size_t off, u16 first, u16 last) { return candidates<One>(h, off, first, last); }
+    template <bool One>
+    static u64 cand(const u16* h, size_t off, u16 first, u16 last) { return candidates<One>(h, off, first, last); }
+};
+
+struct IsaAvx2 {
+    template <bool One>
+    ECO_T_AVX2 static u64 cand(const u8* h, size_t off, u16 first, u16 last) {
+        const __m256i f = _mm256_set1_epi8(static_cast<char>(first));
+        const __m256i l = _mm256_set1_epi8(static_cast<char>(last));
+        u64 m = 0;
+        for (unsigned j = 0; j < 2; ++j) {
+            __m256i c = _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(h + 32 * j)), f);
+            if constexpr (!One)
+                c = _mm256_and_si256(
+                    c, _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(h + off + 32 * j)), l));
+            m |= static_cast<u64>(static_cast<u32>(_mm256_movemask_epi8(c))) << (32 * j);
+        }
+        return m;
+    }
+    template <bool One>
+    ECO_T_AVX2 static u64 cand(const u16* h, size_t off, u16 first, u16 last) {
+        const __m256i f = _mm256_set1_epi16(static_cast<short>(first));
+        const __m256i l = _mm256_set1_epi16(static_cast<short>(last));
+        u64 m = 0;
+        for (unsigned j = 0; j < 2; ++j) {
+            // No lambda for the loads: a lambda would not inherit the target attribute.
+            const u16* p = h + 32 * j;
+            __m256i c0 = _mm256_cmpeq_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)), f);
+            __m256i c1 = _mm256_cmpeq_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 16)), f);
+            if constexpr (!One) {
+                c0 = _mm256_and_si256(
+                    c0, _mm256_cmpeq_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off)), l));
+                c1 = _mm256_and_si256(
+                    c1, _mm256_cmpeq_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 16)), l));
+            }
+            // packs interleaves 128-bit lanes; the permute puts positions back in order.
+            const __m256i pk = _mm256_permute4x64_epi64(_mm256_packs_epi16(c0, c1), 0xD8);
+            m |= static_cast<u64>(static_cast<u32>(_mm256_movemask_epi8(pk))) << (32 * j);
+        }
+        return m;
+    }
+};
+
+struct IsaAvx512 {
+    template <bool One>
+    ECO_T_AVX512 static u64 cand(const u8* h, size_t off, u16 first, u16 last) {
+        __mmask64 k = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(h), _mm512_set1_epi8(static_cast<char>(first)));
+        if constexpr (!One)
+            k = _mm512_mask_cmpeq_epi8_mask(k, _mm512_loadu_si512(h + off), _mm512_set1_epi8(static_cast<char>(last)));
+        return static_cast<u64>(k);
+    }
+    template <bool One>
+    ECO_T_AVX512 static u64 cand(const u16* h, size_t off, u16 first, u16 last) {
+        const __m512i f = _mm512_set1_epi16(static_cast<short>(first));
+        __mmask32 a = _mm512_cmpeq_epi16_mask(_mm512_loadu_si512(h), f);
+        __mmask32 b = _mm512_cmpeq_epi16_mask(_mm512_loadu_si512(h + 32), f);
+        if constexpr (!One) {
+            const __m512i l = _mm512_set1_epi16(static_cast<short>(last));
+            a = _mm512_mask_cmpeq_epi16_mask(a, _mm512_loadu_si512(h + off), l);
+            b = _mm512_mask_cmpeq_epi16_mask(b, _mm512_loadu_si512(h + off + 32), l);
+        }
+        return static_cast<u64>(a) | (static_cast<u64>(b) << 32);
+    }
+};
+
+static_assert(kBlock == 64 && kBits == 1, "the x86 kernels test 64 positions a block, one bit each");
+
+template <class Isa, bool One, class Hu>
+[[gnu::always_inline]] inline size_t scanBody(const Hu* h, size_t i, size_t lastStart, size_t off, u16 first, u16 last,
+                                              u64* mask) {
+    while (i + kBlock - 1 <= lastStart) {
+        const u64 m = Isa::template cand<One>(h + i, off, first, last);
+        if (m != 0) {
+            *mask = m;
+            return i;
+        }
+        i += kBlock;
+    }
+    *mask = 0;
+    return i;
+}
+
+#define ECO_SCAN(NAME, ATTR, ISA, ONE, HU)                                                                     \
+    ATTR size_t NAME(const HU* h, size_t i, size_t lastStart, size_t off, u16 first, u16 last, u64* m) {        \
+        return scanBody<ISA, ONE, HU>(h, i, lastStart, off, first, last, m);                                    \
+    }
+ECO_SCAN(sse2B0, , IsaSse2, false, u8)
+ECO_SCAN(sse2B1, , IsaSse2, true, u8)
+ECO_SCAN(sse2W0, , IsaSse2, false, u16)
+ECO_SCAN(sse2W1, , IsaSse2, true, u16)
+ECO_SCAN(avx2B0, ECO_T_AVX2, IsaAvx2, false, u8)
+ECO_SCAN(avx2B1, ECO_T_AVX2, IsaAvx2, true, u8)
+ECO_SCAN(avx2W0, ECO_T_AVX2, IsaAvx2, false, u16)
+ECO_SCAN(avx2W1, ECO_T_AVX2, IsaAvx2, true, u16)
+ECO_SCAN(avx512B0, ECO_T_AVX512, IsaAvx512, false, u8)
+ECO_SCAN(avx512B1, ECO_T_AVX512, IsaAvx512, true, u8)
+ECO_SCAN(avx512W0, ECO_T_AVX512, IsaAvx512, false, u16)
+ECO_SCAN(avx512W1, ECO_T_AVX512, IsaAvx512, true, u16)
+#undef ECO_SCAN
+
+const Kernels kSse2{{sse2B0, sse2B1}, {sse2W0, sse2W1}};
+const Kernels kAvx2{{avx2B0, avx2B1}, {avx2W0, avx2W1}};
+const Kernels kAvx512{{avx512B0, avx512B1}, {avx512W0, avx512W1}};
+
+// Whether the CPU and the OS support `t` (CPUID leaf 7, and XCR0 for the saved register state).
+bool supported(Tier t) {
+    if (t == Tier::Sse2) return true;
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & (1u << 27))) return false;  // OSXSAVE
+    unsigned xlo = 0, xhi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+    if ((xlo & 0x6) != 0x6) return false;  // XMM and YMM state
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return false;
+    const bool avx2 = (b & (1u << 5)) && (b & (1u << 3)) && (b & (1u << 8));  // AVX2, BMI1, BMI2
+    if (t == Tier::Avx2) return avx2;
+    const bool avx512 = avx2 && (b & (1u << 16)) && (b & (1u << 30));  // AVX512F, AVX512BW
+    return avx512 && (xlo & 0xE6) == 0xE6;  // and the opmask and ZMM state
+}
+
+const Kernels& kernelsOf(Tier t) { return t == Tier::Avx512 ? kAvx512 : t == Tier::Avx2 ? kAvx2 : kSse2; }
+
+Tier detect() {
+    if (const char* e = std::getenv("ECO_UNIT_SEARCH")) {
+        const std::string v(e);
+        if (v == "sse2") return Tier::Sse2;
+        if (v == "avx2" && supported(Tier::Avx2)) return Tier::Avx2;
+        if (v == "avx512" && supported(Tier::Avx512)) return Tier::Avx512;
+    }
+    if (supported(Tier::Avx512)) return Tier::Avx512;
+    if (supported(Tier::Avx2)) return Tier::Avx2;
+    return Tier::Sse2;
+}
+
+Tier& chosen() {
+    static Tier t = detect();
+    return t;
+}
+
+}  // namespace
+
+const Kernels& kernels() { return kernelsOf(chosen()); }
+Tier currentTier() { return chosen(); }
+bool tierSupported(Tier t) { return supported(t); }
+void forceTierForTesting(Tier t) { chosen() = t; }
+
+}  // namespace unit_search
+#endif
 
 } // namespace StringOps
 } // namespace Elm

@@ -112,7 +112,8 @@ typedef enum {
     Tag_ByteBufferSlice, // An `ElmByteBufferSlice`.
     Tag_LargeStringHeader, // A `LargeStringHeader`; `header.size` is the length in UTF-16 units.
     Tag_LargeByteHeader,   // A `LargeByteHeader`; `header.size` is the length in bytes.
-    // The two all-ASCII String forms. The runtime creates them; compiled code does not.
+    // The two all-ASCII String forms. The runtime creates them; compiled code creates only a view, the rest
+    // of an inline String.uncons of a UTF-8 form (eco.string.rest_view, HEAP_025).
     Tag_StringUtf8View,  // An `ElmStringUtf8View`.
     Tag_StringUtf8Leaf,  // An `ElmStringUtf8Leaf`.
     // The two chunked-list forms. A list spine may mix `Cons` cells and `ConsChunk` nodes.

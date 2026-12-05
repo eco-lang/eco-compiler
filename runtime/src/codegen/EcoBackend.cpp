@@ -13,6 +13,8 @@
 #include <algorithm>
 
 #include "llvm/IR/Function.h"
+#include "llvm/IR/Dominators.h"           // DominatorTree (list-cursor groups)
+#include "llvm/ADT/MapVector.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -2275,9 +2277,6 @@ static void expandListCursorMarker(Module &m, const char *markerName,
     if (auto *bf = dyn_cast<Function>(slotBarrier.getCallee()))
         bf->addFnAttr("gc-leaf-function");
 
-    MDBuilder mdb(ctx);
-    MDNode *cellLikely = mdb.createBranchWeights(1u << 20, 1);
-
     SmallVector<CallInst *, 64> calls;
     for (User *u : marker->users())
         if (auto *ci = dyn_cast<CallInst>(u))
@@ -2294,9 +2293,10 @@ static void expandListCursorMarker(Module &m, const char *markerName,
             tag, ConstantInt::get(i32Ty, (uint64_t)Elm::Tag_Cons),
             "eco.curiscell");
 
+        // No branch weights: a chunk arm marked cold made the register allocator spill around it
+        // (plans/native-vs-js-gaps.md N2).
         Instruction *cellTerm = nullptr, *chunkTerm = nullptr;
-        SplitBlockAndInsertIfThenElse(isCell, ci, &cellTerm, &chunkTerm,
-                                      cellLikely);
+        SplitBlockAndInsertIfThenElse(isCell, ci, &cellTerm, &chunkTerm);
 
         // Cell edge.
         IRBuilder<> fb(cellTerm);
@@ -2400,8 +2400,222 @@ static void expandListCursorMarker(Module &m, const char *markerName,
     marker->eraseFromParent();
 }
 
-// Expands every list-cursor marker in `m`.
+// Expands, together, the list-cursor markers on one position of a walk: the element reads and the step pair
+// the EcoListCursor rewrite emits on one (node, idx) pair in one function (plans/native-vs-js-gaps.md N2).
+// Expanded one marker at a time, each re-resolved the node and its backing through a forwarding check and
+// re-tested the node's tag; here a group is expanded once, at a member that dominates the others: one
+// forwarding check and one tag test on the node, one forwarding check on a chunk's backing, then every
+// requested value. That is sound because a list is immutable and a forwarding header is written only during a
+// collection (HEAP_006, HEAP_030): values computed at the leader are the ones each member would have read, and
+// RS4GC relocates the pointers among them across any GC point in between. Inside a chunk, staying in the run
+// is a branch weighted to stay; a select there made the next node wait for the backing loads. A group without
+// a dominating member is left to `expandListCursorMarker`.
+static void expandListCursorGroups(Module &m) {
+    static const char *const names[6] = {"__eco_list_cur_inline", "__eco_list_cur_i64_inline",
+                                         "__eco_list_cur_f64_inline", "__eco_list_cur_char_inline",
+                                         "__eco_list_step_node_inline", "__eco_list_step_idx_inline"};
+    using Key = std::tuple<Function *, Value *, Value *>;
+    MapVector<Key, SmallVector<std::pair<CallInst *, int>, 4>> groups;
+    for (int v = 0; v < 6; ++v)
+        if (Function *mk = m.getFunction(names[v]))
+            for (User *u : mk->users())
+                if (auto *ci = dyn_cast<CallInst>(u))
+                    groups[Key{ci->getFunction(), ci->getArgOperand(0), ci->getArgOperand(1)}].push_back({ci, v});
+    if (groups.empty())
+        return;
+
+    // Leaders first, from dominator trees of the functions as they are: splitting blocks below keeps the
+    // dominance between the original instructions.
+    MapVector<Function *, std::unique_ptr<DominatorTree>> dts;
+    SmallVector<std::pair<CallInst *, SmallVector<std::pair<CallInst *, int>, 4>>, 32> work;
+    for (auto &[key, members] : groups) {
+        Function *f = std::get<0>(key);
+        auto &dt = dts[f];
+        if (!dt)
+            dt = std::make_unique<DominatorTree>(*f);
+        CallInst *lead = nullptr;
+        for (auto &[c, v] : members) {
+            bool all = true;
+            for (auto &[o, ov] : members)
+                if (o != c && !dt->dominates(c, o)) {
+                    all = false;
+                    break;
+                }
+            if (all) {
+                lead = c;
+                break;
+            }
+        }
+        if (lead)
+            work.push_back({lead, members});
+    }
+
+    LLVMContext &ctx = m.getContext();
+    Type *i8Ty = Type::getInt8Ty(ctx);
+    Type *i32Ty = Type::getInt32Ty(ctx);
+    Type *i64Ty = Type::getInt64Ty(ctx);
+    Type *f64Ty = Type::getDoubleTy(ctx);
+    PointerType *as1 = PointerType::get(ctx, 1);
+    const uint64_t tagMask = (1ULL << TAG_BITS) - 1;
+    FunctionCallee fwdMarker = m.getOrInsertFunction("__eco_resolve_fwd", FunctionType::get(as1, {as1}, false));
+    if (auto *ff = dyn_cast<Function>(fwdMarker.getCallee()))
+        ff->addFnAttr("gc-leaf-function");
+    FunctionCallee slotBarrier = m.getOrInsertFunction(eco::kSlotToHPtrSym, FunctionType::get(as1, {i64Ty}, false));
+    if (auto *bf = dyn_cast<Function>(slotBarrier.getCallee()))
+        bf->addFnAttr("gc-leaf-function");
+    MDBuilder mdb(ctx);
+    MDNode *stayLikely = mdb.createBranchWeights(509, 1);
+    auto resTy = [&](int v) -> Type * {
+        return v == 0 || v == 4 ? (Type *)as1 : v == 1 || v == 5 ? i64Ty : v == 2 ? f64Ty : i32Ty;
+    };
+    auto fromWord = [&](IRBuilder<> &bb, int v, Value *w) -> Value * {
+        return v == 0 ? (Value *)bb.CreateCall(slotBarrier, {w})
+             : v == 1 ? w
+             : v == 2 ? bb.CreateBitCast(w, f64Ty)
+                      : bb.CreateTrunc(w, i32Ty);
+    };
+
+    for (auto &[lead, members] : work) {
+        bool want[6] = {};
+        for (auto &[c, v] : members)
+            want[v] = true;
+        bool wantElem = want[0] || want[1] || want[2] || want[3];
+        bool wantStep = want[4] || want[5];
+        Value *node = lead->getArgOperand(0);
+        Value *idx = lead->getArgOperand(1);
+
+        IRBuilder<> b(lead);
+        CallInst *base = b.CreateCall(fwdMarker, {node}, "eco.curbase");
+        Value *hdr = b.CreateAlignedLoad(i32Ty, base, Align(8), "eco.curhdr");
+        Value *tag = b.CreateAnd(hdr, tagMask, "eco.curtag");
+        Value *isCell = b.CreateICmpEQ(tag, ConstantInt::get(i32Ty, (uint64_t)Elm::Tag_Cons), "eco.curiscell");
+        Instruction *cellTerm = nullptr, *chunkTerm = nullptr;
+        SplitBlockAndInsertIfThenElse(isCell, lead, &cellTerm, &chunkTerm);
+
+        Value *cellV[6] = {}, *chunkV[6] = {};
+        {
+            IRBuilder<> fb(cellTerm);
+            if (wantElem) {
+                Value *w = fb.CreateAlignedLoad(i64Ty, fb.CreateGEP(i8Ty, base, ConstantInt::get(i64Ty, 8)), Align(8),
+                                                "eco.curhw");
+                for (int v = 0; v < 4; ++v)
+                    if (want[v])
+                        cellV[v] = fromWord(fb, v, w);
+            }
+            if (want[4]) {
+                Value *w = fb.CreateAlignedLoad(i64Ty, fb.CreateGEP(i8Ty, base, ConstantInt::get(i64Ty, 16)), Align(8),
+                                                "eco.curtw");
+                cellV[4] = fb.CreateCall(slotBarrier, {w});
+            }
+            cellV[5] = ConstantInt::get(i64Ty, 0);
+        }
+        BasicBlock *cellBB = cellTerm->getParent();
+        {
+            IRBuilder<> sb(chunkTerm);
+            Value *off = sb.CreateZExt(
+                sb.CreateAlignedLoad(i32Ty, sb.CreateGEP(i8Ty, base, ConstantInt::get(i64Ty, 16)), Align(8),
+                                     "eco.curoff"),
+                i64Ty);
+            Value *bw = sb.CreateAlignedLoad(i64Ty, sb.CreateGEP(i8Ty, base, ConstantInt::get(i64Ty, 8)), Align(8));
+            Value *braw = sb.CreateCall(fwdMarker, {sb.CreateCall(slotBarrier, {bw})}, "eco.curbacking");
+            if (wantElem) {
+                Value *pos = sb.CreateAdd(off, idx, "eco.curpos");
+                Value *byteOff = sb.CreateAdd(ConstantInt::get(i64Ty, 16), sb.CreateShl(pos, ConstantInt::get(i64Ty, 3)));
+                Value *w = sb.CreateAlignedLoad(i64Ty, sb.CreateGEP(i8Ty, braw, byteOff, "eco.curep"), Align(8),
+                                                "eco.curew");
+                for (int v = 0; v < 4; ++v)
+                    if (want[v])
+                        chunkV[v] = fromWord(sb, v, w);
+            }
+            if (wantStep) {
+                Value *len = sb.CreateZExt(
+                    sb.CreateAlignedLoad(i32Ty, sb.CreateGEP(i8Ty, base, ConstantInt::get(i64Ty, 20)), Align(4),
+                                         "eco.curlen"),
+                    i64Ty);
+                Value *cap = sb.CreateZExt(
+                    sb.CreateAlignedLoad(i32Ty, sb.CreateGEP(i8Ty, braw, ConstantInt::get(i64Ty, 4)), Align(4),
+                                         "eco.curcap"),
+                    i64Ty);
+                Value *avail = sb.CreateSub(cap, off);
+                Value *run = sb.CreateSelect(sb.CreateICmpULT(len, avail), len, avail, "eco.currun");
+                Value *idx1 = sb.CreateAdd(idx, ConstantInt::get(i64Ty, 1));
+                Value *inRun = sb.CreateICmpULT(idx1, run, "eco.curinrun");
+                Instruction *stayTerm = nullptr, *leaveTerm = nullptr;
+                SplitBlockAndInsertIfThenElse(inRun, chunkTerm, &stayTerm, &leaveTerm, stayLikely);
+                BasicBlock *stayBB = stayTerm->getParent();
+                IRBuilder<> lb(leaveTerm);
+                Value *nx = nullptr;
+                if (want[4]) {
+                    Value *nxW = lb.CreateAlignedLoad(i64Ty, lb.CreateGEP(i8Ty, base, ConstantInt::get(i64Ty, 24)),
+                                                      Align(8));
+                    nx = lb.CreateCall(slotBarrier, {nxW});
+                }
+                BasicBlock *leaveBB = leaveTerm->getParent();
+                IRBuilder<> jb(chunkTerm);
+                if (want[4]) {
+                    PHINode *p = jb.CreatePHI(as1, 2, "eco.stepnode");
+                    p->addIncoming(node, stayBB);
+                    p->addIncoming(nx, leaveBB);
+                    chunkV[4] = p;
+                }
+                PHINode *q = jb.CreatePHI(i64Ty, 2, "eco.stepidx");
+                q->addIncoming(idx1, stayBB);
+                q->addIncoming(ConstantInt::get(i64Ty, 0), leaveBB);
+                chunkV[5] = q;
+            }
+        }
+        BasicBlock *chunkBB = chunkTerm->getParent();
+
+        IRBuilder<> pb(&*lead->getParent()->getFirstInsertionPt());
+        Value *res[6] = {};
+        for (int v = 0; v < 6; ++v)
+            if (want[v]) {
+                PHINode *phi = pb.CreatePHI(resTy(v), 2, "eco.cur");
+                phi->addIncoming(cellV[v], cellBB);
+                phi->addIncoming(chunkV[v], chunkBB);
+                res[v] = phi;
+            }
+        for (auto &[c, v] : members) {
+            c->replaceAllUsesWith(res[v]);
+            c->eraseFromParent();
+        }
+    }
+}
+
+// Replaces each `__eco_list_cur_tag_inline(node)` with the tag `eco_get_tag` would give a list value: the
+// EcoListCursor rewrite emits it for the tag tests on a walked list, whose node is either the Nil constant or a
+// cons cell or chunk (ctor 1). The embedded-constant bit (ptr_ind, bit 2) decides it with no load: CONSTANT_TAG
+// when set, 1 otherwise. The ptrtoint feeds only this block's bit test (REP_LLVM_001(c)/(d)).
+static void expandListCursorTags(Module &m) {
+    Function *marker = m.getFunction("__eco_list_cur_tag_inline");
+    if (!marker)
+        return;
+    LLVMContext &ctx = m.getContext();
+    Type *i32Ty = Type::getInt32Ty(ctx);
+    Type *i64Ty = Type::getInt64Ty(ctx);
+    SmallVector<CallInst *, 32> calls;
+    for (User *u : marker->users())
+        if (auto *ci = dyn_cast<CallInst>(u))
+            calls.push_back(ci);
+    for (CallInst *ci : calls) {
+        IRBuilder<> b(ci);
+        Value *bits = b.CreatePtrToInt(ci->getArgOperand(0), i64Ty, "eco.curtagbits");
+        Value *ptrInd = b.CreateAnd(b.CreateLShr(bits, 2), 1);
+        Value *isConst = b.CreateICmpNE(ptrInd, ConstantInt::get(i64Ty, 0), "eco.curisnil");
+        Value *tag = b.CreateSelect(isConst, ConstantInt::get(i32Ty, (uint64_t)CONSTANT_TAG),
+                                    ConstantInt::get(i32Ty, 1), "eco.curtagv");
+        ci->replaceAllUsesWith(tag);
+        ci->eraseFromParent();
+    }
+    if (!marker->use_empty())
+        report_fatal_error("expandListCursorTags: surviving marker use");
+    marker->eraseFromParent();
+}
+
+// Expands every list-cursor marker in `m`: the tag tests, the groups on one position, then any marker left.
 static void expandListCursorMarkers(Module &m) {
+    expandListCursorTags(m);
+    expandListCursorGroups(m);
     expandListCursorMarker(m, "__eco_list_cur_inline", 0);
     expandListCursorMarker(m, "__eco_list_cur_i64_inline", 1);
     expandListCursorMarker(m, "__eco_list_cur_f64_inline", 2);
@@ -4796,6 +5010,15 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     expandListProjMarkers(m);
     // Mixed-spine cursor markers (EcoListCursor): same discipline.
     expandListCursorMarkers(m);
+    // eco_utf8_strings_enabled reads a setting fixed for the process: no memory, speculatable, so LLVM can
+    // hoist it out of loops (plans/native-vs-js-gaps.md N6).
+    if (Function *u8f = m.getFunction("eco_utf8_strings_enabled")) {
+        u8f->setDoesNotAccessMemory();
+        u8f->setDoesNotThrow();
+        u8f->setWillReturn();
+        u8f->setSpeculatable();
+        u8f->addFnAttr("gc-leaf-function");
+    }
     // eco.string.length markers. Same discipline again -- the
     // heap arm emits a __eco_resolve_fwd call that expandInlineDerefs consumes.
     expandStringLenMarkers(m);

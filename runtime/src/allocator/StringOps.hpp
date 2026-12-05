@@ -872,15 +872,39 @@ inline u64 candidates(const u16* h, size_t off, u16 first, u16 last) {
 
 }  // namespace unit_search
 
+#if defined(__x86_64__) || defined(_M_X64)
+#define ECO_UNIT_SEARCH_DISPATCH 1
+namespace unit_search {
+// Out-of-line scan kernels (plans/native-vs-js-gaps.md N4). `scan(h, i, lastStart, off, first, last, &m)` tests
+// blocks of `kBlock` positions from `i` as `candidates` does, while a whole block fits (`i + kBlock - 1 <=
+// lastStart`), and returns the base of the first block with a candidate, its mask in `m`; when none is left it
+// returns the first base not tested, with `m` 0. Looping inside the kernel keeps the broadcast constants in
+// registers, which the inline loop reloaded from the stack at every block. Each exists for SSE2, AVX2 and
+// AVX-512BW; the widest the CPU supports is chosen once, or the one `ECO_UNIT_SEARCH=sse2|avx2|avx512` names.
+using ScanBytes = size_t (*)(const u8* h, size_t i, size_t lastStart, size_t off, u16 first, u16 last, u64* m);
+using ScanWide = size_t (*)(const u16* h, size_t i, size_t lastStart, size_t off, u16 first, u16 last, u64* m);
+struct Kernels {
+    ScanBytes bytes[2];  // [one-unit needle]
+    ScanWide wide[2];
+};
+enum class Tier : u8 { Sse2, Avx2, Avx512 };
+const Kernels& kernels();
+Tier currentTier();
+// Whether this CPU can run `t`'s kernels; makes `kernels()` return `t`'s until the next call.
+bool tierSupported(Tier t);
+void forceTierForTesting(Tier t);
+}  // namespace unit_search
+#endif
+
 // Calls `onMatch(i)` for each index `i` at which the `nn` units of `nd` occur in the `hn` units of
 // `h`, in increasing order, and stops early when it returns false. Units compare by value, so an
 // ASCII byte matches the UTF-16 unit of the same value. With `overlapping` the search resumes one
 // unit after a match, otherwise after its end. `nn` must be positive.
 //
-// A needle of any length is found by testing its first and last units together, 16 haystack
-// positions at a time (`unit_search::candidates`, SSE2 or NEON), and comparing the units between
-// only at a position where both match; a scalar loop does the positions a block cannot cover, and
-// all of them where there is no SIMD. Nothing allocates.
+// A needle of any length is found by testing its first and last units together, a block of haystack
+// positions at a time (on x86 the dispatched `unit_search::kernels`, elsewhere `candidates` with NEON),
+// and comparing the units between only at a position where both match; a scalar loop does the positions a
+// block cannot cover, and all of them where there is no SIMD. Nothing allocates.
 template <class H, class N, class F>
 inline void forEachUnitMatch(const H* h, size_t hn, const N* nd, size_t nn, bool overlapping,
                              F&& onMatch) {
@@ -896,6 +920,33 @@ inline void forEachUnitMatch(const H* h, size_t hn, const N* nd, size_t nn, bool
     auto middleMatches = [&](size_t p) { return nn <= 2 || unitsEqual(h + p + 1, nd + 1, nn - 2); };
     size_t i = 0;     // The next position to test.
     size_t next = 0;  // The earliest position a match may start at.
+#ifdef ECO_UNIT_SEARCH_DISPATCH
+    if (lastStart + 1 >= unit_search::kBlock) {
+        const unit_search::Kernels& ks = unit_search::kernels();
+        const int one = nn == 1 ? 1 : 0;
+        for (;;) {
+            u64 m = 0;
+            size_t base;
+            if constexpr (sizeof(H) == 1)
+                base = ks.bytes[one](reinterpret_cast<const u8*>(h), i, lastStart, off, first, lastUnit, &m);
+            else
+                base = ks.wide[one](reinterpret_cast<const u16*>(h), i, lastStart, off, first, lastUnit, &m);
+            if (m == 0) {
+                i = base;
+                break;
+            }
+            i = base + unit_search::kBlock;
+            while (m != 0) {
+                const size_t p = base + static_cast<size_t>(__builtin_ctzll(m));
+                m &= m - 1;
+                if (p < next || !middleMatches(p)) continue;
+                if (!onMatch(p)) return;
+                next = p + step;
+            }
+            if (next > i) i = next;
+        }
+    }
+#else
     if constexpr (sizeof(H) == 1) {
         // One byte: the C library's memchr, which is vectorized more widely than the block below.
         if (nn == 1) {
@@ -932,6 +983,7 @@ inline void forEachUnitMatch(const H* h, size_t hn, const N* nd, size_t nn, bool
         return true;
     };
     if (!(nn == 1 ? blocks(std::true_type{}) : blocks(std::false_type{}))) return;
+#endif
 #endif
     for (i = std::max(i, next); i <= lastStart; ++i) {
         if (static_cast<u16>(h[i]) != first || static_cast<u16>(h[i + off]) != lastUnit || !middleMatches(i))
@@ -1000,12 +1052,29 @@ inline bool forEachSegmentFrom(void* str, size_t off, size_t len, F16&& u16cb, F
         void* obj;
         size_t start;
     };
-    std::vector<Item> stack;
-    stack.reserve(ropeWalkReserve(str));
-    stack.push_back({str, 0});
+    // Pending items: 64 on the C++ stack, more (a deep or wide rope) in a vector, last in first out
+    // across both. A vector alone cost a malloc and an out-of-line push per walk (N4).
+    struct Items {
+        Item inl[64];
+        size_t n = 0;
+        std::vector<Item> more;
+        bool empty() const { return n == 0 && more.empty(); }
+        void push(Item x) {
+            if (more.empty() && n < 64) inl[n++] = x;
+            else more.push_back(x);
+        }
+        Item pop() {
+            if (!more.empty()) {
+                Item x = more.back();
+                more.pop_back();
+                return x;
+            }
+            return inl[--n];
+        }
+    } stack;
+    stack.push({str, 0});
     while (!stack.empty()) {
-        Item it = stack.back();
-        stack.pop_back();
+        Item it = stack.pop();
         // Items come off the stack in order of their start, so nothing after this one is in range.
         if (it.start >= end) break;
         Header* h = static_cast<Header*>(it.obj);
@@ -1018,8 +1087,8 @@ inline bool forEachSegmentFrom(void* str, size_t off, size_t len, F16&& u16cb, F
         void* rightObj = Allocator::resolveFast(r->right);
         const size_t leftLen = leftObj ? static_cast<Header*>(leftObj)->size : 0;
         const size_t mid = it.start + leftLen;
-        if (rightObj && mid < end && it.start + h->size > off) stack.push_back({rightObj, mid});
-        if (leftObj && mid > off) stack.push_back({leftObj, it.start});
+        if (rightObj && mid < end && it.start + h->size > off) stack.push({rightObj, mid});
+        if (leftObj && mid > off) stack.push({leftObj, it.start});
     }
     return true;
 }

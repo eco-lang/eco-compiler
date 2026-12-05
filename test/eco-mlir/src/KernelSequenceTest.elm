@@ -10,7 +10,9 @@ JavaScript's, so the values here were recorded from eco's C++ kernels before the
 
 The MLIR checks: no `compare` reaches the `Utils` kernels (the pairs and lists are compared inline: Float's
 total order tests NaN with `arith.cmpf uno`, and the sign becomes an `Order` through `eco.int.cmp_order`),
-and the String sequences are there (`eco.string.shape` starts each, `eco.span.copy` is `String.cons`'s).
+and the String sequences are there (`eco.string.shape` starts each, `eco.span.copy` is `String.cons`'s). `String.cons`
+tests that UTF-8 Strings are enabled and allocates its short UTF-8 leaf inline (`eco.small_u8`,
+plans/native-vs-js-gaps.md N6).
 
 -}
 
@@ -19,6 +21,8 @@ and the String sequences are there (`eco.string.shape` starts each, `eco.span.co
 -- CHECK-MLIR: arith.cmpf uno
 -- CHECK-MLIR: eco.int.cmp_order
 -- CHECK-MLIR: eco.string.shape
+-- CHECK-MLIR: eco.string.utf8_enabled
+-- CHECK-MLIR: eco.small_u8
 -- CHECK-MLIR: eco.span.copy
 -- CHECK: pairs: [GT,GT,GT,LT,EQ,LT,EQ]
 -- CHECK: lists: [GT,GT,LT,EQ,LT]

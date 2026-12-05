@@ -47,6 +47,17 @@ using namespace eco::detail;
 // The layout constants this file compiles into code must equal the runtime's in Heap.hpp. Each is checked
 // here at compile time, except the bit positions of the header fields: bit-field packing is
 // implementation-defined, so the test `testHeaderWordComposition` checks those at run time.
+static_assert(eco::detail::value_enc::TagStringSlice == Elm::Tag_StringSlice &&
+                  eco::detail::value_enc::TagStringUtf8View == Elm::Tag_StringUtf8View &&
+                  eco::detail::value_enc::TagStringUtf8Leaf == Elm::Tag_StringUtf8Leaf &&
+                  offsetof(Elm::ElmStringSlice, base) == 8 && offsetof(Elm::ElmStringSlice, offset) == 16 &&
+                  offsetof(Elm::ElmStringSlice, hashSlot) == 20 && sizeof(Elm::ElmStringSlice) == 24 &&
+                  offsetof(Elm::ElmStringUtf8View, base) == 8 && offsetof(Elm::ElmStringUtf8View, offset) == 16 &&
+                  offsetof(Elm::ElmStringUtf8View, hashSlot) == 20,
+              "String slice / UTF-8 view layout moved; eco.string.rest_view builds them (plans/native-vs-js-gaps.md N5)");
+static_assert(eco::detail::value_enc::TagStringUtf8Leaf == Elm::Tag_StringUtf8Leaf &&
+                  offsetof(Elm::ElmStringUtf8Leaf, bytes) == 8,
+              "UTF-8 leaf layout moved; eco.span.alloc eco.small_u8 builds it (plans/native-vs-js-gaps.md N6)");
 static_assert(eco::detail::value_enc::TagConsChunk == Elm::Tag_ConsChunk &&
                   eco::detail::value_enc::TagListBacking == Elm::Tag_ListBacking,
               "Tag_ConsChunk / Tag_ListBacking moved; the List templates build them (plans/eco-span-05)");

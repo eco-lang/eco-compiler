@@ -59,6 +59,7 @@
 #include <vector>
 
 #include "Heap.hpp"  // for Tag (per-kind allocation histogram).
+#include <cstdlib>
 
 // ============================================================================
 // GC Statistics Configuration
@@ -1252,9 +1253,12 @@ public:
 
     // ========== Methods ==========
 
-    // Counts a nursery allocation of `bytes`: in `objects_allocated`, `bytes_allocated` and the
-    // nursery size histogram.
-    void recordAllocation(size_t bytes);
+    // Counts a nursery allocation of `bytes`: in `objects_allocated` and `bytes_allocated`, and, when the
+    // allocation census is on (`allocCensusEnabled`), in the nursery size histogram.
+    inline void recordAllocation(size_t bytes);
+
+    // The census part of `recordAllocation`: the nursery size histogram.
+    void recordAllocationCensus(size_t bytes);
 
     // Counts an old-gen allocation of `bytes` in the old-gen size histogram only. It does not
     // count it in `objects_allocated` or `bytes_allocated`, nor say where the allocation came
@@ -1520,6 +1524,20 @@ private:
 // included without an include cycle. They are declared, and compiled, whatever `ENABLE_GC_STATS`
 // is; with statistics off their bodies do nothing.
 
+// Whether the per-allocation census records: the nursery size histogram, the per-tag counts and the String
+// counts. It costs a histogram update (and a thread-local lookup) on every runtime allocation, and it misses
+// compiled code's inline allocations unless `ECO_INLINE_ALLOC=0` (HEAP_034), so it is on only when asked for:
+// `ECO_ALLOC_CENSUS=1`, or `ECO_INLINE_ALLOC=0` (plans/native-vs-js-gaps.md N6). The object and byte counts
+// are kept either way. Read once per process.
+inline bool allocCensusEnabled() noexcept {
+    static const bool on = [] {
+        const char* c = std::getenv("ECO_ALLOC_CENSUS");
+        const char* i = std::getenv("ECO_INLINE_ALLOC");
+        return (c && c[0] == '1') || (i && i[0] == '0' && i[1] == '\0');
+    }();
+    return on;
+}
+
 // Records a mutator allocation of `bytes` with tag `tag` in the calling thread's heap, as
 // `GCStats::recordTLHAllocation` does.
 void recordTLHAllocOnCurrentThread(size_t bytes, Tag tag) noexcept;
@@ -1527,6 +1545,12 @@ void recordTLHAllocOnCurrentThread(size_t bytes, Tag tag) noexcept;
 // Records a String allocation of `bytes` in the calling thread's heap, as
 // `GCStats::recordStringAllocation` does.
 void recordStringAllocOnCurrentThread(size_t bytes) noexcept;
+
+inline void GCStats::recordAllocation(size_t bytes) {
+    objects_allocated++;
+    bytes_allocated += bytes;
+    if (allocCensusEnabled()) recordAllocationCensus(bytes);
+}
 
 // Records a widen of `units` code units in the calling thread's heap, as
 // `GCStats::recordUtf8Widen` does.
@@ -1595,12 +1619,12 @@ const char* gcTagName(int tag);
     // Records a mutator allocation by tag in the calling thread's heap, through
     // `recordTLHAllocOnCurrentThread`, for code with no `GCStats` at hand.
     #define GC_STATS_TLH_RECORD_ALLOC(bytes, tag) \
-        do { ::Elm::recordTLHAllocOnCurrentThread((bytes), (tag)); } while(0)
+        do { if (::Elm::allocCensusEnabled()) ::Elm::recordTLHAllocOnCurrentThread((bytes), (tag)); } while(0)
 
     // Records a String allocation in the calling thread's heap, through
     // `recordStringAllocOnCurrentThread`.
     #define GC_STATS_STRING_RECORD_ALLOC(bytes) \
-        do { ::Elm::recordStringAllocOnCurrentThread((bytes)); } while(0)
+        do { if (::Elm::allocCensusEnabled()) ::Elm::recordStringAllocOnCurrentThread((bytes)); } while(0)
 
     // Records a widen of `units` UTF-16 code units in the calling thread's heap, through
     // `recordUtf8WidenOnCurrentThread`.

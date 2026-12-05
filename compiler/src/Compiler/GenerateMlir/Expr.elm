@@ -1394,7 +1394,7 @@ gateIntrinsic ctx intrinsic =
                 KernelIntrinsics.AppendString _ _ ->
                     admitIf ctx.ecoConfig.appendSplit
 
-                KernelIntrinsics.AppendList _ _ ->
+                KernelIntrinsics.AppendList _ _ _ ->
                     admitIf ctx.ecoConfig.appendSplit
 
                 KernelIntrinsics.StringOrderCompare _ _ _ ->

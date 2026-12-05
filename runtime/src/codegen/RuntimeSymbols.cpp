@@ -692,6 +692,10 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
             llvm::orc::ExecutorSymbolDef(
                 llvm::orc::ExecutorAddr::fromPtr(&eco_string_view),
                 llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_utf8_strings_enabled")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_utf8_strings_enabled),
+                llvm::JITSymbolFlags::Exported);
         symbolMap[interner("eco_string_builder_alloc")] =
             llvm::orc::ExecutorSymbolDef(
                 llvm::orc::ExecutorAddr::fromPtr(&eco_string_builder_alloc),

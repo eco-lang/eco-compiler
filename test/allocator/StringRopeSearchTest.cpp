@@ -32,6 +32,8 @@
 using namespace Elm;
 using namespace Elm::TestHelpers;
 
+extern "C" Elm::HPtr eco_string_flat(Elm::HPtr s);
+
 namespace {
 
 constexpr uint64_t kSeed = 0x5eed2026113000ULL;
@@ -289,12 +291,14 @@ void test_segmented_search_differential() { G1SyntheticHeapScope g1Synthetic;
 // every position of a 16-unit block, across block edges and in the scalar tail), of both widths,
 // needles of both widths and of 1 to 40 units, with a needle unit at or above 0x80 against a byte
 // haystack too.
-void test_run_search_differential() { G1SyntheticHeapScope g1Synthetic;
-    Gen g(kSeed + 3);
+// The differential of `test_run_search_differential`: `total` cases from `seed` on texts of up to
+// `maxText - 1` units.
+void runSearchDifferential(uint64_t seed, size_t maxText, size_t total) {
+    Gen g(seed);
     size_t cases = 0;
-    for (int round = 0; cases < 200000; ++round) {
+    for (int round = 0; cases < total; ++round) {
         const bool wide = g.chance(50);
-        std::u16string text = g.piece(g.below(301), wide);
+        std::u16string text = g.piece(g.below(maxText), wide);
         for (int k = 0; k < 20; ++k, ++cases) {
             std::u16string nt;
             const size_t len = 1 + (g.chance(80) ? g.below(6) : g.below(40));
@@ -321,7 +325,7 @@ void test_run_search_differential() { G1SyntheticHeapScope g1Synthetic;
             const bool hAscii = isAscii(text), nAscii = isAscii(nt);
             auto check = [&](const char* forms) {
                 if (got != want)
-                    TEST_FAIL(std::string("forEachUnitMatch ") + forms + " (seed " + std::to_string(kSeed + 3) +
+                    TEST_FAIL(std::string("forEachUnitMatch ") + forms + " (seed " + std::to_string(seed) +
                               ", round " + std::to_string(round) + ", case " + std::to_string(k) +
                               ", needle length " + std::to_string(nt.size()) +
                               (overlapping ? ", overlapping" : "") + "): got " + show(got) + ", want " + show(want));
@@ -345,6 +349,28 @@ void test_run_search_differential() { G1SyntheticHeapScope g1Synthetic;
     }
     std::cout << "    run search: " << cases << " cases\n";
 }
+
+void test_run_search_differential() { G1SyntheticHeapScope g1Synthetic;
+    runSearchDifferential(kSeed + 3, 301, 200000);
+}
+
+#ifdef ECO_UNIT_SEARCH_DISPATCH
+// The differential under each search kernel tier this CPU supports (plans/native-vs-js-gaps.md N4), on texts
+// of up to 1,200 units, so that matches fall at block edges, across blocks and in the scalar tail.
+void test_search_tiers() { G1SyntheticHeapScope g1Synthetic;
+    using StringOps::unit_search::Tier;
+    const Tier saved = StringOps::unit_search::currentTier();
+    int run = 0;
+    for (Tier t : {Tier::Sse2, Tier::Avx2, Tier::Avx512}) {
+        if (!StringOps::unit_search::tierSupported(t)) continue;
+        StringOps::unit_search::forceTierForTesting(t);
+        runSearchDifferential(kSeed + 7 + static_cast<uint64_t>(t), 1201, 40000);
+        ++run;
+    }
+    StringOps::unit_search::forceTierForTesting(saved);
+    TEST_ASSERT(run >= 1);
+}
+#endif
 
 std::vector<i64> intList(HPointer list) {
     std::vector<i64> out;
@@ -428,6 +454,60 @@ void test_operations_on_ropes() { G1SyntheticHeapScope g1Synthetic;
     }
 }
 
+// eco_string_flat's cache (plans/native-vs-js-gaps.md N3): flattening ropes in turn returns the same flat
+// copy for each rope while at most four are in use, across minor and major collections, and a fifth rope
+// evicts the least recently used one, whose next flattening is a new copy. Each copy equals its rope. With
+// the one-entry cache this replaced, every repeat in the alternation was a new copy.
+void test_flat_cache_alternation() { G1SyntheticHeapScope g1Synthetic;
+    auto& alloc = initAllocator();
+    constexpr int kRopes = 5;
+    HPointer slots[2 * kRopes];
+    std::fill(std::begin(slots), std::end(slots), alloc::emptyString());
+    auto& rs = alloc.getRootSet();
+    size_t saved = rs.stackRangePoint();
+    rs.pushStackRootRange(slots, 2 * kRopes, ~0ULL);
+    HPointer* ropes = slots;
+    HPointer* flats = slots + kRopes;
+    for (int i = 0; i < kRopes; ++i) {
+        // An ASCII rope (flattened to UTF-8) and UTF-16 ones (a non-ASCII unit on the right).
+        std::u16string left(300 + i, static_cast<char16_t>(u'a' + i));
+        std::u16string right = i % 2 == 0 ? std::u16string(200, u'z') : std::u16string(200, u'\u00e9');
+        HPointer l = alloc::allocString(left);
+        HPointer r;
+        {
+            StackRootGuard g(&l);
+            r = alloc::allocString(right);
+        }
+        {
+            StackRootGuard g(&l, &r);
+            ropes[i] = StringOps::makeRope(l, r);
+        }
+        TEST_ASSERT(StringOps::isRope(Allocator::resolveFast(ropes[i])));
+    }
+    auto flat = [&](int i) { return eco_string_flat(HPtr::fromBits(hpBits(ropes[i]))).toHPointer(); };
+    auto same = [&](HPointer a, HPointer b) { return hpBits(a) == hpBits(b); };
+    for (int i = 0; i < 3; ++i) flats[i] = flat(i);
+    for (int round = 0; round < 4; ++round) {
+        for (int i = 0; i < 3; ++i) TEST_ASSERT(same(flat(i), flats[i]));
+        if (round == 1) alloc.minorGC();
+        if (round == 2) alloc.majorGC();
+    }
+    for (int i = 0; i < 3; ++i) {
+        TEST_ASSERT(!StringOps::isRope(Allocator::resolveFast(flats[i])));
+        TEST_ASSERT(StringOps::equal(Allocator::resolveFast(flats[i]), Allocator::resolveFast(ropes[i])));
+    }
+    // Ropes 3 and 4 fill the cache past four entries: rope 0, the least recently used, goes.
+    flats[3] = flat(3);
+    TEST_ASSERT(same(flat(1), flats[1]));
+    TEST_ASSERT(same(flat(2), flats[2]));
+    flats[4] = flat(4);
+    TEST_ASSERT(same(flat(3), flats[3]));
+    HPointer again = flat(0);
+    TEST_ASSERT(!same(again, flats[0]));
+    TEST_ASSERT(StringOps::equal(Allocator::resolveFast(again), Allocator::resolveFast(ropes[0])));
+    rs.restoreStackRangePoint(saved);
+}
+
 } // namespace
 
 void registerStringRopeSearchTests(Testing::TestSuite& suite) {
@@ -439,6 +519,12 @@ void registerStringRopeSearchTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase(
         "forEachUnitMatch finds what a naive search finds, in every pairing of widths (200,000 cases)",
         test_run_search_differential));
+#ifdef ECO_UNIT_SEARCH_DISPATCH
+    suite.add(Testing::TestCase("forEachUnitMatch agrees with a naive search under every search kernel tier",
+                                test_search_tiers));
+#endif
     suite.add(Testing::TestCase("contains, indexes, split, startsWith, endsWith and slice on ropes agree with the text",
                                 test_operations_on_ropes));
+    suite.add(Testing::TestCase("eco_string_flat keeps the last four ropes' flat copies, across collections",
+                                test_flat_cache_alternation));
 }
