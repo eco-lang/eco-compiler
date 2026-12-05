@@ -486,6 +486,11 @@ extern "C" void eco_cons_site_tally(void *ra) {
 extern "C" HPtr eco_alloc_cons(uint64_t head, HPtr tail, uint32_t head_kind) {
     if (__builtin_expect(eco_g_cons_sites, 0))
         eco_cons_site_tally(__builtin_return_address(0));
+    {
+        Unboxable h;
+        h.i = static_cast<i64>(head);
+        validateListSlotKind(h, static_cast<u8>(head_kind));   // G1, validate builds only
+    }
     uint64_t roots[2] = { head, tail.toBits() };
     uint64_t mask = (head_kind != 0) ? 0x2 : 0x3;
 
@@ -633,6 +638,11 @@ extern "C" void eco_store_cons_head(HPtr cons_hptr, HPtr value) {
     alloc::validateNurseryHPtrBits(value.toBits());
     void* cons = hpointerToPtr(cons_hptr.toBits());
     if (!cons) return;
+    {
+        Unboxable h;
+        h.i = static_cast<i64>(value.toBits());
+        validateListSlotKind(h, static_cast<u8>(getHeader(cons)->unboxed & 0x3));   // G1
+    }
     static_cast<Cons*>(cons)->head.i = static_cast<i64>(value.toBits());
 }
 
@@ -2333,6 +2343,13 @@ inline Closure* spliceArgsForSaturatedCall(uint64_t& closure_bits_inout,
                                             uint32_t& max_values_out,
                                             ClosureKinds& kinds_out);
 
+// A closure has the kinds of its Elm type (REP_CLOSURE_003), so one whose evaluator returns boxed never
+// has an Int, Float or Char result its caller wants raw. Aborts in every build; there is no conversion
+// (plans/eco-span-02-canonical-kinds.md, P7).
+[[noreturn]] static void boxedPrimitiveResultDefect() {
+    canonicalKindDefect("a closure returned an Int, Float or Char boxed", "eco_apply_closure_eval");
+}
+
 // Calls the closure `closure_bits`, whose evaluator returns kind `K`, with its captured values and the
 // `num_args` arguments in `typed_args` (kinds from `args_layout`), and writes the result, converted to
 // `desired_kind`, to `result_slot` as `eco_apply_closure_eval` does. May collect.
@@ -2346,38 +2363,6 @@ void invokeSaturatedTyped(uint64_t closure_bits,
                           uint8_t K,
                           uint8_t desired_kind,
                           void* result_slot);
-
-// Writes the value of the boxed Int, Float or Char `boxed` to `result_slot` as the type `desired_kind`
-// (1 to 3) names. `boxed` must be a heap object (asserted) of the kind `desired_kind` names; that is not
-// checked, the value is read from the word after the header.
-void deliverPrimitiveFromBoxed(HPtr boxed, uint8_t desired_kind, void* result_slot) {
-    void* obj = hpointerToPtr(boxed.toBits());
-    assert(obj && "deliverPrimitiveFromBoxed: cannot un-box null/embedded HPointer");
-    const char* base = static_cast<const char*>(obj) + sizeof(Header);
-    switch (desired_kind) {
-        case 1: { // PK_Int
-            int64_t v;
-            memcpy(&v, base, sizeof(v));
-            *static_cast<int64_t*>(result_slot) = v;
-            break;
-        }
-        case 2: { // PK_Float
-            double f;
-            memcpy(&f, base, sizeof(f));
-            *static_cast<double*>(result_slot) = f;
-            break;
-        }
-        case 3: { // PK_Char
-            uint32_t c;
-            memcpy(&c, base, sizeof(c));
-            *static_cast<uint32_t*>(result_slot) = c;
-            break;
-        }
-        default:
-            assert(false && "deliverPrimitiveFromBoxed: unreachable desired_kind");
-            __builtin_unreachable();
-    }
-}
 
 // The common case of `eco_apply_closure_eval`: the arguments exactly fill the closure, each already has the
 // kind of its slot, and the result needs no conversion that the general path would reject. Calls the
@@ -2431,8 +2416,8 @@ inline bool tryInvokeSaturatedDirect(Closure* closure,
             using FnT = void* (*)(void**);
             HPtr boxed = HPtr::fromBits(reinterpret_cast<uint64_t>(reinterpret_cast<FnT>(eval)(argv)));
             ecoRootRelease(saved_range);
-            if (desired_kind == 0) *static_cast<HPtr*>(result_slot) = boxed;
-            else deliverPrimitiveFromBoxed(boxed, desired_kind, result_slot);
+            if (desired_kind != 0) boxedPrimitiveResultDefect();
+            *static_cast<HPtr*>(result_slot) = boxed;
             return true;
         }
         case 1: {
@@ -2977,11 +2962,8 @@ void invokeSaturatedTyped(uint64_t closure_bits,
             using FnT = void* (*)(void**);
             void* r = reinterpret_cast<FnT>(eval)(combined_args);
             HPtr boxed = HPtr::fromBits(reinterpret_cast<uint64_t>(r));
-            if (desired_kind == 0) {
-                *static_cast<HPtr*>(result_slot) = boxed;
-            } else {
-                deliverPrimitiveFromBoxed(boxed, desired_kind, result_slot);
-            }
+            if (desired_kind != 0) boxedPrimitiveResultDefect();
+            *static_cast<HPtr*>(result_slot) = boxed;
             break;
         }
         case 1: {  // PK_Int (i64)
@@ -4685,55 +4667,38 @@ static inline bool listFirstElem(void* obj, Unboxable& out, uint32_t& kind) {
     return false;
 }
 
-extern "C" int64_t eco_cons_head_i64(HPtr cons) {
-    HPointer hp = cons.toHPointer();
-
-    void* obj = Allocator::resolveFast(hp);
-
+// Returns the first element of the list node `cons`, whose element type is Int, Float or Char. G1
+// (HEAP_046) makes such an element's slot kind that primitive's, so the slot is read raw; compiled list
+// loops read it the same way (`expandListCursorMarker`). A kind-0 slot is a defect: validate builds abort,
+// naming `fn` (plans/eco-span-02-canonical-kinds.md, P4/P5). A node that is not a list cell gives 0.
+static inline Unboxable primitiveListHead(HPtr cons, [[maybe_unused]] const char* fn) {
+    void* obj = Allocator::resolveFast(cons.toHPointer());
     Unboxable head;
     uint32_t kind;
-    if (!listFirstElem(obj, head, kind)) return 0;
-
-    if (kind != 0) {
-        return head.i;
-    } else {
-        void* headObj = Allocator::resolveFast(head.p);
-        return static_cast<ElmInt*>(headObj)->value;
+    if (!listFirstElem(obj, head, kind)) {
+        head.i = 0;
+        return head;
     }
+#if ECO_HEAP_VALIDATE
+    if (kind == 0) {
+        std::fprintf(stderr, "[heap-validate] G1 (HEAP_046): %s read a primitive list head stored boxed\n", fn);
+        std::fflush(stderr);
+        std::abort();
+    }
+#endif
+    return head;
+}
+
+extern "C" int64_t eco_cons_head_i64(HPtr cons) {
+    return primitiveListHead(cons, "eco_cons_head_i64").i;
 }
 
 extern "C" double eco_cons_head_f64(HPtr cons) {
-    HPointer hp = cons.toHPointer();
-
-    void* obj = Allocator::resolveFast(hp);
-
-    Unboxable head;
-    uint32_t kind;
-    if (!listFirstElem(obj, head, kind)) return 0.0;
-
-    if (kind != 0) {
-        return head.f;
-    } else {
-        void* headObj = Allocator::resolveFast(head.p);
-        return static_cast<ElmFloat*>(headObj)->value;
-    }
+    return primitiveListHead(cons, "eco_cons_head_f64").f;
 }
 
 extern "C" uint32_t eco_cons_head_char(HPtr cons) {
-    HPointer hp = cons.toHPointer();
-
-    void* obj = Allocator::resolveFast(hp);
-
-    Unboxable head;
-    uint32_t kind;
-    if (!listFirstElem(obj, head, kind)) return 0;
-
-    if (kind != 0) {
-        return head.c;
-    } else {
-        void* headObj = Allocator::resolveFast(head.p);
-        return static_cast<uint32_t>(static_cast<ElmChar*>(headObj)->value);
-    }
+    return primitiveListHead(cons, "eco_cons_head_char").c;
 }
 
 // Returns the raw word of the first element of the list node `list`, a cons cell or chunk view: an
@@ -4768,6 +4733,272 @@ extern "C" int32_t eco_string_uncons_char(HPtr s) {
 extern "C" HPtr eco_string_uncons_rest(HPtr s) {
     if (isConstantBits(s.bits)) return s;
     return HPtr::fromBits(hpBits(StringOps::unconsRest(Allocator::resolveFast(s.toHPointer()))));
+}
+
+//===----------------------------------------------------------------------===//
+// String spans (plans/eco-span-04-string.md)
+//
+// The helpers a `!eco.span.cursor<string, u8|u16>` is lowered through: a String cursor is a pair of
+// raw pointers into the String's units, rebuilt from the String after every GC point (BFOPS_039),
+// so the data pointer of each flat form is defined once, here.
+//===----------------------------------------------------------------------===//
+
+extern "C" void* eco_string_data(HPtr s) {
+    if (isConstantBits(s.bits)) return nullptr;
+    void* obj = Allocator::resolveFast(s.toHPointer());
+    if (StringOps::isUtf8(obj))
+        return const_cast<u8*>(StringOps::utf8Bytes(obj).first);
+    return const_cast<u16*>(StringOps::singleSegmentView(obj).first);
+}
+
+extern "C" void eco_string_check_width([[maybe_unused]] HPtr s, [[maybe_unused]] int32_t width) {
+    assert((isConstantBits(s.bits) ||
+            (StringOps::isUtf8(Allocator::resolveFast(s.toHPointer())) ? 1 : 2) == width) &&
+           "eco.span.cursor: the String is not of the cursor's width (plans/eco-span-04 D1)");
+}
+
+namespace {
+
+/**
+ * One thread's last rope flattened by `eco_string_flat` and its flat copy, both kept current across
+ * collections by a root scanner (and so both kept alive until replaced). elm/parser passes the same
+ * source String to its kernels at every step, so without this a rope source would be copied once
+ * per step.
+ */
+struct FlatCache {
+    uint64_t rope = 0;
+    uint64_t flat = 0;
+    bool registered = false;
+    uint64_t generation = 0;
+};
+
+FlatCache& flatCache() {
+    static thread_local FlatCache c;
+    const uint64_t gen = Allocator::instance().heapGeneration();
+    if (!c.registered || c.generation != gen) {
+        c.registered = true;
+        c.generation = gen;
+        c.rope = 0;
+        c.flat = 0;
+        FlatCache* cp = &c;
+        Allocator::instance().getRootSet().addExternalRootScanner(
+            [cp](RootSet::EvacuateFn evac) {
+                if (cp->rope != 0) evac(cp->rope);
+                if (cp->flat != 0) evac(cp->flat);
+            }, "string-flat-cache");
+    }
+    return c;
+}
+
+} // namespace
+
+extern "C" HPtr eco_string_flat(HPtr s) {
+    if (isConstantBits(s.bits)) return s;
+    HPointer hp = s.toHPointer();
+    if (!StringOps::isRope(Allocator::resolveFast(hp))) return s;
+    FlatCache& cache = flatCache();
+    if (cache.rope == s.bits && cache.flat != 0) return HPtr::fromBits(cache.flat);
+    uint64_t flat;
+    if (Allocator::instance().getConfig().utf8_strings_enabled &&
+        StringOps::allUnitsAscii(Allocator::resolveFast(hp))) {
+        // An all-ASCII rope flattens to a UTF-8 form: half the bytes of a UTF-16 copy, and walked by a
+        // template's u8 body. The rope is rooted across the allocation and read after it.
+        const u32 n = static_cast<Header*>(Allocator::resolveFast(hp))->size;
+        StringOps::AsciiOut out;
+        {
+            Elm::StackRootGuard guard(&hp);
+            out = StringOps::allocAsciiOut(n);
+        }
+        u32 written = 0;
+        StringOps::forEachSegmentEx(
+            Allocator::resolveFast(hp),
+            [&](const u16* p, u32 k) {
+                for (u32 i = 0; i < k; ++i) out.dst[written + i] = static_cast<u8>(p[i]);
+                written += k;
+            },
+            [&](const u8* p, u32 k) {
+                std::memcpy(out.dst + written, p, k);
+                written += k;
+            });
+        flat = hpBits(StringOps::finishAsciiOut(out));
+    } else {
+        // flattenToLeaf copies the units out before it allocates, so `s` need not be rooted here.
+        flat = hpBits(StringOps::flattenToLeaf(hp));
+    }
+    cache.rope = s.bits;
+    cache.flat = flat;
+    return HPtr::fromBits(flat);
+}
+
+extern "C" HPtr eco_string_extract(HPtr s, int64_t start, int64_t n) {
+    if (n <= 0 || isConstantBits(s.bits)) return HPtr::fromBits(hpBits(alloc::emptyString()));
+    return HPtr::fromBits(hpBits(StringOps::sliceCopy(Allocator::resolveFast(s.toHPointer()), start, n)));
+}
+
+extern "C" HPtr eco_string_view(HPtr s, int64_t start, int64_t n) {
+    if (n <= 0 || isConstantBits(s.bits)) return HPtr::fromBits(hpBits(alloc::emptyString()));
+    return HPtr::fromBits(hpBits(StringOps::sliceShare(Allocator::resolveFast(s.toHPointer()), start, n)));
+}
+
+extern "C" HPtr eco_string_builder_alloc(int64_t n, int32_t width) {
+    assert(n >= 0 && n <= static_cast<int64_t>(UINT32_MAX) && "eco_string_builder_alloc: bad length");
+    if (n == 0) return HPtr::fromBits(hpBits(alloc::emptyString()));
+    if (width == 1 && Allocator::instance().getConfig().utf8_strings_enabled) {
+        // A large one is a UTF-8 view over a pinned byte body, made now so the String is final;
+        // the cursor writes through `eco_string_data` into the body. A final UTF-8 form must be all
+        // ASCII from the start (HEAP_032), and neither the nursery (per-site zeroing; 0xD8 poison under
+        // ECO_HEAP_VALIDATE) nor a large body is zeroed, so the blank bytes are set to 0 here.
+        StringOps::AsciiOut out = StringOps::allocAsciiOut(static_cast<size_t>(n));
+        std::memset(out.dst, 0, static_cast<size_t>(n));
+        return HPtr::fromBits(hpBits(StringOps::finishAsciiOut(out)));
+    }
+    return HPtr::fromBits(hpBits(alloc::allocStringBlank(static_cast<size_t>(n)).hp));
+}
+
+namespace {
+
+/**
+ * One thread's String unit scratch: the UTF-16 units pushed since the oldest open mark. It holds no
+ * pointers, so it needs no root scanner; it is emptied when the heap is reset.
+ */
+struct StringScratch {
+    std::vector<u16> units;
+    uint64_t generation = ~uint64_t(0);
+};
+
+StringScratch& stringScratch() {
+    static thread_local StringScratch s;
+    return s;
+}
+
+} // namespace
+
+namespace {
+
+/**
+ * One thread's stack of rope leaves for the String templates (plans/eco-span-04, rope follow-up): the
+ * flat Strings of the ropes being walked, each rope's leaves in order above a mark. Its entries are
+ * HPointer words kept current across collections by a root scanner, so a template's callback may
+ * collect while the leaves it has not reached yet wait here.
+ */
+struct LeafStack {
+    std::vector<uint64_t> leaves;
+    bool registered = false;
+    uint64_t generation = 0;
+};
+
+LeafStack& leafStack() {
+    static thread_local LeafStack s;
+    const uint64_t gen = Allocator::instance().heapGeneration();
+    if (!s.registered || s.generation != gen) {
+        s.registered = true;
+        s.generation = gen;
+        s.leaves.clear();
+        s.leaves.reserve(256);
+        LeafStack* sp = &s;
+        Allocator::instance().getRootSet().addExternalRootScanner(
+            [sp](RootSet::EvacuateFn evac) {
+                for (uint64_t& w : sp->leaves)
+                    if (w != 0) evac(w);
+            }, "string-leaf-stack");
+    }
+    return s;
+}
+
+} // namespace
+
+extern "C" int64_t eco_string_leaves_mark(void) {
+    return static_cast<int64_t>(leafStack().leaves.size());
+}
+
+extern "C" int64_t eco_string_leaves_push(HPtr s) {
+    LeafStack& st = leafStack();
+    if (isConstantBits(s.bits)) return 0;
+    const size_t before = st.leaves.size();
+    // An in-order walk with an explicit stack of rope nodes (a tall rope cannot overflow the C stack).
+    // Nothing here allocates on the heap, so the node pointers stay valid during the walk.
+    std::vector<void*> pending;
+    pending.push_back(Allocator::resolveFast(s.toHPointer()));
+    while (!pending.empty()) {
+        void* obj = pending.back();
+        pending.pop_back();
+        if (!obj) continue;
+        Header* h = static_cast<Header*>(obj);
+        if (h->tag == Tag_StringRope) {
+            ElmStringRope* r = static_cast<ElmStringRope*>(obj);
+            // Right first, so the left child is visited first.
+            if (!alloc::isEmbeddedConstant(r->right)) pending.push_back(Allocator::resolveFast(r->right));
+            if (!alloc::isEmbeddedConstant(r->left)) pending.push_back(Allocator::resolveFast(r->left));
+            continue;
+        }
+        if (h->size == 0) continue;
+        st.leaves.push_back(hpBits(Allocator::instance().wrap(obj)));
+    }
+    return static_cast<int64_t>(st.leaves.size() - before);
+}
+
+extern "C" HPtr eco_string_leaf_at(int64_t mark, int64_t i) {
+    LeafStack& st = leafStack();
+    assert(mark >= 0 && i >= 0 && static_cast<size_t>(mark + i) < st.leaves.size() &&
+           "eco_string_leaf_at: out of range");
+    return HPtr::fromBits(st.leaves[static_cast<size_t>(mark + i)]);
+}
+
+extern "C" void eco_string_leaves_pop(int64_t mark) {
+    LeafStack& st = leafStack();
+    assert(mark >= 0 && static_cast<size_t>(mark) <= st.leaves.size() && "eco_string_leaves_pop: bad mark");
+    st.leaves.resize(static_cast<size_t>(mark));
+}
+
+extern "C" int64_t eco_string_scratch_mark(void) {
+    StringScratch& s = stringScratch();
+    const uint64_t gen = Allocator::instance().heapGeneration();
+    if (s.generation != gen) {
+        s.generation = gen;
+        s.units.clear();
+        s.units.reserve(4096);
+    }
+    return static_cast<int64_t>(s.units.size());
+}
+
+extern "C" void eco_string_scratch_push_cp(int64_t cp) {
+    std::vector<u16>& u = stringScratch().units;
+    const uint32_t c = static_cast<uint32_t>(cp);
+    if (c >= 0x10000) {
+        const uint32_t v = c - 0x10000;
+        u.push_back(static_cast<u16>(0xD800 + (v >> 10)));
+        u.push_back(static_cast<u16>(0xDC00 + (v & 0x3FF)));
+    } else {
+        u.push_back(static_cast<u16>(c));
+    }
+}
+
+extern "C" void eco_string_scratch_push_unit(int64_t unit) {
+    stringScratch().units.push_back(static_cast<u16>(unit));
+}
+
+extern "C" HPtr eco_string_scratch_finish(int64_t mark) {
+    std::vector<u16>& u = stringScratch().units;
+    assert(mark >= 0 && static_cast<size_t>(mark) <= u.size() && "eco_string_scratch_finish: bad mark");
+    const size_t start = static_cast<size_t>(mark);
+    const size_t n = u.size() - start;
+    HPointer result;
+    if (n == 0) {
+        result = alloc::emptyString();
+    } else {
+        u16 acc = 0;
+        for (size_t i = start; i < u.size(); ++i) acc |= u[i];
+        if (acc < 0x80 && Allocator::instance().getConfig().utf8_strings_enabled) {
+            // Copy the bytes out first: the allocation may collect, but the scratch is not on the heap.
+            StringOps::AsciiOut out = StringOps::allocAsciiOut(n);
+            for (size_t i = 0; i < n; ++i) out.dst[i] = static_cast<u8>(u[start + i]);
+            result = StringOps::finishAsciiOut(out);
+        } else {
+            result = alloc::allocString(u.data() + start, n);
+        }
+    }
+    u.resize(start);
+    return HPtr::fromBits(hpBits(result));
 }
 
 extern "C" HPtr eco_list_pos_view(HPtr node, int64_t idx) {
@@ -4839,6 +5070,20 @@ ListScratch& listScratch() {
 
 }  // namespace
 
+// Under ECO_HEAP_VALIDATE, aborts when a scratch entry pushed with kind `entryKind` is about to be stored
+// in a chunk chain of kind `chainKind`: the chain stores every element under one kind (G1, HEAP_046).
+static inline void validateScratchKind([[maybe_unused]] u8 entryKind, [[maybe_unused]] u8 chainKind,
+                                       [[maybe_unused]] const char* where) {
+#if ECO_HEAP_VALIDATE
+    if ((entryKind & 0x3) != (chainKind & 0x3)) {
+        std::fprintf(stderr, "[heap-validate] G1 (HEAP_046): %s: entry of kind %u in a chunk chain of kind %u\n",
+                     where, static_cast<unsigned>(entryKind & 0x3), static_cast<unsigned>(chainKind & 0x3));
+        std::fflush(stderr);
+        std::abort();
+    }
+#endif
+}
+
 extern "C" int64_t eco_scratch_mark(void) {
     return static_cast<int64_t>(listScratchRegistered().bits.size());
 }
@@ -4884,6 +5129,7 @@ extern "C" HPtr eco_scratch_finish_fwd(int64_t mark, HPtr rest,
         for (size_t i = m; i < end; ++i) {
             Unboxable v;
             v.i = static_cast<i64>(s.bits[i]);
+            validateScratchKind(s.kinds[i], k, "eco_scratch_finish_fwd");
             w.put(v);
         }
         alloc::finishChunkChain(head, nn);
@@ -4926,6 +5172,7 @@ extern "C" HPtr eco_scratch_finish(int64_t mark, HPtr next, int64_t kind) {
         for (u32 i = 0; i < nn; ++i) {
             Unboxable v;
             v.i = static_cast<i64>(s.bits[end - 1 - i]);
+            validateScratchKind(s.kinds[end - 1 - i], k, "eco_scratch_finish");
             w.put(v);
         }
         alloc::finishChunkChain(head, nn);
@@ -5140,8 +5387,39 @@ extern "C" void eco_array_check_kind([[maybe_unused]] HPtr array_hptr, [[maybe_u
     if (hp.ptr_ind != 0) return;
     [[maybe_unused]] ElmArray* arr = static_cast<ElmArray*>(Allocator::resolveFast(hp));
     assert((arr->length == 0 || (arr->header.unboxed & 0x3) == (intended_kind & 0x3)) &&
-           "eco.array.set: the array is not of the stored value's kind (HEAP_046)");
-    alloc::validateArrayKind(arr, "eco.array.set");
+           "eco.span.cursor: the array is not of the cursor's element kind (HEAP_046)");
+    alloc::validateArrayKind(arr, "eco_array_check_kind");
+}
+
+extern "C" HPtr eco_array_builder_alloc(int64_t capacity, uint32_t kind) {
+    assert(capacity >= 0 && capacity <= static_cast<int64_t>(UINT32_MAX) &&
+           "eco_array_builder_alloc: capacity out of range");
+    HPointer hp = alloc::allocArrayBuilder(static_cast<size_t>(capacity));
+    if (capacity > 0) {
+        auto* arr = static_cast<ElmArray*>(Allocator::resolveFast(hp));
+        arr->header.unboxed = kind & 0x3;
+    }
+    return HPtr::fromHPointer(hp);
+}
+
+extern "C" void eco_array_builder_finish(HPtr array_hptr, int64_t length) {
+    auto* arr = static_cast<ElmArray*>(hpointerToPtr(array_hptr.toBits()));
+    assert(length >= 0 && static_cast<uint64_t>(length) <= arr->header.size &&
+           "eco_array_builder_finish: length exceeds the capacity");
+    arr->length = static_cast<u32>(length);
+    alloc::clear_builder(&arr->header);
+    alloc::validateArrayKind(arr, "eco_array_builder_finish");
+}
+
+extern "C" void eco_array_fill(HPtr array_hptr, int64_t pos, int64_t count, int64_t word) {
+    auto* arr = static_cast<ElmArray*>(hpointerToPtr(array_hptr.toBits()));
+    assert(pos >= 0 && count >= 0 && static_cast<uint64_t>(pos + count) <= arr->header.size &&
+           "eco_array_fill: the fill runs past the capacity");
+    for (int64_t i = 0; i < count; i++)
+        arr->elements[pos + i].i = word;
+    // SPAN_005: a boxed builder's length covers every element written.
+    if ((arr->header.unboxed & 0x3) == 0 && count > 0)
+        arr->length = static_cast<u32>(pos + count);
 }
 
 extern "C" HPtr eco_clone_array(HPtr array_hptr) {

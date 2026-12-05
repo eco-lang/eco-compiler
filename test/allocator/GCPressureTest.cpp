@@ -129,6 +129,7 @@ void assertIntRoot(HPointer& root, i64 expected) {
 Testing::TestCase testNurseryChurnPromotesRootedFraction(
     "Pressure: nursery churn promotes a 10% rooted fraction across many minor GCs",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         // Allocate enough to fill the (256 KiB) semi-space dozens of times.
@@ -183,6 +184,7 @@ Testing::TestCase testNurseryChurnPromotesRootedFraction(
 
 Testing::TestCase testMajorGCTriggersAfterPromotionFloodAllocator(
     "Pressure: heavy promotion drives >=3 major GCs and old-gen growth", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         // Retain ~40% of allocations. With a 256 KiB initial old gen and
@@ -235,6 +237,7 @@ Testing::TestCase testMajorGCTriggersAfterPromotionFloodAllocator(
 Testing::TestCase testOldGenGrowsTowardCapWithoutFailure(
     "Pressure: old gen grows monotonically under promotion without exceeding cap",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         // Retain a large fraction so old-gen committed grows. Each ElmInt
@@ -289,6 +292,7 @@ Testing::TestCase testOldGenGrowsTowardCapWithoutFailure(
 
 Testing::TestCase testCyclicGarbageBetweenGenerations(
     "Pressure: cyclic Tuple2 garbage in old gen is reclaimed by major GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         // Build N pairs of mutually-referencing Tuple2 boxes. Each pair is
@@ -361,6 +365,7 @@ Testing::TestCase testCyclicGarbageBetweenGenerations(
 
 Testing::TestCase testEcoAllocChurnSurvivesManyMinorGCs(
     "Pressure: mixed eco_alloc_* churn survives many minor GCs", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         // 5000 allocations across all primitive eco_alloc_* entry points,
@@ -466,6 +471,7 @@ Testing::TestCase testEcoAllocChurnSurvivesManyMinorGCs(
 Testing::TestCase testEcoAllocClosureCapturesSurviveGC(
     "Pressure: eco_alloc_closure captures stay valid across minor and major GCs",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         constexpr uint32_t kCaptures = 4;
@@ -557,6 +563,7 @@ Testing::TestCase testEcoAllocClosureCapturesSurviveGC(
 Testing::TestCase testEcoAllocRecordWithMixedFieldsAfterGC(
     "Pressure: eco_alloc_record with mixed boxed/i64/f64 fields survives GC",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         // Six fields per record. Each slot's kind lives at bits [2i, 2i+1]:
@@ -654,6 +661,7 @@ Testing::TestCase testEcoAllocRecordWithMixedFieldsAfterGC(
 
 Testing::TestCase testEcoAllocStringChurnAndPromotion(
     "Pressure: eco_alloc_string churn at varied sizes survives major GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         constexpr size_t kSizes[] = {1, 8, 64, 256, 768};
@@ -710,6 +718,7 @@ Testing::TestCase testEcoAllocStringChurnAndPromotion(
 
 Testing::TestCase testEcoAllocConsListLongPromotion(
     "Pressure: 5000-element eco_alloc_cons list integrity across GCs", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         constexpr size_t kLen = 5000;
@@ -764,6 +773,7 @@ Testing::TestCase testEcoAllocConsListLongPromotion(
 
 Testing::TestCase testEcoAllocCustomManyConstructors(
     "Pressure: eco_alloc_custom across many constructor tags survives GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         constexpr size_t kCustoms = 600;
@@ -826,6 +836,7 @@ Testing::TestCase testEcoAllocCustomManyConstructors(
 
 Testing::TestCase testOldGenSizeClassChurn(
     "Pressure: old-gen size classes are reused after sweep without growth", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         // Fill old gen with allocations sized to exercise multiple small
@@ -888,6 +899,7 @@ Testing::TestCase testOldGenSizeClassChurn(
 
 Testing::TestCase testLargeObjectPinnedAcrossMajorGC(
     "Pressure: large pinned ByteBuffers don't move across major GCs", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         // Allocate several byte buffers above the large-object threshold
@@ -974,6 +986,7 @@ Testing::TestCase testLargeObjectPinnedAcrossMajorGC(
 
 Testing::TestCase testFragmentationAndCoalescingAfterRepeatedSweeps(
     "Pressure: stripe-pattern free space gets coalesced across major GCs", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         // Phase 1: allocate many records of the same size, every other one
@@ -1046,6 +1059,7 @@ Testing::TestCase testFragmentationAndCoalescingAfterRepeatedSweeps(
 
 Testing::TestCase testMajorGCInitiatedByOccupancyAndAllocFailure(
     "Pressure: major GC runs trigger via occupancy and alloc-failure paths", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         // Scenario A: gradual fill via promotions, with safepoint polls
         // and explicit major GC drives. The threshold-based occupancy
         // trigger requires committing past 75% of the *full* old-gen cap
@@ -1154,6 +1168,7 @@ struct PRNG {
 Testing::TestCase testRandomizedPressureWorkload(
     "Pressure: rapidcheck-driven random eco_alloc_* workload preserves rooted state",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         Testing::rcCheck([](uint64_t seed, uint16_t op_count_raw) {
             auto& alloc = initAllocator(pressureHeapConfig());
             PRNG rng(seed);
@@ -1262,6 +1277,7 @@ Testing::TestCase testRandomizedPressureWorkload(
 
 Testing::TestCase testRetentionRateSweep(
     "Pressure: retention-rate sweep verifies survival semantics", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         const std::vector<int> percentages = {1, 10, 50, 90};
 
         for (int pct : percentages) {
@@ -1311,6 +1327,7 @@ Testing::TestCase testRetentionRateSweep(
 
 Testing::TestCase testStackRootRangeUnderPressure(
     "Pressure: stack-range HPointers are updated by GC under heavy churn", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         // 32 stack-resident HPointers; force at least 5 minor GCs while
@@ -1362,6 +1379,7 @@ Testing::TestCase testStackRootRangeUnderPressure(
 Testing::TestCase testPanicSweepDrivesAllocationToCompletion(
     "Pressure: panic sweep finishes pending sweep work when growth is impossible",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
         auto* heap = AllocatorTestAccess::getThreadHeap(alloc);
         GCP_ASSERT(heap != nullptr);
@@ -1422,6 +1440,7 @@ Testing::TestCase testPanicSweepDrivesAllocationToCompletion(
 
 Testing::TestCase testSafepointPollingDrainsPressure(
     "Pressure: shouldCollectAtSafepoint+collectAtSafepoint drains nursery", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(pressureHeapConfig());
 
         const uint64_t before = minorGCCount();

@@ -200,8 +200,8 @@ static uint8_t callUnaryMapClosureTyped(HPointer closureHP, uint64_t elem, uint8
 // The DirectCall fast path of initialize, map and indexedMap (DirectCall.hpp): one closure called once
 // per element, with its kinds read once. Returns whether the results of `dc` can be stored as
 // `wantedKind` asks, and the kind each is stored in, in `storeKind`: the closure's own result kind
-// for `JsArray::kKeepElementKind`, otherwise `wantedKind`, from a result in that kind or boxed (then
-// unboxed). Any other combination takes the general path.
+// for `JsArray::kKeepElementKind`, otherwise `wantedKind`, from a result in that kind or boxed (a
+// defect, which `directResultToSlot` aborts on). Any other combination takes the general path.
 static bool directResultFits(const Elm::DirectCall& dc, int wantedKind, uint8_t& storeKind) {
     const uint32_t rk = dc.resultKind();
     if (wantedKind == JsArray::kKeepElementKind) {
@@ -216,9 +216,10 @@ static bool directResultFits(const Elm::DirectCall& dc, int wantedKind, uint8_t&
 }
 
 // Writes the result word `word` of a DirectCall whose result kind is `rk` to `*slot` in kind
-// `storeKind` (`directResultFits`), unboxing a boxed result into a primitive `storeKind`.
+// `storeKind` (`directResultFits`). A boxed result where `storeKind` is a primitive is a defect: a
+// closure has the kinds of its Elm type (REP_CLOSURE_003).
 static void directResultToSlot(ResultSlot* slot, uint64_t word, uint32_t rk, uint8_t storeKind) {
-    if (rk == 0 && storeKind != 0) word = Elm::DirectCall::unbox(word, storeKind);
+    if (rk == 0 && storeKind != 0) canonicalKindDefect("a closure returned an Int, Float or Char boxed", "JsArray");
     switch (storeKind) {
         case 0: slot->p = Elm::HPtr::fromBits(word); break;
         case 1: slot->i = static_cast<int64_t>(word); break;

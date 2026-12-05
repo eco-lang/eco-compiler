@@ -621,9 +621,11 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
                         if (isa<eco::ValueType>(t)) return false;
                     return true;
                 });
+            // A yield of an eco.value or of a span cursor (an scf.while iter_arg the
+            // structural conversion has turned into its LLVM struct) must be rewritten.
             bodyTarget.addDynamicallyLegalOp<scf::YieldOp>([](scf::YieldOp op) {
                 for (Value operand : op.getOperands())
-                    if (isa<eco::ValueType>(operand.getType())) return false;
+                    if (isa<eco::ValueType, eco::SpanCursorType>(operand.getType())) return false;
                 return true;
             });
             populateSCFToControlFlowConversionPatterns(bodyPatterns);

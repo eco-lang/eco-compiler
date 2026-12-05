@@ -43,7 +43,7 @@ std::vector<i64> intsOf(HPointer list) {
 
 } // namespace
 
-static void test_chunk_cursor_roundtrip() {
+static void test_chunk_cursor_roundtrip() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("cursor yields a chunk's elements in order", []() {
         initAllocator();
         auto vals = *rc::gen::suchThat(
@@ -54,7 +54,7 @@ static void test_chunk_cursor_roundtrip() {
     });
 }
 
-static void test_mixed_spine_cursor() {
+static void test_mixed_spine_cursor() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("cells consed onto a chunk iterate in order", []() {
         initAllocator();
         auto chunkVals = *rc::gen::suchThat(
@@ -81,7 +81,7 @@ static void test_mixed_spine_cursor() {
     });
 }
 
-static void test_multi_chunk_spine() {
+static void test_multi_chunk_spine() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("view chaining via next preserves order and len invariant", []() {
         initAllocator();
         auto a = *rc::gen::suchThat(
@@ -110,7 +110,7 @@ static void test_multi_chunk_spine() {
     });
 }
 
-static void test_boxed_chunk_gc_survival() {
+static void test_boxed_chunk_gc_survival() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("boxed-element chunks survive minor GC and promotion", []() {
         auto& alloc_ = initAllocator();
         auto vals = *rc::gen::suchThat(
@@ -155,7 +155,7 @@ static void test_boxed_chunk_gc_survival() {
     });
 }
 
-static void test_unboxed_chunk_gc_survival() {
+static void test_unboxed_chunk_gc_survival() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("unboxed-element chunks survive minor GC unscanned", []() {
         auto& alloc_ = initAllocator();
         auto vals = *rc::gen::suchThat(
@@ -176,7 +176,7 @@ static void test_unboxed_chunk_gc_survival() {
     });
 }
 
-static void test_over_cap_chain() {
+static void test_over_cap_chain() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("over-cap batches build multi-backing chains (§6 L2)", []() {
         initAllocator();
         bool savedFlag = eco_g_list_chunks;
@@ -222,7 +222,7 @@ static void test_over_cap_chain() {
     });
 }
 
-static void test_over_cap_reversed_and_scratch() {
+static void test_over_cap_reversed_and_scratch() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("reversed chain fills and scratch finish agree (§6 L2)", []() {
         initAllocator();
         bool savedFlag = eco_g_list_chunks;
@@ -261,7 +261,7 @@ static void test_over_cap_reversed_and_scratch() {
 // finished list holds stale (forwarded) from-space pointers. Found by the
 // RootStackJsonLargeListTest E2E pin, whose forked child inherited a
 // registration made before the harness reset the heap.
-static void test_scratch_survives_heap_reset() {
+static void test_scratch_survives_heap_reset() { G1SyntheticHeapScope g1Synthetic;
     auto& first = initAllocator();
     (void)first;
     // Register the scanner against the first heap.
@@ -292,7 +292,7 @@ static void test_scratch_survives_heap_reset() {
     TEST_ASSERT(i == n);
 }
 
-static void test_backward_cursor_foldr() {
+static void test_backward_cursor_foldr() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("backward cursor folds mixed over-cap spines right-to-left",
               []() {
         initAllocator();

@@ -448,6 +448,18 @@ HPointer toHex(void* buf);
 HPointer fromHex(void* str);
 
 } // namespace BytesOps
+
+// Decodes the `length` bytes at `offset` in the Bytes value `bytes` (flat, large or a slice) as strict
+// UTF-8 into `out` and returns true, or returns false when they are not valid UTF-8. `length` 0 gives the
+// empty-String constant. When UTF-8 Strings are enabled, all-ASCII input becomes a UTF-8 String with no
+// transcode: a view over the source for at least `utf8_view_min_len` bytes, otherwise a UTF-8 leaf with
+// a hash slot (HEAP_088); other input is transcoded to a UTF-16 String. A GC point when `length` is not
+// 0; `bytes` is rooted across the allocation.
+//
+// The caller checks the bounds: `bytes` must hold at least `offset + length` bytes. Used by the Bytes
+// kernel's `read_string` and by `elm_utf8_decode`, the fused decoders' helper.
+bool decodeUtf8Bytes(HPointer bytes, u32 offset, u32 length, HPointer& out);
+
 } // namespace Elm
 
 #endif // ECO_BYTES_OPS_H

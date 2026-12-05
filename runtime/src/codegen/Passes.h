@@ -76,6 +76,16 @@ std::unique_ptr<mlir::Pass> createEcoControlFlowToSCFPass();
 // some function carries the `eco.list_chunks` attribute.
 std::unique_ptr<mlir::Pass> createEcoListTemplatePass();
 
+// Expands the JsArray callback ops (eco.array.map, indexed_map, initialize, foldl, foldr) into span loops
+// (plans/eco-span-03-jsarray.md). Runs right after EcoListTemplate.
+std::unique_ptr<mlir::Pass> createEcoSpanTemplatePass();
+
+// The early GC-freedom census (plans/eco-span-03-jsarray.md P4, design_docs/span-fusion.md §3.8 option A),
+// measurement only and active only with ECO_GCFREE_CENSUS: the first records eco-op verdicts before
+// EcoSpanTemplate, the second compares them with EcoGcFreePropagation's stamps and prints the result.
+std::unique_ptr<mlir::Pass> createEcoEarlyGcFreeCensusPass();
+std::unique_ptr<mlir::Pass> createEcoEarlyGcFreeCensusReportPass();
+
 // Creates a pass that rewrites list-walking scf.while loops to step a non-allocating (node, index) cursor. It runs on
 // LLVM-dialect bodies after the pass from createEcoToLLVMPass and before the one from createEcoTailConversionsPass.
 // It does nothing unless the module declares `__eco_list_tail_inline`.
@@ -91,7 +101,7 @@ std::unique_ptr<mlir::Pass> createEcoFoldProjectPass();
 
 // Creates a pass that copies `eco.gc_leaf` from a kernel func.func declaration (one also marked `is_kernel`) onto
 // each direct, non-musttail eco.call of it, as the call-local unit attribute `eco.callee_gc_leaf`. The attribute
-// records that the callee cannot run a GC; the pass from createBFToLLVMPass reads it. The pass stamps nothing when
+// records that the callee cannot run a GC; the pass from createSpanToLLVMPass reads it. The pass stamps nothing when
 // `ECO_KERNEL_GCLEAF=0` or `ECO_GCLEAF_MARK=0`. It must run after every pass that can add a kernel declaration or
 // a kernel call site, and before the pass from createEcoGCPreparePass.
 std::unique_ptr<mlir::Pass> createEcoMarkGCLeafCallsPass();
@@ -115,17 +125,17 @@ std::unique_ptr<mlir::Pass> createEcoGCLivenessAuditPass();
 std::unique_ptr<mlir::Pass> createEcoToLLVMPass();
 
 // Creates a pass that inserts a call to `eco_validate_nursery_hptr_bits` in front of each LLVM store tagged
-// `eco.boxed_slot` (the boxed-field stores of eco.array.set and fresh-object construct lowering). A store of a stale
+// `eco.boxed_slot` (the boxed slot stores of eco.span.store / write and fresh-object construct lowering). A store of a stale
 // nursery HPointer from compiled Elm then fails at the store, not at a later read. It runs after the pass from
 // createEcoToLLVMPass, and does nothing unless built with ECO_LOWERING_VALIDATION.
 std::unique_ptr<mlir::Pass> createEcoBoxedStoreVerifyPass();
 
-// ========== eco.bf (BytesFusion) Lowering ==========
+// ========== Span (BytesFusion) Lowering ==========
 
-// Creates the pass that lowers the eco.bf ops to the LLVM dialect. An !eco.bf.cursor becomes an LLVM struct of two
-// pointers, and eco.bf.alloc, eco.bf.cursor.init and eco.bf.write.* become runtime helper calls and inline LLVM ops. A cursor
-// live across an op that may run a GC is first re-derived from its buffer.
-std::unique_ptr<mlir::Pass> createBFToLLVMPass();
+// Creates the pass that lowers the span ops (eco.span.*, eco.string.utf8_* and eco.bytes.encoder_*) to the LLVM dialect.
+// An !eco.span.cursor<u8> becomes an LLVM struct of two pointers, and the ops become runtime helper calls and inline
+// LLVM ops. A cursor live across an op that may run a GC is first re-derived from its buffer (BFOPS_039).
+std::unique_ptr<mlir::Pass> createSpanToLLVMPass();
 
 // ========== Tail Conversions (post-EcoToLLVM) ==========
 

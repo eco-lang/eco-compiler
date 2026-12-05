@@ -206,6 +206,7 @@ bool childAborts(uint32_t k, const std::function<void(Allocator&)>& arm) {
 Testing::TestCase testAgeOracleLegacy(
     "threaded-gc-07b: E1: region promotion_age k tenures what legacy promotion_age k promotes (k 1-3; 1, 4 workers)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         for (uint32_t k : {1u, 2u, 3u}) {
             for (uint32_t n : {1u, 4u}) {
@@ -232,6 +233,7 @@ Testing::TestCase testAgeOracleLegacy(
 Testing::TestCase testAgeLifetime(
     "threaded-gc-07b: an object live through j minors after its first copy is tenured iff j >= k",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (uint32_t k : {1u, 2u, 3u}) {
             for (uint32_t j = 0; j <= 4; ++j) {
                 auto& a = initAllocator(ageConfig(1, k));
@@ -255,6 +257,7 @@ Testing::TestCase testAgeLifetime(
 Testing::TestCase testAgeNoNepotismAndZap(
     "threaded-gc-07b: a dead ageing holder does not tenure its target; the merge zaps it; a live one does",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (bool keep : {false, true}) {
             auto& a = initAllocator(ageConfig(1, 3));
             RegionState& R = regionOf(a);
@@ -300,6 +303,7 @@ Testing::TestCase testAgeNoNepotismAndZap(
 Testing::TestCase testAgeHealThroughMark(
     "threaded-gc-07b: a live ageing holder's slot names the tenured copy after the merge (k = 3)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(ageConfig(1, 3));
         HPointer x = alloc::allocInt(4242);
         HPointer h = alloc::listNil();
@@ -333,6 +337,7 @@ Testing::TestCase testAgeHealThroughMark(
 Testing::TestCase testAgeYoungLarge(
     "threaded-gc-07b: a YLOS object ages with its generation: promoted in place if live at k, freed if not",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (bool keep : {true, false}) {
             auto& a = initAllocator(ageConfig(1, 3));
             OldGenSpace& og = oldgenOf(a);
@@ -376,6 +381,7 @@ Testing::TestCase testAgeYoungLarge(
 Testing::TestCase testAgeModesAgree(
     "threaded-gc-07b: at k = 2, 3 mode 2 (with forced stops) reproduces mode 1: every counter and placement",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         for (uint32_t k : {2u, 3u}) {
             const Run m1 = runInChild(ageConfig(1, k, 1, 1), 71, 200, 25);
@@ -398,6 +404,7 @@ Testing::TestCase testAgeModesAgree(
 Testing::TestCase testAgeLateHelpParallel(
     "threaded-gc-07b: a slowed ageing job is finished by help on 4 workers (the mark too); objects equal",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         const Run m1 = runScript(ageConfig(1, 2, 1, 1), 81, 120, 25);
         const Run slow = runScript(ageConfig(1, 2, 1, 2, 4), 81, 120, 25, 0, 20);
         if (!(slow.checksum == m1.checksum && slow.promoted == m1.promoted &&
@@ -416,6 +423,7 @@ Testing::TestCase testAgeLateHelpParallel(
 Testing::TestCase testAgeNegativeControls(
     "threaded-gc-07b: a skipped zap (TV2Y) is caught; the unbroken control survives",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         TEST_ASSERT(!childAborts(2, [](Allocator&) {}));
         TEST_ASSERT(!childAborts(3, [](Allocator&) {}));

@@ -675,6 +675,19 @@ HPointer join(void* sep, HPointer stringList);
 // both children when the range spans them. A GC point.
 HPointer slice(void* str, i64 start, i64 end);
 
+// Returns the `n` units of `str` from unit `start`, which must lie inside it, always copied, whatever
+// the tiny limit: formed as `slice` copies a short range (a UTF-8 leaf when the units are ASCII and
+// UTF-8 Strings are enabled, else a UTF-16 String). The Empty constant for `n == 0`, and `str` itself
+// for the whole of it (a String is immutable, so that is a copy as far as anything can tell). For
+// `eco.span.extract` on a String (plans/eco-span-04 D4). A GC point.
+HPointer sliceCopy(void* str, i64 start, i64 n);
+
+// Returns the `n` units of `str` from unit `start`, which must lie inside it, always sharing its
+// storage, whatever the tiny limit: formed as `slice` shares a long range (a slice or UTF-8 view of
+// the root base; for a rope, the shared slices of its children). For `eco.span.view`
+// (plans/eco-span-04 D4). A GC point.
+HPointer sliceShare(void* str, i64 start, i64 n);
+
 // Returns the first `n` units of `str`, or the Empty constant when `n` is not positive. Formed as
 // by `slice`.
 inline HPointer left(void* str, i64 n) {

@@ -40,8 +40,11 @@ files. n-queens counts the solutions of the n-queens puzzle.
 
 import Adler32
 import ArrayBuild
+import ArrayCallbacks
 import Base64
 import BinaryFormat
+import CallbackShapes
+import KernelInline
 import BinaryTrees
 import Brainfuck
 import BytesCodec
@@ -82,6 +85,7 @@ import ListFilter
 import ListFold
 import ListMap
 import ListOrigin
+import ListSpans
 import Lru
 import Mandelbrot
 import MatMul
@@ -113,6 +117,7 @@ import StringCallbacks
 import StringCompare
 import StringInPlace
 import StringSearch
+import StringSpans
 import Sudoku
 import System
 import Task exposing (Task)
@@ -217,6 +222,15 @@ portableWorkloads =
     , Workload "json-encode" "Encode.encode 0 and 4 of size nested objects" JsonEncode.bench 7000 7000 Nothing
     , Workload "csv-parser" "elm/parser CSV: size documents of 400 rows" CsvParser.bench 340 340 Nothing
     , Workload "lexer" "elm/parser lexer: size documents of 600 tokens" Lexer.bench 125 125 Nothing
+    , Workload "list-indexed-map" "List.indexedMap over 20,000 Ints, a chunked list and a cons spine alternately, size rounds" ListSpans.benchIndexedMap 250 250 Nothing
+    , Workload "list-filter-map" "List.filterMap keeping a third of 20,000 Ints, chunked and cons spines alternately, size rounds" ListSpans.benchFilterMap 500 500 Nothing
+    , Workload "list-foldr" "List.foldr with an order-dependent step over 20,000 Ints, chunked and cons spines alternately, size rounds" ListSpans.benchFoldr 800 800 Nothing
+    , Workload "list-append" "++ of a 20,000-Int chunked list and a 20,000-Int cons spine, both orders, summed, size rounds" ListSpans.benchAppend 500 500 Nothing
+    , Workload "list-reverse" "List.reverse of 20,000 Ints, chunked and cons spines alternately, size rounds" ListSpans.benchReverse 900 900 Nothing
+    , Workload "list-take-drop" "List.take and drop of half of 20,000 Ints, chunked and cons spines alternately, size rounds" ListSpans.benchTakeDrop 1500 1500 Nothing
+    , Workload "list-length" "List.length of 20,000-Int chunked lists and cons spines, size rounds" ListSpans.benchLength 1400 1400 Nothing
+    , Workload "list-map-cons" "List.map over a 20,000-Int cons spine, summed, size rounds" ListSpans.benchMapCons 500 500 Nothing
+    , Workload "list-short" "1,000 lists of 4-32 Ints mapped, filtered and folded per round, size rounds" ListSpans.benchShort 160 160 Nothing
     , Workload "list-walk-map" "dot product walked size times over a List Float from List.map" ListOrigin.benchMap 160000 160000 Nothing
     , Workload "list-walk-take" "the same over an equal list from List.take" ListOrigin.benchTake 160000 160000 Nothing
     , Workload "bytes-f32-rows" "encode and decode size rows of 384 float32s, a loop per row" BytesRows.benchF32 1000 3200 Nothing
@@ -257,6 +271,15 @@ portableWorkloads =
     , Workload "string-search-rope-tiny-leaves" "String.indexes and contains on a 1 Mi-unit rope of 16,384 64-unit chunks, size rounds" StringSearch.benchRopeTinyLeaves 150 150 Nothing
     , Workload "string-html-scan" "indexes, split, startsWith and contains over a page of 8,000 elements built by ++, size rounds" StringSearch.benchHtmlScan 62 62 Nothing
     , Workload "string-slice-walk" "walk a 256 Ki-unit String by left/dropLeft, slice and uncons, size rounds" StringInPlace.benchSliceWalk 1800 600 Nothing
+    , Workload "string-fold-unicode" "String.foldl and foldr over 400 words, a third non-ASCII, size passes" StringSpans.benchFoldUnicode 2500 2500 Nothing
+    , Workload "string-map-filter" "String.map and filter over 400 words, a third non-ASCII, size passes" StringSpans.benchMapFilter 1000 1000 Nothing
+    , Workload "string-slice-small" "String.slice of 24 units at 674 offsets of a 64 Ki-unit String, size passes" StringSpans.benchSliceSmall 2500 2500 Nothing
+    , Workload "string-slice-large" "String.slice of 600 units at 670 offsets of a 64 Ki-unit String, size passes" StringSpans.benchSliceLarge 2600 2600 Nothing
+    , Workload "string-reverse" "String.reverse of 400 words, a third non-ASCII, size passes" StringSpans.benchReverse 3500 3500 Nothing
+    , Workload "parser-chomp" "elm/parser chompWhile lexing of a 600-token document, size runs" StringSpans.benchParserChomp 600 600 Nothing
+    , Workload "string-fold-cons" "String.foldl (::) [] over a 90 Ki-unit large String, a slice of it and a large ASCII String, size passes" StringSpans.benchFoldCons 70 70 Nothing
+    , Workload "string-rope-thrash-parse" "size short Parser.run symbol checks alternating between two 40 Ki-unit rope sources" StringSpans.benchRopeThrashParse 40000 40000 Nothing
+    , Workload "string-rope-thrash-any" "size String.any calls decided by the first Char, alternating between two 40 Ki-unit ropes" StringSpans.benchRopeThrashAny 50000 50000 Nothing
     , Workload "string-eq-mixed" "== and compare of a 1 Mi-unit text as a rope, UTF-8 and a slice, size rounds" StringInPlace.benchEqMixed 10 110 Nothing    , Workload "dc-string-map-filter" "String.map, filter, any and all over size * 1,000 characters" DirectCallKernels.benchStringMapFilter 3400 7500 Nothing
     , Workload "dc-array-map-int" "Array.initialize, map and indexedMap over size Ints" DirectCallKernels.benchArrayMapInt 1000000 1600000 Nothing
     , Workload "dc-array-map-float" "Array.initialize, map and indexedMap over size Floats" DirectCallKernels.benchArrayMapFloat 1000000 2300000 Nothing
@@ -270,6 +293,27 @@ portableWorkloads =
     , Workload "dc-regex-replace" "Regex.replace with a function over size * 200 words" DirectCallKernels.benchRegexReplace 9000 9000 Nothing
     , Workload "dc-json-list-map5" "decode a 20,000-element list of 5-field objects with map5, size rounds" DirectCallKernels.benchJsonListMap5 18 4 Nothing
     , Workload "dc-json-array-dict" "decode 20,000 pairs with dict (map2 ...) and array (map2 ...), size rounds" DirectCallKernels.benchJsonArrayDict 8 8 Nothing
+    , Workload "array-foldr-int" "Array.foldr with a lambda and with (+), and Array.toList, over size Ints, ten passes" ArrayCallbacks.benchFoldrInt 400000 800000 Nothing
+    , Workload "array-foldl-float" "Array.foldl with a Float accumulator over size Floats, ten passes" ArrayCallbacks.benchFoldlFloat 3500000 2200000 Nothing
+    , Workload "array-foldl-boxed-acc" "Array.foldl with a record accumulator over size Ints, ten passes" ArrayCallbacks.benchFoldlBoxedAcc 1500000 2000000 Nothing
+    , Workload "array-map-string" "Array.map String.length over size Strings, summed, ten passes" ArrayCallbacks.benchMapString 1000000 900000 Nothing
+    , Workload "array-map-char" "Array.map to upper case over an Array Char of size letters, counted, ten passes" ArrayCallbacks.benchMapChar 800000 900000 Nothing
+    , Workload "array-map-captured" "Array.map and indexedMap with capturing lambdas over size Ints, summed, ten passes" ArrayCallbacks.benchMapCaptured 800000 600000 Nothing
+    , Workload "array-map-unknown" "Array.map with each of three functions from a list over size Ints, ten rounds" ArrayCallbacks.benchMapUnknown 1000000 700000 Nothing
+    , Workload "cb-list-accessor" "List.map .v over 20,000 records, cons and chunked spines alternately, summed, size rounds" CallbackShapes.benchListAccessor 900 900 Nothing
+    , Workload "cb-list-any-kernel" "List.any isNaN over 20,000 Floats, none NaN, size rounds" CallbackShapes.benchListAnyKernel 1400 1400 Nothing
+    , Workload "cb-list-filter-pap" "List.filter (String.startsWith p) over 20,000 decimal strings, size rounds" CallbackShapes.benchListFilterPap 450 450 Nothing
+    , Workload "cb-list-map2-kernel" "List.map2 (+) over two 20,000-Int lists, summed, size rounds" CallbackShapes.benchListMap2Kernel 700 700 Nothing
+    , Workload "cb-array-filter-kernel" "Array.filter isInfinite over 20,000 Floats, size rounds" CallbackShapes.benchArrayFilterKernel 1800 1800 Nothing
+    , Workload "cb-string-map-kernel" "String.map Char.toUpper over 20,000 letters, size rounds" CallbackShapes.benchStringMapKernel 800 800 Nothing
+    , Workload "cb-string-filter-char" "String.filter ((/=) sep) over 20,000 characters, sep a Char variable, size rounds" CallbackShapes.benchStringFilterCharPap 1000 1000 Nothing
+    , Workload "cb-bytes-map-lambda" "two fused one-byte decodes with capturing map lambdas, size rounds" CallbackShapes.benchBytesMapLambda 10000000 10000000 Nothing
+    , Workload "ki-compare-list" "size updates of a Dict keyed by three-Int lists, every comparison compare on two lists" KernelInline.benchCompareList 200000 200000 Nothing
+    , Workload "ki-starts-with" "String.startsWith and String.endsWith over 20,000 ASCII and UTF-16 names, size rounds" KernelInline.benchStartsWith 60 60 Nothing
+    , Workload "ki-char-case" "Char.toUpper and Char.toLower of 20,000 ASCII letters, size rounds" KernelInline.benchCharCase 1500 1500 Nothing
+    , Workload "ki-string-case" "String.toLower of 20,000 short ASCII words, size rounds" KernelInline.benchStringCase 120 120 Nothing
+    , Workload "ki-string-to-int" "String.toInt of 20,000 decimal Strings and words, size rounds" KernelInline.benchStringToInt 250 250 Nothing
+    , Workload "ki-string-cons" "String.cons and String.fromChar of 20,000 letters on short Strings, size rounds" KernelInline.benchStringCons 120 120 Nothing
     ]
 
 
@@ -308,6 +352,7 @@ ecoOnlyWorkloads =
     , Workload "kv-churn" "seqdict-churn's sliding window on Kv" KvOps.benchChurn 300000 620000 Nothing
     , Workload "kv-update" "seqdict-update's counts with Kv.update" KvOps.benchUpdate 300000 460000 Nothing
     , Workload "kv-intern" "seqdict-intern's hash-consing of type trees with a Kv Ty Ty" KvOps.benchIntern 40000 40000 Nothing
+    , Workload "kv-map-fold" "Kv.map and Kv.foldl over a Kv Int Int of size entries, ten passes" KvOps.benchMapFold 170000 170000 Nothing
     , Workload "hashcons-plain" "size type terms hash-consed twice through a SeqDict PTy PTy table: every lookup hashes the node's whole subtree" HashCons.benchHashConsPlain 100000 100000 Nothing
     , Workload "hashcons-hashed" "the same terms with Hashed children and HashedSet.intern: every node hashes from its children's stored hashes" HashCons.benchHashConsHashed 100000 100000 Nothing
     , Workload "seqdict-structkeys" "size keys (List Int, String) with 50-element lists in a SeqDict, each looked up 20 times: every lookup hashes the list" HashCons.benchStructKeysPlain 20000 20000 Nothing

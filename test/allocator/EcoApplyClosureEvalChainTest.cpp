@@ -309,14 +309,14 @@ void runThreeStage(bool legacy, bool major) {
     }
 }
 
-void test_two_stage_region_minor()       { runTwoStage(false, false); }
-void test_two_stage_region_minor_major() { runTwoStage(false, true); }
-void test_two_stage_legacy_minor()       { runTwoStage(true, false); }
-void test_two_stage_legacy_minor_major() { runTwoStage(true, true); }
-void test_three_stage_region_minor()       { runThreeStage(false, false); }
-void test_three_stage_region_minor_major() { runThreeStage(false, true); }
-void test_three_stage_legacy_minor()       { runThreeStage(true, false); }
-void test_three_stage_legacy_minor_major() { runThreeStage(true, true); }
+void test_two_stage_region_minor()       { G1SyntheticHeapScope g1Synthetic; runTwoStage(false, false); }
+void test_two_stage_region_minor_major() { G1SyntheticHeapScope g1Synthetic; runTwoStage(false, true); }
+void test_two_stage_legacy_minor()       { G1SyntheticHeapScope g1Synthetic; runTwoStage(true, false); }
+void test_two_stage_legacy_minor_major() { G1SyntheticHeapScope g1Synthetic; runTwoStage(true, true); }
+void test_three_stage_region_minor()       { G1SyntheticHeapScope g1Synthetic; runThreeStage(false, false); }
+void test_three_stage_region_minor_major() { G1SyntheticHeapScope g1Synthetic; runThreeStage(false, true); }
+void test_three_stage_legacy_minor()       { G1SyntheticHeapScope g1Synthetic; runThreeStage(true, false); }
+void test_three_stage_legacy_minor_major() { G1SyntheticHeapScope g1Synthetic; runThreeStage(true, true); }
 
 } // namespace
 

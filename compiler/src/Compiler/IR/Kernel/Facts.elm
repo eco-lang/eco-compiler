@@ -801,13 +801,13 @@ rows =
     , ( ( "Elm", "JsArray", "empty" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:192-195"
+            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:463-466"
         }
       )
     , ( ( "Elm", "JsArray", "initializeFromList" )
       , { auditedPure
             | gcAlloc = GcUnbounded
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:457-461 (base export; the ABI variant _Int is :982, same Mono key)"
+            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:649-653 (base export; the ABI variant _Int is :1050, same Mono key)"
         }
       )
 
@@ -871,7 +871,7 @@ rows =
 
             -- Applies the folding function to each element.
             , callsBack = HofYes
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:651-653; foldImpl :576 (final accumulator returned by identity when it stayed boxed, :636-640)"
+            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:773-775; foldImpl :671 (final accumulator returned by identity when it stayed boxed, :759-761)"
         }
       )
     , ( ( "Elm", "JsArray", "foldr" )
@@ -881,7 +881,7 @@ rows =
 
             -- Applies the folding function to each element.
             , callsBack = HofYes
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:655-657; foldImpl :576"
+            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:777-779; foldImpl :671"
         }
       )
     , ( ( "Elm", "JsArray", "map" )
@@ -891,14 +891,14 @@ rows =
 
             -- Applies the mapping function to each element.
             , callsBack = HofYes
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:463"
+            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:655-657"
         }
       )
     , ( ( "Elm", "JsArray", "initialize" )
       , { unaudited
           -- Applies the generating function to each index.
             | callsBack = HofYes
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:422 (base export; the ABI variant _Int is :948, same Mono key)"
+            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:645-647 (base export; the ABI variant _Int is :1046, same Mono key)"
         }
       )
     , ( ( "Elm", "List", "map2" )
@@ -951,7 +951,7 @@ rows =
     , ( ( "Elm", "JsArray", "length" )
       , { unaudited
             | params = [ PBorrowed ]
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:204-208"
+            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:474-478"
         }
       )
     , ( ( "Elm", "JsArray", "unsafeGet" )
@@ -960,7 +960,7 @@ rows =
       , { unaudited
             | params = [ PBorrowed, PBorrowed ]
             , resultAliases = [ 1 ]
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:210-223"
+            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:480-485"
         }
       )
     , ( ( "Elm", "Debug", "toString" )

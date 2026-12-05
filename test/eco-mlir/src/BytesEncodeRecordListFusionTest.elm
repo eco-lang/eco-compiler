@@ -19,14 +19,14 @@ floats), because the body's writes are always primitive; for a record element th
 projected at the element's SSA type, `!eco.value` for a record (REP_BOUNDARY_003 in
 design_docs/invariants.csv).
 
-The CHECK-MLIR line asserts the encoder was fused (a `eco.bf.write.f64` for `value`). The read-back
+The CHECK-MLIR line asserts the encoder was fused (a `eco.span.write_scalar f64` for `value`). The read-back
 is deliberately field by field, so it is not fused.
 
 -}
 
 -- CHECK: width: 34
 -- CHECK: decoded: "count 2: 7 1.5 -3 9; 4294967295 -0.25 32767 255"
--- CHECK-MLIR: eco.bf.write.f64
+-- CHECK-MLIR: eco.span.write_scalar {{.*}} f64(
 
 import Bytes exposing (Bytes, Endianness(..))
 import Bytes.Decode as D

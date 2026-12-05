@@ -65,6 +65,7 @@ std::string writeTempJson(const std::string& body) {
 Testing::TestCase testMinorThreadsConfigParse(
     "threaded-gc-06: gc_minor_threads parses from JSON and env; 0 = auto honours the cap",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig c;
         TEST_ASSERT(c.gc_minor_threads == GC_MINOR_THREADS);
         const std::string p = writeTempJson(
@@ -106,6 +107,7 @@ Testing::TestCase testMinorThreadsConfigParse(
 Testing::TestCase testGangSizedForMinorAndMark(
     "threaded-gc-06: the gang is sized for max(gc_mark_threads, gc_minor_threads)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig cfg = pressureHeapConfig();
         // The allocator reserves its heap at the FIRST initialize of the
         // process; keep every phase-6 test on the same roomy reservation.
@@ -207,6 +209,7 @@ int64_t sumIntList(HPointer l) {
 Testing::TestCase testEngineMatchesSerialObjectCounters(
     "threaded-gc-06: the parallel engine reproduces the serial object counters (1..8 workers)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (uint64_t seed : {11ull, 12ull}) {
             const Counts ref = workloadCounts(0, seed, 80000);
             TEST_ASSERT(ref.parallel == 0);
@@ -234,6 +237,7 @@ Testing::TestCase testEngineMatchesSerialObjectCounters(
 Testing::TestCase testEngineLongListRuns(
     "threaded-gc-06: a 100,000-cell list survives in spine runs (1, 4 workers)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (uint32_t n : {1u, 4u}) {
             auto& a = initMinor(n);
             HPointer l = alloc::listNil();
@@ -260,6 +264,7 @@ Testing::TestCase testEngineLongListRuns(
 Testing::TestCase testEngineSharedTailList(
     "threaded-gc-06: two lists sharing a 1,000-cell tail keep one tail (4 workers)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initMinor(4);
         HPointer tail = alloc::listNil(), l1 = alloc::listNil(), l2 = alloc::listNil();
         a.getRootSet().addRoot(&tail);
@@ -288,6 +293,7 @@ Testing::TestCase testEngineSharedTailList(
 Testing::TestCase testEngineChunkedArray(
     "threaded-gc-06: a 16,000-element boxed array is scanned in chunks (4 workers)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initMinor(4);
         std::vector<HPointer> elems(16000, alloc::listNil());
         HPointer arr = alloc::listNil();
@@ -324,6 +330,7 @@ static std::u16string readU16(HPointer hp) {
 Testing::TestCase testEngineLargeBodies(
     "threaded-gc-06: split-header strings survive and promote in a parallel minor",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initMinor(4);
         std::u16string big(40000, u'x');
         for (size_t i = 0; i < big.size(); i += 97) big[i] = static_cast<char16_t>(u'a' + (i % 26));
@@ -346,6 +353,7 @@ Testing::TestCase testEngineLargeBodies(
 Testing::TestCase testEngineBuilderStaysYoung(
     "threaded-gc-06: a builder object survives parallel minors young (age 0)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initMinor(4);
         HPointer b = alloc::allocArrayBuilder(16);
         a.getRootSet().addRoot(&b);
@@ -363,6 +371,7 @@ Testing::TestCase testEngineBuilderStaysYoung(
 Testing::TestCase testParMinorStealing(
     "threaded-gc-06: a single wide root is shared by stealing (4 workers)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initMinor(4);
         // Whether a helper steals before the initiating worker copies the whole
         // root itself is a scheduling race, not a GC property: the parallel
@@ -415,6 +424,7 @@ Testing::TestCase testParMinorStealing(
 Testing::TestCase testParMinorFallbackSpace(
     "threaded-gc-06: a minor whose survivors could overflow LAB slack runs serially",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig cfg = minorConfig(4);
         cfg.minor_lab_bytes = 256 * 1024;      // 4 x 256 KiB of LABs > a 1 MiB side's slack
         cfg.validate();
@@ -431,6 +441,7 @@ Testing::TestCase testParMinorFallbackSpace(
 Testing::TestCase testParMinorFallbackSmall(
     "threaded-gc-06: below minor_parallel_min_bytes a minor runs serially",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig cfg = minorConfig(4);
         cfg.minor_parallel_min_bytes = 64ULL * 1024 * 1024;
         cfg.validate();
@@ -448,6 +459,7 @@ Testing::TestCase testParMinorFallbackSmall(
 Testing::TestCase testParMinorFillersParse(
     "threaded-gc-06: after a parallel minor the survivor prefix parses and counts object bytes",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initMinor(8);
         minortest::Workload w(a, 256, 99);
         for (int g = 0; g < 20; ++g) {
@@ -469,6 +481,7 @@ Testing::TestCase testParMinorFillersParse(
 Testing::TestCase testParMinorForkChild(
     "threaded-gc-06: a forked child runs parallel minors",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         auto& a = initMinor(4);
         for (int i = 0; i < 50000; ++i) (void)alloc::allocInt(i);
@@ -531,6 +544,7 @@ uint64_t cycleWorkload(uint32_t threads, uint64_t* cycles_out) {
 Testing::TestCase testParMinorDuringCycle(
     "threaded-gc-06: parallel minors under a running concurrent mark cycle keep every value",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         uint64_t cycles = 0;
         const uint64_t ref = cycleWorkload(0, &cycles);
         TEST_ASSERT(cycles >= 5);
@@ -567,6 +581,7 @@ bool childAborts(const std::function<void(Allocator&)>& arm) {
 Testing::TestCase testParMinorNegativeControls(
     "threaded-gc-06: PM1 / PM3 / PM4 fire on a double copy, a missing filler, a kept cursor",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if ECO_HEAP_VALIDATE && !defined(_WIN32)
         TEST_ASSERT(childAborts([](Allocator& a) { nurseryOf(a).test_minor_double_copy_every_ = 997; }));
         TEST_ASSERT(childAborts([](Allocator& a) { nurseryOf(a).test_minor_skip_filler_ = true; }));

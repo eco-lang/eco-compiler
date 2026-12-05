@@ -1,4 +1,4 @@
-module Compiler.IR.Kernel.Intrinsics exposing (Intrinsic(..), Operation(..), CompareKind(..), kernelIntrinsicOn, kernelIntrinsic, kernelFloatConstant)
+module Compiler.IR.Kernel.Intrinsics exposing (Intrinsic(..), Operation(..), CompareKind(..), kernelIntrinsicOn, kernelIntrinsic, kernelFloatConstant, mayCallKernel)
 
 {-| Which kernel calls are _intrinsics_: calls the MLIR back end lowers to an
 inline operation instead of a call to the kernel function.
@@ -20,7 +20,7 @@ also switched by a configuration flag, or needs the operands' SSA types to
 agree with it, `Compiler.GenerateMlir.Expr` applies that test after this
 module has chosen.
 
-@docs Intrinsic, Operation, CompareKind, kernelIntrinsicOn, kernelIntrinsic, kernelFloatConstant
+@docs Intrinsic, Operation, CompareKind, kernelIntrinsicOn, kernelIntrinsic, kernelFloatConstant, mayCallKernel
 
 -}
 
@@ -57,13 +57,15 @@ Bool, as does `FloatClassify` from one Float. `IntToFloat` is `toFloat`;
 
 `CharToInt` and `CharFromInt` are `Char.toCode` and `Char.fromCode`;
 `StringFromInt` and `StringFromFloat` are `String.fromNumber` at Int and Float;
-`StringLength` is `String.length`.
+`StringLength` is `String.length`, `StringSlice` `String.slice` and
+`StringReverse` `String.reverse` (plans/eco-span-04: span sequences).
 
 The `Array` constructors are the `JsArray` kernel functions: `ArrayGet` is
 `unsafeGet`, `ArraySet` is `unsafeSet`, and the others share their names.
 Where one carries `elementMlirType`, it is the ABI type of the array's
-elements, which decides whether a slot is read or written unboxed.
-`ArrayLength`, `ArraySlice` and `ArrayAppendN` do not need it.
+elements, which decides whether a slot is read or written unboxed and, for the
+ones that build an array, the new array's element kind (HEAP_046). Only
+`ArrayLength` does not need it.
 
 `AppendString` and `AppendList` are `++` on two Strings and on two Lists.
 
@@ -74,6 +76,16 @@ tests that number against zero.
 
 `ValueEq` is `==` on two boxed values of the same type, and `BoolEq` is `==`
 on two Bools; with `negate` set, each is `/=` instead.
+
+`CompositeCompare` is `compare` (`op` `"compare"`, giving an `Order`) or `<`,
+`<=`, `>`, `>=` (`op` `"lt"`, `"le"`, `"gt"`, `"ge"`, giving a Bool) on two
+values of the tuple or list type `ty`, whose leaves are Int, Float, Char or
+String (`compositeComparable`). `StringAffix` is `String.startsWith` or, with
+`suffix`, `String.endsWith`; `CharCase` is `Char.toUpper` or, without `upper`,
+`Char.toLower`; `StringCase` is `String.toUpper` or `String.toLower`;
+`StringToInt` is `String.toInt`; and `StringCons` is `String.cons`, with the
+Char and the String. Each is a sequence that handles the common inputs inline
+and calls the kernel for the others (plans/eco-span-06-eta-expand.md, extension).
 
 -}
 type Intrinsic a
@@ -103,19 +115,63 @@ type Operation a
     | StringFromInt a
     | StringFromFloat a
     | StringLength a
+    | StringSlice a a a
+    | StringReverse a
+    | ParserIsAsciiCode a a a
+    | ParserChompBase10 a a
+    | ParserConsumeBase a a a
+    | ParserConsumeBase16 a a
+    | ParserIsSubString a a a a a
     | ArrayGet { elementMlirType : MlirType } a a
     | ArraySet { elementMlirType : MlirType } a a a
     | ArrayLength a
     | ArraySingleton { elementMlirType : MlirType } a
     | ArrayPush { elementMlirType : MlirType } a a
-    | ArraySlice a a a
-    | ArrayAppendN a a a
+    | ArraySlice { elementMlirType : MlirType } a a a
+    | ArrayAppendN { elementMlirType : MlirType } a a a
     | AppendString a a
     | AppendList a a
     | CompareToOrder { kind : CompareKind } a a
     | StringOrderCompare { op : String } a a
     | ValueEq { negate : Bool } a a
     | BoolEq { negate : Bool } a a
+    | CompositeCompare { op : String, ty : Mono.MonoType } a a
+    | StringAffix { suffix : Bool } a a
+    | CharCase { upper : Bool } a
+    | StringCase { upper : Bool } a
+    | StringToInt a
+    | StringCons a a
+
+
+{-| Returns whether `operation` is emitted as a sequence that may still call
+its kernel for the inputs it does not handle inline (for `CompositeCompare`,
+one that may be larger than a call): the operations of the extension of
+plans/eco-span-06-eta-expand.md. A cost model counts these as calls, not as
+one inline operation.
+-}
+mayCallKernel : Operation a -> Bool
+mayCallKernel operation =
+    case operation of
+        CompositeCompare _ _ _ ->
+            True
+
+        StringAffix _ _ _ ->
+            True
+
+        CharCase _ _ ->
+            True
+
+        StringCase _ _ ->
+            True
+
+        StringToInt _ ->
+            True
+
+        StringCons _ _ ->
+            True
+
+        _ ->
+            False
 
 
 {-| The type of the two operands of a `compare` lowered to `CompareToOrder`,
@@ -172,6 +228,9 @@ kernelIntrinsicOn home name args resultType =
 
         "String" ->
             stringIntrinsic name args |> Maybe.map Operation
+
+        "Parser" ->
+            parserIntrinsic name args |> Maybe.map Operation
 
         _ ->
             Nothing
@@ -442,7 +501,9 @@ code-point order (KERN\_008). Two Bools are compared as Bools. Two
 values of the same boxed type (see `boxedComparable`) get `ValueEq`; a type
 variable or a function type gets no intrinsic and stays a kernel call.
 `compare` is an intrinsic for Int, Float, Char and
-String, and ordering for String too; every other boxed key stays a kernel call.
+String, and ordering for String too; `compare` and ordering on a tuple or list
+of those are `CompositeCompare` when `compositeComparable` admits the type;
+every other boxed key stays a kernel call.
 `++` is an intrinsic for two Strings or two Lists, and for any other pair,
 including one with a type-variable operand, stays a kernel call, which chooses
 by the values at run time.
@@ -551,6 +612,21 @@ utilsIntrinsic name args =
         ( "ge", [ ( a, Mono.MString ), ( b, Mono.MString ) ] ) ->
             Just (StringOrderCompare { op = "eco.int.ge" } a b)
 
+        ( "compare", [ ( a, x ), ( b, y ) ] ) ->
+            compositeCompare "compare" x y a b
+
+        ( "lt", [ ( a, x ), ( b, y ) ] ) ->
+            compositeCompare "lt" x y a b
+
+        ( "le", [ ( a, x ), ( b, y ) ] ) ->
+            compositeCompare "le" x y a b
+
+        ( "gt", [ ( a, x ), ( b, y ) ] ) ->
+            compositeCompare "gt" x y a b
+
+        ( "ge", [ ( a, x ), ( b, y ) ] ) ->
+            compositeCompare "ge" x y a b
+
         ( "append", [ ( a, Mono.MString ), ( b, Mono.MString ) ] ) ->
             Just (AppendString a b)
 
@@ -568,8 +644,8 @@ utilsIntrinsic name args =
             Nothing
 
 
-{-| Returns the intrinsic for `Char.toCode` on a Char or `Char.fromCode` on an
-Int.
+{-| Returns the intrinsic for `Char.toCode` on a Char, `Char.fromCode` on an
+Int, and `Char.toUpper` and `Char.toLower` on a Char.
 -}
 charIntrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Maybe (Operation a)
 charIntrinsic name args =
@@ -580,13 +656,21 @@ charIntrinsic name args =
         ( "fromCode", [ ( a, Mono.MInt ) ] ) ->
             Just (CharFromInt a)
 
+        ( "toUpper", [ ( a, Mono.MChar ) ] ) ->
+            Just (CharCase { upper = True } a)
+
+        ( "toLower", [ ( a, Mono.MChar ) ] ) ->
+            Just (CharCase { upper = False } a)
+
         _ ->
             Nothing
 
 
 {-| Returns the intrinsic for a call of the `String` kernel function `name`:
-`fromNumber` at Int or Float, and `length` applied to a String. A reference to
-`length` that is not applied has no argument types and gets none.
+`fromNumber` at Int or Float, `length`, `slice`, `reverse`, `startsWith`,
+`endsWith`, `toUpper`, `toLower`, `toInt` and `cons` applied to Strings (and
+`cons` to a Char). A reference to `length` that is not applied has no argument
+types and gets none.
 -}
 stringIntrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Maybe (Operation a)
 stringIntrinsic name args =
@@ -599,6 +683,125 @@ stringIntrinsic name args =
 
         ( "length", [ ( a, Mono.MString ) ] ) ->
             Just (StringLength a)
+
+        ( "slice", [ ( start, Mono.MInt ), ( end, Mono.MInt ), ( str, Mono.MString ) ] ) ->
+            Just (StringSlice start end str)
+
+        ( "reverse", [ ( str, Mono.MString ) ] ) ->
+            Just (StringReverse str)
+
+        ( "startsWith", [ ( p, Mono.MString ), ( str, Mono.MString ) ] ) ->
+            Just (StringAffix { suffix = False } p str)
+
+        ( "endsWith", [ ( p, Mono.MString ), ( str, Mono.MString ) ] ) ->
+            Just (StringAffix { suffix = True } p str)
+
+        ( "toUpper", [ ( str, Mono.MString ) ] ) ->
+            Just (StringCase { upper = True } str)
+
+        ( "toLower", [ ( str, Mono.MString ) ] ) ->
+            Just (StringCase { upper = False } str)
+
+        ( "toInt", [ ( str, Mono.MString ) ] ) ->
+            Just (StringToInt str)
+
+        ( "cons", [ ( c, Mono.MChar ), ( str, Mono.MString ) ] ) ->
+            Just (StringCons c str)
+
+        _ ->
+            Nothing
+
+
+{-| Returns the intrinsic for elm/parser's kernel `name`: `isAsciiCode`,
+`chompBase10`, `consumeBase`, `consumeBase16` and `isSubString` read a String's
+units and become span sequences (plans/eco-span-04-string.md P5).
+-}
+parserIntrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Maybe (Operation a)
+parserIntrinsic name args =
+    case ( name, args ) of
+        ( "isAsciiCode", [ ( code, Mono.MInt ), ( offset, Mono.MInt ), ( str, Mono.MString ) ] ) ->
+            Just (ParserIsAsciiCode code offset str)
+
+        ( "chompBase10", [ ( offset, Mono.MInt ), ( str, Mono.MString ) ] ) ->
+            Just (ParserChompBase10 offset str)
+
+        ( "consumeBase", [ ( base, Mono.MInt ), ( offset, Mono.MInt ), ( str, Mono.MString ) ] ) ->
+            Just (ParserConsumeBase base offset str)
+
+        ( "consumeBase16", [ ( offset, Mono.MInt ), ( str, Mono.MString ) ] ) ->
+            Just (ParserConsumeBase16 offset str)
+
+        ( "isSubString", [ ( target, Mono.MString ), ( offset, Mono.MInt ), ( row, Mono.MInt ), ( col, Mono.MInt ), ( str, Mono.MString ) ] ) ->
+            Just (ParserIsSubString target offset row col str)
+
+        _ ->
+            Nothing
+
+
+{-| Returns `CompositeCompare` of `op` on `a` and `b` when both have the same
+type and `compositeComparable` admits it.
+-}
+compositeCompare : String -> Mono.MonoType -> Mono.MonoType -> a -> a -> Maybe (Operation a)
+compositeCompare op x y a b =
+    if x == y && compositeComparable x then
+        Just (CompositeCompare { op = op, ty = x } a b)
+
+    else
+        Nothing
+
+
+{-| Returns whether values of type `ty` are compared inline by
+`CompositeCompare`: a tuple or a list whose leaves are Int, Float, Char or
+String, with at most 8 leaves and lists nested at most 2 deep. A type variable
+anywhere rules it out: in a polymorphic kernel forwarder a `List a` may hold
+unboxed elements, which a read at a static kind would misread.
+-}
+compositeComparable : Mono.MonoType -> Bool
+compositeComparable ty =
+    case ( ty, comparableShape ty ) of
+        ( Mono.MTuple _, Just shape ) ->
+            shape.leaves <= 8 && shape.lists <= 2
+
+        ( Mono.MList _, Just shape ) ->
+            shape.leaves <= 8 && shape.lists <= 2
+
+        _ ->
+            False
+
+
+{-| The number of leaves of the comparable type `ty` and how deep its lists
+nest, or `Nothing` when part of it is not Int, Float, Char, String, a tuple or
+a list.
+-}
+comparableShape : Mono.MonoType -> Maybe { leaves : Int, lists : Int }
+comparableShape ty =
+    case ty of
+        Mono.MInt ->
+            Just { leaves = 1, lists = 0 }
+
+        Mono.MFloat ->
+            Just { leaves = 1, lists = 0 }
+
+        Mono.MChar ->
+            Just { leaves = 1, lists = 0 }
+
+        Mono.MString ->
+            Just { leaves = 1, lists = 0 }
+
+        Mono.MTuple shape ->
+            List.foldl
+                (\part acc ->
+                    Maybe.map2
+                        (\p q -> { leaves = p.leaves + q.leaves, lists = max p.lists q.lists })
+                        (comparableShape (Hash.value part))
+                        acc
+                )
+                (Just { leaves = 0, lists = 0 })
+                (Mono.tupleToList shape)
+
+        Mono.MList elt ->
+            comparableShape (Hash.value elt)
+                |> Maybe.map (\s -> { s | lists = s.lists + 1 })
 
         _ ->
             Nothing
@@ -673,11 +876,34 @@ arrayElementType ty =
             Nothing
 
 
+{-| Returns the ABI type of an array element of type `elt`, or `Nothing` when
+`elt` is a type variable other than `number`, whose slot kind is only known at
+run time.
+-}
+knownElementAbi : Mono.MonoType -> Maybe MlirType
+knownElementAbi elt =
+    case elt of
+        Mono.MVar _ Mono.CNumber ->
+            Just (MonoAbi.monoTypeToAbi elt)
+
+        Mono.MVar _ _ ->
+            Nothing
+
+        _ ->
+            Just (MonoAbi.monoTypeToAbi elt)
+
+
 {-| Returns the intrinsic for a call of the `JsArray` kernel function `name`.
 
 The intrinsics that touch an element need its ABI type, because an Int, Float
 or Char element is stored unboxed. `unsafeGet` and `unsafeSet` take it from
 the array argument where they can (see `arrayElementType`).
+
+`singleton`, `push`, `slice` and `appendN` build a new array whose element kind
+compiled code sets from that type (plans/eco-span-03 follow-up 2): they take it
+from the array argument or the result (`push` falls back on its value
+argument), and decline when it is a type variable, leaving the call to the
+kernel, which binds the kind from the elements at run time.
 
 `unsafeGet` declines when the array's element is a type variable. When the
 array's element type cannot be read at all it falls back on the result type,
@@ -691,33 +917,46 @@ jsArrayIntrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Mono.MonoType -> Ma
 jsArrayIntrinsic name args resultType =
     case name of
         "singleton" ->
-            case ( args, arrayElementType resultType ) of
-                ( [ ( value, _ ) ], Just elt ) ->
-                    Just (ArraySingleton { elementMlirType = MonoAbi.monoTypeToAbi elt } value)
+            case ( args, Maybe.andThen knownElementAbi (arrayElementType resultType) ) of
+                ( [ ( value, _ ) ], Just abi ) ->
+                    Just (ArraySingleton { elementMlirType = abi } value)
 
                 _ ->
                     Nothing
 
         "push" ->
             case args of
-                [ ( value, elt ), ( array, _ ) ] ->
-                    Just (ArrayPush { elementMlirType = MonoAbi.monoTypeToAbi elt } value array)
+                [ ( value, valueTy ), ( array, arrayTy ) ] ->
+                    arrayElementType arrayTy
+                        |> Maybe.withDefault valueTy
+                        |> knownElementAbi
+                        |> Maybe.map (\abi -> ArrayPush { elementMlirType = abi } value array)
 
                 _ ->
                     Nothing
 
         "slice" ->
             case args of
-                [ ( start, Mono.MInt ), ( end, Mono.MInt ), ( array, _ ) ] ->
-                    Just (ArraySlice start end array)
+                [ ( start, Mono.MInt ), ( end, Mono.MInt ), ( array, arrayTy ) ] ->
+                    arrayElementType arrayTy
+                        |> Maybe.andThen knownElementAbi
+                        |> Maybe.map (\abi -> ArraySlice { elementMlirType = abi } start end array)
 
                 _ ->
                     Nothing
 
         "appendN" ->
             case args of
-                [ ( n, Mono.MInt ), ( dest, _ ), ( source, _ ) ] ->
-                    Just (ArrayAppendN n dest source)
+                [ ( n, Mono.MInt ), ( dest, destTy ), ( source, sourceTy ) ] ->
+                    (case arrayElementType destTy of
+                        Just elt ->
+                            Just elt
+
+                        Nothing ->
+                            arrayElementType sourceTy
+                    )
+                        |> Maybe.andThen knownElementAbi
+                        |> Maybe.map (\abi -> ArrayAppendN { elementMlirType = abi } n dest source)
 
                 _ ->
                     Nothing

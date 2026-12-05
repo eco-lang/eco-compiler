@@ -28,11 +28,10 @@ where a correct type can be found:
     scope is lowered.
   - A reference to a name in the current `Cycle` is a `VarCycle` typed with the
     name's annotation.
-  - A `Debug` function carries its annotation's generic type.
   - `Char` and `String` literals carry the fixed `Char` and `String` types.
-  - A kernel reference, a number literal and an operator reference carry the
-    type checker's type at the use. The kernel type environment is passed
-    through the lowering functions but never read.
+  - A kernel reference, a `Debug` function, a number literal and an operator
+    reference carry the type checker's type at the use. The kernel type
+    environment is passed through the lowering functions but never read.
 
 Four operators written as operators (a `Can.Binop`) are rewritten rather than
 called. `&&` and `||` become an `If` with a synthesized `Bool` literal, so
@@ -443,9 +442,11 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
         Can.VarCtor opts ctorHome name index _ ->
             Names.registerCtor region ctorHome (A.At region name) index opts tipe tvar
 
-        Can.VarDebug debugHome name (Can.Forall _ debugType) ->
-            -- The annotation's generic type, not the type at this use.
-            Names.registerDebug name debugHome region debugType tvar
+        Can.VarDebug debugHome name _ ->
+            -- The use-site type, as for a kernel: the lambda
+            -- `Compiler.PreMono.TypedDebugValues` builds for a `Debug` value
+            -- takes its types from it (plans/eco-span-02-canonical-kinds.md P7).
+            Names.registerDebug name debugHome region tipe tvar
 
         Can.VarOperator _ opHome name _ ->
             -- Typed at its use site like any other global reference, not with

@@ -20,12 +20,15 @@
 #include "../../elm-kernel-cpp/src/core/String.hpp"
 #include "TestHelpers.hpp"
 #include <rapidcheck.h>
+#include <cstring>
 #include <string>
 #include <algorithm>
 #include <vector>
 
 using namespace Elm;
 using namespace Elm::TestHelpers;
+
+extern "C" Elm::HPtr eco_string_builder_alloc(int64_t n, int32_t width);
 
 // ---------------------------------------------------------------------------
 // Builders
@@ -143,7 +146,7 @@ static std::string genAscii() {
     return *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
 }
 
-static void test_forms_agree_single() {
+static void test_forms_agree_single() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("all UTF-8 forms agree with UTF-16 (single-operand ops)", []() {
         initAllocator();
         std::string s = genAscii();
@@ -155,7 +158,7 @@ static void test_forms_agree_single() {
     });
 }
 
-static void test_large_view_agrees() {
+static void test_large_view_agrees() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("large UTF-8 view agrees with UTF-16", [](){
         initAllocator();
         // Force a Tag_LargeByteHeader backing buffer (> 8 KiB).
@@ -174,7 +177,7 @@ static void test_large_view_agrees() {
 
 static int sign(int x) { return (x > 0) - (x < 0); }
 
-static void test_binary_ops_cross_form() {
+static void test_binary_ops_cross_form() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append/equal/compare/search agree across forms", []() {
         initAllocator();
         std::string a = genAscii();
@@ -226,7 +229,7 @@ static void test_binary_ops_cross_form() {
 
 // Mixed against a non-ASCII UTF-16 operand: equal must be false and compare
 // sign must match UTF-16 code-unit order (ASCII always sorts below >=0x80).
-static void test_mixed_nonascii_operand() {
+static void test_mixed_nonascii_operand() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     // "café" — é is U+00E9 (non-ASCII, stays UTF-16); ASCII twin "cafe".
     std::string asciiStr = "cafe";
@@ -251,7 +254,7 @@ static void test_mixed_nonascii_operand() {
 }
 
 // Astral content: length is 2 UTF-16 units, and it never becomes a UTF-8 form.
-static void test_astral_stays_utf16() {
+static void test_astral_stays_utf16() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     std::string emoji = "\xF0\x9F\x98\x80";  // U+1F600, 4 UTF-8 bytes
     HPointer h = makeU16FromUtf8(emoji);
@@ -265,7 +268,7 @@ static void test_astral_stays_utf16() {
 // Representation checks: which form does each construction path yield?
 // ---------------------------------------------------------------------------
 
-static void test_representation_tags() {
+static void test_representation_tags() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     // Leaf construction yields Tag_StringUtf8Leaf below the large threshold.
     HPointer leaf = makeU8Leaf("hello world");
@@ -292,7 +295,7 @@ static void test_representation_tags() {
 // GC: UTF-8 views over nursery and large buffers survive minor + major GC.
 // ---------------------------------------------------------------------------
 
-static void test_utf8_survives_gc() {
+static void test_utf8_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator(pressureHeapConfig());
 
     std::string small = "the quick brown fox jumps over the lazy dog";
@@ -321,7 +324,7 @@ static void test_utf8_survives_gc() {
 
 // W2: alloc::allocStringFromUTF8 (the kernel ingestion chokepoint) produces a
 // UTF-8 form for ASCII and keeps UTF-16 for non-ASCII / invalid / kill-switch.
-static void test_ingestion_gate() {
+static void test_ingestion_gate() { G1SyntheticHeapScope g1Synthetic;
     {
         auto& alloc = initAllocator();
         // Small ASCII -> inline leaf.
@@ -367,7 +370,7 @@ static bool isU8(HPointer hp) {
     return o != nullptr && StringOps::isUtf8(o);
 }
 
-static void test_conservative_widening() {
+static void test_conservative_widening() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer a = makeU8Leaf("Hello, World foo bar baz qux 123");  // 32 ASCII
     HPointer b = makeU8Leaf("XYZ");
@@ -414,7 +417,7 @@ static void test_conservative_widening() {
 
 // UTF-16 seed elimination (plans/utf16-seed-elimination.md): fromChar, cons,
 // and fromList emit UTF-8 for ASCII content, UTF-16 otherwise.
-static void test_seed_constructors() {
+static void test_seed_constructors() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
     // fromChar: ASCII -> 1-byte UTF-8 leaf; non-ASCII -> UTF-16 leaf.
@@ -526,7 +529,7 @@ static void test_seed_constructors() {
 // C-stack buffer. A varying amount of garbage before each source shifts where
 // the minors fall: with a fixed period every minor can land on the source's
 // allocation and none inside the call.
-static void test_leaf_from_heap_bytes_under_gc() {
+static void test_leaf_from_heap_bytes_under_gc() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator(pressureHeapConfig());
     const u32 lens[] = {1, 31, 128, 256, 257};
     int moved = 0;
@@ -553,7 +556,7 @@ static void test_leaf_from_heap_bytes_under_gc() {
 // UTF-16 leaf, UTF-8 leaf, UTF-8 view, slice, rope, large (>= 8 KiB) — must
 // agree with UTF-16 code-unit order, including prefix-equal pairs around the
 // 8-byte mark and non-ASCII / astral content.
-static void test_compare_split_all_forms() {
+static void test_compare_split_all_forms() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     std::vector<std::u16string> strs = {
         u"", u"a", u"abc", u"abcd", u"abcdefg", u"abcdefgh", u"abcdefghi", u"abcdefgx",
@@ -603,6 +606,33 @@ static void test_compare_split_all_forms() {
     TEST_ASSERT(pairs > 1000);
 }
 
+// eco_string_builder_alloc (eco.span.alloc of a u8 String, plans/eco-span-04) returns a String that is
+// already final, a UTF-8 form, which the template then fills through its cursor. Before the fill it must
+// already be what HEAP_032 allows: its blank bytes are 0. The nursery is not zeroed in bulk (per-site
+// zeroing) and is poisoned with 0xD8 under ECO_HEAP_VALIDATE, so the helper must zero them: the nursery is
+// dirtied with 0xFF bytes and collected first, so the Strings land on dirty memory. Large ones are views
+// over a pinned body.
+static void test_builder_alloc_blank_is_ascii() { G1SyntheticHeapScope g1Synthetic;
+    auto& alloc = initAllocator(pressureHeapConfig());
+    for (int round = 0; round < 4; ++round) {
+        for (int i = 0; i < 2000; ++i) {
+            alloc::BlankByteBuffer bb = alloc::allocByteBufferBlank(64);
+            std::memset(bb.bytes, 0xFF, 64);
+        }
+        alloc.collectAtSafepoint();
+        for (int64_t n : {1, 7, 31, 100, 5000}) {
+            HPointer s = eco_string_builder_alloc(n, 1).toHPointer();
+            void* obj = rz(s);
+            TEST_ASSERT(StringOps::isUtf8(obj));
+            TEST_ASSERT(StringOps::length(obj) == n);
+            auto pr = StringOps::utf8Bytes(obj);
+            TEST_ASSERT(pr.second == static_cast<u32>(n));
+            for (u32 k = 0; k < pr.second; ++k)
+                TEST_ASSERT(pr.first[k] == 0);
+        }
+    }
+}
+
 void registerUtf8StringTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("Utf8String: seed constructors (fromChar/cons/fromList)",
                                 test_seed_constructors));
@@ -627,4 +657,6 @@ void registerUtf8StringTests(Testing::TestSuite& suite) {
                                 test_compare_split_all_forms));
     suite.add(Testing::TestCase("Utf8String: leaf from heap bytes under GC (S11c)",
                                 test_leaf_from_heap_bytes_under_gc));
+    suite.add(Testing::TestCase("Utf8String: builder alloc blank bytes are ASCII (0)",
+                                test_builder_alloc_blank_is_ascii));
 }

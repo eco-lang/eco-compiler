@@ -221,6 +221,7 @@ int runInChild(const std::function<int()>& fn) {
 Testing::TestCase testMarkEntryEncoding(
     "threaded-gc-05b: mark entry encoding round-trips",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         using namespace markwork;
         // A synthetic heap-range address (entries only encode, never deref).
         void* p = reinterpret_cast<void*>(uintptr_t{0x10000001000});
@@ -235,6 +236,7 @@ Testing::TestCase testMarkEntryEncoding(
 Testing::TestCase testDequeLifoOwnerFifoThief(
     "threaded-gc-05b: deque is LIFO for the owner, FIFO for a thief",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         markwork::WorkStealingDeque d(4);
         for (uint64_t v = 1; v <= 5; ++v) d.push(v);
         TEST_ASSERT(d.steal() == 1);
@@ -250,6 +252,7 @@ Testing::TestCase testDequeLifoOwnerFifoThief(
 Testing::TestCase testDequeGrowKeepsEntries(
     "threaded-gc-05b: deque growth keeps every entry (1 M, take + steal)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         markwork::WorkStealingDeque d(4);
         const uint64_t n = 1000000;
         for (uint64_t v = 1; v <= n; ++v) d.push(v);
@@ -273,6 +276,7 @@ Testing::TestCase testDequeGrowKeepsEntries(
 Testing::TestCase testGangRunsEveryMemberOnce(
     "threaded-gc-05b: GCMarkGang runs every member exactly once per run",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& g = gc::GCMarkGang::instance();
         if (g.configured()) g.shutdownForTesting();
         g.configure(8, 0);
@@ -292,6 +296,7 @@ Testing::TestCase testGangRunsEveryMemberOnce(
 Testing::TestCase testGangForkChild(
     "threaded-gc-05b: a forked child can run the gang",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         auto& g = gc::GCMarkGang::instance();
         if (g.configured()) g.shutdownForTesting();
@@ -315,6 +320,7 @@ Testing::TestCase testGangForkChild(
 Testing::TestCase testMarkThreadsConfig(
     "threaded-gc-05b: gc_mark_threads JSON, env and validation",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig def;
         TEST_ASSERT(def.gc_mark_threads == GC_MARK_THREADS);
         TEST_ASSERT(def.gc_mark_threads_cap == GC_MARK_THREADS_CAP);
@@ -343,6 +349,7 @@ Testing::TestCase testMarkThreadsConfig(
 Testing::TestCase testParMarkAutoThreadCount(
     "threaded-gc-05b: auto marker count = min(cap, available CPUs)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig c;
         c.gc_mark_threads = 0;
         c.gc_mark_threads_cap = 64;
@@ -377,6 +384,7 @@ Testing::TestCase testParMarkAutoThreadCount(
 Testing::TestCase testMarkChunkedArrayAllChildren(
     "threaded-gc-05b: a 100,000-element array is marked through chunk entries",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         for (uint32_t threads : {1u, 4u}) {
             auto& a = initAllocator(parConfig(threads, 4, /*divisor=*/0));
             const size_t n = 100000;
@@ -420,6 +428,7 @@ Testing::TestCase testMarkChunkedArrayAllChildren(
 Testing::TestCase testMarkChunkedListBacking(
     "threaded-gc-05b: a long list backing with hd > 0 is marked through chunks",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(parConfig(4, 4, /*divisor=*/0));
         const u32 cap = 5000, hd = 300;
         Root lb(a, alloc::listBacking(cap, 0));
@@ -445,6 +454,7 @@ Testing::TestCase testMarkChunkedListBacking(
 Testing::TestCase testMarkChunkBudgetSplitsArray(
     "threaded-gc-05b: chunks spread over slices; the handoff stays at t0 + T + 1",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig cfg = parConfig(2, 6, /*divisor=*/0);
         cfg.incremental_mark_min_slice_units = 10;
         cfg.validate();
@@ -484,6 +494,7 @@ Testing::TestCase testMarkChunkBudgetSplitsArray(
 Testing::TestCase testParMarkMatchesSerial(
     "threaded-gc-05b: 4 markers mark exactly what 1 marks, slice by slice",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         const MarkRecord serial = graphScenario(1, 60000);
         const MarkRecord par = graphScenario(4, 60000);
         TEST_ASSERT(serial.units_after_slice == par.units_after_slice);
@@ -497,6 +508,7 @@ Testing::TestCase testParMarkMatchesSerial(
 Testing::TestCase testParMarkUnitsExactPerSlice(
     "threaded-gc-05b: a run consumes exactly min(budget, remaining) at any N",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         std::vector<uint64_t> ref;
         for (uint32_t threads : {1u, 2u, 3u, 8u}) {
             auto& a = initAllocator(parConfig(threads, 64));
@@ -522,6 +534,7 @@ Testing::TestCase testParMarkUnitsExactPerSlice(
 Testing::TestCase testParMarkDeterministicAcrossThreadCounts(
     "threaded-gc-05b: three cycles are bit-identical at 1, 2, 3, 8 markers and with jitter",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         const MarkRecord ref = graphScenario(1, 30000, 3);
         for (uint32_t threads : {2u, 3u, 8u}) {
             TEST_ASSERT(graphScenario(threads, 30000, 3) == ref);
@@ -531,6 +544,7 @@ Testing::TestCase testParMarkDeterministicAcrossThreadCounts(
 Testing::TestCase testParMarkResumesAcrossSlices(
     "threaded-gc-05b: work left in several deques is resumed by later runs",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(parConfig(4, 64));
         std::vector<HPointer> roots;
         buildGraph(a, 40000, 5, roots, 30);
@@ -552,6 +566,7 @@ Testing::TestCase testParMarkResumesAcrossSlices(
 Testing::TestCase testParMarkStealingHappens(
     "threaded-gc-05b: a wide root is shared between markers by stealing",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if ENABLE_GC_STATS
         auto& a = initAllocator(parConfig(4, 4));
         std::vector<HPointer> roots;
@@ -568,6 +583,7 @@ Testing::TestCase testParMarkStealingHappens(
 Testing::TestCase testParMarkIncrementalOffUsesT0Cycle(
     "threaded-gc-05b: incremental off + 4 markers runs trigger majors as T = 0 cycles",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto scenario = [](uint32_t threads) {
             HeapConfig cfg = parConfig(threads);
             cfg.incremental_mark = false;
@@ -596,6 +612,7 @@ Testing::TestCase testParMarkIncrementalOffUsesT0Cycle(
 Testing::TestCase testParMarkJoinDrainParallel(
     "threaded-gc-05b: an explicit major joins the cycle with a parallel drain",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& a = initAllocator(parConfig(4, 16));
         std::vector<HPointer> roots;
         buildGraph(a, 30000, 8, roots, 20);
@@ -623,6 +640,7 @@ Testing::TestCase testParMarkJoinDrainParallel(
 Testing::TestCase testParMarkNegativeSkipMergeWorker1(
     "threaded-gc-05b: negative control — skipping marker 1's accumulator is caught",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         const size_t ref_live = [] {
             auto& a = initAllocator(parConfig(1));
@@ -683,6 +701,7 @@ Testing::TestCase testParMarkNegativeSkipMergeWorker1(
 Testing::TestCase testParMarkNegativePlainBits(
     "threaded-gc-05b: negative control — non-atomic mark bits are caught by IM10 (probabilistic)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32) && ECO_HEAP_VALIDATE
         int fired = 0;
         for (int attempt = 0; attempt < 20 && fired == 0; ++attempt) {
@@ -706,6 +725,7 @@ Testing::TestCase testParMarkNegativePlainBits(
 Testing::TestCase testParMarkNegativeStealWithoutTicket(
     "threaded-gc-05b: negative control — stealing without a ticket breaks exact units",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if !defined(_WIN32)
         auto runsUntilEmpty = [](uint32_t threads, bool hook, bool to_handoff) {
             auto& a = initAllocator(parConfig(threads, 64));

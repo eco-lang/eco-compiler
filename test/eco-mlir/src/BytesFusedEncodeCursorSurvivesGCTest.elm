@@ -14,16 +14,16 @@ width of 4,004.
 ## eco
 
 Exercises a minor GC while a fused encoder's write cursor is live. The cursor is a pair of raw
-pointers into the buffer allocated by `eco.bf.alloc`. For the length-prefixed list shape that
+pointers into the buffer allocated by `eco.span.alloc`. For the length-prefixed list shape that
 `reifyLengthPrefixedLoop` in compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm fuses,
-the per-item expression is compiled inside the `scf.while` write loop, after `eco.bf.alloc`, so an
+the per-item expression is compiled inside the `scf.while` write loop, after `eco.span.alloc`, so an
 allocating `heavy` can trigger a GC mid-encode. Each item allocates about 100 KB, about 400 MB
 per encode: several minor GCs at the default 64 MB eden. The read-back (`byteAt`) allocates
 little, so it rarely meets a GC itself.
 
 Before the fix the GC moved the rooted buffer but the cursor kept writing into the evacuated
 nursery memory ("mismatches=3671", review item SD-22 in plans/review-bug-list-fixes.md).
-runtime/src/codegen/Passes/BFToLLVM.cpp now re-derives the cursor from the relocated buffer after
+runtime/src/codegen/Passes/SpanToLLVM.cpp now re-derives the cursor from the relocated buffer after
 each GC point (BFOPS_039 in design_docs/invariants.csv) and marks the buffer as a builder while
 it is filled, so the concurrent tenure job does not copy it from under the writes
 (HEAP_SNAPSHOT_001). The CHECK-MLIR line asserts the encoder was fused.
@@ -31,7 +31,7 @@ it is filled, so the concurrent tenure job does not copy it from under the write
 -}
 
 -- CHECK: BytesFusedEncodeCursorSurvivesGCTest: "mismatches=0 width=4004"
--- CHECK-MLIR: eco.bf.write.u8
+-- CHECK-MLIR: eco.span.write %
 
 import Bytes exposing (Bytes, Endianness(..))
 import Bytes.Decode as D

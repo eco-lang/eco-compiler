@@ -28,7 +28,7 @@
 // Ordering (CheckOrder): verifyPatterns defaults to CheckOrder::Ordered,
 // FileCheck's semantics: each CHECK matches at or after the end of the
 // previous match, DAG groups and LABEL blocks as above. The codegen and
-// bf-codegen harnesses use it. CheckOrder::Unordered is the pre-2026-10-24
+// span-codegen harnesses use it. CheckOrder::Unordered is the pre-2026-10-24
 // behaviour, kept for the Elm E2E hosts (ElmE2ETestBase, aot_e2e_main),
 // whose fixtures were never audited for order: every positive pattern only
 // has to appear somewhere, and DAG / LABEL are plain CHECKs.
@@ -46,7 +46,7 @@
 // inlined verbatim into the compiled regex. Patterns without {{ }}
 // use fast substring search.
 //
-// Four sites use this header (CodegenIsolatedTest, BFCodegenTest,
+// Four sites use this header (CodegenIsolatedTest, SpanCodegenTest,
 // ElmE2ETestBase, aot_e2e_main).
 
 #pragma once

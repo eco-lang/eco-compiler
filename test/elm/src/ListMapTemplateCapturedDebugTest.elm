@@ -11,11 +11,15 @@ and `main` passes it `Debug.log "g"`, so mapping `[10, 20, 30]` logs 30, 20 and
 applied the callback from first to last would print the same values in the
 opposite order.
 
+eco now calls a `List.map` callback first element first whatever it does (plans/eco-span-05 D1,
+SPAN_014): only folds keep elm/core's order, so the `Debug.log` lines below come in list order, the
+reverse of stock Elm's.
+
 -}
 
--- CHECK: g: 30
+-- CHECK: g: 10
 -- CHECK-NEXT: g: 20
--- CHECK-NEXT: g: 10
+-- CHECK-NEXT: g: 30
 -- CHECK: sum: 60
 
 import Html exposing (text)

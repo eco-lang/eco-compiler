@@ -30,6 +30,7 @@
 // until nothing changes.
 //
 //===----------------------------------------------------------------------===//
+#include "EcoGcFreeFixpoint.h"
 #include "../Passes.h"
 #include "EcoCapHoistCore.h"
 #include "EcoMarkerFacts.h"
@@ -353,23 +354,7 @@ void EcoGcFreePropagationPass::runOnOperation() {
         }
 
     // Poison flows from callee to caller until nothing changes.
-    std::vector<std::vector<int>> callers(nodes.size());
-    std::vector<int> wl;
-    for (int i : defs) {
-        for (int c : callees[i])
-            callers[c].push_back(i);
-        if (poison[i])
-            wl.push_back(i);
-    }
-    while (!wl.empty()) {
-        int c = wl.back();
-        wl.pop_back();
-        for (int caller : callers[c])
-            if (!poison[caller]) {
-                poison[caller] = 1;
-                wl.push_back(caller);
-            }
-    }
+    gcfree::propagatePoison(callees, poison);
 
     // Stamp. A definition that already carries gc-leaf keeps it, poisoned
     // or not; only a trusted name can reach here with one.

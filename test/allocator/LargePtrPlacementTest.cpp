@@ -113,6 +113,7 @@ void checkLargeIntArray(Allocator& alloc, HPointer arr, size_t n, i64 mul, const
 Testing::TestCase testPlaceLargeDecisions(
     "threaded-gc-04b: placeLarge picks pointer-free / nursery / YLOS",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig cfg;  // divisor 8, no fixed bound
         cfg.large_ptr_nursery_max_size = 0;
         const size_t nursery = 64 * MiB;  // divisor cap = 8 MiB
@@ -158,6 +159,7 @@ Testing::TestCase testPlaceLargeDecisions(
 Testing::TestCase testLargePtrConfigJson(
     "threaded-gc-04b: large_ptr_nursery_* JSON keys and validation",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         HeapConfig def;
         TEST_ASSERT(def.large_ptr_nursery_divisor == LARGE_PTR_NURSERY_DIVISOR);
         TEST_ASSERT(def.large_ptr_nursery_max_size == LARGE_PTR_NURSERY_MAX_SIZE);
@@ -205,6 +207,7 @@ Testing::TestCase testLargePtrConfigJson(
 Testing::TestCase testLargeArrayInNurseryKeepsChildren(
     "threaded-gc-04b: a nursery-placed large array keeps its children (S2)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(smallConfig(2));      // cap 32 KiB
         // plans/large-object-space.md D3: nursery placement is capped at the
         // largest uniform class (8 KiB); an 8 KiB array is >= LOT and fits it.
@@ -225,6 +228,7 @@ Testing::TestCase testLargeArrayInNurseryKeepsChildren(
 Testing::TestCase testLargeArrayPromotesByCopy(
     "threaded-gc-04b: a nursery-placed large array promotes by copy, unpinned",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(smallConfig(2));
         const size_t n = kArrayAtCap;                     // 8 KiB (D3 cap)
         HPointer arr = makeLargeIntArray(alloc, n, 3);
@@ -246,6 +250,7 @@ Testing::TestCase testLargeArrayPromotesByCopy(
 Testing::TestCase testLargeRegionInNursery(
     "threaded-gc-04b: a large closure-group region is carved from the nursery",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(smallConfig(8));      // cap 8 KiB: region still fits
         const size_t count = 700;                         // 700 x 16 B = 11,200 B
         char* region = static_cast<char*>(alloc.allocateRegionSlow(count * sizeof(ElmInt)));
@@ -291,6 +296,7 @@ const LargePtrStats& nurseryLp(Allocator& alloc) {
 Testing::TestCase testYlosChildrenSurviveMinors(
     "threaded-gc-04b: a YLOS array's young children survive minors and a major",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(smallConfig(0));
         const size_t n = 2000;
         HPointer arr = makeLargeIntArray(alloc, n, 7);
@@ -312,6 +318,7 @@ Testing::TestCase testYlosChildrenSurviveMinors(
 Testing::TestCase testYlosAgesAndPromotesInPlace(
     "threaded-gc-04b: a YLOS object ages 0 -> 1 and promotes in place at minor 2",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(smallConfig(0));
         auto& og = oldGen(alloc);
         HPointer arr = makeLargeIntArray(alloc, 1500, 3);
@@ -350,6 +357,7 @@ Testing::TestCase testYlosAgesAndPromotesInPlace(
 Testing::TestCase testYlosUnreachableFreedAtMinor(
     "threaded-gc-04b: an unreachable YLOS object is freed at the next minor",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(smallConfig(0));
         auto& og = oldGen(alloc);
         void* a0 = alloc.resolve(makeLargeIntArray(alloc, 1500, 1));   // unrooted
@@ -376,6 +384,7 @@ Testing::TestCase testYlosUnreachableFreedAtMinor(
 Testing::TestCase testYlosUnreachableFreedAtMajor(
     "threaded-gc-04b: an unreachable YLOS object is retired by a major with no minor",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(smallConfig(0));
         auto& og = oldGen(alloc);
         HPointer keep = makeLargeIntArray(alloc, 1200, 5);
@@ -401,6 +410,7 @@ Testing::TestCase testYlosUnreachableFreedAtMajor(
 Testing::TestCase testYlosReachedOnlyThroughNurseryObject(
     "threaded-gc-04b: a YLOS object reachable only through a young tuple survives",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(smallConfig(0));
         auto& og = oldGen(alloc);
         HPointer arr = makeLargeIntArray(alloc, 1500, 9);
@@ -438,6 +448,7 @@ Testing::TestCase testYlosReachedOnlyThroughNurseryObject(
 Testing::TestCase testYlosBuilderNeverAges(
     "threaded-gc-04b: a YLOS builder stays age 0 while filled across minors",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(smallConfig(0));
         auto& og = oldGen(alloc);
         const size_t n = 1500;
@@ -474,6 +485,7 @@ Testing::TestCase testYlosBuilderNeverAges(
 Testing::TestCase testYlosReachedTwiceScannedOnce(
     "threaded-gc-04b: a YLOS object with two roots is scanned once per minor",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         auto& alloc = initAllocator(smallConfig(0));
         HPointer r1 = makeLargeIntArray(alloc, 1500, 4);
         HPointer r2 = r1;
@@ -519,6 +531,7 @@ struct YlosCensusMode {
 Testing::TestCase testYlosCensusWriteSiteCaught(
     "threaded-gc-04b: detector W judges a YLOS object like a nursery object",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if P1_CENSUS_COMPILED
         YlosCensusMode cm(1);
         auto& alloc = initAllocator(smallConfig(0));
@@ -541,6 +554,7 @@ Testing::TestCase testYlosCensusWriteSiteCaught(
 Testing::TestCase testYlosCensusPromotedInPlaceRecorded(
     "threaded-gc-04b: detector O watches a YLOS object promoted in place",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if P1_CENSUS_COMPILED
         YlosCensusMode cm(1);
         auto& alloc = initAllocator(smallConfig(0));
@@ -564,6 +578,7 @@ Testing::TestCase testYlosCensusPromotedInPlaceRecorded(
 Testing::TestCase testYlosCensusSurvivorChecked(
     "threaded-gc-04b: detector N re-hashes YLOS survivors at the next minor",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if P1_CENSUS_COMPILED
         YlosCensusMode cm(1);
         auto& alloc = initAllocator(smallConfig(0));
@@ -620,6 +635,7 @@ Testing::TestCase testYlosCensusSurvivorChecked(
 Testing::TestCase testE1LargeArrayPlacementBench(
     "threaded-gc-04b: E1 large-array placement bench (ECO_E1_BENCH=1 to run)",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if ENABLE_GC_STATS
         const char* on = std::getenv("ECO_E1_BENCH");
         if (on == nullptr || on[0] != '1') return;

@@ -612,6 +612,20 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
                 llvm::orc::ExecutorAddr::fromPtr(&eco_array_check_kind),
                 llvm::JITSymbolFlags::Exported);
 
+        // The result arrays of the JsArray span templates (plans/eco-span-03).
+        symbolMap[interner("eco_array_builder_alloc")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_array_builder_alloc),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_array_builder_finish")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_array_builder_finish),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_array_fill")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_array_fill),
+                llvm::JITSymbolFlags::Exported);
+
         // HPointer conversion.
         symbolMap[interner("eco_resolve_hptr")] =
             llvm::orc::ExecutorSymbolDef(
@@ -641,6 +655,62 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
         symbolMap[interner("eco_string_uncons_rest")] =
             llvm::orc::ExecutorSymbolDef(
                 llvm::orc::ExecutorAddr::fromPtr(&eco_string_uncons_rest),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_data")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_data),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_leaves_mark")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_leaves_mark),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_leaves_push")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_leaves_push),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_leaf_at")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_leaf_at),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_leaves_pop")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_leaves_pop),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_check_width")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_check_width),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_flat")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_flat),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_extract")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_extract),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_view")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_view),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_builder_alloc")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_builder_alloc),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_scratch_mark")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_scratch_mark),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_scratch_push_cp")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_scratch_push_cp),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_scratch_push_unit")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_scratch_push_unit),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_scratch_finish")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_scratch_finish),
                 llvm::JITSymbolFlags::Exported);
 
         // Constructor tag extraction (handles both heap objects and embedded constants).
@@ -954,6 +1024,12 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
         KERNEL_SYM(elm_array_slice)
         KERNEL_SYM(elm_array_append_n)
         // Per-instance JsArray variants.
+        KERNEL_SYM(Elm_Kernel_Scheduler_succeed_Int)
+        KERNEL_SYM(Elm_Kernel_Scheduler_succeed_Float)
+        KERNEL_SYM(Elm_Kernel_Scheduler_succeed_Char)
+        KERNEL_SYM(Elm_Kernel_Scheduler_fail_Int)
+        KERNEL_SYM(Elm_Kernel_Scheduler_fail_Float)
+        KERNEL_SYM(Elm_Kernel_Scheduler_fail_Char)
         KERNEL_SYM(Elm_Kernel_JsArray_singleton_Int)
         KERNEL_SYM(Elm_Kernel_JsArray_singleton_Float)
         KERNEL_SYM(Elm_Kernel_JsArray_singleton_Char)
@@ -1088,6 +1164,12 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
         KERNEL_SYM(Elm_Kernel_Json_decodeKeyValuePairs)
         KERNEL_SYM(Elm_Kernel_Json_decodeValue)
         KERNEL_SYM(Elm_Kernel_Json_succeed)
+        KERNEL_SYM(Elm_Kernel_Json_succeed_Int)
+        KERNEL_SYM(Elm_Kernel_Json_succeed_Float)
+        KERNEL_SYM(Elm_Kernel_Json_succeed_Char)
+        KERNEL_SYM(Elm_Kernel_Json_decodeNull_Int)
+        KERNEL_SYM(Elm_Kernel_Json_decodeNull_Float)
+        KERNEL_SYM(Elm_Kernel_Json_decodeNull_Char)
         KERNEL_SYM(Elm_Kernel_Json_fail)
         KERNEL_SYM(Elm_Kernel_Json_andThen)
         KERNEL_SYM(Elm_Kernel_Json_oneOf)

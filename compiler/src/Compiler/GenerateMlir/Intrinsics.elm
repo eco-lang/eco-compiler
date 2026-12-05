@@ -21,15 +21,23 @@ Most operations are one MLIR operation. Three need more: `StringOrderCompare`
 is a three-way compare followed by a test of its sign against zero; `ValueEq`
 with `negate` (`/=`) is `eco.value.eq` followed by `eco.bool.not`; and `BoolEq`
 without `negate` (`==`) is `eco.bool.xor` followed by `eco.bool.not`, since
-`eco.bool.xor` already computes `/=`. `generateOperationOps` emits every
+`eco.bool.xor` already computes `/=`. The operations of the extension of
+plans/eco-span-06-eta-expand.md are sequences with loops and a fallback kernel
+call: `CompositeCompare` (`Compiler.GenerateMlir.CompareSpan`), and
+`StringAffix`, `CharCase`, `StringCase`, `StringToInt` and `StringCons`
+(`Compiler.GenerateMlir.StringSpan`). `generateOperationOps` emits every
 operation, these included.
 
 @docs operationResultMlirType, unboxOperands, unboxToType, boxFromType, generateOperationOps
 
 -}
 
+import Compiler.GenerateMlir.ArraySpan as ArraySpan
+import Compiler.GenerateMlir.CompareSpan as CompareSpan
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.Ops as Ops
+import Compiler.GenerateMlir.ParserSpan as ParserSpan
+import Compiler.GenerateMlir.StringSpan as StringSpan
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Kernel.Intrinsics exposing (CompareKind(..), Operation(..))
 import Dict
@@ -110,16 +118,37 @@ operationResultMlirType operation =
         StringLength _ ->
             Types.ecoInt
 
+        StringSlice _ _ _ ->
+            Types.ecoValue
+
+        StringReverse _ ->
+            Types.ecoValue
+
+        ParserIsAsciiCode _ _ _ ->
+            I1
+
+        ParserChompBase10 _ _ ->
+            I64
+
+        ParserConsumeBase _ _ _ ->
+            Types.ecoValue
+
+        ParserConsumeBase16 _ _ ->
+            Types.ecoValue
+
+        ParserIsSubString _ _ _ _ _ ->
+            Types.ecoValue
+
         ArraySingleton _ _ ->
             Types.ecoValue
 
         ArrayPush _ _ _ ->
             Types.ecoValue
 
-        ArraySlice _ _ _ ->
+        ArraySlice _ _ _ _ ->
             Types.ecoValue
 
-        ArrayAppendN _ _ _ ->
+        ArrayAppendN _ _ _ _ ->
             Types.ecoValue
 
         AppendString _ _ ->
@@ -139,6 +168,28 @@ operationResultMlirType operation =
 
         BoolEq _ _ _ ->
             I1
+
+        CompositeCompare { op } _ _ ->
+            if op == "compare" then
+                Types.ecoValue
+
+            else
+                I1
+
+        StringAffix _ _ _ ->
+            I1
+
+        CharCase _ _ ->
+            Types.ecoChar
+
+        StringCase _ _ ->
+            Types.ecoValue
+
+        StringToInt _ ->
+            Types.ecoValue
+
+        StringCons _ _ ->
+            Types.ecoValue
 
 
 {-| Returns the MLIR type of the two operands of a `compare` of `kind`.
@@ -279,17 +330,38 @@ unboxOperands ctx operation =
         StringLength string ->
             unbox1 ctx StringLength ( string, Types.ecoValue )
 
+        StringSlice start end string ->
+            unbox3 ctx StringSlice ( start, I64 ) ( end, I64 ) ( string, Types.ecoValue )
+
+        StringReverse string ->
+            unbox1 ctx StringReverse ( string, Types.ecoValue )
+
+        ParserIsAsciiCode code offset str ->
+            unbox3 ctx ParserIsAsciiCode ( code, I64 ) ( offset, I64 ) ( str, Types.ecoValue )
+
+        ParserChompBase10 offset str ->
+            unbox2 ctx ParserChompBase10 ( offset, I64 ) ( str, Types.ecoValue )
+
+        ParserConsumeBase base offset str ->
+            unbox3 ctx ParserConsumeBase ( base, I64 ) ( offset, I64 ) ( str, Types.ecoValue )
+
+        ParserConsumeBase16 offset str ->
+            unbox2 ctx ParserConsumeBase16 ( offset, I64 ) ( str, Types.ecoValue )
+
+        ParserIsSubString target offset row col str ->
+            unbox5 ctx ParserIsSubString ( target, Types.ecoValue ) ( offset, I64 ) ( row, I64 ) ( col, I64 ) ( str, Types.ecoValue )
+
         ArraySingleton r value ->
             unbox1 ctx (ArraySingleton r) ( value, r.elementMlirType )
 
         ArrayPush r value array ->
             unbox2 ctx (ArrayPush r) ( value, r.elementMlirType ) ( array, Types.ecoValue )
 
-        ArraySlice start end array ->
-            unbox3 ctx ArraySlice ( start, I64 ) ( end, I64 ) ( array, Types.ecoValue )
+        ArraySlice r start end array ->
+            unbox3 ctx (ArraySlice r) ( start, I64 ) ( end, I64 ) ( array, Types.ecoValue )
 
-        ArrayAppendN n dest source ->
-            unbox3 ctx ArrayAppendN ( n, I64 ) ( dest, Types.ecoValue ) ( source, Types.ecoValue )
+        ArrayAppendN r n dest source ->
+            unbox3 ctx (ArrayAppendN r) ( n, I64 ) ( dest, Types.ecoValue ) ( source, Types.ecoValue )
 
         AppendString a b ->
             unbox2 ctx AppendString ( a, Types.ecoValue ) ( b, Types.ecoValue )
@@ -308,6 +380,24 @@ unboxOperands ctx operation =
 
         BoolEq r a b ->
             unbox2 ctx (BoolEq r) ( a, I1 ) ( b, I1 )
+
+        CompositeCompare r a b ->
+            unbox2 ctx (CompositeCompare r) ( a, Types.ecoValue ) ( b, Types.ecoValue )
+
+        StringAffix r p str ->
+            unbox2 ctx (StringAffix r) ( p, Types.ecoValue ) ( str, Types.ecoValue )
+
+        CharCase r c ->
+            unbox1 ctx (CharCase r) ( c, Types.ecoChar )
+
+        StringCase r str ->
+            unbox1 ctx (StringCase r) ( str, Types.ecoValue )
+
+        StringToInt str ->
+            unbox1 ctx StringToInt ( str, Types.ecoValue )
+
+        StringCons c str ->
+            unbox2 ctx StringCons ( c, Types.ecoChar ) ( str, Types.ecoValue )
 
 
 {-| Returns the variable to pass for `operand` in a slot of type
@@ -371,6 +461,28 @@ unbox3 ctx make a b c =
     ( opsA ++ opsB ++ opsC, make varA varB varC, ctxC )
 
 
+{-| `unboxOperands` for an operation of five operands, rebuilt with `make`.
+-}
+unbox5 :
+    Ctx.Context
+    -> (String -> String -> String -> String -> String -> b)
+    -> ( ( String, MlirType ), MlirType )
+    -> ( ( String, MlirType ), MlirType )
+    -> ( ( String, MlirType ), MlirType )
+    -> ( ( String, MlirType ), MlirType )
+    -> ( ( String, MlirType ), MlirType )
+    -> ( List MlirOp, b, Ctx.Context )
+unbox5 ctx make a b c d e =
+    let
+        ( opsABC, partial, ctxC ) =
+            unbox3 ctx (\va vb vc -> make va vb vc) a b c
+
+        ( opsDE, result, ctxE ) =
+            unbox2 ctxC (\vd ve -> partial vd ve) d e
+    in
+    ( opsABC ++ opsDE, result, ctxE )
+
+
 
 -- ====== INTRINSIC OP GENERATION ======
 
@@ -424,13 +536,13 @@ generateOperationOps ctx operation resultVar =
             single (Ops.ecoUnaryOp ctx op resultVar ( a, F64 ) I1)
 
         ArrayGet { elementMlirType } index array ->
-            single (Ops.ecoArrayGet ctx resultVar array index elementMlirType)
+            ArraySpan.get ctx resultVar array index elementMlirType
 
         ArraySet { elementMlirType } index value array ->
-            single (Ops.ecoArraySet ctx resultVar array index value elementMlirType)
+            ArraySpan.set ctx resultVar array index value elementMlirType
 
         ArrayLength array ->
-            single (Ops.ecoArrayLength ctx resultVar array)
+            ArraySpan.length ctx resultVar array
 
         CharComparison { op } a b ->
             single (Ops.ecoBinaryOp ctx op resultVar ( a, Types.ecoChar ) ( b, Types.ecoChar ) I1)
@@ -445,22 +557,43 @@ generateOperationOps ctx operation resultVar =
             single (Ops.ecoUnaryOp ctx "eco.string.from_int" resultVar ( a, I64 ) Types.ecoValue)
 
         StringLength string ->
-            single (Ops.ecoUnaryOp ctx "eco.string.length" resultVar ( string, Types.ecoValue ) Types.ecoInt)
+            StringSpan.length ctx resultVar string
+
+        StringSlice start end string ->
+            StringSpan.sub ctx.ecoConfig.stringTinySliceLimit ctx resultVar start end string
+
+        StringReverse string ->
+            StringSpan.reverse ctx resultVar string
+
+        ParserIsAsciiCode code offset str ->
+            ParserSpan.isAsciiCode ctx resultVar code offset str
+
+        ParserChompBase10 offset str ->
+            ParserSpan.chompBase10 ctx resultVar offset str
+
+        ParserConsumeBase base offset str ->
+            ParserSpan.consumeBase ctx resultVar base offset str
+
+        ParserConsumeBase16 offset str ->
+            ParserSpan.consumeBase16 ctx resultVar offset str
+
+        ParserIsSubString target offset row col str ->
+            ParserSpan.isSubString ctx resultVar target offset row col str
 
         StringFromFloat a ->
             single (Ops.ecoUnaryOp ctx "eco.string.from_float" resultVar ( a, F64 ) Types.ecoValue)
 
         ArraySingleton { elementMlirType } value ->
-            single (Ops.ecoUnaryOp ctx "eco.array.singleton" resultVar ( value, elementMlirType ) Types.ecoValue)
+            ArraySpan.singleton ctx resultVar value elementMlirType
 
         ArrayPush { elementMlirType } value array ->
-            single (Ops.ecoBinaryOp ctx "eco.array.push" resultVar ( value, elementMlirType ) ( array, Types.ecoValue ) Types.ecoValue)
+            ArraySpan.push ctx resultVar value array elementMlirType
 
-        ArraySlice start end array ->
-            single (Ops.ecoTernaryOp ctx "eco.array.slice" resultVar ( start, I64 ) ( end, I64 ) ( array, Types.ecoValue ) Types.ecoValue)
+        ArraySlice { elementMlirType } start end array ->
+            ArraySpan.slice ctx resultVar start end array elementMlirType
 
-        ArrayAppendN n dest source ->
-            single (Ops.ecoTernaryOp ctx "eco.array.append_n" resultVar ( n, I64 ) ( dest, Types.ecoValue ) ( source, Types.ecoValue ) Types.ecoValue)
+        ArrayAppendN { elementMlirType } n dest source ->
+            ArraySpan.appendN ctx resultVar n dest source elementMlirType
 
         AppendString a b ->
             single (Ops.ecoBinaryOp ctx "eco.string.append" resultVar ( a, Types.ecoValue ) ( b, Types.ecoValue ) Types.ecoValue)
@@ -513,6 +646,24 @@ generateOperationOps ctx operation resultVar =
 
         BoolEq { negate } a b ->
             emitEqMaybeNegated ctx "eco.bool.xor" I1 (not negate) resultVar a b
+
+        CompositeCompare { op, ty } a b ->
+            CompareSpan.composite ctx resultVar op ty a b
+
+        StringAffix { suffix } p str ->
+            StringSpan.affix suffix ctx resultVar p str
+
+        CharCase { upper } c ->
+            StringSpan.charCase upper ctx resultVar c
+
+        StringCase { upper } str ->
+            StringSpan.stringCase upper ctx resultVar str
+
+        StringToInt str ->
+            StringSpan.toInt ctx resultVar str
+
+        StringCons c str ->
+            StringSpan.cons ctx resultVar c str
 
 
 {-| Wraps the one operation of a single-operation intrinsic as a list.

@@ -57,8 +57,20 @@ the site's own type.
     call: the same outcome, `devirtPost.fn` 1, `declinedNoInstance` 0, callee
     SpecId 0.
 
-Among what is not tested: members of other origins (partial applications,
-kernels, accessors), over-application, a callee that is not a local variable,
+plans/eco-span-06 D1.1-D1.2 add kernel and accessor members:
+
+  - An `OriginKernel` member, a two-argument call, and a forwarder at SpecId 1
+    (a closure whose body only calls the kernel with its parameters): the
+    callee becomes SpecId 1 and `devirtPost.fn` is 1.
+  - The same kernel with only a forwarder of another kernel: no rewrite, one
+    `g1kernelNoFwd` in `siteDeclines`.
+  - An under-applied kernel call (one argument, a two-parameter callee type): no
+    rewrite, one `g1kernelUnpeelable`.
+  - An `OriginAccessor` member with an accessor spec at SpecId 0: the callee
+    becomes SpecId 0.
+
+Among what is not tested: members of other origins (partial applications),
+over-application, a callee that is not a local variable,
 two specs both equal to the site's type, the type given to the rewritten
 callee, the pass with the census off or with no origins, and whether specs of
 another global are considered (`otherGlobal`'s spec at SpecId 0 would not
@@ -204,6 +216,69 @@ suite =
                 Expect.all
                     [ \( _, s ) -> Expect.equal 1 s.devirtPost.fn
                     , \( _, s ) -> Expect.equal 0 s.devirtPost.noSpec
+                    , \( _, s ) -> Expect.equal 0 s.declinedNoInstance
+                    , \( g, _ ) -> Expect.equal (Just 0) (firstCalleeSpec g)
+                    ]
+                    ( graph, stats )
+        , Test.test "k|-origin with a forwarder: REWRITTEN to the forwarder's spec" <|
+            \() ->
+                let
+                    ( graph, stats ) =
+                        runNodes
+                            (origins [ ( member, Mono.OriginKernel "Elm" "Basics" "add" ) ])
+                            (registryOf [ Nothing, Just ( Mono.Global home "add", intFn2 ) ])
+                            [ forwarder "add" ]
+                            [ callSiteTyped 2 intFn2use intRet ]
+                in
+                Expect.all
+                    [ \( _, s ) -> Expect.equal 1 s.devirtPost.fn
+                    , \( _, s ) -> Expect.equal 0 s.declinedNoInstance
+                    , \( g, _ ) -> Expect.equal (Just 1) (firstCalleeSpec g)
+                    ]
+                    ( graph, stats )
+        , Test.test "k|-origin with no forwarder of that kernel: declined g1kernelNoFwd" <|
+            \() ->
+                let
+                    ( graph, stats ) =
+                        runNodes
+                            (origins [ ( member, Mono.OriginKernel "Elm" "Basics" "add" ) ])
+                            (registryOf [ Nothing, Just ( Mono.Global home "sub", intFn2 ) ])
+                            [ forwarder "sub" ]
+                            [ callSiteTyped 2 intFn2use intRet ]
+                in
+                Expect.all
+                    [ \( _, s ) -> Expect.equal 0 s.devirtPost.fn
+                    , \( _, s ) -> Expect.equal (Just 1) (Dict.get "g1kernelNoFwd" s.siteDeclines)
+                    , \( g, _ ) -> Expect.equal Nothing (firstCalleeSpec g)
+                    ]
+                    ( graph, stats )
+        , Test.test "k|-origin under-applied: declined g1kernelUnpeelable" <|
+            \() ->
+                let
+                    ( graph, stats ) =
+                        runNodes
+                            (origins [ ( member, Mono.OriginKernel "Elm" "Basics" "add" ) ])
+                            (registryOf [ Nothing, Just ( Mono.Global home "add", intFn2 ) ])
+                            [ forwarder "add" ]
+                            [ callSiteTyped 1 intFn2use intRet ]
+                in
+                Expect.all
+                    [ \( _, s ) -> Expect.equal 0 s.devirtPost.fn
+                    , \( _, s ) -> Expect.equal (Just 1) (Dict.get "g1kernelUnpeelable" s.siteDeclines)
+                    , \( g, _ ) -> Expect.equal Nothing (firstCalleeSpec g)
+                    ]
+                    ( graph, stats )
+        , Test.test "a|-origin (accessor): REWRITTEN to the accessor's spec" <|
+            \() ->
+                let
+                    ( graph, stats ) =
+                        run
+                            (origins [ ( member, Mono.OriginAccessor "name" ) ])
+                            (registryOf [ Just ( Mono.Accessor "name", intFnPlain ) ])
+                            [ callSite 1 intRet ]
+                in
+                Expect.all
+                    [ \( _, s ) -> Expect.equal 1 s.devirtPost.fn
                     , \( _, s ) -> Expect.equal 0 s.declinedNoInstance
                     , \( g, _ ) -> Expect.equal (Just 0) (firstCalleeSpec g)
                     ]
@@ -379,6 +454,33 @@ firstCalleeSpec (Mono.MonoGraph record) =
             Nothing
 
 
+{-| The forwarder the pass makes of `name = Elm.Kernel.Basics.<name>` at
+`Int -> Int -> Int`: a closure whose body only calls the kernel with its two
+parameters.
+-}
+forwarder : String -> Mono.MonoNode
+forwarder name =
+    Mono.MonoDefine
+        (Mono.MonoClosure
+            { captureAbi = Nothing
+            , captures = []
+            , closureKind = Nothing
+            , lambdaId = Mono.AnonymousLambda home 2
+            , lssMember = Nothing
+            , params = [ ( "a", Mono.MInt ), ( "b", Mono.MInt ) ]
+            , srcLambda = Nothing
+            }
+            (Mono.MonoCall A.zero
+                (Mono.MonoVarKernel A.zero "Elm" "Basics" name intFn2)
+                [ Mono.MonoVarLocal "a" Mono.MInt, Mono.MonoVarLocal "b" Mono.MInt ]
+                Mono.MInt
+                Mono.defaultCallInfo
+            )
+            intFn2
+        )
+        intFn2
+
+
 {-| Runs `AbiCloning.abiCloningPass`, with the census on, over a graph whose one
 node is a `MonoDefine` with a list of `exprs` as its body, carrying
 `memberOrigins` and `registry`. Returns the rewritten graph and the pass's
@@ -386,17 +488,24 @@ statistics. The graph has no blocked members and no member kinds.
 -}
 run : Dict.Dict Int Mono.MemberOrigin -> Mono.SpecializationRegistry -> List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
 run memberOrigins registry exprs =
-    AbiCloning.abiCloningPass True
-        True
+    runNodes memberOrigins registry [] exprs
+
+
+{-| `run` with `extra` nodes after the first, at SpecIds 1, 2, ....
+-}
+runNodes : Dict.Dict Int Mono.MemberOrigin -> Mono.SpecializationRegistry -> List Mono.MonoNode -> List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
+runNodes memberOrigins registry extra exprs =
+    AbiCloning.abiCloningPass True True
         (Mono.MonoGraph
             { nodes =
                 Array.fromList
-                    [ Just
+                    (Just
                         (Mono.MonoDefine
                             (Mono.MonoList A.zero exprs (Mono.mList Mono.MInt))
                             (Mono.mList Mono.MInt)
                         )
-                    ]
+                        :: List.map Just extra
+                    )
             , main = Mono.StaticMain 0
             , registry = registry
             , ctorShapes = Mono.layoutMapEmpty
@@ -410,6 +519,7 @@ run memberOrigins registry exprs =
             , lssMemberOrigins = memberOrigins
             , lssMemberKinds = Dict.empty
             , lssBlockedMembers = Dict.empty
+            , listCallbacks = Dict.empty
             , repr = Mono.emptyReprInfo
             }
         )

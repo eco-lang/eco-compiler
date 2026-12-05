@@ -29,6 +29,12 @@ inline constexpr const char kSlotToHPtrSym[] = "__eco_slot_to_hptr";
 // The symbol of the barrier that converts a `ptr addrspace(1)` to an `i64`
 // slot word.
 inline constexpr const char kHPtrToSlotSym[] = "__eco_hptr_to_slot";
+// The symbol of the barrier that converts a `ptr addrspace(1)` into a heap object to a raw `ptr` into
+// it (a String's data pointer, plans/eco-span-04 inline follow-up). Before RS4GC a GC pointer is the
+// same SSA value on both sides of a collection, so a bare `addrspacecast` could be reused across one
+// and point into the String's old copy; through this barrier it cannot be, and after RS4GC its
+// argument is the relocated pointer. Always emitted (there is no switch for it).
+inline constexpr const char kHPtrToRawSym[] = "__eco_hptr_to_raw";
 
 // Returns whether slot crossings are emitted as barrier calls rather than bare
 // casts. This is true unless the environment variable

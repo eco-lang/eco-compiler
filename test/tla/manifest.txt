@@ -135,7 +135,7 @@ region  7a2ae0cfa0edc7e0f12753828a16149beccd9428f124c4f17a75f7b04f4f11a9  runtim
 region  2b3de37fd8f0c8d4cf7c933faba78f86c234a3b45a915a20d506bd3021a54b62  runtime/src/allocator/NurseryParallel.cpp  NP.reachYoungLargeP  M3
 region  b86f9b71a54c6d6f8dbbcdfbbecfc6d1e82110eea297240e7ec387b526cd9327  runtime/src/allocator/NurseryParallel.cpp  NP.spineRunP  M3
 region  799a0f09e7a39429524911a9c7362b3780fd38f529a77d60838f25a01e54307f  runtime/src/allocator/NurseryParallel.cpp  NP.scanEntryP  M3
-region  da28facd24d58e94fa954afa8d89d931d287a2ddb1f79288243ec506c1391921  runtime/src/allocator/NurseryParallel.cpp  NP.minorGCParallel  M2,M3
+region  2a8243aac89c5c9b0a66c2423af0a24bb0b3613da178e7c9cebc3d39fbbcf187  runtime/src/allocator/NurseryParallel.cpp  NP.minorGCParallel  M2,M3
 region  a85e18fdce4ac8c8ae3f9a1b497877566edbd068236fbd4025034183d9d391d3  runtime/src/allocator/NurseryRegion.cpp  NR.RegionEnv  M2,M3
 region  73761e70e69c09f96e34d4c230e75ba46f2447453e8e2a48880e3d41e4a4baf3  runtime/src/allocator/NurseryRegion.cpp  NR.resolveRetire  M3,M5
 region  325187bc686f764b75abf92262d9b4d4728f7d3b9f849f81d82e322d73d87a4f  runtime/src/allocator/NurseryRegion.cpp  NR.copyClaimedR  M3,M5
@@ -247,7 +247,7 @@ grep    0f0329f49dab752a7f972b588c1cd0d0690ac6c8a50b2e2c8b463dbdddd56301  -  F.y
 grep    577b224fcc1949328d06d7051e58a242b2fd622b920a1ef430e3baa7ac96a019  -  F.deferredFrees  M1
 grep    5ce7c45aa18dacf6a1301765f2bf11a4f545137526ff34074ec1cd27cdfa896a  -  F.cycleState  M1
 grep    add33fc189d1dd4202c7d37409eb7d9e7acc7f2711f3f76f71ac8aec7d1b178c  -  F.bgEp  M1,M6
-grep    c19c6595ad18bc7c9c707dd0d2f9f134d0b96ae26d41a22eecd233215d4b6171  -  F.externalRoots  M1
+grep    2ac0d92f71c31b7e6b50f862a0b5bfb771fcb0ac9be99de5387511bb64b3ffac  -  F.externalRoots  M1
 grep    7476bbda7198ae0acbf62316cfa443ba7cef6e570d5ffb9b2ed1d0dc21367fe7  -  F.zapFiller  M1,M5
 grep    e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  -  F.vnodeRegistry  M1
 grep    850ac4ab5ed2fc800171f2724a8572a25286e8e5de604df12365aadb8d117285  -  F.atfork  M6

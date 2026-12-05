@@ -1210,9 +1210,29 @@ fixed-width reads, `bytes`, `string`, `succeed`, `fail`, `map` to `map5`,
 number of items, and a sentinel loop, which reads integers until one equals an
 integer literal.
 
+Most of these reach the reifier already inlined, because the inliner's default
+whitelist holds the `Bytes.Decode` functions: a primitive that takes an argument
+becomes the `Decoder` constructor around a kernel read (`reifyKernelRead`), and
+`succeed`, `map` and `andThen` become the constructor around their closure
+(`reifyInlinedCombinator`). Both forms are recognised.
+
 -}
 reifyDecoder : Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> Mono.MonoExpr -> Maybe DecoderNode
 reifyDecoder registry exprCache expr =
+    case reifyDecoderCall registry exprCache expr of
+        Just node ->
+            Just node
+
+        Nothing ->
+            reifyInlinedCombinator registry exprCache expr
+
+
+{-| Reifies `expr` when it is a `Bytes.Decode` call or value, a `let`, or a
+local variable, as `reifyDecoder` describes, without looking through inlined
+combinator bodies.
+-}
+reifyDecoderCall : Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> Mono.MonoExpr -> Maybe DecoderNode
+reifyDecoderCall registry exprCache expr =
     case expr of
         Mono.MonoCall _ func args _ _ ->
             case func of
@@ -1393,8 +1413,227 @@ reifyBytesDecodeCall registry exprCache name args =
         ( "loop", [ initialStateExpr, stepFnExpr ] ) ->
             reifyLoop registry exprCache initialStateExpr stepFnExpr
 
+        ( "Decoder", [ runExpr ] ) ->
+            reifyKernelRead registry exprCache runExpr
+
         _ ->
             Nothing
+
+
+{-| Reifies the function inside an inlined primitive decoder, `Decoder run`,
+when `run` is the elm/bytes kernel read the primitive wraps:
+
+    unsignedInt8        = Decoder Elm.Kernel.Bytes.read_u8
+    unsignedInt16 e     = Decoder (Elm.Kernel.Bytes.read_u16 (e == LE))
+    bytes n             = Decoder (Elm.Kernel.Bytes.read_bytes n)
+    string n            = Decoder (Elm.Kernel.Bytes.read_string n)
+    fail                = Decoder Elm.Kernel.Bytes.decodeFailure
+
+and likewise for the other widths. Returns `Nothing` for any other `run`, or
+when the byte order is not a known constant (`byteOrderOfIsLE`).
+
+-}
+reifyKernelRead : Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> Mono.MonoExpr -> Maybe DecoderNode
+reifyKernelRead registry exprCache runExpr =
+    let
+        env =
+            { lets = exprCache, paths = Dict.empty }
+
+        ( kernel, args ) =
+            case resolveLocal env runExpr of
+                Mono.MonoVarKernel _ _ "Bytes" kernelName _ ->
+                    ( Just kernelName, [] )
+
+                resolved ->
+                    case flatCall resolved of
+                        Just ( Mono.MonoVarKernel _ _ "Bytes" kernelName _, callArgs ) ->
+                            ( Just kernelName, callArgs )
+
+                        _ ->
+                            ( Nothing, [] )
+
+        ordered toNode isLE =
+            byteOrderOfIsLE registry env isLE |> Maybe.map toNode
+
+        -- The inliner binds `bytes n`'s argument to a fresh name, so a length
+        -- that is an `andThen` parameter arrives as a `let` alias of it; the
+        -- alias is followed so that `getParamBinding` sees the parameter. Any
+        -- other length stays as written, so that a `let` the program already
+        -- computed is reused rather than computed again; `residualMentions`
+        -- looks through the `let`s for a length computed from the parameter.
+        length lenExpr =
+            case resolveLocal env lenExpr of
+                (Mono.MonoVarLocal _ _) as local ->
+                    local
+
+                _ ->
+                    lenExpr
+    in
+    case ( kernel, args ) of
+        ( Just "read_u8", [] ) ->
+            Just DU8
+
+        ( Just "read_i8", [] ) ->
+            Just DS8
+
+        ( Just "read_u16", [ isLE ] ) ->
+            ordered DU16 isLE
+
+        ( Just "read_i16", [ isLE ] ) ->
+            ordered DS16 isLE
+
+        ( Just "read_u32", [ isLE ] ) ->
+            ordered DU32 isLE
+
+        ( Just "read_i32", [ isLE ] ) ->
+            ordered DS32 isLE
+
+        ( Just "read_f32", [ isLE ] ) ->
+            ordered DF32 isLE
+
+        ( Just "read_f64", [ isLE ] ) ->
+            ordered DF64 isLE
+
+        ( Just "read_bytes", [ lenExpr ] ) ->
+            Just (DBytes (length lenExpr))
+
+        ( Just "read_string", [ lenExpr ] ) ->
+            Just (DString (length lenExpr))
+
+        ( Just "decodeFailure", [] ) ->
+            Just DFail
+
+        _ ->
+            Nothing
+
+
+{-| Returns the byte order a kernel read's `isLE` argument selects: the
+inlined `endianness == LE` of the elm/bytes primitives (in either operand
+order, through `Basics.eq` or the `Utils.equal` kernel), or a `Bool` literal.
+`Nothing` when it is not a compile-time constant.
+-}
+byteOrderOfIsLE : Mono.SpecializationRegistry -> LoopEnv -> Mono.MonoExpr -> Maybe Endianness
+byteOrderOfIsLE registry env isLE =
+    let
+        order e =
+            reifyEndianness registry (resolveLocal env e)
+
+        fromComparison a b =
+            case ( order a, order b ) of
+                ( Just x, Just y ) ->
+                    if x == y then
+                        Just LE
+
+                    else
+                        Just BE
+
+                _ ->
+                    Nothing
+    in
+    case resolveLocal env isLE of
+        Mono.MonoLiteral (Mono.LBool True) _ ->
+            Just LE
+
+        Mono.MonoLiteral (Mono.LBool False) _ ->
+            Just BE
+
+        resolved ->
+            case flatCall resolved of
+                Just ( fn, [ a, b ] ) ->
+                    if isCoreFunction registry [ ( "Utils", "equal" ) ] ( "Basics", "eq" ) fn then
+                        fromComparison a b
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+
+
+{-| Returns the function of the inlined `map` `expr`: `fnExpr`, its resolved
+form, retyped from the inlined body's own application `fn a` when it is a
+kernel reference, and otherwise `asWritten`, the expression as the body has it.
+
+A kernel reference keeps the kernel's general type (`String.length` arrives
+as `a -> b`), but the fused decoder applies it on its own, and the expression
+generator takes the call's argument and result ABI from that type: an `Int`
+result read as `!eco.value` would be stored as a pointer. The application in
+the inlined body has the specialized types, so they are copied onto the
+reference. Any other function is returned as it is.
+
+-}
+typedMapFunction : Mono.SpecializationRegistry -> LoopEnv -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr
+typedMapFunction registry env expr fnExpr asWritten =
+    case fnExpr of
+        Mono.MonoVarKernel region prefix home name _ ->
+            let
+                ( env0, inner ) =
+                    peelBindings env (resolveLocal env expr)
+
+                applicationTypes =
+                    case flatCall inner of
+                        Just ( fn, [ arg ] ) ->
+                            if isBytesDecodeGlobal registry "Decoder" fn then
+                                viewInlinedRun env0 arg
+                                    |> Maybe.andThen
+                                        (\run ->
+                                            case run.result of
+                                                Mono.MonoTupleCreate _ (Mono.T2 _ applied) _ ->
+                                                    case flatCall (resolveLocal run.env applied) of
+                                                        Just ( _, [ a ] ) ->
+                                                            Just ( Mono.typeOf a, Mono.typeOf applied )
+
+                                                        _ ->
+                                                            Nothing
+
+                                                _ ->
+                                                    Nothing
+                                        )
+
+                            else
+                                Nothing
+
+                        _ ->
+                            Nothing
+            in
+            case applicationTypes of
+                Just ( argType, resultType ) ->
+                    Mono.MonoVarKernel region prefix home name (Mono.mFunction Mono.topSynth [ argType ] resultType)
+
+                Nothing ->
+                    asWritten
+
+        _ ->
+            asWritten
+
+
+{-| Reifies `expr` when it is the inlined body of `andThen`, `map` or
+`succeed`: the `Decoder` constructor around the combinator's closure, with the
+destructurings of its decoder arguments around it (see `viewAndThen`,
+`viewMap` and `viewSucceed`). Returns `Nothing` for any other expression.
+-}
+reifyInlinedCombinator : Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> Mono.MonoExpr -> Maybe DecoderNode
+reifyInlinedCombinator registry exprCache expr =
+    let
+        env =
+            { lets = exprCache, paths = Dict.empty }
+    in
+    case viewAndThen registry env expr of
+        Just ( env1, callbackExpr, decoderExpr ) ->
+            reifyAndThen registry env1.lets (resolveLocal env1 callbackExpr) decoderExpr
+
+        Nothing ->
+            -- The function and the value stay expressions, compiled where the
+            -- fused decoder is emitted; a `let` alias in them is resolved there
+            -- (Expr.resolveFusedLets) only if it was not compiled already.
+            case viewMap registry env expr of
+                Just ( env1, fnExpr, decoderExpr ) ->
+                    reifyDecoder registry env1.lets decoderExpr
+                        |> Maybe.map (DMap (typedMapFunction registry env expr (resolveLocal env1 fnExpr) fnExpr))
+
+                Nothing ->
+                    viewSucceed registry env expr
+                        |> Maybe.map (\( _, valueExpr ) -> DSucceed valueExpr)
 
 
 -- ============================================================================
@@ -1452,7 +1691,7 @@ reifyAndThenBody registry exprCache firstDecoder paramName bodyExpr =
         Nothing ->
             case reifyDecoder registry exprCache bodyExpr of
                 Just bodyDecoder ->
-                    if residualMentions paramName bodyDecoder then
+                    if residualMentions (Dict.union (bodyLets bodyExpr) exprCache) paramName bodyDecoder then
                         Nothing
 
                     else
@@ -1462,25 +1701,57 @@ reifyAndThenBody registry exprCache firstDecoder paramName bodyExpr =
                     Nothing
 
 
+{-| Returns the non-recursive `let` bindings anywhere in `expr`, by name.
+-}
+bodyLets : Mono.MonoExpr -> Dict String Mono.MonoExpr
+bodyLets expr =
+    MonoTraverse.foldExpr
+        (\e acc ->
+            case e of
+                Mono.MonoLet (Mono.MonoDef n bound) _ _ ->
+                    Dict.insert n bound acc
+
+                _ ->
+                    acc
+        )
+        Dict.empty
+        expr
+
+
 {-| Returns whether a residual expression of `node`, one that the fused decoder
 compiles as an expression (a `succeed` value, a `map` function, or a length
 that is not the bare local `name`), mentions the local `name`.
 
 `compileDecoderNode` binds an `andThen` parameter only for a length or a loop
 count that is that parameter itself; an expression mentioning it anywhere else
-would be compiled with the parameter unbound (finding F10).
+would be compiled with the parameter unbound (finding F10). A local bound in
+`exprCache` mentions `name` when what it is bound to does, so a length the
+inliner bound to a fresh name, such as `n + 1`, is seen.
 
 -}
-residualMentions : String -> DecoderNode -> Bool
-residualMentions name node =
+residualMentions : Dict String Mono.MonoExpr -> String -> DecoderNode -> Bool
+residualMentions exprCache name node =
     let
         mentions e =
+            mentionsWithin 16 e
+
+        mentionsWithin fuel e =
             MonoTraverse.foldExpr
                 (\x acc ->
                     acc
                         || (case x of
                                 MonoVarLocal n _ ->
-                                    n == name
+                                    n
+                                        == name
+                                        || (fuel > 0
+                                                && (case Dict.get n exprCache of
+                                                        Just bound ->
+                                                            mentionsWithin (fuel - 1) bound
+
+                                                        Nothing ->
+                                                            False
+                                                   )
+                                           )
 
                                 _ ->
                                     False
@@ -1498,7 +1769,7 @@ residualMentions name node =
                     mentions e
 
         sub =
-            residualMentions name
+            residualMentions exprCache name
     in
     case node of
         DBytes lenExpr ->
@@ -2179,7 +2450,7 @@ viewMap registry env0 expr =
                                         case flatCall (resolveLocal run.env applied) of
                                             Just ( mapFn, [ a ] ) ->
                                                 if isLocalNamed run.env run.valueName a then
-                                                    Just ( run.env, mapFn, run.decoder )
+                                                    Just ( run.env, appliedFunction run.env (resolveLocal run.env applied) mapFn a, run.decoder )
 
                                                 else
                                                     Nothing
@@ -2199,6 +2470,50 @@ viewMap registry env0 expr =
 
         _ ->
             Nothing
+
+
+{-| The function an inlined `map` applies, for the fused decoder to apply to the
+value it reads (plans/eco-span-06 D6). A global or kernel stays itself, which the
+emitter calls directly. Otherwise the function is applied through the closure it
+names, generically, unless the reifier hands over something the emitter applies
+in place (`Emit.emitApplyNested` beta-reduces a lambda literal): the lambda
+literal the local is bound to, or, when AbiCloning stamped the original call
+`fn a` (a lambda instance, a partial application), a one-parameter lambda around
+that call, so the call keeps its stamp.
+-}
+appliedFunction : LoopEnv -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr
+appliedFunction env call mapFn arg =
+    case mapFn of
+        Mono.MonoVarGlobal _ _ _ ->
+            mapFn
+
+        Mono.MonoVarKernel _ _ _ _ _ ->
+            mapFn
+
+        _ ->
+            case ( resolveLocal env mapFn, call, arg ) of
+                ( (Mono.MonoClosure _ _ _) as literal, _, _ ) ->
+                    literal
+
+                ( _, Mono.MonoCall _ _ [ _ ] resultType callInfo, Mono.MonoVarLocal argName argType ) ->
+                    if callInfo.fastEvaluator /= Nothing then
+                        Mono.MonoClosure
+                            { captureAbi = Nothing
+                            , captures = []
+                            , closureKind = Nothing
+                            , lambdaId = Mono.AnonymousLambda ModuleName.basics (negate 1)
+                            , lssMember = Nothing
+                            , params = [ ( argName, argType ) ]
+                            , srcLambda = Nothing
+                            }
+                            call
+                            (Mono.mFunction Mono.topSynth [ argType ] resultType)
+
+                    else
+                        mapFn
+
+                _ ->
+                    mapFn
 
 
 {-| Returns the callback and the decoder when `expr` is

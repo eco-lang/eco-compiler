@@ -8,7 +8,8 @@ tree leaf, past the first 32 elements) and out of range.
 ## eco
 
 `Array.get` calls the `Elm.JsArray.unsafeGet` alias, which compiles to an inline
-`eco.array.get` (plans/constructor-representation-followups.md F5b): a plain
+`eco.span.load` (plans/constructor-representation-followups.md F5b; `eco.array.get`
+before plans/eco-span-03 follow-up 2): a plain
 load of the raw slot for a primitive element, sound because a primitive
 `JsArray` is always of its primitive kind (HEAP_046). An `Array (Int -> Int)`
 keeps its ordinary path (its result is a function).

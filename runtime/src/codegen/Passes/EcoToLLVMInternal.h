@@ -91,7 +91,7 @@ namespace detail {
  * heap, closure or ABI positions. `!eco.value` becomes `ptr addrspace(1)`. A
  * value-level aggregate (tuple, record, custom, cons, closure environment)
  * becomes an LLVM literal struct of its converted element types, which is not
- * the heap layout of the same value. A `!eco.bf.cursor` becomes a struct of two
+ * the heap layout of the same value. A `!eco.span.cursor<u8>` becomes a struct of two
  * plain pointers. Casts between unconverted and converted values are
  * `unrealized_conversion_cast`s.
  */
@@ -377,6 +377,12 @@ constexpr int64_t TagForward = 27;
 constexpr int64_t TagCons = 6;
 // The value of `Tag_Custom`.
 constexpr int64_t TagCustom = 7;
+// The value of `Tag_ConsChunk` (plans/eco-span-05).
+constexpr int64_t TagConsChunk = 23;
+// The value of `Tag_ListBacking` (plans/eco-span-05).
+constexpr int64_t TagListBacking = 24;
+// The bit at which the header word holds `Header.builder` (HEAP_BUILDER_001).
+constexpr unsigned HeaderBuilderShift = 31;  // tag:5 + color:2 + pin:1 + age:2 + unboxed:6 + refcount:15
 
 // The bit at which the header word holds `Header.unboxed`, assuming the
 // fields before it (tag, color, pin, age) are packed from bit 0 upwards.
@@ -1207,33 +1213,6 @@ struct EcoRuntime {
     // i64 whose sign is the result. It is not gc-leaf.
     mlir::LLVM::LLVMFuncOp getOrCreateUtilsCmp3(mlir::OpBuilder &builder) const;
 
-    // Declares `eco_clone_array`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateCloneArray(mlir::OpBuilder &builder) const;
-    // Declares `eco_array_check_kind`, a HEAP_046 check that never allocates (gc-leaf).
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayCheckKind(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_empty`. It is not gc-leaf.
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayEmpty(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_singleton_int`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArraySingletonInt(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_singleton_float`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArraySingletonFloat(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_singleton_char`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArraySingletonChar(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_singleton_box`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArraySingletonBox(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_push_int`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayPushInt(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_push_float`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayPushFloat(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_push_char`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayPushChar(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_push_box`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayPushBox(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_slice`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArraySlice(mlir::OpBuilder &builder) const;
-    // Declares `elm_array_append_n`, which may collect.
-    mlir::LLVM::LLVMFuncOp getOrCreateArrayAppendN(mlir::OpBuilder &builder) const;
-
     // Declares `elm_string_from_int`, which may collect.
     mlir::LLVM::LLVMFuncOp getOrCreateStringFromInt(mlir::OpBuilder &builder) const;
     // Declares `elm_string_from_double`, which may collect.
@@ -1326,18 +1305,6 @@ inline void attachGcLeafPassthrough(mlir::OpBuilder &builder,
     }
     attrs.push_back(builder.getStringAttr("gc-leaf-function"));
     fn->setAttr("passthrough", builder.getArrayAttr(attrs));
-}
-
-// Returns whether `eco.string.length` is emitted as the
-// `__eco_string_len_inline` marker rather than a call to
-// `Elm_Kernel_String_length`. True unless `ECO_STRING_LEN_INLINE` is exactly
-// `0`.
-inline bool stringLenInlineEnabled() {
-    static const bool enabled = [] {
-        const char *e = ::getenv("ECO_STRING_LEN_INLINE");
-        return !(e && e[0] == '0' && e[1] == '\0');
-    }();
-    return enabled;
 }
 
 //===----------------------------------------------------------------------===//

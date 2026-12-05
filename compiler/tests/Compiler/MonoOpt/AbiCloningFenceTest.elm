@@ -18,7 +18,7 @@ appearance. The types of the expressions in the body are kept, annotations
 included. Without these tests, a stamp across two different bodies would go
 unnoticed until the wrong code ran.
 
-Each of the first three tests runs `AbiCloning.abiCloningPass`, with its
+Each of the first three tests, and the fifth, runs `AbiCloning.abiCloningPass`, with its
 census and report switches on, over a graph of one `MonoDefine` node whose body is a list of three expressions: two
 closures carrying member 99991 with distinct lambda ids, each taking one `Int`
 parameter `x`, and one call that applies a local `h` to an `Int`, where `h` is
@@ -43,6 +43,12 @@ The tests establish:
     `String`: nothing is stamped, and there is one capture-layout decline
     (`declinedAbiMismatch`) and no body decline. The pass checks capture
     layout before the fingerprint.
+  - Two closures with no captures whose bodies are both `Debug.toString x`,
+    one call recording a `printType` (`Box Int`, as `EraseWrappers` leaves on
+    a call whose argument's wrapper it erased) and one not: nothing is
+    stamped, and there is one body decline. Such closures print differently
+    though their code is otherwise equal (plans/eco-span-02-canonical-kinds.md
+    P7).
   - The second test's expressions, followed by calls through a two-member set,
     an `LTop` and an `LVar` callee, run once with the report switch on and
     once with it off: with it on, the six report tallies (`declineByMember`,
@@ -71,7 +77,7 @@ import Kv
 import Test exposing (Test)
 
 
-{-| The four tests described in the module docstring: one per pair of
+{-| The five tests described in the module docstring: one per pair of
 closures, and the report switch.
 -}
 suite : Test
@@ -125,6 +131,22 @@ suite =
                     [ \s -> Expect.equal 0 s.dispatchUpgraded
                     , \s -> Expect.equal 0 s.declinedBodyMismatch
                     , \s -> Expect.equal 1 s.declinedAbiMismatch
+                    ]
+                    stats
+        , Test.test "Debug.toString bodies that differ only in their print type: bodyMismatch decline" <|
+            \() ->
+                let
+                    stats =
+                        statsOf
+                            [ mkClosure 1 member [] (showBody Nothing) Mono.MString
+                            , mkClosure 2 member [] (showBody (Just (Mono.mCustom home "Box" [ Mono.MInt ]))) Mono.MString
+                            , callSite Mono.MString
+                            ]
+                in
+                Expect.all
+                    [ \s -> Expect.equal 0 s.dispatchUpgraded
+                    , \s -> Expect.equal 1 s.declinedBodyMismatch
+                    , \s -> Expect.equal 1 s.multiInstanceGroups
                     ]
                     stats
         , Test.test "the report tallies are filled only with the report switch on" <|
@@ -234,6 +256,25 @@ annoRet mid =
     intFn (Mono.LSet [ mid ])
 
 
+{-| Returns the closure body `Debug.toString x` for the fifth test, whose call
+records `printType`: the type it prints, from before `EraseWrappers` erased a
+wrapper (`Box Int` printed as `Box 1`, plain `Int` as `1`). Bodies that differ
+only there have the same layout but print differently.
+-}
+showBody : Maybe Mono.MonoType -> Mono.MonoExpr
+showBody printType =
+    Mono.MonoCall A.zero
+        (Mono.MonoVarKernel A.zero "Elm" "Debug" "toString" (Mono.mFunction Mono.topLegacy [ Mono.MInt ] Mono.MString))
+        [ Mono.MonoVarLocal "x" Mono.MInt ]
+        Mono.MString
+        (let
+            ci =
+                Mono.defaultCallInfo
+         in
+         { ci | printType = printType }
+        )
+
+
 {-| Builds a closure that takes one `Int` parameter `x`, with lambda id `uid`
 in `home`, member `mid`, and the given captures and body. Its type is
 `Int -> retTy` with the singleton set {`mid`} on the arrow. The pass reads an
@@ -337,6 +378,7 @@ statsWithSwitches report exprs =
                 , lssMemberOrigins = Dict.empty
                 , lssMemberKinds = Dict.empty
                 , lssBlockedMembers = Dict.empty
+                , listCallbacks = Dict.empty
                 , repr = Mono.emptyReprInfo
                 }
             )

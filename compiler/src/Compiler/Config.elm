@@ -86,6 +86,16 @@ length, string or list append, string ordering comparisons, structural equality
 of two boxed values, and eco/system's value hash (`eco.hash`). `valueEq` also
 applies to the tests of string-literal patterns.
 
+`arrayTemplates` emits a saturated call of a JsArray kernel that calls back into
+Elm (`map`, `indexedMap`, `initialize`, `foldl`, `foldr`) as that kernel's
+callback op (`eco.array.map`, ...), which compiled code expands into a loop over
+the array instead of calling the kernel (plans/eco-span-03-jsarray.md).
+
+`stringTinySliceLimit` is the length, in UTF-16 units, up to which a compiled
+`String.slice` (plans/eco-span-04-string.md) copies its range rather than sharing
+it (D4); the runtime's `string_tiny_slice_limit` has the same default and
+governs only the kernel.
+
 `hashedSpine` lets `Hash.hashed` of an `if`, `case` or `let` slot the
 constructors its branches build, and gives a function whose result is hashed a
 `$hashed` worker that builds its result with a hash slot
@@ -122,6 +132,8 @@ type alias EcoConfig =
     , appendSplit : Bool
     , stringOrderIntrinsic : Bool
     , valueEq : Bool
+    , arrayTemplates : Bool
+    , stringTinySliceLimit : Int
     , hashIntrinsic : Bool
     , hashedSpine : Bool
     , hashedCensus : Bool
@@ -226,24 +238,21 @@ type alias CseConfig =
 built on it.
 
 `chunks`, on by default, makes code generation mark the program's `main` so
-that the back end treats lists as chunked, rewrites some elm/core `List`
-specializations into direct kernel calls, and keeps those functions from being
+that the back end treats lists as chunked, compiles the elm/core `List`
+specializations `Compiler.MonoOpt.ListTemplate` recognizes to `eco.list.*`
+template ops (plans/eco-span-05-list.md), and keeps those functions from being
 inlined. `consIntrinsic` lets a saturated `x :: xs` be lowered to an
 `eco.construct.list` op instead of a kernel call, where the head's types allow
-it. `mapTemplate`, off by default,
-replaces the body of each licensed `List.map` specialization with an
-`eco.list.map` op; `Compiler.MonoOpt.MapTemplate` decides which are licensed,
-and it licenses none unless `chunks` is also on. `report` prints a census of
-recognized list combinators on stderr.
+it. `report` prints a census of recognized list combinators and of the List
+templates on stderr.
 
-`chunks`, `consIntrinsic` and `mapTemplate` each have a token in `hash` when
-on. `report` has none.
+`chunks` and `consIntrinsic` each have a token in `hash` when on. `report` has
+none.
 
 -}
 type alias ListConfig =
     { chunks : Bool
     , consIntrinsic : Bool
-    , mapTemplate : Bool
     , report : Bool
     }
 
@@ -435,7 +444,11 @@ another with references to that other, with the exceptions
 when not empty, restricts eta expansion to the globals whose qualified name
 (`Module.name`) starts with one of its prefixes. With `report` on, both
 rewrites run even when switched off, as a census that leaves the program
-unchanged.
+unchanged. `etaKernels` widens `Compiler.PreMono.TypedKernelValues` to every
+under-applied kernel call of a pure value module and to kernel values no alias
+names (plans/eco-span-06 D7). Off by default: `CallbackPap` already names those
+partial applications, and the rewrite cost elm/parser's lexer 5-8 %
+(parser-chomp).
 
 The rest belong to `MonoInlineSimplify`:
 
@@ -498,6 +511,7 @@ type alias InlineConfig =
     , postMono : Bool
     , etaExpand : Bool
     , etaOnly : List String
+    , etaKernels : Bool
     , report : Bool
     , kernelFactsDce : Bool
     , kernelCostClasses : Bool
@@ -710,6 +724,7 @@ default =
         , postMono = True
         , etaExpand = True
         , etaOnly = []
+        , etaKernels = False
         , report = False
         , kernelFactsDce = True
         , kernelCostClasses = True
@@ -727,7 +742,7 @@ default =
     , cafMemo = { enabled = True, census = False, dedupe = False, hoist = { enabled = False, minNodes = 3, maxHoists = 8192 } }
     , mono = { engine = EngineSolver, diffDump = False, validate = False, stagingReport = False, lss = defaultLss, limits = defaultLimits }
     , borrow = { enabled = False, reify = ROff, report = False, validate = False }
-    , list = { chunks = True, consIntrinsic = True, mapTemplate = False, report = False }
+    , list = { chunks = True, consIntrinsic = True, report = False }
     , aggPromote = True
     , ctorInline = True
     , sretResults = True
@@ -738,6 +753,8 @@ default =
     , appendSplit = True
     , stringOrderIntrinsic = True
     , valueEq = True
+    , arrayTemplates = True
+    , stringTinySliceLimit = 128
     , hashIntrinsic = True
     , hashedSpine = True
     , hashedCensus = False
@@ -805,6 +822,8 @@ decoder =
         |> D.apply (D.optionalField "appendSplit" D.bool default.appendSplit)
         |> D.apply (D.optionalField "stringOrderIntrinsic" D.bool default.stringOrderIntrinsic)
         |> D.apply (D.optionalField "valueEq" D.bool default.valueEq)
+        |> D.apply (D.optionalField "arrayTemplates" D.bool default.arrayTemplates)
+        |> D.apply (D.optionalField "stringTinySliceLimit" D.int default.stringTinySliceLimit)
         |> D.apply (D.optionalField "hashIntrinsic" D.bool default.hashIntrinsic)
         |> D.apply (D.optionalField "hashedSpine" D.bool default.hashedSpine)
         |> D.apply (D.optionalField "hashedCensus" D.bool default.hashedCensus)
@@ -917,7 +936,6 @@ listDecoder =
     D.pure ListConfig
         |> D.apply (D.optionalField "chunks" D.bool default.list.chunks)
         |> D.apply (D.optionalField "consIntrinsic" D.bool default.list.consIntrinsic)
-        |> D.apply (D.optionalField "mapTemplate" D.bool default.list.mapTemplate)
         |> D.apply (D.optionalField "report" D.bool default.list.report)
 
 
@@ -958,6 +976,7 @@ inlineDecoder =
         |> D.apply (D.optionalField "postMono" D.bool default.inline.postMono)
         |> D.apply (D.optionalField "etaExpand" D.bool default.inline.etaExpand)
         |> D.apply (D.optionalField "etaOnly" (D.list D.string) default.inline.etaOnly)
+        |> D.apply (D.optionalField "etaKernels" D.bool default.inline.etaKernels)
         |> D.apply (D.optionalField "report" D.bool default.inline.report)
         |> D.apply (D.optionalField "kernelFactsDce" D.bool default.inline.kernelFactsDce)
         |> D.apply (D.optionalField "kernelCostClasses" D.bool default.inline.kernelCostClasses)
@@ -1404,6 +1423,13 @@ hash cfg =
                     "0"
                )
          , "etaOnly=" ++ String.join "," cfg.inline.etaOnly
+         , "etaKernels="
+            ++ (if cfg.inline.etaKernels then
+                    "1"
+
+                else
+                    "0"
+               )
          , "afwd="
             ++ (if cfg.inline.aliasForward then
                     "1"
@@ -1608,12 +1634,6 @@ hash cfg =
                 else
                     []
                )
-            ++ (if cfg.list.mapTemplate then
-                    [ "lmapt=1" ]
-
-                else
-                    []
-               )
             ++ (if cfg.aggPromote then
                     [ "aggp=1" ]
 
@@ -1675,6 +1695,13 @@ hash cfg =
                 else
                     []
                )
+            ++ (if cfg.arrayTemplates then
+                    [ "arrtmpl=1" ]
+
+                else
+                    []
+               )
+            ++ [ "strtiny=" ++ String.fromInt cfg.stringTinySliceLimit ]
             ++ (if cfg.hashIntrinsic then
                     [ "hash=1" ]
 

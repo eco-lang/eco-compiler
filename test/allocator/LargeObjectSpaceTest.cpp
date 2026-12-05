@@ -68,7 +68,7 @@ void assertValid(const LargeObjectSpace& los) {
 }  // namespace
 
 Testing::TestCase testLosCoalescesBothNeighbours(
-    "LOS: freeing coalesces with both neighbours", []() {
+    "LOS: freeing coalesces with both neighbours", []() { G1SyntheticHeapScope g1Synthetic;
     Arena a(1);
     LargeObjectSpace los;
     los.init(kBlock, kPage);
@@ -91,7 +91,7 @@ Testing::TestCase testLosCoalescesBothNeighbours(
 });
 
 Testing::TestCase testLosBestFitAndExactReuse(
-    "LOS: best fit picks the smallest hole; a freed chunk is reused exactly", []() {
+    "LOS: best fit picks the smallest hole; a freed chunk is reused exactly", []() { G1SyntheticHeapScope g1Synthetic;
     Arena a(1);
     LargeObjectSpace los;
     los.init(kBlock, kPage);
@@ -113,7 +113,7 @@ Testing::TestCase testLosBestFitAndExactReuse(
 });
 
 Testing::TestCase testLosPageAlignsPageMultiples(
-    "LOS: page-multiple sizes are placed page-aligned", []() {
+    "LOS: page-multiple sizes are placed page-aligned", []() { G1SyntheticHeapScope g1Synthetic;
     Arena a(1);
     LargeObjectSpace los;
     los.init(kBlock, kPage);
@@ -130,7 +130,7 @@ Testing::TestCase testLosPageAlignsPageMultiples(
 });
 
 Testing::TestCase testLosPoolsNeverShareABlock(
-    "LOS: raw and object pools never share a block", []() {
+    "LOS: raw and object pools never share a block", []() { G1SyntheticHeapScope g1Synthetic;
     Arena a(2);
     LargeObjectSpace los;
     los.init(kBlock, kPage);
@@ -147,7 +147,7 @@ Testing::TestCase testLosPoolsNeverShareABlock(
 });
 
 Testing::TestCase testLosEmptyBlocksAndRemoval(
-    "LOS: empty blocks are reported and can be removed", []() {
+    "LOS: empty blocks are reported and can be removed", []() { G1SyntheticHeapScope g1Synthetic;
     Arena a(3);
     LargeObjectSpace los;
     los.init(kBlock, kPage);
@@ -169,7 +169,7 @@ Testing::TestCase testLosEmptyBlocksAndRemoval(
 });
 
 Testing::TestCase testLosRandomChurnMatchesShadow(
-    "LOS: random churn keeps bitmap, bins and a shadow model in agreement", []() {
+    "LOS: random churn keeps bitmap, bins and a shadow model in agreement", []() { G1SyntheticHeapScope g1Synthetic;
     Arena a(6);
     LargeObjectSpace los;
     los.init(kBlock, kPage);
@@ -245,7 +245,7 @@ bool inLos(Allocator& a, const void* p) {
 }  // namespace
 
 Testing::TestCase testLosPlacementOfEveryLargeKind(
-    "LOS: split bodies, YLOS and pinned large objects all live in LOS blocks", []() {
+    "LOS: split bodies, YLOS and pinned large objects all live in LOS blocks", []() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(losHeapConfig());
     OldGenSpace& og = losOldGen(a);
     // A split Bytes body.
@@ -283,7 +283,7 @@ Testing::TestCase testLosPlacementOfEveryLargeKind(
 });
 
 Testing::TestCase testLosChunkChurnReusesBlocks(
-    "LOS: 1 GiB of dropped 64 KiB chunks stays within a few LOS blocks", []() {
+    "LOS: 1 GiB of dropped 64 KiB chunks stays within a few LOS blocks", []() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(losHeapConfig());
     OldGenSpace& og = losOldGen(a);
     for (size_t i = 0; i < 16384; ++i) {   // 1 GiB of 64 KiB Bytes, none kept
@@ -310,7 +310,7 @@ Testing::TestCase testLosChunkChurnReusesBlocks(
 // ----------------------------------------------------------------------------
 
 Testing::TestCase testLosHeaderlessForwardingHazard(
-    "LOS: header-less bodies whose first byte reads as Tag_Forward survive minors and majors", []() {
+    "LOS: header-less bodies whose first byte reads as Tag_Forward survive minors and majors", []() { G1SyntheticHeapScope g1Synthetic;
     // '[' = 0x5B and 0x1B: low 5 bits 27 = Tag_Forward. Allocator::resolve on
     // such a body would follow a bogus forwarding pointer; every reader must
     // go through the raw accessors.
@@ -350,7 +350,7 @@ Testing::TestCase testLosHeaderlessForwardingHazard(
 });
 
 Testing::TestCase testLosHeaderless64KiBChunkIsExact(
-    "LOS: a 64 KiB Bytes body occupies exactly 64 page-aligned granules and is reused exactly", []() {
+    "LOS: a 64 KiB Bytes body occupies exactly 64 page-aligned granules and is reused exactly", []() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(losHeapConfig());
     OldGenSpace& og = losOldGen(a);
     HPointer x = a.allocLargeByteBuffer(nullptr, 64 * KiB);

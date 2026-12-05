@@ -33,7 +33,7 @@ module {
 
   func.func @main() -> i64 {
     %s = eco.string_literal "captured" : !eco.value
-    %pap = "eco.papCreate"(%s) {
+    %pap = "eco.papCreate"(%s) {_result_kind = 1 : i8, 
       function = @lam$cap,
       arity = 2 : i64,
       num_captured = 1 : i64,

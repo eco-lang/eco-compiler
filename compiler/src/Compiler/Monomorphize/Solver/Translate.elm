@@ -85,6 +85,7 @@ import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Monomorphize.Analysis as Analysis
 import Compiler.Monomorphize.KernelAbi as KernelAbi
+import System.Crash
 import Compiler.Monomorphize.ResolveAccessorValues as ResolveAccessorValues
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (Failure(..), Step)
 import Compiler.Monomorphize.Solver.KernelSetFacts as KernelSetFacts
@@ -608,12 +609,12 @@ translateDispatch expr s0 =
         TOpt.VarKernel region kernelPrefix home name meta ->
             case deriveKernelAbiTypeRef ( kernelPrefix, home, name ) meta.tipe s0 of
                 ( funcMonoType, s1 ) ->
-                    ( Mono.MonoVarKernel region kernelPrefix home name funcMonoType, s1 )
+                    ( Mono.MonoVarKernel region kernelPrefix home name (checkKernelValueAbi home name funcMonoType meta.tipe s1), s1 )
 
         TOpt.VarDebug region name _ _ meta ->
             case deriveKernelAbiTypeRef ( "Elm", "Debug", name ) meta.tipe s0 of
                 ( funcMonoType, s1 ) ->
-                    ( Mono.MonoVarKernel region "Elm" "Debug" name funcMonoType, s1 )
+                    ( Mono.MonoVarKernel region "Elm" "Debug" name (checkKernelValueAbi "Debug" name funcMonoType meta.tipe s1), s1 )
 
         TOpt.List region exprs meta ->
             let
@@ -7393,3 +7394,45 @@ lookupAnnotation global s =
 toptToMonoGlobal : TOpt.Global -> Mono.Global
 toptToMonoGlobal (TOpt.Global home name) =
     Mono.Global home name
+
+
+{-| Returns `abiType`, the type a kernel used as a function value gets, after
+checking REP_CLOSURE_003: the closure has the kinds of its Elm type. Every
+argument and the result that is an `Int`, `Float` or `Char` at the use
+(`useCanType`) must be one in `abiType` too (`KernelAbi.keepsUsePrimitives`);
+otherwise this crashes, naming the kernel. `PreMono.TypedKernelValues` turns
+every reference that would fail into a lambda around a saturated call.
+
+The body of a kernel alias (`succeed = Elm.Kernel.Json.succeed`) is exempt: the
+alias is only ever called saturated, as the wrapper of its saturated calls. The
+state the use type is read with is discarded, so the check changes nothing.
+-}
+checkKernelValueAbi : String -> String -> Mono.MonoType -> Can.Type TypeIds.MVarId -> Engine.S -> Mono.MonoType
+checkKernelValueAbi home name abiType useCanType s =
+    let
+        inAliasBody =
+            case s.currentGlobal of
+                Just (Mono.Global gHome gName) ->
+                    LssInfer.kernelAliasOf (TOpt.Global gHome gName) s /= Nothing
+
+                _ ->
+                    False
+    in
+    if inAliasBody then
+        abiType
+
+    else
+        case classifyAs Mono.tkClassMisc useCanType s of
+            ( useType, _ ) ->
+                if KernelAbi.keepsUsePrimitives abiType useType then
+                    abiType
+
+                else
+                    System.Crash.crash
+                        ("REP_CLOSURE_003: kernel "
+                            ++ home
+                            ++ "."
+                            ++ name
+                            ++ " used as a function value at a type whose Int, Float or Char arguments or result its ABI boxes; "
+                            ++ "Compiler.PreMono.TypedKernelValues should have made it a lambda"
+                        )

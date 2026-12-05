@@ -5,7 +5,7 @@
 //
 // Some lowerings store a boxed value into a heap slot directly with `llvm.store`,
 // and mark that store with the unit attribute `eco.boxed_slot`: the boxed element
-// store of `eco.array.set` and the boxed field stores of a freshly allocated
+// stores of `eco.span.store` / `write` into an array and the boxed field stores of a freshly allocated
 // object. The stored value is then the i64 form of an HPointer.
 //
 // For each such store of an i64, this pass inserts, just before it, a call

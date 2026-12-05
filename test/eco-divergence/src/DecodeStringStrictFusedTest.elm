@@ -1,6 +1,6 @@
 module DecodeStringStrictFusedTest exposing (main)
 
-{-| Bytes.Decode.string strictness — FUSED (eco.bf.read.utf8 -> elm_utf8_decode).
+{-| Bytes.Decode.string strictness — FUSED (eco.string.utf8_decode -> elm_utf8_decode).
 
 Target semantics (shared by BOTH decode paths): `string n` succeeds only if
 the n bytes at the cursor lie inside the buffer AND are complete, valid
@@ -14,18 +14,17 @@ T1 truncated at buffer end, T2 truncated inside the range, T3 offset
 discipline, T4 slices, T5 large buffers, T6 padding sweep, T7 malformed
 UTF-8, T8 length-prefixed, T9 controls. Every line must say "ok".
 
-NOTE (2026-10-08): with the current compiler `Bytes.Decode.string` never
-fuses — the inliner expands `D.decode`/`D.string` into kernel calls
-before bytes fusion runs, so no decode in this file reaches
-eco.bf.read.utf8 and the whole file exercises the kernel path. It is kept
-WITHOUT CHECK-MLIR pins so it starts covering the fused path as soon as
-string decodes fuse; the fused lowering itself is covered meanwhile by
-test/bf-codegen/bf_read_utf8_strict.mlir and by K8d (kernel vs
-elm_utf8_decode agreement).
+Since 2026-12-02 the decodes in this file fuse to eco.string.utf8_decode: the
+reifier reads the inlined `string n`, `map` and `andThen` forms
+(Reify.reifyKernelRead, reifyInlinedCombinator). Before, the inliner expanded
+them first and the whole file ran the kernel path. The CHECK-MLIR line pins
+the fused path; the sibling DecodeStringStrictKernelTest still runs the
+kernel, and test/span-codegen/span_read_utf8_strict.mlir pins the lowering.
 -}
 
 -- DIVERGENCE: eco decodes UTF-8 strictly (overlong forms, surrogates, bad continuations fail); elm/bytes accepts them
 -- CHECK: bad: []
+-- CHECK-MLIR: eco.string.utf8_decode
 -- CHECK: t1_c3: "ok"
 -- CHECK: t1_e2: "ok"
 -- CHECK: t1_f0: "ok"

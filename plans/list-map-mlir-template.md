@@ -1,6 +1,7 @@
 ---
-status: done
-updated: 2026-10-27
+status: superseded
+updated: 2026-12-03
+superseded_by: "plans/eco-span-05-list.md (the licence is gone; every List.map spec is a template, SPAN_015)"
 ---
 
 # List.map forward MLIR template

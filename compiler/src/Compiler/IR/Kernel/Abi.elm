@@ -53,6 +53,9 @@ is not a saturated call (the alias body `map2 = Elm.Kernel.List.map2`, which a
 kernel builds the list in that element's kind, which no callback closure can
 supply when its own result is boxed, as a polymorphic-result kernel's is. Primitive-specialized kernels (the `Utils` comparisons, `Basics.add`,
 `sub`, `mul` and `pow`, `String.fromNumber`) have per-type C++ variants.
+`Scheduler.succeed` and `fail` have variants that build a Task holding an Int,
+Float or Char payload raw, and `Json.succeed` and `decodeNull` variants that
+build a decoder holding its value raw (plans/eco-span-02-canonical-kinds.md, G3).
 
 The symbol choice is `Compiler.GenerateMlir.KernelAbi`'s; where no variant
 matches the types (e.g. `Utils.compare` at `String`) the boxed root symbol is
@@ -79,6 +82,10 @@ suffixSelectingKernels =
         , ( "JsArray", "push" )
         , ( "JsArray", "unsafeSet" )
         , ( "MVar", "put" )
+        , ( "Scheduler", "succeed" )
+        , ( "Scheduler", "fail" )
+        , ( "Json", "succeed" )
+        , ( "Json", "decodeNull" )
         , ( "Basics", "add" )
         , ( "Basics", "sub" )
         , ( "Basics", "mul" )

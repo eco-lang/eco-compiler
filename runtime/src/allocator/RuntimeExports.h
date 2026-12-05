@@ -200,6 +200,62 @@ int32_t eco_string_uncons_char(HPtr s);
 // collect.
 HPtr eco_string_uncons_rest(HPtr s);
 
+// String spans (plans/eco-span-04-string.md). A `!eco.span.cursor<string, …>` is a pair of raw
+// pointers into a flat String's units, rebuilt from the String after each GC point.
+
+// The first unit of the flat String `s`: a UTF-16 leaf's or large String's units, a slice's base
+// units at its offset, a UTF-8 leaf's bytes, a UTF-8 view's base bytes at its offset. Null for the
+// Empty constant and for a rope. Never allocates or collects (gc-leaf). Generated code reaches it
+// only on the cold edge of the `__eco_string_data_inline` marker (EcoBackend), which handles the two
+// leaf forms inline.
+void* eco_string_data(HPtr s);
+
+// Asserts that `s` is the Empty constant or a flat String whose units are `width` bytes wide. Only a
+// codegen built with ECO_HEAP_VALIDATE emits calls of it. gc-leaf.
+void eco_string_check_width(HPtr s, int32_t width);
+
+// `s`, or for a rope a flat copy of it: a UTF-8 form when every unit is ASCII (and UTF-8 Strings are
+// enabled), else UTF-16. The calling thread's last rope and its copy are
+// cached (and kept alive) until another rope is flattened, so a template run again and again on one
+// rope (elm/parser on its source) copies it once. A GC point.
+HPtr eco_string_flat(HPtr s);
+
+// The `n` units of `s` from unit `start` (inside `s`), copied (`StringOps::sliceCopy`), or the Empty
+// constant for `n <= 0`. For `eco.span.extract`. A GC point.
+HPtr eco_string_extract(HPtr s, int64_t start, int64_t n);
+
+// The same range sharing `s`'s storage (`StringOps::sliceShare`). For `eco.span.view`. A GC point.
+HPtr eco_string_view(HPtr s, int64_t start, int64_t n);
+
+// A new String of `n` blank units, written through `eco_string_data` before anything reads it: a
+// UTF-8 form for `width` 1 (when UTF-8 Strings are enabled), else a UTF-16 one; its hash slot is
+// zeroed. The Empty constant for `n == 0`. A GC point.
+HPtr eco_string_builder_alloc(int64_t n, int32_t width);
+
+// The rope leaf stack, for the String templates that walk a rope's leaves in place instead of
+// flattening it (plans/eco-span-04, rope follow-up): a per-thread stack of flat Strings whose entries
+// are GC roots. A walk takes `eco_string_leaves_mark`, pushes the rope's leaves in order with
+// `eco_string_leaves_push` (which returns their count; the Empty constant pushes none), reads leaf `i`
+// with `eco_string_leaf_at(mark, i)` (current after any collection), and ends with
+// `eco_string_leaves_pop(mark)`; walks nest in stack order. None of these allocates on the heap.
+int64_t eco_string_leaves_mark(void);
+int64_t eco_string_leaves_push(HPtr s);
+HPtr eco_string_leaf_at(int64_t mark, int64_t i);
+void eco_string_leaves_pop(int64_t mark);
+
+// The String unit scratch, for a String built to a length not known in advance (`String.map`,
+// `String.filter` templates): a per-thread stack of UTF-16 units outside the heap. An accumulation
+// brackets its pushes between `eco_string_scratch_mark` and `eco_string_scratch_finish` with the
+// mark it returned; accumulations nest in stack order. The mark and pushes never collect.
+int64_t eco_string_scratch_mark(void);
+// Pushes the code point `cp`: one unit, or a surrogate pair above 0xFFFF.
+void eco_string_scratch_push_cp(int64_t cp);
+// Pushes the one UTF-16 unit `unit` as it is (a lone surrogate stays one).
+void eco_string_scratch_push_unit(int64_t unit);
+// The String of the units pushed since `mark`, popped: a UTF-8 form when all are ASCII and UTF-8
+// Strings are enabled, else a UTF-16 String, the Empty constant for none. A GC point.
+HPtr eco_string_scratch_finish(int64_t mark);
+
 // Allocates a 2-tuple holding `a` and `b`, and returns it. May collect.
 //
 // `unboxed_mask` is the slots' kind bitmap (slot 0 in bits 1..0, slot 1 in bits 3..2); a slot of kind 0
@@ -880,7 +936,7 @@ uint32_t eco_custom_get_char(HPtr val, uint32_t field_index);
 
 //===----------------------------------------------------------------------===//
 // Array element access (gc-leaf, non-allocating).
-// Index is `int64_t` to mirror the `Eco_Int` SSA operand on `eco.array.get`.
+// Index is `int64_t` to mirror the i64 index operand of `eco.span.load`.
 //===----------------------------------------------------------------------===//
 
 // As the tuple getters: element `index` of an Array, read as the named type. `index` is not checked.
@@ -930,11 +986,25 @@ void eco_validate_nursery_hptr_bits(uint64_t bits);
 // `array_hptr` must be a heap Array, not an embedded constant.
 HPtr eco_clone_array(HPtr array_hptr);
 
-// Checks HEAP_046 on the copy an `eco.array.set` stores into: the Array `array_hptr` is empty, or its
+// Checks HEAP_046 on an array an `eco.span.cursor` is made over: the Array `array_hptr` is empty, or its
 // element kind is `intended_kind` (0 boxed, 1 Int, 2 Float, 3 Char), and a kind-0 array holds no boxed
 // Int, Float or Char. Asserts; never writes, allocates or collects. Only a codegen built with
 // ECO_HEAP_VALIDATE emits calls of it.
 void eco_array_check_kind(HPtr array_hptr, uint32_t intended_kind);
+
+// Allocates the result array of a JsArray span template (plans/eco-span-03): capacity `capacity`,
+// length 0, element kind `kind` (0 boxed, 1 Int, 2 Float, 3 Char; 0 when `capacity` is 0, HEAP_046), and
+// a builder, since its fill calls back into Elm (HEAP_BUILDER_001). Compiled code fills it with
+// eco.span.store and publishes it with `eco_array_builder_finish`. A GC point.
+HPtr eco_array_builder_alloc(int64_t capacity, uint32_t kind);
+
+// Publishes an array from `eco_array_builder_alloc`: sets its length to `length` (at most its
+// capacity) and clears its builder bit (HEAP_BUILDER_003). Never allocates or collects.
+void eco_array_builder_finish(HPtr array_hptr, int64_t length);
+
+// Writes the slot word `word` into slots [pos, pos + count) of an array builder, for eco.span.fill;
+// a boxed builder's length then becomes pos + count (SPAN_005). Never collects.
+void eco_array_fill(HPtr array_hptr, int64_t pos, int64_t count, int64_t word);
 
 } // extern "C"
 

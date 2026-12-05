@@ -1,5 +1,5 @@
 ---
-status: not-started
+status: done
 updated: 2026-12-02
 ---
 
@@ -11,9 +11,10 @@ mapping this plan carries out; §2 below records why each decision was made.
 | Plan | Subject |
 |---|---|
 | **01 (this)** | The `eco.span` core over u8 spans; BytesFusion moved onto it; `eco.bf` deleted |
-| 02 | JsArray: 8-byte slot spans, the shared callback description, the first callback templates |
-| 03 | String: u8/u16 spans over six forms, ropes through `eco.span.for_each`, String templates |
-| 04 | List: chunk spans, the segmented foldr-order `List.map`, the list passes re-expressed on spans |
+| 02 | Canonical kinds: Int, Float and Char always unboxed in containers and callbacks (no span ops) |
+| 03 | JsArray: 8-byte slot spans, the shared callback description, the first callback templates |
+| 04 | String: u8/u16 spans over six forms, ropes through `eco.span.for_each`, String templates |
+| 05 | List: chunk spans, the segmented foldr-order `List.map`, the list passes re-expressed on spans |
 
 ## 1. Outcome
 
@@ -36,7 +37,7 @@ When this plan is done:
 - **Generated code is unchanged.** It is the same machine code apart from the `require` fix, so
   Bytes performance is unchanged; the benchmarks confirm it.
 
-What it lays down for plans 02–04:
+What it lays down for plans 03–05:
 - the parameterized cursor type `!eco.span.cursor<elem>`;
 - the family attribute;
 - `finish` as the publication point;
@@ -86,13 +87,13 @@ not part of the emitted vocabulary.
 - It takes the final cursor, so it is the last use of the encoder's cursor class. The analysis's
   existing "builder end after the last use in the alloc's block" rule then puts `builder_end` right
   after it.
-- It marks where the buffer is published. Plans 02 and 03 give it real work (`ElmArray.length`, a
+- It marks where the buffer is published. Plans 03 and 04 give it real work (`ElmArray.length`, a
   String's hash slot).
 - Hand-written fixtures may omit it.
 - **It must not be `Pure` or `NoMemoryEffect`.** It has no results, and `EcoControlFlowToSCF` runs
   MLIR's greedy pattern driver (`applyPatternsGreedily`, `EcoControlFlowToSCF.cpp:1222-1226`) before
   SpanToLLVM. That driver erases effect-free ops whose results are unused, which would delete every
-  `finish`, together with the builder-end placement and plan 02/03's publication point. It is declared
+  `finish`, together with the builder-end placement and plan 03/04's publication point. It is declared
   `MemoryEffects<[MemWrite]>`.
 
 **D4. Sizes, counts and lengths are `i32`, as today.**
@@ -229,7 +230,7 @@ def Eco_SpanCursor : Type<CPred<"llvm::isa<eco::SpanCursorType>($_self)">,
 
 `Eco_SpanCursor` is deliberately **not** a `BuildableType`. A parameterized type cannot be built
 without a value for its parameter, and making it buildable as `u8` would hard-code u8 into the formats
-plans 02–04 extend. Formats therefore either print the cursor's type or infer it (§4.2, "Assembly
+plans 03–05 extend. Formats therefore either print the cursor's type or infer it (§4.2, "Assembly
 formats"). `Eco_BFCursor` was buildable (`EcoBFOps.td:36-39`), which is why the BF formats could omit
 it.
 
@@ -295,7 +296,7 @@ operand … is not buildable"), so step 2's build is the check.
 
 ### 4.3 UTF-8 and Encoder ops
 
-**`EcoStringOps.td`** (new; plan 03 moves the other `eco.string.*` ops here):
+**`EcoStringOps.td`** (new; plan 04 moves the other `eco.string.*` ops here):
 
 | Op | Operands → results | GC point | Replaces / lowering copied from |
 |---|---|---|---|
@@ -526,7 +527,7 @@ Each step ends with the checks named in it. Tests run once, piped through `tee` 
    |---|---|
    | BFOPS_013 | Now says `eco.span.require` is unsigned and takes the untruncated `i64` length at variable-length sites; reference `span_require_negative.mlir` and `span_require_huge.mlir`. |
    | BFOPS_021 | Applies to `!eco.span.cursor`. |
-   | BFOPS_025 | The u8 cursor lowers to `{ptr, ptr}`; other elements are defined by plans 02–04. |
+   | BFOPS_025 | The u8 cursor lowers to `{ptr, ptr}`; other elements are defined by plans 03–05. |
    | BFOPS_028 | `cursor_rebase` recomputes the end pointer, and is internal. |
    | BFOPS_030–033 | Unchanged in substance: the span ops reach layouts only through the `elm_*` helpers (D8). |
    | BFOPS_039 | The internal ops (`cursor_offsets`, `cursor_rebase`, `builder_end`) and the `eco.builder` attribute replace `bf.offsets`/`rebase`/`builder.*`; `finish` is the encoder's last cursor use. |
@@ -710,7 +711,54 @@ fuses.
     the compiler's bytecode as text (`eco.custom<…>`), so it is expected to work. If it fails, it fails
     at step 6 with a parse error at the `!eco.span.cursor` type, not silently.
 
-## 11. Review log
+## 11. Results (2026-12-02)
+
+- **Built as planned**, with two format details: cursor types print qualified (`qualified(type(...))`,
+  else MLIR prints the stripped `<u8>`), and an `endian` prints without a space (`u16(be)`).
+- **Fixtures:** 92 translated by script plus hand-written `span_cursor_init`; with the 8 new ones, 101 in
+  `test/span-codegen/`, all passing. The bf suite passed (93) before its deletion.
+- **elm-tests:** 22249 + 918 passed. **JIT E2E (`full`, caches wiped):** 3316/3317 before the fix below;
+  the remainder of `full` (js-e2e, overrides, compiler-io, node-addon, driver-cli, max-smoke) did not run
+  after that failure, so it is part of the owed gate.
+- **§8 correction.** Elm on node gives `Just ""` for `string` with a length of -1 (its read loop runs no
+  iteration), not `Nothing`; `bytes` gives `Nothing`. eco's C++ kernel gives `Nothing`. Decided (user, 2026-12-02):
+  eco keeps `Nothing`; the case is the divergence test
+  `test/eco-divergence/src/DecodeStringNegativeLengthTest.elm`. None of the §8 decoders fuses, in any shape tried (point-free and lambda
+  `andThen`, top-level and function-local, `ECO_INLINE_THRESHOLD=0`): the inliner expands `andThen` before
+  the reifier sees it. So `DecodeBytesNegativeLengthTest` checks the kernel path; `span_require_negative`
+  and `span_require_huge` check the require.
+- **Step 7 diff.** `ecoc -emit=llvm` is unoptimized, so SSA and label numbers were normalized before
+  diffing. Benchmark program: the only change is the `require` compare at the two counted-loop sites.
+  Five largest fixtures: four identical; `read_utf8_strict` differs in the `require` and in the
+  `data`/`len` calls a span `alloc` always makes (the bf fixture allocated without `cursor.init`; the
+  emitter never does).
+- **Step 7 numbers** (`local-dev/bench-span01-{base,new}.json`): all 12 workloads within ±4.2 % (largest
+  adler32 +4.2 %, utf8-bytes +3.7 %), all `ok`. `local-dev/bench-eco-wrap.sh` was re-created (Stage 1
+  front end + `eco-boot-native`).
+
+- **Full gate, 2026-12-02** (caches wiped; logs in /tmp/gate-span01/): JIT E2E 3225/3225 (the bf
+  fixtures gone, one conformance test added); js-e2e eco-system 270 and elm-conformance 41 passed, and the
+  rest of `full` green; bootstrap 4b/8c/9b fixed points held; AOT 1541/1541; stress 115/115; elm-tests
+  22249 + 918; build-validate check 3226/3226 (its six `[heap-validate]` lines come from the negative-control
+  unit tests that break the heap on purpose); build-validate stress 115/115 with no `[heap-validate]` line.
+  Under `benchmarks/heap-config-gc-pressure.json`, validate stress was 113/115: `EcoSystemSocket` and
+  `EcoSystemWebSocket` time out at 60 s with that config in the normal tree too, and pass in 7-8 s
+  without it. Neither program contains a span op, so this plan is not the cause; it is a config/test
+  interaction, not investigated further.
+- **Step 10** (gc-leaf helpers, optional) was not taken.
+
+### 11.1 Follow-up: inlined decoders fuse (2026-12-02)
+
+Decoders that arrive inlined (`Decoder (Elm.Kernel.Bytes.read_* ...)`, inlined `andThen`/`map`/`succeed`)
+are now recognised by Reify, so `unsignedInt16 BE`, `float32 LE`, `andThen bytes/string n`, `map` and
+`succeed` fuse. `elm_utf8_decode` and the kernel's `read_string` share `Elm::decodeUtf8Bytes`, so fused
+strings keep the kernel's UTF-8 view/leaf forms (the first benchmark run had UTF-16 strings, +54 to +178 %
+on `string-search-*-utf8`/`string-eq-mixed`). Full gate + heap-validate green (`/tmp/gate-span01d`).
+Benchmarks `20261202-213633-span01-fusion2` (suite, median 0.0 % vs `20261202-162627-native-sizes`,
+outliers re-run at 15 runs all within noise) and self-build `20261202-213839-span01-fusion2`
+(median 60.37 s vs 61.21 s).
+
+## 12. Review log
 
 The earlier draft of this plan was reviewed adversarially against the code on 2026-12-02, and these
 changes came from it:

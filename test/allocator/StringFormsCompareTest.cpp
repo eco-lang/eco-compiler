@@ -333,7 +333,7 @@ size_t runMatrix(RootedPool& entries, const std::vector<Entry>& es, const char* 
     return pairs;
 }
 
-void test_six_forms_equal_and_compare() {
+void test_six_forms_equal_and_compare() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     if (!Allocator::instance().getConfig().utf8_strings_enabled)
         TEST_FAIL("precondition: utf8_strings_enabled is off, the UTF-8 forms cannot be built");

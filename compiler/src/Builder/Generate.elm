@@ -94,7 +94,7 @@ import Compiler.MonoOpt.GenCallCensus as GenCallCensus
 import Compiler.MonoOpt.GlobalOptimize as MonoGlobalOptimize
 import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
 import Compiler.MonoOpt.ListCombinators as ListCombinators
-import Compiler.MonoOpt.MapTemplate as MapTemplate
+import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Compiler.Monomorphize.Diff as MonoDiff
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.Solver.Monomorphize as MonoSolver
@@ -930,6 +930,15 @@ runMonoOptPipeline ecoConfig stats globalTypeEnv assignedRaw =
                         ++ String.fromInt pre.debugValues.rewritten
                         ++ " flattened="
                         ++ String.fromInt pre.debugValues.flattened
+                    )
+            )
+        |> Task.andThen
+            (\_ ->
+                writeReport
+                    ("pre-kernel-values: values="
+                        ++ String.fromInt pre.kernelValues.values
+                        ++ " partials="
+                        ++ String.fromInt pre.kernelValues.partials
                     )
             )
         |> Task.andThen (\_ -> writeReport (renderPreInlineReport pre.inline))
@@ -1779,9 +1788,10 @@ globalOptReportStep cfg ( hoistedGraph, carry ) =
                     -- Derived here from the final graph rather than taken
                     -- from the backend, which derives it again for emission.
                     writeLnErr
-                        (MapTemplate.report
-                            (MapTemplate.derive mapTemplateCfg hoistedGraph)
+                        (ListTemplate.report
+                            (ListTemplate.derive mapTemplateCfg hoistedGraph)
                         )
+                        |> Task.andThen (\_ -> writeLnErr (AbiCloning.renderCallbackCensus goStats.abiCloning))
 
                 else
                     Task.succeed ()

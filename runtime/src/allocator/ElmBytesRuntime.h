@@ -92,13 +92,14 @@ u32 elm_utf8_copy(HPtr elmString, u8* dst);
 
 // Returns the String decoded from the `len` bytes at `offset` in the Bytes value `buffer`, or the null
 // word 0 if those bytes are not valid UTF-8. A GC point when `len` is not 0 and
-// the bytes are valid.
+// the bytes are valid. It is `Elm::decodeUtf8Bytes`, the decode of the Bytes kernel's `read_string`
+// too, so a fused decoder and the kernel reject the same input and return the same String forms.
 //
 // `buffer` must hold at least `offset + len` bytes; nothing checks it. Overlong encodings, encoded
-// surrogates and code points above U+10FFFF count as invalid. A valid result is always a UTF-16 String,
-// or the Empty constant when `len` is 0, and 0 is never an Elm value, so it cannot be mistaken for one.
-// The buffer is taken as an HPointer rather than a pointer to its bytes because the function allocates
-// partway through; it roots `buffer` across that allocation and finds its bytes again afterwards.
+// surrogates and code points above U+10FFFF count as invalid. 0 is never an Elm value, so it cannot be
+// mistaken for a result. The buffer is taken as an HPointer rather than a pointer to its bytes because
+// the function allocates partway through; it roots `buffer` across that allocation and finds its bytes
+// again afterwards.
 HPtr elm_utf8_decode(HPtr buffer, u32 offset, u32 len);
 
 // ============================================================================
@@ -142,3 +143,4 @@ HPtr elm_list_reverse(HPtr list);
 #ifdef __cplusplus
 }
 #endif
+

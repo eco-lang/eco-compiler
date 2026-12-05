@@ -27,6 +27,34 @@ HPtr Elm_Kernel_Scheduler_fail(HPtr error) {
     return HPtr::fromBits(encode(t));
 }
 
+// The Int, Float and Char variants (plans/eco-span-02, G3): the payload arrives raw and the Task holds it
+// raw with its slot kind; the stepper hands it to the continuation the same way.
+HPtr Elm_Kernel_Scheduler_succeed_Int(int64_t value) {
+    return HPtr::fromBits(encode(Elm::Platform::Scheduler::instance().taskSucceedKind(alloc::unboxedInt(value), 1)));
+}
+
+HPtr Elm_Kernel_Scheduler_succeed_Float(double value) {
+    return HPtr::fromBits(encode(Elm::Platform::Scheduler::instance().taskSucceedKind(alloc::unboxedFloat(value), 2)));
+}
+
+HPtr Elm_Kernel_Scheduler_succeed_Char(uint64_t value_raw) {
+    return HPtr::fromBits(encode(Elm::Platform::Scheduler::instance().taskSucceedKind(
+        alloc::unboxedChar(static_cast<u32>(value_raw & 0xFFFFFFFFu)), 3)));
+}
+
+HPtr Elm_Kernel_Scheduler_fail_Int(int64_t error) {
+    return HPtr::fromBits(encode(Elm::Platform::Scheduler::instance().taskFailKind(alloc::unboxedInt(error), 1)));
+}
+
+HPtr Elm_Kernel_Scheduler_fail_Float(double error) {
+    return HPtr::fromBits(encode(Elm::Platform::Scheduler::instance().taskFailKind(alloc::unboxedFloat(error), 2)));
+}
+
+HPtr Elm_Kernel_Scheduler_fail_Char(uint64_t error_raw) {
+    return HPtr::fromBits(encode(Elm::Platform::Scheduler::instance().taskFailKind(
+        alloc::unboxedChar(static_cast<u32>(error_raw & 0xFFFFFFFFu)), 3)));
+}
+
 HPtr Elm_Kernel_Scheduler_andThen(HPtr closure, HPtr task) {
     uint64_t closure_bits = closure.toBits();
     uint64_t task_bits = task.toBits();

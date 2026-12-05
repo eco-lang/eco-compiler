@@ -360,8 +360,10 @@ static void test_char_ordering_kernels() {
         rs.removeRoot(&l2);
         rs.removeRoot(&l1);
     }
-    // ... and with one head boxed, the other unboxed (the mixed arm), in both argument orders.
+    // ... and with one head boxed, the other unboxed (the mixed arm), in both argument orders. An Elm heap
+    // never holds such a list (G1, HEAP_046); the arm is kept, so this synthetic one still tests it.
     {
+        G1SyntheticHeapScope g1Synthetic;
         HPointer boxedHead = eco_alloc_char(0xE000u).toHPointer();
         rs.addRoot(&boxedHead);
         HPointer l1 = alloc::listNil(), l2 = alloc::listNil();

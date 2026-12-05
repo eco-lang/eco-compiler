@@ -105,7 +105,7 @@
 #include "platform/WaitServiceTest.hpp"
 #include "codegen/CodegenIsolatedTest.hpp"
 #include "codegen/CodegenHarnessSelfTest.hpp"
-#include "bf-codegen/BFCodegenTest.hpp"
+#include "span-codegen/SpanCodegenTest.hpp"
 #include "elm/ElmTest.hpp"
 #include "elm-bytes/ElmBytesTest.hpp"
 #include "eco-kernel/EcoKernelTest.hpp"
@@ -779,7 +779,7 @@ static IsolatedSuites buildIsolatedSuites() {
 
 // `<self> --isolated-child <result> <kind> <args…>`: one test in this freshly
 // spawned process (SpawnedChildren.hpp). Kinds: `case <suite> <test>`,
-// `codegen <path>`, `bf-codegen <path>`, `elm <test|process> <mlir> <elm> <flags>`.
+// `codegen <path>`, `span-codegen <path>`, `elm <test|process> <mlir> <elm> <flags>`.
 static int runIsolatedChild(int argc, char* argv[]) {
     if (argc < 4) {
         std::cerr << "usage: " << argv[0] << " " << eco_test::kChildFlag << " <result> <kind> <args…>\n";
@@ -800,8 +800,8 @@ static int runIsolatedChild(int argc, char* argv[]) {
     if (kind == "codegen" && args.size() == 2) {
         return IsolatedTestRunner::runChild(result, [&] { CodegenIsolatedTest::runCodegenTest(args[1]); });
     }
-    if (kind == "bf-codegen" && args.size() == 2) {
-        return IsolatedTestRunner::runChild(result, [&] { BFCodegenTest::runBFCodegenTest(args[1]); });
+    if (kind == "span-codegen" && args.size() == 2) {
+        return IsolatedTestRunner::runChild(result, [&] { SpanCodegenTest::runSpanCodegenTest(args[1]); });
     }
     if (kind == "elm") {
         return ElmE2EBase::runElmChild(result, args);
@@ -1426,13 +1426,13 @@ int main(int argc, char* argv[]) {
     // which returns an empty vector, producing zero-test suites.
     auto codegenTests = std::make_unique<CodegenIsolatedTest::CodegenParallelTestSuite>(
         "win-skipped-codegen/");
-    auto bfCodegenTests = std::make_unique<BFCodegenTest::BFCodegenParallelTestSuite>(
-        "win-skipped-bf-codegen/");
+    auto spanCodegenTests = std::make_unique<SpanCodegenTest::SpanCodegenParallelTestSuite>(
+        "win-skipped-span-codegen/");
 #else
     auto codegenTests = CodegenIsolatedTest::buildCodegenTestSuite();
 
-    // BF-Codegen tests (ByteFusion dialect tests) - parallel isolated execution
-    auto bfCodegenTests = BFCodegenTest::buildBFCodegenTestSuite();
+    // Span-Codegen tests (eco.span op tests) - parallel isolated execution
+    auto spanCodegenTests = SpanCodegenTest::buildSpanCodegenTestSuite();
 #endif
 
     // Elm end-to-end tests (compile Elm -> MLIR -> JIT)
@@ -1519,7 +1519,7 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(largeBodyChurnTests));
     suite.add(std::move(codegenHarnessSelfTests));
     suite.add(std::move(codegenTests));
-    suite.add(std::move(bfCodegenTests));
+    suite.add(std::move(spanCodegenTests));
     suite.add(std::move(elmE2ETests));
     suite.add(std::move(elmBytesTests));
     suite.add(std::move(ecoKernelTests));

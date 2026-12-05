@@ -62,8 +62,10 @@ HPointer boxedFloatList(f64 v) {
     return alloc::cons(alloc::boxed(f), alloc::listNil(), static_cast<u8>(0));
 }
 
-// UTILS-02: mixed boxed/unboxed Float list heads must order like two unboxed heads.
+// UTILS-02: mixed boxed/unboxed Float list heads must order like two unboxed heads. An Elm heap never
+// holds a boxed Float head (G1, HEAP_046); the mixed arm is kept, so these synthetic lists still test it.
 void testMixedFloatListCompare() {
+    G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     const f64 nan = std::numeric_limits<f64>::quiet_NaN();
 

@@ -1021,9 +1021,43 @@ static void checkStampedBodies(Module &m) {
     }
 }
 
+// Returns whether every scope in the `!noalias` list `md` belongs to the
+// alias scope domain SpanToLLVM gives the array builders ("eco.span.array").
+static bool isSpanArrayNoalias(const MDNode *md) {
+    if (!md || md->getNumOperands() == 0)
+        return false;
+    for (const MDOperand &op : md->operands()) {
+        auto *scope = dyn_cast<MDNode>(op.get());
+        if (!scope || scope->getNumOperands() < 2)
+            return false;
+        // The domain is `!{!self, ..., !"eco.span.array"}`: its name is the
+        // last operand.
+        auto *domain = dyn_cast<MDNode>(scope->getOperand(1).get());
+        if (!domain || domain->getNumOperands() < 2)
+            return false;
+        auto *name = dyn_cast<MDString>(domain->getOperand(domain->getNumOperands() - 1).get());
+        if (!name || name->getString() != "eco.span.array")
+            return false;
+    }
+    return true;
+}
+
 void runRS4GCAndMaybeFramePointers(Module &m, const RS4GCOptions &opts) {
     if (!opts.preDumpPath.empty())
         dumpIRTo(m, opts.preDumpPath, "pre-rs4gc");
+
+    // RS4GC drops `!noalias` from every load and store, since a statepoint
+    // touches the whole heap. A span template's load is `noalias` with the
+    // stores into an array allocated after the loaded array existed, a
+    // property no statepoint changes (plans/eco-span-03 P3.7), so those lists
+    // are put back afterwards; the scope declarations are calls RS4GC keeps.
+    SmallVector<std::pair<WeakVH, MDNode *>, 32> spanNoalias;
+    for (Function &f : m)
+        for (BasicBlock &bb : f)
+            for (Instruction &i : bb)
+                if (isa<LoadInst>(i))
+                    if (MDNode *md = i.getMetadata(LLVMContext::MD_noalias); isSpanArrayNoalias(md))
+                        spanNoalias.emplace_back(WeakVH(&i), md);
 
     if (gcFreeLeafMode() == GcFreeMode::Stamp)
         checkStampedBodies(m);
@@ -1044,6 +1078,10 @@ void runRS4GCAndMaybeFramePointers(Module &m, const RS4GCOptions &opts) {
     ModulePassManager MPM;
     addEcoGCPipeline(MPM);
     MPM.run(m, MAM);
+
+    for (auto &[vh, md] : spanNoalias)
+        if (auto *i = dyn_cast_or_null<Instruction>(vh))
+            i->setMetadata(LLVMContext::MD_noalias, md);
 
     if (!opts.postDumpPath.empty())
         dumpIRTo(m, opts.postDumpPath, "rs4gc");
@@ -1230,6 +1268,78 @@ void internalizeAndDCE(Module &m, ArrayRef<std::string> keep) {
     ModulePassManager MPM;
     MPM.addPass(GlobalDCEPass());
     MPM.run(m, MAM);
+}
+
+// Returns whether a call `cb` may run a GC: it does unless its callee is an
+// LLVM intrinsic or a function declared or stamped `gc-leaf-function`. An
+// indirect call may.
+static bool reresolveCallMayCollect(const CallBase &cb) {
+    const Function *f = cb.getCalledFunction();
+    if (!f)
+        return !cb.isInlineAsm();
+    return !(f->isIntrinsic() || f->hasFnAttribute("gc-leaf-function"));
+}
+
+// Returns whether no call that may run a GC lies on the way back from `at` to
+// the definition of `prev`, following unique predecessors from the start of a
+// block; false when the walk leaves a block with several predecessors, reaches
+// the entry without finding `prev`, or runs past a bound.
+static bool noGcPointSince(Value *prev, Instruction *at) {
+    BasicBlock *bb = at->getParent();
+    BasicBlock::reverse_iterator it(at->getIterator());
+    unsigned budget = 4096;
+    while (bb && budget > 0) {
+        for (auto e = bb->rend(); it != e && budget > 0; ++it, --budget) {
+            Instruction &inst = *it;
+            if (&inst == prev)
+                return true;
+            if (auto *cb = dyn_cast<CallBase>(&inst))
+                if (reresolveCallMayCollect(*cb))
+                    return false;
+        }
+        if (auto *arg = dyn_cast<Argument>(prev))
+            if (bb == &bb->getParent()->getEntryBlock())
+                return arg->getParent() == bb->getParent();
+        bb = bb->getUniquePredecessor();
+        if (bb)
+            it = bb->rbegin();
+    }
+    return false;
+}
+
+// Replaces each `__eco_reresolve_fwd(buffer, prev)` marker call in `m`, which
+// SpanGCSafety placed after an op that might collect to re-resolve an array
+// base (plans/eco-span-03 P3.7): with `prev` itself when no call that may
+// collect lies between `prev`'s definition and the marker (the op turned out
+// GC-free, CGEN_072), and with a `__eco_resolve_fwd(buffer)` marker otherwise,
+// which `expandInlineDerefs` then expands. A forwarding word is written only
+// during a collection, so `prev` stays resolved while none can run.
+static void expandReresolveMarkers(Module &m) {
+    Function *marker = m.getFunction("__eco_reresolve_fwd");
+    if (!marker || marker->use_empty())
+        return;
+    PointerType *as1 = PointerType::get(m.getContext(), 1);
+    FunctionCallee resolve = m.getOrInsertFunction(
+        "__eco_resolve_fwd", FunctionType::get(as1, {as1}, /*isVarArg=*/false));
+    if (auto *rf = dyn_cast<Function>(resolve.getCallee()))
+        rf->addFnAttr("gc-leaf-function");
+    SmallVector<CallInst *, 32> calls;
+    for (User *u : marker->users())
+        if (auto *ci = dyn_cast<CallInst>(u))
+            calls.push_back(ci);
+    for (CallInst *ci : calls) {
+        Value *buffer = ci->getArgOperand(0);
+        Value *prev = ci->getArgOperand(1);
+        Value *replacement;
+        if (noGcPointSince(prev, ci)) {
+            replacement = prev;
+        } else {
+            IRBuilder<> b(ci);
+            replacement = b.CreateCall(resolve, {buffer}, "eco.reresolved");
+        }
+        ci->replaceAllUsesWith(replacement);
+        ci->eraseFromParent();
+    }
 }
 
 // Replaces each `__eco_resolve_fwd` marker call in `m` with an inline
@@ -1557,6 +1667,68 @@ static void expandInlineAllocs(Module &m,
     if (decisions && gotUnchecked != expectUnchecked)
         report_fatal_error("expandInlineAllocs: CGEN_074 unchecked-marker "
                            "bookkeeping mismatch");
+}
+
+// Replaces each `__eco_alloc_inline_dyn(size)` marker call in `m` with the same checked bump diamond as
+// `__eco_alloc_inline`, for a size known only at run time (plans/eco-span-05 D7: a List template's backing
+// of up to 510 elements). The size must be a multiple of 8 in (0, 4096], which the slow path asserts; the
+// emitter guarantees it. Capacity hoisting never covers this marker (CGEN_074 sees an unknown size), so it
+// is always checked. Must run before RS4GC; erases the marker declaration.
+static void expandInlineAllocsDyn(Module &m, bool allowTls) {
+    Function *marker = m.getFunction("__eco_alloc_inline_dyn");
+    if (!marker)
+        return;
+    LLVMContext &ctx = m.getContext();
+    Type *i64Ty = Type::getInt64Ty(ctx);
+    Type *i8Ty = Type::getInt8Ty(ctx);
+    PointerType *as0 = PointerType::get(ctx, 0);
+    PointerType *as1 = PointerType::get(ctx, 1);
+    FunctionCallee bumpStateCallee = m.getOrInsertFunction(
+        "eco_bump_state", FunctionType::get(as0, {}, /*isVarArg=*/false));
+    if (auto *bs = dyn_cast<Function>(bumpStateCallee.getCallee())) {
+        bs->setDoesNotAccessMemory();
+        bs->setDoesNotThrow();
+        bs->setWillReturn();
+        bs->setSpeculatable();
+        bs->addFnAttr("gc-leaf-function");
+    }
+    GlobalVariable *bumpStateTls =
+        (allowTls && bumpStateInlineEnabled()) ? getOrCreateBumpStateTls(m) : nullptr;
+    FunctionCallee slowCallee = m.getOrInsertFunction(
+        "eco_alloc_inline_slow", FunctionType::get(as1, {i64Ty}, /*isVarArg=*/false));
+    if (auto *sf = dyn_cast<Function>(slowCallee.getCallee()))
+        sf->setDoesNotThrow();
+    MDNode *unlikely = MDBuilder(ctx).createBranchWeights(/*slow=*/1, /*fast=*/1u << 20);
+
+    SmallVector<CallInst *, 16> calls;
+    for (User *u : marker->users())
+        if (auto *ci = dyn_cast<CallInst>(u))
+            calls.push_back(ci);
+    for (CallInst *ci : calls) {
+        Value *size = ci->getArgOperand(0);
+        IRBuilder<> b(ci);
+        Value *state = emitBumpStateAddr(b, bumpStateTls, bumpStateCallee);
+        Value *top = b.CreateAlignedLoad(as1, state, Align(8), "eco.bump.top");
+        Value *endp = b.CreateGEP(i8Ty, state, {b.getInt64(8)}, "eco.bump.endp");
+        Value *end = b.CreateAlignedLoad(as1, endp, Align(8), "eco.bump.end");
+        Value *newTop = b.CreateGEP(i8Ty, top, {size}, "eco.bump.new");
+        Value *miss = b.CreateICmpUGT(newTop, end, "eco.bump.miss");
+        Instruction *thenTerm = nullptr, *elseTerm = nullptr;
+        SplitBlockAndInsertIfThenElse(miss, ci, &thenTerm, &elseTerm, unlikely);
+        IRBuilder<> tb(thenTerm);
+        CallInst *slowObj = tb.CreateCall(slowCallee, {size}, "eco.alloc.slow");
+        IRBuilder<> eb(elseTerm);
+        eb.CreateAlignedStore(newTop, state, Align(8));
+        IRBuilder<> pb(&*ci->getParent()->getFirstInsertionPt());
+        PHINode *phi = pb.CreatePHI(as1, 2, "eco.alloc.obj");
+        phi->addIncoming(top, elseTerm->getParent());
+        phi->addIncoming(slowObj, thenTerm->getParent());
+        ci->replaceAllUsesWith(phi);
+        ci->eraseFromParent();
+    }
+    if (!marker->use_empty())
+        report_fatal_error("expandInlineAllocsDyn: surviving __eco_alloc_inline_dyn use");
+    marker->eraseFromParent();
 }
 
 //===----------------------------------------------------------------------===//
@@ -2450,6 +2622,365 @@ static void expandStringLenMarkers(Module &m) {
 
     if (!marker->use_empty())
         report_fatal_error("expandStringLenMarkers: surviving marker use");
+    marker->eraseFromParent();
+}
+
+// The byte offsets of the units of the two String leaf forms, which `__eco_string_data_inline` reads
+// inline (plans/eco-span-04, inline follow-up); every other form goes to eco_string_data.
+static constexpr uint64_t kStringCharsOffset = offsetof(Elm::ElmString, chars);
+static constexpr uint64_t kStringUtf8BytesOffset = offsetof(Elm::ElmStringUtf8Leaf, bytes);
+static_assert(kStringCharsOffset == 8 && kStringUtf8BytesOffset == 8,
+              "a String leaf's units moved; expandStringDataMarkers reads them directly");
+// The fields the other flat forms are read through (plans/eco-span-04, slice/large/view follow-up): a
+// large String's or large Bytes' pinned `body` word, a slice's or UTF-8 view's `base` word and `offset`,
+// and a ByteBuffer's bytes (a view's base).
+static constexpr uint64_t kLargeStringBodyOffset = offsetof(Elm::LargeStringHeader, body);
+static constexpr uint64_t kLargeBytesBodyOffset = offsetof(Elm::LargeByteHeader, body);
+static constexpr uint64_t kSliceBaseOffset = offsetof(Elm::ElmStringSlice, base);
+static constexpr uint64_t kSliceOffsetOffset = offsetof(Elm::ElmStringSlice, offset);
+static constexpr uint64_t kUtf8ViewBaseOffset = offsetof(Elm::ElmStringUtf8View, base);
+static constexpr uint64_t kUtf8ViewOffsetOffset = offsetof(Elm::ElmStringUtf8View, offset);
+static constexpr uint64_t kByteBufferBytesOffset = offsetof(Elm::ByteBuffer, bytes);
+static_assert(kLargeStringBodyOffset == 8 && kLargeBytesBodyOffset == 8 && kSliceBaseOffset == 8 &&
+                  kSliceOffsetOffset == 16 && kUtf8ViewBaseOffset == 8 && kUtf8ViewOffsetOffset == 16 &&
+                  kByteBufferBytesOffset == 8,
+              "a String form's fields moved; expandStringDataMarkers reads them directly");
+// The address bits of an HPointer word (hpToAddr): a large body's address.
+static constexpr uint64_t kHPointerAddrMask = (1ULL << (POINTER_BITS + 3)) - 1;
+
+// Emits, before `ci`, the test whether the String `v` is an embedded constant (the Empty constant, for a
+// String) and splits the block there: returns the branch to the constant arm and to the heap arm, `ci`
+// left at the start of the join block. The ptrtoint chain stays in one block (REP_LLVM_001(d)), as in
+// expandStringLenMarkers.
+static std::pair<Instruction *, Instruction *> splitOnStringConstant(CallInst *ci, Value *v) {
+    Type *i64Ty = Type::getInt64Ty(ci->getContext());
+    IRBuilder<> b(ci);
+    Value *bits = b.CreatePtrToInt(v, i64Ty, "eco.strbits");
+    Value *ptrInd = b.CreateAnd(b.CreateLShr(bits, PTR_IND_BIT), 1);
+    Value *isConst = b.CreateICmpNE(ptrInd, ConstantInt::get(i64Ty, 0), "eco.strconst");
+    Instruction *constTerm = nullptr, *heapTerm = nullptr;
+    SplitBlockAndInsertIfThenElse(isConst, ci, &constTerm, &heapTerm);
+    return {constTerm, heapTerm};
+}
+
+// Collects the direct calls of `marker`.
+static SmallVector<CallInst *, 64> markerCalls(Function *marker) {
+    SmallVector<CallInst *, 64> calls;
+    for (User *u : marker->users())
+        if (auto *ci = dyn_cast<CallInst>(u))
+            calls.push_back(ci);
+    return calls;
+}
+
+// Replaces each `__eco_string_shape_inline` marker call in `m` (eco.string.shape and eco.string.width,
+// plans/eco-span-04 inline follow-up) with the form of the String read from its tag:
+//
+//   embedded constant (the Empty constant)          -> 0
+//   Tag_StringUtf8Leaf, Tag_StringUtf8View           -> 1
+//   Tag_StringRope                                   -> 3
+//   any other tag (Tag_String, a large String, a slice) -> 2
+//
+// as eco_string_data defines the forms (SPAN_009). The heap arm resolves forwarding with a
+// __eco_resolve_fwd call, which expandInlineDerefs expands, so this MUST run before it. Erases the marker;
+// stops the process with a fatal error if a use survives.
+static void expandStringShapeMarkers(Module &m) {
+    Function *marker = m.getFunction("__eco_string_shape_inline");
+    if (!marker) return;
+    LLVMContext &ctx = m.getContext();
+    Type *i32Ty = Type::getInt32Ty(ctx);
+    PointerType *as1 = PointerType::get(ctx, 1);
+    const uint64_t tagMask = (1ULL << TAG_BITS) - 1;
+    FunctionCallee fwdMarker = m.getOrInsertFunction(
+        "__eco_resolve_fwd", FunctionType::get(as1, {as1}, /*isVarArg=*/false));
+    if (auto *ff = dyn_cast<Function>(fwdMarker.getCallee()))
+        ff->addFnAttr("gc-leaf-function");
+    auto k = [&](uint64_t v) { return ConstantInt::get(i32Ty, v); };
+
+    for (CallInst *ci : markerCalls(marker)) {
+        Value *v = ci->getArgOperand(0);
+        auto [constTerm, heapTerm] = splitOnStringConstant(ci, v);
+        BasicBlock *contBB = ci->getParent();
+        IRBuilder<> hb(heapTerm);
+        CallInst *base = hb.CreateCall(fwdMarker, {v}, "eco.strbase");
+        Value *tag = hb.CreateAnd(hb.CreateAlignedLoad(i32Ty, base, Align(8), "eco.strhdr"), tagMask);
+        Value *isUtf8 = hb.CreateOr(hb.CreateICmpEQ(tag, k(Elm::Tag_StringUtf8Leaf)),
+                                    hb.CreateICmpEQ(tag, k(Elm::Tag_StringUtf8View)));
+        Value *isRope = hb.CreateICmpEQ(tag, k(Elm::Tag_StringRope));
+        Value *shape = hb.CreateSelect(isRope, k(3), hb.CreateSelect(isUtf8, k(1), k(2)), "eco.strshape");
+        IRBuilder<> pb(&*contBB->getFirstInsertionPt());
+        PHINode *phi = pb.CreatePHI(i32Ty, 2, "eco.strshape.phi");
+        phi->addIncoming(k(0), constTerm->getParent());
+        phi->addIncoming(shape, heapTerm->getParent());
+        ci->replaceAllUsesWith(phi);
+        ci->eraseFromParent();
+    }
+    if (!marker->use_empty())
+        report_fatal_error("expandStringShapeMarkers: surviving marker use");
+    marker->eraseFromParent();
+}
+
+// Replaces each `__eco_list_node_kind_inline` marker call in `m` (eco.list.node_kind, plans/eco-span-05) with
+// what the list node is, read from its tag: 0 for an embedded constant (Nil) or any other tag, 1 for a cons
+// cell, 2 for a chunk. The heap arm resolves forwarding with `__eco_resolve_fwd`, so this MUST run before
+// expandInlineDerefs. Erases the marker; a surviving use is fatal.
+static void expandListNodeKindMarkers(Module &m) {
+    Function *marker = m.getFunction("__eco_list_node_kind_inline");
+    if (!marker) return;
+    LLVMContext &ctx = m.getContext();
+    Type *i32Ty = Type::getInt32Ty(ctx);
+    PointerType *as1 = PointerType::get(ctx, 1);
+    const uint64_t tagMask = (1ULL << TAG_BITS) - 1;
+    FunctionCallee fwdMarker = m.getOrInsertFunction(
+        "__eco_resolve_fwd", FunctionType::get(as1, {as1}, /*isVarArg=*/false));
+    if (auto *ff = dyn_cast<Function>(fwdMarker.getCallee()))
+        ff->addFnAttr("gc-leaf-function");
+    auto k = [&](uint64_t v) { return ConstantInt::get(i32Ty, v); };
+    for (CallInst *ci : markerCalls(marker)) {
+        Value *v = ci->getArgOperand(0);
+        auto [constTerm, heapTerm] = splitOnStringConstant(ci, v);
+        BasicBlock *contBB = ci->getParent();
+        IRBuilder<> hb(heapTerm);
+        CallInst *base = hb.CreateCall(fwdMarker, {v}, "eco.listbase");
+        Value *tag = hb.CreateAnd(hb.CreateAlignedLoad(i32Ty, base, Align(8), "eco.listhdr"), tagMask);
+        Value *kind = hb.CreateSelect(hb.CreateICmpEQ(tag, k(Elm::Tag_Cons)), k(1),
+                                      hb.CreateSelect(hb.CreateICmpEQ(tag, k(Elm::Tag_ConsChunk)), k(2), k(0)),
+                                      "eco.listkind");
+        IRBuilder<> pb(&*contBB->getFirstInsertionPt());
+        PHINode *phi = pb.CreatePHI(i32Ty, 2, "eco.listkind.phi");
+        phi->addIncoming(k(0), constTerm->getParent());
+        phi->addIncoming(kind, heapTerm->getParent());
+        ci->replaceAllUsesWith(phi);
+        ci->eraseFromParent();
+    }
+    if (!marker->use_empty())
+        report_fatal_error("expandListNodeKindMarkers: surviving marker use");
+    marker->eraseFromParent();
+}
+
+// Returns an earlier call of `marker` on the same String as `at` with no call that may collect between it
+// and `at`, walking back through unique predecessors as noGcPointSince does; null when there is none.
+static CallInst *earlierStringDataRead(Function *marker, CallInst *at) {
+    Value *str = at->getArgOperand(0);
+    BasicBlock *bb = at->getParent();
+    BasicBlock::reverse_iterator it(at->getIterator());
+    unsigned budget = 4096;
+    while (bb && budget > 0) {
+        for (auto e = bb->rend(); it != e && budget > 0; ++it, --budget) {
+            auto *cb = dyn_cast<CallBase>(&*it);
+            if (!cb)
+                continue;
+            if (cb->getCalledFunction() == marker && cb->getArgOperand(0) == str)
+                return cast<CallInst>(cb);
+            if (reresolveCallMayCollect(*cb))
+                return nullptr;
+        }
+        bb = bb->getUniquePredecessor();
+        if (bb)
+            it = bb->rbegin();
+    }
+    return nullptr;
+}
+
+// Replaces each `__eco_string_data_inline` marker call in `m` (a String cursor's data pointer,
+// plans/eco-span-04 inline follow-up) with:
+//
+//   embedded constant (the Empty constant)  -> null, as eco_string_data gives
+//   Tag_String / Tag_StringUtf8Leaf         -> the units in the object (kStringCharsOffset /
+//                                              kStringUtf8BytesOffset), a ptr addrspace(1) GEP from
+//                                              the resolved object, made a raw pointer by the
+//                                              __eco_hptr_to_raw barrier
+//   any other form                          -> a call of gc-leaf eco_string_data (cold), still the one
+//                                              definition of a slice's, a large String's and a UTF-8
+//                                              view's layout (SPAN_009)
+//
+// The raw pointer goes through the barrier, not a bare addrspacecast, because before RS4GC the String is
+// the same SSA value on both sides of a collection, so a bare cast computed before one could be reused
+// after it, pointing into the old copy; StripEcoCastBarriers casts it after RS4GC, from the relocated
+// pointer. MUST run before expandInlineDerefs. Erases the marker; a surviving use is fatal.
+static void expandStringDataMarkers(Module &m) {
+    Function *marker = m.getFunction("__eco_string_data_inline");
+    if (!marker) return;
+    LLVMContext &ctx = m.getContext();
+    Type *i8Ty = Type::getInt8Ty(ctx);
+    Type *i32Ty = Type::getInt32Ty(ctx);
+    Type *i64Ty = Type::getInt64Ty(ctx);
+    PointerType *as1 = PointerType::get(ctx, 1);
+    PointerType *raw = PointerType::get(ctx, 0);
+    const uint64_t tagMask = (1ULL << TAG_BITS) - 1;
+    auto leafDecl = [&](StringRef name, FunctionType *ty, bool readOnly) {
+        FunctionCallee c = m.getOrInsertFunction(name, ty);
+        if (auto *f = dyn_cast<Function>(c.getCallee())) {
+            f->addFnAttr("gc-leaf-function");
+            if (readOnly) {
+                // Reads only, so a dead read is deleted (the one a rebase folds away). Reading memory,
+                // not none: a call that may collect writes memory as far as LLVM knows, so no read is
+                // reused or moved across one.
+                f->addFnAttr(Attribute::NoUnwind);
+                f->addFnAttr(Attribute::WillReturn);
+                f->setOnlyReadsMemory();
+            }
+        }
+        return c;
+    };
+    FunctionCallee fwdMarker = leafDecl("__eco_resolve_fwd", FunctionType::get(as1, {as1}, false), false);
+    FunctionCallee toRaw = leafDecl(eco::kHPtrToRawSym, FunctionType::get(raw, {as1}, false), true);
+    FunctionCallee slowData = leafDecl("eco_string_data", FunctionType::get(raw, {as1}, false), true);
+    // The default (an unknown form) is cold; the five forms equally likely.
+    MDNode *coldSwitch = MDBuilder(ctx).createBranchWeights({1, 1u << 10, 1u << 10, 1u << 10, 1u << 10, 1u << 10});
+    FunctionCallee slotToHPtr = leafDecl(eco::kSlotToHPtrSym, FunctionType::get(as1, {i64Ty}, false), false);
+
+    // A read of the same String with no call that may collect since an earlier one is that one: a
+    // cursor rebuilt after a callback that turned out GC-free (CGEN_072) takes the data pointer it
+    // took its offsets from, so `data + (ptr - data)` folds back to `ptr` (as SPAN_007 keeps an array's
+    // resolved base). Only an earlier read reached through unique predecessors counts, so it dominates.
+    for (CallInst *ci : markerCalls(marker))
+        if (CallInst *prev = earlierStringDataRead(marker, ci))
+            ci->replaceAllUsesWith(prev), ci->eraseFromParent();
+    // A cursor rebuilt from the read its offsets were taken from is `gep i8 data, (ptrtoint p - ptrtoint
+    // data)`: that is `p` itself, derived from `data` in the first place. LLVM no longer folds it (pointer
+    // provenance), so it is folded here, and a read left with no use is deleted.
+    for (CallInst *ci : markerCalls(marker)) {
+        SmallVector<GetElementPtrInst *, 4> geps;
+        for (User *u : ci->users())
+            if (auto *g = dyn_cast<GetElementPtrInst>(u))
+                if (g->getPointerOperand() == ci && g->getNumIndices() == 1 &&
+                    g->getSourceElementType()->isIntegerTy(8))
+                    geps.push_back(g);
+        for (GetElementPtrInst *g : geps) {
+            auto *sub = dyn_cast<BinaryOperator>(g->getOperand(1));
+            if (!sub || sub->getOpcode() != Instruction::Sub) continue;
+            auto *pi = dyn_cast<PtrToIntInst>(sub->getOperand(0));
+            auto *di = dyn_cast<PtrToIntInst>(sub->getOperand(1));
+            if (!pi || !di || di->getPointerOperand() != ci ||
+                pi->getPointerOperand()->getType() != g->getType())
+                continue;
+            g->replaceAllUsesWith(pi->getPointerOperand());
+            g->eraseFromParent();
+        }
+        // The offsets nobody uses now (`ptrtoint p - ptrtoint data`), from the subtractions up, then the
+        // read itself.
+        SmallVector<Instruction *, 8> dead;
+        for (User *u : ci->users())
+            if (auto *pti = dyn_cast<PtrToIntInst>(u))
+                for (User *u2 : pti->users())
+                    if (auto *i = dyn_cast<Instruction>(u2))
+                        if (isInstructionTriviallyDead(i)) dead.push_back(i);
+        for (Instruction *i : dead)
+            RecursivelyDeleteTriviallyDeadInstructions(i);
+        if (ci->use_empty())
+            ci->eraseFromParent();
+    }
+
+    for (CallInst *ci : markerCalls(marker)) {
+        Value *v = ci->getArgOperand(0);
+        auto [constTerm, heapTerm] = splitOnStringConstant(ci, v);
+        BasicBlock *contBB = ci->getParent();
+        BasicBlock *constBB = constTerm->getParent();
+
+        // The heap arm: a switch on the resolved object's tag, each form's arm branching to `heapJoin`
+        // (the block holding heapTerm, the branch to the join) with its data pointer.
+        BasicBlock *heapBB = heapTerm->getParent();
+        BasicBlock *heapJoin = SplitBlock(heapBB, heapTerm);
+        heapBB->getTerminator()->eraseFromParent();
+        Function *fn = heapBB->getParent();
+        IRBuilder<> jb(&*heapJoin->getFirstInsertionPt());
+        PHINode *heapPhi = jb.CreatePHI(raw, 8, "eco.strdata.heap");
+        auto block = [&](const char *name) { return BasicBlock::Create(ctx, name, fn, heapJoin); };
+        auto done = [&](IRBuilder<> &b, Value *p) {
+            heapPhi->addIncoming(p, b.GetInsertBlock());
+            b.CreateBr(heapJoin);
+        };
+        auto tagOf = [&](IRBuilder<> &b, Value *obj) {
+            return b.CreateAnd(b.CreateAlignedLoad(i32Ty, obj, Align(8), "eco.strhdr"), tagMask);
+        };
+        // Units in the object at `off`: raw only through the barrier (see above).
+        auto inObject = [&](IRBuilder<> &b, Value *obj, uint64_t off) -> Value * {
+            Value *field = b.CreateGEP(i8Ty, obj, ConstantInt::get(i64Ty, off), "eco.strunits");
+            return b.CreateCall(toRaw, {field}, "eco.strdata");
+        };
+        // A large body's address: the `body` word masked (hpToAddr), a raw pointer at once. The body has no
+        // header and never moves, so it must not be, and need not be, a GC pointer (REP_LLVM_001 is about
+        // address space 1).
+        auto largeBody = [&](IRBuilder<> &b, Value *obj, uint64_t off) -> Value * {
+            Value *wp = b.CreateGEP(i8Ty, obj, ConstantInt::get(i64Ty, off));
+            Value *w = b.CreateAlignedLoad(i64Ty, wp, Align(8), "eco.strbody");
+            return b.CreateIntToPtr(b.CreateAnd(w, kHPointerAddrMask), raw, "eco.strdata.large");
+        };
+        auto u32At = [&](IRBuilder<> &b, Value *obj, uint64_t off) -> Value * {
+            Value *fp = b.CreateGEP(i8Ty, obj, ConstantInt::get(i64Ty, off));
+            return b.CreateZExt(b.CreateAlignedLoad(i32Ty, fp, Align(4), "eco.stroff"), i64Ty);
+        };
+        IRBuilder<> hb(heapBB);
+        CallInst *base = hb.CreateCall(fwdMarker, {v}, "eco.strbase");
+        BasicBlock *coldBB = block("eco.strdata.cold");
+        {
+            IRBuilder<> cb(coldBB);
+            done(cb, cb.CreateCall(slowData, {v}, "eco.strdata.slow"));
+        }
+        // A slice's or UTF-8 view's units: its base, through the slot barrier and the forwarding check,
+        // gives the pointer by its own tag (`bases`: tag -> {object offset, or 0 for a large body at 8});
+        // then `+ scale * offset`. A null base word gives null for a view and goes cold for a slice.
+        auto viaBase = [&](BasicBlock *bb, uint64_t baseOff, uint64_t offOff, uint64_t scale, bool nullIsNull,
+                           std::initializer_list<std::pair<unsigned, uint64_t>> bases) {
+            IRBuilder<> b(bb);
+            Value *wp = b.CreateGEP(i8Ty, base, ConstantInt::get(i64Ty, baseOff));
+            Value *w = b.CreateAlignedLoad(i64Ty, wp, Align(8), "eco.strbaseword");
+            Value *off = b.CreateMul(u32At(b, base, offOff), ConstantInt::get(i64Ty, scale));
+            BasicBlock *nullBB = block("eco.strbase.null");
+            BasicBlock *liveBB = block("eco.strbase.live");
+            b.CreateCondBr(b.CreateICmpEQ(w, ConstantInt::get(i64Ty, 0)), nullBB, liveBB);
+            {
+                IRBuilder<> nb(nullBB);
+                if (nullIsNull) done(nb, ConstantPointerNull::get(raw));
+                else nb.CreateBr(coldBB);
+            }
+            IRBuilder<> lb(liveBB);
+            Value *bh = lb.CreateCall(slotToHPtr, {w}, "eco.strbaseobj");
+            Value *bobj = lb.CreateCall(fwdMarker, {bh}, "eco.strbaseres");
+            Value *btag = tagOf(lb, bobj);
+            BasicBlock *addBB = block("eco.strbase.add");
+            IRBuilder<> ab(addBB);
+            PHINode *bp = ab.CreatePHI(raw, 4, "eco.strbasedata");
+            SwitchInst *sw = lb.CreateSwitch(btag, coldBB, bases.size());
+            for (auto [t, objOff] : bases) {
+                BasicBlock *arm = block("eco.strbase.form");
+                sw->addCase(ConstantInt::get(cast<IntegerType>(i32Ty), t), arm);
+                IRBuilder<> fb(arm);
+                Value *p = objOff ? inObject(fb, bobj, objOff) : largeBody(fb, bobj, 8);
+                bp->addIncoming(p, arm);
+                fb.CreateBr(addBB);
+            }
+            done(ab, ab.CreateGEP(i8Ty, bp, off, "eco.strdata.at"));
+        };
+
+        Value *tag = tagOf(hb, base);
+        BasicBlock *u16BB = block("eco.str.u16"), *u8BB = block("eco.str.u8"), *largeBB = block("eco.str.large"),
+                   *sliceBB = block("eco.str.slice"), *viewBB = block("eco.str.view");
+        SwitchInst *sw = hb.CreateSwitch(tag, coldBB, 5);
+        sw->addCase(ConstantInt::get(cast<IntegerType>(i32Ty), Elm::Tag_String), u16BB);
+        sw->addCase(ConstantInt::get(cast<IntegerType>(i32Ty), Elm::Tag_StringUtf8Leaf), u8BB);
+        sw->addCase(ConstantInt::get(cast<IntegerType>(i32Ty), Elm::Tag_LargeStringHeader), largeBB);
+        sw->addCase(ConstantInt::get(cast<IntegerType>(i32Ty), Elm::Tag_StringSlice), sliceBB);
+        sw->addCase(ConstantInt::get(cast<IntegerType>(i32Ty), Elm::Tag_StringUtf8View), viewBB);
+        sw->setMetadata(LLVMContext::MD_prof, coldSwitch);
+        { IRBuilder<> b(u16BB); done(b, inObject(b, base, kStringCharsOffset)); }
+        { IRBuilder<> b(u8BB); done(b, inObject(b, base, kStringUtf8BytesOffset)); }
+        { IRBuilder<> b(largeBB); done(b, largeBody(b, base, kLargeStringBodyOffset)); }
+        viaBase(sliceBB, kSliceBaseOffset, kSliceOffsetOffset, 2, /*nullIsNull=*/false,
+                {{Elm::Tag_String, kStringCharsOffset}, {Elm::Tag_LargeStringHeader, 0}});
+        viaBase(viewBB, kUtf8ViewBaseOffset, kUtf8ViewOffsetOffset, 1, /*nullIsNull=*/true,
+                {{Elm::Tag_StringUtf8Leaf, kStringUtf8BytesOffset}, {Elm::Tag_ByteBuffer, kByteBufferBytesOffset},
+                 {Elm::Tag_LargeByteHeader, 0}});
+
+        IRBuilder<> pb(&*contBB->getFirstInsertionPt());
+        PHINode *phi = pb.CreatePHI(raw, 2, "eco.strdata.phi");
+        phi->addIncoming(ConstantPointerNull::get(raw), constBB);
+        phi->addIncoming(heapPhi, heapJoin);
+        ci->replaceAllUsesWith(phi);
+        ci->eraseFromParent();
+    }
+    if (!marker->use_empty())
+        report_fatal_error("expandStringDataMarkers: surviving marker use");
     marker->eraseFromParent();
 }
 
@@ -4260,6 +4791,11 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // eco.string.length markers. Same discipline again -- the
     // heap arm emits a __eco_resolve_fwd call that expandInlineDerefs consumes.
     expandStringLenMarkers(m);
+    // String shape and data markers (plans/eco-span-04, inline follow-up): same discipline.
+    expandStringShapeMarkers(m);
+    expandStringDataMarkers(m);
+    // List node-kind markers (plans/eco-span-05): same discipline.
+    expandListNodeKindMarkers(m);
     // Hash.Hashed stored-hash markers: same discipline (a __eco_resolve_fwd call in the common path).
     expandHashedHashMarkers(m);
     // eco.value.eq markers. Emits no __eco_resolve_fwd, but must
@@ -4270,11 +4806,17 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // never GC-allocate, so exempt them from RS4GC statepointing.
     // eco_scratch_finish allocates and must statepoint normally.
     for (const char *leaf : {"eco_scratch_mark", "eco_scratch_push_boxed",
-                             "eco_scratch_push_scalar"}) {
+                             "eco_scratch_push_scalar", "eco_string_scratch_mark",
+                             "eco_string_scratch_push_cp", "eco_string_scratch_push_unit",
+                             "eco_string_leaves_mark", "eco_string_leaves_push", "eco_string_leaf_at",
+                             "eco_string_leaves_pop"}) {
         if (Function *lf = m.getFunction(leaf))
             lf->addFnAttr("gc-leaf-function");
     }
-    // Expand inline-deref markers, after every expansion that emits them.
+    // Re-resolve markers become their previous base or a resolve marker
+    // (plans/eco-span-03 P3.7); then expand inline-deref markers, after every
+    // expansion that emits them.
+    expandReresolveMarkers(m);
     expandInlineDerefs(m);
 
     // Capacity-check hoisting (CGEN_074): must run HERE — after every other marker expansion (so all remaining
@@ -4316,6 +4858,7 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // initial-exec TLS reference from JIT'd code.
     expandInlineAllocs(m, &capHoist,
                        /*allowTls=*/job.kind == BackendKind::EmitObjectFile);
+    expandInlineAllocsDyn(m, /*allowTls=*/job.kind == BackendKind::EmitObjectFile);
     // The plan's attributes and module flag are consumed.
     stripCapPlan(m);
 

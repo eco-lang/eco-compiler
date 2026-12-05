@@ -524,11 +524,19 @@ static bool isOk(uint64_t result) {
     return c->ctor == 0;
 }
 
-// Returns the payload of `result`, which must be an `Ok` as built by `makeOk`. The handle is unrooted.
-static HPointer getOkValue(uint64_t result) {
-    void* ptr = Export::toPtr(result);
-    Custom* c = static_cast<Custom*>(ptr);
-    return c->values[0].p;
+// Allocates `Ok v`, `v` in a slot of kind `kind`: 0 boxed, 1 to 3 a raw Int, Float or Char. This is the
+// layout compiled code reads for `Result Error Int` and the like (HEAP_046), so a result can leave the
+// decoder as it is (G3, plans/eco-span-02-canonical-kinds.md). A boxed `v` is rooted across the allocation.
+static uint64_t makeOkKinded(Unboxable v, u8 kind) {
+    return Export::encode(alloc::custom(0, { v }, static_cast<u64>(kind & 0x3)));
+}
+
+// Writes the payload of `result`, which must be an `Ok` as built by `makeOk` or `makeOkKinded`, to `v`,
+// and returns its slot kind. A boxed payload is an unrooted handle.
+static u8 getOkSlot(uint64_t result, Unboxable& v) {
+    Custom* c = static_cast<Custom*>(Export::toPtr(result));
+    v = c->values[0];
+    return static_cast<u8>(c->unboxed & 0x3);
 }
 
 //===----------------------------------------------------------------------===//
@@ -612,6 +620,23 @@ static void rootBuffer(RootSet& rs, std::vector<HPointer>& v) {
 //
 // `elems` must be rooted by the caller; it is read only after the one allocation. Every caller
 // passes `count` of at most 32.
+// Allocates a JsArray of the `count` values of `elems` from `start`, all of slot kind `kind` (G1: an Int,
+// Float or Char raw). The boxed values are read after the allocation, from `elems`, which roots them. A GC
+// point.
+static HPointer jsArrayFromValues(const alloc::RootedElems& elems, size_t start, size_t count, u8 kind) {
+    HPointer jsArr = alloc::allocArray(count);
+    void* arrObj = Allocator::resolveFast(jsArr);
+    for (size_t i = 0; i < count; ++i) {
+        assert(elems.kind(start + i) == kind && "jsArrayFromValues: elements of mixed kinds");
+        if (kind == 0) {
+            alloc::arrayPush(arrObj, elems.get(start + i), true);
+        } else {
+            alloc::arrayPushKind(arrObj, elems.get(start + i), kind);
+        }
+    }
+    return jsArr;
+}
+
 static HPointer jsArrayFromSlice(std::vector<HPointer>& elems, size_t start, size_t count,
                                  u8 kind) {
     HPointer jsArr = alloc::allocArray(count);
@@ -662,7 +687,7 @@ static HPointer makeArrayNode(u16 ctor, HPointer child) {
 // Every JsArray built here holds at most 32 elements.
 //
 // `elements` must be rooted by the caller (with `rootBuffer`) and is not resized.
-static HPointer buildElmArrayFromElements(std::vector<HPointer>& elements, u8 elemKind) {
+static HPointer buildElmArrayFromElements(const alloc::RootedElems& elements, u8 elemKind) {
     constexpr size_t kBranch = 32;
     auto& allocator = Allocator::instance();
     auto& rs = allocator.getRootSet();
@@ -672,7 +697,7 @@ static HPointer buildElmArrayFromElements(std::vector<HPointer>& elements, u8 el
     const size_t numLeaves = tailStart / kBranch;
 
     size_t saved = rs.stackRangePoint();
-    HPointer tailJsArr = jsArrayFromSlice(elements, tailStart, tailLen, elemKind);
+    HPointer tailJsArr = jsArrayFromValues(elements, tailStart, tailLen, elemKind);
     rs.pushStackRootRange(&tailJsArr, 1, 1);
 
     // Each level's vector is rooted by a range record that points into its buffer, so it must stay in
@@ -684,7 +709,7 @@ static HPointer buildElmArrayFromElements(std::vector<HPointer>& elements, u8 el
     levels.emplace_back(numLeaves, alloc::listNil());
     rootBuffer(rs, levels.back());
     for (size_t k = 0; k < numLeaves; ++k) {
-        HPointer leafArr = jsArrayFromSlice(elements, k * kBranch, kBranch, elemKind);
+        HPointer leafArr = jsArrayFromValues(elements, k * kBranch, kBranch, elemKind);
         levels.back()[k] = makeArrayNode(/*Leaf*/ 1, leafArr);
     }
 
@@ -996,9 +1021,9 @@ static uint64_t makeDecoder0(u16 ctor) {
 // (0 boxed, 1 Int, 2 Float, 3 Char). A boxed Int, Float or Char gives its number and kind; anything
 // else gives `v` itself and kind 0. Does not allocate.
 //
-// Compiled code reads a list head or tuple field of type Int, Float or Char as an unboxed number,
-// so the kind is read off the value, not off the decoder: `Decode.field "v" Decode.int` and
-// `Decode.map f Decode.int` decode Ints, though their ctors are `DEC_FIELD` and `DEC_MAP`.
+// Compiled code reads a list head or tuple field of type Int, Float or Char as an unboxed number. A
+// decoded value carries its kind (`getOkSlot`); this is the fallback for one that still arrives boxed,
+// such as the result of a callback applied past its stage arity, whose kind is read off the value.
 static u8 decodedSlot(Allocator& allocator, HPointer v, Unboxable& slot) {
     slot.p = v;
     if (isEmbeddedConstant(v)) return 0;
@@ -1033,6 +1058,12 @@ static uint64_t makeDecoder1(u16 ctor, uint64_t arg) {
     dec->unboxed = 0;
     dec->values[0].p = payload;
     return Export::encode(Allocator::instance().wrap(dec));
+}
+
+// Allocates a decoder with ctor `ctor` and the one argument `arg`, of slot kind `kind` (1 to 3: a raw Int,
+// Float or Char; G3). Nothing needs rooting.
+static uint64_t makeDecoder1Kinded(u16 ctor, Unboxable arg, u8 kind) {
+    return Export::encode(alloc::custom(ctor, { arg }, static_cast<u64>(kind & 0x3)));
 }
 
 // Allocates a decoder with ctor `ctor` and the two boxed arguments `arg1` and `arg2`, in that order,
@@ -1134,6 +1165,85 @@ static uint64_t firstFailingField(HPointer valDecHP, HPointer objectHP) {
 // raw `decoder` and `jval` pointers are valid only until the first GC point; after one, re-derive
 // them through `resolveDecoder` and `resolveJval`. A recursive call must be passed
 // `Export::encode(jvalHP)`, not `jvalEncIn`, which is an unrooted copy.
+// Writes the payload of the `Ok` word `result` to `v` and returns its slot kind; a boxed Int, Float or Char
+// payload is given its primitive kind (`decodedSlot`), so every decoded value is canonical (G1, G3). A
+// boxed `v` is an unrooted handle. Does not allocate.
+static u8 okSlotCanonical(Allocator& allocator, uint64_t result, Unboxable& v) {
+    u8 kind = getOkSlot(result, v);
+    if (kind == 0) kind = decodedSlot(allocator, v.p, v);
+    return kind;
+}
+
+// Returns `Ok` of the one argument of the decoder `decoder` (`succeed`'s value, `null`'s fallback), with
+// the kind its slot was built with (`makeDecoder1Kinded`), or a boxed one's primitive kind. A GC point.
+static uint64_t okFromDecoderSlot(Allocator& allocator, Custom* decoder) {
+    Unboxable v = decoder->values[0];
+    u8 kind = static_cast<u8>(decoder->unboxed & 0x3);
+    if (kind == 0) kind = decodedSlot(allocator, v.p, v);
+    return makeOkKinded(v, kind);
+}
+
+// Applies the decoder callback `callbackHP` to the values in `vals`, each passed in its own kind (an Int,
+// Float or Char raw), writes the result to `out` and returns its slot kind (G3). A callback the call
+// saturates is asked for its result in the kind its closure returns, which is its Elm type's (G2); any
+// other result, and every result when `boxedResult` is set (an `andThen` callback returns a decoder), is
+// taken boxed, and a boxed Int, Float or Char is then given its primitive kind. `callbackHP` must be rooted
+// by the caller. A GC point.
+static u8 applyDecoderCallback(HPointer callbackHP, const alloc::RootedElems& vals, bool boxedResult,
+                               Unboxable& out) {
+    auto& allocator = Allocator::instance();
+    const size_t n = vals.size();
+    EvalParamLayoutN<8> layout{};
+    layout.num_params = static_cast<unsigned short>(n);
+    int64_t args[8];
+    for (size_t i = 0; i < n; i++) {
+        const u8 k = vals.kind(i);
+        const Unboxable v = vals.get(i);
+        layout.kinds[i] = k;
+        switch (k) {
+            case 0: args[i] = static_cast<int64_t>(Export::encode(v.p)); break;
+            case 1: args[i] = v.i; break;
+            case 2: std::memcpy(&args[i], &v.f, sizeof(double)); break;
+            default: args[i] = static_cast<int64_t>(v.c); break;
+        }
+    }
+    u8 want = 0;
+    if (!boxedResult) {
+        auto* cl = static_cast<Closure*>(Allocator::resolveFast(callbackHP));
+        if (static_cast<size_t>(cl->n_values) + n == static_cast<size_t>(cl->max_values)) {
+            want = static_cast<u8>(cl->result_kind & 0x3);
+        }
+    }
+    const HPtr closure = HPtr::fromBits(Export::encode(callbackHP));
+    switch (want) {
+        case 1: {
+            int64_t r = 0;
+            eco_apply_closure_eval(closure, args, static_cast<uint32_t>(n), asLayout(&layout), &r, 1);
+            out.i = r;
+            return 1;
+        }
+        case 2: {
+            double r = 0;
+            eco_apply_closure_eval(closure, args, static_cast<uint32_t>(n), asLayout(&layout), &r, 2);
+            out.f = r;
+            return 2;
+        }
+        case 3: {
+            uint32_t r = 0;
+            eco_apply_closure_eval(closure, args, static_cast<uint32_t>(n), asLayout(&layout), &r, 3);
+            out = alloc::unboxedChar(r);
+            return 3;
+        }
+        default: {
+            HPtr r = HPtr::fromBits(0);
+            eco_apply_closure_eval(closure, args, static_cast<uint32_t>(n), asLayout(&layout), &r, 0);
+            out.p = Export::decode(r.toBits());
+            if (boxedResult) return 0;
+            return decodedSlot(allocator, out.p, out);
+        }
+    }
+}
+
 static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
     auto& allocator = Allocator::instance();
 
@@ -1198,8 +1308,9 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                 }
                 n = static_cast<i64>(d);
             }
-            HPointer intVal = allocInt(n);
-            return makeOk(intVal);
+            Unboxable u;
+            u.i = n;
+            return makeOkKinded(u, 1);
         }
 
         case DEC_FLOAT: {
@@ -1212,8 +1323,9 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             } else {
                 d = static_cast<f64>(jval->values[0].i);
             }
-            HPointer floatVal = allocFloat(d);
-            return makeOk(floatVal);
+            Unboxable u;
+            u.f = d;
+            return makeOkKinded(u, 2);
         }
 
         case DEC_NULL: {
@@ -1221,8 +1333,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             if (jctor != CTOR_JSON_NULL) {
                 return expecting("null", jvalHP);
             }
-            HPointer fallback = decoder->values[0].p;
-            return makeOk(fallback);
+            return okFromDecoderSlot(allocator, decoder);
         }
 
         case DEC_VALUE: {
@@ -1234,7 +1345,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                 return expecting("a LIST", jvalHP);
             }
 
-            // Each head's kind is read off the decoded value (decodedSlot). Every element has the
+            // Each head takes the kind its decoded value carries (okSlotCanonical). Every element has the
             // list's element type, so the kinds agree, and the chunk path takes the first one's.
             HPointer elemDecHP = decoder->values[0].p;
             u8 elemConsKind = 0;  // 0 = boxed
@@ -1256,15 +1367,13 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                         eco_scratch_abandon(mark);
                         return firstFailingElement(elemDecHP, jvalHP, len);
                     }
-                    HPointer elemVal = getOkValue(elemResult);
                     Unboxable slot;
-                    u8 kind = decodedSlot(allocator, elemVal, slot);
+                    u8 kind = okSlotCanonical(allocator, elemResult, slot);
                     if (i == static_cast<i64>(len) - 1) elemConsKind = kind;
                     if (kind != 0) {
                         eco_scratch_push_scalar(static_cast<uint64_t>(slot.i), kind);
                     } else {
-                        eco_scratch_push_boxed(
-                            HPtr::fromBits(hpBits(elemVal)));
+                        eco_scratch_push_boxed(HPtr::fromBits(hpBits(slot.p)));
                     }
                 }
                 HPtr chunked = eco_scratch_finish(
@@ -1284,10 +1393,8 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                 if (!isOk(elemResult)) {
                     return firstFailingElement(elemDecHP, jvalHP, len);
                 }
-                HPointer elemVal = getOkValue(elemResult);
-
                 Unboxable headSlot;
-                elemConsKind = decodedSlot(allocator, elemVal, headSlot);
+                elemConsKind = okSlotCanonical(allocator, elemResult, headSlot);
                 // A boxed head is a handle and must be rooted across `cons`; an unboxed one is a number.
                 if (elemConsKind == 0) {
                     StackRootGuard headRoot(&headSlot.p);
@@ -1308,34 +1415,26 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
 
             const u32 len = jsonArrayLength(jval);
 
-            // Sized once and filled with Nil, a constant, so one record roots every decoded element.
-            std::vector<HPointer> elements(len, alloc::listNil());
-
-            auto& rs = allocator.getRootSet();
-            size_t savedRoots = rs.stackRangePoint();
-            rs.pushStackRootRange(&elemDecHP, 1, 1);
-            rootBuffer(rs, elements);
+            // Each element keeps the kind its decoded value carries; `elements` roots the boxed ones.
+            StackRootGuard decRoot(&elemDecHP);
+            alloc::RootedElems elements(len);
 
             for (u32 i = 0; i < len; i++) {
                 uint64_t elemEnc = Export::encode(jsonArrayAt(resolveJval(), i));
 
                 uint64_t elemResult = runDecoder(elemDecHP, elemEnc);
                 if (!isOk(elemResult)) {
-                    rs.restoreStackRangePoint(savedRoots);
                     return wrapIndex(i, elemResult);
                 }
-                elements[i] = getOkValue(elemResult);
+                Unboxable slot;
+                u8 kind = okSlotCanonical(allocator, elemResult, slot);
+                elements.push(slot, kind);
             }
 
-            // As for a list, the slot kind comes from the decoded values, since `array (field "v" int)`
-            // gives an Array Int too. Every element has the one element type, so the first decides.
-            u8 elemKind = 0;
-            if (len > 0) {
-                Unboxable firstSlot;
-                elemKind = decodedSlot(allocator, elements[0], firstSlot);
-            }
+            // As for a list, `array (field "v" int)` gives an Array Int too. Every element has the one
+            // element type, so the first decides.
+            const u8 elemKind = len > 0 ? elements.kind(0) : u8{0};
             HPointer resultArr = buildElmArrayFromElements(elements, elemKind);
-            rs.restoreStackRangePoint(savedRoots);
             return makeOk(resultArr);
         }
 
@@ -1398,7 +1497,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                 return expecting("an OBJECT", jvalHP);
             }
 
-            // Each tuple's value slot takes the kind read off its decoded value (decodedSlot).
+            // Each tuple's value slot takes the kind its decoded value carries (okSlotCanonical).
             HPointer valDecHP = decoder->values[0].p;
 
             // Nothing allocates while the entries are collected, so a plain cursor is enough.
@@ -1435,10 +1534,8 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                     return firstFailingField(valDecHP, jvalHP);
                 }
 
-                HPointer decodedVal = getOkValue(valResult);
-
                 Unboxable valSlot;
-                u8 valKind = decodedSlot(allocator, decodedVal, valSlot);
+                u8 valKind = okSlotCanonical(allocator, valResult, valSlot);
                 u64 tupleBitmap = static_cast<u64>(valKind) << 2;
 
                 if (valKind == 0) rs.pushStackRootRange(&valSlot.p, 1, 1);
@@ -1459,7 +1556,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
         }
 
         case DEC_SUCCEED: {
-            return makeOk(decoder->values[0].p);
+            return okFromDecoderSlot(allocator, decoder);
         }
 
         case DEC_FAIL: {
@@ -1478,14 +1575,16 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             }
             if (!isOk(innerResult)) return innerResult;
 
-            HPointer value = getOkValue(innerResult);
             HPointer newDecHP;
             {
-                StackRootGuard guard(&callbackHP, &value);
-                uint64_t args[1] = { Export::encode(value) };
-                uint64_t newDecEnc = eco_apply_closure(
-                    HPtr::fromBits(Export::encode(callbackHP)), args, 1).toBits();
-                newDecHP = Export::decode(newDecEnc);
+                StackRootGuard guard(&callbackHP);
+                alloc::RootedElems vals(1);
+                Unboxable v;
+                u8 k = okSlotCanonical(allocator, innerResult, v);
+                vals.push(v, k);
+                Unboxable out;
+                applyDecoderCallback(callbackHP, vals, /*boxedResult=*/true, out);
+                newDecHP = out.p;
             }
 
             return runDecoder(newDecHP, Export::encode(jvalHP));
@@ -1525,15 +1624,14 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             }
             if (!isOk(result1)) return result1;
 
-            HPointer v1 = getOkValue(result1);
-            uint64_t mapped;
-            {
-                StackRootGuard guard(&callbackHP, &v1);
-                uint64_t args[1] = { Export::encode(v1) };
-                mapped = eco_apply_closure(
-                    HPtr::fromBits(Export::encode(callbackHP)), args, 1).toBits();
-            }
-            return makeOk(Export::decode(mapped));
+            StackRootGuard guard(&callbackHP);
+            alloc::RootedElems vals(1);
+            Unboxable v1;
+            u8 k1 = okSlotCanonical(allocator, result1, v1);
+            vals.push(v1, k1);
+            Unboxable out;
+            u8 outKind = applyDecoderCallback(callbackHP, vals, /*boxedResult=*/false, out);
+            return makeOkKinded(out, outKind);
         }
 
         case DEC_MAP2: {
@@ -1548,23 +1646,23 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             }
             if (!isOk(result1)) return result1;
 
-            HPointer v1 = getOkValue(result1);
-            uint64_t result2;
+            StackRootGuard guard(&callbackHP);
+            alloc::RootedElems vals(2);
             {
-                StackRootGuard guard(&v1, &callbackHP);
-                result2 = runDecoder(dec2HP, Export::encode(jvalHP));
+                Unboxable v1;
+                u8 k1 = okSlotCanonical(allocator, result1, v1);
+                vals.push(v1, k1);
             }
+            uint64_t result2 = runDecoder(dec2HP, Export::encode(jvalHP));
             if (!isOk(result2)) return result2;
-
-            HPointer v2 = getOkValue(result2);
-            uint64_t mapped;
             {
-                StackRootGuard guard(&v1, &v2, &callbackHP);
-                uint64_t args[2] = { Export::encode(v1), Export::encode(v2) };
-                mapped = eco_apply_closure(
-                    HPtr::fromBits(Export::encode(callbackHP)), args, 2).toBits();
+                Unboxable v2;
+                u8 k2 = okSlotCanonical(allocator, result2, v2);
+                vals.push(v2, k2);
             }
-            return makeOk(Export::decode(mapped));
+            Unboxable out;
+            u8 outKind = applyDecoderCallback(callbackHP, vals, /*boxedResult=*/false, out);
+            return makeOkKinded(out, outKind);
         }
 
         case DEC_MAP3:
@@ -1582,45 +1680,34 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                 subDecHPs.push_back(decoder->values[i + 1].p);
             }
 
-            // Every decoded value must stay rooted across the later sub-decoders and the closure call.
-            std::vector<HPointer> results;
-            results.reserve(n);
-
+            // Every decoded value must stay current across the later sub-decoders and the closure call:
+            // `vals` roots the boxed ones, and keeps each with its kind.
+            StackRootGuard callbackRoot(&callbackHP);
             auto& rs = allocator.getRootSet();
             size_t mapSaved = rs.stackRangePoint();
-            rs.pushStackRootRange(&callbackHP, 1, 1);
-            if (!subDecHPs.empty()) {
-                rs.pushStackRootRange(subDecHPs.data(), subDecHPs.size(),
-                                      /*hpointer_mask=*/~uint64_t(0));
-            }
-
-            for (int i = 0; i < n; i++) {
-                uint64_t r = runDecoder(subDecHPs[i], Export::encode(jvalHP));
-                if (!isOk(r)) {
-                    rs.restoreStackRangePoint(mapSaved);
-                    return r;
+            rs.pushStackRootRange(subDecHPs.data(), subDecHPs.size(), /*hpointer_mask=*/~uint64_t(0));
+            uint64_t failure = 0;
+            Unboxable out;
+            u8 outKind = 0;
+            {
+                alloc::RootedElems vals(static_cast<size_t>(n));
+                for (int i = 0; i < n; i++) {
+                    uint64_t r = runDecoder(subDecHPs[i], Export::encode(jvalHP));
+                    if (!isOk(r)) {
+                        failure = r;
+                        break;
+                    }
+                    Unboxable v;
+                    u8 k = okSlotCanonical(allocator, r, v);
+                    vals.push(v, k);
                 }
-                results.push_back(getOkValue(r));
-
-                // Push the ranges again so that the `results` record covers the value just added.
-                rs.restoreStackRangePoint(mapSaved);
-                rs.pushStackRootRange(&callbackHP, 1, 1);
-                if (!subDecHPs.empty()) {
-                    rs.pushStackRootRange(subDecHPs.data(), subDecHPs.size(),
-                                          /*hpointer_mask=*/~uint64_t(0));
+                if (failure == 0) {
+                    outKind = applyDecoderCallback(callbackHP, vals, /*boxedResult=*/false, out);
                 }
-                rs.pushStackRootRange(results.data(), results.size(),
-                                      /*hpointer_mask=*/~uint64_t(0));
             }
-
-            uint64_t args[8];
-            for (int i = 0; i < n; i++) {
-                args[i] = Export::encode(results[i]);
-            }
-            uint64_t mapped = eco_apply_closure(
-                HPtr::fromBits(Export::encode(callbackHP)), args, static_cast<u32>(n)).toBits();
             rs.restoreStackRangePoint(mapSaved);
-            return makeOk(Export::decode(mapped));
+            if (failure != 0) return failure;
+            return makeOkKinded(out, outKind);
         }
 
         default:
@@ -2136,6 +2223,20 @@ HPtr Elm_Kernel_Json_decodeNull(HPtr fallback) {
     return HPtr::fromBits(makeDecoder1(DEC_NULL, fallback.toBits()));
 }
 
+// The Int, Float and Char variants of `null` and `succeed` (G3): the value arrives raw, and the decoder
+// holds it raw with its kind, which the result it gives keeps.
+HPtr Elm_Kernel_Json_decodeNull_Int(int64_t fallback) {
+    return HPtr::fromBits(makeDecoder1Kinded(DEC_NULL, alloc::unboxedInt(fallback), 1));
+}
+
+HPtr Elm_Kernel_Json_decodeNull_Float(double fallback) {
+    return HPtr::fromBits(makeDecoder1Kinded(DEC_NULL, alloc::unboxedFloat(fallback), 2));
+}
+
+HPtr Elm_Kernel_Json_decodeNull_Char(uint64_t fallback_raw) {
+    return HPtr::fromBits(makeDecoder1Kinded(DEC_NULL, alloc::unboxedChar(static_cast<u32>(fallback_raw & 0xFFFFFFFFu)), 3));
+}
+
 HPtr Elm_Kernel_Json_decodeList(HPtr decoder) {
     return HPtr::fromBits(makeDecoder1(DEC_LIST, decoder.toBits()));
 }
@@ -2166,6 +2267,18 @@ HPtr Elm_Kernel_Json_decodeValue() {
 
 HPtr Elm_Kernel_Json_succeed(HPtr value) {
     return HPtr::fromBits(makeDecoder1(DEC_SUCCEED, value.toBits()));
+}
+
+HPtr Elm_Kernel_Json_succeed_Int(int64_t value) {
+    return HPtr::fromBits(makeDecoder1Kinded(DEC_SUCCEED, alloc::unboxedInt(value), 1));
+}
+
+HPtr Elm_Kernel_Json_succeed_Float(double value) {
+    return HPtr::fromBits(makeDecoder1Kinded(DEC_SUCCEED, alloc::unboxedFloat(value), 2));
+}
+
+HPtr Elm_Kernel_Json_succeed_Char(uint64_t value_raw) {
+    return HPtr::fromBits(makeDecoder1Kinded(DEC_SUCCEED, alloc::unboxedChar(static_cast<u32>(value_raw & 0xFFFFFFFFu)), 3));
 }
 
 HPtr Elm_Kernel_Json_fail(HPtr message) {
@@ -2260,47 +2373,28 @@ HPtr Elm_Kernel_Json_map8(HPtr closure, HPtr d1, HPtr d2, HPtr d3, HPtr d4, HPtr
 // Escape-point rewrap
 //===----------------------------------------------------------------------===//
 
-// Returns `result` with a boxed Int, Float or Char `Ok` payload replaced by a new `Ok` holding the
-// number unboxed, with its slot kind; any other `result` is returned unchanged. May allocate.
-//
-// Compiled code decides the layout of a heap field from the field's type alone, and for
-// `Result Error Int` it reads the `Ok` payload as an unboxed Int without looking at the header's kind
-// bits. Inside this file every `Ok` payload is boxed, because primitives reach the kernel boxed and
-// `getOkValue` and the decoder recursion read them that way. So a `Result` is rewritten here, at the
-// escape points and nowhere else. Constants, strings, Customs and `Err` results already have the
-// layout compiled code expects.
+// Checks, in ECO_HEAP_VALIDATE builds, that a `Result` leaving the decoder at an escape point has the
+// layout compiled code reads: compiled code decides a heap field's layout from the field's type alone, and
+// reads the `Ok` payload of a `Result Error Int` as an unboxed Int without looking at the header's kind
+// bits. Every decoded value carries its kind (`makeOkKinded`, `okSlotCanonical`; G3), so an `Ok` whose
+// boxed payload is an Int, Float or Char is a defect and aborts. Returns `result` unchanged.
 static uint64_t rewrapEscapingResult(uint64_t result) {
+#if ECO_HEAP_VALIDATE
     void* ptr = Export::toPtr(result);
-    if (!ptr) return result;
-    Custom* c = static_cast<Custom*>(ptr);
-    if (c->ctor != 0 || c->header.size != 1 || (c->unboxed & 0x3) != 0) {
-        return result;
+    if (ptr) {
+        Custom* c = static_cast<Custom*>(ptr);
+        if (c->ctor == 0 && c->header.size == 1 && (c->unboxed & 0x3) == 0 && !isConstant(c->values[0].p)) {
+            u32 tag = static_cast<Header*>(Allocator::resolveFast(c->values[0].p))->tag;
+            if (tag == Tag_Int || tag == Tag_Float || tag == Tag_Char) {
+                std::fprintf(stderr, "[heap-validate] G3 (HEAP_046): a decoder result leaves with a boxed "
+                             "primitive (tag %u) in its Ok slot\n", tag);
+                std::fflush(stderr);
+                std::abort();
+            }
+        }
     }
-    HPointer payload = c->values[0].p;
-    if (isConstant(payload)) return result;
-    void* p = Allocator::resolveFast(payload);
-    Header* h = static_cast<Header*>(p);
-    // The number is copied out before the allocation, and the old box and `Ok` are not used after it,
-    // so nothing needs rooting.
-    Unboxable v;
-    u64 kind;
-    switch (h->tag) {
-        case Tag_Int:
-            v.i = static_cast<ElmInt*>(p)->value;
-            kind = 1;
-            break;
-        case Tag_Float:
-            v.f = static_cast<ElmFloat*>(p)->value;
-            kind = 2;
-            break;
-        case Tag_Char:
-            v = alloc::unboxedChar(static_cast<ElmChar*>(p)->value);
-            kind = 3;
-            break;
-        default:
-            return result;
-    }
-    return Export::encode(alloc::custom(0, { v }, kind));
+#endif
+    return result;
 }
 
 // Implementation: a decoder must be a null-cons constant or a heap object; anything else gives

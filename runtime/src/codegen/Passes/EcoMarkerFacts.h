@@ -67,15 +67,19 @@ inline bool isCursorMarker(llvm::StringRef c) {
            c == "__eco_list_step_idx_inline";
 }
 
-// Returns whether `c` is one of the list scratch-stack runtime calls that
-// cannot collect: `eco_scratch_mark` and the two pushes.
+// Returns whether `c` is one of the scratch runtime calls that cannot collect:
+// the list scratch stack's `eco_scratch_mark` and two pushes, and the String
+// unit scratch's `eco_string_scratch_mark` and two pushes (plans/eco-span-04).
 //
 // `EcoListTemplate` declares them without gc-leaf, and the LLVM backend
 // stamps them gc-leaf before capacity hoisting. `eco_scratch_finish`
 // allocates and is not in the set.
 inline bool isScratchHelper(llvm::StringRef c) {
     return c == "eco_scratch_mark" || c == "eco_scratch_push_boxed" ||
-           c == "eco_scratch_push_scalar";
+           c == "eco_scratch_push_scalar" || c == "eco_string_scratch_mark" ||
+           c == "eco_string_scratch_push_cp" || c == "eco_string_scratch_push_unit" ||
+           c == "eco_string_leaves_mark" || c == "eco_string_leaves_push" ||
+           c == "eco_string_leaf_at" || c == "eco_string_leaves_pop";
 }
 
 // Returns whether `c` is one of the libm functions that LLVM's
@@ -157,14 +161,18 @@ inline bool isMarkerName(llvm::StringRef c) { return c.starts_with("__eco_"); }
 inline Final finalView(llvm::StringRef c) {
     if (c == "__eco_alloc_inline")
         return Final::UnlessCovered;
+    // `__eco_alloc_inline_dyn` (plans/eco-span-05 D7) is a checked bump whose slow path may collect, and
+    // capacity hoisting never covers it.
     if (c == "__eco_list_tail_inline" || c == "__eco_sat_begin" ||
-        c == "__eco_sat_end")
+        c == "__eco_sat_end" || c == "__eco_alloc_inline_dyn")
         return Final::Poison;
     if (c == "__eco_value_eq")
         return Final::ValueEq;
-    if (c == "__eco_resolve_fwd" || c == "__eco_get_tag_inline" ||
+    if (c == "__eco_resolve_fwd" || c == "__eco_reresolve_fwd" || c == "__eco_get_tag_inline" ||
         c == "__eco_list_head_inline" || c == "__eco_string_len_inline" ||
-        c == "__eco_hashed_hash_inline" ||
+        c == "__eco_string_shape_inline" || c == "__eco_string_data_inline" ||
+        c == "__eco_list_node_kind_inline" ||
+        c == "__eco_hashed_hash_inline" || c == "__eco_hptr_to_raw" ||
         c == "__eco_slot_to_hptr" || c == "__eco_hptr_to_slot" ||
         isCursorMarker(c) || isScratchHelper(c))
         return Final::Leaf;
@@ -183,7 +191,8 @@ inline int expansionCalleeLeaf(llvm::StringRef c, bool veq) {
     if (c == "eco_list_tail_hybrid" || c == "eco_alloc_inline_slow" ||
         c == "eco_ensure_nursery_slow")
         return 0;
-    if (c == "eco_list_head_hybrid" || c == "__eco_resolve_fwd" || c == "eco_hashed_view_hash" ||
+    if (c == "eco_list_head_hybrid" || c == "__eco_resolve_fwd" || c == "__eco_reresolve_fwd" ||
+        c == "eco_hashed_view_hash" || c == "eco_string_data" || c == "__eco_hptr_to_raw" ||
         c == "eco_follow_forward" || c == "__eco_slot_to_hptr" ||
         c == "eco_bump_state" || isScratchHelper(c))
         return 1;

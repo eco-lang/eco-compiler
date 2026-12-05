@@ -72,6 +72,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
+import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Compiler.MonoOpt.CafCensus as CafCensus
 import Compiler.MonoOpt.CafDedupe as CafDedupe
 import Compiler.MonoOpt.CafHoist as CafHoist
@@ -100,6 +101,7 @@ import Compiler.PreMono.EtaExpand as EtaExpand
 import Compiler.PreMono.Fresh as Fresh
 import Compiler.PreMono.InlineSimplify as InlineSimplify
 import Compiler.PreMono.TypedDebugValues as TypedDebugValues
+import Compiler.PreMono.TypedKernelValues as TypedKernelValues
 import Dict
 import Set
 
@@ -157,6 +159,7 @@ type alias PreMono =
     , aliasForward : AliasForward.Metrics
     , etaExpand : EtaExpand.Metrics
     , debugValues : TypedDebugValues.Metrics
+    , kernelValues : TypedKernelValues.Metrics
     , inline : InlineSimplify.Metrics
     }
 
@@ -176,6 +179,10 @@ The passes run in this order, each on the output of the one before:
     correctness rewrite that makes `Debug.toString`/`Debug.log` used as function
     values print through the type table
     (plans/constructor-representation-followups.md F3).
+  - Typed kernel values (`Compiler.PreMono.TypedKernelValues`), always run: a
+    representation rewrite that makes a polymorphic kernel used as a function
+    value a lambda around a saturated call, so its closure has the kinds of its
+    Elm type (plans/eco-span-02-canonical-kinds.md, REP_CLOSURE_003).
   - The pre-mono inliner (`Compiler.PreMono.InlineSimplify`), run only when
     `inline.preMono` is on.
 
@@ -217,21 +224,29 @@ preMono ecoConfig assignedRaw =
             in
             ( { assignedEta | graph = gDebug, mvarState = stateDebug }, metrics )
 
+        ( assignedKernel, kernelMetrics ) =
+            let
+                ( gKernel, stateKernel, metrics ) =
+                    TypedKernelValues.run ecoConfig.inline.etaKernels assignedDebug.mvarState assignedDebug.graph
+            in
+            ( { assignedDebug | graph = gKernel, mvarState = stateKernel }, metrics )
+
         ( assigned1, preInlineMetrics ) =
             if ecoConfig.inline.preMono then
                 let
                     ( g1, state1, metrics ) =
-                        InlineSimplify.optimize ecoConfig.inline assignedDebug.mvarState assignedDebug.graph
+                        InlineSimplify.optimize ecoConfig.inline assignedKernel.mvarState assignedKernel.graph
                 in
-                ( { assignedDebug | graph = g1, mvarState = state1 }, metrics )
+                ( { assignedKernel | graph = g1, mvarState = state1 }, metrics )
 
             else
-                ( assignedDebug, InlineSimplify.emptyMetrics )
+                ( assignedKernel, InlineSimplify.emptyMetrics )
     in
     { assigned = assigned1
     , aliasForward = afwdMetrics
     , etaExpand = etaMetrics
     , debugValues = debugMetrics
+    , kernelValues = kernelMetrics
     , inline = preInlineMetrics
     }
 
@@ -675,31 +690,16 @@ unchanged and empty metrics when `inline.postMono` is off.
 Two list options add names to the inliner's blacklist, because generation
 later replaces those functions' specialization definitions, and a copy of a
 body already pasted into a caller would escape the replacement. With
-`list.chunks` on, `List.reverse`, `List.append`, `List.concat`, `List.take` and
-`List.drop` are not inlined. With `list.mapTemplate` on, `List.map` is not
-inlined. The blacklist is by name and covers every specialization of each
+`list.chunks` on, the twelve `List` functions `Compiler.MonoOpt.ListTemplate`
+compiles to template ops are not inlined. The blacklist is by name and covers every specialization of each
 function.
 
 -}
 inline : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoInlineSimplify.Metrics )
 inline ecoConfig monoGraph0 =
     let
-        chunkBlacklist =
-            if ecoConfig.list.chunks then
-                [ "elm/core:List.reverse", "elm/core:List.append", "elm/core:List.concat", "elm/core:List.take", "elm/core:List.drop" ]
-
-            else
-                []
-
-        mapTemplateBlacklist =
-            if ecoConfig.list.mapTemplate then
-                [ "elm/core:List.map" ]
-
-            else
-                []
-
         effectiveInlineConfig =
-            case chunkBlacklist ++ mapTemplateBlacklist of
+            case ListTemplate.blacklist ecoConfig of
                 [] ->
                     ecoConfig.inline
 
@@ -856,8 +856,8 @@ type alias GlobalOptResult =
 
 {-| Returns the graph after `Compiler.MonoOpt.GlobalOptimize` global
 optimization, with its statistics, under the configuration's
-`mono.lss.stamp.census`, `mono.lss.report`, `mono.stagingReport`, `borrow` and
-`list.mapTemplate` settings.
+`mono.lss.stamp.census`, `mono.lss.report`, `mono.stagingReport` and `borrow`
+settings.
 -}
 globalOptCore : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoGlobalOptimize.GlobalOptStats )
 globalOptCore ecoConfig simplifiedGraph =
@@ -866,7 +866,6 @@ globalOptCore ecoConfig simplifiedGraph =
         ecoConfig.mono.lss.report
         ecoConfig.mono.stagingReport
         ecoConfig.borrow
-        ecoConfig.list.mapTemplate
         simplifiedGraph
 
 

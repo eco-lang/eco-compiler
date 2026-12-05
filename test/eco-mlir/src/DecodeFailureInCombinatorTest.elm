@@ -31,7 +31,7 @@ tuple, and the program crashed with SIGSEGV.
 
 `hide` selects the decoder at run time so the bytes fusion reifier
 (compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm) cannot resolve it; the
-CHECK-MLIR-NOT line asserts no fused `eco.bf.read` appears. The GC-pressure and repeated-failure
+CHECK-MLIR-NOT lines assert no fused read (`eco.span.read`, `eco.span.extract`, `eco.string.utf8_decode`) appears. The GC-pressure and repeated-failure
 lines would surface a leaked kernel root-stack record or scratch entry as a crash or a wrong
 value.
 
@@ -63,7 +63,9 @@ value.
 -- CHECK: gc_pressure_failures: 400
 -- CHECK: repeated_failures: 5000
 -- CHECK: after_failures_ok: "ok"
--- CHECK-MLIR-NOT: eco.bf.read
+-- CHECK-MLIR-NOT: eco.span.read
+-- CHECK-MLIR-NOT: eco.span.extract
+-- CHECK-MLIR-NOT: eco.string.utf8_decode
 
 import Bytes exposing (Bytes)
 import Bytes.Decode as D

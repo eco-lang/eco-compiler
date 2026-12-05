@@ -17,7 +17,7 @@ using namespace Elm;
 // isEmpty Tests
 // ============================================================================
 
-static void test_isEmpty_nil() {
+static void test_isEmpty_nil() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("isEmpty returns true for nil", []() {
         initAllocator();
 
@@ -26,7 +26,7 @@ static void test_isEmpty_nil() {
     });
 }
 
-static void test_isEmpty_cons() {
+static void test_isEmpty_cons() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("isEmpty returns false for cons", []() {
         initAllocator();
 
@@ -41,7 +41,7 @@ static void test_isEmpty_cons() {
 // Length Tests
 // ============================================================================
 
-static void test_length_empty() {
+static void test_length_empty() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("length of empty list is 0", []() {
         initAllocator();
 
@@ -50,7 +50,7 @@ static void test_length_empty() {
     });
 }
 
-static void test_length_matches_input() {
+static void test_length_matches_input() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("length matches number of elements", []() {
         initAllocator();
 
@@ -68,7 +68,7 @@ static void test_length_matches_input() {
 // Range Tests
 // ============================================================================
 
-static void test_range_creates_sequence() {
+static void test_range_creates_sequence() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("range creates ascending sequence", []() {
         initAllocator();
 
@@ -86,7 +86,7 @@ static void test_range_creates_sequence() {
     });
 }
 
-static void test_range_empty_when_low_greater() {
+static void test_range_empty_when_low_greater() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("range is empty when low > high", []() {
         initAllocator();
 
@@ -102,7 +102,7 @@ static void test_range_empty_when_low_greater() {
 // Sum Tests
 // ============================================================================
 
-static void test_sum_empty() {
+static void test_sum_empty() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("sum of empty list is 0", []() {
         initAllocator();
 
@@ -111,7 +111,7 @@ static void test_sum_empty() {
     });
 }
 
-static void test_sum_matches_std() {
+static void test_sum_matches_std() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("sum matches std::accumulate", []() {
         initAllocator();
 
@@ -131,7 +131,7 @@ static void test_sum_matches_std() {
 // Reverse Tests
 // ============================================================================
 
-static void test_reverse_empty() {
+static void test_reverse_empty() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("reverse of empty is empty", []() {
         initAllocator();
 
@@ -141,7 +141,7 @@ static void test_reverse_empty() {
     });
 }
 
-static void test_reverse_twice_is_identity() {
+static void test_reverse_twice_is_identity() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("reverse(reverse(list)) == list", []() {
         initAllocator();
 
@@ -159,7 +159,7 @@ static void test_reverse_twice_is_identity() {
     });
 }
 
-static void test_reverse_reverses_order() {
+static void test_reverse_reverses_order() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("reverse reverses element order", []() {
         initAllocator();
 
@@ -182,7 +182,7 @@ static void test_reverse_reverses_order() {
 // Append Tests
 // ============================================================================
 
-static void test_append_empty_left() {
+static void test_append_empty_left() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append with empty left returns right", []() {
         initAllocator();
 
@@ -198,7 +198,7 @@ static void test_append_empty_left() {
     });
 }
 
-static void test_append_concatenates() {
+static void test_append_concatenates() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append concatenates lists", []() {
         initAllocator();
 
@@ -224,7 +224,7 @@ static void test_append_concatenates() {
 // Take/Drop Tests
 // ============================================================================
 
-static void test_take_zero() {
+static void test_take_zero() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("take 0 gives empty list", []() {
         initAllocator();
 
@@ -239,7 +239,7 @@ static void test_take_zero() {
     });
 }
 
-static void test_take_partial() {
+static void test_take_partial() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("take n gives first n elements", []() {
         initAllocator();
 
@@ -262,7 +262,7 @@ static void test_take_partial() {
 // Filter Tests
 // ============================================================================
 
-static void test_filter_positive() {
+static void test_filter_positive() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("filter positive numbers", []() {
         initAllocator();
 
@@ -286,7 +286,7 @@ static void test_filter_positive() {
 // Sort Tests
 // ============================================================================
 
-static void test_sort_empty() {
+static void test_sort_empty() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("sort of empty is empty", []() {
         initAllocator();
 
@@ -297,7 +297,7 @@ static void test_sort_empty() {
     });
 }
 
-static void test_sort_orders_elements() {
+static void test_sort_orders_elements() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("sort orders elements ascending", []() {
         initAllocator();
 
@@ -319,7 +319,7 @@ static void test_sort_orders_elements() {
 // GC Survival Tests
 // ============================================================================
 
-static void test_list_survives_gc() {
+static void test_list_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("list survives GC", []() {
         auto& alloc = initAllocator();
 
@@ -339,7 +339,7 @@ static void test_list_survives_gc() {
     });
 }
 
-static void test_appended_list_survives_gc() {
+static void test_appended_list_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("appended list survives GC", []() {
         auto& alloc = initAllocator();
 

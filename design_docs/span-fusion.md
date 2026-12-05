@@ -137,7 +137,7 @@ Instead, one entry op resolves the tag, and the loop body depends only on width 
     - **Bytes:** resolved by the existing runtime helpers (`elm_bytebuffer_data` and `_len`), so for
       Bytes `eco.span.cursor` and `eco.span.length` are enough and plan 01 needs no `view`.
     - **Other families:** whether the switch is emitted inline or goes through helpers is decided in
-      plans 02 and 03. An inline switch must keep the rules the helpers keep today:
+      plans 03 and 04. An inline switch must keep the rules the helpers keep today:
       - follow a forwarded object (HEAP_030);
       - treat the Empty constant as an empty span (HEAP_071);
       - never read a large body except through its accessor (HEAP_081);
@@ -159,6 +159,9 @@ A template therefore has one body per kind and no run-time kind check. A validat
 kind at `view`.
 
 ### 3.3 Cursor ops
+
+(§3.3a below, agreed 2026-12-03, is the vocabulary the span ops converge on: one set of ops over every family.
+This section is the original sketch it refines.)
 
 | Op | Meaning |
 |---|---|
@@ -183,6 +186,132 @@ wider than one element, at any byte offset:
 The verifier accepts them only on `!eco.span.cursor<u8>`. A multi-byte read at an arbitrary offset is a
 byte-span concept; the other spans are read element by element.
 
+### 3.3a The unified span vocabulary
+
+Plans 01 and 03 each added the span ops their client needed: Bytes the streaming ops (`read`/`write`,
+`require`, scalar reads), Array the indexed ones (`load`/`store`). The difference between the families is the
+cursor's lowered representation, not the meaning of the ops. So the span ops are one vocabulary over all four
+families. A cell of the op × family matrix below is filled when a client first needs it (plans 03 follow-ups,
+04, 05), never speculatively.
+
+**The cursor type carries the family:** `!eco.span.cursor<family, elem>`. Legal pairs, in one verifier table:
+
+| family | elems |
+|---|---|
+| `bytes` | `u8` |
+| `string` | `u8` (the all-ASCII UTF-8 forms, HEAP_032), `u16` |
+| `array`, `chunk` | `int`, `float`, `char`, `boxed` |
+
+Every access op takes the buffer value as well as the cursor (`%buf, %c`), so the lowering always has the heap
+object to resolve or re-derive; the bytes lowering may ignore it. No access op carries a family attribute: the
+cursor type says which lowering applies.
+
+**Creating and publishing**
+
+| Op | Meaning |
+|---|---|
+| `%c = eco.span.cursor %v [%from, %to]?` | a cursor over `v`'s live range, or a sub-range |
+| `%buf, %c = eco.span.alloc %n` | a new object of `n` elements, a builder: ByteBuffer, String leaf, `ElmArray`, `ListBacking` |
+| `%n = eco.span.length %v` | the element count, `i64` |
+| `eco.span.finish %buf, %c` | publication: the live range (`ElmArray.length`, `ListBacking.hd`), a String's hash slot state, the builder bit cleared (§3.4) |
+
+**Position**
+
+| Op | Meaning |
+|---|---|
+| `%ok = eco.span.require %c, %n` | at least `n` elements remain, unsigned 64-bit (BFOPS_013) |
+| `%i = eco.span.index %c`, `%r = eco.span.remaining %c` | position queries (`indexes`, `uncons` rest, `dropWhile`) |
+| `%c2 = eco.span.advance %c, %n` | skip `n` elements |
+
+**Elements, sequential and random**
+
+| Op | Meaning |
+|---|---|
+| `%x, %c2 = eco.span.read %buf, %c` | read one element and advance |
+| `%c2 = eco.span.write %buf, %c, %x` | write one element and advance |
+| `%x = eco.span.load %buf, %c, %i [published] [resolved]` | the element at `position + i` |
+| `eco.span.store %buf, %c, %i, %x [resolved]` | write at `position + i`, into a builder |
+
+`%x` has the element's SSA type: `u8` → `i64`, `u16` → `i32`, `int` → `i64`, `float` → `f64`, `char` → `i32`,
+`boxed` → `!eco.value`. A write or store to a boxed builder keeps its live range current (SPAN_005). `published`
+says the buffer is immutable (not a builder): the load then has no memory effect and folds like `eco.array.get`.
+`resolved` says the buffer operand is an `eco.span.resolve` result (SPAN_007). A `ListBacking` filled back to
+front is `store` at `n - 1 - i`; no op of its own.
+
+**Bulk**
+
+| Op | Meaning |
+|---|---|
+| `%d2, %s2 = eco.span.copy %dst, %dc, %src, %sc, %n` | copy `n` elements cursor to cursor, both advancing: a `memcpy`, then a boxed builder's live range; same element type both sides. Bytes' whole-span copy is `n = length` from a start cursor. |
+| `%v, %c2 = eco.span.extract %buf, %c, %n` | a new object of the same family holding the next `n` elements (`Bytes` read, `String.slice`, `Array` slice) |
+| `%c2 = eco.span.fill %buf, %c, %x, %n` | write `x` `n` times (`repeat`, padding) |
+| `%i = eco.span.find %buf, %c, %nbuf, %nc` | the index of the next match or −1 (the SIMD search, `forEachUnitMatch`) |
+| `%o = eco.span.compare %a, %ca, %b, %cb, %n` | −1, 0, 1 (`memcmp`, or kind-aware for boxed) |
+
+**Several segments.** `eco.span.for_each %v [reverse] { ^seg(%buf, %c): … }` visits each segment of a rope or a
+list chunk chain in order (or reversed, for `foldr`); a lone `Cons` cell is a segment of length 1 and a flat
+object is one segment, so a template is written once over segments.
+
+**Family-specific ops, deliberately few:** `read_scalar` / `write_scalar` (bytes: a wider scalar at any byte
+offset, with a byte order), and for strings `read_char` / `write_char` (one code point, a surrogate pair on
+`u16`) and `width` (whether a String's body is `u8` or `u16`, the one width decided at run time; a template
+branches on it once at entry, then makes its cursor).
+`eco.string.utf8_*` and `eco.bytes.encoder_*` cross families and stay ops of their own.
+
+**Internal** (inserted by passes only): `eco.span.resolve %buf [after %prev]`, `cursor_offsets` /
+`cursor_rebase`, `builder_end`.
+
+**Lowering is by representation, not by op:**
+
+| family | cursor | element address | across a GC point |
+|---|---|---|---|
+| `bytes` | `{ptr, ptr}` raw (the payload is behind `elm_bytebuffer_data`: slices, large bytes) | the pointer | rebuilt (`cursor_offsets` / `cursor_rebase`, BFOPS_039) |
+| `string` | `{ptr, ptr}` raw (the units are behind `eco_string_data`: a slice's base, a large String's pinned body, a UTF-8 view's ByteBuffer) | the pointer; 1 or 2 bytes a unit | rebuilt, as bytes (SPAN_009) |
+| `array`, `chunk` | `{i64 pos, i64 end}` (SPAN_004) | resolved base + header + elem size × index, an `addrspace(1)` GEP | re-resolved (SPAN_007); RS4GC relocates the base |
+
+`SpanGCSafety` keys its rules on these two representations, so a new family only says which it uses; the alias
+scopes of builders (SPAN_007) apply to every builder family. `string` was first planned as an index family and
+became a pointer one (plans/eco-span-04 D1): its five flat forms keep their units in four kinds of storage, two of
+them not heap objects, which one data-pointer helper covers and a resolved GC base could not.
+
+**A template reads the same over every family.** `map` is `length`, `alloc`, `cursor`, then a loop of `load`,
+the callback and `store` (or, for String, `read_char` and `write_char`), then `finish`; List wraps it in
+`for_each` over the chunk chain and String over the rope.
+
+**Order of migration.** (1) The cursor type gains its family and every access op its `%buf` operand, a
+mechanical change to today's ops, BytesFusion's output and the fixtures. (2) Each later step fills cells:
+plan 03's array follow-up (`copy`, `fill`, `load published`, the `eco.array` ops retired onto these), plan 04
+(the `string` family, `read_char` / `write_char`, `for_each` over ropes, `find`, `compare`), plan 05 (the `chunk`
+family, `for_each` over chains).
+
+**Filled so far (2026-12-03, plan 03 follow-up 2).** Step (1) is done: `EcoSpanOps.td` has the
+`<family, elem>` cursor, `%buf` on `read`, `write`, `read_scalar`, `write_scalar`, `load`, `store`, `copy`,
+`extract` and `fill`, and one legality table in `EcoOps.cpp` (`spanPairLegal`, SPAN_001), which also rejects an
+op on a family it has no lowering for yet. Cells filled: `bytes` and `array` for `alloc`, `cursor`, `length`
+(`i32` or `i64`), `finish`, `require`, `advance`, `read`, `write`, `copy` and `extract`; `array` for `load`,
+`store` and `fill`; `bytes` for the scalar ops. `published` is on `cursor` and `length` as well as `load` (no
+memory effect, as `eco.array.get` and `length` were `Pure`). Not yet built: `index`, `remaining`, `find`,
+`compare`, `for_each`, the sub-range form of `cursor`, and every `chunk` cell.
+
+**Plan 04 (2026-12-03).** The `string` cells: `alloc`, `cursor`, `length`, `require`, `advance`, `read`, `write`,
+`extract`, `finish`, `copy`, and the string-only `width`, `flat` (a rope flattened, the thread's last rope cached),
+`read_char`, `read_char_back` (by position, for `foldr` and `reverse`) and `write_char`; `width` and `flat` are
+String ops (`eco.string.width`, `eco.string.flat`), since a span is always contiguous. `view` is new and
+the only sharing op (`extract` always copies; SPAN_010). A String of unknown length is built in a unit scratch
+outside the heap (SPAN_012), since a String has neither spare capacity nor a builder bit. `find`, `compare` and
+`for_each` stay unbuilt as span ops: the search kernels already run SIMD over every form, ropes included, and a
+String template walks a rope's leaves itself (an outer loop over a rooted leaf stack, a span loop per leaf, a split
+surrogate pair handed from one leaf to the next), so it never flattens a rope.
+
+**Plan 05 (2026-12-03).** The `chunk` cells: `alloc` (a `ListBacking` builder allocated inline with
+`__eco_alloc_inline_dyn`, at most 510 elements, boxed slots zeroed), `cursor` and `length` (its capacity),
+`load` and `store` (shared with `array`: both keep elements from byte 16; a chunk store tracks no length),
+`resolve` and `finish` (the builder bit cleared inline); SPAN_016. `for_each` is not built for chains either:
+a List template (SPAN_015) is an outer loop over spine nodes (`eco.list.node_kind`, `cons_head`, `cons_tail`,
+`chunk`; a cell is a run of one) around the per-run loop, as String's rope walk is. The map family's results are
+cons cells consed from each segment's backing, so later `x :: rest` walks in compiled Elm stay as cheap as
+elm/core's; `reverse`, `append`, `concat` and `take` link `ConsChunk`s (`eco.list.make_chunk`).
+
 ### 3.4 Builder ops
 
 There is one protocol in place of today's three. It is the HEAP_BUILDER_001..003 rules as ops:
@@ -191,7 +320,7 @@ There is one protocol in place of today's three. It is the HEAP_BUILDER_001..003
 |---|---|
 | `eco.span.alloc %n {family} -> (!eco.value, !eco.span.cursor)` | Allocate an object with room for `n` elements and return a write cursor. The family's layout is used: `ByteBuffer`, `ElmString` or `StringUtf8Leaf`, `ElmArray`, `ListBacking`. It is a GC point. |
 | `eco.span.write %c, %v -> cursor` | Store one element and advance. `ListBacking` writes go from the end, matching its `hd` rule. |
-| `eco.span.finish %obj, %c` | The publication point, after the last write. It takes the final cursor, so it is the last use of the object's write cursor. It sets the live range where the layout records one (`ElmArray.length`, `ListBacking.hd`) and a String's hash slot state. For Bytes it has nothing to do and lowers to nothing. Nothing may write through the cursor after it. |
+| `eco.span.finish %obj, %c` | The publication point, after the last write. It takes the final cursor, so it is the last use of the object's write cursor. It sets the live range where the layout records one (`ElmArray.length`, `ListBacking.hd`) and a String's hash slot state. A boxed `ElmArray` builder is the exception: the collector traces it only up to its length, so each write sets the length and `finish` has nothing left to set (plans/eco-span-03 D2, SPAN_005). For Bytes it has nothing to do and lowers to nothing. Nothing may write through the cursor after it. |
 
 **Builder marking.** The object becomes a builder only when the lowering's analysis finds it written
 across a GC point. This is today's BFToLLVM behaviour: the analysis sets a unit attribute on the
@@ -215,7 +344,7 @@ from cursor ops, a callback (inlined, called directly, or through `eco.apply`) a
 | `String.map` / `filter` | as above | plus a String builder |
 | `String.contains` / `indexes` / `startsWith` | `eco.span.view` (flatten ropes) | `eco.span.find` / `compare` |
 | `JsArray.map` / `foldl` / `initialize` | `eco.span.view %a {array}` | loop over 64-bit slots of a known kind, array builder |
-| `List.map` (segmented, foldr order) | `eco.span.for_each %xs {chunk}` with checkpoints | `ListBacking` builder per segment |
+| `List.map` and the other List templates (plan 05) | an outer loop over spine nodes (cells and chunks) | `ListBacking` builder per segment of at most 510, then cons cells (the map family) or linked chunks |
 | Bytes decode and encode (BytesFusion) | `eco.span.cursor %b {bytes}` or `eco.span.alloc {bytes}` | `read_scalar` / `write_scalar` over a u8 cursor, `eco.string.utf8_*` for strings (§4) |
 | equality, compare, hash on unboxed or byte spans | `eco.span.view` both sides | `compare` / CRC over the span |
 
@@ -239,9 +368,9 @@ The template's call form follows from the set, in tiers:
 
 | Lambda set of the callback | Call form in the loop body | Inlining |
 |---|---|---|
-| One lambda (`CalleeLambda`) | A direct call to its `$cap` clone, with the captures as loop-invariant arguments | `$cap` bodies of at most 64 LLVM instructions are `alwaysinline` before RS4GC (`ECO_CAP_INLINE_MAX_INSTS`, EcoBackend) |
-| One global function or constructor (`CalleeSpec`) | A direct call to the spec; a constructor becomes its `eco.construct.*` op in the body (`List.map Just`) | as above for small globals; a constructor is already inline |
-| Several known members, a complete `LSet` | **New:** dispatch once at loop entry. The callback is loop-invariant, so its closure's evaluator is compared with each member's before the loop, and one specialized copy of the loop runs per member (loop unswitching), with a generic copy as the fallback | each copy as in the single-member rows |
+| One lambda (`CalleeLambda`) | A direct call to its `$cap` clone, with the captures as loop-invariant arguments, or to the lambda itself when it captures nothing | `$cap` bodies of at most 64 LLVM instructions are `alwaysinline` before RS4GC (`ECO_CAP_INLINE_MAX_INSTS`, EcoBackend); a lambda with no captures has no `$cap` clone and is inlined only after RS4GC, once stamped gc-leaf (CGEN_072(d)) |
+| One global function or constructor (`CalleeSpec`) | A direct call to the spec; a constructor is a call to its spec function too (an inline `eco.construct.*` in the body is a later step) | as above for small globals |
+| Several known members, a complete `LSet` | **New:** dispatch once at loop entry. The callback is loop-invariant, so its closure's evaluator is compared with each member's before the loop, and one specialized copy of the loop runs per member (loop unswitching), with a generic copy as the fallback. Not built yet (after plan 05): until then such a set, and an `LVar`, takes the unknown tier | each copy as in the single-member rows |
 | Partly known or unknown (`LPartial`, `LTop`) | **New for compiled code:** read the closure's descriptor once at loop entry (arity and the `sat[]` fast edge), then call that entry directly for every element, with arguments and result in the kinds of the callback's Elm type (§3.7) | none; one indirect call per element, with none of the per-call arity and kind checks of `eco_apply_closure_eval` and no boxing |
 
 Notes on the tiers:
@@ -287,7 +416,44 @@ The front end fills it from the LSS facts, as `MapTemplate.derive` does today. T
 the tier from what is present. A shared ODS attribute or interface for this description keeps the
 tiers identical across `map`, `foldl`, `filter`, `indexedMap`, `initialize` and the String templates.
 
+### 3.6a How the callee is named (plans/eco-span-06, 2026-12-04)
+
+One resolver, `AbiCloning.callbackStampFor`, names every template callback, and `postSettleTarget`, which
+it shares with ordinary call sites (`stampCall`), resolves members that are not lambdas. In order:
+
+| Callback | Named as | Where |
+|---|---|---|
+| Written as a global, a kernel, or a partial application of one (`String.foldr (::)`, `List.map2 (+)`) | its spec, the kernel's forwarder, or `CallbackPap` | `directCallbackStamp` |
+| A lambda instance (with or without captures, Char captures allowed for templates) | `CallbackLambda`, `$cap` when it captures | `resolveRepresentative` |
+| A global or constructor | `CallbackSpec` (the spec must take exactly the template's arguments) | `postSettleTarget` (LSS_025) |
+| A kernel (`(+)`, `isNaN`, `Char.toUpper`) | the forwarder: the spec whose closure only calls the kernel | `postSettleKernel` |
+| An accessor (`.name`) | the accessor's spec | `postSettleTarget` |
+| A partial application of a global (`add3 1`) | `CallbackPap`: the spec, bound arguments projected from the closure and passed first | `papResolve` |
+| A partial application of a kernel (`String.startsWith p`) | a lambda, made before monomorphization (`TypedKernelValues`, `inline.etaKernels`) | SPAN_018 |
+| Several known members, or an unknown set | the closure applied generically | (entry dispatch not built: the plan-06 census found 13 such template sites in the E2E corpus and 2 in the compiler) |
+
+The same kernel and accessor resolution makes ordinary calls direct, so a kernel callback inside elm/core's
+own Elm code (`isOkay x` in `List.any`, `isGood x` in `Array.filter`'s lambda) becomes its intrinsic in
+place. A fused Bytes decoder applies a lambda literal in place and keeps a stamped call (BFUSE_006).
+`List.any`, `all` and `sortWith` are templates too (SPAN_017); `sortBy` and `sort` stay on the C++ kernel,
+whose time is in `std::stable_sort` rather than in callbacks.
+
+**Kernel bodies with a fallback (plans/eco-span-06 extension, SPAN_019).** A named kernel callee only pays
+off when the kernel has an intrinsic at its types; the kernels below now have one that handles the common
+inputs inline and calls the kernel for the rest, giving the kernel's result for every input:
+
+| Kernel | Inline | Calls the kernel for |
+|---|---|---|
+| `compare`, `<`, `<=`, `>`, `>=` on tuples and lists of Int, Float, Char, String | a sign compared part by part (`CompareSpan`) | nothing; types with a type variable, over 8 leaves or lists over 2 deep stay on the kernel |
+| `String.startsWith`, `endsWith` | units compared on flat Strings, affixes up to 32 units | longer affixes (the kernel's `memcmp` wins), ropes |
+| `Char.toUpper`, `toLower` | the ASCII map | non-ASCII Chars |
+| `String.toUpper`, `toLower` | the ASCII map of a UTF-8 form into a new UTF-8 String | UTF-16, ropes, `""` |
+| `String.toInt` | flat Strings of 1 to 18 units | ropes, `""`, longer Strings |
+| `String.cons` | an ASCII Char on `""` or a UTF-8 form, result under 32 units | everything else |
+
 ### 3.7 Int, Float and Char are always unboxed
+
+**Implemented 2026-12-03** (plans/eco-span-02-canonical-kinds.md): G1 is checked in heap-validating builds at the list stores and in the collectors (HEAP_046), G2 by the typed kernel values pass and a compile-time check in both engines (REP_CLOSURE_003), and the list-head conversions that tolerated boxed primitives are gone. The closure-result conversion is gone too (P7: the `Debug` value lambdas are typed at their use), so a template calling a callback may assume its result has the kind of its Elm type; a boxed one aborts.
 
 Templates depend on two guarantees:
 - **Canonical element kinds.** Every list cell, list backing slot and JsArray slot that holds an Int,
@@ -314,7 +480,7 @@ cross the ABI as `!eco.value`. That allows two things:
 - **A polymorphic kernel is used as a function value** (`List.map (Debug.log "x") ints`). The closure
   names the C++ kernel, so it takes and returns a boxed `a`, and `eco_apply_closure_eval` converts.
 
-**How the guarantees are kept** (plan `plans/eco-span-01b-canonical-kinds.md`):
+**How the guarantees are kept** (plan `plans/eco-span-02-canonical-kinds.md`):
 - **One check rule, with no static type.** By MONO_028, a boxed `ElmInt` only ever has the static type
   Int, so a kind-00 container slot holding a primitive-tagged object is always a violation. Validate
   builds check it at the list stores and when the collector copies a container, as they already do
@@ -363,7 +529,10 @@ generated callbacks.
 
 **The options:**
 
-- **D. The GC-safe shape folds away when the call cannot collect. This is the baseline.**
+- **D. The GC-safe shape folds away when the call cannot collect. This is the baseline.** (As built for
+  arrays by plans/eco-span-03: an array cursor is an index, D1, so there is no rebuild arithmetic; each
+  array is instead resolved once before the loop and re-resolved after each call that may collect, and the
+  backend drops a re-resolve whose call turned out GC-free, SPAN_007. Bytes keeps the rebuild below.)
   - **What:** the span lowering always treats a call to a generated callback as a GC point and emits
     the rebuild around it. The rebuild is plain arithmetic on the span's object pointer: the
     offsets are `ptr − payload(base)` before the call and `payload(base) + offset` after it, where
@@ -407,7 +576,7 @@ generated callbacks.
   `EcoGcFreePropagation` must stay last.
 
 **Decisions:**
-1. **D is the baseline** (plan 02). The span lowering emits plain-arithmetic rebuilds for every span
+1. **D is the baseline** (plan 03). The span lowering emits plain-arithmetic rebuilds for every span
    family except Bytes, and nothing earlier in the pipeline needs to know GC freedom.
 2. **Measure before building A.** Run A in census mode on the self-compile and the E2E corpus, and
    compare the number of functions it marks GC-free with the late stamps. Build it only when a template
@@ -415,6 +584,9 @@ generated callbacks.
 3. **`MapTemplate`'s `allocationFree` is retired,** or, if A is built, reduced to counting A's verdicts.
 
 ## 4. Retiring `eco.bf`
+
+**Status: done** (plans/eco-span-01-core-and-bf-migration.md, 2026-12-02). `EcoBFOps.td`,
+`BFToLLVM` and `test/bf-codegen/` are gone; the ops below are as built.
 
 `eco.span` replaces `eco.bf` entirely. Of its 30 ops:
 - 20 map onto 10 public `eco.span` ops (plus `finish`, which is new). The 11 multi-byte and signed reads and
@@ -469,7 +641,7 @@ every fused encoder (§3.4).
 - **Invariants.** The `BFOPS_*` rows are restated over `eco.span` as they move:
   - BFOPS_013 (checks dominate loads) and the cursor-threading rows carry over unchanged.
   - BFOPS_021 (the cursor type is opaque) applies to `!eco.span.cursor`.
-  - BFOPS_025 (the u8 cursor lowers to a two-pointer struct) keeps holding for u8; plans 02–04 state
+  - BFOPS_025 (the u8 cursor lowers to a two-pointer struct) keeps holding for u8; plans 03–05 state
     the lowering for the other elements.
   - BFOPS_028 (rebuilding a cursor recomputes its end) and BFOPS_039 (raw cursors are rebuilt across
     GC points) describe the carried-over analysis and its internal ops (§3.1).
@@ -481,11 +653,20 @@ every fused encoder (§3.4).
   `LoopIR`) do not change.
 - **Tests.** The 93 fixtures in `test/bf-codegen` (91 run under JIT, 2 check rejection messages) are
   the regression suite for the move.
-  - Most are rewritten op by op, with their expected output unchanged.
-  - Five need hand edits: four print the removed `ok`, and one checks `cursor.ptr`.
+  - Most are rewritten op by op, with their expected output unchanged (as built: 92 translated by a
+    script, `test/span-codegen/span_*.mlir`).
+  - Three need hand edits: two print the removed `ok`, and one checks `cursor.ptr` (rewritten to check
+    the cursor through a write, a read and two requires).
   - The XFAIL `bf_require_negative.mlir` passes once `require` is unsigned, so its XFAIL line goes.
+  - New: `span_require_huge` (the 2^32 + 4 truncation), `span_alloc_zero_finish`,
+    `span_alloc_large_gc_reads`, `span_finish_after_gc` (builder placement) and four `span_verify_*`
+    verifier rejections.
+  - One semantic note on the `require` fix: under Elm on JavaScript, `Bytes.Decode.string` with a
+    negative length gives `Just ""` (its read loop runs no iteration). eco gives `Nothing`, from both
+    the kernel and a fused `string`, as Elm does for `bytes`; that is kept as a recorded divergence
+    (`test/eco-divergence/src/DecodeStringNegativeLengthTest.elm`).
 
-  Plans 02–04 add span fixtures over the String, JsArray and list layouts.
+  Plans 03–05 add span fixtures over the String, JsArray and list layouts.
 
 ## 5. Vectorization
 
@@ -581,13 +762,15 @@ instead of copying. It is not needed for anything here.
 - **Boxed reads across GC points.** A boxed element read through a raw address becomes a GC value. That
   is safe only if the address computation and the load sit between the same pair of statepoints, as
   the list cursor's markers ensure today by expanding before RS4GC. The span ops need the same
-  expansion point and an equivalent of the `EcoGCLivenessAudit` check.
+  expansion point. (`EcoGCLivenessAudit`, despite its name, checks no liveness; the guards are
+  `SpanGCSafety::verify` and EcoPtrIntVerify. For arrays, index cursors and resolved bases, SPAN_004 and
+  SPAN_007, made this risk moot: no raw element address exists before lowering.)
 - **Builders written by compiled code across collections.** Region mode copies builders at every
   minor collection, so a large builder filled across many minors is copied each time. The segmented
   scheme bounds this to one backing; other templates should do the same, writing at most one bounded
   builder at a time. A Bytes encoder's buffer is sized once and filled in one pass, as today.
 - **Cursors across GC points in the new families.** For Bytes, the carried-over analysis rebuilds
-  cursors exactly as BFToLLVM does today, so the generated code is unchanged. Plans 02–04 extend it to
+  cursors exactly as BFToLLVM does today, so the generated code is unchanged. Plans 03–05 extend it to
   cursors over u16 and 8-byte slots, and to loops whose callbacks may collect. Each extension needs
   GC-pressure fixtures like `bf_cursor_survives_minor_gc`.
 - **Undiscovered producers of boxed primitives** (§3.7). Canonical kinds rest on every list producer
@@ -596,7 +779,7 @@ instead of copying. It is not needed for anything here.
   release code keeps no silent fallback, and the check stays in validate builds.
 - **The fold-away baseline relies on LLVM** (§3.8, option D). The rebuild folds only when the
   callee is stamped gc-leaf and LLVM can see that `base` is unchanged across the call: reliably once the
-  callee is inlined, not always otherwise. Plan 02 pins the inlined case with an LLVM-IR fixture.
+  callee is inlined, not always otherwise. Plan 03 pins the inlined case with an LLVM-IR fixture.
 - **Code size.** Two widths for every String template, times every callback specialization, times one
   loop copy per member under entry dispatch. This needs measuring once the first templates land, and
   the member cap for dispatch should come from that measurement.
@@ -621,11 +804,11 @@ instead of copying. It is not needed for anything here.
    Switch the BytesFusion emitter over and rewrite the bf-codegen fixtures, keeping the Bytes E2E tests
    and benchmarks green. Then delete `EcoBFOps.td` and `BFToLLVM`.
 
-   **1b. Canonical kinds** (§3.7, `plans/eco-span-01b-canonical-kinds.md`): checked unboxed element
+   **1b. Canonical kinds** (§3.7, `plans/eco-span-02-canonical-kinds.md`): checked unboxed element
    kinds in lists, typed adapters for polymorphic kernel function values, and removal of the runtime's
    tolerance for boxed primitives. This is independent of step 1 and required before step 4.
 2. **`eco.span.view` and `load`** over the other families' tags in §1, with fixtures over every tag,
-   as plans 02 and 03 first need them.
+   as plans 03 and 04 first need them.
 3. **`eco.span.for_each`**, then the first String templates (`foldl`, `any`, `all`, `contains`).
 4. **JsArray `map`/`foldl` and the segmented `List.map`, with the shared callback description of
    §3.6.** First the single-member and unknown-callback tiers, which reuse the existing `$cap` stamps and

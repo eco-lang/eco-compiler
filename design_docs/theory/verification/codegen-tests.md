@@ -1,6 +1,6 @@
 # Codegen Tests
 
-Generated MLIR and the lowering passes are tested with fixtures: small hand-written MLIR files that each pin one property. A fixture goes straight into the back end with no Elm compiler involved, either through the back end's command-line compiler run as a separate process or through the JIT inside the test process. Comment lines in the fixture name the stage at which the back end stops and the text its output must or must not contain, in the style of LLVM's FileCheck tool. There are two sets, each with its own harness: one for the eco dialect and one for the byte-fusion dialect, which implements fused encoding and decoding of Elm's `Bytes`. Because the input is written by hand, a fixture can state inputs the Elm front end never produces, such as objects past the heap's size limits or malformed operations that the dialect's verifier must reject.
+Generated MLIR and the lowering passes are tested with fixtures: small hand-written MLIR files that each pin one property. A fixture goes straight into the back end with no Elm compiler involved, either through the back end's command-line compiler run as a separate process or through the JIT inside the test process. Comment lines in the fixture name the stage at which the back end stops and the text its output must or must not contain, in the style of LLVM's FileCheck tool. There are two sets, each with its own harness: one for the eco dialect and one for its span operations (`eco.span.*` with the `eco.string.utf8_*` and `eco.bytes.encoder_*` operations), which implement fused encoding and decoding of Elm's `Bytes`. Because the input is written by hand, a fixture can state inputs the Elm front end never produces, such as objects past the heap's size limits or malformed operations that the dialect's verifier must reject.
 
 ## One property, at the stage where it shows
 
@@ -12,7 +12,7 @@ The cost is that a fixture says nothing about whether the compiler ever emits th
 
 ## How the fixtures run
 
-Each set's harness finds its fixtures by listing every `.mlir` file in its directory and makes each file one test, named `codegen/<file>` for the eco set and `codegen-bf/<file>` for the byte-fusion set, so a `codegen` filter selects both. The harness runs every `// RUN:` comment line of the fixture in turn, and the fixture passes only if each one does. Every test runs in its own spawned child process, in parallel with the others, so a crash or a corrupted heap fails one fixture and leaves the rest alone. Both sets are suites inside the main test executable rather than separate runners, which is how they share the isolated-child runner and the `CHECK` parser with the whole-program tests. On Windows both suites are built over a directory that does not exist and run nothing.
+Each set's harness finds its fixtures by listing every `.mlir` file in its directory and makes each file one test, named `codegen/<file>` for the eco set and `codegen-span/<file>` for the span set, so a `codegen` filter selects both. The harness runs every `// RUN:` comment line of the fixture in turn, and the fixture passes only if each one does. Every test runs in its own spawned child process, in parallel with the others, so a crash or a corrupted heap fails one fixture and leaves the rest alone. Both sets are suites inside the main test executable rather than separate runners, which is how they share the isolated-child runner and the `CHECK` parser with the whole-program tests. On Windows both suites are built over a directory that does not exist and run nothing.
 
 ```
 fixture.mlir --(each RUN line: stage, flags, expected exit, check prefixes)--> harness
@@ -21,7 +21,7 @@ harness --(any other line)--> compiler subprocess --(exit status; IR text or dia
 matcher --(the line's prefixes' directives from the fixture)--> pass or fail
 ```
 
-The byte-fusion harness runs each fixture through the eco harness's fixture runner, so both sets follow the same RUN-line, exit-status and matching rules, the same nursery check and the same subprocess routing; only the directory and the test names differ.
+The span harness runs each fixture through the eco harness's fixture runner, so both sets follow the same RUN-line, exit-status and matching rules, the same nursery check and the same subprocess routing; only the directory and the test names differ.
 
 ## What a fixture looks like
 
@@ -110,9 +110,9 @@ A change to object layout lands its fixtures first, as pins that fail against th
 
 Some passes decide something at the MLIR level, record the decision as a plan, and check the plan again during lowering to LLVM before acting on it. Three passes work this way: hoisting allocation capacity checks, marking functions that can never reach a collection, and finding the reachable code in a closed-world build. Their fixtures hand the back end a plan written by hand, sometimes deliberately wrong, and assert that it is accepted or refused. A capacity plan computed under a different allocation budget, for example, must be refused rather than applied. Environment switches can make every compile re-validate these plans, so the forging fixtures unset them. Otherwise a test run with validation on everywhere would reject them for the very fault they plant.
 
-### The byte-fusion dialect
+### The span operations
 
-The byte-fusion operations have corner cases in byte order, bounds checks and UTF-8 that are cheaper to pin one operation at a time than through Elm programs. Every byte-fusion fixture is a JIT fixture of the same shape: write values with the dialect's write operations, read them back with its read operations, and print them. Reading back what was written is the oracle, so no reference implementation is needed. The fixtures cover signed and unsigned integers and floats of each width in both byte orders, UTF-8 and byte copies, bounds checks on incomplete input, loop-based decoders, and a few message shapes such as a length-prefixed packet.
+The span operations have corner cases in byte order, bounds checks and UTF-8 that are cheaper to pin one operation at a time than through Elm programs. Most span fixtures are JIT fixtures of the same shape: write values with the write operations, read them back with the read operations, and print them. Reading back what was written is the oracle, so no reference implementation is needed. The fixtures cover signed and unsigned integers and floats of each width in both byte orders, UTF-8 and byte copies, bounds checks on incomplete input (including a negative and a 2^32 + 4 length), loop-based decoders, cursors and builders across a forced collection, and a few message shapes such as a length-prefixed packet. The rest are negative: `span_verify_*` pin the operation verifiers, and two `span_cursor_gc_*_rejected` fixtures pin the lowering's refusal of a cursor it cannot rebuild.
 
 ### Upstream probes
 
@@ -129,7 +129,7 @@ A change fits when it adds one fixture per property, at the stage that makes the
 
 - An added eco operation, verifier rule or pass gets one fixture per property, named `<subject>_<case>.mlir`. The reachability fixtures, the never-collects plan fixtures and the typed partial-application verifier fixtures have this shape.
 - An added or moved limit edits the generator script, commits the script and its output together, and keeps a twin one past the limit that must be rejected.
-- An added byte-fusion operation or encoding gets a JIT round trip plus boundary and incomplete-input cases, following the existing families.
+- An added span operation or encoding gets a JIT round trip plus boundary and incomplete-input cases, following the existing families.
 - An added directive goes into the shared `CHECK` parser, so every harness that uses it gains the directive at once, with a hard error for malformed input.
 - A bug found by an Elm program is reduced to MLIR and pinned with a fixture beside the Elm test that found it, so the lowering stays pinned even if the program changes.
 
@@ -138,7 +138,7 @@ A change breaks the theory when it makes a fixture quieter without the code beco
 
 - Writing a RUN line or directive the harness does not support and working around the resulting error instead of teaching the harness the feature. Before 2026-10-24 unsupported RUN-line features were ignored, and fourteen fixtures' custom-prefix checks never ran.
 - Deleting a fixture, or marking it `XFAIL:`, to make a pass change green. Both remove the check. Decide whether the property is obsolete, then delete the fixture and update its rule in the catalog, or still required, then fix the pass.
-- Giving the byte-fusion set its own fixture runner again. It once was a near copy that lacked the nursery check and crash routing; both sets now share `runFixture`.
+- Giving the span set its own fixture runner again. It once was a near copy that lacked the nursery check and crash routing; both sets now share `runFixture`.
 - Pinning a front-end bug with a fixture. Fixtures start from MLIR and cannot see typing or specialization mistakes; those belong in the compiler or whole-program tests.
 - Adding a separate shell or Python driver. It would lose the runtime link, the shared parser and the spawned children; extend the C++ harness instead.
 
@@ -148,14 +148,14 @@ Parent: [verification.md](verification.md).
 
 - `test/codegen/CodegenIsolatedTest.hpp`: the eco harness and the shared fixture runner (`runFixture`, `parseRunLines`, `runsInProcess`, `runSubprocessTest`, `isExpectedFail`, `UNSETENV`, `eco_test::requireRegionNursery`).
 - `test/codegen/CodegenHarnessSelfTest.hpp`: fixtures the harness must reject (exit status, prefixes, RUN lines, order).
-- `test/bf-codegen/BFCodegenTest.hpp`: the byte-fusion suite, on the same runner.
+- `test/span-codegen/SpanCodegenTest.hpp`: the span suite, on the same runner.
 - `test/CheckPatterns.hpp`: the shared `CHECK` parser and matcher (`extractCheckPatterns`, `extractCheckPatternsForPrefixes`, `verifyPatterns`, `CheckOrder`).
-- `test/IsolatedTestRunner.hpp`, `test/SpawnedChildren.hpp`, `test/main.cpp`: child dispatch (`codegen <path>`, `bf-codegen <path>`) and suite registration.
+- `test/IsolatedTestRunner.hpp`, `test/SpawnedChildren.hpp`, `test/main.cpp`: child dispatch (`codegen <path>`, `span-codegen <path>`) and suite registration.
 - `test/RegionNurseryGuard.hpp`: the production-nursery check.
 - `test/codegen/gen_wide_fixtures.py`, `test/codegen/gen_wide_limit_fixtures.py`: the wide-object generators.
 - `test/codegen/run_llvm_statepoint_probes.sh`, `test/codegen/llvm_statepoint_struct_return_*.mlir`: the upstream probes.
 - `runtime/src/codegen/ecoc.cpp`, `runtime/src/codegen/EcoRunner.cpp`, `runtime/src/codegen/EcoPipeline.cpp`, `runtime/src/codegen/Passes/`: the compiler driver, the in-process runner and the passes under test.
-- `runtime/src/codegen/BF/`: the byte-fusion dialect.
+- `runtime/src/codegen/EcoSpanOps.td`, `EcoStringOps.td`, `EcoBytesOps.td`, `Passes/SpanToLLVM.cpp`: the span operations and their lowering.
 - `runtime/src/codegen/EcoBackend.cpp`: where `ECO_CAPHOIST_VALIDATE` and `ECO_GCFREE_VALIDATE` are read.
-- Fixtures to read first: `test/codegen/value_tuple2.mlir` (absence check), `test/codegen/caphoist_plan_stale_k.mlir` (forged plan, `UNSETENV`), `test/codegen/reach_basic.mlir` (option forwarding), `test/codegen/construct_record_2048_rejected.mlir` and `test/codegen/invalid_pap_arity_2048.mlir` (limit rejections), `test/bf-codegen/bf_read_u16_be.mlir` (round trip).
+- Fixtures to read first: `test/codegen/value_tuple2.mlir` (absence check), `test/codegen/caphoist_plan_stale_k.mlir` (forged plan, `UNSETENV`), `test/codegen/reach_basic.mlir` (option forwarding), `test/codegen/construct_record_2048_rejected.mlir` and `test/codegen/invalid_pap_arity_2048.mlir` (limit rejections), `test/span-codegen/span_read_u16_be.mlir` (round trip).
 - `design_docs/invariants.csv`: rules the fixtures pin, among them CGEN_072 (gc-leaf), CGEN_074 (capacity hoist), CGEN_078 (list map template), CGEN_081 (reachability), HEAP_019 (object field limits), HEAP_078 (closure arity), HEAP_082 (production nursery) and SYS_008 (spawned children).

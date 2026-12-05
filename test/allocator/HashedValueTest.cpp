@@ -64,7 +64,7 @@ i64 sumList(HPointer list) {
 
 // ---- HEAP_089
 
-void test_hashed_survives_collections() {
+void test_hashed_survives_collections() { G1SyntheticHeapScope g1Synthetic;
     Allocator& a = initAllocator();
     RootSet& roots = a.getRootSet();
     HPointer list = intList(1, 1000);
@@ -92,7 +92,7 @@ void test_hashed_survives_collections() {
     roots.removeRoot(&h);
 }
 
-void test_hashed_equality() {
+void test_hashed_equality() { G1SyntheticHeapScope g1Synthetic;
     Allocator& a = initAllocator();
     RootSet& roots = a.getRootSet();
     HPointer l1 = intList(1, 50);
@@ -122,7 +122,7 @@ void test_hashed_equality() {
 
 // ---- definition v5
 
-void test_hashed_stands_for_its_value() {
+void test_hashed_stands_for_its_value() { G1SyntheticHeapScope g1Synthetic;
     Allocator& a = initAllocator();
     RootSet& roots = a.getRootSet();
     HPointer list = intList(1, 30);
@@ -164,7 +164,7 @@ HPointer chain(i64 n) {
     return c;
 }
 
-void test_deep_values_hash() {
+void test_deep_values_hash() { G1SyntheticHeapScope g1Synthetic;
     Allocator& a = initAllocator();
     RootSet& roots = a.getRootSet();
     HPointer c1 = chain(1000000);
@@ -178,7 +178,7 @@ void test_deep_values_hash() {
     roots.removeRoot(&c1);
 }
 
-void test_bytes_by_content() {
+void test_bytes_by_content() { G1SyntheticHeapScope g1Synthetic;
     Allocator& a = initAllocator();
     RootSet& roots = a.getRootSet();
     std::vector<u8> big(80);

@@ -876,3 +876,20 @@ In the model an external root scanner is one `cell[c]` (MAPPING.md, `CellSlots`)
 read at t0. One fewer store means one fewer cell instance; the remaining scanners are registered, read
 and overwritten exactly as before. No atomic step, lock, shared location of a modelled protocol or memory
 order is added, removed or reordered. **Verdict: no model change needed.**
+
+
+## 2026-12-04 — String rope flatten cache and leaf stack (plans/eco-span-04-string.md, its rope follow-up)
+
+Pins fired: grep `F.externalRoots` (**2ac0d92f71c3**).
+
+Change: `runtime/src/allocator/RuntimeExports.cpp` registers two more external root scanners, both per
+thread and once per heap generation (the WPZ pattern of 2026-11-04): `eco_string_flat`'s one-entry cache
+(the last rope flattened and its flat copy, two HPointer words), and the String templates' leaf stack (a
+vector of HPointer words, the leaves of the ropes being walked, pushed and popped by the owning mutator
+thread). Each scanner evacuates its words through the `RootSet::EvacuateFn` it is given, as the MVar and
+scratch-stack scanners do.
+
+In the model an external root scanner is one `cell[c]` (MAPPING.md, `CellSlots`): an off-heap store,
+overwritable at any time by the mutator and read at t0. Two more stores are two more cell instances; they
+are registered, read and overwritten as the existing ones are. No atomic step, lock, shared location of a
+modelled protocol or memory order is added, removed or reordered. **Verdict: no model change needed.**

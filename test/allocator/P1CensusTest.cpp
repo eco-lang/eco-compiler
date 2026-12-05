@@ -57,12 +57,18 @@ HeapConfig smallNurseryConfig() {
     return cfg;
 }
 
-i64 intValue(HPointer hp) {
+// A boxed list element carrying `v`: a pair holding it raw. A boxed Int would break G1 (HEAP_046:
+// no boxed primitive in a kind-0 list slot), which validate builds check at the store.
+HPointer holder(i64 v) {
+    return alloc::tuple2(alloc::unboxedInt(v), alloc::unboxedInt(0), 0x5);
+}
+
+i64 holderValue(HPointer hp) {
     void* obj = Allocator::instance().resolve(hp);
-    if (obj == nullptr || getHeader(obj)->tag != Tag_Int) {
-        throw std::runtime_error("expected a heap Int");
+    if (obj == nullptr || getHeader(obj)->tag != Tag_Tuple2) {
+        throw std::runtime_error("expected a heap pair");
     }
-    return static_cast<ElmInt*>(obj)->value;
+    return static_cast<Tuple2*>(obj)->a.i;
 }
 
 // Allocates garbage so the nursery is reused (overwrites dead cells).
@@ -95,6 +101,7 @@ struct CensusMode {
 Testing::TestCase testP1CensusModeParsing(
     "HEAP_SNAPSHOT_001: census mode override and defaults",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if P1_CENSUS_COMPILED
         const int m = p1::mode();
         TEST_ASSERT(m >= 0 && m <= 2);
@@ -121,6 +128,7 @@ Testing::TestCase testP1CensusModeParsing(
 Testing::TestCase testP1OldGenCatchesWriteAfterPromotion(
     "HEAP_SNAPSHOT_001: detector O catches a write into a promoted object",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if P1_CENSUS_COMPILED
         CensusMode cm(1);
         auto& alloc = initAllocator(smallConfig());
@@ -146,6 +154,7 @@ Testing::TestCase testP1OldGenCatchesWriteAfterPromotion(
 Testing::TestCase testP1OldGenNoFalsePositiveAcrossMajors(
     "HEAP_SNAPSHOT_001: detector O has no false positives across majors and cell reuse",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if P1_CENSUS_COMPILED
         CensusMode cm(1);
         auto& alloc = initAllocator(smallConfig());
@@ -175,6 +184,7 @@ Testing::TestCase testP1OldGenNoFalsePositiveAcrossMajors(
 Testing::TestCase testP1OldGenPruneDropsDead(
     "HEAP_SNAPSHOT_001: detector O drops unmarked objects at mark end",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if P1_CENSUS_COMPILED
         CensusMode cm(1);
         auto& alloc = initAllocator(smallConfig());
@@ -196,6 +206,7 @@ Testing::TestCase testP1OldGenPruneDropsDead(
 Testing::TestCase testP1OldGenCompactionInvalidates(
     "HEAP_SNAPSHOT_001: scheduling compaction clears detector O's table",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if P1_CENSUS_COMPILED
         CensusMode cm(1);
         auto& alloc = initAllocator(smallConfig());
@@ -227,6 +238,7 @@ Testing::TestCase testP1OldGenCompactionInvalidates(
 Testing::TestCase testP1WriteSiteFreshIsLegal(
     "HEAP_SNAPSHOT_001: detector W accepts writes into fresh objects",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if P1_CENSUS_COMPILED
         CensusMode cm(1);
         initAllocator(smallConfig());
@@ -242,6 +254,7 @@ Testing::TestCase testP1WriteSiteFreshIsLegal(
 Testing::TestCase testP1WriteSiteAgedCaught(
     "HEAP_SNAPSHOT_001: detector W catches a push into a survived array",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if P1_CENSUS_COMPILED
         CensusMode cm(1);
         auto& alloc = initAllocator(smallConfig());
@@ -258,6 +271,7 @@ Testing::TestCase testP1WriteSiteAgedCaught(
 Testing::TestCase testP1WriteSiteBuilderExempt(
     "HEAP_SNAPSHOT_001: detector W exempts builder objects",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if P1_CENSUS_COMPILED
         CensusMode cm(1);
         auto& alloc = initAllocator(smallConfig());
@@ -281,7 +295,7 @@ namespace {
 void checkList(HPointer list, size_t n, i64 mul, i64 add, const char* what) {
     size_t i = 0;
     for (alloc::ListCursor c(list); !c.done(); c.next(), ++i) {
-        if (i >= n || intValue(c.current().p) != static_cast<i64>(i) * mul + add) {
+        if (i >= n || holderValue(c.current().p) != static_cast<i64>(i) * mul + add) {
             throw std::runtime_error(std::string(what) + ": element " + std::to_string(i) + " wrong");
         }
     }
@@ -312,6 +326,7 @@ bool anyBuilderInSpine(HPointer list) {
 Testing::TestCase testP1ChunkChainSurvivesMidConstructionGC(
     "HEAP_SNAPSHOT_001 S1: a chunk-chain list built across a minor GC keeps every element",
     []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
 #if P1_CENSUS_COMPILED
         CensusMode cm(1);
 #endif
@@ -328,7 +343,7 @@ Testing::TestCase testP1ChunkChainSurvivesMidConstructionGC(
         TEST_ASSERT(alloc::chunkChainFits(static_cast<u32>(n)));
         std::vector<HPointer> elems(n, alloc::listNil());
         Elm::StackRootRangeGuard elems_guard(elems.data(), elems.size(), ~uint64_t{0});
-        for (size_t i = 0; i < n; ++i) elems[i] = alloc::allocInt(static_cast<i64>(i * 3 + 1));
+        for (size_t i = 0; i < n; ++i) elems[i] = holder(static_cast<i64>(i * 3 + 1));
         alloc.minorGC();
         alloc.minorGC();                                  // elements now old
         const size_t first_link = (n % maxElems) * sizeof(Unboxable) + 64;
@@ -366,7 +381,7 @@ Testing::TestCase testP1ChunkChainSurvivesMidConstructionGC(
         TEST_ASSERT(!alloc::chunkChainFits(static_cast<u32>(big)));
         std::vector<HPointer> many(big, alloc::listNil());
         Elm::StackRootRangeGuard many_guard(many.data(), many.size(), ~uint64_t{0});
-        for (size_t i = 0; i < big; ++i) many[i] = alloc::allocInt(static_cast<i64>(i * 5 + 2));
+        for (size_t i = 0; i < big; ++i) many[i] = holder(static_cast<i64>(i * 5 + 2));
         HPointer biglist = alloc::listFromPointers(many);
         alloc.getRootSet().addRoot(&biglist);
         churn(20000);

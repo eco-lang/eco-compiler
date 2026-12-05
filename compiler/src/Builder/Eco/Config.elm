@@ -372,7 +372,6 @@ retired =
             , ( "ECO_CAF_DEDUPE", "cafMemo.dedupe" )
             , ( "ECO_LIST_CHUNKS", "list.chunks" )
             , ( "ECO_LIST_CONS_INTRINSIC", "list.consIntrinsic" )
-            , ( "ECO_LIST_MAP_TEMPLATE", "list.mapTemplate" )
             , ( "ECO_AGG_PROMOTE", "aggPromote" )
             , ( "ECO_CTOR_INLINE", "ctorInline" )
             , ( "ECO_SRET_RESULTS", "sretResults" )

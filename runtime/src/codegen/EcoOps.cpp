@@ -1412,54 +1412,6 @@ LogicalResult ConsMakeOp::verify() {
   return success();
 }
 
-// Checks an `eco.list.map`: `in_kind` and `out_kind` are slot kinds, 0 to 3 (REP_HEAP_002); captures appear only
-// with a `callee`; and a named callee is a `func.func` whose parameters are the captures' types followed by one
-// element. The element parameter's type is not compared.
-//
-// The callee is looked up without a symbol table cache, once per op verified.
-LogicalResult ListMapOp::verify() {
-  for (auto [what, kind] :
-       {std::make_pair("in_kind", getInKind()),
-        std::make_pair("out_kind", getOutKind())}) {
-    if (kind < 0 || kind > 3) {
-      return emitOpError(what) << " must be a 2-bit slot kind (0..3), got "
-                               << kind;
-    }
-  }
-
-  if (!getCalleeAttr() && !getCaptures().empty()) {
-    return emitOpError("captures require a callee attribute; a generic-apply "
-                       "eco.list.map must have none, got ")
-           << getCaptures().size();
-  }
-
-  if (auto callee = getCalleeAttr()) {
-    auto fn = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
-        getOperation(), callee);
-    if (!fn) {
-      return emitOpError("callee '") << callee.getValue()
-             << "' does not resolve to a func.func";
-    }
-    size_t want = getCaptures().size() + 1;
-    if (fn.getNumArguments() != want) {
-      return emitOpError("callee '")
-             << callee.getValue() << "' takes " << fn.getNumArguments()
-             << " parameters but the template supplies " << want
-             << " (" << getCaptures().size() << " captures + 1 element)";
-    }
-    for (auto [i, cap] : llvm::enumerate(getCaptures())) {
-      if (cap.getType() != fn.getArgumentTypes()[i]) {
-        return emitOpError("capture ")
-               << i << " has type " << cap.getType()
-               << " but callee '" << callee.getValue() << "' expects "
-               << fn.getArgumentTypes()[i];
-      }
-    }
-  }
-
-  return success();
-}
-
 // Checks that the capture operand types equal the capture types of the resulting closure environment type.
 LogicalResult ClosureEnvMakeOp::verify() {
   auto resTy = cast<eco::ClosureEnvType>(getResult().getType());
@@ -1767,6 +1719,308 @@ ParseResult JoinpointOp::parse(OpAsmParser &parser, OperationState &result) {
 }
 
 //===----------------------------------------------------------------------===//
+// The JsArray callback ops (eco.array.map, indexed_map, initialize, foldl, foldr)
+//===----------------------------------------------------------------------===//
+
+// The type a slot of kind `kind` (0 boxed, 1 Int, 2 Float, 3 Char) is carried as.
+static bool slotKindTypeMatches(int64_t kind, Type t) {
+    switch (kind) {
+    case 0: return llvm::isa<ValueType>(t);
+    case 1: return t.isInteger(64);
+    case 2: return t.isF64();
+    case 3: return isEcoCharType(t);
+    default: return false;
+    }
+}
+
+// Checks what the JsArray callback ops share (SPAN_008): kinds 0 to 3, no captures without a callee, and an
+// array result for map, indexed_map and initialize; `acc`, for a fold, has the result's type and kind.
+static LogicalResult verifyArrayCallback(Operation *op, int64_t elemKind, int64_t resultKind, bool hasCallee,
+                                         size_t numCaptures, Value acc) {
+    if (elemKind < 0 || elemKind > 3 || resultKind < 0 || resultKind > 3)
+        return op->emitOpError("elem_kind and result_kind must be 0 to 3");
+    if (!hasCallee && numCaptures != 0)
+        return op->emitOpError("has captures but no callee");
+    Type resultType = op->getResult(0).getType();
+    if (acc) {
+        if (acc.getType() != resultType)
+            return op->emitOpError("a fold's result has its accumulator's type");
+        if (!slotKindTypeMatches(resultKind, acc.getType()))
+            return op->emitOpError("a fold's accumulator is not of result_kind");
+    } else if (!llvm::isa<ValueType>(resultType)) {
+        return op->emitOpError("returns an array");
+    }
+    return success();
+}
+
+LogicalResult ArrayMapOp::verify() {
+    return verifyArrayCallback(*this, getElemKind(), getResultKind(), getCallee().has_value(),
+                               getCaptures().size(), Value());
+}
+LogicalResult ArrayIndexedMapOp::verify() {
+    return verifyArrayCallback(*this, getElemKind(), getResultKind(), getCallee().has_value(),
+                               getCaptures().size(), Value());
+}
+LogicalResult ArrayInitializeOp::verify() {
+    return verifyArrayCallback(*this, getElemKind(), getResultKind(), getCallee().has_value(),
+                               getCaptures().size(), Value());
+}
+LogicalResult ArrayFoldlOp::verify() {
+    return verifyArrayCallback(*this, getElemKind(), getResultKind(), getCallee().has_value(),
+                               getCaptures().size(), getAcc());
+}
+LogicalResult ArrayFoldrOp::verify() {
+    return verifyArrayCallback(*this, getElemKind(), getResultKind(), getCallee().has_value(),
+                               getCaptures().size(), getAcc());
+}
+
+// Checks what every String callback op shares (plans/eco-span-04 P4): a result_kind
+// of 0 to 3, captures only with a callee, and for a fold an accumulator of the
+// result's type and of result_kind.
+static LogicalResult verifyStringCallback(Operation *op, int64_t resultKind, bool hasCallee,
+                                          size_t numCaptures, Value acc) {
+    if (resultKind < 0 || resultKind > 3)
+        return op->emitOpError("result_kind must be 0 to 3");
+    if (!hasCallee && numCaptures != 0)
+        return op->emitOpError("has captures but no callee");
+    if (acc) {
+        if (acc.getType() != op->getResult(0).getType())
+            return op->emitOpError("a fold's result has its accumulator's type");
+        if (!slotKindTypeMatches(resultKind, acc.getType()))
+            return op->emitOpError("a fold's accumulator is not of result_kind");
+    }
+    return success();
+}
+
+LogicalResult StringFoldlOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), getAcc());
+}
+LogicalResult StringFoldrOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), getAcc());
+}
+LogicalResult StringAnyOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
+}
+LogicalResult StringAllOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
+}
+LogicalResult StringMapOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
+}
+LogicalResult StringFilterOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
+}
+LogicalResult ParserIsSubCharOp::verify() {
+    return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
+}
+
+//===----------------------------------------------------------------------===//
+// eco.span
+//===----------------------------------------------------------------------===//
+//
+// One vocabulary over every family (design_docs/span-fusion.md §3.3a). A
+// cursor type names a family and an element, and the legal pairs are one
+// table (SPAN_001): bytes holds u8, array holds int, float, char or boxed;
+// string and chunk arrive with plans/eco-span-04..05. Each op then accepts the
+// families that have a lowering for it so far.
+
+// Returns whether `elem` is an element of the array family.
+static bool isArraySpanElem(SpanElem elem) {
+    return elem == SpanElem::Int || elem == SpanElem::Float || elem == SpanElem::Char ||
+           elem == SpanElem::Boxed;
+}
+
+// Returns whether a cursor over `elem` in an object of `family` is legal.
+static bool spanPairLegal(SpanFamily family, SpanElem elem) {
+    switch (family) {
+    case SpanFamily::Bytes: return elem == SpanElem::U8;
+    case SpanFamily::Array: return isArraySpanElem(elem);
+    case SpanFamily::String: return elem == SpanElem::U8 || elem == SpanElem::U16;
+    case SpanFamily::Chunk: return isArraySpanElem(elem); // plans/eco-span-05
+    }
+}
+
+// Fails with an error on `op` unless every cursor among its operands and
+// results is a legal (family, elem) pair.
+static LogicalResult verifySpanCursors(Operation *op) {
+    auto check = [&](Type t) -> LogicalResult {
+        auto c = llvm::dyn_cast<SpanCursorType>(t);
+        if (!c || spanPairLegal(c.getFamily(), c.getElem()))
+            return success();
+        return op->emitOpError("has a cursor over ")
+               << stringifySpanElem(c.getElem()) << " in the " << stringifySpanFamily(c.getFamily())
+               << " family, which is not a legal pair (bytes: u8; array: int, float, char, boxed; "
+                  "string: u8, u16; chunk: int, float, char, boxed; SPAN_001)";
+    };
+    for (Type t : op->getOperandTypes())
+        if (failed(check(t)))
+            return failure();
+    for (Type t : op->getResultTypes())
+        if (failed(check(t)))
+            return failure();
+    return success();
+}
+
+// Fails with an error on `op` unless its cursors are legal and `cursorType`'s
+// family is one of `families`, the families this op is lowered for so far.
+static LogicalResult verifySpanOp(Operation *op, Type cursorType,
+                                  std::initializer_list<SpanFamily> families) {
+    if (failed(verifySpanCursors(op)))
+        return failure();
+    auto c = llvm::cast<SpanCursorType>(cursorType);
+    for (SpanFamily f : families)
+        if (c.getFamily() == f)
+            return success();
+    return op->emitOpError("is not available for the ")
+           << stringifySpanFamily(c.getFamily()) << " family yet (design_docs/span-fusion.md §3.3a)";
+}
+
+// The SSA type an element of `elem` is carried as: i64 for u8 and int, f64
+// for float, i32 for char, `!eco.value` for boxed.
+static bool spanElemTypeMatches(SpanElem elem, Type t) {
+    switch (elem) {
+    case SpanElem::U8:
+    case SpanElem::U16:
+    case SpanElem::Int: return t.isInteger(64);
+    case SpanElem::Float: return t.isF64();
+    case SpanElem::Char: return isEcoCharType(t);
+    case SpanElem::Boxed: return llvm::isa<ValueType>(t);
+    default: return false;
+    }
+}
+
+// Fails with an error on `op` unless `valueType` is the SSA type of
+// `cursorType`'s element.
+static LogicalResult verifySpanValue(Operation *op, Type cursorType, Type valueType) {
+    auto elem = llvm::cast<SpanCursorType>(cursorType).getElem();
+    if (spanElemTypeMatches(elem, valueType))
+        return success();
+    return op->emitOpError("carries a ")
+           << stringifySpanElem(elem) << " element as " << valueType
+           << "; it must be i64 (u8, int), f64 (float), i32 (char) or !eco.value (boxed)";
+}
+
+// Returns whether `scalar` is wider than one byte, and so takes a byte order.
+static bool spanScalarIsMultiByte(SpanScalar scalar) {
+    return scalar != SpanScalar::I8;
+}
+
+// Returns whether `scalar` is a float, carried as f64.
+static bool spanScalarIsFloat(SpanScalar scalar) {
+    return scalar == SpanScalar::F32 || scalar == SpanScalar::F64;
+}
+
+// Checks what read_scalar and write_scalar share: `endian` is present exactly
+// when the scalar is wider than one byte, and `valueType` is f64 for a float
+// scalar and i64 otherwise.
+static LogicalResult verifySpanScalar(Operation *op, SpanScalar scalar,
+                                      std::optional<SpanEndian> endian, Type valueType) {
+    if (spanScalarIsMultiByte(scalar) != endian.has_value())
+        return op->emitOpError("takes a byte order exactly when the scalar is wider than "
+                               "one byte; ")
+               << stringifySpanScalar(scalar)
+               << (endian ? " must not have one" : " needs one");
+    bool isFloat = spanScalarIsFloat(scalar);
+    if (isFloat ? !valueType.isF64() : !valueType.isInteger(64))
+        return op->emitOpError("carries scalar ")
+               << stringifySpanScalar(scalar) << " as " << (isFloat ? "f64" : "i64")
+               << ", not " << valueType;
+    return success();
+}
+
+constexpr SpanFamily kBytes = SpanFamily::Bytes;
+constexpr SpanFamily kArray = SpanFamily::Array;
+constexpr SpanFamily kString = SpanFamily::String;
+constexpr SpanFamily kChunk = SpanFamily::Chunk;
+
+LogicalResult SpanAllocOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString, kChunk}); }
+LogicalResult SpanCursorOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString, kChunk}); }
+LogicalResult SpanLengthOp::verify() {
+    if (getFamily() == kBytes || getFamily() == kArray || getFamily() == kString || getFamily() == kChunk)
+        return success();
+    return emitOpError("is not available for the ")
+           << stringifySpanFamily(getFamily()) << " family yet (design_docs/span-fusion.md §3.3a)";
+}
+LogicalResult SpanAdvanceOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString}); }
+LogicalResult SpanRequireOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString}); }
+LogicalResult SpanReadOp::verify() {
+    if (failed(verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString})))
+        return failure();
+    return verifySpanValue(*this, getCursor().getType(), getValue().getType());
+}
+LogicalResult SpanWriteOp::verify() {
+    if (failed(verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString})))
+        return failure();
+    return verifySpanValue(*this, getCursor().getType(), getValue().getType());
+}
+LogicalResult SpanLoadOp::verify() {
+    if (failed(verifySpanOp(*this, getCursor().getType(), {kArray, kChunk})))
+        return failure();
+    return verifySpanValue(*this, getCursor().getType(), getValue().getType());
+}
+LogicalResult SpanStoreOp::verify() {
+    if (failed(verifySpanOp(*this, getCursor().getType(), {kArray, kChunk})))
+        return failure();
+    return verifySpanValue(*this, getCursor().getType(), getValue().getType());
+}
+LogicalResult SpanFillOp::verify() {
+    if (failed(verifySpanOp(*this, getCursor().getType(), {kArray})))
+        return failure();
+    return verifySpanValue(*this, getCursor().getType(), getValue().getType());
+}
+LogicalResult SpanCopyOp::verify() {
+    if (failed(verifySpanOp(*this, getDstCursor().getType(), {kBytes, kArray, kString})))
+        return failure();
+    if (getDstCursor().getType() != getSrcCursor().getType())
+        return emitOpError("copies between cursors of different families or elements");
+    return success();
+}
+LogicalResult SpanExtractOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString}); }
+LogicalResult SpanFinishOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString, kChunk}); }
+LogicalResult SpanCursorOffsetsOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kString}); }
+LogicalResult SpanCursorRebaseOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kString}); }
+LogicalResult SpanViewOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kString}); }
+LogicalResult SpanReadCharOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kString}); }
+LogicalResult SpanReadCharBackOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kString}); }
+LogicalResult SpanWriteCharOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kString}); }
+LogicalResult StringUtf8EncodeOp::verify() { return verifySpanCursors(*this); }
+LogicalResult StringUtf8DecodeOp::verify() { return verifySpanCursors(*this); }
+LogicalResult BytesEncoderWriteOp::verify() { return verifySpanCursors(*this); }
+
+LogicalResult SpanReadScalarOp::verify() {
+    if (failed(verifySpanOp(*this, getCursor().getType(), {kBytes})))
+        return failure();
+    return verifySpanScalar(*this, getScalar(), getEndian(), getValue().getType());
+}
+
+LogicalResult SpanWriteScalarOp::verify() {
+    if (failed(verifySpanOp(*this, getCursor().getType(), {kBytes})))
+        return failure();
+    if (!spanScalarIsMultiByte(getScalar()))
+        return emitOpError("cannot write a one-byte scalar; use eco.span.write");
+    return verifySpanScalar(*this, getScalar(), getEndian(), getValue().getType());
+}
+
+// A load, length or cursor of a published (immutable) object has no memory
+// effect, so it CSEs and is erased when unused, as eco.array.get and
+// eco.array.length were (Pure); otherwise it reads memory.
+void SpanLoadOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
+    if (!getPublished())
+        effects.emplace_back(MemoryEffects::Read::get());
+}
+void SpanLengthOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
+    if (!getPublished())
+        effects.emplace_back(MemoryEffects::Read::get());
+}
+void SpanCursorOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
+    if (!getPublished())
+        effects.emplace_back(MemoryEffects::Read::get());
+}
+
+//===----------------------------------------------------------------------===//
 // Auto-generated Definitions
 //===----------------------------------------------------------------------===//
 
@@ -1775,3 +2029,71 @@ ParseResult JoinpointOp::parse(OpAsmParser &parser, OperationState &result) {
 
 #define GET_OP_CLASSES
 #include "eco/EcoOps.cpp.inc"
+
+//===----------------------------------------------------------------------===//
+// List templates (plans/eco-span-05-list.md)
+//===----------------------------------------------------------------------===//
+
+// Checks a List template op with a callback: every in-kind and the result kind are slot kinds (0..3), there
+// is one in-kind per list input (`nInputs`), and captures appear only with a callee.
+static LogicalResult verifyListCallback(Operation *op, ArrayRef<int64_t> inKinds, int64_t resultKind,
+                                        size_t nInputs, bool hasCallee, size_t nCaptures) {
+    if (inKinds.size() != nInputs)
+        return op->emitOpError("in_kinds has ") << inKinds.size() << " entries for " << nInputs << " lists";
+    for (int64_t k : inKinds)
+        if (k < 0 || k > 3)
+            return op->emitOpError("in_kinds entries must be slot kinds (0..3), got ") << k;
+    if (resultKind < 0 || resultKind > 3)
+        return op->emitOpError("result_kind must be a slot kind (0..3), got ") << resultKind;
+    if (!hasCallee && nCaptures != 0)
+        return op->emitOpError("captures require a callee");
+    return success();
+}
+
+#define ECO_LIST_CALLBACK_VERIFY(OpT, N)                                                                      \
+    LogicalResult OpT::verify() {                                                                             \
+        return verifyListCallback(*this, getInKinds(), getResultKind(), N, getCallee().has_value(),           \
+                                  getCaptures().size());                                                     \
+    }
+ECO_LIST_CALLBACK_VERIFY(ListMapOp, 1)
+ECO_LIST_CALLBACK_VERIFY(ListMap2Op, 2)
+ECO_LIST_CALLBACK_VERIFY(ListMap3Op, 3)
+ECO_LIST_CALLBACK_VERIFY(ListMap4Op, 4)
+ECO_LIST_CALLBACK_VERIFY(ListMap5Op, 5)
+ECO_LIST_CALLBACK_VERIFY(ListIndexedMapOp, 1)
+ECO_LIST_CALLBACK_VERIFY(ListFilterOp, 1)
+ECO_LIST_CALLBACK_VERIFY(ListFoldlOp, 1)
+ECO_LIST_CALLBACK_VERIFY(ListFoldrOp, 1)
+ECO_LIST_CALLBACK_VERIFY(ListAnyOp, 1)
+ECO_LIST_CALLBACK_VERIFY(ListAllOp, 1)
+ECO_LIST_CALLBACK_VERIFY(ListSortWithOp, 2)
+#undef ECO_LIST_CALLBACK_VERIFY
+
+// Checks an eco.list.filter_map: as the other callback ops, and each region takes one !eco.value (f's result)
+// and ends in eco.list.unwrap_yield: of an i1 (is_just), and of a value of slot kind `result_kind` (payload).
+LogicalResult ListFilterMapOp::verify() {
+    if (failed(verifyListCallback(*this, getInKinds(), getResultKind(), 1, getCallee().has_value(),
+                                  getCaptures().size())))
+        return failure();
+    auto yieldOf = [&](Region &r, StringRef what) -> FailureOr<Type> {
+        Block &blk = r.front();
+        if (blk.getNumArguments() != 1 || !isa<eco::ValueType>(blk.getArgument(0).getType()))
+            return emitOpError("the ") << what << " region must take one !eco.value", failure();
+        auto y = dyn_cast<ListUnwrapYieldOp>(blk.getTerminator());
+        if (!y)
+            return emitOpError("the ") << what << " region must end in eco.list.unwrap_yield", failure();
+        return y.getValue().getType();
+    };
+    auto j = yieldOf(getIsJust(), "is_just");
+    auto p = yieldOf(getPayload(), "payload");
+    if (failed(j) || failed(p))
+        return failure();
+    if (!j->isInteger(1))
+        return emitOpError("is_just must yield an i1");
+    Type pt = *p;
+    int64_t k = pt.isInteger(64) ? 1 : pt.isF64() ? 2 : isEcoCharType(pt) ? 3 : 0;
+    if (k != getResultKind())
+        return emitOpError("payload type ") << pt << " is not of result_kind " << getResultKind();
+    return success();
+}
+

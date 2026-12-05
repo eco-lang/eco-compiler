@@ -84,10 +84,15 @@ EcoTypeConverter::EcoTypeConverter(MLIRContext *ctx)
         return LLVM::LLVMStructType::getLiteral(ctx, body);
     });
 
-    // A `!eco.bf.cursor` can be an `scf.while` iter_arg. BFToLLVM lowers the eco.bf.*
-    // ops but does not rewrite those loop types, so the structural SCF
-    // conversion needs this entry. It must match BFTypeConverter's lowering.
-    addConversion([ctx](eco::BFCursorType) -> Type {
+    // A `!eco.span.cursor<…>` can be an `scf.while` iter_arg. SpanToLLVM lowers the
+    // span ops but does not rewrite those loop types, so the structural SCF
+    // conversion needs this entry. It must match SpanTypeConverter's lowering:
+    // `{ptr, ptr}` for a bytes or string cursor, `{i64, i64}` for array and chunk (SPAN_004).
+    addConversion([ctx](eco::SpanCursorType type) -> Type {
+        if (type.getFamily() == eco::SpanFamily::Array || type.getFamily() == eco::SpanFamily::Chunk) {
+            auto i64 = IntegerType::get(ctx, 64);
+            return LLVM::LLVMStructType::getLiteral(ctx, { i64, i64 });
+        }
         auto ptrType = LLVM::LLVMPointerType::get(ctx);
         return LLVM::LLVMStructType::getLiteral(ctx, { ptrType, ptrType });
     });
@@ -796,7 +801,7 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateCustomGetChar(OpBuilder &builder) const 
 }
 
 // Array unboxed-primitive element accessors. Index is i64 to mirror the
-// Eco_Int SSA operand on eco.array.get.
+// i64 index operand of eco.span.load.
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateArrayGetI64(OpBuilder &builder) const {
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY, I64_TY});
     return getOrCreateFunc(builder, "eco_array_get_i64", funcTy, /*gcLeaf=*/true);
@@ -1031,22 +1036,8 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateUtilsCmp3(OpBuilder &builder) const {
 }
 
 //===----------------------------------------------------------------------===//
-// Array Functions
+// String Conversions
 //===----------------------------------------------------------------------===//
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateCloneArray(OpBuilder &builder) const {
-    // eco_clone_array(array_hptr: hptr) -> hptr
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY});
-    return getOrCreateFunc(builder, "eco_clone_array", funcTy);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateArrayCheckKind(OpBuilder &builder) const {
-    // eco_array_check_kind(array_hptr: hptr, intended_kind: i32) -> void; reads only, never allocates.
-    auto i32Ty = mlir::IntegerType::get(builder.getContext(), 32);
-    auto voidTy = LLVM::LLVMVoidType::get(builder.getContext());
-    auto funcTy = LLVM::LLVMFunctionType::get(voidTy, {HPTR_TY, i32Ty});
-    return getOrCreateFunc(builder, "eco_array_check_kind", funcTy, /*gcLeaf=*/true);
-}
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringFromInt(OpBuilder &builder) const {
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {I64_TY});
@@ -1056,61 +1047,6 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringFromInt(OpBuilder &builder) const 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringFromDouble(OpBuilder &builder) const {
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {F64_TY});
     return getOrCreateFunc(builder, "elm_string_from_double", funcTy);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateArrayEmpty(OpBuilder &builder) const {
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {});
-    return getOrCreateFunc(builder, "elm_array_empty", funcTy);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateArraySingletonInt(OpBuilder &builder) const {
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {I64_TY});
-    return getOrCreateFunc(builder, "elm_array_singleton_int", funcTy);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateArraySingletonFloat(OpBuilder &builder) const {
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {F64_TY});
-    return getOrCreateFunc(builder, "elm_array_singleton_float", funcTy);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateArraySingletonChar(OpBuilder &builder) const {
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {CHAR_TY});
-    return getOrCreateFunc(builder, "elm_array_singleton_char", funcTy);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateArraySingletonBox(OpBuilder &builder) const {
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY});
-    return getOrCreateFunc(builder, "elm_array_singleton_box", funcTy);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateArrayPushInt(OpBuilder &builder) const {
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {I64_TY, HPTR_TY});
-    return getOrCreateFunc(builder, "elm_array_push_int", funcTy);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateArrayPushFloat(OpBuilder &builder) const {
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {F64_TY, HPTR_TY});
-    return getOrCreateFunc(builder, "elm_array_push_float", funcTy);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateArrayPushChar(OpBuilder &builder) const {
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {CHAR_TY, HPTR_TY});
-    return getOrCreateFunc(builder, "elm_array_push_char", funcTy);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateArrayPushBox(OpBuilder &builder) const {
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY, HPTR_TY});
-    return getOrCreateFunc(builder, "elm_array_push_box", funcTy);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateArraySlice(OpBuilder &builder) const {
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {I64_TY, I64_TY, HPTR_TY});
-    return getOrCreateFunc(builder, "elm_array_slice", funcTy);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateArrayAppendN(OpBuilder &builder) const {
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {I64_TY, HPTR_TY, HPTR_TY});
-    return getOrCreateFunc(builder, "elm_array_append_n", funcTy);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1250,7 +1186,7 @@ std::vector<uint16_t> eco::detail::utf8ToUtf16(StringRef utf8) {
 void EcoRuntime::materializeAllRuntimeDecls(OpBuilder &b) const {
     getOrCreateAllocInt(b); getOrCreateAllocFloat(b); getOrCreateAllocChar(b);
     getOrCreateAllocCons(b); getOrCreateAllocTuple2(b); getOrCreateAllocTuple3(b);
-    getOrCreateAllocRecord(b); getOrCreateAllocCustom(b); getOrCreateAllocString(b);
+    getOrCreateAllocRecord(b); getOrCreateAllocCustom(b); getOrCreateAllocCustomHashSlot(b); getOrCreateAllocString(b);
     getOrCreateAllocStringLiteral(b); getOrCreateAllocStringLiteralUtf8(b);
     getOrCreateAllocClosure(b);
     getOrCreateAllocClosureK(b); getOrCreateInternClosure0(b);
@@ -1308,11 +1244,6 @@ void EcoRuntime::materializeAllRuntimeDecls(OpBuilder &b) const {
     getOrCreateStringLenInlineMarker(b); getOrCreateStringLength(b);
     getOrCreateHashedHashInlineMarker(b);
     getOrCreateOrderFromSign(b);
-    getOrCreateCloneArray(b); getOrCreateArrayCheckKind(b); getOrCreateArrayEmpty(b);
-    getOrCreateArraySingletonInt(b); getOrCreateArraySingletonFloat(b);
-    getOrCreateArraySingletonChar(b); getOrCreateArraySingletonBox(b);
-    getOrCreateArrayPushInt(b); getOrCreateArrayPushFloat(b); getOrCreateArrayPushChar(b);
-    getOrCreateArrayPushBox(b); getOrCreateArraySlice(b); getOrCreateArrayAppendN(b);
     getOrCreateStringFromInt(b); getOrCreateStringFromDouble(b);
     getOrCreateStringAppend(b); getOrCreateListAppend(b);
     getOrCreateDbgPrint(b); getOrCreateDbgPrintInt(b); getOrCreateDbgPrintFloat(b);

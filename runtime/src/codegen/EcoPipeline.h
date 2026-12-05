@@ -58,7 +58,7 @@ namespace eco {
 void registerRequiredDialects(mlir::DialectRegistry &registry);
 
 // Loads into `context` every dialect the lowering's input and output use:
-// eco, bf, func, cf, arith, scf and llvm.
+// eco, func, cf, arith, scf and llvm.
 void loadRequiredDialects(mlir::MLIRContext &context);
 
 /**
@@ -129,7 +129,7 @@ void buildEcoToOptPipeline(mlir::PassManager &pm,
 // `eco.cse_safe`) and, in `ECO_LOWERING_VALIDATION` builds,
 // `EcoGCLivenessAudit`.
 //
-// Stage 3 is `BFToLLVM`, `EcoToLLVM`, `EcoListCursor`,
+// Stage 3 is `SpanToLLVM`, `EcoToLLVM`, `EcoListCursor`,
 // `EcoBoxedStoreVerify` (in `ECO_LOWERING_VALIDATION` builds only),
 // `EcoTailConversions`, `EcoReachability` (as `opts.reachability`
 // describes), `EcoCapHoistPlan`, and last `EcoGcFreePropagation`.

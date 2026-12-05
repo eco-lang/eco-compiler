@@ -1,4 +1,4 @@
-module KvOps exposing (benchChurn, benchCustom, benchInt, benchIntern, benchString, benchTuple, benchUpdate)
+module KvOps exposing (benchChurn, benchCustom, benchInt, benchIntern, benchMapFold, benchString, benchTuple, benchUpdate)
 
 {-| Workloads of eco/system's `Kv`, the unordered hash trie, each mirroring a `seqdict-*` one with the
 same keys and sizes, so the two figures read against each other (a `Kv` keeps no insertion order, so
@@ -12,6 +12,9 @@ it skips the order array's work):
   - `benchUpdate` (kv-update): `Kv.update` counts of `n` pseudo-random keys from a range of `n / 16`.
     Checked against counts kept in an `Array Int`.
   - `benchIntern` (kv-intern): `seqdict-intern`'s hash-consing of type trees, with a `Kv Ty Ty`.
+  - `benchMapFold` (kv-map-fold): ten passes of `Kv.map` and `Kv.foldl` over a `Kv Int Int` of `n`
+    entries, built once; these walk the trie's branches with `JsArray.map` and `JsArray.foldl`
+    (plans/eco-span-03-jsarray.md, PB). Checked by closed form.
 
 -}
 
@@ -227,3 +230,23 @@ probe node d =
 benchIntern : Int -> Bool
 benchIntern n =
     TypeKeys.internBenchWith probe Kv.empty n
+
+
+{-| kv-map-fold: a `Kv Int Int` mapping `i` to `i` for `i` below `n`, then ten passes, each adding the
+pass number to every value with `Kv.map` and summing with `Kv.foldl`. The sums are
+`0 + 1 + ... + (n - 1) + p * n`.
+-}
+benchMapFold : Int -> Bool
+benchMapFold n =
+    let
+        d =
+            List.foldl (\i acc -> Kv.insert i i acc) Kv.empty (List.range 0 (n - 1))
+
+        tri =
+            List.foldl (+) 0 (List.range 0 (n - 1))
+
+        passOk p =
+            Kv.foldl (\_ v s -> s + v) 0 (Kv.map (\_ v -> v + p) d) == tri + p * n
+    in
+    List.all passOk (List.range 1 10)
+

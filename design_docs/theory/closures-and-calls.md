@@ -109,7 +109,7 @@ apply(closure, args[0..n), argKinds, desiredKind):
     return apply(next, args[remaining..n), argKinds[remaining..n), desiredKind)
 ```
 
-Notice that the over-application branch needs nothing from the caller about how `next` is staged. The saturated branch converts in both directions: the arguments into the slots' declared kinds, and the result from the closure's real kind into the kind the caller asked for.
+Notice that the over-application branch needs nothing from the caller about how `next` is staged. The saturated branch converts the arguments into the slots' declared kinds. It boxes a raw result where the caller asked for a boxed one, but never unboxes: every closure has the kinds of its Elm types (REP_CLOSURE_003), so a boxed result where the caller wants an Int, Float or Char is a defect and aborts.
 
 Extension, `eco_pap_extend_l`, never mutates a closure. It allocates a fresh closure with room for the applied slots only, copies the existing captures and extension words, converts each added argument to its slot's kind, and shares the descriptor. Conversion can box, and boxing can collect, so it happens before the fresh closure is allocated, while only the old closure and the arguments need rooting. Because extension copies, a closure is never written after it is built: a zero-capture closure can be an interned singleton, and every closure stays valid as a published object, the rule the collector rests on.
 
@@ -124,6 +124,7 @@ These are the facts the parts above assume of each other, and nothing at run tim
 - A typed application's remaining arity is the closure's true remaining arity. A saturated typed call checks it only in debug builds, and a partial one aborts only if it overflows the stage.
 - A stamp names the instance the value really is. A stamped call reads no header.
 - The packed word and the descriptor layout agree bit for bit across `Heap.hpp`, the packing helper, the fast-edge guard and the interning key. The guard reaches the `sat` table at a fixed offset of 24 bytes.
+- Every closure has the kinds of its Elm type: an Int, Float or Char parameter or result is raw, everything else boxed (REP_CLOSURE_003). Compiled lambdas are specialized at their types, except where monomorphization erases a type variable, so the runtime still converts results. A polymorphic kernel used as a function value, whose one implementation takes its type variables boxed, is made a lambda around a saturated call before monomorphization (`Compiler.PreMono.TypedKernelValues`), unless its typed variants already fix its ABI; both monomorphization engines crash on a kernel value reference that would break the rule.
 - Every compiled closure's stage arity equals its descriptor's stage arity. The empty `sat[]` above arity 20 depends on it, and validating builds assert it during extension.
 - The kinds the wrapper decodes match the kinds on the header, because both come from the same target signature. The kind derivation aborts rather than default to boxed.
 - Code that fills value slots publishes `n_values` with no safepoint between setting the count and filling the slots, because the collector traces exactly that many. The generic field-store helpers must never be used on a closure.

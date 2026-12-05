@@ -267,7 +267,7 @@ void* allocByteBuf(Allocator& a, size_t total, uint8_t fill) {
 
 Testing::TestCase testForwardWordMatchesBitfields(
     "CR-011: minorwork forward/BUSY words agree with Heap.hpp's Forward and Header bitfields",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         static_assert(sizeof(Forward) == sizeof(uint64_t), "Forward is one word");
         static_assert(sizeof(Header) == sizeof(uint64_t), "Header is one word");
         TEST_ASSERT(mw::kTagForward == static_cast<uint64_t>(Tag_Forward));
@@ -456,11 +456,11 @@ int cr018Scenario(bool idleUncounted) {
 
 Testing::TestCase testCR018EmptyBlockFlipKeepsLiveCells(
     "CR-018: the empty-block flip never takes a mixed block refilled after its sweep (live_bytes counts Idle allocations)",
-    []() { runFixedGuard("CR-018", [] { return cr018Scenario(false); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-018", [] { return cr018Scenario(false); }); });
 
 Testing::TestCase testCR018Control(
     "CR-018: negative control, with the pre-fix Idle gate (test hook) the flip takes the refilled block",
-    []() { runFixedGuard("CR-018 control (Idle uncounted hook)", [] { return cr018Scenario(true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-018 control (Idle uncounted hook)", [] { return cr018Scenario(true); }); });
 
 // ============================================================================
 // CR-017 (region mode, the default nursery): x -> c with c old; x dies; an
@@ -553,11 +553,11 @@ int cr017Scenario(uint32_t k) {
 
 Testing::TestCase testCR017RegionT0WalkSkipsFreedCellK1(
     "CR-017: region k=1, the t0 walk does not grey a cell a STW major freed (hand-over extent)",
-    []() { runFixedGuard("CR-017 (k=1)", [] { return cr017Scenario(1); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-017 (k=1)", [] { return cr017Scenario(1); }); });
 
 Testing::TestCase testCR017RegionT0WalkSkipsFreedCellK2(
     "CR-017: region k=2, the t0 walk does not grey a cell a STW major freed (ageing extent)",
-    []() { runFixedGuard("CR-017 (k=2)", [] { return cr017Scenario(2); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-017 (k=2)", [] { return cr017Scenario(2); }); });
 
 // HEAP_074's validate tripwire (evacuateR, Hand / Age): a reference to a
 // survivor the STW major found dead -- only an unrooted reference held across
@@ -613,7 +613,7 @@ int cr017TripwireScenario(uint32_t k, bool control) {
 
 Testing::TestCase testHeap074Tripwire(
     "CR-017: HEAP_074 tripwire, a reference to a zapped survivor aborts the next minor (validate builds)",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
 #if ECO_HEAP_VALIDATE
         runDeathGuard("HEAP_074 tripwire (k=1)", [] { return cr017TripwireScenario(1, false); });
         runDeathGuard("HEAP_074 tripwire (k=2)", [] { return cr017TripwireScenario(2, false); });
@@ -635,7 +635,7 @@ Testing::TestCase testHeap074Tripwire(
 
 Testing::TestCase testCR025GangMemberStallInPause(
     "CR-025: a GCMarkGang member counts as inside the pause for helper-job stall accounting",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         auto& a = initAllocator();
         gc::GCMarkGang& gang = gc::GCMarkGang::instance();
         if (!gang.configured()) gang.configure(2, 0);
@@ -897,11 +897,11 @@ int cr029Scenario(bool bitmap) {
 
 Testing::TestCase testCR029BagRungSizeClassedBitmap(
     "CR-029: a size-classed request at the bag rung gets an exact-size black object (bitmap ladder, rung 7)",
-    []() { runFixedGuard("CR-029 (bitmap rung 7)", [] { return cr029Scenario(true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-029 (bitmap rung 7)", [] { return cr029Scenario(true); }); });
 
 Testing::TestCase testCR029BagRungSizeClassedLegacy(
     "CR-029: a size-classed request at the bag rung gets an exact-size black object (legacy ladder, step 6)",
-    []() { runFixedGuard("CR-029 (legacy step 6)", [] { return cr029Scenario(false); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-029 (legacy step 6)", [] { return cr029Scenario(false); }); });
 
 // ============================================================================
 // plans/threaded-gc-register-repros-impl.md, Phases A and B: expected-fail
@@ -1090,11 +1090,11 @@ int cr014A(unsigned n) {
 
 Testing::TestCase testCR014TailShrinkN2(
     "CR-014: the tail completion never shrinks under a worker's Current block (A, N=2)",
-    []() { runFixedGuard("CR-014 A (N=2)", [] { return cr014A(2); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-014 A (N=2)", [] { return cr014A(2); }); });
 
 Testing::TestCase testCR014TailShrinkN1(
     "CR-014: the tail completion never shrinks under a worker's Current block (A, N=1)",
-    []() { runFixedGuard("CR-014 A (N=1)", [] { return cr014A(1); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-014 A (N=1)", [] { return cr014A(1); }); });
 
 // ----------------------------------------------------------------------------
 // Steps 6-7: CR-014 B and CR-001. Layout [D][D'][M]: D and D' are demoted,
@@ -1364,27 +1364,27 @@ int cr014C() {
 
 Testing::TestCase testCR014TailReleasesStashedBlock(
     "CR-014: the tail completion never releases a block whose cell is in a worker's stash (B)",
-    []() { runFixedGuard("CR-014 B", cr014B); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-014 B", cr014B); });
 
 Testing::TestCase testCR014TailReissueDoubleAlloc(
     "CR-014: a stashed cell is never handed out twice after the tail shrink's block is re-issued at the same id and start (C)",
-    []() { runFixedGuard("CR-014 C", cr014C); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-014 C", cr014C); });
 
 Testing::TestCase testCR001Recount(
     "CR-001: a cell popped while Sweeping is counted although the sweep completed before its finalize (a: recount)",
-    []() { runFixedGuard("CR-001 (a)", [] { return cr001(false); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-001 (a)", [] { return cr001(false); }); });
 
 Testing::TestCase testCR001Release(
     "CR-001: the deferred shrink never releases a block holding a promoted object (b)",
-    []() { runFixedGuard("CR-001 (b)", [] { return cr001(true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-001 (b)", [] { return cr001(true); }); });
 
 Testing::TestCase testCR001RecountTail(
     "CR-001: a cell popped while Sweeping is counted although the sweep completed before its finalize (a, tail completion)",
-    []() { runFixedGuard("CR-001 (a, tail)", [] { return cr001(false, true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-001 (a, tail)", [] { return cr001(false, true); }); });
 
 Testing::TestCase testCR001ReleaseTail(
     "CR-001: the deferred shrink never releases a block holding a promoted object (b, tail completion)",
-    []() { runFixedGuard("CR-001 (b, tail)", [] { return cr001(true, true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-001 (b, tail)", [] { return cr001(true, true); }); });
 
 // ----------------------------------------------------------------------------
 // Steps 8-9: CR-016. allocateFromEmptyRegularBlocks skips only Current blocks
@@ -1547,11 +1547,11 @@ int cr016Stash() {
 
 Testing::TestCase testCR016FlipChunk(
     "CR-016: the empty-block flip never takes a block whose chunk a worker holds (chunk)",
-    []() { runFixedGuard("CR-016 (chunk)", cr016Chunk); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-016 (chunk)", cr016Chunk); });
 
 Testing::TestCase testCR016FlipStash(
     "CR-016: the empty-block flip never takes a block whose cell is in a worker's stash (stash)",
-    []() { runFixedGuard("CR-016 (stash)", cr016Stash); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-016 (stash)", cr016Stash); });
 
 // ----------------------------------------------------------------------------
 // Step 10: CR-028 (validate builds). W1 pops M's first gap cell while M is
@@ -1626,7 +1626,7 @@ int cr028Scenario() {
 
 Testing::TestCase testCR028V11ParsesPoppedCell(
     "CR-028: the V11 walk never parses a cell a worker popped from the block (validate builds)",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
 #if ECO_HEAP_VALIDATE
         runFixedGuard("CR-028", cr028Scenario);
 #else
@@ -1735,15 +1735,15 @@ int cr037Scenario(uint32_t k, bool control) {
 
 Testing::TestCase testCR037ReusedYlosK1(
     "CR-037: region k=1, a new YLOS at a freed lb_bodies address is reached at the hand-over minor",
-    []() { runFixedGuard("CR-037 (k=1)", [] { return cr037Scenario(1, false); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-037 (k=1)", [] { return cr037Scenario(1, false); }); });
 
 Testing::TestCase testCR037ReusedYlosK2(
     "CR-037: region k=2, a new YLOS at a freed lb_bodies address is reached (ageing extent)",
-    []() { runFixedGuard("CR-037 (k=2)", [] { return cr037Scenario(2, false); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-037 (k=2)", [] { return cr037Scenario(2, false); }); });
 
 Testing::TestCase testCR037Control(
     "CR-037: negative control, no body re-mark: the reused-address YLOS is reached and aged",
-    []() { runFixedGuard("CR-037 control", [] { return cr037Scenario(1, true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-037 control", [] { return cr037Scenario(1, true); }); });
 
 // ----------------------------------------------------------------------------
 // Step 12: CR-017 R1. X (a large body) is freed by a STW major while its
@@ -1862,19 +1862,19 @@ int cr017R1Scenario(bool control, uint32_t k = 1) {
 
 Testing::TestCase testCR017R1YlosIntoGreyedCell(
     "CR-017: region k=1, a YLOS allocated into a body cell the t0 walk greyed (R1)",
-    []() { runFixedGuard("CR-017 R1", [] { return cr017R1Scenario(false); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-017 R1", [] { return cr017R1Scenario(false); }); });
 
 Testing::TestCase testCR017R1Control(
     "CR-017: R1 negative control, no t0 young walk",
-    []() { runFixedGuard("CR-017 R1 control", [] { return cr017R1Scenario(true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-017 R1 control", [] { return cr017R1Scenario(true); }); });
 
 Testing::TestCase testCR017R1YlosIntoGreyedCellK2(
     "CR-017: region k=2, a YLOS allocated into a body cell the t0 walk greyed through an ageing extent (R1)",
-    []() { runFixedGuard("CR-017 R1 (k=2)", [] { return cr017R1Scenario(false, 2); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-017 R1 (k=2)", [] { return cr017R1Scenario(false, 2); }); });
 
 Testing::TestCase testCR017R1ControlK2(
     "CR-017: R1 negative control at k=2, no t0 young walk",
-    []() { runFixedGuard("CR-017 R1 control (k=2)", [] { return cr017R1Scenario(true, 2); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-017 R1 control (k=2)", [] { return cr017R1Scenario(true, 2); }); });
 
 // ----------------------------------------------------------------------------
 // Step 13: CR-017 R2. c (old, dead) -> d, where d sits inside bag page P; x
@@ -2046,11 +2046,11 @@ int cr017R2Scenario(bool control) {
 
 Testing::TestCase testCR017R2MarkOnFreeCell(
     "CR-017: region k=1, no mark bit lands on a free cell of a post-t0 block at a freed page (R2)",
-    []() { runFixedGuard("CR-017 R2", [] { return cr017R2Scenario(false); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-017 R2", [] { return cr017R2Scenario(false); }); });
 
 Testing::TestCase testCR017R2Control(
     "CR-017: R2 negative control, no t0 young walk",
-    []() { runFixedGuard("CR-017 R2 control", [] { return cr017R2Scenario(true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-017 R2 control", [] { return cr017R2Scenario(true); }); });
 
 // ----------------------------------------------------------------------------
 // Step 14: CR-007. A promotion worker holding promo_mu_ reaches
@@ -2220,11 +2220,11 @@ int cr007Scenario(bool cap) {
 
 Testing::TestCase testCR007PromoMuHelperWait(
     "CR-007: a promotion worker never waits on a helper job while holding promo_mu_ (n > 1)",
-    []() { runFixedGuard("CR-007", [] { return cr007Scenario(false); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-007", [] { return cr007Scenario(false); }); });
 
 Testing::TestCase testCR007CapFallback(
     "CR-007 cap fallback: with no bump room the no-wait acquire falls back to first fit and works",
-    []() { runFixedGuard("CR-007 cap fallback", [] { return cr007Scenario(true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-007 cap fallback", [] { return cr007Scenario(true); }); });
 
 // ----------------------------------------------------------------------------
 // Step 15: CR-023. A foreign thread F calls stopAndJoin on episode 1 and
@@ -2347,7 +2347,7 @@ int cr023Scenario() {
 
 Testing::TestCase testCR023ForeignStopRelaunch(
     "CR-023: a foreign stopAndJoin returns without waiting out a relaunched episode",
-    []() { runFixedGuard("CR-023", cr023Scenario); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-023", cr023Scenario); });
 
 // ----------------------------------------------------------------------------
 // Step 16: CR-012 (a)-(d). Two mutators (heaps A and B) share process-wide
@@ -2596,19 +2596,19 @@ int cr012d() {
 // PageWork::onFreshBump, so a new heap's region never re-maps the window.
 Testing::TestCase testCR012aFinishTrigger(
     "CR-012(a) [won't-fix CR-012: opt-in only]: a heap's finish trigger reads another heap's committed bytes",
-    []() { runWontFixGuard("CR-012(a)", cr012a); });
+    []() { G1SyntheticHeapScope g1Synthetic; runWontFixGuard("CR-012(a)", cr012a); });
 
 Testing::TestCase testCR012bFreeList(
     "CR-012(b) [won't-fix CR-012: opt-in only]: a heap reuses an extent another heap released",
-    []() { runWontFixGuard("CR-012(b)", cr012b); });
+    []() { G1SyntheticHeapScope g1Synthetic; runWontFixGuard("CR-012(b)", cr012b); });
 
 Testing::TestCase testCR012cDecommitClock(
     "CR-012(c) [won't-fix CR-012: opt-in only]: another heap's pauses age a heap's pending discard",
-    []() { if (linuxOnlyGuard("CR-012(c)")) runWontFixGuard("CR-012(c)", cr012c); });
+    []() { G1SyntheticHeapScope g1Synthetic; if (linuxOnlyGuard("CR-012(c)")) runWontFixGuard("CR-012(c)", cr012c); });
 
 Testing::TestCase testCR012dPopulateWindow(
     "CR-012(d): a new heap's initial region never drops the populate window (two heaps, opt-in)",
-    []() { if (linuxOnlyGuard("CR-012(d)")) runFixedGuard("CR-012(d)", cr012d); });
+    []() { G1SyntheticHeapScope g1Synthetic; if (linuxOnlyGuard("CR-012(d)")) runFixedGuard("CR-012(d)", cr012d); });
 
 namespace {
 
@@ -2693,19 +2693,19 @@ int cr012dSequential() {
 
 Testing::TestCase testCR012Forbid(
     "CR-012 forbid: a second live mutator's initThread aborts (HEAP_007)",
-    []() { runDeathGuard("CR-012 forbid", [] { return cr012Forbid(0); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runDeathGuard("CR-012 forbid", [] { return cr012Forbid(0); }); });
 
 Testing::TestCase testCR012OptIn(
     "CR-012 opt-in: allowMultipleMutators(true) permits a second live mutator (benchmark/test only)",
-    []() { runFixedGuard("CR-012 opt-in", [] { return cr012Forbid(1); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-012 opt-in", [] { return cr012Forbid(1); }); });
 
 Testing::TestCase testCR012Sequential(
     "CR-012 sequential: mutators one after another need no opt-in",
-    []() { runFixedGuard("CR-012 sequential", [] { return cr012Forbid(2); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-012 sequential", [] { return cr012Forbid(2); }); });
 
 Testing::TestCase testCR012dSequential(
     "CR-012 (d) sequential: the next mutator's initial region keeps the populate window resident",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
         if (linuxOnlyGuard("CR-012 (d) sequential")) runFixedGuard("CR-012 (d) sequential", cr012dSequential);
     });
 
@@ -2825,19 +2825,19 @@ int cr033S1(bool bitmap) {
 
 Testing::TestCase testCR033FreshPageTailParses(
     "CR-033: a fresh bag page carved at alloc_buffer_size - 8 parses by object size (bitmap mode)",
-    []() { runFixedGuard("CR-033", [] { return cr033Parse(8); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-033", [] { return cr033Parse(8); }); });
 
 Testing::TestCase testCR033Control(
     "CR-033: negative control, a 64-byte remainder gets a Tag_Free header and the page parses",
-    []() { runFixedGuard("CR-033 control", [] { return cr033Parse(64); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-033 control", [] { return cr033Parse(64); }); });
 
 Testing::TestCase testCR033LegacySweepS1(
     "CR-033: legacy old gen, the header sweep of the carve's tail never overwrites the next page's object (S1)",
-    []() { runFixedGuard("CR-033 S1 (legacy)", [] { return cr033S1(false); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-033 S1 (legacy)", [] { return cr033S1(false); }); });
 
 Testing::TestCase testCR033S1Control(
     "CR-033: S1 negative control, the bitmap gap sweep leaves the next page's object intact",
-    []() { runFixedGuard("CR-033 S1 control (bitmap)", [] { return cr033S1(true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-033 S1 control (bitmap)", [] { return cr033S1(true); }); });
 
 // ----------------------------------------------------------------------------
 // CR-035 (M8 MC_quick_cr035 IndexFaithful, MC_quick_cr035_lost NoLostObject).
@@ -2942,15 +2942,15 @@ int cr035Scenario(bool lostArm, bool idleUncounted = true) {
 
 Testing::TestCase testCR035StaleIndexAtFlip(
     "CR-035: the empty-block flip leaves no stale large-body entry naming the new object's address (CR-018's precondition by test hook)",
-    []() { runFixedGuard("CR-035 (stale index)", [] { return cr035Scenario(false); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-035 (stale index)", [] { return cr035Scenario(false); }); });
 
 Testing::TestCase testCR035LostObject(
     "CR-035: a live YLOS placed by the empty-block flip survives the next two minors (CR-018's precondition by test hook)",
-    []() { runFixedGuard("CR-035 (lost object)", [] { return cr035Scenario(true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-035 (lost object)", [] { return cr035Scenario(true); }); });
 
 Testing::TestCase testCR035PreconditionGone(
     "CR-035: without the test hook, CR-018's fix counts the Idle carve of a YLOS, so its page is not empty (live_bytes > 0)",
-    []() { runFixedGuard("CR-035 (CR-018 precondition gone)", [] { return cr035Scenario(false, false); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-035 (CR-018 precondition gone)", [] { return cr035Scenario(false, false); }); });
 
 // ----------------------------------------------------------------------------
 // CR-036 (M8 MC_quick_reissue_witness, witness NoSameIdSameStartReissue). A
@@ -3039,11 +3039,11 @@ int cr036Scenario(int mode) {
 
 Testing::TestCase testCR036ReissueWitness(
     "CR-036: witness, a released block re-issued with the same id, start and class differs in IM5's key (the generation)",
-    []() { runFixedGuard("CR-036 witness", [] { return cr036Scenario(0); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-036 witness", [] { return cr036Scenario(0); }); });
 
 Testing::TestCase testCR036Im5SeesReissue(
     "CR-036: IM5's t0-block check reports a same-id, same-start re-issue (validate builds)",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
 #if ECO_HEAP_VALIDATE
         runFixedGuard("CR-036 IM5", [] { return cr036Scenario(1); });
 #else
@@ -3053,7 +3053,7 @@ Testing::TestCase testCR036Im5SeesReissue(
 
 Testing::TestCase testCR036Im5Control(
     "CR-036: negative control, IM5 without the generation compare (test hook) reports the re-issue unchanged (validate builds)",
-    []() {
+    []() { G1SyntheticHeapScope g1Synthetic;
 #if ECO_HEAP_VALIDATE
         runFixedGuard("CR-036 IM5 control (no generation)", [] { return cr036Scenario(2); });
 #else
@@ -3160,11 +3160,11 @@ int cr038Scenario(bool control) {
 
 Testing::TestCase testCR038DeadYlosSlotIntoRetired(
     "CR-038: k=2, no young YLOS the t0 snapshot walks holds a slot into a retired extent (the dead Y's slot is Empty)",
-    []() { runFixedGuard("CR-038", [] { return cr038Scenario(false); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-038", [] { return cr038Scenario(false); }); });
 
 Testing::TestCase testCR038Control(
     "CR-038: negative control, a live ageing-generation YLOS's slot is healed before its target's extent retires",
-    []() { runFixedGuard("CR-038 control (live Y)", [] { return cr038Scenario(true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-038 control (live Y)", [] { return cr038Scenario(true); }); });
 
 // ----------------------------------------------------------------------------
 // CR-039 (M5 MC_k2_ylos_walk2, T0GreyAllocated; k = 2, no major): the WIDER
@@ -3267,8 +3267,8 @@ int cr038ZScenario(bool control) {
 
 Testing::TestCase testCR039DeadYlosGreysFreedYlos(
     "CR-039: region k=2, the t0 snapshot never greys a YLOS cell freed at its generation's retirement through a dead younger YLOS",
-    []() { runFixedGuard("CR-039", [] { return cr038ZScenario(false); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-039", [] { return cr038ZScenario(false); }); });
 
 Testing::TestCase testCR039Control(
     "CR-039: negative control, a rooted Z greyed through the dead Y is allocated",
-    []() { runFixedGuard("CR-039 control (Z live)", [] { return cr038ZScenario(true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-039 control (Z live)", [] { return cr038ZScenario(true); }); });

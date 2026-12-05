@@ -20,7 +20,7 @@ buildEcoToOptPipeline:                 # adds structured control flow and the fo
 buildEcoToLLVMPipeline:
   EcoMarkGCLeafCalls; EcoGCPrepare     # strips eco.cse_safe; no merge or motion after
   [EcoGCLivenessAudit]                 # validation only: no eco.cse_safe survives
-  BFToLLVM; EcoToLLVM; EcoListCursor; [EcoBoxedStoreVerify]
+  SpanToLLVM; EcoToLLVM; EcoListCursor; [EcoBoxedStoreVerify]
   EcoTailConversions                   # scf -> cf, then arith + cf -> llvm
   EcoReachability (closed world)       # whole-program tail starts: planners see only live code
   EcoCapHoistPlan
@@ -176,7 +176,7 @@ Code:
 - `runtime/src/codegen/EcoPipeline.cpp`, `runtime/src/codegen/EcoPipeline.h`: the three builders, the ordering comments, the purity rule, `ecoMlirCseEnabled`.
 - First layer, in `runtime/src/codegen/Passes/`: `RCElimination`, `CheckEcoClosureCaptures`, `EcoPAPSimplify.cpp`, `EcoCompareCaseRewrite.cpp`, `UndefinedFunction`.
 - Second layer: `JoinpointNormalization`, `EcoControlFlowToSCF.cpp`, `EcoListTemplate`, `EcoFoldProject.cpp`.
-- Third layer: `EcoMarkGCLeafCalls.cpp`, `EcoGCPrepare.cpp`, `EcoGCLivenessAudit` (validation builds: checks that no `eco.cse_safe` survives preparation), `BFToLLVM`, `EcoToLLVM.cpp`, `EcoToLLVMInternal.h`, `EcoToLLVMHeap.cpp` (`lowerAllocGroups`), `EcoToLLVMRuntime.cpp` (`emitAllocWithSafepoint`), `EcoToLLVMClosures.cpp`, `EcoToLLVMControlFlow.cpp`.
+- Third layer: `EcoMarkGCLeafCalls.cpp`, `EcoGCPrepare.cpp`, `EcoGCLivenessAudit` (validation builds: checks that no `eco.cse_safe` survives preparation), `SpanToLLVM`, `EcoToLLVM.cpp`, `EcoToLLVMInternal.h`, `EcoToLLVMHeap.cpp` (`lowerAllocGroups`), `EcoToLLVMRuntime.cpp` (`emitAllocWithSafepoint`), `EcoToLLVMClosures.cpp`, `EcoToLLVMControlFlow.cpp`.
 - Tail: `EcoListCursor.cpp`, `EcoBoxedStoreVerify`, `EcoTailConversions.cpp`, `EcoReachability.cpp`, `EcoCapHoistPlan.cpp`, `EcoGcFreePropagation.cpp`.
 - Shared machinery: `Passes/EcoParallel.h` (`forEachChunk`), `Passes/EcoSymbolGraph.h`, `Passes/EcoMarkerFacts.h`, `EcoCapHoistCore`; `runtime/src/codegen/LoweringStats.cpp` (per-pass timing); `runtime/src/codegen/RuntimeSymbols.cpp` (runtime symbols for the JIT).
 - LLVM-side collector contract: `Passes/EcoGCStrategy.cpp`, `Passes/EcoSlotCastBarriers.h`, `Passes/EcoPtrIntVerify.cpp` (`addEcoGCPipeline`, `StripEcoCastBarriers`).

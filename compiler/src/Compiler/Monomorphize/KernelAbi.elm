@@ -2,7 +2,7 @@ module Compiler.Monomorphize.KernelAbi exposing
     ( KernelAbiMode(..), deriveKernelAbiMode
     , canTypeToMonoType_preserveVars, remapEcoVarsFresh
     , freeVarIds
-    , sameTopLevelAbi
+    , sameTopLevelAbi, keepsUsePrimitives
     )
 
 {-| A kernel function is implemented in C++, not in Elm, so the types it is
@@ -53,7 +53,7 @@ symbol and the MLIR types of a kernel instantiation is the job of
 
 # ABI Shape
 
-@docs sameTopLevelAbi
+@docs sameTopLevelAbi, keepsUsePrimitives
 
 
 # Free Type Variables
@@ -142,6 +142,35 @@ sameTopLevelAbi a b =
     List.length argsA
         == List.length argsB
         && List.all identity (List.map2 samePrimitiveSlot (resultA :: argsA) (resultB :: argsB))
+
+
+{-| Returns whether a kernel's ABI type `abi` crosses, as the same primitive,
+every argument and the final result that its use type `use` has as a concrete
+`Int`, `Float` or `Char` (REP_CLOSURE_003). A slot whose use type is a `number`
+variable or anything else is not compared: the substitution engine can reach a
+kernel value before the variable is resolved. Types inside an argument or
+result are not compared.
+-}
+keepsUsePrimitives : Mono.MonoType -> Mono.MonoType -> Bool
+keepsUsePrimitives abi use =
+    let
+        ( abiArgs, abiResult ) =
+            Mono.decomposeFunctionType abi
+
+        ( useArgs, useResult ) =
+            Mono.decomposeFunctionType use
+
+        keeps abiSlot useSlot =
+            case useSlot of
+                Mono.MVar _ _ ->
+                    True
+
+                _ ->
+                    primitiveSlot useSlot == 0 || primitiveSlot abiSlot == primitiveSlot useSlot
+    in
+    List.length abiArgs
+        == List.length useArgs
+        && List.all identity (List.map2 keeps (abiResult :: abiArgs) (useResult :: useArgs))
 
 
 {-| Returns whether two top-level kernel slots cross as the same primitive.

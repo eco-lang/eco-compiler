@@ -357,7 +357,7 @@ bool abnormal(int st) { return WIFSIGNALED(st) || (WIFEXITED(st) && WEXITSTATUS(
 // ---------------------------------------------------------------------------
 // T1
 // ---------------------------------------------------------------------------
-void test_split_inverts() {
+void test_split_inverts() { G1SyntheticHeapScope g1Synthetic;
     for (u32 cap : {CUSTOM_HDR_SLOTS, RECORD_HDR_SLOTS}) {
         std::set<u32> image;
         for (u32 n = 0; n <= 2200; ++n) {
@@ -383,7 +383,7 @@ void test_split_inverts() {
 // ---------------------------------------------------------------------------
 // T2
 // ---------------------------------------------------------------------------
-void test_builders_round_trip() {
+void test_builders_round_trip() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     for (const Spec& s : kAllSpecs) {
         HPointer h = buildWide(s.isC, s.n);
@@ -421,9 +421,9 @@ void gcScenario(Allocator& a, const std::string& tag) {
     unroot(roots);
 }
 
-void test_serial_gc() { gcScenario(initAllocator(wideSmall(2)), "serial"); }
+void test_serial_gc() { G1SyntheticHeapScope g1Synthetic; gcScenario(initAllocator(wideSmall(2)), "serial"); }
 
-void test_parallel_minor() {
+void test_parallel_minor() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(wideParallel());
     gcScenario(a, "parallel");
 #if ENABLE_GC_STATS
@@ -434,7 +434,7 @@ void test_parallel_minor() {
 // ---------------------------------------------------------------------------
 // T5
 // ---------------------------------------------------------------------------
-void test_ylos_forced() {
+void test_ylos_forced() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(wideSmall(0));
 #if ENABLE_GC_STATS
     const uint64_t ylos0 = tlhLp(a).ylos_allocs, inplace0 = ogLp(a).ylos_promoted_in_place;
@@ -467,7 +467,7 @@ void test_ylos_forced() {
 // plans/large-object-space.md D3: nursery placement of a pointer-bearing large
 // object is capped at the largest uniform class (8 KiB) in both nursery modes,
 // so a wide object of ~9 KiB goes to the YLOS even with a 64 KiB nursery cap.
-void test_nursery_large() {
+void test_nursery_large() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(wideNurseryLarge());
 #if ENABLE_GC_STATS
     const uint64_t y0 = tlhLp(a).ylos_allocs;
@@ -495,7 +495,7 @@ void test_nursery_large() {
 // ---------------------------------------------------------------------------
 // T7
 // ---------------------------------------------------------------------------
-void test_region_k2() {
+void test_region_k2() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(wideRegion());
 #if ENABLE_GC_STATS
     const auto& rg = tlh(a)->getNursery().getStats().rg;
@@ -535,7 +535,7 @@ void test_region_k2() {
 // ---------------------------------------------------------------------------
 // T9
 // ---------------------------------------------------------------------------
-void test_conc_mark_wide_ylos() {
+void test_conc_mark_wide_ylos() { G1SyntheticHeapScope g1Synthetic;
     EnvGuard env;
     auto& a = initAllocator(wideConc());
     const uint64_t M0 = majorCount();
@@ -571,7 +571,7 @@ void test_conc_mark_wide_ylos() {
 // ---------------------------------------------------------------------------
 // T10
 // ---------------------------------------------------------------------------
-void test_caf_permanent_copy() {
+void test_caf_permanent_copy() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     static uint64_t slots[2] = {0, 0};
     const std::vector<Spec> specs = {{false, 64}, {true, 56}};
@@ -604,7 +604,7 @@ bool elmEqual(HPointer x, HPointer y) {
            Elm::Kernel::Export::encodeBoxedBool(true);
 }
 
-void test_equality() {
+void test_equality() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator();
     const u32 n = CUSTOM_MAX_FIELDS;
     HPointer x = buildWide(true, n);
@@ -658,7 +658,7 @@ std::string expectedSlot(u32 i, u8 kind) {
     return buf;
 }
 
-void test_debug_to_string() {
+void test_debug_to_string() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     {
         const u32 n = 30;
@@ -694,7 +694,7 @@ void expectLimitAbort(void (*body)()) {
 #endif
 }
 
-void test_release_abort_past_limits() {
+void test_release_abort_past_limits() { G1SyntheticHeapScope g1Synthetic;
     expectLimitAbort([] {
         initAllocator();
         std::vector<Unboxable> v(CUSTOM_MAX_FIELDS + 1);
@@ -716,7 +716,7 @@ void test_release_abort_past_limits() {
 // ---------------------------------------------------------------------------
 // T14
 // ---------------------------------------------------------------------------
-void test_small_unchanged() {
+void test_small_unchanged() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     for (u32 n = 1; n <= RECORD_HDR_SLOTS; ++n) {
         for (bool isC : {true, false}) {

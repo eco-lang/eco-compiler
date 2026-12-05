@@ -95,6 +95,7 @@ Testing::UnitTest testAllConstantsDistinct("There are exactly three distinct con
 // ============================================================================
 
 Testing::TestCase testAllocIntPreservesValue("allocInt preserves value", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -113,6 +114,7 @@ Testing::TestCase testAllocIntPreservesValue("allocInt preserves value", []() {
 });
 
 Testing::TestCase testAllocFloatPreservesValue("allocFloat preserves value", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -133,6 +135,7 @@ Testing::TestCase testAllocFloatPreservesValue("allocFloat preserves value", [](
 });
 
 Testing::TestCase testAllocCharPreservesValue("allocChar preserves value", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -153,6 +156,7 @@ Testing::TestCase testAllocCharPreservesValue("allocChar preserves value", []() 
 // ============================================================================
 
 Testing::TestCase testUnboxedIntValue("unboxedInt creates correct Unboxable", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         i64 value = *rc::gen::arbitrary<i64>();
         Unboxable u = unboxedInt(value);
@@ -161,6 +165,7 @@ Testing::TestCase testUnboxedIntValue("unboxedInt creates correct Unboxable", []
 });
 
 Testing::TestCase testUnboxedFloatValue("unboxedFloat creates correct Unboxable", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         f64 value = *rc::gen::suchThat(rc::gen::arbitrary<f64>(), [](f64 f) {
             return std::isfinite(f);
@@ -171,6 +176,7 @@ Testing::TestCase testUnboxedFloatValue("unboxedFloat creates correct Unboxable"
 });
 
 Testing::TestCase testUnboxedCharValue("unboxedChar creates correct Unboxable", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         u32 value = *rc::gen::inRange<u32>(0, 0x110000);
         // Start from a dirty word: unboxedChar must set all 64 bits so the
@@ -197,6 +203,7 @@ Testing::UnitTest testEmptyStringReturnsConstant("Empty string returns constant"
 });
 
 Testing::TestCase testStringLengthPreserved("String length preserved", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -217,6 +224,7 @@ Testing::TestCase testStringLengthPreserved("String length preserved", []() {
 });
 
 Testing::TestCase testStringDataPreserved("String data preserved", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -237,6 +245,7 @@ Testing::TestCase testStringDataPreserved("String data preserved", []() {
 });
 
 Testing::TestCase testAllocStringFromUTF8("UTF-8 string allocation works", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -281,6 +290,7 @@ Testing::UnitTest testConsCreatesValidCell("cons creates valid Cons cell", []() 
 });
 
 Testing::TestCase testConsPreservesHeadAndTail("cons preserves head and tail", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -297,6 +307,7 @@ Testing::TestCase testConsPreservesHeadAndTail("cons preserves head and tail", [
 });
 
 Testing::TestCase testListFromIntsRoundtrip("listFromInts roundtrip", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -325,6 +336,7 @@ Testing::TestCase testListFromIntsRoundtrip("listFromInts roundtrip", []() {
 });
 
 Testing::TestCase testUnboxedFlagSetCorrectly("Unboxed flag set correctly for cons", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -350,6 +362,7 @@ Testing::TestCase testUnboxedFlagSetCorrectly("Unboxed flag set correctly for co
 // ============================================================================
 
 Testing::TestCase testTuple2PreservesValues("tuple2 preserves values", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -371,6 +384,7 @@ Testing::TestCase testTuple2PreservesValues("tuple2 preserves values", []() {
 });
 
 Testing::TestCase testTuple3PreservesValues("tuple3 preserves values", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -397,6 +411,7 @@ Testing::TestCase testTuple3PreservesValues("tuple3 preserves values", []() {
 // ============================================================================
 
 Testing::TestCase testAllocArrayCapacity("allocArray creates correct capacity", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -411,6 +426,7 @@ Testing::TestCase testAllocArrayCapacity("allocArray creates correct capacity", 
 });
 
 Testing::TestCase testArrayPushIncrementsLength("arrayPush increments length", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -430,6 +446,7 @@ Testing::TestCase testArrayPushIncrementsLength("arrayPush increments length", [
 });
 
 Testing::TestCase testArrayPushRespectsCapacity("arrayPush respects capacity", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -449,6 +466,7 @@ Testing::TestCase testArrayPushRespectsCapacity("arrayPush respects capacity", [
 });
 
 Testing::TestCase testArrayFromIntsRoundtrip("arrayFromInts roundtrip", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -471,6 +489,7 @@ Testing::TestCase testArrayFromIntsRoundtrip("arrayFromInts roundtrip", []() {
 });
 
 Testing::TestCase testCreateBoxedArrayRoundtrip("createBoxedArray roundtrip", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -499,6 +518,7 @@ Testing::TestCase testCreateBoxedArrayRoundtrip("createBoxedArray roundtrip", []
 });
 
 Testing::TestCase testBoxedArrayPush("boxedArrayPush keeps unboxed flag 0", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -519,6 +539,7 @@ Testing::TestCase testBoxedArrayPush("boxedArrayPush keeps unboxed flag 0", []()
 });
 
 Testing::TestCase testArrayUnboxedFlagInHeader("array unboxed flag stored in header", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -541,6 +562,7 @@ Testing::TestCase testArrayUnboxedFlagInHeader("array unboxed flag stored in hea
 // ============================================================================
 
 Testing::TestCase testAllocByteBufferPreservesData("allocByteBuffer preserves data", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -563,6 +585,7 @@ Testing::TestCase testAllocByteBufferPreservesData("allocByteBuffer preserves da
 });
 
 Testing::TestCase testAllocByteBufferZeroIsZeroed("allocByteBufferZero is zeroed", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -584,6 +607,7 @@ Testing::TestCase testAllocByteBufferZeroIsZeroed("allocByteBufferZero is zeroed
 // ============================================================================
 
 Testing::TestCase testJustPreservesValue("just preserves value", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -627,6 +651,7 @@ Testing::UnitTest testGetTagReturnsCorrectTag("getTag returns correct tag", []()
 // ============================================================================
 
 Testing::TestCase testAllocatedStringSurvivesMinorGC("Allocated string survives minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -659,6 +684,7 @@ Testing::TestCase testAllocatedStringSurvivesMinorGC("Allocated string survives 
 });
 
 Testing::TestCase testAllocatedListSurvivesMinorGC("Allocated list survives minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -691,6 +717,7 @@ Testing::TestCase testAllocatedListSurvivesMinorGC("Allocated list survives mino
 });
 
 Testing::TestCase testAllocatedArraySurvivesMinorGC("Allocated array survives minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -718,6 +745,7 @@ Testing::TestCase testAllocatedArraySurvivesMinorGC("Allocated array survives mi
 });
 
 Testing::TestCase testBoxedArraySurvivesMinorGC("Boxed array survives minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -755,6 +783,7 @@ Testing::TestCase testBoxedArraySurvivesMinorGC("Boxed array survives minor GC",
 });
 
 Testing::TestCase testBoxedArrayElementsTracedByGC("Boxed array elements all traced by GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -792,6 +821,7 @@ Testing::TestCase testBoxedArrayElementsTracedByGC("Boxed array elements all tra
 });
 
 Testing::TestCase testUnboxedArrayElementsNotTracedByGC("Unboxed array elements not traced as pointers", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -821,6 +851,7 @@ Testing::TestCase testUnboxedArrayElementsNotTracedByGC("Unboxed array elements 
 });
 
 Testing::TestCase testArrayUnboxedFlagPreservedAcrossGC("Array unboxed flag preserved across GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -848,6 +879,7 @@ Testing::TestCase testArrayUnboxedFlagPreservedAcrossGC("Array unboxed flag pres
 });
 
 Testing::TestCase testEmptyArraySurvivesGC("Empty array survives GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -865,6 +897,7 @@ Testing::TestCase testEmptyArraySurvivesGC("Empty array survives GC", []() {
 });
 
 Testing::TestCase testLargeBoxedArraySurvivesGC("Large boxed array (100+ elements) survives GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -898,6 +931,7 @@ Testing::TestCase testLargeBoxedArraySurvivesGC("Large boxed array (100+ element
 });
 
 Testing::TestCase testAllocatedByteBufferSurvivesMinorGC("Allocated ByteBuffer survives minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -926,6 +960,7 @@ Testing::TestCase testAllocatedByteBufferSurvivesMinorGC("Allocated ByteBuffer s
 });
 
 Testing::TestCase testMixedStructuresSurviveGC("Mixed structures survive GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -968,6 +1003,7 @@ Testing::TestCase testMixedStructuresSurviveGC("Mixed structures survive GC", []
 // ============================================================================
 
 Testing::TestCase testAllocatedFloatSurvivesMinorGC("Allocated float survives minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -992,6 +1028,7 @@ Testing::TestCase testAllocatedFloatSurvivesMinorGC("Allocated float survives mi
 // ============================================================================
 
 Testing::TestCase testAllocatedCharSurvivesMinorGC("Allocated char survives minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1016,6 +1053,7 @@ Testing::TestCase testAllocatedCharSurvivesMinorGC("Allocated char survives mino
 // ============================================================================
 
 Testing::TestCase testTuple3BoxedSurvivesMinorGC("Tuple3 boxed children survive minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1049,6 +1087,7 @@ Testing::TestCase testTuple3BoxedSurvivesMinorGC("Tuple3 boxed children survive 
 });
 
 Testing::TestCase testTuple3UnboxedSurvivesMinorGC("Tuple3 unboxed fields survive minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1074,6 +1113,7 @@ Testing::TestCase testTuple3UnboxedSurvivesMinorGC("Tuple3 unboxed fields surviv
 });
 
 Testing::TestCase testTuple3MixedSurvivesMinorGC("Tuple3 mixed boxed/unboxed survive minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1107,6 +1147,7 @@ Testing::TestCase testTuple3MixedSurvivesMinorGC("Tuple3 mixed boxed/unboxed sur
 // ============================================================================
 
 Testing::TestCase testCustomBoxedFieldsSurviveMinorGC("Custom boxed fields survive minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1140,6 +1181,7 @@ Testing::TestCase testCustomBoxedFieldsSurviveMinorGC("Custom boxed fields survi
 });
 
 Testing::TestCase testCustomUnboxedFieldsSurviveMinorGC("Custom unboxed fields survive minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1173,6 +1215,7 @@ Testing::TestCase testCustomUnboxedFieldsSurviveMinorGC("Custom unboxed fields s
 });
 
 Testing::TestCase testCustomMixedFieldsSurviveMinorGC("Custom mixed boxed/unboxed fields survive minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1214,6 +1257,7 @@ Testing::TestCase testCustomMixedFieldsSurviveMinorGC("Custom mixed boxed/unboxe
 // ============================================================================
 
 Testing::TestCase testRecordBoxedFieldsSurviveMinorGC("Record boxed fields survive minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1247,6 +1291,7 @@ Testing::TestCase testRecordBoxedFieldsSurviveMinorGC("Record boxed fields survi
 });
 
 Testing::TestCase testRecordMixedFieldsSurviveMinorGC("Record mixed boxed/unboxed fields survive minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1288,6 +1333,7 @@ Testing::TestCase testRecordMixedFieldsSurviveMinorGC("Record mixed boxed/unboxe
 // ============================================================================
 
 Testing::TestCase testClosureBoxedCapturesSurviveMinorGC("Closure boxed captures survive minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1323,6 +1369,7 @@ Testing::TestCase testClosureBoxedCapturesSurviveMinorGC("Closure boxed captures
 });
 
 Testing::TestCase testClosureMixedCapturesSurviveMinorGC("Closure mixed captures survive minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1367,6 +1414,7 @@ Testing::TestCase testClosureMixedCapturesSurviveMinorGC("Closure mixed captures
 // ============================================================================
 
 Testing::TestCase testProcessChildrenSurviveMinorGC("Process children survive minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1404,6 +1452,7 @@ Testing::TestCase testProcessChildrenSurviveMinorGC("Process children survive mi
 // ============================================================================
 
 Testing::TestCase testTaskChildrenSurviveMinorGC("Task children survive minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1444,6 +1493,7 @@ Testing::TestCase testTaskChildrenSurviveMinorGC("Task children survive minor GC
 // ============================================================================
 
 Testing::TestCase testDynRecordSurvivesMinorGC("DynRecord with fieldgroup survives minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1507,6 +1557,7 @@ Testing::TestCase testDynRecordSurvivesMinorGC("DynRecord with fieldgroup surviv
 // ============================================================================
 
 Testing::TestCase testFieldGroupSurvivesMinorGC("FieldGroup survives minor GC", []() {
+        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 

@@ -1,5 +1,5 @@
 module Compiler.MonoOpt.AbiCloning exposing
-    ( AbiCloningStats, abiCloningPass
+    ( AbiCloningStats, abiCloningPass, renderCallbackCensus
     , Fingerprint, instanceFingerprint, peelStages
     )
 
@@ -66,7 +66,7 @@ decision.
 
 # API
 
-@docs AbiCloningStats, abiCloningPass
+@docs AbiCloningStats, abiCloningPass, renderCallbackCensus
 @docs Fingerprint, instanceFingerprint, peelStages
 
 -}
@@ -75,10 +75,12 @@ import Array
 import Compiler.Core.Annotation exposing (Region)
 import Compiler.Core.Id as Id
 import Compiler.Core.Name exposing (Name)
+import Compiler.Elm.Package as Pkg
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.DecisionTree.Test as DT
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
+import Compiler.MonoOpt.ListCombinators as ListCombinators
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Hash exposing (Hashed)
@@ -141,6 +143,15 @@ turned away, `absentL` rows per site and per member, and `multiSites` the
 make-up of sets of other than one member. `flatStamped` is counted whether or
 not `census` is on.
 
+Callback arguments of the JsArray template kernels (`stampCallbackArg`):
+`callbackStamped` counts those stamped with a lambda instance, `callbackSpec`
+those stamped with a global's specialization, and `callbackDeclined` the rest.
+
+`templateCallbacks` counts every template callback, call-site and List spec-body
+alike, by `<template>|<outcome>` (`callbackOutcome`), and `siteDeclines` the
+singleton call sites `postSettleTarget` turned away, by reason (`reasonKey`).
+Both are counted whether or not `census` is on (plans/eco-span-06 phase 0).
+
 -}
 type alias AbiCloningStats =
     { dispatchUpgraded : Int
@@ -168,6 +179,11 @@ type alias AbiCloningStats =
     , varSiteShapes : Dict String Int
     , instQual : { byHost : Dict String Int, flatStamped : Int, shape : Dict String Int, niGuard : Dict String Int, absentL : Dict String Int, multiSites : Dict String Int }
     , blockedMembers : List ( Int, Maybe Mono.LambdaId )
+    , callbackStamped : Int
+    , callbackSpec : Int
+    , callbackDeclined : Int
+    , templateCallbacks : Dict String Int
+    , siteDeclines : Dict String Int
     }
 
 
@@ -200,6 +216,11 @@ emptyStats =
     , varSiteShapes = Dict.empty
     , instQual = { byHost = Dict.empty, flatStamped = 0, shape = Dict.empty, niGuard = Dict.empty, absentL = Dict.empty, multiSites = Dict.empty }
     , blockedMembers = []
+    , callbackStamped = 0
+    , callbackSpec = 0
+    , callbackDeclined = 0
+    , templateCallbacks = Dict.empty
+    , siteDeclines = Dict.empty
     }
 
 
@@ -694,10 +715,13 @@ type alias StampCtx =
     , hostGlobal : String -- the global owning the node walked; "?" off census
     , hostSpecId : Int
     , specNodes : Array.Array (Maybe Mono.MonoNode) -- the graph's nodes, by SpecId
+    , specGlobals : Array.Array (Maybe ( Mono.Global, Mono.MonoType )) -- the registry's reverse mapping
     , memberKinds : Dict Int String -- the graph's lssMemberKinds
     , srcIndex : Dict Int (List (Maybe Int)) -- empty off census; see collectSrcIndex
     , census : Bool
     , report : Bool -- fill the six report tallies of `AbiCloningStats`
+    , forwarders : Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType )) -- see kernelForwarders
+    , charOk : Bool -- a template callee may bind a Char (plans/eco-span-06 D1.5); False at ordinary sites
     }
 
 
@@ -814,7 +838,10 @@ abiCloningPass census report ((Mono.MonoGraph record) as graph) =
                       , hostGlobal = "?"
                       , hostSpecId = -1
                       , specNodes = record.nodes
+                      , specGlobals = record.registry.reverseMapping
                       , memberKinds = record.lssMemberKinds
+                      , forwarders = kernelForwarders record.nodes
+                      , charOk = False
                       , srcIndex =
                             if census then
                                 collectSrcIndex record.nodes
@@ -825,7 +852,160 @@ abiCloningPass census report ((Mono.MonoGraph record) as graph) =
                     )
                     record.nodes
         in
-        ( Mono.MonoGraph { record | nodes = nodes1 }, finalCtx.stats )
+        let
+            ( listStamps, listOutcomes ) =
+                listCallbackStamps index finalCtx graph
+
+            finalStats =
+                finalCtx.stats
+        in
+        ( Mono.MonoGraph { record | nodes = nodes1, listCallbacks = listStamps }
+        , { finalStats | templateCallbacks = Dict.foldl (\k n acc -> Dict.update k (\v -> Just (Maybe.withDefault 0 v + n)) acc) finalStats.templateCallbacks listOutcomes }
+        )
+
+
+{-| The `callbackStamp` of the function parameter of each specialization of an elm/core `List` function
+that code generation compiles to a template op with a callback (plans/eco-span-05-list.md), when its
+type's lambda set proves the callback, keyed by SpecId: what `callbackStampFor` gives for the parameter,
+applied to as many arguments as the template applies it to. Lambda-set specialization often makes the
+call in the body direct and the inliner then pastes the callee in, which leaves no call for
+`Compiler.MonoOpt.ListTemplate` to read the callee from, so the parameter's type is read instead.
+A kernel member (`(+)`, `(::)`) resolves through `postSettleKernel` like any other site. Also returns the
+census tally of every such parameter by `List.<function>|<outcome>` (`callbackOutcome`).
+-}
+listCallbackStamps : Dict Int MemberInfo -> StampCtx -> Mono.MonoGraph -> ( Dict Int Mono.CallbackStamp, Dict String Int )
+listCallbackStamps index ctx ((Mono.MonoGraph record) as graph) =
+    let
+        label comb =
+            "List."
+                ++ (case comb of
+                        ListCombinators.Map ->
+                            "map"
+
+                        ListCombinators.IndexedMap ->
+                            "indexedMap"
+
+                        ListCombinators.Filter ->
+                            "filter"
+
+                        ListCombinators.FilterMap ->
+                            "filterMap"
+
+                        ListCombinators.Foldl ->
+                            "foldl"
+
+                        ListCombinators.Foldr ->
+                            "foldr"
+
+                        ListCombinators.Any ->
+                            "any"
+
+                        ListCombinators.All ->
+                            "all"
+
+                        _ ->
+                            "other"
+                   )
+
+        tally key counts =
+            Dict.update key (\v -> Just (Maybe.withDefault 0 v + 1)) counts
+
+        appArity comb =
+            case comb of
+                ListCombinators.Map ->
+                    Just 1
+
+                ListCombinators.IndexedMap ->
+                    Just 2
+
+                ListCombinators.Filter ->
+                    Just 1
+
+                ListCombinators.FilterMap ->
+                    Just 1
+
+                ListCombinators.Foldl ->
+                    Just 2
+
+                ListCombinators.Foldr ->
+                    Just 2
+
+                ListCombinators.Any ->
+                    Just 1
+
+                ListCombinators.All ->
+                    Just 1
+
+                _ ->
+                    Nothing
+
+        firstParam node =
+            case node of
+                Mono.MonoDefine (Mono.MonoClosure info _ _) _ ->
+                    List.head info.params
+
+                Mono.MonoTailFunc params _ _ ->
+                    List.head params
+
+                _ ->
+                    Nothing
+
+    in
+    Dict.foldl
+        (\specId comb ( acc, counts ) ->
+            case ( appArity comb, Array.get specId record.nodes ) of
+                ( Just arity, Just (Just node) ) ->
+                    case firstParam node of
+                        Just ( fName, fType ) ->
+                            let
+                                callback =
+                                    Mono.MonoVarLocal fName fType
+
+                                outcome =
+                                    callbackOutcome index ctx callback arity
+                            in
+                            case callbackStampFor index ctx callback arity of
+                                Just stamp ->
+                                    ( Dict.insert specId stamp acc, tally (label comb ++ "|" ++ outcome) counts )
+
+                                Nothing ->
+                                    ( acc, tally (label comb ++ "|" ++ outcome) counts )
+
+                        Nothing ->
+                            ( acc, counts )
+
+                _ ->
+                    ( acc, counts )
+        )
+        ( Dict.empty, Dict.empty )
+        (ListCombinators.recognize graph)
+
+
+{-| The specializations whose node is a closure that only calls a kernel function on its own parameters,
+in order (what global optimization makes of a definition that is a kernel function), with their
+parameter and return types, keyed by the kernel's prefix, home and name.
+-}
+kernelForwarders : Array.Array (Maybe Mono.MonoNode) -> Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType ))
+kernelForwarders nodes =
+    Tuple.second
+        (Array.foldl
+            (\maybeNode ( specId, acc ) ->
+                ( specId + 1
+                , case maybeNode of
+                    Just (Mono.MonoDefine (Mono.MonoClosure info (Mono.MonoCall _ (Mono.MonoVarKernel _ prefix home name _) args ret _) _) _) ->
+                        if args == List.map (\( n, pt ) -> Mono.MonoVarLocal n pt) info.params && List.isEmpty info.captures then
+                            Dict.update ( prefix, home, name ) (\v -> Just (( specId, List.map Tuple.second info.params, ret ) :: Maybe.withDefault [] v)) acc
+
+                        else
+                            acc
+
+                    _ ->
+                        acc
+                )
+            )
+            ( 0, Dict.empty )
+            nodes
+        )
 
 
 {-| Returns the comparable key of the global that SpecId `specId` specializes, or
@@ -925,7 +1105,8 @@ scanExpr : Dict Int MemberInfo -> Mono.MonoExpr -> Bool
 scanExpr index expr =
     case expr of
         Mono.MonoCall _ func args _ _ ->
-            isSingletonHead func || scanExpr index func || List.any (scanExpr index) args
+            -- A singleton argument may be a template kernel's callback (`stampCallbackArg`).
+            isSingletonHead func || List.any isSingletonHead args || scanExpr index func || List.any (scanExpr index) args
 
         Mono.MonoClosure info body _ ->
             List.any (\( _, e, _ ) -> scanExpr index e) info.captures || scanExpr index body
@@ -1045,8 +1226,10 @@ goExpr index ctx expr =
 
                 ( newArgs, ctx2 ) =
                     goList index ctx1 args
+                ( stamped, ctx3 ) =
+                    stampCall index ctx2 region newFunc newArgs resultType callInfo
             in
-            stampCall index ctx2 region newFunc newArgs resultType callInfo
+            stampCallbackArg index ctx3 stamped
 
         Mono.MonoClosure info body closureType ->
             let
@@ -1372,6 +1555,479 @@ stampCall index ctx region func args resultType callInfo =
             stampUnresolvedCall index ctx region func args resultType callInfo (Mono.headAnno calleeType)
 
 
+{-| For a call of one of the kernels that call back into Elm and have a
+callback op, the position of the callback among the arguments, the number of
+arguments the kernel applies it to, and the kernel's own argument count.
+JsArray: `map` (callback first, 1 of 2), `indexedMap` (first, 2 of 3),
+`initialize` (last, 1 of 3), `foldl` and `foldr` (first, 2 of 3), reached
+directly or, as in `Array.elm`, through an `Elm.JsArray` alias. String
+(plans/eco-span-04): `foldl` and `foldr` (first, 2 of 3), `any`, `all`, `map`
+and `filter` (first, 1 of 2). elm/parser: `isSubChar` (first, 1 of 3).
+-}
+templateKernel : StampCtx -> Mono.MonoExpr -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
+templateKernel ctx func =
+    let
+        named =
+            case func of
+                Mono.MonoVarKernel _ _ home n _ ->
+                    Just ( home, n )
+
+                Mono.MonoVarGlobal _ specId _ ->
+                    case Array.get specId ctx.specGlobals |> Maybe.andThen identity of
+                        Just ( Mono.Global (ModuleName.Canonical _ "Elm.JsArray") n, _ ) ->
+                            Just ( "JsArray", n )
+
+                        Just ( Mono.Global (ModuleName.Canonical pkg "List") n, _ ) ->
+                            if pkg == Pkg.core then
+                                Just ( "List", n )
+
+                            else
+                                Nothing
+
+                        _ ->
+                            Nothing
+
+                _ ->
+                    Nothing
+    in
+    case named of
+        Just ( "JsArray", n ) ->
+            jsArrayTemplate n
+
+        Just ( "String", n ) ->
+            stringTemplate n
+
+        Just ( "Parser", "isSubChar" ) ->
+            Just { callbackIndex = 0, appArity = 1, kernelArity = 3 }
+
+        Just ( "List", n ) ->
+            listTemplate n
+
+        _ ->
+            Nothing
+
+
+{-| The callback position and arities of the List kernels that are template ops (plans/eco-span-05-list.md):
+`map2` to `map5`, and `sortWith` (plans/eco-span-06 D3).
+-}
+listTemplate : String -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
+listTemplate name =
+    case name of
+        "map2" ->
+            Just { callbackIndex = 0, appArity = 2, kernelArity = 3 }
+
+        "map3" ->
+            Just { callbackIndex = 0, appArity = 3, kernelArity = 4 }
+
+        "map4" ->
+            Just { callbackIndex = 0, appArity = 4, kernelArity = 5 }
+
+        "map5" ->
+            Just { callbackIndex = 0, appArity = 5, kernelArity = 6 }
+
+        "sortWith" ->
+            Just { callbackIndex = 0, appArity = 2, kernelArity = 2 }
+
+        _ ->
+            Nothing
+
+
+{-| The callback position and arities of the String kernels that are callback
+ops (plans/eco-span-04-string.md P4).
+-}
+stringTemplate : String -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
+stringTemplate name =
+    case name of
+        "foldl" ->
+            Just { callbackIndex = 0, appArity = 2, kernelArity = 3 }
+
+        "foldr" ->
+            Just { callbackIndex = 0, appArity = 2, kernelArity = 3 }
+
+        "any" ->
+            Just { callbackIndex = 0, appArity = 1, kernelArity = 2 }
+
+        "all" ->
+            Just { callbackIndex = 0, appArity = 1, kernelArity = 2 }
+
+        "map" ->
+            Just { callbackIndex = 0, appArity = 1, kernelArity = 2 }
+
+        "filter" ->
+            Just { callbackIndex = 0, appArity = 1, kernelArity = 2 }
+
+        _ ->
+            Nothing
+
+
+{-| The callback position and arities of the JsArray kernels that are callback
+ops (plans/eco-span-03 D3).
+-}
+jsArrayTemplate : String -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
+jsArrayTemplate name =
+    case Just name of
+        Just "map" ->
+            Just { callbackIndex = 0, appArity = 1, kernelArity = 2 }
+
+        Just "indexedMap" ->
+            Just { callbackIndex = 0, appArity = 2, kernelArity = 3 }
+
+        Just "initialize" ->
+            Just { callbackIndex = 2, appArity = 1, kernelArity = 3 }
+
+        Just "foldl" ->
+            Just { callbackIndex = 0, appArity = 2, kernelArity = 3 }
+
+        Just "foldr" ->
+            Just { callbackIndex = 0, appArity = 2, kernelArity = 3 }
+
+        _ ->
+            Nothing
+
+
+{-| Sets `callbackStamp` on `expr` when it is a saturated call of a JsArray
+template kernel (`templateKernel`) whose callback argument can only be one
+piece of code (plans/eco-span-03 D3). The callback's type must have a singleton
+outermost set `{m}`. With instances of `m`, the stamp is the instance
+`resolveRepresentative` picks for a call of the kernel's application arity,
+under the same decline rules as a call site (blocked member, `Char` capture,
+capture or fingerprint disagreement); only a `Stamp` or `StampFlat` is used,
+since the template calls the instance with all of its parameters. Without instances, a global
+function or constructor that `postSettleTarget` resolves to one specialization
+is used. Anything else leaves `expr` as it was.
+-}
+stampCallbackArg : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
+stampCallbackArg index ctx expr =
+    case expr of
+        Mono.MonoCall region func args resultType callInfo ->
+            case templateKernel ctx func of
+                Just k ->
+                    if List.length args /= k.kernelArity then
+                        ( expr, ctx )
+
+                    else
+                        case List.drop k.callbackIndex args |> List.head of
+                            Just callback ->
+                                let
+                                    stamp =
+                                        callbackStampFor index ctx callback k.appArity
+
+                                    stats =
+                                        ctx.stats
+
+                                    stats1 =
+                                        case stamp of
+                                            Just (Mono.CallbackLambda _ _ _) ->
+                                                { stats | callbackStamped = stats.callbackStamped + 1 }
+
+                                            Just (Mono.CallbackSpec _) ->
+                                                { stats | callbackSpec = stats.callbackSpec + 1 }
+
+                                            Just (Mono.CallbackPap _ _) ->
+                                                { stats | callbackSpec = stats.callbackSpec + 1 }
+
+                                            Nothing ->
+                                                { stats | callbackDeclined = stats.callbackDeclined + 1 }
+
+                                    key =
+                                        templateLabel ctx func ++ "|" ++ callbackOutcome index ctx callback k.appArity
+                                in
+                                ( Mono.MonoCall region func args resultType { callInfo | callbackStamp = stamp }
+                                , { ctx | stats = { stats1 | templateCallbacks = bumpDictStr key stats1.templateCallbacks } }
+                                )
+
+                            Nothing ->
+                                ( expr, ctx )
+
+                Nothing ->
+                    ( expr, ctx )
+
+        _ ->
+            ( expr, ctx )
+
+
+{-| The `callbackStamp` for `callback`, applied to `appArity` arguments by a
+template kernel, as `stampCallbackArg` describes, or `Nothing`.
+-}
+callbackStampFor : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
+callbackStampFor index ctx callback appArity =
+    case directCallbackStamp ctx callback appArity of
+        Just stamp ->
+            Just stamp
+
+        Nothing ->
+            callbackStampByType index ctx callback appArity
+
+
+{-| The stamp of a callback written as a global, a kernel or a partial
+application of one rather than passed through a variable (`String.foldr (::)` in
+`String.toList`, `List.map2 (+)`, `List.map2 (add3 1)`): the global's
+specialization when it takes exactly `appArity` parameters, the kernel's
+forwarder (`kernelForwarders`) at the reference's type flattened to `appArity`
+parameters (plans/eco-span-06 D1.1), or a `CallbackPap` of either (D1.4).
+-}
+directCallbackStamp : StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
+directCallbackStamp ctx callback appArity =
+    case callback of
+        Mono.MonoVarGlobal _ specId _ ->
+            if specArity ctx specId == Just appArity then
+                Just (Mono.CallbackSpec specId)
+
+            else
+                Nothing
+
+        Mono.MonoVarKernel _ prefix home name t ->
+            Maybe.map Mono.CallbackSpec (forwarderAt ctx ( prefix, home, name ) appArity t)
+
+        Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) bound _ _ ->
+            case specFunctionRow specId ctx of
+                Just ( params, _ ) ->
+                    papStamp ctx specId (List.take (List.length bound) params) appArity
+
+                Nothing ->
+                    Nothing
+
+        Mono.MonoCall _ (Mono.MonoVarKernel _ prefix home name t) bound _ _ ->
+            case forwarderAt ctx ( prefix, home, name ) (List.length bound + appArity) t of
+                Just specId ->
+                    Maybe.andThen (\( params, _ ) -> papStamp ctx specId (List.take (List.length bound) params) appArity)
+                        (specFunctionRow specId ctx)
+
+                Nothing ->
+                    Nothing
+
+        _ ->
+            Nothing
+
+
+{-| The forwarder (`kernelForwarders`) of kernel `key` at the kernel type `t`
+flattened to `arity` parameters, the smallest SpecId when several match.
+-}
+forwarderAt : StampCtx -> ( Name, Name, Name ) -> Int -> Mono.MonoType -> Maybe Mono.SpecId
+forwarderAt ctx key arity t =
+    case peelStages arity t of
+        Just ( fargs, fret ) ->
+            Dict.get key ctx.forwarders
+                |> Maybe.withDefault []
+                |> List.filter (\( _, params, ret ) -> eqLayoutLists params fargs && Mono.eqLayout ret fret)
+                |> List.map (\( specId, _, _ ) -> specId)
+                |> List.minimum
+
+        Nothing ->
+            Nothing
+
+
+{-| `callbackStampFor` for a callback passed through a variable: from the lambda
+set of its type, as `stampCall` decides an ordinary call.
+-}
+callbackStampByType : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
+callbackStampByType index ctx callback appArity =
+    case Mono.typeOf callback of
+        (Mono.MFunction (Mono.LSet [ m ]) fargs fret) as calleeType ->
+            case Dict.get m index of
+                Just memberInfo ->
+                    let
+                        lambda inst =
+                            Just (Mono.CallbackLambda inst.lambdaId inst.topLevelSpec inst.captureTypes)
+                    in
+                    case resolveRepresentative calleeType (List.map Hash.value fargs) (Hash.value fret) appArity (allowCharCaptures memberInfo) of
+                        Stamp inst ->
+                            lambda inst
+
+                        StampFlat inst ->
+                            lambda inst
+
+                        _ ->
+                            Nothing
+
+                Nothing ->
+                    case postSettleTarget m callback (List.length fargs) appArity { ctx | charOk = True } of
+                        PsStamp specId _ ->
+                            -- The template calls it with `appArity` arguments, so its node must take
+                            -- exactly those: a global defined by an `if` on two lambdas moves into a
+                            -- CAF, and its specialization takes one argument and applies the closure.
+                            if specArity ctx specId == Just appArity then
+                                Just (Mono.CallbackSpec specId)
+
+                            else
+                                Nothing
+
+                        PsStampPap target ->
+                            papStamp ctx target.specId target.captureTypes appArity
+
+                        _ ->
+                            Nothing
+
+        _ ->
+            Nothing
+
+
+{-| The number of parameters of specialization `specId` when its node is callable
+(`specFunctionRow`).
+-}
+specArity : StampCtx -> Mono.SpecId -> Maybe Int
+specArity ctx specId =
+    Maybe.map (Tuple.first >> List.length) (specFunctionRow specId ctx)
+
+
+{-| A `CallbackPap` of specialization `specId` with arguments of types `bound` already
+applied, when the specialization takes exactly those and the `appArity` the
+template passes (plans/eco-span-06 D1.4). The template reads the bound arguments
+from the closure's values, where a partial application of a global, which
+captures nothing of its own, holds exactly them, in order.
+-}
+papStamp : StampCtx -> Mono.SpecId -> List Mono.MonoType -> Int -> Maybe Mono.CallbackStamp
+papStamp ctx specId bound appArity =
+    if specArity ctx specId == Just (List.length bound + appArity) then
+        Just (Mono.CallbackPap specId bound)
+
+    else
+        Nothing
+
+
+{-| `memberInfo` with every group marked Char-free: template callees read their
+captures with `eco.project.closure`, which handles a Char, so the Char gate of
+ordinary fast calls (`emitFastClosureCall`'s capture load) does not apply to
+them (plans/eco-span-06 D1.5).
+-}
+allowCharCaptures : MemberInfo -> MemberInfo
+allowCharCaptures memberInfo =
+    { memberInfo | buckets = Dict.map (\_ groups -> List.map (\g -> { g | charFree = True }) groups) memberInfo.buckets }
+
+
+{-| The census outcome of a template callback (plans/eco-span-06 phase 0): `direct`,
+`lambda`, `spec` or `pap` when `callbackStampFor` names a callee, otherwise why not. A singleton
+member with an instance gives `lambda:<decline>`; one without gives what
+`postSettleTarget` decided (`noSpec`, `ambiguous`, `spec:arity` or `pap:arity`
+for a specialization of the wrong arity, or `reasonKey` of its reason); a lambda set of
+`n` members gives `multi:<n>`, and any other annotation `open`.
+-}
+callbackOutcome : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> String
+callbackOutcome index ctx callback appArity =
+    case ( directCallbackStamp ctx callback appArity, Mono.typeOf callback ) of
+        ( Just _, _ ) ->
+            "direct"
+
+        ( Nothing, calleeTy ) ->
+            callbackOutcomeByType index ctx callback calleeTy appArity
+
+
+callbackOutcomeByType : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Mono.MonoType -> Int -> String
+callbackOutcomeByType index ctx callback calleeTy appArity =
+    case calleeTy of
+        (Mono.MFunction (Mono.LSet [ m ]) fargs fret) as calleeType ->
+            case Dict.get m index of
+                Just memberInfo ->
+                    case resolveRepresentative calleeType (List.map Hash.value fargs) (Hash.value fret) appArity (allowCharCaptures memberInfo) of
+                        Stamp _ ->
+                            "lambda"
+
+                        StampFlat _ ->
+                            "lambda"
+
+                        StampPap _ _ ->
+                            "lambda:pap"
+
+                        StampStaged _ ->
+                            "lambda:staged"
+
+                        Decline why _ ->
+                            "lambda:" ++ why
+
+                Nothing ->
+                    case postSettleTarget m callback (List.length fargs) appArity { ctx | charOk = True } of
+                        PsStamp specId _ ->
+                            if Maybe.map (Tuple.first >> List.length) (specFunctionRow specId ctx) == Just appArity then
+                                "spec"
+
+                            else
+                                "spec:arity"
+
+                        PsStampPap target ->
+                            if papStamp ctx target.specId target.captureTypes appArity == Nothing then
+                                "pap:arity"
+
+                            else
+                                "pap"
+
+                        PsNoSpec ->
+                            "noSpec"
+
+                        PsAmbiguous _ ->
+                            "ambiguous"
+
+                        PsNotCandidate why ->
+                            reasonKey why
+
+        Mono.MFunction (Mono.LSet ms) _ _ ->
+            "multi:" ++ String.fromInt (List.length ms)
+
+        Mono.MFunction _ _ _ ->
+            "open"
+
+        _ ->
+            "notFunction"
+
+
+{-| A `postSettleTarget` reason without its per-site detail: `papChar` for
+`g1absentp|papChar|k=1|site=1->1`, `g3over` for `g3over|2->3|unpeelable`.
+-}
+reasonKey : String -> String
+reasonKey why =
+    case String.split "|" why of
+        "g1absentp" :: verdict :: _ ->
+            verdict
+
+        first :: _ ->
+            first
+
+        [] ->
+            why
+
+
+{-| The name of a template kernel for the census: `JsArray.map`, `String.foldl`,
+`Parser.isSubChar`, `List.map2`.
+-}
+templateLabel : StampCtx -> Mono.MonoExpr -> String
+templateLabel ctx func =
+    case func of
+        Mono.MonoVarKernel _ _ home n _ ->
+            home ++ "." ++ n
+
+        Mono.MonoVarGlobal _ specId _ ->
+            case Array.get specId ctx.specGlobals |> Maybe.andThen identity of
+                Just ( Mono.Global (ModuleName.Canonical _ "Elm.JsArray") n, _ ) ->
+                    "JsArray." ++ n
+
+                Just ( Mono.Global (ModuleName.Canonical _ home) n, _ ) ->
+                    home ++ "." ++ n
+
+                _ ->
+                    "?"
+
+        _ ->
+            "?"
+
+
+{-| The two census lines of plans/eco-span-06 phase 0: `[template-callee]`, every
+template callback by template and outcome, and `[callsite-decline]`, the singleton
+call sites `postSettleTarget` turned away, by reason.
+-}
+renderCallbackCensus : AbiCloningStats -> String
+renderCallbackCensus stats =
+    let
+        byCount d =
+            Dict.toList d
+                |> List.sortBy (\( k, c ) -> ( negate c, k ))
+                |> List.map (\( k, c ) -> k ++ "=" ++ String.fromInt c)
+                |> String.join " "
+    in
+    "[template-callee] "
+        ++ byCount stats.templateCallbacks
+        ++ "\n[callsite-decline] "
+        ++ byCount stats.siteDeclines
+
+
 {-| Decides a call whose callee type's outermost arrow, from `fargs` to `fret`,
 is annotated with the singleton set of member `m`, as `stampCall` describes.
 -}
@@ -1617,12 +2273,20 @@ stampSingletonCall index ctx region func args resultType callInfo m fargs fret =
                     )
 
                 PsNotCandidate why ->
+                    let
+                        statsD =
+                            ctx.stats
+                    in
                     ( Mono.MonoCall region func args resultType callInfo
                     , bumpAbsentL why
                         m
                         func
                         (List.length args)
-                        (bumpNiGuard why (bumpHost "noInstance" (bumpNoInstance ctx)))
+                        (bumpNiGuard why
+                            (bumpHost "noInstance"
+                                (bumpNoInstance { ctx | stats = { statsD | siteDeclines = bumpDictStr (reasonKey why) statsD.siteDeclines } })
+                            )
+                        )
                     )
 
 
@@ -2534,11 +3198,46 @@ postSettleTarget m func firstStage argCount ctx =
         Just (Mono.OriginCtor home name) ->
             postSettleLocal (Mono.Global home name) True func firstStage argCount ctx
 
-        Just (Mono.OriginKernel _ _ _) ->
-            PsNotCandidate "g1kernel"
+        Just (Mono.OriginKernel prefix home name) ->
+            postSettleKernel ( prefix, home, name ) func argCount ctx
 
-        Just (Mono.OriginAccessor _) ->
-            PsNotCandidate "g1accessor"
+        Just (Mono.OriginAccessor field) ->
+            postSettleLocal (Mono.Accessor field) False func firstStage argCount ctx
+
+
+{-| Decides a site whose member is the kernel `key` (prefix, home, name), called
+through a local variable with `argCount` arguments (plans/eco-span-06 D1.1): the
+specialization whose closure only forwards its parameters to that kernel
+(`kernelForwarders`), at the callee type flattened to `argCount` parameters.
+Every such specialization at that layout computes the same function, so the
+smallest SpecId is taken. A kernel with no forwarder at the layout is turned away
+as `g1kernelNoFwd`, a type that does not flatten to `argCount` parameters (an
+under-applied call) as `g1kernelUnpeelable`.
+-}
+postSettleKernel : ( Name, Name, Name ) -> Mono.MonoExpr -> Int -> StampCtx -> PostSettleOutcome
+postSettleKernel key func argCount ctx =
+    case func of
+        Mono.MonoVarLocal _ calleeType ->
+            case peelStages argCount calleeType of
+                Just ( fargs, fret ) ->
+                    case
+                        Dict.get key ctx.forwarders
+                            |> Maybe.withDefault []
+                            |> List.filter (\( _, params, ret ) -> eqLayoutLists params fargs && Mono.eqLayout ret fret)
+                            |> List.map (\( specId, _, _ ) -> specId)
+                            |> List.minimum
+                    of
+                        Just specId ->
+                            PsStamp specId False
+
+                        Nothing ->
+                            PsNotCandidate "g1kernelNoFwd"
+
+                Nothing ->
+                    PsNotCandidate "g1kernelUnpeelable"
+
+        _ ->
+            PsNotCandidate ("g2" ++ calleeShape func)
 
 
 {-| Decides a site whose member is the global function or constructor `target`
@@ -2614,7 +3313,7 @@ papResolve home name k func firstStage argCount ctx =
                     in
                     case matches of
                         [ ( specId, params, ret ) ] ->
-                            if List.any ((==) Mono.MChar) (List.take k params) then
+                            if not ctx.charOk && List.any ((==) Mono.MChar) (List.take k params) then
                                 no "papChar"
 
                             else
@@ -3102,7 +3801,8 @@ fpInts xs =
     String.join "," (List.map String.fromInt xs)
 
 
-{-| Appends every field of a `CallInfo` except `fastEvaluatorSpec`.
+{-| Appends every field of a `CallInfo` except `fastEvaluatorSpec` and the advisory
+`setArity`.
 -}
 fpCallInfo : Mono.CallInfo -> FpState -> FpState
 fpCallInfo ci st =
@@ -3161,6 +3861,32 @@ fpCallInfo ci st =
                 ++ "|rt="
             )
         |> fpTy ci.evaluatorReturnType
+        -- The pre-erasure type a `Debug` call prints: after `EraseWrappers` it is
+        -- the only difference between `Debug.toString` at `String` and at an
+        -- erased `Box String`, whose closures must not be interchanged.
+        |> (\a ->
+                case ci.printType of
+                    Just pt ->
+                        a |> fpStr "|pt=" |> fpTy pt
+
+                    Nothing ->
+                        a
+           )
+        -- The callback a template kernel call calls directly (plans/eco-span-03 D3).
+        |> (\a ->
+                case ci.callbackStamp of
+                    Just (Mono.CallbackLambda lid spec caps) ->
+                        List.foldl fpTy (a |> fpStr ("|cb" ++ fpMaybeInt spec ++ "=") |> fpLamRef lid) caps
+
+                    Just (Mono.CallbackSpec specId) ->
+                        a |> fpStr ("|cbs=" ++ String.fromInt specId)
+
+                    Just (Mono.CallbackPap specId bound) ->
+                        List.foldl fpTy (a |> fpStr ("|cbp=" ++ String.fromInt specId ++ ":")) bound
+
+                    Nothing ->
+                        a
+           )
 
 
 {-| Appends an expression, with the type of each node that has one, leaving out
@@ -3405,3 +4131,4 @@ fpDtPath path st =
 
         Mono.DtUnbox t sub ->
             st |> fpStr "dU:" |> fpTy t |> fpStr "." |> fpDtPath sub
+

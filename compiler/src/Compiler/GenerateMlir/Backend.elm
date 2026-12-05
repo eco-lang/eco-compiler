@@ -72,7 +72,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Runtime.CtorTag as CtorTag
 import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
-import Compiler.MonoOpt.MapTemplate as MapTemplate
+import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Data.NonEmptyList as NE
 import Dict
 import Hash
@@ -159,7 +159,7 @@ buildContext ecoConfig monoGraph0 =
         |> Ctx.withSretPromoted sretPromoted
         |> Ctx.withPsplitPromoted psplitPromoted
         |> Ctx.withHashedPromoted (hashedPromotion ecoConfig nodes ctorBySpec sretPromoted psplitPromoted).promoted
-        |> Ctx.withMapTemplates (MapTemplate.derive ecoConfig monoGraph0)
+        |> Ctx.withListTemplates (ListTemplate.derive ecoConfig monoGraph0)
         |> Ctx.withEntryMain main
         |> Ctx.withCtorCensus (ctorCensusTable ecoConfig monoGraph0)
         |> Ctx.withReprInfo repr

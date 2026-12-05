@@ -4,6 +4,8 @@ elm-kernel-cpp/src/time/TimeEffectManager.cpp: Elm::Allocator::instance().getRoo
 runtime/src/allocator/RootSet.cpp: void RootSet::addExternalRootScanner(ExternalRootScanner scanner, const char* name) {
 runtime/src/allocator/RootSet.hpp: void addExternalRootScanner(ExternalRootScanner scanner,
 runtime/src/allocator/RuntimeExports.cpp: Allocator::instance().getRootSet().addExternalRootScanner(
+runtime/src/allocator/RuntimeExports.cpp: Allocator::instance().getRootSet().addExternalRootScanner(
+runtime/src/allocator/RuntimeExports.cpp: Allocator::instance().getRootSet().addExternalRootScanner(
 runtime/src/platform/PlatformRuntime.cpp: Allocator::instance().getRootSetSlow().addExternalRootScanner(
 runtime/src/platform/PortRuntime.cpp: roots.addExternalRootScanner(
 runtime/src/platform/Scheduler.cpp: Allocator::instance().getRootSetSlow().addExternalRootScanner(

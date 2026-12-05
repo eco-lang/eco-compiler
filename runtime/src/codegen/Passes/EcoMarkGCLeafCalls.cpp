@@ -10,7 +10,7 @@
 //
 // The attribute is advisory: a missing stamp costs only an optimisation. Two
 // readers use it. EcoGCPrepare's merge census (`isHardMotionBarrier`) treats
-// an unstamped `eco.call` as a barrier; BFToLLVM's `mayCollect` falls back to
+// an unstamped `eco.call` as a barrier; SpanToLLVM's `mayCollect` falls back to
 // its own checks on the callee's name and LLVM declaration.
 //
 // Two environment switches make the pass stamp nothing. `ECO_KERNEL_GCLEAF=0`

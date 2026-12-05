@@ -104,7 +104,7 @@ void expectSlot(void* o, bool filled, const std::string& what) {
 
 // ---- B5a: the CRC module
 
-void test_crc_module_matches_reference() {
+void test_crc_module_matches_reference() { G1SyntheticHeapScope g1Synthetic;
     std::mt19937_64 rng(7);
     std::vector<u16> u16s(70000 + 16);
     for (auto& u : u16s) u = static_cast<u16>(rng());
@@ -170,7 +170,7 @@ void test_crc_module_matches_reference() {
 }
 
 // Every String form's raw state is the CRC32C of its units, and its hash is the definition's.
-void test_forms_follow_definition_v4() {
+void test_forms_follow_definition_v4() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Pool p;
     const std::string s = text(300, 1);
@@ -204,7 +204,7 @@ void test_forms_follow_definition_v4() {
 
 // ---- B5c: ropes composed on demand
 
-void test_rope_hash_fills_children() {
+void test_rope_hash_fills_children() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Pool p;
     unsigned a = p.put(utf16(nonAscii(300, 5)));
@@ -230,7 +230,7 @@ void test_rope_hash_fills_children() {
 
 // ---- B5c: composition at the build sites
 
-void test_compose_at_build_sites() {
+void test_compose_at_build_sites() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     ConfigGuard guard;
     auto& hc = StringOps::buildHashConfig();
@@ -319,7 +319,7 @@ void test_compose_at_build_sites() {
 
 // ---- B5b: propagation
 
-void test_propagation() {
+void test_propagation() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     ConfigGuard guard;
     auto& hc = StringOps::buildHashConfig();
