@@ -768,6 +768,8 @@ add_library(EcoNativeDriverStatic STATIC
     EcoNativeDriver.cpp
     EcoBackend.cpp
     EcoSplit.cpp  # plans/mlir-split-backend-05-ecosplit.md
+    EcoArtifactCache.cpp  # plans/backend-artifact-cache.md
+    EcoUnitPlan.cpp  # plans/backend-artifact-cache.md
     EcoPipeline.cpp
     LoweringStats.cpp
     EcoBootConfig.cpp
@@ -799,8 +801,72 @@ set(ECO_AOT_MLIR_LLVM_LIBS
 target_link_libraries(EcoNativeDriverStatic PUBLIC
     EcoDialect
     EcoPasses
+    MLIRBytecodeWriter
     ${ECO_AOT_MLIR_LLVM_LIBS}
 )
+
+# Verified backend cache regression suite, standalone from the compiler bootstrap.
+add_executable(eco-artifact-cache-test EXCLUDE_FROM_ALL
+    ${CMAKE_SOURCE_DIR}/test/codegen/EcoArtifactCacheTest.cpp
+    EcoArtifactCache.cpp)
+target_include_directories(eco-artifact-cache-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(eco-artifact-cache-test PRIVATE cxx_std_20)
+target_link_libraries(eco-artifact-cache-test PRIVATE LLVMSupport rapidcheck)
+add_custom_target(run-artifact-cache-test
+    COMMAND $<TARGET_FILE:eco-artifact-cache-test>
+    DEPENDS eco-artifact-cache-test
+    USES_TERMINAL)
+
+# Stage A membership is independent of worker count, source order and edits elsewhere.
+add_executable(eco-unit-plan-test EXCLUDE_FROM_ALL
+    ${CMAKE_SOURCE_DIR}/test/codegen/EcoUnitPlanTest.cpp
+    EcoUnitPlan.cpp)
+target_include_directories(eco-unit-plan-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(eco-unit-plan-test PRIVATE cxx_std_20)
+target_link_libraries(eco-unit-plan-test PRIVATE LLVMSupport rapidcheck)
+add_custom_target(run-unit-plan-test
+    COMMAND $<TARGET_FILE:eco-unit-plan-test>
+    DEPENDS eco-unit-plan-test
+    USES_TERMINAL)
+
+# Strict versioned native policy validation, without MLIR lowering or a linker.
+if(NOT WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/test/codegen/NativeOptionsTest.cpp")
+    add_executable(eco-native-options-test EXCLUDE_FROM_ALL
+        ${CMAKE_SOURCE_DIR}/test/codegen/NativeOptionsTest.cpp)
+    target_link_libraries(eco-native-options-test PRIVATE EcoNativeDriverStatic)
+    target_compile_features(eco-native-options-test PRIVATE cxx_std_20)
+    add_custom_target(run-native-options-tests
+        COMMAND $<TARGET_FILE:eco-native-options-test>
+        DEPENDS eco-native-options-test
+        USES_TERMINAL)
+endif()
+
+add_library(EcoJitRunnerStatic STATIC
+    EcoJitExec.cpp
+    RuntimeSymbols.cpp
+    ../jit/EcoJIT.cpp
+)
+target_include_directories(EcoJitRunnerStatic PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../jit
+    ${CMAKE_CURRENT_BINARY_DIR}/include
+    ${CMAKE_SOURCE_DIR}/elm-kernel-cpp/src
+    ${CMAKE_SOURCE_DIR}/eco-kernel-cpp/src
+    ${CMAKE_SOURCE_DIR}/system-kernel-cpp/src
+)
+target_link_libraries(EcoJitRunnerStatic PUBLIC
+    EcoNativeDriverStatic
+    LLVMOrcJIT
+    LLVMRuntimeDyld
+)
+target_compile_features(EcoJitRunnerStatic PRIVATE cxx_std_20)
+target_compile_options(EcoJitRunnerStatic PRIVATE
+    -Wno-ambiguous-reversed-operator $<IF:$<PLATFORM_ID:Windows>,/EHsc,-fexceptions>)
+if(ECO_LOWERING_VALIDATION)
+    target_compile_definitions(EcoJitRunnerStatic PRIVATE
+        ECO_LOWERING_VALIDATION=1)
+endif()
 
 target_compile_features(EcoNativeDriverStatic PRIVATE cxx_std_20)
 target_compile_options(EcoNativeDriverStatic PRIVATE
@@ -847,36 +913,29 @@ set(ECO_SYSTEM_MODS Core System Stream FileSystem ChildProcess Terminal HttpServ
 #------------------------------------------------------------------------------
 # Phase 3: linker + crt path discovery for direct ld invocation.
 #
-# We invoke the system linker (ld.bfd) directly instead of going through the
-# clang++ driver. This means we need to know exactly where crt1.o / crti.o /
-# crtn.o / libgcc.a / libstdc++ / the dynamic linker live — paths the driver
-# normally figures out for us. Discover them once at configure time via
-# `clang -print-file-name=…` and bake the results into EcoBootConfig.h. lld
-# can't be embedded as a library (eco's Debian LLVM install doesn't ship lld dev
-# files); we use ld.bfd because it's what `-fuse-ld=bfd` uses and it
-# successfully handles the absolute R_X86_64_64 relocations the Elm-compiled
-# object carries in .llvm_stackmaps (lld rejects those in PIE mode).
-#------------------------------------------------------------------------------
-
-# Linker choice for the AOT path.
-#   - Glibc (Stage A.5): ld.bfd. lld-14 on Debian rejects our PIE stackmap
-#     relocations, and eco's own LLVM build has no lld on the Debian image.
-#   - musl/Stage B.5: ld.lld. Q3 RESOLVED in lld's favour for Stage B (non-PIE
-#     static — lld accepts the stackmap relocs there). BFD is the documented
-#     fallback (binutils is in the Stage B image) if ld.lld is absent.
-#   - Windows: skipped. The AOT path on Win64 invokes clang-cl/lld-link via
-#     EcoNativeDriver::linkExecutableWindows (currently a v1 stub — see
-#     plans/build-on-windows.md W4 item 17); the crt/libgcc/ld discovery
-#     below is all glibc-specific and produces nonsense on Windows.
+# Development ELF links prefer LLD. The driver passes -z notext for dynamic
+# outputs because LLVM stackmaps contain absolute function addresses. BFD did
+# the same dynamic relocations with a DT_TEXTREL warning. Retain the augmenting
+# runtime-placement and stackmap-KEEP scripts on both linkers; mold does not
+# implement the script syntax and is not selected automatically.
+# ECO_SYSTEM_LD remains an explicit FILEPATH override. Clear that cache entry
+# when changing a previously configured build's linker policy.
 if(NOT WIN32)
     if(ECO_STATIC_MUSL)
         find_program(ECO_SYSTEM_LD NAMES ld.lld lld ld REQUIRED)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ECO_LINK_WITH_BFD)
+        find_program(ECO_SYSTEM_LD NAMES ld.lld ld.bfd ld
+            HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
+        get_filename_component(_eco_linker_name "${ECO_SYSTEM_LD}" NAME)
+        if(NOT _eco_linker_name STREQUAL "ld.lld")
+            message(WARNING "LLD is unavailable; native dev links use ${ECO_SYSTEM_LD}")
+        endif()
     else()
-        find_program(ECO_SYSTEM_LD ld REQUIRED)
+        find_program(ECO_SYSTEM_LD NAMES ld.bfd ld REQUIRED)
     endif()
-    message(STATUS "Eco AOT linker (direct, no clang++ driver): ${ECO_SYSTEM_LD}")
+    message(STATUS "Eco AOT linker (direct): ${ECO_SYSTEM_LD}")
 else()
-    set(ECO_SYSTEM_LD "lld-link.exe")  # placeholder; linkExecutableWindows stub
+    set(ECO_SYSTEM_LD "lld-link.exe")
 endif()
 
 # Discover crt object files + libgcc via clang. These are absolute paths into

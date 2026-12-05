@@ -34,6 +34,8 @@
 #include "EcoParallel.h"
 #include "EcoToLLVMInternal.h"
 
+#include <atomic>
+
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -422,6 +424,13 @@ public:
         return it == buffers.end() || ambiguous.contains(rep) ? Value() : it->second;
     }
 
+    // Read-only variant of `bufferOf` safe for parallel lowering after analysis.
+    Value bufferOfConst(Value cursor) const {
+        Value rep = findConst(cursor);
+        auto it = buffers.find(rep);
+        return it == buffers.end() || ambiguous.contains(rep) ? Value() : it->second;
+    }
+
     // Returns whether `op`, or an op nested in it, may run a GC.
     //
     // The answer is conservative: an op not known to be GC-free counts as a GC
@@ -558,6 +567,15 @@ private:
         Value root = find(it->second);
         parent[v] = root;
         return root;
+    }
+
+    Value findConst(Value v) const {
+        while (true) {
+            auto it = parent.find(v);
+            if (it == parent.end() || it->second == v)
+                return v;
+            v = it->second;
+        }
     }
 
     // Merges the classes of `a` and `b` when both are cursors, keeping `b`'s
@@ -1975,9 +1993,9 @@ struct SpanReadScalarOpLowering : public OpConversionPattern<eco::SpanReadScalar
 
 // Returns the converted form of the buffer `gc` found for `cursor`, or a null
 // value when it found none.
-static Value convertedBufferOf(SpanGCSafety &gc, Value cursor,
+static Value convertedBufferOf(const SpanGCSafety &gc, Value cursor,
                                ConversionPatternRewriter &rewriter) {
-    Value buffer = gc.bufferOf(cursor);
+    Value buffer = gc.bufferOfConst(cursor);
     return buffer ? rewriter.getRemappedValue(buffer) : Value();
 }
 
@@ -2587,10 +2605,10 @@ struct SpanExtractOpLowering : public OpConversionPattern<eco::SpanExtractOp> {
  */
 struct StringUtf8DecodeOpLowering : public OpConversionPattern<eco::StringUtf8DecodeOp> {
     const SpanRuntimeFuncs &rt;
-    SpanGCSafety &gc;
+    const SpanGCSafety &gc;
     // Creates the pattern over `rt`'s declarations and `gc`'s buffers.
     StringUtf8DecodeOpLowering(const TypeConverter &tc, MLIRContext *ctx,
-                               const SpanRuntimeFuncs &rt, SpanGCSafety &gc)
+                               const SpanRuntimeFuncs &rt, const SpanGCSafety &gc)
         : OpConversionPattern(tc, ctx), rt(rt), gc(gc) {}
 
     LogicalResult
@@ -2688,73 +2706,80 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
         if (spanTops.empty())
             return;
 
-        // One symbol table, shared by the declarations and the GC analysis.
+        // One symbol table, shared read-only across chunks after runtime
+        // declarations are inserted serially below.
         OpBuilder builder(ctx);
         mlir::SymbolTable symTable(module);
         SpanRuntimeFuncs rtFuncs = ensureRuntimeFunctions(module, builder, symTable);
 
-        // Runs on the span ops before any is converted. The extract and
-        // utf8_decode patterns keep a reference to it for its buffers.
-        SpanGCSafety gcSafety(symTable);
-        for (Operation *top : spanTops)
-            if (failed(gcSafety.run(top))) {
-                signalPassFailure();
-                return;
-            }
-
-        // Accesses to a builder allocated earlier in the block, no GC point between.
-        for (Operation *top : spanTops)
+        // Assign distinct alias scopes serially in `spanTops` order so the
+        // MLIRContext distinct-attribute IDs remain deterministic regardless
+        // of parallel chunk scheduling.
+        auto domain = LLVM::AliasScopeDomainAttr::get(ctx, StringAttr::get(ctx, "eco.span.array"));
+        DenseMap<Operation *, LLVM::AliasScopeAttr> globalAllocScope;
+        for (Operation *top : spanTops) {
             top->walk([&](eco::SpanAllocOp a) {
                 if (!isIndexCursor(cast<eco::SpanCursorType>(a.getCursor().getType())))
                     return;
-                Value buf = a.getBuffer();
-                for (Operation *op = a->getNextNode(); op; op = op->getNextNode()) {
-                    Value target;
-                    if (auto st = dyn_cast<eco::SpanStoreOp>(op))
-                        target = st.getBuffer();
-                    else if (auto w = dyn_cast<eco::SpanWriteOp>(op))
-                        target = w.getBuffer();
-                    else if (auto cp = dyn_cast<eco::SpanCopyOp>(op))
-                        target = cp.getDst();
-                    if (target == buf)
-                        op->setAttr(kFreshBuilderAttr, UnitAttr::get(ctx));
-                    if (gcSafety.mayCollect(op))
-                        break;
-                }
+                globalAllocScope[a] = LLVM::AliasScopeAttr::get(domain);
             });
+        }
 
-        // Array cursors whose end nothing reads (an Array.get's) skip the length read.
-        for (Operation *top : spanTops)
-            top->walk([&](eco::SpanCursorOp c) {
-                if (isIndexCursor(cast<eco::SpanCursorType>(c.getType())) && indexCursorEndUnused(c.getCursor()))
-                    c->setAttr(kEndUnusedAttr, UnitAttr::get(ctx));
-            });
+        auto processSlice = [&](size_t lo, size_t hi) -> LogicalResult {
+            llvm::ArrayRef<Operation *> slice(spanTops.data() + lo, hi - lo);
 
-        // The array builders' alias scopes (P3.7), read from the unconverted ops.
-        ArrayAliasScopes scopes;
-        {
-            auto domain = LLVM::AliasScopeDomainAttr::get(ctx, StringAttr::get(ctx, "eco.span.array"));
-            SmallVector<std::pair<Value, LLVM::AliasScopeAttr>> allocs; // per function, below
-            for (Operation *top : spanTops) {
+            // Runs on the span ops before any is converted. The extract and
+            // utf8_decode patterns keep a reference to it for its buffers.
+            SpanGCSafety gcSafety(symTable);
+            for (Operation *top : slice)
+                if (failed(gcSafety.run(top)))
+                    return failure();
+
+            // Accesses to a builder allocated earlier in the block, no GC point between.
+            for (Operation *top : slice)
                 top->walk([&](eco::SpanAllocOp a) {
                     if (!isIndexCursor(cast<eco::SpanCursorType>(a.getCursor().getType())))
                         return;
-                    scopes.allocScope[a] = LLVM::AliasScopeAttr::get(domain);
+                    Value buf = a.getBuffer();
+                    for (Operation *op = a->getNextNode(); op; op = op->getNextNode()) {
+                        Value target;
+                        if (auto st = dyn_cast<eco::SpanStoreOp>(op))
+                            target = st.getBuffer();
+                        else if (auto w = dyn_cast<eco::SpanWriteOp>(op))
+                            target = w.getBuffer();
+                        else if (auto cp = dyn_cast<eco::SpanCopyOp>(op))
+                            target = cp.getDst();
+                        if (target == buf)
+                            op->setAttr(kFreshBuilderAttr, UnitAttr::get(ctx));
+                        if (gcSafety.mayCollect(op))
+                            break;
+                    }
                 });
-            }
+
+            // Array cursors whose end nothing reads (an Array.get's) skip the length read.
+            for (Operation *top : slice)
+                top->walk([&](eco::SpanCursorOp c) {
+                    if (isIndexCursor(cast<eco::SpanCursorType>(c.getType())) && indexCursorEndUnused(c.getCursor()))
+                        c->setAttr(kEndUnusedAttr, UnitAttr::get(ctx));
+                });
+
+            // The array builders' alias scopes (P3.7), read from the unconverted ops.
+            ArrayAliasScopes scopes;
             auto bufferOfAccess = [&](Value buffer) {
                 Value b = gcSafety.bufferOf(buffer);
                 return b ? b : buffer;
             };
-            for (Operation *top : spanTops) {
-                DominanceInfo dom(top);
+            for (Operation *top : slice) {
                 SmallVector<eco::SpanAllocOp> topAllocs;
                 top->walk([&](eco::SpanAllocOp a) {
-                    if (scopes.allocScope.count(a))
+                    if (auto it = globalAllocScope.find(a); it != globalAllocScope.end()) {
+                        scopes.allocScope[a] = it->second;
                         topAllocs.push_back(a);
+                    }
                 });
                 if (topAllocs.empty())
                     continue;
+                DominanceInfo dom(top);
                 top->walk([&](eco::SpanStoreOp st) {
                     Value b = bufferOfAccess(st.getBuffer());
                     if (auto a = b.getDefiningOp<eco::SpanAllocOp>())
@@ -2771,53 +2796,65 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
                         scopes.loadNoalias[ld] = ArrayAttr::get(ctx, noalias);
                 });
             }
+
+            SpanTypeConverter typeConverter(ctx);
+            ConversionTarget target(*ctx);
+            target.addLegalDialect<LLVM::LLVMDialect>();
+            // Every span-family op is converted; no other op is, as later passes
+            // lower them.
+            target.markUnknownOpDynamicallyLegal([](Operation *op) { return !isSpanFamilyOp(op); });
+
+            RewritePatternSet patterns(ctx);
+            patterns.add<SpanAllocOpLowering>(typeConverter, ctx, rtFuncs, &scopes);
+            patterns.add<SpanCursorOpLowering>(typeConverter, ctx, rtFuncs);
+            patterns.add<SpanLengthOpLowering>(typeConverter, ctx, rtFuncs);
+            patterns.add<SpanCopyOpLowering, SpanFillOpLowering, SpanReadOpLowering,
+                         SpanWriteOpLowering>(typeConverter, ctx, rtFuncs);
+            patterns.add<StringUtf8EncodeOpLowering>(typeConverter, ctx, rtFuncs);
+            patterns.add<WidthCallOpLowering<eco::StringUtf8WidthOp>>(typeConverter, ctx,
+                                                                      rtFuncs.utf8Width);
+            patterns.add<WidthCallOpLowering<eco::BytesEncoderWidthOp>>(typeConverter, ctx,
+                                                                       rtFuncs.encoderSize);
+            patterns.add<BytesEncoderWriteOpLowering>(typeConverter, ctx, rtFuncs);
+            patterns.add<SpanExtractOpLowering, SpanViewOpLowering, StringWidthOpLowering, StringShapeOpLowering,
+                         StringFlatOpLowering>(typeConverter, ctx, rtFuncs);
+            patterns.add<ListNodeKindOpLowering, ListConsHeadOpLowering, ListConsTailOpLowering, ListChunkOpLowering,
+                         ListMakeChunkOpLowering>(typeConverter, ctx, rtFuncs);
+            patterns.add<StringUtf8DecodeOpLowering>(typeConverter, ctx, rtFuncs, gcSafety);
+            patterns.add<SpanCursorOffsetsOpLowering>(typeConverter, ctx, rtFuncs);
+            patterns.add<SpanCursorRebaseOpLowering>(typeConverter, ctx, rtFuncs);
+            patterns.add<SpanBuilderEndOpLowering>(typeConverter, ctx, rtFuncs);
+            patterns.add<SpanFinishOpLowering>(typeConverter, ctx, rtFuncs);
+            patterns.add<SpanLoadOpLowering>(typeConverter, ctx, rtFuncs, scopes);
+            patterns.add<SpanStoreOpLowering>(typeConverter, ctx, rtFuncs, scopes);
+            patterns.add<SpanResolveOpLowering>(typeConverter, ctx, rtFuncs);
+
+            patterns.add<
+                SpanRequireOpLowering,
+                SpanAdvanceOpLowering,
+                SpanReadCharOpLowering,
+                SpanReadCharBackOpLowering,
+                SpanWriteCharOpLowering,
+                SpanReadScalarOpLowering,
+                SpanWriteScalarOpLowering
+            >(typeConverter, ctx);
+
+            return applyPartialConversion(slice, target, std::move(patterns));
+        };
+
+        if (!ctx->isMultithreadingEnabled() || spanTops.size() < 8) {
+            if (failed(processSlice(0, spanTops.size())))
+                signalPassFailure();
+            return;
         }
 
-        SpanTypeConverter typeConverter(ctx);
-
-        ConversionTarget target(*ctx);
-        target.addLegalDialect<LLVM::LLVMDialect>();
-        // Every span-family op is converted; no other op is, as later passes
-        // lower them.
-        target.markUnknownOpDynamicallyLegal([](Operation *op) { return !isSpanFamilyOp(op); });
-
-        RewritePatternSet patterns(ctx);
-
-        patterns.add<SpanAllocOpLowering>(typeConverter, ctx, rtFuncs, &scopes);
-        patterns.add<SpanCursorOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<SpanLengthOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<SpanCopyOpLowering, SpanFillOpLowering, SpanReadOpLowering,
-                     SpanWriteOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<StringUtf8EncodeOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<WidthCallOpLowering<eco::StringUtf8WidthOp>>(typeConverter, ctx,
-                                                                  rtFuncs.utf8Width);
-        patterns.add<WidthCallOpLowering<eco::BytesEncoderWidthOp>>(typeConverter, ctx,
-                                                                   rtFuncs.encoderSize);
-        patterns.add<BytesEncoderWriteOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<SpanExtractOpLowering, SpanViewOpLowering, StringWidthOpLowering, StringShapeOpLowering,
-                     StringFlatOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<ListNodeKindOpLowering, ListConsHeadOpLowering, ListConsTailOpLowering, ListChunkOpLowering,
-                     ListMakeChunkOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<StringUtf8DecodeOpLowering>(typeConverter, ctx, rtFuncs, gcSafety);
-        patterns.add<SpanCursorOffsetsOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<SpanCursorRebaseOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<SpanBuilderEndOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<SpanFinishOpLowering>(typeConverter, ctx, rtFuncs);
-        patterns.add<SpanLoadOpLowering>(typeConverter, ctx, rtFuncs, scopes);
-        patterns.add<SpanStoreOpLowering>(typeConverter, ctx, rtFuncs, scopes);
-        patterns.add<SpanResolveOpLowering>(typeConverter, ctx, rtFuncs);
-
-        patterns.add<
-            SpanRequireOpLowering,
-            SpanAdvanceOpLowering,
-            SpanReadCharOpLowering,
-            SpanReadCharBackOpLowering,
-            SpanWriteCharOpLowering,
-            SpanReadScalarOpLowering,
-            SpanWriteScalarOpLowering
-        >(typeConverter, ctx);
-
-        if (failed(applyPartialConversion(spanTops, target, std::move(patterns))))
+        // Analyse and lower independent top-level span functions in parallel chunks.
+        std::atomic<bool> anyFailed{false};
+        eco::forEachChunk(ctx, spanTops.size(), [&](size_t lo, size_t hi) {
+            if (failed(processSlice(lo, hi)))
+                anyFailed.store(true, std::memory_order_relaxed);
+        });
+        if (anyFailed.load(std::memory_order_relaxed))
             signalPassFailure();
     }
 };

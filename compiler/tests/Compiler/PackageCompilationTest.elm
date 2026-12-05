@@ -347,7 +347,7 @@ typedPathwayTests =
                                         if String.isEmpty mlirOutput then
                                             Expect.fail "MLIR output is empty"
 
-                                        else if not (String.contains "sym_name = \"Elm_JsArray_initializeFromList_$_" mlirOutput) then
+                                        else if not (List.any (\line -> String.contains "eco.module = \"Elm.JsArray\"" line && String.contains "sym_name = \"eco_spec_" line) (String.lines mlirOutput)) then
                                             Expect.fail "MLIR output has no function for the entry Elm.JsArray.initializeFromList"
 
                                         else
@@ -394,7 +394,7 @@ typedPathwayTests =
                                         if String.isEmpty mlirOutput then
                                             Expect.fail "MLIR output is empty"
 
-                                        else if not (List.all (\f -> String.contains ("sym_name = \"Array_" ++ f ++ "_$_") mlirOutput) [ "fromList", "fromListHelp", "builderToArray", "treeFromBuilder" ]) then
+                                        else if not (List.length (List.filter (\line -> String.contains "eco.module = \"Array\"" line && String.contains "sym_name = \"eco_spec_" line) (String.lines mlirOutput)) >= 4) then
                                             Expect.fail "MLIR output lacks a function for Array.fromList or one of the Array functions it calls"
 
                                         else

@@ -668,7 +668,8 @@ endif()
 add_custom_command(
     OUTPUT ${ECO_COMPILER_BOOT_ELF}
     COMMAND ${_stage7b_time_prefix}
-        $<TARGET_FILE:eco-boot-native>
+        ${CMAKE_COMMAND} -E env
+        $<TARGET_FILE:eco-boot-native> --object-cache=false
         ${ECO_COMPILER_BOOT_MLIR}
         -o ${ECO_COMPILER_BOOT_ELF}
     BYPRODUCTS ${_stage7b_byproducts}
@@ -696,11 +697,17 @@ add_custom_command(
 )
 
 # -- Stage 8b: eco-compiler-boot-2.mlir → eco-compiler-boot-2 (native ELF)
+# Stages 7b and 8b lower with the backend object/manifest cache off
+# (--object-cache=false). With it on, 8b's input is byte-identical to 7b's at a
+# fixed point, so 8b would be a manifest hit that relinks 7b's cached objects,
+# and the Stage 8c ELF comparison would no longer check that the lowering
+# itself is deterministic.
 set(ECO_COMPILER_BOOT_2_ELF "${BUILD_KERNEL_DIR}/bin/eco-compiler-boot-2")
 
 add_custom_command(
     OUTPUT ${ECO_COMPILER_BOOT_2_ELF}
-    COMMAND $<TARGET_FILE:eco-boot-native>
+    COMMAND ${CMAKE_COMMAND} -E env
+        $<TARGET_FILE:eco-boot-native> --object-cache=false
         ${ECO_COMPILER_BOOT_2_MLIR}
         -o ${ECO_COMPILER_BOOT_2_ELF}
     DEPENDS ${ECO_COMPILER_BOOT_2_MLIR} eco-boot-native
@@ -824,16 +831,10 @@ set_source_files_properties(${ECO_STAGE9_OBJ} PROPERTIES
 # (eco-quick for dev iteration; eco-static-link-probe under ECO_STATIC). All
 # three want byte-identical link lines; this function is the single source.
 #
-# Linker (ECO_LINK_WITH_BFD): the preset configures -fuse-ld=lld for the rest
-# of the build, but lld rejects the R_X86_64_64 relocations the Elm-compiled
-# object carries in its .llvm_stackmaps section (GC safepoint addresses tied
-# to local function symbols) when producing a PIE — see eco-boot.cpp's
-# clang++ link invocation, which produces a working PIE eco-compiler by using
-# the system ld. The glibc builds mirror that here so the produced binary has
-# the same PIE layout the GC stackmap parser in eco_entry.cpp expects. The
-# Stage B MUSL build is non-PIE static, where lld accepts those relocs, so
-# the musl preset sets ECO_LINK_WITH_BFD=OFF and the targets inherit
-# -fuse-ld=lld from the preset.
+# Dev Linux links use the discovered LLD with -z notext. Absolute stackmap
+# function addresses remain loader-relocated in allocated memory, as in BFD's
+# previous DT_TEXTREL output. Release/static builds retain the BFD opt-in/default;
+# non-PIE musl links keep the preset linker and need no text relocations.
 #
 # Static-link extras (see plans/static-link-eco-binary.md):
 #   ECO_STATIC && ECO_STATIC_MUSL → Stage B: nothing here. The -static link,
@@ -920,10 +921,12 @@ function(eco_apply_unified_link target)
             "-Wl,-force_load,$<TARGET_FILE:EcoEntryStatic>"
             "-Wl,-force_load,$<TARGET_FILE:ElmKernel_Utils>"
             "-Wl,-force_load,$<TARGET_FILE:EcoNativeDriverStatic>"
+            "-Wl,-force_load,$<TARGET_FILE:EcoJitRunnerStatic>"
             # Same targets listed bare — propagates INTERFACE_LINK_LIBRARIES.
             EcoEntryStatic
             ElmKernel_Utils
             EcoNativeDriverStatic
+            EcoJitRunnerStatic
             # Regular archives — pulled by undefined-symbol resolution AND
             # bring their own INTERFACE deps through CMake.
             EcoRuntimeStatic
@@ -979,13 +982,15 @@ function(eco_apply_unified_link target)
             /INCREMENTAL:NO
             "/WHOLEARCHIVE:$<TARGET_FILE:EcoEntryStatic>"
             "/WHOLEARCHIVE:$<TARGET_FILE:ElmKernel_Utils>"
-            "/WHOLEARCHIVE:$<TARGET_FILE:EcoNativeDriverStatic>")
+            "/WHOLEARCHIVE:$<TARGET_FILE:EcoNativeDriverStatic>"
+            "/WHOLEARCHIVE:$<TARGET_FILE:EcoJitRunnerStatic>")
         target_link_libraries(${target} PRIVATE
             # Bare targets propagate INTERFACE_LINK_LIBRARIES; the
             # /WHOLEARCHIVE: directives above carry the force-load semantics.
             EcoEntryStatic
             ElmKernel_Utils
             EcoNativeDriverStatic
+            EcoJitRunnerStatic
             EcoRuntimeStatic
             ElmKernel_Basics ElmKernel_Bitwise ElmKernel_Char ElmKernel_String
             ElmKernel_List ElmKernel_JsArray ElmKernel_Debug ElmKernel_Scheduler
@@ -1007,12 +1012,36 @@ function(eco_apply_unified_link target)
 
     if(ECO_LINK_WITH_BFD)
         target_link_options(${target} PRIVATE -fuse-ld=bfd)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ECO_STATIC_MUSL)
+        # Absolute stackmap function addresses need loader relocations in PIE,
+        # exactly as BFD's DT_TEXTREL output. Do not weaken stackmap retention.
+        target_link_options(${target} PRIVATE "-fuse-ld=${ECO_SYSTEM_LD}" -Wl,-z,notext)
     endif()
 
     if(ECO_STATIC AND NOT ECO_STATIC_MUSL)
         target_link_options(${target} PRIVATE
             -static-libstdc++ -static-libgcc
             -Wl,--allow-multiple-definition)
+    endif()
+
+    # `eco run` JIT-compiles the user's program inside eco and resolves its
+    # kernel calls with a DynamicLibrarySearchGenerator on the eco process
+    # (runtime/src/jit/EcoJIT.cpp). A Mach-O executable exports its globals,
+    # but a glibc ELF one does not, so the glibc eco exports the kernel
+    # symbols explicitly, and whole-archives the kernel libraries so that
+    # kernels the compiler itself never calls are in eco too. The static musl
+    # eco has no dynamic symbol table to search, so `eco run` there would need
+    # the symbols registered with the JIT instead.
+    if(NOT ECO_STATIC_MUSL)
+        target_link_options(${target} PRIVATE
+            "LINKER:--export-dynamic-symbol=Elm_Kernel_*"
+            "LINKER:--export-dynamic-symbol=Eco_Kernel_*"
+            "LINKER:--export-dynamic-symbol=Eco_System_*")
+        set(_eco_kernel_whole "-Wl,--whole-archive")
+        set(_eco_kernel_whole_end "-Wl,--no-whole-archive")
+    else()
+        set(_eco_kernel_whole "")
+        set(_eco_kernel_whole_end "")
     endif()
 
     target_link_libraries(${target} PRIVATE
@@ -1022,6 +1051,7 @@ function(eco_apply_unified_link target)
         "-Wl,--whole-archive"
         ElmKernel_Utils
         "-Wl,--no-whole-archive"
+        ${_eco_kernel_whole}
         ElmKernel_Basics ElmKernel_Bitwise ElmKernel_Char ElmKernel_String
         ElmKernel_List ElmKernel_JsArray ElmKernel_Debug ElmKernel_Scheduler
         ElmKernel_Platform ElmKernel_Process ElmKernel_VirtualDom ElmKernel_Json
@@ -1031,6 +1061,7 @@ function(eco_apply_unified_link target)
         EcoKernel_MVar EcoKernel_Hash EcoKernel_NativeDriver EcoKernel_GC
         EcoKernel_Crash
         ${_eco_system_libs}
+        ${_eco_kernel_whole_end}
         # --whole-archive forces every object in EcoNativeDriverStatic into
         # the link so the strong eco_native_lower_and_link overrides the weak
         # stub in EcoEntryStatic. Required for lld (ECO_STATIC_MUSL preset),
@@ -1039,6 +1070,7 @@ function(eco_apply_unified_link target)
         # over weak from later archives in the group, but that's not portable.
         "-Wl,--whole-archive"
         EcoNativeDriverStatic
+        EcoJitRunnerStatic
         "-Wl,--no-whole-archive"
         "-Wl,--end-group"
         pthread m
@@ -1241,3 +1273,64 @@ endif() # NOT ECO_FRONTEND_ONLY (Stages 6-9)
 set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES
     "${BUILD_KERNEL_DIR}/eco-stuff"
 )
+
+# Keep native-policy regressions in the full gate without duplicating its build.
+function(eco_register_native_contract_gates)
+    if(TARGET full AND TARGET run-unit-plan-test)
+        add_dependencies(full run-unit-plan-test)
+    endif()
+    if(TARGET check AND TARGET run-unit-plan-test)
+        add_dependencies(check run-unit-plan-test)
+    endif()
+    if(TARGET full AND TARGET run-artifact-cache-test)
+        add_dependencies(full run-artifact-cache-test)
+    endif()
+    if(TARGET check AND TARGET run-artifact-cache-test)
+        add_dependencies(check run-artifact-cache-test)
+    endif()
+    if(TARGET full AND TARGET run-native-options-tests)
+        add_dependencies(full run-native-options-tests)
+    endif()
+    if(TARGET full AND TARGET run-jit-contract-tests)
+        add_dependencies(full run-jit-contract-tests)
+    endif()
+endfunction()
+cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL eco_register_native_contract_gates)
+
+# Package 4's behavioral runtime seam checks do not initialize an Elm heap.
+if(EXISTS "${CMAKE_SOURCE_DIR}/test/jit/runtime_contract_test.py")
+    add_custom_target(run-jit-contract-tests
+        COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/jit/runtime_contract_test.py
+        COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/jit/dispatch_runtime_test.py
+        COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/jit/backend_policy_test.py
+        COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/jit/system_args_test.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL)
+    add_custom_target(run-jit-native-contract-tests
+        COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/jit/run_runtime_test.py ${BUILD_KERNEL_DIR}/bin/eco
+        DEPENDS eco
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL)
+endif()
+
+# Real configured bridge and source-cache isolation tests run after the full native bootstrap.
+add_custom_target(run-native-policy-integration-tests
+    COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/codegen/native_options_guest_test.py
+        --eco ${BUILD_KERNEL_DIR}/bin/eco --source-root ${CMAKE_SOURCE_DIR}
+        --evidence ${CMAKE_BINARY_DIR}/test/native-policy-guest
+    COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/codegen/native_cache_policy_test.py
+        --eco ${BUILD_KERNEL_DIR}/bin/eco --source-root ${CMAKE_SOURCE_DIR}
+        --evidence ${CMAKE_BINARY_DIR}/test/native-cache-policy
+    DEPENDS eco
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    USES_TERMINAL)
+
+# Bootstrap object-cache parity must exercise both a genuine cold miss and warm hit.
+if(UNIX AND TARGET eco-boot-native)
+    add_custom_target(run-native-cache-parity-tests
+        COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/codegen/native_cache_parity_test.py
+            --build-dir ${CMAKE_BINARY_DIR} --boot $<TARGET_FILE:eco-boot-native>
+        DEPENDS eco
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL)
+endif()

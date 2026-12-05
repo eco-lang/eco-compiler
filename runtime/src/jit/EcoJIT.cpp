@@ -476,15 +476,18 @@ Expected<void (*)(void **)> EcoJIT::lookupPacked(StringRef name) const {
     return reinterpret_cast<void (*)(void **)>(result.get());
 }
 
-void EcoJIT::initialize() {
+Error EcoJIT::initialize() {
     if (isInitialized_)
-        return;
-    cantFail(jit_->initialize(jit_->getMainJITDylib()));
+        return Error::success();
+    if (Error err = jit_->initialize(jit_->getMainJITDylib()))
+        return err;
     isInitialized_ = true;
+    return Error::success();
 }
 
 Error EcoJIT::invokePacked(StringRef name, MutableArrayRef<void *> args) {
-    initialize();
+    if (Error err = initialize())
+        return err;
     auto expectedFPtr = lookupPacked(name);
     if (!expectedFPtr)
         return expectedFPtr.takeError();

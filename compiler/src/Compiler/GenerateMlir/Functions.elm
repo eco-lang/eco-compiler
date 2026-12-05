@@ -6,8 +6,8 @@ MLIR `func.func` ops, and this module is where each of them is built.
 A _node_ is one specialization of a top-level definition: a function or value,
 a tail-recursive function, a constructor, an enum constructor, an extern, an
 effect-manager leaf or a port. `generateNode` turns one node into its function
-ops. A node's name is `<Module>_<name>_$_<specId>` (`accessor_<field>_$_<specId>`
-for a record accessor), so a reference to a specialization can be named from its SpecId alone. A worker
+ops. A node's external name is the collision-checked hash of its immutable creation
+provenance. Dense SpecIds are only lookup handles in the context's stable map. A worker
 function appends `$sret` or `$psplit` to that name, and a `$hashed` worker
 (`Compiler.GenerateMlir.HashedSpine`) appends `$hashed`.
 `generateNode` clears `varMappings`, `sretTailLayout` and
@@ -47,7 +47,6 @@ import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.Expr as Expr
 import Compiler.GenerateMlir.HashedSpine as HashedSpine
 import Compiler.GenerateMlir.LogicalTypes as LogicalTypes
-import Compiler.GenerateMlir.Names as Names
 import Compiler.GenerateMlir.Ops as Ops
 import Compiler.GenerateMlir.TailRec as TailRec
 import Compiler.GenerateMlir.Types as Types
@@ -59,6 +58,7 @@ import Compiler.GenerateMlir.Patterns as Patterns
 import Compiler.IR.Canonical as Can
 import Compiler.IR.DecisionTree.Test as Test
 import Compiler.MonoOpt.ListTemplate as ListTemplate
+import Compiler.StableIdentity as StableIdentity
 import Dict
 import Hash
 import Kv
@@ -114,7 +114,7 @@ generateMainEntry ctx ports flagsDecoder managers mainInfo =
 
                 mainFuncName : String
                 mainFuncName =
-                    specIdToFuncName ctx.registry mainSpecId
+                    specIdToFuncName ctx mainSpecId
 
                 ( ctx2, callOp ) =
                     Ops.ecoCallNamed ctx1 callVar mainFuncName [] Types.ecoValue
@@ -157,9 +157,9 @@ flags decoder, a call to its thunk and to
 `Elm_Kernel_Platform_registerFlagsDecoder` with the decoder. Then, for each port
 in order, a call to `Elm_Kernel_Platform_registerIncomingBytesPort` or
 `Elm_Kernel_Platform_registerOutgoingBytesPort` with the name for a bytes port
-(PORT_008), to `Elm_Kernel_Platform_registerIncomingPort` with the port's name
+(PORT\_008), to `Elm_Kernel_Platform_registerIncomingPort` with the port's name
 and decoder (obtained by calling the decoder thunk named by `decoderSpecId`)
-and payload descriptor (`PortRegistration.schema`, PORT_009) for any other
+and payload descriptor (`PortRegistration.schema`, PORT\_009) for any other
 incoming port that has a decoder, and to
 `Elm_Kernel_Platform_registerOutgoingPort` with the name for any other port.
 
@@ -240,7 +240,7 @@ generateRegisterPorts ctx0 ports flagsDecoder managers =
                             ( c2, decoderCallOp ) =
                                 Ops.ecoCallNamed c1
                                     decoderVar
-                                    (specIdToFuncName c1.registry decoderSpecId)
+                                    (specIdToFuncName c1 decoderSpecId)
                                     []
                                     Types.ecoValue
 
@@ -275,7 +275,7 @@ generateRegisterPorts ctx0 ports flagsDecoder managers =
                                     ( c4, decoderCallOp ) =
                                         Ops.ecoCallNamed c3
                                             decoderVar
-                                            (specIdToFuncName c3.registry decoderSpecId)
+                                            (specIdToFuncName c3 decoderSpecId)
                                             []
                                             Types.ecoValue
 
@@ -436,10 +436,10 @@ generateNode ctx specId node =
     let
         funcName : String
         funcName =
-            specIdToFuncName ctx.registry specId
+            specIdToFuncName ctx specId
 
         ( nodeOps, nodeCtx ) =
-            generateNodeInner { ctx | currentFuncName = funcName }
+            generateNodeInner { ctx | currentFuncName = funcName, currentOwnerName = funcName, nextPrivateOrdinal = 0 }
                 funcName
                 specId
                 node
@@ -477,7 +477,7 @@ generateNode ctx specId node =
         cleanCtx =
             { dirtyCtx | varMappings = Dict.empty, sretTailLayout = Nothing, splitAggParams = Dict.empty }
     in
-    ( finalOps, cleanCtx )
+    ( List.map (StableIdentity.stamp (Ctx.identityForSpec ctx specId)) finalOps, cleanCtx )
 
 
 {-| Builds the `$hashed` worker of the function `funcName` (`node`), which
@@ -599,18 +599,11 @@ generateNodeInner ctx funcName specId node =
             generateDefine ctx funcName False expr monoType Nothing Nothing
 
 
-{-| Returns the function name of the specialization `specId`:
-`<Module>_<name>_$_<specId>` for a global and `accessor_<field>_$_<specId>` for
-a record accessor. An id missing from `registry` crashes (`Registry.keyOf`).
+{-| Looks up the stable external name, without hashing at the call site.
 -}
-specIdToFuncName : Mono.SpecializationRegistry -> Mono.SpecId -> String
-specIdToFuncName registry specId =
-    case Registry.keyOf specId registry of
-        ( Mono.Global home name, _ ) ->
-            Names.canonicalToMLIRName home ++ "_" ++ Names.sanitizeName name ++ "_$_" ++ String.fromInt specId
-
-        ( Mono.Accessor fieldName, _ ) ->
-            "accessor_" ++ Names.sanitizeName fieldName ++ "_$_" ++ String.fromInt specId
+specIdToFuncName : Ctx.Context -> Mono.SpecId -> String
+specIdToFuncName ctx specId =
+    (Ctx.identityForSpec ctx specId).symbol
 
 
 {-| Returns `op` with the `eco.shadow_roots` attribute. It is applied to the
@@ -869,10 +862,10 @@ generateListTemplateBody ctx funcName info params monoType =
                     )
 
                 Just (Mono.CallbackSpec calleeSpecId) ->
-                    ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx.registry calleeSpecId) ) ], [] )
+                    ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx calleeSpecId) ) ], [] )
 
                 Just (Mono.CallbackPap calleeSpecId bound) ->
-                    ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx.registry calleeSpecId) ) ], List.map Types.monoTypeToAbi bound )
+                    ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx calleeSpecId) ) ], List.map Types.monoTypeToAbi bound )
 
                 Nothing ->
                     ( [], [] )
@@ -1456,6 +1449,7 @@ generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType ps
                 shimOp
     in
     ( [ workerOp, shimWithLogical ], { ctxS4 | splitAggParams = ctx.splitAggParams } )
+
 
 
 -- ====== GENERATE TAIL FUNC ======

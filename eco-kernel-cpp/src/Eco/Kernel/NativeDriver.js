@@ -23,3 +23,10 @@ var _NativeDriver_lowerAndLinkBytes = F2(function (bytes, outputPath) {
             'Eco.NativeDriver.lowerAndLinkBytes is not available in the JS bootstrap'));
     });
 });
+
+var _NativeDriver_lowerAndLinkConfigured = F4(function (optionsJson, mlirPath, outputPath, rootModule) {
+    return __Scheduler_binding(function (callback) {
+        callback(__Scheduler_fail(
+            'Eco.NativeDriver.lowerAndLinkConfigured is not available in the JS bootstrap'));
+    });
+});

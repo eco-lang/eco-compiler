@@ -46,6 +46,7 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono exposing (MonoExpr(..))
+import Compiler.IR.Mono.Registry as IdentityRegistry
 import Compiler.MonoOpt.Cse as Cse
 import Data.BitSet as BitSet
 import Dict
@@ -263,6 +264,8 @@ graphOf body =
             , mapping = Mono.specKeyMapEmpty
             , reverseMapping = Array.fromList [ Just ( Mono.Global home "f", bodyTy ) ]
             , countByGlobal = Kv.empty
+            , creationKeys = Array.empty
+            , identityTables = IdentityRegistry.emptyRegistry.identityTables
             }
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = 1

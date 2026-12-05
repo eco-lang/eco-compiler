@@ -580,6 +580,8 @@ type alias LssMemberTable =
     , familyOf : Kv Int Int
     , families : Kv FamilyKey Int
     , familyCount : Int
+    , identityTables : Mono.IdentityTables
+    , captureProvenance : Kv MemberKey Mono.IdentityProvenance
     }
 
 
@@ -652,14 +654,60 @@ putAliasVerdict key v s =
 -}
 emptyMemberTable : LssMemberTable
 emptyMemberTable =
-    { byKey = Kv.empty, sources = Kv.empty, lambdaQualified = Kv.empty, muTied = CoreDict.empty, provisionalStandalone = Kv.empty, specWidenedKeys = Array.empty, rootLamOf = Kv.empty, firstMint = Kv.empty, familyOf = Kv.empty, families = Kv.empty, familyCount = 0 }
+    { byKey = Kv.empty, sources = Kv.empty, lambdaQualified = Kv.empty, muTied = CoreDict.empty, provisionalStandalone = Kv.empty, specWidenedKeys = Array.empty, rootLamOf = Kv.empty, firstMint = Kv.empty, familyOf = Kv.empty, families = Kv.empty, familyCount = 0, identityTables = Registry.emptyRegistry.identityTables, captureProvenance = Kv.empty }
 
 
 {-| Adds a key and its member id to the interning table.
 -}
 insertMemberKey : MemberKey -> Int -> LssMemberTable -> LssMemberTable
 insertMemberKey key mid t =
-    { t | byKey = Kv.insert key mid t.byKey }
+    let
+        tables =
+            t.identityTables
+
+        global (TOpt.Global home name) =
+            Mono.IdentityGlobal (Mono.Global home name)
+
+        qualifier q =
+            case q of
+                QualType tipe ->
+                    Mono.IdentityType (Hash.value tipe)
+
+                QualSpecId sid ->
+                    Mono.IdentitySpec sid
+
+        family (FamilyKey raw q tag) =
+            Mono.IdentityParts [ Mono.IdentityAtom "family", Mono.IdentitySource raw, qualifier q, instanceIdentity tables tag ]
+
+        provenance =
+            case key of
+                KeyGlobal g ->
+                    Mono.IdentityParts [ Mono.IdentityAtom "global-member", global g ]
+
+                KeyCtor g ->
+                    Mono.IdentityParts [ Mono.IdentityAtom "ctor-member", global g ]
+
+                KeyGround g q ->
+                    Mono.IdentityParts [ Mono.IdentityAtom "ground-member", global g, qualifier q ]
+
+                KeyKernel home name ->
+                    Mono.IdentityParts [ Mono.IdentityAtom "kernel", Mono.IdentityAtom home, Mono.IdentityAtom name ]
+
+                KeyAccessor field ->
+                    Mono.IdentityGlobal (Mono.Accessor field)
+
+                KeyPap g count ->
+                    Mono.IdentityParts [ Mono.IdentityAtom "pap", global g, Mono.IdentityAtom (String.fromInt count) ]
+
+                KeyLambda f _ ->
+                    case Kv.get key t.captureProvenance of
+                        Just captures ->
+                            Mono.IdentityParts [ family f, captures ]
+
+                        Nothing ->
+                            Crash.crash "Missing typed lambda capture provenance"
+    in
+    { t | byKey = Kv.insert key mid t.byKey, identityTables = { tables | members = CoreDict.insert mid provenance tables.members } }
 
 
 {-| Records that a member id stands for a global, replacing any earlier source.
@@ -673,8 +721,15 @@ insertMemberGlobal mid g t =
 source.
 -}
 insertMemberKernel : Int -> ( String, String, String ) -> LssMemberTable -> LssMemberTable
-insertMemberKernel mid k t =
-    { t | sources = Kv.insert mid (SourceKernel k) t.sources }
+insertMemberKernel mid (( prefix, home, name ) as k) t =
+    let
+        tables =
+            t.identityTables
+
+        provenance =
+            Mono.IdentityParts [ Mono.IdentityAtom "kernel", Mono.IdentityAtom prefix, Mono.IdentityAtom home, Mono.IdentityAtom name ]
+    in
+    { t | sources = Kv.insert mid (SourceKernel k) t.sources, identityTables = { tables | members = CoreDict.insert mid provenance tables.members } }
 
 
 {-| Marks a member id as a provisional member of the given global.
@@ -746,8 +801,8 @@ the instance gets the shared tag and `instCapped` is counted. So a cap of `k`
 gives at most `k` distinct tags per level, and a cap of 1 tags nothing.
 
 -}
-localInstanceTagFor : Int -> S -> ( Int, S )
-localInstanceTagFor ord s =
+localInstanceTagFor : String -> Mono.MonoType -> Int -> S -> ( Int, S )
+localInstanceTagFor localName instanceType ord s =
     let
         cfg =
             s.env.lss.stamp
@@ -767,13 +822,52 @@ localInstanceTagFor ord s =
         ( outer, s )
 
     else if ord == 0 then
-        ( sharedTag, s )
+        ( sharedTag, rememberIdentityInstance sharedTag outer localName Nothing s )
 
     else if cfg.maxInstances > 0 && ord >= cfg.maxInstances then
-        ( sharedTag, bumpInstanceQual (\lq -> { lq | instCapped = lq.instCapped + 1 }) s )
+        ( sharedTag, rememberIdentityInstance sharedTag outer localName Nothing (bumpInstanceQual (\lq -> { lq | instCapped = lq.instCapped + 1 }) s) )
 
     else
-        ( mixTag outer ord, s )
+        ( mixTag outer ord, rememberIdentityInstance (mixTag outer ord) outer localName (Just instanceType) s )
+
+
+{-| Captures a local instance path without exposing the solver's mixed tag.
+-}
+rememberIdentityInstance : Int -> Int -> String -> Maybe Mono.MonoType -> S -> S
+rememberIdentityInstance tag outer localName instanceType s =
+    if tag == 0 then
+        s
+
+    else
+        let
+            table =
+                s.lssMemberTable
+
+            tables =
+                table.identityTables
+
+            provenance =
+                Mono.IdentityParts [ instanceIdentity tables outer, Mono.IdentityAtom localName, Maybe.map Mono.IdentityType instanceType |> Maybe.withDefault (Mono.IdentityAtom "shared-instance") ]
+        in
+        { s | lssMemberTable = { table | identityTables = { tables | instances = CoreDict.insert tag provenance tables.instances } } }
+
+
+{-| Copies the active instance path when a family is created. Mixed integer tags
+are reused in independent source scopes, so retained provenance never refers
+back to that mutable lookup table.
+-}
+instanceIdentity : Mono.IdentityTables -> Int -> Mono.IdentityProvenance
+instanceIdentity tables tag =
+    if tag == 0 then
+        Mono.IdentityAtom "instance-root"
+
+    else
+        case CoreDict.get tag tables.instances of
+            Just path ->
+                path
+
+            Nothing ->
+                Crash.crash "Missing active local instance provenance"
 
 
 {-| Applies `f` to the `layoutQual` census counters.
@@ -1006,13 +1100,56 @@ mintKeyFor raw instTag specId s0 =
         Nothing ->
             case captureSigFor raw s0 of
                 ( sig, s1 ) ->
+                    let
+                        table =
+                            s1.lssMemberTable
+
+                        pairs =
+                            captureEntries (Maybe.withDefault [] (Array.get raw s1.env.lambdaFreeLocals |> Maybe.andThen identity)) s1 |> Tuple.first
+
+                        member m =
+                            case Kv.get m table.familyOf of
+                                Just fam ->
+                                    Mono.IdentityFamily fam
+
+                                Nothing ->
+                                    Mono.IdentityMember m
+
+                        anno a =
+                            case a of
+                                Mono.LSet ms ->
+                                    Mono.IdentityParts [ Mono.IdentityAtom "set", Mono.IdentitySet (List.map member ms) ]
+
+                                Mono.LPartial ms ->
+                                    Mono.IdentityParts [ Mono.IdentityAtom "partial", Mono.IdentitySet (List.map member ms) ]
+
+                                _ ->
+                                    Mono.IdentityAtom "unknown"
+
+                        captures =
+                            Mono.IdentityParts
+                                (List.filterMap
+                                    (\( name, tipe ) ->
+                                        case Mono.arrowAnnosInOrder tipe of
+                                            [] ->
+                                                Nothing
+
+                                            annos ->
+                                                Just (Mono.IdentityParts (Mono.IdentityAtom name :: List.map anno annos))
+                                    )
+                                    pairs
+                                )
+
+                        s2 =
+                            { s1 | lssMemberTable = { table | captureProvenance = Kv.insert (withCaptureSig familyKey sig) captures table.captureProvenance } }
+                    in
                     ( { key = withCaptureSig familyKey sig
                       , familyKey = familyKey
                       , isFallback = isFallback
                       , foldedTo = Nothing
                       , sig = sig
                       }
-                    , s1
+                    , s2
                     )
 
 
@@ -1051,8 +1188,33 @@ recordFirstMint mk qrk specId ( mid, s ) =
                                 , familyOf = Kv.insert mid fam table1.familyOf
                             }
 
+        (FamilyKey raw qualifier tag) =
+            mk.familyKey
+
+        tables =
+            table2.identityTables
+
+        qualifierProvenance =
+            case qualifier of
+                QualType tipe ->
+                    Mono.IdentityType (Hash.value tipe)
+
+                QualSpecId sid ->
+                    Mono.IdentitySpec sid
+
+        table3 =
+            case Kv.get mid table2.familyOf of
+                Just fam ->
+                    if CoreDict.member fam tables.families then
+                        table2
+                    else
+                        { table2 | identityTables = { tables | families = CoreDict.insert fam (Mono.IdentityParts [ Mono.IdentityAtom "family", Mono.IdentitySource raw, qualifierProvenance, instanceIdentity tables tag ]) tables.families } }
+
+                Nothing ->
+                    table2
+
         s1 =
-            { s | lssMemberTable = table2 }
+            { s | lssMemberTable = table3 }
     in
     if mk.sig == "" then
         ( mid, s1 )
@@ -1331,30 +1493,30 @@ mintLayoutQualified key raw instTag specId isFallback isTieBypass s0 =
                                     { lq
                                         | mints = lq.mints + 1
                                         , shared = lq.shared + sharedInc
-                                    , fallback =
-                                        lq.fallback
-                                            + (if isFallback then
-                                                1
+                                        , fallback =
+                                            lq.fallback
+                                                + (if isFallback then
+                                                    1
 
-                                               else
-                                                0
-                                              )
-                                    , tieBypass =
-                                        lq.tieBypass
-                                            + (if isTieBypass then
-                                                1
+                                                   else
+                                                    0
+                                                  )
+                                        , tieBypass =
+                                            lq.tieBypass
+                                                + (if isTieBypass then
+                                                    1
 
-                                               else
-                                                0
-                                              )
-                                    , instApplied =
-                                        lq.instApplied
-                                            + (if instTag /= 0 then
-                                                1
+                                                   else
+                                                    0
+                                                  )
+                                        , instApplied =
+                                            lq.instApplied
+                                                + (if instTag /= 0 then
+                                                    1
 
-                                               else
-                                                0
-                                              )
+                                                   else
+                                                    0
+                                                  )
                                     }
                             }
                     }

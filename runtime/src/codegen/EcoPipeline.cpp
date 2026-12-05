@@ -90,12 +90,14 @@ void buildEcoToEcoPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     if (verifyAfterPAPSimplifyEnabled())
         pm.addPass(std::make_unique<VerifyAfterPAPSimplifyPass>());
 
-    // After EcoPAPSimplify, so compares made through closures are already
-    // direct calls; before UndefinedFunction, which checks the
-    // Elm_Kernel_Utils_cmp3 declaration this pass may insert.
-    pm.addPass(eco::createEcoCompareCaseRewritePass());
-    // Also declares the runtime functions it calls, so also before UndefinedFunction.
-    pm.addPass(eco::createEcoUnconsFusionPass());
+    if (opts.optLevel > 0) {
+        // After EcoPAPSimplify, so compares made through closures are already
+        // direct calls; before UndefinedFunction, which checks the
+        // Elm_Kernel_Utils_cmp3 declaration this pass may insert.
+        pm.addPass(eco::createEcoCompareCaseRewritePass());
+        // Also declares the runtime functions it calls, so also before UndefinedFunction.
+        pm.addPass(eco::createEcoUnconsFusionPass());
+    }
 
     pm.addPass(eco::createUndefinedFunctionPass());
 }
@@ -148,7 +150,7 @@ void buildEcoToOptPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     // in this slot, and nowhere after it, because EcoGCPrepare strips the
     // attribute. EcoFoldProject is a module pass that folds functions in
     // parallel chunks itself.
-    if (ecoFoldProjectEnabled())
+    if (opts.optLevel > 0 && ecoFoldProjectEnabled())
         pm.addPass(eco::createEcoFoldProjectPass());
     if (ecoMlirCseEnabled())
         pm.addNestedPass<func::FuncOp>(createCSEPass());
@@ -173,7 +175,8 @@ void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     // and after EcoGCPrepare, so the per-step ops it adds are not grouped
     // with allocations; before the SCF tail conversions, because it rewrites
     // scf.while loops.
-    pm.addPass(eco::createEcoListCursorPass());
+    if (opts.optLevel > 0)
+        pm.addPass(eco::createEcoListCursorPass());
 #ifdef ECO_LOWERING_VALIDATION
     // Reads the eco.boxed_slot attribute EcoToLLVM puts on boxed-slot
     // stores, so it runs before any pass that might drop unknown attributes

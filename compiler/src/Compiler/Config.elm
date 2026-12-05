@@ -58,6 +58,7 @@ order swap their values and still compile.
 -}
 
 import Compiler.Json.Decode as D
+import Json.Decode as JsonDecode
 
 
 {-| The complete set of settings a build runs with.
@@ -171,7 +172,7 @@ with its index (`Compiler.MonoOpt.TaggedUnions`,
 plans/constructor-representation-followups.md F1).
 
 `validate` (`ECO_VALIDATE_REPR=1`, also on under `mono.validate`) checks the
-graph after the passes: MONO_031 and the representation-meets check of
+graph after the passes: MONO\_031 and the representation-meets check of
 `Compiler.Monomorphize.ValidateRepresentation`. It changes no output and has
 no token.
 
@@ -586,25 +587,41 @@ type alias LogicalTypesConfig =
 machine code and links the binary (`Eco.NativeDriver.lowerAndLink`, and
 `EcoNativeOptions` in `runtime/src/codegen/EcoNativeDriver.h`). They apply only
 to native output, and none has a token in `hash`: they change no MLIR, and the
-binary is rebuilt on every build.
+native output is regenerated on every build.
 
 `optLevel` is the LLVM optimization level, 0 to 3, for both the IR pipeline
-and the code generator; `clamp` keeps it in range. At 0 the program is not
+and the code generator; -1 (the default) selects O0 for dev/debug and O2 for
+optimized builds. `clamp` preserves -1 and keeps explicit levels in range. At 0 the program is not
 split into partitions, and nothing is optimized.
 
-`splitCodegen` is the number of partitions the program is split into and
-lowered in parallel: 0 chooses one per core, capped at one per 2000 functions,
-1 splits nothing, and any other count is used as given, up to one partition per
-function. A program with fewer than 4000 functions is never split. `clamp`
-makes a negative count 0.
+`splitCodegen` requests parallel lowering workers: 0 chooses automatically,
+1 keeps the whole-module path, and any other count sets worker parallelism.
+Module-aligned unit membership and object count are independent of worker count.
+`splitMinFunctions` defaults to 256. `clamp` makes negative counts 0.
 
 `parallelOpt` is how a split program is optimized; see `ParallelOpt`.
+
+`cacheEnabled`, `cacheDirectory` (empty selects the per-user default), and
+`cacheMaxBytes` (1 GiB by default) control native object-cache storage only.
+`splitLpt` opts into LPT partition scheduling instead of stable module ownership.
+`splitKeepLeafCapCopies` retains leaf cap copies; `splitImportLeafMaxOps` and
+`splitSoloInlineThreshold` bound leaf imports and solo inlining. `darwinUseClang`
+selects the clang linker driver on Darwin instead of the direct linker.
 
 -}
 type alias NativeConfig =
     { optLevel : Int
     , splitCodegen : Int
     , parallelOpt : ParallelOpt
+    , cacheEnabled : Bool
+    , cacheMaxBytes : Int
+    , cacheDirectory : String
+    , splitMinFunctions : Int
+    , splitKeepLeafCapCopies : Bool
+    , splitImportLeafMaxOps : Int
+    , splitSoloInlineThreshold : Int
+    , splitLpt : Bool
+    , darwinUseClang : Bool
     }
 
 
@@ -622,14 +639,23 @@ type ParallelOpt
     | ParallelCgu
 
 
-{-| The native settings of `default`: the backend's own defaults, `-O2`, the
-partition count chosen automatically, and `ParallelCgu`.
+{-| The native settings of `default`: automatic optimization level, automatic
+partition count, `ParallelCgu`, enabled object caching (1 GiB), disabled LPT scheduling, retained leaf cap copies, and direct Darwin linking.
 -}
 defaultNative : NativeConfig
 defaultNative =
-    { optLevel = 2
+    { optLevel = -1
     , splitCodegen = 0
     , parallelOpt = ParallelCgu
+    , cacheEnabled = True
+    , cacheMaxBytes = 1073741824
+    , cacheDirectory = ""
+    , splitMinFunctions = 256
+    , splitKeepLeafCapCopies = True
+    , splitImportLeafMaxOps = 128
+    , splitSoloInlineThreshold = 15225
+    , splitLpt = False
+    , darwinUseClang = False
     }
 
 
@@ -818,15 +844,64 @@ default. It does not check the ranges of the numbers; `clamp` does.
 nativeDecoder : D.Decoder x NativeConfig
 nativeDecoder =
     D.pure
-        (\optLevel splitCodegen parallelOpt ->
+        (\optLevel splitCodegen parallelOpt cacheEnabled cacheMaxBytes cacheDirectory splitMinFunctions splitKeepLeafCapCopies splitImportLeafMaxOps splitSoloInlineThreshold splitLpt darwinUseClang ->
             { optLevel = optLevel
             , splitCodegen = splitCodegen
             , parallelOpt = Maybe.withDefault default.native.parallelOpt parallelOpt
+            , cacheEnabled = cacheEnabled
+            , cacheMaxBytes = cacheMaxBytes
+            , cacheDirectory = cacheDirectory
+            , splitMinFunctions = splitMinFunctions
+            , splitKeepLeafCapCopies = splitKeepLeafCapCopies
+            , splitImportLeafMaxOps = splitImportLeafMaxOps
+            , splitSoloInlineThreshold = splitSoloInlineThreshold
+            , splitLpt = splitLpt
+            , darwinUseClang = darwinUseClang
             }
         )
-        |> D.apply (D.optionalField "optLevel" D.int default.native.optLevel)
+        |> D.apply (D.optionalField "optLevel" nativeOptLevelDecoder default.native.optLevel)
         |> D.apply (D.optionalField "splitCodegen" D.int default.native.splitCodegen)
         |> D.apply (D.optionalField "parallelOpt" (D.map parallelOptFromString D.string) Nothing)
+        |> D.apply (D.optionalField "cacheEnabled" D.bool default.native.cacheEnabled)
+        |> D.apply (D.optionalField "cacheMaxBytes" D.int default.native.cacheMaxBytes)
+        |> D.apply (D.optionalField "cacheDirectory" nativePathDecoder default.native.cacheDirectory)
+        |> D.apply (D.optionalField "splitMinFunctions" D.int default.native.splitMinFunctions)
+        |> D.apply (D.optionalField "splitKeepLeafCapCopies" D.bool default.native.splitKeepLeafCapCopies)
+        |> D.apply (D.optionalField "splitImportLeafMaxOps" D.int default.native.splitImportLeafMaxOps)
+        |> D.apply (D.optionalField "splitSoloInlineThreshold" D.int default.native.splitSoloInlineThreshold)
+        |> D.apply (D.optionalField "splitLpt" D.bool default.native.splitLpt)
+        |> D.apply (D.optionalField "darwinUseClang" D.bool default.native.darwinUseClang)
+
+
+{-| Accept explicit numeric levels or the automatic mode spelling. Unknown strings
+fail decoding rather than silently discarding a mistyped optimization setting.
+-}
+nativeOptLevelDecoder : D.Decoder x Int
+nativeOptLevelDecoder =
+    D.oneOf D.int
+        [ D.string
+            |> D.andThen
+                (\word ->
+                    if String.toLower (String.trim word) == "auto" then
+                        D.pure -1
+
+                    else
+                        D.int
+                )
+        ]
+
+
+{-| The compiler JSON decoder preserves string escapes. Paths are host strings,
+so decode their JSON escapes once before transporting them back to the driver.
+-}
+nativePathDecoder : D.Decoder x String
+nativePathDecoder =
+    D.map
+        (\raw ->
+            JsonDecode.decodeString JsonDecode.string ("\"" ++ raw ++ "\"")
+                |> Result.withDefault raw
+        )
+        D.string
 
 
 {-| A decoder for the `repr` object, each key falling back to `default`.
@@ -1074,7 +1149,7 @@ monoEngineFromString s =
 together with a warning for each setting it changed.
 
 `logicalTypes.customMaxFields` is brought within 1 to 24, `native.optLevel`
-within 0 to 3, a negative `native.splitCodegen` to 0, and an `inline.whitelist`
+within 0 to 3 (preserving automatic -1), negative native counts to 0, and an `inline.whitelist`
 or `inline.blacklist` entry that `parseInlineName` rejects is dropped.
 
 -}
@@ -1126,10 +1201,26 @@ clampNative : NativeConfig -> ( NativeConfig, List String )
 clampNative native =
     let
         optLevel =
-            Basics.clamp 0 3 native.optLevel
+            if native.optLevel == -1 then
+                -1
+
+            else
+                Basics.clamp 0 3 native.optLevel
 
         splitCodegen =
             max 0 native.splitCodegen
+
+        cacheMaxBytes =
+            max 0 native.cacheMaxBytes
+
+        splitMinFunctions =
+            max 0 native.splitMinFunctions
+
+        splitImportLeafMaxOps =
+            max 0 native.splitImportLeafMaxOps
+
+        splitSoloInlineThreshold =
+            max 0 native.splitSoloInlineThreshold
 
         warn key from to =
             "eco-config.json: native."
@@ -1140,10 +1231,30 @@ clampNative native =
                 ++ String.fromInt to
                 ++ "."
     in
-    ( { native | optLevel = optLevel, splitCodegen = splitCodegen }
+    ( { native | optLevel = optLevel, splitCodegen = splitCodegen, cacheMaxBytes = cacheMaxBytes, splitMinFunctions = splitMinFunctions, splitImportLeafMaxOps = splitImportLeafMaxOps, splitSoloInlineThreshold = splitSoloInlineThreshold }
     , List.filterMap identity
         [ if optLevel /= native.optLevel then
             Just (warn "optLevel" native.optLevel optLevel)
+
+          else
+            Nothing
+        , if cacheMaxBytes /= native.cacheMaxBytes then
+            Just (warn "cacheMaxBytes" native.cacheMaxBytes cacheMaxBytes)
+
+          else
+            Nothing
+        , if splitMinFunctions /= native.splitMinFunctions then
+            Just (warn "splitMinFunctions" native.splitMinFunctions splitMinFunctions)
+
+          else
+            Nothing
+        , if splitImportLeafMaxOps /= native.splitImportLeafMaxOps then
+            Just (warn "splitImportLeafMaxOps" native.splitImportLeafMaxOps splitImportLeafMaxOps)
+
+          else
+            Nothing
+        , if splitSoloInlineThreshold /= native.splitSoloInlineThreshold then
+            Just (warn "splitSoloInlineThreshold" native.splitSoloInlineThreshold splitSoloInlineThreshold)
 
           else
             Nothing

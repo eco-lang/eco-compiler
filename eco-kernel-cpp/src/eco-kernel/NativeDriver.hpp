@@ -36,6 +36,10 @@ uint64_t lowerAndLink(int64_t optLevel, int64_t splitCodegen,
 /// Returns a Task like `lowerAndLink`, except that the MLIR is the contents of the Elm Bytes value `bytes` and no
 /// root module name is passed. Its failure message begins `Eco.NativeDriver.lowerAndLinkBytes:`. Empty Bytes (the
 /// embedded empty-Bytes constant included) fail without calling the driver.
+// A versioned policy JSON entry. Compiler errors fail; guest exit statuses succeed as Int.
+uint64_t lowerAndLinkConfigured(uint64_t optionsJson, uint64_t mlirPath,
+                                uint64_t outputPath, uint64_t rootModule);
+
 uint64_t lowerAndLinkBytes(uint64_t bytes, uint64_t outputPath);
 
 } // namespace Eco::Kernel::NativeDriver

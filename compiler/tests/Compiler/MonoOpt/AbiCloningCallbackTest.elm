@@ -234,6 +234,8 @@ run exprs =
                 { nextId = 0
                 , mapping = Mono.specKeyMapEmpty
                 , reverseMapping = Array.empty
+                , creationKeys = Array.empty
+                , identityTables = { sources = Dict.empty, members = Dict.empty, families = Dict.empty, instances = Dict.empty, lambdas = Kv.empty }
                 , countByGlobal = Kv.empty
                 }
             , ctorShapes = Mono.layoutMapEmpty

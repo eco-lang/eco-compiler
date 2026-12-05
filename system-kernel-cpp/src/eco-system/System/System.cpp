@@ -1,8 +1,8 @@
 //===- System.cpp - eco/system kernel module System (bodies) --------------===//
 //
-// The arguments are read from the operating system rather than from what `main` was given, so they are
-// the full C argv of the process wherever the program was started from: /proc/self/cmdline on Linux,
-// `_NSGetArgc`/`_NSGetArgv` on macOS and `__argc`/`__argv` on Windows. Elsewhere the list is empty.
+// A JIT guest uses the argument view installed by its entry wrapper. Other programs read the full C
+// argv from the operating system: /proc/self/cmdline on Linux, `_NSGetArgc`/`_NSGetArgv` on macOS and
+// `__argc`/`__argv` on Windows. Elsewhere the list is empty.
 //
 //===----------------------------------------------------------------------===//
 
@@ -37,6 +37,15 @@
 
 #if !defined(_WIN32) && !defined(__APPLE__)
 extern char** environ;
+#endif
+
+// Embedding hosts need not link the executable entry wrapper.
+#if defined(_WIN32)
+extern "C" int eco_runtime_get_guest_args(char ***argv);
+extern "C" int eco_system_no_guest_args(char ***) { return -1; }
+#pragma comment(linker, "/alternatename:eco_runtime_get_guest_args=eco_system_no_guest_args")
+#else
+extern "C" __attribute__((weak)) int eco_runtime_get_guest_args(char ***argv);
 #endif
 
 namespace Eco::System {
@@ -129,6 +138,20 @@ std::string applicationPath() {
 // /proc/self/cmdline gives an empty list.
 std::vector<std::string> processArgs() {
     std::vector<std::string> out;
+    char **guest_argv = nullptr;
+#if !defined(_WIN32)
+    if (eco_runtime_get_guest_args) {
+#endif
+        int guest_argc = eco_runtime_get_guest_args(&guest_argv);
+        if (guest_argc >= 0) {
+            for (int i = 0; i < guest_argc; ++i) {
+                out.emplace_back(guest_argv[i]);
+            }
+            return out;
+        }
+#if !defined(_WIN32)
+    }
+#endif
 #if defined(__APPLE__)
     int argc = *_NSGetArgc();
     char** argv = *_NSGetArgv();

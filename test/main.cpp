@@ -29,6 +29,7 @@
 #include "allocator/ReservedArrayTest.hpp"
 #include "allocator/OldGenScaleTest.hpp"
 #include "allocator/BitmapScanTest.hpp"
+#include "allocator/StackMapTest.hpp"
 #include "allocator/GCHelperTest.hpp"
 #include "allocator/P1CensusTest.hpp"
 #include "allocator/LargePtrPlacementTest.hpp"
@@ -1100,6 +1101,8 @@ int main(int argc, char* argv[]) {
     oldGenTests.add(testMmuIncludesHelperStalls);
     oldGenTests.add(testHelperPoolSurvivesFork);
     oldGenTests.add(testBitmapNextFreeCellMatchesReference);
+    oldGenTests.add(testStackMapFindsEveryRecordOfSyntheticSections);
+    oldGenTests.add(testStackMapRejectsMalformedHeaders);
     oldGenTests.add(testBitmapNextSetBitMatchesReference);
     oldGenTests.add(testBitmapVirginBlockAddressOrder);
     oldGenTests.add(testBitmapReuseDeadCellsAfterMajor);

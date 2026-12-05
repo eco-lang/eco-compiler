@@ -46,6 +46,15 @@ int eco_native_lower_and_link(const char *mlirPath, const char *outputPath,
                               const char *rootModule, int optLevel,
                               int splitCodegen, int parallelOpt);
 
+// Versioned per-job JSON options, validated once at the native boundary. version
+// must be 1. Unlike the legacy entry, a negative result denotes a compiler or
+// spawn failure; a nonnegative result is the guest exit status (zero for AOT).
+// Guest arguments are the guestArgs string array, used only with output :jit:.
+int eco_native_lower_and_link_configured(const char *optionsJson,
+                                         const char *mlirPath,
+                                         const char *outputPath,
+                                         const char *rootModule);
+
 // Lowers the `mlirLen` bytes of MLIR at `mlirBytes` and links them into a
 // native binary at `outputPath`, as `eco_native_lower_and_link` does for a
 // file, except that no root module name or settings can be given: it

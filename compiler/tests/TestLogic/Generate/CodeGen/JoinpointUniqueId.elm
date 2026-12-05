@@ -15,7 +15,7 @@ joinpoint that does appear.
 
   - for each `MonoTailFunc` node of the monomorphized graph whose body holds a
     `MonoTailCall`, when the module has a top-level `func.func` named for it
-    (`sym_name` ending in `_$_<SpecId>`, or, for a function whose result is
+    (using the explicit stable identity map, or, for a function whose result is
     promoted, its `$sret` worker, since the function so named is then a shim
     that calls the worker): that function holds no `scf.while`
     (the tail call was not lowered to a loop), or holds an `eco.jump` (the
@@ -36,6 +36,7 @@ import Array
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
+import Compiler.StableIdentity as Identity
 import Dict
 import Expect exposing (Expectation)
 import Mlir.Mlir exposing (MlirModule, MlirOp)
@@ -82,18 +83,10 @@ checkTailLoops (Mono.MonoGraph data) mlirModule =
         -- A tail function whose result is promoted is a shim named for the
         -- spec that calls its `$sret` worker, and the worker holds the loop.
         funcsBySpec =
-            funcsByName
-                |> Dict.toList
+            Identity.build data.registry |> Dict.toList
                 |> List.filterMap
-                    (\( name, op ) ->
-                        specIdOf name
-                            |> Maybe.map
-                                (\specId ->
-                                    ( specId
-                                    , Dict.get (name ++ "$sret") funcsByName |> Maybe.withDefault op
-                                    )
-                                )
-                    )
+                    (\( sid, identity ) -> Dict.get identity.symbol funcsByName
+                        |> Maybe.map (\op -> ( sid, Dict.get (identity.symbol ++ "$sret") funcsByName |> Maybe.withDefault op )))
                 |> Dict.fromList
 
         isTailRecursive body =
@@ -137,18 +130,6 @@ checkTailLoops (Mono.MonoGraph data) mlirModule =
                     _ ->
                         Nothing
             )
-
-
-{-| The SpecId after the last `_$_` of a symbol, if it is a number.
--}
-specIdOf : String -> Maybe Int
-specIdOf name =
-    case List.reverse (String.split "_$_" name) of
-        last :: _ :: _ ->
-            String.toInt last
-
-        _ ->
-            Nothing
 
 
 {-| Returns the joinpoint violations found in the top-level `func.func` ops of

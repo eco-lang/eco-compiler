@@ -10,10 +10,12 @@ Eco.MVar.drop,eco-kernel-cpp/src/eco-kernel/MVar.cpp,157292e8adfb9d3fc415317923e
 Eco.MVar.drop,eco-kernel-cpp/src/eco-kernel/MVarExports.cpp,c5ea4c3bf2d7ebb4fc93219164685aaa9c8f70dac883d657784279c8e6383ee2,2026-12-01T16:30:36
 Eco.MVar.new,eco-kernel-cpp/src/eco-kernel/MVar.cpp,157292e8adfb9d3fc415317923e70e21e8e090864238591ccf762dde29dfd402,2026-12-01T16:30:36
 Eco.MVar.new,eco-kernel-cpp/src/eco-kernel/MVarExports.cpp,c5ea4c3bf2d7ebb4fc93219164685aaa9c8f70dac883d657784279c8e6383ee2,2026-12-01T16:30:36
-Eco.NativeDriver.lowerAndLink,eco-kernel-cpp/src/eco-kernel/NativeDriver.cpp,50983e00fb4ab56f90b6528130d01bba2f94924ef8c975fe33ccf9b3ed09911c,2026-12-01T16:30:36
-Eco.NativeDriver.lowerAndLink,eco-kernel-cpp/src/eco-kernel/NativeDriverExports.cpp,0fbca0b4cf84fe67d2c7318b273da7ed71818e989c088be267dacf1dab4e03c1,2026-12-01T16:30:36
-Eco.NativeDriver.lowerAndLinkBytes,eco-kernel-cpp/src/eco-kernel/NativeDriver.cpp,50983e00fb4ab56f90b6528130d01bba2f94924ef8c975fe33ccf9b3ed09911c,2026-12-01T16:30:36
-Eco.NativeDriver.lowerAndLinkBytes,eco-kernel-cpp/src/eco-kernel/NativeDriverExports.cpp,0fbca0b4cf84fe67d2c7318b273da7ed71818e989c088be267dacf1dab4e03c1,2026-12-01T16:30:36
+Eco.NativeDriver.lowerAndLink,eco-kernel-cpp/src/eco-kernel/NativeDriver.cpp,1e8193d11581672325b2db35fa08c4eef43f06d336e13aee91d5f074e78db0f6,2026-12-03T11:58:51
+Eco.NativeDriver.lowerAndLink,eco-kernel-cpp/src/eco-kernel/NativeDriverExports.cpp,962cecea686f0ee2a9eb1a5ca77101b6cd464dafaf2ddfe2baa26b63093bd8ea,2026-12-03T11:58:51
+Eco.NativeDriver.lowerAndLinkBytes,eco-kernel-cpp/src/eco-kernel/NativeDriver.cpp,1e8193d11581672325b2db35fa08c4eef43f06d336e13aee91d5f074e78db0f6,2026-12-03T11:58:51
+Eco.NativeDriver.lowerAndLinkBytes,eco-kernel-cpp/src/eco-kernel/NativeDriverExports.cpp,962cecea686f0ee2a9eb1a5ca77101b6cd464dafaf2ddfe2baa26b63093bd8ea,2026-12-03T11:58:51
+Eco.NativeDriver.lowerAndLinkConfigured,eco-kernel-cpp/src/eco-kernel/NativeDriver.cpp,1e8193d11581672325b2db35fa08c4eef43f06d336e13aee91d5f074e78db0f6,2026-12-03T11:58:51
+Eco.NativeDriver.lowerAndLinkConfigured,eco-kernel-cpp/src/eco-kernel/NativeDriverExports.cpp,962cecea686f0ee2a9eb1a5ca77101b6cd464dafaf2ddfe2baa26b63093bd8ea,2026-12-03T11:58:51
 Elm.Basics.acos,elm-kernel-cpp/src/core/Basics.cpp,89c753470e80777837d8b28d9731c981521546b45107380905d302954c16d4e7,2026-11-20T23:13:33
 Elm.Basics.acos,elm-kernel-cpp/src/core/BasicsExports.cpp,6fd0a744c78035915c1d345dcd763e36e0358544d8cd9cd7a342a3a8698b13ae,2026-11-20T23:13:33
 Elm.Basics.add,elm-kernel-cpp/src/core/BasicsExports.cpp,6fd0a744c78035915c1d345dcd763e36e0358544d8cd9cd7a342a3a8698b13ae,2026-11-20T23:13:33

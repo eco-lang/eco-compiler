@@ -1180,6 +1180,11 @@ facts =
                 { scope = Inert
                 }
           )
+        , ( ( "Eco", "NativeDriver", "lowerAndLinkConfigured" )
+          , TypeFaithful
+                { scope = Inert
+                }
+          )
         , ( ( "Eco", "NativeDriver", "lowerAndLinkBytes" )
           , TypeFaithful
                 { scope = Inert

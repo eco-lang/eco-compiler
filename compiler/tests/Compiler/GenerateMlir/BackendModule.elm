@@ -13,6 +13,7 @@ lifted lambdas come first, before the nodes.
 import Array
 import Compiler.Config as Config
 import Compiler.GenerateMlir.Backend as Backend
+import Compiler.GenerateMlir.Context as Context
 import Compiler.IR.Mono as Mono
 import Mlir.Loc as Loc
 import Mlir.Mlir exposing (MlirModule)
@@ -43,7 +44,7 @@ generateMlirModule ecoConfig monoGraph =
                             in
                             ( nodeOps :: accChunks, newCtx, specId + 1 )
                 )
-                ( [], Backend.buildContext ecoConfig monoGraph, 0 )
+                ( [], Backend.buildContext ecoConfig monoGraph |> Context.withIdentityGraph monoGraph, 0 )
                 nodes
 
         trailer =

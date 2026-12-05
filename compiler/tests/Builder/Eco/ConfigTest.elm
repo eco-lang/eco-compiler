@@ -17,7 +17,7 @@ What the tests establish:
     and every diagnostic's variable starts `ECO_REPORT_` or `ECO_VALIDATE_`.
   - No variable is read twice, and no variable of `retired` is read; each
     retired variable that names a replacement variable names one that is read.
-  - `ECO_OPT_LEVEL` takes 0 to 3 and refuses 4, -1 and `two`;
+  - `ECO_OPT_LEVEL` takes auto or 0 to 3 and refuses 4, -1 and `two`;
     `ECO_SPLIT_CODEGEN` refuses a negative count; `ECO_PARALLEL_OPT` takes
     `dev` in any case.
   - A switch takes `1`, `TRUE`, `yes` and `on`, and `0`, `false`, `no` and
@@ -68,6 +68,21 @@ suite =
                     List.map Tuple.first EcoConfig.retired
                         |> List.filter (\v -> List.member v readVars)
                         |> Expect.equal []
+            , test "PR native environment settings are retired with actionable replacements" <|
+                \_ ->
+                    [ ( "ECO_MLIR_SPLIT", "set native.splitCodegen=1 to disable splitting in eco-config.json" )
+                    , ( "ECO_OBJ_CACHE", "use ECO_OBJECT_CACHE" )
+                    , ( "ECO_OBJ_CACHE_DIR", "set native.cacheDirectory in eco-config.json" )
+                    , ( "ECO_OBJ_CACHE_MAX_SIZE", "set native.cacheMaxBytes in eco-config.json" )
+                    , ( "ECO_SPLIT_MIN_FUNCS", "set native.splitMinFunctions in eco-config.json" )
+                    , ( "ECO_SPLIT_LPT", "set native.splitLpt in eco-config.json" )
+                    , ( "ECO_SPLIT_KEEP_LEAF_CAP_COPIES", "set native.splitKeepLeafCapCopies in eco-config.json" )
+                    , ( "ECO_SPLIT_IMPORT_LEAF_MAX_OPS", "set native.splitImportLeafMaxOps in eco-config.json" )
+                    , ( "ECO_SPLIT_SOLO_INLINE_THRESHOLD", "set native.splitSoloInlineThreshold in eco-config.json" )
+                    , ( "ECO_DARWIN_USE_CLANG", "set native.darwinUseClang in eco-config.json" )
+                    ]
+                        |> List.filter (\entry -> not (List.member entry EcoConfig.retired))
+                        |> Expect.equal []
             , test "a retired variable's replacement variable is read" <|
                 \_ ->
                     EcoConfig.retired
@@ -78,8 +93,35 @@ suite =
         , describe "values"
             [ test "ECO_OPT_LEVEL takes 0 to 3" <|
                 \_ ->
-                    List.map (\v -> applyEnv "ECO_OPT_LEVEL" v |> Maybe.map (.native >> .optLevel)) [ "0", " 3 ", "4", "-1", "two" ]
-                        |> Expect.equal [ Just 0, Just 3, Nothing, Nothing, Nothing ]
+                    List.map (\v -> applyEnv "ECO_OPT_LEVEL" v |> Maybe.map (.native >> .optLevel)) [ "0", " 3 ", "4", "-1", "two", " Auto " ]
+                        |> Expect.equal [ Just 0, Just 3, Nothing, Nothing, Nothing, Just -1 ]
+            , test "CLI overrides environment which overrides project configuration" <|
+                \_ ->
+                    let
+                        file =
+                            { default | native = { native | optLevel = 1, cacheEnabled = False } }
+
+                        apply value cfg =
+                            EcoConfig.subset
+                                |> List.filter (\setting -> setting.env == "ECO_OPT_LEVEL")
+                                |> List.head
+                                |> Maybe.andThen (\setting -> setting.parse value)
+                                |> Maybe.map (\set -> set cfg)
+                                |> Maybe.withDefault cfg
+                    in
+                    file
+                        |> apply "3"
+                        |> apply "auto"
+                        |> .native
+                        |> (\settings -> ( settings.optLevel, settings.cacheEnabled ))
+                        |> Expect.equal ( -1, False )
+            , test "native object cache accepts only boolean words" <|
+                \_ ->
+                    [ applyEnv "ECO_OBJECT_CACHE" "off" |> Maybe.map (.native >> .cacheEnabled)
+                    , applyEnv "ECO_OBJECT_CACHE" "on" |> Maybe.map (.native >> .cacheEnabled)
+                    , applyEnv "ECO_OBJECT_CACHE" "maybe" |> Maybe.map (.native >> .cacheEnabled)
+                    ]
+                        |> Expect.equal [ Just False, Just True, Nothing ]
             , test "ECO_SPLIT_CODEGEN refuses a negative count" <|
                 \_ ->
                     List.map (\v -> applyEnv "ECO_SPLIT_CODEGEN" v |> Maybe.map (.native >> .splitCodegen)) [ "0", "12", "-1" ]
@@ -143,3 +185,13 @@ applyEnv var raw =
         |> List.head
         |> Maybe.andThen (\s -> s.parse raw)
         |> Maybe.map (\set -> set Config.default)
+
+
+default : Config.EcoConfig
+default =
+    Config.default
+
+
+native : Config.NativeConfig
+native =
+    Config.defaultNative

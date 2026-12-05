@@ -1,6 +1,6 @@
 module Terminal.Make exposing
     ( run
-    , Flags(..), FlagsData, Output, ReportType
+    , Flags(..), FlagsData, Output(..), ReportType
     , output, reportType, docsFile
     , parseOutput, parseReportType, parseDocsFile
     , buildDir, parseBuildDir
@@ -8,6 +8,7 @@ module Terminal.Make exposing
     , addSettingFlags, settingsChomper, shortFlags
     , kernelPackage, parseKernelPackage
     , localPackage, parseLocalPackage
+    , DesiredMode(..), nativeSettings, nativeOptionsJson, nativeCachePolicy
     )
 
 {-| The `eco make` command: it compiles a project's Elm code and writes the
@@ -76,6 +77,7 @@ the parsers for the flags' values.
 
 @docs kernelPackage, parseKernelPackage
 @docs localPackage, parseLocalPackage
+@docs DesiredMode, nativeSettings, nativeOptionsJson, nativeCachePolicy
 
 -}
 
@@ -95,14 +97,17 @@ import Compiler.Config as Config
 import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
+import Compiler.Elm.Version as V
 import Compiler.GenerateJs.CodeGen as CodeGen
 import Compiler.GenerateJs.Html as Html
 import Compiler.IR.Optimized as Opt
 import Compiler.IR.Typed.ModuleArtifact as TMod
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.Json.Encode as Json
 import Data.NonEmptyList as NE
 import Eco.NativeDriver
 import Maybe.Extra as Maybe
+import System.Exit as SystemExit
 import System.IO exposing (FilePath)
 import Task exposing (Task)
 import Terminal.Terminal.Chomp as Chomp
@@ -155,6 +160,8 @@ type Flags
 `JS`, `Html` and `MLIR` carry the file to write. `MLIR` is written as bytecode
 unless `--text-mlir` is given.
 
+`Run` carries guest arguments for in-process execution.
+
 `ELF` carries the path of the native executable to write. Despite the name, the
 kind of file is whatever `Eco.NativeDriver.lowerAndLink` makes of that path.
 
@@ -166,6 +173,7 @@ type Output
     | Html String
     | MLIR String
     | ELF String
+    | Run (List String)
     | DevNull
 
 
@@ -194,14 +202,32 @@ run paths ((Flags flagsData) as flags) =
             (\stats ->
                 getStyle flagsData.report
                     |> Task.andThen (runWithStyle paths flags stats)
-                    |> Task.andThen (\_ -> FEStats.finalize stats)
-                    |> Task.andThen (\_ -> FEStats.prettyPrint stats)
+                    |> Task.andThen
+                        (\maybeExitStatus ->
+                            FEStats.finalize stats
+                                |> Task.andThen (\_ -> FEStats.prettyPrint stats)
+                                |> Task.andThen
+                                    (\_ ->
+                                        case maybeExitStatus of
+                                            Nothing ->
+                                                Task.succeed ()
+
+                                            Just status ->
+                                                SystemExit.exitWith
+                                                    (if status == 0 then
+                                                        SystemExit.ExitSuccess
+
+                                                     else
+                                                        SystemExit.ExitFailure status
+                                                    )
+                                    )
+                        )
             )
 
 
 {-| Finds the project root and runs the build from it.
 -}
-runWithStyle : List String -> Flags -> FEStats.Handle -> Reporting.Style -> Task Never ()
+runWithStyle : List String -> Flags -> FEStats.Handle -> Reporting.Style -> Task Never (Maybe Int)
 runWithStyle paths flags stats style =
     Stuff.findRoot
         |> Task.andThen (runWithRoot paths flags stats style)
@@ -210,7 +236,7 @@ runWithStyle paths flags stats style =
 {-| Runs the build from `maybeRoot`, reporting `MakeNoOutline` when no project
 root was found, and reports any build error in `style`.
 -}
-runWithRoot : List String -> Flags -> FEStats.Handle -> Reporting.Style -> Maybe FilePath -> Task Never ()
+runWithRoot : List String -> Flags -> FEStats.Handle -> Reporting.Style -> Maybe FilePath -> Task Never (Maybe Int)
 runWithRoot paths flags stats style maybeRoot =
     Reporting.attemptWithStyle style Exit.makeToReport <|
         case maybeRoot of
@@ -246,6 +272,7 @@ type alias BuildContext =
     , textMlir : Bool
     , ecoConfig : Config.EcoConfig
     , stats : FEStats.Handle
+    , noCache : Bool
     }
 
 
@@ -253,7 +280,7 @@ type alias BuildContext =
 found and not already mapped added to the `--local-package` mappings, inside a
 background-writer scope.
 -}
-runHelp : String -> List String -> Reporting.Style -> FEStats.Handle -> Flags -> Task Never (Result Exit.Make ())
+runHelp : String -> List String -> Reporting.Style -> FEStats.Handle -> Flags -> Task Never (Result Exit.Make (Maybe Int))
 runHelp root paths style stats (Flags flagsData) =
     let
         registryPolicy =
@@ -274,7 +301,7 @@ runHelp root paths style stats (Flags flagsData) =
 `--docs` is not given with files named and that `--debug` and `--optimize` are
 not both given.
 -}
-runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make ())
+runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make (Maybe Int))
 runHelpWithScope root paths style stats noCache debug optimize withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope =
     Stuff.withRootLockBuildDir root
         maybeBuildDir
@@ -288,7 +315,7 @@ runHelpWithScope root paths style stats noCache debug optimize withSourceMaps ma
 
 {-| Loads the eco config and the project details, then builds.
 -}
-loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> Task Exit.Make ()
+loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> Task Exit.Make (Maybe Int)
 loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode =
     EcoConfigLoader.load configSource root
         |> Task.andThen
@@ -303,17 +330,18 @@ loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput ma
 {-| Builds the package's exposed modules when `paths` is empty, and otherwise
 builds `paths` and writes the output.
 -}
-buildWithDetails : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> Config.EcoConfig -> DesiredMode -> Details.Details -> Task Exit.Make ()
+buildWithDetails : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> Config.EcoConfig -> DesiredMode -> Details.Details -> Task Exit.Make (Maybe Int)
 buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode details =
     let
         ctx : BuildContext
         ctx =
-            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeBuildDir desiredMode details localPackages textMlir ecoConfig stats
+            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeBuildDir desiredMode details localPackages textMlir ecoConfig stats noCache
     in
     case paths of
         [] ->
             getExposed details
                 |> Task.andThen (buildExposed style root maybeBuildDir maybeKernelPackage details maybeDocs stats)
+                |> Task.map (\_ -> Nothing)
 
         p :: ps ->
             FEStats.withPhase stats FEStats.PhaseLocal (buildPaths noCache style root maybeBuildDir maybeKernelPackage details (shouldUseTypedOpt maybeOutput) stats (NE.Nonempty p ps))
@@ -332,32 +360,38 @@ shouldUseTypedOpt maybeOutput =
         Just (ELF _) ->
             True
 
+        Just (Run _) ->
+            True
+
         _ ->
             False
 
 
 {-| Writes the output the context asks for from built `artifacts`.
 -}
-handleArtifacts : BuildContext -> Build.Artifacts -> Task Exit.Make ()
+handleArtifacts : BuildContext -> Build.Artifacts -> Task Exit.Make (Maybe Int)
 handleArtifacts ctx artifacts =
     case ctx.maybeOutput of
         Nothing ->
-            handleDefaultOutput ctx artifacts
+            handleDefaultOutput ctx artifacts |> Task.map (\_ -> Nothing)
 
         Just DevNull ->
-            Task.succeed ()
+            Task.succeed Nothing
 
         Just (JS target) ->
-            handleJsOutput ctx target artifacts
+            handleJsOutput ctx target artifacts |> Task.map (\_ -> Nothing)
 
         Just (Html target) ->
-            handleHtmlOutput ctx target artifacts
+            handleHtmlOutput ctx target artifacts |> Task.map (\_ -> Nothing)
 
         Just (MLIR target) ->
-            handleMlirOutput ctx target artifacts
+            handleMlirOutput ctx target artifacts |> Task.map (\_ -> Nothing)
 
         Just (ELF target) ->
-            handleElfOutput ctx target artifacts
+            handleElfOutput ctx target [] artifacts
+
+        Just (Run guestArgs) ->
+            handleElfOutput ctx ":jit:" guestArgs artifacts
 
 
 {-| Writes the output for a build with no `--output`: `index.html` for one root
@@ -478,23 +512,84 @@ handleMlirOutput ctx target artifacts =
             Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
 
 
-{-| The driver settings of the configuration's `native` settings.
+{-| The driver settings of the configuration's `native` settings. When
+`native.optLevel < 0` (the default auto mode), `--optimize` (`Prod`) selects
+`-O2` with `native.parallelOpt` (default `cgu`), while dev/debug builds select
+`-O0` with `dev` parallel tier for fast iteration.
 -}
-nativeSettings : Config.NativeConfig -> Eco.NativeDriver.Settings
-nativeSettings native =
-    { optLevel = native.optLevel
-    , splitCodegen = native.splitCodegen
-    , parallelOpt =
-        case native.parallelOpt of
-            Config.ParallelNone ->
-                0
+nativeSettings : DesiredMode -> Config.NativeConfig -> Eco.NativeDriver.Settings
+nativeSettings desiredMode native =
+    let
+        parallelInt p =
+            case p of
+                Config.ParallelNone ->
+                    0
 
-            Config.ParallelDev ->
-                1
+                Config.ParallelDev ->
+                    1
 
-            Config.ParallelCgu ->
-                2
-    }
+                Config.ParallelCgu ->
+                    2
+    in
+    if native.optLevel < 0 then
+        case desiredMode of
+            Prod ->
+                { optLevel = 2
+                , splitCodegen = native.splitCodegen
+                , parallelOpt = parallelInt native.parallelOpt
+                }
+
+            _ ->
+                { optLevel = 0
+                , splitCodegen = native.splitCodegen
+                , parallelOpt = 1
+                }
+
+    else
+        { optLevel = native.optLevel
+        , splitCodegen = native.splitCodegen
+        , parallelOpt = parallelInt native.parallelOpt
+        }
+
+
+{-| A no-cache build bypasses both per-module caches and native object/manifest
+reuse. Keep storage policy out of the front-end artifact identity.
+-}
+nativeCachePolicy : Bool -> Config.NativeConfig -> Config.NativeConfig
+nativeCachePolicy noCache native =
+    if noCache then
+        { native | cacheEnabled = False }
+
+    else
+        native
+
+
+{-| Encode the resolved native settings at the additive driver boundary. Native
+settings deliberately never enter `Config.hash`, which describes MLIR only.
+-}
+nativeOptionsJson : DesiredMode -> Config.NativeConfig -> List String -> String
+nativeOptionsJson desiredMode native guestArgs =
+    let
+        settings =
+            nativeSettings desiredMode native
+    in
+    Json.object
+        [ ( "version", Json.int 1 )
+        , ( "optLevel", Json.int settings.optLevel )
+        , ( "splitCodegen", Json.int settings.splitCodegen )
+        , ( "parallelOpt", Json.int settings.parallelOpt )
+        , ( "cacheEnabled", Json.bool native.cacheEnabled )
+        , ( "cacheMaxBytes", Json.int native.cacheMaxBytes )
+        , ( "cacheDirectory", Json.string native.cacheDirectory )
+        , ( "splitMinFunctions", Json.int native.splitMinFunctions )
+        , ( "splitKeepLeafCapCopies", Json.bool native.splitKeepLeafCapCopies )
+        , ( "splitImportLeafMaxOps", Json.int native.splitImportLeafMaxOps )
+        , ( "splitSoloInlineThreshold", Json.int native.splitSoloInlineThreshold )
+        , ( "splitLpt", Json.bool native.splitLpt )
+        , ( "darwinUseClang", Json.bool native.darwinUseClang )
+        , ( "guestArgs", Json.array (List.map Json.string guestArgs) )
+        ]
+        |> Json.encodeUgly
 
 
 {-| Builds a native executable at `target`. Fails with
@@ -505,14 +600,14 @@ otherwise, to `eco-<name>.mlir` in the `build` directory of the build dir, or of
 the project's stuff directory when no build dir is given, where `<name>` is the
 file name of `target`. After the pre-link collection that
 `Builder.GcPoints.preLink` describes, that file is handed to
-`Eco.NativeDriver.lowerAndLink` along with `target`, the first root's module
+`Eco.NativeDriver.lowerAndLinkConfigured` along with `target`, the first root's module
 name and the configuration's `native` settings. A failure there is reported as `GenerateNativeDriverError`. The temporary
 file is removed only on success, so after a failure it is still there to
 reproduce the problem with.
 
 -}
-handleElfOutput : BuildContext -> FilePath -> Build.Artifacts -> Task Exit.Make ()
-handleElfOutput ctx target artifacts =
+handleElfOutput : BuildContext -> FilePath -> List String -> Build.Artifacts -> Task Exit.Make (Maybe Int)
+handleElfOutput ctx target guestArgs artifacts =
     case getNoMains artifacts of
         [] ->
             let
@@ -536,9 +631,25 @@ handleElfOutput ctx target artifacts =
                     Stuff.stuffWithBuildDir ctx.root ctx.maybeBuildDir
                         ++ "/build"
 
+                isJit : Bool
+                isJit =
+                    target == ":jit:"
+
                 tempMlirPath : FilePath
                 tempMlirPath =
-                    tempMlirDir ++ "/eco-" ++ Utils.fpTakeFileName target ++ ".mlir"
+                    tempMlirDir
+                        ++ "/eco-"
+                        ++ (if isJit then
+                                "jit"
+
+                            else
+                                Utils.fpTakeFileName target
+                           )
+                        ++ ".mlir"
+
+                mlirPath : FilePath
+                mlirPath =
+                    tempMlirPath
 
                 writeMlirTask : Task Exit.Make ()
                 writeMlirTask =
@@ -551,7 +662,7 @@ handleElfOutput ctx target artifacts =
                             ctx.localPackage
                             ctx.details
                             artifacts
-                            tempMlirPath
+                            mlirPath
                             |> Task.mapError Exit.MakeBadGenerate
 
                     else
@@ -563,38 +674,61 @@ handleElfOutput ctx target artifacts =
                             ctx.localPackage
                             ctx.details
                             artifacts
-                            tempMlirPath
+                            mlirPath
                             |> Task.mapError Exit.MakeBadGenerate
+
+                nativeOptsJson : String
+                nativeOptsJson =
+                    nativeOptionsJson ctx.desiredMode
+                        (nativeCachePolicy ctx.noCache ctx.ecoConfig.native)
+                        guestArgs
+
+                -- The former .sig shortcut trusted mtimes and module cache state,
+                -- neither producer identity nor the actual MLIR/source contents.
+                -- Until all inputs and output have a content proof, every request
+                -- regenerates MLIR. Missing, stale or corrupted sidecars cannot hit.
             in
-            Task.io
-                (Utils.dirCreateDirectoryIfMissing True
-                    (Utils.fpTakeDirectory target)
-                )
+            (if isJit then
+                Task.succeed ()
+
+             else
+                Task.io
+                    (Utils.dirCreateDirectoryIfMissing True
+                        (Utils.fpTakeDirectory target)
+                    )
+            )
                 |> Task.andThen
                     (\_ ->
                         Task.io
                             (Utils.dirCreateDirectoryIfMissing True tempMlirDir)
                     )
                 |> Task.andThen (\_ -> writeMlirTask)
-                -- The collection is its own step: the step holding
-                -- `writeMlirTask`, and with it `artifacts`, has returned, so
-                -- codegen's values are unreachable.
                 |> Task.andThen (\_ -> GcPoints.preLink gcCfg)
                 |> Task.andThen
                     (\_ ->
                         -- On failure the temporary file is deliberately
                         -- kept, so the lowering can be reproduced from it.
-                        Eco.NativeDriver.lowerAndLink (nativeSettings ctx.ecoConfig.native) tempMlirPath target rootModuleName
+                        Eco.NativeDriver.lowerAndLinkConfigured
+                            nativeOptsJson
+                            mlirPath
+                            target
+                            rootModuleName
                             |> Task.mapError
                                 (Exit.MakeBadGenerate << Exit.GenerateNativeDriverError)
                     )
                 |> Task.andThen
-                    (\_ ->
-                        Task.io (Utils.dirRemoveFile tempMlirPath)
+                    (\status ->
+                        Task.io (Utils.dirRemoveFile mlirPath)
+                            |> Task.map (\_ -> status)
                     )
                 |> Task.andThen
-                    (\_ ->
-                        Task.io (Reporting.reportGenerate style rootNames target)
+                    (\status ->
+                        if isJit then
+                            Task.succeed (Just status)
+
+                        else
+                            Task.io (Reporting.reportGenerate style rootNames target)
+                                |> Task.map (\_ -> Nothing)
                     )
 
         name :: names ->

@@ -52,6 +52,7 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as IdentityRegistry
 import Compiler.MonoOpt.CafDedupe as CafDedupe
 import Data.BitSet as BitSet
 import Dict
@@ -247,6 +248,8 @@ baseRegistry n =
                 (List.range 0 (n - 1))
             )
     , countByGlobal = Kv.empty
+    , creationKeys = Array.empty
+    , identityTables = IdentityRegistry.emptyRegistry.identityTables
     }
 
 

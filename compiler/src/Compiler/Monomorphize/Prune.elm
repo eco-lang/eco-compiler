@@ -369,6 +369,8 @@ rebuild live edges closer (Mono.MonoGraph record) =
             , mapping = Mono.specKeyMapEmpty
             , reverseMapping = reverseMapping1
             , countByGlobal = Kv.empty
+            , creationKeys = oldReg.creationKeys
+            , identityTables = oldReg.identityTables
             }
 
         ctorShapes1 : Mono.LayoutMap (List Mono.CtorShape)

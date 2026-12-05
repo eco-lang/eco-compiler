@@ -57,6 +57,7 @@ built here. The limits are checked elsewhere.
 import Array
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono exposing (Global, MonoType, SpecId, SpecializationRegistry)
+import Dict
 import Kv
 import System.Crash
 
@@ -97,6 +98,8 @@ emptyRegistry =
     , mapping = Mono.specKeyMapEmpty
     , reverseMapping = Array.empty
     , countByGlobal = Kv.empty
+    , creationKeys = Array.empty
+    , identityTables = { sources = Dict.empty, members = Dict.empty, families = Dict.empty, instances = Dict.empty, lambdas = Kv.empty }
     }
 
 
@@ -145,6 +148,8 @@ getOrCreateSpecId global monoType registry =
             , { nextId = specId + 1
               , mapping = Mono.specKeyMapInsert key specId registry.mapping
               , reverseMapping = Array.push (Just ( global, monoType )) registry.reverseMapping
+              , creationKeys = Array.push (Just (Mono.IdentityParts [ Mono.IdentityAtom "spec", Mono.IdentityGlobal global, Mono.IdentityType monoType ])) registry.creationKeys
+              , identityTables = registry.identityTables
               , countByGlobal = bumpCountByGlobal global registry
               }
             )
@@ -205,6 +210,8 @@ getOrCreateSpecIdKeyed global keyType storeType registry =
             , { nextId = specId + 1
               , mapping = Mono.specKeyMapInsert key specId registry.mapping
               , reverseMapping = Array.push (Just ( global, storeType )) registry.reverseMapping
+              , creationKeys = Array.push (Just (Mono.IdentityParts [ Mono.IdentityAtom "spec", Mono.IdentityGlobal global, Mono.IdentityType keyType ])) registry.creationKeys
+              , identityTables = registry.identityTables
               , countByGlobal = bumpCountByGlobal global registry
               }
             , CreatedNew

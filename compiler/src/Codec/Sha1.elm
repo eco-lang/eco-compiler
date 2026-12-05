@@ -1,24 +1,23 @@
-module Codec.Sha1 exposing (hex)
+module Codec.Sha1 exposing (hex, hexString)
 
 {-| Computes SHA-1 digests (FIPS 180-4), which the package manager uses to check a
-downloaded package archive against the hash the registry gives for it.
+downloaded package archive against the hash the registry gives for it, and which
+`Compiler.StableIdentity` uses for content-addressed symbol digests.
 
-The arithmetic is written so that it gives the same answer whether `Bitwise` works on
-32-bit integers, as in JavaScript, or on 64-bit ones, as on eco's native backend. Every
-word is kept in `[0, 2^32)`: sums are reduced with `modBy`, rotations are built from
-`//` and `modBy` rather than from shifts, the complement of a word is `0xFFFFFFFF` minus
-it, and the result of `Bitwise.and`, `or` and `xor`, which JavaScript gives as a signed
-32-bit number, is brought back into range by `u32`.
+Every 32-bit word is kept in `[0, 2^32)` via `mask32` (`Bitwise.shiftRightZfBy 0`
+after `Bitwise.and 0xFFFFFFFF`), so JavaScript (32-bit signed bitwise) and eco's
+native backend (64-bit signed bitwise) produce identical results without `modBy`,
+`//`, or `^`. The 16-word message schedule slides in unboxed `Int` parameters so
+each 64-byte block runs with zero heap allocations.
 
-@docs hex
+@docs hex, hexString
 
 -}
 
-import Array exposing (Array)
+import Bitwise
 import Bytes exposing (Bytes, Endianness(..))
 import Bytes.Decode as Decode exposing (Decoder, Step(..))
 import Bytes.Encode as Encode
-import Bitwise
 
 
 {-| The SHA-1 digest of the bytes, as 40 lowercase hexadecimal digits.
@@ -29,24 +28,34 @@ import Bitwise
 -}
 hex : Bytes -> String
 hex message =
-    let
-        padded =
-            pad message
+    hexPadded (padBytes message)
 
+
+{-| The SHA-1 digest of a UTF-8 encoded string, as 40 lowercase hexadecimal digits.
+Encodes and pads the string in one buffer without an intermediate `Bytes` copy.
+-}
+hexString : String -> String
+hexString text =
+    hexPadded (padString text)
+
+
+hexPadded : Bytes -> String
+hexPadded padded =
+    let
         blocks =
             Bytes.width padded // 64
 
-        ( h0, h1, h2 ) =
-            ( 0x67452301, 0xEFCDAB89, 0x98BADCFE )
-
-        ( h3, h4 ) =
-            ( 0x10325476, 0xC3D2E1F0 )
-
         digest =
-            Decode.decode (Decode.loop ( blocks, State h0 h1 h2 h3 h4 ) blockStep) padded
+            Decode.decode
+                (Decode.loop ( blocks, State 0x67452301 0xEFCDAB89 0x98BADCFE 0x10325476 0xC3D2E1F0 ) blockStep)
+                padded
                 |> Maybe.withDefault (State 0 0 0 0 0)
     in
-    String.concat (List.map wordToHex [ digest.a, digest.b, digest.c, digest.d, digest.e ])
+    wordToHex digest.a
+        ++ wordToHex digest.b
+        ++ wordToHex digest.c
+        ++ wordToHex digest.d
+        ++ wordToHex digest.e
 
 
 
@@ -64,8 +73,11 @@ type alias State =
     }
 
 
-{-| Reads the remaining `n` blocks, each of 16 big-endian words, folding each into the
-state.
+type Words4
+    = Words4 Int Int Int Int
+
+
+{-| Reads the remaining `n` 64-byte blocks and folds each into the hash state.
 -}
 blockStep : ( Int, State ) -> Decoder (Step ( Int, State ) State)
 blockStep ( n, state ) =
@@ -73,20 +85,41 @@ blockStep ( n, state ) =
         Decode.succeed (Done state)
 
     else
-        Decode.loop ( 16, [] ) wordStep
-            |> Decode.map (\words -> Loop ( n - 1, processBlock (Array.fromList words) state ))
-
-
-{-| Reads `n` more big-endian words onto `acc`, and gives them in the order read.
--}
-wordStep : ( Int, List Int ) -> Decoder (Step ( Int, List Int ) (List Int))
-wordStep ( n, acc ) =
-    if n <= 0 then
-        Decode.succeed (Done (List.reverse acc))
-
-    else
-        Decode.unsignedInt32 BE
-            |> Decode.map (\w -> Loop ( n - 1, w :: acc ))
+        Decode.map4 Words4
+            (Decode.unsignedInt32 BE)
+            (Decode.unsignedInt32 BE)
+            (Decode.unsignedInt32 BE)
+            (Decode.unsignedInt32 BE)
+            |> Decode.andThen
+                (\(Words4 w0 w1 w2 w3) ->
+                    Decode.map4 Words4
+                        (Decode.unsignedInt32 BE)
+                        (Decode.unsignedInt32 BE)
+                        (Decode.unsignedInt32 BE)
+                        (Decode.unsignedInt32 BE)
+                        |> Decode.andThen
+                            (\(Words4 w4 w5 w6 w7) ->
+                                Decode.map4 Words4
+                                    (Decode.unsignedInt32 BE)
+                                    (Decode.unsignedInt32 BE)
+                                    (Decode.unsignedInt32 BE)
+                                    (Decode.unsignedInt32 BE)
+                                    |> Decode.andThen
+                                        (\(Words4 w8 w9 w10 w11) ->
+                                            Decode.map4
+                                                (\w12 w13 w14 w15 ->
+                                                    Loop
+                                                        ( n - 1
+                                                        , processBlock state w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15
+                                                        )
+                                                )
+                                                (Decode.unsignedInt32 BE)
+                                                (Decode.unsignedInt32 BE)
+                                                (Decode.unsignedInt32 BE)
+                                                (Decode.unsignedInt32 BE)
+                                        )
+                            )
+                )
 
 
 
@@ -96,163 +129,223 @@ wordStep ( n, acc ) =
 {-| The message followed by a 1 bit, zero bits up to 56 bytes past a multiple of 64,
 and the message's length in bits as a big-endian 64-bit number.
 -}
-pad : Bytes -> Bytes
-pad message =
-    let
-        len =
-            Bytes.width message
+padBytes : Bytes -> Bytes
+padBytes message =
+    padEncoder (Bytes.width message) (Encode.bytes message)
 
+
+padString : String -> Bytes
+padString text =
+    padEncoder (Encode.getStringWidth text) (Encode.string text)
+
+
+padEncoder : Int -> Encode.Encoder -> Bytes
+padEncoder len body =
+    let
         zeros =
             modBy 64 (55 - len)
 
         bitLength =
             len * 8
+
+        tail =
+            [ Encode.unsignedInt32 BE (bitLength // 4294967296)
+            , Encode.unsignedInt32 BE (modBy 4294967296 bitLength)
+            ]
     in
     Encode.encode
         (Encode.sequence
-            (Encode.bytes message
-                :: Encode.unsignedInt8 0x80
-                :: List.repeat zeros (Encode.unsignedInt8 0)
-                ++ [ Encode.unsignedInt32 BE (bitLength // 4294967296)
-                   , Encode.unsignedInt32 BE (modBy 4294967296 bitLength)
-                   ]
-            )
+            (body :: Encode.unsignedInt8 0x80 :: zeroEncoders zeros tail)
         )
+
+
+zeroEncoders : Int -> List Encode.Encoder -> List Encode.Encoder
+zeroEncoders n tail =
+    if n >= 4 then
+        Encode.unsignedInt32 BE 0 :: zeroEncoders (n - 4) tail
+
+    else if n == 3 then
+        Encode.unsignedInt16 BE 0 :: Encode.unsignedInt8 0 :: tail
+
+    else if n == 2 then
+        Encode.unsignedInt16 BE 0 :: tail
+
+    else if n == 1 then
+        Encode.unsignedInt8 0 :: tail
+
+    else
+        tail
 
 
 
 -- ====== COMPRESSION ======
 
 
-{-| Folds one block of 16 words into the state.
+{-| Folds one 16-word block into the state with zero heap allocations.
 -}
-processBlock : Array Int -> State -> State
-processBlock block state =
-    let
-        schedule =
-            expand 16 block
+processBlock :
+    State
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> State
+processBlock state w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 =
+    rounds0To15 state 0 state.a state.b state.c state.d state.e w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15
 
-        final =
-            rounds 0 schedule state
-    in
-    { a = add state.a final.a
-    , b = add state.b final.b
-    , c = add state.c final.c
-    , d = add state.d final.d
-    , e = add state.e final.e
-    }
 
-
-{-| Extends the message schedule from `t` words to 80.
--}
-expand : Int -> Array Int -> Array Int
-expand t w =
-    if t >= 80 then
-        w
+rounds0To15 :
+    State
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> State
+rounds0To15 orig t a b c d e w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 =
+    if t >= 16 then
+        rounds16To79 orig 16 a b c d e w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15
 
     else
         let
-            at i =
-                Array.get i w |> Maybe.withDefault 0
-
-            next =
-                rotateLeft 1 (xor32 (xor32 (at (t - 3)) (at (t - 8))) (xor32 (at (t - 14)) (at (t - 16))))
-        in
-        expand (t + 1) (Array.push next w)
-
-
-{-| Runs rounds `t` to 79 over the working state.
--}
-rounds : Int -> Array Int -> State -> State
-rounds t schedule s =
-    if t >= 80 then
-        s
-
-    else
-        let
-            ( f, k ) =
-                if t < 20 then
-                    ( or32 (and32 s.b s.c) (and32 (0xFFFFFFFF - s.b) s.d), 0x5A827999 )
-
-                else if t < 40 then
-                    ( xor32 (xor32 s.b s.c) s.d, 0x6ED9EBA1 )
-
-                else if t < 60 then
-                    ( or32 (or32 (and32 s.b s.c) (and32 s.b s.d)) (and32 s.c s.d), 0x8F1BBCDC )
-
-                else
-                    ( xor32 (xor32 s.b s.c) s.d, 0xCA62C1D6 )
-
-            w =
-                Array.get t schedule |> Maybe.withDefault 0
+            f =
+                or32 (and32 b c) (and32 (not32 b) d)
 
             temp =
-                modBy 4294967296 (rotateLeft 5 s.a + f + s.e + k + w)
+                mask32 (rotl5 a + f + e + 0x5A827999 + w0)
         in
-        rounds (t + 1)
-            schedule
-            { a = temp
-            , b = s.a
-            , c = rotateLeft 30 s.b
-            , d = s.c
-            , e = s.d
-            }
+        rounds0To15 orig (t + 1) temp a (rotl30 b) c d w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w0
+
+
+rounds16To79 :
+    State
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> State
+rounds16To79 orig t a b c d e w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 =
+    if t >= 80 then
+        { a = mask32 (orig.a + a)
+        , b = mask32 (orig.b + b)
+        , c = mask32 (orig.c + c)
+        , d = mask32 (orig.d + d)
+        , e = mask32 (orig.e + e)
+        }
+
+    else
+        let
+            wNew =
+                rotl1 (xor32 (xor32 w13 w8) (xor32 w2 w0))
+
+            temp =
+                if t < 20 then
+                    mask32 (rotl5 a + or32 (and32 b c) (and32 (not32 b) d) + e + 0x5A827999 + wNew)
+
+                else if t < 40 then
+                    mask32 (rotl5 a + xor32 (xor32 b c) d + e + 0x6ED9EBA1 + wNew)
+
+                else if t < 60 then
+                    mask32 (rotl5 a + or32 (or32 (and32 b c) (and32 b d)) (and32 c d) + e + 0x8F1BBCDC + wNew)
+
+                else
+                    mask32 (rotl5 a + xor32 (xor32 b c) d + e + 0xCA62C1D6 + wNew)
+        in
+        rounds16To79 orig (t + 1) temp a (rotl30 b) c d w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 wNew
 
 
 
 -- ====== WORD ARITHMETIC ======
 
 
-{-| The sum of two words, modulo 2^32.
+{-| Truncates an integer to an unsigned 32-bit word in `[0, 2^32)` identically on
+JavaScript and eco's 64-bit native backend.
 -}
-add : Int -> Int -> Int
-add x y =
-    modBy 4294967296 (x + y)
+mask32 : Int -> Int
+mask32 x =
+    Bitwise.shiftRightZfBy 0 (Bitwise.and 0xFFFFFFFF x)
 
 
-{-| The word rotated left by `n` bits, for `n` in 1 to 31. Built from `//` and `modBy`,
-whose results never exceed 2^32 here, so it is exact on both backends.
--}
-rotateLeft : Int -> Int -> Int
-rotateLeft n x =
-    let
-        split =
-            2 ^ (32 - n)
-    in
-    modBy split x * (2 ^ n) + x // split
+rotl1 : Int -> Int
+rotl1 x =
+    mask32 (Bitwise.or (Bitwise.shiftLeftBy 1 x) (Bitwise.shiftRightZfBy 31 x))
 
 
-{-| Brings the result of a 32-bit bitwise operation on two words back into `[0, 2^32)`:
-JavaScript gives it as a signed 32-bit number, eco's native backend as it is.
--}
-u32 : Int -> Int
-u32 x =
-    if x < 0 then
-        x + 4294967296
-
-    else
-        x
+rotl5 : Int -> Int
+rotl5 x =
+    mask32 (Bitwise.or (Bitwise.shiftLeftBy 5 x) (Bitwise.shiftRightZfBy 27 x))
 
 
-{-| The bitwise and of two words, as a word.
--}
+rotl30 : Int -> Int
+rotl30 x =
+    mask32 (Bitwise.or (Bitwise.shiftLeftBy 30 x) (Bitwise.shiftRightZfBy 2 x))
+
+
 and32 : Int -> Int -> Int
 and32 x y =
-    u32 (Bitwise.and x y)
+    Bitwise.shiftRightZfBy 0 (Bitwise.and x y)
 
 
-{-| The bitwise or of two words, as a word.
--}
 or32 : Int -> Int -> Int
 or32 x y =
-    u32 (Bitwise.or x y)
+    Bitwise.shiftRightZfBy 0 (Bitwise.or x y)
 
 
-{-| The bitwise exclusive or of two words, as a word.
--}
 xor32 : Int -> Int -> Int
 xor32 x y =
-    u32 (Bitwise.xor x y)
+    Bitwise.shiftRightZfBy 0 (Bitwise.xor x y)
+
+
+not32 : Int -> Int
+not32 x =
+    Bitwise.shiftRightZfBy 0 (Bitwise.xor 0xFFFFFFFF x)
 
 
 
@@ -263,9 +356,16 @@ xor32 x y =
 -}
 wordToHex : Int -> String
 wordToHex w =
-    List.range 0 7
-        |> List.map (\i -> hexDigit (modBy 16 (w // (2 ^ (4 * (7 - i))))))
-        |> String.fromList
+    String.fromList
+        [ hexDigit (Bitwise.and 0x0F (Bitwise.shiftRightZfBy 28 w))
+        , hexDigit (Bitwise.and 0x0F (Bitwise.shiftRightZfBy 24 w))
+        , hexDigit (Bitwise.and 0x0F (Bitwise.shiftRightZfBy 20 w))
+        , hexDigit (Bitwise.and 0x0F (Bitwise.shiftRightZfBy 16 w))
+        , hexDigit (Bitwise.and 0x0F (Bitwise.shiftRightZfBy 12 w))
+        , hexDigit (Bitwise.and 0x0F (Bitwise.shiftRightZfBy 8 w))
+        , hexDigit (Bitwise.and 0x0F (Bitwise.shiftRightZfBy 4 w))
+        , hexDigit (Bitwise.and 0x0F w)
+        ]
 
 
 hexDigit : Int -> Char

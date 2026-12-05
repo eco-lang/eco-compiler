@@ -190,6 +190,30 @@ static cl::opt<unsigned> optLevel(
     cl::value_desc("level"),
     cl::init(2));
 
+// Bootstrap policy is explicit, so fixed points cannot silently reuse objects.
+static cl::opt<bool> objectCache(
+    "object-cache", cl::desc("Use the verified backend object cache"), cl::init(true));
+static cl::opt<std::string> objectCacheDirectory(
+    "object-cache-directory", cl::desc("Backend object cache directory"), cl::init(""));
+static cl::opt<uint64_t> objectCacheMaxBytes(
+    "object-cache-max-bytes", cl::desc("Backend cache storage budget"), cl::init(1073741824));
+static cl::opt<unsigned> splitMinFunctions(
+    "split-min-functions", cl::desc("Minimum functions for backend splitting"), cl::init(256));
+static cl::opt<bool> splitLpt(
+    "split-lpt", cl::desc("Use experimental LPT instead of stable unit ownership"), cl::init(false));
+static cl::opt<bool> darwinUseClang(
+    "darwin-use-clang", cl::desc("Use clang instead of the direct Darwin linker"), cl::init(false));
+
+static eco::EcoBackendOptions backendOptions() {
+    eco::EcoBackendOptions options;
+    options.cache.enabled = objectCache;
+    options.cache.directory = objectCacheDirectory;
+    options.cache.maxBytes = objectCacheMaxBytes;
+    options.splitMinFunctions = splitMinFunctions;
+    options.splitLpt = splitLpt;
+    return options;
+}
+
 static cl::opt<std::string> frontendRunner(
     "frontend",
     cl::desc("Path to Node.js runner script (eco-boot-2-runner.js)"),
@@ -554,6 +578,8 @@ static int linkExecutable(const std::string &objectFile,
     eco::EcoNativeOptions opts;
     opts.verbose = verbose;
     opts.gcSections = gcSections;
+    opts.backendOptions = backendOptions();
+    opts.darwinUseClang = darwinUseClang;
     return eco::linkExecutable(objectFile, outputPath, opts,
                                outputIsSharedLib(outputPath));
 }
@@ -564,6 +590,8 @@ static int linkExecutable(const std::vector<std::string> &objectFiles,
     eco::EcoNativeOptions opts;
     opts.verbose = verbose;
     opts.gcSections = gcSections;
+    opts.backendOptions = backendOptions();
+    opts.darwinUseClang = darwinUseClang;
     return eco::linkExecutable(objectFiles, outputPath, opts,
                                outputIsSharedLib(outputPath));
 }
@@ -687,7 +715,7 @@ int main(int argc, char **argv) {
         }
         int rc;
         {
-            eco::LoweringStats::Scope scope(stats, "Link (clang++ driver)");
+            eco::LoweringStats::Scope scope(stats, "Link (system ld)");
             rc = linkExecutable(inputFilename, output);
         }
         if (printStats) {
@@ -757,6 +785,56 @@ int main(int argc, char **argv) {
     // translation, so that they are freed before the LLVM backend runs.
     // `llvmContext` and `llvmModule` are declared outside it to outlive it;
     // `llvmContext` comes first so that the module is destroyed before its
+    std::string errorMessage;
+    auto inputFile = openInputFile(mlirFile, &errorMessage);
+    if (!inputFile) {
+        llvm::errs() << "Error: " << errorMessage << "\n";
+        if (!tempMlirFile.empty())
+            llvm::sys::fs::remove(tempMlirFile);
+        return 1;
+    }
+
+    std::string manifestHash;
+    // Custom object roots are not encoded by the common manifest schema.
+    // Retain unit-object reuse, but never reuse a whole-input manifest that
+    // cannot distinguish two different --internalize-keep root sets.
+    if ((emitAction == EmitExe || emitAction == EmitObj) &&
+        !outputIsSharedLib(output) && eco::objCacheActive(backendOptions()) &&
+        dumpPreRS4GCIR.empty() && dumpRS4GCIR.empty() && !rs4gcAfterOpt &&
+        internalizeKeep.empty()) {
+        const bool objOnly = capOutputObjOnly(output);
+        manifestHash = eco::computeBackendManifestHash(
+            inputFile->getBuffer(), objOnly, optLevel.getValue(), splitCodegen,
+            static_cast<unsigned>(parallelOpt.getValue()),
+            capClosedWorld(output), backendOptions());
+        std::vector<std::string> cachedObjs;
+        if (eco::lookupBackendManifest(manifestHash, cachedObjs, backendOptions())) {
+            int rc = 0;
+            if (objOnly) {
+                eco::LoweringStats::Scope scope(stats,
+                                                "Relocatable link (ld -r)");
+                if (cachedObjs.size() == 1) {
+                    if (auto ec = llvm::sys::fs::copy_file(cachedObjs[0],
+                                                           output)) {
+                        rc = 1;
+                    }
+                } else {
+                    rc = eco::relocatableLink(cachedObjs, output);
+                }
+            } else {
+                eco::LoweringStats::Scope scope(stats, "Link (system ld)");
+                rc = linkExecutable(cachedObjs, output);
+            }
+            for (const auto &path : cachedObjs) { llvm::sys::fs::remove(path); }
+            if (rc == 0) {
+                if (!tempMlirFile.empty()) { llvm::sys::fs::remove(tempMlirFile); }
+                if (printStats) { stats.print(llvm::errs()); }
+                return 0;
+            }
+            eco::purgeBackendManifest(manifestHash, backendOptions());
+        }
+    }
+
     // context.
     llvm::LLVMContext llvmContext;
     llvm::StringMap<bool> reachTaken;
@@ -774,15 +852,6 @@ int main(int argc, char **argv) {
 #endif
     eco::loadRequiredDialects(context);
     context.allowUnregisteredDialects();
-
-    std::string errorMessage;
-    auto inputFile = openInputFile(mlirFile, &errorMessage);
-    if (!inputFile) {
-        llvm::errs() << "Error: " << errorMessage << "\n";
-        if (!tempMlirFile.empty())
-            llvm::sys::fs::remove(tempMlirFile);
-        return 1;
-    }
 
     llvm::SourceMgr sourceMgr;
     sourceMgr.AddNewSourceBuffer(std::move(inputFile), llvm::SMLoc());
@@ -811,7 +880,9 @@ int main(int argc, char **argv) {
 
     {
         eco::LoweringStats::Scope scope(stats, "MLIR lowering pipeline");
-        if (runPipeline(*module, stats, capPipelineOptions(output)) != 0) {
+        auto pipeOpts = capPipelineOptions(output);
+        pipeOpts.optLevel = optLevel.getValue();
+        if (runPipeline(*module, stats, pipeOpts) != 0) {
             if (!tempMlirFile.empty())
                 llvm::sys::fs::remove(tempMlirFile);
             return 1;
@@ -838,6 +909,7 @@ int main(int argc, char **argv) {
         const bool objOnly = capOutputObjOnly(output);
         const bool isExe = !objOnly && !outputIsSharedLib(output);
         eco::EcoBackendJob job;
+        job.options = backendOptions();
         job.kind = eco::BackendKind::EmitObjectFile;
         job.optLevel = optLevel > 0
             ? static_cast<llvm::CodeGenOptLevel>(std::min(optLevel.getValue(), 3u))
@@ -888,15 +960,19 @@ int main(int argc, char **argv) {
             }
             if (!tempMlirFile.empty())
                 llvm::sys::fs::remove(tempMlirFile);
+            if (!manifestHash.empty())
+                eco::storeBackendManifest(manifestHash,
+                                          backendResult.objectFiles, backendOptions());
             int rc = 0;
             if (objOnly) {
                 eco::LoweringStats::Scope scope(stats,
                                                 "Relocatable link (ld -r)");
                 rc = eco::relocatableLink(backendResult.objectFiles, objFile);
-                for (const std::string &f : backendResult.objectFiles)
-                    llvm::sys::fs::remove(f);
+                if (!llvm::StringRef(job.objectFilePath)
+                         .starts_with(eco::objCacheDir(backendOptions())))
+                    llvm::sys::fs::remove(job.objectFilePath);
             } else {
-                eco::LoweringStats::Scope scope(stats, "Link (clang++ driver)");
+                eco::LoweringStats::Scope scope(stats, "Link (system ld)");
                 rc = linkExecutable(backendResult.objectFiles, output);
                 if (!tempObjFile.empty())
                     llvm::sys::fs::remove(tempObjFile);
@@ -945,6 +1021,7 @@ int main(int argc, char **argv) {
         {
             eco::LoweringStats::Scope scope(stats, "LLVM RS4GC pipeline");
             eco::EcoBackendJob job;
+            job.options = backendOptions();
             job.kind = eco::BackendKind::DumpLLVMText;
             job.tm = tm.get();
             job.needsFramePointerAttr = true;
@@ -1069,6 +1146,7 @@ int main(int argc, char **argv) {
         eco::LoweringStats::Scope scope(stats,
             "LLVM backend (RS4GC + opt + object emission)");
         eco::EcoBackendJob job;
+        job.options = backendOptions();
         job.kind = eco::BackendKind::EmitObjectFile;
         job.tm = tm.get();
         job.optLevel = optLevel > 0
@@ -1092,6 +1170,13 @@ int main(int argc, char **argv) {
                 llvm::sys::fs::remove(f);
             return 1;
         }
+    }
+
+    // Whole-module jobs are cacheable too. Publish while their temporary
+    // object files still exist, before an object-only rename or final cleanup.
+    // The store records the whole-object form without partition side reports.
+    if (!manifestHash.empty()) {
+        eco::storeBackendManifest(manifestHash, backendResult.objectFiles, backendOptions());
     }
 
     if (verbose)
@@ -1128,7 +1213,7 @@ int main(int argc, char **argv) {
 
     int rc;
     {
-        eco::LoweringStats::Scope scope(stats, "Link (clang++ driver)");
+        eco::LoweringStats::Scope scope(stats, "Link (system ld)");
         rc = linkExecutable(backendResult.objectFiles, output);
     }
 

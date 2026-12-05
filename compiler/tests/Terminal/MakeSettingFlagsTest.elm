@@ -46,11 +46,16 @@ suite =
             , test "-O=1" <| \_ -> optLevelOf [ "-O=1" ] |> Expect.equal (Ok 1)
             , test "-O 1, with a positional argument after" <| \_ -> optLevelOf [ "-O", "1", "Main.elm" ] |> Expect.equal (Ok 1)
             , test "a lone -O at the end has no value" <| \_ -> optLevelOf [ "Main.elm", "-O" ] |> Expect.equal (Err "no value: opt-level")
+            , test "--opt-level=auto restores mode-dependent optimization" <| \_ -> optLevelOf [ "--opt-level=auto" ] |> Expect.equal (Ok -1)
             , test "--opt-level=4 is out of range" <| \_ -> optLevelOf [ "--opt-level=4" ] |> Expect.equal (Err "bad value: opt-level 4")
             , test "without a flag the default stays" <| \_ -> optLevelOf [ "Main.elm" ] |> Expect.equal (Ok Config.default.native.optLevel)
             ]
         , describe "the other settings"
-            [ test "--split-codegen=8" <|
+            [ test "--object-cache=off" <|
+                \_ -> settingsOf [ "--object-cache=off" ] |> Result.map (.native >> .cacheEnabled) |> Expect.equal (Ok False)
+            , test "--object-cache=maybe is rejected" <|
+                \_ -> settingsOf [ "--object-cache=maybe" ] |> Result.map (\_ -> ()) |> Expect.equal (Err "bad value: object-cache maybe")
+            , test "--split-codegen=8" <|
                 \_ -> settingsOf [ "--split-codegen=8" ] |> Result.map (.native >> .splitCodegen) |> Expect.equal (Ok 8)
             , test "--parallel-opt=dev" <|
                 \_ -> settingsOf [ "--parallel-opt=dev" ] |> Result.map (.native >> .parallelOpt) |> Expect.equal (Ok Config.ParallelDev)

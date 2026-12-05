@@ -862,41 +862,42 @@ Error joinPartitionGcLeafReports(
 }
 
 unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
-                                      bool eligible) {
+                                      bool eligible, unsigned minFunctions) {
     if (!eligible || request == 1)
         return 1;
-    // Only split modules with enough functions to amortize the per-partition
-    // thread + link overhead. ECO_SPLIT_MIN_FUNCS lowers the threshold so
-    // tests can force a split on small programs.
-    static const unsigned kMinFnsToSplit = [] {
-        if (const char *e = ::getenv("ECO_SPLIT_MIN_FUNCS"))
-            return (unsigned)strtoul(e, nullptr, 10);
-        return 4000u;
-    }();
-    if (numDefinedFns < kMinFnsToSplit)
+    // The caller resolves policy once; independent jobs must not inherit a
+    // process-global split threshold from an earlier invocation.
+    if (numDefinedFns < minFunctions)
         return 1;
     unsigned cores = std::max(1u, std::thread::hardware_concurrency());
     // Auto uses every core, with no fixed cap.
     unsigned want = (request == 0) ? cores : request;
     // An explicit count is taken as given, but a partition never has no
-    // function to hold. Auto makes ~1 partition per 2000 functions, at least
-    // 2 once we've decided to split.
+    // function to hold. Auto snaps to a stable power-of-2 bucket count (or
+    // cores) once above minFunctions so adding/removing a few functions does
+    // not shift N and invalidate every cached `.o` partition.
     if (request != 0)
         return std::max(1u, std::min(want, numDefinedFns));
-    unsigned bySize = std::max(2u, numDefinedFns / 2000u);
-    return std::min(want, bySize);
+    unsigned rawBuckets = std::max(2u, numDefinedFns / 256u);
+    unsigned stable = 2u;
+    while (stable * 2u <= rawBuckets && stable * 2u <= want)
+        stable *= 2u;
+    if (rawBuckets >= want)
+        stable = want;
+    return std::min(want, stable);
 }
 
 namespace {
 
 // Returns the partition count `choosePartitionCountForCount` gives for the
 // number of functions `m` defines.
-unsigned choosePartitionCount(const Module &m, unsigned request, bool eligible) {
+unsigned choosePartitionCount(const Module &m, unsigned request, bool eligible,
+                              unsigned minFunctions) {
     unsigned numDefinedFns = 0;
     for (const Function &F : m)
         if (!F.isDeclaration())
             ++numDefinedFns;
-    return choosePartitionCountForCount(numDefinedFns, request, eligible);
+    return choosePartitionCountForCount(numDefinedFns, request, eligible, minFunctions);
 }
 
 } // namespace
@@ -963,6 +964,9 @@ std::unique_ptr<TargetMachine> createEcoTargetMachine(Module &module,
     targetOpts.FunctionSections = true;
     targetOpts.DataSections = true;
     auto codeGenOpt = static_cast<CodeGenOptLevel>(std::min(optLevel, 3u));
+    if (codeGenOpt == CodeGenOptLevel::None) {
+        targetOpts.EnableFastISel = true;
+    }
 
     // Pinned CPU and features, never the host's: see kEcoTargetCPU.
     TargetMachine *tm = target->createTargetMachine(
@@ -986,18 +990,6 @@ std::unique_ptr<TargetMachine> createEcoTargetMachine(Module &module,
 static bool isLeafImportCopy(const Function &f) {
     return !f.isDeclaration() && f.hasAvailableExternallyLinkage() &&
            f.hasFnAttribute("gc-leaf-function");
-}
-
-// Returns whether a partition worker under parallel-opt `cgu` keeps a `$cap`
-// import copy stamped `gc-leaf-function` past the prepass, so the -O2
-// inliner can inline it at the sites the prepass did not (plan 08 step 5).
-// On unless `ECO_SPLIT_KEEP_LEAF_CAP_COPIES` is `0`.
-static bool keepLeafCapCopies() {
-    static const bool on = [] {
-        const char *e = ::getenv("ECO_SPLIT_KEEP_LEAF_CAP_COPIES");
-        return !(e && std::strcmp(e, "0") == 0);
-    }();
-    return on;
 }
 
 // Stops the process with a fatal error if a definition in `m` stamped
@@ -4934,10 +4926,10 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // post-RS4GC inliner. Leaf import copies (plan 08 P) stay: they are
     // stamped GC-free, so RS4GC gives them no statepoint, and the -O2 inliner
     // may inline them as it would an owned body. A `$cap` copy stamped
-    // GC-free stays too under `cgu` when `keepLeafCapCopies` is on.
+    // GC-free stays too under `cgu` when the job keeps leaf cap copies.
     const bool keepCap = job.partition &&
                          job.parallelOpt == ParallelOpt::Cgu &&
-                         keepLeafCapCopies();
+                         job.options.splitKeepLeafCapCopies;
     for (Function &f : m)
         if (!f.isDeclaration() && f.hasAvailableExternallyLinkage() &&
             !(isLeafImportCopy(f) &&
@@ -5056,7 +5048,8 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
         // Decide the partition count here (the shared policy of
         // choosePartitionCount) rather than in each driver.
         unsigned numParts =
-            choosePartitionCount(m, job.splitCodegen, job.splitEligible);
+            choosePartitionCount(m, job.splitCodegen, job.splitEligible,
+                                 job.options.splitMinFunctions);
         // When parallel-opt is enabled the per-partition workers optimize;
         // otherwise they only emit (whole-module opt already ran above).
         const ParallelOpt perPart =
@@ -5135,16 +5128,13 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     }
 
     case BackendKind::JITInvokePacked: {
-        // JIT path: always run makeOptimizingTransformer at job.optLevel
-        // (level 0 does little). `job.tm` may be null.
-        //
-        // `job` must stay alive for the whole call: a caller that reaches
-        // this through a non-owning callable bound to a temporary reads a
-        // dead `job` and passes a garbage opt level here. The Windows skip
-        // below is kept until it has been tested on Windows.
+        // JIT path: skip constructing LLVM's PassBuilder/ModulePassManager at
+        // -O0 since level 0 does nothing useful and costs startup time.
 #if defined(_WIN32)
         return Error::success();
 #else
+        if (job.optLevel == CodeGenOptLevel::None)
+            return Error::success();
         auto optPipeline = mlir::makeOptimizingTransformer(
             static_cast<unsigned>(job.optLevel), /*sizeLevel=*/0, job.tm);
         if (auto err = optPipeline(&m))

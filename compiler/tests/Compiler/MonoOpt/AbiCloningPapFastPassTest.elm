@@ -78,6 +78,7 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as IdentityRegistry
 import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Data.BitSet as BitSet
 import Dict
@@ -470,6 +471,8 @@ registryOf entries =
     , mapping = Mono.specKeyMapEmpty
     , reverseMapping = Array.fromList entries
     , countByGlobal = Kv.empty
+    , creationKeys = Array.empty
+    , identityTables = IdentityRegistry.emptyRegistry.identityTables
     }
 
 
@@ -531,7 +534,8 @@ the other tables are empty.
 -}
 run : Dict.Dict Int Mono.MemberOrigin -> Mono.SpecializationRegistry -> List Mono.MonoNode -> List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
 run memberOrigins registry specNodes exprs =
-    AbiCloning.abiCloningPass True True
+    AbiCloning.abiCloningPass True
+        True
         (Mono.MonoGraph
             { nodes =
                 Array.fromList

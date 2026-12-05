@@ -35,6 +35,8 @@
 #ifndef ECO_NATIVE_DRIVER_H
 #define ECO_NATIVE_DRIVER_H
 
+#include "EcoNativeOptions.h"
+
 #include <string>
 #include <vector>
 
@@ -53,13 +55,18 @@ class LoweringStats;
  * that a value is in range.
  */
 struct EcoNativeOptions {
+    EcoBackendOptions backendOptions;
+
+    // Use the clang driver instead of the direct Darwin linker.
+    bool darwinUseClang = false;
+
     // The LLVM optimization level, 0 to 3. A value above 3 is treated as 3.
     unsigned optLevel = 2;
 
-    // The requested number of partitions to emit in parallel: 0 for
-    // automatic, 1 for none, or an explicit count, with the meaning
-    // `EcoBackendJob::splitCodegen` gives it. Applies to executable output,
-    // and to object output where `relocatableLink` exists.
+    // The requested parallel worker count: 0 for automatic, 1 for the
+    // unsplit whole-module path, or an explicit count. Stage A unit
+    // membership and object count are independent of worker count. Applies
+    // to executables and object output where `relocatableLink` exists.
     unsigned splitCodegen = 0;
 
     // The parallel-optimization tier: 1 for `ParallelOpt::Dev`, 2 for

@@ -23,6 +23,8 @@ extern "C" {
 int eco_native_lower_and_link(const char *mlirPath, const char *outputPath,
                               const char *rootModule, int optLevel,
                               int splitCodegen, int parallelOpt);
+int eco_native_lower_and_link_configured(const char *optionsJson, const char *mlirPath,
+                                         const char *outputPath, const char *rootModule);
 int eco_native_lower_and_link_bytes(const char *bytes, size_t len,
                                      const char *outputPath);
 }
@@ -66,6 +68,23 @@ HPointer lowerAndLinkBody(HPointer captured) {
             "(rc=" + std::to_string(rc) + ")");
     }
     return succeedUnit();
+}
+
+// The nested pairs keep all four strings rooted until the binding is stepped.
+HPointer lowerAndLinkConfiguredBody(HPointer captured) {
+    auto *pair = static_cast<Tuple2 *>(Elm::Allocator::resolveFast(captured));
+    auto *inputs = static_cast<Tuple2 *>(Elm::Allocator::resolveFast(pair->a.p));
+    auto *outputs = static_cast<Tuple2 *>(Elm::Allocator::resolveFast(pair->b.p));
+    std::string options = toString(Export::encode(inputs->a.p));
+    std::string mlir = toString(Export::encode(inputs->b.p));
+    std::string output = toString(Export::encode(outputs->a.p));
+    std::string root = toString(Export::encode(outputs->b.p));
+    int status = eco_native_lower_and_link_configured(options.c_str(), mlir.c_str(),
+                                                       output.c_str(), root.c_str());
+    if (status < 0) {
+        return failString("Eco.NativeDriver.lowerAndLinkConfigured: compiler or launch failure");
+    }
+    return succeedInt(status);
 }
 
 // Runs the in-memory form of the driver on the `( bytes, outputPath )` tuple `captured` and returns the Task
@@ -119,6 +138,21 @@ uint64_t lowerAndLink(int64_t optLevel, int64_t splitCodegen,
     HPointer payload = Elm::alloc::tuple2(
         Elm::alloc::boxed(paths), Elm::alloc::boxed(settings), 0);
     return Export::encode(Eco::Kernel::makeBinding<lowerAndLinkBody>(payload));
+}
+
+uint64_t lowerAndLinkConfigured(uint64_t optionsJson, uint64_t mlirPath,
+                                uint64_t outputPath, uint64_t rootModule) {
+    HPointer options = Export::decode(optionsJson);
+    HPointer mlir = Export::decode(mlirPath);
+    HPointer output = Export::decode(outputPath);
+    HPointer root = Export::decode(rootModule);
+    Elm::StackRootGuard guard(&options, &mlir, &output, &root);
+    HPointer inputs = Elm::alloc::tuple2(Elm::alloc::boxed(options), Elm::alloc::boxed(mlir), 0);
+    Elm::StackRootGuard inputGuard(&inputs);
+    HPointer outputs = Elm::alloc::tuple2(Elm::alloc::boxed(output), Elm::alloc::boxed(root), 0);
+    Elm::StackRootGuard outputGuard(&outputs);
+    HPointer payload = Elm::alloc::tuple2(Elm::alloc::boxed(inputs), Elm::alloc::boxed(outputs), 0);
+    return Export::encode(Eco::Kernel::makeBinding<lowerAndLinkConfiguredBody>(payload));
 }
 
 uint64_t lowerAndLinkBytes(uint64_t bytes, uint64_t outputPath) {

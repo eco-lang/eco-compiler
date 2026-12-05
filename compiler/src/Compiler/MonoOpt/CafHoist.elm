@@ -59,8 +59,10 @@ way.
 Once `maxHoists` specs have been minted, a candidate that would need a new
 spec is left where it is. Minted specs are appended after the existing nodes,
 named `hoist_0`, `hoist_1`, ... in the module `CafHoist` of the package
-`eco/hoisted`, in the order they were minted. Bodies are visited in SpecId
-order, so the result is deterministic.
+`eco/hoisted`, in the order they were minted. These are internal diagnostics,
+not external names. Shared closure-free CAFs retain canonical body provenance
+in that explicit synthetic unit; closure-bearing CAFs retain their enclosing
+specialization and a local ordinal. Neither external key includes this index.
 
 @docs run, Stats, emptyStats, renderStats
 @docs zeroRegions, kindTagOf, typeTouchesBytes
@@ -72,6 +74,7 @@ import Compiler.Core.Annotation as A
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.StableIdentity as StableIdentity
 import Compiler.MonoOpt.CsePurity as CsePurity
 import Data.BitSet as BitSet exposing (BitSet)
 import Data.NonEmptyList as NE
@@ -205,6 +208,9 @@ the specs from which no `Debug` kernel is reachable.
 type alias Ctx =
     { nextId : Int
     , minted : List ( Mono.MonoExpr, Mono.MonoType )
+    , currentOwner : Int
+    , localOrdinal : Int
+    , creationKeys : Array.Array (Maybe Mono.IdentityProvenance)
     , dedupe : Dict String (Mono.SpecMap (List ( Mono.MonoExpr, Int )))
     , stats : Stats
     , maxHoists : Int
@@ -222,17 +228,22 @@ CAF specs, as the module documentation describes, and counts of what was done.
 The graph's registry must have `nextId` equal to the number of nodes and a
 `reverseMapping` of the same length, because new specs are numbered from
 `nextId` and appended to both; otherwise this crashes. The new specs get
-entries in `nodes` and `reverseMapping` only: the forward `mapping`,
+entries in `nodes`, `reverseMapping` and immutable `creationKeys`: the forward `mapping`,
 `countByGlobal` and `callEdges` are not extended.
 
 -}
 run : { minNodes : Int, maxHoists : Int } -> Mono.MonoGraph -> ( Mono.MonoGraph, Stats )
 run cfg (Mono.MonoGraph g) =
     let
+        retainedRegistry = StableIdentity.retainLambdaProvenance (Mono.MonoGraph g)
+
         ctx0 : Ctx
         ctx0 =
             { nextId = g.registry.nextId
             , minted = []
+            , currentOwner = 0
+            , localOrdinal = 0
+            , creationKeys = g.registry.creationKeys
             , dedupe = Dict.empty
             , stats = emptyStats
             , maxHoists = cfg.maxHoists
@@ -246,7 +257,7 @@ run cfg (Mono.MonoGraph g) =
                         Just node ->
                             let
                                 ( node1, accCtx1 ) =
-                                    hoistNode cfg.minNodes accCtx node
+                                    hoistNode cfg.minNodes { accCtx | currentOwner = Array.length accNodes, localOrdinal = 0 } node
                             in
                             ( Array.push (Just node1) accNodes, accCtx1 )
 
@@ -288,6 +299,8 @@ run cfg (Mono.MonoGraph g) =
             , mapping = g.registry.mapping
             , reverseMapping = reverseMappingWithHoists
             , countByGlobal = g.registry.countByGlobal
+            , creationKeys = ctxFinal.creationKeys
+            , identityTables = retainedRegistry.identityTables
             }
     in
     ( Mono.MonoGraph
@@ -660,6 +673,18 @@ budget.
 mintOrDedupe : Ctx -> Candidate -> ( Mono.MonoExpr, Ctx )
 mintOrDedupe ctx cand =
     let
+        ( expr, next ) =
+            mintOrDedupeAtSite ctx cand
+    in
+    ( expr, { next | localOrdinal = ctx.localOrdinal + 1 } )
+
+
+{-| Processes one owner-local candidate ordinal, whether reused or newly minted.
+A candidate deduplicated by an earlier owner must not shift later private sites.
+-}
+mintOrDedupeAtSite : Ctx -> Candidate -> ( Mono.MonoExpr, Ctx )
+mintOrDedupeAtSite ctx cand =
+    let
         ty =
             Mono.typeOf cand.expr
     in
@@ -747,6 +772,17 @@ mintOrBudget ctx cand ty maybeKey =
         , { ctx
             | nextId = sid + 1
             , minted = ( cand.expr, ty ) :: ctx.minted
+            , creationKeys =
+                Array.push
+                    (Just
+                        (if cand.hasClosure then
+                            Mono.IdentityParts [ Mono.IdentityAtom "hoisted-caf", Mono.IdentitySpec ctx.currentOwner, Mono.IdentityAtom (String.fromInt ctx.localOrdinal) ]
+
+                         else
+                            Mono.IdentityParts [ Mono.IdentityAtom "shared-hoisted-caf", Mono.IdentityGlobal (Mono.Global (ModuleName.Canonical ( "eco", "hoisted" ) "CafHoist") "$shared"), Mono.IdentityExpr cand.expr ]
+                        )
+                    )
+                    ctx.creationKeys
             , dedupe = dedupe1
             , stats = stats1
           }
