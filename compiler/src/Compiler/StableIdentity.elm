@@ -157,7 +157,7 @@ buildChecked registry =
                                             encodeStateMemo registry [ ( "spec", sid ) ] provenance Dict.empty acc.memo
 
                                         memo2 =
-                                            if not enc.hasBackref then
+                                            if not enc.hasBackref && Dict.isEmpty enc.alpha then
                                                 Dict.insert ( "spec", sid ) enc.encoded enc.memo
 
                                             else
