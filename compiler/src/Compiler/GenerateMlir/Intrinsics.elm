@@ -19,7 +19,8 @@ is. Strings and Lists are always `!eco.value` operands.
 
 Most operations are one MLIR operation. Three need more: `StringOrderCompare`
 is a three-way compare followed by a test of its sign against zero; `ValueEq`
-with `negate` (`/=`) is `eco.value.eq` followed by `eco.bool.not`; and `BoolEq`
+with `negate` (`/=`) is `eco.value.eq` followed by `eco.bool.not`; `StringEq`
+is the same with `eco.string.eq`; and `BoolEq`
 without `negate` (`==`) is `eco.bool.xor` followed by `eco.bool.not`, since
 `eco.bool.xor` already computes `/=`. The operations of the extension of
 plans/eco-span-06-eta-expand.md are sequences with loops and a fallback kernel
@@ -164,6 +165,9 @@ operationResultMlirType operation =
             I1
 
         ValueEq _ _ _ ->
+            I1
+
+        StringEq _ _ _ ->
             I1
 
         BoolEq _ _ _ ->
@@ -377,6 +381,9 @@ unboxOperands ctx operation =
 
         ValueEq r a b ->
             unbox2 ctx (ValueEq r) ( a, Types.ecoValue ) ( b, Types.ecoValue )
+
+        StringEq r a b ->
+            unbox2 ctx (StringEq r) ( a, Types.ecoValue ) ( b, Types.ecoValue )
 
         BoolEq r a b ->
             unbox2 ctx (BoolEq r) ( a, I1 ) ( b, I1 )
@@ -596,7 +603,7 @@ generateOperationOps ctx operation resultVar =
             ArraySpan.appendN ctx resultVar n dest source elementMlirType
 
         AppendString a b ->
-            single (Ops.ecoBinaryOp ctx "eco.string.append" resultVar ( a, Types.ecoValue ) ( b, Types.ecoValue ) Types.ecoValue)
+            StringSpan.append ctx resultVar a b
 
         AppendList { elemKind } a b ->
             -- With chunked lists the element kind lets the list template expand the append
@@ -665,6 +672,9 @@ generateOperationOps ctx operation resultVar =
 
         ValueEq { negate } a b ->
             emitEqMaybeNegated ctx "eco.value.eq" Types.ecoValue negate resultVar a b
+
+        StringEq { negate } a b ->
+            emitEqMaybeNegated ctx "eco.string.eq" Types.ecoValue negate resultVar a b
 
         BoolEq { negate } a b ->
             emitEqMaybeNegated ctx "eco.bool.xor" I1 (not negate) resultVar a b

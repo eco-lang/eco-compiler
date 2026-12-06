@@ -198,20 +198,6 @@ void NurserySpace::updateBounds() {
     high_end_ = high_base_ ? high_base_ + slice_.capacity : nullptr;
 }
 
-void *NurserySpace::allocate(size_t size) {
-    size = (size + 7) & ~7;
-
-    // Only the slow path is timed (`allocateSlow`), so the fast path carries no clock reads.
-    if (bump_.ptr + size <= bump_.end) {
-        void* result = bump_.ptr;
-        bump_.ptr += size;
-        GC_STATS_MINOR_RECORD_ALLOC(stats, size);
-        return result;
-    }
-
-    return allocateSlow(size);
-}
-
 void* NurserySpace::allocateSlow(size_t size) {
 #if ENABLE_GC_STATS
     auto t0 = GC_STATS_TIMER_START();

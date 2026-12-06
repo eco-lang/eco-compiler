@@ -1356,7 +1356,7 @@ configuration and the SSA types of the operands.
 
 `StringLength`, `AppendString`, `AppendList` and `StringOrderCompare` are
 admitted when their configuration flag is on. `ValueEq` also needs both
-operands to be an `!eco.value` already, because the intrinsic path can unbox
+operands to be an `!eco.value` already (`StringEq` needs only that), because the intrinsic path can unbox
 but not box, and an operand may arrive as a value aggregate; so does
 `CompositeCompare`, which has no flag. `ConstructList`
 needs its flag, and admits a primitive head slot only when the head's SSA type
@@ -1402,6 +1402,9 @@ gateIntrinsic ctx intrinsic =
 
                 KernelIntrinsics.ValueEq _ ( _, lhsTy ) ( _, rhsTy ) ->
                     admitIf (ctx.ecoConfig.valueEq && Types.isEcoValueType lhsTy && Types.isEcoValueType rhsTy)
+
+                KernelIntrinsics.StringEq _ ( _, lhsTy ) ( _, rhsTy ) ->
+                    admitIf (Types.isEcoValueType lhsTy && Types.isEcoValueType rhsTy)
 
                 KernelIntrinsics.CompositeCompare _ ( _, lhsTy ) ( _, rhsTy ) ->
                     admitIf (Types.isEcoValueType lhsTy && Types.isEcoValueType rhsTy)

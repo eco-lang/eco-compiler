@@ -107,8 +107,19 @@ public:
 
     // Allocates `size` bytes, rounded up to a multiple of 8, and returns them, or returns null when they do not
     // fit below `end`. It never collects itself: on null the caller must run a minor collection and retry. The
-    // bytes are not cleared.
-    void *allocate(size_t size);
+    // bytes are not cleared. Inline, so that the runtime's allocations bump without a call
+    // (plans/native-vs-js-gaps-2.md M7); only the slow path is timed (`allocateSlow`), so the fast path carries
+    // no clock reads.
+    void* allocate(size_t size) {
+        size = (size + 7) & ~static_cast<size_t>(7);
+        if (__builtin_expect(bump_.ptr + size <= bump_.end, 1)) {
+            void* result = bump_.ptr;
+            bump_.ptr += size;
+            GC_STATS_MINOR_RECORD_ALLOC(stats, size);
+            return result;
+        }
+        return allocateSlow(size);
+    }
 
     // Returns the roots this nursery's collections start from.
     RootSet& getRootSet() { return root_set; }

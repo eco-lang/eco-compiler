@@ -21,6 +21,7 @@
 #include "../../runtime/src/allocator/HeapHelpers.hpp"
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "../../runtime/src/allocator/RootSet.hpp"
+#include "../../runtime/src/allocator/NurserySpace.hpp"
 #include "TestHelpers.hpp"
 #include <cstdint>
 #include <cstring>
@@ -33,6 +34,7 @@ using namespace Elm;
 using namespace Elm::TestHelpers;
 
 extern "C" Elm::HPtr eco_string_flat(Elm::HPtr s);
+extern "C" uint64_t eco_string_flat_cached(uint64_t rope);
 
 namespace {
 
@@ -508,6 +510,99 @@ void test_flat_cache_alternation() { G1SyntheticHeapScope g1Synthetic;
     rs.restoreStackRangePoint(saved);
 }
 
+// plans/native-vs-js-gaps-2.md M1: `indexes` and `split` on a rope of at least 4,096 units search it in place
+// the first time and through its flat copy (eco_string_flat's cache) when it is searched again, and `contains`
+// uses a copy the cache holds; every result matches a naive search of the text, across collections. Ropes of
+// ASCII leaves (a UTF-8 copy) and with `é` and surrogate pairs (a UTF-16 copy), in every leaf form.
+void test_search_long_ropes_flat_on_repeat() { G1SyntheticHeapScope g1Synthetic;
+    auto& alloc = initAllocator();
+    Gen g(kSeed + 5);
+    RootedPool pool;
+    for (int round = 0; round < 60; ++round) {
+        pool.reset();
+        const bool wide = round % 3 == 2;
+        std::u16string t;
+        std::vector<unsigned> leaves;
+        while (t.size() < 4096 + g.below(4000)) {
+            std::u16string c = g.piece(60 + g.below(140), wide && g.chance(30));
+            t += c;
+            leaves.push_back(pool.put(buildLeaf(g, pool, c)));
+        }
+        const unsigned hay = buildTree(g, pool, leaves);
+        TEST_ASSERT(StringOps::isRope(rz(pool.slot[hay])));
+        auto where = [&](const char* op, int k) {
+            return std::string(op) + " (seed " + std::to_string(kSeed + 5) + ", round " + std::to_string(round) +
+                   ", case " + std::to_string(k) + ")";
+        };
+        for (int k = 0; k < 6; ++k) {
+            std::u16string nt = needleText(g, t);
+            unsigned ns = pool.put(buildNeedle(g, pool, nt));
+            std::vector<size_t> want = naive(t, nt, false);
+            std::vector<i64> got = intList(StringOps::indexes(rz(pool.slot[ns]), rz(pool.slot[hay])));
+            if (got != std::vector<i64>(want.begin(), want.end())) TEST_FAIL(where("indexes", k));
+            // From the second search on, the cache holds the rope's copy.
+            if (k >= 1 && eco_string_flat_cached(hpBits(pool.slot[hay])) == 0) TEST_FAIL(where("cached", k));
+            if (k == 3) alloc.minorGC();
+            if (StringOps::contains(rz(pool.slot[ns]), rz(pool.slot[hay])) != !want.empty())
+                TEST_FAIL(where("contains", k));
+            unsigned ps = pool.put(StringOps::split(rz(pool.slot[ns]), rz(pool.slot[hay])));
+            std::vector<std::u16string> wantParts;
+            size_t start = 0;
+            for (size_t i : want) {
+                wantParts.push_back(t.substr(start, i - start));
+                start = i + nt.size();
+            }
+            wantParts.push_back(t.substr(start));
+            if (stringList(pool.slot[ps]) != wantParts) TEST_FAIL(where("split", k));
+            TEST_ASSERT(StringOps::toStdU16String(rz(pool.slot[hay])) == t);
+        }
+    }
+}
+
+// eco_string_flat keys a rope's flat copy by the rope's word after the copy is made. The copy's allocation
+// may collect and move a young rope; keyed by the word it was called with, the entry would never be hit
+// again, and the cache's root scanner would evacuate a word that no longer names the rope at the next
+// collection. `requestMinor` makes the copy's allocation collect on every run, for a UTF-8 and a UTF-16 copy.
+void test_flat_cache_rope_moved_by_copy() { G1SyntheticHeapScope g1Synthetic;
+    auto& alloc = initAllocator();
+    NurserySpace* nursery = AllocatorTestAccess::getNursery(alloc);
+    TEST_ASSERT(nursery != nullptr);
+    for (int wide = 0; wide < 2; ++wide) {
+        HPointer slots[2];   // the rope, its flat copy
+        std::fill(std::begin(slots), std::end(slots), alloc::emptyString());
+        auto& rs = alloc.getRootSet();
+        size_t saved = rs.stackRangePoint();
+        rs.pushStackRootRange(slots, 2, ~0ULL);
+        HPointer l = alloc::allocString(std::u16string(300, u'k'));
+        HPointer r;
+        {
+            StackRootGuard g(&l);
+            r = alloc::allocString(wide ? std::u16string(200, u'é') : std::u16string(200, u'q'));
+        }
+        {
+            StackRootGuard g(&l, &r);
+            slots[0] = StringOps::makeRope(l, r);
+        }
+        void* before = Allocator::resolveFast(slots[0]);
+        TEST_ASSERT(StringOps::isRope(before));
+        TEST_ASSERT(NurserySpaceTestAccess::contains(*nursery, before));
+
+        const uint64_t seq0 = nursery->minorSeq();
+        TEST_ASSERT(nursery->requestMinor());
+        slots[1] = eco_string_flat(HPtr::fromBits(hpBits(slots[0]))).toHPointer();
+        TEST_ASSERT(nursery->minorSeq() == seq0 + 1);
+        TEST_ASSERT(Allocator::resolveFast(slots[0]) != before);
+
+        // The rope's word now finds the copy, before and after another collection.
+        TEST_ASSERT(hpBits(eco_string_flat(HPtr::fromBits(hpBits(slots[0]))).toHPointer()) == hpBits(slots[1]));
+        alloc.minorGC();
+        TEST_ASSERT(hpBits(eco_string_flat(HPtr::fromBits(hpBits(slots[0]))).toHPointer()) == hpBits(slots[1]));
+        TEST_ASSERT(!StringOps::isRope(Allocator::resolveFast(slots[1])));
+        TEST_ASSERT(StringOps::equal(Allocator::resolveFast(slots[1]), Allocator::resolveFast(slots[0])));
+        rs.restoreStackRangePoint(saved);
+    }
+}
+
 } // namespace
 
 void registerStringRopeSearchTests(Testing::TestSuite& suite) {
@@ -527,4 +622,8 @@ void registerStringRopeSearchTests(Testing::TestSuite& suite) {
                                 test_operations_on_ropes));
     suite.add(Testing::TestCase("eco_string_flat keeps the last four ropes' flat copies, across collections",
                                 test_flat_cache_alternation));
+    suite.add(Testing::TestCase("indexes, split and contains on a long rope searched again go through its flat copy, as the text",
+                                test_search_long_ropes_flat_on_repeat));
+    suite.add(Testing::TestCase("eco_string_flat keys a flat copy by the rope's word after the copy's allocation moved it",
+                                test_flat_cache_rope_moved_by_copy));
 }

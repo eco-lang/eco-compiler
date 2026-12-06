@@ -169,6 +169,39 @@ HPointer u16ToElmString(const std::u16string& s) {
     return allocString(s);
 }
 
+// Returns a new Elm String holding the `n` units at `p` (C++ memory, which no collection moves): a UTF-8 form
+// when they are all ASCII and UTF-8 Strings are enabled, as `StringOps::append` makes an all-ASCII result,
+// so that `++` on a match joins bytes (plans/native-vs-js-gaps-2.md M6); UTF-16 otherwise. A GC point unless
+// `n` is 0.
+HPointer unitsToElmString(const char16_t* p, size_t n) {
+    if (n == 0) return emptyString();
+    if (Allocator::instance().getConfig().utf8_strings_enabled) {
+        char16_t acc = 0;
+        for (size_t i = 0; i < n; ++i) acc |= p[i];
+        if (acc < 0x80) {
+            StringOps::AsciiOut out = StringOps::allocAsciiOut(n);
+            for (size_t i = 0; i < n; ++i) out.dst[i] = static_cast<u8>(p[i]);
+            return StringOps::finishAsciiOut(out);
+        }
+    }
+    return allocString(reinterpret_cast<const u16*>(p), n);
+}
+
+// Appends the units of the Elm String `strEnc` (any form; the Empty constant adds none) to `out`, read where
+// they lie. Allocates nothing on the GC heap.
+void appendStringUnits(std::u16string& out, uint64_t strEnc) {
+    void* ptr = Export::toPtr(strEnc);
+    if (!ptr) return;
+    StringOps::forEachSegmentEx(
+        ptr,
+        [&](const u16* p, u32 k) { out.append(reinterpret_cast<const char16_t*>(p), k); },
+        [&](const u8* p, u32 k) {
+            const size_t at = out.size();
+            out.resize(at + k);
+            for (u32 i = 0; i < k; ++i) out[at + i] = static_cast<char16_t>(p[i]);
+        });
+}
+
 // Returns the compiled pattern that the Elm `Regex` value `regexEnc` names, or
 // null if the word does not decode to a pointer, the object's constructor field
 // is not `CTOR_REGEX`, or its id is not in the side table. The object's tag is
@@ -206,14 +239,14 @@ Submatches submatchesOf(const UnitMatch& match) {
 
 // Returns a new Elm `Match` record
 // { match : String, index : Int, number : Int, submatches : List (Maybe String) }
-// built from `matchStr`, `index`, `number` and `submatches`, where a
+// built from the `matchLen` units at `matchUnits` (C++ memory), `index`, `number` and `submatches`, where a
 // submatch whose flag is false becomes `Nothing`. A GC point.
 //
 // The slots follow the compiler's record layout: unboxed fields first, then
 // boxed ones, each group sorted by name, so the order is index, number, match,
 // submatches. The kind mask `0b0101`, which `record` reads as 2 bits per slot,
 // makes slots 0 and 1 Int and slots 2 and 3 boxed.
-HPointer createMatch(const std::u16string& matchStr, int64_t index, int64_t number,
+HPointer createMatch(const char16_t* matchUnits, size_t matchLen, int64_t index, int64_t number,
                      const Submatches& submatches) {
     // Root submatchList (built across the loop's allocs) and matchStrHP
     // (held across record's alloc) — each u16ToElmString / just / cons /
@@ -239,9 +272,11 @@ HPointer createMatch(const std::u16string& matchStr, int64_t index, int64_t numb
         submatchList = cons(boxed(submatchValue), submatchList, true);
     }
 
-    matchStrHP = u16ToElmString(matchStr);
+    matchStrHP = unitsToElmString(matchUnits, matchLen);
 
-    std::vector<Unboxable> fields(4);
+    // One buffer per thread for the four fields: `record` copies them out before anything can call back
+    // into Elm, so a nested regex call never finds it in use (plans/native-vs-js-gaps-2.md M6).
+    static thread_local std::vector<Unboxable> fields(4);
     fields[0].i = index;
     fields[1].i = number;
     fields[2].p = matchStrHP;
@@ -249,8 +284,12 @@ HPointer createMatch(const std::u16string& matchStr, int64_t index, int64_t numb
 
     u64 unboxedMask = 0b0101;
 
-    // record() roots all boxed entries of `fields` internally before alloc.
-    return record(fields, unboxedMask);
+    // record() roots all boxed entries of `fields` internally before alloc. Nothing of the match stays in the
+    // buffer after the call.
+    HPointer result = record(fields, unboxedMask);
+    fields[2].i = 0;
+    fields[3].i = 0;
+    return result;
 }
 
 } // anonymous namespace
@@ -359,8 +398,9 @@ HPtr Elm_Kernel_Regex_findAtMost(int64_t n, HPtr regex, HPtr str) {
             if (n > 0 && matchNum >= n) break;
 
             const UnitMatch& match = *it;
-            HPointer matchRecord = createMatch(match.str(), static_cast<int64_t>(match.position()),
-                                               matchNum + 1, submatchesOf(match));
+            const size_t matchStart = static_cast<size_t>(match.position());
+            HPointer matchRecord = createMatch(subject.data() + matchStart, static_cast<size_t>(match.length()),
+                                               static_cast<int64_t>(matchStart), matchNum + 1, submatchesOf(match));
             matches.push(matchRecord);
             ++matchNum;
         }
@@ -414,8 +454,8 @@ HPtr Elm_Kernel_Regex_replaceAtMost(int64_t n, HPtr regex, HPtr closure, HPtr st
             // Append text before this match
             result.append(subject, lastEnd, matchStart - lastEnd);
 
-            HPointer matchRecord = createMatch(match.str(), static_cast<int64_t>(matchStart),
-                                               matchNum + 1, submatchesOf(match));
+            HPointer matchRecord = createMatch(subject.data() + matchStart, matchLen,
+                                               static_cast<int64_t>(matchStart), matchNum + 1, submatchesOf(match));
 
             // Root the just-built Match record over the closure call too:
             // closureHP is rooted by the outer guard, but matchRecord lives
@@ -426,8 +466,8 @@ HPtr Elm_Kernel_Regex_replaceAtMost(int64_t n, HPtr regex, HPtr closure, HPtr st
             uint64_t replacementEnc =
                 eco_apply_closure(cl, &matchEnc, 1).toBits();
 
-            // Get replacement string
-            result.append(elmStringToU16(replacementEnc));
+            // The replacement's units, read where they lie.
+            appendStringUnits(result, replacementEnc);
 
             lastEnd = matchStart + matchLen;
             ++matchNum;
@@ -442,7 +482,7 @@ HPtr Elm_Kernel_Regex_replaceAtMost(int64_t n, HPtr regex, HPtr closure, HPtr st
         return HPtr::fromBits(Export::encode(strHP));
     }
 
-    HPointer resultStr = u16ToElmString(result);
+    HPointer resultStr = unitsToElmString(result.data(), result.size());
     return HPtr::fromBits(Export::encode(resultStr));
 }
 

@@ -108,7 +108,12 @@ majorReasonTag(OldGenSpace::MajorGCTriggerReason reason) {
     std::abort();
 }
 
-void initHeaderForTag(Header* hdr, Tag tag, size_t size) {
+void initHeaderForTagSlow(Header* hdr, Tag tag, size_t size) {
+    if (tag == Tag_StringUtf8Leaf) {
+        initUtf8LeafHeader(hdr, size);
+        GC_STATS_TLH_RECORD_ALLOC(size, tag);
+        return;
+    }
     zeroNewObject(hdr, size);
     Header h{};
     h.tag = tag;
@@ -131,13 +136,6 @@ void initHeaderForTag(Header* hdr, Tag tag, size_t size) {
         case Tag_Hashed:
             // A fixed-size object (sizeof(ElmHashed)); header.size and header.unboxed stay 0 (HEAP_089).
             h.size = 0;
-            break;
-        case Tag_StringUtf8Leaf:
-            // One unit per payload byte, as an upper bound and with the hash slot, as for Tag_String.
-            h.size = (size >= 12 && size - 12 >= kStringHashSlotMinUnits)
-                ? static_cast<u32>(size - 12)
-                : static_cast<u32>(size - sizeof(ElmStringUtf8Leaf));
-            if (size >= 16) std::memset(reinterpret_cast<char*>(hdr) + size - 8, 0, 8);
             break;
         case Tag_Custom:
         case Tag_Record: {
@@ -295,12 +293,6 @@ void* ThreadLocalHeap::allocate(size_t size, Tag tag) {
         return allocateYoungLarge(size, tag);
     }
     heapExhausted("an object in the nursery", size);
-}
-
-void* ThreadLocalHeap::allocateFast(size_t size) {
-    size = (size + 7) & ~static_cast<size_t>(7);
-    if (__builtin_expect(size > nursery_.regionLargeCap(), 0)) return nullptr;
-    return nursery_.allocate(size);
 }
 
 void* ThreadLocalHeap::allocateSlow(size_t size, Tag tag) {

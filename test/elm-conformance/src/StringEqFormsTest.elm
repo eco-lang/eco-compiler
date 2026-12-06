@@ -1,0 +1,112 @@
+module StringEqFormsTest exposing (main)
+
+{-| `==` and `/=` on two Strings (plans/native-vs-js-gaps-2.md M4: `eco.string.eq`, not the polymorphic
+equality) across the forms eco keeps a String in: literals, built Strings, short slices (copies) and long
+ones (views), UTF-16 Strings, ropes, Strings decoded from Bytes, and the empty String made several ways;
+equal and unequal pairs of each, of equal and of different lengths, and inside a lambda and a sort.
+Recorded from Elm on node.
+
+-}
+
+-- CHECK: eq: [True,True,True,True,True,True,True,True,True,True,True,True]
+-- CHECK: ne: [False,False,False,False,False,False,False,False,False,False,False,False]
+-- CHECK: unequal: [False,False,False,False,False,False,False,False,False,False]
+-- CHECK: notequal: [True,True,True,True,True,True,True,True,True,True]
+-- CHECK: uses: (["b","b"],2,["a","b","c"])
+
+import Bytes.Decode
+import Bytes.Encode
+
+
+decoded : String -> String
+decoded s =
+    Bytes.Decode.decode (Bytes.Decode.string (Bytes.Encode.getStringWidth s)) (Bytes.Encode.encode (Bytes.Encode.string s))
+        |> Maybe.withDefault "?"
+
+
+long : String
+long =
+    String.repeat 2000 "abcdefgh"
+
+
+longWide : String
+longWide =
+    String.repeat 2000 "abcdéfgh"
+
+
+{-| A rope: both halves are at least 16 Ki units.
+-}
+rope : String
+rope =
+    long ++ long
+
+
+pairs : List ( String, String )
+pairs =
+    [ ( "hello", String.fromList [ 'h', 'e', 'l', 'l', 'o' ] )
+    , ( "hello", String.slice 6 11 "world hello" )
+    , ( String.left 300 long, String.slice 8 308 long )
+    , ( "héllo", String.fromList [ 'h', 'é', 'l', 'l', 'o' ] )
+    , ( String.slice 0 400 longWide, String.repeat 50 "abcdéfgh" )
+    , ( rope, String.repeat 4000 "abcdefgh" )
+    , ( rope, long ++ String.repeat 2000 "abcdefgh" )
+    , ( decoded "plain ascii text", "plain ascii text" )
+    , ( "", String.left 0 "abc" )
+    , ( "", String.dropLeft 3 "abc" )
+    , ( String.slice 2 2 "abc", String.fromList [] )
+    , ( "😀x", String.fromList [ '😀', 'x' ] )
+    ]
+
+
+unequalPairs : List ( String, String )
+unequalPairs =
+    [ ( "hello", "hellp" )
+    , ( "hello", "hell" )
+    , ( "", "a" )
+    , ( "a", "" )
+    , ( "héllo", "hello" )
+    , ( String.left 300 long, String.slice 1 301 long )
+    , ( rope, String.repeat 3999 "abcdefgh" ++ "abcdefgX" )
+    , ( rope, long )
+    , ( decoded "plain ascii text", "plain ascii texT" )
+    , ( "😀x", "😀y" )
+    ]
+
+
+main : Program () () ()
+main =
+    Platform.worker
+        { init =
+            \_ ->
+                let
+                    _ =
+                        Debug.log "eq" (List.map (\( a, b ) -> a == b) pairs)
+
+                    _ =
+                        Debug.log "ne" (List.map (\( a, b ) -> a /= b) pairs)
+
+                    _ =
+                        Debug.log "unequal" (List.map (\( a, b ) -> a == b) unequalPairs)
+
+                    _ =
+                        Debug.log "notequal" (List.map (\( a, b ) -> a /= b) unequalPairs)
+
+                    _ =
+                        Debug.log "uses"
+                            ( List.filter (\s -> s == "b") [ "a", "b", "c", String.fromList [ 'b' ] ]
+                            , List.length (List.filter (\s -> s /= String.left 1 "abc") [ "a", "b", "c" ])
+                            , List.sortWith
+                                (\a b ->
+                                    if a == b then
+                                        EQ
+
+                                    else
+                                        compare a b
+                                )
+                                [ "c", "a", "b" ]
+                            )
+                in
+                ( (), Cmd.none )
+        , update = \_ m -> ( m, Cmd.none )
+        , subscriptions = \_ -> Sub.none
+        }

@@ -1244,15 +1244,21 @@ struct SpanAllocOpLowering : public OpConversionPattern<eco::SpanAllocOp> {
             // inline: the full header word, and the last word zeroed (the padding after the bytes; under 32
             // bytes a leaf has no hash slot, HEAP_088). Its bytes are the cursor's to write; nothing between
             // here and them can collect (SpanGCSafety rejects a String builder written across a GC point).
+            // With `eco.hash_slot` (String.slice's short copies, plans/native-vs-js-gaps-2.md M5) the leaf
+            // ends in a hash slot as makeUtf8LeafFromBytes(slot = true) gives it: kHashSlotFlag in the header
+            // and 4 more bytes (flatStringByteSize(n, 1, true)), the slot empty in the zeroed last word.
+            const bool slotted = op->hasAttr("eco.hash_slot");
             auto i64 = rewriter.getI64Type();
             namespace ve = eco::detail::value_enc;
             auto c64 = [&](int64_t v) { return LLVM::ConstantOp::create(rewriter, loc, i64, v); };
             Value n = LLVM::ZExtOp::create(rewriter, loc, i64, adaptor.getSize());
-            Value bytes = LLVM::AndOp::create(rewriter, loc, LLVM::AddOp::create(rewriter, loc, n, c64(15)), c64(~7ll));
+            Value bytes = LLVM::AndOp::create(rewriter, loc,
+                LLVM::AddOp::create(rewriter, loc, n, c64(slotted ? 19 : 15)), c64(~7ll));
             Value buffer = LLVM::CallOp::create(rewriter, loc, rt.allocInlineDyn, ValueRange{bytes}).getResult();
             auto hptrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), 1);
+            const uint64_t hdr0 = ve::composeHeader(ve::TagStringUtf8Leaf, 0, 0) | (slotted ? ve::HeaderHashSlotFlag : 0);
             Value hdr = LLVM::OrOp::create(rewriter, loc,
-                c64(static_cast<int64_t>(ve::composeHeader(ve::TagStringUtf8Leaf, 0, 0))),
+                c64(static_cast<int64_t>(hdr0)),
                 LLVM::ShlOp::create(rewriter, loc, n, c64(ve::HeaderSizeShift)));
             LLVM::StoreOp::create(rewriter, loc, hdr, buffer, 8);
             Value lastW = LLVM::GEPOp::create(rewriter, loc, hptrTy, rewriter.getI8Type(), buffer,

@@ -215,10 +215,20 @@ void* eco_string_data(HPtr s);
 void eco_string_check_width(HPtr s, int32_t width);
 
 // `s`, or for a rope a flat copy of it: a UTF-8 form when every unit is ASCII (and UTF-8 Strings are
-// enabled), else UTF-16. The calling thread's last rope and its copy are
-// cached (and kept alive) until another rope is flattened, so a template run again and again on one
-// rope (elm/parser on its source) copies it once. A GC point.
+// enabled), else UTF-16. The calling thread's last four ropes and their copies are cached (and kept
+// alive), least recently used replaced first, so a template run again and again on one rope (elm/parser
+// on its source) copies it once. A GC point.
 HPtr eco_string_flat(HPtr s);
+
+// The word of the flat copy eco_string_flat's cache holds for the rope word `rope` (a hit counts as a use),
+// or 0 when it holds none. Allocates nothing (plans/native-vs-js-gaps-2.md M1).
+uint64_t eco_string_flat_cached(uint64_t rope);
+
+// Non-zero when `a` and `b` are equal Strings: the same word, the Empty constant against a String of length
+// 0, else `StringOps::equal` on the two objects. The call target of `eco.string.eq`
+// (plans/native-vs-js-gaps-2.md M4). gc-leaf: allocates nothing on the GC heap. An `int64_t` because the
+// caller declares the result an i64.
+int64_t eco_string_eq(HPtr a, HPtr b);
 
 // The `n` units of `s` from unit `start` (inside `s`), copied (`StringOps::sliceCopy`), or the Empty
 // constant for `n <= 0`. For `eco.span.extract`. A GC point.

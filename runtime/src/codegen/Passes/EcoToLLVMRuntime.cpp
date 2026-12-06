@@ -991,6 +991,12 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringCmp3(OpBuilder &builder) const {
     return getOrCreateFunc(builder, "eco_string_cmp3", funcTy, /*gcLeaf=*/true);
 }
 
+LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringEq(OpBuilder &builder) const {
+    // eco_string_eq(a: hptr, b: hptr) -> i64
+    auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY, HPTR_TY});
+    return getOrCreateFunc(builder, "eco_string_eq", funcTy, /*gcLeaf=*/true);
+}
+
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringCmpOrder(OpBuilder &builder) const {
     // eco_string_cmp_order(a: hptr, b: hptr) -> hptr (Order singleton)
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY, HPTR_TY});
@@ -1241,6 +1247,7 @@ void EcoRuntime::materializeAllRuntimeDecls(OpBuilder &b) const {
     getOrCreateValueEqMarker(b);
     getOrCreateGetOrderLT(b); getOrCreateGetOrderEQ(b); getOrCreateGetOrderGT(b);
     getOrCreateStringCmp3(b); getOrCreateStringCmpOrder(b); getOrCreateUtilsCmp3(b);
+    getOrCreateStringEq(b);
     getOrCreateStringLenInlineMarker(b); getOrCreateStringLength(b);
     getOrCreateHashedHashInlineMarker(b);
     getOrCreateOrderFromSign(b);

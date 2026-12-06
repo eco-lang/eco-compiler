@@ -256,8 +256,11 @@ extern "C" void* eco_alloc_with_roots(uint32_t tag, uint64_t size,
         return obj;
     }
 
-    // allocateFast cannot collect, so nothing needs rooting, but it writes no header.
-    void* obj = alloc.allocateFast(static_cast<size_t>(size));
+    // allocateFast cannot collect, so nothing needs rooting, but it writes no header. The thread's heap's, inline
+    // (plans/native-vs-js-gaps-2.md M7).
+    ThreadLocalHeap* tlh = alloc.getCurrentThreadHeap();
+    assert(tlh && "Thread not initialized - call initThread() first");
+    void* obj = tlh->allocateFast(static_cast<size_t>(size));
     if (obj) {
         initHeaderForTag(getHeader(obj), static_cast<Tag>(tag),
                          static_cast<size_t>(size));
@@ -4824,6 +4827,8 @@ extern "C" HPtr eco_string_flat(HPtr s) {
             return HPtr::fromBits(x.flat);
         }
     }
+    // The copy's allocation may collect and move the rope: `hp` is rooted across it, and the entry below is
+    // keyed by the rope's word after it, which the caller holds from then on.
     uint64_t flat;
     if (Allocator::instance().getConfig().utf8_strings_enabled &&
         StringOps::allUnitsAscii(Allocator::resolveFast(hp))) {
@@ -4848,7 +4853,8 @@ extern "C" HPtr eco_string_flat(HPtr s) {
             });
         flat = hpBits(StringOps::finishAsciiOut(out));
     } else {
-        // flattenToLeaf copies the units out before it allocates, so `s` need not be rooted here.
+        // flattenToLeaf copies the units out before it allocates.
+        Elm::StackRootGuard guard(&hp);
         flat = hpBits(StringOps::flattenToLeaf(hp));
     }
     // The new entry takes an empty slot or the least recently used one, then the oldest other entries go
@@ -4865,7 +4871,7 @@ extern "C" HPtr eco_string_flat(HPtr s) {
         }
         if (x.stamp < slot->stamp) slot = &x;
     }
-    *slot = FlatEntry{s.bits, flat, bytes, ++cache.clock};
+    *slot = FlatEntry{hpBits(hp), flat, bytes, ++cache.clock};
     for (;;) {
         uint64_t others = 0;
         FlatEntry* oldest = nullptr;
@@ -4878,6 +4884,28 @@ extern "C" HPtr eco_string_flat(HPtr s) {
         *oldest = FlatEntry{};
     }
     return HPtr::fromBits(flat);
+}
+
+extern "C" uint64_t eco_string_flat_cached(uint64_t rope) {
+    FlatCache& cache = flatCache();
+    for (FlatEntry& x : cache.e) {
+        if (x.rope == rope && x.flat != 0) {
+            x.stamp = ++cache.clock;
+            return x.flat;
+        }
+    }
+    return 0;
+}
+
+extern "C" int64_t eco_string_eq(HPtr a, HPtr b) {
+    if (a.bits == b.bits) return 1;
+    const bool ca = isConstantBits(a.bits), cb = isConstantBits(b.bits);
+    // The Empty constant is the only String constant: equal to a String of length 0 only.
+    if (ca || cb) {
+        if (ca && cb) return 0;
+        return alloc::isZeroLengthString(Allocator::resolveFast((ca ? b : a).toHPointer())) ? 1 : 0;
+    }
+    return StringOps::equal(Allocator::resolveFast(a.toHPointer()), Allocator::resolveFast(b.toHPointer())) ? 1 : 0;
 }
 
 extern "C" HPtr eco_string_extract(HPtr s, int64_t start, int64_t n) {

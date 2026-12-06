@@ -76,8 +76,10 @@ class Allocator;
 // or Record the size is split into the field count `header.size` and the extension kind words `header.unboxed`
 // (HEAP_019), and those words are zeroed; a size that cannot be split, or more fields than the kind's limit, calls
 // `ecoFatalWideObject`. The header is written with one 8-byte store, so no reader sees a field count without its
-// extension count. In statistics builds the allocation is counted by kind.
-void initHeaderForTag(Header* hdr, Tag tag, size_t size);
+// extension count. In statistics builds the allocation is counted by kind. A UTF-8 leaf, the kind the runtime's
+// String producers allocate most, is written inline (below); every other kind by `initHeaderForTagSlow`
+// (plans/native-vs-js-gaps-2.md M7).
+void initHeaderForTagSlow(Header* hdr, Tag tag, size_t size);
 
 // Prints "[eco] FATAL: <where>: <n> slots exceeds the wide-object limit (HEAP_019)" to stderr and aborts, in every
 // build. Called when a Custom or Record's slot count cannot be split into fields and extension words, or its
@@ -104,6 +106,29 @@ inline void zeroNewObject(Header* hdr, size_t size) {
 #endif
     (void)size;
     std::memset(hdr, 0, sizeof(Header));
+}
+
+// Writes the header of a fresh UTF-8 leaf of `size` bytes as `initHeaderForTag` does, but for the count: zeroed as
+// `zeroNewObject` does, one unit per payload byte as an upper bound (with the hash slot, as for `Tag_String`), and
+// the last word zeroed.
+inline void initUtf8LeafHeader(Header* hdr, size_t size) {
+    zeroNewObject(hdr, size);
+    Header h{};
+    h.tag = Tag_StringUtf8Leaf;
+    h.size = (size >= 12 && size - 12 >= kStringHashSlotMinUnits)
+        ? static_cast<u32>(size - 12)
+        : static_cast<u32>(size - sizeof(ElmStringUtf8Leaf));
+    if (size >= 16) std::memset(reinterpret_cast<char*>(hdr) + size - 8, 0, 8);
+    std::memcpy(hdr, &h, sizeof(Header));
+}
+
+inline void initHeaderForTag(Header* hdr, Tag tag, size_t size) {
+    if (tag == Tag_StringUtf8Leaf) {
+        initUtf8LeafHeader(hdr, size);
+        GC_STATS_TLH_RECORD_ALLOC(size, tag);
+        return;
+    }
+    initHeaderForTagSlow(hdr, tag, size);
 }
 
 // Returns the byte size of a Custom (when `tag` is `Tag_Custom`) or else a Record with `n` fields: the fixed part,
@@ -194,8 +219,13 @@ public:
     // header; the caller writes it.
     //
     // Returns null when the nursery's limit, normally its collection threshold rather than its end, is reached,
-    // and for a request larger than `NurserySpace::regionLargeCap`. The caller then calls `allocateSlow`.
-    void* allocateFast(size_t size);
+    // and for a request larger than `NurserySpace::regionLargeCap`. The caller then calls `allocateSlow`. Inline
+    // (plans/native-vs-js-gaps-2.md M7).
+    void* allocateFast(size_t size) {
+        size = (size + 7) & ~static_cast<size_t>(7);
+        if (__builtin_expect(size > nursery_.regionLargeCap(), 0)) return nullptr;
+        return nursery_.allocate(size);
+    }
 
     // Allocates an object of `size` bytes for `tag` and writes its header, for a caller whose `allocateFast` just
     // failed. As `allocate`, except that an object for the nursery is not tried before the minor collection, which

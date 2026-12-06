@@ -133,6 +133,25 @@ def Eco_StringCmp3Op : Eco_Op<"string.cmp3", [Pure]> {
   let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($lhs) `->` type($result)";
 }
 
+def Eco_StringEqOp : Eco_Op<"string.eq", [Pure, Commutative]> {
+  let summary = "Whether two Strings are equal; returns i1";
+  let description = [{
+    `==` on two Strings (plans/native-vs-js-gaps-2.md M4). Lowers to a call of
+    the gc-leaf `eco_string_eq`: the same word, the Empty constant against a
+    String of length 0, and otherwise `StringOps::equal` on the two objects,
+    without the polymorphic path's dispatch (`Elm_Kernel_Utils_equal`). `Pure`
+    for the reason eco.string.cmp3 is: Strings are immutable after
+    construction.
+
+    ```mlir
+    %eq = eco.string.eq %a, %b : !eco.value
+    ```
+  }];
+  let arguments = (ins Eco_Value:$lhs, Eco_Value:$rhs);
+  let results = (outs Eco_Bool:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($lhs)";
+}
+
 //===----------------------------------------------------------------------===//
 // String shape ops (plans/eco-span-04)
 //===----------------------------------------------------------------------===//

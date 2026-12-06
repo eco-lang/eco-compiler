@@ -1,4 +1,5 @@
 #include "StringOps.hpp"
+#include "RuntimeExports.h"
 #if defined(__x86_64__) || defined(_M_X64)
 #include <cpuid.h>
 #include <immintrin.h>
@@ -948,6 +949,61 @@ void note(Op op, void* needle, void* haystack) {
 
 } // namespace search_census
 
+// plans/native-vs-js-gaps-2.md M1: a rope searched again is searched through its flat copy, kept in
+// eco_string_flat's cache (plans/native-vs-js-gaps.md N3), as V8 flattens a cons string on its first search:
+// one contiguous run for the scan kernels, and `split`'s parts slices of it. A one-off search stays in place
+// (plans/string-rope-search-in-place.md). Below kSearchFlatMinUnits a rope is cheap to search in place; above
+// kSearchFlatMaxUnits its copy would cost too much memory.
+constexpr size_t kSearchFlatMinUnits = 4096;
+constexpr size_t kSearchFlatMaxUnits = size_t{8} << 20;
+
+// The word of the last rope searched in place on this thread, and the heap generation it belongs to (a
+// reset heap reuses addresses). Not a root: a stale word only decides whether the next search flattens,
+// which is never wrong.
+struct LastSearched {
+    u64 bits = 0;
+    u64 generation = 0;
+};
+thread_local LastSearched tl_lastSearched;
+
+// Whether `hay` is a rope M1 may search through a flat copy.
+static bool flatSearchCandidate(void* hay) {
+    if (!isRope(hay)) return false;
+    const size_t n = static_cast<Header*>(hay)->size;
+    return n >= kSearchFlatMinUnits && n <= kSearchFlatMaxUnits;
+}
+
+// `hay`, or the flat copy of it eco_string_flat's cache holds. Allocates nothing.
+static void* cachedFlatHaystack(void* hay) {
+    if (!flatSearchCandidate(hay)) return hay;
+    const u64 flat = eco_string_flat_cached(hpBits(Allocator::instance().wrap(hay)));
+    return flat ? Allocator::resolveFast(hpFromBits(flat)) : hay;
+}
+
+// `hay`, or the flat copy of it when the cache holds one or the previous search on this thread searched
+// it too, made now if need be. A GC point: `needle` (not null) is re-resolved after the copy.
+static void* searchHaystack(void* hay, void*& needle) {
+    if (!flatSearchCandidate(hay)) return hay;
+    auto& allocator = Allocator::instance();
+    HPointer hp = allocator.wrap(hay);
+    const u64 bits = hpBits(hp);
+    if (const u64 flat = eco_string_flat_cached(bits)) return Allocator::resolveFast(hpFromBits(flat));
+    const u64 generation = allocator.heapGeneration();
+    if (tl_lastSearched.bits != bits || tl_lastSearched.generation != generation) {
+        tl_lastSearched = LastSearched{bits, generation};
+        return hay;
+    }
+    tl_lastSearched = LastSearched{};
+    HPointer np = allocator.wrap(needle);
+    HPointer flat;
+    {
+        Elm::StackRootGuard guard(&hp, &np);
+        flat = eco_string_flat(HPtr::fromBits(bits)).toHPointer();
+    }
+    needle = Allocator::resolveFast(np);
+    return Allocator::resolveFast(flat);
+}
+
 bool contains(void* needle, void* haystack) {
     search_census::note(search_census::Contains, needle, haystack);
     if (!needle) return true;
@@ -957,6 +1013,9 @@ bool contains(void* needle, void* haystack) {
     size_t haystack_len = rawLen(haystack);
     if (needle_len == 0) return true;
     if (needle_len > haystack_len) return false;
+
+    // `contains` collects nothing (Facts.elm: GcNone), so a rope's copy is used only if one exists (M1).
+    haystack = cachedFlatHaystack(haystack);
 
     // Any pairing of flat, slice and UTF-8 forms: search the units where they lie.
     UnitRun h = unitRun(haystack);
@@ -1025,6 +1084,7 @@ HPointer indexes(void* needle, void* haystack) {
     // An empty needle has no index, as elm/core's `_String_indexes` returns [] when the needle's length is
     // below 1. A null pointer is the empty string.
     if (!haystack || !needle) return alloc::listNil();
+    haystack = searchHaystack(haystack, needle);
 
     // Occurrences do not overlap: as elm/core's `_String_indexes`, the search resumes after the end
     // of each match, so `indexes "aa" "aaaa"` is [0,2].
@@ -1113,6 +1173,7 @@ HPointer split(void* sep, void* str) {
     if (sep_len == 0 || !sep) {
         return toList(str);
     }
+    str = searchHaystack(str, sep);
 
     // Phase 1: find the separators without allocating on the Elm heap, so the units' pointers stay
     // valid for the whole search: in place for any pairing of flat, slice and UTF-8 forms, and

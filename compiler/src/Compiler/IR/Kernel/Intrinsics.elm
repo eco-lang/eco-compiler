@@ -77,8 +77,9 @@ generation gives `eco.list.append` so the list template expands it
 Strings are compared to a signed number, and `op` is the Int comparison that
 tests that number against zero.
 
-`ValueEq` is `==` on two boxed values of the same type, and `BoolEq` is `==`
-on two Bools; with `negate` set, each is `/=` instead.
+`ValueEq` is `==` on two boxed values of the same type, `StringEq` is `==` on
+two Strings, and `BoolEq` is `==` on two Bools; with `negate` set, each is `/=`
+instead.
 
 `CompositeCompare` is `compare` (`op` `"compare"`, giving an `Order`) or `<`,
 `<=`, `>`, `>=` (`op` `"lt"`, `"le"`, `"gt"`, `"ge"`, giving a Bool) on two
@@ -137,6 +138,7 @@ type Operation a
     | CompareToOrder { kind : CompareKind } a a
     | StringOrderCompare { op : String } a a
     | ValueEq { negate : Bool } a a
+    | StringEq { negate : Bool } a a
     | BoolEq { negate : Bool } a a
     | CompositeCompare { op : String, ty : Mono.MonoType } a a
     | StringAffix { suffix : Bool } a a
@@ -501,6 +503,7 @@ equality, ordering, `compare` and `++`.
 
 Int, Float and Char get their own comparison operations; Chars compare in
 code-point order (KERN\_008). Two Bools are compared as Bools. Two
+Strings get `StringEq` (plans/native-vs-js-gaps-2.md M4), and two other
 values of the same boxed type (see `boxedComparable`) get `ValueEq`; a type
 variable or a function type gets no intrinsic and stays a kernel call.
 `compare` is an intrinsic for Int, Float, Char and
@@ -574,6 +577,12 @@ utilsIntrinsic name args =
 
         ( "notEqual", [ ( a, Mono.MBool ), ( b, Mono.MBool ) ] ) ->
             Just (BoolEq { negate = True } a b)
+
+        ( "equal", [ ( a, Mono.MString ), ( b, Mono.MString ) ] ) ->
+            Just (StringEq { negate = False } a b)
+
+        ( "notEqual", [ ( a, Mono.MString ), ( b, Mono.MString ) ] ) ->
+            Just (StringEq { negate = True } a b)
 
         ( "equal", [ ( a, x ), ( b, y ) ] ) ->
             if boxedComparable x && x == y then

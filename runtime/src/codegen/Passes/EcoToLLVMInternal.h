@@ -1203,6 +1203,9 @@ struct EcoRuntime {
     // Declares `eco_string_cmp3`, gc-leaf, which compares two strings and
     // returns an i64 whose sign is the result; its magnitude means nothing.
     mlir::LLVM::LLVMFuncOp getOrCreateStringCmp3(mlir::OpBuilder &builder) const;
+    // Declares `eco_string_eq`, gc-leaf, which returns a non-zero i64 when two
+    // Strings are equal (plans/native-vs-js-gaps-2.md M4).
+    mlir::LLVM::LLVMFuncOp getOrCreateStringEq(mlir::OpBuilder &builder) const;
     // Declares `eco_string_cmp_order`, gc-leaf, which compares two strings and
     // returns an `Order` value.
     mlir::LLVM::LLVMFuncOp getOrCreateStringCmpOrder(mlir::OpBuilder &builder) const;

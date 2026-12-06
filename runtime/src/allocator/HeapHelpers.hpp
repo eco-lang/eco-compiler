@@ -1327,17 +1327,24 @@ inline Obj* allocWideContainer(Tag tag, const std::vector<Unboxable>& values, Ki
     if (n > (isC ? CUSTOM_MAX_FIELDS : RECORD_MAX_FIELDS))
         ecoFatalWideObject(isC ? "alloc::custom" : "alloc::record", n);
     const size_t total_size = wideByteSize(tag, n);
-    std::vector<uint64_t> roots(n);
+    // The roots' copy lives on the stack for up to 16 fields (a kernel's record or Custom), so most calls do not
+    // reach malloc (plans/native-vs-js-gaps-2.md M6).
+    uint64_t rootsInline[16];
+    std::vector<uint64_t> rootsHeap;
+    uint64_t* roots = rootsInline;
+    if (n > 16) {
+        rootsHeap.resize(n);
+        roots = rootsHeap.data();
+    }
     for (u32 i = 0; i < n; ++i) std::memcpy(&roots[i], &values[i], sizeof(uint64_t));
     Obj* obj;
     if (n <= 64) {
         uint64_t hptr_mask = 0;
         for (u32 i = 0; i < n; ++i) if (kindOf(i) == 0) hptr_mask |= uint64_t{1} << i;
-        obj = static_cast<Obj*>(eco_alloc_with_roots(tag, total_size,
-                                roots.empty() ? nullptr : roots.data(), n, hptr_mask));
+        obj = static_cast<Obj*>(eco_alloc_with_roots(tag, total_size, n == 0 ? nullptr : roots, n, hptr_mask));
     } else {
         size_t saved = eco_gc_stack_range_point();
-        pushRootsByKinds(roots.data(), n, kindOf);
+        pushRootsByKinds(roots, n, kindOf);
         obj = static_cast<Obj*>(eco_alloc_with_roots(tag, total_size, nullptr, 0, 0));
         eco_gc_restore_stack_range_point(saved);
     }

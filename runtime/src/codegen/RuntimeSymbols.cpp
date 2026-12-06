@@ -994,6 +994,8 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
         KERNEL_SYM(eco_string_cmp_order)
         KERNEL_SYM(eco_order_from_sign)
         KERNEL_SYM(eco_string_cmp3)
+        // eco.string.eq lowering (plans/native-vs-js-gaps-2.md M4).
+        KERNEL_SYM(eco_string_eq)
         // eco.string.append / eco.list.append lowering.
         KERNEL_SYM(eco_string_append)
         KERNEL_SYM(eco_list_append)

@@ -1885,6 +1885,30 @@ struct StringCmp3OpLowering : public OpConversionPattern<StringCmp3Op> {
     }
 };
 
+/**
+ * Lowers `eco.string.eq` to a call to the gc-leaf `eco_string_eq`, whose i64 result is non-zero when the
+ * Strings are equal (plans/native-vs-js-gaps-2.md M4).
+ */
+struct StringEqOpLowering : public OpConversionPattern<StringEqOp> {
+    // Declares the runtime functions this pattern calls.
+    const EcoRuntime &runtime;
+
+    // Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
+    StringEqOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx, const EcoRuntime &runtime)
+        : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
+
+    LogicalResult
+    matchAndRewrite(StringEqOp op, OpAdaptor adaptor,
+                    ConversionPatternRewriter &rewriter) const override {
+        auto loc = op.getLoc();
+        auto fn = runtime.getOrCreateStringEq(rewriter);
+        Value r = LLVM::CallOp::create(rewriter, loc, fn, ValueRange{adaptor.getLhs(), adaptor.getRhs()}).getResult();
+        Value zero = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(), 0);
+        rewriter.replaceOpWithNewOp<LLVM::ICmpOp>(op, LLVM::ICmpPredicate::ne, r, zero);
+        return success();
+    }
+};
+
 } // namespace
 
 //===----------------------------------------------------------------------===//
@@ -1996,5 +2020,6 @@ void eco::detail::populateEcoArithPatternsWithRuntime(
     patterns.add<CharCmpOrderOpLowering>(typeConverter, ctx, runtime);
     patterns.add<StringCmpOrderOpLowering>(typeConverter, ctx, runtime);
     patterns.add<StringCmp3OpLowering>(typeConverter, ctx, runtime);
+    patterns.add<StringEqOpLowering>(typeConverter, ctx, runtime);
     patterns.add<ValueEqOpLowering>(typeConverter, ctx, runtime);
 }

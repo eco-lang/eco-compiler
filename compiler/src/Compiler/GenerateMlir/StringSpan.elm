@@ -1,4 +1,4 @@
-module Compiler.GenerateMlir.StringSpan exposing (length, sub, reverse, affix, stringCase, toInt, cons, charCase)
+module Compiler.GenerateMlir.StringSpan exposing (length, sub, reverse, affix, stringCase, toInt, cons, charCase, append)
 
 {-| `String` kernel intrinsics as sequences of `eco.span` ops over the `string`
 family (plans/eco-span-04-string.md, P3). Each function emits the ops for one
@@ -21,8 +21,9 @@ common inputs inline and call the kernel for the rest (ropes, non-ASCII, long
 inputs), each giving exactly the kernel's result (elm-kernel-cpp's
 `StringOps.hpp`): `affix` (`startsWith`, `endsWith`), `stringCase` (`toUpper`,
 `toLower`), `toInt`, `cons`, and `charCase` (`Char.toUpper`, `Char.toLower`).
+plans/native-vs-js-gaps-2.md adds `append` (`++`).
 
-@docs affix, stringCase, toInt, cons, charCase
+@docs affix, stringCase, toInt, cons, charCase, append
 
 -}
 
@@ -54,6 +55,14 @@ does (a negative one counts from the end and is then at least 0; both are clampe
 to `[0, length]`); the Empty constant for an empty range; `s` itself for the
 whole; otherwise the range copied (`eco.span.extract`) when it is at most
 `tinyLimit` units and shared (`eco.span.view`) when longer.
+
+From a flat String the result is built inline (plans/native-vs-js-gaps-2.md M5)
+as `StringOps::sliceMode` builds it: a shared range as `eco.string.rest_view`
+(a view of a UTF-8 form, a slice of a UTF-16 one, collapsed onto the root base),
+and a copy of at most 31 bytes from a UTF-8 form as a leaf allocated inline
+(`eco.small_u8`) with the hash slot `sliceMode`'s short copies get
+(`eco.hash_slot`, HEAP\_088). Other copies, and every range of a rope, are the
+runtime's.
 -}
 sub : Int -> Ctx.Context -> String -> String -> String -> String -> ( Ctx.Context, List MlirOp )
 sub tinyLimit ctx resultVar start end s =
@@ -94,7 +103,8 @@ sub tinyLimit ctx resultVar start end s =
         ( small, e11 ) =
             E.cmpI 3 n tiny e10
 
-        general cursorTy e =
+        -- A cursor over `s` at `st`, then `opName` on it (the runtime's slice).
+        runtimeSub opName cursorTy e =
             let
                 ( c0, ea ) =
                     cursorOver s cursorTy e
@@ -102,11 +112,87 @@ sub tinyLimit ctx resultVar start end s =
                 ( c1, eb ) =
                     E.op1 "eco.span.advance" [ ( c0, cursorTy ), ( st, I64 ) ] cursorTy [] ea
             in
+            subRange opName s c1 n cursorTy eb
+
+        restView e =
+            E.op1 "eco.string.rest_view" [ ( s, Types.ecoValue ), ( st, I64 ), ( n, I64 ) ] Types.ecoValue [] e
+
+        -- `n` (1 to 31) bytes of the UTF-8 form `s` from `st` into a leaf allocated inline; the cursor
+        -- over `s` is made after the allocation, which may collect.
+        inlineCopy e =
+            let
+                ct =
+                    cursorType "u8"
+
+                ( t32, ea ) =
+                    E.truncI32 n e
+
+                ( out, eb ) =
+                    E.fresh ea
+
+                ( oc, ec ) =
+                    E.fresh eb
+
+                ed =
+                    E.op "eco.span.alloc"
+                        [ ( t32, I32 ) ]
+                        [ ( out, Types.ecoValue ), ( oc, ct ) ]
+                        [ ( "eco.small_u8", UnitAttr ), ( "eco.hash_slot", UnitAttr ) ]
+                        ec
+
+                ( c0, ee ) =
+                    cursorOver s ct ed
+
+                ( c1, ef ) =
+                    E.op1 "eco.span.advance" [ ( c0, ct ), ( st, I64 ) ] ct [] ee
+
+                ( oc1, eg ) =
+                    E.fresh ef
+
+                ( c2, eh ) =
+                    E.fresh eg
+
+                ei =
+                    E.op "eco.span.copy"
+                        [ ( out, Types.ecoValue ), ( oc, ct ), ( s, Types.ecoValue ), ( c1, ct ), ( n, I64 ) ]
+                        [ ( oc1, ct ), ( c2, ct ) ]
+                        []
+                        eh
+            in
+            ( out, E.op "eco.span.finish" [ ( out, Types.ecoValue ), ( oc1, ct ) ] [] [] ei )
+
+        -- A UTF-8 form is never a rope.
+        generalU8 e =
+            let
+                ( k31, ea ) =
+                    E.constI64 31 e
+
+                ( fits, eb ) =
+                    E.cmpI 3 n k31 ea
+
+                ( utf8On, ec ) =
+                    E.op1 "eco.string.utf8_enabled" [] I1 [] eb
+
+                ( copyInline, ed ) =
+                    E.arith "arith.andi" fits utf8On I1 ec
+            in
             E.ifThenElse small
                 Types.ecoValue
-                (subRange "eco.span.extract" s c1 n cursorTy)
-                (subRange "eco.span.view" s c1 n cursorTy)
-                eb
+                (E.ifThenElse copyInline Types.ecoValue inlineCopy (runtimeSub "eco.span.extract" (cursorType "u8")))
+                restView
+                ed
+
+        -- A UTF-16 String may be a rope (`eco.string.shape` 3), whose ranges stay the runtime's.
+        generalU16 e =
+            let
+                ( flat16, ea ) =
+                    shapeIs 2 s e
+            in
+            E.ifThenElse small
+                Types.ecoValue
+                (runtimeSub "eco.span.extract" (cursorType "u16"))
+                (E.ifThenElse flat16 Types.ecoValue restView (runtimeSub "eco.span.view" (cursorType "u16")))
+                ea
 
         ( isU16, e12 ) =
             widthOf s e11
@@ -119,7 +205,7 @@ sub tinyLimit ctx resultVar start end s =
                 (E.ifThenElse isWhole
                     Types.ecoValue
                     (\e -> ( s, e ))
-                    (E.ifThenElse isU16 Types.ecoValue (general (cursorType "u16")) (general (cursorType "u8")))
+                    (E.ifThenElse isU16 Types.ecoValue generalU16 generalU8)
                 )
                 e12
     in
@@ -699,6 +785,127 @@ cons ctx resultVar c s =
         build
         (kernelCall "Elm_Kernel_String_cons" [ ( c, Types.ecoChar ), ( s, Types.ecoValue ) ] Types.ecoValue)
         e10
+        |> E.done
+
+
+{-| `a ++ b` on two Strings. When both are UTF-8 forms (`eco.string.shape` 1, so
+neither is empty) of at most 31 bytes together and UTF-8 Strings are enabled, a
+new UTF-8 leaf allocated inline (`eco.small_u8`) holding `a`'s bytes then `b`'s
+(plans/native-vs-js-gaps-2.md M3), as `StringOps::append` would build it: a
+UTF-8 copy, with no hash slot under 32 units (HEAP\_088). Anything else is
+`eco.string.append`, the runtime's `StringOps::append`.
+-}
+append : Ctx.Context -> String -> String -> String -> ( Ctx.Context, List MlirOp )
+append ctx resultVar a b =
+    let
+        ( aU8, e1 ) =
+            shapeIs 1 a (E.begin ctx)
+
+        ( bU8, e2 ) =
+            shapeIs 1 b e1
+
+        ( na, e3 ) =
+            lengthOf a e2
+
+        ( nb, e4 ) =
+            lengthOf b e3
+
+        ( total, e5 ) =
+            E.arith "arith.addi" na nb I64 e4
+
+        ( k31, e6 ) =
+            E.constI64 31 e5
+
+        ( zero, e7 ) =
+            E.constI64 0 e6
+
+        ( short, e8 ) =
+            E.cmpI 3 total k31 e7
+
+        ( some, e9 ) =
+            E.cmpI 4 total zero e8
+
+        ( both, e10 ) =
+            E.arith "arith.andi" aU8 bU8 I1 e9
+
+        ( sized, e11 ) =
+            E.arith "arith.andi" short some I1 e10
+
+        ( ok, e12 ) =
+            E.arith "arith.andi" both sized I1 e11
+
+        ( utf8On, e13 ) =
+            E.op1 "eco.string.utf8_enabled" [] I1 [] e12
+
+        ( inline, e14 ) =
+            E.arith "arith.andi" ok utf8On I1 e13
+
+        ct =
+            cursorType "u8"
+
+        build e0 =
+            let
+                ( t32, ea ) =
+                    E.truncI32 total e0
+
+                ( out, eb ) =
+                    E.fresh ea
+
+                ( oc, ec ) =
+                    E.fresh eb
+
+                ed =
+                    E.op "eco.span.alloc" [ ( t32, I32 ) ] [ ( out, Types.ecoValue ), ( oc, ct ) ] [ ( "eco.small_u8", UnitAttr ) ] ec
+
+                -- The cursors over `a` and `b` are made after the allocation, which may collect.
+                ( ca, ee ) =
+                    cursorOver a ct ed
+
+                ( oc1, ef ) =
+                    E.fresh ee
+
+                ( ca1, eg ) =
+                    E.fresh ef
+
+                eh =
+                    E.op "eco.span.copy"
+                        [ ( out, Types.ecoValue ), ( oc, ct ), ( a, Types.ecoValue ), ( ca, ct ), ( na, I64 ) ]
+                        [ ( oc1, ct ), ( ca1, ct ) ]
+                        []
+                        eg
+
+                ( cb, ei ) =
+                    cursorOver b ct eh
+
+                ( oc2, ej ) =
+                    E.fresh ei
+
+                ( cb1, ek ) =
+                    E.fresh ej
+
+                el =
+                    E.op "eco.span.copy"
+                        [ ( out, Types.ecoValue ), ( oc1, ct ), ( b, Types.ecoValue ), ( cb, ct ), ( nb, I64 ) ]
+                        [ ( oc2, ct ), ( cb1, ct ) ]
+                        []
+                        ek
+
+                em =
+                    E.op "eco.span.finish" [ ( out, Types.ecoValue ), ( oc2, ct ) ] [] [] el
+            in
+            ( out, em )
+
+        call e0 =
+            let
+                ( v, e1_ ) =
+                    E.fresh e0
+
+                ( c, o ) =
+                    Ops.ecoBinaryOp e1_.ctx "eco.string.append" v ( a, Types.ecoValue ) ( b, Types.ecoValue ) Types.ecoValue
+            in
+            ( v, { ctx = c, ops = o :: e1_.ops } )
+    in
+    E.ifThenElseTo resultVar inline Types.ecoValue build call e14
         |> E.done
 
 

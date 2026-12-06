@@ -6,6 +6,7 @@ runtime/src/allocator/RootSet.hpp: void addExternalRootScanner(ExternalRootScann
 runtime/src/allocator/RuntimeExports.cpp: Allocator::instance().getRootSet().addExternalRootScanner(
 runtime/src/allocator/RuntimeExports.cpp: Allocator::instance().getRootSet().addExternalRootScanner(
 runtime/src/allocator/RuntimeExports.cpp: Allocator::instance().getRootSet().addExternalRootScanner(
+runtime/src/allocator/StringOps.cpp: Allocator::instance().getRootSet().addExternalRootScanner(
 runtime/src/platform/PlatformRuntime.cpp: Allocator::instance().getRootSetSlow().addExternalRootScanner(
 runtime/src/platform/PortRuntime.cpp: roots.addExternalRootScanner(
 runtime/src/platform/Scheduler.cpp: Allocator::instance().getRootSetSlow().addExternalRootScanner(
