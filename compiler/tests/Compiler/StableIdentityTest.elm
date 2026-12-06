@@ -252,6 +252,37 @@ suite =
                             [ \_ -> Expect.notEqual [] owners
                             , \_ -> Expect.equal True (List.all (\value -> String.length value == 49 && String.startsWith "eco_spec_" value) owners)
                             ] ()
+        , test "bare Debug.toString values in multiple places build stable identities without lambda id collision" <|
+            \_ ->
+                let
+                    mapToString items =
+                        callExpr (qualVarExpr "List" "map") [ qualVarExpr "Elm.Kernel.Debug" "toString", listExpr items ]
+
+                    input =
+                        makeModuleWithTypedDefs "DebugValueIdentity"
+                            [ { name = "first"
+                              , args = []
+                              , tipe = tType "List" [ tType "String" [] ]
+                              , body = mapToString [ intExpr 1, intExpr 2 ]
+                              }
+                            , { name = "second"
+                              , args = []
+                              , tipe = tType "List" [ tType "String" [] ]
+                              , body = mapToString [ intExpr 3, intExpr 4 ]
+                              }
+                            , { name = "testValue"
+                              , args = []
+                              , tipe = tType "List" [ tType "String" [] ]
+                              , body = binopsExpr [ ( varExpr "first", "++" ) ] (varExpr "second")
+                              }
+                            ]
+                in
+                case Pipeline.runToMlirWith config input of
+                    Err message ->
+                        Expect.fail message
+
+                    Ok artifacts ->
+                        Expect.equal True (String.contains "eco.identity_version = \"1\"" artifacts.mlirOutput)
         , test "real Pipeline codegen preserves an unaffected definition after early independent insertion and replay" <|
             \_ ->
                 case ( compile False, compile True ) of
