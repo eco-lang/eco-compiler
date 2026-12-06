@@ -107,7 +107,7 @@ void initStackMapForModuleContaining(void* addr) {
 
     if (sec.data && sec.size > 0) {
         // The loader has relocated the section, so its addresses are already absolute.
-        (void)Elm::globalStackMap().parse(sec.data, sec.size, /*loadBase=*/0);
+        (void)Elm::globalStackMap().parseInPlace(sec.data, sec.size, /*loadBase=*/0);
     } else {
         std::fprintf(stderr,
                      "eco embed: warning: .llvm_stackmaps not found for the "

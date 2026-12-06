@@ -67,7 +67,7 @@ static void initStackMapFromSelf() {
     auto sec = eco::platform::findStackMapSection(/*addr=*/nullptr);
 
     if (sec.data && sec.size > 0) {
-        bool ok = Elm::globalStackMap().parse(sec.data, sec.size, /*loadBase=*/0);
+        bool ok = Elm::globalStackMap().parseInPlace(sec.data, sec.size, /*loadBase=*/0);
 #if ECO_GC_DEBUG
         fprintf(stderr, "[init] stackmap: data=%p size=%zu parsed=%d hasRecords=%d\n",
                 (void*)sec.data, sec.size, (int)ok,
