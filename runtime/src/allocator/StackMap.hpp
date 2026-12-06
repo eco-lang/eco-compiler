@@ -23,7 +23,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
-#include <unordered_map>
 
 namespace Elm {
 
@@ -101,33 +100,54 @@ public:
     // It invalidates every pointer `findRecord` returned before.
     bool parse(const uint8_t* data, size_t size, uint64_t loadBase = 0);
 
+    // Like `parse`, but borrows `data` in place instead of copying it. The
+    // caller guarantees that `[data, data + size)` remains valid and immutable
+    // for the lifetime of this map or until the next `parse` / `parseInPlace`.
+    // Intended for stack map sections mapped in the process's own executable or
+    // shared library image; indexing is deferred until the first query.
+    bool parseInPlace(const uint8_t* data, size_t size, uint64_t loadBase = 0);
+
     // Returns the record whose return address is `returnAddress`, or null if there is none. The
-    // pointer is valid until the next `parse` or the map's destruction.
+    // pointer refers to thread-local scratch storage and is valid until the next `findRecord` call
+    // on the same thread, the next `parse`, or the map's destruction.
     const StackMapRecord* findRecord(uint64_t returnAddress) const;
 
     // Returns whether the table holds any record.
-    bool hasRecords() const { return !records_.empty(); }
+    bool hasRecords() const;
 
     // Returns the number of records in the table.
-    size_t numRecords() const { return records_.size(); }
+    size_t numRecords() const;
 
     // Returns the number of function entries the last `parse` read, over all its blobs.
-    size_t numFunctions() const { return functions_.size(); }
+    size_t numFunctions() const;
 
 private:
-    std::vector<StackMapFunction> functions_;
-    // The constant pools of every blob, concatenated. Nothing reads it. A `ConstantIndex` location
-    // indexes its own blob's pool, so it indexes this vector correctly only for the first blob.
-    std::vector<uint64_t> constants_;
+    struct IndexSlot {
+        uint64_t return_addr = 0;   // Return address key (valid iff offset != kEmptyOffset).
+        uint32_t offset = 0xFFFFFFFFu; // Byte offset of the record in `raw_data_`.
+    };
 
-    // Keyed by return address.
-    std::unordered_map<uint64_t, StackMapRecord> records_;
+    static constexpr uint32_t kEmptyOffset = 0xFFFFFFFFu;
 
-    // The [lo, hi) span of every return address added by any `parse` since construction. `parse`
-    // does not reset it, so after a second `parse` it may be wider than the records it holds; an
-    // address inside it with no record falls through to the hash lookup.
-    uint64_t addr_lo_ = ~static_cast<uint64_t>(0);
-    uint64_t addr_hi_ = 0;
+    // Builds the open-addressing index from `raw_data_` on first query.
+    void ensureIndexed() const;
+
+    // Inserts or overwrites `(returnAddr, offset)` in `index_`, growing as needed.
+    void insertIndex(uint64_t returnAddr, uint32_t offset) const;
+
+    std::vector<uint8_t> owned_data_; // Backing copy when `parse` copied the input.
+    const uint8_t* raw_data_ = nullptr; // Active section bytes (borrowed or `owned_data_`).
+    size_t raw_size_ = 0;               // Byte length of `raw_data_`.
+    uint64_t load_base_ = 0;            // Added to every function address in `raw_data_`.
+
+    mutable bool indexed_ = false;              // True once `ensureIndexed` has scanned `raw_data_`.
+    mutable size_t num_functions_ = 0;          // Total function entries across all parsed blobs.
+    mutable size_t num_records_ = 0;            // Distinct return addresses in `index_`.
+    mutable std::vector<IndexSlot> index_;      // Open-addressing hash table (power-of-2 size).
+
+    // The [lo, hi) span of every return address in `index_`.
+    mutable uint64_t addr_lo_ = ~static_cast<uint64_t>(0);
+    mutable uint64_t addr_hi_ = 0;
 };
 
 // Returns the process-wide stack map. It is empty until something parses a section into it.
