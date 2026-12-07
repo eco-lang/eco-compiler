@@ -93,9 +93,11 @@ void buildEcoToEcoPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     // After EcoPAPSimplify, so compares made through closures are already
     // direct calls; before UndefinedFunction, which checks the
     // Elm_Kernel_Utils_cmp3 declaration this pass may insert.
-    pm.addPass(eco::createEcoCompareCaseRewritePass());
-    // Also declares the runtime functions it calls, so also before UndefinedFunction.
-    pm.addPass(eco::createEcoUnconsFusionPass());
+    if (!opts.fastLower) {
+        pm.addPass(eco::createEcoCompareCaseRewritePass());
+        // Also declares the runtime functions it calls, so also before UndefinedFunction.
+        pm.addPass(eco::createEcoUnconsFusionPass());
+    }
 
     pm.addPass(eco::createUndefinedFunctionPass());
 }
@@ -129,29 +131,34 @@ void buildEcoToOptPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     // Stage 2. Only scf is produced here; cf appears in Stage 3.
     pm.addPass(eco::createJoinpointNormalizationPass());
     pm.addPass(eco::createEcoControlFlowToSCFPass());
-    // After SCF conversion, because it matches scf.while and scf.if, and
-    // before EcoGCPrepare, so the runtime calls it inserts are grouped with
-    // the other allocations.
-    pm.addPass(eco::createEcoListTemplatePass());
-    // JsArray span templates (plans/eco-span-03): before EcoMarkGCLeafCalls, EcoGCPrepare
-    // and SpanToLLVM, which lower the span ops it emits.
-    // Measurement only, with ECO_GCFREE_CENSUS (plans/eco-span-03 P4): before the
-    // templates expand, as an early GC-freedom analysis would run.
-    pm.addPass(eco::createEcoEarlyGcFreeCensusPass());
+    if (!opts.fastLower) {
+        // After SCF conversion, because it matches scf.while and scf.if, and
+        // before EcoGCPrepare, so the runtime calls it inserts are grouped with
+        // the other allocations.
+        pm.addPass(eco::createEcoListTemplatePass());
+        // Measurement only, with ECO_GCFREE_CENSUS (plans/eco-span-03 P4): before the
+        // templates expand, as an early GC-freedom analysis would run.
+        pm.addPass(eco::createEcoEarlyGcFreeCensusPass());
+    }
+    // JsArray/List/String span templates (plans/eco-span-03..05): required to
+    // lower eco.list.* / eco.array.* / eco.string.* template ops before
+    // EcoMarkGCLeafCalls, EcoGCPrepare and SpanToLLVM.
     pm.addPass(eco::createEcoSpanTemplatePass());
 
-    // The M4 slot. No canonicalizer runs between Stage 2 and the slot: LLVM
-    // canonicalizes again later, and GC roots are found by RS4GC in the
-    // backend, not here.
-    //
-    // Passes that rely on eco.cse_safe may run anywhere before this point and
-    // in this slot, and nowhere after it, because EcoGCPrepare strips the
-    // attribute. EcoFoldProject is a module pass that folds functions in
-    // parallel chunks itself.
-    if (ecoFoldProjectEnabled())
-        pm.addPass(eco::createEcoFoldProjectPass());
-    if (ecoMlirCseEnabled())
-        pm.addNestedPass<func::FuncOp>(createCSEPass());
+    if (!opts.fastLower) {
+        // The M4 slot. No canonicalizer runs between Stage 2 and the slot: LLVM
+        // canonicalizes again later, and GC roots are found by RS4GC in the
+        // backend, not here.
+        //
+        // Passes that rely on eco.cse_safe may run anywhere before this point and
+        // in this slot, and nowhere after it, because EcoGCPrepare strips the
+        // attribute. EcoFoldProject is a module pass that folds functions in
+        // parallel chunks itself.
+        if (ecoFoldProjectEnabled())
+            pm.addPass(eco::createEcoFoldProjectPass());
+        if (ecoMlirCseEnabled())
+            pm.addNestedPass<func::FuncOp>(createCSEPass());
+    }
 }
 
 void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
@@ -173,7 +180,8 @@ void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     // and after EcoGCPrepare, so the per-step ops it adds are not grouped
     // with allocations; before the SCF tail conversions, because it rewrites
     // scf.while loops.
-    pm.addPass(eco::createEcoListCursorPass());
+    if (!opts.fastLower)
+        pm.addPass(eco::createEcoListCursorPass());
 #ifdef ECO_LOWERING_VALIDATION
     // Reads the eco.boxed_slot attribute EcoToLLVM puts on boxed-slot
     // stores, so it runs before any pass that might drop unknown attributes
@@ -193,14 +201,16 @@ void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     // Capacity hoisting plan (CGEN_074), stamped as eco-cap-* passthrough
     // attributes and the eco-cap-plan module flag for the backend. After
     // every pass that adds calls, so it sees them all.
-    pm.addPass(eco::createEcoCapHoistPlanPass(opts.capClosedWorld,
-                                              opts.capRoots));
-    // GC-free leaf stamps (CGEN_072); reads eco-cap-covered. It must stay
-    // the last pass that changes llvm-dialect bodies: a later rewrite could
-    // invalidate a stamp.
-    pm.addPass(eco::createEcoGcFreePropagationPass());
-    // Compares the early census with the stamps just made; changes no body.
-    pm.addPass(eco::createEcoEarlyGcFreeCensusReportPass());
+    if (!opts.fastLower) {
+        pm.addPass(eco::createEcoCapHoistPlanPass(opts.capClosedWorld,
+                                                  opts.capRoots));
+        // GC-free leaf stamps (CGEN_072); reads eco-cap-covered. It must stay
+        // the last pass that changes llvm-dialect bodies: a later rewrite could
+        // invalidate a stamp.
+        pm.addPass(eco::createEcoGcFreePropagationPass());
+        // Compares the early census with the stamps just made; changes no body.
+        pm.addPass(eco::createEcoEarlyGcFreeCensusReportPass());
+    }
 }
 
 } // namespace eco

@@ -4834,7 +4834,8 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // the transform needs the CGEN_072 fixpoint to harvest anything, so a
     // misconfiguration is reported loudly rather than silently no-op'ing.
     CapHoistDecisions capHoist;
-    if (capHoistMode() != CapHoistMode::Off) {
+    if (capHoistMode() != CapHoistMode::Off &&
+        job.optLevel != CodeGenOptLevel::None) {
         if (capHoistMode() == CapHoistMode::On &&
             gcFreeLeafMode() != GcFreeMode::Stamp) {
             // Both are default-ON, so this only happens when gcfree was
@@ -4952,7 +4953,8 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // flavour: serial, deferred, workers, single-partition inline); under the
     // MLIR split it runs per partition, where a cross-partition callee is a
     // declaration and so poison (sound, fewer stamps).
-    if (gcFreeLeafMode() != GcFreeMode::Off) {
+    if (gcFreeLeafMode() != GcFreeMode::Off &&
+        job.optLevel != CodeGenOptLevel::None) {
         MaybeScope s(job.stats, "  gc-free leaf propagation (serial)");
         if (gcPlan) {
             // The MLIR stamps are the product; the LLVM fixpoint only runs
