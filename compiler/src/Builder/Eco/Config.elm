@@ -59,10 +59,12 @@ load =
     loadForMode True
 
 
-{-| Like `load`, but selects the lighter `EngineSubst` monomorphizer as the
-default when `isOptimize` is `False` (dev/debug builds) and no `eco-config.json`
-is present. Explicit `ECO_MONO_ENGINE` and `--mono-engine` overrides still take
-precedence.
+{-| Like `load`, but disables optimization-only frontend passes (LSS,
+post-monomorphization inlining, eta-expansion, bytes fusion, aggregate
+promotion, constructor inlining, sret/psplit ABI rewrites) when `isOptimize` is
+`False` (dev/debug builds) and no `eco-config.json` is present. `--optimize`
+builds keep full `Config.default`, and explicit `ECO_*` / CLI overrides still
+take precedence.
 -}
 loadForMode : Bool -> Source -> FilePath -> Task Exit.Make EcoConfig
 loadForMode isOptimize source root =
@@ -79,8 +81,26 @@ loadForMode isOptimize source root =
 
                     m =
                         defaultCfg.mono
+
+                    lss =
+                        m.lss
+
+                    inl =
+                        defaultCfg.inline
+
+                    bf =
+                        defaultCfg.bytesFusion
                 in
-                { defaultCfg | mono = { m | engine = Config.EngineSubst } }
+                { defaultCfg
+                    | mono = { m | engine = Config.EngineSolver, lss = { lss | enabled = False } }
+                    , inline = { inl | postMono = False, etaExpand = False }
+                    , bytesFusion = { bf | enabled = False }
+                    , aggPromote = False
+                    , ctorInline = False
+                    , sretResults = False
+                    , psplitParams = False
+                    , sretFresh = False
+                }
     in
     loadBase fallback source.configPath root
         |> Task.andThen applyEnvOverrides
