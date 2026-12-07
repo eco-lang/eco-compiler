@@ -815,6 +815,7 @@ buildCachedArtifactsFast (Env envData) roots cachedLocals =
                         , deps = Data.Map.empty
                         , roots = roots
                         , modules = modules
+                        , locals = Dict.fromList cachedLocals
                         }
                     )
             )

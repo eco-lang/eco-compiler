@@ -920,7 +920,7 @@ computeOutputDigest ctx outputKind target (Build.Artifacts art) rootNames =
 
         native : Eco.NativeDriver.Settings
         native =
-            nativeSettings ctx.ecoConfig.native
+            nativeSettings ctx.desiredMode ctx.ecoConfig.native
 
         header : String
         header =
