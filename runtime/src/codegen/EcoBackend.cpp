@@ -5020,7 +5020,8 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
         job.optLevel != CodeGenOptLevel::None && job.splitEligible;
     const bool wantRS4GCDumps =
         !job.preRS4GCDumpPath.empty() || !job.postRS4GCDumpPath.empty();
-    const bool rs4gcInWorkers = parallelOptEnabled && !wantRS4GCDumps;
+    const bool rs4gcInWorkers =
+        (parallelOptEnabled || job.partition != nullptr) && !wantRS4GCDumps;
 
     if (!deferRS4GC && !rs4gcInWorkers) {
         MaybeScope s(job.stats, "  RS4GC + frame-pointers (serial)");
