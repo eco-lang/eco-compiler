@@ -69,6 +69,29 @@ suite =
                                 TypedDebugValues.run assigned.mvarState assigned.graph
                         in
                         Fresh.assertMinted graph |> Expect.equal (Ok ())
+        , test "multiple Debug value rewrites mint distinct lambda and arrow ids" <|
+            \_ ->
+                let
+                    twoUses =
+                        listExpr
+                            [ listMapOf (qualVarExpr "Elm.Kernel.Debug" "toString") [ intExpr 1 ]
+                            , listMapOf (qualVarExpr "Elm.Kernel.Debug" "toString") [ intExpr 2 ]
+                            ]
+                in
+                case Pipeline.runToAssigned (programOf twoUses) of
+                    Err msg ->
+                        Expect.fail ("Compilation failed: " ++ msg)
+
+                    Ok assigned ->
+                        let
+                            ( graph, _, metrics ) =
+                                TypedDebugValues.run assigned.mvarState assigned.graph
+                        in
+                        Expect.all
+                            [ \_ -> metrics.rewritten |> Expect.equal 2
+                            , \_ -> Fresh.assertMinted graph |> Expect.equal (Ok ())
+                            ]
+                            ()
         , test "a Debug.toString value reaches only the typed symbol (solver engine)" <|
             \_ -> expectTypedOnly (Pipeline.runToMlir (programOf (listMapOf (qualVarExpr "Elm.Kernel.Debug" "toString") [ intExpr 1 ])))
         , test "a Debug.toString value reaches only the typed symbol (substitution engine)" <|
