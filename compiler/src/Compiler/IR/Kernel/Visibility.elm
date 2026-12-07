@@ -415,6 +415,13 @@ inspectingKernels =
       -- whatever representation it has. `witnessFor` is deliberately unlisted: it closes deny-all and pins every
       -- witnessed type to its plain form, which is all Dynamic's builder builds (plans/dynamic.md).
       List.map (\n -> ( ( "Dynamic", n ), Inspects [ ( "eco/system:Dynamic.Internal", "Dynamic" ) ] )) [ "from", "unsafeValue", "typeIdOf", "children", "childAt", "fieldIndex", "ctorNameOf", "toString" ]
+    , -- JsonAuto: system-kernel-cpp/src/eco-system/JsonAuto/JsonAutoExports.cpp reads a Dynamic and builds a
+      -- Json.Value (a view holds the Dynamic's value, which is read through the type table in whatever
+      -- representation it has), and builds a Decoder node holding a type id. The types it decodes are pinned
+      -- plain by `Dynamic.witnessFor` (plans/json-value-native-representation.md step 5.5).
+      List.map (\n -> ( ( "JsonAuto", n ), Inspects [ ( "eco/system:Dynamic.Internal", "Dynamic" ), ( "elm/json:Json.Encode", "Value" ) ] )) [ "fromDynamic" ]
+    , -- JsonAuto: system-kernel-cpp/src/eco-system/JsonAuto/JsonAutoExports.cpp
+      List.map (\n -> ( ( "JsonAuto", n ), Inspects [ ( "elm/json:Json.Decode", "Decoder" ) ] )) [ "decoder" ]
     , -- FNV: system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp builds and reads Hash.Hashed (HEAP_089);
       -- its value is a type-variable value only moved.
       List.map (\n -> ( ( "FNV", n ), Inspects [ ( "eco/system:Hash", "Hashed" ) ] )) [ "hashed", "value" ]

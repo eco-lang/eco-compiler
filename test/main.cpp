@@ -96,6 +96,7 @@
 #include "kernel/UtilsAppendEqualityTest.hpp"
 #include "kernel/UtilsCompareTest.hpp"
 #include "kernel/VirtualDomKernelTest.hpp"
+#include "kernel/JsonKernelTest.hpp"
 #include "platform/HeapResetKernelStateTest.hpp"
 #include "platform/PlatformServicesTest.hpp"
 #include "platform/PortBytesTest.hpp"
@@ -1408,6 +1409,10 @@ int main(int argc, char* argv[]) {
     Testing::TestSuite virtualDomKernelTests("VirtualDomKernel");
     registerVirtualDomKernelTests(virtualDomKernelTests);
 
+    // Native elm/json kernels (plans/json-value-native-representation.md, HEAP_093).
+    Testing::TestSuite jsonKernelTests("JsonKernel");
+    registerJsonKernelTests(jsonKernelTests);
+
     // Int arithmetic kernel exports (add/sub/mul wrap, pow).
     Testing::TestSuite intArithTests("IntArith");
     registerIntArithTests(intArithTests);
@@ -1521,6 +1526,7 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(kernelExportsTests));
     suite.add(std::move(utilsAppendEqualityTests));
     suite.add(std::move(virtualDomKernelTests));
+    suite.add(std::move(jsonKernelTests));
     suite.add(std::move(intArithTests));
     suite.add(std::move(kernelIsolatedTests));
     suite.add(std::move(platformServicesTests));

@@ -122,7 +122,7 @@ Strings of one length whose XOR is a multiple of P (for example P·x^s) have one
 SeqDict collision tests use to build colliding keys (`experiments/string-hash-lab/v4ref.py`); no
 two Strings of one length that differ only within 32 consecutive bits collide.
 
-## Definition v5 (current since 2026-11-25)
+## Definition v5 (2026-11-25, until v6)
 
 plans/hashed-values-and-hash-consing.md. v5 is v4, bounds included (16 levels of nesting, 256 list
 elements, Dict and SeqDict entries and fields in all), with two rows changed and two markers added:
@@ -143,6 +143,30 @@ its own number, never as a stand-in for a walk of its value. So a recursive type
 `Hashed` hashes each node in time proportional to its own fields, however deep the structure, and the
 bounds still cap the cost of hashing a large plain value. (An unbounded v5 with canonical NaN was built
 and measured on 2026-11-25 and rolled back: plans/hashed-values-and-hash-consing.md §11.)
+
+## Definition v6 (current since 2026-12-07)
+
+plans/json-value-native-representation.md. v6 is v5 with one row added, for `Json.Value` (HEAP_093), whose
+`==` is JSON's instance equality rather than the structural equality of its heap forms:
+
+1. **Json numbers** (a Custom with ctor `json::kInt` or `json::kFloat`): `mix(kInt); mix64(i)` for an Int,
+   and for a Float that is 0, -0 or integral within i64 the same as that Int; any other Float as a Float
+   (`kFloat`, its bits). Mixed whatever the bounds, as an Int is.
+2. **Json arrays** (`json::kArray`, `json::kArrayChunked`): `mix(kJsonArray)`, then each element as a
+   value one level deeper, counting one item each, whatever the chunking.
+3. **Json objects** (`json::kObject`): `mix(kJsonObject); mix(c)`, where `c` is the member count up to 33
+   (`min(n, 33)`, so a large object costs no more than 33 members); the object charges its parent `c` items;
+   and when `n <= 32`, `mix(sum)`, where `sum` is the 32-bit sum of one hash per member, each computed by a
+   fresh walker with a fixed budget of 8 items from the object's depth plus one over the key and then the
+   value. A sum doesn't depend on member order, and a member's hash doesn't depend on its siblings, so objects
+   with the same members in different orders, which `==` finds equal, hash alike.
+4. **New markers** `kJsonArray = 19` and `kJsonObject = 20`.
+
+Strings, null and booleans in a Value are the plain forms and hash as v5 hashes them. A JSON view
+(`json::kView`, Json.Auto) hashes as the JSON its typed value maps to (runtime JsonMapping.hpp), read through
+the same nodes, so it hashes as the equal parsed Value does: a typed string (a constructor or field name, a
+Char) as the String of the same units (`kEmpty`, or `kString` and the CRC32C of its units), a typed null or
+boolean as the null word or Bool constant. Every value with no Json.Value in it has its v5 number.
 
 ## `Hashed` values (HEAP_089)
 

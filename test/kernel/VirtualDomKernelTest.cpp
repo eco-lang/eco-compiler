@@ -191,7 +191,8 @@ size_t jsonList(Tree& t, const std::vector<size_t>& encoded) {
     size_t f = t.keep(identityClosure());
     size_t arr = t.keep(Elm_Kernel_Json_emptyArray());
     for (size_t e : encoded) arr = t.keep(Elm_Kernel_Json_addEntry(t[f], t[e], t[arr]));
-    return arr;
+    // Json.Encode.list ends in wrap, which finishes the builder into an array Value.
+    return t.keep(Elm_Kernel_Json_wrap(t[arr]));
 }
 
 Custom* resolveCustom(Tree& t, size_t i) {
@@ -233,10 +234,10 @@ void test_jsonread_encoder_forms() {
     TEST_ASSERT(v.kind == JR::Kind::Number && v.number == 2.5);
     v = JR::view(Elm_Kernel_Json_encodeNull().toBits());
     TEST_ASSERT(v.kind == JR::Kind::Null);
-    v = JR::view(Elm_Kernel_Json_emptyObject().toBits());
+    v = JR::view(Elm_Kernel_Json_wrap(Elm_Kernel_Json_emptyObject()).toBits());
     TEST_ASSERT(v.kind == JR::Kind::Object);
 
-    // F2: encoder arrays are stored reversed; arrayElements restores the order.
+    // F2: an array built by Json.Encode.list keeps the order its elements were added.
     size_t a = jsonString(t, "a");
     size_t b = t.keep(Elm_Kernel_Json_wrap_Int(2));
     size_t c = jsonBool(t, true);
@@ -254,7 +255,7 @@ void test_jsonread_encoder_forms() {
     TEST_ASSERT(js == u"a,2,true");
 }
 
-// Decoded (CTOR_JSON_*) forms through Json.Decode.value.
+// Parsed forms through Json.Decode.value.
 HPtr decodeJson(Tree& t, const std::string& text) {
     size_t s = str(t, text);
     HPtr result = Elm_Kernel_Json_runOnString(Elm_Kernel_Json_decodeValue(), t[s]);
@@ -288,7 +289,7 @@ void test_jsonread_decoded_forms() {
     v = JR::view(decodeJson(t, "\"x\"").toBits());
     TEST_ASSERT(v.kind == JR::Kind::String);
 
-    // A long array, so the parser builds CTOR_JSON_ARRAY_CHUNKED.
+    // A long array, so the parser builds the chunked array form.
     std::string big = "[";
     const int n = 200000;
     for (int i = 0; i < n; ++i) {

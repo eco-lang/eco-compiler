@@ -84,94 +84,6 @@ int64_t kindCode(uint32_t id) {
     return kVar;
 }
 
-// Appends the name of the type `id` to `out`, in parentheses when `nested` and it has arguments or arrows.
-void appendTypeName(uint32_t id, std::string& out, bool nested, int depth) {
-    if (depth > 32) {
-        out += "...";
-        return;
-    }
-    if (!tg::valid(id)) {
-        out += "a";
-        return;
-    }
-    const Elm::EcoTypeInfo& t = tg::info(id);
-    switch (t.kind) {
-    case EcoTypeKind::Primitive:
-        switch (t.data.primitive.prim_kind) {
-        case EcoPrimKind::Int: out += "Int"; return;
-        case EcoPrimKind::Float: out += "Float"; return;
-        case EcoPrimKind::Char: out += "Char"; return;
-        case EcoPrimKind::Bool: out += "Bool"; return;
-        case EcoPrimKind::String: out += "String"; return;
-        case EcoPrimKind::Unit: out += "()"; return;
-        }
-        return;
-    case EcoTypeKind::Polymorphic: out += "a"; return;
-    case EcoTypeKind::List:
-        if (nested) out += "(";
-        out += "List ";
-        appendTypeName(t.data.list.elem_type_id, out, true, depth + 1);
-        if (nested) out += ")";
-        return;
-    case EcoTypeKind::Tuple:
-        out += "( ";
-        for (uint32_t i = 0; i < t.data.tuple.arity; ++i) {
-            if (i > 0) out += ", ";
-            appendTypeName(tg::fieldType(t.data.tuple.first_field + i), out, false, depth + 1);
-        }
-        out += " )";
-        return;
-    case EcoTypeKind::Record: {
-        if (t.data.record.field_count == 0) {
-            out += "{}";
-            return;
-        }
-        out += "{ ";
-        for (uint32_t k = 0; k < t.data.record.field_count; ++k) {
-            if (k > 0) out += ", ";
-            uint32_t slot = tg::recordSlotInNameOrder(id, k);
-            const char* n = tg::fieldName(t.data.record.first_field + slot);
-            out += n ? n : "?";
-            out += " : ";
-            appendTypeName(tg::fieldType(t.data.record.first_field + slot), out, false, depth + 1);
-        }
-        out += " }";
-        return;
-    }
-    case EcoTypeKind::Function: {
-        const Elm::EcoTypeGraph* g = tg::graph();
-        if (nested) out += "(";
-        for (uint32_t i = 0; i < t.data.function.arg_count; ++i) {
-            uint32_t at = t.data.function.first_arg_type + i;
-            uint32_t a = (g->function_arg_type_ids && at < g->function_arg_type_count) ? g->function_arg_type_ids[at]
-                                                                                       : tg::kNoType;
-            bool argIsFn = tg::valid(a) && tg::info(a).kind == EcoTypeKind::Function;
-            appendTypeName(a, out, argIsFn, depth + 1);
-            out += " -> ";
-        }
-        appendTypeName(t.data.function.result_type_id, out, false, depth + 1);
-        if (nested) out += ")";
-        return;
-    }
-    case EcoTypeKind::Custom:
-    case EcoTypeKind::Wrapper:
-    case EcoTypeKind::Nullable:
-    case EcoTypeKind::Tagged: {
-        const char* n = tg::typeName(id);
-        uint32_t nargs = tg::typeArgCount(id);
-        bool parens = nested && nargs > 0;
-        if (parens) out += "(";
-        out += n ? n : "<unknown>";
-        for (uint32_t i = 0; i < nargs; ++i) {
-            out += " ";
-            appendTypeName(tg::typeArg(id, i), out, true, depth + 1);
-        }
-        if (parens) out += ")";
-        return;
-    }
-    }
-}
-
 // The constructors of the custom type `id` as (name, argument types), in declaration order as far as the
 // table says (by tag; a Nullable type's two by its null word).
 struct CtorDesc {
@@ -418,7 +330,7 @@ int64_t Eco_Kernel_Dynamic_typeKind(int64_t id) {
 uint64_t Eco_Kernel_Dynamic_typeName(int64_t id) {
     ECO_KERNEL_GUARD(
         std::string out;
-        appendTypeName(static_cast<uint32_t>(id), out, false, 0);
+        tg::appendTypeName(static_cast<uint32_t>(id), out, false, 0);
         return stringOf(out);
     )
 }

@@ -28,6 +28,7 @@
 #include "TypeInfo.hpp"
 
 #include <cstdint>
+#include <string>
 
 namespace Elm {
 namespace tg {
@@ -94,6 +95,10 @@ bool isOpaque(uint32_t id);
 
 /// Returns whether `id` is an opaque type whose values hold closures (Cmd, Task, Decoder, ...).
 bool isFunctionBearing(uint32_t id);
+
+/// Appends the Elm text of the type `id` to `out` ("List (Maybe Int)", "{ a : Int }", "Cmd msg"), in
+/// parentheses when `nested` and it has arguments or arrows; deeper than 32 levels it gives "...".
+void appendTypeName(uint32_t id, std::string& out, bool nested = false, int depth = 0);
 
 /// Returns the qualified name ("Module.Name") of the custom type `id`, or null for a structural type.
 const char* typeName(uint32_t id);

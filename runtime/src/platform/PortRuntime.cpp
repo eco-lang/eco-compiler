@@ -40,8 +40,8 @@ using namespace Elm::alloc;
 // Json kernel functions, defined outside the runtime and resolved at link
 // time. Declared here rather than included so that the runtime has no
 // compile-time dependency on the kernel.
-extern "C" HPtr Elm_Kernel_Json_runOnString(HPtr decoder, HPtr jsonString);
-extern "C" HPtr Elm_Kernel_Json_encode(int64_t indent, HPtr value);
+extern "C" HPtr eco_json_run_on_utf8(HPtr decoder, const char* text, size_t n);
+extern "C" char* eco_json_encode_utf8(HPtr value, size_t* len);
 // Checks JSON text against a payload descriptor on any thread, without the Elm
 // heap (JsonExports.cpp; PORT_009): 1 if it decodes, else 0 with a malloc'd
 // message in `*problem`.
@@ -181,14 +181,15 @@ void* portOutgoingOnEffectsEvaluator(void* args[]) {
     HPointer cmdList = decodeHP(reinterpret_cast<uint64_t>(args[2]));
     HPointer state = decodeHP(reinterpret_cast<uint64_t>(args[4]));
 
-    // Json_encode allocates; the values sit in rooted slots across it.
+    // Delivering may allocate; the values sit in rooted slots across it.
     Elm::StackRootGuard loopGuard(&state);
     Elm::alloc::RootedSlots values;
     gatherList(cmdList, values);
     for (size_t i = values.size(); i > 0; --i) {
-        HPtr jsonStr = Elm_Kernel_Json_encode(
-            0, HPtr::fromBits(encodeHP(values[i - 1])));
-        std::string json = elmStringToStd(decodeHP(jsonStr.toBits()));
+        size_t len = 0;
+        char* text = eco_json_encode_utf8(HPtr::fromBits(encodeHP(values[i - 1])), &len);
+        std::string json(text, len);
+        std::free(text);
         PortRuntime::instance().deliverOutgoing(port, json);
     }
 
@@ -685,11 +686,8 @@ void PortRuntime::drainPendingSends() {
             payload = allocByteBuffer(data, item.length);
             lent.fire();
         } else {
-            HPointer jsonStr = allocStringFromUTF8(item.json);
-            Elm::StackRootGuard strGuard(&jsonStr);
-            HPtr result = Elm_Kernel_Json_runOnString(
-                HPtr::fromBits(encodeHP(decoder)),
-                HPtr::fromBits(encodeHP(jsonStr)));
+            HPtr result = eco_json_run_on_utf8(
+                HPtr::fromBits(encodeHP(decoder)), item.json.data(), item.json.size());
             HPointer resultHP = decodeHP(result.toBits());
             if (!resultIsOk(resultHP)) {
                 portCrash("trying to send an unexpected value through port '" +

@@ -12,6 +12,10 @@ module DirectCallKernels exposing
     , benchSortByString
     , benchSortWith
     , benchStringMapFilter
+    , rowCount
+    , rowDecoder
+    , rowsJson
+    , triangle
     )
 
 {-| The kernels that call one Elm function many times within a single kernel call, one workload

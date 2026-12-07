@@ -75,6 +75,8 @@ import JsonDecoders
 import JsonDict
 import JsonEncode
 import JsonParser
+import JsonAutoBench
+import JsonPhases
 import JsonShapes
 import KNucleotide
 import KernelCallbacks
@@ -293,6 +295,15 @@ portableWorkloads =
     , Workload "dc-regex-replace" "Regex.replace with a function over size * 200 words" DirectCallKernels.benchRegexReplace 9000 9000 Nothing
     , Workload "dc-json-list-map5" "decode a 20,000-element list of 5-field objects with map5, size rounds" DirectCallKernels.benchJsonListMap5 18 4 Nothing
     , Workload "dc-json-array-dict" "decode 20,000 pairs with dict (map2 ...) and array (map2 ...), size rounds" DirectCallKernels.benchJsonArrayDict 8 8 Nothing
+    , Workload "jp-coord-build" "build size coordinate objects with Json.Encode" JsonPhases.coordBuild 90000 90000 Nothing
+    , Workload "jp-coord-encode" "Json.Encode.encode a document of size coordinate objects" JsonPhases.coordEncode 90000 90000 Nothing
+    , Workload "jp-coord-parse" "encode, then parse the document to a Value" JsonPhases.coordParse 90000 90000 Nothing
+    , Workload "jp-coord-decode" "encode, then decode the document with field, list and map3" JsonPhases.coordDecode 90000 90000 Nothing
+    , Workload "jp-coord-decode-value" "decodeValue straight on the Json.Encode-built document" JsonPhases.coordDecodeValue 90000 90000 Nothing
+    , Workload "jr-rows-parse" "parse dc-json-list-map5's rows to a Value, size times" JsonPhases.rowsParse 18 18 Nothing
+    , Workload "jr-rows-decode" "decode the rows' text with list (map5 ...), size times" JsonPhases.rowsDecode 18 18 Nothing
+    , Workload "jr-rows-decode-value" "decode the parsed rows with list (map5 ...), size times" JsonPhases.rowsDecodeValue 18 18 Nothing
+    , Workload "jr-rows-field" "decode the parsed rows with list (field \"id\" int), size times" JsonPhases.rowsField 18 18 Nothing
     , Workload "array-foldr-int" "Array.foldr with a lambda and with (+), and Array.toList, over size Ints, ten passes" ArrayCallbacks.benchFoldrInt 400000 800000 Nothing
     , Workload "array-foldl-float" "Array.foldl with a Float accumulator over size Floats, ten passes" ArrayCallbacks.benchFoldlFloat 3500000 2200000 Nothing
     , Workload "array-foldl-boxed-acc" "Array.foldl with a record accumulator over size Ints, ten passes" ArrayCallbacks.benchFoldlBoxedAcc 1500000 2000000 Nothing
@@ -338,6 +349,10 @@ ecoOnlyWorkloads =
     , Workload "seqdict-union-small" "dict-union-small's work on SeqDict: small into large, insert-sized" SeqDictAlgebra.benchUnionSmall 200000 200000 Nothing
     , Workload "seqset-union-small" "the same on SeqSet" SeqSetOps.benchUnionSmall 200000 200000 Nothing
     , Workload "seqdict-longkey" "dict-longkey's work on SeqDict String: every key hashed in full" SeqLargeKeys.benchLongKey 40000 40000 Nothing
+    , Workload "ja-roundtrip" "Json.Auto.encode the 20,000 rows and decode them back with Json.Auto.decoder, size times" JsonAutoBench.roundTrip 1000000 1000000 Nothing
+    , Workload "ja-encode-text" "Json.Encode.encode the 20,000 rows' Json.Auto view, size times" JsonAutoBench.encodeText 18 18 Nothing
+    , Workload "ja-encode-handwritten" "the same rows with a handwritten encoder (ja-encode-text's work), size times" JsonAutoBench.encodeHandwritten 18 18 Nothing
+    , Workload "ja-decode-text" "decode the rows' text with Json.Auto.decoder (jr-rows-decode's work), size times" JsonAutoBench.decodeText 18 18 Nothing
     , Workload "seqdict-longkey-reuse" "size long key Strings built once, then looked up four times over" SeqLargeKeys.benchLongKeyReuse 40000 40000 Nothing
     , Workload "seqdict-intern" "intern-cached-hash's work with a SeqDict keyed by the type trees" SeqLargeKeys.benchIntern 40000 40000 Nothing
     , Workload "seqdict-prefixkey" "size 2,000-character keys sharing all but their last 6, built once, looked up four times over" SeqLargeKeys.benchPrefixKey 20000 65000 Nothing

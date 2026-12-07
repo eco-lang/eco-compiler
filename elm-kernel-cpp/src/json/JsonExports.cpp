@@ -1,65 +1,47 @@
 //===- JsonExports.cpp - C-linkage exports for Json module -----------------===//
 //
 // The native implementation of elm/json: the kernel functions behind Json.Decode and Json.Encode.
-// nlohmann/json (its `ordered_json`) does the parsing; `writeJsJson` prints the text as JavaScript's
-// `JSON.stringify` does. Everything Elm sees is a value on the GC heap.
+// plans/json-value-native-representation.md describes the design; HEAP_093 the Value forms.
 //
-// A `Json.Value` is a heap value of one of two families. The *encoder family* is what Json.Encode
-// builds: `ENC_*` Customs (ctors 0-6). Its arrays and objects hold Elm lists in the reverse of the
-// order their entries were added, because `addEntry` and `addField` prepend. The *decoder family* is
-// what parsing builds: `CTOR_JSON_*` Customs (ctors 100-107). Its arrays hold ElmArrays and its
-// objects hold lists of (key, value) Tuple2s. In each family null is a null-cons constant: an
-// embedded constant word that carries a ctor and is never a heap object.
-//
-// The decoder interpreter reads only the decoder family, so `Json.run` first converts an
-// encoder-family value to the decoder family by way of nlohmann. Every object this file builds,
-// parses or prints has its keys in JavaScript's order, the order Elm's objects have: array-index
-// keys ("0", "7") first, ascending, then the others in the order they were added. Of two fields
-// given the same key, the key keeps its first position and takes the last value.
-//
-// A decoder-family array longer than `jsonArrayChunkSize()` is *chunked* (ctor 107): its elements are
-// split over several ElmArrays so that no one of them reaches the large-object threshold. Code here
-// reads either form only through `jsonArrayLength` and `jsonArrayAt`.
+// A `Json.Value` has one representation, whoever built it (allocator/JsonValue.hpp): null is a null-cons
+// word, booleans the Bool constants, a string the Elm String itself, a number a one-field `json::kInt` or
+// `json::kFloat` Custom, an array an ElmArray of values in a `json::kArray` Custom (chunked above the
+// large-object threshold), an object a `json::kObject` Custom over a keys array and a values array with
+// its members in JavaScript's order (array-index keys first, ascending, then insertion order; a repeated key
+// keeps its first position and takes its last value). The parser (JsonLex.hpp, with the heap sink here)
+// builds those forms directly; Json.Encode's builders make short-lived cells that `Json.wrap` finishes into
+// them; the writer (JsonWrite.cpp) prints them as `JSON.stringify` does.
 //
 // A `Decoder` is a heap value too: a `DEC_*` Custom (ctors 0-22) whose fields are its arguments, or,
-// for a decoder with no arguments, a null-cons constant. `runDecoder` interprets one against a
-// decoder-family value and returns an Elm `Result`.
+// for a decoder with no arguments, a null-cons constant. `runDecoder` interprets one against a Value and
+// returns an Elm `Result`.
 //
-// Most of the file is rooting. Any allocation and any call to an Elm closure may move heap objects
+// Most of the decoder is rooting. Any allocation and any call to an Elm closure may move heap objects
 // (the rule `elm-kernel-cpp/ExportHelpers` states), and decoding allocates at almost every step, so
 // each function roots the handles it still needs after an allocation and re-derives raw pointers
 // from them afterwards.
 //
 // The *escape points* are `Json.run` and `Json.runOnString`, where a `Result` leaves this file for
-// compiled Elm code. Inside the file an Int, Float or Char `Ok` payload is boxed; compiled code
-// expects it unboxed, so `rewrapEscapingResult` rewrites it there.
+// compiled Elm code; `rewrapEscapingResult` checks there that a primitive `Ok` payload is unboxed.
 //
-// `json/JsonRead` copies the `ENC_*` and `CTOR_JSON_*` values instead of including this file, so its
-// copies must change with these. This file is listed in the kernel licence manifest
-// (`kernel-license-files.csv`), and any change to its bytes, comments included, fails the
-// `kernel-license-check` build target until it is re-audited.
+// This file is listed in the kernel licence manifest (`kernel-license-files.csv`), and any change to its
+// bytes, comments included, fails the `kernel-license-check` build target until it is re-audited.
 //
 //===----------------------------------------------------------------------===//
 
 #include "../KernelExports.h"
 #include "../ExportHelpers.hpp"
+#include "JsonLex.hpp"
+#include "JsonTape.hpp"
+#include "JsonWrite.hpp"
 #include "allocator/HeapHelpers.hpp"
 #include "allocator/Allocator.hpp"
+#include "allocator/DynamicBuilder.hpp"
+#include "allocator/JsonMapping.hpp"
+#include "allocator/TypeGraph.hpp"
+#include "allocator/RootedSlots.hpp"
 #include "allocator/RuntimeExports.h"
 #include "allocator/StringOps.hpp"
-#if defined(__clang__)
-#  pragma clang diagnostic push
-#  pragma clang diagnostic ignored "-Wcovered-switch-default"
-#elif defined(__GNUC__)
-#  pragma GCC diagnostic push
-#  pragma GCC diagnostic ignored "-Wcovered-switch-default"
-#endif
-#include <nlohmann/json.hpp>
-#if defined(__clang__)
-#  pragma clang diagnostic pop
-#elif defined(__GNUC__)
-#  pragma GCC diagnostic pop
-#endif
 #include <string>
 #include <cstring>
 #include <cmath>
@@ -70,36 +52,15 @@
 #include <vector>
 #include <algorithm>
 #include <deque>
+#include <memory>
+#include <unordered_map>
 
-// Objects keep their keys in insertion order, so `putInJsKeyOrder` can give them JavaScript's order.
-using json = nlohmann::ordered_json;
 using namespace Elm;
 using namespace Elm::Kernel;
 using namespace Elm::alloc;
 
 // Applies an Elm closure to `num_args` encoded words. A GC point.
 extern "C" HPtr eco_apply_closure(HPtr closure, uint64_t* args, uint32_t num_args);
-
-//===----------------------------------------------------------------------===//
-// JSON Value Heap ADT
-//===----------------------------------------------------------------------===//
-
-// The ctors of the decoder family of `Json.Value`, each a `Tag_Custom` heap object except null.
-// The numbers start at 100 so that they cannot be mistaken for an `ENC_*` ctor.
-
-/// The ctor of JSON null, which is the null-cons constant for this ctor and never a heap object.
-static constexpr u16 CTOR_JSON_NULL   = 100;
-static constexpr u16 CTOR_JSON_BOOL   = 101;  ///< One boxed field, the True or False constant.
-static constexpr u16 CTOR_JSON_INT    = 102;  ///< One unboxed Int field.
-static constexpr u16 CTOR_JSON_FLOAT  = 103;  ///< One unboxed Float field.
-static constexpr u16 CTOR_JSON_STRING = 104;  ///< One boxed field, an Elm String.
-static constexpr u16 CTOR_JSON_ARRAY  = 105;  ///< One boxed field, an ElmArray of JSON values.
-static constexpr u16 CTOR_JSON_OBJECT = 106;  ///< One boxed field, an Elm List of (String, JSON value) Tuple2s.
-/// The ctor of an array of more than F = `jsonArrayChunkSize()` elements.
-///
-/// `values[0]` is an ElmArray of chunk ElmArrays, where chunk i holds elements
-/// [i*F, min(n, (i+1)*F)); `values[1]` is the element count n, an unboxed Int.
-static constexpr u16 CTOR_JSON_ARRAY_CHUNKED = 107;
 
 // The ctors of a `Decoder`, one per kernel constructor function below. A decoder with no arguments
 // (`DEC_STRING`, `DEC_BOOL`, `DEC_INT`, `DEC_FLOAT`, `DEC_VALUE`) is the null-cons constant for its
@@ -129,16 +90,6 @@ static constexpr u16 DEC_MAP6 = 20;
 static constexpr u16 DEC_MAP7 = 21;
 static constexpr u16 DEC_MAP8 = 22;
 
-// The ctors of the encoder family of `Json.Value`. `ENC_NULL` is a null-cons constant; the others
-// are heap Customs with one field. `json/JsonRead` holds copies of these values.
-static constexpr u16 ENC_NULL = 0;
-static constexpr u16 ENC_BOOL = 1;
-static constexpr u16 ENC_INT = 2;
-static constexpr u16 ENC_FLOAT = 3;
-static constexpr u16 ENC_STRING = 4;
-static constexpr u16 ENC_ARRAY = 5;
-static constexpr u16 ENC_OBJECT = 6;
-
 //===----------------------------------------------------------------------===//
 // Helper Functions
 //===----------------------------------------------------------------------===//
@@ -148,16 +99,11 @@ static HPointer allocElmString(const std::string& str) {
     return allocStringFromUTF8(str);
 }
 
-// Returns the text of the Elm String `strEnc`, of any string form, as UTF-8. Does not allocate on the
+// Returns the text of the Elm String word `strEnc`, of any string form, as UTF-8. Does not allocate on the
 // GC heap.
 static std::string elmStringToStd(uint64_t strEnc) {
-    HPointer h = Export::decode(strEnc);
-    if (Elm::alloc::isEmptyString(h)) {
-        return "";
-    }
-
-    void* ptr = Export::toPtr(strEnc);
-    return Elm::StringOps::toStdString(ptr);
+    void* p = json::stringObj(strEnc);
+    return p ? StringOps::toStdString(p) : std::string();
 }
 
 // Allocates `Ok value`, with `value` in a boxed slot. `value` is rooted across the allocation, so a
@@ -233,288 +179,6 @@ static uint64_t wrapIndex(int64_t index, uint64_t innerResult) {
     return makeErrResult(custom(ERR_INDEX, { unboxedInt(index), boxed(inner) }, /*slot 0 Int*/ 0x1));
 }
 
-// Returns whether `key` is an array index ("0", "7", up to "4294967294"), the kind of key a
-// JavaScript object lists first, in numeric order, and if so writes its value to `index`.
-static bool isArrayIndexKey(const std::string& key, uint64_t& index) {
-    if (key.empty() || key.size() > 10) return false;
-    if (key.size() > 1 && key[0] == '0') return false;
-    uint64_t n = 0;
-    for (char c : key) {
-        if (c < '0' || c > '9') return false;
-        n = n * 10 + static_cast<uint64_t>(c - '0');
-    }
-    if (n > 4294967294ULL) return false;
-    index = n;
-    return true;
-}
-
-// The members of an `ordered_json` object, in order. Its map is a vector of pairs whose `operator[]`
-// and `emplace` search it linearly, so this file appends members straight to the vector and removes
-// repeated keys once per object with `dedupeObject`: an object of n keys costs O(n log n), not O(n^2).
-using JsonMembers = std::vector<std::pair<const std::string, json>>;
-
-// Returns the member vector of the object `obj`.
-static JsonMembers& membersOf(json& obj) {
-    return static_cast<JsonMembers&>(obj.get_ref<json::object_t&>());
-}
-
-// Removes repeated keys from the object `obj` whose members were appended
-// without a check, the JavaScript way: a repeated key keeps its first position
-// and takes its last value.
-static void dedupeObject(json& obj) {
-    JsonMembers& members = membersOf(obj);
-    const size_t n = members.size();
-    if (n < 2) return;
-    std::vector<uint32_t> byKey(n);
-    for (size_t i = 0; i < n; i++) byKey[i] = static_cast<uint32_t>(i);
-    std::stable_sort(byKey.begin(), byKey.end(), [&](uint32_t a, uint32_t b) {
-        return members[a].first < members[b].first;
-    });
-    // For the first occurrence `i` of a repeated key, `lastOf[i]` is the index of its last occurrence;
-    // `repeat` marks the later occurrences. Both stay empty when no key repeats.
-    std::vector<uint32_t> lastOf;
-    std::vector<bool> repeat;
-    for (size_t k = 1; k < n; k++) {
-        if (members[byKey[k]].first != members[byKey[k - 1]].first) continue;
-        if (lastOf.empty()) {
-            lastOf.resize(n);
-            for (size_t i = 0; i < n; i++) lastOf[i] = static_cast<uint32_t>(i);
-            repeat.assign(n, false);
-        }
-        size_t first = k - 1;
-        while (first > 0 && members[byKey[first - 1]].first == members[byKey[k]].first) first--;
-        lastOf[byKey[first]] = byKey[k];
-        repeat[byKey[k]] = true;
-    }
-    if (lastOf.empty()) return;
-    JsonMembers out;
-    out.reserve(n);
-    for (size_t i = 0; i < n; i++) {
-        if (repeat[i]) continue;
-        out.emplace_back(members[i].first, std::move(members[lastOf[i]].second));
-    }
-    members.swap(out);
-}
-
-// Puts the members of the object `obj`, which has no repeated keys, into
-// JavaScript's order: array-index keys first, ascending, then the others in
-// insertion order. Together with `dedupeObject` this gives the order Elm, on JavaScript, gives an
-// object's keys when it builds, parses or prints one.
-static void putInJsKeyOrder(json& obj) {
-    JsonMembers& members = membersOf(obj);
-    std::vector<std::pair<uint64_t, uint32_t>> indexed;
-    for (size_t i = 0; i < members.size(); i++) {
-        uint64_t index;
-        if (isArrayIndexKey(members[i].first, index)) {
-            indexed.push_back({ index, static_cast<uint32_t>(i) });
-        }
-    }
-    if (indexed.empty()) return;
-    std::sort(indexed.begin(), indexed.end());
-    std::vector<bool> moved(members.size(), false);
-    JsonMembers out;
-    out.reserve(members.size());
-    for (auto& [index, i] : indexed) {
-        out.emplace_back(members[i].first, std::move(members[i].second));
-        moved[i] = true;
-    }
-    for (size_t i = 0; i < members.size(); i++) {
-        if (!moved[i]) out.emplace_back(members[i].first, std::move(members[i].second));
-    }
-    members.swap(out);
-}
-
-// Appends the member (key, value) to the object `obj` without a check; the
-// caller finishes the object with `dedupeObject` and `putInJsKeyOrder`.
-static void appendMember(json& obj, std::string key, json value) {
-    membersOf(obj).emplace_back(std::move(key), std::move(value));
-}
-
-//===----------------------------------------------------------------------===//
-// Lone surrogates: JSON.parse keeps a lone-surrogate escape such as `\ud83d` as one UTF-16 unit, but
-// the nlohmann lexer rejects it. `parseJson` therefore hides each one from the lexer behind the
-// noncharacter U+FDD0 and puts it back into the parsed strings (as the WTF-8 bytes `ED A0-BF xx`,
-// which `allocStringFromUTF8` reads as the one unit).
-//===----------------------------------------------------------------------===//
-
-// The stand-in for a hidden lone surrogate: U+FDD0, written `\ufdd0` (as long as the escape it
-// replaces, so the parser's error positions stay those of the original text) and lexed to the
-// UTF-8 bytes `EF B7 90`.
-static constexpr char kSurrogateMarkUtf8[] = "\xEF\xB7\x90";
-
-// The value in `marks` for an occurrence of U+FDD0 that was in the text itself.
-static constexpr int32_t kRealMark = -1;
-
-// Returns the value of the four hex digits at `p`, or -1 when `p[0..3]` are not all hex digits.
-static int32_t hex4(const char* p) {
-    int32_t v = 0;
-    for (int k = 0; k < 4; k++) {
-        char c = p[k];
-        int d = (c >= '0' && c <= '9') ? c - '0'
-              : (c >= 'a' && c <= 'f') ? c - 'a' + 10
-              : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
-        if (d < 0) return -1;
-        v = v * 16 + d;
-    }
-    return v;
-}
-
-// Returns the surrogate that the `\uXXXX` escape at `text[i]` names, or -1 when there is no such
-// escape at `i`.
-static int32_t surrogateEscapeAt(const std::string& text, size_t i) {
-    if (i + 6 > text.size() || text[i] != '\\' || text[i + 1] != 'u') return -1;
-    int32_t v = hex4(text.data() + i + 2);
-    return (v >= 0xD800 && v <= 0xDFFF) ? v : -1;
-}
-
-// When `text` holds a lone-surrogate escape (one not part of an escaped high + low pair), sets `out`
-// to `text` with each one replaced by `\ufdd0`, and `marks` to one entry per U+FDD0 the lexer will
-// see, in text order: the hidden surrogate, or `kRealMark` for a U+FDD0 already in the text (raw or
-// escaped). Returns whether it found one; `out` and `marks` are untouched otherwise.
-static bool hideLoneSurrogates(const std::string& text, std::string& out, std::vector<int32_t>& marks) {
-    if (text.find("\\u") == std::string::npos) return false;
-    std::vector<int32_t> found;
-    std::string result;
-    bool anyLone = false;
-    const size_t n = text.size();
-    size_t copied = 0;  // text[0, copied) is in `result`
-    size_t i = 0;
-    while (i < n) {
-        unsigned char c = static_cast<unsigned char>(text[i]);
-        if (c == 0xEF && text.compare(i, 3, kSurrogateMarkUtf8) == 0) {
-            found.push_back(kRealMark);
-            i += 3;
-        } else if (c != '\\') {
-            i++;
-        } else if (i + 1 < n && text[i + 1] != 'u') {
-            i += 2;  // a two-character escape such as `\\`: its second character starts nothing
-        } else {
-            int32_t v = surrogateEscapeAt(text, i);
-            if (v < 0) {
-                if (i + 6 <= n && hex4(text.data() + i + 2) == 0xFDD0) found.push_back(kRealMark);
-                i += (i + 6 <= n) ? 6 : 1;
-                continue;
-            }
-            int32_t lo = (v <= 0xDBFF) ? surrogateEscapeAt(text, i + 6) : -1;
-            if (lo >= 0xDC00) {
-                i += 12;  // a valid pair, which the lexer joins
-                continue;
-            }
-            anyLone = true;
-            result.append(text, copied, i - copied);
-            result += "\\ufdd0";
-            found.push_back(v);
-            i += 6;
-            copied = i;
-        }
-    }
-    if (!anyLone) return false;
-    result.append(text, copied, n - copied);
-    out = std::move(result);
-    marks = std::move(found);
-    return true;
-}
-
-// The SAX handler that parses JSON text into an `ordered_json` whose objects are in JavaScript's key
-// order. It replaces `json::parse`, whose DOM builder inserts each key with a linear search.
-//
-// When `marks` is set (by `hideLoneSurrogates`), each U+FDD0 in a parsed string or key is replaced by
-// the next entry: its hidden lone surrogate, or itself for a `kRealMark`.
-class OrderedDomBuilder {
-public:
-    json root;
-    const std::vector<int32_t>* marks = nullptr;
-
-    bool null() { add(json(nullptr)); return true; }
-    bool boolean(bool b) { add(json(b)); return true; }
-    bool number_integer(json::number_integer_t n) { add(json(n)); return true; }
-    // An integer above INT64_MAX does not fit eco's Int, so it is kept as the double JavaScript
-    // would read, as an integer too large for nlohmann's unsigned type already is.
-    bool number_unsigned(json::number_unsigned_t n) {
-        if (n > static_cast<json::number_unsigned_t>(INT64_MAX)) {
-            add(json(static_cast<json::number_float_t>(n)));
-        } else {
-            add(json(n));
-        }
-        return true;
-    }
-    bool number_float(json::number_float_t d, const json::string_t&) { add(json(d)); return true; }
-    bool string(json::string_t& str) { restoreMarks(str); add(json(std::move(str))); return true; }
-    bool binary(json::binary_t& b) { add(json::binary(std::move(b))); return true; }
-    bool start_object(std::size_t) { stack_.push_back(add(json::object())); return true; }
-    bool key(json::string_t& k) { restoreMarks(k); key_ = std::move(k); return true; }
-    bool end_object() {
-        dedupeObject(*stack_.back());
-        putInJsKeyOrder(*stack_.back());
-        stack_.pop_back();
-        return true;
-    }
-    bool start_array(std::size_t) { stack_.push_back(add(json::array())); return true; }
-    bool end_array() { stack_.pop_back(); return true; }
-    bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception& e) {
-        error = e.what();
-        return false;
-    }
-
-    std::string error;  // the parser's message, when it failed
-
-private:
-    // Replaces each U+FDD0 in `str` by the next entry of `marks`, in place (both are three bytes).
-    void restoreMarks(json::string_t& str) {
-        if (!marks) return;
-        size_t at = 0;
-        while ((at = str.find(kSurrogateMarkUtf8, at)) != json::string_t::npos) {
-            int32_t v = nextMark_ < marks->size() ? (*marks)[nextMark_++] : kRealMark;
-            if (v != kRealMark) {
-                str[at] = static_cast<char>(0xE0 | (v >> 12));
-                str[at + 1] = static_cast<char>(0x80 | ((v >> 6) & 0x3F));
-                str[at + 2] = static_cast<char>(0x80 | (v & 0x3F));
-            }
-            at += 3;
-        }
-    }
-
-    size_t nextMark_ = 0;  // the entry of `marks` for the next U+FDD0
-
-    // Adds `value` to the innermost open container, or makes it the root, and returns where it now
-    // lives. A container on the stack is always the last element of its parent, and only the
-    // innermost one grows, so the pointers on the stack stay valid.
-    json* add(json value) {
-        if (stack_.empty()) {
-            root = std::move(value);
-            return &root;
-        }
-        json& top = *stack_.back();
-        if (top.is_array()) {
-            auto& elems = top.get_ref<json::array_t&>();
-            elems.push_back(std::move(value));
-            return &elems.back();
-        }
-        JsonMembers& members = membersOf(top);
-        members.emplace_back(std::move(key_), std::move(value));
-        return &members.back().second;
-    }
-
-    std::vector<json*> stack_;
-    std::string key_;
-};
-
-// Parses `text` into `out` and returns true, or returns false with the parser's message in `error`.
-// A lone-surrogate escape is kept as that one unit, as JSON.parse keeps it (`hideLoneSurrogates`).
-// Does not allocate on the GC heap.
-static bool parseJson(const std::string& text, json& out, std::string& error) {
-    OrderedDomBuilder builder;
-    std::string hidden;
-    std::vector<int32_t> marks;
-    const bool lone = hideLoneSurrogates(text, hidden, marks);
-    if (lone) builder.marks = &marks;
-    if (!json::sax_parse(lone ? hidden : text, &builder)) {
-        error = builder.error;
-        return false;
-    }
-    out = std::move(builder.root);
-    return true;
-}
 
 // Returns whether the `Result` word `result` is an `Ok`.
 static bool isOk(uint64_t result) {
@@ -537,72 +201,6 @@ static u8 getOkSlot(uint64_t result, Unboxable& v) {
     Custom* c = static_cast<Custom*>(Export::toPtr(result));
     v = c->values[0];
     return static_cast<u8>(c->unboxed & 0x3);
-}
-
-//===----------------------------------------------------------------------===//
-// JSON Value ADT - Construction Helpers
-//===----------------------------------------------------------------------===//
-
-// Returns decoder-family JSON null, the null-cons constant for `CTOR_JSON_NULL`. Does not allocate.
-static HPointer makeJsonNull() {
-    return hpFromBits(nullConsWordFor(CTOR_JSON_NULL));
-}
-
-// Allocates a decoder-family JSON boolean holding `b`.
-static HPointer makeJsonBool(bool b) {
-    // The field is a constant, which no collection moves, so nothing needs rooting.
-    size_t size = sizeof(Custom) + sizeof(Unboxable);
-    size = (size + 7) & ~7;
-    Custom* c = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0));
-    c->header.size = 1;
-    c->ctor = CTOR_JSON_BOOL;
-    c->unboxed = 0;
-    c->values[0].p = b ? elmTrue() : elmFalse();
-    return Allocator::instance().wrap(c);
-}
-
-// Allocates a decoder-family JSON integer holding `val`.
-static HPointer makeJsonInt(i64 val) {
-    size_t size = sizeof(Custom) + sizeof(Unboxable);
-    size = (size + 7) & ~7;
-    Custom* c = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0));
-    c->header.size = 1;
-    c->ctor = CTOR_JSON_INT;
-    c->unboxed = 1;
-    c->values[0].i = val;
-    return Allocator::instance().wrap(c);
-}
-
-// Allocates a decoder-family JSON float holding `val`.
-static HPointer makeJsonFloat(f64 val) {
-    size_t size = sizeof(Custom) + sizeof(Unboxable);
-    size = (size + 7) & ~7;
-    Custom* c = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0));
-    c->header.size = 1;
-    c->ctor = CTOR_JSON_FLOAT;
-    c->unboxed = 2;  // Float in slot 0
-    c->values[0].f = val;
-    return Allocator::instance().wrap(c);
-}
-
-// Allocates a decoder-family JSON string around the Elm String `elmStr`, which is rooted across the
-// allocation.
-static HPointer makeJsonString(HPointer elmStr) {
-    size_t size = sizeof(Custom) + sizeof(Unboxable);
-    size = (size + 7) & ~7;
-    uint64_t roots[1];
-    std::memcpy(&roots[0], &elmStr, sizeof(elmStr));
-    Custom* c = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, roots, 1, 0x1));
-    std::memcpy(&elmStr, &roots[0], sizeof(elmStr));
-    c->header.size = 1;
-    c->ctor = CTOR_JSON_STRING;
-    c->unboxed = 0;
-    c->values[0].p = elmStr;
-    return Allocator::instance().wrap(c);
 }
 
 // Roots every element of `v` with one range record on the range stack of `rs`, whatever its length,
@@ -754,257 +352,351 @@ static HPointer buildElmArrayFromElements(const alloc::RootedElems& elements, u8
     return allocator.wrap(c);
 }
 
-// Allocates an unchunked decoder-family JSON array around the ElmArray `elmArray`, which is rooted
-// across the allocation.
-static HPointer makeJsonArray(HPointer elmArray) {
-    size_t size = sizeof(Custom) + sizeof(Unboxable);
-    size = (size + 7) & ~7;
-    uint64_t roots[1];
-    std::memcpy(&roots[0], &elmArray, sizeof(elmArray));
-    Custom* c = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, roots, 1, 0x1));
-    std::memcpy(&elmArray, &roots[0], sizeof(elmArray));
-    c->header.size = 1;
-    c->ctor = CTOR_JSON_ARRAY;
-    c->unboxed = 0;
-    c->values[0].p = elmArray;
-    return Allocator::instance().wrap(c);
+//===----------------------------------------------------------------------===//
+// Value forms - construction
+//===----------------------------------------------------------------------===//
+
+// Returns JSON null, the null-cons word of `json::kNull`. Does not allocate.
+static HPointer makeJsonNull() {
+    return hpFromBits(json::nullWord());
 }
 
-// Returns the most elements an ElmArray can hold while staying below the allocator's large-object
-// threshold: the length of every chunk of a chunked JSON array but the last, and the longest array
-// left unchunked. 1,021 for an 8 KiB threshold.
-static size_t jsonArrayChunkSize() {
-    return (Allocator::instance().getLargeObjectThreshold() - 1 - sizeof(ElmArray)) /
-           sizeof(Unboxable);
+// The number `val` as an Int Value. A GC point.
+static HPointer makeJsonInt(i64 val) {
+    return json::makeInt(val);
 }
 
-// Allocates a chunked decoder-family JSON array, where `index` is an ElmArray of chunk ElmArrays
-// holding `n` elements in total. `index` is rooted across the allocation.
-static HPointer makeJsonArrayChunked(HPointer index, u32 n) {
-    size_t size = sizeof(Custom) + 2 * sizeof(Unboxable);
-    size = (size + 7) & ~7;
-    uint64_t roots[1];
-    std::memcpy(&roots[0], &index, sizeof(index));
-    Custom* c = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, roots, 1, 0x1));
-    std::memcpy(&index, &roots[0], sizeof(index));
-    c->header.size = 2;
-    c->ctor = CTOR_JSON_ARRAY_CHUNKED;
-    c->unboxed = 0x4;              // Int in slot 1
-    c->values[0].p = index;
-    c->values[1].i = static_cast<i64>(n);
-    return Allocator::instance().wrap(c);
+// The number `val` as a Float Value, or null for NaN, which JSON cannot hold (every Float-to-Value path goes
+// through `json::makeFloat`). A GC point.
+static HPointer jsonFloat(f64 val) {
+    return json::makeFloat(val);
 }
 
-// Allocates the decoder-family JSON array holding `elements`: unchunked up to `jsonArrayChunkSize()`
-// elements, chunked above. `elements` must be rooted by the caller and is not resized.
-static HPointer makeJsonArrayFrom(std::vector<HPointer>& elements) {
-    const size_t n = elements.size();
-    const size_t F = jsonArrayChunkSize();
-    if (n <= F) return makeJsonArray(arrayFromPointers(elements));
+using json::buildArrayForm;
+using json::buildObjectForm;
 
-    auto& rs = Allocator::instance().getRootSet();
-    const size_t saved = rs.stackRangePoint();
-    std::vector<HPointer> chunks((n + F - 1) / F, alloc::listNil());
-    rootBuffer(rs, chunks);
-    for (size_t c = 0; c < chunks.size(); ++c) {
-        const size_t lo = c * F;
-        const size_t hi = std::min(n, lo + F);
-        // arrayFromPointers roots its own copy of the slice.
-        std::vector<HPointer> slice(elements.begin() + lo, elements.begin() + hi);
-        chunks[c] = arrayFromPointers(slice);
-#if ECO_HEAP_VALIDATE
-        assert(sizeof(ElmArray) + slice.size() * sizeof(Unboxable) <
-                   Allocator::instance().getLargeObjectThreshold() &&
-               "JSON array chunk reached the large-object threshold");
-#endif
-    }
-    HPointer index = arrayFromPointers(chunks);
-    rs.restoreStackRangePoint(saved);
-    return makeJsonArrayChunked(index, static_cast<u32>(n));
-}
-
-// Returns whether `ctor` is the ctor of a decoder-family JSON array of either form.
-static bool isJsonArrayCtor(u16 ctor) {
-    return ctor == CTOR_JSON_ARRAY || ctor == CTOR_JSON_ARRAY_CHUNKED;
-}
-
-// Returns the number of elements of the JSON array `jarr`, of either form. Does not allocate.
-static u32 jsonArrayLength(Custom* jarr) {
-    if (jarr->ctor == CTOR_JSON_ARRAY_CHUNKED) return static_cast<u32>(jarr->values[1].i);
-    return static_cast<ElmArray*>(Allocator::resolveFast(jarr->values[0].p))->length;
-}
-
-// Returns element `i` of the JSON array `jarr`, of either form. `i` must be less than
-// `jsonArrayLength(jarr)`; nothing checks it. Does not allocate.
-//
-// The chunk size is read from chunk 0, which is full whenever there is more than one chunk, so an
-// array built under one large-object threshold reads correctly under another.
-static HPointer jsonArrayAt(Custom* jarr, u32 i) {
-    ElmArray* top = static_cast<ElmArray*>(Allocator::resolveFast(jarr->values[0].p));
-    if (jarr->ctor != CTOR_JSON_ARRAY_CHUNKED) return top->elements[i].p;
-    const u32 F = static_cast<ElmArray*>(Allocator::resolveFast(top->elements[0].p))->length;
-    ElmArray* chunk = static_cast<ElmArray*>(Allocator::resolveFast(top->elements[i / F].p));
-    return chunk->elements[i % F].p;
-}
-
-// Allocates a decoder-family JSON object around `kvList`, an Elm List of (String, JSON value)
-// Tuple2s, which is rooted across the allocation.
-static HPointer makeJsonObject(HPointer kvList) {
-    size_t size = sizeof(Custom) + sizeof(Unboxable);
-    size = (size + 7) & ~7;
-    uint64_t roots[1];
-    std::memcpy(&roots[0], &kvList, sizeof(kvList));
-    Custom* c = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, roots, 1, 0x1));
-    std::memcpy(&kvList, &roots[0], sizeof(kvList));
-    c->header.size = 1;
-    c->ctor = CTOR_JSON_OBJECT;
-    c->unboxed = 0;
-    c->values[0].p = kvList;
-    return Allocator::instance().wrap(c);
+// Allocates a Custom of ctor `ctor` with the `N` boxed fields `f`, rooted across the allocation: what
+// `alloc::custom` gives, without its vectors. A GC point.
+template <size_t N>
+static HPointer customBoxed(u16 ctor, const HPointer (&f)[N]) {
+    uint64_t roots[N];
+    for (size_t i = 0; i < N; ++i) roots[i] = hpBits(f[i]);
+    Custom* obj = static_cast<Custom*>(eco_alloc_with_roots(Tag_Custom, wideByteSize(Tag_Custom, N), roots,
+                                                            static_cast<uint32_t>(N), (uint64_t{1} << N) - 1));
+    obj->ctor = ctor;
+    obj->unboxed = 0;
+    for (size_t i = 0; i < N; ++i) obj->values[i].p = hpFromBits(roots[i]);
+    return Allocator::instance().wrap(obj);
 }
 
 //===----------------------------------------------------------------------===//
-// jsonToHeap - Convert nlohmann::json to heap-resident JSON value ADT
+// Parsing - the heap sink
 //===----------------------------------------------------------------------===//
 
-// Allocates the decoder-family value for the parsed JSON `j`. A GC point.
-//
-// Object entries are listed in the object's member order, which is already JavaScript's key order,
-// as `parseJson` and `elmToJson` build every object that reaches here. A number nlohmann
-// parsed as an integer becomes `CTOR_JSON_INT` and any other number `CTOR_JSON_FLOAT`; `parseJson`
-// has already made every integer outside the i64 range a float.
-static HPointer jsonToHeap(const json& j) {
-    auto& allocator = Allocator::instance();
+namespace {
 
-    if (j.is_null()) {
-        return makeJsonNull();
+// Builds Values from the lexer's events (JsonLex.hpp). Every value made so far sits on `vals`, one rooted
+// buffer; a container is allocated once, at its closing bracket, from the top of it. Object keys are
+// interned for the parse: each distinct key text is one String, and repeats are found by intern id.
+class HeapSink {
+public:
+    RootedSlots vals;
+
+    HeapSink() : vals(64), keyStrs(16) {}
+
+    bool onNull() { vals.push(makeJsonNull()); return true; }
+    bool onBool(bool b) { vals.push(b ? elmTrue() : elmFalse()); return true; }
+    bool onInt(int64_t v) { vals.push(makeJsonInt(v)); return true; }
+    bool onFloat(double v) { vals.push(jsonFloat(v)); return true; }
+    bool onString(const JsonLex::Str& s) { vals.push(makeString(s)); return true; }
+    bool onKey(const JsonLex::Str& s) { memberKeys.push_back(intern(s)); return true; }
+    bool beginArray() { open.push_back(Open{vals.size(), memberKeys.size()}); return true; }
+    bool beginObject() { open.push_back(Open{vals.size(), memberKeys.size()}); return true; }
+
+    bool endArray() {
+        const Open o = open.back();
+        open.pop_back();
+        const size_t n = vals.size() - o.vals;
+        HPointer arr = buildArrayForm(vals, o.vals, n);
+        vals.truncate(o.vals);
+        vals.push(arr);
+        return true;
     }
 
-    if (j.is_boolean()) {
-        return makeJsonBool(j.get<bool>());
-    }
-
-    if (j.is_number_integer()) {
-        return makeJsonInt(j.get<i64>());
-    }
-
-    if (j.is_number_float()) {
-        return makeJsonFloat(j.get<f64>());
-    }
-
-    if (j.is_string()) {
-        HPointer str = allocElmString(j.get<std::string>());
-        return makeJsonString(str);
-    }
-
-    if (j.is_array()) {
-        // Each recursive call is a GC point, so every element converted so far must stay rooted. The
-        // vector is sized once and filled with Nil, a constant, so one record roots all of it.
-        size_t n = j.size();
-        std::vector<HPointer> elements(n, listNil());
-        auto& rs = Allocator::instance().getRootSet();
-        size_t saved = rs.stackRangePoint();
-        rootBuffer(rs, elements);
-
-        size_t i = 0;
-        for (const auto& elem : j) {
-            elements[i++] = jsonToHeap(elem);
+    bool endObject() {
+        const Open o = open.back();
+        open.pop_back();
+        const size_t n = vals.size() - o.vals;
+        const uint32_t* ids = memberKeys.data() + o.keys;
+        indexBuf.resize(n);
+        for (size_t i = 0; i < n; ++i) indexBuf[i] = keyIndex[ids[i]];
+        size_t m = n;
+        idBuf.assign(ids, ids + n);
+        // A key seen twice in this object, or an array-index key, needs JavaScript's member order.
+        ++stamp;
+        bool reorder = false;
+        for (size_t i = 0; i < n && !reorder; ++i) {
+            reorder = keySeen[ids[i]] == stamp || indexBuf[i] != json::kNoIndex;
+            keySeen[ids[i]] = stamp;
         }
-
-        HPointer jarr = makeJsonArrayFrom(elements);
-        rs.restoreStackRangePoint(saved);
-        return jarr;
-    }
-
-    if (j.is_object()) {
-        // The list is built by prepending from the last member, so it ends in member order.
-        const JsonMembers& members = static_cast<const JsonMembers&>(j.get_ref<const json::object_t&>());
-
-        HPointer kvList = listNil();
-        HPointer keyStr = listNil();  // placeholder; assigned per-iteration
-        // `keyStr` is rooted once, outside the loop, and overwritten on each iteration.
-        Elm::StackRootGuard objRoots(&kvList, &keyStr);
-        for (auto it = members.rbegin(); it != members.rend(); ++it) {
-            keyStr = allocElmString(it->first);
-            HPointer val = jsonToHeap(it->second);
-
-            HPointer tup = tuple2(boxed(keyStr), boxed(val), 0);
-            kvList = cons(boxed(tup), kvList, true);
+        if (reorder && json::jsMemberOrder(idBuf.data(), indexBuf.data(), n, keyFrom, valueFrom)) {
+            // Nothing allocates while the values are permuted.
+            tmp.resize(n);
+            for (size_t i = 0; i < n; ++i) tmp[i] = vals[o.vals + i];
+            m = keyFrom.size();
+            for (size_t j = 0; j < m; ++j) vals[o.vals + j] = tmp[valueFrom[j]];
+            vals.truncate(o.vals + m);
+            for (size_t j = 0; j < m; ++j) idBuf[j] = ids[keyFrom[j]];
         }
-
-        return makeJsonObject(kvList);
+        for (size_t j = 0; j < m; ++j) vals.push(keyStrs[idBuf[j]]);
+        HPointer obj = buildObjectForm(vals, o.vals, m);
+        vals.truncate(o.vals);
+        vals.push(obj);
+        memberKeys.resize(o.keys);
+        return true;
     }
 
-    return makeJsonNull();
+private:
+    struct Open {
+        size_t vals;
+        size_t keys;
+    };
+    std::vector<Open> open;
+    std::vector<uint32_t> memberKeys;  // the intern id of each member of the open objects
+    RootedSlots keyStrs;               // intern id -> its String
+    std::vector<uint64_t> keyIndex;    // intern id -> its array index, or json::kNoIndex
+    std::vector<uint64_t> keySeen;     // intern id -> the `stamp` of the last object that held it
+    uint64_t stamp = 0;
+    // The intern table: open addressing over (hash, id); each id's units are in `arena`.
+    struct Entry {
+        uint64_t hash;
+        uint32_t id;
+    };
+    std::vector<Entry> table = std::vector<Entry>(64, Entry{0, UINT32_MAX});
+    std::vector<uint16_t> arena;
+    std::vector<std::pair<uint32_t, uint32_t>> spans;  // id -> (offset, length) in `arena`
+    // Scratch for `endObject`.
+    std::vector<uint64_t> indexBuf;
+    std::vector<uint32_t> idBuf, keyFrom, valueFrom;
+    std::vector<HPointer> tmp;
+
+    template <class Unit>
+    static uint64_t hashUnits(const Unit* u, size_t n) {
+        uint64_t h = 1469598103934665603ull;
+        for (size_t i = 0; i < n; ++i) h = (h ^ static_cast<uint16_t>(u[i])) * 1099511628211ull;
+        return h ^ n;
+    }
+
+    template <class Unit>
+    bool sameUnits(uint32_t id, const Unit* u, size_t n) const {
+        const auto [off, len] = spans[id];
+        if (len != n) return false;
+        for (size_t i = 0; i < n; ++i)
+            if (arena[off + i] != static_cast<uint16_t>(u[i])) return false;
+        return true;
+    }
+
+    template <class Unit>
+    uint32_t internUnits(const Unit* u, size_t n, const JsonLex::Str& s) {
+        const uint64_t h = hashUnits(u, n);
+        size_t mask = table.size() - 1;
+        size_t at = h & mask;
+        while (table[at].id != UINT32_MAX) {
+            if (table[at].hash == h && sameUnits(table[at].id, u, n)) return table[at].id;
+            at = (at + 1) & mask;
+        }
+        const uint32_t id = static_cast<uint32_t>(spans.size());
+        spans.emplace_back(static_cast<uint32_t>(arena.size()), static_cast<uint32_t>(n));
+        for (size_t i = 0; i < n; ++i) arena.push_back(static_cast<uint16_t>(u[i]));
+        uint64_t index;
+        keyIndex.push_back(json::arrayIndexOf(u, n, index) ? index : json::kNoIndex);
+        keySeen.push_back(0);
+        table[at] = Entry{h, id};
+        keyStrs.push(makeString(s));
+        if (spans.size() * 2 > table.size()) rehash();
+        return id;
+    }
+
+    void rehash() {
+        std::vector<Entry> old;
+        old.swap(table);
+        table.assign(old.size() * 2, Entry{0, UINT32_MAX});
+        const size_t mask = table.size() - 1;
+        for (const Entry& e : old) {
+            if (e.id == UINT32_MAX) continue;
+            size_t at = e.hash & mask;
+            while (table[at].id != UINT32_MAX) at = (at + 1) & mask;
+            table[at] = e;
+        }
+    }
+
+    uint32_t intern(const JsonLex::Str& s) {
+        return s.isBytes ? internUnits(s.bytes, s.len, s) : internUnits(s.units, s.len, s);
+    }
+
+    // A String of the lexer's string: a UTF-8 leaf for ASCII bytes, UTF-16 otherwise; "" is Empty.
+    static HPointer makeString(const JsonLex::Str& s) {
+        if (s.len == 0) return emptyString();
+        if (s.isBytes) return StringOps::makeUtf8LeafFromBytes(s.bytes, static_cast<u32>(s.len));
+        BlankString b = allocStringBlank(s.len);
+        std::memcpy(b.chars, s.units, s.len * sizeof(u16));
+        return b.hp;
+    }
+};
+
+// The input of one parse, copied out of the Elm heap so that the lexer's pointers survive the parse's
+// allocations: bytes when every segment of the String is in a UTF-8 (ASCII) form, else UTF-16 units.
+struct ParseInput {
+    std::vector<u8> bytes;
+    std::vector<u16> units;
+    bool wide = false;
+
+    void load(uint64_t strBits) {
+        bytes.clear();
+        units.clear();
+        wide = false;
+        void* p = json::stringObj(strBits);
+        if (!p) return;
+        StringOps::forEachSegmentEx(p, [&](const u16*, size_t) { wide = true; }, [&](const u8*, size_t) {});
+        if (wide) {
+            units.reserve(static_cast<size_t>(StringOps::length(p)));
+            StringOps::forEachSegmentEx(
+                p, [&](const u16* u, size_t n) { units.insert(units.end(), u, u + n); },
+                [&](const u8* b, size_t n) { units.insert(units.end(), b, b + n); });
+        } else {
+            bytes.reserve(static_cast<size_t>(StringOps::length(p)));
+            StringOps::forEachSegmentEx(
+                p, [&](const u16*, size_t) {}, [&](const u8* b, size_t n) { bytes.insert(bytes.end(), b, b + n); });
+        }
+    }
+
+    void release() {
+        if (bytes.capacity() > (size_t{64} << 20)) std::vector<u8>().swap(bytes);
+        if (units.capacity() > (size_t{32} << 20)) std::vector<u16>().swap(units);
+    }
+};
+
+}  // namespace
+
+// Parses the Elm String word `strBits` into a Value. Returns true with the Value in `out`, or false with the
+// parser's message in `error`. A GC point.
+static bool parseElmString(uint64_t strBits, HPointer& out, std::string& error) {
+    static thread_local ParseInput input;
+    input.load(strBits);
+    HeapSink sink;
+    const bool ok = input.wide ? JsonLex::parseUnits(input.units.data(), input.units.size(), sink, error)
+                               : JsonLex::parseBytes(input.bytes.data(), input.bytes.size(), JsonLex::Utf8::No,
+                                                     sink, error);
+    input.release();
+    if (!ok) return false;
+    out = sink.vals[0];
+    return true;
+}
+
+// Parses `n` bytes of host UTF-8 into a Value, as `parseElmString` does. A GC point.
+static bool parseUtf8(const char* text, size_t n, HPointer& out, std::string& error) {
+    HeapSink sink;
+    if (!JsonLex::parseBytes(reinterpret_cast<const uint8_t*>(text), n, JsonLex::Utf8::Yes, sink, error))
+        return false;
+    out = sink.vals[0];
+    return true;
 }
 
 //===----------------------------------------------------------------------===//
-// heapJsonToNlohmann - Convert heap-resident JSON value ADT to nlohmann::json
+// Json.Encode builders
 //===----------------------------------------------------------------------===//
 
-// Returns the nlohmann value for the decoder-family value `jvalEnc`. Anything that is not a
-// decoder-family value becomes JSON null. Does not allocate on the GC heap.
-static json heapJsonToNlohmann(uint64_t jvalEnc) {
-
-    if (isNullConsBits(jvalEnc)) return json(nullptr);
-
-    void* ptr = Export::toPtr(jvalEnc);
-    if (!ptr) return json(nullptr);
-
-    Header* hdr = static_cast<Header*>(ptr);
-    if (hdr->tag != Tag_Custom) return json(nullptr);
-
-    Custom* c = static_cast<Custom*>(ptr);
-
-    switch (c->ctor) {
-        case CTOR_JSON_NULL:
-            return json(nullptr);
-
-        case CTOR_JSON_BOOL: {
-            HPointer boolVal = c->values[0].p;
-            return json(boolValue(boolVal));
-        }
-
-        case CTOR_JSON_INT:
-            return json(c->values[0].i);
-
-        case CTOR_JSON_FLOAT:
-            return json(c->values[0].f);
-
-        case CTOR_JSON_STRING: {
-            return json(elmStringToStd(Export::encode(c->values[0].p)));
-        }
-
-        case CTOR_JSON_ARRAY:
-        case CTOR_JSON_ARRAY_CHUNKED: {
-            json arr = json::array();
-            const u32 len = jsonArrayLength(c);
-            for (u32 i = 0; i < len; i++) {
-                arr.push_back(heapJsonToNlohmann(Export::encode(jsonArrayAt(c, i))));
-            }
-            return arr;
-        }
-
-        case CTOR_JSON_OBJECT: {
-            json obj = json::object();
-            for (alloc::ListCursor kv(c->values[0].p); !kv.done(); kv.next()) {
-                void* tuplePtr = Allocator::resolveFast(kv.current().p);
-                Tuple2* tup = static_cast<Tuple2*>(tuplePtr);
-
-                appendMember(obj, elmStringToStd(Export::encode(tup->a.p)),
-                             heapJsonToNlohmann(Export::encode(tup->b.p)));
-            }
-            dedupeObject(obj);
-            putInJsKeyOrder(obj);
-            return obj;
-        }
-
-        default:
-            return json(nullptr);
+// Finishes the array builder `b` (a chain of `json::kEncArrayCell`s, newest first, ending in
+// `json::kEncArrayEnd`) into an array Value. A GC point.
+static HPointer finishArrayBuilder(HPointer b) {
+    RootedSlots s;
+    // Nothing allocates on the Elm heap while the cells are read.
+    for (const Custom* c = static_cast<const Custom*>(Allocator::resolveFast(b)); c->ctor == json::kEncArrayCell;
+         c = static_cast<const Custom*>(Allocator::resolveFast(c->values[1].p))) {
+        s.push(c->values[0].p);
     }
+    const size_t n = s.size();
+    for (size_t i = 0; i < n / 2; ++i) std::swap(s[i], s[n - 1 - i]);
+    return buildArrayForm(s, 0, n);
+}
+
+// Returns whether the String word `bits` is "__proto__". Does not allocate.
+static bool isProtoKey(uint64_t bits) {
+    static constexpr char kProto[] = "__proto__";
+    void* p = json::stringObj(bits);
+    if (!p || StringOps::length(p) != 9) return false;
+    size_t at = 0;
+    bool same = true;
+    StringOps::forEachSegmentEx(
+        p,
+        [&](const u16* u, size_t n) {
+            for (size_t i = 0; i < n; ++i) same &= u[i] == static_cast<u16>(kProto[at++]);
+        },
+        [&](const u8* b, size_t n) {
+            for (size_t i = 0; i < n; ++i) same &= b[i] == static_cast<u8>(kProto[at++]);
+        });
+    return same;
+}
+
+// Finishes the object builder `b` (a chain of `json::kEncObjectCell`s, newest first, ending in
+// `json::kEncObjectEnd`) into an object Value in JavaScript's member order. A `__proto__` field is dropped,
+// as elm/json's `object[key] = value` assigns it to the object's prototype in JavaScript (the parser keeps
+// one, as JSON.parse does). A GC point.
+static HPointer finishObjectBuilder(HPointer b) {
+    // Scratch kept per thread (this never re-enters itself: it calls no Elm code).
+    static thread_local std::vector<uint64_t> keys, values, index;
+    static thread_local std::vector<uint32_t> ids, idFirst, keyFrom, valueFrom;
+    keys.clear();
+    values.clear();
+    for (const Custom* c = static_cast<const Custom*>(Allocator::resolveFast(b)); c->ctor == json::kEncObjectCell;
+         c = static_cast<const Custom*>(Allocator::resolveFast(c->values[2].p))) {
+        if (isProtoKey(hpBits(c->values[0].p))) continue;
+        keys.push_back(hpBits(c->values[0].p));
+        values.push_back(hpBits(c->values[1].p));
+    }
+    std::reverse(keys.begin(), keys.end());
+    std::reverse(values.begin(), values.end());
+    const size_t n = keys.size();
+    // Key ids by content (equal keys, equal ids) and array indices; nothing allocates on the Elm heap. A small
+    // object compares its keys pairwise; a large one groups them by a content hash first.
+    ids.resize(n);
+    index.resize(n);
+    idFirst.clear();  // id -> a pair holding that key
+    bool repeat = false, anyIndex = false;
+    uint32_t nextId = 0;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> byHash;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t id = UINT32_MAX;
+        if (n <= 16) {
+            for (size_t j = 0; j < i && id == UINT32_MAX; ++j)
+                if (json::stringsEqual(keys[j], keys[i])) id = ids[j];
+        } else {
+            auto& bucket = byHash[json::stringKeyHash(keys[i])];
+            for (uint32_t cand : bucket)
+                if (json::stringsEqual(keys[idFirst[cand]], keys[i])) id = cand;
+            if (id == UINT32_MAX) bucket.push_back(nextId);
+        }
+        if (id == UINT32_MAX) {
+            id = nextId++;
+            idFirst.push_back(static_cast<uint32_t>(i));
+        } else {
+            repeat = true;
+        }
+        ids[i] = id;
+        uint64_t ix;
+        index[i] = json::stringArrayIndex(keys[i], ix) ? ix : json::kNoIndex;
+        anyIndex |= index[i] != json::kNoIndex;
+    }
+    const bool reordered =
+        (repeat || anyIndex) && json::jsMemberOrder(ids.data(), index.data(), n, keyFrom, valueFrom);
+    const size_t m = reordered ? keyFrom.size() : n;
+    RootedSlots s(2 * m + 2);
+    for (size_t j = 0; j < m; ++j) s.push(hpFromBits(values[reordered ? valueFrom[j] : j]));
+    for (size_t j = 0; j < m; ++j) s.push(hpFromBits(keys[reordered ? keyFrom[j] : j]));
+    // `s` holds the words now; the scratch keeps none past the call.
+    keys.clear();
+    values.clear();
+    return buildObjectForm(s, 0, m);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1108,63 +800,6 @@ static uint64_t makeDecoder2ip(u16 ctor, int64_t arg1, uint64_t arg2) {
     return Export::encode(Allocator::instance().wrap(dec));
 }
 
-//===----------------------------------------------------------------------===//
-// Decoder Execution - operates on heap-resident JSON values
-//===----------------------------------------------------------------------===//
-
-static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn);
-
-// elm/json decodes a list, an array or an object's values from the first to the last and reports
-// the first that fails, wrapped in `Index` or `Field`. The list and key-value decoders below decode
-// from the last, so on a failure they decode again from the front with these two, which return that
-// error. Decoders are pure, so the same element fails again; only the error path pays for the rescan.
-
-// Allocates `Err (Index i e)` for the first element `i` of the JSON array `arrayHP`, of `len`
-// elements, that `elemDecHP` fails on with `e`. A GC point.
-static uint64_t firstFailingElement(HPointer elemDecHP, HPointer arrayHP, u32 len) {
-    StackRootGuard roots(&elemDecHP, &arrayHP);
-    for (u32 i = 0; i < len; i++) {
-        Custom* array = static_cast<Custom*>(Allocator::resolveFast(arrayHP));
-        uint64_t result = runDecoder(elemDecHP, Export::encode(jsonArrayAt(array, i)));
-        if (!isOk(result)) return wrapIndex(i, result);
-    }
-    assert(false && "firstFailingElement: no element fails on the rescan");
-    return makeFailure("Expecting a LIST", arrayHP);
-}
-
-// Allocates `Err (Field key e)` for the first member `key` of the JSON object `objectHP` whose value
-// `valDecHP` fails on with `e`. A GC point.
-static uint64_t firstFailingField(HPointer valDecHP, HPointer objectHP) {
-    StackRootGuard roots(&valDecHP, &objectHP);
-    Custom* object = static_cast<Custom*>(Allocator::resolveFast(objectHP));
-    alloc::RootedListCursor kv(object->values[0].p);
-    Unboxable kvHead;
-    u8 kvKind;
-    while (kv.read(kvHead, kvKind)) {
-        Tuple2* tup = static_cast<Tuple2*>(Allocator::resolveFast(kvHead.p));
-        HPointer keyHP = tup->a.p;
-        StackRootGuard keyRoot(&keyHP);
-        uint64_t result = runDecoder(valDecHP, Export::encode(tup->b.p));
-        if (!isOk(result)) return wrapField(keyHP, result);
-        kv.advance();
-    }
-    assert(false && "firstFailingField: no member fails on the rescan");
-    return makeFailure("Expecting an OBJECT", objectHP);
-}
-
-// Runs the decoder `decoderHP` on the decoder-family value `jvalEncIn` and returns the `Result`. An
-// `Ok` payload is always in a boxed slot, an Int, Float or Char included. A GC point: it allocates
-// and may call Elm closures.
-//
-// The errors are elm/json's. A list, array or key-value decoder fails with the first element, in
-// JSON order, that fails, wrapped in `Index` or `Field`; `mapN` decoders run in argument order and
-// return the first failure. `oneOf` returns the first success, and if none succeeds, `OneOf` of every
-// alternative's error in order.
-//
-// Implementation: both arguments are rooted (as `decoderHP` and `jvalHP`) for the whole body, and the
-// raw `decoder` and `jval` pointers are valid only until the first GC point; after one, re-derive
-// them through `resolveDecoder` and `resolveJval`. A recursive call must be passed
-// `Export::encode(jvalHP)`, not `jvalEncIn`, which is an unrooted copy.
 // Writes the payload of the `Ok` word `result` to `v` and returns its slot kind; a boxed Int, Float or Char
 // payload is given its primitive kind (`decodedSlot`), so every decoded value is canonical (G1, G3). A
 // boxed `v` is an unrooted handle. Does not allocate.
@@ -1244,23 +879,687 @@ static u8 applyDecoderCallback(HPointer callbackHP, const alloc::RootedElems& va
     }
 }
 
+//===----------------------------------------------------------------------===//
+// Json.Auto decoding (eco/system's Json.Auto.decoder, a `json::kDecAuto` node)
+//===----------------------------------------------------------------------===//
+//
+// A decoder at type T (plans/json-value-native-representation.md steps 5-6). A JSON view of T itself gives
+// its value back at once. Any other Value (parsed, built, a view of another type) is read through the
+// Json.Auto mapping (runtime JsonMapping.hpp) into an off-heap tape, and T is built from the tape with the
+// Dynamic builder (runtime DynamicBuilder.hpp) by the mapping's inverse; the tape holds no heap words, so the
+// builder's allocations move nothing it reads. Errors are Json.Decode errors with their field and index path.
+
+namespace {
+
+// The UTF-8 text (WTF-8 for a lone surrogate) of a mapping string.
+std::string utf8OfStr(const json::Str& s) {
+    if (s.form == json::Str::Form::Word) return elmStringToStd(s.word);
+    if (s.form == json::Str::Form::Utf8) return std::string(s.utf8, s.len);
+    std::u16string u;
+    json::appendUnits(s, u);
+    std::string out;
+    for (char16_t c : u) {
+        const uint32_t cp = c;
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    // A surrogate pair was written as two three-byte sequences; join it.
+    std::string joined;
+    for (size_t i = 0; i < out.size();) {
+        const auto b = [&](size_t k) { return static_cast<unsigned char>(out[k]); };
+        if (b(i) == 0xED && i + 5 < out.size() + 0 && b(i + 1) >= 0xA0 && b(i + 1) <= 0xAF && b(i + 3) == 0xED &&
+            b(i + 4) >= 0xB0) {
+            const uint32_t hi = 0xD000u | ((b(i + 1) & 0x3Fu) << 6) | (b(i + 2) & 0x3Fu);
+            const uint32_t lo = 0xD000u | ((b(i + 4) & 0x3Fu) << 6) | (b(i + 5) & 0x3Fu);
+            const uint32_t cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+            joined.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            joined.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            joined.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            joined.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            i += 6;
+        } else {
+            joined.push_back(out[i]);
+            ++i;
+        }
+    }
+    return joined;
+}
+
+// The UTF-16 units of WTF-8 text.
+std::u16string unitsOfUtf8(const std::string& s) {
+    std::u16string u;
+    const auto* p = reinterpret_cast<const unsigned char*>(s.data());
+    for (size_t i = 0; i < s.size();) {
+        uint32_t c = p[i];
+        size_t k = 1;
+        if (c >= 0xF0 && i + 3 < s.size()) {
+            c = ((c & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) | ((p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
+            k = 4;
+        } else if (c >= 0xE0 && i + 2 < s.size()) {
+            c = ((c & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu);
+            k = 3;
+        } else if (c >= 0xC0 && i + 1 < s.size()) {
+            c = ((c & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu);
+            k = 2;
+        }
+        if (c >= 0x10000) {
+            u.push_back(static_cast<char16_t>(0xD800 + ((c - 0x10000) >> 10)));
+            u.push_back(static_cast<char16_t>(0xDC00 + ((c - 0x10000) & 0x3FF)));
+        } else {
+            u.push_back(static_cast<char16_t>(c));
+        }
+        i += k;
+    }
+    return u;
+}
+
+// A String of WTF-8 text (a tape's string, which keeps a lone surrogate as its three bytes). A GC point.
+HPointer stringOfWtf8(const std::string& text) {
+    for (unsigned char c : text)
+        if (c >= 0x80) return allocString(unitsOfUtf8(text));
+    return allocElmString(text);
+}
+
+// Fills the tape builder `b` with the JSON of the node `root`, read through the mapping. Allocates nothing on
+// the Elm heap.
+void emitTape(const json::Node& root, JsonTape::Document::Builder& b) {
+    struct Frame {
+        explicit Frame(const json::Node& n) : cursor(n), obj(n.kind == json::NodeKind::Object) {}
+        json::Cursor cursor;
+        bool obj;
+    };
+    std::vector<std::unique_ptr<Frame>> stack;
+    json::Node cur = root;
+    for (;;) {
+        switch (cur.kind) {
+        case json::NodeKind::Null:
+        case json::NodeKind::Other: b.onNull(); break;
+        case json::NodeKind::Bool: b.onBool(cur.boolean); break;
+        case json::NodeKind::Int: b.onInt(cur.integer); break;
+        case json::NodeKind::Float: b.onFloat(cur.number); break;
+        case json::NodeKind::String: b.onStringUtf8(utf8OfStr(cur.str)); break;
+        case json::NodeKind::Array:
+            b.beginArray();
+            stack.push_back(std::make_unique<Frame>(cur));
+            break;
+        case json::NodeKind::Object:
+            b.beginObject();
+            stack.push_back(std::make_unique<Frame>(cur));
+            break;
+        }
+        for (;;) {
+            if (stack.empty()) return;
+            Frame& f = *stack.back();
+            json::Str key;
+            json::Node v;
+            if (!f.cursor.next(f.obj ? &key : nullptr, &v)) {
+                if (f.obj) b.endObject();
+                else b.endArray();
+                stack.pop_back();
+                continue;
+            }
+            if (f.obj) b.onKeyUtf8(utf8OfStr(key));
+            cur = v;
+            break;
+        }
+    }
+}
+
+// The Value of tape node `root`, built with the parser's heap sink. A GC point.
+HPointer valueOfTape(const JsonTape::Document& d, uint32_t root) {
+    HeapSink sink;
+    struct Frame {
+        uint32_t next;
+        bool obj;
+    };
+    std::vector<Frame> stack;
+    auto str = [](const std::u16string& u) {
+        JsonLex::Str s;
+        s.isBytes = false;
+        s.units = reinterpret_cast<const uint16_t*>(u.data());
+        s.len = u.size();
+        return s;
+    };
+    uint32_t cur = root;
+    for (;;) {
+        const JsonTape::Node& n = d.at(cur);
+        switch (n.type) {
+        case JsonTape::Type::Null: sink.onNull(); break;
+        case JsonTape::Type::Bool: sink.onBool(n.boolean); break;
+        case JsonTape::Type::Int: sink.onInt(n.integer); break;
+        case JsonTape::Type::Float: sink.onFloat(n.number); break;
+        case JsonTape::Type::String: {
+            const std::u16string u = unitsOfUtf8(n.text);
+            sink.onString(str(u));
+            break;
+        }
+        case JsonTape::Type::Array:
+            sink.beginArray();
+            stack.push_back(Frame{n.first, false});
+            break;
+        case JsonTape::Type::Object:
+            sink.beginObject();
+            stack.push_back(Frame{n.first, true});
+            break;
+        }
+        for (;;) {
+            if (stack.empty()) return sink.vals[0];
+            Frame& f = stack.back();
+            if (f.next == JsonTape::kNone) {
+                if (f.obj) sink.endObject();
+                else sink.endArray();
+                stack.pop_back();
+                continue;
+            }
+            const uint32_t idx = f.next;
+            const JsonTape::Node& child = d.at(idx);
+            f.next = child.next;
+            if (f.obj) {
+                const std::u16string u = unitsOfUtf8(child.text);
+                sink.onKey(str(u));
+                cur = child.first;  // a member node holds its key; the value is its child
+            } else {
+                cur = idx;
+            }
+            break;
+        }
+    }
+}
+
+bool isPrimType(uint32_t type, EcoPrimKind k) {
+    if (!tg::valid(type)) return false;
+    const EcoTypeInfo& t = tg::info(type);
+    return t.kind == EcoTypeKind::Primitive && t.data.primitive.prim_kind == k;
+}
+
+// The text of the first part of the type `type` that has no JSON (a function, a kernel type, Dynamic,
+// Witness, Type, Bytes), or "" when every part has one (decision O4). Kept per thread.
+std::string unencodablePart(uint32_t type) {
+    static thread_local std::unordered_map<uint32_t, std::string> cache;
+    if (auto it = cache.find(type); it != cache.end()) return it->second;
+    std::vector<uint32_t> todo{type};
+    std::vector<uint32_t> seen;
+    std::string found;
+    while (!todo.empty() && found.empty()) {
+        const uint32_t id = todo.back();
+        todo.pop_back();
+        if (std::find(seen.begin(), seen.end(), id) != seen.end()) continue;
+        seen.push_back(id);
+        if (!tg::valid(id)) {
+            found = "a type variable";
+            break;
+        }
+        const EcoBuiltin b = tg::builtinOf(id);
+        if (b == EcoBuiltin::JsonValue) continue;
+        const EcoTypeInfo& t = tg::info(id);
+        if (t.kind == EcoTypeKind::Function || t.kind == EcoTypeKind::Polymorphic || b == EcoBuiltin::Dynamic ||
+            b == EcoBuiltin::Witness || b == EcoBuiltin::Type || b == EcoBuiltin::Bytes || tg::isOpaque(id)) {
+            tg::appendTypeName(id, found);
+            break;
+        }
+        switch (t.kind) {
+        case EcoTypeKind::List: todo.push_back(t.data.list.elem_type_id); break;
+        case EcoTypeKind::Tuple:
+            for (uint32_t i = 0; i < t.data.tuple.arity; ++i) todo.push_back(tg::fieldType(t.data.tuple.first_field + i));
+            break;
+        case EcoTypeKind::Record:
+            for (uint32_t i = 0; i < t.data.record.field_count; ++i)
+                todo.push_back(tg::fieldType(t.data.record.first_field + i));
+            break;
+        case EcoTypeKind::Custom:
+        case EcoTypeKind::Wrapper:
+        case EcoTypeKind::Nullable:
+        case EcoTypeKind::Tagged:
+            if (b == EcoBuiltin::Array) {
+                todo.push_back(tg::arrayElemType(id));
+            } else if (b == EcoBuiltin::Dict) {
+                todo.push_back(tg::dictKeyType(id));
+                todo.push_back(tg::dictValueType(id));
+            } else if (b == EcoBuiltin::Set) {
+                todo.push_back(tg::dictKeyType(tg::setDictType(id)));
+            } else if (t.kind == EcoTypeKind::Nullable) {
+                todo.push_back(t.data.nullable.field_type_id);
+            } else {
+                for (uint32_t c = 0; c < t.data.custom.ctor_count; ++c) {
+                    const EcoCtorInfo* ci = tg::ctorAt(t, c);
+                    if (!ci) continue;
+                    for (uint32_t f = 0; f < tg::ctorFieldCount(ci); ++f) todo.push_back(tg::ctorFieldType(ci, f));
+                }
+            }
+            break;
+        default: break;
+        }
+    }
+    cache.emplace(type, found);
+    return found;
+}
+
+// Builds a value of a type from a tape, by the inverse of the Json.Auto mapping.
+class AutoDecode {
+public:
+    explicit AutoDecode(const JsonTape::Document& d) : d_(d) {}
+
+    // Builds the type `type` from tape node `root`. Returns true with the boxed value in `*out`, or false with
+    // `expecting`, `failNode` and `path` set.
+    bool run(uint32_t root, uint32_t type, HPointer* out) {
+        ops_.push_back(Op{OpKind::Decode, root, type, nullptr, {}, 0});
+        while (!ops_.empty()) {
+            Op op = std::move(ops_.back());
+            ops_.pop_back();
+            bool ok = true;
+            switch (op.kind) {
+            case OpKind::Decode: ok = decode(op.node, op.type); break;
+            case OpKind::End: ok = b_.end() || builderFailed(op.node); break;
+            case OpKind::Select: ok = b_.selectField(op.name) || builderFailed(op.node); break;
+            case OpKind::Nothing: ok = b_.beginMaybe(op.type, false) || builderFailed(op.node); break;
+            case OpKind::PutKey:
+                ok = b_.putString(stringOfWtf8(op.text)) || builderFailed(op.node);
+                break;
+            case OpKind::Field: path.push_back(Step{true, op.text, 0}); break;
+            case OpKind::Index: path.push_back(Step{false, {}, op.index}); break;
+            case OpKind::Pop: path.pop_back(); break;
+            }
+            if (!ok) return false;
+        }
+        if (!b_.finish(out)) return builderFailed(0);
+        return true;
+    }
+
+    struct Step {
+        bool field;
+        std::string name;
+        int64_t index;
+    };
+    std::vector<Step> path;
+    std::string expecting;
+    uint32_t failNode = 0;
+
+private:
+    enum class OpKind : uint8_t { Decode, End, Select, Nothing, PutKey, Field, Index, Pop };
+    struct Op {
+        OpKind kind;
+        uint32_t node;
+        uint32_t type;
+        const char* name;
+        std::string text;
+        int64_t index;
+    };
+
+    const JsonTape::Document& d_;
+    dyn::Builder b_;
+    std::vector<Op> ops_;
+
+    bool fail(uint32_t node, std::string what) {
+        expecting = std::move(what);
+        failNode = node;
+        return false;
+    }
+    bool builderFailed(uint32_t node) { return fail(node, "a value Json.Auto can build: " + b_.error()); }
+
+    void push(OpKind k, uint32_t node = 0, uint32_t type = 0, const char* name = nullptr, std::string text = {},
+              int64_t index = 0) {
+        ops_.push_back(Op{k, node, type, name, std::move(text), index});
+    }
+    // Queues the decoding of `node` at `type` as element `i`, to run after the ops queued before it.
+    void element(uint32_t node, uint32_t type, int64_t i) {
+        push(OpKind::Pop);
+        push(OpKind::Decode, node, type);
+        push(OpKind::Index, 0, 0, nullptr, {}, i);
+    }
+    // Queues the elements of the array node `arr` at `elem`, in order.
+    void elements(const JsonTape::Node& arr, uint32_t elem, uint32_t count) {
+        std::vector<uint32_t> kids;
+        for (uint32_t c = arr.first; c != JsonTape::kNone && kids.size() < count; c = d_.at(c).next) kids.push_back(c);
+        for (size_t i = kids.size(); i-- > 0;) element(kids[i], elem, static_cast<int64_t>(i));
+    }
+
+    bool decode(uint32_t node, uint32_t type) {
+        const JsonTape::Node& n = d_.at(node);
+        if (!tg::valid(type)) return fail(node, "a value of a known type");
+        const EcoBuiltin bi = tg::builtinOf(type);
+        if (bi == EcoBuiltin::JsonValue) {
+            HPointer v = valueOfTape(d_, node);
+            return b_.putValue(v) || builderFailed(node);
+        }
+        const EcoTypeInfo& t = tg::info(type);
+        switch (t.kind) {
+        case EcoTypeKind::Primitive:
+            switch (t.data.primitive.prim_kind) {
+            case EcoPrimKind::Int: {
+                i64 v;
+                if (n.type == JsonTape::Type::Int) return b_.putInt(n.integer) || builderFailed(node);
+                if (n.type == JsonTape::Type::Float && (n.number == 0.0 || json::floatIsInt(n.number, &v)))
+                    return b_.putInt(n.number == 0.0 ? 0 : v) || builderFailed(node);
+                return fail(node, "an INT");
+            }
+            case EcoPrimKind::Float:
+                if (n.type == JsonTape::Type::Int) return b_.putFloat(static_cast<double>(n.integer)) || builderFailed(node);
+                if (n.type == JsonTape::Type::Float) return b_.putFloat(n.number) || builderFailed(node);
+                if (n.type == JsonTape::Type::Null) return b_.putFloat(std::nan("")) || builderFailed(node);
+                return fail(node, "a FLOAT");
+            case EcoPrimKind::Char: {
+                if (n.type == JsonTape::Type::String) {
+                    const std::u16string u = unitsOfUtf8(n.text);
+                    if (u.size() == 1 && !(u[0] >= 0xD800 && u[0] <= 0xDFFF)) return b_.putChar(u[0]) || builderFailed(node);
+                    if (u.size() == 2 && u[0] >= 0xD800 && u[0] <= 0xDBFF && u[1] >= 0xDC00 && u[1] <= 0xDFFF)
+                        return b_.putChar(0x10000 + ((u[0] - 0xD800u) << 10) + (u[1] - 0xDC00u)) || builderFailed(node);
+                    if (u.size() == 1) return b_.putChar(u[0]) || builderFailed(node);
+                }
+                return fail(node, "a CHAR (a string of one character)");
+            }
+            case EcoPrimKind::Bool:
+                if (n.type == JsonTape::Type::Bool) return b_.putBool(n.boolean) || builderFailed(node);
+                return fail(node, "a BOOL");
+            case EcoPrimKind::String:
+                if (n.type == JsonTape::Type::String) return b_.putString(stringOfWtf8(n.text)) || builderFailed(node);
+                return fail(node, "a STRING");
+            case EcoPrimKind::Unit:
+                if (n.type == JsonTape::Type::Null) return b_.putUnit() || builderFailed(node);
+                return fail(node, "null");
+            }
+            return fail(node, "a value");
+        case EcoTypeKind::List:
+            if (n.type != JsonTape::Type::Array) return fail(node, "a LIST");
+            if (!b_.beginList(type)) return builderFailed(node);
+            push(OpKind::End, node);
+            elements(n, t.data.list.elem_type_id, n.count);
+            return true;
+        case EcoTypeKind::Tuple: {
+            const uint32_t arity = t.data.tuple.arity;
+            if (n.type != JsonTape::Type::Array) return fail(node, "an ARRAY");
+            if (n.count < arity)
+                return fail(node, "a LONGER array. Need index " + std::to_string(n.count) + " but only see " +
+                                      std::to_string(n.count) + " entries");
+            if (!b_.beginTuple(type)) return builderFailed(node);
+            push(OpKind::End, node);
+            std::vector<uint32_t> kids;
+            for (uint32_t c = n.first; c != JsonTape::kNone && kids.size() < arity; c = d_.at(c).next) kids.push_back(c);
+            for (size_t i = kids.size(); i-- > 0;)
+                element(kids[i], tg::fieldType(t.data.tuple.first_field + static_cast<uint32_t>(i)), static_cast<int64_t>(i));
+            return true;
+        }
+        case EcoTypeKind::Record: {
+            if (n.type != JsonTape::Type::Object) return fail(node, "an OBJECT");
+            const uint32_t nf = t.data.record.field_count;
+            struct F {
+                const char* name;
+                uint32_t type;
+                uint32_t member;
+            };
+            std::vector<F> fields;
+            for (uint32_t k = 0; k < nf; ++k) {
+                const uint32_t slot = tg::recordSlotInNameOrder(type, k);
+                const char* name = tg::fieldName(t.data.record.first_field + slot);
+                const uint32_t ft = tg::fieldType(t.data.record.first_field + slot);
+                const uint32_t m = d_.member(n, name ? name : "");
+                if (m == JsonTape::kNone && tg::builtinOf(ft) != EcoBuiltin::Maybe)
+                    return fail(node, std::string("an OBJECT with a field named `") + (name ? name : "") + "`");
+                fields.push_back(F{name, ft, m});
+            }
+            if (!b_.beginRecord(type)) return builderFailed(node);
+            push(OpKind::End, node);
+            for (size_t k = fields.size(); k-- > 0;) {
+                const F& f = fields[k];
+                push(OpKind::Pop);
+                if (f.member == JsonTape::kNone) {
+                    push(OpKind::Nothing, node, f.type);
+                } else {
+                    push(OpKind::Decode, f.member, f.type);
+                }
+                push(OpKind::Select, node, 0, f.name);
+                push(OpKind::Field, 0, 0, nullptr, f.name ? f.name : "");
+            }
+            return true;
+        }
+        case EcoTypeKind::Custom:
+        case EcoTypeKind::Wrapper:
+        case EcoTypeKind::Nullable:
+        case EcoTypeKind::Tagged:
+            return decodeCustom(node, n, type, t, bi);
+        case EcoTypeKind::Function:
+        case EcoTypeKind::Polymorphic: break;
+        }
+        return fail(node, "a value of a type Json.Auto can decode");
+    }
+
+    bool decodeCustom(uint32_t node, const JsonTape::Node& n, uint32_t type, const EcoTypeInfo& t, EcoBuiltin bi) {
+        if (bi == EcoBuiltin::Maybe) {
+            const uint32_t payload = json::maybePayloadType(type);
+            if (json::bracketsPayload(payload)) {
+                if (n.type != JsonTape::Type::Array || n.count > 1)
+                    return fail(node, "an ARRAY of at most one element ([] for Nothing, [x] for Just x)");
+                if (n.count == 0) return b_.beginMaybe(type, false) || builderFailed(node);
+                if (!b_.beginMaybe(type, true)) return builderFailed(node);
+                push(OpKind::End, node);
+                element(n.first, payload, 0);
+                return true;
+            }
+            if (n.type == JsonTape::Type::Null) return b_.beginMaybe(type, false) || builderFailed(node);
+            if (!b_.beginMaybe(type, true)) return builderFailed(node);
+            push(OpKind::End, node);
+            push(OpKind::Decode, node, payload);
+            return true;
+        }
+        if (bi == EcoBuiltin::Dict) {
+            const uint32_t kt = tg::dictKeyType(type), vt = tg::dictValueType(type);
+            if (isPrimType(kt, EcoPrimKind::String)) {
+                if (n.type != JsonTape::Type::Object) return fail(node, "an OBJECT");
+                if (!b_.beginDict(type)) return builderFailed(node);
+                push(OpKind::End, node);
+                std::vector<uint32_t> members;
+                for (uint32_t c = n.first; c != JsonTape::kNone; c = d_.at(c).next) members.push_back(c);
+                for (size_t i = members.size(); i-- > 0;) {
+                    const JsonTape::Node& m = d_.at(members[i]);
+                    push(OpKind::Pop);
+                    push(OpKind::Decode, m.first, vt);
+                    push(OpKind::PutKey, node, 0, nullptr, m.text);
+                    push(OpKind::Field, 0, 0, nullptr, m.text);
+                }
+                return true;
+            }
+            if (n.type != JsonTape::Type::Array) return fail(node, "an ARRAY of [key, value] pairs");
+            if (!b_.beginDict(type)) return builderFailed(node);
+            push(OpKind::End, node);
+            std::vector<uint32_t> pairs;
+            for (uint32_t c = n.first; c != JsonTape::kNone; c = d_.at(c).next) pairs.push_back(c);
+            for (size_t i = pairs.size(); i-- > 0;) {
+                const JsonTape::Node& p = d_.at(pairs[i]);
+                if (p.type != JsonTape::Type::Array || p.count < 2) {
+                    path.push_back(Step{false, {}, static_cast<int64_t>(i)});
+                    return fail(pairs[i], "an ARRAY of two elements, a key and a value");
+                }
+                push(OpKind::Pop);
+                element(d_.at(p.first).next, vt, 1);
+                element(p.first, kt, 0);
+                push(OpKind::Index, 0, 0, nullptr, {}, static_cast<int64_t>(i));
+            }
+            return true;
+        }
+        if (bi == EcoBuiltin::Set) {
+            if (n.type != JsonTape::Type::Array) return fail(node, "an ARRAY");
+            if (!b_.beginSet(type)) return builderFailed(node);
+            push(OpKind::End, node);
+            elements(n, tg::dictKeyType(tg::setDictType(type)), n.count);
+            return true;
+        }
+        if (bi == EcoBuiltin::Array) {
+            if (n.type != JsonTape::Type::Array) return fail(node, "an ARRAY");
+            if (!b_.beginArray(type)) return builderFailed(node);
+            push(OpKind::End, node);
+            elements(n, tg::arrayElemType(type), n.count);
+            return true;
+        }
+        // Any other custom type: {"tag": name} and its "contents" (decision O1).
+        if (n.type != JsonTape::Type::Object) return fail(node, "an OBJECT with a field named `tag`");
+        const uint32_t tagNode = d_.member(n, "tag");
+        if (tagNode == JsonTape::kNone || d_.at(tagNode).type != JsonTape::Type::String)
+            return fail(node, "an OBJECT with a field named `tag`");
+        const std::string& tag = d_.at(tagNode).text;
+        const EcoCtorInfo* ctor = nullptr;
+        for (uint32_t i = 0; i < t.data.custom.ctor_count && !ctor; ++i) {
+            const EcoCtorInfo* c = tg::ctorAt(t, i);
+            if (c && tg::ctorName(c) && tag == tg::ctorName(c)) ctor = c;
+        }
+        if (!ctor) {
+            std::string names;
+            for (uint32_t i = 0; i < t.data.custom.ctor_count; ++i) {
+                const EcoCtorInfo* c = tg::ctorAt(t, i);
+                if (!c || !tg::ctorName(c)) continue;
+                if (!names.empty()) names += ", ";
+                names += tg::ctorName(c);
+            }
+            path.push_back(Step{true, "tag", 0});
+            return fail(tagNode, "one of the tags " + names);
+        }
+        const uint32_t nargs = tg::ctorFieldCount(ctor);
+        if (!b_.beginCtor(type, tag)) return builderFailed(node);
+        if (nargs == 0) return true;
+        const uint32_t contents = d_.member(n, "contents");
+        if (contents == JsonTape::kNone) return fail(node, "an OBJECT with a field named `contents`");
+        push(OpKind::End, node);
+        push(OpKind::Pop);
+        if (nargs == 1) {
+            push(OpKind::Decode, contents, tg::ctorFieldType(ctor, 0));
+        } else {
+            const JsonTape::Node& c = d_.at(contents);
+            if (c.type != JsonTape::Type::Array || c.count < nargs) {
+                path.push_back(Step{true, "contents", 0});
+                return fail(contents, "an ARRAY of " + std::to_string(nargs) + " elements");
+            }
+            std::vector<uint32_t> kids;
+            for (uint32_t k = c.first; k != JsonTape::kNone && kids.size() < nargs; k = d_.at(k).next) kids.push_back(k);
+            for (size_t i = kids.size(); i-- > 0;)
+                element(kids[i], tg::ctorFieldType(ctor, static_cast<uint32_t>(i)), static_cast<int64_t>(i));
+        }
+        push(OpKind::Field, 0, 0, nullptr, "contents");
+        return true;
+    }
+};
+
+}  // namespace
+
+// Builds the type `typeId` from the tape `doc` (node 0) and returns the `Result`. A GC point.
+static uint64_t decodeAutoTape(uint32_t typeId, const JsonTape::Document& doc) {
+    AutoDecode ad(doc);
+    HPointer out = makeJsonNull();
+    if (ad.run(0, typeId, &out)) {
+        Unboxable slot;
+        const u8 kind = decodedSlot(Allocator::instance(), out, slot);
+        return makeOkKinded(slot, kind);
+    }
+    // Failure at the failing node, wrapped in its path from the inside out.
+    HPointer failed = valueOfTape(doc, ad.failNode);
+    HPointer result = hpFromBits(makeFailure("Expecting " + ad.expecting, failed));
+    StackRootGuard resultRoot(&result);
+    for (size_t i = ad.path.size(); i-- > 0;) {
+        const AutoDecode::Step& st = ad.path[i];
+        if (st.field) {
+            HPointer key = stringOfWtf8(st.name);
+            result = hpFromBits(wrapField(key, hpBits(result)));
+        } else {
+            result = hpFromBits(wrapIndex(st.index, hpBits(result)));
+        }
+    }
+    return hpBits(result);
+}
+
+// Runs the Json.Auto decoder at the type `typeId` on the Value `valueHP`. A GC point.
+static uint64_t decodeAuto(uint32_t typeId, HPointer valueHP) {
+    StackRootGuard valueRoot(&valueHP);
+    const Custom* c = nullptr;
+    // A view of the type itself: its value, at once (plans/json-value-native-representation.md step 5.6).
+    if (json::classify(hpBits(valueHP), &c) == json::Kind::View && static_cast<uint32_t>(c->values[0].i) == typeId)
+        return makeOk(c->values[1].p);
+    const std::string part = unencodablePart(typeId);
+    if (!part.empty()) {
+        std::string name;
+        tg::appendTypeName(typeId, name);
+        return makeFailure("Json.Auto cannot decode " + name + ": it contains " + part, valueHP);
+    }
+    if (tg::builtinOf(typeId) == EcoBuiltin::JsonValue) return makeOk(valueHP);
+    JsonTape::Document doc;
+    {
+        JsonTape::Document::Builder tb{doc};
+        emitTape(json::nodeOfWord(hpBits(valueHP)), tb);
+    }
+    return decodeAutoTape(typeId, doc);
+}
+
+//===----------------------------------------------------------------------===//
+// Decoder Execution
+//===----------------------------------------------------------------------===//
+
+static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn);
+
+// elm/json decodes a list, an array or an object's values from the first to the last and reports
+// the first that fails, wrapped in `Index` or `Field`. The list and key-value decoders below decode
+// from the last, so on a failure they decode again from the front with these two, which return that
+// error. Decoders are pure, so the same element fails again; only the error path pays for the rescan.
+
+// Allocates `Err (Index i e)` for the first element `i` of the array Value `arrayHP`, of `len`
+// elements, that `elemDecHP` fails on with `e`. A GC point.
+static uint64_t firstFailingElement(HPointer elemDecHP, HPointer arrayHP, u32 len) {
+    StackRootGuard roots(&elemDecHP, &arrayHP);
+    for (u32 i = 0; i < len; i++) {
+        const Custom* array = static_cast<const Custom*>(Allocator::resolveFast(arrayHP));
+        uint64_t result = runDecoder(elemDecHP, json::arrayAt(array, i));
+        if (!isOk(result)) return wrapIndex(i, result);
+    }
+    assert(false && "firstFailingElement: no element fails on the rescan");
+    return makeFailure("Expecting a LIST", arrayHP);
+}
+
+// Allocates `Err (Field key e)` for the first member `key` of the object Value `objectHP` whose value
+// `valDecHP` fails on with `e`. A GC point.
+static uint64_t firstFailingField(HPointer valDecHP, HPointer objectHP) {
+    StackRootGuard roots(&valDecHP, &objectHP);
+    const u32 n = json::objectSize(static_cast<const Custom*>(Allocator::resolveFast(objectHP)));
+    for (u32 i = 0; i < n; i++) {
+        const Custom* obj = static_cast<const Custom*>(Allocator::resolveFast(objectHP));
+        uint64_t result = runDecoder(valDecHP, json::arrayAt(json::objectValues(obj), i));
+        if (!isOk(result)) {
+            obj = static_cast<const Custom*>(Allocator::resolveFast(objectHP));
+            return wrapField(hpFromBits(json::arrayAt(json::objectKeys(obj), i)), result);
+        }
+    }
+    assert(false && "firstFailingField: no member fails on the rescan");
+    return makeFailure("Expecting an OBJECT", objectHP);
+}
+
+// Runs the decoder `decoderHP` on the Value `jvalEncIn` and returns the `Result`. A GC point: it allocates
+// and may call Elm closures.
+//
+// The errors are elm/json's. A list, array or key-value decoder fails with the first element, in
+// JSON order, that fails, wrapped in `Index` or `Field`; `mapN` decoders run in argument order and
+// return the first failure. `oneOf` returns the first success, and if none succeeds, `OneOf` of every
+// alternative's error in order.
+//
+// Implementation: both arguments are rooted (as `decoderHP` and `jvalHP`) for the whole body, and the
+// raw `decoder` and `jval` pointers are valid only until the first GC point; after one, re-derive
+// them through `resolveDecoder` and `resolveJval`. A recursive call must be passed
+// `hpBits(jvalHP)`, not `jvalEncIn`, which is an unrooted copy.
 static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
     auto& allocator = Allocator::instance();
 
     HPointer jvalHP = Export::decode(jvalEncIn);
     StackRootGuard topRoots(&decoderHP, &jvalHP);
 
-    // Each returns null for a constant: a decoder with no arguments, or JSON null.
+    // Null for a constant: a decoder with no arguments.
     auto resolveDecoder = [&]() -> Custom* {
-        // The arms for decoders with no arguments never dereference `decoder`.
         if (decoderHP.ptr_ind != 0) return nullptr;
         return static_cast<Custom*>(Allocator::resolveFast(decoderHP));
     };
-    auto resolveJval = [&]() -> Custom* {
-        if (jvalHP.ptr_ind != 0) return nullptr;
-        void* p = Allocator::resolveFast(jvalHP);
-        if (static_cast<Header*>(p)->tag != Tag_Custom) return nullptr;
-        return static_cast<Custom*>(p);
+    // The Value's Custom (an array or object form), re-read after a GC point.
+    auto resolveJval = [&]() -> const Custom* {
+        return static_cast<const Custom*>(Allocator::resolveFast(jvalHP));
     };
 
     Custom* decoder = resolveDecoder();
@@ -1269,44 +1568,50 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                               : static_cast<u16>(isNullConsBits(hpBits(decoderHP))
                                                      ? nullConsTagBits(hpBits(decoderHP))
                                                      : 0);
-    Custom* jval = resolveJval();
-    u16 jctor = jval ? jval->ctor
-                     : static_cast<u16>(isNullConsBits(hpBits(jvalHP))
-                                            ? nullConsTagBits(hpBits(jvalHP))
-                                            : 0);
+    const Custom* jval = nullptr;
+    json::Kind jkind = json::classify(hpBits(jvalHP), &jval);
+
+    // A JSON view (Json.Auto) read by a decoder that takes it apart is expanded one level, into a plain array
+    // or object whose children are Values again (a nested typed container a view of its own type), so a
+    // decoder walks a view at the cost of the levels it reads (plans/json-value-native-representation.md 6.4).
+    if (jkind == json::Kind::View && (dctor == DEC_LIST || dctor == DEC_ARRAY || dctor == DEC_FIELD ||
+                                      dctor == DEC_INDEX || dctor == DEC_KEYVALUE)) {
+        jvalHP = json::expandView(hpBits(jvalHP));
+        decoder = resolveDecoder();
+        jkind = json::classify(hpBits(jvalHP), &jval);
+    }
 
     switch (dctor) {
         case DEC_STRING: {
-            if (!jval || jctor != CTOR_JSON_STRING) {
+            if (jkind != json::Kind::String) {
                 return expecting("a STRING", jvalHP);
             }
-            return makeOk(jval->values[0].p);
+            return makeOk(jvalHP);
         }
 
         case DEC_BOOL: {
-            if (!jval || jctor != CTOR_JSON_BOOL) {
+            if (jkind != json::Kind::Bool) {
                 return expecting("a BOOL", jvalHP);
             }
-            return makeOk(jval->values[0].p);
+            return makeOk(jvalHP);
         }
 
         case DEC_INT: {
             // Elm accepts any number for which `Number.isInteger` holds, so an integral float such
             // as 1.0 or 1e3 decodes too (-0.0 as 0). One outside the i64 range fails, a documented
             // divergence: Elm would answer with a double that eco's 64-bit Int cannot hold.
-            if (!jval || (jctor != CTOR_JSON_INT && jctor != CTOR_JSON_FLOAT)) {
-                return expecting("an INT", jvalHP);
-            }
             i64 n;
-            if (jctor == CTOR_JSON_INT) {
-                n = jval->values[0].i;
-            } else {
-                f64 d = jval->values[0].f;
-                if (!std::isfinite(d) || std::trunc(d) != d
-                    || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+            if (jkind == json::Kind::Int) {
+                n = json::intOf(hpBits(jvalHP));
+            } else if (jkind == json::Kind::Float) {
+                const f64 d = json::floatOf(hpBits(jvalHP));
+                if (d == 0.0) {
+                    n = 0;
+                } else if (!json::floatIsInt(d, &n)) {
                     return expecting("an INT", jvalHP);
                 }
-                n = static_cast<i64>(d);
+            } else {
+                return expecting("an INT", jvalHP);
             }
             Unboxable u;
             u.i = n;
@@ -1314,14 +1619,13 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
         }
 
         case DEC_FLOAT: {
-            if (!jval || (jctor != CTOR_JSON_FLOAT && jctor != CTOR_JSON_INT)) {
-                return expecting("a FLOAT", jvalHP);
-            }
             f64 d;
-            if (jctor == CTOR_JSON_FLOAT) {
-                d = jval->values[0].f;
+            if (jkind == json::Kind::Float) {
+                d = json::floatOf(hpBits(jvalHP));
+            } else if (jkind == json::Kind::Int) {
+                d = static_cast<f64>(json::intOf(hpBits(jvalHP)));
             } else {
-                d = static_cast<f64>(jval->values[0].i);
+                return expecting("a FLOAT", jvalHP);
             }
             Unboxable u;
             u.f = d;
@@ -1329,8 +1633,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
         }
 
         case DEC_NULL: {
-            // JSON null is a constant, so `jval` is null here and only the ctor can be tested.
-            if (jctor != CTOR_JSON_NULL) {
+            if (jkind != json::Kind::Null) {
                 return expecting("null", jvalHP);
             }
             return okFromDecoderSlot(allocator, decoder);
@@ -1341,7 +1644,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
         }
 
         case DEC_LIST: {
-            if (!jval || !isJsonArrayCtor(jctor)) {
+            if (jkind != json::Kind::Array) {
                 return expecting("a LIST", jvalHP);
             }
 
@@ -1350,7 +1653,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             HPointer elemDecHP = decoder->values[0].p;
             u8 elemConsKind = 0;  // 0 = boxed
 
-            const u32 len = jsonArrayLength(jval);
+            const u32 len = json::arrayLength(jval);
 
             // When the runtime builds lists from chunks, the heads go on its rooted scratch stack and
             // `eco_scratch_finish` builds one chunked list from them, instead of `len` cons cells. It
@@ -1360,9 +1663,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                 StackRootGuard decRoots(&elemDecHP);
                 int64_t mark = eco_scratch_mark();
                 for (i64 i = static_cast<i64>(len) - 1; i >= 0; i--) {
-                    uint64_t elemEnc = Export::encode(
-                        jsonArrayAt(resolveJval(), static_cast<u32>(i)));
-                    uint64_t elemResult = runDecoder(elemDecHP, elemEnc);
+                    uint64_t elemResult = runDecoder(elemDecHP, json::arrayAt(resolveJval(), static_cast<u32>(i)));
                     if (!isOk(elemResult)) {
                         eco_scratch_abandon(mark);
                         return firstFailingElement(elemDecHP, jvalHP, len);
@@ -1386,10 +1687,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             StackRootGuard listRoots(&result, &elemDecHP);
 
             for (i64 i = static_cast<i64>(len) - 1; i >= 0; i--) {
-                uint64_t elemEnc = Export::encode(
-                    jsonArrayAt(resolveJval(), static_cast<u32>(i)));
-
-                uint64_t elemResult = runDecoder(elemDecHP, elemEnc);
+                uint64_t elemResult = runDecoder(elemDecHP, json::arrayAt(resolveJval(), static_cast<u32>(i)));
                 if (!isOk(elemResult)) {
                     return firstFailingElement(elemDecHP, jvalHP, len);
                 }
@@ -1407,22 +1705,20 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
         }
 
         case DEC_ARRAY: {
-            if (!jval || !isJsonArrayCtor(jctor)) {
+            if (jkind != json::Kind::Array) {
                 return expecting("an ARRAY", jvalHP);
             }
 
             HPointer elemDecHP = decoder->values[0].p;
 
-            const u32 len = jsonArrayLength(jval);
+            const u32 len = json::arrayLength(jval);
 
             // Each element keeps the kind its decoded value carries; `elements` roots the boxed ones.
             StackRootGuard decRoot(&elemDecHP);
             alloc::RootedElems elements(len);
 
             for (u32 i = 0; i < len; i++) {
-                uint64_t elemEnc = Export::encode(jsonArrayAt(resolveJval(), i));
-
-                uint64_t elemResult = runDecoder(elemDecHP, elemEnc);
+                uint64_t elemResult = runDecoder(elemDecHP, json::arrayAt(resolveJval(), i));
                 if (!isOk(elemResult)) {
                     return wrapIndex(i, elemResult);
                 }
@@ -1439,47 +1735,33 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
         }
 
         case DEC_FIELD: {
-            // `elmStringToStd` does not allocate, so `decoder` is still valid for the reads below.
-            std::string fieldName =
-                elmStringToStd(Export::encode(decoder->values[0].p));
-            if (!jval || jctor != CTOR_JSON_OBJECT) {
-                return expecting("an OBJECT with a field named `" + fieldName + "`", jvalHP);
+            const uint64_t nameBits = hpBits(decoder->values[0].p);
+            if (jkind != json::Kind::Object) {
+                return expecting("an OBJECT with a field named `" + elmStringToStd(nameBits) + "`", jvalHP);
             }
-            HPointer fieldNameHP = decoder->values[0].p;
-            HPointer nestedDecHP = decoder->values[1].p;
-
-            // The first entry whose key matches is decoded; nothing below allocates until that call.
-            // The name is rooted for the `Field` a failure is wrapped in.
-            StackRootGuard fieldRoots(&nestedDecHP, &fieldNameHP);
-            alloc::RootedListCursor kv(jval->values[0].p);
-            Unboxable kvHead;
-            u8 kvKind;
-
-            while (kv.read(kvHead, kvKind)) {
-                Tuple2* tup = static_cast<Tuple2*>(Allocator::resolveFast(kvHead.p));
-                HPointer keyHP = tup->a.p;
-                HPointer valHP = tup->b.p;
-
-                std::string key = elmStringToStd(Export::encode(keyHP));
-                if (key == fieldName) {
-                    uint64_t result = runDecoder(nestedDecHP, Export::encode(valHP));
-                    return isOk(result) ? result : wrapField(fieldNameHP, result);
-                }
-
-                kv.advance();
+            // Keys are compared as Strings, in place; nothing allocates until the match is decoded.
+            const Custom* keys = json::objectKeys(jval);
+            const u32 n = json::arrayLength(keys);
+            for (u32 i = 0; i < n; ++i) {
+                if (!json::stringsEqual(json::arrayAt(keys, i), nameBits)) continue;
+                HPointer fieldNameHP = decoder->values[0].p;
+                HPointer nestedDecHP = decoder->values[1].p;
+                const uint64_t valBits = json::arrayAt(json::objectValues(jval), i);
+                StackRootGuard fieldRoots(&fieldNameHP);
+                uint64_t result = runDecoder(nestedDecHP, valBits);
+                return isOk(result) ? result : wrapField(fieldNameHP, result);
             }
-
-            return expecting("an OBJECT with a field named `" + fieldName + "`", jvalHP);
+            return expecting("an OBJECT with a field named `" + elmStringToStd(nameBits) + "`", jvalHP);
         }
 
         case DEC_INDEX: {
-            if (!jval || !isJsonArrayCtor(jctor)) {
+            if (jkind != json::Kind::Array) {
                 return expecting("an ARRAY", jvalHP);
             }
 
             int64_t index = decoder->values[0].i;
             HPointer nestedDecHP = decoder->values[1].p;
-            const u32 len = jsonArrayLength(jval);
+            const u32 len = json::arrayLength(jval);
 
             if (index < 0 || static_cast<u64>(index) >= len) {
                 return expecting("a LONGER array. Need index " + std::to_string(index) +
@@ -1487,71 +1769,41 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                                  jvalHP);
             }
 
-            uint64_t elemEnc = Export::encode(jsonArrayAt(jval, static_cast<u32>(index)));
-            uint64_t result = runDecoder(nestedDecHP, elemEnc);
+            uint64_t result = runDecoder(nestedDecHP, json::arrayAt(jval, static_cast<u32>(index)));
             return isOk(result) ? result : wrapIndex(index, result);
         }
 
         case DEC_KEYVALUE: {
-            if (!jval || jctor != CTOR_JSON_OBJECT) {
+            if (jkind != json::Kind::Object) {
                 return expecting("an OBJECT", jvalHP);
             }
 
-            // Each tuple's value slot takes the kind its decoded value carries (okSlotCanonical).
+            // Each tuple's value slot takes the kind its decoded value carries (okSlotCanonical). The list is
+            // built by prepending from the last member.
             HPointer valDecHP = decoder->values[0].p;
-
-            // Nothing allocates while the entries are collected, so a plain cursor is enough.
-            std::vector<HPointer> tuples;
-            for (alloc::ListCursor kv(jval->values[0].p); !kv.done(); kv.next()) {
-                tuples.push_back(kv.current().p);
-            }
-
-            // The list is built by prepending from the last entry. The base roots below cover the
-            // accumulator, the value decoder, the current key and every collected entry.
             HPointer result = listNil();
             HPointer keyStr = listNil();
+            HPointer valHP = listNil();
+            StackRootGuard kvRoots(&valDecHP, &result, &keyStr, &valHP);
+            const u32 n = json::objectSize(jval);
 
-            auto& rs = allocator.getRootSet();
-            size_t kvSaved = rs.stackRangePoint();
-
-            // Four records, whatever the number of entries.
-            auto pushBaseRoots = [&]() {
-                rs.pushStackRootRange(&result,    1, 1);
-                rs.pushStackRootRange(&valDecHP,  1, 1);
-                rs.pushStackRootRange(&keyStr,    1, 1);
-                rootBuffer(rs, tuples);
-            };
-            pushBaseRoots();
-
-            for (auto it = tuples.rbegin(); it != tuples.rend(); ++it) {
-                Tuple2* srcTup = static_cast<Tuple2*>(Allocator::resolveFast(*it));
-                uint64_t valEnc = Export::encode(srcTup->b.p);
-                keyStr = srcTup->a.p;
-
-                uint64_t valResult = runDecoder(valDecHP, valEnc);
+            for (i64 i = static_cast<i64>(n) - 1; i >= 0; i--) {
+                const Custom* obj = resolveJval();
+                keyStr = hpFromBits(json::arrayAt(json::objectKeys(obj), static_cast<u32>(i)));
+                uint64_t valResult = runDecoder(valDecHP, json::arrayAt(json::objectValues(obj), static_cast<u32>(i)));
                 if (!isOk(valResult)) {
-                    rs.restoreStackRangePoint(kvSaved);
                     return firstFailingField(valDecHP, jvalHP);
                 }
 
                 Unboxable valSlot;
                 u8 valKind = okSlotCanonical(allocator, valResult, valSlot);
-                u64 tupleBitmap = static_cast<u64>(valKind) << 2;
-
-                if (valKind == 0) rs.pushStackRootRange(&valSlot.p, 1, 1);
-                HPointer resTup = tuple2(boxed(keyStr), valSlot, tupleBitmap);
-                if (valKind == 0) {
-                    rs.restoreStackRangePoint(kvSaved);
-                    pushBaseRoots();
-                }
-
-                rs.pushStackRootRange(&resTup, 1, 1);
+                if (valKind == 0) valHP = valSlot.p;
+                HPointer resTup = tuple2(boxed(keyStr), valKind == 0 ? boxed(valHP) : valSlot,
+                                         static_cast<u64>(valKind) << 2);
+                valHP = listNil();
+                StackRootGuard tupRoot(&resTup);
                 result = cons(boxed(resTup), result, true);
-                // Drop the `resTup` record, which `result` now reaches.
-                rs.restoreStackRangePoint(kvSaved);
-                pushBaseRoots();
             }
-            rs.restoreStackRangePoint(kvSaved);
             return makeOk(result);
         }
 
@@ -1560,7 +1812,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
         }
 
         case DEC_FAIL: {
-            std::string msg = elmStringToStd(Export::encode(decoder->values[0].p));
+            std::string msg = elmStringToStd(hpBits(decoder->values[0].p));
             return makeFailure(msg, jvalHP);
         }
 
@@ -1571,7 +1823,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             uint64_t innerResult;
             {
                 StackRootGuard guard(&callbackHP);
-                innerResult = runDecoder(innerDecHP, Export::encode(jvalHP));
+                innerResult = runDecoder(innerDecHP, hpBits(jvalHP));
             }
             if (!isOk(innerResult)) return innerResult;
 
@@ -1587,7 +1839,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                 newDecHP = out.p;
             }
 
-            return runDecoder(newDecHP, Export::encode(jvalHP));
+            return runDecoder(newDecHP, hpBits(jvalHP));
         }
 
         case DEC_ONEOF: {
@@ -1600,7 +1852,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             Elm::alloc::RootedSlots errors;
 
             while (decs.read(decHead, decKind)) {
-                uint64_t result = runDecoder(decHead.p, Export::encode(jvalHP));
+                uint64_t result = runDecoder(decHead.p, hpBits(jvalHP));
                 if (isOk(result)) {
                     return result;
                 }
@@ -1613,411 +1865,42 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             return makeErrResult(custom(ERR_ONE_OF, { boxed(errorList) }, 0));
         }
 
-        case DEC_MAP1: {
-            HPointer dec1HP = decoder->values[1].p;
-            HPointer callbackHP = decoder->values[0].p;
-
-            uint64_t result1;
-            {
-                StackRootGuard guard(&dec1HP, &callbackHP);
-                result1 = runDecoder(dec1HP, Export::encode(jvalHP));
-            }
-            if (!isOk(result1)) return result1;
-
-            StackRootGuard guard(&callbackHP);
-            alloc::RootedElems vals(1);
-            Unboxable v1;
-            u8 k1 = okSlotCanonical(allocator, result1, v1);
-            vals.push(v1, k1);
-            Unboxable out;
-            u8 outKind = applyDecoderCallback(callbackHP, vals, /*boxedResult=*/false, out);
-            return makeOkKinded(out, outKind);
-        }
-
-        case DEC_MAP2: {
-            HPointer dec1HP = decoder->values[1].p;
-            HPointer dec2HP = decoder->values[2].p;
-            HPointer callbackHP = decoder->values[0].p;
-
-            uint64_t result1;
-            {
-                StackRootGuard guard(&dec2HP, &callbackHP);
-                result1 = runDecoder(dec1HP, Export::encode(jvalHP));
-            }
-            if (!isOk(result1)) return result1;
-
-            StackRootGuard guard(&callbackHP);
-            alloc::RootedElems vals(2);
-            {
-                Unboxable v1;
-                u8 k1 = okSlotCanonical(allocator, result1, v1);
-                vals.push(v1, k1);
-            }
-            uint64_t result2 = runDecoder(dec2HP, Export::encode(jvalHP));
-            if (!isOk(result2)) return result2;
-            {
-                Unboxable v2;
-                u8 k2 = okSlotCanonical(allocator, result2, v2);
-                vals.push(v2, k2);
-            }
-            Unboxable out;
-            u8 outKind = applyDecoderCallback(callbackHP, vals, /*boxedResult=*/false, out);
-            return makeOkKinded(out, outKind);
-        }
-
+        case DEC_MAP1:
+        case DEC_MAP2:
         case DEC_MAP3:
         case DEC_MAP4:
         case DEC_MAP5:
         case DEC_MAP6:
         case DEC_MAP7:
         case DEC_MAP8: {
-            int n = decoder->ctor - DEC_MAP1 + 1;
+            const int n = decoder->ctor - DEC_MAP1 + 1;
 
-            HPointer callbackHP = decoder->values[0].p;
-            std::vector<HPointer> subDecHPs;
-            subDecHPs.reserve(n);
+            // The callback and the sub-decoders, rooted in one fixed buffer; every decoded value stays current
+            // across the later sub-decoders and the closure call in `vals`, with its kind.
+            HPointer held[9];
+            for (int i = 0; i <= n; i++) held[i] = decoder->values[i].p;
+            StackRootRangeGuard heldRoots(held, static_cast<size_t>(n + 1), ~uint64_t{0});
+            alloc::RootedElems vals(static_cast<size_t>(n));
             for (int i = 0; i < n; i++) {
-                subDecHPs.push_back(decoder->values[i + 1].p);
+                uint64_t r = runDecoder(held[i + 1], hpBits(jvalHP));
+                if (!isOk(r)) return r;
+                Unboxable v;
+                u8 k = okSlotCanonical(allocator, r, v);
+                vals.push(v, k);
             }
-
-            // Every decoded value must stay current across the later sub-decoders and the closure call:
-            // `vals` roots the boxed ones, and keeps each with its kind.
-            StackRootGuard callbackRoot(&callbackHP);
-            auto& rs = allocator.getRootSet();
-            size_t mapSaved = rs.stackRangePoint();
-            rs.pushStackRootRange(subDecHPs.data(), subDecHPs.size(), /*hpointer_mask=*/~uint64_t(0));
-            uint64_t failure = 0;
             Unboxable out;
-            u8 outKind = 0;
-            {
-                alloc::RootedElems vals(static_cast<size_t>(n));
-                for (int i = 0; i < n; i++) {
-                    uint64_t r = runDecoder(subDecHPs[i], Export::encode(jvalHP));
-                    if (!isOk(r)) {
-                        failure = r;
-                        break;
-                    }
-                    Unboxable v;
-                    u8 k = okSlotCanonical(allocator, r, v);
-                    vals.push(v, k);
-                }
-                if (failure == 0) {
-                    outKind = applyDecoderCallback(callbackHP, vals, /*boxedResult=*/false, out);
-                }
-            }
-            rs.restoreStackRangePoint(mapSaved);
-            if (failure != 0) return failure;
+            const u8 outKind = applyDecoderCallback(held[0], vals, /*boxedResult=*/false, out);
             return makeOkKinded(out, outKind);
         }
+
+        case json::kDecAuto:
+            return decodeAuto(static_cast<uint32_t>(decoder->values[0].i), jvalHP);
 
         default:
             return makeFailure("Unknown decoder type", jvalHP);
     }
 }
 
-//===----------------------------------------------------------------------===//
-// Encoding Helper
-//===----------------------------------------------------------------------===//
-
-// Returns the nlohmann value for the `Json.Value` `valueEnc`, of either family. Does not allocate on
-// the GC heap.
-//
-// An encoder-family array is emitted in the order its entries were added. An object of either family
-// has its keys in JavaScript's order, and of two fields with the same key the key keeps its first
-// position and takes the last value. A heap Int,
-// Float or String that is not wrapped in an `ENC_*` Custom is emitted as that primitive, a Bool
-// constant as a boolean, and anything else unrecognised as null.
-static json elmToJson(uint64_t valueEnc) {
-    HPointer h = Export::decode(valueEnc);
-
-    // `Json.wrap` puts every primitive in an `ENC_*` Custom, so in well-typed use a constant here is
-    // `ENC_NULL` or `CTOR_JSON_NULL`.
-    if (isConstantBits(valueEnc)) {
-        if (isBoolConst(h)) return json(boolValue(h));
-        return json(nullptr);
-    }
-
-    void* ptr = Export::toPtr(valueEnc);
-    if (!ptr) return json(nullptr);
-
-    Header* header = static_cast<Header*>(ptr);
-
-    if (header->tag == Tag_Custom) {
-        Custom* c = static_cast<Custom*>(ptr);
-
-        switch (c->ctor) {
-            case ENC_NULL:
-                return json(nullptr);
-
-            case ENC_BOOL: {
-                HPointer boolVal = c->values[0].p;
-                return json(boolValue(boolVal));
-            }
-
-            case ENC_INT:
-                return json(c->values[0].i);
-
-            case ENC_FLOAT:
-                return json(c->values[0].f);
-
-            case ENC_STRING:
-                return json(elmStringToStd(Export::encode(c->values[0].p)));
-
-            case ENC_ARRAY: {
-                // `addEntry` prepends, so the list is newest first.
-                std::vector<json> elements;
-                for (alloc::ListCursor l(c->values[0].p); !l.done(); l.next()) {
-                    elements.push_back(elmToJson(Export::encode(l.current().p)));
-                }
-                std::reverse(elements.begin(), elements.end());
-                return json(elements);
-            }
-
-            case ENC_OBJECT: {
-                // `addField` prepends, so the list is newest first; the fields are appended in the
-                // order the program gave them, then deduplicated and put in JavaScript's order.
-                std::vector<HPointer> fields;
-                for (alloc::ListCursor l(c->values[0].p); !l.done(); l.next()) {
-                    fields.push_back(l.current().p);
-                }
-                json obj = json::object();
-                for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
-                    Tuple2* tuple = static_cast<Tuple2*>(Allocator::resolveFast(*it));
-                    appendMember(obj, elmStringToStd(Export::encode(tuple->a.p)),
-                                 elmToJson(Export::encode(tuple->b.p)));
-                }
-                dedupeObject(obj);
-                putInJsKeyOrder(obj);
-                return obj;
-            }
-
-            case CTOR_JSON_NULL:
-            case CTOR_JSON_BOOL:
-            case CTOR_JSON_INT:
-            case CTOR_JSON_FLOAT:
-            case CTOR_JSON_STRING:
-            case CTOR_JSON_ARRAY:
-            case CTOR_JSON_ARRAY_CHUNKED:
-            case CTOR_JSON_OBJECT:
-                return heapJsonToNlohmann(valueEnc);
-
-            default:
-                break;
-        }
-    }
-
-    if (header->tag == Tag_Int) {
-        ElmInt* i = static_cast<ElmInt*>(ptr);
-        return json(i->value);
-    }
-
-    if (header->tag == Tag_Float) {
-        ElmFloat* f = static_cast<ElmFloat*>(ptr);
-        return json(f->value);
-    }
-
-    if (isString(ptr)) {
-        return json(elmStringToStd(valueEnc));
-    }
-
-    return json(nullptr);
-}
-
-//===----------------------------------------------------------------------===//
-// Serializer - JSON text as JavaScript's JSON.stringify writes it
-//===----------------------------------------------------------------------===//
-
-// Decodes the sequence that starts at `p[0]`, of `n` > 0 bytes, as WTF-8: UTF-8 that may also hold
-// a surrogate (U+D800-U+DFFF) as the three bytes `ED A0-BF xx`, which is how `StringOps::toStdString`
-// writes a lone surrogate. Sets `len` to the length of the sequence and returns its code point, or
-// returns -1 with `len` 1 when the byte at `p[0]` does not start a well-formed sequence.
-static int32_t decodeWtf8(const unsigned char* p, size_t n, size_t& len) {
-    auto cont = [&](size_t k, unsigned char lo, unsigned char hi) {
-        return k < n && p[k] >= lo && p[k] <= hi;
-    };
-    unsigned char c = p[0];
-    len = 1;
-    if (c < 0x80) return c;
-    if (c >= 0xC2 && c <= 0xDF && cont(1, 0x80, 0xBF)) {
-        len = 2;
-        return ((c & 0x1F) << 6) | (p[1] & 0x3F);
-    }
-    if (c >= 0xE0 && c <= 0xEF && cont(1, c == 0xE0 ? 0xA0 : 0x80, 0xBF) && cont(2, 0x80, 0xBF)) {
-        len = 3;
-        return ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
-    }
-    if (c >= 0xF0 && c <= 0xF4 && cont(1, c == 0xF0 ? 0x90 : 0x80, c == 0xF4 ? 0x8F : 0xBF)
-        && cont(2, 0x80, 0xBF) && cont(3, 0x80, 0xBF)) {
-        len = 4;
-        return ((c & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
-    }
-    return -1;
-}
-
-// Appends the code point `cp`, which is not a surrogate, to `out` as UTF-8.
-static void appendUtf8(int32_t cp, std::string& out) {
-    if (cp < 0x80) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp < 0x800) {
-        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp < 0x10000) {
-        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else {
-        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-}
-
-// Appends the WTF-8 text `s` to `out` as a JSON string literal, as `JSON.stringify` quotes a string.
-//
-// `"` and `\` are escaped, as are `\b \f \n \r \t`, and every other character below U+0020 is written
-// `\u00xx`. A lone surrogate is written `\udxxx`; a surrogate pair is joined into its code point.
-// Every other character is copied as it is, so the result is always valid UTF-8. A byte that starts no
-// well-formed sequence, which an Elm String never produces, is written as U+FFFD.
-static void writeJsString(const std::string& s, std::string& out) {
-    static constexpr char hex[] = "0123456789abcdef";
-    const auto* p = reinterpret_cast<const unsigned char*>(s.data());
-    const size_t n = s.size();
-    out.push_back('"');
-    size_t i = 0;
-    while (i < n) {
-        unsigned char c = p[i];
-        if (c < 0x80) {
-            switch (c) {
-                case '"':  out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\b': out += "\\b"; break;
-                case '\f': out += "\\f"; break;
-                case '\n': out += "\\n"; break;
-                case '\r': out += "\\r"; break;
-                case '\t': out += "\\t"; break;
-                default:
-                    if (c < 0x20) {
-                        out += "\\u00";
-                        out.push_back(hex[c >> 4]);
-                        out.push_back(hex[c & 0xF]);
-                    } else {
-                        out.push_back(static_cast<char>(c));
-                    }
-                    break;
-            }
-            ++i;
-            continue;
-        }
-        size_t len;
-        int32_t cp = decodeWtf8(p + i, n - i, len);
-        if (cp < 0) {
-            out += "\xEF\xBF\xBD";
-        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
-            size_t len2 = 0;
-            int32_t lo = (cp <= 0xDBFF && i + len < n) ? decodeWtf8(p + i + len, n - i - len, len2) : -1;
-            if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                appendUtf8(0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00), out);
-                len += len2;
-            } else {
-                out += "\\u";
-                for (int shift = 12; shift >= 0; shift -= 4) out.push_back(hex[(cp >> shift) & 0xF]);
-            }
-        } else {
-            out.append(s, i, len);
-        }
-        i += len;
-    }
-    out.push_back('"');
-}
-
-// Appends `j` to `out` as `JSON.stringify(j, null, indent)` writes it, where `level` is the nesting
-// depth of `j`. Does not allocate on the GC heap.
-//
-// An `indent` above 0 puts each array element and object member on its own line, indented by
-// `indent` spaces per level, with `": "` after a key; an empty array or object is `[]` or `{}`. 0
-// writes everything on one line with no whitespace. A float is written as `Number.prototype.toString`
-// writes it (`3`, `1e+21`, `1.5e-7`), and NaN and the infinities as `null`. An integer is written in
-// full: unlike JavaScript, eco keeps all 64 bits of an Int. Object members are written in their
-// stored order, which is already JavaScript's.
-static void writeJsJson(const json& j, int indent, int level, std::string& out) {
-    auto newline = [&](int depth) {
-        out.push_back('\n');
-        out.append(static_cast<size_t>(indent) * static_cast<size_t>(depth), ' ');
-    };
-    switch (j.type()) {
-        case json::value_t::boolean:
-            out += j.get<bool>() ? "true" : "false";
-            return;
-        case json::value_t::number_integer:
-        case json::value_t::number_unsigned: {
-            char buf[24];
-            auto [end, ec] = j.is_number_unsigned()
-                ? std::to_chars(buf, buf + sizeof(buf), j.get<uint64_t>())
-                : std::to_chars(buf, buf + sizeof(buf), j.get<i64>());
-            (void)ec;
-            out.append(buf, end);
-            return;
-        }
-        case json::value_t::number_float: {
-            f64 d = j.get<f64>();
-            if (!std::isfinite(d)) {
-                out += "null";
-                return;
-            }
-            char buf[32];
-            out.append(buf, StringOps::formatFloatShortest(d, buf));
-            return;
-        }
-        case json::value_t::string:
-            writeJsString(j.get_ref<const json::string_t&>(), out);
-            return;
-        case json::value_t::array: {
-            const auto& elems = j.get_ref<const json::array_t&>();
-            if (elems.empty()) {
-                out += "[]";
-                return;
-            }
-            out.push_back('[');
-            for (size_t i = 0; i < elems.size(); ++i) {
-                if (i > 0) out.push_back(',');
-                if (indent > 0) newline(level + 1);
-                writeJsJson(elems[i], indent, level + 1, out);
-            }
-            if (indent > 0) newline(level);
-            out.push_back(']');
-            return;
-        }
-        case json::value_t::object: {
-            const JsonMembers& members =
-                static_cast<const JsonMembers&>(j.get_ref<const json::object_t&>());
-            if (members.empty()) {
-                out += "{}";
-                return;
-            }
-            out.push_back('{');
-            for (size_t i = 0; i < members.size(); ++i) {
-                if (i > 0) out.push_back(',');
-                if (indent > 0) newline(level + 1);
-                writeJsString(members[i].first, out);
-                out += indent > 0 ? ": " : ":";
-                writeJsJson(members[i].second, indent, level + 1, out);
-            }
-            if (indent > 0) newline(level);
-            out.push_back('}');
-            return;
-        }
-        case json::value_t::null:
-        case json::value_t::binary:
-        case json::value_t::discarded:
-            break;
-    }
-    out += "null";
-}
-
-//===----------------------------------------------------------------------===//
-// Extern C Functions
-//===----------------------------------------------------------------------===//
 
 //===----------------------------------------------------------------------===//
 // Payload check (PORT_009)
@@ -2034,67 +1917,70 @@ static void writeJsJson(const json& j, int indent, int level, std::string& out) 
 //
 // The rules are the native decoders' (`runDecoder`): an Int is a JSON integer or an integral float in
 // the i64 range, a Float any number, a Maybe `null` or its contents, a tuple an array with at least its
-// arity of elements, a record an object with every field (others are ignored). The text is parsed as
-// `Elm_Kernel_Json_runOnString` parses it.
+// arity of elements, a record an object with every field (others are ignored). The text is parsed by the
+// lexer `Elm_Kernel_Json_runOnString` uses, into a tape (JsonTape.hpp).
 
 namespace {
 
 /** Checks one JSON value against a descriptor, reading the descriptor as it goes. */
 class PayloadChecker {
 public:
-    explicit PayloadChecker(const char* schema) : at_(schema) {}
+    PayloadChecker(const JsonTape::Document& doc, const char* schema) : doc_(doc), at_(schema) {}
 
-    // Returns whether `v` matches the descriptor at the current position, and moves past it either way.
-    // On a mismatch, `problem` says where and why.
-    bool check(const json& v) {
+    // Returns whether node `vi` matches the descriptor at the current position, and moves past it either
+    // way. On a mismatch, `problem` says where and why.
+    bool check(uint32_t vi) {
+        using JsonTape::Type;
+        const JsonTape::Node& v = doc_.at(vi);
         const char c = *at_++;
         switch (c) {
             case 'v': return true;
-            case 'i': return isInt(v) || fail(v, "an INT");
-            case 'f': return v.is_number() || fail(v, "a FLOAT");
-            case 'b': return v.is_boolean() || fail(v, "a BOOL");
-            case 's': return v.is_string() || fail(v, "a STRING");
-            case 'u': return v.is_null() || fail(v, "null");
+            case 'i': return isInt(v) || fail(vi, "an INT");
+            case 'f': return v.type == Type::Int || v.type == Type::Float || fail(vi, "a FLOAT");
+            case 'b': return v.type == Type::Bool || fail(vi, "a BOOL");
+            case 's': return v.type == Type::String || fail(vi, "a STRING");
+            case 'u': return v.type == Type::Null || fail(vi, "null");
             case 'M': {
-                if (v.is_null()) {
+                if (v.type == Type::Null) {
                     skip();
                     return true;
                 }
-                return check(v);
+                return check(vi);
             }
             case 'L':
             case 'A': {
-                if (!v.is_array()) {
+                if (v.type != Type::Array) {
                     skip();
-                    return fail(v, c == 'L' ? "a LIST" : "an ARRAY");
+                    return fail(vi, c == 'L' ? "a LIST" : "an ARRAY");
                 }
                 const char* elem = at_;
-                for (size_t i = 0; i < v.size(); ++i) {
+                uint32_t i = 0;
+                for (uint32_t e = v.first; e != JsonTape::kNone; e = doc_.at(e).next, ++i) {
                     at_ = elem;
                     path_.push_back("[" + std::to_string(i) + "]");
-                    if (!check(v[i])) return false;
+                    if (!check(e)) return false;
                     path_.pop_back();
                 }
-                if (v.empty()) skip();
+                if (v.count == 0) skip();
                 return true;
             }
             case '(': {
                 size_t arity = 0;
                 for (const char* p = at_; *p != ')' && *p; p = skipFrom(p)) ++arity;
-                if (!v.is_array()) {
+                if (v.type != Type::Array) {
                     while (*at_ != ')') skip();
                     ++at_;
-                    return fail(v, "an ARRAY");
+                    return fail(vi, "an ARRAY");
                 }
                 for (size_t i = 0; i < arity; ++i) {
-                    if (i >= v.size()) {
+                    if (i >= v.count) {
                         while (*at_ != ')') skip();
                         ++at_;
-                        return fail(v, "a LONGER array. Need index " + std::to_string(i) + " but only see " +
-                                           std::to_string(v.size()) + " entries");
+                        return fail(vi, "a LONGER array. Need index " + std::to_string(i) + " but only see " +
+                                            std::to_string(v.count) + " entries");
                     }
                     path_.push_back("[" + std::to_string(i) + "]");
-                    if (!check(v[i])) return false;
+                    if (!check(doc_.element(v, static_cast<uint32_t>(i)))) return false;
                     path_.pop_back();
                 }
                 ++at_;  // ')'
@@ -2103,18 +1989,18 @@ public:
             case '{': {
                 while (*at_ != '}') {
                     const std::string name = readName();
-                    auto it = v.is_object() ? v.find(name) : v.end();
-                    if (!v.is_object() || it == v.end()) {
+                    const uint32_t m = v.type == Type::Object ? doc_.member(v, name) : JsonTape::kNone;
+                    if (m == JsonTape::kNone) {
                         skip();
                         while (*at_ != '}') {
                             (void)readName();
                             skip();
                         }
                         ++at_;
-                        return fail(v, "an OBJECT with a field named `" + name + "`");
+                        return fail(vi, "an OBJECT with a field named `" + name + "`");
                     }
                     path_.push_back("." + name);
-                    if (!check(*it)) return false;
+                    if (!check(m)) return false;
                     path_.pop_back();
                 }
                 ++at_;  // '}'
@@ -2132,11 +2018,11 @@ public:
 
 private:
     // Whether `v` decodes as an Int: DEC_INT in `runDecoder`.
-    static bool isInt(const json& v) {
-        if (v.is_number_integer()) return true;
-        if (!v.is_number_float()) return false;
-        const double d = v.get<double>();
-        return std::isfinite(d) && std::trunc(d) == d && d >= -9223372036854775808.0 && d < 9223372036854775808.0;
+    static bool isInt(const JsonTape::Node& v) {
+        if (v.type == JsonTape::Type::Int) return true;
+        if (v.type != JsonTape::Type::Float) return false;
+        i64 n;
+        return v.number == 0.0 || json::floatIsInt(v.number, &n);
     }
 
     // Returns the position just past the descriptor at `p`.
@@ -2173,10 +2059,10 @@ private:
         return name;
     }
 
-    bool fail(const json& v, const std::string& expecting) {
+    bool fail(uint32_t vi, const std::string& expecting) {
         std::string where = "json";
         for (const auto& step : path_) where += step;
-        std::string shown = v.dump(4);
+        std::string shown = doc_.print(vi, 4, 500);
         if (shown.size() > 500) shown = shown.substr(0, 500) + "...";
         std::string indented = "    ";
         for (char ch : shown) {
@@ -2189,6 +2075,7 @@ private:
         return false;
     }
 
+    const JsonTape::Document& doc_;
     const char* at_;
     std::vector<std::string> path_;
     std::string problem_;
@@ -2365,14 +2252,6 @@ HPtr Elm_Kernel_Json_map8(HPtr closure, HPtr d1, HPtr d2, HPtr d3, HPtr d4, HPtr
         { closure.toBits(), d1.toBits(), d2.toBits(), d3.toBits(), d4.toBits(), d5.toBits(), d6.toBits(), d7.toBits(), d8.toBits() }));
 }
 
-//===----------------------------------------------------------------------===//
-// Running Decoders
-//===----------------------------------------------------------------------===//
-
-//===----------------------------------------------------------------------===//
-// Escape-point rewrap
-//===----------------------------------------------------------------------===//
-
 // Checks, in ECO_HEAP_VALIDATE builds, that a `Result` leaving the decoder at an escape point has the
 // layout compiled code reads: compiled code decides a heap field's layout from the field's type alone, and
 // reads the `Ok` payload of a `Result Error Int` as an unboxed Int without looking at the header's kind
@@ -2397,8 +2276,23 @@ static uint64_t rewrapEscapingResult(uint64_t result) {
     return result;
 }
 
+// Parses the Elm String word `strBits` into the tape `doc`, as `parseElmString` parses it into a Value. Returns
+// false with the parser's message in `error`. Does not allocate on the Elm heap.
+static bool tapeOfElmString(uint64_t strBits, JsonTape::Document& doc, std::string& error) {
+    static thread_local ParseInput input;
+    input.load(strBits);
+    doc.nodes.clear();
+    JsonTape::Document::Builder b{doc};
+    const bool ok = input.wide ? JsonLex::parseUnits(input.units.data(), input.units.size(), b, error)
+                               : JsonLex::parseBytes(input.bytes.data(), input.bytes.size(), JsonLex::Utf8::No, b,
+                                                     error);
+    input.release();
+    if (!ok) doc.nodes.clear();
+    return ok;
+}
+
 // Implementation: a decoder must be a null-cons constant or a heap object; anything else gives
-// `Err` "Invalid decoder". An encoder-family `value` is converted to the decoder family first.
+// `Err` "Invalid decoder". The Value is decoded as it is: every Value has the one representation.
 HPtr Elm_Kernel_Json_run(HPtr decoder, HPtr value) {
     HPointer decoderHP = Export::decode(decoder.toBits());
     if (!isNullConsBits(decoder.toBits()) &&
@@ -2406,323 +2300,137 @@ HPtr Elm_Kernel_Json_run(HPtr decoder, HPtr value) {
          !Allocator::resolveFast(decoderHP))) {
         return HPtr::fromBits(makeFailure("Invalid decoder", Export::decode(value.toBits())));
     }
-    uint64_t valueBits = value.toBits();
-    // `Json.Encode.null` is the `ENC_NULL` constant, which `Decode.null` would not recognise.
-    if (isNullConsBits(valueBits) && nullConsTagBits(valueBits) == ENC_NULL) {
-        valueBits = nullConsWordFor(CTOR_JSON_NULL);
-    }
-    // An encoder-family Custom is converted through nlohmann. A heap Custom here is a `Json.Value`,
-    // so a ctor no greater than `ENC_OBJECT` means the encoder family.
-    if (!isConstantBits(valueBits)) {
-        void* vptr = Export::toPtr(valueBits);
-        if (vptr) {
-            Header* vh = static_cast<Header*>(vptr);
-            if (vh->tag == Tag_Custom &&
-                static_cast<Custom*>(vptr)->ctor <= ENC_OBJECT) {
-                json j = elmToJson(valueBits);
-                StackRootGuard guard(&decoderHP);
-                valueBits = Export::encode(jsonToHeap(j));
-            }
-        }
-    }
-    return HPtr::fromBits(
-        rewrapEscapingResult(runDecoder(decoderHP, valueBits)));
+    return HPtr::fromBits(rewrapEscapingResult(runDecoder(decoderHP, value.toBits())));
 }
 
 // Implementation: text that does not parse gives `Err (Failure ("This is not valid JSON! " ++ message)
-// string)`, as elm/json does, where `message` is the parser's own and `string` is the text as a
-// `Json.Value`.
+// string)`, as elm/json does, where `message` is the parser's own and `string` is the text itself, a String
+// Value.
 HPtr Elm_Kernel_Json_runOnString(HPtr decoder, HPtr jsonString) {
-    uint64_t jsonStringEnc = jsonString.toBits();
-    std::string str = elmStringToStd(jsonStringEnc);
-
-    json jval;
-    std::string parseError;
-    if (!parseJson(str, jval, parseError)) {
-        HPointer strHP = Export::decode(jsonStringEnc);
-        HPointer jsonStr;
-        {
-            StackRootGuard guard(&strHP);
-            jsonStr = makeJsonString(strHP);
-        }
-        return HPtr::fromBits(makeFailure("This is not valid JSON! " + parseError, jsonStr));
-    }
-
-    // `jsonToHeap` allocates, so the decoder is rooted across it.
     HPointer decoderHP = Export::decode(decoder.toBits());
-    HPointer heapJson;
-    {
-        StackRootGuard guard(&decoderHP);
-        heapJson = jsonToHeap(jval);
+    HPointer strHP = Export::decode(jsonString.toBits());
+    // A Json.Auto decoder reads the text straight into its tape, without building the Value first.
+    if (decoderHP.ptr_ind == 0 && !isConstantBits(hpBits(decoderHP))) {
+        const Custom* dc = static_cast<const Custom*>(Allocator::resolveFast(decoderHP));
+        const uint32_t id = static_cast<uint32_t>(dc->values[0].i);
+        if (dc->ctor == json::kDecAuto && tg::builtinOf(id) != EcoBuiltin::JsonValue && unencodablePart(id).empty()) {
+            JsonTape::Document doc;
+            std::string tapeError;
+            if (tapeOfElmString(hpBits(strHP), doc, tapeError))
+                return HPtr::fromBits(rewrapEscapingResult(decodeAutoTape(id, doc)));
+            return HPtr::fromBits(makeFailure("This is not valid JSON! " + tapeError, strHP));
+        }
     }
-
-    return HPtr::fromBits(
-        rewrapEscapingResult(runDecoder(decoderHP, Export::encode(heapJson))));
+    HPointer value = makeJsonNull();
+    std::string parseError;
+    bool ok;
+    {
+        StackRootGuard guard(&decoderHP, &strHP);
+        ok = parseElmString(hpBits(strHP), value, parseError);
+        if (!ok) return HPtr::fromBits(makeFailure("This is not valid JSON! " + parseError, strHP));
+    }
+    return HPtr::fromBits(rewrapEscapingResult(runDecoder(decoderHP, hpBits(value))));
 }
 
-//===----------------------------------------------------------------------===//
-// Encoding
-//===----------------------------------------------------------------------===//
-
-// Implementation: the text is what `JSON.stringify(value, null, indent)` gives (`writeJsJson`). An
+// Implementation: the text is what `JSON.stringify(value, null, indent)` gives (JsonWrite.cpp). An
 // `indent` above 0 prints one element or field per line, indented by `indent` spaces per level, at
 // most 10 as in JavaScript; 0 or less prints on one line with no whitespace between tokens. No C++
 // exception leaves this export: one that would, such as `std::bad_alloc`, ends the process with a
 // message instead of unwinding through compiled code.
 HPtr Elm_Kernel_Json_encode(int64_t indent, HPtr value) {
-    uint64_t valueEnc = value.toBits();
-    std::string str;
+    static thread_local std::string out;
+    out.clear();
     try {
-        json j = elmToJson(valueEnc);
-        writeJsJson(j, static_cast<int>(std::clamp<int64_t>(indent, 0, 10)), 0, str);
+        JsonWrite::write(value.toBits(), static_cast<int>(std::clamp<int64_t>(indent, 0, 10)), out);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "Elm runtime error: Json.Encode.encode failed: %s\n", e.what());
         std::abort();
     }
-    HPointer result = allocElmString(str);
+    HPointer result = allocElmString(out);
+    if (out.capacity() > (size_t{64} << 20)) std::string().swap(out);
     return HPtr::fromBits(Export::encode(result));
 }
 
-// Implementation: `value` arrives boxed. A Bool constant, the empty-String constant, a heap Int, a
-// heap Float or a String of any form is wrapped in a new `ENC_*` Custom; any other constant becomes
-// `ENC_NULL`; any other heap value, such as an array or object `Json.Value`, is returned as it is.
+// Implementation: `value` arrives boxed. A String (any form, Empty included) or Bool is already a Value and
+// returns as it is; a heap Int becomes an Int Value and a heap Float a Float Value (NaN null, `jsonFloat`); a
+// heap Char a one-character String. A Json.Encode builder (`list`, `array`, `set`, `object` and `dict` all
+// end in `wrap`) is finished into an array or object. Anything else, a Value or a user value the Debugger
+// passes through, returns unchanged.
 HPtr Elm_Kernel_Json_wrap(HPtr value) {
     uint64_t valueEnc = value.toBits();
-    auto& allocator = Allocator::instance();
-    HPointer h = Export::decode(valueEnc);
-
-    if (isBoolConst(h)) {
-        size_t size = (sizeof(Custom) + sizeof(Unboxable) + 7) & ~7;
-        Custom* enc = static_cast<Custom*>(
-            eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0));
-        enc->header.size = 1;
-        enc->ctor = ENC_BOOL;
-        enc->unboxed = 0;
-        enc->values[0].p = h;
-        return HPtr::fromBits(Export::encode(allocator.wrap(enc)));
-    }
-
-    // `Json.Encode.string ""` arrives as the empty-String constant, which needs no rooting.
-    if (isEmptyString(h)) {
-        size_t size = (sizeof(Custom) + sizeof(Unboxable) + 7) & ~7;
-        Custom* enc = static_cast<Custom*>(
-            eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0));
-        enc->header.size = 1;
-        enc->ctor = ENC_STRING;
-        enc->unboxed = 0;
-        enc->values[0].p = h;
-        return HPtr::fromBits(Export::encode(allocator.wrap(enc)));
-    }
-
-    if (isConstantBits(valueEnc)) {
-        return Elm_Kernel_Json_encodeNull();
-    }
-
+    if (isConstantBits(valueEnc)) return value;
     void* ptr = Export::toPtr(valueEnc);
-    if (!ptr) return Elm_Kernel_Json_encodeNull();
-
+    if (!ptr) return value;
     Header* header = static_cast<Header*>(ptr);
-
-    if (header->tag == Tag_Int) {
-        // Read before the allocation, which may move the box.
-        int64_t intVal = static_cast<ElmInt*>(ptr)->value;
-        size_t size = (sizeof(Custom) + sizeof(Unboxable) + 7) & ~7;
-        Custom* enc = static_cast<Custom*>(
-            eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0));
-        enc->header.size = 1;
-        enc->ctor = ENC_INT;
-        enc->unboxed = 1;
-        enc->values[0].i = intVal;
-        return HPtr::fromBits(Export::encode(allocator.wrap(enc)));
+    switch (header->tag) {
+        case Tag_Int:
+            return HPtr::fromBits(hpBits(makeJsonInt(static_cast<ElmInt*>(ptr)->value)));
+        case Tag_Float:
+            return HPtr::fromBits(hpBits(jsonFloat(static_cast<ElmFloat*>(ptr)->value)));
+        case Tag_Char:
+            return HPtr::fromBits(hpBits(StringOps::fromChar(static_cast<ElmChar*>(ptr)->value)));
+        case Tag_Custom: {
+            const u16 ctor = static_cast<Custom*>(ptr)->ctor;
+            if (ctor == json::kEncArrayCell || ctor == json::kEncArrayEnd)
+                return HPtr::fromBits(hpBits(finishArrayBuilder(Export::decode(valueEnc))));
+            if (ctor == json::kEncObjectCell || ctor == json::kEncObjectEnd)
+                return HPtr::fromBits(hpBits(finishObjectBuilder(Export::decode(valueEnc))));
+            return value;
+        }
+        default:
+            return value;
     }
-
-    if (header->tag == Tag_Float) {
-        // Read before the allocation, which may move the box.
-        double floatVal = static_cast<ElmFloat*>(ptr)->value;
-        size_t size = (sizeof(Custom) + sizeof(Unboxable) + 7) & ~7;
-        Custom* enc = static_cast<Custom*>(
-            eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0));
-        enc->header.size = 1;
-        enc->ctor = ENC_FLOAT;
-        enc->unboxed = 2;  // Float in slot 0
-        enc->values[0].f = floatVal;
-        return HPtr::fromBits(Export::encode(allocator.wrap(enc)));
-    }
-
-    // `isString`, not a test for `Tag_String`: a slice or rope String has another tag.
-    if (isString(ptr)) {
-        size_t size = (sizeof(Custom) + sizeof(Unboxable) + 7) & ~7;
-        uint64_t roots[1];
-        std::memcpy(&roots[0], &h, sizeof(h));
-        Custom* enc = static_cast<Custom*>(
-            eco_alloc_with_roots(Tag_Custom, size, roots, 1, 0x1));
-        std::memcpy(&h, &roots[0], sizeof(h));
-        enc->header.size = 1;
-        enc->ctor = ENC_STRING;
-        enc->unboxed = 0;
-        enc->values[0].p = h;
-        return HPtr::fromBits(Export::encode(allocator.wrap(enc)));
-    }
-
-    return value;
 }
 
-// The `_Int`, `_Float` and `_Char` variants of `Json.wrap` take the number unboxed and build the
-// `ENC_*` Custom straight from it. A Char becomes an `ENC_INT` holding its code point, since JSON has
-// no character type.
+// The `_Int`, `_Float` and `_Char` variants of `Json.wrap` take the value unboxed.
 HPtr Elm_Kernel_Json_wrap_Int(int64_t value) {
-    auto& allocator = Allocator::instance();
-    size_t size = (sizeof(Custom) + sizeof(Unboxable) + 7) & ~7;
-    Custom* enc = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0));
-    enc->header.size = 1;
-    enc->ctor = ENC_INT;
-    enc->unboxed = 1;  // Int in slot 0
-    enc->values[0].i = value;
-    return HPtr::fromBits(Export::encode(allocator.wrap(enc)));
+    return HPtr::fromBits(hpBits(makeJsonInt(value)));
 }
 
 HPtr Elm_Kernel_Json_wrap_Float(double value) {
-    auto& allocator = Allocator::instance();
-    size_t size = (sizeof(Custom) + sizeof(Unboxable) + 7) & ~7;
-    Custom* enc = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0));
-    enc->header.size = 1;
-    enc->ctor = ENC_FLOAT;
-    enc->unboxed = 2;  // Float in slot 0
-    enc->values[0].f = value;
-    return HPtr::fromBits(Export::encode(allocator.wrap(enc)));
+    return HPtr::fromBits(hpBits(jsonFloat(value)));
 }
 
 // Implementation: the code point is the low 32 bits of `value_raw`, as for every Char crossing the
-// kernel ABI (`elm-kernel-cpp/KernelExports`).
+// kernel ABI (`elm-kernel-cpp/KernelExports`); the Value is the one-character String, as JavaScript gives.
 HPtr Elm_Kernel_Json_wrap_Char(uint64_t value_raw) {
-    const uint32_t value = static_cast<uint32_t>(value_raw & 0xFFFFFFFFu);
-    auto& allocator = Allocator::instance();
-    size_t size = (sizeof(Custom) + sizeof(Unboxable) + 7) & ~7;
-    Custom* enc = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0));
-    enc->header.size = 1;
-    enc->ctor = ENC_INT;
-    enc->unboxed = 1;
-    enc->values[0].i = static_cast<int64_t>(value);
-    return HPtr::fromBits(Export::encode(allocator.wrap(enc)));
+    return HPtr::fromBits(hpBits(StringOps::fromChar(static_cast<uint32_t>(value_raw & 0xFFFFFFFFu))));
 }
 
-// Implementation: the result is the null-cons constant for `ENC_NULL`; nothing is allocated.
+// Implementation: JSON null, the null-cons word of `json::kNull`; nothing is allocated.
 HPtr Elm_Kernel_Json_encodeNull() {
-    return HPtr::fromBits(nullConsWordFor(ENC_NULL));
+    return HPtr::fromBits(json::nullWord());
 }
 
+// Implementation: the end of an array builder, a one-field Custom (HEAP_044 forbids zero-field Customs);
+// `wrap` finishes the builder.
 HPtr Elm_Kernel_Json_emptyArray() {
-    size_t size = sizeof(Custom) + sizeof(Unboxable);
-    size = (size + 7) & ~7;
-    Custom* enc = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0));
-    enc->header.size = 1;
-    enc->ctor = ENC_ARRAY;
-    enc->unboxed = 0;
-    enc->values[0].p = listNil();
-    return HPtr::fromBits(Export::encode(Allocator::instance().wrap(enc)));
+    return HPtr::fromBits(hpBits(custom1(json::kEncArrayEnd, boxed(unit()), 0)));
 }
 
 HPtr Elm_Kernel_Json_emptyObject() {
-    size_t size = sizeof(Custom) + sizeof(Unboxable);
-    size = (size + 7) & ~7;
-    Custom* enc = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0));
-    enc->header.size = 1;
-    enc->ctor = ENC_OBJECT;
-    enc->unboxed = 0;
-    enc->values[0].p = listNil();
-    return HPtr::fromBits(Export::encode(Allocator::instance().wrap(enc)));
+    return HPtr::fromBits(hpBits(custom1(json::kEncObjectEnd, boxed(unit()), 0)));
 }
 
-// Implementation: returns a new `ENC_ARRAY` whose list is `func entry` prepended to `array`'s list,
-// so the list is newest first; `elmToJson` reverses it. `array` itself is not changed.
+// Implementation: returns a new array cell `{ func entry, array }`, newest first; `wrap` reverses the chain.
+// `array` itself is not changed.
 HPtr Elm_Kernel_Json_addEntry(HPtr func, HPtr entry, HPtr array) {
-    auto& allocator = Allocator::instance();
-
     HPointer arrayHP = Export::decode(array.toBits());
     HPointer encodedHP;
     {
         StackRootGuard guard(&arrayHP);
         uint64_t args[] = { entry.toBits() };
-        uint64_t encoded = eco_apply_closure(func, args, 1).toBits();
-        encodedHP = Export::decode(encoded);
+        encodedHP = Export::decode(eco_apply_closure(func, args, 1).toBits());
     }
-
-    HPointer newList;
-    {
-        StackRootGuard guard(&arrayHP, &encodedHP);
-        Custom* arr = static_cast<Custom*>(Allocator::resolveFast(arrayHP));
-        HPointer tailHP = arr->values[0].p;
-        StackRootGuard guard2(&tailHP);
-        newList = cons(boxed(encodedHP), tailHP, true);
-    }
-
-    size_t size = sizeof(Custom) + sizeof(Unboxable);
-    size = (size + 7) & ~7;
-    uint64_t roots[1];
-    std::memcpy(&roots[0], &newList, sizeof(newList));
-    Custom* enc = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, roots, 1, 0x1));
-    std::memcpy(&newList, &roots[0], sizeof(newList));
-    enc->header.size = 1;
-    enc->ctor = ENC_ARRAY;
-    enc->unboxed = 0;
-    enc->values[0].p = newList;
-
-    return HPtr::fromBits(Export::encode(allocator.wrap(enc)));
+    return HPtr::fromBits(hpBits(customBoxed(json::kEncArrayCell, {encodedHP, arrayHP})));
 }
 
-// Implementation: returns a new `ENC_OBJECT` whose list is the Tuple2 (`key`, `value`) prepended to
-// `object`'s list, so the list is newest first. `object` itself is not changed.
+// Implementation: returns a new object cell `{ key, value, object }`, newest first. `object` itself is not
+// changed.
 HPtr Elm_Kernel_Json_addField(HPtr key, HPtr value, HPtr object) {
-    auto& allocator = Allocator::instance();
-    HPointer keyHP    = Export::decode(key.toBits());
-    HPointer valueHP  = Export::decode(value.toBits());
-    HPointer objectHP = Export::decode(object.toBits());
-
-    // `keyHP` and `valueHP` are rooted by the allocation itself, `objectHP` by the guard.
-    HPointer tupleHP;
-    {
-        StackRootGuard guardObj(&objectHP);
-        uint64_t roots[2];
-        std::memcpy(&roots[0], &keyHP, sizeof(keyHP));
-        std::memcpy(&roots[1], &valueHP, sizeof(valueHP));
-        Tuple2* tuple = static_cast<Tuple2*>(
-            eco_alloc_with_roots(Tag_Tuple2, sizeof(Tuple2), roots, 2, 0x3));
-        std::memcpy(&keyHP, &roots[0], sizeof(keyHP));
-        std::memcpy(&valueHP, &roots[1], sizeof(valueHP));
-        tuple->header.unboxed = 0;
-        tuple->a.p = keyHP;
-        tuple->b.p = valueHP;
-        tupleHP = allocator.wrap(tuple);
-    }
-
-    HPointer newList;
-    {
-        StackRootGuard guard(&tupleHP, &objectHP);
-        Custom* obj = static_cast<Custom*>(Allocator::resolveFast(objectHP));
-        HPointer tailHP = obj->values[0].p;
-        StackRootGuard guard2(&tailHP);
-        newList = cons(boxed(tupleHP), tailHP, true);
-    }
-
-    size_t size = sizeof(Custom) + sizeof(Unboxable);
-    size = (size + 7) & ~7;
-    uint64_t roots[1];
-    std::memcpy(&roots[0], &newList, sizeof(newList));
-    Custom* enc = static_cast<Custom*>(
-        eco_alloc_with_roots(Tag_Custom, size, roots, 1, 0x1));
-    std::memcpy(&newList, &roots[0], sizeof(newList));
-    enc->header.size = 1;
-    enc->ctor = ENC_OBJECT;
-    enc->unboxed = 0;
-    enc->values[0].p = newList;
-
-    return HPtr::fromBits(Export::encode(allocator.wrap(enc)));
+    return HPtr::fromBits(hpBits(customBoxed(json::kEncObjectCell, {Export::decode(key.toBits()),
+                                                                    Export::decode(value.toBits()),
+                                                                    Export::decode(object.toBits())})));
 }
 
 // Checks the JSON text `jsonText` against the payload descriptor `schema` (see "Payload check" above).
@@ -2732,13 +2440,14 @@ HPtr Elm_Kernel_Json_addField(HPtr key, HPtr value, HPtr object) {
 int eco_json_check_payload(const char* schema, const char* jsonText, char** problem) {
     std::string message;
     try {
-        json v;
+        JsonTape::Document doc;
         std::string parseError;
-        if (!parseJson(jsonText ? std::string(jsonText) : std::string(), v, parseError)) {
+        const char* text = jsonText ? jsonText : "";
+        if (!doc.parse(text, std::strlen(text), parseError)) {
             message = "This is not valid JSON! " + parseError;
         } else {
-            PayloadChecker checker(schema ? schema : "v");
-            if (checker.check(v)) return 1;
+            PayloadChecker checker(doc, schema ? schema : "v");
+            if (checker.check(0)) return 1;
             message = checker.problem();
         }
     } catch (const std::exception& e) {
@@ -2746,6 +2455,35 @@ int eco_json_check_payload(const char* schema, const char* jsonText, char** prob
     }
     if (problem) *problem = ::strdup(message.c_str());
     return 0;
+}
+
+// Runs `decoder` on the `n` bytes of host UTF-8 JSON at `text` (an incoming port payload, a program's
+// flags), as `runOnString` would on the same text as a String, without making that String. A GC point.
+HPtr eco_json_run_on_utf8(HPtr decoder, const char* text, size_t n) {
+    HPointer decoderHP = Export::decode(decoder.toBits());
+    HPointer value = makeJsonNull();
+    std::string parseError;
+    {
+        StackRootGuard guard(&decoderHP);
+        if (!parseUtf8(text, n, value, parseError)) {
+            HPointer textHP = allocStringFromUTF8(std::string(text, n));
+            return HPtr::fromBits(makeFailure("This is not valid JSON! " + parseError, textHP));
+        }
+    }
+    return HPtr::fromBits(rewrapEscapingResult(runDecoder(decoderHP, hpBits(value))));
+}
+
+// Returns the JSON text of the Value `value` (compact, as `Json.Encode.encode 0` writes it) in a malloc'd,
+// nul-terminated buffer the caller frees, and its length in `*len`. Does not allocate on the Elm heap.
+char* eco_json_encode_utf8(HPtr value, size_t* len) {
+    std::string out;
+    JsonWrite::write(value.toBits(), 0, out);
+    char* buf = static_cast<char*>(std::malloc(out.size() + 1));
+    if (!buf) std::abort();
+    std::memcpy(buf, out.data(), out.size());
+    buf[out.size()] = '\0';
+    if (len) *len = out.size();
+    return buf;
 }
 
 } // extern "C"

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 
@@ -14,26 +15,64 @@
 #  error "HeapConfigJson.cpp throws std exceptions: build it without _HAS_EXCEPTIONS=0"
 #endif
 
-#if defined(__clang__)
-#  pragma clang diagnostic push
-#  pragma clang diagnostic ignored "-Wcovered-switch-default"
-#elif defined(__GNUC__)
-#  pragma GCC diagnostic push
-#  pragma GCC diagnostic ignored "-Wcovered-switch-default"
-#endif
-#include "../../../elm-kernel-cpp/vendor/nlohmann/json.hpp"
-#if defined(__clang__)
-#  pragma clang diagnostic pop
-#elif defined(__GNUC__)
-#  pragma GCC diagnostic pop
-#endif
+#include "../../../elm-kernel-cpp/src/json/JsonTape.hpp"
 
 namespace Elm {
 
 namespace {
 
-// The parsed JSON value type, from the vendored nlohmann library.
-using json = nlohmann::json;
+// One value of a parsed file: a node of the tape (elm-kernel-cpp's json/JsonTape.hpp, the lexer
+// `Json.Decode.decodeString` uses), with the few queries the parsers below make.
+class json {
+public:
+    json(const JsonTape::Document* d, uint32_t i) : d_(d), i_(i) {}
+
+    bool is_number_integer() const { return node().type == JsonTape::Type::Int; }
+    bool is_number_unsigned() const { return false; }
+    bool is_number() const {
+        return node().type == JsonTape::Type::Int || node().type == JsonTape::Type::Float;
+    }
+    bool is_string() const { return node().type == JsonTape::Type::String; }
+    bool is_boolean() const { return node().type == JsonTape::Type::Bool; }
+    bool is_object() const { return node().type == JsonTape::Type::Object; }
+
+    template <class T> T get() const;
+
+    // The members of an object, in text order, repeats included.
+    class iterator {
+    public:
+        iterator(const JsonTape::Document* d, uint32_t m) : d_(d), m_(m) {}
+        const std::string& key() const { return d_->at(m_).text; }
+        json operator*() const { return json(d_, d_->at(m_).first); }
+        iterator& operator++() { m_ = d_->at(m_).next; return *this; }
+        bool operator!=(const iterator& o) const { return m_ != o.m_; }
+        bool operator==(const iterator& o) const { return m_ == o.m_; }
+    private:
+        const JsonTape::Document* d_;
+        uint32_t m_;
+    };
+    iterator begin() const { return iterator(d_, node().first); }
+    iterator end() const { return iterator(d_, JsonTape::kNone); }
+    // The last member named `key`, as JSON.parse keeps the last of repeated keys.
+    iterator find(const char* key) const {
+        iterator found = end();
+        for (uint32_t m = node().first; m != JsonTape::kNone; m = d_->at(m).next)
+            if (d_->at(m).text == key) found = iterator(d_, m);
+        return found;
+    }
+
+private:
+    const JsonTape::Node& node() const { return d_->at(i_); }
+    const JsonTape::Document* d_;
+    uint32_t i_;
+};
+
+template <> int64_t json::get<int64_t>() const { return node().integer; }
+template <> bool json::get<bool>() const { return node().boolean; }
+template <> std::string json::get<std::string>() const { return node().text; }
+template <> double json::get<double>() const {
+    return node().type == JsonTape::Type::Int ? static_cast<double>(node().integer) : node().number;
+}
 
 // Returns the byte size `value` gives for `key`, in the forms the header describes: a non-negative JSON integer,
 // or a string of digits with an optional binary unit. Throws `std::invalid_argument` naming `key` for anything
@@ -174,13 +213,14 @@ void applyHeapConfigJsonFile(HeapConfig &cfg, const char *path) {
                                     path + "'");
     }
 
-    json doc;
-    try {
-        in >> doc;
-    } catch (const std::exception &e) {
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    JsonTape::Document tape;
+    std::string error;
+    if (!tape.parse(text.data(), text.size(), error)) {
         throw std::invalid_argument(std::string("HeapConfig: parse error in '") +
-                                    path + "': " + e.what());
+                                    path + "': " + error);
     }
+    const json doc(&tape, 0);
 
     if (!doc.is_object()) {
         throw std::invalid_argument(std::string("HeapConfig: '") + path +

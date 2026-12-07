@@ -7,7 +7,7 @@ This document summarizes the external C++ library dependencies used by the Elm k
 
 | Category | Library | Notes |
 |----------|---------|-------|
-| **JSON** | nlohmann/json 3.11.3 | Header-only, vendored at `vendor/nlohmann/json.hpp` |
+| **JSON** | none (own lexer, `json/JsonLex.hpp`) | nlohmann/json was removed on 2026-12-07 |
 | **Regex** | SRELL 4.140 | Header-only std::regex-like library with ECMAScript syntax, vendored at `vendor/srell.hpp` |
 | **HTTP** | libcurl + OpenSSL | IO runs on the runtime's `HttpService` worker thread (Windows: vendored libcurl with schannel, no OpenSSL) |
 | **Async** | Runtime services | `Scheduler`, `TimerService`, `HttpService` in `runtime/src/platform/` |
@@ -45,7 +45,7 @@ These modules use only the C++ standard library and the Eco runtime:
 
 | Module | Functions | Standard Library | Libraries Used |
 |--------|-----------|------------------|----------------|
-| **Json** | 28 | None | nlohmann/json |
+| **Json** | 28 | None | None |
 | **Bytes** | 26 | `<bit>` (C++20), `<cstring>` | None |
 | **Parser** | 7 | None | None |
 | **Regex** | 6 | None | SRELL |
@@ -70,15 +70,13 @@ These modules use only the C++ standard library and the Eco runtime:
 
 ## Library Details
 
-### 1. nlohmann/json (JSON Processing)
+### 1. JSON (no library)
 
-**Version:** 3.11.3 (vendored)
-**License:** MIT
-**Website:** https://github.com/nlohmann/json
-
-`json/JsonExports.cpp` parses JSON text into `nlohmann::json` and converts it to the heap-resident
-`Json.Value` ADT (and back for encoding). `json/JsonRead.cpp` is a read-only view of the heap forms
-and uses no external library.
+`json/JsonLex.hpp` is the one JSON lexer: `json/JsonExports.cpp` parses into the heap-resident `Json.Value`
+forms with it, `json/JsonTape.hpp` into an off-heap tape (port payload checks, heap config files), and
+`json/JsonWrite.cpp` writes Values as `JSON.stringify` does. nlohmann/json 3.11.3 was vendored until
+2026-12-07 (plans/json-value-native-representation.md). `json/JsonRead.cpp` is a read-only view of the
+heap forms.
 
 ### 2. SRELL (Regular Expressions)
 
@@ -130,7 +128,7 @@ All modules are built as C++20 (`cxx_std_20`). Notable features used:
 
 Each module is a static library (`ElmKernel_<Module>`) defined in `CMakeLists.txt`. Include
 directories are the module sources, `runtime/src` (and `runtime/src/platform` for the
-platform modules) and `vendor/` (nlohmann/json, SRELL). Only `ElmKernel_Http` has external link
+platform modules) and `vendor/` (SRELL). Only `ElmKernel_Http` has external link
 dependencies (libcurl, and OpenSSL off Windows).
 
 ---
@@ -140,7 +138,7 @@ dependencies (libcurl, and OpenSSL off Windows).
 | Category | Modules | Functions | External Deps |
 |----------|---------|-----------|---------------|
 | Core | 9 | 105 | None |
-| Data | 5 | 69 | nlohmann/json, SRELL (both vendored, header-only) |
+| Data | 5 | 69 | SRELL (vendored, header-only) |
 | I/O | 3 | 24 | libcurl + OpenSSL |
 | Browser/DOM | 2 | 45 | None |
 | **Total** | **19** | **243** | |

@@ -3,6 +3,7 @@
 #include "allocator/Allocator.hpp"
 #include "allocator/RuntimeExports.h"
 #include "allocator/StringOps.hpp"
+#include "allocator/JsonMapping.hpp"
 #include "allocator/ValueHash.hpp"
 #include "allocator/ListOps.hpp"
 #include "SeqDict.hpp"
@@ -522,6 +523,14 @@ bool equal(void* a, void* b) {
     return isEqual;
 }
 
+/// Compares two words inside Json.Values that are no Value form (user values passed through `Json.wrap`), as
+/// `==` does.
+static bool jsonOtherEq(uint64_t a, uint64_t b) {
+    if (a == b) return true;
+    if (isConstantBits(a) || isConstantBits(b)) return false;
+    return equal(Allocator::resolveFast(hpFromBits(a)), Allocator::resolveFast(hpFromBits(b)));
+}
+
 /// Returns whether list elements `aSlot` and `bSlot`, of kinds `aKind` and `bKind`, are equal, with
 /// `depth` the nesting depth `eqHelp` bounds and `deferred` the pairs it leaves for `equal`.
 ///
@@ -723,6 +732,13 @@ static bool eqHelp(void* a, void* b, int depth, EqDeferred& deferred) {
             // Two SeqDicts with the same entries in the same order may differ inside (see SeqDict.hpp).
             if (ac->ctor == CTOR_SEQDICT && bc->ctor == CTOR_SEQDICT) {
                 return seqDictEq(ac, bc, depth, deferred);
+            }
+
+            // Two Json.Values compare as JSON, an Int and a Float included, a JSON view as the JSON its typed
+            // value maps to (HEAP_093, runtime JsonMapping.hpp). Builder cells never escape `Json.wrap`.
+            if (json::isJsonCtor(ac->ctor) && json::isJsonCtor(bc->ctor) && ac->ctor <= json::kView &&
+                bc->ctor <= json::kView) {
+                return json::equal(hpBits(allocator.wrap(a)), hpBits(allocator.wrap(b)), &jsonOtherEq);
             }
 
             if (ac->ctor != bc->ctor) return false;

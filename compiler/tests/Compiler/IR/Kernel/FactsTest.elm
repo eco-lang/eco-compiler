@@ -45,11 +45,12 @@ The tests establish:
     `gcLeafEligibleFor` and `droppableFor` of its key agree with
     `gcLeafEligible` and `droppable` of its record, and all three key forms
     (with `hoistableFor`) are False for the unlisted `( "Elm", "Platform", "sendToApp" )`.
-  - Test 7: the table has 98 rows and 98 distinct keys (57, plus the 18 audited
+  - Test 7: the table has 100 rows and 100 distinct keys (57, plus the 18 audited
     `VirtualDom` rows of plans/elm-html-native-kernel.md P8, plus eco/system's two `Bitmap` rows of
     plans/seq-data-structures-performance.md A1, plus eco/system's `FNV.hash` row of
     plans/seqdict-hash-once-per-function.md A2, plus its `FNV.hashed` and `FNV.value` rows of
-    plans/hashed-values-and-hash-consing.md H3, plus its 18 Dynamic rows of plans/dynamic.md).
+    plans/hashed-values-and-hash-consing.md H3, plus its 18 Dynamic rows of plans/dynamic.md, plus its two
+    `JsonAuto` rows of plans/json-value-native-representation.md).
   - Test 8: the kernel prefix is part of the key (SD-16,
     plans/kernel-table-prefix-keys.md). A row is found only under its own
     kernel's prefix, by `lookup` and by `lookupSymbol` alike: `Utils.equal` and
@@ -151,7 +152,7 @@ suite =
                     ]
                     ()
         , Test.test "7. the table has the expected size and no duplicate keys" <|
-            \_ -> Expect.equal ( 98, 98 ) ( List.length KF.rows, List.length (uniqueKeys KF.rows) )
+            \_ -> Expect.equal ( 100, 100 ) ( List.length KF.rows, List.length (uniqueKeys KF.rows) )
         , Test.test "8. the kernel prefix is part of the key (SD-16)" <|
             \_ ->
                 Expect.all
@@ -203,14 +204,15 @@ dedupeSorted xs =
             xs
 
 
-{-| The 27 kernel keys whose rows are expected to be gc-leaf, written out by
+{-| The 28 kernel keys whose rows are expected to be gc-leaf, written out by
 hand rather than computed from the table.
 
 It includes `( "Elm", "Basics", "not" )` and `( "Elm", "Basics", "round" )`. Their rows record
 that `not` returns one of the embedded `True` and `False` constants and that
 `round`'s only export takes and returns unboxed numbers, so neither allocates.
 The two `VirtualDom` URI filters return their argument or the embedded empty
-string, copying it only into C++ memory, so they do not allocate either.
+string, copying it only into C++ memory, so they do not allocate either, and nor does its JSON filter
+since a String is its own `Json.Value` (plans/json-value-native-representation.md).
 eco/system's two `Bitmap` kernels count bits of raw Ints, its `FNV.hash` walks its
 argument without allocating (plans/seqdict-hash-once-per-function.md A2), and its `FNV.value` reads a
 field of a `Hash.Hashed` (plans/hashed-values-and-hash-consing.md H3). Its Dynamic kernels
@@ -247,6 +249,7 @@ stampable =
     , ( "Elm", "Bytes", "decodeFailure" )
     , ( "Elm", "VirtualDom", "noJavaScriptUri" )
     , ( "Elm", "VirtualDom", "noJavaScriptOrHtmlUri" )
+    , ( "Elm", "VirtualDom", "noJavaScriptOrHtmlJson" )
     ]
 
 
@@ -282,6 +285,8 @@ wave3BorrowAdditions =
     , ( "Eco", "Dynamic", "typeName" )
     , ( "Eco", "Dynamic", "unsafeValue" )
     , ( "Eco", "Dynamic", "witnessFor" )
+    , ( "Eco", "JsonAuto", "decoder" )
+    , ( "Eco", "JsonAuto", "fromDynamic" )
     , ( "Eco", "FNV", "hash" )
     , ( "Eco", "FNV", "hashed" )
     , ( "Eco", "FNV", "value" )

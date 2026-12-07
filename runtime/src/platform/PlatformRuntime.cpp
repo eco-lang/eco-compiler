@@ -15,7 +15,7 @@ using namespace Elm::alloc;
 
 // Json kernel entry point (elm-kernel-cpp). Declared here rather than
 // included, so the runtime depends on the kernel only at link time.
-extern "C" HPtr Elm_Kernel_Json_runOnString(HPtr decoder, HPtr jsonString);
+extern "C" HPtr eco_json_run_on_utf8(HPtr decoder, const char* text, size_t n);
 
 namespace Elm::Platform {
 
@@ -738,11 +738,8 @@ HPointer PlatformRuntime::decodeFlags(const std::string& json) {
     HPointer flags = listNil();
     Elm::StackRootGuard guard(&decoder, &flags);
 
-    HPointer jsonStr = allocStringFromUTF8(json);
-    Elm::StackRootGuard strGuard(&jsonStr);
-    HPtr result = Elm_Kernel_Json_runOnString(
-        HPtr::fromBits(encodeHP(decoder)),
-        HPtr::fromBits(encodeHP(jsonStr)));
+    HPtr result = eco_json_run_on_utf8(
+        HPtr::fromBits(encodeHP(decoder)), json.data(), json.size());
     HPointer resultHP = decodeHP(result.toBits());
 
     // Result customs from the Json kernel: ctor 0 = Ok, 1 = Err.

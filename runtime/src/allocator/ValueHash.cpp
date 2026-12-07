@@ -5,7 +5,7 @@
 // with `==`. Its result is in [1, 2^32), because SeqDict reads it 5 bits at a time and 0 is kept free
 // for "not computed".
 //
-// design_docs/theory/runtime/value-hash.md defines it exactly (definition v5). The walk follows
+// design_docs/theory/runtime/value-hash.md defines it exactly (definition v6). The walk follows
 // content, never representation, so that equal values hash alike whatever form they are stored in:
 //   - Int, Float and Char hash their value, whether boxed or unboxed in their container;
 //   - a String is hashed on its own (`stringHash`: CRC32C of its UTF-16 units and its length, whatever
@@ -16,7 +16,10 @@
 //   - a Dict hashes its key-value pairs in key order, as `==` compares Dicts by content, not tree shape;
 //   - a SeqDict hashes its key-value pairs in insertion order, as `==` compares them (SeqDictLayout.hpp);
 //   - a Hashed (eco/system's `Hash.Hashed`, HEAP_089) contributes its stored hash, and its value is not
-//     walked; a Hashed hashed on its own is its stored hash.
+//     walked; a Hashed hashed on its own is its stored hash;
+//   - a Json.Value (HEAP_093) hashes as JSON compares: numbers mathematically (an integral Float as its Int),
+//     arrays by their elements whatever their chunking, objects by the sum of their members' hashes, in any
+//     member order (definition v6).
 //
 // The walk is bounded so that a hash costs O(1) in the size of a large structure: at most `kMaxDepth`
 // levels of nesting, and `kMaxItems` list elements, Dict entries and fields in all. Every String is
@@ -31,6 +34,7 @@
 #include "Allocator.hpp"
 #include "Crc32c.hpp"
 #include "HeapHelpers.hpp"
+#include "JsonMapping.hpp"
 #include "SeqDictLayout.hpp"
 #include "StringOps.hpp"
 
@@ -65,8 +69,16 @@ enum Marker : u32 {
     kInt = 1, kFloat, kChar, kString, kEmpty, kConst, kTuple, kList, kListEnd, kCustom, kRecord,
     kArray, kDict, kSeqDict, kOther, kTag,
     // Appended by definition v5; never renumber the ones above.
-    kBytes = 17, kHashed = 18
+    kBytes = 17, kHashed = 18,
+    // Appended by definition v6 (Json.Value, HEAP_093).
+    kJsonArray = 19, kJsonObject = 20
 };
+
+// The most members of a Json object whose members are hashed (each by its own sub-hasher, the results
+// summed so that member order does not matter); a larger object hashes by its size alone.
+constexpr u32 kJsonObjectMembersHashed = 32;
+// The item budget of each member's sub-hasher: fixed, so a member's hash never depends on its siblings.
+constexpr int kJsonMemberItems = 8;
 
 // MurmurHash3's finalizer: spreads every input bit over every output bit.
 u32 fmix32(u32 h) {
@@ -377,6 +389,83 @@ struct Hasher {
         }
     }
 
+    // A Json.Value node (HEAP_093, definition v6), a plain form or a JSON view's typed contents alike (JSON
+    // views read through the Json.Auto mapping, JsonMapping.hpp), hashed as JSON's instance equality compares:
+    // numbers mathematically (an integral Float within i64, and -0, as that Int); strings by their units, as a
+    // String is; an array by its elements in order, whatever its form; an object by how many members it has
+    // (counted up to 33) and, up to 32 members, the sum of one hash per member, each by a walker of its own with
+    // a fixed budget, so member order changes nothing. Depth and items count JSON levels.
+    void jsonNode(const json::Node& n, int depth) {
+        switch (n.kind) {
+        case json::NodeKind::Null: boxed(hpFromBits(json::nullWord()), depth); return;
+        case json::NodeKind::Bool: boxed(n.boolean ? alloc::elmTrue() : alloc::elmFalse(), depth); return;
+        case json::NodeKind::Int:
+            mix(kInt);
+            mix64(static_cast<u64>(n.integer));
+            return;
+        case json::NodeKind::Float: {
+            i64 asInt;
+            if (n.number == 0.0 || json::floatIsInt(n.number, &asInt)) {
+                mix(kInt);
+                mix64(static_cast<u64>(n.number == 0.0 ? 0 : asInt));
+            } else {
+                floatValue(n.number);
+            }
+            return;
+        }
+        case json::NodeKind::String: {
+            if (n.str.form == json::Str::Form::Word) {
+                boxed(hpFromBits(n.str.word), depth);
+                return;
+            }
+            const size_t len = json::strLength(n.str);
+            if (len == 0) {
+                mix(kEmpty);
+                return;
+            }
+            mix(kString);
+            mix(hashFromRaw(json::strRaw(n.str), static_cast<i64>(len)));
+            return;
+        }
+        case json::NodeKind::Other: boxed(hpFromBits(n.word), depth); return;
+        case json::NodeKind::Array: {
+            if (depth >= kMaxDepth || items <= 0) return;
+            mix(kJsonArray);
+            json::Cursor c(n);
+            json::Node v;
+            while (items > 0 && c.next(nullptr, &v)) {
+                --items;
+                jsonNode(v, depth + 1);
+            }
+            return;
+        }
+        case json::NodeKind::Object: {
+            if (depth >= kMaxDepth || items <= 0) return;
+            json::Cursor c(n);
+            json::Str k;
+            json::Node v;
+            u32 count = 0, sum = 0;
+            while (count <= kJsonObjectMembersHashed && c.next(&k, &v)) {
+                ++count;
+                if (count > kJsonObjectMembersHashed) break;
+                Hasher member;
+                member.items = kJsonMemberItems;
+                json::Node keyNode;
+                keyNode.kind = json::NodeKind::String;
+                keyNode.str = k;
+                member.jsonNode(keyNode, depth + 1);
+                member.jsonNode(v, depth + 1);
+                sum += member.h;
+            }
+            mix(kJsonObject);
+            mix(count);
+            items -= static_cast<int>(count);
+            if (count <= kJsonObjectMembersHashed) mix(sum);
+            return;
+        }
+        }
+    }
+
     void boxed(HPointer p, int depth) {
         // A `Hashed` view (HEAP_091) is a `Hashed` whose hash is its object's slot: hashed as a wrapper is,
         // by the stored hash, before the tag of the word it views is looked at.
@@ -430,6 +519,13 @@ struct Hasher {
                 mix(static_cast<ElmHashed*>(o)->hash);
                 return;
             default: break;
+        }
+        // A Json.Value form or JSON view; a Json.Encode builder cell (which never escapes `Json.wrap`) is hashed as
+        // any Custom.
+        if (hdr->tag == Tag_Custom && json::isJsonCtor(static_cast<Custom*>(o)->ctor) &&
+            static_cast<Custom*>(o)->ctor <= json::kView) {
+            jsonNode(json::nodeOfWord(hpBits(p)), depth);
+            return;
         }
         if (depth >= kMaxDepth || items <= 0) return;
         switch (hdr->tag) {

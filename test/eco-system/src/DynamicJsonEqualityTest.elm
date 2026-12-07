@@ -1,12 +1,11 @@
 module DynamicJsonEqualityTest exposing (main)
 
 {-| A Dynamic holding a `Json.Encode.Value` compares that Value by JSON equality, after the type ids match
-(plans/dynamic.md, decision 2): `from (E.int 1) == from (E.float 1.0)`. Native `==` on Values gets its JSON
-branch with plans/json-value-native-representation.md step 3; until then it compares heap forms.
+(plans/dynamic.md, decision 2): `from (E.int 1) == from (E.float 1.0)`, through native `==`'s JSON branch
+(plans/json-value-native-representation.md step 3, HEAP_093).
 
 -}
 
--- XFAIL-NATIVE: JSON equality on Values arrives with plans/json-value-native-representation.md step 3
 -- CHECK: json inside: True
 -- CHECK: types first: True
 

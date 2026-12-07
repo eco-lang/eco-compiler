@@ -334,6 +334,10 @@ eco_system_module(SeqDictTrie  POSIX
 # Dynamic's kernels (plans/dynamic.md), over the runtime's Dynamic object and type-graph readers.
 eco_system_module(Dynamic      POSIX
     src/eco-system/Dynamic/DynamicExports.cpp)
+# Json.Auto's kernels (plans/json-value-native-representation.md), over the runtime's Json.Auto mapping;
+# elm/json's interpreter (ElmKernel_Json) runs the decoder node.
+eco_system_module(JsonAuto     POSIX
+    src/eco-system/JsonAuto/JsonAutoExports.cpp)
 foreach(mod FNV SeqDictTrie)
     target_include_directories(EcoSystem_${mod} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../elm-kernel-cpp/src)
 endforeach()

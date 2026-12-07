@@ -7,7 +7,7 @@ project(elm-kernel LANGUAGES CXX)
 # Runtime include directory (for allocator headers)
 set(RUNTIME_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../runtime/src)
 
-# Vendor include directory (for nlohmann/json, SRELL)
+# Vendor include directory (for SRELL)
 set(VENDOR_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor)
 
 # libcurl + OpenSSL are hard dependencies of the HTTP module.
@@ -173,6 +173,7 @@ target_link_libraries(ElmKernel_VirtualDom PUBLIC ElmKernel_Json)
 add_library(ElmKernel_Json STATIC
     src/json/JsonExports.cpp
     src/json/JsonRead.cpp
+    src/json/JsonWrite.cpp
 )
 target_include_directories(ElmKernel_Json PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src

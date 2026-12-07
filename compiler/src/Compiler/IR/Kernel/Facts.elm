@@ -656,6 +656,27 @@ rows =
             , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:404-410 (eco_value_to_string_typed, runtime/src/allocator/RuntimeExports.cpp)"
         }
       )
+    , ( ( "Eco", "JsonAuto", "fromDynamic" )
+        -- Json.Auto.encode: the Value of the Dynamic's value at its type, which
+        -- may be the payload itself (a Json.Value) or a view holding it, so the
+        -- result aliases the argument (plans/json-value-native-representation.md).
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , resultAliases = [ 0 ]
+            , gcAlloc = GcUnbounded
+            , cppAlloc = True
+            , evidence = "system-kernel-cpp/src/eco-system/JsonAuto/JsonAutoExports.cpp:Eco_Kernel_JsonAuto_fromDynamic (json::fromTyped, runtime/src/allocator/JsonMapping.cpp: the payload's own Value word, one scalar Custom or String, one JSON view Custom over the payload, or the sentinel object: two Strings, two ElmArrays and three Customs, its text kept in a per-thread C++ cache)"
+        }
+      )
+    , ( ( "Eco", "JsonAuto", "decoder" )
+        -- Json.Auto.decoder: one decoder node holding the type id, which elm/json's
+        -- interpreter runs.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcFixed 1
+            , evidence = "system-kernel-cpp/src/eco-system/JsonAuto/JsonAutoExports.cpp:Eco_Kernel_JsonAuto_decoder (one custom1 of ctor json::kDecAuto with the unboxed id)"
+        }
+      )
     , ( ( "Eco", "Dynamic", "typeKind" )
         -- A type's kind code.
       , { auditedPure
@@ -890,18 +911,20 @@ rows =
         }
       )
     , ( ( "Elm", "Json", "wrap" )
-        -- POwned with resultAliases = [ 0 ]: some branches store the argument
-        -- in the new value, and the last returns the argument itself.
+        -- POwned with resultAliases = [ 0 ]: a String, Bool or Value returns
+        -- as itself, and a finished builder holds the values its cells held.
+        -- Finishing a builder allocates in proportion to its size, and an
+        -- object's member order is worked out in C++ containers.
       , { auditedPure
             | params = [ POwned ]
             , resultAliases = [ 0 ]
-            , gcAlloc = GcFixed 1
-            , cppAlloc = False
+            , gcAlloc = GcUnbounded
+            , cppAlloc = True
 
             -- Typed variants serve unboxed arguments, and every variant returns
             -- a boxed value, so only the result is guarded.
             , devirt = DevirtAt 1 (ShapeNoUnboxedScalarAt [ -1 ])
-            , evidence = "elm-kernel-cpp/src/json/JsonExports.cpp:Elm_Kernel_Json_wrap (ENC_BOOL/ENC_STRING/ENC_FLOAT branches each allocate ONE Tag_Custom; string branch stores the arg at values[0].p; final branch returns the arg unchanged). Grep over the whole body: zero eco_apply, zero statics, zero globals"
+            , evidence = "elm-kernel-cpp/src/json/JsonExports.cpp:Elm_Kernel_Json_wrap (constants, Strings, Bools and Values return the arg unchanged; a heap Int/Float/Char allocates ONE Custom or String; a builder cell chain is finished by finishArrayBuilder/finishObjectBuilder: RootedSlots + std::vector/unordered_map for member order, one ElmArray per chunk and one Custom per form, sized by the chain). Grep over the whole body: zero eco_apply, zero statics, zero globals"
         }
       )
     , ( ( "Elm", "List", "cons" )
@@ -1350,9 +1373,9 @@ rows =
       )
     , ( ( "Elm", "VirtualDom", "noJavaScriptOrHtmlJson" )
       , { auditedPure
-            | gcAlloc = GcFixed 1
+            | gcAlloc = GcNone
             , cppAlloc = True -- copies the string into a std::u16string first (R3)
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noJavaScriptOrHtmlJson (JsonRead::jsToString (no Eco allocation, recursion capped at 256) then the argument, or ONE Elm_Kernel_Json_wrap of the empty-string constant (one Tag_Custom ENC_STRING))"
+            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noJavaScriptOrHtmlJson (JsonRead::jsToString (no Eco allocation, recursion capped at 256) then the argument, or Elm_Kernel_Json_wrap of the empty-string constant, which returns that constant: a String is its own Value, HEAP_093)"
         }
       )
     ]

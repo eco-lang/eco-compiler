@@ -1,6 +1,7 @@
 ---
-status: not-started
+status: partial
 updated: 2026-12-07
+remaining: "Steps 0-6 implemented and tested (targeted suites, elm-tests, eco-system E2E); owed: the full gate (corpus, self-compile, bootstrap) and the ECO_HEAP_VALIDATE run, both on the user's go. Step 7 (optional) not started; the Json.Auto text decoder is 1.8x a handwritten one (ja-decode-text), its first candidate."
 ---
 
 # Native JSON: one Value representation, our own parser and writer, and Json.Auto
@@ -734,3 +735,46 @@ After the Dynamic plan was lowered against the code (2026-12-07): step 5 needs D
 passes the witness's Int id through `Dynamic.Internal`; the Json.Auto C++ kernel moves into elm-kernel-cpp
 (eco/system libraries can't link it); `encode` writes the sentinel for functions too (`Dynamic.from` accepts every
 type), while `decoder` at a function-bearing type stays a compile error.
+
+## Implementation notes (2026-12-07)
+
+Steps 0-6 are in the tree. Where the code differs from the text above, and why:
+
+- **Order.** Step 1's intermediate converter was skipped: the parser, writer and builders went straight to the
+  step 3 forms, so `JsonCtors.hpp` became `runtime/src/allocator/JsonValue.hpp` (the forms, readers, the id table
+  `json::kInt` 0xFFF0 ... `json::kEncObjectEnd` 0xFFF9, and `json::kDecAuto` 23). It is in the runtime, not
+  elm-kernel-cpp, because `ValueHash.cpp` reads it.
+- **The Json.Auto kernel lives in eco/system** (`system-kernel-cpp/src/eco-system/JsonAuto/`, an ordinary
+  `eco_system_module`), not in elm-kernel-cpp as step 5.6 said: an `Eco_Kernel_JsonAuto_` symbol defined under
+  elm-kernel-cpp/src makes `check-kernel-homes.sh` see the `JsonAuto` home twice. Instead the mapping and the Value
+  constructors moved to the runtime (`allocator/JsonMapping.hpp/.cpp`: `makeInt`, `makeFloat` (NaN null),
+  `buildArrayForm`, `buildObjectForm`, `makeView`, `fromTyped`, `expandView`, the `Node`/`Cursor` readers and
+  `json::equal`), which the eco/system kernel, elm/json's kernel, `Utils.cpp` and `ValueHash.cpp` all reach. The
+  kernel exports are then two lines each. `tg::appendTypeName` moved from DynamicExports.cpp into TypeGraph.cpp
+  for the sentinel's type text.
+- **JsonMapping.hpp replaces JsonTyped.cpp** (step 6): one file holds the whole mapping; `jsonEq` is
+  `json::equal` there, used by `Utils.cpp`'s eqHelp for Customs with ctors 0xFFF0-0xFFF5 (builder cells never
+  reach it).
+- **Hash v6** (design_docs/theory/runtime/value-hash.md): an object mixes its member count up to 33 and, up to
+  32 members, the sum of per-member sub-hashes (budget 8); the count is capped so a huge Dict view costs O(1),
+  which the "charge min(n, 256)" of the Equality section did not give. Views and plain Values hash through the
+  same `Hasher::jsonNode`, so they agree by construction.
+- **The Json.Auto decoder's fallback** reads its input into an off-heap `JsonTape` (through the mapping's nodes
+  for a Value, or straight from the text when `decodeString` runs a Json.Auto decoder) and builds the type from
+  the tape with `dyn::Builder`; the tape holds no heap words, so the builder's allocations move nothing it reads.
+  A missing record field of a `Maybe` type decodes as `Nothing` (aeson's rule); any other missing field fails.
+  Decoding null at `Float` gives NaN (the inverse of the NaN rule).
+- **`Encode.object` drops a `__proto__` field**, as JavaScript's `object[key] = value` assigns it to the prototype
+  (recorded from node, `JsonValueFormsTest`); the parser keeps one, as `JSON.parse` does.
+- **nlohmann is removed**: `vendor/nlohmann` deleted, the payload check and heap config files read a `JsonTape`
+  (HeapConfigJson.cpp keeps its API through a small adapter), ports and flags use `eco_json_run_on_utf8` and
+  `eco_json_encode_utf8`.
+
+Tests: `test/kernel/JsonKernelTest.cpp` J1-J9 (round trips and error cases against node, equality and hash, builders
+and `wrap`, decoding, the tape, GC pressure, the JSONTestSuite corpus (`test/json-test-suite/`, all 318 files as
+node answers), JSON views on the fixture graph under GC pressure); `test/elm-conformance/src/JsonValue{Equality,Forms}Test.elm`
+(recorded from node); `test/eco-divergence/src/JsonValueEqualityDivergenceTest.elm`;
+`test/eco-system/src/JsonAuto{RoundTrip,Equality}Test.elm` (native and JS, the step 6.7 table and a 200-value
+property check). `DynamicJsonEqualityTest`'s XFAIL-NATIVE pin is removed (it passes).
+
+Invariants: HEAP_093 (the Value forms), HEAP_094 (JSON views); HEAP_046's text updated.

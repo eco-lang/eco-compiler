@@ -200,6 +200,7 @@ add_executable(test
         kernel/UtilsAppendEqualityTest.cpp
         kernel/UtilsCompareTest.cpp
         kernel/VirtualDomKernelTest.cpp
+        kernel/JsonKernelTest.cpp
         platform/PlatformServicesTest.cpp
         platform/SpawnTest.cpp
         platform/SchedulerPidTest.cpp

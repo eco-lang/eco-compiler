@@ -42,6 +42,7 @@ import JsonDecoders
 import JsonDict
 import JsonEncode
 import JsonParser
+import JsonPhases
 import JsonShapes
 import KNucleotide
 import KernelCallbacks
@@ -440,6 +441,33 @@ bench name =
 
         "dc-json-array-dict" ->
             Just DirectCallKernels.benchJsonArrayDict
+
+        "jp-coord-build" ->
+            Just JsonPhases.coordBuild
+
+        "jp-coord-encode" ->
+            Just JsonPhases.coordEncode
+
+        "jp-coord-parse" ->
+            Just JsonPhases.coordParse
+
+        "jp-coord-decode" ->
+            Just JsonPhases.coordDecode
+
+        "jp-coord-decode-value" ->
+            Just JsonPhases.coordDecodeValue
+
+        "jr-rows-parse" ->
+            Just JsonPhases.rowsParse
+
+        "jr-rows-decode" ->
+            Just JsonPhases.rowsDecode
+
+        "jr-rows-decode-value" ->
+            Just JsonPhases.rowsDecodeValue
+
+        "jr-rows-field" ->
+            Just JsonPhases.rowsField
 
         "array-foldr-int" ->
             Just ArrayCallbacks.benchFoldrInt
