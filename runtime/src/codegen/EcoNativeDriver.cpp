@@ -105,7 +105,7 @@ OwningOpRef<ModuleOp> loadMLIRFromSourceMgr(MLIRContext &context,
 // treat the module as a closed world rooted at `main` and
 // `__eco_init_globals`, and asks for MLIR reachability.
 int runPipeline(ModuleOp module, eco::LoweringStats *stats,
-                bool capClosedWorld) {
+                bool capClosedWorld, bool fastLower) {
     PassManager pm(module->getName());
 
     // applyPassManagerCLOptions is not called: the pass-manager command-line
@@ -128,6 +128,7 @@ int runPipeline(ModuleOp module, eco::LoweringStats *stats,
     if (capClosedWorld)
         pipeOpts.capRoots = {"main", "__eco_init_globals"};
     pipeOpts.reachability = capClosedWorld;
+    pipeOpts.fastLower = fastLower;
     eco::buildEcoToLLVMPipeline(pm, pipeOpts);
 
     if (failed(pm.run(module)))
@@ -199,7 +200,8 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
         const bool capClosedWorld = !pathEndsWith(outputPath, ".o") &&
                                     !pathEndsWith(outputPath, ".so") &&
                                     !pathEndsWith(outputPath, ".node");
-        if (runPipeline(*module, opts.stats, capClosedWorld) != 0)
+        if (runPipeline(*module, opts.stats, capClosedWorld,
+                        opts.optLevel == 0) != 0)
             return 1;
     }
 
