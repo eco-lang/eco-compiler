@@ -557,8 +557,8 @@ unsigned mlirSplitPartitionCount(ModuleOp module, const EcoBackendJob &job) {
     if (envZero("ECO_MLIR_SPLIT"))
         return 1;
     if (job.kind != BackendKind::EmitObjectFile || job.rs4gcAfterOpt ||
-        job.optLevel == llvm::CodeGenOptLevel::None ||
-        (job.parallelOpt != ParallelOpt::Cgu &&
+        (job.optLevel != llvm::CodeGenOptLevel::None &&
+         job.parallelOpt != ParallelOpt::Cgu &&
          job.parallelOpt != ParallelOpt::Dev) ||
         !module.getContext()->isMultithreadingEnabled())
         return 1;
@@ -585,10 +585,12 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
         if (base.stats)
             s = std::make_unique<LoweringStats::Scope>(
                 *base.stats, "  EcoSplit build (parallel clone)");
+        const bool cguOpt = base.optLevel != llvm::CodeGenOptLevel::None &&
+                            base.parallelOpt == ParallelOpt::Cgu;
         auto planOr = buildPartitions(
             module, N, imports,
-            base.parallelOpt == ParallelOpt::Cgu ? importLeafMaxOps() : 0,
-            base.parallelOpt == ParallelOpt::Cgu ? soloInlineThreshold() : 0);
+            cguOpt ? importLeafMaxOps() : 0,
+            cguOpt ? soloInlineThreshold() : 0);
         if (!planOr)
             return planOr.takeError();
         plan = std::move(*planOr);
