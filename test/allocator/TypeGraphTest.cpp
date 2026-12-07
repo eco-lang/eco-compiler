@@ -127,8 +127,12 @@ struct Common {
         tListMaybeInt = fg.list(tMaybeInt);
         tTree = fg.reserve();
         fg.customAt(tTree, "Main.Tree", {{"Leaf", 0, {}}, {"Node", 1, {tTree, tInt, tTree}}});
+        // type U = P Int Int | R String Int | S, a tagged union with boxed constructors at index 0 and 1.
+        tTaggedBoxed = fg.custom("Main.U", {{"P", 0, {tInt, tInt}}, {"R", 1, {tString, tInt}}, {"S", 2, {}}},
+                                 EcoTypeKind::Tagged);
+        tListTagged = fg.list(tTagged);
     }
-    uint32_t tListMaybeInt, tTree;
+    uint32_t tListMaybeInt, tTree, tTaggedBoxed, tListTagged;
 };
 
 void test_walker_record_and_custom() {
@@ -510,12 +514,98 @@ void test_builder() {
         dyn::Builder u;
         TEST_ASSERT(!u.beginCtor(c.tShape, "Triangle"));
         dyn::Builder o;
-        TEST_ASSERT(!o.beginCtor(c.tTagged, "B"));  // an optimised representation
+        TEST_ASSERT(!o.beginCtor(c.tTagged, "C"));  // no such constructor
         dyn::Builder f;
         HPointer none;
         TEST_ASSERT(!f.finish(&none));
         TEST_ASSERT(f.beginList(c.tListInt) && !f.finish(&none));
     }
+}
+
+// The builder builds the optimised forms exactly as the walker reads them (plans/json-value-native-representation.md
+// step 7.2): an erased wrapper as its field, a nullable type's null word and bare value, a tagged union's words.
+void test_builder_optimised_forms() {
+    Allocator& a = initAllocator(pressureHeapConfig());
+    Common c;
+    ScopedGraph scope(c.fg.finish());
+    auto build = [](auto&& steps) {
+        dyn::Builder b;
+        TEST_ASSERT(steps(b));
+        HPointer v;
+        TEST_ASSERT(b.finish(&v));
+        return v;
+    };
+
+    // { a : String, q : Q } with Q erased: q is an unboxed Float, as the walker test's hand-built record.
+    HPointer rec = build([&](dyn::Builder& b) {
+        return b.beginRecord(c.tRecQ) && b.selectField("q") && b.beginCtor(c.tQ, "Q") && b.putFloat(2.5) && b.end() &&
+               (a.minorGC(), true) && b.selectField("a") && b.putString(str("x")) && b.end();
+    });
+    StackRootGuard recRoot(&rec);
+    TEST_ASSERT(toStringTyped(rec, c.tRecQ) == "{ a = \"x\", q = Q 2.5 }");
+    std::vector<Unboxable> vals(2);
+    vals[0].f = 2.5;
+    vals[1].p = str("x");
+    HPointer handMade = alloc::record(vals, std::vector<u8>{2, 0});
+    TEST_ASSERT(equal(rec, handMade));
+    // A Q on its own is its Float, boxed by `finish`.
+    HPointer q = build([&](dyn::Builder& b) { return b.beginCtor(c.tQ, "Q") && b.putFloat(1.5) && b.end(); });
+    TEST_ASSERT(static_cast<ElmFloat*>(Allocator::instance().resolve(q))->value == 1.5);
+
+    // A nullable Maybe String: Nothing is the null word, Just "t" the String itself.
+    HPointer nothingN = build([&](dyn::Builder& b) { return b.beginCtor(c.tNullable, "Nothing"); });
+    TEST_ASSERT(hpBits(nothingN) == hpBits(alloc::nothing()));
+    HPointer justN = build([&](dyn::Builder& b) { return b.beginCtor(c.tNullable, "Just") && b.putString(str("t")) && b.end(); });
+    TEST_ASSERT(alloc::isString(Allocator::instance().resolve(justN)) && strOf(hpBits(justN)) == "t");
+    {
+        dyn::Builder b;  // the value constructor's argument must be boxed
+        TEST_ASSERT(b.beginCtor(c.tNullable, "Just") && b.putInt(1) && !b.end());
+    }
+
+    // A tagged union with a bare constructor: B is the null-cons word 0, A "s" the String's word tagged with 1.
+    HPointer bWord = build([&](dyn::Builder& b) { return b.beginCtor(c.tTagged, "B"); });
+    TEST_ASSERT(hpBits(bWord) == nullConsWordFor(0));
+    HPointer aWord = build([&](dyn::Builder& b) { return b.beginCtor(c.tTagged, "A") && b.putString(str("s")) && b.end(); });
+    TEST_ASSERT(wordTag(hpBits(aWord)) == 1);
+    tg::View av = tg::view(tg::Slot{hpBits(aWord), 0, c.tTagged});
+    TEST_ASSERT(av.form == tg::Form::Ctor && std::string(av.ctorName) == "A" && strOf(tg::child(av, 0).bits) == "s");
+
+    // Boxed constructors: P (index 0) untagged, R (index 1) tagged, S the null-cons word 2.
+    HPointer p = build([&](dyn::Builder& b) { return b.beginCtor(c.tTaggedBoxed, "P") && b.putInt(1) && b.putInt(2) && b.end(); });
+    TEST_ASSERT(wordTag(hpBits(p)) == 0);
+    tg::View pv = tg::view(tg::Slot{hpBits(p), 0, c.tTaggedBoxed});
+    TEST_ASSERT(pv.form == tg::Form::Ctor && std::string(pv.ctorName) == "P" && static_cast<i64>(tg::child(pv, 1).bits) == 2);
+    HPointer r = build([&](dyn::Builder& b) {
+        return b.beginCtor(c.tTaggedBoxed, "R") && b.putString(str("r")) && (a.minorGC(), true) && b.putInt(7) && b.end();
+    });
+    TEST_ASSERT(wordTag(hpBits(r)) == 1);
+    tg::View rv = tg::view(tg::Slot{hpBits(r), 0, c.tTaggedBoxed});
+    TEST_ASSERT(rv.form == tg::Form::Ctor && std::string(rv.ctorName) == "R" && strOf(tg::child(rv, 0).bits) == "r" &&
+                static_cast<i64>(tg::child(rv, 1).bits) == 7);
+    HPointer sWord = build([&](dyn::Builder& b) { return b.beginCtor(c.tTaggedBoxed, "S"); });
+    TEST_ASSERT(hpBits(sWord) == nullConsWordFor(2));
+
+    // Nested: a list of tagged values, with collections between the parts.
+    HPointer list = build([&](dyn::Builder& b) {
+        bool ok = b.beginList(c.tListTagged);
+        for (int i = 0; i < 2000 && ok; ++i) {
+            ok = i % 2 ? b.beginCtor(c.tTagged, "B")
+                       : (b.beginCtor(c.tTagged, "A") && b.putString(str(std::to_string(i).c_str())) && b.end());
+            if (i % 500 == 0) a.minorGC();
+        }
+        return ok && b.end();
+    });
+    tg::View lv = tg::view(tg::Slot{hpBits(list), 0, c.tListTagged});
+    tg::ListCursor lc(lv);
+    tg::Slot e;
+    int i = 0;
+    while (lc.next(e)) {
+        tg::View ev = tg::view(e);
+        TEST_ASSERT(std::string(ev.ctorName) == (i % 2 ? "B" : "A"));
+        if (i % 2 == 0) TEST_ASSERT(strOf(tg::child(ev, 0).bits) == std::to_string(i));
+        ++i;
+    }
+    TEST_ASSERT(i == 2000);
 }
 
 // The Strings of an Elm List of Strings.
@@ -606,6 +696,8 @@ void registerTypeGraphTests(Testing::TestSuite& suite) {
                                 test_walker_record_and_custom));
     suite.add(Testing::TestCase("TypeGraph walker reads erased wrappers, tagged unions and nullable types",
                                 test_walker_optimised_forms));
+    suite.add(Testing::UnitTest("TypeGraph: the builder builds erased, nullable and tagged forms as the walker reads them",
+                                test_builder_optimised_forms));
     suite.add(Testing::TestCase("TypeGraph cursors walk Lists, Arrays and Dicts the runtime builds",
                                 test_cursors_and_builders));
     suite.add(Testing::TestCase("compareComparable orders Int, Float, String, List and tuples as Elm does",

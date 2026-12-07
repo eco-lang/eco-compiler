@@ -430,9 +430,10 @@ Template: `system-kernel-cpp/src/Hash.elm` (annotated wrappers over `Eco.Kernel.
    - `kernelUse`, following `FNV.hashed`/`value` (:341-343), which build or read an object and only move the `a`:
      `from`, `unsafeValue`, `typeIdOf`, `children`, `childAt`, `fieldIndex`, `ctorNameOf`, `toString` are
      `Inspects [ ( "eco/system:Dynamic.Internal", "Dynamic" ) ]`; the Int-only type readers need no entry (their
-     signatures mention only builtins; confirm with `check-kernel-opaque.py`). `witnessFor` stays unlisted on
-     purpose: it closes deny-all and pins every witnessed type, nested types included, to its plain heap form,
-     which is all the builder (step 6) builds.
+     signatures mention only builtins; confirm with `check-kernel-opaque.py`). `witnessFor` was unlisted
+     at first, which closed deny-all and pinned every witnessed type to its plain heap form; since
+     plans/json-value-native-representation.md step 7.2 it is listed (`Inspects` its `Witness`), and the builder
+     builds the optimised forms.
    - Rows in `design_docs/elm_kernel_functions.csv` in the format of :21-23.
 8. Facts (`compiler/src/Compiler/IR/Kernel/Facts.elm`, copy the FNV rows :536-566): `from` (`params =
    [POwned]`, `GcFixed 1`), `witnessFor` (`[PBorrowed]`, `GcFixed 1`), `unsafeValue` (`[PBorrowed]`,
@@ -599,8 +600,9 @@ private:
    | Set | its Dict with unit values, then the plain wrapper `alloc::custom1(0, dict, 0)`, or the Dict itself when the table marks Set as a Wrapper (`builtinOf == Set` with kind Wrapper) |
    | `Json.Value` / `Dynamic` field | stored as given, kind 0 |
 
-   Any other Wrapper, Nullable or Tagged kind is an assertion failure: `witnessFor` pins every type the builder
-   is used for.
+   Wrapper, Nullable and Tagged kinds were refused at first (`witnessFor` pinned every type the builder was used
+   for); plans/json-value-native-representation.md step 7.2 added them: an erased Wrapper is its field (with the
+   field's kind), a Nullable type's null word and bare value, a Tagged type's tagged words (HEAP_086).
 2. GC: build bottom-up and never write into a published object; each helper roots its own arguments when they
    are read from the stack immediately before the call; one root record for the whole build
    (`check-root-bounded.py`; the root range stack holds 65,536 records, RootSet.hpp:110). Allocation failure aborts

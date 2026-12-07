@@ -53,6 +53,8 @@
 #include <algorithm>
 #include <deque>
 #include <memory>
+#include <optional>
+#include <string_view>
 #include <unordered_map>
 
 using namespace Elm;
@@ -192,7 +194,7 @@ static bool isOk(uint64_t result) {
 // layout compiled code reads for `Result Error Int` and the like (HEAP_046), so a result can leave the
 // decoder as it is (G3, plans/eco-span-02-canonical-kinds.md). A boxed `v` is rooted across the allocation.
 static uint64_t makeOkKinded(Unboxable v, u8 kind) {
-    return Export::encode(alloc::custom(0, { v }, static_cast<u64>(kind & 0x3)));
+    return Export::encode(alloc::custom1(0, v, static_cast<u8>(kind & 0x3)));
 }
 
 // Writes the payload of `result`, which must be an `Ok` as built by `makeOk` or `makeOkKinded`, to `v`,
@@ -448,8 +450,24 @@ public:
             vals.truncate(o.vals + m);
             for (size_t j = 0; j < m; ++j) idBuf[j] = ids[keyFrom[j]];
         }
-        for (size_t j = 0; j < m; ++j) vals.push(keyStrs[idBuf[j]]);
-        HPointer obj = buildObjectForm(vals, o.vals, m);
+        // Objects of one parse with the same final keys share one keys array form (step 7.1.1), which nothing
+        // writes after it is made; a candidate is accepted on its id sequence, never on a word.
+        const uint64_t h = hashIds(idBuf.data(), m);
+        const int32_t shape = findShape(h, m);
+        HPointer obj;
+        if (shape >= 0) {
+            HPointer values = buildArrayForm(vals, o.vals, m);
+            obj = json::buildObjectFormWithKeys(shapeKeys_[static_cast<size_t>(shape)], values);
+        } else {
+            for (size_t j = 0; j < m; ++j) vals.push(keyStrs[idBuf[j]]);
+            obj = buildObjectForm(vals, o.vals, m);
+            if (shapeIds_.size() < kMaxShapes) {
+                const auto* c = static_cast<const Custom*>(Allocator::resolveFast(obj));
+                shapeKeys_.push(c->values[0].p);
+                shapeIds_.emplace_back(idBuf.begin(), idBuf.begin() + static_cast<std::ptrdiff_t>(m));
+                shapeByHash_[h].push_back(static_cast<uint32_t>(shapeIds_.size() - 1));
+            }
+        }
         vals.truncate(o.vals);
         vals.push(obj);
         memberKeys.resize(o.keys);
@@ -467,6 +485,29 @@ private:
     std::vector<uint64_t> keyIndex;    // intern id -> its array index, or json::kNoIndex
     std::vector<uint64_t> keySeen;     // intern id -> the `stamp` of the last object that held it
     uint64_t stamp = 0;
+    // Shapes (step 7.1.1): each recorded keys array form, its intern-id sequence, and the shapes by the
+    // sequence's hash. At most `kMaxShapes` are recorded, so a document of all-distinct objects costs no more.
+    static constexpr size_t kMaxShapes = 4096;
+    RootedSlots shapeKeys_{16};
+    std::vector<std::vector<uint32_t>> shapeIds_;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> shapeByHash_;
+
+    static uint64_t hashIds(const uint32_t* ids, size_t m) {
+        uint64_t h = 1469598103934665603ull;
+        for (size_t i = 0; i < m; ++i) h = (h ^ ids[i]) * 1099511628211ull;
+        return h ^ m;
+    }
+
+    // The shape whose id sequence is `idBuf[0, m)`, or -1.
+    int32_t findShape(uint64_t h, size_t m) const {
+        auto it = shapeByHash_.find(h);
+        if (it == shapeByHash_.end()) return -1;
+        for (uint32_t k : it->second) {
+            const auto& ids = shapeIds_[k];
+            if (ids.size() == m && std::equal(ids.begin(), ids.end(), idBuf.begin())) return static_cast<int32_t>(k);
+        }
+        return -1;
+    }
     // The intern table: open addressing over (hash, id); each id's units are in `arena`.
     struct Entry {
         uint64_t hash;
@@ -496,15 +537,22 @@ private:
         return true;
     }
 
+    // Finds the units `u` in the intern table: their id, or UINT32_MAX with `*slot` the free entry for them.
     template <class Unit>
-    uint32_t internUnits(const Unit* u, size_t n, const JsonLex::Str& s) {
-        const uint64_t h = hashUnits(u, n);
-        size_t mask = table.size() - 1;
+    uint32_t probe(const Unit* u, size_t n, uint64_t h, size_t* slot) const {
+        const size_t mask = table.size() - 1;
         size_t at = h & mask;
         while (table[at].id != UINT32_MAX) {
             if (table[at].hash == h && sameUnits(table[at].id, u, n)) return table[at].id;
             at = (at + 1) & mask;
         }
+        *slot = at;
+        return UINT32_MAX;
+    }
+
+    // Records the units `u` as a new key at the free entry `at`, its String still to be pushed on `keyStrs`.
+    template <class Unit>
+    uint32_t insert(const Unit* u, size_t n, uint64_t h, size_t at) {
         const uint32_t id = static_cast<uint32_t>(spans.size());
         spans.emplace_back(static_cast<uint32_t>(arena.size()), static_cast<uint32_t>(n));
         for (size_t i = 0; i < n; ++i) arena.push_back(static_cast<uint16_t>(u[i]));
@@ -512,10 +560,44 @@ private:
         keyIndex.push_back(json::arrayIndexOf(u, n, index) ? index : json::kNoIndex);
         keySeen.push_back(0);
         table[at] = Entry{h, id};
+        return id;
+    }
+
+    template <class Unit>
+    uint32_t internUnits(const Unit* u, size_t n, const JsonLex::Str& s) {
+        const uint64_t h = hashUnits(u, n);
+        size_t at = 0;
+        const uint32_t found = probe(u, n, h, &at);
+        if (found != UINT32_MAX) return found;
+        const uint32_t id = insert(u, n, h, at);
         keyStrs.push(makeString(s));
         if (spans.size() * 2 > table.size()) rehash();
         return id;
     }
+
+public:
+    // Interns the String `name` (any form) as the key String of its text, so that a key of the same text is that
+    // very object (step 7.1.2: a decoder's field names, so `field` matches by its `a == b` test). A name already
+    // interned is skipped. Allocates nothing on the Elm heap: `name` must be current.
+    void seed(HPointer name) {
+        std::u16string u;
+        if (void* p = json::stringObj(hpBits(name))) {
+            StringOps::forEachSegmentEx(
+                p, [&](const u16* x, size_t k) { u.append(reinterpret_cast<const char16_t*>(x), k); },
+                [&](const u8* b, size_t k) {
+                    for (size_t i = 0; i < k; ++i) u.push_back(static_cast<char16_t>(b[i]));
+                });
+        }
+        const auto* units = reinterpret_cast<const uint16_t*>(u.data());
+        const uint64_t h = hashUnits(units, u.size());
+        size_t at = 0;
+        if (probe(units, u.size(), h, &at) != UINT32_MAX) return;
+        insert(units, u.size(), h, at);
+        keyStrs.push(name);
+        if (spans.size() * 2 > table.size()) rehash();
+    }
+
+private:
 
     void rehash() {
         std::vector<Entry> old;
@@ -578,12 +660,56 @@ struct ParseInput {
 
 }  // namespace
 
-// Parses the Elm String word `strBits` into a Value. Returns true with the Value in `out`, or false with the
-// parser's message in `error`. A GC point.
-static bool parseElmString(uint64_t strBits, HPointer& out, std::string& error) {
+// Appends to `names` the words of the field names the decoder `decoder` reads, through its static tree
+// (step 7.1.2): `field` nodes and the decoders under `index`, `list`, `array`, `keyValuePairs`, `oneOf`,
+// `map1`-`map8` and `andThen` (its inner decoder; a callback's decoders are not known). `null`'s argument is a
+// value, not a decoder, and a Json.Auto node has none. At most 4,096 nodes and 1,024 names. Allocates nothing, so
+// the words stay current until the caller next allocates.
+static void collectFieldNames(HPointer decoder, std::vector<uint64_t>& names) {
+    std::vector<uint64_t> todo{hpBits(decoder)}, seen;
+    while (!todo.empty() && seen.size() < 4096 && names.size() < 1024) {
+        const uint64_t w = todo.back();
+        todo.pop_back();
+        if (isConstantBits(w) || std::find(seen.begin(), seen.end(), w) != seen.end()) continue;
+        seen.push_back(w);
+        const Custom* c = static_cast<const Custom*>(Allocator::resolveFast(hpFromBits(w)));
+        if (static_cast<const Header*>(static_cast<const void*>(c))->tag != Tag_Custom) continue;
+        switch (c->ctor) {
+            case DEC_FIELD:
+                names.push_back(hpBits(c->values[0].p));
+                todo.push_back(hpBits(c->values[1].p));
+                break;
+            case DEC_INDEX:
+            case DEC_ANDTHEN:
+                todo.push_back(hpBits(c->values[1].p));
+                break;
+            case DEC_LIST:
+            case DEC_ARRAY:
+            case DEC_KEYVALUE:
+                todo.push_back(hpBits(c->values[0].p));
+                break;
+            case DEC_ONEOF:
+                for (alloc::ListCursor l(c->values[0].p); !l.done(); l.next()) todo.push_back(hpBits(l.current().p));
+                break;
+            case DEC_MAP1: case DEC_MAP2: case DEC_MAP3: case DEC_MAP4:
+            case DEC_MAP5: case DEC_MAP6: case DEC_MAP7: case DEC_MAP8:
+                for (int i = 1; i <= c->ctor - DEC_MAP1 + 1; ++i) todo.push_back(hpBits(c->values[i].p));
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+// Parses the Elm String word `strBits` into a Value, its keys seeded with the String words `seeds` (current:
+// read with no allocation since). Returns true with the Value in `out`, or false with the parser's message in
+// `error`. A GC point.
+static bool parseElmString(uint64_t strBits, HPointer& out, std::string& error,
+                           const std::vector<uint64_t>& seeds = {}) {
     static thread_local ParseInput input;
     input.load(strBits);
     HeapSink sink;
+    for (uint64_t name : seeds) sink.seed(hpFromBits(name));
     const bool ok = input.wide ? JsonLex::parseUnits(input.units.data(), input.units.size(), sink, error)
                                : JsonLex::parseBytes(input.bytes.data(), input.bytes.size(), JsonLex::Utf8::No,
                                                      sink, error);
@@ -594,8 +720,10 @@ static bool parseElmString(uint64_t strBits, HPointer& out, std::string& error) 
 }
 
 // Parses `n` bytes of host UTF-8 into a Value, as `parseElmString` does. A GC point.
-static bool parseUtf8(const char* text, size_t n, HPointer& out, std::string& error) {
+static bool parseUtf8(const char* text, size_t n, HPointer& out, std::string& error,
+                      const std::vector<uint64_t>& seeds = {}) {
     HeapSink sink;
+    for (uint64_t name : seeds) sink.seed(hpFromBits(name));
     if (!JsonLex::parseBytes(reinterpret_cast<const uint8_t*>(text), n, JsonLex::Utf8::Yes, sink, error))
         return false;
     out = sink.vals[0];
@@ -755,7 +883,7 @@ static uint64_t makeDecoder1(u16 ctor, uint64_t arg) {
 // Allocates a decoder with ctor `ctor` and the one argument `arg`, of slot kind `kind` (1 to 3: a raw Int,
 // Float or Char; G3). Nothing needs rooting.
 static uint64_t makeDecoder1Kinded(u16 ctor, Unboxable arg, u8 kind) {
-    return Export::encode(alloc::custom(ctor, { arg }, static_cast<u64>(kind & 0x3)));
+    return Export::encode(alloc::custom1(ctor, arg, static_cast<u8>(kind & 0x3)));
 }
 
 // Allocates a decoder with ctor `ctor` and the two boxed arguments `arg1` and `arg2`, in that order,
@@ -1150,7 +1278,7 @@ public:
     // Builds the type `type` from tape node `root`. Returns true with the boxed value in `*out`, or false with
     // `expecting`, `failNode` and `path` set.
     bool run(uint32_t root, uint32_t type, HPointer* out) {
-        ops_.push_back(Op{OpKind::Decode, root, type, nullptr, {}, 0});
+        ops_.push_back(Op{OpKind::Decode, root, type, {}, 0});
         while (!ops_.empty()) {
             Op op = std::move(ops_.back());
             ops_.pop_back();
@@ -1158,10 +1286,10 @@ public:
             switch (op.kind) {
             case OpKind::Decode: ok = decode(op.node, op.type); break;
             case OpKind::End: ok = b_.end() || builderFailed(op.node); break;
-            case OpKind::Select: ok = b_.selectField(op.name) || builderFailed(op.node); break;
+            case OpKind::Select: ok = b_.selectSlot(static_cast<uint32_t>(op.index)) || builderFailed(op.node); break;
             case OpKind::Nothing: ok = b_.beginMaybe(op.type, false) || builderFailed(op.node); break;
             case OpKind::PutKey:
-                ok = b_.putString(stringOfWtf8(op.text)) || builderFailed(op.node);
+                ok = b_.putString(stringOfWtf8(std::string(op.text))) || builderFailed(op.node);
                 break;
             case OpKind::Field: path.push_back(Step{true, op.text, 0}); break;
             case OpKind::Index: path.push_back(Step{false, {}, op.index}); break;
@@ -1173,9 +1301,11 @@ public:
         return true;
     }
 
+    // One level of the path to a failure. `name` points into the tape, the type table or a literal, all of
+    // which outlive the decode.
     struct Step {
         bool field;
-        std::string name;
+        std::string_view name;
         int64_t index;
     };
     std::vector<Step> path;
@@ -1184,12 +1314,13 @@ public:
 
 private:
     enum class OpKind : uint8_t { Decode, End, Select, Nothing, PutKey, Field, Index, Pop };
+    // `text` (a key or field name) points into the tape or the type table, which outlive the decode; `index` is
+    // an element index, or for `Select` the field's slot.
     struct Op {
         OpKind kind;
         uint32_t node;
         uint32_t type;
-        const char* name;
-        std::string text;
+        std::string_view text;
         int64_t index;
     };
 
@@ -1204,15 +1335,14 @@ private:
     }
     bool builderFailed(uint32_t node) { return fail(node, "a value Json.Auto can build: " + b_.error()); }
 
-    void push(OpKind k, uint32_t node = 0, uint32_t type = 0, const char* name = nullptr, std::string text = {},
-              int64_t index = 0) {
-        ops_.push_back(Op{k, node, type, name, std::move(text), index});
+    void push(OpKind k, uint32_t node = 0, uint32_t type = 0, std::string_view text = {}, int64_t index = 0) {
+        ops_.push_back(Op{k, node, type, text, index});
     }
     // Queues the decoding of `node` at `type` as element `i`, to run after the ops queued before it.
     void element(uint32_t node, uint32_t type, int64_t i) {
         push(OpKind::Pop);
         push(OpKind::Decode, node, type);
-        push(OpKind::Index, 0, 0, nullptr, {}, i);
+        push(OpKind::Index, 0, 0, {}, i);
     }
     // Queues the elements of the array node `arr` at `elem`, in order.
     void elements(const JsonTape::Node& arr, uint32_t elem, uint32_t count) {
@@ -1291,19 +1421,35 @@ private:
             const uint32_t nf = t.data.record.field_count;
             struct F {
                 const char* name;
+                uint32_t slot;
                 uint32_t type;
                 uint32_t member;
             };
-            std::vector<F> fields;
+            std::vector<F> fields(nf);
             for (uint32_t k = 0; k < nf; ++k) {
                 const uint32_t slot = tg::recordSlotInNameOrder(type, k);
                 const char* name = tg::fieldName(t.data.record.first_field + slot);
-                const uint32_t ft = tg::fieldType(t.data.record.first_field + slot);
-                const uint32_t m = d_.member(n, name ? name : "");
-                if (m == JsonTape::kNone && tg::builtinOf(ft) != EcoBuiltin::Maybe)
-                    return fail(node, std::string("an OBJECT with a field named `") + (name ? name : "") + "`");
-                fields.push_back(F{name, ft, m});
+                fields[k] = F{name ? name : "", slot, tg::fieldType(t.data.record.first_field + slot), JsonTape::kNone};
             }
+            // The members in field-name order, one after the other (as Json.Auto.encode writes them), are matched
+            // with one compare each (step 7.1.4). The probe is trusted only when it matches every field and the
+            // object has no other member, so a repeated key (whose last value counts) cannot be missed.
+            bool probed = n.count == nf;
+            uint32_t m = n.first;
+            for (uint32_t k = 0; probed && k < nf; ++k) {
+                if (m == JsonTape::kNone || d_.at(m).text != fields[k].name) {
+                    probed = false;
+                    break;
+                }
+                fields[k].member = d_.at(m).first;
+                m = d_.at(m).next;
+            }
+            if (!probed) {
+                for (F& f : fields) f.member = d_.member(n, f.name);
+            }
+            for (const F& f : fields)
+                if (f.member == JsonTape::kNone && tg::builtinOf(f.type) != EcoBuiltin::Maybe)
+                    return fail(node, std::string("an OBJECT with a field named `") + f.name + "`");
             if (!b_.beginRecord(type)) return builderFailed(node);
             push(OpKind::End, node);
             for (size_t k = fields.size(); k-- > 0;) {
@@ -1314,8 +1460,8 @@ private:
                 } else {
                     push(OpKind::Decode, f.member, f.type);
                 }
-                push(OpKind::Select, node, 0, f.name);
-                push(OpKind::Field, 0, 0, nullptr, f.name ? f.name : "");
+                push(OpKind::Select, node, 0, {}, f.slot);
+                push(OpKind::Field, 0, 0, f.name);
             }
             return true;
         }
@@ -1360,8 +1506,8 @@ private:
                     const JsonTape::Node& m = d_.at(members[i]);
                     push(OpKind::Pop);
                     push(OpKind::Decode, m.first, vt);
-                    push(OpKind::PutKey, node, 0, nullptr, m.text);
-                    push(OpKind::Field, 0, 0, nullptr, m.text);
+                    push(OpKind::PutKey, node, 0, m.text);
+                    push(OpKind::Field, 0, 0, m.text);
                 }
                 return true;
             }
@@ -1379,7 +1525,7 @@ private:
                 push(OpKind::Pop);
                 element(d_.at(p.first).next, vt, 1);
                 element(p.first, kt, 0);
-                push(OpKind::Index, 0, 0, nullptr, {}, static_cast<int64_t>(i));
+                push(OpKind::Index, 0, 0, {}, static_cast<int64_t>(i));
             }
             return true;
         }
@@ -1439,7 +1585,7 @@ private:
             for (size_t i = kids.size(); i-- > 0;)
                 element(kids[i], tg::ctorFieldType(ctor, static_cast<uint32_t>(i)), static_cast<int64_t>(i));
         }
-        push(OpKind::Field, 0, 0, nullptr, "contents");
+        push(OpKind::Field, 0, 0, "contents");
         return true;
     }
 };
@@ -1462,7 +1608,7 @@ static uint64_t decodeAutoTape(uint32_t typeId, const JsonTape::Document& doc) {
     for (size_t i = ad.path.size(); i-- > 0;) {
         const AutoDecode::Step& st = ad.path[i];
         if (st.field) {
-            HPointer key = stringOfWtf8(st.name);
+            HPointer key = stringOfWtf8(std::string(st.name));
             result = hpFromBits(wrapField(key, hpBits(result)));
         } else {
             result = hpFromBits(wrapIndex(st.index, hpBits(result)));
@@ -1496,6 +1642,79 @@ static uint64_t decodeAuto(uint32_t typeId, HPointer valueHP) {
 //===----------------------------------------------------------------------===//
 // Decoder Execution
 //===----------------------------------------------------------------------===//
+
+// The field cache of one call of the interpreter (step 7.1.3): for a `field` decoder node, the keys array form it
+// last searched and the index it found there. Objects of one parse with the same keys share their keys array
+// (step 7.1.1), so a list of rows looks each field up once. Owned by `Json.run`, `Json.runOnString` and
+// `eco_json_run_on_utf8` on their stacks, so it is C++ memory dropped when they return (no heap object is ever
+// written); a callback that runs a decoder again installs its own. Its words are rooted in one record, so a
+// collection moves them together with the objects; a hit needs both words equal, which means the same objects
+// (FORBID_HEAP_005: unequal words prove nothing, so a miss falls back to the search).
+struct DecodeCtx {
+    static constexpr uint32_t kEntries = 32;
+    static thread_local DecodeCtx* current;
+
+    RootedSlots words;  // reserves nothing until a field is cached: a call that reads no field costs no malloc
+    uint32_t index[kEntries] = {};
+    uint32_t count = 0, next = 0;
+    DecodeCtx* saved;
+
+    DecodeCtx() : saved(current) { current = this; }
+    ~DecodeCtx() { current = saved; }
+    DecodeCtx(const DecodeCtx&) = delete;
+    DecodeCtx& operator=(const DecodeCtx&) = delete;
+
+    // The index the node `node` found in the keys array `keys`, or UINT32_MAX.
+    uint32_t find(uint64_t node, uint64_t keys) const {
+        for (uint32_t e = 0; e < count; ++e)
+            if (hpBits(words[2 * e]) == node && hpBits(words[2 * e + 1]) == keys) return index[e];
+        return UINT32_MAX;
+    }
+
+    // The same for a JSON view's record (step 7.3): the slot, in field-name order, that the `field` node `node`
+    // found in a record of the type `type`. Type ids are not heap words, so they are kept apart from `words`.
+    RootedSlots typedWords;
+    uint32_t typedType[kEntries] = {}, typedIndex[kEntries] = {};
+    uint32_t typedCount = 0, typedNext = 0;
+
+    uint32_t findTyped(uint64_t node, uint32_t type) const {
+        for (uint32_t e = 0; e < typedCount; ++e)
+            if (typedType[e] == type && hpBits(typedWords[e]) == node) return typedIndex[e];
+        return UINT32_MAX;
+    }
+
+    void storeTyped(uint64_t node, uint32_t type, uint32_t k) {
+        uint32_t e;
+        if (typedCount < kEntries) {
+            e = typedCount++;
+            typedWords.push(hpFromBits(node));
+        } else {
+            e = typedNext;
+            typedNext = (typedNext + 1) % kEntries;
+            typedWords[e] = hpFromBits(node);
+        }
+        typedType[e] = type;
+        typedIndex[e] = k;
+    }
+
+    // Records that `node` found its key at `i` in `keys`, replacing the oldest entry once all are used.
+    void store(uint64_t node, uint64_t keys, uint32_t i) {
+        uint32_t e;
+        if (count < kEntries) {
+            e = count++;
+            words.push(hpFromBits(node));
+            words.push(hpFromBits(keys));
+        } else {
+            e = next;
+            next = (next + 1) % kEntries;
+            words[2 * e] = hpFromBits(node);
+            words[2 * e + 1] = hpFromBits(keys);
+        }
+        index[e] = i;
+    }
+};
+
+thread_local DecodeCtx* DecodeCtx::current = nullptr;
 
 static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn);
 
@@ -1532,6 +1751,317 @@ static uint64_t firstFailingField(HPointer valDecHP, HPointer objectHP) {
     }
     assert(false && "firstFailingField: no member fails on the rescan");
     return makeFailure("Expecting an OBJECT", objectHP);
+}
+
+// ---- Decoding JSON views in place (step 7.3) ---------------------------------------------------------------
+//
+// A decoder that takes a JSON view (Json.Auto) apart reads the view's children where they are, through the
+// mapping's nodes (runtime JsonMapping.hpp), instead of making a Value per child. A node holds raw heap words; each
+// function below roots the boxed ones (a node's `word`, and its slot words of kind 0) and re-reads them after every
+// GC point. Unboxed slot bits (kinds 1-3) are kept as they are and never rooted: an unboxed Int must not be traced.
+
+namespace {
+
+// The boxed words of one node, rooted for the life of the object, and the node brought up to date from them.
+class RootedNode {
+public:
+    explicit RootedNode(const json::Node& n)
+        : n_(n),
+          w_(hpFromBits(n.word != 0 ? n.word : hpBits(listNil()))),
+          a_(hpFromBits(n.slot.kind == 0 && n.slot.bits != 0 ? n.slot.bits : hpBits(listNil()))),
+          b_(hpFromBits(n.slot2.kind == 0 && n.slot2.bits != 0 ? n.slot2.bits : hpBits(listNil()))),
+          guard_(&w_, &a_, &b_) {}
+
+    json::Node get() const {
+        json::Node n = n_;
+        if (n_.word != 0) n.word = hpBits(w_);
+        if (n.str.form == json::Str::Form::Word && n_.word != 0) n.str.word = n.word;
+        if (n_.slot.kind == 0 && n_.slot.bits != 0) n.slot.bits = hpBits(a_);
+        if (n_.slot2.kind == 0 && n_.slot2.bits != 0) n.slot2.bits = hpBits(b_);
+        return n;
+    }
+
+private:
+    json::Node n_;
+    HPointer w_, a_, b_;
+    StackRootGuard guard_;
+};
+
+// The children of a node, copied out of its cursor (whose raw addresses a collection would leave stale) with their
+// boxed words rooted in one buffer. Filling it allocates nothing on the Elm heap.
+class NodeChildren {
+public:
+    explicit NodeChildren(const json::Node& n) : roots_(16) {
+        json::Cursor c(n);
+        json::Str k;
+        json::Node v;
+        while (c.next(&k, &v)) {
+            Entry e;
+            e.key = k;
+            e.node = v;
+            if (k.form == json::Str::Form::Word && k.word != 0) e.rKey = root(k.word);
+            if (v.word != 0) e.rWord = root(v.word);
+            if (v.src != json::Node::Src::Scalar && v.src != json::Node::Src::Word) {
+                if (v.slot.kind == 0 && v.slot.bits != 0) e.rSlot = root(v.slot.bits);
+                if (v.slot2.kind == 0 && v.slot2.bits != 0) e.rSlot2 = root(v.slot2.bits);
+            }
+            entries_.push_back(e);
+        }
+    }
+
+    size_t size() const { return entries_.size(); }
+
+    // Child `i` and its key, brought up to date.
+    json::Node node(size_t i) const {
+        const Entry& e = entries_[i];
+        json::Node n = e.node;
+        if (e.rWord != SIZE_MAX) {
+            n.word = hpBits(roots_[e.rWord]);
+            if (n.str.form == json::Str::Form::Word) n.str.word = n.word;
+        }
+        if (e.rSlot != SIZE_MAX) n.slot.bits = hpBits(roots_[e.rSlot]);
+        if (e.rSlot2 != SIZE_MAX) n.slot2.bits = hpBits(roots_[e.rSlot2]);
+        return n;
+    }
+    json::Str key(size_t i) const {
+        json::Str k = entries_[i].key;
+        if (entries_[i].rKey != SIZE_MAX) k.word = hpBits(roots_[entries_[i].rKey]);
+        return k;
+    }
+
+private:
+    struct Entry {
+        json::Str key;
+        json::Node node;
+        size_t rKey = SIZE_MAX, rWord = SIZE_MAX, rSlot = SIZE_MAX, rSlot2 = SIZE_MAX;
+    };
+    std::vector<Entry> entries_;
+    RootedSlots roots_;
+
+    size_t root(uint64_t w) {
+        roots_.push(hpFromBits(w));
+        return roots_.size() - 1;
+    }
+};
+
+// A String of a mapping string (a key or a scalar): the word itself, or a new String. A GC point.
+HPointer stringOfStr(const json::Str& s) {
+    json::Node n;
+    n.kind = json::NodeKind::String;
+    n.str = s;
+    if (s.form == json::Str::Form::Word) n.word = s.word;
+    return json::valueOf(n);
+}
+
+}  // namespace
+
+static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn);
+
+// The `Ok` of a scalar decoder (`string`, `int`, `float`, `bool`) on a scalar node it accepts, or 0 for any other
+// pair, which the caller runs in full (errors included). A GC point when it answers.
+static uint64_t decodeScalarNode(HPointer decoderHP, const json::Node& n) {
+    if (decoderHP.ptr_ind == 0 || !isNullConsBits(hpBits(decoderHP)) || n.src != json::Node::Src::Scalar) return 0;
+    Unboxable u;
+    switch (nullConsTagBits(hpBits(decoderHP))) {
+        case DEC_STRING:
+            if (n.kind != json::NodeKind::String || n.str.form != json::Str::Form::Word) return 0;
+            return makeOk(hpFromBits(n.str.word));
+        case DEC_INT:
+            if (n.kind != json::NodeKind::Int) return 0;
+            u.i = n.integer;
+            return makeOkKinded(u, 1);
+        case DEC_FLOAT:
+            if (n.kind == json::NodeKind::Float) u.f = n.number;
+            else if (n.kind == json::NodeKind::Int) u.f = static_cast<f64>(n.integer);
+            else return 0;
+            return makeOkKinded(u, 2);
+        case DEC_BOOL:
+            if (n.kind != json::NodeKind::Bool) return 0;
+            return makeOk(n.boolean ? elmTrue() : elmFalse());
+        default:
+            return 0;
+    }
+}
+
+// Runs the decoder `decoderHP` on the node `nodeIn` (a JSON view's contents or anything it reaches), as
+// `runDecoder` runs it on the node's Value, with the same results and errors. A GC point.
+static uint64_t runDecoderNode(HPointer decoderHP, const json::Node& nodeIn) {
+    auto& allocator = Allocator::instance();
+    if (nodeIn.src == json::Node::Src::Word) return runDecoder(decoderHP, nodeIn.word);
+    StackRootGuard decRoot(&decoderHP);
+    RootedNode in(nodeIn);
+    const json::Node n0 = in.get();
+    // The node's Value, for `value`, failures and the decoders that pass their input on. A GC point.
+    auto value = [&]() -> HPointer { return json::valueOf(in.get()); };
+    const u16 dctor = decoderHP.ptr_ind != 0 ? static_cast<u16>(isNullConsBits(hpBits(decoderHP)) ? nullConsTagBits(hpBits(decoderHP)) : 0)
+                                             : static_cast<Custom*>(Allocator::resolveFast(decoderHP))->ctor;
+    switch (dctor) {
+        case DEC_STRING:
+            if (n0.kind != json::NodeKind::String) return expecting("a STRING", value());
+            return makeOk(stringOfStr(n0.str));
+        case DEC_BOOL:
+            if (n0.kind != json::NodeKind::Bool) return expecting("a BOOL", value());
+            return makeOk(n0.boolean ? elmTrue() : elmFalse());
+        case DEC_INT: {
+            i64 v;
+            if (n0.kind == json::NodeKind::Int) {
+                v = n0.integer;
+            } else if (n0.kind == json::NodeKind::Float && (n0.number == 0.0 || json::floatIsInt(n0.number, &v))) {
+                if (n0.number == 0.0) v = 0;
+            } else {
+                return expecting("an INT", value());
+            }
+            Unboxable u;
+            u.i = v;
+            return makeOkKinded(u, 1);
+        }
+        case DEC_FLOAT: {
+            if (n0.kind != json::NodeKind::Int && n0.kind != json::NodeKind::Float) return expecting("a FLOAT", value());
+            Unboxable u;
+            u.f = n0.kind == json::NodeKind::Int ? static_cast<f64>(n0.integer) : n0.number;
+            return makeOkKinded(u, 2);
+        }
+        case DEC_NULL:
+            if (n0.kind != json::NodeKind::Null) return expecting("null", value());
+            return okFromDecoderSlot(allocator, static_cast<Custom*>(Allocator::resolveFast(decoderHP)));
+        case DEC_VALUE:
+            return makeOk(value());
+        case DEC_FIELD: {
+            HPointer nameHP = static_cast<Custom*>(Allocator::resolveFast(decoderHP))->values[0].p;
+            HPointer nestedHP = static_cast<Custom*>(Allocator::resolveFast(decoderHP))->values[1].p;
+            StackRootGuard roots(&nameHP, &nestedHP);
+            auto missing = [&]() {
+                return "an OBJECT with a field named `" + elmStringToStd(hpBits(nameHP)) + "`";
+            };
+            if (n0.kind != json::NodeKind::Object) return expecting(missing(), value());
+            // The member, found without allocating; then only it is decoded. A record's fields are matched by
+            // name before their nodes are made.
+            json::Node child;
+            bool found = false;
+            if (n0.src == json::Node::Src::Typed) {
+                const tg::View v = tg::view(n0.slot);
+                if (v.form == tg::Form::Record) {
+                    DecodeCtx* ctx = DecodeCtx::current;
+                    uint32_t k = ctx ? ctx->findTyped(hpBits(decoderHP), n0.slot.type) : UINT32_MAX;
+                    if (k == UINT32_MAX) {
+                        for (uint32_t j = 0; j < v.count && k == UINT32_MAX; ++j)
+                            if (json::strEqualWord(json::Str::ofUtf8(tg::childName(v, j)), hpBits(nameHP))) k = j;
+                        if (k != UINT32_MAX && ctx) ctx->storeTyped(hpBits(decoderHP), n0.slot.type, k);
+                    }
+                    if (k == UINT32_MAX) return expecting(missing(), value());
+                    child = json::nodeOfSlot(tg::child(v, k));
+                    found = true;
+                }
+            }
+            if (!found) {
+                json::Cursor c(n0);
+                json::Str k;
+                json::Node v;
+                while (!found && c.next(&k, &v)) {
+                    if (json::strEqualWord(k, hpBits(nameHP))) {
+                        child = v;
+                        found = true;
+                    }
+                }
+            }
+            if (!found) return expecting(missing(), value());
+            if (uint64_t fast = decodeScalarNode(nestedHP, child)) return fast;
+            uint64_t result = runDecoderNode(nestedHP, child);
+            return isOk(result) ? result : wrapField(nameHP, result);
+        }
+        case DEC_INDEX: {
+            const int64_t index = static_cast<Custom*>(Allocator::resolveFast(decoderHP))->values[0].i;
+            HPointer nestedHP = static_cast<Custom*>(Allocator::resolveFast(decoderHP))->values[1].p;
+            StackRootGuard roots(&nestedHP);
+            if (n0.kind != json::NodeKind::Array) return expecting("an ARRAY", value());
+            json::Node child;
+            int64_t count = 0;
+            {
+                json::Cursor c(n0);
+                json::Node v;
+                while (c.next(nullptr, &v)) {
+                    if (count == index) child = v;
+                    ++count;
+                }
+            }
+            if (index < 0 || index >= count)
+                return expecting("a LONGER array. Need index " + std::to_string(index) + " but only see " +
+                                     std::to_string(count) + " entries",
+                                 value());
+            uint64_t result = runDecoderNode(nestedHP, child);
+            return isOk(result) ? result : wrapIndex(index, result);
+        }
+        case DEC_LIST:
+        case DEC_ARRAY: {
+            if (n0.kind != json::NodeKind::Array) return expecting(dctor == DEC_LIST ? "a LIST" : "an ARRAY", value());
+            HPointer elemDecHP = static_cast<Custom*>(Allocator::resolveFast(decoderHP))->values[0].p;
+            StackRootGuard roots(&elemDecHP);
+            NodeChildren kids(n0);
+            alloc::RootedElems out(kids.size());
+            for (size_t i = 0; i < kids.size(); ++i) {
+                uint64_t r = decodeScalarNode(elemDecHP, kids.node(i));
+                if (r == 0) r = runDecoderNode(elemDecHP, kids.node(i));
+                if (!isOk(r)) return wrapIndex(static_cast<int64_t>(i), r);
+                Unboxable slot;
+                const u8 kind = okSlotCanonical(allocator, r, slot);
+                out.push(slot, kind);
+            }
+            if (dctor == DEC_LIST) return makeOk(alloc::listFromUnboxables(out));
+            return makeOk(buildElmArrayFromElements(out, out.size() > 0 ? out.kind(0) : u8{0}));
+        }
+        case DEC_KEYVALUE: {
+            if (n0.kind != json::NodeKind::Object) return expecting("an OBJECT", value());
+            HPointer valDecHP = static_cast<Custom*>(Allocator::resolveFast(decoderHP))->values[0].p;
+            StackRootGuard roots(&valDecHP);
+            NodeChildren kids(n0);
+            alloc::RootedSlots pairs(kids.size());
+            for (size_t i = 0; i < kids.size(); ++i) {
+                uint64_t r = runDecoderNode(valDecHP, kids.node(i));
+                if (!isOk(r)) return wrapField(stringOfStr(kids.key(i)), r);
+                HPointer rHP = hpFromBits(r);
+                StackRootGuard rRoot(&rHP);
+                HPointer key = stringOfStr(kids.key(i));
+                StackRootGuard keyRoot(&key);
+                Unboxable slot;
+                const u8 kind = okSlotCanonical(allocator, hpBits(rHP), slot);
+                HPointer tup = tuple2(boxed(key), slot, static_cast<u64>(kind) << 2);
+                pairs.push(tup);
+            }
+            return makeOk(listFromPointers(pairs));
+        }
+        case DEC_MAP1:
+        case DEC_MAP2:
+        case DEC_MAP3:
+        case DEC_MAP4:
+        case DEC_MAP5:
+        case DEC_MAP6:
+        case DEC_MAP7:
+        case DEC_MAP8: {
+            // As runDecoder's `mapN`, each argument decoder on the node itself.
+            const Custom* d = static_cast<Custom*>(Allocator::resolveFast(decoderHP));
+            const int n = d->ctor - DEC_MAP1 + 1;
+            HPointer held[9];
+            for (int i = 0; i <= n; i++) held[i] = d->values[i].p;
+            StackRootRangeGuard heldRoots(held, static_cast<size_t>(n + 1), ~uint64_t{0});
+            alloc::RootedElems vals(static_cast<size_t>(n));
+            for (int i = 0; i < n; i++) {
+                uint64_t r = runDecoderNode(held[i + 1], in.get());
+                if (!isOk(r)) return r;
+                Unboxable v;
+                u8 k = okSlotCanonical(allocator, r, v);
+                vals.push(v, k);
+            }
+            Unboxable out;
+            const u8 outKind = applyDecoderCallback(held[0], vals, /*boxedResult=*/false, out);
+            return makeOkKinded(out, outKind);
+        }
+        default: {
+            // Everything else passes its input on whole (succeed, fail, andThen, oneOf, Json.Auto): it gets the
+            // node's Value, a view for an array or object (O(1)).
+            HPointer v = value();
+            return runDecoder(decoderHP, hpBits(v));
+        }
+    }
 }
 
 // Runs the decoder `decoderHP` on the Value `jvalEncIn` and returns the `Result`. A GC point: it allocates
@@ -1571,14 +2101,11 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
     const Custom* jval = nullptr;
     json::Kind jkind = json::classify(hpBits(jvalHP), &jval);
 
-    // A JSON view (Json.Auto) read by a decoder that takes it apart is expanded one level, into a plain array
-    // or object whose children are Values again (a nested typed container a view of its own type), so a
-    // decoder walks a view at the cost of the levels it reads (plans/json-value-native-representation.md 6.4).
+    // A JSON view (Json.Auto) read by a decoder that takes it apart is read in place, through the mapping's nodes
+    // (step 7.3, `runDecoderNode`); every other decoder gets the view word itself.
     if (jkind == json::Kind::View && (dctor == DEC_LIST || dctor == DEC_ARRAY || dctor == DEC_FIELD ||
                                       dctor == DEC_INDEX || dctor == DEC_KEYVALUE)) {
-        jvalHP = json::expandView(hpBits(jvalHP));
-        decoder = resolveDecoder();
-        jkind = json::classify(hpBits(jvalHP), &jval);
+        return runDecoderNode(decoderHP, json::nodeOfWord(hpBits(jvalHP)));
     }
 
     switch (dctor) {
@@ -1739,11 +2266,15 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             if (jkind != json::Kind::Object) {
                 return expecting("an OBJECT with a field named `" + elmStringToStd(nameBits) + "`", jvalHP);
             }
-            // Keys are compared as Strings, in place; nothing allocates until the match is decoded.
+            // Keys are compared as Strings, in place; nothing allocates until the match is decoded. The call's
+            // field cache (step 7.1.3) answers first for an object whose keys array this node searched before.
             const Custom* keys = json::objectKeys(jval);
+            const uint64_t keysBits = hpBits(jval->values[0].p);
             const u32 n = json::arrayLength(keys);
-            for (u32 i = 0; i < n; ++i) {
-                if (!json::stringsEqual(json::arrayAt(keys, i), nameBits)) continue;
+            const uint32_t cached = DecodeCtx::current ? DecodeCtx::current->find(hpBits(decoderHP), keysBits) : UINT32_MAX;
+            for (u32 i = cached != UINT32_MAX ? cached : 0; i < n; ++i) {
+                if (cached == UINT32_MAX && !json::stringsEqual(json::arrayAt(keys, i), nameBits)) continue;
+                if (cached == UINT32_MAX && DecodeCtx::current) DecodeCtx::current->store(hpBits(decoderHP), keysBits, i);
                 HPointer fieldNameHP = decoder->values[0].p;
                 HPointer nestedDecHP = decoder->values[1].p;
                 const uint64_t valBits = json::arrayAt(json::objectValues(jval), i);
@@ -2294,6 +2825,11 @@ static bool tapeOfElmString(uint64_t strBits, JsonTape::Document& doc, std::stri
 // Implementation: a decoder must be a null-cons constant or a heap object; anything else gives
 // `Err` "Invalid decoder". The Value is decoded as it is: every Value has the one representation.
 HPtr Elm_Kernel_Json_run(HPtr decoder, HPtr value) {
+    // A Json.Auto decoder reads no field, so it needs no field cache (whose setup would cost an O(1) round trip).
+    std::optional<DecodeCtx> ctx;
+    if (!isConstantBits(decoder.toBits()) &&
+        static_cast<const Custom*>(Export::toPtr(decoder.toBits()))->ctor != json::kDecAuto)
+        ctx.emplace();
     HPointer decoderHP = Export::decode(decoder.toBits());
     if (!isNullConsBits(decoder.toBits()) &&
         (decoderHP.ptr_ind != 0 ||
@@ -2307,6 +2843,7 @@ HPtr Elm_Kernel_Json_run(HPtr decoder, HPtr value) {
 // string)`, as elm/json does, where `message` is the parser's own and `string` is the text itself, a String
 // Value.
 HPtr Elm_Kernel_Json_runOnString(HPtr decoder, HPtr jsonString) {
+    DecodeCtx ctx;
     HPointer decoderHP = Export::decode(decoder.toBits());
     HPointer strHP = Export::decode(jsonString.toBits());
     // A Json.Auto decoder reads the text straight into its tape, without building the Value first.
@@ -2326,7 +2863,9 @@ HPtr Elm_Kernel_Json_runOnString(HPtr decoder, HPtr jsonString) {
     bool ok;
     {
         StackRootGuard guard(&decoderHP, &strHP);
-        ok = parseElmString(hpBits(strHP), value, parseError);
+        std::vector<uint64_t> seeds;
+        collectFieldNames(decoderHP, seeds);
+        ok = parseElmString(hpBits(strHP), value, parseError, seeds);
         if (!ok) return HPtr::fromBits(makeFailure("This is not valid JSON! " + parseError, strHP));
     }
     return HPtr::fromBits(rewrapEscapingResult(runDecoder(decoderHP, hpBits(value))));
@@ -2460,12 +2999,15 @@ int eco_json_check_payload(const char* schema, const char* jsonText, char** prob
 // Runs `decoder` on the `n` bytes of host UTF-8 JSON at `text` (an incoming port payload, a program's
 // flags), as `runOnString` would on the same text as a String, without making that String. A GC point.
 HPtr eco_json_run_on_utf8(HPtr decoder, const char* text, size_t n) {
+    DecodeCtx ctx;
     HPointer decoderHP = Export::decode(decoder.toBits());
     HPointer value = makeJsonNull();
     std::string parseError;
     {
         StackRootGuard guard(&decoderHP);
-        if (!parseUtf8(text, n, value, parseError)) {
+        std::vector<uint64_t> seeds;
+        collectFieldNames(decoderHP, seeds);
+        if (!parseUtf8(text, n, value, parseError, seeds)) {
             HPointer textHP = allocStringFromUTF8(std::string(text, n));
             return HPtr::fromBits(makeFailure("This is not valid JSON! " + parseError, textHP));
         }

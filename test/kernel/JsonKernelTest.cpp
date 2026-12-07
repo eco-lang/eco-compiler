@@ -71,6 +71,11 @@ bool isOk(HPtr result) {
     return r != nullptr && r->ctor == 0;
 }
 
+HPtr okPayload(HPtr result) {
+    TEST_ASSERT(isOk(result));
+    return HPtr::fromHPointer(static_cast<Custom*>(Ex::toPtr(result.toBits()))->values[0].p);
+}
+
 // Parses `text` with `Decode.value`; fails the test if it does not parse.
 size_t parse(Tree& t, const std::string& text) {
     size_t s = str(t, text);
@@ -128,6 +133,18 @@ void* garbageIdentityEvaluator(void* args[]) {
 }
 HPtr garbageIdentityClosure() {
     return eco_alloc_closure_fn(reinterpret_cast<void*>(&garbageIdentityEvaluator), 1, 0);
+}
+
+// (a, b) -> a ++ b, through the String kernel; it allocates, so a collection can run inside the callback.
+void* appendEvaluator(void* args[]) {
+    HPtr a = HPtr::fromBits(reinterpret_cast<uint64_t>(args[0]));
+    HPtr b = HPtr::fromBits(reinterpret_cast<uint64_t>(args[1]));
+    HPointer bh = b.toHPointer(), ah = a.toHPointer();
+    {
+        Elm::StackRootGuard g(&ah, &bh);
+        allocateGarbageInts(Allocator::instance(), 50);
+    }
+    return reinterpret_cast<void*>(Elm_Kernel_Utils_append(HPtr::fromHPointer(ah), HPtr::fromHPointer(bh)).toBits());
 }
 
 // ---- J1: the parser and the writer against JSON.parse and JSON.stringify ------------------------------
@@ -527,6 +544,13 @@ void test_json_views() {
     const uint32_t tShape = fg.custom("Main.Shape", {{"Circle", 0, {tFloat}}, {"Rect", 1, {tInt, tInt}}, {"Dot", 2, {}}});
     const uint32_t tFn = fg.function({tInt}, tInt);
     const uint32_t tRecFn = fg.record({{"f", tFn}, {"n", tInt}});
+    const uint32_t tListInt = fg.list(tInt);
+    // Optimised forms (step 7.2): an erased wrapper over Int and a tagged union with a bare and a boxed constructor.
+    const uint32_t tUserId = fg.custom("Main.UserId", {{"UserId", 0, {tInt}}}, EcoTypeKind::Wrapper);
+    const uint32_t tMsg = fg.custom("Main.Msg", {{"Click", 0, {}}, {"Named", 1, {tString}, true}, {"Moved", 2, {tInt, tInt}}},
+                                    EcoTypeKind::Tagged);
+    const uint32_t tOpt = fg.record({{"id", tUserId}, {"msg", tMsg}});
+    const uint32_t tListOpt = fg.list(tOpt);
     fixture::ScopedGraph scope(fg.finish());
     Tree t;
 
@@ -556,6 +580,16 @@ void test_json_views() {
     size_t s = str(t, want);
     HPtr fromText = Elm_Kernel_Json_runOnString(t[dec], t[s]);
     TEST_ASSERT(isOk(fromText));
+    size_t fromTextV = t.keep(okPayload(fromText));
+    TEST_ASSERT(alloc::boolValue(Elm_Kernel_Utils_equal(t[fromTextV], t[people]).toHPointer()));
+    // Members out of field-name order and a repeated key take the slower lookup, with the same result.
+    std::string shuffled = "[";
+    for (int i = 0; i < n; ++i)
+        shuffled += std::string(i ? "," : "") + "{\"name\":\"n" + std::to_string(i) + "\",\"age\":-1,\"age\":" + std::to_string(i) + "}";
+    shuffled += "]";
+    size_t sh = str(t, shuffled);
+    size_t fromShuffled = t.keep(okPayload(Elm_Kernel_Json_runOnString(t[dec], t[sh])));
+    TEST_ASSERT(alloc::boolValue(Elm_Kernel_Utils_equal(t[fromShuffled], t[people]).toHPointer()));
 
     // Handwritten decoders read a view one level at a time.
     size_t idx = t.keep(Elm_Kernel_Json_decodeIndex(2999, Elm_Kernel_Json_decodeField(t[str(t, "name")], Elm_Kernel_Json_decodeString())));
@@ -564,6 +598,67 @@ void test_json_views() {
     TEST_ASSERT(utf8Of(hpBits(static_cast<Custom*>(Ex::toPtr(nameOf.toBits()))->values[0].p)) == "n2999");
     size_t listDec = t.keep(Elm_Kernel_Json_decodeList(Elm_Kernel_Json_decodeValue()));
     TEST_ASSERT(isOk(Elm_Kernel_Json_run(t[listDec], t[view])));
+
+    // Decoders read the view in place (step 7.3): each gives what it gives on the view's parsed text, failures
+    // included (the Results are compared with ==, which compares the Values inside errors as JSON).
+    auto sameOnBoth = [&](size_t decoder, size_t viewV, size_t parsedV) {
+        HPtr a = Elm_Kernel_Json_run(t[decoder], t[viewV]);
+        size_t ak = t.keep(a);
+        HPtr b = Elm_Kernel_Json_run(t[decoder], t[parsedV]);
+        size_t bk = t.keep(b);
+        return alloc::boolValue(Elm_Kernel_Utils_equal(t[ak], t[bk]).toHPointer());
+    };
+    size_t nameF = str(t, "name"), ageF = str(t, "age"), noF = str(t, "nope");
+    size_t dNames = t.keep(Elm_Kernel_Json_decodeList(Elm_Kernel_Json_decodeField(t[nameF], Elm_Kernel_Json_decodeString())));
+    size_t dAges = t.keep(Elm_Kernel_Json_decodeArray(Elm_Kernel_Json_decodeField(t[ageF], Elm_Kernel_Json_decodeInt())));
+    size_t dKv = t.keep(Elm_Kernel_Json_decodeIndex(7, Elm_Kernel_Json_decodeKeyValuePairs(Elm_Kernel_Json_decodeValue())));
+    size_t dMissing = t.keep(Elm_Kernel_Json_decodeIndex(5, Elm_Kernel_Json_decodeField(t[noF], Elm_Kernel_Json_decodeInt())));
+    size_t dWrongType = t.keep(Elm_Kernel_Json_decodeList(Elm_Kernel_Json_decodeField(t[nameF], Elm_Kernel_Json_decodeInt())));
+    size_t dOutOfRange = t.keep(Elm_Kernel_Json_decodeIndex(n, Elm_Kernel_Json_decodeValue()));
+    for (size_t d : {dNames, dAges, dKv, dMissing, dWrongType, dOutOfRange}) TEST_ASSERT(sameOnBoth(d, view, parsed));
+    // A collecting callback between the reads of two fields of every row.
+    size_t join = t.keep(eco_alloc_closure_fn(reinterpret_cast<void*>(&appendEvaluator), 2, 0));
+    size_t dJoined = t.keep(Elm_Kernel_Json_decodeList(Elm_Kernel_Json_map2(
+        t[join], Elm_Kernel_Json_decodeField(t[nameF], Elm_Kernel_Json_decodeString()),
+        Elm_Kernel_Json_decodeField(t[nameF], Elm_Kernel_Json_decodeString()))));
+    TEST_ASSERT(sameOnBoth(dJoined, view, parsed));
+    // A long List Int view decoded element by element, with no Value per element.
+    std::vector<i64> nums(100000);
+    for (size_t i = 0; i < nums.size(); ++i) nums[i] = static_cast<i64>(i) * 3;
+    size_t numList = t.keepHP(alloc::listFromInts(nums));
+    size_t numView = t.keepHP(json::fromTyped(tg::Slot{t.bits(numList), 0, tListInt}));
+    size_t numParsed = parse(t, encode(t, numView));
+    size_t dInts = t.keep(Elm_Kernel_Json_decodeList(Elm_Kernel_Json_decodeInt()));
+    TEST_ASSERT(sameOnBoth(dInts, numView, numParsed));
+    size_t ints = t.keep(okPayload(Elm_Kernel_Json_run(t[dInts], t[numView])));
+    TEST_ASSERT(alloc::boolValue(Elm_Kernel_Utils_equal(t[ints], t[numList]).toHPointer()));
+
+    // Optimised forms written and read back by Json.Auto: { id = UserId k, msg = Click | Named "k" | Moved k k }.
+    {
+        alloc::RootedSlots recs(32);
+        for (int k = 0; k < 30; ++k) {
+            HPointer msg;
+            if (k % 3 == 0) {
+                msg = hpFromBits(nullConsWordFor(0));
+            } else if (k % 3 == 1) {
+                msg = hpFromBits(hpBits(alloc::allocStringFromUTF8(std::to_string(k))) | (1ULL << 43));
+            } else {
+                msg = hpFromBits(hpBits(alloc::custom(2, {alloc::unboxedInt(k), alloc::unboxedInt(-k)}, 0x5)) | (2ULL << 43));
+            }
+            std::vector<Unboxable> fv(2);
+            fv[0].i = k;  // the erased UserId: its Int, unboxed
+            fv[1].p = msg;
+            recs.push(alloc::record(fv, std::vector<u8>{1, 0}));
+        }
+        size_t opts = t.keepHP(alloc::listFromPointers(recs));
+        size_t optView = t.keepHP(json::fromTyped(tg::Slot{t.bits(opts), 0, tListOpt}));
+        const std::string optText = encode(t, optView);
+        TEST_ASSERT(optText.rfind("[{\"id\":{\"tag\":\"UserId\",\"contents\":0},\"msg\":{\"tag\":\"Click\"}}", 0) == 0);
+        size_t optDec = t.keepHP(alloc::custom1(json::kDecAuto, alloc::unboxedInt(tListOpt), 1));
+        size_t optStr = str(t, optText);
+        size_t back = t.keep(okPayload(Elm_Kernel_Json_runOnString(t[optDec], t[optStr])));
+        TEST_ASSERT(alloc::boolValue(Elm_Kernel_Utils_equal(t[back], t[opts]).toHPointer()));
+    }
 
     // Scalars are plain forms; customs, Maybe and the sentinel as the mapping says.
     size_t just = t.keepHP(alloc::justKind(alloc::unboxedInt(5), 1));
@@ -577,6 +672,12 @@ void test_json_views() {
     TEST_ASSERT(eq(t, rectView, rectParsed) && hashOf(t, rectView) == hashOf(t, rectParsed));
     size_t dot = t.keepHP(hpFromBits(nullConsWordFor(2)));
     TEST_ASSERT(encode(t, t.keepHP(json::fromTyped(tg::Slot{t.bits(dot), 0, tShape}))) == "{\"tag\":\"Dot\"}");
+    size_t cF = str(t, "contents");
+    size_t dContents = t.keep(Elm_Kernel_Json_decodeField(t[cF], Elm_Kernel_Json_decodeList(Elm_Kernel_Json_decodeInt())));
+    TEST_ASSERT(sameOnBoth(dContents, rectView, rectParsed));
+    size_t tagF = str(t, "tag");
+    size_t dTag = t.keep(Elm_Kernel_Json_decodeField(t[tagF], Elm_Kernel_Json_decodeString()));
+    TEST_ASSERT(sameOnBoth(dTag, rectView, rectParsed));
     size_t expanded = t.keepHP(json::expandView(t.bits(rectView)));
     TEST_ASSERT(json::classify(t.bits(expanded)) == json::Kind::Object && eq(t, expanded, rectView));
     std::vector<Unboxable> rf(2);
@@ -587,6 +688,107 @@ void test_json_views() {
                 "{\"f\":{\"$eco\":\"Json.Auto cannot encode Int -> Int\"},\"n\":1}");
     size_t fnDec = t.keepHP(alloc::custom1(json::kDecAuto, alloc::unboxedInt(tRecFn), 1));
     TEST_ASSERT(!isOk(Elm_Kernel_Json_run(t[fnDec], t[parse(t, "{\"n\":1}")])));
+}
+
+// ---- J10: shapes, seeded keys and the field cache (step 7.1) ------------------------------------------
+
+uint64_t keysWord(Tree& t, size_t obj) {
+    const Custom* c = nullptr;
+    TEST_ASSERT(json::classify(t.bits(obj), &c) == json::Kind::Object);
+    return hpBits(c->values[0].p);
+}
+
+// The elements of the List `list` as UTF-8, in order.
+std::vector<std::string> stringsOf(uint64_t list) {
+    std::vector<std::string> out;
+    for (alloc::ListCursor c(hpFromBits(list)); !c.done(); c.next()) out.push_back(utf8Of(hpBits(c.current().p)));
+    return out;
+}
+
+void test_shapes_and_field_cache() {
+    initAllocator(pressureHeapConfig());
+    Tree t;
+    // Shapes: one keys array per final key sequence.
+    size_t rows = parse(t, "[{\"id\":1,\"name\":\"a\"},{\"id\":2,\"name\":\"b\"},{\"id\":3,\"name\":\"c\"}]");
+    const Custom* arr = nullptr;
+    json::classify(t.bits(rows), &arr);
+    std::vector<size_t> objs;
+    for (u32 i = 0; i < 3; ++i) objs.push_back(t.keep(HPtr::fromBits(json::arrayAt(arr, i))));
+    TEST_ASSERT(keysWord(t, objs[0]) == keysWord(t, objs[1]) && keysWord(t, objs[1]) == keysWord(t, objs[2]));
+    auto sharesWithin = [&](const std::string& a, const std::string& b) {
+        size_t v = parse(t, "[" + a + "," + b + "]");
+        const Custom* c = nullptr;
+        json::classify(t.bits(v), &c);
+        size_t x = t.keep(HPtr::fromBits(json::arrayAt(c, 0))), y = t.keep(HPtr::fromBits(json::arrayAt(c, 1)));
+        return keysWord(t, x) == keysWord(t, y);
+    };
+    TEST_ASSERT(sharesWithin("{\"b\":1,\"0\":2}", "{\"0\":3,\"b\":4}"));  // same final order
+    TEST_ASSERT(sharesWithin("{\"a\":1}", "{\"a\":1,\"a\":2}"));
+    TEST_ASSERT(!sharesWithin("{\"a\":1,\"b\":2}", "{\"b\":1,\"a\":2}"));
+    TEST_ASSERT(sharesWithin("{}", "{}"));
+    // More distinct shapes than are recorded: still parsed and written exactly.
+    std::string many = "[";
+    for (int i = 0; i < 5000; ++i) many += std::string(i ? "," : "") + "{\"k" + std::to_string(i) + "\":" + std::to_string(i) + "}";
+    many += "]";
+    TEST_ASSERT(encode(t, parse(t, many)) == many);
+
+    // Seeded keys: decodeString gives what decodeValue gives on the parsed text.
+    std::string text = "[";
+    std::vector<std::string> names;
+    for (int i = 0; i < 2000; ++i) {
+        names.push_back("n" + std::to_string(i));
+        // Two alternating shapes: every lookup of the second misses the cache's entry for the first.
+        if (i % 2) text += std::string(i ? "," : "") + "{\"name\":\"n" + std::to_string(i) + "\",\"id\":" + std::to_string(i) + "}";
+        else text += std::string(i ? "," : "") + "{\"id\":" + std::to_string(i) + ",\"name\":\"n" + std::to_string(i) + "\"}";
+    }
+    text += "]";
+    size_t nameKey = str(t, "name");
+    size_t dec = t.keep(Elm_Kernel_Json_decodeList(Elm_Kernel_Json_decodeField(t[nameKey], Elm_Kernel_Json_decodeString())));
+    size_t s = str(t, text);
+    TEST_ASSERT(stringsOf(okPayload(Elm_Kernel_Json_runOnString(t[dec], t[s])).toBits()) == names);
+    size_t parsed = parse(t, text);
+    TEST_ASSERT(stringsOf(okPayload(Elm_Kernel_Json_run(t[dec], t[parsed])).toBits()) == names);
+    // Encode-built objects: no shared keys, the search still answers.
+    size_t f = t.keep(identityClosure());
+    size_t built = t.keep(Elm_Kernel_Json_emptyArray());
+    for (int i = 0; i < 50; ++i) {
+        size_t o = t.keep(Elm_Kernel_Json_emptyObject());
+        size_t v = str(t, names[static_cast<size_t>(i)]);
+        o = t.keep(Elm_Kernel_Json_addField(t[nameKey], t[v], t[o]));
+        o = t.keep(Elm_Kernel_Json_wrap(t[o]));
+        built = t.keep(Elm_Kernel_Json_addEntry(t[f], t[o], t[built]));
+    }
+    built = t.keep(Elm_Kernel_Json_wrap(t[built]));
+    std::vector<std::string> first50(names.begin(), names.begin() + 50);
+    TEST_ASSERT(stringsOf(okPayload(Elm_Kernel_Json_run(t[dec], t[built])).toBits()) == first50);
+
+    // 40 field decoders over one shape (more than the cache's 32 entries) joined by a collecting callback.
+    const int nk = 40, nrows = 60;
+    std::string wide = "[";
+    for (int r = 0; r < nrows; ++r) {
+        wide += r ? ",{" : "{";
+        for (int k = 0; k < nk; ++k)
+            wide += std::string(k ? "," : "") + "\"k" + std::to_string(k) + "\":\"" + std::to_string(r) + "_" + std::to_string(k) + ";\"";
+        wide += "}";
+    }
+    wide += "]";
+    size_t join = t.keep(eco_alloc_closure_fn(reinterpret_cast<void*>(&appendEvaluator), 2, 0));
+    size_t k39 = str(t, "k39");
+    size_t row = t.keep(Elm_Kernel_Json_decodeField(t[k39], Elm_Kernel_Json_decodeString()));
+    for (int k = nk - 2; k >= 0; --k) {
+        size_t kn = str(t, "k" + std::to_string(k));
+        size_t fk = t.keep(Elm_Kernel_Json_decodeField(t[kn], Elm_Kernel_Json_decodeString()));
+        row = t.keep(Elm_Kernel_Json_map2(t[join], t[fk], t[row]));
+    }
+    size_t wideDec = t.keep(Elm_Kernel_Json_decodeList(t[row]));
+    size_t ws = str(t, wide);
+    std::vector<std::string> want;
+    for (int r = 0; r < nrows; ++r) {
+        std::string w;
+        for (int k = 0; k < nk; ++k) w += std::to_string(r) + "_" + std::to_string(k) + ";";
+        want.push_back(w);
+    }
+    TEST_ASSERT(stringsOf(okPayload(Elm_Kernel_Json_runOnString(t[wideDec], t[ws])).toBits()) == want);
 }
 
 }  // namespace
@@ -601,4 +803,5 @@ void registerJsonKernelTests(Testing::TestSuite& suite) {
     suite.add(Testing::UnitTest("JsonKernel J7 GC pressure", test_gc_pressure));
     suite.add(Testing::UnitTest("JsonKernel J8 JSONTestSuite corpus", test_json_test_suite));
     suite.add(Testing::UnitTest("JsonKernel J9 JSON views (Json.Auto) under GC pressure", test_json_views));
+    suite.add(Testing::UnitTest("JsonKernel J10 shapes, seeded keys and the field cache", test_shapes_and_field_cache));
 }

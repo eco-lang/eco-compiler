@@ -12,11 +12,12 @@
 //     HPointer person;
 //     if (!b.finish(&person)) report(b.error());
 //
-// It builds the plain heap forms compiled code reads for a type pinned by `Dynamic.witness` (MONO_032):
-// records in layout order with their unboxed fields, Customs with their constructor tags, nullary
-// constructors as null-cons words, `Nothing` as the Empty constant, lists, tuples, elm/core Arrays, Dicts as
-// balanced red-black trees, and Sets. A type in an optimised form (an erased Wrapper, a Nullable or Tagged
-// type) other than elm/core's Set is refused, since a witnessed type never has one.
+// It builds the heap forms compiled code reads for each type, as the type table describes them: records in
+// layout order with their unboxed fields, Customs with their constructor tags, nullary constructors as null-cons
+// words, `Nothing` as the Empty constant, lists, tuples, elm/core Arrays, Dicts as balanced red-black trees, and
+// Sets; and the optimised forms (plans/json-value-native-representation.md step 7.2): an erased Wrapper as its
+// field (MONO_031), a Nullable type's null word and bare value (HEAP_085), a Tagged type's tagged words
+// (HEAP_086). It writes exactly what `tg::view` reads.
 //
 // It is iterative: the open containers are frames on the C++ heap and the values built so far one rooted
 // stack (`RootedElems`), so neither the nesting depth nor the length of a list uses the native stack. Every
@@ -65,6 +66,8 @@ public:
     // A record: then `selectField` before each field's value; every field must be given.
     bool beginRecord(uint32_t typeId);
     bool selectField(std::string_view name);
+    // `selectField` by the field's slot (its index in the type table's layout order), for a caller that knows it.
+    bool selectSlot(uint32_t slot);
     // A constructor by name: one value per argument, then `end()`. A constructor without arguments is
     // complete at once (no `end()`).
     bool beginCtor(uint32_t typeId, std::string_view ctorName);
@@ -82,7 +85,9 @@ public:
     const std::string& error() const { return error_; }
 
 private:
-    enum class FrameKind : uint8_t { List, Array, Tuple, Record, Ctor, Just, Dict, Set };
+    // `Wrap` is an optimised constructor of one argument whose value is that argument's own word: an erased
+    // Wrapper, a Nullable type's value constructor, a Tagged type's bare constructor (with its tag set).
+    enum class FrameKind : uint8_t { List, Array, Tuple, Record, Ctor, Just, Dict, Set, Wrap };
     struct Frame {
         FrameKind kind;
         uint32_t typeId;
@@ -92,6 +97,8 @@ private:
         int32_t selected = -1;   // Record: the slot `selectField` chose
         uint32_t filled = 0;     // Record: fields given
         std::vector<bool> seen;  // Record
+        bool tagged = false;      // Ctor, Wrap: the result's word carries `ctorId` in bits 43-52 (HEAP_086)
+        bool boxedOnly = false;   // Wrap: the argument must be boxed (a Nullable's or a bare constructor's)
     };
 
     bool fail(std::string message);

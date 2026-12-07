@@ -1,14 +1,16 @@
-module JsonAutoBench exposing (decodeText, encodeHandwritten, encodeText, roundTrip)
+module JsonAutoBench exposing (decodeHandwritten, decodeText, encodeHandwritten, encodeText, roundTrip)
 
 {-| eco/system's `Json.Auto` against handwritten JSON code, on dc-json-list-map5's 20,000 rows
 (plans/json-value-native-representation.md, steps 5-6 exit): `roundTrip` encodes the rows with
 `Json.Auto.encode` and decodes them back with `Json.Auto.decoder` (a view of its own type comes back at
 once, so the cost doesn't grow with the rows); `encodeText` writes the rows' view as text, `encodeHandwritten`
 the same rows with a handwritten encoder; `decodeText` decodes the rows' text with `Json.Auto.decoder`, which
-jr-rows-decode does with a handwritten decoder. Each workload checks its own result. Native only.
+jr-rows-decode does with a handwritten decoder; `decodeHandwritten` decodes the rows' view with that handwritten
+decoder, which reads the view in place (step 7.3; jr-rows-decode-value does it on a parsed Value). Each workload
+checks its own result. Native only.
 -}
 
-import DirectCallKernels exposing (rowCount, rowsJson, triangle)
+import DirectCallKernels exposing (rowCount, rowDecoder, rowsJson, triangle)
 import Json.Auto
 import Json.Decode as Decode
 import Json.Encode as Encode
@@ -81,3 +83,14 @@ encodeHandwritten size =
 decodeText : Int -> Bool
 decodeText size =
     List.all (\_ -> Result.map idSum (decodeRowsText rowsJson) == Ok (triangle rowCount)) (List.range 1 size)
+
+
+decodeHandwritten : Int -> Bool
+decodeHandwritten size =
+    let
+        view =
+            Json.Auto.encode rows
+    in
+    List.all
+        (\_ -> Result.map (List.foldl (\r acc -> acc + r.id) 0) (Decode.decodeValue (Decode.list rowDecoder) view) == Ok (triangle rowCount))
+        (List.range 1 size)

@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-07
-remaining: "Steps 0-6 implemented and tested (targeted suites, elm-tests, eco-system E2E); owed: the full gate (corpus, self-compile, bootstrap) and the ECO_HEAP_VALIDATE run, both on the user's go. Step 7 (optional) not started; the Json.Auto text decoder is 1.8x a handwritten one (ja-decode-text), its first candidate."
+remaining: "Steps 0-6 implemented and tested (targeted suites, elm-tests, eco-system E2E; final bench 20261207-180629-json-final); owed: the full gate (corpus, self-compile, bootstrap) and the ECO_HEAP_VALIDATE run, both on the user's go. Step 7 (7.1, 7.2, 7.3) implemented and tested, measured as suite json-step7; the full gate is owed for it too (7.2 changes what the compiler optimises). Port encoders as views deferred to a later ports plan."
 ---
 
 # Native JSON: one Value representation, our own parser and writer, and Json.Auto
@@ -472,7 +472,8 @@ arity-0 CAF over `witness` (this step's `decoder`) is specialized per type.
 5. Representation: `witness` pins every decoded type, nested types included, to its plain heap form (Dynamic plan,
    Visibility), program-wide; so a type that is both encoded and decoded is plain everywhere, its `from` values and
    the decoder's results share one representation and one id, and the step 6 fallback builds only plain forms.
-   Types only encoded keep their optimised representations (`from` is `Transparent`).
+   Types only encoded keep their optimised representations (`from` is `Transparent`). (Superseded by step 7.2:
+   decoded types keep their optimised forms too.)
 6. Native kernel `elm-kernel-cpp/src/json/JsonAutoExports.cpp`, exporting `Eco_Kernel_JsonAuto_*`. It lives in
    elm-kernel-cpp, not as an `eco_system_module`, because it needs the Json kernel's forms, `jsonFloat`, the
    decoder interpreter and `JsonMapping.hpp`, and eco/system libraries can't link elm-kernel-cpp
@@ -616,16 +617,219 @@ encode [ 1, 2 ]`); a caller who wants the type compared compares Dynamics. The w
 Exit: measure a round trip of a 20,000-row list (flat in the size) and `Encode.encode` of a view against a
 handwritten encoder, as an `ecoOnly` workload in Bench.elm.
 
-### Step 7 (optional, if the profiles ask)
+### Step 7. Faster decoding: shapes, optimised decoded types, views read in place
 
-- Shapes: objects parsed with the same key sequence share one key array (the intern table can key sequences, and
-  can be seeded with decoder field names so `DEC_FIELD` hits by pointer), and each `field` node keeps a one-entry
-  cache (key array, index).
-- Outgoing port encoders as views.
-- Decoded types keeping their optimised representations: needs the Dynamic plan's v2 (`witness` listed in
-  `Visibility.kernelUse`, the builder handling Wrapper, Nullable and Tagged forms; the recorded pre-erasure use
-  types make the ids agree).
-- Reading views in place in the decoder interpreter instead of the one-level conversion.
+Decided with the user on 2026-12-07: items 7.1, 7.2 and 7.3 below. The fourth item of the earlier outline,
+outgoing port encoders as views, is **deferred to a later ports plan**: ports should stop passing data as JSON text
+first (today a JSON port's value becomes a Value through the generated encoder, then text through
+`eco_json_encode_utf8`, and the reverse on the way in), and that change owns the question.
+
+Baseline: suite `20261207-180629-json-final` (local-dev/bench-history; scratchpad `jsonm/final`). The decoder
+workloads it targets, native ms at native sizes: jr-rows-decode 259, jp-coord-decode 290, json-decoders 91,
+dc-json-list-map5 60, json-dict 152, jr-rows-field 25, jp-coord-decode-value 185; ja-decode-text 485 (the Json.Auto
+text decoder) against jr-rows-decode's 259 for the same rows.
+
+Two rules bound every item:
+- **No mutable kernel stores** (the user's immutability rule): a cache never lives in a heap object (not in a
+  decoder node, not in a Value). Caches are C++ memory owned by one call of the interpreter and dropped when it
+  returns.
+- **FORBID_HEAP_005**: equal words mean the same object, so a cache *hit* on equal words is sound; unequal words
+  prove nothing, so a miss always falls back to the full search, never to "absent".
+
+#### 7.1 Shapes: shared key arrays, seeded keys, field caches, a leaner Json.Auto tape decoder
+
+All in `elm-kernel-cpp/src/json/JsonExports.cpp` unless named; line numbers are of 2026-12-07.
+
+1. **Shared key arrays** (`HeapSink`, its `endObject`).
+   - Add to `HeapSink`: `RootedSlots shapeKeys_` (keys array forms), `std::vector<std::vector<uint32_t>> shapeIds_`
+     (the intern-id sequence of each, C++ memory) and `std::unordered_map<uint64_t, std::vector<uint32_t>>
+     shapeByHash_` (hash of an id sequence to indices into both). Declare `shapeKeys_` after `vals` and `keyStrs`,
+     so the three `RootedSlots` are constructed and destroyed last-in first-out.
+   - In `endObject`, after the member order is final (`idBuf[0, m)`): hash `idBuf[0, m)` (FNV-1a over the ids and
+     `m`), look the hash up, and accept a candidate only when its stored id sequence is equal element by element.
+     On a hit, build only the values form (`json::buildArrayForm(vals, o.vals, m)`), push it, and make the object
+     with a new `json::buildObjectFormWithKeys(HPointer keys, HPointer values)` (JsonMapping.cpp: `custom2(kObject,
+     keys, values)`, both rooted by the call). On a miss, build both forms as today, then push the keys form
+     (`json::objectKeys` of the result, read before any allocation) on `shapeKeys_` and record its ids. Objects of
+     0 members share too (one empty keys form per parse).
+   - Bound: at most 4,096 shapes per parse (then stop recording; later objects build their own keys), so a
+     document of all-distinct shapes costs no more than today.
+   - Nothing reads key arrays by identity except the field cache (3), so sharing changes no result.
+2. **Keys seeded with the decoder's field names** (`Elm_Kernel_Json_runOnString` :2289, `eco_json_run_on_utf8`).
+   - New `static void collectFieldNames(HPointer decoder, std::vector<uint64_t>& names)`: an explicit-stack walk
+     of the decoder tree that allocates nothing. It visits `DEC_FIELD` (name `values[0]`, decoder `values[1]`),
+     `DEC_INDEX` (`values[1]`), `DEC_LIST`, `DEC_ARRAY`, `DEC_KEYVALUE` (`values[0]`), `DEC_ONEOF` (the decoders of
+     the Elm List in `values[0]`, through `alloc::ListCursor`), `DEC_MAP1`-`DEC_MAP8` (`values[1..n]`) and
+     `DEC_ANDTHEN` (its inner decoder `values[1]` only: the callback's decoders are not known). Constants and
+     every other ctor (`DEC_NULL`'s fallback is a value, not a decoder; `kDecAuto` has none) stop the walk. A node
+     is visited once (a `std::vector<uint64_t>` of visited words, compared within this walk, which allocates
+     nothing, so words are stable); at most 4,096 nodes and 1,024 names.
+   - New `HeapSink::seed(HPointer name)`: reads the name's units (any form, `StringOps::forEachSegmentEx`, the
+     Empty constant as no units), interns them exactly as `internUnits` does, but pushes `name` itself on
+     `keyStrs` instead of making a String. A name already interned is skipped. Call it for every collected name
+     after the sink is constructed and before the lexer runs; `names` holds words read with no allocation since
+     the walk, and `seed` allocates nothing on the Elm heap.
+   - A parsed key equal to a field name is then that name's String object, and `json::stringsEqual` returns on its
+     `a == b` test. The Value keeps the name String alive, which is harmless (Strings are immutable).
+3. **A field cache per interpreter call.**
+   - New `struct DecodeCtx { RootedSlots words; struct Entry { uint32_t node, keys, index; }; Entry entries[32];
+     uint32_t count = 0, next = 0; };` where `node` and `keys` index `words` (one rooted record for the context).
+     `Json_run`, `Json_runOnString`, `eco_json_run_on_utf8` and `decodeAuto`'s callers create one on their stack
+     before the first decode and pass it down; `runDecoder`, `firstFailingElement` and `firstFailingField` take
+     `DecodeCtx&`. A callback that runs `Json.run` again gets its own context.
+   - In the `DEC_FIELD` arm, for a plain object: read the current decoder word and the object's keys word; scan
+     the entries for one whose `words[node]` equals the decoder word and whose `words[keys]` equals the keys
+     word. A hit gives the member index; a miss (FORBID_HEAP_005: unequal words prove nothing) searches as today
+     and then stores (decoder, keys, index) in `entries[next]`, `next = (next + 1) % 32`, writing the two words
+     into the entry's existing `words` slots (or pushing them, the first 32 times).
+   - The cache is C++ memory owned by the call (no heap object is ever written: the immutability rule) and is
+     dropped when the call returns.
+4. **The Json.Auto tape decoder** (`AutoDecode`), which 1-3 do not reach (it reads a `JsonTape::Document`):
+   - **Member probe**: in the `Record` arm, keep the previously matched member node; for each field (name order)
+     try the member after it first (`d_.at(prev).next`, comparing `text == name`), then `Document::member`. Text
+     written by `Json.Auto.encode` (fields in name order) matches each field in one compare.
+   - **Slots, not names**: add `bool dyn::Builder::selectSlot(uint32_t slot)` (DynamicBuilder.hpp/.cpp: the body
+     of `selectField` :122-135 after its name search); the decoder already has the slot from
+     `tg::recordSlotInNameOrder`, so `OpKind::Select` carries the slot and calls `selectSlot`.
+   - **No string per op**: `Op::text` (a `std::string`) becomes `const std::string* text` pointing into the tape
+     (member keys, `Node::text`, stable while the document lives) or into a `std::deque<std::string>` owned by
+     the `AutoDecode` for the two literal keys (`"contents"`, `"tag"`).
+5. Tests (`test/kernel/JsonKernelTest.cpp`):
+   - **J10 shapes**: parse the J9 rows text (3,000 objects): every object's keys word is the same (read with
+     `json::objectKeys`); `{"b":1,"0":2}` and `{"0":3,"b":4}` share a keys array (same final order), `{"a":1}` and
+     `{"a":1,"a":2}` share, `{"a":1,"b":2}` and `{"b":1,"a":2}` do not; 5,000 objects of distinct key sets parse
+     and write back exactly (the 4,096 bound).
+   - **J10 seeding**: `runOnString (list (field "name" string))` over the rows gives the same result as
+     `decodeValue` of the same decoder on the parsed Value; a decoder with `oneOf`, `andThen`, `at` and `map8`
+     nodes and a cyclic-free 10,000-node decoder tree (the bounds) decode correctly.
+   - **J10 cache**: rows of two alternating shapes (every lookup misses) and of one shape decode identically to
+     `decodeValue` on Encode-built objects (no shared keys); under `pressureHeapConfig` with a `map2` callback that
+     runs `allocateGarbageInts` (a collection between hits); 40 distinct field decoders over one shape (more than
+     32 entries: evictions).
+   - **J9** gains a Json.Auto text decode of the rows written by `encode` (the probe path) and of the same rows
+     with members shuffled (the fallback path), both equal to the original list.
+   - Existing suites: `test/elm-json`, `test/eco-elm-json`, `test/elm-conformance/src/Json*`,
+     `test/eco-system/src/JsonAuto*`, `JsonKernel`.
+6. Exit: measure once against the baseline. Expected direction (not measured): jr-rows-decode, jp-coord-decode,
+   dc-json-list-map5, json-decoders and jr-rows-field down (fewer key compares); json and jp-coord-parse down a
+   little (one keys array per shape); ja-decode-text down towards jr-rows-decode.
+
+#### 7.2 Decoded types keep their optimised representations (the Dynamic plan's v2 of `witness`)
+
+Today `Dynamic.Internal.witnessFor` is deliberately unlisted in `Compiler.IR.Kernel.Visibility` (comment at
+Visibility.elm:415), so MONO_032 closes deny-all over its result type `Witness a`, the witnessed `a` included:
+every type a `Json.Auto.decoder` or `Dynamic.to` is used at, and every type nested in it, keeps its plain heap form
+program-wide. Wrapper erasure (`EraseWrappers`, MONO_031), nullable Maybes (`NullableMaybe`, HEAP_085) and tagged
+unions (`TaggedUnions`, HEAP_086) then never apply to those types anywhere in the program. A kernel call is not a
+representation meet (`Monomorphize/RepresentationMeets.elm`, header), so the visibility listing is the only pin.
+
+1. **Builder** (`runtime/src/allocator/DynamicBuilder.cpp`; `customKindOk` :45-53 refuses these kinds today).
+   It must write exactly what `tg::view` (TypeGraph.cpp, its `Wrapper`, `Nullable` and `Tagged` cases) reads:
+   - **Kinds after erasure**: `staticKind(typeId)` (:33) follows a `Wrapper` type to its one constructor's field
+     type, repeatedly (a wrapper over a wrapper), so a Wrapper over Int is kind 1, over Float 2, over Char 3, else 0.
+     Every record field, tuple slot, list head and constructor field already takes its kind from `staticKind`.
+   - **Wrapper** (kind `Wrapper`, not Set): `beginCtor` opens a frame `FrameKind::Wrap` expecting one value;
+     its `end()` pops that value and pushes it unchanged, with its kind (no allocation). Set as a Wrapper keeps its
+     current path.
+   - **Nullable** (`data.nullable`): the constructor named by `string(null_name & 0xFFFFF)` is complete at once
+     and pushes `hpFromBits(nullableNullWord(null_name))` (Heap.hpp:444: the Empty constant or a spare word); the
+     value constructor (`value_name`) opens a `Wrap` frame whose one value must be boxed (kind 0; the builder fails
+     otherwise, since a null word must stay distinguishable from it), pushed unchanged.
+   - **Tagged** (`findCtor` by id, `ctorIsBare`): a nullary constructor pushes its plain null-cons word
+     (`nullConsWordFor(ctor_id)`), untagged (HEAP_086: "a Nullary one keeps its null-cons word"); a bare
+     constructor opens a `Wrap` frame whose value (boxed) is pushed as `word | (ctor_id << 43)`; any other
+     constructor builds its Custom as today (`ctor` = its id, fields by `staticKind`) and, when its id is not 0,
+     pushes the Custom's word with `ctor_id << 43` set (index 0 stays untagged).
+   - **Maybe**: `beginMaybe` dispatches on the type's kind: `Custom` as today (`Nothing` the Empty constant,
+     HEAP_010; `Just` a `justKind` Custom); `Nullable` and `Tagged` through the paths above with the constructor
+     names `Nothing` and `Just`.
+   - `customKindOk` accepts the three kinds; the assertion text in the Dynamic plan's builder table (dynamic.md,
+     "Any other Wrapper, Nullable or Tagged kind is an assertion failure") changes with it.
+2. **Compiler** (`compiler/src/Compiler/IR/Kernel/Visibility.elm`): add to `kernelUse`
+   `List.map (\n -> ( ( "Dynamic", n ), Inspects [ ( "eco/system:Dynamic.Internal", "Witness" ) ] )) [ "witnessFor" ]`,
+   and replace the "`witnessFor` is deliberately unlisted" comment (:413-416) and the step 5.5 comment of the
+   JsonAuto rows (:418-421) with one saying witnessed types keep their representations and the builder builds
+   them. `Witness` stays `kernelOwned` (C++ builds it); its declared closure has only its `Int` field, so `a`
+   is not entered. Update the `design_docs/elm_kernel_functions.csv` row `Eco.Kernel.Dynamic.witnessFor`
+   (Visibility column `Inspects`, the type). Nothing else changes: `DynamicTypes` passes the id of the
+   pre-erasure use type to both `from` and `witnessFor`, so a value encoded with `from` and a decoder's witness
+   name the same table entry, which describes the representation the program uses (MONO_031: the table gives
+   erased types kind Wrapper); the Dynamic plan's step 0.5 check keeps record layouts in the table equal to the
+   erased heap.
+3. **Readers**: none change; `tg::view` peels all three forms, and `fromTyped`, the writer, `==`, the hash and the
+   Dynamic kernels read through it.
+4. **Docs**: plans/dynamic.md (its Visibility step 7 and builder table), this plan's step 5.5 and HEAP_094's last
+   sentence ("a type the Json.Auto decoder builds is pinned plain by Dynamic.witnessFor"), which this item makes
+   false.
+5. Tests:
+   - `test/allocator/TypeGraphTest.cpp` (where the builder's tests are): build with the builder every form of the
+     fixture's `tQ` (Wrapper over Float, kind 2 in `tRecQ`), `tNullable` (both constructors), `tTagged` (bare `A`,
+     nullary `B`), and a new tagged type with a boxed constructor at index 0 and at index 1, each alone and nested in
+     a record, a list and a `Just`; for each, `tg::view` gives the constructor and fields back, and `==` holds
+     against the same value made with `alloc::` helpers; one run under `pressureHeapConfig`.
+   - `test/kernel/JsonKernelTest.cpp` J9: Json.Auto decode (tape path) at those fixture types.
+   - `compiler/tests/Compiler/MonoOpt/KernelVisibleTest.elm`: a program using `type UserId = UserId Int` only under
+     `Dynamic.Type.witness` (and a `Maybe String` field) no longer has it in the kernel-visibility set.
+   - `test/eco-system/src/JsonAutoRoundTripTest.elm`: a record with a `UserId` field, a `Maybe String` field and a
+     tagged union (`type Msg = Click | Named String | Moved Int Int`), each type also used outside Json.Auto,
+     round-trips in memory and through text (native; JS prints True as the other lines do);
+     `DynamicRoundTripTest.elm`'s "optimised forms" line covers `Dynamic.to` at them.
+   - The full gate on the user's go (corpus and self-compile: the compiler pins fewer types).
+6. Exit: the JSON workloads decode records of primitives, so expect them flat; check that the whole suite is flat.
+
+#### 7.3 Views read in place by the decoder interpreter
+
+Today a decoder that takes a JSON view apart (`DEC_LIST`, `DEC_ARRAY`, `DEC_FIELD`, `DEC_INDEX`, `DEC_KEYVALUE`)
+first expands it one level with `json::expandView` (runDecoder's prologue), allocating a Value per child of every
+level it reads. This item decodes a view's children where they are.
+
+1. **Mapping API** (`runtime/src/allocator/JsonMapping.hpp/.cpp`):
+   - make `materialize(const Node&)` public (it is in the anonymous namespace today): the Value of any node, a
+     scalar's plain form, a typed container's view, a synthetic container's one plain level;
+   - add `bool strEqualWord(const Str& s, uint64_t word)`: compares a mapping string with a String word unit by
+     unit without building `std::u16string`s (today's `strEqual` builds two for mixed forms).
+2. **Input of `runDecoder`**: `static uint64_t runDecoder(HPointer decoderHP, const DecodeInput& in, DecodeCtx&)`,
+   where `struct DecodeInput { bool typed; uint64_t word; json::Node node; }` (a plain Value word, or a typed node
+   of src `Typed`, `CtorContents`, `MaybeBox`, `DictPair` or `Scalar`). At entry `runDecoder` roots the input's
+   boxed words in its own `StackRootGuard`s: `word`, and for a typed node `node.word` (a scalar String) and
+   `node.slot.bits` / `node.slot2.bits` when their kind is 0; it re-reads them after every GC point (a lambda
+   `currentNode()` that copies the node with the rooted words written back). Unboxed slot bits (kind 1-3) are
+   kept as they are and never rooted (an unboxed Int must not be traced). A plain input that is a `json::kView`
+   is turned into its typed node at entry (`json::nodeOfWord`), so the arms see views only as typed nodes.
+3. **Scalars**: `DEC_INT`, `DEC_FLOAT`, `DEC_BOOL`, `DEC_STRING` and `DEC_NULL` read a typed `Scalar` node
+   directly: an Int gives `Ok` of kind 1 with no Value; a String node of form `Word` gives that String; of form
+   `Utf8` or `CodePoint` (a constructor name, a Char) a new String (`json::materialize`). Their failures, and
+   `DEC_VALUE`, materialise the input (`json::materialize`), so error texts and `decodeValue` results are
+   unchanged.
+4. **Containers on a typed node**:
+   - `DEC_FIELD` on a record: find the field by name among `tg::childName(v, k)` (ASCII compare against the
+     decoder's name units, `strEqualWord`), then decode `tg::child(v, k)` as a typed input; on other objects
+     (a constructor's `tag`/`contents`, a Dict with String keys, a sentinel) walk a `json::Cursor` and compare
+     keys with `strEqualWord`. The search allocates nothing; the one child is decoded.
+   - `DEC_INDEX`: a cursor stepped `i` times (tuples and constructor contents by `tg::child` directly).
+   - `DEC_LIST`, `DEC_ARRAY`, `DEC_KEYVALUE`: copy the children's (key, node) pairs into a buffer first, since a
+     `tg::ListCursor`/`DictCursor` holds raw addresses that a collection would leave stale: a
+     `std::vector<json::Node>` (and keys) whose boxed words are mirrored in one `RootedSlots`, written back into
+     each node before it is decoded. Filling the buffer allocates nothing on the Elm heap. Then decode each
+     element as today (same order, same `firstFailing*` rescans, now over the buffer).
+   - Plain (Word) objects and arrays keep today's code, including 7.1's cache.
+5. `json::expandView` stays (JsonMapping) but the interpreter no longer calls it.
+6. Tests:
+   - J9: handwritten decoders over every typed form, each compared with the same decoder on the view's parsed
+     text: record field (`field`, `at`), tuple and constructor contents (`index`), `list` and `array` over a List,
+     an Array and a Set, `keyValuePairs`/`dict` over a Dict with String keys and `list (index 0 ...)` over one with
+     Int keys, a bracketed and a plain `Maybe`, a sentinel; failures give the same error text as on the parsed text;
+     under `pressureHeapConfig` with a `map2` callback that collects; a 100,000-element List view decoded with
+     `list int` (no Value per element: count `Objects allocated` against the length, as a sanity check only).
+   - `JsonAutoRoundTripTest.elm` "handwritten decoders": add `index`, `keyValuePairs` and `list` over a Set and a
+     Dict view; both backends.
+7. Exit: a new eco-only workload `ja-decode-handwritten` in `examples/benchmarks/src/JsonAutoBench.elm` (the
+   20,000 rows' view decoded with `Decode.list DirectCallKernels.rowDecoder`, checking the id sum once and the
+   first row after), measured against jr-rows-decode-value (155 ms, the same decoder on a parsed Value).
+
+Order: 7.1, then 7.3, then 7.2 (it changes what the compiler optimises and needs the full gate). Build, run the
+targeted tests, and measure once against the baseline after each; the licence pins of `JsonExports.cpp` need a
+re-audit row after each (`kernel-license-audit.csv`, then `check-kernel-license-manifest.sh --update`).
 
 ## Json.Auto mapping decisions (taken with the user, 2026-12-07)
 
@@ -778,3 +982,46 @@ node answers), JSON views on the fixture graph under GC pressure); `test/elm-con
 property check). `DynamicJsonEqualityTest`'s XFAIL-NATIVE pin is removed (it passes).
 
 Invariants: HEAP_093 (the Value forms), HEAP_094 (JSON views); HEAP_046's text updated.
+
+### Step 7 review (2026-12-07)
+
+An adversarial pass over the first write-up of step 7, against the code, corrected:
+- Tagged unions: a nullary constructor keeps its plain null-cons word and a boxed constructor at index 0 is not
+  tagged (HEAP_086); the write-up tagged both.
+- The builder's tests live in `test/allocator/TypeGraphTest.cpp`; there is no `DynamicBuilderTest.cpp`.
+- `DEC_NULL` holds a fallback value, not a decoder: the seeding walk must not enter it.
+- `json::strEqual` builds two `std::u16string`s for mixed forms: in-place reads need `strEqualWord`.
+- `materialize` was private to JsonMapping.cpp; 7.3 needs it public.
+- The shared-keys test compared source order; sharing is by the final (deduplicated, JavaScript-ordered) keys.
+- `ja-decode-text` runs the Json.Auto tape decoder, which the outlined 7.1 never reached: 7.1.4 is that item.
+- `beginMaybe` must dispatch on the Maybe type's kind (Custom, Nullable, Tagged); a Nullable's value field must be
+  boxed; `staticKind` must follow erased wrappers to their field's kind.
+- The decoder interpreter's input becomes either a Value word or a typed node, with explicit rooting rules for
+  boxed and unboxed slot words.
+- Checked and kept: MONO_031's "meets a type variable" condition does not count kernel calls
+  (`RepresentationMeets.elm`), so listing `witnessFor` is the only compiler change 7.2 needs; caches are C++ memory
+  of one call (the immutability rule) and trust only equal words (FORBID_HEAP_005).
+
+### Step 7 implementation notes (2026-12-07)
+
+All three items are in the tree, as specified above, with these differences:
+- 7.1.3: the context is reached through a per-thread pointer (`DecodeCtx::current`, saved and restored by each
+  context) rather than a new `runDecoder` parameter; `Json.run`, `Json.runOnString` and `eco_json_run_on_utf8`
+  each install one.
+- 7.3: views are decoded by a separate `runDecoderNode` (a typed node as input) for `field`, `index`, `list`,
+  `array`, `keyValuePairs`, `mapN` and the scalar decoders; every other decoder gets the node's Value (a view in
+  O(1)). Two additions the profile asked for: the per-call cache also maps (`field` node, record type id) to the
+  field's slot, and a scalar decoder on a scalar child is answered inline (`decodeScalarNode`).
+  `json::nodeOfSlot` answers a primitive slot before viewing it. Measured once on the way (ja-decode-handwritten,
+  18 decodes of the 20,000 rows' view): the one-level expansion took 1,348 ms, reading in place 179 ms.
+- `makeOkKinded` and `makeDecoder1Kinded` build with `custom1`, without a `std::vector` per `Ok` (every decoder).
+- 7.2: as specified; the builder's tests are `TypeGraph: the builder builds erased, nullable and tagged forms
+  as the walker reads them`, J9's optimised-forms block, `KernelVisibleTest`'s witnessFor case and
+  `JsonAutoRoundTripTest`'s "optimised forms" line, whose compiled type table shows `Msg` Tagged, `UserId`
+  Wrapper and the `Maybe String` field Nullable.
+- Measured once (suite `20261207-185714-json-step7` against `20261207-180629-json-final`): the eight JSON workloads
+  -9.6 % (geomean), the rest of the suite -0.3 %; jr-rows-decode 259 -> 205 ms, jp-coord-decode 290 -> 216,
+  dc-json-list-map5 60 -> 45, jr-rows-decode-value 155 -> 116, ja-decode-text 485 -> 360, ja-decode-handwritten 174
+  (expansion: 1,348). That run showed ja-roundtrip 98 -> 136 ms: every `Json.run` set up a field cache. Fixed
+  after it (no cache for a Json.Auto decoder, none reserved until used, `makeView` without a `std::vector`):
+  80 ms, a quick run.

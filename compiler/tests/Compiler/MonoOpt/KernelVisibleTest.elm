@@ -26,7 +26,8 @@ test exercises one rule:
   - from the kernel review (`design_docs/elm_kernel_functions.csv`):
     `String.foldl` only moves its accumulator, `Process.sleep` is found under
     its own home, and `HttpServer.createServerWith`, which reads a `Maybe`
-    option's tag and field, keeps that instantiation boxed.
+    option's tag and field, keeps that instantiation boxed; `Dynamic.witnessFor` builds a Witness but
+    never its witnessed type, which stays erasable.
 
   - a kernel reached only through an alias global (`kInfo = Eco.Kernel.Tls.info`,
     whose shared node has type variables where the kernel's types are) is
@@ -245,6 +246,10 @@ suite =
         , test "Process.sleep is listed under its own home: the task's error type stays erasable" <|
             withKv (\kv w _ -> visible kv w |> Expect.equal False)
                 (\w _ -> [ kernelCall "Process" "sleep" [ local "ms" Mono.MFloat ] (taskOf w Mono.MUnit) ])
+        , test "Dynamic.witnessFor builds a Witness, never the witnessed type: a witnessed wrapper stays erasable" <|
+            -- plans/json-value-native-representation.md step 7.2: the Dynamic builder builds optimised forms.
+            withKv (\kv w _ -> visible kv w |> Expect.equal False)
+                (\w _ -> [ kernelCall "Dynamic" "witnessFor" [ local "u" Mono.MUnit ] (Mono.mCustom (ModuleName.Canonical ( "eco", "system" ) "Dynamic.Internal") "Witness" [ w ]) ])
         , test "HttpServer.createServerWith reads its Maybe option: that instantiation stays boxed" <|
             withKv (\kv _ _ -> KernelVisible.isVisibleInstance kv (maybeOf rec) |> Expect.equal True)
                 (\_ _ -> [ kernelCall "HttpServer" "createServerWith" [ local "host" Mono.MString, local "tls" (maybeOf rec) ] Mono.MInt ])

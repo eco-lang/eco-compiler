@@ -31,6 +31,14 @@ bool Builder::fail(std::string message) {
 }
 
 uint8_t Builder::staticKind(uint32_t typeId) const {
+    // An erased Wrapper's slot holds its field (MONO_031), so a wrapper over Int is an unboxed Int.
+    for (int depth = 0; depth < 64 && tg::valid(typeId) && tg::info(typeId).kind == EcoTypeKind::Wrapper &&
+                        tg::builtinOf(typeId) != EcoBuiltin::Set;
+         ++depth) {
+        const EcoCtorInfo* c = tg::ctorAt(tg::info(typeId), 0);
+        if (!c || tg::ctorFieldCount(c) != 1) return 0;
+        typeId = tg::ctorFieldType(c, 0);
+    }
     if (!tg::valid(typeId)) return 0;
     const EcoTypeInfo& t = tg::info(typeId);
     if (t.kind != EcoTypeKind::Primitive) return 0;
@@ -45,11 +53,9 @@ uint8_t Builder::staticKind(uint32_t typeId) const {
 bool Builder::customKindOk(uint32_t typeId, const char* what) {
     if (!tg::valid(typeId)) return fail(std::string(what) + ": not a type of the program's type table");
     EcoTypeKind k = tg::info(typeId).kind;
-    if (k == EcoTypeKind::Custom) return true;
-    if (k == EcoTypeKind::Wrapper && tg::builtinOf(typeId) == EcoBuiltin::Set) return true;
-    if (k == EcoTypeKind::Wrapper || k == EcoTypeKind::Nullable || k == EcoTypeKind::Tagged)
-        return fail(std::string(what) + ": the type is in an optimised representation, which the builder does "
-                                        "not build (a witnessed type is pinned to its plain form)");
+    if (k == EcoTypeKind::Custom || k == EcoTypeKind::Wrapper || k == EcoTypeKind::Nullable ||
+        k == EcoTypeKind::Tagged)
+        return true;
     return fail(std::string(what) + ": not a custom type");
 }
 
@@ -121,22 +127,43 @@ bool Builder::beginRecord(uint32_t typeId) {
 
 bool Builder::selectField(std::string_view name) {
     if (frames_.empty() || frames_.back().kind != FrameKind::Record) return fail("selectField outside a record");
-    Frame& f = frames_.back();
-    const EcoTypeInfo& t = tg::info(f.typeId);
+    const EcoTypeInfo& t = tg::info(frames_.back().typeId);
     for (uint32_t i = 0; i < t.data.record.field_count; ++i) {
         const char* n = tg::fieldName(t.data.record.first_field + i);
-        if (n && name == n) {
-            if (f.seen[i]) return fail("the record field `" + std::string(name) + "` is given twice");
-            f.selected = static_cast<int32_t>(i);
-            return true;
-        }
+        if (n && name == n) return selectSlot(i);
     }
     return fail("the record has no field `" + std::string(name) + "`");
+}
+
+bool Builder::selectSlot(uint32_t slot) {
+    if (frames_.empty() || frames_.back().kind != FrameKind::Record) return fail("selectSlot outside a record");
+    Frame& f = frames_.back();
+    const EcoTypeInfo& t = tg::info(f.typeId);
+    if (slot >= t.data.record.field_count) return fail("selectSlot: no such field");
+    if (f.seen[slot]) {
+        const char* n = tg::fieldName(t.data.record.first_field + slot);
+        return fail("the record field `" + std::string(n ? n : "?") + "` is given twice");
+    }
+    f.selected = static_cast<int32_t>(slot);
+    return true;
 }
 
 bool Builder::beginCtor(uint32_t typeId, std::string_view ctorName) {
     if (!customKindOk(typeId, "beginCtor")) return false;
     const EcoTypeInfo& t = tg::info(typeId);
+    const uint32_t start = static_cast<uint32_t>(stack_.size());
+    if (t.kind == EcoTypeKind::Nullable) {
+        // REP_CONSTANT_003, HEAP_085: the nullary constructor is the type's null word, the other its field.
+        const auto& nl = t.data.nullable;
+        const char* nullName = tg::string(nl.null_name & 0xFFFFFu);
+        const char* valueName = tg::string(nl.value_name);
+        if (nullName && ctorName == nullName) return pushBoxed(hpFromBits(nullableNullWord(nl.null_name)));
+        if (!valueName || ctorName != valueName) return fail("the type has no constructor `" + std::string(ctorName) + "`");
+        Frame f{FrameKind::Wrap, typeId, start, 1};
+        f.boxedOnly = true;
+        frames_.push_back(std::move(f));
+        return true;
+    }
     for (uint32_t i = 0; i < t.data.custom.ctor_count; ++i) {
         const EcoCtorInfo* c = tg::ctorAt(t, i);
         const char* n = tg::ctorName(c);
@@ -144,12 +171,29 @@ bool Builder::beginCtor(uint32_t typeId, std::string_view ctorName) {
         uint32_t fields = tg::ctorFieldCount(c);
         if (fields == 0) {
             // Maybe's Nothing is the Empty constant (HEAP_010); any other nullary constructor its null-cons
-            // word (HEAP_044).
-            if (tg::builtinOf(typeId) == EcoBuiltin::Maybe) return pushBoxed(alloc::nothing());
+            // word (HEAP_044), which a Tagged type keeps untagged (HEAP_086).
+            if (t.kind == EcoTypeKind::Custom && tg::builtinOf(typeId) == EcoBuiltin::Maybe)
+                return pushBoxed(alloc::nothing());
             return pushBoxed(hpFromBits(nullConsWordFor(c->ctor_id)));
         }
-        Frame f{FrameKind::Ctor, typeId, static_cast<uint32_t>(stack_.size()), fields};
+        if (t.kind == EcoTypeKind::Wrapper && tg::builtinOf(typeId) != EcoBuiltin::Set) {
+            // An erased wrapper (MONO_031) is its one field.
+            frames_.push_back(Frame{FrameKind::Wrap, typeId, start, 1});
+            return true;
+        }
+        if (t.kind == EcoTypeKind::Tagged && tg::ctorIsBare(c)) {
+            // A bare constructor is its one boxed field's word, tagged with its id.
+            Frame f{FrameKind::Wrap, typeId, start, 1};
+            f.ctorId = static_cast<uint16_t>(c->ctor_id);
+            f.tagged = true;
+            f.boxedOnly = true;
+            frames_.push_back(std::move(f));
+            return true;
+        }
+        Frame f{FrameKind::Ctor, typeId, start, fields};
         f.ctorId = static_cast<uint16_t>(c->ctor_id);
+        // A Tagged type's boxed constructor other than index 0 carries its id in its word too.
+        f.tagged = t.kind == EcoTypeKind::Tagged && c->ctor_id != 0;
         frames_.push_back(std::move(f));
         return true;
     }
@@ -159,6 +203,8 @@ bool Builder::beginCtor(uint32_t typeId, std::string_view ctorName) {
 bool Builder::beginMaybe(uint32_t typeId, bool just) {
     if (!tg::valid(typeId) || tg::builtinOf(typeId) != EcoBuiltin::Maybe) return fail("beginMaybe: not a Maybe type");
     if (!customKindOk(typeId, "beginMaybe")) return false;
+    // A Maybe the compiler made nullable or tagged is built as its constructors are.
+    if (tg::info(typeId).kind != EcoTypeKind::Custom) return beginCtor(typeId, just ? "Just" : "Nothing");
     if (!just) return pushBoxed(alloc::nothing());
     Frame f{FrameKind::Just, typeId, static_cast<uint32_t>(stack_.size()), 1};
     f.ctorId = 0;  // Just
@@ -236,7 +282,18 @@ bool Builder::end() {
             kinds[i] = stack_.kind(base + i);
         }
         built = alloc::custom(f.ctorId, values, kinds);
+        if (f.tagged) built = hpFromBits(hpBits(built) | (static_cast<uint64_t>(f.ctorId) << 43));
         break;
+    }
+    case FrameKind::Wrap: {
+        if (n != 1) return fail("a constructor needs exactly its number of arguments");
+        Unboxable v = stack_.get(base);
+        const uint8_t kind = stack_.kind(base);
+        if (f.boxedOnly && kind != 0) return fail("an optimised constructor's argument must be boxed");
+        if (f.tagged) v.p = hpFromBits(hpBits(v.p) | (static_cast<uint64_t>(f.ctorId) << 43));
+        stack_.truncate(base);
+        frames_.pop_back();
+        return push(v, kind);
     }
     case FrameKind::Dict:
     case FrameKind::Set: {

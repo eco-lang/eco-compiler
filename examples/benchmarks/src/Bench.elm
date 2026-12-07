@@ -353,6 +353,7 @@ ecoOnlyWorkloads =
     , Workload "ja-encode-text" "Json.Encode.encode the 20,000 rows' Json.Auto view, size times" JsonAutoBench.encodeText 18 18 Nothing
     , Workload "ja-encode-handwritten" "the same rows with a handwritten encoder (ja-encode-text's work), size times" JsonAutoBench.encodeHandwritten 18 18 Nothing
     , Workload "ja-decode-text" "decode the rows' text with Json.Auto.decoder (jr-rows-decode's work), size times" JsonAutoBench.decodeText 18 18 Nothing
+    , Workload "ja-decode-handwritten" "decode the rows' Json.Auto view with list (map5 ...) (jr-rows-decode-value's work), size times" JsonAutoBench.decodeHandwritten 18 18 Nothing
     , Workload "seqdict-longkey-reuse" "size long key Strings built once, then looked up four times over" SeqLargeKeys.benchLongKeyReuse 40000 40000 Nothing
     , Workload "seqdict-intern" "intern-cached-hash's work with a SeqDict keyed by the type trees" SeqLargeKeys.benchIntern 40000 40000 Nothing
     , Workload "seqdict-prefixkey" "size 2,000-character keys sharing all but their last 6, built once, looked up four times over" SeqLargeKeys.benchPrefixKey 20000 65000 Nothing

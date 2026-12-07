@@ -22,6 +22,7 @@ Each line prints True on both backends: natively the checks are the real ones, u
 -- CHECK: inside values: True
 -- CHECK: errors: True
 -- CHECK: recursive: True
+-- CHECK: optimised forms: True
 
 import Array exposing (Array)
 import Bytes exposing (Bytes)
@@ -56,6 +57,53 @@ type alias WithBytes =
 type Tree
     = Leaf
     | Node Tree Int Tree
+
+
+{-| Types the compiler stores in optimised forms when nothing pins them (an erased wrapper, a nullable Maybe
+field, a tagged union), each also used outside Json.Auto (plans/json-value-native-representation.md step 7.2).
+-}
+type UserId
+    = UserId Int
+
+
+type Msg
+    = Click
+    | Named String
+    | Moved Int Int
+
+
+type alias Account =
+    { id : UserId, nick : Maybe String, last : Msg, history : List Msg }
+
+
+accounts : List Account
+accounts =
+    [ { id = UserId 1, nick = Just "ada", last = Named "x", history = [ Click, Moved 1 2, Named "y" ] }
+    , { id = UserId 2, nick = Nothing, last = Click, history = [] }
+    ]
+
+
+describeMsg : Msg -> String
+describeMsg m =
+    case m of
+        Click ->
+            "click"
+
+        Named n ->
+            "named " ++ n
+
+        Moved x y ->
+            "moved " ++ String.fromInt (x + y)
+
+
+userIdValue : UserId -> Int
+userIdValue (UserId n) =
+    n
+
+
+roundTripAccounts : List Account -> Bool
+roundTripAccounts v =
+    D.decodeValue Json.Auto.decoder (Json.Auto.encode v) == Ok v && D.decodeString Json.Auto.decoder (text v) == Ok v
 
 
 ada : Person
@@ -350,6 +398,14 @@ report () =
                             && (D.decodeValue (D.field "contents" (D.index 0 D.int)) (Json.Auto.encode (Rect 3 4)) == Ok 3)
                             && (D.decodeValue D.value (Json.Auto.encode ada) == Ok (Json.Auto.encode ada))
                             && (Debug.toString (Json.Auto.encode ada) == "<internals>")
+                            && (D.decodeValue (D.index 1 D.string) (Json.Auto.encode (pairIS 4 "four")) == Ok "four")
+                            && (D.decodeValue (D.dict D.int) (Json.Auto.encode (Dict.fromList [ ( "b", tIntZero + 2 ), ( "a", 1 ) ])) == Ok (Dict.fromList [ ( "a", 1 ), ( "b", 2 ) ]))
+                            && (D.decodeValue (D.list (D.index 0 D.int)) (Json.Auto.encode (Dict.fromList [ pairIS 9 "x" ])) == Ok [ 9 ])
+                            && (D.decodeValue (D.list D.int) (Json.Auto.encode (Set.fromList (ints [ 3, 1 ]))) == Ok [ 1, 3 ])
+                            && (D.decodeValue (D.array D.int) (Json.Auto.encode (Array.fromList (ints [ 5, 6 ]))) == Ok (Array.fromList [ 5, 6 ]))
+                            && (D.decodeValue (D.list (D.nullable D.int)) (Json.Auto.encode justNothing) == Ok [ Nothing ])
+                            && (D.decodeValue (D.field "contents" (D.list D.int)) (Json.Auto.encode (Rect 1 2)) == Ok [ 1, 2 ])
+                            && isErrWith "Expecting an INT" (D.decodeValue (D.field "name" D.int) (Json.Auto.encode ada))
                     )
                     (\_ -> True)
                 )
@@ -373,6 +429,26 @@ report () =
                         isErrWith "json.tags[1]" (decodePerson "{\"name\":\"B\",\"age\":1,\"tags\":[\"a\",2]}")
                             && isErrWith "field named `age`" (decodePerson "{\"name\":\"B\",\"tags\":[]}")
                             && isErrWith "Expecting a STRING" (decodeString "5")
+                    )
+                    (\_ -> True)
+                )
+
+        _ =
+            Debug.log "optimised forms"
+                (both
+                    (\_ ->
+                        roundTripAccounts accounts
+                            -- the same values used outside Json.Auto, so their types are not pinned for it
+                            && (List.map (.last >> describeMsg) accounts == [ "named x", "click" ])
+                            && (List.map (.id >> userIdValue) accounts == [ 1, 2 ])
+                            && (List.filterMap .nick accounts == [ "ada" ])
+                            && (case D.decodeString Json.Auto.decoder (text accounts) of
+                                    Ok decoded ->
+                                        List.map (.history >> List.map describeMsg) decoded == [ [ "click", "moved 3", "named y" ], [] ]
+
+                                    Err _ ->
+                                        False
+                               )
                     )
                     (\_ -> True)
                 )

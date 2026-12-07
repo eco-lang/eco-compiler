@@ -412,13 +412,17 @@ inspectingKernels =
       List.map (\n -> ( ( "JsArray", n ), Inspects [ ( "elm/core:Elm.JsArray", "JsArray" ), ( "eco/system:JsArray", "JsArray" ) ] )) [ "appendN", "empty", "foldl", "foldr", "indexedMap", "initialize", "initializeFromList", "length", "map", "push", "removeIndex", "singleton", "slice", "unsafeGet", "unsafeInsert", "unsafeSet" ]
     , -- Dynamic: system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp builds and reads a Dynamic
       -- (CTOR_DYNAMIC); the value it holds is a type-variable value only moved, read through the type table in
-      -- whatever representation it has. `witnessFor` is deliberately unlisted: it closes deny-all and pins every
-      -- witnessed type to its plain form, which is all Dynamic's builder builds (plans/dynamic.md).
+      -- whatever representation it has.
       List.map (\n -> ( ( "Dynamic", n ), Inspects [ ( "eco/system:Dynamic.Internal", "Dynamic" ) ] )) [ "from", "unsafeValue", "typeIdOf", "children", "childAt", "fieldIndex", "ctorNameOf", "toString" ]
+    , -- Dynamic: `witnessFor` builds a Witness, one Int; the witnessed type `a` is a phantom it never builds or
+      -- reads, so the type keeps whatever representation the program gives it: the runtime builder
+      -- (DynamicBuilder.cpp) builds erased wrappers, nullable and tagged types as the type table describes
+      -- them (plans/json-value-native-representation.md step 7.2).
+      List.map (\n -> ( ( "Dynamic", n ), Inspects [ ( "eco/system:Dynamic.Internal", "Witness" ) ] )) [ "witnessFor" ]
     , -- JsonAuto: system-kernel-cpp/src/eco-system/JsonAuto/JsonAutoExports.cpp reads a Dynamic and builds a
       -- Json.Value (a view holds the Dynamic's value, which is read through the type table in whatever
-      -- representation it has), and builds a Decoder node holding a type id. The types it decodes are pinned
-      -- plain by `Dynamic.witnessFor` (plans/json-value-native-representation.md step 5.5).
+      -- representation it has), and builds a Decoder node holding a type id; elm/json's interpreter builds the
+      -- decoded type in its representation (plans/json-value-native-representation.md step 7.2).
       List.map (\n -> ( ( "JsonAuto", n ), Inspects [ ( "eco/system:Dynamic.Internal", "Dynamic" ), ( "elm/json:Json.Encode", "Value" ) ] )) [ "fromDynamic" ]
     , -- JsonAuto: system-kernel-cpp/src/eco-system/JsonAuto/JsonAutoExports.cpp
       List.map (\n -> ( ( "JsonAuto", n ), Inspects [ ( "elm/json:Json.Decode", "Decoder" ) ] )) [ "decoder" ]

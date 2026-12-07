@@ -52,6 +52,10 @@ HPointer buildArrayForm(alloc::RootedSlots& s, size_t from, size_t n);
 /// in JavaScript's order, each key once). Leaves `s` as it found it.
 HPointer buildObjectForm(alloc::RootedSlots& s, size_t from, size_t m);
 
+/// The object form of the keys array form `keys` (one already made, shared by objects of one shape) and the
+/// values array form `values`, both rooted across the allocation.
+HPointer buildObjectFormWithKeys(HPointer keys, HPointer values);
+
 /// A JSON view of the typed value `(typeId, payload)`, whose JSON must be an array or object.
 HPointer makeView(uint32_t typeId, HPointer payload);
 
@@ -104,6 +108,10 @@ int strCompare(const Str& a, const Str& b);
 size_t strLength(const Str& s);
 uint32_t strRaw(const Str& s);
 
+/// Whether the mapping string `s` and the String word `word` hold the same units, without allocating on any heap
+/// when `s` is ASCII UTF-8 or a word (a field or constructor name against a decoder's field name).
+bool strEqualWord(const Str& s, uint64_t word);
+
 enum class NodeKind : uint8_t { Null, Bool, Int, Float, String, Array, Object, Other };
 
 /// One JSON node.
@@ -155,6 +163,11 @@ private:
     const Custom* keys_ = nullptr;
     const Custom* values_ = nullptr;
 };
+
+/// The Value of the node `n`, whose words must be current: a Value word as itself, a scalar as its plain form, a
+/// typed array or object as a JSON view, a synthetic array (constructor arguments, `[]`/`[x]`, a Dict pair) as one
+/// plain level. A GC point.
+HPointer valueOf(const Node& n);
 
 /// `==` on two Value words, as JSON's instance equality (HEAP_093), views included. `other` compares two
 /// words that are no Value form (user values passed through `Json.wrap`).

@@ -77,8 +77,17 @@ HPointer buildObjectForm(alloc::RootedSlots& s, size_t from, size_t m) {
     return custom2(kObject, keys, valuesNow);
 }
 
+HPointer buildObjectFormWithKeys(HPointer keys, HPointer values) { return custom2(kObject, keys, values); }
+
 HPointer makeView(uint32_t typeId, HPointer payload) {
-    return alloc::custom(kView, {alloc::unboxedInt(static_cast<i64>(typeId)), alloc::boxed(payload)}, 0x1);
+    // Slot 0 the type id (an unboxed Int), slot 1 the payload, rooted across the allocation.
+    uint64_t roots[2] = {static_cast<uint64_t>(typeId), hpBits(payload)};
+    Custom* obj = static_cast<Custom*>(eco_alloc_with_roots(Tag_Custom, wideByteSize(Tag_Custom, 2), roots, 2, 0x2));
+    obj->ctor = kView;
+    obj->unboxed = 0x1;
+    obj->values[0].i = static_cast<i64>(roots[0]);
+    obj->values[1].p = hpFromBits(roots[1]);
+    return Allocator::instance().wrap(obj);
 }
 
 // ---- Strings ----------------------------------------------------------------------------------------------
@@ -167,6 +176,38 @@ uint32_t strRaw(const Str& s) {
     });
     if (k) raw = crc32c::update16(raw, buf, k);
     return raw;
+}
+
+bool strEqualWord(const Str& s, uint64_t word) {
+    if (s.form == Str::Form::Word) return stringsEqual(s.word, word);
+    void* p = stringObj(word);
+    const size_t wl = p ? static_cast<size_t>(StringOps::length(p)) : 0;
+    bool ascii = s.form == Str::Form::Utf8;
+    for (size_t i = 0; ascii && i < s.len; ++i) ascii = static_cast<unsigned char>(s.utf8[i]) < 0x80;
+    std::u16string units;
+    const u8* bytes = nullptr;
+    size_t len;
+    if (ascii) {
+        bytes = reinterpret_cast<const u8*>(s.utf8);
+        len = s.len;
+    } else {
+        appendUnits(s, units);
+        len = units.size();
+    }
+    if (len != wl) return false;
+    if (len == 0) return true;
+    size_t at = 0;
+    bool same = true;
+    auto unitAt = [&](size_t i) -> u16 { return bytes ? bytes[i] : static_cast<u16>(units[i]); };
+    StringOps::forEachSegmentEx(
+        p,
+        [&](const u16* u, size_t k) {
+            for (size_t i = 0; i < k && same; ++i) same = u[i] == unitAt(at++);
+        },
+        [&](const u8* b, size_t k) {
+            for (size_t i = 0; i < k && same; ++i) same = b[i] == unitAt(at++);
+        });
+    return same;
 }
 
 bool strEqual(const Str& a, const Str& b) {
@@ -331,6 +372,7 @@ Node nodeOfWord(uint64_t w) {
 Node nodeOfSlot(tg::Slot s) {
     for (;;) {
         if (!tg::valid(s.type)) return sentinel(s);
+        if (tg::info(s.type).kind == EcoTypeKind::Primitive) return primNode(s);
         const EcoBuiltin b = tg::builtinOf(s.type);
         if (b == EcoBuiltin::JsonValue) return nodeOfWord(s.bits);
         const EcoTypeInfo& t = tg::info(s.type);
@@ -695,6 +737,8 @@ HPointer materializeLevel(const Node& n) {
 }
 
 }  // namespace
+
+HPointer valueOf(const Node& n) { return materialize(n); }
 
 HPointer fromTyped(tg::Slot s) {
     const Node n = nodeOfSlot(s);
