@@ -512,6 +512,7 @@ HPtr Elm_Kernel_Debug_log(HPtr tag, HPtr value);
 /// Writes `Debug.todo: `, `message` and a newline to stderr (not the calling thread's print destination, which may
 /// be a capture stream nobody reads), then ends the process with `exit(1)`; it does not throw and does not return.
 [[noreturn]] HPtr Elm_Kernel_Debug_todo(HPtr message);
+HPtr Elm_Kernel_Test_runThunk(HPtr thunk);
 /// Implements kernel `Debug.toString`.
 HPtr Elm_Kernel_Debug_toString(HPtr value);
 /// Implements a saturated `Debug.toString` call; `type_id` is the argument's type id, supplied by the

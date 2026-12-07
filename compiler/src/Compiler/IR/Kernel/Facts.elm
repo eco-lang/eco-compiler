@@ -1034,6 +1034,14 @@ rows =
             , evidence = "elm-kernel-cpp/src/core/DebugExports.cpp:26"
         }
       )
+    , ( ( "Elm", "Test", "runThunk" )
+        -- Invokes the passed closure `() -> a` and catches `Debug.todo` as `Err String`.
+      , { unaudited
+            | params = [ PBorrowed ]
+            , callTimeEffect = EffObservableIO
+            , evidence = "elm-kernel-cpp/src/core/DebugExports.cpp:74"
+        }
+      )
     , ( ( "Eco", "Crash", "crash" )
         -- gcAlloc stays GcUnbounded: the body converts the message to a
         -- string, and that code has not been read. A call that never returns
