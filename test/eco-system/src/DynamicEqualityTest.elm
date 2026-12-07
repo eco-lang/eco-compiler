@@ -74,7 +74,7 @@ report () =
                     [ oneEntry (Dynamic.from [ 1, 2 ]) (Dynamic.from (List.range 1 2))
                     , oneEntry (Dynamic.from (W 2)) (Dynamic.from (built 1))
                     , oneEntry (Dynamic.from { a = "x" }) (Dynamic.from { a = String.fromChar 'x' })
-                    , Dynamic.hash (Dynamic.from "s") == Dynamic.hash (Dynamic.from (String.fromChar 's'))
+                    , oneEntry (Dynamic.from "s") (Dynamic.from (String.fromChar 's'))
                     ]
                 )
     in

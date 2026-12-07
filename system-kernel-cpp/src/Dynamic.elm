@@ -1,7 +1,9 @@
 module Dynamic exposing
     ( Dynamic, Error(..), from, to, toAs, typeOf, isSupported
     , Shape(..), inspect, field, ctorName, elements
-    , toString, equal, hash
+    , toString, equal
+    , Type, Witness, witness, witnessType
+    , TypeDesc(..), Field, Ctor, describe, typeName
     )
 
 {-| Values of any type as one type, `Dynamic`, recovered with a type check: Haskell's `Data.Dynamic` for
@@ -28,14 +30,32 @@ is False, since `Int` and `Float` are different types.
 
 @docs Dynamic, Error, from, to, toAs, typeOf, isSupported
 @docs Shape, inspect, field, ctorName, elements
-@docs toString, equal, hash
+@docs toString, equal
+
+
+## Types as values
+
+A `Type` stands for one type of the running program, and `describe` takes it apart one level at a time. A
+`Witness a` stands for the type `a`; it comes from an annotation or inference:
+
+    shape : Witness Shape
+    shape =
+        witness
+
+    describe (witnessType shape)
+
+Elm has no inline type annotations, so a witness gets its type from a top-level or `let` annotation, as
+`shape` above, or from a signature. Type aliases are expanded: a record type alias describes as its record. A
+`Type` is valid only in the program that made it: the ids are numbered per build. Under JavaScript every type
+describes as `TOpaque { name = "<unknown>", args = [] }`.
+
+@docs Type, Witness, witness, witnessType
+@docs TypeDesc, Field, Ctor, describe, typeName
 
 -}
 
 import Array exposing (Array)
 import Dynamic.Internal as Internal
-import Dynamic.Type exposing (Type, Witness)
-import FNV
 
 
 {-| A value together with its type.
@@ -74,7 +94,7 @@ functions); otherwise it is a compile error. Native only: under JavaScript alway
 -}
 to : Dynamic -> Result Error a
 to d =
-    toAs Dynamic.Type.witness d
+    toAs witness d
 
 
 {-| `to` at the type `w` stands for.
@@ -88,7 +108,7 @@ toAs w d =
         Ok (Internal.unsafeValue d)
 
     else
-        Err (TypeMismatch { expected = Dynamic.Type.typeOf w, actual = typeOf d })
+        Err (TypeMismatch { expected = witnessType w, actual = typeOf d })
 
 
 {-| The type of the value `d` holds.
@@ -252,9 +272,159 @@ equal a b =
     a == b
 
 
-{-| A hash of the value and its type, consistent with `==`. Type ids are numbered per build, so the hash
-is not stable from one build of a program to the next.
+
+-- TYPES AS VALUES
+
+
+{-| A type of the running program. `==` on two `Type`s says whether they are the same type.
 -}
-hash : Dynamic -> Int
-hash d =
-    FNV.hash d
+type alias Type =
+    Internal.Type
+
+
+{-| Stands for the type `a`.
+-}
+type alias Witness a =
+    Internal.Witness a
+
+
+{-| The witness of the type `a`, which comes from an annotation or inference. Native only: under JavaScript
+every witness stands for an unknown type.
+
+`a` must be a concrete type without functions: a witness of a type with a function in it (or a `Cmd`,
+`Task`, `Decoder` or other type whose values hold functions), or of an unresolved type variable, is a
+compile error.
+
+-}
+witness : Witness a
+witness =
+    Internal.witnessFor ()
+
+
+{-| The type a witness stands for.
+-}
+witnessType : Witness a -> Type
+witnessType w =
+    Internal.Type (Internal.witnessId w)
+
+
+{-| One level of a type. Records list their fields by name; custom types include `Maybe` and `Result`.
+`TOpaque` is a kernel type whose values cannot be taken apart (`Cmd`, `Decoder`, `Regex`, `Bytes`, ...),
+and also `Json.Encode.Value`, `Dynamic`, `Witness` and `Type`. `TVar` is a type variable nothing fixed,
+such as the element type of `[]`.
+-}
+type TypeDesc
+    = TInt
+    | TFloat
+    | TChar
+    | TString
+    | TBool
+    | TUnit
+    | TList Type
+    | TArray Type
+    | TDict Type Type
+    | TSet Type
+    | TTuple (List Type)
+    | TRecord (List Field)
+    | TCustom { name : String, args : List Type, ctors : List Ctor }
+    | TFunction (List Type) Type
+    | TOpaque { name : String, args : List Type }
+    | TVar
+
+
+{-| A record field.
+-}
+type alias Field =
+    { name : String, type_ : Type }
+
+
+{-| A constructor of a custom type.
+-}
+type alias Ctor =
+    { name : String, args : List Type }
+
+
+{-| One level of the type `t`.
+-}
+describe : Type -> TypeDesc
+describe (Internal.Type id) =
+    let
+        kind =
+            Internal.typeKind id
+
+        args =
+            List.map Internal.Type (Internal.typeArgs id)
+
+        argAt i =
+            Maybe.withDefault (Internal.Type id) (List.head (List.drop i args))
+    in
+    if kind == Internal.kInt then
+        TInt
+
+    else if kind == Internal.kFloat then
+        TFloat
+
+    else if kind == Internal.kChar then
+        TChar
+
+    else if kind == Internal.kString then
+        TString
+
+    else if kind == Internal.kBool then
+        TBool
+
+    else if kind == Internal.kUnit then
+        TUnit
+
+    else if kind == Internal.kList then
+        TList (argAt 0)
+
+    else if kind == Internal.kArray then
+        TArray (argAt 0)
+
+    else if kind == Internal.kDict then
+        TDict (argAt 0) (argAt 1)
+
+    else if kind == Internal.kSet then
+        TSet (argAt 0)
+
+    else if kind == Internal.kTuple then
+        TTuple args
+
+    else if kind == Internal.kRecord then
+        TRecord
+            (List.map2 (\n t -> { name = n, type_ = Internal.Type t })
+                (Internal.fieldNames id)
+                (Internal.fieldTypes id)
+            )
+
+    else if kind == Internal.kCustom then
+        TCustom
+            { name = Internal.typeName id
+            , args = args
+            , ctors =
+                List.indexedMap
+                    (\i n -> { name = n, args = List.map Internal.Type (Internal.ctorArgs id i) })
+                    (Internal.ctorNames id)
+            }
+
+    else if kind == Internal.kFunction then
+        let
+            all =
+                List.map Internal.Type (Internal.functionArgs id)
+        in
+        TFunction (List.take (List.length all - 1) all) (Maybe.withDefault (Internal.Type id) (List.head (List.drop (List.length all - 1) all)))
+
+    else if kind == Internal.kOpaque then
+        TOpaque { name = Internal.typeName id, args = args }
+
+    else
+        TVar
+
+
+{-| The name of the type `t`, qualified, with its arguments: `"Dict.Dict String (List Main.Shape)"`.
+Aliases are expanded, so a record type alias shows its record.
+-}
+typeName : Type -> String
+typeName (Internal.Type id) =
+    Internal.typeName id

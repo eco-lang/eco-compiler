@@ -22,8 +22,7 @@ Each line prints True on both backends: natively the checks are the real ones, u
 
 import Array
 import Dict
-import Dynamic exposing (Dynamic)
-import Dynamic.Type exposing (TypeDesc(..), Witness)
+import Dynamic exposing (Dynamic, TypeDesc(..), Witness)
 import Json.Encode as E
 import Set
 import System
@@ -97,12 +96,12 @@ mismatch =
 
 unbuilt : Witness Unbuilt
 unbuilt =
-    Dynamic.Type.witness
+    Dynamic.witness
 
 
 anyWitness : Witness a
 anyWitness =
-    Dynamic.Type.witness
+    Dynamic.witness
 
 
 intWitness : Witness Int
@@ -117,12 +116,12 @@ stringWitness =
 
 witnessA : Witness A
 witnessA =
-    Dynamic.Type.witness
+    Dynamic.witness
 
 
 witnessB : Witness B
 witnessB =
-    Dynamic.Type.witness
+    Dynamic.witness
 
 
 report : () -> ()
@@ -181,7 +180,7 @@ report () =
                 (if Dynamic.isSupported then
                     case mismatch of
                         Err (Dynamic.TypeMismatch r) ->
-                            Dynamic.Type.name r.expected == "String" && Dynamic.Type.name r.actual == "Int"
+                            Dynamic.typeName r.expected == "String" && Dynamic.typeName r.actual == "Int"
 
                         _ ->
                             False
@@ -193,28 +192,28 @@ report () =
         _ =
             Debug.log "witnessed only"
                 (if Dynamic.isSupported then
-                    case Dynamic.Type.describe (Dynamic.Type.typeOf unbuilt) of
+                    case Dynamic.describe (Dynamic.witnessType unbuilt) of
                         TCustom c ->
                             (c.name == "DynamicRoundTripTest.Unbuilt")
                                 && (List.map .name c.ctors == [ "Unbuilt1", "Unbuilt2", "Unbuilt3" ])
-                                && (List.map (.args >> List.map Dynamic.Type.describe) c.ctors == [ [ TInt ], [ TString, TBool ], [] ])
+                                && (List.map (.args >> List.map Dynamic.describe) c.ctors == [ [ TInt ], [ TString, TBool ], [] ])
 
                         _ ->
                             False
 
                  else
-                    Dynamic.Type.name (Dynamic.Type.typeOf unbuilt) == "<unknown>"
+                    Dynamic.typeName (Dynamic.witnessType unbuilt) == "<unknown>"
                 )
 
         _ =
             Debug.log "specialization"
                 (if Dynamic.isSupported then
-                    (Dynamic.Type.typeOf intWitness /= Dynamic.Type.typeOf stringWitness)
-                        && (Dynamic.Type.describe (Dynamic.Type.typeOf intWitness) == TInt)
-                        && (Dynamic.Type.describe (Dynamic.Type.typeOf stringWitness) == TString)
-                        && (Dynamic.Type.typeOf witnessA /= Dynamic.Type.typeOf witnessB)
-                        && (Dynamic.typeOf (Dynamic.from (A 1)) == Dynamic.Type.typeOf witnessA)
-                        && (Dynamic.typeOf (Dynamic.from (B 1)) == Dynamic.Type.typeOf witnessB)
+                    (Dynamic.witnessType intWitness /= Dynamic.witnessType stringWitness)
+                        && (Dynamic.describe (Dynamic.witnessType intWitness) == TInt)
+                        && (Dynamic.describe (Dynamic.witnessType stringWitness) == TString)
+                        && (Dynamic.witnessType witnessA /= Dynamic.witnessType witnessB)
+                        && (Dynamic.typeOf (Dynamic.from (A 1)) == Dynamic.witnessType witnessA)
+                        && (Dynamic.typeOf (Dynamic.from (B 1)) == Dynamic.witnessType witnessB)
                         && (Dynamic.from (A 1) /= Dynamic.from (B 1))
 
                  else

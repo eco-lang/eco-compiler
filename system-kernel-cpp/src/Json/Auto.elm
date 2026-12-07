@@ -42,7 +42,7 @@ in the error, as for any decoder). A `Value` made by `encode` and decoded at the
 without being converted.
 
 The type a decoder is used at must be concrete; it comes from an annotation or from inference, as for
-`Dynamic.Type.witness`. Json.Auto can build values of a type whose module hides its constructors, bypassing
+`Dynamic.witness`. Json.Auto can build values of a type whose module hides its constructors, bypassing
 the functions that module offers to build them.
 
 `==` on `Value`s compares JSON (numbers by value, objects' members in any order), so `encode ( 1, 2 ) ==
@@ -52,9 +52,8 @@ encode [ 1, 2 ]`; compare `Dynamic`s to compare types.
 
 -}
 
-import Dynamic
+import Dynamic exposing (Witness)
 import Dynamic.Internal as Internal
-import Dynamic.Type exposing (Witness)
 import Eco.Kernel.JsonAuto
 import Json.Decode exposing (Decoder)
 import Json.Encode exposing (Value)
@@ -71,7 +70,7 @@ encode v =
 -}
 decoder : Decoder a
 decoder =
-    decoderFor Dynamic.Type.witness
+    decoderFor Dynamic.witness
 
 
 {-| Whether Json.Auto works in this build: True natively, False under JavaScript.

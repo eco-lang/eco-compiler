@@ -1,6 +1,6 @@
 //===- DynamicExports.cpp - C exports of Eco.Kernel.Dynamic ----------------===//
 //
-// The native kernel behind eco/system's `Dynamic` and `Dynamic.Type` (plans/dynamic.md), over the runtime's
+// The native kernel behind eco/system's `Dynamic` (plans/dynamic.md), over the runtime's
 // Dynamic object (allocator/DynamicHeap.hpp) and type-graph readers (allocator/TypeGraph.hpp).
 //
 // The kernels return only Ints, Strings, Bools, Lists of them, Dynamics and Witnesses; Elm code

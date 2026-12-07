@@ -686,7 +686,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "typeName" )
-        -- Dynamic.Type reader: a new String.
+        -- Dynamic type reader: a new String.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -695,7 +695,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "typeArgs" )
-        -- Dynamic.Type reader: a new List.
+        -- Dynamic type reader: a new List.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -704,7 +704,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "fieldNames" )
-        -- Dynamic.Type reader: a new List.
+        -- Dynamic type reader: a new List.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -713,7 +713,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "fieldTypes" )
-        -- Dynamic.Type reader: a new List.
+        -- Dynamic type reader: a new List.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -722,7 +722,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "ctorNames" )
-        -- Dynamic.Type reader: a new List.
+        -- Dynamic type reader: a new List.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -731,7 +731,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "ctorArgs" )
-        -- Dynamic.Type reader: a new List.
+        -- Dynamic type reader: a new List.
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -740,7 +740,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "functionArgs" )
-        -- Dynamic.Type reader: a new List.
+        -- Dynamic type reader: a new List.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded

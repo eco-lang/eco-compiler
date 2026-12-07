@@ -21,8 +21,7 @@ Each line prints True on both backends: under JavaScript the stubs' answers are 
 
 import Array
 import Dict
-import Dynamic exposing (Shape(..))
-import Dynamic.Type exposing (TypeDesc(..))
+import Dynamic exposing (Shape(..), TypeDesc(..))
 import Json.Encode as E
 import Set
 import System
@@ -225,35 +224,35 @@ report () =
             Debug.log "describe"
                 (native
                     (List.all identity
-                        [ Dynamic.Type.describe (Dynamic.typeOf (Dynamic.from [ 1 ])) |> isListOf TInt
-                        , case Dynamic.Type.describe (Dynamic.typeOf (Dynamic.from { b = "s", a = 1 })) of
+                        [ Dynamic.describe (Dynamic.typeOf (Dynamic.from [ 1 ])) |> isListOf TInt
+                        , case Dynamic.describe (Dynamic.typeOf (Dynamic.from { b = "s", a = 1 })) of
                             TRecord fs ->
-                                List.map (\f -> ( f.name, Dynamic.Type.describe f.type_ )) fs == [ ( "a", TInt ), ( "b", TString ) ]
+                                List.map (\f -> ( f.name, Dynamic.describe f.type_ )) fs == [ ( "a", TInt ), ( "b", TString ) ]
 
                             _ ->
                                 False
-                        , case Dynamic.Type.describe (Dynamic.typeOf (Dynamic.from (Dict.fromList [ ( "k", 1.5 ) ]))) of
+                        , case Dynamic.describe (Dynamic.typeOf (Dynamic.from (Dict.fromList [ ( "k", 1.5 ) ]))) of
                             TDict k v ->
-                                Dynamic.Type.describe k == TString && Dynamic.Type.describe v == TFloat
+                                Dynamic.describe k == TString && Dynamic.describe v == TFloat
 
                             _ ->
                                 False
-                        , case Dynamic.Type.describe (Dynamic.typeOf (Dynamic.from (\x -> x + 1))) of
+                        , case Dynamic.describe (Dynamic.typeOf (Dynamic.from (\x -> x + 1))) of
                             TFunction [ a ] r ->
-                                Dynamic.Type.describe a == TInt && Dynamic.Type.describe r == TInt
+                                Dynamic.describe a == TInt && Dynamic.describe r == TInt
 
                             _ ->
                                 False
-                        , case Dynamic.Type.describe (Dynamic.typeOf (Dynamic.from (E.int 1))) of
+                        , case Dynamic.describe (Dynamic.typeOf (Dynamic.from (E.int 1))) of
                             TOpaque _ ->
                                 True
 
                             _ ->
                                 False
-                        , Dynamic.Type.describe (Dynamic.typeOf (Dynamic.from [])) |> isListOfVar
+                        , Dynamic.describe (Dynamic.typeOf (Dynamic.from [])) |> isListOfVar
                         ]
                     )
-                    (case Dynamic.Type.describe (Dynamic.typeOf (Dynamic.from 1)) of
+                    (case Dynamic.describe (Dynamic.typeOf (Dynamic.from 1)) of
                         TOpaque o ->
                             o.name == "<unknown>"
 
@@ -266,10 +265,10 @@ report () =
             Debug.log "name"
                 (native
                     (List.all identity
-                        [ Dynamic.Type.name (Dynamic.typeOf (Dynamic.from (Dict.fromList [ ( "k", [ Square ] ) ]))) == "Dict.Dict String (List DynamicInspectTest.Shape)"
-                        , Dynamic.Type.name (Dynamic.typeOf (Dynamic.from ( 1, "s" ))) == "( Int, String )"
-                        , Dynamic.Type.name (Dynamic.typeOf (Dynamic.from { b = 'c', a = 1.5 })) == "{ a : Float, b : Char }"
-                        , Dynamic.Type.name (Dynamic.typeOf (Dynamic.from (Just [ 1 ]))) == "Maybe.Maybe (List Int)"
+                        [ Dynamic.typeName (Dynamic.typeOf (Dynamic.from (Dict.fromList [ ( "k", [ Square ] ) ]))) == "Dict.Dict String (List DynamicInspectTest.Shape)"
+                        , Dynamic.typeName (Dynamic.typeOf (Dynamic.from ( 1, "s" ))) == "( Int, String )"
+                        , Dynamic.typeName (Dynamic.typeOf (Dynamic.from { b = 'c', a = 1.5 })) == "{ a : Float, b : Char }"
+                        , Dynamic.typeName (Dynamic.typeOf (Dynamic.from (Just [ 1 ]))) == "Maybe.Maybe (List Int)"
                         ]
                     )
                     True
@@ -282,7 +281,7 @@ isListOf : TypeDesc -> TypeDesc -> Bool
 isListOf elem t =
     case t of
         TList e ->
-            Dynamic.Type.describe e == elem
+            Dynamic.describe e == elem
 
         _ ->
             False
@@ -292,7 +291,7 @@ isListOfVar : TypeDesc -> Bool
 isListOfVar t =
     case t of
         TList e ->
-            Dynamic.Type.describe e == TVar
+            Dynamic.describe e == TVar
 
         _ ->
             False

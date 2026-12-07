@@ -4248,7 +4248,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                         genericKernelCall ()
 
                 ( "Dynamic", "witnessFor", [ ( _, ( unitVar, unitType ) ) ] ) ->
-                    -- Dynamic.Type.witness: the id of the witnessed type, from printType likewise.
+                    -- Dynamic.witness: the id of the witnessed type, from printType likewise.
                     if kernelPrefix == "Eco" then
                         generateDynamicTypedCall ctx1 argOps "Eco_Kernel_Dynamic_witnessFor_typed" callInfo.printType unitVar unitType
 

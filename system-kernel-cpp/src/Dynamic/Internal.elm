@@ -6,7 +6,7 @@ module Dynamic.Internal exposing
     , kInt, kFloat, kChar, kString, kBool, kUnit, kList, kArray, kDict, kSet, kTuple, kRecord, kCustom, kFunction, kOpaque, kVar
     )
 
-{-| The types behind `Dynamic` and `Dynamic.Type`, and one annotated wrapper per kernel of
+{-| The types behind `Dynamic`, and one annotated wrapper per kernel of
 `Eco.Kernel.Dynamic` (plans/dynamic.md). Not exposed by the package.
 
 A `Dynamic` is a heap object the kernel builds (`CTOR_DYNAMIC`, runtime DynamicHeap.hpp): a value with

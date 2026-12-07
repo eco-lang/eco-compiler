@@ -3,7 +3,7 @@ module Compiler.Monomorphize.DynamicTypes exposing (run)
 {-| Gives eco/system's Dynamic kernels the types they are used at, and rejects the
 uses that cannot be supported (plans/dynamic.md, step 4).
 
-`Dynamic.from : a -> Dynamic` and `Dynamic.Type.witness : Witness a` need the id
+`Dynamic.from : a -> Dynamic` and `Dynamic.witness : Witness a` need the id
 of `a` in the type table at run time. They reach the kernel through
 `Dynamic.Internal`'s wrappers `from v = Eco.Kernel.Dynamic.from v` and
 `witnessFor u = Eco.Kernel.Dynamic.witnessFor u`, which monomorphization
@@ -417,7 +417,7 @@ message where_ (A.Region (A.Position line col) _) reason =
         ++ String.fromInt line
         ++ ", column "
         ++ String.fromInt col
-        ++ ": Dynamic.Type.witness (behind Dynamic.to, Dynamic.toAs and Json.Auto.decoder) "
+        ++ ": Dynamic.witness (behind Dynamic.to, Dynamic.toAs and Json.Auto.decoder) "
         ++ reason
         ++ "."
 

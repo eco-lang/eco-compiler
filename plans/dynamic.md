@@ -23,7 +23,7 @@ copies: `GenerateMlir/Expr.elm:4241-4297` and `elm-kernel-cpp/src/core/DebugExpo
   `Data.Dynamic` for Elm.
 - Values can be inspected generically: one level at a time (`inspect`, `field`, `ctorName`, `elements`), printed
   (`toString`, Debug.toString's output, allowed in production code), compared and hashed.
-- Types can be inspected: `Dynamic.Type.describe` and `name` read the type table the compiler already emits for
+- Types can be inspected: `Dynamic.describe` and `typeName` read the type table the compiler already emits for
   `Debug.toString`, extended with type names, builtin kinds and an opaque flag.
 - A C++ API in the runtime (make and read Dynamics, a non-allocating one-level walker over the type table, and an
   iterative builder that makes a value of a given type from its parts) on which Json.Auto (the JSON plan) derives
@@ -42,7 +42,7 @@ copies: `GenerateMlir/Expr.elm:4241-4297` and `elm-kernel-cpp/src/core/DebugExpo
 
 ## The design in one page
 
-- Modules (eco/system): `Dynamic` and `Dynamic.Type` (exposed), over `Dynamic.Internal` (not exposed), which
+- Modules (eco/system): `Dynamic` (exposed; `Dynamic.Type` until 2026-12-07), over `Dynamic.Internal` (not exposed), which
   declares the types and wraps every kernel. One kernel home, `Eco.Kernel.Dynamic`.
 - Runtime forms:
   - `Dynamic`: a heap Custom, ctor `CTOR_DYNAMIC` = 0xFFFA (reserved), 2 slots: slot 0 the type id (unboxed
@@ -65,39 +65,16 @@ copies: `GenerateMlir/Expr.elm:4241-4297` and `elm-kernel-cpp/src/core/DebugExpo
 
 ## API (v1)
 
-```elm
-module Dynamic.Type exposing
-    ( Type, Witness, witness, typeOf
-    , TypeDesc(..), Field, Ctor, describe, name
-    )
-
-type alias Type = Internal.Type          -- == compares the ids
-type alias Witness a = Internal.Witness a
-witness : Witness a                      -- typed per use, from a top-level/let annotation or inference
-typeOf : Witness a -> Type
-
-type TypeDesc
-    = TInt | TFloat | TChar | TString | TBool | TUnit
-    | TList Type | TArray Type | TDict Type Type | TSet Type
-    | TTuple (List Type)
-    | TRecord (List Field)               -- name order
-    | TCustom { name : String, args : List Type, ctors : List Ctor }   -- Maybe and Result included
-    | TFunction (List Type) Type
-    | TOpaque { name : String, args : List Type }   -- the opaque list, and Json.Value, Dynamic, Witness, Type
-    | TVar                               -- a leftover type variable
-
-type alias Field = { name : String, type_ : Type }
-type alias Ctor = { name : String, args : List Type }
-
-describe : Type -> TypeDesc              -- one level
-name : Type -> String                    -- qualified: "Dict.Dict String (List Main.Shape)"; aliases expanded
-```
+One module (merged from `Dynamic` and `Dynamic.Type` on 2026-12-07, when `Dynamic.hash` was also removed: no
+other eco/system module shows a hash value):
 
 ```elm
 module Dynamic exposing
     ( Dynamic, Error(..), from, to, toAs, typeOf, isSupported
     , Shape(..), inspect, field, ctorName, elements
-    , toString, equal, hash
+    , toString, equal
+    , Type, Witness, witness, witnessType
+    , TypeDesc(..), Field, Ctor, describe, typeName
     )
 
 type alias Dynamic = Internal.Dynamic
@@ -125,7 +102,27 @@ ctorName : Dynamic -> Maybe String
 elements : Dynamic -> Maybe (List Dynamic)   -- List, Array, Set, tuple
 toString : Dynamic -> String
 equal    : Dynamic -> Dynamic -> Bool        -- the same as ==
-hash     : Dynamic -> Int                    -- includes the per-build id: not stable across builds
+
+type alias Type = Internal.Type          -- == compares the ids
+type alias Witness a = Internal.Witness a
+witness : Witness a                      -- typed per use, from a top-level/let annotation or inference
+witnessType : Witness a -> Type
+
+type TypeDesc
+    = TInt | TFloat | TChar | TString | TBool | TUnit
+    | TList Type | TArray Type | TDict Type Type | TSet Type
+    | TTuple (List Type)
+    | TRecord (List Field)               -- name order
+    | TCustom { name : String, args : List Type, ctors : List Ctor }   -- Maybe and Result included
+    | TFunction (List Type) Type
+    | TOpaque { name : String, args : List Type }   -- the opaque list, and Json.Value, Dynamic, Witness, Type
+    | TVar                               -- a leftover type variable
+
+type alias Field = { name : String, type_ : Type }
+type alias Ctor = { name : String, args : List Type }
+
+describe : Type -> TypeDesc              -- one level
+typeName : Type -> String                -- qualified: "Dict.Dict String (List Main.Shape)"; aliases expanded
 ```
 
 Elm has no inline type annotations, so a witness is fixed by a top-level or `let` annotation

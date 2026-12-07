@@ -102,8 +102,8 @@ enum class EcoBuiltin : uint8_t {
     Array,      // elm/core Array
     JsonValue,  // elm/json Json.Encode.Value
     Dynamic,    // eco/system Dynamic (CTOR_DYNAMIC)
-    Witness,    // eco/system Dynamic.Type.Witness
-    Type,       // eco/system Dynamic.Type.Type
+    Witness,    // eco/system Dynamic.Witness
+    Type,       // eco/system Dynamic.Type
     Bytes,      // elm/bytes Bytes
     Hashed,     // eco/system Hash.Hashed (HEAP_089)
 };
