@@ -783,7 +783,7 @@ mint ctx expr =
         ( minted, state1 ) =
             Fresh.mintNewNode ctx.state expr
     in
-    ( minted, ctx )
+    ( minted, { ctx | state = state1 } )
 
 
 bump : (Metrics -> Metrics) -> Ctx -> Ctx
