@@ -84,6 +84,7 @@ import Compiler.MonoOpt.ListCombinators as ListCombinators
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Hash exposing (Hashed)
+import Set exposing (Set)
 
 
 
@@ -424,7 +425,44 @@ collectGo expr acc =
             collectGo final (List.foldl (\( c, t ) a -> collectGo t (collectGo c a)) acc branches)
 
         Mono.MonoLet def body _ ->
-            collectGo body (collectGoDef def acc)
+            case detectMutualRecGroup def body of
+                Just ( members, restBody ) ->
+                    let
+                        memberSet =
+                            Set.fromList (List.map .name members)
+
+                        orderCaptures captures =
+                            let
+                                ( nonSibling, sibling ) =
+                                    List.partition
+                                        (\( _, captureExpr, _ ) ->
+                                            case captureExpr of
+                                                Mono.MonoVarLocal refName _ ->
+                                                    not (Set.member refName memberSet)
+
+                                                _ ->
+                                                    True
+                                        )
+                                        captures
+                            in
+                            nonSibling ++ sibling
+
+                        accMembers =
+                            List.foldl
+                                (\m a ->
+                                    let
+                                        ci =
+                                            m.closureInfo
+                                    in
+                                    collectClosure Nothing { ci | captures = orderCaptures ci.captures } m.lambdaBody m.monoType a
+                                )
+                                acc
+                                members
+                    in
+                    collectGo restBody accMembers
+
+                Nothing ->
+                    collectGo body (collectGoDef def acc)
 
         Mono.MonoDestruct _ inner _ ->
             collectGo inner acc
@@ -526,6 +564,216 @@ collectGoDef def acc =
 
         Mono.MonoTailDef _ _ e ->
             collectGo e acc
+
+
+type alias MutualClosureBinding =
+    { name : Name
+    , closureInfo : Mono.ClosureInfo
+    , lambdaBody : Mono.MonoExpr
+    , monoType : Mono.MonoType
+    }
+
+
+{-| Mirrors `GenerateMlir.Expr.detectMutualRecGroup` so `AbiCloning` computes
+`captureTypes` in the exact same `nonSibling ++ sibling` slot order that
+`generateLetGroup` uses for `$cap` evaluators and `eco.papCreateGroup`.
+-}
+detectMutualRecGroup : Mono.MonoDef -> Mono.MonoExpr -> Maybe ( List MutualClosureBinding, Mono.MonoExpr )
+detectMutualRecGroup def body =
+    case classifyMutualClosureDef def of
+        Nothing ->
+            Nothing
+
+        Just firstClosure ->
+            let
+                ( followingDefs, finalBody ) =
+                    splitLetChain body
+
+                ( closureWindow, tailAfterWindow ) =
+                    collectClosurePrefix (def :: followingDefs)
+
+                boundSet =
+                    Set.fromList (List.map .name closureWindow)
+
+                forwardGraph =
+                    List.foldl
+                        (\cb acc ->
+                            Dict.insert cb.name
+                                (closureSiblingRefs boundSet cb.name cb.closureInfo)
+                                acc
+                        )
+                        Dict.empty
+                        closureWindow
+
+                scc =
+                    computeMutualSCC boundSet forwardGraph firstClosure.name
+
+                sccSize =
+                    Set.size scc
+            in
+            if sccSize < 2 then
+                Nothing
+
+            else
+                let
+                    sccIndices =
+                        List.indexedMap Tuple.pair closureWindow
+                            |> List.filterMap
+                                (\( i, cb ) ->
+                                    if Set.member cb.name scc then
+                                        Just i
+
+                                    else
+                                        Nothing
+                                )
+
+                    minIdx =
+                        List.minimum sccIndices |> Maybe.withDefault 0
+
+                    maxIdx =
+                        List.maximum sccIndices |> Maybe.withDefault 0
+
+                    isContiguous =
+                        minIdx == 0 && (maxIdx - minIdx + 1 == sccSize)
+                in
+                if not isContiguous then
+                    Nothing
+
+                else
+                    let
+                        members =
+                            List.take sccSize closureWindow
+
+                        rest =
+                            List.drop sccSize closureWindow
+
+                        restAsDefs =
+                            List.map
+                                (\cb -> Mono.MonoDef cb.name (Mono.MonoClosure cb.closureInfo cb.lambdaBody cb.monoType))
+                                rest
+
+                        rebuild defs inner =
+                            case defs of
+                                [] ->
+                                    inner
+
+                                d :: ds ->
+                                    Mono.MonoLet d (rebuild ds inner) (Mono.typeOf inner)
+                    in
+                    Just ( members, rebuild (restAsDefs ++ tailAfterWindow) finalBody )
+
+
+classifyMutualClosureDef : Mono.MonoDef -> Maybe MutualClosureBinding
+classifyMutualClosureDef def =
+    case def of
+        Mono.MonoDef name (Mono.MonoClosure ci lambdaBody monoType) ->
+            Just { name = name, closureInfo = ci, lambdaBody = lambdaBody, monoType = monoType }
+
+        _ ->
+            Nothing
+
+
+splitLetChain : Mono.MonoExpr -> ( List Mono.MonoDef, Mono.MonoExpr )
+splitLetChain expr =
+    case expr of
+        Mono.MonoLet d rest _ ->
+            let
+                ( ds, final ) =
+                    splitLetChain rest
+            in
+            ( d :: ds, final )
+
+        _ ->
+            ( [], expr )
+
+
+collectClosurePrefix : List Mono.MonoDef -> ( List MutualClosureBinding, List Mono.MonoDef )
+collectClosurePrefix defs =
+    case defs of
+        [] ->
+            ( [], [] )
+
+        d :: rest ->
+            case classifyMutualClosureDef d of
+                Just cb ->
+                    let
+                        ( more, tail ) =
+                            collectClosurePrefix rest
+                    in
+                    ( cb :: more, tail )
+
+                Nothing ->
+                    ( [], defs )
+
+
+closureSiblingRefs : Set Name -> Name -> Mono.ClosureInfo -> Set Name
+closureSiblingRefs boundSet selfName ci =
+    List.foldl
+        (\( _, captureExpr, _ ) acc ->
+            case captureExpr of
+                Mono.MonoVarLocal refName _ ->
+                    if refName /= selfName && Set.member refName boundSet then
+                        Set.insert refName acc
+
+                    else
+                        acc
+
+                _ ->
+                    acc
+        )
+        Set.empty
+        ci.captures
+
+
+computeMutualSCC : Set Name -> Dict Name (Set Name) -> Name -> Set Name
+computeMutualSCC closureNames forwardGraph startName =
+    let
+        reverseGraph =
+            Dict.foldl
+                (\from tos acc ->
+                    Set.foldl
+                        (\to acc2 ->
+                            Dict.insert to
+                                (Set.insert from (Dict.get to acc2 |> Maybe.withDefault Set.empty))
+                                acc2
+                        )
+                        acc
+                        tos
+                )
+                Dict.empty
+                forwardGraph
+
+        bfs graph start =
+            let
+                step visited frontier =
+                    if Set.isEmpty frontier then
+                        visited
+
+                    else
+                        let
+                            nextFrontier =
+                                Set.foldl
+                                    (\n acc ->
+                                        Dict.get n graph
+                                            |> Maybe.withDefault Set.empty
+                                            |> Set.foldl
+                                                (\next a ->
+                                                    if Set.member next closureNames && not (Set.member next visited) then
+                                                        Set.insert next a
+
+                                                    else
+                                                        a
+                                                )
+                                                acc
+                                    )
+                                    Set.empty
+                                    frontier
+                        in
+                        step (Set.union visited nextFrontier) nextFrontier
+            in
+            step (Set.singleton start) (Set.singleton start)
+    in
+    Set.intersect (bfs forwardGraph startName) (bfs reverseGraph startName)
 
 
 {-| Adds the closures in a decision tree's inline leaves to the index. Jump targets
