@@ -1,6 +1,6 @@
 module Compiler.Config exposing
     ( EcoConfig, InlineConfig, BytesFusionConfig, LogicalTypesConfig
-    , NativeConfig, ParallelOpt(..), defaultNative, parallelOptFromString, parallelOptToString
+    , NativeConfig, ParallelOpt(..), defaultNative, parallelOptFromString, parallelOptToString, resolveOptLevel
     , default, decoder, hash, clamp
     , InlineName, parseInlineName
     , ReprConfig, defaultRepr
@@ -49,7 +49,7 @@ order of that function's parameters. Two of the same type listed in the wrong
 order swap their values and still compile.
 
 @docs EcoConfig, InlineConfig, BytesFusionConfig, LogicalTypesConfig
-@docs NativeConfig, ParallelOpt, defaultNative, parallelOptFromString, parallelOptToString
+@docs NativeConfig, ParallelOpt, defaultNative, parallelOptFromString, parallelOptToString, resolveOptLevel
 @docs default, decoder, hash, clamp
 @docs InlineName, parseInlineName
 @docs ReprConfig, defaultRepr
@@ -588,9 +588,10 @@ machine code and links the binary (`Eco.NativeDriver.lowerAndLink`, and
 to native output, and none has a token in `hash`: they change no MLIR, and the
 binary is rebuilt on every build.
 
-`optLevel` is the LLVM optimization level, 0 to 3, for both the IR pipeline
-and the code generator; `clamp` keeps it in range. At 0 the program is not
-split into partitions, and nothing is optimized.
+`optLevel` is the LLVM optimization level for both the IR pipeline and the
+code generator: `Nothing` chooses automatically (`0` for dev/debug builds, `2`
+for `--optimize`), and `Just n` pins level `n` (0 to 3; `clamp` keeps it in
+range).
 
 `splitCodegen` is the number of partitions the program is split into and
 lowered in parallel: 0 chooses one per core, capped at one per 2000 functions,
@@ -602,7 +603,7 @@ makes a negative count 0.
 
 -}
 type alias NativeConfig =
-    { optLevel : Int
+    { optLevel : Maybe Int
     , splitCodegen : Int
     , parallelOpt : ParallelOpt
     }
@@ -622,15 +623,32 @@ type ParallelOpt
     | ParallelCgu
 
 
-{-| The native settings of `default`: the backend's own defaults, `-O2`, the
-partition count chosen automatically, and `ParallelCgu`.
+{-| The native settings of `default`: auto optimization level (`0` in dev/debug,
+`2` with `--optimize`), automatic partition count, and `ParallelCgu`.
 -}
 defaultNative : NativeConfig
 defaultNative =
-    { optLevel = 2
+    { optLevel = Nothing
     , splitCodegen = 0
     , parallelOpt = ParallelCgu
     }
+
+
+{-| Resolves `optLevel` for a build: an explicit level is used as-is; `Nothing`
+selects `2` when `--optimize` is set and `0` for dev/debug builds.
+-}
+resolveOptLevel : Bool -> Maybe Int -> Int
+resolveOptLevel optimize maybeLevel =
+    case maybeLevel of
+        Just n ->
+            n
+
+        Nothing ->
+            if optimize then
+                2
+
+            else
+                0
 
 
 {-| Returns the tier that `s` names, `"none"`, `"dev"` or `"cgu"`, ignoring
@@ -824,7 +842,7 @@ nativeDecoder =
             , parallelOpt = Maybe.withDefault default.native.parallelOpt parallelOpt
             }
         )
-        |> D.apply (D.optionalField "optLevel" D.int default.native.optLevel)
+        |> D.apply (D.optionalField "optLevel" (D.map Just D.int) default.native.optLevel)
         |> D.apply (D.optionalField "splitCodegen" D.int default.native.splitCodegen)
         |> D.apply (D.optionalField "parallelOpt" (D.map parallelOptFromString D.string) Nothing)
 
@@ -1126,7 +1144,7 @@ clampNative : NativeConfig -> ( NativeConfig, List String )
 clampNative native =
     let
         optLevel =
-            Basics.clamp 0 3 native.optLevel
+            Maybe.map (Basics.clamp 0 3) native.optLevel
 
         splitCodegen =
             max 0 native.splitCodegen
@@ -1142,11 +1160,16 @@ clampNative native =
     in
     ( { native | optLevel = optLevel, splitCodegen = splitCodegen }
     , List.filterMap identity
-        [ if optLevel /= native.optLevel then
-            Just (warn "optLevel" native.optLevel optLevel)
+        [ case ( native.optLevel, optLevel ) of
+            ( Just was, Just now ) ->
+                if now /= was then
+                    Just (warn "optLevel" was now)
 
-          else
-            Nothing
+                else
+                    Nothing
+
+            _ ->
+                Nothing
         , if splitCodegen /= native.splitCodegen then
             Just (warn "splitCodegen" native.splitCodegen splitCodegen)
 

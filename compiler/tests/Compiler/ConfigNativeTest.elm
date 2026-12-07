@@ -41,7 +41,7 @@ suite =
             \_ ->
                 decode """{ "native": { "optLevel": 1, "splitCodegen": 4, "parallelOpt": "dev" } }"""
                     |> Result.map .native
-                    |> Expect.equal (Ok { optLevel = 1, splitCodegen = 4, parallelOpt = Config.ParallelDev })
+                    |> Expect.equal (Ok { optLevel = Just 1, splitCodegen = 4, parallelOpt = Config.ParallelDev })
         , test "an unknown parallelOpt keeps the default" <|
             \_ ->
                 decode """{ "native": { "parallelOpt": "fast" } }"""
@@ -50,20 +50,28 @@ suite =
         , test "clamp brings optLevel and splitCodegen into range, with a warning each" <|
             \_ ->
                 -- The file's numbers cannot be negative (Compiler.Json.Decode), so the record is built here.
-                Config.clamp { default | native = { optLevel = 7, splitCodegen = -2, parallelOpt = Config.ParallelCgu } }
+                Config.clamp { default | native = { optLevel = Just 7, splitCodegen = -2, parallelOpt = Config.ParallelCgu } }
                     |> Tuple.mapBoth (.native >> (\nc -> ( nc.optLevel, nc.splitCodegen ))) List.length
-                    |> Expect.equal ( ( 3, 0 ), 2 )
+                    |> Expect.equal ( ( Just 3, 0 ), 2 )
         , test "a file's optLevel above 3 is clamped" <|
             \_ ->
                 decode """{ "native": { "optLevel": 7 } }"""
                     |> Result.map (Config.clamp >> Tuple.first >> .native >> .optLevel)
-                    |> Expect.equal (Ok 3)
+                    |> Expect.equal (Ok (Just 3))
+        , test "resolveOptLevel picks 0 in dev, 2 with --optimize, and respects explicit overrides" <|
+            \_ ->
+                [ Config.resolveOptLevel False Nothing
+                , Config.resolveOptLevel True Nothing
+                , Config.resolveOptLevel False (Just 2)
+                , Config.resolveOptLevel True (Just 0)
+                ]
+                    |> Expect.equal [ 0, 2, 2, 0 ]
         , test "clamp leaves the default without a warning" <|
             \_ ->
                 Config.clamp Config.default |> Tuple.second |> Expect.equal []
         , test "the native settings are not in the cache key" <|
             \_ ->
-                Config.hash { default | native = { optLevel = 0, splitCodegen = 7, parallelOpt = Config.ParallelNone } }
+                Config.hash { default | native = { optLevel = Just 0, splitCodegen = 7, parallelOpt = Config.ParallelNone } }
                     |> Expect.equal (Config.hash default)
         , test "the five settings the decoder used to ignore decode from the file" <|
             \_ ->

@@ -76,10 +76,10 @@ suite =
                         |> Expect.equal []
             ]
         , describe "values"
-            [ test "ECO_OPT_LEVEL takes 0 to 3" <|
+            [ test "ECO_OPT_LEVEL takes auto or 0 to 3" <|
                 \_ ->
-                    List.map (\v -> applyEnv "ECO_OPT_LEVEL" v |> Maybe.map (.native >> .optLevel)) [ "0", " 3 ", "4", "-1", "two" ]
-                        |> Expect.equal [ Just 0, Just 3, Nothing, Nothing, Nothing ]
+                    List.map (\v -> applyEnv "ECO_OPT_LEVEL" v |> Maybe.map (.native >> .optLevel)) [ "auto", "0", " 3 ", "4", "-1", "two" ]
+                        |> Expect.equal [ Just Nothing, Just (Just 0), Just (Just 3), Nothing, Nothing, Nothing ]
             , test "ECO_SPLIT_CODEGEN refuses a negative count" <|
                 \_ ->
                     List.map (\v -> applyEnv "ECO_SPLIT_CODEGEN" v |> Maybe.map (.native >> .splitCodegen)) [ "0", "12", "-1" ]

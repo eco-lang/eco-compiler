@@ -41,10 +41,11 @@ suite : Test
 suite =
     describe "eco make setting flags"
         [ describe "-O and --opt-level"
-            [ test "--opt-level=1" <| \_ -> optLevelOf [ "--opt-level=1" ] |> Expect.equal (Ok 1)
-            , test "-O1" <| \_ -> optLevelOf [ "-O1" ] |> Expect.equal (Ok 1)
-            , test "-O=1" <| \_ -> optLevelOf [ "-O=1" ] |> Expect.equal (Ok 1)
-            , test "-O 1, with a positional argument after" <| \_ -> optLevelOf [ "-O", "1", "Main.elm" ] |> Expect.equal (Ok 1)
+            [ test "--opt-level=1" <| \_ -> optLevelOf [ "--opt-level=1" ] |> Expect.equal (Ok (Just 1))
+            , test "--opt-level=auto" <| \_ -> optLevelOf [ "--opt-level=auto" ] |> Expect.equal (Ok Nothing)
+            , test "-O1" <| \_ -> optLevelOf [ "-O1" ] |> Expect.equal (Ok (Just 1))
+            , test "-O=1" <| \_ -> optLevelOf [ "-O=1" ] |> Expect.equal (Ok (Just 1))
+            , test "-O 1, with a positional argument after" <| \_ -> optLevelOf [ "-O", "1", "Main.elm" ] |> Expect.equal (Ok (Just 1))
             , test "a lone -O at the end has no value" <| \_ -> optLevelOf [ "Main.elm", "-O" ] |> Expect.equal (Err "no value: opt-level")
             , test "--opt-level=4 is out of range" <| \_ -> optLevelOf [ "--opt-level=4" ] |> Expect.equal (Err "bad value: opt-level 4")
             , test "without a flag the default stays" <| \_ -> optLevelOf [ "Main.elm" ] |> Expect.equal (Ok Config.default.native.optLevel)
@@ -83,7 +84,7 @@ suite =
 
 {-| The `native.optLevel` that `settingsOf strings` gives.
 -}
-optLevelOf : List String -> Result String Int
+optLevelOf : List String -> Result String (Maybe Int)
 optLevelOf strings =
     settingsOf strings |> Result.map (.native >> .optLevel)
 

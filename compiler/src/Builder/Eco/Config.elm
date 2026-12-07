@@ -178,7 +178,31 @@ set, with the same meaning (plans/native-options-tidy-up.md):
 -}
 subset : List Setting
 subset =
-    [ intSetting (valueFlag "opt-level" "level" "The LLVM optimization level of native output, 0 to 3 (default 2). -O is short for it: -O1 or -O 1.") "ECO_OPT_LEVEL" "native.optLevel" 0 (Just 3) [ "0", "1", "2", "3" ] (\n cfg -> updateNative (\nc -> { nc | optLevel = n }) cfg)
+    [ { flag = valueFlag "opt-level" "level" "The LLVM optimization level of native output: auto (default: 0 in dev/debug, 2 with --optimize), or 0 to 3. -O is short for it: -O1 or -O 1."
+      , env = "ECO_OPT_LEVEL"
+      , key = "native.optLevel"
+      , expects = "auto or an integer from 0 to 3"
+      , examples = [ "auto", "0", "1", "2", "3" ]
+      , parse =
+            \raw ->
+                let
+                    trimmed =
+                        String.toLower (String.trim raw)
+                in
+                if trimmed == "auto" then
+                    Just (updateNative (\nc -> { nc | optLevel = Nothing }))
+
+                else
+                    String.toInt trimmed
+                        |> Maybe.andThen
+                            (\n ->
+                                if n >= 0 && n <= 3 then
+                                    Just (updateNative (\nc -> { nc | optLevel = Just n }))
+
+                                else
+                                    Nothing
+                            )
+      }
     , intSetting (valueFlag "split-codegen" "count" "How many partitions native output is split into and lowered in parallel: 0 chooses (default), 1 splits nothing.") "ECO_SPLIT_CODEGEN" "native.splitCodegen" 0 Nothing [ "0", "1", "8" ] (\n cfg -> updateNative (\nc -> { nc | splitCodegen = n }) cfg)
     , { flag = valueFlag "parallel-opt" "tier" "How native output split into partitions is optimized: none, dev (fastest, no inlining) or cgu (default)."
       , env = "ECO_PARALLEL_OPT"
