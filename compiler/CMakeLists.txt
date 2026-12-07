@@ -824,16 +824,10 @@ set_source_files_properties(${ECO_STAGE9_OBJ} PROPERTIES
 # (eco-quick for dev iteration; eco-static-link-probe under ECO_STATIC). All
 # three want byte-identical link lines; this function is the single source.
 #
-# Linker (ECO_LINK_WITH_BFD): the preset configures -fuse-ld=lld for the rest
-# of the build, but lld rejects the R_X86_64_64 relocations the Elm-compiled
-# object carries in its .llvm_stackmaps section (GC safepoint addresses tied
-# to local function symbols) when producing a PIE — see eco-boot.cpp's
-# clang++ link invocation, which produces a working PIE eco-compiler by using
-# the system ld. The glibc builds mirror that here so the produced binary has
-# the same PIE layout the GC stackmap parser in eco_entry.cpp expects. The
-# Stage B MUSL build is non-PIE static, where lld accepts those relocs, so
-# the musl preset sets ECO_LINK_WITH_BFD=OFF and the targets inherit
-# -fuse-ld=lld from the preset.
+# Dev Linux links use the discovered LLD with -z notext. Absolute stackmap
+# function addresses remain loader-relocated in allocated memory, as in BFD's
+# previous DT_TEXTREL output. Release/static builds retain the BFD opt-in/default;
+# non-PIE musl links keep the preset linker and need no text relocations.
 #
 # Static-link extras (see plans/static-link-eco-binary.md):
 #   ECO_STATIC && ECO_STATIC_MUSL → Stage B: nothing here. The -static link,
@@ -1007,6 +1001,10 @@ function(eco_apply_unified_link target)
 
     if(ECO_LINK_WITH_BFD)
         target_link_options(${target} PRIVATE -fuse-ld=bfd)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ECO_STATIC_MUSL)
+        # Absolute stackmap function addresses need loader relocations in PIE,
+        # exactly as BFD's DT_TEXTREL output. Do not weaken stackmap retention.
+        target_link_options(${target} PRIVATE "-fuse-ld=${ECO_SYSTEM_LD}" -Wl,-z,notext)
     endif()
 
     if(ECO_STATIC AND NOT ECO_STATIC_MUSL)

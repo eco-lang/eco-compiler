@@ -1041,14 +1041,17 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
         // relocations applied in memory (eco_embed.cpp parses the loaded
         // section with loadBase=0), so DT_TEXTREL is the correct
         // behavior.
-        if (profile == LinkProfile::GlibcBundleShared) {
-            args.push_back("-z");
-            args.push_back("notext");
-        }
+        args.push_back("-z");
+        args.push_back("notext");
     } else if (profile == LinkProfile::MuslStaticExe) {
         args.push_back("-static");
     } else {
         args.push_back("-pie");
+        // Stackmaps hold absolute function addresses. Permit the same loader
+        // relocations BFD emitted with DT_TEXTREL, rather than discarding the
+        // allocated section or changing its representation for a faster link.
+        args.push_back("-z");
+        args.push_back("notext");
         args.push_back("-dynamic-linker");
         args.push_back(eco::config::dynamicLinker);
     }
