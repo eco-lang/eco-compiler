@@ -331,6 +331,9 @@ eco_system_module(Bitmap       POSIX
 # SeqDictTrie copies a SeqDict trie for SeqDict.map (SeqDictTrieExports.cpp).
 eco_system_module(SeqDictTrie  POSIX
     src/eco-system/SeqDictTrie/SeqDictTrieExports.cpp)
+# Dynamic's kernels (plans/dynamic.md), over the runtime's Dynamic object and type-graph readers.
+eco_system_module(Dynamic      POSIX
+    src/eco-system/Dynamic/DynamicExports.cpp)
 foreach(mod FNV SeqDictTrie)
     target_include_directories(EcoSystem_${mod} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../elm-kernel-cpp/src)
 endforeach()

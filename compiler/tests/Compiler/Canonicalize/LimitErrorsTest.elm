@@ -27,4 +27,7 @@ suite =
         [ Test.test "the limits match HeapLimits" <|
             \_ ->
                 Expect.equal ( HeapLimits.maxCtorFields, HeapLimits.maxRecordFields ) ( 2040, 2047 )
+        , Test.test "constructor indices stop below the reserved runtime tags (CTOR_RESERVED_MIN 0xFFF0)" <|
+            \_ ->
+                Expect.equal HeapLimits.maxCtorIndex 0xFFEF
         ]

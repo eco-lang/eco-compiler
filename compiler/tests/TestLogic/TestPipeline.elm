@@ -627,6 +627,7 @@ monoStepsFrom ecoConfig passes { canonical, annotations, nodeTypes, kernelEnv, l
         |> Result.andThen
             (\( g, report ) ->
                 Steps.checkStageArity g
+                    |> Result.andThen Steps.checkDynamic
                     |> Result.andThen (Steps.checkLayout ecoConfig)
                     |> Result.andThen (Steps.representation ecoConfig globalTypeEnv >> Result.map Tuple.first)
                     |> Result.map (\g1 -> ( g1, report ))

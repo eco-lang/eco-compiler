@@ -209,6 +209,9 @@ type annotation (`Nothing`) with more fields than a Record object holds.
 `NullaryCtorTooLate` is a variant without fields declared too far down its
 type for its position to fit the constant word that represents it; its counts
 are that position and the last one allowed, both counted from one.
+`CtorIndexTooLarge` is any variant declared so far down its type that its
+position would reach the constructor tags the runtime reserves; its counts are
+that position and the last one allowed, both counted from one.
 -}
 type TooLargeWhat
     = TooManyParams Name
@@ -217,6 +220,7 @@ type TooLargeWhat
     | TooManyCtorFields Name
     | TooManyRecordFields (Maybe Name)
     | NullaryCtorTooLate Name
+    | CtorIndexTooLarge Name
 
 
 {-| What was given the wrong number of arguments in a `BadArity` error: a type,
@@ -1124,6 +1128,18 @@ toReport source err =
                                 ++ String.fromInt limit
                                 ++ " (HEAP_044)."
                             , "Move the constructors without fields to the start of the type, or split the type into smaller ones."
+                            )
+
+                        CtorIndexTooLarge name ->
+                            ( "TOO MANY CONSTRUCTORS"
+                            , "The constructor `"
+                                ++ name
+                                ++ "` is constructor "
+                                ++ String.fromInt actual
+                                ++ " of its type, but Eco supports at most "
+                                ++ String.fromInt limit
+                                ++ " constructors in a type (the remaining constructor tags are reserved by the runtime)."
+                            , "Split the type into smaller ones."
                             )
             in
             Report.report title region <|
@@ -2217,7 +2233,8 @@ errorDecoder =
 
 {-| Encodes a `TooLargeWhat` as a one-byte tag (0 `TooManyParams`, 1
 `TooManyLambdaParams`, 2 `TooManyClosureSlots`, 3 `TooManyCtorFields`, 4
-`TooManyRecordFields`, 5 `NullaryCtorTooLate`) followed by its name, if any.
+`TooManyRecordFields`, 5 `NullaryCtorTooLate`, 6 `CtorIndexTooLarge`) followed
+by its name, if any.
 -}
 tooLargeWhatEncoder : TooLargeWhat -> Bytes.Encode.Encoder
 tooLargeWhatEncoder what =
@@ -2239,6 +2256,9 @@ tooLargeWhatEncoder what =
 
         NullaryCtorTooLate name ->
             Bytes.Encode.sequence [ Bytes.Encode.unsignedInt8 5, BE.string name ]
+
+        CtorIndexTooLarge name ->
+            Bytes.Encode.sequence [ Bytes.Encode.unsignedInt8 6, BE.string name ]
 
 
 {-| Decodes a `TooLargeWhat` written by `tooLargeWhatEncoder`.
@@ -2266,6 +2286,9 @@ tooLargeWhatDecoder =
 
                     5 ->
                         Bytes.Decode.map NullaryCtorTooLate BD.string
+
+                    6 ->
+                        Bytes.Decode.map CtorIndexTooLarge BD.string
 
                     _ ->
                         Bytes.Decode.fail

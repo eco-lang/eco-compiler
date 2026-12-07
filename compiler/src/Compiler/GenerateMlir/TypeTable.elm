@@ -26,25 +26,39 @@ the other arrays by position:
     constructors. A tuple field's name index is always 0 and means nothing.
   - `ctors` holds `[tag, name_index, first_field, field_count]` per constructor.
   - `func_args` holds the type ids of function arguments.
-  - `strings` holds the field and constructor names, each once; a name index is
-    a position here.
+  - `strings` holds the field, constructor and type names, each once; a name
+    index is a position here.
+  - `type_meta` holds one entry per type, in type-id order:
+    `[name_index, builtin, flags, item...]`. `name_index` is the custom type's
+    qualified name (`Module.Name`) or -1; `builtin` the `builtinTag` of a type
+    the runtime treats specially (Maybe, Dict, Set, Array, `Json.Value`,
+    Dynamic, `Witness`, `Type`, Bytes, `Hashed`); `flags` 1 for a type in
+    `Visibility.opaqueTypes`, plus 2 for one in `Visibility.functionBearingTypes`;
+    and the items a custom type's argument type ids, or a record's slot
+    indices in field-name order (plans/dynamic.md).
 
-Record fields appear in the order of `Types.computeRecordLayout` (unboxed
-fields first, each group by name), not source order. Constructor fields carry
-the names `Types.computeCtorLayout` gives them, `field0`, `field1` and so on, and
-a custom type's constructors are listed by tag. A type that is not in the
-registry where an entry needs its id is written as type id 0.
+Record fields appear in the order of the record's heap layout,
+`Types.computeRecordLayout` of its field types after wrapper erasure (unboxed
+fields first, each group by name), not source order; each field keeps its
+type before erasure. Constructor fields carry the names `Types.computeCtorLayout`
+gives them, `field0`, `field1` and so on, and a custom type's constructors are
+listed by tag. Every type an entry refers to must be in the registry; a missing
+one crashes the compile (a type id must never name another type's entry).
 
 @docs generateTypeTable, TypeKind, PrimKind
 
 -}
 
 import Compiler.Core.Name as Name
+import Compiler.Elm.ModuleName as ModuleName
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.Types as Types
+import Compiler.IR.Kernel.Visibility as Visibility
 import Compiler.IR.Mono as Mono
+import Compiler.MonoOpt.EraseWrappers as EraseWrappers
 import Dict
 import Hash
+import Set
 import Mlir.Loc as Loc
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp)
 import System.Crash
@@ -191,6 +205,7 @@ type alias TypeTableAccum =
     , funcArgs : List Int
     , nextFuncArgIndex : Int
     , typeAttrs : List MlirAttr
+    , meta : List MlirAttr
     , registry : Ctx.TypeRegistry
     }
 
@@ -219,6 +234,7 @@ generateTypeTable ctx =
             , funcArgs = []
             , nextFuncArgIndex = 0
             , typeAttrs = []
+            , meta = []
             , registry = ctx.typeRegistry
             }
 
@@ -236,6 +252,9 @@ generateTypeTable ctx =
 
         funcArgsAttr =
             ArrayAttr Nothing (List.reverse finalAccum.funcArgs |> List.map (\i -> IntAttr Nothing i))
+
+        metaAttr =
+            ArrayAttr Nothing (List.reverse finalAccum.meta)
 
         stringsAttr =
             finalAccum.strings
@@ -255,6 +274,7 @@ generateTypeTable ctx =
             |> Dict.insert "ctors" ctorsAttr
             |> Dict.insert "func_args" funcArgsAttr
             |> Dict.insert "strings" stringsAttr
+            |> Dict.insert "type_meta" metaAttr
     , regions = []
     , isTerminator = False
     , loc = Loc.unknown
@@ -281,10 +301,18 @@ getOrCreateStringIndex str accum =
 
 
 {-| Adds the descriptor for one registered type, with any fields, constructors
-and argument entries it needs, to the table.
+and argument entries it needs, and its metadata entry, to the table.
 -}
 processType : Mono.LayoutMap Int -> ( Int, Mono.MonoType ) -> TypeTableAccum -> TypeTableAccum
 processType typeIds ( typeId, monoType ) accum =
+    addTypeMeta typeIds monoType (addTypeDescriptor typeIds ( typeId, monoType ) accum)
+
+
+{-| Adds the descriptor for one registered type, with any fields, constructors
+and argument entries it needs.
+-}
+addTypeDescriptor : Mono.LayoutMap Int -> ( Int, Mono.MonoType ) -> TypeTableAccum -> TypeTableAccum
+addTypeDescriptor typeIds ( typeId, monoType ) accum =
     case monoType of
         Mono.MInt ->
             addPrimitiveType typeId PKInt accum
@@ -311,7 +339,7 @@ processType typeIds ( typeId, monoType ) accum =
             addTupleType typeIds typeId (Types.computeTupleLayout (Mono.tupleMap Hash.value elementTypes)) accum
 
         Mono.MRecord fields ->
-            addRecordType typeIds typeId (Types.computeRecordLayout fields) accum
+            addRecordType typeIds typeId (heapRecordLayout accum.registry fields) accum
 
         Mono.MCustom _ _ _ ->
             case Ctx.nullableOfPrintType accum.registry monoType of
@@ -373,16 +401,149 @@ addPolymorphicType typeId constraint accum =
     { accum | typeAttrs = typeAttr :: accum.typeAttrs }
 
 
-{-| Returns the type id registered for `monoType`, or 0 if it has none.
+{-| Returns the type id registered for `monoType`, crashing if it has none: a
+made-up id would name another type's entry (the CGEN row on type ids).
 
 The lookup uses the layout key (see `Mono.LayoutMap`), under which types that
 differ only in lambda sets, a `number` variable and `Int`, or any two
-unconstrained variables share an id. The 0 is indistinguishable from the real id 0.
+unconstrained variables share an id.
 
 -}
 lookupTypeId : Mono.LayoutMap Int -> Mono.MonoType -> Int
 lookupTypeId typeIds monoType =
-    Mono.layoutMapGet monoType typeIds |> Maybe.withDefault 0
+    case Mono.layoutMapGet monoType typeIds of
+        Just id ->
+            id
+
+        Nothing ->
+            System.Crash.crash "TypeTable.lookupTypeId: a type the type table refers to was never registered (CGEN type ids: every id must come from Ctx.getOrCreateTypeIdForMonoType in a context that reaches generateTrailer)"
+
+
+{-| Returns the heap layout of a record whose field types are `fields` (before
+wrapper erasure): slots ordered as `Types.computeRecordLayout` orders the
+fields' erased types, which is how the record is stored, each field keeping
+its type before erasure, which is what the printer and Dynamic describe.
+-}
+heapRecordLayout : Ctx.TypeRegistry -> Dict.Dict Name.Name (Hash.Hashed Mono.MonoType) -> Types.RecordLayout
+heapRecordLayout registry fields =
+    let
+        erasedLayout =
+            Types.computeRecordLayout
+                (Dict.map (\_ t -> Hash.hashed (EraseWrappers.eraseType registry.erasable (Hash.value t))) fields)
+    in
+    { erasedLayout
+        | fields =
+            List.map
+                (\fi ->
+                    case Dict.get fi.name fields of
+                        Just t ->
+                            { fi | monoType = Hash.value t }
+
+                        Nothing ->
+                            fi
+                )
+                erasedLayout.fields
+    }
+
+
+
+-- ====== TYPE METADATA ======
+
+
+{-| Adds the metadata entry of `monoType` (see the module docs).
+-}
+addTypeMeta : Mono.LayoutMap Int -> Mono.MonoType -> TypeTableAccum -> TypeTableAccum
+addTypeMeta typeIds monoType accum =
+    let
+        entry nameIdx builtin flags items =
+            ArrayAttr Nothing (List.map (IntAttr Nothing) (nameIdx :: builtin :: flags :: items))
+    in
+    case monoType of
+        Mono.MCustom home name args ->
+            let
+                (ModuleName.Canonical _ moduleName) =
+                    home
+
+                ref =
+                    ( ModuleName.toComparableCanonical home, name )
+
+                ( nameIdx, accum1 ) =
+                    getOrCreateStringIndex (moduleName ++ "." ++ name) accum
+
+                flags =
+                    (if Set.member ref Visibility.opaqueTypes then
+                        1
+
+                     else
+                        0
+                    )
+                        + (if Set.member ref Visibility.functionBearingTypes then
+                            2
+
+                           else
+                            0
+                          )
+
+                items =
+                    List.map (\a -> lookupTypeId typeIds (Hash.value a)) args
+            in
+            { accum1 | meta = entry nameIdx (builtinTag ref) flags items :: accum1.meta }
+
+        Mono.MRecord fields ->
+            let
+                layout =
+                    heapRecordLayout accum.registry fields
+
+                nameOrder =
+                    layout.fields
+                        |> List.sortBy (\fi -> Name.toElmString fi.name)
+                        |> List.map .index
+            in
+            { accum | meta = entry -1 0 0 nameOrder :: accum.meta }
+
+        _ ->
+            { accum | meta = entry -1 0 0 [] :: accum.meta }
+
+
+{-| Returns the `EcoBuiltin` number (runtime `TypeInfo.hpp`) of the type `ref`:
+0 for none, 1 Maybe, 2 Dict, 3 Set, 4 Array, 5 `Json.Value`, 6 Dynamic,
+7 `Witness`, 8 `Type`, 9 Bytes, 10 `Hashed`.
+-}
+builtinTag : Visibility.TypeRef -> Int
+builtinTag ref =
+    case ref of
+        ( "elm/core:Maybe", "Maybe" ) ->
+            1
+
+        ( "elm/core:Dict", "Dict" ) ->
+            2
+
+        ( "elm/core:Set", "Set" ) ->
+            3
+
+        ( "elm/core:Array", "Array" ) ->
+            4
+
+        ( "elm/json:Json.Encode", "Value" ) ->
+            5
+
+        ( "eco/system:Dynamic.Internal", "Dynamic" ) ->
+            6
+
+        ( "eco/system:Dynamic.Internal", "Witness" ) ->
+            7
+
+        ( "eco/system:Dynamic.Internal", "Type" ) ->
+            8
+
+        ( "elm/bytes:Bytes", "Bytes" ) ->
+            9
+
+        ( "eco/system:Hash", "Hashed" ) ->
+            10
+
+        _ ->
+            0
 
 
 {-| Adds the descriptor `[typeId, 1, element type id]`.

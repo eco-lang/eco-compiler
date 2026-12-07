@@ -428,7 +428,8 @@ lookupSymbol sym =
 
 It takes the prefix from the leading `Elm_Kernel_` or `Eco_Kernel_`, the text
 up to the next `_` as the home and the rest as the name, and removes any `_Int`,
-`_Float` or `_Char` ending from the name. A symbol without either prefix
+`_Float`, `_Char` or `_typed` ending from the name (`_typed` is the type-id variant
+of a Dynamic kernel, plans/dynamic.md). A symbol without either prefix
 (`eco_gc_alloc_region_fast`, `Eco_Runtime_getOrderLT`), or with no `_` after
 it, gives `Nothing`. A home containing `_` would be split in the wrong place.
 
@@ -456,7 +457,7 @@ splitSymbol sym =
                         acc
                 )
                 s
-                [ "_Int", "_Float", "_Char" ]
+                [ "_Int", "_Float", "_Char", "_typed" ]
     in
     afterPrefix
         |> Maybe.andThen
@@ -564,6 +565,166 @@ rows =
             , resultAliases = [ 0 ]
             , gcAlloc = GcNone
             , evidence = "system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp:44-48"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "isSupported" )
+        -- Dynamic.isSupported: the True constant (plans/dynamic.md).
+      , { auditedPure
+            | params = []
+            , gcAlloc = GcNone
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:312-314 (returns the True constant)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "from" )
+        -- Dynamic.from: one new Dynamic holding the argument, so it is owned. Called as
+        -- Eco_Kernel_Dynamic_from_typed with the type id (Facts.splitSymbol strips _typed).
+      , { auditedPure
+            | params = [ POwned ]
+            , gcAlloc = GcFixed 1
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:317-319 (from_typed: one makeDynamic, runtime/src/allocator/DynamicHeap.hpp:40-50, the value rooted and stored)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "witnessFor" )
+        -- Dynamic.witness: one new Witness. Called as Eco_Kernel_Dynamic_witnessFor_typed; two
+        -- calls merge only with equal CallInfo.printType, so only at the same type.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcFixed 1
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:331-336 (witnessFor_typed: one custom1 Witness)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "typeIdOf" )
+        -- The Dynamic's type id.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcNone
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:348-350 (reads slot 0)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "unsafeValue" )
+        -- The Dynamic's payload, which the result is.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , resultAliases = [ 0 ]
+            , gcAlloc = GcNone
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:353-355 (returns slot 1 as it is)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "children" )
+        -- A Dynamic per child, and the list of them.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcUnbounded
+            , cppAlloc = True
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:358-367 (collects the children in a RootedElems, then one Dynamic each and a list)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "childAt" )
+        -- One child as a new Dynamic, or the argument.
+      , { auditedPure
+            | params = [ PBorrowed, PBorrowed ]
+            , resultAliases = [ 1 ]
+            , gcAlloc = GcUnbounded
+            , cppAlloc = True
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:370-378 (the Dynamic itself, or a new one for the child)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "fieldIndex" )
+        -- A record field's index; reads only.
+      , { auditedPure
+            | params = [ PBorrowed, PBorrowed ]
+            , gcAlloc = GcNone
+            , cppAlloc = True
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:381-392 (toStdString of the name, then a walk)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "ctorNameOf" )
+        -- A new String.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcUnbounded
+            , cppAlloc = True
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:395-401 (one String of the name)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "toString" )
+        -- Debug.toString of the payload: a new String.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcUnbounded
+            , cppAlloc = True
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:404-410 (eco_value_to_string_typed, runtime/src/allocator/RuntimeExports.cpp)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "typeKind" )
+        -- A type's kind code.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcNone
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:413-415 (reads the type graph)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "typeName" )
+        -- Dynamic.Type reader: a new String.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcUnbounded
+            , cppAlloc = True
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:418-424 (reads the type graph, then builds a String or a List)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "typeArgs" )
+        -- Dynamic.Type reader: a new List.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcUnbounded
+            , cppAlloc = True
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:427-429 (reads the type graph, then builds a String or a List)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "fieldNames" )
+        -- Dynamic.Type reader: a new List.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcUnbounded
+            , cppAlloc = True
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:432-445 (reads the type graph, then builds a String or a List)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "fieldTypes" )
+        -- Dynamic.Type reader: a new List.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcUnbounded
+            , cppAlloc = True
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:448-459 (reads the type graph, then builds a String or a List)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "ctorNames" )
+        -- Dynamic.Type reader: a new List.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcUnbounded
+            , cppAlloc = True
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:462-468 (reads the type graph, then builds a String or a List)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "ctorArgs" )
+        -- Dynamic.Type reader: a new List.
+      , { auditedPure
+            | params = [ PBorrowed, PBorrowed ]
+            , gcAlloc = GcUnbounded
+            , cppAlloc = True
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:471-478 (reads the type graph, then builds a String or a List)"
+        }
+      )
+    , ( ( "Eco", "Dynamic", "functionArgs" )
+        -- Dynamic.Type reader: a new List.
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcUnbounded
+            , cppAlloc = True
+            , evidence = "system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp:481-496 (reads the type graph, then builds a String or a List)"
         }
       )
     , ( ( "Elm", "Utils", "notEqual" )

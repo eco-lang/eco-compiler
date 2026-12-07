@@ -20,6 +20,7 @@
 #include "StringOps.hpp"
 #include "ThreadLocalHeap.hpp"
 #include "TypeInfo.hpp"
+#include "TypeGraph.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -3654,13 +3655,9 @@ extern "C" void eco_dbg_print_char(int32_t value) {
     output_text("\n");
 }
 
-// The type graph the typed printer reads, or null until `eco_register_type_graph` sets it. Shared by every
-// thread, unguarded.
-static const Elm::EcoTypeGraph* g_type_graph = nullptr;
-
-extern "C" void eco_register_type_graph(const void* graph) {
-    g_type_graph = static_cast<const Elm::EcoTypeGraph*>(graph);
-}
+// The type graph the typed printer reads (TypeGraph.hpp, which also defines `eco_register_type_graph`), or
+// null until it is registered.
+#define g_type_graph (::Elm::tg::graph())
 
 // Prints the boxed value `value` of type `type_id`, nested `depth` deep, with the typed printer.
 //
@@ -3751,7 +3748,7 @@ static void print_wrapper(uint64_t bits, uint32_t slotKind, const Elm::EcoTypeIn
     }
     const char* name = g_type_graph->strings[ci->name_index];
     uint32_t payload_type_id = g_type_graph->fields[ci->first_field].type_id;
-    if (std::strcmp(name, "Set_elm_builtin") == 0 && slotKind == 0) {
+    if (Elm::tg::builtinOf(t->type_id) == Elm::EcoBuiltin::Set && slotKind == 0) {
         bool first = true;
         output_text("Set.fromList [");
         print_dict_entries(bits, payload_type_id, depth + 1, true, first);
@@ -3776,19 +3773,15 @@ static const Elm::EcoCtorInfo* find_ctor(const Elm::EcoTypeInfo* t, uint32_t cto
 // `Dict.fromList`, `Set.fromList` and `Array.fromList`.
 enum class BuiltinContainer { None, Dict, Set, Array };
 
-// Returns which builtin container the custom type `t` is, by its constructor names.
-static BuiltinContainer builtin_container_of(const Elm::EcoTypeInfo* t) {
-    if (!g_type_graph->ctors || !g_type_graph->strings) return BuiltinContainer::None;
-    for (uint32_t ci = 0; ci < t->data.custom.ctor_count; ++ci) {
-        const Elm::EcoCtorInfo* c = &g_type_graph->ctors[t->data.custom.first_ctor + ci];
-        if (c->name_index >= g_type_graph->string_count) continue;
-        const char* name = g_type_graph->strings[c->name_index];
-        if (std::strcmp(name, "RBNode_elm_builtin") == 0 || std::strcmp(name, "RBEmpty_elm_builtin") == 0)
-            return BuiltinContainer::Dict;
-        if (std::strcmp(name, "Set_elm_builtin") == 0) return BuiltinContainer::Set;
-        if (std::strcmp(name, "Array_elm_builtin") == 0) return BuiltinContainer::Array;
+// Returns which builtin container the custom type `type_id` is (TypeGraph.hpp: from the type's metadata, or
+// by its constructor names in a table without metadata).
+static BuiltinContainer builtin_container_of(uint32_t type_id) {
+    switch (Elm::tg::builtinOf(type_id)) {
+    case Elm::EcoBuiltin::Dict: return BuiltinContainer::Dict;
+    case Elm::EcoBuiltin::Set: return BuiltinContainer::Set;
+    case Elm::EcoBuiltin::Array: return BuiltinContainer::Array;
+    default: return BuiltinContainer::None;
     }
-    return BuiltinContainer::None;
 }
 
 // Prints the entries of the Dict `node` of type `dict_type_id` in key order (an in-order walk of its
@@ -4318,7 +4311,7 @@ static void print_typed_value(uint64_t value, uint32_t type_id, int depth) {
             break;
         }
 
-        BuiltinContainer builtin = builtin_container_of(typeInfo);
+        BuiltinContainer builtin = builtin_container_of(type_id);
         if (builtin != BuiltinContainer::None) {
             print_builtin_container(value, type_id, builtin, depth);
             break;

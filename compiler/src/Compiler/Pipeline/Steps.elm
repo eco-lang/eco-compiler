@@ -1,7 +1,7 @@
 module Compiler.Pipeline.Steps exposing
     ( assignFlagsFor, prepareRoot
     , PreMono, preMono, checkMinted
-    , monomorphize, monomorphizeEntry, checkStageArity, checkLayout
+    , monomorphize, monomorphizeEntry, checkStageArity, checkDynamic, checkLayout
     , representation
     , inline, knownCtorCase, prune, checkPruned
     , GlobalOptResult, globalOptCore, cse, dedupe, hoist, checkClosureStaging
@@ -45,7 +45,7 @@ under `mono.validate`.
 
 # Monomorphization
 
-@docs monomorphize, monomorphizeEntry, checkStageArity, checkLayout
+@docs monomorphize, monomorphizeEntry, checkStageArity, checkDynamic, checkLayout
 
 
 # Representation
@@ -94,6 +94,7 @@ import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Compiler.Monomorphize.Solver.Monomorphize as MonoSolver
 import Compiler.Monomorphize.Subst.Monomorphize as Monomorphize
 import Compiler.Monomorphize.ValidateLayout as ValidateLayout
+import Compiler.Monomorphize.DynamicTypes as DynamicTypes
 import Compiler.Monomorphize.ValidateLimits as ValidateLimits
 import Compiler.PreMono.AliasForward as AliasForward
 import Compiler.PreMono.EntryPrep as EntryPrep
@@ -322,6 +323,18 @@ checkStageArity g =
 
         violations ->
             Err ("STAGE ARITY LIMIT\n" ++ String.join "\n" violations)
+
+
+{-| Returns the graph with the use type of every call of eco/system's Dynamic
+kernels `from` and `witnessFor` in its `CallInfo.printType`, or `Err` with a
+`DYNAMIC TYPE` message listing every witness of a type with a function in it or
+an unresolved type variable (`Compiler.Monomorphize.DynamicTypes`,
+plans/dynamic.md). Must run right after monomorphization, before the
+representation passes. Not behind `mono.validate`.
+-}
+checkDynamic : Mono.MonoGraph -> Result String Mono.MonoGraph
+checkDynamic =
+    DynamicTypes.run
 
 
 {-| Under `mono.validate`, returns the graph unchanged or `Err` with every

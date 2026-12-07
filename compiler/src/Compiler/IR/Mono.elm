@@ -4542,7 +4542,11 @@ type alias CallInfo =
 
     -- For a call of `Debug.log` or `Debug.toString`: the printed argument's type
     -- from before `EraseWrappers`, when erasure changed it, so that the type
-    -- table can still describe the wrappers (MONO_031). Not rewritten by
+    -- table can still describe the wrappers (MONO_031). For a call of the
+    -- eco/system Dynamic kernels `from` and `witnessFor`: always the use type
+    -- (the argument's, or the witnessed type), set by
+    -- `Compiler.Monomorphize.DynamicTypes` before erasure, whose type id the
+    -- kernel gets (plans/dynamic.md). Not rewritten by
     -- `Traverse.mapNodeTypes`.
     , printType : Maybe MonoType
 

@@ -84,6 +84,12 @@ public:
     // Returns whether no slot has been appended.
     bool empty() const { return slots_.empty(); }
 
+    // Drops every slot from `n` on; `n` must be at most `size()`. The buffer keeps its address.
+    void truncate(size_t n) {
+        slots_.resize(n);
+        rec_->count = slots_.size();
+    }
+
 private:
     std::vector<HPointer> slots_;
     // This object's own record on the range stack; it stays at the same address until the
@@ -141,6 +147,30 @@ public:
             std::memcpy(&u, &vals_[i], sizeof(u));
         }
         return u;
+    }
+
+    // Replaces element `i` with `v`, keeping the kind the element was appended with. For a boxed
+    // element `v.p` must be current, as for `push`.
+    void set(size_t i, Unboxable v) {
+        if (kinds_[i] == 0) {
+            boxed_[static_cast<size_t>(vals_[i])] = v.p;
+        } else {
+            std::memcpy(&vals_[i], &v, sizeof(uint64_t));
+        }
+    }
+
+    // Drops every element from `n` on; `n` must be at most `size()`.
+    void truncate(size_t n) {
+        size_t boxedCount = 0;
+        for (size_t i = n; i-- > 0;) {
+            if (kinds_[i] == 0) {
+                boxedCount = static_cast<size_t>(vals_[i]) + 1;
+                break;
+            }
+        }
+        boxed_.truncate(boxedCount);
+        vals_.resize(n);
+        kinds_.resize(n);
     }
 
     // Returns the slot kind element `i` was appended with.

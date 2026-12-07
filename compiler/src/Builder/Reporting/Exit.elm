@@ -2768,6 +2768,19 @@ toGenerateReport problem =
                             ++ "not captured, or capture one record instead of many values."
                     ]
 
+            else if String.startsWith "DYNAMIC TYPE" errorMessage then
+                Help.report "DYNAMIC TYPE"
+                    Nothing
+                    "This program asks for a Dynamic witness of a type that cannot have one:"
+                    [ D.fromChars errorMessage |> D.red |> D.indent 4
+                    , D.reflow <|
+                        "`Dynamic.Type.witness`, `Dynamic.to`, `Dynamic.toAs` and `Json.Auto.decoder` need a concrete "
+                            ++ "type with no function in it: no function type, and no `Cmd`, `Sub`, `Task`, `Decoder` or other "
+                            ++ "type whose values hold functions, anywhere in the type, and no type variable left unresolved. "
+                            ++ "Give the value a concrete type with an annotation, or keep functions out of it. "
+                            ++ "These checks apply to native builds; Dynamic does not work under JavaScript."
+                    ]
+
             else
                 Help.report "MONOMORPHIZATION ERROR"
                     Nothing

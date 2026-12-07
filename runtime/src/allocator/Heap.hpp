@@ -454,11 +454,22 @@ inline u64 nullableNullWord(u32 packedNullName) {
 // `Compiler.IR.Runtime.CtorTag.constantTag` in the compiler and `value_enc::ConstantTag` in codegen;
 // check-ctor-tags.sh checks that.
 //
-// The top of the u16 range is reserved for tags the compiler never gives a declared constructor, and its
-// four values are distinct: 0xFFFC `CTOR_Router` and 0xFFFE `CTOR_StackFrame` (HeapHelpers.hpp), 0xFFFD
-// this one, and 0xFFFF `CTOR_DICT_RBNODE` (Dict nodes, elm-kernel-cpp and `Compiler.IR.Runtime.CtorTag`).
-// 0xFFFB is `CTOR_SEQDICT`, the constructor of an eco/system SeqDict (elm-kernel-cpp core/SeqDict.hpp).
+// The top of the u16 range, from `CTOR_RESERVED_MIN` up, is reserved for tags the compiler never gives a
+// declared constructor (it caps declaration indices below it, `HeapLimits.maxCtorIndex`), so the runtime
+// can recognise these objects without their type. The values are pairwise distinct (checked in
+// SeqDictLayout.hpp, which sees them all): 0xFFFC `CTOR_Router` and 0xFFFE `CTOR_StackFrame`
+// (HeapHelpers.hpp), 0xFFFD this one, 0xFFFF `CTOR_DICT_RBNODE` (Dict nodes, elm-kernel-cpp and
+// `Compiler.IR.Runtime.CtorTag`), 0xFFFB `CTOR_SEQDICT` (an eco/system SeqDict, SeqDictLayout.hpp), 0xFFFA
+// `CTOR_DYNAMIC` (an eco/system Dynamic, DynamicHeap.hpp), and 0xFFF0-0xFFF9 the Json kernel's Value forms
+// (plans/json-value-native-representation.md).
 #define CONSTANT_TAG 0xFFFD
+
+// The lowest reserved constructor tag (see `CONSTANT_TAG`).
+#define CTOR_RESERVED_MIN 0xFFF0
+
+// The constructor tag of an eco/system `Dynamic` (plans/dynamic.md): a Custom of two slots, the type id
+// (unboxed Int) and the payload (boxed).
+#define CTOR_DYNAMIC 0xFFFA
 
 // Returns the `Forward::forward_ptr` value for the address `newObj`: the address divided by 8.
 //

@@ -978,6 +978,15 @@ monoPipelineFrom ecoConfig stats globalTypeEnv assigned =
                         |> Task.andThen validateStageArityLimit
                         |> Task.andThen
                             (\g ->
+                                case Steps.checkDynamic g of
+                                    Ok g1 ->
+                                        Task.succeed g1
+
+                                    Err message ->
+                                        Task.throw (Exit.GenerateMonomorphizationError message)
+                            )
+                        |> Task.andThen
+                            (\g ->
                                 case Steps.checkLayout ecoConfig g of
                                     Ok g1 ->
                                         Task.succeed g1

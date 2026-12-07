@@ -432,6 +432,9 @@ add_llvm_executable(ecoc
     ../allocator/GCStats.cpp
     ../allocator/StringOps.cpp
     ../allocator/ValueHash.cpp
+    ../allocator/TypeGraph.cpp
+    ../allocator/ElmCoreContainers.cpp
+    ../allocator/DynamicBuilder.cpp
     ../allocator/Crc32c.cpp
     ../allocator/ListOps.cpp
     ../allocator/BytesOps.cpp
@@ -537,6 +540,9 @@ add_mlir_library(EcoRunner
     ../allocator/GCStats.cpp
     ../allocator/StringOps.cpp
     ../allocator/ValueHash.cpp
+    ../allocator/TypeGraph.cpp
+    ../allocator/ElmCoreContainers.cpp
+    ../allocator/DynamicBuilder.cpp
     ../allocator/Crc32c.cpp
     ../allocator/ListOps.cpp
     ../allocator/BytesOps.cpp
@@ -621,6 +627,9 @@ add_library(EcoRuntimeStatic STATIC
     ../allocator/StackUnwind.cpp
     ../allocator/StringOps.cpp
     ../allocator/ValueHash.cpp
+    ../allocator/TypeGraph.cpp
+    ../allocator/ElmCoreContainers.cpp
+    ../allocator/DynamicBuilder.cpp
     ../allocator/Crc32c.cpp
     ../allocator/ListOps.cpp
     ../allocator/BytesOps.cpp
@@ -840,7 +849,7 @@ set(ECO_KERNEL_MODS MVar Hash NativeDriver GC Crash
 # Kernel modules of the public eco/system package (system-kernel-cpp/). Each
 # names a static lib EcoSystem_<mod>.
 set(ECO_SYSTEM_MODS Core System Stream FileSystem ChildProcess Terminal HttpServer HttpStream
-    Socket Tls WebSocket Dom FNV Bitmap SeqDictTrie
+    Socket Tls WebSocket Dom FNV Bitmap SeqDictTrie Dynamic
     CACHE INTERNAL "Eco system module names — drives static lib targets and bundle install"
 )
 

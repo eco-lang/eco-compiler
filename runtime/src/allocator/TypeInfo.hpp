@@ -13,7 +13,9 @@
 //   - `fields` holds the element types of tuples, the fields of records, and the fields of constructors.
 //   - `ctors` holds the constructors of custom types.
 //   - `function_arg_type_ids` holds the argument types of function types.
-//   - `strings` holds field and constructor names.
+//   - `strings` holds field, constructor and type names.
+//   - `meta` holds one `EcoTypeMeta` per type, in id order (absent in hand-written tables), and `meta_items`
+//     the type-argument ids and record name orders its entries refer to.
 // A record, tuple, constructor, custom type or function type refers to a contiguous run of one of these arrays
 // by a first index and a count. Nothing in this header checks an index; the printer checks some of them with
 // assertions.
@@ -87,9 +89,47 @@ enum class EcoPrimKind : uint8_t {
     Unit,  // Elm `()`, whose value is an embedded constant rather than a heap object.
 };
 
+/**
+ * Which type the compiler recognised by its name (`EcoTypeMeta::builtin`), for readers that must treat it
+ * specially rather than by its declared shape. The values are numbered as in the compiler's
+ * `Compiler.GenerateMlir.TypeTable` (`builtinTag`), so the order is fixed.
+ */
+enum class EcoBuiltin : uint8_t {
+    None,
+    Maybe,      // elm/core Maybe: `Nothing` is the Empty constant, not a null-cons word (HEAP_010).
+    Dict,       // elm/core Dict
+    Set,        // elm/core Set (a Custom, or an erased Wrapper of its Dict)
+    Array,      // elm/core Array
+    JsonValue,  // elm/json Json.Encode.Value
+    Dynamic,    // eco/system Dynamic (CTOR_DYNAMIC)
+    Witness,    // eco/system Dynamic.Type.Witness
+    Type,       // eco/system Dynamic.Type.Type
+    Bytes,      // elm/bytes Bytes
+    Hashed,     // eco/system Hash.Hashed (HEAP_089)
+};
+
+// `EcoTypeMeta::flags` bits.
+enum : uint8_t {
+    kTypeOpaque = 1,           // a kernel type whose Elm declaration does not describe its values
+    kTypeFunctionBearing = 2,  // an opaque type whose values hold closures (Cmd, Task, Decoder, ...)
+};
+
 // ============================================================================
 // Type Graph Component Structures
 // ============================================================================
+
+/**
+ * One entry of `EcoTypeGraph::meta`: what the type is called and recognised as.
+ */
+struct EcoTypeMeta {
+    uint32_t name_index;  // "Module.Name" in `strings` for a custom type; 0xFFFFFFFF for a structural type.
+    uint32_t first_item;  // Index in `meta_items`: a custom type's argument type ids, or a record's slot
+                          // indices in field-name order.
+    uint16_t item_count;
+    uint8_t builtin;      // An `EcoBuiltin`.
+    uint8_t flags;        // `kType*` bits.
+};
+static_assert(sizeof(EcoTypeMeta) == 12, "EcoTypeMeta must be 12 bytes");
 
 /**
  * One entry of `EcoTypeGraph::fields`: a field of a record, an element of a tuple, or a field of a constructor.
@@ -211,8 +251,16 @@ struct EcoTypeGraph {
     const char* const* strings;
     uint32_t string_count;
     uint32_t padding5;
+
+    const EcoTypeMeta* meta;  // Null when the table has no metadata; else `meta_count == type_count`.
+    uint32_t meta_count;
+    uint32_t padding6;
+
+    const uint32_t* meta_items;
+    uint32_t meta_item_count;
+    uint32_t padding7;
 };
-static_assert(sizeof(EcoTypeGraph) == 80, "EcoTypeGraph must be 80 bytes");
+static_assert(sizeof(EcoTypeGraph) == 112, "EcoTypeGraph must be 112 bytes");
 
 } // namespace Elm
 

@@ -32,6 +32,7 @@ HEAP\_044, HEAP\_078):
   - a constructor with more fields than `maxCtorFields`;
   - a constructor without fields at a declaration index (counting from zero)
     over `maxNullaryCtorIndex`;
+  - any other constructor at a declaration index over `maxCtorIndex`;
   - a record type alias whose body (through parentheses) is a record of more
     fields than `maxRecordFields`, and any other record type, in an alias, a
     constructor or an annotation, or record literal, with more fields than
@@ -121,6 +122,12 @@ unionSizes (A.At _ (Src.Union _ _ ctor0 ctors)) =
                 (if List.isEmpty args && index > HeapLimits.maxNullaryCtorIndex then
                     [ { title = "TOO MANY CONSTRUCTORS"
                       , message = "The constructor `" ++ ctorName ++ "` has no fields and is constructor " ++ String.fromInt (index + 1) ++ " of its type"
+                      }
+                    ]
+
+                 else if index > HeapLimits.maxCtorIndex then
+                    [ { title = "TOO MANY CONSTRUCTORS"
+                      , message = "The constructor `" ++ ctorName ++ "` is constructor " ++ String.fromInt (index + 1) ++ " of its type"
                       }
                     ]
 

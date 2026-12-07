@@ -4,7 +4,9 @@ module EraseWrapperDebugTest exposing (main)
 whether or not `EraseWrappers` (plans/constructor-representation-levels.md E1a,
 E2) represents the value as its field: a wrapper on its own, nested, inside a
 list, a tuple, a record, a `Maybe` and a `Dict`, and elm/core's `Set`, which is
-itself a wrapper around a `Dict`.
+itself a wrapper around a `Dict`. A record whose field is an erased wrapper of a
+Float or an Int stores that field unboxed, first in its heap layout; the type
+table must describe the record in that layout (plans/dynamic.md step 0.5).
 
 -}
 
@@ -19,6 +21,8 @@ itself a wrapper around a `Dict`.
 -- CHECK: setOfWrapped: Set.fromList ["p","q"]
 -- CHECK: str: "Box \"s\""
 -- CHECK: fn: Fn <function>
+-- CHECK: recFloatWrapper: { a = "x", q = Q 1.5 }
+-- CHECK: recIntWrapper: { n = N 7, s = "t" }
 
 import Dict
 import Html exposing (text)
@@ -35,6 +39,14 @@ type Tag
 
 type Fn
     = Fn (Int -> Int)
+
+
+type Q
+    = Q Float
+
+
+type N
+    = N Int
 
 
 main =
@@ -71,5 +83,11 @@ main =
 
         _ =
             Debug.log "fn" (Fn (\n -> n + 1))
+
+        _ =
+            Debug.log "recFloatWrapper" { a = "x", q = Q 1.5 }
+
+        _ =
+            Debug.log "recIntWrapper" { s = "t", n = N 7 }
     in
     text "done"

@@ -151,6 +151,8 @@ add_executable(test
         allocator/StringHashSlotTest.cpp
         allocator/StringHashComposeTest.cpp
         allocator/HashedValueTest.cpp
+        allocator/RootedSlotsTest.cpp
+        allocator/TypeGraphTest.cpp
         allocator/RuntimeExportsTest.cpp
         allocator/GenericApplyBoxingTest.cpp
         allocator/WideObjectPinsTest.cpp

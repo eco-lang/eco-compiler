@@ -4238,6 +4238,23 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                     else
                         genericKernelCall ()
 
+                ( "Dynamic", "from", [ ( _, ( valueVar, valueType ) ) ] ) ->
+                    -- eco/system's Dynamic.from (plans/dynamic.md): the kernel gets the id of the value's
+                    -- type before wrapper erasure, which Monomorphize.DynamicTypes put in printType.
+                    if kernelPrefix == "Eco" then
+                        generateDynamicTypedCall ctx1 argOps "Eco_Kernel_Dynamic_from_typed" callInfo.printType valueVar valueType
+
+                    else
+                        genericKernelCall ()
+
+                ( "Dynamic", "witnessFor", [ ( _, ( unitVar, unitType ) ) ] ) ->
+                    -- Dynamic.Type.witness: the id of the witnessed type, from printType likewise.
+                    if kernelPrefix == "Eco" then
+                        generateDynamicTypedCall ctx1 argOps "Eco_Kernel_Dynamic_witnessFor_typed" callInfo.printType unitVar unitType
+
+                    else
+                        genericKernelCall ()
+
                 ( "Debug", "toString", [ ( valueExpr, ( valueVar, valueType ) ) ] ) ->
                     -- The type id lets the typed kernel print constructor
                     -- names. A Debug.toString closure value calls the
@@ -7848,6 +7865,73 @@ pairsToSparseArray pairs =
             List.foldl (\( i, _ ) acc -> max i acc) -1 pairs
     in
     List.foldl (\( i, v ) arr -> Array.set i (Just v) arr) (Array.repeat (maxIdx + 1) Nothing) pairs
+
+
+{-| A call of a Dynamic kernel that takes its use type's id (`from`, `witnessFor`;
+plans/dynamic.md): the one Elm argument `valueVar`, boxed if it isn't already,
+then the id of `printType`, which `Compiler.Monomorphize.DynamicTypes` always
+sets (CGEN row on Dynamic type ids), calling `symbol`. The type is registered
+in `ctx1`'s type table, and the returned context carries it.
+-}
+generateDynamicTypedCall : Ctx.Context -> List MlirOp -> String -> Maybe Mono.MonoType -> String -> MlirType -> ExprResult
+generateDynamicTypedCall ctx1 argOps symbol printType valueVar valueType =
+    let
+        useType : Mono.MonoType
+        useType =
+            case printType of
+                Just t ->
+                    t
+
+                Nothing ->
+                    crash ("GenerateMlir.Expr: " ++ symbol ++ " without a use type (Monomorphize.DynamicTypes sets printType on every Dynamic kernel call)")
+
+        ( typeId, ctx1b ) =
+            Ctx.getOrCreateTypeIdForMonoType useType ctx1
+
+        ( boxOps, boxedValueVar, ctx1c ) =
+            if Types.isEcoValueType valueType then
+                ( [], valueVar, ctx1b )
+
+            else
+                let
+                    ( boxVar, ctx1c_ ) =
+                        Ctx.freshVar ctx1b
+
+                    boxAttrs =
+                        Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr valueType ])
+
+                    ( ctx1c__, boxOp ) =
+                        Ops.mlirOp ctx1c_ "eco.box"
+                            |> Ops.opBuilder.withOperands [ valueVar ]
+                            |> Ops.opBuilder.withResults [ ( boxVar, Types.ecoValue ) ]
+                            |> Ops.opBuilder.withAttrs boxAttrs
+                            |> Ops.opBuilder.build
+                in
+                ( [ boxOp ], boxVar, ctx1c__ )
+
+        ( typeIdVar, ctx2a ) =
+            Ctx.freshVar ctx1c
+
+        ( ctx2b, typeIdOp ) =
+            Ops.arithConstantInt ctx2a typeIdVar typeId
+
+        ( resultVar, ctx2c ) =
+            Ctx.freshVar ctx2b
+
+        ( ctx2d, callOp ) =
+            Ops.ecoCallNamed ctx2c
+                resultVar
+                symbol
+                [ ( boxedValueVar, Types.ecoValue )
+                , ( typeIdVar, Types.ecoInt )
+                ]
+                Types.ecoValue
+    in
+    { ops = argOps ++ boxOps ++ [ typeIdOp, callOp ]
+    , resultVar = resultVar
+    , resultType = Types.ecoValue
+    , ctx = ctx2d
+    }
 
 
 {-| Emits `eco.hash` of `valueVar` (SSA type `valueType`, Elm value `valueExpr`), after `argOps`. The

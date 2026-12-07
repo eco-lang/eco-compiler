@@ -36,6 +36,22 @@ namespace Elm {
 /// The constructor tag the compiler gives `SeqDict.SeqDict_elm_builtin` in eco/system.
 constexpr u16 CTOR_SEQDICT = 0xFFFB;
 
+namespace ReservedTagsDetail {
+// The reserved constructor tags (Heap.hpp, `CONSTANT_TAG`). 0xFFFF is `CTOR_DICT_RBNODE` in elm-kernel-cpp;
+// 0xFFF0-0xFFF9 belong to the Json kernel.
+constexpr u16 kReserved[] = {CTOR_SEQDICT, alloc::CTOR_Router, alloc::CTOR_StackFrame, CONSTANT_TAG, CTOR_DYNAMIC, 0xFFFF};
+constexpr bool reservedTagsDistinctAndInRange() {
+    for (u16 a : kReserved) {
+        if (a < CTOR_RESERVED_MIN + 10) return false;  // below the reserved range, or in the Json kernel's block
+    }
+    for (size_t i = 0; i < sizeof(kReserved) / sizeof(kReserved[0]); ++i)
+        for (size_t j = i + 1; j < sizeof(kReserved) / sizeof(kReserved[0]); ++j)
+            if (kReserved[i] == kReserved[j]) return false;
+    return true;
+}
+static_assert(reservedTagsDistinctAndInRange(), "reserved constructor tags must be distinct and outside the Json block");
+}  // namespace ReservedTagsDetail
+
 namespace SeqDictDetail {
 
 /// The constructor index of elm/core's `Array.SubTree`; `Leaf` is the other one.

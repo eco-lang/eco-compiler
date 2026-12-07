@@ -538,8 +538,13 @@ def Eco_TypeTableOp : Eco_Op<"type_table", [HasParent<"::mlir::ModuleOp">]> {
 
     Example:
     ```mlir
-    eco.type_table <{types = [...], fields = [...], ctors = [...], func_args = [...], strings = [...]}>
+    eco.type_table <{types = [...], fields = [...], ctors = [...], func_args = [...], strings = [...], type_meta = [...]}>
     ```
+
+    `type_meta`, when present, has one entry per entry of `types`, in the same order:
+    `[name_index, builtin, flags, item...]`, where `name_index` is a string index or -1, `builtin` an
+    `EcoBuiltin`, `flags` the `kType*` bits, and the items a custom type's argument type ids or a record's
+    slot indices in field-name order (allocator/TypeInfo.hpp, `EcoTypeMeta`).
   }];
 
   let arguments = (ins
@@ -547,7 +552,8 @@ def Eco_TypeTableOp : Eco_Op<"type_table", [HasParent<"::mlir::ModuleOp">]> {
     OptionalAttr<ArrayAttr>:$fields,
     OptionalAttr<ArrayAttr>:$ctors,
     OptionalAttr<ArrayAttr>:$func_args,
-    OptionalAttr<ArrayAttr>:$strings
+    OptionalAttr<ArrayAttr>:$strings,
+    OptionalAttr<ArrayAttr>:$type_meta
   );
   let results = (outs);
 

@@ -58,6 +58,8 @@
 #include "allocator/StringHashSlotTest.hpp"
 #include "allocator/StringHashComposeTest.hpp"
 #include "allocator/HashedValueTest.hpp"
+#include "allocator/RootedSlotsTest.hpp"
+#include "allocator/TypeGraphTest.hpp"
 #include "allocator/RuntimeExportsTest.hpp"
 #include "allocator/GenericApplyBoxingTest.hpp"
 #include "allocator/WideObjectPinsTest.hpp"
@@ -1274,6 +1276,14 @@ int main(int argc, char* argv[]) {
     Testing::TestSuite hashedValueTests("HashedValue");
     registerHashedValueTests(hashedValueTests);
 
+    // The kernel root buffers RootedSlots / RootedElems (truncate, set)
+    Testing::TestSuite rootedSlotsTests("RootedSlots");
+    registerRootedSlotsTests(rootedSlotsTests);
+
+    // The type-graph readers, container builders and Dynamic heap object (plans/dynamic.md)
+    Testing::TestSuite typeGraphTests("TypeGraph");
+    registerTypeGraphTests(typeGraphTests);
+
     // Runtime exports tests (C-linkage functions for JIT)
     Testing::TestSuite runtimeExportsTests("RuntimeExports");
     registerRuntimeExportsTests(runtimeExportsTests);
@@ -1494,6 +1504,8 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(stringHashSlotTests));
     suite.add(std::move(stringHashComposeTests));
     suite.add(std::move(hashedValueTests));
+    suite.add(std::move(rootedSlotsTests));
+    suite.add(std::move(typeGraphTests));
     suite.add(std::move(runtimeExportsTests));
     suite.add(std::move(genericApplyBoxingTests));
     suite.add(std::move(wideObjectPinsTests));

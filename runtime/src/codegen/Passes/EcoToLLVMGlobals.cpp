@@ -28,9 +28,10 @@
 // test is built as an `scf.if` rather than new blocks, because the functions it
 // is inserted into may still hold `scf` regions, which must stay single-block.
 //
-// The type table becomes `__eco_type_graph`, an 80-byte struct of five
-// (pointer, count, padding) triples. Four of the arrays it points to hold no
-// pointers (types, fields, constructors and function argument type ids) and
+// The type table becomes `__eco_type_graph`, a 112-byte struct of seven
+// (pointer, count, padding) triples. Six of the arrays it points to hold no
+// pointers (types, fields, constructors, function argument type ids, type
+// metadata and its items) and
 // are emitted as little-endian byte blobs, in the layouts of `EcoTypeInfo`,
 // `EcoFieldInfo` and `EcoCtorInfo` (`allocator/TypeInfo.hpp`) and of u32. The
 // string array holds pointers and is built with `insertvalue`, as is the root
@@ -172,13 +173,15 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
         auto i32Ty = IntegerType::get(ctx, 32);
         auto ptrTy = LLVM::LLVMPointerType::get(ctx);
 
-        // EcoTypeGraph: 80 bytes.
+        // EcoTypeGraph: 112 bytes.
         auto typeGraphTy = LLVM::LLVMStructType::getLiteral(ctx, {
             ptrTy, i32Ty, i32Ty,  // types, type_count, padding1
             ptrTy, i32Ty, i32Ty,  // fields, field_count, padding2
             ptrTy, i32Ty, i32Ty,  // ctors, ctor_count, padding3
             ptrTy, i32Ty, i32Ty,  // func_args, func_arg_count, padding4
-            ptrTy, i32Ty, i32Ty   // strings, string_count, padding5
+            ptrTy, i32Ty, i32Ty,  // strings, string_count, padding5
+            ptrTy, i32Ty, i32Ty,  // meta, meta_count, padding6
+            ptrTy, i32Ty, i32Ty   // meta_items, meta_item_count, padding7
         });
 
         auto typesAttr = op.getTypes();
@@ -186,6 +189,7 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
         auto ctorsAttr = op.getCtors();
         auto funcArgsAttr = op.getFuncArgs();
         auto stringsAttr = op.getStrings();
+        auto metaAttr = op.getTypeMeta();
 
         OpBuilder::InsertionGuard guard(rewriter);
         rewriter.setInsertionPointToStart(module.getBody());
@@ -255,6 +259,44 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
             }
             LLVM::ReturnOp::create(rewriter, loc, strArray);
             rewriter.setInsertionPointToStart(module.getBody());
+        }
+
+        // Type metadata: EcoTypeMeta, 12 bytes {u32 name_index, u32 first_item,
+        // u16 item_count, u8 builtin, u8 flags}, from entries
+        // [name_index, builtin, flags, item...]; the items go to a u32 array.
+        uint32_t metaCount = 0;
+        uint32_t metaItemCount = 0;
+        LLVM::GlobalOp metaGlobal = nullptr;
+        LLVM::GlobalOp metaItemsGlobal = nullptr;
+        if (metaAttr && !metaAttr->empty()) {
+            metaCount = metaAttr->size();
+            std::string bytes;
+            std::string items;
+            bytes.reserve(metaCount * 12);
+            for (size_t i = 0; i < metaCount; i++) {
+                auto metaArr = llvm::dyn_cast<ArrayAttr>((*metaAttr)[i]);
+                if (!metaArr || metaArr.size() < 3) {
+                    appendU32(bytes, 0xFFFFFFFFu);
+                    appendU32(bytes, 0);
+                    bytes.append(4, '\0');
+                    continue;
+                }
+                int64_t nameIdx = intAt(metaArr, 0);
+                size_t nItems = metaArr.size() - 3;
+                if (nItems > 0xFFFF)
+                    llvm::report_fatal_error("type table: a type has more than 65535 metadata items");
+                appendU32(bytes, nameIdx < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(nameIdx));
+                appendU32(bytes, metaItemCount);
+                bytes.push_back(char(nItems & 0xFF));
+                bytes.push_back(char((nItems >> 8) & 0xFF));
+                bytes.push_back(char(intAt(metaArr, 1) & 0xFF));
+                bytes.push_back(char(intAt(metaArr, 2) & 0xFF));
+                for (size_t j = 3; j < metaArr.size(); j++) appendU32(items, intAt(metaArr, j));
+                metaItemCount += static_cast<uint32_t>(nItems);
+            }
+            metaGlobal = emitByteBlobGlobal("__eco_type_meta_array", bytes, /*align=*/4);
+            if (!items.empty())
+                metaItemsGlobal = emitByteBlobGlobal("__eco_type_meta_items_array", items, /*align=*/4);
         }
 
         // Function argument type ids: u32 each.
@@ -478,6 +520,26 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
         auto stringCountCst = LLVM::ConstantOp::create(rewriter, loc, i32Ty, (int64_t)stringCount);
         structVal = LLVM::InsertValueOp::create(rewriter, loc, structVal, stringCountCst, ArrayRef<int64_t>{13});
         structVal = LLVM::InsertValueOp::create(rewriter, loc, structVal, zero32, ArrayRef<int64_t>{14}); // padding
+
+        if (metaGlobal) {
+            auto metaAddr = LLVM::AddressOfOp::create(rewriter, loc, ptrTy, metaGlobal.getSymName());
+            structVal = LLVM::InsertValueOp::create(rewriter, loc, structVal, metaAddr, ArrayRef<int64_t>{15});
+        } else {
+            structVal = LLVM::InsertValueOp::create(rewriter, loc, structVal, nullPtr, ArrayRef<int64_t>{15});
+        }
+        auto metaCountCst = LLVM::ConstantOp::create(rewriter, loc, i32Ty, (int64_t)metaCount);
+        structVal = LLVM::InsertValueOp::create(rewriter, loc, structVal, metaCountCst, ArrayRef<int64_t>{16});
+        structVal = LLVM::InsertValueOp::create(rewriter, loc, structVal, zero32, ArrayRef<int64_t>{17}); // padding
+
+        if (metaItemsGlobal) {
+            auto itemsAddr = LLVM::AddressOfOp::create(rewriter, loc, ptrTy, metaItemsGlobal.getSymName());
+            structVal = LLVM::InsertValueOp::create(rewriter, loc, structVal, itemsAddr, ArrayRef<int64_t>{18});
+        } else {
+            structVal = LLVM::InsertValueOp::create(rewriter, loc, structVal, nullPtr, ArrayRef<int64_t>{18});
+        }
+        auto metaItemCountCst = LLVM::ConstantOp::create(rewriter, loc, i32Ty, (int64_t)metaItemCount);
+        structVal = LLVM::InsertValueOp::create(rewriter, loc, structVal, metaItemCountCst, ArrayRef<int64_t>{19});
+        structVal = LLVM::InsertValueOp::create(rewriter, loc, structVal, zero32, ArrayRef<int64_t>{20}); // padding
 
         LLVM::ReturnOp::create(rewriter, loc, structVal);
 

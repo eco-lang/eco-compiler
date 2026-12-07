@@ -664,8 +664,9 @@ canonicalizeUnion ({ home } as env) (A.At _ (Src.Union ( _, A.At _ name ) avars 
 
 {-| Returns a constructor with its argument types canonicalized and `index` as
 its position in the union, or fails with `TooLarge` at the constructor when it
-has more than `HeapLimits.maxCtorFields` arguments, or has none and an `index`
-over `HeapLimits.maxNullaryCtorIndex`. The position and limit of the second
+has more than `HeapLimits.maxCtorFields` arguments, has none and an `index`
+over `HeapLimits.maxNullaryCtorIndex`, or has an `index` over
+`HeapLimits.maxCtorIndex`. The position and limit of the second
 are counted from one, as the report gives them.
 -}
 canonicalizeCtor : Env.Env -> Index.ZeroBased -> ( A.Located Name.Name, List Src.Type ) -> LResult i w (A.Located Can.Ctor)
@@ -677,6 +678,10 @@ canonicalizeCtor env index ( A.At region ctor, tipes ) =
     else if List.isEmpty tipes && Index.toMachine index > HeapLimits.maxNullaryCtorIndex then
         -- A nullary constructor is a constant word holding its index in 10 bits (HEAP_044).
         ReportingResult.throw (Error.TooLarge region (Error.NullaryCtorTooLate ctor) (Index.toHuman index) (HeapLimits.maxNullaryCtorIndex + 1))
+
+    else if Index.toMachine index > HeapLimits.maxCtorIndex then
+        -- A heap Custom's constructor tag holds the index; the tags above maxCtorIndex are reserved.
+        ReportingResult.throw (Error.TooLarge region (Error.CtorIndexTooLarge ctor) (Index.toHuman index) (HeapLimits.maxCtorIndex + 1))
 
     else
         ReportingResult.traverse (Type.canonicalize env) tipes

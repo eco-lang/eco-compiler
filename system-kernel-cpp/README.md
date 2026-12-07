@@ -13,7 +13,9 @@ an HTTP client, use [elm/http](https://package.elm-lang.org/packages/elm/http/la
 > the package there, but its tests do not run on Windows, and most IO functions report `ENOTSUP`
 > or stop with a "not supported on Windows yet" message. On the JS target (Node), every module works and passes the
 > same tests as the native backend, with small documented differences (for example, error
-> descriptions use Node's wording). See `plans/eco-system-library.md` in the eco repository for the design and the
+> descriptions use Node's wording), except `Dynamic` and `Dynamic.Type`, which are native only: under
+> JavaScript they compile and run, but `Dynamic.isSupported` is `False`, `Dynamic.to` returns
+> `Err NotSupported` and every type is opaque. See `plans/eco-system-library.md` in the eco repository for the design and the
 > remaining follow-ups.
 
 ## Modules
@@ -61,6 +63,13 @@ an HTTP client, use [elm/http](https://package.elm-lang.org/packages/elm/http/la
 - `Hash`: `Hash.hash` hashes any value by content, as `==` compares it (`FNV.hash` underneath:
   `src/eco-system/FNV/FNVExports.cpp`, and `src/Eco/Kernel/FNV.js` in JavaScript). The numbers are
   deterministic within one program on one backend and must not be stored.
+- `Dynamic`, `Dynamic.Type` (native only): a value of any type as one type, `Dynamic`, recovered with
+  a type check (`Dynamic.from`, `Dynamic.to`), taken apart one level at a time (`inspect`, `field`,
+  `ctorName`, `elements`) and printed (`toString`); and types as values (`Dynamic.Type.witness`,
+  `describe`, `name`). It reads the type table the compiler emits for `Debug.toString`
+  (plans/dynamic.md in the eco repository): the compiler passes each `from` and `witness` its type's
+  id, and rejects a witness of a type with a function in it. `src/eco-system/Dynamic/`, and
+  `src/Eco/Kernel/Dynamic.js` (stubs) in JavaScript.
 
 ## Example
 

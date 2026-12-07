@@ -2,6 +2,7 @@ module Compiler.IR.Kernel.Visibility exposing
     ( TypeRef, KernelUse(..)
     , kernelOwned, isKernelOwned, checkedSafe
     , kernelUse, managerUses
+    , opaqueTypes, functionBearingTypes
     )
 
 {-| What the C++ kernels know about Elm values, for the passes that change how
@@ -37,6 +38,7 @@ Every entry cites the C++ that justifies it.
 @docs TypeRef, KernelUse
 @docs kernelOwned, isKernelOwned, checkedSafe
 @docs kernelUse, managerUses
+@docs opaqueTypes, functionBearingTypes
 
 -}
 
@@ -57,6 +59,67 @@ type alias TypeRef =
 type KernelUse
     = Transparent
     | Inspects (List TypeRef)
+
+
+{-| Kernel types whose Elm declaration doesn't describe their values (a dummy
+`type Decoder a = Decoder`, or an object only a kernel reads), so that a reader
+going by the type table must not take them apart: the type table flags them
+opaque (`Compiler.GenerateMlir.TypeTable`), `Dynamic.inspect` gives `SOpaque`
+and Json.Auto writes a sentinel for them (plans/dynamic.md). Structural
+kernel-owned types (Dict, Array, `Time.Posix`, `Time.Zone`, `Browser.Dom.Error`,
+the effect managers' `MyCmd`/`MySub` records) are not here; `Bytes` and
+`Json.Encode.Value` are recognised as builtins instead.
+-}
+opaqueTypes : Set TypeRef
+opaqueTypes =
+    Set.union functionBearingTypes <|
+        Set.fromList
+            [ ( "elm/core:Platform", "ProcessId" )
+            , ( "elm/core:Elm.JsArray", "JsArray" )
+            , ( "elm/regex:Regex", "Regex" )
+            , ( "elm/browser:Browser.Navigation", "Key" )
+            , ( "elm/file:File", "File" )
+            , ( "elm/http:Http", "Body" )
+            , ( "elm/http:Http", "Part" )
+            , ( "elm/http:Http", "Header" )
+            , ( "eco/system:SeqDict", "SeqDict" )
+            , ( "eco/system:JsArray", "JsArray" )
+            , ( "eco/system:FileSystem.Handle", "Handle" )
+            , ( "eco/system:Http.Server", "Server" )
+            , ( "elm-explorations/linear-algebra:Math.Matrix4", "Mat4" )
+            , ( "elm-explorations/linear-algebra:Math.Vector2", "Vec2" )
+            , ( "elm-explorations/linear-algebra:Math.Vector3", "Vec3" )
+            , ( "elm-explorations/linear-algebra:Math.Vector4", "Vec4" )
+            , ( "elm-explorations/webgl:WebGL", "Entity" )
+            , ( "elm-explorations/webgl:WebGL.Texture", "Texture" )
+            ]
+
+
+{-| The `opaqueTypes` whose values hold closures the type's declaration doesn't
+show (a `Cmd`'s taggers, a `Decoder`'s functions), so that a check for "this
+type contains a function" must count them (plans/dynamic.md: `Dynamic.witness`
+rejects such types).
+-}
+functionBearingTypes : Set TypeRef
+functionBearingTypes =
+    Set.fromList
+        [ ( "elm/core:Platform.Cmd", "Cmd" )
+        , ( "elm/core:Platform.Sub", "Sub" )
+        , ( "elm/core:Platform", "Task" )
+        , ( "elm/core:Platform", "Router" )
+        , ( "elm/core:Platform", "Program" )
+        , ( "elm/json:Json.Decode", "Decoder" )
+        , ( "elm/bytes:Bytes.Decode", "Decoder" )
+        , ( "elm/virtual-dom:VirtualDom", "Node" )
+        , ( "elm/virtual-dom:VirtualDom", "Attribute" )
+        , ( "elm/http:Http", "Expect" )
+        , ( "elm/http:Http", "Resolver" )
+        , ( "eco/system:Http.Stream", "Expect" )
+        , ( "eco/system:Http.Stream", "Resolver" )
+        , ( "eco/system:Html.Dom", "Handler" )
+        , ( "eco/system:Html.Dom", "Tagger" )
+        , ( "elm-explorations/webgl:WebGL", "Shader" )
+        ]
 
 
 {-| Returns whether the type `home`.`name` is in `kernelOwned`.
@@ -96,6 +159,11 @@ kernelOwned =
         , ( "eco/system:FileSystem.Handle", "Handle" )
         , ( "eco/system:FileSystem.Handle", "ReadAccess" )
         , ( "eco/system:FileSystem.Handle", "WriteAccess" )
+        -- Dynamic (plans/dynamic.md): DynamicExports.cpp builds and reads a Dynamic (CTOR_DYNAMIC, runtime
+        -- DynamicHeap.hpp) and builds a Witness as a ctor-0 Custom with one unboxed Int, which Elm code reads;
+        -- a Witness must never be erased (two witness CAFs would then merge).
+        , ( "eco/system:Dynamic.Internal", "Dynamic" )
+        , ( "eco/system:Dynamic.Internal", "Witness" )
         -- Hash.Hashed is a Tag_Hashed heap object (HEAP_089) that FNVExports.cpp builds and reads;
         -- ValueHash.cpp, Utils.cpp (eqHelp) and RuntimeExports.cpp (Debug.toString) read it by its tag.
         , ( "eco/system:Hash", "Hashed" )
@@ -180,6 +248,7 @@ checkedSafe =
     , ( ( "elm/parser:Parser.Advanced", "Parser" ), "Elm.Kernel.Parser takes and returns strings, ints and tuples only (ParserExports.cpp)" )
     , ( ( "elm/parser:Parser.Advanced", "Token" ), "built and read by Elm code only" )
     , ( ( "eco/kernel:Eco.MVar", "MVar" ), "MVarExports.cpp:30 takes the raw Int id; Elm code wraps it" )
+    , ( ( "eco/system:Dynamic.Internal", "Type" ), "built and read by Elm code only; DynamicExports.cpp takes and returns its Int id" )
     ]
 
 
@@ -236,6 +305,9 @@ transparentKernels =
       ( "Debugger", [ "download", "init", "isOpen", "messageToString", "open", "scroll", "upload" ] )
     , -- FNV: system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp
       ( "FNV", [ "hash" ] )
+    , -- Dynamic: system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp; these take and return
+      -- type ids, Strings and Lists of them only.
+      ( "Dynamic", [ "isSupported", "typeKind", "typeName", "typeArgs", "fieldNames", "fieldTypes", "ctorNames", "ctorArgs", "functionArgs" ] )
     , -- SeqDictTrie: system-kernel-cpp/src/eco-system/SeqDictTrie/SeqDictTrieExports.cpp
       -- copies a SeqDict trie reading every representation of Slot and Maybe (Entry k v), and builds
       -- slots in the form of a probe slot compiled code passes, so it pins no representation.
@@ -338,6 +410,11 @@ inspectingKernels =
     , -- JsArray: elm-kernel-cpp/src/core/JsArrayExports.cpp. eco/system's JsArray module calls the same kernel on
       -- its own array type (plans/retire-jsarray2.md), with `unsafeInsert` and `removeIndex`, eco's additions.
       List.map (\n -> ( ( "JsArray", n ), Inspects [ ( "elm/core:Elm.JsArray", "JsArray" ), ( "eco/system:JsArray", "JsArray" ) ] )) [ "appendN", "empty", "foldl", "foldr", "indexedMap", "initialize", "initializeFromList", "length", "map", "push", "removeIndex", "singleton", "slice", "unsafeGet", "unsafeInsert", "unsafeSet" ]
+    , -- Dynamic: system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp builds and reads a Dynamic
+      -- (CTOR_DYNAMIC); the value it holds is a type-variable value only moved, read through the type table in
+      -- whatever representation it has. `witnessFor` is deliberately unlisted: it closes deny-all and pins every
+      -- witnessed type to its plain form, which is all Dynamic's builder builds (plans/dynamic.md).
+      List.map (\n -> ( ( "Dynamic", n ), Inspects [ ( "eco/system:Dynamic.Internal", "Dynamic" ) ] )) [ "from", "unsafeValue", "typeIdOf", "children", "childAt", "fieldIndex", "ctorNameOf", "toString" ]
     , -- FNV: system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp builds and reads Hash.Hashed (HEAP_089);
       -- its value is a type-variable value only moved.
       List.map (\n -> ( ( "FNV", n ), Inspects [ ( "eco/system:Hash", "Hashed" ) ] )) [ "hashed", "value" ]

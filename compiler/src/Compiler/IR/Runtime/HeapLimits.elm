@@ -1,4 +1,4 @@
-module Compiler.IR.Runtime.HeapLimits exposing (maxStageArity, maxCtorFields, maxRecordFields, maxNullaryCtorIndex)
+module Compiler.IR.Runtime.HeapLimits exposing (maxStageArity, maxCtorFields, maxRecordFields, maxNullaryCtorIndex, maxCtorIndex)
 
 {-| The size limits of Eco's heap objects that an Elm program can exceed, so
 that the compiler can reject such a program with an error instead of producing
@@ -18,7 +18,7 @@ The module imports nothing, so any phase of the compiler can use it, and the
 limit checks in canonicalization, the optimizer and the MLIR generator all read
 their numbers from here.
 
-@docs maxStageArity, maxCtorFields, maxRecordFields, maxNullaryCtorIndex
+@docs maxStageArity, maxCtorFields, maxRecordFields, maxNullaryCtorIndex, maxCtorIndex
 
 -}
 
@@ -59,3 +59,14 @@ its index in a 10-bit field (HEAP\_044), so 1023 is the runtime's
 maxNullaryCtorIndex : Int
 maxNullaryCtorIndex =
     1023
+
+
+{-| The largest declaration index, counting from zero, any constructor may have.
+A heap Custom's 16-bit constructor tag holds the index, and the tags from
+0xFFF0 up are reserved for objects the runtime recognises without their type
+(the Json kernel's Value forms, Dynamic, SeqDict, the Empty constant's tag, Dict
+nodes and more; `CTOR_RESERVED_MIN` in the runtime's `Heap.hpp`).
+-}
+maxCtorIndex : Int
+maxCtorIndex =
+    0xFFEF

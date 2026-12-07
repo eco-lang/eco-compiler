@@ -1,0 +1,233 @@
+module TestLogic.Generate.CodeGen.TypeTableMeta exposing (expectTypeTableMeta)
+
+{-| The checks on the metadata of a program's type table, the `type_meta`
+attribute of `eco.type_table` (plans/dynamic.md step 1), and on the layout of
+its records.
+
+`expectTypeTableMeta` compiles a source module with
+`TestLogic.TestPipeline.runToMlir` and checks the first top-level
+`eco.type_table`:
+
+  - `type_meta` has one entry per entry of `types`, each at least
+    `[name_index, builtin, flags]`, the name index -1 or a string's;
+  - a record's items list its slots in field-name order: a permutation of its
+    slots, whose names are in ascending order;
+  - a custom type (Custom, Wrapper, Nullable or Tagged) has a name, and its
+    items are type ids of the table;
+  - any other type has neither a name nor items;
+  - a record's fields are in heap layout order: no field stored unboxed (an
+    Int, Float or Char, or an erased wrapper of one) comes after a boxed one, as
+    `Types.computeRecordLayout` lays out the record's erased field types.
+
+A module with no type table passes.
+
+@docs expectTypeTableMeta
+
+-}
+
+import Array exposing (Array)
+import Compiler.IR.Source as Src
+import Expect exposing (Expectation)
+import Mlir.Mlir exposing (MlirAttr(..), MlirModule, MlirOp)
+import TestLogic.Generate.CodeGen.Invariants exposing (Violation, getArrayAttr, violationsToExpectation)
+import TestLogic.TestPipeline exposing (runToMlir)
+
+
+{-| Returns an expectation that `srcModule` compiles and its type table's
+metadata and record layouts pass the checks above.
+-}
+expectTypeTableMeta : Src.Module -> Expectation
+expectTypeTableMeta srcModule =
+    case runToMlir srcModule of
+        Err err ->
+            Expect.fail ("Compilation failed: " ++ err)
+
+        Ok { mlirModule } ->
+            violationsToExpectation (checkTypeTableMeta mlirModule)
+
+
+checkTypeTableMeta : MlirModule -> List Violation
+checkTypeTableMeta mlirModule =
+    case List.filter (\op -> op.name == "eco.type_table") mlirModule.body |> List.head of
+        Nothing ->
+            []
+
+        Just op ->
+            checkTable op
+
+
+ints : MlirAttr -> List Int
+ints attr =
+    case attr of
+        ArrayAttr _ items ->
+            List.filterMap
+                (\a ->
+                    case a of
+                        IntAttr _ i ->
+                            Just i
+
+                        _ ->
+                            Nothing
+                )
+                items
+
+        _ ->
+            []
+
+
+strs : List MlirAttr -> Array String
+strs attrs =
+    List.map
+        (\a ->
+            case a of
+                StringAttr s ->
+                    s
+
+                _ ->
+                    ""
+        )
+        attrs
+        |> Array.fromList
+
+
+violation : MlirOp -> String -> Violation
+violation op message =
+    { opId = op.id, opName = op.name, message = message }
+
+
+checkTable : MlirOp -> List Violation
+checkTable op =
+    let
+        types =
+            getArrayAttr "types" op |> Maybe.withDefault [] |> List.map ints |> Array.fromList
+
+        fields =
+            getArrayAttr "fields" op |> Maybe.withDefault [] |> List.map ints |> Array.fromList
+
+        ctors =
+            getArrayAttr "ctors" op |> Maybe.withDefault [] |> List.map ints |> Array.fromList
+
+        strings =
+            getArrayAttr "strings" op |> Maybe.withDefault [] |> strs
+
+        meta =
+            getArrayAttr "type_meta" op |> Maybe.withDefault [] |> List.map ints |> Array.fromList
+
+        typeCount =
+            Array.length types
+
+        fieldAt i =
+            Array.get i fields |> Maybe.withDefault []
+
+        fieldType i =
+            fieldAt i |> List.drop 1 |> List.head |> Maybe.withDefault -1
+
+        fieldName i =
+            fieldAt i |> List.head |> Maybe.andThen (\n -> Array.get n strings) |> Maybe.withDefault ""
+
+        -- Whether a field of type `t` is stored unboxed: an Int, Float or Char, or an erased wrapper of one.
+        unboxable depth t =
+            case Array.get t types of
+                Just (_ :: 0 :: pk :: _) ->
+                    pk == 0 || pk == 1 || pk == 2
+
+                Just (_ :: 7 :: firstCtor :: _) ->
+                    depth < 10
+                        && (case Array.get firstCtor ctors of
+                                Just (_ :: _ :: firstField :: 1 :: _) ->
+                                    unboxable (depth + 1) (fieldType firstField)
+
+                                _ ->
+                                    False
+                           )
+
+                _ ->
+                    False
+
+        checkEntry i entry =
+            let
+                m =
+                    Array.get i meta |> Maybe.withDefault []
+
+                nameIdx =
+                    List.head m |> Maybe.withDefault -2
+
+                items =
+                    List.drop 3 m
+
+                where_ =
+                    "type " ++ String.fromInt i ++ ": "
+            in
+            if List.length m < 3 then
+                [ violation op (where_ ++ "type_meta entry shorter than [name_index, builtin, flags]") ]
+
+            else if nameIdx /= -1 && (nameIdx < 0 || nameIdx >= Array.length strings) then
+                [ violation op (where_ ++ "type_meta name index out of range") ]
+
+            else
+                case entry of
+                    _ :: 3 :: firstField :: count :: _ ->
+                        let
+                            names =
+                                List.map (\s -> fieldName (firstField + s)) items
+
+                            layoutKinds =
+                                List.map (\k -> unboxable 0 (fieldType (firstField + k))) (List.range 0 (count - 1))
+
+                            unboxedAfterBoxed =
+                                List.foldl
+                                    (\u ( seenBoxed, bad ) ->
+                                        ( seenBoxed || not u, bad || (seenBoxed && u) )
+                                    )
+                                    ( False, False )
+                                    layoutKinds
+                                    |> Tuple.second
+                        in
+                        (if List.sort items /= List.range 0 (count - 1) then
+                            [ violation op (where_ ++ "a record's name order is not a permutation of its slots") ]
+
+                         else if List.sort names /= names then
+                            [ violation op (where_ ++ "a record's name order is not in ascending name order") ]
+
+                         else
+                            []
+                        )
+                            ++ (if unboxedAfterBoxed then
+                                    [ violation op (where_ ++ "a record has an unboxed field after a boxed one, unlike its heap layout") ]
+
+                                else
+                                    []
+                               )
+
+                    _ :: kind :: _ ->
+                        if kind == 4 || kind == 7 || kind == 8 || kind == 9 then
+                            (if nameIdx == -1 then
+                                [ violation op (where_ ++ "a custom type has no name") ]
+
+                             else
+                                []
+                            )
+                                ++ (if List.any (\x -> x < 0 || x >= typeCount) items then
+                                        [ violation op (where_ ++ "a custom type's argument is not a type id") ]
+
+                                    else
+                                        []
+                                   )
+
+                        else if nameIdx /= -1 || not (List.isEmpty items) then
+                            [ violation op (where_ ++ "a structural type has a name or items") ]
+
+                        else
+                            []
+
+                    _ ->
+                        [ violation op (where_ ++ "malformed types entry") ]
+    in
+    if Array.isEmpty types then
+        []
+
+    else if Array.length meta /= typeCount then
+        [ violation op ("type_meta has " ++ String.fromInt (Array.length meta) ++ " entries for " ++ String.fromInt typeCount ++ " types") ]
+
+    else
+        List.concat (List.indexedMap checkEntry (Array.toList types))

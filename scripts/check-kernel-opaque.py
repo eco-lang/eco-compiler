@@ -6,6 +6,11 @@ produces, e.g. `type Bytes = Bytes`, `type JsArray a = JsArray a`) or a wrapper 
 build (e.g. `Time.Posix`). Compiler.IR.Kernel.Visibility must list every one of them in
 `opaque` or `byName`, or in `checkedSafe` with a reason; this script fails when one is missing.
 
+A dummy declaration (one constructor without arguments, `type Decoder a = Decoder`) describes nothing of
+its values, so a reader going by the type table must not take one apart (plans/dynamic.md): it must also
+be in `Visibility.opaqueTypes`, or be one of the types the type table recognises as builtins
+(`TypeTable.builtinTag`: Json.Encode.Value, Bytes and Dynamic's own types).
+
 Usage: check-kernel-opaque.py [--list] PACKAGE_ROOT...   (default: ~/.eco/*/packages, compiler/kernel-overrides)
 """
 import os, re, sys, glob
@@ -41,7 +46,36 @@ def scan(roots):
                 if "|" in body:
                     continue
                 found.add((f"{pkg}:{mod.group(1)}", m.group(1)))
+                if re.fullmatch(r"\s*\w+\s*", body):
+                    DUMMIES.add((f"{pkg}:{mod.group(1)}", m.group(1)))
     return found
+
+# Single-constructor types whose one constructor has no arguments, filled by `scan`.
+DUMMIES = set()
+
+# Dummy types the type table recognises by name instead (TypeTable.builtinTag).
+BUILTIN_DUMMIES = {
+    ("elm/json:Json.Encode", "Value"),
+    ("elm/bytes:Bytes", "Bytes"),
+    ("eco/system:Dynamic.Internal", "Dynamic"),
+    # Primitives: never a custom type in the type table.
+    ("elm/core:Basics", "Int"),
+    ("elm/core:Basics", "Float"),
+    ("elm/core:Char", "Char"),
+    ("elm/core:String", "String"),
+    # Phantom access tags of FileSystem.Handle: no value of them exists.
+    ("eco/system:FileSystem.Handle", "ReadAccess"),
+    ("eco/system:FileSystem.Handle", "WriteAccess"),
+}
+
+def opaque_listed():
+    src = open(VIS, encoding="utf-8").read()
+    out = set()
+    for name in ("opaqueTypes", "functionBearingTypes"):
+        m = re.search(r"^" + name + r" =\n(.*?)(?=^\S)", src, re.M | re.S)
+        if m:
+            out |= set(re.findall(r'\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)', m.group(1)))
+    return out
 
 def listed():
     src = open(VIS, encoding="utf-8").read()
@@ -58,7 +92,10 @@ def main():
     missing = sorted(found - listed())
     for home, name in missing:
         print(f"missing from Visibility.elm: ( \"{home}\", \"{name}\" )")
-    return 1 if missing else 0
+    not_opaque = sorted(DUMMIES - opaque_listed() - BUILTIN_DUMMIES)
+    for home, name in not_opaque:
+        print(f"dummy declaration missing from Visibility.opaqueTypes: ( \"{home}\", \"{name}\" )")
+    return 1 if (missing or not_opaque) else 0
 
 if __name__ == "__main__":
     sys.exit(main())
