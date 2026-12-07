@@ -93,7 +93,7 @@ loadForMode isOptimize source root =
                 in
                 { defaultCfg
                     | mono = { m | engine = Config.EngineSolver, lss = { lss | enabled = False } }
-                    , inline = { inl | postMono = False, etaExpand = False }
+                    , inline = { inl | etaExpand = False }
                     , bytesFusion = { bf | enabled = False }
                     , aggPromote = False
                     , ctorInline = False
