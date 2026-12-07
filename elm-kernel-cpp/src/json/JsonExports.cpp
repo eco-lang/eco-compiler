@@ -503,6 +503,13 @@ private:
 // A lone-surrogate escape is kept as that one unit, as JSON.parse keeps it (`hideLoneSurrogates`).
 // Does not allocate on the GC heap.
 static bool parseJson(const std::string& text, json& out, std::string& error) {
+    if (text.size() >= 3 &&
+        static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        error = "Unexpected token '\\uFEFF' at position 0";
+        return false;
+    }
     OrderedDomBuilder builder;
     std::string hidden;
     std::vector<int32_t> marks;

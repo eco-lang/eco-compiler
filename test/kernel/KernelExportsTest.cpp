@@ -894,6 +894,10 @@ static void test_payload_check() {
     // Not JSON.
     TEST_ASSERT(!payloadOk("v", "{", &why));
     TEST_ASSERT(why.find("not valid JSON") != std::string::npos);
+    // Leading UTF-8 BOM is rejected just like JS JSON.parse.
+    TEST_ASSERT(!payloadOk("v", "\xEF\xBB\xBF{}", &why));
+    TEST_ASSERT(why.find("not valid JSON") != std::string::npos);
+    TEST_ASSERT(payloadOk("v", "{}", &why));
 }
 
 void registerKernelExportsTests(Testing::TestSuite& suite) {
