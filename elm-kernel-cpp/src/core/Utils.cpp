@@ -157,6 +157,18 @@ static bool seqDictEq(Custom* a, Custom* b, int depth, EqDeferred& deferred);
 /// `resolveAndCompare`, or by `eqHelp` one level deeper. A boxed slot and an unboxed one are equal when
 /// the boxed side is a heap Int, Float or Char of the unboxed kind with the same value; any other pair of
 /// different kinds is unequal.
+/// Exact mathematical equality between an `i64` (`Int`) and an `f64` (`Float`).
+/// Handles `NaN`, infinities, `-0.0 == 0`, and avoids rounding `INT64_MAX` into `double`.
+static bool eqIntFloat(i64 iv, f64 fv) {
+    if (!std::isfinite(fv)) return false;
+    if (std::trunc(fv) != fv) return false;
+    // -2^63 is exact in IEEE-754 double; +2^63 is the first out-of-range value for i64.
+    if (fv < -9223372036854775808.0 || fv >= 9223372036854775808.0) return false;
+    return static_cast<i64>(fv) == iv;
+}
+
+/// Compares two unboxable slots whose kinds (`0` = boxed pointer, `1` = unboxed `Int`, `2` = unboxed `Float`,
+/// `3` = unboxed `Char`) may differ between the two containers.
 static bool eqUnboxableSlot(Allocator& allocator,
                              Elm::Unboxable a, Elm::Unboxable b,
                              uint32_t aKind, uint32_t bKind, int depth, EqDeferred& deferred) {
@@ -173,6 +185,11 @@ static bool eqUnboxableSlot(Allocator& allocator,
         }
     }
 
+    // Unboxed Int vs unboxed Float (e.g. a polymorphic `number` literal `1` stored as i64
+    // compared against a `Float`-typed record field `1.0` stored as f64).
+    if (aKind == 1 && bKind == 2) return eqIntFloat(a.i, b.f);
+    if (aKind == 2 && bKind == 1) return eqIntFloat(b.i, a.f);
+
     // Mixed kinds arise when two containers of the same type were built by different paths, for example an
     // Int array decoded from JSON (unboxed) and one built from a list of boxed Ints.
     if (aKind == 0 || bKind == 0) {
@@ -185,8 +202,14 @@ static bool eqUnboxableSlot(Allocator& allocator,
         if (hdr->tag == Tag_Int && primKind == 1) {
             return static_cast<ElmInt*>(boxedPtr)->value == prim.i;
         }
+        if (hdr->tag == Tag_Int && primKind == 2) {
+            return eqIntFloat(static_cast<ElmInt*>(boxedPtr)->value, prim.f);
+        }
         if (hdr->tag == Tag_Float && primKind == 2) {
             return static_cast<ElmFloat*>(boxedPtr)->value == prim.f;
+        }
+        if (hdr->tag == Tag_Float && primKind == 1) {
+            return eqIntFloat(prim.i, static_cast<ElmFloat*>(boxedPtr)->value);
         }
         if (hdr->tag == Tag_Char && primKind == 3) {
             return static_cast<ElmChar*>(boxedPtr)->value == prim.c;
@@ -601,6 +624,12 @@ static bool eqHelp(void* a, void* b, int depth, EqDeferred& deferred) {
     if (tagA != tagB) {
         if (isListNode(a) && isListNode(b)) {
             return eqListHybrid(a, b, depth, deferred);
+        }
+        if (tagA == Tag_Int && tagB == Tag_Float) {
+            return eqIntFloat(static_cast<ElmInt*>(a)->value, static_cast<ElmFloat*>(b)->value);
+        }
+        if (tagA == Tag_Float && tagB == Tag_Int) {
+            return eqIntFloat(static_cast<ElmInt*>(b)->value, static_cast<ElmFloat*>(a)->value);
         }
         return false;
     }
