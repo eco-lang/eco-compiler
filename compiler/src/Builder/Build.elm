@@ -490,6 +490,7 @@ type alias ArtifactsData =
     , deps : Dependencies
     , roots : NE.Nonempty Root
     , modules : List Module
+    , locals : Dict ModuleName.Raw Details.Local
     }
 
 
@@ -721,7 +722,7 @@ finalizePathBuild root maybeBuildDir details env foreigns { rmvar, resultsMVars,
                     |> Task.andThen (\_ -> Utils.dropMVar rmvar)
                     |> Task.map (\_ -> collected)
             )
-        |> Task.map (toArtifactsFromResults env foreigns)
+        |> Task.map (toArtifactsFromResults env details foreigns)
 
 
 {-| Writes `d.dat` with the entries of the modules compiled in `results`, unless
@@ -751,9 +752,9 @@ envCacheMode (Env envData) =
 {-| Builds the artifacts, or the errors, from the module results and the root
 results (see `toArtifacts`).
 -}
-toArtifactsFromResults : Env -> Dependencies -> ( Dict ModuleName.Raw BResult, NE.Nonempty RootResult ) -> Result Exit.BuildProblem Artifacts
-toArtifactsFromResults env foreigns ( results, rroots ) =
-    toArtifacts env foreigns results rroots
+toArtifactsFromResults : Env -> Details.Details -> Dependencies -> ( Dict ModuleName.Raw BResult, NE.Nonempty RootResult ) -> Result Exit.BuildProblem Artifacts
+toArtifactsFromResults env details foreigns ( results, rroots ) =
+    toArtifacts env details foreigns results rroots
 
 
 
@@ -2289,7 +2290,34 @@ replaced. Every other entry is kept as it was.
 -}
 writeDetails : FilePath -> Maybe String -> Details.Details -> Dict ModuleName.Raw BResult -> Task Never ()
 writeDetails root maybeBuildDir (Details.Details detailsData) results =
-    Details.Details { detailsData | locals = Dict.foldr addNewLocal detailsData.locals results } |> File.writeBinary Details.detailsEncoder (Stuff.detailsWithBuildDir root maybeBuildDir)
+    if hasFreshResult results then
+        Details.Details { detailsData | locals = Dict.foldr addNewLocal detailsData.locals results }
+            |> File.writeBinary Details.detailsEncoder (Stuff.detailsWithBuildDir root maybeBuildDir)
+
+    else
+        Task.succeed ()
+
+
+{-| Tells whether any module in `results` was freshly compiled in this build.
+-}
+hasFreshResult : Dict ModuleName.Raw BResult -> Bool
+hasFreshResult results =
+    Dict.foldl
+        (\_ res acc ->
+            acc
+                || (case res of
+                        RNew _ _ _ _ _ ->
+                            True
+
+                        RSame _ _ _ _ _ ->
+                            True
+
+                        _ ->
+                            False
+                   )
+        )
+        False
+        results
 
 
 {-| Records a module's new details entry when it was compiled in this build.
@@ -2973,8 +3001,13 @@ type Root
 {-| Returns the artifacts of a build from paths, or why there are none, as
 `gatherProblemsOrMains` decides.
 -}
-toArtifacts : Env -> Dependencies -> Dict ModuleName.Raw BResult -> NE.Nonempty RootResult -> Result Exit.BuildProblem Artifacts
-toArtifacts (Env envData) foreigns results rootResults =
+toArtifacts : Env -> Details.Details -> Dependencies -> Dict ModuleName.Raw BResult -> NE.Nonempty RootResult -> Result Exit.BuildProblem Artifacts
+toArtifacts (Env envData) (Details.Details detailsData) foreigns results rootResults =
+    let
+        updatedLocals : Dict ModuleName.Raw Details.Local
+        updatedLocals =
+            Dict.foldr addNewLocal detailsData.locals results
+    in
     gatherProblemsOrMains envData.root results rootResults
         |> Result.map
             (\( roots, modules ) ->
@@ -2983,6 +3016,7 @@ toArtifacts (Env envData) foreigns results rootResults =
                     , deps = foreigns
                     , roots = roots
                     , modules = modules
+                    , locals = updatedLocals
                     }
             )
 
