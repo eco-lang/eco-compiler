@@ -90,6 +90,7 @@ import Builder.Deps.Details as Details
 import Builder.Eco.FEStats as FEStats
 import Builder.Elm.Outline as Outline
 import Builder.File as File
+import Builder.ParallelBuild as ParallelBuild
 import Builder.Reporting as Reporting
 import Builder.Reporting.Exit as Exit
 import Builder.Reporting.ModuleError as ModuleError
@@ -666,10 +667,116 @@ handlePathsMidpoint root maybeBuildDir details env statuses sroots midpoint =
 unless the build is `OneShot`, and turns the results into artifacts.
 -}
 compilePathModules : FilePath -> Maybe String -> Details.Details -> Env -> Dependencies -> Dict ModuleName.Raw Status -> NE.Nonempty RootStatus -> Task Never (Result Exit.BuildProblem Artifacts)
-compilePathModules root maybeBuildDir details env foreigns statuses sroots =
-    Utils.newEmptyMVar
-        |> Task.andThen (compilePathsWithMVar env foreigns statuses sroots)
-        |> Task.andThen (finalizePathBuild root maybeBuildDir details env foreigns)
+compilePathModules root maybeBuildDir details ((Env envData) as env) foreigns statuses sroots =
+    let
+        hasStatusErrors : Bool
+        hasStatusErrors =
+            Dict.foldl
+                (\_ st acc ->
+                    acc
+                        || (case st of
+                                SBadImport _ ->
+                                    True
+
+                                SBadSyntax _ _ _ _ ->
+                                    True
+
+                                _ ->
+                                    False
+                           )
+                )
+                False
+                statuses
+
+        workItems : Dict ModuleName.Raw ParallelBuild.WorkItem
+        workItems =
+            if hasStatusErrors then
+                Dict.empty
+
+            else
+                Dict.foldl
+                    (\name st acc ->
+                        case st of
+                            SChanged (Details.Local loc) source _ (DocsNeed False) ->
+                                Dict.insert name
+                                    { name = name
+                                    , path = loc.path
+                                    , deps = loc.deps
+                                    , sizeHint = String.length source
+                                    }
+                                    acc
+
+                            _ ->
+                                acc
+                    )
+                    Dict.empty
+                    statuses
+    in
+    ParallelBuild.precompileWaves
+        { enabled = envData.cacheMode == WriteCaches
+        , root = root
+        , maybeBuildDir = maybeBuildDir
+        , details = details
+        , projectType = envData.projectType
+        , needsTypedOpt = envData.needsTypedOpt
+        , items = workItems
+        }
+        |> Task.andThen
+            (\outcomes ->
+                let
+                    ( updatedStatuses, updatedDetails ) =
+                        applyPrecompiledOutcomes envData.buildID outcomes statuses details
+                in
+                Utils.newEmptyMVar
+                    |> Task.andThen (compilePathsWithMVar env foreigns updatedStatuses sroots)
+                    |> Task.andThen (finalizePathBuild root maybeBuildDir updatedDetails env foreigns)
+            )
+
+
+applyPrecompiledOutcomes :
+    Details.BuildID
+    -> Dict ModuleName.Raw ParallelBuild.Outcome
+    -> Dict ModuleName.Raw Status
+    -> Details.Details
+    -> ( Dict ModuleName.Raw Status, Details.Details )
+applyPrecompiledOutcomes buildID outcomes statuses ((Details.Details detailsData) as details) =
+    if Dict.isEmpty outcomes then
+        ( statuses, details )
+
+    else
+        let
+            step :
+                ModuleName.Raw
+                -> ParallelBuild.Outcome
+                -> ( Dict ModuleName.Raw Status, Dict ModuleName.Raw Details.Local )
+                -> ( Dict ModuleName.Raw Status, Dict ModuleName.Raw Details.Local )
+            step name outcome ( sts, locs ) =
+                case Dict.get name sts of
+                    Just (SChanged (Details.Local loc) _ _ _) ->
+                        let
+                            newLocal =
+                                Details.Local
+                                    { loc
+                                        | lastChange =
+                                            if outcome.changed then
+                                                buildID
+
+                                            else
+                                                loc.lastChange
+                                        , lastCompile = buildID
+                                    }
+                        in
+                        ( Dict.insert name (SCached newLocal) sts
+                        , Dict.insert name newLocal locs
+                        )
+
+                    _ ->
+                        ( sts, locs )
+
+            ( newStatuses, newLocals ) =
+                Dict.foldl step ( statuses, detailsData.locals ) outcomes
+        in
+        ( newStatuses, Details.Details { detailsData | locals = newLocals } )
 
 
 {-| Forks a check of every crawled module, then a check of every root.

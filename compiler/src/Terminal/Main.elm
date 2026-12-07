@@ -29,6 +29,7 @@ Some help text is worded as for the Elm compiler: the `diff` example runs
 
 -}
 
+import Builder.ParallelBuild as ParallelBuild
 import Compiler.Elm.Version_Build as Version_Build
 import Compiler.Reporting.Doc as D
 import System.Exit as Exit
@@ -44,6 +45,7 @@ import Terminal.Terminal.Chomp as Chomp
 import Terminal.Terminal.Helpers as Terminal
 import Terminal.Terminal.Internal as Terminal
 import Terminal.Uninstall as Uninstall
+import Utils.Main as Utils
 
 
 {-| The program: runs the command line given to `eco` and then exits the
@@ -56,7 +58,16 @@ itself when the task finishes.
 main : IO.Program
 main =
     IO.run
-        (app
+        (Utils.envGetArgs
+            |> Task.andThen
+                (\args ->
+                    case args of
+                        "_compile-batch" :: workerArgs ->
+                            ParallelBuild.runBatchWorker workerArgs
+
+                        _ ->
+                            app
+                )
             |> Task.andThen (\() -> Exit.exitSuccess)
         )
 

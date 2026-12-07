@@ -5,7 +5,7 @@ module Builder.Deps.Details exposing
     , PackageTypedArtifacts, packageTypedArtifactsDecoder
     , load, verifyInstall
     , loadObjects, loadTypedObjects, loadInterfaces
-    , detailsEncoder, localEncoder, localDecoder
+    , detailsEncoder, detailsDecoder, localEncoder, localDecoder
     )
 
 {-| A project's own modules can only be compiled once every package it depends
@@ -88,7 +88,7 @@ MVars, which are stored in binary form.
 
 # Serialization
 
-@docs detailsEncoder, localEncoder, localDecoder
+@docs detailsEncoder, detailsDecoder, localEncoder, localDecoder
 
 -}
 
