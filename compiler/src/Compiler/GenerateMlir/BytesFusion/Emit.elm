@@ -47,7 +47,8 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Runtime.CtorTag as CtorTag
 import Dict
 import Hash
-import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType(..))
+import Mlir.Mlir exposing (MlirAttr(..), MlirBlock, MlirOp, MlirRegion(..), MlirType(..))
+import OrderedDict
 import System.Crash as Crash
 
 
@@ -1383,6 +1384,54 @@ emitReadWithNestedScfIf read placeholderVar restOps state =
     ( [ bytesConstOp, requireOp, ifOp ], ifResultVar, ctx12 )
 
 
+{-| Turns `readOp`, an `eco.span.extract` whose bytes are `bytesVar`, into an
+`eco.span.advance` over the same count when none of `laterOps` uses the bytes:
+`bytes n |> andThen (\_ -> ...)` skips `n` bytes, and copying them into a new
+object only to drop it costs an allocation of `n` bytes, a large one for a
+long skip.
+-}
+skipIfUnused : String -> List MlirOp -> MlirOp -> MlirOp
+skipIfUnused bytesVar laterOps readOp =
+    case ( readOp.operands, readOp.results ) of
+        ( [ _, cursor, count ], [ _, ( newCursor, cursorType ) ] ) ->
+            if List.any (usesVar bytesVar) laterOps then
+                readOp
+
+            else
+                { readOp
+                    | name = "eco.span.advance"
+                    , operands = [ cursor, count ]
+                    , results = [ ( newCursor, cursorType ) ]
+                    , attrs =
+                        Dict.singleton "_operand_types"
+                            (ArrayAttr Nothing [ TypeAttr cursorType, TypeAttr I32 ])
+                }
+
+        _ ->
+            readOp
+
+
+{-| Returns whether `op`, or any operation nested in its regions, takes `var`
+as an operand.
+-}
+usesVar : String -> MlirOp -> Bool
+usesVar var op =
+    List.member var op.operands
+        || List.any
+            (\(MlirRegion region) ->
+                List.any (blockUsesVar var) (region.entry :: OrderedDict.values region.blocks)
+            )
+            op.regions
+
+
+{-| Returns whether any operation of `block`, its terminator included, takes
+`var` as an operand.
+-}
+blockUsesVar : String -> MlirBlock -> Bool
+blockUsesVar var block =
+    List.any (usesVar var) (block.terminator :: block.body)
+
+
 {-| Emits a read of a bytes value whose length is the value of `lenExpr`,
 guarded by an `eco.span.require` of that length and then truncated to `i32`
 for the read, with the remaining operations nested in the guard's
@@ -1459,7 +1508,7 @@ emitReadBytesNested lenExpr placeholderVar restOps state =
                 |> Ops.opBuilder.build
 
         thenRegion =
-            Ops.mkRegion [] (readOp :: thenBodyOps) thenYieldOp
+            Ops.mkRegion [] (skipIfUnused bytesVar (thenYieldOp :: thenBodyOps) readOp :: thenBodyOps) thenYieldOp
 
         ( nothingVar, ctx8 ) =
             Context.freshVar ctx7
@@ -1679,7 +1728,7 @@ emitReadBytesVarNested lenPlaceholderVar resultPlaceholderVar restOps state =
                 |> Ops.opBuilder.build
 
         thenRegion =
-            Ops.mkRegion [] (readOp :: thenBodyOps) thenYieldOp
+            Ops.mkRegion [] (skipIfUnused bytesVar (thenYieldOp :: thenBodyOps) readOp :: thenBodyOps) thenYieldOp
 
         ( nothingVar, ctx8 ) =
             Context.freshVar ctx7
