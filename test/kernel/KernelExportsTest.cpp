@@ -894,6 +894,10 @@ static void test_payload_check() {
     // Not JSON.
     TEST_ASSERT(!payloadOk("v", "{", &why));
     TEST_ASSERT(why.find("not valid JSON") != std::string::npos);
+    // Overflowing floats parse as Infinity / -Infinity, matching JS JSON.parse.
+    TEST_ASSERT(payloadOk("f", "1e400"));
+    TEST_ASSERT(payloadOk("f", "-1e400"));
+    TEST_ASSERT(payloadOk("v", "{\"a\":1e400,\"b\":-1e400}"));
 }
 
 void registerKernelExportsTests(Testing::TestSuite& suite) {

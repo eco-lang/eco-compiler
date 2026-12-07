@@ -420,10 +420,118 @@ static bool hideLoneSurrogates(const std::string& text, std::string& out, std::v
 //
 // When `marks` is set (by `hideLoneSurrogates`), each U+FDD0 in a parsed string or key is replaced by
 // the next entry: its hidden lone surrogate, or itself for a `kRealMark`.
+// The stand-in for an overflowing IEEE-754 double (e.g. `1e400` -> +Infinity, `-1e400` -> -Infinity),
+// matching JS `JSON.parse`. Uses U+FDD1 (`EF B7 91`) outside strings and records `0` for any literal
+// `"\uFDD1"` string so real strings are never confused with hidden overflows.
+static constexpr char kOverflowMarkUtf8[] = "\xEF\xB7\x91";
+
+// Scans `text` for valid JSON numbers that overflow IEEE-754 double (`1e400`, `-1e400`, etc.) and
+// replaces them with `"\xEF\xB7\x91"` while recording +1 / -1 in `marks` (and 0 for any real string
+// equal to `"\xEF\xB7\x91"`). Returns false without populating `out` when no overflow occurs.
+static bool hideOverflowFloats(const std::string& text, std::string& out, std::vector<int8_t>& marks) {
+    bool anyOverflow = false;
+    bool inString = false;
+    const size_t n = text.size();
+    size_t copied = 0;
+    size_t i = 0;
+    while (i < n) {
+        char c = text[i];
+        if (inString) {
+            if (c == '\\' && i + 1 < n) {
+                i += 2;
+            } else if (c == '"') {
+                inString = false;
+                i++;
+            } else {
+                i++;
+            }
+            continue;
+        }
+        if (c == '"') {
+            // Check if this string literal is literally `"\xEF\xB7\x91"` or `"\ufdd1"`/`"\uFDD1"`.
+            size_t start = i + 1;
+            if (start + 3 < n && text.compare(start, 3, kOverflowMarkUtf8) == 0 && text[start + 3] == '"') {
+                marks.push_back(0);
+            } else if (start + 6 < n && text[start] == '\\' && text[start + 1] == 'u' &&
+                       hex4(text.data() + start + 2) == 0xFDD1 && text[start + 6] == '"') {
+                marks.push_back(0);
+            }
+            inString = true;
+            i++;
+            continue;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            size_t start = i;
+            size_t p = i;
+            if (text[p] == '-') p++;
+            if (p >= n || text[p] < '0' || text[p] > '9') {
+                i++;
+                continue;
+            }
+            size_t intStart = p;
+            if (text[p] == '0') {
+                p++;
+            } else {
+                while (p < n && text[p] >= '0' && text[p] <= '9') p++;
+            }
+            size_t intDigits = p - intStart;
+            bool hasExp = false;
+            if (p < n && text[p] == '.') {
+                p++;
+                if (p < n && text[p] >= '0' && text[p] <= '9') {
+                    while (p < n && text[p] >= '0' && text[p] <= '9') p++;
+                } else {
+                    i = p;
+                    continue;
+                }
+            }
+            if (p < n && (text[p] == 'e' || text[p] == 'E')) {
+                hasExp = true;
+                p++;
+                if (p < n && (text[p] == '+' || text[p] == '-')) p++;
+                if (p < n && text[p] >= '0' && text[p] <= '9') {
+                    while (p < n && text[p] >= '0' && text[p] <= '9') p++;
+                } else {
+                    i = p;
+                    continue;
+                }
+            }
+            if (hasExp || intDigits >= 309) {
+                std::string token(text.data() + start, p - start);
+                errno = 0;
+                char* endp = nullptr;
+                double v = std::strtod(token.c_str(), &endp);
+                if (endp == token.c_str() + token.size() && errno == ERANGE && std::isinf(v)) {
+                    if (!anyOverflow) {
+                        out.reserve(n);
+                        anyOverflow = true;
+                    }
+                    out.append(text, copied, start - copied);
+                    out.push_back('"');
+                    out.append(kOverflowMarkUtf8, 3);
+                    out.push_back('"');
+                    copied = p;
+                    marks.push_back(v < 0 ? static_cast<int8_t>(-1) : static_cast<int8_t>(1));
+                }
+            }
+            i = p;
+            continue;
+        }
+        i++;
+    }
+    if (!anyOverflow) {
+        marks.clear();
+        return false;
+    }
+    out.append(text, copied, n - copied);
+    return true;
+}
+
 class OrderedDomBuilder {
 public:
     json root;
     const std::vector<int32_t>* marks = nullptr;
+    const std::vector<int8_t>* overflowMarks = nullptr;
 
     bool null() { add(json(nullptr)); return true; }
     bool boolean(bool b) { add(json(b)); return true; }
@@ -439,7 +547,19 @@ public:
         return true;
     }
     bool number_float(json::number_float_t d, const json::string_t&) { add(json(d)); return true; }
-    bool string(json::string_t& str) { restoreMarks(str); add(json(std::move(str))); return true; }
+    bool string(json::string_t& str) {
+        if (overflowMarks && str == kOverflowMarkUtf8 && nextOverflow_ < overflowMarks->size()) {
+            int8_t sign = (*overflowMarks)[nextOverflow_++];
+            if (sign != 0) {
+                double inf = std::numeric_limits<double>::infinity();
+                add(json(sign < 0 ? -inf : inf));
+                return true;
+            }
+        }
+        restoreMarks(str);
+        add(json(std::move(str)));
+        return true;
+    }
     bool binary(json::binary_t& b) { add(json::binary(std::move(b))); return true; }
     bool start_object(std::size_t) { stack_.push_back(add(json::object())); return true; }
     bool key(json::string_t& k) { restoreMarks(k); key_ = std::move(k); return true; }
@@ -475,6 +595,7 @@ private:
     }
 
     size_t nextMark_ = 0;  // the entry of `marks` for the next U+FDD0
+    size_t nextOverflow_ = 0;  // the entry of `overflowMarks` for the next U+FDD1
 
     // Adds `value` to the innermost open container, or makes it the root, and returns where it now
     // lives. A container on the stack is always the last element of its parent, and only the
@@ -508,7 +629,12 @@ static bool parseJson(const std::string& text, json& out, std::string& error) {
     std::vector<int32_t> marks;
     const bool lone = hideLoneSurrogates(text, hidden, marks);
     if (lone) builder.marks = &marks;
-    if (!json::sax_parse(lone ? hidden : text, &builder)) {
+    const std::string& afterLone = lone ? hidden : text;
+    std::string hiddenOverflow;
+    std::vector<int8_t> overflowMarks;
+    const bool overflow = hideOverflowFloats(afterLone, hiddenOverflow, overflowMarks);
+    if (overflow) builder.overflowMarks = &overflowMarks;
+    if (!json::sax_parse(overflow ? hiddenOverflow : afterLone, &builder)) {
         error = builder.error;
         return false;
     }
