@@ -143,15 +143,46 @@ build did not load it. Source files are read for source maps only when
 debug : CodeGen.CodeGen -> Bool -> Int -> FilePath -> Maybe String -> Details.Details -> Build.Artifacts -> Task Exit.Generate CodeGen.Output
 debug backend withSourceMaps leadingLines root maybeBuildDir details (Build.Artifacts artifacts) =
     loadObjects root maybeBuildDir details artifacts.modules
-        |> Task.andThen (loadTypesAndFinalize root maybeBuildDir artifacts.deps artifacts.modules)
+        |> Task.andThen (loadTypesAndFinalize root maybeBuildDir details artifacts.deps artifacts.modules)
         |> Task.andThen (generateDebugOutput backend withSourceMaps leadingLines root artifacts.pkg artifacts.roots)
 
 
 {-| Loads the types of every module, then waits for the object graphs `loading` is reading, and returns both.
+When `ifaces` is empty (a fully cached build that skipped loading `i.dat`),
+loads dependency interfaces lazily from `details`.
 -}
-loadTypesAndFinalize : FilePath -> Maybe String -> Data.Map.Dict String ModuleName.Canonical I.DependencyInterface -> List Build.Module -> LoadingObjects -> Task Exit.Generate ( Objects, Extract.Types )
-loadTypesAndFinalize root maybeBuildDir ifaces modules loading =
-    loadTypes root maybeBuildDir ifaces modules
+loadTypesAndFinalize : FilePath -> Maybe String -> Details.Details -> Data.Map.Dict String ModuleName.Canonical I.DependencyInterface -> List Build.Module -> LoadingObjects -> Task Exit.Generate ( Objects, Extract.Types )
+loadTypesAndFinalize root maybeBuildDir details ifaces modules loading =
+    let
+        resolvedIfacesTask : Task Exit.Generate (Data.Map.Dict String ModuleName.Canonical I.DependencyInterface)
+        resolvedIfacesTask =
+            if Data.Map.isEmpty ifaces then
+                Task.eio identity
+                    (Details.loadInterfaces root maybeBuildDir details
+                        |> Task.andThen
+                            (\mvar ->
+                                Utils.takeMVar (BD.maybe Details.interfacesDecoder) mvar
+                                    |> Task.andThen
+                                        (\maybeLoaded ->
+                                            Utils.dropMVar mvar
+                                                |> Task.map
+                                                    (\_ ->
+                                                        case maybeLoaded of
+                                                            Just loaded ->
+                                                                Ok loaded
+
+                                                            Nothing ->
+                                                                Err Exit.GenerateCannotLoadArtifacts
+                                                    )
+                                        )
+                            )
+                    )
+
+            else
+                Task.succeed ifaces
+    in
+    resolvedIfacesTask
+        |> Task.andThen (\resolvedIfaces -> loadTypes root maybeBuildDir resolvedIfaces modules)
         |> Task.andThen (finalizeObjectsWithTypes loading)
 
 
@@ -342,7 +373,7 @@ file, and returns at once with the graphs still being read.
 loadObjects : FilePath -> Maybe String -> Details.Details -> List Build.Module -> Task Exit.Generate LoadingObjects
 loadObjects root maybeBuildDir details modules =
     Task.io
-        (Details.loadObjects details
+        (Details.loadObjects root maybeBuildDir details
             |> Task.andThen (loadModuleObjects root maybeBuildDir modules)
         )
 
