@@ -3330,11 +3330,63 @@ tryEncoderFusionWithBindings ctx accumulated encoderExpr =
                         { ops = bindingOps ++ loopListOps ++ mlirOps
                         , resultVar = bufferVar
                         , resultType = Types.ecoValue
-                        , ctx = ctx2
+                        , ctx = queueSkippedLambdas (encoderExpr :: List.map Tuple.second accumulated) ctx2
                         }
 
                 Nothing ->
                     Nothing
+
+
+{-| Queues, as pending lambdas, the outermost closures of `exprs`.
+
+Fusion compiles an encoder's item lambdas inline and never generates the
+closures, but the specializations the monomorphizer made for them stay in the
+registry, such as the `List.map` of `sequence (List.map f xs)`. Those name the
+lambda as a callee or fast evaluator, so it must still be defined. A lambda
+that was also compiled the usual way is queued twice and generated once
+(`Lambdas.processLambdaRounds`). Nested closures are left to the body of the
+closure around them, which queues them in its own scope.
+
+-}
+queueSkippedLambdas : List Mono.MonoExpr -> Ctx.Context -> Ctx.Context
+queueSkippedLambdas exprs ctx =
+    let
+        closuresIn : Mono.MonoExpr -> Dict.Dict String Ctx.PendingLambda -> Dict.Dict String Ctx.PendingLambda
+        closuresIn expr acc =
+            MonoTraverse.foldExpr
+                (\e found ->
+                    case e of
+                        Mono.MonoClosure info body _ ->
+                            Dict.insert (lambdaIdToString info.lambdaId)
+                                { name = lambdaIdToString info.lambdaId
+                                , captures = List.map (\( name, capture, _ ) -> ( name, Mono.typeOf capture )) info.captures
+                                , params = info.params
+                                , body = body
+                                , returnType = Mono.typeOf body
+                                , siblingMappings = ctx.currentLetSiblings
+                                , tailRecSelf = Nothing
+                                }
+                                found
+
+                        _ ->
+                            found
+                )
+                acc
+                expr
+
+        all : Dict.Dict String Ctx.PendingLambda
+        all =
+            List.foldl closuresIn Dict.empty exprs
+
+        nested : Dict.Dict String Ctx.PendingLambda
+        nested =
+            Dict.foldl (\_ lambda acc -> closuresIn lambda.body acc) Dict.empty all
+
+        outermost : List Ctx.PendingLambda
+        outermost =
+            Dict.values (Dict.diff all nested)
+    in
+    { ctx | pendingLambdas = outermost ++ ctx.pendingLambdas }
 
 
 {-| Generates a fused encode when `func` applied to `args` is
