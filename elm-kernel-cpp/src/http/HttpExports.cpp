@@ -559,19 +559,22 @@ void httpDrain() {
         HPointer response = buildResponse(r, body);
         Elm::StackRootGuard respRoot(&response);
 
-        HPointer value;
+        // The expect's value is the app's message, in its own kind: `resultToTask` takes it in that kind
+        // (PLAT_MSG_001), so an Int, Float or Char message is not boxed.
+        KSlot value;
         {
             void* bp = Allocator::resolveFast(bundle);
             HPointer toValue = static_cast<Custom*>(bp)->values[3].p;
-            value = Scheduler::instance().callClosure1(toValue, response);
+            const KSlot responseArg = Elm::Platform::boxedSlot(response);
+            value = Elm::Platform::callClosureK(toValue, &responseArg, 1);
         }
-        Elm::StackRootGuard valueRoot(&value);
+        Elm::Platform::KSlotRoot valueRoot(value);
 
         HPointer resultTask;
         {
             void* bp = Allocator::resolveFast(bundle);
             HPointer resultToTask = static_cast<Custom*>(bp)->values[1].p;
-            resultTask = Scheduler::instance().callClosure1(resultToTask, value);
+            resultTask = Elm::Platform::callClosureBoxed(resultToTask, &value, 1);
         }
         Elm::StackRootGuard taskRoot(&resultTask);
 
@@ -838,22 +841,6 @@ HPointer httpMakeTask(HPointer routerHP, HPointer rttHP, HPointer reqHP, uint64_
     return Scheduler::instance().taskBinding(bindingCallback);
 }
 
-/// Returns `func (oldToValue response)`: the evaluator of the `toValue` closure
-/// `Http.mapExpect` builds. `args[0]` and `args[1]` are the captured `func`
-/// and `oldToValue`, and `args[2]` is the response.
-void* mapExpectEvaluator(void* args[]) {
-    uint64_t funcEnc     = reinterpret_cast<uint64_t>(args[0]);
-    uint64_t oldEnc      = reinterpret_cast<uint64_t>(args[1]);
-    uint64_t responseEnc = reinterpret_cast<uint64_t>(args[2]);
-
-    HPointer func = Export::decode(funcEnc);
-    Elm::StackRootGuard funcRoot(&func);
-    uint64_t midEnc = eco_apply_closure(HPtr::fromBits(oldEnc), &responseEnc, 1).toBits();
-    uint64_t funcArg = midEnc;
-    HPtr res = eco_apply_closure(HPtr::fromBits(Export::encode(func)), &funcArg, 1);
-    return reinterpret_cast<void*>(res.toBits());
-}
-
 } // anonymous namespace
 
 // The compiler binds an Elm `Elm.Kernel.Http.<fn>` reference to the C symbol
@@ -977,7 +964,8 @@ HPtr Elm_Kernel_Http_expect(HPtr type, HPtr toBody, HPtr toValue) {
 }
 
 // `mapExpect : (a -> b) -> Expect a -> Expect b`. The new expect keeps the type
-// and `toBody`, and its `toValue` applies `closure` after the old one. An
+// and `toBody`, and its `toValue` applies `closure` after the old one, each in
+// its own kind (`composeTaggers`, plans/primitive-boxing-zero.md §3.4). An
 // `expectVal` that resolves to no object is returned unchanged.
 HPtr Elm_Kernel_Http_mapExpect(HPtr closure, HPtr expectVal) {
     void* expectPtr = Export::toPtr(expectVal.toBits());
@@ -989,10 +977,7 @@ HPtr Elm_Kernel_Http_mapExpect(HPtr closure, HPtr expectVal) {
     HPointer func    = Export::decode(closure.toBits());
 
     Elm::StackRootGuard g(&type, &toBody, &oldTV, &func);
-    HPointer composed = allocClosureK(mapExpectEvaluator, 3, Elm::PK_Boxed);
-    void* clPtr = Allocator::resolveFast(composed);
-    closureCapture(clPtr, boxed(func), true);
-    closureCapture(clPtr, boxed(oldTV), true);
+    HPointer composed = Elm::Platform::composeTaggers(func, oldTV);
     Elm::StackRootGuard cg(&composed);
     std::vector<Unboxable> v(3);
     v[0].p = type;

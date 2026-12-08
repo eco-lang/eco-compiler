@@ -113,17 +113,6 @@ void* onSelfMsgEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(dec(args[2]))));
 }
 
-// Returns `f (old x)`, the body of the tagger `subMapEval` builds: `f` and the old tagger `old` are its captures,
-// `args[0]` and `args[1]`, and `x`, the ConnT, is its argument `args[2]`.
-void* composedTaggerEval(void* args[]) {
-    HPointer f = dec(args[0]);
-    HPointer old = dec(args[1]);
-    HPointer x = dec(args[2]);
-    HPointer mid = alloc::listNil();
-    Elm::StackRootGuard g({&f, &old, &x, &mid});
-    mid = Scheduler::callClosure1(old, x);
-    return reinterpret_cast<void*>(enc(Scheduler::callClosure1(f, mid)));
-}
 
 // Returns an `OnConnection` for the same listener id as `args[1]` whose tagger applies `args[0]` to the result of the
 // old one. Anything other than an `OnConnection` is returned unchanged.
@@ -141,13 +130,7 @@ void* subMapEval(void* args[]) {
         listenerId = s->values[ON_CONNECTION_LISTENER_FIELD].i;
         old = s->values[ON_CONNECTION_TAGGER_FIELD].p;
     }
-    composed = alloc::allocClosure(&composedTaggerEval, 3);
-    {
-        // Nothing allocates between resolving `composed` and storing both captures, so `p` stays valid.
-        void* p = Allocator::resolveFast(composed);
-        alloc::closureCapture(p, alloc::boxed(f), PK_Boxed);
-        alloc::closureCapture(p, alloc::boxed(old), PK_Boxed);
-    }
+    composed = Elm::Platform::composeTaggers(f, old);  // f (old x), each in its own kind
     std::vector<Unboxable> fields{alloc::unboxedInt(listenerId), alloc::boxed(composed)};
     return reinterpret_cast<void*>(enc(alloc::custom(CTOR_ON_CONNECTION, fields, ON_CONNECTION_MASK)));
 }
@@ -164,8 +147,7 @@ bool socketManagerHasSubscribers(int64_t listenerId) {
 void socketManagerDeliver(int64_t listenerId, HPointer& connT) {
     if (!socketManagerHasSubscribers(listenerId)) return;
     HPointer router = alloc::listNil();
-    HPointer msg = alloc::listNil();
-    Elm::StackRootGuard g(&router, &msg);
+    Elm::StackRootGuard g(&router);
     // Snapshot the taggers: draining after a message can run onEffects, which replaces st.taggers. Nothing may
     // allocate between the decodes and the range push, or the decoded words would be unrooted across a collection.
     ManagerState& st = state();
@@ -178,8 +160,12 @@ void socketManagerDeliver(int64_t listenerId, HPointer& connT) {
     size_t saved = rs.stackRangePoint();
     rs.pushStackRootRange(taggers.data(), taggers.size(), ~0ULL);
     for (size_t i = 0; i < taggers.size(); ++i) {
-        msg = Scheduler::callClosure1(taggers[i], connT);
-        PlatformRuntime::instance().sendToApp(router, msg);
+        {
+            // The tagger's message, in its own kind (PLAT_MSG_001).
+            const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(connT);
+            const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(taggers[i], &taggerArg, 1);
+            PlatformRuntime::instance().sendToApp(router, msgSlot);
+        }
         Scheduler::instance().drain();
     }
     rs.restoreStackRangePoint(saved);

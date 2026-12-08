@@ -117,8 +117,8 @@ const Subs* subsOf(int64_t wsId) {
 // the call starts. Does nothing before the first `onEffects`. `arg` must be rooted by the caller.
 void deliver(int64_t wsId, bool closes, HPointer& arg) {
     std::vector<HPointer> taggers;
-    HPointer router = alloc::listNil(), msg = alloc::listNil();
-    Elm::StackRootGuard g(&router, &msg);
+    HPointer router = alloc::listNil();
+    Elm::StackRootGuard g(&router);
     {
         // Nothing allocates from here to the range push, so the decoded taggers stay valid.
         const Subs* s = subsOf(wsId);
@@ -132,8 +132,12 @@ void deliver(int64_t wsId, bool closes, HPointer& arg) {
     size_t saved = rs.stackRangePoint();
     rs.pushStackRootRange(taggers.data(), taggers.size(), ~0ULL);
     for (size_t i = 0; i < taggers.size(); ++i) {
-        msg = Scheduler::callClosure1(taggers[i], arg);
-        PlatformRuntime::instance().sendToApp(router, msg);
+        {
+            // The tagger's message, in its own kind (PLAT_MSG_001).
+            const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
+            const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(taggers[i], &taggerArg, 1);
+            PlatformRuntime::instance().sendToApp(router, msgSlot);
+        }
         Scheduler::instance().drain();
     }
     rs.restoreStackRangePoint(saved);
@@ -344,17 +348,6 @@ void* onSelfMsgEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(dec(args[2]))));
 }
 
-// The evaluator of the tagger `subMap` builds, with `f` and the old tagger captured as `args[0]` and `args[1]`.
-// Returns `f (old x)` for the argument `x`, `args[2]`.
-void* composedTaggerEval(void* args[]) {
-    HPointer f = dec(args[0]);
-    HPointer old = dec(args[1]);
-    HPointer x = dec(args[2]);
-    HPointer mid = alloc::listNil();
-    Elm::StackRootGuard g({&f, &old, &x, &mid});
-    mid = Scheduler::callClosure1(old, x);
-    return reinterpret_cast<void*>(enc(Scheduler::callClosure1(f, mid)));
-}
 
 // The evaluator of `subMap : (a -> b) -> MySub a -> MySub b`. Returns a subscription with the same constructor and
 // WebSocket id whose tagger applies `f` to what the old tagger returns. A value whose constructor tag is neither
@@ -375,13 +368,7 @@ void* subMapEval(void* args[]) {
         wsId = s->values[SUB_WS_FIELD].i;
         old = s->values[SUB_TAGGER_FIELD].p;
     }
-    composed = alloc::allocClosure(&composedTaggerEval, 3);
-    {
-        // Nothing allocates between resolving the closure and the captures.
-        void* p = Allocator::resolveFast(composed);
-        alloc::closureCapture(p, alloc::boxed(f), PK_Boxed);
-        alloc::closureCapture(p, alloc::boxed(old), PK_Boxed);
-    }
+    composed = Elm::Platform::composeTaggers(f, old);  // f (old x), each in its own kind
     std::vector<Unboxable> fields{alloc::unboxedInt(wsId), alloc::boxed(composed)};
     return reinterpret_cast<void*>(enc(alloc::custom(ctor, fields, SUB_MASK)));
 }

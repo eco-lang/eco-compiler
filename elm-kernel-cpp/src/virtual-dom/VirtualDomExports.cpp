@@ -8,8 +8,12 @@
 // fact holds nothing off the heap and is never written after it is built (HEAP_SNAPSHOT_001); a
 // function that "changes" one, such as `mapAttribute`, builds a new object.
 //
-// Two kernel operations behave differently from the browser runtime. The `lazy` functions apply
-// their function at once and return its node, so nothing is ever deferred or memoised. `map` and
+// Two kernel operations behave differently from the browser runtime. `lazy` applies its thunk at once and
+// returns its node, so nothing is ever deferred or memoised: code generation passes a saturated
+// `lazyN f a1 ... an` as `lazyThunk (lazyApplyN f a1 ... an)`, a closure with only its `()` parameter left whose
+// captures are `[f, a1 ... an]` in their own kinds (plans/primitive-boxing-zero.md §4), so an Int, Float or Char
+// argument is never boxed, and a renderer could memoise by comparing those captures, as the browser compares its
+// refs. `map` and
 // `mapAttribute` keep the tagger function in the value instead of composing a new closure: `map`
 // builds a `Mapped` node, and `mapAttribute` conses the tagger onto an event's tagger list, so the
 // list holds the outermost tagger first. The XSS filters return what elm/virtual-dom 1.0.5's
@@ -25,7 +29,7 @@
 //   R3  a String argument whose characters are read is read through `Export::toPtr`, because it may
 //       be the raw address of an interned literal, and is copied into C++ memory before anything
 //       allocates;
-//   R4  a `lazy` function calls Elm and returns its result, holding nothing across the call.
+//   R4  `lazyThunk` calls Elm and returns its result, holding nothing across the call.
 //
 //===----------------------------------------------------------------------===//
 
@@ -82,14 +86,6 @@ std::u16string toU16(HPtr s) { return StringOps::toStdU16String(Export::toPtr(s.
 /// Returns a new String of `key` with `data-` before it. A GC point.
 HPtr dataPrefixed(const std::u16string& key) {
     return enc(alloc::allocString(u"data-" + key));
-}
-
-/// Returns the result of applying the closure `fn` to `args`, at most 8 of them (R4).
-HPtr applyNow(HPtr fn, std::initializer_list<HPtr> args) {
-    uint64_t buf[8];
-    uint32_t n = 0;
-    for (HPtr a : args) buf[n++] = a.toBits();
-    return eco_apply_closure(fn, buf, n);
 }
 
 } // namespace
@@ -168,41 +164,12 @@ HPtr Elm_Kernel_VirtualDom_mapAttribute(HPtr closure, HPtr fact) {
 }
 
 //===----------------------------------------------------------------------===//
-// Lazy: each applies its function at once and returns the node.
+// Lazy: applies the thunk at once and returns the node.
 //===----------------------------------------------------------------------===//
 
-HPtr Elm_Kernel_VirtualDom_lazy(HPtr closure, HPtr arg) {
-    return applyNow(closure, {arg});
-}
-
-HPtr Elm_Kernel_VirtualDom_lazy2(HPtr closure, HPtr a, HPtr b) {
-    return applyNow(closure, {a, b});
-}
-
-HPtr Elm_Kernel_VirtualDom_lazy3(HPtr closure, HPtr a, HPtr b, HPtr c) {
-    return applyNow(closure, {a, b, c});
-}
-
-HPtr Elm_Kernel_VirtualDom_lazy4(HPtr closure, HPtr a, HPtr b, HPtr c, HPtr d) {
-    return applyNow(closure, {a, b, c, d});
-}
-
-HPtr Elm_Kernel_VirtualDom_lazy5(HPtr closure, HPtr a, HPtr b, HPtr c, HPtr d, HPtr e) {
-    return applyNow(closure, {a, b, c, d, e});
-}
-
-HPtr Elm_Kernel_VirtualDom_lazy6(HPtr closure, HPtr a, HPtr b, HPtr c, HPtr d, HPtr e, HPtr f) {
-    return applyNow(closure, {a, b, c, d, e, f});
-}
-
-HPtr Elm_Kernel_VirtualDom_lazy7(HPtr closure, HPtr a, HPtr b, HPtr c, HPtr d, HPtr e, HPtr f,
-                                 HPtr g) {
-    return applyNow(closure, {a, b, c, d, e, f, g});
-}
-
-HPtr Elm_Kernel_VirtualDom_lazy8(HPtr closure, HPtr a, HPtr b, HPtr c, HPtr d, HPtr e, HPtr f,
-                                 HPtr g, HPtr h) {
-    return applyNow(closure, {a, b, c, d, e, f, g, h});
+HPtr Elm_Kernel_VirtualDom_lazyThunk(HPtr thunk) {
+    uint64_t unit = Export::encode(alloc::unit());
+    return eco_apply_closure(thunk, &unit, 1);
 }
 
 //===----------------------------------------------------------------------===//

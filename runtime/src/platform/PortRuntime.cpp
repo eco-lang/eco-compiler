@@ -8,7 +8,7 @@
 //
 // Manager maps:
 //   outgoing cmdMap = \taggers value -> value          (taggers dropped)
-//   incoming subMap = \f g -> (\v -> f (g v))          (composition)
+//   incoming subMap = \f g -> (\v -> f (g v))          (composition, `composeTaggers`)
 //
 // Each manager's onEffects captures its port's handle, the PortInfo*, as an unboxed Int (PORT_011), so dispatch
 // never looks a port up by name.
@@ -197,44 +197,12 @@ void* outgoingPortMapEvaluator(void* args[]) {
     return args[1];
 }
 
-// Evaluates a composed tagger: with captures f and g and argument v
-// (args[0], args[1], args[2]), returns f (g v).
-void* portComposedTaggerEvaluator(void* args[]) {
-    uint64_t fEnc = reinterpret_cast<uint64_t>(args[0]);
-    uint64_t gEnc = reinterpret_cast<uint64_t>(args[1]);
-    uint64_t vEnc = reinterpret_cast<uint64_t>(args[2]);
-
-    HPointer fHP = decodeHP(fEnc);
-    Elm::StackRootGuard fRoot(&fHP);
-
-    uint64_t innerEnc =
-        eco_apply_closure(HPtr::fromBits(gEnc), &vEnc, 1).toBits();
-    HPointer innerHP = decodeHP(innerEnc);
-    Elm::StackRootGuard innerRoot(&innerHP);
-
-    uint64_t innerArg = encodeHP(innerHP);
-    uint64_t resultEnc =
-        eco_apply_closure(HPtr::fromBits(encodeHP(fHP)), &innerArg, 1)
-            .toBits();
-    return reinterpret_cast<void*>(resultEnc);
-}
-
-// Evaluates an incoming port's subMap (f, g): returns a new closure that
-// computes f (g v) for its argument v.
+// Evaluates an incoming port's subMap (f, g): returns a new closure that computes f (g v) for its argument v,
+// each call in its own kinds (`composeTaggers`), so a raw payload and a raw message stay raw.
 void* incomingPortMapEvaluator(void* args[]) {
     HPointer f = decodeHP(reinterpret_cast<uint64_t>(args[0]));
     HPointer g = decodeHP(reinterpret_cast<uint64_t>(args[1]));
-    Elm::StackRootGuard guard(&f, &g);
-
-    HPointer composed = allocClosure(portComposedTaggerEvaluator, 3);
-    Elm::StackRootGuard composedRoot(&composed);
-    void* clPtr = resolveHP(composed);
-    if (clPtr) {
-        closureCapture(clPtr, boxed(f), true);
-        clPtr = resolveHP(composed);
-        closureCapture(clPtr, boxed(g), true);
-    }
-    return reinterpret_cast<void*>(encodeHP(composed));
+    return reinterpret_cast<void*>(encodeHP(composeTaggers(f, g)));
 }
 
 // Builds the effect-manager closures for `port`, incoming or outgoing. The map a port kind does not use (cmdMap for
@@ -660,14 +628,14 @@ void PortRuntime::drainPendingSends() {
         }
 
         // The taggers last first, as Elm 0.19.1 applies a batch's subscriptions to one port (PORT_005). Each gets
-        // the payload in its own kind; a tagger whose slot is boxed boxes it (its ABI), and a primitive message
-        // is boxed for `deliverToApp`, whose contract is an HPointer.
+        // the payload in its own kind (a tagger whose slot is boxed boxes it, its ABI), and the message it makes
+        // goes to `deliverToApp` in its own kind (PLAT_MSG_001).
         Elm::alloc::RootedSlots taggers;
         gatherList(subs, taggers);
         for (size_t i = taggers.size(); i > 0; --i) {
             const KSlot arg[1] = {payload.kind == 0 ? boxedSlot(payloadHP) : payload};
-            HPointer msg = callClosureBoxed(taggers[i - 1], arg, 1);
-            Elm::StackRootGuard msgGuard(&msg);
+            KSlot msg = callClosureK(taggers[i - 1], arg, 1);
+            KSlotRoot msgRoot(msg);
             PlatformRuntime::instance().deliverToApp(msg);
         }
     }

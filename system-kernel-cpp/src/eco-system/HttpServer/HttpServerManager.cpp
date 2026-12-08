@@ -89,7 +89,6 @@ void deliver(int64_t serverId, int64_t key, const RequestData& ev) {
     }
     HPointer router = alloc::listNil();
     HPointer arg = alloc::listNil();
-    HPointer msg = alloc::listNil();
     HPointer hdrs = alloc::listNil();
     HPointer body = alloc::listNil();
     HPointer mu = alloc::listNil();
@@ -98,7 +97,7 @@ void deliver(int64_t serverId, int64_t key, const RequestData& ev) {
     HPointer value = alloc::listNil();
     HPointer values = alloc::listNil();
     HPointer kfu = alloc::listNil();
-    Elm::StackRootGuard g({&router, &arg, &msg, &hdrs, &body, &mu, &hb, &name, &value, &values, &kfu});
+    Elm::StackRootGuard g({&router, &arg, &hdrs, &body, &mu, &hb, &name, &value, &values, &kfu});
     auto& rs = Allocator::instance().getRootSet();
 
     // The header pairs are collected in a rooted range and turned into a list in one call.
@@ -137,8 +136,12 @@ void deliver(int64_t serverId, int64_t key, const RequestData& ev) {
     size_t saved = rs.stackRangePoint();
     rs.pushStackRootRange(taggers.data(), taggers.size(), ~0ULL);
     for (size_t i = 0; i < taggers.size(); ++i) {
-        msg = Scheduler::callClosure1(taggers[i], arg);
-        PlatformRuntime::instance().sendToApp(router, msg);
+        {
+            // The tagger's message, in its own kind (PLAT_MSG_001).
+            const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
+            const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(taggers[i], &taggerArg, 1);
+            PlatformRuntime::instance().sendToApp(router, msgSlot);
+        }
         Scheduler::instance().drain();
     }
     rs.restoreStackRangePoint(saved);
@@ -217,17 +220,6 @@ void* cmdMapEval(void* args[]) {
     return args[1];
 }
 
-/// Evaluates the tagger `subMap` builds, with captures `f` and `old` in `args[0]` and `args[1]` and the tagger
-/// argument in `args[2]`: returns `f (old arg)`.
-void* composedTaggerEval(void* args[]) {
-    HPointer f = dec(args[0]);
-    HPointer old = dec(args[1]);
-    HPointer x = dec(args[2]);
-    HPointer mid = alloc::listNil();
-    Elm::StackRootGuard g({&f, &old, &x, &mid});
-    mid = Scheduler::callClosure1(old, x);
-    return reinterpret_cast<void*>(enc(Scheduler::callClosure1(f, mid)));
-}
 
 /// Evaluates `subMap f sub`: returns an `OnRequest` with the same server id whose tagger applies the old tagger and
 /// then `f`. Returns `sub` unchanged if it is not an `OnRequest`, or `resolve` returns null for it.
@@ -244,13 +236,7 @@ void* subMapEval(void* args[]) {
         serverId = s->values[ON_REQUEST_SERVER_FIELD].i;
         old = s->values[ON_REQUEST_TAGGER_FIELD].p;
     }
-    composed = alloc::allocClosure(&composedTaggerEval, 3);
-    {
-        // Nothing allocates between the closure's allocation and the captures, so `p` stays current.
-        void* p = Allocator::resolveFast(composed);
-        alloc::closureCapture(p, alloc::boxed(f), PK_Boxed);
-        alloc::closureCapture(p, alloc::boxed(old), PK_Boxed);
-    }
+    composed = Elm::Platform::composeTaggers(f, old);  // f (old x), each in its own kind
     std::vector<Unboxable> fields{alloc::unboxedInt(serverId), alloc::boxed(composed)};
     return reinterpret_cast<void*>(enc(alloc::custom(CTOR_ON_REQUEST, fields, ON_REQUEST_MASK)));
 }

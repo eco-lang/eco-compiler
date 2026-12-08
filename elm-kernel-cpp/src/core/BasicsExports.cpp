@@ -80,6 +80,10 @@ static inline double floatOfBoxed(HPtr p) {
 }
 
 /// Allocates a heap `ElmInt` holding `v` and returns its word. The allocation is a GC point.
+// REP_BOX_002 (plans/primitive-boxing-zero.md §6): the untyped `number` roots, which code generation never selects:
+// after monomorphization `number` is Int or Float, and KernelAbi picks add_Int, add_Float and their kin. No program
+// reaches this now (the corpus and self-build censuses count 0); with ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here
+// aborts.
 static inline HPtr boxInt(int64_t v) {
     return HPtr::fromBits(Elm::Kernel::Export::encode(Elm::alloc::allocInt(v)));
 }

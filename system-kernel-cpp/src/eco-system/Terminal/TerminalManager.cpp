@@ -90,16 +90,19 @@ void onWinch(int, void*) {
     for (uint64_t w : st.taggers) taggers.push_back(dec(w));
     HPointer router = dec(st.routerEnc);
     HPointer arg = alloc::listNil();
-    HPointer msg = alloc::listNil();
     // No allocation since the decodes above.
-    Elm::StackRootGuard g({&router, &arg, &msg});
+    Elm::StackRootGuard g({&router, &arg});
     auto& rs = Allocator::instance().getRootSet();
     size_t saved = rs.stackRangePoint();
     rs.pushStackRootRange(taggers.data(), taggers.size(), ~0ULL);
     for (size_t i = 0; i < taggers.size(); ++i) {
         arg = alloc::tuple2(alloc::unboxedInt(columns), alloc::unboxedInt(rows), 0x5);
-        msg = Scheduler::callClosure1(taggers[i], arg);
-        PlatformRuntime::instance().sendToApp(router, msg);
+        {
+            // The tagger's message, in its own kind (PLAT_MSG_001).
+            const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
+            const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(taggers[i], &taggerArg, 1);
+            PlatformRuntime::instance().sendToApp(router, msgSlot);
+        }
         Scheduler::instance().drain();
     }
     rs.restoreStackRangePoint(saved);
@@ -154,17 +157,6 @@ void* onSelfMsgEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(dec(args[2]))));
 }
 
-/// Returns `f (tagger size)`, where `f` is `args[0]`, `tagger` is `args[1]` and `size` is `args[2]`. The evaluator
-/// of the closures `subMapEval` builds, whose two captures are `f` and `tagger`.
-void* composedTaggerEval(void* args[]) {
-    HPointer f = dec(args[0]);
-    HPointer tagger = dec(args[1]);
-    HPointer x = dec(args[2]);
-    HPointer inner = alloc::listNil();
-    Elm::StackRootGuard g({&f, &tagger, &x, &inner});
-    inner = Scheduler::callClosure1(tagger, x);
-    return reinterpret_cast<void*>(enc(Scheduler::callClosure1(f, inner)));
-}
 
 /// Returns an `OnResize` whose tagger is the subscription `args[1]`'s tagger followed by the function `args[0]`.
 /// Returns `args[1]` itself when it is not an `OnResize` value.
@@ -179,12 +171,7 @@ void* subMapEval(void* args[]) {
         if (s->ctor != CTOR_ON_RESIZE) return args[1];
         tagger = s->values[ON_RESIZE_TAGGER_FIELD].p;
     }
-    composed = alloc::allocClosure(&composedTaggerEval, 3);
-    {
-        void* p = Allocator::resolveFast(composed);   // no allocation until both captures are stored
-        alloc::closureCapture(p, alloc::boxed(f), PK_Boxed);
-        alloc::closureCapture(p, alloc::boxed(tagger), PK_Boxed);
-    }
+    composed = Elm::Platform::composeTaggers(f, tagger);  // f (tagger x), each in its own kind
     std::vector<Unboxable> fields{alloc::boxed(composed)};
     return reinterpret_cast<void*>(enc(alloc::custom(CTOR_ON_RESIZE, fields, 0)));
 }

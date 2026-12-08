@@ -12,6 +12,7 @@ module MVarNewPutTakeRoundtripTest exposing (main)
     ignored by the native kernel but still type-check the value shape.
 -}
 
+-- BOXES: 0
 -- CHECK: MVarNewPutTakeRoundtripTest: True
 
 import Bytes exposing (Endianness(..))

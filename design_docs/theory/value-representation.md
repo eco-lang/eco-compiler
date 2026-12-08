@@ -136,7 +136,7 @@ Each seam has one conversion, and code generation decides whether to apply it by
 
 The LLVM storage helpers are the only place a pointer turns into an integer or back, and the conversions are kept from being folded away until statepoint rewriting has run. A check after that rewriting confirms that no other pointer-integer conversion exists, in builds configured with the `ECO_LOWERING_VALIDATION` CMake option, which is off by default.
 
-The runtime boxes a value only into a slot that is boxed: its generic apply converts each typed argument to the closure's slot kind, and the runtime's own callers (`DirectCall`, `eco_apply_closure_eval` with a kind layout, `callClosureK`) pass every argument and take every result in its own kind ([closures-and-calls.md](closures-and-calls.md), REP_BOX_001). Runtime state that may hold a primitive, such as the program's model, MVar contents and Task-binding captures, is a word plus a kind. Where code generation places each conversion in practice belongs to [mlir-generation.md](compiler/mlir-generation.md).
+The runtime boxes a value only into a slot that is boxed: its generic apply converts each typed argument to the closure's slot kind, and the runtime's own callers (`DirectCall`, `eco_apply_closure_eval` with a kind layout, `callClosureK`) pass every argument and take every result in its own kind ([closures-and-calls.md](closures-and-calls.md), REP_BOX_001). Runtime state that may hold a primitive, such as the program's model, its messages, MVar contents and Task-binding captures, is a word plus a kind (PLAT_MSG_001 for messages). Since plans/primitive-boxing-zero.md no program boxes a primitive at all (REP_BOX_002): with `ECO_FORBID_PRIMITIVE_BOXES` at 1 (`allocator/BoxPolicy.hpp`) every boxing helper asserts so and aborts, and a compiled primitive `eco.box` always calls such a helper, never allocating inline or in a group, so the assert and the census see every box. Where code generation places each conversion in practice belongs to [mlir-generation.md](compiler/mlir-generation.md).
 
 ## Finding a representation bug
 
@@ -191,7 +191,7 @@ Code:
 
 Invariants (`design_docs/invariants.csv`):
 
-- REP_001: the four models and the LLVM-level fifth form. REP_SSA_001, REP_ABI_001, REP_ABI_002, REP_HEAP_001, REP_HEAP_002: each model's rules and the four kinds. REP_BOX_001: where a primitive may be boxed. REP_AGG_001: SSA aggregates. REP_LLVM_001, REP_LLVM_002: `!eco.value` in LLVM and the storage boundary.
+- REP_001: the four models and the LLVM-level fifth form. REP_SSA_001, REP_ABI_001, REP_ABI_002, REP_HEAP_001, REP_HEAP_002: each model's rules and the four kinds. REP_BOX_001: where a primitive may be boxed when the box assert is compiled out. REP_BOX_002: no program boxes one, and the assert that makes that so. REP_AGG_001: SSA aggregates. REP_LLVM_001, REP_LLVM_002: `!eco.value` in LLVM and the storage boundary.
 - REP_BOUNDARY_001, REP_BOUNDARY_002, REP_BOUNDARY_003: projection and construction.
 - REP_CONSTANT_002, FORBID_HEAP_001: the pointer test. HEAP_071: no zero-length heap string exists, so Empty is the only empty string and no comparison path needs to equate the two. HEAP_010, HEAP_044, CGEN_019: embedded constants and nullary constructors.
 - HEAP_019, CGEN_026, CGEN_027: kind attributes and tail kind words. CGEN_065: logical-type strings in layout order.

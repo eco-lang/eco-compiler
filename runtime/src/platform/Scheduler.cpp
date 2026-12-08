@@ -397,7 +397,10 @@ Scheduler::MailboxPopResult Scheduler::mailboxPopFront(HPointer procHP) {
     void* revPtr = resolveHP(reversed);
     if (!revPtr) return {false, procHP, listNil()};
     Cons* revCell = static_cast<Cons*>(revPtr);
-    // A raw primitive message is boxed again at the end, once nothing else allocates.
+    // A raw primitive message is boxed again at the end, once nothing else allocates. It was boxed when sent:
+    // `rawSend` takes an HPointer, and the mailbox cell stores a boxed Int, Float or Char raw (HEAP_046). A
+    // program's self-messages are the managers' own custom values, so this re-box follows only a box made
+    // upstream (REP_BOX_002, plans/primitive-boxing-zero.md §6); test code sends boxed Ints here.
     const Unboxable outVal = revCell->head;
     const u8 outKind = static_cast<u8>(revCell->header.unboxed & 0x3);
     HPointer outMsg = outKind == 0 ? outVal.p : listNil();

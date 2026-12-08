@@ -121,6 +121,9 @@ extern "C" Elm::HPtr Eco_Kernel_FNV_value(Elm::HPtr hashedValue) {
     }
     auto* hd = static_cast<ElmHashed*>(Allocator::resolveFast(hashedValue.toHPointer()));
     const u32 kind = hashedValueKind(hd);
+    // REP_BOX_002 (plans/primitive-boxing-zero.md §6): the untyped root at a primitive type, which code generation
+    // never selects (eco.hashed.value reads it raw). No program reaches this now (the corpus and self-build censuses
+    // count 0); with ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
     if (kind != 0) return Elm::HPtr::fromBits(hpBits(alloc::boxElement(hd->value, kind)));
     return Elm::HPtr::fromBits(hpBits(hd->value.p));
 }

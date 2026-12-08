@@ -94,6 +94,7 @@ rebuilds the tuple after the case.
 -}
 
 import Array exposing (Array)
+import Compiler.Core.Annotation exposing (Region)
 import Compiler.Core.Name as Name
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
@@ -4110,7 +4111,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                     , ctx = ctx3
                                     }
 
-        Mono.MonoVarKernel _ kernelPrefix home name funcType ->
+        Mono.MonoVarKernel kernelRegion kernelPrefix home name funcType ->
             let
                 ( argOps, argsWithTypes, ctx1 ) =
                     generateExprListTyped ctx args
@@ -4475,6 +4476,18 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                             , ctx = ctx3
                             }
 
+                ( "VirtualDom", _, _ ) ->
+                    case lazyArity name of
+                        Just n ->
+                            if List.length args == n + 1 then
+                                generateLazyThunk ctx1 argOps kernelRegion args argsWithTypes resultType
+
+                            else
+                                genericKernelCall ()
+
+                        Nothing ->
+                            genericKernelCall ()
+
                 _ ->
                     case generateArrayTemplate ctx1 argOps home name args argsWithTypes resultType callInfo of
                         Just templateResult ->
@@ -4753,6 +4766,164 @@ generateIf ctx branches final resultMonoType =
 
 
 -- ====== LET GENERATION ======
+
+
+{-| The number of arguments after the function that `VirtualDom.lazyN` takes:
+1 for `lazy`, 2 for `lazy2`, up to 8, or `Nothing` for any other VirtualDom
+kernel.
+-}
+lazyArity : String -> Maybe Int
+lazyArity name =
+    case name of
+        "lazy" ->
+            Just 1
+
+        _ ->
+            if String.startsWith "lazy" name then
+                String.toInt (String.dropLeft 4 name)
+                    |> Maybe.andThen
+                        (\n ->
+                            if n >= 2 && n <= 8 then
+                                Just n
+
+                            else
+                                Nothing
+                        )
+
+            else
+                Nothing
+
+
+{-| Generates a saturated `VirtualDom.lazyN f a1 … an` (plans/primitive-boxing-zero.md §4, D2) as
+`Elm_Kernel_VirtualDom_lazyThunk thunk`, where `thunk` is `lazyApplyN f a1 … an`: a partial application
+with one `()` parameter left, whose captures are `[f, a1, …, an]` in that order, each in its own kind
+(REP_CLOSURE_003, CGEN_049). Applying the thunk to `()` makes the call `f a1 … an`.
+
+`argOps` and `argsWithTypes` are the already generated `f` and arguments, in that order. The thunk's code is
+a pending lambda named after the enclosing function, generated with the other lambdas; its body applies the
+captured `f` through the generic apply that handles any staging (`CallSegmentationUnknown`), as the kernel's
+own application used to. An Int, Float or Char argument is captured raw, so nothing is boxed; a Bool is
+captured as its embedded constant (`boxArgsForClosureBoundary`). `lazyThunk`'s type has no type variable an
+Int, Float or Char could fill, so its call boxes nothing either (REP_BOX_002).
+-}
+generateLazyThunk : Ctx.Context -> List MlirOp -> Region -> List Mono.MonoExpr -> List ( String, MlirType ) -> Mono.MonoType -> ExprResult
+generateLazyThunk ctx1 argOps region args argsWithTypes resultType =
+    let
+        ( captureBoxOps, captureVars, ctx2 ) =
+            boxArgsForClosureBoundary ctx1 argsWithTypes
+
+        captureNames : List String
+        captureNames =
+            "_lz_f" :: List.indexedMap (\i _ -> "_lz_a" ++ String.fromInt (i + 1)) (List.drop 1 args)
+
+        -- The argument's own type when its ABI is the captured operand's type, else the type that ABI implies.
+        captureTypes : List ( String, Mono.MonoType )
+        captureTypes =
+            List.map3
+                (\capName arg ( _, mlirTy ) ->
+                    if Types.monoTypeToAbi (Mono.typeOf arg) == mlirTy then
+                        ( capName, Mono.typeOf arg )
+
+                    else
+                        ( capName, mlirTypeToApproxMonoType mlirTy )
+                )
+                captureNames
+                args
+                captureVars
+
+        captureMlirTypes : List MlirType
+        captureMlirTypes =
+            List.map Tuple.second captureVars
+
+        body : Mono.MonoExpr
+        body =
+            case captureTypes of
+                ( fName, fType ) :: argCaptures ->
+                    Mono.MonoCall region
+                        (Mono.MonoVarLocal fName fType)
+                        (List.map (\( capName, capType ) -> Mono.MonoVarLocal capName capType) argCaptures)
+                        resultType
+                        segmentationUnknownCallInfo
+
+                [] ->
+                    crash "generateLazyThunk: a lazy call without its function"
+
+        segmentationUnknownCallInfo : Mono.CallInfo
+        segmentationUnknownCallInfo =
+            let
+                info =
+                    Mono.defaultCallInfo
+            in
+            { info | callKind = Mono.CallSegmentationUnknown }
+
+        thunkName : String
+        thunkName =
+            "_lazy" ++ String.fromInt (List.length args - 1) ++ "_" ++ ctx2.currentFuncName ++ "_" ++ String.fromInt ctx2.nextOpId
+
+        functionName : String
+        functionName =
+            thunkName ++ "$cap"
+
+        pendingLambda : Ctx.PendingLambda
+        pendingLambda =
+            { name = thunkName
+            , captures = captureTypes
+            , params = [ ( "_lz_u", Mono.MUnit ) ]
+            , body = body
+            , returnType = resultType
+            , siblingMappings = Dict.empty
+            , tailRecSelf = Nothing
+            }
+
+        numCaptured : Int
+        numCaptured =
+            List.length captureVars
+
+        papAttrs =
+            Dict.union
+                (Dict.singleton "_fast_evaluator" (SymbolRefAttr functionName))
+                (Dict.union
+                    (Dict.singleton "_operand_types" (ArrayAttr Nothing (List.map TypeAttr captureMlirTypes)))
+                    (Dict.fromList
+                        [ ( "function", SymbolRefAttr functionName )
+                        , ( "arity", IntAttr Nothing (Ops.assertStageArity (numCaptured + 1)) )
+                        , ( "num_captured", IntAttr Nothing numCaptured )
+                        ]
+                        |> Ops.withSlotKinds captureMlirTypes
+                    )
+                )
+
+        ( thunkVar, ctx3 ) =
+            Ctx.freshVar { ctx2 | pendingLambdas = pendingLambda :: ctx2.pendingLambdas }
+
+        ( ctx4, papOp ) =
+            Ops.mlirOp ctx3 "eco.papCreate"
+                |> Ops.opBuilder.withOperands (List.map Tuple.first captureVars)
+                |> Ops.opBuilder.withResults [ ( thunkVar, Types.ecoValue ) ]
+                |> Ops.opBuilder.withAttrs papAttrs
+                |> Ops.opBuilder.build
+
+        ( instanceAbi, ctx5 ) =
+            Ctx.registerKernelInstance
+                { prefix = "Elm"
+                , home = "VirtualDom"
+                , name = "lazyThunk"
+                , argTypes = [ Mono.mFunction Mono.topSynth [ Mono.MUnit ] resultType ]
+                , resultType = resultType
+                }
+                ctx4
+
+        ( resVar, ctx6 ) =
+            Ctx.freshVar ctx5
+
+        ( ctx7, callOp ) =
+            Ops.ecoCallNamed ctx6 resVar instanceAbi.symbolName [ ( thunkVar, Types.ecoValue ) ] instanceAbi.abiResultType
+    in
+    { ops = argOps ++ captureBoxOps ++ [ papOp, callOp ]
+    , resultVar = resVar
+    , resultType = instanceAbi.abiResultType
+    , ctx = ctx7
+    }
 
 
 {-| Returns a Mono type whose ABI type is `mlirType`, for a capture of which

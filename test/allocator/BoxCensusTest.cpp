@@ -73,14 +73,6 @@ void testEveryHelperCounts() {
         TEST_ASSERT(eco_alloc_float_fast(2.0).toBits() != 0);
         TEST_ASSERT(eco_alloc_char_fast('z').toBits() != 0);
     });
-    expectBoxes("eco_init_*_at", 1, 1, 1, [] {
-        void* region = eco_gc_alloc_region_fast(3 * sizeof(ElmInt));
-        TEST_ASSERT(region != nullptr);
-        char* p = static_cast<char*>(region);
-        (void)eco_init_int_at(p, 1);
-        (void)eco_init_float_at(p + sizeof(ElmInt), 2.0);
-        (void)eco_init_char_at(p + 2 * sizeof(ElmInt), 'q');
-    });
     // Not boxes: a Bool, a list cell with a raw head, an unboxed slot.
     expectBoxes("non-boxes", 0, 0, 0, [] {
         (void)eco_alloc_cons(7, HPtr::fromHPointer(alloc::listNil()), 1);

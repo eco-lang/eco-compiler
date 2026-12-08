@@ -255,6 +255,9 @@ static bool listMapNDirect(int n_args, HPointer* lists, HPointer& closureHP, uin
                 if (cb[i].kind != 0 && dc.argKind(static_cast<uint32_t>(i)) == 0) {
                     // The closure's slot is boxed: a box its ABI demands (REP_BOX_001), not one made to carry
                     // the element through this kernel.
+                    // REP_BOX_002 (plans/primitive-boxing-zero.md §6): a kind-0 callback slot given a raw element. No
+                    // program reaches this now (the corpus and self-build censuses count 0); with
+                    // ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
                     prebox[i] = alloc::boxElement(cb[i].head, cb[i].kind);
                     boxed = true;
                 }
@@ -390,6 +393,9 @@ HPointer kernelListMapN(int n_args, HPointer* lists, HPointer& closureHP, int wa
                         reinterpret_cast<HPointer*>(results.data()),
                         results.size(), /*hpointer_mask=*/~uint64_t(0));
                 }
+                // REP_BOX_002 (plans/primitive-boxing-zero.md §6): a kind-0 callback slot given a raw element. No
+                // program reaches this now (the corpus and self-build censuses count 0); with
+                // ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
                 prebox[i] = Elm::alloc::boxElement(cb[i].head, cb[i].kind);
                 deliveryKinds[i] = 0;
             } else {

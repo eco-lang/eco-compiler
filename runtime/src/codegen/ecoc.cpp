@@ -33,6 +33,8 @@
 
 #include <cassert>
 
+#include "../allocator/BoxPolicy.hpp"
+
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -189,6 +191,14 @@ static cl::opt<bool> exeReachability(
     "exe-reachability",
     cl::desc("Erase what main/__eco_init_globals cannot reach and "
              "internalize the rest, as for an executable (not with -emit=jit)"),
+    cl::init(false));
+
+// The `-forbid-primitive-boxes` option. ecoc runs hand-written MLIR that boxes Ints on purpose, so it permits boxes
+// (REP_BOX_002); this option withdraws that permission, so that a test can check the box assert fires. It has an
+// effect only in a build with ECO_FORBID_PRIMITIVE_BOXES at 1 (allocator/BoxPolicy.hpp).
+static cl::opt<bool> forbidPrimitiveBoxes(
+    "forbid-primitive-boxes",
+    cl::desc("Abort on a boxed Int, Float or Char, as a program does (needs ECO_FORBID_PRIMITIVE_BOXES)"),
     cl::init(false));
 
 // The `-verify-diagnostics` option. It is parsed and never read.
@@ -477,6 +487,11 @@ static int runJIT(ModuleOp module) {
 // for most of them.
 int main(int argc, char **argv) {
     llvm::InitLLVM initLLVM(argc, argv);
+#if ECO_FORBID_PRIMITIVE_BOXES
+    // ecoc runs hand-written MLIR (test/codegen), which boxes Ints on purpose; a compiled Elm program runs under
+    // the eco driver or a host, never here, so the box assert does not apply (REP_BOX_002).
+    eco_primitive_boxes_permitted = true;
+#endif
 
     registerAsmPrinterCLOptions();
     registerMLIRContextCLOptions();
@@ -485,6 +500,9 @@ int main(int argc, char **argv) {
     cl::ParseCommandLineOptions(argc, argv, "Eco dialect compiler\n\n"
         "This tool compiles MLIR files containing the Eco dialect,\n"
         "lowering them to LLVM IR and optionally JIT-executing them.\n");
+#if ECO_FORBID_PRIMITIVE_BOXES
+    if (forbidPrimitiveBoxes) eco_primitive_boxes_permitted = false;
+#endif
 
     DialectRegistry registry;
     eco::registerRequiredDialects(registry);

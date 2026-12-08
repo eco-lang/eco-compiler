@@ -81,11 +81,11 @@ HPtr identityClosure() {
     return eco_alloc_closure_fn(reinterpret_cast<void*>(&identityEvaluator), 1, 0);
 }
 
-// lazy evaluator of arity N: returns `text <last argument>` after allocating
-// garbage (a GC point) with the result rooted.
+// The evaluator of a `lazy` thunk of arity N, `lazyApplyN f a1 ... a(N-1) ()` with the `f` call folded in:
+// returns `text <last argument before ()>` after allocating garbage (a GC point) with the result rooted.
 template <int N>
-void* lazyEvaluator(void* args[]) {
-    HPtr last = HPtr::fromBits(reinterpret_cast<uint64_t>(args[N - 1]));
+void* thunkEvaluator(void* args[]) {
+    HPtr last = HPtr::fromBits(reinterpret_cast<uint64_t>(args[N - 2]));
     HPointer r = Elm_Kernel_VirtualDom_text(last).toHPointer();
     {
         Elm::StackRootGuard g(&r);
@@ -471,39 +471,33 @@ void test_rooting_under_gc() {
     }
 }
 
-// ---- P2 V3: lazy evaluates eagerly, with the arguments in order ------------
+// ---- P2 V3: lazy applies its thunk eagerly, with the captures in order ----
+// (plans/primitive-boxing-zero.md §4: a saturated `lazyN f a1 ... an` passes `lazyThunk` a closure of
+// arity n + 1 holding the n arguments, applied here to `()`.)
+
+template <int N>
+size_t thunkOf(Tree& t, const std::vector<size_t>& args) {
+    size_t c = t.keep(eco_alloc_closure_fn(reinterpret_cast<void*>(&thunkEvaluator<N + 1>), N + 1, 0));
+    void* cl = Ex::toPtr(t[c].toBits());
+    for (int i = 0; i < N; ++i) TEST_ASSERT(alloc::closureCapture(cl, alloc::boxed(t.slots[args[i]]), PK_Boxed));
+    return c;
+}
 
 void test_lazy_eager() {
     initAllocator();
     Tree t;
     std::vector<size_t> args;
     for (int i = 1; i <= 8; ++i) args.push_back(str(t, "a" + std::to_string(i)));
-    auto closure = [&](int n, void* fn) { return t.keep(eco_alloc_closure_fn(fn, n, 0)); };
     struct Case { int n; size_t node; };
     std::vector<Case> cases;
-    size_t c1 = closure(1, reinterpret_cast<void*>(&lazyEvaluator<1>));
-    cases.push_back({1, t.keep(Elm_Kernel_VirtualDom_lazy(t[c1], t[args[0]]))});
-    size_t c2 = closure(2, reinterpret_cast<void*>(&lazyEvaluator<2>));
-    cases.push_back({2, t.keep(Elm_Kernel_VirtualDom_lazy2(t[c2], t[args[0]], t[args[1]]))});
-    size_t c3 = closure(3, reinterpret_cast<void*>(&lazyEvaluator<3>));
-    cases.push_back({3, t.keep(Elm_Kernel_VirtualDom_lazy3(t[c3], t[args[0]], t[args[1]], t[args[2]]))});
-    size_t c4 = closure(4, reinterpret_cast<void*>(&lazyEvaluator<4>));
-    cases.push_back({4, t.keep(Elm_Kernel_VirtualDom_lazy4(t[c4], t[args[0]], t[args[1]], t[args[2]],
-                                                           t[args[3]]))});
-    size_t c5 = closure(5, reinterpret_cast<void*>(&lazyEvaluator<5>));
-    cases.push_back({5, t.keep(Elm_Kernel_VirtualDom_lazy5(t[c5], t[args[0]], t[args[1]], t[args[2]],
-                                                           t[args[3]], t[args[4]]))});
-    size_t c6 = closure(6, reinterpret_cast<void*>(&lazyEvaluator<6>));
-    cases.push_back({6, t.keep(Elm_Kernel_VirtualDom_lazy6(t[c6], t[args[0]], t[args[1]], t[args[2]],
-                                                           t[args[3]], t[args[4]], t[args[5]]))});
-    size_t c7 = closure(7, reinterpret_cast<void*>(&lazyEvaluator<7>));
-    cases.push_back({7, t.keep(Elm_Kernel_VirtualDom_lazy7(t[c7], t[args[0]], t[args[1]], t[args[2]],
-                                                           t[args[3]], t[args[4]], t[args[5]],
-                                                           t[args[6]]))});
-    size_t c8 = closure(8, reinterpret_cast<void*>(&lazyEvaluator<8>));
-    cases.push_back({8, t.keep(Elm_Kernel_VirtualDom_lazy8(t[c8], t[args[0]], t[args[1]], t[args[2]],
-                                                           t[args[3]], t[args[4]], t[args[5]],
-                                                           t[args[6]], t[args[7]]))});
+    cases.push_back({1, t.keep(Elm_Kernel_VirtualDom_lazyThunk(t[thunkOf<1>(t, args)]))});
+    cases.push_back({2, t.keep(Elm_Kernel_VirtualDom_lazyThunk(t[thunkOf<2>(t, args)]))});
+    cases.push_back({3, t.keep(Elm_Kernel_VirtualDom_lazyThunk(t[thunkOf<3>(t, args)]))});
+    cases.push_back({4, t.keep(Elm_Kernel_VirtualDom_lazyThunk(t[thunkOf<4>(t, args)]))});
+    cases.push_back({5, t.keep(Elm_Kernel_VirtualDom_lazyThunk(t[thunkOf<5>(t, args)]))});
+    cases.push_back({6, t.keep(Elm_Kernel_VirtualDom_lazyThunk(t[thunkOf<6>(t, args)]))});
+    cases.push_back({7, t.keep(Elm_Kernel_VirtualDom_lazyThunk(t[thunkOf<7>(t, args)]))});
+    cases.push_back({8, t.keep(Elm_Kernel_VirtualDom_lazyThunk(t[thunkOf<8>(t, args)]))});
     for (const Case& c : cases) expectHtml(t, c.node, "a" + std::to_string(c.n), "lazy");
 }
 

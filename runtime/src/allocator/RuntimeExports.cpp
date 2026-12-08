@@ -1532,6 +1532,26 @@ extern "C" int eco_box_census_write(const char* path) {
 #endif
 }
 
+#if ECO_FORBID_PRIMITIVE_BOXES
+// ---- The box assert (REP_BOX_002, plans/primitive-boxing-zero.md §7; allocator/BoxPolicy.hpp) ----
+
+extern "C" {
+bool eco_primitive_boxes_permitted = false;
+}
+
+extern "C" [[noreturn]] __attribute__((noinline, cold)) void eco_primitive_box_forbidden(uint32_t tag) {
+    const char* type = tag == Tag_Int ? "Int" : tag == Tag_Float ? "Float" : "Char";
+    std::fprintf(stderr, "[eco] FATAL: a boxed %s was created (ECO_FORBID_PRIMITIVE_BOXES, REP_BOX_002)\n", type);
+#if !defined(_WIN32)
+    void* raw[24];
+    const int n = backtrace(raw, 24);
+    for (int i = 1; i < n; ++i) std::fprintf(stderr, "  #%d %s\n", i - 1, boxFrameName(raw[i]).c_str());
+#endif
+    std::fflush(stderr);
+    std::abort();
+}
+#endif
+
 extern "C" __attribute__((noinline)) void eco_box_census_note(uint32_t tag) {
     if (!eco_box_census_on) return;
     const int i = tag == Tag_Int ? 0 : tag == Tag_Float ? 1 : 2;
@@ -1720,6 +1740,7 @@ extern "C" HPtr eco_intern_closure0(void* func_ptr, uint32_t arity,
 extern "C" HPtr eco_alloc_int(int64_t value) {
     void* obj = eco_alloc_with_roots(Tag_Int, sizeof(ElmInt), nullptr, 0, 0);
     if (!obj) return HPtr::fromBits(0);
+    ECO_ASSERT_NO_PRIMITIVE_BOX(Tag_Int);
     if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Int);
     static_cast<ElmInt*>(obj)->value = value;
     return ptrToHPointer(obj);
@@ -1728,6 +1749,7 @@ extern "C" HPtr eco_alloc_int(int64_t value) {
 extern "C" HPtr eco_alloc_float(double value) {
     void* obj = eco_alloc_with_roots(Tag_Float, sizeof(ElmFloat), nullptr, 0, 0);
     if (!obj) return HPtr::fromBits(0);
+    ECO_ASSERT_NO_PRIMITIVE_BOX(Tag_Float);
     if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Float);
     static_cast<ElmFloat*>(obj)->value = value;
     return ptrToHPointer(obj);
@@ -1736,6 +1758,7 @@ extern "C" HPtr eco_alloc_float(double value) {
 extern "C" HPtr eco_alloc_char(uint32_t value) {
     void* obj = eco_alloc_with_roots(Tag_Char, sizeof(ElmChar), nullptr, 0, 0);
     if (!obj) return HPtr::fromBits(0);
+    ECO_ASSERT_NO_PRIMITIVE_BOX(Tag_Char);
     if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Char);
     static_cast<ElmChar*>(obj)->value = static_cast<u32>(value);
     return ptrToHPointer(obj);
@@ -2016,6 +2039,7 @@ extern "C" HPtr eco_alloc_int_fast(int64_t value) {
     ElmInt* elmInt = static_cast<ElmInt*>(obj);
     elmInt->value = value;
 
+    ECO_ASSERT_NO_PRIMITIVE_BOX(Tag_Int);
     if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Int);
     return ptrToHPointer(obj);
 }
@@ -2027,6 +2051,7 @@ extern "C" HPtr eco_alloc_int_slow(int64_t value) {
     ElmInt* elmInt = static_cast<ElmInt*>(obj);
     elmInt->value = value;
 
+    ECO_ASSERT_NO_PRIMITIVE_BOX(Tag_Int);
     if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Int);
     return ptrToHPointer(obj);
 }
@@ -2042,6 +2067,7 @@ extern "C" HPtr eco_alloc_float_fast(double value) {
     ElmFloat* elmFloat = static_cast<ElmFloat*>(obj);
     elmFloat->value = value;
 
+    ECO_ASSERT_NO_PRIMITIVE_BOX(Tag_Float);
     if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Float);
     return ptrToHPointer(obj);
 }
@@ -2053,6 +2079,7 @@ extern "C" HPtr eco_alloc_float_slow(double value) {
     ElmFloat* elmFloat = static_cast<ElmFloat*>(obj);
     elmFloat->value = value;
 
+    ECO_ASSERT_NO_PRIMITIVE_BOX(Tag_Float);
     if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Float);
     return ptrToHPointer(obj);
 }
@@ -2068,6 +2095,7 @@ extern "C" HPtr eco_alloc_char_fast(uint32_t value) {
     ElmChar* elmChar = static_cast<ElmChar*>(obj);
     elmChar->value = static_cast<u32>(value);
 
+    ECO_ASSERT_NO_PRIMITIVE_BOX(Tag_Char);
     if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Char);
     return ptrToHPointer(obj);
 }
@@ -2079,6 +2107,7 @@ extern "C" HPtr eco_alloc_char_slow(uint32_t value) {
     ElmChar* elmChar = static_cast<ElmChar*>(obj);
     elmChar->value = static_cast<u32>(value);
 
+    ECO_ASSERT_NO_PRIMITIVE_BOX(Tag_Char);
     if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Char);
     return ptrToHPointer(obj);
 }
@@ -2167,39 +2196,6 @@ extern "C" void eco_alloc_closure_group_l(
 //===----------------------------------------------------------------------===//
 // Init-at-pointer Functions (for group allocation)
 //===----------------------------------------------------------------------===//
-
-extern "C" HPtr eco_init_int_at(void* obj, int64_t value) {
-    Header* hdr = getHeader(obj);
-    std::memset(hdr, 0, sizeof(Header));
-    hdr->tag = Tag_Int;
-    hdr->size = static_cast<u32>(sizeof(ElmInt));
-    ElmInt* elmInt = static_cast<ElmInt*>(obj);
-    elmInt->value = value;
-    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Int);
-    return ptrToHPointer(obj);
-}
-
-extern "C" HPtr eco_init_float_at(void* obj, double value) {
-    Header* hdr = getHeader(obj);
-    std::memset(hdr, 0, sizeof(Header));
-    hdr->tag = Tag_Float;
-    hdr->size = static_cast<u32>(sizeof(ElmFloat));
-    ElmFloat* elmFloat = static_cast<ElmFloat*>(obj);
-    elmFloat->value = value;
-    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Float);
-    return ptrToHPointer(obj);
-}
-
-extern "C" HPtr eco_init_char_at(void* obj, uint32_t value) {
-    Header* hdr = getHeader(obj);
-    std::memset(hdr, 0, sizeof(Header));
-    hdr->tag = Tag_Char;
-    hdr->size = static_cast<u32>(sizeof(ElmChar));
-    ElmChar* elmChar = static_cast<ElmChar*>(obj);
-    elmChar->value = static_cast<u32>(value);
-    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Char);
-    return ptrToHPointer(obj);
-}
 
 extern "C" HPtr eco_init_cons_at(void* obj, uint64_t head, HPtr tail, uint32_t head_kind) {
     Header* hdr = getHeader(obj);
@@ -2773,6 +2769,10 @@ inline uint64_t convertArgToSlotKind(uint64_t raw, uint32_t callerKind, uint32_t
     }
     if (slotKind == 0) {
         switch (callerKind) {
+            // REP_BOX_002 (plans/primitive-boxing-zero.md §6): a raw argument for a kind-0 closure slot, which only
+            // an erased type variable (MONO_029) or a boxed-only runtime closure makes. No program reaches this now
+            // (the corpus and self-build censuses count 0); with ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here
+            // aborts.
             case 1: return eco_alloc_int(static_cast<int64_t>(raw)).toBits();
             case 2: { double f; memcpy(&f, &raw, sizeof(f)); return eco_alloc_float(f).toBits(); }
             case 3: return eco_alloc_char(static_cast<uint32_t>(raw & 0xFFFFFFFFu)).toBits();

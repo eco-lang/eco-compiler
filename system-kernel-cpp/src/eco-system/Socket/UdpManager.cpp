@@ -109,17 +109,6 @@ void* onSelfMsgEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(dec(args[2]))));
 }
 
-/// Evaluates the tagger `subMap` builds, whose captures are `f` in `args[0]` and the original tagger in `args[1]`:
-/// returns `f (old args[2])` for the DgramT in `args[2]`.
-void* composedTaggerEval(void* args[]) {
-    HPointer f = dec(args[0]);
-    HPointer old = dec(args[1]);
-    HPointer x = dec(args[2]);
-    HPointer mid = alloc::listNil();
-    Elm::StackRootGuard g({&f, &old, &x, &mid});
-    mid = Scheduler::callClosure1(old, x);
-    return reinterpret_cast<void*>(enc(Scheduler::callClosure1(f, mid)));
-}
 
 /// Evaluates `subMap : (a -> b) -> MySub a -> MySub b`: returns a new `OnMessage` with the same socket id whose
 /// tagger applies `args[0]` after the old one. A value that is not an `OnMessage` heap object is returned unchanged.
@@ -136,13 +125,7 @@ void* subMapEval(void* args[]) {
         socketId = s->values[ON_MESSAGE_SOCKET_FIELD].i;
         old = s->values[ON_MESSAGE_TAGGER_FIELD].p;
     }
-    composed = alloc::allocClosure(&composedTaggerEval, 3);
-    {
-        // `p` is raw, so both captures follow the allocation with nothing allocated in between.
-        void* p = Allocator::resolveFast(composed);
-        alloc::closureCapture(p, alloc::boxed(f), PK_Boxed);
-        alloc::closureCapture(p, alloc::boxed(old), PK_Boxed);
-    }
+    composed = Elm::Platform::composeTaggers(f, old);  // f (old x), each in its own kind
     std::vector<Unboxable> fields{alloc::unboxedInt(socketId), alloc::boxed(composed)};
     return reinterpret_cast<void*>(enc(alloc::custom(CTOR_ON_MESSAGE, fields, ON_MESSAGE_MASK)));
 }
@@ -159,8 +142,7 @@ bool udpManagerHasSubscribers(int64_t socketId) {
 void udpManagerDeliver(int64_t socketId, HPointer& dgramT) {
     if (!udpManagerHasSubscribers(socketId)) return;
     HPointer router = alloc::listNil();
-    HPointer msg = alloc::listNil();
-    Elm::StackRootGuard g(&router, &msg);
+    Elm::StackRootGuard g(&router);
     // Sending a message and running the scheduler may replace the taggers, so deliver from a rooted copy. Nothing
     // allocates from the decodes to the range push.
     ManagerState& st = state();
@@ -173,8 +155,12 @@ void udpManagerDeliver(int64_t socketId, HPointer& dgramT) {
     size_t saved = rs.stackRangePoint();
     rs.pushStackRootRange(taggers.data(), taggers.size(), ~0ULL);
     for (size_t i = 0; i < taggers.size(); ++i) {
-        msg = Scheduler::callClosure1(taggers[i], dgramT);
-        PlatformRuntime::instance().sendToApp(router, msg);
+        {
+            // The tagger's message, in its own kind (PLAT_MSG_001).
+            const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(dgramT);
+            const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(taggers[i], &taggerArg, 1);
+            PlatformRuntime::instance().sendToApp(router, msgSlot);
+        }
         Scheduler::instance().drain();
     }
     rs.restoreStackRangePoint(saved);

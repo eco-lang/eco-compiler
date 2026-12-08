@@ -11,6 +11,7 @@ boxed `a` as before. `Task.succeed`, `Task.fail`, `Json.Decode.succeed` and `Jso
 select their `_Int` variants, which take the value as an `i64`.
 -}
 
+-- BOXES: 0
 -- CHECK: tasks: 47
 -- CHECK: decoders: [1.5,2.5]
 -- CHECK: succeed: Ok 9

@@ -190,8 +190,7 @@ void handleSpawn(HPointer& router, const SpawnCmd& cmd, HPointer& onInit, HPoint
     HPointer proc = alloc::listNil();
     HPointer streams = alloc::listNil();
     HPointer arg = alloc::listNil();
-    HPointer msg = alloc::listNil();
-    Elm::StackRootGuard g({&proc, &streams, &arg, &msg});
+    Elm::StackRootGuard g({&proc, &streams, &arg});
     proc = s.rawSpawn(makeAsyncBindingRaw<childBody>(static_cast<uint64_t>(jobId), Elm::PK_Int));
 
     // Step 3.
@@ -207,17 +206,24 @@ void handleSpawn(HPointer& router, const SpawnCmd& cmd, HPointer& onInit, HPoint
         streams = alloc::nothing();
     }
     arg = alloc::tuple2(alloc::boxed(proc), alloc::boxed(streams), 0);
-    msg = Scheduler::callClosure1(onInit, arg);   // Elm call; may allocate
-
-    PlatformRuntime::instance().sendToApp(router, msg);
+    {
+        // The tagger's message, in its own kind (PLAT_MSG_001). An Elm call; may allocate.
+        const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
+        const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(onInit, &taggerArg, 1);
+        PlatformRuntime::instance().sendToApp(router, msgSlot);
+    }
     s.drain();
 
     if (ch.err != 0) {
         // Step 5.
         arg = alloc::tuple2(alloc::unboxedInt(-static_cast<int64_t>(ch.err)),
                             alloc::unboxedInt(0), 0x5);
-        msg = Scheduler::callClosure1(onExit, arg);
-        PlatformRuntime::instance().sendToApp(router, msg);
+        {
+            // The tagger's message, in its own kind (PLAT_MSG_001).
+            const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
+            const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(onExit, &taggerArg, 1);
+            PlatformRuntime::instance().sendToApp(router, msgSlot);
+        }
         s.drain();
     }
 }
@@ -271,26 +277,9 @@ void* onSelfMsgEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(dec(args[2]))));
 }
 
-// Returns `f (tagger x)`, given `f`, `tagger` and `x` as `args[0]`, `args[1]` and `args[2]`; the evaluator of the
-// closures `compose` builds.
-void* composedTaggerEval(void* args[]) {
-    HPointer f = dec(args[0]);
-    HPointer tagger = dec(args[1]);
-    HPointer x = dec(args[2]);
-    HPointer inner = alloc::listNil();
-    Elm::StackRootGuard g({&f, &tagger, &x, &inner});
-    inner = Scheduler::callClosure1(tagger, x);         // Elm call; may allocate
-    return reinterpret_cast<void*>(enc(Scheduler::callClosure1(f, inner)));
-}
-
-// Returns a new closure `\x -> f (tagger x)`. `f` and `tagger` must be rooted by the caller; they are read after
-// the closure is allocated.
+// Returns a new closure `\x -> f (tagger x)`, each call in its own kinds (`composeTaggers`). A GC point.
 HPointer compose(HPointer& f, HPointer& tagger) {
-    HPointer cl = alloc::allocClosure(&composedTaggerEval, 3);
-    void* p = Allocator::resolveFast(cl);
-    alloc::closureCapture(p, alloc::boxed(f), PK_Boxed);
-    alloc::closureCapture(p, alloc::boxed(tagger), PK_Boxed);
-    return cl;
+    return Elm::Platform::composeTaggers(f, tagger);
 }
 
 // Returns the `Spawn` command `args[1]` with `f`, `args[0]`, applied after both its onInit and onExit; a command

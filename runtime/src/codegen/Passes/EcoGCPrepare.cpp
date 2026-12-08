@@ -80,14 +80,11 @@ static bool isMayAllocOp(Operation *op) {
 }
 
 // Returns whether `op` allocates an object whose size `getFixedAllocSizeForGrouping` knows, which
-// is what a group of more than one requires: a string allocation, a list cell, a tuple, a record,
-// a custom value, or a box of an i64, f64 or i16. Closure allocations, `eco.allocate` and a box
-// of any other type are not.
+// is what a group of more than one requires: a string allocation, a list cell, a tuple, a record or
+// a custom value. Closure allocations, `eco.allocate` and every box are not: a box of an Int, Float or
+// Char is always made by a runtime call, never in a group (REP_BOX_002), so that the box check sees it.
 static bool hasFixedAllocSize(Operation *op) {
-    if (auto boxOp = dyn_cast<eco::BoxOp>(op)) {
-        Type inputType = boxOp.getValue().getType();
-        return inputType.isInteger(64) || inputType.isF64() || eco::isEcoCharType(inputType);
-    }
+    if (isa<eco::BoxOp>(op)) return false;
     // A hash-slotted custom (HEAP_090) is allocated alone: the group initializers do not write its flag.
     if (auto customOp = dyn_cast<eco::CustomConstructOp>(op))
         return !customOp.getHashSlot();
@@ -114,11 +111,6 @@ static int64_t getFixedAllocSizeForGrouping(Operation *op) {
         return static_cast<int64_t>(eco::detail::layout::recordByteSize(recOp.getFieldCount()));
     if (auto customOp = dyn_cast<eco::CustomConstructOp>(op))
         return static_cast<int64_t>(eco::detail::layout::customByteSize(customOp.getSize()));
-    if (auto boxOp = dyn_cast<eco::BoxOp>(op)) {
-        Type inputType = boxOp.getValue().getType();
-        if (inputType.isInteger(64) || inputType.isF64() || eco::isEcoCharType(inputType))
-            return 16;
-    }
     return 0;
 }
 
@@ -184,10 +176,6 @@ static bool splitInlineGroupsEnabled() {
 // a group containing one is kept: splitting it would replace one region call with an allocation
 // call per object. Any op not listed also returns false.
 static bool hasInlineSingletonLowering(Operation *op) {
-    if (auto boxOp = dyn_cast<eco::BoxOp>(op)) {
-        Type t = boxOp.getValue().getType();
-        return t.isInteger(64) || t.isF64() || eco::isEcoCharType(t);
-    }
     if (isa<eco::ListConstructOp>(op) || isa<eco::Tuple2ConstructOp>(op) ||
         isa<eco::Tuple3ConstructOp>(op))
         return true;

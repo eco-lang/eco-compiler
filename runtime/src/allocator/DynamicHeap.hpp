@@ -85,6 +85,9 @@ inline HPointer payloadBoxed(HPointer d) {
     const u8 kind = static_cast<u8>(customSlotKind(c, 1));
     const Unboxable u = c->values[1];
     if (kind == 0) return hpFromBits(static_cast<uint64_t>(u.i));
+    // REP_BOX_002 (plans/primitive-boxing-zero.md §6): Dynamic.unsafeValue's boxed root at a primitive type, which
+    // code generation never selects (typed variants). No program reaches this now (the corpus and self-build censuses
+    // count 0); with ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
     return alloc::boxElement(u, kind);
 }
 

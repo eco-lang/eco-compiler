@@ -107,6 +107,7 @@
 #include "kernel/VirtualDomKernelTest.hpp"
 #include "kernel/JsonKernelTest.hpp"
 #include "platform/HeapResetKernelStateTest.hpp"
+#include "platform/ComposeTaggersTest.hpp"
 #include "platform/PlatformServicesTest.hpp"
 #include "platform/PortBytesTest.hpp"
 #include "platform/PortDirectTest.hpp"
@@ -141,6 +142,7 @@
 #include "elm-http/ElmHttpTest.hpp"
 #include "elm-time/ElmTimeTest.hpp"
 #include "TestSuite.hpp"
+#include "../runtime/src/allocator/BoxPolicy.hpp"
 
 using namespace Elm;
 
@@ -696,6 +698,7 @@ static IsolatedSuites buildIsolatedSuites() {
     registerIntArithIsolatedTests(*s.kernelIsolated);
     // The box census's hooks (plans/primitive-boxing-elimination.md step 0).
     registerBoxCensusTests(*s.kernelIsolated);
+    registerComposeTaggersTests(*s.kernelIsolated);
     // List.sortBy and sortWith box no element (plans/primitive-boxing-elimination.md step 1).
     registerListSortKernelTests(*s.kernelIsolated);
     registerTaskEffectManagerTests(*s.kernelIsolated);
@@ -848,6 +851,13 @@ int main(int argc, char* argv[]) {
         struct rlimit noCore = {0, 0};
         ::setrlimit(RLIMIT_CORE, &noCore);
     }
+#endif
+#if ECO_FORBID_PRIMITIVE_BOXES
+    // The unit suites, the isolated unit cases and the hand-written MLIR codegen tests box on purpose (a GC test
+    // uses an ElmInt as a convenient leaf), so boxes are permitted here; an Elm E2E child runs a real program and
+    // never permits one (REP_BOX_002, allocator/BoxPolicy.hpp).
+    eco_primitive_boxes_permitted =
+        !(argc >= 4 && std::string(argv[1]) == eco_test::kChildFlag && std::string(argv[3]) == "elm");
 #endif
     // A spawned test child: run the one test and leave without static
     // destructors (the allocator and runtime singletons), as _exit did after

@@ -397,24 +397,6 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocRegionSlow(OpBuilder &builder) cons
 // Init-at-pointer Functions (for group allocation)
 //===----------------------------------------------------------------------===//
 
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateInitIntAt(OpBuilder &builder) const {
-    // eco_init_int_at(ptr, value: i64) -> hptr
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {PTR_TY, I64_TY});
-    return getOrCreateFunc(builder, "eco_init_int_at", funcTy, /*gcLeaf=*/true);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateInitFloatAt(OpBuilder &builder) const {
-    // eco_init_float_at(ptr, value: f64) -> hptr
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {PTR_TY, F64_TY});
-    return getOrCreateFunc(builder, "eco_init_float_at", funcTy, /*gcLeaf=*/true);
-}
-
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateInitCharAt(OpBuilder &builder) const {
-    // eco_init_char_at(ptr, value: i32 code point) -> hptr
-    auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {PTR_TY, CHAR_TY});
-    return getOrCreateFunc(builder, "eco_init_char_at", funcTy, /*gcLeaf=*/true);
-}
-
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateInitConsAt(OpBuilder &builder) const {
     // eco_init_cons_at(ptr, head: i64, tail: hptr, head_unboxed: i32) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {PTR_TY, I64_TY, HPTR_TY, I32_TY});
@@ -1206,7 +1188,6 @@ void EcoRuntime::materializeAllRuntimeDecls(OpBuilder &b) const {
     getOrCreateAllocRecordSlow(b); getOrCreateAllocCustomSlow(b); getOrCreateAllocStringSlow(b);
     getOrCreateAllocClosureSlow(b); getOrCreateAllocClosureGroupL(b);
     getOrCreateAllocRegionFast(b); getOrCreateAllocRegionSlow(b);
-    getOrCreateInitIntAt(b); getOrCreateInitFloatAt(b); getOrCreateInitCharAt(b);
     getOrCreateInitConsAt(b); getOrCreateInitTuple2At(b); getOrCreateInitTuple3At(b);
     getOrCreateInitRecordAt(b); getOrCreateInitCustomAt(b); getOrCreateInitStringAt(b);
     getOrCreateStoreField(b); getOrCreateStoreFieldI64(b); getOrCreateStoreFieldF64(b);

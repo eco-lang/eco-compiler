@@ -186,9 +186,8 @@ static void* timerTickEvaluator(void* args[]) {
 
     HPointer succeedTask = listNil();
     HPointer posixHP     = listNil();
-    HPointer msgHP       = listNil();
     {
-        Elm::StackRootGuard guard({ &succeedTask, &posixHP, &msgHP });
+        Elm::StackRootGuard guard({ &succeedTask, &posixHP });
         succeedTask = Scheduler::instance().taskSucceed(unit());
         if (!active) {
             return reinterpret_cast<void*>(Export::encode(succeedTask));
@@ -202,13 +201,12 @@ static void* timerTickEvaluator(void* args[]) {
                 std::chrono::system_clock::now().time_since_epoch()).count());
         posixHP = custom(/*ctor=*/0, vals, /*kind_bitmap=*/0b01);
 
-        // Each slot is read afresh on each iteration, since the previous one may have collected.
+        // Each slot is read afresh on each iteration, since the previous one may have collected. The tagger's
+        // message is passed on in its own kind (PLAT_MSG_001).
         for (size_t i = 1; i < rooted.size(); ++i) {
-            uint64_t posixArg = Export::encode(posixHP);
-            uint64_t msgEnc = eco_apply_closure(
-                HPtr::fromBits(Export::encode(rooted[i])), &posixArg, 1).toBits();
-            msgHP = Export::decode(msgEnc);
-            PlatformRuntime::instance().sendToApp(rooted[0], msgHP);
+            const KSlot posixArg = boxedSlot(posixHP);
+            const KSlot msg = callClosureK(rooted[i], &posixArg, 1);
+            PlatformRuntime::instance().sendToApp(rooted[0], msg);
         }
 
         scheduleTimerTick(intervalMs, generation);
@@ -325,31 +323,9 @@ static void* timeOnSelfMsgEvaluator(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-/// The tagger `subMap` builds: given the mapper, the original tagger and a `Posix` in `args[0]` to `args[2]`,
-/// returns `mapper (origTagger posix)`.
-static void* composedTaggerEvaluator(void* args[]) {
-    uint64_t mapperEnc = reinterpret_cast<uint64_t>(args[0]);
-    uint64_t taggerEnc = reinterpret_cast<uint64_t>(args[1]);
-    uint64_t timeEnc = reinterpret_cast<uint64_t>(args[2]);
-
-    // The tagger may allocate and move the mapper, so the mapper is rooted across that call.
-    HPointer mapperHP = Export::decode(mapperEnc);
-    Elm::StackRootGuard mapperRoot(&mapperHP);
-
-    uint64_t msgEnc = eco_apply_closure(HPtr::fromBits(taggerEnc), &timeEnc, 1).toBits();
-
-    HPointer msgHP = Export::decode(msgEnc);
-    Elm::StackRootGuard msgRoot(&msgHP);
-    HPtr mapperCl = HPtr::fromBits(Export::encode(mapperHP));
-    uint64_t msgArg = Export::encode(msgHP);
-    uint64_t resultEnc = eco_apply_closure(mapperCl, &msgArg, 1).toBits();
-
-    return reinterpret_cast<void*>(resultEnc);
-}
-
 /// The manager's `subMap`, given a mapper and a subscription in `args[0]` and `args[1]`. For a `Time.every`
-/// subscription, returns a new one with the same interval whose tagger is `composedTaggerEvaluator` over the
-/// mapper and the original tagger. Returns the subscription unchanged if it is not a heap object or has another
+/// subscription, returns a new one with the same interval whose tagger is `mapper (origTagger posix)`
+/// (`composeTaggers`, in its own kinds). Returns the subscription unchanged if it is not a heap object or has another
 /// constructor.
 ///
 /// The new subscription is built with kind bitmap `0b10`, which makes the interval slot a Float and the tagger
@@ -374,13 +350,8 @@ static void* timeSubMapEvaluator(void* args[]) {
     double interval = sub->values[0].f;
     origTagger = sub->values[1].p;
 
-    HPointer composedTagger = allocClosure(composedTaggerEvaluator, 3);
+    HPointer composedTagger = composeTaggers(mapper, origTagger);
     Elm::StackRootGuard ctRoot(&composedTagger);
-    void* clPtr = Allocator::resolveFast(composedTagger);
-    closureCapture(clPtr, boxed(mapper), true);
-    // Re-resolved in case the first capture allocated and moved the closure.
-    clPtr = Allocator::resolveFast(composedTagger);
-    closureCapture(clPtr, boxed(origTagger), true);
 
     std::vector<Unboxable> values(2);
     values[0].f = interval;

@@ -13,6 +13,7 @@ logs it.
 
 -}
 
+-- BOXES: 0
 -- CHECK: model: Model 1.5
 -- CHECK: model: Model 3.5
 -- CHECK: model: Model 6.5

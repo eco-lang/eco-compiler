@@ -622,12 +622,6 @@ void* eco_gc_alloc_region_slow(size_t total);
 // returns its HPointer. It never allocates. `ptr` must be the start of enough reserved, unused heap storage
 // for the object, such as part of a region from `eco_gc_alloc_region_*`.
 
-// Writes a boxed Int holding `value` at `ptr`.
-HPtr eco_init_int_at(void* ptr, int64_t value);
-// Writes a boxed Float holding `value` at `ptr`.
-HPtr eco_init_float_at(void* ptr, double value);
-// Writes a boxed Char holding `value` at `ptr`.
-HPtr eco_init_char_at(void* ptr, uint32_t value);
 // Writes a cons cell at `ptr`, as `eco_alloc_cons` builds one.
 HPtr eco_init_cons_at(void* ptr, uint64_t head, HPtr tail, uint32_t head_unboxed);
 // Writes a 2-tuple at `ptr`, as `eco_alloc_tuple2` builds one.

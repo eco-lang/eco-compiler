@@ -623,25 +623,11 @@ HPtr Elm_Kernel_VirtualDom_map(HPtr closure, HPtr vnode);
 /// Returns a copy of an `Event` fact with `closure` consed onto its tagger list, so the outermost tagger is first.
 /// Any other fact, or an embedded constant, is returned unchanged.
 HPtr Elm_Kernel_VirtualDom_mapAttribute(HPtr closure, HPtr fact);
-// The `lazy` functions apply `closure` to their arguments at once and return the resulting node: nothing is deferred
-// or memoised.
-
-/// Implements kernel `VirtualDom.lazy`.
-HPtr Elm_Kernel_VirtualDom_lazy(HPtr closure, HPtr arg);
-/// Implements kernel `VirtualDom.lazy2`.
-HPtr Elm_Kernel_VirtualDom_lazy2(HPtr closure, HPtr a, HPtr b);
-/// Implements kernel `VirtualDom.lazy3`.
-HPtr Elm_Kernel_VirtualDom_lazy3(HPtr closure, HPtr a, HPtr b, HPtr c);
-/// Implements kernel `VirtualDom.lazy4`.
-HPtr Elm_Kernel_VirtualDom_lazy4(HPtr closure, HPtr a, HPtr b, HPtr c, HPtr d);
-/// Implements kernel `VirtualDom.lazy5`.
-HPtr Elm_Kernel_VirtualDom_lazy5(HPtr closure, HPtr a, HPtr b, HPtr c, HPtr d, HPtr e);
-/// Implements kernel `VirtualDom.lazy6`.
-HPtr Elm_Kernel_VirtualDom_lazy6(HPtr closure, HPtr a, HPtr b, HPtr c, HPtr d, HPtr e, HPtr f);
-/// Implements kernel `VirtualDom.lazy7`.
-HPtr Elm_Kernel_VirtualDom_lazy7(HPtr closure, HPtr a, HPtr b, HPtr c, HPtr d, HPtr e, HPtr f, HPtr g);
-/// Implements kernel `VirtualDom.lazy8`.
-HPtr Elm_Kernel_VirtualDom_lazy8(HPtr closure, HPtr a, HPtr b, HPtr c, HPtr d, HPtr e, HPtr f, HPtr g, HPtr h);
+/// Implements a saturated `VirtualDom.lazy` ... `lazy8` (plans/primitive-boxing-zero.md §4): applies `thunk`, the
+/// partial application `lazyApplyN f a1 ... an` with only its `()` parameter left, to `()` at once and returns the
+/// node. Nothing is deferred or memoised; the thunk's captures `[f, a1 ... an]`, each in its own kind, are what a
+/// renderer would compare to memoise.
+HPtr Elm_Kernel_VirtualDom_lazyThunk(HPtr thunk);
 /// Implements kernel `VirtualDom.noScript`.
 HPtr Elm_Kernel_VirtualDom_noScript(HPtr tag);
 /// Implements kernel `VirtualDom.noOnOrFormAction`.

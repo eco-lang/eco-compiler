@@ -54,12 +54,16 @@ void unpackSend(HPointer captured, HPointer& router, HPointer& msg) {
     msg = t->b.p;
 }
 
-// The body of a `sendToApp` Task: sends the message to the program, then succeeds with `()`.
+// The body of a `sendToApp` Task: sends the message to the program, then succeeds with `()`. The kernel's ABI is
+// boxed, so the message is converted to the program's message kind (PLAT_MSG_001). Natively this kernel is called
+// by no effect manager: the eco/system managers' Elm `onSelfMsg` bodies that call `Platform.sendToApp` are the JS
+// target's, replaced natively by C++ managers (plans/primitive-boxing-zero.md §6.1).
 HPointer sendToAppBody(HPointer captured) {
     HPointer router;
     HPointer msg;
     unpackSend(captured, router, msg);
-    Elm::Platform::PlatformRuntime::instance().sendToApp(router, msg);
+    auto& runtime = Elm::Platform::PlatformRuntime::instance();
+    runtime.sendToApp(router, Elm::Platform::toKind(Elm::Platform::boxedSlot(msg), runtime.msgKind()));
     return Elm::Platform::Scheduler::instance().taskSucceed(alloc::unit());
 }
 

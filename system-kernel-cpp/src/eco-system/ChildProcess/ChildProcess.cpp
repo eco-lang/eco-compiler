@@ -410,8 +410,7 @@ void completeSpawn(int64_t jobId) {
     HPointer resume = alloc::listNil();
     HPointer task = alloc::listNil();
     HPointer arg = alloc::listNil();
-    HPointer msg = alloc::listNil();
-    Elm::StackRootGuard g({&router, &tagger, &resume, &task, &arg, &msg});
+    Elm::StackRootGuard g({&router, &tagger, &resume, &task, &arg});
     childJobs().erase(jobId);
     cancelTimer(timerToken);
 
@@ -429,8 +428,10 @@ void completeSpawn(int64_t jobId) {
     }
     if (!alloc::isNil(tagger) && !alloc::isConstant(tagger) && !alloc::isNil(router)) {
         arg = alloc::tuple2(alloc::unboxedInt(code), alloc::unboxedInt(sig), 0x5);
-        msg = Scheduler::callClosure1(tagger, arg);
-        PlatformRuntime::instance().sendToApp(router, msg);
+        // The tagger's message, in its own kind (PLAT_MSG_001).
+        const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
+        const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(tagger, &taggerArg, 1);
+        PlatformRuntime::instance().sendToApp(router, msgSlot);
         s.drain();
     }
     if (hold != kNoHold) s.releaseHold(hold);

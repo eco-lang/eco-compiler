@@ -22,6 +22,7 @@
 #include "eco-system/Core/SignalService.hpp"
 
 #include <csignal>
+#include <cstring>
 #include <initializer_list>
 #include <vector>
 
@@ -34,17 +35,21 @@ using namespace SystemManager;
 /// The state of the System manager for one heap, as one `Registry` entry. Used on the eco thread only.
 struct ManagerState {
     uint64_t routerEnc = 0;                       ///< 0 until the first `onEffects`.
-    std::vector<uint64_t> msgs[SUB_CTOR_COUNT];   ///< Encoded msgs of the current subscriptions, per `MySub` tag.
+    /// The msgs of the current subscriptions, per `MySub` tag, each in its own kind: a raw Int, Float or Char
+    /// when the program's message type is one (PLAT_MSG_001), else an encoded HPointer.
+    std::vector<Elm::Platform::KSlot> msgs[SUB_CTOR_COUNT];
     /// Whether the next empty event loop delivers `OnEmptyEventLoop`. Kept in the registry entry, so a heap
     /// reset, which re-creates the entry, arms it again.
     bool emptyLoopArmed = true;
 
-    /// Calls `f` on every encoded word the entry holds, as `Registry` requires.
+    /// Calls `f` on every encoded word the entry holds, as `Registry` requires: the router and each msg of kind
+    /// 0 (a raw msg is not a pointer).
     template <typename F>
     void forEachWord(F&& f) {
         f(routerEnc);
         for (auto& list : msgs)
-            for (auto& w : list) f(w);
+            for (auto& m : list)
+                if (m.kind == 0) f(m.bits);
     }
 };
 
@@ -93,17 +98,22 @@ void discardState(ManagerState&) {
 void deliver(int which) {
     ManagerState& st = state();
     if (st.routerEnc == 0 || st.msgs[which].empty()) return;
-    std::vector<HPointer> msgs;
-    msgs.reserve(st.msgs[which].size());
-    for (uint64_t w : st.msgs[which]) msgs.push_back(dec(w));
+    // A snapshot, since the program may change its subscriptions during delivery. The msgs of kind 0 are rooted as
+    // one range; a raw one is plain data.
+    const std::vector<Elm::Platform::KSlot> msgs = st.msgs[which];
+    std::vector<HPointer> boxedMsgs;
+    for (const auto& m : msgs)
+        if (m.kind == 0) boxedMsgs.push_back(dec(m.bits));
     HPointer router = dec(st.routerEnc);
-    // No allocation since the decode above.
+    // No allocation since the decodes above.
     Elm::StackRootGuard g(&router);
     auto& rs = Allocator::instance().getRootSet();
     size_t saved = rs.stackRangePoint();
-    rs.pushStackRootRange(msgs.data(), msgs.size(), ~0ULL);
-    for (size_t i = 0; i < msgs.size(); ++i) {
-        PlatformRuntime::instance().sendToApp(router, msgs[i]);
+    rs.pushStackRootRange(boxedMsgs.data(), boxedMsgs.size(), ~0ULL);
+    size_t nextBoxed = 0;
+    for (const auto& m : msgs) {
+        const Elm::Platform::KSlot msg = m.kind == 0 ? Elm::Platform::boxedSlot(boxedMsgs[nextBoxed++]) : m;
+        PlatformRuntime::instance().sendToApp(router, msg);
         Scheduler::instance().drain();
     }
     rs.restoreStackRangePoint(saved);
@@ -176,12 +186,17 @@ void* onEffectsEval(void* args[]) {
     Elm::StackRootGuard g(&router, &cmds, &subs);
 
     // Subscriptions: a walk that does not allocate, so the raw pointers stay valid, then the registry update.
-    std::vector<uint64_t> wanted[SUB_CTOR_COUNT];
+    // Each msg in its own kind: `OnEmptyEventLoop msg` holds a raw Int, Float or Char when the program's message
+    // type is one (an erased `type Msg = Tick Int`), so the field's kind is read, never assumed boxed.
+    std::vector<Elm::Platform::KSlot> wanted[SUB_CTOR_COUNT];
     for (alloc::ListCursor c(subs); !c.done(); c.next()) {
         void* obj = Allocator::resolveFast(c.current().p);
         Custom* sub = static_cast<Custom*>(obj);
         if (sub->ctor < SUB_CTOR_COUNT) {
-            wanted[sub->ctor].push_back(enc(sub->values[SUB_MSG_FIELD].p));
+            uint64_t bits;
+            std::memcpy(&bits, &sub->values[SUB_MSG_FIELD], sizeof bits);
+            const auto kind = static_cast<uint8_t>(customSlotKind(sub, SUB_MSG_FIELD));
+            wanted[sub->ctor].push_back(Elm::Platform::KSlot{kind == 3 ? (bits & 0xFFFFFFFFull) : bits, kind});
         }
     }
     {
@@ -231,22 +246,24 @@ void* cmdMapEval(void* args[]) {
 }
 
 /// Evaluates `subMap : (a -> b) -> MySub a -> MySub b`: returns a new subscription with the constructor of
-/// `args[1]` and its msg replaced by the result of calling `args[0]` on it. `args[1]` must be a heap object.
+/// `args[1]` and its msg replaced by the result of calling `args[0]` on it. The msg is read, passed and stored in
+/// its own kind, so a raw Int, Float or Char msg stays raw (PLAT_MSG_001). `args[1]` must be a heap object.
 void* subMapEval(void* args[]) {
     HPointer f = dec(args[0]);
     HPointer sub = dec(args[1]);
-    HPointer msg = alloc::listNil();
-    HPointer mapped = alloc::listNil();
-    Elm::StackRootGuard g({&f, &sub, &msg, &mapped});
+    Elm::StackRootGuard g({&f, &sub});
     uint16_t ctor;
+    Elm::Platform::KSlot msg;
     {
         Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));
         ctor = static_cast<uint16_t>(s->ctor);
-        msg = s->values[SUB_MSG_FIELD].p;
+        std::memcpy(&msg.bits, &s->values[SUB_MSG_FIELD], sizeof msg.bits);
+        msg.kind = static_cast<uint8_t>(customSlotKind(s, SUB_MSG_FIELD));
+        if (msg.kind == 3) msg.bits &= 0xFFFFFFFFull;
     }
-    mapped = Scheduler::callClosure1(f, msg);
-    std::vector<Unboxable> fields{alloc::boxed(mapped)};
-    return reinterpret_cast<void*>(enc(alloc::custom(ctor, fields, 0)));
+    const Elm::Platform::KSlot mapped = Elm::Platform::callClosureK(f, &msg, 1);
+    // `custom1` roots a boxed field across its allocation.
+    return reinterpret_cast<void*>(enc(alloc::custom1(ctor, Elm::Platform::unboxableOf(mapped), mapped.kind)));
 }
 
 } // namespace

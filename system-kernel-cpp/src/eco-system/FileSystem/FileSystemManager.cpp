@@ -109,9 +109,8 @@ void deliver(const WatchEvent& ev) {
     HPointer router = dec(st.routerEnc);
     HPointer str = alloc::listNil();
     HPointer arg = alloc::listNil();
-    HPointer msg = alloc::listNil();
     // Nothing has allocated since the decodes above, so the words are current.
-    Elm::StackRootGuard g({&router, &str, &arg, &msg});
+    Elm::StackRootGuard g({&router, &str, &arg});
     auto& rs = Allocator::instance().getRootSet();
     size_t saved = rs.stackRangePoint();
     rs.pushStackRootRange(taggers.data(), taggers.size(), ~0ULL);
@@ -125,8 +124,12 @@ void deliver(const WatchEvent& ev) {
         } else {
             arg = alloc::tuple2(alloc::unboxedInt(ev.kind), alloc::boxed(alloc::nothing()), 0x1);
         }
-        msg = Scheduler::callClosure1(taggers[i], arg);
-        PlatformRuntime::instance().sendToApp(router, msg);
+        {
+            // The tagger's message, in its own kind (PLAT_MSG_001).
+            const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
+            const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(taggers[i], &taggerArg, 1);
+            PlatformRuntime::instance().sendToApp(router, msgSlot);
+        }
         Scheduler::instance().drain();
     }
     rs.restoreStackRangePoint(saved);
@@ -230,18 +233,6 @@ void* onSelfMsgEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(dec(args[2]))));
 }
 
-// Evaluates the tagger subMap builds, with captures `f` and `old` followed by
-// the event tuple, and returns `f (old event)`.
-void* composedTaggerEval(void* args[]) {
-    HPointer f = dec(args[0]);
-    HPointer old = dec(args[1]);
-    HPointer event = dec(args[2]);
-    HPointer mid = alloc::listNil();
-    Elm::StackRootGuard g({&f, &old, &event, &mid});
-    mid = Scheduler::callClosure1(old, event);
-    HPointer out = Scheduler::callClosure1(f, mid);
-    return reinterpret_cast<void*>(enc(out));
-}
 
 // Evaluates `subMap f sub`, returning a `Watch` with the same path and flag
 // whose tagger applies `f` after the old one. A value that is not a `Watch` is
@@ -261,13 +252,7 @@ void* subMapEval(void* args[]) {
         recursive = s->values[WATCH_RECURSIVE_FIELD].p;
         old = s->values[WATCH_TAGGER_FIELD].p;
     }
-    composed = alloc::allocClosure(&composedTaggerEval, 3);
-    {
-        // Both captures go in before anything else allocates.
-        void* p = Allocator::resolveFast(composed);
-        alloc::closureCapture(p, alloc::boxed(f), true);
-        alloc::closureCapture(p, alloc::boxed(old), true);
-    }
+    composed = Elm::Platform::composeTaggers(f, old);  // f (old x), each in its own kind
     std::vector<Unboxable> fields{alloc::boxed(path), alloc::boxed(recursive), alloc::boxed(composed)};
     return reinterpret_cast<void*>(enc(alloc::custom(CTOR_WATCH, fields, 0)));
 }

@@ -7,6 +7,7 @@ heap layout of the VirtualDom kernel to the `Html.Dom` declaration; on JS it
 pins the twin's calibration of VirtualDom's objects.
 -}
 
+-- BOXES: 0
 -- CHECK: node: Text "hello"
 -- CHECK-NEXT: node: Element - div facts=1 kids=[Text "a", Text "b"]
 -- CHECK-NEXT: node: Element http://www.w3.org/2000/svg svg facts=1 kids=[Element http://www.w3.org/2000/svg use facts=1 kids=[]]

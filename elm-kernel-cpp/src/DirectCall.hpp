@@ -150,6 +150,9 @@ public:
 
     // Returns the raw word `raw` of kind `kind` boxed, as an encoded HPointer; `raw` itself for kind
     // 0. Boxing allocates and may collect.
+    // REP_BOX_002 (plans/primitive-boxing-zero.md §6): a kind-0 callback slot given a raw element, which only an
+    // erased type variable (MONO_029) makes. No program reaches this now (the corpus and self-build censuses count
+    // 0); with ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
     static uint64_t box(uint64_t raw, uint32_t kind) {
         switch (kind) {
             case 0: return raw;

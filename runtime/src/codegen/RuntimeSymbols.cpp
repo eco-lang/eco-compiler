@@ -355,18 +355,6 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
                 llvm::JITSymbolFlags::Exported);
 
         // Init-at-pointer functions (for group allocation).
-        symbolMap[interner("eco_init_int_at")] =
-            llvm::orc::ExecutorSymbolDef(
-                llvm::orc::ExecutorAddr::fromPtr(&eco_init_int_at),
-                llvm::JITSymbolFlags::Exported);
-        symbolMap[interner("eco_init_float_at")] =
-            llvm::orc::ExecutorSymbolDef(
-                llvm::orc::ExecutorAddr::fromPtr(&eco_init_float_at),
-                llvm::JITSymbolFlags::Exported);
-        symbolMap[interner("eco_init_char_at")] =
-            llvm::orc::ExecutorSymbolDef(
-                llvm::orc::ExecutorAddr::fromPtr(&eco_init_char_at),
-                llvm::JITSymbolFlags::Exported);
         symbolMap[interner("eco_init_cons_at")] =
             llvm::orc::ExecutorSymbolDef(
                 llvm::orc::ExecutorAddr::fromPtr(&eco_init_cons_at),
@@ -1078,14 +1066,7 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
         KERNEL_SYM(Elm_Kernel_VirtualDom_on)
         KERNEL_SYM(Elm_Kernel_VirtualDom_map)
         KERNEL_SYM(Elm_Kernel_VirtualDom_mapAttribute)
-        KERNEL_SYM(Elm_Kernel_VirtualDom_lazy)
-        KERNEL_SYM(Elm_Kernel_VirtualDom_lazy2)
-        KERNEL_SYM(Elm_Kernel_VirtualDom_lazy3)
-        KERNEL_SYM(Elm_Kernel_VirtualDom_lazy4)
-        KERNEL_SYM(Elm_Kernel_VirtualDom_lazy5)
-        KERNEL_SYM(Elm_Kernel_VirtualDom_lazy6)
-        KERNEL_SYM(Elm_Kernel_VirtualDom_lazy7)
-        KERNEL_SYM(Elm_Kernel_VirtualDom_lazy8)
+        KERNEL_SYM(Elm_Kernel_VirtualDom_lazyThunk)
         KERNEL_SYM(Elm_Kernel_VirtualDom_noScript)
         KERNEL_SYM(Elm_Kernel_VirtualDom_noOnOrFormAction)
         KERNEL_SYM(Elm_Kernel_VirtualDom_noInnerHtmlOrFormAction)

@@ -31,7 +31,7 @@ import subprocess
 import sys
 
 DEFAULT_HELPERS = (
-    r"^(eco_alloc_(int|float|char)(_fast|_slow)?|eco_init_(int|float|char)_at|eco_box_census_note"
+    r"^(eco_alloc_(int|float|char)(_fast|_slow)?|eco_box_census_note"
     r"|Elm::alloc::(allocInt|allocFloat|allocChar|boxElement)\b.*"
     r"|Elm::DirectCall::box\b.*"
     r"|Elm::(dyn::)?(HeapStore|DirectStore)::box\b.*"

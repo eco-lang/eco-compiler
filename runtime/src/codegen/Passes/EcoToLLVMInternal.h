@@ -953,15 +953,6 @@ struct EcoRuntime {
     // Declares `eco_gc_alloc_region_slow(bytes)`, which may collect.
     mlir::LLVM::LLVMFuncOp getOrCreateAllocRegionSlow(mlir::OpBuilder &builder) const;
 
-    // Declares `eco_init_int_at`, gc-leaf, which initialises an object at an
-    // address already allocated.
-    mlir::LLVM::LLVMFuncOp getOrCreateInitIntAt(mlir::OpBuilder &builder) const;
-    // Declares `eco_init_float_at`, gc-leaf, which initialises an object at an
-    // address already allocated.
-    mlir::LLVM::LLVMFuncOp getOrCreateInitFloatAt(mlir::OpBuilder &builder) const;
-    // Declares `eco_init_char_at`, gc-leaf, which initialises an object at an
-    // address already allocated.
-    mlir::LLVM::LLVMFuncOp getOrCreateInitCharAt(mlir::OpBuilder &builder) const;
     // Declares `eco_init_cons_at`, gc-leaf, which initialises an object at an
     // address already allocated.
     mlir::LLVM::LLVMFuncOp getOrCreateInitConsAt(mlir::OpBuilder &builder) const;

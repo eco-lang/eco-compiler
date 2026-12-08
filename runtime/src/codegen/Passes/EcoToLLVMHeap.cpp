@@ -194,7 +194,7 @@ static Value emitInlinePrimLoad(Value hptr, int64_t offsetBytes, Type primTy,
 //===----------------------------------------------------------------------===//
 
 // Returns the size in bytes, a multiple of 8, of the object `op` allocates, or 0 for an op whose size is not
-// known here, including a box of a Bool. It must agree byte for byte with `getFixedAllocSizeForGrouping` in
+// known here, including every box (a box is never in a group, REP_BOX_002). It must agree byte for byte with `getFixedAllocSizeForGrouping` in
 // EcoGCPrepare.cpp, which sizes the same groups; the two are separate copies.
 static int64_t computeAllocSize(Operation *op) {
     if (auto allocStr = dyn_cast<eco::AllocateStringOp>(op))
@@ -207,12 +207,6 @@ static int64_t computeAllocSize(Operation *op) {
         return static_cast<int64_t>(layout::recordByteSize(recOp.getFieldCount()));
     if (auto customOp = dyn_cast<eco::CustomConstructOp>(op))
         return customOp.getHashSlot() ? 0 : static_cast<int64_t>(layout::customByteSize(customOp.getSize()));
-    if (auto boxOp = dyn_cast<eco::BoxOp>(op)) {
-        Type inputType = boxOp.getValue().getType();
-        if (inputType.isInteger(64) || inputType.isF64() || eco::isEcoCharType(inputType))
-            return 16;
-        return 0;
-    }
     return 0;
 }
 
@@ -225,8 +219,9 @@ static int64_t computeAllocSize(Operation *op) {
  * `!eco.value`.
  *
  * An Int, Float or Char becomes a 16-byte object of tag Int, Float or Char that holds the value in the word
- * after its header. When `inlineAllocEnabled()` the object is allocated inline (HEAP_034) and a Char is stored
- * zero-extended to the whole word; otherwise `eco_alloc_int`, `eco_alloc_float` or `eco_alloc_char` makes it.
+ * after its header, made by `eco_alloc_int`, `eco_alloc_float` or `eco_alloc_char`. It is never allocated
+ * inline, whatever `inlineAllocEnabled()` says, so that every box passes through the runtime's box check and
+ * census (REP_BOX_002).
  * A Bool allocates nothing: it becomes the True or False embedded constant (CGEN_019). Any other operand type
  * fails with an error.
  */
@@ -248,22 +243,6 @@ struct BoxOpLowering : public OpConversionPattern<BoxOp> {
         Value input = adaptor.getValue();
         Type inputType = input.getType();
         Value result;
-
-        if (inlineAllocEnabled() &&
-            (inputType.isInteger(64) || inputType.isF64() ||
-             eco::isEcoCharType(inputType))) {
-            uint64_t tag = inputType.isInteger(64) ? value_enc::TagInt
-                         : inputType.isF64()       ? value_enc::TagFloat
-                                                   : value_enc::TagChar;
-            uint64_t header =
-                value_enc::composeHeader(tag, 0, layout::BoxedPrimSize);
-            Value obj = emitInlineAllocWithHeader(
-                rewriter, loc, runtime, layout::BoxedPrimSize, header);
-            emitFreshFieldStore(rewriter, loc, obj, layout::HeaderSize,
-                                input, inputType);
-            rewriter.replaceOp(op, obj);
-            return success();
-        }
 
         if (inputType.isInteger(64)) {
             result = emitAllocWithSafepoint(
@@ -1445,8 +1424,8 @@ static Value widenToI64ForInit(OpBuilder &builder, Location loc, Value v) {
 // gc-leaf `eco_init_*_at` call, and returns the object's `ptr addrspace(1)`.
 //
 // A record's or custom's fields are not stored here but by `emitFieldStoresForOp`, in the merge block, so that
-// they are emitted once rather than on both paths. `op` must be a box of an Int, Float or Char, an
-// `eco.allocate_string`, or a cons, tuple, record or custom construction; anything else reaches
+// they are emitted once rather than on both paths. `op` must be an `eco.allocate_string`, or a cons, tuple,
+// record or custom construction (a box is never in a group, REP_BOX_002); anything else reaches
 // `llvm_unreachable`.
 static Value emitInitAtPtr(
     OpBuilder &builder, Location loc,
@@ -1456,28 +1435,6 @@ static Value emitInitAtPtr(
     auto *ctx = builder.getContext();
     auto i32Ty = IntegerType::get(ctx, 32);
     auto i64Ty = IntegerType::get(ctx, 64);
-
-    if (auto boxOp = dyn_cast<BoxOp>(op)) {
-        Type inputType = boxOp.getValue().getType();
-        Value input = boxOp.getValue();
-        if (inputType.isInteger(64)) {
-            return LLVM::CallOp::create(builder,
-                loc, runtime.getOrCreateInitIntAt(builder),
-                ValueRange{objPtr, input}).getResult();
-        }
-        if (inputType.isF64()) {
-            return LLVM::CallOp::create(builder,
-                loc, runtime.getOrCreateInitFloatAt(builder),
-                ValueRange{objPtr, input}).getResult();
-        }
-        if (eco::isEcoCharType(inputType)) {
-            // Char is already the i32 code point eco_init_char_at takes.
-            return LLVM::CallOp::create(builder,
-                loc, runtime.getOrCreateInitCharAt(builder),
-                ValueRange{objPtr, input}).getResult();
-        }
-        llvm_unreachable("unsupported BoxOp input type in group");
-    }
 
     if (auto allocStr = dyn_cast<AllocateStringOp>(op)) {
         auto length = LLVM::ConstantOp::create(builder,

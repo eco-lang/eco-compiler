@@ -9,6 +9,7 @@ not checked. The program also logs that the list holds 8 nodes.
 
 -}
 
+-- BOXES: 0
 -- CHECK-DAG: lazy1: [1]
 -- CHECK-DAG: lazy2: [1,2]
 -- CHECK-DAG: lazy3: [1,2,3]

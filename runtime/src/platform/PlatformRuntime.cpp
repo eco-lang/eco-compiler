@@ -72,24 +72,40 @@ static std::string elmStringToStd(void* ptr) {
 // The map closure decides how the functions apply to the leaf value; a
 // manager may apply them, keep them inside its value, or drop them.
 
-// Evaluates an applyTaggers closure: args[0] is the captured taggers list
-// and args[1] the value; returns `applyTaggers(taggers, value)`, encoded.
-static void* applyTaggersEvaluator(void* args[]) {
-    HPointer taggers = decodeHP(reinterpret_cast<uint64_t>(args[0]));
-    HPointer value = decodeHP(reinterpret_cast<uint64_t>(args[1]));
-    HPointer result =
-        PlatformRuntime::instance().applyTaggers(taggers, value);
-    return reinterpret_cast<void*>(encodeHP(result));
+// Returns the first and the last function of the non-empty list `taggers`. Does not allocate.
+static void firstAndLastTagger(HPointer taggers, HPointer& first, HPointer& last) {
+    first = last = listNil();
+    bool any = false;
+    for (alloc::ListCursor c(taggers); !c.done(); c.next()) {
+        if (!any) first = c.current().p;
+        last = c.current().p;
+        any = true;
+    }
 }
 
-// Returns a new closure of one argument that applies `taggers`, innermost
-// first, to it. gatherEffects calls this only for a non-empty list. The
-// result is unrooted; the caller must root it before allocating again.
+// The body of an applyTaggers closure: args[0] is the captured taggers list and args[1] the value, in the first
+// tagger's parameter kind; returns `applyTaggers(taggers, value)` in the last tagger's result kind.
+static KSlot applyTaggersBody(void** args) {
+    HPointer taggers = decodeHP(reinterpret_cast<uint64_t>(args[0]));
+    HPointer first, last;
+    firstAndLastTagger(taggers, first, last);
+    return PlatformRuntime::instance().applyTaggers(taggers, argSlot(args[1], nextParamKind(first)));
+}
+
+// Returns a new closure of one argument that applies `taggers`, innermost first, to it. Its parameter has the first
+// tagger's parameter kind and its result the last tagger's result kind, so a raw Int, Float or Char message crosses
+// it raw (a manager's cmdMap applies it to messages; plans/primitive-boxing-zero.md §3.5). gatherEffects calls this
+// only for a non-empty list. The result is unrooted; the caller must root it before allocating again.
 static HPointer makeApplyTaggersClosure(HPointer taggers) {
+    HPointer first, last;
+    firstAndLastTagger(taggers, first, last);
+    const uint8_t pk = nextParamKind(first);
+    const uint8_t rk = appliedResultKind(last, 1);
     Elm::StackRootGuard guard(&taggers);
-    HPointer cl = allocClosure(applyTaggersEvaluator, 2);
+    HPointer cl = allocClosureK(kindedEvaluator<&applyTaggersBody>(rk), 2, rk);
     if (void* clPtr = Allocator::resolveFast(cl)) {
         closureCapture(clPtr, boxed(taggers), true);
+        alloc::setClosureParamKind(clPtr, 1, pk);
     }
     return cl;
 }
@@ -122,6 +138,7 @@ void PlatformRuntime::syncHeapGeneration() {
     effectsScratch_.clear();
     modelStorage_ = 0;
     modelKind_ = 0;
+    msgKind_ = 0;
     sendToAppClosure_ = 0;
     flagsInit_ = 0;
     flagsType_.store(0xFFFFFFFFu);
@@ -186,7 +203,8 @@ void PlatformRuntime::registerRootScanner() {
                 for (auto& [home, per] : effectsScratch_) {
                     for (auto& cs : per.cmdHPs)
                         if (cs.kind == 0) evacuate(cs.bits);   // a raw Int, Float or Char is not a pointer
-                    for (auto& enc : per.subHPs) evacuate(enc);
+                    for (auto& ss : per.subHPs)
+                        if (ss.kind == 0) evacuate(ss.bits);
                 }
             }
         }, "platform-runtime");
@@ -517,12 +535,12 @@ void PlatformRuntime::gatherEffects(
                 const bool identity = isCmd && miIt != managers_.end() && miIt->second.cmdMapIsIdentity;
                 if (alloc::isNil(taggersLocal) || identity) {
                     if (isCmd) it->second.cmdHPs.push_back(raw);
-                    else it->second.subHPs.push_back(encodeHP(alloc::boxElement(rawValue, valueKind)));
+                    else it->second.subHPs.push_back(raw);
                     continue;
                 }
                 HPointer mapFn = miIt == managers_.end() ? listNil()
                                                           : decodeHP(isCmd ? miIt->second.cmdMap : miIt->second.subMap);
-                HPointer mapped;
+                KSlot mapped;
                 if (alloc::isNil(mapFn) || hpIsConstant(mapFn)) {
                     mapped = applyTaggers(taggersLocal, raw);
                 } else {
@@ -530,18 +548,18 @@ void PlatformRuntime::gatherEffects(
                     HPointer applyFn = makeApplyTaggersClosure(taggersLocal);
                     Elm::StackRootGuard applyGuard(&applyFn);
                     const KSlot mapArgs[2] = {boxedSlot(applyFn), raw};
-                    mapped = callClosureBoxed(mapFn, mapArgs, 2);
+                    mapped = callClosureK(mapFn, mapArgs, 2);
                 }
-                if (isCmd) it->second.cmdHPs.push_back(boxedSlot(mapped));
-                else it->second.subHPs.push_back(encodeHP(mapped));
+                if (isCmd) it->second.cmdHPs.push_back(mapped);
+                else it->second.subHPs.push_back(mapped);
                 continue;
             }
 
-            HPointer effect;
+            KSlot effect;
             if (alloc::isNil(taggersLocal)) {
                 // No Fx_Map above the leaf: the value passes through unchanged,
                 // without calling the manager's map closure.
-                effect = value;
+                effect = boxedSlot(value);
             } else {
                 // Hand the tagger chain to the manager's cmdMap/subMap as a
                 // closure and let the map decide how it applies. A manager
@@ -557,7 +575,7 @@ void PlatformRuntime::gatherEffects(
                 }
 
                 if (alloc::isNil(mapFn) || hpIsConstant(mapFn)) {
-                    effect = applyTaggers(taggersLocal, value);
+                    effect = applyTaggers(taggersLocal, boxedSlot(value));
                 } else {
                     // Root value + mapFn + the taggers chain across the closure
                     // allocation and the map call (both may GC). `custom` is
@@ -565,7 +583,7 @@ void PlatformRuntime::gatherEffects(
                     Elm::StackRootGuard guard({ &mapFn, &value, &taggersLocal });
                     HPointer applyFn = makeApplyTaggersClosure(taggersLocal);
                     Elm::StackRootGuard applyGuard(&applyFn);
-                    effect = Scheduler::callClosure2(mapFn, applyFn, value);
+                    effect = boxedSlot(Scheduler::callClosure2(mapFn, applyFn, value));
                 }
             }
 
@@ -574,9 +592,9 @@ void PlatformRuntime::gatherEffects(
             // mutate the effects map, and encoded entries are evacuated by
             // the external root scanner while dispatchActive_ is set.
             if (isCmd) {
-                it->second.cmdHPs.push_back(boxedSlot(effect));
+                it->second.cmdHPs.push_back(effect);
             } else {
-                it->second.subHPs.push_back(encodeHP(effect));
+                it->second.subHPs.push_back(effect);
             }
         }
         else if (ctor == Fx_Node) {
@@ -605,35 +623,16 @@ void PlatformRuntime::gatherEffects(
     }
 }
 
-HPointer PlatformRuntime::applyTaggers(HPointer taggers, KSlot value) {
-    // `result` and the cursor must survive each call, which runs Elm code that may GC; `value` is used only by the
-    // first call, which roots it if it is boxed.
-    HPointer result = listNil();
-    Elm::StackRootGuard guard(&result);
-    bool first = true;
+KSlot PlatformRuntime::applyTaggers(HPointer taggers, KSlot value) {
+    // `result` and the cursor must survive each call, which runs Elm code that may GC (`result` is rooted while it is
+    // a pointer); each call roots its own boxed argument.
+    KSlot result = value;
     Elm::alloc::RootedListCursor cursor(taggers);
     Elm::Unboxable tagHead;
     u8 tagKind;
     while (cursor.read(tagHead, tagKind)) {
-        const KSlot arg = first ? value : boxedSlot(result);
-        result = callClosureBoxed(tagHead.p, &arg, 1);
-        first = false;
-        cursor.advance();
-    }
-    if (first) return value.kind == 0 ? unboxableOf(value).p : alloc::boxElement(unboxableOf(value), value.kind);
-    return result;
-}
-
-HPointer PlatformRuntime::applyTaggers(HPointer taggers, HPointer value) {
-    HPointer result = value;
-    // result, and the cursor over the list, must survive each callClosure1,
-    // which runs Elm code that may GC.
-    Elm::StackRootGuard guard(&result);
-    Elm::alloc::RootedListCursor cursor(taggers);
-    Elm::Unboxable tagHead;
-    u8 tagKind;
-    while (cursor.read(tagHead, tagKind)) {
-        result = Scheduler::callClosure1(tagHead.p, result);
+        const KSlot arg = result;
+        result = callClosureK(tagHead.p, &arg, 1);
         cursor.advance();
     }
     return result;
@@ -643,7 +642,7 @@ HPointer PlatformRuntime::applyTaggers(HPointer taggers, HPointer value) {
 // Routing
 // ============================================================================
 
-void PlatformRuntime::sendToApp(HPointer router, HPointer msg) {
+void PlatformRuntime::sendToApp(HPointer router, KSlot msg) {
     // Extract sendToApp closure from router
     void* routerPtr = resolveHP(router);
     if (!routerPtr) return;
@@ -651,14 +650,20 @@ void PlatformRuntime::sendToApp(HPointer router, HPointer msg) {
     Custom* routerObj = static_cast<Custom*>(routerPtr);
     HPointer sendToAppFn = routerObj->values[0].p;
 
-    // Call sendToApp(msg)
-    Scheduler::callClosure1(sendToAppFn, msg);
+#if ECO_HEAP_VALIDATE
+    assert(msg.kind == msgKind_ && "sendToApp: a message not in the program's message kind (PLAT_MSG_001)");
+#endif
+    // The message in its own kind: the closure's message slot has the program's message kind (initWorker).
+    (void)callClosureK(sendToAppFn, &msg, 1);
 }
 
-void PlatformRuntime::deliverToApp(HPointer msg) {
+void PlatformRuntime::deliverToApp(KSlot msg) {
     if (sendToAppClosure_ == 0) return;
     HPointer sendToAppFn = decodeHP(sendToAppClosure_);
-    Scheduler::callClosure1(sendToAppFn, msg);
+#if ECO_HEAP_VALIDATE
+    assert(msg.kind == msgKind_ && "deliverToApp: a message not in the program's message kind (PLAT_MSG_001)");
+#endif
+    (void)callClosureK(sendToAppFn, &msg, 1);
 }
 
 HPointer PlatformRuntime::sendToSelf(HPointer router, HPointer msg) {
@@ -754,12 +759,13 @@ void PlatformRuntime::handleSelfMsg(const std::string& home, HPointer msg) {
 // at once, with the model unchanged.
 static void* workerSendToAppEvaluator(void* rawArgs[]) {
     uint64_t implEnc = reinterpret_cast<uint64_t>(rawArgs[0]);
-    uint64_t msgEnc = reinterpret_cast<uint64_t>(rawArgs[1]);
 
     HPointer impl = decodeHP(implEnc);
-    HPointer msg = decodeHP(msgEnc);
 
     auto& runtime = PlatformRuntime::instance();
+    // The message, in the program's message kind: the closure's slot 1 has that kind (initWorker), so a raw Int,
+    // Float or Char message arrives raw (PLAT_MSG_001).
+    const KSlot msg = argSlot(rawArgs[1], runtime.msgKind());
 
     // Access impl fields. impl is a Record with fields in canonical order:
     // For Platform.worker's impl: { init, subscriptions, update }
@@ -774,10 +780,10 @@ static void* workerSendToAppEvaluator(void* rawArgs[]) {
     // subscriptionsFn must survive the update closure; newCmd must survive the subscriptions closure call.
     Elm::StackRootGuard subs_guard(&subscriptionsFn);
 
-    // update msg model -> (newModel, cmd). The model is passed in its own kind (HEAP_045): a raw Int, Float or
-    // Char is not boxed for the call. `msg` is boxed (a message is a custom type or a value a tagger made).
-    // `callClosureK` roots its kind-0 arguments for the call.
-    const KSlot updArgs[2] = {boxedSlot(msg), runtime.model()};
+    // update msg model -> (newModel, cmd). The model and the message are each passed in their own kind (HEAP_045,
+    // PLAT_MSG_001): a raw Int, Float or Char is not boxed for the call. `callClosureK` roots its kind-0 arguments
+    // for the call.
+    const KSlot updArgs[2] = {msg, runtime.model()};
     HPointer pair = callClosureBoxed(updateFn, updArgs, 2);
 
     void* pairPtr = resolveHP(pair);
@@ -887,6 +893,11 @@ HPointer PlatformRuntime::initWorker(HPointer impl) {
     // impl fields in canonical order: init=0, subscriptions=1, update=2
     HPointer initFn = implRec->values[0].p;
 
+    // The program's message kind is the kind of `update`'s message parameter (PLAT_MSG_001): every message that
+    // reaches the router has the program's `Msg` type, the `Cmd.map` and `Sub.map` taggers having run. Read before
+    // anything can deliver one.
+    msgKind_ = nextParamKind(implRec->values[2].p);
+
     HPointer initPair = callClosureBoxed(initFn, &flags, 1);
 
     // Re-read impl from the rooted slot (the call may have moved it).
@@ -925,6 +936,8 @@ HPointer PlatformRuntime::initWorker(HPointer impl) {
     void* clPtr = resolveHP(sendToAppCl);
     if (clPtr) {
         closureCapture(clPtr, boxed(impl), true);  // captured[0] = impl
+        // The message slot has the program's message kind, so a raw Int, Float or Char message is passed raw.
+        alloc::setClosureParamKind(clPtr, 1, msgKind_);
     }
 
     HPointer ports = setupEffects(sendToAppCl);

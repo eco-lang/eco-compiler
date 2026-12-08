@@ -10,7 +10,8 @@
 //
 // Each manager function is an *evaluator*: the body of a closure, `void* (*)(void* args[])`, whose
 // `args` are the closure's captured values followed by its call arguments, each an encoded HPointer
-// word. `eco_register_task_effect_manager` wraps them in closures and hands them to
+// word, except a message or a mapped value, which arrives in its own kind: the continuations below are made
+// with that parameter kind, so an Int, Float or Char is never boxed for them (PLAT_MSG_001). `eco_register_task_effect_manager` wraps them in closures and hands them to
 // `PlatformRuntime::registerManager`, which owns the meaning of each slot of `ManagerInfo`.
 //
 //===----------------------------------------------------------------------===//
@@ -43,14 +44,14 @@ static void* taskInitEvaluator(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-// Evaluates `\value -> sendToApp router value`, with the router captured in `args[0]` and the value in
-// `args[1]`. Passes the value to `PlatformRuntime::sendToApp`, then returns a Task that succeeds with Unit.
+// Evaluates `\value -> sendToApp router value`, with the router captured in `args[0]` and the value, a message,
+// in `args[1]` in the program's message kind (the closure's slot 1 has that kind). Passes the message to
+// `PlatformRuntime::sendToApp`, then returns a Task that succeeds with Unit.
 static void* taskSendToAppEvaluator(void* args[]) {
     uint64_t routerEnc = reinterpret_cast<uint64_t>(args[0]);
-    uint64_t valueEnc = reinterpret_cast<uint64_t>(args[1]);
 
     HPointer router = Export::decode(routerEnc);
-    HPointer value = Export::decode(valueEnc);
+    const KSlot value = argSlot(args[1], PlatformRuntime::instance().msgKind());
 
     PlatformRuntime::instance().sendToApp(router, value);
 
@@ -79,10 +80,12 @@ static void* taskOnEffectsEvaluator(void* args[]) {
     // and the walk below would start from a stale list.
     Elm::StackRootGuard argGuard(&router, &cmds);
 
-    // Two slots: the captured router, then the value the Task succeeds with.
+    // Two slots: the captured router, then the value the Task succeeds with, a message in the program's message
+    // kind, so a raw Int, Float or Char message is passed raw (PLAT_MSG_001).
     HPointer sendToAppCl = allocClosure(taskSendToAppEvaluator, 2);
     void* clPtr = Allocator::resolveFast(sendToAppCl);
     closureCapture(clPtr, boxed(router), true);
+    setClosureParamKind(clPtr, 1, PlatformRuntime::instance().msgKind());
 
     // The commands are gathered first, into rooted slots, so that they can be spawned last first. The walk
     // does not allocate. `taskAndThen` and `rawSpawn` allocate and may collect; `sendToAppCl` and the slots
@@ -125,16 +128,16 @@ static void* taskOnSelfMsgEvaluator(void* args[]) {
 }
 
 // Evaluates `\v -> Task.succeed (f v)`, the continuation `taskCmdMapEvaluator` chains onto a command's
-// Task, with `f` captured in `args[0]` and `v` in `args[1]`. Calls `f` with `v` and returns a Task that
-// succeeds with the result.
+// Task, with `f` captured in `args[0]` and `v` in `args[1]`, in `f`'s parameter kind (the closure's slot 1 has
+// that kind). Calls `f` with `v` in its own kind and returns a Task that succeeds with the result, raw when it is
+// an Int, Float or Char, so neither the inner message nor the mapped one is boxed.
 static void* taskMapContinuationEvaluator(void* args[]) {
-    uint64_t mapperEnc = reinterpret_cast<uint64_t>(args[0]);
-    uint64_t valueEnc = reinterpret_cast<uint64_t>(args[1]);
+    HPointer mapper = Export::decode(reinterpret_cast<uint64_t>(args[0]));
+    const KSlot value = argSlot(args[1], nextParamKind(mapper));
 
-    uint64_t mappedEnc =
-        eco_apply_closure(HPtr::fromBits(mapperEnc), &valueEnc, 1).toBits();
+    const KSlot mapped = callClosureK(mapper, &value, 1);
 
-    HPointer task = Scheduler::instance().taskSucceed(Export::decode(mappedEnc));
+    HPointer task = Scheduler::instance().taskSucceedKind(unboxableOf(mapped), mapped.kind);
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
@@ -156,10 +159,12 @@ static void* taskCmdMapEvaluator(void* args[]) {
     innerTask = cmd->values[0].p;
     // `cmd`/`cmdPtr` are stale-on-GC from here; do not re-use them.
 
+    const uint8_t valueKind = nextParamKind(mapper);
     HPointer continuation = allocClosure(taskMapContinuationEvaluator, 2);
     Elm::StackRootGuard contGuard(&continuation);
     if (void* clPtr = Allocator::resolveFast(continuation)) {
         closureCapture(clPtr, boxed(mapper), true);
+        setClosureParamKind(clPtr, 1, valueKind);
     }
 
     HPointer mappedTask =

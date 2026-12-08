@@ -86,13 +86,14 @@ static void* httpInitEvaluator(void* args[]) {
 ///
 /// This is the `resultToTask` a spawned request is built with, so `args[1]`
 /// is the result of the request's expect, which is already a message of the
-/// app's type: any `Cmd.map` tagger was applied to the expect by `cmdMap`.
+/// app's type: any `Cmd.map` tagger was applied to the expect by `cmdMap`. It
+/// arrives in the program's message kind (the closure's slot 1 has that kind,
+/// `makeSuccessHandler`), so a raw Int, Float or Char message is not boxed.
 static void* httpSuccessHandler(void* args[]) {
     uint64_t routerEnc = reinterpret_cast<uint64_t>(args[0]);
-    uint64_t valueEnc = reinterpret_cast<uint64_t>(args[1]);
 
     HPointer router = Export::decode(routerEnc);
-    HPointer value = Export::decode(valueEnc);
+    const KSlot value = argSlot(args[1], PlatformRuntime::instance().msgKind());
 
     PlatformRuntime::instance().sendToApp(router, value);
 
@@ -101,16 +102,28 @@ static void* httpSuccessHandler(void* args[]) {
 }
 
 /// Returns `Task.succeed (mapper value)`, where `mapper` is `args[0]` and
-/// `value` is `args[1]`. `cmdMap` uses it to map the result of a command that
-/// is a Task.
+/// `value` is `args[1]`, in `mapper`'s parameter kind (the closure's slot 1 has
+/// that kind). `cmdMap` uses it to map the result of a command that is a Task;
+/// the value and the mapped one each stay in their own kind.
 static void* httpMapHandler(void* args[]) {
-    uint64_t mapperEnc = reinterpret_cast<uint64_t>(args[0]);
-    uint64_t valueEnc = reinterpret_cast<uint64_t>(args[1]);
+    HPointer mapper = Export::decode(reinterpret_cast<uint64_t>(args[0]));
+    const KSlot value = argSlot(args[1], nextParamKind(mapper));
 
-    uint64_t mappedEnc = eco_apply_closure(HPtr::fromBits(mapperEnc), &valueEnc, 1).toBits();
+    const KSlot mapped = callClosureK(mapper, &value, 1);
 
-    HPointer task = Scheduler::instance().taskSucceed(Export::decode(mappedEnc));
+    HPointer task = Scheduler::instance().taskSucceedKind(unboxableOf(mapped), mapped.kind);
     return reinterpret_cast<void*>(Export::encode(task));
+}
+
+/// Returns a new `httpSuccessHandler` closure over `router`, whose message
+/// slot has the program's message kind (PLAT_MSG_001). A GC point.
+static HPointer makeSuccessHandler(HPointer router) {
+    Elm::StackRootGuard routerRoot(&router);
+    HPointer successCl = allocClosure(httpSuccessHandler, 2);
+    void* clPtr = Allocator::resolveFast(successCl);
+    closureCapture(clPtr, boxed(router), true);
+    setClosureParamKind(clPtr, 1, PlatformRuntime::instance().msgKind());
+    return successCl;
 }
 
 /// Carries out the commands in `args[1]` and returns `Task.succeed subs`,
@@ -166,10 +179,8 @@ static void* httpOnEffectsEvaluator(void* args[]) {
                 HPointer req = static_cast<Custom*>(cmdPtr)->values[0].p;
                 Elm::StackRootGuard reqRoot(&req);
 
-                HPointer successCl = allocClosure(httpSuccessHandler, 2);
+                HPointer successCl = makeSuccessHandler(router);
                 Elm::StackRootGuard clRoot(&successCl);
-                void* clPtr = Allocator::resolveFast(successCl);
-                closureCapture(clPtr, boxed(router), true);
 
                 // The Request record's `tracker` is a `Maybe String`.
                 // `Nothing` is an embedded constant, and `Just` a Custom whose
@@ -195,10 +206,8 @@ static void* httpOnEffectsEvaluator(void* args[]) {
                 HPointer tracker = static_cast<Custom*>(cmdPtr)->values[0].p;
                 Eco_Http_cancelTracker(Export::encode(tracker));
             } else if (header->tag == Tag_Task) {
-                HPointer successCl = allocClosure(httpSuccessHandler, 2);
+                HPointer successCl = makeSuccessHandler(router);
                 Elm::StackRootGuard clRoot(&successCl);
-                void* clPtr = Allocator::resolveFast(successCl);
-                closureCapture(clPtr, boxed(router), true);
                 HPointer wrappedTask = sched.taskAndThen(successCl, cmdHP);
                 sched.rawSpawn(wrappedTask);
             }
@@ -260,7 +269,8 @@ static void* httpOnSelfMsgEvaluator(void* args[]) {
                 HPointer toMsg = sub->values[1].p;
                 if (trackerToStd(subTracker) == wantTracker) {
                     Elm::StackRootGuard sg(&toMsg);
-                    HPointer msg = sched.callClosure1(toMsg, progress);
+                    const KSlot progressArg = boxedSlot(progress);
+                    const KSlot msg = callClosureK(toMsg, &progressArg, 1);
                     PlatformRuntime::instance().sendToApp(router, msg);
                 }
             }
@@ -329,26 +339,15 @@ static void* httpCmdMapEvaluator(void* args[]) {
         return reinterpret_cast<void*>(Export::encode(origCmd));
     }
 
+    const uint8_t valueKind = nextParamKind(mapper);
     HPointer mapCl = allocClosure(httpMapHandler, 2);
     Elm::StackRootGuard mapClRoot(&mapCl);
     void* clPtr = Allocator::resolveFast(mapCl);
     closureCapture(clPtr, boxed(mapper), true);
+    setClosureParamKind(clPtr, 1, valueKind);
 
     HPointer mappedTask = Scheduler::instance().taskAndThen(mapCl, origCmd);
     return reinterpret_cast<void*>(Export::encode(mappedTask));
-}
-
-/// Returns `func (toMsg progress)`, where `func` is `args[0]`, `toMsg` is
-/// `args[1]` and `progress` is `args[2]`. It is the `toMsg >> func` that
-/// `subMap` builds, with the first two captured.
-static void* httpSubComposeEvaluator(void* args[]) {
-    HPointer func = Export::decode(reinterpret_cast<uint64_t>(args[0]));
-    Elm::StackRootGuard funcRoot(&func);
-    uint64_t progressEnc = reinterpret_cast<uint64_t>(args[2]);
-    uint64_t msgEnc = eco_apply_closure(HPtr::fromBits(reinterpret_cast<uint64_t>(args[1])),
-                                        &progressEnc, 1).toBits();
-    HPtr res = eco_apply_closure(HPtr::fromBits(Export::encode(func)), &msgEnc, 1);
-    return reinterpret_cast<void*>(res.toBits());
 }
 
 /// Returns the subscription `args[1]` with its message mapped by the function
@@ -372,12 +371,9 @@ static void* httpSubMapEvaluator(void* args[]) {
     HPointer toMsg = static_cast<Custom*>(subPtr)->values[1].p;
     Elm::StackRootGuard fieldRoots(&tracker, &toMsg);
 
-    HPointer composed = allocClosure(httpSubComposeEvaluator, 3);
+    // `toMsg >> func`, each in its own kind (`composeTaggers`).
+    HPointer composed = composeTaggers(func, toMsg);
     Elm::StackRootGuard composedRoot(&composed);
-    if (void* clPtr = Allocator::resolveFast(composed)) {
-        closureCapture(clPtr, boxed(func), true);
-        closureCapture(clPtr, boxed(toMsg), true);
-    }
     std::vector<Unboxable> fields(2);
     fields[0].p = tracker;
     fields[1].p = composed;

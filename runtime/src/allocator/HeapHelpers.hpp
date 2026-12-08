@@ -50,6 +50,7 @@
 #include "Allocator.hpp"
 #include "AllocatorCommon.hpp"
 #include "Heap.hpp"
+#include "BoxPolicy.hpp"
 #include "ListKindCheck.hpp"
 #include "P1Census.hpp"
 #include "RootSet.hpp"
@@ -331,6 +332,7 @@ inline void validateNurseryHPtrBits(uint64_t bits) {
 inline HPointer allocInt(i64 value) {
     ElmInt* obj = static_cast<ElmInt*>(
         eco_alloc_with_roots(Tag_Int, sizeof(ElmInt), nullptr, 0, 0));
+    ECO_ASSERT_NO_PRIMITIVE_BOX(Tag_Int);
     if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Int);
     obj->value = value;
     return Allocator::instance().wrap(obj);
@@ -340,6 +342,7 @@ inline HPointer allocInt(i64 value) {
 inline HPointer allocFloat(f64 value) {
     ElmFloat* obj = static_cast<ElmFloat*>(
         eco_alloc_with_roots(Tag_Float, sizeof(ElmFloat), nullptr, 0, 0));
+    ECO_ASSERT_NO_PRIMITIVE_BOX(Tag_Float);
     if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Float);
     obj->value = value;
     return Allocator::instance().wrap(obj);
@@ -350,6 +353,7 @@ inline HPointer allocFloat(f64 value) {
 inline HPointer allocChar(u32 value) {
     ElmChar* obj = static_cast<ElmChar*>(
         eco_alloc_with_roots(Tag_Char, sizeof(ElmChar), nullptr, 0, 0));
+    ECO_ASSERT_NO_PRIMITIVE_BOX(Tag_Char);
     if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Char);
     obj->value = value;
     return Allocator::instance().wrap(obj);
@@ -1880,6 +1884,25 @@ inline HPointer allocClosureK(EvalFunction evaluator, u32 max_values,
 // Allocates a closure as `allocClosureK` does, for an evaluator that returns a boxed value. A GC point.
 inline HPointer allocClosure(EvalFunction evaluator, u32 max_values) {
     return allocClosureK(evaluator, max_values, /*result_kind=*/0);
+}
+
+// Sets the kind of the parameter at `slot` of the closure object `closure`, a slot no argument fills yet, so that
+// a raw Int, Float or Char given there is passed to the evaluator raw instead of boxed
+// (plans/primitive-boxing-zero.md §3.1). A runtime-built closure starts with every parameter boxed
+// (`allocClosureK`); `closureCapture` sets only the bits of the slot it fills, so a kind set here for a later slot
+// stays. `slot` must be at or past `n_values`, below `max_values` and below `CLOSURE_HDR_SLOTS` (20), or this aborts,
+// in every build. `closure` must not yet have survived a collection, as for `closureCapture`. Does not allocate.
+inline void setClosureParamKind(void* closure, u32 slot, u8 kind) {
+    Closure* cl = static_cast<Closure*>(closure);
+    if (slot < cl->n_values || slot >= cl->max_values || slot >= CLOSURE_HDR_SLOTS || kind > 3) {
+        std::fprintf(stderr, "[eco] FATAL: setClosureParamKind: slot %u kind %u of a closure with %u of %u filled\n",
+                     slot, static_cast<unsigned>(kind), cl->n_values, cl->max_values);
+        std::abort();
+    }
+#if P1_CENSUS_COMPILED
+    p1::noteWrite(closure, "setClosureParamKind");
+#endif
+    cl->unboxed = bitmapSetKind(cl->unboxed, slot, static_cast<u64>(kind));
 }
 
 // Appends `value`, of kind `kind`, as the next argument of the closure object `closure` and returns

@@ -8,6 +8,7 @@ text (D16). Cases 14-16 also accept the replacement text of elm/virtual-dom's
 DEV-mode filters, which the JS test runner uses; native follows PROD (D10).
 -}
 
+-- BOXES: 0
 -- CHECK: 1: a&lt;b&gt;&amp;&quot;&#039;
 -- CHECK-NEXT: 1 ref: a&lt;b&gt;&amp;&quot;&#039;
 -- CHECK: 2: <div></div>

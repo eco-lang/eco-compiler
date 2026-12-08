@@ -215,6 +215,7 @@ add_executable(test
         platform/SpawnTest.cpp
         platform/SchedulerPidTest.cpp
         platform/HeapResetKernelStateTest.cpp
+        platform/ComposeTaggersTest.cpp
         platform/TaskBindingTest.cpp
         platform/PortBytesTest.cpp
         platform/PortDirectTest.cpp

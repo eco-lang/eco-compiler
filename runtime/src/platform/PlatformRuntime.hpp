@@ -136,9 +136,11 @@ public:
     // bags. The outermost call dispatches queued batches in order until the queue is empty, and returns then.
     void enqueueEffects(HPointer cmdBag, HPointer subBag);
 
-    // Calls the sendToApp closure held in field 0 of `router` with `msg`. The closure `initWorker` builds runs
-    // the program's update for `msg` before returning. Does nothing if `router` is not a heap object.
-    void sendToApp(HPointer router, HPointer msg);
+    // Calls the sendToApp closure held in field 0 of `router` with `msg`, in its own kind: a message of the
+    // program's `Msg` type, raw when that type is an Int, Float or Char (PLAT_MSG_001; an erased wrapper such as
+    // `type Msg = Got Int` is one). The closure `initWorker` builds runs the program's update for `msg` before
+    // returning. Does nothing if `router` is not a heap object. May collect; `msg` of kind 0 is rooted for the call.
+    void sendToApp(HPointer router, KSlot msg);
 
     // Puts `msg` in the mailbox of the self-process whose id `router` holds, now rather than when the
     // returned Task is run, and returns a Task that succeeds with `()`.
@@ -148,14 +150,16 @@ public:
 
     // Calls the sendToApp closure given to `setupEffects` with `msg`, as `sendToApp` does. Does nothing before
     // `setupEffects` has been called.
-    void deliverToApp(HPointer msg);
+    void deliverToApp(KSlot msg);
 
-    // Applies each function in the list `taggers` to `value` in turn, first element first, and returns the
-    // result. Each function is Elm code, so this may collect.
-    HPointer applyTaggers(HPointer taggers, HPointer value);
-    // As above for a value in its own kind: the first tagger is given it as it is (a tagger whose slot is boxed
-    // boxes it, its ABI). Returns the last tagger's result, boxed.
-    HPointer applyTaggers(HPointer taggers, KSlot value);
+    // Applies each function in the list `taggers` to `value` in turn, first element first, each given the previous
+    // result in its own kind (`callClosureK`), and returns the last result in the last tagger's result kind; with no
+    // taggers, `value` itself. Each function is Elm code, so this may collect.
+    KSlot applyTaggers(HPointer taggers, KSlot value);
+
+    // Returns the kind of the program's message type, read from `update`'s closure by `initWorker`: 1, 2 or 3 for an
+    // Int, Float or Char message (an erased one-field wrapper of one, or the type itself), else 0 (PLAT_MSG_001).
+    uint8_t msgKind() const { return msgKind_; }
 
     // Runs the `Platform.worker` program whose record of `init`, `subscriptions` and `update` is `impl`, and
     // returns the Empty constant when the event loop returns.
@@ -244,7 +248,7 @@ private:
     using EffSlot = KSlot;
     struct PerManagerEffects {
         std::vector<EffSlot> cmdHPs;
-        std::vector<uint64_t> subHPs;
+        std::vector<EffSlot> subHPs;
     };
 
     // Walks `bag` and appends each leaf's value to the entry in `effects` for the leaf's home, in the
@@ -308,6 +312,7 @@ private:
     // Char. Not a value root (HEAP_045).
     uint64_t modelStorage_ = 0;
     uint8_t modelKind_ = 0;
+    uint8_t msgKind_ = 0;  // see msgKind()
 
     uint64_t sendToAppClosure_ = 0;  // 0 until `setupEffects` is called.
 

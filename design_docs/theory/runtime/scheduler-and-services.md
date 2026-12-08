@@ -141,7 +141,7 @@ Starting a headless program (`initWorker`) runs these steps in order:
 
 1. Make the flags: copy the host's flags value into the heap, or, for a system-library program, call the flags initializer the preamble registered.
 2. Call the program's init, and root the model.
-3. Build the closure that delivers a message to the program. It runs update, then subscriptions, then queues the resulting effects.
+3. Build the closure that delivers a message to the program. It runs update, then subscriptions, then queues the resulting effects. A message is a slot, a word plus a kind: a program whose message type is an Int, Float or Char (the type itself, or a one-field wrapper the compiler erases) gets it raw, from the tagger that made it through every manager's delivery to update, with no box (PLAT_MSG_001). The kind is read from update's own closure here, and every runtime closure that receives a message, or a value a `Cmd.map` maps, is made with that parameter kind. A manager composes a mapped tagger with `composeTaggers`, whose parameter and result keep the inner and outer taggers' kinds.
 4. Set up every manager.
 5. Dispatch the initial effects.
 6. Tell the host the program is ready, and enter the event loop.

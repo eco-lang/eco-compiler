@@ -704,6 +704,9 @@ static HPtr foldImpl(HPtr closure, HPtr acc, HPtr array, bool forward) {
                 } else {
                     // Boxing allocates; a boxed accumulator is kept current in the rooted accHP.
                     Unboxable u = static_cast<ElmArray*>(Allocator::resolveFast(srcHP))->elements[idx];
+                    // REP_BOX_002 (plans/primitive-boxing-zero.md §6): a kind-0 callback slot given a raw element. No
+                    // program reaches this now (the corpus and self-build censuses count 0); with
+                    // ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
                     elem = Export::encode(alloc::boxElement(u, srcKind));
                 }
                 uint64_t args[2] = { elem, ak == 0 ? Export::encode(accHP) : a };
@@ -766,6 +769,9 @@ static HPtr foldImpl(HPtr closure, HPtr acc, HPtr array, bool forward) {
         case 2: std::memcpy(&u.f, &accBits, sizeof(double)); break;
         default: u = alloc::unboxedChar(static_cast<u32>(accBits)); break;
     }
+    // REP_BOX_002 (plans/primitive-boxing-zero.md §6): the boxed root of a fold whose accumulator is raw, used where
+    // no typed variant was selected. No program reaches this now (the corpus and self-build censuses count 0); with
+    // ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
     HPointer boxed = alloc::boxElement(u, accKind);
     return HPtr::fromBits(Export::encode(boxed));
 }
@@ -962,6 +968,9 @@ HPtr Elm_Kernel_JsArray_unsafeGet_Int(int64_t idx, HPtr array) {
 
     uint32_t kind = arr->header.unboxed & 0x3;
     if (kind != 0) {
+        // REP_BOX_002 (plans/primitive-boxing-zero.md §6): a primitive array read through this kernel, which code
+        // generation replaces by an inline span load (ArraySpan). No program reaches this now (the corpus and self-
+        // build censuses count 0); with ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
         return HPtr::fromBits(Export::encode(alloc::boxElement(val, kind)));
     } else {
         return HPtr::fromBits(Export::encode(val.p));

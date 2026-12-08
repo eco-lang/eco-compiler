@@ -2,7 +2,8 @@
 # box-census-selfbuild.sh LABEL [ENV=VAL ...]
 #
 # The box census of the self-build (plans/primitive-boxing-elimination.md step 0): lowers the compiler's MLIR with
-# ECO_INLINE_ALLOC=0 (so that compiled code's boxes reach the runtime's census) into a census binary, runs that
+# ECO_INLINE_ALLOC=0 into a census binary (no longer required: since plans/primitive-boxing-zero.md §5 a primitive
+# box always calls the runtime, so the census sees compiled boxes either way; kept so runs compare), runs that
 # binary on the self-build workload (the compiler compiling itself, cold project cache, in a fresh project under
 # the output directory so the bootstrap's own eco-stuff is untouched) with ECO_BOX_CENSUS_OUT set, and prints the
 # scripts/box-census.py report. Output in build/box-census/LABEL/.

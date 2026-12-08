@@ -6,6 +6,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "SnapshotStore.hpp"
+#include "BoxPolicy.hpp"
 
 #include "Allocator.hpp"
 #include "RuntimeExports.h"
@@ -381,6 +382,7 @@ HPointer SnapshotStore::shrinkBytes(HPointer b, size_t n) {
 }
 
 HPointer SnapshotStore::box(Unboxable v, u8 kind) {
+    if ((kind & 3) != 0) ECO_ASSERT_NO_PRIMITIVE_BOX((kind & 3) == 1 ? Tag_Int : (kind & 3) == 2 ? Tag_Float : Tag_Char);
     // The box census counts snapshot boxes made on the eco thread only: its counters are the mutator's (HEAP_007).
     if ((kind & 3) != 0 && __builtin_expect(eco_box_census_on, 0) &&
         Allocator::instance().getCurrentThreadHeap() != nullptr)
