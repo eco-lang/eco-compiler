@@ -8,6 +8,7 @@ type id, which the host reads with `eco_value_dynamic` and builds with
 
 -}
 
+-- SKIP-JS: Dynamic is native-only on ports; the JavaScript backend rejects it as a port payload
 -- CHECK: PortDynamicEchoTest int: Ok 42
 -- CHECK: PortDynamicEchoTest string as int: Err "wrong type"
 -- CHECK: PortDynamicEchoTest string: Ok "hello"

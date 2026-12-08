@@ -69,7 +69,9 @@ void gatherList(HPointer list, Elm::alloc::RootedSlots& slots) {
     Elm::Unboxable head;
     u8 kind;
     while (cursor.read(head, kind)) {
-        slots.push(head.p);
+        // An unboxed Int, Float or Char element (an outgoing port's payload, HEAP_046) is boxed again: the
+        // slots hold boxed values. Boxing may collect; the cursor and the slots are rooted.
+        slots.push(kind == 0 ? head.p : Elm::alloc::boxElement(head, kind));
         cursor.advance();
     }
 }
@@ -134,7 +136,7 @@ void* portOnSelfMsgEvaluator(void* args[]) {
 // Slot layout (1 capture + 4 call args):
 //   args[0] = the port's handle (captured unboxed Int)
 //   args[1] = router (unused)
-//   args[2] = cmdList: each element is a payload, boxed
+//   args[2] = cmdList: each element is a payload, an Int, Float or Char unboxed with its kind (HEAP_046)
 //   args[3] = subList (unused; outgoing ports have no subscriptions)
 //   args[4] = state
 void* portOutgoingOnEffectsEvaluator(void* args[]) {

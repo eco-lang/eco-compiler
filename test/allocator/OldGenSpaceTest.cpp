@@ -289,8 +289,11 @@ Testing::TestCase testSizeClassCorrectness("Size class and class-to-size are con
             RC_ASSERT(class_size >= aligned_size);
             RC_ASSERT(class_size == aligned_size);  // Should be exact for small sizes.
         } else {
-            // Large objects should get the sentinel value.
-            RC_ASSERT(cls == NUM_SIZE_CLASSES);
+            // Above the small classes a size gets the first medium class whose cells hold it (MEDIUM_CLASS_BASE,
+            // doubling); 512 is within the first. The sentinel NUM_SIZE_CLASSES is only for sizes no class holds.
+            RC_ASSERT(cls >= NUM_SMALL_CLASSES);
+            RC_ASSERT(cls < NUM_SIZE_CLASSES);
+            RC_ASSERT(OldGenSpaceTestAccess::classToSize(cls) >= ((size + 7) & ~size_t(7)));
         }
     });
 });

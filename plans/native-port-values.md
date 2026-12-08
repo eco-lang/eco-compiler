@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-08
-remaining: "steps 0-9 implemented (step 9 on the user's go, 2026-12-08); owed on the user's go: the full gate (JIT E2E, bootstrap, elm-tests, stress) and the ECO_HEAP_VALIDATE gate (build-validate unit + E2E + GC-pressure stress, incl. the step-8 and step-9 tests); decision 10's JS conventions not yet confirmed with the user; Windows: the transition frame and the embedding library's eco_flags_type are uncompiled/unverified there; the Docker smoke stage was edited but not run"
+remaining: "steps 0-9 implemented; full gate and ECO_HEAP_VALIDATE gate GREEN 2026-12-08 (after three fixes, see the gate record); decision 10's JS conventions not yet confirmed with the user; Windows: the transition frame and the embedding library's eco_flags_type are uncompiled/unverified there; the Docker smoke stage was edited but not run"
 ---
 
 # Native port values: typed values over ports and flags, JSON text retired
@@ -1994,6 +1994,32 @@ Everything but `share` matches step 8 (the blob's echo, rebuild and direct round
 The 64 MiB blob in `share` costs nothing per round: the host lends it once, and every round's retain and delivery
 share that buffer. The 2,467 µs is the host's 64 MiB seed fill, inside the timed region, over 20 rounds: 220
 rounds take the same 60 ms in total (`echo`: 289 ms for 20 rounds, 2,488 ms for 220, 11 ms per round).
+
+### Gates (2026-12-08)
+
+Full gate (wipe, `full`, elm-tests, bootstrap, `run-aot-e2e`, `run-js-e2e`, kernel overrides, `stress`) and the
+ECO_HEAP_VALIDATE gate (build-validate build, `check`, `stress`), on the user's go. Green after these fixes, each
+re-gated:
+- **Static TLS over budget** (`check-static-tls.sh`: 1,232 B of 1,024, 1,405 in build-validate): the per-thread
+  scratch the JSON plan (plans/json-value-native-representation.md) put in function-local `thread_local`s in
+  JsonExports.cpp (`JsonScratch`) and JsonMapping.cpp (the sentinel cache) moved to the heap behind one
+  `thread_local` pointer each; licence re-audit rows for the 33 JSON kernels pinned to JsonExports.cpp. Now 814 B
+  and 987 B. This plan's own thread-locals add about 37 B.
+- **HEAP_046 in the effect dispatch** (validate only, G1 at PlatformRuntime.cpp `listFromEncoded`): since step 4 an
+  outgoing port's Fx_Leaf value is the payload, so an Int, Float or Char port put boxed primitives in the cmd list
+  handed to onEffects (6 E2E tests aborted: PortEcho, PortEchoInt, PortEchoFloat, PortCharEcho, CmdBatchOrder,
+  PortBytesLent). The list now stores them unboxed with their kind (`arrayKindOf`, `convertToKind`,
+  `listFromUnboxables`) and PortRuntime's `gatherList` boxes them again. PORT_002 amended.
+- **PortDynamicEchoTest** (step 7) ran in the JS E2E, where Dynamic is no port payload: `-- SKIP-JS`. The
+  `run-js-e2e` target exits 0 with a failed test, so only the log showed it.
+Also found and fixed: a stale per-project cache (`examples/cpp-ports/eco-stuff`, from before `typedGraphFormatVersion`
+8) failed `eco-system-examples` as "CORRUPT CACHE" (the gate's wipe now clears `examples/*/eco-stuff`); and the
+pre-existing flaky property "Size class and class-to-size are consistent" (OldGenSpaceTest.cpp), which expected no
+class above 256 B although medium classes exist, failed when RapidCheck drew 257; the test now expects a medium class.
+Final counts: unit + JIT E2E 3,374/3,374, AOT 1,608 (10 skipped), JS eco-system 277 (15 skipped), elm-conformance
+69, elm-tests 22,511, overrides 31, stress 115, bootstrap green, build-validate unit + E2E 3,375/3,375 and stress
+115/115 with no `[heap-validate]` line but the validators' 6 negative controls, Node addon, driver CLI and MAX smoke
+all passed.
 
 ## Constraints and limits
 

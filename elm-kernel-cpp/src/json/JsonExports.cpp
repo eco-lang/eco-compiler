@@ -658,6 +658,23 @@ struct ParseInput {
     }
 };
 
+// The JSON kernels' scratch, kept per thread, on the heap behind one thread_local pointer: a program loaded as a
+// shared library has little static TLS (test/scripts/check-static-tls.sh), and these objects take hundreds of bytes.
+struct JsonScratch {
+    ParseInput parseInput;   // parseElmString
+    ParseInput tapeInput;    // tapeOfElmString
+    std::vector<uint64_t> keys, values, index;                 // finishObjectBuilder
+    std::vector<uint32_t> ids, idFirst, keyFrom, valueFrom;    // finishObjectBuilder
+    std::unordered_map<uint32_t, std::string> unencodable;     // unencodablePart
+    std::string encodeOut;                                     // Elm_Kernel_Json_encode
+};
+
+JsonScratch& scratch() {
+    static thread_local std::unique_ptr<JsonScratch> s;
+    if (!s) s = std::make_unique<JsonScratch>();
+    return *s;
+}
+
 }  // namespace
 
 // Appends to `names` the words of the field names the decoder `decoder` reads, through its static tree
@@ -706,7 +723,7 @@ static void collectFieldNames(HPointer decoder, std::vector<uint64_t>& names) {
 // `error`. A GC point.
 static bool parseElmString(uint64_t strBits, HPointer& out, std::string& error,
                            const std::vector<uint64_t>& seeds = {}) {
-    static thread_local ParseInput input;
+    ParseInput& input = scratch().parseInput;
     input.load(strBits);
     HeapSink sink;
     for (uint64_t name : seeds) sink.seed(hpFromBits(name));
@@ -772,8 +789,14 @@ static bool isProtoKey(uint64_t bits) {
 // one, as JSON.parse does). A GC point.
 static HPointer finishObjectBuilder(HPointer b) {
     // Scratch kept per thread (this never re-enters itself: it calls no Elm code).
-    static thread_local std::vector<uint64_t> keys, values, index;
-    static thread_local std::vector<uint32_t> ids, idFirst, keyFrom, valueFrom;
+    JsonScratch& sc = scratch();
+    std::vector<uint64_t>& keys = sc.keys;
+    std::vector<uint64_t>& values = sc.values;
+    std::vector<uint64_t>& index = sc.index;
+    std::vector<uint32_t>& ids = sc.ids;
+    std::vector<uint32_t>& idFirst = sc.idFirst;
+    std::vector<uint32_t>& keyFrom = sc.keyFrom;
+    std::vector<uint32_t>& valueFrom = sc.valueFrom;
     keys.clear();
     values.clear();
     for (const Custom* c = static_cast<const Custom*>(Allocator::resolveFast(b)); c->ctor == json::kEncObjectCell;
@@ -1211,7 +1234,7 @@ bool isPrimType(uint32_t type, EcoPrimKind k) {
 // The text of the first part of the type `type` that has no JSON (a function, a kernel type, Dynamic,
 // Witness, Type, Bytes), or "" when every part has one (decision O4). Kept per thread.
 std::string unencodablePart(uint32_t type) {
-    static thread_local std::unordered_map<uint32_t, std::string> cache;
+    std::unordered_map<uint32_t, std::string>& cache = scratch().unencodable;
     if (auto it = cache.find(type); it != cache.end()) return it->second;
     std::vector<uint32_t> todo{type};
     std::vector<uint32_t> seen;
@@ -2627,7 +2650,7 @@ static uint64_t rewrapEscapingResult(uint64_t result) {
 // Parses the Elm String word `strBits` into the tape `doc`, as `parseElmString` parses it into a Value. Returns
 // false with the parser's message in `error`. Does not allocate on the Elm heap.
 static bool tapeOfElmString(uint64_t strBits, JsonTape::Document& doc, std::string& error) {
-    static thread_local ParseInput input;
+    ParseInput& input = scratch().tapeInput;
     input.load(strBits);
     doc.nodes.clear();
     JsonTape::Document::Builder b{doc};
@@ -2694,7 +2717,7 @@ HPtr Elm_Kernel_Json_runOnString(HPtr decoder, HPtr jsonString) {
 // exception leaves this export: one that would, such as `std::bad_alloc`, ends the process with a
 // message instead of unwinding through compiled code.
 HPtr Elm_Kernel_Json_encode(int64_t indent, HPtr value) {
-    static thread_local std::string out;
+    std::string& out = scratch().encodeOut;
     out.clear();
     try {
         JsonWrite::write(value.toBits(), static_cast<int>(std::clamp<int64_t>(indent, 0, 10)), out);

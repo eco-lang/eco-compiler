@@ -344,13 +344,20 @@ void PlatformRuntime::enqueueEffects(HPointer cmdBag, HPointer subBag) {
 }
 
 // Returns the Elm list of the encoded HPointers in `encoded`, in order. A GC
-// point. listFromPointers roots its own copy; `encoded` is expected to be
-// scanned too (effectsScratch_ during a dispatch), so both stay current.
+// point. The elements are copied into a rooted sequence first; `encoded` is
+// expected to be scanned too (effectsScratch_ during a dispatch), so both stay
+// current. A boxed Int, Float or Char (an outgoing port's payload, PORT_002) is
+// stored unboxed with its kind, as a list of it must be (HEAP_046); the port
+// manager's reader boxes it again (PortRuntime.cpp gatherList).
 static HPointer listFromEncoded(const std::vector<uint64_t>& encoded) {
-    std::vector<HPointer> decoded;
-    decoded.reserve(encoded.size());
-    for (uint64_t e : encoded) decoded.push_back(decodeHP(e));
-    return alloc::listFromPointers(decoded);
+    alloc::RootedElems elems(encoded.size());
+    for (uint64_t e : encoded) {
+        Unboxable v;
+        v.p = decodeHP(e);
+        const u8 kind = alloc::arrayKindOf(v, 0);
+        elems.push(alloc::convertToKind(v, 0, kind), kind);
+    }
+    return alloc::listFromUnboxables(elems);
 }
 
 void PlatformRuntime::dispatchEffects() {

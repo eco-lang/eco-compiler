@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -244,9 +245,12 @@ Node scalarString(const Str& s) {
     return n;
 }
 
-// The text of the sentinel for the type `id`, kept for the life of the thread so a node may point at it.
+// The text of the sentinel for the type `id`, kept for the life of the thread so a node may point at it. The cache
+// is on the heap behind a thread_local pointer, to keep static TLS small (test/scripts/check-static-tls.sh).
 const char* sentinelText(uint32_t id) {
-    static thread_local std::unordered_map<uint32_t, std::string> cache;
+    static thread_local std::unique_ptr<std::unordered_map<uint32_t, std::string>> cachePtr;
+    if (!cachePtr) cachePtr = std::make_unique<std::unordered_map<uint32_t, std::string>>();
+    std::unordered_map<uint32_t, std::string>& cache = *cachePtr;
     auto it = cache.find(id);
     if (it == cache.end()) {
         std::string t = "Json.Auto cannot encode ";
