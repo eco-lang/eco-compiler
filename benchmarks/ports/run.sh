@@ -5,7 +5,8 @@
 #
 # Compiles src/PortBench.elm with the Stage 1 compiler and lowers it with eco-boot-native, as
 # test/embed/run-node-addon-tests.sh does, links <host.cpp> against it, then runs every workload once
-# in each mode (MODES, default "echo rebuild"; host_values.cpp also takes "direct"). One process per workload.
+# in each mode (MODES, default "echo rebuild"; host_values.cpp also takes "direct" and "share"). One process per
+# workload.
 # Prints one result line per run.
 set -eu
 ROOT=/work

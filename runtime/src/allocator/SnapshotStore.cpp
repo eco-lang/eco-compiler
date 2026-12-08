@@ -9,6 +9,7 @@
 
 #include "Allocator.hpp"
 #include "ElmCoreContainers.hpp"
+#include "ExternalBody.hpp"
 #include "HeapHelpers.hpp"
 
 #include <algorithm>
@@ -38,6 +39,14 @@ Snapshot* SnapshotStore::release() {
 void* SnapshotStore::alloc(size_t bytes) {
     if (failed_) return nullptr;
     void* p = writer_->allocate(bytes);
+    if (p == nullptr) failed_ = true;
+    return p;
+}
+
+void* SnapshotStore::bodyMemory(size_t bytes) {
+    if (failed_) return nullptr;
+    // A body of kOwnChunkMin or more gets a chunk of its own, which materialize hands over instead of copying.
+    void* p = bytes >= SnapshotSpace::kOwnChunkMin ? ownBody(snap_, bytes) : writer_->allocate(bytes);
     if (p == nullptr) failed_ = true;
     return p;
 }
@@ -255,7 +264,7 @@ HPointer SnapshotStore::stringUtf16(const u16* units, size_t n) {
     if (total >= Allocator::instance().getLargeObjectThreshold()) {
         LargeStringHeader* h = object<LargeStringHeader>(Tag_LargeStringHeader, sizeof(LargeStringHeader));
         if (!h) return hpFromBits(0);
-        void* body = alloc((n * sizeof(u16) + 7) & ~size_t(7));
+        void* body = bodyMemory((n * sizeof(u16) + 7) & ~size_t(7));
         if (!body) return hpFromBits(0);
         std::memcpy(body, units, n * sizeof(u16));
         h->header.size = static_cast<u32>(n);
@@ -312,7 +321,7 @@ HPointer SnapshotStore::bytes(size_t n, u8** out) {
     if (total >= Allocator::instance().getLargeObjectThreshold()) {
         LargeByteHeader* h = object<LargeByteHeader>(Tag_LargeByteHeader, sizeof(LargeByteHeader));
         if (!h) return hpFromBits(0);
-        void* body = alloc((n + 7) & ~size_t(7));
+        void* body = bodyMemory((n + 7) & ~size_t(7));
         if (!body) return hpFromBits(0);
         h->header.size = static_cast<u32>(n);
         h->body = word(body);
@@ -324,6 +333,43 @@ HPointer SnapshotStore::bytes(size_t n, u8** out) {
     buf->header.size = static_cast<u32>(n);
     *out = buf->bytes;
     return word(buf);
+}
+
+HPointer SnapshotStore::lent(bool isString, ext::Buffer* buf, size_t n) {
+    const size_t total = isString ? flatStringByteSize(n, sizeof(u16)) : (sizeof(ByteBuffer) + n + 7) & ~size_t(7);
+    if (n == 0 || total < Allocator::instance().getLargeObjectThreshold()) {
+        // Small: copied, and the lend is over.
+        HPointer v;
+        if (isString) {
+            v = stringUtf16(static_cast<const u16*>(buf->data), n);
+        } else {
+            u8* to = nullptr;
+            v = bytes(n, &to);
+            if (to) std::memcpy(to, buf->data, n);
+        }
+        if (failed_) ext::disarm(buf);
+        ext::unref(buf);
+        return v;
+    }
+    void* obj = isString ? static_cast<void*>(object<LargeStringHeader>(Tag_LargeStringHeader, sizeof(LargeStringHeader)))
+                         : static_cast<void*>(object<LargeByteHeader>(Tag_LargeByteHeader, sizeof(LargeByteHeader)));
+    ExternalBodyEntry* e = obj == nullptr ? nullptr : externalEntry(snap_, *writer_, buf, buf->data);
+    if (e == nullptr) {
+        failed_ = true;
+        ext::disarm(buf);
+        ext::unref(buf);
+        return hpFromBits(0);
+    }
+    Header* h = static_cast<Header*>(obj);
+    h->size = static_cast<u32>(n);
+    h->refcount |= kLargeExternalFlag;
+    const HPointer bodyHp = word(e);
+    if (isString) {
+        reinterpret_cast<LargeStringHeader*>(h)->body = bodyHp;
+    } else {
+        reinterpret_cast<LargeByteHeader*>(h)->body = bodyHp;
+    }
+    return word(h);
 }
 
 HPointer SnapshotStore::shrinkBytes(HPointer b, size_t n) {

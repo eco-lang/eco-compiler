@@ -198,6 +198,16 @@ ECO_API_LINKAGE int eco_put_bytes(eco_builder* b, const uint8_t* d, size_t n) {
     ECO_B(b);
     return Elm::embedapi::putBytes(b, d, n);
 }
+ECO_API_LINKAGE int eco_put_bytes_lent(eco_builder* b, const uint8_t* d, size_t n, eco_port_release release,
+                                       void* ctx) {
+    ECO_B(b);
+    return Elm::embedapi::putBytesLent(b, d, n, release, ctx);
+}
+ECO_API_LINKAGE int eco_put_string_utf16_lent(eco_builder* b, const uint16_t* u, size_t n, eco_port_release release,
+                                              void* ctx) {
+    ECO_B(b);
+    return Elm::embedapi::putStringUtf16Lent(b, u, n, release, ctx);
+}
 ECO_API_LINKAGE int eco_put_bytes_fill(eco_builder* b, size_t cap, eco_bytes_fill fill, void* user) {
     ECO_B(b);
     return Elm::embedapi::putBytesFill(b, cap, fill, user);

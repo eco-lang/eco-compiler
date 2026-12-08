@@ -1,5 +1,6 @@
 #include "PlatformRuntime.hpp"
 #include "Scheduler.hpp"
+#include "PortRuntime.hpp"
 #include "allocator/Allocator.hpp"
 #include "allocator/HeapHelpers.hpp"
 #include "allocator/RuntimeExports.h"
@@ -790,6 +791,8 @@ HPointer PlatformRuntime::makeFlags() {
 }
 
 HPointer PlatformRuntime::initWorker(HPointer impl) {
+    // Flags may hold external bodies (HEAP_097), whose releases the event loop runs.
+    PortRuntime::ensureExternalReleases();
     // Root `impl` across making the flags, which allocates. The caller's
     // statepoint relocation does not update this frame's by-value copy.
     Elm::StackRootGuard implGuard(&impl);

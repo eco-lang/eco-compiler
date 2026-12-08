@@ -298,6 +298,11 @@ private:
 
     // Registers `name` (incoming or not) with the type `typeId`; the body of the two registrations.
     void registerPort(const std::string& name, bool incoming, uint32_t typeId);
+public:
+    // Installs, once, the scheduler async source and stop hook that run external bodies' queued releases
+    // (ExternalBody.hpp, HEAP_097). Called when ports or flags first appear; on the eco thread.
+    static void ensureExternalReleases();
+private:
     // Installs, once, the scheduler async source made of `drainPendingSends` and `hasPendingSends` and the stop
     // hook `dropPendingAtStop`, and, once per heap generation, the root scanner that reports every port's tagger
     // list, and every queued value an emit built, to the collector. A heap reset (tests only) loses the scanner

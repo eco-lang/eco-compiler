@@ -23,7 +23,7 @@ Each string form answers a cost that a single flat array would pay.
 | UTF-8 leaf (`Tag_StringUtf8Leaf`) | header and inline ASCII bytes | half the memory of UTF-16 for ASCII, and already the bytes UTF-8 output needs | ASCII literals, number and character conversions, ASCII results of operations, ASCII text read by kernels |
 | UTF-8 view (`Tag_StringUtf8View`) | base, offset and byte length | reading a string out of Bytes without a copy | the Bytes string decoder on long ASCII input; slices of UTF-8 strings; large ASCII results |
 
-The large-object space that holds large payloads belongs to the collector, and [garbage-collector.md](garbage-collector.md) explains it. What matters here is that a slice or view over a large string points at its header, never at its payload, because the header is what keeps the payload alive.
+The large-object space that holds large payloads belongs to the collector, and [garbage-collector.md](garbage-collector.md) explains it. What matters here is that a slice or view over a large string points at its header, never at its payload, because the header is what keeps the payload alive. A large payload may also be external, memory an embedding host lent (HEAP_097); the body accessors and compiled code's inline read follow it, so no operation sees the difference, and none writes into it.
 
 A non-empty string literal is allocated once and interned in a permanent space outside the heap's address range, so an operation can be handed a string that is not in the heap ([elm-kernel.md](../kernels/elm-kernel.md)). The literal `""` is the empty constant.
 
@@ -221,7 +221,7 @@ Invariants (`design_docs/invariants.csv`):
 - HEAP_025: the six string forms and string access through the runtime; equality and comparison never flatten. HEAP_032: the UTF-8 forms.
 - HEAP_010: the empty constant. HEAP_071: no zero-length objects, so Empty is the only empty string.
 - HEAP_037, HEAP_038, HEAP_039, CGEN_070: chunked lists, backing size, the program-wide switch and compiled projections.
-- HEAP_026, HEAP_081: large split payloads.
+- HEAP_026, HEAP_081: large split payloads. HEAP_097: external payloads.
 - HEAP_019, REP_HEAP_002: element kinds.
 - HEAP_SNAPSHOT_001, HEAP_BUILDER_001 to HEAP_BUILDER_003, HEAP_040: immutability, builders and the list scratch stack.
 - CGEN_039, BFOPS_030 to BFOPS_032: compiled code's access to strings and Bytes.

@@ -27,6 +27,7 @@
 #include "allocator/RuntimeExports.h"
 #include "allocator/SnapshotSpace.hpp"
 #include "allocator/DirectStore.hpp"
+#include "allocator/ExternalBody.hpp"
 #include "allocator/StackUnwindCapture.hpp"
 #include "allocator/ThreadLocalHeap.hpp"
 #include <cstddef>
@@ -312,7 +313,18 @@ PortInfo& PortRuntime::entryLocked(const std::string& name) {
     return p;
 }
 
+void PortRuntime::ensureExternalReleases() {
+    // The eco thread only. The releases a collection or a builder call queues run on the event loop's next pass,
+    // outside every pause, callback and lock, and at a stop.
+    static bool installed = false;
+    if (installed) return;
+    installed = true;
+    Scheduler::instance().registerAsyncSource([]() { ext::runQueued(); }, []() { return ext::hasQueued(); });
+    Scheduler::instance().addStopHook([]() { ext::runQueued(); });
+}
+
 void PortRuntime::ensureRuntimeHooks() {
+    ensureExternalReleases();
     // Called only on the eco thread, so plain members suffice.
     if (!hooksInstalled_) {
         hooksInstalled_ = true;
@@ -573,10 +585,18 @@ void PortRuntime::drainPendingSends() {
             // here on; nothing has allocated since.
             payload = decodeHP(item.heap);
         } else if (item.kind == PendingSend::Kind::Bytes) {
-            // The one copy of an incoming buffer.
-            const uint8_t* data = item.release ? item.data : item.copy.data();
-            payload = allocByteBuffer(data, item.length);
-            lent.fire();
+            if (item.release && isLargeLength(item.length)) {
+                // A large lent buffer is not copied: the Bytes value reads it in place, and the release comes when
+                // the program no longer holds it (HEAP_097).
+                ext::Buffer* buf = ext::make(item.data, item.length, item.release, item.ctx, /*hostLent=*/true);
+                lent.release = nullptr;
+                payload = Allocator::instance().allocExternalLarge(false, buf, item.data, item.length);
+            } else {
+                // The one copy of an incoming buffer.
+                const uint8_t* data = item.release ? item.data : item.copy.data();
+                payload = allocByteBuffer(data, item.length);
+                lent.fire();
+            }
         } else {
             // An owned value, copied into the heap. May collect; `subs` and `payload` are rooted.
             tg::Slot s = snapshot::materialize(*item.value);

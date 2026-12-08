@@ -27,7 +27,9 @@ HPointer fromList(HPointer list) {
             StackRootRangeGuard guard(&list, 1, 0x1);
             hp = allocator.allocLargeByteBuffer(nullptr, count);
         }
-        u8* dst = largeBytesData(static_cast<LargeByteHeader*>(Allocator::resolveFast(hp)));
+        auto* lh = static_cast<LargeByteHeader*>(Allocator::resolveFast(hp));
+        assert(!hasExternalBody(&lh->header) && "a fresh Bytes is never external (HEAP_097)");
+        u8* dst = largeBytesData(lh);
         size_t i = 0;
         for (alloc::ListCursor lc(list); !lc.done() && i < count; lc.next()) {
             dst[i++] = static_cast<u8>(lc.current().i & 0xFF);

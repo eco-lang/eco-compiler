@@ -7,10 +7,12 @@
 // Modes: `echo` keeps exactly what came out (retain: a copy into snapshot space) and sends it back (one copy into
 // the heap: the runtime's cost alone); `rebuild` reads the value through cursors into C++ structs and builds it
 // again with a snapshot builder (what a host that uses the data pays); `direct` does the same with a direct builder,
-// straight into the heap from inside the callback (step 8). Bytes have one path in every mode: read in place,
-// answered with an emit from inside the callback.
+// straight into the heap from inside the callback (step 8). Bytes have one path in those modes: read in place,
+// answered with an emit from inside the callback. `share` (step 9) is `echo` but for Bytes, which are retained and
+// sent back as they are: the blob the host lends at the start is an external body, so the retain shares its buffer
+// and so does the delivery, and no round copies it.
 //
-//     host_values <workload> <echo|rebuild|direct> <rounds>      workload: rows doc ascii unicode blob dag
+//     host_values <workload> <echo|rebuild|direct|share> <rounds>      workload: rows doc ascii unicode blob dag
 
 #include <eco/eco_embed.hpp>
 
@@ -122,7 +124,7 @@ void answer(const eco::Port& in, const eco::Value& v, Read read, Write write) {
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: host_values <workload> <echo|rebuild|direct> <rounds>\n");
+        std::fprintf(stderr, "usage: host_values <workload> <echo|rebuild|direct|share> <rounds>\n");
         return 2;
     }
     const std::string workload = argv[1];
@@ -141,7 +143,12 @@ int main(int argc, char** argv) {
                [](const std::string& s, eco::Builder& b) { b.put(s); });
     });
     auto s4 = dagOut.subscribe([&](const eco::Value& v) { check(dagIn.send(v.retain())); });
+    const bool share = std::string(argv[2]) == "share";
     auto s5 = blobOut.subscribe([&](const eco::Value& v) {
+        if (share) {
+            check(blobIn.send(v.retain()));
+            return;
+        }
         const std::span<const uint8_t> in = v.asBytes();
         blobIn.emit(in.size(), [in](std::span<uint8_t> out) {
             std::memcpy(out.data(), in.data(), in.size());

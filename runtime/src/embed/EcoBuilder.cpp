@@ -216,6 +216,12 @@ int putStringUtf16(eco_builder* b, const uint16_t* s, size_t n) {
 int putBytes(eco_builder* b, const uint8_t* d, size_t n) {
     return run(b, [&](auto& bb) { return bb.putBytes(d, d ? n : 0); });
 }
+int putBytesLent(eco_builder* b, const uint8_t* d, size_t n, void (*release)(void*), void* ctx) {
+    return run(b, [&](auto& bb) { return bb.putBytesLent(d, n, release, ctx); });
+}
+int putStringUtf16Lent(eco_builder* b, const uint16_t* u, size_t n, void (*release)(void*), void* ctx) {
+    return run(b, [&](auto& bb) { return bb.putStringUtf16Lent(u, n, release, ctx); });
+}
 int putBytesFill(eco_builder* b, size_t cap, size_t (*fill)(uint8_t*, size_t, void*), void* user) {
     return run(b, [&](auto& bb) {
         if (!fill) return bb.refuse(dyn::BuildError::Type, "no fill function");

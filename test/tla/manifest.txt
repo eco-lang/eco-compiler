@@ -197,8 +197,10 @@ census  ce0924594df0c2458ebe72aed3bcd44f6994498af33d6513c2bb34548708dc37  runtim
 census  2f7425b91bb236026cf332f1ca83e1c1160168cdea0cd8a1e32022468e098491  runtime/src/allocator/PageWork.cpp  -  M7
 census  c47461f868a204f5f6e683af460d1b583fd869108e3d2796a25b4d00e735c1cc  runtime/src/allocator/PermanentSpace.cpp  -  M1
 census  4f339adc3b679dcdd5da093b4857b43a07f9e2877014089aae42d61c938aed06  runtime/src/allocator/PermanentSpace.hpp  -  M1
-census  cf36fbc92f03dcedca081861d55ae94d32a93f13b2d5420f28a34dfb88f1e2ab  runtime/src/allocator/SnapshotSpace.cpp  -  M1
+census  7c1655d91e694b20721f14d258c0f34a9897392b7487aab0ad884ca710057830  runtime/src/allocator/SnapshotSpace.cpp  -  M1
 census  00af54a14ecd18f9da648afa1b49786cd2de2bb5f2e2fc385ea18109346c7ec6  runtime/src/allocator/SnapshotSpace.hpp  -  M1
+census  81894732fcabcd2f5a50f16d3e6ee70c2ea9e8fdaf0c295caefb0b17bae2a67c  runtime/src/allocator/ExternalBody.cpp  -  M1,M8
+census  6b573f21bc92e8cb5825b369014dfe420f61aec4f98963ba30ece4ce00cd1fae  runtime/src/allocator/ExternalBody.hpp  -  M1,M8
 census  15538d06159c8b38979c725ee4766908db3707641b327f7334b5dfa7b26bec10  runtime/src/allocator/TypeGraph.cpp  -  M1
 census  b4b1d15a7664fd5a53f1478809a791459fe43bbf99454762dd8e3954d797ced1  runtime/src/allocator/ReservedArray.hpp  -  W4
 census  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  runtime/src/allocator/RootSet.hpp  -  M1
@@ -239,7 +241,7 @@ grep    6e200a1c6e8878c686a8dc833a8928531366a6ea50e81f2172f5fd12e282cfcc  -  T3 
 grep    da32fe36b65418b9963ed8f61b19f12caa9fe0f99c63005f30b3d54654d57373  -  T4  M5
 grep    73962c18b34cab42e546604d0087896cc580ec710773f29abf26bb5b79ba1184  -  T5  M4,M5
 grep    4caf2b41c9fd1611d4fd7119f99500d6a3df38430ddb1a0f51228ca0a029aeb5  -  T9  M5
-grep    244208f68db15a04c51aea5d2f279b2b4c55c23a3aea4420d104211ee6c8bde9  -  P6.M16  M4
+grep    ab25dd507ac7b29337b8b423185cc5b1e4c6b07f848d956cc4e385f4a051d95e  -  P6.M16  M4
 grep    5cef15aa00415ab076a35a90e8ed0c986a08cbdb951826fff435a3cadca7c0d4  -  P6.M17  M2,M3
 grep    40981d5ce1bd2d073890b95b9185b2fb4447faea0c2301db14372358a66ce7ca  -  F.gc_phase  M4
 grep    6c839077c1589b1aa01680f60c6df04a72b0026aa160b765e774e4ed931efe6c  -  F.bitscan  M4,W3

@@ -592,6 +592,49 @@ HPointer ThreadLocalHeap::allocLargeByteBuffer(const u8* data, size_t length, bo
     }
 }
 
+HPointer ThreadLocalHeap::allocExternalLarge(bool isString, ext::Buffer* buf, const void* data, size_t length) {
+    // Ordered as allocLargeString is, for the same reason: the header first, then the entry, with nothing between
+    // registering the entry and storing it in the header that can collect.
+    const Tag tag = isString ? Tag_LargeStringHeader : Tag_LargeByteHeader;
+    const size_t header_size = isString ? sizeof(LargeStringHeader) : sizeof(LargeByteHeader);
+    const size_t payload = isString ? length * sizeof(u16) : length;
+    for (int attempt = 0;; ++attempt) {
+        void* header_obj = allocate(header_size, tag);
+        assert(header_obj && "Failed to allocate an external large header in the nursery");
+        Header* hdr = getHeader(header_obj);
+        hdr->size = static_cast<u32>(length);
+        HPointer* body_word;
+        if (isString) {
+            auto* h = static_cast<LargeStringHeader*>(header_obj);
+            h->hashSlot = 0;
+            h->_padding = 0;
+            body_word = &h->body;
+        } else {
+            body_word = &static_cast<LargeByteHeader*>(header_obj)->body;
+        }
+        *body_word = hpFromBits(0);
+        HPointer header_hp = parent_->wrap(header_obj);
+
+        // This cannot collect, so header_obj stays where it is.
+        void* entry = old_gen_.allocateExternalEntry(const_cast<void*>(data), buf, payload, nursery_.minor_color_);
+        if (!entry) {
+            if (attempt == 0) {
+                minorGC();
+                continue;
+            }
+            if (attempt == 1) {
+                majorGC(GCStats::MajorReason::AllocFailure);
+                continue;
+            }
+            largeBodyExhausted(isString ? "external string" : "external byte buffer", sizeof(ExternalBodyEntry));
+        }
+        hdr->refcount |= kLargeExternalFlag;
+        *body_word = parent_->wrap(entry);
+        noteDirectAlloc(sizeof(ExternalBodyEntry) + payload);
+        return header_hp;
+    }
+}
+
 NoCollectBytes ThreadLocalHeap::tryAllocByteBufferNoCollect(size_t length) {
     assert(length > 0 && length <= UINT32_MAX);
     const size_t total = (sizeof(ByteBuffer) + length + 7) & ~static_cast<size_t>(7);

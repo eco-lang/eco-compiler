@@ -74,6 +74,10 @@
 
 namespace Elm {
 
+namespace ext {
+struct Buffer;   // ExternalBody.hpp
+}
+
 /**
  * Where the old generation is in a major collection, as allocation and the sweep see it.
  *
@@ -319,6 +323,14 @@ public:
     // it and `logical_size` are otherwise ignored.
     void* allocateLargeBody(size_t total_size, size_t logical_size,
                             Tag body_tag, bool initial_color);
+
+    // Allocates the heap entry of an external body (HEAP_097): an `ExternalBodyEntry` naming `length` payload
+    // bytes at `data`, which holds the caller's reference on `buf`, in a header-less large-object cell recorded as
+    // a nursery-owned large body with minor colour `initial_color`, as `allocateLargeBody` records a body. Returns
+    // null when the old generation cannot grow; the reference is then still the caller's.
+    void* allocateExternalEntry(void* data, ext::Buffer* buf, size_t length, bool initial_color);
+    // Returns the number of external entries in this old generation.
+    size_t externalEntryCount() const { return external_.cells.size(); }
 
     // Allocates an object of `size` bytes (at least the large-object threshold), rounded up to a
     // multiple of 8, writes its header for `tag` with `pin` set, and records it as an old large
@@ -1433,6 +1445,28 @@ public:
     }
 
 private:
+    // The external entries (HEAP_097), by cell: the buffer each holds a reference on, its payload bytes, and
+    // whether its header has been promoted. `freeLosCell` drops the reference of an entry it frees; the destructor
+    // drops every one left, and runs the releases.
+    struct ExternalCell {
+        ext::Buffer* buf;
+        size_t length;
+        bool old;
+    };
+    struct ExternalCells {
+        std::unordered_map<void*, ExternalCell> cells;
+        ExternalCells() = default;
+        ExternalCells(const ExternalCells&) = delete;
+        ExternalCells& operator=(const ExternalCells&) = delete;
+        ~ExternalCells();
+    };
+    ExternalCells external_;
+    // The payload bytes of external entries promoted since the last major mark, which the major triggers count as
+    // allocation since that major: the entries themselves are small, and their buffers are not.
+    size_t external_promoted_since_major_ = 0;
+    // Drops the reference of the external entry at `cell`, if it is one, as the cell is freed.
+    void dropExternalCell(void* cell);
+
     LargeObjectSpace                       los_;
     std::vector<LargeBodyMeta>             large_bodies_;
     std::unordered_map<void*, LargeBodyId> large_body_index_;

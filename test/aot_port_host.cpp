@@ -42,7 +42,8 @@
     X(eco_value_dynamic) X(eco_value_float) X(eco_value_int) X(eco_value_json_kind) X(eco_value_just)              \
     X(eco_value_kind) X(eco_value_string_segments) X(eco_value_type) X(eco_callback_payload) X(eco_value_field)     \
     X(eco_value_pin) X(eco_handle_value) X(eco_builder_new_direct) X(eco_put_value) X(eco_put_bytes_fill_from)     \
-    X(eco_put_string_utf8) X(eco_port_send_builder) X(eco_value_status) X(eco_value_string_utf8)
+    X(eco_put_string_utf8) X(eco_port_send_builder) X(eco_value_status) X(eco_value_string_utf8)                  \
+    X(eco_put_bytes_lent) X(eco_port_send_buffer) X(eco_builder_for_port) X(eco_put_string_utf16_lent)
 
 namespace {
 struct EmbedApi {

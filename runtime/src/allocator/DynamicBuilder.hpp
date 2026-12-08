@@ -49,6 +49,11 @@
 #include <vector>
 
 namespace Elm {
+
+namespace ext {
+struct Buffer;   // ExternalBody.hpp
+}
+
 namespace dyn {
 
 /// Why a builder refused a call (the host API's ECO_BUILD_* codes, in order).
@@ -78,6 +83,9 @@ struct HeapStore {
     HPointer stringUtf8(const char* utf8, size_t n);
     HPointer bytes(size_t n, u8** out);
     HPointer shrinkBytes(HPointer b, size_t n);
+    // A String or Bytes over lent memory (`SnapshotStore::lent`): from the large-object threshold an external
+    // value holding the caller's reference on `buf` (HEAP_097), below it a copy, the reference dropped.
+    HPointer lent(bool isString, ext::Buffer* buf, size_t n);
     HPointer box(Unboxable v, u8 kind);
     HPointer dynamic(uint32_t typeId, HPointer payload);
     // A value given whole: the heap store keeps the word as it is.
@@ -121,6 +129,13 @@ public:
     bool putBytesFill(size_t capacity, size_t (*fill)(uint8_t*, size_t, void*), void* user);
     bool putBytesFillFrom(tg::Slot src, size_t capacity,
                           size_t (*fill)(const uint8_t*, size_t, uint8_t*, size_t, void*), void* user);
+    // A Bytes value (`n` bytes) or String (`n` UTF-16 units) over memory the caller lends (HEAP_097): read in place
+    // from the large-object threshold, copied below it. Refused (false), `release` is never called and the memory
+    // stays the caller's; accepted, `release(ctx)` is called exactly once, when nothing reads the memory any more,
+    // queued to the event loop on a thread with a heap or at once on any other (ExternalBody.hpp), and at once for
+    // a copied value.
+    bool putBytesLent(const uint8_t* data, size_t n, void (*release)(void*), void* ctx);
+    bool putStringUtf16Lent(const u16* units, size_t n, void (*release)(void*), void* ctx);
     // A nullary constructor by name.
     bool putCtor(std::string_view ctorName);
 

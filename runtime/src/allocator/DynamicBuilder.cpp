@@ -9,6 +9,7 @@
 #include "DirectStore.hpp"
 #include "Allocator.hpp"
 #include "DynamicHeap.hpp"
+#include "ExternalBody.hpp"
 #include "ElmCoreContainers.hpp"
 #include "HeapHelpers.hpp"
 #include "JsonValue.hpp"
@@ -151,6 +152,23 @@ HPointer HeapStore::shrinkBytes(HPointer b, size_t n) {
     HPointer exact = bytes(n, &to);
     std::memcpy(to, alloc::byteBufferView(Allocator::resolveFast(keep[0])).data, n);
     return exact;
+}
+
+HPointer HeapStore::lent(bool isString, ext::Buffer* buf, size_t n) {
+    const size_t total = isString ? flatStringByteSize(n, sizeof(u16)) : (sizeof(ByteBuffer) + n + 7) & ~size_t(7);
+    if (n == 0 || total < Allocator::instance().getLargeObjectThreshold()) {
+        HPointer v;
+        if (isString) {
+            v = alloc::allocString(static_cast<const u16*>(buf->data), n);
+        } else {
+            u8* to = nullptr;
+            v = bytes(n, &to);
+            if (n) std::memcpy(to, buf->data, n);
+        }
+        ext::unref(buf);
+        return v;
+    }
+    return Allocator::instance().allocExternalLarge(isString, buf, buf->data, n);
 }
 
 HPointer HeapStore::box(Unboxable v, u8 kind) { return alloc::boxElement(v, kind); }
@@ -488,6 +506,28 @@ bool BasicBuilder<Store>::putBytesFillFrom(tg::Slot src, size_t capacity,
     if (w > capacity) return fail("the fill wrote more than its capacity", BuildError::Overrun);
     if (w < capacity) b = store_.shrinkBytes(b, w);
     return pushBoxed(b);
+}
+
+template <class Store>
+bool BasicBuilder<Store>::putBytesLent(const uint8_t* data, size_t n, void (*release)(void*), void* ctx) {
+    if (code_ != BuildError::None) return false;
+    const uint32_t e = expectedType();
+    if (e != tg::kNoType && tg::builtinOf(peel(e)) != EcoBuiltin::Bytes)
+        return fail("Expecting " + typeText(e) + ", not BYTES");
+    if (data == nullptr && n != 0) return fail("lent bytes with a null address");
+    HPointer b = store_.lent(false, ext::make(data, n, release, ctx, /*hostLent=*/true), n);
+    if (!storeOk()) return false;
+    return pushBoxed(b);
+}
+
+template <class Store>
+bool BasicBuilder<Store>::putStringUtf16Lent(const u16* units, size_t n, void (*release)(void*), void* ctx) {
+    bool j;
+    if (!expectPrim(EcoPrimKind::String, "a STRING", &j)) return false;
+    if (units == nullptr && n != 0) return fail("a lent String with a null address");
+    HPointer s = store_.lent(true, ext::make(units, n * sizeof(u16), release, ctx, /*hostLent=*/true), n);
+    if (!storeOk()) return false;
+    return pushBoxed(s);
 }
 
 template <class Store>

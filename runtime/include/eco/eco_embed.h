@@ -55,8 +55,8 @@ extern "C" {
 // A value the host keeps past a callback, or builds: a copy outside the program's heap (see "Values" below).
 typedef struct eco_owned_value eco_owned_value;
 
-// A host function that takes back a buffer lent to `eco_port_send_buffer`, called once with the `ctx` given
-// there, on the eco thread.
+// A host function that takes back memory lent to `eco_port_send_buffer`, `eco_put_bytes_lent` or
+// `eco_put_string_utf16_lent`, called once with the `ctx` given there.
 typedef void (*eco_port_release)(void* ctx);
 
 // ---- Application lifecycle ----
@@ -176,10 +176,12 @@ typedef size_t (*eco_bytes_fill)(uint8_t* out, size_t capacity, void* user);
 
 // Queues the `length` bytes at `data` for `port`, an incoming port whose payload type is `Bytes`, to be delivered
 // to the program on the eco thread. With a `release` function the buffer is lent: the host keeps it valid and
-// unchanged until `release(ctx)` is called, once, on the eco thread, after the bytes have been copied into the
-// heap or dropped. With a NULL `release` the bytes are copied before this returns. Returns 0 if queued and 1 if
-// `port` is not such a port, `data` is NULL with a nonzero `length`, or the program has stopped; `release` is then
-// not called.
+// unchanged until `release(ctx)` is called, once. A large payload (8 KiB by default) is never copied: the program's
+// Bytes value reads the host's buffer, and `release` comes when the program no longer holds it, as for
+// `eco_put_bytes_lent`; a small one is copied at delivery and released then; one that is dropped (the port went
+// away, the program stopped) is released then. With a NULL `release` the bytes are copied before this returns.
+// Returns 0 if queued and 1 if `port` is not such a port, `data` is NULL with a nonzero `length`, or the program
+// has stopped; `release` is then not called.
 int eco_port_send_buffer(eco_port* port, const uint8_t* data, size_t length, eco_port_release release, void* ctx);
 
 // Calls `fill` once, with `user`, to write a payload of at most `capacity` bytes, and queues what it wrote for
@@ -407,6 +409,19 @@ int eco_put_string_utf8(eco_builder* b, const char* s, size_t n);
 int eco_put_string_utf16(eco_builder* b, const uint16_t* units, size_t n);
 // A Bytes value, copied.
 int eco_put_bytes(eco_builder* b, const uint8_t* data, size_t n);
+// A Bytes value (`n` bytes) or String (`n` UTF-16 units) read in place from memory the host lends, never copied
+// when it is large (8 KiB by default, the heap's large-object threshold): the program's value reads the host's
+// memory for as long as the program keeps it, in the heap, in a retained value or in a value passed on. The host
+// keeps the memory valid and unchanged until `release(ctx)` is called. When the call returns 0, `release` is called
+// exactly once, once nothing reads the memory any more: a small value is copied, so that is at once. It is called
+// on the thread that let go last: from the eco thread's event loop when that was the program (or a builder call on
+// the eco thread), never inside a collection, a callback or a builder call; on a host thread when that was an
+// owned value the host released there (or a builder call there). When the call refuses, `release` is never called
+// and the memory stays the host's. With
+// ECO_CHECK_LENT=1 in the environment the memory is hashed at the call and at the release, and a difference stops
+// the process with a message. A NULL `release` lends memory that needs no release (static data, say).
+int eco_put_bytes_lent(eco_builder* b, const uint8_t* data, size_t n, eco_port_release release, void* ctx);
+int eco_put_string_utf16_lent(eco_builder* b, const uint16_t* units, size_t n, eco_port_release release, void* ctx);
 // A Bytes value written in place by `fill` (at most `capacity` bytes; it returns how many, or ECO_FILL_CANCEL).
 int eco_put_bytes_fill(eco_builder* b, size_t capacity, eco_bytes_fill fill, void* user);
 // A Bytes value written by `fill` while it reads the Bytes `src`: the builder hands it valid views of both.

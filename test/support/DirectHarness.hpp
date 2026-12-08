@@ -11,6 +11,13 @@
 //   sealNamedStale, the same, but reading the payload's data inside the build, after a builder call: when that call
 //     collected, the read is ECO_VALUE_STALE, and the host answers with the name "stale" and the data from its pin
 //     (PortDirectBuildNamedTest, run with a collection forced in every direct-builder call)
+//   lendOut op (an Int), lent Bytes (plans/native-port-values.md step 9, PortBytesLentTest): op 0, 1 and 2 lend a
+//     64 KiB buffer to lendIn through eco_port_send_buffer, a direct builder's eco_put_bytes_lent and a snapshot
+//     builder's eco_put_bytes_lent sent as an owned value; op 3 answers on lendCount with 0 (its direct build is the
+//     collection, under ECO_TEST_DIRECT_COLLECT); op 4 answers on lendCount with the number of lent buffers released
+//     so far. Each release checks its buffer is intact and frees it. Op 5 lends a String of 20000 UTF-16 units
+//     ("abcdefghij" repeated) to lendText through a direct builder's eco_put_string_utf16_lent; its release counts
+//     too.
 
 #ifndef ECO_TEST_SUPPORT_DIRECT_HARNESS_HPP
 #define ECO_TEST_SUPPORT_DIRECT_HARNESS_HPP
@@ -142,8 +149,99 @@ inline void sealNamed(const eco_value* payload, const char* inPort, bool readLat
 inline void onSealNamed(const eco_value* payload, void*) { sealNamed(payload, "sealedNamed", false); }
 inline void onSealNamedStale(const eco_value* payload, void*) { sealNamed(payload, "sealedNamedStale", true); }
 
-// Subscribes the three hosts; before the program registers its ports is fine.
+// ---- lendOut ----
+
+constexpr size_t kLendBytes = 64 * 1024;
+inline int g_lendReleases = 0;   // the eco thread only: releases come from its event loop
+
+inline uint8_t lendByte(size_t i, int op) { return static_cast<uint8_t>(i * 13 + op); }
+
+// The release of a lent buffer: checks the bytes the program read are still the ones lent, counts, frees.
+inline void lendRelease(void* ctx) {
+    auto* p = static_cast<uint8_t*>(ctx);
+    const int op = p[kLendBytes];
+    for (size_t i = 0; i < kLendBytes; ++i) {
+        if (p[i] != lendByte(i, op)) {
+            std::fprintf(stderr, "HOST lent buffer %d changed at %zu\n", op, i);
+            break;
+        }
+    }
+    ++g_lendReleases;
+    delete[] p;
+}
+
+// A buffer of kLendBytes for `op`, with `op` kept after the bytes for the release.
+inline uint8_t* lendBuffer(int op) {
+    auto* p = new uint8_t[kLendBytes + 1];
+    for (size_t i = 0; i < kLendBytes; ++i) p[i] = lendByte(i, op);
+    p[kLendBytes] = static_cast<uint8_t>(op);
+    return p;
+}
+
+constexpr size_t kLendTextUnits = 20000;
+
+inline void lendTextRelease(void* ctx) {
+    auto* t = static_cast<uint16_t*>(ctx);
+    for (size_t i = 0; i < kLendTextUnits; ++i) {
+        if (t[i] != static_cast<uint16_t>(u'a' + i % 10)) {
+            std::fprintf(stderr, "HOST lent text changed at %zu\n", i);
+            break;
+        }
+    }
+    ++g_lendReleases;
+    delete[] t;
+}
+
+inline void answerCount(int64_t n) {
+    eco_port* in = ECOH_CALL(eco_port_get)("lendCount");
+    eco_builder* b = ECOH_CALL(eco_builder_new_direct)(in);
+    ECOH_CALL(eco_put_int)(b, n);
+    check(ECOH_CALL(eco_port_send_builder)(in, b), "send lendCount");
+}
+
+inline void onLendOut(const eco_value* payload, void*) {
+    const int op = static_cast<int>(ECOH_CALL(eco_value_int)(payload));
+    eco_port* in = ECOH_CALL(eco_port_get)("lendIn");
+    if (op == 0) {
+        uint8_t* p = lendBuffer(op);
+        if (!check(ECOH_CALL(eco_port_send_buffer)(in, p, kLendBytes, lendRelease, p), "send_buffer")) delete[] p;
+    } else if (op == 1 || op == 2) {
+        uint8_t* p = lendBuffer(op);
+        eco_builder* b = op == 1 ? ECOH_CALL(eco_builder_new_direct)(in) : ECOH_CALL(eco_builder_for_port)(in);
+        if (!check(ECOH_CALL(eco_put_bytes_lent)(b, p, kLendBytes, lendRelease, p), "put_bytes_lent")) {
+            delete[] p;   // refused: never released
+            ECOH_CALL(eco_builder_free)(b);
+            return;
+        }
+        if (op == 1) {
+            check(ECOH_CALL(eco_port_send_builder)(in, b), "send lent (direct)");
+        } else {
+            // Sending consumes the owned value's reference.
+            eco_owned_value* v = ECOH_CALL(eco_builder_finish)(b);
+            check(v ? ECOH_CALL(eco_port_send_value)(in, v) : 1, "send lent (owned)");
+        }
+    } else if (op == 5) {
+        auto* text = new uint16_t[kLendTextUnits];
+        for (size_t i = 0; i < kLendTextUnits; ++i) text[i] = static_cast<uint16_t>(u'a' + i % 10);
+        eco_port* port = ECOH_CALL(eco_port_get)("lendText");
+        eco_builder* b = ECOH_CALL(eco_builder_new_direct)(port);
+        if (!check(ECOH_CALL(eco_put_string_utf16_lent)(b, text, kLendTextUnits, lendTextRelease, text),
+                   "put_string_utf16_lent")) {
+            delete[] text;
+            ECOH_CALL(eco_builder_free)(b);
+            return;
+        }
+        check(ECOH_CALL(eco_port_send_builder)(port, b), "send lent text");
+    } else if (op == 3) {
+        answerCount(0);
+    } else {
+        answerCount(g_lendReleases);
+    }
+}
+
+// Subscribes the hosts; before the program registers its ports is fine.
 inline void install() {
+    ECOH_CALL(eco_port_subscribe_value)(ECOH_CALL(eco_port_get)("lendOut"), onLendOut, nullptr, nullptr);
     ECOH_CALL(eco_port_subscribe_value)(ECOH_CALL(eco_port_get)("directOut"), onDirectOut, nullptr, nullptr);
     ECOH_CALL(eco_port_subscribe_value)(ECOH_CALL(eco_port_get)("sealNamed"), onSealNamed, nullptr, nullptr);
     ECOH_CALL(eco_port_subscribe_value)(ECOH_CALL(eco_port_get)("sealNamedStale"), onSealNamedStale, nullptr, nullptr);

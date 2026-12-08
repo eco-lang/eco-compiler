@@ -444,3 +444,17 @@ Change: comments and whitespace only, from the C++ re-commenting pass. No atomic
 Pin fired: region `runtime/src/allocator/ThreadLocalHeap.cpp` `TLH.majorGC` (**1b502d5256e8**).
 
 Change: the two `parent_->dumpHeapState("majorGC begin" / "majorGC end")` calls are now wrapped in `if (Allocator::heapTraceEnabled())`, as minorGC's and every other dump site are. `dumpHeapState` only reads counters and prints to stderr; with heap tracing compiled out (the default) `heapTraceEnabled()` is a constant false and the calls are dead. No atomic step, lock, shared location or memory order changed. **Verdict: no model change needed.**
+
+## 2026-12-08: native port values step 9 (external bodies, HEAP_097) — new census pins ExternalBody.cpp `81894732fcab`, ExternalBody.hpp `6b573f21bc92`
+
+Change: an external body's entry (`ExternalBodyEntry { data, buffer }`) is a header-less raw large-object cell
+allocated by `allocateRawCell` and registered by `registerLargeBody` exactly as a body is (kind 0, owned), so the
+model's raw-body abstraction (MAPPING.md: "a body has no children and no header; its pool only decides greyObject's
+no-push arm and the free path") covers it unchanged: `FreeLBC` / `FreeLosCell`, `SweepBodies`, `PromoteYL`'s
+re-kind and `IndexFaithful` hold for it as for any body. `freeLosCell` (no region) also drops the entry's buffer
+reference when the cell is in `external_.cells`; that map and the buffers are host-side state no modelled
+variable describes, and the LOS bookkeeping (`los_.free`, the mark bit, `live_bytes`) is the same call as before.
+None of the pinned regions (`OGH.LargeBodyMeta`, `OGS.registerLargeBody`, `OGS.sweepNurseryLargeBodies`,
+`OGS.freeLargeBodyCell`, `OGS.retireDeadLargeBodies`, `OGS.classifyBlocksAfterMark`) changed. The new census pins
+(the buffers' refcount and release queue) name this model because the release is the free path's host-side
+consequence. **Verdict: no model change needed.**

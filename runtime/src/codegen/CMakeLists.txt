@@ -430,6 +430,7 @@ add_llvm_executable(ecoc
     ../allocator/SnapshotSpace.cpp
     ../allocator/SnapshotStore.cpp
     ../allocator/DirectStore.cpp
+    ../allocator/ExternalBody.cpp
     ../allocator/RootSet.cpp
     ../allocator/ThreadLocalHeap.cpp
     ../allocator/GCStats.cpp
@@ -544,6 +545,7 @@ add_mlir_library(EcoRunner
     ../allocator/SnapshotSpace.cpp
     ../allocator/SnapshotStore.cpp
     ../allocator/DirectStore.cpp
+    ../allocator/ExternalBody.cpp
     ../allocator/RootSet.cpp
     ../allocator/ThreadLocalHeap.cpp
     ../allocator/GCStats.cpp
@@ -635,6 +637,7 @@ add_library(EcoRuntimeStatic STATIC
     ../allocator/SnapshotSpace.cpp
     ../allocator/SnapshotStore.cpp
     ../allocator/DirectStore.cpp
+    ../allocator/ExternalBody.cpp
     ../allocator/RootSet.cpp
     ../allocator/ThreadLocalHeap.cpp
     ../allocator/GCStats.cpp

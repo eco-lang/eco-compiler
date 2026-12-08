@@ -3,6 +3,7 @@
 #include "OldGenSpace.hpp"
 #include "GCHelperPool.hpp"
 #include "HeapChildWalk.hpp"
+#include "ExternalBody.hpp"
 #include "TlaTrace.hpp"   // compiled-out hooks (trace builds only)
 #include <mutex>
 #include "Allocator.hpp"
@@ -5654,9 +5655,10 @@ OldGenSpace::evaluateMajorGCTrigger() const {
             ? std::min(committed, static_cast<size_t>(cap * committed_at_major_))
             : committed;
     if (garb_frac > 0.0f && garb_denom > 0) {
+        // External bytes promoted since the major count as allocation (HEAP_097).
         const size_t alloc_since_major =
-            (allocated_bytes >= post_sweep_live_bytes_)
-                ? (allocated_bytes - post_sweep_live_bytes_) : 0;
+            ((allocated_bytes >= post_sweep_live_bytes_)
+                ? (allocated_bytes - post_sweep_live_bytes_) : 0) + external_promoted_since_major_;
         if (static_cast<double>(alloc_since_major) / garb_denom >= garb_frac) {
             return MajorGCTriggerReason::GarbageFraction;
         }
@@ -5674,8 +5676,8 @@ OldGenSpace::evaluateMajorGCTrigger() const {
                                 static_cast<size_t>(bound * prev_major_live_));
         }
         const size_t alloc_since_major =
-            (allocated_bytes >= post_sweep_live_bytes_)
-                ? (allocated_bytes - post_sweep_live_bytes_) : 0;
+            ((allocated_bytes >= post_sweep_live_bytes_)
+                ? (allocated_bytes - post_sweep_live_bytes_) : 0) + external_promoted_since_major_;
         // Paced: count the bytes expected over the cycle's horizon too, so
         // the budget is reached when the cycle ends rather than when it starts.
         const double ahead = (config_->major_gc_live_budget_paced && p_hat_ > 0)
@@ -6987,6 +6989,8 @@ void* OldGenSpace::allocateLos(size_t bytes, bool raw, BlockId* block_out) {
 }
 
 void OldGenSpace::freeLosCell(BlockId id, void* cell, size_t cell_size) {
+    // HEAP_097: every heap entry of an external body dies here, so its buffer reference is dropped here.
+    if (__builtin_expect(!external_.cells.empty(), 0)) dropExternalCell(cell);
     los_.free(id.v, cell, cell_size);
     // A deferred free may still be marked.
     testAndClearMarkBitInBlock(id, cell);
@@ -7029,6 +7033,8 @@ void OldGenSpace::losSweepAtMarkEnd() {
             blocks_.meta(id).live_bytes = b.totalBytes();
         }
     }
+    // The major triggers count external bytes promoted from here on (HEAP_097).
+    external_promoted_since_major_ = 0;
 #if ECO_HEAP_VALIDATE
     validateLosTracking("losSweepAtMarkEnd");
 #endif
@@ -7094,6 +7100,38 @@ void* OldGenSpace::allocateLargeBody(size_t total_size, size_t logical_size,
     if (!raw) return nullptr;
     registerLargeBody(raw, raw_cell, raw_large, initial_color);
     return raw;
+}
+
+void* OldGenSpace::allocateExternalEntry(void* data, ext::Buffer* buf, size_t length, bool initial_color) {
+    size_t cell_size = 0;
+    bool is_large = false;
+    void* cell = allocateRawCell(sizeof(ExternalBodyEntry), cell_size, is_large);
+    if (!cell) return nullptr;
+    // A raw cell's memory is not initialised; the entry is complete before anything can read it.
+    auto* e = static_cast<ExternalBodyEntry*>(cell);
+    e->data = data;
+    e->buffer = buf;
+    registerLargeBody(cell, cell_size, is_large, initial_color);
+    external_.cells.emplace(cell, ExternalCell{buf, length, false});
+    return cell;
+}
+
+void OldGenSpace::dropExternalCell(void* cell) {
+    auto it = external_.cells.find(cell);
+    if (it == external_.cells.end()) return;
+    ext::Buffer* buf = it->second.buf;
+    external_.cells.erase(it);
+    // Inside a collection (or a heap's teardown): the release waits for the event loop.
+    ext::unrefFromCollector(buf);
+}
+
+OldGenSpace::ExternalCells::~ExternalCells() {
+    // The heap is going away with its entries in it: every buffer they hold is dropped, and the releases run now,
+    // since no event loop will run for this heap again.
+    for (auto& [cell, e] : cells) ext::unrefFromCollector(e.buf);
+    const bool any = !cells.empty();
+    cells.clear();
+    if (any) ext::runQueued();
 }
 
 void* OldGenSpace::allocateRawCell(size_t total_size, size_t& cell_size, bool& is_large) {
@@ -7321,6 +7359,14 @@ void OldGenSpace::promoteLargeHeader(HPointer body_hp) {
     // It stays in the index: the LOS frees memory only through the index,
     // so an untracked body would never be freed.
     if (id < large_bodies_.size()) large_bodies_[id].kind = 2;
+    // An external body's buffer now lives until a major: the major triggers count its bytes (HEAP_097).
+    if (__builtin_expect(!external_.cells.empty(), 0)) {
+        auto e = external_.cells.find(body);
+        if (e != external_.cells.end() && !e->second.old) {
+            e->second.old = true;
+            external_promoted_since_major_ += e->second.length;
+        }
+    }
 }
 
 // TLA-REGION(OGS.sweepNurseryLargeBodies) begin

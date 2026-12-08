@@ -65,6 +65,10 @@
 
 namespace Elm {
 
+namespace ext {
+struct Buffer;   // ExternalBody.hpp
+}
+
 namespace StackUnwind {
 class Context;
 }
@@ -281,6 +285,14 @@ public:
     // left for the caller to fill completely, not zeroed (0xD8-poisoned under ECO_HEAP_VALIDATE): a large body
     // holds no pointers and is never scanned (HEAP_081).
     HPointer allocLargeByteBuffer(const u8* data, size_t length, bool blank = false);
+
+    // Allocates a large String (`isString`, `length` UTF-16 units) or large Bytes (`length` bytes) whose payload is
+    // the memory at `data`, which `buf` keeps lent (HEAP_097): the header in the nursery with `kLargeExternalFlag`
+    // set, and an `ExternalBodyEntry` in the old generation holding the caller's reference on `buf`. Ordering,
+    // retries and failure are as for `allocLargeString`. The payload's bytes count towards the direct-allocation
+    // debt (HEAP_079), so that dead external values bring a minor collection, and the release, as soon as copied
+    // ones would.
+    HPointer allocExternalLarge(bool isString, ext::Buffer* buf, const void* data, size_t length);
 
     // Allocates a Bytes value of `length` bytes (1 to `UINT32_MAX`) without collecting, in the form
     // `alloc::allocByteBuffer(length)` would give it: a nursery `Tag_ByteBuffer` below the large-object threshold,

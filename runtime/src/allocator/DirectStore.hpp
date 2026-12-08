@@ -100,6 +100,10 @@ struct DirectStore {
         return HeapStore{}.bytes(n, out);
     }
     HPointer shrinkBytes(HPointer b, size_t n) { return HeapStore{}.shrinkBytes(b, n); }
+    HPointer lent(bool isString, ext::Buffer* buf, size_t n) {
+        collectForTest();
+        return HeapStore{}.lent(isString, buf, n);
+    }
     HPointer box(Unboxable v, u8 kind) {
         collectForTest();
         return HeapStore{}.box(v, kind);

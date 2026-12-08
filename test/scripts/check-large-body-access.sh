@@ -24,7 +24,8 @@ runtime/src/allocator/NurseryParallel.cpp
 runtime/src/allocator/NurseryTenure.cpp
 runtime/src/allocator/HeapChildWalk.hpp
 runtime/src/allocator/PermanentSpace.cpp
-runtime/src/allocator/SnapshotSpace.cpp'
+runtime/src/allocator/SnapshotSpace.cpp
+runtime/src/allocator/SnapshotStore.cpp'
 
 fail=0
 files=$(grep -rlE 'Large(String|Byte)Header' runtime/src elm-kernel-cpp eco-kernel-cpp system-kernel-cpp \

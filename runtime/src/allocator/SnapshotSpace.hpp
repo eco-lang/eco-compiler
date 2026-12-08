@@ -41,6 +41,10 @@ namespace Elm {
 
 struct EcoTypeGraph;
 
+namespace ext {
+struct Buffer;   // ExternalBody.hpp
+}
+
 namespace snapshot {
 
 // A run of snapshot pages, shared by the snapshots whose objects were written into it.
@@ -62,6 +66,11 @@ struct Snapshot {
     bool sorted = true;                   // whether `objects` is in ascending address order
     size_t heapBytes = 0;                 // the bytes the objects take in the heap, bodies included
     bool jsonWord = false;                // the root is a Json.Value word read as JSON (a host API cursor's flag)
+    // HEAP_097: the buffers of this snapshot's external bodies, one reference each, and the large bodies written
+    // into a chunk of their own (body, chunk; the chunk is in `chunks` too), which `materialize` hands to the heap
+    // as external bodies instead of copying.
+    std::vector<ext::Buffer*> externals;
+    std::vector<std::pair<void*, Chunk*>> ownBodies;
 };
 
 // Adds a reference to `s`.
@@ -82,6 +91,9 @@ public:
     static constexpr size_t kGranule = size_t(64) << 10;
     // A snapshot whose objects total less than this shares a chunk with others.
     static constexpr size_t kSmallLimit = 2048;
+    // A large body of at least this many bytes is written into a chunk of its own, so that `materialize` can hand
+    // the chunk to the heap instead of copying it (HEAP_097). Below it the chunk's rounding would waste too much.
+    static constexpr size_t kOwnChunkMin = 4 * kGranule;
 
     // Returns the process's snapshot space, made on first use.
     static SnapshotSpace& instance();
@@ -144,6 +156,15 @@ private:
     size_t nextRun_ = SnapshotSpace::kGranule;
 };
 
+// Returns `bytes` of a new chunk of `s`'s own for a large body, recorded in `s->ownBodies` (HEAP_097), or null when
+// snapshot space is exhausted.
+void* ownBody(Snapshot* s, size_t bytes);
+
+// Writes the body of an external large String or Bytes into `s` through `w`: an `ExternalBodyEntry` naming `data`,
+// holding the caller's reference on `buf`, which `s` keeps in `s->externals`. Returns the entry, or null when
+// snapshot space is exhausted (the reference is then still the caller's).
+ExternalBodyEntry* externalEntry(Snapshot* s, Writer& w, ext::Buffer* buf, const void* data);
+
 // Records `obj`, which must be 8-aligned memory from `w`'s snapshot, as the next object in children-first order.
 inline void appendObject(Snapshot* s, void* obj) {
     if (!s->objects.empty() && obj < s->objects.back()) s->sorted = false;
@@ -151,7 +172,8 @@ inline void appendObject(Snapshot* s, void* obj) {
 }
 
 // Copies the value `root` into a new snapshot: every object it reaches in the heap (or in another snapshot), each
-// once, so sharing is kept, children before parents. A large String or Bytes is copied with its body. Embedded
+// once, so sharing is kept, children before parents. A large String or Bytes is copied with its body, into a chunk
+// of its own from `SnapshotSpace::kOwnChunkMin`; an external one shares its buffer (HEAP_097). Embedded
 // constants, null-cons words and permanent objects are kept as they are; a tagged word keeps its tag bits.
 //
 // Returns null, with the reason in `*error`, when the value holds a function, a Task or a process (only a Dynamic
@@ -167,7 +189,8 @@ bool copyInto(Snapshot* s, Writer& w, tg::Slot root, std::unordered_map<void*, v
               uint64_t* outBits, std::string* error);
 
 // Copies `s` into the heap and returns its root: the same objects, in the same shape, sharing kept. A boxed root
-// that is not in the snapshot (a constant or a permanent object) and an unboxed root are returned as they are.
+// that is not in the snapshot (a constant or a permanent object) and an unboxed root are returned as they are. An
+// external body is shared, not copied, and so is a body in a chunk of its own, which becomes external (HEAP_097).
 //
 // On the eco thread only. May collect. The result is current until the caller's next allocation.
 tg::Slot materialize(const Snapshot& s);

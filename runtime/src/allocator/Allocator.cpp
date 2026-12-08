@@ -450,6 +450,11 @@ HPointer Allocator::allocLargeByteBuffer(const u8* data, size_t length, bool bla
     return tl_heap_->allocLargeByteBuffer(data, length, blank);
 }
 
+HPointer Allocator::allocExternalLarge(bool isString, ext::Buffer* buf, const void* data, size_t length) {
+    assert(tl_heap_ && "Thread not initialized - call initThread() first");
+    return tl_heap_->allocExternalLarge(isString, buf, data, length);
+}
+
 NoCollectBytes Allocator::tryAllocByteBufferNoCollect(size_t length) {
     assert(tl_heap_ && "Thread not initialized - call initThread() first");
     return tl_heap_->tryAllocByteBufferNoCollect(length);

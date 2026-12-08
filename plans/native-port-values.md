@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-08
-remaining: "steps 0-8 implemented (step 9 optional, not started by decision); owed on the user's go: the full gate (JIT E2E, bootstrap, elm-tests, stress) and the ECO_HEAP_VALIDATE gate (build-validate unit + E2E + GC-pressure stress, incl. the step-8 tests); decision 10's JS conventions not yet confirmed with the user; Windows: the transition frame and the embedding library's eco_flags_type are uncompiled/unverified there; the Docker smoke stage was edited but not run"
+remaining: "steps 0-9 implemented (step 9 on the user's go, 2026-12-08); owed on the user's go: the full gate (JIT E2E, bootstrap, elm-tests, stress) and the ECO_HEAP_VALIDATE gate (build-validate unit + E2E + GC-pressure stress, incl. the step-8 and step-9 tests); decision 10's JS conventions not yet confirmed with the user; Windows: the transition frame and the embedding library's eco_flags_type are uncompiled/unverified there; the Docker smoke stage was edited but not run"
 ---
 
 # Native port values: typed values over ports and flags, JSON text retired
@@ -1738,10 +1738,11 @@ inside callbacks" above. Start after step 7, so that the snapshot path is comple
 - The TLA canary green, with the AUDIT.md note.
 - Windows: the transition frame compiled; verifying it there may stay open (Windows is low priority).
 
-### Step 9 (optional, undecided). External bodies: zero-copy lent memory anywhere in a value
+### Step 9 (optional). External bodies: zero-copy lent memory anywhere in a value
 
-Noted at the user's request, 2026-12-07. **Undecided**: do not start it without the user's go. Decide after step 8's
-measurements show how much of the remaining incoming cost is large leaves.
+Noted at the user's request, 2026-12-07. **Implemented 2026-12-08 on the user's go**, with the layout the
+alternative below describes rather than the entry reservation: see "Step 9 as implemented" in the implementation
+record. The text below is the design as planned.
 
 **What exists.** A large `Bytes` or String is split in two (HEAP_026, HEAP_081):
 - a 16- or 24-byte header object, which moves, ages and dies like any other;
@@ -1843,7 +1844,8 @@ Measure against step 8's numbers and record them here.
 
 ## Implementation record (2026-12-07/08)
 
-Steps 0-8 were implemented in one pass; step 9 was left out, as decided. What differs from the text above, and what
+Steps 0-8 were implemented in one pass; step 9 was left out, as decided, then implemented on the user's go
+(2026-12-08; "Step 9 as implemented" at the end of this section). What differs from the text above, and what
 was found on the way:
 
 - **Steps 1-3** as planned, with these deviations: the validate-only snapshot-child aborts in NurseryRegion,
@@ -1902,6 +1904,97 @@ was found on the way:
 The Node addon is slower than the old path on `doc` (+39 %, per-element N-API calls on small records) and on `dag`
 (+45 %, building a million JSON nodes through builder calls rather than parsing into the heap); both are follow-ups.
 
+### Step 9 as implemented (2026-12-08)
+
+**Layout: the alternative, not the entry reservation.** The design above puts entries in a reservation of their own,
+with an entry mark bitmap set in `greyHPointer` before its `isInHeap` filter, external branches in every free path
+and changes to the TLA-modelled marking. The alternative it lists was weighed first and taken, because it changes
+none of that:
+- An entry (`ExternalBodyEntry { data, buffer }`, Heap.hpp) is a header-less **raw LOS cell**
+  (`OldGenSpace::allocateExternalEntry`: `allocateRawCell` then `registerLargeBody`, kind 0, owned). To every
+  collector it is a body: marked by `greyObject`'s no-push arm, coloured, promoted (re-kinded) and freed by
+  address, never moved. No pinned TLA region changed.
+- The header bit is `kLargeExternalFlag`, bit 0 of `header.refcount` on the two large header tags. The accessors
+  (`largeBodyAddr`, hence `largeStringChars`, `largeBytesData`, `flatStringChars`, `byteBufferView`) read
+  `entry->data` when it is set. **Found on the way:** compiled code also reads a large body, inline, in EcoBackend's
+  `expandStringDataMarkers` (`largeBody`, plans/eco-span-04), which HEAP_081's "compiled code never reads a body"
+  did not mention; it now loads the entry's first word unconditionally (a body is at least 8 bytes) and selects it
+  by the flag. HEAP_081 is corrected.
+- The cost the plan named: a snapshot header cannot point at a heap entry. It does not need to: a snapshot's
+  external header points at an entry in **snapshot memory** (`snapshot::externalEntry`), which the snapshot holds
+  a reference for (`Snapshot::externals`); retain and materialize each make their side's entry and take a
+  reference. An entry costs a 1 KiB LOS granule in the heap, 16 bytes in a snapshot.
+- The one collector change: `freeLosCell`, through which every heap entry dies (minor sweep, deferred frees,
+  `losSweepAtMarkEnd`), drops the entry's reference when the cell is in `OldGenSpace::external_.cells`; the
+  `OldGenSpace` destructor drops what is left and runs the releases. `OldGenSpace::reset` is unused and was left
+  alone. The external flag is in that side map, not in `LargeBodyMeta`.
+
+**Release.** `ext::Buffer` (ExternalBody.hpp/.cpp) is the refcounted record. The last reference dropped on a thread
+with a heap queues the release (and always from the collector, `unrefFromCollector`); on any other thread it runs
+there. The queue runs from the event loop as a Scheduler async source plus a stop hook, which
+`PortRuntime::ensureExternalReleases` installs (with the ports, and at `initWorker` for flags) rather than the
+Scheduler constructor, because Scheduler.cpp is licence-pinned to six kernels. A lend refused by its call is
+disarmed (`ext::disarm`) and never released; that is how "a refused send or build never calls it" was read: per
+call. A lend accepted by a builder that is later dropped unfinished is released.
+
+**Sources.** `eco_put_bytes_lent` and `eco_put_string_utf16_lent` (C), `Builder::putBytesLent` / `putStringLent`
+(C++, with a raw release or an owner object moved to the heap), for snapshot and direct builders alike
+(`BasicBuilder::putBytesLent` / `putStringUtf16Lent`, each store's `lent()`); below the large-object threshold the
+value is copied and the lend released at once. `eco_port_send_buffer` with a release makes a large payload external
+at drain (`Port::sendBuffer(std::vector&&)` too, and an emit's off-heap fallback, whose malloc'd buffer is freed at
+the release). Retain of an external value shares it. **Hand-over:** a large body of at least
+`SnapshotSpace::kOwnChunkMin` (256 KiB) that a snapshot builder writes (`put_bytes_fill`, a long String) or a
+retain copies goes into a chunk of its own (`Snapshot::ownBodies`), and materialize makes it an external body whose
+buffer holds a reference on that chunk instead of copying it. Below 256 KiB a chunk's 64 KiB rounding would waste
+too much, so those bodies are still copied. Not done, as the plan said: making a heap-owned body external at
+retain.
+
+**Accounting.** `allocExternalLarge` adds the entry and the payload to the HEAP_079 debt. Promoted external bytes
+(`promoteLargeHeader`) count as allocation since the last major in the garbage-fraction and live-budget triggers
+(`external_promoted_since_major_`, reset in `losSweepAtMarkEnd`), so promoted garbage that holds host memory brings
+a major. `ECO_CHECK_LENT=1` hashes (FNV-1a) host-lent memory at the lend, at delivery for `eco_port_send_buffer`,
+and again at the release.
+
+**TLA.** No model change: the canary fired on SnapshotSpace.cpp's census (the hand-over's chunk reference, M1) and
+on the P6.M16 grep (`post_sweep_live_bytes_` in the triggers, M4), and the new files got census pins (M1, M8);
+AUDIT.md entries in M1, M4 and M8 give the reasoning. `tla-check` was not run (no spec changed).
+
+**Tests.** `ExternalBodyTest` (10 cases in the isolated LargeBodyChurn suite): a dead young value released from the
+queue and not inside the minor; a kept value through six minors (promotion), majors and release only at the major
+after it is dropped; a compaction around an old external value; a lent String read through `forEachSegment`; retain
+and materialize sharing the buffer, released after the snapshot, the original and the copy are all gone; the
+own-chunk hand-over (no copy, the chunk alive after the snapshot, freed with the heap value); builder lends refused
+(type, null address, spent builder: no release), small (copied, released), large into a snapshot and dropped
+unfinished; release on a host thread; ECO_CHECK_LENT (a forked child aborts after a write, and passes without one);
+10 GiB lent as 1 MiB values that die young (at most a few hundred buffers alive at once). E2E
+`test/eco-divergence/src/PortBytesLentTest.elm` (JIT and AOT, host in test/support/DirectHarness.hpp): 64 KiB lent
+through `eco_port_send_buffer`, a direct builder and a snapshot builder sent as an owned value, kept in the model
+across a collection (none released), two dropped (two released), all dropped (three), then a lent 20000-unit String
+read by compiled code and the String kernels and released after it is dropped. **Found while writing it:** the
+message that carries a value is a root while it is dispatched, so a collection forced from the update that
+received it does not free it yet; the test lets one round pass. Also run: every `Port` test (JIT 49, AOT 46), the
+String (234), Bytes (102) and Large (34) filters, Snapshot, EcoValue, EcoBuilder, EcoJsonDriver, EcoCpp,
+StackUnwind, TypeGraph, Dynamic, JsonKernel, LOS (54), span (120), the Node addon suite and the header checks.
+**Found on the way:** `check-large-body-access.sh` failed on SnapshotStore.cpp, which writes body words and has
+done so since step 3; it is now on the allow-list.
+
+**Measurements** (one run each, µs per round; `share` is a new benchmark mode: Bytes are retained and sent back as
+they are, every other workload as in `echo`):
+
+| Workload | echo | rebuild | direct | share |
+|---|---|---|---|---|
+| rows | 3,187 | 72,140 | 68,972 | 3,043 |
+| doc | 6.9 | 246.6 | 196.4 | 6.7 |
+| ascii 1 MiB | 25.6 | 3,554 | 2,239 | 27.8 |
+| unicode 1 MiB | 42.8 | 2,621 | 2,518 | 40.6 |
+| blob 64 MiB | 14,774 | 14,380 | 14,758 | 2,467 |
+| dag | 2,586 | 2,654 | 2,607 | 2,628 |
+
+Everything but `share` matches step 8 (the blob's echo, rebuild and direct rounds still copy, through the emit).
+The 64 MiB blob in `share` costs nothing per round: the host lends it once, and every round's retain and delivery
+share that buffer. The 2,467 µs is the host's 64 MiB seed fill, inside the timed region, over 20 rounds: 220
+rounds take the same 60 ms in total (`echo`: 289 ms for 20 rounds, 2,488 ms for 220, 11 ms per round).
+
 ## Constraints and limits
 
 - Type ids are per build, so an owned value is meaningful only in the process that made it. Persisting or
@@ -1910,10 +2003,11 @@ The Node addon is slower than the old path on `doc` (+39 %, per-element N-API ca
   structure.
 - Snapshot space is a 64 GiB reservation. A build or retain that does not fit fails with a reason. Document this
   in docs/embedding.md.
-- Building off the eco thread, nested `Bytes` cost one copy from snapshot to heap on the way in. Inside a
-  delivery, a direct build avoids it, and so does `eco_port_emit` to a whole-`Bytes` port (zero copies). A lent
-  whole-`Bytes` payload costs one copy, at drain; without step 9 there is no zero-copy lending from host
-  memory.
+- Building off the eco thread, nested `Bytes` below 256 KiB cost one copy from snapshot to heap on the way in;
+  from 256 KiB the snapshot's chunk is handed over (step 9). Inside a delivery, a direct build avoids the copy, and
+  so does `eco_port_emit` to a whole-`Bytes` port (zero copies). Lent memory (`eco_put_bytes_lent`,
+  `eco_put_string_utf16_lent`, `eco_port_send_buffer`) is never copied when large (step 9). Retaining a large body
+  the heap owns still copies it.
 - Inside a callback, a raw pointer obtained from a cursor (a Bytes span, a String segment) is valid only until the
   host's next direct-builder call. The epoch check catches stale cursors, but cannot catch raw pointers the host
   already holds. `eco_put_value` and `eco_put_bytes_fill_from` are the safe ways to read while writing.

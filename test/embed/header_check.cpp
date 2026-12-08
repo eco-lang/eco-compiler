@@ -20,6 +20,14 @@ int ecoHeaderCheckCxx() {
     in.emit(8, [](std::span<std::byte>) { return std::optional<std::size_t>(); });
     eco::Builder b(orders);
     b.record([](eco::Builder& r) { r.field("id", 1).field("sku", "apple"); });
+    std::vector<uint8_t> blob(1 << 16);
+    const std::span<const uint8_t> view(blob);
+    eco::Builder lent(orders);
+    lent.putBytesLent(view, std::move(blob));
+    std::u16string text(10000, u'x');
+    const std::u16string_view units(text);
+    lent.putStringLent(units, std::move(text));
+    lent.putBytesLent(view, nullptr, nullptr);
     const eco::SendResult sent = orders.send(std::move(b));
     eco::setCallbackErrorHandler([](const eco::Port& port, const std::exception* e) { (void)port; (void)e; });
     return static_cast<int>(sent.code) + (eco::inDelivery() ? 1 : 0);

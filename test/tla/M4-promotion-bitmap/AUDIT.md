@@ -812,3 +812,11 @@ before `Tag_Free`, so `Tag_Free` moves from 25 to 26 and `Tag_Forward` from 26 t
 forward word's layout, the claim and the publish are unchanged: only the constant naming the tag value moves.
 No atomic step, lock, shared location of a modelled protocol or memory order is added, removed or reordered.
 **Verdict: no model change needed.**
+
+## 2026-12-08: native port values step 9 (external bodies, HEAP_097) — grep P6.M16 `ab25dd507ac7`
+
+Change: the grep for `live_bytes` matches `post_sweep_live_bytes_` in `evaluateMajorGCTrigger`'s garbage-fraction
+and live-budget terms, which now add `external_promoted_since_major_`: the payload bytes of external bodies
+promoted since the last major mark (a plain field, written by `promoteLargeHeader` in the minor pause and reset in
+`losSweepAtMarkEnd`, read by the trigger; eco thread only). No block's `live_bytes` and no promotion-chunk,
+stash, sweep-slice or bitmap step is touched. **Verdict: no model change needed.**

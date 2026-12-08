@@ -522,6 +522,35 @@ public:
 
     // ---- Bytes ----
     Builder& putBytes(std::span<const uint8_t> b) { return call(eco_put_bytes(b_, b.data(), b.size())); }
+    // Lent, not copied (`eco_put_bytes_lent`): `release(ctx)` comes once nothing reads `b` any more, and never if
+    // the builder refuses.
+    Builder& putBytesLent(std::span<const uint8_t> b, eco_port_release release, void* ctx) {
+        return call(eco_put_bytes_lent(b_, b.data(), b.size(), release, ctx));
+    }
+    // Lent, kept alive by `owner` (a `std::vector`, a `std::shared_ptr`, any movable object whose move keeps `b`
+    // where it is), which is moved to the heap and destroyed at the release; destroyed at once if refused.
+    template <class Owner>
+    Builder& putBytesLent(std::span<const uint8_t> b, Owner&& owner) {
+        using O = std::decay_t<Owner>;
+        auto* keep = new O(std::forward<Owner>(owner));
+        const int rc = eco_put_bytes_lent(b_, b.data(), b.size(), [](void* p) { delete static_cast<O*>(p); }, keep);
+        if (rc != 0) delete keep;
+        return call(rc);
+    }
+    // A String lent as UTF-16 units, as `putBytesLent` lends bytes (`eco_put_string_utf16_lent`).
+    Builder& putStringLent(std::u16string_view units, eco_port_release release, void* ctx) {
+        return call(eco_put_string_utf16_lent(b_, reinterpret_cast<const uint16_t*>(units.data()), units.size(),
+                                              release, ctx));
+    }
+    template <class Owner>
+    Builder& putStringLent(std::u16string_view units, Owner&& owner) {
+        using O = std::decay_t<Owner>;
+        auto* keep = new O(std::forward<Owner>(owner));
+        const int rc = eco_put_string_utf16_lent(b_, reinterpret_cast<const uint16_t*>(units.data()), units.size(),
+                                                 [](void* p) { delete static_cast<O*>(p); }, keep);
+        if (rc != 0) delete keep;
+        return call(rc);
+    }
     // `fill(std::span<uint8_t>)` returns the bytes it wrote, or `eco::kFillCancel`.
     template <class F>
     Builder& putBytesFill(std::size_t capacity, F&& fill) {
@@ -808,7 +837,8 @@ public:
     // Sends `v`; consumes the reference.
     SendResult send(Owned v) const { return result(eco_port_send_value(port_, v.release())); }
 
-    // Bytes-typed incoming ports: the bytes of `bytes`, lent until the eco thread has copied them.
+    // Bytes-typed incoming ports: the bytes of `bytes`, lent: a large payload is read in place for as long as the
+    // program holds it, a small one copied at delivery; the vector is freed at the release.
     SendResult sendBuffer(std::vector<uint8_t>&& bytes) const {
         auto* held = new std::vector<uint8_t>(std::move(bytes));
         const int rc = eco_port_send_buffer(port_, held->data(), held->size(),
@@ -819,7 +849,8 @@ public:
         }
         return result(rc);
     }
-    // Bytes-typed incoming ports: `bytes`, lent until `release(ctx)` (or copied at once with a null `release`).
+    // Bytes-typed incoming ports: `bytes`, lent until `release(ctx)` (or copied at once with a null `release`), as
+    // `eco_port_send_buffer` describes.
     SendResult sendBuffer(std::span<const uint8_t> bytes, eco_port_release release, void* ctx) const {
         return result(eco_port_send_buffer(port_, bytes.data(), bytes.size(), release, ctx));
     }

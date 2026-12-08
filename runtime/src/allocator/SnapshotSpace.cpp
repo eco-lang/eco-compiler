@@ -10,6 +10,7 @@
 
 #include "Allocator.hpp"
 #include "AllocatorCommon.hpp"
+#include "ExternalBody.hpp"
 #include "HeapChildWalk.hpp"
 #include "PlatformVirtualMemory.hpp"
 #include "RootedSlots.hpp"
@@ -151,7 +152,25 @@ void unref(Snapshot* s) {
     if (s == nullptr || s->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     SnapshotSpace& space = SnapshotSpace::instance();
     for (Chunk* c : s->chunks) space.release(c);
+    for (ext::Buffer* b : s->externals) ext::unref(b);
     delete s;
+}
+
+void* ownBody(Snapshot* s, size_t bytes) {
+    Chunk* c = SnapshotSpace::instance().newChunk(bytes);
+    if (c == nullptr) return nullptr;
+    s->chunks.push_back(c);
+    s->ownBodies.emplace_back(c->base, c);
+    return c->base;
+}
+
+ExternalBodyEntry* externalEntry(Snapshot* s, Writer& w, ext::Buffer* buf, const void* data) {
+    auto* e = static_cast<ExternalBodyEntry*>(w.allocate(sizeof(ExternalBodyEntry)));
+    if (e == nullptr) return nullptr;
+    e->data = const_cast<void*>(data);
+    e->buffer = buf;
+    s->externals.push_back(buf);
+    return e;
 }
 
 // ===================================================================================================
@@ -234,6 +253,24 @@ const void* largeBodyOf(void* o) {
                                                       : largeBodyAddr(static_cast<LargeByteHeader*>(o));
 }
 
+// The `body` word of the large header `o`.
+HPointer& largeBodyWord(void* o) {
+    return getHeader(o)->tag == Tag_LargeStringHeader ? static_cast<LargeStringHeader*>(o)->body
+                                                      : static_cast<LargeByteHeader*>(o)->body;
+}
+
+// Returns whether the copy of the large header `o` gets its body in a chunk of its own.
+bool ownChunkBody(void* o) {
+    return !hasExternalBody(getHeader(o)) && largeBodyBytes(o) >= SnapshotSpace::kOwnChunkMin;
+}
+
+// The bytes the copy of the large header `o` takes for its body in the writer's run: an external entry, the body,
+// or nothing (a body in a chunk of its own).
+size_t inlineBodyBytes(void* o) {
+    if (hasExternalBody(getHeader(o))) return sizeof(ExternalBodyEntry);
+    return ownChunkBody(o) ? 0 : largeBodyBytes(o);
+}
+
 // Returns the object a source word addresses, or null when it is not a copyable object: an embedded constant,
 // null, or an address outside both the heap and snapshot space (a permanent object, kept as it is).
 void* sourceObject(HPointer hp) {
@@ -287,7 +324,7 @@ bool copyInto(Snapshot* s, Writer& w, tg::Slot root, std::unordered_map<void*, v
             st = 3;
             order.push_back(o);
             total += getObjectSize(o);
-            if (isLargeHeader(getHeader(o)->tag)) total += largeBodyBytes(o);
+            if (isLargeHeader(getHeader(o)->tag)) total += inlineBodyBytes(o);
             continue;
         }
         work.back().second = true;
@@ -323,24 +360,28 @@ bool copyInto(Snapshot* s, Writer& w, tg::Slot root, std::unordered_map<void*, v
         }
         std::memcpy(c, o, sz);
         if (isLargeHeader(getHeader(o)->tag)) {
-            const size_t bb = largeBodyBytes(o);
-            void* body = w.allocate(bb);
+            void* body;
+            if (hasExternalBody(getHeader(o))) {
+                // HEAP_097: the copy shares the buffer, and holds a reference of its own on it.
+                auto* src = static_cast<const ExternalBodyEntry*>(hpToAddr(largeBodyWord(o)));
+                auto* buf = static_cast<ext::Buffer*>(src->buffer);
+                body = externalEntry(s, w, buf, src->data);
+                if (body != nullptr) ext::ref(buf);
+            } else {
+                const size_t bb = largeBodyBytes(o);
+                body = ownChunkBody(o) ? ownBody(s, bb) : w.allocate(bb);
+                if (body != nullptr) std::memcpy(body, largeBodyOf(o), bb);
+            }
             if (body == nullptr) {
                 if (error) *error = "snapshot space is exhausted";
                 return false;
             }
-            std::memcpy(body, largeBodyOf(o), bb);
-            HPointer bodyHp = hpFromBits(reinterpret_cast<u64>(body));
-            if (getHeader(o)->tag == Tag_LargeStringHeader) {
-                static_cast<LargeStringHeader*>(c)->body = bodyHp;
-            } else {
-                static_cast<LargeByteHeader*>(c)->body = bodyHp;
-            }
+            largeBodyWord(c) = hpFromBits(reinterpret_cast<u64>(body));
         }
         copyOf.emplace(o, c);
         fresh.push_back(c);
         appendObject(s, c);
-        s->heapBytes += sz + (isLargeHeader(getHeader(o)->tag) ? largeBodyBytes(o) : 0);
+        s->heapBytes += sz + (isLargeHeader(getHeader(o)->tag) ? inlineBodyBytes(o) : 0);
     }
 
     // Phase 3: point the new copies at each other (and at earlier ones), keeping each word's tag bits (HEAP_086).
@@ -379,6 +420,9 @@ namespace {
 
 void (*g_materializeHook)(void*) = nullptr;
 void* g_materializeHookCtx = nullptr;
+
+// The release of a snapshot chunk handed to the heap as an external body: the chunk's reference goes back.
+void releaseChunk(void* chunk) { SnapshotSpace::instance().release(static_cast<Chunk*>(chunk)); }
 
 // Finds the index of the snapshot object at `addr` in `s.objects`.
 class IndexOf {
@@ -421,16 +465,36 @@ tg::Slot materialize(const Snapshot& s) {
         if (g_materializeHook) g_materializeHook(g_materializeHookCtx);
         const Header* sh = getHeader(src);
         const u32 tag = sh->tag;
-        if (tag == Tag_LargeStringHeader) {
-            auto* h = static_cast<LargeStringHeader*>(src);
-            HPointer hp = alloc.allocLargeString(largeStringChars(h), sh->size);
-            static_cast<LargeStringHeader*>(Allocator::resolveFast(hp))->hashSlot = h->hashSlot;
+        if (isLargeHeader(tag)) {
+            const bool isString = tag == Tag_LargeStringHeader;
+            // HEAP_097: an external body is shared, and a body in a chunk of its own is handed over as one, both by
+            // reference; any other body is copied.
+            ext::Buffer* buf = nullptr;
+            const void* data = largeBodyOf(src);
+            if (hasExternalBody(sh)) {
+                buf = static_cast<ext::Buffer*>(static_cast<const ExternalBodyEntry*>(hpToAddr(largeBodyWord(src)))->buffer);
+                ext::ref(buf);
+            } else {
+                for (const auto& [body, chunk] : s.ownBodies) {
+                    if (body != data) continue;
+                    chunk->refs.fetch_add(1, std::memory_order_relaxed);
+                    buf = ext::make(data, largeBodyBytes(src), &releaseChunk, chunk, /*hostLent=*/false);
+                    break;
+                }
+            }
+            HPointer hp;
+            if (buf != nullptr) {
+                hp = alloc.allocExternalLarge(isString, buf, data, sh->size);
+            } else if (isString) {
+                hp = alloc.allocLargeString(static_cast<const u16*>(data), sh->size);
+            } else {
+                hp = alloc.allocLargeByteBuffer(static_cast<const u8*>(data), sh->size);
+            }
+            if (isString) {
+                static_cast<LargeStringHeader*>(Allocator::resolveFast(hp))->hashSlot =
+                    static_cast<LargeStringHeader*>(src)->hashSlot;
+            }
             made.push(hp);
-            continue;
-        }
-        if (tag == Tag_LargeByteHeader) {
-            auto* h = static_cast<LargeByteHeader*>(src);
-            made.push(alloc.allocLargeByteBuffer(largeBytesData(h), sh->size));
             continue;
         }
         const size_t sz = getObjectSize(src);

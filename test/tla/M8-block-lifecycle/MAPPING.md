@@ -230,4 +230,6 @@ AUDIT.md entry quoting the new hash prefix (`test/tla/README.md`, "The canary").
 | region | `runtime/src/allocator/ThreadLocalHeap.cpp` | `TLH.majorGCAndShrink` |
 | region | `runtime/src/allocator/Allocator.cpp` | `AL.acquireOldGenBlock` |
 | region | `runtime/src/allocator/Allocator.cpp` | `AL.releaseOldGenBlock` |
+| census | `runtime/src/allocator/ExternalBody.cpp` | `-` |
+| census | `runtime/src/allocator/ExternalBody.hpp` | `-` |
 <!-- canary-pins end -->

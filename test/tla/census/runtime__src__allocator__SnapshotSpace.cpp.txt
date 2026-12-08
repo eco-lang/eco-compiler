@@ -1,5 +1,6 @@
 base_.store(static_cast<char*>(p), std::memory_order_release);
 char* base = base_.load(std::memory_order_relaxed);
+chunk->refs.fetch_add(1, std::memory_order_relaxed);
 committed_.fetch_add(bytes, std::memory_order_relaxed);
 committed_.fetch_add(kGranule, std::memory_order_relaxed);
 committed_.fetch_sub(c->size, std::memory_order_relaxed);

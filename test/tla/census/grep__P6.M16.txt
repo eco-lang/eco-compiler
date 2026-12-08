@@ -53,11 +53,11 @@ runtime/src/allocator/GCStats.hpp: uint64_t pending_residency_pinned_live_bytes 
 runtime/src/allocator/GCStats.hpp: uint64_t residency_live_bytes[RESIDENCY_BUCKETS] = {0};
 runtime/src/allocator/GCStats.hpp: uint64_t residency_pinned_live_bytes = 0;
 runtime/src/allocator/OldGenSpace.cpp: "%zu: popcount %llu x %zu != live_bytes %zu\n", where, id.v,
-runtime/src/allocator/OldGenSpace.cpp: (allocated_bytes >= post_sweep_live_bytes_)
-runtime/src/allocator/OldGenSpace.cpp: (allocated_bytes >= post_sweep_live_bytes_)
+runtime/src/allocator/OldGenSpace.cpp: ((allocated_bytes >= post_sweep_live_bytes_)
+runtime/src/allocator/OldGenSpace.cpp: ((allocated_bytes >= post_sweep_live_bytes_)
 runtime/src/allocator/OldGenSpace.cpp: (frag_stats_.live_bytes >= cell_size) ? frag_stats_.live_bytes - cell_size : 0;
-runtime/src/allocator/OldGenSpace.cpp: ? (allocated_bytes - post_sweep_live_bytes_) : 0;
-runtime/src/allocator/OldGenSpace.cpp: ? (allocated_bytes - post_sweep_live_bytes_) : 0;
+runtime/src/allocator/OldGenSpace.cpp: ? (allocated_bytes - post_sweep_live_bytes_) : 0) + external_promoted_since_major_;
+runtime/src/allocator/OldGenSpace.cpp: ? (allocated_bytes - post_sweep_live_bytes_) : 0) + external_promoted_since_major_;
 runtime/src/allocator/OldGenSpace.cpp: ? allocated_bytes - post_sweep_live_bytes_ : 0;
 runtime/src/allocator/OldGenSpace.cpp: ? post_sweep_live_bytes_ - baseline_black_bytes_ : 0;
 runtime/src/allocator/OldGenSpace.cpp: alloc_stats_.bm.bitmap_free_bytes_at_major += cap - meta.live_bytes;

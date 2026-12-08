@@ -52,7 +52,8 @@ thread runs Elm code or touches the Elm heap. Hosts call in from any thread:
   where it lies. A callback should return promptly.
 - **Incoming ports** (`port in : (T -> msg) -> Sub msg`) take a value from any host thread. It is
   checked against the port's type, queued, and copied into the heap by the eco thread once the
-  current work has finished.
+  current work has finished. Large `Bytes` and Strings can skip the copy: lent memory and large
+  bodies in snapshot memory are taken over as they are ("Lending memory", below).
 - **No garbage collection runs during a callback,** except inside a call to a direct builder
   (below). A callback that does not build directly can rely on the payload, and every span or
   string segment read through its cursor, staying where it is for the whole call.
@@ -419,9 +420,10 @@ Refused flags return `ECO_APP_ERR_BAD_FLAGS` before anything starts, with
 ## Bytes
 
 `Bytes` may sit anywhere in a value. Out, `eco_value_bytes` (`asBytes()`) reads it in place. In, a
-builder copies it (`eco_put_bytes`, `putBytes`) or lets a fill function write it straight into
-snapshot memory (`eco_put_bytes_fill`, `putBytesFill`), so a reader never needs a buffer of its own.
-From `vault.cpp`, on a worker thread:
+builder copies it (`eco_put_bytes`, `putBytes`), lets a fill function write it straight into
+snapshot memory (`eco_put_bytes_fill`, `putBytesFill`), so a reader never needs a buffer of its own,
+or reads it in place from memory you lend (below, "Lending memory"). From `vault.cpp`, on a worker
+thread:
 
 ```cpp
 eco::Builder file{fileRead};
@@ -445,10 +447,11 @@ an ordinary value port, and also has two fast paths in:
   cannot supply the memory without a collection, it fills a buffer that the eco thread copies in
   once.
 - **Send a buffer** (`eco_port_send_buffer(port, data, length, release, ctx)`, `Port::sendBuffer`):
-  the buffer is lent until the eco thread has copied it into the heap, once, and then calls
-  `release(ctx)`, exactly once, on the eco thread, also if the payload is dropped because the
-  program stops. With a NULL `release` the bytes are copied before the call returns. A refused send
-  never calls `release`.
+  the buffer is lent. A large one (8 KiB or more, the heap's large-object threshold) is never copied:
+  the program's Bytes value reads your buffer for as long as the program holds it, and `release(ctx)`
+  comes after that, as for any lend (below). A small one is copied into the heap at delivery and
+  released then. A payload dropped because the program stops is released then. With a NULL
+  `release` the bytes are copied before the call returns. A refused send never calls `release`.
 
 From `test/embed/bytes_host.cpp`, an outgoing Bytes read in place and emitted back reversed, from
 inside the callback:
@@ -478,8 +481,52 @@ const eco::EmitResult rc = input.emit(kChunk, [&](std::span<std::byte> out) -> s
 });
 ```
 
-`std::vector<uint8_t>&&` goes to `Port::sendBuffer` as a lent buffer that the port frees after the
-copy.
+`std::vector<uint8_t>&&` goes to `Port::sendBuffer` as a lent buffer, freed at its release.
+
+### Lending memory
+
+A large `Bytes` or `String` can be lent instead of copied, at any position of any value: the
+program reads your memory in place, wherever its value goes, and gives the memory back when it no
+longer holds it.
+
+```c
+int eco_put_bytes_lent(eco_builder* b, const uint8_t* data, size_t n, eco_port_release release, void* ctx);
+int eco_put_string_utf16_lent(eco_builder* b, const uint16_t* units, size_t n, eco_port_release release, void* ctx);
+```
+
+```cpp
+std::vector<uint8_t> frame = camera.read();             // megabytes
+const std::span<const uint8_t> view(frame);
+b.field("pixels", [&](eco::Builder& p) { p.putBytesLent(view, std::move(frame)); });   // freed at the release
+```
+
+The contract:
+
+- Keep the memory valid and unchanged until `release(ctx)` is called.
+- The program decides when that is, not the message. A lent `Bytes` the program keeps in its model
+  holds your memory for as long as it keeps it. So does an owned value that holds it (a retained one,
+  or one you built and have not sent), and so does any copy of either: a retain of a lent value, and
+  a value made from it in the heap, share your memory instead of copying it.
+- When the call returns 0, `release` is called exactly once. When the call refuses (a wrong type, a
+  NULL address with a length, a spent builder, snapshot space exhausted), `release` is never called,
+  and the memory stays yours.
+- `release` runs on the thread that let go last. When that was the program, or anything else on the
+  eco thread, it runs from the eco thread's event loop, never inside a collection, a callback or a
+  builder call. When it was an owned value you released on another thread, it runs on that thread,
+  inside `eco_value_unref` (`Owned`'s destructor).
+- Small payloads (under 8 KiB) are copied, and the memory released at once.
+- With `ECO_CHECK_LENT=1` in the environment, lent memory is hashed when it is lent (for
+  `eco_port_send_buffer`, at delivery) and again at its release; a difference stops the process with a
+  message. It is a debugging aid: hashing costs a pass over the memory each time.
+
+The heap counts lent bytes towards its collection triggers, so a program that drops lent values
+lets them go about as soon as it would let go of copies. Each lent value costs the heap a 1 KiB
+record besides its header.
+
+Large bodies a snapshot builder writes (`eco_put_bytes_fill`, a long String) and large bodies a
+retain copies take a chunk of snapshot memory of their own from 256 KiB, which the program takes
+over when the value is delivered, instead of copying it: such a chunk stays allocated until the
+program lets go of the value.
 
 ## Threading and callback rules
 
@@ -518,6 +565,8 @@ copy.
   all of them together. A build or a retain that does not fit fails with a reason
   (`ECO_BUILD_NO_SPACE`). Memory goes back as owned values are dropped.
 - Retaining a slice of a larger String or Bytes keeps the whole underlying value.
+- Retaining a large String or Bytes the heap owns copies its bytes; only a value that is already lent
+  (or was handed over from a snapshot) is retained without a copy.
 - A program whose ports or flags use `Char`, `Dict`, `Set`, a custom type or `Dynamic`, or `Bytes`
   inside another type, is native-only: the JavaScript backend rejects those payload types.
 
@@ -580,7 +629,7 @@ Rebuild every host against the new header. Whether a port carries a whole `Bytes
 | `eco_port_send`, `eco_port_send_json` | a builder and `eco_port_send_builder`, or `eco_port_send_value` with an owned value |
 | `eco_port_subscribe`, `eco_port_subscribe_json` | `eco_port_subscribe_value`, reading the payload through its cursor |
 | `eco_port_unsubscribe`, `eco_port_unsubscribe_json` | `eco_port_unsubscribe_value` |
-| `eco_port_send_bytes` | `eco_port_send_buffer` (lent or copied), or `eco_port_emit` |
+| `eco_port_send_bytes` | `eco_port_send_buffer` (lent or copied), `eco_port_emit`, or `eco_put_bytes_lent` in a builder |
 | `eco_port_subscribe_bytes`, `eco_port_subscribe_borrowed` | `eco_port_subscribe_value`, then `eco_value_bytes` on the cursor |
 | `eco_port_unsubscribe_bytes`, `eco_port_unsubscribe_borrowed` | `eco_port_unsubscribe_value` |
 | `eco_borrowed_data`, `eco_borrowed_size` | `eco_value_bytes` |

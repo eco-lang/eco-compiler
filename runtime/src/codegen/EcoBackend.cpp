@@ -2869,6 +2869,10 @@ static_assert(kLargeStringBodyOffset == 8 && kLargeBytesBodyOffset == 8 && kSlic
               "a String form's fields moved; expandStringDataMarkers reads them directly");
 // The address bits of an HPointer word (hpToAddr): a large body's address.
 static constexpr uint64_t kHPointerAddrMask = (1ULL << (POINTER_BITS + 3)) - 1;
+// `kLargeExternalFlag` as a bit of a header's low 32 bits: `refcount` starts after tag, color, pin, age and
+// unboxed (HEAP_097).
+static constexpr uint32_t kLargeExternalHeaderBit = Elm::kLargeExternalFlag << (TAG_BITS + 2 + 1 + 2 + 6);
+static_assert(TAG_BITS + 2 + 1 + 2 + 6 == 16, "the Header layout moved; kLargeExternalHeaderBit reads refcount");
 
 // Emits, before `ci`, the test whether the String `v` is an embedded constant (the Empty constant, for a
 // String) and splits the block there: returns the branch to the constant arm and to the heap arm, `ci`
@@ -3122,11 +3126,17 @@ static void expandStringDataMarkers(Module &m) {
         };
         // A large body's address: the `body` word masked (hpToAddr), a raw pointer at once. The body has no
         // header and never moves, so it must not be, and need not be, a GC pointer (REP_LLVM_001 is about
-        // address space 1).
+        // address space 1). An external body (HEAP_097, `kLargeExternalFlag` in the header's refcount bits)
+        // addresses an ExternalBodyEntry, whose first word is the payload's address: that word is loaded
+        // unconditionally (a body is at least 8 bytes, so the load is safe either way) and selected by the flag.
         auto largeBody = [&](IRBuilder<> &b, Value *obj, uint64_t off) -> Value * {
             Value *wp = b.CreateGEP(i8Ty, obj, ConstantInt::get(i64Ty, off));
             Value *w = b.CreateAlignedLoad(i64Ty, wp, Align(8), "eco.strbody");
-            return b.CreateIntToPtr(b.CreateAnd(w, kHPointerAddrMask), raw, "eco.strdata.large");
+            Value *addr = b.CreateAnd(w, kHPointerAddrMask);
+            Value *entryData = b.CreateAlignedLoad(i64Ty, b.CreateIntToPtr(addr, raw), Align(8), "eco.strext");
+            Value *hdr = b.CreateAlignedLoad(i32Ty, obj, Align(8), "eco.strlhdr");
+            Value *ext = b.CreateICmpNE(b.CreateAnd(hdr, kLargeExternalHeaderBit), ConstantInt::get(i32Ty, 0));
+            return b.CreateIntToPtr(b.CreateSelect(ext, entryData, addr), raw, "eco.strdata.large");
         };
         auto u32At = [&](IRBuilder<> &b, Value *obj, uint64_t off) -> Value * {
             Value *fp = b.CreateGEP(i8Ty, obj, ConstantInt::get(i64Ty, off));

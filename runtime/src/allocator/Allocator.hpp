@@ -68,6 +68,10 @@
 #include "GCReport.hpp"
 
 namespace Elm {
+
+namespace ext {
+struct Buffer;   // ExternalBody.hpp
+}
 class ThreadLocalHeap;
 struct NoCollectBytes;
 namespace gc { class PageWork; }
@@ -221,6 +225,9 @@ public:
     // a String. Returns the header (HEAP_026). A null `data` zeroes the body, or with `blank` leaves it for the
     // caller to fill (`ThreadLocalHeap::allocLargeByteBuffer`).
     HPointer allocLargeByteBuffer(const u8* data, size_t length, bool blank = false);
+    // Allocates a large String or Bytes over lent memory, holding the caller's reference on `buf`
+    // (`ThreadLocalHeap::allocExternalLarge`, HEAP_097). Returns the header.
+    HPointer allocExternalLarge(bool isString, ext::Buffer* buf, const void* data, size_t length);
     // Allocates a Bytes value of `length` bytes (1 to `UINT32_MAX`) without collecting, as
     // `ThreadLocalHeap::tryAllocByteBufferNoCollect` describes, or returns `{_, nullptr}` (HEAP_083).
     NoCollectBytes tryAllocByteBufferNoCollect(size_t length);

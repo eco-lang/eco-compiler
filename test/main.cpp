@@ -23,6 +23,7 @@
 #include "allocator/OldGenSpaceTest.hpp"
 #include "allocator/OldGenCapacityTest.hpp"
 #include "allocator/LargeBodyChurnTest.hpp"
+#include "allocator/ExternalBodyTest.hpp"
 #include "allocator/LargeObjectSpaceTest.hpp"
 #include "allocator/OldGenLazySweepTest.hpp"
 #include "allocator/FreeListBackLinkTest.hpp"
@@ -728,6 +729,17 @@ static IsolatedSuites buildIsolatedSuites() {
     s.largeBodyChurn->add(testLosChunkChurnReusesBlocks);
     s.largeBodyChurn->add(testLosHeaderlessForwardingHazard);
     s.largeBodyChurn->add(testLosHeaderless64KiBChunkIsExact);
+    // External bodies: lent memory read in place (plans/native-port-values.md step 9, HEAP_097).
+    s.largeBodyChurn->add(testExternalYoungDeath);
+    s.largeBodyChurn->add(testExternalKeptThroughCollections);
+    s.largeBodyChurn->add(testExternalCompaction);
+    s.largeBodyChurn->add(testExternalString);
+    s.largeBodyChurn->add(testExternalSnapshotShares);
+    s.largeBodyChurn->add(testExternalSnapshotHandOver);
+    s.largeBodyChurn->add(testExternalBuilderLent);
+    s.largeBodyChurn->add(testExternalReleaseOnHostThread);
+    s.largeBodyChurn->add(testExternalCheckLent);
+    s.largeBodyChurn->add(testExternalPressure);
 
     s.gcPressure = std::make_unique<IsolatedTestRunner::IsolatedTestCaseSuite>("GCPressure");
     // Group A — Allocator-API pressure tests.

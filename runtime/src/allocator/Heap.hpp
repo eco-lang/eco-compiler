@@ -35,7 +35,8 @@
 // Large Strings and Bytes are split in two. A small header object (`LargeStringHeader`,
 // `LargeByteHeader`) is an ordinary heap object; its `body` addresses a payload with no Header of
 // its own, which is pinned and never moved. Such a body is reached only through
-// `largeBodyAddr` and the accessors beside it.
+// `largeBodyAddr` and the accessors beside it. An external one (HEAP_097) has a flag in its header,
+// and its `body` addresses an `ExternalBodyEntry` naming memory someone else owns.
 //
 // The rules in design_docs/invariants.csv in the eco repository that this layout carries are
 // cited by id (HEAP_*).
@@ -591,17 +592,44 @@ typedef struct elm_large_byte_header LargeByteHeader;
 static_assert(sizeof(LargeStringHeader) == 24, "LargeStringHeader must be 24 bytes");
 static_assert(sizeof(LargeByteHeader) == 16, "LargeByteHeader must be 16 bytes");
 
+/**
+ * The body of an external large String or Bytes (HEAP_097): what its `body` word addresses when
+ * `kLargeExternalFlag` is set in its header. `data` is the first payload unit, in memory the entry
+ * does not own; `buffer` is the `ext::Buffer` (ExternalBody.hpp) that keeps that memory lent, on
+ * which the entry holds one reference. In the heap an entry is a header-less large-object cell,
+ * marked, promoted and freed as a body is; in snapshot space it is snapshot memory.
+ */
+struct ExternalBodyEntry {
+    void* data;
+    void* buffer;
+};
+
+// In `header.refcount` of a `LargeStringHeader` or `LargeByteHeader`: the body word addresses an
+// `ExternalBodyEntry` (HEAP_097). Copies of the header (evacuation, promotion, retain) keep it.
+constexpr u32 kLargeExternalFlag = 1u;
+// Returns whether the large String or Bytes whose header is `h` has an external body.
+inline bool hasExternalBody(const Header* h) { return (h->refcount & kLargeExternalFlag) != 0; }
+
 // These accessors are the only code that reads a large body; check-large-body-access.sh rejects
 // `->body` elsewhere. Resolving a body as an object would read its first payload bytes as a Header.
-// The pointers they return stay valid while the body is live; a body never moves.
+// The pointers they return stay valid while the body is live; a body never moves. An external
+// body's payload is read-only: only a body that was just allocated, never an external one, is
+// written through them.
 
 // The distance in bytes from a large body's address to its first payload unit. The body has no
 // header, so it is zero.
 constexpr size_t kLargeBodyPayloadOffset = 0;
-// Returns the address of the body of the large String `h`. `h` must not be null.
-inline void* largeBodyAddr(const LargeStringHeader* h) { return hpToAddr(h->body); }
-// Returns the address of the body of the large Bytes `h`. `h` must not be null.
-inline void* largeBodyAddr(const LargeByteHeader* h) { return hpToAddr(h->body); }
+// Returns the address of the payload of a large String or Bytes whose header is `hdr` and whose
+// `body` word is `body`: the body's own address, or an external entry's `data`.
+inline void* largeBodyAddrOf(const Header* hdr, HPointer body) {
+    void* b = hpToAddr(body);
+    if (__builtin_expect(hasExternalBody(hdr), 0)) return static_cast<ExternalBodyEntry*>(b)->data;
+    return b;
+}
+// Returns the address of the payload of the large String `h`. `h` must not be null.
+inline void* largeBodyAddr(const LargeStringHeader* h) { return largeBodyAddrOf(&h->header, h->body); }
+// Returns the address of the payload of the large Bytes `h`. `h` must not be null.
+inline void* largeBodyAddr(const LargeByteHeader* h) { return largeBodyAddrOf(&h->header, h->body); }
 // Returns the UTF-16 units of the large String `h`; there are `h->header.size` of them.
 inline u16* largeStringChars(const LargeStringHeader* h) {
     return reinterpret_cast<u16*>(static_cast<char*>(largeBodyAddr(h)) + kLargeBodyPayloadOffset);

@@ -461,6 +461,7 @@ inline BlankString allocStringBlank(size_t length) {
         HPointer hp = allocator.allocLargeString(nullptr, length);
         void* header_obj = Allocator::resolveFast(hp);
         LargeStringHeader* lh = static_cast<LargeStringHeader*>(header_obj);
+        assert(!hasExternalBody(&lh->header) && "a blank String is never external (HEAP_097)");
         return BlankString{hp, largeStringChars(lh), static_cast<u32>(length)};
     }
 
@@ -1545,6 +1546,7 @@ inline BlankByteBuffer allocByteBufferBlank(size_t length) {
         HPointer hp = allocator.allocLargeByteBuffer(nullptr, length, /*blank=*/true);
         void* header_obj = Allocator::resolveFast(hp);
         LargeByteHeader* lh = static_cast<LargeByteHeader*>(header_obj);
+        assert(!hasExternalBody(&lh->header) && "a blank Bytes is never external (HEAP_097)");
         return BlankByteBuffer{hp, largeBytesData(lh), static_cast<u32>(length)};
     }
 

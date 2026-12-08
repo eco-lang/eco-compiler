@@ -202,6 +202,8 @@ int putUnit(eco_builder* b);
 int putStringUtf8(eco_builder* b, const char* s, size_t n);
 int putStringUtf16(eco_builder* b, const uint16_t* s, size_t n);
 int putBytes(eco_builder* b, const uint8_t* d, size_t n);
+int putBytesLent(eco_builder* b, const uint8_t* d, size_t n, void (*release)(void*), void* ctx);
+int putStringUtf16Lent(eco_builder* b, const uint16_t* u, size_t n, void (*release)(void*), void* ctx);
 int putBytesFill(eco_builder* b, size_t cap, size_t (*fill)(uint8_t*, size_t, void*), void* user);
 int putBytesFillFrom(eco_builder* b, const Rep& src, size_t cap,
                      size_t (*fill)(const uint8_t*, size_t, uint8_t*, size_t, void*), void* user);

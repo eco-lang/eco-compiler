@@ -927,3 +927,27 @@ None of this is inside a TLA region, adds or reorders an atomic step, a lock or 
 census is unchanged (DirectStore.cpp keeps its test hook a plain eco-thread int). The root set a pause sees is the
 same kind of set the models abstract (stack-map slots, ranges, external words); only the frames the stack walk
 starts from change. **Verdict: no model change needed.** Canary green.
+
+## 2026-12-08: native port values step 9 (external bodies, HEAP_097) — census SnapshotSpace.cpp `7c1655d91e69`; new census pins ExternalBody.cpp `81894732fcab`, ExternalBody.hpp `6b573f21bc92`
+
+Change: a large String or Bytes may now have an *external* body: its header carries `kLargeExternalFlag` (a
+`header.refcount` bit) and its `body` word addresses an `ExternalBodyEntry { data, buffer }` in a header-less,
+raw large-object cell, registered in the large-object index as a body is (kind 0, nursery-owned, re-kinded to 2 at
+promotion). The collector cannot tell the entry from a body and never reads it: `greyObject`'s raw arm marks it
+without a push, the minor colour, `promoteLargeHeader`, `losSweepAtMarkEnd` and the deferred frees treat it as a
+body. The one difference is in `OldGenSpace::freeLosCell` (no TLA region), which, when the cell is in the plain
+eco-thread map `external_.cells`, drops the entry's reference on its `ext::Buffer`; the last reference queues the
+host's release, which the event loop runs outside every pause.
+
+New census pins: ExternalBody.cpp/.hpp hold the buffers' atomic refcount (relaxed add, acq_rel subtract; the
+last subtract frees) and the release queue (a mutex-guarded vector with an atomic count read lock-free by the
+scheduler's readiness check). SnapshotSpace.cpp gains `chunk->refs.fetch_add(1, relaxed)` in `materialize`: a
+snapshot chunk holding a large body of its own is handed to the heap as an external body's buffer, which takes a
+reference on the chunk. Neither is collector state: no marker, sweeper, helper or gang reads a buffer, a queue
+or a snapshot chunk, and the drop in `freeLosCell` runs where the cell is freed, on the eco thread inside a
+pause or at the handoff (deferred frees), as before. In the model an external entry is a raw body: an object
+with no children, marked by the no-push arm, freed by the free path. No atomic step, lock, shared location of a
+modelled protocol or memory order of the collector is added, removed or reordered. **Verdict: no model change
+needed.** (plans/native-port-values.md step 9 had planned the entries in a reservation of their own with an
+entry mark bitmap set in `greyHPointer`, which would have changed this model; the LOS-cell layout was chosen so
+that it does not.)

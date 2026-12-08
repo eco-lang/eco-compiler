@@ -92,6 +92,11 @@ public:
     HPointer bytes(size_t n, u8** out);
     /// The Bytes value `b` shortened to its first `n` bytes (a short fill): its length rewritten in place.
     HPointer shrinkBytes(HPointer b, size_t n);
+    /// A String (`isString`, `n` UTF-16 units) or Bytes (`n` bytes) over the memory `buf` lends (HEAP_097). Takes
+    /// the caller's reference on `buf`: a large value keeps it in an external body; a small one is copied and the
+    /// reference dropped (the release follows). When snapshot space is exhausted the lend is disarmed (no release
+    /// is called) and the null word returned.
+    HPointer lent(bool isString, ext::Buffer* buf, size_t n);
     HPointer box(Unboxable v, u8 kind);
     HPointer dynamic(uint32_t typeId, HPointer payload);
     /// Copies the value `s` (in the heap or another snapshot) into this snapshot, keeping sharing within the
@@ -100,6 +105,8 @@ public:
 
 private:
     void* alloc(size_t bytes);
+    // Memory for a large body: a chunk of its own from `SnapshotSpace::kOwnChunkMin`, else the writer's run.
+    void* bodyMemory(size_t bytes);
     template <class T> T* object(Tag tag, size_t size);
     HPointer word(void* obj) const { return hpFromBits(reinterpret_cast<uint64_t>(obj)); }
     HPointer wide(Tag tag, u16 ctor, const Stack& s, size_t base, size_t n);
