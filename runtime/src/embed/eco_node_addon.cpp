@@ -720,8 +720,10 @@ private:
                         const auto r = std::from_chars(buf, buf + n, i);
                         if (r.ec == std::errc() && r.ptr == buf + n) return call(eco_json_int(b, i));
                     }
-                    double d = 0;
-                    std::from_chars(buf, buf + n, d);
+                    // strtod, not std::from_chars: the libc++ in Xcode 16 and in the static musl build has no
+                    // floating-point from_chars. The JSON lexer (JsonLex.hpp) reads numbers the same way.
+                    buf[n] = '\0';
+                    const double d = std::strtod(buf, nullptr);
                     return call(eco_json_float(b, d));
                 }
             }
