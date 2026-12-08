@@ -472,6 +472,20 @@ HPtr eco_alloc_closure_k(void* func_ptr, uint32_t num_captures,
 // `func_ptr`. The closure must never be written: applying it copies it.
 HPtr eco_intern_closure0(void* func_ptr, uint32_t arity, uint64_t packed);
 
+// The box census (ECO_BOX_CENSUS_OUT, a diagnostic): whether it is on, and the note every boxed Int, Float or
+// Char allocation the runtime makes takes, with that box's tag. It counts the boxes by the stack that made them
+// and writes the counts to the file at exit. Compiled code's boxes reach it only when the program was lowered with
+// ECO_INLINE_ALLOC=0, so that `eco.box` calls `eco_alloc_int` instead of allocating inline.
+extern bool eco_box_census_on;
+void eco_box_census_note(uint32_t tag);
+// The boxes counted in this process so far: out[0] Int, out[1] Float, out[2] Char; zeros when the census is off.
+void eco_box_census_totals(uint64_t out[3]);
+// Writes the stack table (header `int\tfloat\tchar\tstack`, most boxes first) to `path` now. Returns 0, or -1 when the
+// census is off, keeps no stacks here (Windows), or the file cannot be written.
+int eco_box_census_write(const char* path);
+// Turns the census on in this process without an exit dump (unit tests).
+void eco_box_census_start(void);
+
 // Allocates a boxed Int holding `value`, and returns it. May collect.
 HPtr eco_alloc_int(int64_t value);
 
@@ -762,8 +776,10 @@ void eco_dbg_print_float(double value);
 // Prints `[eco.dbg] `, the Char `value` (one code point) in Elm syntax and a newline.
 void eco_dbg_print_char(int32_t value);
 
-// Prints the `num_args` boxed values in `values`, each with the type `type_ids[i]` in the registered type
-// graph, which names constructors and record fields.
+// Prints the `num_args` values in `values`, each with the type `type_ids[i]` in the registered type graph, which
+// names constructors and record fields. A type word holds the type id in bits 29:0 and the value's slot kind in
+// bits 31:30: 0 for a boxed word, 1 to 3 for an Int, Float or Char passed raw (the bits of a double; a code point
+// zero-extended), printed without a box (plans/primitive-boxing-elimination.md step 7b).
 //
 // When there are two values and the first's type is String, it prints `label: value` on one line, as
 // `Debug.log` does; otherwise it prints each value on its own line. A Custom-typed value whose shape does
@@ -796,6 +812,12 @@ HPtr eco_value_to_string(HPtr value);
 // untyped printer prints when `type_id` is negative, out of range or no type graph is registered. May
 // collect.
 HPtr eco_value_to_string_typed(HPtr value, int64_t type_id);
+
+// As `eco_value_to_string_typed`, for a value in a slot: `bits` of slot kind `kind` (0 boxed, 1 Int, 2 Float,
+// 3 Char), so that an Int, Float or Char is printed without being boxed (plans/primitive-boxing-elimination.md;
+// Dynamic.toString and Debug.toString_typed_Int and its kin). With no type graph, a raw value prints as the
+// primitive its kind names. May collect.
+HPtr eco_value_to_string_typed_slot(uint64_t bits, uint8_t kind, int64_t type_id);
 
 //===----------------------------------------------------------------------===//
 // GC Interface

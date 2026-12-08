@@ -108,7 +108,7 @@ struct DirectStore {
         collectForTest();
         return HeapStore{}.box(v, kind);
     }
-    HPointer dynamic(uint32_t typeId, HPointer payload) { return HeapStore{}.dynamic(typeId, payload); }
+    HPointer dynamic(uint32_t typeId, Unboxable v, u8 kind) { return HeapStore{}.dynamic(typeId, v, kind); }
     // A value given whole: a heap value is shared (its word kept); a value in snapshot space (an owned value's) is
     // copied into the heap, which may collect.
     bool copyValue(tg::Slot s, uint64_t* out, std::string* error);

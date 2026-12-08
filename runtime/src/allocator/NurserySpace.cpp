@@ -786,10 +786,11 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
                     }
                     case Tag_Hashed: {
                         ElmHashed* hd = static_cast<ElmHashed*>(static_cast<void*>(scan));
-                        checkChild(hd->value, "hashed-value", 0);
-                        if (hd->hash == 0 || hd->reserved != 0)
-                            std::fprintf(stderr, "[gc-heap-check] BAD HASHED obj=%p hash=%u reserved=%u (HEAP_089)\n",
-                                (void*)scan, (unsigned)hd->hash, (unsigned)hd->reserved);
+                        if (hashedValueKind(hd) == 0) checkChild(hd->value.p, "hashed-value", 0);
+                        if (hd->hash == 0 || hd->reserved != 0 || (hd->header.unboxed & ~3u) != 0)
+                            std::fprintf(stderr, "[gc-heap-check] BAD HASHED obj=%p hash=%u reserved=%u unboxed=%u (HEAP_089)\n",
+                                (void*)scan, (unsigned)hd->hash, (unsigned)hd->reserved,
+                                (unsigned)hd->header.unboxed);
                         break;
                     }
                     case Tag_StringRope: {
@@ -970,7 +971,7 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
                     }
                     case Tag_Hashed: {
                         ElmHashed* hd = static_cast<ElmHashed*>(static_cast<void*>(scan));
-                        checkOGChild(hd->value, scan, "hashed-value", 0);
+                        if (hashedValueKind(hd) == 0) checkOGChild(hd->value.p, scan, "hashed-value", 0);
                         break;
                     }
                     case Tag_StringRope: {
@@ -1765,8 +1766,9 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
         }
 
         case Tag_Hashed: {
+            // A raw Int, Float or Char value (kind 1 to 3, HEAP_089) is not a pointer.
             ElmHashed *hd = static_cast<ElmHashed *>(obj);
-            evacuate(hd->value, oldgen, promoted_objects);
+            if (hashedValueKind(hd) == 0) evacuate(hd->value.p, oldgen, promoted_objects);
             break;
         }
 

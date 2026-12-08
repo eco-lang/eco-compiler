@@ -50,8 +50,7 @@ uint64_t Eco_Kernel_Socket_udpSend(uint64_t to, uint64_t data, int64_t socketId)
 /// Returns the Task that receives the next datagram on socket `socketId`.
 uint64_t Eco_Kernel_Socket_udpReceive(int64_t socketId) {
     ECO_KERNEL_GUARD(
-        HPointer payload = alloc::allocInt(socketId);
-        return enc(makeAsyncBinding<udpReceiveBody>(payload));
+        return enc(makeAsyncBindingRaw<udpReceiveBody>(static_cast<uint64_t>(socketId), Elm::PK_Int));
     )
 }
 
@@ -59,8 +58,7 @@ uint64_t Eco_Kernel_Socket_udpReceive(int64_t socketId) {
 /// Returns the Task that closes socket `socketId`.
 uint64_t Eco_Kernel_Socket_udpClose(int64_t socketId) {
     ECO_KERNEL_GUARD(
-        HPointer payload = alloc::allocInt(socketId);
-        return enc(makeBinding<udpCloseBody>(payload));
+        return enc(makeBindingRaw<udpCloseBody>(static_cast<uint64_t>(socketId), Elm::PK_Int));
     )
 }
 

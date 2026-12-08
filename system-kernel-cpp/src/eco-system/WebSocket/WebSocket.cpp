@@ -179,13 +179,13 @@ HPointer startDial(DialArgs a, TransportFactory factory, TransportFactory h1Fact
     return makeKillHandle(token, &cancelPendingDial);
 }
 
-/// The body of a TLS dial's second stage: takes the `PendingTable` entry whose id is the boxed Int `captured` and
+/// The body of a TLS dial's second stage: takes the `PendingTable` entry whose id is the raw Int `captured` and
 /// starts its dial. Fails with ECANCELED "connect ECANCELED" if the entry is gone, as it is after a heap reset.
-HPointer dialStage2Body(HPointer captured, HPointer resume) {
+HPointer dialStage2Body(uint64_t captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
     ECO_SYSTEM_ASYNC_GUARD(FErr, resume, token, counted,
-        int64_t id = payloadInt(captured);
+        int64_t id = static_cast<int64_t>(captured);
         auto& t = pendingTable();
         auto it = t.m.find(id);
         if (it == t.m.end()) return resumeNow(resume, failFErr("ECANCELED", "connect ECANCELED"));
@@ -213,8 +213,7 @@ HPointer dialPrepared(PoolResult& pr) {
     auto& t = pendingTable();
     int64_t id = t.next++;
     t.m.emplace(id, PendingDial{std::move(r.args), std::move(r.cfg), std::move(r.cfgH1)});
-    HPointer payload = alloc::allocInt(id);
-    return makeAsyncBinding<dialStage2Body>(payload);
+    return makeAsyncBindingRaw<dialStage2Body>(static_cast<uint64_t>(id), Elm::PK_Int);
 }
 
 #endif // !_WIN32
@@ -649,9 +648,9 @@ HPointer wsRejectBody(HPointer captured, HPointer resume) {
     )
 }
 
-HPointer wsAbandonBody(HPointer captured) {
+HPointer wsAbandonBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
-        int64_t id = payloadInt(captured);
+        int64_t id = static_cast<int64_t>(captured);
         ensureWsTables();
         auto& t = wsTables();
         auto it = t.handshakes.find(id);
@@ -694,11 +693,11 @@ HPointer wsCloseBody(HPointer captured, HPointer resume) {
     )
 }
 
-HPointer wsClosedBody(HPointer captured, HPointer resume) {
+HPointer wsClosedBody(uint64_t captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
     ECO_SYSTEM_ASYNC_GUARD(Never, resume, token, counted,
-        int64_t wsId = payloadInt(captured);
+        int64_t wsId = static_cast<int64_t>(captured);
         ensureWsTables();
         WsEntry* e = findWs(wsId);
         if (!e || e->closed) {
@@ -739,11 +738,11 @@ HPointer wsOpenOutgoingBody(HPointer captured) {
     )
 }
 
-HPointer wsPingBody(HPointer captured, HPointer resume) {
+HPointer wsPingBody(uint64_t captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
     ECO_SYSTEM_ASYNC_GUARD(FErr, resume, token, counted,
-        int64_t wsId = payloadInt(captured);
+        int64_t wsId = static_cast<int64_t>(captured);
         ensureWsTables();
         WsEntry* e = findWs(wsId);
         if (!e || e->closed || !e->core) {

@@ -1298,9 +1298,10 @@ class AutoDecode {
 public:
     explicit AutoDecode(const JsonTape::Document& d) : d_(d) {}
 
-    // Builds the type `type` from tape node `root`. Returns true with the boxed value in `*out`, or false with
+    // Builds the type `type` from tape node `root`. Returns true with the value in `*out` in its own kind (an Int,
+    // Float or Char root raw, never boxed: plans/primitive-boxing-elimination.md step 8), or false with
     // `expecting`, `failNode` and `path` set.
-    bool run(uint32_t root, uint32_t type, HPointer* out) {
+    bool run(uint32_t root, uint32_t type, tg::Slot* out) {
         ops_.push_back(Op{OpKind::Decode, root, type, {}, 0});
         while (!ops_.empty()) {
             Op op = std::move(ops_.back());
@@ -1320,7 +1321,7 @@ public:
             }
             if (!ok) return false;
         }
-        if (!b_.finish(out)) return builderFailed(0);
+        if (!b_.finishSlot(out)) return builderFailed(0);
         return true;
     }
 
@@ -1618,10 +1619,12 @@ private:
 // Builds the type `typeId` from the tape `doc` (node 0) and returns the `Result`. A GC point.
 static uint64_t decodeAutoTape(uint32_t typeId, const JsonTape::Document& doc) {
     AutoDecode ad(doc);
-    HPointer out = makeJsonNull();
+    tg::Slot out{};
     if (ad.run(0, typeId, &out)) {
         Unboxable slot;
-        const u8 kind = decodedSlot(Allocator::instance(), out, slot);
+        std::memcpy(&slot, &out.bits, sizeof slot);
+        const u8 kind = out.kind != 0 ? static_cast<u8>(out.kind)
+                                      : decodedSlot(Allocator::instance(), slot.p, slot);
         return makeOkKinded(slot, kind);
     }
     // Failure at the failing node, wrapped in its path from the inside out.
@@ -2802,6 +2805,40 @@ HPtr Elm_Kernel_Json_addEntry(HPtr func, HPtr entry, HPtr array) {
         encodedHP = Export::decode(eco_apply_closure(func, args, 1).toBits());
     }
     return HPtr::fromBits(hpBits(customBoxed(json::kEncArrayCell, {encodedHP, arrayHP})));
+}
+
+// `addEntry` at an Int (Float, Char) entry, which the compiler passes raw (plans/primitive-boxing-elimination.md
+// step 7): the encoder is applied to the entry in its own kind (a slot that is boxed boxes it, the callee's ABI),
+// so nothing is boxed to carry the entry through this kernel.
+static HPtr addEntryRaw(HPtr func, uint64_t bits, u8 kind, HPtr array) {
+    HPointer arrayHP = Export::decode(array.toBits());
+    HPointer encodedHP;
+    {
+        StackRootGuard guard(&arrayHP);
+        EvalParamLayoutN<1> lb{};
+        lb.num_params = 1;
+        lb.kinds[0] = kind;
+        int64_t args[1] = { static_cast<int64_t>(bits) };
+        uint64_t slot = 0;
+        eco_apply_closure_eval(func, args, 1, asLayout(&lb), &slot, 0);
+        encodedHP = Export::decode(slot);
+    }
+    return HPtr::fromBits(hpBits(customBoxed(json::kEncArrayCell, {encodedHP, arrayHP})));
+}
+
+HPtr Elm_Kernel_Json_addEntry_Int(HPtr func, int64_t entry, HPtr array) {
+    return addEntryRaw(func, static_cast<uint64_t>(entry), 1, array);
+}
+
+HPtr Elm_Kernel_Json_addEntry_Float(HPtr func, double entry, HPtr array) {
+    uint64_t bits;
+    std::memcpy(&bits, &entry, sizeof bits);
+    return addEntryRaw(func, bits, 2, array);
+}
+
+// The Char (a code point) arrives as uint64_t, and only its low 32 bits are used.
+HPtr Elm_Kernel_Json_addEntry_Char(HPtr func, uint64_t entry_raw, HPtr array) {
+    return addEntryRaw(func, entry_raw & 0xFFFFFFFFull, 3, array);
 }
 
 // Implementation: returns a new object cell `{ key, value, object }`, newest first. `object` itself is not

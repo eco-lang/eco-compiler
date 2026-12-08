@@ -596,9 +596,12 @@ void NurserySpace::scanEntryP(MinorWorker& w, uint64_t e) {
         case Tag_ByteBufferSlice:
             evacuateP(w, static_cast<ElmByteBufferSlice*>(obj)->base, parent_old);
             break;
-        case Tag_Hashed:
-            evacuateP(w, static_cast<ElmHashed*>(obj)->value, parent_old);
+        case Tag_Hashed: {
+            // A raw Int, Float or Char value (kind 1 to 3, HEAP_089) is not a pointer.
+            ElmHashed* hd = static_cast<ElmHashed*>(obj);
+            if (hashedValueKind(hd) == 0) evacuateP(w, hd->value.p, parent_old);
             break;
+        }
         case Tag_StringRope: {
             ElmStringRope* r = static_cast<ElmStringRope*>(obj);
             evacuateP(w, r->left, parent_old);

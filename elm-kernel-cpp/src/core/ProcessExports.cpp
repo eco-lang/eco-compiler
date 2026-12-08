@@ -24,15 +24,16 @@ static void* sleepKillEval(void* args[]) {
     return reinterpret_cast<void*>(encode(Elm::alloc::unit()));
 }
 
-// Starts one run of a sleep and returns its kill handle. `captured` is the boxed `ElmFloat` delay in
-// milliseconds. Parks `resume` under a Task hold, schedules a timer for the delay carrying the resume token,
-// and returns a closure of `sleepKillEval` that captures the token. Allocates.
+// Starts one run of a sleep and returns its kill handle. `bits` is the delay in milliseconds, a double's bits,
+// captured raw (plans/primitive-boxing-elimination.md step 6c). Parks `resume` under a Task hold, schedules a
+// timer for the delay carrying the resume token, and returns a closure of `sleepKillEval` that captures the
+// token. Allocates.
 //
 // The delay goes through `TimerService::sanitizeDelayMs`, Node's rule: a NaN, infinite or huge delay sleeps
 // 1 ms, while 0 and negative delays wake at once, so `Process.sleep 0` stays a yield.
-static HPointer sleepBindingBody(HPointer captured, HPointer resume) {
-    void* ptr = Allocator::resolveFast(captured);
-    double millis = static_cast<ElmFloat*>(ptr)->value;
+static HPointer sleepBindingBody(uint64_t bits, HPointer resume) {
+    double millis;
+    std::memcpy(&millis, &bits, sizeof millis);
 
     uint64_t resumeToken = Elm::Platform::Scheduler::instance().parkResume(
         resume, Elm::Platform::HoldKind::Task, "Process.sleep");
@@ -52,10 +53,11 @@ static HPointer sleepBindingBody(HPointer captured, HPointer resume) {
 extern "C" {
 
 HPtr Elm_Kernel_Process_sleep(double time) {
-    // The delay is boxed because `makeAsyncBinding` captures its payload as a boxed value.
-    HPointer floatHP = Elm::alloc::allocFloat(time);
+    // The delay is captured raw, in a Float slot: no box.
+    uint64_t bits;
+    std::memcpy(&bits, &time, sizeof bits);
     return HPtr::fromBits(encode(
-        Elm::Platform::makeAsyncBinding<sleepBindingBody>(floatHP)));
+        Elm::Platform::makeAsyncBindingRaw<sleepBindingBody>(bits, Elm::PK_Float)));
 }
 
 } // extern "C"

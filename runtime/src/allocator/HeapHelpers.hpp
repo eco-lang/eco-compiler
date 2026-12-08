@@ -331,6 +331,7 @@ inline void validateNurseryHPtrBits(uint64_t bits) {
 inline HPointer allocInt(i64 value) {
     ElmInt* obj = static_cast<ElmInt*>(
         eco_alloc_with_roots(Tag_Int, sizeof(ElmInt), nullptr, 0, 0));
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Int);
     obj->value = value;
     return Allocator::instance().wrap(obj);
 }
@@ -339,6 +340,7 @@ inline HPointer allocInt(i64 value) {
 inline HPointer allocFloat(f64 value) {
     ElmFloat* obj = static_cast<ElmFloat*>(
         eco_alloc_with_roots(Tag_Float, sizeof(ElmFloat), nullptr, 0, 0));
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Float);
     obj->value = value;
     return Allocator::instance().wrap(obj);
 }
@@ -348,6 +350,7 @@ inline HPointer allocFloat(f64 value) {
 inline HPointer allocChar(u32 value) {
     ElmChar* obj = static_cast<ElmChar*>(
         eco_alloc_with_roots(Tag_Char, sizeof(ElmChar), nullptr, 0, 0));
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Char);
     obj->value = value;
     return Allocator::instance().wrap(obj);
 }

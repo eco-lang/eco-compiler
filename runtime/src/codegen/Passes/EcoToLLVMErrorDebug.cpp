@@ -93,11 +93,25 @@ struct DbgOpLowering : public OpConversionPattern<DbgOp> {
                 Value arg = args[i];
                 int64_t typeId = (*argTypeIds)[i];
 
-                // `valueToI64` turns a ptr(1) into an i64 and passes an i64
-                // through. Nothing checks that an operand is one of those: an
-                // operand of another type is stored as it is, into an i64
-                // slot.
-                Value valAsI64 = valueToI64(rewriter, loc, arg);
+                // The operand's slot kind, from its original type (plans/primitive-boxing-elimination.md step
+                // 7b): an Int (i64), Float (f64) or Char (i32) is passed raw, its kind in bits 31:30 of the type
+                // id word, so the runtime prints it without a box; anything else is a boxed word (kind 0).
+                Type origType = origArgs[i].getType();
+                int64_t kind = 0;
+                Value valAsI64;
+                if (origType.isInteger(64)) {
+                    kind = 1;
+                    valAsI64 = arg;
+                } else if (origType.isF64()) {
+                    kind = 2;
+                    valAsI64 = LLVM::BitcastOp::create(rewriter, loc, i64Ty, arg);
+                } else if (origType.isInteger(32)) {
+                    kind = 3;
+                    valAsI64 = LLVM::ZExtOp::create(rewriter, loc, i64Ty, arg);
+                } else {
+                    // `valueToI64` turns a ptr(1) into an i64 and passes an i64 through.
+                    valAsI64 = valueToI64(rewriter, loc, arg);
+                }
 
                 auto idx = LLVM::ConstantOp::create(rewriter, loc, i32Ty, (int64_t)i);
                 auto zero = LLVM::ConstantOp::create(rewriter, loc, i32Ty, 0);
@@ -105,7 +119,10 @@ struct DbgOpLowering : public OpConversionPattern<DbgOp> {
                                                           ValueRange{zero, idx});
                 LLVM::StoreOp::create(rewriter, loc, valAsI64, valGep);
 
-                auto typeIdCst = LLVM::ConstantOp::create(rewriter, loc, i32Ty, (int64_t)typeId);
+                auto typeIdCst = LLVM::ConstantOp::create(rewriter, loc, i32Ty,
+                                                          static_cast<int64_t>(static_cast<int32_t>(
+                                                              (static_cast<uint32_t>(kind) << 30) |
+                                                              (static_cast<uint32_t>(typeId) & 0x3FFFFFFFu))));
                 auto typeGep = LLVM::GEPOp::create(rewriter, loc, ptrTy, typeArrayTy, typesAlloca,
                                                            ValueRange{zero, idx});
                 LLVM::StoreOp::create(rewriter, loc, typeIdCst, typeGep);

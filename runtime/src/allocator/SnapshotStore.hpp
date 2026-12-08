@@ -98,7 +98,7 @@ public:
     /// is called) and the null word returned.
     HPointer lent(bool isString, ext::Buffer* buf, size_t n);
     HPointer box(Unboxable v, u8 kind);
-    HPointer dynamic(uint32_t typeId, HPointer payload);
+    HPointer dynamic(uint32_t typeId, Unboxable v, u8 kind);
     /// Copies the value `s` (in the heap or another snapshot) into this snapshot, keeping sharing within the
     /// build. Returns the copy's word, or null with `*error` set (a function inside).
     bool copyValue(tg::Slot s, uint64_t* out, std::string* error);

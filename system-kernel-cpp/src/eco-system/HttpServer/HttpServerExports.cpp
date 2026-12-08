@@ -95,7 +95,7 @@ uint64_t Eco_Kernel_HttpServer_closeServer(int64_t serverId, int64_t deadlineMs)
 /// is `key` boxed.
 uint64_t Eco_Kernel_HttpServer_takeUpgrade(int64_t key) {
     ECO_KERNEL_GUARD(
-        return enc(makeBinding<httpServerTakeUpgradeBody>(alloc::allocInt(key)));
+        return enc(makeBindingRaw<httpServerTakeUpgradeBody>(static_cast<uint64_t>(key), Elm::PK_Int));
     )
 }
 

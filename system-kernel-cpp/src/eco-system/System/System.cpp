@@ -281,9 +281,9 @@ HPointer systemGetEnvironmentVariablesBody(HPointer /*captured*/) {
     )
 }
 
-HPointer systemExitWithCodeBody(HPointer captured) {
+HPointer systemExitWithCodeBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
-        int code = static_cast<int>(payloadInt(captured));
+        int code = static_cast<int>(static_cast<int64_t>(captured));
         eco_set_exit_code(code);
         auto& sched = Scheduler::instance();
         if (sched.embedMode()) {
@@ -297,9 +297,9 @@ HPointer systemExitWithCodeBody(HPointer captured) {
     )
 }
 
-HPointer systemSetExitCodeBody(HPointer captured) {
+HPointer systemSetExitCodeBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
-        eco_set_exit_code(static_cast<int>(payloadInt(captured)));
+        eco_set_exit_code(static_cast<int>(static_cast<int64_t>(captured)));
         return succeedUnit();
     )
 }

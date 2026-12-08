@@ -125,6 +125,7 @@ add_executable(test
         allocator/OldGenCapacityTest.cpp
         allocator/LargeBodyChurnTest.cpp
         allocator/ExternalBodyTest.cpp
+        allocator/BoxCensusTest.cpp
         allocator/NurseryLogJamTest.cpp
         allocator/LargeObjectSpaceTest.cpp
         allocator/OldGenLazySweepTest.cpp
@@ -201,6 +202,7 @@ add_executable(test
         kernel/BytesKernelTest.cpp
         kernel/DebugKernelTest.cpp
         kernel/IntArithTest.cpp
+        kernel/ListSortKernelTest.cpp
         kernel/JsArrayKernelTest.cpp
         kernel/KernelExportsTest.cpp
         kernel/RegexKernelTest.cpp

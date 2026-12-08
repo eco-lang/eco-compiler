@@ -173,7 +173,7 @@ HPointer HeapStore::lent(bool isString, ext::Buffer* buf, size_t n) {
 
 HPointer HeapStore::box(Unboxable v, u8 kind) { return alloc::boxElement(v, kind); }
 
-HPointer HeapStore::dynamic(uint32_t typeId, HPointer payload) { return dyn::makeDynamic(typeId, payload); }
+HPointer HeapStore::dynamic(uint32_t typeId, Unboxable v, u8 kind) { return dyn::makeDynamicSlot(typeId, v, kind); }
 
 // ===================================================================================================
 // The front end
@@ -879,9 +879,8 @@ bool BasicBuilder<Store>::end() {
     }
     case FrameKind::Dynamic: {
         if (n != 1) return fail("a Dynamic needs its value", BuildError::Incomplete);
-        const uint8_t kind = stack_.kind(base);
-        HPointer payload = kind == 0 ? stack_.get(base).p : store_.box(stack_.get(base), kind);
-        built = store_.dynamic(f.elemType, payload);
+        // The value in its own kind: a raw Int, Float or Char is kept raw (no box).
+        built = store_.dynamic(f.elemType, stack_.get(base), stack_.kind(base));
         break;
     }
     case FrameKind::JsonArray: {

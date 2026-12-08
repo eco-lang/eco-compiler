@@ -185,6 +185,23 @@ tg::Form collectChildren(HPointer d, Elm::alloc::RootedElems& elems, std::vector
     return v.form;
 }
 
+// Returns the payload of the Dynamic `d` as the raw bits of slot kind `want` (1 Int, 2 Float, 3 Char): as it is
+// when the Dynamic holds it raw, read from its box when it holds a boxed Int, Float or Char. Does not allocate.
+uint64_t rawPayload(HPointer d, u8 want) {
+    tg::Slot s = dyn::slotOf(d);
+    if (s.kind != 0) return want == 3 ? (s.bits & 0xFFFFFFFFull) : s.bits;
+    const char* base = static_cast<const char*>(Allocator::resolveFast(hpFromBits(s.bits))) + sizeof(Header);
+    uint64_t bits = 0;
+    if (want == 3) {
+        uint32_t c;
+        std::memcpy(&c, base, sizeof c);
+        bits = c;
+    } else {
+        std::memcpy(&bits, base, sizeof bits);
+    }
+    return bits;
+}
+
 // Returns a new Dynamic for element `i` of `elems` at `types[i]`. A GC point.
 HPointer dynamicOfElem(const Elm::alloc::RootedElems& elems, const std::vector<uint32_t>& types, size_t i) {
     Elm::Unboxable u = elems.get(i);
@@ -230,6 +247,24 @@ uint64_t Eco_Kernel_Dynamic_from_typed(uint64_t v, int64_t typeId) {
     ECO_KERNEL_GUARD(return enc(dyn::makeDynamic(static_cast<uint32_t>(typeId), dec(v)));)
 }
 
+/// `from v` at an Int (Float, Char) `v`, which the compiler passes raw with its type id: the Dynamic holds it raw
+/// (plans/primitive-boxing-elimination.md step 6e, HEAP_092), so nothing is boxed.
+uint64_t Eco_Kernel_Dynamic_from_typed_Int(int64_t v, int64_t typeId) {
+    ECO_KERNEL_GUARD(return enc(dyn::makeDynamicSlot(static_cast<uint32_t>(typeId), alloc::unboxedInt(v), 1));)
+}
+
+uint64_t Eco_Kernel_Dynamic_from_typed_Float(double v, int64_t typeId) {
+    ECO_KERNEL_GUARD(return enc(dyn::makeDynamicSlot(static_cast<uint32_t>(typeId), alloc::unboxedFloat(v), 2));)
+}
+
+/// The Char (a code point) arrives as uint64_t, and only its low 32 bits are used.
+uint64_t Eco_Kernel_Dynamic_from_typed_Char(uint64_t v, int64_t typeId) {
+    ECO_KERNEL_GUARD(
+        return enc(dyn::makeDynamicSlot(static_cast<uint32_t>(typeId),
+                                        alloc::unboxedChar(static_cast<uint32_t>(v & 0xFFFFFFFFu)), 3));
+    )
+}
+
 /// `from` called without a type id: the compiler only calls the typed symbol.
 uint64_t Eco_Kernel_Dynamic_from(uint64_t v) {
     ECO_KERNEL_GUARD(
@@ -261,9 +296,29 @@ int64_t Eco_Kernel_Dynamic_typeIdOf(uint64_t d) {
     ECO_KERNEL_GUARD(return static_cast<int64_t>(dyn::typeIdOf(dec(d)));)
 }
 
-/// The payload of the Dynamic `d`, every bit of its word; the caller unboxes it at its type.
+/// The payload of the Dynamic `d`, boxed, every bit of a boxed word kept; the caller unboxes it at its type. A raw
+/// Int, Float or Char is boxed here: this root's result is a type variable (its ABI).
 uint64_t Eco_Kernel_Dynamic_unsafeValue(uint64_t d) {
-    ECO_KERNEL_GUARD(return enc(dyn::payloadOf(dec(d)));)
+    ECO_KERNEL_GUARD(return enc(dyn::payloadBoxed(dec(d)));)
+}
+
+/// `unsafeValue` at an Int (Float, Char) result, selected by the call's result type: the payload raw, unboxed when
+/// it is a boxed Int, Float or Char of an older Dynamic. Nothing is boxed.
+int64_t Eco_Kernel_Dynamic_unsafeValue_Int(uint64_t d) {
+    ECO_KERNEL_GUARD(return static_cast<int64_t>(rawPayload(dec(d), 1));)
+}
+
+double Eco_Kernel_Dynamic_unsafeValue_Float(uint64_t d) {
+    ECO_KERNEL_GUARD(
+        uint64_t bits = rawPayload(dec(d), 2);
+        double f;
+        std::memcpy(&f, &bits, sizeof f);
+        return f;
+    )
+}
+
+uint32_t Eco_Kernel_Dynamic_unsafeValue_Char(uint64_t d) {
+    ECO_KERNEL_GUARD(return static_cast<uint32_t>(rawPayload(dec(d), 3));)
 }
 
 /// The children of the Dynamic `d`, each a Dynamic of its own type (`Dynamic.Internal.children`).
@@ -312,12 +367,13 @@ uint64_t Eco_Kernel_Dynamic_ctorNameOf(uint64_t d) {
     )
 }
 
-/// `Debug.toString` of the value the Dynamic `d` holds.
+/// `Debug.toString` of the value the Dynamic `d` holds, read in its own kind (a raw Int, Float or Char is printed
+/// without a box).
 uint64_t Eco_Kernel_Dynamic_toString(uint64_t d) {
     ECO_KERNEL_GUARD(
-        HPointer h = dec(d);
-        uint32_t id = dyn::typeIdOf(h);
-        return eco_value_to_string_typed(Elm::HPtr::fromHPointer(dyn::payloadOf(h)), static_cast<int64_t>(id)).toBits();
+        tg::Slot s = dyn::slotOf(dec(d));
+        return eco_value_to_string_typed_slot(s.bits, static_cast<uint8_t>(s.kind), static_cast<int64_t>(s.type))
+            .toBits();
     )
 }
 

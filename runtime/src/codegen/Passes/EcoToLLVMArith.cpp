@@ -1256,7 +1256,25 @@ struct HashedValueOpLowering : public OpConversionPattern<HashedValueOp> {
     matchAndRewrite(HashedValueOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         Location loc = op.getLoc();
-        rewriter.replaceOp(op, valuehash::loadHashedValue(rewriter, loc, adaptor.getHashed(), runtime));
+        Type resTy = op.getResult().getType();
+        if (isa<eco::ValueType>(resTy)) {
+            rewriter.replaceOp(op, valuehash::loadHashedValue(rewriter, loc, adaptor.getHashed(), runtime));
+            return success();
+        }
+        // A Hashed Int, Float or Char: a wrapper whose value slot holds the primitive raw (HEAP_089).
+        Value base = valuehash::hashedObject(rewriter, loc, adaptor.getHashed(), runtime);
+        Value off = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(), valuehash::kHashedValueOffset);
+        Value fieldPtr = LLVM::GEPOp::create(rewriter, loc, base.getType(), rewriter.getI8Type(), base, ValueRange{off});
+        Value word = LLVM::LoadOp::create(rewriter, loc, rewriter.getI64Type(), fieldPtr, 8).getResult();
+        Value out = word;
+        if (resTy.isF64()) {
+            out = LLVM::BitcastOp::create(rewriter, loc, rewriter.getF64Type(), word);
+        } else if (resTy.isInteger(32)) {
+            out = LLVM::TruncOp::create(rewriter, loc, rewriter.getI32Type(), word);
+        } else if (!resTy.isInteger(64)) {
+            return rewriter.notifyMatchFailure(op, "eco.hashed.value: result must be !eco.value, i64, f64 or i32");
+        }
+        rewriter.replaceOp(op, out);
         return success();
     }
 };

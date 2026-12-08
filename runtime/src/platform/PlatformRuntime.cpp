@@ -40,6 +40,14 @@ static inline bool hpIsConstant(HPointer h) {
     return h.ptr_ind != 0;
 }
 
+// Ends the process: an effect manager's state came back as a raw Int, Float or Char. Every manager is C++ with a
+// boxed state, and the dispatch reads it as a pointer, so this is a runtime defect in every build.
+[[noreturn]] static void managerStateDefect(const char* where) {
+    std::fprintf(stderr, "[eco] FATAL: effect-manager %s state is not boxed\n", where);
+    std::fflush(stderr);
+    std::abort();
+}
+
 // Returns the address of the object `h` refers to, or null for an embedded
 // constant.
 static inline void* resolveHP(HPointer h) {
@@ -113,7 +121,7 @@ void PlatformRuntime::syncHeapGeneration() {
     dispatchActive_ = false;
     effectsScratch_.clear();
     modelStorage_ = 0;
-    modelRooted_ = false;   // the value root went with the old root set
+    modelKind_ = 0;
     sendToAppClosure_ = 0;
     flagsInit_ = 0;
     flagsType_.store(0xFFFFFFFFu);
@@ -134,8 +142,8 @@ void PlatformRuntime::registerRootScanner() {
             if (flagsInit_ != 0)
                 evacuate(flagsInit_);
 
-            // Model storage (also a value root, but double-evacuating is safe)
-            if (modelStorage_ != 0)
+            // The model, when it is boxed (a raw Int, Float or Char is not a pointer, HEAP_045)
+            if (modelStorage_ != 0 && modelKind_ == 0)
                 evacuate(modelStorage_);
 
             // Per-manager registered closures (init/onEffects/onSelfMsg/
@@ -176,7 +184,8 @@ void PlatformRuntime::registerRootScanner() {
                 evacuate(activeBatch_.cmdBag);
                 evacuate(activeBatch_.subBag);
                 for (auto& [home, per] : effectsScratch_) {
-                    for (auto& enc : per.cmdHPs) evacuate(enc);
+                    for (auto& cs : per.cmdHPs)
+                        if (cs.kind == 0) evacuate(cs.bits);   // a raw Int, Float or Char is not a pointer
                     for (auto& enc : per.subHPs) evacuate(enc);
                 }
             }
@@ -292,10 +301,9 @@ HPointer PlatformRuntime::setupEffects(HPointer sendToAppClosure) {
                     assert(rootTask->header.tag == Tag_Task
                            && "effect-manager init process root must be a Task");
                     if (rootTask->ctor == Task_Succeed) {
-                        // Effect-manager init state must be a boxed HPointer
-                        // (asserted).
-                        assert((rootTask->header.unboxed & 0x3) == 0
-                               && "effect-manager init state must be boxed");
+                        // Effect-manager init state must be a boxed HPointer: a raw one would be read as a
+                        // pointer, so this is checked in every build.
+                        if ((rootTask->header.unboxed & 0x3) != 0) managerStateDefect("init");
                         initialState = rootTask->value.p;
                     }
                 }
@@ -343,19 +351,32 @@ void PlatformRuntime::enqueueEffects(HPointer cmdBag, HPointer subBag) {
     effectsActive_ = false;
 }
 
+// Pushes the encoded HPointer `e` onto `elems`: a boxed Int, Float or Char (a payload a generic `Platform.leaf`
+// made, PORT_002) unboxed with its kind, as a list of it must be (HEAP_046), anything else as it is.
+static void pushEncoded(alloc::RootedElems& elems, uint64_t e) {
+    Unboxable v;
+    v.p = decodeHP(e);
+    const u8 kind = alloc::arrayKindOf(v, 0);
+    elems.push(alloc::convertToKind(v, 0, kind), kind);
+}
+
 // Returns the Elm list of the encoded HPointers in `encoded`, in order. A GC
 // point. The elements are copied into a rooted sequence first; `encoded` is
 // expected to be scanned too (effectsScratch_ during a dispatch), so both stay
-// current. A boxed Int, Float or Char (an outgoing port's payload, PORT_002) is
-// stored unboxed with its kind, as a list of it must be (HEAP_046); the port
-// manager's reader boxes it again (PortRuntime.cpp gatherList).
+// current.
 static HPointer listFromEncoded(const std::vector<uint64_t>& encoded) {
     alloc::RootedElems elems(encoded.size());
-    for (uint64_t e : encoded) {
-        Unboxable v;
-        v.p = decodeHP(e);
-        const u8 kind = alloc::arrayKindOf(v, 0);
-        elems.push(alloc::convertToKind(v, 0, kind), kind);
+    for (uint64_t e : encoded) pushEncoded(elems, e);
+    return alloc::listFromUnboxables(elems);
+}
+
+// As above for command slots: a raw Int, Float or Char (from `Platform.leaf_Int` and its kin) goes in with its kind,
+// unboxed and never boxed (REP_BOX_001); the port manager reads it raw (PortRuntime.cpp gatherList).
+static HPointer listFromEncoded(const std::vector<KSlot>& slots) {
+    alloc::RootedElems elems(slots.size());
+    for (const auto& cs : slots) {
+        if (cs.kind != 0) elems.push(unboxableOf(cs), cs.kind);
+        else pushEncoded(elems, cs.bits);
     }
     return alloc::listFromUnboxables(elems);
 }
@@ -432,8 +453,7 @@ void PlatformRuntime::dispatchEffects() {
                 assert(rootTask->header.tag == Tag_Task
                        && "effect-manager onEffects process root must be a Task");
                 if (rootTask->ctor == Task_Succeed) {
-                    assert((rootTask->header.unboxed & 0x3) == 0
-                           && "effect-manager state must be boxed");
+                    if ((rootTask->header.unboxed & 0x3) != 0) managerStateDefect("onEffects");
                     ms.state = encodeHP(rootTask->value.p);
                 }
             }
@@ -470,9 +490,12 @@ void PlatformRuntime::gatherEffects(
         u16 ctor = static_cast<u16>(custom->ctor);
 
         if (ctor == Fx_Leaf) {
-            // Leaf: values[0] = home (ElmString), values[1] = value
+            // Leaf: values[0] = home (ElmString), values[1] = value, in its own kind: an outgoing port's Int,
+            // Float or Char payload is raw (`Platform.leaf_Int` and its kin, PORT_002).
             HPointer homeHP = custom->values[0].p;
-            HPointer value = custom->values[1].p;
+            const u8 valueKind = static_cast<u8>(customSlotKind(custom, 1));
+            const Unboxable rawValue = custom->values[1];
+            HPointer value = valueKind == 0 ? custom->values[1].p : listNil();
 
             // Resolve and extract the home string
             void* homePtr = resolveHP(homeHP);
@@ -482,6 +505,37 @@ void PlatformRuntime::gatherEffects(
             // If manager not registered, silently drop the effect.
             auto it = effects.find(home);
             if (it == effects.end()) continue;
+
+            if (valueKind != 0) {
+                // A raw payload. With no Fx_Map above it, or a manager whose map is the identity (an outgoing
+                // port's), it is gathered as it is; otherwise the map, or the taggers, are called with it in its
+                // own kind (a slot that is boxed boxes it: the callee's ABI).
+                uint64_t rawBits;
+                std::memcpy(&rawBits, &rawValue, sizeof rawBits);
+                const KSlot raw{rawBits, valueKind};
+                auto miIt = managers_.find(home);
+                const bool identity = isCmd && miIt != managers_.end() && miIt->second.cmdMapIsIdentity;
+                if (alloc::isNil(taggersLocal) || identity) {
+                    if (isCmd) it->second.cmdHPs.push_back(raw);
+                    else it->second.subHPs.push_back(encodeHP(alloc::boxElement(rawValue, valueKind)));
+                    continue;
+                }
+                HPointer mapFn = miIt == managers_.end() ? listNil()
+                                                          : decodeHP(isCmd ? miIt->second.cmdMap : miIt->second.subMap);
+                HPointer mapped;
+                if (alloc::isNil(mapFn) || hpIsConstant(mapFn)) {
+                    mapped = applyTaggers(taggersLocal, raw);
+                } else {
+                    Elm::StackRootGuard guard({ &mapFn, &taggersLocal });
+                    HPointer applyFn = makeApplyTaggersClosure(taggersLocal);
+                    Elm::StackRootGuard applyGuard(&applyFn);
+                    const KSlot mapArgs[2] = {boxedSlot(applyFn), raw};
+                    mapped = callClosureBoxed(mapFn, mapArgs, 2);
+                }
+                if (isCmd) it->second.cmdHPs.push_back(boxedSlot(mapped));
+                else it->second.subHPs.push_back(encodeHP(mapped));
+                continue;
+            }
 
             HPointer effect;
             if (alloc::isNil(taggersLocal)) {
@@ -520,7 +574,7 @@ void PlatformRuntime::gatherEffects(
             // mutate the effects map, and encoded entries are evacuated by
             // the external root scanner while dispatchActive_ is set.
             if (isCmd) {
-                it->second.cmdHPs.push_back(encodeHP(effect));
+                it->second.cmdHPs.push_back(boxedSlot(effect));
             } else {
                 it->second.subHPs.push_back(encodeHP(effect));
             }
@@ -549,6 +603,25 @@ void PlatformRuntime::gatherEffects(
             gatherStack_.push_back({encodeHP(innerBag), encodeHP(newTaggers)});
         }
     }
+}
+
+HPointer PlatformRuntime::applyTaggers(HPointer taggers, KSlot value) {
+    // `result` and the cursor must survive each call, which runs Elm code that may GC; `value` is used only by the
+    // first call, which roots it if it is boxed.
+    HPointer result = listNil();
+    Elm::StackRootGuard guard(&result);
+    bool first = true;
+    Elm::alloc::RootedListCursor cursor(taggers);
+    Elm::Unboxable tagHead;
+    u8 tagKind;
+    while (cursor.read(tagHead, tagKind)) {
+        const KSlot arg = first ? value : boxedSlot(result);
+        result = callClosureBoxed(tagHead.p, &arg, 1);
+        first = false;
+        cursor.advance();
+    }
+    if (first) return value.kind == 0 ? unboxableOf(value).p : alloc::boxElement(unboxableOf(value), value.kind);
+    return result;
 }
 
 HPointer PlatformRuntime::applyTaggers(HPointer taggers, HPointer value) {
@@ -650,8 +723,7 @@ void PlatformRuntime::handleSelfMsg(const std::string& home, HPointer msg) {
             assert(rootTask->header.tag == Tag_Task
                    && "effect-manager onSelfMsg process root must be a Task");
             if (rootTask->ctor == Task_Succeed) {
-                assert((rootTask->header.unboxed & 0x3) == 0
-                       && "effect-manager state must be boxed");
+                if ((rootTask->header.unboxed & 0x3) != 0) managerStateDefect("onSelfMsg");
                 HPointer newState = rootTask->value.p;
                 // Only write back if onSelfMsg actually changed the state.
                 // sendToApp inside onSelfMsg runs the app's update cycle
@@ -687,9 +759,7 @@ static void* workerSendToAppEvaluator(void* rawArgs[]) {
     HPointer impl = decodeHP(implEnc);
     HPointer msg = decodeHP(msgEnc);
 
-    // Access model storage via the PlatformRuntime singleton
     auto& runtime = PlatformRuntime::instance();
-    HPointer currentModel = decodeHP(runtime.getModelStorage());
 
     // Access impl fields. impl is a Record with fields in canonical order:
     // For Platform.worker's impl: { init, subscriptions, update }
@@ -701,36 +771,32 @@ static void* workerSendToAppEvaluator(void* rawArgs[]) {
     HPointer updateFn = implRec->values[2].p;       // update
     HPointer subscriptionsFn = implRec->values[1].p; // subscriptions
 
-    // subscriptionsFn must survive the update closure (callClosure2 below);
-    // newCmd and newModel must survive the subscriptions closure call.
+    // subscriptionsFn must survive the update closure; newCmd must survive the subscriptions closure call.
     Elm::StackRootGuard subs_guard(&subscriptionsFn);
 
-    // Call update(msg, model) -> (newModel, cmd)
-    HPointer pair = Scheduler::callClosure2(updateFn, msg, currentModel);
+    // update msg model -> (newModel, cmd). The model is passed in its own kind (HEAP_045): a raw Int, Float or
+    // Char is not boxed for the call. `msg` is boxed (a message is a custom type or a value a tagger made).
+    // `callClosureK` roots its kind-0 arguments for the call.
+    const KSlot updArgs[2] = {boxedSlot(msg), runtime.model()};
+    HPointer pair = callClosureBoxed(updateFn, updArgs, 2);
 
-    // Extract tuple fields
     void* pairPtr = resolveHP(pair);
     if (!pairPtr) return reinterpret_cast<void*>(encodeHP(Elm::alloc::unit()));
-    // Same unboxed-slot hazard as `initWorker`'s init tuple — see the comment
-    // there. `update : Msg -> Model -> ( Model, Cmd Msg )` returns the model in
-    // slot a, and for an unboxed model type that slot is a raw scalar.
+    // `update : Msg -> Model -> ( Model, Cmd Msg )` returns the model in slot a, raw when its type is Int, Float
+    // or Char (header.unboxed bits 1:0), and the command, always boxed, in slot b.
     Tuple2* tuple = static_cast<Tuple2*>(pairPtr);
-    const u32 updModelKind = tuple->header.unboxed & 0x3;
-    const u32 updCmdKind = (tuple->header.unboxed >> 2) & 0x3;
-    Elm::Unboxable updModelSlot = tuple->a;
-    HPointer newModel = Elm::alloc::boxElement(updModelSlot, updModelKind);
-
-    pairPtr = resolveHP(pair);
-    if (!pairPtr) return reinterpret_cast<void*>(encodeHP(Elm::alloc::unit()));
-    tuple = static_cast<Tuple2*>(pairPtr);
-    HPointer newCmd = Elm::alloc::boxElement(tuple->b, updCmdKind);
+    const u8 updModelKind = static_cast<u8>(tuple->header.unboxed & 0x3);
+    uint64_t updModelBits;
+    std::memcpy(&updModelBits, &tuple->a, sizeof updModelBits);
+    HPointer newCmd = tuple->b.p;
 
     // Update model storage
-    runtime.setModelStorage(encodeHP(newModel));
+    runtime.setModel(updModelBits, updModelKind);
 
     // Get new subscriptions. newCmd survives across this call.
     Elm::StackRootGuard cmd_guard(&newCmd);
-    HPointer newSubs = Scheduler::callClosure1(subscriptionsFn, newModel);
+    const KSlot subArgs[1] = {runtime.model()};
+    HPointer newSubs = callClosureBoxed(subscriptionsFn, subArgs, 1);
 
     // Enqueue effects
     runtime.enqueueEffects(newCmd, newSubs);
@@ -758,11 +824,14 @@ namespace {
 
 }  // namespace
 
-HPointer PlatformRuntime::makeFlags() {
+KSlot PlatformRuntime::makeFlags() {
     // An eco/system Environment program's flags come from the program itself.
-    if (flagsInit_ != 0) return Scheduler::callClosure1(decodeHP(flagsInit_), unit());
+    if (flagsInit_ != 0) {
+        const KSlot unitArg[1] = {boxedSlot(unit())};
+        return callClosureK(decodeHP(flagsInit_), unitArg, 1);
+    }
     const uint32_t t = flagsType();
-    if (t == 0xFFFFFFFFu) return unit();   // the program takes no host flags; anything given is ignored
+    if (t == 0xFFFFFFFFu) return boxedSlot(unit());   // the program takes no host flags; anything given is ignored
     const int kind = embedapi::typeKind(t);
     snapshot::Snapshot* given = pendingFlags_;
     if (given) {
@@ -775,24 +844,22 @@ HPointer PlatformRuntime::makeFlags() {
             snapshot::Snapshot* s;
             ~Drop() { snapshot::unref(s); }
         } drop{given};
-        if (kind == ECO_UNIT) return unit();   // flags of type () ignore what was given
+        if (kind == ECO_UNIT) return boxedSlot(unit());   // flags of type () ignore what was given
         if (given->root.type != t || given->graph != tg::graph()) badFlags("Expecting " + embedapi::typePrint(t) + ", not " +
                                             embedapi::typePrint(given->root.type));
         tg::Slot s = snapshot::materialize(*given);
-        Unboxable u;
-        std::memcpy(&u, &s.bits, sizeof u);
-        return s.kind == 0 ? u.p : Elm::alloc::boxElement(u, static_cast<u8>(s.kind));
+        return KSlot{s.bits, static_cast<uint8_t>(s.kind)};
     }
     // No flags given: `()`, Nothing or JSON null, as JSON's `null` decoded.
     switch (kind) {
-        case ECO_UNIT: return unit();
+        case ECO_UNIT: return boxedSlot(unit());
         case ECO_MAYBE: {
             dyn::Builder b(dyn::HeapStore{}, t);
             HPointer out;
-            if (b.beginMaybe(tg::kNoType, false) && b.finish(&out)) return out;
+            if (b.beginMaybe(tg::kNoType, false) && b.finish(&out)) return boxedSlot(out);
             badFlags(b.error());
         }
-        case ECO_JSON: return hpFromBits(json::nullWord());
+        case ECO_JSON: return boxedSlot(hpFromBits(json::nullWord()));
         default: badFlags("Expecting " + embedapi::typePrint(t) + ", but no flags were given");
     }
 }
@@ -803,16 +870,15 @@ HPointer PlatformRuntime::initWorker(HPointer impl) {
     // Root `impl` across making the flags, which allocates. The caller's
     // statepoint relocation does not update this frame's by-value copy.
     Elm::StackRootGuard implGuard(&impl);
-    HPointer flags = makeFlags();
+    // The flags in their own kind: an Int, Float or Char flag is passed to `init` raw.
+    KSlot flags = makeFlags();
 
-    // Root `impl` and `flags` across callClosure1: the closure body may
-    // collect, which moves heap objects, and an unrooted local would keep
-    // the old address.
+    // Root `impl` (and boxed flags) across the init call: the closure body may collect, which moves heap objects,
+    // and an unrooted local would keep the old address. A raw flag is not rooted.
     uint64_t impl_bits = encodeHP(impl);
-    uint64_t flags_bits = encodeHP(flags);
     Elm::EcoRootMark saved_range = Elm::ecoRootMark();
     Elm::ecoRoot1Push(reinterpret_cast<Elm::HPointer*>(&impl_bits));
-    Elm::ecoRoot1Push(reinterpret_cast<Elm::HPointer*>(&flags_bits));
+    if (flags.kind == 0) Elm::ecoRoot1Push(reinterpret_cast<Elm::HPointer*>(&flags.bits));
 
     void* implPtr = resolveHP(impl);
     if (!implPtr) { Elm::ecoRootRelease(saved_range); return emptyRecord(); }
@@ -821,11 +887,10 @@ HPointer PlatformRuntime::initWorker(HPointer impl) {
     // impl fields in canonical order: init=0, subscriptions=1, update=2
     HPointer initFn = implRec->values[0].p;
 
-    HPointer initPair = Scheduler::callClosure1(initFn, decodeHP(flags_bits));
+    HPointer initPair = callClosureBoxed(initFn, &flags, 1);
 
-    // Re-read impl from the rooted slot (callClosure1 may have moved it).
+    // Re-read impl from the rooted slot (the call may have moved it).
     impl  = decodeHP(impl_bits);
-    flags = decodeHP(flags_bits);
     Elm::ecoRootRelease(saved_range);
 
     // Re-resolve impl after closure call
@@ -833,41 +898,22 @@ HPointer PlatformRuntime::initWorker(HPointer impl) {
     if (!implPtr) return emptyRecord();
 
     // Extract (model, cmd) from the init result. cmd0 must remain rooted
-    // across allocClosure / setupEffects / callClosure1 below — the GC will
+    // across allocClosure / setupEffects / the subscriptions call below — the GC will
     // move it during any of those allocations and our local copy would
     // otherwise become stale by the time we hand it to enqueueEffects.
     void* pairPtr = resolveHP(initPair);
     if (!pairPtr) return emptyRecord();
 
-    // The model slot may be UNBOXED. `( Int, Cmd msg )` stores a raw i64 in
-    // slot a and says so in `header.unboxed` (2 bits per slot, 00=boxed HPointer,
-    // 01=Int, 10=Float, 11=Char). Reading `.p` unconditionally reinterprets
-    // that scalar as a pointer: for `init _ = ( 0, … )` the word is 0, and
-    // the first resolve of it dereferences null.
-    //
-    // Box it: the platform boundary is all-boxed both ways — `callClosure1/2`
-    // hand the model back to Elm through the all-boxed arg layout, and a
-    // root slot must not hold a raw scalar, which `modelStorage_` becomes
-    // below.
-    //
-    // `boxElement` ALLOCATES for an unboxed kind, which can move `initTuple`,
-    // so `initPair` is re-resolved before slot b is read.
+    // The model slot may be unboxed: `( Int, Cmd msg )` stores a raw i64 in slot a and says so in
+    // `header.unboxed` (2 bits per slot, 00=boxed HPointer, 01=Int, 10=Float, 11=Char). The model is kept as that
+    // slot, raw with its kind (HEAP_045); the command in slot b is always boxed.
     Tuple2* initTuple = static_cast<Tuple2*>(pairPtr);
-    const u32 initModelKind = initTuple->header.unboxed & 0x3;
-    const u32 initCmdKind = (initTuple->header.unboxed >> 2) & 0x3;
-    Elm::Unboxable initModelSlot = initTuple->a;
-    HPointer model = Elm::alloc::boxElement(initModelSlot, initModelKind);
+    const u8 initModelKind = static_cast<u8>(initTuple->header.unboxed & 0x3);
+    uint64_t initModelBits;
+    std::memcpy(&initModelBits, &initTuple->a, sizeof initModelBits);
+    HPointer cmd0 = initTuple->b.p;
 
-    pairPtr = resolveHP(initPair);
-    if (!pairPtr) return emptyRecord();
-    initTuple = static_cast<Tuple2*>(pairPtr);
-    HPointer cmd0 = Elm::alloc::boxElement(initTuple->b, initCmdKind);
-
-    modelStorage_ = encodeHP(model);
-    if (!modelRooted_) {
-        eco_gc_add_value_root(&modelStorage_);
-        modelRooted_ = true;
-    }
+    setModel(initModelBits, initModelKind);
 
     // Root impl, cmd0, and sendToAppCl across the remaining allocations.
     HPointer sendToAppCl = listNil();
@@ -888,8 +934,8 @@ HPointer PlatformRuntime::initWorker(HPointer impl) {
     if (implPtr) {
         implRec = static_cast<Record*>(implPtr);
         HPointer subscriptionsFn = implRec->values[1].p;
-        HPointer currentModel = decodeHP(modelStorage_);
-        HPointer subs0 = Scheduler::callClosure1(subscriptionsFn, currentModel);
+        const KSlot subArgs[1] = {model()};
+        HPointer subs0 = callClosureBoxed(subscriptionsFn, subArgs, 1);
         enqueueEffects(cmd0, subs0);
     }
 

@@ -763,3 +763,14 @@ ordinary eco-thread pause (gang start, helper pool, stop), started from a deeper
 pool, fork handling and process exit see nothing different, and no lock is held by the callback's frames (the port
 registry's mutexes are released before any callback). No atomic step, lock or lifecycle transition is added,
 removed or reordered. **Verdict: no model change needed.** Canary green.
+
+## 2026-12-08: the box census's exit handler (plans/primitive-boxing-elimination.md step 0) — grep F.atexit `4fdf7c22e25b`
+
+Change: `RuntimeExports.cpp` registers `boxCensusExitDump` with `std::atexit`, from a static initializer and only when
+`ECO_BOX_CENSUS_OUT` is set, so it runs after `stopAllAtExit` (registered later). It reads the census's counters and
+stack map, which only the mutator writes (one mutator, HEAP_007; plain fields, no atomic or lock), and calls
+`dladdr` (the loader's own lock), `__cxa_demangle` (malloc) and `fopen`. It takes no gang, pool or allocator lock and
+touches no heap object. In embedding, `atexitStopEcoThread` (registered after it) joins the eco thread before it
+runs. MAPPING.md's row of other `std::atexit` handlers names it. No atomic step, lock, shared location of a modelled
+protocol or memory order changes. **Verdict: no model change needed.**
+

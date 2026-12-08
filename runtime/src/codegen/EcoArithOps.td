@@ -891,14 +891,18 @@ def Eco_HashedValueOp : Eco_Op<"hashed.value", [Pure]> {
     The value of an eco/system `Hash.Hashed` (HEAP_089): eco/system's `Hash.value`, read inline instead
     of calling `Eco_Kernel_FNV_value`. A view (HEAP_091) is its word without bit 53; a wrapper (an
     ElmHashed) has it in its `value` slot, loaded through the forwarding check. Bit 53 selects, without a
-    branch. Neither is written after it is made, so the op is pure. The result is the value boxed.
+    branch. Neither is written after it is made, so the op is pure. With an `!eco.value` result the value is
+    boxed. With an `i64`, `f64` or `i32` result (a `Hashed Int`, `Float` or `Char`) it is the wrapper's raw
+    value slot (HEAP_089: a primitive is stored raw with its kind; a view never holds one), loaded without
+    a box (plans/primitive-boxing-elimination.md step 6f).
 
     ```mlir
     %v = eco.hashed.value %h : !eco.value -> !eco.value
+    %n = eco.hashed.value %h : !eco.value -> i64
     ```
   }];
   let arguments = (ins Eco_Value:$hashed);
-  let results = (outs Eco_Value:$result);
+  let results = (outs Eco_AnyValue:$result);
   let assemblyFormat = "$hashed attr-dict `:` type($hashed) `->` type($result)";
 }
 

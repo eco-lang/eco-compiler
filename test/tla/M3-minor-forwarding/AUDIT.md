@@ -616,3 +616,16 @@ joined, single-threaded in the exclusive pause) also calls `validateCanonicalKin
 copy's header and the headers its kind-0 list/array slots point at, and aborts on a boxed Int, Float or Char
 (HEAP_046, G1). Reads only; no atomic step, lock, shared location of a modelled protocol or memory order is
 added, removed or reordered. **Verdict: no model change needed.**
+
+## 2026-12-08 — A Hashed wrapper's value traced only when boxed (HEAP_089, plans/primitive-boxing-elimination.md step 6f)
+
+Pin fired: region `NP.scanEntryP` (**6901afcc33aa**).
+
+Change: `evacuateP`'s `case Tag_Hashed` now evacuates the wrapper's one field (`value`) only when its kind,
+`header.unboxed` bits 1:0, is 0; a `Hashed Int`, `Float` or `Char` holds its value raw (kind 1 to 3), which is not
+a pointer and is copied with the object's bytes as any raw field is. The kind is written once, with the value,
+before the wrapper is published, and never again (HEAP_089), so it adds no mutator write to race with. The same
+test is made in every other collector's Tag_Hashed arm (outside this region). No atomic step, lock, shared
+location of a modelled protocol or memory order is added, removed or reordered: one field of one tag is now
+traced only when its kind is 0. **Verdict: no model change needed.**
+

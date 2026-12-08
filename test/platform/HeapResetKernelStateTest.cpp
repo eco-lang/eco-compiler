@@ -188,7 +188,7 @@ void testMVarAfterReset() {
     {
         HPointer str = Elm::alloc::allocStringFromUTF8("old");
         Elm::StackRootGuard g(&str);
-        (void)runTask(decodeBits(MVar::put(static_cast<uint64_t>(oldId), encodeBits(str))));
+        (void)runTask(decodeBits(MVar::put(static_cast<uint64_t>(oldId), encodeBits(str), 0)));
         TEST_ASSERT(g_taskDone);
     }
     TEST_ASSERT(hasScanner("eco-mvar"));   // precondition: registered on the first heap
@@ -207,7 +207,7 @@ void testMVarAfterReset() {
     {
         HPointer str = Elm::alloc::allocStringFromUTF8("x");
         Elm::StackRootGuard g(&str);
-        (void)runTask(decodeBits(MVar::put(static_cast<uint64_t>(id), encodeBits(str))));
+        (void)runTask(decodeBits(MVar::put(static_cast<uint64_t>(id), encodeBits(str), 0)));
         TEST_ASSERT(g_taskDone);
     }
     alloc.minorGC();   // must evacuate the MVar's string

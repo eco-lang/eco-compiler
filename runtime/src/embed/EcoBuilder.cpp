@@ -364,4 +364,19 @@ int finishDirect(eco_builder* b, HPointer* out) {
         /*collectAfter=*/false);
 }
 
+int finishDirectSlot(eco_builder* b, tg::Slot* out) {
+    // An Int, Float or Char root stays raw (no box, REP_BOX_001); anything else is the HPointer `finishDirect`
+    // gives. Nothing here allocates.
+    return run(
+        b,
+        [&](auto& bb) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(bb)>, dyn::BasicBuilder<dyn::DirectStore>>) {
+                return bb.finishSlot(out);
+            } else {
+                return bb.refuse(dyn::BuildError::Type, "not a direct builder");
+            }
+        },
+        /*collectAfter=*/false);
+}
+
 }  // namespace Elm::embedapi

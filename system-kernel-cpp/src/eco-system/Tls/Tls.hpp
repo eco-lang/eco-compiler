@@ -52,7 +52,7 @@ HPointer tlsListenBody(HPointer captured, HPointer resume);
 /// Returns a Task that succeeds with `( protocol, alpn, cipher )` of the TLS connection whose boxed Int id is
 /// `captured`: the text of what its handshake negotiated, with `alpn` `Nothing` when no ALPN protocol was agreed.
 /// It fails with `EINVAL` for an unknown id or a connection that is not TLS.
-HPointer tlsInfoBody(HPointer captured);
+HPointer tlsInfoBody(uint64_t captured);
 
 #if ECO_TEST_HOOKS && !defined(_WIN32)
 /// Test-only access to the connect's table of in-flight configuration jobs (TLS-10). Eco thread only.

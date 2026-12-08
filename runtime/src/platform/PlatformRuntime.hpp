@@ -41,6 +41,7 @@
 
 #include "allocator/Heap.hpp"
 #include "allocator/HeapHelpers.hpp"
+#include "ClosureCall.hpp"
 #include "Scheduler.hpp"
 #include "TestHooks.hpp"
 #include <atomic>
@@ -83,6 +84,9 @@ public:
         uint64_t onSelfMsg;   // Closure of `router`, message and state, returning a Task.
         uint64_t cmdMap;      // Closure of a tagging function and a command.
         uint64_t subMap;      // Closure of a tagging function and a subscription.
+        // Whether `cmdMap` returns its command unchanged (an outgoing port's): a mapped command is then gathered as
+        // it is, in its own kind, without calling it.
+        bool cmdMapIsIdentity = false;
     };
 
     // Registers the effect manager `home` with the closures in `info`, replacing any manager already
@@ -149,6 +153,9 @@ public:
     // Applies each function in the list `taggers` to `value` in turn, first element first, and returns the
     // result. Each function is Elm code, so this may collect.
     HPointer applyTaggers(HPointer taggers, HPointer value);
+    // As above for a value in its own kind: the first tagger is given it as it is (a tagger whose slot is boxed
+    // boxes it, its ABI). Returns the last tagger's result, boxed.
+    HPointer applyTaggers(HPointer taggers, KSlot value);
 
     // Runs the `Platform.worker` program whose record of `init`, `subscriptions` and `update` is `impl`, and
     // returns the Empty constant when the event loop returns.
@@ -205,11 +212,16 @@ public:
         flagsProducerUser_ = user;
     }
 
-    // Returns the current model as an encoded HPointer, or 0 before `initWorker` has stored one.
-    uint64_t getModelStorage() const { return modelStorage_; }
+    // Returns the current model as a slot: an encoded HPointer of kind 0, or a raw Int, Float or Char with its kind
+    // (HEAP_045), or {0, 0} before `initWorker` has stored one. A model of kind 0 is current only until the next
+    // collection; the scanner keeps the stored copy current.
+    KSlot model() const { return KSlot{modelStorage_, modelKind_}; }
 
-    // Replaces the current model with the encoded HPointer `val`, which must be a boxed value.
-    void setModelStorage(uint64_t val) { modelStorage_ = val; }
+    // Replaces the current model with `bits` of slot kind `kind`. The scanner evacuates it only when `kind` is 0.
+    void setModel(uint64_t bits, uint8_t kind) {
+        modelStorage_ = bits;
+        modelKind_ = kind;
+    }
 
 private:
     // Creates the runtime and registers its GC external root scanner with the calling thread's root set.
@@ -225,10 +237,13 @@ private:
     uint64_t heapGeneration_ = 0;
 
     /**
-     * The effect values one manager has been given in the batch being dispatched, as encoded HPointers.
+     * The effect values one manager has been given in the batch being dispatched: commands as slots (an outgoing
+     * port's Int, Float or Char payload raw with its kind, PORT_002; anything else an encoded HPointer of kind 0),
+     * subscriptions as encoded HPointers. The scanner evacuates only the kind-0 words.
      */
+    using EffSlot = KSlot;
     struct PerManagerEffects {
-        std::vector<uint64_t> cmdHPs;
+        std::vector<EffSlot> cmdHPs;
         std::vector<uint64_t> subHPs;
     };
 
@@ -289,13 +304,16 @@ private:
     struct GatherItem { uint64_t bag; uint64_t taggers; };
     std::vector<GatherItem> gatherStack_;  // gatherEffects' worklist; empty outside a gather.
 
+    // The model: an encoded HPointer when `modelKind_` is 0 (evacuated by the scanner), else a raw Int, Float or
+    // Char. Not a value root (HEAP_045).
     uint64_t modelStorage_ = 0;
-    bool modelRooted_ = false;  // Whether `modelStorage_` has been registered as a value root.
+    uint8_t modelKind_ = 0;
 
     uint64_t sendToAppClosure_ = 0;  // 0 until `setupEffects` is called.
 
-    // Returns the flags `initWorker` gives `init`, boxed, as its comment says. May collect.
-    HPointer makeFlags();
+    // Returns the flags `initWorker` gives `init`, in their own kind: an Int, Float or Char flag raw, anything else
+    // boxed. May collect.
+    KSlot makeFlags();
 
     static inline std::atomic<uint32_t> flagsType_{0xFFFFFFFFu};  // the registered host flags type, or none
     uint64_t flagsInit_ = 0;                        // encoded HPointer of the flags init closure; 0 for none

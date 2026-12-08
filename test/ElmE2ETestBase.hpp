@@ -176,6 +176,11 @@ struct ElmSharedTestResult {
     uint64_t freelist_large_block_count;
     uint64_t freelist_large_block_bytes;
     uint64_t freelist_snapshots;
+
+    // The box census's counters (`-- BOXES:`, plans/primitive-boxing-elimination.md step 0): Int, Float, Char.
+    // Written by the child when the census is on (ECO_BOX_CENSUS_OUT in its environment).
+    bool boxesRecorded;
+    uint64_t boxes[3];
 };
 
 inline Elm::GCStats& getAccumulatedStats() {
@@ -1138,11 +1143,21 @@ inline void publishProcessOutput(int exitCode) {
     st.shared->programExited = true;
 }
 
+// Copies the box census's counters into `shared` and writes its stack table to ECO_BOX_CENSUS_OUT, when the census
+// is on: a test child ends with std::_Exit, which runs no exit handler, so the child does it itself.
+inline void recordBoxCensus(ElmSharedTestResult* shared) {
+    if (!shared || !eco_box_census_on) return;
+    eco_box_census_totals(shared->boxes);
+    shared->boxesRecorded = true;
+    (void)eco_box_census_write(std::getenv("ECO_BOX_CENSUS_OUT"));
+}
+
 inline void processOutputAtExit() {
     std::cout.flush();
     std::cerr.flush();
     std::fflush(nullptr);
     publishProcessOutput(eco_get_exit_code());
+    recordBoxCensus(processOutputState().shared);
 }
 
 } // namespace detail
@@ -1416,6 +1431,7 @@ inline int runElmChild(const std::string& resultPath, const std::vector<std::str
             recordError("Unknown exception");
         }
         copyStatsToShared(shared);
+        detail::recordBoxCensus(shared);
         status = shared->passed ? programExit : 1;
     } else {
         try {
@@ -1429,6 +1445,7 @@ inline int runElmChild(const std::string& resultPath, const std::vector<std::str
             recordError("Unknown exception");
         }
         copyStatsToShared(shared);
+        detail::recordBoxCensus(shared);
         status = shared->passed ? 0 : 1;
     }
     std::cout.flush();
@@ -1504,6 +1521,74 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
             v.error = "XPASS: the test passes natively; remove its -- XFAIL-NATIVE line";
         }
     };
+    // `-- BOXES: <n>` and `-- XFAIL-BOXES:` (CheckPatterns.hpp): the box census's limit and its expected failure.
+    // With ECO_TEST_BOX_CENSUS_DIR set every child runs with the census (corpus mode, no check).
+    std::vector<std::optional<long long>> boxesLimit(numTests);
+    std::vector<std::optional<std::string>> xfailBoxes(numTests);
+    std::vector<std::string> boxesDirectiveError(numTests);
+    for (size_t i = 0; i < numTests; i++) {
+        try {
+            const std::string content = readFile(elmPaths[i]);
+            boxesLimit[i] = eco_test::extractBoxesDirective(content);
+            xfailBoxes[i] = eco_test::xfailBoxesReason(content);
+            if (xfailBoxes[i] && !boxesLimit[i]) boxesDirectiveError[i] = "-- XFAIL-BOXES: without -- BOXES:";
+        } catch (const std::exception& e) {
+            boxesDirectiveError[i] = e.what();
+        }
+    }
+    const char* corpusBoxDir = std::getenv("ECO_TEST_BOX_CENSUS_DIR");
+    auto boxCensusPath = [&](size_t i) -> std::string {
+        if (boxesLimit[i]) return mlirPaths[i] + ".boxes.tsv";
+        std::string name = testNames[i];
+        std::replace(name.begin(), name.end(), '/', '_');
+        return std::string(corpusBoxDir) + "/" + name + ".tsv";
+    };
+    // A BOXES failure (the limit exceeded, or no census recorded), with the census file and the test MLIR's boxes;
+    // an expected one (XFAIL-BOXES) becomes a pass with a note, an unexpected pass a failure.
+    auto applyBoxes = [&](size_t i, const eco_test::ChildOutcome& o, eco_test::ChildVerdict& v) {
+        if (!boxesLimit[i] || o.interrupted || o.timedOut || o.exit.signaled || !v.passed) return;
+        const auto rec = eco_test::resultRecord<ElmSharedTestResult>(o);
+        std::string err;
+        if (!rec.boxesRecorded) {
+            err = "BOXES: no census recorded";
+        } else {
+            const uint64_t total = rec.boxes[0] + rec.boxes[1] + rec.boxes[2];
+            if (total > static_cast<uint64_t>(*boxesLimit[i])) {
+                const std::string path = boxCensusPath(i);
+                err = "BOXES: " + std::to_string(total) + " boxed (Int " + std::to_string(rec.boxes[0]) + ", Float " +
+                      std::to_string(rec.boxes[1]) + ", Char " + std::to_string(rec.boxes[2]) + "), at most " +
+                      std::to_string(*boxesLimit[i]) + " (-- BOXES:)\ncensus: " + path;
+                std::ifstream census(path);
+                std::string line;
+                if (std::getline(census, line) && std::getline(census, line)) err += "\ntop: " + line.substr(0, 300);
+                try {
+                    std::istringstream mlir(readMlirAsText(mlirPaths[i]));
+                    int shown = 0;
+                    while (std::getline(mlir, line) && shown < 10) {
+                        if (line.find("eco.box ") != std::string::npos && line.find(": i1 ->") == std::string::npos) {
+                            err += "\nMLIR: " + line.substr(line.find_first_not_of(' '));
+                            ++shown;
+                        }
+                    }
+                } catch (...) {
+                }
+                err += "\nattribute with: scripts/box-census.py --binary test=<the test binary> " + path;
+            }
+        }
+        if (err.empty()) {
+            if (xfailBoxes[i]) {
+                v.passed = false;
+                v.error = "XPASS: the test is within its -- BOXES: limit; remove its -- XFAIL-BOXES line";
+            }
+            return;
+        }
+        if (xfailBoxes[i]) {
+            v.note = "XFAIL: " + *xfailBoxes[i] + " -- " + err.substr(0, err.find('\n'));
+            return;
+        }
+        v.passed = false;
+        v.error = err;
+    };
     const std::string flagsArg = encodeStressFlags(flags);
     // A malformed child-environment directive (`-- ENV:` and friends,
     // CheckPatterns.hpp): found in makeJob, reported by the verdict.
@@ -1534,6 +1619,21 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
                 // Parsed here too so a malformed one is reported precisely.
                 (void)eco_test::extractRlimitFsizeDirective(content);
                 (void)eco_test::extractStdinDelayMsDirective(content);
+                // The box census: the variables the child lowers and counts under (BOXES, or corpus mode).
+                if (!boxesDirectiveError[i].empty()) throw std::runtime_error(boxesDirectiveError[i]);
+                if (boxesLimit[i] || corpusBoxDir) {
+                    for (const auto& e : job.env)
+                        if (e.first == "ECO_INLINE_ALLOC" || e.first == "ECO_BOX_CENSUS_OUT")
+                            throw std::runtime_error("-- ENV: may not set " + e.first + " in a -- BOXES: test");
+                    for (const auto& name : eco_test::extractUnsetenvDirectives(content))
+                        if (name == "ECO_INLINE_ALLOC" || name == "ECO_BOX_CENSUS_OUT")
+                            throw std::runtime_error("-- UNSETENV: may not name " + name + " in a -- BOXES: test");
+                    const std::string path = boxCensusPath(i);
+                    std::error_code ec;
+                    std::filesystem::remove(path, ec);
+                    job.env.push_back({"ECO_INLINE_ALLOC", "0"});
+                    job.env.push_back({"ECO_BOX_CENSUS_OUT", path});
+                }
             } catch (const std::exception& e) {
                 directiveError[i] = e.what();
             }
@@ -1554,6 +1654,7 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
                     const auto rec = eco_test::resultRecord<ElmSharedTestResult>(o);
                     if (rec.completed) accumulateFromShared(&rec);
                 }
+                applyBoxes(i, o, v);
                 applyXfail(i, o, v);
                 return v;
             }
@@ -1566,6 +1667,7 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
             }
             v.passed = v.error.empty();
             if (rec.completed) accumulateFromShared(&rec);
+            applyBoxes(i, o, v);
             applyXfail(i, o, v);
             return v;
         });

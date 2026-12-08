@@ -41,7 +41,7 @@ uint64_t Eco_Kernel_System_getEnvironmentVariables() {
 // Returns a Task that sets the exit code to `code` and ends the program when it runs.
 uint64_t Eco_Kernel_System_exitWithCode(int64_t code) {
     ECO_KERNEL_GUARD(
-        return enc(makeBinding<systemExitWithCodeBody>(alloc::allocInt(code)));
+        return enc(makeBindingRaw<systemExitWithCodeBody>(static_cast<uint64_t>(code), Elm::PK_Int));
     )
 }
 
@@ -49,7 +49,7 @@ uint64_t Eco_Kernel_System_exitWithCode(int64_t code) {
 // Returns a Task that sets the exit code to `code` when it runs.
 uint64_t Eco_Kernel_System_setExitCode(int64_t code) {
     ECO_KERNEL_GUARD(
-        return enc(makeBinding<systemSetExitCodeBody>(alloc::allocInt(code)));
+        return enc(makeBindingRaw<systemSetExitCodeBody>(static_cast<uint64_t>(code), Elm::PK_Int));
     )
 }
 

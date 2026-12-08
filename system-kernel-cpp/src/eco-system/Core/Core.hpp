@@ -57,6 +57,8 @@ using ::Elm::Platform::LivenessHold;
 using ::Elm::Platform::PlatformRuntime;
 using ::Elm::Platform::makeBinding;
 using ::Elm::Platform::makeAsyncBinding;
+using ::Elm::Platform::makeBindingRaw;
+using ::Elm::Platform::makeAsyncBindingRaw;
 
 /// A function that cancels the background job registered under `token`, given to `makeKillHandle`.
 ///

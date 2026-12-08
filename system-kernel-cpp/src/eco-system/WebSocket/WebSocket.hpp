@@ -127,7 +127,7 @@ HPointer wsRejectBody(HPointer captured, HPointer resume);
 /// Drops handshake `id` without answering it: aborts its connection, or abandons its HTTP/2 stream, and releases any
 /// peer hold registered with it. `captured` is the boxed Int `id`. Does nothing for an unknown id. The Task completes
 /// at once.
-HPointer wsAbandonBody(HPointer captured);
+HPointer wsAbandonBody(uint64_t captured);
 /// Starts the closing handshake of WebSocket `wsId` with `code` and `reason`, as `WsCore::startClose` describes, and
 /// takes the close-handshake hold (`wsTablesCloseStarted`).
 ///
@@ -138,10 +138,10 @@ HPointer wsCloseBody(HPointer captured, HPointer resume);
 ///
 /// For a WebSocket that has ended the Task completes at once, from its entry or, once the entry is erased, from the
 /// recently closed list; an id in neither gives `( 1006, "", False )`. Killing the Task withdraws the wait.
-HPointer wsClosedBody(HPointer captured, HPointer resume);
+HPointer wsClosedBody(uint64_t captured, HPointer resume);
 /// Pings WebSocket `wsId` and succeeds with the round-trip time in milliseconds, as `WsCore::startPing` describes.
 /// `captured` is the boxed Int `wsId`. Fails with ECANCELED at once if the WebSocket is unknown or has ended.
-HPointer wsPingBody(HPointer captured, HPointer resume);
+HPointer wsPingBody(uint64_t captured, HPointer resume);
 /// Opens one outgoing message of WebSocket `wsId`, to be sent in pieces, and succeeds with the id of the writable
 /// stream pair it is written through.
 ///

@@ -707,11 +707,11 @@ HPointer udpSendBody(HPointer captured, HPointer resume) {
 }
 
 // udpReceive : Int -> Task FErr DgramT. Payload: the boxed socket id.
-HPointer udpReceiveBody(HPointer captured, HPointer resume) {
+HPointer udpReceiveBody(uint64_t captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
     ECO_SYSTEM_ASYNC_GUARD(FErr, resume, token, counted,
-        int64_t id = payloadInt(captured);
+        int64_t id = static_cast<int64_t>(captured);
         ensureUdpTables();
         UdpEntry* e = findUdp(id);
         if (!e || e->closed) return resumeNow(resume, failFErr("ECANCELED", "receive ECANCELED"));
@@ -738,9 +738,9 @@ HPointer udpReceiveBody(HPointer captured, HPointer resume) {
 }
 
 // udpClose : Int -> Task Never (). Payload: the boxed socket id.
-HPointer udpCloseBody(HPointer captured) {
+HPointer udpCloseBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
-        int64_t id = payloadInt(captured);
+        int64_t id = static_cast<int64_t>(captured);
         ensureUdpTables();
         UdpEntry* e = findUdp(id);
         if (!e || e->closed) return succeedUnit();

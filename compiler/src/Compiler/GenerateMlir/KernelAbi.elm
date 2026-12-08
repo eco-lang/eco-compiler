@@ -1,7 +1,7 @@
 module Compiler.GenerateMlir.KernelAbi exposing
     ( KernelBackendAbiPolicy(..), kernelBackendAbiPolicy
     , KernelInstanceKey, KernelInstanceAbi
-    , deriveKernelInstanceAbi, callInstanceResultType
+    , deriveKernelInstanceAbi, callInstanceResultType, callInstanceArgTypes, selectsByResult
     )
 
 {-| A kernel function is implemented in C++, and the MLIR backend must declare
@@ -38,6 +38,16 @@ other instance keeps the unsuffixed symbol. The match is on `home`, `name`, the
 argument types and, for those eight, the result type; `prefix` is not
 consulted.
 
+A kernel whose type variable is used at an Int, Float or Char also gets the
+variant that takes or returns that primitive raw, chosen here from the call's
+own types (plans/primitive-boxing-elimination.md, REP\_BOX\_001), so that no
+primitive is boxed only to pass through the kernel's boxed root. Where the
+variable occurs only in the result (`Crash.crash`), the call's result type
+selects (`callInstanceResultType`); where it occurs in a parameter
+(`Scheduler.succeed` reached through an erased wrapper, for example), the
+call's argument types select (`callInstanceArgTypes`). Neither changes the
+monomorphizers, so both engines generate the same calls.
+
 The ABI types are `Types.monoTypeToAbi` of each argument type and of the
 result type, whatever the symbol. An unsuffixed symbol therefore does not mean
 boxed arguments: an Int argument of an unsuffixed kernel is still an `i64`.
@@ -56,12 +66,14 @@ backend.
 # Per-Instance ABI
 
 @docs KernelInstanceKey, KernelInstanceAbi
-@docs deriveKernelInstanceAbi, callInstanceResultType
+@docs deriveKernelInstanceAbi, callInstanceResultType, callInstanceArgTypes, selectsByResult
 
 -}
 
 import Compiler.GenerateMlir.Types as Types
+import Compiler.IR.Kernel.Abi as Abi
 import Compiler.IR.Mono as Mono
+import Data.Set as EverySet
 import Hash
 import Mlir.Mlir exposing (MlirType)
 
@@ -380,6 +392,39 @@ kernelInstanceSymbol key =
         ( "MVar", "put", [ Mono.MInt, Mono.MChar ] ) ->
             suffixed "_Char"
 
+        -- The type variable is the result only: the suffix names the call's result type.
+        ( "Crash", "crash", [ Mono.MString ] ) ->
+            suffixed (primitiveSuffix key.resultType)
+
+        ( "Debug", "todo", [ Mono.MString ] ) ->
+            suffixed (primitiveSuffix key.resultType)
+
+        ( "Dynamic", "unsafeValue", [ _ ] ) ->
+            suffixed (primitiveSuffix key.resultType)
+
+        -- The suffix names the payload (an outgoing port's value), the leaf holding it raw.
+        ( "Platform", "leaf", [ Mono.MString, v ] ) ->
+            suffixed (primitiveSuffix v)
+
+        -- The suffix names the value the Hashed wrapper holds raw.
+        ( "FNV", "hashed", [ v ] ) ->
+            suffixed (primitiveSuffix v)
+
+        -- The suffix names the entry the encoder function is applied to.
+        ( "Json", "addEntry", [ _, v, _ ] ) ->
+            suffixed (primitiveSuffix v)
+
+        -- The suffix names the value written or queued; the second argument is the stream's Int id.
+        ( "Stream", "write", [ v, Mono.MInt ] ) ->
+            suffixed (primitiveSuffix v)
+
+        ( "Stream", "enqueue", [ v, Mono.MInt ] ) ->
+            suffixed (primitiveSuffix v)
+
+        -- The suffix names the custom stream's initial state.
+        ( "Stream", "custom", [ _, v, Mono.MInt, Mono.MInt ] ) ->
+            suffixed (primitiveSuffix v)
+
         _ ->
             rootSymbol
 
@@ -456,8 +501,15 @@ for `List.map2` to `map5`, whose variant is chosen by the element type of the
 array or list they build (see the module docstring), it is `callResultType`:
 the kernel's ABI keeps that element a boxed type variable, while the call's
 own type has it concrete. The two have the same
-ABI type, `!eco.value`, so the declaration does not change; where they would
-not, and for every other kernel, it is `abiResultType`.
+ABI type, `!eco.value`, so the declaration does not change.
+
+For the kernels whose type variable occurs only in the result
+(`selectsByResult`: `Crash.crash`), it is `callResultType` when the ABI result
+is a boxed type variable and the call's result is an Int, Float or Char: the
+call is then keyed, declared and called as the variant that returns that
+primitive raw (`Eco_Kernel_Crash_crash_Int` returns an `i64`), so no box is
+made to carry the result. For every other kernel, and every other type, it is
+`abiResultType`.
 -}
 callInstanceResultType : String -> String -> Mono.MonoType -> Mono.MonoType -> Mono.MonoType
 callInstanceResultType home name abiResultType callResultType =
@@ -473,5 +525,118 @@ callInstanceResultType home name abiResultType callResultType =
     if selectsByElement && Types.monoTypeToAbi callResultType == Types.monoTypeToAbi abiResultType then
         callResultType
 
+    else if selectsByResult home name && isBoxedVar abiResultType && primitiveSuffix callResultType /= "" then
+        callResultType
+
     else
         abiResultType
+
+
+{-| Returns the argument types under which a call of the kernel instance `key`
+is keyed, given the argument types `callArgTypes` the call actually passes.
+
+For the kernels whose variant is chosen by an argument (`selectsByArgument`),
+each parameter the kernel's ABI keeps a boxed type variable is replaced by the
+call's argument type when that is an Int, Float or Char, provided the result
+names a variant (`kernelInstanceSymbol` gives a symbol other than the root's):
+the call then passes that argument raw. A refinement never changes the
+variant's result ABI. Otherwise the result is `key.argTypes`, unchanged.
+
+This catches what monomorphization cannot see: after `EraseWrappers` an
+argument whose Mono type was an erased wrapper over an Int is an Int, while the
+kernel's ABI parameter stayed a boxed type variable.
+
+-}
+callInstanceArgTypes : KernelInstanceKey -> List Mono.MonoType -> List Mono.MonoType
+callInstanceArgTypes key callArgTypes =
+    let
+        refine : Mono.MonoType -> Mono.MonoType -> Mono.MonoType
+        refine abiT argT =
+            if isBoxedVar abiT && primitiveSuffix argT /= "" then
+                argT
+
+            else
+                abiT
+
+        refined : List Mono.MonoType
+        refined =
+            List.map2 refine key.argTypes callArgTypes
+
+        root : String
+        root =
+            key.prefix ++ "_Kernel_" ++ key.home ++ "_" ++ key.name
+    in
+    if
+        selectsByArgument key.home key.name
+            && (List.length key.argTypes == List.length callArgTypes)
+            && (refined /= key.argTypes)
+            && (kernelInstanceSymbol { key | argTypes = refined } /= root)
+    then
+        refined
+
+    else
+        key.argTypes
+
+
+{-| Returns the suffix of a primitive type: `"_Int"` for Int (and a `number`
+variable, whose ABI is `i64`), `"_Float"` for Float, `"_Char"` for Char, and
+`""` for any other type.
+-}
+primitiveSuffix : Mono.MonoType -> String
+primitiveSuffix t =
+    case t of
+        Mono.MInt ->
+            "_Int"
+
+        Mono.MVar _ Mono.CNumber ->
+            "_Int"
+
+        Mono.MFloat ->
+            "_Float"
+
+        Mono.MChar ->
+            "_Char"
+
+        _ ->
+            ""
+
+
+{-| Returns whether `t` is a boxed type variable (`CEcoValue`).
+-}
+isBoxedVar : Mono.MonoType -> Bool
+isBoxedVar t =
+    case t of
+        Mono.MVar _ Mono.CEcoValue ->
+            True
+
+        _ ->
+            False
+
+
+{-| Returns whether the kernel `home.name`'s variant is chosen by the call's
+result type: its type variable occurs only in the result.
+-}
+selectsByResult : String -> String -> Bool
+selectsByResult home name =
+    List.member ( home, name ) [ ( "Crash", "crash" ), ( "Debug", "todo" ), ( "Dynamic", "unsafeValue" ) ]
+
+
+{-| Returns whether the kernel `home.name`'s variant may be chosen by an
+argument's type at the call: the suffix-selecting kernels whose variants take a
+primitive argument, and `Platform.leaf`, `FNV.hashed`, `Json.addEntry` and
+Stream's `write`, `enqueue` and `custom`, which are not suffix-selecting in the
+monomorphizers (their variant is chosen only here).
+-}
+selectsByArgument : String -> String -> Bool
+selectsByArgument home name =
+    (EverySet.member Abi.comparePair ( home, name ) Abi.suffixSelectingKernels
+        && not (EverySet.member Abi.comparePair ( home, name ) Abi.boxedAbiKernels)
+    )
+        || List.member ( home, name )
+            [ ( "Platform", "leaf" )
+            , ( "FNV", "hashed" )
+            , ( "Json", "addEntry" )
+            , ( "Stream", "write" )
+            , ( "Stream", "enqueue" )
+            , ( "Stream", "custom" )
+            ]

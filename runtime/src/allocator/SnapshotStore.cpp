@@ -8,6 +8,7 @@
 #include "SnapshotStore.hpp"
 
 #include "Allocator.hpp"
+#include "RuntimeExports.h"
 #include "ElmCoreContainers.hpp"
 #include "ExternalBody.hpp"
 #include "HeapHelpers.hpp"
@@ -380,6 +381,10 @@ HPointer SnapshotStore::shrinkBytes(HPointer b, size_t n) {
 }
 
 HPointer SnapshotStore::box(Unboxable v, u8 kind) {
+    // The box census counts snapshot boxes made on the eco thread only: its counters are the mutator's (HEAP_007).
+    if ((kind & 3) != 0 && __builtin_expect(eco_box_census_on, 0) &&
+        Allocator::instance().getCurrentThreadHeap() != nullptr)
+        eco_box_census_note((kind & 3) == 1 ? Tag_Int : (kind & 3) == 2 ? Tag_Float : Tag_Char);
     switch (kind & 3) {
         case 1: {
             ElmInt* o = object<ElmInt>(Tag_Int, sizeof(ElmInt));
@@ -403,13 +408,12 @@ HPointer SnapshotStore::box(Unboxable v, u8 kind) {
     }
 }
 
-// `dyn::makeDynamic`: slot 0 the type id (Int), slot 1 the payload (boxed).
-HPointer SnapshotStore::dynamic(uint32_t typeId, HPointer payload) {
+// `dyn::makeDynamicSlot`: slot 0 the type id (Int), slot 1 the payload in its own kind (a raw Int, Float or Char
+// kept raw, HEAP_092).
+HPointer SnapshotStore::dynamic(uint32_t typeId, Unboxable v, u8 kind) {
     PlainElems f(2);
     f.push(alloc::unboxedInt(static_cast<i64>(typeId)), 1);
-    Unboxable p;
-    p.p = payload;
-    f.push(p, 0);
+    f.push(v, kind);
     return custom(CTOR_DYNAMIC, f, 0, 2);
 }
 

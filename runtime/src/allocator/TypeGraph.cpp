@@ -330,8 +330,14 @@ View view(Slot s) {
                         v.form = Form::Opaque;
                         return v;
                     }
-                    s.bits = isViewBits(s.bits) ? stripView(s.bits)
-                                                : hpBits(static_cast<const ElmHashed*>(p)->value);
+                    if (isViewBits(s.bits)) {
+                        s.bits = stripView(s.bits);
+                    } else {
+                        // A wrapper's value in its own kind: a raw Int, Float or Char (HEAP_089) keeps its kind.
+                        const ElmHashed* hw = static_cast<const ElmHashed*>(p);
+                        std::memcpy(&s.bits, &hw->value, sizeof s.bits);
+                        s.kind = hashedValueKind(hw);
+                    }
                     s.type = ctorFieldType(hc, 0);
                     v.slot = s;
                     continue;

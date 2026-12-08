@@ -826,7 +826,9 @@ int valueDynamic(const Rep& r, Rep& out) {
     if (r.mode == JsonNode || typeKind(r.type) != ECO_DYNAMIC) return fail(WrongKind), WrongKind;
     const auto* c = static_cast<const Custom*>(objOf(r.bits));
     if (!c || !dyn::isDynamic(c)) return fail(WrongKind), WrongKind;
-    out = child(r, tg::Slot{static_cast<uint64_t>(c->values[1].i), 0, static_cast<uint32_t>(c->values[0].i)});
+    // The payload in its own kind: a raw Int, Float or Char (HEAP_092) is read as one.
+    out = child(r, tg::Slot{static_cast<uint64_t>(c->values[1].i), customSlotKind(c, 1),
+                            static_cast<uint32_t>(c->values[0].i)});
     setStatus(Ok);
     return Ok;
 }

@@ -119,7 +119,12 @@ inline void forEachChildSlot(void* obj, F&& f) {
         case Tag_StringSlice: f(static_cast<ElmStringSlice*>(obj)->base); break;
         case Tag_StringUtf8View: f(static_cast<ElmStringUtf8View*>(obj)->base); break;
         case Tag_ByteBufferSlice: f(static_cast<ElmByteBufferSlice*>(obj)->base); break;
-        case Tag_Hashed: f(static_cast<ElmHashed*>(obj)->value); break;
+        case Tag_Hashed: {
+            // A raw Int, Float or Char value (kind 1 to 3, HEAP_089) is not a pointer.
+            ElmHashed* hd = static_cast<ElmHashed*>(obj);
+            if (hashedValueKind(hd) == 0) f(hd->value.p);
+            break;
+        }
         case Tag_StringRope: {
             ElmStringRope* r = static_cast<ElmStringRope*>(obj);
             f(r->left);

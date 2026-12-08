@@ -40,11 +40,12 @@ uint64_t read(uint64_t id);
 /// empty, parks as a taker until it receives a value. Emptying the MVar lets the first parked putter, if
 /// any, put its value before this Task's caller is resumed.
 uint64_t take(uint64_t id);
-/// Returns a Task that, when run, puts the encoded heap value `value` into MVar `id` and succeeds with unit,
-/// or, if the MVar is full, parks as a putter until a take makes room. Putting into an empty MVar resumes
-/// every parked reader with `value` and then hands it to the first parked taker; the MVar is left full only
-/// when there was no taker.
-uint64_t put(uint64_t id, uint64_t value);
+/// Returns a Task that, when run, puts the value `bits` of slot kind `kind` into MVar `id` and succeeds with unit,
+/// or, if the MVar is full, parks as a putter until a take makes room. Kind 0 is an encoded heap value; 1 to 3 a
+/// raw Int, Float or Char, kept raw in the MVar and handed to readers and takers raw (no box, REP_BOX_001).
+/// Putting into an empty MVar resumes every parked reader with the value and then hands it to the first parked
+/// taker; the MVar is left full only when there was no taker.
+uint64_t put(uint64_t id, uint64_t bits, uint8_t kind);
 /// Returns a Task that, when run, removes MVar `id` and succeeds with unit. Fibers parked on it are never
 /// resumed: their resume closures are discarded and their holds released, and a parked putter's value is
 /// dropped. An unknown `id` is not an error.

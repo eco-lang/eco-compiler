@@ -172,7 +172,10 @@ boolean as the null word or Bool constant. Every value with no Json.Value in it 
 
 `Hash.hashed : a -> Hashed a` (the kernel `Eco_Kernel_FNV_hashed`) hashes its argument once and
 allocates a `Tag_Hashed` object, `ElmHashed` in `Heap.hpp`: the header, the u32 hash, a reserved u32
-and the value, boxed. It is never written after it is created. `Hash.value` reads its value and
+and the value, with its slot kind in `header.unboxed`: an Int, Float or Char is held raw (made by
+`Eco_Kernel_FNV_hashed_Int` and its kin, or by the generic kernel from a boxed one), anything else boxed
+(plans/primitive-boxing-elimination.md step 6f). Its hash is the value's either way. It is never written
+after it is created. `Hash.value` reads its value and
 `Hash.hash` its stored hash; in compiled code at a known type both are inline loads through the
 forwarding check rather than calls (`eco.hashed.value`, and `eco.hash` of kind `hashed`, CGEN_095;
 plans/hashed-values-and-hash-consing.md F4). `==` on two `Hashed` compares the hashes first and then

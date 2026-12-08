@@ -362,8 +362,8 @@ void test_dynamic_heap() {
         a.minorGC();
     }
     a.majorGC();
-    TEST_ASSERT(wordTag(hpBits(dyn::payloadOf(dt1))) == 1);
-    TEST_ASSERT(strOf(hpBits(dyn::payloadOf(dt1)) & ~WORD_TAG_MASK) == "tagged");
+    TEST_ASSERT(wordTag(hpBits(dyn::payloadBoxed(dt1))) == 1);
+    TEST_ASSERT(strOf(hpBits(dyn::payloadBoxed(dt1)) & ~WORD_TAG_MASK) == "tagged");
     TEST_ASSERT(!equal(dt1, dt0));
     TEST_ASSERT(equal(d1, d2));
 

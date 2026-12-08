@@ -24,7 +24,7 @@ uint64_t Eco_Kernel_Terminal_getConfiguration() {
 /// file descriptor, 0, 1 or 2.
 uint64_t Eco_Kernel_Terminal_isTerminal(int64_t fd) {
     ECO_KERNEL_GUARD(
-        return enc(makeBinding<terminalIsTerminalBody>(alloc::allocInt(fd)));
+        return enc(makeBindingRaw<terminalIsTerminalBody>(static_cast<uint64_t>(fd), Elm::PK_Int));
     )
 }
 

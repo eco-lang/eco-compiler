@@ -12,6 +12,7 @@
 #include "allocator/StringOps.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 
 using namespace Elm;
@@ -63,5 +64,31 @@ HPtr Elm_Kernel_Debug_toString(HPtr value) {
 HPtr Elm_Kernel_Debug_toString_typed(HPtr value, int64_t type_id) {
     return eco_value_to_string_typed(value, type_id);
 }
+
+// `Debug.toString` of an Int (Float, Char) the compiler passes raw with its type id
+// (plans/primitive-boxing-elimination.md step 7b): printed from its slot, without a box.
+HPtr Elm_Kernel_Debug_toString_typed_Int(int64_t v, int64_t type_id) {
+    return eco_value_to_string_typed_slot(static_cast<uint64_t>(v), 1, type_id);
+}
+
+HPtr Elm_Kernel_Debug_toString_typed_Float(double v, int64_t type_id) {
+    uint64_t bits;
+    std::memcpy(&bits, &v, sizeof bits);
+    return eco_value_to_string_typed_slot(bits, 2, type_id);
+}
+
+// The Char (a code point) arrives as uint64_t, and only its low 32 bits are used.
+HPtr Elm_Kernel_Debug_toString_typed_Char(uint64_t c_raw, int64_t type_id) {
+    return eco_value_to_string_typed_slot(c_raw & 0xFFFFFFFFull, 3, type_id);
+}
+
+// `Debug.todo` at a call whose result is an Int (Float, Char), selected by the call's result type
+// (plans/primitive-boxing-elimination.md step 7b): the same crash, declared with that primitive result, so that
+// each result type has its own symbol (F4) and the result is never boxed.
+int64_t Elm_Kernel_Debug_todo_Int(HPtr message) { Elm_Kernel_Debug_todo(message); }
+
+double Elm_Kernel_Debug_todo_Float(HPtr message) { Elm_Kernel_Debug_todo(message); }
+
+uint32_t Elm_Kernel_Debug_todo_Char(HPtr message) { Elm_Kernel_Debug_todo(message); }
 
 } // extern "C"

@@ -251,6 +251,7 @@ std::vector<TestCase> discover_all() {
                 // A compile-error test is a check of the front end, which the JIT suite runs.
                 if (eco_test::compileErrorDirective(src)) tc.skip_reason = "COMPILE-ERROR: JIT suite only";
                 tc.xfail_reason = eco_test::xfailNativeReason(src);
+
             }
             cases.push_back(std::move(tc));
         }
@@ -486,6 +487,10 @@ ProcResult run_elf(const std::string& elf_path, const std::string& cwd,
     const auto unset = eco_test::extractUnsetenvDirectives(src);
     const auto fsize = eco_test::extractRlimitFsizeDirective(src);
     const auto delay = eco_test::extractStdinDelayMsDirective(src);
+    // `-- BOXES:` and `-- XFAIL-BOXES:` are the JIT harness's box census checks: parsed here so that a malformed
+    // line fails the test, then ignored (an AOT binary allocates its boxes inline, out of the census's sight).
+    (void)eco_test::extractBoxesDirective(src);
+    (void)eco_test::xfailBoxesReason(src);
     if (!unset.empty() || fsize || delay) {
         argv = {eco_test::selfExePath(), "--exec-wrapped",
                 fsize ? std::to_string(*fsize) : "-", delay ? std::to_string(*delay) : "-"};

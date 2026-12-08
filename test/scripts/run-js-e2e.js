@@ -50,7 +50,8 @@
 //   4. `-- SKIP-JS: <reason>` (at the start of a line) skips the test on this target. Use
 //      it only for behaviour that genuinely exists only natively, always with a reason.
 //      `-- LINUX-ONLY: <reason>` skips it on a host that is not Linux, as the native
-//      harnesses do (test/CheckPatterns.hpp). `-- XFAIL-NATIVE:` is ignored here.
+//      harnesses do (test/CheckPatterns.hpp). `-- XFAIL-NATIVE:` is ignored here, as are
+//      `-- BOXES:` and `-- XFAIL-BOXES:` (the JIT harness's box census checks).
 //   --record <TestName> runs one test without checking it and prints each non-empty output
 //   line as `-- CHECK: <line>`; it fails if the run fails or prints non-ASCII.
 // Each test's output is kept in <build>/test/js-e2e/<name>/out/<Name>.log. Each project prints

@@ -1096,8 +1096,14 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
         // Debug module
         KERNEL_SYM(Elm_Kernel_Debug_log)
         KERNEL_SYM(Elm_Kernel_Debug_todo)
+        KERNEL_SYM(Elm_Kernel_Debug_todo_Int)
+        KERNEL_SYM(Elm_Kernel_Debug_todo_Float)
+        KERNEL_SYM(Elm_Kernel_Debug_todo_Char)
         KERNEL_SYM(Elm_Kernel_Debug_toString)
         KERNEL_SYM(Elm_Kernel_Debug_toString_typed)
+        KERNEL_SYM(Elm_Kernel_Debug_toString_typed_Int)
+        KERNEL_SYM(Elm_Kernel_Debug_toString_typed_Float)
+        KERNEL_SYM(Elm_Kernel_Debug_toString_typed_Char)
 
         // Scheduler module
         KERNEL_SYM(Elm_Kernel_Scheduler_succeed)
@@ -1124,6 +1130,9 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
         KERNEL_SYM(Elm_Kernel_Platform_sendToSelf)
         KERNEL_SYM(Elm_Kernel_Platform_worker)
         KERNEL_SYM(Elm_Kernel_Platform_leaf)
+        KERNEL_SYM(Elm_Kernel_Platform_leaf_Int)
+        KERNEL_SYM(Elm_Kernel_Platform_leaf_Float)
+        KERNEL_SYM(Elm_Kernel_Platform_leaf_Char)
         KERNEL_SYM(Elm_Kernel_Platform_registerIncomingPort)
         KERNEL_SYM(Elm_Kernel_Platform_registerOutgoingPort)
         KERNEL_SYM(Elm_Kernel_Platform_registerFlagsType)
@@ -1198,6 +1207,9 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
         KERNEL_SYM(Elm_Kernel_Json_emptyArray)
         KERNEL_SYM(Elm_Kernel_Json_emptyObject)
         KERNEL_SYM(Elm_Kernel_Json_addEntry)
+        KERNEL_SYM(Elm_Kernel_Json_addEntry_Int)
+        KERNEL_SYM(Elm_Kernel_Json_addEntry_Float)
+        KERNEL_SYM(Elm_Kernel_Json_addEntry_Char)
         KERNEL_SYM(Elm_Kernel_Json_addField)
 
         // Time module

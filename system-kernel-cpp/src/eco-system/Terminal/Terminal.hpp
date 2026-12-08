@@ -39,7 +39,7 @@ namespace Eco::System {
 HPointer terminalGetConfigurationBody(HPointer captured);
 /// Succeeds with `True` when the file descriptor in `captured`, a boxed Int (0, 1 or 2 from Elm), is a terminal, and
 /// with `False` otherwise.
-HPointer terminalIsTerminalBody(HPointer captured);
+HPointer terminalIsTerminalBody(uint64_t captured);
 /// Turns raw mode on standard input on when `captured` is the Bool `True`, and off otherwise, then succeeds with
 /// `()`. Does nothing when standard input is not a terminal, or when its mode cannot be read or set; nothing reports
 /// that. Asking for the mode already in force changes nothing and reads nothing. Turning it on saves the mode in

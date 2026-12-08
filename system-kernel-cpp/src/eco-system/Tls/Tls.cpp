@@ -294,13 +294,13 @@ HPointer tlsListenBody(HPointer captured, HPointer resume) {
     )
 }
 
-HPointer tlsInfoBody(HPointer captured) {
+HPointer tlsInfoBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(FErr,
 #ifdef _WIN32
         (void)captured;
         return failFErr("ENOTSUP", kWindows);
 #else
-        int64_t id = payloadInt(captured);
+        int64_t id = static_cast<int64_t>(captured);
         ensureSocketTables();
         ConnEntry* e = findConn(id);
         if (!e || !e->isTls) return failFErr("EINVAL", "info EINVAL: not a TLS connection");

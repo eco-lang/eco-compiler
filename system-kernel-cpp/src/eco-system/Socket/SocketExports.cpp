@@ -83,8 +83,7 @@ uint64_t Eco_Kernel_Socket_unixListen(uint64_t path, uint64_t settings) {
 // Returns a Task that accepts one connection on listener `listenerId`, as `socketAcceptBody` describes.
 uint64_t Eco_Kernel_Socket_accept(int64_t listenerId) {
     ECO_KERNEL_GUARD(
-        HPointer payload = alloc::allocInt(listenerId);
-        return enc(makeAsyncBinding<socketAcceptBody>(payload));
+        return enc(makeAsyncBindingRaw<socketAcceptBody>(static_cast<uint64_t>(listenerId), Elm::PK_Int));
     )
 }
 
@@ -92,8 +91,7 @@ uint64_t Eco_Kernel_Socket_accept(int64_t listenerId) {
 // Returns a Task that closes listener `listenerId`, as `socketCloseListenerBody` describes.
 uint64_t Eco_Kernel_Socket_closeListener(int64_t listenerId) {
     ECO_KERNEL_GUARD(
-        HPointer payload = alloc::allocInt(listenerId);
-        return enc(makeAsyncBinding<socketCloseListenerBody>(payload));
+        return enc(makeAsyncBindingRaw<socketCloseListenerBody>(static_cast<uint64_t>(listenerId), Elm::PK_Int));
     )
 }
 
@@ -101,8 +99,7 @@ uint64_t Eco_Kernel_Socket_closeListener(int64_t listenerId) {
 // Returns a Task that aborts connection `connId`, as `socketCloseBody` describes.
 uint64_t Eco_Kernel_Socket_close(int64_t connId) {
     ECO_KERNEL_GUARD(
-        HPointer payload = alloc::allocInt(connId);
-        return enc(makeBinding<socketCloseBody>(payload));
+        return enc(makeBindingRaw<socketCloseBody>(static_cast<uint64_t>(connId), Elm::PK_Int));
     )
 }
 
@@ -110,8 +107,7 @@ uint64_t Eco_Kernel_Socket_close(int64_t connId) {
 // Returns a Task that resets connection `connId`, as `socketResetBody` describes.
 uint64_t Eco_Kernel_Socket_reset(int64_t connId) {
     ECO_KERNEL_GUARD(
-        HPointer payload = alloc::allocInt(connId);
-        return enc(makeBinding<socketResetBody>(payload));
+        return enc(makeBindingRaw<socketResetBody>(static_cast<uint64_t>(connId), Elm::PK_Int));
     )
 }
 
@@ -140,8 +136,7 @@ uint64_t Eco_Kernel_Socket_setKeepAlive(int64_t seconds, int64_t connId) {
 // Returns a Task that gives the peer credentials of connection `connId`, as `socketPeerCredentialsBody` describes.
 uint64_t Eco_Kernel_Socket_peerCredentials(int64_t connId) {
     ECO_KERNEL_GUARD(
-        HPointer payload = alloc::allocInt(connId);
-        return enc(makeBinding<socketPeerCredentialsBody>(payload));
+        return enc(makeBindingRaw<socketPeerCredentialsBody>(static_cast<uint64_t>(connId), Elm::PK_Int));
     )
 }
 

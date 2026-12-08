@@ -1,6 +1,7 @@
 //===- MVarExports.cpp - C-linkage exports for MVar module ----------------===//
 
 #include "KernelExports.h"
+#include <cstring>
 #include "KernelHelpers.hpp"
 #include "MVar.hpp"
 #include "TaskBinding.hpp"
@@ -36,32 +37,22 @@ HPtr Eco_Kernel_MVar_take(uint64_t id) {
 }
 
 HPtr Eco_Kernel_MVar_put(uint64_t id, HPtr value) {
-    ECO_KERNEL_GUARD( return HPtr::fromBits(MVar::put(id, value.toBits())); )
+    ECO_KERNEL_GUARD( return HPtr::fromBits(MVar::put(id, value.toBits(), 0)); )
 }
 
-// Per-instance variants. The MVar slot stores an HPointer, so the primitive is boxed here, which lets the
-// call site keep the value unboxed. Nothing allocates between the boxing and the StackRootGuard in
-// MVar::put, so the box needs no rooting of its own.
+// Per-instance variants: the MVar holds the primitive raw with its kind (plans/primitive-boxing-elimination.md
+// step 6b), so nothing is boxed here.
 HPtr Eco_Kernel_MVar_put_Int(uint64_t id, int64_t value) {
-    ECO_KERNEL_GUARD(
-        Elm::HPointer boxed = Elm::alloc::allocInt(value);
-        return HPtr::fromBits(MVar::put(id, Export::encode(boxed)));
-    )
+    ECO_KERNEL_GUARD( return HPtr::fromBits(MVar::put(id, static_cast<uint64_t>(value), 1)); )
 }
 
 HPtr Eco_Kernel_MVar_put_Float(uint64_t id, double value) {
-    ECO_KERNEL_GUARD(
-        Elm::HPointer boxed = Elm::alloc::allocFloat(value);
-        return HPtr::fromBits(MVar::put(id, Export::encode(boxed)));
-    )
+    ECO_KERNEL_GUARD( uint64_t bits; std::memcpy(&bits, &value, sizeof bits); return HPtr::fromBits(MVar::put(id, bits, 2)); )
 }
 
 // The Char (a code point) arrives as uint64_t, and only its low 32 bits are used.
 HPtr Eco_Kernel_MVar_put_Char(uint64_t id, uint64_t value_raw) {
-    ECO_KERNEL_GUARD(
-        Elm::HPointer boxed = Elm::alloc::allocChar(static_cast<u32>(value_raw & 0xFFFFFFFFu));
-        return HPtr::fromBits(MVar::put(id, Export::encode(boxed)));
-    )
+    ECO_KERNEL_GUARD( return HPtr::fromBits(MVar::put(id, value_raw & 0xFFFFFFFFu, 3)); )
 }
 
 HPtr Eco_Kernel_MVar_drop(uint64_t id) {

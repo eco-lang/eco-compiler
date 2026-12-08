@@ -742,6 +742,15 @@ inline std::string verifyPatterns(const std::string& output,
 //                    process start. In the JIT harness either
 //                    directive now applies in both modes (before: process mode
 //                    only).
+//   -- BOXES: <n>    at most n boxed Int, Float and Char allocations in the JIT
+//                    child (plans/primitive-boxing-elimination.md step 0). The JIT
+//                    harness spawns the child with ECO_INLINE_ALLOC=0 (so compiled
+//                    boxes reach the runtime) and ECO_BOX_CENSUS_OUT, and the
+//                    child reports the census's counters; a failure names the
+//                    census file. AOT and JS parse it and ignore it.
+//   -- XFAIL-BOXES: <reason>
+//                    only the BOXES check is expected to fail: such a failure is
+//                    XFAIL, a pass XPASS. Requires `-- BOXES:`; JIT only.
 // ----------------------------------------------------------------------------
 
 namespace detail {
@@ -928,6 +937,27 @@ inline std::optional<long long> extractRlimitFsizeDirective(const std::string& c
 /// The `-- STDIN-DELAY-MS: <n>` delay, or nullopt.
 inline std::optional<long long> extractStdinDelayMsDirective(const std::string& content) {
     return detail::extractCountDirective(content, "-- STDIN-DELAY-MS:");
+}
+
+/// `-- BOXES: <n>`: at most n boxed Int, Float and Char allocations in the JIT child, from process start to the
+/// program's end (flags building and port echo included), counted by the box census
+/// (plans/primitive-boxing-elimination.md step 0). The JIT harness lowers such a test with ECO_INLINE_ALLOC=0, so
+/// that compiled boxes reach the census. First occurrence; a malformed line throws. AOT and JS ignore it.
+inline std::optional<long long> extractBoxesDirective(const std::string& content) {
+    return detail::extractCountDirective(content, "-- BOXES:");
+}
+
+/// The `-- XFAIL-BOXES: <reason>` reason ("no reason given" when blank), or nullopt: only the BOXES check is
+/// expected to fail (XFAIL), and a pass is XPASS. Requires `-- BOXES:`. AOT and JS ignore it.
+inline std::optional<std::string> xfailBoxesReason(const std::string& content) {
+    std::optional<std::string> result;
+    detail::forEachDirectiveLine(content, "-- XFAIL-BOXES:", [&](const std::string& rest) {
+        if (result) return;
+        std::string t = trimCheckPattern(rest);
+        bool blank = t.find_first_not_of(" \t") == std::string::npos;
+        result = blank ? std::string("no reason given") : t;
+    });
+    return result;
 }
 
 /// `value` with each `${VAR}` replaced by lookup(VAR) and `$$` by `$`.

@@ -129,21 +129,16 @@ static double tickDelayMs(double intervalMs) {
 }
 
 /// Schedules one tick for the entry of `intervalMs` with generation `generation`, to run `tickDelayMs(intervalMs)`
-/// milliseconds from now. The tick closure captures the interval and generation as a boxed Float and Int; it is
-/// parked with a hold of kind `Task`, and its resume token is passed to `TimerService::schedule`. The token is
-/// recorded as the entry's `tickToken` if the entry still has that generation. Allocates.
+/// milliseconds from now. The tick closure captures the interval and generation raw, in a Float and an Int slot
+/// (plans/primitive-boxing-elimination.md step 6d: no box); it is parked with a hold of kind `Task`, and its
+/// resume token is passed to `TimerService::schedule`. The token is recorded as the entry's `tickToken` if the
+/// entry still has that generation. Allocates.
 static void scheduleTimerTick(double intervalMs, uint64_t generation) {
-    HPointer intervalHP = allocFloat(intervalMs);
-    HPointer genHP      = allocInt(static_cast<i64>(generation));
-
-    HPointer tickCl = listNil();
-    {
-        Elm::StackRootGuard guard({ &intervalHP, &genHP, &tickCl });
-        tickCl = allocClosure(timerTickEvaluator, /*max_values=*/3);
-        if (void* clPtr = Allocator::resolveFast(tickCl)) {
-            closureCapture(clPtr, boxed(intervalHP), /*is_boxed=*/true);
-            closureCapture(clPtr, boxed(genHP),      /*is_boxed=*/true);
-        }
+    // Nothing allocates between the closure and its captures.
+    HPointer tickCl = allocClosure(timerTickEvaluator, /*max_values=*/3);
+    if (void* clPtr = Allocator::resolveFast(tickCl)) {
+        closureCapture(clPtr, unboxedFloat(intervalMs), Elm::PK_Float);
+        closureCapture(clPtr, unboxedInt(static_cast<i64>(generation)), Elm::PK_Int);
     }
 
     auto& sched = Scheduler::instance();
@@ -158,27 +153,21 @@ static void scheduleTimerTick(double intervalMs, uint64_t generation) {
     }
 }
 
-/// Runs one tick and returns `Task.succeed ()`. `args[0]` and `args[1]` are the boxed interval and generation
-/// captured by `scheduleTimerTick`; `args[2]`, the value the scheduler resumes the closure with, is ignored.
+/// Runs one tick and returns `Task.succeed ()`. `args[0]` and `args[1]` are the interval (a double's bits) and the
+/// generation (an Int) captured raw by `scheduleTimerTick`; `args[2]`, the value the scheduler resumes the closure
+/// with, is ignored.
 ///
-/// If the captured interval and generation resolve and the interval's entry still has this generation, builds one
+/// If the interval's entry still has this generation, builds one
 /// `Posix` for the current system time in milliseconds, applies each of the entry's taggers to it in order and
 /// sends each result with `PlatformRuntime::sendToApp`, as elm/time's `onSelfMsg` sends one `Time.now` to every
 /// tagger of the interval; then schedules the next tick. Otherwise it does nothing more, which ends the chain.
 static void* timerTickEvaluator(void* args[]) {
-    HPointer intervalHP = Export::decode(reinterpret_cast<uint64_t>(args[0]));
-    HPointer genHP      = Export::decode(reinterpret_cast<uint64_t>(args[1]));
+    const uint64_t intervalBits = reinterpret_cast<uint64_t>(args[0]);
     (void)args[2];
 
-    void* intervalPtr = Allocator::resolveFast(intervalHP);
-    void* genPtr      = Allocator::resolveFast(genHP);
-    if (!intervalPtr || !genPtr) {
-        return reinterpret_cast<void*>(
-            Export::encode(Scheduler::instance().taskSucceed(unit())));
-    }
-    double   intervalMs = static_cast<ElmFloat*>(intervalPtr)->value;
-    uint64_t generation = static_cast<uint64_t>(
-                              static_cast<ElmInt*>(genPtr)->value);
+    double intervalMs;
+    std::memcpy(&intervalMs, &intervalBits, sizeof intervalMs);
+    uint64_t generation = reinterpret_cast<uint64_t>(args[1]);
     if (intervalMs == 0.0) intervalMs = 0.0;  // Folds -0.0 to +0.0, as the map's keys are.
 
     // The entry's words are only valid until the next allocation (the map's scanner updates the map, not a

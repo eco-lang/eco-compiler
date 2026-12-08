@@ -134,7 +134,7 @@ region  c63cd4dd8cbf4984891c3e57ea3b53349579eb10de5dae6268e4a14ae065be79  runtim
 region  7a2ae0cfa0edc7e0f12753828a16149beccd9428f124c4f17a75f7b04f4f11a9  runtime/src/allocator/NurseryParallel.cpp  NP.evacuateP  M3,W5
 region  2b3de37fd8f0c8d4cf7c933faba78f86c234a3b45a915a20d506bd3021a54b62  runtime/src/allocator/NurseryParallel.cpp  NP.reachYoungLargeP  M3
 region  b86f9b71a54c6d6f8dbbcdfbbecfc6d1e82110eea297240e7ec387b526cd9327  runtime/src/allocator/NurseryParallel.cpp  NP.spineRunP  M3
-region  799a0f09e7a39429524911a9c7362b3780fd38f529a77d60838f25a01e54307f  runtime/src/allocator/NurseryParallel.cpp  NP.scanEntryP  M3
+region  6901afcc33aacdcbfab7f40260c84fec65bc818732b9616cf123c6be2d4acf44  runtime/src/allocator/NurseryParallel.cpp  NP.scanEntryP  M3
 region  2a8243aac89c5c9b0a66c2423af0a24bb0b3613da178e7c9cebc3d39fbbcf187  runtime/src/allocator/NurseryParallel.cpp  NP.minorGCParallel  M2,M3
 region  a85e18fdce4ac8c8ae3f9a1b497877566edbd068236fbd4025034183d9d391d3  runtime/src/allocator/NurseryRegion.cpp  NR.RegionEnv  M2,M3
 region  73761e70e69c09f96e34d4c230e75ba46f2447453e8e2a48880e3d41e4a4baf3  runtime/src/allocator/NurseryRegion.cpp  NR.resolveRetire  M3,M5
@@ -256,7 +256,7 @@ grep    2ac0d92f71c31b7e6b50f862a0b5bfb771fcb0ac9be99de5387511bb64b3ffac  -  F.e
 grep    7476bbda7198ae0acbf62316cfa443ba7cef6e570d5ffb9b2ed1d0dc21367fe7  -  F.zapFiller  M1,M5
 grep    e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  -  F.vnodeRegistry  M1
 grep    850ac4ab5ed2fc800171f2724a8572a25286e8e5de604df12365aadb8d117285  -  F.atfork  M6
-grep    4dc2fee22d5fc619f28abb51c36304080539945ba6ca562135b180dc8279d687  -  F.atexit  M6
+grep    4fdf7c22e25b523d91ada14d8e410adb1df2c31b245ecb2d24fc1cf7d7cd561d  -  F.atexit  M6
 grep    e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  -  F.fork  M6
 grep    2da021596e6c45076f374d5deffdd52811161df7bc02dab79206ce9d0356ea95  -  F.promoMu  M4,M7
 grep    00cb061f21bdc5bf7972cff8c5fd2c64ea1fe1a1139a360bca68ecb1f4dd2bdc  -  F.threadMutex  M6,M7

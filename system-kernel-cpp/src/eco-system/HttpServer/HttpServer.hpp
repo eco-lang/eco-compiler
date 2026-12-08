@@ -79,7 +79,7 @@ HPointer httpServerCloseServerBody(HPointer captured, HPointer resume);
 /// `captured` is the boxed Int `key`, and `remote` is the peer's endpoint as `( Int, String, Int )`. The Task
 /// fails with EINVAL when the key is not a pending upgrade request, with ECANCELED when its connection has closed,
 /// and with ENOTSUP on Windows. This body is defined in HttpUpgrade.cpp.
-HPointer httpServerTakeUpgradeBody(HPointer captured);
+HPointer httpServerTakeUpgradeBody(uint64_t captured);
 
 } // namespace Eco::System
 

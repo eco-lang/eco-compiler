@@ -183,6 +183,9 @@ bool builderIsDirect(const eco_builder* b);
 eco_port* builderPort(const eco_builder* b);
 // Finishes a direct builder, inside its delivery: its value, boxed, in `*out`. An ECO_BUILD_* code.
 int finishDirect(eco_builder* b, HPointer* out);
+// Finishes a direct builder as `finishDirect` does, giving the root as a slot: an Int, Float or Char root raw with its
+// kind, never boxed (plans/primitive-boxing-elimination.md step 8). Returns 0, or non-zero as `finishDirect` does.
+int finishDirectSlot(eco_builder* b, tg::Slot* out);
 // Tests only: a minor collection at the start of every direct-builder call, and a major one every `every`th (0 for
 // none). Without a call, the environment's ECO_TEST_DIRECT_COLLECT decides.
 void setDirectCollectForTest(int every);

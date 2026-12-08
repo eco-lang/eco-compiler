@@ -22,6 +22,7 @@
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "../../runtime/src/allocator/DynamicBuilder.hpp"
 #include "../../runtime/src/allocator/RootedSlots.hpp"
+#include "../../runtime/src/allocator/RuntimeExports.h"
 #include "../../runtime/src/allocator/SnapshotSpace.hpp"
 #include "../../runtime/src/embed/EcoValue.hpp"
 #include "../../runtime/src/platform/PortRuntime.hpp"
@@ -192,6 +193,36 @@ void testDirectEqualsSnapshot() {
     TEST_ASSERT(hpBits(direct->values[3].p) == hpBits(payload->values[3].p));
 }
 
+// A direct builder whose whole payload is an Int queues it raw (plans/primitive-boxing-elimination.md step 8):
+// the queued Heap item has kind 1, no box is made from the build to the queue, and a collection while it is
+// queued leaves the raw word as it was (the scanner evacuates only kind 0).
+void testIntRootQueuedRaw() {
+    initAllocator();
+    World w("pdInt");
+    PortRuntime::instance().registerIncoming("pdIntNum", w.t.tInt);
+    eco_port* num = eco_port_get("pdIntNum");
+    alloc::RootedSlots slots(2);
+    makePayload(w.t, slots);
+    eco_box_census_start();
+    uint64_t boxes[3];
+    eco_box_census_totals(boxes);
+    const uint64_t before = boxes[0] + boxes[1] + boxes[2];
+    w.onPayload = [&](const eco_value*) {
+        eco_builder* b = eco_builder_new_direct(num);
+        eco_put_int(b, 42);
+        TEST_ASSERT(eco_port_send_builder(num, b) == 0);
+    };
+    deliver(w, slots);
+    eco_box_census_totals(boxes);
+    TEST_ASSERT(boxes[0] + boxes[1] + boxes[2] == before);
+    TEST_ASSERT(PortRuntime::instance().queuedHeapKindForTest() == 1);
+    Allocator::instance().minorGC();
+    Allocator::instance().majorGC();
+    // The test accessor boxes, its contract being an HPointer.
+    slots.push(PortRuntime::instance().takeQueuedHeapForTest());
+    TEST_ASSERT(static_cast<ElmInt*>(Allocator::resolveFast(slots[1]))->value == 42);
+}
+
 // A builder kept past its delivery is expired; two builders freed out of order leave the lists intact.
 void testExpiryAndOutOfOrderFrees() {
     initAllocator();
@@ -276,4 +307,5 @@ void registerPortDirectTests(IsolatedTestRunner::IsolatedTestCaseSuite& suite) {
     suite.add(Testing::TestCase("port-direct/equals-snapshot-with-collections", testDirectEqualsSnapshot));
     suite.add(Testing::TestCase("port-direct/expiry-and-out-of-order-frees", testExpiryAndOutOfOrderFrees));
     suite.add(Testing::TestCase("port-direct/refusals", testRefusals));
+    suite.add(Testing::TestCase("port-direct/int-root-queued-raw", testIntRootQueuedRaw));
 }

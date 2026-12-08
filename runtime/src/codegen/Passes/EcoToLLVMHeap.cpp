@@ -1825,17 +1825,49 @@ void eco::detail::lowerAllocGroups(ModuleOp module, const EcoRuntime &runtime) {
                     int64_t groupSize = groupSizeAttr.getInt();
                     if (groupSize <= 1) continue;
 
+                    // The members follow the leader, but SpanToLLVM, which runs between EcoGCPrepare and
+                    // this lowering, may put an `unrealized_conversion_cast` of a member's result right after
+                    // it. Such a cast stays in place: the lowering stores the members' fields before the ops
+                    // it moves, and replaces the members' results, so the cast still sees its operand
+                    // defined. Any other op, or a member reading a skipped op's result, cuts the group: the
+                    // members before the cut are lowered together, and the rest are left to the Stage 2
+                    // patterns one by one.
                     SmallVector<Operation*, 4> group;
                     group.push_back(&op);
+                    llvm::SmallPtrSet<Operation*, 4> skipped;
+                    auto isGroupResult = [&](Value v) {
+                        Operation *d = v.getDefiningOp();
+                        return d && llvm::is_contained(group, d);
+                    };
                     Operation *next = op.getNextNode();
-                    for (int64_t i = 1; i < groupSize && next; i++) {
-                        assert(next->hasAttr("eco.gc_group_member") &&
-                               "expected group member after leader");
-                        group.push_back(next);
+                    while (static_cast<int64_t>(group.size()) < groupSize && next) {
+                        if (next->hasAttr("eco.gc_group_member")) {
+                            bool readsSkipped = llvm::any_of(next->getOperands(), [&](Value v) {
+                                Operation *d = v.getDefiningOp();
+                                return d && skipped.contains(d);
+                            });
+                            if (readsSkipped) break;
+                            group.push_back(next);
+                        } else if (isa<UnrealizedConversionCastOp>(next) &&
+                                   llvm::all_of(next->getOperands(), isGroupResult)) {
+                            skipped.insert(next);
+                        } else {
+                            break;
+                        }
                         next = next->getNextNode();
                     }
-                    assert(static_cast<int64_t>(group.size()) == groupSize &&
-                           "group size mismatch");
+                    if (static_cast<int64_t>(group.size()) < groupSize) {
+                        int64_t orphans = groupSize - static_cast<int64_t>(group.size());
+                        for (Operation *o = next; o && orphans > 0; o = o->getNextNode()) {
+                            if (o->hasAttr("eco.gc_group_member")) {
+                                o->removeAttr("eco.gc_group_member");
+                                --orphans;
+                            }
+                        }
+                        op.setAttr("eco.gc_group_size",
+                                   IntegerAttr::get(IntegerType::get(op.getContext(), 64), group.size()));
+                        if (group.size() <= 1) continue;
+                    }
                     allGroups.push_back(std::move(group));
                 }
             }

@@ -491,6 +491,9 @@ eco_builder* eco_builder_for_port(const eco_port* port);
 // delivery it is spent with `ECO_BUILD_NOT_IN_CALLBACK`, for a port that is not a registered incoming one with
 // `ECO_BUILD_NOT_A_PORT`; once its delivery has returned, or from any other thread, every call fails with
 // `ECO_BUILD_EXPIRED`. A call from inside a fill or a string segment callback fails with `ECO_BUILD_IN_FILL`.
+// An Int, Float or Char built as the whole payload is queued and delivered to the port's taggers raw, never
+// boxed (REP_BOX_001); a raw number put into a place of a boxed type (a type variable, a JSON value) is boxed
+// there, that place's representation.
 eco_builder* eco_builder_new_direct(const eco_port* port);
 
 // A host function that receives the payloads sent on an outgoing port: a cursor at the payload, valid only during

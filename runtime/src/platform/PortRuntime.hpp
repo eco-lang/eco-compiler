@@ -34,6 +34,7 @@
 #define ECO_PLATFORM_PORT_RUNTIME_HPP
 
 #include "allocator/Heap.hpp"
+#include "allocator/RootedSlots.hpp"
 #include "platform/Liveness.hpp"
 #include <atomic>
 #include <cstddef>
@@ -173,6 +174,16 @@ public:
     // allowed (HEAP_083). A subscriber removed by another thread during the call may still be called once after it
     // has been unsubscribed; its `destroy` waits for that call.
     void deliverOutgoing(PortInfo* port, const HPointer& value);
+    // As above, for element `i` of `vals`, in its own kind: an Int, Float or Char payload is delivered and buffered
+    // raw (PORT_002). The element is read again for each subscriber, never held by value.
+    void deliverOutgoing(PortInfo* port, const Elm::alloc::RootedElems& vals, size_t i);
+    // An outgoing payload, read where it is kept each time it is needed (a collection may move it): element
+    // `index` of `elems` in its own kind, or, with no `elems`, the caller's boxed slot `*boxed`. Roots nothing.
+    struct PayloadRef {
+        const Elm::alloc::RootedElems* elems = nullptr;
+        size_t index = 0;
+        const HPointer* boxed = nullptr;
+    };
 
     // Processes the payloads queued when it starts, oldest first, on the eco thread: makes each payload's heap
     // value (copying an owned value or a lent buffer in, or taking the Bytes value an emit built), applies each of
@@ -280,6 +291,9 @@ public:
     // Removes the newest queued Heap payload (an emit's or a direct build's) and returns its value, or the Empty
     // constant when there is none, releasing its hold. The value is unrooted: root it before allocating.
     HPointer takeQueuedHeapForTest();
+    // Tests only: the slot kind of the newest queued Heap item (0 boxed, 1 Int, 2 Float, 3 Char), or -1 when
+    // none is queued. Leaves the queue as it is.
+    int queuedHeapKindForTest();
     // Makes the next `drainPendingSends` run a minor and a major collection before it processes anything, and
     // abort unless the first queued value an emit built has moved, which shows the root scanner reports it.
     void setCollectAtNextDrainForTest(bool on) { testCollectAtDrain_.store(on); }
@@ -292,7 +306,8 @@ private:
     // (HEAP_096): captures this frame's context and records it as the thread's host boundary when no outer one is,
     // makes the delivery's handle table and id, opens the callback scope with direct-builder calls allowed to
     // collect at its depth, and, when the sink returns, expires the direct builders made in it.
-    void callHostWithBoundary(PortSink& sink, PortInfo* port, const HPointer& value, uint32_t type);
+    void deliverOutgoingRef(PortInfo* port, PayloadRef payload);
+    void callHostWithBoundary(PortSink& sink, PortInfo* port, PayloadRef payload, uint32_t type);
     // Sends the direct builder `b`'s value, finished in the heap, as a Heap payload; frees `b` in every case.
     SendResult sendDirect(PortInfo* port, eco_builder* b);
 
@@ -334,9 +349,10 @@ private:
     /**
      * One payload queued by a send or an emit, with the HoldKind::Port hold it owns until drainPendingSends has
      * processed it. A Value payload is an owned value (one reference, `value`). A Bytes payload is either lent
-     * (`data`, `length`, and the `release` that hands it back) or copied into `copy`. A Heap payload is the Bytes
-     * value an emit built, the encoded HPointer `heap`, made in heap generation `generation`; the root scanner
-     * reports it while it is queued.
+     * (`data`, `length`, and the `release` that hands it back) or copied into `copy`. A Heap payload is the value
+     * an emit or a direct build made, in heap generation `generation`: `heap` is an encoded HPointer when
+     * `heapKind` is 0, reported by the root scanner while it is queued, and otherwise a raw Int, Float or Char
+     * (`heapKind` 1 to 3, a direct build's primitive root), which no scanner sees.
      */
     struct PendingSend {
         enum class Kind : uint8_t { Value, Bytes, Heap };
@@ -350,6 +366,7 @@ private:
         void* ctx = nullptr;
         std::vector<uint8_t> copy;
         uint64_t heap = 0;
+        uint8_t heapKind = 0;
         uint64_t generation = 0;
     };
     std::deque<PendingSend> pendingSends_;

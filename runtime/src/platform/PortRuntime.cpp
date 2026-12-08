@@ -43,6 +43,8 @@ namespace Elm::Platform {
 
 namespace {
 
+[[noreturn]] void portCrash(const std::string& message);
+
 // Returns the 64-bit word that stores `h`.
 inline uint64_t encodeHP(HPointer h) {
     union { HPointer hp; uint64_t val; } u;
@@ -63,15 +65,27 @@ inline void* resolveHP(HPointer h) {
     return Allocator::resolveFast(h);
 }
 
-// Appends the elements of the boxed list `list` to `slots`, first to last. Does not allocate on the Elm heap.
+// Appends the elements of the list `list` to `elems`, first to last, each in its own kind: an outgoing port's Int,
+// Float or Char payload stays raw (HEAP_046, PORT_002; no box, REP_BOX_001). Does not allocate on the Elm heap.
+void gatherList(HPointer list, Elm::alloc::RootedElems& elems) {
+    Elm::alloc::RootedListCursor cursor(list);
+    Elm::Unboxable head;
+    u8 kind;
+    while (cursor.read(head, kind)) {
+        elems.push(head, kind);
+        cursor.advance();
+    }
+}
+
+// Appends the closures of the list `list` (an incoming port's taggers, never primitives) to `slots`, first to last.
+// Does not allocate on the Elm heap.
 void gatherList(HPointer list, Elm::alloc::RootedSlots& slots) {
     Elm::alloc::RootedListCursor cursor(list);
     Elm::Unboxable head;
     u8 kind;
     while (cursor.read(head, kind)) {
-        // An unboxed Int, Float or Char element (an outgoing port's payload, HEAP_046) is boxed again: the
-        // slots hold boxed values. Boxing may collect; the cursor and the slots are rooted.
-        slots.push(kind == 0 ? head.p : Elm::alloc::boxElement(head, kind));
+        if (kind != 0) portCrash("an incoming port's tagger list holds a primitive");
+        slots.push(head.p);
         cursor.advance();
     }
 }
@@ -144,12 +158,13 @@ void* portOutgoingOnEffectsEvaluator(void* args[]) {
     HPointer cmdList = decodeHP(reinterpret_cast<uint64_t>(args[2]));
     HPointer state = decodeHP(reinterpret_cast<uint64_t>(args[4]));
 
-    // The payloads sit in rooted slots; each delivery reads its slot again for each subscriber.
+    // The payloads sit in a rooted sequence, each in its own kind; each delivery reads its element again for each
+    // subscriber.
     Elm::StackRootGuard loopGuard(&state);
-    Elm::alloc::RootedSlots values;
+    Elm::alloc::RootedElems values;
     gatherList(cmdList, values);
     for (size_t i = values.size(); i > 0; --i) {
-        PortRuntime::instance().deliverOutgoing(port, values[i - 1]);
+        PortRuntime::instance().deliverOutgoing(port, values, i - 1);
     }
 
     HPointer task = Scheduler::instance().taskSucceed(state);
@@ -252,6 +267,9 @@ PlatformRuntime::ManagerInfo buildPortManager(PortInfo* port, bool incoming) {
     info.onSelfMsg = encodeHP(onSelfMsgCl);
     info.cmdMap = incoming ? encodeHP(listNil()) : encodeHP(mapCl);
     info.subMap = incoming ? encodeHP(mapCl) : encodeHP(listNil());
+    // An outgoing port's cmdMap is `outgoingPortMapEvaluator`, the identity: a mapped Int, Float or Char command is
+    // gathered raw without calling it (PORT_002).
+    info.cmdMapIsIdentity = !incoming;
     return info;
 }
 
@@ -375,7 +393,8 @@ void PortRuntime::ensureRuntimeHooks() {
             std::lock_guard<std::mutex> lock(pendingMutex_);
             const uint64_t g = Allocator::instance().heapGeneration();
             for (PendingSend& item : pendingSends_) {
-                if (item.kind == PendingSend::Kind::Heap && item.generation == g) evacuate(item.heap);
+                if (item.kind == PendingSend::Kind::Heap && item.heapKind == 0 && item.generation == g)
+                    evacuate(item.heap);
             }
         }, "port-runtime");
 }
@@ -429,6 +448,31 @@ void PortRuntime::setIncomingSubs(PortInfo* port, HPointer subsList) {
 }
 
 void PortRuntime::deliverOutgoing(PortInfo* port, const HPointer& value) {
+    // `value` is the caller's slot (rooted, or a constant on a thread with no heap); nothing is pushed here.
+    PayloadRef ref;
+    ref.boxed = &value;
+    deliverOutgoingRef(port, ref);
+}
+
+void PortRuntime::deliverOutgoing(PortInfo* port, const Elm::alloc::RootedElems& vals, size_t i) {
+    PayloadRef ref;
+    ref.elems = &vals;
+    ref.index = i;
+    deliverOutgoingRef(port, ref);
+}
+
+namespace {
+// The payload `p` as a slot of port type `type`, read now (a boxed value may have moved).
+inline tg::Slot slotOf(const PortRuntime::PayloadRef& p, uint32_t type) {
+    if (!p.elems) return tg::Slot{hpBits(*p.boxed), 0, type};
+    const Unboxable u = p.elems->get(p.index);
+    uint64_t bits;
+    std::memcpy(&bits, &u, sizeof bits);
+    return tg::Slot{bits, p.elems->kind(p.index), type};
+}
+}  // namespace
+
+void PortRuntime::deliverOutgoingRef(PortInfo* port, PayloadRef payload) {
     // Declared first, so that the references it holds, and any `destroy` they run, go after the callback scope
     // below has ended.
     std::vector<std::shared_ptr<PortSink>> sinksCopy;
@@ -438,9 +482,10 @@ void PortRuntime::deliverOutgoing(PortInfo* port, const HPointer& value) {
         if (port->sinks.empty()) {
             if (!port->everSubscribed) {
                 // Kept as an owned value: the heap value may move once this returns. Buffering stops after the
-                // first subscriber, so a port whose subscribers have all left does not grow without bound.
+                // first subscriber, so a port whose subscribers have all left does not grow without bound. An Int,
+                // Float or Char is retained raw with its kind.
                 std::string err;
-                snapshot::Snapshot* s = snapshot::retain(tg::Slot{hpBits(value), 0, type}, &err);
+                snapshot::Snapshot* s = snapshot::retain(slotOf(payload, type), &err);
                 if (s) {
                     port->buffered.push_back(s);
                 } else {
@@ -453,15 +498,16 @@ void PortRuntime::deliverOutgoing(PortInfo* port, const HPointer& value) {
         sinksCopy = port->sinks;
     }
     // Called outside the lock, because a callback may call back into this registry, through the transition frame
-    // (HEAP_083, HEAP_096). Each subscriber gets a cursor made from the rooted slot, which a collection in an
-    // earlier subscriber's direct build may have moved.
-    for (const auto& sink : sinksCopy) callHostWithBoundary(*sink, port, value, type);
+    // (HEAP_083, HEAP_096). Each subscriber gets a cursor made from the rooted element, which a collection in an
+    // earlier subscriber's direct build may have moved: the element is read again for each one, never passed by
+    // value.
+    for (const auto& sink : sinksCopy) callHostWithBoundary(*sink, port, payload, type);
 }
 
 // The transition frame (HEAP_096, plans/native-port-values.md step 8.2). Not inlined and not a tail call, so its
 // frame is live for the whole callback; the context captured in it is where a collection inside the callback (a
 // direct-builder call) starts its stack walk, below the host's frames, which may have no unwind information.
-__attribute__((noinline)) void PortRuntime::callHostWithBoundary(PortSink& sink, PortInfo* port, const HPointer& value,
+__attribute__((noinline)) void PortRuntime::callHostWithBoundary(PortSink& sink, PortInfo* port, PayloadRef payload,
                                                                  uint32_t type) {
     StackUnwind::Context ctx{StackUnwind::NoCapture{}};
     StackUnwind::captureHere(ctx);
@@ -470,7 +516,7 @@ __attribute__((noinline)) void PortRuntime::callHostWithBoundary(PortSink& sink,
         // A thread with no heap (tests): nothing can collect, there is no root stack for a handle table, and so no
         // direct builder; the callback gets its cursor and nothing else.
         HostCallbackScope scope;
-        const embedapi::Rep cursor = embedapi::borrowed(tg::Slot{hpBits(value), 0, type});
+        const embedapi::Rep cursor = embedapi::borrowed(slotOf(payload, type));
         sink.cb(reinterpret_cast<const eco_value*>(&cursor), sink.user);
         return;
     }
@@ -485,13 +531,14 @@ __attribute__((noinline)) void PortRuntime::callHostWithBoundary(PortSink& sink,
     const bool outermost = heap->hostBoundary() == nullptr;
     if (outermost) heap->setHostBoundary(&ctx);
     {
-        // The handle table, payload first, rooted for the call.
-        embedapi::DeliveryFrame frame(port, tg::Slot{hpBits(value), 0, type});
+        // The handle table, payload first, rooted for the call. The payload is read from its rooted element here,
+        // after the context capture, and again for the cursor.
+        embedapi::DeliveryFrame frame(port, slotOf(payload, type));
         HostCallbackScope scope;
         const int savedAllowed = heap->allowedDepth();
         heap->setAllowedDepth(heap->noCollectDepth());
         {
-            const embedapi::Rep cursor = embedapi::borrowed(tg::Slot{hpBits(value), 0, type});
+            const embedapi::Rep cursor = embedapi::borrowed(slotOf(payload, type));
             sink.cb(reinterpret_cast<const eco_value*>(&cursor), sink.user);
         }
         frame.expireBuilders();
@@ -512,7 +559,7 @@ void PortRuntime::drainPendingSends() {
         {
             std::lock_guard<std::mutex> lock(pendingMutex_);
             for (const PendingSend& item : pendingSends_) {
-                if (item.kind == PendingSend::Kind::Heap) {
+                if (item.kind == PendingSend::Kind::Heap && item.heapKind == 0) {
                     before = item.heap;
                     break;
                 }
@@ -524,7 +571,7 @@ void PortRuntime::drainPendingSends() {
         {
             std::lock_guard<std::mutex> lock(pendingMutex_);
             for (const PendingSend& item : pendingSends_) {
-                if (item.kind == PendingSend::Kind::Heap) {
+                if (item.kind == PendingSend::Kind::Heap && item.heapKind == 0) {
                     after = item.heap;
                     break;
                 }
@@ -579,47 +626,61 @@ void PortRuntime::drainPendingSends() {
         if (item.kind == PendingSend::Kind::Bytes && embedapi::typeKind(portType) != ECO_BYTES) continue;
 
         HPointer subs = (subsEnc == 0) ? listNil() : decodeHP(subsEnc);
-        HPointer payload = listNil();
-        Elm::StackRootGuard guard({ &subs, &payload });
+        // The payload in its own kind (REP_BOX_001): `payloadHP` holds it, rooted, when it is boxed; a raw Int,
+        // Float or Char is in `payload` alone and is never rooted.
+        HPointer payloadHP = listNil();
+        KSlot payload = boxedSlot(listNil());
+        Elm::StackRootGuard guard({ &subs, &payloadHP });
 
         if (item.kind == PendingSend::Kind::Heap) {
-            // The value an emit built (PORT_010). It left the scanner's view when it was popped, and is rooted from
-            // here on; nothing has allocated since.
-            payload = decodeHP(item.heap);
+            // The value an emit or a direct build made (PORT_010), raw with its kind when it is an Int, Float or
+            // Char. It left the scanner's view when it was popped, and is rooted from here on when boxed; nothing
+            // has allocated since.
+            payload = KSlot{item.heap, item.heapKind};
+            if (payload.kind == 0) payloadHP = decodeHP(item.heap);
         } else if (item.kind == PendingSend::Kind::Bytes) {
             if (item.release && isLargeLength(item.length)) {
                 // A large lent buffer is not copied: the Bytes value reads it in place, and the release comes when
                 // the program no longer holds it (HEAP_097).
                 ext::Buffer* buf = ext::make(item.data, item.length, item.release, item.ctx, /*hostLent=*/true);
                 lent.release = nullptr;
-                payload = Allocator::instance().allocExternalLarge(false, buf, item.data, item.length);
+                payloadHP = Allocator::instance().allocExternalLarge(false, buf, item.data, item.length);
             } else {
                 // The one copy of an incoming buffer.
                 const uint8_t* data = item.release ? item.data : item.copy.data();
-                payload = allocByteBuffer(data, item.length);
+                payloadHP = allocByteBuffer(data, item.length);
                 lent.fire();
             }
         } else {
-            // An owned value, copied into the heap. May collect; `subs` and `payload` are rooted.
+            // An owned value, copied into the heap. May collect; `subs` and `payloadHP` are rooted.
             tg::Slot s = snapshot::materialize(*item.value);
             owned.fire();
-            Unboxable u;
-            std::memcpy(&u, &s.bits, sizeof u);
-            // Taggers take boxed arguments.
-            payload = s.kind == 0 ? u.p : Elm::alloc::boxElement(u, static_cast<u8>(s.kind));
+            payload = KSlot{s.bits, static_cast<uint8_t>(s.kind)};
+            if (payload.kind == 0) payloadHP = unboxableOf(payload).p;
         }
 
-        // The taggers last first, as Elm 0.19.1 applies a batch's subscriptions to one port (PORT_005).
+        // The taggers last first, as Elm 0.19.1 applies a batch's subscriptions to one port (PORT_005). Each gets
+        // the payload in its own kind; a tagger whose slot is boxed boxes it (its ABI), and a primitive message
+        // is boxed for `deliverToApp`, whose contract is an HPointer.
         Elm::alloc::RootedSlots taggers;
         gatherList(subs, taggers);
         for (size_t i = taggers.size(); i > 0; --i) {
-            HPointer msg = Scheduler::callClosure1(taggers[i - 1], payload);
+            const KSlot arg[1] = {payload.kind == 0 ? boxedSlot(payloadHP) : payload};
+            HPointer msg = callClosureBoxed(taggers[i - 1], arg, 1);
             Elm::StackRootGuard msgGuard(&msg);
             PlatformRuntime::instance().deliverToApp(msg);
         }
     }
     // What was queued meanwhile is processed on the event loop's next turn.
     if (hasPendingSends()) Scheduler::instance().notifyWorkAvailableFromAsync();
+}
+
+int PortRuntime::queuedHeapKindForTest() {
+    std::lock_guard<std::mutex> lock(pendingMutex_);
+    for (auto it = pendingSends_.rbegin(); it != pendingSends_.rend(); ++it) {
+        if (it->kind == PendingSend::Kind::Heap) return it->heapKind;
+    }
+    return -1;
 }
 
 HPointer PortRuntime::takeQueuedHeapForTest() {
@@ -636,6 +697,11 @@ HPointer PortRuntime::takeQueuedHeapForTest() {
     }
     if (item.kind != PendingSend::Kind::Heap) return listNil();
     HoldRelease release(item.hold);
+    if (item.heapKind != 0) {
+        Unboxable u;
+        std::memcpy(&u, &item.heap, sizeof u);
+        return Elm::alloc::boxElement(u, item.heapKind);   // this test accessor's contract is an HPointer
+    }
     return decodeHP(item.heap);
 }
 
@@ -746,13 +812,15 @@ PortRuntime::SendResult PortRuntime::sendDirect(PortInfo* port, eco_builder* b) 
         embedapi::lastErrorText() = "eco: a direct builder is sent to its own port";
         return refuse("a direct builder is sent to the port it was made for (ECO_BUILD_WRONG_PORT)");
     }
-    // Finished in its delivery, where collections are allowed: the value, in the heap, queued as an emit's is.
-    HPointer value = listNil();
-    if (embedapi::finishDirect(b, &value) != 0) return refuse(embedapi::builderError(b));
+    // Finished in its delivery, where collections are allowed: the value, in the heap, queued as an emit's is; an
+    // Int, Float or Char root raw with its kind (no box, REP_BOX_001).
+    tg::Slot root{};
+    if (embedapi::finishDirectSlot(b, &root) != 0) return refuse(embedapi::builderError(b));
     PendingSend item;
     item.kind = PendingSend::Kind::Heap;
     item.port = port;
-    item.heap = encodeHP(value);
+    item.heap = root.bits;
+    item.heapKind = static_cast<uint8_t>(root.kind);
     item.generation = Allocator::instance().heapGeneration();
     if (!enqueueSend(item)) return SendResult::NotAPort;
     return SendResult::Queued;

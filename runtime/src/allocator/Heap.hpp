@@ -666,19 +666,25 @@ static_assert(sizeof(ElmByteBufferSlice) == 24, "ElmByteBufferSlice must be 24 b
 /**
  * A value paired with its value hash: eco/system's `Hash.Hashed` (`Hash.hashed`, HEAP_089).
  *
- * Only the runtime creates one (`Eco_Kernel_FNV_hashed`), fully written before it is published, and it
- * is never written again. `hash` is `Hash.hash value` (design_docs/theory/runtime/value-hash.md,
- * definition v5), never 0. `value` is always boxed (`FNV.hashed` has no unboxed variant) and is the only
- * field a collector traces; `header.unboxed` and `header.size` are 0.
+ * Only the runtime creates one (`Eco_Kernel_FNV_hashed` and its `_Int`, `_Float` and `_Char` variants), fully
+ * written before it is published, and it is never written again. `hash` is `Hash.hash value`
+ * (design_docs/theory/runtime/value-hash.md, definition v5), never 0. `header.unboxed` bits 1:0 are the value's
+ * slot kind (`hashedValueKind`): 0 for a boxed word, 1 to 3 for an Int, Float or Char held raw
+ * (plans/primitive-boxing-elimination.md step 6f), the canonical form of a primitive (a `Hashed Int` never holds
+ * a boxed Int). `value` is the only field a collector traces, and only when its kind is 0; `header.size` is 0.
  */
 struct ALIGN(8) elm_hashed {
     Header header;
     u32 hash;
     u32 reserved; // 0; keeps `value` 8-byte aligned.
-    HPointer value;
+    Unboxable value;
 };
 typedef struct elm_hashed ElmHashed;
 static_assert(sizeof(ElmHashed) == 24, "ElmHashed must be 24 bytes");
+#ifdef __cplusplus
+// The slot kind of an ElmHashed's value (HEAP_089): 0 boxed, 1 Int, 2 Float, 3 Char.
+inline u32 hashedValueKind(const ElmHashed* hd) { return hd->header.unboxed & 0x3; }
+#endif
 
 /**
  * A pair. `header.unboxed` holds the kinds of `a` and `b`.

@@ -188,13 +188,13 @@ HPointer upgradeResult(int64_t hsId, const HttpSrv::RequestData& req, const char
 
 #endif // !_WIN32
 
-HPointer httpServerTakeUpgradeBody(HPointer captured) {
+HPointer httpServerTakeUpgradeBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(FErr,
 #ifdef _WIN32
         (void)captured;
         return failFErr("ENOTSUP", "eco/system: Http.Server is not supported on Windows yet");
 #else
-        int64_t key = static_cast<ElmInt*>(Allocator::resolveFast(captured))->value;
+        int64_t key = static_cast<int64_t>(captured);
         HttpSrv::ensureHttpTables();
         HttpSrv::RequestData req;
         std::weak_ptr<Conn> weak;

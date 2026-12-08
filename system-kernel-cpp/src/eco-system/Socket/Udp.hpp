@@ -256,10 +256,10 @@ HPointer udpBindBody(HPointer captured, HPointer resume);
 HPointer udpSendBody(HPointer captured, HPointer resume);
 /// Succeeds with the socket's oldest held datagram, as `( data, ( fromAddress, fromPort ) )`, or parks until one
 /// arrives and returns a kill handle that withdraws the receive. Fails with ECANCELED if the socket closes first.
-HPointer udpReceiveBody(HPointer captured, HPointer resume);
+HPointer udpReceiveBody(uint64_t captured, HPointer resume);
 /// Closes the socket and succeeds; does nothing more for a socket that is closed or unknown. Fails the parked
 /// receives with ECANCELED and drops the held datagrams at once; the handler closes on the reactor thread.
-HPointer udpCloseBody(HPointer captured);
+HPointer udpCloseBody(uint64_t captured);
 /// Asks the socket's handler to join or leave a multicast group, and completes when the handler reports it done.
 HPointer udpMembershipBody(HPointer captured, HPointer resume);
 

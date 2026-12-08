@@ -69,6 +69,17 @@ What the tests establish:
     `Float` or `Char` value gets the `_Int`, `_Float` or `_Char` symbol, with
     the first argument `i64` and the value unboxed; with a `String` value it
     gets `Eco_Kernel_MVar_put`, the first argument still `i64`.
+  - `Crash.crash` (prefix `"Eco"`) at an `Int`, `Float` or `Char` result gets
+    `_Int`, `_Float` or `_Char` with that result unboxed and the message
+    boxed; at a `String` result it keeps the root symbol.
+    `callInstanceResultType` keys `crash` by the call's result when the ABI
+    result is a boxed type variable and the call's is a primitive, and keeps
+    the ABI result otherwise (plans/primitive-boxing-elimination.md step 2).
+  - `callInstanceArgTypes` refines `Scheduler.succeed`'s boxed type-variable
+    parameter to the call's `Int`, so the call selects `succeed_Int`; it
+    leaves a `String` argument, `List.map2` (whose variants share the root's
+    ABI) and `Basics.add` (a `number` variable, not a boxed one) unchanged
+    (step 3).
 
 Among what is not tested: `Utils.notEqual`, `lt`, `le`, `gt` and `ge`;
 `Utils.equal` at `Float` or `Char`; `String.fromNumber`, `Json.wrap` and
@@ -81,6 +92,8 @@ type.
 
 -}
 
+import Compiler.Core.Id as Id
+import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.GenerateMlir.KernelAbi as KernelAbi
 import Compiler.IR.Mono as Mono
@@ -632,6 +645,71 @@ suite =
                     Expect.equal "Elm_Kernel_Json_succeed"
                         (KernelAbi.deriveKernelInstanceAbi (payloadKey "Json" "succeed" Mono.MString)).symbolName
             ]
+        , describe "Crash.crash selected by the call's result type (step 2)"
+            [ test "crash at Int selects _Int with an i64 result" <|
+                \_ ->
+                    Expect.equal
+                        { symbolName = "Eco_Kernel_Crash_crash_Int", abiArgTypes = [ ecoValue ], abiResultType = ecoInt }
+                        (KernelAbi.deriveKernelInstanceAbi (crashKey Mono.MInt))
+            , test "crash at Float selects _Float with an f64 result" <|
+                \_ ->
+                    Expect.equal
+                        { symbolName = "Eco_Kernel_Crash_crash_Float", abiArgTypes = [ ecoValue ], abiResultType = ecoFloat }
+                        (KernelAbi.deriveKernelInstanceAbi (crashKey Mono.MFloat))
+            , test "crash at Char selects _Char with an i32 result" <|
+                \_ ->
+                    Expect.equal
+                        { symbolName = "Eco_Kernel_Crash_crash_Char", abiArgTypes = [ ecoValue ], abiResultType = ecoChar }
+                        (KernelAbi.deriveKernelInstanceAbi (crashKey Mono.MChar))
+            , test "crash at String keeps the root symbol, all boxed" <|
+                \_ ->
+                    Expect.equal
+                        { symbolName = "Eco_Kernel_Crash_crash", abiArgTypes = [ ecoValue ], abiResultType = ecoValue }
+                        (KernelAbi.deriveKernelInstanceAbi (crashKey Mono.MString))
+            , test "callInstanceResultType keys crash by a primitive call result" <|
+                \_ ->
+                    Expect.equal Mono.MInt
+                        (KernelAbi.callInstanceResultType "Crash" "crash" boxedVar Mono.MInt)
+            , test "callInstanceResultType keeps crash's boxed result at a String call" <|
+                \_ ->
+                    Expect.equal boxedVar
+                        (KernelAbi.callInstanceResultType "Crash" "crash" boxedVar Mono.MString)
+            ]
+        , describe "callInstanceArgTypes (step 3)"
+            [ test "Scheduler.succeed's boxed parameter given an Int is refined to Int" <|
+                \_ ->
+                    let
+                        key =
+                            payloadKey "Scheduler" "succeed" boxedVar
+
+                        refined =
+                            KernelAbi.callInstanceArgTypes key [ Mono.MInt ]
+                    in
+                    Expect.equal
+                        ( [ Mono.MInt ], "Elm_Kernel_Scheduler_succeed_Int", [ ecoInt ] )
+                        ( refined
+                        , (KernelAbi.deriveKernelInstanceAbi { key | argTypes = refined }).symbolName
+                        , (KernelAbi.deriveKernelInstanceAbi { key | argTypes = refined }).abiArgTypes
+                        )
+            , test "a String argument leaves Scheduler.succeed's parameter boxed" <|
+                \_ ->
+                    Expect.equal [ boxedVar ]
+                        (KernelAbi.callInstanceArgTypes (payloadKey "Scheduler" "succeed" boxedVar) [ Mono.MString ])
+            , test "List.map2 is never refined" <|
+                \_ ->
+                    let
+                        key =
+                            { prefix = "Elm", home = "List", name = "map2", argTypes = [ Mono.MUnit, boxedVar, boxedVar ], resultType = Mono.MUnit }
+                    in
+                    Expect.equal key.argTypes (KernelAbi.callInstanceArgTypes key [ Mono.MUnit, Mono.MInt, Mono.MInt ])
+            , test "Basics.add on number variables is never refined" <|
+                \_ ->
+                    let
+                        key =
+                            basicsBinopKey "add" numberVar
+                    in
+                    Expect.equal key.argTypes (KernelAbi.callInstanceArgTypes key [ Mono.MInt, Mono.MInt ])
+            ]
         ]
 
 
@@ -663,6 +741,33 @@ payloadKey home name payload =
     , argTypes = [ payload ]
     , resultType = Mono.MUnit
     }
+
+
+{-| Builds the key for `Eco.Kernel.Crash.crash`, with prefix `"Eco"`, taking a
+String and returning `result`.
+-}
+crashKey : Mono.MonoType -> KernelAbi.KernelInstanceKey
+crashKey result =
+    { prefix = "Eco"
+    , home = "Crash"
+    , name = "crash"
+    , argTypes = [ Mono.MString ]
+    , resultType = result
+    }
+
+
+{-| A boxed type variable (`CEcoValue`), as a kernel's ABI keeps one.
+-}
+boxedVar : Mono.MonoType
+boxedVar =
+    Mono.MVar (Id.succ TypeIds.firstMVarId) Mono.CEcoValue
+
+
+{-| A `number` type variable (`CNumber`).
+-}
+numberVar : Mono.MonoType
+numberVar =
+    Mono.MVar (Id.succ TypeIds.firstMVarId) Mono.CNumber
 
 
 {-| Builds the key for `Eco.Kernel.MVar.put`, with prefix `"Eco"`, at the

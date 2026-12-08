@@ -85,15 +85,16 @@ bool dstCanAccept(const StreamPair* d) {
 
 /// Queues encoded value `v` on `d`'s writable side as an accepted write that needs no completion. A ChannelSink
 /// is sent the value's bytes (text or raw, by `textSink`) as a held channel write. No heap allocation.
-void pushIntoDst(StreamPair* d, uint64_t v) {
+void pushIntoDst(StreamPair* d, QVal v) {
     if (d->kind == StreamKind::ChannelSink) {
-        std::string bytes = d->textSink ? toStdString(dec(v)) : toStdBytes(dec(v));   // copied before any allocation
+        // A channel sink's values are Strings or Bytes, always boxed.
+        std::string bytes = d->textSink ? toStdString(dec(v.bits)) : toStdBytes(dec(v.bits));   // copied before any allocation
         uint64_t req = streamHeldToken("StreamPipe.write");   // released by the dispatch
         d->writeQ.push_back(PendingWrite{req, 0, true, true});
         d->channel->requestWrite(req, std::move(bytes));
         return;
     }
-    d->writeQ.push_back(PendingWrite{0, v, true, false});
+    d->writeQ.push_back(PendingWrite{0, v.bits, true, false, v.kind});
 }
 
 /// Starts closing `d`'s writable side: it becomes Closing, and a ChannelSink is sent a held channel close.
@@ -221,9 +222,9 @@ void streamRunPipe(int64_t pid) {
         // readQ, so it is rooted across the call.
         if (s && !s->readQ.empty() && dstCanAccept(d) && d->kind == StreamKind::ChannelSink &&
             d->mapFnEnc) {
-            HPointer v = dec(s->readQ.front());
+            // The value in its own kind; `streamMapForSink` roots a boxed one for its call.
+            QVal v = s->readQ.front();
             s->readQ.pop_front();
-            Elm::StackRootGuard g(&v);
             int64_t tag = 0;
             bool text = false;
             std::string bytes;
@@ -238,7 +239,7 @@ void streamRunPipe(int64_t pid) {
             continue;
         }
         if (s && !s->readQ.empty() && dstCanAccept(d)) {
-            uint64_t v = s->readQ.front();
+            QVal v = s->readQ.front();
             s->readQ.pop_front();
             pushIntoDst(d, v);      // no heap allocation: `v` is in writeQ now
             pumpStream(pp.src);     // room in readQ: transform more

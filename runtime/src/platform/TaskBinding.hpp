@@ -22,6 +22,8 @@
 // wrapping: a single value, a tuple or record of several (built with the
 // HeapHelpers `tuple2`, `tuple3` or `record`), or `unit()` when there is
 // nothing to capture. The body unpacks it with `Allocator::instance().resolve`.
+// A payload that is one Int, Float or Char is captured raw instead, with
+// `makeBindingRaw` and `makeAsyncBindingRaw` (end of this file), never boxed.
 //
 //   static HPointer myBody(HPointer captured) {
 //       ... do IO ...
@@ -44,6 +46,8 @@
 #include "allocator/HeapHelpers.hpp"
 #include "platform/Fatal.hpp"
 #include "platform/Scheduler.hpp"
+
+#include <cstring>
 
 namespace Elm::Platform {
 
@@ -189,6 +193,96 @@ inline HPointer makeAsyncBinding(HPointer captured) {
 
     alloc::closureCapture(Allocator::resolveFast(cb), alloc::boxed(captured), /*is_boxed=*/true);
 
+    return Scheduler::instance().taskBinding(cb);
+}
+
+// ---------------------------------------------------------------------------
+// Raw bindings (plans/primitive-boxing-elimination.md step 6c)
+// ---------------------------------------------------------------------------
+//
+// A kernel whose payload is one Int, Float or Char (an id, a code, a delay) captures it raw, in its own slot kind,
+// instead of boxing it into an `ElmInt` only to read it back in the body (REP_BOX_001, KERNEL_TASK_IO_002). The
+// body is given the payload's 64 bits: `static_cast<int64_t>(bits)` for an Int, the bits of a double for a Float,
+// a code point in the low 32 bits for a Char. The payload is not a pointer, so nothing roots it.
+
+// A synchronous raw body: as `BindingBody`, given the payload's bits.
+using RawBindingBody = HPointer (*)(uint64_t bits);
+// An async-park raw body: as `AsyncBindingBody`, given the payload's bits.
+using RawAsyncBindingBody = HPointer (*)(uint64_t bits, HPointer resume);
+
+namespace detail {
+
+// The evaluator of a binding made by `makeBindingRaw<Body>`: `rawArgs[0]` is the raw payload (captured in a
+// primitive slot, so delivered as its bits) and `rawArgs[1]` the resume closure. Otherwise as
+// `bindingTrampoline`; only the resume closure and the Task are rooted.
+template <RawBindingBody Body>
+inline void* rawBindingTrampoline(void* rawArgs[]) {
+    const uint64_t bits = reinterpret_cast<uint64_t>(rawArgs[0]);
+    HPointer resume = decodeBits(reinterpret_cast<uint64_t>(rawArgs[1]));
+    HPointer task = alloc::unit();
+    {
+        Elm::StackRootGuard guard(&resume, &task);
+        try {
+            task = Body(bits);
+        } catch (...) {
+            reportFatalCurrentException();
+        }
+        Scheduler::callClosure1(resume, task);
+    }
+    return reinterpret_cast<void*>(encodeBits(alloc::unit()));
+}
+
+// The evaluator of a binding made by `makeAsyncBindingRaw<Body>`, as `asyncBindingTrampoline` for a raw payload.
+template <RawAsyncBindingBody Body>
+inline void* rawAsyncBindingTrampoline(void* rawArgs[]) {
+    const uint64_t bits = reinterpret_cast<uint64_t>(rawArgs[0]);
+    HPointer resume = decodeBits(reinterpret_cast<uint64_t>(rawArgs[1]));
+    HPointer killHandle = alloc::unit();
+    auto& sched = Scheduler::instance();
+    const bool check = sched.holdCensusEnabled();
+    const u64 acq0 = check ? sched.acquireSerial() : 0;
+    const u64 enq0 = check ? sched.enqueueSerial() : 0;
+    {
+        Elm::StackRootGuard guard(&resume, &killHandle);
+        try {
+            killHandle = Body(bits, resume);
+        } catch (...) {
+            reportFatalCurrentException();
+        }
+    }
+    if (check && sched.acquireSerial() == acq0 && sched.enqueueSerial() == enq0) {
+        sched.noteHoldlessPark(__PRETTY_FUNCTION__);
+    }
+    return reinterpret_cast<void*>(encodeBits(killHandle));
+}
+
+// Returns a binding closure for `trampoline` with the raw payload `bits` captured in slot kind `kind` (PK_Int,
+// PK_Float or PK_Char). Nothing allocates between the closure and the capture.
+inline HPointer rawBindingClosure(EvalFunction trampoline, uint64_t bits, ParamKind kind) {
+    HPointer cb = alloc::allocClosureK(trampoline, /*max_values=*/2, PK_Boxed);
+    Unboxable u;
+    std::memcpy(&u, &bits, sizeof u);
+    alloc::closureCapture(Allocator::resolveFast(cb), u, kind);
+    return cb;
+}
+
+} // namespace detail
+
+// Returns a new Binding Task that, each time the scheduler steps it, calls `Body(bits)` and continues with the
+// Task the body returns, as `makeBinding` does for a boxed payload. `kind` is the payload's slot kind (PK_Int,
+// PK_Float or PK_Char). Making the Task does no IO. Allocates.
+template <RawBindingBody Body>
+inline HPointer makeBindingRaw(uint64_t bits, ParamKind kind) {
+    HPointer cb = detail::rawBindingClosure(
+        reinterpret_cast<EvalFunction>(&detail::rawBindingTrampoline<Body>), bits, kind);
+    return Scheduler::instance().taskBinding(cb);
+}
+
+// As `makeAsyncBinding`, for a raw payload: each run calls `Body(bits, resume)`, under the same contract.
+template <RawAsyncBindingBody Body>
+inline HPointer makeAsyncBindingRaw(uint64_t bits, ParamKind kind) {
+    HPointer cb = detail::rawBindingClosure(
+        reinterpret_cast<EvalFunction>(&detail::rawAsyncBindingTrampoline<Body>), bits, kind);
     return Scheduler::instance().taskBinding(cb);
 }
 

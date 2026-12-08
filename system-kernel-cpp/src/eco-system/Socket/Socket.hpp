@@ -167,7 +167,7 @@ HPointer socketUnixListenBody(HPointer captured, HPointer resume);
 /// has not been delivered, the oldest one completes the Task at once. Otherwise the Task is parked on the listener
 /// (A mode), taking a hold, and the listener is given credit for one more connection; the Task is completed when
 /// `SocketTables` delivers the next connection. Killing a parked Task runs `cancelParkedAccept`.
-HPointer socketAcceptBody(HPointer captured, HPointer resume);
+HPointer socketAcceptBody(uint64_t captured, HPointer resume);
 /// Closes the listener whose id is `captured`, and completes the Task when it has closed. R mode.
 ///
 /// An unknown listener succeeds at once, so closing twice is harmless. Otherwise the Task is parked, taking a hold,
@@ -175,14 +175,14 @@ HPointer socketAcceptBody(HPointer captured, HPointer resume);
 /// Unix file removed. The first call on a listener marks it closing, aborts the connections it holds undelivered,
 /// asks the listener to close, and fails its parked accepts with ECANCELED. Later calls only wait. There is no kill
 /// handle.
-HPointer socketCloseListenerBody(HPointer captured, HPointer resume);
+HPointer socketCloseListenerBody(uint64_t captured, HPointer resume);
 /// Returns a Task succeeding with `()`, after asking the reactor to abort the connection whose id is `captured`, as
 /// `Conn::abort` describes. An unknown id is ignored. The abort happens later, on the reactor thread. S mode.
-HPointer socketCloseBody(HPointer captured);
+HPointer socketCloseBody(uint64_t captured);
 /// Returns a Task succeeding with `()`, after asking the reactor to reset the connection whose id is `captured`: an
 /// abort as `Conn::abort` describes, with reset set. An unknown id is ignored. The reset happens later, on the
 /// reactor thread. S mode.
-HPointer socketResetBody(HPointer captured);
+HPointer socketResetBody(uint64_t captured);
 /// Sets TCP_NODELAY on a connection as `Conn::setNoDelay` does, and completes the Task when it is done. R mode.
 ///
 /// An unknown id, or a Unix connection, succeeds at once without doing anything. A failure gives the code of the
@@ -198,7 +198,7 @@ HPointer socketSetKeepAliveBody(HPointer captured, HPointer resume);
 ///
 /// An unknown id or a connection that is not Unix fails with EINVAL, and a Unix connection without credentials
 /// fails with ENOTSUP.
-HPointer socketPeerCredentialsBody(HPointer captured);
+HPointer socketPeerCredentialsBody(uint64_t captured);
 
 } // namespace Eco::System
 

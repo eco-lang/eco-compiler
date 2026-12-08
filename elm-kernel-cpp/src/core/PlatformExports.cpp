@@ -1,9 +1,11 @@
 //===- PlatformExports.cpp - C-linkage exports for Platform module ---------===//
 //
 // Each export decodes its arguments, then either builds a node of an effect bag or forwards to
-// `PlatformRuntime` or `PortRuntime`. A bag node is a Custom whose constructor is an `FxBagTag` value and
-// whose fields are all boxed: `Fx_Leaf` holds the home and the value, `Fx_Node` the list of bags, and
-// `Fx_Map` the tagger and the inner bag. The registration exports return Unit.
+// `PlatformRuntime` or `PortRuntime`. A bag node is a Custom whose constructor is an `FxBagTag` value:
+// `Fx_Leaf` holds the home and the value, `Fx_Node` the list of bags, and `Fx_Map` the tagger and the inner
+// bag. Every field is boxed except an `Fx_Leaf` value made by `leaf_Int`, `leaf_Float` or `leaf_Char`: an
+// outgoing port's Int, Float or Char payload, kept raw with its slot kind (PORT_002, REP_BOX_001). The
+// registration exports return Unit.
 
 #include "../KernelExports.h"
 #include "../ExportHelpers.hpp"
@@ -121,6 +123,24 @@ HPtr Elm_Kernel_Platform_leaf(HPtr home, HPtr value) {
     fields[1].p = valueHP;
     HPointer bag = alloc::custom(alloc::Fx_Leaf, fields, 0);
     return HPtr::fromBits(encode(bag));
+}
+
+// An `Fx_Leaf` of `home` and the raw value `v` of slot kind `kind` (1 Int, 2 Float, 3 Char), the router's encoding
+// (slot 1's kind at bits 2-3 of the mask).
+static HPtr leafRaw(HPtr home, Unboxable v, u8 kind) {
+    std::vector<Unboxable> fields(2);
+    fields[0].p = decode(home.toBits());
+    fields[1] = v;
+    HPointer bag = alloc::custom(alloc::Fx_Leaf, fields, static_cast<u64>(kind) << 2);
+    return HPtr::fromBits(encode(bag));
+}
+
+HPtr Elm_Kernel_Platform_leaf_Int(HPtr home, int64_t v) { return leafRaw(home, alloc::unboxedInt(v), 1); }
+
+HPtr Elm_Kernel_Platform_leaf_Float(HPtr home, double v) { return leafRaw(home, alloc::unboxedFloat(v), 2); }
+
+HPtr Elm_Kernel_Platform_leaf_Char(HPtr home, uint64_t c_raw) {
+    return leafRaw(home, alloc::unboxedChar(static_cast<uint32_t>(c_raw & 0xFFFFFFFFu)), 3);
 }
 
 // The port and flags registrations are called from the generated @__eco_register_ports preamble before

@@ -4,7 +4,8 @@
 // or Char holds it raw, with that primitive's slot kind. A kind-00 slot of these objects never holds a
 // boxed `ElmInt`, `ElmFloat` or `ElmChar`. The rule needs no static type: under MONO_028 a boxed Int
 // only ever has the static type Int, so such a slot is a violation whatever the element type. A chunk
-// view's kind also equals its backing's.
+// view's kind also equals its backing's. The same holds for a `Hash.Hashed` wrapper's value (HEAP_089) and
+// a Dynamic's payload (HEAP_092), which hold a primitive raw (plans/primitive-boxing-elimination.md).
 //
 // Compiled list loops rely on this: the list-cursor expansion (`expandListCursorMarker`) loads a head
 // raw with no kind test.
@@ -169,6 +170,24 @@ inline void validateCanonicalKinds(const void* obj, const char* where, const Jud
                 u32 t = g1SlotTag(a->elements[i], judge);
                 if (g1IsBoxedPrimitiveTag(t)) g1Fail("array", obj, i, t, where);
             }
+            return;
+        }
+        case Tag_Hashed: {
+            // A Hashed Int, Float or Char holds its value raw (HEAP_089, plans/primitive-boxing-elimination.md
+            // step 6f): a boxed one in a kind-0 wrapper is a defect.
+            if ((hdr->unboxed & 0x3) != 0) return;
+            const ElmHashed* hd = static_cast<const ElmHashed*>(obj);
+            u32 t = g1SlotTag(hd->value, judge);
+            if (g1IsBoxedPrimitiveTag(t)) g1Fail("Hashed wrapper", obj, 0, t, where);
+            return;
+        }
+        case Tag_Custom: {
+            // A Dynamic holds an Int, Float or Char payload raw (HEAP_092, step 6e): a boxed one in its kind-0
+            // payload slot is a defect.
+            const Custom* c = static_cast<const Custom*>(obj);
+            if (c->ctor != CTOR_DYNAMIC || hdr->size != 2 || customSlotKind(c, 1) != 0) return;
+            u32 t = g1SlotTag(c->values[1], judge);
+            if (g1IsBoxedPrimitiveTag(t)) g1Fail("Dynamic payload", obj, 1, t, where);
             return;
         }
         default:

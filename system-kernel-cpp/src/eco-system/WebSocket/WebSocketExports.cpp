@@ -111,7 +111,7 @@ uint64_t Eco_Kernel_WebSocket_reject(int64_t id, uint64_t response) {
 /// Implements `abandon : Int -> Task Never ()`, as `wsAbandonBody` describes.
 uint64_t Eco_Kernel_WebSocket_abandon(int64_t id) {
     ECO_KERNEL_GUARD(
-        return enc(makeBinding<wsAbandonBody>(alloc::allocInt(id)));
+        return enc(makeBindingRaw<wsAbandonBody>(static_cast<uint64_t>(id), Elm::PK_Int));
     )
 }
 
@@ -129,14 +129,14 @@ uint64_t Eco_Kernel_WebSocket_close(int64_t wsId, int64_t code, uint64_t reason)
 /// Implements `closed : Int -> Task Never ( Int, String, Bool )`, as `wsClosedBody` describes.
 uint64_t Eco_Kernel_WebSocket_closed(int64_t wsId) {
     ECO_KERNEL_GUARD(
-        return enc(makeAsyncBinding<wsClosedBody>(alloc::allocInt(wsId)));
+        return enc(makeAsyncBindingRaw<wsClosedBody>(static_cast<uint64_t>(wsId), Elm::PK_Int));
     )
 }
 
 /// Implements `ping : Int -> Task FErr Int`, as `wsPingBody` describes.
 uint64_t Eco_Kernel_WebSocket_ping(int64_t wsId) {
     ECO_KERNEL_GUARD(
-        return enc(makeAsyncBinding<wsPingBody>(alloc::allocInt(wsId)));
+        return enc(makeAsyncBindingRaw<wsPingBody>(static_cast<uint64_t>(wsId), Elm::PK_Int));
     )
 }
 

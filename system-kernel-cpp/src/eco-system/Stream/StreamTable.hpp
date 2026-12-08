@@ -78,13 +78,22 @@ constexpr int kSErrCancelled = 1;
 /// The kind of an SErr for a side already in use by a parked operation, a pipe or a subscription reader.
 constexpr int kSErrLocked = 2;
 
+/// A value in a stream queue, in its own slot kind (plans/primitive-boxing-elimination.md step 7): an encoded
+/// heap word for kind 0, reported to the collector, or a raw Int, Float or Char (kind 1 to 3), never boxed and
+/// never reported.
+struct QVal {
+    uint64_t bits = 0;
+    uint8_t kind = 0;
+};
+
 /// One write a pair has accepted, or is holding until there is room, and the task to complete for it.
 struct PendingWrite {
     uint64_t token = 0;              ///< The parked task's token; 0 when there is nothing to complete.
-    uint64_t valueEnc = 0;           ///< The encoded value; 0 for a channel write, whose bytes are off the heap.
+    uint64_t valueEnc = 0;           ///< The value; 0 for a channel write, whose bytes are off the heap.
     /// True for a write, completed when its value leaves `writeQ`; false for an enqueue, completed on acceptance.
     bool completeOnTransform = true;
     bool counted = false;            ///< `token` is also a liveness hold, released when the write completes.
+    uint8_t valueKind = 0;           ///< `valueEnc`'s slot kind: 0 an encoded heap word, 1 to 3 a raw primitive.
 };
 
 /// One stream: a writable side, a readable side, and the state of whatever moves values between them.
@@ -98,7 +107,7 @@ struct StreamPair {
 
     // The queues and their capacities.
     std::deque<PendingWrite> writeQ;   ///< Accepted writes not yet transformed; a ChannelSink's writes in flight.
-    std::deque<uint64_t> readQ;        ///< Encoded values ready to read.
+    std::deque<QVal> readQ;            ///< Values ready to read, each in its own kind.
     size_t writeCap = 1;
     size_t readCap = 1;
 
@@ -127,9 +136,10 @@ struct StreamPair {
     uint64_t closeToken = 0;           ///< The parked close's token, or a pipe's close request; 0 for none.
     bool closeCounted = false;         ///< `closeToken` is also a liveness hold.
 
-    // Custom: the encoded action closure and its current state.
+    // Custom: the encoded action closure and its current state, in its own kind (`customStateKind`).
     uint64_t customFnEnc = 0;
     uint64_t customStateEnc = 0;
+    uint8_t customStateKind = 0;
 
     // Codec: the engine, off the heap.
     CodecPtr codec;
@@ -163,14 +173,18 @@ struct StreamPair {
     bool textSink = false;             ///< A ChannelSink whose values are Strings rather than Bytes.
 
     /// Calls `f` on every encoded heap word the pair holds, so the registry can report them to the collector.
-    /// `rawQ`, `carry` and the codec are off the heap and are not visited.
+    /// `rawQ`, `carry` and the codec are off the heap and are not visited, nor is a raw Int, Float or Char value
+    /// (kind 1 to 3), which is not a pointer.
     template <typename F>
     void forEachWord(F&& f) {
-        for (auto& v : readQ) f(v);
-        for (auto& pw : writeQ) f(pw.valueEnc);
-        for (auto& pw : waitingForRoom) f(pw.valueEnc);
+        for (auto& v : readQ)
+            if (v.kind == 0) f(v.bits);
+        for (auto& pw : writeQ)
+            if (pw.valueKind == 0) f(pw.valueEnc);
+        for (auto& pw : waitingForRoom)
+            if (pw.valueKind == 0) f(pw.valueEnc);
         f(customFnEnc);
-        f(customStateEnc);
+        if (customStateKind == 0) f(customStateEnc);
         f(mapFnEnc);
     }
 };
@@ -213,6 +227,8 @@ inline bool streamWriteLocked(const StreamPair* p) { return p->writeLock || p->p
 /// `counted`. A counted token is its own hold id (from `Scheduler::parkResume` or `streamHeldToken`). If no
 /// resume is parked under `token`, only the hold is released. Calls Elm and allocates; `value` is rooted here.
 void streamCompleteOk(uint64_t token, bool counted, HPointer value);
+/// As `streamCompleteOk`, with the value in its own kind: a raw Int, Float or Char succeeds raw (no box).
+void streamCompleteOkSlot(uint64_t token, bool counted, QVal value);
 /// Completes the task parked under `token` with `Task.fail ( kind, reason )`, otherwise as `streamCompleteOk`.
 void streamCompleteErr(uint64_t token, bool counted, int kind, const std::string& reason);
 
@@ -244,9 +260,9 @@ bool streamIsUncountedToken(uint64_t token);
 void streamMappedMaybeRead(int64_t id);
 /// Applies the mapped sink's closure `toWireEnc` to `value` and copies the `( tag, String, Bytes )` result
 /// out: `tag` is the Int, and if the String is non-empty `text` is set and `bytes` is its UTF-8, otherwise
-/// `text` is cleared and `bytes` holds the Bytes. `value` must be rooted by the caller. Calls Elm, so a
-/// `StreamPair*` held across this call must be looked up again.
-void streamMapForSink(uint64_t toWireEnc, HPointer value, int64_t& tag, bool& text,
+/// `text` is cleared and `bytes` holds the Bytes. `value` is passed in its own kind; a boxed one must be current,
+/// and is rooted for the call. Calls Elm, so a `StreamPair*` held across this call must be looked up again.
+void streamMapForSink(uint64_t toWireEnc, QVal value, int64_t& tag, bool& text,
                       std::string& bytes);
 
 // Pipes.
@@ -262,20 +278,20 @@ void streamSchedulePipe(int64_t pipeId);
 // The bodies of the `Stream` kernel functions, bound to their exports elsewhere. Each takes the kernel's
 // payload as `captured`; those with a `resume` start a task that may park until the stream can answer.
 HPointer streamIdentityBody(HPointer captured); ///< Creates an Identity pair.
-HPointer streamReadBody(HPointer captured, HPointer resume); ///< Reads the next value, the unread line carry first.
-HPointer streamReadChunkBody(HPointer captured, HPointer resume); ///< Reads the next value, ignoring the carry.
+HPointer streamReadBody(uint64_t captured, HPointer resume); ///< Reads the next value, the unread line carry first.
+HPointer streamReadChunkBody(uint64_t captured, HPointer resume); ///< Reads the next value, ignoring the carry.
 HPointer streamCarryLineBody(HPointer captured); ///< Takes the next line from the carry.
 HPointer streamCarryAppendBody(HPointer captured); ///< Appends bytes to the carry.
 HPointer streamWriteBody(HPointer captured, HPointer resume); ///< Writes a value; waits until it is consumed.
 HPointer streamEnqueueBody(HPointer captured, HPointer resume); ///< Writes a value; completes once it is accepted.
-HPointer streamCloseWritableBody(HPointer captured, HPointer resume); ///< Closes the writable side.
+HPointer streamCloseWritableBody(uint64_t captured, HPointer resume); ///< Closes the writable side.
 HPointer streamCancelReadableBody(HPointer captured); ///< Cancels the readable side; fails Locked if in use.
 HPointer streamCancelWritableBody(HPointer captured); ///< Cancels the writable side; fails Locked if in use.
 HPointer streamCustomBody(HPointer captured); ///< Creates a Custom pair over an Elm action.
 HPointer streamTextEncoderBody(HPointer captured); ///< Creates a Codec pair encoding Strings as UTF-8.
 HPointer streamTextDecoderBody(HPointer captured); ///< Creates a Codec pair decoding UTF-8 into Strings.
-HPointer streamCompressorBody(HPointer captured); ///< Creates a compressing Codec pair.
-HPointer streamDecompressorBody(HPointer captured); ///< Creates a decompressing Codec pair.
+HPointer streamCompressorBody(uint64_t captured); ///< Creates a compressing Codec pair.
+HPointer streamDecompressorBody(uint64_t captured); ///< Creates a decompressing Codec pair.
 HPointer streamPipeThroughBody(HPointer captured); ///< Pipes a readable through a transformation.
 HPointer streamPipeToBody(HPointer captured, HPointer resume); ///< Pipes a readable into a writable.
 

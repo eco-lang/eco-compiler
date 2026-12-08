@@ -83,6 +83,13 @@ extern "C" {
 /// the process with status 1. It acts when called and does not return.
 HPtr Eco_Kernel_Crash_crash(HPtr message);
 
+/// `Crash.crash` at a call whose result is an Int (Float, Char): as `Eco_Kernel_Crash_crash`, never returns. The
+/// compiler selects these by the call's result type (Compiler.GenerateMlir.KernelAbi, plans/primitive-boxing-
+/// elimination.md step 2), so the result is never boxed to be unboxed.
+int64_t Eco_Kernel_Crash_crash_Int(HPtr message);
+double Eco_Kernel_Crash_crash_Float(HPtr message);
+uint32_t Eco_Kernel_Crash_crash_Char(HPtr message);
+
 //===----------------------------------------------------------------------===//
 // MVar Module - concurrency primitives
 //===----------------------------------------------------------------------===//

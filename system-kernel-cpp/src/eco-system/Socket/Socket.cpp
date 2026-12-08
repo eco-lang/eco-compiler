@@ -477,11 +477,11 @@ HPointer socketUnixListenBody(HPointer captured, HPointer resume) {
     )
 }
 
-HPointer socketAcceptBody(HPointer captured, HPointer resume) {
+HPointer socketAcceptBody(uint64_t captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
     ECO_SYSTEM_ASYNC_GUARD(FErr, resume, token, counted,
-        int64_t id = payloadInt(captured);
+        int64_t id = static_cast<int64_t>(captured);
         ensureSocketTables();
         ListenerEntry* e = findListener(id);
         if (!e || e->closing) return resumeNow(resume, failFErr("ECANCELED", "accept ECANCELED"));
@@ -508,11 +508,11 @@ HPointer socketAcceptBody(HPointer captured, HPointer resume) {
     )
 }
 
-HPointer socketCloseListenerBody(HPointer captured, HPointer resume) {
+HPointer socketCloseListenerBody(uint64_t captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
     ECO_SYSTEM_ASYNC_GUARD(FErr, resume, token, counted,
-        int64_t id = payloadInt(captured);
+        int64_t id = static_cast<int64_t>(captured);
         ensureSocketTables();
         ListenerEntry* e = findListener(id);
         if (!e) return resumeNow(resume, succeedUnit());
@@ -590,16 +590,16 @@ HPointer optionBody(int64_t connId, HPointer& resume, uint64_t& token, bool& cou
 
 } // namespace
 
-HPointer socketCloseBody(HPointer captured) {
+HPointer socketCloseBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
-        abortConnection(payloadInt(captured), /*reset=*/false);
+        abortConnection(static_cast<int64_t>(captured), /*reset=*/false);
         return succeedUnit();
     )
 }
 
-HPointer socketResetBody(HPointer captured) {
+HPointer socketResetBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
-        abortConnection(payloadInt(captured), /*reset=*/true);
+        abortConnection(static_cast<int64_t>(captured), /*reset=*/true);
         return succeedUnit();
     )
 }
@@ -634,9 +634,9 @@ HPointer socketSetKeepAliveBody(HPointer captured, HPointer resume) {
     )
 }
 
-HPointer socketPeerCredentialsBody(HPointer captured) {
+HPointer socketPeerCredentialsBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(FErr,
-        int64_t id = payloadInt(captured);
+        int64_t id = static_cast<int64_t>(captured);
         ensureSocketTables();
         ConnEntry* e = findConn(id);
         if (!e || !e->isUnix) return failFErr("EINVAL", "peerCredentials EINVAL");

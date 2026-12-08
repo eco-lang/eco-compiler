@@ -18,10 +18,13 @@ prefix (`Elm_Kernel_` or `Eco_Kernel_`), and reports a declaration
   - with a parameter or result type outside `i64`, `f64`, `i32` and
     `!eco.value` (an `i1` Bool, for instance), or
   - whose symbol carries one of the per-instance primitive suffixes `_Int`,
-    `_Float` or `_Char` that `KernelAbi.kernelInstanceSymbol` adds, but has no
-    parameter of the matching primitive type `i64`, `f64` or `i32`. A
-    parameter suffix is chosen because one of the instance's parameters is
-    that primitive, and `ElmDerived` must then type that parameter unboxed.
+    `_Float` or `_Char` that `KernelAbi.kernelInstanceSymbol` adds, but has
+    neither a parameter nor a result of the matching primitive type `i64`,
+    `f64` or `i32`. A parameter suffix is chosen because one of the instance's
+    parameters is that primitive, and `ElmDerived` must then type that
+    parameter unboxed; a result suffix (`Crash.crash`, `Debug.todo`,
+    `Dynamic.unsafeValue`, plans/primitive-boxing-elimination.md) because the
+    call's result is, and the result must then be unboxed.
     The one exception is the element suffix of the kernels that build an
     array or list from a closure (`JsArray.map`, `initialize`, `indexedMap`
     and `initializeFromList`, `List.map2` to `map5`; HEAP\_046): it names the
@@ -117,7 +120,7 @@ checkKernelFunc op =
                             else
                                 case suffixPrimitive (stripElementSuffix symName) of
                                     Just ( suffix, prim ) ->
-                                        if List.member prim inputs then
+                                        if List.member prim inputs || result == prim then
                                             []
 
                                         else
@@ -128,7 +131,9 @@ checkKernelFunc op =
                                                     ++ typeToString prim
                                                     ++ " parameter in ("
                                                     ++ String.join ", " (List.map typeToString inputs)
-                                                    ++ ")"
+                                                    ++ ") and no "
+                                                    ++ typeToString prim
+                                                    ++ " result"
                                                 )
 
                                     Nothing ->

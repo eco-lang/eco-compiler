@@ -32,7 +32,15 @@
 #include <cstdlib>
 #include <cstring>
 #if !defined(_WIN32)
+#include <cxxabi.h>
+#include <dlfcn.h>
 #include <unistd.h>
+// Where the C library has no <execinfo.h> (musl), the box census records no stacks (Allocator.cpp's guard).
+#if defined(__has_include) && __has_include(<execinfo.h>)
+#include <execinfo.h>
+#else
+[[maybe_unused]] static inline int backtrace(void**, int) { return 0; }
+#endif
 #else
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
@@ -1410,6 +1418,135 @@ extern "C" void eco_ctor_census_count(int32_t id, int32_t which) {
     else ++eco_ctor_census_ssa[i];
 }
 
+// ---- The box census (plans/primitive-boxing-elimination.md step 0) ----
+//
+// Counts every boxed Int, Float and Char the runtime allocates (`eco_box_census_note`, called by every boxing helper),
+// and where the C library has `backtrace`, the stack that made each. One mutator (HEAP_007), so plain counters and
+// containers: an atomic or a lock here would be a new concurrency line in this file.
+
+extern "C" {
+bool eco_box_census_on = false;
+}
+
+namespace {
+
+uint64_t g_boxCounts[3] = {0, 0, 0};   // Int, Float, Char
+
+#if !defined(_WIN32)
+// The stacks that made boxes: up to kBoxStackDepth return addresses above eco_box_census_note, and per tag the
+// boxes each made.
+constexpr int kBoxStackDepth = 10;
+struct BoxStack {
+    void* frames[kBoxStackDepth];
+    int depth;
+    bool operator==(const BoxStack& o) const {
+        return depth == o.depth && std::memcmp(frames, o.frames, sizeof(void*) * depth) == 0;
+    }
+};
+struct BoxStackHash {
+    size_t operator()(const BoxStack& s) const {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (int i = 0; i < s.depth; ++i) h = (h ^ reinterpret_cast<uint64_t>(s.frames[i])) * 0x100000001b3ull;
+        return static_cast<size_t>(h);
+    }
+};
+std::unordered_map<BoxStack, std::array<uint64_t, 3>, BoxStackHash>* g_boxStacks = nullptr;
+
+// Returns the symbol of `addr`, demangled; or, when the dynamic symbol table does not name it (a function of the
+// executable, which exports none), `module+0xoffset` for an offline lookup in the module's own symbol table
+// (scripts/box-census.py).
+std::string boxFrameName(void* addr) {
+    Dl_info info{};
+    char buf[512];
+    if (dladdr(addr, &info)) {
+        if (info.dli_sname) {
+            int status = 0;
+            char* d = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
+            std::string out = (status == 0 && d) ? d : info.dli_sname;
+            std::free(d);
+            return out;
+        }
+        if (info.dli_fname) {
+            const char* base = std::strrchr(info.dli_fname, '/');
+            std::snprintf(buf, sizeof buf, "%s+0x%lx", base ? base + 1 : info.dli_fname,
+                          static_cast<unsigned long>(static_cast<char*>(addr) - static_cast<char*>(info.dli_fbase)));
+            return buf;
+        }
+    }
+    std::snprintf(buf, sizeof buf, "%p", addr);
+    return buf;
+}
+#endif
+
+void boxCensusExitDump() { (void)eco_box_census_write(std::getenv("ECO_BOX_CENSUS_OUT")); }
+
+const bool g_box_census_init = [] {
+    const char* path = std::getenv("ECO_BOX_CENSUS_OUT");
+    if (path && *path) {
+        eco_box_census_start();
+        std::atexit(boxCensusExitDump);
+    }
+    return true;
+}();
+
+} // anonymous namespace
+
+extern "C" void eco_box_census_start(void) {
+    eco_box_census_on = true;
+#if !defined(_WIN32)
+    if (!g_boxStacks) g_boxStacks = new std::unordered_map<BoxStack, std::array<uint64_t, 3>, BoxStackHash>();
+#endif
+}
+
+extern "C" void eco_box_census_totals(uint64_t out[3]) {
+    for (int i = 0; i < 3; ++i) out[i] = eco_box_census_on ? g_boxCounts[i] : 0;
+}
+
+extern "C" int eco_box_census_write(const char* path) {
+#if !defined(_WIN32)
+    if (!eco_box_census_on || !path || !*path || !g_boxStacks || g_boxStacks->empty()) return -1;
+    FILE* f = std::fopen(path, "w");
+    if (!f) {
+        std::fprintf(stderr, "[box-census] cannot open %s\n", path);
+        return -1;
+    }
+    std::vector<std::pair<const BoxStack*, std::array<uint64_t, 3>>> rows;
+    for (const auto& [st, n] : *g_boxStacks) rows.emplace_back(&st, n);
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        return a.second[0] + a.second[1] + a.second[2] > b.second[0] + b.second[1] + b.second[2];
+    });
+    std::fprintf(f, "int\tfloat\tchar\tstack\n");
+    for (const auto& [st, n] : rows) {
+        std::fprintf(f, "%llu\t%llu\t%llu\t", static_cast<unsigned long long>(n[0]),
+                     static_cast<unsigned long long>(n[1]), static_cast<unsigned long long>(n[2]));
+        for (int i = 0; i < st->depth; ++i) {
+            std::fprintf(f, "%s%s", i ? " < " : "", boxFrameName(st->frames[i]).c_str());
+        }
+        std::fputc('\n', f);
+    }
+    std::fclose(f);
+    return 0;
+#else
+    (void)path;
+    return -1;
+#endif
+}
+
+extern "C" __attribute__((noinline)) void eco_box_census_note(uint32_t tag) {
+    if (!eco_box_census_on) return;
+    const int i = tag == Tag_Int ? 0 : tag == Tag_Float ? 1 : 2;
+    ++g_boxCounts[i];
+#if !defined(_WIN32)
+    if (!g_boxStacks) return;
+    void* raw[kBoxStackDepth + 1];
+    const int n = backtrace(raw, kBoxStackDepth + 1);
+    BoxStack st{};
+    st.depth = n > 1 ? n - 1 : 0;   // without this function's own frame
+    std::memcpy(st.frames, raw + 1, sizeof(void*) * st.depth);
+    ++(*g_boxStacks)[st][i];
+#endif
+}
+
 namespace {
 
 // Turns the census on and registers its exit dump when `ECO_CTOR_CENSUS_OUT` is set.
@@ -1583,6 +1720,7 @@ extern "C" HPtr eco_intern_closure0(void* func_ptr, uint32_t arity,
 extern "C" HPtr eco_alloc_int(int64_t value) {
     void* obj = eco_alloc_with_roots(Tag_Int, sizeof(ElmInt), nullptr, 0, 0);
     if (!obj) return HPtr::fromBits(0);
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Int);
     static_cast<ElmInt*>(obj)->value = value;
     return ptrToHPointer(obj);
 }
@@ -1590,6 +1728,7 @@ extern "C" HPtr eco_alloc_int(int64_t value) {
 extern "C" HPtr eco_alloc_float(double value) {
     void* obj = eco_alloc_with_roots(Tag_Float, sizeof(ElmFloat), nullptr, 0, 0);
     if (!obj) return HPtr::fromBits(0);
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Float);
     static_cast<ElmFloat*>(obj)->value = value;
     return ptrToHPointer(obj);
 }
@@ -1597,6 +1736,7 @@ extern "C" HPtr eco_alloc_float(double value) {
 extern "C" HPtr eco_alloc_char(uint32_t value) {
     void* obj = eco_alloc_with_roots(Tag_Char, sizeof(ElmChar), nullptr, 0, 0);
     if (!obj) return HPtr::fromBits(0);
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Char);
     static_cast<ElmChar*>(obj)->value = static_cast<u32>(value);
     return ptrToHPointer(obj);
 }
@@ -1876,6 +2016,7 @@ extern "C" HPtr eco_alloc_int_fast(int64_t value) {
     ElmInt* elmInt = static_cast<ElmInt*>(obj);
     elmInt->value = value;
 
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Int);
     return ptrToHPointer(obj);
 }
 
@@ -1886,6 +2027,7 @@ extern "C" HPtr eco_alloc_int_slow(int64_t value) {
     ElmInt* elmInt = static_cast<ElmInt*>(obj);
     elmInt->value = value;
 
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Int);
     return ptrToHPointer(obj);
 }
 
@@ -1900,6 +2042,7 @@ extern "C" HPtr eco_alloc_float_fast(double value) {
     ElmFloat* elmFloat = static_cast<ElmFloat*>(obj);
     elmFloat->value = value;
 
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Float);
     return ptrToHPointer(obj);
 }
 
@@ -1910,6 +2053,7 @@ extern "C" HPtr eco_alloc_float_slow(double value) {
     ElmFloat* elmFloat = static_cast<ElmFloat*>(obj);
     elmFloat->value = value;
 
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Float);
     return ptrToHPointer(obj);
 }
 
@@ -1924,6 +2068,7 @@ extern "C" HPtr eco_alloc_char_fast(uint32_t value) {
     ElmChar* elmChar = static_cast<ElmChar*>(obj);
     elmChar->value = static_cast<u32>(value);
 
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Char);
     return ptrToHPointer(obj);
 }
 
@@ -1934,6 +2079,7 @@ extern "C" HPtr eco_alloc_char_slow(uint32_t value) {
     ElmChar* elmChar = static_cast<ElmChar*>(obj);
     elmChar->value = static_cast<u32>(value);
 
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Char);
     return ptrToHPointer(obj);
 }
 
@@ -2029,6 +2175,7 @@ extern "C" HPtr eco_init_int_at(void* obj, int64_t value) {
     hdr->size = static_cast<u32>(sizeof(ElmInt));
     ElmInt* elmInt = static_cast<ElmInt*>(obj);
     elmInt->value = value;
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Int);
     return ptrToHPointer(obj);
 }
 
@@ -2039,6 +2186,7 @@ extern "C" HPtr eco_init_float_at(void* obj, double value) {
     hdr->size = static_cast<u32>(sizeof(ElmFloat));
     ElmFloat* elmFloat = static_cast<ElmFloat*>(obj);
     elmFloat->value = value;
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Float);
     return ptrToHPointer(obj);
 }
 
@@ -2049,6 +2197,7 @@ extern "C" HPtr eco_init_char_at(void* obj, uint32_t value) {
     hdr->size = static_cast<u32>(sizeof(ElmChar));
     ElmChar* elmChar = static_cast<ElmChar*>(obj);
     elmChar->value = static_cast<u32>(value);
+    if (__builtin_expect(eco_box_census_on, 0)) eco_box_census_note(Tag_Char);
     return ptrToHPointer(obj);
 }
 
@@ -3611,9 +3760,16 @@ static void print_value(uint64_t val, int depth) {
         }
 
         case Tag_Hashed: {
-            // eco/system's Hash.Hashed (HEAP_089) prints as its value. A view (HEAP_091) needs no case: its
-            // object is the value, printed as it is.
-            print_value(hpBits(static_cast<ElmHashed*>(ptr)->value), depth);
+            // eco/system's Hash.Hashed (HEAP_089) prints as its value, a raw Int, Float or Char by its kind. A
+            // view (HEAP_091) needs no case: its object is the value, printed as it is.
+            const ElmHashed* hd = static_cast<ElmHashed*>(ptr);
+            if (hashedValueKind(hd) != 0) {
+                uint64_t raw;
+                std::memcpy(&raw, &hd->value, sizeof raw);
+                printPrimitive(raw, primKindOfSlotKind(hashedValueKind(hd)));
+            } else {
+                print_value(hpBits(hd->value.p), depth);
+            }
             break;
         }
 
@@ -3705,17 +3861,35 @@ static bool isStringType(uint32_t type_id) {
            info->data.primitive.prim_kind == Elm::EcoPrimKind::String;
 }
 
+static void print_typed_slot(uint64_t bits, uint32_t slotKind, uint32_t type_id, int depth);
+
+// Prints `value` whose type word is `word`: the type id in bits 29:0 and the value's slot kind in bits 31:30 (an
+// Int, Float or Char passed raw by `eco.dbg`, plans/primitive-boxing-elimination.md step 7b; 0 for a boxed word).
+static void print_dbg_operand(uint64_t value, uint32_t word) {
+    const uint32_t kind = word >> 30;
+    const uint32_t id = word & 0x3FFFFFFFu;
+    if (kind != 0) {
+        if (g_type_graph && g_type_graph->types && id < g_type_graph->type_count) {
+            print_typed_slot(value, kind, id, 0);
+        } else {
+            printPrimitive(value, primKindOfSlotKind(kind));
+        }
+    } else {
+        print_typed_value(value, id, 0);
+    }
+}
+
 extern "C" void eco_dbg_print_typed(uint64_t* values, uint32_t* type_ids, uint32_t num_args) {
-    if (num_args == 2 && isStringType(type_ids[0])) {
+    if (num_args == 2 && (type_ids[0] >> 30) == 0 && isStringType(type_ids[0] & 0x3FFFFFFFu)) {
         print_label(values[0]);
         output_text(": ");
-        print_typed_value(values[1], type_ids[1], 0);
+        print_dbg_operand(values[1], type_ids[1]);
         output_text("\n");
         return;
     }
 
     for (uint32_t i = 0; i < num_args; ++i) {
-        print_typed_value(values[i], type_ids[i], 0);
+        print_dbg_operand(values[i], type_ids[i]);
         output_text("\n");
     }
 }
@@ -4332,11 +4506,19 @@ static void print_typed_value(uint64_t value, uint32_t type_id, int depth) {
         if (!isConstantBits(value)) {
             void* hp = hpointerToPtr(value);
             if (hp && (isViewBits(value) || static_cast<Header*>(hp)->tag == Tag_Hashed)) {
-                const uint64_t inner = isViewBits(value) ? stripView(value) : hpBits(static_cast<ElmHashed*>(hp)->value);
+                // A wrapper's value in its own kind: a raw Int, Float or Char (HEAP_089) is printed by its kind.
+                const ElmHashed* hw = isViewBits(value) ? nullptr : static_cast<ElmHashed*>(hp);
+                const uint32_t innerKind = hw ? hashedValueKind(hw) : 0;
+                uint64_t inner = isViewBits(value) ? stripView(value) : 0;
+                if (hw) std::memcpy(&inner, &hw->value, sizeof inner);
                 const Elm::EcoCtorInfo* hInfo = (ctor_count == 1 && g_type_graph->ctors && g_type_graph->fields)
                     ? &g_type_graph->ctors[first_ctor] : nullptr;
-                if (hInfo && hInfo->field_count == 1) {
+                if (hInfo && hInfo->field_count == 1 && innerKind != 0) {
+                    print_typed_slot(inner, innerKind, g_type_graph->fields[hInfo->first_field].type_id, depth);
+                } else if (hInfo && hInfo->field_count == 1) {
                     print_typed_value(inner, g_type_graph->fields[hInfo->first_field].type_id, depth);
+                } else if (innerKind != 0) {
+                    printPrimitive(inner, primKindOfSlotKind(innerKind));
                 } else {
                     print_value(inner, depth);
                 }
@@ -4521,6 +4703,26 @@ extern "C" HPtr eco_value_to_string_typed(HPtr value, int64_t type_id) {
     std::string result = capture.str();
     HPointer strPtr = alloc::allocStringFromUTF8(result);
 
+    return HPtr::fromHPointer(strPtr);
+}
+
+extern "C" HPtr eco_value_to_string_typed_slot(uint64_t bits, uint8_t kind, int64_t type_id) {
+    if (kind == 0) return eco_value_to_string_typed(HPtr::fromBits(bits), type_id);
+    std::ostringstream capture;
+    std::ostringstream* prev = tl_output_stream;
+    tl_output_stream = &capture;
+
+    if (type_id >= 0 && g_type_graph && g_type_graph->types &&
+        static_cast<uint32_t>(type_id) < g_type_graph->type_count) {
+        print_typed_slot(bits, kind, static_cast<uint32_t>(type_id), 0);
+    } else {
+        printPrimitive(bits, primKindOfSlotKind(kind));
+    }
+
+    tl_output_stream = prev;
+
+    std::string result = capture.str();
+    HPointer strPtr = alloc::allocStringFromUTF8(result);
     return HPtr::fromHPointer(strPtr);
 }
 

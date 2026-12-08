@@ -147,9 +147,12 @@ inline bool visitHeapChildren(void *obj, F &&visit) {
         case Tag_ByteBufferSlice:
             visit(static_cast<ElmByteBufferSlice *>(obj)->base);
             return true;
-        case Tag_Hashed:
-            visit(static_cast<ElmHashed *>(obj)->value);
+        case Tag_Hashed: {
+            // A raw Int, Float or Char value (kind 1 to 3, HEAP_089) is not a pointer.
+            ElmHashed *hd = static_cast<ElmHashed *>(obj);
+            if (hashedValueKind(hd) == 0) visit(hd->value.p);
             return true;
+        }
         case Tag_StringRope: {
             ElmStringRope *r = static_cast<ElmStringRope *>(obj);
             visit(r->left);

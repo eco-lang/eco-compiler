@@ -112,6 +112,7 @@ A kernel function that returns a Task builds a Binding and does nothing else; th
 
 - A synchronous binding, built with `makeBinding`, does its work when stepped and resumes at once with the Task it returns. Its kill handle is Unit. `Process.spawn` and `Process.kill` are built this way, so, as in elm/core, they act when stepped and not when constructed.
 - An asynchronous binding, built with `makeAsyncBinding`, parks. Its body registers the resume closure under a token and takes a hold in one call (`parkResume`), hands a plain request to a worker, and returns a kill handle.
+- A binding whose payload is one Int, Float or Char, such as a socket or stream id or `Process.sleep`'s delay, is built with `makeBindingRaw` or `makeAsyncBindingRaw`, which capture the payload raw in a slot of its kind. The body gets its bits, nothing roots it, and nothing boxes it (plans/primitive-boxing-elimination.md step 6c, KERNEL_TASK_IO_002).
 
 Both helpers root their argument and the resume closure before the body runs, because the body may allocate. In builds with assertions or heap validation, the asynchronous helper records any body that returns without either queuing work or taking a hold, since such a body leaves its process stopped with nothing to wake it.
 
@@ -228,7 +229,7 @@ Parent: [runtime.md](runtime.md). Sibling: [garbage-collector.md](garbage-collec
 Code:
 
 - `runtime/src/platform/Scheduler.hpp`, `Scheduler.cpp`: `stepProcess`, `procWithRoot` and the other `procWith*` functions, `enqueue`, `drain`, `runEventLoop`, `processReadyAsync`, `latestProc_`, `latestProcessById`, `rawSpawn` (the 64-bit id), `processFinished`, `keepResultOnFinish`, `takeFinishedProcess`, `registerAsyncSource`, `addQuiescenceListener`, the self-process registry.
-- `runtime/src/platform/TaskBinding.hpp`: `makeBinding`, `makeAsyncBinding`, `parkResume`.
+- `runtime/src/platform/TaskBinding.hpp`: `makeBinding`, `makeAsyncBinding`, `makeBindingRaw`, `makeAsyncBindingRaw`, `parkResume`.
 - `runtime/src/platform/Liveness.hpp`: hold tokens, `HoldKind`, `LivenessHold`, `HoldRelease`.
 - `runtime/src/platform/PlatformRuntime.hpp`, `PlatformRuntime.cpp`: the manager table, `initWorker`, `setupEffects`, `enqueueEffects`, `gatherEffects`, `dispatchEffects`, `handleSelfMsg`, `sendToSelf`, flags.
 - `runtime/src/platform/PortRuntime.hpp`, `PortRuntime.cpp`: ports and the host interface (`eco_port_subscribe_value`, `eco_port_send_value`, `eco_port_emit`).

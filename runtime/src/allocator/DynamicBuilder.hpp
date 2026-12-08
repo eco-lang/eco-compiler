@@ -87,7 +87,8 @@ struct HeapStore {
     // value holding the caller's reference on `buf` (HEAP_097), below it a copy, the reference dropped.
     HPointer lent(bool isString, ext::Buffer* buf, size_t n);
     HPointer box(Unboxable v, u8 kind);
-    HPointer dynamic(uint32_t typeId, HPointer payload);
+    // A Dynamic of type `typeId` holding `v` in slot kind `kind` (a raw Int, Float or Char kept raw, HEAP_092).
+    HPointer dynamic(uint32_t typeId, Unboxable v, u8 kind);
     // A value given whole: the heap store keeps the word as it is.
     bool copyValue(tg::Slot s, uint64_t* out, std::string*) {
         *out = s.bits;

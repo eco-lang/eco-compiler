@@ -70,8 +70,10 @@ static void* safeResolve(Allocator& allocator, HPointer p) {
 
 bool unwrapHashedViews(uint64_t& a, uint64_t& b) {
     if (!isViewBits(a | b)) return true;
+    // Set when either side is a wrapper holding a raw Int, Float or Char.
+    bool raw = false;
     // Returns the stored hash of the Hashed `w` and replaces `w` by its value's word.
-    auto parts = [](uint64_t& w) -> u32 {
+    auto parts = [&raw](uint64_t& w) -> u32 {
         void* o = Allocator::resolveFast(hpFromBits(w));
         if (isViewBits(w)) {
             const uint64_t view = w;
@@ -84,10 +86,17 @@ bool unwrapHashedViews(uint64_t& a, uint64_t& b) {
             return hashedViewHash(view);
         }
         ElmHashed* hd = static_cast<ElmHashed*>(o);
-        w = hpBits(hd->value);
+        // A wrapper holding a raw Int, Float or Char (HEAP_089) has no word to compare with a view's object:
+        // its value is a primitive and the view's is not, so the two are unequal. The kind is kept in `raw`.
+        if (hashedValueKind(hd) != 0) {
+            raw = true;
+            return hd->hash;
+        }
+        w = hpBits(hd->value.p);
         return hd->hash;
     };
-    return parts(a) == parts(b);
+    const bool sameHash = parts(a) == parts(b);
+    return sameHash && !raw;
 }
 
 /// Decides equality of two boxed slot words `ap` and `bp` when either is an embedded constant, or resolves
@@ -664,10 +673,9 @@ static bool eqHelp(void* a, void* b, int depth, EqDeferred& deferred) {
             ElmHashed* ah = static_cast<ElmHashed*>(a);
             ElmHashed* bh = static_cast<ElmHashed*>(b);
             if (ah->hash != bh->hash) return false;
-            Elm::Unboxable av, bv;
-            av.p = ah->value;
-            bv.p = bh->value;
-            return eqUnboxableSlot(allocator, av, bv, 0, 0, depth, deferred);
+            // Each value in its own kind: a raw Int, Float or Char equals a boxed one of the same value.
+            return eqUnboxableSlot(allocator, ah->value, bh->value, hashedValueKind(ah), hashedValueKind(bh),
+                                   depth, deferred);
         }
 
         case Tag_Tuple3: {

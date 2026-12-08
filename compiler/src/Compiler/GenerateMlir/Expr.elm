@@ -95,6 +95,7 @@ rebuilds the tuple after the case.
 
 import Array exposing (Array)
 import Compiler.Core.Name as Name
+import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.GenerateMlir.BytesFusion.Emit as BFEmit
@@ -1781,6 +1782,82 @@ gencallCalleeReason func =
             6
 
 
+{-| Generates `func` as the callee of an application: a closure value. A call of a kernel whose variant is
+chosen by its result type (`Crash.crash`, `Debug.todo`, `Dynamic.unsafeValue`) is generated with a boxed
+result, the root's: here its result is applied to more arguments, so it is a function whatever result type
+the call node records (an over-applied `crash "Module" "function" "message"` in the self-build had its node
+typed Int), and a primitive variant would give `eco.papExtend` a primitive callee
+(plans/primitive-boxing-elimination.md).
+-}
+generateCallee : Ctx.Context -> Mono.MonoExpr -> ExprResult
+generateCallee ctx func =
+    case func of
+        Mono.MonoCall region ((Mono.MonoVarKernel _ _ home name _) as kernel) kernelArgs resultType callInfo ->
+            if KernelAbi.selectsByResult home name && Types.isUnboxable (Types.monoTypeToAbi resultType) then
+                generateExpr ctx (Mono.MonoCall region kernel kernelArgs (Mono.MVar TypeIds.firstMVarId Mono.CEcoValue) callInfo)
+
+            else
+                generateExpr ctx func
+
+        _ ->
+            generateExpr ctx func
+
+
+{-| Returns whether a call is `Debug.todo msg` or `Eco.Crash.crash msg` with its one argument: a kernel whose
+type variable is its result only, and which crashes when called. At a function type its flattened type has more
+parameters than the one it takes (`Debug.todo "fn" : Int -> Int`), so it is generated as a saturated call of the
+root, not as a partial application that would crash only when applied
+(plans/primitive-boxing-elimination.md step 7b, F6): Elm crashes when the expression is evaluated.
+-}
+isResultOnlyKernelCall : Mono.MonoExpr -> List Mono.MonoExpr -> Bool
+isResultOnlyKernelCall func args =
+    case ( func, args ) of
+        ( Mono.MonoVarKernel _ _ "Debug" "todo" _, [ _ ] ) ->
+            True
+
+        ( Mono.MonoVarKernel _ _ "Crash" "crash" _, [ _ ] ) ->
+            True
+
+        _ ->
+            False
+
+
+{-| Generates `Debug.todo msg` or `Eco.Crash.crash msg` (`isResultOnlyKernelCall`) at a type whose ABI is not a
+primitive: a call of the boxed root, `(!eco.value) -> !eco.value`, which never returns. Its result stands for a
+value of the call's type, a closure included, as it is never produced.
+-}
+generateResultOnlyKernelCall : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> ExprResult
+generateResultOnlyKernelCall ctx func args =
+    case func of
+        Mono.MonoVarKernel _ kernelPrefix home name _ ->
+            let
+                ( argOps, argsWithTypes, ctx1 ) =
+                    generateExprListTyped ctx args
+
+                ( boxOps, argVarPairs, ctx1b ) =
+                    boxToMatchSignatureTyped ctx1 argsWithTypes [ Mono.MString ]
+
+                ( instanceAbi, ctx1c ) =
+                    Ctx.registerKernelInstance
+                        { prefix = kernelPrefix, home = home, name = name, argTypes = [ Mono.MString ], resultType = Mono.MUnit }
+                        ctx1b
+
+                ( resVar, ctx2 ) =
+                    Ctx.freshVar ctx1c
+
+                ( ctx3, callOp ) =
+                    Ops.ecoCallNamed ctx2 resVar instanceAbi.symbolName argVarPairs instanceAbi.abiResultType
+            in
+            { ops = argOps ++ boxOps ++ [ callOp ]
+            , resultVar = resVar
+            , resultType = instanceAbi.abiResultType
+            , ctx = ctx3
+            }
+
+        _ ->
+            crash "GenerateMlir.Expr.generateResultOnlyKernelCall: not a kernel"
+
+
 {-| Returns whether a call is `Debug.log label value` with both arguments. It
 logs at once, as Elm does, even when `value` is a function, so it is generated
 as a saturated kernel call and not as a partial application of the kernel's
@@ -1837,7 +1914,7 @@ generateGenericApply ctx stageHint func args resultType =
     let
         funcResult : ExprResult
         funcResult =
-            generateExpr ctx func
+            generateCallee ctx func
 
         ( argOps, argsWithTypes, ctx1 ) =
             generateExprListTyped funcResult.ctx args
@@ -1946,7 +2023,7 @@ generateUnknownSegmentationCall ctx stageHint func args resultType =
     let
         funcResult : ExprResult
         funcResult =
-            generateExpr ctx func
+            generateCallee ctx func
 
         ( argOps, argsWithTypes, ctx1 ) =
             generateExprListTyped funcResult.ctx args
@@ -2162,7 +2239,7 @@ generateHintedSplitCall arm ctx func h args resultType =
     let
         funcResult : ExprResult
         funcResult =
-            generateExpr ctx func
+            generateCallee ctx func
 
         ( argOps, argsWithTypes, ctx1 ) =
             generateExprListTyped funcResult.ctx args
@@ -2247,7 +2324,7 @@ generateFastDispatchCall ctx func args resultType fastRef abi papPrefix =
     let
         funcResult : ExprResult
         funcResult =
-            generateExpr ctx func
+            generateCallee ctx func
 
         ( argOps, argsWithTypes, ctx1 ) =
             generateExprListTyped funcResult.ctx args
@@ -2519,7 +2596,7 @@ generateFlattenedPartialApplication ctx func args resultType =
     let
         funcResult : ExprResult
         funcResult =
-            generateExpr ctx func
+            generateCallee ctx func
 
         ( argOps, argsWithTypes, ctx1 ) =
             generateExprListTyped funcResult.ctx args
@@ -2617,13 +2694,17 @@ generateClosureApplication : Ctx.Context -> DirectCallKind -> Mono.MonoExpr -> L
 generateClosureApplication ctx kind func args resultType callInfo =
     case callInfo.callModel of
         Mono.FlattenedExternal ->
-            generateFlattenedPartialApplication ctx func args resultType
+            if isResultOnlyKernelCall func args then
+                generateResultOnlyKernelCall ctx func args
+
+            else
+                generateFlattenedPartialApplication ctx func args resultType
 
         Mono.StageCurried ->
             let
                 funcResult : ExprResult
                 funcResult =
-                    generateExpr ctx func
+                    generateCallee ctx func
 
                 callResultMlirType =
                     Types.monoTypeToAbi resultType
@@ -4060,17 +4141,28 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                         elmSig =
                                             Ctx.kernelFuncSignatureFromType funcType
 
-                                        ( boxOps, argVarPairs, ctx1b ) =
-                                            boxToMatchSignatureTyped ctx1 argsWithTypes elmSig.paramTypes
-
-                                        instanceKey : KernelAbi.KernelInstanceKey
-                                        instanceKey =
+                                        -- The key under the kernel's own ABI types, then its argument types refined by
+                                        -- the call's (KernelAbi.callInstanceArgTypes): a boxed type-variable parameter
+                                        -- given an Int, Float or Char selects the variant that takes it raw.
+                                        key0 : KernelAbi.KernelInstanceKey
+                                        key0 =
                                             { prefix = kernelPrefix
                                             , home = home
                                             , name = name
                                             , argTypes = elmSig.paramTypes
                                             , resultType = KernelAbi.callInstanceResultType home name elmSig.returnType resultType
                                             }
+
+                                        keyArgs : List Mono.MonoType
+                                        keyArgs =
+                                            KernelAbi.callInstanceArgTypes key0 argTypes
+
+                                        ( boxOps, argVarPairs, ctx1b ) =
+                                            boxToMatchSignatureTyped ctx1 argsWithTypes keyArgs
+
+                                        instanceKey : KernelAbi.KernelInstanceKey
+                                        instanceKey =
+                                            { key0 | argTypes = keyArgs }
 
                                         ( instanceAbi, ctx1c ) =
                                             Ctx.registerKernelInstance instanceKey ctx1b
@@ -4148,26 +4240,20 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                         ( typeId, ctx1b ) =
                             Ctx.getOrCreateTypeIdForMonoType valueMonoType ctx1a_
 
-                        ( boxOps, boxedValueVar, ctx1c ) =
-                            if Types.isEcoValueType valueType then
-                                ( [], valueVar, ctx1b )
+                        -- An Int, Float or Char is logged raw: the lowering passes its slot kind with the type id
+                        -- (plans/primitive-boxing-elimination.md step 7b). A Bool (a constant word) and any
+                        -- aggregate are boxed as before.
+                        ( boxOps, ( boxedValueVar, loggedType ), ctx1c ) =
+                            case rawPrimitiveSuffix valueType of
+                                Just _ ->
+                                    ( [], ( valueVar, valueType ), ctx1b )
 
-                            else
-                                let
-                                    ( boxVar, ctx1c_ ) =
-                                        Ctx.freshVar ctx1b
-
-                                    boxAttrs =
-                                        Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr valueType ])
-
-                                    ( ctx1c__, boxOp ) =
-                                        Ops.mlirOp ctx1c_ "eco.box"
-                                            |> Ops.opBuilder.withOperands [ valueVar ]
-                                            |> Ops.opBuilder.withResults [ ( boxVar, Types.ecoValue ) ]
-                                            |> Ops.opBuilder.withAttrs boxAttrs
-                                            |> Ops.opBuilder.build
-                                in
-                                ( [ boxOp ], boxVar, ctx1c__ )
+                                Nothing ->
+                                    let
+                                        ( ops_, v_, c_ ) =
+                                            boxIfUnboxed ctx1b valueVar valueType
+                                    in
+                                    ( ops_, ( v_, Types.ecoValue ), c_ )
 
                         ( ctx2, dbgOp ) =
                             Ops.mlirOp ctx1c "eco.dbg"
@@ -4175,7 +4261,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                 |> Ops.opBuilder.withAttrs
                                     (Dict.fromList
                                         [ ( "_operand_types"
-                                          , ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr Types.ecoValue ]
+                                          , ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr loggedType ]
                                           )
                                         , ( "arg_type_ids"
                                           , ArrayAttr (Just I64)
@@ -4219,19 +4305,44 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
 
                 ( "FNV", "value", [ ( _, ( hashedVar, hashedType ) ) ] ) ->
                     -- Hash.value: the Hashed's value slot, one inline load (eco.hashed.value,
-                    -- HEAP_089), unless `hashIntrinsic` is off. The value is boxed, as the kernel's
-                    -- `a` result is.
-                    if ctx1.ecoConfig.hashIntrinsic && Types.isEcoValueType hashedType then
+                    -- HEAP_089), unless `hashIntrinsic` is off. At an Int, Float or Char result the
+                    -- wrapper holds the value raw (plans/primitive-boxing-elimination.md step 6f), and the
+                    -- op reads it raw; at any other concrete type the value is boxed, as the kernel's `a`
+                    -- result is. At a type-variable result the wrapper may hold a raw primitive whose kind
+                    -- only the wrapper knows, so the kernel is called: it boxes such a value (its ABI).
+                    let
+                        resAbi : MlirType
+                        resAbi =
+                            Types.monoTypeToAbi resultType
+
+                        isTypeVariable : Bool
+                        isTypeVariable =
+                            case resultType of
+                                Mono.MVar _ Mono.CEcoValue ->
+                                    True
+
+                                _ ->
+                                    False
+                    in
+                    if ctx1.ecoConfig.hashIntrinsic && Types.isEcoValueType hashedType && not isTypeVariable then
                         let
+                            opResultType : MlirType
+                            opResultType =
+                                if Types.isUnboxable resAbi then
+                                    resAbi
+
+                                else
+                                    Types.ecoValue
+
                             ( resVar, ctx2 ) =
                                 Ctx.freshVar ctx1
 
                             ( ctx3, valueOp ) =
-                                Ops.ecoUnaryOp ctx2 "eco.hashed.value" resVar ( hashedVar, Types.ecoValue ) Types.ecoValue
+                                Ops.ecoUnaryOp ctx2 "eco.hashed.value" resVar ( hashedVar, Types.ecoValue ) opResultType
                         in
                         { ops = argOps ++ [ valueOp ]
                         , resultVar = resVar
-                        , resultType = Types.ecoValue
+                        , resultType = opResultType
                         , ctx = ctx3
                         }
 
@@ -4258,7 +4369,10 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                 ( "Debug", "toString", [ ( valueExpr, ( valueVar, valueType ) ) ] ) ->
                     -- The type id lets the typed kernel print constructor
                     -- names. A Debug.toString closure value calls the
-                    -- one-parameter Elm_Kernel_Debug_toString instead.
+                    -- one-parameter Elm_Kernel_Debug_toString instead. An Int,
+                    -- Float or Char is passed raw to the `_Int`, `_Float` or
+                    -- `_Char` variant (plans/primitive-boxing-elimination.md
+                    -- step 7b); any other value is boxed if it is not already.
                     let
                         valueMonoType : Mono.MonoType
                         valueMonoType =
@@ -4267,26 +4381,21 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                         ( typeId, ctx1b ) =
                             Ctx.getOrCreateTypeIdForMonoType valueMonoType ctx1
 
-                        ( boxOps, boxedValueVar, ctx1c ) =
-                            if Types.isEcoValueType valueType then
-                                ( [], valueVar, ctx1b )
+                        rawSuffix : Maybe String
+                        rawSuffix =
+                            rawPrimitiveSuffix valueType
 
-                            else
-                                let
-                                    ( boxVar, ctx1c_ ) =
-                                        Ctx.freshVar ctx1b
+                        ( boxOps, ( boxedValueVar, calleeValueType ), ctx1c ) =
+                            case rawSuffix of
+                                Just _ ->
+                                    ( [], ( valueVar, valueType ), ctx1b )
 
-                                    boxAttrs =
-                                        Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr valueType ])
-
-                                    ( ctx1c__, boxOp ) =
-                                        Ops.mlirOp ctx1c_ "eco.box"
-                                            |> Ops.opBuilder.withOperands [ valueVar ]
-                                            |> Ops.opBuilder.withResults [ ( boxVar, Types.ecoValue ) ]
-                                            |> Ops.opBuilder.withAttrs boxAttrs
-                                            |> Ops.opBuilder.build
-                                in
-                                ( [ boxOp ], boxVar, ctx1c__ )
+                                Nothing ->
+                                    let
+                                        ( ops_, v_, c_ ) =
+                                            boxIfUnboxed ctx1b valueVar valueType
+                                    in
+                                    ( ops_, ( v_, Types.ecoValue ), c_ )
 
                         ( typeIdVar, ctx2a ) =
                             Ctx.freshVar ctx1c
@@ -4300,8 +4409,8 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                         ( ctx2d, callOp ) =
                             Ops.ecoCallNamed ctx2c
                                 resultVar
-                                "Elm_Kernel_Debug_toString_typed"
-                                [ ( boxedValueVar, Types.ecoValue )
+                                ("Elm_Kernel_Debug_toString_typed" ++ Maybe.withDefault "" rawSuffix)
+                                [ ( boxedValueVar, calleeValueType )
                                 , ( typeIdVar, Types.ecoInt )
                                 ]
                                 Types.ecoValue
@@ -4435,7 +4544,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
             let
                 funcResult : ExprResult
                 funcResult =
-                    generateExpr ctx func
+                    generateCallee ctx func
 
                 callResultMlirType =
                     Types.monoTypeToAbi resultType
@@ -4541,10 +4650,15 @@ value-producing `eco.case` ops on `i1` conditions, with `case_kind` `bool` and
 tags 1 for the then branch and 0 for the else branch. A condition that arrives
 as `!eco.value` is unboxed first.
 
-The case's result type is the then branch's SSA type, and the else branch is
-coerced to it; on the result spine it is the spine's type instead
-(`spineResultMlirType`), and both branches yield through `emitSpineYield`. The
-condition is generated off the spine.
+The case's result type is the ABI type of the Elm type when that is an Int,
+Float or Char (`i64`, `f64`, `i32`), as `generateCase` declares it, and
+otherwise the then branch's SSA type; each branch is coerced to it. So a then
+branch of `!eco.value` (a type-variable kernel result such as a polymorphic
+`crash`) is unboxed, instead of the else branch being boxed
+(plans/primitive-boxing-elimination.md step 2b); a Bool or aggregate `if` keeps
+its then branch's `i1` or aggregate type. On the result spine it is the spine's
+type instead (`spineResultMlirType`), and both branches yield through
+`emitSpineYield`. The condition is generated off the spine.
 
 -}
 generateIf : Ctx.Context -> List ( Mono.MonoExpr, Mono.MonoExpr ) -> Mono.MonoExpr -> Mono.MonoType -> ExprResult
@@ -4580,7 +4694,17 @@ generateIf ctx branches final resultMonoType =
                 resultMlirType =
                     case ctx.sretTailLayout of
                         Nothing ->
-                            thenRes.resultType
+                            let
+                                elmAbi =
+                                    Types.monoTypeToAbi resultMonoType
+                            in
+                            if Types.isUnboxable elmAbi then
+                                -- An Int, Float or Char if: the Elm type's ABI, as generateCase declares, so that a
+                                -- then branch of `!eco.value` is unboxed rather than the else branch boxed.
+                                elmAbi
+
+                            else
+                                thenRes.resultType
 
                         Just _ ->
                             spineResultMlirType ctx resultMonoType
@@ -7868,10 +7992,13 @@ pairsToSparseArray pairs =
 
 
 {-| A call of a Dynamic kernel that takes its use type's id (`from`, `witnessFor`;
-plans/dynamic.md): the one Elm argument `valueVar`, boxed if it isn't already,
-then the id of `printType`, which `Compiler.Monomorphize.DynamicTypes` always
-sets (CGEN row on Dynamic type ids), calling `symbol`. The type is registered
-in `ctx1`'s type table, and the returned context carries it.
+plans/dynamic.md): the one Elm argument `valueVar`, then the id of `printType`,
+which `Compiler.Monomorphize.DynamicTypes` always sets (CGEN row on Dynamic type
+ids), calling `symbol`. An Int, Float or Char value given to `from` is passed raw
+to its `_Int`, `_Float` or `_Char` variant, which keeps it raw in the Dynamic
+(plans/primitive-boxing-elimination.md step 6e, CGEN\_100); any other value is
+boxed if it isn't already. The type is registered in `ctx1`'s type table, and
+the returned context carries it.
 -}
 generateDynamicTypedCall : Ctx.Context -> List MlirOp -> String -> Maybe Mono.MonoType -> String -> MlirType -> ExprResult
 generateDynamicTypedCall ctx1 argOps symbol printType valueVar valueType =
@@ -7888,26 +8015,25 @@ generateDynamicTypedCall ctx1 argOps symbol printType valueVar valueType =
         ( typeId, ctx1b ) =
             Ctx.getOrCreateTypeIdForMonoType useType ctx1
 
-        ( boxOps, boxedValueVar, ctx1c ) =
-            if Types.isEcoValueType valueType then
-                ( [], valueVar, ctx1b )
+        rawSuffix : Maybe String
+        rawSuffix =
+            if symbol == "Eco_Kernel_Dynamic_from_typed" then
+                rawPrimitiveSuffix valueType
 
             else
-                let
-                    ( boxVar, ctx1c_ ) =
-                        Ctx.freshVar ctx1b
+                Nothing
 
-                    boxAttrs =
-                        Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr valueType ])
+        ( boxOps, ( calleeValueVar, calleeValueType ), ctx1c ) =
+            case rawSuffix of
+                Just _ ->
+                    ( [], ( valueVar, valueType ), ctx1b )
 
-                    ( ctx1c__, boxOp ) =
-                        Ops.mlirOp ctx1c_ "eco.box"
-                            |> Ops.opBuilder.withOperands [ valueVar ]
-                            |> Ops.opBuilder.withResults [ ( boxVar, Types.ecoValue ) ]
-                            |> Ops.opBuilder.withAttrs boxAttrs
-                            |> Ops.opBuilder.build
-                in
-                ( [ boxOp ], boxVar, ctx1c__ )
+                Nothing ->
+                    let
+                        ( ops_, v_, c_ ) =
+                            boxIfUnboxed ctx1b valueVar valueType
+                    in
+                    ( ops_, ( v_, Types.ecoValue ), c_ )
 
         ( typeIdVar, ctx2a ) =
             Ctx.freshVar ctx1c
@@ -7921,8 +8047,8 @@ generateDynamicTypedCall ctx1 argOps symbol printType valueVar valueType =
         ( ctx2d, callOp ) =
             Ops.ecoCallNamed ctx2c
                 resultVar
-                symbol
-                [ ( boxedValueVar, Types.ecoValue )
+                (symbol ++ Maybe.withDefault "" rawSuffix)
+                [ ( calleeValueVar, calleeValueType )
                 , ( typeIdVar, Types.ecoInt )
                 ]
                 Types.ecoValue
@@ -7932,6 +8058,51 @@ generateDynamicTypedCall ctx1 argOps symbol printType valueVar valueType =
     , resultType = Types.ecoValue
     , ctx = ctx2d
     }
+
+
+{-| Returns the variant suffix for a value of MLIR type `t` passed raw: `"_Int"` for `i64`, `"_Float"` for
+`f64`, `"_Char"` for `i32`, and `Nothing` for any other type (a Bool's `i1` is boxed, a constant word).
+-}
+rawPrimitiveSuffix : MlirType -> Maybe String
+rawPrimitiveSuffix t =
+    case t of
+        I64 ->
+            Just "_Int"
+
+        F64 ->
+            Just "_Float"
+
+        I32 ->
+            Just "_Char"
+
+        _ ->
+            Nothing
+
+
+{-| Boxes `valueVar` of MLIR type `valueType` with `eco.box` unless it is already an `!eco.value`; returns the
+ops, the boxed variable and the context.
+-}
+boxIfUnboxed : Ctx.Context -> String -> MlirType -> ( List MlirOp, String, Ctx.Context )
+boxIfUnboxed ctx valueVar valueType =
+    if Types.isEcoValueType valueType then
+        ( [], valueVar, ctx )
+
+    else
+        let
+            ( boxVar, ctx_ ) =
+                Ctx.freshVar ctx
+
+            boxAttrs =
+                Dict.singleton "_operand_types" (ArrayAttr Nothing [ TypeAttr valueType ])
+
+            ( ctx__, boxOp ) =
+                Ops.mlirOp ctx_ "eco.box"
+                    |> Ops.opBuilder.withOperands [ valueVar ]
+                    |> Ops.opBuilder.withResults [ ( boxVar, Types.ecoValue ) ]
+                    |> Ops.opBuilder.withAttrs boxAttrs
+                    |> Ops.opBuilder.build
+        in
+        ( [ boxOp ], boxVar, ctx__ )
 
 
 {-| Emits `eco.hash` of `valueVar` (SSA type `valueType`, Elm value `valueExpr`), after `argOps`. The

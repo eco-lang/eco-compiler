@@ -24,6 +24,8 @@
 #include "allocator/OldGenCapacityTest.hpp"
 #include "allocator/LargeBodyChurnTest.hpp"
 #include "allocator/ExternalBodyTest.hpp"
+#include "allocator/BoxCensusTest.hpp"
+#include "kernel/ListSortKernelTest.hpp"
 #include "allocator/LargeObjectSpaceTest.hpp"
 #include "allocator/OldGenLazySweepTest.hpp"
 #include "allocator/FreeListBackLinkTest.hpp"
@@ -692,6 +694,10 @@ static IsolatedSuites buildIsolatedSuites() {
     s.kernelIsolated = std::make_unique<IsolatedTestRunner::IsolatedTestCaseSuite>("KernelIsolated");
     registerBytesKernelTests(*s.kernelIsolated);
     registerIntArithIsolatedTests(*s.kernelIsolated);
+    // The box census's hooks (plans/primitive-boxing-elimination.md step 0).
+    registerBoxCensusTests(*s.kernelIsolated);
+    // List.sortBy and sortWith box no element (plans/primitive-boxing-elimination.md step 1).
+    registerListSortKernelTests(*s.kernelIsolated);
     registerTaskEffectManagerTests(*s.kernelIsolated);
     registerJsArrayKernelTests(*s.kernelIsolated);
     registerRegexKernelTests(*s.kernelIsolated);

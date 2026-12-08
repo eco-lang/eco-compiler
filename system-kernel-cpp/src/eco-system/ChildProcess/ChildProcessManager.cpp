@@ -54,11 +54,11 @@ int closeFd(int fd) {
 // a boxed Int. It parks `resume` under a new token, records the token in the job, and returns a kill handle that
 // kills the job as `cancelSpawnByToken` does. If there is no such job, as when the spawn failed, it completes at
 // once with `()`. The parked token acquires no hold, since the job holds the program alive.
-HPointer childBody(HPointer captured, HPointer resume) {
+HPointer childBody(uint64_t captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
     ECO_SYSTEM_ASYNC_GUARD(Never, resume, token, counted,
-        int64_t jobId = static_cast<ElmInt*>(Allocator::resolveFast(captured))->value;
+        int64_t jobId = static_cast<int64_t>(captured);
         if (!childJobs().find(jobId)) {
             HPointer task = succeedUnit();
             Elm::StackRootGuard g(&task);
@@ -192,7 +192,7 @@ void handleSpawn(HPointer& router, const SpawnCmd& cmd, HPointer& onInit, HPoint
     HPointer arg = alloc::listNil();
     HPointer msg = alloc::listNil();
     Elm::StackRootGuard g({&proc, &streams, &arg, &msg});
-    proc = s.rawSpawn(makeAsyncBinding<childBody>(alloc::allocInt(jobId)));
+    proc = s.rawSpawn(makeAsyncBindingRaw<childBody>(static_cast<uint64_t>(jobId), Elm::PK_Int));
 
     // Step 3.
     s.drain();

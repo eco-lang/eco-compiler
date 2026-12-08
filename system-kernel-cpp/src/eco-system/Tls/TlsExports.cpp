@@ -49,8 +49,7 @@ uint64_t Eco_Kernel_Tls_listen(uint64_t target, uint64_t settings, uint64_t tls)
 // info : Int -> Task FErr InfoT
 uint64_t Eco_Kernel_Tls_info(int64_t connId) {
     ECO_KERNEL_GUARD(
-        HPointer payload = alloc::allocInt(connId);
-        return enc(makeBinding<tlsInfoBody>(payload));
+        return enc(makeBindingRaw<tlsInfoBody>(static_cast<uint64_t>(connId), Elm::PK_Int));
     )
 }
 

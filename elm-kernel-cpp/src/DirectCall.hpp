@@ -26,6 +26,7 @@
 #include "allocator/HeapHelpers.hpp"
 #include "allocator/RootSet.hpp"
 #include "allocator/RuntimeExports.h"
+#include "platform/TestHooks.hpp"
 #include <cstdint>
 #include <cstring>
 
@@ -44,6 +45,9 @@ public:
     DirectCall(const HPointer* closure, uint32_t nargs) : closure_(closure), nargs_(nargs) {
 #if ECO_HEAP_VALIDATE
         return;
+#endif
+#if ECO_TEST_HOOKS
+        if (testDisabled) return;
 #endif
         const Closure* c = static_cast<const Closure*>(Allocator::resolveFast(*closure));
         if (!c) return;
@@ -75,6 +79,12 @@ public:
         if (mask) eco_gc_push_stack_range(args_, maxv, mask);
         ok_ = true;
     }
+
+#if ECO_TEST_HOOKS
+    // When set, every DirectCall made afterwards declines (`ok()` false), so a unit test can check a
+    // kernel's general path in a build that would take the fast one.
+    static inline bool testDisabled = false;
+#endif
 
     DirectCall(const DirectCall&) = delete;
     DirectCall& operator=(const DirectCall&) = delete;

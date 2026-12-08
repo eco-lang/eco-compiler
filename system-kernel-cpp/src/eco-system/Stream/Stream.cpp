@@ -32,6 +32,7 @@
 
 #include "eco-system/Stream/Stream.hpp"
 #include "eco-system/Stream/StreamTable.hpp"
+#include "platform/ClosureCall.hpp"
 
 #include "eco-system/Core/FdChannel.hpp"
 
@@ -111,6 +112,28 @@ void payloadBoxedAndId(HPointer captured, HPointer& x, int64_t& id) {
     id = t->b.i;
 }
 
+/// Reads the payload `tuple2( x, Int id )` of a write or an enqueue into `x`, in its own kind (a raw Int, Float or
+/// Char from `write_Int` and its kin, plans/primitive-boxing-elimination.md step 7), and `id`. A boxed `x` is
+/// unrooted and stale after the next allocation.
+void payloadAndId(HPointer captured, QVal& x, int64_t& id) {
+    Tuple2* t = asTuple2(captured);
+    x.kind = static_cast<uint8_t>(Elm::tupleFieldKind(t->header.unboxed, 0));
+    std::memcpy(&x.bits, &t->a, sizeof x.bits);
+    id = t->b.i;
+}
+
+/// Returns `Task.succeed v`, a raw Int, Float or Char stored raw with its kind (the Task records it). A GC point; a
+/// boxed `v` must be current.
+HPointer succeedSlot(QVal v) {
+    if (v.kind == 0) return succeed(dec(v.bits));
+    Unboxable u;
+    std::memcpy(&u, &v.bits, sizeof u);
+    return Scheduler::instance().taskSucceedKind(u, v.kind);
+}
+
+/// The slot `v` as a closure argument.
+Elm::Platform::KSlot argOf(QVal v) { return Elm::Platform::KSlot{v.bits, v.kind}; }
+
 // --- Completion --------------------------------------------------------------
 
 } // namespace
@@ -123,6 +146,22 @@ void streamCompleteOk(uint64_t token, bool counted, HPointer value) {
         HPointer task = alloc::listNil();
         Elm::StackRootGuard g(&resume, &value, &task);
         task = succeed(value);
+        Scheduler::callClosure1(resume, task);
+    }
+    if (counted) s.releaseHold(token);
+}
+
+void streamCompleteOkSlot(uint64_t token, bool counted, QVal value) {
+    if (value.kind == 0) {
+        streamCompleteOk(token, counted, dec(value.bits));
+        return;
+    }
+    auto& s = Scheduler::instance();
+    HPointer resume = s.takePendingResume(token);   // no allocation
+    if (!alloc::isNil(resume)) {
+        HPointer task = alloc::listNil();
+        Elm::StackRootGuard g(&resume, &task);
+        task = succeedSlot(value);
         Scheduler::callClosure1(resume, task);
     }
     if (counted) s.releaseHold(token);
@@ -389,7 +428,7 @@ void pushCodecOutputs(int64_t id, const std::vector<std::string>& outs, bool asS
         HPointer v = asString ? alloc::allocStringFromUTF8(s) : makeBytes(s);
         StreamPair* p = streamTable().find(id);
         if (!p) return;
-        p->readQ.push_back(enc(v));
+        p->readQ.push_back(QVal{enc(v), 0});
     }
 }
 
@@ -399,17 +438,19 @@ std::u16string stringUnits(HPointer s) {
     return StringOps::toStdU16String(Allocator::resolveFast(s));
 }
 
-/// Appends the elements of the Elm list `outs` to the `readQ` of pair `id`, boxing unboxed Int, Float and
-/// Char elements, since `read` hands values to Elm boxed. Stops if the pair is gone.
+/// Appends the elements of the Elm list `outs` to the `readQ` of pair `id`, each in its own kind: an Int, Float
+/// or Char raw (no box; `read` hands it to Elm raw, its Task recording the kind). Stops if the pair is gone.
 void pushListOutputs(int64_t id, HPointer outs) {
     alloc::RootedListCursor c(outs);
     Unboxable head;
     u8 kind = 0;
     while (c.read(head, kind)) {
-        HPointer v = kind == 0 ? head.p : alloc::boxElement(head, kind);
         StreamPair* p = streamTable().find(id);
         if (!p) return;
-        p->readQ.push_back(enc(v));   // no allocation since `v` was read/boxed
+        QVal v;
+        std::memcpy(&v.bits, &head, sizeof v.bits);
+        v.kind = kind;
+        p->readQ.push_back(v);   // no allocation since `head` was read
         c.advance();
     }
 }
@@ -421,16 +462,18 @@ void pushListOutputs(int64_t id, HPointer outs) {
 /// Errored with the result's reason. `pw` itself succeeds in every case but a vanished pair, and the writes
 /// queued behind a Close or Cancel fail.
 void transformCustom(int64_t id, const PendingWrite& pw) {
-    HPointer fn = alloc::listNil(), st = alloc::listNil();
+    // The state and the value in their own kinds: a raw Int, Float or Char is passed raw (the action's slot
+    // boxes it if it is boxed, its ABI). `callClosureK` roots the boxed arguments for the call.
+    HPointer fn = alloc::listNil(), res = alloc::listNil();
+    QVal st;
     {
         StreamPair* p = streamTable().find(id);
         fn = dec(p->customFnEnc);
-        st = dec(p->customStateEnc);
+        st = QVal{p->customStateEnc, p->customStateKind};
     }
-    HPointer v = dec(pw.valueEnc);
-    HPointer res = alloc::listNil();
-    Elm::StackRootGuard g(&fn, &st, &v, &res);
-    res = Scheduler::callClosure2(fn, st, v);   // may collect and re-enter the table
+    Elm::StackRootGuard g(&fn, &res);
+    const Elm::Platform::KSlot args[2] = {argOf(st), argOf(QVal{pw.valueEnc, pw.valueKind})};
+    res = Elm::Platform::callClosureBoxed(fn, args, 2);   // may collect and re-enter the table
 
     // Decode ( Int ctor, state, ( List out, String reason ) ) without
     // allocating; keep only rooted handles and plain copies.
@@ -455,14 +498,14 @@ void transformCustom(int64_t id, const PendingWrite& pw) {
     }
     Elm::StackRootGuard g2(&outs);
 
-    // The new state (boxed if the tuple stored it unboxed).
-    HPointer newState = stKind == 0 ? stSlot.p : alloc::boxElement(stSlot, stKind);
+    // The new state, in its own kind (a raw Int, Float or Char kept raw). Nothing has allocated since it was read.
     StreamPair* p = streamTable().find(id);   // re-resolve after the call
     if (!p) {
         finishWrite(pw, false, missingWriteReason(id));
         return;
     }
-    p->customStateEnc = enc(newState);
+    std::memcpy(&p->customStateEnc, &stSlot, sizeof p->customStateEnc);
+    p->customStateKind = static_cast<uint8_t>(stKind);
 
     std::vector<TokenRef> toFail;
     std::string failReason;
@@ -539,10 +582,12 @@ void pumpCore(int64_t id) {
             p->parkedReadToken = 0;
             p->parkedReadCounted = false;
             p->readLock = false;
-            HPointer v = dec(p->readQ.front());
+            QVal v = p->readQ.front();
             p->readQ.pop_front();
-            Elm::StackRootGuard g(&v);
-            completeOk(tok, counted, v);
+            HPointer vh = v.kind == 0 ? dec(v.bits) : alloc::listNil();
+            Elm::StackRootGuard g(&vh);
+            if (v.kind == 0) v.bits = enc(vh);
+            streamCompleteOkSlot(tok, counted, v);
             continue;
         }
 
@@ -562,7 +607,7 @@ void pumpCore(int64_t id) {
                 transformCodec(id, pw);
                 break;
             default:   // Identity
-                p->readQ.push_back(pw.valueEnc);   // no allocation: still scanned
+                p->readQ.push_back(QVal{pw.valueEnc, pw.valueKind});   // no allocation: still scanned
                 finishWrite(pw, true, "");
                 break;
             }
@@ -768,7 +813,7 @@ void channelDispatch(ChannelResult& r) {
                     p->channel->close(0);
                 } else if (!r.bytes.empty() && p->r == RState::Open) {
                     HPointer v = r.text ? alloc::allocStringFromUTF8(r.bytes) : makeBytes(r.bytes);
-                    if (StreamPair* q = t.find(id)) q->readQ.push_back(enc(v));   // no allocation in between
+                    if (StreamPair* q = t.find(id)) q->readQ.push_back(QVal{enc(v), 0});   // no allocation in between
                 }
                 pumpStream(id);
                 return;
@@ -797,7 +842,7 @@ void channelDispatch(ChannelResult& r) {
                 p->channel->close(0);
             } else if (!r.bytes.empty()) {
                 HPointer v = r.text ? alloc::allocStringFromUTF8(r.bytes) : makeBytes(r.bytes);
-                if (StreamPair* q = t.find(id)) q->readQ.push_back(enc(v));   // no allocation in between
+                if (StreamPair* q = t.find(id)) q->readQ.push_back(QVal{enc(v), 0});   // no allocation in between
             }
             pumpStream(id);
             return;
@@ -921,7 +966,7 @@ void mapHead(int64_t id) {
     res = Scheduler::callClosure1(fn, arg);   // may collect and re-enter the table
     StreamPair* p = streamTable().find(id);  // re-fetch after the call
     if (!p) return;
-    p->readQ.push_back(enc(res));            // no allocation since the call
+    p->readQ.push_back(QVal{enc(res), 0});            // no allocation since the call
 }
 
 /// Hands the subscription reader of pair `id` every raw chunk it has not seen, then the end once if the
@@ -1019,11 +1064,13 @@ void streamMappedMaybeRead(int64_t id) {
     p->channel->requestRead(tok, kChannelReadChunk);
 }
 
-void streamMapForSink(uint64_t toWireEnc, HPointer value, int64_t& tag, bool& text,
+void streamMapForSink(uint64_t toWireEnc, QVal value, int64_t& tag, bool& text,
                       std::string& bytes) {
     HPointer fn = dec(toWireEnc), res = alloc::listNil();
-    Elm::StackRootGuard g(&fn, &value, &res);
-    res = Scheduler::callClosure1(fn, value);   // may collect and re-enter the table
+    Elm::StackRootGuard g(&fn, &res);
+    // The value in its own kind; `callClosureK` roots a boxed one for the call.
+    const Elm::Platform::KSlot arg[1] = {argOf(value)};
+    res = Elm::Platform::callClosureBoxed(fn, arg, 1);   // may collect and re-enter the table
     // Decode ( Int, String, Bytes ) without allocating.
     Tuple3* t3 = asTuple3(res);
     u32 ub = t3->header.unboxed;
@@ -1199,7 +1246,9 @@ HPointer streamCustomBody(HPointer captured) {
             HPointer caps = outer->b.p;
             Tuple2* fs = asTuple2(fnState);
             p.customFnEnc = enc(fs->a.p);
-            p.customStateEnc = enc(fs->b.p);
+            // The first state in its own kind (a raw Int, Float or Char from `custom_Int` and its kin).
+            std::memcpy(&p.customStateEnc, &fs->b, sizeof p.customStateEnc);
+            p.customStateKind = static_cast<uint8_t>(Elm::tupleFieldKind(fs->header.unboxed, 1));
             Tuple2* c = asTuple2(caps);
             p.readCap = static_cast<size_t>(c->a.i < 0 ? 0 : c->a.i);
             p.writeCap = static_cast<size_t>(c->b.i < 1 ? 1 : c->b.i);
@@ -1238,17 +1287,17 @@ HPointer streamTextDecoderBody(HPointer) {
 }
 
 // Payload: boxed Int algorithm, a `newZlibCodec` value (0 gzip, 1 deflate, 2 raw deflate).
-HPointer streamCompressorBody(HPointer captured) {
+HPointer streamCompressorBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
-        int algorithm = static_cast<int>(payloadInt(captured));
+        int algorithm = static_cast<int>(static_cast<int64_t>(captured));
         return insertCodecPair(newZlibCodec(/*compress=*/true, algorithm));
     )
 }
 
 // Payload: boxed Int algorithm, as for the compressor.
-HPointer streamDecompressorBody(HPointer captured) {
+HPointer streamDecompressorBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
-        int algorithm = static_cast<int>(payloadInt(captured));
+        int algorithm = static_cast<int>(static_cast<int64_t>(captured));
         return insertCodecPair(newZlibCodec(/*compress=*/false, algorithm));
     )
 }
@@ -1264,11 +1313,11 @@ namespace {
 /// its kill handle. A park on a channel or mapped source holds the program alive; one on an in-memory pair
 /// does not. A ChannelSource issues a channel read for the park unless a withdrawn read is still in flight,
 /// whose result then answers this read.
-HPointer readImpl(HPointer captured, HPointer resume, bool carryFirst) {
+HPointer readImpl(uint64_t captured, HPointer resume, bool carryFirst) {
     uint64_t token = 0;
     bool counted = false;
     ECO_SYSTEM_ASYNC_GUARD(SErr, resume, token, counted,
-        int64_t id = payloadInt(captured);
+        int64_t id = static_cast<int64_t>(captured);
         auto& sched = Scheduler::instance();
         StreamPair* p = streamTable().find(id);
         if (!p) return resumeNow(resume, missingReadFailure(id));
@@ -1285,11 +1334,14 @@ HPointer readImpl(HPointer captured, HPointer resume, bool carryFirst) {
             if (!p) return resumeNow(resume, missingReadFailure(id));
         }
         if (!p->readQ.empty()) {
-            HPointer v = dec(p->readQ.front());
+            // The value in its own kind: a raw Int, Float or Char is handed to Elm raw (no box).
+            QVal v = p->readQ.front();
             p->readQ.pop_front();
-            Elm::StackRootGuard g(&v);
+            HPointer vh = v.kind == 0 ? dec(v.bits) : alloc::listNil();
+            Elm::StackRootGuard g(&vh);
             pumpStream(id);                     // may complete writers (allocates)
-            return resumeNow(resume, succeed(v));
+            if (v.kind == 0) v.bits = enc(vh);
+            return resumeNow(resume, succeedSlot(v));
         }
         if (p->r == RState::Closed) return resumeNow(resume, failSErr(kSErrClosed, ""));
         if (p->r == RState::Errored) {
@@ -1327,11 +1379,11 @@ HPointer readImpl(HPointer captured, HPointer resume, bool carryFirst) {
 
 } // namespace
 
-HPointer streamReadBody(HPointer captured, HPointer resume) {
+HPointer streamReadBody(uint64_t captured, HPointer resume) {
     return readImpl(captured, resume, /*carryFirst=*/true);
 }
 
-HPointer streamReadChunkBody(HPointer captured, HPointer resume) {
+HPointer streamReadChunkBody(uint64_t captured, HPointer resume) {
     return readImpl(captured, resume, /*carryFirst=*/false);
 }
 
@@ -1403,9 +1455,10 @@ namespace {
 /// write lock meanwhile.
 HPointer writeOrEnqueue(HPointer captured, HPointer& resume, uint64_t& token,
                         bool& counted, bool isEnqueue) {
-    HPointer v = alloc::listNil();
+    // The value in its own kind: a raw Int, Float or Char from `write_Int` and its kin stays raw in the queues.
+    QVal v;
     int64_t id = 0;
-    payloadBoxedAndId(captured, v, id);
+    payloadAndId(captured, v, id);
     auto& sched = Scheduler::instance();
     StreamPair* p = streamTable().find(id);
     if (!p) return resumeNow(resume, failSErr(kSErrCancelled, missingWriteReason(id)));
@@ -1445,7 +1498,8 @@ HPointer writeOrEnqueue(HPointer captured, HPointer& resume, uint64_t& token,
     }
 
     if (p->kind == StreamKind::ChannelSink) {
-        std::string bytes = p->textSink ? toStdString(v) : toStdBytes(v);   // copy out first
+        // A channel sink's values are Strings or Bytes, always boxed.
+        std::string bytes = p->textSink ? toStdString(dec(v.bits)) : toStdBytes(dec(v.bits));   // copy out first
         uint64_t req;   // its hold is released by the channel dispatch
         if (isEnqueue) {
             req = streamHeldToken("Stream.enqueue");
@@ -1468,19 +1522,19 @@ HPointer writeOrEnqueue(HPointer captured, HPointer& resume, uint64_t& token,
     // In-memory pair. No allocation between reading `v` and storing it.
     if (p->writeQ.size() < p->writeCap) {
         if (isEnqueue) {
-            p->writeQ.push_back(PendingWrite{0, enc(v), false, false});
+            p->writeQ.push_back(PendingWrite{0, v.bits, false, false, v.kind});
             pumpStream(id);
             return resumeNow(resume, succeedUnit());
         }
         token = sched.registerPendingResume(resume);
-        p->writeQ.push_back(PendingWrite{token, enc(v), true, false});
+        p->writeQ.push_back(PendingWrite{token, v.bits, true, false, v.kind});
         pumpStream(id);
         return alloc::unit();
     }
     // Full: wait for room, holding the write lock.
     token = sched.registerPendingResume(resume);
     p->writeLock = true;
-    p->waitingForRoom.push_back(PendingWrite{token, enc(v), !isEnqueue, false});
+    p->waitingForRoom.push_back(PendingWrite{token, v.bits, !isEnqueue, false, v.kind});
     pumpStream(id);
     return alloc::unit();
 }
@@ -1506,11 +1560,11 @@ HPointer streamEnqueueBody(HPointer captured, HPointer resume) {
 // Payload: boxed Int id. A ChannelSink's close holds the program alive until the channel answers it; an
 // in-memory pair closes at once when nothing is queued (except a codec, which must flush), and otherwise
 // parks until the queued writes are through.
-HPointer streamCloseWritableBody(HPointer captured, HPointer resume) {
+HPointer streamCloseWritableBody(uint64_t captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
     ECO_SYSTEM_ASYNC_GUARD(SErr, resume, token, counted,
-        int64_t id = payloadInt(captured);
+        int64_t id = static_cast<int64_t>(captured);
         auto& sched = Scheduler::instance();
         StreamPair* p = streamTable().find(id);
         if (!p) return resumeNow(resume, failSErr(kSErrCancelled, missingWriteReason(id)));

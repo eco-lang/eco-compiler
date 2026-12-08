@@ -3321,8 +3321,9 @@ void OldGenSpace::scanChildren(MarkWorker& w, void* obj) {
             break;
         }
         case Tag_Hashed: {
+            // A raw Int, Float or Char value (kind 1 to 3, HEAP_089) is not a pointer.
             ElmHashed *hd = static_cast<ElmHashed *>(obj);
-            greyH(hd->value);
+            if (hashedValueKind(hd) == 0) greyH(hd->value.p);
             break;
         }
         case Tag_StringRope: {
@@ -6770,8 +6771,9 @@ void OldGenSpace::fixPointersInObject(void* obj) {
             break;
         }
         case Tag_Hashed: {
+            // A raw Int, Float or Char value (kind 1 to 3, HEAP_089) is not a pointer.
             ElmHashed* hd = static_cast<ElmHashed*>(obj);
-            fixHPointer(hd->value);
+            if (hashedValueKind(hd) == 0) fixHPointer(hd->value.p);
             break;
         }
         case Tag_StringRope: {

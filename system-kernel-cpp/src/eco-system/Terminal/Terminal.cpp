@@ -222,10 +222,10 @@ HPointer terminalGetConfigurationBody(HPointer) {
 
 // isTerminal : Int -> Task Never Bool  — payload: the file descriptor, a boxed Int. The CRT's descriptors
 // 0/1/2 are the standard streams, as on POSIX; the compiler asks this on every run to choose coloured output.
-HPointer terminalIsTerminalBody(HPointer captured) {
+HPointer terminalIsTerminalBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         int fd = static_cast<int>(
-            static_cast<ElmInt*>(Allocator::resolveFast(captured))->value);
+            static_cast<int64_t>(captured));
         return succeed(::_isatty(fd) ? alloc::elmTrue() : alloc::elmFalse());
     )
 }
@@ -259,10 +259,10 @@ HPointer terminalGetConfigurationBody(HPointer /*captured*/) {
 }
 
 // isTerminal : Int -> Task Never Bool  — payload: the file descriptor, a boxed Int.
-HPointer terminalIsTerminalBody(HPointer captured) {
+HPointer terminalIsTerminalBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         int fd = static_cast<int>(
-            static_cast<ElmInt*>(Allocator::resolveFast(captured))->value);
+            static_cast<int64_t>(captured));
         return succeed(::isatty(fd) ? alloc::elmTrue() : alloc::elmFalse());
     )
 }

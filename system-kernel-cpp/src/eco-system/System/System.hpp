@@ -50,10 +50,10 @@ HPointer systemGetEnvironmentVariablesBody(HPointer captured);
 /// In embed mode it asks the scheduler to stop (`Scheduler::requestStop`) and returns a Task that succeeds
 /// with `()`; the host reads the code. Otherwise it flushes every C stdio stream and calls `std::exit`, so
 /// it does not return, and IO still pending in other threads or in stream tables is not waited for.
-HPointer systemExitWithCodeBody(HPointer captured);
+HPointer systemExitWithCodeBody(uint64_t captured);
 /// Records the boxed Int `captured`, truncated to `int`, as the exit code the process will end with, and
 /// returns a Task that succeeds with `()`. The program keeps running.
-HPointer systemSetExitCodeBody(HPointer captured);
+HPointer systemSetExitCodeBody(uint64_t captured);
 /// Arms the empty-event-loop subscription again (`SystemManager::rearmEmptyEventLoop`) and returns a Task
 /// that succeeds with `()`. `captured` is unused.
 HPointer systemRearmEmptyEventLoopBody(HPointer captured);

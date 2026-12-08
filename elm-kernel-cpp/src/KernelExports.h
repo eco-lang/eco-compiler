@@ -517,6 +517,15 @@ HPtr Elm_Kernel_Debug_toString(HPtr value);
 /// Implements a saturated `Debug.toString` call; `type_id` is the argument's type id, supplied by the
 /// code generator so that constructor names can be printed.
 HPtr Elm_Kernel_Debug_toString_typed(HPtr value, int64_t type_id);
+/// `Debug.toString` of an Int (Float, Char) passed raw with its type id: no box
+/// (plans/primitive-boxing-elimination.md step 7b).
+HPtr Elm_Kernel_Debug_toString_typed_Int(int64_t v, int64_t type_id);
+HPtr Elm_Kernel_Debug_toString_typed_Float(double v, int64_t type_id);
+HPtr Elm_Kernel_Debug_toString_typed_Char(uint64_t c_raw, int64_t type_id);
+/// `Debug.todo` at an Int (Float, Char) result: the same crash; never returns.
+[[noreturn]] int64_t Elm_Kernel_Debug_todo_Int(HPtr message);
+[[noreturn]] double Elm_Kernel_Debug_todo_Float(HPtr message);
+[[noreturn]] uint32_t Elm_Kernel_Debug_todo_Char(HPtr message);
 
 //===----------------------------------------------------------------------===//
 // Platform Module (elm/core)
@@ -534,6 +543,11 @@ HPtr Elm_Kernel_Platform_sendToSelf(HPtr router, HPtr msg);
 HPtr Elm_Kernel_Platform_worker(HPtr impl);
 /// Implements kernel `Platform.leaf`.
 HPtr Elm_Kernel_Platform_leaf(HPtr home, HPtr value);
+/// `Platform.leaf` with an Int (Float, Char) payload, selected by the argument's type in code generation
+/// (plans/primitive-boxing-elimination.md step 4): the leaf holds the payload raw with its slot kind.
+HPtr Elm_Kernel_Platform_leaf_Int(HPtr home, int64_t v);
+HPtr Elm_Kernel_Platform_leaf_Float(HPtr home, double v);
+HPtr Elm_Kernel_Platform_leaf_Char(HPtr home, uint64_t c_raw);
 /// Implements kernel `Platform.registerIncomingPort`.
 HPtr Elm_Kernel_Platform_registerIncomingPort(HPtr name, int64_t typeId);
 /// Implements kernel `Platform.registerOutgoingPort`.
@@ -794,6 +808,11 @@ HPtr Elm_Kernel_Json_emptyArray();
 HPtr Elm_Kernel_Json_emptyObject();
 /// Implements kernel `Json.addEntry`.
 HPtr Elm_Kernel_Json_addEntry(HPtr func, HPtr entry, HPtr array);
+/// `Json.addEntry` at an Int (Float, Char) entry, passed raw: the encoder gets it in its own kind
+/// (plans/primitive-boxing-elimination.md step 7).
+HPtr Elm_Kernel_Json_addEntry_Int(HPtr func, int64_t entry, HPtr array);
+HPtr Elm_Kernel_Json_addEntry_Float(HPtr func, double entry, HPtr array);
+HPtr Elm_Kernel_Json_addEntry_Char(HPtr func, uint64_t entry_raw, HPtr array);
 /// Implements kernel `Json.addField`.
 HPtr Elm_Kernel_Json_addField(HPtr key, HPtr value, HPtr object);
 
