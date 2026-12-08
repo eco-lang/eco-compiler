@@ -524,11 +524,11 @@ resolveUnit ref s0 =
                     in
                     ( valueMembers ++ funcMembers, s0 )
 
-                TOpt.PortIncoming expr _ meta ->
-                    ( [ memberOf global meta.tipe (Just expr) s0 ], s0 )
+                TOpt.PortIncoming meta ->
+                    ( [ memberOf global meta.tipe Nothing s0 ], s0 )
 
-                TOpt.PortOutgoing expr _ meta ->
-                    ( [ memberOf global meta.tipe (Just expr) s0 ], s0 )
+                TOpt.PortOutgoing meta ->
+                    ( [ memberOf global meta.tipe Nothing s0 ], s0 )
 
                 TOpt.Ctor _ _ canType ->
                     ( [ memberOf global canType Nothing s0 ], s0 )

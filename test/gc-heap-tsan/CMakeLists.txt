@@ -22,6 +22,8 @@ set(ECO_ALLOC ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src/allocator)
 file(GLOB ECO_ALLOC_SRC ${ECO_ALLOC}/*.cpp)
 list(FILTER ECO_ALLOC_SRC EXCLUDE REGEX "(PlatformVirtualMemory_win32|StackUnwind)\\.cpp$")
 find_package(Threads REQUIRED)
+# stub_unwind.cpp stands in for StackUnwind.cpp, and StackUnwindCapture.hpp captures nothing.
+add_compile_definitions(ECO_STUB_UNWIND=1)
 if(NOT ECO_TLA_TRACE)
 add_executable(gc-heap-tsan heap_driver.cpp promo_sweep.cpp ylos_sweep.cpp cr012_two_heap.cpp stub_unwind.cpp ${ECO_ALLOC_SRC})
 target_include_directories(gc-heap-tsan PRIVATE ${ECO_ALLOC}

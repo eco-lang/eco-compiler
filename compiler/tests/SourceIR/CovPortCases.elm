@@ -1,8 +1,9 @@
 module SourceIR.CovPortCases exposing (expectSuite)
 
 {-| Port modules whose ports carry the value types `SourceIR.PortEncodingCases`
-leaves out, so that a caller's check can be run on the encoders and decoders
-the typed optimizer (`Compiler.LocalOpt.Typed.Port`) builds for them: a type
+leaves out, so that a caller's check can be run on what the optimizers build
+for them (the erased optimizer's encoders and decoders,
+`Compiler.LocalOpt.Erased.Port`, and the typed optimizer's port nodes): a type
 alias, the unit type, a JSON value, `Bytes`, an `Array` and a three-element
 tuple coming in.
 

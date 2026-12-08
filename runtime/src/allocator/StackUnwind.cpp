@@ -43,15 +43,8 @@ static const DWORD64* dwarfRegInContext(const CONTEXT* c, uint16_t r) {
     }
 }
 
-/**
- * The registers captured by `RtlCaptureContext`.
- */
-struct Context::Impl { CONTEXT ctx; };
-
-Context::Context() : impl_(std::make_unique<Impl>()) {
-    RtlCaptureContext(&impl_->ctx);
-}
-Context::~Context() = default;
+static_assert(sizeof(CONTEXT) <= Context::kStorageSize && alignof(CONTEXT) <= 16,
+              "Context's storage holds a CONTEXT");
 
 /**
  * The registers of the current frame, a copy taken from the `Context` and then unwound.
@@ -59,7 +52,7 @@ Context::~Context() = default;
 struct Cursor::Impl { CONTEXT ctx; };
 
 Cursor::Cursor(Context& ctx) : impl_(std::make_unique<Impl>()) {
-    impl_->ctx = ctx.impl_->ctx;
+    impl_->ctx = *static_cast<const CONTEXT*>(ctx.storage());
 }
 Cursor::~Cursor() = default;
 
@@ -104,18 +97,8 @@ static int mapDwarfToUnwindReg(uint16_t dwarfRegNum) {
     return static_cast<int>(dwarfRegNum);
 }
 
-/**
- * The registers captured by `unw_getcontext`.
- */
-struct Context::Impl {
-    unw_context_t uctx;
-};
-
-Context::Context() : impl_(std::make_unique<Impl>()) {
-    unw_getcontext(&impl_->uctx);
-}
-
-Context::~Context() = default;
+static_assert(sizeof(unw_context_t) <= Context::kStorageSize && alignof(unw_context_t) <= 16,
+              "Context's storage holds an unw_context_t");
 
 /**
  * The libunwind cursor, initialised from the `Context`'s `unw_context_t`.
@@ -125,7 +108,7 @@ struct Cursor::Impl {
 };
 
 Cursor::Cursor(Context& ctx) : impl_(std::make_unique<Impl>()) {
-    unw_init_local(&impl_->cursor, &ctx.impl_->uctx);
+    unw_init_local(&impl_->cursor, static_cast<unw_context_t*>(ctx.storage()));
 }
 
 Cursor::~Cursor() = default;

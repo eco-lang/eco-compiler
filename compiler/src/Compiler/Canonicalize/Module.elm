@@ -1,6 +1,6 @@
 module Compiler.Canonicalize.Module exposing
     ( MResult
-    , canonicalize
+    , canonicalize, canonicalizeWith
     )
 
 {-| Canonicalization is the step that turns a parsed module into one in which
@@ -46,7 +46,7 @@ another directly is an error.
 
 # Canonicalization
 
-@docs canonicalize
+@docs canonicalize, canonicalizeWith
 
 -}
 
@@ -89,8 +89,17 @@ type alias MResult i w a =
 -- ====== MODULES ======
 
 
+{-| Returns the canonical form of `modul` for the JavaScript back end, as
+`canonicalizeWith Effects.JsPorts` does.
+-}
+canonicalize : Pkg.Name -> Dict ModuleName.Raw I.Interface -> Src.Module -> MResult i w Can.Module
+canonicalize =
+    canonicalizeWith Effects.JsPorts
+
+
 {-| Returns the canonical form of `modul`, a module of package `pkg`, resolving
-its imports against `ifaces`, which is keyed by raw module name.
+its imports against `ifaces`, which is keyed by raw module name. Its ports'
+payloads are checked for `target` (`Effects.checkPayload`).
 
 The steps run in order: the environment from the imports, the module's own
 types and values, the top-level values, the effects, and the export list. The
@@ -99,8 +108,8 @@ reported. The top-level values are in dependency order, as the module
 documentation describes.
 
 -}
-canonicalize : Pkg.Name -> Dict ModuleName.Raw I.Interface -> Src.Module -> MResult i w Can.Module
-canonicalize pkg ifaces ((Src.Module srcData) as modul) =
+canonicalizeWith : Effects.PortTarget -> Pkg.Name -> Dict ModuleName.Raw I.Interface -> Src.Module -> MResult i w Can.Module
+canonicalizeWith target pkg ifaces ((Src.Module srcData) as modul) =
     let
         home : ModuleName.Canonical
         home =
@@ -117,7 +126,7 @@ canonicalize pkg ifaces ((Src.Module srcData) as modul) =
                 canonicalizeValues env srcData.values
                     |> ReportingResult.andThen
                         (\cvalues ->
-                            Effects.canonicalize env srcData.values cunions srcData.effects
+                            Effects.canonicalizeWith target env srcData.values cunions srcData.effects
                                 |> ReportingResult.andThen
                                     (\ceffects ->
                                         canonicalizeExports srcData.values cunions caliases cbinops ceffects srcData.exports

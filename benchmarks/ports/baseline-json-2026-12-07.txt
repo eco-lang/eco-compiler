@@ -1,0 +1,18 @@
+# Step-0 baseline, today's JSON/bytes port path (host_json.cpp, bench_node.js), 2026-12-07, build/ preset.
+rows echo rounds=20 total_ms=3727.2 per_round_us=186358.1 ok=true
+rows rebuild rounds=20 total_ms=4880.4 per_round_us=244018.3 ok=true
+doc echo rounds=2000 total_ms=665.2 per_round_us=332.6 ok=true
+doc rebuild rounds=2000 total_ms=881.9 per_round_us=441.0 ok=true
+ascii echo rounds=200 total_ms=286.6 per_round_us=1433.0 ok=true
+ascii rebuild rounds=200 total_ms=836.6 per_round_us=4183.1 ok=true
+unicode echo rounds=200 total_ms=865.0 per_round_us=4324.9 ok=true
+unicode rebuild rounds=200 total_ms=1116.8 per_round_us=5584.2 ok=true
+blob echo rounds=20 total_ms=309.4 per_round_us=15470.9 ok=true
+blob rebuild rounds=20 total_ms=304.3 per_round_us=15215.2 ok=true
+dag echo rounds=20 total_ms=3669.2 per_round_us=183461.7 ok=true
+dag rebuild rounds=20 total_ms=3695.3 per_round_us=184764.1 ok=true
+rows node-echo rounds=20 total_ms=4920.8 per_round_us=246038.6 ok=true
+doc node-echo rounds=2000 total_ms=931.4 per_round_us=465.7 ok=true
+ascii node-echo rounds=200 total_ms=1521.2 per_round_us=7605.8 ok=true
+unicode node-echo rounds=200 total_ms=1926.4 per_round_us=9631.8 ok=true
+dag node-echo rounds=5 total_ms=1783.2 per_round_us=356635.3 ok=true

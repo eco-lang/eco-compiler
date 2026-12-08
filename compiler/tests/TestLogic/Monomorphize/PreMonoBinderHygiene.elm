@@ -44,12 +44,8 @@ would have flagged although it is not capture.
 
 The check fails on a captured binder the passes _introduced_: per top-level
 global, the captured names of the result beyond those the same walk finds in
-the input graph. The input is not always free of capture, because typed
-optimization generates code no source program contains: the encoder of an
-outgoing port for a nested record (`Compiler.LocalOpt.Typed.Port`) is a
-`\$ -> ...` whose body holds another `\$ -> ...` for the inner record, as elm
-0.19.1's generator also writes it. The inner lambda never uses the outer `$`, so
-that shadowing is harmless, and it is not the passes' doing.
+the input graph, so that capture already in the input, which the passes did
+not make, is not reported.
 
 Among what is not checked: the names that uses refer to (a use of a name not
 in scope is not reported); the graph after monomorphization, where
@@ -195,11 +191,11 @@ nodeCaptures node =
         TOpt.TrackedDefine _ expr _ _ ->
             exprCaptures Set.empty expr
 
-        TOpt.PortIncoming expr _ _ ->
-            exprCaptures Set.empty expr
+        TOpt.PortIncoming _ ->
+            []
 
-        TOpt.PortOutgoing expr _ _ ->
-            exprCaptures Set.empty expr
+        TOpt.PortOutgoing _ ->
+            []
 
         TOpt.Cycle _ values defs _ ->
             List.concatMap (\( _, e ) -> exprCaptures Set.empty e) values

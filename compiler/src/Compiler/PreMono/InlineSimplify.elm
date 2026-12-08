@@ -935,12 +935,6 @@ recursiveGlobals nodes =
                 TOpt.Cycle _ _ _ deps ->
                     deps
 
-                TOpt.PortIncoming _ deps _ ->
-                    deps
-
-                TOpt.PortOutgoing _ deps _ ->
-                    deps
-
                 _ ->
                     EverySet.empty
 
@@ -1215,9 +1209,9 @@ rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
     ( TOpt.GlobalGraph nodes1 fields annotations schemeRoots, ctx1 )
 
 
-{-| Returns a node with every call in its expression rewritten. Only `Define`,
-`TrackedDefine` and port nodes have an expression rewritten; every other node,
-a `Cycle` included, is returned unchanged.
+{-| Returns a node with every call in its expression rewritten. Only `Define`
+and `TrackedDefine` nodes have an expression rewritten; every other node, a
+`Cycle` included, is returned unchanged.
 -}
 rewriteNode : Ctx -> TOpt.Node TypeIds.MVarId -> ( TOpt.Node TypeIds.MVarId, Ctx )
 rewriteNode ctx node =
@@ -1235,20 +1229,6 @@ rewriteNode ctx node =
                     rewriteExpr ctx expr
             in
             ( TOpt.TrackedDefine region e1 deps meta, c1 )
-
-        TOpt.PortIncoming expr deps meta ->
-            let
-                ( e1, c1 ) =
-                    rewriteExpr ctx expr
-            in
-            ( TOpt.PortIncoming e1 deps meta, c1 )
-
-        TOpt.PortOutgoing expr deps meta ->
-            let
-                ( e1, c1 ) =
-                    rewriteExpr ctx expr
-            in
-            ( TOpt.PortOutgoing e1 deps meta, c1 )
 
         _ ->
             ( node, ctx )

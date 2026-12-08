@@ -535,15 +535,13 @@ HPtr Elm_Kernel_Platform_worker(HPtr impl);
 /// Implements kernel `Platform.leaf`.
 HPtr Elm_Kernel_Platform_leaf(HPtr home, HPtr value);
 /// Implements kernel `Platform.registerIncomingPort`.
-HPtr Elm_Kernel_Platform_registerIncomingPort(HPtr name, HPtr decoder, HPtr schema);
+HPtr Elm_Kernel_Platform_registerIncomingPort(HPtr name, int64_t typeId);
 /// Implements kernel `Platform.registerOutgoingPort`.
-HPtr Elm_Kernel_Platform_registerOutgoingPort(HPtr name);
-/// Implements kernel `Platform.registerIncomingBytesPort`.
-HPtr Elm_Kernel_Platform_registerIncomingBytesPort(HPtr name);
-/// Implements kernel `Platform.registerOutgoingBytesPort`.
-HPtr Elm_Kernel_Platform_registerOutgoingBytesPort(HPtr name);
-/// Implements kernel `Platform.registerFlagsDecoder`.
-HPtr Elm_Kernel_Platform_registerFlagsDecoder(HPtr decoder);
+HPtr Elm_Kernel_Platform_registerOutgoingPort(HPtr name, int64_t typeId);
+/// Implements kernel `Platform.registerFlagsType`.
+HPtr Elm_Kernel_Platform_registerFlagsType(int64_t typeId);
+/// Implements kernel `Platform.registerFlagsInit`.
+HPtr Elm_Kernel_Platform_registerFlagsInit(HPtr thunk);
 
 //===----------------------------------------------------------------------===//
 // Process Module (elm/core)

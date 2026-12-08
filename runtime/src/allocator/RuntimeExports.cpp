@@ -2463,6 +2463,15 @@ extern "C" void eco_apply_closure_eval(HPtr closure_hptr,
                                        void* result_slot,
                                        uint8_t desired_kind) {
     assert(desired_kind <= 3 && "eco_apply_closure_eval: desired_kind out of range");
+#if ECO_HEAP_VALIDATE
+    // No Elm code runs while a host callback's transition frame is set (HEAP_096): the stack walk would start
+    // below the frames this call makes and miss their roots. Every closure call from C++ comes through here.
+    if (ThreadLocalHeap* h = Allocator::instance().getCurrentThreadHeap(); h && h->hostBoundary() != nullptr) {
+        std::fprintf(stderr, "[gc] FATAL: Elm code called inside a host callback (HEAP_096)\n");
+        std::fflush(stderr);
+        std::abort();
+    }
+#endif
 
     uint64_t closure_bits = closure_hptr.toBits();
     void* closure_ptr = hpointerToPtr(closure_bits);

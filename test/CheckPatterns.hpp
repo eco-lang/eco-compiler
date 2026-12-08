@@ -670,6 +670,11 @@ inline std::string verifyPatterns(const std::string& output,
 //                    the test needs Linux (e.g. /dev/full); every harness skips
 //                    it, printing the reason, on any other host. The JS runner
 //                    reads it too (test/scripts/run-js-e2e.js).
+//   -- JS-ONLY: <reason>
+//                    the test checks behaviour only the JS backend has (e.g. a
+//                    port payload type JS rejects and native accepts): the native
+//                    harnesses (JIT and AOT) skip it, printing the reason; the
+//                    stock-Elm and JS runners run it.
 //   -- XFAIL-NATIVE: <reason>
 //                    the native harnesses (JIT and AOT) expect the test's output
 //                    or exit checks to fail: a failure is reported as a pass
@@ -805,12 +810,19 @@ inline std::optional<std::string> extractStdinDirective(const std::string& conte
     return result;
 }
 
-/// Why the test cannot run on this host: the `-- LINUX-ONLY:` reason (or
-/// "Linux only" when it gives none) on a host that is not Linux, nullopt
-/// otherwise.
+/// Why a native harness does not run the test: its `-- JS-ONLY:` reason, or
+/// the `-- LINUX-ONLY:` reason (or "Linux only" when it gives none) on a host
+/// that is not Linux; nullopt otherwise.
 inline std::optional<std::string> hostSkipReason(const std::string& content) {
+    std::optional<std::string> jsOnly;
+    detail::forEachDirectiveLine(content, "-- JS-ONLY:", [&](const std::string& rest) {
+        if (jsOnly) return;
+        std::string t = trimCheckPattern(rest);
+        bool blank = t.find_first_not_of(" \t") == std::string::npos;
+        jsOnly = "JS-ONLY: " + (blank ? std::string("no reason given") : t);
+    });
+    if (jsOnly) return jsOnly;
 #if defined(__linux__)
-    (void)content;
     return std::nullopt;
 #else
     std::optional<std::string> result;

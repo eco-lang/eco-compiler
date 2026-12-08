@@ -14,11 +14,17 @@ name, its runtime tag, and the `MonoType` of each of its fields. The tag is the
 one `Compiler.IR.Runtime.CtorTag.effective` gives.
 
 `computeCtorShapesForGraph` works in two steps. It first walks every node of the
-graph, its types, expressions, closure captures and parameters, destructuring
-paths and decision-tree paths, and collects each distinct `MCustom` type it
-finds. Then for each one it looks up the union declaration and instantiates
-every constructor's field types with the type's arguments. Most of the file is
-the first step.
+graph, its types, expressions (with the `printType` of their calls), closure
+captures and parameters, destructuring paths and decision-tree paths, and
+collects each distinct `MCustom` type it finds, together with those in the root
+types it is given. Then for each one it looks up the union declaration and
+instantiates every constructor's field types with the type's arguments, and
+does the same for every custom type those field types hold, transitively. A
+type reached only through a constructor field, such as `Point` in a port
+payload `Shape = Circle Point` that the program never takes apart, gets its
+shapes too, so that whatever reads a value of the root type (the runtime's type
+table, a check for functions inside it) sees every constructor below it. Most
+of the file is the first step.
 
 `lookupUnion` and `convertCanTypeNameToMVarId` are the two pieces of the second
 step that other modules use as well.
@@ -189,9 +195,17 @@ collectCustomTypesFromExpr expr acc =
             in
             collectCustomTypesFromExpr body accWithParams
 
-        Mono.MonoCall _ func args _ _ ->
+        Mono.MonoCall _ func args _ callInfo ->
             List.foldl collectCustomTypesFromExpr
-                (collectCustomTypesFromExpr func accWithType)
+                (collectCustomTypesFromExpr func
+                    (case callInfo.printType of
+                        Just printType ->
+                            collectCustomTypesFromMonoType printType accWithType
+
+                        Nothing ->
+                            accWithType
+                    )
+                )
                 args
 
         Mono.MonoTailCall _ namedExprs _ ->
@@ -542,42 +556,98 @@ convertCanTypeNameToMVarId nameToId canType =
                 )
 
 
-{-| Returns, for every distinct custom type found anywhere in `nodes`, the ctor
-shapes of all its constructors, including ones the program never builds, in
-declaration order. The table is keyed by layout, as `Mono.LayoutMap` describes.
+{-| Returns, for every distinct custom type found anywhere in `nodes` or in
+`roots`, and every custom type their constructors' fields hold, transitively,
+the ctor shapes of all its constructors, including ones the program never
+builds, in declaration order. The table is keyed by layout, as
+`Mono.LayoutMap` describes.
 
-A custom type whose declaration is not in `globalTypeEnv` crashes the compiler.
+`roots` are types the program hands to the runtime that no node need mention in
+full: the payload types of its ports and the type of its host flags.
+
+A custom type found in `nodes` or `roots` whose declaration is not in
+`globalTypeEnv` crashes the compiler. One reached only through a constructor
+field is left out instead.
 
 -}
 computeCtorShapesForGraph :
     TypeEnv.GlobalTypeEnv
+    -> List Mono.MonoType
     -> Array (Maybe Mono.MonoNode)
     -> Mono.LayoutMap (List Mono.CtorShape)
-computeCtorShapesForGraph globalTypeEnv nodes =
+computeCtorShapesForGraph globalTypeEnv roots nodes =
     let
         customTypes =
-            collectAllCustomTypes nodes
+            List.foldl collectCustomTypesFromMonoType (collectAllCustomTypes nodes) roots
 
-        processCustomType monoType ( canonical, typeName, monoArgs ) acc =
-            case lookupUnion globalTypeEnv canonical typeName of
+        shapesFor ( canonical, typeName, monoArgs ) =
+            lookupUnion globalTypeEnv canonical typeName
+                |> Maybe.map
+                    (\(Can.Union unionData) ->
+                        Tuple.first (buildCompleteCtorShapes canonical (State.initMVarEnv TypeIds.firstMVarId Dict.empty) unionData.vars monoArgs unionData.alts)
+                    )
+
+        processCustomType monoType customType ( acc, fieldTypes ) =
+            case shapesFor customType of
                 Nothing ->
-                    System.Crash.crash
-                        ("Missing union for ctor shape: "
-                            ++ ModuleName.toComparableCanonical canonical
-                            ++ "."
-                            ++ typeName
-                        )
+                    case customType of
+                        ( canonical, typeName, _ ) ->
+                            System.Crash.crash
+                                ("Missing union for ctor shape: "
+                                    ++ ModuleName.toComparableCanonical canonical
+                                    ++ "."
+                                    ++ typeName
+                                )
 
-                Just (Can.Union unionData) ->
-                    let
-                        ( completeCtors, _ ) =
-                            buildCompleteCtorShapes canonical (State.initMVarEnv TypeIds.firstMVarId Dict.empty) unionData.vars monoArgs unionData.alts
-                    in
-                    Mono.layoutMapInsert monoType completeCtors acc
+                Just completeCtors ->
+                    ( Mono.layoutMapInsert monoType completeCtors acc
+                    , List.concatMap .fieldTypes completeCtors ++ fieldTypes
+                    )
+
+        ( direct, directFieldTypes ) =
+            Mono.layoutMapFoldl processCustomType
+                ( Mono.layoutMapEmpty, [] )
+                customTypes
     in
-    Mono.layoutMapFoldl processCustomType
-        Mono.layoutMapEmpty
-        customTypes
+    closeOverFields shapesFor directFieldTypes direct
+
+
+{-| Returns `acc` with the shapes of every custom type held by the types in
+`pending`, and by those types' constructor fields, transitively, that `acc`
+does not hold yet. `shapesFor` gives a type's shapes, and a type it has none
+for is left out.
+-}
+closeOverFields : (CustomType -> Maybe (List Mono.CtorShape)) -> List Mono.MonoType -> Mono.LayoutMap (List Mono.CtorShape) -> Mono.LayoutMap (List Mono.CtorShape)
+closeOverFields shapesFor pending acc =
+    case pending of
+        [] ->
+            acc
+
+        t :: rest ->
+            let
+                found =
+                    collectCustomTypesFromMonoType t Mono.layoutMapEmpty
+
+                ( acc1, newFieldTypes ) =
+                    Mono.layoutMapFoldl
+                        (\monoType customType ( a, more ) ->
+                            if Mono.layoutMapMember monoType a then
+                                ( a, more )
+
+                            else
+                                case shapesFor customType of
+                                    Just completeCtors ->
+                                        ( Mono.layoutMapInsert monoType completeCtors a
+                                        , List.concatMap .fieldTypes completeCtors ++ more
+                                        )
+
+                                    Nothing ->
+                                        ( a, more )
+                        )
+                        ( acc, [] )
+                        found
+            in
+            closeOverFields shapesFor (newFieldTypes ++ rest) acc1
 
 
 {-| Returns the ctor shapes of the custom type `monoType` computed from its

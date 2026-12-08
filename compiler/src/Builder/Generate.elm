@@ -978,7 +978,7 @@ monoPipelineFrom ecoConfig stats globalTypeEnv assigned =
                         |> Task.andThen validateStageArityLimit
                         |> Task.andThen
                             (\g ->
-                                case Steps.checkDynamic g of
+                                case Steps.checkDynamic g |> Result.andThen Steps.checkPortTypes of
                                     Ok g1 ->
                                         Task.succeed g1
 
@@ -1275,8 +1275,6 @@ renderPreLiftReport m =
         ++ String.fromInt m.liftable
         ++ " declined.cycle="
         ++ String.fromInt m.declinedCycle
-        ++ " declined.port="
-        ++ String.fromInt m.declinedPort
         ++ " declined.tailDef="
         ++ String.fromInt m.declinedTailDef
         ++ " declined.varCycle="

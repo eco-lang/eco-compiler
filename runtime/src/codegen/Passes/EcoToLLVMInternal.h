@@ -1839,6 +1839,11 @@ void createGlobalRootInitFunction(
     mlir::ModuleOp module,
     EcoRuntime &runtime);
 
+// Adds the constant `__eco_program_info = { &__eco_type_graph (or null), flagsType, 0 }`, with external linkage,
+// at the end of the module (struct EcoProgramInfo, embed/eco_embed.cpp): what an embedding host needs before the
+// program starts (plans/native-port-values.md, "Flags"). `flagsType` is 0xFFFFFFFF for no host flags.
+void createProgramInfo(mlir::ModuleOp module, uint32_t flagsType);
+
 // Declares the runtime function `eco_caf_promote`, gc-leaf, at the end of
 // `module`, unless the module already has it.
 void declareCafPromote(mlir::ModuleOp module, mlir::Location loc);

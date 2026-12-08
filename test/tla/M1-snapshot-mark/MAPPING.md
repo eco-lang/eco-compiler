@@ -304,6 +304,9 @@ AUDIT.md entry quoting the new hash prefix (`test/tla/README.md`, "The canary").
 | census | `runtime/src/allocator/P1Census.cpp` | `-` |
 | census | `runtime/src/allocator/PermanentSpace.cpp` | `-` |
 | census | `runtime/src/allocator/PermanentSpace.hpp` | `-` |
+| census | `runtime/src/allocator/SnapshotSpace.cpp` | `-` |
+| census | `runtime/src/allocator/SnapshotSpace.hpp` | `-` |
+| census | `runtime/src/allocator/TypeGraph.cpp` | `-` |
 | census | `runtime/src/allocator/RootSet.hpp` | `-` |
 | census | `runtime/src/allocator/RuntimeExports.cpp` | `-` |
 | grep | `-` | `H1` |

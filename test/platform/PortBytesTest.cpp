@@ -10,6 +10,8 @@
 #include "../../runtime/src/allocator/HeapHelpers.hpp"
 #include "../../runtime/src/platform/PortRuntime.hpp"
 
+#include <eco/eco_embed.h>
+
 #include <atomic>
 #include <condition_variable>
 #include <csignal>
@@ -137,37 +139,6 @@ void testNoCollectBytesSurvive() {
     }
 }
 
-// ---- Owned bytes ----------------------------------------------------------------------------------------------
-
-void testOwnedBytes() {
-    const uint8_t src[5] = {1, 2, 3, 4, 5};
-    const eco_borrowed_bytes borrowed{src, 5};
-    eco_owned_bytes* o = eco_borrowed_retain(&borrowed);
-    TEST_ASSERT(o != nullptr);
-    TEST_ASSERT(eco_owned_size(o) == 5 && std::memcmp(eco_owned_data(o), src, 5) == 0);
-    TEST_ASSERT(eco_owned_data(o) != src);
-
-    // Many threads add and drop references; the copy lives until the last drop.
-    std::vector<std::thread> threads;
-    for (int t = 0; t < 8; ++t) {
-        threads.emplace_back([o] {
-            for (int i = 0; i < 100000; ++i) {
-                eco_owned_ref(o);
-                eco_owned_unref(o);
-            }
-        });
-    }
-    for (auto& t : threads) t.join();
-    TEST_ASSERT(eco_owned_data(o)[4] == 5);
-    eco_owned_unref(o);
-
-    const eco_borrowed_bytes empty{nullptr, 0};
-    eco_owned_bytes* e = eco_borrowed_retain(&empty);
-    TEST_ASSERT(e != nullptr && eco_owned_size(e) == 0 && eco_owned_data(e) == nullptr);
-    eco_owned_unref(e);
-    TEST_ASSERT(eco_borrowed_data(&empty) == nullptr && eco_borrowed_size(&empty) == 0);
-}
-
 // ---- Port handles -----------------------------------------------------------------------------------------------
 
 size_t neverFill(uint8_t*, size_t, void* user) {
@@ -188,7 +159,11 @@ void testHandles() {
     bool called = false;
     TEST_ASSERT(eco_port_emit(p, 8, neverFill, &called) == Elm::Platform::kEmitNotAPort);
     TEST_ASSERT(!called);
-    TEST_ASSERT(eco_port_send_json(p, "1") == 1);
+    TEST_ASSERT(eco_port_send_value(p, nullptr) == 1);
+    TEST_ASSERT(eco_port_type(p) == ECO_TYPE_NONE);
+    eco_builder* b = eco_builder_for_port(p);
+    TEST_ASSERT(b != nullptr && eco_builder_status(b) == ECO_BUILD_NOT_A_PORT);
+    TEST_ASSERT(eco_port_send_builder(p, b) == 1);
     const uint8_t one = 1;
     TEST_ASSERT(eco_port_send_buffer(p, &one, 1, nullptr, nullptr) == 1);
     TEST_ASSERT(eco_port_emit(p, size_t{1} << 33, neverFill, &called) == Elm::Platform::kEmitNotAPort);
@@ -210,10 +185,10 @@ struct SelfRemover {
     eco_port* port;
 };
 
-void removeSelf(const eco_borrowed_bytes*, void* user) {
+void removeSelf(const eco_value*, void* user) {
     calls.fetch_add(1);
     SelfRemover* self = static_cast<SelfRemover*>(user);
-    TEST_ASSERT(eco_port_unsubscribe_borrowed(self->port, removeSelf, user) == 0);
+    TEST_ASSERT(eco_port_unsubscribe_value(self->port, removeSelf, user) == 0);
     // Still inside the call: the subscription is gone, but its destroy waits for the call to return.
     TEST_ASSERT(destroyed.load() == 0);
 }
@@ -226,12 +201,12 @@ void testDestroyAfterOwnCall() {
     PortRuntime& rt = PortRuntime::instance();
     eco_port* p = eco_port_get("port-bytes-test/self");
     SelfRemover self{p};
-    TEST_ASSERT(eco_port_subscribe_borrowed(p, removeSelf, &self, countDestroy) == 0);
-    const uint8_t data[3] = {7, 8, 9};
-    rt.deliverOutgoingBytes(p, data, 3);
+    TEST_ASSERT(eco_port_subscribe_value(p, removeSelf, &self, countDestroy) == 0);
+    const HPointer payload = Elm::alloc::unit();
+    rt.deliverOutgoing(p, payload);
     TEST_ASSERT(calls.load() == 1);
     TEST_ASSERT(destroyed.load() == 1);
-    rt.deliverOutgoingBytes(p, data, 3);
+    rt.deliverOutgoing(p, payload);
     TEST_ASSERT(calls.load() == 1);
     TEST_ASSERT(destroyed.load() == 1);
 }
@@ -241,8 +216,8 @@ std::condition_variable latchCv;
 bool entered = false;
 bool released = false;
 
-void blockingSubscriber(const eco_borrowed_bytes* bytes, void*) {
-    TEST_ASSERT(eco_borrowed_size(bytes) == 2 && eco_borrowed_data(bytes)[1] == 6);
+void blockingSubscriber(const eco_value* payload, void*) {
+    TEST_ASSERT(payload != nullptr && eco_value_status(payload) == ECO_VALUE_OK);
     std::unique_lock<std::mutex> lock(latchMutex);
     entered = true;
     latchCv.notify_all();
@@ -256,17 +231,17 @@ void testDestroyWaitsForCallOnAnotherThread() {
     entered = false;
     released = false;
     eco_port* p = eco_port_get("port-bytes-test/cross");
-    TEST_ASSERT(eco_port_subscribe_borrowed(p, blockingSubscriber, nullptr, countDestroy) == 0);
+    TEST_ASSERT(eco_port_subscribe_value(p, blockingSubscriber, nullptr, countDestroy) == 0);
     std::thread deliverer([p] {
-        // This thread delivers as the eco thread would; it needs no heap for that.
-        const uint8_t data[2] = {5, 6};
-        PortRuntime::instance().deliverOutgoingBytes(p, data, 2);
+        // This thread delivers as the eco thread would; a constant payload needs no heap for that.
+        const HPointer payload = Elm::alloc::unit();
+        PortRuntime::instance().deliverOutgoing(p, payload);
     });
     {
         std::unique_lock<std::mutex> lock(latchMutex);
         latchCv.wait(lock, [] { return entered; });
     }
-    TEST_ASSERT(eco_port_unsubscribe_borrowed(p, blockingSubscriber, nullptr) == 0);
+    TEST_ASSERT(eco_port_unsubscribe_value(p, blockingSubscriber, nullptr) == 0);
     TEST_ASSERT(destroyed.load() == 0);
     {
         std::lock_guard<std::mutex> lock(latchMutex);
@@ -281,8 +256,8 @@ void testDestroyWaitsForCallOnAnotherThread() {
 void testFailedSubscribeKeepsUser() {
     initAllocator();
     destroyed = 0;
-    TEST_ASSERT(eco_port_subscribe_borrowed(nullptr, blockingSubscriber, nullptr, countDestroy) == 1);
-    TEST_ASSERT(eco_port_subscribe_borrowed(eco_port_get("port-bytes-test/x"), nullptr, nullptr, countDestroy) == 1);
+    TEST_ASSERT(eco_port_subscribe_value(nullptr, blockingSubscriber, nullptr, countDestroy) == 1);
+    TEST_ASSERT(eco_port_subscribe_value(eco_port_get("port-bytes-test/x"), nullptr, nullptr, countDestroy) == 1);
     TEST_ASSERT(destroyed.load() == 0);
 }
 
@@ -315,7 +290,6 @@ void registerPortBytesTests(IsolatedTestRunner::IsolatedTestCaseSuite& suite) {
     suite.add(Testing::TestCase("port-bytes/no-collect-bytes-forms", testNoCollectBytesForms));
     suite.add(Testing::TestCase("port-bytes/no-collect-bytes-fails-when-full", testNoCollectBytesFailsWhenFull));
     suite.add(Testing::TestCase("port-bytes/no-collect-bytes-survive", testNoCollectBytesSurvive));
-    suite.add(Testing::TestCase("port-bytes/owned-bytes", testOwnedBytes));
     suite.add(Testing::TestCase("port-bytes/handles", testHandles));
     suite.add(Testing::TestCase("port-bytes/destroy-after-own-call", testDestroyAfterOwnCall));
     suite.add(Testing::TestCase("port-bytes/destroy-waits-for-call-on-another-thread",

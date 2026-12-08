@@ -11,7 +11,7 @@ A spec is one node of a `MonoGraph`, numbered by its position in the node
 array. When the pass finds a group of equal `MonoDefine` specs, it keeps the one
 with the smallest number, the canonical spec, and removes the others, the
 victims, by setting their node to `Nothing`. References to a victim written as
-`MonoVarGlobal` in expressions, and the graph's port decoders, flags decoder and
+`MonoVarGlobal` in expressions, and the graph's flags init (`flagsDecoder`) and
 `main`, are redirected to the canonical spec.
 
 The fixtures are small graphs built by hand with `mkGraph`. Most of their specs
@@ -27,9 +27,9 @@ The tests establish:
   - On `testGraph`, after `run`: the stats report one group, one removed spec
     and one rewritten reference; the node array still has four entries; spec 2
     is `Nothing`; spec 0 is still a `MonoDefine`; the closure in spec 3 now
-    refers to spec 0; and the port's `decoderSpecId` is `Just 0`. Because the
-    count of rewritten references is one, the port's decoder field is not
-    counted in it.
+    refers to spec 0; the graph's `flagsDecoder` is `Just 0`; and the port is
+    unchanged. Because the count of rewritten references is one, the
+    `flagsDecoder` field is not counted in it.
   - On `distinctGraph`, two thunks with different literals, no group is found
     and nothing is removed.
   - On `typeSplitGraph`, two specs with the same body but different declared
@@ -39,7 +39,7 @@ The tests establish:
   - On `cascadeGraph`, the stats report two groups, two removed specs and at
     least two rounds, and specs 1 and 3 are `Nothing`.
 
-Among what is not tested: the redirection of `flagsDecoder` and `main`;
+Among what is not tested: the redirection of `main`;
 references inside closure captures, `let`s, `case`s and other expression forms
 besides a call inside a closure body and, in the cascade test, a reference that
 is a whole definition body; a group of more than two equal specs; bodies that
@@ -65,7 +65,7 @@ import Test exposing (Test)
 suite : Test
 suite =
     Test.describe "CafDedupe"
-        [ Test.test "identical thunks merge onto the lowest specId; refs and ports remap" <|
+        [ Test.test "identical thunks merge onto the lowest specId; refs and the flags init remap" <|
             \_ ->
                 let
                     ( Mono.MonoGraph g1, stats ) =
@@ -75,8 +75,8 @@ suite =
                     [ \_ -> Expect.equal 1 stats.groups
                     , \_ -> Expect.equal 1 stats.removed
 
-                    -- Only the reference inside spec 3 is counted; the port's
-                    -- decoder is a field of the graph, not an expression.
+                    -- Only the reference inside spec 3 is counted; the flags
+                    -- init is a field of the graph, not an expression.
                     , \_ -> Expect.equal 1 stats.refsRewritten
                     , \_ ->
                         Expect.equal 4 (Array.length g1.nodes)
@@ -101,9 +101,8 @@ suite =
 
                             _ ->
                                 Expect.fail "expected node 3 arg remapped to MonoVarGlobal 0"
-                    , \_ ->
-                        Expect.equal [ Just 0 ]
-                            (List.map .decoderSpecId g1.ports)
+                    , \_ -> Expect.equal (Just 0) g1.flagsDecoder
+                    , \_ -> Expect.equal [ testPort ] g1.ports
                     ]
                     ()
         , Test.test "different bodies do not merge" <|
@@ -267,7 +266,7 @@ mkGraph nodes ports =
         , specValueUsed = BitSet.empty
         , ports = ports
         , flagsDecoder = Nothing
-        , flagsSchema = ""
+        , flagsType = Nothing
         , lssMemberOrigins = Dict.empty
         , lssMemberKinds = Dict.empty
         , lssBlockedMembers = Dict.empty
@@ -278,18 +277,29 @@ mkGraph nodes ports =
 
 {-| A graph of four specs and one port. Specs 0 and 2 are equal thunks, spec 1
 is a thunk with a different literal, and spec 3 is a closure whose body refers
-to spec 2. The port is incoming and its decoder is spec 2. The dedupe pass is
-expected to make spec 0 canonical and spec 2 its victim.
+to spec 2. The flags init is spec 2. The dedupe pass is expected to make spec 0
+canonical and spec 2 its victim.
 -}
 testGraph : Mono.MonoGraph
 testGraph =
-    mkGraph
-        [ Just (thunkNode "ab")
-        , Just (thunkNode "cd")
-        , Just (thunkNode "ab")
-        , Just (consumerNode 2)
-        ]
-        [ { name = "p", key = "p", incoming = True, decoderSpecId = Just 2, bytes = False, schema = "" } ]
+    case
+        mkGraph
+            [ Just (thunkNode "ab")
+            , Just (thunkNode "cd")
+            , Just (thunkNode "ab")
+            , Just (consumerNode 2)
+            ]
+            [ testPort ]
+    of
+        Mono.MonoGraph g ->
+            Mono.MonoGraph { g | flagsDecoder = Just 2 }
+
+
+{-| The incoming port of `testGraph`, which names no spec.
+-}
+testPort : Mono.PortRegistration
+testPort =
+    { name = "p", key = "p", incoming = True, payloadType = Mono.MString }
 
 
 {-| A graph of two thunks with different literals, which the pass must not

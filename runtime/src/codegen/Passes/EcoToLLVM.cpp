@@ -334,20 +334,14 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
             }
         }
 
-        // The program's flags descriptor (`eco.flags_schema` on @main, PORT_009) becomes the NUL-terminated
-        // constant `__eco_flags_schema`, which `eco_app_start` checks a host's flags against before it starts
-        // the program. External, so that the embedding code's weak declaration finds it.
+        // The program's host flags type (`eco.flags_type` on @main, PORT_007), read before Stage 0 erases @main
+        // and emitted with the type graph as `__eco_program_info` (createProgramInfo).
+        bool hasMain = false;
+        uint32_t programFlagsType = 0xFFFFFFFFu;
         if (auto mainFn = module.lookupSymbol<func::FuncOp>("main")) {
-            if (auto schema = mainFn->getAttrOfType<StringAttr>("eco.flags_schema")) {
-                OpBuilder gb(ctx);
-                gb.setInsertionPointToStart(module.getBody());
-                std::string text = schema.getValue().str();
-                text.push_back('\0');
-                auto arrayTy = LLVM::LLVMArrayType::get(IntegerType::get(ctx, 8), text.size());
-                LLVM::GlobalOp::create(gb, mainFn.getLoc(), arrayTy, /*isConstant=*/true,
-                                          LLVM::Linkage::External, "__eco_flags_schema",
-                                          gb.getStringAttr(text));
-            }
+            hasMain = true;
+            if (auto ft = mainFn->getAttrOfType<IntegerAttr>("eco.flags_type"))
+                programFlagsType = static_cast<uint32_t>(ft.getValue().getZExtValue());
         }
 
         // lowerAllocGroups walks the func::FuncOps, so it must run before Stage 0 erases them. Allocations not
@@ -779,6 +773,7 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
         ecoStageReport("4. GC-strategy + shadow-root walks");
 
         createGlobalRootInitFunction(module, runtime);
+        if (hasMain) createProgramInfo(module, programFlagsType);
 
         // Erases every external llvm.func that no op refers to. Pre-materialization declared every runtime
         // function, and this leaves only those that are used.

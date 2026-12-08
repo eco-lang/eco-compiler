@@ -5,8 +5,9 @@
 # test/embed/{BytesEchoService,ValuesService,JsonFlagsService}.elm both for the JS backend and as
 # addons, and runs every embed_host.js scenario against both builds: flags, every port payload
 # kind including Bytes (PORT_008), rejected sends, unsubscribe, a leak soak, and app.stop(); the
-# two transcripts must be identical. Last, builds and runs the C++ embedding example,
-# examples/cpp-ports.
+# two transcripts must be identical. Then the native-only payload types (Char, custom types, Dict, Set,
+# Dynamic, nested Bytes), addon only, with native_values_host.js. Last, builds and runs the C++
+# embedding examples, examples/cpp-ports.
 #
 #   usage: run-node-addon-tests.sh <repo-root> <build-dir> [node]
 #
@@ -66,6 +67,22 @@ for P in BytesEchoService ValuesService JsonFlagsService; do
         || { tail -20 "$OUT/$P-lower.log"; echo "node-addon: FAILED to lower $P"; exit 1; }
 done
 
+# The native-only payload types (plans/native-port-values.md, decision 10): an addon only, since the JS
+# backend rejects them. test/eco-system's elm.json, for eco/system's Dynamic and elm/bytes.
+echo "node-addon: compiling NativeValuesService (addon only)"
+mkdir -p "$OUT/native/src"
+cp "$ROOT/test/eco-system/elm.json" "$OUT/native/elm.json"
+cp "$ROOT/test/embed/NativeValuesService.elm" "$OUT/native/src/NativeValuesService.elm"
+( cd "$OUT/native" \
+  && { ulimit -s unlimited 2>/dev/null || ulimit -s "$(ulimit -H -s)" 2>/dev/null || true; } \
+  && s=$(ulimit -s) && k=500000 \
+  && { [ "$s" = unlimited ] || [ $((s / 10 * 9)) -ge $k ] || k=$((s / 10 * 9)); } \
+  && "$NODE" --stack-size=$k "$ROOT/compiler/bin/index.js" make src/NativeValuesService.elm \
+       --local-package eco/system="$ROOT/system-kernel-cpp" --output="$OUT/NativeValuesService.mlir" ) > "$OUT/NativeValuesService.log" 2>&1 \
+    || { cat "$OUT/NativeValuesService.log"; echo "node-addon: FAILED to compile NativeValuesService"; exit 1; }
+"$BOOT" "$OUT/NativeValuesService.mlir" -o "$OUT/NativeValuesService.node" > "$OUT/NativeValuesService-lower.log" 2>&1 \
+    || { tail -20 "$OUT/NativeValuesService-lower.log"; echo "node-addon: FAILED to lower NativeValuesService"; exit 1; }
+
 failed=0
 run() {   # run <name> <command...>: passes when the command exits 0 within 20 s
     name=$1; shift
@@ -102,6 +119,7 @@ while read -r P SC; do
     fi
 done < "$OUT/parity/scenarios"
 grep -h '^DIVERGENCE' "$OUT"/parity/t/*.err | sort -u | sed 's/^/node-addon: /'
+run native-values "$NODE" "$ROOT/test/embed/native_values_host.js" "$OUT/NativeValuesService.js"
 run stop-promise "$NODE" "$ROOT/test/embed/lifecycle_host.js" "$OUT/elm.js" stop-promise
 run send-after-stop "$NODE" "$ROOT/test/embed/lifecycle_host.js" "$OUT/elm.js" send-after-stop
 
@@ -156,6 +174,58 @@ if ( cd "$EX/proj" \
     fi
 else
     echo "FAIL node-addon/cpp-ports-example (build)"; tail -20 "$EX/build.log" | sed 's/^/    /'
+    failed=$((failed + 1))
+fi
+
+# The worked examples of plans/native-port-values.md (Appendix A, Orders; Appendix B, Vault), from the same
+# project: each program built as its own .so and its host against runtime/include, as the Makefile does.
+build_example() {   # build_example <Program> <host.cpp> <exe>: 0 when both build
+    ( cd "$EX/proj" \
+      && { ulimit -s unlimited 2>/dev/null || ulimit -s "$(ulimit -H -s)" 2>/dev/null || true; } \
+      && s=$(ulimit -s) && k=500000 \
+      && { [ "$s" = unlimited ] || [ $((s / 10 * 9)) -ge $k ] || k=$((s / 10 * 9)); } \
+      && "$NODE" --stack-size=$k "$ROOT/compiler/bin/index.js" make "src/$1.elm" --output="$EX/$1.mlir" ) \
+        > "$EX/$3-build.log" 2>&1 \
+    && "$BOOT" "$EX/$1.mlir" -o "$EX/lib$3.so" >> "$EX/$3-build.log" 2>&1 \
+    && "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$ROOT/runtime/include" \
+         "$ROOT/examples/cpp-ports/$2" -L"$EX" -l:"lib$3.so" -lm -Wl,-rpath,"$EX" -o "$EX/$3" >> "$EX/$3-build.log" 2>&1
+}
+
+# Orders: four orders out as records, four Verdicts (a custom type) back; one is accepted.
+if build_example Orders orders.cpp orders; then
+    if timeout 60 "$EX/orders" > "$EX/orders.out" 2> "$EX/orders.err" \
+       && [ "$(cat "$EX/orders.out")" = "host: 1 accepted" ] \
+       && [ "$(grep -c '^verdict: ' "$EX/orders.err")" = 4 ] \
+       && grep -q '^verdict: Rejected 2 (OutOfStock "pear")$' "$EX/orders.err" \
+       && grep -q '^verdict: Held 4 \["coupon VIP10 needs approval"\]$' "$EX/orders.err"; then
+        echo "PASS node-addon/cpp-orders-example"
+    else
+        echo "FAIL node-addon/cpp-orders-example"; sed 's/^/    /' "$EX/orders.out" "$EX/orders.err"
+        failed=$((failed + 1))
+    fi
+else
+    echo "FAIL node-addon/cpp-orders-example (build)"; tail -20 "$EX/orders-build.log" | sed 's/^/    /'
+    failed=$((failed + 1))
+fi
+
+# Vault: notes.txt read by a worker thread, sealed (XOR 0x5A) inside the callback, written back by another.
+if build_example Vault vault.cpp vault; then
+    mkdir -p "$EX/vault-run"
+    head -c 100000 /dev/urandom > "$EX/vault-run/notes.txt"
+    if ( cd "$EX/vault-run" && timeout 60 "$EX/vault" > "$EX/vault.out" 2> "$EX/vault.err" ) \
+       && "$NODE" -e '
+            const fs = require("fs");
+            const a = fs.readFileSync(process.argv[1]), b = fs.readFileSync(process.argv[2]);
+            if (a.length !== b.length) process.exit(1);
+            for (let i = 0; i < a.length; i++) if ((a[i] ^ 0x5a) !== b[i]) process.exit(1);
+          ' "$EX/vault-run/notes.txt" "$EX/vault-run/notes.txt.sealed"; then
+        echo "PASS node-addon/cpp-vault-example"
+    else
+        echo "FAIL node-addon/cpp-vault-example"; sed 's/^/    /' "$EX/vault.out" "$EX/vault.err"
+        failed=$((failed + 1))
+    fi
+else
+    echo "FAIL node-addon/cpp-vault-example (build)"; tail -20 "$EX/vault-build.log" | sed 's/^/    /'
     failed=$((failed + 1))
 fi
 

@@ -29,11 +29,13 @@
 #include "../platform/PlatformRuntime.hpp"
 #include "../platform/PortRuntime.hpp"
 #include "../platform/Scheduler.hpp"
+#include "../allocator/SnapshotSpace.hpp"
+#include "../allocator/TypeGraph.hpp"
+#include "EcoValue.hpp"
 
 // The C constants of eco/eco_embed.h and the runtime's enums are one set of numbers.
-static_assert(ECO_PORT_UNREGISTERED == Elm::Platform::kPortUnregistered && ECO_PORT_IN_JSON == Elm::Platform::kPortInJson &&
-              ECO_PORT_IN_BYTES == Elm::Platform::kPortInBytes && ECO_PORT_OUT_JSON == Elm::Platform::kPortOutJson &&
-              ECO_PORT_OUT_BYTES == Elm::Platform::kPortOutBytes);
+static_assert(ECO_PORT_UNREGISTERED == Elm::Platform::kPortUnregistered && ECO_PORT_IN == Elm::Platform::kPortIn &&
+              ECO_PORT_OUT == Elm::Platform::kPortOut);
 static_assert(ECO_EMIT_QUEUED == Elm::Platform::kEmitQueued && ECO_EMIT_NOT_A_PORT == Elm::Platform::kEmitNotAPort &&
               ECO_EMIT_CANCELLED == Elm::Platform::kEmitCancelled && ECO_EMIT_OVERRUN == Elm::Platform::kEmitOverrun &&
               ECO_EMIT_NESTED == Elm::Platform::kEmitNested && ECO_EMIT_NO_MEMORY == Elm::Platform::kEmitNoMemory);
@@ -66,24 +68,23 @@ static constexpr size_t ECO_EMBED_STACK_SIZE = 64ULL * 1024 * 1024;
 // on whatever thread calls it, and releases it.
 static std::atomic<Elm::Platform::HoldToken> g_lifetime{Elm::Platform::kNoHold};
 
-// Checks JSON text against a payload descriptor without the Elm heap (JsonExports.cpp, PORT_009).
-extern "C" int eco_json_check_payload(const char* schema, const char* json, char** problem);
+// What lowering bakes into every program (EcoToLLVM createProgramInfo, plans/native-port-values.md "Flags"): its
+// type graph and its host flags type, known before the eco thread exists, so that a host can build and check flags
+// before it starts the program. This file is linked only with AOT programs, as its reference to `eco_main` shows.
+struct EcoProgramInfo {
+    const Elm::EcoTypeGraph* graph;
+    uint32_t flags_type;
+    uint32_t reserved;
+};
+extern "C" const EcoProgramInfo __eco_program_info;
 
-// The flags descriptor lowering bakes into the program from @main's `eco.flags_schema` (EcoToLLVM, PORT_009).
-// Weak, so a program without flags, or an older one, leaves its address null.
-#if !defined(_WIN32)
-extern "C" __attribute__((weak)) const char __eco_flags_schema[];
-#endif
-
-// Returns the program's flags descriptor, or null when it has none (or on Windows, where the weak
-// declaration is not available).
-static const char* flagsSchema() {
-#if !defined(_WIN32)
-    return __eco_flags_schema != nullptr ? __eco_flags_schema : nullptr;
-#else
-    return nullptr;
-#endif
+// Makes the program's type graph the registered one, so the type and builder functions work before start. Run at
+// load time; `__eco_init_globals` registers the same graph again later, which changes nothing.
+static bool ensureGraph() {
+    if (__eco_program_info.graph && Elm::tg::graph() == nullptr) Elm::tg::setGraph(__eco_program_info.graph);
+    return true;
 }
+[[maybe_unused]] static const bool g_graphAtLoad = ensureGraph();
 
 extern "C" {
 // Initializes the program's global values. Generated with the program only when it needs it, so it is
@@ -150,8 +151,8 @@ struct EmbedState {
     int argc = 0;
     char** argv = nullptr;
 
-    std::string flagsJson;
-    bool hasFlags = false;  // Whether the host gave flags; `flagsJson` is empty and unused otherwise.
+    // The flags the host gave, one reference, or null for none.
+    Elm::snapshot::Snapshot* flags = nullptr;
 
     // The hook set by `eco_set_idle_hook`, or null for none.
     void (*idleHook)(int busy, void* user) = nullptr;
@@ -227,9 +228,7 @@ void* ecoEmbedThread(void* /*arg*/) {
     // The first uses of PlatformRuntime and Scheduler, so they are constructed on this thread.
     auto& platform = Elm::Platform::PlatformRuntime::instance();
     platform.setReadyHook(readyHookTrampoline, nullptr);
-    if (s.hasFlags) {
-        platform.setPendingFlagsJson(s.flagsJson);
-    }
+    platform.setPendingFlags(s.flags);
 
     // Taken before eco_main, so the event loop cannot find itself without work and return before the host
     // has had a chance to send anything.
@@ -254,25 +253,37 @@ void* ecoEmbedThread(void* /*arg*/) {
 
 }  // namespace
 
+// Returns why `given` (null for none) cannot be the program's flags, or an empty string if it can: the table of
+// plans/native-port-values.md, "Flags".
+static std::string checkFlags(const Elm::snapshot::Snapshot* given) {
+    const uint32_t t = __eco_program_info.flags_type;
+    if (t == ECO_TYPE_NONE) return {};   // no host flags: anything is ignored
+    const int kind = Elm::embedapi::typeKind(t);
+    if (kind == ECO_UNIT) return {};
+    if (given == nullptr) {
+        if (kind == ECO_MAYBE || kind == ECO_JSON) return {};
+        return "Expecting " + Elm::embedapi::typePrint(t) + ", but no flags were given";
+    }
+    if (given->graph != __eco_program_info.graph || given->root.type != t)
+        return "Expecting " + Elm::embedapi::typePrint(t) + ", not " + Elm::embedapi::typePrint(given->root.type);
+    return {};
+}
+
 // ---- C ABI ----
 
 extern "C" {
 
-int eco_app_start(int argc, char** argv, const char* flags_json) {
+int eco_app_start(int argc, char** argv, const eco_owned_value* flags) {
     auto& s = state();
 
     if (s.started.load()) return ECO_APP_ERR_ALREADY_STARTED;
-    // Before anything starts, so that a host can call again with other flags (PORT_009). Absent flags
-    // reach the decoder as `null`.
-    if (const char* schema = flagsSchema()) {
-        char* problem = nullptr;
-        if (!eco_json_check_payload(schema, flags_json ? flags_json : "null", &problem)) {
-            Elm::Platform::PortRuntime::lastError() =
-                std::string("Problem with the flags given to your Elm program on initialization.\n\n") +
-                (problem ? problem : "");
-            std::free(problem);
-            return ECO_APP_ERR_BAD_FLAGS;
-        }
+    // Checked before anything starts, so that a host can call again with other flags (PORT_007).
+    ensureGraph();
+    auto* given = reinterpret_cast<Elm::snapshot::Snapshot*>(const_cast<eco_owned_value*>(flags));
+    if (std::string why = checkFlags(given); !why.empty()) {
+        Elm::Platform::PortRuntime::lastError() =
+            "Problem with the flags given to your Elm program on initialization.\n\n" + why;
+        return ECO_APP_ERR_BAD_FLAGS;
     }
 
     bool expected = false;
@@ -284,9 +295,9 @@ int eco_app_start(int argc, char** argv, const char* flags_json) {
     s.argv = argv;
 
     // Recorded, not applied: applying them here would construct PlatformRuntime on the host thread.
-    if (flags_json != nullptr) {
-        s.flagsJson = flags_json;
-        s.hasFlags = true;
+    if (given) {
+        Elm::snapshot::ref(given);
+        s.flags = given;
     }
 
 #if defined(_WIN32)
@@ -374,154 +385,25 @@ void eco_set_idle_hook(void (*cb)(int busy, void* user), void* user) {
 
 // ---- Ports -----------------------------------------------------------------
 //
-// The port functions are also defined, weak, in platform/PortRuntime.cpp, whose comment says why both
-// copies exist. These strong copies are the ones a shared-library link can export, because this library's
-// symbols are not hidden there and EcoRuntimeStatic's are. They are left out on Windows, where the
-// PortRuntime.cpp copies are not weak and two definitions would clash.
+// The port functions' strong copies (PortRuntime.cpp defines the weak ones; eco_port_api.inc says why both exist).
+// Left out on Windows, where the PortRuntime.cpp copies are not weak and two definitions would clash.
 #if !defined(_WIN32)
 
-int eco_port_send(const char* port, const char* json_utf8) {
-    using Elm::Platform::PortRuntime;
-    switch (PortRuntime::instance().sendIncoming(port, json_utf8)) {
-        case PortRuntime::SendResult::Queued: return 0;
-        case PortRuntime::SendResult::Rejected: return 2;
-        default: return 1;
-    }
-}
-
-const char* eco_last_error(void) {
-    return Elm::Platform::PortRuntime::lastError().c_str();
-}
-
-int eco_port_subscribe(const char* port, eco_port_callback cb, void* user) {
-    return Elm::Platform::PortRuntime::instance().subscribeOutgoing(port, cb,
-                                                                    user)
-               ? 0
-               : 1;
-}
-
-int eco_port_unsubscribe(const char* port, eco_port_callback cb, void* user) {
-    return Elm::Platform::PortRuntime::instance().unsubscribeOutgoing(port, cb,
-                                                                      user)
-               ? 0
-               : 1;
-}
-
-int eco_port_count(void) {
-    return Elm::Platform::PortRuntime::instance().portCount();
-}
-
-const char* eco_port_name(int i) {
-    return Elm::Platform::PortRuntime::instance().portName(i);
-}
-
-int eco_port_is_incoming(const char* port) {
-    return Elm::Platform::PortRuntime::instance().isIncoming(port);
-}
-
-int eco_port_send_bytes(const char* port, const uint8_t* data, size_t length,
-                        eco_port_release release, void* ctx) {
-    return Elm::Platform::PortRuntime::instance().sendIncomingBytes(
-               port, data, length, release, ctx)
-               ? 0
-               : 1;
-}
-
-int eco_port_subscribe_bytes(const char* port, eco_port_bytes_callback cb,
-                             void* user) {
-    return Elm::Platform::PortRuntime::instance().subscribeOutgoingBytes(
-               port, cb, user)
-               ? 0
-               : 1;
-}
-
-int eco_port_unsubscribe_bytes(const char* port, eco_port_bytes_callback cb,
-                               void* user) {
-    return Elm::Platform::PortRuntime::instance().unsubscribeOutgoingBytes(
-               port, cb, user)
-               ? 0
-               : 1;
-}
-
-int eco_port_is_bytes(const char* port) {
-    return Elm::Platform::PortRuntime::instance().isBytes(port);
-}
-
-eco_port* eco_port_get(const char* name) {
-    return Elm::Platform::PortRuntime::instance().get(name);
-}
-
-int eco_port_kind(const eco_port* port) {
-    return Elm::Platform::PortRuntime::kindOf(port);
-}
-
-const char* eco_port_get_name(const eco_port* port) {
-    return port ? port->name.c_str() : nullptr;
-}
-
-int eco_port_send_json(eco_port* port, const char* json_utf8) {
-    using Elm::Platform::PortRuntime;
-    switch (PortRuntime::instance().sendIncoming(port, json_utf8)) {
-        case PortRuntime::SendResult::Queued: return 0;
-        case PortRuntime::SendResult::Rejected: return 2;
-        default: return 1;
-    }
-}
-
-int eco_port_send_buffer(eco_port* port, const uint8_t* data, size_t length,
-                         eco_port_release release, void* ctx) {
-    return Elm::Platform::PortRuntime::instance().sendIncomingBytes(port, data, length, release, ctx) ? 0 : 1;
-}
-
-int eco_port_subscribe_json(eco_port* port, eco_port_callback cb, void* user, eco_destroy_fn destroy) {
-    return Elm::Platform::PortRuntime::instance().subscribeOutgoing(port, cb, user, destroy) ? 0 : 1;
-}
-
-int eco_port_unsubscribe_json(eco_port* port, eco_port_callback cb, void* user) {
-    return Elm::Platform::PortRuntime::instance().unsubscribeOutgoing(port, cb, user) ? 0 : 1;
-}
-
-int eco_port_subscribe_borrowed(eco_port* port, eco_port_borrowed_callback cb, void* user,
-                                eco_destroy_fn destroy) {
-    return Elm::Platform::PortRuntime::instance().subscribeOutgoingBorrowed(port, cb, user, destroy) ? 0 : 1;
-}
-
-int eco_port_unsubscribe_borrowed(eco_port* port, eco_port_borrowed_callback cb, void* user) {
-    return Elm::Platform::PortRuntime::instance().unsubscribeOutgoingBorrowed(port, cb, user) ? 0 : 1;
-}
-
-const uint8_t* eco_borrowed_data(const eco_borrowed_bytes* bytes) {
-    return Elm::Platform::embed_detail::borrowedData(bytes);
-}
-
-size_t eco_borrowed_size(const eco_borrowed_bytes* bytes) {
-    return Elm::Platform::embed_detail::borrowedSize(bytes);
-}
-
-eco_owned_bytes* eco_borrowed_retain(const eco_borrowed_bytes* bytes) {
-    return Elm::Platform::embed_detail::retain(bytes);
-}
-
-const uint8_t* eco_owned_data(const eco_owned_bytes* owned) {
-    return Elm::Platform::embed_detail::ownedData(owned);
-}
-
-size_t eco_owned_size(const eco_owned_bytes* owned) {
-    return Elm::Platform::embed_detail::ownedSize(owned);
-}
-
-void eco_owned_ref(eco_owned_bytes* owned) {
-    Elm::Platform::embed_detail::ownedRef(owned);
-}
-
-void eco_owned_unref(eco_owned_bytes* owned) {
-    Elm::Platform::embed_detail::ownedUnref(owned);
-}
-
-int eco_port_emit(eco_port* port, size_t capacity, eco_bytes_fill fill, void* user) {
-    return Elm::Platform::PortRuntime::instance().emit(port, capacity, fill, user);
-}
+uint32_t eco_flags_type(void) { return __eco_program_info.flags_type; }
 
 #endif  // !defined(_WIN32)
 
 }  // extern "C"
+
+#if !defined(_WIN32)
+#define ECO_API_LINKAGE
+#include "../platform/eco_port_api.inc"
+#undef ECO_API_LINKAGE
+#endif
+
+// The value API's strong copies (EcoValue.cpp defines the weak ones; eco_value_api.inc says why both exist).
+#if !defined(_WIN32)
+#define ECO_API_LINKAGE
+#include "eco_value_api.inc"
+#undef ECO_API_LINKAGE
+#endif

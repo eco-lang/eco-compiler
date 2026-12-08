@@ -124,10 +124,10 @@ valueNames name node =
         TOpt.TrackedDefine _ _ _ _ ->
             [ name ]
 
-        TOpt.PortIncoming _ _ _ ->
+        TOpt.PortIncoming _ ->
             [ name ]
 
-        TOpt.PortOutgoing _ _ _ ->
+        TOpt.PortOutgoing _ ->
             [ name ]
 
         TOpt.Cycle names values defs _ ->

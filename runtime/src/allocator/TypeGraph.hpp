@@ -40,7 +40,11 @@ constexpr uint32_t kNoType = 0xFFFFFFFFu;
 const EcoTypeGraph* graph();
 
 /// Registers `g` as the type graph for every thread (`eco_register_type_graph`); tests swap fixtures with it.
+/// Registering the graph already registered changes nothing.
 void setGraph(const EcoTypeGraph* g);
+
+/// Returns a count that rises whenever a different graph is registered.
+uint32_t graphGeneration();
 
 /// Returns whether a graph is registered and `id` is one of its type ids.
 inline bool valid(uint32_t id) {

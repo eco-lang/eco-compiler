@@ -48,6 +48,7 @@ import Compiler.IR.Optimized as Opt
 import Compiler.LocalOpt.Erased.Names as Names
 import Dict exposing (Dict)
 import Maybe.Extra as Maybe
+import System.Crash exposing (crash)
 
 
 
@@ -92,6 +93,9 @@ toEncoder payload =
 
         Can.PayloadArray arg ->
             encodeArray arg
+
+        Can.PayloadNative _ ->
+            crash "Compiler.LocalOpt.Erased.Port.toEncoder: a PayloadNative is accepted only for NativePorts, never on the erased path"
 
         Can.PayloadRecord fields ->
             let
@@ -304,6 +308,9 @@ toDecoder payload =
 
         Can.PayloadRecord fields ->
             decodeRecord fields
+
+        Can.PayloadNative _ ->
+            crash "Compiler.LocalOpt.Erased.Port.toDecoder: a PayloadNative is accepted only for NativePorts, never on the erased path"
 
 
 

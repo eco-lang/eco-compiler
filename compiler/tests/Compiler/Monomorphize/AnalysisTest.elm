@@ -1,0 +1,204 @@
+module Compiler.Monomorphize.AnalysisTest exposing (suite)
+
+{-| Tests that `Compiler.Monomorphize.Analysis.computeCtorShapesForGraph` gives
+constructor shapes to the custom types a program reaches only through another
+type's constructor fields.
+
+The runtime reads and builds a port's payload, a program's flags and a Dynamic
+witness's type by its type-table entry, which lists every constructor of every
+custom type in it; a type registered with no shapes has an entry with no
+constructors, which nothing can build, and a check for a function inside the
+type (`Compiler.Monomorphize.PortTypes`, `DynamicTypes`) would miss one in its
+fields. The fixture declares `type Shape = Circle Point` and
+`type Point = Point Int`, so `Point` is reached only through `Shape`.
+
+  - With `Shape` as a root (a port payload or host flags type) and no nodes,
+    the table has the shapes of `Shape` and of `Point`, and without the root it
+    has neither.
+  - A call whose `printType` is `Shape` (a Dynamic witness), in a node whose
+    own types do not mention it, gives the shapes of both.
+  - Through the whole pipeline, an incoming port of `Shape` whose tagger never
+    takes the value apart registers `Shape` as its payload type, and the
+    graph's table has the shapes of `Point`.
+
+Among what is not tested: a recursive type reached only through fields, and a
+field type whose declaration is missing (it is left out).
+
+-}
+
+import Array
+import Compiler.Core.Annotation as A
+import Compiler.Elm.ModuleName as ModuleName
+import Compiler.Elm.Interface.Basic as Basic
+import Compiler.IR.Mono as Mono
+import Compiler.IR.Source as Src
+import Compiler.IR.Typed.TypeEnv as TypeEnv
+import Compiler.Monomorphize.Analysis as Analysis
+import Compiler.Parse.Module as Parse
+import Dict
+import Expect
+import Test exposing (Test)
+import TestLogic.TestPipeline as Pipeline
+
+
+suite : Test
+suite =
+    Test.describe "Analysis.computeCtorShapesForGraph: types reached only through constructor fields"
+        [ Test.test "a root's field types get their shapes too" <|
+            withTypeEnv declarations <|
+                \env ->
+                    Analysis.computeCtorShapesForGraph env [ shape ] Array.empty
+                        |> ctorNames
+                        |> Expect.equal [ "Circle", "Point" ]
+        , Test.test "without the root, neither type has shapes" <|
+            withTypeEnv declarations <|
+                \env ->
+                    Analysis.computeCtorShapesForGraph env [] Array.empty
+                        |> ctorNames
+                        |> Expect.equal []
+        , Test.test "a call's printType is a root" <|
+            withTypeEnv declarations <|
+                \env ->
+                    Analysis.computeCtorShapesForGraph env [] (Array.fromList [ Just witnessNode ])
+                        |> ctorNames
+                        |> Expect.equal [ "Circle", "Point" ]
+        , Test.test "a port payload's nested-only type gets its shapes through the pipeline" <|
+            \_ ->
+                case parse portProgram of
+                    Err message ->
+                        Expect.fail message
+
+                    Ok modul ->
+                        case Pipeline.runToMonoWith (Pipeline.withoutReprPasses Pipeline.productionConfig) modul of
+                            Err message ->
+                                Expect.fail ("fixture does not compile: " ++ message)
+
+                            Ok { monoGraph } ->
+                                case monoGraph of
+                                    Mono.MonoGraph g ->
+                                        Expect.all
+                                            [ \_ -> Expect.equal [ shape ] (List.map .payloadType g.ports)
+                                            , \_ ->
+                                                Expect.equal (Just [ "Point" ])
+                                                    (Mono.layoutMapGet point g.ctorShapes |> Maybe.map (List.map .name))
+                                            ]
+                                            ()
+        ]
+
+
+
+-- ====== FIXTURES ======
+
+
+{-| The declarations every fixture program starts with.
+-}
+declarations : String
+declarations =
+    """
+type Shape
+    = Circle Point
+
+
+type Point
+    = Point Int
+"""
+
+
+{-| A program with an incoming port of `Shape`, subscribed to by a tagger that
+ignores the value, so that no node takes a `Point` apart or builds one.
+-}
+portProgram : String
+portProgram =
+    """port module Test exposing (..)
+
+"""
+        ++ declarations
+        ++ """
+
+port inp : (Shape -> msg) -> Sub msg
+
+
+testValue : Sub Int
+testValue =
+    inp (\\_ -> 0)
+"""
+
+
+home : ModuleName.Canonical
+home =
+    ModuleName.Canonical ( "eco", "example" ) "Test"
+
+
+shape : Mono.MonoType
+shape =
+    Mono.mCustom home "Shape" []
+
+
+point : Mono.MonoType
+point =
+    Mono.mCustom home "Point" []
+
+
+{-| A node whose body calls a kernel with `printType` `Shape`, as
+`DynamicTypes` records on a `Dynamic.witnessFor` call, while every type the
+node's expressions have is `()`.
+-}
+witnessNode : Mono.MonoNode
+witnessNode =
+    let
+        callInfo =
+            Mono.defaultCallInfo
+    in
+    Mono.MonoDefine
+        (Mono.MonoCall A.zero
+            (Mono.MonoVarKernel A.zero "Eco" "Dynamic" "witnessFor" (Mono.mFunction Mono.topPoison [ Mono.MUnit ] Mono.MUnit))
+            [ Mono.MonoUnit ]
+            Mono.MUnit
+            { callInfo | printType = Just shape }
+        )
+        Mono.MUnit
+
+
+{-| The constructor names in a shape table, sorted.
+-}
+ctorNames : Mono.LayoutMap (List Mono.CtorShape) -> List String
+ctorNames table =
+    Mono.layoutMapValues table |> List.concat |> List.map .name |> List.sort
+
+
+{-| Parses a fixture as an application module, keeping only the imports the
+mock interfaces can resolve.
+-}
+parse : String -> Result String Src.Module
+parse source =
+    case Parse.fromByteString Parse.Application source of
+        Ok (Src.Module m) ->
+            Ok (Src.Module { m | imports = List.filter isMockImport m.imports })
+
+        Err _ ->
+            Err "fixture does not parse"
+
+
+{-| Runs `k` on the global type environment of a program holding `decls` and a
+`testValue`, as the pipeline builds it for monomorphization.
+-}
+withTypeEnv : String -> (TypeEnv.GlobalTypeEnv -> Expect.Expectation) -> () -> Expect.Expectation
+withTypeEnv decls k _ =
+    case parse ("module Test exposing (..)\n\n" ++ decls ++ "\n\ntestValue : Int\ntestValue =\n    1\n") of
+        Err message ->
+            Expect.fail message
+
+        Ok modul ->
+            case Pipeline.runToMono modul of
+                Err message ->
+                    Expect.fail ("fixture does not compile: " ++ message)
+
+                Ok { globalTypeEnv } ->
+                    k globalTypeEnv
+
+
+{-| Whether an import names one of the mock interfaces.
+-}
+isMockImport : Src.Import -> Bool
+isMockImport (Src.Import ( _, A.At _ name ) _ _) =
+    Dict.member name Basic.testIfaces

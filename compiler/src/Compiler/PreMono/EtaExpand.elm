@@ -49,7 +49,7 @@ Some definitions are never expanded. A body that is a bare `VarKernel` is a
 kernel alias, and later passes recognise a kernel alias by exactly that shape.
 A body that is a bare constructor reference is a constructor alias, and
 expanding it would hide the global's name from later passes that match on it.
-Also left alone are the flags decoder (`EntryPrep.flagsDecoderName`),
+Also left alone are the flags init (`EntryPrep.flagsDecoderName`),
 `TailDef`s and Cycle values (both only counted), ports and other non-definition
 nodes, globals outside the `etaOnly` allow-list, and any expansion whose
 declared arity exceeds `HeapLimits.maxStageArity`.
@@ -309,7 +309,7 @@ rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
 {-| Rewrites one node. `Define` and `TrackedDefine` bodies and Cycle `Def`s get
 both rules. Cycle values and `TailDef`s get only the continuation rule inside
 them, and a deficit there is counted (`cycleValue`, `tailDef`) but not
-expanded. The flags decoder and every other kind of node are returned as they
+expanded. The flags init and every other kind of node are returned as they
 are.
 -}
 rewriteNode : Ctx -> TOpt.Global -> TOpt.Node TypeIds.MVarId -> ( TOpt.Node TypeIds.MVarId, Ctx )
@@ -1576,7 +1576,7 @@ buildPostArity gate (TOpt.GlobalGraph nodes _ _ _) =
 {-| Tells whether the definition rule would expand a body of type `declType`
 under `ctx`, without building anything. It checks the kernel-alias refusal, the
 spine, the deficit, the stage-arity cap, the peel and the cheapness gate; it
-does not check the constructor-alias refusal, the flags decoder or the
+does not check the constructor-alias refusal, the flags init or the
 `etaOnly` allow-list, which `expandDefinition` and its callers also apply.
 -}
 willExpand : Gate -> Can.Type TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Bool

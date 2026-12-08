@@ -1,6 +1,6 @@
 module Compiler.LocalOpt.Typed.Module exposing
     ( Annotations, MResult
-    , optimizeTyped, checkNativePortPayloads
+    , optimizeTyped
     )
 
 {-| Builds the typed local graph of one module, the form in which a module's
@@ -22,8 +22,8 @@ declaration at a time:
     type.
   - An effect manager adds a `Manager` node named `$fx$`, and `Link` nodes to
     it named `command`, `subscription` or both.
-  - A port becomes a `PortIncoming` or `PortOutgoing` node holding its decoder
-    or encoder.
+  - A port becomes a `PortIncoming` or `PortOutgoing` node holding only its
+    type: native ports carry Elm values, with no encoder or decoder.
   - An ordinary top-level definition becomes a `TrackedDefine`. A recursive
     group becomes one `Cycle` node under a combined name, plus a `Link` to it
     under each member's own name.
@@ -37,10 +37,9 @@ the solver variable of its whole type, taken from the `annotationVars`
 argument, and the body's when the function has none there.
 
 `main` is checked here: it must be a `VirtualDom.Node` or a `Platform.Program`
-whose flags can be decoded, and, since this graph is for native code, whose
-flags contain no `Bytes`. A `Node` main is recorded as static; a `Program`'s
-flags decoder becomes the graph's `main`. `checkNativePortPayloads` checks the
-ports for the same native limit.
+whose flags native code can carry (`Effects.checkPayload Effects.NativePorts`).
+A `Node` main is recorded as static, and a `Program` as dynamic with its message
+and flags types.
 
 Once every node is built, lambda boundaries are normalized as
 `Compiler.LocalOpt.Typed.NormalizeLambdaBoundaries` describes.
@@ -56,7 +55,7 @@ crashes the compiler.
 
 # Optimization
 
-@docs optimizeTyped, checkNativePortPayloads
+@docs optimizeTyped
 
 -}
 
@@ -67,7 +66,6 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Canonical.Alias as Type
 import Compiler.IR.Runtime.EcoEnvironment as EcoEnvironment
-import Compiler.IR.Source as Src
 import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.IR.Typed.Canonical as TCan exposing (ExprTypes, ExprVars)
 import Compiler.IR.Typed.Optimized as TOpt
@@ -76,7 +74,6 @@ import Compiler.LocalOpt.Error as E
 import Compiler.LocalOpt.Typed.Expression as Expr
 import Compiler.LocalOpt.Typed.Names as Names
 import Compiler.LocalOpt.Typed.NormalizeLambdaBoundaries as LambdaNorm
-import Compiler.LocalOpt.Typed.Port as Port
 import Compiler.Reporting.Result as ReportingResult
 import Compiler.Type.KernelTypes as KernelTypes
 import Compiler.Type.SolverRoots as SolverRoots
@@ -142,8 +139,8 @@ functions. `annotationVars` gives the solver variable of each top-level
 function's type. `allSchemeRoots` is stored in the graph unchanged.
 
 Fails with `BadCycle` when `main` is in a recursive group, `BadType` when
-`main` has a type it cannot be, `BadFlags` when a program's flags cannot be
-decoded, and `NativeBytesInFlags` when they contain `Bytes`.
+`main` has a type it cannot be, and `BadFlags` when a program's flags are of a
+type native code cannot carry.
 
 -}
 optimizeTyped : Annotations -> ExprTypes -> ExprVars -> KernelTypes.KernelTypeEnv -> Dict Name.Name Vars.Variable -> SolverRoots.AllSchemeRoots -> TCan.Module -> MResult i w (TOpt.LocalGraph Name)
@@ -161,49 +158,6 @@ optimizeTyped annotations exprTypes exprVars kernelEnv annotationVars allSchemeR
         |> addEffects tData.name annotations tData.effects
         |> addDecls tData.name annotations exprTypes exprVars kernelEnv annotationVars tData.decls
         |> ReportingResult.map LambdaNorm.normalizeLocalGraph
-
-
-
-{-| Checks the ports of a module compiled to native code, whose source is
-`srcModule`, for the native limit on `Bytes`: a port may carry `Bytes` only as
-its whole payload (PORT_008). Fails with one `NativeBytesInPort` for each port
-whose payload has `Bytes` inside another type, at the region of the port's name.
--}
-checkNativePortPayloads : Src.Module -> TCan.Module -> MResult i w ()
-checkNativePortPayloads (Src.Module srcData) (TCan.Module tData) =
-    case ( srcData.effects, tData.effects ) of
-        ( Src.Ports srcPorts, Can.Ports ports ) ->
-            let
-                checkPort : Src.Port -> MResult i w ()
-                checkPort (Src.Port _ ( _, A.At region name ) _) =
-                    let
-                        payload =
-                            case Dict.get name ports of
-                                Just (Can.Incoming port_) ->
-                                    Just port_.payload
-
-                                Just (Can.Outgoing port_) ->
-                                    Just port_.payload
-
-                                Nothing ->
-                                    Nothing
-                    in
-                    case payload of
-                        Just p ->
-                            if p /= Can.PayloadBytes && Can.payloadContainsBytes p then
-                                ReportingResult.throw (E.NativeBytesInPort region name)
-
-                            else
-                                ReportingResult.ok ()
-
-                        Nothing ->
-                            ReportingResult.ok ()
-            in
-            ReportingResult.traverse checkPort srcPorts
-                |> ReportingResult.map (\_ -> ())
-
-        _ ->
-            ReportingResult.ok ()
 
 
 
@@ -416,42 +370,27 @@ addEffects home annotations effects ((TOpt.LocalGraph data) as graph) =
             TOpt.LocalGraph { data | nodes = newNodes }
 
 
-{-| Returns the graph with a node added for one port: a `PortIncoming` holding
-the decoder of its payload, or a `PortOutgoing` holding the encoder. Its type
-is the port's annotation, and a port with no annotation crashes the compiler.
+{-| Returns the graph with a node added for one port: a `PortIncoming` or a
+`PortOutgoing` whose type is the port's annotation. A port with no annotation
+crashes the compiler.
 -}
 addPort : ModuleName.Canonical -> Annotations -> Name.Name -> Can.Port -> TOpt.LocalGraph Name -> TOpt.LocalGraph Name
 addPort home annotations name port_ graph =
-    case port_ of
-        Can.Incoming { payload } ->
-            let
-                portType : Can.Type Name
-                portType =
-                    Expr.lookupAnnotationType name annotations
+    let
+        meta : TOpt.Meta Name
+        meta =
+            { tipe = Expr.lookupAnnotationType name annotations, tvar = Nothing }
 
-                ( deps, decoder ) =
-                    Names.run (Port.toDecoder payload)
+        node : TOpt.Node Name
+        node =
+            case port_ of
+                Can.Incoming _ ->
+                    TOpt.PortIncoming meta
 
-                node : TOpt.Node Name
-                node =
-                    TOpt.PortIncoming decoder deps { tipe = portType, tvar = Nothing }
-            in
-            addToGraph (TOpt.Global home name) node graph
-
-        Can.Outgoing { payload } ->
-            let
-                portType : Can.Type Name
-                portType =
-                    Expr.lookupAnnotationType name annotations
-
-                ( deps, encoder ) =
-                    Names.run (Port.toEncoder payload)
-
-                node : TOpt.Node Name
-                node =
-                    TOpt.PortOutgoing encoder deps { tipe = portType, tvar = Nothing }
-            in
-            addToGraph (TOpt.Global home name) node graph
+                Can.Outgoing _ ->
+                    TOpt.PortOutgoing meta
+    in
+    addToGraph (TOpt.Global home name) node graph
 
 
 
@@ -567,11 +506,12 @@ when the definition is `main`.
 `main` is accepted when its type, with every alias expanded, is a
 `VirtualDom.Node` of one argument or a `Platform.Program`. A program whose
 flags are eco/system's `Environment`, as `EcoEnvironment.isEnvironmentFlags`
-decides, gets `System`'s environment decoder as its flags decoder, with no
-check of the flags type. Any other program's flags must pass
-`Effects.checkPayload`, and are decoded by a decoder built for them. The
-graph's `main` is set, and the globals that `main` needs are added to the
-dependencies of its node.
+decides, has its flags built by `System.environmentInit`, which is added to
+the dependencies of `main`'s node, with no check of the flags type. Any other
+program's flags are given by the host as a value of their type, which must
+pass `Effects.checkPayload Effects.NativePorts`; whether the runtime can really
+build that type is checked after monomorphization
+(`Compiler.Monomorphize.PortTypes`). The graph's `main` is set.
 
 -}
 addDefHelp : A.Region -> Annotations -> ExprTypes -> ExprVars -> KernelTypes.KernelTypeEnv -> Dict Name.Name Vars.Variable -> ModuleName.Canonical -> Name.Name -> List Can.Pattern -> TCan.Expr -> TOpt.LocalGraph Name -> MResult i w (TOpt.LocalGraph Name)
@@ -599,26 +539,22 @@ addDefHelp region annotations exprTypes exprVars kernelEnv annotationVars home n
 
             Can.TType hm nm [ flags, _, message ] ->
                 if hm == ModuleName.platform && nm == Name.program && EcoEnvironment.isEnvironmentFlags tipe then
-                    -- The environment decoder ignores the host's JSON and builds the
-                    -- Environment, so no payload check applies.
+                    -- The runtime builds the Environment with System.environmentInit,
+                    -- so the host gives no flags and no payload check applies.
                     Names.registerGlobal A.zero
                         EcoEnvironment.systemHome
-                        EcoEnvironment.environmentDecoderName
-                        (Can.TType ModuleName.jsonDecode "Decoder" [ flags ])
+                        EcoEnvironment.environmentInitName
+                        (Can.tLambda Can.TUnit flags)
                         Nothing
-                        |> Names.map (TOpt.Dynamic message)
+                        |> Names.map (\_ -> TOpt.Dynamic message flags)
                         |> Names.run
                         |> addMain
                         |> ReportingResult.ok
 
                 else if hm == ModuleName.platform && nm == Name.program then
-                    case Effects.checkPayload flags of
-                        Ok payload ->
-                            if Can.payloadContainsBytes payload then
-                                ReportingResult.throw (E.NativeBytesInFlags region)
-
-                            else
-                                Port.toFlagsDecoder payload |> Names.map (TOpt.Dynamic message) |> Names.run |> addMain |> ReportingResult.ok
+                    case Effects.checkPayload Effects.NativePorts flags of
+                        Ok _ ->
+                            ( EverySet.empty, TOpt.Dynamic message flags ) |> addMain |> ReportingResult.ok
 
                         Err ( subType, invalidPayload ) ->
                             ReportingResult.throw (E.BadFlags region subType invalidPayload)

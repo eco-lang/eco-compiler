@@ -360,12 +360,6 @@ nodeExprs node =
         TOpt.Cycle _ values defs _ ->
             List.map Tuple.second values ++ List.map defBody defs
 
-        TOpt.PortIncoming expr _ _ ->
-            [ expr ]
-
-        TOpt.PortOutgoing expr _ _ ->
-            [ expr ]
-
         _ ->
             []
 

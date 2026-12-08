@@ -1,4 +1,4 @@
-module Compiler.Monomorphize.DynamicTypes exposing (run)
+module Compiler.Monomorphize.DynamicTypes exposing (run, findFunction, typeName)
 
 {-| Gives eco/system's Dynamic kernels the types they are used at, and rejects the
 uses that cannot be supported (plans/dynamic.md, step 4).
@@ -27,7 +27,10 @@ whose id is shared with every other such variable. `from` accepts every type: a
 value only goes into a Dynamic there. The error names each use outside
 eco/system that leads to the rejected witness.
 
-@docs run
+`findFunction` and `typeName` are shared with `Compiler.Monomorphize.PortTypes`,
+which rejects port and flags types by the same rule.
+
+@docs run, findFunction, typeName
 
 -}
 
@@ -199,7 +202,9 @@ rejection shapes t =
 
 
 {-| Looks through the types in `stack` (and the constructors of the custom types
-among them, once each) for a function, or a type whose values hold functions.
+among them, once each, as `shapes` gives them) for a function, or a type whose
+values hold functions (`Visibility.functionBearingTypes`), and says which it
+found. `seen` holds the custom types already entered; start it empty.
 -}
 findFunction : Mono.LayoutMap (List Mono.CtorShape) -> List Mono.MonoType -> Mono.LayoutMap () -> Maybe String
 findFunction shapes stack seen =

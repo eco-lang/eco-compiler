@@ -97,6 +97,7 @@ import Stream
 import Stream.Internal
 import Path exposing (Path)
 import Json.Decode
+import Json.Encode
 import Task exposing (Task)
 import Time
 
@@ -296,6 +297,19 @@ decoder's argument and can never be hoisted out of it.
 environmentDecoder : Json.Decode.Decoder Environment
 environmentDecoder =
     Json.Decode.map toEnvironment Json.Decode.value
+
+
+{-| The native twin of [`environmentDecoder`](#environmentDecoder): the flags of every program
+whose flags are an [`Environment`](#Environment), when it is compiled to native code.
+
+It looks unused, but the eco compiler refers to it by name, and the runtime calls it with `()`
+before `init`, in place of the host flags such a program does not take. It builds the
+environment through the same kernel as the decoder, which ignores the JSON value it is given.
+
+-}
+environmentInit : () -> Environment
+environmentInit () =
+    toEnvironment Json.Encode.null
 
 
 {-| Builds the `Environment` from what the kernel reports, ignoring the flags `json` except to

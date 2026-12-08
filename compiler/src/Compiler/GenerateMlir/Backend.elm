@@ -100,7 +100,7 @@ constant constructors, constant thunks, result and parameter promotion, and
 buildContext : Config.EcoConfig -> Mono.MonoGraph -> Ctx.Context
 buildContext ecoConfig monoGraph0 =
     let
-        (Mono.MonoGraph { nodes, main, registry, ctorShapes, flagsSchema, repr }) =
+        (Mono.MonoGraph { nodes, main, registry, ctorShapes, repr }) =
             monoGraph0
 
         signatures =
@@ -152,7 +152,6 @@ buildContext ecoConfig monoGraph0 =
     Ctx.initContext registry signatures ctorShapes
         |> Ctx.withInlineBodies (MonoInlineSimplify.buildBodyLookup monoGraph0)
         |> Ctx.withEcoConfig ecoConfig
-        |> Ctx.withFlagsSchema flagsSchema
         |> Ctx.withCtorBySpec ctorBySpec
         |> Ctx.withArity0BySpec arity0BySpec
         |> Ctx.withSretPromoted sretPromoted
@@ -203,18 +202,27 @@ type alias Trailer =
     }
 
 
-{-| Generates what follows the nodes, from the context after the last node. The
-type table is built from the context as it stands after the lambdas, before
-the main entry and kernel declarations are generated.
+{-| Generates what follows the nodes, from the context after the last node.
+
+Every port's payload type and the host flags' type are registered in the type
+table first (`Ctx.getOrCreateTypeIdForMonoType`), since the registration
+preamble passes their ids to the runtime. The type table is built from the
+context as it stands then, after the lambdas, before the main entry and kernel
+declarations are generated, so every id the preamble uses names an entry of
+the table (CGEN\_099).
+
 -}
-generateTrailer : Mono.MainInfo -> List Mono.PortRegistration -> Maybe Mono.SpecId -> Ctx.Context -> Trailer
-generateTrailer main ports flagsDecoder ctxAfterNodes =
+generateTrailer : Mono.MainInfo -> List Mono.PortRegistration -> Maybe Mono.SpecId -> Maybe Mono.MonoType -> Ctx.Context -> Trailer
+generateTrailer main ports flagsDecoder flagsType ctxAfterNodes =
     let
         ( lambdaOps, finalCtx ) =
             Lambdas.processLambdas ctxAfterNodes
 
+        ( typeIds, ctxTyped ) =
+            Functions.registerRuntimeTypes ports flagsType finalCtx
+
         ( mainOps, ctxAfterMain ) =
-            Functions.generateMainEntry finalCtx ports flagsDecoder finalCtx.ecoSystemManagers main
+            Functions.generateMainEntry ctxTyped typeIds ports flagsDecoder ctxTyped.ecoSystemManagers main
 
         ( kernelDeclOps, _ ) =
             Dict.foldl
@@ -231,7 +239,7 @@ generateTrailer main ports flagsDecoder ctxAfterNodes =
     { lambdaOps = lambdaOps
     , mainOps = mainOps
     , kernelDeclOps = List.reverse kernelDeclOps
-    , typeTableOp = TypeTable.generateTypeTable finalCtx
+    , typeTableOp = TypeTable.generateTypeTable ctxTyped
     }
 
 
@@ -250,7 +258,7 @@ streamMlirToWriter :
     -> Task Never ()
 streamMlirToWriter ecoConfig monoGraph0 writeChunk =
     let
-        (Mono.MonoGraph { nodes, main, ports, flagsDecoder }) =
+        (Mono.MonoGraph { nodes, main, ports, flagsDecoder, flagsType }) =
             monoGraph0
 
         ctx =
@@ -265,7 +273,7 @@ streamMlirToWriter ecoConfig monoGraph0 writeChunk =
             (\ctxAfterNodes ->
                 let
                     trailer =
-                        generateTrailer main ports flagsDecoder ctxAfterNodes
+                        generateTrailer main ports flagsDecoder flagsType ctxAfterNodes
                 in
                 writeOps trailer.lambdaOps writeChunk
                     |> Task.andThen (\_ -> writeOps trailer.mainOps writeChunk)
@@ -325,7 +333,7 @@ creating its directory if it is missing.
 
 The nodes are generated in a chain of Task steps, `codegenBatchSize` nodes per
 step. Calling this function only builds the context and the list of nodes. The
-pending steps hold `main`, `ports` and `flagsDecoder` rather than the
+pending steps hold `main`, `ports`, `flagsDecoder` and `flagsType` rather than the
 `MonoGraph`, and each step holds only the context, the nodes not yet generated
 and the encoder's tables, so the nodes already emitted can be garbage-collected
 while the rest are generated. The batch size does not change the output.
@@ -338,7 +346,7 @@ streamMlirBytecode :
     -> Task Never ()
 streamMlirBytecode ecoConfig monoGraph0 target =
     let
-        (Mono.MonoGraph { nodes, main, ports, flagsDecoder }) =
+        (Mono.MonoGraph { nodes, main, ports, flagsDecoder, flagsType }) =
             monoGraph0
 
         ctx =
@@ -352,7 +360,7 @@ streamMlirBytecode ecoConfig monoGraph0 target =
     in
     Task.succeed ( ctx, nodesList, initTables )
         |> Task.andThen streamNodesStep
-        |> Task.andThen (finishBytecode main ports flagsDecoder target)
+        |> Task.andThen (finishBytecode main ports flagsDecoder flagsType target)
 
 
 {-| The number of node slots, empty ones included, generated in one Task step
@@ -427,13 +435,14 @@ finishBytecode :
     Mono.MainInfo
     -> List Mono.PortRegistration
     -> Maybe Mono.SpecId
+    -> Maybe Mono.MonoType
     -> String
     -> ( Ctx.Context, StreamEncode.StreamTables )
     -> Task Never ()
-finishBytecode main ports flagsDecoder target ( ctxAfterNodes, tablesAfterNodes ) =
+finishBytecode main ports flagsDecoder flagsType target ( ctxAfterNodes, tablesAfterNodes ) =
     let
         trailer =
-            generateTrailer main ports flagsDecoder ctxAfterNodes
+            generateTrailer main ports flagsDecoder flagsType ctxAfterNodes
 
         finalTables =
             tablesAfterNodes

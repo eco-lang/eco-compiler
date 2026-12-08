@@ -6,6 +6,7 @@
 #include "OldGenSpace.hpp"
 #include "PermanentSpace.hpp"
 #include "PlatformVirtualMemory.hpp"
+#include "SnapshotSpace.hpp"
 #include "ThreadLocalHeap.hpp"
 #include "TlaTrace.hpp"   // compiled-out hooks (trace builds only: the M6 fork harness)
 #include <algorithm>
@@ -1160,10 +1161,11 @@ void* Allocator::resolve(HPointer ptr) {
     // permanent space (HEAP_036: immortal CAF values live outside the heap
     // range and resolve like any other object — headers are well-formed,
     // never forwarded).
+    // Snapshot space (HEAP_095) likewise: snapshot objects are read by the same code, never forwarded.
     assert(((static_cast<char*>(obj) >= heap_base &&
              static_cast<char*>(obj) < heap_base + heap_reserved) ||
-            PermanentSpace::instance().contains(obj)) &&
-           "Pointer outside heap and permanent space");
+            PermanentSpace::instance().contains(obj) || SnapshotSpace::instance().contains(obj)) &&
+           "Pointer outside heap, permanent space and snapshot space");
 #endif
 
     Header* hdr = getHeader(obj);
@@ -1182,8 +1184,8 @@ HPointer Allocator::wrap(void* obj) {
     assert((reinterpret_cast<uintptr_t>(obj) & 7) == 0 && "Pointer must be 8-byte aligned");
     // Permanent-space objects (HEAP_036) wrap like any heap object — the
     // HPointer word is the raw address in both cases.
-    assert((isInHeap(obj) || PermanentSpace::instance().contains(obj)) &&
-           "Pointer must be within heap or permanent space");
+    assert((isInHeap(obj) || PermanentSpace::instance().contains(obj) || SnapshotSpace::instance().contains(obj)) &&
+           "Pointer must be within heap, permanent space or snapshot space");
     return toPointerRaw(obj);
 }
 

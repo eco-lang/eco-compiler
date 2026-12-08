@@ -3,6 +3,7 @@
 #include "Allocator.hpp"
 #include "StackMap.hpp"
 #include "StackUnwind.hpp"
+#include "StackUnwindCapture.hpp"
 #include "HeapChildWalk.hpp"
 #include "TlaTrace.hpp"   // compiled-out hooks (trace builds only)
 #include <unordered_set>
@@ -740,6 +741,8 @@ struct PauseEndHook {
             std::abort();
         }
         ++h.pause_depth_;
+        // Every pause may move or free objects: cursors a host holds into the heap compare this (HEAP_083).
+        ++h.gc_epoch_;
     }
     ~PauseEndHook() {
         if (--h.pause_depth_ == 0) {
@@ -1440,9 +1443,14 @@ ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap(
     // unwinder gives the return address, which is that key.
     static constexpr int kIpToReturnAddressBias = 0;
 
+    // From this frame, which stays live for the whole walk, captured in place (StackUnwindCapture.hpp); or, inside
+    // a host callback, from the transition frame the runtime captured before it called the host (HEAP_096), since
+    // the frames above it are the host's and may have no unwind information. The frames skipped hold no heap
+    // pointers but rooted ones (RootedElems, the direct builders' scanned stacks).
     using namespace StackUnwind;
-    Context ctx;
-    Cursor cur(ctx);
+    Context local{NoCapture{}};
+    captureHere(local);
+    Cursor cur(host_boundary_ != nullptr && !test_walk_ignores_boundary_ ? *host_boundary_ : local);
 
     Allocator& alloc = Allocator::instance();
 

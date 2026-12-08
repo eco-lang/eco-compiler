@@ -6,9 +6,9 @@ code reaches. This module removes them.
 
 A _specialization_ (spec) is one node of the `MonoGraph`, identified by its
 `SpecId`. A spec is _live_ when it is reachable from a _root_ along spec
-references: the roots are `main`'s spec, the decoder spec of every incoming
-port, and the flags decoder's spec. The decoders are roots because the startup
-preamble that refers to them is generated after pruning. When the graph has no
+references: the roots are `main`'s spec and the flags init's spec. The flags
+init is a root because the startup preamble that refers to it is generated
+after pruning. When the graph has no
 `main`, every existing node is kept.
 
 A `SpecId` is an index into the graph's arrays, and other tables (the registry's
@@ -41,7 +41,7 @@ import Kv
 
 
 {-| Returns the set of SpecIds reachable over `edges` from the roots: `main`'s
-spec, every incoming port's decoder spec and the flags decoder's spec.
+spec and the flags init's spec.
 
 The edges must relate every spec to every spec its body refers to. A missing
 edge does not merely keep a dead spec; it can drop a live one.
@@ -56,10 +56,7 @@ reachableFromMain edges (Mono.MonoGraph record) =
         (Mono.StaticMain mainSpecId) =
             record.main
 
-        -- Port and flags decoders are referenced only by the startup preamble, generated after pruning.
-        portRoots =
-            List.filterMap .decoderSpecId record.ports
-
+        -- The flags init is referenced only by the startup preamble, generated after pruning.
         flagsRoots =
             case record.flagsDecoder of
                 Just specId ->
@@ -68,7 +65,16 @@ reachableFromMain edges (Mono.MonoGraph record) =
                 Nothing ->
                     []
     in
-    markReachable edges (mainSpecId :: portRoots ++ flagsRoots) (BitSet.fromSize size)
+    markReachable edges (mainSpecId :: flagsRoots) (BitSet.fromSize size)
+
+
+{-| The types the runtime reads and builds values of without any node
+mentioning them in full: every port's payload type and the host flags' type.
+Their constructor shapes are part of the graph's table.
+-}
+runtimeRootTypes : { r | ports : List Mono.PortRegistration, flagsType : Maybe Mono.MonoType } -> List Mono.MonoType
+runtimeRootTypes record =
+    List.map .payloadType record.ports ++ Maybe.withDefault [] (Maybe.map List.singleton record.flagsType)
 
 
 {-| Returns `visited` extended by every SpecId reachable over `callEdges` from
@@ -250,8 +256,8 @@ restrictToSccEdges edges =
 Closing replaces every `MVar _ CNumber`, and every variable `mvarEnv` marks as
 a number, with `MInt`, in each kept node and each kept `reverseMapping` type, so
 no kept node has a residual number variable (MONO\_002). `ctorShapes` is
-recomputed from the closed nodes, so its layout keys and field types agree with
-the closed types.
+recomputed from the closed nodes and the port and flags types, so its layout
+keys and field types agree with the closed types.
 
 -}
 pruneUnreachableSpecs : State.MVarEnv -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Mono.MonoGraph
@@ -285,7 +291,8 @@ pruneUnreachableSpecs mvarEnv globalTypeEnv ((Mono.MonoGraph record) as graph) =
         , hasResidual = hasResidualType
         , ctorShapes =
             -- The nodes are closed, and every shape field type is built from their `MCustom` arguments.
-            \_ nodes1 -> Analysis.computeCtorShapesForGraph globalTypeEnv nodes1
+            -- Port payloads and host flags have no type variables, so they need no closing.
+            \_ nodes1 -> Analysis.computeCtorShapesForGraph globalTypeEnv (runtimeRootTypes record) nodes1
         }
         graph
 
@@ -295,8 +302,8 @@ transformed by `closer`.
 
 Dead slots of `nodes`, `edges` (which becomes `callEdges`) and the registry's
 `reverseMapping` become `Nothing`. The registry's `mapping` and `countByGlobal`
-are emptied, not filtered. `nextId`, `main`, the ports, the flags decoder, the
-LSS tables, `specHasEffects` and `specValueUsed` are carried unchanged.
+are emptied, not filtered. `nextId`, `main`, the ports, the flags init and
+type, the LSS tables, `specHasEffects` and `specValueUsed` are carried unchanged.
 
 -}
 rebuild : BitSet -> Array (Maybe (List Int)) -> Closer -> Mono.MonoGraph -> Mono.MonoGraph
@@ -388,7 +395,7 @@ rebuild live edges closer (Mono.MonoGraph record) =
         , specValueUsed = record.specValueUsed
         , ports = record.ports
         , flagsDecoder = record.flagsDecoder
-        , flagsSchema = record.flagsSchema
+        , flagsType = record.flagsType
         , lssMemberOrigins = record.lssMemberOrigins
         , lssMemberKinds = record.lssMemberKinds
         , lssBlockedMembers = record.lssBlockedMembers

@@ -20,7 +20,7 @@ the others are _victims_. A victim's node becomes `Nothing` rather than being
 removed, so no SpecId moves and the node array, registry and `nextId` keep
 their sizes. Every `MonoVarGlobal` naming a victim, in any node body including
 closure captures and decision-tree leaves, is pointed at the canonical spec,
-as are port decoders, `flagsDecoder` and `main`. Nothing else is rewritten: a
+as are `flagsDecoder` and `main`. Nothing else is rewritten: a
 `CallInfo`'s `fastEvaluatorSpec`, `callEdges`, `specHasEffects` and
 `specValueUsed` are left as they were.
 
@@ -216,7 +216,7 @@ classify members acc =
 
 
 {-| Returns the graph with every victim in `remap` set to `Nothing` and every
-reference to one pointed at its canonical spec, in node bodies, port decoders,
+reference to one pointed at its canonical spec, in node bodies,
 `flagsDecoder` and `main`, together with that round's counters. `groupCount`
 is passed through to the counters.
 -}
@@ -250,11 +250,6 @@ applyRemap remap groupCount (Mono.MonoGraph g) =
         newNodes =
             Array.fromList (List.reverse newNodesRev)
 
-        ports1 =
-            List.map
-                (\p -> { p | decoderSpecId = Maybe.map remapId p.decoderSpecId })
-                g.ports
-
         flagsDecoder1 =
             Maybe.map remapId g.flagsDecoder
 
@@ -264,7 +259,6 @@ applyRemap remap groupCount (Mono.MonoGraph g) =
     ( Mono.MonoGraph
         { g
             | nodes = newNodes
-            , ports = ports1
             , flagsDecoder = flagsDecoder1
             , main = main1
         }

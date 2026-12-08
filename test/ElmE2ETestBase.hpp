@@ -13,6 +13,11 @@
 #include "../runtime/src/allocator/RuntimeExports.h"
 #include "../runtime/src/platform/PlatformRuntime.hpp"
 #include "../runtime/src/platform/PortRuntime.hpp"
+#include "support/EcoJsonDriver.hpp"
+#include "support/DirectHarness.hpp"
+
+// test/support/NoCfiThunk.cpp
+void ecoTestInstallNoCfiHost();
 #include <eco/eco_embed.hpp>
 
 #include <algorithm>
@@ -762,21 +767,64 @@ inline eco::EcoRunner& getRunner() {
     return runner;
 }
 
-// Generic port-bounce for E2E port tests: payloads sent through the
-// outgoing `echoOut` port are fed straight back into the incoming
-// `echoIn` port (eco_port_send queues; the scheduler drains on the eco
-// thread). Subscribing to a port that a given test never declares is
-// harmless — the subscription sits on a placeholder registry entry. Both a
-// JSON and a bytes subscription are made, before any program registers its
-// ports; only the one matching the kind a test's `echoOut` registers as is
-// ever called. A bytes payload is valid only during the callback, so it is
-// sent back with no release function, which copies it.
-inline void portEchoBounce(const char* json, void* /*user*/) {
-    eco_port_send("echoIn", json);
+// Generic port-bounce for E2E port tests: payloads sent through the outgoing `echoOut` port are fed straight back
+// into the incoming `echoIn` port (a send queues; the scheduler drains on the eco thread). Subscribing to a port
+// that a given test never declares is harmless: the subscription sits on a placeholder registry entry, made before
+// any program registers its ports.
+//
+// When the two ports have the same payload type the value is kept and sent back as it is. When they differ, as in
+// tests of what a wrong value does, the value goes through the JSON a JS host would see (the test JSON driver,
+// test/support/EcoJsonDriver.hpp), and a value `echoIn` refuses ends the program as the JS backend's port does: the
+// message on stderr and exit status 1.
+inline void portEchoBounce(const eco_value* payload, void* /*user*/) {
+    eco_port* in = eco_port_get("echoIn");
+    const eco_type want = eco_port_type(in);
+    eco_owned_value* value = nullptr;
+    if (eco_value_type(payload) == want) {
+        value = eco_value_retain(payload);
+    } else {
+        std::string error;
+        value = ecojson::fromJson(want, ecojson::toJson(payload), &error, {"echoIn"});
+        if (!value) {
+            std::fprintf(stderr, "%s\n", error.c_str());
+            std::fflush(stderr);
+            std::exit(1);
+        }
+    }
+    if (eco_port_send_value(in, value) == 2) {
+        std::fprintf(stderr, "%s\n", eco_last_error());
+        std::fflush(stderr);
+        std::exit(1);
+    }
 }
 
-inline void portEchoBounceBytes(const uint8_t* data, size_t length, void* /*user*/) {
-    eco_port_send_bytes("echoIn", data, length, nullptr, nullptr);
+// The flags producer of the JIT harness (PlatformRuntime::setFlagsProducer): the flags text of this run, built
+// by the test JSON driver once the program has registered its flags type. A refusal ends the run as the JS
+// backend's init does, with the message on stderr and exit status 1.
+inline std::string& pendingFlagsText() {
+    static std::string text;
+    return text;
+}
+
+inline Elm::snapshot::Snapshot* produceFlags(uint32_t flagsType, void* /*user*/) {
+    const std::string& text = pendingFlagsText();
+    if (text.empty()) return nullptr;
+    std::string error;
+    eco_owned_value* o = ecojson::fromJson(flagsType, text, &error);
+    if (!o) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        std::fflush(stderr);
+        std::exit(1);
+    }
+    return reinterpret_cast<Elm::snapshot::Snapshot*>(o);
+}
+
+// Gives this run's flags, JSON text (empty for none), to the program through the flags producer.
+inline void setRunFlags(const std::string& text) {
+    pendingFlagsText() = text;
+    auto& platform = Elm::Platform::PlatformRuntime::instance();
+    platform.clearPendingFlags();
+    platform.setFlagsProducer(&produceFlags, nullptr);
 }
 
 // The emit harness of PortBytesEmitTest (plans/native-bytes-ports-2.md §4 step 5), written against the C++ layer
@@ -795,13 +843,13 @@ inline void joinWorker() {
     if (worker().joinable()) worker().join();
 }
 
-inline const eco::BytesInPort& emitIn() {
-    static const eco::BytesInPort port{"emitIn"};
+inline const eco::Port& emitIn() {
+    static const eco::Port port{"emitIn"};
     return port;
 }
 
-inline const eco::BytesInPort& emitVerdict() {
-    static const eco::BytesInPort port{"emitVerdict"};
+inline const eco::Port& emitVerdict() {
+    static const eco::Port port{"emitVerdict"};
     return port;
 }
 
@@ -814,7 +862,7 @@ inline eco::EmitResult emitReversed(std::span<const std::byte> body, std::size_t
     });
 }
 
-inline void emitByte(const eco::BytesInPort& port, std::uint8_t b) {
+inline void emitByte(const eco::Port& port, std::uint8_t b) {
     port.emit(1, [b](std::span<std::byte> out) {
         out[0] = std::byte{b};
         return std::size_t{1};
@@ -850,9 +898,10 @@ inline bool tookPath(const Counts& before, Path path) {
     }
 }
 
-inline void onRequest(const eco::BorrowedBytes& request) {
+inline void onRequest(const eco::Value& request) {
     joinWorker();
-    const std::span<const std::byte> all = request.view();
+    const std::span<const uint8_t> raw = request.asBytes();
+    const std::span<const std::byte> all(reinterpret_cast<const std::byte*>(raw.data()), raw.size());
     if (all.empty()) return;
     const int op = static_cast<int>(all[0]);
     const std::span<const std::byte> body = all.subspan(1);
@@ -909,13 +958,15 @@ inline void onRequest(const eco::BorrowedBytes& request) {
         case 6: {
             // The thread emits the result and the verdict itself, after this callback has returned, from a
             // retained copy of the request.
-            eco::OwnedBytes owned = request.retain();
+            eco::Owned owned = request.retain();
             static std::atomic<bool> returned{false};
             returned.store(false);
             worker() = std::thread([owned = std::move(owned)] {
                 while (!returned.load()) std::this_thread::yield();
                 const Counts mine = counts();
-                const std::span<const std::byte> b = owned.view().subspan(1);
+                const std::span<const uint8_t> kept = owned.root().asBytes();
+                const std::span<const std::byte> b =
+                    std::span<const std::byte>(reinterpret_cast<const std::byte*>(kept.data()), kept.size()).subspan(1);
                 const bool good = emitReversed(b, b.size()) == eco::EmitResult::Queued && tookPath(mine, OffHeap);
                 emitByte(emitVerdict(), good ? 1 : 0);
             });
@@ -941,10 +992,13 @@ inline void installPortEchoBounce() {
     static bool installed = false;
     if (!installed) {
         installed = true;
-        eco_port_subscribe("echoOut", portEchoBounce, nullptr);
-        eco_port_subscribe_bytes("echoOut", portEchoBounceBytes, nullptr);
+        eco_port_subscribe_value(eco_port_get("echoOut"), portEchoBounce, nullptr, nullptr);
+        // The direct-builder hosts (plans/native-port-values.md step 8), and one reached through a frame with no
+        // unwind information (test/support/NoCfiThunk.cpp).
+        directharness::install();
+        ecoTestInstallNoCfiHost();
         // Made before any program registers its ports, which exercises the unregistered handles.
-        static const eco::BytesOutPort emitOut{"emitOut"};
+        static const eco::Port emitOut{"emitOut"};
         static eco::Subscription emitSub = emitOut.subscribe(&emit_harness::onRequest);
         (void)emitSub;
     }
@@ -1011,18 +1065,12 @@ inline void runElmTestFromMlir(const std::string& mlirPath,
     runner.reset();
     eco_test::requireRegionNursery();
 
-    // Flags reach the program as arbitrary JSON decoded by its
-    // compiler-generated flags decoder (Phase 5). Sources, in priority
-    // order: a `-- FLAGS: {...}` directive in the test source, then the
+    // Flags reach the program as JSON text built into a value of its flags type by the test JSON driver
+    // (setRunFlags). Sources, in priority order: a `-- FLAGS: {...}` directive in the test source, then the
     // suite-level stress flags, else none.
-    auto& platform = Elm::Platform::PlatformRuntime::instance();
-    std::string flagsDirective = extractFlagsDirective(elmContent);
-    if (!flagsDirective.empty()) {
-        platform.setPendingFlagsJson(flagsDirective);
-    } else if (flags.has_value()) {
-        platform.setPendingFlagsJson(flags->toJson());
-    } else {
-        platform.clearPendingFlagsJson();
+    {
+        std::string flagsDirective = extractFlagsDirective(elmContent);
+        setRunFlags(!flagsDirective.empty() ? flagsDirective : flags.has_value() ? flags->toJson() : std::string());
     }
 
     // Wire the generic echo bounce for port E2E tests (echoOut -> echoIn).
@@ -1132,14 +1180,12 @@ inline int runElmProgramForProcessCheck(const std::string& mlirPath,
     opts.captureOutput = false;
     runner.setOptions(opts);
 
-    auto& platform = Elm::Platform::PlatformRuntime::instance();
-    std::string flagsDirective = extractFlagsDirective(elmContent);
-    if (!flagsDirective.empty()) {
-        platform.setPendingFlagsJson(flagsDirective);
-    } else if (flags.has_value()) {
-        platform.setPendingFlagsJson(flags->toJson());
-    } else {
-        platform.clearPendingFlagsJson();
+    // Flags reach the program as JSON text built into a value of its flags type by the test JSON driver
+    // (setRunFlags). Sources, in priority order: a `-- FLAGS: {...}` directive in the test source, then the
+    // suite-level stress flags, else none.
+    {
+        std::string flagsDirective = extractFlagsDirective(elmContent);
+        setRunFlags(!flagsDirective.empty() ? flagsDirective : flags.has_value() ? flags->toJson() : std::string());
     }
     installPortEchoBounce();
 

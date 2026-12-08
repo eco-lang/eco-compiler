@@ -893,3 +893,37 @@ In the model an external root scanner is one `cell[c]` (MAPPING.md, `CellSlots`)
 overwritable at any time by the mutator and read at t0. Two more stores are two more cell instances; they
 are registered, read and overwritten as the existing ones are. No atomic step, lock, shared location of a
 modelled protocol or memory order is added, removed or reordered. **Verdict: no model change needed.**
+
+## 2026-12-07: snapshot space (plans/native-port-values.md step 1) — new census pins SnapshotSpace.cpp `cf36fbc92f03`, SnapshotSpace.hpp `00af54a14ecd`
+
+Change: new `runtime/src/allocator/SnapshotSpace.{hpp,cpp}` (HEAP_095), a reservation below
+`HPOINTER_ADDRESS_LIMIT` and outside the heap range holding heap-layout copies of values that hosts keep
+(snapshots). Its mutex guards only its own run allocator; its atomics are chunk and snapshot reference counts
+and test counters. Like permanent space it is outside the heap range, so `isInHeap` is false for every
+snapshot address: the marker's `greyHPointer` and every minor collector skip them, and nothing in the heap
+points into snapshot space (materialize copies, and validate builds check its output).
+
+In the model snapshot space is outside `Obj` exactly as permanent space is: no marked set, no grey work, no
+store the mutator makes into a modelled object. No atomic step, lock, shared location of a modelled protocol or
+memory order is added, removed or reordered. **Verdict: no model change needed.**
+
+## 2026-12-07: the type graph pointer becomes atomic (plans/native-port-values.md step 2) — new census pin TypeGraph.cpp `15538d06159c`
+
+Change: `tg::g_graph` (the registered type graph) is now `std::atomic<const EcoTypeGraph*>` with acquire loads
+and a release store, plus a `g_graphGeneration` counter bumped by `setGraph`, because host threads now read the
+graph while the eco thread may register it. Neither is collector state: the graph is static program data, and no
+collector reads it. **Verdict: no model change needed.**
+
+## 2026-12-08: native port values step 8 (collections inside host callbacks, the direct builder)
+
+Change: `ThreadLocalHeap` gains two plain, eco-thread-only fields, `host_boundary_` (the transition frame's captured
+context, HEAP_096) and `allowed_depth_`, and `collectStackRootsFromStackMap` now captures its own context in its
+live frame with `captureHere` and, while a boundary is set, starts the walk there. A direct-builder call lifts the
+no-collection depth for its own duration (`AllowCollectScope`); collections it triggers are ordinary minor and major
+pauses from the eco thread. The direct builders' stacks (`dyn::ScannedStack`, DirectStore.cpp) are reported through
+the port runtime's external root scanner, which the pause runs as it runs every external scanner, at t0 for a
+cycle; a value a builder holds was reachable at t0 or allocated since (black under the snapshot), as for any root.
+None of this is inside a TLA region, adds or reorders an atomic step, a lock or a shared heap location, and the
+census is unchanged (DirectStore.cpp keeps its test hook a plain eco-thread int). The root set a pause sees is the
+same kind of set the models abstract (stack-map slots, ranges, external words); only the frames the stack walk
+starts from change. **Verdict: no model change needed.** Canary green.

@@ -1,31 +1,37 @@
 module Compiler.PreMono.EntryPrep exposing
-    ( Assigned, FlagsDecoder, assignIn
+    ( Assigned, Flags(..), FlagsInit, assignIn
     , flagsDecoderName, findEntryPointId, findNodeAnnotationType
     )
 
 {-| Monomorphization starts from a typed graph in which every type variable,
-lambda and arrow has a program-wide id, and from a decoder for the entry
-point's flags. This module produces both, once, so that the pre-mono passes and
+lambda and arrow has a program-wide id, and from what the entry point's flags
+are. This module produces both, once, so that the pre-mono passes and
 whichever monomorphization engine is selected all start from the same graph.
 
+A native program's flags are of three kinds (`Flags`). A
+`Platform.Program flags model msg` entry takes its flags from the host, as a
+value of type `flags`, which the monomorphizers read from the entry's own type.
+A program whose flags are eco/system's `Environment` takes none from the host:
+the runtime builds the `Environment` by calling `System.environmentInit` with
+`()`. Any other entry has no flags.
+
 `assignIn` turns a `TOpt.GlobalGraph Name` into an `Assigned` value in two
-steps. First it adds the _flags decoder_: a synthetic `Define` named
-`flagsDecoderName` (`main$flagsDecoder`) in the entry's home module, holding the
-decoder for the flags of a `Platform.Program flags model msg` entry. An entry of
-any other type gets none. Then it runs `AssignMVarIds.assignIds`, whose module
-docstring describes the ids. The decoder node is built with names and so is
-inserted before the ids are assigned.
+steps. First, for an `Environment` program only, it adds the _flags init_: a
+synthetic `Define` named `flagsDecoderName` (`main$flagsDecoder`) in the
+entry's home module, whose body is a reference to `System.environmentInit`.
+Then it runs `AssignMVarIds.assignIds`, whose module docstring describes the
+ids. The node is built with names and so is inserted before the ids are
+assigned.
 
 The entry is the `Define` or `TrackedDefine` with that name in the given root
 module. `findEntryPointId` and `findNodeAnnotationType` look up the entry and a
 node's annotation in the graph after assignment.
 
-@docs Assigned, FlagsDecoder, assignIn
+@docs Assigned, Flags, FlagsInit, assignIn
 @docs flagsDecoderName, findEntryPointId, findNodeAnnotationType
 
 -}
 
-import Compiler.Canonicalize.Effects as Effects
 import Compiler.Core.Annotation as A
 import Compiler.Core.Name as Name exposing (Name)
 import Compiler.Core.TypeIds as TypeIds
@@ -35,15 +41,12 @@ import Compiler.IR.Canonical.Alias as Type
 import Compiler.IR.Runtime.EcoEnvironment as EcoEnvironment
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.LocalOpt.Typed.Names as Names
-import Compiler.LocalOpt.Typed.Port as Port
 import Compiler.PreMono.AssignMVarIds as AssignMVarIds
 import Data.Map as DMap
-import System.Crash exposing (crash)
 
 
 {-| A typed graph after id assignment, with the id-supply state that produced
-it, the flags decoder (`Nothing` when the entry is not a `Program` or no entry
-was found), and the root module the entry is looked up in.
+it, the entry's flags, and the root module the entry is looked up in.
 
 Every `MVarId`, source-lambda id and `ArrowId` already exists on `graph`, so a
 pass that creates or copies a node must take new ids from `mvarState` (through
@@ -52,28 +55,42 @@ pass that creates or copies a node must take new ids from `mvarState` (through
 -}
 type alias Assigned =
     { graph : TOpt.GlobalGraph TypeIds.MVarId
-    , flags : Maybe FlagsDecoder
+    , flags : Flags
     , mvarState : AssignMVarIds.GlobalMVarState
     , entryHome : ModuleName.Canonical
     }
 
 
-{-| The synthetic flags-decoder global and its annotation type after id
-assignment. The pre-mono passes keep a `Define`'s annotation, so the type is
-the one the node has in every later graph. `fromJson` is False when the decoder
-ignores the host's JSON, as eco/system's `Environment` decoder does.
+{-| What a program's flags are.
+
+`FlagsFromHost` is a `Program` whose flags the host gives as a value of the
+flags type, the first type argument of the entry's `Program` type.
+`FlagsEnvironment` is a `Program` whose flags are eco/system's `Environment`,
+which the runtime builds by calling the flags init with `()`. `NoFlags` is any
+other entry, and the case where no entry was found.
+
 -}
-type alias FlagsDecoder =
+type Flags
+    = FlagsFromHost
+    | FlagsEnvironment FlagsInit
+    | NoFlags
+
+
+{-| The synthetic flags-init global and its annotation type, `() -> Environment`,
+after id assignment. The pre-mono passes keep a `Define`'s annotation, so the
+type is the one the node has in every later graph.
+-}
+type alias FlagsInit =
     { global : TOpt.Global
     , tipe : Can.Type TypeIds.MVarId
-    , fromJson : Bool
     }
 
 
-{-| Returns the `Assigned` form of `graph`: the flags decoder for the entry
-named `entryPointName` in module `entryHome` is inserted, then ids are
-assigned. The module is kept in the result as `entryHome`, so that the
-monomorphizer enters the same definition.
+{-| Returns the `Assigned` form of `graph`: the flags of the entry named
+`entryPointName` in module `entryHome` are classified, the flags init node is
+inserted for an `Environment` program, then ids are assigned. The module is
+kept in the result as `entryHome`, so that the monomorphizer enters the same
+definition.
 
 The pair is passed to `AssignMVarIds.assignIds` as its `useSolverRoots` and
 `censusOn` arguments.
@@ -82,8 +99,8 @@ The pair is passed to `AssignMVarIds.assignIds` as its `useSolverRoots` and
 assignIn : ( Bool, Bool ) -> ModuleName.Canonical -> Name -> TOpt.GlobalGraph Name -> Assigned
 assignIn ( useSolverRoots, censusOn ) entryHome entryPointName graph =
     let
-        ( graphWithFlags, maybeFlags ) =
-            insertFlagsDecoderNode entryHome entryPointName graph
+        ( graphWithFlags, flagsKind ) =
+            insertFlagsInitNode entryHome entryPointName graph
 
         ( assignedGraph, mvarState ) =
             AssignMVarIds.assignIds useSolverRoots censusOn graphWithFlags
@@ -93,17 +110,26 @@ assignIn ( useSolverRoots, censusOn ) entryHome entryPointName graph =
     in
     { graph = assignedGraph
     , flags =
-        Maybe.andThen
-            (\( global, fromJson ) ->
-                Maybe.map (\tipe -> FlagsDecoder global tipe fromJson) (findNodeAnnotationType global assignedNodes)
-            )
-            maybeFlags
+        case flagsKind of
+            Host ->
+                FlagsFromHost
+
+            Environment global ->
+                case findNodeAnnotationType global assignedNodes of
+                    Just tipe ->
+                        FlagsEnvironment (FlagsInit global tipe)
+
+                    Nothing ->
+                        NoFlags
+
+            None ->
+                NoFlags
     , mvarState = mvarState
     , entryHome = entryHome
     }
 
 
-{-| The name of the synthetic flags-decoder global. The `$` cannot appear in an
+{-| The name of the synthetic flags-init global. The `$` cannot appear in an
 Elm identifier, so the name cannot collide with a user definition.
 -}
 flagsDecoderName : Name
@@ -111,79 +137,81 @@ flagsDecoderName =
     "main$flagsDecoder"
 
 
-{-| Returns the graph with a flags-decoder node added, and that node's global
-with whether the decoder reads the host's JSON, when the entry named
-`entryPointName` is a `Program`; otherwise the graph unchanged and `Nothing`.
+{-| The kind of flags an entry takes, found before ids are assigned: `Host`,
+`Environment` with the global of the inserted flags-init node, or `None`.
+-}
+type FlagsKind
+    = Host
+    | Environment TOpt.Global
+    | None
 
-The entry is the `Define` or `TrackedDefine` with that name in `entryHome`. Its
-type is deep-dealiased; when the result is
-`Platform.Program flags model msg`, a `Define` of type `Json.Decode.Decoder flags`
-is inserted under `flagsDecoderName` in the entry's home module. Its body is a
-reference to `System.environmentDecoder` when `EcoEnvironment.isEnvironmentFlags`
-holds for the type as written, and otherwise the decoder `Port.toFlagsDecoder`
-builds for `flags` as `Effects.checkPayload` validates it. Flags it rejects
-crash the compiler: `Compiler.LocalOpt.Typed.Module` has already reported them.
+
+{-| Returns the graph with a flags-init node added, and the kind of the entry's
+flags, as `classifyFlags` decides for the entry named `entryPointName`; a
+missing entry has `None`.
+
+The entry is the `Define` or `TrackedDefine` with that name in `entryHome`.
 
 -}
-insertFlagsDecoderNode : ModuleName.Canonical -> Name -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph Name, Maybe ( TOpt.Global, Bool ) )
-insertFlagsDecoderNode entryHome entryPointName ((TOpt.GlobalGraph nodes _ _ _) as graph) =
+insertFlagsInitNode : ModuleName.Canonical -> Name -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph Name, FlagsKind )
+insertFlagsInitNode entryHome entryPointName ((TOpt.GlobalGraph nodes _ _ _) as graph) =
     case findEntryPointId entryHome entryPointName nodes of
         Nothing ->
-            ( graph, Nothing )
+            ( graph, None )
 
         Just ( _, tipe ) ->
-            insertDecoderFor entryHome tipe graph
+            classifyFlags entryHome tipe graph
 
 
-{-| Adds the flags decoder for an entry in `home` of type `tipe`, when that
-type is a `Program`, as `insertFlagsDecoderNode` describes.
+{-| Classifies the flags of an entry in `home` of type `tipe`.
+
+The type is deep-dealiased. A `Platform.Program flags model msg` whose flags
+are `System.Environment`, as `EcoEnvironment.isEnvironmentFlags` decides on the
+type as written, gets a `Define` of type `() -> flags` under `flagsDecoderName`
+in `home`, whose body is a reference to `System.environmentInit`, and is
+`Environment`. Any other `Program` is `Host`, and any other type `None`.
+
 -}
-insertDecoderFor : ModuleName.Canonical -> Can.Type Name -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph Name, Maybe ( TOpt.Global, Bool ) )
-insertDecoderFor home tipe ((TOpt.GlobalGraph nodes fields annots roots) as graph) =
+classifyFlags : ModuleName.Canonical -> Can.Type Name -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph Name, FlagsKind )
+classifyFlags home tipe ((TOpt.GlobalGraph nodes fields annots roots) as graph) =
     case Type.deepDealias tipe of
         Can.TType hm nm [ flagsType, _, _ ] ->
             if hm == ModuleName.platform && nm == Name.program then
-                let
-                    decoderCanType : Can.Type Name
-                    decoderCanType =
-                        Can.TType ModuleName.jsonDecode "Decoder" [ flagsType ]
+                if EcoEnvironment.isEnvironmentFlags tipe then
+                    let
+                        initCanType : Can.Type Name
+                        initCanType =
+                            Can.tLambda Can.TUnit flagsType
 
-                    -- An eco/system Environment cannot come from JSON.
-                    ( deps, decoderExpr ) =
-                        if EcoEnvironment.isEnvironmentFlags tipe then
+                        ( deps, initExpr ) =
                             Names.run
                                 (Names.registerGlobal A.zero
                                     EcoEnvironment.systemHome
-                                    EcoEnvironment.environmentDecoderName
-                                    decoderCanType
+                                    EcoEnvironment.environmentInitName
+                                    initCanType
                                     Nothing
                                 )
 
-                        else
-                            case Effects.checkPayload flagsType of
-                                Ok payload ->
-                                    Names.run (Port.toFlagsDecoder payload)
+                        initGlobal : TOpt.Global
+                        initGlobal =
+                            TOpt.Global home flagsDecoderName
 
-                                Err _ ->
-                                    crash "Compiler.PreMono.EntryPrep.insertDecoderFor: the entry's flags passed Effects.checkPayload in LocalOpt.Typed.Module"
+                        node : TOpt.Node Name
+                        node =
+                            TOpt.Define initExpr deps { tipe = initCanType, tvar = Nothing }
+                    in
+                    ( TOpt.GlobalGraph (DMap.insert TOpt.toComparableGlobal initGlobal node nodes) fields annots roots
+                    , Environment initGlobal
+                    )
 
-                    flagsGlobal : TOpt.Global
-                    flagsGlobal =
-                        TOpt.Global home flagsDecoderName
-
-                    node : TOpt.Node Name
-                    node =
-                        TOpt.Define decoderExpr deps { tipe = decoderCanType, tvar = Nothing }
-                in
-                ( TOpt.GlobalGraph (DMap.insert TOpt.toComparableGlobal flagsGlobal node nodes) fields annots roots
-                , Just ( flagsGlobal, not (EcoEnvironment.isEnvironmentFlags tipe) )
-                )
+                else
+                    ( graph, Host )
 
             else
-                ( graph, Nothing )
+                ( graph, None )
 
         _ ->
-            ( graph, Nothing )
+            ( graph, None )
 
 
 {-| Returns the global and annotation type of the entry: the `Define` or

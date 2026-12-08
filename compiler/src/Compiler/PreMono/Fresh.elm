@@ -1544,12 +1544,6 @@ nodeExpr node =
         TOpt.TrackedDefine _ e _ _ ->
             Just e
 
-        TOpt.PortIncoming e _ _ ->
-            Just e
-
-        TOpt.PortOutgoing e _ _ ->
-            Just e
-
         _ ->
             Nothing
 

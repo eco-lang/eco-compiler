@@ -1126,9 +1126,8 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
         KERNEL_SYM(Elm_Kernel_Platform_leaf)
         KERNEL_SYM(Elm_Kernel_Platform_registerIncomingPort)
         KERNEL_SYM(Elm_Kernel_Platform_registerOutgoingPort)
-        KERNEL_SYM(Elm_Kernel_Platform_registerIncomingBytesPort)
-        KERNEL_SYM(Elm_Kernel_Platform_registerOutgoingBytesPort)
-        KERNEL_SYM(Elm_Kernel_Platform_registerFlagsDecoder)
+        KERNEL_SYM(Elm_Kernel_Platform_registerFlagsType)
+        KERNEL_SYM(Elm_Kernel_Platform_registerFlagsInit)
 
         // Process module
         KERNEL_SYM(Elm_Kernel_Process_sleep)

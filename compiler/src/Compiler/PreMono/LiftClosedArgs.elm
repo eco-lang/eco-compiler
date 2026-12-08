@@ -66,8 +66,8 @@ import Maybe.Extra as Maybe
 {-| The census's counts of lambda arguments, each candidate counted once.
 
 `candidates = closed + capturing`, and
-`closed = liftable + declinedCycle + declinedPort + declinedTailDef +
-declinedVarCycle + declinedLoopifiable`.
+`closed = liftable + declinedCycle + declinedTailDef + declinedVarCycle +
+declinedLoopifiable`.
 
 `byCallee` and `byCalleeLoopifiable` break `liftable` and
 `declinedLoopifiable` down by callee, keyed by the global's comparable name or,
@@ -84,7 +84,6 @@ type alias Metrics =
 
     -- How the closed candidates were classified
     , declinedCycle : Int
-    , declinedPort : Int
     , declinedTailDef : Int
     , declinedVarCycle : Int
     , declinedLoopifiable : Int
@@ -113,7 +112,6 @@ emptyMetrics =
     , closed = 0
     , capturing = 0
     , declinedCycle = 0
-    , declinedPort = 0
     , declinedTailDef = 0
     , declinedVarCycle = 0
     , declinedLoopifiable = 0
@@ -132,16 +130,14 @@ lambda found there could be lifted at all.
 
 `InDefine` is the body of an ordinary `Define` or `TrackedDefine`, the only
 scope in which a closed lambda can be liftable. `InCycle` is a member of a
-`Cycle` node, `InPort` the body of an incoming or outgoing port, and
-`InTailDef` the body of a `TailDef`, whether a `let`-bound tail loop or a
-`Cycle` member that is one; a nested `TailDef` body inside any scope is
-`InTailDef` too.
+`Cycle` node, and `InTailDef` the body of a `TailDef`, whether a `let`-bound
+tail loop or a `Cycle` member that is one; a nested `TailDef` body inside any
+scope is `InTailDef` too.
 
 -}
 type Scope
     = InDefine
     | InCycle
-    | InPort
     | InTailDef
 
 
@@ -204,12 +200,6 @@ walkNode ctx node =
 
         TOpt.TrackedDefine _ body _ _ ->
             walk { ctx | scope = InDefine } body
-
-        TOpt.PortIncoming body _ _ ->
-            walk { ctx | scope = InPort } body
-
-        TOpt.PortOutgoing body _ _ ->
-            walk { ctx | scope = InPort } body
 
         TOpt.Cycle _ valueDefs funcDefs _ ->
             let
@@ -312,9 +302,6 @@ classifyLambda calleeKey ctx lam body =
         case ctx.scope of
             InCycle ->
                 { ctx | metrics = { m2 | declinedCycle = m2.declinedCycle + 1 } }
-
-            InPort ->
-                { ctx | metrics = { m2 | declinedPort = m2.declinedPort + 1 } }
 
             InTailDef ->
                 { ctx | metrics = { m2 | declinedTailDef = m2.declinedTailDef + 1 } }
@@ -569,12 +556,6 @@ recursiveNames (TOpt.GlobalGraph nodes _ _ _) =
                     deps
 
                 TOpt.Cycle _ _ _ deps ->
-                    deps
-
-                TOpt.PortIncoming _ deps _ ->
-                    deps
-
-                TOpt.PortOutgoing _ deps _ ->
                     deps
 
                 _ ->

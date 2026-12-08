@@ -7,6 +7,7 @@
 #include "TypeGraph.hpp"
 #include "RuntimeExports.h"
 
+#include <atomic>
 #include <cstring>
 
 namespace Elm {
@@ -14,8 +15,11 @@ namespace tg {
 
 namespace {
 
-// The registered graph. Shared by every thread, unguarded: it is set once at startup, before any reader.
-const EcoTypeGraph* g_graph = nullptr;
+// The registered graph, shared by every thread. Set at startup on the eco thread, and read by host threads too
+// (a host building a value before or while the program runs, plans/native-port-values.md), hence atomic.
+std::atomic<const EcoTypeGraph*> g_graph{nullptr};
+// Bumped by every setGraph, so a cache keyed by type id can tell two graphs apart (tests swap fixtures).
+std::atomic<uint32_t> g_graphGeneration{0};
 
 // Returns the object the heap word `bits` names, or null for a constant or a null word.
 const void* addrOf(uint64_t bits) {
@@ -137,18 +141,24 @@ View viewCustom(const Slot& s, const EcoTypeInfo& t, EcoBuiltin b) {
 
 }  // namespace
 
-const EcoTypeGraph* graph() { return g_graph; }
+const EcoTypeGraph* graph() { return g_graph.load(std::memory_order_acquire); }
 
-void setGraph(const EcoTypeGraph* g) { g_graph = g; }
+uint32_t graphGeneration() { return g_graphGeneration.load(std::memory_order_acquire); }
+
+void setGraph(const EcoTypeGraph* g) {
+    if (g_graph.load(std::memory_order_relaxed) == g) return;
+    g_graph.store(g, std::memory_order_release);
+    g_graphGeneration.fetch_add(1, std::memory_order_acq_rel);
+}
 
 const char* string(uint32_t idx) {
-    const EcoTypeGraph* g = g_graph;
+    const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
     if (!g || !g->strings || idx >= g->string_count) return nullptr;
     return g->strings[idx];
 }
 
 const EcoCtorInfo* ctorAt(const EcoTypeInfo& t, uint32_t i) {
-    const EcoTypeGraph* g = g_graph;
+    const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
     if (!g || !g->ctors || i >= t.data.custom.ctor_count) return nullptr;
     uint32_t at = t.data.custom.first_ctor + i;
     return at < g->ctor_count ? &g->ctors[at] : nullptr;
@@ -170,19 +180,19 @@ uint32_t ctorFieldType(const EcoCtorInfo* c, uint32_t i) {
 }
 
 uint32_t fieldType(uint32_t fieldIndex) {
-    const EcoTypeGraph* g = g_graph;
+    const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
     if (!g || !g->fields || fieldIndex >= g->field_count) return kNoType;
     return g->fields[fieldIndex].type_id;
 }
 
 const char* fieldName(uint32_t fieldIndex) {
-    const EcoTypeGraph* g = g_graph;
+    const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
     if (!g || !g->fields || fieldIndex >= g->field_count) return nullptr;
     return string(g->fields[fieldIndex].name_index);
 }
 
 const EcoTypeMeta* meta(uint32_t id) {
-    const EcoTypeGraph* g = g_graph;
+    const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
     if (!g || !g->meta || id >= g->meta_count) return nullptr;
     return &g->meta[id];
 }
@@ -224,14 +234,14 @@ uint32_t typeArgCount(uint32_t id) {
 
 uint32_t typeArg(uint32_t id, uint32_t i) {
     const EcoTypeMeta* m = meta(id);
-    const EcoTypeGraph* g = g_graph;
+    const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
     if (!m || i >= m->item_count || !g->meta_items || m->first_item + i >= g->meta_item_count) return kNoType;
     return g->meta_items[m->first_item + i];
 }
 
 uint32_t recordSlotInNameOrder(uint32_t id, uint32_t k) {
     const EcoTypeMeta* m = meta(id);
-    const EcoTypeGraph* g = g_graph;
+    const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
     if (!m || k >= m->item_count || !g->meta_items || m->first_item + k >= g->meta_item_count) return k;
     return g->meta_items[m->first_item + k];
 }

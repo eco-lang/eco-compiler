@@ -960,23 +960,19 @@ specializeCycleValue vexpr demand s0 =
 
 {-| Specializes the port `name` of module `home` at `requestedMonoType`, the one-parameter
 function type from `paramType` to `resultType`, as a closure that calls the
-kernel `Elm.Platform.leaf` with the port's name and a value.
-
-For an incoming port the value is the closure's argument, and the port's own
-decoder (`expr`) is enqueued as a spec of the port global at the decoder's
-type; its id is recorded with the port. For an outgoing port the value is the
-argument passed through the encoder, which is translated inline. A bytes port
-(`Mono.portCarriesBytes`) has no codec: an incoming one enqueues no decoder,
-and an outgoing one puts its argument in the leaf as it is (PORT_008). With LSS on,
-every lambda set in the port's type is made ⊤ first, since the port's functions
-are handed to the runtime.
+kernel `Elm.Platform.leaf` with the port's name and its argument: the payload
+of an outgoing port, the tagger of an incoming one. No encoder or decoder runs:
+the runtime reads and builds the Elm values themselves (PORT\_002). The port is
+recorded with its payload type (`Mono.portPayloadType`). With LSS on, every
+lambda set in the port's type is made ⊤ first, since the port's functions are
+handed to the runtime.
 
 -}
-specializePort : Bool -> ModuleName.Canonical -> Name -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Mono.MonoType -> Mono.MonoType -> Mono.MonoType -> Step Mono.MonoNode
-specializePort incoming home name expr canType requestedMonoType paramType resultType s0 =
+specializePort : Bool -> ModuleName.Canonical -> Name -> Can.Type TypeIds.MVarId -> Mono.MonoType -> Mono.MonoType -> Mono.MonoType -> Step Mono.MonoNode
+specializePort incoming home name canType requestedMonoType paramType resultType s0 =
     case poisonPortArrowsIfOn canType s0 of
         s1 ->
-            specializePortBody incoming home name expr canType requestedMonoType paramType resultType s1
+            specializePortBody incoming home name canType requestedMonoType paramType resultType s1
 
 
 {-| Makes every lambda set in `canType` ⊤ in the store when LSS is on.
@@ -994,10 +990,12 @@ poisonPortArrowsIfOn canType s =
         s
 
 
-{-| Builds the port closure that `specializePort` describes.
+{-| Builds the port closure that `specializePort` describes. The leaf kernel's
+value parameter is `Mono.portLeafValueType`, so the argument is passed boxed
+whatever the payload type is.
 -}
-specializePortBody : Bool -> ModuleName.Canonical -> Name -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Mono.MonoType -> Mono.MonoType -> Mono.MonoType -> Step Mono.MonoNode
-specializePortBody incoming home name expr canType requestedMonoType paramType resultType s0 =
+specializePortBody : Bool -> ModuleName.Canonical -> Name -> Can.Type TypeIds.MVarId -> Mono.MonoType -> Mono.MonoType -> Mono.MonoType -> Step Mono.MonoNode
+specializePortBody incoming home name canType requestedMonoType paramType resultType s0 =
     -- Classifying the port's type records its read-backs for the saturation check.
     case classifyAs Mono.tkClassMisc canType (demandUnify canType requestedMonoType s0) of
         ( _, s1 ) ->
@@ -1022,8 +1020,8 @@ specializePortBody incoming home name expr canType requestedMonoType paramType r
                         nameLit =
                             Mono.MonoLiteral (Mono.LStr portName) Mono.MString
 
-                        leafKernel valueType =
-                            Mono.MonoVarKernel region "Elm" "Platform" "leaf" (Mono.mFunction Mono.topSynth [ Mono.MString, valueType ] resultType)
+                        leafKernel =
+                            Mono.MonoVarKernel region "Elm" "Platform" "leaf" (Mono.mFunction Mono.topSynth [ Mono.MString, Mono.portLeafValueType ] resultType)
 
                         closureInfo =
                             { lambdaId = lambdaId
@@ -1035,96 +1033,23 @@ specializePortBody incoming home name expr canType requestedMonoType paramType r
                             , captureAbi = Nothing
                             }
 
-                        bytesPort =
-                            Mono.portCarriesBytes incoming paramType
-
-                        -- The leaf of an incoming port, or of an outgoing bytes
-                        -- port, holds the closure's argument itself.
-                        bareLeafWrapper =
+                        wrapper =
                             Mono.MonoClosure closureInfo
-                                (Mono.MonoCall region (leafKernel paramType) [ nameLit, paramVar ] resultType Mono.defaultCallInfo)
+                                (Mono.MonoCall region leafKernel [ nameLit, paramVar ] resultType Mono.defaultCallInfo)
                                 requestedMonoType
+
+                        registration =
+                            { name = portName
+                            , key = Mono.toComparableGlobal portGlobal
+                            , incoming = incoming
+                            , payloadType = Mono.portPayloadType incoming paramType
+                            }
                     in
-                    if incoming && bytesPort then
-                        ( Mono.MonoPortIncoming bareLeafWrapper requestedMonoType
-                        , recordPort { name = portName, key = Mono.toComparableGlobal portGlobal, incoming = True, decoderSpecId = Nothing, bytes = True, schema = "" } s3
-                        )
-
-                    else if incoming then
-                        case classifyAs Mono.tkClassMisc (TOpt.typeOf expr) s3 of
-                            ( decoderMonoType, s4 ) ->
-                                case Engine.enqueueSpec portGlobal decoderMonoType s4 of
-                                    ( decoderSpecId, s5 ) ->
-                                        ( Mono.MonoPortIncoming bareLeafWrapper requestedMonoType
-                                        , recordPort { name = portName, key = Mono.toComparableGlobal portGlobal, incoming = True, decoderSpecId = Just decoderSpecId, bytes = False, schema = incomingSchema paramType } s5
-                                        )
-
-                    else if bytesPort then
-                        ( Mono.MonoPortOutgoing bareLeafWrapper requestedMonoType
-                        , recordPort { name = portName, key = Mono.toComparableGlobal portGlobal, incoming = False, decoderSpecId = Nothing, bytes = True, schema = "" } s3
-                        )
+                    if incoming then
+                        ( Mono.MonoPortIncoming wrapper requestedMonoType, recordPort registration s3 )
 
                     else
-                        case translate expr (connectEncoderType expr canType s3) of
-                            ( encoderMono, s4 ) ->
-                                let
-                                    encodedType =
-                                        case Mono.typeOf encoderMono of
-                                            Mono.MFunction _ _ r ->
-                                                Hash.value r
-
-                                            t ->
-                                                t
-
-                                    encodedExpr =
-                                        Mono.MonoCall region encoderMono [ paramVar ] encodedType Mono.defaultCallInfo
-
-                                    body =
-                                        Mono.MonoCall region (leafKernel encodedType) [ nameLit, encodedExpr ] resultType Mono.defaultCallInfo
-
-                                    wrapper =
-                                        Mono.MonoClosure closureInfo body requestedMonoType
-                                in
-                                ( Mono.MonoPortOutgoing wrapper requestedMonoType
-                                , recordPort { name = portName, key = Mono.toComparableGlobal portGlobal, incoming = False, decoderSpecId = Nothing, bytes = False, schema = "" } s4
-                                )
-
-
-{-| Returns the `Mono.payloadSchema` of the payload an incoming JSON port's
-tagger type `taggerType` takes.
--}
-incomingSchema : Mono.MonoType -> String
-incomingSchema taggerType =
-    case taggerType of
-        Mono.MFunction _ (payload :: _) _ ->
-            Mono.payloadSchema (Hash.value payload)
-
-        _ ->
-            ""
-
-
-{-| Connects an outgoing port's encoder expression to the function type
-`payload -> r`, where `payload` is the port's parameter type and `r` is a fresh
-variable, so that the encoder's type is a function at the payload type rather
-than a bare variable. Best effort; a port type that is not a function changes
-nothing.
--}
-connectEncoderType : TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
-connectEncoderType expr portCanType s0 =
-    case portCanType of
-        Can.TLambda _ payloadCan _ ->
-            case Store.loadType (TOpt.typeOf expr) s0 of
-                ( encVar, s1 ) ->
-                    case Store.loadTypeS payloadCan s1 of
-                        ( payloadVar, s2 ) ->
-                            case Engine.freshVar (Vars.FlexVar Nothing) s2 of
-                                ( resVar, s3 ) ->
-                                    case Engine.freshVar (Vars.Structure (Vars.Fun1 payloadVar resVar)) s3 of
-                                        ( funVar, s4 ) ->
-                                            unifyStepBestEffort encVar funVar s4
-
-        _ ->
-            s0
+                        ( Mono.MonoPortOutgoing wrapper requestedMonoType, recordPort registration s3 )
 
 
 {-| Adds a port registration to the state unless one with the same key is
@@ -3786,10 +3711,10 @@ memberIdForDepth g d groundKey s0 =
                         -- Members are minted only for arrow-typed references, and an enum is not a function.
                         ( Nothing, s0 )
 
-                    Just (TOpt.PortIncoming _ _ _) ->
+                    Just (TOpt.PortIncoming _) ->
                         ( Nothing, s0 )
 
-                    Just (TOpt.PortOutgoing _ _ _) ->
+                    Just (TOpt.PortOutgoing _) ->
                         ( Nothing, s0 )
 
                     Just _ ->

@@ -226,12 +226,6 @@ checkNode env context node =
                 ++ List.concatMap (checkDef defEnv context) defs
                 ++ List.concatMap (checkTailDefAnnotation env context) defs
 
-        TOpt.PortIncoming expr _ _ ->
-            checkExpr env context expr
-
-        TOpt.PortOutgoing expr _ _ ->
-            checkExpr env context expr
-
         _ ->
             []
 

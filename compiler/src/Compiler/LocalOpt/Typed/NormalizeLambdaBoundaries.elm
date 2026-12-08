@@ -409,7 +409,7 @@ renameChoice env choice =
 
 
 {-| Returns the graph with lambda boundaries removed from the expressions of
-every definition, cycle and port node. Each node gets one fresh-name supply,
+every definition and cycle node. Each node gets one fresh-name supply,
 threaded through all of its expressions, so no two case boundaries of a node
 mint the same parameter name.
 -}
@@ -442,12 +442,6 @@ normalizeNode node =
                     mapCtx normalizeDef functions ctx1
             in
             TOpt.Cycle names newValues newFunctions deps
-
-        TOpt.PortIncoming expr deps meta ->
-            TOpt.PortIncoming (Tuple.first (normalizeExpr expr emptyRenameCtx)) deps meta
-
-        TOpt.PortOutgoing expr deps meta ->
-            TOpt.PortOutgoing (Tuple.first (normalizeExpr expr emptyRenameCtx)) deps meta
 
         _ ->
             node

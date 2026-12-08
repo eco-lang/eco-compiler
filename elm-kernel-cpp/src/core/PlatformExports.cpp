@@ -123,38 +123,30 @@ HPtr Elm_Kernel_Platform_leaf(HPtr home, HPtr value) {
     return HPtr::fromBits(encode(bag));
 }
 
-// The port and flags-decoder registrations are called from the generated @__eco_register_ports preamble
-// before Platform.worker runs. A port name is the bare port name; PortRuntime rejects a duplicate
-// (invariant PORT_001). A name that is an embedded constant (the empty String) registers as "".
+// The port and flags registrations are called from the generated @__eco_register_ports preamble before
+// Platform.worker runs (CGEN_101). A port name is the bare port name; PortRuntime rejects a duplicate (PORT_001).
+// A name that is an embedded constant (the empty String) registers as "". A type id names an entry of the
+// program's type graph (plans/native-port-values.md).
 
-HPtr Elm_Kernel_Platform_registerIncomingPort(HPtr name, HPtr decoder, HPtr schema) {
-    HPointer decoderHP = decode(decoder.toBits());
-    // The payload descriptor (PORT_009) is an Elm string literal, read like the name.
-    Elm::Platform::PortRuntime::instance().registerIncoming(portNameOf(name), decoderHP, portNameOf(schema));
+HPtr Elm_Kernel_Platform_registerIncomingPort(HPtr name, int64_t typeId) {
+    Elm::Platform::PortRuntime::instance().registerIncoming(portNameOf(name), static_cast<uint32_t>(typeId));
     return HPtr::fromBits(encode(alloc::unit()));
 }
 
-// A bytes port, whose whole payload is Bytes, has no decoder: the runtime hands the bytes over as they are
-// (PORT_008).
-HPtr Elm_Kernel_Platform_registerIncomingBytesPort(HPtr name) {
-    Elm::Platform::PortRuntime::instance().registerIncomingBytes(portNameOf(name));
+HPtr Elm_Kernel_Platform_registerOutgoingPort(HPtr name, int64_t typeId) {
+    Elm::Platform::PortRuntime::instance().registerOutgoing(portNameOf(name), static_cast<uint32_t>(typeId));
     return HPtr::fromBits(encode(alloc::unit()));
 }
 
-HPtr Elm_Kernel_Platform_registerOutgoingBytesPort(HPtr name) {
-    Elm::Platform::PortRuntime::instance().registerOutgoing(portNameOf(name), /*bytes=*/true);
+// The type of the flags a host gives the program (PORT_007).
+HPtr Elm_Kernel_Platform_registerFlagsType(int64_t typeId) {
+    Elm::Platform::PlatformRuntime::instance().setFlagsType(static_cast<uint32_t>(typeId));
     return HPtr::fromBits(encode(alloc::unit()));
 }
 
-// initWorker runs this decoder on the flags JSON the host supplies.
-HPtr Elm_Kernel_Platform_registerFlagsDecoder(HPtr decoder) {
-    HPointer decoderHP = decode(decoder.toBits());
-    Elm::Platform::PlatformRuntime::instance().setFlagsDecoder(decoderHP);
-    return HPtr::fromBits(encode(alloc::unit()));
-}
-
-HPtr Elm_Kernel_Platform_registerOutgoingPort(HPtr name) {
-    Elm::Platform::PortRuntime::instance().registerOutgoing(portNameOf(name), /*bytes=*/false);
+// The closure `() -> flags` an eco/system Environment program's flags come from; initWorker calls it with unit.
+HPtr Elm_Kernel_Platform_registerFlagsInit(HPtr thunk) {
+    Elm::Platform::PlatformRuntime::instance().setFlagsInit(decode(thunk.toBits()));
     return HPtr::fromBits(encode(alloc::unit()));
 }
 

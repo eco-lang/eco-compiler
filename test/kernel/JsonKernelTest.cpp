@@ -35,9 +35,6 @@
 using namespace Elm;
 namespace Ex = Elm::Kernel::Export;
 
-extern "C" HPtr eco_json_run_on_utf8(HPtr decoder, const char* text, size_t n);
-extern "C" char* eco_json_encode_utf8(HPtr value, size_t* len);
-
 namespace {
 
 struct Tree {
@@ -109,14 +106,6 @@ void expectText(Tree& t, const std::string& in, const std::string& want) {
     size_t v = parse(t, in);
     std::string got = encode(t, v);
     if (got != want) TEST_FAIL("parse+encode `" + in + "`: got `" + got + "`, want `" + want + "`");
-    // The host entries agree with the Elm-String ones.
-    size_t len = 0;
-    char* host = eco_json_encode_utf8(t[v], &len);
-    std::string hostText(host, len);
-    std::free(host);
-    if (hostText != want) TEST_FAIL("eco_json_encode_utf8 `" + in + "`: got `" + hostText + "`");
-    HPtr r = eco_json_run_on_utf8(Elm_Kernel_Json_decodeValue(), in.data(), in.size());
-    if (!isOk(r)) TEST_FAIL("eco_json_run_on_utf8 rejected `" + in + "`");
 }
 
 void* identityEvaluator(void* args[]) { return args[0]; }
@@ -216,13 +205,6 @@ void test_parse_errors() {
         std::string e = parseError(t, b);
         if (e.rfind("This is not valid JSON! ", 0) != 0) TEST_FAIL(std::string("accepted or wrong message: `") + b + "`: " + e);
     }
-    // Invalid UTF-8 from a host is rejected; the same bytes cannot come from an Elm String.
-    const char hostBad[] = "\"\xC3\x28\"";
-    TEST_ASSERT(!isOk(eco_json_run_on_utf8(Elm_Kernel_Json_decodeValue(), hostBad, sizeof hostBad - 1)));
-    const char overlong[] = "\"\xC0\xAF\"";
-    TEST_ASSERT(!isOk(eco_json_run_on_utf8(Elm_Kernel_Json_decodeValue(), overlong, sizeof overlong - 1)));
-    const char surrogateUtf8[] = "\"\xED\xA0\x80\"";
-    TEST_ASSERT(!isOk(eco_json_run_on_utf8(Elm_Kernel_Json_decodeValue(), surrogateUtf8, sizeof surrogateUtf8 - 1)));
 }
 
 // ---- J3: == and the hash on Values ------------------------------------------------------------------------

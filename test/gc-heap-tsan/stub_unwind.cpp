@@ -1,12 +1,10 @@
 // threaded-gc-05c D9: a no-frames StackUnwind for the heap TSan driver (the
-// driver keeps every live value in RootSet roots, never in stack-map slots).
+// driver keeps every live value in RootSet roots, never in stack-map slots). Built with ECO_STUB_UNWIND, so
+// captureHere (StackUnwindCapture.hpp) captures nothing.
 #include "StackUnwind.hpp"
 
 namespace Elm::StackUnwind {
-struct Context::Impl {};
 struct Cursor::Impl {};
-Context::Context() : impl_(new Impl) {}
-Context::~Context() = default;
 Cursor::Cursor(Context&) : impl_(new Impl) {}
 Cursor::~Cursor() = default;
 bool Cursor::step() { return false; }

@@ -5,7 +5,7 @@
  *   - eco_app_start ready handshake (init effects dispatched before return)
  *   - buffer-until-first-subscribe semantics
  *   - port introspection
- *   - eco_port_send -> decode -> tagger -> update round trip
+ *   - value subscriber -> retain -> eco_port_send_value -> tagger -> update round trip
  *   - cooperative eco_app_stop / eco_app_join
  *
  * Build:
@@ -26,19 +26,19 @@
 
 static int got_echo = 0;
 
-static void on_echo_out(const char* json, void* user) {
+static void on_echo_out(const eco_value* payload, void* user) {
     (void)user;
-    printf("HOST echoOut: %s\n", json);
+    printf("HOST echoOut: %lld\n", (long long)eco_value_int(payload));
     fflush(stdout);
     got_echo = 1;
-    /* Bounce it back into the program (the Elm side logs + finishes). */
-    eco_port_send("echoIn", json);
+    /* Bounce it back into the program (the Elm side logs + finishes): kept, then sent, which takes the reference. */
+    eco_port_send_value(eco_port_get("echoIn"), eco_value_retain(payload));
 }
 
 int main(int argc, char** argv) {
     /* Subscribe BEFORE start: the program's init command (echoOut 42) must
      * reach us even though it fires during initialization. */
-    eco_port_subscribe("echoOut", on_echo_out, NULL);
+    eco_port_subscribe_value(eco_port_get("echoOut"), on_echo_out, NULL, NULL);
 
     if (eco_app_start(argc, argv, NULL) != 0) {
         fprintf(stderr, "eco_app_start failed\n");

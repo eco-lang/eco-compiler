@@ -19,7 +19,7 @@ written by hand because `Debug.toString` is not available to a build compiled
 with `--optimize`.
 
 The written form is deliberately partial, so a match is weaker than equality
-of the graphs. Only the main entry, the flags decoder, the number of ports,
+of the graphs. Only the main entry, the flags init, the number of ports,
 the node array and the registry's reverse mapping are written; the other
 fields of the graph are not compared. Within those, not compared: the lambda
 counter; the module of a global; the
@@ -153,7 +153,7 @@ nth i lines =
 
 
 {-| Returns the lines a graph is compared by: a header line with the main entry,
-the flags decoder's spec id and the number of ports, then one line per slot of
+the flags init's spec id and the number of ports, then one line per slot of
 the node array, holding the slot's node and its registry entry.
 -}
 serializeGraph : Mono.MonoGraph -> List String

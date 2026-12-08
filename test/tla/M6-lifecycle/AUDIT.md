@@ -754,3 +754,12 @@ step and cannot block one. Off (the default), nothing is registered.
 No atomic step, lock, shared heap location or memory order of any modelled protocol is added, removed or reordered.
 MAPPING.md's row for the other `std::atexit` handlers now names the String search census dump too. **Verdict: no
 model change needed.**
+
+## 2026-12-08: native port values step 8 (collections inside host callbacks)
+
+Change: a collection may now start inside a host callback on the eco thread, from a direct-builder call
+(`AllowCollectScope`, HEAP_083/HEAP_096); `PauseEndHook`'s HEAP_083 abort is unchanged otherwise. The pause is an
+ordinary eco-thread pause (gang start, helper pool, stop), started from a deeper frame; the helper threads, the
+pool, fork handling and process exit see nothing different, and no lock is held by the callback's frames (the port
+registry's mutexes are released before any callback). No atomic step, lock or lifecycle transition is added,
+removed or reordered. **Verdict: no model change needed.** Canary green.

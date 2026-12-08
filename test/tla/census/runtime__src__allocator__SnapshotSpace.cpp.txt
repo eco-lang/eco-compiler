@@ -1,0 +1,20 @@
+base_.store(static_cast<char*>(p), std::memory_order_release);
+char* base = base_.load(std::memory_order_relaxed);
+committed_.fetch_add(bytes, std::memory_order_relaxed);
+committed_.fetch_add(kGranule, std::memory_order_relaxed);
+committed_.fetch_sub(c->size, std::memory_order_relaxed);
+committed_.fetch_sub(toRelease->size, std::memory_order_relaxed);
+if (base_.load(std::memory_order_relaxed) != nullptr) return true;
+if (c->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+if (s == nullptr || s->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+if (toRelease && toRelease->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+live_chunks_.fetch_add(1, std::memory_order_relaxed);
+live_chunks_.fetch_add(1, std::memory_order_relaxed);
+live_chunks_.fetch_sub(1, std::memory_order_relaxed);
+live_chunks_.fetch_sub(1, std::memory_order_relaxed);
+size_t off = static_cast<size_t>(p - base_.load(std::memory_order_relaxed));
+small_->refs.fetch_add(1, std::memory_order_relaxed);
+std::lock_guard<std::mutex> lock(mutex_);
+std::lock_guard<std::mutex> lock(mutex_);
+std::lock_guard<std::mutex> lock(mutex_);
+void ref(Snapshot* s) { s->refs.fetch_add(1, std::memory_order_relaxed); }

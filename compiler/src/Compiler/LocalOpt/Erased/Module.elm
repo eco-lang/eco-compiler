@@ -432,7 +432,7 @@ addDefHelp region annotations home name args body ((Opt.LocalGraph _ nodes field
                         |> ReportingResult.ok
 
                 else if hm == ModuleName.platform && nm == Name.program then
-                    case Effects.checkPayload flags of
+                    case Effects.checkPayload Effects.JsPorts flags of
                         Ok payload ->
                             Port.toFlagsDecoder payload |> Names.map (Opt.Dynamic message) |> Names.run |> addMain |> ReportingResult.ok
 

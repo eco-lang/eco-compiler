@@ -62,12 +62,6 @@ tableNode node acc =
         TOpt.TrackedDefine _ body _ _ ->
             tableExpr body acc
 
-        TOpt.PortIncoming body _ _ ->
-            tableExpr body acc
-
-        TOpt.PortOutgoing body _ _ ->
-            tableExpr body acc
-
         TOpt.Cycle _ valueDefs funcDefs _ ->
             List.foldl (\d a -> List.foldl tableExpr a (defChildren d))
                 (List.foldl (\( _, e ) a -> tableExpr e a) acc valueDefs)

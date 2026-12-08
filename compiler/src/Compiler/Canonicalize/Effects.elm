@@ -1,4 +1,7 @@
-module Compiler.Canonicalize.Effects exposing (canonicalize, checkPayload)
+module Compiler.Canonicalize.Effects exposing
+    ( canonicalize, canonicalizeWith
+    , PortTarget(..), checkPayload
+    )
 
 {-| A module's `port` declarations and its `effect module` header follow rules
 that ordinary values do not, and this module checks those rules while turning
@@ -11,7 +14,9 @@ two shapes. An outgoing port is `payload -> Cmd msg`, where `msg` is a type
 variable. An incoming port is `(payload -> msg) -> Sub msg`, where the
 callback's result and the `Sub`'s argument are the same type variable. The
 _payload_ is the type of the value the port carries, and only some types may
-be one; `checkPayload` decides which.
+be one; `checkPayload` decides which, for a `PortTarget`. JavaScript takes the
+types Elm allows; native code takes more, since its ports carry Elm values
+rather than JSON.
 
 An _effect manager_ is the module named by an `effect module` header. It must
 define `init`, `onEffects` and `onSelfMsg`; `cmdMap` too if it manages commands,
@@ -21,6 +26,16 @@ be one of the custom types passed in.
 
 Problems are reported as `Compiler.Canonicalize.Error` errors, with
 the error-collecting behaviour of the `Compiler.Reporting.Result` combinators.
+
+
+# Canonicalization
+
+@docs canonicalize, canonicalizeWith
+
+
+# Payloads
+
+@docs PortTarget, checkPayload
 
 -}
 
@@ -48,7 +63,33 @@ type alias EResult i w a =
 
 
 
+-- ====== PORT TARGET ======
+
+
+{-| The back end a module's ports are compiled for, which decides the payload
+types they may carry (see `checkPayload`). `JsPorts` is the erased path, whose
+ports carry JSON; `NativePorts` is the typed path, whose ports carry Elm values.
+-}
+type PortTarget
+    = JsPorts
+    | NativePorts
+
+
+
 -- ====== CANONICALIZE ======
+
+
+{-| Returns the canonical form of `effects` for ports compiled to JavaScript, as
+`canonicalizeWith JsPorts` does.
+-}
+canonicalize :
+    Env.Env
+    -> List (A.Located Src.Value)
+    -> Dict Name.Name union
+    -> Src.Effects
+    -> EResult i w Can.Effects
+canonicalize =
+    canonicalizeWith JsPorts
 
 
 {-| Returns the canonical form of `effects`, checking it against the module's
@@ -65,20 +106,23 @@ looked for only after every effect type has been found, so a header naming an
 unknown type reports that and not a missing `cmdMap` or `subMap`; for a manager
 of both, `subMap` is looked for only once `cmdMap` has been found.
 
+Each port's payload is checked by `checkPayload target`.
+
 -}
-canonicalize :
-    Env.Env
+canonicalizeWith :
+    PortTarget
+    -> Env.Env
     -> List (A.Located Src.Value)
     -> Dict Name.Name union
     -> Src.Effects
     -> EResult i w Can.Effects
-canonicalize env values unions effects =
+canonicalizeWith target env values unions effects =
     case effects of
         Src.NoEffects ->
             ReportingResult.ok Can.NoEffects
 
         Src.Ports ports ->
-            ReportingResult.traverse (canonicalizePort env) ports
+            ReportingResult.traverse (canonicalizePort target env) ports
                 |> ReportingResult.map (Can.Ports << Dict.fromList)
 
         Src.Manager region manager ->
@@ -136,10 +180,11 @@ stored `func` is the canonical annotation as written. An outgoing port with no
 payload argument, more than one argument, or a `Cmd` argument that is not a
 type variable is rejected, as is an incoming port of any shape other than
 `(payload -> msg) -> Sub msg` with the same variable `msg` in both places.
+The payload is checked by `checkPayload target`.
 
 -}
-canonicalizePort : Env.Env -> Src.Port -> EResult i w ( Name.Name, Can.Port )
-canonicalizePort env (Src.Port _ ( _, A.At region portName ) tipe) =
+canonicalizePort : PortTarget -> Env.Env -> Src.Port -> EResult i w ( Name.Name, Can.Port )
+canonicalizePort target env (Src.Port _ ( _, A.At region portName ) tipe) =
     Type.toAnnotation env tipe
         |> ReportingResult.andThen
             (\(Can.Forall freeVars ctipe) ->
@@ -153,7 +198,7 @@ canonicalizePort env (Src.Port _ ( _, A.At region portName ) tipe) =
                                 [ outgoingType ] ->
                                     case msg of
                                         Can.TVar _ ->
-                                            case checkPayload outgoingType of
+                                            case checkPayload target outgoingType of
                                                 Ok payload ->
                                                     ReportingResult.ok
                                                         ( portName
@@ -179,7 +224,7 @@ canonicalizePort env (Src.Port _ ( _, A.At region portName ) tipe) =
                                     case msg of
                                         Can.TVar msg2 ->
                                             if msg1 == msg2 then
-                                                case checkPayload incomingType of
+                                                case checkPayload target incomingType of
                                                     Ok payload ->
                                                         ReportingResult.ok
                                                             ( portName
@@ -255,24 +300,33 @@ verifyManager tagRegion values name =
 -- ====== CHECK PAYLOAD TYPES ======
 
 
-{-| Checks whether a type can be carried by a port.
+{-| Checks whether a type can be carried by a port, or be a program's flags,
+compiled for `target`.
 
-The allowed types are `Int`, `Float`, `Bool`, `String`, `Json.Encode.Value`,
-`Bytes.Bytes`, the unit type, a `List`, `Maybe` or `Array` of an allowed type,
-and tuples and closed records whose parts are all allowed. Aliases are
-expanded before checking. Every other type is rejected, including `Char`, type
-variables, functions, extensible records and any other named type.
+For `JsPorts` the allowed types are `Int`, `Float`, `Bool`, `String`,
+`Json.Encode.Value`, `Bytes.Bytes`, the unit type, a `List`, `Maybe` or `Array`
+of an allowed type, and tuples and closed records whose parts are all allowed.
+Every other type is rejected, including `Char`, type variables, functions,
+extensible records and any other named type.
 
-An `Ok` carries the type as a `Can.Payload`. An `Err` carries the first
-offending part, not the whole type, and why it is rejected. Tuple parts are
-checked left to right and record fields in the order of their names.
+`NativePorts` also allows `Char`, and any other named type whose arguments are
+all allowed, as a `Can.PayloadNative` carrying the type: `Dict`, `Set`, custom
+types and `Dynamic` among them. Type variables, functions and extensible
+records are still rejected. What a named type holds is not known here, so
+whether it can really cross (no function inside, not opaque to the runtime)
+is checked after monomorphization, by `Compiler.Monomorphize.PortTypes`.
+
+Aliases are expanded before checking. An `Ok` carries the type as a
+`Can.Payload`. An `Err` carries the first offending part, not the whole type,
+and why it is rejected. Tuple parts and a named type's arguments are checked
+left to right, and record fields in the order of their names.
 
 -}
-checkPayload : Can.Type Name -> Result ( Can.Type Name, Error.InvalidPayload ) Can.Payload
-checkPayload tipe =
+checkPayload : PortTarget -> Can.Type Name -> Result ( Can.Type Name, Error.InvalidPayload ) Can.Payload
+checkPayload target tipe =
     case tipe of
         Can.TAlias _ _ args aliasedType ->
-            checkPayload (Type.dealias args aliasedType)
+            checkPayload target (Type.dealias args aliasedType)
 
         Can.TType home name args ->
             case args of
@@ -296,34 +350,34 @@ checkPayload tipe =
                         Ok Can.PayloadBytes
 
                     else
-                        Err ( tipe, Error.UnsupportedType name )
+                        checkNative target tipe name args
 
                 [ arg ] ->
                     if isList home name then
-                        Result.map Can.PayloadList (checkPayload arg)
+                        Result.map Can.PayloadList (checkPayload target arg)
 
                     else if isMaybe home name then
-                        Result.map Can.PayloadMaybe (checkPayload arg)
+                        Result.map Can.PayloadMaybe (checkPayload target arg)
 
                     else if isArray home name then
-                        Result.map Can.PayloadArray (checkPayload arg)
+                        Result.map Can.PayloadArray (checkPayload target arg)
 
                     else
-                        Err ( tipe, Error.UnsupportedType name )
+                        checkNative target tipe name args
 
                 _ ->
-                    Err ( tipe, Error.UnsupportedType name )
+                    checkNative target tipe name args
 
         Can.TUnit ->
             Ok Can.PayloadUnit
 
         Can.TTuple a b cs ->
             Result.map3 Can.PayloadTuple
-                (checkPayload a)
-                (checkPayload b)
+                (checkPayload target a)
+                (checkPayload target b)
                 (case cs of
                     Just c ->
-                        Result.map Just (checkPayload c)
+                        Result.map Just (checkPayload target c)
 
                     Nothing ->
                         Ok Nothing
@@ -340,18 +394,37 @@ checkPayload tipe =
 
         Can.TRecord fields Nothing ->
             Dict.foldl
-                (\fieldName field acc -> Result.andThen (\payloads -> Result.map (\payload -> Dict.insert fieldName payload payloads) (checkFieldPayload field)) acc)
+                (\fieldName field acc -> Result.andThen (\payloads -> Result.map (\payload -> Dict.insert fieldName payload payloads) (checkFieldPayload target field)) acc)
                 (Ok Dict.empty)
                 fields
                 |> Result.map Can.PayloadRecord
 
 
+{-| Checks a named type `tipe`, called `name`, with arguments `args`, that is
+none of the types both targets allow. `JsPorts` rejects it as an unsupported
+type. `NativePorts` accepts it as a `Can.PayloadNative` when every argument is
+allowed, checking them left to right.
+-}
+checkNative : PortTarget -> Can.Type Name -> Name.Name -> List (Can.Type Name) -> Result ( Can.Type Name, Error.InvalidPayload ) Can.Payload
+checkNative target tipe name args =
+    case target of
+        JsPorts ->
+            Err ( tipe, Error.UnsupportedType name )
+
+        NativePorts ->
+            List.foldl
+                (\arg acc -> Result.andThen (\() -> Result.map (\_ -> ()) (checkPayload target arg)) acc)
+                (Ok ())
+                args
+                |> Result.map (\() -> Can.PayloadNative tipe)
+
+
 {-| Checks the type of a record field as `checkPayload` does, keeping the
 field's index.
 -}
-checkFieldPayload : Can.FieldType Name -> Result ( Can.Type Name, Error.InvalidPayload ) ( Int, Can.Payload )
-checkFieldPayload (Can.FieldType index tipe) =
-    Result.map (Tuple.pair index) (checkPayload tipe)
+checkFieldPayload : PortTarget -> Can.FieldType Name -> Result ( Can.Type Name, Error.InvalidPayload ) ( Int, Can.Payload )
+checkFieldPayload target (Can.FieldType index tipe) =
+    Result.map (Tuple.pair index) (checkPayload target tipe)
 
 
 {-| Tells whether the type named `name` in module `home` is the `Basics` type

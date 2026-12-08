@@ -135,12 +135,6 @@ rewriteNode ctx node =
             in
             ( TOpt.Cycle names newValues newFuncs deps, ctxF )
 
-        TOpt.PortIncoming expr deps meta ->
-            Tuple.mapFirst (\e -> TOpt.PortIncoming e deps meta) (rewriteExpr ctx expr)
-
-        TOpt.PortOutgoing expr deps meta ->
-            Tuple.mapFirst (\e -> TOpt.PortOutgoing e deps meta) (rewriteExpr ctx expr)
-
         _ ->
             ( node, ctx )
 

@@ -541,10 +541,10 @@ RUN /opt/eco/bin/eco make src/PortEchoTest.elm --output=build/elm.so \
  && grep -q 'HOST exit: 0' /tmp/c-echo.log \
  && echo "OK: .so embedding round-trip; -lm contract verified both ways"
 
-# --- `.so` + C++ layer: the bundle's <eco/eco_embed.hpp> (plans/native-bytes-ports-2.md §2.12)
-# bytes_host.cpp drives test/embed/BytesEchoService.elm through typed port handles, borrowed bytes and
-# emits made inside the callback (written straight into the program's heap), and prints what comes
-# back. Built with only the bundle's include directory, warnings as errors.
+# --- `.so` + C++ layer: the bundle's <eco/eco_embed.hpp> (plans/native-bytes-ports-2.md §2.12,
+# plans/native-port-values.md) bytes_host.cpp drives test/embed/BytesEchoService.elm through port
+# handles, Bytes read in place through cursors and emits made inside the callback (written straight
+# into the program's heap), and prints what comes back. Built with only the bundle's include directory, warnings as errors.
 WORKDIR /smoke-bytes
 COPY test/eco-divergence/elm.json       /smoke-bytes/elm.json
 COPY test/embed/BytesEchoService.elm    /smoke-bytes/src/BytesEchoService.elm
@@ -572,9 +572,18 @@ RUN mkdir -p build \
 RUN cp -R /opt/eco/share/eco/examples/cpp-ports /smoke-cpp-ports \
  && cd /smoke-cpp-ports \
  && test -f README.md && test -f host.cpp && test -f src/Upcase.elm \
+ && test -f orders.cpp && test -f src/Orders.elm && test -f vault.cpp && test -f src/Vault.elm \
  && PATH=/opt/eco/bin:$PATH make \
  && printf 'hello, world\nsecond line\n' | timeout 60 ./upcase > /tmp/upcase.out 2> /tmp/upcase.err \
  && cat /tmp/upcase.out /tmp/upcase.err \
  && printf 'HELLO, WORLD\nSECOND LINE\n' | cmp - /tmp/upcase.out \
  && grep -qx 'summary: {"bytes":25,"chunks":1,"hostBytes":25,"lines":2}' /tmp/upcase.err \
- && echo "OK: examples/cpp-ports builds from the bundle with make, and runs"
+ && timeout 60 ./orders > /tmp/orders.out 2> /tmp/orders.err \
+ && cat /tmp/orders.out /tmp/orders.err \
+ && grep -qx 'host: 1 accepted' /tmp/orders.out \
+ && grep -qx 'verdict: Rejected 2 (OutOfStock "pear")' /tmp/orders.err \
+ && printf 'sealed notes\n' > notes.txt \
+ && timeout 60 ./vault \
+ && od -An -tx1 notes.txt.sealed | tr -d ' \n' > /tmp/sealed.hex \
+ && test "$(cat /tmp/sealed.hex)" = "293f3b363f3e7a34352e3f2950" \
+ && echo "OK: examples/cpp-ports (upcase, orders, vault) build from the bundle with make, and run"

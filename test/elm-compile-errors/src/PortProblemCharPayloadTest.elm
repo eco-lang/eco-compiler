@@ -8,6 +8,7 @@ outgoing port `charOut : Char -> Cmd msg` is declared.
 
 -}
 
+-- JS-ONLY: native ports carry Char (plans/native-port-values.md); Elm 0.19.1 and eco's JS target reject it
 -- COMPILE-ERROR: PORT ERROR
 -- CHECK: -- PORT ERROR -
 -- CHECK: The `charOut` port is trying to transmit a `Char` value:

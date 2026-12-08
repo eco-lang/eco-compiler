@@ -2712,7 +2712,9 @@ is a condition of the program rather than a fault of the compiler, which
 limit, the closure stage arity limit (`HEAP_078`), polymorphic recursion, and
 a construct the native backend does not support, such as a GLSL shader. A
 stage arity error gets a report of its own, with advice on staying under the
-limit.
+limit, and so do a Dynamic witness of a type that cannot have one
+(`DYNAMIC TYPE`) and a port or flags type native code cannot carry
+(`PORT TYPE`).
 
 -}
 toGenerateReport : Generate -> Help.Report
@@ -2779,6 +2781,20 @@ toGenerateReport problem =
                             ++ "type whose values hold functions, anywhere in the type, and no type variable left unresolved. "
                             ++ "Give the value a concrete type with an annotation, or keep functions out of it. "
                             ++ "These checks apply to native builds; Dynamic does not work under JavaScript."
+                    ]
+
+            else if String.startsWith "PORT TYPE" errorMessage then
+                Help.report "PORT TYPE"
+                    Nothing
+                    "This program has a port or flags of a type that native code cannot carry:"
+                    [ D.fromChars errorMessage |> D.red |> D.indent 4
+                    , D.reflow <|
+                        "A native port, and a native program's flags, carry Elm values that the host reads and builds "
+                            ++ "by their type. So the type must be concrete and hold no function, anywhere: no function type, "
+                            ++ "and no `Cmd`, `Sub`, `Task`, `Decoder` or other type whose values hold functions. Nor may it "
+                            ++ "hold a type whose values only a kernel knows, such as `Regex`, a `SeqDict`, a `Kv` or a file "
+                            ++ "handle. Records, tuples, lists, arrays, `Maybe`, `Dict`, `Set`, `Bytes`, `Char`, `Dynamic` and "
+                            ++ "custom types of those are all fine."
                     ]
 
             else

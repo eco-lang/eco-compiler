@@ -10,16 +10,18 @@ leaf names a module of package eco/system, the generated preamble
 `<home>` is the module name with every `.` replaced by `_`.
 
 The fixtures are graphs built by `generate`, holding only the given leaves, an
-extern `Main.main` and, optionally, a flags decoder. Each is printed with
+extern `Main.main` and, optionally, a flags init (the `() -> Environment`
+function the runtime calls to make an eco/system program's flags). Each is printed with
 `Compiler.GenerateMlir.BackendModule.generateProgram`, and the tests read the
 printed MLIR text.
 
   - Two eco/system leaves of the module `System` give exactly one registration
     call in the preamble, and it is the preamble's first call.
   - A leaf of `Socket.Udp` registers `Eco_System_registerManager_Socket_Udp`.
-  - With a flags decoder, the preamble's calls are, in order, the registration,
-    the decoder's value (the leaf's own specialization), and
-    `Elm_Kernel_Platform_registerFlagsDecoder`.
+  - With a flags init, the preamble's calls are, in order, the registration and
+    `Elm_Kernel_Platform_registerFlagsInit`, whose operand is the closure of
+    the flags init (here the leaf's own specialization, a function of one
+    argument, so an `eco.papCreate` of it).
   - With a manager leaf and no ports or flags, `main` calls the preamble and then
     `Main.main`.
   - An elm/time `Time` leaf gives no registration symbol anywhere in the text, no
@@ -62,17 +64,22 @@ suite =
                 registerPortsBody (generate [ ecoSystemLeaf "Socket.Udp" "subscription" ] False)
                     |> Maybe.map (List.filter isManagerRegistration << callees)
                     |> Expect.equal (Just [ "Eco_System_registerManager_Socket_Udp" ])
-        , Test.test "the registration comes first, before the flags decoder registration" <|
+        , Test.test "the registration comes first, before the flags init registration" <|
             \_ ->
                 case registerPortsBody (generate [ ecoSystemLeaf "System" "command" ] True) of
                     Nothing ->
                         Expect.fail "no @__eco_register_ports function was emitted"
 
                     Just body ->
-                        -- The flags decoder's value thunk is the leaf spec here.
-                        Expect.equal
-                            [ "Eco_System_registerManager_System", "System_command_$_0", "Elm_Kernel_Platform_registerFlagsDecoder" ]
-                            (callees body)
+                        -- The flags init is the leaf spec here, passed as a closure.
+                        Expect.all
+                            [ \b ->
+                                Expect.equal
+                                    [ "Eco_System_registerManager_System", "Elm_Kernel_Platform_registerFlagsInit" ]
+                                    (callees b)
+                            , \b -> Expect.equal True (String.contains "function = @System_command_$_0" b)
+                            ]
+                            body
         , Test.test "the main entry calls the preamble when only a manager needs it" <|
             \_ ->
                 generate [ ecoSystemLeaf "System" "command" ] False
@@ -132,8 +139,8 @@ leafType =
 
 {-| Returns the printed MLIR module for a graph holding `leaves`, in order, and
 an extern `Main.main` as the static main. When `withFlags` is true, the graph's
-flags decoder is the first leaf's specialization, which serves only as a
-function to name.
+flags init is the first leaf's specialization, which serves only as a function
+to name.
 -}
 generate : List Leaf -> Bool -> String
 generate leaves withFlags =
@@ -182,7 +189,7 @@ generate leaves withFlags =
 
                     else
                         Nothing
-                , flagsSchema = ""
+                , flagsType = Nothing
                 , lssMemberOrigins = Dict.empty
                 , lssMemberKinds = Dict.empty
                 , lssBlockedMembers = Dict.empty

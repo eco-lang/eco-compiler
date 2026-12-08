@@ -24,7 +24,8 @@ monomorphization from the table in `Compiler.IR.Kernel.Visibility`:
     only the fields whose declared type is not a bare type variable are
     followed, and of a function only the parameters are followed (the kernel builds those; it passes the
     results on without looking at them);
-  - the types of ports, and the type of the flags decoder, closed deny-all;
+  - the types of ports, the host flags' type and the type of the flags init,
+    closed deny-all;
   - every kernel-owned type (`Visibility.kernelOwned`) the program reaches;
   - a reference to a kernel alias (a global whose node is
     `MonoDefine (MonoVarKernel …)`, the shared specialization AliasForward
@@ -242,19 +243,30 @@ shapesOf env t =
             Analysis.ctorShapesOf env.typeEnv t
 
 
+{-| The deny-all roots of a program's flags: the type of the flags a host gives
+(`flagsType`), which the runtime builds, and the type of the flags init
+(`flagsDecoder`), a function the runtime calls.
+-}
 flagsRoots : Mono.MonoGraph -> List ( Mode, Mono.MonoType )
 flagsRoots (Mono.MonoGraph g) =
-    case g.flagsDecoder of
-        Just specId ->
-            case Array.get specId g.nodes |> Maybe.andThen identity of
+    let
+        hostRoots =
+            case g.flagsType of
+                Just t ->
+                    [ ( DenyAll, t ) ]
+
+                Nothing ->
+                    []
+
+        initRoots =
+            case g.flagsDecoder |> Maybe.andThen (\specId -> Array.get specId g.nodes |> Maybe.andThen identity) of
                 Just node ->
                     [ ( DenyAll, Mono.nodeType node ) ]
 
                 Nothing ->
                     []
-
-        Nothing ->
-            []
+    in
+    hostRoots ++ initRoots
 
 
 nodeRoots : Dict.Dict Int ( String, String ) -> Mono.MonoNode -> List ( Mode, Mono.MonoType )

@@ -161,7 +161,7 @@ to its final target, together with the longest chain followed
 and the number of aliases dropped because their chain revisits an alias.
 
 An alias definition is a `Define` or `TrackedDefine` whose body is exactly a
-bare `VarGlobal` or `VarKernel`, other than the synthesized flags decoder
+bare `VarGlobal` or `VarKernel`, other than the synthesized flags init
 (`EntryPrep.flagsDecoderName`). Any other body, and any other node kind, is not
 an alias. Chain length is counted in hops: `f = inc` is 1, and `f = g`,
 `g = h` is 2.
@@ -201,7 +201,7 @@ aliasMap (TOpt.GlobalGraph nodes _ _ _) =
 
 {-| Returns the unresolved target of a node if it is an alias definition:
 a `Define` or `TrackedDefine` with a bare-reference body, excluding the
-synthesized flags decoder.
+synthesized flags init.
 -}
 rawTarget : TOpt.Global -> TOpt.Node TypeIds.MVarId -> Maybe Target
 rawTarget (TOpt.Global _ nodeName) node =
@@ -388,8 +388,8 @@ rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
 
 
 {-| Returns node `g` with its expressions rewritten and its `deps` extended.
-`Define`, `TrackedDefine`, both port kinds and every value and function
-definition of a `Cycle` are walked; each walked body counts in `bodiesSeen`.
+`Define`, `TrackedDefine` and every value and function definition of a
+`Cycle` are walked; each walked body counts in `bodiesSeen`.
 An alias definition, and a node kind with no expression, is returned as it is.
 -}
 rewriteNode : Ctx -> TOpt.Global -> TOpt.Node TypeIds.MVarId -> ( TOpt.Node TypeIds.MVarId, Ctx )
@@ -418,26 +418,6 @@ rewriteNode ctx g node =
                         extendDeps c1 deps
                 in
                 ( TOpt.TrackedDefine region e1 deps1 meta, c2 )
-
-            TOpt.PortIncoming expr deps meta ->
-                let
-                    ( e1, c1 ) =
-                        rewriteExpr (seeBody ctx) expr
-
-                    ( deps1, c2 ) =
-                        extendDeps c1 deps
-                in
-                ( TOpt.PortIncoming e1 deps1 meta, c2 )
-
-            TOpt.PortOutgoing expr deps meta ->
-                let
-                    ( e1, c1 ) =
-                        rewriteExpr (seeBody ctx) expr
-
-                    ( deps1, c2 ) =
-                        extendDeps c1 deps
-                in
-                ( TOpt.PortOutgoing e1 deps1 meta, c2 )
 
             TOpt.Cycle names values funcDefs deps ->
                 let

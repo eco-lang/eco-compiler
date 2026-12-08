@@ -1,4 +1,7 @@
-module Compiler.GenerateMlir.Functions exposing (generateMainEntry, generateNode, generateKernelDecl)
+module Compiler.GenerateMlir.Functions exposing
+    ( generateMainEntry, RuntimeTypeIds, registerRuntimeTypes
+    , generateNode, generateKernelDecl
+    )
 
 {-| Every top-level thing a monomorphized program contains becomes one or more
 MLIR `func.func` ops, and this module is where each of them is built.
@@ -34,7 +37,8 @@ The module also builds the program entry point `@main` with its registration
 preamble `@__eco_register_ports`, and the stub declarations of kernel
 functions.
 
-@docs generateMainEntry, generateNode, generateKernelDecl
+@docs generateMainEntry, RuntimeTypeIds, registerRuntimeTypes
+@docs generateNode, generateKernelDecl
 
 -}
 
@@ -71,25 +75,78 @@ import System.Crash exposing (crash)
 -- ====== GENERATE MAIN ENTRY ======
 
 
+{-| The `eco.type_table` ids of the types the registration preamble hands to
+the runtime: each port's payload type, by the port's `key`, and the host
+flags' type, `Nothing` when the program takes no flags from the host.
+-}
+type alias RuntimeTypeIds =
+    { ports : Dict.Dict String Int
+    , flags : Maybe Int
+    }
+
+
+{-| Registers every port's payload type and the host flags' type `flagsType`
+in the context's type registry (`Ctx.getOrCreateTypeIdForMonoType`), and
+returns their ids with the context. It must run on the context the type table
+is built from, so that every id the preamble passes names an entry of that
+table (CGEN\_099).
+-}
+registerRuntimeTypes : List Mono.PortRegistration -> Maybe Mono.MonoType -> Ctx.Context -> ( RuntimeTypeIds, Ctx.Context )
+registerRuntimeTypes ports flagsType ctx0 =
+    let
+        ( portIds, ctx1 ) =
+            List.foldl
+                (\port_ ( acc, c ) ->
+                    let
+                        ( typeId, c1 ) =
+                            Ctx.getOrCreateTypeIdForMonoType port_.payloadType c
+                    in
+                    ( Dict.insert port_.key typeId acc, c1 )
+                )
+                ( Dict.empty, ctx0 )
+                ports
+
+        ( flagsId, ctx2 ) =
+            case flagsType of
+                Just t ->
+                    Tuple.mapFirst Just (Ctx.getOrCreateTypeIdForMonoType t ctx1)
+
+                Nothing ->
+                    ( Nothing, ctx1 )
+    in
+    ( { ports = portIds, flags = flagsId }, ctx2 )
+
+
+{-| The value of `@main`'s `eco.flags_type` when the program takes no flags
+from the host: `ECO_TYPE_NONE`, the 32-bit all-ones id that names no entry.
+-}
+noFlagsType : Int
+noFlagsType =
+    0xFFFFFFFF
+
+
 {-| Builds the program entry point `@main`, which calls the function of the
 main specialization and returns its result, together with the
 `@__eco_register_ports` function that `@main` calls first when there is
 anything to register.
 
-`managers` is the set of home modules of the eco/system effect managers to
-register. Under chunked lists, `@main` carries the `eco.list_chunks` attribute,
-which tells lowering that the program uses chunked lists, and a program with
-flags carries its flags descriptor as `eco.flags_schema`. The returned
-context records the registration kernels as kernel declarations.
+`typeIds` are the type-table ids `registerRuntimeTypes` gave the ports' payload
+types and the host flags' type, and `flagsDecoder` the flags init of an
+eco/system program. `managers` is the set of home modules of the eco/system
+effect managers to register. `@main` carries the host flags' type id as the
+`i64` attribute `eco.flags_type`, or `noFlagsType` when there is none, and,
+under chunked lists, the `eco.list_chunks` attribute, which tells lowering that
+the program uses chunked lists. The returned context records the registration
+kernels as kernel declarations.
 
 -}
-generateMainEntry : Ctx.Context -> List Mono.PortRegistration -> Maybe Mono.SpecId -> Set.Set String -> Mono.MainInfo -> ( List MlirOp, Ctx.Context )
-generateMainEntry ctx ports flagsDecoder managers mainInfo =
+generateMainEntry : Ctx.Context -> RuntimeTypeIds -> List Mono.PortRegistration -> Maybe Mono.SpecId -> Set.Set String -> Mono.MainInfo -> ( List MlirOp, Ctx.Context )
+generateMainEntry ctx typeIds ports flagsDecoder managers mainInfo =
     case mainInfo of
         Mono.StaticMain mainSpecId ->
             let
                 ( portFnOps, ctxPorts ) =
-                    generateRegisterPorts ctx ports flagsDecoder managers
+                    generateRegisterPorts ctx typeIds ports flagsDecoder managers
 
                 ctxMain =
                     { ctxPorts | nextVar = 0, varMappings = Dict.empty }
@@ -136,14 +193,15 @@ generateMainEntry ctx ports flagsDecoder managers mainInfo =
                     else
                         mainOp0
 
-                -- The flags descriptor, which a shared-library build bakes in for
-                -- `eco_app_start` to check the host's flags against (PORT_009).
+                -- The host flags' type, which lowering bakes into `__eco_program_info`
+                -- so that a host can build the flags before the program starts.
                 mainOp =
-                    if String.isEmpty ctx.flagsSchema then
-                        mainOp1
-
-                    else
-                        { mainOp1 | attrs = Dict.insert "eco.flags_schema" (StringAttr ctx.flagsSchema) mainOp1.attrs }
+                    { mainOp1
+                        | attrs =
+                            Dict.insert "eco.flags_type"
+                                (IntAttr (Just I64) (Maybe.withDefault noFlagsType typeIds.flags))
+                                mainOp1.attrs
+                    }
             in
             ( portFnOps ++ [ mainOp ], ctx4 )
 
@@ -152,24 +210,23 @@ generateMainEntry ctx ports flagsDecoder managers mainInfo =
 runtime everything it must know before the program starts, and returns `unit`.
 
 Its calls come in this order. First one call per home in `managers`, in set
-order, to that manager's `ecoSystemRegisterManagerSymbol`. Then, when there is a
-flags decoder, a call to its thunk and to
-`Elm_Kernel_Platform_registerFlagsDecoder` with the decoder. Then, for each port
-in order, a call to `Elm_Kernel_Platform_registerIncomingBytesPort` or
-`Elm_Kernel_Platform_registerOutgoingBytesPort` with the name for a bytes port
-(PORT_008), to `Elm_Kernel_Platform_registerIncomingPort` with the port's name
-and decoder (obtained by calling the decoder thunk named by `decoderSpecId`)
-and payload descriptor (`PortRegistration.schema`, PORT_009) for any other
-incoming port that has a decoder, and to
-`Elm_Kernel_Platform_registerOutgoingPort` with the name for any other port.
+order, to that manager's `ecoSystemRegisterManagerSymbol`. Then, when the
+program takes flags from the host, `Elm_Kernel_Platform_registerFlagsType` with
+the flags' type id (`i64`), and, for an eco/system program, a call to
+`Elm_Kernel_Platform_registerFlagsInit` with the closure `System.environmentInit`,
+which the runtime calls with `()` to make the flags (PORT\_007). Then, for each
+port in order, `Elm_Kernel_Platform_registerIncomingPort` or
+`Elm_Kernel_Platform_registerOutgoingPort` with the port's name and its payload
+type's id (`i64`). Every type id is from `typeIds`, so names an entry of the
+type table.
 
 Returns no ops, and the context unchanged, when there are no ports, no flags
-decoder and no managers.
+and no managers.
 
 -}
-generateRegisterPorts : Ctx.Context -> List Mono.PortRegistration -> Maybe Mono.SpecId -> Set.Set String -> ( List MlirOp, Ctx.Context )
-generateRegisterPorts ctx0 ports flagsDecoder managers =
-    if List.isEmpty ports && flagsDecoder == Nothing && Set.isEmpty managers then
+generateRegisterPorts : Ctx.Context -> RuntimeTypeIds -> List Mono.PortRegistration -> Maybe Mono.SpecId -> Set.Set String -> ( List MlirOp, Ctx.Context )
+generateRegisterPorts ctx0 typeIds ports flagsDecoder managers =
+    if List.isEmpty ports && flagsDecoder == Nothing && typeIds.flags == Nothing && Set.isEmpty managers then
         ( [], ctx0 )
 
     else
@@ -186,28 +243,18 @@ generateRegisterPorts ctx0 ports flagsDecoder managers =
 
             ctxKernels =
                 ctxClean
-                    |> registerKernelIf (List.any (\p -> registerKernelFor p == registerIncomingPortKernel) ports)
+                    |> registerKernelIf (List.any .incoming ports)
                         registerIncomingPortKernel
-                        [ Types.ecoValue, Types.ecoValue, Types.ecoValue ]
-                    |> registerKernelIf (List.any (\p -> registerKernelFor p == registerOutgoingPortKernel) ports)
+                        [ Types.ecoValue, I64 ]
+                    |> registerKernelIf (List.any (not << .incoming) ports)
                         registerOutgoingPortKernel
+                        [ Types.ecoValue, I64 ]
+                    |> registerKernelIf (typeIds.flags /= Nothing)
+                        registerFlagsTypeKernel
+                        [ I64 ]
+                    |> registerKernelIf (flagsDecoder /= Nothing)
+                        registerFlagsInitKernel
                         [ Types.ecoValue ]
-                    |> registerKernelIf (List.any (\p -> registerKernelFor p == registerIncomingBytesPortKernel) ports)
-                        registerIncomingBytesPortKernel
-                        [ Types.ecoValue ]
-                    |> registerKernelIf (List.any (\p -> registerKernelFor p == registerOutgoingBytesPortKernel) ports)
-                        registerOutgoingBytesPortKernel
-                        [ Types.ecoValue ]
-                    |> (\c ->
-                            if flagsDecoder /= Nothing then
-                                Ctx.registerKernelCall c
-                                    "Elm_Kernel_Platform_registerFlagsDecoder"
-                                    [ Types.ecoValue ]
-                                    Types.ecoValue
-
-                            else
-                                c
-                       )
 
             ( managerRevOps, ctxAfterManagers ) =
                 Set.foldl
@@ -227,36 +274,41 @@ generateRegisterPorts ctx0 ports flagsDecoder managers =
                     ( [], ctxKernels )
                     managers
 
-            ( flagsRevOps, ctxAfterFlags ) =
-                case flagsDecoder of
+            ( flagsTypeOps, ctxAfterFlagsType ) =
+                case typeIds.flags of
+                    Just flagsId ->
+                        registerTypeIdCall ctxAfterManagers registerFlagsTypeKernel [] flagsId
+
                     Nothing ->
                         ( [], ctxAfterManagers )
 
-                    Just decoderSpecId ->
+            ( flagsInitOps, ctxAfterFlags ) =
+                case flagsDecoder of
+                    Just initSpecId ->
                         let
-                            ( decoderVar, c1 ) =
-                                Ctx.freshVar ctxAfterManagers
+                            ( _, initType ) =
+                                Registry.keyOf initSpecId ctxAfterFlagsType.registry
 
-                            ( c2, decoderCallOp ) =
+                            -- The closure value of the flags init, made as any reference to the global is.
+                            initResult =
+                                Expr.generateExpr ctxAfterFlagsType (Mono.MonoVarGlobal A.zero initSpecId initType)
+
+                            ( resultVar, c1 ) =
+                                Ctx.freshVar initResult.ctx
+
+                            ( c2, registerOp ) =
                                 Ops.ecoCallNamed c1
-                                    decoderVar
-                                    (specIdToFuncName c1.registry decoderSpecId)
-                                    []
-                                    Types.ecoValue
-
-                            ( resultVar, c3 ) =
-                                Ctx.freshVar c2
-
-                            ( c4, registerOp ) =
-                                Ops.ecoCallNamed c3
                                     resultVar
-                                    "Elm_Kernel_Platform_registerFlagsDecoder"
-                                    [ ( decoderVar, Types.ecoValue ) ]
+                                    registerFlagsInitKernel
+                                    [ ( initResult.resultVar, initResult.resultType ) ]
                                     Types.ecoValue
                         in
-                        ( [ registerOp, decoderCallOp ], c4 )
+                        ( initResult.ops ++ [ registerOp ], c2 )
 
-            ( revOps, ctxAfterPorts ) =
+                    Nothing ->
+                        ( [], ctxAfterFlagsType )
+
+            ( portRevOps, ctxAfterPorts ) =
                 List.foldl
                     (\port_ ( accOps, c ) ->
                         let
@@ -265,51 +317,26 @@ generateRegisterPorts ctx0 ports flagsDecoder managers =
 
                             ( c2, nameOp ) =
                                 Ops.ecoStringLiteral c1 nameVar port_.name
+
+                            typeId =
+                                case Dict.get port_.key typeIds.ports of
+                                    Just id ->
+                                        id
+
+                                    Nothing ->
+                                        crash ("Functions.generateRegisterPorts: port " ++ port_.name ++ " has no type id; registerRuntimeTypes must register every port")
+
+                            kernel =
+                                if port_.incoming then
+                                    registerIncomingPortKernel
+
+                                else
+                                    registerOutgoingPortKernel
+
+                            ( registerOps, c3 ) =
+                                registerTypeIdCall c2 kernel [ ( nameVar, Types.ecoValue ) ] typeId
                         in
-                        case ( port_.incoming && not port_.bytes, port_.decoderSpecId ) of
-                            ( True, Just decoderSpecId ) ->
-                                let
-                                    ( decoderVar, c3 ) =
-                                        Ctx.freshVar c2
-
-                                    ( c4, decoderCallOp ) =
-                                        Ops.ecoCallNamed c3
-                                            decoderVar
-                                            (specIdToFuncName c3.registry decoderSpecId)
-                                            []
-                                            Types.ecoValue
-
-                                    ( schemaVar, c5 ) =
-                                        Ctx.freshVar c4
-
-                                    ( c6, schemaOp ) =
-                                        Ops.ecoStringLiteral c5 schemaVar port_.schema
-
-                                    ( resultVar, c7 ) =
-                                        Ctx.freshVar c6
-
-                                    ( c8, registerOp ) =
-                                        Ops.ecoCallNamed c7
-                                            resultVar
-                                            registerIncomingPortKernel
-                                            [ ( nameVar, Types.ecoValue ), ( decoderVar, Types.ecoValue ), ( schemaVar, Types.ecoValue ) ]
-                                            Types.ecoValue
-                                in
-                                ( registerOp :: schemaOp :: decoderCallOp :: nameOp :: accOps, c8 )
-
-                            _ ->
-                                let
-                                    ( resultVar, c3 ) =
-                                        Ctx.freshVar c2
-
-                                    ( c4, registerOp ) =
-                                        Ops.ecoCallNamed c3
-                                            resultVar
-                                            (registerKernelFor port_)
-                                            [ ( nameVar, Types.ecoValue ) ]
-                                            Types.ecoValue
-                                in
-                                ( registerOp :: nameOp :: accOps, c4 )
+                        ( List.reverse registerOps ++ nameOp :: accOps, c3 )
                     )
                     ( [], ctxAfterFlags )
                     ports
@@ -325,7 +352,9 @@ generateRegisterPorts ctx0 ports flagsDecoder managers =
 
             region : MlirRegion
             region =
-                Ops.mkRegion [] (List.reverse (revOps ++ flagsRevOps ++ managerRevOps) ++ [ unitOp ]) returnOp
+                Ops.mkRegion []
+                    (List.reverse managerRevOps ++ flagsTypeOps ++ flagsInitOps ++ List.reverse portRevOps ++ [ unitOp ])
+                    returnOp
 
             ( ctxF, funcOp ) =
                 Ops.funcFunc ctxU3 "__eco_register_ports" [] Types.ecoValue region
@@ -333,51 +362,57 @@ generateRegisterPorts ctx0 ports flagsDecoder managers =
         ( [ funcOp ], ctxF )
 
 
-{-| Returns the kernel that `generateRegisterPorts` registers `port_` with, as
-its documentation lists.
+{-| Returns the ops of a call of the registration kernel `kernel` with the
+operands `args` followed by the type id `typeId` as an `i64` constant, in
+order, and the context after them.
 -}
-registerKernelFor : Mono.PortRegistration -> String
-registerKernelFor port_ =
-    if port_.bytes then
-        if port_.incoming then
-            registerIncomingBytesPortKernel
+registerTypeIdCall : Ctx.Context -> String -> List ( String, MlirType ) -> Int -> ( List MlirOp, Ctx.Context )
+registerTypeIdCall ctx kernel args typeId =
+    let
+        ( idVar, c1 ) =
+            Ctx.freshVar ctx
 
-        else
-            registerOutgoingBytesPortKernel
+        ( c2, idOp ) =
+            Ops.arithConstantInt c1 idVar typeId
 
-    else if port_.incoming && port_.decoderSpecId /= Nothing then
-        registerIncomingPortKernel
+        ( resultVar, c3 ) =
+            Ctx.freshVar c2
 
-    else
-        registerOutgoingPortKernel
+        ( c4, registerOp ) =
+            Ops.ecoCallNamed c3 resultVar kernel (args ++ [ ( idVar, I64 ) ]) Types.ecoValue
+    in
+    ( [ idOp, registerOp ], c4 )
 
 
-{-| The kernel that registers an incoming JSON port with its decoder.
+{-| The kernel that registers an incoming port with its name and payload type
+id.
 -}
 registerIncomingPortKernel : String
 registerIncomingPortKernel =
     "Elm_Kernel_Platform_registerIncomingPort"
 
 
-{-| The kernel that registers an outgoing JSON port.
+{-| The kernel that registers an outgoing port with its name and payload type
+id.
 -}
 registerOutgoingPortKernel : String
 registerOutgoingPortKernel =
     "Elm_Kernel_Platform_registerOutgoingPort"
 
 
-{-| The kernel that registers an incoming bytes port.
+{-| The kernel that registers the type id of the flags the host gives.
 -}
-registerIncomingBytesPortKernel : String
-registerIncomingBytesPortKernel =
-    "Elm_Kernel_Platform_registerIncomingBytesPort"
+registerFlagsTypeKernel : String
+registerFlagsTypeKernel =
+    "Elm_Kernel_Platform_registerFlagsType"
 
 
-{-| The kernel that registers an outgoing bytes port.
+{-| The kernel that registers the flags init of an eco/system program, the
+closure the runtime calls with `()` to make its `Environment`.
 -}
-registerOutgoingBytesPortKernel : String
-registerOutgoingBytesPortKernel =
-    "Elm_Kernel_Platform_registerOutgoingBytesPort"
+registerFlagsInitKernel : String
+registerFlagsInitKernel =
+    "Elm_Kernel_Platform_registerFlagsInit"
 
 
 {-| Returns the symbol of the function that registers the eco/system effect

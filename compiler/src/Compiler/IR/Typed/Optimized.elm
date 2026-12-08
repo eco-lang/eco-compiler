@@ -517,12 +517,12 @@ type LocalGraph id
 
 
 {-| The kind of `main` a module defines. `Static` is a `main` whose type is a
-`VirtualDom` node; `Dynamic` is a program, carrying its message type and the
-decoder of its flags.
+`VirtualDom` node; `Dynamic` is a program, carrying its message type and its
+flags type. Native flags are host values of that type, so there is no decoder.
 -}
 type Main id
     = Static
-    | Dynamic (Can.Type id) (Expr id)
+    | Dynamic (Can.Type id) (Can.Type id)
 
 
 {-| What a graph holds under one global.
@@ -542,8 +542,8 @@ definitions as name and body, the functions as `Def`s, and the group's
 dependencies. Each member's own name holds a `Link` to it. `Link` also points
 an effect module's `command` and `subscription` at its `Manager` node.
 
-`PortIncoming` and `PortOutgoing` carry a port's decoder or encoder, its
-dependencies, and the port's meta.
+`PortIncoming` and `PortOutgoing` carry only the port's meta: a native port
+carries Elm values, so it has no decoder or encoder.
 
 Dependency sets are not encoded, so they are empty in a decoded graph.
 
@@ -557,8 +557,8 @@ type Node id
     | Link Global
     | Cycle (List Name) (List ( Name, Expr id )) (List (Def id)) (EverySet String Global)
     | Manager
-    | PortIncoming (Expr id) (EverySet String Global) (Meta id)
-    | PortOutgoing (Expr id) (EverySet String Global) (Meta id)
+    | PortIncoming (Meta id)
+    | PortOutgoing (Meta id)
 
 
 
@@ -783,14 +783,10 @@ nodeDecoderS st tdt =
                         Bytes.Decode.succeed Manager
 
                     9 ->
-                        Bytes.Decode.map2 (\expr meta -> PortIncoming expr Data.Set.empty meta)
-                            (exprDecoderS st tdt)
-                            (metaDecoderS tdt)
+                        Bytes.Decode.map PortIncoming (metaDecoderS tdt)
 
                     10 ->
-                        Bytes.Decode.map2 (\expr meta -> PortOutgoing expr Data.Set.empty meta)
-                            (exprDecoderS st tdt)
-                            (metaDecoderS tdt)
+                        Bytes.Decode.map PortOutgoing (metaDecoderS tdt)
 
                     _ ->
                         Bytes.Decode.fail
@@ -1417,38 +1413,30 @@ nodeEncoderD node tb =
         Manager ->
             ( \_ _ -> Bytes.Encode.unsignedInt8 8, tb )
 
-        PortIncoming decoder _ meta ->
+        PortIncoming meta ->
             let
-                ( dExpr, tb1 ) =
-                    exprEncoderD decoder tb
-
-                ( id, tb2 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb1
+                ( id, tb1 ) =
+                    TypeTable.internMeta meta.tvar meta.tipe tb
             in
-            ( \st tt ->
+            ( \_ tt ->
                 Bytes.Encode.sequence
                     [ Bytes.Encode.unsignedInt8 9
-                    , dExpr st tt
                     , TypeTable.reference tt id
                     ]
-            , tb2
+            , tb1
             )
 
-        PortOutgoing encoder _ meta ->
+        PortOutgoing meta ->
             let
-                ( dExpr, tb1 ) =
-                    exprEncoderD encoder tb
-
-                ( id, tb2 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb1
+                ( id, tb1 ) =
+                    TypeTable.internMeta meta.tvar meta.tipe tb
             in
-            ( \st tt ->
+            ( \_ tt ->
                 Bytes.Encode.sequence
                     [ Bytes.Encode.unsignedInt8 10
-                    , dExpr st tt
                     , TypeTable.reference tt id
                     ]
-            , tb2
+            , tb1
             )
 
 
@@ -2104,7 +2092,7 @@ older layout fails to decode rather than decoding into the wrong values.
 -}
 typedGraphFormatVersion : Int
 typedGraphFormatVersion =
-    7
+    8
 
 
 {-| A decoder that reads the format-version byte and fails unless it is
@@ -2393,11 +2381,11 @@ collectStringsFromNode node acc =
         Manager ->
             acc
 
-        PortIncoming expr _ _ ->
-            acc |> collectStringsFromExpr expr
+        PortIncoming _ ->
+            acc
 
-        PortOutgoing expr _ _ ->
-            acc |> collectStringsFromExpr expr
+        PortOutgoing _ ->
+            acc
 
 
 {-| Returns the collector after giving it every string a definition's encoding

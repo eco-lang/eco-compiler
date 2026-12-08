@@ -817,6 +817,55 @@ private:
     ThreadLocalHeap* heap_;
 };
 
+// Set while a host's fill function runs (an emit's, a builder's Bytes fill) or a host's string segment callback:
+// a direct-builder call from inside one is refused (ECO_BUILD_IN_FILL), since the spans the host is reading or
+// writing would move if it collected. Thread-local; eco thread and host threads alike.
+inline thread_local bool t_inHostFill = false;
+
+// Marks the calling thread as running a host's fill or segment callback for its lifetime.
+class HostFillScope {
+public:
+    HostFillScope() : saved_(t_inHostFill) { t_inHostFill = true; }
+    ~HostFillScope() { t_inHostFill = saved_; }
+    HostFillScope(const HostFillScope&) = delete;
+    HostFillScope& operator=(const HostFillScope&) = delete;
+private:
+    bool saved_;
+};
+
+/**
+ * Lets one direct-builder call collect inside a host callback (HEAP_083, plans/native-port-values.md step 8.4).
+ * Granted only when all hold: a transition frame is set (`hostBoundary`), so the stack walk starts below the host's
+ * frames; the open no-collection regions are exactly the callback's own (`allowedDepth`), not a deeper one; no fill
+ * or segment callback is running; the calling thread has a heap; and no pause is running. Then the no-collection
+ * depth is 0 for the scope's lifetime and restored after. Otherwise nothing changes and `refusal` says why.
+ */
+class AllowCollectScope {
+public:
+    enum class Refusal { None, InFill, NotInCallback };
+    AllowCollectScope() : heap_(Allocator::instance().getCurrentThreadHeap()) {
+        if (t_inHostFill) {
+            refusal_ = Refusal::InFill;
+        } else if (heap_ == nullptr || heap_->hostBoundary() == nullptr ||
+                   heap_->noCollectDepth() != heap_->allowedDepth() || heap_->inPause()) {
+            refusal_ = Refusal::NotInCallback;
+        } else {
+            saved_ = heap_->noCollectDepth();
+            heap_->setNoCollectDepth(0);
+        }
+    }
+    ~AllowCollectScope() {
+        if (refusal_ == Refusal::None) heap_->setNoCollectDepth(saved_);
+    }
+    AllowCollectScope(const AllowCollectScope&) = delete;
+    AllowCollectScope& operator=(const AllowCollectScope&) = delete;
+    Refusal refusal() const { return refusal_; }
+private:
+    ThreadLocalHeap* heap_;
+    Refusal refusal_ = Refusal::None;
+    int saved_ = 0;
+};
+
 inline RootSet &Allocator::getRootSet() noexcept {
     return tl_heap_->getRootSet();
 }

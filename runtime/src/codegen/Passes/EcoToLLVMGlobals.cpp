@@ -631,6 +631,32 @@ void eco::detail::createGlobalRootInitFunction(
     LLVM::ReturnOp::create(builder, loc, ValueRange{});
 }
 
+void eco::detail::createProgramInfo(ModuleOp module, uint32_t flagsType) {
+    auto *ctx = module.getContext();
+    auto loc = module.getLoc();
+    OpBuilder builder(ctx);
+    builder.setInsertionPointToEnd(module.getBody());
+    auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+    auto i32Ty = IntegerType::get(ctx, 32);
+    auto infoTy = LLVM::LLVMStructType::getLiteral(ctx, {ptrTy, i32Ty, i32Ty});
+    auto global = LLVM::GlobalOp::create(builder, loc, infoTy, /*isConstant=*/true, LLVM::Linkage::External,
+                                         "__eco_program_info", Attribute());
+    Block *init = builder.createBlock(&global.getInitializerRegion());
+    builder.setInsertionPointToStart(init);
+    Value graph;
+    if (module.lookupSymbol<LLVM::GlobalOp>("__eco_type_graph"))
+        graph = LLVM::AddressOfOp::create(builder, loc, ptrTy, "__eco_type_graph");
+    else
+        graph = LLVM::ZeroOp::create(builder, loc, ptrTy);
+    Value info = LLVM::UndefOp::create(builder, loc, infoTy);
+    info = LLVM::InsertValueOp::create(builder, loc, info, graph, ArrayRef<int64_t>{0});
+    Value ft = LLVM::ConstantOp::create(builder, loc, i32Ty, builder.getI32IntegerAttr(static_cast<int32_t>(flagsType)));
+    info = LLVM::InsertValueOp::create(builder, loc, info, ft, ArrayRef<int64_t>{1});
+    Value zero = LLVM::ConstantOp::create(builder, loc, i32Ty, builder.getI32IntegerAttr(0));
+    info = LLVM::InsertValueOp::create(builder, loc, info, zero, ArrayRef<int64_t>{2});
+    LLVM::ReturnOp::create(builder, loc, ValueRange{info});
+}
+
 //===----------------------------------------------------------------------===//
 // CAF memoization guard (CGEN_068)
 //

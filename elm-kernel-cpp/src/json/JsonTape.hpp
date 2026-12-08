@@ -1,8 +1,7 @@
 //===- JsonTape.hpp - Parsed JSON off the Elm heap -------------------------===//
 //
 // A parsed JSON document held in C++ memory, for code that runs without the Elm heap or on another thread:
-// the port and flags payload check (`eco_json_check_payload`) and heap configuration files
-// (runtime/src/allocator/HeapConfigJson.cpp). It is filled by the shared lexer (JsonLex.hpp) from host UTF-8,
+// heap configuration files (runtime/src/allocator/HeapConfigJson.cpp). It is filled by the shared lexer (JsonLex.hpp) from host UTF-8,
 // so it parses exactly what `Json.Decode.decodeString` parses. plans/json-value-native-representation.md.
 //
 // The document is one flat vector of nodes linked by index (no recursion anywhere, so any nesting depth is

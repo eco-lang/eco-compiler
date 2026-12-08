@@ -337,12 +337,6 @@ nodeIssues arities context node =
             List.concatMap (\( name, e ) -> exprIssues arities (context ++ " value " ++ name) e) values
                 ++ List.concatMap (defIssues arities context) defs
 
-        TOpt.PortIncoming expr _ _ ->
-            exprIssues arities context expr
-
-        TOpt.PortOutgoing expr _ _ ->
-            exprIssues arities context expr
-
         _ ->
             []
 

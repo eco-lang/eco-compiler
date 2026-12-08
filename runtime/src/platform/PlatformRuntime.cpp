@@ -4,6 +4,11 @@
 #include "allocator/HeapHelpers.hpp"
 #include "allocator/RuntimeExports.h"
 #include "allocator/StringOps.hpp"
+#include "allocator/DynamicBuilder.hpp"
+#include "allocator/JsonValue.hpp"
+#include "allocator/SnapshotSpace.hpp"
+#include "../embed/EcoValue.hpp"
+#include "../../include/eco/eco_embed.h"
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
@@ -12,10 +17,6 @@
 
 using namespace Elm;
 using namespace Elm::alloc;
-
-// Json kernel entry point (elm-kernel-cpp). Declared here rather than
-// included, so the runtime depends on the kernel only at link time.
-extern "C" HPtr eco_json_run_on_utf8(HPtr decoder, const char* text, size_t n);
 
 namespace Elm::Platform {
 
@@ -102,7 +103,7 @@ void PlatformRuntime::syncHeapGeneration() {
     Allocator& a = Allocator::instance();
     if (a.getCurrentThreadHeap() == nullptr || a.heapGeneration() == heapGeneration_) return;
     // A heap reset (tests only): every value below belongs to the dead heap, and so does the program they made.
-    // The pending flags JSON and the ready hook are host data and are kept.
+    // The pending flags and the ready hook are host data and are kept.
     managers_.clear();
     managerStates_.clear();
     effectsQueue_.clear();
@@ -113,7 +114,8 @@ void PlatformRuntime::syncHeapGeneration() {
     modelStorage_ = 0;
     modelRooted_ = false;   // the value root went with the old root set
     sendToAppClosure_ = 0;
-    flagsDecoder_ = 0;
+    flagsInit_ = 0;
+    flagsType_.store(0xFFFFFFFFu);
     registerRootScanner();
 }
 
@@ -127,9 +129,9 @@ void PlatformRuntime::registerRootScanner() {
             if (sendToAppClosure_ != 0)
                 evacuate(sendToAppClosure_);
 
-            // Flags decoder
-            if (flagsDecoder_ != 0)
-                evacuate(flagsDecoder_);
+            // Flags init closure
+            if (flagsInit_ != 0)
+                evacuate(flagsInit_);
 
             // Model storage (also a value root, but double-evacuating is safe)
             if (modelStorage_ != 0)
@@ -728,60 +730,70 @@ static void* workerSendToAppEvaluator(void* rawArgs[]) {
     return reinterpret_cast<void*>(encodeHP(Elm::alloc::unit()));
 }
 
-void PlatformRuntime::setFlagsDecoder(HPointer decoder) {
-    flagsDecoder_ = encodeHP(decoder);
+void PlatformRuntime::setFlagsInit(HPointer thunk) {
+    flagsInit_ = encodeHP(thunk);
 }
 
-// Every HPointer local is rooted across the parse and decode allocations.
-HPointer PlatformRuntime::decodeFlags(const std::string& json) {
-    HPointer decoder = decodeHP(flagsDecoder_);
-    HPointer flags = listNil();
-    Elm::StackRootGuard guard(&decoder, &flags);
+void PlatformRuntime::setPendingFlags(snapshot::Snapshot* flags) {
+    if (flags) snapshot::ref(flags);
+    if (pendingFlags_) snapshot::unref(pendingFlags_);
+    pendingFlags_ = flags;
+}
 
-    HPtr result = eco_json_run_on_utf8(
-        HPtr::fromBits(encodeHP(decoder)), json.data(), json.size());
-    HPointer resultHP = decodeHP(result.toBits());
+namespace {
 
-    // Result customs from the Json kernel: ctor 0 = Ok, 1 = Err.
-    void* ptr = resolveHP(resultHP);
-    if (!ptr || static_cast<Custom*>(ptr)->ctor != 0) {
-        std::fprintf(stderr,
-                     "eco: problem with the flags given to this program: "
-                     "%s\n",
-                     json.c_str());
-        std::fflush(stderr);
-        std::abort();
+[[noreturn]] void badFlags(const std::string& why) {
+    std::fprintf(stderr, "eco: Problem with the flags given to your Elm program on initialization.\n%s\n", why.c_str());
+    std::fflush(stderr);
+    std::abort();
+}
+
+}  // namespace
+
+HPointer PlatformRuntime::makeFlags() {
+    // An eco/system Environment program's flags come from the program itself.
+    if (flagsInit_ != 0) return Scheduler::callClosure1(decodeHP(flagsInit_), unit());
+    const uint32_t t = flagsType();
+    if (t == 0xFFFFFFFFu) return unit();   // the program takes no host flags; anything given is ignored
+    const int kind = embedapi::typeKind(t);
+    snapshot::Snapshot* given = pendingFlags_;
+    if (given) {
+        snapshot::ref(given);
+    } else if (flagsProducer_) {
+        given = flagsProducer_(t, flagsProducerUser_);
     }
-    // The Json kernel rewraps the escaping Ok so a primitive payload sits
-    // UNBOXED in the slot; the flags value continues to `init` through a
-    // boxed closure call, so re-box per the slot's 2-bit kind.
-    {
-        Custom* ok = static_cast<Custom*>(ptr);
-        const u32 flagsKind = ok->unboxed & 0x3;
-        flags = Elm::alloc::boxElement(ok->values[0], flagsKind);
+    if (given) {
+        struct Drop {
+            snapshot::Snapshot* s;
+            ~Drop() { snapshot::unref(s); }
+        } drop{given};
+        if (kind == ECO_UNIT) return unit();   // flags of type () ignore what was given
+        if (given->root.type != t || given->graph != tg::graph()) badFlags("Expecting " + embedapi::typePrint(t) + ", not " +
+                                            embedapi::typePrint(given->root.type));
+        tg::Slot s = snapshot::materialize(*given);
+        Unboxable u;
+        std::memcpy(&u, &s.bits, sizeof u);
+        return s.kind == 0 ? u.p : Elm::alloc::boxElement(u, static_cast<u8>(s.kind));
     }
-    return flags;
+    // No flags given: `()`, Nothing or JSON null, as JSON's `null` decoded.
+    switch (kind) {
+        case ECO_UNIT: return unit();
+        case ECO_MAYBE: {
+            dyn::Builder b(dyn::HeapStore{}, t);
+            HPointer out;
+            if (b.beginMaybe(tg::kNoType, false) && b.finish(&out)) return out;
+            badFlags(b.error());
+        }
+        case ECO_JSON: return hpFromBits(json::nullWord());
+        default: badFlags("Expecting " + embedapi::typePrint(t) + ", but no flags were given");
+    }
 }
 
 HPointer PlatformRuntime::initWorker(HPointer impl) {
-    // With a decoder, absent flags decode as `null`; without one, init gets
-    // `()`.
-    HPointer flags = unit();
-    // Root `impl` across the decode, which allocates. The caller's
+    // Root `impl` across making the flags, which allocates. The caller's
     // statepoint relocation does not update this frame's by-value copy.
     Elm::StackRootGuard implGuard(&impl);
-    if (flagsDecoder_ != 0) {
-        flags = decodeFlags(hasPendingFlagsJson_ ? pendingFlagsJson_
-                                                 : std::string("null"));
-    } else if (hasPendingFlagsJson_ && pendingFlagsJson_ != "null") {
-        // Flags were given but the program registered no decoder. Fail
-        // rather than hand init `()`. A bare `null` is accepted as no flags.
-        std::fprintf(stderr,
-                     "eco: flags were provided but this program has no "
-                     "flags decoder (recompile it with a current eco)\n");
-        std::fflush(stderr);
-        std::abort();
-    }
+    HPointer flags = makeFlags();
 
     // Root `impl` and `flags` across callClosure1: the closure body may
     // collect, which moves heap objects, and an unrooted local would keep

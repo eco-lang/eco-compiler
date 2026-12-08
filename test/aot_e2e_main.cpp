@@ -440,7 +440,8 @@ bool uses_port_echo(const std::string& src) {
             if (pos == 0 || src[pos - 1] == '\n') return true;
         return false;
     };
-    return (declares("echoOut") && declares("echoIn")) || (declares("emitOut") && declares("emitIn"));
+    return (declares("echoOut") && declares("echoIn")) || (declares("emitOut") && declares("emitIn")) ||
+           (declares("directOut") && declares("directIn")) || declares("sealNamed") || declares("sealNamedStale");
 }
 
 // Whether the test is a stress program (`Program StressFlags ...`, test/stress-elm),

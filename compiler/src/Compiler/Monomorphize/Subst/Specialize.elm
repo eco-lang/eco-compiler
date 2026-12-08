@@ -1604,17 +1604,13 @@ members' nodes are stored in the state at their own `SpecId`s rather than
 enqueued. A group whose current global is missing becomes a `MonoExtern`.
 
 A port, requested at a function type of one parameter, becomes a closure with
-no captures that calls the kernel `Platform.leaf` with the port's name: an
-incoming port passes its argument on, and an outgoing port passes its argument
-through the port's encoder first. An incoming port also enqueues its decoder as
-another specialization of the same global, at the decoder's type, which is not
-a function; that request is specialized as a plain value definition of the
-decoder. Each port is recorded once in the state's port registrations, an
-incoming one with its decoder's `SpecId`.
+no captures that calls the kernel `Platform.leaf` with the port's name and its
+argument (`specializePortNode`). Each port is recorded once in the state's port
+registrations, with its payload type.
 
-The constructor, enumeration and effect manager cases, and the port cases
-requested at a function type, crash when the current global is not a `Global`, and a
-recursive group crashes when the current global is an accessor.
+The constructor, enumeration, effect manager and port cases crash when the
+current global is not a `Global`, and a recursive group crashes when the
+current global is an accessor.
 
 -}
 specializeNode : Name.Name -> TOpt.Node MVarId -> Mono.MonoType -> MonoState -> ( Mono.MonoNode, MonoState )
@@ -1704,51 +1700,31 @@ specializeNode ctorName node requestedMonoType state =
         TOpt.Cycle _ valueDefs funcDefs _ ->
             specializeCycle valueDefs funcDefs requestedMonoType state
 
-        TOpt.PortIncoming expr _ meta ->
-            case requestedMonoType of
-                Mono.MFunction _ _ _ ->
-                    specializePortNode True expr meta.tipe requestedMonoType state
+        TOpt.PortIncoming meta ->
+            specializePortNode True meta.tipe requestedMonoType state
 
-                _ ->
-                    -- The decoder specialization that the port's own
-                    -- specialization enqueued.
-                    let
-                        decoderCanType =
-                            TOpt.typeOf expr
-
-                        ( subst, envU ) =
-                            TypeSubst.unify state.ctx.mvarEnv decoderCanType requestedMonoType
-
-                        ( monoExpr, state1 ) =
-                            specializeExpr expr subst (setMVarEnv envU state)
-                    in
-                    ( Mono.MonoDefine monoExpr requestedMonoType, state1 )
-
-        TOpt.PortOutgoing expr _ meta ->
-            specializePortNode False expr meta.tipe requestedMonoType state
+        TOpt.PortOutgoing meta ->
+            specializePortNode False meta.tipe requestedMonoType state
 
 
-{-| Returns the node for the current global, a port, at `requestedMonoType`,
-which must be a function of one parameter; `incoming` says which way the port
-goes and `expr` is its decoder or encoder, of type `canType`.
+{-| Returns the node for the current global, a port of type `canType`, at
+`requestedMonoType`, which must be a function of one parameter; `incoming` says
+which way the port goes.
 
-The node is a closure with no captures. An incoming port
-`port bar : (payload -> msg) -> Sub msg` becomes
+The node is a closure with no captures that puts its argument in the port's
+effect leaf. An incoming port `port bar : (payload -> msg) -> Sub msg` becomes
 
     \tagger -> Elm_Kernel_Platform_leaf "bar" tagger
 
-and its decoder is enqueued as another specialization of the same global, at
-the decoder's own type. An outgoing port `port foo : payload -> Cmd msg`
-becomes
+and an outgoing port `port foo : payload -> Cmd msg` becomes
 
-    \p -> Elm_Kernel_Platform_leaf "foo" (encoder p)
+    \p -> Elm_Kernel_Platform_leaf "foo" p
 
-so the payload is encoded before it reaches the leaf. A bytes port
-(`Mono.portCarriesBytes`) has no codec: an incoming one enqueues no decoder,
-and an outgoing one puts the Bytes value itself in the leaf,
-`\p -> Elm_Kernel_Platform_leaf "foo" p` (PORT_008). Either way the port is
-recorded in the state's port registrations, an incoming JSON port with its
-decoder's `SpecId`.
+No encoder or decoder runs: the runtime reads and builds the Elm values
+themselves (PORT\_002). The leaf kernel's value parameter is
+`Mono.portLeafValueType`, so the argument is passed boxed whatever the payload
+type is. The port is recorded in the state's port registrations with its payload
+type (`Mono.portPayloadType`).
 
 Crashes when the current global is not a `Global` or the requested type is not
 a one-parameter function.
@@ -1756,12 +1732,11 @@ a one-parameter function.
 -}
 specializePortNode :
     Bool
-    -> TOpt.Expr MVarId
     -> Can.Type MVarId
     -> Mono.MonoType
     -> MonoState
     -> ( Mono.MonoNode, MonoState )
-specializePortNode incoming expr canType requestedMonoType state =
+specializePortNode incoming canType requestedMonoType state =
     let
         ( portGlobal, portName ) =
             case state.ctx.currentGlobal of
@@ -1771,7 +1746,7 @@ specializePortNode incoming expr canType requestedMonoType state =
                 _ ->
                     System.Crash.crash "specializePortNode: currentGlobal must be a Global"
 
-        ( subst, portEnv ) =
+        ( _, portEnv ) =
             TypeSubst.unify state.ctx.mvarEnv canType requestedMonoType
 
         ( paramType, resultType ) =
@@ -1801,19 +1776,6 @@ specializePortNode incoming expr canType requestedMonoType state =
         paramName =
             "_eco_port_arg"
 
-        paramVar =
-            Mono.MonoVarLocal paramName paramType
-
-        nameLit =
-            Mono.MonoLiteral (Mono.LStr portName) Mono.MString
-
-        leafKernel valueType =
-            Mono.MonoVarKernel region
-                "Elm"
-                "Platform"
-                "leaf"
-                (Mono.mFunction Mono.topDeclOther [ Mono.MString, valueType ] resultType)
-
         closureInfo =
             { lambdaId = lambdaId
             , srcLambda = Nothing
@@ -1824,115 +1786,37 @@ specializePortNode incoming expr canType requestedMonoType state =
             , captureAbi = Nothing
             }
 
-        bytesPort =
-            Mono.portCarriesBytes incoming paramType
+        leafKernel =
+            Mono.MonoVarKernel region
+                "Elm"
+                "Platform"
+                "leaf"
+                (Mono.mFunction Mono.topDeclOther [ Mono.MString, Mono.portLeafValueType ] resultType)
 
-        -- The leaf of an incoming port, or of an outgoing bytes port, holds
-        -- the closure's argument itself.
-        bareLeafWrapper =
+        wrapper =
             Mono.MonoClosure closureInfo
                 (Mono.MonoCall region
-                    (leafKernel paramType)
-                    [ nameLit, paramVar ]
+                    leafKernel
+                    [ Mono.MonoLiteral (Mono.LStr portName) Mono.MString, Mono.MonoVarLocal paramName paramType ]
                     resultType
                     Mono.defaultCallInfo
                 )
                 requestedMonoType
+
+        state1 =
+            recordPortRegistration
+                { name = portName
+                , key = Mono.toComparableGlobal portGlobal
+                , incoming = incoming
+                , payloadType = Mono.portPayloadType incoming paramType
+                }
+                stateWithLambda
     in
     if incoming then
-        let
-            ( decoderSpecId, state1 ) =
-                if bytesPort then
-                    ( Nothing, stateWithLambda )
-
-                else
-                    let
-                        decoderMonoType =
-                            TypeSubst.applySubstPureRO stateWithLambda.accum.intern stateWithLambda.ctx.mvarEnv subst (TOpt.typeOf expr)
-                    in
-                    Tuple.mapFirst Just (enqueueSpec portGlobal decoderMonoType stateWithLambda)
-
-            state2 =
-                recordPortRegistration
-                    { name = portName
-                    , key = Mono.toComparableGlobal portGlobal
-                    , incoming = True
-                    , decoderSpecId = decoderSpecId
-                    , bytes = bytesPort
-                    , schema = incomingSchema bytesPort paramType
-                    }
-                    state1
-        in
-        ( Mono.MonoPortIncoming bareLeafWrapper requestedMonoType, state2 )
-
-    else if bytesPort then
-        ( Mono.MonoPortOutgoing bareLeafWrapper requestedMonoType
-        , recordPortRegistration
-            { name = portName
-            , key = Mono.toComparableGlobal portGlobal
-            , incoming = False
-            , decoderSpecId = Nothing
-            , bytes = True
-            , schema = ""
-            }
-            stateWithLambda
-        )
+        ( Mono.MonoPortIncoming wrapper requestedMonoType, state1 )
 
     else
-        let
-            ( encoderMono, state1 ) =
-                specializeExpr expr subst stateWithLambda
-
-            encodedType =
-                case Mono.typeOf encoderMono of
-                    Mono.MFunction _ _ r ->
-                        Hash.value r
-
-                    t ->
-                        t
-
-            encodedExpr =
-                Mono.MonoCall region
-                    encoderMono
-                    [ paramVar ]
-                    encodedType
-                    Mono.defaultCallInfo
-
-            body =
-                Mono.MonoCall region
-                    (leafKernel encodedType)
-                    [ nameLit, encodedExpr ]
-                    resultType
-                    Mono.defaultCallInfo
-
-            wrapper =
-                Mono.MonoClosure closureInfo body requestedMonoType
-
-            state2 =
-                recordPortRegistration
-                    { name = portName
-                    , key = Mono.toComparableGlobal portGlobal
-                    , incoming = False
-                    , decoderSpecId = Nothing
-                    , bytes = False
-                    , schema = ""
-                    }
-                    state1
-        in
-        ( Mono.MonoPortOutgoing wrapper requestedMonoType, state2 )
-
-
-{-| Returns the `Mono.payloadSchema` of the payload an incoming port's tagger
-type `taggerType` takes, or "" for a bytes port.
--}
-incomingSchema : Bool -> Mono.MonoType -> String
-incomingSchema bytesPort taggerType =
-    case ( bytesPort, taggerType ) of
-        ( False, Mono.MFunction _ (payload :: _) _ ) ->
-            Mono.payloadSchema (Hash.value payload)
-
-        _ ->
-            ""
+        ( Mono.MonoPortOutgoing wrapper requestedMonoType, state1 )
 
 
 {-| Adds `reg` to the state's port registrations unless one with the same

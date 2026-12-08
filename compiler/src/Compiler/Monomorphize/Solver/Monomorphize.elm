@@ -8,12 +8,12 @@ Monomorphization proceeds one work item at a time, as
 `Compiler.Monomorphize.Solver.Engine` describes: a work item is one _spec_, a global at
 one concrete `MonoType`, named by a `SpecId` in the specialization registry.
 This module creates the first specs, for the entry point and for its flags
-decoder when it has one, and drains the worklist, handing each item's node to
+init when it has one, and drains the worklist, handing each item's node to
 `Compiler.Monomorphize.Solver.Translate`. Translating an item can create and schedule
 further specs. When the worklist is empty the graph is assembled from the
 translated nodes and passed to `Prune.pruneUnreachableSpecs`, which drops the
-specs no root reaches (the entry point, the flags decoder and every incoming
-port's decoder) and closes the remaining number variables.
+specs no root reaches (the entry point and the flags init) and closes the
+remaining number variables.
 
 Most failures do not come back through the `Result`. A construct the engine
 cannot translate, or a failed unification, aborts the process through
@@ -105,9 +105,11 @@ definition named `entryPointName` in the root module `assigned.entryHome`,
 together with the LSS census text, which is `Just` exactly when `lss.report` is
 on.
 
-The entry point, and the flags decoder `assigned` carries when the entry is a
-`Program`, are seeded as specs at their annotation types, read with an empty
-super table. The result is `Err` when no definition has that name, or when the
+The entry point, and the flags init `assigned` carries when the entry is a
+`Program` whose flags are eco/system's `Environment`, are seeded as specs at
+their annotation types, read with an empty super table. A `Program` whose flags
+come from the host records their type, the first argument of the entry's
+`Program` type, as the graph's `flagsType`. The result is `Err` when no definition has that name, or when the
 drain fails as the module docstring describes.
 
 -}
@@ -117,7 +119,7 @@ monomorphizeWithReportAssigned lssConfig limits entryPointName globalTypeEnv ass
         (TOpt.GlobalGraph nodesWithIds _ annotationsWithIds _) =
             assigned.graph
 
-        maybeFlags =
+        flags =
             assigned.flags
 
         mvarState =
@@ -150,7 +152,7 @@ monomorphizeWithReportAssigned lssConfig limits entryPointName globalTypeEnv ass
                             seedSpec (toptToMonoGlobal mainGlobal) stampedMain s0b
 
                 ( maybeFlagsSpecId, s2 ) =
-                    seedFlagsDecoder maybeFlags s1
+                    seedFlagsInit flags s1
             in
             case drain s2 of
                 Err failure ->
@@ -169,15 +171,15 @@ monomorphizeWithReportAssigned lssConfig limits entryPointName globalTypeEnv ass
                             mergeConvergedSpecs mainSpecId maybeFlagsSpecId sSettled
 
                         graph =
-                            pruneGraph sFinal (assembleRawGraph sFinal finalMainSpecId finalFlagsSpecId flagsSchemaStr)
+                            pruneGraph sFinal (assembleRawGraph sFinal finalMainSpecId finalFlagsSpecId flagsType)
 
-                        flagsSchemaStr =
-                            case maybeFlags of
-                                Nothing ->
-                                    ""
+                        flagsType =
+                            case flags of
+                                EntryPrep.FlagsFromHost ->
+                                    Mono.programFlagsType mainMonoType
 
-                                Just flags ->
-                                    Mono.flagsSchema flags.fromJson (Zonk.canTypeToMono flags.tipe)
+                                _ ->
+                                    Nothing
 
                         report =
                             if lssConfig.report then
@@ -191,7 +193,7 @@ monomorphizeWithReportAssigned lssConfig limits entryPointName globalTypeEnv ass
 
 {-| Merges every spec whose registry entry has become the same specialization
 as that of a lower SpecId into that lower spec, so that one (global, type) key
-has one SpecId (MONO\_005). Returns the main and flags-decoder SpecIds, either
+has one SpecId (MONO\_005). Returns the main and flags-init SpecIds, either
 of which may have been merged, and the state.
 
 With LSS on, a spec is filed under the type of the demand that created it, and
@@ -207,8 +209,8 @@ Specs are equal when they have the same global and types that `Mono.eqKeySpec`
 counts as one key, the equality the registry files keys under. Within each
 class the smallest SpecId is kept. The node and registry entry of every other
 spec become `Nothing`, as for a spec that was never created, and every
-`MonoVarGlobal` naming one, the incoming ports' decoders, `main` and the flags
-decoder are pointed at the kept spec. The bodies of the specs of one class were
+`MonoVarGlobal` naming one, `main` and the flags init are pointed at the kept
+spec. The bodies of the specs of one class were
 translated from the same definition and have the same type, so either one
 stands for the other. Merging changes no type, so one sweep finds every class.
 
@@ -300,7 +302,6 @@ mergeConvergedSpecs mainSpecId maybeFlagsSpecId s =
         , { s
             | nodes = nodes1
             , registry = { registry0 | reverseMapping = reverseMapping1 }
-            , ports = List.map (\p -> { p | decoderSpecId = Maybe.map remapId p.decoderSpecId }) s.ports
           }
         )
 
@@ -3091,10 +3092,10 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                                 TOpt.Manager ->
                                     "manager"
 
-                                TOpt.PortIncoming _ _ _ ->
+                                TOpt.PortIncoming _ ->
                                     "port"
 
-                                TOpt.PortOutgoing _ _ _ ->
+                                TOpt.PortOutgoing _ ->
                                     "port"
 
                                 TOpt.Link target ->
@@ -3664,27 +3665,28 @@ seedSpec global monoType s =
     )
 
 
-{-| Returns the flags decoder's `SpecId`, seeded like the entry point at its
+{-| Returns the flags init's `SpecId`, seeded like the entry point at its
 annotation type with its own spine stamped, and the state with it scheduled.
-Returns `Nothing` when there is no flags decoder.
+Returns `Nothing` when the program's flags are not eco/system's `Environment`,
+which is the only kind with a flags init.
 -}
-seedFlagsDecoder : Maybe EntryPrep.FlagsDecoder -> S -> ( Maybe Mono.SpecId, S )
-seedFlagsDecoder maybeFlags s =
-    case maybeFlags of
-        Nothing ->
-            ( Nothing, s )
-
-        Just flags ->
+seedFlagsInit : EntryPrep.Flags -> S -> ( Maybe Mono.SpecId, S )
+seedFlagsInit flags s =
+    case flags of
+        EntryPrep.FlagsEnvironment flagsInit ->
             let
-                decoderMonoType =
-                    Zonk.canTypeToMono flags.tipe
+                initMonoType =
+                    Zonk.canTypeToMono flagsInit.tipe
 
                 ( specId, s1 ) =
-                    case Translate.stampSelfSpine flags.global decoderMonoType s of
-                        ( stampedDec, sb ) ->
-                            seedSpec (toptToMonoGlobal flags.global) stampedDec sb
+                    case Translate.stampSelfSpine flagsInit.global initMonoType s of
+                        ( stampedInit, sb ) ->
+                            seedSpec (toptToMonoGlobal flagsInit.global) stampedInit sb
             in
             ( Just specId, s1 )
+
+        _ ->
+            ( Nothing, s )
 
 
 
@@ -4072,10 +4074,7 @@ demands: `name` itself, or the global whose link led here.
 A definition is translated by `defineFrom`; a constructor, enum or box by
 `Translate`, with its tag from `CtorTag.effective`, a box being a one-field
 constructor with tag 0. A cycle is translated for the member the spec demands,
-`reqName` rather than `name`. An incoming port demanded at a
-function type, and every outgoing port, go to `portNode`; an
-incoming port demanded at any other type is its decoder, translated as a
-definition. A link is followed to its target. A link to a global with no node
+`reqName` rather than `name`. A port goes to `portNode`. A link is followed to its target. A link to a global with no node
 becomes a `MonoExtern`, and an effect manager a
 `MonoManagerLeaf` named after its module.
 
@@ -4116,17 +4115,11 @@ specializeNode reqName name home node monoType s =
             -- `name` is the cycle's own; the member demanded is `reqName`.
             Translate.specializeCycle reqName valueDefs funcDefs monoType s
 
-        TOpt.PortIncoming expr _ meta ->
-            case monoType of
-                Mono.MFunction _ _ _ ->
-                    portNode True home name expr meta.tipe monoType s
+        TOpt.PortIncoming meta ->
+            portNode True home name meta.tipe monoType s
 
-                _ ->
-                    -- Demanded at the decoder's type: the decoder, translated as a definition.
-                    defineFrom (TOpt.typeOf expr) expr monoType s
-
-        TOpt.PortOutgoing expr _ meta ->
-            portNode False home name expr meta.tipe monoType s
+        TOpt.PortOutgoing meta ->
+            portNode False home name meta.tipe monoType s
 
 
 {-| Returns the node of the port `name` of `home` demanded at the function type
@@ -4134,11 +4127,11 @@ specializeNode reqName name home node monoType s =
 argument (Canonicalize/Effects), and its arrows are classified one argument per
 stage, so any other demand is an engine bug and aborts the build.
 -}
-portNode : Bool -> ModuleName.Canonical -> Name -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Mono.MonoType -> S -> ( Mono.MonoNode, S )
-portNode incoming home name expr canType monoType s =
+portNode : Bool -> ModuleName.Canonical -> Name -> Can.Type TypeIds.MVarId -> Mono.MonoType -> S -> ( Mono.MonoNode, S )
+portNode incoming home name canType monoType s =
     case monoType of
         Mono.MFunction _ [ paramType ] resultType ->
-            Translate.specializePort incoming home name expr canType monoType (Hash.value paramType) (Hash.value resultType) s
+            Translate.specializePort incoming home name canType monoType (Hash.value paramType) (Hash.value resultType) s
 
         _ ->
             ( Engine.crashFailure
@@ -4217,10 +4210,10 @@ nodeAnnotationIds env depth node =
         TOpt.Cycle _ valueDefs funcDefs _ ->
             fromCans (List.map (\( _, vexpr ) -> TOpt.typeOf vexpr) valueDefs ++ List.map defType funcDefs)
 
-        TOpt.PortIncoming _ _ meta ->
+        TOpt.PortIncoming meta ->
             fromCans [ meta.tipe ]
 
-        TOpt.PortOutgoing _ _ meta ->
+        TOpt.PortOutgoing meta ->
             fromCans [ meta.tipe ]
 
         TOpt.Ctor _ _ canType ->
@@ -4283,10 +4276,10 @@ nodeSupportsRetranslation node =
         TOpt.Cycle _ _ _ _ ->
             True
 
-        TOpt.PortIncoming _ _ _ ->
+        TOpt.PortIncoming _ ->
             True
 
-        TOpt.PortOutgoing _ _ _ ->
+        TOpt.PortOutgoing _ ->
             True
 
         TOpt.Link _ ->
@@ -4458,7 +4451,8 @@ nodeAlreadyDone specId s =
 
 
 {-| Returns the unpruned graph of the drained state, with `mainSpecId` as its
-main and `flagsDecoderSpecId` as its flags decoder.
+main, `flagsDecoderSpecId` as its flags init and `flagsType` as its host flags'
+type.
 
 The call edges of a node are the specs it references, and a node that
 references a kernel of the `Debug` module is marked as having effects. Every
@@ -4468,8 +4462,8 @@ to full key, is filled only with `lss.report`. `lssBlockedMembers` are the ids
 the μ-tie reused.
 
 -}
-assembleRawGraph : S -> Mono.SpecId -> Maybe Mono.SpecId -> String -> Mono.MonoGraph
-assembleRawGraph s mainSpecId flagsDecoderSpecId flagsSchemaStr =
+assembleRawGraph : S -> Mono.SpecId -> Maybe Mono.SpecId -> Maybe Mono.MonoType -> Mono.MonoGraph
+assembleRawGraph s mainSpecId flagsDecoderSpecId flagsType =
     let
         nextId : Int
         nextId =
@@ -4526,7 +4520,7 @@ assembleRawGraph s mainSpecId flagsDecoderSpecId flagsSchemaStr =
         , specValueUsed = valueUsedWithMain
         , ports = s.ports
         , flagsDecoder = flagsDecoderSpecId
-        , flagsSchema = flagsSchemaStr
+        , flagsType = flagsType
         , lssMemberOrigins = buildMemberOrigins s.env s.lssMemberTable
         , lssMemberKinds =
             if s.env.lss.report then
@@ -4626,8 +4620,8 @@ globalOrigin env ((TOpt.Global home name) as g) =
 {-| Tells whether `g` is a constructor or box node, following links, and
 source definitions (`TrackedDefine`) whose whole body is a reference to another
 global or a box, for at most `fuel` steps. An untracked `Define` is a
-record-alias constructor or the flags decoder, neither of which is such an
-alias.
+record-alias constructor or the flags init, neither of which refers to a
+constructor.
 -}
 ctorBackedGlobal : Engine.Env -> Int -> TOpt.Global -> Bool
 ctorBackedGlobal env fuel g =

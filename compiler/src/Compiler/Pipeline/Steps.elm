@@ -1,7 +1,7 @@
 module Compiler.Pipeline.Steps exposing
     ( assignFlagsFor, prepareRoot
     , PreMono, preMono, checkMinted
-    , monomorphize, monomorphizeEntry, checkStageArity, checkDynamic, checkLayout
+    , monomorphize, monomorphizeEntry, checkStageArity, checkDynamic, checkPortTypes, checkLayout
     , representation
     , inline, knownCtorCase, prune, checkPruned
     , GlobalOptResult, globalOptCore, cse, dedupe, hoist, checkClosureStaging
@@ -19,7 +19,7 @@ are left for the caller to report.
 
 The steps, in order:
 
-1.  `prepareRoot` gives the typed graph its ids and the entry's flags decoder.
+1.  `prepareRoot` gives the typed graph its ids and classifies the entry's flags.
 2.  `preMono` runs the pre-monomorphization passes, each behind its flag:
     alias forwarding, η-expansion to declared arity, and the pre-mono inliner.
 3.  `monomorphize` runs the configured engine.
@@ -45,7 +45,7 @@ under `mono.validate`.
 
 # Monomorphization
 
-@docs monomorphize, monomorphizeEntry, checkStageArity, checkDynamic, checkLayout
+@docs monomorphize, monomorphizeEntry, checkStageArity, checkDynamic, checkPortTypes, checkLayout
 
 
 # Representation
@@ -95,6 +95,7 @@ import Compiler.Monomorphize.Solver.Monomorphize as MonoSolver
 import Compiler.Monomorphize.Subst.Monomorphize as Monomorphize
 import Compiler.Monomorphize.ValidateLayout as ValidateLayout
 import Compiler.Monomorphize.DynamicTypes as DynamicTypes
+import Compiler.Monomorphize.PortTypes as PortTypes
 import Compiler.Monomorphize.ValidateLimits as ValidateLimits
 import Compiler.PreMono.AliasForward as AliasForward
 import Compiler.PreMono.EntryPrep as EntryPrep
@@ -134,7 +135,8 @@ assignFlagsFor ecoConfig =
 
 
 {-| Returns the typed graph with its ids assigned and, when the `main` of
-module `rootHome` is a `Program`, its flags decoder added, as
+module `rootHome` is a `Program`, its flags classified (and, for an eco/system
+`Environment` program, its flags init added), as
 `Compiler.PreMono.EntryPrep.assignIn` describes.
 
 Ids exist from here on, so a pre-mono pass that creates or copies a node must
@@ -335,6 +337,16 @@ representation passes. Not behind `mono.validate`.
 checkDynamic : Mono.MonoGraph -> Result String Mono.MonoGraph
 checkDynamic =
     DynamicTypes.run
+
+
+{-| Returns the graph unchanged, or `Err` with a `PORT TYPE` message listing
+every port payload type and host flags type that native code cannot carry
+(`Compiler.Monomorphize.PortTypes`). Must run after monomorphization, before
+the representation passes, as `checkDynamic` does. Not behind `mono.validate`.
+-}
+checkPortTypes : Mono.MonoGraph -> Result String Mono.MonoGraph
+checkPortTypes =
+    PortTypes.check
 
 
 {-| Under `mono.validate`, returns the graph unchanged or `Err` with every

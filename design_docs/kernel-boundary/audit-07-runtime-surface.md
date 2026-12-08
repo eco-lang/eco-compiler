@@ -139,16 +139,23 @@ All declared in `EcoToLLVMRuntime.cpp:173–258`, all **without** `gcLeaf` (so R
 
 ### I. Platform / ports / scheduler — **empty for generated code**
 
-`PortRuntime.hpp` exports the host API as weak C symbols: `eco_port_send`, `eco_port_subscribe`,
-`eco_port_unsubscribe`, `eco_port_count`, `eco_port_name`, `eco_port_is_incoming`, the bytes
-forms (`eco_port_send_bytes`, `eco_port_{,un}subscribe_bytes`, `eco_port_is_bytes`), and, since
-plans/native-bytes-ports-2.md, the port handles (`eco_port_get`, `eco_port_kind`,
-`eco_port_get_name`, `eco_port_send_json`, `eco_port_send_buffer`, `eco_port_{,un}subscribe_json`),
-borrowed and owned bytes (`eco_port_{,un}subscribe_borrowed`, `eco_borrowed_{data,size,retain}`,
-`eco_owned_{data,size,ref,unref}`) and `eco_port_emit`.
+`PortRuntime.hpp` exports the host API as weak C symbols, written once in
+`runtime/src/platform/eco_port_api.inc` (since plans/native-port-values.md, 2026-12-07): `eco_last_error`,
+`eco_port_count`, `eco_port_name`, `eco_port_is_incoming`, the port handles (`eco_port_get`,
+`eco_port_kind`, `eco_port_get_name`, `eco_port_type`), the value ports
+(`eco_port_{,un}subscribe_value`, `eco_port_send_value`, `eco_port_send_builder`,
+`eco_builder_for_port`), the whole-`Bytes` fast paths (`eco_port_send_buffer`, `eco_port_emit`)
+and `eco_flags_type`. The value API (`eco_type_*`, `eco_value_*`, `eco_iter_*`, `eco_builder_*`,
+`eco_put_*`, `eco_begin_*`, `eco_json_*`, `eco_end`, `eco_in_delivery`) is exported the same way
+from `runtime/src/embed/eco_value_api.inc` (weak copies in `EcoValue.cpp`). The JSON and bytes
+channels of plans/native-ports-and-embedding.md and plans/native-bytes-ports{,-2}.md
+(`eco_port_send`, `eco_port_{,un}subscribe{,_json,_bytes,_borrowed}`, `eco_port_send_{json,bytes}`,
+`eco_port_is_bytes`, `eco_borrowed_*`, `eco_owned_*`) are deleted.
 **None is referenced anywhere under `runtime/src/codegen/`** — not emitted, not
 JIT-registered. Their only consumers are hosts, through `runtime/include/eco/eco_embed.{h,hpp}`
-(strong copies in `runtime/src/embed/eco_embed.cpp`), and `eco_node_addon.cpp`. `PlatformRuntime.hpp` and `Scheduler.{hpp,cpp}` contain **zero**
+(strong copies in `runtime/src/embed/eco_embed.cpp`), and `eco_node_addon.cpp`. Codegen's one
+contact with this surface is data, not calls: the constant `__eco_program_info` (type graph and
+host flags type, CGEN_101), which `eco_embed.cpp` reads. `PlatformRuntime.hpp` and `Scheduler.{hpp,cpp}` contain **zero**
 `extern "C"` declarations at all — pure C++ classes reachable only through
 `Elm_Kernel_Platform_*` kernel shims (JIT-registered at `RuntimeSymbols.cpp:835–843`).
 Likewise `ListOps`/`StringOps`/`BytesOps` have **no C linkage whatsoever** — they are

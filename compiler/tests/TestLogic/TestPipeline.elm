@@ -124,6 +124,7 @@ import Builder.GraphAssembly as GA
 import Builder.Reporting.Exit as Exit
 import Builder.Reporting.Exit.Help as Help
 import Builder.Reporting.ModuleError as ModuleError
+import Compiler.Canonicalize.Effects as Effects
 import Compiler.Canonicalize.Module as Canonicalize
 import Compiler.Config as Config
 import Compiler.Core.Annotation as A
@@ -319,7 +320,7 @@ runToCanonical : Src.Module -> Result String CanonicalArtifacts
 runToCanonical srcModule =
     let
         canonResult =
-            Canonicalize.canonicalize ( "eco", "example" ) Basic.testIfaces srcModule
+            Canonicalize.canonicalizeWith Effects.NativePorts ( "eco", "example" ) Basic.testIfaces srcModule
     in
     case RResult.run canonResult of
         Err errors ->
@@ -628,6 +629,7 @@ monoStepsFrom ecoConfig passes { canonical, annotations, nodeTypes, kernelEnv, l
             (\( g, report ) ->
                 Steps.checkStageArity g
                     |> Result.andThen Steps.checkDynamic
+                    |> Result.andThen Steps.checkPortTypes
                     |> Result.andThen (Steps.checkLayout ecoConfig)
                     |> Result.andThen (Steps.representation ecoConfig globalTypeEnv >> Result.map Tuple.first)
                     |> Result.map (\g1 -> ( g1, report ))
@@ -1037,7 +1039,7 @@ runToReportsThrough last srcModule0 =
             else
                 next ()
     in
-    case RResult.run (Canonicalize.canonicalize ( "eco", "example" ) Basic.testIfaces srcModule) of
+    case RResult.run (Canonicalize.canonicalizeWith Effects.NativePorts ( "eco", "example" ) Basic.testIfaces srcModule) of
         Err errors ->
             reject Canonicalize (E.BadNames errors)
 

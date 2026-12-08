@@ -60,6 +60,12 @@
 #include "allocator/HashedValueTest.hpp"
 #include "allocator/RootedSlotsTest.hpp"
 #include "allocator/TypeGraphTest.hpp"
+#include "allocator/SnapshotTest.hpp"
+#include "allocator/StackUnwindTest.hpp"
+#include "embed/EcoValueTest.hpp"
+#include "embed/EcoBuilderTest.hpp"
+#include "embed/EcoJsonDriverTest.hpp"
+#include "embed/EcoCppTest.hpp"
 #include "allocator/RuntimeExportsTest.hpp"
 #include "allocator/GenericApplyBoxingTest.hpp"
 #include "allocator/WideObjectPinsTest.hpp"
@@ -100,6 +106,7 @@
 #include "platform/HeapResetKernelStateTest.hpp"
 #include "platform/PlatformServicesTest.hpp"
 #include "platform/PortBytesTest.hpp"
+#include "platform/PortDirectTest.hpp"
 #include "platform/SpawnTest.hpp"
 #include "platform/SchedulerPidTest.hpp"
 #include "platform/TaskBindingTest.hpp"
@@ -669,6 +676,7 @@ static IsolatedSuites buildIsolatedSuites() {
     registerWaitServiceTests(*s.platformServices);
     registerTaskBindingTests(*s.platformServices);
     registerPortBytesTests(*s.platformServices);
+    registerPortDirectTests(*s.platformServices);
 
     // Crash-risk representation tests (byte-slice GC under F1; elm_bytebuffer_len
     // / Bytes.width on a slice under F3). Spawned per case so each abort is
@@ -1285,6 +1293,30 @@ int main(int argc, char* argv[]) {
     Testing::TestSuite typeGraphTests("TypeGraph");
     registerTypeGraphTests(typeGraphTests);
 
+    // Snapshot space, retain and materialize (plans/native-port-values.md step 1)
+    Testing::TestSuite snapshotTests("Snapshot");
+    registerSnapshotTests(snapshotTests);
+
+    // The stack walker's captured context (plans/native-port-values.md step 8.1)
+    Testing::TestSuite stackUnwindTests("StackUnwind");
+    registerStackUnwindTests(stackUnwindTests);
+
+    // The host's value cursor and type introspection (plans/native-port-values.md step 2)
+    Testing::TestSuite ecoValueTests("EcoValue");
+    registerEcoValueTests(ecoValueTests);
+
+    // The host's value builder (plans/native-port-values.md step 3)
+    Testing::TestSuite ecoBuilderTests("EcoBuilder");
+    registerEcoBuilderTests(ecoBuilderTests);
+
+    // The test-only JSON driver (plans/native-port-values.md step 3.6)
+    Testing::TestSuite ecoJsonDriverTests("EcoJsonDriver");
+    registerEcoJsonDriverTests(ecoJsonDriverTests);
+
+    // The C++ value layer (plans/native-port-values.md step 3.7)
+    Testing::TestSuite ecoCppTests("EcoCpp");
+    registerEcoCppTests(ecoCppTests);
+
     // Runtime exports tests (C-linkage functions for JIT)
     Testing::TestSuite runtimeExportsTests("RuntimeExports");
     registerRuntimeExportsTests(runtimeExportsTests);
@@ -1511,6 +1543,12 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(hashedValueTests));
     suite.add(std::move(rootedSlotsTests));
     suite.add(std::move(typeGraphTests));
+    suite.add(std::move(snapshotTests));
+    suite.add(std::move(stackUnwindTests));
+    suite.add(std::move(ecoValueTests));
+    suite.add(std::move(ecoBuilderTests));
+    suite.add(std::move(ecoJsonDriverTests));
+    suite.add(std::move(ecoCppTests));
     suite.add(std::move(runtimeExportsTests));
     suite.add(std::move(genericApplyBoxingTests));
     suite.add(std::move(wideObjectPinsTests));

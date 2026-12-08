@@ -43,10 +43,15 @@
 #include "allocator/HeapHelpers.hpp"
 #include "Scheduler.hpp"
 #include "TestHooks.hpp"
+#include <atomic>
 #include <string>
 #include <unordered_map>
 #include <vector>
 #include <cstdint>
+
+namespace Elm::snapshot {
+struct Snapshot;
+}
 
 namespace Elm::Platform {
 
@@ -148,12 +153,15 @@ public:
     // Runs the `Platform.worker` program whose record of `init`, `subscriptions` and `update` is `impl`, and
     // returns the Empty constant when the event loop returns.
     //
-    // In order, this decodes the flags, calls `init` with them, stores the model, builds the sendToApp closure,
+    // In order, this makes the flags, calls `init` with them, stores the model, builds the sendToApp closure,
     // starts the effect managers (`setupEffects`), dispatches `init`'s command with the first subscriptions,
-    // calls the ready hook, and runs the scheduler's event loop. The flags are the JSON given to
-    // `setPendingFlagsJson`, or `null` if none was, decoded by the decoder given to `setFlagsDecoder`. Without
-    // a decoder the flags are `()`. The process is aborted with a message on standard error if decoding
-    // fails, or if there is no decoder and the pending JSON is anything other than `null`.
+    // calls the ready hook, and runs the scheduler's event loop. The flags are, the first that applies
+    // (PORT_007, plans/native-port-values.md "Flags"): the flags init's result (`setFlagsInit`, an eco/system
+    // Environment program); the owned value given to `setPendingFlags`, copied into the heap; the owned value the
+    // producer (`setFlagsProducer`) gives for the registered flags type; when no flags were given, `()` for a
+    // `()` type, `Nothing` for a Maybe, JSON null for a `Json.Value`; and `()` when the program takes no host
+    // flags. A value of another type than the registered one, or no value for a type that needs one, aborts the
+    // process with a message on standard error (`eco_app_start` refuses them before anything starts).
     //
     // If `impl` or `init`'s result is not a heap object, it returns at once, before the ready hook and the
     // event loop.
@@ -171,20 +179,30 @@ public:
         readyHookUser_ = user;
     }
 
-    // Sets the decoder `initWorker` uses to turn the flags JSON into the value given to `init`. The decoder is
-    // kept, as a GC root, until replaced.
-    void setFlagsDecoder(HPointer decoder);
+    // Records the type id of the program's host flags (`Elm_Kernel_Platform_registerFlagsType`).
+    void setFlagsType(uint32_t typeId) { flagsType_.store(typeId, std::memory_order_release); }
+    // Returns the registered flags type id, or 0xFFFFFFFF when the program takes no host flags or has not registered
+    // them yet. Static, so a host thread may call it without constructing the runtime.
+    static uint32_t flagsType() { return flagsType_.load(std::memory_order_acquire); }
 
-    // Sets the flags JSON `initWorker` will decode, replacing any set before.
-    void setPendingFlagsJson(const std::string& json) {
-        pendingFlagsJson_ = json;
-        hasPendingFlagsJson_ = true;
-    }
+    // Records the closure `() -> flags` of an eco/system Environment program (`Elm_Kernel_Platform_registerFlagsInit`),
+    // kept as a GC root.
+    void setFlagsInit(HPointer thunk);
 
-    // Forgets the flags JSON, so that `initWorker` decodes `null` if a decoder is set.
-    void clearPendingFlagsJson() {
-        pendingFlagsJson_.clear();
-        hasPendingFlagsJson_ = false;
+    // Gives the flags `initWorker` will use, an owned value (allocator/SnapshotSpace.hpp), replacing any given
+    // before; this runtime takes its own reference. Null means none.
+    void setPendingFlags(snapshot::Snapshot* flags);
+    // Forgets the flags given, dropping the reference.
+    void clearPendingFlags() { setPendingFlags(nullptr); }
+
+    // A function that makes the flags once their type is known: called by `initWorker` with the registered flags
+    // type id and `user`, on the eco thread, after the program has registered its types. Returns an owned value
+    // (whose reference `initWorker` takes) or null for none. For a host, such as a test harness, that cannot see the
+    // program's types before it starts.
+    using FlagsProducer = snapshot::Snapshot* (*)(uint32_t flagsType, void* user);
+    void setFlagsProducer(FlagsProducer producer, void* user) {
+        flagsProducer_ = producer;
+        flagsProducerUser_ = user;
     }
 
     // Returns the current model as an encoded HPointer, or 0 before `initWorker` has stored one.
@@ -276,13 +294,14 @@ private:
 
     uint64_t sendToAppClosure_ = 0;  // 0 until `setupEffects` is called.
 
-    // Returns the value the registered flags decoder produces for `json`, boxed. Aborts the process, after
-    // writing `json` to standard error, if decoding fails. Requires a decoder to have been set.
-    HPointer decodeFlags(const std::string& json);
+    // Returns the flags `initWorker` gives `init`, boxed, as its comment says. May collect.
+    HPointer makeFlags();
 
-    uint64_t flagsDecoder_ = 0;  // 0 when no decoder has been set.
-    std::string pendingFlagsJson_;
-    bool hasPendingFlagsJson_ = false;
+    static inline std::atomic<uint32_t> flagsType_{0xFFFFFFFFu};  // the registered host flags type, or none
+    uint64_t flagsInit_ = 0;                        // encoded HPointer of the flags init closure; 0 for none
+    snapshot::Snapshot* pendingFlags_ = nullptr;    // one reference, or null
+    FlagsProducer flagsProducer_ = nullptr;
+    void* flagsProducerUser_ = nullptr;
 
     ReadyHook readyHook_ = nullptr;  // Null when no hook is set.
     void* readyHookUser_ = nullptr;  // May be null; not owned, passed to `readyHook_` unchecked.

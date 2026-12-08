@@ -9,8 +9,8 @@ monomorphizers.
 A _specialization_ (spec) is one global at one `MonoType`. The registry gives
 each spec a `SpecId`, and the graph's nodes are indexed by it. The _worklist_
 is the stack of `SpecializeGlobal` items still to build, each naming a `SpecId`.
-It starts with the entry point and, when the entry is a `Program`, the
-synthetic flags-decoder global. One item is taken from the front at a time and
+It starts with the entry point and, when the entry is a `Program` whose flags
+are eco/system's `Environment`, the synthetic flags-init global. One item is taken from the front at a time and
 handed to `Compiler.Monomorphize.Subst.Specialize`, which builds its node and pushes
 an item for every spec the body refers to that has not been scheduled before.
 Draining stops when the worklist is empty.
@@ -67,8 +67,8 @@ type alias MonoState =
 
 {-| Monomorphizes the graph of `assigned` from the definition named by
 `entryPointName`, under the given spec limits. The graph has already been
-through `EntryPrep`, which assigned its type-variable ids and synthesized the
-flags decoder.
+through `EntryPrep`, which assigned its type-variable ids, classified the
+entry's flags and synthesized the flags init of an `Environment` program.
 
 Returns `Err ("No " ++ name ++ " function found")` when the graph has no
 `Define` or `TrackedDefine` of that name.
@@ -91,43 +91,42 @@ monomorphizeWithLimitsAssigned limits entryPointName globalTypeEnv assigned =
             monomorphizeFromEntryWith limits assigned.flags mainGlobal mainType globalTypeEnv nodesWithIds annotationsWithIds mvarEnv
 
 
-{-| Seeds the worklist with `mainGlobal` and, when given, the
-flags-decoder global, drains it, and returns the assembled and pruned graph.
+{-| Seeds the worklist with `mainGlobal` and, for an `Environment` program, the
+flags-init global, drains it, and returns the assembled and pruned graph. A
+program whose flags come from the host records their type, the first argument
+of `main`'s `Program` type, as the graph's `flagsType`.
 
 Both seeded specs get their `MonoType` from their annotation with no
 substitution, so a type variable left in either stays a variable. They are
 created before draining starts and are never checked against the limits.
 
 -}
-monomorphizeFromEntryWith : Config.SpecLimits -> Maybe EntryPrep.FlagsDecoder -> TOpt.Global -> Can.Type TypeIds.MVarId -> TypeEnv.GlobalTypeEnv -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> TOpt.AnnotationsByGlobal TypeIds.MVarId -> State.MVarEnv -> Result String Mono.MonoGraph
-monomorphizeFromEntryWith limits maybeFlags mainGlobal mainType globalTypeEnv nodes annotations mvarEnv =
+monomorphizeFromEntryWith : Config.SpecLimits -> EntryPrep.Flags -> TOpt.Global -> Can.Type TypeIds.MVarId -> TypeEnv.GlobalTypeEnv -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> TOpt.AnnotationsByGlobal TypeIds.MVarId -> State.MVarEnv -> Result String Mono.MonoGraph
+monomorphizeFromEntryWith limits flags mainGlobal mainType globalTypeEnv nodes annotations mvarEnv =
     let
         ( stateWithMain, mainSpecIdVal ) =
             initSpecialization mainGlobal mainType globalTypeEnv nodes annotations mvarEnv
 
-        flagsSchemaStr =
-            case maybeFlags of
-                Nothing ->
-                    ""
+        flagsType =
+            case flags of
+                EntryPrep.FlagsFromHost ->
+                    Mono.programFlagsType (entryPointMonoType Dict.empty mainType)
 
-                Just flags ->
-                    Mono.flagsSchema flags.fromJson (entryPointMonoType Dict.empty flags.tipe)
+                _ ->
+                    Nothing
 
         ( stateInit, flagsDecoderSpecId ) =
-            case maybeFlags of
-                Nothing ->
-                    ( stateWithMain, Nothing )
-
-                Just flags ->
+            case flags of
+                EntryPrep.FlagsEnvironment flagsInit ->
                     let
-                        decoderMonoType =
-                            entryPointMonoType Dict.empty flags.tipe
+                        initMonoType =
+                            entryPointMonoType Dict.empty flagsInit.tipe
 
                         accum =
                             stateWithMain.accum
 
                         ( specId, registry2 ) =
-                            Registry.getOrCreateSpecId (toptGlobalToMono flags.global) decoderMonoType accum.registry
+                            Registry.getOrCreateSpecId (toptGlobalToMono flagsInit.global) initMonoType accum.registry
                     in
                     ( { stateWithMain
                         | accum =
@@ -140,6 +139,9 @@ monomorphizeFromEntryWith limits maybeFlags mainGlobal mainType globalTypeEnv no
                     , Just specId
                     )
 
+                _ ->
+                    ( stateWithMain, Nothing )
+
         result =
             processWorklistPure limits stateInit
     in
@@ -150,7 +152,7 @@ monomorphizeFromEntryWith limits maybeFlags mainGlobal mainType globalTypeEnv no
         Ok finalState ->
             let
                 rawGraph =
-                    assembleRawGraphFrom finalState.accum finalState.ctx.lambdaCounter mainSpecIdVal flagsDecoderSpecId flagsSchemaStr
+                    assembleRawGraphFrom finalState.accum finalState.ctx.lambdaCounter mainSpecIdVal flagsDecoderSpecId flagsType
 
                 -- Prune also closes residual number variables, using the final MVarEnv.
                 prunedGraph =
@@ -210,8 +212,8 @@ only `reverseMapping`: the forward `mapping` and `countByGlobal` are emptied.
 LSS members.
 
 -}
-assembleRawGraphFrom : State.SpecAccum -> Int -> Mono.SpecId -> Maybe Mono.SpecId -> String -> Mono.MonoGraph
-assembleRawGraphFrom finalAccum lambdaCounter mainSpecIdVal flagsDecoderSpecId flagsSchemaStr =
+assembleRawGraphFrom : State.SpecAccum -> Int -> Mono.SpecId -> Maybe Mono.SpecId -> Maybe Mono.MonoType -> Mono.MonoGraph
+assembleRawGraphFrom finalAccum lambdaCounter mainSpecIdVal flagsDecoderSpecId flagsType =
     let
         mainInfo : Mono.MainInfo
         mainInfo =
@@ -286,7 +288,7 @@ assembleRawGraphFrom finalAccum lambdaCounter mainSpecIdVal flagsDecoderSpecId f
         , specValueUsed = valueUsedWithMain
         , ports = finalAccum.ports
         , flagsDecoder = flagsDecoderSpecId
-        , flagsSchema = flagsSchemaStr
+        , flagsType = flagsType
         , lssMemberOrigins = Dict.empty
         , lssMemberKinds = Dict.empty
         , lssBlockedMembers = Dict.empty

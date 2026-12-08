@@ -13,9 +13,11 @@ its pattern matches are exhaustive and have no redundant patterns
 
 `compile` is the _erased path_, used for JavaScript: the type checker yields
 only each definition's annotation, and the erased optimizer
-(`Compiler.LocalOpt.Erased.Module`) produces an `Opt.LocalGraph`.
+(`Compiler.LocalOpt.Erased.Module`) produces an `Opt.LocalGraph`. Port
+payloads are checked for `Effects.JsPorts`.
 
-`compileTyped` is the _typed path_, used for native code. It is dominated by
+`compileTyped` is the _typed path_, used for native code, whose port payloads
+are checked for `Effects.NativePorts`. It is dominated by
 one fact: the solver's union-find store, in which variables the type checker
 proved equal share one _root_, exists only while this module is type checking.
 So everything the typed back end needs from it is copied out here: node and
@@ -44,6 +46,7 @@ in `E.BadMains`.
 -}
 
 import Array
+import Compiler.Canonicalize.Effects as Effects
 import Compiler.Canonicalize.Module as Canonicalize
 import Compiler.Core.Name as Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
@@ -128,7 +131,7 @@ when both succeed.
 compile : Pkg.Name -> Dict.Dict ModuleName.Raw I.Interface -> Src.Module -> Task Never (Result E.Error Artifacts)
 compile pkg ifaces modul =
     phase
-        |> Task.map (\_ -> canonicalize pkg ifaces modul)
+        |> Task.map (\_ -> canonicalize Effects.JsPorts pkg ifaces modul)
         |> Task.andThen
             (\canonicalResult ->
                 case canonicalResult of
@@ -187,7 +190,7 @@ compileTyped pkg ifaces modul =
             Src.getName modul
     in
     phase
-        |> Task.map (\_ -> canonicalize pkg ifaces modul)
+        |> Task.map (\_ -> canonicalize Effects.NativePorts pkg ifaces modul)
         |> Task.andThen
             (\canonicalResult ->
                 case canonicalResult of
@@ -253,11 +256,12 @@ compileTyped pkg ifaces modul =
 -- ====== Internal Compilation Phases ======
 
 
-{-| Canonicalizes `modul`, wrapping any naming errors in `E.BadNames`.
+{-| Canonicalizes `modul` with its ports checked for `target`, wrapping any
+naming errors in `E.BadNames`.
 -}
-canonicalize : Pkg.Name -> Dict.Dict ModuleName.Raw I.Interface -> Src.Module -> Result E.Error Can.Module
-canonicalize pkg ifaces modul =
-    case ReportingResult.run (Canonicalize.canonicalize pkg ifaces modul) of
+canonicalize : Effects.PortTarget -> Pkg.Name -> Dict.Dict ModuleName.Raw I.Interface -> Src.Module -> Result E.Error Can.Module
+canonicalize target pkg ifaces modul =
+    case ReportingResult.run (Canonicalize.canonicalizeWith target pkg ifaces modul) of
         Ok canonical ->
             Ok canonical
 
@@ -521,15 +525,13 @@ optimize modul annotations canonical =
             Err (E.BadMains (Localizer.fromModule modul) errors)
 
 
-{-| Checks the module's ports for the native limits on `Bytes`, then runs the
-typed optimizer over the typed canonical module and the solver information
-copied out of the type check, wrapping any errors in `E.BadMains`.
+{-| Runs the typed optimizer over the typed canonical module and the solver
+information copied out of the type check, wrapping any errors in `E.BadMains`.
 -}
 typedOptimizeFromTyped : Src.Module -> Dict.Dict Name.Name (Can.Annotation Name) -> TCan.ExprTypes -> TCan.ExprVars -> KernelTypes.KernelTypeEnv -> Dict.Dict Name.Name Vars.Variable -> SolverRoots.AllSchemeRoots -> TCan.Module -> Result E.Error (TOpt.LocalGraph Name)
 typedOptimizeFromTyped modul annotations nodeTypes nodeVars kernelEnv annotationVars allSchemeRoots tcanModule =
     case
-        TypedOptimize.checkNativePortPayloads modul tcanModule
-            |> ReportingResult.andThen (\() -> TypedOptimize.optimizeTyped annotations nodeTypes nodeVars kernelEnv annotationVars allSchemeRoots tcanModule)
+        TypedOptimize.optimizeTyped annotations nodeTypes nodeVars kernelEnv annotationVars allSchemeRoots tcanModule
             |> ReportingResult.run
     of
         Ok localGraph ->

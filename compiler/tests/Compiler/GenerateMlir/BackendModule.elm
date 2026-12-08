@@ -26,7 +26,7 @@ type table.
 generateMlirModule : Config.EcoConfig -> Mono.MonoGraph -> MlirModule
 generateMlirModule ecoConfig monoGraph =
     let
-        (Mono.MonoGraph { nodes, main, ports, flagsDecoder }) =
+        (Mono.MonoGraph { nodes, main, ports, flagsDecoder, flagsType }) =
             monoGraph
 
         ( revOpChunks, ctxAfterNodes, _ ) =
@@ -47,7 +47,7 @@ generateMlirModule ecoConfig monoGraph =
                 nodes
 
         trailer =
-            Backend.generateTrailer main ports flagsDecoder ctxAfterNodes
+            Backend.generateTrailer main ports flagsDecoder flagsType ctxAfterNodes
     in
     { body =
         trailer.lambdaOps

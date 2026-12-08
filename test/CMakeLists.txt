@@ -153,6 +153,13 @@ add_executable(test
         allocator/HashedValueTest.cpp
         allocator/RootedSlotsTest.cpp
         allocator/TypeGraphTest.cpp
+        allocator/SnapshotTest.cpp
+        allocator/StackUnwindTest.cpp
+        support/NoCfiThunk.cpp
+        embed/EcoValueTest.cpp
+        embed/EcoBuilderTest.cpp
+        embed/EcoJsonDriverTest.cpp
+        embed/EcoCppTest.cpp
         allocator/RuntimeExportsTest.cpp
         allocator/GenericApplyBoxingTest.cpp
         allocator/WideObjectPinsTest.cpp
@@ -207,6 +214,7 @@ add_executable(test
         platform/HeapResetKernelStateTest.cpp
         platform/TaskBindingTest.cpp
         platform/PortBytesTest.cpp
+        platform/PortDirectTest.cpp
         platform/TimerServiceTest.cpp
         platform/WaitServiceTest.cpp
 )
@@ -358,6 +366,7 @@ cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL eco_test_link_eco_system
 if(NOT WIN32)
 add_executable(stress-test
         stress-elm/main.cpp
+        support/NoCfiThunk.cpp
 )
 target_compile_features(stress-test PRIVATE cxx_std_20)
 target_include_directories(stress-test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include)  # <eco/eco_embed.hpp>, via ElmE2ETestBase.hpp
@@ -492,6 +501,8 @@ add_dependencies(test embed-header-c embed-header-cxx)
 add_executable(aot-port-host aot_port_host.cpp)
 target_compile_features(aot-port-host PRIVATE cxx_std_20)
 target_link_libraries(aot-port-host PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+# eco_embed.h's declarations and the test JSON driver; nothing of the runtime is linked (the API comes from dlsym).
+target_include_directories(aot-port-host PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include ${CMAKE_CURRENT_SOURCE_DIR})
 
 target_compile_definitions(aot-e2e-runner PRIVATE
         REPO_ROOT="${CMAKE_SOURCE_DIR}"

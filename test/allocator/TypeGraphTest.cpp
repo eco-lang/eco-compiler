@@ -518,7 +518,8 @@ void test_builder() {
         dyn::Builder f;
         HPointer none;
         TEST_ASSERT(!f.finish(&none));
-        TEST_ASSERT(f.beginList(c.tListInt) && !f.finish(&none));
+        dyn::Builder g;  // a failed call spends a builder, so a fresh one
+        TEST_ASSERT(g.beginList(c.tListInt) && !g.finish(&none));
     }
 }
 
@@ -559,7 +560,7 @@ void test_builder_optimised_forms() {
     TEST_ASSERT(alloc::isString(Allocator::instance().resolve(justN)) && strOf(hpBits(justN)) == "t");
     {
         dyn::Builder b;  // the value constructor's argument must be boxed
-        TEST_ASSERT(b.beginCtor(c.tNullable, "Just") && b.putInt(1) && !b.end());
+        TEST_ASSERT(b.beginCtor(c.tNullable, "Just") && !b.putInt(1));
     }
 
     // A tagged union with a bare constructor: B is the null-cons word 0, A "s" the String's word tagged with 1.

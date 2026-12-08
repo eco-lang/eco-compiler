@@ -1,12 +1,8 @@
 //===- PortRuntime.cpp - Native Elm ports runtime ---------------------------===//
 //
-// The effect managers here depend on the values generated code puts in a
-// port's effect leaves:
+// The effect managers here depend on the values generated code puts in a port's effect leaves (PORT_002):
 //   outgoing `port foo : payload -> Cmd msg`:
-//     foo p  ==>  Fx_Leaf{home="foo", value = encoder(p)}
-//     The payload is already a Json value; the manager only stringifies it.
-//     A bytes port (PORT_008) has no encoder: the value is the Bytes p itself,
-//     and the manager hands its bytes to the host as they are.
+//     foo p  ==>  Fx_Leaf{home="foo", value = p}        (the payload itself, boxed)
 //   incoming `port bar : (payload -> msg) -> Sub msg`:
 //     bar tagger  ==>  Fx_Leaf{home="bar", value = tagger}
 //
@@ -14,12 +10,14 @@
 //   outgoing cmdMap = \taggers value -> value          (taggers dropped)
 //   incoming subMap = \f g -> (\v -> f (g v))          (composition)
 //
-// Each manager's onEffects captures its port's handle, the PortInfo*, as an
-// unboxed Int (PORT_011), so dispatch never looks a port up by name.
+// Each manager's onEffects captures its port's handle, the PortInfo*, as an unboxed Int (PORT_011), so dispatch
+// never looks a port up by name.
 //
 //===----------------------------------------------------------------------===//
 
 #include "PortRuntime.hpp"
+#include "../embed/EcoValue.hpp"
+#include "../../include/eco/eco_embed.h"
 #include "PlatformRuntime.hpp"
 #include "Scheduler.hpp"
 #include "allocator/Allocator.hpp"
@@ -27,7 +25,10 @@
 #include "allocator/RootSet.hpp"
 #include "allocator/RootedSlots.hpp"
 #include "allocator/RuntimeExports.h"
-#include "allocator/StringOps.hpp"
+#include "allocator/SnapshotSpace.hpp"
+#include "allocator/DirectStore.hpp"
+#include "allocator/StackUnwindCapture.hpp"
+#include "allocator/ThreadLocalHeap.hpp"
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -36,25 +37,6 @@
 
 using namespace Elm;
 using namespace Elm::alloc;
-
-// Json kernel functions, defined outside the runtime and resolved at link
-// time. Declared here rather than included so that the runtime has no
-// compile-time dependency on the kernel.
-extern "C" HPtr eco_json_run_on_utf8(HPtr decoder, const char* text, size_t n);
-extern "C" char* eco_json_encode_utf8(HPtr value, size_t* len);
-// Checks JSON text against a payload descriptor on any thread, without the Elm
-// heap (JsonExports.cpp; PORT_009): 1 if it decodes, else 0 with a malloc'd
-// message in `*problem`.
-extern "C" int eco_json_check_payload(const char* schema, const char* json, char** problem);
-
-// A refcounted, immutable copy of a payload's bytes (PORT_010): one malloc'd
-// block, freed by the last `eco_owned_unref`. It never touches the Elm heap, so
-// it may be used and released on any thread.
-struct eco_owned_bytes {
-    std::atomic<size_t> refs;
-    size_t size;
-    uint8_t bytes[1];  // `size` bytes; at least one is allocated.
-};
 
 namespace Elm::Platform {
 
@@ -74,15 +56,13 @@ inline HPointer decodeHP(uint64_t val) {
     return u.hp;
 }
 
-// Returns the address of the heap object `h`, or null if `h` is an embedded
-// constant.
+// Returns the address of the heap object `h`, or null if `h` is an embedded constant.
 inline void* resolveHP(HPointer h) {
     if (h.ptr_ind != 0) return nullptr;
     return Allocator::resolveFast(h);
 }
 
-// Appends the elements of the boxed list `list` to `slots`, first to last. Does
-// not allocate on the Elm heap.
+// Appends the elements of the boxed list `list` to `slots`, first to last. Does not allocate on the Elm heap.
 void gatherList(HPointer list, Elm::alloc::RootedSlots& slots) {
     Elm::alloc::RootedListCursor cursor(list);
     Elm::Unboxable head;
@@ -93,33 +73,22 @@ void gatherList(HPointer list, Elm::alloc::RootedSlots& slots) {
     }
 }
 
-// Returns a copy of the Elm string `s`; empty if `s` is an embedded constant.
-std::string elmStringToStd(HPointer s) {
-    void* ptr = resolveHP(s);
-    if (!ptr) return std::string();
-    return Elm::StringOps::toStdString(ptr);
-}
-
-// Returns the PortKindCode that a registration with these flags gives.
-int kindCode(bool registered, bool incoming, bool bytes) {
-    if (!registered) return kPortUnregistered;
-    if (incoming) return bytes ? kPortInBytes : kPortInJson;
-    return bytes ? kPortOutBytes : kPortOutJson;
-}
-
-// Sets `p.kind` from its flags. Requires `portsMutex_`.
+// Sets `p.kind` from its flags, after its type. Requires `portsMutex_`.
 void publishKind(PortInfo& p) {
-    p.kind.store(kindCode(p.registered, p.incoming, p.bytes), std::memory_order_release);
+    p.kind.store(!p.registered ? kPortUnregistered : (p.incoming ? kPortIn : kPortOut), std::memory_order_release);
 }
 
-// Set while deliverOutgoing or deliverOutgoingBytes calls subscribers on the eco
-// thread, the one place an emit may write straight into the heap (PORT_010).
-thread_local bool t_inHostCallback = false;
-// Set while a fill function runs, so that an emit inside one is refused.
-thread_local bool t_inFill = false;
+// The printed type `t`, for refusals.
+std::string typeText(uint32_t t) {
+    std::string s = embedapi::typePrint(t);
+    return s.empty() ? std::string("a value") : s;
+}
 
-// The scope in which the eco thread calls subscribers: marks the thread as in
-// a host callback, and forbids collections (HEAP_083).
+// Set while deliverOutgoing calls subscribers on the eco thread, the one place an emit may write straight into the
+// heap (PORT_010).
+thread_local bool t_inHostCallback = false;
+// The scope in which the eco thread calls subscribers: marks the thread as in a host callback and in a delivery,
+// and forbids collections (HEAP_083).
 class HostCallbackScope {
 public:
     HostCallbackScope() : saved_(t_inHostCallback) { t_inHostCallback = true; }
@@ -129,15 +98,8 @@ public:
 private:
     bool saved_;
     NoCollectScope noCollect_;
-};
-
-// Marks the thread as running a fill function for its lifetime.
-class FillScope {
-public:
-    FillScope() { t_inFill = true; }
-    ~FillScope() { t_inFill = false; }
-    FillScope(const FillScope&) = delete;
-    FillScope& operator=(const FillScope&) = delete;
+    // Borrowed cursors made in the callback record this delivery's id.
+    embedapi::DeliveryScope delivery_;
 };
 
 // Returns the port handle an onEffects closure captured as an unboxed Int.
@@ -149,31 +111,29 @@ inline PortInfo* capturedPort(void* arg) {
 // Port effect-manager evaluator closures
 // ---------------------------------------------------------------------------
 
-// Evaluates a port manager's init: returns a task that succeeds with the Empty
-// constant, the state of every port manager.
+// Evaluates a port manager's init: returns a task that succeeds with the Empty constant, the state of every port
+// manager.
 void* portInitEvaluator(void* args[]) {
     (void)args;
     HPointer task = Scheduler::instance().taskSucceed(listNil());
     return reinterpret_cast<void*>(encodeHP(task));
 }
 
-// Evaluates a port manager's onSelfMsg (router, selfMsg, state): returns a
-// task that succeeds with the state unchanged. Ports send no self messages.
+// Evaluates a port manager's onSelfMsg (router, selfMsg, state): returns a task that succeeds with the state
+// unchanged. Ports send no self messages.
 void* portOnSelfMsgEvaluator(void* args[]) {
     uint64_t stateEnc = reinterpret_cast<uint64_t>(args[2]);
     HPointer task = Scheduler::instance().taskSucceed(decodeHP(stateEnc));
     return reinterpret_cast<void*>(encodeHP(task));
 }
 
-// Evaluates an outgoing port manager's onEffects: encodes each command's Json
-// value as JSON text and passes it to deliverOutgoing, last first, then
-// returns a task that succeeds with the state unchanged. Last first because
-// Elm 0.19.1 hands a manager a batch's commands in reverse (PORT_005): its
-// port delivers `Cmd.batch [ out 1, out 2 ]` as 2, then 1.
+// Evaluates an outgoing port manager's onEffects: passes each command's payload to deliverOutgoing, last first,
+// then returns a task that succeeds with the state unchanged. Last first because Elm 0.19.1 hands a manager a
+// batch's commands in reverse (PORT_005): its port delivers `Cmd.batch [ out 1, out 2 ]` as 2, then 1.
 // Slot layout (1 capture + 4 call args):
 //   args[0] = the port's handle (captured unboxed Int)
 //   args[1] = router (unused)
-//   args[2] = cmdList — each element is an already-encoded Json value
+//   args[2] = cmdList: each element is a payload, boxed
 //   args[3] = subList (unused; outgoing ports have no subscriptions)
 //   args[4] = state
 void* portOutgoingOnEffectsEvaluator(void* args[]) {
@@ -181,42 +141,12 @@ void* portOutgoingOnEffectsEvaluator(void* args[]) {
     HPointer cmdList = decodeHP(reinterpret_cast<uint64_t>(args[2]));
     HPointer state = decodeHP(reinterpret_cast<uint64_t>(args[4]));
 
-    // Delivering may allocate; the values sit in rooted slots across it.
+    // The payloads sit in rooted slots; each delivery reads its slot again for each subscriber.
     Elm::StackRootGuard loopGuard(&state);
     Elm::alloc::RootedSlots values;
     gatherList(cmdList, values);
     for (size_t i = values.size(); i > 0; --i) {
-        size_t len = 0;
-        char* text = eco_json_encode_utf8(HPtr::fromBits(encodeHP(values[i - 1])), &len);
-        std::string json(text, len);
-        std::free(text);
-        PortRuntime::instance().deliverOutgoing(port, json);
-    }
-
-    HPointer task = Scheduler::instance().taskSucceed(state);
-    return reinterpret_cast<void*>(encodeHP(task));
-}
-
-// Evaluates an outgoing bytes port manager's onEffects: passes the bytes of
-// each command's Bytes value to deliverOutgoingBytes, last first, then
-// returns a task that succeeds with the state unchanged. The slot layout is
-// that of portOutgoingOnEffectsEvaluator.
-//
-// Nothing collects between taking a view of a value's bytes and the return of
-// deliverOutgoingBytes (HEAP_083; an emit made by a subscriber allocates
-// without collecting), so the subscribers get a pointer into the value itself
-// (PORT_008).
-void* portOutgoingBytesOnEffectsEvaluator(void* args[]) {
-    PortInfo* port = capturedPort(args[0]);
-    HPointer cmdList = decodeHP(reinterpret_cast<uint64_t>(args[2]));
-    HPointer state = decodeHP(reinterpret_cast<uint64_t>(args[4]));
-
-    Elm::StackRootGuard loopGuard(&state);
-    Elm::alloc::RootedSlots values;
-    gatherList(cmdList, values);
-    for (size_t i = values.size(); i > 0; --i) {
-        ByteBufferView view = byteBufferView(resolveBytesOrNull(values[i - 1]));
-        PortRuntime::instance().deliverOutgoingBytes(port, view.data, view.length);
+        PortRuntime::instance().deliverOutgoing(port, values[i - 1]);
     }
 
     HPointer task = Scheduler::instance().taskSucceed(state);
@@ -289,20 +219,9 @@ void* incomingPortMapEvaluator(void* args[]) {
     return reinterpret_cast<void*>(encodeHP(composed));
 }
 
-// Returns whether `result`, a Result from the Json kernel, is Ok. The Json
-// kernel builds Ok with constructor 0 and Err with constructor 1.
-bool resultIsOk(HPointer result) {
-    void* ptr = resolveHP(result);
-    if (!ptr) return false;
-    return static_cast<Custom*>(ptr)->ctor == 0;
-}
-
-// Builds the effect-manager closures for `port`, incoming or outgoing, a bytes
-// port if `bytes`. The map a port kind does not use (cmdMap for an incoming
-// port, subMap for an outgoing one) is the Empty constant. Allocates, so it may
-// collect.
-PlatformRuntime::ManagerInfo buildPortManager(PortInfo* port,
-                                              bool incoming, bool bytes) {
+// Builds the effect-manager closures for `port`, incoming or outgoing. The map a port kind does not use (cmdMap for
+// an incoming port, subMap for an outgoing one) is the Empty constant. Allocates, so it may collect.
+PlatformRuntime::ManagerInfo buildPortManager(PortInfo* port, bool incoming) {
     HPointer initCl = listNil();
     HPointer onEffectsCl = listNil();
     HPointer onSelfMsgCl = listNil();
@@ -314,10 +233,7 @@ PlatformRuntime::ManagerInfo buildPortManager(PortInfo* port,
     onSelfMsgCl = allocClosure(portOnSelfMsgEvaluator, 3);
 
     // onEffects: 1 captured slot (the port's handle) + 4 call args.
-    onEffectsCl = allocClosure(incoming ? portIncomingOnEffectsEvaluator
-                               : bytes  ? portOutgoingBytesOnEffectsEvaluator
-                                        : portOutgoingOnEffectsEvaluator,
-                               5);
+    onEffectsCl = allocClosure(incoming ? portIncomingOnEffectsEvaluator : portOutgoingOnEffectsEvaluator, 5);
     if (void* clPtr = resolveHP(onEffectsCl)) {
         closureCapture(clPtr, unboxedInt(static_cast<i64>(reinterpret_cast<intptr_t>(port))),
                        Elm::PK_Int);
@@ -343,8 +259,7 @@ PlatformRuntime::ManagerInfo buildPortManager(PortInfo* port,
     std::abort();
 }
 
-// Calls a lent bytes payload's release function, if it has one, once: at
-// `fire`, or when it goes out of scope.
+// Calls a lent bytes payload's release function, if it has one, once: at `fire`, or when it goes out of scope.
 struct ReleaseOnExit {
     EcoPortRelease release;
     void* ctx;
@@ -355,13 +270,23 @@ struct ReleaseOnExit {
     ~ReleaseOnExit() { fire(); }
 };
 
+// Drops an owned value's reference, if it holds one, once: at `fire`, or when it goes out of scope.
+struct UnrefOnExit {
+    snapshot::Snapshot* value;
+    void fire() {
+        if (value) snapshot::unref(value);
+        value = nullptr;
+    }
+    ~UnrefOnExit() { fire(); }
+};
+
 // The release function of the buffers an emit fills off the heap.
 void freeRelease(void* p) {
     std::free(p);
 }
 
-// Returns whether a Bytes value of `length` bytes takes the large form
-// (HEAP_026), as `alloc::allocByteBuffer` decides.
+// Returns whether a Bytes value of `length` bytes takes the large form (HEAP_026), as `alloc::allocByteBuffer`
+// decides.
 bool isLargeLength(size_t length) {
     const size_t total = (sizeof(ByteBuffer) + length + 7) & ~static_cast<size_t>(7);
     return total >= Allocator::instance().getLargeObjectThreshold();
@@ -374,8 +299,7 @@ bool isLargeLength(size_t length) {
 // ---------------------------------------------------------------------------
 
 PortRuntime& PortRuntime::instance() {
-    // Leaked on purpose, so that it outlives any static destructor or thread
-    // that might still use it at exit.
+    // Leaked on purpose, so that it outlives any static destructor or thread that might still use it at exit.
     static PortRuntime* runtime = new PortRuntime();
     return *runtime;
 }
@@ -403,18 +327,23 @@ void PortRuntime::ensureRuntimeHooks() {
     const uint64_t gen = Allocator::instance().heapGeneration();
     if (scannerGeneration_ == gen) return;
     if (scannerGeneration_ != 0) {
-        // A heap reset (tests only): the decoders and tagger lists are values of the dead heap, and the ports
-        // belong to the program that made them. A port keeps its host subscribers, its handle and its place in
-        // the registration order, and may be registered again. Queued values an emit built are skipped by the
-        // drain and the scanner, which compare generations.
-        std::lock_guard<std::mutex> lock(portsMutex_);
-        for (auto& [name, info] : ports_) {
-            (void)name;
-            info.registered = false;
-            info.decoder = 0;
-            info.subs = 0;
-            publishKind(info);
+        // A heap reset (tests only): the tagger lists are values of the dead heap, and the ports and the payloads
+        // they kept belong to the program that made them. A port keeps its host subscribers, its handle and its
+        // place in the registration order, and may be registered again. Queued payloads are skipped by the drain
+        // (generation and type checks).
+        std::vector<snapshot::Snapshot*> dropped;
+        {
+            std::lock_guard<std::mutex> lock(portsMutex_);
+            for (auto& [name, info] : ports_) {
+                (void)name;
+                info.registered = false;
+                info.subs = 0;
+                for (snapshot::Snapshot* s : info.buffered) dropped.push_back(s);
+                info.buffered.clear();
+                publishKind(info);
+            }
         }
+        for (snapshot::Snapshot* s : dropped) snapshot::unref(s);
     }
     scannerGeneration_ = gen;
     roots.addExternalRootScanner(
@@ -423,15 +352,16 @@ void PortRuntime::ensureRuntimeHooks() {
                 std::lock_guard<std::mutex> lock(portsMutex_);
                 for (auto& [name, info] : ports_) {
                     (void)name;
-                    if (info.decoder) evacuate(info.decoder);
                     if (info.subs) evacuate(info.subs);
                 }
             }
+            // The direct builders' stacks (step 8.7); this runs on the eco thread inside the pause, where they are.
+            dyn::ScannedStack::forEachWord([&](uint64_t& word) { evacuate(word); });
             // Not nested in portsMutex_ (PORT_010).
             std::lock_guard<std::mutex> lock(pendingMutex_);
             const uint64_t g = Allocator::instance().heapGeneration();
             for (PendingSend& item : pendingSends_) {
-                if (item.kind == PendingSend::Kind::Heap && item.generation == g) evacuate(item.value);
+                if (item.kind == PendingSend::Kind::Heap && item.generation == g) evacuate(item.heap);
             }
         }, "port-runtime");
 }
@@ -443,36 +373,29 @@ void PortRuntime::noteRegistered(const std::string& name) {
     registrationOrder_.push_back(name);
 }
 
-void PortRuntime::registerIncoming(const std::string& name,
-                                   HPointer decoder, const std::string& schema) {
+void PortRuntime::registerPort(const std::string& name, bool incoming, uint32_t typeId) {
     ensureRuntimeHooks();
     reopenQueue();
 
-    // The port name is the effect-manager registry key, so a port named like
-    // another manager would replace it. This check also catches a second
-    // registration of the same port, whose manager is already registered.
+    // The port name is the effect-manager registry key, so a port named like another manager would replace it.
+    // This check also catches a second registration of the same port, whose manager is already registered.
     if (PlatformRuntime::instance().hasManager(name)) {
-        portCrash("port name '" + name +
-                  "' collides with an existing effect manager");
+        portCrash("port name '" + name + "' collides with an existing effect manager");
     }
 
     PortInfo* port = get(name.c_str());
-    Elm::StackRootGuard decoderGuard(&decoder);
-    PlatformRuntime::ManagerInfo info =
-        buildPortManager(port, /*incoming=*/true, /*bytes=*/false);
+    PlatformRuntime::ManagerInfo info = buildPortManager(port, incoming);
 
     {
         std::lock_guard<std::mutex> lock(portsMutex_);
         PortInfo& p = *port;
         if (p.registered) {
-            portCrash("duplicate port name '" + name +
-                      "' (port names must be unique per program)");
+            portCrash("duplicate port name '" + name + "' (port names must be unique per program)");
         }
         p.registered = true;
-        p.incoming = true;
-        p.bytes = false;
-        p.decoder = encodeHP(decoder);
-        p.schema = schema;
+        p.incoming = incoming;
+        p.graph = tg::graph();
+        p.typeId.store(typeId, std::memory_order_release);
         publishKind(p);
         noteRegistered(name);
     }
@@ -480,66 +403,9 @@ void PortRuntime::registerIncoming(const std::string& name,
     PlatformRuntime::instance().registerManager(name, info);
 }
 
-void PortRuntime::registerIncomingBytes(const std::string& name) {
-    ensureRuntimeHooks();
-    reopenQueue();
+void PortRuntime::registerIncoming(const std::string& name, uint32_t typeId) { registerPort(name, true, typeId); }
 
-    if (PlatformRuntime::instance().hasManager(name)) {
-        portCrash("port name '" + name +
-                  "' collides with an existing effect manager");
-    }
-
-    PortInfo* port = get(name.c_str());
-    PlatformRuntime::ManagerInfo info =
-        buildPortManager(port, /*incoming=*/true, /*bytes=*/true);
-
-    {
-        std::lock_guard<std::mutex> lock(portsMutex_);
-        PortInfo& p = *port;
-        if (p.registered) {
-            portCrash("duplicate port name '" + name +
-                      "' (port names must be unique per program)");
-        }
-        p.registered = true;
-        p.incoming = true;
-        p.bytes = true;
-        p.decoder = 0;
-        publishKind(p);
-        noteRegistered(name);
-    }
-
-    PlatformRuntime::instance().registerManager(name, info);
-}
-
-void PortRuntime::registerOutgoing(const std::string& name, bool bytes) {
-    ensureRuntimeHooks();
-    reopenQueue();
-
-    if (PlatformRuntime::instance().hasManager(name)) {
-        portCrash("port name '" + name +
-                  "' collides with an existing effect manager");
-    }
-
-    PortInfo* port = get(name.c_str());
-    PlatformRuntime::ManagerInfo info =
-        buildPortManager(port, /*incoming=*/false, bytes);
-
-    {
-        std::lock_guard<std::mutex> lock(portsMutex_);
-        PortInfo& p = *port;
-        if (p.registered) {
-            portCrash("duplicate port name '" + name +
-                      "' (port names must be unique per program)");
-        }
-        p.registered = true;
-        p.incoming = false;
-        p.bytes = bytes;
-        publishKind(p);
-        noteRegistered(name);
-    }
-
-    PlatformRuntime::instance().registerManager(name, info);
-}
+void PortRuntime::registerOutgoing(const std::string& name, uint32_t typeId) { registerPort(name, false, typeId); }
 
 void PortRuntime::setIncomingSubs(PortInfo* port, HPointer subsList) {
     ensureRuntimeHooks();   // the word stored below needs this generation's scanner
@@ -548,54 +414,77 @@ void PortRuntime::setIncomingSubs(PortInfo* port, HPointer subsList) {
     port->subs = encodeHP(subsList);
 }
 
-void PortRuntime::deliverOutgoing(PortInfo* port, const std::string& json) {
-    // Declared first, so that the references it holds, and any `destroy` they
-    // run, go after the callback scope below has ended.
+void PortRuntime::deliverOutgoing(PortInfo* port, const HPointer& value) {
+    // Declared first, so that the references it holds, and any `destroy` they run, go after the callback scope
+    // below has ended.
     std::vector<std::shared_ptr<PortSink>> sinksCopy;
+    const uint32_t type = typeOf(port);
     {
         std::lock_guard<std::mutex> lock(portsMutex_);
         if (port->sinks.empty()) {
             if (!port->everSubscribed) {
-                // Buffering stops after the first subscriber, so a port
-                // whose subscribers have all left does not grow without
-                // bound.
-                port->buffered.push_back(json);
+                // Kept as an owned value: the heap value may move once this returns. Buffering stops after the
+                // first subscriber, so a port whose subscribers have all left does not grow without bound.
+                std::string err;
+                snapshot::Snapshot* s = snapshot::retain(tg::Slot{hpBits(value), 0, type}, &err);
+                if (s) {
+                    port->buffered.push_back(s);
+                } else {
+                    std::fprintf(stderr, "eco ports: a payload sent on '%s' before its first subscriber was dropped: %s\n",
+                                 port->name.c_str(), err.c_str());
+                }
             }
             return;
         }
         sinksCopy = port->sinks;
     }
-    // Called outside the lock, because a callback may call back into this
-    // registry, and with no collection allowed (HEAP_083).
-    HostCallbackScope scope;
-    for (const auto& sink : sinksCopy) {
-        sink->json(json.c_str(), sink->user);
-    }
+    // Called outside the lock, because a callback may call back into this registry, through the transition frame
+    // (HEAP_083, HEAP_096). Each subscriber gets a cursor made from the rooted slot, which a collection in an
+    // earlier subscriber's direct build may have moved.
+    for (const auto& sink : sinksCopy) callHostWithBoundary(*sink, port, value, type);
 }
 
-void PortRuntime::deliverOutgoingBytes(PortInfo* port, const uint8_t* data, size_t length) {
-    std::vector<std::shared_ptr<PortSink>> sinksCopy;
+// The transition frame (HEAP_096, plans/native-port-values.md step 8.2). Not inlined and not a tail call, so its
+// frame is live for the whole callback; the context captured in it is where a collection inside the callback (a
+// direct-builder call) starts its stack walk, below the host's frames, which may have no unwind information.
+__attribute__((noinline)) void PortRuntime::callHostWithBoundary(PortSink& sink, PortInfo* port, const HPointer& value,
+                                                                 uint32_t type) {
+    StackUnwind::Context ctx{StackUnwind::NoCapture{}};
+    StackUnwind::captureHere(ctx);
+    ThreadLocalHeap* heap = Allocator::instance().getCurrentThreadHeap();
+    if (heap == nullptr) {
+        // A thread with no heap (tests): nothing can collect, there is no root stack for a handle table, and so no
+        // direct builder; the callback gets its cursor and nothing else.
+        HostCallbackScope scope;
+        const embedapi::Rep cursor = embedapi::borrowed(tg::Slot{hpBits(value), 0, type});
+        sink.cb(reinterpret_cast<const eco_value*>(&cursor), sink.user);
+        return;
+    }
+    // Only the outermost is recorded: a walk from it covers every frame below an inner one too. Tests only: with
+    // ECO_TEST_NO_HOST_BOUNDARY=1 the stack walk ignores it (it still lets direct builds collect), the negative
+    // control of PortDirectBuildNoCfiTest.
+    static const bool walkIgnoresBoundary = [] {
+        const char* e = std::getenv("ECO_TEST_NO_HOST_BOUNDARY");
+        return e != nullptr && e[0] == '1';
+    }();
+    heap->test_walk_ignores_boundary_ = walkIgnoresBoundary;
+    const bool outermost = heap->hostBoundary() == nullptr;
+    if (outermost) heap->setHostBoundary(&ctx);
     {
-        std::lock_guard<std::mutex> lock(portsMutex_);
-        if (port->byteSinks.empty()) {
-            // As in deliverOutgoing. The buffer holds a copy, since the bytes
-            // are valid only until the eco thread next collects.
-            if (!port->everSubscribedBytes) {
-                port->bufferedBytes.emplace_back(data, data + length);
-            }
-            return;
+        // The handle table, payload first, rooted for the call.
+        embedapi::DeliveryFrame frame(port, tg::Slot{hpBits(value), 0, type});
+        HostCallbackScope scope;
+        const int savedAllowed = heap->allowedDepth();
+        heap->setAllowedDepth(heap->noCollectDepth());
+        {
+            const embedapi::Rep cursor = embedapi::borrowed(tg::Slot{hpBits(value), 0, type});
+            sink.cb(reinterpret_cast<const eco_value*>(&cursor), sink.user);
         }
-        sinksCopy = port->byteSinks;
+        frame.expireBuilders();
+        heap->setAllowedDepth(savedAllowed);
     }
-    HostCallbackScope scope;
-    const eco_borrowed_bytes borrowed{length ? data : nullptr, length};
-    for (const auto& sink : sinksCopy) {
-        if (sink->kind == PortSink::Borrowed) {
-            sink->borrowed(&borrowed, sink->user);
-        } else {
-            sink->interim(data, length, sink->user);
-        }
-    }
+    if (outermost) heap->setHostBoundary(nullptr);
+    asm volatile("" ::: "memory");
 }
 
 bool PortRuntime::hasPendingSends() {
@@ -610,7 +499,7 @@ void PortRuntime::drainPendingSends() {
             std::lock_guard<std::mutex> lock(pendingMutex_);
             for (const PendingSend& item : pendingSends_) {
                 if (item.kind == PendingSend::Kind::Heap) {
-                    before = item.value;
+                    before = item.heap;
                     break;
                 }
             }
@@ -622,7 +511,7 @@ void PortRuntime::drainPendingSends() {
             std::lock_guard<std::mutex> lock(pendingMutex_);
             for (const PendingSend& item : pendingSends_) {
                 if (item.kind == PendingSend::Kind::Heap) {
-                    after = item.value;
+                    after = item.heap;
                     break;
                 }
             }
@@ -632,8 +521,8 @@ void PortRuntime::drainPendingSends() {
         }
     }
 
-    // Only what is queued now: an item queued while these run waits for the
-    // next call, so that a port ping-pong cannot keep the event loop here.
+    // Only what is queued now: an item queued while these run waits for the next call, so that a port ping-pong
+    // cannot keep the event loop here.
     size_t budget;
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
@@ -650,59 +539,55 @@ void PortRuntime::drainPendingSends() {
         PortInfo* port = item.port;
 
         HoldRelease release(item.hold);
-        // A lent bytes payload goes back to the host however this item ends.
+        // A lent buffer goes back to the host, and an owned value is dropped, however this item ends.
         ReleaseOnExit lent{item.release, item.ctx};
+        UnrefOnExit owned{item.value};
 
-        const bool wantBytes = item.kind != PendingSend::Kind::Json;
-        uint64_t decoderEnc = 0;
         uint64_t subsEnc = 0;
+        uint32_t portType;
+        const EcoTypeGraph* portGraph;
         {
             std::lock_guard<std::mutex> lock(portsMutex_);
-            // A port not registered in this heap generation is dropped, as is
-            // a payload of the other kind (the port registered again as the
-            // other kind after a heap reset).
-            if (!port->registered || !port->incoming || port->bytes != wantBytes)
-                continue;
-            decoderEnc = port->decoder;
+            // A port not registered in this heap generation is dropped.
+            if (!port->registered || !port->incoming) continue;
             subsEnc = port->subs;
+            portType = typeOf(port);
+            portGraph = port->graph;
         }
-        if (item.kind == PendingSend::Kind::Heap &&
-            item.generation != Allocator::instance().heapGeneration())
+        if (item.kind == PendingSend::Kind::Heap && item.generation != Allocator::instance().heapGeneration())
             continue;
+        // A value made for another program's types (a test heap reset in between) is dropped, as are lent or
+        // copied bytes for a port that is no longer of type Bytes. A Heap item (an emit's, a direct build's) is of
+        // the port's type and is covered by the generation check.
+        if (item.kind == PendingSend::Kind::Value &&
+            (item.value->graph != portGraph || item.value->root.type != portType))
+            continue;
+        if (item.kind == PendingSend::Kind::Bytes && embedapi::typeKind(portType) != ECO_BYTES) continue;
 
-        HPointer decoder = decodeHP(decoderEnc);
         HPointer subs = (subsEnc == 0) ? listNil() : decodeHP(subsEnc);
         HPointer payload = listNil();
-        Elm::StackRootGuard guard({ &decoder, &subs, &payload });
+        Elm::StackRootGuard guard({ &subs, &payload });
 
         if (item.kind == PendingSend::Kind::Heap) {
-            // The value an emit built (PORT_010). It left the scanner's view
-            // when it was popped, and is rooted from here on; nothing has
-            // allocated since.
-            payload = decodeHP(item.value);
+            // The value an emit built (PORT_010). It left the scanner's view when it was popped, and is rooted from
+            // here on; nothing has allocated since.
+            payload = decodeHP(item.heap);
         } else if (item.kind == PendingSend::Kind::Bytes) {
-            // The one copy of an incoming bytes payload (PORT_008).
+            // The one copy of an incoming buffer.
             const uint8_t* data = item.release ? item.data : item.copy.data();
             payload = allocByteBuffer(data, item.length);
             lent.fire();
         } else {
-            HPtr result = eco_json_run_on_utf8(
-                HPtr::fromBits(encodeHP(decoder)), item.json.data(), item.json.size());
-            HPointer resultHP = decodeHP(result.toBits());
-            if (!resultIsOk(resultHP)) {
-                portCrash("trying to send an unexpected value through port '" +
-                          port->name + "': " + item.json);
-            }
-            // The Ok's field may hold an unboxed Int, Float or Char, as its
-            // slot kind says. Taggers take boxed arguments, so box it.
-            void* okPtr = resolveHP(resultHP);
-            Custom* ok = static_cast<Custom*>(okPtr);
-            const u32 payloadKind = ok->unboxed & 0x3;
-            payload = Elm::alloc::boxElement(ok->values[0], payloadKind);
+            // An owned value, copied into the heap. May collect; `subs` and `payload` are rooted.
+            tg::Slot s = snapshot::materialize(*item.value);
+            owned.fire();
+            Unboxable u;
+            std::memcpy(&u, &s.bits, sizeof u);
+            // Taggers take boxed arguments.
+            payload = s.kind == 0 ? u.p : Elm::alloc::boxElement(u, static_cast<u8>(s.kind));
         }
 
-        // The taggers last first, as Elm 0.19.1 applies a batch's
-        // subscriptions to one port (PORT_005).
+        // The taggers last first, as Elm 0.19.1 applies a batch's subscriptions to one port (PORT_005).
         Elm::alloc::RootedSlots taggers;
         gatherList(subs, taggers);
         for (size_t i = taggers.size(); i > 0; --i) {
@@ -713,6 +598,23 @@ void PortRuntime::drainPendingSends() {
     }
     // What was queued meanwhile is processed on the event loop's next turn.
     if (hasPendingSends()) Scheduler::instance().notifyWorkAvailableFromAsync();
+}
+
+HPointer PortRuntime::takeQueuedHeapForTest() {
+    PendingSend item;
+    {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        for (auto it = pendingSends_.rbegin(); it != pendingSends_.rend(); ++it) {
+            if (it->kind == PendingSend::Kind::Heap) {
+                item = std::move(*it);
+                pendingSends_.erase(std::next(it).base());
+                break;
+            }
+        }
+    }
+    if (item.kind != PendingSend::Kind::Heap) return listNil();
+    HoldRelease release(item.hold);
+    return decodeHP(item.heap);
 }
 
 void PortRuntime::reopenQueue() {
@@ -732,6 +634,7 @@ void PortRuntime::dropPendingAtStop() {
     for (PendingSend& item : dropped) {
         HoldRelease release(item.hold);
         ReleaseOnExit lent{item.release, item.ctx};
+        UnrefOnExit owned{item.value};
     }
 }
 
@@ -750,42 +653,93 @@ int PortRuntime::kindOf(const PortInfo* port) {
     return port ? port->kind.load(std::memory_order_acquire) : -1;
 }
 
-PortRuntime::SendResult PortRuntime::sendIncoming(PortInfo* port, const char* json) {
-    if (port == nullptr || json == nullptr) return SendResult::NotAPort;
-    if (kindOf(port) != kPortInJson) return SendResult::NotAPort;
-    std::string schema;
+uint32_t PortRuntime::typeOf(const PortInfo* port) {
+    return port ? port->typeId.load(std::memory_order_acquire) : 0xFFFFFFFFu;
+}
+
+bool PortRuntime::isBytesIn(const PortInfo* port) {
+    return kindOf(port) == kPortIn && embedapi::typeKind(typeOf(port)) == ECO_BYTES;
+}
+
+PortRuntime::SendResult PortRuntime::sendValue(PortInfo* port, snapshot::Snapshot* value) {
+    UnrefOnExit owned{value};
+    if (port == nullptr || value == nullptr || kindOf(port) != kPortIn) return SendResult::NotAPort;
+    const uint32_t type = typeOf(port);
+    const EcoTypeGraph* graph;
     {
         std::lock_guard<std::mutex> lock(portsMutex_);
-        schema = port->schema;
+        graph = port->graph;
     }
-    // Checked here, on the sending thread, so that a host learns of a bad
-    // value from this call rather than from the eco thread's abort (PORT_009).
-    if (!schema.empty()) {
-        char* problem = nullptr;
-        if (!eco_json_check_payload(schema.c_str(), json, &problem)) {
-            lastError() = std::string("Trying to send an unexpected type of value through port `") +
-                          port->name + "`:\n" + (problem ? problem : "");
-            std::free(problem);
-            return SendResult::Rejected;
-        }
+    // Checked here, on the sending thread, so that a host learns of a wrong value from this call (PORT_009). A
+    // builder already checked every part; an owned value from elsewhere is checked by its type.
+    if (value->root.type != type || value->graph != graph) {
+        lastError() = std::string("Trying to send an unexpected type of value through port `") + port->name +
+                      "`:\nExpecting " + typeText(type) + ", not " + typeText(value->root.type);
+        return SendResult::Rejected;
     }
     PendingSend item;
-    item.kind = PendingSend::Kind::Json;
+    item.kind = PendingSend::Kind::Value;
     item.port = port;
-    item.json = json;
-    return enqueueSend(std::move(item)) ? SendResult::Queued : SendResult::NotAPort;
+    item.value = value;
+    if (!enqueueSend(item)) return SendResult::NotAPort;
+    owned.value = nullptr;   // queued
+    return SendResult::Queued;
 }
 
-PortRuntime::SendResult PortRuntime::sendIncoming(const char* name, const char* json) {
-    if (name == nullptr || json == nullptr) return SendResult::NotAPort;
-    return sendIncoming(get(name), json);
+PortRuntime::SendResult PortRuntime::sendBuilder(PortInfo* port, eco_builder* b) {
+    if (b == nullptr) return SendResult::NotAPort;
+    if (embedapi::builderIsDirect(b)) return sendDirect(port, b);
+    if (port == nullptr || kindOf(port) != kPortIn) {
+        embedapi::builderFree(b);
+        return SendResult::NotAPort;
+    }
+    if (const int status = embedapi::builderStatus(b); status != 0) {
+        lastError() = std::string("Trying to send an unexpected type of value through port `") + port->name +
+                      "`:\n" + embedapi::builderError(b);
+        embedapi::builderFree(b);
+        // A builder made for a port that was not then a registered incoming port says so.
+        return status == ECO_BUILD_NOT_A_PORT ? SendResult::NotAPort : SendResult::Rejected;
+    }
+    eco_owned_value* o = embedapi::builderFinish(b);
+    if (o == nullptr) {
+        lastError() = std::string("Trying to send an unexpected type of value through port `") + port->name +
+                      "`:\n" + lastError();
+        return SendResult::Rejected;
+    }
+    return sendValue(port, reinterpret_cast<snapshot::Snapshot*>(o));
 }
 
-bool PortRuntime::sendIncomingBytes(PortInfo* port, const uint8_t* data,
-                                    size_t length, EcoPortRelease release,
-                                    void* ctx) {
+PortRuntime::SendResult PortRuntime::sendDirect(PortInfo* port, eco_builder* b) {
+    struct Free {
+        eco_builder* b;
+        ~Free() { embedapi::builderFree(b); }
+    } freeOnExit{b};
+    auto refuse = [&](const std::string& why) {
+        lastError() = std::string("Trying to send an unexpected type of value through port `") +
+                      (port ? port->name : std::string("?")) + "`:\n" + why;
+        return SendResult::Rejected;
+    };
+    if (port == nullptr || kindOf(port) != kPortIn) return SendResult::NotAPort;
+    if (embedapi::builderPort(b) != port) {
+        embedapi::lastErrorText() = "eco: a direct builder is sent to its own port";
+        return refuse("a direct builder is sent to the port it was made for (ECO_BUILD_WRONG_PORT)");
+    }
+    // Finished in its delivery, where collections are allowed: the value, in the heap, queued as an emit's is.
+    HPointer value = listNil();
+    if (embedapi::finishDirect(b, &value) != 0) return refuse(embedapi::builderError(b));
+    PendingSend item;
+    item.kind = PendingSend::Kind::Heap;
+    item.port = port;
+    item.heap = encodeHP(value);
+    item.generation = Allocator::instance().heapGeneration();
+    if (!enqueueSend(item)) return SendResult::NotAPort;
+    return SendResult::Queued;
+}
+
+bool PortRuntime::sendBuffer(PortInfo* port, const uint8_t* data, size_t length, EcoPortRelease release,
+                             void* ctx) {
     if (port == nullptr || (data == nullptr && length != 0)) return false;
-    if (kindOf(port) != kPortInBytes) return false;
+    if (!isBytesIn(port)) return false;
     PendingSend item;
     item.kind = PendingSend::Kind::Bytes;
     item.port = port;
@@ -797,25 +751,18 @@ bool PortRuntime::sendIncomingBytes(PortInfo* port, const uint8_t* data,
     } else {
         item.copy.assign(data, data + length);
     }
-    return enqueueSend(std::move(item));
-}
-
-bool PortRuntime::sendIncomingBytes(const char* name, const uint8_t* data,
-                                    size_t length, EcoPortRelease release,
-                                    void* ctx) {
-    if (name == nullptr) return false;
-    return sendIncomingBytes(get(name), data, length, release, ctx);
+    return enqueueSend(item);
 }
 
 int PortRuntime::emit(PortInfo* port, size_t capacity, EcoBytesFill fill, void* user) {
     if (port == nullptr || fill == nullptr || capacity > UINT32_MAX) return kEmitNotAPort;
-    if (t_inFill) return kEmitNested;
-    if (kindOf(port) != kPortInBytes) return kEmitNotAPort;
+    if (t_inHostFill) return kEmitNested;
+    if (!isBytesIn(port)) return kEmitNotAPort;
 
     // The bytes to queue off the heap: a malloc'd buffer of at least `n` bytes,
-    // which `sendIncomingBytes` lends and the eco thread copies in.
+    // which `sendBuffer` lends and the eco thread copies in.
     auto queueOffHeap = [&](uint8_t* buf, size_t n, bool fellBack) -> int {
-        if (!sendIncomingBytes(port, buf, n, &freeRelease, buf)) {
+        if (!sendBuffer(port, buf, n, &freeRelease, buf)) {
             // Only when the program stopped, or (tests only) its heap was reset, since the check above.
             std::free(buf);
             return kEmitNotAPort;
@@ -839,7 +786,7 @@ int PortRuntime::emit(PortInfo* port, size_t capacity, EcoBytesFill fill, void* 
         if (!forced && (capacity == 0 || blank.bytes != nullptr)) {
             size_t n;
             {
-                FillScope filling;
+                HostFillScope filling;
                 n = fill(blank.bytes, capacity, user);
             }
             if (n == kFillCancel) return kEmitCancelled;
@@ -879,10 +826,10 @@ int PortRuntime::emit(PortInfo* port, size_t capacity, EcoBytesFill fill, void* 
             PendingSend item;
             item.kind = PendingSend::Kind::Heap;
             item.port = port;
-            item.value = encodeHP(value);
+            item.heap = encodeHP(value);
             item.generation = Allocator::instance().heapGeneration();
             // Refused only once the program has stopped; the value is then garbage.
-            if (!enqueueSend(std::move(item))) return kEmitNotAPort;
+            if (!enqueueSend(item)) return kEmitNotAPort;
             emitStats_.direct.fetch_add(1, std::memory_order_relaxed);
             return kEmitQueued;
         }
@@ -894,7 +841,7 @@ int PortRuntime::emit(PortInfo* port, size_t capacity, EcoBytesFill fill, void* 
     if (!buf) return kEmitNoMemory;
     size_t n;
     {
-        FillScope filling;
+        HostFillScope filling;
         n = fill(capacity > 0 ? buf : nullptr, capacity, user);
     }
     if (n == kFillCancel) {
@@ -912,44 +859,43 @@ int PortRuntime::emit(PortInfo* port, size_t capacity, EcoBytesFill fill, void* 
     return queueOffHeap(buf, n, fellBack);
 }
 
-bool PortRuntime::enqueueSend(PendingSend item) {
-    // Acquired before the item is queued, so the event loop never sees an
-    // empty queue and no hold while a send is in flight.
-    item.hold = Scheduler::instance().acquireHold(HoldKind::Port, "port.in");
+bool PortRuntime::enqueueSend(PendingSend& item) {
+    // Acquired before the item is queued, so the event loop never sees an empty queue and no hold while a send is
+    // in flight.
+    HoldToken hold = Scheduler::instance().acquireHold(HoldKind::Port, "port.in");
+    bool queued = false;
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         if (!stopped_) {
+            item.hold = hold;
             pendingSends_.push_back(std::move(item));
-            item.hold = kNoHold;
+            queued = true;
         }
     }
-    if (item.hold != kNoHold) {
-        // Refused: the program has stopped (dropPendingAtStop). Nothing was queued, and a lent buffer stays
+    if (!queued) {
+        // Refused: the program has stopped (dropPendingAtStop). Nothing was queued, and `item`'s resources stay
         // with the caller.
-        Scheduler::instance().releaseHold(item.hold);
+        Scheduler::instance().releaseHold(hold);
         return false;
     }
     Scheduler::instance().notifyWorkAvailableFromAsync();
     return true;
 }
 
-bool PortRuntime::subscribeOutgoing(PortInfo* port, EcoPortCallback cb, void* user,
-                                    EcoDestroyFn destroy) {
+bool PortRuntime::subscribe(PortInfo* port, EcoValueCallback cb, void* user, EcoDestroyFn destroy) {
     if (port == nullptr || cb == nullptr) return false;
     auto sink = std::make_shared<PortSink>();
-    sink->kind = PortSink::Json;
-    sink->json = cb;
+    sink->cb = cb;
     sink->user = user;
-    // The subscription is installed only when the buffer is found empty.
-    // Until then deliveries on the eco thread keep appending to the buffer,
-    // so this loop hands them over too, in order, and the eco thread does not
-    // call cb while the flush runs.
+    // The subscription is installed only when the buffer is found empty. Until then deliveries on the eco thread
+    // keep appending to the buffer, so this loop hands them over too, in order, and the eco thread does not call cb
+    // while the flush runs. A flush is no delivery: `cb` gets owned cursors, on this thread.
     while (true) {
-        std::vector<std::string> batch;
+        std::vector<snapshot::Snapshot*> batch;
         {
             std::lock_guard<std::mutex> lock(portsMutex_);
             PortInfo& info = *port;
-            if (info.registered && info.bytes) return false;
+            if (info.registered && info.incoming) return false;
             if (info.everSubscribed || info.buffered.empty()) {
                 sink->destroy = destroy;
                 info.sinks.push_back(std::move(sink));
@@ -958,18 +904,15 @@ bool PortRuntime::subscribeOutgoing(PortInfo* port, EcoPortCallback cb, void* us
             }
             batch.swap(info.buffered);
         }
-        for (auto& json : batch) {
-            cb(json.c_str(), user);
+        for (snapshot::Snapshot* s : batch) {
+            const embedapi::Rep cursor = embedapi::rootOf(s);
+            cb(reinterpret_cast<const eco_value*>(&cursor), user);
+            snapshot::unref(s);
         }
     }
 }
 
-bool PortRuntime::subscribeOutgoing(const char* name, EcoPortCallback cb, void* user) {
-    if (name == nullptr) return false;
-    return subscribeOutgoing(get(name), cb, user, nullptr);
-}
-
-bool PortRuntime::unsubscribeOutgoing(PortInfo* port, EcoPortCallback cb, void* user) {
+bool PortRuntime::unsubscribe(PortInfo* port, EcoValueCallback cb, void* user) {
     if (port == nullptr) return false;
     // Dropped after the lock, so that its `destroy` runs with no lock held.
     std::shared_ptr<PortSink> victim;
@@ -977,7 +920,7 @@ bool PortRuntime::unsubscribeOutgoing(PortInfo* port, EcoPortCallback cb, void* 
         std::lock_guard<std::mutex> lock(portsMutex_);
         auto& sinks = port->sinks;
         for (auto it = sinks.begin(); it != sinks.end(); ++it) {
-            if ((*it)->json == cb && (*it)->user == user) {
+            if ((*it)->cb == cb && (*it)->user == user) {
                 victim = std::move(*it);
                 sinks.erase(it);
                 break;
@@ -985,92 +928,6 @@ bool PortRuntime::unsubscribeOutgoing(PortInfo* port, EcoPortCallback cb, void* 
         }
     }
     return victim != nullptr;
-}
-
-bool PortRuntime::unsubscribeOutgoing(const char* name, EcoPortCallback cb, void* user) {
-    if (name == nullptr) return false;
-    return unsubscribeOutgoing(get(name), cb, user);
-}
-
-bool PortRuntime::subscribeBytesSink(PortInfo* port, std::shared_ptr<PortSink> sink,
-                                     EcoDestroyFn destroy) {
-    // As subscribeOutgoing.
-    while (true) {
-        std::vector<std::vector<uint8_t>> batch;
-        {
-            std::lock_guard<std::mutex> lock(portsMutex_);
-            PortInfo& info = *port;
-            if (info.registered && !info.bytes) return false;
-            if (info.everSubscribedBytes || info.bufferedBytes.empty()) {
-                sink->destroy = destroy;
-                info.byteSinks.push_back(std::move(sink));
-                info.everSubscribedBytes = true;
-                return true;
-            }
-            batch.swap(info.bufferedBytes);
-        }
-        // A flush runs on the subscribing thread, never as a host callback of
-        // the eco thread, so an emit made here takes the off-heap path.
-        for (auto& bytes : batch) {
-            if (sink->kind == PortSink::Borrowed) {
-                const eco_borrowed_bytes borrowed{bytes.empty() ? nullptr : bytes.data(), bytes.size()};
-                sink->borrowed(&borrowed, sink->user);
-            } else {
-                sink->interim(bytes.data(), bytes.size(), sink->user);
-            }
-        }
-    }
-}
-
-bool PortRuntime::unsubscribeBytesSink(PortInfo* port, PortSink::Kind kind, const void* cb, void* user) {
-    if (port == nullptr) return false;
-    std::shared_ptr<PortSink> victim;
-    {
-        std::lock_guard<std::mutex> lock(portsMutex_);
-        auto& sinks = port->byteSinks;
-        for (auto it = sinks.begin(); it != sinks.end(); ++it) {
-            const PortSink& s = **it;
-            const void* scb = s.kind == PortSink::Borrowed ? reinterpret_cast<const void*>(s.borrowed)
-                                                            : reinterpret_cast<const void*>(s.interim);
-            if (s.kind == kind && scb == cb && s.user == user) {
-                victim = std::move(*it);
-                sinks.erase(it);
-                break;
-            }
-        }
-    }
-    return victim != nullptr;
-}
-
-bool PortRuntime::subscribeOutgoingBytes(const char* name,
-                                         EcoPortBytesCallback cb, void* user) {
-    if (name == nullptr || cb == nullptr) return false;
-    auto sink = std::make_shared<PortSink>();
-    sink->kind = PortSink::Interim;
-    sink->interim = cb;
-    sink->user = user;
-    return subscribeBytesSink(get(name), std::move(sink), nullptr);
-}
-
-bool PortRuntime::unsubscribeOutgoingBytes(const char* name,
-                                           EcoPortBytesCallback cb,
-                                           void* user) {
-    if (name == nullptr) return false;
-    return unsubscribeBytesSink(get(name), PortSink::Interim, reinterpret_cast<const void*>(cb), user);
-}
-
-bool PortRuntime::subscribeOutgoingBorrowed(PortInfo* port, EcoPortBorrowedCallback cb, void* user,
-                                            EcoDestroyFn destroy) {
-    if (port == nullptr || cb == nullptr) return false;
-    auto sink = std::make_shared<PortSink>();
-    sink->kind = PortSink::Borrowed;
-    sink->borrowed = cb;
-    sink->user = user;
-    return subscribeBytesSink(port, std::move(sink), destroy);
-}
-
-bool PortRuntime::unsubscribeOutgoingBorrowed(PortInfo* port, EcoPortBorrowedCallback cb, void* user) {
-    return unsubscribeBytesSink(port, PortSink::Borrowed, reinterpret_cast<const void*>(cb), user);
 }
 
 int PortRuntime::portCount() {
@@ -1083,8 +940,8 @@ const char* PortRuntime::portName(int i) {
     if (i < 0 || i >= static_cast<int>(registrationOrder_.size())) {
         return nullptr;
     }
-    // Valid for the rest of the process: registrations are never removed and
-    // the deque does not move its elements as it grows.
+    // Valid for the rest of the process: registrations are never removed and the deque does not move its elements
+    // as it grows.
     return registrationOrder_[static_cast<size_t>(i)].c_str();
 }
 
@@ -1096,229 +953,23 @@ int PortRuntime::isIncoming(const char* name) {
     return it->second.incoming ? 1 : 0;
 }
 
-int PortRuntime::isBytes(const char* name) {
-    if (name == nullptr) return -1;
-    std::lock_guard<std::mutex> lock(portsMutex_);
-    auto it = ports_.find(name);
-    if (it == ports_.end() || !it->second.registered) return -1;
-    return it->second.bytes ? 1 : 0;
-}
-
 }  // namespace Elm::Platform
 
 // ---------------------------------------------------------------------------
 // C ABI
 // ---------------------------------------------------------------------------
 //
-// These wrappers are defined here for programs that link this file without
-// embed/eco_embed.cpp, and again, as strong definitions, in
-// embed/eco_embed.cpp. A shared-library link hides EcoRuntimeStatic's symbols
-// from the dynamic symbol table with --exclude-libs, so only the copies in
-// EcoEmbedStatic can be exported to a C host. Marking these weak lets those
-// strong copies win wherever both are linked, with no duplicate-symbol error.
-// On Windows they are not weak: eco_embed.cpp defines no copies there.
-
-// The attribute that makes the C ABI definitions below weak, or nothing.
+// The port functions of eco_embed.h are written once, in eco_port_api.inc, and compiled twice: weak here, for
+// programs that link this file without embed/eco_embed.cpp (the JIT test binary), and strong in eco_embed.cpp,
+// whose symbols a shared-library link can export while EcoRuntimeStatic's are hidden (--exclude-libs). On Windows
+// only this copy exists, not weak.
 #if defined(_WIN32)
-#  define ECO_PORT_ABI_WEAK
+#define ECO_API_LINKAGE
 #else
-#  define ECO_PORT_ABI_WEAK __attribute__((weak))
+#define ECO_API_LINKAGE __attribute__((weak))
 #endif
+#include "eco_port_api.inc"
 
-using Elm::Platform::PortRuntime;
-
-namespace Elm::Platform::embed_detail {
-
-// The bodies of the borrowed and owned bytes functions, shared by the weak
-// definitions here and the strong ones in eco_embed.cpp. They touch no
-// PortRuntime state.
-
-const uint8_t* borrowedData(const eco_borrowed_bytes* b) {
-    return (b && b->length) ? b->data : nullptr;
-}
-
-size_t borrowedSize(const eco_borrowed_bytes* b) {
-    return b ? b->length : 0;
-}
-
-eco_owned_bytes* retain(const eco_borrowed_bytes* b) {
-    const size_t size = b ? b->length : 0;
-    void* mem = std::malloc(offsetof(eco_owned_bytes, bytes) + (size > 0 ? size : 1));
-    if (!mem) return nullptr;
-    eco_owned_bytes* o = static_cast<eco_owned_bytes*>(mem);
-    new (&o->refs) std::atomic<size_t>(1);
-    o->size = size;
-    if (size > 0) std::memcpy(o->bytes, b->data, size);
-    return o;
-}
-
-const uint8_t* ownedData(const eco_owned_bytes* o) {
-    return (o && o->size) ? o->bytes : nullptr;
-}
-
-size_t ownedSize(const eco_owned_bytes* o) {
-    return o ? o->size : 0;
-}
-
-void ownedRef(eco_owned_bytes* o) {
-    if (o) o->refs.fetch_add(1, std::memory_order_relaxed);
-}
-
-void ownedUnref(eco_owned_bytes* o) {
-    if (o && o->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        o->refs.~atomic();
-        std::free(o);
-    }
-}
-
-}  // namespace Elm::Platform::embed_detail
-
-namespace ed = Elm::Platform::embed_detail;
-
-extern "C" {
-
-ECO_PORT_ABI_WEAK int eco_port_send(const char* port, const char* json_utf8) {
-    switch (PortRuntime::instance().sendIncoming(port, json_utf8)) {
-        case PortRuntime::SendResult::Queued: return 0;
-        case PortRuntime::SendResult::Rejected: return 2;
-        default: return 1;
-    }
-}
-
-ECO_PORT_ABI_WEAK const char* eco_last_error(void) {
-    return PortRuntime::lastError().c_str();
-}
-
-ECO_PORT_ABI_WEAK int eco_port_subscribe(const char* port,
-                                         Elm::Platform::EcoPortCallback cb,
-                                         void* user) {
-    return PortRuntime::instance().subscribeOutgoing(port, cb, user) ? 0 : 1;
-}
-
-ECO_PORT_ABI_WEAK int eco_port_unsubscribe(const char* port,
-                                           Elm::Platform::EcoPortCallback cb,
-                                           void* user) {
-    return PortRuntime::instance().unsubscribeOutgoing(port, cb, user) ? 0
-                                                                       : 1;
-}
-
-ECO_PORT_ABI_WEAK int eco_port_count(void) {
-    return PortRuntime::instance().portCount();
-}
-
-ECO_PORT_ABI_WEAK const char* eco_port_name(int i) {
-    return PortRuntime::instance().portName(i);
-}
-
-ECO_PORT_ABI_WEAK int eco_port_is_incoming(const char* port) {
-    return PortRuntime::instance().isIncoming(port);
-}
-
-ECO_PORT_ABI_WEAK int eco_port_send_bytes(const char* port,
-                                          const uint8_t* data, size_t length,
-                                          Elm::Platform::EcoPortRelease release,
-                                          void* ctx) {
-    return PortRuntime::instance().sendIncomingBytes(port, data, length,
-                                                     release, ctx)
-               ? 0
-               : 1;
-}
-
-ECO_PORT_ABI_WEAK int eco_port_subscribe_bytes(
-    const char* port, Elm::Platform::EcoPortBytesCallback cb, void* user) {
-    return PortRuntime::instance().subscribeOutgoingBytes(port, cb, user) ? 0
-                                                                          : 1;
-}
-
-ECO_PORT_ABI_WEAK int eco_port_unsubscribe_bytes(
-    const char* port, Elm::Platform::EcoPortBytesCallback cb, void* user) {
-    return PortRuntime::instance().unsubscribeOutgoingBytes(port, cb, user)
-               ? 0
-               : 1;
-}
-
-ECO_PORT_ABI_WEAK int eco_port_is_bytes(const char* port) {
-    return PortRuntime::instance().isBytes(port);
-}
-
-ECO_PORT_ABI_WEAK eco_port* eco_port_get(const char* name) {
-    return PortRuntime::instance().get(name);
-}
-
-ECO_PORT_ABI_WEAK int eco_port_kind(const eco_port* port) {
-    return PortRuntime::kindOf(port);
-}
-
-ECO_PORT_ABI_WEAK const char* eco_port_get_name(const eco_port* port) {
-    return port ? port->name.c_str() : nullptr;
-}
-
-ECO_PORT_ABI_WEAK int eco_port_send_json(eco_port* port, const char* json_utf8) {
-    switch (PortRuntime::instance().sendIncoming(port, json_utf8)) {
-        case PortRuntime::SendResult::Queued: return 0;
-        case PortRuntime::SendResult::Rejected: return 2;
-        default: return 1;
-    }
-}
-
-ECO_PORT_ABI_WEAK int eco_port_send_buffer(eco_port* port, const uint8_t* data, size_t length,
-                                           Elm::Platform::EcoPortRelease release, void* ctx) {
-    return PortRuntime::instance().sendIncomingBytes(port, data, length, release, ctx) ? 0 : 1;
-}
-
-ECO_PORT_ABI_WEAK int eco_port_subscribe_json(eco_port* port, Elm::Platform::EcoPortCallback cb,
-                                              void* user, Elm::Platform::EcoDestroyFn destroy) {
-    return PortRuntime::instance().subscribeOutgoing(port, cb, user, destroy) ? 0 : 1;
-}
-
-ECO_PORT_ABI_WEAK int eco_port_unsubscribe_json(eco_port* port, Elm::Platform::EcoPortCallback cb,
-                                                void* user) {
-    return PortRuntime::instance().unsubscribeOutgoing(port, cb, user) ? 0 : 1;
-}
-
-ECO_PORT_ABI_WEAK int eco_port_subscribe_borrowed(eco_port* port,
-                                                  Elm::Platform::EcoPortBorrowedCallback cb,
-                                                  void* user, Elm::Platform::EcoDestroyFn destroy) {
-    return PortRuntime::instance().subscribeOutgoingBorrowed(port, cb, user, destroy) ? 0 : 1;
-}
-
-ECO_PORT_ABI_WEAK int eco_port_unsubscribe_borrowed(eco_port* port,
-                                                    Elm::Platform::EcoPortBorrowedCallback cb,
-                                                    void* user) {
-    return PortRuntime::instance().unsubscribeOutgoingBorrowed(port, cb, user) ? 0 : 1;
-}
-
-ECO_PORT_ABI_WEAK const uint8_t* eco_borrowed_data(const eco_borrowed_bytes* bytes) {
-    return ed::borrowedData(bytes);
-}
-
-ECO_PORT_ABI_WEAK size_t eco_borrowed_size(const eco_borrowed_bytes* bytes) {
-    return ed::borrowedSize(bytes);
-}
-
-ECO_PORT_ABI_WEAK eco_owned_bytes* eco_borrowed_retain(const eco_borrowed_bytes* bytes) {
-    return ed::retain(bytes);
-}
-
-ECO_PORT_ABI_WEAK const uint8_t* eco_owned_data(const eco_owned_bytes* owned) {
-    return ed::ownedData(owned);
-}
-
-ECO_PORT_ABI_WEAK size_t eco_owned_size(const eco_owned_bytes* owned) {
-    return ed::ownedSize(owned);
-}
-
-ECO_PORT_ABI_WEAK void eco_owned_ref(eco_owned_bytes* owned) {
-    ed::ownedRef(owned);
-}
-
-ECO_PORT_ABI_WEAK void eco_owned_unref(eco_owned_bytes* owned) {
-    ed::ownedUnref(owned);
-}
-
-ECO_PORT_ABI_WEAK int eco_port_emit(eco_port* port, size_t capacity,
-                                    Elm::Platform::EcoBytesFill fill, void* user) {
-    return PortRuntime::instance().emit(port, capacity, fill, user);
-}
-
-}  // extern "C"
+// The embedding library's copy reads the program's constant instead (eco_embed.cpp), which is known before start.
+extern "C" ECO_API_LINKAGE uint32_t eco_flags_type(void) { return Elm::Platform::PlatformRuntime::flagsType(); }
+#undef ECO_API_LINKAGE

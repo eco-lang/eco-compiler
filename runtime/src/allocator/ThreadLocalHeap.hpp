@@ -65,6 +65,10 @@
 
 namespace Elm {
 
+namespace StackUnwind {
+class Context;
+}
+
 class Allocator;
 
 // Writes the header of a fresh object of `size` bytes (its whole aligned size) at `hdr` for `tag`, after zeroing
@@ -413,6 +417,9 @@ public:
     bool test_snapshot_skip_external_ = false;
     // When set, the next minor end acts as if a major trigger held, and clears it.
     bool test_force_major_trigger_ = false;
+    // When set, the stack walk starts at the collector's own frame even inside a host callback, as before HEAP_096:
+    // the negative control of PortDirectBuildNoCfiTest.
+    bool test_walk_ignores_boundary_ = false;
 
     // Returns whether a collection of this heap is running: whether the call is inside a pause.
     bool inPause() const { return pause_depth_ > 0; }
@@ -423,6 +430,19 @@ public:
     void exitNoCollect() { --no_collect_depth_; }
     // Returns whether the call is inside a region in which no collection may start.
     bool inNoCollect() const { return no_collect_depth_ > 0; }
+    int noCollectDepth() const { return no_collect_depth_; }
+    // For AllowCollectScope (Allocator.hpp) only: lifts the open no-collection regions for one direct-builder call.
+    void setNoCollectDepth(int depth) { no_collect_depth_ = depth; }
+
+    // The transition frame of the outermost host callback running on this thread, or null (HEAP_096): the context
+    // `PortRuntime::callHostWithBoundary` captured in its own live frame before it called the host. While it is set,
+    // the stack walk starts there instead of at the collector's frame, and no Elm code runs. Eco thread only.
+    StackUnwind::Context* hostBoundary() const { return host_boundary_; }
+    void setHostBoundary(StackUnwind::Context* ctx) { host_boundary_ = ctx; }
+    // The no-collection depth at which the running host callback's direct-builder calls may collect (the depth
+    // its own HostCallbackScope opened), or -1 outside one. A deeper region, a fill's, keeps them refused.
+    int allowedDepth() const { return allowed_depth_; }
+    void setAllowedDepth(int depth) { allowed_depth_ = depth; }
 
     // Returns the nursery's root set. Valid for the heap's lifetime.
     RootSet& getRootSet() { return nursery_.getRootSet(); }
@@ -499,6 +519,8 @@ private:
     // How many no-collection regions are open, nested (HEAP_083). The runtime opens one around every host
     // callback it makes, because the stack walk cannot be trusted across host frames.
     int no_collect_depth_ = 0;
+    StackUnwind::Context* host_boundary_ = nullptr;   // See hostBoundary(); plain, eco thread only.
+    int allowed_depth_ = -1;                          // See allowedDepth(); plain, eco thread only.
     bool pause_had_major_ = false;   // Whether the current pause ran a major or a cycle handoff.
 
     // Calls `f(slot, kind)` for every root slot except the long-lived and JIT roots: kind 0 for stack-map slots,
@@ -532,6 +554,17 @@ private:
     std::vector<void*> traceOldReachableForValidation(bool* complete);
 #endif
     friend struct PauseEndHook;
+
+    // The number of pauses this heap has entered (nested ones included), plain because only the owning thread
+    // reads or writes it. A host's cursor into the heap records it and is refused once it has moved
+    // (plans/native-port-values.md, "Collections inside callbacks").
+    uint64_t gc_epoch_ = 0;
+
+public:
+    // Returns the number of pauses this heap has entered; see `gc_epoch_`.
+    uint64_t gcEpoch() const { return gc_epoch_; }
+
+private:
 
     // The direct-allocation debt: bytes allocated straight into the old generation since minor collection number
     // `direct_debt_seq_`. When the nursery's count has moved on, the debt is reset on the next note.

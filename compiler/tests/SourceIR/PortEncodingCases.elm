@@ -1,18 +1,20 @@
 module SourceIR.PortEncodingCases exposing (expectSuite)
 
-{-| Ports are how an Elm program sends values out and takes values in, and for
-every port a program declares the compiler builds a JSON encoder or decoder
-from the port's type. These cases supply programs whose ports carry many
-different types, so that whatever a caller checks is checked against each of
-those shapes, not only the few an ordinary program would use.
+{-| Ports are how an Elm program sends values out and takes values in. For every
+port a program declares, the JavaScript back end builds a JSON encoder or
+decoder from the port's type, and native code carries the Elm value itself,
+which the host reads and builds by its type. These cases supply programs whose
+ports carry many different types, so that whatever a caller checks is checked
+against each of those shapes, not only the few an ordinary program would use.
 
 A port module declares ports: typed names with no definition. An _outgoing_
 port has a type `a -> Cmd msg` and sends its argument out. An _incoming_ port
 has a type `(a -> msg) -> Sub msg` and delivers the values that come in. In
 both, `a` is the port's _value type_. Which value types are allowed is decided
-by `Compiler.Canonicalize.Effects`. The typed optimizer builds an encoder for
+by `Compiler.Canonicalize.Effects`. The erased optimizer builds an encoder for
 each outgoing port and a decoder for each incoming one
-(`Compiler.LocalOpt.Typed.Port`), whether or not the program uses the port.
+(`Compiler.LocalOpt.Erased.Port`), whether or not the program uses the port;
+the typed optimizer gives each port a node holding only its type.
 
 Every program is a module built by `makePortModule`, so it is named `Test`
 and imports, among others, `Array`, `Json.Encode`, `Json.Decode`,

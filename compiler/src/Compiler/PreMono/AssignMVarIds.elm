@@ -559,25 +559,11 @@ rewriteNode ctx node =
         TOpt.Manager ->
             ( TOpt.Manager, ctx )
 
-        TOpt.PortIncoming expr deps meta ->
-            let
-                ( newMeta, ctx1 ) =
-                    rewriteMeta ctx meta
+        TOpt.PortIncoming meta ->
+            Tuple.mapFirst TOpt.PortIncoming (rewriteMeta ctx meta)
 
-                ( newExpr, ctx2 ) =
-                    rewriteExpr ctx1 expr
-            in
-            ( TOpt.PortIncoming newExpr deps newMeta, ctx2 )
-
-        TOpt.PortOutgoing expr deps meta ->
-            let
-                ( newMeta, ctx1 ) =
-                    rewriteMeta ctx meta
-
-                ( newExpr, ctx2 ) =
-                    rewriteExpr ctx1 expr
-            in
-            ( TOpt.PortOutgoing newExpr deps newMeta, ctx2 )
+        TOpt.PortOutgoing meta ->
+            Tuple.mapFirst TOpt.PortOutgoing (rewriteMeta ctx meta)
 
 
 

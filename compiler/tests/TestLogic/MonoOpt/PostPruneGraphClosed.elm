@@ -10,8 +10,8 @@ SpecId, the index of its slot in `nodes`; it is _live_ while that slot holds a
 node. The post-monomorphization inliner (`Compiler.MonoOpt.InlineSimplify`)
 copies bodies into their callers and can leave a spec with no remaining
 reference; the post-inline prune (`Compiler.Monomorphize.Prune.pruneAfterInline`)
-then empties the slot of every spec not reachable from the roots: `main`'s spec,
-the decoder spec of every port that has one, and the flags decoder's spec. The
+then empties the slot of every spec not reachable from the roots: `main`'s spec
+and the flags init's spec. The
 risk is the prune removing a spec that a live body still names, or the inliner
 leaving a local that is no longer bound where it is used.
 
@@ -48,7 +48,7 @@ What a graph must satisfy:
 optimization may add specs of its own and does not prune again, so on the
 optimized graph only closedness and hygiene are required.
 
-Among what is not checked: the ports' and flags decoder's SpecIds themselves
+Among what is not checked: the flags init's SpecId itself
 (they are roots, not references); `callEdges`; and that a removed spec was
 really dead, beyond its not being named by a live body.
 
@@ -230,8 +230,7 @@ unreachableIssues ((Mono.MonoGraph g) as graph) =
 
         roots =
             mainSpecId
-                :: List.filterMap .decoderSpecId g.ports
-                ++ (Maybe.map List.singleton g.flagsDecoder |> Maybe.withDefault [])
+                :: (Maybe.map List.singleton g.flagsDecoder |> Maybe.withDefault [])
 
         reached =
             reach (references graph) roots Set.empty

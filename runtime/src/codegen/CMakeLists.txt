@@ -427,6 +427,9 @@ add_llvm_executable(ecoc
     ../allocator/OldGenTenure.cpp
     ../allocator/OldGenSpace.cpp
     ../allocator/PermanentSpace.cpp
+    ../allocator/SnapshotSpace.cpp
+    ../allocator/SnapshotStore.cpp
+    ../allocator/DirectStore.cpp
     ../allocator/RootSet.cpp
     ../allocator/ThreadLocalHeap.cpp
     ../allocator/GCStats.cpp
@@ -447,6 +450,8 @@ add_llvm_executable(ecoc
     ../platform/HttpService.cpp
     ../platform/PlatformRuntime.cpp
     ../platform/PortRuntime.cpp
+    ../embed/EcoValue.cpp
+    ../embed/EcoBuilder.cpp
     PARTIAL_SOURCES_INTENDED
 )
 
@@ -536,6 +541,9 @@ add_mlir_library(EcoRunner
     ../allocator/OldGenTenure.cpp
     ../allocator/OldGenSpace.cpp
     ../allocator/PermanentSpace.cpp
+    ../allocator/SnapshotSpace.cpp
+    ../allocator/SnapshotStore.cpp
+    ../allocator/DirectStore.cpp
     ../allocator/RootSet.cpp
     ../allocator/ThreadLocalHeap.cpp
     ../allocator/GCStats.cpp
@@ -556,6 +564,8 @@ add_mlir_library(EcoRunner
     ../platform/HttpService.cpp
     ../platform/PlatformRuntime.cpp
     ../platform/PortRuntime.cpp
+    ../embed/EcoValue.cpp
+    ../embed/EcoBuilder.cpp
     PARTIAL_SOURCES_INTENDED
 
     ADDITIONAL_HEADER_DIRS
@@ -622,6 +632,9 @@ add_library(EcoRuntimeStatic STATIC
     ../allocator/OldGenTenure.cpp
     ../allocator/OldGenSpace.cpp
     ../allocator/PermanentSpace.cpp
+    ../allocator/SnapshotSpace.cpp
+    ../allocator/SnapshotStore.cpp
+    ../allocator/DirectStore.cpp
     ../allocator/RootSet.cpp
     ../allocator/ThreadLocalHeap.cpp
     ../allocator/GCStats.cpp
@@ -644,6 +657,8 @@ add_library(EcoRuntimeStatic STATIC
     ../platform/HttpService.cpp
     ../platform/PlatformRuntime.cpp
     ../platform/PortRuntime.cpp
+    ../embed/EcoValue.cpp
+    ../embed/EcoBuilder.cpp
 )
 
 target_include_directories(EcoRuntimeStatic PRIVATE

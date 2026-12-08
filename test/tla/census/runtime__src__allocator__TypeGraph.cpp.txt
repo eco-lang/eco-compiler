@@ -1,0 +1,14 @@
+const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
+const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
+const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
+const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
+const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
+const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
+const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
+const EcoTypeGraph* graph() { return g_graph.load(std::memory_order_acquire); }
+g_graph.store(g, std::memory_order_release);
+g_graphGeneration.fetch_add(1, std::memory_order_acq_rel);
+if (g_graph.load(std::memory_order_relaxed) == g) return;
+std::atomic<const EcoTypeGraph*> g_graph{nullptr};
+std::atomic<uint32_t> g_graphGeneration{0};
+uint32_t graphGeneration() { return g_graphGeneration.load(std::memory_order_acquire); }

@@ -11,7 +11,7 @@ module Compiler.IR.Mono exposing
     , containsAnyMVar, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
     , enrichAnnotations, enrichAnnotationsTopOnly, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel
     , getMonoPathType, hasTopAnno, hasVarAnno, headAnno, isFunctionType, isTopAnno
-    , portCarriesBytes, payloadSchema, flagsSchema
+    , portPayloadType, portLeafValueType, programFlagsType
     , joinAnnotationsChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
     , layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
     , LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
@@ -102,7 +102,7 @@ made.
 @docs containsAnyMVar, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
 @docs enrichAnnotations, enrichAnnotationsTopOnly, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel
 @docs getMonoPathType, hasTopAnno, hasVarAnno, headAnno, isFunctionType, isTopAnno
-@docs portCarriesBytes, payloadSchema, flagsSchema
+@docs portPayloadType, portLeafValueType, programFlagsType
 @docs joinAnnotationsChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
 @docs layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
 @docs LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
@@ -3344,7 +3344,11 @@ type alias CtorShape =
 
 `nodes` holds each specialization's code at its SpecId's index, or `Nothing`
 where there is none. `main` is the program's `main`, and
-`flagsDecoder` the specialization of its flags decoder, if it has one.
+`flagsDecoder` the specialization of its flags init, if it has one: the
+`() -> Environment` function the runtime calls to make the flags of an
+eco/system program (PORT_007). `flagsType` is the type of the flags a host
+gives the program, before any representation pass ran, and `Nothing` when it
+takes none: when `main` is not a `Program`, and for an eco/system program.
 `ctorShapes` gives, for each custom type, the shapes of its constructors.
 `nextLambdaIndex` is the number the next closure made will get.
 
@@ -3370,7 +3374,7 @@ type MonoGraph
         , specValueUsed : BitSet -- SpecIds some node refers to, and main's
         , ports : List PortRegistration
         , flagsDecoder : Maybe SpecId
-        , flagsSchema : String -- the flags' `payloadSchema` (PORT_009), "" without a flags decoder
+        , flagsType : Maybe MonoType -- the host flags' type (PORT_007), Nothing without host flags
         , lssMemberOrigins : Dict Int MemberOrigin -- for members that are not lambdas
         , lssMemberKinds : Dict Int String -- member id to its interned key, for reports
         , lssBlockedMembers : Dict Int () -- members ABI cloning must not stamp
@@ -3528,139 +3532,70 @@ type MemberOrigin
 
 `name` is the port's name, which is unique within a program. `key` is the
 `toComparableGlobal` of the port's global, so that a port used at several types
-is registered once. For an incoming port, `decoderSpecId` is the
-specialization that holds the decoder for the values it receives; it is
-`Nothing` for an outgoing one and for a bytes port.
-
-`bytes` marks a _bytes port_, one whose whole payload is `Bytes`
-(`portCarriesBytes`). It has no JSON codec: an outgoing one puts the Bytes
-value itself in its effect leaf, and the runtime hands the host the bytes as
-they are (PORT_008).
-
-`schema` is the `payloadSchema` of an incoming JSON port's payload type, which
-the runtime checks a host's sends against (PORT_009); it is empty for any other
-port.
+is registered once. `payloadType` is the type of the values the port carries
+(`portPayloadType`), as monomorphization found it, before any representation
+pass ran: the runtime knows the port by this type's `eco.type_table` entry, and
+builds and reads its values by it (PORT_002, PORT_008).
 
 -}
 type alias PortRegistration =
     { name : String
     , key : String
     , incoming : Bool
-    , decoderSpecId : Maybe SpecId
-    , bytes : Bool
-    , schema : String
+    , payloadType : MonoType
     }
 
 
-{-| Returns the descriptor of a port or flags payload type, which the runtime
-checks host JSON against before handing it to the program (PORT_009):
-
-    i Int    f Float    b Bool    s String    u unit (null)    v anything
-    M<x> Maybe    L<x> List    A<x> Array    (<x><y>) and (<x><y><z>) tuples
-    {<n>:<name><x>...} a record: per field, in name order, the length of the
-    name, `:`, the name and its type
-
-`Json.Value` is `v`, and so is any type that is not a JSON payload type, which
-the runtime then lets through unchecked. For a program's flags of type `()`,
-which decode from any JSON, the caller gives `v` itself.
-
+{-| Returns the payload type of a port whose parameter type is `paramType`: for
+an outgoing port (`incoming` False) the parameter itself, and for an incoming
+port the first argument of the tagger it takes. An incoming port whose
+parameter is not a function, which the type checker rules out, has the
+parameter as its payload.
 -}
-payloadSchema : MonoType -> String
-payloadSchema monoType =
-    case monoType of
-        MInt ->
-            "i"
-
-        MFloat ->
-            "f"
-
-        MBool ->
-            "b"
-
-        MString ->
-            "s"
-
-        MUnit ->
-            "u"
-
-        MList element ->
-            "L" ++ payloadSchema (Hash.value element)
-
-        MTuple shape ->
-            "(" ++ String.concat (List.map (\t -> payloadSchema (Hash.value t)) (tupleToList shape)) ++ ")"
-
-        MRecord fields ->
-            "{"
-                ++ String.concat
-                    (List.map
-                        (\( name, fieldType ) -> String.fromInt (String.length name) ++ ":" ++ name ++ payloadSchema (Hash.value fieldType))
-                        (Dict.toList fields)
-                    )
-                ++ "}"
-
-        MCustom home name [ arg ] ->
-            if home == ModuleName.maybe && name == "Maybe" then
-                "M" ++ payloadSchema (Hash.value arg)
-
-            else if home == ModuleName.array && name == "Array" then
-                "A" ++ payloadSchema (Hash.value arg)
-
-            else
-                "v"
-
-        _ ->
-            "v"
-
-
-{-| Returns the `payloadSchema` of a program's flags, given the type of its
-flags decoder, `Json.Decode.Decoder flags`: `v` when the decoder does not read
-the host's JSON (`fromJson` False) or the flags are `()`, which decode from any
-JSON, and the flags type's descriptor otherwise.
--}
-flagsSchema : Bool -> MonoType -> String
-flagsSchema fromJson decoderType =
-    case ( fromJson, decoderType ) of
-        ( True, MCustom _ _ [ flags ] ) ->
-            if Hash.value flags == MUnit then
-                "v"
-
-            else
-                payloadSchema (Hash.value flags)
-
-        _ ->
-            "v"
-
-
-{-| Returns whether a port whose parameter type is `paramType` is a bytes port,
-one whose whole payload is `Bytes`: for an outgoing port (`incoming` False) the
-parameter is `Bytes`, and for an incoming port the parameter is a tagger whose
-argument is `Bytes`.
--}
-portCarriesBytes : Bool -> MonoType -> Bool
-portCarriesBytes incoming paramType =
-    let
-        isBytes t =
-            case t of
-                MCustom home name [] ->
-                    home == ModuleName.bytes && name == "Bytes"
-
-                _ ->
-                    False
-    in
+portPayloadType : Bool -> MonoType -> MonoType
+portPayloadType incoming paramType =
     if incoming then
         case paramType of
             MFunction _ (arg :: _) _ ->
-                isBytes (Hash.value arg)
+                Hash.value arg
 
             _ ->
-                False
+                paramType
 
     else
-        isBytes paramType
+        paramType
+
+
+{-| The type of the value parameter of `Elm_Kernel_Platform_leaf` in a port's
+leaf wrapper: a boxed type variable, whatever the port carries. The leaf holds
+the payload of an outgoing port, or the tagger of an incoming one, as a boxed
+value, so an `Int` payload is boxed at the call rather than passed as an `i64`
+to a kernel that takes two boxed values (PORT\_002).
+-}
+portLeafValueType : MonoType
+portLeafValueType =
+    MVar TypeIds.firstMVarId CEcoValue
+
+
+{-| Returns the flags type of a `main` of type `mainType` when that is a
+`Platform.Program flags model msg`, and `Nothing` for any other type.
+-}
+programFlagsType : MonoType -> Maybe MonoType
+programFlagsType mainType =
+    case mainType of
+        MCustom home name [ flags, _, _ ] ->
+            if home == ModuleName.platform && name == "Program" then
+                Just (Hash.value flags)
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
 
 
 {-| The program's `main`. `StaticMain` holds the SpecId of its specialization. A
-flags decoder, when there is one, is not part of this: it is `MonoGraph`'s
+flags init, when there is one, is not part of this: it is `MonoGraph`'s
 `flagsDecoder`.
 -}
 type MainInfo

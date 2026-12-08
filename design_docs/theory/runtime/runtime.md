@@ -23,7 +23,7 @@ Besides the eco thread, the runtime runs two kinds of thread. The collector's he
 ```mermaid
 flowchart LR
     W[service threads:<br/>timers, HTTP, process waits] -- "plain data:<br/>results and tokens" --> Q[ready queues]
-    H[host thread, when embedded] -- "port messages<br/>as serialized JSON" --> Q
+    H[host thread, when embedded] -- "port values<br/>as owned snapshots" --> Q
     Q -- "drained by the scheduler" --> E[eco thread:<br/>scheduler and Elm code]
     E -- "allocate and read" --> HP[Elm heap]
     E -- "plain requests" --> W
@@ -68,7 +68,7 @@ A program stays alive exactly while it waits for something it asked for. Each su
 
 ## Start-up, embedding and platforms
 
-The program's entry point starts the eco thread, which sets up the heap, runs the Elm program and tears everything down. The same structure serves a program embedded as a shared library or Node addon. There the host's thread is never the mutator: it talks to the eco thread only through the port interface and a mutex-guarded queue. Port payloads cross as serialized JSON and are decoded into Elm values on the eco thread, so no heap value is ever built off it. The one exception is a port whose whole payload is `Bytes`, which carries raw bytes. Its outgoing bytes are read in place during the host's callback, and its incoming bytes are copied into the heap on the eco thread. This is an interim design that a general binary port interface will replace; see [scheduler-and-services.md](scheduler-and-services.md).
+The program's entry point starts the eco thread, which sets up the heap, runs the Elm program and tears everything down. The same structure serves a program embedded as a shared library or Node addon. There the host's thread is never the mutator: it talks to the eco thread only through the port interface and a mutex-guarded queue. Port payloads cross as Elm values in the heap's own layout, with no text in between. During a callback the host reads an outgoing value in place through a cursor. No collection runs inside a callback except in a call to a direct builder, with which the host writes an answer straight into the heap; a cursor read after such a collection is refused, and the host takes a fresh one from values it pinned. A value the host keeps, or builds on its own thread, lives in snapshot space, a reservation outside the collected heap that the collector never touches, and the eco thread copies it into the heap in one pass when it delivers it. So no heap value is ever built off the eco thread. A port whose payload is a whole `Bytes` also takes a lent buffer, copied in once, or an emit that writes straight into a new heap value from inside a callback; see [scheduler-and-services.md](scheduler-and-services.md).
 
 Child processes are started by spawning, never by forking. A forked child would inherit the heap configuration, the reserved address range, the collector's helper threads and the runtime's global objects, while a spawn runs none of that.
 
@@ -137,5 +137,5 @@ Invariants (`design_docs/invariants.csv`):
 - HEAP_019, REP_HEAP_001, REP_HEAP_002: field kinds.
 - HEAP_020, FORBID_HEAP_003: rooting in C++. HEAP_030, HEAP_034: inline allocation and forwarding checks.
 - KERNEL_TASK_IO_001, KERNEL_TASK_IO_002: deferred kernel IO.
-- LIVE_001 to LIVE_006: holds. PORT_004, PORT_006, PORT_007, PORT_008: ports, the eco thread, JSON flags and bytes ports.
+- LIVE_001 to LIVE_006: holds. PORT_004, PORT_006, PORT_007, PORT_008: ports, the eco thread, flags as values and port values. HEAP_083: collections inside a host callback only in a direct-builder call. HEAP_095: snapshot space. HEAP_096: the transition frame.
 - GC_DET_001: collector policy does not depend on helper-thread progress. The model canary's rule is in `test/tla/README.md` "The canary".

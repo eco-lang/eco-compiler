@@ -132,12 +132,6 @@ checkNodeFunctionTypes context node =
             List.concatMap (\( name, valueExpr ) -> collectExprFunctionTypeChecks (context ++ " value " ++ name) valueExpr) values
                 ++ List.concatMap (\def -> checkDefFunctionTypes context def) defs
 
-        TOpt.PortIncoming expr _ _ ->
-            collectExprFunctionTypeChecks context expr
-
-        TOpt.PortOutgoing expr _ _ ->
-            collectExprFunctionTypeChecks context expr
-
         _ ->
             []
 

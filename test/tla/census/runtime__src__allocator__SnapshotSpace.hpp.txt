@@ -1,0 +1,10 @@
+#include <mutex>
+const char* b = base_.load(std::memory_order_acquire);
+size_t committedBytes() const { return committed_.load(std::memory_order_relaxed); }
+size_t liveChunks() const { return live_chunks_.load(std::memory_order_relaxed); }
+std::atomic<char*> base_{nullptr};
+std::atomic<size_t> committed_{0};
+std::atomic<size_t> live_chunks_{0};
+std::atomic<uint32_t> refs{1};
+std::atomic<uint32_t> refs{1};
+std::mutex mutex_;

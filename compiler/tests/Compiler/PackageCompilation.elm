@@ -630,6 +630,7 @@ monomorphize entry results =
                 |> Result.andThen (\_ -> Steps.monomorphizeEntry cfg entry globalTypeEnv assigned)
                 |> Result.andThen (\( g, _ ) -> Steps.checkStageArity g)
                 |> Result.andThen Steps.checkDynamic
+                |> Result.andThen Steps.checkPortTypes
                 |> Result.andThen (Steps.checkLayout cfg)
                 |> Result.andThen (Steps.representation cfg globalTypeEnv >> Result.map Tuple.first)
                 |> Result.mapError MonomorphizeError

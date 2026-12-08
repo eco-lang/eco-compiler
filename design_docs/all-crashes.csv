@@ -42,16 +42,6 @@ Compiler/Optimize/Erased/Port.elm,324,toDecoder: bad type
 Compiler/Optimize/Erased/Port.elm,327,toDecoder: bad record
 Compiler/Optimize/Typed/Names.elm,354,Local variable not in scope
 Compiler/Optimize/Typed/Case.elm,87,Compiler bug: somehow created an empty decision tree
-Compiler/Optimize/Typed/Port.elm,43,toEncoder: function type not allowed in ports
-Compiler/Optimize/Typed/Port.elm,46,toEncoder: type variable not allowed in ports
-Compiler/Optimize/Typed/Port.elm,84,toEncoder: bad custom type
-Compiler/Optimize/Typed/Port.elm,97,toEncoder: bad custom type
-Compiler/Optimize/Typed/Port.elm,100,toEncoder: bad custom type
-Compiler/Optimize/Typed/Port.elm,103,toEncoder: bad record
-Compiler/Optimize/Typed/Port.elm,330,Functions should not be allowed through input ports
-Compiler/Optimize/Typed/Port.elm,333,Type variables should not be allowed through input ports
-Compiler/Optimize/Typed/Port.elm,374,toDecoder: bad type
-Compiler/Optimize/Typed/Port.elm,377,toDecoder: bad record
 Compiler/Optimize/Typed/Expression.elm,99,Missing kernel type lookup in VarKernel optimization
 Compiler/Json/Decode.elm,447,Ran into (Json.Decode.oneOf []) - empty decoder list
 Compiler/Nitpick/PatternMatches.elm,685,Compiler bug: constructors and literals should never align in pattern match exhaustiveness checks
