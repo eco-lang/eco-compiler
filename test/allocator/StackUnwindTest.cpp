@@ -20,6 +20,10 @@
 #include <cstring>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+
 using namespace Elm::StackUnwind;
 
 namespace {
@@ -98,16 +102,56 @@ __attribute__((noinline)) void outer(Seen& seen) {
     asm volatile("" ::: "memory");
 }
 
+void test_live_frame_walk();
+
+// Prints `what` = `a`, placed two ways: as an offset into whichever of inner, middle, outer and the test function
+// has the nearest entry at or below it (a guess that holds for an address in one of them), and as dladdr's symbol
+// and offset plus the offset into the loaded image, which `atos`, `lldb` or `objdump` can look up in the binary.
+void describe(const char* what, uintptr_t a) {
+    const struct {
+        const char* name;
+        uintptr_t entry;
+    } fns[] = {
+        {"inner", reinterpret_cast<uintptr_t>(&inner)},
+        {"middle", reinterpret_cast<uintptr_t>(&middle)},
+        {"outer", reinterpret_cast<uintptr_t>(&outer)},
+        {"test_live_frame_walk", reinterpret_cast<uintptr_t>(&test_live_frame_walk)},
+    };
+    const char* near = "?";
+    uintptr_t nearEntry = 0;
+    for (const auto& f : fns) {
+        if (f.entry <= a && f.entry > nearEntry) {
+            near = f.name;
+            nearEntry = f.entry;
+        }
+    }
+    Dl_info info{};
+    const bool found = dladdr(reinterpret_cast<void*>(a), &info) != 0;
+    const uintptr_t sym = found ? reinterpret_cast<uintptr_t>(info.dli_saddr) : 0;
+    const uintptr_t base = found ? reinterpret_cast<uintptr_t>(info.dli_fbase) : 0;
+    std::fprintf(stderr, "  %-12s %#lx  nearest %s+%#lx  dladdr %s+%#lx  image+%#lx\n", what,
+                 static_cast<unsigned long>(a), near, static_cast<unsigned long>(nearEntry ? a - nearEntry : 0),
+                 found && info.dli_sname ? info.dli_sname : "?", static_cast<unsigned long>(sym ? a - sym : 0),
+                 static_cast<unsigned long>(base ? a - base : 0));
+}
+
 void test_live_frame_walk() {
     Seen seen;
     outer(seen);
     if (seen.ips.size() < 4 || seen.ips[1] != seen.middleReturn || seen.ips[2] != seen.outerReturn) {
-        // Print the walk, so a failure shows which frame it skipped, repeated or misplaced.
-        std::fprintf(stderr, "live-frame walk: middleReturn=%#lx outerReturn=%#lx, %zu frames:\n",
-                     static_cast<unsigned long>(seen.middleReturn), static_cast<unsigned long>(seen.outerReturn),
-                     seen.ips.size());
-        for (size_t i = 0; i < seen.ips.size() && i < 6; ++i)
-            std::fprintf(stderr, "  ips[%zu]=%#lx\n", i, static_cast<unsigned long>(seen.ips[i]));
+        // Print the walk, so a failure shows which frame it skipped, repeated or misplaced, and where each
+        // address falls.
+        std::fprintf(stderr, "live-frame walk, %zu frames; entries inner=%#lx middle=%#lx outer=%#lx:\n",
+                     seen.ips.size(), static_cast<unsigned long>(reinterpret_cast<uintptr_t>(&inner)),
+                     static_cast<unsigned long>(reinterpret_cast<uintptr_t>(&middle)),
+                     static_cast<unsigned long>(reinterpret_cast<uintptr_t>(&outer)));
+        describe("middleReturn", seen.middleReturn);
+        describe("outerReturn", seen.outerReturn);
+        char label[16];
+        for (size_t i = 0; i < seen.ips.size() && i < 6; ++i) {
+            std::snprintf(label, sizeof label, "ips[%zu]", i);
+            describe(label, seen.ips[i]);
+        }
     }
     TEST_ASSERT(seen.ips.size() >= 4);
     // Frame 0 is middle (its ip is where captureHere returned to); frame 1 is outer, at middle's return address;
