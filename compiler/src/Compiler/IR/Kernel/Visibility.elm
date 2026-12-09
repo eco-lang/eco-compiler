@@ -162,8 +162,8 @@ kernelOwned =
         -- Dynamic (plans/dynamic.md): DynamicExports.cpp builds and reads a Dynamic (CTOR_DYNAMIC, runtime
         -- DynamicHeap.hpp) and builds a Witness as a ctor-0 Custom with one unboxed Int, which Elm code reads;
         -- a Witness must never be erased (two witness CAFs would then merge).
-        , ( "eco/system:Dynamic.Internal", "Dynamic" )
-        , ( "eco/system:Dynamic.Internal", "Witness" )
+        , ( "eco/experimental:Dynamic.Internal", "Dynamic" )
+        , ( "eco/experimental:Dynamic.Internal", "Witness" )
         -- Hash.Hashed is a Tag_Hashed heap object (HEAP_089) that FNVExports.cpp builds and reads;
         -- ValueHash.cpp, Utils.cpp (eqHelp) and RuntimeExports.cpp (Debug.toString) read it by its tag.
         , ( "eco/system:Hash", "Hashed" )
@@ -248,7 +248,7 @@ checkedSafe =
     , ( ( "elm/parser:Parser.Advanced", "Parser" ), "Elm.Kernel.Parser takes and returns strings, ints and tuples only (ParserExports.cpp)" )
     , ( ( "elm/parser:Parser.Advanced", "Token" ), "built and read by Elm code only" )
     , ( ( "eco/kernel:Eco.MVar", "MVar" ), "MVarExports.cpp:30 takes the raw Int id; Elm code wraps it" )
-    , ( ( "eco/system:Dynamic.Internal", "Type" ), "built and read by Elm code only; DynamicExports.cpp takes and returns its Int id" )
+    , ( ( "eco/experimental:Dynamic.Internal", "Type" ), "built and read by Elm code only; DynamicExports.cpp takes and returns its Int id" )
     ]
 
 
@@ -305,7 +305,7 @@ transparentKernels =
       ( "Debugger", [ "download", "init", "isOpen", "messageToString", "open", "scroll", "upload" ] )
     , -- FNV: system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp
       ( "FNV", [ "hash" ] )
-    , -- Dynamic: system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp; these take and return
+    , -- Dynamic: experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp; these take and return
       -- type ids, Strings and Lists of them only.
       ( "Dynamic", [ "isSupported", "typeKind", "typeName", "typeArgs", "fieldNames", "fieldTypes", "ctorNames", "ctorArgs", "functionArgs" ] )
     , -- SeqDictTrie: system-kernel-cpp/src/eco-system/SeqDictTrie/SeqDictTrieExports.cpp
@@ -410,21 +410,21 @@ inspectingKernels =
     , -- JsArray: elm-kernel-cpp/src/core/JsArrayExports.cpp. eco/system's JsArray module calls the same kernel on
       -- its own array type (plans/retire-jsarray2.md), with `unsafeInsert` and `removeIndex`, eco's additions.
       List.map (\n -> ( ( "JsArray", n ), Inspects [ ( "elm/core:Elm.JsArray", "JsArray" ), ( "eco/system:JsArray", "JsArray" ) ] )) [ "appendN", "empty", "foldl", "foldr", "indexedMap", "initialize", "initializeFromList", "length", "map", "push", "removeIndex", "singleton", "slice", "unsafeGet", "unsafeInsert", "unsafeSet" ]
-    , -- Dynamic: system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp builds and reads a Dynamic
+    , -- Dynamic: experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp builds and reads a Dynamic
       -- (CTOR_DYNAMIC); the value it holds is a type-variable value only moved, read through the type table in
       -- whatever representation it has.
-      List.map (\n -> ( ( "Dynamic", n ), Inspects [ ( "eco/system:Dynamic.Internal", "Dynamic" ) ] )) [ "from", "unsafeValue", "typeIdOf", "children", "childAt", "fieldIndex", "ctorNameOf", "toString" ]
+      List.map (\n -> ( ( "Dynamic", n ), Inspects [ ( "eco/experimental:Dynamic.Internal", "Dynamic" ) ] )) [ "from", "unsafeValue", "typeIdOf", "children", "childAt", "fieldIndex", "ctorNameOf", "toString" ]
     , -- Dynamic: `witnessFor` builds a Witness, one Int; the witnessed type `a` is a phantom it never builds or
       -- reads, so the type keeps whatever representation the program gives it: the runtime builder
       -- (DynamicBuilder.cpp) builds erased wrappers, nullable and tagged types as the type table describes
       -- them (plans/json-value-native-representation.md step 7.2).
-      List.map (\n -> ( ( "Dynamic", n ), Inspects [ ( "eco/system:Dynamic.Internal", "Witness" ) ] )) [ "witnessFor" ]
-    , -- JsonAuto: system-kernel-cpp/src/eco-system/JsonAuto/JsonAutoExports.cpp reads a Dynamic and builds a
+      List.map (\n -> ( ( "Dynamic", n ), Inspects [ ( "eco/experimental:Dynamic.Internal", "Witness" ) ] )) [ "witnessFor" ]
+    , -- JsonAuto: experimental-kernel-cpp/src/eco-experimental/JsonAuto/JsonAutoExports.cpp reads a Dynamic and builds a
       -- Json.Value (a view holds the Dynamic's value, which is read through the type table in whatever
       -- representation it has), and builds a Decoder node holding a type id; elm/json's interpreter builds the
       -- decoded type in its representation (plans/json-value-native-representation.md step 7.2).
-      List.map (\n -> ( ( "JsonAuto", n ), Inspects [ ( "eco/system:Dynamic.Internal", "Dynamic" ), ( "elm/json:Json.Encode", "Value" ) ] )) [ "fromDynamic" ]
-    , -- JsonAuto: system-kernel-cpp/src/eco-system/JsonAuto/JsonAutoExports.cpp
+      List.map (\n -> ( ( "JsonAuto", n ), Inspects [ ( "eco/experimental:Dynamic.Internal", "Dynamic" ), ( "elm/json:Json.Encode", "Value" ) ] )) [ "fromDynamic" ]
+    , -- JsonAuto: experimental-kernel-cpp/src/eco-experimental/JsonAuto/JsonAutoExports.cpp
       List.map (\n -> ( ( "JsonAuto", n ), Inspects [ ( "elm/json:Json.Decode", "Decoder" ) ] )) [ "decoder" ]
     , -- FNV: system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp builds and reads Hash.Hashed (HEAP_089);
       -- its value is a type-variable value only moved.

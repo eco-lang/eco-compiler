@@ -527,13 +527,13 @@ builtinTag ref =
         ( "elm/json:Json.Encode", "Value" ) ->
             5
 
-        ( "eco/system:Dynamic.Internal", "Dynamic" ) ->
+        ( "eco/experimental:Dynamic.Internal", "Dynamic" ) ->
             6
 
-        ( "eco/system:Dynamic.Internal", "Witness" ) ->
+        ( "eco/experimental:Dynamic.Internal", "Witness" ) ->
             7
 
-        ( "eco/system:Dynamic.Internal", "Type" ) ->
+        ( "eco/experimental:Dynamic.Internal", "Type" ) ->
             8
 
         ( "elm/bytes:Bytes", "Bytes" ) ->

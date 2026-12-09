@@ -155,7 +155,7 @@ shapeType =
 
 dynamicType : Can.Type String
 dynamicType =
-    Can.TType (ModuleName.Canonical Pkg.ecoSystem "Dynamic") "Dynamic" []
+    Can.TType (ModuleName.Canonical Pkg.ecoExperimental "Dynamic") "Dynamic" []
 
 
 functionType : Can.Type String

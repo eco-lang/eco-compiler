@@ -28,7 +28,7 @@ const ELM_JSON = {
 };
 
 // A private eco home with the dependencies of `elmJson` copied from the real one, each with an `st.src`
-// link. A local package (eco/system) is passed with --local-package and is not copied.
+// link. A local package (eco/system, eco/experimental) is passed with --local-package and is not copied.
 function privateEcoHome(elmJson) {
   const realHome = process.env.ECO_HOME || path.join(os.homedir(), ".eco");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "eco-ko-home-"));
@@ -219,9 +219,11 @@ test("a program without the Bytes kernel gets no _Bytes_read_string override", (
 
 // ====== SeqDict `==` (compiler/kernel-overrides/SeqDictEquality.js, plans/js-kernel-overrides.md §5) ======
 
-// test/eco-system's dependencies, with eco/system as a local package, as run-js-e2e.js compiles it.
+// test/eco-system's dependencies, with eco/system and eco/experimental as local packages, as
+// run-js-e2e.js compiles it.
 const SYSTEM_ELM_JSON = JSON.parse(fs.readFileSync(path.join(REPO, "test/eco-system/elm.json"), "utf8"));
-const SYSTEM_PACKAGE = ["--local-package", "eco/system=" + path.join(REPO, "system-kernel-cpp")];
+const SYSTEM_PACKAGE = ["--local-package", "eco/system=" + path.join(REPO, "system-kernel-cpp"),
+    "--local-package", "eco/experimental=" + path.join(REPO, "experimental-kernel-cpp")];
 
 // No Debug (--optimize rejects it): the results go out through a port. `checks` is a top-level value,
 // built when the program loads, after the override section.

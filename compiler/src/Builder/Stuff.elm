@@ -34,7 +34,7 @@ _seed path_, instead of being downloaded. A `PackageCache` carries these
 mappings. A linked package still has its cache directory, given by `package`,
 which is where its artifacts are written; this module only names the paths and
 does not copy anything. `resolveBundledPackages` links the bundled packages
-(`eco/kernel` and `eco/system`) that are not mapped explicitly, when it finds
+(`eco/kernel`, `eco/system` and `eco/experimental`) that are not mapped explicitly, when it finds
 them installed alongside the executable.
 
 Not every file name is chosen here: some modules append a file name such as
@@ -363,6 +363,7 @@ bundledPackages : List ( Pkg.Name, FilePath )
 bundledPackages =
     [ ( Pkg.ecoKernel, "../share/eco/kernel/eco-kernel-cpp" )
     , ( Pkg.ecoSystem, "../share/eco/system/system-kernel-cpp" )
+    , ( Pkg.ecoExperimental, "../share/eco/experimental/experimental-kernel-cpp" )
     ]
 
 

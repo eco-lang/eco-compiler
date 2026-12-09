@@ -101,6 +101,7 @@ const char* ECO_BOOT_2_RUNNER = BUILD_DIR "/compiler/build-kernel/bin/eco-boot-2
 const char* ECO_BOOT_NATIVE   = BUILD_DIR "/runtime/src/codegen/eco-boot-native";
 const char* ECO_KERNEL_DIR    = REPO_ROOT "/eco-kernel-cpp";
 const char* ECO_SYSTEM_DIR    = REPO_ROOT "/system-kernel-cpp";
+const char* ECO_EXPERIMENTAL_DIR = REPO_ROOT "/experimental-kernel-cpp";
 const char* ECO_AOT_PORT_HOST = AOT_PORT_HOST;
 
 bool preflight() {
@@ -333,9 +334,11 @@ ProcResult compile_to_mlir(const TestCase& tc, const std::string& mlir_out) {
     const std::string builddir = "aot_e2e_" + tc.stem;
 
     // Local package per test package: eco-system tests import eco/system
-    // (and not eco/kernel), every other package gets eco/kernel as before.
+    // (and not eco/kernel), and eco/experimental for Dynamic and Json.Auto;
+    // every other package gets eco/kernel as before.
+    const bool ecoSystem = tc.package_name == "eco-system";
     const std::string local_package =
-        tc.package_name == "eco-system"
+        ecoSystem
             ? std::string("--local-package=eco/system=") + ECO_SYSTEM_DIR
             : std::string("--local-package=eco/kernel=") + ECO_KERNEL_DIR;
 
@@ -348,9 +351,11 @@ ProcResult compile_to_mlir(const TestCase& tc, const std::string& mlir_out) {
         std::string("--builddir=") + builddir,
         "--kernel-package", "eco/compiler",
         local_package,
-        std::string("--output=") + mlir_out,
-        tc.elm_file,
     };
+    if (ecoSystem)
+        argv.push_back(std::string("--local-package=eco/experimental=") + ECO_EXPERIMENTAL_DIR);
+    argv.push_back(std::string("--output=") + mlir_out);
+    argv.push_back(tc.elm_file);
     std::vector<std::string> env = {
         "NODE_OPTIONS=--max-old-space-size=12000",
     };

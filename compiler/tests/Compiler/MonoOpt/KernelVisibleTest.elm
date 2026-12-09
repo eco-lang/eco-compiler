@@ -249,7 +249,7 @@ suite =
         , test "Dynamic.witnessFor builds a Witness, never the witnessed type: a witnessed wrapper stays erasable" <|
             -- plans/json-value-native-representation.md step 7.2: the Dynamic builder builds optimised forms.
             withKv (\kv w _ -> visible kv w |> Expect.equal False)
-                (\w _ -> [ kernelCall "Dynamic" "witnessFor" [ local "u" Mono.MUnit ] (Mono.mCustom (ModuleName.Canonical ( "eco", "system" ) "Dynamic.Internal") "Witness" [ w ]) ])
+                (\w _ -> [ kernelCall "Dynamic" "witnessFor" [ local "u" Mono.MUnit ] (Mono.mCustom (ModuleName.Canonical ( "eco", "experimental" ) "Dynamic.Internal") "Witness" [ w ]) ])
         , test "HttpServer.createServerWith reads its Maybe option: that instantiation stays boxed" <|
             withKv (\kv _ _ -> KernelVisible.isVisibleInstance kv (maybeOf rec) |> Expect.equal True)
                 (\_ _ -> [ kernelCall "HttpServer" "createServerWith" [ local "host" Mono.MString, local "tls" (maybeOf rec) ] Mono.MInt ])

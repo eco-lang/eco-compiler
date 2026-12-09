@@ -57,7 +57,7 @@ DUMMIES = set()
 BUILTIN_DUMMIES = {
     ("elm/json:Json.Encode", "Value"),
     ("elm/bytes:Bytes", "Bytes"),
-    ("eco/system:Dynamic.Internal", "Dynamic"),
+    ("eco/experimental:Dynamic.Internal", "Dynamic"),
     # Primitives: never a custom type in the type table.
     ("elm/core:Basics", "Int"),
     ("elm/core:Basics", "Float"),

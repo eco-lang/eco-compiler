@@ -13,11 +13,9 @@ an HTTP client, use [elm/http](https://package.elm-lang.org/packages/elm/http/la
 > the package there, but its tests do not run on Windows, and most IO functions report `ENOTSUP`
 > or stop with a "not supported on Windows yet" message. On the JS target (Node), every module works and passes the
 > same tests as the native backend, with small documented differences (for example, error
-> descriptions use Node's wording), except `Dynamic` and `Json.Auto`, which are native
-> only: under JavaScript they compile and run, but `Dynamic.isSupported` is `False`, `Dynamic.to` returns
-> `Err NotSupported`, every type is opaque, `Json.Auto.encode` gives one placeholder object and
-> `Json.Auto.decoder` always fails. See `plans/eco-system-library.md` in the eco repository for the design and the
-> remaining follow-ups.
+> descriptions use Node's wording). See `plans/eco-system-library.md` in the eco repository for the
+> design and the remaining follow-ups. `Dynamic` and `Json.Auto` moved to the `eco/experimental`
+> package (`experimental-kernel-cpp/` in the eco repository).
 
 ## Modules
 
@@ -65,21 +63,6 @@ an HTTP client, use [elm/http](https://package.elm-lang.org/packages/elm/http/la
   (`FNV.hash` underneath: `src/eco-system/FNV/FNVExports.cpp`, and `src/Eco/Kernel/FNV.js` in
   JavaScript), so that hashing it again, or anything built from it, walks nothing. The hash itself is
   never shown: `==`, `HashedSet`, `HashedDict`, `SeqDict`, `SeqSet` and `Kv` use it.
-- `Dynamic` (native only): a value of any type as one type, `Dynamic`, recovered with
-  a type check (`Dynamic.from`, `Dynamic.to`), taken apart one level at a time (`inspect`, `field`,
-  `ctorName`, `elements`) and printed (`toString`); and types as values (`Dynamic.witness`,
-  `describe`, `typeName`). It reads the type table the compiler emits for `Debug.toString`
-  (plans/dynamic.md in the eco repository): the compiler passes each `from` and `witness` its type's
-  id, and rejects a witness of a type with a function in it. `src/eco-system/Dynamic/`, and
-  `src/Eco/Kernel/Dynamic.js` (stubs) in JavaScript.
-- `Json.Auto` (native only): JSON for any type without a hand-written encoder or decoder:
-  `Json.Auto.encode` gives any value as a `Json.Encode.Value` and `Json.Auto.decoder` decodes one at the
-  type it is used at, by one mapping (records as objects, custom types as `{"tag":..,"contents":..}`,
-  Maybe as `null` or the value, ...; the module's documentation has it). An encoded array or object is a
-  view of the value, made in O(1), and decodes back at its own type in O(1); `==` on Values compares JSON.
-  Built on `Dynamic` (plans/json-value-native-representation.md in the eco repository):
-  `src/eco-system/JsonAuto/`, over the runtime's `allocator/JsonMapping.hpp`, and
-  `src/Eco/Kernel/JsonAuto.js` (stubs) in JavaScript.
 
 ## Example
 

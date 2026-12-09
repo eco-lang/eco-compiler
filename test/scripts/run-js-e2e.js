@@ -10,6 +10,7 @@
 //
 // Projects (default: all, in this order; projectSpecs below):
 //   eco-system       test/eco-system, compiled with --local-package eco/system=<repo>/system-kernel-cpp
+//                    and eco/experimental=<repo>/experimental-kernel-cpp
 //   elm-conformance  test/elm-conformance, stock elm packages only (elm/core, elm/json,
 //                    elm/regex, elm/bytes, elm/url, elm/parser, elm/time): the Elm-vs-eco
 //                    conformance tests, which the native harness
@@ -425,10 +426,12 @@ function launcher(name) {
 // `allowSkipJs: false` makes a `-- SKIP-JS:` line a failure.
 function projectSpecs(repo) {
     const pkgDir = path.join(repo, 'system-kernel-cpp');
+    const expDir = path.join(repo, 'experimental-kernel-cpp');
     return [
         { name: 'eco-system', dir: path.join(repo, 'test', 'eco-system'),
-          localPackages: ['eco/system=' + pkgDir],
-          sharedInputs: [path.join(pkgDir, 'src'), path.join(pkgDir, 'elm.json')],
+          localPackages: ['eco/system=' + pkgDir, 'eco/experimental=' + expDir],
+          sharedInputs: [path.join(pkgDir, 'src'), path.join(pkgDir, 'elm.json'),
+                         path.join(expDir, 'src'), path.join(expDir, 'elm.json')],
           modeGuard: false, allowSkipJs: true },
         { name: 'elm-conformance', dir: path.join(repo, 'test', 'elm-conformance'),
           localPackages: [], sharedInputs: [],
@@ -731,12 +734,17 @@ async function main() {
             failures.push(...r.failures);
         }
     } finally {
+        // Set before closing: node exits with process.exitCode when the event loop empties while
+        // server.close() is still pending, which skipped the totals below and exited 0 even when tests
+        // had failed (2026-12-09: a failed eco-system test let `full` go on).
+        process.exitCode = failed ? 1 : 0;
+        if (!opts.record) {
+            console.log('Tests run: ' + (passed + failed) + ', passed: ' + passed + ', failed: ' + failed +
+                ', skipped: ' + skipped);
+            if (failures.length) console.log('Failed: ' + failures.join(' '));
+        }
         await server.close();
     }
-    if (opts.record) return failed ? 1 : 0;
-    console.log('Tests run: ' + (passed + failed) + ', passed: ' + passed + ', failed: ' + failed +
-        ', skipped: ' + skipped);
-    if (failures.length) console.log('Failed: ' + failures.join(' '));
     return failed ? 1 : 0;
 }
 

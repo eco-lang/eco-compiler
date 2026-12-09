@@ -18,8 +18,8 @@ form matters for `from` and `witnessFor`: the compiler gives each specialization
 its own type (`Compiler.Monomorphize.DynamicTypes`), which it could not do for a point-free alias, and a
 kernel used inline would be bounded by no type at all (TYPE\_KERNEL\_001).
 
-The kind codes (`kInt` ...) must match `kindCode` in system-kernel-cpp
-src/eco-system/Dynamic/DynamicExports.cpp.
+The kind codes (`kInt` ...) must match `kindCode` in experimental-kernel-cpp
+src/eco-experimental/Dynamic/DynamicExports.cpp.
 
 @docs Dynamic, Witness, Type
 @docs from, witnessFor, witnessId, typeIdOf, unsafeValue, isSupported

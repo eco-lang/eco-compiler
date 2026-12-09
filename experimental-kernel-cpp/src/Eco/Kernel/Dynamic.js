@@ -10,7 +10,7 @@ import Dynamic.Internal as Internal exposing (Witness)
 // each use, which the JavaScript backend has no table of, so here no type is known: `isSupported` is false,
 // so `Dynamic.to` returns `Err NotSupported`; every type is opaque, so `inspect` gives `SOpaque` and
 // `describe` `TOpaque`; and a Dynamic is its value in an object without a `$` field, so elm/core's `==`
-// compares the values, ignoring types. The native kernel is src/eco-system/Dynamic/DynamicExports.cpp.
+// compares the values, ignoring types. The native kernel is src/eco-experimental/Dynamic/DynamicExports.cpp.
 
 var _Dynamic_isSupported = false;
 

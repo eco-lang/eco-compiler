@@ -669,6 +669,9 @@ static int linkExecutableDarwin(const std::vector<std::string> &objectFiles,
     for (const auto &lib : eco::config::ecoSystemLibs()) {
         args.push_back(push(resolveFile(lib)));
     }
+    for (const auto &lib : eco::config::ecoExperimentalLibs()) {
+        args.push_back(push(resolveFile(lib)));
+    }
 
     // libzip + OpenSSL (libssl, libcrypto) — not in the macOS SDK. libzip
     // is vendored statically via FetchContent. OpenSSL is brew's openssl@3
@@ -800,6 +803,9 @@ static int linkExecutableWindows(const std::vector<std::string>& objectFiles,
         args.push_back(push(resolveFile(lib)));
     }
     for (const auto &lib : eco::config::ecoSystemLibs()) {
+        args.push_back(push(resolveFile(lib)));
+    }
+    for (const auto &lib : eco::config::ecoExperimentalLibs()) {
         args.push_back(push(resolveFile(lib)));
     }
 
@@ -1115,12 +1121,15 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
         glibcTree ? eco::config::glibcRuntimeLib : eco::config::runtimeLib;
     const auto elmKernelFiles = glibcTree ? eco::config::glibcElmKernelLibs()
                                           : eco::config::elmKernelLibs();
-    // eco/kernel and eco/system archives are linked alike, so they share one
-    // list here.
+    // eco/kernel, eco/system and eco/experimental archives are linked alike, so they
+    // share one list here.
     auto ecoKernelFiles = glibcTree ? eco::config::glibcEcoKernelLibs()
                                     : eco::config::ecoKernelLibs();
     for (const auto &lib : glibcTree ? eco::config::glibcEcoSystemLibs()
                                      : eco::config::ecoSystemLibs())
+        ecoKernelFiles.push_back(lib);
+    for (const auto &lib : glibcTree ? eco::config::glibcEcoExperimentalLibs()
+                                     : eco::config::ecoExperimentalLibs())
         ecoKernelFiles.push_back(lib);
 
     // Stable runtime placement (plans/lss-capture-qualified-members.md §9.6).

@@ -8,6 +8,7 @@ its kind. Nothing is boxed.
 
 -}
 
+-- SKIP-JS: checks native raw payloads; under JavaScript Dynamic.to returns Err NotSupported
 -- BOXES: 0
 -- CHECK: int: 42
 -- CHECK: float: 2.5

@@ -30,9 +30,7 @@
         "Hash",
         "HashedDict",
         "HashedSet",
-        "Interned",
-        "Dynamic",
-        "Json.Auto"
+        "Interned"
     ],
     "elm-version": "0.19.0 <= v < 0.20.0",
     "dependencies": {

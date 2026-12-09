@@ -186,6 +186,7 @@ add_custom_command(
 # §6), whose kernel references are stubs, and kernels.json listing the stubs. The modules are those that
 # compiler/src and compiler/tests import, so the rule also depends on those sources.
 set(ECO_SYSTEM_DIR ${CMAKE_SOURCE_DIR}/system-kernel-cpp)
+set(ECO_EXPERIMENTAL_DIR ${CMAKE_SOURCE_DIR}/experimental-kernel-cpp)
 set(ECO_KERNEL_DIR ${CMAKE_SOURCE_DIR}/eco-kernel-cpp)
 file(GLOB_RECURSE _stage1_package_elm CONFIGURE_DEPENDS ${ECO_SYSTEM_DIR}/src/*.elm ${ECO_KERNEL_DIR}/src/*.elm)
 file(GLOB_RECURSE _stage1_scanned_elm CONFIGURE_DEPENDS ${COMPILER_DIR}/src/*.elm ${COMPILER_DIR}/tests/*.elm)
@@ -276,6 +277,7 @@ list(APPEND _eco_system_example_cmds
         ${CMAKE_COMMAND} -E env GUIDA_JS_PATH=${BUILD_XHR_DIR}/bin/guida.js
         ${NODE_EXECUTABLE} ${COMPILER_DIR}/bin/index.js make src/Bench.elm
         --local-package eco/system=${ECO_SYSTEM_DIR}
+        --local-package eco/experimental=${ECO_EXPERIMENTAL_DIR}
         --output=${CMAKE_BINARY_DIR}/eco-system-examples/Bench.mlir
     COMMAND ${CMAKE_COMMAND} -E chdir ${CMAKE_SOURCE_DIR}/examples/cpp-ports
         ${CMAKE_COMMAND} -E env GUIDA_JS_PATH=${BUILD_XHR_DIR}/bin/guida.js
@@ -386,6 +388,9 @@ eco_create_dir_link(${CMAKE_SOURCE_DIR}/eco-kernel-cpp ${BUILD_KERNEL_DIR}/share
 # also probes dirname(exe)/../share/eco/system/system-kernel-cpp.
 file(MAKE_DIRECTORY ${BUILD_KERNEL_DIR}/share/eco/system)
 eco_create_dir_link(${CMAKE_SOURCE_DIR}/system-kernel-cpp ${BUILD_KERNEL_DIR}/share/eco/system/system-kernel-cpp)
+# And the bundled `eco/experimental` package (plans/eco-experimental-package.md).
+file(MAKE_DIRECTORY ${BUILD_KERNEL_DIR}/share/eco/experimental)
+eco_create_dir_link(${CMAKE_SOURCE_DIR}/experimental-kernel-cpp ${BUILD_KERNEL_DIR}/share/eco/experimental/experimental-kernel-cpp)
 # Stages 2+ run with no npm packages: eco/kernel's and eco/system's JS kernels use only Node's
 # built-in modules. (build-kernel/node_modules used to link to compiler/node_modules for
 # Eco.Kernel.Http.js's `require('adm-zip')`; that kernel is gone, plans/compiler-io-on-eco-system.md.)
@@ -417,6 +422,8 @@ set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES
     "${COMPILER_DIR}/../eco-kernel-cpp/typed-artifacts.dat"
     "${ECO_SYSTEM_DIR}/artifacts.dat"
     "${ECO_SYSTEM_DIR}/typed-artifacts.dat"
+    "${ECO_EXPERIMENTAL_DIR}/artifacts.dat"
+    "${ECO_EXPERIMENTAL_DIR}/typed-artifacts.dat"
 )
 
 # Pre-baked runner contents — written at configure time into the CMake build
@@ -876,6 +883,13 @@ function(eco_apply_unified_link target)
     foreach(mod ${ECO_SYSTEM_MODS})
         if(TARGET EcoSystem_${mod})
             list(APPEND _eco_system_libs EcoSystem_${mod})
+        endif()
+    endforeach()
+    # eco/experimental's kernels too (plans/eco-experimental-package.md): eco passes them to the AOT
+    # link of user programs alongside eco/system's.
+    foreach(mod ${ECO_EXPERIMENTAL_MODS})
+        if(TARGET EcoExperimental_${mod})
+            list(APPEND _eco_system_libs EcoExperimental_${mod})
         endif()
     endforeach()
 

@@ -1,6 +1,6 @@
 //===- JsonAutoExports.cpp - C exports of Eco.Kernel.JsonAuto --------------===//
 //
-// The native kernel behind eco/system's `Json.Auto` (plans/json-value-native-representation.md steps 5-6).
+// The native kernel behind eco/experimental's `Json.Auto` (plans/json-value-native-representation.md steps 5-6).
 // Everything it needs is in the runtime: the Json.Auto mapping and the Value forms (allocator/JsonMapping.hpp)
 // and the Dynamic object (allocator/DynamicHeap.hpp). elm/json's decoder interpreter (elm-kernel-cpp
 // JsonExports.cpp) runs the decoder node `decoder` makes.
