@@ -336,16 +336,16 @@ void test_dynamic_heap() {
     ScopedGraph scope(c.fg.finish());
     RootSet& roots = a.getRootSet();
 
-    // A boxed Int payload and one boxed from a raw child are equal and hash alike.
-    HPointer d1 = dyn::makeDynamic(c.tInt, alloc::allocInt(5));
+    // Two Int payloads, each held raw (HEAP_092: a Dynamic never holds a boxed primitive), are equal and hash alike.
+    HPointer d1 = dyn::makeDynamicSlot(c.tInt, alloc::unboxedInt(5), 1);
     roots.addRoot(&d1);
     HPointer d2 = dyn::dynamicOfSlot(tg::Slot{5, 1, c.tInt});
     roots.addRoot(&d2);
     TEST_ASSERT(dyn::typeIdOf(d1) == c.tInt);
     TEST_ASSERT(equal(d1, d2));
     TEST_ASSERT(eco_hash_value(hp(d1)) == eco_hash_value(hp(d2)));
-    // The same payload at another type id is unequal.
-    HPointer d3 = dyn::makeDynamic(c.tFloat, alloc::allocInt(5));
+    // A payload at another type id is unequal.
+    HPointer d3 = dyn::makeDynamicSlot(c.tFloat, alloc::unboxedFloat(5.0), 2);
     TEST_ASSERT(!equal(d1, d3));
 
     // A tagged payload keeps its tag bits across collections; the same address with another tag differs.

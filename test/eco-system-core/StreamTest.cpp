@@ -114,7 +114,13 @@ void callBody(Body body, HPointer captured) {
     body(captured, resume);
 }
 
-void streamRead(int64_t id) { callBody(&streamReadBody, alloc::allocInt(id)); }
+// `streamReadBody` takes the stream id raw (plans/primitive-boxing-elimination.md step 6b, makeAsyncBindingRaw).
+void streamRead(int64_t id) {
+    HPointer resume = alloc::listNil();
+    Elm::StackRootGuard g(&resume);
+    resume = nativeClosure1(&recordResumeEval);
+    streamReadBody(static_cast<uint64_t>(id), resume);
+}
 
 void streamWrite(int64_t id, const std::string& s) {
     HPointer v = alloc::allocStringFromUTF8(s);

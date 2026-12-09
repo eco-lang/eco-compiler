@@ -8,6 +8,7 @@ Int tagger is given its payload raw. Nothing is boxed.
 -}
 
 -- BOXES: 0
+-- SKIP-AOT: needs `-- FLAGS:` JSON, which only the JIT harness can inject
 -- FLAGS: 10
 -- CHECK: model: 13
 -- CHECK: model: 16

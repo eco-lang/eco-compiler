@@ -29,6 +29,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "GCHelperPool.hpp"
+
+#if ECO_FORBID_PRIMITIVE_BOXES
+// A unit test, which boxes Ints on purpose: the box assert (REP_BOX_002) is for programs, so it is permitted here.
+static const bool g_unitTestPermitsBoxes = (eco_primitive_boxes_permitted = true);
+#endif
 int tinyGraphMain(int argc, char** argv);   // tiny_graph.cpp (M1 trace (b))
 int promoTraceMain(int argc, char** argv);  // promo_sweep.cpp (M4 trace)
 int tinyTenureMain(int argc, char** argv);  // tiny_tenure.cpp (M5 trace (b))

@@ -7,6 +7,8 @@
 // These producers all ESCAPE (returned, not cased), so EcoCompareCaseRewrite
 // leaves them alone and the cmp_order lowering — the thing under test here —
 // is what actually runs. `eco.get_tag` reads the Order ctor: LT=0, EQ=1, GT=2.
+// Each result is printed raw (`eco.dbg` of an i64): test/scripts/check-driver-cli.sh links this fixture into an
+// executable, where a box would trip the box assert (REP_BOX_002).
 
 module {
   func.func private @tag_int(%a: i64, %b: i64) -> i64 {
@@ -44,16 +46,13 @@ module {
 
     // Int: LT=0, EQ=1, GT=2
     %a = func.call @tag_int(%i1, %i2) : (i64, i64) -> i64
-    %ba = eco.box %a : i64 -> !eco.value
-    eco.dbg %ba : !eco.value
+    eco.dbg %a : i64
     // CHECK: 0
     %b = func.call @tag_int(%i2, %i2) : (i64, i64) -> i64
-    %bb = eco.box %b : i64 -> !eco.value
-    eco.dbg %bb : !eco.value
+    eco.dbg %b : i64
     // CHECK: 1
     %c = func.call @tag_int(%i2, %i1) : (i64, i64) -> i64
-    %bc = eco.box %c : i64 -> !eco.value
-    eco.dbg %bc : !eco.value
+    eco.dbg %c : i64
     // CHECK: 2
 
     // Float, including NaN -> GT (olt / ugt, as Elm's _Utils_cmp) and -0.0 == 0.0
@@ -63,20 +62,16 @@ module {
     %nz = arith.constant -0.0 : f64
     %pz = arith.constant 0.0 : f64
     %d = func.call @tag_float(%f1, %f2) : (f64, f64) -> i64
-    %bd = eco.box %d : i64 -> !eco.value
-    eco.dbg %bd : !eco.value
+    eco.dbg %d : i64
     // CHECK: 0
     %e = func.call @tag_float(%f2, %f1) : (f64, f64) -> i64
-    %be = eco.box %e : i64 -> !eco.value
-    eco.dbg %be : !eco.value
+    eco.dbg %e : i64
     // CHECK: 2
     %f = func.call @tag_float(%nan, %f1) : (f64, f64) -> i64
-    %bf = eco.box %f : i64 -> !eco.value
-    eco.dbg %bf : !eco.value
+    eco.dbg %f : i64
     // CHECK: 2
     %g = func.call @tag_float(%nz, %pz) : (f64, f64) -> i64
-    %bg = eco.box %g : i64 -> !eco.value
-    eco.dbg %bg : !eco.value
+    eco.dbg %g : i64
     // CHECK: 1
 
     // Char (i32) at the bit-pattern extremes: unsigned, so 0 < 0xFFFFFFFF
@@ -84,12 +79,10 @@ module {
     %clo = arith.constant 0 : i32
     %chi = arith.constant -1 : i32
     %h = func.call @tag_char(%clo, %chi) : (i32, i32) -> i64
-    %bh = eco.box %h : i64 -> !eco.value
-    eco.dbg %bh : !eco.value
+    eco.dbg %h : i64
     // CHECK: 0
     %i = func.call @tag_char(%chi, %clo) : (i32, i32) -> i64
-    %bi = eco.box %i : i64 -> !eco.value
-    eco.dbg %bi : !eco.value
+    eco.dbg %i : i64
     // CHECK: 2
 
     // String, including the Empty embedded constant ordering below non-empty
@@ -97,20 +90,16 @@ module {
     %sb = eco.string_literal "banana" : !eco.value
     %empty = eco.constant Empty : !eco.value
     %j = func.call @tag_str(%sa, %sb) : (!eco.value, !eco.value) -> i64
-    %bj = eco.box %j : i64 -> !eco.value
-    eco.dbg %bj : !eco.value
+    eco.dbg %j : i64
     // CHECK: 0
     %k = func.call @tag_str(%sb, %sa) : (!eco.value, !eco.value) -> i64
-    %bk = eco.box %k : i64 -> !eco.value
-    eco.dbg %bk : !eco.value
+    eco.dbg %k : i64
     // CHECK: 2
     %l = func.call @tag_str(%empty, %sa) : (!eco.value, !eco.value) -> i64
-    %bl = eco.box %l : i64 -> !eco.value
-    eco.dbg %bl : !eco.value
+    eco.dbg %l : i64
     // CHECK: 0
     %m = func.call @tag_str(%empty, %empty) : (!eco.value, !eco.value) -> i64
-    %bm = eco.box %m : i64 -> !eco.value
-    eco.dbg %bm : !eco.value
+    eco.dbg %m : i64
     // CHECK: 1
 
     return %c0 : i64

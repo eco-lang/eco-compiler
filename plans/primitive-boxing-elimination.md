@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-08
-remaining: "all steps implemented and tested (JIT 3,401/3,402 then the one fixed, elm-tests, censuses); owed on the user's go: the full gate, the ECO_HEAP_VALIDATE gate, the benchmarks"
 ---
 
 # Primitive boxing elimination: no Int, Float or Char box the program does not need
@@ -1137,3 +1136,6 @@ All steps implemented in one pass (snapshots `pbe-start`, `pbe-step0-1`, `pbe-st
   shapes that do reproduce in a program (they pass, and pin the root symbol in callee position); the self-build
   is the reproduction.
 
+**Gated 2026-12-08** together with plans/primitive-boxing-zero.md, whose §10 records the full gate, the
+ECO_HEAP_VALIDATE gate and the benchmarks. The gate found one leftover of this plan's step 6b: the eco-system-core
+unit tests' `streamRead` helpers still passed a boxed stream id to `streamReadBody`, which takes it raw (fixed).

@@ -2,12 +2,11 @@ port module MsgIntPortSubTest exposing (main)
 
 {-| An incoming port's tagger makes a raw Int message (plans/primitive-boxing-zero.md §3, PLAT_MSG_001):
 the program's message type is `Int` itself (`echoIn identity`), so the message the tagger returns reaches
-`update` raw, through `deliverToApp`, with no box. The model counts 3 at a time from the flags 10 to 19.
+`update` raw, through `deliverToApp`, with no box. The model counts 3 at a time from 10 to 19.
 
 -}
 
 -- BOXES: 0
--- FLAGS: 10
 -- CHECK: model: 13
 -- CHECK: model: 16
 -- CHECK: model: 19
@@ -21,10 +20,10 @@ port echoOut : Int -> Cmd msg
 port echoIn : (Int -> msg) -> Sub msg
 
 
-main : Program Int Int Int
+main : Program () Int Int
 main =
     Platform.worker
-        { init = \flags -> ( flags, echoOut 3 )
+        { init = \_ -> ( 10, echoOut 3 )
         , update =
             \n model ->
                 let

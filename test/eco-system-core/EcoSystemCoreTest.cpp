@@ -70,6 +70,12 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "allocator/BoxPolicy.hpp"
+
+#if ECO_FORBID_PRIMITIVE_BOXES
+// A unit test, which boxes Ints on purpose: the box assert (REP_BOX_002) is for programs, so it is permitted here.
+static const bool g_unitTestPermitsBoxes = (eco_primitive_boxes_permitted = true);
+#endif
 
 using namespace Eco::System;
 
@@ -1791,7 +1797,13 @@ void callBody(Body body, HPointer captured) {
     body(captured, resume);
 }
 
-void streamRead(int64_t id) { callBody(&streamReadBody, alloc::allocInt(id)); }
+// `streamReadBody` takes the stream id raw (plans/primitive-boxing-elimination.md step 6b, makeAsyncBindingRaw).
+void streamRead(int64_t id) {
+    HPointer resume = alloc::listNil();
+    Elm::StackRootGuard g(&resume);
+    resume = nativeClosure1(&recordResumeEval);
+    streamReadBody(static_cast<uint64_t>(id), resume);
+}
 
 void streamWrite(int64_t id, const std::string& s, bool enqueue = false) {
     HPointer v = alloc::allocStringFromUTF8(s);

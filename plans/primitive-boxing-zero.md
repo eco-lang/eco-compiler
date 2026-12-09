@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-08
-remaining: "all steps implemented and the assert is on (ECO_FORBID_PRIMITIVE_BOXES 1); JIT suite 3,416 run, all pass after one test-pattern fix; owed on the user's go: the full gate (AOT, JS, stress, node addon and service tests, which also run under the assert), the ECO_HEAP_VALIDATE gate, the benchmarks"
 ---
 
 # Primitive boxing to zero, then forbidden
@@ -594,9 +593,18 @@ decision.
 - `toKind` (ClosureCall.hpp) was added for the Elm-level `sendToApp`; `argSlot`, `nextParamKind`, `appliedResultKind`,
   `KSlotRoot`, `kindedEvaluator` and `setClosureParamKind` are the helpers §3 needed.
 
-**Not run (owed on the user's go):** the full gate, which adds the AOT suite, the JS backend, the stress suite, the
-node addon and the eco/system service tests, all of which now run with the assert on; the ECO_HEAP_VALIDATE gate;
-the benchmarks.
+**Gates and benchmarks (2026-12-08, on the user's go), all with the assert on.** Full gate: JIT 3,416/3,416, AOT
+1,634/1,634, JS, overrides, stress 115/115, node addon, driver CLI and MAX smoke pass; bootstrap green; elm-tests
+22,529/22,529 (run before the gate on the same compiler). ECO_HEAP_VALIDATE: check 3,417/3,417, stress 115/115.
+The first gate pass failed four ways, all in tests, all fixed: eco-system-core's `streamRead` helpers still boxed the
+stream id for the old `streamReadBody` (the previous plan's step 6b); the unit-test binaries other than test/test
+(eco-system-core-test, elm-kernel-time-test, the gc-heap-tsan harnesses) now permit boxes as test/main.cpp does;
+`TypeGraphTest`'s Dynamic case built a boxed Int payload, which the validator's G1 rightly refuses (HEAP_092);
+`WorkerIntModelTest` gained `SKIP-AOT` (it needs `-- FLAGS:`) and `MsgIntPortSubTest` dropped its flags; and the
+driver CLI's fixture `test/codegen/order_from_sign.mlir` boxed Ints only to print them, which the assert refused in
+the linked executable (it now prints them raw). Benchmarks: self-build median 60.64 s (previous 61.03 s); suite
+geomean 0.993 against the previous run, with `kernel-callbacks` +15 % (105-109 -> 121 ms; `List.sortBy` on Int keys,
+rewritten by the previous plan) the one likely regression, not yet investigated.
 
 ## Decisions
 

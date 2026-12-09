@@ -19,6 +19,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include "allocator/BoxPolicy.hpp"
+
+#if ECO_FORBID_PRIMITIVE_BOXES
+// A unit test, which boxes Ints on purpose: the box assert (REP_BOX_002) is for programs, so it is permitted here.
+static const bool g_unitTestPermitsBoxes = (eco_primitive_boxes_permitted = true);
+#endif
 
 using namespace Elm;
 using Elm::Platform::Scheduler;
