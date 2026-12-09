@@ -16,7 +16,15 @@
 #include <sstream>
 #include <string>
 
+// The census tests are POSIX-only (mkstemp, close); on Windows they are neither compiled nor registered.
+#if !defined(_WIN32)
+#include <cstdlib>
+#include <unistd.h>
+#endif
+
 using namespace Elm;
+
+#if !defined(_WIN32)
 
 namespace {
 
@@ -112,6 +120,8 @@ void testWriteAddsUp() {
 }
 
 }  // namespace
+
+#endif  // !_WIN32
 
 void registerBoxCensusTests(IsolatedTestRunner::IsolatedTestCaseSuite& suite) {
 #if !defined(_WIN32)
