@@ -42,9 +42,10 @@ std::vector<uintptr_t> walk(Context& ctx, int limit = 64) {
 
 // Captures the registers of its own frame into `*ctx` and records where it returns to in its caller, then returns:
 // the frame the snapshot describes is gone.
+// The return address is read before any call: on arm64 it is the link register, which a call overwrites.
 __attribute__((noinline)) void captureInReturningHelper(Context* ctx, uintptr_t* returnsTo) {
-    captureHere(*ctx);
     *returnsTo = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    captureHere(*ctx);
     asm volatile("" ::: "memory");
 }
 
@@ -88,10 +89,12 @@ __attribute__((noinline)) void inner(Context& ctx, Seen& seen) {
     asm volatile("" ::: "memory");
 }
 
+// Reads its return address first, as captureInReturningHelper does: after captureHere's call, on arm64 it would
+// be that call's return point in middle.
 __attribute__((noinline)) void middle(Seen& seen) {
+    seen.middleReturn = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     Context ctx{NoCapture{}};
     captureHere(ctx);
-    seen.middleReturn = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     inner(ctx, seen);
     asm volatile("" ::: "memory");
 }

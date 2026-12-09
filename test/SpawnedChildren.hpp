@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -218,6 +219,22 @@ inline void printChildResult(const std::string& name, const std::string& output,
             << Color::reset() << "\n";
     }
     std::cout << oss.str() << std::flush;
+    if (!std::cout) {
+        // A failed write sets the stream's badbit, after which it drops everything silently: the run's later results
+        // and summary vanish (seen once on linux-aot, mid-way through a 50,000-line output). Say so on stderr, with
+        // fd 1's non-blocking flag (a write to a full non-blocking pipe fails with EAGAIN), and let later writes try.
+        const int err = errno;
+#if defined(_WIN32)
+        const char* nonBlocking = "n/a";
+#else
+        const int fl = ::fcntl(1, F_GETFL);
+        const char* nonBlocking = fl < 0 ? "unknown" : (fl & O_NONBLOCK) ? "yes" : "no";
+#endif
+        std::fprintf(stderr,
+                     "[test runner] writing the result of %s to stdout failed (errno %d, %s; fd 1 O_NONBLOCK %s)\n",
+                     name.c_str(), err, std::strerror(err), nonBlocking);
+        std::cout.clear();
+    }
 }
 
 // Ctrl+C: the parent stops starting children and kills the running ones.
