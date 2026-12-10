@@ -1,0 +1,81 @@
+---
+status: partial
+updated: 2026-12-10
+remaining: "steps 2-4: rebase PR #27 (letInNode, inlineSpineLets removed), then PR #54 part 1, and PR #54 part 2"
+---
+
+# Bind what a fused encoder looks through (PRs #27 and #54)
+
+A fused `Bytes.Encode.encode (Bytes.Encode.sequence (List.map f xs))` compiles the body of the item
+function `f` inside the loop (`Reify.buildLoopNode`). Nothing `f` defines at run time is generated:
+
+| What `f` defines | Still referenced by | State |
+|---|---|---|
+| a `let`, e.g. `let tile = ...` | the writes | fixed by `Reify.inlineSpineLets` (plans/kv-stores-and-interning.md §2.6) |
+| the `_v0` of a destructuring `let (Shape s) = ...` | `MonoRoot "_v0"` in destructor paths | **open**: PR #27's crash 2, `lookupVar: unbound variable _v0` |
+| the closure `f` itself | the `List.map` specialization the monomorphizer still emits | **open**: PR #54 part 1, "references undefined fast evaluator" |
+
+Outside loops there is no such gap: an encoder function called directly (`encode (encoder x)`) with
+its own lets and a destructuring `let` compiles and runs correctly (`EncodeInlinedLetTest`, step 1),
+so it stays as a regression test only.
+
+`inlineSpineLets` fixes the first row by substitution: it copies a let's bound expression into every
+use, nested closures included, which changes a closure's body but not its `lambdaId`. PR #54 queues
+the original closure `f`, whose generation queues its nested closures with their original bodies. A
+nested closure the fused path compiled from a substituted body then shares an id with a different
+body, and `Lambdas.sameLambda` fails with MONO_019. PR #27's `letInNode` binds by wrapping instead
+(each value that reads `tile` becomes `let tile = ... in value`), which leaves closure bodies as
+written, the property `Expr.resolveFusedLets` already keeps for MONO_019. So #27's approach goes in
+first and #54 part 1 on top of it.
+
+PR #54 part 2 (an unused `Bytes.Decode.bytes n` emits `eco.span.advance`, not `eco.span.extract`) is
+independent of the rest.
+
+## Steps
+
+1. **Tests first.** They fail natively today; the JS backend does not fuse, so they pass there.
+   - `test/elm-bytes/src/EncodeMappedListLetsTest.elm`: PR #27's test (a record `let` named like an
+     Int `let` elsewhere, and a destructuring `let`).
+   - `test/elm-bytes/src/EncodeInlinedLetTest.elm`: `encode (encoder x)` where the inlined `encoder`
+     binds a `let` and a destructuring `let`, not through `List.map`.
+   - `test/elm-bytes/src/EncodeMappedLambdaTest.elm`: an inline lambda in
+     `sequence (List.map (\x -> ...) xs)`, with and without a capture.
+   - `test/elm-bytes/src/EncodeMappedLambdaNestedTest.elm`: the item lambda binds a `let` that a
+     nested closure reads, the MONO_019 case once #54 part 1 is in.
+   - `test/eco-mlir/src/BytesSkipUnusedTest.elm`: `D.bytes n |> D.andThen (\_ -> ...)` with a constant
+     and a read length; `CHECK-MLIR: eco.span.advance`, `CHECK-MLIR-NOT: eco.span.extract`.
+
+   Expected output is recorded from the official compiler's JavaScript under node. `-- XFAIL-NATIVE:`
+   covers only a failing run, not a front-end crash, so the tests go in unmarked.
+
+   **Done 2026-12-10.** Every CHECK line matches the official compiler's output under node. Natively,
+   on the JIT (`build/test/test --filter Encode`, `--filter BytesSkipUnused`, caches wiped):
+   - `EncodeMappedListLetsTest`: the front end crashes, `lookupVar: unbound variable _v0 [in
+     EncodeMappedListLetsTest_encodeAllNormalized_$_7/bf-enc ...]` (PR #27's crash 2).
+   - `EncodeMappedLambdaTest`: `'eco.papExtend' op references undefined fast evaluator
+     'EncodeMappedLambdaTest_lambda_2$cap'` (PR #54 part 1).
+   - `EncodeMappedLambdaNestedTest`: the same, for `EncodeMappedLambdaNestedTest_lambda_9`.
+   - `BytesSkipUnusedTest`: the results are right, but the MLIR has two `eco.span.extract` and no
+     `eco.span.advance` (PR #54 part 2).
+   - `EncodeInlinedLetTest` passes, as do `EncodeLetNameInTwoEncodersTest` and the other 47 tests the
+     `Encode` filter selects.
+
+   The JS E2E runner covers only `test/eco-system` and `test/elm-conformance`, so these tests run
+   natively only; their JavaScript behaviour is the recorded official output.
+2. **PR #27, rebased.**
+   - Drop its Expr.elm hunk: today's `resolveFusedLets` already leaves names bound inside the value
+     alone (lets, tail defs and their parameters, closure parameters).
+   - `letInNode` in the `MonoLet` case of `reifyEncoderHelpStrict`.
+   - `buildLoopNode` stops calling `inlineSpineLets`, so a loop item's spine lets go through that
+     case; delete `inlineSpineLets`.
+   - Share one path-root helper: `Expr.pathRootName` cannot be imported by `Reify` (Expr imports
+     Reify), so move it to `Compiler.IR.Mono.Traverse` and use it from both, instead of #27's copy.
+   - `EncodeLetNameInTwoEncodersTest` (the §2.6 regression test) must keep passing.
+3. **PR #54 part 1** on top: `queueSkippedLambdas` as written.
+4. **PR #54 part 2,** separately: `skipIfUnused` in BytesFusion/Emit.elm.
+
+## Exit
+
+The five tests pass natively and under JavaScript, `EncodeLetNameInTwoEncodersTest` and the rest of
+`test/elm-bytes` and `test/eco-mlir` still pass, and the full gate is run when the user says so. Each
+fix is credited to its PR's author.
