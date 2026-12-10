@@ -756,7 +756,7 @@ usesName name e =
                             n == name
 
                         MonoDestruct (Mono.MonoDestructor _ path _) _ _ ->
-                            pathRoot path == name
+                            Traverse.pathRoot path == name
 
                         MonoCase _ scrut _ _ _ ->
                             scrut == name
@@ -773,19 +773,3 @@ usesName name e =
         )
         False
         e
-
-
-pathRoot : Mono.MonoPath -> String
-pathRoot path =
-    case path of
-        Mono.MonoRoot n _ ->
-            n
-
-        Mono.MonoIndex _ _ _ inner ->
-            pathRoot inner
-
-        Mono.MonoField _ _ inner ->
-            pathRoot inner
-
-        Mono.MonoUnbox _ inner ->
-            pathRoot inner

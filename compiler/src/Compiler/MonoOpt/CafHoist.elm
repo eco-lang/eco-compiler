@@ -72,6 +72,7 @@ import Compiler.Core.Annotation as A
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.MonoOpt.CsePurity as CsePurity
 import Data.BitSet as BitSet exposing (BitSet)
 import Data.NonEmptyList as NE
@@ -538,7 +539,7 @@ collectChildren minNodes ctx expr =
                 ( bi, bcs, ctx1 ) =
                     go ctx body
             in
-            ( { bi | free = Set.insert (pathRoot path) (Set.remove n bi.free) }
+            ( { bi | free = Set.insert (MonoTraverse.pathRoot path) (Set.remove n bi.free) }
             , bcs
             , ctx1
             )
@@ -1130,24 +1131,6 @@ bytesHeaded expr =
 
         _ ->
             False
-
-
-{-| Returns the variable a destructuring path starts from.
--}
-pathRoot : Mono.MonoPath -> Name.Name
-pathRoot path =
-    case path of
-        Mono.MonoRoot n _ ->
-            n
-
-        Mono.MonoIndex _ _ _ rest ->
-            pathRoot rest
-
-        Mono.MonoField _ _ rest ->
-            pathRoot rest
-
-        Mono.MonoUnbox _ rest ->
-            pathRoot rest
 
 
 {-| Returns the variable a decision-tree path starts from.

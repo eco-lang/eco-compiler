@@ -4,6 +4,7 @@ module Compiler.IR.Mono.Traverse exposing
     , mapNodeTypes, mapNodeTypesMaybe, anyNodeType
     , childrenOf
     , collectSpecEdges, specEdgesOfNode
+    , pathRoot
     )
 
 {-| Walks over the expressions inside an expression, and over the types inside
@@ -64,6 +65,11 @@ a partial application, or as a value stored in data.
 # Spec reference edges
 
 @docs collectSpecEdges, specEdgesOfNode
+
+
+# Paths
+
+@docs pathRoot
 
 -}
 
@@ -2276,3 +2282,21 @@ renameLocal oldName newName expr =
                         Nothing
             )
             expr
+
+
+{-| Returns the variable a destructuring path starts from.
+-}
+pathRoot : MonoPath -> String
+pathRoot path =
+    case path of
+        Mono.MonoRoot root _ ->
+            root
+
+        Mono.MonoIndex _ _ _ sub ->
+            pathRoot sub
+
+        Mono.MonoField _ _ sub ->
+            pathRoot sub
+
+        Mono.MonoUnbox _ sub ->
+            pathRoot sub

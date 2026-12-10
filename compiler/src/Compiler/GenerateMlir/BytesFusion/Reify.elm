@@ -266,7 +266,8 @@ is not recognised.
 
 Recognised forms are a call of a `Bytes.Encode` function, directly, curried,
 or through a local variable bound to a partial call; a `let`, whose binding is
-added to `exprCache`; a destructuring, which is put around every value under
+added to `exprCache` and put around every value under it that reads it (see
+`letInNode`); a destructuring, which is put around every value under
 it (see `destructInNode`); and a local variable bound in `exprCache`. The encoders
 inside a recognised `sequence` are reified with `reifyEncoderHelp`, so they may
 still be opaque.
@@ -515,7 +516,7 @@ readsLocal name expr =
                             root == name
 
                         Mono.MonoDestruct (Mono.MonoDestructor _ path _) _ _ ->
-                            pathRoot path == name
+                            MonoTraverse.pathRoot path == name
 
                         _ ->
                             False
@@ -523,24 +524,6 @@ readsLocal name expr =
         )
         False
         expr
-
-
-{-| The variable a destructuring path starts from.
--}
-pathRoot : Mono.MonoPath -> Name
-pathRoot path =
-    case path of
-        Mono.MonoRoot root _ ->
-            root
-
-        Mono.MonoIndex _ _ _ sub ->
-            pathRoot sub
-
-        Mono.MonoField _ _ sub ->
-            pathRoot sub
-
-        Mono.MonoUnbox _ sub ->
-            pathRoot sub
 
 
 {-| Applies `f` to every expression in `node`.
@@ -969,10 +952,19 @@ constant width.
 are numeric but the element they read from may be of any type, a record for
 instance.
 
+The writes are compiled inside the loop, where only the item variable is bound.
+A name the item function's body binds with a `let` gets its binding through
+`letInNode`, wrapped around each write that reads it: its own `let` is the
+binding the name refers to, and a `let` of the same name anywhere else in the
+program is a different variable (plans/kv-stores-and-interning.md §2.6).
+Wrapping, unlike putting the bound expression at each use, leaves a closure in
+the body as written, so a lambda compiled here and from its own binding is the
+same lambda (MONO_019; plans/fused-encoder-item-bindings.md).
+
 -}
 buildLoopNode : BodyLookup -> Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> String -> Mono.MonoType -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe Mono.MonoExpr -> Maybe EncoderNode
 buildLoopNode bodyLookup registry exprCache paramName paramType body iterExpr countExpr =
-    reifyEncoderHelp bodyLookup registry exprCache (inlineSpineLets body)
+    reifyEncoderHelp bodyLookup registry exprCache body
         |> traverseMaybe asFixedWrite
         |> Maybe.map
             (\itemWrites ->
@@ -984,46 +976,6 @@ buildLoopNode bodyLookup registry exprCache paramName paramType body iterExpr co
                     , countExpr = countExpr
                     }
             )
-
-
-{-| Returns `body` with each non-recursive `let` on its spine (through `let`s
-and destructurings) removed and its bound expression put in place of the
-variable's uses below it.
-
-A loop item's writes are compiled inside the loop, where only the item variable
-is bound, so a name the item function's body binds would otherwise be unbound
-there. Its own `let` is the binding the name refers to: a `let` of the same name
-found anywhere else in the program is a different variable
-(plans/kv-stores-and-interning.md §2.6). Elm is pure, so putting the bound
-expression at each use changes only the cost.
-
--}
-inlineSpineLets : MonoExpr -> MonoExpr
-inlineSpineLets body =
-    case body of
-        Mono.MonoLet (Mono.MonoDef name bound) inner _ ->
-            inlineSpineLets
-                (MonoTraverse.mapExpr
-                    (\e ->
-                        case e of
-                            Mono.MonoVarLocal n _ ->
-                                if n == name then
-                                    Just bound
-
-                                else
-                                    Nothing
-
-                            _ ->
-                                Nothing
-                    )
-                    inner
-                )
-
-        Mono.MonoDestruct destructor inner t ->
-            Mono.MonoDestruct destructor (inlineSpineLets inner) t
-
-        _ ->
-            body
 
 
 {-| Returns `node` as a fixed-width write when it is one of the numeric writes

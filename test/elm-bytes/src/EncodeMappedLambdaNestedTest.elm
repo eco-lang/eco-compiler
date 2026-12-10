@@ -6,10 +6,10 @@ closure reads: `scale` is read inside the `List.foldl` callback that computes th
 ## eco
 
 The fused path compiles the item's writes from its body, and the closure that defines the lambda
-must be generated too (PR #54 part 1). Substituting `scale` into the nested callback
-(`Reify.inlineSpineLets`) would change that callback's body but not its lambda id, so generating the
-lambda as written as well would give one id two bodies (MONO_019); binding `scale` around the write
-instead leaves the callback as written (plans/fused-encoder-item-bindings.md).
+must be generated too (PR #54 part 1). Substituting `scale` into the nested callback would change
+that callback's body but not its lambda id, so generating the lambda as written as well would give
+one id two bodies (MONO_019); `Reify.letInNode` binds `scale` around the write instead and leaves
+the callback as written (plans/fused-encoder-item-bindings.md).
 
 -}
 

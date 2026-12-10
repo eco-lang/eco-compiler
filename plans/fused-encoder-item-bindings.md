@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-10
-remaining: "steps 2-4: rebase PR #27 (letInNode, inlineSpineLets removed), then PR #54 part 1, and PR #54 part 2"
+remaining: "the full gate, on the user's go; steps 1-4 are implemented and their tests pass"
 ---
 
 # Bind what a fused encoder looks through (PRs #27 and #54)
@@ -11,9 +11,9 @@ function `f` inside the loop (`Reify.buildLoopNode`). Nothing `f` defines at run
 
 | What `f` defines | Still referenced by | State |
 |---|---|---|
-| a `let`, e.g. `let tile = ...` | the writes | fixed by `Reify.inlineSpineLets` (plans/kv-stores-and-interning.md §2.6) |
-| the `_v0` of a destructuring `let (Shape s) = ...` | `MonoRoot "_v0"` in destructor paths | **open**: PR #27's crash 2, `lookupVar: unbound variable _v0` |
-| the closure `f` itself | the `List.map` specialization the monomorphizer still emits | **open**: PR #54 part 1, "references undefined fast evaluator" |
+| a `let`, e.g. `let tile = ...` | the writes | was fixed by `Reify.inlineSpineLets` (plans/kv-stores-and-interning.md §2.6); now `Reify.letInNode` (step 2) |
+| the `_v0` of a destructuring `let (Shape s) = ...` | `MonoRoot "_v0"` in destructor paths | fixed (step 2): PR #27's crash 2, `lookupVar: unbound variable _v0` |
+| the closure `f` itself | the `List.map` specialization the monomorphizer still emits | fixed (step 3): PR #54 part 1, "references undefined fast evaluator" |
 
 Outside loops there is no such gap: an encoder function called directly (`encode (encoder x)`) with
 its own lets and a destructuring `let` compiles and runs correctly (`EncodeInlinedLetTest`, step 1),
@@ -73,6 +73,16 @@ independent of the rest.
    - `EncodeLetNameInTwoEncodersTest` (the §2.6 regression test) must keep passing.
 3. **PR #54 part 1** on top: `queueSkippedLambdas` as written.
 4. **PR #54 part 2,** separately: `skipIfUnused` in BytesFusion/Emit.elm.
+
+**Steps 2-4 done 2026-12-10.** PR #27's commit (a2fb9900) and PR #54's two (9dcc9cec part 1,
+bd99a199 part 2) are cherry-picked with Martin Stewart as author; #27's Expr.elm hunk is dropped,
+since master's `resolveFusedLets` already excludes those names and closure parameters too. On top of
+them, one commit: `buildLoopNode` reifies the item body as written, so its lets reach `letInNode`, and
+`inlineSpineLets` is deleted; `Compiler.IR.Mono.Traverse.pathRoot` replaces the four copies of the
+path-root walk (`Expr.pathRootName`, #27's `Reify.pathRoot`, `CafHoist.pathRoot`,
+`KnownCtorCase.pathRoot`). On the JIT, caches wiped, `build/test/test --filter elm-bytes/` passes
+126 of 126 and `--filter eco-mlir/` 53 of 53, the five tests and `EncodeLetNameInTwoEncodersTest`
+among them; `BytesSkipUnusedTest`'s MLIR has two `eco.span.advance` and no `eco.span.extract`.
 
 ## Exit
 

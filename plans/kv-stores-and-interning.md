@@ -250,7 +250,8 @@ Each step: expose the defect as a failing (or XFAIL) test first, fix it, measure
   encoded `[1, 2]` through `x + 100` as `[2, 4]` (the other function's `x * 2`). Fix: `Reify.inlineSpineLets`
   substitutes the item body's own spine lets before reifying it; `findLetInInlineBodies` is deleted. Tests:
   `test/elm-bytes/src/EncodeLetNameInTwoEncodersTest.elm` (failed first), `DecodeLetNameInTwoDecodersTest.elm`
-  (decoders never reach the fallback; kept as a guard).
+  (decoders never reach the fallback; kept as a guard). `inlineSpineLets` was replaced 2026-12-10 by
+  `Reify.letInNode`, which wraps each write in its let instead (plans/fused-encoder-item-bindings.md).
 
 ### 2.7 Two more O(n) `Dict.size` numberings
 

@@ -2912,8 +2912,8 @@ bfExprCompiler fusedLets monoExpr compilerCtx =
 and that nothing inside `expr` binds (a destructuring, a `let` or a closure
 parameter), replaced by the expression it is bound to in `fusedLets`,
 recursively. A variable not found there is left as it
-is. (The lets of an inlined loop item's body are substituted by the reifier,
-`Reify.inlineSpineLets`.)
+is. (The lets of an inlined loop item's body come bound with the value, by the
+reifier's `letInNode`.)
 -}
 resolveFusedLets : Dict.Dict Name.Name Mono.MonoExpr -> Ctx.Context -> Mono.MonoExpr -> Mono.MonoExpr
 resolveFusedLets fusedLets ctx expr =
@@ -3234,7 +3234,7 @@ liveBindings exprs innermostFirst =
                             Set.insert root names
 
                         Mono.MonoDestruct (Mono.MonoDestructor _ path _) _ _ ->
-                            Set.insert (pathRootName path) names
+                            Set.insert (MonoTraverse.pathRoot path) names
 
                         _ ->
                             names
@@ -5525,7 +5525,7 @@ occursAnyNames targets expr =
                     hit s1 (hit s2 acc)
 
                 Mono.MonoDestruct (Mono.MonoDestructor _ path _) _ _ ->
-                    hit (pathRootName path) acc
+                    hit (MonoTraverse.pathRoot path) acc
 
                 Mono.MonoClosure info _ _ ->
                     List.foldl (\( c, _, _ ) a -> hit c a) acc info.captures
@@ -5535,24 +5535,6 @@ occursAnyNames targets expr =
         )
         Set.empty
         expr
-
-
-{-| Returns the variable a destructuring path starts from.
--}
-pathRootName : Mono.MonoPath -> Name.Name
-pathRootName path =
-    case path of
-        Mono.MonoRoot r _ ->
-            r
-
-        Mono.MonoIndex _ _ _ sub ->
-            pathRootName sub
-
-        Mono.MonoField _ _ sub ->
-            pathRootName sub
-
-        Mono.MonoUnbox _ sub ->
-            pathRootName sub
 
 
 {-| Generates one let binding and then its body.
