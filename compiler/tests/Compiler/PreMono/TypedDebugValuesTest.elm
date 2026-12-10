@@ -14,7 +14,10 @@ and `DebugValueContextTest` cover `VarDebug`.
   - `List.map (Debug.log (Debug.toString 3)) [ 1 ]`: a label that is a call,
     rewritten (and let-bound outside the lambda);
   - a saturated `Debug.toString 4`: left alone;
-  - every node the pass builds has fresh ids (`Fresh.assertMinted`);
+  - every node the pass builds has fresh ids (`Fresh.assertMinted`), with one
+    rewrite, with two `Debug.toString` values, and with a partial `Debug.log`
+    beside a `Debug.toString` value: every lambda the pass builds has its own
+    lambda id and arrow ids;
   - compiled to MLIR, under the solver engine and the substitution engine, a
     value use of `Debug.toString` reaches only the typed symbol
     `Elm_Kernel_Debug_toString_typed`, never the untyped
@@ -32,6 +35,7 @@ import Compiler.AST.SourceBuilder
         , qualVarExpr
         , strExpr
         , tType
+        , tupleExpr
         )
 import Compiler.PreMono.Fresh as Fresh
 import Compiler.PreMono.TypedDebugValues as TypedDebugValues
@@ -79,6 +83,28 @@ suite =
                             ]
                 in
                 case Pipeline.runToAssigned (programOf twoUses) of
+                    Err msg ->
+                        Expect.fail ("Compilation failed: " ++ msg)
+
+                    Ok assigned ->
+                        let
+                            ( graph, _, metrics ) =
+                                TypedDebugValues.run assigned.mvarState assigned.graph
+                        in
+                        Expect.all
+                            [ \_ -> metrics.rewritten |> Expect.equal 2
+                            , \_ -> Fresh.assertMinted graph |> Expect.equal (Ok ())
+                            ]
+                            ()
+        , test "a partial Debug.log and a Debug.toString value mint distinct lambda and arrow ids" <|
+            \_ ->
+                let
+                    logAndShow =
+                        tupleExpr
+                            (listMapOf (callExpr (qualVarExpr "Elm.Kernel.Debug" "log") [ strExpr "lbl" ]) [ intExpr 1 ])
+                            (listMapOf (qualVarExpr "Elm.Kernel.Debug" "toString") [ intExpr 2 ])
+                in
+                case Pipeline.runToAssigned (programOf logAndShow) of
                     Err msg ->
                         Expect.fail ("Compilation failed: " ++ msg)
 

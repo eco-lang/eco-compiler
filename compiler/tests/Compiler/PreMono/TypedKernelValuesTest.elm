@@ -14,7 +14,13 @@ reference to a kernel alias; the E2E tests `KernelValueCallbackTest` and
   - a saturated `JsArray.unsafeGet 0 empty`: left alone;
   - `List.map2 Basics.add`: a kernel whose ABI is fixed (it selects a typed
     variant by name), left alone;
-  - every node the pass builds has fresh ids (`Fresh.assertMinted`);
+  - every node the pass builds has fresh ids (`Fresh.assertMinted`), with one
+    rewrite and with two kernel values in one program;
+  - a partial kernel whose supplied argument is let-bound outside the lambda
+    (`String.foldl f 0`, `f` a lambda) gives that binding and its use arrow
+    ids of their own, not the argument's;
+  - run after `TypedDebugValues` on the state it returns, as the pipeline runs
+    it, the lambdas the pass builds take ids the `Debug` lambdas did not;
   - with `inline.etaKernels` (plans/eco-span-06 D7), an under-applied kernel
     of a pure value module whose ABI is fixed (`Basics.add 1`) is rewritten too,
     as is a kernel value no alias names (none does in the test environment); a
@@ -39,10 +45,12 @@ import Compiler.AST.SourceBuilder
         , qualVarExpr
         , strExpr
         , tType
+        , tupleExpr
         , varExpr
         )
 import Compiler.IR.Source as Src
 import Compiler.PreMono.Fresh as Fresh
+import Compiler.PreMono.TypedDebugValues as TypedDebugValues
 import Compiler.PreMono.TypedKernelValues as TypedKernelValues
 import Expect
 import Test exposing (Test, describe, test)
@@ -98,6 +106,63 @@ suite =
                                 TypedKernelValues.run False assigned.mvarState assigned.graph
                         in
                         Fresh.assertMinted graph |> Expect.equal (Ok ())
+        , test "two kernel values mint distinct lambda and arrow ids" <|
+            \_ ->
+                case Pipeline.runToAssigned (programOf (listExpr [ unsafeGetAsValue, unsafeGetAsValue ])) of
+                    Err msg ->
+                        Expect.fail ("Compilation failed: " ++ msg)
+
+                    Ok assigned ->
+                        let
+                            ( graph, _, metrics ) =
+                                TypedKernelValues.run False assigned.mvarState assigned.graph
+                        in
+                        Expect.all
+                            [ \_ -> metrics |> Expect.equal { values = 2, partials = 0 }
+                            , \_ -> Fresh.assertMinted graph |> Expect.equal (Ok ())
+                            ]
+                            ()
+        , test "a partial kernel's let-bound function argument gets arrow ids of its own" <|
+            \_ ->
+                case Pipeline.runToAssigned (programOf foldlPartial) of
+                    Err msg ->
+                        Expect.fail ("Compilation failed: " ++ msg)
+
+                    Ok assigned ->
+                        let
+                            ( graph, _, metrics ) =
+                                TypedKernelValues.run False assigned.mvarState assigned.graph
+                        in
+                        Expect.all
+                            [ \_ -> metrics |> Expect.equal { values = 0, partials = 1 }
+                            , \_ -> Fresh.assertMinted graph |> Expect.equal (Ok ())
+                            ]
+                            ()
+        , test "kernel rewrites after the Debug pass mint ids the Debug lambdas did not take" <|
+            \_ ->
+                let
+                    kernelAndDebug =
+                        tupleExpr unsafeGetAsValue
+                            (callExpr (qualVarExpr "List" "map") [ qualVarExpr "Elm.Kernel.Debug" "toString", listExpr [ intExpr 1 ] ])
+                in
+                case Pipeline.runToAssigned (programOf kernelAndDebug) of
+                    Err msg ->
+                        Expect.fail ("Compilation failed: " ++ msg)
+
+                    Ok assigned ->
+                        let
+                            ( debugGraph, debugState, debugMetrics ) =
+                                TypedDebugValues.run assigned.mvarState assigned.graph
+
+                            ( graph, _, metrics ) =
+                                TypedKernelValues.run False debugState debugGraph
+                        in
+                        Expect.all
+                            [ \_ -> debugMetrics.rewritten |> Expect.equal 1
+                            , \_ -> metrics |> Expect.equal { values = 1, partials = 0 }
+                            , \_ -> Fresh.assertMinted graph |> Expect.equal (Ok ())
+                            ]
+                            ()
         , test "a kernel value builds no closure over the kernel (solver engine)" <|
             \_ -> expectNoKernelClosure (Pipeline.runToMlir (programOf unsafeGetAsValue))
         , test "a kernel value builds no closure over the kernel (substitution engine)" <|
