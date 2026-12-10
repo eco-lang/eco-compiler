@@ -18,6 +18,9 @@ and `DebugValueContextTest` cover `VarDebug`.
     rewrite, with two `Debug.toString` values, and with a partial `Debug.log`
     beside a `Debug.toString` value: every lambda the pass builds has its own
     lambda id and arrow ids;
+  - `(Debug.log "f") (\n -> n) 2`, flattened into `Debug.log "f" (\n -> n)`
+    applied to `2`: the new inner call's type has arrow ids of its own, not
+    the logged function's;
   - compiled to MLIR, under the solver engine and the substitution engine, a
     value use of `Debug.toString` reaches only the typed symbol
     `Elm_Kernel_Debug_toString_typed`, never the untyped
@@ -30,12 +33,15 @@ import Compiler.AST.SourceBuilder
         ( TypedDef
         , callExpr
         , intExpr
+        , lambdaExpr
         , listExpr
         , makeModuleWithTypedDefsUnionsAliases
+        , pVar
         , qualVarExpr
         , strExpr
         , tType
         , tupleExpr
+        , varExpr
         )
 import Compiler.PreMono.Fresh as Fresh
 import Compiler.PreMono.TypedDebugValues as TypedDebugValues
@@ -115,6 +121,27 @@ suite =
                         in
                         Expect.all
                             [ \_ -> metrics.rewritten |> Expect.equal 2
+                            , \_ -> Fresh.assertMinted graph |> Expect.equal (Ok ())
+                            ]
+                            ()
+        , test "a flattened Debug.log of a function applied further gets arrow ids of its own" <|
+            \_ ->
+                let
+                    logThenApply =
+                        callExpr (callExpr (qualVarExpr "Elm.Kernel.Debug" "log") [ strExpr "f" ])
+                            [ lambdaExpr [ pVar "n" ] (varExpr "n"), intExpr 2 ]
+                in
+                case Pipeline.runToAssigned (programOf logThenApply) of
+                    Err msg ->
+                        Expect.fail ("Compilation failed: " ++ msg)
+
+                    Ok assigned ->
+                        let
+                            ( graph, _, metrics ) =
+                                TypedDebugValues.run assigned.mvarState assigned.graph
+                        in
+                        Expect.all
+                            [ \_ -> metrics |> Expect.equal { rewritten = 0, flattened = 1 }
                             , \_ -> Fresh.assertMinted graph |> Expect.equal (Ok ())
                             ]
                             ()

@@ -365,7 +365,11 @@ flatten ctx region dbg label x more meta =
         ( TOpt.Call region dbg [ label, x ] meta, ctx1 )
 
     else
-        ( TOpt.Call region (TOpt.Call region dbg [ label, x ] (plainMeta (TOpt.typeOf x))) more meta, ctx1 )
+        let
+            ( innerType, state1 ) =
+                Fresh.freshenArrows ctx1.state (TOpt.typeOf x)
+        in
+        ( TOpt.Call region (TOpt.Call region dbg [ label, x ] (plainMeta innerType)) more meta, { ctx1 | state = state1 } )
 
 
 {-| A reference to `Debug.toString` or `Debug.log`, in either form, with its

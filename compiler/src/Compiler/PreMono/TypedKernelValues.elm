@@ -707,7 +707,7 @@ partialLambda ctx region ref args callMeta =
                                     "_kv" ++ String.fromInt c.fresh
 
                                 argType =
-                                    TOpt.typeOf arg
+                                    clearArrows (TOpt.typeOf arg)
                             in
                             ( TOpt.VarLocal argName (plainMeta argType) :: refs
                             , (\e -> TOpt.Let (TOpt.Def region argName arg argType) e (TOpt.metaOf e)) :: ws
