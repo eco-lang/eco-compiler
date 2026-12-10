@@ -12,6 +12,7 @@ are those of `Bench.elm`.
 import Adler32
 import ArrayBuild
 import ArrayCallbacks
+import ArrayRead
 import Base64
 import BinaryFormat
 import BinaryTrees
@@ -489,6 +490,27 @@ bench name =
 
         "array-map-unknown" ->
             Just ArrayCallbacks.benchMapUnknown
+
+        "array-get-32" ->
+            Just ArrayRead.benchGet32
+
+        "array-get-1k" ->
+            Just ArrayRead.benchGet1k
+
+        "array-get-1m" ->
+            Just ArrayRead.benchGet1m
+
+        "array-get-1m-float" ->
+            Just ArrayRead.benchGet1mFloat
+
+        "array-get-1m-boxed" ->
+            Just ArrayRead.benchGet1mBoxed
+
+        "array-get-seq-1m" ->
+            Just ArrayRead.benchGetSeq1m
+
+        "array-bsearch-1m" ->
+            Just ArrayRead.benchBsearch1m
 
         _ ->
             Nothing

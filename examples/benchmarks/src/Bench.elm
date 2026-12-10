@@ -41,6 +41,7 @@ files. n-queens counts the solutions of the n-queens puzzle.
 import Adler32
 import ArrayBuild
 import ArrayCallbacks
+import ArrayRead
 import Base64
 import BinaryFormat
 import CallbackShapes
@@ -64,6 +65,8 @@ import FannkuchRedux
 import HashCons
 import Fasta
 import Fib
+import FlatArrayCallbacks
+import FlatArrayRead
 import FloatSum
 import FloodFill
 import FloydWarshall
@@ -311,6 +314,13 @@ portableWorkloads =
     , Workload "array-map-char" "Array.map to upper case over an Array Char of size letters, counted, ten passes" ArrayCallbacks.benchMapChar 800000 900000 Nothing
     , Workload "array-map-captured" "Array.map and indexedMap with capturing lambdas over size Ints, summed, ten passes" ArrayCallbacks.benchMapCaptured 800000 600000 Nothing
     , Workload "array-map-unknown" "Array.map with each of three functions from a list over size Ints, ten rounds" ArrayCallbacks.benchMapUnknown 1000000 700000 Nothing
+    , Workload "array-get-32" "size Array.get reads of 32 Ints (all in the tail), summed" ArrayRead.benchGet32 20000000 20000000 Nothing
+    , Workload "array-get-1k" "size Array.get reads of 1,024 Ints, scattered, summed" ArrayRead.benchGet1k 20000000 20000000 Nothing
+    , Workload "array-get-1m" "size Array.get reads of 1,000,000 Ints, scattered, summed" ArrayRead.benchGet1m 2000000 4000000 Nothing
+    , Workload "array-get-1m-float" "size Array.get reads of 1,000,000 Floats, scattered, summed" ArrayRead.benchGet1mFloat 2000000 4000000 Nothing
+    , Workload "array-get-1m-boxed" "size Array.get reads of 1,000,000 records, scattered, summed" ArrayRead.benchGet1mBoxed 2000000 4000000 Nothing
+    , Workload "array-get-seq-1m" "size Array.get reads of 1,000,000 Ints in index order, summed" ArrayRead.benchGetSeq1m 10000000 20000000 Nothing
+    , Workload "array-bsearch-1m" "size binary searches with Array.get in 1,000,000 sorted Ints" ArrayRead.benchBsearch1m 2000000 2000000 Nothing
     , Workload "cb-list-accessor" "List.map .v over 20,000 records, cons and chunked spines alternately, summed, size rounds" CallbackShapes.benchListAccessor 900 900 Nothing
     , Workload "cb-list-any-kernel" "List.any isNaN over 20,000 Floats, none NaN, size rounds" CallbackShapes.benchListAnyKernel 1400 1400 Nothing
     , Workload "cb-list-filter-pap" "List.filter (String.startsWith p) over 20,000 decimal strings, size rounds" CallbackShapes.benchListFilterPap 450 450 Nothing
@@ -328,13 +338,27 @@ portableWorkloads =
     ]
 
 
-{-| The workloads of eco/system's `SeqDict` and `SeqSet`, which the official compiler cannot build
-(their hashing is an eco/system kernel). Each one that mirrors a portable workload takes that
+{-| The workloads of eco/system's `FlatArray`, `SeqDict` and `SeqSet`, which the official compiler
+cannot build (they are eco/system modules). Each one that mirrors a portable workload takes that
 workload's default size, so the two figures can be compared.
 -}
 ecoOnlyWorkloads : List Workload
 ecoOnlyWorkloads =
-    [ Workload "seqdict-int" "SeqDict build and lookup of size Int keys (dict-int's work)" SeqDictKeys.benchInt 200000 200000 Nothing
+    [ Workload "flatarray-get-32" "array-get-32's reads on a FlatArray" FlatArrayRead.benchGet32 20000000 20000000 Nothing
+    , Workload "flatarray-get-1k" "array-get-1k's reads on a FlatArray" FlatArrayRead.benchGet1k 20000000 20000000 Nothing
+    , Workload "flatarray-get-1m" "array-get-1m's reads on a FlatArray" FlatArrayRead.benchGet1m 2000000 4000000 Nothing
+    , Workload "flatarray-get-1m-float" "array-get-1m-float's reads on a FlatArray" FlatArrayRead.benchGet1mFloat 2000000 4000000 Nothing
+    , Workload "flatarray-get-1m-boxed" "array-get-1m-boxed's reads on a FlatArray" FlatArrayRead.benchGet1mBoxed 2000000 4000000 Nothing
+    , Workload "flatarray-get-seq-1m" "array-get-seq-1m's reads on a FlatArray" FlatArrayRead.benchGetSeq1m 10000000 20000000 Nothing
+    , Workload "flatarray-bsearch-1m" "array-bsearch-1m's searches on a FlatArray" FlatArrayRead.benchBsearch1m 2000000 2000000 Nothing
+    , Workload "flatarray-foldr-int" "array-foldr-int's work on a FlatArray" FlatArrayCallbacks.benchFoldrInt 400000 800000 Nothing
+    , Workload "flatarray-foldl-float" "array-foldl-float's work on a FlatArray" FlatArrayCallbacks.benchFoldlFloat 3500000 2200000 Nothing
+    , Workload "flatarray-foldl-boxed-acc" "array-foldl-boxed-acc's work on a FlatArray" FlatArrayCallbacks.benchFoldlBoxedAcc 1500000 2000000 Nothing
+    , Workload "flatarray-map-string" "array-map-string's work on a FlatArray (append, not push)" FlatArrayCallbacks.benchMapString 1000000 900000 Nothing
+    , Workload "flatarray-map-char" "array-map-char's work on a FlatArray (append, not push)" FlatArrayCallbacks.benchMapChar 800000 900000 Nothing
+    , Workload "flatarray-map-captured" "array-map-captured's work on a FlatArray" FlatArrayCallbacks.benchMapCaptured 800000 600000 Nothing
+    , Workload "flatarray-map-unknown" "array-map-unknown's work on a FlatArray" FlatArrayCallbacks.benchMapUnknown 1000000 700000 Nothing
+    , Workload "seqdict-int" "SeqDict build and lookup of size Int keys (dict-int's work)" SeqDictKeys.benchInt 200000 200000 Nothing
     , Workload "seqdict-string" "the same with String keys (dict-string's)" SeqDictKeys.benchString 130000 250000 Nothing
     , Workload "seqdict-tuple" "the same with (Int, Int) keys (dict-tuple's)" SeqDictKeys.benchTuple 150000 300000 Nothing
     , Workload "seqdict-custom" "the same with Cell Int Int | Label String keys, which Dict cannot take" SeqDictKeys.benchCustom 150000 250000 Nothing

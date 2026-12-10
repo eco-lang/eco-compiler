@@ -20,7 +20,7 @@
 // and every workload runs at its native size; otherwise every backend runs the JavaScript size, so
 // that all of them do the same work. NAME=SIZE overrides either.
 //
-// Workloads that `--list --json` marks `ecoOnly` (eco/system's SeqDict and SeqSet) run on eco's
+// Workloads that `--list --json` marks `ecoOnly` (eco/system's FlatArray, SeqDict and SeqSet) run on eco's
 // two backends only; their elm column shows "-".
 //
 // Each workload runs on each backend in a process of its own, so no workload's timings depend on
@@ -228,7 +228,7 @@ const problems = [];
 const rows = [];
 for (const w of chosen) {
   console.log(`running ${w.name} (size ${w.size}) ...`);
-  // An eco-only workload (eco/system's SeqDict and SeqSet) has no official-compiler build.
+  // An eco-only workload (eco/system's FlatArray, SeqDict and SeqSet) has no official-compiler build.
   const e = opts.skipElm || w.ecoOnly ? null : runElm(w);
   const js = opts.skipJs ? null : runEco(process.execPath, [ecoJsLauncher], w, "eco JavaScript");
   const n = runEco(nativeBin, [], w, "eco native");

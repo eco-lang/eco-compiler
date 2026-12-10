@@ -51,7 +51,9 @@ Each workload checks itself as strongly as it can, at whatever size it runs:
   from the generator, which places every match), string-slice-walk (every chunk's tail and the count
   of `|` from the generator), string-eq-mixed (the answers the texts were built to give), the
   array-foldr-int, array-foldl-* and array-map-* workloads and kv-map-fold (closed forms, or a
-  recount over a `List` that does not use the kernel under test), and
+  recount over a `List` that does not use the kernel under test), the array-get-* and
+  array-bsearch-1m workloads (every pass reads each element once, or looks up each value once, so
+  it sums to a closed form), the flatarray-* workloads (their `array-*` twin's check), and
   the seqdict-* and seqset-* workloads (each module's documentation says how). spectral-norm must lie within `6 / n^3` of its limit (a bound
   measured with a C program from 1 to 5,500).
 - Exactly against a table that covers every feasible size: fannkuch-redux (1-12 items, from the
@@ -111,7 +113,14 @@ SeqDict operations per function, the case where the compiler can hash a key once
 `SeqSet`, which the official compiler cannot build, so they run on eco's two backends only and
 their elm column shows `-`; where one mirrors a portable workload (seqdict-int and dict-int,
 seqset-distinct and set-distinct, and so on) it does the same work at the same default size, so
-the two figures compare directly. Set `ECO` or `ELM` to use
+the two figures compare directly. The flatarray-* workloads are eco/system's `FlatArray` the same
+way: each does its `array-*` twin's work at the twin's default sizes, so the pair shows what
+`FlatArray`'s flat layout buys over `Array`'s tree. The array-get-* workloads read by index at three
+lengths (32 Ints, all in `Array`'s tail; 1,024; 1,000,000, scattered, as Ints, Floats and records)
+and in index order, and array-bsearch-1m binary-searches, so their twins show reads; the
+array-foldr-int, array-foldl-* and array-map-* twins show iteration. FlatArray has no `push`, so
+flatarray-map-string and flatarray-map-char append a one-element array where their twins push, a
+copy of the whole array per pass that their twins do not make. Set `ECO` or `ELM` to use
 binaries that are not on the PATH.
 
 `run.mjs` runs each workload on each backend in a process of its own, so a workload's timings do
