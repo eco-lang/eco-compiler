@@ -186,6 +186,46 @@ void printSection(llvm::raw_ostream &os, llvm::StringRef title,
        << formatDuration(sum, kTimeWidth) << "\n";
 }
 
+// Writes `phases` and `passes` to the file `path` as the CSV `print`
+// describes, replacing it. Reports a file that cannot be opened on `os`.
+void writeCsv(llvm::raw_ostream &os, const char *path,
+              const llvm::StringMap<LoweringStats::Entry> &phases,
+              const llvm::StringMap<LoweringStats::Entry> &passes) {
+    std::error_code ec;
+    llvm::raw_fd_ostream out(path, ec);
+    if (ec) {
+        os << "ECO_LOWERING_STATS_CSV: cannot write " << path << ": " << ec.message() << "\n";
+        return;
+    }
+    // A field is quoted, with its quotes doubled, when it holds a comma, a quote or a newline.
+    auto field = [](llvm::StringRef s) {
+        if (s.find_first_of(",\"\n") == llvm::StringRef::npos)
+            return s.str();
+        std::string q = "\"";
+        for (char c : s) {
+            if (c == '"')
+                q += '"';
+            q += c;
+        }
+        return q + "\"";
+    };
+    out << "section,name,seconds,calls\n";
+    auto section = [&](const char *name, const llvm::StringMap<LoweringStats::Entry> &table) {
+        std::vector<Row> rows;
+        for (const auto &kv : table)
+            rows.push_back({kv.getKey(), kv.getValue().total, kv.getValue().count});
+        llvm::sort(rows, [](const Row &a, const Row &b) {
+            return a.total != b.total ? a.total > b.total : a.name < b.name;
+        });
+        for (const auto &r : rows)
+            out << name << "," << field(r.name) << ","
+                << llvm::format("%.6f", std::chrono::duration<double>(r.total).count()) << ","
+                << static_cast<unsigned long long>(r.count) << "\n";
+    };
+    section("phase", phases);
+    section("pass", passes);
+}
+
 } // namespace
 
 void LoweringStats::print(llvm::raw_ostream &os) const {
@@ -216,6 +256,9 @@ void LoweringStats::print(llvm::raw_ostream &os) const {
     printSection(os, "MLIR passes (wall clock, may overlap with phases):",
                  passes_, phaseSum);
     os << "\n";
+
+    if (const char *csvPath = ::getenv("ECO_LOWERING_STATS_CSV"); csvPath && *csvPath)
+        writeCsv(os, csvPath, phases_, passes_);
 }
 
 namespace {

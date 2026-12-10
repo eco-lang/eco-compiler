@@ -25,6 +25,12 @@
 // write a begin and an end line to stderr, so that external CPU-usage samples
 // can be lined up with them. A pass run that fails writes only its begin line.
 //
+// Setting `ECO_LOWERING_STATS_CSV` to a file path makes `print` also write the
+// same totals to that file as CSV, one row per name with its full name and its
+// time in seconds, so that runs can be recorded and compared by a script
+// (local-dev/bench-history/lowering/). The printed tables cut long names and
+// mix time units, so they are not meant to be parsed.
+//
 //===----------------------------------------------------------------------===//
 #ifndef ECO_LOWERING_STATS_H
 #define ECO_LOWERING_STATS_H
@@ -106,6 +112,12 @@ public:
     // per name. Both tables take their percentages against the sum of all
     // phases, or against their own sum if no phase time was recorded. A table
     // with no entries is left out.
+    //
+    // When `ECO_LOWERING_STATS_CSV` names a file, also replaces that file
+    // with the totals as CSV: a header `section,name,seconds,calls`, then one
+    // row per name, `section` being `phase` or `pass`, phases first, each
+    // section sorted by descending time. A file that cannot be opened is
+    // reported on `os` and skipped.
     //
     // Must not be called while any thread may still be recording into this
     // object.
