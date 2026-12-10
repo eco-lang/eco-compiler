@@ -89,10 +89,12 @@ __attribute__((noinline)) void inner(Context& ctx, Seen& seen) {
     asm volatile("" ::: "memory");
 }
 
-// Reads its return address first, as captureInReturningHelper does: after captureHere's call, on arm64 it would
-// be that call's return point in middle.
+// Reads its return address from its frame record ([fp, fp + 8] on arm64 and x86-64), where the unwinder reads it,
+// not with __builtin_return_address: the Context makes this frame 4 KiB or more, so on Apple arm64 the prologue
+// calls ___chkstk_darwin, which overwrites the link register before any statement here runs.
 __attribute__((noinline)) void middle(Seen& seen) {
-    seen.middleReturn = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    void* const* frame = static_cast<void* const*>(__builtin_frame_address(0));
+    seen.middleReturn = reinterpret_cast<uintptr_t>(frame[1]);
     Context ctx{NoCapture{}};
     captureHere(ctx);
     inner(ctx, seen);
