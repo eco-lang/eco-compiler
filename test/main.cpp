@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/resource.h>
 #endif
 #include "Allocator.hpp"
@@ -850,6 +851,14 @@ int main(int argc, char* argv[]) {
     if (std::getenv("ECO_TEST_CORE_DUMPS") == nullptr) {
         struct rlimit noCore = {0, 0};
         ::setrlimit(RLIMIT_CORE, &noCore);
+    }
+    // Make stdout and stderr blocking. O_NONBLOCK belongs to the open file description, so whichever process
+    // shares the pipe set it (on linux-aot, likely a Node step earlier in `full`) leaves it set for us too. A
+    // large result written to a full non-blocking pipe then fails with EAGAIN part-way, and std::cout drops it
+    // and, until cleared, everything after (printChildResult reports that if it still happens).
+    for (int fd = 1; fd <= 2; ++fd) {
+        const int fl = ::fcntl(fd, F_GETFL);
+        if (fl >= 0 && (fl & O_NONBLOCK)) (void)::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     }
 #endif
 #if ECO_FORBID_PRIMITIVE_BOXES
