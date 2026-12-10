@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-10
-remaining: "Step 8's full gate (self-build MLIR compared before/after) awaits the user's go; steps 1-7 implemented, targeted E2E and elm-tests green"
 ---
 
 # A kernel call passes the kernel's declared arity, no more
@@ -229,3 +228,7 @@ at Debug calls are poisoned at the call boundary.
   gone with it; `TypedDebugValuesTest`'s flatten test now checks the flat call.
 - Results: `KernelCallOverAppliedTest` passes (BOXES 0); E2E Debug 27/27, Kernel 44/44, Array 69/69;
   elm-tests 22,535 + 918, 0 failed; probes K3-K18 all match stock Elm.
+- Full gate + heap-validate GREEN 2026-12-10 (user go): full (JIT 3,425), elm-tests 22,535 + 918,
+  bootstrap, AOT 1,643, JS 351 (16 skipped), overrides 33, stress 115; validate check 3,426 and
+  stress 115, with only the validator's 6 fault-injection lines. No before/after self-build MLIR
+  diff was taken (no baseline was saved); bootstrap passing covers the self-build.

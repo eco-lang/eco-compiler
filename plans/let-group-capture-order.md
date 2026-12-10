@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-10
-remaining: "the full gate, on the user's go, with the self-build MLIR compared against the pre-fix copy"
 ---
 
 # Decide a let group's capture order once, in the IR (PR #38)
@@ -85,3 +84,9 @@ and the other let-group cases), and the full gate runs when the user says so. Th
 may change: a group member's reordered captures change its `AbiCloning` instance layout, so any
 difference is checked to come from that. The diagnosis and the test case are credited to PR #38's
 author, and the PR is closed in favour of this change.
+
+## Gate (2026-12-10)
+
+Full gate + heap-validate green, run with plans/kernel-call-declared-arity.md in the same tree. The
+self-build MLIR comparison against the pre-fix copy was dropped at the user's call: by then the tree
+also held PR #49's fix and the kernel-arity change, so a diff would no longer isolate this one.
