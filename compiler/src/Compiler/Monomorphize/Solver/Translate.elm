@@ -1678,13 +1678,8 @@ translateIndirectCallBody region func args callCanType s0 =
                                                 indirectCallFallback region monoFunc monoArgs (List.length args) callCanType (bumpKernelDeclineEmission home name monoArgs resultMonoType s5)
 
                                             else
-                                                ( Mono.MonoCall region
-                                                    (Mono.MonoVarKernel region kernelPrefix home name funcMonoType)
-                                                    monoArgs
-                                                    resultMonoType
-                                                    Mono.defaultCallInfo
-                                                , bumpDevirtKernel s5
-                                                )
+                                                -- `kernelDevirtShapeOk` passed only the registered arity, so this never splits.
+                                                kernelCallAtDeclaredArity region region kernelPrefix home name (TOpt.typeOf func) funcMonoType monoArgs resultMonoType (bumpDevirtKernel s5)
 
                         ( Nothing, s3 ) ->
                             indirectCallFallback region monoFunc monoArgs (List.length args) callCanType s3
@@ -2872,13 +2867,185 @@ translateKernelCall region funcRegion kernelPrefix home name kernelId funcCanTyp
                 ( monoArgs, s2 ) ->
                     case callResultType (List.length args) funcMonoType callCanType s2 of
                         ( resultMonoType, s3 ) ->
-                            ( Mono.MonoCall region
-                                (Mono.MonoVarKernel funcRegion kernelPrefix home name funcMonoType)
-                                monoArgs
-                                resultMonoType
-                                Mono.defaultCallInfo
-                            , s3
+                            kernelCallAtDeclaredArity region funcRegion kernelPrefix home name funcCanType funcMonoType monoArgs resultMonoType s3
+
+
+{-| Builds the call of a kernel to `monoArgs` under MONO_037, given the kernel's
+type at the call (`funcMonoType`, derived from the reference's type
+`funcCanType`) and the call's result type.
+
+A kernel takes its declared arity `k` of arguments (`LssInfer.kernelDeclaredArity`).
+When the use makes the kernel's result variable a function, its type has more
+parameters than that (`Debug.log : String -> a -> a` at `a = String -> String`
+has three): the type is cut after the `k`th (`cutKernelType`). A call with more
+than `k` arguments becomes the kernel's call of the first `k`, whose result is
+applied to the rest by an outer call. Elm evaluates every argument before the
+call, so when an argument past `k` may log or crash, every argument that may is
+bound to a local first, in order (`bindKernelArgs`); otherwise the kernel would
+run before them. A kernel whose declared arity is not known is called as it is.
+
+-}
+kernelCallAtDeclaredArity : A.Region -> A.Region -> Name -> Name -> Name -> Can.Type TypeIds.MVarId -> Mono.MonoType -> List Mono.MonoExpr -> Mono.MonoType -> Step Mono.MonoExpr
+kernelCallAtDeclaredArity region funcRegion kernelPrefix home name funcCanType funcMonoType monoArgs resultMonoType s0 =
+    case LssInfer.kernelDeclaredArity ( kernelPrefix, home, name ) s0 of
+        Just k ->
+            case cutKernelType k funcMonoType s0 of
+                ( kernelType, s1 ) ->
+                    if List.length monoArgs <= k then
+                        ( Mono.MonoCall region (Mono.MonoVarKernel funcRegion kernelPrefix home name kernelType) monoArgs resultMonoType Mono.defaultCallInfo, s1 )
+
+                    else
+                        case callResultType k funcMonoType (dropCanArrows k funcCanType) s1 of
+                            ( innerResultType, s2 ) ->
+                                case bindKernelArgs k monoArgs s2 of
+                                    ( ( bindings, boundArgs ), s3 ) ->
+                                        let
+                                            inner =
+                                                Mono.MonoCall region
+                                                    (Mono.MonoVarKernel funcRegion kernelPrefix home name kernelType)
+                                                    (List.take k boundArgs)
+                                                    innerResultType
+                                                    Mono.defaultCallInfo
+
+                                            outer =
+                                                Mono.MonoCall region inner (List.drop k boundArgs) resultMonoType Mono.defaultCallInfo
+                                        in
+                                        ( List.foldr (\( n, e ) body -> Mono.MonoLet (Mono.MonoDef n e) body resultMonoType) outer bindings
+                                        , s3
+                                        )
+
+        Nothing ->
+            ( Mono.MonoCall region (Mono.MonoVarKernel funcRegion kernelPrefix home name funcMonoType) monoArgs resultMonoType Mono.defaultCallInfo, s0 )
+
+
+{-| Returns a kernel's type cut to its declared arity `k` (MONO_037): when the
+type has more than `k` parameters over all its stages, what follows the `k`th is
+replaced by a fresh `CEcoValue` variable. That part is a function the kernel
+returns, and a function crosses the ABI boxed either way (REP_ABI_001). A type
+with `k` parameters or fewer, or `k` below 1, is returned as it is.
+-}
+cutKernelType : Int -> Mono.MonoType -> Step Mono.MonoType
+cutKernelType k monoType s =
+    if k < 1 || List.length (Tuple.first (Mono.decomposeFunctionType monoType)) <= k then
+        ( monoType, s )
+
+    else
+        ( cutAfter k (Mono.MVar s.nextMVarId Mono.CEcoValue) monoType
+        , { s | nextMVarId = Id.succ s.nextMVarId }
+        )
+
+
+{-| Returns `monoType` with everything after its `k`th parameter, counted over
+its stages, replaced by `tail`.
+-}
+cutAfter : Int -> Mono.MonoType -> Mono.MonoType -> Mono.MonoType
+cutAfter k tail monoType =
+    if k <= 0 then
+        tail
+
+    else
+        case monoType of
+            Mono.MFunction anno args result ->
+                let
+                    params =
+                        List.map Hash.value args
+                in
+                if k >= List.length params then
+                    Mono.mFunction anno params (cutAfter (k - List.length params) tail (Hash.value result))
+
+                else
+                    Mono.mFunction anno (List.take k params) tail
+
+            _ ->
+                monoType
+
+
+{-| Returns a canonical function type with its first `k` arrows removed,
+aliases followed.
+-}
+dropCanArrows : Int -> Can.Type TypeIds.MVarId -> Can.Type TypeIds.MVarId
+dropCanArrows k tipe =
+    if k <= 0 then
+        tipe
+
+    else
+        case tipe of
+            Can.TLambda _ _ to ->
+                dropCanArrows (k - 1) to
+
+            Can.TAlias _ _ _ (Can.Filled real) ->
+                dropCanArrows k real
+
+            Can.TAlias _ _ _ (Can.Holey real) ->
+                dropCanArrows k real
+
+            _ ->
+                tipe
+
+
+{-| Returns the arguments of a kernel call split after its `k`th, each that
+may log or crash (`mayHaveEffect`) replaced by a local bound to it, with the
+bindings in argument order, when one past the `k`th may; otherwise no bindings
+and the arguments as they are.
+-}
+bindKernelArgs : Int -> List Mono.MonoExpr -> Step ( List ( Name, Mono.MonoExpr ), List Mono.MonoExpr )
+bindKernelArgs k monoArgs s0 =
+    if List.any mayHaveEffect (List.drop k monoArgs) then
+        let
+            ( revBindings, revArgs, s1 ) =
+                List.foldl
+                    (\arg ( bs, as_, s ) ->
+                        if mayHaveEffect arg then
+                            let
+                                local =
+                                    "$ka" ++ String.fromInt s.kernelArgCounter
+                            in
+                            ( ( local, arg ) :: bs
+                            , Mono.MonoVarLocal local (Mono.typeOf arg) :: as_
+                            , { s | kernelArgCounter = s.kernelArgCounter + 1 }
                             )
+
+                        else
+                            ( bs, arg :: as_, s )
+                    )
+                    ( [], [], s0 )
+                    monoArgs
+        in
+        ( ( List.reverse revBindings, List.reverse revArgs ), s1 )
+
+    else
+        ( ( [], monoArgs ), s0 )
+
+
+{-| Whether evaluating an expression could log or crash: anything but a
+literal, a reference, an accessor, a closure or the unit value.
+-}
+mayHaveEffect : Mono.MonoExpr -> Bool
+mayHaveEffect expr =
+    case expr of
+        Mono.MonoLiteral _ _ ->
+            False
+
+        Mono.MonoVarLocal _ _ ->
+            False
+
+        Mono.MonoVarGlobal _ _ _ ->
+            False
+
+        Mono.MonoVarKernel _ _ _ _ _ ->
+            False
+
+        Mono.MonoClosure _ _ _ ->
+            False
+
+        Mono.MonoAccessorValue _ _ _ ->
+            False
+
+        Mono.MonoUnit ->
+            False
+
+        _ ->
+            True
 
 
 {-| Returns a call's result type: what remains of the callee's type after

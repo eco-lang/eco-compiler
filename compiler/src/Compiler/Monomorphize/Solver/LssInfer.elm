@@ -3,6 +3,7 @@ module Compiler.Monomorphize.Solver.LssInfer exposing
     , injectLambdaMemberQualified, injectLambdaMemberQualifiedId, injectSpineMemberId
     , injectPapSuccessors, injectPapSuccessorsFrom, papMemberKey
     , noteApplied, declaredArityOf, declaredArityOfRef, kernelAliasOf
+    , kernelAliasArities, kernelDeclaredArity
     , canTypeArrowDepth, canTypeMentionsArrow
     )
 
@@ -81,6 +82,7 @@ arrows and the arity queries.
 # Flow and queries
 
 @docs noteApplied, declaredArityOf, declaredArityOfRef, kernelAliasOf
+@docs kernelAliasArities, kernelDeclaredArity
 @docs canTypeArrowDepth, canTypeMentionsArrow
 
 -}
@@ -90,6 +92,7 @@ import Compiler.Core.Annotation as A
 import Compiler.Core.Name exposing (Name)
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.IR.Canonical as Can
+import Compiler.IR.Kernel.Abi as KernelAbiTable
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeVars as Vars
@@ -105,6 +108,7 @@ import Data.NonEmptyList as NE
 import Dict as CoreDict exposing (Dict)
 import Kv
 import Maybe.Extra as Maybe
+import System.Crash
 
 
 
@@ -2202,6 +2206,73 @@ kernelAliasOf g s =
 
         _ ->
             Nothing
+
+
+{-| Returns, for every kernel that has a kernel alias among `nodes` (a definition
+whose body is exactly the kernel, `log = Elm.Kernel.Debug.log`), each alias's
+name with the arity it declares: the arrows along the outer spine of the alias
+body's type, aliases followed (`defineBodyArity`). `kernelDeclaredArity` reads
+it.
+-}
+kernelAliasArities : List ( TOpt.Global, TOpt.Node TypeIds.MVarId ) -> Dict ( String, String, String ) (List ( String, Int ))
+kernelAliasArities nodes =
+    let
+        add g kernelPrefix home name kernelMeta acc =
+            CoreDict.update ( kernelPrefix, home, name )
+                (\old -> Just (( TOpt.toComparableGlobal g, canTypeArrowSpine kernelMeta.tipe ) :: Maybe.withDefault [] old))
+                acc
+    in
+    List.foldl
+        (\( g, node ) acc ->
+            case node of
+                TOpt.Define (TOpt.VarKernel _ kernelPrefix home name kernelMeta) _ _ ->
+                    add g kernelPrefix home name kernelMeta acc
+
+                TOpt.TrackedDefine _ (TOpt.VarKernel _ kernelPrefix home name kernelMeta) _ _ ->
+                    add g kernelPrefix home name kernelMeta acc
+
+                _ ->
+                    acc
+        )
+        CoreDict.empty
+        nodes
+
+
+{-| Returns the declared arity of a kernel, the number of arguments it takes
+(MONO_037): for a `Debug` kernel the one Elm's `Debug` API fixes
+(`Compiler.IR.Kernel.Abi.debugArity`), and for any other kernel the arity its
+kernel aliases declare (`kernelAliasArities`). A kernel with no alias gives
+`Nothing`, and its reference's type stands for its arity. Aliases that declare
+different arities make this crash, naming them, when the arity is asked for.
+-}
+kernelDeclaredArity : ( Name, Name, Name ) -> Engine.S -> Maybe Int
+kernelDeclaredArity (( kernelPrefix, home, name ) as kernelId) s =
+    if home == "Debug" then
+        KernelAbiTable.debugArity name
+
+    else
+        case CoreDict.get kernelId s.env.kernelAliasArities of
+            Nothing ->
+                Nothing
+
+            Just [] ->
+                Nothing
+
+            Just ((( _, arity ) :: _) as aliases) ->
+                if List.all (\( _, a ) -> a == arity) aliases then
+                    Just arity
+
+                else
+                    System.Crash.crash
+                        ("MONO_037: the aliases of kernel "
+                            ++ kernelPrefix
+                            ++ "."
+                            ++ home
+                            ++ "."
+                            ++ name
+                            ++ " declare different arities: "
+                            ++ String.join ", " (List.map (\( g, a ) -> g ++ " " ++ String.fromInt a) aliases)
+                        )
 
 
 {-| Walks a reference to a named function value whose type is `meta.tipe`: when

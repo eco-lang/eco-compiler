@@ -5153,7 +5153,8 @@ context.
 It is not inlined when the current node's inline budget is spent, `specId` is
 not a candidate, an exact-only candidate gets fewer arguments than it has
 parameters, or a callee with no parameters whose value is a bare kernel
-reference is called with a function-typed result. A call with fewer arguments
+reference is called with a function-typed result or with more arguments than
+the kernel's type has parameters (MONO_037). A call with fewer arguments
 than parameters is also declined when `preserveSets` is on, or when the
 residual closure would exceed `HeapLimits.maxStageArity`.
 
@@ -5208,6 +5209,17 @@ tryInlineCall callRegion ctx specId args resultType =
                                 _ ->
                                     False
 
+                        -- MONO_037: a kernel takes no more arguments than its type has parameters, which for an
+                        -- alias's body is its declared arity; the rest are applied to its result by the alias's
+                        -- spec, as without inlining.
+                        overAppliesKernel =
+                            case body of
+                                MonoVarKernel _ _ _ _ kernelType ->
+                                    numArgs > flatArrowArity kernelType
+
+                                _ ->
+                                    False
+
                         resultIsFunctionType =
                             case resultType of
                                 Mono.MFunction _ _ _ ->
@@ -5216,7 +5228,7 @@ tryInlineCall callRegion ctx specId args resultType =
                                 _ ->
                                     False
                     in
-                    if bodyIsKernelRef && resultIsFunctionType then
+                    if (bodyIsKernelRef && resultIsFunctionType) || overAppliesKernel then
                         ( Nothing, ctx )
 
                     else

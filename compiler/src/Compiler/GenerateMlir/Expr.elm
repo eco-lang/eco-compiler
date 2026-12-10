@@ -1860,6 +1860,27 @@ generateResultOnlyKernelCall ctx func args =
             crash "GenerateMlir.Expr.generateResultOnlyKernelCall: not a kernel"
 
 
+{-| Crashes for a kernel call with more arguments than the kernel's type has
+parameters, which MONO_037 rules out: the extra arguments would be dropped or
+passed to a C++ function that ignores them.
+-}
+kernelOverApplied : String -> String -> Int -> Int -> Ctx.Context -> a
+kernelOverApplied home name argCount paramCount ctx =
+    crash
+        ("MONO_037: kernel "
+            ++ home
+            ++ "."
+            ++ name
+            ++ " called with "
+            ++ String.fromInt argCount
+            ++ " arguments, but its type has "
+            ++ String.fromInt paramCount
+            ++ " parameters [in "
+            ++ ctx.currentFuncName
+            ++ "]"
+        )
+
+
 {-| Returns whether a call is `Debug.log label value` with both arguments. It
 logs at once, as Elm does, even when `value` is a function, so it is generated
 as a saturated kernel call and not as a partial application of the kernel's
@@ -2608,8 +2629,16 @@ generateFlattenedPartialApplication ctx func args resultType =
                 Mono.MonoVarGlobal _ specId _ ->
                     List.length (Ctx.signatureOf specId ctx).paramTypes
 
-                Mono.MonoVarKernel _ _ _ _ kernelType ->
-                    List.length (Ctx.kernelFuncSignatureFromType kernelType).paramTypes
+                Mono.MonoVarKernel _ _ home name kernelType ->
+                    let
+                        params =
+                            List.length (Ctx.kernelFuncSignatureFromType kernelType).paramTypes
+                    in
+                    if List.length args > params then
+                        kernelOverApplied home name (List.length args) params ctx
+
+                    else
+                        params
 
                 _ ->
                     Types.countTotalArity (Mono.typeOf func)
@@ -4209,7 +4238,11 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
 
                                         keyArgs : List Mono.MonoType
                                         keyArgs =
-                                            KernelAbi.callInstanceArgTypes key0 argTypes
+                                            if List.length argTypes > List.length elmSig.paramTypes then
+                                                kernelOverApplied home name (List.length argTypes) (List.length elmSig.paramTypes) ctx
+
+                                            else
+                                                KernelAbi.callInstanceArgTypes key0 argTypes
 
                                         ( boxOps, argVarPairs, ctx1b ) =
                                             boxToMatchSignatureTyped ctx1 argsWithTypes keyArgs

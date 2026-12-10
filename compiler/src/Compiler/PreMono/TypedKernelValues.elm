@@ -564,8 +564,10 @@ kernelRef ctx expr =
                 candidate (List.length (Tuple.first (spine meta.tipe))) meta.tipe meta (TOpt.VarKernel region prefix home name)
 
         TOpt.VarDebug region "todo" home unused meta ->
-            -- `Debug.todo : String -> a`: its result is a bare variable.
-            if List.length (Tuple.first (spine meta.tipe)) == 1 then
+            -- `Debug.todo : String -> a`: its result is a bare variable, which may be a function at the
+            -- use (`h : String -> Int -> Int; h = Debug.todo`); the kernel still takes one argument
+            -- (MONO_037), and the rest of the type is the lambda's result.
+            if List.length (Tuple.first (spine meta.tipe)) >= 1 then
                 Just { arity = 1, meta = meta, rebuild = TOpt.VarDebug region "todo" home unused }
 
             else
@@ -647,7 +649,7 @@ valueLambda ctx ref original =
             Fresh.freshenArrows ctx.state ref.meta.tipe
 
         ( paramTypes, resultType ) =
-            spine useType
+            spineTo ref.arity useType
     in
     if List.length paramTypes /= ref.arity then
         ( original, ctx )
@@ -679,7 +681,7 @@ partialLambda ctx region ref args callMeta =
             Fresh.freshenArrows ctx.state ref.meta.tipe
 
         ( paramTypes, resultType ) =
-            spine useType
+            spineTo ref.arity useType
 
         supplied =
             List.length args
@@ -804,6 +806,28 @@ spine tipe =
 
         _ ->
             ( [], tipe )
+
+
+{-| Does what `spine` does, but stops after `n` arguments: the type left is the
+result. A kernel's arity is the one it declares (MONO_037), which is less than
+the reference's spine when the use makes its result variable a function.
+-}
+spineTo : Int -> Can.Type TypeIds.MVarId -> ( List (Can.Type TypeIds.MVarId), Can.Type TypeIds.MVarId )
+spineTo n tipe =
+    if n <= 0 then
+        ( [], tipe )
+
+    else
+        case tipe of
+            Can.TLambda _ a b ->
+                let
+                    ( rest, result ) =
+                        spineTo (n - 1) b
+                in
+                ( a :: rest, result )
+
+            _ ->
+                ( [], tipe )
 
 
 freshBinders : Ctx -> List (Can.Type TypeIds.MVarId) -> ( List ( Name, Can.Type TypeIds.MVarId ), Ctx )

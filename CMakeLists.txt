@@ -1612,6 +1612,8 @@ add_custom_target(check
     COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-ctor-tags.sh ${CMAKE_SOURCE_DIR}
     # Every GC external root scanner is registered with a name.
     COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/check-scanner-names.py ${CMAKE_SOURCE_DIR}
+    # Every alias of a kernel declares one arity, and Abi.debugArity agrees with elm/core (MONO_037).
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-alias-arity.py ${CMAKE_SOURCE_DIR}
     # Kernel source rules (plans/kernel-lib-bug-fixes.md): every eco-kernel export under ECO_KERNEL_GUARD,
     # no throwing std::filesystem overloads, no C bool at the kernel ABI (REP_ABI_001), no dead null test
     # after Allocator::resolve, the ECO_KLOG copies agree, no weak RNG in WebSocket, no strerror on the
@@ -1733,6 +1735,8 @@ add_custom_target(full
     COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-ctor-tags.sh ${CMAKE_SOURCE_DIR}
     # Every GC external root scanner is registered with a name.
     COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/check-scanner-names.py ${CMAKE_SOURCE_DIR}
+    # Every alias of a kernel declares one arity, and Abi.debugArity agrees with elm/core (MONO_037).
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-alias-arity.py ${CMAKE_SOURCE_DIR}
     # Kernel source rules (plans/kernel-lib-bug-fixes.md): every eco-kernel export under ECO_KERNEL_GUARD,
     # no throwing std::filesystem overloads, no C bool at the kernel ABI (REP_ABI_001), no dead null test
     # after Allocator::resolve, the ECO_KLOG copies agree, no weak RNG in WebSocket, no strerror on the

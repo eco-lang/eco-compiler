@@ -17,8 +17,9 @@ monomorphization: a function whose body is a saturated call.
 
 The rules, applied bottom-up in every expression of every node:
 
-  - `Debug.log label` applied to one more argument (`(Debug.log label) x`) is
-    flattened into the saturated call `Debug.log label x`;
+  - `Debug.log label` applied to more arguments (`(Debug.log label) x more…`) is
+    flattened into the one call `Debug.log label x more…`, which `Translate`
+    splits after `x` when there is more (MONO_037);
   - `Debug.toString` not in call position becomes `\_dbgN -> Debug.toString _dbgN`;
   - `Debug.log` not in call position becomes
     `\_dbgN _dbgM -> Debug.log _dbgN _dbgM`;
@@ -352,24 +353,16 @@ rewriteCall ctx region func args meta =
                     ( TOpt.Call region func args meta, ctx )
 
 
-{-| `Debug.log label x` from `(Debug.log label) x`, applied to the arguments
-`more` past `x` if any.
+{-| `Debug.log label x more…` from `(Debug.log label) x more…`: one flat call.
+A call with arguments past `x` is left whole for `Translate` to split at
+`Debug.log`'s declared arity (MONO_037), which evaluates every argument before
+the call, as Elm does.
 -}
 flatten : Ctx -> A.Region -> TOpt.Expr TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 flatten ctx region dbg label x more meta =
-    let
-        ctx1 =
-            bump (\m -> { m | flattened = m.flattened + 1 }) ctx
-    in
-    if List.isEmpty more then
-        ( TOpt.Call region dbg [ label, x ] meta, ctx1 )
-
-    else
-        let
-            ( innerType, state1 ) =
-                Fresh.freshenArrows ctx1.state (TOpt.typeOf x)
-        in
-        ( TOpt.Call region (TOpt.Call region dbg [ label, x ] (plainMeta innerType)) more meta, { ctx1 | state = state1 } )
+    ( TOpt.Call region dbg (label :: x :: more) meta
+    , bump (\m -> { m | flattened = m.flattened + 1 }) ctx
+    )
 
 
 {-| A reference to `Debug.toString` or `Debug.log`, in either form, with its

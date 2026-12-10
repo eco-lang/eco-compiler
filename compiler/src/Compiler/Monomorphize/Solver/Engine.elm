@@ -2015,6 +2015,7 @@ type alias Env =
     , stampArrowsUnstampedInPartial : Int
     , limits : Config.SpecLimits
     , lambdaFreeLocals : Array (Maybe (List String))
+    , kernelAliasArities : Dict ( String, String, String ) (List ( String, Int )) -- kernel -> (alias, its declared arity) per kernel alias (MONO_037)
     }
 
 
@@ -2050,6 +2051,7 @@ type alias S =
     , registry : Mono.SpecializationRegistry
     , ports : List Mono.PortRegistration
     , lambdaCounter : Int
+    , kernelArgCounter : Int -- names the locals an over-applied kernel call's arguments are bound to (MONO_037)
     , superTable : Dict Int Vars.SuperType
     , nextMVarId : TypeIds.MVarId
     , lssSignatures : Array (Maybe LssSignature) -- by global id

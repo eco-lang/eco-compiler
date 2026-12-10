@@ -1,5 +1,6 @@
 module Compiler.IR.Kernel.Abi exposing
     ( suffixSelectingKernels, boxedAbiKernels, alwaysPolymorphicModules, comparePair
+    , debugArity
     , hasAnyFreeVar
     )
 
@@ -18,6 +19,11 @@ be forwarded.
 # Kernel Tables
 
 @docs suffixSelectingKernels, boxedAbiKernels, alwaysPolymorphicModules, comparePair
+
+
+# Kernel Arity
+
+@docs debugArity
 
 
 # Type Variables
@@ -120,6 +126,29 @@ type has no type variable. The one member is `Debug`.
 alwaysPolymorphicModules : EverySet (List String) String
 alwaysPolymorphicModules =
     EverySet.fromList List.singleton [ "Debug" ]
+
+
+{-| Returns the declared arity of the `Debug` kernel `name`: 2 for `log`, 1 for
+`toString` and `todo`, and `Nothing` for any other name. These are fixed by
+Elm's `Debug` API, the only functions a `VarDebug` can name. A kernel's
+declared arity is the number of arguments it takes (MONO_037), which is fewer
+than its type's arrows when a use makes its result variable a function
+(`Debug.log "fn" String.reverse` is a function).
+-}
+debugArity : String -> Maybe Int
+debugArity name =
+    case name of
+        "log" ->
+            Just 2
+
+        "toString" ->
+            Just 1
+
+        "todo" ->
+            Just 1
+
+        _ ->
+            Nothing
 
 
 {-| Returns the key under which a `( home, name )` pair is stored in an

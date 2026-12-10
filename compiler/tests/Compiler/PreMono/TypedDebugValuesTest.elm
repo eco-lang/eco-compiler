@@ -18,9 +18,9 @@ and `DebugValueContextTest` cover `VarDebug`.
     rewrite, with two `Debug.toString` values, and with a partial `Debug.log`
     beside a `Debug.toString` value: every lambda the pass builds has its own
     lambda id and arrow ids;
-  - `(Debug.log "f") (\n -> n) 2`, flattened into `Debug.log "f" (\n -> n)`
-    applied to `2`: the new inner call's type has arrow ids of its own, not
-    the logged function's;
+  - `(Debug.log "f") (\n -> n) 2`, flattened into the one call
+    `Debug.log "f" (\n -> n) 2`, which Translate splits (MONO_037): the pass
+    builds no node, and every arrow id is still the source's own;
   - compiled to MLIR, under the solver engine and the substitution engine, a
     value use of `Debug.toString` reaches only the typed symbol
     `Elm_Kernel_Debug_toString_typed`, never the untyped
@@ -124,7 +124,7 @@ suite =
                             , \_ -> Fresh.assertMinted graph |> Expect.equal (Ok ())
                             ]
                             ()
-        , test "a flattened Debug.log of a function applied further gets arrow ids of its own" <|
+        , test "a flattened Debug.log of a function applied further keeps distinct arrow ids" <|
             \_ ->
                 let
                     logThenApply =

@@ -3534,6 +3534,7 @@ initState lssConfig limits currentModule nodes annotations globalTypeEnv mvarSta
     , registry = Registry.emptyRegistry
     , ports = []
     , lambdaCounter = 0
+    , kernelArgCounter = 0
     , superTable = mvarState.superVars
     , nextMVarId = mvarState.nextId
     , globalIds = seeded.globalIds
@@ -3576,6 +3577,7 @@ initState lssConfig limits currentModule nodes annotations globalTypeEnv mvarSta
 
             else
                 Array.empty
+        , kernelAliasArities = LssInfer.kernelAliasArities (DMap.toList nodes)
         }
     , currentGlobal = Nothing
     , store = Engine.freshStore
