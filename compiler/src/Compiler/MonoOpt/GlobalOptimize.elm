@@ -26,9 +26,13 @@ suggests.
 2.  `Compiler.MonoOpt.Staging.regroup` rewrites the types of closures in
     defines and tail functions so that each one's first stage takes exactly its
     parameters.
-3.  `Compiler.MonoOpt.AbiCloning.abiCloningPass` stamps calls whose target it
+3.  `Compiler.MonoOpt.LetGroup.orderGroupCaptures` puts the sibling captures
+    of each member of a group of mutually recursive `let` closures last, the
+    slot order `eco.papCreateGroup` builds it with (MONO_036), and then
+    `Compiler.MonoOpt.AbiCloning.abiCloningPass` stamps calls whose target it
     can prove. It comes after regrouping so that the stamps see the final
-    closure types.
+    closure types, and after the ordering so that they see the final capture
+    order.
 4.  The first-stage arities of the lambda-set members are read
     (`Compiler.MonoOpt.MemberArity.memberArities`), then the lambda-set tables
     are emptied (`Mono.clearLssTables`), keeping `lssMemberOrigins` only when
@@ -63,6 +67,7 @@ import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Compiler.MonoOpt.Borrow as Borrow
 import Compiler.MonoOpt.GenCallCensus as GenCallCensus
+import Compiler.MonoOpt.LetGroup as LetGroup
 import Compiler.MonoOpt.MemberArity as MemberArity
 import Compiler.MonoOpt.ReturnArity as MonoReturnArity
 import Compiler.MonoOpt.Staging as Staging
@@ -202,8 +207,11 @@ globalOptimizeWithStats census report stagingCensus borrowCfg graph0a =
         graph2 =
             Staging.regroup graph1
 
+        graph3 =
+            LetGroup.orderGroupCaptures graph2
+
         ( graph4Full, abiStats ) =
-            AbiCloning.abiCloningPass census report graph2
+            AbiCloning.abiCloningPass census report graph3
 
         -- Read before `clearLssTables` empties `lssMemberOrigins`.
         arities =

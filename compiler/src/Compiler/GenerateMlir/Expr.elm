@@ -3,7 +3,7 @@ module Compiler.GenerateMlir.Expr exposing
     , generateExpr, unscopedTailCallError
     , coerceResultToType
     , createDummyValue
-    , collectLetBoundNames, addPlaceholderMappings, splitMutualRecGroup
+    , collectLetBoundNames, addPlaceholderMappings
     , lambdaIdToString, paramSplitAdmissible, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
     , fastRefBaseName
     )
@@ -87,7 +87,7 @@ rebuilds the tuple after the case.
 
 # Let-binding Helpers
 
-@docs collectLetBoundNames, addPlaceholderMappings, splitMutualRecGroup
+@docs collectLetBoundNames, addPlaceholderMappings
 @docs lambdaIdToString, paramSplitAdmissible, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
 @docs fastRefBaseName
 
@@ -116,6 +116,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Closure as Closure
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as MonoTraverse
+import Compiler.MonoOpt.LetGroup as LetGroup exposing (ClosureBinding)
 import Compiler.IR.Source.StringLiteral as StringLiteral
 import Compiler.LocalOpt.Typed.DecisionTree as DT
 import Data.NonEmptyList as NE
@@ -5059,327 +5060,6 @@ addPlaceholderMappings names ctx =
         names
 
 
-{-| A let binding whose value is a closure literal, taken apart: the bound
-name, the closure's information and body, and the closure's type.
--}
-type alias ClosureBinding =
-    { name : Name.Name
-    , closureInfo : Mono.ClosureInfo
-    , lambdaBody : Mono.MonoExpr
-    , monoType : Mono.MonoType
-    }
-
-
-{-| Returns the definition as a `ClosureBinding` when it binds a closure
-literal, and `Nothing` otherwise, including for a tail-recursive definition.
--}
-classifyClosureDef : Mono.MonoDef -> Maybe ClosureBinding
-classifyClosureDef def =
-    case def of
-        Mono.MonoDef name (Mono.MonoClosure closureInfo body monoType) ->
-            Just
-                { name = name
-                , closureInfo = closureInfo
-                , lambdaBody = body
-                , monoType = monoType
-                }
-
-        _ ->
-            Nothing
-
-
-{-| Returns the names in `boundSet`, other than `selfName`, that the closure
-captures directly as a plain variable.
--}
-closureSiblingRefs :
-    Set.Set Name.Name
-    -> Name.Name
-    -> Mono.ClosureInfo
-    -> Set.Set Name.Name
-closureSiblingRefs boundSet selfName info =
-    List.foldl
-        (\( _, captureExpr, _ ) acc ->
-            case captureExpr of
-                Mono.MonoVarLocal refName _ ->
-                    if refName /= selfName && Set.member refName boundSet then
-                        Set.insert refName acc
-
-                    else
-                        acc
-
-                _ ->
-                    acc
-        )
-        Set.empty
-        info.captures
-
-
-{-| Returns the strongly connected component of `forwardGraph` that contains
-`startName`: the names reachable from it that can also reach it, moving only
-through names in `closureNames`. Both reachabilities are found by an iterative
-breadth-first search. The result always contains `startName`.
--}
-computeSCC :
-    Set.Set Name.Name
-    -> Dict.Dict Name.Name (Set.Set Name.Name)
-    -> Name.Name
-    -> Set.Set Name.Name
-computeSCC closureNames forwardGraph startName =
-    let
-        reverseGraph =
-            Dict.foldl
-                (\from tos acc ->
-                    Set.foldl
-                        (\to acc2 ->
-                            let
-                                existing =
-                                    Dict.get to acc2
-                                        |> Maybe.withDefault Set.empty
-                            in
-                            Dict.insert to (Set.insert from existing) acc2
-                        )
-                        acc
-                        tos
-                )
-                Dict.empty
-                forwardGraph
-
-        bfs graph start =
-            let
-                step visited frontier =
-                    if Set.isEmpty frontier then
-                        visited
-
-                    else
-                        let
-                            nextFrontier =
-                                Set.foldl
-                                    (\n acc ->
-                                        Dict.get n graph
-                                            |> Maybe.withDefault Set.empty
-                                            |> Set.foldl
-                                                (\next a ->
-                                                    if
-                                                        Set.member next closureNames
-                                                            && not (Set.member next visited)
-                                                    then
-                                                        Set.insert next a
-
-                                                    else
-                                                        a
-                                                )
-                                                acc
-                                    )
-                                    Set.empty
-                                    frontier
-
-                            newVisited =
-                                Set.union visited nextFrontier
-                        in
-                        step newVisited nextFrontier
-            in
-            step (Set.singleton start) (Set.singleton start)
-
-        forward =
-            bfs forwardGraph startName
-
-        backward =
-            bfs reverseGraph startName
-    in
-    Set.intersect forward backward
-
-
-{-| Finds a group of mutually recursive closures that starts at `def`: two or
-more closure bindings at the head of the let chain that capture one another.
-Returns the members in chain order with the rest of the chain rebuilt as the
-body after them.
-
-Only the run of closure bindings at the head of the chain is considered, and
-the group is the strongly connected component of their capture graph that
-contains `def`. Returns `Nothing` when `def` is not a closure binding, when
-that component has one member, or when it is not exactly the first bindings
-of the run.
-
--}
-detectMutualRecGroup :
-    Mono.MonoDef
-    -> Mono.MonoExpr
-    -> Maybe ( List ClosureBinding, Mono.MonoExpr )
-detectMutualRecGroup def body =
-    case classifyClosureDef def of
-        Nothing ->
-            Nothing
-
-        Just firstClosure ->
-            let
-                ( followingDefs, finalBody ) =
-                    splitLetChain body
-
-                ( closureWindow, tailAfterWindow ) =
-                    collectClosurePrefix (def :: followingDefs)
-
-                windowNames =
-                    closureWindow |> List.map .name
-
-                boundSet =
-                    Set.fromList windowNames
-
-                forwardGraph =
-                    List.foldl
-                        (\cb acc ->
-                            Dict.insert cb.name
-                                (closureSiblingRefs boundSet cb.name cb.closureInfo)
-                                acc
-                        )
-                        Dict.empty
-                        closureWindow
-
-                scc =
-                    computeSCC boundSet forwardGraph firstClosure.name
-
-                sccSize =
-                    Set.size scc
-            in
-            if sccSize < 2 then
-                Nothing
-
-            else
-                let
-                    windowWithIdx =
-                        List.indexedMap Tuple.pair closureWindow
-
-                    sccIndices =
-                        windowWithIdx
-                            |> List.filterMap
-                                (\( i, cb ) ->
-                                    if Set.member cb.name scc then
-                                        Just i
-
-                                    else
-                                        Nothing
-                                )
-
-                    maxIdx =
-                        List.maximum sccIndices |> Maybe.withDefault 0
-
-                    minIdx =
-                        List.minimum sccIndices |> Maybe.withDefault 0
-
-                    isContiguous =
-                        minIdx == 0 && (maxIdx - minIdx + 1 == sccSize)
-                in
-                if not isContiguous then
-                    Nothing
-
-                else
-                    let
-                        ( members, rest ) =
-                            splitAtIndex sccSize closureWindow
-
-                        restAsDefs =
-                            List.map closureBindingToDef rest
-
-                        bodyAfterGroup =
-                            rebuildLetChainFromDefs
-                                (restAsDefs ++ tailAfterWindow)
-                                finalBody
-                    in
-                    Just ( members, bodyAfterGroup )
-
-
-{-| Splits off a group of mutually recursive closures at the head of the let
-chain `def` / `body`, as `detectMutualRecGroup` finds it: returns the group
-alone, as a let chain ending in unit, and the rest of the chain. `Nothing`
-when the chain does not start with such a group.
-
-A caller that generates a chain one definition at a time (a tail loop's let
-step, `Compiler.GenerateMlir.TailRec`) uses it to generate the group's closures
-together, so that each one captures its siblings' values rather than their
-placeholders.
-
--}
-splitMutualRecGroup : Mono.MonoDef -> Mono.MonoExpr -> Maybe ( Mono.MonoExpr, Mono.MonoExpr )
-splitMutualRecGroup def body =
-    detectMutualRecGroup def body
-        |> Maybe.map
-            (\( members, restBody ) ->
-                ( rebuildLetChainFromDefs (List.map closureBindingToDef members) Mono.MonoUnit
-                , restBody
-                )
-            )
-
-
-{-| Returns the closure binding as the let definition it came from.
--}
-closureBindingToDef : ClosureBinding -> Mono.MonoDef
-closureBindingToDef cb =
-    Mono.MonoDef cb.name
-        (Mono.MonoClosure cb.closureInfo cb.lambdaBody cb.monoType)
-
-
-{-| Returns a chain of lets binding `defs` in order around `finalBody`. Every
-let is given the type of `finalBody`.
--}
-rebuildLetChainFromDefs : List Mono.MonoDef -> Mono.MonoExpr -> Mono.MonoExpr
-rebuildLetChainFromDefs defs finalBody =
-    case defs of
-        [] ->
-            finalBody
-
-        d :: rest ->
-            Mono.MonoLet d
-                (rebuildLetChainFromDefs rest finalBody)
-                (Mono.typeOf finalBody)
-
-
-{-| Splits `defs` into the run of closure bindings at its head and the
-definitions from the first other binding onwards.
--}
-collectClosurePrefix :
-    List Mono.MonoDef
-    -> ( List ClosureBinding, List Mono.MonoDef )
-collectClosurePrefix defs =
-    case defs of
-        [] ->
-            ( [], [] )
-
-        d :: rest ->
-            case classifyClosureDef d of
-                Just c ->
-                    let
-                        ( prefix, tailRest ) =
-                            collectClosurePrefix rest
-                    in
-                    ( c :: prefix, tailRest )
-
-                Nothing ->
-                    ( [], d :: rest )
-
-
-{-| Returns the first `n` elements of `xs` and the rest.
--}
-splitAtIndex : Int -> List a -> ( List a, List a )
-splitAtIndex n xs =
-    ( List.take n xs, List.drop n xs )
-
-
-{-| Returns the definitions of the chain of lets at the head of `expr`, in
-order, and the expression under the last of them.
--}
-splitLetChain : Mono.MonoExpr -> ( List Mono.MonoDef, Mono.MonoExpr )
-splitLetChain expr =
-    case expr of
-        Mono.MonoLet def body _ ->
-            let
-                ( rest, finalBody ) =
-                    splitLetChain body
-            in
-            ( def :: rest, finalBody )
-
-        _ ->
-            ( [], expr )
-
-
 {-| Generates a let and its body.
 
 At the head of a let chain (a binding not already among `currentLetSiblings`),
@@ -5412,7 +5092,7 @@ generateLet ctx def body =
                 ctx
 
         result =
-            case detectMutualRecGroup def body of
+            case LetGroup.detectMutualRecGroup def body of
                 Just ( members, restBody ) ->
                     generateLetGroup ctxScanned members restBody
 
@@ -5947,9 +5627,11 @@ group op creates all the closures together, and the captures between them are
 given as cross edges rather than as operands. Each member's capture slots
 hold its other captures first, which may be unboxed, then its captures of
 members, which are boxed; each capture of a member is a _cross edge_
-(producer, consumer, slot). Each member is created under the name of its
-`$cap` clone, defines its own placeholder, and is queued as a `PendingLambda`
-whose captures follow the same order.
+(producer, consumer, slot). That is the order of its `captures`, which
+`Compiler.MonoOpt.LetGroup.orderGroupCaptures` set before the calls to it were
+stamped, so it is checked here and not changed (MONO_036). Each member is
+created under the name of its `$cap` clone, defines its own placeholder, and
+is queued as a `PendingLambda` whose captures follow the same order.
 
 Placeholders are made for every name of the chain, including those bound
 after the group, and the body is generated with the caller's spine flag.
@@ -6000,19 +5682,10 @@ generateLetGroup ctx members body =
         buildSiblingData ( consumerIdx, member ) acc =
             let
                 closureInfo =
-                    member.closureInfo
+                    checkSiblingCapturesLast memberNameSet member
 
-                ( nonSiblingCaptures, siblingCaptures ) =
-                    List.partition
-                        (\( _, captureExpr, _ ) ->
-                            case captureExpr of
-                                Mono.MonoVarLocal refName _ ->
-                                    not (Set.member refName memberNameSet)
-
-                                _ ->
-                                    True
-                        )
-                        closureInfo.captures
+                ( siblingCaptures, nonSiblingCaptures ) =
+                    List.partition (LetGroup.isSiblingCapture memberNameSet) closureInfo.captures
 
                 ( captureOpsRev, captureVarsRev, ctxAfter ) =
                     List.foldl
@@ -6143,25 +5816,9 @@ generateLetGroup ctx members body =
                         closureInfo =
                             member.closureInfo
 
-                        -- In slot order: other captures, then members.
-                        ( nonSibCapEntries, sibCapEntries ) =
-                            List.partition
-                                (\( _, captureExpr, _ ) ->
-                                    case captureExpr of
-                                        Mono.MonoVarLocal refName _ ->
-                                            not (Set.member refName memberNameSet)
-
-                                        _ ->
-                                            True
-                                )
-                                closureInfo.captures
-
-                        toNameType ( name, captureExpr, _ ) =
-                            ( name, Mono.typeOf captureExpr )
-
+                        -- In slot order, which `checkSiblingCapturesLast` checked.
                         capturesOrdered =
-                            List.map toNameType nonSibCapEntries
-                                ++ List.map toNameType sibCapEntries
+                            List.map (\( name, captureExpr, _ ) -> ( name, Mono.typeOf captureExpr )) closureInfo.captures
                     in
                     { name = lambdaIdToString closureInfo.lambdaId
                     , captures = capturesOrdered
@@ -6206,6 +5863,24 @@ generateLetGroup ctx members body =
     , resultType = bodyResult.resultType
     , ctx = ctxOut
     }
+
+
+{-| Returns the member's closure information when its captures of `memberNames`
+come last, as `Compiler.MonoOpt.LetGroup.orderGroupCaptures` put them, and
+crashes otherwise: a pass after it changed the group (MONO_036).
+-}
+checkSiblingCapturesLast : Set.Set Name.Name -> ClosureBinding -> Mono.ClosureInfo
+checkSiblingCapturesLast memberNames member =
+    if LetGroup.siblingCapturesLast memberNames member.closureInfo.captures then
+        member.closureInfo
+
+    else
+        crash
+            ("Expr.generateLetGroup: MONO_036 let group member "
+                ++ member.name
+                ++ " captures a sibling before another value: "
+                ++ String.join ", " (List.map (\( n, _, _ ) -> n) member.closureInfo.captures)
+            )
 
 
 {-| Returns a chain of lets binding the closure `members` in order around

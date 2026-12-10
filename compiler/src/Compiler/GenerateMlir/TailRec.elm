@@ -56,6 +56,7 @@ import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.DecisionTree.Test as Test
 import Compiler.IR.Mono as Mono
 import Compiler.LocalOpt.Typed.DecisionTree as DT
+import Compiler.MonoOpt.LetGroup as LetGroup
 import Data.NonEmptyList as NE
 import Dict
 import Hash
@@ -1551,7 +1552,7 @@ siblings, as `Expr.generateLet` does, so that closures defined in the chain can
 refer to themselves and to each other. Only those names are siblings, not every
 variable in scope. The outer siblings are restored for the body. A group of
 mutually recursive closures at the head of the chain
-(`Expr.splitMutualRecGroup`) is generated as one `let` chain, as
+(`Compiler.MonoOpt.LetGroup.splitMutualRecGroup`) is generated as one `let` chain, as
 `Expr.generateLet` generates it, and the rest of the chain is then compiled as
 the step's body.
 
@@ -1597,7 +1598,7 @@ compileLetStep ctx loopSpec def body =
         ctxReady =
             { ctxWithPlaceholders | currentLetSiblings = letBoundSiblings }
     in
-    case ( def, Expr.splitMutualRecGroup def body ) of
+    case ( def, LetGroup.splitMutualRecGroup def body ) of
         ( Mono.MonoDef _ _, Just ( groupSetupExpr, restBody ) ) ->
             -- Mutually recursive closures are generated together, so that
             -- each captures its siblings' values, not their placeholders.
