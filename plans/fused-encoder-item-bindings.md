@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-10
-remaining: "the full gate, on the user's go; steps 1-4 are implemented and their tests pass"
 ---
 
 # Bind what a fused encoder looks through (PRs #27 and #54)
@@ -89,3 +88,10 @@ among them; `BytesSkipUnusedTest`'s MLIR has two `eco.span.advance` and no `eco.
 The five tests pass natively and under JavaScript, `EncodeLetNameInTwoEncodersTest` and the rest of
 `test/elm-bytes` and `test/eco-mlir` still pass, and the full gate is run when the user says so. Each
 fix is credited to its PR's author.
+
+**Done 2026-12-10.** Full gate and heap-validate green on the user's go: `full` (JIT E2E 3,422/3,422,
+JS E2E 351/351), elm-tests 22,529 + 918, bootstrap (native fixed point), AOT 1,640/1,640, kernel
+overrides 33/33, stress 115/115, `build-validate` check 3,423/3,423 and stress 115/115. Self-build
+61.68 s median against 60.64 s on 2026-12-08 (+1.7 %, at the noise line); the suite's median move
+against the morning's baseline is 0.0 %, the Bytes workloads level or faster
+(local-dev/bench-history runs `20261210-130542-fused-bindings`, `20261210-131248-fused-bindings`).
