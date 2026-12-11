@@ -1583,7 +1583,8 @@ target_link_libraries(eco-boot-native PRIVATE
 if(TARGET mimalloc-obj AND NOT ECO_STATIC_MUSL)
     target_sources(eco-boot-native PRIVATE $<TARGET_OBJECTS:mimalloc-obj>)
     target_compile_definitions(eco-boot-native PRIVATE ECO_BOOT_MIMALLOC=1)
-elseif(TARGET eco_jemalloc)
+elseif(TARGET eco_jemalloc AND NOT ECO_STATIC_MUSL)
+    # (In the static musl build eco_jemalloc exists for `eco` alone; eco-boot-native is unchanged there.)
     target_link_libraries(eco-boot-native PRIVATE
         "$<LINK_LIBRARY:WHOLE_ARCHIVE,eco_jemalloc>" pthread dl)
     target_compile_definitions(eco-boot-native PRIVATE ECO_BOOT_JEMALLOC=1)

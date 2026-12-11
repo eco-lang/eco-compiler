@@ -336,6 +336,39 @@ if(APPLE)
     endif()
 endif()
 
+# Builds jemalloc 5.3.0 from its release tarball (which ships its configure script, so no autoconf
+# is needed) as the imported static library `eco_jemalloc`, with no symbol prefix, so its
+# malloc/free/... replace libc's in an executable that links it whole-archive ahead of libc.
+# `cflags` is the C flags of the build. Used by eco-boot-native in the glibc builds and by `eco`
+# in the static musl build (benchmarks/lowering-mem-loop.md, M1).
+#   --disable-lazy-lock: jemalloc starts its background thread through
+#     dlsym(RTLD_NEXT, "pthread_create"), which finds nothing in a static binary; without lazy
+#     lock it then calls pthread_create directly, with it it aborts. Off by default on Linux; set
+#     so that stays true.
+function(eco_add_jemalloc cflags)
+    if(TARGET eco_jemalloc)
+        return()
+    endif()
+    include(ExternalProject)
+    set(_je_prefix ${CMAKE_BINARY_DIR}/_deps/jemalloc)
+    ExternalProject_Add(jemalloc_vendored
+        URL https://github.com/jemalloc/jemalloc/releases/download/5.3.0/jemalloc-5.3.0.tar.bz2
+        URL_HASH SHA256=2db82d1e7119df3e71b7640219b6dfe84789bc0537983c3b7ac4f7189aecfeaa
+        PREFIX ${_je_prefix}
+        CONFIGURE_COMMAND <SOURCE_DIR>/configure --prefix=<INSTALL_DIR> --disable-shared
+                          --disable-cxx --disable-doc --disable-stats --disable-prof
+                          --disable-lazy-lock
+                          CC=${CMAKE_C_COMPILER} "CFLAGS=${cflags}"
+        BUILD_COMMAND make -j build_lib_static
+        INSTALL_COMMAND make install_lib_static install_include
+        BUILD_BYPRODUCTS ${_je_prefix}/lib/libjemalloc.a
+    )
+    add_library(eco_jemalloc STATIC IMPORTED GLOBAL)
+    set_target_properties(eco_jemalloc PROPERTIES
+        IMPORTED_LOCATION ${_je_prefix}/lib/libjemalloc.a)
+    add_dependencies(eco_jemalloc jemalloc_vendored)
+endfunction()
+
 if(ECO_STATIC OR WIN32)
     # MUST be set BEFORE any add_subdirectory() that calls find_package on
     # these libs — otherwise the first subdir to call find_package(OpenSSL)
@@ -490,8 +523,9 @@ if(ECO_STATIC OR WIN32)
         endif()
     endif()
 
-    # mimalloc replaces musl's malloc in the static musl build: in `eco` itself and in every
-    # program it builds (plans/bundle-runtime-performance.md, B). musl's mallocng is slow and
+    # mimalloc replaces musl's malloc in the static musl build: in every program eco builds,
+    # and in `eco` itself when ECO_MUSL_ECO_ALLOCATOR is `mimalloc` (below; plans/bundle-runtime-
+    # performance.md, B). musl's mallocng is slow and
     # takes a global lock on every call once a second thread exists, which in eco is always
     # (GC helper threads); kernel paths that allocate per call (List.sort, ListOps scratch
     # vectors) spent about 28 % of their time in it. Built as mimalloc's single object file
@@ -515,6 +549,24 @@ if(ECO_STATIC OR WIN32)
         if(NOT TARGET mimalloc-obj)
             message(FATAL_ERROR "vendored mimalloc did not produce the 'mimalloc-obj' target")
         endif()
+    endif()
+
+    # `eco` itself uses jemalloc instead (benchmarks/lowering-mem-loop.md, M1): the lowering's
+    # EcoSplit workers free on other threads what the MLIR thread pool allocated, which mimalloc
+    # keeps on each page's thread-free list until the owning (idle) thread collects it, so the
+    # lowering of a large program peaked near glibc's 10.7 GiB. jemalloc returns such frees to
+    # the owning arena and purges them from a background thread. The programs eco builds keep
+    # mimalloc.o (above). `mimalloc` here restores the earlier `eco`.
+    set(ECO_MUSL_ECO_ALLOCATOR "jemalloc" CACHE STRING "eco's malloc in the static musl build: jemalloc or mimalloc")
+    set_property(CACHE ECO_MUSL_ECO_ALLOCATOR PROPERTY STRINGS jemalloc mimalloc)
+    if(ECO_STATIC_MUSL AND ECO_MUSL_ECO_ALLOCATOR STREQUAL "jemalloc")
+        # The release flags plus the musl build's no-hardening flags (an ExternalProject does
+        # not inherit add_compile_options).
+        string(JOIN " " _eco_je_musl_cflags
+               ${CMAKE_C_FLAGS_RELEASE} ${ECO_MUSL_NO_HARDENING_FLAGS})
+        eco_add_jemalloc("${_eco_je_musl_cflags}")
+    elseif(ECO_STATIC_MUSL AND NOT ECO_MUSL_ECO_ALLOCATOR STREQUAL "mimalloc")
+        message(FATAL_ERROR "ECO_MUSL_ECO_ALLOCATOR must be jemalloc or mimalloc, not '${ECO_MUSL_ECO_ALLOCATOR}'")
     endif()
 
     # LLVM libc's memcpy/memmove/memset/bcmp/memcmp replace musl's in the static musl build,
@@ -556,10 +608,10 @@ endif()
 
 # The allocator of eco-boot-native, the backend CLI of the dynamic Linux builds
 # (benchmarks/lowering-mem-loop.md, M1): `system` (glibc), `mimalloc` or `jemalloc`. The static
-# musl build always uses mimalloc (above). glibc gives each new thread its own arena and keeps
+# musl build picks `eco`'s allocator with ECO_MUSL_ECO_ALLOCATOR (above). glibc gives each new thread its own arena and keeps
 # freed memory there: the EcoSplit workers are fresh threads, so the gigabytes the MLIR pipeline
 # and the partition clones free on the MLIR thread pool stayed mapped, and the lowering of the
-# compiler peaked at 10.7 GiB with ~4.5 GiB live. Programs eco builds and `eco` are unchanged.
+# compiler peaked at 10.7 GiB with ~4.5 GiB live. Programs eco builds are unchanged.
 set(ECO_BOOT_ALLOCATOR "jemalloc" CACHE STRING "eco-boot-native's malloc: system, mimalloc or jemalloc")
 if(NOT ECO_STATIC AND NOT WIN32 AND NOT APPLE AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
     if(ECO_BOOT_ALLOCATOR STREQUAL "mimalloc")
@@ -579,25 +631,7 @@ if(NOT ECO_STATIC AND NOT WIN32 AND NOT APPLE AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
             message(FATAL_ERROR "vendored mimalloc did not produce the 'mimalloc-obj' target")
         endif()
     elseif(ECO_BOOT_ALLOCATOR STREQUAL "jemalloc")
-        # jemalloc's release tarball ships its configure script, so no autoconf is needed. Built
-        # static, with no symbol prefix, so its malloc/free/... replace glibc's in the executable.
-        include(ExternalProject)
-        set(_je_prefix ${CMAKE_BINARY_DIR}/_deps/jemalloc)
-        ExternalProject_Add(jemalloc_vendored
-            URL https://github.com/jemalloc/jemalloc/releases/download/5.3.0/jemalloc-5.3.0.tar.bz2
-            URL_HASH SHA256=2db82d1e7119df3e71b7640219b6dfe84789bc0537983c3b7ac4f7189aecfeaa
-            PREFIX ${_je_prefix}
-            CONFIGURE_COMMAND <SOURCE_DIR>/configure --prefix=<INSTALL_DIR> --disable-shared
-                              --disable-cxx --disable-doc --disable-stats --disable-prof
-                              CC=${CMAKE_C_COMPILER} "CFLAGS=-O2 -g -fPIC"
-            BUILD_COMMAND make -j build_lib_static
-            INSTALL_COMMAND make install_lib_static install_include
-            BUILD_BYPRODUCTS ${_je_prefix}/lib/libjemalloc.a
-        )
-        add_library(eco_jemalloc STATIC IMPORTED GLOBAL)
-        set_target_properties(eco_jemalloc PROPERTIES
-            IMPORTED_LOCATION ${_je_prefix}/lib/libjemalloc.a)
-        add_dependencies(eco_jemalloc jemalloc_vendored)
+        eco_add_jemalloc("-O2 -g -fPIC")
     endif()
 endif()
 
