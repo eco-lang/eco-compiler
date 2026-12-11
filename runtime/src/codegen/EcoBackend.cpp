@@ -878,14 +878,18 @@ unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
     if (numDefinedFns < kMinFnsToSplit)
         return 1;
     unsigned cores = std::max(1u, std::thread::hardware_concurrency());
-    // Auto uses every core, with no fixed cap.
-    unsigned want = (request == 0) ? cores : request;
+    // Auto makes up to 4 partitions per core: at most one per core runs at a
+    // time (EcoSplit's worker limit), so smaller partitions mean less LLVM IR
+    // live at once, at the same parallelism (benchmarks/lowering-mem-loop.md,
+    // M7: the compiler's peak fell by ~1.2 GiB with 96 partitions instead of
+    // 24 on 24 cores).
+    unsigned want = (request == 0) ? 4 * cores : request;
     // An explicit count is taken as given, but a partition never has no
-    // function to hold. Auto makes ~1 partition per 2000 functions, at least
+    // function to hold. Auto makes ~1 partition per 800 functions, at least
     // 2 once we've decided to split.
     if (request != 0)
         return std::max(1u, std::min(want, numDefinedFns));
-    unsigned bySize = std::max(2u, numDefinedFns / 2000u);
+    unsigned bySize = std::max(2u, numDefinedFns / 800u);
     return std::min(want, bySize);
 }
 

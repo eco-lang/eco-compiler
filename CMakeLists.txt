@@ -554,6 +554,53 @@ if(ECO_STATIC OR WIN32)
     endif()
 endif()
 
+# The allocator of eco-boot-native, the backend CLI of the dynamic Linux builds
+# (benchmarks/lowering-mem-loop.md, M1): `system` (glibc), `mimalloc` or `jemalloc`. The static
+# musl build always uses mimalloc (above). glibc gives each new thread its own arena and keeps
+# freed memory there: the EcoSplit workers are fresh threads, so the gigabytes the MLIR pipeline
+# and the partition clones free on the MLIR thread pool stayed mapped, and the lowering of the
+# compiler peaked at 10.7 GiB with ~4.5 GiB live. Programs eco builds and `eco` are unchanged.
+set(ECO_BOOT_ALLOCATOR "jemalloc" CACHE STRING "eco-boot-native's malloc: system, mimalloc or jemalloc")
+if(NOT ECO_STATIC AND NOT WIN32 AND NOT APPLE AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
+    if(ECO_BOOT_ALLOCATOR STREQUAL "mimalloc")
+        include(FetchContent)
+        set(MI_OVERRIDE       ON  CACHE BOOL "" FORCE)
+        set(MI_BUILD_OBJECT   ON  CACHE BOOL "" FORCE)
+        set(MI_BUILD_SHARED   OFF CACHE BOOL "" FORCE)
+        set(MI_BUILD_STATIC   OFF CACHE BOOL "" FORCE)
+        set(MI_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(mimalloc_vendored
+            GIT_REPOSITORY https://github.com/microsoft/mimalloc.git
+            GIT_TAG v2.5.2
+            GIT_SHALLOW TRUE
+        )
+        FetchContent_MakeAvailable(mimalloc_vendored)
+        if(NOT TARGET mimalloc-obj)
+            message(FATAL_ERROR "vendored mimalloc did not produce the 'mimalloc-obj' target")
+        endif()
+    elseif(ECO_BOOT_ALLOCATOR STREQUAL "jemalloc")
+        # jemalloc's release tarball ships its configure script, so no autoconf is needed. Built
+        # static, with no symbol prefix, so its malloc/free/... replace glibc's in the executable.
+        include(ExternalProject)
+        set(_je_prefix ${CMAKE_BINARY_DIR}/_deps/jemalloc)
+        ExternalProject_Add(jemalloc_vendored
+            URL https://github.com/jemalloc/jemalloc/releases/download/5.3.0/jemalloc-5.3.0.tar.bz2
+            URL_HASH SHA256=2db82d1e7119df3e71b7640219b6dfe84789bc0537983c3b7ac4f7189aecfeaa
+            PREFIX ${_je_prefix}
+            CONFIGURE_COMMAND <SOURCE_DIR>/configure --prefix=<INSTALL_DIR> --disable-shared
+                              --disable-cxx --disable-doc --disable-stats --disable-prof
+                              CC=${CMAKE_C_COMPILER} "CFLAGS=-O2 -g -fPIC"
+            BUILD_COMMAND make -j build_lib_static
+            INSTALL_COMMAND make install_lib_static install_include
+            BUILD_BYPRODUCTS ${_je_prefix}/lib/libjemalloc.a
+        )
+        add_library(eco_jemalloc STATIC IMPORTED GLOBAL)
+        set_target_properties(eco_jemalloc PROPERTIES
+            IMPORTED_LOCATION ${_je_prefix}/lib/libjemalloc.a)
+        add_dependencies(eco_jemalloc jemalloc_vendored)
+    endif()
+endif()
+
 # Stage D archive-only mode: the test tree (needs rapidcheck) and the
 # compiler (hard-requires node + pnpm at configure time,
 # compiler/CMakeLists.txt) are all gated off — the Debian glibc-runtime

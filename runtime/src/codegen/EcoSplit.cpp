@@ -11,6 +11,7 @@
 //
 //===----------------------------------------------------------------------===//
 #include "EcoSplit.h"
+#include "EcoDialect.h"
 #include "LoweringStats.h"
 
 #include "Passes/EcoCapHoistCore.h"
@@ -21,13 +22,17 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Threading.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Export.h"
+#include "mlir/Target/LLVMIR/LLVMTranslationInterface.h"
+#include "mlir/Target/LLVMIR/ModuleTranslation.h"
 
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
@@ -36,7 +41,9 @@
 #include <algorithm>
 #include <atomic>
 #include <fstream>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <chrono>
 #include <cstdlib>
 #include <queue>
@@ -157,6 +164,153 @@ void dropPassthrough(Operation *op, StringRef key) {
 
 // The clock the split's timings use.
 using Clock = std::chrono::steady_clock;
+// How many partition workers may run at once (benchmarks/lowering-mem-loop.md,
+// M7): `ECO_SPLIT_MAX_WORKERS`, or one per core by default; 0 means no limit.
+// Each running worker holds its partition's LLVM module, so with more
+// partitions than cores (choosePartitionCountForCount) the limit bounds the
+// peak without losing parallelism. Workers are admitted in partition order,
+// and LPT gives the lowest partitions the costliest functions, so the longest
+// ones start first.
+unsigned maxConcurrentWorkers() {
+    if (const char *e = ::getenv("ECO_SPLIT_MAX_WORKERS"))
+        return (unsigned)strtoul(e, nullptr, 10);
+    return std::max(1u, std::thread::hardware_concurrency());
+}
+
+/**
+ * Admits partition workers in index order, at most `limit` at a time.
+ */
+class WorkerGate {
+public:
+    explicit WorkerGate(unsigned limit) : limit(limit) {}
+    // Blocks until it is partition `i`'s turn and a slot is free.
+    void enter(unsigned i) {
+        if (!limit)
+            return;
+        std::unique_lock<std::mutex> l(m);
+        cv.wait(l, [&] { return next == i && running < limit; });
+        ++next;
+        ++running;
+        cv.notify_all();
+    }
+    // Frees the slot taken by `enter`.
+    void leave() {
+        if (!limit)
+            return;
+        std::lock_guard<std::mutex> l(m);
+        --running;
+        cv.notify_all();
+    }
+
+private:
+    const unsigned limit;
+    std::mutex m;
+    std::condition_variable cv;
+    unsigned next = 0, running = 0;
+};
+
+// Compact calls (benchmarks/lowering-mem-loop.md, M8). An `llvm.call` carries
+// 320 bytes of properties, room for every optional call attribute, and the
+// compiler's module holds 1.4 million calls, most of them plain calls to
+// marker and runtime declarations (`__eco_resolve_fwd`, `__eco_hptr_to_slot`,
+// ...). Before the split, each such call becomes an unregistered
+// `eco.mcall` op holding just its operands, results and a `callee`
+// attribute; partition translation turns it back into the same call.
+constexpr llvm::StringLiteral kCompactCall = "eco.mcall";
+
+// Returns whether `c` is a direct call with nothing but default properties,
+// so that `builder.CreateCall(callee, operands)` translates it exactly.
+bool isPlainCall(LLVM::CallOp c) {
+    if (!c.getCalleeAttr() || !c->getDiscardableAttrDictionary().empty() ||
+        !c.getOpBundleOperands().empty() || c.getOpBundleTags())
+        return false;
+    NamedAttrList inherent;
+    c->getName().populateInherentAttrs(c, inherent);
+    for (NamedAttribute na : inherent) {
+        StringRef k = na.getName().getValue();
+        if (k == "callee" || k == "operandSegmentSizes")
+            continue;
+        if (k == "op_bundle_sizes")
+            if (auto a = dyn_cast<DenseI32ArrayAttr>(na.getValue());
+                a && a.empty())
+                continue;
+        if (k == "CConv" && c.getCConv() == LLVM::cconv::CConv::C)
+            continue;
+        if (k == "TailCallKind" &&
+            c.getTailCallKind() == LLVM::tailcallkind::TailCallKind::None)
+            continue;
+        if (k == "fastmathFlags" &&
+            c.getFastmathFlags() == LLVM::FastmathFlags::none)
+            continue;
+        return false;
+    }
+    return true;
+}
+
+// Replaces every plain call (`isPlainCall`) to a function `module` only
+// declares with an `eco.mcall`. Calls to defined functions stay
+// `llvm.call`, which the symbol graph reads as call edges.
+void compactCalls(ModuleOp module) {
+    MLIRContext *ctx = module.getContext();
+    llvm::DenseSet<StringAttr> decls;
+    std::vector<LLVM::LLVMFuncOp> defs;
+    for (auto f : module.getOps<LLVM::LLVMFuncOp>()) {
+        if (f.isExternal())
+            decls.insert(f.getSymNameAttr());
+        else
+            defs.push_back(f);
+    }
+    OperationName name(kCompactCall, ctx);
+    StringAttr calleeKey = StringAttr::get(ctx, "callee");
+    eco::forEachChunk(ctx, defs.size(), [&](size_t lo, size_t hi) {
+        std::vector<LLVM::CallOp> calls;
+        for (size_t k = lo; k < hi; ++k) {
+            calls.clear();
+            defs[k].walk([&](LLVM::CallOp c) {
+                if (c.getCalleeAttr() &&
+                    decls.contains(c.getCalleeAttr().getAttr()) &&
+                    isPlainCall(c))
+                    calls.push_back(c);
+            });
+            for (LLVM::CallOp c : calls) {
+                OperationState st(c.getLoc(), name);
+                st.addOperands(c->getOperands());
+                st.addTypes(c->getResultTypes());
+                st.addAttribute(calleeKey, c.getCalleeAttr());
+                OpBuilder b(c);
+                Operation *n = b.create(st);
+                c->replaceAllUsesWith(n->getResults());
+                c->erase();
+            }
+        }
+    });
+}
+
+/**
+ * Translates `eco.mcall` (see `compactCalls`) as the plain `llvm.call` it
+ * replaced.
+ */
+struct CompactCallTranslation : public LLVMTranslationDialectInterface {
+    using LLVMTranslationDialectInterface::LLVMTranslationDialectInterface;
+
+    LogicalResult
+    convertOperation(Operation *op, llvm::IRBuilderBase &builder,
+                     LLVM::ModuleTranslation &mt) const final {
+        if (op->getName().getStringRef() != kCompactCall)
+            return failure();
+        auto callee = op->getAttrOfType<FlatSymbolRefAttr>("callee");
+        llvm::Function *fn = callee ? mt.lookupFunction(callee.getValue())
+                                    : nullptr;
+        if (!fn)
+            return op->emitError("eco.mcall: no function ") << callee;
+        SmallVector<llvm::Value *> args = mt.lookupValues(op->getOperands());
+        llvm::CallInst *call = builder.CreateCall(fn, args);
+        if (op->getNumResults() == 1)
+            mt.mapValue(op->getResult(0), call);
+        return success();
+    }
+};
+
 // Returns the seconds elapsed since `t`.
 double secs(Clock::time_point t) {
     return std::chrono::duration<double>(Clock::now() - t).count();
@@ -208,12 +362,27 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
     });
 
     // Ownership: LPT over functions (cost desc, then name), deterministic.
+    // A function above a tenth of the average partition load counts as a
+    // whole partition's worth (benchmarks/lowering-mem-loop.md, M7): code
+    // generation grows faster than linearly in function size, and the
+    // compiler's two largest functions (~35k ops) made their partitions finish
+    // up to 17 s after the rest. `ECO_SPLIT_SOLO_BIG=0` turns this off.
     std::vector<int> owner(n, -1);
     {
+        std::vector<uint64_t> lptCost(cost);
+        if (!envZero("ECO_SPLIT_SOLO_BIG") && N > 1) {
+            uint64_t total = 0;
+            for (uint32_t i : defFns)
+                total += cost[i];
+            const uint64_t avg = total / N;
+            for (uint32_t i : defFns)
+                if (cost[i] * 10 > avg)
+                    lptCost[i] = std::max(cost[i], avg);
+        }
         std::vector<uint32_t> order = defFns;
         std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-            if (cost[a] != cost[b])
-                return cost[a] > cost[b];
+            if (lptCost[a] != lptCost[b])
+                return lptCost[a] > lptCost[b];
             return g.nodes[a].name.getValue() < g.nodes[b].name.getValue();
         });
         using Load = std::pair<uint64_t, unsigned>;
@@ -224,7 +393,7 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
             Load l = heap.top();
             heap.pop();
             owner[f] = (int)l.second;
-            heap.push({l.first + cost[f], l.second});
+            heap.push({l.first + lptCost[f], l.second});
         }
     }
     // Globals: the owner of their first already-placed referrer in module
@@ -304,6 +473,60 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
                isGcLeafOp(g.nodes[i].op);
     };
 
+    // `$cap` bodies too big for the worker's inline prepass (more than
+    // `capInlineMaxInsts()` LLVM instructions) are only ever dropped back to
+    // declarations there, so they are not imported at all
+    // (benchmarks/lowering-mem-loop.md, M6). The size test here is a lower
+    // bound on the instruction count, with a 2x margin: ops LLVM folds into
+    // constants while translating are not counted.
+    std::vector<char> capTooBig(n, 0);
+    if (imports && !envZero("ECO_SPLIT_SKIP_BIG_CAP")) {
+        const uint64_t limit = capInlineMaxInsts();
+        std::vector<uint32_t> caps;
+        for (uint32_t i : defFns)
+            if (isCap(i) && cost[i] > limit)
+                caps.push_back(i);
+        eco::forEachChunk(ctx, caps.size(), [&](size_t lo, size_t hi) {
+            for (size_t k = lo; k < hi; ++k) {
+                uint32_t i = caps[k];
+                llvm::DenseMap<Operation *, bool> folds;
+                std::function<bool(Operation *)> foldable =
+                    [&](Operation *op) -> bool {
+                    if (op->hasTrait<OpTrait::ConstantLike>() ||
+                        isa<LLVM::AddressOfOp, LLVM::UndefOp, LLVM::PoisonOp,
+                            LLVM::ZeroOp>(op))
+                        return true;
+                    if (op->getNumRegions() || op->getNumResults() == 0 ||
+                        isa<LLVM::CallOp, LLVM::CallIntrinsicOp>(op) ||
+                        !isMemoryEffectFree(op))
+                        return false;
+                    auto it = folds.find(op);
+                    if (it != folds.end())
+                        return it->second;
+                    folds[op] = false; // cycles (through phis) do not fold
+                    bool f = true;
+                    for (Value v : op->getOperands()) {
+                        Operation *d = v.getDefiningOp();
+                        if (!d || !foldable(d)) {
+                            f = false;
+                            break;
+                        }
+                    }
+                    return folds[op] = f;
+                };
+                uint64_t insts = 0;
+                g.nodes[i].op->walk([&](Operation *op) {
+                    if (isa<LLVM::LLVMFuncOp>(op) ||
+                        op->getName().getStringRef().starts_with("llvm.intr.dbg"))
+                        return;
+                    if (!foldable(op))
+                        ++insts;
+                });
+                capTooBig[i] = insts > limit;
+            }
+        });
+    }
+
     // Imports: the closure over direct-call edges into `$cap` bodies owned
     // elsewhere (AlwaysInliner inlines recursively), only when the prepass
     // will run, and into small leaf functions (the -O2 inliner is recursive
@@ -317,7 +540,8 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
                      ++e) {
                     uint32_t t = g.outTarget[e];
                     if ((g.outKind[e] & symgraph::Call) && role[p][t] == 0 &&
-                        ((imports && isCap(t)) || isSmallLeaf(t))) {
+                        ((imports && isCap(t) && !capTooBig[t]) ||
+                         isSmallLeaf(t))) {
                         role[p][t] = 2;
                         work.push_back(t);
                     }
@@ -404,6 +628,12 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
     plan.exports.resize(N);
     plan.exportsLate.resize(N);
     std::vector<std::string> s6(N);
+    // Owned definitions are not cloned but MOVED into their partition, after
+    // the parallel clone (benchmarks/lowering-mem-loop.md, M4): each has one
+    // home, and the clones other partitions make of it read it first. For
+    // partition p, `moves[p]` lists (owned node, the op it goes after: the
+    // last op made in the partition before it, or null for the front).
+    std::vector<std::vector<std::pair<uint32_t, Operation *>>> moves(N);
     parallelForEach(ctx, llvm::seq<unsigned>(0, N), [&](unsigned p) {
         OpBuilder b(ctx);
         ModuleOp m = ModuleOp::create(src.getLoc());
@@ -411,16 +641,13 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
             if (na.getName() != SymbolTable::getSymbolAttrName())
                 m->setAttr(na.getName(), na.getValue());
         b.setInsertionPointToEnd(m.getBody());
+        Operation *last = nullptr; // the last op made in `m`
         for (uint32_t i = 0; i < n; ++i) {
             Operation *op = g.nodes[i].op;
             switch (role[p][i]) {
-            case 1: {
-                Operation *c = b.clone(*op);
-                if (solo[i])
-                    addPassthroughValue(c, "function-inline-threshold",
-                                        std::to_string(soloThreshold));
+            case 1:
+                moves[p].push_back({i, last});
                 break;
-            }
             case 2: {
                 Operation *c = b.clone(*op);
                 if (solo[i])
@@ -432,6 +659,7 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
                     dropPassthrough(c, caphoist::kAttrCovered);
                 if (capFacts(c) != capFacts(op) && s6[p].empty())
                     s6[p] = g.nodes[i].name.getValue().str();
+                last = c;
                 break;
             }
             case 3: {
@@ -449,6 +677,7 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
                     gv.setVisibility_(LLVM::Visibility::Default);
                 }
                 m.getBody()->push_back(d);
+                last = d;
                 break;
             }
             default:
@@ -483,13 +712,40 @@ llvm::Expected<SplitPlan> buildPartitions(ModuleOp src, unsigned N, bool imports
         plan.mods[p] = OwningOpRef<ModuleOp>(m);
         for (uint32_t i = 0; i < n; ++i)
             if (exported[p][i]) {
-                if (isCap(i) && !addressTaken[i])
+                // A `$cap` too big to import is declared by its callers'
+                // partitions, so its owner must keep it: exported at once.
+                // (If the size bound were ever wrong and the owner inlined
+                // and deleted it, those declarations would fail at link.)
+                if (isCap(i) && !addressTaken[i] && !capTooBig[i])
                     plan.exportsLate[p].push_back(
                         g.nodes[i].name.getValue().str());
                 else
                     plan.exports[p].push_back(g.nodes[i].name.getValue().str());
             }
     });
+
+    // The moves, serial: they unlink ops from the one source block. Each owned
+    // op goes after its anchor, or after the op moved just before it when
+    // both share the anchor, so the partition keeps the source's order.
+    for (unsigned p = 0; p < N; ++p) {
+        Block *body = plan.mods[p]->getBody();
+        Operation *prevAnchor = nullptr, *prevMoved = nullptr;
+        bool first = true;
+        for (auto [i, anchor] : moves[p]) {
+            Operation *op = g.nodes[i].op;
+            Operation *after = (!first && anchor == prevAnchor) ? prevMoved : anchor;
+            if (after)
+                op->moveAfter(after);
+            else
+                op->moveBefore(body, body->begin());
+            if (solo[i])
+                addPassthroughValue(op, "function-inline-threshold",
+                                    std::to_string(soloThreshold));
+            prevAnchor = anchor;
+            prevMoved = op;
+            first = false;
+        }
+    }
 
     // The fact check is an error in every build type, not an assertion.
     for (unsigned p = 0; p < N; ++p)
@@ -575,6 +831,18 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
     // Registered once, before any worker translates concurrently.
     registerBuiltinDialectTranslation(*ctx);
     registerLLVMDialectTranslation(*ctx);
+    if (!envZero("ECO_SPLIT_COMPACT_CALLS")) {
+        DialectRegistry reg;
+        reg.addExtension(+[](MLIRContext *, eco::EcoDialect *d) {
+            d->addInterfaces<CompactCallTranslation>();
+        });
+        ctx->appendDialectRegistry(reg);
+        std::unique_ptr<LoweringStats::Scope> s;
+        if (base.stats)
+            s = std::make_unique<LoweringStats::Scope>(
+                *base.stats, "  compact calls (parallel)");
+        compactCalls(module);
+    }
 
     const bool imports =
         base.optLevel != llvm::CodeGenOptLevel::None && capInlineMaxInsts() != 0;
@@ -625,11 +893,17 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
     std::atomic<unsigned> failures{0};
     std::vector<std::thread> threads;
     threads.reserve(N);
+    WorkerGate gate(maxConcurrentWorkers());
     for (unsigned i = 0; i < N; ++i) {
         info[i].index = i;
         info[i].exports = std::move(plan.exports[i]);
         info[i].exportsLate = std::move(plan.exportsLate[i]);
         threads.emplace_back([&, i] {
+            gate.enter(i);
+            struct Leave {
+                WorkerGate &g;
+                ~Leave() { g.leave(); }
+            } leave{gate};
             setPartitionIndex((int)i);
             llvm::LLVMContext lctx;
             std::unique_ptr<llvm::Module> lm;

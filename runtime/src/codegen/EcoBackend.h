@@ -383,8 +383,9 @@ llvm::Error finishReachability(llvm::Module &m,
 // Returns 1 when `eligible` is false, the request is 1, or there are fewer
 // functions than 4000 (or than `ECO_SPLIT_MIN_FUNCS`, read once). Otherwise
 // returns an explicit request as given but at most `numDefinedFns`, or for 0
-// the number of hardware threads capped at `numDefinedFns / 2000` but never
-// below 2.
+// four times the number of hardware threads capped at `numDefinedFns / 800`
+// but never below 2. EcoSplit runs at most one partition per hardware thread
+// at a time.
 unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
                                       bool eligible);
 // Records, for the calling thread only, that it lowers partition `i`, or no

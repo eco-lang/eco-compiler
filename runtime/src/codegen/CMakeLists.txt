@@ -1577,6 +1577,18 @@ target_link_libraries(eco-boot-native PRIVATE
     EcoNativeDriverStatic
 )
 
+# eco-boot-native's allocator (top-level ECO_BOOT_ALLOCATOR; benchmarks/lowering-mem-loop.md,
+# M1). mimalloc's object, or jemalloc's whole archive, comes ahead of every library on the link
+# line, so its malloc/free/... replace glibc's.
+if(TARGET mimalloc-obj AND NOT ECO_STATIC_MUSL)
+    target_sources(eco-boot-native PRIVATE $<TARGET_OBJECTS:mimalloc-obj>)
+    target_compile_definitions(eco-boot-native PRIVATE ECO_BOOT_MIMALLOC=1)
+elseif(TARGET eco_jemalloc)
+    target_link_libraries(eco-boot-native PRIVATE
+        "$<LINK_LIBRARY:WHOLE_ARCHIVE,eco_jemalloc>" pthread dl)
+    target_compile_definitions(eco-boot-native PRIVATE ECO_BOOT_JEMALLOC=1)
+endif()
+
 # eco-boot-native shells out to clang at runtime to link these archives into
 # the user's output binary, so they aren't in eco-boot-native's own link line —
 # but we still need them up-to-date whenever eco-boot-native itself is built.

@@ -633,6 +633,14 @@ static void ecoBootFinalExit(int rc) {
 #endif
 }
 
+#ifdef ECO_BOOT_JEMALLOC
+// jemalloc's options, read once at its first allocation: a background thread
+// returns freed pages to the system, dirty pages after 1 s and at once from
+// there on (benchmarks/lowering-mem-loop.md, M1). MALLOC_CONF still overrides.
+extern "C" const char *malloc_conf =
+    "background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0";
+#endif
+
 // Compiles the input named on the command line into the output `--emit` and
 // the output path ask for, as the file comment describes, and returns the
 // process exit status: 0 on success, and nonzero on failure, with the reason
@@ -646,7 +654,7 @@ static void ecoBootFinalExit(int rc) {
 // input it runs the whole pipeline and writes to the output path, which
 // defaults to `-`.
 int main(int argc, char **argv) {
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) && !defined(ECO_BOOT_MIMALLOC) && !defined(ECO_BOOT_JEMALLOC)
     // glibc malloc settings, for this process only, to reduce contention on
     // the kernel's memory-map lock while many threads allocate: the heap top
     // grows 64 MiB at a time, blocks up to 32 MiB come from the arenas rather
