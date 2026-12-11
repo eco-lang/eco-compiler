@@ -478,11 +478,11 @@ handleMlirOutput ctx target artifacts =
             Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
 
 
-{-| The driver settings of the configuration's `native` settings.
+{-| The driver settings of the configuration's `native` settings for `desiredMode`.
 -}
-nativeSettings : Config.NativeConfig -> Eco.NativeDriver.Settings
-nativeSettings native =
-    { optLevel = native.optLevel
+nativeSettings : DesiredMode -> Config.NativeConfig -> Eco.NativeDriver.Settings
+nativeSettings desiredMode native =
+    { optLevel = Config.resolveOptLevel (desiredMode == Prod) native.optLevel
     , splitCodegen = native.splitCodegen
     , parallelOpt =
         case native.parallelOpt of
@@ -584,7 +584,7 @@ handleElfOutput ctx target artifacts =
                     (\_ ->
                         -- On failure the temporary file is deliberately
                         -- kept, so the lowering can be reproduced from it.
-                        Eco.NativeDriver.lowerAndLink (nativeSettings ctx.ecoConfig.native) tempMlirPath target rootModuleName
+                        Eco.NativeDriver.lowerAndLink (nativeSettings ctx.desiredMode ctx.ecoConfig.native) tempMlirPath target rootModuleName
                             |> Task.mapError
                                 (Exit.MakeBadGenerate << Exit.GenerateNativeDriverError)
                     )
