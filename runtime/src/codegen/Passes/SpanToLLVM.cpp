@@ -392,9 +392,13 @@ static Value unitsToBytes(OpBuilder &b, Location loc, Value n, eco::SpanCursorTy
  * The analysis and rewrite described above, for the top-level ops of one
  * module.
  *
- * One object is run on each top-level op in turn, and its cursor classes
- * accumulate across them. After `run` it answers `bufferOf` for the lowering
- * patterns, so it must outlive the conversion.
+ * One object is run on each top-level op in turn. The cursor classes, their
+ * buffers, the resolved bases and the `mayCollect` answers accumulate across
+ * them, because after `run` the object answers `bufferOf` and `mayCollect` for
+ * the lowering patterns and the pass, so it must outlive the conversion. The
+ * list of cursors to consider is per top-level op: `run` clears it, so the
+ * work on one op is proportional to that op's size, not the module's
+ * (plans/span-gc-safety-linear.md).
  */
 class SpanGCSafety {
 public:
@@ -410,6 +414,9 @@ public:
     // check finds a cursor use reachable through a GC point. On failure `top`
     // may already be partly rewritten.
     LogicalResult run(Operation *top) {
+        // Scratch for this op only: no cursor of another top-level op is visible in it.
+        cursors.clear();
+        rebasedCursors.clear();
         collectResolved(top);
         buildClasses(top);
         if (failed(insertRebases(top)) || failed(insertBuilders(top)))
@@ -448,6 +455,13 @@ public:
     }
 
 private:
+    // A block's ops numbered in order, with running counts of its GC points:
+    // `before[i]` is how many of its first `i` ops may collect.
+    struct GcPrefix {
+        DenseMap<Operation *, unsigned> pos;
+        SmallVector<unsigned> before;
+    };
+
     SymbolTable &symbols; // The module's symbols, owned by the caller.
     DenseMap<Operation *, bool> memo; // `mayCollect` answers so far.
     // Union-find over cursor values: one class per set of cursors that point
@@ -455,8 +469,11 @@ private:
     DenseMap<Value, Value> parent;
     DenseMap<Value, Value> buffers;       // Class representative -> buffer.
     llvm::DenseSet<Value> ambiguous;      // Representatives with two buffers.
-    SmallVector<Value> cursors;           // Every cursor value seen, including rebased ones.
-    SmallVector<Value> rebasedCursors;    // One member per rebase inserted.
+    SmallVector<Value> cursors;           // Every cursor value of the current top-level op, including rebased ones.
+    SmallVector<Value> rebasedCursors;    // One member per rebase inserted in the current top-level op.
+    DenseMap<Value, size_t> cursorIndex;  // Each cursor's position in `cursors` (insertRebases).
+    DenseMap<Block *, std::unique_ptr<GcPrefix>> gcPrefix; // verify's per-block tables
+    DenseMap<Region *, bool> regionGc;                      // verify: whether a region may collect
 
     // Values that are, or flow from, an eco.span.resolve result (P3.7): array
     // bases resolved once for many accesses. They are re-derived after a GC
@@ -706,6 +723,146 @@ private:
         return success();
     }
 
+    // Whether `cursor` is one a GC point may need to rebase: a pointer cursor
+    // or a resolved base, not an index cursor (which holds no pointer, and
+    // whose accesses re-resolve the array value, which RS4GC relocates).
+    bool rebaseable(Value v) const { return isCursor(v) && !isIndexCursorValue(v); }
+
+    // Inserts the rebases `insertRebases` describes for the GC points of
+    // `block`, in one sweep over its ops.
+    //
+    // A cursor is live at the op at position `k` when it is visible there and
+    // used after it: `from <= k < last`, where `from` is 0 for a block argument
+    // or a cursor of an enclosing block that is visible here, and one past the
+    // defining op for a cursor defined in the block; and `last` is the largest
+    // position of an op of the block that is, or contains, a use. At a GC
+    // point each live cursor, in `cursors` order, is rebased; its later uses
+    // then belong to the fresh cursor, which takes its place in the live set
+    // from `k + 1` until the old `last`.
+    LogicalResult rebaseBlock(Block *block) {
+        SmallVector<Operation *> ops;
+        DenseMap<Operation *, unsigned> pos;
+        bool anyGc = false;
+        for (Operation &op : *block) {
+            pos[&op] = ops.size();
+            ops.push_back(&op);
+            anyGc |= mayCollect(&op);
+        }
+        if (!anyGc)
+            return success();
+        const unsigned n = ops.size();
+
+        // The largest position in `block` of an op that is, or holds, a use of `v`.
+        auto lastUse = [&](Value v) -> unsigned {
+            unsigned last = 0;
+            bool any = false;
+            for (Operation *user : v.getUsers())
+                if (Operation *anc = block->findAncestorOpInBlock(*user)) {
+                    unsigned p = pos.lookup(anc);
+                    if (!any || p > last)
+                        last = p;
+                    any = true;
+                }
+            return any ? last : 0; // 0: never after any position, so never live
+        };
+
+        // Candidates, each with the position it becomes visible at.
+        SmallVector<std::pair<unsigned, Value>> candidates;
+        DenseSet<Value> seen;
+        auto consider = [&](Value v, unsigned from) {
+            if (rebaseable(v) && seen.insert(v).second)
+                candidates.push_back({from, v});
+        };
+        for (BlockArgument arg : block->getArguments())
+            consider(arg, 0);
+        for (unsigned k = 0; k < n; ++k) {
+            for (Value r : ops[k]->getResults())
+                consider(r, k + 1);
+            // Cursors of an enclosing block used in this op, or in an op nested in it.
+            ops[k]->walk([&](Operation *inner) {
+                for (Value v : inner->getOperands()) {
+                    if (seen.contains(v) || !rebaseable(v))
+                        continue;
+                    Block *defBlock = v.getParentBlock();
+                    if (defBlock == block || defBlock->findAncestorOpInBlock(*ops[k]) == nullptr)
+                        continue; // this block's own, or not from an enclosing block
+                    if (visibleAt(v, ops[k]))
+                        consider(v, 0);
+                }
+            });
+        }
+
+        // Activations by position, and the live cursors keyed by their index in `cursors`.
+        SmallVector<SmallVector<Value, 2>> startsAt(n + 1);
+        DenseMap<Value, unsigned> lastOf;
+        for (auto &[from, v] : candidates) {
+            unsigned last = lastUse(v);
+            if (from < last) {
+                startsAt[from].push_back(v);
+                lastOf[v] = last;
+            }
+        }
+        std::map<size_t, Value> live;
+        OpBuilder builder(block->getParentOp()->getContext());
+        for (unsigned k = 0; k < n; ++k) {
+            for (Value v : startsAt[k]) {
+                assert(cursorIndex.count(v) && "every candidate is in `cursors`");
+                live.emplace(cursorIndex.lookup(v), v);
+            }
+            Operation *gcPoint = ops[k];
+            if (!mayCollect(gcPoint))
+                continue;
+            SmallVector<std::pair<size_t, Value>> now(live.begin(), live.end());
+            for (auto &[index, cursor] : now) {
+                unsigned last = lastOf.lookup(cursor);
+                if (last <= k) {
+                    live.erase(index); // no use after this point
+                    continue;
+                }
+                Value buffer;
+                if (failed(bufferFor(cursor, gcPoint, buffer)))
+                    return failure();
+                Location loc = gcPoint->getLoc();
+                Value fresh;
+                if (resolvedSet.contains(cursor)) {
+                    // A resolved base: resolve its buffer again after the GC point.
+                    builder.setInsertionPointAfter(gcPoint);
+                    fresh = eco::SpanResolveOp::create(builder, loc, buffer.getType(),
+                                                       eco::SpanFamily::Array, buffer, cursor)
+                                .getBase();
+                    resolvedSet.insert(fresh);
+                } else {
+                    builder.setInsertionPoint(gcPoint);
+                    auto offsets = eco::SpanCursorOffsetsOp::create(builder,
+                        loc, builder.getI64Type(), builder.getI64Type(), cursor, buffer);
+                    builder.setInsertionPointAfter(gcPoint);
+                    auto rebase = eco::SpanCursorRebaseOp::create(builder,
+                        loc, cursor.getType(), buffer, offsets.getPos(), offsets.getEnd());
+                    fresh = rebase.getCursor();
+                }
+                Operation *freshOp = fresh.getDefiningOp();
+                cursor.replaceUsesWithIf(fresh, [&](OpOperand &use) {
+                    // A re-resolve names the base it replaces (`prev`): keep that use.
+                    if (use.getOwner() == freshOp)
+                        return false;
+                    Operation *anc = block->findAncestorOpInBlock(*use.getOwner());
+                    return anc && anc != gcPoint && gcPoint->isBeforeInBlock(anc);
+                });
+                parent.try_emplace(fresh, fresh);
+                unite(fresh, cursor);
+                cursors.push_back(fresh);
+                rebasedCursors.push_back(cursor);
+                cursorIndex[fresh] = cursors.size() - 1;
+                // The old cursor has no use after this point now; the fresh one is
+                // live from the next op to the old cursor's last use.
+                live.erase(index);
+                lastOf[fresh] = last;
+                startsAt[k + 1].push_back(fresh);
+            }
+        }
+        return success();
+    }
+
     // Brackets each GC point in `top` with eco.span.cursor_offsets and
     // eco.span.cursor_rebase for every cursor visible at it and used after it,
     // and redirects those later uses to the rebased cursor. Also requires a
@@ -715,64 +872,20 @@ private:
     // A cursor used inside a nested op after the GC point is redirected too.
     // A rebased cursor joins the class of the one it replaces and is itself
     // considered at later GC points.
+    //
+    // Each block is swept once (`rebaseBlock`), so the work is linear in the
+    // op's size rather than GC points times cursors
+    // (plans/span-gc-safety-linear.md D2). The cursors rebased at one GC point
+    // are taken in their order in `cursors`, as a scan of that list would.
     LogicalResult insertRebases(Operation *top) {
         SmallVector<Block *> blocks;
         top->walk([&](Block *b) { blocks.push_back(b); });
-        OpBuilder builder(top->getContext());
-        for (Block *block : blocks) {
-            SmallVector<Operation *> ops;
-            for (Operation &op : *block)
-                ops.push_back(&op);
-            for (Operation *gcPoint : ops) {
-                if (!mayCollect(gcPoint))
-                    continue;
-                // The cursor results of eco.span.extract / eco.string.utf8_decode
-                // (and eco.span.alloc's) are made by their own lowering after
-                // the GC; only cursors defined before the op need a rebase.
-                for (size_t i = 0; i < cursors.size(); ++i) {
-                    Value cursor = cursors[i];
-                    // An index cursor holds no pointer, and its accesses
-                    // re-resolve the array value, which RS4GC relocates.
-                    if (isIndexCursorValue(cursor))
-                        continue;
-                    if (!visibleAt(cursor, gcPoint) || !usedAfter(cursor, gcPoint))
-                        continue;
-                    Value buffer;
-                    if (failed(bufferFor(cursor, gcPoint, buffer)))
-                        return failure();
-                    Location loc = gcPoint->getLoc();
-                    Value fresh;
-                    if (resolvedSet.contains(cursor)) {
-                        // A resolved base: resolve its buffer again after the GC point.
-                        builder.setInsertionPointAfter(gcPoint);
-                        fresh = eco::SpanResolveOp::create(builder, loc, buffer.getType(),
-                                                           eco::SpanFamily::Array, buffer, cursor)
-                                    .getBase();
-                        resolvedSet.insert(fresh);
-                    } else {
-                        builder.setInsertionPoint(gcPoint);
-                        auto offsets = eco::SpanCursorOffsetsOp::create(builder,
-                            loc, builder.getI64Type(), builder.getI64Type(), cursor, buffer);
-                        builder.setInsertionPointAfter(gcPoint);
-                        auto rebase = eco::SpanCursorRebaseOp::create(builder,
-                            loc, cursor.getType(), buffer, offsets.getPos(), offsets.getEnd());
-                        fresh = rebase.getCursor();
-                    }
-                    Operation *freshOp = fresh.getDefiningOp();
-                    cursor.replaceUsesWithIf(fresh, [&](OpOperand &use) {
-                        // A re-resolve names the base it replaces (`prev`): keep that use.
-                        if (use.getOwner() == freshOp)
-                            return false;
-                        Operation *anc = block->findAncestorOpInBlock(*use.getOwner());
-                        return anc && anc != gcPoint && gcPoint->isBeforeInBlock(anc);
-                    });
-                    parent.try_emplace(fresh, fresh);
-                    unite(fresh, cursor);
-                    cursors.push_back(fresh);
-                    rebasedCursors.push_back(cursor);
-                }
-            }
-        }
+        cursorIndex.clear();
+        for (size_t i = 0; i < cursors.size(); ++i)
+            cursorIndex[cursors[i]] = i;
+        for (Block *block : blocks)
+            if (failed(rebaseBlock(block)))
+                return failure();
         // eco.string.utf8_decode allocates and needs its cursor's buffer whether
         // or not a cursor is live across it: its lowering re-derives from it.
         // eco.span.extract names its buffer as an operand.
@@ -812,6 +925,12 @@ private:
             if (rebasedReps.contains(rep))
                 writers[alloc.getOperation()].push_back(rep);
         });
+        if (writers.empty())
+            return success();
+        // The members of each class, in `cursors` order (plans/span-gc-safety-linear.md D3).
+        DenseMap<Value, SmallVector<size_t, 4>> members;
+        for (size_t i = 0; i < cursors.size(); ++i)
+            members[find(cursors[i])].push_back(i);
         OpBuilder builder(top->getContext());
         for (auto &[allocOp, reps] : writers) {
             auto alloc = cast<eco::SpanAllocOp>(allocOp);
@@ -824,9 +943,14 @@ private:
             }
             Block *block = alloc->getBlock();
             Operation *last = nullptr;
-            for (Value c : cursors) {
-                if (!llvm::is_contained(reps, find(c)))
-                    continue;
+            SmallVector<size_t> inClasses;
+            for (Value rep : reps)
+                if (auto it = members.find(rep); it != members.end())
+                    inClasses.append(it->second.begin(), it->second.end());
+            llvm::sort(inClasses);
+            inClasses.erase(std::unique(inClasses.begin(), inClasses.end()), inClasses.end());
+            for (size_t i : inClasses) {
+                Value c = cursors[i];
                 for (Operation *user : c.getUsers()) {
                     Operation *anc = block->findAncestorOpInBlock(*user);
                     if (!anc || anc->hasTrait<OpTrait::IsTerminator>()) {
@@ -886,9 +1010,67 @@ private:
         return nullptr;
     }
 
+    // Returns `b`'s table, building it on first use. The tables hold for one
+    // `verify` call, which changes no IR.
+    const GcPrefix &prefixOf(Block *b) {
+        std::unique_ptr<GcPrefix> &slot = gcPrefix[b];
+        if (!slot) {
+            slot = std::make_unique<GcPrefix>();
+            slot->before.push_back(0);
+            for (Operation &o : *b) {
+                slot->pos[&o] = slot->before.size() - 1;
+                slot->before.push_back(slot->before.back() + (mayCollect(&o) ? 1 : 0));
+            }
+        }
+        return *slot;
+    }
+
+    // Returns whether any op in `region`'s blocks may collect.
+    bool regionCollects(Region *region) {
+        auto [it, inserted] = regionGc.try_emplace(region, false);
+        if (inserted)
+            for (Block &rb : *region)
+                if (prefixOf(&rb).before.back() > 0) {
+                    it->second = true;
+                    break;
+                }
+        return it->second;
+    }
+
+    // Returns whether `collectBetween(v, user)` finds a GC point, in time
+    // proportional to the nesting depth between them rather than to the ops
+    // it would scan (plans/span-gc-safety-linear.md D4).
+    bool collectsBetween(Value v, Operation *user) {
+        Block *defBlock = v.getParentBlock();
+        Operation *cur = user;
+        while (cur->getBlock() != defBlock) {
+            Block *b = cur->getBlock();
+            const GcPrefix &p = prefixOf(b);
+            if (p.before[p.pos.lookup(cur)] > 0)
+                return true;
+            Operation *parentOp = b->getParentOp();
+            if (!parentOp || !defBlock->getParentOp() ||
+                !defBlock->getParentOp()->isAncestor(parentOp))
+                return regionCollects(defBlock->getParent());
+            if (isa<scf::WhileOp, scf::ForOp>(parentOp) && mayCollect(parentOp))
+                return true;
+            cur = parentOp;
+        }
+        const GcPrefix &p = prefixOf(defBlock);
+        Operation *def = v.getDefiningOp();
+        unsigned from = def ? p.pos.lookup(def) + 1 : 0;
+        unsigned to = p.pos.lookup(cur);
+        // `collectBetween` scans from the op after the definition up to `cur`,
+        // or to the block's end when `cur` is not after the definition.
+        unsigned end = to >= from ? to : p.before.size() - 1;
+        return p.before[end] > p.before[from];
+    }
+
     // Checks that no cursor operand in `top` is reachable from its definition
     // through a GC point, and emits an error on the first use that is.
     LogicalResult verify(Operation *top) {
+        gcPrefix.clear();
+        regionGc.clear();
         // A view shares its buffer's storage, so the buffer must be published: a view
         // of an eco.span.alloc result needs that alloc's eco.span.finish before it
         // (plans/eco-span-04 D5).
@@ -917,7 +1099,9 @@ private:
                 if (auto res = dyn_cast<eco::SpanResolveOp>(user))
                     if (res.getPrev() && operand.getOperandNumber() == 1)
                         continue;
-                if (Operation *gc = collectBetween(v, user)) {
+                if (collectsBetween(v, user)) {
+                    Operation *gc = collectBetween(v, user); // the same answer, naming the op
+                    assert(gc && "collectsBetween and collectBetween agree");
                     user->emitError("span: a cursor is used after an op that may run a GC "
                                     "without being re-derived (BFOPS_039): ")
                         << gc->getName() << " at " << gc->getLoc();
