@@ -445,7 +445,15 @@ Run `20261211-131151-mem-M8`; snapshots `mem-try-M8` and `mem-keep-M8`; patch
   big functions; 4× cores partitions, cores at once), M8 (compact calls).
 - **Rejected:** M2, M3, M5 (flat under jemalloc), plus M7a and M7b (wall).
 - **Codegen-changing:** only M7. The final ELF equals M7c's.
-- **Owed before shipping, on the user's go (§5):**
+- **Full gate GREEN (2026-12-11, on the user's go):**
+  - `full`: JIT E2E 3,425/0 and JS E2E 351/0, plus the Node addon and driver CLI tests.
+  - `elm-tests` 22,535/0.
+  - `bootstrap`: all 15 stages, including the Stage 8c native fixed point with the M7-lowered
+    compiler.
+  - `check` 3,425/0, `run-aot-e2e` 1,643/0, `run-js-kernel-override-tests` 33/0, `stress` 115/0.
+  - **Still not run:** the recursive-tax measurement (the produced compiler's own speed) and the
+    ECO_HEAP_VALIDATE suite.
+- **What the gate was owed for (§5):**
   - **Gates:** `check` E2E and unit tests. M7 changes `choosePartitionCountForCount`, which
     `eco make` and the tests' split path use too.
   - **Bootstrap fixed point:** compile the compiler with the M7 output and require the same MLIR.
