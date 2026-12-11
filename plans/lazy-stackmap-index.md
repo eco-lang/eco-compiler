@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-11
-remaining: "the full gate and the ECO_HEAP_VALIDATE suite (on the user's go); the user's decision on what to do with PR #41 (push to its branch, a new PR, or merge locally)"
+remaining: "the ECO_HEAP_VALIDATE suite (on the user's go); the user's decision on what to do with PR #41 (push to its branch, a new PR, or merge locally)"
 ---
 
 # Lazy, in-place stack map index (PR #41, reworked)
@@ -989,6 +989,13 @@ the first GC.
   Major counts (8) and the output MLIR were identical in every run.
 - **Wall** is flat to slightly lower (−1.0 % to −2.0 %), within the ±1.1 % noise floor plus the GC-count
   variation above.
+
+**Gate (2026-12-11), all green:** `full` (JIT E2E 3,440/3,440, JS E2E 351/0 with 16 skipped, node-addon and
+driver-cli pass), `elm-tests` 22,535/0, `bootstrap` (Stage 4b and 8c fixed points), `check` 3,440/3,440 after a
+second cache wipe, `run-aot-e2e` 1,643/1,643, JS kernel overrides 33/0, `stress` 115/115, the strict canary
+script, and the gc-heap-tsan default run (0 TSan warnings). The harness needed two test-only fixes first, from
+the primitive-boxing work: its box permit was inside the trace-only block, and the `ylos-sweep` arm put boxed
+Ints in Arrays (HEAP_046); its leaves are now `Just n` Customs.
 
 ## Implementation notes (2026-12-11)
 

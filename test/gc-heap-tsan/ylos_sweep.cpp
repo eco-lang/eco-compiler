@@ -19,7 +19,7 @@
 // (TSan build.) Defaults: seed 1, 12 rounds, 4 workers, no jitter, promotion
 // age 2 (a family is aged in two minors after the major and promoted in place
 // in the third: three racing minors), sweep slice 1024 bytes. A small old
-// population (256 leaves of four size classes) is promoted once. Per round:
+// population (256 leaves of four kinds, at least three sizes) is promoted once. Per round:
 //   (1) the previous round's sweep is finished on the mutator and its families
 //       and trees are dropped (at this round's major their blocks are all dead:
 //       released under the low 64 KiB floor, so they are not swept); then
@@ -27,7 +27,8 @@
 //       of every class), so the minors after the major promote from the first;
 //   (2) 24 young large object families are built: an Array in the YLOS band
 //       (2 KiB, 4 KiB) -- a mixed bag page each -- whose elements point at
-//       eight young Ints and at old population leaves, under eight young Tuple2
+//       eight young `Just n` Customs and at old population leaves (never a
+//       boxed Int: HEAP_046 rules them out of an Array), under eight young Tuple2
 //       parents joined by a Tuple2 tree under one root;
 //   (3) a STW major: the Arrays are marked; a lazy sweep is pending over the
 //       YLOS pages (and the population's blocks, if demoted);
@@ -76,9 +77,20 @@ struct YRoot {
 
 constexpr int64_t kTag = 0x7110000;
 
+// `Just v`: a Custom with one unboxed Int field, the arm's small leaf. Not a boxed Int: the Arrays hold
+// these in kind-0 slots, which may not hold a boxed primitive (HEAP_046, G1).
+HPointer justInt(i64 v) { return alloc::custom1(0, alloc::unboxedInt(v), 1); }
+// Whether `o` is `Just v` with an unboxed Int field, and then its `v`.
+bool justIntValue(const void* o, i64& v) {
+    const Custom* c = static_cast<const Custom*>(o);
+    if (c->header.tag != Tag_Custom || c->header.size != 1 || c->ctor != 0 || (c->unboxed & 0x3) != 1) return false;
+    v = c->values[0].i;
+    return true;
+}
+
 HPointer leaf(int kind, int64_t id) {
     switch (kind) {
-        case 0: return alloc::allocInt(kTag + id);
+        case 0: return justInt(kTag + id);
         case 1: return alloc::tuple2(alloc::unboxedInt(kTag + id), alloc::unboxedInt(id), 0x5);
         case 2: return alloc::tuple3(alloc::unboxedInt(kTag + id), alloc::unboxedInt(id),
                                      alloc::unboxedInt(-id), 0x15);
@@ -93,7 +105,10 @@ HPointer leaf(int kind, int64_t id) {
 bool leafOk(void* o) {
     const Header* h = getHeader(o);
     switch (h->tag) {
-        case Tag_Int: return static_cast<ElmInt*>(o)->value >= kTag;
+        case Tag_Custom: {
+            i64 v = 0;
+            return justIntValue(o, v) && v >= kTag;
+        }
         case Tag_Tuple2: return static_cast<Tuple2*>(o)->a.i == kTag + static_cast<Tuple2*>(o)->b.i;
         case Tag_Tuple3: {
             const Tuple3* t = static_cast<Tuple3*>(o);
@@ -104,7 +119,7 @@ bool leafOk(void* o) {
     }
 }
 
-// A young tree of Tuple2 nodes over leaves of every class (only its root is
+// A young tree of Tuple2 nodes over leaves of every kind (only its root is
 // rooted: the gang's workers steal subtrees and promote them in parallel).
 HPointer tree(int depth, int64_t& next, std::mt19937_64& rng) {
     if (depth == 0) return leaf(static_cast<int>(rng() % 4), next++);
@@ -140,14 +155,14 @@ i64 famInt(int64_t serial, size_t i) { return kTag + serial * 16 + static_cast<i
 
 HPointer buildFam(Allocator& a, int64_t serial, size_t len, const std::vector<std::unique_ptr<YRoot>>& olds) {
     std::vector<std::unique_ptr<YRoot>> young;
-    for (size_t j = 0; j < 8; ++j) young.push_back(std::make_unique<YRoot>(a, alloc::allocInt(famInt(serial, j))));
+    for (size_t j = 0; j < 8; ++j) young.push_back(std::make_unique<YRoot>(a, justInt(famInt(serial, j))));
     std::vector<HPointer> e(len);   // no allocation between the fill and the Array
     for (size_t i = 0; i < len; ++i)
         e[i] = (i % 3 == 0) ? olds[(static_cast<size_t>(serial) * 7919 + i) % olds.size()]->h : young[i % 8]->h;
     YRoot arr(a, alloc::arrayFromPointers(e));
     std::vector<std::unique_ptr<YRoot>> level;
     for (int p = 0; p < kParents; ++p) {
-        YRoot n(a, alloc::allocInt(kTag + serial));
+        YRoot n(a, justInt(kTag + serial));
         level.push_back(std::make_unique<YRoot>(a, alloc::tuple2(alloc::boxed(arr.h), alloc::boxed(n.h), 0)));
     }
     while (level.size() > 1) {
@@ -178,7 +193,8 @@ void* famArray(Allocator& a, const Fam& f, bool full) {
         void* x = a.resolve(t->a.p);
         if (arr == nullptr) arr = x;
         if (x == nullptr || x != arr) failY("a family's parents disagree", f.serial);
-        if (full && static_cast<ElmInt*>(a.resolve(t->b.p))->value != kTag + f.serial)
+        i64 v = 0;
+        if (full && (!justIntValue(a.resolve(t->b.p), v) || v != kTag + f.serial))
             failY("a family parent changed", f.serial);
     }
     if (!full) return arr;
@@ -189,8 +205,9 @@ void* famArray(Allocator& a, const Fam& f, bool full) {
         if (o == nullptr) failY("a family element vanished", f.serial);
         if (i % 3 == 0) {
             if (!leafOk(o)) failY("a family's old element changed", f.serial);
-        } else if (getHeader(o)->tag != Tag_Int || static_cast<ElmInt*>(o)->value != famInt(f.serial, i)) {
-            failY("a family's young element changed", f.serial);
+        } else {
+            i64 v = 0;
+            if (!justIntValue(o, v) || v != famInt(f.serial, i)) failY("a family's young element changed", f.serial);
         }
     }
     return arr;

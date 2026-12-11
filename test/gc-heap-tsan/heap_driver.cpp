@@ -30,13 +30,15 @@
 #include <unistd.h>
 #include "GCHelperPool.hpp"
 
-#if ECO_FORBID_PRIMITIVE_BOXES
-// A unit test, which boxes Ints on purpose: the box assert (REP_BOX_002) is for programs, so it is permitted here.
-static const bool g_unitTestPermitsBoxes = (eco_primitive_boxes_permitted = true);
-#endif
 int tinyGraphMain(int argc, char** argv);   // tiny_graph.cpp (M1 trace (b))
 int promoTraceMain(int argc, char** argv);  // promo_sweep.cpp (M4 trace)
 int tinyTenureMain(int argc, char** argv);  // tiny_tenure.cpp (M5 trace (b))
+#endif
+
+#if ECO_FORBID_PRIMITIVE_BOXES
+// A unit test, which boxes Ints on purpose: the box assert (REP_BOX_002) is for programs, so it is permitted here.
+// Outside the ECO_TLA_TRACE_ENABLED block above: the TSan build boxes as much as the trace build does.
+static const bool g_unitTestPermitsBoxes = (eco_primitive_boxes_permitted = true);
 #endif
 
 using namespace Elm;
