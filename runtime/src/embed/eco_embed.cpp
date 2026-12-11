@@ -100,9 +100,13 @@ void Eco_Kernel_register_all_gc_roots();
 
 namespace {
 
-// Parses the stack map section of the loaded module, executable or shared object, whose image contains
-// `addr` into the global stack map. If that section is not found, prints a warning to `stderr` and parses
-// nothing, and the collector will then find no stack roots in that code.
+// Hands the global stack map the stack map section of the loaded module, executable or shared object, whose
+// image contains `addr`. If that section is not found, prints a warning to `stderr` and parses nothing, and the
+// collector will then find no stack roots in that code.
+//
+// The section is borrowed in place (`parseInPlace`) and indexed on the first stack walk, so the module must stay
+// loaded while the program runs. It does: `eco_main` is in that module, so a host that unloaded it under the eco
+// thread would fail anyway, and Node never unloads an addon.
 void initStackMapForModuleContaining(void* addr) {
     auto sec = eco::platform::findStackMapSection(addr);
 

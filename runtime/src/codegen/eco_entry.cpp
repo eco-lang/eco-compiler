@@ -56,19 +56,23 @@
 // exhaust a typical 8 MiB default stack.
 static constexpr size_t ECO_DEFAULT_STACK_SIZE = 64ULL * 1024 * 1024;
 
-// Fills `Elm::globalStackMap()` from the stack map section of this
-// executable, which the collector needs to find roots in Elm frames.
+// Hands `Elm::globalStackMap()` the stack map section of this executable,
+// which the collector needs to find roots in Elm frames.
 //
-// The section is found by `eco::platform::findStackMapSection`. Its addresses
-// are already the ones the code runs at, so it is parsed with a load base of 0.
-// A missing section, or one that fails to parse, is not reported except in
-// `ECO_GC_DEBUG` builds; the map is then left as it was or emptied.
+// The section is found by `eco::platform::findStackMapSection`. It is borrowed
+// in place (`parseInPlace`): it lies in the executable's image, which lives as
+// long as the process, and nothing reads it until the first stack walk indexes
+// it, so a program that never collects never reads it. Its addresses are
+// already the ones the code runs at, so the load base is 0. A missing section,
+// or one that fails to parse, is not reported except in `ECO_GC_DEBUG` builds;
+// the map is then left as it was or emptied.
 static void initStackMapFromSelf() {
     auto sec = eco::platform::findStackMapSection(/*addr=*/nullptr);
 
     if (sec.data && sec.size > 0) {
         bool ok = Elm::globalStackMap().parseInPlace(sec.data, sec.size, /*loadBase=*/0);
 #if ECO_GC_DEBUG
+        // `hasRecords()` indexes the section, so debug builds index it at startup.
         fprintf(stderr, "[init] stackmap: data=%p size=%zu parsed=%d hasRecords=%d\n",
                 (void*)sec.data, sec.size, (int)ok,
                 (int)Elm::globalStackMap().hasRecords());

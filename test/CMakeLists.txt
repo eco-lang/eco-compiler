@@ -157,6 +157,7 @@ add_executable(test
         allocator/TypeGraphTest.cpp
         allocator/SnapshotTest.cpp
         allocator/StackUnwindTest.cpp
+        allocator/StackMapTest.cpp
         support/NoCfiThunk.cpp
         embed/EcoValueTest.cpp
         embed/EcoBuilderTest.cpp

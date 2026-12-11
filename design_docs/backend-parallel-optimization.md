@@ -199,8 +199,8 @@ runtime:
   (`EcoBackend.cpp:80-84, 113`). `__eco_init_globals` is force-preserved. These are
   long-lived `RootSet` roots (HEAP_020), disjoint from stackmap roots, so they don't
   depend on which partition holds a function.
-- **Stackmaps already scale to many partitions.** `StackMap::parse`
-  (`runtime/src/allocator/StackMap.cpp:120-290`) has an outer multi-blob loop,
+- **Stackmaps already scale to many partitions.** The stack map index
+  (`StackMap::buildIndex` in `runtime/src/allocator/StackMap.cpp`) has an outer multi-blob loop,
   builds a blob-local function table per blob, and keys records by **absolute return
   address** (`funcAddr + instructionOffset`) — never by function id or patchpoint id
   — so N concatenated blobs never collide. No size caps. One-function-per-module
@@ -228,7 +228,7 @@ hands each to a callback. eco wraps it (`emitObjectFilesSplit`, `EcoBackend.cpp:
 with: serialize each partition to bitcode on the parent thread → re-parse into a
 **fresh `LLVMContext`** per worker thread → **fresh `TargetMachine`** per thread →
 emit one `.o` each in parallel → link (the linker concatenates `.text`/`.data` and
-the N `.llvm_stackmaps` blobs; `StackMap::parse` reads all blobs).
+the N `.llvm_stackmaps` blobs; the stack map index, `StackMap::lookup`, reads all blobs).
 
 Internally, under eco's `PreserveLocals=false`:
 

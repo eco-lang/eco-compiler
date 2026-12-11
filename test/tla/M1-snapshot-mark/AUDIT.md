@@ -951,3 +951,16 @@ modelled protocol or memory order of the collector is added, removed or reordere
 needed.** (plans/native-port-values.md step 9 had planned the entries in a reservation of their own with an
 entry mark bitmap set in `greyHPointer`, which would have changed this model; the LOS-cell layout was chosen so
 that it does not.)
+
+## 2026-12-11: the stack map index is built once, lazily (plans/lazy-stackmap-index.md) — new census pin StackMap.cpp `25208234e641`
+
+Change: `StackMap` (runtime/src/allocator/StackMap.cpp) no longer decodes the `__LLVM_StackMaps` section at
+startup. A parse only records where the section is; the first `StackMap::lookup` builds an index from return
+address to record, under a `std::once_flag`, then stores an atomic `ready` flag with release, which every later
+lookup reads with acquire. The census lines are that flag, its two memory orders and `<mutex>`. The index is not
+collector state: it is built from the read-only section inside the mutator's own pause (the first
+`collectStackRootsFromStackMap`, before any root is read), is never written again until the next parse (which must
+not race with any lookup, HEAP_098), and no marker, sweeper, helper or gang reads it. The walk reads the same
+stack slots, in the same t0 pause, as before (`root[r]`, `RootSlots`). No atomic step, lock, shared location of a
+modelled protocol or memory order of the collector is added, removed or reordered. **Verdict: no model change
+needed.**

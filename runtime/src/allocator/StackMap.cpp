@@ -1,7 +1,9 @@
 #include "StackMap.hpp"
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace Elm {
 
@@ -132,7 +134,7 @@ private:
 
 namespace {
 
-// Mixes a 64-bit return address for open-addressing table indexing (SplitMix64 finalizer).
+// Mixes a 64-bit return address for indexing the open-addressing table (SplitMix64 finalizer).
 inline uint64_t hashAddr(uint64_t x) {
     x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ULL;
@@ -142,115 +144,104 @@ inline uint64_t hashAddr(uint64_t x) {
     return x;
 }
 
-// Decodes one v3 stack map record starting at `offset` in `data` into `out`.
-void decodeRecordAt(const uint8_t* data, size_t size, size_t offset, StackMapRecord& out) {
-    BinaryReader reader(data + offset, size - offset);
-    out.patchPointID = reader.readU64();
-    out.instructionOffset = reader.readU32();
-    reader.skip(2); // reserved
-    uint16_t numLocations = reader.readU16();
-
-    out.locations.resize(numLocations);
-    for (uint16_t j = 0; j < numLocations; j++) {
-        auto& loc = out.locations[j];
-        // v3 location format (12 bytes):
-        //   [0:1]  uint16_t kind (byte 0 is kind, byte 1 reserved)
-        //   [2:3]  uint16_t sizeInBytes
-        //   [4:5]  uint16_t dwarfRegNum
-        //   [6:7]  uint16_t reserved
-        //   [8:11] int32_t  offset/smallConstant
-        uint16_t kindField = reader.readU16();
-        loc.kind = static_cast<StackMapLocation::Kind>(kindField & 0xFF);
-        loc.sizeInBytes = reader.readU16();
-        loc.dwarfRegNum = static_cast<uint16_t>(reader.readU32());
-        loc.offset = reader.readI32();
+// Grows `ix.slots` so that `n` records fit in it at most half full. The slots already filled are
+// moved directly, not through `insertRecord`, so `records`, `lo` and `hi` do not change.
+void reserveFor(StackMapIndex& ix, size_t n) {
+    if (n * 2 <= ix.slots.size())
+        return;
+    size_t cap = 1024;
+    while (cap < n * 2)
+        cap *= 2;
+    std::vector<StackMapIndex::Slot> grown(cap);
+    const size_t mask = cap - 1;
+    for (const StackMapIndex::Slot& slot : ix.slots) {
+        if (slot.offset == StackMapIndex::kEmpty)
+            continue;
+        size_t pos = static_cast<size_t>(hashAddr(slot.returnAddr)) & mask;
+        while (grown[pos].offset != StackMapIndex::kEmpty)
+            pos = (pos + 1) & mask;
+        grown[pos] = slot;
     }
+    ix.slots.swap(grown);
 }
 
-} // anonymous namespace
-
-bool StackMap::parse(const uint8_t* data, size_t size, uint64_t loadBase) {
-    owned_data_.clear();
-    raw_data_ = nullptr;
-    raw_size_ = 0;
-    load_base_ = loadBase;
-    indexed_ = false;
-    num_functions_ = 0;
-    num_records_ = 0;
-    index_.clear();
-    addr_lo_ = ~static_cast<uint64_t>(0);
-    addr_hi_ = 0;
-
-    if (!data || size < 16 || data[0] != 3)
-        return false;
-
-    owned_data_.assign(data, data + size);
-    raw_data_ = owned_data_.data();
-    raw_size_ = size;
-    return true;
-}
-
-bool StackMap::parseInPlace(const uint8_t* data, size_t size, uint64_t loadBase) {
-    owned_data_.clear();
-    raw_data_ = nullptr;
-    raw_size_ = 0;
-    load_base_ = loadBase;
-    indexed_ = false;
-    num_functions_ = 0;
-    num_records_ = 0;
-    index_.clear();
-    addr_lo_ = ~static_cast<uint64_t>(0);
-    addr_hi_ = 0;
-
-    if (!data || size < 16 || data[0] != 3)
-        return false;
-
-    raw_data_ = data;
-    raw_size_ = size;
-    return true;
-}
-
-void StackMap::insertIndex(uint64_t returnAddr, uint32_t offset) const {
-    if (index_.empty() || (num_records_ + 1) * 2 > index_.size()) {
-        size_t newCap = index_.empty() ? 1024 : index_.size() * 2;
-        std::vector<IndexSlot> newTable(newCap);
-        const size_t mask = newCap - 1;
-        for (const auto& slot : index_) {
-            if (slot.offset == kEmptyOffset)
-                continue;
-            size_t pos = static_cast<size_t>(hashAddr(slot.return_addr)) & mask;
-            while (newTable[pos].offset != kEmptyOffset)
-                pos = (pos + 1) & mask;
-            newTable[pos] = slot;
-        }
-        index_.swap(newTable);
-    }
-
-    const size_t mask = index_.size() - 1;
-    size_t pos = static_cast<size_t>(hashAddr(returnAddr)) & mask;
-    while (index_[pos].offset != kEmptyOffset) {
-        if (index_[pos].return_addr == returnAddr) {
-            // Later duplicate wins, matching the eager implementation.
-            index_[pos].offset = offset;
+// Records that the record at byte `offset` has return address `ra`. A later record with the same
+// return address replaces the earlier one, as the eager parser did. The caller has reserved room.
+void insertRecord(StackMapIndex& ix, uint64_t ra, uint64_t offset) {
+    const size_t mask = ix.slots.size() - 1;
+    size_t pos = static_cast<size_t>(hashAddr(ra)) & mask;
+    while (ix.slots[pos].offset != StackMapIndex::kEmpty) {
+        if (ix.slots[pos].returnAddr == ra) {
+            ix.slots[pos].offset = offset;
             return;
         }
         pos = (pos + 1) & mask;
     }
-    index_[pos].return_addr = returnAddr;
-    index_[pos].offset = offset;
-    num_records_++;
+    ix.slots[pos].returnAddr = ra;
+    ix.slots[pos].offset = offset;
+    ++ix.records;
+    if (ra < ix.lo)
+        ix.lo = ra;
+    if (ra >= ix.hi)
+        ix.hi = ra + 1;
 }
 
-void StackMap::ensureIndexed() const {
-    if (indexed_)
-        return;
-    indexed_ = true;
+} // anonymous namespace
 
-    if (!raw_data_ || raw_size_ < 16)
-        return;
+// The index of the current section, built once. A parse makes a new one, because a `std::once_flag`
+// cannot be reset.
+struct StackMap::Lazy {
+    std::atomic<bool> ready{false};  // Stored true, with release, only once `index` is complete.
+    std::once_flag once;
+    StackMapIndex index;
+};
 
-    BinaryReader reader(raw_data_, raw_size_);
-    std::vector<StackMapFunction> functions;
+StackMap::StackMap() = default;
+StackMap::~StackMap() = default;
+
+void StackMap::reset(uint64_t loadBase) {
+    owned_.clear();
+    owned_.shrink_to_fit();
+    data_ = nullptr;
+    size_ = 0;
+    load_base_ = loadBase;
+    lazy_.reset();
+}
+
+bool StackMap::parse(const uint8_t* data, size_t size, uint64_t loadBase) {
+    reset(loadBase);
+    if (!data || size < 16 || data[0] != 3)
+        return false;
+    owned_.assign(data, data + size);
+    data_ = owned_.data();
+    size_ = size;
+    lazy_ = std::make_unique<Lazy>();
+    return true;
+}
+
+bool StackMap::parseInPlace(const uint8_t* data, size_t size, uint64_t loadBase) {
+    reset(loadBase);
+    if (!data || size < 16 || data[0] != 3)
+        return false;
+    data_ = data;
+    size_ = size;
+    lazy_ = std::make_unique<Lazy>();
+    return true;
+}
+
+void StackMap::buildIndex(StackMapIndex& ix) const {
+    // Start from empty: `call_once` runs this again after an exception (`std::bad_alloc` from the
+    // table), and on glibc a child forked while another thread was in here runs it again in its own
+    // `call_once`. Either way the earlier attempt may have left a partial index.
+    ix = StackMapIndex{};
+    BinaryReader reader(data_, size_);
+
+    // A blob's function entries, kept while its records are read: record -> function is blob-local.
+    struct Function {
+        uint64_t address;      // The start address in the blob plus `load_base_`.
+        uint64_t recordCount;  // How many consecutive records, after the previous entries', it owns.
+    };
+    std::vector<Function> functions;
 
     while (reader.hasRemaining(16)) {
         // Blobs are 8-byte aligned within the section; absorb padding between blobs.
@@ -259,7 +250,8 @@ void StackMap::ensureIndexed() const {
             break;
 
         uint8_t version = reader.readU8();
-        // Not a v3 header here => trailing zero padding at the end of the section; stop.
+        // Not a v3 header here => trailing zero padding at the end of the section (or an
+        // unsupported version); stop.
         if (version != 3)
             break;
 
@@ -270,32 +262,27 @@ void StackMap::ensureIndexed() const {
         uint32_t numConstants = reader.readU32();
         uint32_t numRecords = reader.readU32();
 
-        // Pre-size the open-addressing table on the first blob to avoid repeated rehashes.
-        if (index_.empty() && numRecords > 0) {
-            size_t cap = 1024;
-            while (cap < static_cast<size_t>(numRecords) * 2)
-                cap *= 2;
-            index_.assign(cap, IndexSlot{});
-        }
+        // An upper bound: duplicates and dropped records leave the table emptier.
+        reserveFor(ix, ix.records + numRecords);
 
         functions.resize(numFunctions);
         for (uint32_t i = 0; i < numFunctions; i++) {
             functions[i].address = reader.readU64() + load_base_;
-            functions[i].stackSize = reader.readU64();
+            reader.skip(8); // stackSize
             functions[i].recordCount = reader.readU64();
         }
-        num_functions_ += numFunctions;
+        ix.functions += numFunctions;
 
-        // Skip constant pool entries (8 bytes each).
+        // The constant pool: nothing reads it (a `ConstantIndex` location is never a GC root).
         reader.skip(static_cast<size_t>(numConstants) * 8);
 
-        // Each function entry owns the next `recordCount` records, in order.
+        // Each function entry owns the next `recordCount` records, in order. Entries with no
+        // records are skipped by the inner loop.
         uint32_t funcIdx = 0;
-        uint32_t recordsForFunc = 0;
+        uint64_t recordsForFunc = 0;
 
         for (uint32_t i = 0; i < numRecords; i++) {
-            while (funcIdx < numFunctions &&
-                   recordsForFunc >= functions[funcIdx].recordCount) {
+            while (funcIdx < numFunctions && recordsForFunc >= functions[funcIdx].recordCount) {
                 recordsForFunc = 0;
                 funcIdx++;
             }
@@ -306,62 +293,126 @@ void StackMap::ensureIndexed() const {
             reader.skip(2); // reserved
             uint16_t numLocations = reader.readU16();
 
-            // Skip location entries (12 bytes each in v3), then align to 8 bytes.
+            // Location entries are 12 bytes each in v3; then padding to 8 bytes.
             reader.skip(static_cast<size_t>(numLocations) * 12);
             reader.alignTo(8);
 
-            // Skip live-outs (4 bytes each), then align to 8 bytes.
-            reader.skip(2); // padding
+            // Live-outs, 4 bytes each, after a 2-byte padding and their count; then padding to 8.
+            reader.skip(2);
             uint16_t numLiveOuts = reader.readU16();
             reader.skip(static_cast<size_t>(numLiveOuts) * 4);
             reader.alignTo(8);
 
-            // A record beyond every function entry's count has no function to give it an address.
-            if (funcIdx < numFunctions && recordOffset < kEmptyOffset) {
-                uint64_t returnAddr = functions[funcIdx].address + instructionOffset;
-                insertIndex(returnAddr, static_cast<uint32_t>(recordOffset));
-                if (returnAddr < addr_lo_)
-                    addr_lo_ = returnAddr;
-                if (returnAddr >= addr_hi_)
-                    addr_hi_ = returnAddr + 1;
+            // A record beyond every function entry's count has no function to give it an address,
+            // and is dropped.
+            if (funcIdx < numFunctions) {
+                const uint64_t returnAddr = functions[funcIdx].address + instructionOffset;
+                insertRecord(ix, returnAddr, recordOffset);
+#if ECO_GC_DEBUG
+                static size_t debugCount = 0;
+                if (debugCount < 20) {
+                    const StackMapRecordRef rec(data_ + recordOffset);
+                    fprintf(stderr, "[stackmap-parse] record %u: func=0x%lx instOff=%u -> key=0x%lx numLocs=%u\n",
+                            i, (unsigned long)functions[funcIdx].address, rec.instructionOffset(),
+                            (unsigned long)returnAddr, (unsigned)rec.numLocations());
+                    for (uint16_t j = 0; j < rec.numLocations() && j < 16; j++) {
+                        const StackMapLocation loc = rec.location(j);
+                        const char* kindName = loc.kind == 1 ? "Register" :
+                                               loc.kind == 2 ? "Direct" :
+                                               loc.kind == 3 ? "Indirect" :
+                                               loc.kind == 4 ? "Constant" :
+                                               loc.kind == 5 ? "ConstIdx" : "???";
+                        fprintf(stderr, "[stackmap-parse]   loc[%u] %s reg=%u off=%d size=%u\n",
+                                (unsigned)j, kindName, (unsigned)loc.dwarfRegNum,
+                                (int)loc.offset, (unsigned)loc.sizeInBytes);
+                    }
+                    debugCount++;
+                }
+#endif
             }
 
             recordsForFunc++;
         }
     }
+
+#if ECO_GC_DEBUG
+    // Printed when the index is built, at the first stack walk (or at startup in debug builds, whose
+    // `initStackMapFromSelf` calls `hasRecords()`).
+    {
+        size_t totalLocs = 0, nRegister = 0, nDirect = 0, nIndirect = 0, nConst = 0, nConstIdx = 0, nOther = 0;
+        size_t zeroLocRecords = 0;
+        for (const StackMapIndex::Slot& slot : ix.slots) {
+            if (slot.offset == StackMapIndex::kEmpty)
+                continue;
+            const StackMapRecordRef rec(data_ + slot.offset);
+            if (rec.numLocations() == 0)
+                zeroLocRecords++;
+            for (const StackMapLocation loc : rec.locations()) {
+                totalLocs++;
+                // Cast to integer so `default` remains reachable for values read from the binary that
+                // fall outside the enum.
+                switch (static_cast<unsigned>(loc.kind)) {
+                    case StackMapLocation::Register:      nRegister++; break;
+                    case StackMapLocation::Direct:        nDirect++; break;
+                    case StackMapLocation::Indirect:      nIndirect++; break;
+                    case StackMapLocation::Constant:      nConst++; break;
+                    case StackMapLocation::ConstantIndex: nConstIdx++; break;
+                    default:                              nOther++; break;
+                }
+            }
+        }
+        fprintf(stderr,
+                "[stackmap-summary] %zu records (%zu with 0 locs), %zu total locations\n"
+                "  Register=%zu Direct=%zu Indirect=%zu Constant=%zu ConstIndex=%zu Other=%zu\n",
+                ix.records, zeroLocRecords, totalLocs,
+                nRegister, nDirect, nIndirect, nConst, nConstIdx, nOther);
+    }
+#endif
 }
 
-bool StackMap::hasRecords() const {
-    ensureIndexed();
-    return num_records_ != 0;
+StackMapLookup StackMap::lookup() const {
+    StackMapLookup l;
+    if (!lazy_)
+        return l;
+    Lazy& lz = *lazy_;
+    // The fast path, taken by every walk but the first: one acquire load, which pairs with the release
+    // store below so that a thread that reads true sees the whole index. `std::call_once` alone is not
+    // a single load on libstdc++ (it sets two thread-locals and calls pthread_once even when done).
+    if (!lz.ready.load(std::memory_order_acquire)) {
+        // Threads that arrive together wait here until one of them has built the index.
+        std::call_once(lz.once, [this, &lz] {
+            buildIndex(lz.index);
+            lz.ready.store(true, std::memory_order_release);
+        });
+    }
+    l.index_ = &lz.index;
+    l.data_ = data_;
+    return l;
 }
 
 size_t StackMap::numRecords() const {
-    ensureIndexed();
-    return num_records_;
+    StackMapLookup l = lookup();
+    return l.index_ ? l.index_->records : 0;
 }
 
 size_t StackMap::numFunctions() const {
-    ensureIndexed();
-    return num_functions_;
+    StackMapLookup l = lookup();
+    return l.index_ ? l.index_->functions : 0;
 }
 
-const StackMapRecord* StackMap::findRecord(uint64_t returnAddress) const {
-    ensureIndexed();
-    if (returnAddress < addr_lo_ || returnAddress >= addr_hi_ || index_.empty())
-        return nullptr;
-
-    const size_t mask = index_.size() - 1;
+StackMapRecordRef StackMapLookup::find(uint64_t returnAddress) const {
+    // An empty index has lo > hi, so this also rejects every address when there are no records.
+    if (!index_ || returnAddress < index_->lo || returnAddress >= index_->hi)
+        return {};
+    const std::vector<StackMapIndex::Slot>& slots = index_->slots;
+    const size_t mask = slots.size() - 1;
     size_t pos = static_cast<size_t>(hashAddr(returnAddress)) & mask;
-    while (index_[pos].offset != kEmptyOffset) {
-        if (index_[pos].return_addr == returnAddress) {
-            thread_local StackMapRecord scratch;
-            decodeRecordAt(raw_data_, raw_size_, index_[pos].offset, scratch);
-            return &scratch;
-        }
+    while (slots[pos].offset != StackMapIndex::kEmpty) {
+        if (slots[pos].returnAddr == returnAddress)
+            return StackMapRecordRef(data_ + slots[pos].offset);
         pos = (pos + 1) & mask;
     }
-    return nullptr;
+    return {};
 }
 
 // The instance `globalStackMap()` returns.

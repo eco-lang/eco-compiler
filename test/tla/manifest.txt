@@ -202,6 +202,7 @@ census  00af54a14ecd18f9da648afa1b49786cd2de2bb5f2e2fc385ea18109346c7ec6  runtim
 census  81894732fcabcd2f5a50f16d3e6ee70c2ea9e8fdaf0c295caefb0b17bae2a67c  runtime/src/allocator/ExternalBody.cpp  -  M1,M8
 census  6b573f21bc92e8cb5825b369014dfe420f61aec4f98963ba30ece4ce00cd1fae  runtime/src/allocator/ExternalBody.hpp  -  M1,M8
 census  15538d06159c8b38979c725ee4766908db3707641b327f7334b5dfa7b26bec10  runtime/src/allocator/TypeGraph.cpp  -  M1
+census  25208234e64118313965e274d5a139b7395aa1260845a9aa65808801c84466f3  runtime/src/allocator/StackMap.cpp  -  M1
 census  b4b1d15a7664fd5a53f1478809a791459fe43bbf99454762dd8e3954d797ced1  runtime/src/allocator/ReservedArray.hpp  -  W4
 census  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  runtime/src/allocator/RootSet.hpp  -  M1
 census  e6ce850a9a95ab206443a84bea04db89bbd9ce2e51f23dab0e0a054d8c200dc3  runtime/src/allocator/RuntimeExports.cpp  -  M1

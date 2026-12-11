@@ -66,6 +66,7 @@
 #include "allocator/TypeGraphTest.hpp"
 #include "allocator/SnapshotTest.hpp"
 #include "allocator/StackUnwindTest.hpp"
+#include "allocator/StackMapTest.hpp"
 #include "embed/EcoValueTest.hpp"
 #include "embed/EcoBuilderTest.hpp"
 #include "embed/EcoJsonDriverTest.hpp"
@@ -1338,6 +1339,10 @@ int main(int argc, char* argv[]) {
     Testing::TestSuite stackUnwindTests("StackUnwind");
     registerStackUnwindTests(stackUnwindTests);
 
+    // The stack map table (plans/lazy-stackmap-index.md)
+    Testing::TestSuite stackMapTests("StackMap");
+    registerStackMapTests(stackMapTests);
+
     // The host's value cursor and type introspection (plans/native-port-values.md step 2)
     Testing::TestSuite ecoValueTests("EcoValue");
     registerEcoValueTests(ecoValueTests);
@@ -1582,6 +1587,7 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(typeGraphTests));
     suite.add(std::move(snapshotTests));
     suite.add(std::move(stackUnwindTests));
+    suite.add(std::move(stackMapTests));
     suite.add(std::move(ecoValueTests));
     suite.add(std::move(ecoBuilderTests));
     suite.add(std::move(ecoJsonDriverTests));

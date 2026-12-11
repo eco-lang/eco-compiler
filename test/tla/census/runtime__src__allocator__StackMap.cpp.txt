@@ -1,0 +1,4 @@
+#include <mutex>
+if (!lz.ready.load(std::memory_order_acquire)) {
+lz.ready.store(true, std::memory_order_release);
+std::atomic<bool> ready{false};

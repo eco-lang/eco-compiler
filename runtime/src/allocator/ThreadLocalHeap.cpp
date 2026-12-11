@@ -1467,8 +1467,10 @@ const std::unordered_set<HPointer*>& ThreadLocalHeap::collectRoots() {
 
 ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap() {
     StackWalkCounts counts;
-    StackMap& sm = globalStackMap();
-    if (!sm.hasRecords()) {
+    // The one check per walk that the stack map is indexed (it is indexed on the first walk); the
+    // frames below query the lookup without repeating it (HEAP_098).
+    const StackMapLookup sm = globalStackMap().lookup();
+    if (sm.empty()) {
 #if ECO_GC_DEBUG
         static bool warned = false;
         if (!warned) {
@@ -1500,13 +1502,14 @@ ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap(
     do {
         ++counts.frames_walked;
         uintptr_t ip = cur.ip();
-        const StackMapRecord* rec = sm.findRecord(ip + kIpToReturnAddressBias);
+        const StackMapRecordRef rec = sm.find(ip + kIpToReturnAddressBias);
         if (!rec) {
             continue;
         }
         ++counts.frames_matched;
 
-        for (const StackMapLocation& loc : rec->locations) {
+        // Each location is read from the section where it lies (HEAP_098).
+        for (const StackMapLocation loc : rec.locations()) {
             if (loc.kind != StackMapLocation::Indirect) {
                 continue;
             }

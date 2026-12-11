@@ -227,7 +227,8 @@ Let's separate concerns.
 **Essential for RS4GC and GC correctness:**
 
 - The `.llvm_stackmaps` section *exists* and is read by the runtime
-  (`eco_entry.cpp::initStackMapFromSelf` → `StackMap::parse`).
+  (`eco_entry.cpp::initStackMapFromSelf` → `StackMap::parseInPlace`, indexed by
+  the first stack walk's `StackMap::lookup`).
 - Each safepoint can be looked up by some key the runtime has access
   to at safepoint time — currently the return address into a function.
 - The `Location[]` records (register / stack-slot / derived-pointer
@@ -376,7 +377,7 @@ uintptr_t functionAddress =
 The runtime already knows `stackmapSectionBase` —
 `eco_entry.cpp::initStackMapFromSelf` reads the section's address via
 `dl_iterate_phdr` and passes it as `loadBase` to
-`StackMap::parse`. The plumbing exists.
+`StackMap::parseInPlace`. The plumbing exists.
 
 If we keep the field 8 bytes wide (uint64) but interpret the value as
 section-relative offset, the parser change is even smaller — no
