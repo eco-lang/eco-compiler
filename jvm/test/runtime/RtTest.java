@@ -137,6 +137,26 @@ public final class RtTest {
         String viaDbg2 = eco.runtime.DebugOutput.capture(() -> Rt.dbg2(i(42), 1, "lbl", 0));
         t.eq("dbg2 prints as dbg", viaDbg, viaDbg2);
         t.eq("dbg2 text", "lbl: 42\n", viaDbg2);
+
+        // Untyped eco.dbg (eco_dbg_print*, RuntimeExports.cpp:3798-3821).
+        t.eq("dbgUntyped Int", "[eco.dbg] -7\n", eco.runtime.DebugOutput.capture(() -> Rt.dbgUntyped(i(-7))));
+        t.eq("dbgUntyped Float", "[eco.dbg] 1.5\n",
+                eco.runtime.DebugOutput.capture(() -> Rt.dbgUntyped(Double.valueOf(1.5))));
+        t.eq("dbgUntyped Char", "[eco.dbg] 'a'\n",
+                eco.runtime.DebugOutput.capture(() -> Rt.dbgUntyped(Rt.boxChar('a'))));
+        t.eq("dbgUntyped String", "[eco.dbg] \"hi\"\n", eco.runtime.DebugOutput.capture(() -> Rt.dbgUntyped("hi")));
+        t.eq("dbgUntyped Empty", "[eco.dbg] <empty>\n",
+                eco.runtime.DebugOutput.capture(() -> Rt.dbgUntyped(Empty.INSTANCE)));
+
+        // arith.uitofp i64 -> f64 (LLVM uitofp: round to nearest, ties to even).
+        t.ok("unsignedToFloat 0", Rt.unsignedToFloat(0L) == 0.0);
+        t.ok("unsignedToFloat MAX", Rt.unsignedToFloat(MAX) == 9.223372036854775807E18);
+        t.ok("unsignedToFloat 2^63", Rt.unsignedToFloat(MIN) == 9.223372036854775808E18);
+        t.ok("unsignedToFloat -1 is 2^64", Rt.unsignedToFloat(-1L) == 1.8446744073709551616E19);
+        // 2^63 + 1025 is just above the midpoint between 2^63 and 2^63 + 2048: rounds up.
+        t.ok("unsignedToFloat sticky bit", Rt.unsignedToFloat(MIN + 1025) == 9.223372036854777856E18);
+        // 2^63 + 1024 is the midpoint: ties to even (2^63).
+        t.ok("unsignedToFloat tie to even", Rt.unsignedToFloat(MIN + 1024) == 9.223372036854775808E18);
         t.done();
     }
 

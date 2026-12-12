@@ -72,6 +72,20 @@ private:
     std::map<std::string, std::vector<u8>> entries;                  // Path -> contents, sorted.
 };
 
+/**
+ * One entry of a jar read by readStoredJar.
+ */
+struct JarEntry {
+    std::string path;    // Entry name as stored (directories end in '/').
+    std::vector<u8> data; // Uncompressed contents.
+};
+
+// Reads every entry of the jar (ZIP) at `path`, in central-directory order. Only STORED entries
+// are supported (JarWriter's output, or `jar --create --no-compress`): a compressed entry, a
+// ZIP64 or multi-disk archive, an encrypted entry or a CRC-32 mismatch is an error naming the
+// file. Used to bundle eco-runtime.jar into a program jar (E10).
+Result<std::vector<JarEntry>> readStoredJar(const std::string &path);
+
 // Writes `bytes` to `path` through a temporary file renamed into place, creating parent
 // directories.
 Status writeFileAtomically(const std::string &path, const std::vector<u8> &bytes);

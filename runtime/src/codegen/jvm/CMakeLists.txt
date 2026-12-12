@@ -42,11 +42,19 @@ add_custom_target(jvm-classfile-test
 )
 add_dependencies(jvm-classfile-test jvm-jdk eco-jvm-classfile-test)
 
-# --- eco-jvmc (plans/jvm-backend-05-lowering.md) ------------------------------------------------
-# The lowering eco dialect -> JVM classes and its driver. Like ecogen it links only the eco dialect
-# and MLIR's IR/parser libraries (no LLVM lowering). Not in ALL.
-add_llvm_executable(eco-jvmc
-    eco-jvmc.cpp
+# --- EcoJvmDriverStatic + eco-jvmc (plans/jvm-backend-05-lowering.md, jvm-phase2-08-driver.md) ---
+# The lowering eco dialect -> JVM classes and the file-to-jar driver (EcoJvmDriver.h), as a static
+# library. Like ecogen it links only the eco dialect and MLIR's IR/parser libraries (no LLVM
+# lowering). Two consumers:
+#   eco-jvmc   the command-line tool, a thin main over lowerFileToJar (not in ALL);
+#   eco        the unified binary links the library whole-archive (compiler/CMakeLists.txt
+#              eco_apply_unified_link), so EcoJvmNativeAPI.cpp's strong eco_jvm_lower_to_jar
+#              (EcoNativeAPI.h) replaces the weak stub and `eco make --output=x.jar` lowers in
+#              process. That object resolves eco-runtime.jar through eco::config::resolveFile
+#              (EcoBootConfig.cpp, in EcoNativeDriverStatic, which eco links); eco-jvmc never
+#              references it, so it is not linked there.
+set(_eco_jvm_lowering_srcs
+    EcoJvmDriver.cpp
     JvmLowering.cpp
     JvmSymbols.cpp
     JvmTypes.cpp
@@ -56,24 +64,38 @@ add_llvm_executable(eco-jvmc
     JvmOpsHeap.cpp
     JvmOpsCall.cpp
     JvmOpsList.cpp
-    PARTIAL_SOURCES_INTENDED
 )
-set_target_properties(eco-jvmc PROPERTIES EXCLUDE_FROM_ALL TRUE)
-target_include_directories(eco-jvmc PRIVATE
+add_library(EcoJvmDriverStatic STATIC EXCLUDE_FROM_ALL
+    ${_eco_jvm_lowering_srcs}
+    EcoJvmNativeAPI.cpp
+)
+target_include_directories(EcoJvmDriverStatic PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/..
     ${CMAKE_CURRENT_BINARY_DIR}/../include
 )
-target_link_libraries(eco-jvmc PRIVATE
+target_link_libraries(EcoJvmDriverStatic PUBLIC
     EcoJvmClassFile
     EcoDialect
     MLIRIR MLIRParser MLIRSupport MLIRFuncDialect MLIRArithDialect MLIRSCFDialect LLVMSupport
 )
-target_compile_features(eco-jvmc PRIVATE cxx_std_20)
-target_compile_options(eco-jvmc PRIVATE -Wno-ambiguous-reversed-operator)
-set_source_files_properties(eco-jvmc.cpp JvmLowering.cpp JvmSymbols.cpp JvmTypes.cpp JvmTypeTable.cpp
-    JvmFunction.cpp JvmOpsScalar.cpp JvmOpsHeap.cpp JvmOpsCall.cpp JvmOpsList.cpp
+target_compile_features(EcoJvmDriverStatic PRIVATE cxx_std_20)
+target_compile_options(EcoJvmDriverStatic PRIVATE -Wno-ambiguous-reversed-operator)
+# The build tree's runtime jar, the resolver's last fallback (jvm/CMakeLists.txt sets the path).
+target_compile_definitions(EcoJvmDriverStatic PRIVATE
+    "ECO_JVM_RUNTIME_JAR_BUILD_PATH=\"${ECO_JVM_RUNTIME_JAR}\"")
+set_source_files_properties(${_eco_jvm_lowering_srcs} EcoJvmNativeAPI.cpp eco-jvmc.cpp
     PROPERTIES OBJECT_DEPENDS "${ECO_TABLEGEN_OUTPUTS}")
+add_dependencies(EcoJvmDriverStatic EcoOpsIncGen)
+
+add_llvm_executable(eco-jvmc
+    eco-jvmc.cpp
+    PARTIAL_SOURCES_INTENDED
+)
+set_target_properties(eco-jvmc PROPERTIES EXCLUDE_FROM_ALL TRUE)
+target_include_directories(eco-jvmc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(eco-jvmc PRIVATE EcoJvmDriverStatic LLVMSupport)
+target_compile_features(eco-jvmc PRIVATE cxx_std_20)
 add_dependencies(eco-jvmc EcoOpsIncGen)
 
 # jvm-lowering-test: lowers each text-MLIR fixture in test/jvm/lowering/, runs it on the pinned JDK

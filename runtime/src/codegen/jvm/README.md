@@ -12,7 +12,7 @@ JVMS (Java SE 27) chapter 4; output is class-file major version 71 by default.
 |---|---|
 | `ClassFile.{h,cpp}` | `Status`, `Result<T>`, `Error`; `JType`, descriptor parsing; modified UTF-8; `ConstantPool`; `ClassWriter`; `MethodInfo`; `Acc::*` flags |
 | `CodeBuilder.{h,cpp}` | `CodeBuilder` (one method body), `Local`, `Label`, `Cond`, `Op`, `ArrayElem`, `FrameEncoding` |
-| `JarWriter.{h,cpp}` | `JarWriter` (deterministic stored jar, manifest), `crc32`, `writeFileAtomically` |
+| `JarWriter.{h,cpp}` | `JarWriter` (deterministic stored jar, manifest), `crc32`, `writeFileAtomically`, `readStoredJar` (reads a STORED jar's entries, for runtime bundling) |
 
 Link from a sibling target with `target_link_libraries(<tgt> PRIVATE EcoJvmClassFile)`; the
 include directory is this one (`#include "CodeBuilder.h"`).
@@ -128,23 +128,36 @@ the local headers (no data descriptors), no extra fields. Same input, same bytes
 ## The lowering and `eco-jvmc` (sub-plan 05)
 
 `eco-jvmc <in.mlir> -o <out.jar> [--classes-dir d] [--main-class Name] [--emit-map f]
-[--class-path cp] [--method-stats]` parses an eco-dialect module (bytecode or text) with the eco,
+[--class-path cp] [--bundle-runtime eco-runtime.jar] [--method-stats]` parses an eco-dialect module (bytecode or text) with the eco,
 func, arith and scf dialects (verified), lowers it and writes a deterministic jar. Run it with
 `java -Xverify:all -cp eco-runtime.jar:out.jar eco.program.Main`. Errors are
 `eco-jvmc: <message> in @<function>`; every unsupported op, type or attribute is one (with the
-profile switch that removes the op, where known), nothing is skipped. CMake target `eco-jvmc`
-(EcoDialect + MLIR IR/Parser/Func/Arith/SCF, no LLVM lowering; not in ALL).
+profile switch that removes the op, where known), nothing is skipped. CMake targets: `EcoJvmDriverStatic`, a static library of everything
+but `eco-jvmc.cpp` (EcoDialect + MLIR IR/Parser/Func/Arith/SCF, no LLVM lowering), which the unified
+`eco` links whole-archive (`compiler/CMakeLists.txt` `eco_apply_unified_link`); and `eco-jvmc` over
+it. Neither is in ALL.
+
+The manifest always ends with `Enable-Native-Access: ALL-UNNAMED`, so `java -jar` grants the kernels
+that call libc through the FFM API (`eco.kernel.io.Posix`) native access with no warning; with `-cp`
+the manifest does not apply and the launcher passes `--enable-native-access=ALL-UNNAMED`.
+`--bundle-runtime` copies every entry of a STORED runtime jar (the `jvm-runtime` target builds
+`eco-runtime.jar` with `jar --no-compress`) into the program jar, dropping its manifest and directory
+entries; a compressed entry or a name the program already has is an error. The result is still
+sorted and timestamped by `JarWriter`, so it is deterministic. `eco make --output=x.jar` runs this
+path in every host (docs/jvm-backend.md, JVM_DRIVER_001).
 
 | File | Contents |
 |---|---|
-| `eco-jvmc.cpp` | driver |
+| `eco-jvmc.cpp` | the tool: a thin main over `lowerFileToJar` |
+| `EcoJvmDriver.{h,cpp}` | `JarJob`, `lowerFileToJar`: parse and verify a file, lower, write the jar (manifest Main-Class, Class-Path, `Enable-Native-Access: ALL-UNNAMED`), bundle a stored runtime jar |
+| `EcoJvmNativeAPI.cpp` | `eco_jvm_lower_to_jar` (`../EcoNativeAPI.h`), the in-process driver of `eco make --output=x.jar` in the unified `eco`; finds the runtime jar (`ECO_JVM_RUNTIME_JAR`, then `eco::config::resolveFile` of `jvm/eco-runtime.jar`) |
 | `JvmLowering.{h,cpp}` | module level: top-level ops, partition retry on constant-pool overflow, kernel entry class, main class |
 | `JvmSymbols.{h,cpp}` | symbol map (pass 1): kernel binding, class partition, method names, wide functions, CAF fields, closure entries |
 | `JvmTypes.{h,cpp}` | `SsaKind` (D4), descriptors, runtime class names |
-| `JvmFunction.{h,cpp}` | one function -> one static method: local allocation, forwarding, control flow (`eco.case`, `scf.while`, `scf.if`), closure entries |
+| `JvmFunction.{h,cpp}` | one function -> one static method: local allocation, forwarding, control flow (`eco.case`, `scf.while`, `scf.for`, `scf.if`, `eco.joinpoint`/`eco.jump`), globals, closure entries |
 | `JvmOpsScalar.cpp` | constants, `eco.int/float/char/bool.*`, `arith.*` |
-| `JvmOpsHeap.cpp` | construct/project/box/aggregates, strings, lists, `eco.dbg` |
-| `JvmOpsCall.cpp` | `eco.call`, `eco.papCreate`, `eco.papCreateGroup`, `eco.papExtend` |
+| `JvmOpsHeap.cpp` | construct/project/box/aggregates, strings (invalid UTF-8 literals as native stores them), lists, `eco.dbg` (typed and untyped) |
+| `JvmOpsCall.cpp` | `eco.call` (direct, and indirect = saturated `Closure.apply`), `func.call`, `eco.papCreate`, `eco.papCreateGroup`, `eco.papExtend` |
 | `JvmOpsList.cpp` | the `eco.list.*` templates (one `eco.runtime.ListOps` call each; `filter_map` inline), `eco.project.closure` |
 | `JvmTypeTable.cpp` | `eco.type_table` -> payload of `design_docs/jvm-backend/type-table-format.md` |
 
@@ -152,12 +165,51 @@ Program layout: defined functions in classes `eco/program/P0, P1, ...` (module o
 estimated constant-pool slots and method count; a pool overflow halves the budget and redoes the
 partition), one public static method each, named by the MLIR symbol with `~` and `. ; [ / < >`
 escaped as `~XX`. A function with more than 255 parameter slots takes one `Object[]` of boxed
-arguments. Kernels bind to `eco/kernel/elm/<Module>.<name>` with the descriptor of their MLIR
-declaration. A CAF thunk caches its value in a private static field `<m>~caf` beside it. A closure
+arguments. Kernels bind through one table (`kernelBindingRules` in `JvmSymbols.cpp`, phase-2 E1;
+`test/scripts/jvm-check-kernel-abi.sh` carries a copy), with the descriptor of their MLIR declaration:
+
+| Symbol | Java method |
+|---|---|
+| `Elm_Kernel_<Module>_<name>` | `eco.kernel.elm.<Module>.<name>` |
+| `Eco_Kernel_<Module>_<name>` | `eco.kernel.eco.<Module>.<name>` (eco/kernel, eco/system and eco/experimental: their module names are disjoint) |
+| `Eco_System_registerManager_<Home>` | `eco.kernel.eco.Managers.registerManager_<Home>()Object` (`<Home>` is the module with `.` as `_`) |
+
+`<Module>` is the text up to the first underscore; typed suffixes (`_Int`, ...) stay in the name. A
+name that is a Java reserved word, `_` or one of `true`, `false`, `null` gets `_` appended
+(`Eco_Kernel_MVar_new` -> `MVar.new_`; it is the only one among all known kernel symbols); contextual
+keywords (`var`, `yield`, `record`) are left alone. Any other prefix is a lowering error. A CAF thunk caches its value in a private static field `<m>~caf` beside it. A closure
 target gets `<m>~entry(Object[])Object` (unbox each slot to the parameter type, call, box the
-result); kernel targets get theirs in `eco/program/K`; a capture-free closure of arity <= 20 is one
+result); kernel targets get theirs in `eco/program/K`, named `<class below eco/kernel/>~k~<name>` escaped
+(`elm~2FBasics~k~identity~entry`); a capture-free closure of arity <= 20 is one
 shared object made by `<m>~clo()` (HEAP_033). `eco/program/Main`: `<clinit>` registers the type
 table, `main(String[])` calls `EcoMain.run` with a handle to `@main`.
+
+Beyond compiler output, the lowering accepts the shapes of the hand-written `.mlir` fixtures
+(`test/codegen`, `test/span-codegen`; sub-plan 07 runs them): an `@main` returning a primitive or
+nothing (ignored, as natively), `func.return`/`func.call`, modules without `eco.type_table`, untyped
+`eco.dbg` (one `[eco.dbg] ` line per operand through `Rt.dbgUntyped`, as `eco_dbg_print*`), non-CAF
+`eco.global` (public static fields of `eco/program/G`, null at start; an `initializer` is ignored as
+natively), indirect `eco.call`, `scf.for`, float and integer `arith.*` ops, `eco.hash` (every kind through
+`eco.kernel.eco.ValueHash`, the one Java port of the native value-hash walker; never compiler output
+under the profile), and
+`eco.joinpoint`/`eco.jump` with the native general lowering's meaning (continuation first, a jump is a
+parallel move into the body's arguments, an `eco.return` directly in a joinpoint region continues
+after the joinpoint; the SCF pass's rewrite of loop-shaped joinpoints is not reproduced).
+
+`eco.case` dispatch follows the native lowering exactly (E3, `lowerCase`): a two-way case that
+`EcoControlFlowToSCF`'s `CaseToScfIfPattern` would take (every region yields, no `eco.joinpoint`
+ancestor, no nested `str` case) takes region 1 iff the key equals `tags[1]`, else region 0 (an `i1`
+key: `tags[1] == 1 ? key : !key`); every other case takes the first region whose tag equals the
+key, else the last. The two rules differ only for a key matching no tag.
+
+Runtime contract for kernel values (`eco.runtime`): a kernel value class that Elm's `==` must
+compare by content implements `eco.runtime.StructuralValue` (`structEquals(Object)`; `ElmBytes`
+does); a kernel value that is a `Custom` with reserved tags registers
+`Structural.registerCustomEquality(minTag, maxTag, eq)` (elm/json's Values, 0xFFF0-0xFFF5, through
+`Structural.setJsonEquality`). Both are consulted at any depth and for `/=`; ordering needs no hook
+(natively `compare` treats such values as equal). Untyped printing uses `eco.runtime.DebugRender`; a
+kernel value the typed printer shows as the value it wraps (eco/system's `Hash.Hashed`) implements
+`eco.runtime.TypedWrapper` (`wrappedValue()`).
 
 Code size (the 64 KB method limit): constants are re-emitted at each use; a projection with one use
 in the same block is emitted at that use; a single-use value consumed first by the next op stays on
@@ -166,8 +218,9 @@ a wide function's arguments are read from its array at each use; `eco.dbg` of tw
 `Rt.dbg2`. The largest method in the corpus is about 55 KB.
 
 Tests: `cmake --build build --target jvm-lowering-test` runs the fixtures of `test/jvm/lowering/`
-(`run-lowering-tests.sh`: lower twice and compare the jars, run with `-Xverify:all`, compare the
-output). `test/scripts/jvm-lower-corpus.sh [--run]` sweeps the G1 corpus.
+(`run-lowering-tests.sh`: lower twice and compare the jars, check `// MAP:` lines against the
+symbol map, run with `-Xverify:all`, compare the output). `case-dispatch`, `joinpoints` and
+`fixture-shapes` carry native `ecoc -emit=jit` output as their expectation. `test/scripts/jvm-lower-corpus.sh [--run]` sweeps the G1 corpus.
 
 ## Tests
 

@@ -40,7 +40,7 @@
 //   `elm make` rejects it and its CHECK lines match the compiler's output. It needs no `main`.
 //   4. `-- LINUX-ONLY:` as in run-js-e2e.js. There is no other skip: a test whose behaviour
 //      differs between eco and Elm belongs in test/eco-divergence, which this runner does not run.
-//      `-- LINUX-ONLY:` as in run-js-e2e.js; `-- XFAIL-NATIVE:` and `-- SKIP-AOT:` are ignored.
+//      `-- LINUX-ONLY:` as in run-js-e2e.js; `-- XFAIL-NATIVE:`, `-- SKIP-AOT:` and `-- SKIP-JVM:` are ignored.
 //   --record <TestName> runs one test without checking it and prints each non-empty output
 //   line as `-- CHECK: <line>`; it fails if the run fails or prints non-ASCII.
 // Each test's output is kept in .../out/<Name>.log. Each project prints

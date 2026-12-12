@@ -74,6 +74,10 @@ Elm's kernels have one child document, and the two Eco libraries share the other
 
 [system-libraries.md](system-libraries.md) covers `eco/kernel` and `eco/system`. Both are Elm packages over C++ kernels for native code and JavaScript kernels for Node, and both expose only neutral values. `eco/system` is derived from the Node library of Gren, a language close to Elm, and covers files, processes, streams, sockets, TLS, WebSockets and an HTTP server on top of a network reactor and worker services. Because these packages invent their APIs, they carry their own rules for threads, rooting, errors and keeping a program alive while work is pending.
 
+## A second implementation, in Java
+
+Every kernel of the three libraries also exists in Java, for the JVM backend ([jvm-backend.md](../backend/jvm-backend.md)). The same compiler output calls them: `Elm_Kernel_<Module>_<name>` binds to `eco.kernel.elm.<Module>.<name>` and `Eco_Kernel_<Module>_<name>` to `eco.kernel.eco.<Module>.<name>`, with the descriptor derived from the declaration the compiler wrote, so the compiler still owns the call (JVM_KERN_001). The Java kernels are ports of the C++ files, not of the JavaScript originals, because the C++ is what the tests define as correct, and their output must equal it byte for byte (JVM_KERN_002). That makes the C++ the specification of three implementations: native, the JavaScript twins of the two Eco libraries, and Java. Behaviour the JVM cannot reproduce is written down at the code and in the JVM theory page, never approximated silently.
+
 ## Where kernel changes belong
 
 A kernel change fits when it adds behavior in C++ and leaves the calling convention, the kernel's facts and its type to the compiler's tables, when it keeps IO inside task bindings, and when it passes only neutral values across the boundary. A change that moves one of those decisions somewhere else breaks the theory.
@@ -101,7 +105,7 @@ A kernel change fits when it adds behavior in C++ and leaves the calling convent
 
 ## References
 
-Parent: [eco.md](../../../THEORY.md). Children: [elm-kernel.md](elm-kernel.md), [system-libraries.md](system-libraries.md). Related: [runtime.md](../runtime/runtime.md) for the scheduler and the collector.
+Parent: [eco.md](../../../THEORY.md). Children: [elm-kernel.md](elm-kernel.md), [system-libraries.md](system-libraries.md). Related: [runtime.md](../runtime/runtime.md) for the scheduler and the collector, [jvm-backend.md](../backend/jvm-backend.md) for the Java kernels.
 
 Code and documents:
 

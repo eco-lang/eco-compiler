@@ -216,6 +216,56 @@ bool FunctionLowerer::lowerScalarOp(mlir::Operation *op, bool &handled) {
         pop(op->getResult(0));
         return true;
     }
+    if (n == "eco.int.bitmap_index") {
+        // popcount((u32)bitmap & ((1 << (index & 31)) - 1)) (Ops: EcoArithOps.td IntBitmapIndexOp;
+        // EcoToLLVMArith.cpp IntBitmapIndexOpLowering; system-kernel-cpp BitmapExports.cpp:14-17).
+        // The mask is below 2^31, so it also clears bits 32-63.
+        push(op->getOperand(0));
+        cb.lconst(1);
+        push(op->getOperand(1));
+        cb.op(Op::L2I);
+        cb.iconst(31);
+        cb.op(Op::IAnd);
+        cb.op(Op::LShl);
+        cb.lconst(1);
+        cb.op(Op::LSub);
+        cb.op(Op::LAnd);
+        cb.invokeStatic("java/lang/Long", "bitCount", "(J)I");
+        cb.op(Op::I2L);
+        pop(op->getResult(0));
+        return true;
+    }
+    if (n == "eco.hash") {
+        // eco.hash (hand-written fixtures; the JVM profile's hashIntrinsic=false keeps it out of
+        // compiler output). EcoToLLVMArith.cpp HashOpLowering hashes an Int, Float, Char or Bool
+        // inline exactly as the runtime walker does, a String through eco_hash_string, a Hashed as
+        // its stored hash and any other value through eco_hash_value. The one Java implementation of
+        // that walker is the eco/kernel ValueHash class (a port of runtime/src/allocator/ValueHash.cpp,
+        // bit-exact), so every kind calls it: hashInt / hashFloat / hashChar for the raw kinds, hash
+        // (Object) for the rest, a Bool boxed to Boolean (the True/False constant words), a Hashed
+        // answering its stored hash. Result in [1, 2^32).
+        auto kind = op->getAttrOfType<mlir::StringAttr>("kind");
+        if (!kind) {
+            return fail(op, "eco.hash without a kind");
+        }
+        constexpr const char *VH = "eco/kernel/eco/ValueHash";
+        llvm::StringRef k = kind.getValue();
+        push(op->getOperand(0));
+        if (k == "int") {
+            cb.invokeStatic(VH, "hashInt", "(J)J");
+        } else if (k == "float") {
+            cb.invokeStatic(VH, "hashFloat", "(D)J");
+        } else if (k == "char") {
+            cb.invokeStatic(VH, "hashChar", "(I)J");
+        } else if (k == "bool" || k == "string" || k == "value" || k == "hashed") {
+            box(kindOf(op->getOperand(0), op));
+            cb.invokeStatic(VH, "hash", "(Ljava/lang/Object;)J");
+        } else {
+            return fail(op, "eco.hash of kind '" + k.str() + "'");
+        }
+        pop(op->getResult(0));
+        return true;
+    }
     if (n == "eco.bool.not") {
         push(op->getOperand(0));
         cb.iconst(1);
@@ -436,6 +486,117 @@ bool FunctionLowerer::lowerArithOp(mlir::Operation *op, bool &handled) {
             cb.iconst(1);
             cb.op(Op::IAnd);
         }
+        pop(op->getResult(0));
+        return true;
+    }
+    // Float arithmetic (hand-written fixtures): IEEE 754 binary64, as LLVM's fadd/fsub/fmul/fdiv/fneg
+    // and fmod (arith.remf) are; dneg flips the sign of a NaN as LLVM fneg does.
+    struct FloatBin {
+        const char *name;
+        Op insn;
+    };
+    static constexpr FloatBin FloatBins[] = {
+        {"arith.addf", Op::DAdd}, {"arith.subf", Op::DSub}, {"arith.mulf", Op::DMul},
+        {"arith.divf", Op::DDiv}, {"arith.remf", Op::DRem},
+    };
+    for (const FloatBin &b : FloatBins) {
+        if (n != b.name) {
+            continue;
+        }
+        if (kindOf(op->getResult(0), op) != SsaKind::F64) {
+            return fail(op, n.str() + " on " + typeStr(op->getResult(0).getType()));
+        }
+        push(op->getOperand(0));
+        push(op->getOperand(1));
+        cb.op(b.insn);
+        pop(op->getResult(0));
+        return true;
+    }
+    if (n == "arith.negf") {
+        if (kindOf(op->getResult(0), op) != SsaKind::F64) {
+            return fail(op, "arith.negf on " + typeStr(op->getResult(0).getType()));
+        }
+        push(op->getOperand(0));
+        cb.op(Op::DNeg);
+        pop(op->getResult(0));
+        return true;
+    }
+    if (n == "arith.maximumf" || n == "arith.minimumf") {
+        // IEEE 754-2019 maximum / minimum (NaN-propagating, -0 < +0), which Math.max/min are.
+        push(op->getOperand(0));
+        push(op->getOperand(1));
+        cb.invokeStatic("java/lang/Math", n == "arith.maximumf" ? "max" : "min", "(DD)D");
+        pop(op->getResult(0));
+        return true;
+    }
+    if (n == "arith.sitofp" || n == "arith.uitofp" || n == "arith.fptosi" || n == "arith.bitcast") {
+        SsaKind from = kindOf(op->getOperand(0), op), to = kindOf(op->getResult(0), op);
+        push(op->getOperand(0));
+        if (n == "arith.sitofp" && from == SsaKind::I64 && to == SsaKind::F64) {
+            cb.op(Op::L2D);
+        } else if (n == "arith.sitofp" && from == SsaKind::I32 && to == SsaKind::F64) {
+            cb.op(Op::I2D);
+        } else if (n == "arith.uitofp" && from == SsaKind::I32 && to == SsaKind::F64) {
+            cb.op(Op::I2L);
+            cb.lconst(0xFFFFFFFFLL);
+            cb.op(Op::LAnd);
+            cb.op(Op::L2D);
+        } else if (n == "arith.uitofp" && from == SsaKind::I64 && to == SsaKind::F64) {
+            callRt("unsignedToFloat", "(J)D");
+        } else if (n == "arith.fptosi" && from == SsaKind::F64 && to == SsaKind::I64) {
+            // Out of range is poison in LLVM; the JVM saturates (and gives 0 for NaN).
+            cb.op(Op::D2L);
+        } else if (n == "arith.bitcast" && from == SsaKind::I64 && to == SsaKind::F64) {
+            // Raw bits: NaN payloads are kept (Double.longBitsToDouble does not canonicalise).
+            cb.invokeStatic("java/lang/Double", "longBitsToDouble", "(J)D");
+        } else if (n == "arith.bitcast" && from == SsaKind::F64 && to == SsaKind::I64) {
+            cb.invokeStatic("java/lang/Double", "doubleToRawLongBits", "(D)J");
+        } else if (n == "arith.bitcast" && from == to) {
+            // A no-op cast between equal JVM kinds.
+        } else {
+            return fail(op, n.str() + " from " + typeStr(op->getOperand(0).getType()) + " to " +
+                                typeStr(op->getResult(0).getType()) + " is not supported");
+        }
+        pop(op->getResult(0));
+        return true;
+    }
+    if (n == "arith.divsi" || n == "arith.remsi" || n == "arith.divui" || n == "arith.remui") {
+        // LLVM sdiv/srem/udiv/urem. Division by zero (and sdiv of the minimum by -1) is undefined
+        // natively, which traps on x86-64 (SIGFPE); on the JVM division by zero throws
+        // ArithmeticException (an internal error, exit 3) and MIN / -1 wraps.
+        SsaKind k = kindOf(op->getResult(0), op);
+        if (k != SsaKind::I64 && k != SsaKind::I32) {
+            return fail(op, n.str() + " on " + typeStr(op->getResult(0).getType()));
+        }
+        push(op->getOperand(0));
+        push(op->getOperand(1));
+        bool l = k == SsaKind::I64;
+        if (n == "arith.divsi") {
+            cb.op(l ? Op::LDiv : Op::IDiv);
+        } else if (n == "arith.remsi") {
+            cb.op(l ? Op::LRem : Op::IRem);
+        } else {
+            const char *owner = l ? "java/lang/Long" : "java/lang/Integer";
+            const char *desc = l ? "(JJ)J" : "(II)I";
+            cb.invokeStatic(owner, n == "arith.divui" ? "divideUnsigned" : "remainderUnsigned", desc);
+        }
+        pop(op->getResult(0));
+        return true;
+    }
+    if (n == "arith.shli" || n == "arith.shrsi" || n == "arith.shrui") {
+        // A shift amount of at least the bit width is poison in LLVM; the JVM masks it.
+        SsaKind k = kindOf(op->getResult(0), op);
+        if (k != SsaKind::I64 && k != SsaKind::I32) {
+            return fail(op, n.str() + " on " + typeStr(op->getResult(0).getType()));
+        }
+        bool l = k == SsaKind::I64;
+        push(op->getOperand(0));
+        push(op->getOperand(1));
+        if (l) {
+            cb.op(Op::L2I);
+        }
+        cb.op(n == "arith.shli" ? (l ? Op::LShl : Op::IShl) : n == "arith.shrsi" ? (l ? Op::LShr : Op::IShr)
+                                                                                 : (l ? Op::LUShr : Op::IUShr));
         pop(op->getResult(0));
         return true;
     }

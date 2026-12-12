@@ -149,3 +149,24 @@ regression to the stages before it, before further self-compile cycles burn.
 
 See [bootstrap.md](bootstrap.md) for where the gates sit in the chain and the
 commands that drive them.
+
+## 7. JVM backend tests
+
+The JVM backend ([jvm-backend.md](jvm-backend.md)) runs the same corpus on a
+second target, with its own runners. None of them is part of `check` or
+`full` (unless `full` is configured with `-DECO_FULL_JVM=ON`) or of CI.
+
+```bash
+cmake --build build --target jvm-e2e-full     # E2E tier e2e: the 22 registered suites, 1,919 tests
+cmake --build build --target jvm-e2e-stress   # stress-elm (115) at -n 10 -m 50
+cmake --build build --target jvm-fixtures     # the .mlir fixtures that can run on the JVM (235 of 522)
+cmake --build build --target jvm-selftest     # Java self-tests of the runtime and kernels
+cmake --build build --target run-jar-output-tests   # eco make --output=x.jar
+```
+
+The E2E runner is `test/scripts/run-jvm-e2e.js` (`--tier`, `--suite`,
+`--filter`/`TEST_FILTER`, `--list`, `--help`). It reads the same directives
+through its own port of `test/CheckPatterns.hpp`, plus `-- SKIP-JVM: <reason>`,
+which only it reads. The fixture runner is `test/scripts/run-jvm-fixtures.js`;
+its manifest `test/jvm/fixtures-manifest.tsv` must have a row for every
+`.mlir` file (`--self-test` checks it).

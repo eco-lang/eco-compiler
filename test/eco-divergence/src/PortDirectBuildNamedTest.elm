@@ -14,6 +14,7 @@ The hosts are test/support/DirectHarness.hpp (`sealNamed` -> `sealedNamed`,
 -}
 
 -- DIVERGENCE: Elm 0.19.1 rejects Bytes port payloads; there is no host-side builder on the JS backend
+-- SKIP-JVM: the stale-read refusal needs a moving collector forced inside a direct build (ECO_VALUE_STALE); JVM values do not move
 -- ENV: ECO_TEST_DIRECT_COLLECT=2
 -- CHECK: PortDirectBuildNamedTest sealed: ("notes",[59,63,46,42])
 -- CHECK: PortDirectBuildNamedTest stale: ("stale",[59,63,46,42])

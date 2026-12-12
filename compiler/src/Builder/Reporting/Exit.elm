@@ -2675,8 +2675,9 @@ toModuleNameConventionTable srcDir names =
 files that could not be read. `GenerateCannotOptimizeDebugValues` carries the
 modules that use `Debug`, which `--optimize` forbids.
 
-`GenerateMonomorphizationError` and `GenerateNativeDriverError` carry an error
-message from the monomorphizer and from lowering the MLIR to a native binary.
+`GenerateMonomorphizationError`, `GenerateNativeDriverError` and
+`GenerateJvmDriverError` carry an error message from the monomorphizer, from
+lowering the MLIR to a native binary and from lowering it to a jar.
 
 -}
 type Generate
@@ -2685,6 +2686,7 @@ type Generate
     | GenerateCannotOptimizeDebugValues ModuleName.Raw (List ModuleName.Raw)
     | GenerateMonomorphizationError String
     | GenerateNativeDriverError String
+    | GenerateJvmDriverError String
 
 
 {-| Whether a monomorphization error message, by its prefix, describes a
@@ -2829,6 +2831,22 @@ toGenerateReport problem =
                         ++ "rc=-1 \"native driver unavailable\" error."
                 ]
 
+
+        GenerateJvmDriverError errorMessage ->
+            Help.report "JVM LOWERING ERROR"
+                Nothing
+                "Lowering MLIR to a runnable jar failed:"
+                [ D.fromChars errorMessage |> D.red |> D.indent 4
+                , D.reflow <|
+                    "The JVM lowering (eco-jvmc) rejected the program, or could not be found or "
+                        ++ "run. The MLIR it was given is kept in the build directory's build/ "
+                        ++ "folder, so `eco-jvmc <that file> -o app.jar` reproduces the failure."
+                , D.toSimpleNote <|
+                    "eco-jvmc is found through the ECO_JVMC environment variable, beside the "
+                        ++ "compiler, or on PATH, and the JVM runtime jar through "
+                        ++ "ECO_JVM_RUNTIME_JAR or the installation's lib/eco-runtime/jvm/. An "
+                        ++ "`eco` built without the JVM backend reports rc=-1 here."
+                ]
 
 
 -- ====== CORRUPT CACHE ======

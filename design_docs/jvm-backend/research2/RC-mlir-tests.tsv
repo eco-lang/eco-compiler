@@ -1,0 +1,518 @@
+suite	file	kind	subkind	run_lines(emit;!=not)	jit_flags	eco_jvmc_today	shim_lower	shim_exit	shim_match	native_output_identical	jvm_blockers_after_tier1	jvm_tier	note
+test/codegen	aggregate_boundary_unboxed_ok.mlir	C	ir:llvm	llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	allocate_closure_funcptr.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	allocate_closure_large_arity.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	allocate_generic.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.allocate' (JVM profile: reference counting and allocation ops are never compiler	eco-jvmc: unsupported op 'eco.allocate' (JVM profile: reference counting and allocation ops are never compiler				op:eco.allocate	c-repr	
+test/codegen	allocate_lowlevel.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	eco-jvmc: unsupported op 'eco.allocate_string' (JVM profile: reference counting and allocation ops are never c				op:eco.allocate_string	c-repr	
+test/codegen	allocate_needs_root.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.allocate' (JVM profile: reference counting and allocation ops are never compiler	eco-jvmc: unsupported op 'eco.allocate' (JVM profile: reference counting and allocation ops are never compiler				op:eco.allocate	c-repr	
+test/codegen	allocate_string_sizes.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.allocate_string' (JVM profile: reference counting and allocation ops are never c	eco-jvmc: unsupported op 'eco.allocate_string' (JVM profile: reference counting and allocation ops are never c				op:eco.allocate_string	c-repr	
+test/codegen	allocate_string_zero_size.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.allocate_string' (JVM profile: reference counting and allocation ops are never c	eco-jvmc: unsupported op 'eco.allocate_string' (JVM profile: reference counting and allocation ops are never c				op:eco.allocate_string	c-repr	
+test/codegen	arithmetic_bitwise.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	arithmetic_bitwise_identity.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	arithmetic_bitwise_shift_edge.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	arithmetic_cmp.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	arithmetic_float.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	arithmetic_float_cmp_nan.mlir	A	jit	jit		eco-jvmc: unsupported op 'arith.divf'	eco-jvmc: unsupported op 'arith.divf'				op:arith.divf	b2	
+test/codegen	arithmetic_float_conversion_edge.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	eco-jvmc: unsupported op 'arith.divf'				op:arith.divf	b2	
+test/codegen	arithmetic_float_infinity.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	arithmetic_float_minmax_special.mlir	A	jit	jit		eco-jvmc: unsupported op 'arith.divf'	eco-jvmc: unsupported op 'arith.divf'				op:arith.divf	b2	
+test/codegen	arithmetic_float_nan.mlir	A	jit	jit		eco-jvmc: unsupported op 'arith.divf'	eco-jvmc: unsupported op 'arith.divf'				op:arith.divf	b2	
+test/codegen	arithmetic_int.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	arithmetic_int_minmax.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	arithmetic_int_overflow.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	arithmetic_modby_negative.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	arithmetic_pow_edge.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	arithmetic_remainderby_edge.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	array_kind_set.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect span/bytes	d-llvm	
+test/codegen	bitmap_index_ctpop.mlir	A	jit+ir	mlir-llvm,jit		eco-jvmc: unsupported op 'eco.int.bitmap_index'	eco-jvmc: unsupported op 'eco.int.bitmap_index'				op:eco.int.bitmap_index	b2	
+test/codegen	bool_and.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	bool_demorgan.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	bool_not.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	bool_or.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	bool_xor.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	box_assert_aborts.mlir	A	jit	jit!	-forbid-primitive-boxes	eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	no	no		d-native-flag	jit line passes ecoc flag -forbid-primitive-boxes
+test/codegen	box_bool_values.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	box_char_unicode.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	box_float_special.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	box_int_range.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	box_primitive_always_calls_runtime.mlir	C	ir:llvm	llvm		eco-jvmc: the module has no @main() -> !eco.value						d-native	
+test/codegen	box_unbox.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	box_unbox_bool_roundtrip.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	box_unbox_extreme.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	eco-jvmc: unsupported op 'arith.divf'				op:arith.divf op:arith.negf	b2	
+test/codegen	box_unbox_nan_preservation.mlir	A	jit	jit		eco-jvmc: unsupported op 'arith.divf'	eco-jvmc: unsupported op 'arith.divf'				op:arith.bitcast op:arith.divf	b2	
+test/codegen	caf_memo_basic.mlir	A	jit+ir	mlir-llvm,jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	caf_memo_caller_fast.mlir	A	jit+ir	mlir-llvm,jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	caf_memo_constant.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	caf_memo_enum.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	caf_memo_gc.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	call_direct.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	call_direct_many_args.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	call_direct_void.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	call_indirect.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	call_indirect_closure_only.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	call_indirect_float_result.mlir	A	jit	jit		eco-jvmc: unsupported op 'arith.mulf'	eco-jvmc: unsupported op 'arith.mulf'				op:arith.mulf	b2	
+test/codegen	call_indirect_many_captured.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	call_indirect_zero_args.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	call_indirect_zero_captured.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	call_purity_attr_conservative.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')						d-native	
+test/codegen	call_purity_attr_indirect.mlir	B	verify	mlir!		error: 'eco.call' op 'eco.cse_safe' is only valid on a direct call (requires the 'callee' attribute)						B-jvmc-same-diag	
+test/codegen	call_purity_attr_musttail.mlir	B	verify	mlir!		error: 'eco.call' op 'eco.cse_safe' must not be set on a musttail call						B-jvmc-same-diag	
+test/codegen	call_purity_attr_roundtrip.mlir	D	parse-print	mlir		eco-jvmc: @Elm_Kernel_String_length is a declaration without a body and not a kernel						backend-independent	
+test/codegen	call_purity_attr_stripped.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')						d-native	
+test/codegen	call_purity_attr_survives_eco.mlir	C	ir:mlir-eco	mlir-eco		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')						d-native	
+test/codegen	call_purity_cse_merge.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	caphoist_plan_decl_callee.mlir	C	ir:llvm	llvm		error: Dialect `llvm' not found for custom op 'llvm.module_flags'						d-native	
+test/codegen	caphoist_plan_external_covered.mlir	C	neg-late:llvm	llvm!		error: Dialect `llvm' not found for custom op 'llvm.module_flags'						d-native	
+test/codegen	caphoist_plan_gcleaf_covered.mlir	C	ir:llvm	llvm		error: Dialect `llvm' not found for custom op 'llvm.module_flags'						d-native	
+test/codegen	caphoist_plan_listtail_mistabled.mlir	C	neg-late:llvm	llvm!		error: Dialect `llvm' not found for custom op 'llvm.module_flags'						d-native	
+test/codegen	caphoist_plan_loop_covered.mlir	C	neg-late:llvm	llvm!		error: Dialect `llvm' not found for custom op 'llvm.module_flags'						d-native	
+test/codegen	caphoist_plan_markerfree.mlir	C	ir:llvm	llvm		error: Dialect `llvm' not found for custom op 'llvm.module_flags'						d-native	
+test/codegen	caphoist_plan_stale_k.mlir	C	neg-late:llvm	llvm!		error: Dialect `llvm' not found for custom op 'llvm.module_flags'						d-native	
+test/codegen	caphoist_plan_untrusted_leaf.mlir	C	neg-late:llvm	llvm!		error: Dialect `llvm' not found for custom op 'llvm.module_flags'						d-native	
+test/codegen	case_char_high_codepoints_jit.mlir	A	jit	jit		eco-jvmc: function body ends in an unexpected terminator ('func.return')	ok	0	no	no		b1-divergence	two-way chr eco.case: native takes alt 1 iff ==tags[1] (EcoControlFlowToSCF.cpp:270-300), JVM alt 0 iff ==tags[0] (JvmFunction.cpp:792-800)
+test/codegen	case_inside_joinpoint.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)	eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)				joinpoint	b2	
+test/codegen	case_int_large_tags_jit.mlir	A	jit	jit		eco-jvmc: function body ends in an unexpected terminator ('func.return')	ok	0	yes	yes		b1-pass	
+test/codegen	case_jump_to_outer.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)	eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)				joinpoint	b2	
+test/codegen	case_maybe_value.mlir	A	jit	jit		eco-jvmc: function body ends in an unexpected terminator ('func.return')	ok	0	yes	yes		b1-pass	
+test/codegen	case_string_two_alt_jit.mlir	A	jit	jit		eco-jvmc: function body ends in an unexpected terminator ('func.return')	ok	0	yes	yes		b1-pass	
+test/codegen	char_fromInt.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	char_roundtrip.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	char_toInt.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	char_toInt_cmp_plain.mlir	A	jit+ir	mlir-llvm,jit		eco-jvmc: unsupported op 'func.call'	ok	0	yes	yes		b1-pass	
+test/codegen	closure_higher_order.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	closure_recursive.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	cmp_equal_values.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	compare_case_rewrite_bails.mlir	C	ir:mlir-eco	mlir-eco		eco-jvmc: the module has no @main() -> !eco.value						d-native	
+test/codegen	compare_case_rewrite_jit.mlir	A	jit	jit		eco-jvmc: unsupported op 'func.call'	ok	0	yes	yes		b1-pass	
+test/codegen	compare_case_rewrite_structural.mlir	C	ir:mlir-eco	mlir-eco		eco-jvmc: the module has no @main() -> !eco.value						d-native	
+test/codegen	constant.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	constant_all.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_all_unboxed.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_alternating_types.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_constants.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_custom.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_custom_2040.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	construct_custom_2041_rejected.mlir	B	verify	mlir!		error: 'eco.construct.custom' op size (2041) exceeds Custom's 2040-field limit (HEAP_019)						B-jvmc-same-diag	
+test/codegen	construct_custom_i1_operand_rejected.mlir	B	verify	mlir!		error: 'eco.construct.custom' op field 0 has i1 type: Bool must be boxed to !eco.value before construction						B-jvmc-same-diag	
+test/codegen	construct_large_slot_kinds.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_list.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_many_unboxed.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_max_fields.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_max_unboxed.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_mixed_ordering.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_mixed_unboxed.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_nested.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_record_2047.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	construct_record_2048_rejected.mlir	B	verify	mlir!		error: 'eco.construct.record' op field_count (2048) exceeds Record's 2047-field limit (HEAP_019)						B-jvmc-same-diag	
+test/codegen	construct_record_i1_operand_rejected.mlir	B	verify	mlir!		error: 'eco.construct.record' op field 0 has i1 type: Bool must be boxed to !eco.value before construction						B-jvmc-same-diag	
+test/codegen	construct_tuple.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_tuple2_char.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	construct_unboxed_fields.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	crash.mlir	A	jit	jit!		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	1	yes	yes		b1-pass	
+test/codegen	crash_empty_message.mlir	A	jit	jit!		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	1	yes	yes		b1-pass	
+test/codegen	crash_with_construct.mlir	A	jit	jit!		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	1	yes	yes		b1-pass	
+test/codegen	cse_pure_dedup.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<array, int> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<array, int> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/codegen	ctor_census_construct_llvm.mlir	C	ir:llvm	llvm		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')						d-native	
+test/codegen	dbg_all_values.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	eco-jvmc: unsupported op 'eco.allocate_string' (JVM profile: reference counting and allocation ops are never c				op:eco.allocate_string	c-repr	
+test/codegen	dbg_multiple_args.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	dbg_unboxed_types.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	eco-case-missing-case-kind.mlir	B	verify	mlir-llvm!		error: 'eco.case' op requires attribute 'case_kind'						B-jvmc-same-diag	
+test/codegen	eco-case-missing-result-types.mlir	B	verify	mlir-llvm!		error: expected '->'						B-jvmc-same-diag	
+test/codegen	eco-case-result-types.mlir	C	ir:mlir-eco	mlir-eco		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	eco-case-scrutinee-invalid-chr.mlir	B	verify	mlir-llvm!		error: 'eco.case' op i32 (Char) scrutinee requires case_kind 'chr', got 'int'						B-jvmc-same-diag	
+test/codegen	eco-case-scrutinee-invalid-i16.mlir	B	verify	mlir-llvm!		error: 'eco.case' op operand #0 must be eco value or primitive, but got 'i16'						B-jvmc-same-diag	
+test/codegen	eco-case-scrutinee-invalid.mlir	B	verify	mlir-llvm!		error: 'eco.case' op i64 scrutinee requires case_kind 'int', got 'ctor'						B-jvmc-same-diag	
+test/codegen	eco-case-scrutinee-types.mlir	C	ir:mlir-eco	mlir-eco		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	eco-case-string-patterns.mlir	C	ir:mlir-eco	mlir-eco		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	eco-case-type-mismatch.mlir	B	verify	mlir-llvm!		error: 'eco.case' op alternative 0 eco.yield operand 0 has type 'i64' but eco.case result 0 has type '!eco.val						B-jvmc-same-diag	
+test/codegen	eval_desc_sat_sizes.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')						d-native	
+test/codegen	eval_desc_sat_wide_jit.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	expect_computed_condition.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	expect_fail.mlir	A	jit	jit!		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	1	yes	yes		b1-pass	
+test/codegen	expect_pass.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	expect_unboxed_char.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	expect_unboxed_float.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	expect_unboxed_passthrough.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	fast_dispatch_direct_call.mlir	A	jit+ir	llvm,jit		eco-jvmc: unsupported op 'func.call'	ok	0	yes	yes		b1-pass	
+test/codegen	fast_dispatch_pap_prefix.mlir	A	jit	jit		eco-jvmc: unsupported op 'func.call'	ok	0	yes	yes		b1-pass	
+test/codegen	float_abs_basic.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	eco-jvmc: unsupported op 'arith.divf'				op:arith.divf op:arith.negf	b2	
+test/codegen	float_ceiling_basic.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_chain_ops.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_classification.mlir	A	jit	jit		eco-jvmc: unsupported op 'arith.divf'	eco-jvmc: unsupported op 'arith.divf'				op:arith.divf	b2	
+test/codegen	float_cmp_all_predicates_nan.mlir	A	jit	jit		eco-jvmc: unsupported op 'arith.bitcast'	eco-jvmc: unsupported op 'arith.bitcast'				op:arith.bitcast	b2	
+test/codegen	float_cmp_negative_zero.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_cmp_unordered.mlir	A	jit	jit		eco-jvmc: unsupported op 'arith.divf'	eco-jvmc: unsupported op 'arith.divf'				op:arith.divf	b2	
+test/codegen	float_div_by_zero.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_floor_basic.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_floor_ceiling_special.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_isnan_pattern.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_minmax_both_nan.mlir	A	jit	jit		eco-jvmc: unsupported op 'arith.bitcast'	eco-jvmc: unsupported op 'arith.bitcast'				op:arith.bitcast	b2	
+test/codegen	float_minmax_nan.mlir	A	jit	jit		eco-jvmc: unsupported op 'arith.divf'	eco-jvmc: unsupported op 'arith.divf'				op:arith.divf	b2	
+test/codegen	float_negate_special.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	eco-jvmc: unsupported op 'arith.divf'				op:arith.divf op:arith.negf	b2	
+test/codegen	float_negative_zero.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_pow_edge.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_pow_special.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_round_half.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_round_ties.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_round_ties_to_even.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_sqrt_edge.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_subnormal.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_to_int_overflow.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_trig.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	float_truncate_nan.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	eco-jvmc: unsupported op 'arith.divf'				op:arith.divf	b2	
+test/codegen	float_truncate_overflow.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	fold_extract_value_prefix_insert.mlir	C	ir:llvm	llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	fold_extract_value_queued_freed.mlir	C	ir:llvm	llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	fold_extract_value_undef_base.mlir	C	ir:llvm	llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	fold_project_of_construct.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	free_rejected.mlir	C	neg-late:llvm	llvm!		eco-jvmc: unsupported op 'eco.free' (JVM profile: reference counting and allocation ops are never compiler out						d-native	
+test/codegen	from_heap_jit_contract.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	from_heap_record.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	from_heap_rejects_closure_env.mlir	B	verify	mlir!		error: 'eco.from_heap' op result #0 must be eco data aggregate, but got '!eco.closure_env<i64>'						B-jvmc-same-diag	
+test/codegen	from_heap_tuple2.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	gc_group_split_inline.mlir	C	ir:llvm	llvm,llvm		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')						d-native	
+test/codegen	gcfree_plan_addressof.mlir	C	ir:mlir-llvm	mlir-llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	gcfree_plan_basic.mlir	C	ir:mlir-llvm	mlir-llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	gcfree_plan_covered.mlir	C	ir:mlir-llvm	mlir-llvm		error: Dialect `llvm' not found for custom op 'llvm.module_flags'						d-native	
+test/codegen	gcfree_plan_list_pos_view.mlir	C	ir:llvm,mlir-llvm	mlir-llvm,llvm		ok						d-native	
+test/codegen	gcfree_plan_local_check.mlir	C	neg-late:llvm	llvm!		error: Dialect `llvm' not found for custom op 'llvm.module_flags'						d-native	
+test/codegen	gcfree_plan_markers.mlir	C	ir:mlir-llvm	mlir-llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	gcfree_plan_mismatched_breaker.mlir	C	ir:llvm	llvm		error: Dialect `llvm' not found for custom op 'llvm.module_flags'						d-native	
+test/codegen	gcfree_plan_no_marker_row.mlir	C	neg-late:mlir-llvm	mlir-llvm!		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	gcfree_plan_veq_mismatch.mlir	C	neg-late:llvm	llvm!		error: Dialect `llvm' not found for custom op 'llvm.module_flags'						d-native	
+test/codegen	get_tag.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	global_basic.mlir	A	jit	jit		eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM	eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM				eco.global	b2	
+test/codegen	global_gc_multiple.mlir	A	jit	jit		eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM	eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM				eco.global	b2	
+test/codegen	global_gc_root_registration.mlir	C	ir:llvm	llvm		eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM						d-native	
+test/codegen	global_gc_root_runtime.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	global_init_order.mlir	A	jit	jit		eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM	eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM				eco.global	b2	
+test/codegen	global_multiple.mlir	A	jit	jit		eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM	eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM				eco.global	b2	
+test/codegen	global_nested_construct.mlir	A	jit	jit		eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM	eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM				eco.global	b2	
+test/codegen	global_overwrite.mlir	A	jit	jit		eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM	eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM				eco.global	b2	
+test/codegen	global_store_float.mlir	A	jit	jit		eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM	eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM				eco.global	b2	
+test/codegen	global_store_load_cycle.mlir	A	jit	jit		eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM	eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM				eco.global	b2	
+test/codegen	global_with_initializer.mlir	A	jit	jit		eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM	eco-jvmc: eco.global @X is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM				eco.global	b2	
+test/codegen	hash_hashed_inline.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: unsupported op 'eco.hash' (JVM profile: hashIntrinsic=false, hashedSpine=false)						d-native	
+test/codegen	hash_inline_matches_runtime.mlir	A	jit+ir	mlir-llvm,jit		eco-jvmc: unsupported op 'eco.hash' (JVM profile: hashIntrinsic=false, hashedSpine=false)	eco-jvmc: unsupported op 'eco.hash' (JVM profile: hashIntrinsic=false, hashedSpine=false)				op:eco.hash	b2	
+test/codegen	hashed_view_slot.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	indirect_call_with_captures.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	inline_alloc_tuple.mlir	A	jit+ir	mlir-llvm,llvm,jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_abs_overflow.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_cmp_signed_overflow.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_div_minint.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_div_minint_minus1.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_div_overflow.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_div_rem_min_by_neg1.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_div_truncation.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_minmax_extremes.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_modby_sign_cases.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_negate_overflow.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_pow_negative_exponent.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_pow_zero.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_remainderby_sign_cases.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_toFloat_precision_loss.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	int_to_float_precision.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	integration_map.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	invalid_fast_evaluator_capture_abi.mlir	B	verify	mlir!		error: 'eco.papExtend' op CGEN_CLOSURE_005: _capture_abi entry 0 has type 'f64' but fast evaluator 'lam$cap' e						B-jvmc-same-diag	
+test/codegen	invalid_pap_arity_2048.mlir	B	verify	mlir!		error: 'eco.papCreate' op arity (2048) exceeds closure arity limit (2047)						B-jvmc-same-diag	
+test/codegen	invalid_pap_extend_newarg_vs_evaluator.mlir	B	verify	mlir!		error: 'eco.papExtend' op CGEN_003: typed papExtend newarg 0 has type 'i64' but evaluator 'target' expects '!e						B-jvmc-same-diag	
+test/codegen	invalid_pap_extend_newarg_vs_evaluator_chain.mlir	B	verify	mlir!		error: 'eco.papExtend' op CGEN_003: typed papExtend newarg 0 has type 'i64' but evaluator 'target2' expects '!						B-jvmc-same-diag	
+test/codegen	invalid_pap_slot_kinds_mismatch.mlir	B	verify	mlir!		error: 'eco.papExtend' op newarg 1 slot_kinds 2 does not match SSA type 'i64'						B-jvmc-same-diag	
+test/codegen	invalid_to_heap_closure_env.mlir	B	verify	mlir!		error: 'eco.to_heap' op operand #0 must be eco data aggregate, but got '!eco.closure_env<i64, !eco.value>'						B-jvmc-same-diag	
+test/codegen	is_constant.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.is_constant'	eco-jvmc: unsupported op 'eco.is_constant'				op:eco.is_constant	c-repr	
+test/codegen	jit_backend_error_reported.mlir	A	jit	jit!		error: Dialect `llvm' not found for custom op 'llvm.module_flags'	error: Dialect `llvm' not found for custom op 'llvm.module_flags' 				llvm-dialect	d-llvm	
+test/codegen	jit_list_chunks_enable.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	joinpoint_eco_value_args.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)	eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)				joinpoint	b2	
+test/codegen	joinpoint_loop.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)	eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)				joinpoint	b2	
+test/codegen	joinpoint_loop_iteration.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)	eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)				joinpoint	b2	
+test/codegen	joinpoint_many_args.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)	eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)				joinpoint	b2	
+test/codegen	joinpoint_mixed_arg_types.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)	eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)				joinpoint	b2	
+test/codegen	joinpoint_nested.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)	eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)				joinpoint	b2	
+test/codegen	joinpoint_zero_args.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)	eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)				joinpoint	b2	
+test/codegen	jump_multiple_args.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)	eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)				joinpoint	b2	
+test/codegen	kernel_gcleaf_stamp.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')						d-native	
+test/codegen	list_cursor_escape_slot.mlir	C	ir:llvm,mlir-llvm	mlir-llvm,llvm		ok						d-native	
+test/codegen	list_cursor_fused_walk.mlir	C	ir:llvm	llvm		ok						d-native	
+test/codegen	llvm_statepoint_struct_return_1.mlir	C	probe-noRUN	(none)		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	llvm_statepoint_struct_return_2.mlir	C	probe-noRUN	(none)		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	llvm_statepoint_struct_return_3.mlir	C	probe-noRUN	(none)		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	llvm_statepoint_struct_return_4.mlir	C	probe-noRUN	(none)		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	llvm_statepoint_struct_return_5.mlir	C	probe-noRUN	(none)		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	llvm_statepoint_struct_return_6.mlir	C	probe-noRUN	(none)		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	llvm_statepoint_struct_return_7.mlir	C	probe-noRUN	(none)		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	llvm_statepoint_struct_return_8.mlir	C	probe-noRUN	(none)		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	lowering_constant.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	make_closure_env_arg_fca.mlir	C	neg-late:llvm	llvm!		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	make_closure_packed_word.mlir	C	ir:mlir-llvm	mlir-llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	map_closure.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	modby_all_signs.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	modby_remainderby_comprehensive.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	musttail_call.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	nested_joinpoint.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)	eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)				joinpoint	b2	
+test/codegen	null_cons_constant.mlir	A	jit+ir	llvm,jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	order_from_sign.mlir	A	jit	jit		eco-jvmc: unsupported op 'func.call'	ok	0	yes	yes		b1-pass	
+test/codegen	pap_arity_63.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	pap_basic.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	pap_chain.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	pap_curried.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	pap_extend_chain_saturate.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	pap_extend_stage_hint_fusion.mlir	C	ir:mlir-eco	mlir-eco		eco-jvmc: the module has no @main() -> !eco.value						d-native	
+test/codegen	pap_group_root_chunks.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: the module has no @main() -> !eco.value						d-native	
+test/codegen	pap_large_arity.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	pap_max_arity.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	pap_multiarg.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	pap_no_captured.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	pap_saturate_zero_captured.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	pap_simplify_chain_fusion.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	pap_simplify_create_extend_fusion.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	pap_simplify_create_extend_fusion_ir.mlir	C	ir:mlir-eco	mlir-eco		eco-jvmc: the module has no @main() -> !eco.value						d-native	
+test/codegen	pap_simplify_dead_extend_erase.mlir	C	ir:mlir-eco	mlir-eco		eco-jvmc: the module has no @main() -> !eco.value						d-native	
+test/codegen	pap_simplify_fusion_slot_cap.mlir	C	ir:mlir-eco	mlir-eco		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	pap_simplify_generic_chain_fusion.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	pap_simplify_multi_use_elision.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	pap_simplify_multi_use_elision_ir.mlir	C	ir:mlir-eco	mlir-eco		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	pap_simplify_multi_use_escape_guard.mlir	C	ir:mlir-eco	mlir-eco		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	pap_simplify_multi_use_fast_evaluator.mlir	C	ir:mlir-eco	mlir-eco		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	pap_simplify_saturated_to_call.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	pap_slot_kinds_verify.mlir	D	parse-print	mlir		eco-jvmc: function body ends in an unexpected terminator ('func.return')						backend-independent	
+test/codegen	pap_unboxed_captured.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	papcreate_arity2047.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	papcreate_fully_captured.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	papcreate_kinds_20_21.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	papcreate_missing_slot_kinds_rejected.mlir	B	verify	mlir!		error: 'eco.papCreate' op slot_kinds length (0) != capture count (2)						B-jvmc-same-diag	
+test/codegen	papextend_70_args_root_chunks.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: the module has no @main() -> !eco.value						d-native	
+test/codegen	papextend_capture_abi_layout.mlir	A	jit	jit		eco-jvmc: unsupported op 'func.call'	ok	0	yes	yes		b1-pass	
+test/codegen	papextend_chain.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	papextend_exact_saturation.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	papextend_mixed_unboxed.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	papextend_no_realloc.mlir	C	ir:llvm	llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	papextend_saturated_float_result.mlir	A	jit	jit		eco-jvmc: unsupported op 'arith.addf'	eco-jvmc: unsupported op 'arith.addf'				op:arith.addf	b2	
+test/codegen	papextend_typed_saturation.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	papextend_undersaturate.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	project_all_indices.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	project_fields.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	project_large_index.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	project_out_of_bounds.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	project_unboxed_float.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	project_unboxed_i32.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	rc_placeholder_ops_roundtrip.mlir	D	parse-print	mlir		eco-jvmc: unsupported op 'eco.incref' (JVM profile: reference counting and allocation ops are never compiler o						backend-independent	
+test/codegen	reach_basic.mlir	C	ir:mlir-llvm	mlir-llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	reach_global_init.mlir	C	ir:mlir-llvm	mlir-llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	reach_jit_rejected.mlir	A	jit	jit!	--exe-reachability	eco-jvmc: function body ends in an unexpected terminator ('func.return')	ok	0	no	no		d-native-flag	jit line passes ecoc flag --exe-reachability
+test/codegen	reach_no_main.mlir	C	ir:mlir-llvm	mlir-llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	refcount_rejected.mlir	C	neg-late:llvm	llvm!		eco-jvmc: unsupported op 'eco.incref' (JVM profile: reference counting and allocation ops are never compiler o						d-native	
+test/codegen	reset_rejected.mlir	C	neg-late:llvm	llvm!		eco-jvmc: unsupported op 'eco.reset' (JVM profile: reference counting and allocation ops are never compiler ou						d-native	
+test/codegen	safepoint_loop_gc_relocate.mlir	C	ir:llvm	llvm		eco-jvmc: @alloc_thing is a declaration without a body and not a kernel						d-native	
+test/codegen	safepoint_no_gc_roots.mlir	C	ir:llvm	llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	safepoint_relocate_ssa_rewrite.mlir	C	ir:llvm	llvm		eco-jvmc: @foo is a declaration without a body and not a kernel						d-native	
+test/codegen	safepoint_statepoint_emission.mlir	C	ir:llvm	llvm		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')						d-native	
+test/codegen	safepoint_two_in_one_block.mlir	C	ir:llvm	llvm		eco-jvmc: @foo is a declaration without a body and not a kernel						d-native	
+test/codegen	sat_bracket_primitive_result.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: unsupported op 'func.call'						d-native	
+test/codegen	sd4_list_head_kind_mismatch.mlir	B	verify	mlir!		error: 'eco.construct.list' op head_kind = 1 does not match head type '!eco.value' (kind 0) (CGEN_026)						B-jvmc-same-diag	
+test/codegen	sd4_tuple2_unboxed_bitmap_mismatch.mlir	B	verify	mlir!		error: 'eco.construct.tuple2' op unboxed_bitmap = 4 does not match the operand types (expected 1; 2 bits per s						B-jvmc-same-diag	
+test/codegen	sd4_tuple3_unboxed_bitmap_mismatch.mlir	B	verify	mlir!		error: 'eco.construct.tuple3' op unboxed_bitmap = 0 does not match the operand types (expected 56; 2 bits per 						B-jvmc-same-diag	
+test/codegen	sd6_direct_call_arg_count_mismatch.mlir	B	verify	mlir!		error: 'eco.call' op passes 1 operands but callee 'target' takes 2						B-jvmc-same-diag	
+test/codegen	sd6_direct_call_arg_type_mismatch.mlir	B	verify	mlir!		error: 'eco.call' op operand 0 has type '!eco.value' but callee 'target' expects 'i64'						B-jvmc-same-diag	
+test/codegen	sd7_pap_extend_newarg_via_block_arg.mlir	B	verify	mlir!		error: 'eco.papExtend' op CGEN_003: typed papExtend newarg 0 has type 'i64' but evaluator 'target2' expects '!						B-jvmc-same-diag	
+test/codegen	sd7_pap_extend_newarg_via_param_fast_evaluator.mlir	B	verify	mlir!		error: 'eco.papExtend' op CGEN_003: typed papExtend newarg 0 has type 'f64' but fast evaluator 'lam$cap' expec						B-jvmc-same-diag	
+test/codegen	shift_by_64.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	shift_by_large.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	shift_large_amount.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	slot_cast_barriers_emit.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')						d-native	
+test/codegen	slot_cast_barriers_strip.mlir	C	ir:llvm	llvm		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')						d-native	
+test/codegen	spare_word.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	stale_unboxed_bitmap_rejected.mlir	B	verify	mlir!		error: 'eco.construct.custom' op stale attribute 'unboxed_bitmap': regenerate the MLIR (slot_kinds replaced it						B-jvmc-same-diag	
+test/codegen	string_length_structural.mlir	C	ir:mlir-eco,mlir-llvm	mlir-eco,mlir-llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	string_list_append.mlir	A	jit+ir	mlir-llvm,jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_all_escapes.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_basic.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_bom.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_empty.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_escapes.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_invalid_utf8.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.string_literal'	eco-jvmc: unsupported op 'eco.string_literal'				dyn:eco-jvmc: unsupported op 'eco.string_literal'	b2	
+test/codegen	string_literal_loc_prefix.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_long.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_max_length.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_null.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_null_middle.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_replacement_char.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_surrogate.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_surrogate_pairs.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	string_literal_truncated_utf8.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.string_literal'	eco-jvmc: unsupported op 'eco.string_literal'				dyn:eco-jvmc: unsupported op 'eco.string_literal'	b2	
+test/codegen	string_literal_unicode.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	tagged_words.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	template_callee_inlined.mlir	C	ir:llvm	llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	to_heap_cons_boxed_head_no_ptrtoint.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: unsupported op 'eco.make.cons'						d-native	
+test/codegen	to_heap_cons_head_kind_mismatch.mlir	B	verify	mlir-llvm!		error: 'eco.to_heap' op head_kind = 1 does not match head type '!eco.value' (kind 0)						B-jvmc-same-diag	
+test/codegen	to_heap_custom_no_fca.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	to_heap_record_no_fca.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: unsupported op 'eco.make.record'						d-native	
+test/codegen	to_heap_tuple2_boxed_field_no_ptrtoint.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	triple_nested_joinpoint.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)	eco-jvmc: unsupported op 'eco.joinpoint' (JVM profile: not emitted by the compiler)				joinpoint	b2	
+test/codegen	type_table_meta_llvm.mlir	C	ir:llvm	llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	type_table_wrapper_nullable_llvm.mlir	C	ir:llvm	llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	type_table_wrapper_nullable_print.mlir	A	jit	jit		eco-jvmc: unsupported op 'eco.constant.spare' (JVM profile: repr.nullableMaybe=false)	eco-jvmc: unsupported op 'eco.constant.spare' (JVM profile: repr.nullableMaybe=false)				op:eco.constant.spare	c-repr	
+test/codegen	typetable_polymorphic_constraint.mlir	C	ir:llvm	llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	unbox_bool.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	unbox_char.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	unbox_roundtrip.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	uncons_fusion_inline.mlir	A	jit+ir	mlir-eco,mlir-llvm,jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	value_closure_env.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: unsupported op 'eco.make.closure_env' (JVM profile: closure-environment ops are not compiler output 						d-native	
+test/codegen	value_cons.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: unsupported op 'eco.make.cons'						d-native	
+test/codegen	value_custom.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	value_dead_agg_chain_llvm.mlir	C	ir:llvm	llvm		eco-jvmc: the module has no @main() -> !eco.value						d-native	
+test/codegen	value_eq_fastpath.mlir	A	jit+ir	mlir-llvm,llvm,jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	value_make_closure.mlir	C	ir:llvm,mlir-llvm	mlir-llvm,llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	value_record3.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: unsupported op 'eco.make.record'						d-native	
+test/codegen	value_sret_result_llvm.mlir	C	ir:llvm	llvm		eco-jvmc: @sret_pair_worker has 2 results; multi-result functions are not supported on the JVM (JVM profile: s						d-native	
+test/codegen	value_sroa_statepoint_llvm.mlir	C	ir:llvm	llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	value_to_heap_cons.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: unsupported op 'eco.make.cons'						d-native	
+test/codegen	value_to_heap_custom.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	value_to_heap_record.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: unsupported op 'eco.make.record'						d-native	
+test/codegen	value_to_heap_tuple2.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	value_to_heap_tuple3.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	value_tuple2.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	value_tuple3.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	verify_constants_boxed.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/codegen	verify_construct.mlir	B	verify	mlir!		error: 'eco.construct.custom' op number of operands (2) must equal size attribute (3)						B-jvmc-same-diag	
+test/codegen	wide_custom_600_group_jit.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	wide_custom_60_jit.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	wide_record_33_kind_mismatch.mlir	B	verify	mlir!		error: 'eco.construct.record' op slot_kinds[32] = 2 does not match operand type 'i64' (kind 1)						B-jvmc-same-diag	
+test/codegen	wide_record_33_llvm.mlir	C	ir:mlir-llvm	mlir-llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/codegen	wide_record_40_jit.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	wide_record_600_group_jit.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	wide_record_600_jit.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/codegen	wrapper_boxed_return_boxes_primitive.mlir	C	ir:llvm	llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	wrapper_primitive_return_char.mlir	C	ir:llvm	llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	wrapper_primitive_return_float.mlir	C	ir:llvm	llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/codegen	wrapper_primitive_return_int.mlir	C	ir:llvm	llvm		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/span-codegen	array_map_alloc_keeps_statepoint.mlir	C	ir:llvm	llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/span-codegen	array_map_int_fold.mlir	C	ir:llvm	llvm		eco-jvmc: function body ends in an unexpected terminator ('func.return')						d-native	
+test/span-codegen	list_templates_anyall.mlir	A	jit	jit		eco-jvmc: eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM) ('eco.dbg')	ok	0	yes	yes		b1-pass	
+test/span-codegen	list_templates_basic.mlir	A	jit	jit		eco-jvmc: function body ends in an unexpected terminator ('func.return')	eco-jvmc: unsupported op 'arith.remsi'				op:arith.remsi	b2	
+test/span-codegen	list_templates_kinds_gc.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect	d-llvm	
+test/span-codegen	list_templates_segments.mlir	A	jit	jit		eco-jvmc: function body ends in an unexpected terminator ('func.return')	eco-jvmc: unsupported op 'arith.remsi'				op:arith.remsi op:scf.for	b2	
+test/span-codegen	span_alloc_basic.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_alloc_large.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_alloc_large_gc_reads.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect span/bytes	d-llvm	
+test/span-codegen	span_alloc_zero.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_alloc_zero_finish.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_array_boxed_gc.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect span/bytes	d-llvm	
+test/span-codegen	span_array_bulk_ops.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect span/bytes	d-llvm	
+test/span-codegen	span_array_family_rejected.mlir	B	verify	mlir-llvm!		error: 'eco.span.alloc' op has a cursor over u8 in the array family, which is not a legal pair (bytes: u8; arr						B-jvmc-same-diag	
+test/span-codegen	span_array_kinds.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<array, int> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<array, int> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_array_store_type_rejected.mlir	B	verify	mlir-llvm!		error: 'eco.span.store' op carries a int element as 'f64'; it must be i64 (u8, int), f64 (float), i32 (char) o						B-jvmc-same-diag	
+test/span-codegen	span_array_template.mlir	A	jit	jit		eco-jvmc: function body ends in an unexpected terminator ('func.return')	eco-jvmc: value of type !eco.span.cursor<array, int> is not supported by the JVM backend ('eco.span.cursor')				op:eco.array.foldl op:eco.array.foldr op:eco.array.indexed_map op:eco.array.initialize op:eco.array.map span/bytes	b3-span	
+test/span-codegen	span_cursor_chain.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_cursor_gc_loop_outer_cursor_rejected.mlir	C	neg-late:mlir-llvm	mlir-llvm!		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/span-codegen	span_cursor_gc_unknown_buffer_rejected.mlir	C	neg-late:mlir-llvm	mlir-llvm!		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/span-codegen	span_cursor_init.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_cursor_mixed.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_cursor_read_chain.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_cursor_survives_minor_gc.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect span/bytes	d-llvm	
+test/span-codegen	span_cursor_while_yield.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<string, u16> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<string, u16> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_decode_encode_mixed.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_decode_encode_u32_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_decode_encode_u8.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_decode_just.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_decode_nothing.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_endian_f32_verify.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_endian_f64_verify.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_endian_u16_verify.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_endian_u32_verify.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_finish_after_gc.mlir	A	jit+ir	mlir-llvm,jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect span/bytes	d-llvm	
+test/span-codegen	span_integration_count_prefix.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_integration_length_prefix.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_integration_packet.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_loop_decode_bounds_fail.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_loop_decode_empty.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_loop_decode_multiple.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_loop_decode_nested.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_loop_decode_single.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_bytes.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_bytes_empty.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_f32_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_f32_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_f64_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_f64_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_i16_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_i16_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_i32_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_i32_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_i8.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_i8_negative.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_incomplete_f64.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_incomplete_u32.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_past_end.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_sequence.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_u16_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_u16_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_u32_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_u32_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_u8.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_u8_boundary.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_utf8.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_utf8_empty.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_utf8_multibyte.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_read_utf8_strict.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_require_exact.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_require_fail.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_require_huge.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_require_negative.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_require_overflow.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_require_pass.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_require_zero.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_roundtrip_bytes.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_roundtrip_f32_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_roundtrip_f32_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_roundtrip_f64_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_roundtrip_f64_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_roundtrip_mixed.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_roundtrip_signed.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_roundtrip_u16_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_roundtrip_u16_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_roundtrip_u32_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_roundtrip_u32_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_roundtrip_u8.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_roundtrip_utf8.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_string_builder_gc_rejected.mlir	C	neg-late:mlir-llvm	mlir-llvm!		error: Dialect `llvm' not found for custom op 'llvm.func'						d-native	
+test/span-codegen	span_string_cursor.mlir	A	jit	jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect span/bytes	d-llvm	
+test/span-codegen	span_string_data_reuse.mlir	A	jit+ir	llvm,jit		eco-jvmc: function body ends in an unexpected terminator ('func.return')	eco-jvmc: value of type !eco.span.cursor<string, u8> is not supported by the JVM backend ('eco.span.cursor')				op:eco.string.foldl span/bytes	b3-span	
+test/span-codegen	span_string_inline_shape_data.mlir	A	jit+ir	llvm,jit		error: Dialect `llvm' not found for custom op 'llvm.func'	error: Dialect `llvm' not found for custom op 'llvm.func' 				llvm-dialect span/bytes	d-llvm	
+test/span-codegen	span_string_view_builder_rejected.mlir	C	neg-late:mlir-llvm	mlir-llvm!		eco-jvmc: value of type !eco.span.cursor<string, u16> is not supported by the JVM backend ('eco.span.alloc')						d-native	
+test/span-codegen	span_verify_cursor_elem.mlir	B	verify	mlir!		error: 'eco.span.cursor' op has a cursor over u16 in the bytes family, which is not a legal pair (bytes: u8; a						B-jvmc-same-diag	
+test/span-codegen	span_verify_read_scalar_no_endian.mlir	B	verify	mlir!		error: 'eco.span.read_scalar' op takes a byte order exactly when the scalar is wider than one byte; u16 needs 						B-jvmc-same-diag	
+test/span-codegen	span_verify_read_scalar_value_type.mlir	B	verify	mlir!		error: 'eco.span.read_scalar' op carries scalar f64 as f64, not 'i64'						B-jvmc-same-diag	
+test/span-codegen	span_verify_write_scalar_i8.mlir	B	verify	mlir!		error: 'eco.span.write_scalar' op cannot write a one-byte scalar; use eco.span.write						B-jvmc-same-diag	
+test/span-codegen	span_write_bytes_copy.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_bytes_empty.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_f32_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_f32_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_f32_special.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				op:arith.bitcast span/bytes	b3-span	
+test/span-codegen	span_write_f64_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_f64_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_f64_special.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				op:arith.bitcast span/bytes	b3-span	
+test/span-codegen	span_write_sequence.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_u16_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_u16_boundary.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_u16_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_u32_be.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_u32_boundary.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_u32_le.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_u8.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_u8_boundary.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_utf8.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_utf8_ascii.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_utf8_empty.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/span-codegen	span_write_utf8_multibyte.mlir	A	jit	jit		eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')	eco-jvmc: value of type !eco.span.cursor<bytes, u8> is not supported by the JVM backend ('eco.span.alloc')				span/bytes	b3-span	
+test/jvm/lowering	caf.mlir	D	jvm-fixture	(none)		ok						own-runner	
+test/jvm/lowering	closures.mlir	D	jvm-fixture	(none)		ok						own-runner	
+test/jvm/lowering	control.mlir	D	jvm-fixture	(none)		ok						own-runner	
+test/jvm/lowering	crash.mlir	D	jvm-fixture	(none)		ok						own-runner	
+test/jvm/lowering	error-kernel.mlir	D	jvm-fixture	(none)		eco-jvmc: kernel @Eco_Kernel_File_read is not available on the JVM (only Elm_Kernel_* kernels bind to eco.kern						own-runner	
+test/jvm/lowering	error-unsupported-op.mlir	D	jvm-fixture	(none)		eco-jvmc: unsupported op 'eco.tag_word' (JVM profile: repr.taggedUnions=false)						own-runner	
+test/jvm/lowering	heap.mlir	D	jvm-fixture	(none)		ok						own-runner	
+test/jvm/lowering	lists.mlir	D	jvm-fixture	(none)		ok						own-runner	
+test/jvm/lowering	scalar.mlir	D	jvm-fixture	(none)		ok						own-runner	
+test/jvm/lowering	wide.mlir	D	jvm-fixture	(none)		ok						own-runner	
+test/max	graph-properties.mlir	D	max-graph	(none)		error: operation being parsed with an unregistered dialect. If this is intended, please use -allow-unregistere						n/a	
+test/max	graph.mlir	D	max-graph	(none)		error: operation being parsed with an unregistered dialect. If this is intended, please use -allow-unregistere						n/a	

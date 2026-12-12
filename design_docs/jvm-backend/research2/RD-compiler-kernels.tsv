@@ -1,0 +1,133 @@
+Eco_Kernel_Crash	crash	(!eco.value) -> !eco.value	no
+Eco_Kernel_Crash	crash_Char	(!eco.value) -> i32	no
+Eco_Kernel_Crash	crash_Int	(!eco.value) -> i64	no
+Eco_Kernel_FNV	hash	(!eco.value) -> i64	no
+Eco_Kernel_FNV	hashed	(!eco.value) -> !eco.value	no
+Eco_Kernel_FNV	value	(!eco.value) -> !eco.value	no
+Eco_Kernel_FileSystem	appendFile	(!eco.value, !eco.value) -> !eco.value	no
+Eco_Kernel_FileSystem	close	(i64) -> !eco.value	no
+Eco_Kernel_FileSystem	currentWorkingDirectory	() -> !eco.value	no
+Eco_Kernel_FileSystem	fsync	(i64) -> !eco.value	no
+Eco_Kernel_FileSystem	homeDirectory	() -> !eco.value	no
+Eco_Kernel_FileSystem	listDirectory	(!eco.value) -> !eco.value	no
+Eco_Kernel_FileSystem	makeDirectory	(!eco.value, !eco.value) -> !eco.value	no
+Eco_Kernel_FileSystem	open	(!eco.value, !eco.value) -> !eco.value	no
+Eco_Kernel_FileSystem	readFile	(!eco.value) -> !eco.value	no
+Eco_Kernel_FileSystem	realpath	(!eco.value) -> !eco.value	no
+Eco_Kernel_FileSystem	remove	(!eco.value, !eco.value) -> !eco.value	no
+Eco_Kernel_FileSystem	rename	(!eco.value, !eco.value) -> !eco.value	no
+Eco_Kernel_FileSystem	stat	(!eco.value, !eco.value) -> !eco.value	no
+Eco_Kernel_FileSystem	utimes	(!eco.value, i64, i64, !eco.value) -> !eco.value	no
+Eco_Kernel_FileSystem	writeFile	(!eco.value, !eco.value) -> !eco.value	no
+Eco_Kernel_FileSystem	writeFromOffset	(i64, i64, !eco.value) -> !eco.value	no
+Eco_Kernel_GC	majorGC	() -> !eco.value	no
+Eco_Kernel_Hash	stringWithSeed	(i64, !eco.value) -> i64	no
+Eco_Kernel_HttpStream	send	(!eco.value, !eco.value, !eco.value, !eco.value) -> !eco.value	no
+Eco_Kernel_MVar	drop	(i64) -> !eco.value	no
+Eco_Kernel_MVar	new	() -> !eco.value	no
+Eco_Kernel_MVar	put	(i64, !eco.value) -> !eco.value	no
+Eco_Kernel_MVar	read	(i64) -> !eco.value	no
+Eco_Kernel_MVar	take	(i64) -> !eco.value	no
+Eco_Kernel_NativeDriver	lowerAndLink	(i64, i64, i64, !eco.value, !eco.value, !eco.value) -> !eco.value	no
+Eco_Kernel_Stream	cancelReadable	(!eco.value, i64) -> !eco.value	no
+Eco_Kernel_Stream	carryAppend	(!eco.value, i64) -> !eco.value	no
+Eco_Kernel_Stream	carryLine	(!eco.value, i64) -> !eco.value	no
+Eco_Kernel_Stream	read	(i64) -> !eco.value	no
+Eco_Kernel_Stream	readChunk	(i64) -> !eco.value	no
+Eco_Kernel_Stream	stringToUtf8	(!eco.value) -> !eco.value	no
+Eco_Kernel_Stream	utf8ToString	(!eco.value) -> !eco.value	no
+Eco_Kernel_Stream	write	(!eco.value, i64) -> !eco.value	no
+Eco_Kernel_System	environment	() -> !eco.value	no
+Eco_Kernel_System	exitWithCode	(i64) -> !eco.value	no
+Eco_Kernel_System	getEnvironmentVariables	() -> !eco.value	no
+Eco_Kernel_Terminal	isTerminal	(i64) -> !eco.value	no
+Elm_Kernel_Bytes	decode	(!eco.value, !eco.value) -> !eco.value	no
+Elm_Kernel_Bytes	decodeFailure	(!eco.value, i64) -> !eco.value	no
+Elm_Kernel_Bytes	encode	(!eco.value) -> !eco.value	no
+Elm_Kernel_Bytes	getStringWidth	(!eco.value) -> i64	no
+Elm_Kernel_Bytes	read_bytes	(i64, !eco.value, i64) -> !eco.value	no
+Elm_Kernel_Bytes	read_f64	(!eco.value, !eco.value, i64) -> !eco.value	no
+Elm_Kernel_Bytes	read_i32	(!eco.value, !eco.value, i64) -> !eco.value	no
+Elm_Kernel_Bytes	read_string	(i64, !eco.value, i64) -> !eco.value	no
+Elm_Kernel_Bytes	read_u16	(!eco.value, !eco.value, i64) -> !eco.value	no
+Elm_Kernel_Bytes	read_u32	(!eco.value, !eco.value, i64) -> !eco.value	no
+Elm_Kernel_Bytes	read_u8	(!eco.value, i64) -> !eco.value	no
+Elm_Kernel_Bytes	width	(!eco.value) -> i64	no
+Elm_Kernel_Char	toLower	(i32) -> i32	yes
+Elm_Kernel_JsArray	appendN_Int	(i64, !eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	empty	() -> !eco.value	yes
+Elm_Kernel_JsArray	foldl	(!eco.value, !eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	foldr	(!eco.value, !eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	indexedMap_Int	(!eco.value, i64, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	initializeFromList_Int	(i64, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	initializeFromList_Int_Char	(i64, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	initializeFromList_Int_Int	(i64, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	initialize_Int	(i64, i64, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	initialize_Int_Int	(i64, i64, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	length	(!eco.value) -> i64	yes
+Elm_Kernel_JsArray	map	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	push	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	push_Int	(i64, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	removeIndex	(i64, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	singleton	(!eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	slice_Int	(i64, i64, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	unsafeGet_Int	(i64, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	unsafeInsert	(i64, !eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	unsafeSet	(i64, !eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_JsArray	unsafeSet_Int	(i64, i64, !eco.value) -> !eco.value	yes
+Elm_Kernel_Json	addEntry	(!eco.value, !eco.value, !eco.value) -> !eco.value	no
+Elm_Kernel_Json	addField	(!eco.value, !eco.value, !eco.value) -> !eco.value	no
+Elm_Kernel_Json	decodeField	(!eco.value, !eco.value) -> !eco.value	no
+Elm_Kernel_Json	decodeInt	() -> !eco.value	no
+Elm_Kernel_Json	decodeString	() -> !eco.value	no
+Elm_Kernel_Json	emptyArray	(!eco.value) -> !eco.value	no
+Elm_Kernel_Json	emptyObject	(!eco.value) -> !eco.value	no
+Elm_Kernel_Json	encode	(i64, !eco.value) -> !eco.value	no
+Elm_Kernel_Json	encodeNull	() -> !eco.value	no
+Elm_Kernel_Json	map2	(!eco.value, !eco.value, !eco.value) -> !eco.value	no
+Elm_Kernel_Json	runOnString	(!eco.value, !eco.value) -> !eco.value	no
+Elm_Kernel_Json	succeed	(!eco.value) -> !eco.value	no
+Elm_Kernel_Json	wrap	(!eco.value) -> !eco.value	no
+Elm_Kernel_Json	wrap_Int	(i64) -> !eco.value	no
+Elm_Kernel_List	fromArray	(!eco.value) -> !eco.value	yes
+Elm_Kernel_List	sortBy	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_List	toArray	(!eco.value) -> !eco.value	yes
+Elm_Kernel_Platform	batch	(!eco.value) -> !eco.value	yes
+Elm_Kernel_Platform	leaf	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_Platform	registerFlagsType	(i64) -> !eco.value	yes
+Elm_Kernel_Platform	worker	(!eco.value) -> !eco.value	yes
+Elm_Kernel_Regex	findAtMost	(i64, !eco.value, !eco.value) -> !eco.value	no
+Elm_Kernel_Regex	fromStringWith	(!eco.value, !eco.value) -> !eco.value	no
+Elm_Kernel_Regex	never	() -> !eco.value	no
+Elm_Kernel_Scheduler	andThen	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_Scheduler	fail	(!eco.value) -> !eco.value	yes
+Elm_Kernel_Scheduler	onError	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_Scheduler	spawn	(!eco.value) -> !eco.value	yes
+Elm_Kernel_Scheduler	succeed	(!eco.value) -> !eco.value	yes
+Elm_Kernel_Scheduler	succeed_Int	(i64) -> !eco.value	yes
+Elm_Kernel_String	all	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_String	cons	(i32, !eco.value) -> !eco.value	yes
+Elm_Kernel_String	contains	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_String	endsWith	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_String	filter	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_String	foldl	(!eco.value, !eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_String	foldr	(!eco.value, !eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_String	fromList	(!eco.value) -> !eco.value	yes
+Elm_Kernel_String	indexes	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_String	join	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_String	lines	(!eco.value) -> !eco.value	yes
+Elm_Kernel_String	map	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_String	reverse	(!eco.value) -> !eco.value	yes
+Elm_Kernel_String	slice	(i64, i64, !eco.value) -> !eco.value	yes
+Elm_Kernel_String	split	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_String	startsWith	(!eco.value, !eco.value) -> !eco.value	yes
+Elm_Kernel_String	toFloat	(!eco.value) -> !eco.value	yes
+Elm_Kernel_String	toInt	(!eco.value) -> !eco.value	yes
+Elm_Kernel_String	toLower	(!eco.value) -> !eco.value	yes
+Elm_Kernel_String	toUpper	(!eco.value) -> !eco.value	yes
+Elm_Kernel_String	trim	(!eco.value) -> !eco.value	yes
+Elm_Kernel_String	trimLeft	(!eco.value) -> !eco.value	yes
+Elm_Kernel_String	uncons	(!eco.value) -> !eco.value	yes
+Elm_Kernel_String	words	(!eco.value) -> !eco.value	yes
+Elm_Kernel_Time	now	(!eco.value) -> !eco.value	no
+Elm_Kernel_Utils	append	(!eco.value, !eco.value) -> !eco.value	yes

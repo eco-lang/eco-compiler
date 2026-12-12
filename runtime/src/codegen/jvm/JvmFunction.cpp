@@ -31,7 +31,11 @@ FunctionLowerer::FunctionLowerer(const SymbolMap &syms, ClassWriter &cw, const F
 SsaKind FunctionLowerer::kindOf(mlir::Value v, mlir::Operation *where) {
     auto k = ssaKind(v.getType());
     if (!k) {
-        fail(where, "value of type " + typeStr(v.getType()) + " is not supported by the JVM backend");
+        std::string t = typeStr(v.getType());
+        std::string hint = t.find("eco.span") != std::string::npos
+                               ? " (JVM profile: spanIntrinsics=false, bytesFusion.enabled=false, bytesFusion.decode=false)"
+                               : "";
+        fail(where, "value of type " + t + " is not supported by the JVM backend" + hint);
         return SsaKind::Ref;
     }
     return *k;
@@ -175,12 +179,12 @@ std::string profileHintFor(llvm::StringRef n) {
     if (n == "eco.is_word" || n == "eco.constant.spare") {
         return "repr.nullableMaybe=false";
     }
-    if (n.starts_with("eco.hash") || n.starts_with("eco.hashed")) {
+    if ((n.starts_with("eco.hash") && n != "eco.hash") || n.starts_with("eco.hashed")) {
         return "hashIntrinsic=false, hashedSpine=false";
     }
     if ((n.starts_with("eco.span.") && n != "eco.span.length") || n == "eco.string.shape" || n == "eco.string.width" ||
         n == "eco.string.rest_view" || n == "eco.string.flat" || n.starts_with("eco.string.utf8")) {
-        return "spanIntrinsics=false";
+        return "spanIntrinsics=false, bytesFusion.enabled=false, bytesFusion.decode=false";
     }
     if (n.starts_with("eco.bytes.")) {
         return "bytesFusion.enabled=false";
@@ -195,7 +199,7 @@ std::string profileHintFor(llvm::StringRef n) {
     if (n.starts_with("eco.string.") ) {
         return "string templates (no switch known)";
     }
-    if (n == "eco.joinpoint" || n == "eco.jump" || n.starts_with("cf.")) {
+    if (n.starts_with("cf.")) {
         return "not emitted by the compiler";
     }
     if (n == "eco.incref" || n == "eco.decref" || n == "eco.decref_shallow" || n == "eco.free" ||
@@ -259,11 +263,14 @@ int firstPushedOperand(mlir::Operation *op) {
         return -2;
     }
     if (n == "eco.case") {
+        // lowerCase pushes the scrutinee once, except for a str case and a multi-way case on a long
+        // key (case_kind int), which compare it again for every tag.
         auto kind = op->getAttrOfType<mlir::StringAttr>("case_kind");
         if (op->getNumRegions() < 2 || !kind || kind.getValue() == "str") {
             return -1;
         }
-        if (op->getOperand(0).getType().isInteger(64) && op->getNumRegions() != 2) {
+        bool long_key = kind.getValue() == "int" && !op->getOperand(0).getType().isInteger(1);
+        if (long_key && op->getNumRegions() != 2) {
             return -1;
         }
         return 0;
@@ -286,7 +293,7 @@ bool FunctionLowerer::isRemat(mlir::Operation *op) {
     }
     if (n == "eco.string_literal") {
         auto v = op->getAttrOfType<mlir::StringAttr>("value");
-        return v && modifiedUtf8Length(v.getValue()).has_value();
+        return v && stringLiteralText(v.getValue()).has_value();
     }
     if (n == "arith.constant") {
         mlir::Type t = op->getResult(0).getType();
@@ -361,7 +368,7 @@ void FunctionLowerer::allocateLocals(mlir::Block &entry) {
             }
         }
         llvm::StringRef on = op->getName().getStringRef();
-        if (on == "scf.while" || on == "eco.list.filter_map") {
+        if (on == "scf.while" || on == "scf.for" || on == "eco.joinpoint" || on == "eco.list.filter_map") {
             loop_end[op] = next - 1;
         }
     };
@@ -379,6 +386,17 @@ void FunctionLowerer::allocateLocals(mlir::Block &entry) {
             for (auto [r, a] : llvm::zip(op->getResults(), after.getArguments())) {
                 if (r.getType() == a.getType()) {
                     alias[r] = a;
+                }
+            }
+        }
+        // scf.for results share the locals of the body's iteration arguments (lowerFor).
+        if (op->getName().getStringRef() == "scf.for" && op->getNumRegions() == 1 && op->getRegion(0).hasOneBlock()) {
+            mlir::Block &body = op->getRegion(0).front();
+            if (body.getNumArguments() == op->getNumResults() + 1) {
+                for (auto [r, a] : llvm::zip(op->getResults(), body.getArguments().drop_front())) {
+                    if (r.getType() == a.getType()) {
+                        alias[r] = a;
+                    }
                 }
             }
         }
@@ -467,9 +485,26 @@ void FunctionLowerer::allocateLocals(mlir::Block &entry) {
                 for (mlir::BlockArgument a : parent->getRegion(1).front().getArguments()) {
                     ref(a, p);
                 }
+            } else if (n == "scf.yield" && parent && parent->getName().getStringRef() == "scf.for") {
+                for (mlir::BlockArgument a : parent->getRegion(0).front().getArguments()) {
+                    ref(a, p);
+                }
+            } else if (n == "eco.jump") {
+                // The jump stores into the target joinpoint's body arguments.
+                auto target = op->getAttrOfType<mlir::IntegerAttr>("target");
+                for (mlir::Operation *a = parent; target && a; a = a->getParentOp()) {
+                    auto id = a->getAttrOfType<mlir::IntegerAttr>("id");
+                    if (a->getName().getStringRef() == "eco.joinpoint" && id && id.getInt() == target.getInt() &&
+                        !a->getRegion(0).empty()) {
+                        for (mlir::BlockArgument b : a->getRegion(0).front().getArguments()) {
+                            ref(b, p);
+                        }
+                        break;
+                    }
+                }
             }
         }
-        bool is_loop = n == "scf.while" || n == "eco.list.filter_map";
+        bool is_loop = n == "scf.while" || n == "scf.for" || n == "eco.joinpoint" || n == "eco.list.filter_map";
         if (is_loop) {
             loops.push_back(op);
         }
@@ -559,6 +594,30 @@ bool FunctionLowerer::lowerOp(mlir::Operation *op) {
     if (n == "scf.if") {
         return lowerIf(op);
     }
+    if (n == "scf.for") {
+        return lowerFor(op);
+    }
+    if (n == "eco.joinpoint") {
+        return lowerJoinpoint(op);
+    }
+    if (n == "eco.load_global" || n == "eco.store_global") {
+        // A non-CAF eco.global: a static field of the globals class (JvmSymbols.h).
+        auto g = op->getAttrOfType<mlir::FlatSymbolRefAttr>("global");
+        auto it = g ? syms.globals.find(g.getValue().str()) : syms.globals.end();
+        if (it == syms.globals.end()) {
+            return fail(op, "access to an undeclared global" +
+                                (g ? " @" + g.getValue().str() : std::string()) +
+                                " (CAF memo slots are not accessible as globals on the JVM)");
+        }
+        if (n == "eco.load_global") {
+            cb.getStatic(syms.globals_class, it->second, rt::ObjDesc);
+            pop(op->getResult(0));
+        } else {
+            pushBoxed(op->getOperand(0));
+            cb.putStatic(syms.globals_class, it->second, rt::ObjDesc);
+        }
+        return true;
+    }
     bool handled = false;
     bool ok = lowerScalarOp(op, handled);
     if (!handled) {
@@ -616,7 +675,10 @@ std::string FunctionLowerer::run() {
     }
     mlir::Operation *term = nullptr;
     if (lowerBlock(entry, term)) {
-        lowerReturn(term);
+        bool handled = false;
+        if (lowerLeavingTerminator(term, handled) && !handled) {
+            lowerReturn(term);
+        }
     }
     if (!error.empty()) {
         return error;
@@ -639,7 +701,7 @@ bool FunctionLowerer::lowerReturn(mlir::Operation *op) {
         cb.athrow();
         return true;
     }
-    if (op->getName().getStringRef() != "eco.return") {
+    if (op->getName().getStringRef() != "eco.return" && op->getName().getStringRef() != "func.return") {
         return fail(op, "function body ends in an unexpected terminator");
     }
     auto results = fn.type.getResults();
@@ -684,6 +746,120 @@ bool FunctionLowerer::storeYield(mlir::Operation *term, mlir::ValueRange vals, m
     return true;
 }
 
+bool FunctionLowerer::storeParallel(mlir::Operation *term, mlir::ValueRange vals, mlir::ValueRange dests) {
+    if (vals.size() != dests.size()) {
+        return fail(term, "passes " + std::to_string(vals.size()) + " values for " + std::to_string(dests.size()) +
+                              " arguments");
+    }
+    for (auto [v, d] : llvm::zip(vals, dests)) {
+        if (kindOf(v, term) != kindOf(d, term)) {
+            return fail(term, "passes " + typeStr(v.getType()) + " for an argument of type " + typeStr(d.getType()));
+        }
+        push(v);
+    }
+    for (size_t i = dests.size(); i-- > 0;) {
+        pop(dests[i]);
+    }
+    return true;
+}
+
+bool FunctionLowerer::lowerLeavingTerminator(mlir::Operation *term, bool &handled) {
+    handled = true;
+    llvm::StringRef n = term->getName().getStringRef();
+    if (n == "eco.crash") {
+        push(term->getOperand(0));
+        cb.invokeStatic(rt::Rt, "crash", "(Ljava/lang/Object;)Ljava/lang/Error;");
+        cb.athrow();
+        return true;
+    }
+    if (n == "eco.jump") {
+        return lowerJump(term);
+    }
+    if (n != "eco.return" && n != "func.return") {
+        handled = false;
+        return true;
+    }
+    mlir::Operation *parent = term->getParentOp();
+    llvm::StringRef pn = parent ? parent->getName().getStringRef() : "";
+    if (pn == "eco.joinpoint") {
+        // EcoToLLVMControlFlow.cpp lowerJoinpointRegion: an eco.return directly in a joinpoint's body or
+        // continuation branches to the code after the joinpoint; its operands are dropped.
+        auto id = parent->getAttrOfType<mlir::IntegerAttr>("id");
+        auto it = id ? joinpoints.find(id.getInt()) : joinpoints.end();
+        if (it == joinpoints.end()) {
+            return fail(term, "return inside a joinpoint that is not being lowered");
+        }
+        cb.goTo(it->second.exit);
+        return true;
+    }
+    if (pn == "func.func") {
+        return lowerReturn(term);
+    }
+    return fail(term, "return inside '" + pn.str() + "', which the JVM backend does not support");
+}
+
+bool FunctionLowerer::lowerJump(mlir::Operation *op) {
+    auto target = op->getAttrOfType<mlir::IntegerAttr>("target");
+    auto it = target ? joinpoints.find(target.getInt()) : joinpoints.end();
+    if (it == joinpoints.end()) {
+        return fail(op, "jump to a joinpoint that does not enclose it");
+    }
+    if (!storeParallel(op, op->getOperands(), it->second.block->getArguments())) {
+        return false;
+    }
+    cb.goTo(it->second.body);
+    return true;
+}
+
+// eco.joinpoint (EcoToLLVMControlFlow.cpp JoinpointOpLowering, the general lowering): the
+// continuation runs first; a jump to the joinpoint's id passes its operands to the body's arguments
+// and branches to the body, which may jump to it again (a loop) or to an enclosing joinpoint; an
+// eco.return directly in either region continues after the joinpoint. EcoControlFlowToSCF's
+// rewrite of a loop-shaped joinpoint (scf_candidate + scf_case_loop, set by JoinpointNormalization)
+// into an scf.while is not reproduced: it is never compiler output and no fixture relies on it.
+bool FunctionLowerer::lowerJoinpoint(mlir::Operation *op) {
+    auto id = op->getAttrOfType<mlir::IntegerAttr>("id");
+    if (!id || op->getNumRegions() != 2 || !op->getRegion(0).hasOneBlock()) {
+        return fail(op, "eco.joinpoint without an id or a single-block body");
+    }
+    if (!op->getRegion(1).empty() && !op->getRegion(1).hasOneBlock()) {
+        return fail(op, "eco.joinpoint with a multi-block continuation");
+    }
+    if (joinpoints.count(id.getInt())) {
+        return fail(op, "eco.joinpoint id " + std::to_string(id.getInt()) + " used twice in the function");
+    }
+    JoinpointLabels jl{cb.newLabel(), cb.newLabel(), &op->getRegion(0).front()};
+    joinpoints[id.getInt()] = jl;
+    auto lowerPart = [&](mlir::Block &b) {
+        mlir::Operation *term = nullptr;
+        if (!lowerBlock(b, term)) {
+            return false;
+        }
+        bool handled = false;
+        if (!lowerLeavingTerminator(term, handled)) {
+            return false;
+        }
+        if (!handled) {
+            return fail(term, "a joinpoint region ends in '" + term->getName().getStringRef().str() + "'");
+        }
+        return true;
+    };
+    if (!op->getRegion(1).empty()) {
+        if (!lowerPart(op->getRegion(1).front())) {
+            return false;
+        }
+    } else {
+        cb.goTo(jl.exit);
+    }
+    cb.bind(jl.body);
+    if (!lowerPart(*jl.block)) {
+        return false;
+    }
+    cb.bind(jl.exit);
+    joinpoints.erase(id.getInt());
+    return true;
+}
+
 bool FunctionLowerer::lowerYieldRegion(mlir::Region &region, llvm::StringRef terminator_name,
                                        mlir::ValueRange dests) {
     if (!region.hasOneBlock()) {
@@ -697,22 +873,113 @@ bool FunctionLowerer::lowerYieldRegion(mlir::Region &region, llvm::StringRef ter
     if (!lowerBlock(b, term)) {
         return false;
     }
-    if (term->getName().getStringRef() == "eco.crash") {
-        push(term->getOperand(0));
-        cb.invokeStatic(rt::Rt, "crash", "(Ljava/lang/Object;)Ljava/lang/Error;");
-        cb.athrow();
-        return true;
-    }
     if (term->getName().getStringRef() != terminator_name) {
+        bool handled = false;
+        if (!lowerLeavingTerminator(term, handled)) {
+            return false;
+        }
+        if (handled) {
+            return true;
+        }
         return fail(term, "region ends in '" + term->getName().getStringRef().str() + "', expected '" +
                               terminator_name.str() + "'");
     }
     return storeYield(term, term->getOperands(), dests);
 }
 
-// eco.case (R1 §5.1): one region per tag, the last region is the default; ctor cases compare
-// Rt.getTag (Custom tag, True 1, False 0, NullCons tag, Empty 0xFFFD) or an i1 directly; str cases
-// compare the scrutinee with string_patterns by string equality.
+// eco.case (E3: the native lowering is the reference). One region per tag; the dispatch key is
+// the constructor tag (Rt.getTag: Custom tag, True 1, False 0, NullCons tag, Empty 0xFFFD), an i1
+// as 0/1, or for case_kind int / chr the scrutinee's number; a str case compares the scrutinee with
+// string_patterns in order by string equality and takes the last region when none matches.
+//
+// Natively an int, chr or constructor case is dispatched by one of two rules, depending on which
+// pass lowers it:
+//
+//   * EcoControlFlowToSCF.cpp CaseToScfIfPattern (two regions, every region ending in eco.yield, no
+//     eco.joinpoint ancestor, no str case nested inside, no aggregate result): region 1 when the key
+//     equals tags[1], else region 0. An i1 key is the condition itself when tags[1] is 1, and its
+//     negation for any other tags[1].
+//   * every other case (CaseToScfIndexSwitchPattern, CaseToScfIfChainPattern, and
+//     EcoToLLVMControlFlow.cpp CaseOpLowering for what the SCF pass leaves): region i for the first
+//     i < n-1 whose tag equals the key, else the last region.
+//
+// The two agree whenever the key equals one of the two tags of a two-way case; they differ for a
+// key matching neither (case_char_high_codepoints_jit.mlir pins it), so both are reproduced.
+bool FunctionLowerer::pushCaseKey(mlir::Operation *op, llvm::StringRef kind, SsaKind sk, bool &is_long) {
+    mlir::Value scrut = op->getOperand(0);
+    is_long = false;
+    if (sk == SsaKind::I1) {
+        // An i1 scrutinee: the Bool as 0/1 (CaseOpLowering zero-extends it to the i32 tag).
+        push(scrut);
+        return true;
+    }
+    if (kind == "int") {
+        // lowerIntegerOrCharCase: an i64 as it is, an i32 zero-extended, a boxed Int unboxed.
+        is_long = true;
+        push(scrut);
+        if (sk == SsaKind::Ref) {
+            unbox(SsaKind::I64);
+        } else if (sk == SsaKind::I32) {
+            cb.op(Op::I2L);
+            cb.lconst(0xFFFFFFFFLL);
+            cb.op(Op::LAnd);
+        } else if (sk != SsaKind::I64) {
+            return fail(op, "int case on a scrutinee of type " + typeStr(scrut.getType()));
+        }
+        return true;
+    }
+    if (kind == "chr") {
+        // lowerIntegerOrCharCase: an i32 as it is, an i64 truncated, a boxed Char unboxed.
+        push(scrut);
+        if (sk == SsaKind::Ref) {
+            unbox(SsaKind::I32);
+        } else if (sk == SsaKind::I64) {
+            cb.op(Op::L2I);
+        } else if (sk != SsaKind::I32) {
+            return fail(op, "chr case on a scrutinee of type " + typeStr(scrut.getType()));
+        }
+        return true;
+    }
+    if (sk != SsaKind::Ref) {
+        return fail(op, "case_kind '" + kind.str() + "' on a scrutinee of type " + typeStr(scrut.getType()));
+    }
+    push(scrut);
+    callRt("getTag", "(Ljava/lang/Object;)I");
+    return true;
+}
+
+namespace {
+
+// Whether natively EcoControlFlowToSCF's CaseToScfIfPattern lowers this two-region case (see
+// lowerCase). Aggregate result types never reach the JVM lowering (kindOf rejects them).
+bool loweredAsScfIf(mlir::Operation *op, llvm::StringRef kind) {
+    if (op->getNumRegions() != 2 || kind == "str") {
+        return false;
+    }
+    for (mlir::Region &r : op->getRegions()) {
+        if (r.empty() || r.front().empty() || r.front().back().getName().getStringRef() != "eco.yield") {
+            return false;
+        }
+    }
+    for (mlir::Operation *p = op->getParentOp(); p; p = p->getParentOp()) {
+        if (p->getName().getStringRef() == "eco.joinpoint") {
+            return false;
+        }
+    }
+    bool nested_str = false;
+    op->walk([&](mlir::Operation *inner) {
+        if (inner != op && inner->getName().getStringRef() == "eco.case") {
+            auto k = inner->getAttrOfType<mlir::StringAttr>("case_kind");
+            if (k && k.getValue() == "str") {
+                nested_str = true;
+            }
+        }
+    });
+    return !nested_str;
+}
+
+} // namespace
+
 bool FunctionLowerer::lowerCase(mlir::Operation *op) {
     auto tags_attr = op->getAttrOfType<mlir::DenseI64ArrayAttr>("tags");
     auto kind_attr = op->getAttrOfType<mlir::StringAttr>("case_kind");
@@ -734,70 +1001,72 @@ bool FunctionLowerer::lowerCase(mlir::Operation *op) {
     }
     Label end = cb.newLabel();
 
-    if (n > 1) {
-        if (kind == "str") {
-            auto pats = op->getAttrOfType<mlir::ArrayAttr>("string_patterns");
-            if (!pats || pats.size() != n - 1 || sk != SsaKind::Ref) {
-                return fail(op, "string case needs an !eco.value scrutinee and " + std::to_string(n - 1) +
-                                    " string_patterns");
+    if (n > 1 && kind == "str") {
+        auto pats = op->getAttrOfType<mlir::ArrayAttr>("string_patterns");
+        if (!pats || pats.size() != n - 1 || sk != SsaKind::Ref) {
+            return fail(op, "string case needs an !eco.value scrutinee and " + std::to_string(n - 1) +
+                                " string_patterns");
+        }
+        for (size_t i = 0; i + 1 < n; ++i) {
+            auto s = llvm::dyn_cast<mlir::StringAttr>(pats[i]);
+            if (!s) {
+                return fail(op, "string_patterns entry is not a string");
             }
-            for (size_t i = 0; i + 1 < n; ++i) {
-                auto s = llvm::dyn_cast<mlir::StringAttr>(pats[i]);
-                if (!s) {
-                    return fail(op, "string_patterns entry is not a string");
+            push(scrut);
+            cb.ldcString(s.getValue());
+            callRt("stringEq", "(Ljava/lang/Object;Ljava/lang/Object;)I");
+            cb.ifZero(Cond::Ne, region_labels[i]);
+        }
+        cb.goTo(region_labels[n - 1]);
+    } else if (n > 1) {
+        bool is_long = false;
+        bool scf_if = loweredAsScfIf(op, kind);
+        if (!is_long && !(kind == "int" && sk != SsaKind::I1)) {
+            // Int keys are compared as i32 (get_tag, a chr code point, an i1).
+            for (size_t i = 0; i < n; ++i) {
+                if (tags[i] < INT32_MIN || tags[i] > INT32_MAX) {
+                    return fail(op, "case tag " + std::to_string(tags[i]) + " does not fit 32 bits");
                 }
-                push(scrut);
-                cb.ldcString(s.getValue());
-                callRt("stringEq", "(Ljava/lang/Object;Ljava/lang/Object;)I");
-                cb.ifZero(Cond::Ne, region_labels[i]);
             }
-            cb.goTo(region_labels[n - 1]);
-        } else if (sk == SsaKind::I64) {
-            if (kind != "int") {
-                return fail(op, "case_kind '" + kind.str() + "' on an i64 scrutinee");
-            }
+        }
+        if (kind == "int" && sk != SsaKind::I1 && n > 2) {
+            // A long key compared with each tag in turn (the key is pushed again for every tag).
             for (size_t i = 0; i + 1 < n; ++i) {
-                push(scrut);
+                if (!pushCaseKey(op, kind, sk, is_long)) {
+                    return false;
+                }
                 cb.lconst(tags[i]);
                 cb.op(Op::LCmp);
                 cb.ifZero(Cond::Eq, region_labels[i]);
             }
             cb.goTo(region_labels[n - 1]);
         } else {
-            // An int key: get_tag of a value, an i1 or an i32 (chr).
-            if (sk == SsaKind::Ref) {
-                if (kind != "ctor") {
-                    return fail(op, "case_kind '" + kind.str() + "' on an !eco.value scrutinee");
-                }
-            } else if (sk == SsaKind::I1) {
-                if (kind != "bool" && kind != "ctor") {
-                    return fail(op, "case_kind '" + kind.str() + "' on an i1 scrutinee");
-                }
-            } else if (sk == SsaKind::I32) {
-                if (kind != "chr" && kind != "int" && kind != "ctor") {
-                    return fail(op, "case_kind '" + kind.str() + "' on an i32 scrutinee");
-                }
-            } else {
-                return fail(op, "eco.case on a scrutinee of type " + typeStr(scrut.getType()));
+            if (!pushCaseKey(op, kind, sk, is_long)) {
+                return false;
             }
-            for (size_t i = 0; i + 1 < n; ++i) {
-                if (tags[i] < INT32_MIN || tags[i] > INT32_MAX) {
-                    return fail(op, "case tag " + std::to_string(tags[i]) + " does not fit 32 bits");
-                }
-            }
-            push(scrut);
-            if (sk == SsaKind::Ref) {
-                callRt("getTag", "(Ljava/lang/Object;)I");
-            }
-            if (n == 2) {
-                // Region 0 on a match, else the default: branch to the default on a mismatch.
-                i32 t0 = static_cast<i32>(tags[0]);
-                if (t0 == 0) {
-                    cb.ifZero(Cond::Ne, region_labels[1]);
-                } else if (t0 == 1 && sk == SsaKind::I1) {
+            if (n == 2 && scf_if && sk == SsaKind::I1) {
+                // Region 1 when the i1 is 1 (tags[1] == 1) or 0 (any other tags[1]); region 0 follows.
+                cb.ifZero(tags[1] == 1 ? Cond::Ne : Cond::Eq, region_labels[1]);
+            } else if (n == 2 && scf_if) {
+                // Region 1 when the key equals tags[1]; region 0 follows.
+                if (is_long) {
+                    cb.lconst(tags[1]);
+                    cb.op(Op::LCmp);
                     cb.ifZero(Cond::Eq, region_labels[1]);
                 } else {
-                    cb.iconst(t0);
+                    cb.iconst(static_cast<i32>(tags[1]));
+                    cb.ifICmp(Cond::Eq, region_labels[1]);
+                }
+            } else if (n == 2) {
+                // Region 0 when the key equals tags[0], else region 1.
+                if (is_long) {
+                    cb.lconst(tags[0]);
+                    cb.op(Op::LCmp);
+                    cb.ifZero(Cond::Ne, region_labels[1]);
+                } else if (tags[0] == 0) {
+                    cb.ifZero(Cond::Ne, region_labels[1]);
+                } else {
+                    cb.iconst(static_cast<i32>(tags[0]));
                     cb.ifICmp(Cond::Ne, region_labels[1]);
                 }
             } else {
@@ -882,6 +1151,80 @@ bool FunctionLowerer::lowerWhile(mlir::Operation *op) {
     if (!storeYield(term, term->getOperands(), before.getArguments())) {
         return false;
     }
+    cb.goTo(head);
+    cb.bind(exit);
+    return true;
+}
+
+// scf.for (MLIR SCF semantics): the induction variable starts at the lower bound and the body runs
+// while it is below the upper bound (signed, or unsigned with `unsignedCmp`), stepping by `step`; the
+// body's scf.yield gives the next iteration arguments, and the op's results are the last ones (the
+// initial values when the body never runs). The bounds and step are read once, before the loop, as
+// MLIR defines them to be loop-invariant; the step is positive (MLIR verifies a constant one).
+bool FunctionLowerer::lowerFor(mlir::Operation *op) {
+    if (op->getNumRegions() != 1 || !op->getRegion(0).hasOneBlock() || op->getNumOperands() < 3) {
+        return fail(op, "scf.for without a single-block body");
+    }
+    mlir::Block &body = op->getRegion(0).front();
+    if (body.getNumArguments() != op->getNumResults() + 1 || op->getNumOperands() != op->getNumResults() + 3) {
+        return fail(op, "scf.for operands, results and body arguments do not match");
+    }
+    mlir::Value iv = body.getArgument(0);
+    SsaKind k = kindOf(iv, op);
+    if (k != SsaKind::I64 && k != SsaKind::I32) {
+        return fail(op, "scf.for over " + typeStr(iv.getType()) + " (only i64 and i32 induction variables)");
+    }
+    bool is_unsigned = op->hasAttr("unsignedCmp");
+    auto iter_args = body.getArguments().drop_front();
+    for (auto [r, a] : llvm::zip(op->getResults(), iter_args)) {
+        if (r.getType() != a.getType()) {
+            return fail(op, "scf.for result type " + typeStr(r.getType()) + " differs from its iteration argument " +
+                                typeStr(a.getType()));
+        }
+        bindLocal(r, local(a));
+    }
+    // Upper bound and step in locals of their own, so they are read once.
+    Local ub = cb.newLocal(jtypeOf(k)), step = cb.newLocal(jtypeOf(k));
+    if (!storeParallel(op, op->getOperands().drop_front(3), iter_args)) {
+        return false;
+    }
+    push(op->getOperand(0));
+    pop(iv);
+    push(op->getOperand(1));
+    cb.store(ub);
+    push(op->getOperand(2));
+    cb.store(step);
+    Label head = cb.newLabel(), exit = cb.newLabel();
+    cb.bind(head);
+    push(iv);
+    cb.load(ub);
+    if (k == SsaKind::I64) {
+        if (is_unsigned) {
+            cb.invokeStatic("java/lang/Long", "compareUnsigned", "(JJ)I");
+        } else {
+            cb.op(Op::LCmp);
+        }
+        cb.ifZero(Cond::Ge, exit);
+    } else if (is_unsigned) {
+        cb.invokeStatic("java/lang/Integer", "compareUnsigned", "(II)I");
+        cb.ifZero(Cond::Ge, exit);
+    } else {
+        cb.ifICmp(Cond::Ge, exit);
+    }
+    mlir::Operation *term = nullptr;
+    if (!lowerBlock(body, term)) {
+        return false;
+    }
+    if (term->getName().getStringRef() != "scf.yield") {
+        return fail(term, "the body of scf.for must end in scf.yield");
+    }
+    if (!storeParallel(term, term->getOperands(), iter_args)) {
+        return false;
+    }
+    push(iv);
+    cb.load(step);
+    cb.op(k == SsaKind::I64 ? Op::LAdd : Op::IAdd);
+    pop(iv);
     cb.goTo(head);
     cb.bind(exit);
     return true;

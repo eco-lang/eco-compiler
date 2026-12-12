@@ -2978,17 +2978,22 @@ call with the bytes as its second argument.
             (MonoCall (MonoVarKernel "Bytes" "decode") [ _, bytesExpr ] ...))
 
 Unlike encoder fusion, this is attempted whatever the configuration's
-`bytesFusion` flag says.
+`bytesFusion.enabled` flag says; it is not attempted while `bytesFusion.decode`
+is off (the let is then compiled normally, and the decode stays a kernel call).
 
 -}
 tryInlinedDecodeFusion : Ctx.Context -> Mono.MonoDef -> Mono.MonoExpr -> Maybe ExprResult
 tryInlinedDecodeFusion ctx def body =
-    case def of
-        Mono.MonoDef defName decoderExpr ->
-            tryDecodeFusionWithBindings ctx [ ( defName, decoderExpr ) ] body
+    if not ctx.ecoConfig.bytesFusion.decode then
+        Nothing
 
-        Mono.MonoTailDef _ _ _ ->
-            Nothing
+    else
+        case def of
+            Mono.MonoDef defName decoderExpr ->
+                tryDecodeFusionWithBindings ctx [ ( defName, decoderExpr ) ] body
+
+            Mono.MonoTailDef _ _ _ ->
+                Nothing
 
 
 {-| Produces the callback bytes fusion uses to compile an ordinary expression
@@ -3278,11 +3283,16 @@ resolveDecoderByName registry decoderExprs targetName bindings =
 
 {-| Returns `expr` reified as a decoder, if it can be. Reification can see
 through a variable to a decoder expression recorded in the context's
-`decoderExprs`.
+`decoderExprs`. While `bytesFusion.decode` is off nothing is reified, so the
+saturated `Bytes.decode` calls that use this stay kernel calls.
 -}
 resolveDecoderNode : Ctx.Context -> Mono.MonoExpr -> Maybe BFReify.DecoderNode
 resolveDecoderNode ctx expr =
-    BFReify.reifyDecoder ctx.registry ctx.decoderExprs expr
+    if ctx.ecoConfig.bytesFusion.decode then
+        BFReify.reifyDecoder ctx.registry ctx.decoderExprs expr
+
+    else
+        Nothing
 
 
 {-| Generates each of `bindings` in order and maps its name to the value, so

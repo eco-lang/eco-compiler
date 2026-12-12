@@ -7,6 +7,21 @@ Driven by test/scripts/jvm-compile-corpus.sh (plans/jvm-backend-02-profile-and-c
   jvm_corpus.py configs <dir>     write jvm.json, default.json and the one-switch variants v-*.json
   jvm_corpus.py sample            print the 30-test sample for the variant comparison
   jvm_corpus.py analyse           write test/jvm/manifest.tsv and design_docs/jvm-backend/census/*.tsv
+  jvm_corpus.py manifest          rewrite test/jvm/manifest.tsv (v2) from the suites' registration,
+                                  keeping each test's G1/G2 gate from the current manifest
+  jvm_corpus.py suites            print the suites of test/CMakeLists.txt ELM_TEST_PACKAGES
+
+Manifest v2 (plans/jvm-phase2-03-runner.md step 1), one row per test of every test/<suite>/src:
+  suite, test
+  gate    G1 | G2 | ''          phase 1's gates (third column, as v1: jvm-lower-corpus.sh reads it),
+                                kept so `--gate G1|G2` still selects them
+  tier    e2e     a suite the native `test` binary registers (ELM_TEST_PACKAGES minus stress-elm)
+          stress  stress-elm, which the native `stress-test` binary runs
+          out     a suite no native runner runs (the reason says so)
+  kind    run | compile-error   (a `-- COMPILE-ERROR:` line, as ElmE2ETestBase.hpp hasTopLevelMain)
+  reason  why a row is out ('' otherwise)
+  noncore_kernels               from the last `analyse` (informational)
+A test is in the target because its suite is registered, not because of the kernels it uses.
 
 Reads the compiled corpus under $OUT/corpus/<cfg>/<suite>/<T>.{status,log,gen.mlir}, where
 <T>.gen.mlir is `mlir-opt --mlir-print-op-generic` text of the compiler's bytecode.
@@ -29,10 +44,24 @@ CENSUS_DIR = os.path.join(REPO, 'design_docs/jvm-backend/census')
 
 # Suites the `test` binary registers (test/CMakeLists.txt ELM_TEST_PACKAGES minus stress-elm,
 # which the separate `stress-test` binary runs).
-REGISTERED = {'elm', 'elm-bytes', 'eco-kernel', 'eco-system', 'elm-core', 'elm-html', 'elm-http',
+def elm_test_packages():
+    """ELM_TEST_PACKAGES of test/CMakeLists.txt, in order."""
+    with open(os.path.join(REPO, 'test', 'CMakeLists.txt'), encoding='utf-8') as fh:
+        text = fh.read()
+    m = re.search(r'set\(ELM_TEST_PACKAGES\s+([^)]*)\)', text)
+    if not m:
+        raise SystemExit('test/CMakeLists.txt: no set(ELM_TEST_PACKAGES ...)')
+    return [w for w in m.group(1).split() if not w.startswith('#')]
+
+
+STRESS_SUITES = {'stress-elm'}
+
+REGISTERED_LEGACY = {'elm', 'elm-bytes', 'eco-kernel', 'eco-system', 'elm-core', 'elm-html', 'elm-http',
               'elm-json', 'elm-parser', 'elm-regex', 'elm-time', 'elm-url', 'elm-conformance',
               'elm-compile-errors', 'eco-divergence', 'eco-mlir', 'eco-elm', 'eco-elm-bytes',
               'eco-elm-core', 'eco-elm-json', 'eco-elm-regex', 'eco-elm-conformance'}
+REGISTERED = set(elm_test_packages()) - STRESS_SUITES
+assert REGISTERED == REGISTERED_LEGACY, 'ELM_TEST_PACKAGES changed: %s' % sorted(REGISTERED ^ REGISTERED_LEGACY)
 
 CORE_KERNEL_MODULES = {'Basics', 'Bitwise', 'Char', 'Debug', 'JsArray', 'List', 'Platform', 'Process',
                        'Scheduler', 'String', 'Utils'}
@@ -149,9 +178,19 @@ def write_configs(d):
         profile = json.load(fh)
 
     def dump(name, obj):
-        with open(os.path.join(d, name + '.json'), 'w', encoding='utf-8') as fh:
-            json.dump(obj, fh, indent=2, sort_keys=True)
-            fh.write('\n')
+        # Rewritten only when the text changes, and atomically: concurrent runners read these.
+        text = json.dumps(obj, indent=2, sort_keys=True) + '\n'
+        path = os.path.join(d, name + '.json')
+        try:
+            with open(path, encoding='utf-8') as fh:
+                if fh.read() == text:
+                    return
+        except OSError:
+            pass
+        tmp = '%s.tmp.%d' % (path, os.getpid())
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+        os.replace(tmp, path)
 
     dump('jvm', profile)
     dump('default', {})
@@ -520,10 +559,7 @@ def analyse():
             reason += '; suite %s is not registered in the `test` binary' % r['suite']
         manifest.append((r['suite'], r['test'], 'out', reason, ''))
     manifest.sort()
-    with open(MANIFEST, 'w', encoding='utf-8') as fh:
-        fh.write('suite\ttest\tgate\treason\tnoncore_kernels\n')
-        for row in manifest:
-            fh.write('\t'.join(row) + '\n')
+    write_manifest_v2({(m[0], m[1]): (m[2] if m[2] in ('G1', 'G2') else '', m[4]) for m in manifest})
 
     g1 = [k for k, g, in ((m[:2], m[2]) for m in manifest) if g == 'G1']
     g2 = [k for k, g, in ((m[:2], m[2]) for m in manifest) if g == 'G2']
@@ -813,8 +849,101 @@ def compare_configs():
                 fh.write('jvm\tdefault\t%s\t%d\t%d\n' % (k, totals['default'][k], totals['jvm'][k]))
 
 
+# ---------------------------------------------------------------------------------------------
+# manifest v2
+
+def native_has_top_level_main(path):
+    """ElmE2ETestBase.hpp hasTopLevelMain, byte for byte: std::getline lines (no '\\n', a '\\r'
+    kept), a line starting `-- COMPILE-ERROR:`, or `main` followed by ' ', '\\t', ':' or '='."""
+    with open(path, 'rb') as fh:
+        data = fh.read()
+    for line in data.split(b'\n'):
+        if line.startswith(b'-- COMPILE-ERROR:'):
+            return True
+        if len(line) >= 5 and line[:4] == b'main' and line[4:5] in (b' ', b'\t', b':', b'='):
+            return True
+    return False
+
+
+def is_compile_error(path):
+    with open(path, 'rb') as fh:
+        return any(l.startswith(b'-- COMPILE-ERROR:') for l in fh.read().split(b'\n'))
+
+
+def discover(suite):
+    """ElmE2ETestBase.hpp discoverTests: regular src/*.elm files (not recursive) with a top-level
+    main or a COMPILE-ERROR line, sorted."""
+    src = os.path.join(REPO, 'test', suite, 'src')
+    out = []
+    for f in sorted(os.listdir(src)):
+        p = os.path.join(src, f)
+        if f.endswith('.elm') and os.path.isfile(p) and not os.path.islink(p) and native_has_top_level_main(p):
+            out.append(f[:-4])
+    return out
+
+
+def test_suites():
+    """Every test/<dir> with an elm.json and a src/ directory: (suite, tier, out reason)."""
+    pkgs = elm_test_packages()
+    rows = []
+    for d in sorted(os.listdir(os.path.join(REPO, 'test'))):
+        base = os.path.join(REPO, 'test', d)
+        if not (os.path.isfile(os.path.join(base, 'elm.json')) and os.path.isdir(os.path.join(base, 'src'))):
+            continue
+        if d in STRESS_SUITES and d in pkgs:
+            rows.append((d, 'stress', ''))
+        elif d in pkgs:
+            rows.append((d, 'e2e', ''))
+        elif d == 'conformance':
+            rows.append((d, 'out', 'conformance scripts (autobahn.sh/h2spec.sh): local only, no output checks'))
+        else:
+            rows.append((d, 'out', 'suite %s is registered in no native runner (not in ELM_TEST_PACKAGES)' % d))
+    return rows
+
+
+def current_gates():
+    """(suite, test) -> (gate, noncore_kernels) from the current manifest (v1 or v2)."""
+    gates = {}
+    if not os.path.exists(MANIFEST):
+        return gates
+    with open(MANIFEST, encoding='utf-8') as fh:
+        header = fh.readline().rstrip('\n').split('\t')
+        for line in fh:
+            r = dict(zip(header, line.rstrip('\n').split('\t')))
+            g = r.get('gate', '')
+            gates[(r['suite'], r['test'])] = (g if g in ('G1', 'G2') else '', r.get('noncore_kernels', ''))
+    return gates
+
+
+def write_manifest_v2(gates):
+    rows = []
+    for suite, tier, reason in test_suites():
+        for t in discover(suite):
+            kind = 'compile-error' if is_compile_error(os.path.join(REPO, 'test', suite, 'src', t + '.elm')) else 'run'
+            gate, noncore = gates.get((suite, t), ('', ''))
+            if tier != 'e2e':
+                gate = ''
+            rows.append((suite, t, gate, tier, kind, reason, noncore))
+    rows.sort()
+    tmp = MANIFEST + '.tmp.%d' % os.getpid()
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        fh.write('suite\ttest\tgate\ttier\tkind\treason\tnoncore_kernels\n')
+        for row in rows:
+            fh.write('\t'.join(row) + '\n')
+    os.replace(tmp, MANIFEST)
+    by = collections.Counter((r[3], r[4]) for r in rows)
+    print('manifest: %d rows (%s) -> %s' % (len(rows), ', '.join('%s/%s %d' % (k[0], k[1], n) for k, n in sorted(by.items())), MANIFEST))
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
+    if cmd == 'manifest':
+        write_manifest_v2(current_gates())
+        return
+    if cmd == 'suites':
+        for s in elm_test_packages():
+            print(s)
+        return
     if cmd == 'candidates':
         for s, t in candidates():
             print('%s\t%s' % (s, t))

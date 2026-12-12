@@ -18,7 +18,8 @@
     "chunks": true
   },
   "bytesFusion": {
-    "enabled": false
+    "enabled": false,
+    "decode": false
   },
   "kernelGcLeaf": false,
   "arrayTemplates": false,

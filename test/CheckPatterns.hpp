@@ -699,6 +699,11 @@ inline std::string verifyPatterns(const std::string& output,
 //                    through Mlir.Pretty, not bytecode), as ECO_TEXT_MLIR=1 does for
 //                    every test, so that the text printer stays covered and checked
 //                    end to end. The other runners ignore it.
+//   -- SKIP-JVM: <reason>
+//                    the JVM runner (test/scripts/run-jvm-e2e.js, jvm-e2e/directives.js)
+//                    skips the test, and rejects the line without a reason; for behaviour
+//                    the JVM backend cannot have (E8, docs/jvm-backend.md). The native
+//                    harnesses and the JS runners ignore it, as they ignore `-- SKIP-JS:`.
 //
 // Child-environment directives (plans/kernel-lib-bug-fixes.md, "Shared
 // infrastructure"). Applied by the JIT harness (ElmE2ETestBase.hpp

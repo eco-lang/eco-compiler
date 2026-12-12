@@ -42,6 +42,9 @@ endfunction()
 set(_javac_flags --release ${ECO_JVM_JAVA_RELEASE} -encoding UTF-8 -Xlint:all -Werror)
 
 # --- jvm-runtime ------------------------------------------------------------------------------
+# The jar is STORED (--no-compress): `eco make --output=x.jar` and `eco-jvmc --bundle-runtime` copy
+# its entries verbatim into a program jar, and their reader handles stored entries only (E10,
+# runtime/src/codegen/jvm/JarWriter.h readStoredJar).
 # Every source is recompiled into a fresh classes/ directory, so a deleted source leaves no stale
 # class in the jar. With no sources yet, javac is skipped and the jar holds only a manifest.
 file(GLOB_RECURSE _runtime_srcs CONFIGURE_DEPENDS
@@ -60,7 +63,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_out}/classes"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_out}/classes"
     ${_runtime_javac}
-    COMMAND "${ECO_JAR}" --create --file "${ECO_JVM_RUNTIME_JAR}" -C "${_out}/classes" .
+    COMMAND "${ECO_JAR}" --create --no-compress --file "${ECO_JVM_RUNTIME_JAR}" -C "${_out}/classes" .
     DEPENDS ${_runtime_srcs} "${_out}/eco-runtime.sources" ${ECO_JDK_DEPENDS}
     COMMENT "Building eco-runtime.jar (${CMAKE_CURRENT_SOURCE_DIR}/runtime/src, kernel/src)"
     VERBATIM)
@@ -71,7 +74,8 @@ add_dependencies(jvm-runtime jvm-jdk)
 # Every .java file under test/ is a self-test: its class (package from its directory, so
 # test/eco/runtime/FooTest.java is eco.runtime.FooTest and sees eco.runtime's package-private
 # members) has a main that exits non-zero on failure. Shared helpers that are not self-tests live
-# in a directory named support/ and are compiled but not run. Each self-test runs with -ea and
+# in a directory named support/ and are compiled but not run; so are the E2E port hosts in hosts/
+# (test/scripts/run-jvm-e2e.js attaches them with -Deco.port.host). Each self-test runs with -ea, --enable-native-access=ALL-UNNAMED (eco.kernel.io.Posix) and
 # -Deco.jdk.feature=<JDK_FEATURE>. The target always runs the tests; it recompiles them only when
 # a test source or the jar changed.
 file(GLOB_RECURSE _test_srcs CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test/*.java")
@@ -80,14 +84,14 @@ _eco_jvm_argfile("${_out}/selftest.sources" ${_test_srcs})
 set(_test_runs)
 foreach(_src IN LISTS _test_srcs)
     file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}/test" "${_src}")
-    if(_rel MATCHES "(^|/)support/")
+    if(_rel MATCHES "(^|/)support/" OR _rel MATCHES "^hosts/")
         continue()
     endif()
     string(REGEX REPLACE "\\.java$" "" _class "${_rel}")
     string(REPLACE "/" "." _class "${_class}")
     list(APPEND _test_runs
         COMMAND "${CMAKE_COMMAND}" -E echo "jvm-selftest: ${_class}"
-        COMMAND "${ECO_JAVA}" -ea "-Deco.jdk.feature=${ECO_PIN_JDK_FEATURE}"
+        COMMAND "${ECO_JAVA}" -ea --enable-native-access=ALL-UNNAMED "-Deco.jdk.feature=${ECO_PIN_JDK_FEATURE}"
             -cp "${ECO_JVM_RUNTIME_JAR}${_cp_sep}${_out}/test-classes" "${_class}")
 endforeach()
 if(_test_srcs)
@@ -114,3 +118,6 @@ add_custom_target(jvm-selftest
     USES_TERMINAL
     VERBATIM)
 add_dependencies(jvm-selftest jvm-runtime jvm-jdk)
+
+# The compiler self-build on the JVM (plans/jvm-phase2-09-bootstrap.md): jvm-bootstrap and its steps.
+add_subdirectory(bootstrap)

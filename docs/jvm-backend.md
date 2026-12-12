@@ -1,32 +1,47 @@
 # The JVM Backend
 
-Eco can run a program that uses only elm/core on a Java virtual machine. The
-compiler writes the program's eco-dialect MLIR under a JVM configuration
-profile, a separate tool, `eco-jvmc`, lowers that MLIR to Java class files in
-a jar, and the program runs on the pinned JDK 27 with Eco's Java runtime and
-Java elm/core kernel.
+Eco can run a program on a Java virtual machine. The compiler writes the
+program's eco-dialect MLIR under a JVM configuration profile, the lowering
+(`eco-jvmc`) turns that MLIR into Java class files in a jar, and the program
+runs on JDK 27 with Eco's Java runtime and kernels.
 
-The JVM backend is a standalone tool today. `eco make --output=x.jar` does not
-use it: a name ending in `.jar` still gives a native executable. The design is
-in [design_docs/theory/backend/jvm-backend.md](../design_docs/theory/backend/jvm-backend.md).
+`eco make src/Main.elm --output=app.jar` does all of it and writes a jar that
+`java -jar app.jar` runs on its own (see below). The lowering is also a
+standalone tool. The design is in
+[design_docs/theory/backend/jvm-backend.md](../design_docs/theory/backend/jvm-backend.md).
 
 ## What it runs
 
-In scope:
+Any Eco program. Every kernel package Eco ships has a Java port, so a
+program may use:
 
-- programs whose kernels are all elm/core (`Basics`, `Bitwise`, `Char`,
-  `Debug`, `JsArray`, `List`, `Platform`, `Process`, `Scheduler`, `String`,
-  `Utils`), with `main = Html.text ...` (only `Html.text` is supported, as a
-  stub whose result is discarded);
-- `Platform.worker` programs without ports, including flags, commands,
-  subscriptions, tasks, processes and `Process.sleep`.
+- the elm packages: `elm/core`, `elm/json`, `elm/bytes`, `elm/regex`,
+  `elm/time`, `elm/url`, `elm/parser`, `elm/http`, `elm/virtual-dom` and
+  `elm/html` (rendered to text as on the native targets), and `elm/file`,
+  `elm/browser` and the debugger as far as the native kernels support them
+  (most of their functions stop the program with "not supported natively", as
+  natively);
+- `eco/kernel` (the compiler's IO: files, console, environment, processes,
+  shared variables, hashing, the native driver);
+- `eco/system`: the system core (environment, arguments, exit, clocks,
+  signals), the terminal, files and file watching, child processes, streams
+  and compression, TCP, Unix and UDP sockets, TLS, the HTTP/1.1 and HTTP/2
+  server, streaming HTTP requests, WebSocket client and server, value hashes
+  and the `Seq`/`Hashed` collections;
+- `eco/experimental` (`Dynamic`, `Json.Auto`);
+- `Platform.worker` programs with flags, commands, subscriptions, tasks,
+  processes, ports and every effect manager.
 
-Out of scope: ports, elm/json, elm/bytes, elm/html beyond `Html.text`,
-eco/system and the other eco packages, the bootstrap, and Windows and macOS
-packaging. A program outside the scope fails visibly. `eco-jvmc` rejects any
-kernel that is not an `Elm_Kernel_*` kernel, and an `Elm_Kernel_*` function
-the Java kernel does not provide (elm/json's, a port registration) fails with
-`NoSuchMethodError` when the call first runs.
+The Java kernels are ports of the C++ kernels and print the same text. Where
+the JVM cannot do what native does, the behaviour is documented (see
+"Differences from native" below). A program that reaches something the Java
+side does not have fails visibly: `eco-jvmc` rejects a kernel whose prefix it
+cannot bind, and a missing kernel function is a `NoSuchMethodError` when the
+call first runs.
+
+Not supported: native output kinds from a compiler running on the JVM
+(`eco make --output=app` there reports `native output is not available on
+the JVM host`), and Windows and macOS packaging. Linux is the tested platform.
 
 ## Building
 
@@ -46,12 +61,19 @@ with `-DECO_JDK_HOME=<dir>` (or set `ECO_JDK_HOME`; the dev Docker image does).
 | Target | What it does |
 |---|---|
 | `jvm-jdk` | Fetches the pinned JDK into `build/toolchain/jdk/` |
-| `jvm-runtime` | Compiles `jvm/runtime/src` and `jvm/kernel/src` into `build/jvm/eco-runtime.jar` |
+| `jvm-runtime` | Compiles `jvm/runtime/src` and `jvm/kernel/src` into `build/jvm/eco-runtime.jar` (stored, uncompressed, so its entries can be copied into program jars) |
 | `jvm-selftest` | Compiles and runs the Java self-tests in `jvm/test/` |
 | `eco-jvmc` | Builds the lowering tool, `build/runtime/src/codegen/jvm/eco-jvmc` |
 | `jvm-classfile-test` | Tests the C++ class-file and jar writer against the JDK |
 | `jvm-lowering-test` | Lowers and runs the MLIR fixtures in `test/jvm/lowering/` |
-| `jvm-e2e` | Runs the E2E gate G1 (see below) |
+| `jvm-e2e` | Runs phase 1's E2E gate G1 (see below) |
+| `jvm-e2e-full` | Runs E2E tier `e2e`, 1,919 tests (see below) |
+| `jvm-e2e-stress` | Runs E2E tier `stress`, 115 tests at reduced size |
+| `jvm-e2e-compile` | Compiles tiers `e2e` and `stress` only, what is stale |
+| `jvm-fixtures` | Runs the `.mlir` fixtures that can run on the JVM (see below) |
+| `run-jar-output-tests` | Tests `eco make --output=x.jar` with the JavaScript-hosted compiler |
+| `run-eco-jar-output-tests`, `run-eco-quick-jar-output-tests` | The same with the native `eco` / `eco-quick` |
+| `eco-compiler-jvm-mlir`, `eco-compiler-jar`, `jvm-bootstrap-smoke`, `eco-compiler-jvm-stage2`, `jvm-bootstrap` | The compiler's self-build on the JVM (see "The compiler on the JVM") |
 
 ```bash
 cmake --build build --target jvm-runtime eco-jvmc guida
@@ -59,6 +81,55 @@ cmake --build build --target jvm-runtime eco-jvmc guida
 
 `guida` is the JavaScript build of the compiler (`compiler/bin/index.js`
 runs it), which is what compiles a program for the JVM.
+
+## `eco make --output=x.jar`
+
+An output name ending in `.jar` makes a runnable jar (any other unknown name
+is still a native executable):
+
+```bash
+node /path/to/eco/compiler/bin/index.js make src/Main.elm --output=app.jar
+java -XX:+UseSerialGC -jar app.jar
+```
+
+On success it prints the usual report, `Main ───> app.jar`, then
+`Run it with: java -jar app.jar   (Java 27 or later)`. The jar holds the
+program's classes and the whole Java runtime (`eco-runtime.jar`'s entries are
+copied in), its manifest names `eco.program.Main` as `Main-Class` and carries
+`Enable-Native-Access: ALL-UNNAMED`, so the kernels that call libc through the
+FFM API (`eco.kernel.io.Posix`) may do so under `java -jar` without a warning.
+The same program gives the same jar bytes.
+
+- **Configuration.** A jar build is compiled under the JVM profile, which the
+  compiler embeds (`Compiler.Config.jvmProfile`, equal to
+  `test/jvm/eco-jvm-profile.json`): it is applied after `eco-config.json` (or
+  `--config`), the environment and the command line. A configuration file that
+  sets one of the profile's keys the other way gets a warning, for example
+  `eco: ignoring repr.taggedUnions=true from /p/eco-config.json for .jar output
+  (the JVM backend needs false).`, and the build goes on. Every other setting
+  is yours.
+- **Build dir.** Without `--builddir` a jar build keeps its caches in
+  `eco-stuff/<version>/jvm`, so native and jar builds of one project do not
+  invalidate each other. An explicit `--builddir` is used as given.
+- **Temporary MLIR.** The MLIR goes to `<build dir>/build/eco-<name>.jar.mlir`
+  (bytecode, or text with `--text-mlir`); it is removed on success and kept on
+  failure, so `eco-jvmc` can reproduce the error.
+- **Errors.** A lowering failure is a `JVM LOWERING ERROR` report with
+  `eco-jvmc`'s messages.
+
+Where the pieces are found:
+
+| Host | Lowering | Runtime jar |
+|---|---|---|
+| `compiler/bin/index.js` (node) | runs `eco-jvmc`: `ECO_JVMC`, else the build tree's (`build/runtime/src/codegen/jvm/eco-jvmc`, found from the compiler bundle's location), else `eco-jvmc` on `PATH` | `ECO_JVM_RUNTIME_JAR`, else `$ECO_RUNTIME_DIR/jvm/eco-runtime.jar`, else `<eco-jvmc dir>/../lib/eco-runtime/jvm/eco-runtime.jar`, else the build tree's `build/jvm/eco-runtime.jar` |
+| native `eco` | in process (`EcoJvmDriverStatic`, the same code as `eco-jvmc`) | `ECO_JVM_RUNTIME_JAR`, else `$ECO_RUNTIME_DIR/jvm/eco-runtime.jar`, else `<eco dir>/../lib/eco-runtime/jvm/eco-runtime.jar`, else the build tree's |
+| the compiler running on the JVM | runs `eco-jvmc` as the node host does (`ECO_JVMC`, beside the compiler's jar, `PATH`) | as the node host |
+
+A native `eco` built without the JVM backend (`ECO_JVM_BACKEND` off, the
+default on macOS and Windows) reports `JVM output is not available in this eco
+(rc=-1)`.
+
+Running a jar needs JDK 27 or later; making one needs no JDK.
 
 ## Running one program by hand
 
@@ -104,10 +175,11 @@ The program prints `squares: [1,4,9]` and exits with status 0.
 
 | Option | Meaning |
 |---|---|
-| `-o <file.jar>` | The jar to write (its `Main-Class` is the program's main class) |
+| `-o <file.jar>` | The jar to write (its manifest has the program's main class as `Main-Class` and `Enable-Native-Access: ALL-UNNAMED`) |
 | `--classes-dir <dir>` | Also write the classes under this directory |
 | `--main-class <name>` | The main class (default `eco.program.Main`) |
 | `--class-path <cp>` | A `Class-Path` attribute for the jar's manifest, so that `java -jar` finds the runtime jar |
+| `--bundle-runtime <eco-runtime.jar>` | Copy the runtime jar's classes into the jar, so that `java -jar` runs it alone (the runtime jar must be stored, uncompressed, as the `jvm-runtime` target builds it) |
 | `--emit-map <file>` | Write the symbol map: each MLIR function and the class and method it became |
 | `--method-stats` | Print the class count and the five largest methods |
 
@@ -119,79 +191,263 @@ Run-time settings are Java system properties, given before the main class:
 | `-Deco.flags=<json>` | A worker's flags, as JSON |
 | `-Deco.flags.file=<path>` | A worker's flags, as JSON in a UTF-8 file |
 
+Run programs with the serial collector, `java -XX:+UseSerialGC ...` (also
+`java -XX:+UseSerialGC -jar app.jar`). Elm runs on one thread, and the serial
+collector keeps the heap close to the live data, as the native collector does.
+The JDK's default collector on a large machine (G1) lets the heap grow by
+hundreds of MiB under a stream of short-lived values: reading 2 GiB from
+`/dev/zero` in 64 KiB `Bytes` with 1 MiB live grows the resident set by about
+870 MiB under G1 and by under 10 MiB under the serial collector. A jar cannot
+choose its collector, so this is a launch option: `java -XX:+UseSerialGC -jar
+app.jar` is the recommended way to run a jar from `eco make` (its manifest
+already grants native access). A program with a large live heap, such as the
+compiler itself on the JVM, may do better with the JDK's default collector or
+`-XX:+UseParallelGC`. `run-jvm-e2e.js` passes `-XX:+UseSerialGC` to every
+program unless a `--java-opt` picks another collector; it runs with `-cp`,
+where the manifest does not apply, so it also passes
+`--enable-native-access=ALL-UNNAMED`.
+
 The exit status is the one the program sets (0 by default), 1 after a crash or
 `Debug.todo`, 2 after a stack overflow and 3 after an internal error in the
 Java runtime, which also prints a Java stack trace.
 
 ## Running the tests
 
-The E2E gate runs the language corpus's whole-program tests on the JVM with
-their own `-- CHECK:` and `-- EXIT:` directives:
+### The E2E tiers
+
+The E2E runner runs the language corpus's whole-program tests on the JVM with
+their own `-- CHECK:`, `-- EXIT:` and process directives. `test/jvm/manifest.tsv`
+puts every test in a tier by its suite:
+
+| Tier | Tests | What |
+|---|---|---|
+| `e2e` | 1,919 (1,689 that run a program, 230 `COMPILE-ERROR`) | the 22 suites the native `test` binary registers |
+| `stress` | 115 | `stress-elm`, at reduced size (`-n 10 -m 50`, seed 1) |
+| `out` | 136 | `elm-bugs`, `elm-bug-fixes` and the `conformance` scripts, which no native runner runs either |
 
 ```bash
-cmake --build build --target jvm-e2e
+cmake --build build --target jvm-e2e-full      # tier e2e
+cmake --build build --target jvm-e2e-stress    # tier stress
+cmake --build build --target jvm-e2e           # phase 1's gate G1 only (961 tests)
+cmake --build build --target jvm-e2e-compile   # compile tiers e2e and stress only (what is stale, resumable)
 ```
 
-It runs gate G1 of `test/jvm/manifest.tsv`: 961 `Html.text` programs whose
-kernels are all elm/core. Gate G2 holds 78 `Platform.worker` programs without
-ports; the target does not take a gate, so run it directly:
-
-```bash
-node test/scripts/run-jvm-e2e.js --gate G2
-```
+On 2026-12-13, tier `e2e` passed 1,913 tests and skipped 6 (see "Skipped
+tests" below), with none failing. Tier `stress` passed all 115. A cold run of
+tier `e2e` compiles about 2,000 programs with the JavaScript-hosted compiler
+first, so the first run is long and later runs recompile only what changed.
 
 For each test the runner compiles the program under the profile in a shadow
 tree (`build/test-jvm/`, with its own `ECO_HOME`), lowers it with `eco-jvmc`,
-runs it with `java -Xverify:all`, and matches the output and exit status. A
-test is recompiled only when its source, its suite's `elm.json` or helper
-modules, the profile or the compiler changed. It prints one line per test and
-a summary, writes `build/test-jvm/report.tsv`, and keeps the logs of failing
-tests under `build/test-jvm/logs/<suite>/<Test>/`.
+runs it with `java -Xverify:all --enable-native-access=ALL-UNNAMED
+-XX:+UseSerialGC`, and matches the output and exit status. `-Xverify:all` makes
+the JVM verify every class, the native-access grant lets the FFM kernels call
+libc without a warning in the output, and the serial collector keeps the heap
+close to the live data (see "Running one program by hand"). The runner starts
+an HTTP, HTTPS and proxy test server in process and exports
+`ECO_TEST_HTTP_URL`, `ECO_TEST_HTTPS_URL`, `ECO_TEST_PROXY_URL` and
+`CURL_CA_BUNDLE` to the programs, gives each program a free `ECO_TEST_PORT`,
+and puts the Java port hosts (`jvm/test/hosts/`) on the class path.
 
-Useful options of `run-jvm-e2e.js`:
+A test is recompiled when its source, its suite's `elm.json`, helper modules
+or local packages (`eco-kernel-cpp`, `system-kernel-cpp`,
+`experimental-kernel-cpp`), the profile or the compiler changed. The result,
+including a compile failure, is cached in `build/test-jvm/corpus/jvm/<suite>/`
+(`<Test>.mlir` and `<Test>.status`). A compile that failed for a reason outside
+those inputs stays failed until one of them changes: delete the test's
+`.status` file to retry it.
+
+A whole-tier run writes `build/test-jvm/report.tsv` with a per-suite table
+(`report.suites.tsv`), failure buckets (`report.buckets.txt`) and a kernel
+census (`report.kernels.tsv`: every kernel the programs declare, checked
+against the runtime jar). Any narrower selection writes its report and logs
+into its own directory, `build/test-jvm/runs/<selection>-<time>-<pid>/`, so
+runs can go on at the same time.
+
+Useful options of `run-jvm-e2e.js` (`--help` lists them all):
 
 | Option | Meaning |
 |---|---|
-| `--gate G1\|G2` | The manifest gate (default G1) |
+| `--tier e2e\|stress\|out\|all` | Select a tier |
+| `--suite <s>[,<s>...]` | Only these suites |
+| `--gate G1\|G2` | Phase 1's gates (the default when neither `--tier` nor `--suite` is given) |
 | `--filter <s>[,<s>...]` | Only tests whose `<suite>/<Test>` contains one of the substrings (default `$TEST_FILTER`) |
-| `--jobs <n>` | Tests lowered and run at once (default 6) |
-| `--no-compile` | Use the MLIR already in the corpus; never run the Elm compiler |
-| `--keep` | Keep the logs of passing tests too |
-| `--list` | Print the selected tests and exit |
+| `--list` | Print the selection and a per-suite table, then exit |
+| `--jobs <n>`, `--compile-jobs <n>` | Tests run at once (default 6), compiles at once (default the same, at most 8) |
+| `--compile-only`, `--no-compile` | Only compile what is stale / never compile |
+| `--stress-flags n=10,m=50,seed=1` | The stress tier's flags record |
 | `--timeout <s>` | Time limit for one program's run (default 60) |
-| `--java-opt <opt>` | An extra JVM option, for example `--java-opt -Deco.stack.mb=2048` (repeatable) |
-| `--self-test` | Check the directive parser and matcher, and parse every test of the gate |
+| `--baseline <report>` | Print regressions and fixes against an earlier report |
+| `--classpath-prepend <dir>` | Put classes before the runtime jar, to try kernel changes without rebuilding it |
+| `--java-opt <opt>` | An extra JVM option (repeatable); a collector option replaces `-XX:+UseSerialGC` |
+| `--no-native-access`, `--no-hosts` | Run without the native-access grant / without the port hosts |
+| `--keep` | Keep the logs and work directories of passing tests too |
+| `--self-test` | Check the directive parser and matcher, and parse every selected test |
 
-`TEST_FILTER` also works through the target:
+`TEST_FILTER` also works through the targets:
 
 ```bash
-TEST_FILTER=AddTest cmake --build build --target jvm-e2e
+TEST_FILTER=SocketTls cmake --build build --target jvm-e2e-full
 ```
 
-`jvm-e2e` is not part of `check` or `full`, and continuous integration does not
-run it. The other JVM test targets are `jvm-selftest`, `jvm-classfile-test` and
-`jvm-lowering-test`. `test/scripts/jvm-check-kernel-abi.sh` checks that the
-Java kernel has every kernel method the compiler emits, with the descriptor
-`eco-jvmc` will call (build `jvm-runtime` first).
+### The `.mlir` fixtures
 
-To rebuild the corpus, the manifest and the operation census from scratch, run
-`test/scripts/jvm-compile-corpus.sh` (about 25 minutes); see
+```bash
+cmake --build build --target jvm-fixtures
+node test/scripts/run-jvm-fixtures.js --list        # the manifest summary
+node test/scripts/run-jvm-fixtures.js --self-test   # manifest completeness, matcher against the C++
+```
+
+`test/jvm/fixtures-manifest.tsv` classifies all 522 `.mlir` files under
+`test/codegen`, `test/span-codegen`, `test/jvm/lowering` and `test/max`. 235
+run on the JVM and pass: 198 executable fixtures, each printing what native
+`ecoc -emit=jit` prints, and 37 verifier-negative fixtures that `eco-jvmc`
+must reject with the verifier's message. The other 287 are out with a reason:
+190 are native by construction (IR-shape checks, hand-written `llvm.*`, native
+object layout, native tool flags, the JVM's own lowering fixtures, MAX graphs,
+round trips) and 97 need the span and cursor model, which the JVM leaves out.
+A new `.mlir` file needs a manifest row, or the self-test fails. See
+[design_docs/jvm-backend/mlir-fixtures.md](../design_docs/jvm-backend/mlir-fixtures.md).
+
+### Other JVM tests
+
+`jvm-selftest` (the Java self-tests of the runtime and kernels),
+`jvm-classfile-test` (the class-file writer) and `jvm-lowering-test` (the
+lowering's own fixtures). `test/scripts/jvm-check-kernel-abi.sh` checks that
+the Java kernels have every kernel method a census declares, with the
+descriptor `eco-jvmc` will call (build `jvm-runtime` first).
+
+None of the JVM test targets is part of `check` or `full`, and continuous
+integration runs none of them. Configuring with `-DECO_FULL_JVM=ON` makes
+`full` also run `run-jar-output-tests` and `jvm-e2e-full`.
+
+To rebuild the phase-1 corpus, manifest and operation census from scratch, see
 [design_docs/jvm-backend/census.md](../design_docs/jvm-backend/census.md).
+
+## The compiler on the JVM (bootstrap)
+
+The compiler itself runs on the JVM: compiled under the profile and lowered
+by `eco-jvmc`, it is a jar that compiles Elm programs, including itself. The
+self-build checks that the JVM-hosted compiler writes exactly what the
+JavaScript-hosted one writes:
+
+| Target | What it does |
+|---|---|
+| `eco-compiler-jvm-mlir` | J1a: `guida.js` compiles the compiler under the profile: M1, `build/compiler/build-jvm/bin/eco-compiler-jvm.mlir` |
+| `eco-compiler-jar` | J1b: `eco-jvmc` M1 to `eco-compiler.jar` |
+| `jvm-bootstrap-smoke` | That jar and `guida.js` compile the tests in `test/jvm/bootstrap-smoke.tsv`, under the default configuration and the profile; every output must be byte-identical |
+| `eco-compiler-jvm-stage2` | J2: the jar, on the JVM, compiles the compiler: M2 `eco-compiler-jvm-2.mlir`, which `eco-jvmc` lowers to `eco-compiler-2.jar`; and once more with `--output=eco-compiler-3.jar`, the jar output kind |
+| `jvm-bootstrap` | Requires M1 == M2 and the three jars equal, byte for byte |
+
+```bash
+cmake --build build --target jvm-bootstrap
+```
+
+None of them is in `ALL` or `full`. The work is done by
+`test/scripts/jvm-bootstrap.sh` (steps `stage1`, `jar1`, `smoke`, `stage2`, `stage2jar`,
+`verify`), which can also run by hand. Each self-compile starts cold, in its
+own project directory with its own `ECO_HOME` seeded from `~/.eco/0.2.0`
+(set `ECO_SEED` to use another), and with the environment cleared except
+`HOME`, `PATH` and `ECO_HOME`. The seeded `registry.dat` is touched just before
+each compile, so the compiler does not refresh it from the package server;
+the seed must therefore hold every package the compiler depends on. Wall time
+and peak memory go to `build/compiler/build-jvm/bin/timing-j1.txt`,
+`timing-j2.txt` and `timing-j2jar.txt`. On a 2026 x86-64 machine J1a takes about 9 minutes and each JVM-hosted
+self-compile about 5.5 minutes. Each self-compile needs about 12 GB of memory; on a shared
+machine set `HEAVY_LOCK=<file>` so they run one at a time under `flock`.
+
+To run the jar by hand:
+
+```bash
+java -Xmx14g -XX:-DontCompileHugeMethods --enable-native-access=ALL-UNNAMED \
+    -jar build/compiler/build-jvm/bin/eco-compiler.jar make src/Main.elm --output=app.jar
+```
+
+A `.jar` output runs `eco-jvmc`: set `ECO_JVMC` (and `ECO_JVM_RUNTIME_JAR` if
+the runtime jar is not found beside it) when it is not on `PATH`. An `.mlir`
+output needs neither.
+
+`-XX:-DontCompileHugeMethods` lets HotSpot compile the compiler's methods
+over 8,000 bytes of bytecode, some of them on hot paths; without it they stay
+interpreted. `--enable-native-access=ALL-UNNAMED` is for the POSIX calls of
+the file-system and process kernels.
 
 ## Limitations
 
-- Not an output kind of `eco make`; compile, lower and run as above.
-- elm/core programs only (plus the `Html.text` stub), and workers without
-  ports.
-- No performance work: every heap field is boxed, every closure call goes
-  through one generic apply, and each test starts a fresh JVM.
-- A function whose method would exceed the JVM's 64 KB code limit is an
-  `eco-jvmc` error; methods are not split. No program in the test corpus
-  comes close (the largest is about 55 KB).
-- Some behaviour differs from the native targets where no test pins it, such
-  as last-bit differences in `sin`, `cos` and other transcendental functions,
-  the identity of identical lambdas under `==`, the numbering of process ids
-  and the wording of flags errors. The theory page lists them.
+- `eco make --output=x.jar` is tested from the JavaScript-hosted compiler
+  and a native `eco`; the jar itself is not installed by the packaging yet
+  (`lib/eco-runtime/jvm/eco-runtime.jar` is where a bundle must put it).
 - Built and tested on Linux x86-64. The JDK is also pinned for Linux aarch64,
-  macOS arm64 and Windows x64, but the backend is not tested there, and the
-  `jvm-e2e` target does not exist on Windows.
+  macOS arm64 and Windows x64, but the backend is not tested there; the
+  libc calls (`eco.kernel.io.Posix`, the terminal) are used only on Linux, and
+  the `jvm-e2e*` targets do not exist on Windows.
+- No performance work beyond what the compiler's self-build needed: every heap
+  field is boxed, every closure call goes through one generic apply, and each
+  test starts a fresh JVM.
+- A function whose method would exceed the JVM's 64 KB code limit is an
+  `eco-jvmc` error; methods are not split.
+- elm/bytes decoding is not fused on the JVM (the profile sets
+  `bytesFusion.decode` to false), and the span and cursor fixtures do not run.
+- A port payload or flags value of some types cannot cross as JSON on the
+  JVM: `PortJson` refuses to build Dict, Set, Array and Dynamic values from
+  JSON, and flags of type Array, `Json.Value`, Bytes or Dynamic are refused.
+  Values sent between Elm and a Java host directly are not affected.
+- Manager dispatch order follows the native `build` preset (libstdc++). A
+  native `release` build (libc++) may interleave the output of several effect
+  managers differently; the JVM does not model that order.
+
+### Skipped tests
+
+A test that pins behaviour the JVM backend cannot have carries a
+`-- SKIP-JVM: <reason>` line. The reason is mandatory, only the JVM runner
+reads the line (the native, JavaScript and stock-Elm runners ignore it), and
+the runner reports the test as SKIP with class `skip-jvm`. Five tests have one:
+
+| Test | Reason |
+|---|---|
+| `test/eco-divergence/PortBytesLentTest` | host-lent buffers and their release after collection (HEAP_097); the JVM heap has no lending or deterministic release |
+| `test/eco-divergence/PortDirectBuildNamedTest` | the stale-read refusal needs a moving collector forced inside a direct build (`ECO_VALUE_STALE`); JVM values do not move |
+| `test/eco-divergence/PortDirectBuildNoCfiTest` | the native stack walk past a frame without unwind information (HEAP_096) |
+| `test/eco-system/HashIdentityTest` | its `values` line pins hashes of the native default representation (tagged unions, nullable `Maybe`), which the JVM profile turns off |
+| `test/eco-system/HashIdentityGenericTest` | the same |
+
+The runner also skips `elm-compile-errors/PortProblemCharPayloadTest`, a
+`-- JS-ONLY:` test, as the native runners do.
+
+### Differences from native
+
+Some behaviour differs from the native targets because the JVM cannot
+reproduce it. Each difference is documented at the code and listed, with the
+file, in the "Documented differences from native" table of
+[the theory page](../design_docs/theory/backend/jvm-backend.md). The ones a
+program is most likely to notice:
+
+- **Diagnostics:** `GC.report` gives the JVM's figures (most fields 0), a
+  crash backtrace has no frames, a stack overflow exits 2 with a message
+  naming `-Deco.stack.mb`, and an internal error exits 3 with a Java stack
+  trace.
+- **Process:** `applicationPath` and `argv` name the program's jar, not
+  `/proc/self/exe`. errno texts are always glibc's. Without native access a
+  child process gets no new session and a death by signal n is reported as
+  exit 128+n. Process ids printed as `<process:N>` may be numbered differently.
+- **Files:** `fstat`, `fchmod`, `fchown` and `futimes` act on the path the
+  handle was opened with. File watching polls once a second instead of using
+  inotify. Reads over about 2 GiB fail early (the JVM's array limit).
+  Encoding Bytes over 2 GiB is refused.
+- **Network:** the peer pid of a Unix socket is known only when the peer is
+  the program itself, `IPV6_V6ONLY` is ignored (IPv6 sockets are dual-stack),
+  every DNS failure is `ENOTFOUND`, the default multicast interface is
+  emulated, and TLS errors that JSSE reports with no unambiguous OpenSSL reason
+  are "handshake failure".
+- **HTTP:** the HTTP client speaks HTTP/1.1 only, decodes gzip and deflate but
+  not brotli or zstd, and opens a new connection for each redirect. The HTTP/2
+  server's header compression bytes differ from nghttp2's (the headers do not).
+  WebSocket compression with a small window differs in bytes, and WebSocket
+  over HTTP/2 reports its own protocol error texts.
+- **Time and regex:** intervals with the same delay started together start in
+  subscription order; a `TZ` with no DST rules uses glibc's built-in rules
+  (no `posixrules` file); the regex search follows the x86-64 build.
+- **Numbers and identity:** `sin`, `cos` and the other transcendental
+  functions may differ in the last bit, two lambdas with identical bodies are
+  different closures (native may merge them), and the comparator of the `List.sortBy`/`sortWith` kernels is
+  called in a different sequence (same result).

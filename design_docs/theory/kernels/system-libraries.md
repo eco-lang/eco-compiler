@@ -110,6 +110,8 @@ A program can ask to be told when nothing is left to wait for. The notice starts
 
 The JavaScript target of `eco/system` exists so that one end-to-end test suite checks both targets, and that suite is the library's specification. Its stream implementation is a port of the C++ stream state machine rather than a wrapper over the standard JavaScript streams, because only one state machine in two languages gives the same answers to the same tests. Where the targets really differ, a test carries a directive that skips it on JavaScript or runs it only on Linux. The differences are marked in the tests and never hidden inside an Elm wrapper.
 
+The JVM backend is a third target of the same Elm layer, with Java ports of both libraries' C++ kernels in `jvm/kernel/src/eco/kernel/eco/` and the services in `jvm/kernel/src/eco/kernel/io/` ([jvm-backend.md](../backend/jvm-backend.md)). It keeps this library's design: blocking work on service threads that hand plain values back to the one eco thread, a single socket reactor, holds for liveness, handle ids that are never reused, one errno mapping with the native texts, directory listings in byte order (JVM_SCHED_002, JVM_SCHED_003, JVM_IO_001 to JVM_IO_007). The same end-to-end suite runs on it. Where the JVM cannot reproduce a native behaviour (inotify, a descriptor's identity after a rename, the peer pid of a Unix socket, libcurl's HTTP/2) the JVM value is documented and the test still passes, or carries a `-- SKIP-JVM:` line with its reason.
+
 Platform fixes keep documented behavior the same everywhere. Connecting to a Unix socket path that is not a socket reports connection refused on both targets, although some systems report that the path is not a socket.
 
 The library's documentation says its macOS code paths are untested and Windows is unsupported. Continuous integration builds those platforms, so a successful build there shows only that the code compiles.
@@ -142,7 +144,7 @@ A change fits when it leaves heap access on the eco thread, passes only neutral 
 
 ## References
 
-Parent: [kernels.md](kernels.md). Sibling: [elm-kernel.md](elm-kernel.md). Related: [scheduler-and-services.md](../runtime/scheduler-and-services.md) for the scheduler, async sources and the runtime's HTTP service.
+Parent: [kernels.md](kernels.md). Sibling: [elm-kernel.md](elm-kernel.md). Related: [scheduler-and-services.md](../runtime/scheduler-and-services.md) for the scheduler, async sources and the runtime's HTTP service. [jvm-backend.md](../backend/jvm-backend.md) for the Java ports.
 
 Code and documents:
 

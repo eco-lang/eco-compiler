@@ -44,27 +44,108 @@ public final class Effects {
     }
 
     private static final Map<String, Entry> managers = new LinkedHashMap<>();
+    /** The native iteration order of {@code managers_} (setupEffects), see {@link NativeHashOrder}. */
+    private static NativeHashOrder managerOrder = new NativeHashOrder();
+    /** The native {@code effectsScratch_}, cleared and refilled by every dispatch (dispatchEffects). */
+    private static NativeHashOrder scratchOrder = new NativeHashOrder();
     private static final ArrayDeque<Object[]> effectsQueue = new ArrayDeque<>();
     private static boolean effectsActive;
     private static Object model = Empty.INSTANCE;
+    /** The program's delivery function (the native {@code sendToAppClosure_}), set by {@link #setupEffects}. */
+    private static java.util.function.Consumer<Object> deliver;
 
-    /** Forgets every manager, queued batch and the model (self-tests). */
+    /**
+     * The managers the native runtime registers for every program before {@code main}, in its order
+     * (eco_register_all_effect_managers, elm-kernel-cpp/src/EffectManagerRegistry.cpp:13-22). Their
+     * homes are always in the native table, so they are always in the simulated order, whether or not
+     * the JVM program loads their Java manager.
+     */
+    public static final List<String> BUILTIN_ORDER = List.of("Time", "Http", TaskManager.HOME);
+
+    /**
+     * The classes whose static initialisers declare the built-in managers other than Task
+     * ({@link Managers#registerBuiltin}); loaded by name at program start, skipped when absent.
+     */
+    static final List<String> BUILTIN_PROVIDERS = List.of("eco.kernel.elm.Time", "eco.kernel.elm.Http");
+
+    private static final Map<String, java.util.function.Supplier<Manager>> builtinFactories =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static boolean builtinsRegistered;
+
+    /** Forgets every manager, queued batch and the model (self-tests). Declared built-ins are kept. */
     public static void reset() {
         managers.clear();
+        managerOrder = new NativeHashOrder();
+        scratchOrder = new NativeHashOrder();
+        builtinsRegistered = false;
         effectsQueue.clear();
         effectsActive = false;
         model = Empty.INSTANCE;
+        deliver = null;
     }
 
-    /** {@code PlatformRuntime::registerManager}: a later registration of the same home replaces it. */
+    /**
+     * {@code PlatformRuntime::registerManager} (PlatformRuntime.cpp:219): a later registration of the
+     * same home replaces the manager and keeps its place. The built-in managers are registered first,
+     * as natively they are registered before {@code main} runs.
+     */
     public static void registerManager(String home, Manager manager) {
-        managers.put(home, new Entry(manager));
+        registerCoreManagers();
+        put(home, manager);
     }
 
-    /** Registers the elm/core managers if they are not yet ({@code eco_register_all_effect_managers}, Task only). */
+    private static void put(String home, Manager manager) {
+        managers.put(home, new Entry(manager));
+        managerOrder.insert(home);
+    }
+
+    /**
+     * Whether {@code home} names a manager natively registered: a registered one or a built-in home
+     * (the port-name collision check, PortRuntime.cpp:383).
+     */
+    static boolean hasManagerOrBuiltinHome(String home) {
+        registerCoreManagers();
+        return managers.containsKey(home) || BUILTIN_ORDER.contains(home);
+    }
+
+    /** Whether a manager is registered for {@code home}. */
+    public static boolean hasManager(String home) {
+        return managers.containsKey(home);
+    }
+
+    /** {@link Managers#registerBuiltin}: records the factory; registered by {@link #registerCoreManagers}. */
+    static void declareBuiltin(String home, java.util.function.Supplier<Manager> factory) {
+        if (!BUILTIN_ORDER.contains(home)) {
+            throw new IllegalArgumentException("not a built-in manager home: " + home);
+        }
+        builtinFactories.put(home, factory);
+    }
+
+    /**
+     * {@code eco_register_all_effect_managers}: once per program, loads the built-in providers and
+     * registers Time, Http and Task in native order (a home whose Java manager does not exist still
+     * takes its place in the simulated order).
+     */
     public static void registerCoreManagers() {
-        if (!managers.containsKey(TaskManager.HOME)) {
-            registerManager(TaskManager.HOME, new TaskManager());
+        if (builtinsRegistered) {
+            return;
+        }
+        builtinsRegistered = true;
+        for (String cls : BUILTIN_PROVIDERS) {
+            try {
+                Class.forName(cls, true, Effects.class.getClassLoader());
+            } catch (ClassNotFoundException e) {
+                // Not ported yet, or not linked: the home keeps its place, with no manager.
+            }
+        }
+        builtinFactories.putIfAbsent(TaskManager.HOME, TaskManager::new);
+        for (String home : BUILTIN_ORDER) {
+            java.util.function.Supplier<Manager> f = builtinFactories.get(home);
+            if (f != null && !managers.containsKey(home)) {
+                put(home, f.get());
+            } else {
+                managerOrder.insert(home);
+            }
         }
     }
 
@@ -95,6 +176,8 @@ public final class Effects {
      */
     public static Object initWorker(Object impl) {
         registerCoreManagers();
+        EventLoop.bindEcoThread();
+        Ports.attachHost();
         Object[] f = ((Record) impl).fields;
         Object init = f[0];
         Object subscriptions = f[1];
@@ -134,9 +217,12 @@ public final class Effects {
      * drains, and keeps the state it succeeded with.
      */
     static void setupEffects(java.util.function.Consumer<Object> sendToApp) {
-        for (Map.Entry<String, Entry> me : managers.entrySet()) {
-            String home = me.getKey();
-            Entry entry = me.getValue();
+        deliver = sendToApp;
+        for (String home : managerOrder.order()) {
+            Entry entry = managers.get(home);
+            if (entry == null) {
+                continue;
+            }
             Manager m = entry.manager;
             ElmProcess self = EventLoop.rawSpawn(Task.receive(Closure.ofFn1(msg -> Task.succeed(Empty.INSTANCE))));
             entry.router = new Router(sendToApp, self);
@@ -180,9 +266,18 @@ public final class Effects {
         if (managers.isEmpty()) {
             return;
         }
+        // The scratch table is filled in manager-table order and iterated in its own order
+        // (PlatformRuntime.cpp:411-427): both are the native unordered_map orders.
         Map<String, Gathered> scratch = new LinkedHashMap<>();
-        for (String home : managers.keySet()) {
-            scratch.put(home, new Gathered());
+        scratchOrder.clear();
+        List<String> homes = managerOrder.order();
+        for (String home : homes) {
+            scratchOrder.insert(home);
+        }
+        for (String home : scratchOrder.order()) {
+            if (managers.containsKey(home)) {
+                scratch.put(home, new Gathered());
+            }
         }
         gatherEffects(true, cmdBag, scratch);
         gatherEffects(false, subBag, scratch);
@@ -273,6 +368,17 @@ public final class Effects {
     }
 
     // --- Routing -----------------------------------------------------------------------------------
+
+    /**
+     * {@code PlatformRuntime::deliverToApp} (PlatformRuntime.cpp:658): runs the program's update cycle
+     * for {@code msg} now (update, subscriptions, dispatch). Does nothing before the worker started.
+     * Eco thread.
+     */
+    public static void deliverToApp(Object msg) {
+        if (deliver != null) {
+            deliver.accept(msg);
+        }
+    }
 
     /** {@code PlatformRuntime::sendToApp}. */
     public static void sendToApp(Object router, Object msg) {

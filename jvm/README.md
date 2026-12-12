@@ -6,10 +6,17 @@ plain Java 27, compiled by the pinned JDK (`deps/versions.env` `JDK_*`, fetched 
 
 | Directory | Contents | Owner |
 |---|---|---|
-| `runtime/src/eco/runtime/` | runtime core | sub-plan 03 |
-| `kernel/src/eco/kernel/elm/` | elm/core kernel | sub-plan 06 |
-| `test/` | self-tests | sub-plans 03 and 06 |
+| `runtime/src/eco/runtime/` | runtime core: values, closures, equality, printer, entry, the kernel hooks | phase 1 sub-plan 03 |
+| `kernel/src/eco/kernel/elm/` | the elm/* kernels (core, bytes, json, regex, time, url, parser, http, virtual-dom/html, file, browser) | phase 1 sub-plan 06, phase 2 sub-plan 04 |
+| `kernel/src/eco/kernel/eco/` | the eco/kernel, eco/system and eco/experimental kernels, and the eco/system manager hooks | phase 2 sub-plan 05 |
+| `kernel/src/eco/kernel/platform/` | event loop, holds, tasks, effect managers, subscriptions, ports, flags | phase 2 sub-plan 02 |
+| `kernel/src/eco/kernel/io/` | service machinery: Errno, handle tables, Posix (FFM), Signals, streams, files, processes, sockets, TLS, HTTP server and client, WebSocket | phase 2 sub-plans 02, 05 |
+| `test/` | self-tests and the E2E runner's port hosts (`test/hosts/`) | the owners above |
+| `bootstrap/` | the compiler's self-build on the JVM (targets) | phase 2 sub-plan 09 |
+
+The rules every kernel follows are the `JVM_*` rows of `design_docs/invariants.csv` and
+`design_docs/theory/backend/jvm-backend.md`; the platform API is `design_docs/jvm-backend/platform.md`.
 
 Targets (`jvm/CMakeLists.txt`, configured when `ECO_JVM_BACKEND` is ON, the default on Linux):
 `jvm-jdk` fetches the JDK into `build/toolchain/jdk/`, `jvm-runtime` builds
-`build/jvm/eco-runtime.jar`, `jvm-selftest` compiles and runs the self-tests.
+`build/jvm/eco-runtime.jar` (stored, uncompressed), `jvm-selftest` compiles and runs the self-tests.

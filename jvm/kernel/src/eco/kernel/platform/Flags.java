@@ -90,6 +90,9 @@ public final class Flags {
             }
             throw bad("the program has no type table entry for its flags type " + flagsType);
         }
+        if (PortJson.isJsonValue(t)) {
+            return jsonValueFlags(json, t);
+        }
         boolean unit = tt.kind(t) == TypeTable.KIND_PRIMITIVE && tt.primKind(t) == TypeTable.PRIM_UNIT;
         if (json == null) {
             if (unit) {
@@ -110,6 +113,21 @@ public final class Flags {
             throw bad("The flags are not valid JSON: " + e.getMessage());
         }
         return new Decoder(tt).decode(doc, t, "");
+    }
+
+    /**
+     * Json.Value flags (builtin 5): any JSON, as the test JSON driver builds them
+     * (EcoJsonDriver.hpp {@code FromJson::json}); none given is JSON {@code null}, as JSON's
+     * {@code null} decoded ({@code makeFlags}, PlatformRuntime.cpp ECO_JSON case).
+     */
+    private static Object jsonValueFlags(String json, int t) {
+        try {
+            return PortJson.flagsFromJson(json == null ? "null" : json, t);
+        } catch (PortJson.DecodeError e) {
+            String m = e.getMessage();
+            String head = "Problem with the flags given to your Elm program on initialization.\n\n";
+            throw bad(m.startsWith(head) ? m.substring(head.length()) : m);
+        }
     }
 
     private static String givenJson() {

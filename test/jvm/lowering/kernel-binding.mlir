@@ -1,0 +1,45 @@
+// The kernel binding table (E1; JvmSymbols.cpp kernelBindingRules): Elm_Kernel_<M>_<n> ->
+// eco.kernel.elm.<M>.<n>, Eco_Kernel_<M>_<n> -> eco.kernel.eco.<M>.<n>, and
+// Eco_System_registerManager_<Home> -> eco.kernel.eco.Managers.registerManager_<Home>; descriptors
+// from the declarations. The calls sit in a region that does not run, so no kernel class needs to
+// exist (the JVM resolves a method only when the call first runs). A kernel in closure position
+// gets a generic entry in class K named after its package and class. A function name that is a Java
+// reserved word, `_` or a literal (true, false, null) gets `_` appended; contextual keywords do not.
+// MAP: Eco_Kernel_MVar_new	eco/kernel/eco/MVar.new_	()Ljava/lang/Object;	kernel
+// MAP: Elm_Kernel_Probe_null	eco/kernel/elm/Probe.null_	()Ljava/lang/Object;	kernel
+// MAP: Elm_Kernel_Probe_var	eco/kernel/elm/Probe.var	()Ljava/lang/Object;	kernel
+// MAP: Eco_Kernel_Bitmap_index	eco/kernel/eco/Bitmap.index	(JJ)J	kernel	entry=eco/program/K.eco~2FBitmap~k~index~entry	intern=eco/program/K.eco~2FBitmap~k~index~clo
+// MAP: Eco_System_registerManager_Http_Server	eco/kernel/eco/Managers.registerManager_Http_Server	()Ljava/lang/Object;	kernel
+// MAP: Elm_Kernel_Basics_identity	eco/kernel/elm/Basics.identity	(Ljava/lang/Object;)Ljava/lang/Object;	kernel
+// MAP: Eco_Kernel_FNV_hashed_Int	eco/kernel/eco/FNV.hashed_Int	(J)Ljava/lang/Object;	kernel
+// CHECK: [eco.dbg] 0
+module {
+  func.func private @Eco_Kernel_Bitmap_index(%a: i64, %b: i64) -> i64 attributes {is_kernel = true}
+  func.func private @Eco_Kernel_FNV_hashed_Int(%a: i64) -> !eco.value attributes {is_kernel = true}
+  func.func private @Eco_System_registerManager_Http_Server() -> !eco.value attributes {is_kernel = true}
+  func.func private @Eco_Kernel_MVar_new() -> !eco.value attributes {is_kernel = true}
+  func.func private @Elm_Kernel_Probe_null() -> !eco.value attributes {is_kernel = true}
+  func.func private @Elm_Kernel_Probe_var() -> !eco.value attributes {is_kernel = true}
+  func.func private @Elm_Kernel_Basics_identity(%a: !eco.value) -> !eco.value attributes {is_kernel = true}
+
+  func.func @main() -> i64 {
+    %false = arith.constant false
+    %c3 = arith.constant 3 : i64
+    %r = eco.case %false : i1 [0, 1] -> (i64) {case_kind = "ctor"} {
+      %z = arith.constant 0 : i64
+      eco.yield %z : i64
+    }, {
+      %m = "eco.call"() {callee = @Eco_System_registerManager_Http_Server} : () -> !eco.value
+      %mv = "eco.call"() {callee = @Eco_Kernel_MVar_new} : () -> !eco.value
+      %n = "eco.call"() {callee = @Elm_Kernel_Probe_null} : () -> !eco.value
+      %v = "eco.call"() {callee = @Elm_Kernel_Probe_var} : () -> !eco.value
+      %h = "eco.call"(%c3) {callee = @Eco_Kernel_FNV_hashed_Int} : (i64) -> !eco.value
+      %e = "eco.call"(%h) {callee = @Elm_Kernel_Basics_identity} : (!eco.value) -> !eco.value
+      %clo = "eco.papCreate"() {_result_kind = 1 : i8, function = @Eco_Kernel_Bitmap_index, arity = 2 : i64, num_captured = 0 : i64, slot_kinds = array<i8>} : () -> !eco.value
+      %i = "eco.call"(%c3, %c3) {callee = @Eco_Kernel_Bitmap_index} : (i64, i64) -> i64
+      eco.yield %i : i64
+    }
+    eco.dbg %r : i64
+    return %r : i64
+  }
+}

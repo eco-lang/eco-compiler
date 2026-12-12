@@ -154,11 +154,29 @@ bool lowerModule(mlir::ModuleOp module, const JvmLowerOptions &opts, JvmProgram 
         }
     }
 
-    // Main class.
+    // Globals class (non-CAF eco.global).
+    if (!syms.global_order.empty()) {
+        ClassWriter cw(syms.globals_class);
+        cw.setSourceFile("eco-program");
+        for (const std::string &g : syms.global_order) {
+            if (Status st = cw.addField(Acc::Public | Acc::Static, syms.globals.at(g), rt::ObjDesc); !st) {
+                errors.push_back("global @" + g + ": " + st.error().message);
+            }
+        }
+        Result<std::vector<u8>> bytes = cw.finish();
+        if (!bytes) {
+            errors.push_back("class " + syms.globals_class + ": " + bytes.error().message);
+        } else {
+            out.classes.emplace_back(syms.globals_class, std::move(*bytes));
+        }
+    }
+
+    // Main class. Compiler output's @main returns !eco.value; a hand-written fixture's may return a
+    // primitive or nothing, which, as natively, is ignored (EcoMain.run adapts the handle to
+    // ()Object: a primitive is boxed, void gives null).
     const FuncSym *main_fn = syms.lookup("main");
-    if (!main_fn || main_fn->kernel || !main_fn->params.empty() || main_fn->results.size() != 1 ||
-        main_fn->results[0] != SsaKind::Ref) {
-        errors.push_back("the module has no @main() -> !eco.value");
+    if (!main_fn || main_fn->kernel || !main_fn->params.empty() || main_fn->results.size() > 1 || main_fn->wide) {
+        errors.push_back("the module has no @main() taking no arguments");
         return false;
     }
     std::string payload, err;

@@ -1,0 +1,515 @@
+package eco.kernel.eco;
+
+import eco.kernel.elm.bytes.ElmBytes;
+import eco.kernel.platform.ElmProcess;
+import eco.kernel.platform.Task;
+import eco.runtime.Closure;
+import eco.runtime.Cons;
+import eco.runtime.Custom;
+import eco.runtime.ElmChar;
+import eco.runtime.Empty;
+import eco.runtime.NullCons;
+import eco.runtime.Record;
+import eco.runtime.Tuple2;
+import eco.runtime.Tuple3;
+import java.util.zip.CRC32C;
+
+/**
+ * eco's value hash over JVM values: a port of the walker in runtime/src/allocator/ValueHash.cpp
+ * (definition v6, design_docs/theory/runtime/value-hash.md), the function behind {@code FNV.hash},
+ * {@code Hash.hashed} and every SeqDict, SeqSet, HashedDict and HashedSet.
+ *
+ * <p>The walk follows the value's content exactly as the native walker reads the native heap form of the
+ * same value. The JVM representation (D4) is the native representation the JVM compiler profile selects
+ * (test/jvm/eco-jvm-profile.json: no erased wrappers, nullable Maybe, tagged unions; every field boxed),
+ * read through these correspondences:
+ * <ul>
+ *   <li>Long, Double, ElmChar: an Int, Float, Char, boxed or unboxed alike ({@code kInt}/{@code kFloat}/{@code kChar});
+ *   <li>Empty: the Empty constant 0x6 ({@code kEmpty}: unit, [], Nothing, "", {}, empty Bytes);
+ *   <li>Boolean: the constants False 0x4 and True 0x5 ({@code kConst}, then the word);
+ *   <li>NullCons(tag): the null-cons word {@code (tag << 43) | 0b111} (Heap.hpp:398): for a non-zero
+ *       tag {@code kTag, tag}, then {@code kConst, 7};
+ *   <li>String: any String form ({@code kString}, the CRC32C-based String hash, definition v4);
+ *   <li>ElmBytes: any Bytes form ({@code kBytes}, length, CRC32C, definition v5);
+ *   <li>Tuple2/Tuple3, Cons, Custom, Record, Object[] (ElmArray): as the heap objects of those tags;
+ *       Customs with tag 0xFFFF (Dict nodes) and 0xFFFB (SeqDict) and the elm/json Value forms
+ *       (0xFFF0-0xFFF4, eco.kernel.elm.json.JsonValue) as the walker treats them;
+ *   <li>{@link Hashed}: {@code kHashed} and its stored hash;
+ *   <li>a Closure, ElmProcess, Task: {@code kOther} and the native heap tag (11, 12, 13); any other Java
+ *       object (a kernel's opaque handle) {@code kOther} and Tag_Custom (7).
+ * </ul>
+ * So the numbers equal the native ones for the same value under the same representation; values whose
+ * native default-config representation differs (an erased wrapper, a nullable Maybe, a tagged union)
+ * hash differently from a default-config native build, as two native builds with different
+ * representations do (value-hash.md "Guarantees"). A Json.Auto view (0xFFF5, eco/experimental) hashes as
+ * the Value it maps to, through {@code JsonValue.expandView}. Pure; allocates only its String scratch; any thread.
+ */
+public final class ValueHash {
+    private ValueHash() {}
+
+    static final int K_INT = 1, K_FLOAT = 2, K_CHAR = 3, K_STRING = 4, K_EMPTY = 5, K_CONST = 6, K_TUPLE = 7,
+            K_LIST = 8, K_LIST_END = 9, K_CUSTOM = 10, K_RECORD = 11, K_ARRAY = 12, K_DICT = 13,
+            K_SEQDICT = 14, K_OTHER = 15, K_TAG = 16, K_BYTES = 17, K_HASHED = 18, K_JSON_ARRAY = 19,
+            K_JSON_OBJECT = 20;
+
+    static final int MAX_DEPTH = 16;
+    static final int MAX_ITEMS = 256;
+    static final int JSON_OBJECT_MEMBERS_HASHED = 32;
+    static final int JSON_MEMBER_ITEMS = 8;
+
+    static final int CTOR_DICT_NODE = 0xFFFF;
+    static final int CTOR_SEQDICT = 0xFFFB;
+    static final int JSON_INT = 0xFFF0, JSON_FLOAT = 0xFFF1, JSON_ARRAY = 0xFFF2, JSON_ARRAY_CHUNKED = 0xFFF3,
+            JSON_OBJECT = 0xFFF4;
+    /** A Json.Auto view (eco/experimental), hashed through its expansion. */
+    static final int JSON_VIEW = 0xFFF5;
+    /** Native heap tags (Heap.hpp:94-129) mixed for values the walker does not open. */
+    static final int TAG_CUSTOM = 7, TAG_CLOSURE = 11, TAG_PROCESS = 12, TAG_TASK = 13;
+    /** The native words of False and True (Heap.hpp:19-21) and a null-cons word's low bits. */
+    static final long WORD_FALSE = 0x4, WORD_TRUE = 0x5, WORD_NULL_CONS = 0x7;
+    static final int NULL_CONS_MAX = 1023;
+    static final int FNV_OFFSET = 0x811C9DC5; // 2166136261
+    static final int FNV_PRIME = 16777619;
+
+    // ---- the entry points (ValueHash.hpp) --------------------------------------------------------
+
+    /** {@code eco_hash_value}: the hash of any value, in [1, 2^32); a Hashed is its stored hash. */
+    public static long hash(Object v) {
+        if (v instanceof Hashed h) {
+            return h.hashLong();
+        }
+        Hasher w = new Hasher();
+        w.boxed(v, 0);
+        return finish(w.h) & 0xFFFFFFFFL;
+    }
+
+    /** {@code eco_hash_i64}. */
+    public static long hashInt(long v) {
+        Hasher w = new Hasher();
+        w.mix(K_INT);
+        w.mix64(v);
+        return finish(w.h) & 0xFFFFFFFFL;
+    }
+
+    /** {@code eco_hash_f64}. */
+    public static long hashFloat(double v) {
+        Hasher w = new Hasher();
+        w.floatValue(v);
+        return finish(w.h) & 0xFFFFFFFFL;
+    }
+
+    /** {@code eco_hash_char}. */
+    public static long hashChar(int c) {
+        Hasher w = new Hasher();
+        w.mix(K_CHAR);
+        w.mix(c);
+        return finish(w.h) & 0xFFFFFFFFL;
+    }
+
+    /**
+     * The keys and values of the SeqDict {@code sd} in insertion order, flattened (key, value, key, ...), as
+     * {@code forEachSeqDictEntry} visits them (SeqDictLayout.hpp).
+     */
+    static java.util.List<Object> seqDictEntries(Custom sd) {
+        java.util.List<Object> out = new java.util.ArrayList<>();
+        Hasher.forEachSeqDictEntry(sd, (k, v) -> {
+            out.add(k);
+            out.add(v);
+            return true;
+        });
+        return out;
+    }
+
+    // ---- primitives -------------------------------------------------------------------------------
+
+    /** MurmurHash3's {@code fmix32}. */
+    static int fmix32(int h) {
+        h ^= h >>> 16;
+        h *= 0x85ebca6b;
+        h ^= h >>> 13;
+        h *= 0xc2b2ae35;
+        h ^= h >>> 16;
+        return h;
+    }
+
+    static int nonZero(int h) {
+        return h == 0 ? 1 : h;
+    }
+
+    static int finish(int h) {
+        return nonZero(fmix32(h));
+    }
+
+    /**
+     * The raw state of a String (definition v4, Crc32c.hpp): the CRC32C register over its UTF-16 units as
+     * little-endian byte pairs from 0xFFFFFFFF, without the final inversion. java.util.zip.CRC32C is the
+     * same polynomial (0x82F63B78) with the standard initial value and final inversion, so the raw state
+     * is its value inverted.
+     */
+    static int stringRaw(String s) {
+        CRC32C crc = new CRC32C();
+        int n = s.length();
+        byte[] buf = new byte[Math.min(2 * n, 8192)];
+        int i = 0;
+        while (i < n) {
+            int k = 0;
+            while (i < n && k < buf.length) {
+                char c = s.charAt(i++);
+                buf[k++] = (byte) c;
+                buf[k++] = (byte) (c >>> 8);
+            }
+            crc.update(buf, 0, k);
+        }
+        return ~(int) crc.getValue();
+    }
+
+    /** {@code hashFromRaw}: a non-empty String's own hash, {@code nonZero(fmix32(raw ^ n))}. */
+    static int stringHash(String s) {
+        return nonZero(fmix32(stringRaw(s) ^ s.length()));
+    }
+
+    /** CRC32C register of {@code data} from 0xFFFFFFFF, no final inversion (Bytes, definition v5). */
+    static int bytesRaw(byte[] data) {
+        CRC32C crc = new CRC32C();
+        crc.update(data, 0, data.length);
+        return ~(int) crc.getValue();
+    }
+
+    /** {@code json::floatIsInt} (JsonValue.hpp:165-171). */
+    static boolean floatIsInt(double d) {
+        if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0)) {
+            return false;
+        }
+        if ((double) (long) d != d) {
+            return false;
+        }
+        return !(d == 0.0 && 1.0 / d < 0);
+    }
+
+    // ---- the walker (struct Hasher) -------------------------------------------------------------
+
+    static final class Hasher {
+        int h = FNV_OFFSET;
+        int items = MAX_ITEMS;
+
+        void mix(int x) {
+            h = (h ^ x) * FNV_PRIME;
+        }
+
+        void mix64(long x) {
+            mix((int) x);
+            mix((int) (x >>> 32));
+        }
+
+        void floatValue(double f) {
+            mix(K_FLOAT);
+            if (f == 0.0) {
+                f = 0.0; // -0.0 == 0.0
+            }
+            mix64(Double.doubleToRawLongBits(f));
+        }
+
+        void string(String s) {
+            if (s.isEmpty()) {
+                mix(K_EMPTY);
+                return;
+            }
+            mix(K_STRING);
+            mix(stringHash(s));
+        }
+
+        void boxed(Object p, int depth) {
+            switch (p) {
+                case Hashed hd -> {
+                    mix(K_HASHED);
+                    mix(hd.hash);
+                    return;
+                }
+                case NullCons nc -> {
+                    if (nc.tag > NULL_CONS_MAX || nc.tag < 0) {
+                        // No null-cons word holds it natively; a heap Custom with no fields.
+                        if (depth >= MAX_DEPTH || items <= 0) {
+                            return;
+                        }
+                        mix(K_CUSTOM);
+                        mix(nc.tag);
+                        return;
+                    }
+                    if (nc.tag != 0) {
+                        mix(K_TAG);
+                        mix(nc.tag);
+                    }
+                    mix(K_CONST);
+                    mix64(WORD_NULL_CONS);
+                    return;
+                }
+                case Empty e -> {
+                    mix(K_EMPTY);
+                    return;
+                }
+                case Boolean b -> {
+                    mix(K_CONST);
+                    mix64(b ? WORD_TRUE : WORD_FALSE);
+                    return;
+                }
+                case String s -> {
+                    string(s);
+                    return;
+                }
+                case ElmBytes bytes -> {
+                    byte[] data = ElmBytes.toByteArray(bytes);
+                    mix(K_BYTES);
+                    mix(data.length);
+                    mix(bytesRaw(data));
+                    return;
+                }
+                case Long l -> {
+                    mix(K_INT);
+                    mix64(l);
+                    return;
+                }
+                case Double d -> {
+                    floatValue(d);
+                    return;
+                }
+                case ElmChar c -> {
+                    mix(K_CHAR);
+                    mix(c.code);
+                    return;
+                }
+                default -> {
+                }
+            }
+            if (p instanceof Custom c && c.tag >= JSON_INT && c.tag <= JSON_VIEW) {
+                jsonNode(p, depth);
+                return;
+            }
+            if (depth >= MAX_DEPTH || items <= 0) {
+                return;
+            }
+            switch (p) {
+                case Tuple2 t -> {
+                    mix(K_TUPLE);
+                    boxed(t.a, depth + 1);
+                    boxed(t.b, depth + 1);
+                }
+                case Tuple3 t -> {
+                    mix(K_TUPLE);
+                    boxed(t.a, depth + 1);
+                    boxed(t.b, depth + 1);
+                    boxed(t.c, depth + 1);
+                }
+                case Cons first -> {
+                    mix(K_LIST);
+                    for (Object q = first; q instanceof Cons c && items > 0; q = c.tail) {
+                        items--;
+                        boxed(c.head, depth + 1);
+                    }
+                    mix(K_LIST_END);
+                }
+                case Custom c -> {
+                    if (c.tag == CTOR_DICT_NODE) {
+                        mix(K_DICT);
+                        dict(c, depth);
+                        return;
+                    }
+                    if (c.tag == CTOR_SEQDICT) {
+                        mix(K_SEQDICT);
+                        seqDict(c, depth);
+                        return;
+                    }
+                    mix(K_CUSTOM);
+                    mix(c.tag);
+                    for (int i = 0; i < c.fields.length && items > 0; ++i, --items) {
+                        boxed(c.fields[i], depth + 1);
+                    }
+                }
+                case Record r -> {
+                    mix(K_RECORD);
+                    for (int i = 0; i < r.fields.length && items > 0; ++i, --items) {
+                        boxed(r.fields[i], depth + 1);
+                    }
+                }
+                case Object[] a -> {
+                    mix(K_ARRAY);
+                    for (int i = 0; i < a.length && items > 0; ++i, --items) {
+                        boxed(a[i], depth + 1);
+                    }
+                }
+                case Closure cl -> {
+                    mix(K_OTHER);
+                    mix(TAG_CLOSURE);
+                }
+                case ElmProcess pr -> {
+                    mix(K_OTHER);
+                    mix(TAG_PROCESS);
+                }
+                case Task t -> {
+                    mix(K_OTHER);
+                    mix(TAG_TASK);
+                }
+                default -> {
+                    mix(K_OTHER);
+                    mix(TAG_CUSTOM);
+                }
+            }
+        }
+
+        /** The Dict entries in key order: left subtree, key, value, right subtree (ValueHash.cpp {@code dict}). */
+        void dict(Object p, int depth) {
+            while (items > 0 && p instanceof Custom n && n.tag == CTOR_DICT_NODE && n.fields.length == 5) {
+                dict(n.fields[3], depth);
+                if (items <= 0) {
+                    return;
+                }
+                items--;
+                boxed(n.fields[1], depth + 1);
+                boxed(n.fields[2], depth + 1);
+                p = n.fields[4];
+            }
+        }
+
+        /** A SeqDict's entries in insertion order (SeqDictLayout.hpp {@code forEachSeqDictEntry}). */
+        void seqDict(Custom sd, int depth) {
+            forEachSeqDictEntry(sd, (k, v) -> {
+                if (items <= 0) {
+                    return false;
+                }
+                items--;
+                boxed(k, depth + 1);
+                boxed(v, depth + 1);
+                return true;
+            });
+        }
+
+        @FunctionalInterface
+        interface EntryVisitor {
+            boolean visit(Object key, Object value);
+        }
+
+        /** Calls {@code f} on each entry of the SeqDict {@code sd} in insertion order, until it returns false. */
+        static boolean forEachSeqDictEntry(Custom sd, EntryVisitor f) {
+            if (sd.fields.length < 2 || !(sd.fields[1] instanceof Record order)) {
+                return true;
+            }
+            Custom array = null;
+            for (Object o : order.fields) {
+                if (o instanceof Custom c) {
+                    array = c;
+                }
+            }
+            if (array == null || array.fields.length < 4) {
+                return true;
+            }
+            return entriesInTree(array.fields[2], f) && entriesIn(array.fields[3], f);
+        }
+
+        private static boolean entriesInTree(Object nodes, EntryVisitor f) {
+            if (!(nodes instanceof Object[] arr)) {
+                return true;
+            }
+            for (Object o : arr) {
+                Custom node = (Custom) o;
+                boolean ok = node.tag == 0 ? entriesInTree(node.fields[0], f) : entriesIn(node.fields[0], f);
+                if (!ok) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean entriesIn(Object elems, EntryVisitor f) {
+            if (!(elems instanceof Object[] arr)) {
+                return true;
+            }
+            for (Object elem : arr) {
+                if (!(elem instanceof Custom obj)) {
+                    continue; // Nothing: a removed entry
+                }
+                if (obj.fields.length == 1) {
+                    obj = (Custom) obj.fields[0];
+                }
+                if (!f.visit(obj.fields[2], obj.fields[3])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /** {@code jsonNode} (ValueHash.cpp): a Json.Value hashed as JSON's equality compares (definition v6). */
+        void jsonNode(Object w, int depth) {
+            if (w instanceof Custom v && v.tag == JSON_VIEW) {
+                // A Json.Auto view hashes like the Value it maps to, one level at a time (ValueHash.cpp).
+                w = eco.kernel.elm.json.JsonValue.expandView(w);
+            }
+            if (!(w instanceof Custom c) || c.tag < JSON_INT || c.tag > JSON_OBJECT) {
+                boxed(w, depth);
+                return;
+            }
+            switch (c.tag) {
+                case JSON_INT -> {
+                    mix(K_INT);
+                    mix64((Long) c.fields[0]);
+                }
+                case JSON_FLOAT -> {
+                    double d = (Double) c.fields[0];
+                    if (d == 0.0 || floatIsInt(d)) {
+                        mix(K_INT);
+                        mix64(d == 0.0 ? 0 : (long) d);
+                    } else {
+                        floatValue(d);
+                    }
+                }
+                case JSON_ARRAY, JSON_ARRAY_CHUNKED -> {
+                    if (depth >= MAX_DEPTH || items <= 0) {
+                        return;
+                    }
+                    mix(K_JSON_ARRAY);
+                    Object[] elems = jsonElements(c);
+                    for (int i = 0; i < elems.length && items > 0; i++) {
+                        --items;
+                        jsonNode(elems[i], depth + 1);
+                    }
+                }
+                default -> { // JSON_OBJECT
+                    if (depth >= MAX_DEPTH || items <= 0) {
+                        return;
+                    }
+                    Object[] keys = jsonElements(c.fields[0]);
+                    Object[] values = jsonElements(c.fields[1]);
+                    int count = 0;
+                    int sum = 0;
+                    int n = Math.min(keys.length, values.length);
+                    for (int i = 0; count <= JSON_OBJECT_MEMBERS_HASHED && i < n; i++) {
+                        ++count;
+                        if (count > JSON_OBJECT_MEMBERS_HASHED) {
+                            break;
+                        }
+                        Hasher member = new Hasher();
+                        member.items = JSON_MEMBER_ITEMS;
+                        member.jsonNode(keys[i], depth + 1);
+                        member.jsonNode(values[i], depth + 1);
+                        sum += member.h;
+                    }
+                    mix(K_JSON_OBJECT);
+                    mix(count);
+                    items -= count;
+                    if (count <= JSON_OBJECT_MEMBERS_HASHED) {
+                        mix(sum);
+                    }
+                }
+            }
+        }
+
+        /** The elements of an elm/json array form: the Object[] itself, or the one held by a kArray Custom. */
+        private static Object[] jsonElements(Object form) {
+            if (form instanceof Object[] a) {
+                return a;
+            }
+            if (form instanceof Custom c && c.fields.length > 0) {
+                return jsonElements(c.fields[0]);
+            }
+            return new Object[0];
+        }
+    }
+}

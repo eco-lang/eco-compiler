@@ -103,10 +103,47 @@ public final class EqualityTest {
         t.ok("200000 nested Justs", Structural.equal(deep, deep2));
         t.ok("nested Justs unequal at the bottom", !Structural.equal(just(deep), just(just(deep2))));
 
+        // Kernel values compared by content (StructuralValue), at any depth and for /=.
+        t.ok("StructuralValue equal", Structural.equal(new Box(3), new Box(3)));
+        t.ok("StructuralValue unequal", !Structural.equal(new Box(3), new Box(4)));
+        t.ok("StructuralValue in a tuple", Structural.equal(t2(new Box(1), i(2)), t2(new Box(1), i(2))));
+        t.ok("StructuralValue in a list", Structural.equal(list(new Box(1), new Box(2)), list(new Box(1), new Box(2))));
+        t.ok("StructuralValue in a list, unequal", !Structural.equal(list(new Box(1)), list(new Box(2))));
+        t.ok("StructuralValue against another class", !Structural.equal(new Box(1), i(1)));
+        t.eq("StructuralValue through Rt.valueEq", 1, Rt.valueEq(just(new Box(5)), just(new Box(5))));
+
+        // A registered equality for Customs with reserved tags (as elm/json's Values use).
+        Structural.registerCustomEquality(0xFFE0, 0xFFE1, (a, b) ->
+                Rt.unboxInt(((eco.runtime.Custom) a).fields[0]) % 10 == Rt.unboxInt(((eco.runtime.Custom) b).fields[0]) % 10);
+        Object r3 = Rt.custom(0xFFE0, new Object[] {i(3)});
+        Object r13 = Rt.custom(0xFFE1, new Object[] {i(13)});
+        Object r4 = Rt.custom(0xFFE0, new Object[] {i(4)});
+        t.ok("custom equality across tags of the range", Structural.equal(r3, r13));
+        t.ok("custom equality unequal", !Structural.equal(r3, r4));
+        t.ok("custom equality nested in a record", Structural.equal(Rt.record(new Object[] {r3, i(1)}), Rt.record(new Object[] {r13, i(1)})));
+        t.ok("tags outside the range compare structurally", !Structural.equal(Rt.custom(0xFFE2, new Object[] {i(3)}), Rt.custom(0xFFE2, new Object[] {i(13)})));
+        t.ok("one tag outside the range", !Structural.equal(r3, Rt.custom(5, new Object[] {i(3)})));
+        Structural.registerCustomEquality(0xFFE0, 0xFFE1, (a, b) -> false);
+        t.ok("a later registration of the range replaces it", !Structural.equal(r3, Rt.custom(0xFFE0, new Object[] {i(3)})));
+
         // The Rt entry used by eco.value.eq.
         t.eq("Rt.valueEq true", 1, Rt.valueEq(list(i(1)), list(i(1))));
         t.eq("Rt.valueEq false", 0, Rt.valueEq(list(i(1)), list(i(2))));
         t.done();
+    }
+
+    /** A kernel value compared by its key. */
+    private static final class Box implements eco.runtime.StructuralValue {
+        final int key;
+
+        Box(int key) {
+            this.key = key;
+        }
+
+        @Override
+        public boolean structEquals(Object other) {
+            return other instanceof Box b && b.key == key;
+        }
     }
 
     private static Object cons(Object h, Object tl) {

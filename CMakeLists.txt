@@ -1821,6 +1821,18 @@ if(TARGET elm-kernel-time-test)
     set(_full_time_test_target elm-kernel-time-test)
     set(_full_time_test COMMAND ${CMAKE_BINARY_DIR}/elm-kernel-cpp/elm-kernel-time-test)
 endif()
+# The JVM backend's gates (plans/jvm-phase2-08-driver.md item 7): the full E2E tier on the JVM
+# (jvm-e2e-full, test/CMakeLists.txt) and `eco make --output=x.jar` (run-jar-output-tests,
+# compiler/CMakeLists.txt). Prepared but off until the JVM E2E tier is green
+# (plans/jvm-phase2-06-e2e-full.md); enable with -DECO_FULL_JVM=ON, or by changing the default below.
+# They need the pinned JDK (fetched on first use) and eco-jvmc.
+option(ECO_FULL_JVM "full also runs the JVM E2E tier and the .jar driver tests" OFF)
+set(_full_jvm)
+if(ECO_FULL_JVM AND TARGET jvm-e2e-full AND TARGET run-jar-output-tests)
+    set(_full_jvm
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-jar-output-tests
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target jvm-e2e-full)
+endif()
 # The MAX smoke test (runtime/src/max, test/max), when ECO_MAX turned MAX on.
 set(_full_max_smoke)
 if(TARGET run-max-smoke)
@@ -1876,6 +1888,7 @@ add_custom_target(full
     ${_full_node_addon}
     ${_full_driver_cli}
     ${_full_max_smoke}
+    ${_full_jvm}
     COMMENT "Gate A: clean, rebuild default ALL + Stage 1, run eco/system Core unit tests, JIT E2E, the JS eco-system E2E, the Node addon tests, the driver CLI checks and (with MAX) the MAX smoke test"
     USES_TERMINAL
 )

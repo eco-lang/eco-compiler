@@ -568,36 +568,86 @@ add_custom_target(run-aot-e2e
 )
 endif() # NOT WIN32 (mlir-equivalence + aot-e2e-runner)
 
-# The JVM backend's E2E runner (plans/jvm-backend-07-e2e-runner.md), a sibling of run-js-e2e:
-# test/scripts/run-jvm-e2e.js compiles each G1 test of test/jvm/manifest.tsv under the JVM profile
-# (through test/scripts/jvm-compile-corpus.sh, so it needs ecoc too), lowers it with eco-jvmc,
-# runs it on the pinned JDK and matches its directives; report in build/test-jvm/report.tsv.
-# Not part of full/check until G1 is green (plans/jvm-backend-08-burn-down-and-integration.md).
-# Usage: cmake --build build --target jvm-e2e
+# The JVM backend's E2E runner (plans/jvm-backend-07-e2e-runner.md, plans/jvm-phase2-03-runner.md),
+# a sibling of run-js-e2e: test/scripts/run-jvm-e2e.js compiles each selected test of
+# test/jvm/manifest.tsv under the JVM profile (through test/scripts/jvm-compile-corpus.sh, so it needs
+# ecoc too), lowers it with eco-jvmc, runs it on the pinned JDK with the in-process HTTP test server
+# and the Java port hosts (jvm/test/hosts), and matches its directives; report in
+# build/test-jvm/report.tsv (+ .suites.tsv, .buckets.txt, .kernels.tsv).
+#   jvm-e2e          phase 1's gate G1 (961 tests)
+#   jvm-e2e-full     tier e2e: the 22 suites the native `test` binary registers (1,919 tests)
+#   jvm-e2e-stress   tier stress: stress-elm with small flags (-n 10 -m 50, seed 1)
+#   jvm-e2e-compile  compile tiers e2e and stress only, what is stale, 8 at once (resumable)
+# Not part of full/check until green (plans/jvm-phase2-06-e2e-full.md).
+# Usage: cmake --build build --target jvm-e2e-full
 #        TEST_FILTER=AddTest cmake --build build --target jvm-e2e   (comma-separated substrings)
 # compiler/ and runtime/src/codegen/ are added after test/, so the tool targets are attached at
-# the end of the configure, and only if they exist (eco-jvmc is being written).
+# the end of the configure, and only if they exist.
 if(ECO_JVM_BACKEND AND NOT WIN32)
     find_program(NODE_EXECUTABLE node REQUIRED)
+    set(_eco_jvm_e2e_cmd ${NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/scripts/run-jvm-e2e.js
+        --build-dir ${CMAKE_BINARY_DIR} --repo-root ${CMAKE_SOURCE_DIR}
+        --java ${ECO_JAVA} --runtime-jar ${ECO_JVM_RUNTIME_JAR}
+        --jvmc ${CMAKE_BINARY_DIR}/runtime/src/codegen/jvm/eco-jvmc)
     add_custom_target(jvm-e2e
-        COMMAND ${NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/scripts/run-jvm-e2e.js
-            --build-dir ${CMAKE_BINARY_DIR} --repo-root ${CMAKE_SOURCE_DIR}
-            --java ${ECO_JAVA} --runtime-jar ${ECO_JVM_RUNTIME_JAR}
-            --jvmc ${CMAKE_BINARY_DIR}/runtime/src/codegen/jvm/eco-jvmc
+        COMMAND ${_eco_jvm_e2e_cmd} --gate G1
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         USES_TERMINAL
         COMMENT "Running the JVM backend's E2E tests (test/jvm/manifest.tsv, gate G1)"
     )
+    add_custom_target(jvm-e2e-full
+        COMMAND ${_eco_jvm_e2e_cmd} --tier e2e
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the JVM backend's E2E tests (test/jvm/manifest.tsv, tier e2e)"
+    )
+    add_custom_target(jvm-e2e-stress
+        COMMAND ${_eco_jvm_e2e_cmd} --tier stress --stress-flags n=10,m=50,seed=1
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the JVM backend's stress tier (stress-elm, -n 10 -m 50)"
+    )
+    add_custom_target(jvm-e2e-compile
+        COMMAND ${_eco_jvm_e2e_cmd} --tier e2e,stress --compile-only --compile-jobs 8
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Compiling the JVM E2E corpus (tiers e2e and stress; only what is stale)"
+    )
     function(_eco_jvm_e2e_deps)
         foreach(_t eco-jvmc jvm-runtime jvm-jdk guida ecoc)
             if(TARGET ${_t})
-                add_dependencies(jvm-e2e ${_t})
+                foreach(_e jvm-e2e jvm-e2e-full jvm-e2e-stress jvm-e2e-compile)
+                    if(NOT _e STREQUAL "jvm-e2e-compile" OR _t STREQUAL "guida" OR _t STREQUAL "ecoc")
+                        add_dependencies(${_e} ${_t})
+                    endif()
+                endforeach()
             else()
                 message(STATUS "jvm-e2e: target ${_t} is not defined; jvm-e2e does not build it")
             endif()
         endforeach()
     endfunction()
     cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL _eco_jvm_e2e_deps)
+
+    # The hand-written .mlir fixtures (test/codegen, test/span-codegen) on the JVM: the `run` rows of
+    # test/jvm/fixtures-manifest.tsv through test/scripts/run-jvm-fixtures.js
+    # (design_docs/jvm-backend/mlir-fixtures.md). Not part of full/check.
+    add_custom_target(jvm-fixtures
+        COMMAND ${NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/scripts/run-jvm-fixtures.js
+            --build-dir ${CMAKE_BINARY_DIR} --repo-root ${CMAKE_SOURCE_DIR}
+            --java ${ECO_JAVA} --runtime-jar ${ECO_JVM_RUNTIME_JAR}
+            --jvmc ${CMAKE_BINARY_DIR}/runtime/src/codegen/jvm/eco-jvmc
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the .mlir fixtures on the JVM (test/jvm/fixtures-manifest.tsv)"
+    )
+    function(_eco_jvm_fixtures_deps)
+        foreach(_t eco-jvmc jvm-runtime jvm-jdk)
+            if(TARGET ${_t})
+                add_dependencies(jvm-fixtures ${_t})
+            endif()
+        endforeach()
+    endfunction()
+    cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL _eco_jvm_fixtures_deps)
 endif()
 
 # Weak-memory companions W1-W5 of the GC's TLA+ models: the genmc-check target

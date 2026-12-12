@@ -4,7 +4,7 @@ module Builder.Reporting exposing
     , trackDetails, DKey, DMsg(..)
     , trackBuild, BKey, BMsg(..)
     , attempt, attemptWithStyle
-    , ask, reportGenerate
+    , ask, reportGenerate, reportGenerateJar
     , BResult
     )
 
@@ -51,7 +51,7 @@ exit, and `ask`, a yes/no prompt.
 
 # User Interaction
 
-@docs ask, reportGenerate
+@docs ask, reportGenerate, reportGenerateJar
 @docs BResult
 
 -}
@@ -819,6 +819,21 @@ reportGenerate style names output =
         Terminal mvar ->
             Utils.readMVar (Bytes.Decode.map (\_ -> ()) BD.bool) mvar
                 |> Task.andThen (\_ -> printGenerateDiagram names output)
+
+
+{-| As `reportGenerate`, for a runnable jar at `output`: in the terminal style
+the diagram is followed by the command that runs the jar. The silent and JSON
+styles print nothing.
+-}
+reportGenerateJar : Style -> NE.Nonempty ModuleName.Raw -> String -> Task Never ()
+reportGenerateJar style names output =
+    case style of
+        Terminal _ ->
+            reportGenerate style names output
+                |> Task.andThen (\_ -> IO.printLn ("Run it with: java -jar " ++ output ++ "   (Java 27 or later)"))
+
+        _ ->
+            reportGenerate style names output
 
 
 {-| Prints the generated-files diagram for `names` and `output`, after a blank

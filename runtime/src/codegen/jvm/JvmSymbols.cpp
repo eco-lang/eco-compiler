@@ -13,7 +13,6 @@ namespace eco::jvm {
 
 namespace {
 
-constexpr llvm::StringLiteral KernelPrefix = "Elm_Kernel_";
 constexpr llvm::StringLiteral CafPrefix = "__eco_caf$";
 
 // Fills params/results/desc/wide from the MLIR signature. Returns an error message or "".
@@ -60,6 +59,83 @@ std::string signatureOf(FuncSym &s) {
 
 } // namespace
 
+// The kernel binding table (E1, plans/jvm-phase2-00-master.md). Every prefix the compiler emits
+// for an is_kernel declaration has one row; a symbol no row matches is an error. Checked by
+// test/scripts/jvm-check-kernel-abi.sh, which carries the same table.
+const std::vector<KernelBindingRule> &kernelBindingRules() {
+    static const std::vector<KernelBindingRule> rules = {
+        // elm/* kernels (elm-kernel-cpp): Elm_Kernel_<Module>_<name>.
+        {"Elm_Kernel_", "eco/kernel/elm/", "", ""},
+        // eco/kernel, eco/system and eco/experimental kernels (eco-kernel-cpp, system-kernel-cpp,
+        // experimental-kernel-cpp): Eco_Kernel_<Module>_<name>. The three packages' module names
+        // are disjoint, so one package serves them all.
+        {"Eco_Kernel_", "eco/kernel/eco/", "", ""},
+        // The eco/system effect-manager hooks, Eco_System_registerManager_<Home with . as _>
+        // (Compiler.GenerateMlir.Functions.ecoSystemRegisterManagerSymbol), called from
+        // @__eco_register_ports: one class, a method per home.
+        {"Eco_System_registerManager_", "", "eco/kernel/eco/Managers", "registerManager_"},
+    };
+    return rules;
+}
+
+bool isJavaReservedWord(llvm::StringRef n) {
+    // JLS 3.9 reserved keywords, `_`, and the literals true, false and null: no Java source can
+    // declare a method with one of these names. Contextual keywords (var, yield, record, ...) can.
+    static const char *reserved[] = {
+        "abstract", "assert",     "boolean",   "break",     "byte",     "case",       "catch",
+        "char",     "class",      "const",     "continue",  "default",  "do",         "double",
+        "else",     "enum",       "extends",   "final",     "finally",  "float",      "for",
+        "goto",     "if",         "implements", "import",   "instanceof", "int",      "interface",
+        "long",     "native",     "new",       "package",   "private",  "protected",  "public",
+        "return",   "short",      "static",    "strictfp",  "super",    "switch",     "synchronized",
+        "this",     "throw",      "throws",    "transient", "try",      "void",       "volatile",
+        "while",    "_",          "true",      "false",     "null",
+    };
+    for (const char *r : reserved) {
+        if (n == r) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A kernel function named by a Java reserved word gets `_` appended (Eco_Kernel_MVar_new ->
+// MVar.new_), so that the Java kernel can define it.
+static std::string kernelMethodName(llvm::StringRef fname) {
+    std::string m = sanitizeMethodName(fname);
+    return isJavaReservedWord(m) ? m + "_" : m;
+}
+
+std::string bindKernel(llvm::StringRef symbol, std::string &owner, std::string &method) {
+    for (const KernelBindingRule &r : kernelBindingRules()) {
+        if (!symbol.starts_with(r.prefix)) {
+            continue;
+        }
+        llvm::StringRef rest = symbol.drop_front(r.prefix.size());
+        if (!r.fixed_class.empty()) {
+            if (rest.empty()) {
+                return "kernel @" + symbol.str() + " does not name a function after " + r.prefix;
+            }
+            owner = r.fixed_class;
+            method = kernelMethodName(r.method_prefix + rest.str());
+            return "";
+        }
+        auto [mod, fname] = rest.split('_');
+        if (mod.empty() || fname.empty()) {
+            return "kernel @" + symbol.str() + " does not name a module and a function";
+        }
+        owner = r.package + mod.str();
+        method = kernelMethodName(fname);
+        return "";
+    }
+    std::string known;
+    for (const KernelBindingRule &r : kernelBindingRules()) {
+        known += (known.empty() ? "" : ", ") + r.prefix + "*";
+    }
+    return "kernel @" + symbol.str() + " is not available on the JVM (no binding rule for its prefix; bound: " +
+           known + ")";
+}
+
 const FuncSym *SymbolMap::lookup(llvm::StringRef name) const {
     auto it = index.find(name.str());
     return it == index.end() ? nullptr : &funcs[it->second];
@@ -98,6 +174,7 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
                     std::vector<std::string> &errors) {
     map = SymbolMap();
     map.kernel_entry_class = opts.package + "K";
+    map.globals_class = opts.package + "G";
 
     // CAF slots.
     llvm::StringSet<> caf_slots;
@@ -106,9 +183,17 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
             continue;
         }
         auto name = op.getAttrOfType<mlir::StringAttr>("sym_name");
-        if (!name || !name.getValue().starts_with(CafPrefix)) {
-            errors.push_back("eco.global @" + (name ? name.getValue().str() : std::string("?")) +
-                             " is not a CAF memo slot (__eco_caf$...); other globals are not supported on the JVM");
+        if (!name) {
+            errors.push_back("eco.global without a name");
+            continue;
+        }
+        if (!name.getValue().starts_with(CafPrefix)) {
+            // A plain global: its initializer, if any, is never run natively (EcoToLLVMGlobals.cpp
+            // lowers every global to 0 and __eco_init_globals only registers roots).
+            if (!map.globals.count(name.getValue().str())) {
+                map.globals.emplace(name.getValue().str(), sanitizeMethodName(name.getValue()));
+                map.global_order.push_back(name.getValue().str());
+            }
             continue;
         }
         if (op.getAttr("initializer")) {
@@ -129,18 +214,8 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
             errors.push_back(e);
         }
         if (s.kernel) {
-            llvm::StringRef n = fn.getSymName();
-            if (!n.starts_with(KernelPrefix)) {
-                errors.push_back("kernel @" + s.name + " is not available on the JVM (only Elm_Kernel_* kernels bind to "
-                                 "eco.kernel.elm)");
-            } else {
-                llvm::StringRef rest = n.drop_front(KernelPrefix.size());
-                auto [mod, fname] = rest.split('_');
-                if (mod.empty() || fname.empty()) {
-                    errors.push_back("kernel @" + s.name + " does not name a module and a function");
-                }
-                s.owner = "eco/kernel/elm/" + mod.str();
-                s.method = sanitizeMethodName(fname);
+            if (std::string e = bindKernel(fn.getSymName(), s.owner, s.method); !e.empty()) {
+                errors.push_back(e);
             }
             if (s.wide) {
                 errors.push_back("kernel @" + s.name + " takes more than 255 parameter slots");
@@ -255,8 +330,11 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
     for (const std::string &k : map.kernel_entries) {
         FuncSym &f = map.funcs[map.index[k]];
         f.entry_owner = map.kernel_entry_class;
-        // The kernel's module is folded into the name, as two modules may share a function name.
-        std::string base = sanitizeMethodName(f.owner.substr(f.owner.rfind('/') + 1)) + "~k~" + f.method;
+        // The kernel's class (below eco/kernel/) is folded into the name, as two classes may share a
+        // function name (eco/kernel/elm/Http and eco/kernel/eco/Http).
+        llvm::StringRef cls = f.owner;
+        cls.consume_front("eco/kernel/");
+        std::string base = sanitizeMethodName(cls) + "~k~" + f.method;
         f.entry_method = base + "~entry";
         if (f.intern) {
             f.intern_method = base + "~clo";

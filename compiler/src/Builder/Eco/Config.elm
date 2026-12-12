@@ -1,5 +1,5 @@
 module Builder.Eco.Config exposing
-    ( load, Source
+    ( load, loadForJar, Source
     , Setting, CliFlag, subset, diagnostics, retired
     )
 
@@ -26,7 +26,7 @@ warning naming what replaced it. Words are matched after trimming whitespace and
 ignoring case, and numbers after trimming. A switch is on for `1`, `true`, `yes`
 or `on`, and off for `0`, `false`, `no` or `off`.
 
-@docs load, Source
+@docs load, loadForJar, Source
 @docs Setting, CliFlag, subset, diagnostics, retired
 
 -}
@@ -56,16 +56,114 @@ each. The environment's warnings are those the module docstring describes.
 -}
 load : Source -> FilePath -> Task Exit.Make EcoConfig
 load source root =
-    loadBase source.configPath root
-        |> Task.andThen applyEnvOverrides
-        |> Task.map (\cfg -> List.foldl (\set c -> set c) cfg source.commandLine)
+    loadWithFile source root
+        |> Task.map Tuple.first
 
 
-{-| Returns the configuration read from the file `load` describes, or
-`Config.default` when the default file does not exist, before any environment
-override.
+{-| Returns the configuration of a `.jar` build (E11): `load`'s, with every
+`Config.jvmProfile` setting forced to its value afterwards, so that nothing
+the user sets can switch one back and `Config.hash` sees the forced values.
+
+A forced setting that the configuration file sets explicitly to the other
+value is overridden with a warning on stderr, not an error, so a file tuned for
+native output still builds a jar. The environment and the command line set
+none of the profile's settings.
+
 -}
-loadBase : Maybe FilePath -> FilePath -> Task Exit.Make EcoConfig
+loadForJar : Source -> FilePath -> Task Exit.Make EcoConfig
+loadForJar source root =
+    loadWithFile source root
+        |> Task.andThen
+            (\( cfg, maybeFile ) ->
+                (case maybeFile of
+                    Just ( path, contents ) ->
+                        List.foldl
+                            (\setting acc ->
+                                case D.fromByteString (keyProbe setting.key) contents of
+                                    Ok (Just userValue) ->
+                                        if userValue /= setting.value then
+                                            acc
+                                                |> Task.andThen
+                                                    (\_ ->
+                                                        warn
+                                                            ("eco: ignoring "
+                                                                ++ setting.key
+                                                                ++ "="
+                                                                ++ boolText userValue
+                                                                ++ " from "
+                                                                ++ path
+                                                                ++ " for .jar output (the JVM backend needs "
+                                                                ++ boolText setting.value
+                                                                ++ ")."
+                                                            )
+                                                    )
+
+                                        else
+                                            acc
+
+                                    _ ->
+                                        acc
+                            )
+                            (Task.succeed ())
+                            Config.jvmProfile
+
+                    Nothing ->
+                        Task.succeed ()
+                )
+                    |> Task.map (\_ -> Config.forJvm cfg)
+            )
+
+
+{-| `load`'s configuration, with the path and contents of the configuration
+file it read, if any.
+-}
+loadWithFile : Source -> FilePath -> Task Exit.Make ( EcoConfig, Maybe ( FilePath, String ) )
+loadWithFile source root =
+    loadBase source.configPath root
+        |> Task.andThen
+            (\( base, maybeFile ) ->
+                applyEnvOverrides base
+                    |> Task.map (\cfg -> ( List.foldl (\set c -> set c) cfg source.commandLine, maybeFile ))
+            )
+
+
+{-| A decoder for the Bool at the dotted `key` of a configuration file, or
+`Nothing` when the file does not set it.
+-}
+keyProbe : String -> D.Decoder x (Maybe Bool)
+keyProbe key =
+    nestedProbe (String.split "." key)
+
+
+{-| A decoder for the Bool at the path of object keys `names`, or `Nothing`
+when a key on the way is missing.
+-}
+nestedProbe : List String -> D.Decoder x (Maybe Bool)
+nestedProbe names =
+    case names of
+        [] ->
+            D.map Just D.bool
+
+        name :: rest ->
+            D.optionalField name (nestedProbe rest) Nothing
+
+
+{-| `true` or `false`, as JSON writes a Bool.
+-}
+boolText : Bool -> String
+boolText b =
+    if b then
+        "true"
+
+    else
+        "false"
+
+
+{-| Returns the configuration read from the file `load` describes, with that
+file's path and contents, or `Config.default` and `Nothing` when the default
+file does not exist, before any environment override.
+-}
+loadBase : Maybe FilePath -> FilePath -> Task Exit.Make ( EcoConfig, Maybe ( FilePath, String ) )
 loadBase maybeExplicit root =
     let
         path : FilePath
@@ -81,7 +179,7 @@ loadBase maybeExplicit root =
                             Task.throw (Exit.MakeConfigNotFound explicitPath)
 
                         Nothing ->
-                            Task.succeed Config.default
+                            Task.succeed ( Config.default, Nothing )
 
                 else
                     (File.readUtf8OrError path |> Task.mapError Exit.MakeFileIO)
@@ -90,6 +188,7 @@ loadBase maybeExplicit root =
                                 case D.fromByteString Config.decoder contents of
                                     Ok cfg ->
                                         finishWithWarnings cfg
+                                            |> Task.map (\clamped -> ( clamped, Just ( path, contents ) ))
 
                                     Err err ->
                                         Task.throw (Exit.MakeBadConfig path err)

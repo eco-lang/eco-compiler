@@ -39,7 +39,7 @@ runner (sub-plan 07) and `--output=x.jar` (sub-plan 08) should do the same.
   "sretResults": false, "sretFresh": false, "sretTailFuncs": false, "psplitParams": false,
   "hashIntrinsic": false, "hashedSpine": false,
   "list": { "chunks": true },
-  "bytesFusion": { "enabled": false },
+  "bytesFusion": { "enabled": false, "decode": false },
   "kernelGcLeaf": false,
   "arrayTemplates": false,
   "spanIntrinsics": false
@@ -63,7 +63,8 @@ flipped, `v-p-X` = profile with X flipped). Corpus counts are default → profil
 | `repr.sretCtors`, `sretFresh`, `sretTailFuncs`, `psplitParams` | on | **off** | their share of the `$sret`/split workers (inert or nearly so once `sretResults` is off) |
 | `aggPromote` | on | **off** | every `eco.make.tuple2/tuple3/custom` (142/18/33 → 0) and every SSA aggregate type (566 → 0). On the JVM an aggregate is the heap object (D4), so it buys nothing (master ruling: off) |
 | `hashIntrinsic`, `hashedSpine` | on | **off** | nothing in core-only programs (no `Hash` use); off for safety |
-| `bytesFusion.enabled` | on | **off** | nothing in core-only programs |
+| `bytesFusion.enabled` | on | **off** | encoder fusion: nothing in core-only programs |
+| **`bytesFusion.decode`** (new, §4b) | on | **off** | decoder fusion: every `eco.span.{cursor,require,advance,extract,read,read_scalar}` and `eco.string.utf8_decode` a fused `Bytes.Decode.decode` emits; the decode stays an `Elm_Kernel_Bytes_decode` call |
 | `kernelGcLeaf` | on | **off** | the `eco.gc_leaf` attribute (6 → 0) |
 | `arrayTemplates` | on | **off** | `eco.array.map/indexed_map/initialize/foldl/foldr` (140/22/72/166/266 → 0) |
 | **`spanIntrinsics`** (new, §4) | on | **off** | every `eco.span.*` op except String `eco.span.length`, and `eco.string.{shape,width,utf8_enabled,rest_view,reverse,append,foldl,foldr,any,all,map,filter}`; on the sample, flipping it back adds 2,013 span ops, 599 `eco.string.*` ops, `arith.maxsi/minsi/muli/trunci` and 431 `scf.if` |
@@ -136,6 +137,32 @@ Authorised by the master (2026-12-12). Two files, native-neutral:
 `test/elm-core`; 17 of the 20 contain `eco.span.*` ops) compiled under the default config with the
 compiler built before the edit (`/tmp/jvm/02/guida-base.js`) and after it: **all 20 bytecode files
 byte-identical**.
+
+## 4b. The compiler change: `bytesFusion.decode` (phase 2, sub-plan 01, E2)
+
+`bytesFusion.enabled` gates only encoder fusion; decoder fusion was attempted whatever the
+configuration said, so every program that decodes `elm/bytes` (and the compiler itself,
+`Codec_Utf8_decode`, `Terminal_Main`) contained `eco.span.*` and `eco.string.utf8_decode` under the
+profile. Native-neutral, as `spanIntrinsics`:
+
+- `compiler/src/Compiler/Config.elm`: field `decode : Bool` in `BytesFusionConfig`, file key
+  `bytesFusion.decode`, `default` `True`, `hash` token `bfd=0` **only when off**.
+- `compiler/src/Compiler/GenerateMlir/Expr.elm`: `tryInlinedDecodeFusion` (the `MonoLet` entry) returns
+  `Nothing` and `resolveDecoderNode` (the saturated `Bytes.decode` calls, through
+  `generateSaturatedCallPlain` and the kernel-call case) reifies nothing while the switch is off, so
+  the existing unfused paths (`Elm_Kernel_Bytes_decode`) are taken.
+
+**Native neutrality:** 28 tests (14 `elm-bytes`, 6 `eco-elm-bytes`, 3 `elm-json`, 3 `elm-parser`, 2
+`eco-system`; 24 of them contain span ops) compiled under the default config with the compiler built
+before the edit and after it: **all 28 bytecode files byte-identical** (2026-12-12).
+
+**Effect under the profile:** all 204 tests of `elm-bytes`, `eco-elm-bytes`, `elm-json`,
+`eco-elm-json` and `elm-parser` compile with no `eco.span.*` op except `eco.span.length` and no
+`eco.string.utf8_*` or `eco.bytes.*` op; so does the compiler itself (sub-plan 01, item 5). No other
+unconditional span-emitting intrinsic was found: the only span emitters are `ArraySpan`, `StringSpan`,
+`ParserSpan` (all under `spanIntrinsics`, `StringLength` under `stringLengthOp`) and
+`BytesFusion.Emit` (under `bytesFusion.enabled` / `bytesFusion.decode`). `eco.int.bitmap_index`
+(eco/system's `Bitmap.index`, ungated) is plain value arithmetic and is lowered instead.
 
 ## 5. Shapes the lowering relies on
 

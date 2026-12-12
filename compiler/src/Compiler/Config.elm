@@ -2,6 +2,7 @@ module Compiler.Config exposing
     ( EcoConfig, InlineConfig, BytesFusionConfig, LogicalTypesConfig
     , NativeConfig, ParallelOpt(..), defaultNative, parallelOptFromString, parallelOptToString
     , default, decoder, hash, clamp
+    , ProfileSetting, jvmProfile, forJvm
     , InlineName, parseInlineName
     , ReprConfig, defaultRepr
     , BorrowConfig, BorrowReify(..), CafHoistConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine(..), SpecLimits, defaultLimits, defaultLss, monoEngineFromString
@@ -51,6 +52,7 @@ order swap their values and still compile.
 @docs EcoConfig, InlineConfig, BytesFusionConfig, LogicalTypesConfig
 @docs NativeConfig, ParallelOpt, defaultNative, parallelOptFromString, parallelOptToString
 @docs default, decoder, hash, clamp
+@docs ProfileSetting, jvmProfile, forJvm
 @docs InlineName, parseInlineName
 @docs ReprConfig, defaultRepr
 @docs BorrowConfig, BorrowReify, CafHoistConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine, SpecLimits, defaultLimits, defaultLss, monoEngineFromString
@@ -543,9 +545,18 @@ encoder passed to an `elm/bytes` encode call into fused code.
 `enabled` gates encoder fusion only: decoder fusion is attempted whatever it
 says. It has a token in `hash`.
 
+`decode` gates decoder fusion, which compiles the decoder passed to an
+`elm/bytes` decode call into span code (`eco.span.*`, `eco.string.utf8_decode`).
+Off, the call stays an ordinary `Elm_Kernel_Bytes_decode` kernel call, for a back
+end without spans (plans/jvm-phase2-01-lowering-and-compiler.md, item 2). On in
+`default`; it has the token `bfd=0` only when off, so the default's `hash` is
+unchanged.
+
 -}
 type alias BytesFusionConfig =
-    { enabled : Bool }
+    { enabled : Bool
+    , decode : Bool
+    }
 
 
 {-| The settings of CAF memoization and of the passes around it. A _CAF_ is a
@@ -726,7 +737,7 @@ default =
     , callPurityAttrs = True
     , cse = { enabled = False, report = False, minCost = 5, maxPerDef = 64, hashMerge = True }
     , gc = { preLink = True, report = False }
-    , bytesFusion = { enabled = True }
+    , bytesFusion = { enabled = True, decode = True }
     , logicalTypes = { customMaxFields = 8 }
     , cafMemo = { enabled = True, census = False, dedupe = False, hoist = { enabled = False, minNodes = 3, maxHoists = 8192 } }
     , mono = { engine = EngineSolver, diffDump = False, validate = False, stagingReport = False, lss = defaultLss, limits = defaultLimits }
@@ -754,6 +765,86 @@ default =
     , repr = defaultRepr
     , native = defaultNative
     }
+
+
+{-| One setting a build profile forces: its `eco-config.json` key as a dotted
+path (`"repr.taggedUnions"`), the value it is forced to, and how to read and
+set it on an `EcoConfig`.
+-}
+type alias ProfileSetting =
+    { key : String
+    , value : Bool
+    , get : EcoConfig -> Bool
+    , set : Bool -> EcoConfig -> EcoConfig
+    }
+
+
+{-| The JVM profile (E11, JVM_PROFILE_001): the settings `eco make
+--output=x.jar` forces, after the file, the environment and the command line,
+before `hash`. Each turns off a rewrite whose ops the JVM lowering does not
+implement (eco-jvmc names the switch when one gets through, JVM_CGEN_003), or,
+for `list.chunks`, keeps the List templates that give `List.map` its native
+callback order (JVM_LIST_001). Every other setting stays the user's.
+
+`test/jvm/eco-jvm-profile.json`, which the JVM test corpus is compiled with,
+sets exactly these keys to these values; `Compiler.ConfigJvmProfileTest` and
+`test/scripts/jar-output.test.js` check that.
+
+-}
+jvmProfile : List ProfileSetting
+jvmProfile =
+    let
+        repr key value get set =
+            ProfileSetting ("repr." ++ key) value (\c -> get c.repr) (\b c -> { c | repr = set b c.repr })
+    in
+    [ repr "eraseWrappers" False .eraseWrappers (\b r -> { r | eraseWrappers = b })
+    , repr "eraseUnboxed" False .eraseUnboxed (\b r -> { r | eraseUnboxed = b })
+    , repr "nullableMaybe" False .nullableMaybe (\b r -> { r | nullableMaybe = b })
+    , repr "nullableUser" False .nullableUser (\b r -> { r | nullableUser = b })
+    , repr "taggedUnions" False .taggedUnions (\b r -> { r | taggedUnions = b })
+    , repr "sretCtors" False .sretCtors (\b r -> { r | sretCtors = b })
+    , ProfileSetting "aggPromote" False .aggPromote (\b c -> { c | aggPromote = b })
+    , ProfileSetting "sretResults" False .sretResults (\b c -> { c | sretResults = b })
+    , ProfileSetting "sretFresh" False .sretFresh (\b c -> { c | sretFresh = b })
+    , ProfileSetting "sretTailFuncs" False .sretTailFuncs (\b c -> { c | sretTailFuncs = b })
+    , ProfileSetting "psplitParams" False .psplitParams (\b c -> { c | psplitParams = b })
+    , ProfileSetting "hashIntrinsic" False .hashIntrinsic (\b c -> { c | hashIntrinsic = b })
+    , ProfileSetting "hashedSpine" False .hashedSpine (\b c -> { c | hashedSpine = b })
+    , ProfileSetting "list.chunks" True (\c -> c.list.chunks) (\b c -> { c | list = setChunks b c.list })
+    , ProfileSetting "bytesFusion.enabled" False (\c -> c.bytesFusion.enabled) (\b c -> { c | bytesFusion = setFusionEnabled b c.bytesFusion })
+    , ProfileSetting "bytesFusion.decode" False (\c -> c.bytesFusion.decode) (\b c -> { c | bytesFusion = setFusionDecode b c.bytesFusion })
+    , ProfileSetting "kernelGcLeaf" False .kernelGcLeaf (\b c -> { c | kernelGcLeaf = b })
+    , ProfileSetting "arrayTemplates" False .arrayTemplates (\b c -> { c | arrayTemplates = b })
+    , ProfileSetting "spanIntrinsics" False .spanIntrinsics (\b c -> { c | spanIntrinsics = b })
+    ]
+
+
+{-| `cfg` with every `jvmProfile` setting forced to its value.
+-}
+forJvm : EcoConfig -> EcoConfig
+forJvm cfg =
+    List.foldl (\s c -> s.set s.value c) cfg jvmProfile
+
+
+{-| `l` with `chunks` set to `b`.
+-}
+setChunks : Bool -> ListConfig -> ListConfig
+setChunks b l =
+    { l | chunks = b }
+
+
+{-| `f` with `enabled` set to `b`.
+-}
+setFusionEnabled : Bool -> BytesFusionConfig -> BytesFusionConfig
+setFusionEnabled b f =
+    { f | enabled = b }
+
+
+{-| `f` with `decode` set to `b`.
+-}
+setFusionDecode : Bool -> BytesFusionConfig -> BytesFusionConfig
+setFusionDecode b f =
+    { f | decode = b }
 
 
 {-| The `repr` settings of `default`: every representation pass on, and the
@@ -935,6 +1026,7 @@ bytesFusionDecoder : D.Decoder x BytesFusionConfig
 bytesFusionDecoder =
     D.pure BytesFusionConfig
         |> D.apply (D.optionalField "enabled" D.bool default.bytesFusion.enabled)
+        |> D.apply (D.optionalField "decode" D.bool default.bytesFusion.decode)
 
 
 {-| A decoder for the `cafMemo` object, each key falling back to `default`. The
@@ -1612,6 +1704,12 @@ hash cfg =
 
                 else
                     [ "span=0" ]
+               )
+            ++ (if cfg.bytesFusion.decode then
+                    []
+
+                else
+                    [ "bfd=0" ]
                )
             ++ [ "strtiny=" ++ String.fromInt cfg.stringTinySliceLimit ]
             ++ (if cfg.hashIntrinsic then

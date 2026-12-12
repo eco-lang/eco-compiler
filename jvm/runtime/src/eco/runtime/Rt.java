@@ -408,6 +408,30 @@ public final class Rt {
         dbg(new Object[] {label, value}, new long[] {labelTypeId, valueTypeId});
     }
 
+    /**
+     * Untyped {@code eco.dbg} of one operand (no {@code arg_type_ids}; hand-written fixtures): one line
+     * {@code "[eco.dbg] " + text}, as {@code eco_dbg_print} prints a value through the untyped printer
+     * and {@code eco_dbg_print_int / _float / _char} print a raw Int, Float or Char
+     * (RuntimeExports.cpp:3798-3821). A raw operand arrives boxed (Long, Double, ElmChar), which the
+     * untyped printer prints exactly as those three do ({@code %lld}, {@code print_float},
+     * {@code print_char}).
+     */
+    public static void dbgUntyped(Object value) {
+        DebugOutput.write("[eco.dbg] " + Printer.toStringUntyped(value) + "\n");
+    }
+
+    /**
+     * {@code arith.uitofp} from i64 to f64: the unsigned value of {@code v} rounded to the nearest
+     * double, ties to even, as LLVM's {@code uitofp} does. A value at or above 2^63 is halved with its
+     * low bit kept sticky, converted (exact rounding of the halved value) and doubled.
+     */
+    public static double unsignedToFloat(long v) {
+        if (v >= 0) {
+            return (double) v;
+        }
+        return (double) ((v >>> 1) | (v & 1L)) * 2.0;
+    }
+
     /** {@code Debug.toString} at type {@code typeId} ({@code Elm_Kernel_Debug_toString_typed}). */
     public static Object debugToString(Object value, long typeId) {
         return fromJavaString(DebugOutput.sanitize(Printer.toStringTyped(value, typeId)));

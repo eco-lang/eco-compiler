@@ -1,7 +1,6 @@
 ---
-status: partial
-updated: 2026-12-12
-remaining: "Part D (driver integration): `eco make --output=x.jar` as an output kind of Terminal/Make.elm with the JVM profile and the lowering behind it, the runtime jar bundled or named in Class-Path, and `jvm-e2e` added to `full` with the `_full_*` optional-suite pattern. Parts A, B, C and E are done (see As built)."
+status: done
+updated: 2026-12-13
 ---
 
 # JVM backend 08 — burn-down to green, invariants, docs, driver integration
@@ -112,3 +111,10 @@ if the user prefers to review G1 first.
   and driver CLI checks both passed. After `full`, the JVM side was rebuilt: `jvm-selftest` (17
   self-tests, 0 failures), `jvm-classfile-test` 81/81, `jvm-lowering-test` 10/10, `jvm-e2e` G1 961/961,
   G2 78/78, kernel ABI check 77/77 (G1 census) and 83/83 (G2), runner `--self-test` 118/118.
+
+## Part D, done in phase 2 (2026-12-13)
+
+`eco make --output=x.jar` is an output kind (plans/jvm-phase2-08-driver.md, JVM_DRIVER_001): the embedded profile,
+the lowering in every host, the runtime bundled into a self-contained jar. `jvm-e2e-full` and `run-jar-output-tests`
+join `full` with `-DECO_FULL_JVM=ON` (off by default, the `_full_*` optional pattern). The remaining driver items
+(a full-bootstrap `eco` check, the packaging rule) are tracked in the phase-2 driver plan.

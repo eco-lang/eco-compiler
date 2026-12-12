@@ -32,6 +32,12 @@ public final class EcoMain {
     private static volatile String[] programArgs = new String[0];
     private static final List<Runnable> startupHooks = new ArrayList<>();
     private static volatile Consumer<Object> programHandler = v -> {};
+    private static volatile Thread ecoThread;
+
+    /** The thread running the Elm program (the eco thread, E4), or null before {@link #run} started it. */
+    public static Thread ecoThread() {
+        return ecoThread;
+    }
 
     /** Records the exit code the process ends with ({@code eco_set_exit_code}). */
     public static void setExitCode(int code) {
@@ -104,6 +110,7 @@ public final class EcoMain {
         };
         long stack = stackBytes();
         Thread t = new Thread(null, body, "eco-main", stack);
+        ecoThread = t;
         t.start();
         boolean interrupted = false;
         while (true) {
@@ -135,17 +142,55 @@ public final class EcoMain {
         throw terminate(exitCode);
     }
 
+    private static final List<Runnable> exitHooks = new ArrayList<>();
+
+    /**
+     * Adds {@code hook} to run when the process ends through {@link #terminate} (every end: a normal
+     * end, {@link #exit}, a crash), latest added first, as C {@code atexit} handlers run under the
+     * native {@code std::exit}. For kernels that must restore something outside the program (a
+     * terminal mode, a temporary file). A hook must not run Elm code; one that throws is skipped.
+     * Any thread.
+     */
+    public static synchronized void addExitHook(Runnable hook) {
+        exitHooks.add(hook);
+    }
+
+    /**
+     * Ends the process now with {@code code}, whatever is still pending (holds, timers, service work):
+     * the exit kernels' behaviour ({@code System.exit}, system-kernel-cpp/src/eco-system/System/
+     * System.cpp:284-296: record the code, {@code fflush(nullptr)}, {@code std::exit}). Never returns.
+     */
+    public static Error exit(int code) {
+        setExitCode(code);
+        throw terminate(code);
+    }
+
     /** Flushes {@code System.out}. */
     static void flushStdout() {
         System.out.flush();
     }
 
     /**
-     * Flushes stdout and stderr and ends the process with {@code code}, as
-     * {@code eco_terminate_process} does (RuntimeExports.cpp:3202). Never returns; the result type
+     * Flushes stdout then stderr, runs the exit hooks ({@link #addExitHook}), flushes again and ends
+     * the process with {@code code}, as {@code eco_terminate_process} does (RuntimeExports.cpp:3202:
+     * {@code cout}, {@code cerr}, {@code fflush(nullptr)}, {@code std::exit}). Never returns; the result type
      * lets a caller write {@code throw terminate(code)}.
      */
     public static Error terminate(int code) {
+        System.out.flush();
+        System.err.flush();
+        List<Runnable> hooks;
+        synchronized (EcoMain.class) {
+            hooks = new ArrayList<>(exitHooks);
+            exitHooks.clear();
+        }
+        for (int i = hooks.size() - 1; i >= 0; i--) {
+            try {
+                hooks.get(i).run();
+            } catch (RuntimeException e) {
+                // atexit has no way to report either; the exit goes on.
+            }
+        }
         System.out.flush();
         System.err.flush();
         Runtime.getRuntime().halt(code);

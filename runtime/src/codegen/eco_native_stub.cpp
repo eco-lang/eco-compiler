@@ -5,9 +5,10 @@
 // that implements them, and this file is what makes such a program link. It
 // is compiled into both of those libraries.
 //
-// It defines both functions as weak symbols that do nothing and return -1,
-// meaning that no lowering is available. When `EcoNativeDriverStatic` is also
-// linked, the linker takes its strong definitions instead and these are
+// It defines all three as weak symbols that do nothing and return -1,
+// meaning that no lowering is available. When `EcoNativeDriverStatic` (the
+// two native functions) or `EcoJvmDriverStatic` (`eco_jvm_lower_to_jar`) is
+// also linked, the linker takes its strong definitions instead and these are
 // unused. The contracts are on the declarations in `EcoNativeAPI.h`.
 //
 //===----------------------------------------------------------------------===//
@@ -29,6 +30,17 @@ __attribute__((weak)) int eco_native_lower_and_link(const char * /*mlirPath*/,
 // Returns -1 without reading its arguments.
 __attribute__((weak)) int eco_native_lower_and_link_bytes(
     const char * /*bytes*/, size_t /*len*/, const char * /*outputPath*/) {
+    return -1;
+}
+
+// Returns -1, writing an empty message into `errBuf` when it has room.
+__attribute__((weak)) int eco_jvm_lower_to_jar(const char * /*mlirPath*/,
+                                               const char * /*jarPath*/,
+                                               const char * /*runtimeJar*/,
+                                               char *errBuf, size_t errBufLen) {
+    if (errBuf != NULL && errBufLen > 0) {
+        errBuf[0] = '\0';
+    }
     return -1;
 }
 
