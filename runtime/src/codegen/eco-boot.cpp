@@ -529,7 +529,6 @@ static bool capClosedWorld(const std::string &output) {
 // defaults.
 static eco::EcoPipelineOptions capPipelineOptions(const std::string &output) {
     eco::EcoPipelineOptions o;
-    o.fastLower = (optLevel == 0);
     o.capClosedWorld = capClosedWorld(output);
     if (!o.capClosedWorld)
         return o;
