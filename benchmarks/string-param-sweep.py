@@ -161,7 +161,7 @@ def build(force: bool) -> None:
     BENCH_BIN.parent.mkdir(parents=True, exist_ok=True)
     mlir = BENCH_BIN.with_suffix(".mlir")
     subprocess.run(["node", "--stack-size=65536", "--max-old-space-size=12288", str(STAGE1),
-                    "make", "src/Bench.elm", f"--output={mlir}",
+                    "make", "src/Bench.elm", "--optimize", f"--output={mlir}",
                     f"--local-package=eco/system={SYSTEM_PACKAGE}"],
                    cwd=BENCH_DIR, check=True)
     subprocess.run([str(ECO_BOOT_NATIVE), str(mlir), "-o", str(BENCH_BIN),

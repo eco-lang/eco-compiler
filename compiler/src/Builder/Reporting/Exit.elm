@@ -2673,7 +2673,8 @@ toModuleNameConventionTable srcDir names =
 `GenerateCannotLoadArtifacts` is reported as a corrupt cache in `eco-stuff/`.
 `GenerateCannotLoadPackageArtifacts` carries the cached dependency artifact
 files that could not be read. `GenerateCannotOptimizeDebugValues` carries the
-modules that use `Debug`, which `--optimize` forbids.
+modules that use `Debug`, which `--optimize` forbids. `GenerateNativeOptimizeDebugValues` is
+the same for native or MLIR output, where `--optimize --debug` allows them.
 
 `GenerateMonomorphizationError` and `GenerateNativeDriverError` carry an error
 message from the monomorphizer and from lowering the MLIR to a native binary.
@@ -2683,6 +2684,7 @@ type Generate
     = GenerateCannotLoadArtifacts
     | GenerateCannotLoadPackageArtifacts (List String)
     | GenerateCannotOptimizeDebugValues ModuleName.Raw (List ModuleName.Raw)
+    | GenerateNativeOptimizeDebugValues ModuleName.Raw (List ModuleName.Raw)
     | GenerateMonomorphizationError String
     | GenerateNativeDriverError String
 
@@ -2755,6 +2757,17 @@ toGenerateReport problem =
                     "There are a few other cases like that, and it will be much worse once we start inlining code. "
                         ++ "That optimization could move `Debug.log` and `Debug.todo` calls, resulting in unpredictable behavior. "
                         ++ "I hope that clarifies why this restriction exists!"
+                ]
+
+        GenerateNativeOptimizeDebugValues m ms ->
+            Help.report "DEBUG REMNANTS"
+                Nothing
+                "There are uses of the `Debug` module in the following modules:"
+                [ List.map (D.fromChars << String.fromList << N.toChars) (m :: ms) |> D.vcat |> D.red |> D.indent 4
+                , D.reflow "But an --optimize build does not allow `Debug` functions, so that a release build cannot keep a stray `Debug.log` or `Debug.todo` by accident."
+                , D.toSimpleHint <|
+                    "Remove them, build without --optimize for a dev build, "
+                        ++ "or add --debug next to --optimize to build optimized code that keeps them."
                 ]
 
         GenerateMonomorphizationError errorMessage ->

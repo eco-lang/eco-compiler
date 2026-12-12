@@ -216,7 +216,10 @@ ProcResult run_stage(Side side,
     std::vector<std::string> argv;
     auto push_common = [&](std::vector<std::string>& a) {
         a.emplace_back("make");
+        // Optimized mode, with Debug allowed: the test programs print through Debug.log
+        // (plans/dev-and-optimized-modes.md).
         a.emplace_back("--optimize");
+        a.emplace_back("--debug");
         a.emplace_back(std::string("--builddir=") + builddir);
         a.emplace_back("--kernel-package");
         a.emplace_back("eco/compiler");

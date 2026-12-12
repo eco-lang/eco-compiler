@@ -8,6 +8,7 @@ module Terminal.Make exposing
     , addSettingFlags, settingsChomper, shortFlags
     , kernelPackage, parseKernelPackage
     , localPackage, parseLocalPackage
+    , DesiredMode(..), SettingsMode(..), getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, modeBuildDir
     )
 
 {-| The `eco make` command: it compiles a project's Elm code and writes the
@@ -76,6 +77,11 @@ the parsers for the flags' values.
 
 @docs kernelPackage, parseKernelPackage
 @docs localPackage, parseLocalPackage
+
+
+# Build Modes
+
+@docs DesiredMode, SettingsMode, getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, modeBuildDir
 
 -}
 
@@ -221,13 +227,42 @@ runWithRoot paths flags stats style maybeRoot =
                 Task.succeed (Err Exit.MakeNoOutline)
 
 
-{-| The kind of JavaScript to generate: `Debug` with `--debug`, `Prod` with
-`--optimize`, and `Dev` with neither.
+{-| The mode the `--debug` and `--optimize` flags select: `Debug` with
+`--debug`, `Prod` with `--optimize`, and `Dev` with neither.
+
+`Prod` carries whether `--debug` was given too. For JavaScript and HTML output
+the two flags together are an error (`MakeCannotOptimizeAndDebug`), as in Elm,
+since there `--debug` is the time-travelling debugger. For native and MLIR
+output they build in optimized mode with uses of `Debug` allowed (see
+`SettingsMode`).
+
 -}
 type DesiredMode
     = Debug
     | Dev
-    | Prod
+    | Prod { debugAllowed : Bool }
+
+
+{-| Which defaults a build's settings start from, and which cache folder it
+uses.
+
+Native and MLIR output are in dev mode (`DevSettings`) without `--optimize`,
+and in optimized mode (`OptimizedSettings`) with it. Dev mode starts from
+`Config.devDefaults`, the settings that compile fastest, and keeps its build
+state in a `dev` folder inside the build dir (`modeBuildDir`), so that
+switching between the modes does not throw the other mode's cache away.
+Optimized mode starts from `Config.default` and uses the build dir as it is.
+The file, the environment and the command line override either mode's
+defaults, setting by setting (`Builder.Eco.Config.load`).
+
+JavaScript, HTML, documentation and builds that write nothing do not read the
+settings that differ between the modes, so they always use
+`OptimizedSettings`: `Config.default` and the project's own cache folder.
+
+-}
+type SettingsMode
+    = DevSettings
+    | OptimizedSettings
 
 
 {-| Everything about the build that the output step needs once the files are
@@ -241,6 +276,7 @@ type alias BuildContext =
     , maybeDocs : Maybe FilePath
     , maybeBuildDir : Maybe String
     , desiredMode : DesiredMode
+    , debugPolicy : Generate.DebugPolicy
     , details : Details.Details
     , localPackage : List ( Pkg.Name, FilePath )
     , textMlir : Bool
@@ -262,35 +298,43 @@ runHelp root paths style stats (Flags flagsData) =
 
             else
                 Registry.Normal
+
+        desiredMode =
+            getMode flagsData.debug flagsData.optimize
+
+        mode =
+            settingsMode flagsData.output desiredMode
     in
     Stuff.resolveBundledPackages flagsData.localPackage
         |> Task.andThen
             (\localPackages ->
-                BW.withScope (runHelpWithScope root paths style stats flagsData.noCache flagsData.debug flagsData.optimize flagsData.withSourceMaps flagsData.output flagsData.docs flagsData.showPackageErrors flagsData.buildDir flagsData.kernelPackage localPackages flagsData.textMlir { configPath = flagsData.configPath, commandLine = flagsData.settings } registryPolicy)
+                BW.withScope (runHelpWithScope root paths style stats flagsData.noCache desiredMode mode flagsData.withSourceMaps flagsData.output flagsData.docs flagsData.showPackageErrors (modeBuildDir mode flagsData.buildDir) flagsData.kernelPackage localPackages flagsData.textMlir { configPath = flagsData.configPath, commandLine = flagsData.settings } registryPolicy)
             )
 
 
-{-| Builds while holding the lock of the build dir, after checking that
-`--docs` is not given with files named and that `--debug` and `--optimize` are
-not both given.
+{-| Builds while holding the lock of the build dir (already the mode's own,
+`modeBuildDir`), after checking that `--docs` is not given with files named and
+that `--debug` and `--optimize` are not both given for an output that is not
+native or MLIR (`checkOptimizeAndDebug`).
 -}
-runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make ())
-runHelpWithScope root paths style stats noCache debug optimize withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope =
+runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> DesiredMode -> SettingsMode -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make ())
+runHelpWithScope root paths style stats noCache desiredMode mode withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope =
     Stuff.withRootLockBuildDir root
         maybeBuildDir
         (Task.run
             (checkDocsWithPaths paths maybeDocs
-                |> Task.andThen (\_ -> getMode debug optimize)
-                |> Task.andThen (loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope)
+                |> Task.andThen (\_ -> checkOptimizeAndDebug maybeOutput desiredMode)
+                |> Task.andThen (\_ -> loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode mode)
             )
         )
 
 
-{-| Loads the eco config and the project details, then builds.
+{-| Loads the eco config, starting from the defaults of `mode`, and the project
+details, then builds.
 -}
-loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> Task Exit.Make ()
-loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode =
-    EcoConfigLoader.load configSource root
+loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> SettingsMode -> Task Exit.Make ()
+loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode mode =
+    EcoConfigLoader.load (modeDefaults mode) configSource root
         |> Task.andThen
             (\ecoConfig ->
                 FEStats.withPhase stats
@@ -308,7 +352,7 @@ buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybe
     let
         ctx : BuildContext
         ctx =
-            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeBuildDir desiredMode details localPackages textMlir ecoConfig stats
+            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeBuildDir desiredMode (debugPolicy desiredMode) details localPackages textMlir ecoConfig stats
     in
     case paths of
         [] ->
@@ -446,6 +490,7 @@ handleMlirOutput ctx target artifacts =
                 writeTask =
                     if ctx.textMlir then
                         Generate.writeMonoMlirStreaming
+                            ctx.debugPolicy
                             ctx.ecoConfig
                             ctx.stats
                             ctx.root
@@ -457,6 +502,7 @@ handleMlirOutput ctx target artifacts =
 
                     else
                         Generate.writeMonoMlirStreamingBytecode
+                            ctx.debugPolicy
                             ctx.ecoConfig
                             ctx.stats
                             ctx.root
@@ -544,6 +590,7 @@ handleElfOutput ctx target artifacts =
                 writeMlirTask =
                     if ctx.textMlir then
                         Generate.writeMonoMlirStreaming
+                            ctx.debugPolicy
                             ctx.ecoConfig
                             ctx.stats
                             ctx.root
@@ -556,6 +603,7 @@ handleElfOutput ctx target artifacts =
 
                     else
                         Generate.writeMonoMlirStreamingBytecode
+                            ctx.debugPolicy
                             ctx.ecoConfig
                             ctx.stats
                             ctx.root
@@ -631,23 +679,124 @@ checkDocsWithPaths paths maybeDocs =
             Task.succeed ()
 
 
-{-| Returns the JavaScript mode the flags select, failing with
-`MakeCannotOptimizeAndDebug` when both are given.
+{-| Returns the mode the `--debug` and `--optimize` flags select. Both together
+are `Prod { debugAllowed = True }`; `checkOptimizeAndDebug` rejects that for
+the outputs where it has no meaning.
 -}
-getMode : Bool -> Bool -> Task Exit.Make DesiredMode
+getMode : Bool -> Bool -> DesiredMode
 getMode debug optimize =
     case ( debug, optimize ) of
         ( True, True ) ->
-            Task.throw Exit.MakeCannotOptimizeAndDebug
+            Prod { debugAllowed = True }
 
         ( True, False ) ->
-            Task.succeed Debug
+            Debug
 
         ( False, False ) ->
-            Task.succeed Dev
+            Dev
 
         ( False, True ) ->
-            Task.succeed Prod
+            Prod { debugAllowed = False }
+
+
+{-| Fails with `MakeCannotOptimizeAndDebug` when `--optimize` and `--debug` are
+both given for an output that is not native or MLIR: JavaScript, HTML, the
+default output, documentation, or no output. For native and MLIR output the
+pair is an optimized build that allows `Debug`.
+-}
+checkOptimizeAndDebug : Maybe Output -> DesiredMode -> Task Exit.Make ()
+checkOptimizeAndDebug maybeOutput desiredMode =
+    if optimizeAndDebugConflict maybeOutput desiredMode then
+        Task.throw Exit.MakeCannotOptimizeAndDebug
+
+    else
+        Task.succeed ()
+
+
+{-| Tells whether `--optimize` and `--debug` are both given for an output that
+is not native or MLIR, which `checkOptimizeAndDebug` rejects.
+-}
+optimizeAndDebugConflict : Maybe Output -> DesiredMode -> Bool
+optimizeAndDebugConflict maybeOutput desiredMode =
+    case desiredMode of
+        Prod { debugAllowed } ->
+            debugAllowed && not (shouldUseTypedOpt maybeOutput)
+
+        _ ->
+            False
+
+
+{-| Returns the `SettingsMode` of a build: dev mode for native or MLIR output
+without `--optimize`, and optimized mode otherwise.
+-}
+settingsMode : Maybe Output -> DesiredMode -> SettingsMode
+settingsMode maybeOutput desiredMode =
+    case desiredMode of
+        Prod _ ->
+            OptimizedSettings
+
+        _ ->
+            if shouldUseTypedOpt maybeOutput then
+                DevSettings
+
+            else
+                OptimizedSettings
+
+
+{-| The settings a mode starts from: `Config.devDefaults` in dev mode and
+`Config.default` in optimized mode.
+-}
+modeDefaults : SettingsMode -> Config.EcoConfig
+modeDefaults mode =
+    case mode of
+        DevSettings ->
+            Config.devDefaults
+
+        OptimizedSettings ->
+            Config.default
+
+
+{-| The build dir a mode keeps its build state in. Optimized mode uses the
+`--builddir` given, or none. Dev mode uses a `dev` folder inside it:
+`eco-stuff/<version>/dev`, or `eco-stuff/<version>/<builddir>/dev`.
+`parseBuildDir` refuses `dev` as a `--builddir`, so no optimized build can
+share dev mode's folder.
+-}
+modeBuildDir : SettingsMode -> Maybe String -> Maybe String
+modeBuildDir mode maybeBuildDir =
+    case ( mode, maybeBuildDir ) of
+        ( OptimizedSettings, _ ) ->
+            maybeBuildDir
+
+        ( DevSettings, Nothing ) ->
+            Just devFolder
+
+        ( DevSettings, Just dir ) ->
+            Just (dir ++ "/" ++ devFolder)
+
+
+{-| The name of dev mode's folder inside the build dir.
+-}
+devFolder : String
+devFolder =
+    "dev"
+
+
+{-| Whether the native path rejects the project's uses of `Debug`: it does for
+`--optimize` without `--debug`.
+-}
+debugPolicy : DesiredMode -> Generate.DebugPolicy
+debugPolicy desiredMode =
+    case desiredMode of
+        Prod { debugAllowed } ->
+            if debugAllowed then
+                Generate.AllowDebug
+
+            else
+                Generate.ForbidDebug
+
+        _ ->
+            Generate.AllowDebug
 
 
 {-| Returns the exposed modules of a package, failing for an application or a
@@ -867,7 +1016,7 @@ toBuilder backend withSourceMaps leadingLines root maybeBuildDir details desired
         Dev ->
             Generate.dev backend withSourceMaps leadingLines root maybeBuildDir details artifacts
 
-        Prod ->
+        Prod _ ->
             Generate.prod backend withSourceMaps leadingLines root maybeBuildDir details artifacts
     )
         |> Task.map CodeGen.outputToString
@@ -981,11 +1130,12 @@ buildDir =
         }
 
 
-{-| Reads a `--builddir` value, accepting any non-empty name with no `/` or `\`.
+{-| Reads a `--builddir` value, accepting any non-empty name with no `/` or `\`
+other than `dev`, which is dev mode's own folder (`modeBuildDir`).
 -}
 parseBuildDir : String -> Maybe String
 parseBuildDir dir =
-    if String.isEmpty dir then
+    if String.isEmpty dir || dir == devFolder then
         Nothing
 
     else if String.contains "/" dir || String.contains "\\" dir then

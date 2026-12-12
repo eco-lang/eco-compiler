@@ -2,7 +2,7 @@ module Builder.Generate exposing
     ( javascriptBackend
     , dev, debug
     , prod
-    , MonoBuildResult, writeMonoMlirStreaming, writeMonoMlirStreamingBytecode
+    , MonoBuildResult, DebugPolicy(..), writeMonoMlirStreaming, writeMonoMlirStreamingBytecode
     )
 
 {-| Turns the artifacts of a finished build into output: JavaScript through a
@@ -53,7 +53,7 @@ has its output.
 
 # Native MLIR Streaming
 
-@docs MonoBuildResult, writeMonoMlirStreaming, writeMonoMlirStreamingBytecode
+@docs MonoBuildResult, DebugPolicy, writeMonoMlirStreaming, writeMonoMlirStreamingBytecode
 
 -}
 
@@ -778,7 +778,8 @@ middle end with its validators and census lines.
 
 -}
 buildMonoGraph :
-    Config.EcoConfig
+    DebugPolicy
+    -> Config.EcoConfig
     -> FEStats.Handle
     -> FilePath
     -> Maybe String
@@ -786,7 +787,7 @@ buildMonoGraph :
     -> Details.Details
     -> Build.Artifacts
     -> Task Exit.Generate MonoBuildResult
-buildMonoGraph ecoConfig stats root maybeBuildDir localPackages details (Build.Artifacts artifacts) =
+buildMonoGraph debugPolicy ecoConfig stats root maybeBuildDir localPackages details (Build.Artifacts artifacts) =
     let
         roots =
             artifacts.roots
@@ -800,7 +801,7 @@ buildMonoGraph ecoConfig stats root maybeBuildDir localPackages details (Build.A
     Task.io (Utils.listTraverse_ dropCachedInterfaceMVar artifacts.modules)
         |> Task.andThen (\_ -> loadTypedObjects root maybeBuildDir localPackages details modules)
         |> Task.andThen finalizeAndMergeTypedObjects
-        |> Task.andThen (buildMonoGraphFromMerged ecoConfig stats artifacts.pkg roots)
+        |> Task.andThen (buildMonoGraphFromMerged debugPolicy ecoConfig stats artifacts.pkg roots)
 
 
 {-| Drops a cached module's interface MVar, and does nothing for a fresh module.
@@ -827,13 +828,41 @@ stripUntypedGraph modul =
             modul
 
 
-{-| Adds the outside roots' typed graphs and type envs, assigns ids
+{-| Whether the native path rejects the project's uses of `Debug`: `ForbidDebug`
+in an `--optimize` build without `--debug`, `AllowDebug` otherwise.
+-}
+type DebugPolicy
+    = AllowDebug
+    | ForbidDebug
+
+
+{-| Under `ForbidDebug`, fails with `GenerateNativeOptimizeDebugValues`, naming
+every module of package `pkg`, the project, whose typed graph uses `Debug`
+(`Compiler.Nitpick.Debug.typedDebugModules`). Dependencies are not checked, as
+on the JavaScript path.
+-}
+checkTypedDebugUses : DebugPolicy -> Pkg.Name -> TOpt.GlobalGraph id -> Task Exit.Generate ()
+checkTypedDebugUses debugPolicy pkg graph =
+    case debugPolicy of
+        AllowDebug ->
+            Task.succeed ()
+
+        ForbidDebug ->
+            case Nitpick.typedDebugModules pkg graph of
+                [] ->
+                    Task.succeed ()
+
+                m :: ms ->
+                    Task.throw (Exit.GenerateNativeOptimizeDebugValues m ms)
+
+
+{-| Fails as `checkTypedDebugUses` describes, then adds the outside roots' typed graphs and type envs, assigns ids
 (`Compiler.Pipeline.Steps.prepareRoot`, entered from the first root module's
 `main`, keyed by `pkg` as the JavaScript path's `gatherMains` keys it), and runs
 the rest of the middle end on the result.
 -}
-buildMonoGraphFromMerged : Config.EcoConfig -> FEStats.Handle -> Pkg.Name -> NE.Nonempty Build.Root -> MergedTypedData -> Task Exit.Generate MonoBuildResult
-buildMonoGraphFromMerged ecoConfig stats pkg roots (MergedTypedData mergedGraph mergedEnv) =
+buildMonoGraphFromMerged : DebugPolicy -> Config.EcoConfig -> FEStats.Handle -> Pkg.Name -> NE.Nonempty Build.Root -> MergedTypedData -> Task Exit.Generate MonoBuildResult
+buildMonoGraphFromMerged debugPolicy ecoConfig stats pkg roots (MergedTypedData mergedGraph mergedEnv) =
     let
         typedGraph : TOpt.GlobalGraph Name
         typedGraph =
@@ -851,7 +880,8 @@ buildMonoGraphFromMerged ecoConfig stats pkg roots (MergedTypedData mergedGraph 
     in
     -- The rest runs as a following step, so that the graph before id
     -- assignment, this function's argument, can be collected.
-    Task.succeed ( assigned, globalTypeEnv )
+    checkTypedDebugUses debugPolicy pkg typedGraph
+        |> Task.map (\_ -> ( assigned, globalTypeEnv ))
         |> Task.andThen (\( a, env ) -> runMonoOptPipeline ecoConfig stats env a)
 
 
@@ -2127,7 +2157,8 @@ as MLIR text, in chunks as it is generated. The constant-thunk census is written
 first, under `constThunksReport`.
 -}
 writeMonoMlirStreaming :
-    Config.EcoConfig
+    DebugPolicy
+    -> Config.EcoConfig
     -> FEStats.Handle
     -> FilePath
     -> Maybe String
@@ -2136,8 +2167,8 @@ writeMonoMlirStreaming :
     -> Build.Artifacts
     -> FilePath
     -> Task Exit.Generate ()
-writeMonoMlirStreaming ecoConfig stats root maybeBuildDir localPackages details artifacts target =
-    buildMonoGraph ecoConfig stats root maybeBuildDir localPackages details artifacts
+writeMonoMlirStreaming debugPolicy ecoConfig stats root maybeBuildDir localPackages details artifacts target =
+    buildMonoGraph debugPolicy ecoConfig stats root maybeBuildDir localPackages details artifacts
         |> Task.andThen
             (\{ monoGraph } ->
                 constThunkCensus ecoConfig monoGraph
@@ -2160,7 +2191,8 @@ writeMonoMlirStreaming ecoConfig stats root maybeBuildDir localPackages details 
 as MLIR bytecode.
 -}
 writeMonoMlirStreamingBytecode :
-    Config.EcoConfig
+    DebugPolicy
+    -> Config.EcoConfig
     -> FEStats.Handle
     -> FilePath
     -> Maybe String
@@ -2169,8 +2201,8 @@ writeMonoMlirStreamingBytecode :
     -> Build.Artifacts
     -> FilePath
     -> Task Exit.Generate ()
-writeMonoMlirStreamingBytecode ecoConfig stats root maybeBuildDir localPackages details artifacts target =
-    buildMonoGraph ecoConfig stats root maybeBuildDir localPackages details artifacts
+writeMonoMlirStreamingBytecode debugPolicy ecoConfig stats root maybeBuildDir localPackages details artifacts target =
+    buildMonoGraph debugPolicy ecoConfig stats root maybeBuildDir localPackages details artifacts
         |> Task.andThen
             (\{ monoGraph } ->
                 constThunkCensus ecoConfig monoGraph

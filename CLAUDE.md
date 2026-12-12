@@ -86,6 +86,16 @@ cmake --build build --target test
 cmake --build build --target eco
 ```
 
+### Build modes of `eco make` (native and MLIR output)
+
+Without `--optimize`, a native or MLIR build is in dev mode (`Config.devDefaults`, fastest compile,
+cache in `eco-stuff/<ver>[/<builddir>]/dev`); with it, optimized mode (`Config.default`), which
+refuses `Debug.*` unless `--debug` is also given. **Every development, test, bootstrap and benchmark
+build uses optimized mode**: `--optimize`, plus `--debug` when the program uses `Debug.*` (the E2E
+test programs do; the compiler does not). Then changes to dev mode's defaults never change what
+those builds compile, test or measure. Dev mode is for users' edit-compile loops and has its own
+test coverage. See `plans/dev-and-optimized-modes.md`.
+
 ### Running Tests
 
 Run the tests ONCE, redirecting stdout and stderr to a temporary file:

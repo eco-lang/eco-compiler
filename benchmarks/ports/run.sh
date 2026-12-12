@@ -19,7 +19,7 @@ ulimit -c 0
 rm -rf "$OUT"; mkdir -p "$OUT/proj"
 cp -R "$ROOT/benchmarks/ports/elm.json" "$ROOT/benchmarks/ports/src" "$OUT/proj/"
 ( cd "$OUT/proj" && { ulimit -s unlimited 2>/dev/null || true; } \
-  && node --stack-size=500000 "$ROOT/compiler/bin/index.js" make src/PortBench.elm --output="$OUT/bench.mlir" ) \
+  && node --stack-size=500000 "$ROOT/compiler/bin/index.js" make src/PortBench.elm --optimize --output="$OUT/bench.mlir" ) \
   > "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; exit 1; }
 "$BOOT" "$OUT/bench.mlir" -o "$OUT/libbench.so" >> "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; exit 1; }
 c++ -std=c++20 -O2 -Wall -Wextra -I"$ROOT/runtime/include" "$HOST" -L"$OUT" -l:libbench.so -lm \

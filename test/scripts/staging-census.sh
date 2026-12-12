@@ -34,7 +34,7 @@ for pkgdir in "$REPO"/test/*/; do
         stem="$(basename "$f" .elm)"
         log="$OUT/logs/$pkg-$stem.log"
         mkdir -p "$OUT/logs"
-        ( cd "$shadow" && ECO_REPORT_STAGING=1 "$COMPILER" make \
+        ( cd "$shadow" && ECO_REPORT_STAGING=1 "$COMPILER" make --optimize --debug \
               --builddir=staging-census --kernel-package eco/compiler \
               --local-package "eco/kernel=$REPO/eco-kernel-cpp" \
               --output="$OUT/out.mlir" "src/$stem.elm" ) > "$log" 2>&1

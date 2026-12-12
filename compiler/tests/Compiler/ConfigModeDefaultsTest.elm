@@ -1,0 +1,169 @@
+module Compiler.ConfigModeDefaultsTest exposing (suite)
+
+{-| Tests that a build mode's defaults are a layer under the file, the
+environment and the command line (plans/dev-and-optimized-modes.md, phase 1):
+`Config.decoderWith base` fills every key `eco-config.json` leaves out from
+`base`, and a setting the file, an `ECO_*` variable or a flag names overrides
+`base` for that setting alone.
+
+Without these tests, a dev-mode default could be lost whenever a project has an
+`eco-config.json` (if omitted keys came from `Config.default` again), or
+override the file's own settings (if dev mode were applied after decoding).
+
+`Config.devDefaults` still equals `Config.default`, so the tests use a
+test-only base, `testBase`, that differs from `Config.default` in a top-level
+switch, a nested block, a doubly nested block, the engine, `borrow.reify` and
+`native.optLevel`. The fixtures are short JSON documents written inline.
+
+What the tests establish:
+
+  - An empty document, and documents that set other keys of the same blocks,
+    decode to `testBase`'s values for every key they leave out, including
+    `mono.engine` and `borrow.reify`.
+  - A key the document sets wins over `testBase`.
+  - `Config.decoder` is `decoderWith Config.default`.
+  - An environment or command-line setting applied to `testBase` changes that
+    setting alone.
+
+-}
+
+import Builder.Eco.Config as EcoConfig
+import Compiler.Config as Config
+import Compiler.Json.Decode as D
+import Expect
+import Test exposing (Test, describe, test)
+
+
+{-| A base that differs from `Config.default` at several depths.
+-}
+testBase : Config.EcoConfig
+testBase =
+    let
+        d =
+            Config.default
+
+        inline =
+            d.inline
+
+        mono =
+            d.mono
+
+        lss =
+            mono.lss
+
+        borrow =
+            d.borrow
+
+        native =
+            d.native
+    in
+    { d
+        | aggPromote = not d.aggPromote
+        , inline = { inline | etaExpand = not inline.etaExpand, postMonoThreshold = 3 }
+        , mono = { mono | engine = Config.EngineSubst, lss = { lss | enabled = not lss.enabled } }
+        , borrow = { borrow | reify = Config.RRc }
+        , native = { native | optLevel = 0 }
+    }
+
+
+decodeWith : Config.EcoConfig -> String -> Result String Config.EcoConfig
+decodeWith base src =
+    let
+        decoder : D.Decoder () Config.EcoConfig
+        decoder =
+            Config.decoderWith base
+    in
+    D.fromByteString decoder src
+        |> Result.mapError (\_ -> "eco-config did not decode: " ++ src)
+
+
+{-| Applies the environment or command-line setting read from variable `var`
+with value `raw` to `cfg`.
+-}
+applySetting : String -> String -> Config.EcoConfig -> Maybe Config.EcoConfig
+applySetting var raw cfg =
+    EcoConfig.subset
+        |> List.filter (\s -> s.env == var)
+        |> List.head
+        |> Maybe.andThen (\s -> s.parse raw)
+        |> Maybe.map (\set -> set cfg)
+
+
+suite : Test
+suite =
+    describe "Config mode defaults"
+        [ test "the base differs from Config.default" <|
+            \_ -> testBase |> Expect.notEqual Config.default
+        , test "an empty document decodes to the base" <|
+            \_ -> decodeWith testBase "{}" |> Expect.equal (Ok testBase)
+        , test "Config.decoder is decoderWith Config.default" <|
+            \_ -> decodeWith Config.default "{}" |> Expect.equal (Ok Config.default)
+        , test "keys a block leaves out keep the base's values" <|
+            \_ ->
+                decodeWith testBase
+                    """{ "inline": { "preMonoThreshold": 7 }, "mono": { "lss": { "maxSetSize": 5 } }, "borrow": { "enabled": true }, "native": { "splitCodegen": 4 } }"""
+                    |> Result.map
+                        (\c ->
+                            ( ( c.aggPromote, c.inline.etaExpand, c.inline.postMonoThreshold )
+                            , ( c.mono.engine, c.mono.lss.enabled, c.borrow.reify )
+                            , c.native.optLevel
+                            )
+                        )
+                    |> Expect.equal
+                        (Ok
+                            ( ( testBase.aggPromote, testBase.inline.etaExpand, 3 )
+                            , ( Config.EngineSubst, testBase.mono.lss.enabled, Config.RRc )
+                            , 0
+                            )
+                        )
+        , test "keys the document sets win over the base" <|
+            \_ ->
+                decodeWith testBase
+                    ("""{ "aggPromote": """
+                        ++ boolJson Config.default.aggPromote
+                        ++ """, "inline": { "etaExpand": """
+                        ++ boolJson Config.default.inline.etaExpand
+                        ++ """ }, "mono": { "engine": "solver", "lss": { "enabled": """
+                        ++ boolJson Config.default.mono.lss.enabled
+                        ++ """ } }, "borrow": { "reify": "off" }, "native": { "optLevel": 2 } }"""
+                    )
+                    |> Result.map
+                        (\c ->
+                            ( ( c.aggPromote, c.inline.etaExpand, c.mono.engine )
+                            , ( c.mono.lss.enabled, c.borrow.reify, c.native.optLevel )
+                            )
+                        )
+                    |> Expect.equal
+                        (Ok
+                            ( ( Config.default.aggPromote, Config.default.inline.etaExpand, Config.EngineSolver )
+                            , ( Config.default.mono.lss.enabled, Config.ROff, 2 )
+                            )
+                        )
+        , test "an unrecognized engine or reify keeps the base's" <|
+            \_ ->
+                decodeWith testBase """{ "mono": { "engine": "nope" }, "borrow": { "reify": "nope" } }"""
+                    |> Result.map (\c -> ( c.mono.engine, c.borrow.reify ))
+                    |> Expect.equal (Ok ( Config.EngineSubst, Config.RRc ))
+        , test "an environment or command-line setting changes that setting alone" <|
+            \_ ->
+                applySetting "ECO_OPT_LEVEL" "2" testBase
+                    |> Expect.equal (Just (withOptLevel 2 testBase))
+        ]
+
+
+withOptLevel : Int -> Config.EcoConfig -> Config.EcoConfig
+withOptLevel level cfg =
+    let
+        native =
+            cfg.native
+    in
+    { cfg | native = { native | optLevel = level } }
+
+
+boolJson : Bool -> String
+boolJson b =
+    if b then
+        "true"
+
+    else
+        "false"

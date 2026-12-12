@@ -56,7 +56,7 @@ compile_one() {
     idx=$1; name=$2
     d=$OUTROOT/proj$((idx % NPAR))
     ( cd "$d" && ECO_REPORT_LSS=1 node /work/compiler/bin/index.js make \
-        "src/$name.elm" --output="$OUT/$name.mlir" ) >"$OUT/$name.log" 2>&1
+        "src/$name.elm" --optimize --debug --output="$OUT/$name.mlir" ) >"$OUT/$name.log" 2>&1
     [ -s "$OUT/$name.mlir" ] || echo "FAILED $name" >> "$OUT/failures.txt"
 }
 export -f compile_one; export OUTROOT OUT NPAR
@@ -66,7 +66,7 @@ while read -r name; do echo "$n $name"; n=$((n + 1)); done < "$LIST" \
     | xargs -P "$NPAR" -n 2 bash -c 'compile_one "$0" "$1"'
 
 ( cd /work/examples/system && ECO_REPORT_LSS=1 node /work/compiler/bin/index.js make \
-    src/Hello.elm --local-package eco/kernel=/work/eco-kernel-cpp \
+    src/Hello.elm --optimize --local-package eco/kernel=/work/eco-kernel-cpp \
     --output="$OUT/__Hello.mlir" ) >"$OUT/__Hello.log" 2>&1
 
 ( cd "$OUT" && sha256sum -- *.mlir | sort -k2 ) > "$OUTROOT/$TAG.manifest"

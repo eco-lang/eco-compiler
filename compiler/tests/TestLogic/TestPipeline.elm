@@ -89,8 +89,9 @@ optimization on, every runner calls the build's own steps,
     (`Config.default`): the solver engine with lambda-set specialization,
     alias forwarding and η-expansion before monomorphization, the
     post-inline prune, and global optimization with its CSE / CAF steps as
-    configured. MLIR is generated with the build's code generator context, in
-    development mode (`eco make` without `--optimize`).
+    configured. MLIR is generated with the build's code generator context.
+    `Config.default` is optimized mode's defaults, as `eco make --optimize`
+    starts from for native output (plans/dev-and-optimized-modes.md).
   - the `Stage5` variants use `stage5Config`, the substitution engine, which
     is how bootstrap Stage 5 compiles.
   - the `NoPreMono` variants skip the pre-monomorphization passes. They are
@@ -543,7 +544,8 @@ stampLikeCompile input =
     }
 
 
-{-| The configuration of a default `eco make`: `Compiler.Config.default`
+{-| The configuration of an optimized `eco make --optimize` with no config file:
+`Compiler.Config.default`
 (the solver engine with lambda-set specialization, the pre-monomorphization
 passes, the post-inline prune). `runToMono`, `runToGlobalOpt` and `runToMlir`
 compile under it.
@@ -699,8 +701,7 @@ globalOptStepsFrom ecoConfig a =
 
 
 {-| `globalOptWith`, then MLIR generation through the build's code generator
-context (`Compiler.GenerateMlir.BackendModule.generateMlirModule ecoConfig`), in
-development mode, as `eco make` without `--optimize`.
+context (`Compiler.GenerateMlir.BackendModule.generateMlirModule ecoConfig`).
 -}
 mlirWith : Config.EcoConfig -> PreMonoPasses -> Src.Module -> Result String MlirArtifacts
 mlirWith ecoConfig passes srcModule =

@@ -18,7 +18,7 @@ Every default was read from the source; `Source` columns give `path:line`, check
 | Lowering (MLIR → LLVM → object) | tool flags, `ECO_*` env | `eco-boot-native`, `ecoc`, the JIT test runner, and `eco` in-process | [C++ backend tools](#c-backend-tools-and-native-driver) |
 | Program run time | `ECO_HEAP_CONFIG` (a JSON file path), `ECO_GC_*` / `ECO_NURSERY_*` / `ECO_TENURE_*` env | the runtime, on the first heap initialization | [Runtime: heap and GC](#runtime-heap-and-gc) |
 
-Precedence in each stage: the front-end applies `eco make` flags **over** env **over** `eco-config.json` **over** built-in defaults; the runtime applies env **over** the `ECO_HEAP_CONFIG` file **over** the struct defaults. Environment variables set on `eco` itself affect both its own compile and, through lowering, the code it generates; heap variables affect only the process whose heap they configure (the compiler, or the compiled program when you run it).
+Precedence in each stage: the front-end applies `eco make` flags **over** env **over** `eco-config.json` **over** the build mode's defaults (dev or optimized; see `--optimize` in §1), each layer changing only the settings it names; the runtime applies env **over** the `ECO_HEAP_CONFIG` file **over** the struct defaults. Environment variables set on `eco` itself affect both its own compile and, through lowering, the code it generates; heap variables affect only the process whose heap they configure (the compiler, or the compiled program when you run it).
 
 ## Gotchas
 
@@ -26,7 +26,8 @@ These are the places where a setting does not do what its name suggests. Each is
 
 - **Most compiler settings are set only in `eco-config.json`.** The front end reads a small set of `ECO_*` variables (§2): the common settings, which `eco make` flags set too, and the `ECO_REPORT_*` / `ECO_VALIDATE_*` diagnostics. A variable it no longer reads prints a warning naming its replacement (plans/native-options-tidy-up.md).
 - **Backend boolean env values are not parsed uniformly.** The front end's switches all take `1|true|yes|on` and `0|false|no|off` and warn on anything else; backend switches use five rules (`presence`, `0 = off`, `1 = on`, …). For example `ECO_FCA_SCAN=0` turns the scan **on** (any value enables it). Check the Values column.
-- **`eco make --debug`, `--optimize` and `--sourcemaps` affect only JS/HTML output.** The MLIR and native paths ignore them.
+- **`--debug` means different things for JS and native output.** For JS/HTML it is Elm's time-travelling debugger, and `--optimize --debug` is an error. For MLIR and native output, `--optimize` selects optimized mode, which refuses `Debug.*`, and `--debug` next to it allows them. `--sourcemaps` affects only JS.
+- **A dev-mode native build has its own cache folder** (`eco-stuff/<ver>/dev`, or `eco-stuff/<ver>/<builddir>/dev`), so `--builddir dev` is refused and wiping only `eco-stuff/<ver>/*.dat` leaves the dev state behind.
 - **The unified `eco` binary reaches only three backend options**: the optimization level, the partition count and the parallel-optimization tier (`native.*` in `eco-config.json`, `--opt-level`/`-O`, `--split-codegen`, `--parallel-opt`). `--gc-sections` and the IR dumps exist only in `eco-boot-native`.
 - **`ECO_HEAP_CONFIG` is a file path, not inline JSON.** An unknown key or an out-of-range value aborts heap initialization.
 - **Only 10 of the 88 heap keys have an env override** (`ECO_GC_*`, `ECO_NURSERY_*`, `ECO_TENURE_*`); the rest need a JSON file.
@@ -80,13 +81,13 @@ Flag syntax, from `compiler/src/Terminal/Terminal/Chomp.elm:404-442`: a value fl
 | Name | Values / default | Effect | Source |
 |---|---|---|---|
 | `--output` | path; no default (without it: `index.html` for 1 main, `elm.js` for several, nothing for 0) | Format comes from the extension (`Make.parseOutput`). `.html` gives Html, `.js` gives JS, `.mlir` gives MLIR. `/dev/null`, `NUL` or `<\|null` typecheck only. Any other non-empty name (including `.o`, `.so`, `.node`) gives a native target through `Eco.NativeDriver.lowerAndLink` | compiler/src/Terminal/Main.elm:253; compiler/src/Terminal/Make.elm:707 |
-| `--debug` | on/off; off | JS/HTML only: time-travel debugger mode. An error if combined with `--optimize`. MLIR and native outputs ignore it | compiler/src/Terminal/Main.elm:240; compiler/src/Terminal/Make.elm:489 |
-| `--optimize` | on/off; off | JS/HTML only: Prod mode. MLIR and native outputs ignore it (they never read `desiredMode`) | compiler/src/Terminal/Main.elm:246 |
+| `--debug` | on/off; off | JS/HTML: time-travel debugger mode, an error with `--optimize`. MLIR and native: with `--optimize`, allows `Debug.*` in an optimized build; alone, the same as no flag (dev mode) | compiler/src/Terminal/Main.elm; compiler/src/Terminal/Make.elm (`getMode`, `checkOptimizeAndDebug`) |
+| `--optimize` | on/off; off | JS/HTML: Prod mode. MLIR and native: optimized mode (settings start from `Config.default`, cache in the build dir itself), and the project's `Debug.*` uses are an error (DEBUG REMNANTS) unless `--debug` is given too. Without it, MLIR and native builds are in dev mode (settings start from `Config.devDefaults`, cache in the `dev` folder) | compiler/src/Terminal/Main.elm; compiler/src/Terminal/Make.elm (`settingsMode`, `modeDefaults`, `modeBuildDir`) |
 | `--sourcemaps` | on/off; off | JS/HTML only: source maps. It reaches the MLIR writers but they ignore it (`_`) | compiler/src/Terminal/Main.elm:251; compiler/src/Builder/Generate.elm:2213 |
 | `--report` | only `json` | Emits diagnostics as JSON | compiler/src/Terminal/Main.elm:261; compiler/src/Terminal/Make.elm:678 |
 | `--docs` | path ending `.json` | Writes the package docs JSON | compiler/src/Terminal/Main.elm:268; compiler/src/Terminal/Make.elm:742 |
 | `--Xpackage-errors` | on/off; off | Shows full errors when a dependency package fails to compile (experimental) | compiler/src/Terminal/Main.elm:275 |
-| `--builddir` | a plain dir name (no `/` or `\`) | Puts artifacts under `eco-stuff/<ver>/<builddir>/` so builds can run in parallel | compiler/src/Terminal/Main.elm:279; compiler/src/Terminal/Make.elm:766 |
+| `--builddir` | a plain dir name (no `/` or `\`), not `dev` | Puts artifacts under `eco-stuff/<ver>/<builddir>/` so builds can run in parallel (a dev-mode native build uses `<builddir>/dev/`) | compiler/src/Terminal/Main.elm:279; compiler/src/Terminal/Make.elm:766 |
 | `--kernel-package` | `author/project` | Gives the application kernel-code privileges under that package name (e.g. `eco/compiler`) | compiler/src/Terminal/Main.elm:286; compiler/src/Terminal/Make.elm:816 |
 | `--local-package` | `author/project=path` | Resolves that dependency from a local directory. Without it, `eco/kernel` falls back to `dirname(exe)/../share/eco/kernel/eco-kernel-cpp` if that exists | compiler/src/Terminal/Main.elm:291; compiler/src/Builder/Stuff.elm:346 |
 | `--text-mlir` | on/off; off (binary bytecode) | Writes MLIR as text instead of bytecode, for both `.mlir` and the temporary native `.mlir` | compiler/src/Terminal/Main.elm:296; compiler/src/Terminal/Make.elm:334 |
@@ -498,7 +499,7 @@ The unit tests ignore `ECO_HEAP_CONFIG` for the old generation; see the GC secti
 | env `AOT_E2E_JOBS` | integer > 0 | Overrides `--jobs` (the environment wins over the flag) | `test/aot_e2e_main.cpp:539` |
 | env `ECO_AOT_EXTRA_FLAGS` | whitespace-split string | Extra arguments added to every `eco-boot-native` call, for example `--parallel-opt=dev` | `test/aot_e2e_main.cpp:392` |
 
-The runner runs the frontend as `node --stack-size=65536 … make --optimize` with `NODE_OPTIONS=--max-old-space-size=12000` (`test/aot_e2e_main.cpp:364-377`).
+The runner runs the frontend as `node --stack-size=65536 … make --optimize --debug` (optimized mode; the test programs print through `Debug.log`) with `NODE_OPTIONS=--max-old-space-size=12000` (`test/aot_e2e_main.cpp:364-377`).
 
 #### `mlir-equivalence` (Stage 2 JS vs Stage 6 native compiler byte-identical MLIR): `test/mlir_equivalence_main.cpp`
 

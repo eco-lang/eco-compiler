@@ -19,8 +19,8 @@ The available commands are `init`, `make`, `install`, `uninstall`, `bump` and
 `diff`. Two further slots in the command list are `Terminal.Terminal.disabled`,
 so they are neither listed nor runnable.
 
-Some help text is worded as for the Elm compiler: the `diff` example runs
-`elm diff`, and the closing message points to the Elm Slack.
+Some help text is worded as for the Elm compiler: the closing message points
+to the Elm Slack.
 
 
 # Program Entry
@@ -191,7 +191,7 @@ make =
     let
         details : String
         details =
-            "The `make` command compiles Elm code into JS or HTML:"
+            "The `make` command compiles Elm code into JS, HTML, MLIR or a native executable:"
 
         example : D.Doc
         example =
@@ -200,6 +200,13 @@ make =
                 , D.green (D.fromChars "eco make src/Main.elm") |> D.indent 4
                 , reflow
                     "This tries to compile an Elm file named src/Main.elm, generating an index.html file if possible."
+                , D.green (D.fromChars "eco make src/Main.elm --output=app") |> D.indent 4
+                , reflow
+                    ("This builds a native executable in dev mode, which compiles fastest. Add --optimize for "
+                        ++ "optimized mode, which builds the fastest program and refuses uses of `Debug`; "
+                        ++ "add --debug next to --optimize to allow them. Settings given in eco-config.json, "
+                        ++ "ECO_* variables or flags override the defaults of either mode."
+                    )
                 ]
 
         makeFlags : Terminal.Flags
@@ -207,14 +214,17 @@ make =
             Terminal.flags
                 |> Terminal.more
                     (Terminal.onOff "debug"
-                        ("Turn on the time-travelling debugger. It allows you to rewind and replay events. "
-                            ++ "The events can be imported/exported into a file, which makes for very precise bug reports!"
+                        ("JavaScript: turn on the time-travelling debugger. It allows you to rewind and replay events. "
+                            ++ "The events can be imported/exported into a file, which makes for very precise bug reports! "
+                            ++ "Native and MLIR output: with --optimize, allow uses of `Debug` in an optimized build."
                         )
                     )
                 |> Terminal.more
                     (Terminal.onOff "optimize"
                         ("Turn on optimizations to make code smaller and faster. For example, the compiler renames "
-                            ++ "record fields to be as short as possible and unboxes values to reduce allocation."
+                            ++ "record fields to be as short as possible and unboxes values to reduce allocation. "
+                            ++ "Native and MLIR output: build in optimized mode instead of dev mode, and refuse uses of `Debug` "
+                            ++ "unless --debug is also given."
                         )
                     )
                 |> Terminal.more (Terminal.onOff "sourcemaps" "Add source maps to resulting JavaScript code.")
@@ -248,7 +258,8 @@ make =
                     (Terminal.flag "builddir"
                         Make.buildDir
                         ("Specify a subdirectory under eco-stuff/<version>/ for build artifacts. "
-                            ++ "Enables parallel builds with different builddirs to avoid cache conflicts."
+                            ++ "Enables parallel builds with different builddirs to avoid cache conflicts. "
+                            ++ "Dev-mode native builds keep theirs in its dev/ folder, so the name dev is reserved."
                         )
                     )
                 |> Terminal.more
@@ -550,7 +561,7 @@ diff =
             stack
                 [ reflow
                     "For example, to see what changed in the HTML package between versions 1.0.0 and 2.0.0, you can say:"
-                , D.fromChars "elm diff elm/html 1.0.0 2.0.0" |> D.green |> D.indent 4
+                , D.fromChars "eco diff elm/html 1.0.0 2.0.0" |> D.green |> D.indent 4
                 , reflow
                     "Sometimes a MAJOR change is not actually very big, so this can help you plan your upgrade timelines."
                 ]

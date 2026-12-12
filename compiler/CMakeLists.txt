@@ -260,6 +260,7 @@ add_custom_target(eco-system-docs ALL DEPENDS ${ECO_SYSTEM_DIR}/docs.json)
 # The example programs (examples/system, plans/eco-system-library.md Phase 9.3), the compute
 # benchmarks (examples/benchmarks) and the embedding example's Elm program (examples/cpp-ports), each
 # its own project, are compiled, not run, by `full`, so an API change that breaks them is caught.
+# They are built in optimized mode, as every standard build is (plans/dev-and-optimized-modes.md).
 # (run-node-addon-tests also builds and runs the embedding example.) Output goes to the build tree;
 # the examples' own eco-stuff/ caches are git-ignored.
 file(GLOB _eco_system_examples CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/examples/system/src/*.elm)
@@ -269,6 +270,7 @@ foreach(_ex ${_eco_system_examples})
     list(APPEND _eco_system_example_cmds
         COMMAND ${CMAKE_COMMAND} -E env GUIDA_JS_PATH=${BUILD_XHR_DIR}/bin/guida.js
             ${NODE_EXECUTABLE} ${COMPILER_DIR}/bin/index.js make src/${_name}.elm
+            --optimize
             --local-package eco/system=${ECO_SYSTEM_DIR}
             --output=${CMAKE_BINARY_DIR}/eco-system-examples/${_name}.mlir)
 endforeach()
@@ -276,12 +278,14 @@ list(APPEND _eco_system_example_cmds
     COMMAND ${CMAKE_COMMAND} -E chdir ${CMAKE_SOURCE_DIR}/examples/benchmarks
         ${CMAKE_COMMAND} -E env GUIDA_JS_PATH=${BUILD_XHR_DIR}/bin/guida.js
         ${NODE_EXECUTABLE} ${COMPILER_DIR}/bin/index.js make src/Bench.elm
+        --optimize
         --local-package eco/system=${ECO_SYSTEM_DIR}
         --local-package eco/experimental=${ECO_EXPERIMENTAL_DIR}
         --output=${CMAKE_BINARY_DIR}/eco-system-examples/Bench.mlir
     COMMAND ${CMAKE_COMMAND} -E chdir ${CMAKE_SOURCE_DIR}/examples/cpp-ports
         ${CMAKE_COMMAND} -E env GUIDA_JS_PATH=${BUILD_XHR_DIR}/bin/guida.js
         ${NODE_EXECUTABLE} ${COMPILER_DIR}/bin/index.js make src/Upcase.elm
+        --optimize
         --output=${CMAKE_BINARY_DIR}/eco-system-examples/Upcase.mlir)
 add_custom_target(eco-system-examples
     ${_eco_system_example_cmds}

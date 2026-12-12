@@ -3,8 +3,8 @@
 //   elm         the official Elm compiler's JavaScript (elm/ElmBench.elm), run under node
 //   eco-js      eco's JavaScript backend (src/Bench.elm), run under node
 //
-// Both JavaScript builds use --optimize. eco's native backend ignores it, so the native build
-// does not pass it.
+// Every build uses --optimize: for the native build it selects optimized mode rather than dev mode,
+// which compiles faster but builds a slower program.
 //   eco-native  eco's native backend (src/Bench.elm)
 //
 // Needs `eco`, `elm` (0.19.1) and `node` on the PATH; set ECO or ELM to use other binaries.
@@ -145,7 +145,7 @@ const elmJs = path.join(build, "elm-bench.js");
 if (opts.build) {
   fs.mkdirSync(build, { recursive: true });
   console.log("building eco native ...");
-  run(ECO, ["make", "src/Bench.elm", `--output=${nativeBin}`], dir, "eco make (native)");
+  run(ECO, ["make", "src/Bench.elm", "--optimize", `--output=${nativeBin}`], dir, "eco make (native)");
   if (!opts.skipJs) {
     console.log("building eco JavaScript ...");
     run(ECO, ["make", "src/Bench.elm", "--optimize", `--output=${ecoJs}`], dir, "eco make (JavaScript)");

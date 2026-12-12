@@ -10,7 +10,7 @@ ulimit -c 0
 rm -rf "$OUT"; mkdir -p "$OUT/proj"
 cp -R "$ROOT/benchmarks/ports/elm.json" "$ROOT/benchmarks/ports/src" "$OUT/proj/"
 ( cd "$OUT/proj" && { ulimit -s unlimited 2>/dev/null || true; } \
-  && node --stack-size=500000 "$ROOT/compiler/bin/index.js" make src/PortBench.elm --output="$OUT/bench.mlir" ) \
+  && node --stack-size=500000 "$ROOT/compiler/bin/index.js" make src/PortBench.elm --optimize --output="$OUT/bench.mlir" ) \
   > "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; exit 1; }
 "$BUILD/runtime/src/codegen/eco-boot-native" "$OUT/bench.mlir" -o "$OUT/bench.node" >> "$OUT/build.log" 2>&1 \
   || { tail -30 "$OUT/build.log"; exit 1; }

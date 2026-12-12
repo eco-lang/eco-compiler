@@ -522,6 +522,12 @@ inline void ensureMlirDirExists(const std::string& testDir) {
     std::filesystem::create_directories(mlirDir);
 }
 
+// The build mode of every E2E compile: optimized mode, with Debug allowed, since the test
+// programs print through Debug.log. The suites test the compiler as standard builds use it, so a
+// change to dev mode's defaults cannot change what they compile (plans/dev-and-optimized-modes.md,
+// phase 2). Dev mode has its own coverage.
+inline constexpr const char* kE2EModeFlags = " --optimize --debug";
+
 inline CompileResult compileElmToMlir(const std::string& testDir, const std::string& elmPath, const std::string& buildDir = "", const std::string& extraFlags = "") {
     CompileResult result;
     result.elmPath = elmPath;
@@ -541,7 +547,7 @@ inline CompileResult compileElmToMlir(const std::string& testDir, const std::str
     // Big stack (NodeBigStack.hpp): the Stage-1 JS compiler recurses deeply on very wide
     // programs and otherwise overflows, writing a truncated .mlir while still exiting 0.
     std::string compileCmd = "cd \"" + testDir + "\" && " + getGuidaEnv() + "sh -c '" + kNodeBigStackScript + "' sh \"" + guidaPath +
-                             "\" make \"" + elmPath + "\" --output=\"" + result.mlirPath + "\"" + textMlirFlag;
+                             "\" make \"" + elmPath + "\" --output=\"" + result.mlirPath + "\"" + kE2EModeFlags + textMlirFlag;
     if (!buildDir.empty()) {
         compileCmd += " --builddir=\"" + buildDir + "\"";
     }
@@ -592,7 +598,7 @@ inline std::string runCompileErrorTest(const std::string& testDir, const std::st
     }
     const std::string out = testDir + "/eco-stuff/mlir/" + buildDir + ".compile-error.mlir";
     std::string cmd = "cd \"" + testDir + "\" && " + getGuidaEnv() + "sh -c '" + kNodeBigStackScript + "' sh \"" + getGuidaPath() +
-                      "\" make \"" + elmPath + "\" --output=\"" + out + "\" --builddir=\"" + buildDir + "\"" + extraFlags;
+                      "\" make \"" + elmPath + "\" --output=\"" + out + "\" --builddir=\"" + buildDir + "\"" + kE2EModeFlags + extraFlags;
     auto [exitCode, output] = executeCommand(cmd);
     const bool produced = std::filesystem::exists(out);
     std::filesystem::remove(out);

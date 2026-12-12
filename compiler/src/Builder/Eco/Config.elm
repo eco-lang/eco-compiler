@@ -9,8 +9,10 @@ them into one `EcoConfig`. `Compiler.Config` owns that type: what each setting
 means, its default, and which settings put a token in the `Config.hash` cache
 key.
 
-The settings come from three places, applied in this order, each overriding
-what the one before gave. The first is a JSON file, `eco-config.json` in the
+The settings start from the build mode's defaults, `Config.default` for an
+optimized build and `Config.devDefaults` for a dev build (see `Terminal.Make`),
+and then come from three places, applied in this order, each overriding only
+the settings it names. The first is a JSON file, `eco-config.json` in the
 project root or a file named with `--config`, which can set every setting.
 Values read from the file go through `Config.clamp`, which brings out-of-range
 values back within bounds, and a warning is printed for each value it changed.
@@ -41,12 +43,15 @@ import Utils.Main as Utils
 import Utils.Task.Extra as Task
 
 
-{-| Returns the configuration for a project rooted at `root`: the settings read from
-a configuration file, with the environment's settings applied on top, and the
-command line's on top of those.
+{-| Returns the configuration for a project rooted at `root`, built in four
+layers, each overriding only the settings it names: `modeDefaults`, the build
+mode's defaults (`Config.default` for optimized mode, `Config.devDefaults` for
+dev mode); the settings read from a configuration file; the environment's
+settings; and the command line's.
 
 The file is `source.configPath` when given, and `root/eco-config.json`
-otherwise. If the default file does not exist, the built-in `Config.default` is
+otherwise. A key the file leaves out keeps `modeDefaults`' value
+(`Config.decoderWith`). If the default file does not exist, `modeDefaults` is
 used without comment, but a missing explicit file fails with
 `Exit.MakeConfigNotFound`. A file that cannot be read fails with
 `Exit.MakeFileIO`, and one that cannot be decoded with `Exit.MakeBadConfig`. A
@@ -54,19 +59,19 @@ decoded file has its out-of-range values clamped, with a warning on stderr for
 each. The environment's warnings are those the module docstring describes.
 
 -}
-load : Source -> FilePath -> Task Exit.Make EcoConfig
-load source root =
-    loadBase source.configPath root
+load : EcoConfig -> Source -> FilePath -> Task Exit.Make EcoConfig
+load modeDefaults source root =
+    loadBase modeDefaults source.configPath root
         |> Task.andThen applyEnvOverrides
         |> Task.map (\cfg -> List.foldl (\set c -> set c) cfg source.commandLine)
 
 
-{-| Returns the configuration read from the file `load` describes, or
-`Config.default` when the default file does not exist, before any environment
-override.
+{-| Returns the configuration read from the file `load` describes, its omitted
+keys filled from `modeDefaults`, or `modeDefaults` when the default file does
+not exist, before any environment override.
 -}
-loadBase : Maybe FilePath -> FilePath -> Task Exit.Make EcoConfig
-loadBase maybeExplicit root =
+loadBase : EcoConfig -> Maybe FilePath -> FilePath -> Task Exit.Make EcoConfig
+loadBase modeDefaults maybeExplicit root =
     let
         path : FilePath
         path =
@@ -81,13 +86,13 @@ loadBase maybeExplicit root =
                             Task.throw (Exit.MakeConfigNotFound explicitPath)
 
                         Nothing ->
-                            Task.succeed Config.default
+                            Task.succeed modeDefaults
 
                 else
                     (File.readUtf8OrError path |> Task.mapError Exit.MakeFileIO)
                         |> Task.andThen
                             (\contents ->
-                                case D.fromByteString Config.decoder contents of
+                                case D.fromByteString (Config.decoderWith modeDefaults) contents of
                                     Ok cfg ->
                                         finishWithWarnings cfg
 

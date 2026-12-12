@@ -347,7 +347,10 @@ ProcResult compile_to_mlir(const TestCase& tc, const std::string& mlir_out) {
         "sh", "-c", kNodeBigStackScript, "sh",
         ECO_BOOT_2_RUNNER,
         "make",
+        // Optimized mode, with Debug allowed: the test programs print through Debug.log
+        // (plans/dev-and-optimized-modes.md).
         "--optimize",
+        "--debug",
         std::string("--builddir=") + builddir,
         "--kernel-package", "eco/compiler",
         local_package,
