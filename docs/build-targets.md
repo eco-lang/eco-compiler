@@ -44,12 +44,26 @@ Defined when `ECO_JVM_BACKEND` is on (the default on Linux); none is in ALL. See
 | Target | Purpose |
 |---|---|
 | `jvm-jdk` | Fetch the pinned JDK 27 (`deps/versions.env` `JDK_*`) into `build/toolchain/jdk/`, or use `ECO_JDK_HOME` |
-| `jvm-runtime` | Build `build/jvm/eco-runtime.jar` (Java runtime and elm/core kernel) |
+| `jvm-runtime` | Build `build/jvm/eco-runtime.jar` (Java runtime and every kernel; stored, uncompressed) |
 | `jvm-selftest` | Compile and run the Java self-tests in `jvm/test/` |
 | `eco-jvmc` | The eco-dialect to JVM lowering tool |
 | `jvm-classfile-test` | C++ class-file and jar writer tests, run against the JDK |
 | `jvm-lowering-test` | Lower and run the fixtures in `test/jvm/lowering/` |
-| `jvm-e2e` | JVM E2E gate G1 of `test/jvm/manifest.tsv` (`TEST_FILTER=` to filter; not on Windows) |
+| `jvm-e2e` | JVM E2E gate G1 of `test/jvm/manifest.tsv`, 961 tests (`TEST_FILTER=` to filter; not on Windows) |
+| `jvm-e2e-full` | JVM E2E tier `e2e`, 1,919 tests (`TEST_FILTER=`; not on Windows) |
+| `jvm-e2e-stress` | JVM E2E tier `stress`, `stress-elm` with `-n 10 -m 50`, seed 1 |
+| `jvm-e2e-compile` | Compile tiers `e2e` and `stress` for the JVM, only what is stale |
+| `jvm-fixtures` | The `run` rows of `test/jvm/fixtures-manifest.tsv` (`.mlir` fixtures on the JVM) |
+| `run-jar-output-tests` | `eco make --output=x.jar` tests with the JavaScript-hosted compiler (`test/scripts/jar-output.test.js`) |
+| `run-eco-jar-output-tests` / `run-eco-quick-jar-output-tests` | The same with the native `eco` / `eco-quick` (`test/scripts/check-eco-jar-output.sh`) |
+| `eco-compiler-jvm-mlir` | JVM bootstrap J1a: the JS-hosted compiler compiles the compiler under the JVM profile (M1) |
+| `eco-compiler-jar` | JVM bootstrap J1b: `eco-jvmc` lowers M1 to the compiler's jar |
+| `jvm-bootstrap-smoke` | The jar and the JS-hosted compiler compile `test/jvm/bootstrap-smoke.tsv`; outputs must be byte-identical |
+| `eco-compiler-jvm-stage2` | JVM bootstrap J2: the jar compiles the compiler (M2) and it is lowered again |
+| `jvm-bootstrap` | M1 == M2 and the jars are identical |
+
+`full` runs `run-jar-output-tests` and `jvm-e2e-full` only when configured
+with `-DECO_FULL_JVM=ON` (default OFF).
 
 ## Bootstrap chain
 

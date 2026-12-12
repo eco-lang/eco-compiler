@@ -20,6 +20,7 @@ The host is test/support/DirectHarness.hpp (`directNoCfiOut` -> `directNoCfiIn`)
 
 -- DIVERGENCE: Elm 0.19.1 rejects Bytes port payloads; there is no host-side builder on the JS backend
 -- SKIP-AOT: the thunk is part of the JIT harness only
+-- SKIP-JVM: tests the native stack walk past a frame without unwind information (HEAP_096)
 -- ENV: ECO_TEST_DIRECT_COLLECT=3
 -- CHECK: PortDirectBuildNoCfiTest got: ("none",True,Empty)
 -- CHECK: PortDirectBuildNoCfiTest got: ("small",True,Small 5)

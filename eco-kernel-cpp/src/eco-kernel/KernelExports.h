@@ -191,6 +191,12 @@ HPtr Eco_Kernel_NativeDriver_lowerAndLink(int64_t optLevel, int64_t splitCodegen
 /// value `bytes` instead of a file, and no root module name is passed.
 HPtr Eco_Kernel_NativeDriver_lowerAndLinkBytes(HPtr bytes, HPtr outputPath);
 
+/// Returns a Task that lowers the MLIR file at `mlirPath` to a self-contained runnable jar at `jarPath` through
+/// `eco_jvm_lower_to_jar` (linked from outside this package, with a stand-in returning -1 like the native driver's)
+/// and succeeds with Unit; `rootModule` is not used. It fails with a plain String naming the function and carrying the
+/// driver's message.
+HPtr Eco_Kernel_NativeDriver_lowerToJar(HPtr mlirPath, HPtr jarPath, HPtr rootModule);
+
 } // extern "C"
 
 #endif // ECO_KERNEL_EXPORTS_H

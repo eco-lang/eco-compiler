@@ -5,15 +5,22 @@
 // (class, method name, descriptor) before any body is lowered, and calls
 // resolve only through this map, so every signature has one derivation.
 //
-//   * Kernel declarations (is_kernel) bind mechanically:
-//     Elm_Kernel_<Module>_<name> -> eco/kernel/elm/<Module>.<name>, descriptor
-//     from the declaration's MLIR function type (KERN_006).
+//   * Kernel declarations (is_kernel) bind mechanically through one table
+//     (kernelBindingRules, E1): Elm_Kernel_<Module>_<name> ->
+//     eco/kernel/elm/<Module>.<name>, Eco_Kernel_<Module>_<name> ->
+//     eco/kernel/eco/<Module>.<name>, Eco_System_registerManager_<Home> ->
+//     eco/kernel/eco/Managers.registerManager_<Home>; a name that is a Java
+//     reserved word gets `_` appended (MVar.new_); descriptor from the
+//     declaration's MLIR function type (KERN_006).
 //   * Defined functions are partitioned in module order into classes
 //     <pkg>P0, P1, ... of bounded estimated constant-pool use and method count.
 //   * A function whose parameters take more than 255 JVM slots is "wide": its
 //     descriptor is (Object[]) -> R, every argument boxed (D4 heap form).
 //   * An eco.caf_memo thunk memoises its value in a private static field
 //     beside it (CGEN_068).
+//   * Any other eco.global (hand-written fixtures) is a public static Object
+//     field of the class <pkg>G, null at start as natively every global is 0
+//     (EcoToLLVMGlobals.cpp); an `initializer` is ignored, as natively.
 //   * A closure target (named by eco.papCreate / eco.papCreateGroup) gets a
 //     generic entry `<method>~entry` of type (Object[]) -> Object (D5); for a
 //     kernel target the entry lives in the class <pkg>K. As natively
@@ -49,7 +56,7 @@ namespace eco::jvm {
  */
 struct FuncSym {
     std::string name;               // MLIR symbol.
-    bool kernel = false;            // An is_kernel declaration bound to eco/kernel/elm.
+    bool kernel = false;            // An is_kernel declaration, bound by kernelBindingRules.
     std::string owner;              // Internal name of the class holding the method.
     std::string method;             // JVM method name.
     std::string desc;               // JVM method descriptor.
@@ -78,6 +85,9 @@ struct SymbolMap {
     std::unordered_map<std::string, size_t> index;    // Symbol -> position in funcs.
     std::vector<std::string> classes;                 // Program classes in order (P0, P1, ...).
     std::map<std::string, std::vector<size_t>> members; // Class -> defined functions in it.
+    std::map<std::string, std::string> globals;       // Non-CAF eco.global -> static field in globals_class.
+    std::vector<std::string> global_order;            // Their symbols, in module order.
+    std::string globals_class;                        // Class holding them (<pkg>G).
     std::vector<std::string> kernel_entries;          // Kernel symbols needing a generic entry.
     std::string kernel_entry_class;                   // Class holding kernel entries.
 
@@ -96,6 +106,28 @@ struct PartitionOptions {
 
 // Escapes an MLIR symbol into a valid, injective JVM method name.
 std::string sanitizeMethodName(llvm::StringRef symbol);
+
+/**
+ * One row of the kernel binding table: an is_kernel symbol starting with `prefix` binds either to
+ * class `package` + <Module> and method <name> (the rest of the symbol split at its first `_`), or,
+ * when `fixed_class` is set, to class `fixed_class` and method `method_prefix` + the rest.
+ */
+struct KernelBindingRule {
+    std::string prefix;
+    std::string package;
+    std::string fixed_class;
+    std::string method_prefix;
+};
+
+// The table, in match order (test/scripts/jvm-check-kernel-abi.sh carries a copy).
+const std::vector<KernelBindingRule> &kernelBindingRules();
+
+// Whether `name` is a Java reserved keyword, `_` or one of the literals true, false, null (JLS 3.9).
+bool isJavaReservedWord(llvm::StringRef name);
+
+// Binds kernel `symbol`: sets `owner` (internal class name) and `method`, or returns an error. A
+// function name that is a Java reserved word gets `_` appended (Eco_Kernel_MVar_new -> MVar.new_).
+std::string bindKernel(llvm::StringRef symbol, std::string &owner, std::string &method);
 
 // Builds the map: binds kernels, partitions the defined functions, marks CAF thunks and
 // closure targets. Appends one message per problem to `errors` (an unavailable kernel, an

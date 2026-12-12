@@ -10,6 +10,7 @@ skip JavaScript.
 -}
 
 -- SKIP-JS: the JavaScript hash gives other numbers
+-- SKIP-JVM: the values line pins hashes of the native default representation (tagged unions, nullable Maybe), which the JVM profile turns off
 -- CHECK: ints: [1766246582,3422327743,2079506285,683080085,948621581,2379943564]
 -- CHECK: floats: [1251439042,1251439042,593676089,2902364805,2409162822]
 -- CHECK: chars: [2277228005,583401031,2642981514]

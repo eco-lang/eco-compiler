@@ -2,6 +2,8 @@
 
 Elm's kernel functions are implemented in `elm-kernel-cpp/`, a C++ library that takes the place of the JavaScript files behind the published Elm packages: core, json, bytes, parser, regex, time, url, http and virtual-dom, with file and browser present but mostly asserting, because they need a browser to host them. Each kernel function becomes a C-linkage function, such as `Elm_Kernel_List_cons`, that takes the arguments its JavaScript original takes and returns the same shape of result, so the unmodified Elm packages run on it. The library decides only what each kernel means. The runtime decides how strings, lists and bytes are stored, and the compiler decides how each kernel is called. What is left to the C++ is a set of obligations that no type checker sees: keep every heap pointer it holds registered with the collector while anything can allocate, call Elm functions only through the runtime's generic entry, and do a task's IO only when the scheduler runs the task. Where the compiler relies on a claim about which functions a kernel can call, or on a real type given to a kernel, the files that support the claim are pinned by hash, and the build fails when one of them changes until someone checks the claim again.
 
+The JVM backend has a Java port of every one of these packages in `jvm/kernel/src/eco/kernel/elm/`, which follows the C++ function by function rather than the JavaScript, and where the JDK differs carries its own code: a port of the SRELL regex engine, the JSON number rules, the float text, the libcurl behaviour of the HTTP client ([jvm-backend.md](../backend/jvm-backend.md), JVM_KERN_002, JVM_KERN_003, JVM_IO_009). A change to a C++ kernel's observable behaviour therefore has a Java twin to change with it.
+
 ## The packages stay stock
 
 The contract a kernel keeps is the one its JavaScript original defines: the same arity, the same argument values and a result of the shape the Elm wrapper expects. The same `Json/Decode.elm`, `Http.elm` and `Html.elm` therefore compile to JavaScript and to native code without a line changed. The packages belong to the Elm project, and forking them for native code would mean Eco-specific packages for every program and two copies of each package that drift apart. Holding the C++ to the JavaScript behavior keeps one set of Elm sources for both targets.
@@ -125,7 +127,7 @@ A change fits when it keeps the JavaScript contract, leaves representation to th
 
 ## References
 
-Parent: [kernels.md](kernels.md). Related: [garbage-collector.md](../runtime/garbage-collector.md), [scheduler-and-services.md](../runtime/scheduler-and-services.md), [lambda-set-specialization.md](../compiler/lambda-set-specialization.md), [system-libraries.md](system-libraries.md).
+Parent: [kernels.md](kernels.md). Related: [garbage-collector.md](../runtime/garbage-collector.md), [scheduler-and-services.md](../runtime/scheduler-and-services.md), [lambda-set-specialization.md](../compiler/lambda-set-specialization.md), [system-libraries.md](system-libraries.md), [jvm-backend.md](../backend/jvm-backend.md) for the Java ports.
 
 Code:
 

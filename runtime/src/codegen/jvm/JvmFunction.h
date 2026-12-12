@@ -25,9 +25,13 @@
 //     use in the same block is emitted at that use ("sunk"): it is pure, its
 //     container is an SSA value whose local is not written again before the
 //     use, and the use runs once, so evaluating it later is unobservable;
-//   * region ops (eco.case, scf.while, scf.if) are lowered in place with
-//     labels; their terminators (eco.yield, scf.condition, scf.yield) store
-//     into the locals of the values they define and branch.
+//   * region ops (eco.case, scf.while, scf.for, scf.if, eco.joinpoint) are
+//     lowered in place with labels; their terminators (eco.yield,
+//     scf.condition, scf.yield) store into the locals of the values they
+//     define and branch. eco.jump stores its operands into the joinpoint
+//     body's arguments (a parallel move) and branches to the body; eco.return
+//     directly in a joinpoint region branches past the joinpoint, as the
+//     native lowering does (EcoToLLVMControlFlow.cpp).
 //
 // The op groups live in JvmOpsScalar.cpp (constants, arithmetic, comparisons),
 // JvmOpsHeap.cpp (objects, boxing, strings, lists, debug) and
@@ -51,6 +55,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -122,12 +127,28 @@ private:
     bool lowerReturn(mlir::Operation *op);
     bool lowerCase(mlir::Operation *op);
     bool lowerWhile(mlir::Operation *op);
+    bool lowerFor(mlir::Operation *op);
     bool lowerIf(mlir::Operation *op);
+    bool lowerJoinpoint(mlir::Operation *op);
+    bool lowerJump(mlir::Operation *op);
+    // Lowers a terminator that leaves its region by a jump rather than by yielding to the parent:
+    // eco.crash, eco.jump, and eco.return / func.return (a function return, or, directly in a
+    // joinpoint region, the exit of that joinpoint, as the native lowering decides). Sets `handled`
+    // false for any other terminator. (The verifier lets eco.jump and eco.return stand only in
+    // function and joinpoint regions: a case alternative must end in eco.yield.)
+    bool lowerLeavingTerminator(mlir::Operation *term, bool &handled);
     // Stores `vals` into the locals of `dests` (yield-style), checking counts and kinds.
     bool storeYield(mlir::Operation *term, mlir::ValueRange vals, mlir::ValueRange dests);
+    // As storeYield, but as one parallel move: every value is pushed before any destination is
+    // written, so a value may be one of the destinations (eco.jump, scf.for's scf.yield).
+    bool storeParallel(mlir::Operation *term, mlir::ValueRange vals, mlir::ValueRange dests);
     // Lowers a region whose single block ends in `terminator_name`; stores the terminator's
-    // operands into `dests`. A region ending in eco.crash is lowered as a crash.
+    // operands into `dests`. A region ending in a leaving terminator (lowerLeavingTerminator) is
+    // lowered as that.
     bool lowerYieldRegion(mlir::Region &region, llvm::StringRef terminator_name, mlir::ValueRange dests);
+    // Pushes the dispatch key of an int, chr or constructor eco.case (EcoToLLVMControlFlow.cpp
+    // CaseOpLowering): a long for case_kind int, else an int; sets `is_long`. False on an error.
+    bool pushCaseKey(mlir::Operation *op, llvm::StringRef kind, SsaKind sk, bool &is_long);
     // Materialises a 0/1 int from a conditional branch: emits `branch(true_label)` via the
     // callback after the operands are pushed, then stores into `dest`.
     void condToBool(mlir::Value dest, llvm::function_ref<void(Label)> branch);
@@ -156,6 +177,12 @@ private:
     llvm::DenseSet<mlir::Value> forwarded;    // Values passed on the operand stack, not a local.
     llvm::DenseSet<mlir::Operation *> sunk;   // Projections emitted at their single use.
     llvm::DenseMap<mlir::Value, unsigned> wide_params; // Wide function: argument -> index in args[].
+    struct JoinpointLabels {
+        Label body;            // The body block (jump target).
+        Label exit;            // After the joinpoint.
+        mlir::Block *block;    // The body block, whose arguments receive a jump's operands.
+    };
+    llvm::DenseMap<int64_t, JoinpointLabels> joinpoints; // eco.joinpoint id -> labels (CGEN_031: unique).
     std::string error;                        // First error; empty while none.
     u32 code_length = 0;                      // Bytecode bytes after a successful run.
 };
@@ -167,6 +194,11 @@ std::string emitClosureEntry(ClassWriter &cw, const FuncSym &f);
 // Splits UTF-8 text into pieces of at most `max` bytes of modified UTF-8, at code-point
 // boundaries (for CONSTANT_Utf8 entries; JvmOpsHeap.cpp).
 std::vector<std::string> splitUtf8(llvm::StringRef s, size_t max);
+
+// The text of an eco.string_literal value as UTF-8: the value itself when it is valid UTF-8, else the
+// string the native lowering stores for it (utf8ToUtf16's lenient decoding, U+FFFD for a stray
+// byte), or nullopt when that has an unpaired surrogate (JvmOpsHeap.cpp).
+std::optional<std::string> stringLiteralText(llvm::StringRef raw);
 
 // The profile switch that removes `op_name` from compiler output, or "" if none is known.
 std::string profileHintFor(llvm::StringRef op_name);

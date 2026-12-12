@@ -92,9 +92,20 @@ function lastLines(out) {
     return lines.slice(-5).reverse().find((l) => /error|todo|crash|exception/i.test(l)) || lines.slice(-1)[0] || '';
 }
 
+// The most telling line of an Elm compiler log: an Elm error report's title line ("-- TYPE
+// MISMATCH ---- src/X.elm"), a compiler crash ("... Error: ..."), else the first line.
+function compileErrorLine(log) {
+    const text = String(log || '');
+    let m = /^-- [A-Z][A-Z ]*[A-Z] -+[^\n]*/m.exec(text);
+    if (m) return firstLine(m[0].replace(/ -{3,} /, ' -- '));
+    m = /^[^\n]*\b(Error|error):[^\n]*/m.exec(text);
+    if (m) return firstLine(m[0]);
+    return firstLine(text);
+}
+
 // The match stage's class for a verifyPatterns diagnostic.
 function classifyMatch(diag) {
     return diag.startsWith('Unexpected pattern') ? 'unexpected-pattern' : 'missing-pattern';
 }
 
-module.exports = { classifyLower, classifyRun, classifyMatch, firstLine, cell };
+module.exports = { classifyLower, classifyRun, classifyMatch, compileErrorLine, firstLine, cell };

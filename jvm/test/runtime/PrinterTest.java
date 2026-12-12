@@ -320,6 +320,14 @@ u
 \\\\sl\\\\ash\\\\
 """;
 
+    /** A kernel value the typed printer shows as the value it wraps. */
+    private record Wrapper(Object value) implements eco.runtime.TypedWrapper {
+        @Override
+        public Object wrappedValue() {
+            return value;
+        }
+    }
+
     private static String dbg(Object label, long labelType, Object value, long valueType) {
         return DebugOutput.capture(() -> Rt.dbg(new Object[] {label, value}, new long[] {labelType, valueType}));
     }
@@ -466,6 +474,14 @@ u
                 Rt.str(Rt.debugToStringUntyped(new Object[] {i(1), c('c')})));
         t.eq("type id out of range: untyped", "(1,2)", show(t2(i(1), i(2)), 999));
         t.eq("Debug.toString sanitises", "\"�\"", show("\uDC00", 0));
+
+        // A TypedWrapper (eco/system's Hash.Hashed) prints as its value at the type of the type's one
+        // constructor field (RuntimeExports.cpp:4503-4525); untyped when there is no such field.
+        TypeTable.register(new String[] {"ecotypetable 1\ntypes 4\n0 0 0\n1 4 0 1\n2 4 1 1\n3 0 4\n"
+                + "fields 1\n1 0\nctors 2\n0 0 0 1\n0 0 1 0\nstrings 2\nHashed\nfield0\n"});
+        t.eq("TypedWrapper prints its value typed", "5", show(new Wrapper(i(5)), 1));
+        t.eq("TypedWrapper in dbg", "h: 5\n", dbg("h", 3, new Wrapper(i(5)), 1));
+        t.eq("TypedWrapper without a field type prints untyped", "\"s\"", show(new Wrapper("s"), 2));
 
         // A long list prints iteratively.
         Object longList = NIL;

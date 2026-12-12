@@ -124,6 +124,10 @@ The harness is C++ code linked into the test executable because only there can a
 
 A fixture belongs to the code it pins. When a pass or operation is deleted, its fixtures are deleted with it, except those that pin operations that remain. Keeping them under `XFAIL:` would leave files that are skipped and assert nothing. The intent of a test lives in each fixture's header comment, usually naming the rule or design it serves, rather than in a separate checklist that drifts from the files.
 
+## The fixtures on the JVM
+
+The same files also say how far the JVM backend reaches ([jvm-backend.md](../backend/jvm-backend.md)). `test/jvm/fixtures-manifest.tsv` classifies every `.mlir` file of `test/codegen`, `test/span-codegen`, `test/jvm/lowering` and `test/max` (522 files) as executable, verifier-negative, native IR shape or other, and either runs it on the JVM or gives the reason it cannot. The runner, `test/scripts/run-jvm-fixtures.js`, is a second reader of this harness: it ports `parseRunLines`, the exit-status rule of `runSubprocessTest` and the ordered matcher of `CheckPatterns.hpp`, and its self-test compares both with the C++ on every file and fails on a file without a manifest row (JVM_TEST_004). An executable fixture is lowered by `eco-jvmc` and each `-emit=jit` line runs under `java -Xverify:all`. A verifier-negative fixture must make `eco-jvmc` fail with the shared verifier's diagnostic. 235 fixtures run and pass, 198 executable (each printing what the native JIT prints) and 37 negative. The other 287 are native by construction (IR-shape checks, hand-written `llvm.*`, native layout, native flags) or need the span model the JVM leaves out. Its target is `jvm-fixtures`, outside `check` and `full`. Details: `design_docs/jvm-backend/mlir-fixtures.md`.
+
 ## Examples of changes that fit the theory
 A change fits when it adds one fixture per property, at the stage that makes the property visible, with a header that names the rule it pins.
 
@@ -158,4 +162,5 @@ Parent: [verification.md](verification.md).
 - `runtime/src/codegen/EcoSpanOps.td`, `EcoStringOps.td`, `EcoBytesOps.td`, `Passes/SpanToLLVM.cpp`: the span operations and their lowering.
 - `runtime/src/codegen/EcoBackend.cpp`: where `ECO_CAPHOIST_VALIDATE` and `ECO_GCFREE_VALIDATE` are read.
 - Fixtures to read first: `test/codegen/value_tuple2.mlir` (absence check), `test/codegen/caphoist_plan_stale_k.mlir` (forged plan, `UNSETENV`), `test/codegen/reach_basic.mlir` (option forwarding), `test/codegen/construct_record_2048_rejected.mlir` and `test/codegen/invalid_pap_arity_2048.mlir` (limit rejections), `test/span-codegen/span_read_u16_be.mlir` (round trip).
+- `test/scripts/run-jvm-fixtures.js`, `test/scripts/jvm-fixtures/`, `test/jvm/fixtures-manifest.tsv`, `design_docs/jvm-backend/mlir-fixtures.md`: the fixtures on the JVM (JVM_TEST_004).
 - `design_docs/invariants.csv`: rules the fixtures pin, among them CGEN_072 (gc-leaf), CGEN_074 (capacity hoist), CGEN_078 (list map template), CGEN_081 (reachability), HEAP_019 (object field limits), HEAP_078 (closure arity), HEAP_082 (production nursery) and SYS_008 (spawned children).

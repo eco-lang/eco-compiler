@@ -23,3 +23,10 @@ HPtr Eco_Kernel_NativeDriver_lowerAndLinkBytes(HPtr bytes, HPtr outputPath) {
             NativeDriver::lowerAndLinkBytes(bytes.toBits(), outputPath.toBits()));
     )
 }
+
+HPtr Eco_Kernel_NativeDriver_lowerToJar(HPtr mlirPath, HPtr jarPath, HPtr rootModule) {
+    ECO_KERNEL_GUARD(
+        return HPtr::fromBits(NativeDriver::lowerToJar(
+            mlirPath.toBits(), jarPath.toBits(), rootModule.toBits()));
+    )
+}

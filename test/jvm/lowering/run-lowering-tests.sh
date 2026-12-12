@@ -5,7 +5,9 @@
 #   // CHECK: <line>   the program's output (stdout and stderr together) is exactly these lines,
 #                      in order;
 #   // EXIT: <n>       its exit status (default 0);
-#   // ERROR: <text>   eco-jvmc must fail, and its stderr must contain <text> (one per line).
+#   // ERROR: <text>   eco-jvmc must fail, and its stderr must contain <text> (one per line);
+#   // MAP: <line>     the --emit-map symbol map must contain exactly this line (fields separated
+#                      by tabs).
 # Every program is lowered twice and the two jars must be byte-identical; it runs with
 # -Xverify:all.
 #
@@ -53,11 +55,16 @@ for name in "${names[@]}"; do
             done < <(sed -n 's|^// ERROR: ||p' "$src")
         fi
     else
-        if ! "$ecojvmc" "$src" -o "$jar" > "$err" 2>&1; then
+        if ! "$ecojvmc" "$src" -o "$jar" --emit-map "$out/$name.map" > "$err" 2>&1; then
             ok=0; why="lowering failed: $(head -1 "$err")"
         elif ! "$ecojvmc" "$src" -o "$jar.again" > /dev/null 2>&1 || ! cmp -s "$jar" "$jar.again"; then
             ok=0; why="lowering is not deterministic (two runs gave different jars)"
         else
+            while IFS= read -r want; do
+                if ! grep -qxF -- "$want" "$out/$name.map"; then
+                    ok=0; why="${why:+$why; }symbol map lacks: $want"
+                fi
+            done < <(sed -n 's|^// MAP: ||p' "$src")
             "$java" -Xverify:all -cp "$rtjar:$jar" eco.program.Main > "$res" 2>&1
             rc=$?
             want_rc="$(sed -n 's|^// EXIT: ||p' "$src" | head -1)"

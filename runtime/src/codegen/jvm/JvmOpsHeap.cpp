@@ -47,6 +47,79 @@ std::vector<std::string> splitUtf8(llvm::StringRef s, size_t max) {
     return out;
 }
 
+std::optional<std::string> stringLiteralText(llvm::StringRef raw) {
+    if (modifiedUtf8Length(raw).has_value()) {
+        return raw.str();
+    }
+    // Not valid UTF-8: the native lowering stores the literal as the UTF-16 units of
+    // eco::detail::utf8ToUtf16 (Passes/EcoToLLVMRuntime.cpp:1125-1170), a lenient decoder: a lead byte
+    // takes as many following bytes as it announces whatever they are, and a byte that is no lead
+    // (0x80-0xBF, 0xF8-0xFF) becomes U+FFFD. The same units are re-encoded here as UTF-8.
+    std::vector<uint32_t> cps;
+    const unsigned char *p = reinterpret_cast<const unsigned char *>(raw.data());
+    const unsigned char *end = p + raw.size();
+    while (p < end) {
+        uint32_t cp;
+        unsigned char c = *p++;
+        if ((c & 0x80) == 0) {
+            cp = c;
+        } else if ((c & 0xE0) == 0xC0) {
+            cp = (c & 0x1Fu) << 6;
+            if (p < end) cp |= (*p++ & 0x3Fu);
+        } else if ((c & 0xF0) == 0xE0) {
+            cp = (c & 0x0Fu) << 12;
+            if (p < end) cp |= (*p++ & 0x3Fu) << 6;
+            if (p < end) cp |= (*p++ & 0x3Fu);
+        } else if ((c & 0xF8) == 0xF0) {
+            cp = (c & 0x07u) << 18;
+            if (p < end) cp |= (*p++ & 0x3Fu) << 12;
+            if (p < end) cp |= (*p++ & 0x3Fu) << 6;
+            if (p < end) cp |= (*p++ & 0x3Fu);
+        } else {
+            cp = 0xFFFD;
+        }
+        cps.push_back(cp);
+    }
+    // To UTF-16 units as the native code does (a value above 0xFFFF becomes a surrogate pair, even
+    // above 0x10FFFF), then back to code points; an unpaired surrogate cannot be written as UTF-8.
+    std::vector<uint16_t> units;
+    for (uint32_t cp : cps) {
+        if (cp <= 0xFFFF) {
+            units.push_back(static_cast<uint16_t>(cp));
+        } else {
+            cp -= 0x10000;
+            units.push_back(static_cast<uint16_t>(0xD800 + (cp >> 10)));
+            units.push_back(static_cast<uint16_t>(0xDC00 + (cp & 0x3FF)));
+        }
+    }
+    std::string out;
+    for (size_t i = 0; i < units.size(); ++i) {
+        uint32_t u = units[i];
+        if (u >= 0xD800 && u <= 0xDBFF && i + 1 < units.size() && units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF) {
+            u = 0x10000 + ((u - 0xD800) << 10) + (units[i + 1] - 0xDC00);
+            ++i;
+        } else if (u >= 0xD800 && u <= 0xDFFF) {
+            return std::nullopt;
+        }
+        if (u < 0x80) {
+            out += static_cast<char>(u);
+        } else if (u < 0x800) {
+            out += static_cast<char>(0xC0 | (u >> 6));
+            out += static_cast<char>(0x80 | (u & 0x3F));
+        } else if (u < 0x10000) {
+            out += static_cast<char>(0xE0 | (u >> 12));
+            out += static_cast<char>(0x80 | ((u >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (u & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | (u >> 18));
+            out += static_cast<char>(0x80 | ((u >> 12) & 0x3F));
+            out += static_cast<char>(0x80 | ((u >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (u & 0x3F));
+        }
+    }
+    return out;
+}
+
 void FunctionLowerer::emitConstant(mlir::Operation *op) {
     llvm::StringRef n = op->getName().getStringRef();
     if (n == "eco.constant") {
@@ -69,7 +142,7 @@ void FunctionLowerer::emitConstant(mlir::Operation *op) {
         }
         callRt("nullCons", "(I)Ljava/lang/Object;");
     } else if (n == "eco.string_literal") {
-        llvm::StringRef v = op->getAttrOfType<mlir::StringAttr>("value").getValue();
+        std::string v = stringLiteralText(op->getAttrOfType<mlir::StringAttr>("value").getValue()).value_or("");
         if (v.empty()) {
             // D4: no zero-length String exists beside Empty.
             cb.getStatic(rt::Empty, "INSTANCE", "Leco/runtime/Empty;");
@@ -272,8 +345,17 @@ bool FunctionLowerer::lowerHeapOp(mlir::Operation *op, bool &handled) {
     // ----- Debug and checks -----
     if (n == "eco.dbg") {
         auto ids = op->getAttrOfType<mlir::DenseI64ArrayAttr>("arg_type_ids");
-        if (!ids) {
-            return fail(op, "eco.dbg without arg_type_ids (untyped Debug.log is not supported on the JVM)");
+        if (!ids || ids.size() != op->getNumOperands() || op->getNumOperands() == 0) {
+            // Untyped (EcoToLLVMErrorDebug.cpp DbgOpLowering, also when the ids do not match the
+            // operands): one "[eco.dbg] " line per operand, an i64 / f64 / i32 operand as
+            // eco_dbg_print_int / _float / _char print it, anything else through the untyped printer
+            // (eco_dbg_print, RuntimeExports.cpp:3798-3821). Rt.dbgUntyped prints a boxed Long,
+            // Double or ElmChar the way those print the raw value.
+            for (mlir::Value v : op->getOperands()) {
+                pushBoxed(v);
+                callRt("dbgUntyped", "(Ljava/lang/Object;)V");
+            }
+            return true;
         }
         if (ids.size() != op->getNumOperands()) {
             return fail(op, "eco.dbg with " + std::to_string(op->getNumOperands()) + " operands and " +

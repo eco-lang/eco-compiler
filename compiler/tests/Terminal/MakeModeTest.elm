@@ -19,6 +19,7 @@ What the tests establish:
     the `SettingsMode`.
   - Dev mode starts from `Config.devDefaults` and optimized mode from
     `Config.default`.
+  - Jar output is always in optimized mode, and allows `--optimize --debug`.
   - Optimized mode keeps the build dir; dev mode uses `dev` inside it, with and
     without `--builddir`; `--builddir dev` is refused.
 
@@ -106,6 +107,18 @@ suite =
                         flagRows
                 )
                 outputs
+            )
+        , describe "jar output: always optimized mode, and --optimize --debug is allowed"
+            (List.map
+                (\( debug, optimize, mode ) ->
+                    test ("jar debug=" ++ boolStr debug ++ " optimize=" ++ boolStr optimize) <|
+                        \_ ->
+                            ( Make.settingsMode (Make.parseOutput "app.jar") mode
+                            , Make.optimizeAndDebugConflict (Make.parseOutput "app.jar") mode
+                            )
+                                |> Expect.equal ( Make.OptimizedSettings, False )
+                )
+                flagRows
             )
         , test "dev mode starts from Config.devDefaults" <|
             \_ -> Make.modeDefaults Make.DevSettings |> Expect.equal Config.devDefaults

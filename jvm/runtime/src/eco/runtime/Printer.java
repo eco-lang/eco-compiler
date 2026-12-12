@@ -672,7 +672,9 @@ public final class Printer {
         int firstCtor = tt.firstCtor(typeId);
         int ctorCount = tt.ctorCount(typeId);
         if (ctorCount == 0) {
-            // A kernel type with no constructors (Bytes natively prints <N bytes>; not on the JVM yet).
+            // A kernel type with no constructors, such as Bytes: natively the typed printer prints a
+            // non-empty Bytes as <internals> and the empty one as Bytes; only the untyped printer
+            // prints <N bytes>.
             out.append("<internals>");
             return;
         }
@@ -680,6 +682,18 @@ public final class Printer {
         if (builtin == TypeTable.BUILTIN_DICT || builtin == TypeTable.BUILTIN_SET
                 || builtin == TypeTable.BUILTIN_ARRAY) {
             builtinContainer(v, typeId, builtin, depth);
+            return;
+        }
+        if (v instanceof TypedWrapper w) {
+            // eco/system's Hash.Hashed prints as its value (RuntimeExports.cpp:4503-4525): at the type
+            // of the declared type's one constructor field when there is exactly one such field, else
+            // untyped.
+            int f = ctorCount == 1 ? firstCtor : -1;
+            if (f >= 0 && f < tt.ctorTableSize() && tt.ctorFieldCount(f) == 1) {
+                typed(w.wrappedValue(), tt.fieldType(tt.ctorFirstField(f)), depth);
+            } else {
+                untyped(w.wrappedValue(), depth);
+            }
             return;
         }
         if (isConstant(v)) {

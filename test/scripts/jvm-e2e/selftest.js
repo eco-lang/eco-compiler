@@ -176,9 +176,210 @@ function classifierCases() {
     eq('cell', C.cell('a\tb\nc'), 'a b c');
 }
 
-// Every source of the gate: parse it, count directive kinds (files using each and lines).
-function corpusCensus(opts, readManifest) {
-    const tests = readManifest(opts.manifest, opts.gate);
+// Runner-level cases: manifest reading and selection, stress flags, compile-error lines, the
+// report's kernel binding and declaration scan, locks, the suites' local packages.
+function runnerCases(opts) {
+    const R = require('../run-jvm-e2e');
+    const os = require('os');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jvm-e2e-selftest-'));
+    try {
+        const v2 = path.join(tmp, 'v2.tsv');
+        fs.writeFileSync(v2, 'suite\ttest\tgate\ttier\tkind\treason\tnoncore_kernels\n' +
+            'a\tT1\tG1\te2e\trun\t\t\na\tT2\t\te2e\tcompile-error\t\t\nb\tT3\tG2\te2e\trun\t\t\n' +
+            's\tS1\t\tstress\trun\t\t\nx\tX1\t\tout\trun\tnot registered\t\n');
+        const rows = R.readManifest(v2);
+        const sel = (args) => R.selectTests(R.parseArgs([...args, '--repo-root', opts.repoRoot]), rows).map((t) => t.id);
+        eq('manifest v2 rows', rows.map((r) => [r.id, r.gate, r.tier, r.kind]),
+            [['a/T1', 'G1', 'e2e', 'run'], ['a/T2', '', 'e2e', 'compile-error'], ['b/T3', 'G2', 'e2e', 'run'],
+             ['s/S1', '', 'stress', 'run'], ['x/X1', '', 'out', 'run']]);
+        eq('default selection is gate G1', sel([]), ['a/T1']);
+        eq('--gate G2', sel(['--gate', 'G2']), ['b/T3']);
+        eq('--gate G1,G2', sel(['--gate', 'G1,G2']), ['a/T1', 'b/T3']);
+        eq('--tier e2e', sel(['--tier', 'e2e']), ['a/T1', 'a/T2', 'b/T3']);
+        eq('--tier all is e2e+stress', sel(['--tier', 'all']), ['a/T1', 'a/T2', 'b/T3', 's/S1']);
+        eq('--tier out', sel(['--tier', 'out']), ['x/X1']);
+        eq('--suite without tier: its non-out rows', sel(['--suite', 'a,s,x']), ['a/T1', 'a/T2', 's/S1']);
+        eq('--suite with --tier out', sel(['--suite', 'x', '--tier', 'out']), ['x/X1']);
+        eq('--suite and --gate intersect', sel(['--suite', 'a', '--gate', 'G1']), ['a/T1']);
+        eq('--filter narrows', sel(['--tier', 'e2e', '--filter', 'T2,T3']), ['a/T2', 'b/T3']);
+        throws('unknown suite', () => sel(['--suite', 'nope']), /unknown suite nope/);
+        throws('bad gate', () => R.parseArgs(['--gate', 'G3']), /--gate must be G1 or G2/);
+        throws('bad tier', () => R.parseArgs(['--tier', 'core']), /--tier must be/);
+        const v1 = path.join(tmp, 'v1.tsv');
+        fs.writeFileSync(v1, 'suite\ttest\tgate\treason\na\tT1\tG1\t\na\tT9\tout\tr\n');
+        eq('manifest v1: G1/G2 rows are tier e2e, others out', R.readManifest(v1).map((r) => [r.id, r.gate, r.tier]),
+            [['a/T1', 'G1', 'e2e'], ['a/T9', '', 'out']]);
+        const o1 = R.parseArgs(['--suite', 'a']), o2 = R.parseArgs(['--tier', 'e2e']), o3 = R.parseArgs(['--filter', 'X']);
+        check('--suite: per-invocation report', o1.report.startsWith(path.join(o1.out, 'runs') + path.sep));
+        check('--filter: per-invocation report', o3.report.startsWith(path.join(o3.out, 'runs') + path.sep));
+        eq('whole tier: the shared report', o2.report, path.join(o2.out, 'report.tsv'));
+        check('gate run: per-invocation report', R.parseArgs(['--gate', 'G2']).report.includes(path.sep + 'runs' + path.sep));
+        check('run directories differ per invocation (pid)', o1.runDir.endsWith('-' + process.pid));
+        eq('--report wins', R.parseArgs(['--suite', 'a', '--report', '/x/r.tsv']).report, '/x/r.tsv');
+        eq('stress flags record (StressFlags::toJson)', R.stressFlagsJson({ n: 10, m: 50, seed: 1, timeout: 5, verbose: 0 }, 1234),
+            '{"maxSize":50,"numLoops":10,"seed":1,"startMs":1234,"timeoutMs":5000,"verbose":false}');
+        eq('--stress-flags', R.parseArgs(['--stress-flags', 'n=3,seed=7,verbose=1']).stress, { n: 3, m: 50, seed: 7, timeout: 0, verbose: 1 });
+        throws('--stress-flags bad item', () => R.parseArgs(['--stress-flags', 'x=1']), /bad item x=1/);
+        eq('native access on by default', R.nativeAccessOpts(R.parseArgs([])), ['--enable-native-access=ALL-UNNAMED']);
+        eq('--no-native-access', R.nativeAccessOpts(R.parseArgs(['--no-native-access'])), []);
+        eq('serial collector by default', R.gcOpts(R.parseArgs([])), ['-XX:+UseSerialGC']);
+        eq('--java-opt collector replaces it', R.gcOpts(R.parseArgs(['--java-opt', '-XX:+UseG1GC'])), []);
+        eq('other --java-opt keeps it', R.gcOpts(R.parseArgs(['--java-opt', '-Xmx2g'])), ['-XX:+UseSerialGC']);
+        eq('--classpath-prepend repeatable', R.parseArgs(['--classpath-prepend', '/a', '--classpath-prepend', '/b']).cpPrepend, ['/a', '/b']);
+        // The local packages agree with jvm-compile-corpus.sh suite_flags and the native *Test.hpp.
+        const sh = fs.readFileSync(path.join(opts.repoRoot, 'test', 'scripts', 'jvm-compile-corpus.sh'), 'utf8');
+        for (const [suite, pkgs] of Object.entries(R.LOCAL_PACKAGES)) {
+            const line = sh.split('\n').find((l) => new RegExp('^\\s*[a-z|-]*\\b' + suite + '\\b[a-z|-]*\\)').test(l)) || '';
+            eq('local packages of ' + suite + ' as suite_flags', pkgs.map((p) => line.includes('$REPO/' + p)), pkgs.map(() => true));
+        }
+        // The report's binding and declaration scan.
+        const B = require('./report');
+        eq('binding Elm_Kernel', B.binding('Elm_Kernel_Bytes_width', '!eco.value', 'i64'),
+            { cls: 'eco.kernel.elm.Bytes', method: 'width', desc: '(Ljava/lang/Object;)J' });
+        eq('binding Eco_Kernel, typed suffix kept', B.binding('Eco_Kernel_Hash_combine_Int', 'i64, f64, i32, i1', '!eco.value'),
+            { cls: 'eco.kernel.eco.Hash', method: 'combine_Int', desc: '(JDII)Ljava/lang/Object;' });
+        eq('binding, no result', B.binding('Elm_Kernel_A_b', '', '()').desc, '()V');
+        eq('binding, manager registration', B.binding('Eco_System_registerManager_System', '', '!eco.value'),
+            { cls: 'eco.kernel.eco.Managers', method: 'registerManager_System', desc: '()Ljava/lang/Object;' });
+        eq('binding, Java reserved word gets _', B.binding('Eco_Kernel_MVar_new', '', '!eco.value').method, 'new_');
+        eq('binding, other prefix', B.binding('Foo_bar', '', 'i64').cls, null);
+        const gen = path.join(tmp, 'T.gen.mlir');
+        fs.writeFileSync(gen, '  "func.func"() <{function_type = (i64, !eco.value) -> !eco.value, sym_name = "Elm_Kernel_A_f", sym_visibility = "private"}> ({\n' +
+            '  ^bb0(%a: i64, %b: !eco.value):\n    "eco.return"(%b) : (!eco.value) -> ()\n  }) {is_kernel = true} : () -> ()\n' +
+            '  "func.func"() <{function_type = () -> i64, sym_name = "user"}> ({\n  }) {eco.x} : () -> ()\n');
+        eq('kernel declaration scan', B.kernelsOf(gen, path.join(tmp, 'T.kernels.json')), [['Elm_Kernel_A_f', 'i64, !eco.value', '!eco.value']]);
+        eq('kernel declaration scan (cached)', B.kernelsOf(gen, path.join(tmp, 'T.kernels.json')), [['Elm_Kernel_A_f', 'i64, !eco.value', '!eco.value']]);
+        // Compile error lines.
+        eq('compile error title', C.compileErrorLine('Compiling...\n-- TYPE MISMATCH ----------- src/A.elm\n\nx'), '-- TYPE MISMATCH -- src/A.elm');
+        eq('compiler crash line', C.compileErrorLine('a\nMap.!: Error: given key\n'), 'Map.!: Error: given key');
+        // Locks.
+        const Lk = require('./locks');
+        const ld = path.join(tmp, 'locks', 'x');
+        check('lock taken', Lk.tryLock(ld));
+        check('lock held excludes', !Lk.tryLock(ld));
+        Lk.unlock(ld);
+        check('lock released', Lk.tryLock(ld));
+        Lk.unlock(ld);
+        fs.mkdirSync(ld, { recursive: true });
+        fs.writeFileSync(path.join(ld, 'owner'), '999999999 ' + os.hostname() + ' 0\n');
+        check('stale lock (dead owner) is broken', Lk.tryLock(ld));
+        Lk.unlock(ld);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+}
+
+// The parser comparison: every selected source read by test/CheckPatterns.hpp (through
+// checkpatterns-dump.cpp, built here with the host's C++ compiler) and by directives.js must give
+// the same records. Returns the number of differing files, or null when no compiler was found.
+function esc(s) {
+    let o = '';
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c === 0x5c) o += '\\\\';
+        else if (c < 0x20 || c >= 0x7f) o += '\\x' + c.toString(16).padStart(2, '0');
+        else o += s[i];
+    }
+    return o;
+}
+
+function dumpRecord(file, content) {
+    const out = ['FILE ' + file];
+    try {
+        const ps = D.extractCheckPatterns(content);
+        const ms = D.extractCheckPatterns(content, '-- CHECK-MLIR:', '-- CHECK-MLIR-NOT:');
+        const exit = D.extractExit(content);
+        const stdin = D.extractStdin(content);
+        const ce = D.extractReason(content, '-- COMPILE-ERROR:', 'no description given');
+        const fsize = D.extractCount(content, '-- RLIMIT-FSIZE:');
+        const delay = D.extractCount(content, '-- STDIN-DELAY-MS:');
+        const boxes = D.extractCount(content, '-- BOXES:');
+        const env = D.extractEnv(content);
+        const unset = D.extractUnsetenv(content);
+        const dump = (tag, list) => {
+            for (const p of list) {
+                out.push(tag + ' ' + (p.negated ? 1 : 0) + ' ' + p.kind + ' ' + esc(p.pattern) +
+                    p.continuations.map((c) => ' ' + (c.kind === 'same' ? '&' : '/') + esc(c.pattern)).join(''));
+            }
+        };
+        dump('P', ps);
+        dump('M', ms);
+        if (exit !== null) out.push('EXIT ' + exit);
+        if (stdin !== null) out.push('STDIN ' + esc(stdin));
+        if (ce !== null) out.push('CE ' + esc(ce));
+        if (fsize !== null) out.push('FSIZE ' + fsize);
+        if (delay !== null) out.push('DELAY ' + delay);
+        if (boxes !== null) out.push('BOXES ' + boxes);
+        for (const [k, v] of env) out.push('ENV ' + esc(k) + '=' + esc(v));
+        for (const n of unset) out.push('UNSET ' + esc(n));
+        let self = '';
+        for (const p of ps) { self += p.pattern + '\n'; for (const c of p.continuations) self += c.pattern + '\n'; }
+        out.push('V src ' + esc(D.verifyPatterns(content, ps)));
+        out.push('V empty ' + esc(D.verifyPatterns('', ps)));
+        out.push('V self ' + esc(D.verifyPatterns(self, ps)));
+    } catch (e) {
+        out.push('ERR');
+    }
+    return out;
+}
+
+function parserComparison(opts, tests) {
+    const { execFileSync } = require('child_process');
+    const crypto = require('crypto');
+    const srcCpp = path.join(__dirname, 'checkpatterns-dump.cpp');
+    const hdr = path.join(opts.repoRoot, 'test', 'CheckPatterns.hpp');
+    const cxx = ['c++', 'g++', 'clang++'].find((c) => { try { execFileSync(c, ['--version'], { stdio: 'ignore' }); return true; } catch (e) { return false; } });
+    if (!cxx) return null;
+    const key = crypto.createHash('sha256').update(fs.readFileSync(srcCpp)).update(fs.readFileSync(hdr)).digest('hex').slice(0, 12);
+    const exe = path.join(opts.out, 'tools', 'checkpatterns-dump-' + key);
+    if (!fs.existsSync(exe)) {
+        fs.mkdirSync(path.dirname(exe), { recursive: true });
+        const tmp = exe + '.tmp.' + process.pid;
+        execFileSync(cxx, ['-std=c++20', '-O1', '-I', path.join(opts.repoRoot, 'test'), '-o', tmp, srcCpp], { stdio: 'inherit' });
+        fs.renameSync(tmp, exe);
+    }
+    const files = tests.map((t) => path.join(opts.repoRoot, 'test', t.suite, 'src', t.name + '.elm')).filter((f) => fs.existsSync(f));
+    const cppOut = [];
+    for (let i = 0; i < files.length; i += 200) {
+        cppOut.push(execFileSync(exe, files.slice(i, i + 200), { maxBuffer: 1 << 30 }).toString('latin1'));
+    }
+    const cppLines = cppOut.join('').split('\n').filter((l) => l !== '').map((l) => (l.startsWith('ERR') ? 'ERR' : l));
+    const jsLines = [];
+    for (const f of files) jsLines.push(...dumpRecord(f, fs.readFileSync(f, 'latin1')));
+    // Compare per file.
+    const split = (lines) => {
+        const m = new Map();
+        let cur = null;
+        for (const l of lines) {
+            if (l.startsWith('FILE ')) { cur = l.slice(5); m.set(cur, []); } else m.get(cur).push(l);
+        }
+        return m;
+    };
+    const a = split(cppLines), b = split(jsLines);
+    let differ = 0;
+    for (const f of files) {
+        const x = (a.get(f) || []).join('\n'), y = (b.get(f) || []).join('\n');
+        if (x !== y) {
+            differ++;
+            if (differ <= 5) {
+                console.log('  DIFFER ' + f);
+                const xl = x.split('\n'), yl = y.split('\n');
+                for (let i = 0; i < Math.max(xl.length, yl.length); i++) {
+                    if (xl[i] !== yl[i]) { console.log('    C++: ' + bin(xl[i] || '(none)') + '\n    JS:  ' + bin(yl[i] || '(none)')); break; }
+                }
+            }
+        }
+    }
+    console.log('\nParser comparison with test/CheckPatterns.hpp (' + exe + '): ' + files.length + ' sources, ' +
+        (files.length - differ) + ' identical, ' + differ + ' differ; ' + cppLines.filter((l) => l.startsWith('P ')).length +
+        ' CHECK patterns, ' + cppLines.filter((l) => l === 'ERR').length + ' rejected by both');
+    return differ;
+}
+
+function bin(s) { return Buffer.from(String(s), 'latin1').toString('utf8'); }
+
+// Every selected source: parse it, count directive kinds (files using each and lines).
+function corpusCensus(opts, tests) {
     const files = new Map(), lines = new Map();
     const errors = [];
     let withChecks = 0, noChecks = [];
@@ -201,7 +402,7 @@ function corpusCensus(opts, readManifest) {
         if (d.compileError !== null) stats.compileError++;
         if (d.patterns.some((p) => p.continuations.length)) stats.nextSame++;
     }
-    console.log('\nDirective census over ' + tests.length + ' ' + opts.gate + ' sources (' + opts.manifest + '):');
+    console.log('\nDirective census over ' + tests.length + ' sources (' + opts.manifest + '):');
     console.log('  files  lines  directive          JVM runner');
     for (const n of [...files.keys()].sort((a, b) => files.get(b) - files.get(a) || a.localeCompare(b))) {
         console.log('  ' + String(files.get(n)).padStart(5) + '  ' + String(lines.get(n)).padStart(5) + '  ' +
@@ -217,15 +418,24 @@ function corpusCensus(opts, readManifest) {
     return errors.length;
 }
 
-function run(opts, readManifest) {
+function run(opts, tests) {
     console.log('run-jvm-e2e --self-test');
     parserCases();
     matcherCases();
     processDirectiveCases();
     classifierCases();
+    runnerCases(opts);
     console.log('Unit cases: ' + (count - failures) + ' of ' + count + ' passed');
-    const parseErrors = corpusCensus(opts, readManifest);
-    return failures || parseErrors ? 1 : 0;
+    const parseErrors = corpusCensus(opts, tests);
+    let differ = 0;
+    try {
+        differ = parserComparison(opts, tests);
+        if (differ === null) { console.log('\nParser comparison skipped: no C++ compiler (c++, g++, clang++) on PATH'); differ = 0; }
+    } catch (e) {
+        console.log('\nParser comparison failed to run: ' + (e.message || e));
+        differ = 1;
+    }
+    return failures || parseErrors || differ ? 1 : 0;
 }
 
 module.exports = { run };

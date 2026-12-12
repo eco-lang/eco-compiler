@@ -1185,6 +1185,11 @@ facts =
                 { scope = Inert
                 }
           )
+        , ( ( "Eco", "NativeDriver", "lowerToJar" )
+          , TypeFaithful
+                { scope = Inert
+                }
+          )
         , ( ( "Elm", "Parser", "chompBase10" )
           , TypeFaithful
                 { scope = Inert

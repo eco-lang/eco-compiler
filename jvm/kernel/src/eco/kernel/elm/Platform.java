@@ -2,18 +2,18 @@ package eco.kernel.elm;
 
 import eco.kernel.platform.Effects;
 import eco.kernel.platform.Flags;
+import eco.kernel.platform.Ports;
 import eco.kernel.platform.Task;
-import eco.runtime.ElmChar;
 import eco.runtime.Empty;
+import eco.runtime.ElmChar;
 
 /**
  * The elm/core {@code Platform} kernel ({@code Elm_Kernel_Platform_*}, sub-plan 06 step 3; C++
  * reference elm-kernel-cpp/src/core/PlatformExports.cpp). Effect bags are the native Customs
  * ({@link Effects}); {@code worker} starts the program and runs the event loop until the program is
  * quiescent, as {@code PlatformRuntime::initWorker} does; the registration kernels are what the
- * compiler's {@code @__eco_register_ports} preamble calls (CGEN_101). Ports are not supported on the
- * JVM: {@code registerIncomingPort}/{@code registerOutgoingPort} are deliberately absent, so a
- * program with ports fails to link ({@code NoSuchMethodError}) rather than run wrongly.
+ * compiler's {@code @__eco_register_ports} preamble calls (CGEN_101): the flags type, and each port
+ * ({@link Ports}, runtime/src/platform/PortRuntime.cpp).
  */
 public final class Platform {
     private Platform() {}
@@ -71,6 +71,21 @@ public final class Platform {
             resume.resume(Effects.sendToSelf(router, msg));
             return null;
         });
+    }
+
+    /**
+     * {@code registerIncomingPort name typeId} ({@code (!eco.value, i64) -> !eco.value}): registers
+     * incoming port {@code name} (an Elm String) with payload type {@code typeId}; returns {@code ()}.
+     */
+    public static Object registerIncomingPort(Object name, long typeId) {
+        Ports.registerIncoming(eco.runtime.Rt.str(name), typeId);
+        return Empty.INSTANCE;
+    }
+
+    /** {@code registerOutgoingPort name typeId}: registers outgoing port {@code name}; returns {@code ()}. */
+    public static Object registerOutgoingPort(Object name, long typeId) {
+        Ports.registerOutgoing(eco.runtime.Rt.str(name), typeId);
+        return Empty.INSTANCE;
     }
 
     /** The type of the flags a host gives the program (PORT_007); returns {@code ()}. */

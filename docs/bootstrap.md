@@ -209,7 +209,8 @@ CLI shape — output kind dispatched by extension:
 eco make src/Main.elm --output=foo            # → native executable "foo"
 eco make src/Main.elm --output=foo.js         # → JavaScript
 eco make src/Main.elm --output=foo.html       # → HTML
-eco make src/Main.elm --output=foo.mlir       # → MLIR text
+eco make src/Main.elm --output=foo.mlir       # → MLIR bytecode (text with --text-mlir)
+eco make src/Main.elm --output=foo.jar        # → runnable jar (docs/jvm-backend.md)
 ```
 
 ```bash

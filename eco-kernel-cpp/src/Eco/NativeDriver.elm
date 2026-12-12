@@ -2,11 +2,12 @@ module Eco.NativeDriver exposing
     ( Settings, defaultSettings
     , lowerAndLink
     , lowerAndLinkBytes
+    , lowerToJar
     )
 
-{-| In-process MLIR lowering and native linking.
+{-| In-process MLIR lowering and native linking, and lowering to a runnable jar.
 
-These functions are only meaningful when called from the unified `eco`
+The native functions are only meaningful when called from the unified `eco`
 binary, which statically links the `EcoNativeDriverStatic` library that
 provides the actual MLIR → ELF pipeline. Other front-end builds (Stage 1
 guida.js, Stages 2–4 eco-boot*.js, eco-compiler) link only a stub that
@@ -22,6 +23,11 @@ reach the call site, so the stubs stay unexercised.
 # Lowering
 
 @docs lowerAndLink, lowerAndLinkBytes
+
+
+# JVM
+
+@docs lowerToJar
 
 -}
 
@@ -91,3 +97,27 @@ message on any pipeline-stage failure.
 lowerAndLinkBytes : Bytes -> String -> Task String ()
 lowerAndLinkBytes bytes outputPath =
     Eco.Kernel.NativeDriver.lowerAndLinkBytes bytes outputPath
+
+
+{-| Lower the eco MLIR file at `mlirPath` (text or bytecode) to a runnable jar
+at `jarPath`: the program's classes plus the JVM runtime's, Main-Class
+`eco.program.Main`, so `java -jar jarPath` runs it (plans/jvm-phase2-08-driver.md).
+
+`rootModule` is the program's root module name; it is not baked into the jar
+(the main class is always `eco.program.Main`) and is taken for parity with
+`lowerAndLink`.
+
+Each host does the lowering its own way. The unified `eco` runs it in process
+(`eco_jvm_lower_to_jar`, linked from `EcoJvmDriverStatic`); the JavaScript and
+JVM hosts run the `eco-jvmc` tool, found through the `ECO_JVMC` environment
+variable, then beside the compiler, then on `PATH`. The runtime jar is
+`ECO_JVM_RUNTIME_JAR` when set, else the installation's
+`lib/eco-runtime/jvm/eco-runtime.jar`, else the build tree's.
+
+Fails with a `String` beginning `Eco.NativeDriver.lowerToJar: `, followed by
+`eco-jvmc`'s error lines when the lowering rejects the program.
+
+-}
+lowerToJar : String -> String -> String -> Task String ()
+lowerToJar mlirPath jarPath rootModule =
+    Eco.Kernel.NativeDriver.lowerToJar mlirPath jarPath rootModule

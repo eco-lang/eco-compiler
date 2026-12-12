@@ -1,6 +1,7 @@
 package eco.runtime;
 
 import java.util.ArrayDeque;
+import java.util.function.BiPredicate;
 
 /**
  * Structural equality and ordering of Elm values (R3 §6), ports of
@@ -21,6 +22,48 @@ public final class Structural {
 
     /** The reserved constructor tag of elm/core's {@code Dict.RBNode_elm_builtin} (Utils.cpp:44, CtorTag.elm). */
     public static final int CTOR_DICT_RBNODE = 0xFFFF;
+
+    /**
+     * The constructor tags of elm/json's Value forms, {@code json::kInt} (0xFFF0) to {@code json::kView}
+     * (0xFFF5) (runtime/src/allocator/JsonValue.hpp:47-56).
+     */
+    public static final int JSON_CTOR_MIN = 0xFFF0;
+    public static final int JSON_CTOR_MAX = 0xFFF5;
+
+    /** One registered equality of Customs whose tags are both in [min, max]. */
+    private record CustomEquality(int min, int max, BiPredicate<Object, Object> eq) {}
+
+    /** The registered Custom equalities (copy on write; read without a lock). */
+    private static volatile CustomEquality[] customEqualities = new CustomEquality[0];
+
+    /**
+     * Registers the equality of two kernel values that are {@link Custom}s with reserved constructor
+     * tags in {@code [minTag, maxTag]} (a kernel value type that has its own class implements
+     * {@link StructuralValue} instead). {@link #equal} calls {@code eq} for two Customs whose tags are
+     * both in the range, at any depth, after the Dict check and instead of comparing tag and fields;
+     * {@code eq} decides deep equality itself. A later registration of the same range replaces the
+     * earlier one. Only equality: natively {@code compare} orders Customs as equal anyway.
+     */
+    public static synchronized void registerCustomEquality(int minTag, int maxTag, BiPredicate<Object, Object> eq) {
+        java.util.List<CustomEquality> l = new java.util.ArrayList<>();
+        for (CustomEquality c : customEqualities) {
+            if (c.min != minTag || c.max != maxTag) {
+                l.add(c);
+            }
+        }
+        l.add(new CustomEquality(minTag, maxTag, eq));
+        customEqualities = l.toArray(new CustomEquality[0]);
+    }
+
+    /**
+     * Installs the equality of two elm/json Values (Customs with tags 0xFFF0-0xFFF5), as
+     * elm-kernel-cpp/src/core/Utils.cpp:745-749 calls {@code json::equal}: an Int equals the Float of
+     * the same number and an object's members compare in any order. The elm/json kernel
+     * ({@code eco.kernel.elm.json.JsonValue}) calls it before it builds its first Value.
+     */
+    public static void setJsonEquality(BiPredicate<Object, Object> eq) {
+        registerCustomEquality(JSON_CTOR_MIN, JSON_CTOR_MAX, eq);
+    }
 
     /** The tag {@code eco.get_tag} reports for the Empty constant (Heap.hpp {@code CONSTANT_TAG}). */
     public static final int CONSTANT_TAG = 0xFFFD;
@@ -167,6 +210,11 @@ public final class Structural {
                 if (ux.tag == CTOR_DICT_RBNODE || uy.tag == CTOR_DICT_RBNODE) {
                     return dictPairs(ux, uy, work);
                 }
+                for (CustomEquality c : customEqualities) {
+                    if (ux.tag >= c.min && ux.tag <= c.max && uy.tag >= c.min && uy.tag <= c.max) {
+                        return c.eq.test(ux, uy);
+                    }
+                }
                 if (ux.tag != uy.tag || ux.fields.length != uy.fields.length) {
                     return false;
                 }
@@ -192,6 +240,10 @@ public final class Structural {
                     push(work, ax[i], ay[i]);
                 }
                 return true;
+            }
+            case StructuralValue sv -> {
+                // A kernel value compared by content (StructuralValue; Bytes: Utils.cpp:610-616).
+                return sv.structEquals(y);
             }
             default -> {
                 // Closures (Tag_Closure: False, eco's divergence) and any other object.

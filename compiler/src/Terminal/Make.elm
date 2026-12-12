@@ -1,6 +1,6 @@
 module Terminal.Make exposing
     ( run
-    , Flags(..), FlagsData, Output, ReportType
+    , Flags(..), FlagsData, Output(..), ReportType
     , output, reportType, docsFile
     , parseOutput, parseReportType, parseDocsFile
     , buildDir, parseBuildDir
@@ -22,16 +22,20 @@ selects; `--docs` is then rejected (`MakeDocsWithFileNames`).
 
 The output form is decided by the output file's name alone (see
 `parseOutput`). A `.js` file gets JavaScript, a `.html` file a page that runs
-one program, and a `.mlir` file MLIR, written as bytecode unless `--text-mlir`
-is given. A null device gets nothing, and any other name is a native
-executable. With no `--output`, one root that defines `main` gives
+one program, a `.mlir` file MLIR, written as bytecode unless `--text-mlir`
+is given, and a `.jar` file a runnable jar for the JVM. A null device gets
+nothing, and any other name is a native executable. With no `--output`, one root that defines `main` gives
 `index.html`, several give `elm.js`, and none give nothing.
 
-MLIR and native output take the _typed path_: the front end keeps types through
-optimization, which the MLIR back end needs and JavaScript output does not. A
-native executable is made by writing MLIR to a temporary file inside the
+MLIR, jar and native output take the _typed path_: the front end keeps types
+through optimization, which the MLIR back end needs and JavaScript output does
+not. A native executable is made by writing MLIR to a temporary file inside the
 project's `eco-stuff` directory and handing that file to
-`Eco.NativeDriver.lowerAndLink`.
+`Eco.NativeDriver.lowerAndLink`; a jar the same way, through
+`Eco.NativeDriver.lowerToJar`. A jar build compiles under the JVM profile
+(`Compiler.Config.jvmProfile`, applied by `Builder.Eco.Config.loadForJar`) and,
+without `--builddir`, in the build dir `jvm`, so that native and jar builds of
+one project keep separate caches.
 
 A _build dir_ is a name, given with `--builddir`, for a subdirectory of
 `eco-stuff` with its own caches and lock, so that separate builds of one
@@ -164,6 +168,10 @@ unless `--text-mlir` is given.
 `ELF` carries the path of the native executable to write. Despite the name, the
 kind of file is whatever `Eco.NativeDriver.lowerAndLink` makes of that path.
 
+`Jar` carries the path of the runnable jar to write
+(`Eco.NativeDriver.lowerToJar`): the program's classes and the JVM runtime's,
+started by `java -jar`.
+
 `DevNull` builds and writes nothing.
 
 -}
@@ -172,6 +180,7 @@ type Output
     | Html String
     | MLIR String
     | ELF String
+    | Jar String
     | DevNull
 
 
@@ -259,6 +268,11 @@ JavaScript, HTML, documentation and builds that write nothing do not read the
 settings that differ between the modes, so they always use
 `OptimizedSettings`: `Config.default` and the project's own cache folder.
 
+Jar output always uses `OptimizedSettings` too: its settings are
+`Config.default` forced to the JVM profile (`Builder.Eco.Config.loadForJar`),
+in the `jvm` build dir (`buildDirFor`), whether or not `--optimize` is given.
+The JVM lowering is tested only from optimized-mode settings.
+
 -}
 type SettingsMode
     = DevSettings
@@ -308,14 +322,30 @@ runHelp root paths style stats (Flags flagsData) =
     Stuff.resolveBundledPackages flagsData.localPackage
         |> Task.andThen
             (\localPackages ->
-                BW.withScope (runHelpWithScope root paths style stats flagsData.noCache desiredMode mode flagsData.withSourceMaps flagsData.output flagsData.docs flagsData.showPackageErrors (modeBuildDir mode flagsData.buildDir) flagsData.kernelPackage localPackages flagsData.textMlir { configPath = flagsData.configPath, commandLine = flagsData.settings } registryPolicy)
+                BW.withScope (runHelpWithScope root paths style stats flagsData.noCache desiredMode mode flagsData.withSourceMaps flagsData.output flagsData.docs flagsData.showPackageErrors (modeBuildDir mode (buildDirFor flagsData.output flagsData.buildDir)) flagsData.kernelPackage localPackages flagsData.textMlir { configPath = flagsData.configPath, commandLine = flagsData.settings } registryPolicy)
             )
+
+
+{-| The build dir of a build before the mode's own folder is added
+(`modeBuildDir`): `--builddir` when given, else `jvm` for jar output, whose
+settings hash differs from every other output's (`Config.forJvm`), so that a
+native and a jar build of one project do not invalidate each other's cached
+details and modules, and else none.
+-}
+buildDirFor : Maybe Output -> Maybe String -> Maybe String
+buildDirFor maybeOutput maybeBuildDir =
+    case ( maybeBuildDir, maybeOutput ) of
+        ( Nothing, Just (Jar _) ) ->
+            Just "jvm"
+
+        _ ->
+            maybeBuildDir
 
 
 {-| Builds while holding the lock of the build dir (already the mode's own,
 `modeBuildDir`), after checking that `--docs` is not given with files named and
 that `--debug` and `--optimize` are not both given for an output that is not
-native or MLIR (`checkOptimizeAndDebug`).
+native, MLIR or a jar (`checkOptimizeAndDebug`).
 -}
 runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> DesiredMode -> SettingsMode -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make ())
 runHelpWithScope root paths style stats noCache desiredMode mode withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope =
@@ -329,12 +359,19 @@ runHelpWithScope root paths style stats noCache desiredMode mode withSourceMaps 
         )
 
 
-{-| Loads the eco config, starting from the defaults of `mode`, and the project
-details, then builds.
+{-| Loads the eco config, starting from the defaults of `mode` and, for jar
+output, forced to the JVM profile (`EcoConfigLoader.loadForJar`), and the
+project details, then builds.
 -}
 loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> SettingsMode -> Task Exit.Make ()
 loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode mode =
-    EcoConfigLoader.load (modeDefaults mode) configSource root
+    (case maybeOutput of
+        Just (Jar _) ->
+            EcoConfigLoader.loadForJar (modeDefaults mode) configSource root
+
+        _ ->
+            EcoConfigLoader.load (modeDefaults mode) configSource root
+    )
         |> Task.andThen
             (\ecoConfig ->
                 FEStats.withPhase stats
@@ -364,8 +401,8 @@ buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybe
                 |> Task.andThen (handleArtifacts ctx)
 
 
-{-| Tells whether the build takes the typed path, which it does for MLIR and
-native output.
+{-| Tells whether the build takes the typed path, which it does for MLIR, jar
+and native output.
 -}
 shouldUseTypedOpt : Maybe Output -> Bool
 shouldUseTypedOpt maybeOutput =
@@ -374,6 +411,9 @@ shouldUseTypedOpt maybeOutput =
             True
 
         Just (ELF _) ->
+            True
+
+        Just (Jar _) ->
             True
 
         _ ->
@@ -402,6 +442,9 @@ handleArtifacts ctx artifacts =
 
         Just (ELF target) ->
             handleElfOutput ctx target artifacts
+
+        Just (Jar target) ->
+            handleJarOutput ctx target artifacts
 
 
 {-| Writes the output for a build with no `--output`: `index.html` for one root
@@ -650,6 +693,103 @@ handleElfOutput ctx target artifacts =
 
 
 
+{-| Builds a runnable jar at `target`. Fails with
+`MakeNonMainFilesIntoJavaScript` when any root does not define `main`.
+
+As `handleElfOutput`, the program is written as MLIR (bytecode, or text with
+`--text-mlir`) to `eco-<name>.mlir` in the `build` directory of the build dir,
+and that file is handed to `Eco.NativeDriver.lowerToJar` with `target` and the
+first root's module name; there is no pre-link collection, since the JVM
+lowering is small beside the native one. A failure there is reported as
+`GenerateJvmDriverError`, and the temporary file is removed only on success.
+The success report names `target` like every other output, plus the command
+that runs it.
+
+-}
+handleJarOutput : BuildContext -> FilePath -> Build.Artifacts -> Task Exit.Make ()
+handleJarOutput ctx target artifacts =
+    case getNoMains artifacts of
+        [] ->
+            let
+                rootNames =
+                    Build.getRootNames artifacts
+
+                -- Bound so the closures pending during the lowering keep
+                -- these alive, not `ctx`, whose `details` can hold whole
+                -- graphs.
+                style =
+                    ctx.style
+
+                (NE.Nonempty rootModuleName _) =
+                    rootNames
+
+                tempMlirDir : FilePath
+                tempMlirDir =
+                    Stuff.stuffWithBuildDir ctx.root ctx.maybeBuildDir
+                        ++ "/build"
+
+                tempMlirPath : FilePath
+                tempMlirPath =
+                    tempMlirDir ++ "/eco-" ++ Utils.fpTakeFileName target ++ ".mlir"
+
+                writeMlirTask : Task Exit.Make ()
+                writeMlirTask =
+                    if ctx.textMlir then
+                        Generate.writeMonoMlirStreaming
+                            ctx.ecoConfig
+                            ctx.stats
+                            ctx.root
+                            ctx.maybeBuildDir
+                            ctx.localPackage
+                            ctx.details
+                            artifacts
+                            tempMlirPath
+                            |> Task.mapError Exit.MakeBadGenerate
+
+                    else
+                        Generate.writeMonoMlirStreamingBytecode
+                            ctx.ecoConfig
+                            ctx.stats
+                            ctx.root
+                            ctx.maybeBuildDir
+                            ctx.localPackage
+                            ctx.details
+                            artifacts
+                            tempMlirPath
+                            |> Task.mapError Exit.MakeBadGenerate
+            in
+            Task.io
+                (Utils.dirCreateDirectoryIfMissing True
+                    (Utils.fpTakeDirectory target)
+                )
+                |> Task.andThen
+                    (\_ ->
+                        Task.io
+                            (Utils.dirCreateDirectoryIfMissing True tempMlirDir)
+                    )
+                |> Task.andThen (\_ -> writeMlirTask)
+                |> Task.andThen
+                    (\_ ->
+                        -- On failure the temporary file is deliberately
+                        -- kept, so the lowering can be reproduced from it.
+                        Eco.NativeDriver.lowerToJar tempMlirPath target rootModuleName
+                            |> Task.mapError
+                                (Exit.MakeBadGenerate << Exit.GenerateJvmDriverError)
+                    )
+                |> Task.andThen
+                    (\_ ->
+                        Task.io (Utils.dirRemoveFile tempMlirPath)
+                    )
+                |> Task.andThen
+                    (\_ ->
+                        Task.io (Reporting.reportGenerateJar style rootNames target)
+                    )
+
+        name :: names ->
+            Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
+
+
+
 -- ====== GET INFORMATION ======
 
 
@@ -731,8 +871,11 @@ without `--optimize`, and optimized mode otherwise.
 -}
 settingsMode : Maybe Output -> DesiredMode -> SettingsMode
 settingsMode maybeOutput desiredMode =
-    case desiredMode of
-        Prod _ ->
+    case ( desiredMode, maybeOutput ) of
+        ( Prod _, _ ) ->
+            OptimizedSettings
+
+        ( _, Just (Jar _) ) ->
             OptimizedSettings
 
         _ ->
@@ -1058,16 +1201,16 @@ output =
         { singular = "output file"
         , plural = "output files"
         , suggest = \_ -> Task.succeed []
-        , examples = \_ -> Task.succeed [ "elm.js", "index.html", "output.mlir", "/dev/null" ]
+        , examples = \_ -> Task.succeed [ "elm.js", "index.html", "output.mlir", "app.jar", "/dev/null" ]
         }
 
 
 {-| Reads an `--output` value, choosing the output form from the name.
 
-`/dev/null`, `NUL` and `<|null` give `DevNull`. A name ending in `.html`, `.js`
-or `.mlir` gives `Html`, `JS` or `MLIR`. A file name that is only one of those
-extensions (`.js`, `out/.mlir`) and the empty string are rejected, and every
-other name gives `ELF`.
+`/dev/null`, `NUL` and `<|null` give `DevNull`. A name ending in `.html`, `.js`,
+`.mlir` or `.jar` gives `Html`, `JS`, `MLIR` or `Jar`. A file name that is only
+one of those extensions (`.js`, `out/.jar`) and the empty string are rejected,
+and every other name gives `ELF`.
 
 -}
 parseOutput : String -> Maybe Output
@@ -1075,7 +1218,7 @@ parseOutput name =
     if isDevNull name then
         Just DevNull
 
-    else if List.member (Utils.fpTakeFileName name) [ ".html", ".js", ".mlir" ] then
+    else if List.member (Utils.fpTakeFileName name) [ ".html", ".js", ".mlir", ".jar" ] then
         Nothing
 
     else if hasExt ".html" name then
@@ -1086,6 +1229,9 @@ parseOutput name =
 
     else if hasExt ".mlir" name then
         Just (MLIR name)
+
+    else if hasExt ".jar" name then
+        Just (Jar name)
 
     else if String.isEmpty name then
         Nothing

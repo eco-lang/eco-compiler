@@ -330,14 +330,32 @@ if(NOT WIN32)
     # of input. test/scripts/compiler-io.test.js builds test/compiler-io/IoProbe.elm from compiler/src
     # with Stage 1, and its local-package test adds and removes its own entry in the eco home's package
     # cache. `full` runs it after run-js-kernel-override-tests.
+    # It also runs test/scripts/jar-output.test.js (`eco make --output=x.jar`,
+    # plans/jvm-phase2-08-driver.md): its cases that need no JVM tools always run; those that need
+    # eco-jvmc, eco-runtime.jar and java run only when they are already built (run-jar-output-tests
+    # below builds them and runs the file in full).
     add_custom_target(run-compiler-io-tests
         COMMAND ${CMAKE_COMMAND} -E env GUIDA_JS_PATH=${BUILD_XHR_DIR}/bin/guida.js
             ECO_BUILD_DIR=${CMAKE_BINARY_DIR}
             ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/test/scripts/compiler-io.test.js
+                ${CMAKE_SOURCE_DIR}/test/scripts/jar-output.test.js
         DEPENDS guida
         COMMENT "Running the compiler IO tests (node)"
         USES_TERMINAL
     )
+    # `eco make --output=x.jar` end to end on the JS host (T-DRIVER host 1): builds the JVM tools first,
+    # so every case of jar-output.test.js runs. Not part of full (see the jvm-e2e block in
+    # test/CMakeLists.txt for how to add it).
+    if(TARGET eco-jvmc AND TARGET jvm-runtime)
+        add_custom_target(run-jar-output-tests
+            COMMAND ${CMAKE_COMMAND} -E env GUIDA_JS_PATH=${BUILD_XHR_DIR}/bin/guida.js
+                ECO_BUILD_DIR=${CMAKE_BINARY_DIR} ECO_JAVA=${ECO_JAVA}
+                ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/test/scripts/jar-output.test.js
+            DEPENDS guida eco-jvmc jvm-runtime jvm-jdk
+            COMMENT "Running the eco make --output=x.jar tests (node)"
+            USES_TERMINAL
+        )
+    endif()
 endif()
 
 # The test bundle is built by stock elm like Stage 1, so elm-test-rs compiles it through
@@ -873,6 +891,18 @@ set_source_files_properties(${ECO_STAGE9_OBJ} PROPERTIES
 # FetchContent libzip target). Adding bare `-lstdc++ -lcurl …` here under
 # ECO_STATIC would re-resolve to the .so siblings and defeat the static link.
 function(eco_apply_unified_link target)
+    # The in-process JVM lowering (plans/jvm-phase2-08-driver.md): EcoJvmDriverStatic's strong
+    # eco_jvm_lower_to_jar must override the weak stub in EcoEntryStatic exactly as
+    # EcoNativeDriverStatic's does, so it is force-loaded beside it. Without the JVM backend
+    # (ECO_JVM_BACKEND off) the stub stays and `eco make --output=x.jar` reports rc=-1.
+    set(_eco_jvm_driver)
+    set(_eco_jvm_force_load)
+    set(_eco_jvm_wholearchive)
+    if(TARGET EcoJvmDriverStatic)
+        set(_eco_jvm_driver EcoJvmDriverStatic)
+        set(_eco_jvm_force_load "-Wl,-force_load,$<TARGET_FILE:EcoJvmDriverStatic>")
+        set(_eco_jvm_wholearchive "/WHOLEARCHIVE:$<TARGET_FILE:EcoJvmDriverStatic>")
+    endif()
     # The eco/system kernels (EcoSystem_*): eco does its own file, console,
     # environment and HTTP IO through eco/system (plans/compiler-io-on-eco-system.md),
     # so every module library is linked into eco itself, and eco also passes
@@ -949,10 +979,12 @@ function(eco_apply_unified_link target)
             "-Wl,-force_load,$<TARGET_FILE:EcoEntryStatic>"
             "-Wl,-force_load,$<TARGET_FILE:ElmKernel_Utils>"
             "-Wl,-force_load,$<TARGET_FILE:EcoNativeDriverStatic>"
+            ${_eco_jvm_force_load}
             # Same targets listed bare — propagates INTERFACE_LINK_LIBRARIES.
             EcoEntryStatic
             ElmKernel_Utils
             EcoNativeDriverStatic
+            ${_eco_jvm_driver}
             # Regular archives — pulled by undefined-symbol resolution AND
             # bring their own INTERFACE deps through CMake.
             EcoRuntimeStatic
@@ -1008,13 +1040,15 @@ function(eco_apply_unified_link target)
             /INCREMENTAL:NO
             "/WHOLEARCHIVE:$<TARGET_FILE:EcoEntryStatic>"
             "/WHOLEARCHIVE:$<TARGET_FILE:ElmKernel_Utils>"
-            "/WHOLEARCHIVE:$<TARGET_FILE:EcoNativeDriverStatic>")
+            "/WHOLEARCHIVE:$<TARGET_FILE:EcoNativeDriverStatic>"
+            ${_eco_jvm_wholearchive})
         target_link_libraries(${target} PRIVATE
             # Bare targets propagate INTERFACE_LINK_LIBRARIES; the
             # /WHOLEARCHIVE: directives above carry the force-load semantics.
             EcoEntryStatic
             ElmKernel_Utils
             EcoNativeDriverStatic
+            ${_eco_jvm_driver}
             EcoRuntimeStatic
             ElmKernel_Basics ElmKernel_Bitwise ElmKernel_Char ElmKernel_String
             ElmKernel_List ElmKernel_JsArray ElmKernel_Debug ElmKernel_Scheduler
@@ -1072,6 +1106,7 @@ function(eco_apply_unified_link target)
         # over weak from later archives in the group, but that's not portable.
         "-Wl,--whole-archive"
         EcoNativeDriverStatic
+        ${_eco_jvm_driver}
         "-Wl,--no-whole-archive"
         "-Wl,--end-group"
         pthread m
@@ -1161,6 +1196,27 @@ set_target_properties(eco-quick PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${BUILD_KERNEL_DIR}/bin"
 )
 eco_apply_unified_link(eco-quick)
+
+# `eco make --output=x.jar` with the native compiler (plans/jvm-phase2-08-driver.md, T-DRIVER host 2):
+# test/scripts/check-eco-jar-output.sh against `eco` (run-eco-jar-output-tests) or the dev-iteration
+# `eco-quick` (run-eco-quick-jar-output-tests). Not part of full: `eco` needs the whole bootstrap.
+if(NOT WIN32 AND TARGET eco-jvmc AND TARGET jvm-runtime)
+    foreach(_eco_bin eco eco-quick)
+        if(_eco_bin STREQUAL "eco")
+            set(_eco_jar_target run-eco-jar-output-tests)
+        else()
+            set(_eco_jar_target run-eco-quick-jar-output-tests)
+        endif()
+        add_custom_target(${_eco_jar_target}
+            COMMAND ${CMAKE_COMMAND} -E env ECO_JAVA=${ECO_JAVA}
+                sh ${CMAKE_SOURCE_DIR}/test/scripts/check-eco-jar-output.sh
+                ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} $<TARGET_FILE:${_eco_bin}>
+            DEPENDS ${_eco_bin} guida eco-jvmc jvm-runtime jvm-jdk
+            COMMENT "Running eco make --output=x.jar with the native ${_eco_bin}"
+            USES_TERMINAL
+        )
+    endforeach()
+endif()
 
 # Static-link probe (Stage A verification). Same kernel + runtime dep tree
 # as `eco` but with a trivial main() instead of the MLIR-generated Stage-9

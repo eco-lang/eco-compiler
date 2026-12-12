@@ -73,7 +73,7 @@ public final class BasicsTest {
         t.eq("shiftRightZfBy", 0x0FFFFFFFFFFFFFFFL, Bitwise.shiftRightZfBy(4, -1));
 
         Object node = VirtualDom.text("hello");
-        t.ok("VirtualDom.text gives a node", node instanceof VirtualDom.TextNode);
+        t.ok("VirtualDom.text gives a node", node instanceof eco.runtime.Custom c && c.tag == 0);
         t.ok("VirtualDom.text of \"\"", VirtualDom.text(NIL) != null);
 
         t.done();

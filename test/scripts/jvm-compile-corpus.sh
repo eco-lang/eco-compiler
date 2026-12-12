@@ -11,7 +11,8 @@
 # compiler/bin/index.js), ecoc (verification and pretty text) and mlir-opt (generic text).
 #
 # Usage: test/scripts/jvm-compile-corpus.sh [step...]
-#   setup     create the shadow projects, the private ECO_HOME and the config variants
+#   setup     create the shadow projects of EVERY test suite (refreshing a shadow elm.json that
+#             differs from the source's), the private ECO_HOME and the config variants
 #   compile   compile every candidate under the profile          -> corpus/jvm/
 #   default   compile every candidate under the default config   -> corpus/default/
 #   variants  compile the 30-test sample under each one-switch variant -> corpus/v-*/
@@ -19,6 +20,17 @@
 #   all       all of the above, in that order (the default)
 #   one <suite> <Test> [cfg]   (re)compile one test under the profile (or configs/<cfg>.json,
 #             after `setup`) and print where its bytecode and text went
+#   suite <suite>...   compile every test of these suites under the profile, only what is stale
+#             (delegates to `run-jvm-e2e.js --suite <s> --compile-only`, which owns the compile
+#             key; resumable: rerun it after an interruption)
+#   e2e | stress       the same for the whole e2e tier (1,919 tests) or the stress tier (115)
+#
+# The whole target corpus, resumable, at most JOBS (default 8) compiles at once:
+#   test/scripts/jvm-compile-corpus.sh e2e
+#
+# Every output of compile_one is written under a temporary name and renamed into place, the
+# .status last, so a concurrent reader never sees a half-written .mlir. Two compiles of the SAME
+# test at once are excluded by the runner's per-test lock (run-jvm-e2e.js); `one` takes no lock.
 #
 # Environment: BUILD (default <repo>/build), JOBS (default 8, the ceiling for this machine),
 # FORCE=1 recompiles tests whose output already exists.
@@ -60,7 +72,8 @@ compile_one() {
     local d="$OUT/corpus/$cfg/$suite"
     mkdir -p "$d"
     if [ "$FORCE" != 1 ] && [ -s "$d/$t.status" ]; then return 0; fi
-    rm -f "$d/$t.mlir" "$d/$t.gen.mlir" "$d/$t.ecoc.mlir"
+    local tmp=".$t.tmp.$$.$RANDOM"
+    rm -f "$d/$t.status"
     # Only ECO_HOME and the config file decide the settings: every other ECO_* variable from the
     # caller's environment is dropped, since the environment overrides the file.
     local unset_args=()
@@ -70,15 +83,23 @@ compile_one() {
     # shellcheck disable=SC2046
     ( cd "$OUT/$suite" && env "${unset_args[@]}" ECO_HOME="$OUT/eco-home" GUIDA_JS_PATH="$GUIDA_JS_PATH" \
         sh -c 'ulimit -s unlimited 2>/dev/null || ulimit -s "$(ulimit -H -s)" 2>/dev/null; s=$(ulimit -s); k=500000; if [ "$s" != unlimited ] && [ $((s / 10 * 9)) -lt $k ]; then k=$((s / 10 * 9)); fi; exec node --stack-size=$k "$@"' sh \
-        "$REPO/compiler/bin/index.js" make "src/$t.elm" --output="$d/$t.mlir" --builddir="${cfg}_$t" \
-        --config="$OUT/configs/$cfg.json" $(suite_flags "$suite") ) > "$d/$t.log" 2>&1 || true
-    if [ ! -s "$d/$t.mlir" ]; then echo compile-fail > "$d/$t.status"; return 0; fi
-    "$MLIR_OPT" --allow-unregistered-dialect --mlir-print-op-generic "$d/$t.mlir" > "$d/$t.gen.mlir" 2> "$d/$t.gen.err" || true
-    if "$ECOC" --emit=mlir "$d/$t.mlir" > /dev/null 2> "$d/$t.ecoc.mlir"; then
-        echo ok > "$d/$t.status"
+        "$REPO/compiler/bin/index.js" make "src/$t.elm" --output="$d/$tmp.mlir" --builddir="${cfg}_$t" \
+        --config="$OUT/configs/$cfg.json" $(suite_flags "$suite") ) > "$d/$tmp.log" 2>&1 || true
+    local status
+    if [ ! -s "$d/$tmp.mlir" ]; then
+        rm -f "$d/$tmp.mlir" "$d/$t.mlir" "$d/$t.gen.mlir" "$d/$t.ecoc.mlir" "$d/$t.gen.err"
+        status=compile-fail
     else
-        echo verify-fail > "$d/$t.status"
+        "$MLIR_OPT" --allow-unregistered-dialect --mlir-print-op-generic "$d/$tmp.mlir" > "$d/$tmp.gen.mlir" 2> "$d/$tmp.gen.err" || true
+        if "$ECOC" --emit=mlir "$d/$tmp.mlir" > /dev/null 2> "$d/$tmp.ecoc.mlir"; then status=ok; else status=verify-fail; fi
+        mv -f "$d/$tmp.gen.mlir" "$d/$t.gen.mlir"
+        mv -f "$d/$tmp.gen.err" "$d/$t.gen.err"
+        mv -f "$d/$tmp.ecoc.mlir" "$d/$t.ecoc.mlir"
+        mv -f "$d/$tmp.mlir" "$d/$t.mlir"
     fi
+    mv -f "$d/$tmp.log" "$d/$t.log"
+    echo "$status" > "$d/$tmp.status"
+    mv -f "$d/$tmp.status" "$d/$t.status"
 }
 export -f compile_one
 
@@ -102,16 +123,24 @@ compile_list() {
 step_setup() {
     mkdir -p "$OUT/configs"
     if [ ! -d "$OUT/eco-home/0.2.0" ]; then
+        mkdir -p "$OUT/eco-home.tmp.$$"
+        cp -a "$HOME/.eco/0.2.0" "$OUT/eco-home.tmp.$$/"
         mkdir -p "$OUT/eco-home"
-        cp -a "$HOME/.eco/0.2.0" "$OUT/eco-home/"
+        mv -T "$OUT/eco-home.tmp.$$/0.2.0" "$OUT/eco-home/0.2.0" 2>/dev/null || true
+        rm -rf "$OUT/eco-home.tmp.$$"
     fi
-    python3 "$PY" candidates > "$OUT/candidates.tsv"
-    for s in $(cut -f1 "$OUT/candidates.tsv" | sort -u); do
+    python3 "$PY" candidates > "$OUT/candidates.tsv.$$" && mv -f "$OUT/candidates.tsv.$$" "$OUT/candidates.tsv"
+    # A shadow for every suite under test/ with an elm.json and a src/ (as test/CMakeLists.txt makes
+    # for ELM_TEST_PACKAGES, plus the suites no native runner registers, so `one` works on them).
+    local s
+    for s in $(cd "$REPO/test" && for d in */; do d=${d%/}; [ -f "$d/elm.json" ] && [ -d "$d/src" ] && echo "$d"; done); do
         mkdir -p "$OUT/$s"
-        # Copy elm.json once, keeping its mtime (a fresh mtime makes the compiler redo the
-        # project's dependency details on every run).
-        [ -f "$OUT/$s/elm.json" ] || cp -p "$REPO/test/$s/elm.json" "$OUT/$s/elm.json"
-        [ -e "$OUT/$s/src" ] || ln -s "$REPO/test/$s/src" "$OUT/$s/src"
+        # Copy elm.json with its mtime (a fresh mtime makes the compiler redo the project's
+        # dependency details on every run); copy again whenever the source's differs.
+        if ! cmp -s "$REPO/test/$s/elm.json" "$OUT/$s/elm.json"; then
+            cp -p "$REPO/test/$s/elm.json" "$OUT/$s/elm.json.$$" && mv -f "$OUT/$s/elm.json.$$" "$OUT/$s/elm.json"
+        fi
+        [ -e "$OUT/$s/src" ] || ln -sfn "$REPO/test/$s/src" "$OUT/$s/src"
     done
     python3 "$PY" configs "$OUT/configs"
     echo "candidates: $(wc -l < "$OUT/candidates.tsv")"
@@ -130,6 +159,21 @@ step_variants() {
 }
 
 step_analyse() { python3 "$PY" analyse; }
+
+# suite/e2e/stress: the runner compiles (it owns the compile key and the per-test locks).
+case "${1:-}" in
+    suite|e2e|stress)
+        mode="$1"; shift
+        args=(--compile-only --compile-jobs "$JOBS" --build-dir "$BUILD" --repo-root "$REPO")
+        if [ "$mode" = suite ]; then
+            [ $# -ge 1 ] || { echo "usage: $0 suite <suite>..." >&2; exit 2; }
+            args+=(--suite "$(IFS=,; echo "$*")")
+        else
+            args+=(--tier "$mode")
+        fi
+        exec node "$REPO/test/scripts/run-jvm-e2e.js" "${args[@]}"
+        ;;
+esac
 
 if [ "${1:-}" = one ]; then
     [ $# -ge 3 ] || { echo "usage: $0 one <suite> <Test> [cfg]" >&2; exit 2; }

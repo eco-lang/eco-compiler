@@ -1,7 +1,6 @@
 ---
-status: partial
-updated: 2026-12-12
-remaining: "Part D of sub-plan 08: `eco make --output=x.jar` as an output kind (Terminal/Make.elm Output variant selecting the JVM profile, hand-off to the lowering, runtime jar bundled or on Class-Path; today `.jar` still gives a native executable) and adding `jvm-e2e` to `full` with the `_full_*` optional-suite pattern. Everything else is done: G1 961/961 and G2 78/78 on JDK 27, JVM_* invariants, theory page, user doc."
+status: done
+updated: 2026-12-13
 ---
 
 # JVM backend — master plan
@@ -280,3 +279,8 @@ Theory: `design_docs/theory/backend/jvm-backend.md`. Invariants: `JVM_*` and SPA
 `docker/eco-dev.Dockerfile`); `elm-tests` and `full` were run on 2026-12-12 (results in sub-plan 08,
 Part E). 4: done. 5: done. Not done: sub-plan 08 Part D (`eco make --output=x.jar`, `jvm-e2e` in
 `full`).
+
+## Phase 2 (2026-12-13)
+
+Sub-plan 08 Part D is done by phase 2 (plans/jvm-phase2-08-driver.md). Phase 2 (plans/jvm-phase2-00-master.md)
+extends the backend to every kernel, the full E2E tier, the `.mlir` fixtures and the compiler's self-build.

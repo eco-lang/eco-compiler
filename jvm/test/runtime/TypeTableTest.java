@@ -35,6 +35,26 @@ public final class TypeTableTest {
         t.ok("has meta", tt.hasMeta());
         t.eq("builtin from meta", TypeTable.BUILTIN_SET, tt.builtinOf(1));
         t.eq("meta entry too short", TypeTable.BUILTIN_NONE, tt.builtinOf(2));
+        // Public type_meta accessors (TypeGraph.cpp typeName, typeArgCount, typeArg, recordSlotInNameOrder).
+        t.eq("type name", "Box", tt.typeName(1));
+        t.ok("no name (-1)", tt.typeName(0) == null);
+        t.ok("no name (short meta)", tt.typeName(2) == null);
+        t.eq("type arg count", 2, tt.typeArgCount(1));
+        t.eq("type arg 0", 5, tt.typeArg(1, 0));
+        t.eq("type arg 1", 6, tt.typeArg(1, 1));
+        t.eq("type arg out of range", -1, tt.typeArg(1, 2));
+        t.eq("type arg count without meta items", 0, tt.typeArgCount(0));
+        t.eq("type arg count of an invalid id", 0, tt.typeArgCount(99));
+        t.eq("slot in name order from items", 6, tt.recordSlotInNameOrder(1, 1));
+        t.eq("slot in name order beyond items", 4, tt.recordSlotInNameOrder(1, 4));
+        t.eq("type flags from meta", 1, tt.typeFlags(1));
+        t.eq("type flags of a structural type", 0, tt.typeFlags(0));
+        t.eq("type flags of a short meta entry", 0, tt.typeFlags(2));
+        t.eq("type flags of an invalid id", 0, tt.typeFlags(99));
+        t.eq("func arg 0", 7, tt.funcArg(0));
+        t.eq("func arg -1 entry", -1, tt.funcArg(1));
+        t.eq("func arg out of range", -1, tt.funcArg(2));
+        t.eq("func arg negative index", -1, tt.funcArg(-1));
 
         // Missing sections are empty; no type_meta means name-based recognition.
         TypeTable dict = TypeTable.parse("ecotypetable 1\ntypes 1\n0 4 0 2\nctors 2\n1 0 0 0\n65535 1 0 5\n"

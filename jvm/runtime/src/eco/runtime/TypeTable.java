@@ -402,6 +402,73 @@ public final class TypeTable {
         return ctorFieldCount[c] & 0x7FFFFFFF;
     }
 
+    /** The {@code type_meta} row of {@code id} ({@code nameIndex builtin flags item...}), or null. */
+    private long[] metaRow(int id) {
+        return meta != null && id >= 0 && id < meta.length && meta[id].length >= 3 ? meta[id] : null;
+    }
+
+    /**
+     * The source name of type {@code id} from {@code type_meta} (TypeGraph.cpp {@code typeName}), or
+     * null when the table has no meta for it or its name index is the none value (0xFFFFFFFF).
+     */
+    public String typeName(int id) {
+        long[] m = metaRow(id);
+        if (m == null || m[0] < 0 || (m[0] & 0xFFFFFFFFL) == 0xFFFFFFFFL) {
+            return null;
+        }
+        return string((int) m[0]);
+    }
+
+    /**
+     * The {@code type_meta} flags of {@code id} (TypeInfo.hpp {@code kTypeOpaque} 1,
+     * {@code kTypeFunctionBearing} 2; TypeGraph.cpp {@code isOpaque}, {@code isFunctionBearing}), or 0 when the
+     * table has no meta for it.
+     */
+    public int typeFlags(int id) {
+        long[] m = metaRow(id);
+        return m == null ? 0 : (int) m[2];
+    }
+
+    /**
+     * Entry {@code i} of {@code func_args} (the argument types of function types; TypeGraph.cpp reads
+     * {@code function_arg_type_ids[i]}), or -1 (kNoType) when there is none.
+     */
+    public int funcArg(int i) {
+        return i >= 0 && i < funcArgs.length ? funcArgs[i] : -1;
+    }
+
+    /**
+     * The number of type arguments of {@code id} recorded in {@code type_meta} (TypeGraph.cpp
+     * {@code typeArgCount}): 0 for an invalid id, a record (whose items are its name order) or a type
+     * without meta.
+     */
+    public int typeArgCount(int id) {
+        if (!valid(id) || kind(id) == KIND_RECORD) {
+            return 0;
+        }
+        long[] m = metaRow(id);
+        return m == null ? 0 : m.length - 3;
+    }
+
+    /**
+     * Type argument {@code i} of {@code id} from {@code type_meta} (TypeGraph.cpp {@code typeArg}), or
+     * -1 (kNoType) when there is none.
+     */
+    public int typeArg(int id, int i) {
+        long[] m = metaRow(id);
+        return m == null || i < 0 || 3 + i >= m.length ? -1 : (int) m[3 + i];
+    }
+
+    /**
+     * The slot of record {@code id}'s {@code k}-th field in field-name order (TypeGraph.cpp
+     * {@code recordSlotInNameOrder}): from {@code type_meta}'s items, or {@code k} itself when there is
+     * no such item.
+     */
+    public int recordSlotInNameOrder(int id, int k) {
+        long[] m = metaRow(id);
+        return m == null || k < 0 || 3 + k >= m.length ? k : (int) m[3 + k];
+    }
+
     /** Returns whether the table has {@code type_meta}. */
     public boolean hasMeta() {
         return meta != null;

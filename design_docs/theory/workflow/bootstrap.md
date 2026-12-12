@@ -54,6 +54,12 @@ The native fixed point, at stage 8, covers what the JavaScript check cannot see:
 
 Both checks require every step to be deterministic: the compiler, its MLIR output and, on Linux, the linker must produce the same bytes from the same input. The MLIR compared is bytecode, the compiler's default output format, so the check covers the format that production builds use. Text output exists only as a debugging option.
 
+### A third fixed point, on the JVM
+
+A side chain, outside the nine stages, checks the compiler on the JVM backend ([jvm-backend.md](../backend/jvm-backend.md)). It exposes a third family of failures: a Java kernel whose output depends on the host. Hash values, float text, directory order, Dict order and integer overflow all reach the compiler's output. The JavaScript-hosted stage-1 compiler compiles the compiler under the JVM profile (M1), and `eco-jvmc` lowers that to a jar. The jar must compile a smoke set of tests to exactly what the JavaScript-hosted compiler writes, under the default configuration and the profile. It then compiles the compiler again (M2) to a second jar, and M1 must equal M2 and the two jars must be identical. Each self-compile starts cold in its own project with its own `ECO_HOME`, so no cache carries one host's output into the other. The chain is the targets `eco-compiler-jvm-mlir`, `eco-compiler-jar`, `jvm-bootstrap-smoke`, `eco-compiler-jvm-stage2` and `jvm-bootstrap` (`jvm/bootstrap/CMakeLists.txt`, `test/scripts/jvm-bootstrap.sh`). It is not part of `bootstrap` or `full`.
+
+The fixed point holds (JVM_BOOT_001). The smoke set gives 114 of 114 identical outputs: 38 tests under the default configuration, the profile and `--output=.jar`. M1 took 9:14 on Node with 11.6 GiB peak, and M2 took 5:33 on the JVM with 12.4 GiB. M1 equals M2, and the jars are identical, including the one the JVM-hosted compiler writes with `make --output=.jar`.
+
 ## Which engine runs where
 
 Specialization turns each polymorphic function into separate copies for the concrete types it is used at. The default engine, a solver with lambda-set specialization, produces the best code but is heavy: a Node-hosted self-compile with it needs about the whole V8 heap and may not finish. Stage 5's only job is a correct first native compiler, so it uses a lighter engine that fits in Node. Its MLIR builds stage 6 and nothing else.
@@ -121,6 +127,7 @@ Parent: [build-and-workflow.md](workflow.md). Sibling: [build-system.md](build-s
 - `compiler/scripts/build.sh`: a script inherited from Guida, the compiler Eco's front end is forked from, that builds stage 1 or the npm interface bundle (into `compiler/lib/`, which is not committed) outside CMake, with the same post-processing. It is not part of the chain.
 - `runtime/src/codegen/`: the native back end (`eco-boot-native`) used from stage 6.
 - `ECO_FRONTEND_ONLY`: the stages 1 to 5 configuration. `ECO_MONO_ENGINE=subst`: the light engine in stage 5. `--kernel-package`, `--local-package`: the stage 2 compiler options. `--text-mlir`: text MLIR output.
+- `jvm/bootstrap/CMakeLists.txt`, `test/scripts/jvm-bootstrap.sh`, `test/scripts/jvm-bootstrap-smoke.sh`, `test/jvm/bootstrap-smoke.tsv`: the self-build on the JVM.
 - `docs/bootstrap.md`: stage narrative and test gates. `guides/bootstrap.md`, `guides/bootstrap-fix-loop.md`, `guides/bootstrap-fails.md`: running the chain, the repair loop and recorded failures.
 
 Known disagreements in the repository's documents: `docs/bootstrap.md` and `guides/bootstrap.md` say stock Elm comes from npm, but the build fetches a pinned binary, and they suggest a 12000 MB Node heap where the recipes set 16384 MB. `guides/bootstrap-fix-loop.md` speaks of eight stages; there are nine.

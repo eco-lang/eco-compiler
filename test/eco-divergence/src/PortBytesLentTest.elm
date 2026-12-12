@@ -21,6 +21,7 @@ place; dropped and collected, it is released too.
 -}
 
 -- DIVERGENCE: Elm 0.19.1 rejects Bytes port payloads; there is no host-side lending on the JS backend
+-- SKIP-JVM: tests host-lent buffers and their release after collection (HEAP_097); the JVM heap has no lending or deterministic release
 -- ENV: ECO_TEST_DIRECT_COLLECT=1
 -- CHECK: PortBytesLentTest got: [(0,65536,(0,8355840)),(1,65536,(1,8355840)),(2,65536,(2,8355840))]
 -- CHECK: PortBytesLentTest kept, released: 0

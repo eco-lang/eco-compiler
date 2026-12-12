@@ -1,6 +1,18 @@
-# JVM elm/core kernel
+# JVM kernels
 
-`src/eco/kernel/elm/`: the Java elm/core kernel (and the `VirtualDom.text` stub), one class per
-kernel module, `Elm_Kernel_<Module>_<name>` -> `eco.kernel.elm.<Module>.<name>`. Owner:
-[sub-plan 06](../../plans/jvm-backend-06-kernel.md). Built into `build/jvm/eco-runtime.jar`
-with the runtime by `cmake --build build --target jvm-runtime`.
+`src/eco/kernel/`: the Java kernels of the JVM backend, built into `build/jvm/eco-runtime.jar` with the runtime
+by `cmake --build build --target jvm-runtime`. Each is a port of its C++ kernel (JVM_KERN_002), bound by
+`runtime/src/codegen/jvm/JvmSymbols.cpp` (JVM_KERN_001):
+
+- `elm/`: `Elm_Kernel_<Module>_<name>` -> `eco.kernel.elm.<Module>.<name>`, the elm/* packages
+  (`elm-kernel-cpp/`), with helper packages `bytes`, `json`, `regex`, `time`, `http` and `html` (the HTML
+  writer and XSS filters). Owners: [phase 1 sub-plan 06](../../plans/jvm-backend-06-kernel.md),
+  [phase 2 sub-plan 04](../../plans/jvm-phase2-04-elm-kernels.md).
+- `eco/`: `Eco_Kernel_<Module>_<name>` -> `eco.kernel.eco.<Module>.<name>`, eco/kernel, eco/system and
+  eco/experimental (`eco-kernel-cpp/`, `system-kernel-cpp/`, `experimental-kernel-cpp/`), and
+  `Eco_System_registerManager_<Home>` -> `Managers.registerManager_<Home>`.
+  Owner: [phase 2 sub-plan 05](../../plans/jvm-phase2-05-eco-kernels.md).
+- `platform/`: the scheduler, managers, ports and flags ([sub-plan 02](../../plans/jvm-phase2-02-platform.md),
+  API in `design_docs/jvm-backend/platform.md`).
+- `io/`: the service machinery of the system kernels (errno, handle tables, libc through FFM, signals,
+  streams, files, processes, sockets, TLS, HTTP, WebSocket).

@@ -1,0 +1,447 @@
+tree	package	module	function	kind	symbols	elm_type	mlir_signature	sig_source	cpp_file_line	loc_export	loc_with_callees	calls_closures	async	external_deps	corpus_tests	compiler_selfbuild	jvm_implemented
+eco-kernel-cpp	eco/kernel	Crash	crash	kernel	Eco_Kernel_Crash_crash Eco_Kernel_Crash_crash_Int Eco_Kernel_Crash_crash_Float Eco_Kernel_Crash_crash_Char		(v)->v | _Int (v)->i64 | _Float (v)->f64 | _Char (v)->i32	c++,corpus	eco-kernel-cpp/src/eco-kernel/CrashExports.cpp:9	12	16	N	N	process-exit	5	Y	no
+eco-kernel-cpp	eco/kernel	GC	minorGC	kernel	Eco_Kernel_GC_minorGC		()->v	corpus	eco-kernel-cpp/src/eco-kernel/GCExports.cpp:9	3	7	N	task-sync	gc-runtime	3	N	no
+eco-kernel-cpp	eco/kernel	GC	majorGC	kernel	Eco_Kernel_GC_majorGC		()->v	corpus	eco-kernel-cpp/src/eco-kernel/GCExports.cpp:13	3	7	N	task-sync	gc-runtime	3	Y	no
+eco-kernel-cpp	eco/kernel	Hash	stringWithSeed	kernel	Eco_Kernel_Hash_stringWithSeed		(i64,v)->i64	corpus	eco-kernel-cpp/src/eco-kernel/HashExports.cpp:10	3	41	N	task-sync		1	Y	no
+eco-kernel-cpp	eco/kernel	Hash	string64	kernel	Eco_Kernel_Hash_string64		(i64,v)->i64	c++	eco-kernel-cpp/src/eco-kernel/HashExports.cpp:14	3	44	N	N		0	N	no
+eco-kernel-cpp	eco/kernel	MVar	new	kernel	Eco_Kernel_MVar_new		()->v	corpus	eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:24	6	19	N	task-sync	scheduler-park	26	Y	no
+eco-kernel-cpp	eco/kernel	MVar	read	kernel	Eco_Kernel_MVar_read		(i64)->v	corpus	eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:31	3	15	N	async	scheduler-park	4	Y	no
+eco-kernel-cpp	eco/kernel	MVar	take	kernel	Eco_Kernel_MVar_take		(i64)->v	corpus	eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:35	3	15	N	async	scheduler-park	24	Y	no
+eco-kernel-cpp	eco/kernel	MVar	put	kernel	Eco_Kernel_MVar_put Eco_Kernel_MVar_put_Int Eco_Kernel_MVar_put_Float Eco_Kernel_MVar_put_Char		(i64,v)->v | _Int (i64,i64)->v | _Float (i64,f64)->v | _Char (i64,i32)->v	corpus	eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:39	12	27	N	async	scheduler-park	13	Y	no
+eco-kernel-cpp	eco/kernel	MVar	drop	kernel	Eco_Kernel_MVar_drop		(i64)->v	corpus	eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:58	3	8	N	task-sync	scheduler-park	5	Y	no
+eco-kernel-cpp	eco/kernel	GCRoots	Eco_Kernel_MVar_register_gc_roots	runtime-entry	Eco_Kernel_MVar_register_gc_roots		()->void	c++	eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:62	3	6	N	N		0	N	n/a: native runtime/GC entry
+eco-kernel-cpp	eco/kernel	GCRoots	Eco_Kernel_register_all_gc_roots	runtime-entry	Eco_Kernel_register_all_gc_roots		()->void	c++	eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:82	5	5	N	N		0	N	n/a: native runtime/GC entry
+eco-kernel-cpp	eco/kernel	NativeDriver	lowerAndLink	kernel	Eco_Kernel_NativeDriver_lowerAndLink		(i64,i64,i64,v,v,v)->v	corpus	eco-kernel-cpp/src/eco-kernel/NativeDriverExports.cpp:9	7	23	N	task-sync	files,native-backend(MLIR/LLVM in-process)	0	Y	no
+eco-kernel-cpp	eco/kernel	NativeDriver	lowerAndLinkBytes	kernel	Eco_Kernel_NativeDriver_lowerAndLinkBytes		(v,v)->v	corpus	eco-kernel-cpp/src/eco-kernel/NativeDriverExports.cpp:20	6	15	N	task-sync	files,native-backend(MLIR/LLVM in-process)	1	N	no
+elm-kernel-cpp	eco-runtime	Manager	eco_register_all_effect_managers	manager-hook	eco_register_all_effect_managers		()->void	c++	elm-kernel-cpp/src/EffectManagerRegistry.cpp:13	10	10	N	N		0	N	partial (Task only, eco.kernel.platform.Effects)
+elm-kernel-cpp	elm/browser	Browser	element	kernel	Elm_Kernel_Browser_element		(v)->v	corpus	elm-kernel-cpp/src/browser/BrowserExports.cpp:35	3	3	N	N	stub: pass-through	5	N	no
+elm-kernel-cpp	elm/browser	Browser	document	kernel	Elm_Kernel_Browser_document		(v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:39	3	3	N	N	stub: pass-through	0	N	no
+elm-kernel-cpp	elm/browser	Browser	application	kernel	Elm_Kernel_Browser_application		(v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:43	3	3	N	N	stub: pass-through	0	N	no
+elm-kernel-cpp	elm/browser	Browser	load	kernel	Elm_Kernel_Browser_load		(v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:47	4	27	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	reload	kernel	Elm_Kernel_Browser_reload		(v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:52	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	pushUrl	kernel	Elm_Kernel_Browser_pushUrl		(v,v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:57	5	15	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	replaceUrl	kernel	Elm_Kernel_Browser_replaceUrl		(v,v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:63	5	15	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	go	kernel	Elm_Kernel_Browser_go		(v,i64)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:69	5	15	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	getViewport	kernel	Elm_Kernel_Browser_getViewport		()->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:75	3	8	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	getViewportOf	kernel	Elm_Kernel_Browser_getViewportOf		(v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:79	3	7	N	task-sync	stub: Task fails NotFound id	0	N	no
+elm-kernel-cpp	elm/browser	Browser	setViewport	kernel	Elm_Kernel_Browser_setViewport		(f64,f64)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:83	5	10	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	setViewportOf	kernel	Elm_Kernel_Browser_setViewportOf		(v,f64,f64)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:89	5	9	N	task-sync	stub: Task fails NotFound id	0	N	no
+elm-kernel-cpp	elm/browser	Browser	getElement	kernel	Elm_Kernel_Browser_getElement		(v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:95	3	7	N	task-sync	stub: Task fails NotFound id	0	N	no
+elm-kernel-cpp	elm/browser	Browser	on	kernel	Elm_Kernel_Browser_on		(v,v,v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:99	6	22	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	decodeEvent	kernel	Elm_Kernel_Browser_decodeEvent		(v,v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:106	5	10	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	doc	kernel	Elm_Kernel_Browser_doc		()->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:112	3	8	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	window	kernel	Elm_Kernel_Browser_window		()->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:116	3	8	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	withWindow	kernel	Elm_Kernel_Browser_withWindow		(v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:120	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	rAF	kernel	Elm_Kernel_Browser_rAF		()->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:125	3	8	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	now	kernel	Elm_Kernel_Browser_now		()->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:129	3	8	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	visibilityInfo	kernel	Elm_Kernel_Browser_visibilityInfo		()->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:133	3	8	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Browser	call	kernel	Elm_Kernel_Browser_call		(v,v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:137	4	8	N	task-sync	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Debugger	init	kernel	Elm_Kernel_Debugger_init		(v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:146	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Debugger	isOpen	kernel	Elm_Kernel_Debugger_isOpen		(v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:151	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Debugger	open	kernel	Elm_Kernel_Debugger_open		(v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:156	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Debugger	scroll	kernel	Elm_Kernel_Debugger_scroll		(v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:161	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Debugger	messageToString	kernel	Elm_Kernel_Debugger_messageToString		(v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:166	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Debugger	download	kernel	Elm_Kernel_Debugger_download		(i64,v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:171	5	10	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Debugger	upload	kernel	Elm_Kernel_Debugger_upload		()->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:177	3	8	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/browser	Debugger	unsafeCoerce	kernel	Elm_Kernel_Debugger_unsafeCoerce		(v)->v	c++	elm-kernel-cpp/src/browser/BrowserExports.cpp:181	3	3	N	N	stub: pass-through	0	N	no
+elm-kernel-cpp	elm/bytes	Bytes	width	kernel	Elm_Kernel_Bytes_width		(v)->i64	corpus	elm-kernel-cpp/src/bytes/BytesExports.cpp:320	3	18	N	N		238	Y	no
+elm-kernel-cpp	elm/bytes	Bytes	getHostEndianness	kernel	Elm_Kernel_Bytes_getHostEndianness		(v,v)->v	corpus	elm-kernel-cpp/src/bytes/BytesExports.cpp:327	7	147	N	N		1	N	no
+elm-kernel-cpp	elm/bytes	Bytes	getStringWidth	kernel	Elm_Kernel_Bytes_getStringWidth		(v)->i64	corpus	elm-kernel-cpp/src/bytes/BytesExports.cpp:335	56	358	N	N		18	Y	no
+elm-kernel-cpp	elm/bytes	Bytes	elm_encoder_size	intrinsic-target	elm_encoder_size		(v)->i32	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:410	5	158	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/bytes	Bytes	elm_encoder_write_into	intrinsic-target	elm_encoder_write_into		(v,u8*)->i32	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:416	8	265	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/bytes	Bytes	encode	kernel	Elm_Kernel_Bytes_encode		(v)->v	corpus	elm-kernel-cpp/src/bytes/BytesExports.cpp:425	17	313	N	N		88	Y	no
+elm-kernel-cpp	elm/bytes	Bytes	decode	kernel	Elm_Kernel_Bytes_decode		(v,v)->v	corpus	elm-kernel-cpp/src/bytes/BytesExports.cpp:443	55	239	Y	N		240	Y	no
+elm-kernel-cpp	elm/bytes	Bytes	decodeFailure	kernel	Elm_Kernel_Bytes_decodeFailure		()->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:499	3	3	N	N		15	N	no
+elm-kernel-cpp	elm/bytes	Bytes	read_i8	kernel	Elm_Kernel_Bytes_read_i8		(v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:517	6	40	N	N		10	N	no
+elm-kernel-cpp	elm/bytes	Bytes	read_u8	kernel	Elm_Kernel_Bytes_read_u8		(v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:524	5	39	N	N		98	N	no
+elm-kernel-cpp	elm/bytes	Bytes	read_i16	kernel	Elm_Kernel_Bytes_read_i16		(v,v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:532	10	52	N	N		7	N	no
+elm-kernel-cpp	elm/bytes	Bytes	read_i32	kernel	Elm_Kernel_Bytes_read_i32		(v,v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:543	10	52	N	N		26	N	no
+elm-kernel-cpp	elm/bytes	Bytes	read_u16	kernel	Elm_Kernel_Bytes_read_u16		(v,v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:554	9	51	N	N		39	N	no
+elm-kernel-cpp	elm/bytes	Bytes	read_u32	kernel	Elm_Kernel_Bytes_read_u32		(v,v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:564	9	51	N	N		37	N	no
+elm-kernel-cpp	elm/bytes	Bytes	read_f32	kernel	Elm_Kernel_Bytes_read_f32		(v,v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:574	11	53	N	N		11	N	no
+elm-kernel-cpp	elm/bytes	Bytes	read_f64	kernel	Elm_Kernel_Bytes_read_f64		(v,v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:586	11	53	N	N		12	N	no
+elm-kernel-cpp	elm/bytes	Bytes	read_bytes	kernel	Elm_Kernel_Bytes_read_bytes		(i64,v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:598	10	178	N	N		35	N	no
+elm-kernel-cpp	elm/bytes	Bytes	read_string	kernel	Elm_Kernel_Bytes_read_string		(i64,v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:609	22	209	N	N		106	N	no
+elm-kernel-cpp	elm/bytes	Bytes	write_i8	kernel	Elm_Kernel_Bytes_write_i8		(i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:756	3	14	N	N		0	N	no
+elm-kernel-cpp	elm/bytes	Bytes	write_i16	kernel	Elm_Kernel_Bytes_write_i16		(v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:760	3	21	N	N		0	N	no
+elm-kernel-cpp	elm/bytes	Bytes	write_i32	kernel	Elm_Kernel_Bytes_write_i32		(v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:764	3	21	N	N		0	N	no
+elm-kernel-cpp	elm/bytes	Bytes	write_u8	kernel	Elm_Kernel_Bytes_write_u8		(i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:768	3	14	N	N		0	N	no
+elm-kernel-cpp	elm/bytes	Bytes	write_u16	kernel	Elm_Kernel_Bytes_write_u16		(v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:772	3	21	N	N		0	N	no
+elm-kernel-cpp	elm/bytes	Bytes	write_u32	kernel	Elm_Kernel_Bytes_write_u32		(v,i64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:776	3	21	N	N		0	N	no
+elm-kernel-cpp	elm/bytes	Bytes	write_f32	kernel	Elm_Kernel_Bytes_write_f32		(v,f64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:780	3	21	N	N		0	N	no
+elm-kernel-cpp	elm/bytes	Bytes	write_f64	kernel	Elm_Kernel_Bytes_write_f64		(v,f64)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:784	3	21	N	N		0	N	no
+elm-kernel-cpp	elm/bytes	Bytes	write_bytes	kernel	Elm_Kernel_Bytes_write_bytes		(v)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:788	3	35	N	N		0	N	no
+elm-kernel-cpp	elm/bytes	Bytes	write_string	kernel	Elm_Kernel_Bytes_write_string		(v)->v	c++	elm-kernel-cpp/src/bytes/BytesExports.cpp:792	3	26	N	N		0	N	no
+elm-kernel-cpp	elm/core	Basics	acos	kernel	Elm_Kernel_Basics_acos		(f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:14	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	asin	kernel	Elm_Kernel_Basics_asin		(f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:18	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	atan	kernel	Elm_Kernel_Basics_atan		(f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:22	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	atan2	kernel	Elm_Kernel_Basics_atan2		(f64,f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:26	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	cos	kernel	Elm_Kernel_Basics_cos		(f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:30	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	sin	kernel	Elm_Kernel_Basics_sin		(f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:34	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	tan	kernel	Elm_Kernel_Basics_tan		(f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:38	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	sqrt	kernel	Elm_Kernel_Basics_sqrt		(f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:42	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	log	kernel	Elm_Kernel_Basics_log		(f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:46	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	add	kernel	Elm_Kernel_Basics_add Elm_Kernel_Basics_add_Int Elm_Kernel_Basics_add_Float		(v,v)->v | _Int (i64,i64)->i64 | _Float (f64,f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:98	12	24	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	sub	kernel	Elm_Kernel_Basics_sub Elm_Kernel_Basics_sub_Int Elm_Kernel_Basics_sub_Float		(v,v)->v | _Int (i64,i64)->i64 | _Float (f64,f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:105	12	24	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	mul	kernel	Elm_Kernel_Basics_mul Elm_Kernel_Basics_mul_Int Elm_Kernel_Basics_mul_Float		(v,v)->v | _Int (i64,i64)->i64 | _Float (f64,f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:112	12	24	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	pow	kernel	Elm_Kernel_Basics_pow Elm_Kernel_Basics_pow_Int Elm_Kernel_Basics_pow_Float		(v,v)->v | _Int (i64,i64)->i64 | _Float (f64,f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:119	12	24	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	e	kernel	Elm_Kernel_Basics_e		()->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:159	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	pi	kernel	Elm_Kernel_Basics_pi		()->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:163	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	fdiv	kernel	Elm_Kernel_Basics_fdiv		(f64,f64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:167	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	idiv	kernel	Elm_Kernel_Basics_idiv		(i64,i64)->i64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:171	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	modBy	kernel	Elm_Kernel_Basics_modBy		(i64,i64)->i64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:175	3	15	N	N	files	0	N	yes
+elm-kernel-cpp	elm/core	Basics	remainderBy	kernel	Elm_Kernel_Basics_remainderBy		(i64,i64)->i64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:179	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	ceiling	kernel	Elm_Kernel_Basics_ceiling		(f64)->i64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:183	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	floor	kernel	Elm_Kernel_Basics_floor		(f64)->i64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:187	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	round	kernel	Elm_Kernel_Basics_round		(f64)->i64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:191	3	8	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	truncate	kernel	Elm_Kernel_Basics_truncate		(f64)->i64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:195	3	6	N	N	files	0	N	yes
+elm-kernel-cpp	elm/core	Basics	toFloat	kernel	Elm_Kernel_Basics_toFloat		(i64)->f64	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:199	3	9	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	isInfinite	kernel	Elm_Kernel_Basics_isInfinite		(f64)->v	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:203	3	9	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	isNaN	kernel	Elm_Kernel_Basics_isNaN		(f64)->v	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:207	3	9	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	and	kernel	Elm_Kernel_Basics_and		(v,v)->v	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:211	3	15	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	or	kernel	Elm_Kernel_Basics_or		(v,v)->v	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:215	3	15	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	xor	kernel	Elm_Kernel_Basics_xor		(v,v)->v	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:219	3	15	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Basics	not	kernel	Elm_Kernel_Basics_not		(v)->v	c++	elm-kernel-cpp/src/core/BasicsExports.cpp:223	3	12	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Bitwise	and	kernel	Elm_Kernel_Bitwise_and		(i64,i64)->i64	c++	elm-kernel-cpp/src/core/BitwiseExports.cpp:10	3	9	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Bitwise	or	kernel	Elm_Kernel_Bitwise_or		(i64,i64)->i64	c++	elm-kernel-cpp/src/core/BitwiseExports.cpp:14	3	9	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Bitwise	xor	kernel	Elm_Kernel_Bitwise_xor		(i64,i64)->i64	c++	elm-kernel-cpp/src/core/BitwiseExports.cpp:18	3	9	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Bitwise	complement	kernel	Elm_Kernel_Bitwise_complement		(i64)->i64	c++	elm-kernel-cpp/src/core/BitwiseExports.cpp:22	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Bitwise	shiftLeftBy	kernel	Elm_Kernel_Bitwise_shiftLeftBy		(i64,i64)->i64	c++	elm-kernel-cpp/src/core/BitwiseExports.cpp:26	3	7	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Bitwise	shiftRightBy	kernel	Elm_Kernel_Bitwise_shiftRightBy		(i64,i64)->i64	c++	elm-kernel-cpp/src/core/BitwiseExports.cpp:30	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Bitwise	shiftRightZfBy	kernel	Elm_Kernel_Bitwise_shiftRightZfBy		(i64,i64)->i32	c++	elm-kernel-cpp/src/core/BitwiseExports.cpp:34	3	6	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Char	fromCode	kernel	Elm_Kernel_Char_fromCode		(i64)->i32	c++	elm-kernel-cpp/src/core/CharExports.cpp:12	4	4	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Char	toCode	kernel	Elm_Kernel_Char_toCode		(i32)->i64	c++	elm-kernel-cpp/src/core/CharExports.cpp:23	3	3	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Char	toLower	kernel	Elm_Kernel_Char_toLower		(i32)->i32	corpus	elm-kernel-cpp/src/core/CharExports.cpp:27	4	10	N	N		10	Y	yes
+elm-kernel-cpp	elm/core	Char	toUpper	kernel	Elm_Kernel_Char_toUpper		(i32)->i32	corpus	elm-kernel-cpp/src/core/CharExports.cpp:32	4	10	N	N		21	N	yes
+elm-kernel-cpp	elm/core	Char	toLocaleLower	kernel	Elm_Kernel_Char_toLocaleLower		(i32)->i32	corpus	elm-kernel-cpp/src/core/CharExports.cpp:37	4	7	N	N		3	N	yes
+elm-kernel-cpp	elm/core	Char	toLocaleUpper	kernel	Elm_Kernel_Char_toLocaleUpper		(i32)->i32	corpus	elm-kernel-cpp/src/core/CharExports.cpp:42	4	7	N	N		3	N	yes
+elm-kernel-cpp	elm/core	Debug	log	kernel	Elm_Kernel_Debug_log		(v,v)->v	corpus	elm-kernel-cpp/src/core/DebugExports.cpp:32	11	46	N	N		5	N	yes
+elm-kernel-cpp	elm/core	Debug	todo	kernel	Elm_Kernel_Debug_todo Elm_Kernel_Debug_todo_Int Elm_Kernel_Debug_todo_Float Elm_Kernel_Debug_todo_Char		(v)->v | _Int (v)->i64 | _Float (v)->f64 | _Char (v)->i32	c++,corpus	elm-kernel-cpp/src/core/DebugExports.cpp:44	14	133	N	N	process-exit	7	N	yes
+elm-kernel-cpp	elm/core	Debug	toString	kernel	Elm_Kernel_Debug_toString		(v)->v	c++	elm-kernel-cpp/src/core/DebugExports.cpp:58	3	3	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Debug	toString_typed	kernel	Elm_Kernel_Debug_toString_typed Elm_Kernel_Debug_toString_typed_Int Elm_Kernel_Debug_toString_typed_Float Elm_Kernel_Debug_toString_typed_Char		(v,i64)->v | _Int (i64,i64)->v | _Float (f64,i64)->v | _Char (i32,i64)->v	c++,corpus	elm-kernel-cpp/src/core/DebugExports.cpp:64	14	5	N	N		53	N	yes
+elm-kernel-cpp	elm/core	JsArray	empty	kernel	Elm_Kernel_JsArray_empty		()->v	corpus	elm-kernel-cpp/src/core/JsArrayExports.cpp:463	4	10	N	N		135	Y	yes
+elm-kernel-cpp	elm/core	JsArray	singleton	kernel	Elm_Kernel_JsArray_singleton Elm_Kernel_JsArray_singleton_Int Elm_Kernel_JsArray_singleton_Float Elm_Kernel_JsArray_singleton_Char		(v)->v | _Int (i64)->v | _Float (f64)->v | _Char (i32)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:470	6	3	N	N		0	N	yes
+elm-kernel-cpp	elm/core	JsArray	length	kernel	Elm_Kernel_JsArray_length		(v)->i64	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:474	5	30	N	N		0	N	yes
+elm-kernel-cpp	elm/core	JsArray	unsafeGet	kernel	Elm_Kernel_JsArray_unsafeGet Elm_Kernel_JsArray_unsafeGet_Int		(v,v)->v | _Int (i64,v)->v	c++,corpus	elm-kernel-cpp/src/core/JsArrayExports.cpp:480	21	97	N	N		2	N	yes
+elm-kernel-cpp	elm/core	JsArray	unsafeSet	kernel	Elm_Kernel_JsArray_unsafeSet Elm_Kernel_JsArray_unsafeSet_Int Elm_Kernel_JsArray_unsafeSet_Float Elm_Kernel_JsArray_unsafeSet_Char		(v,v,v)->v | _Int (i64,i64,v)->v | _Float (i64,f64,v)->v | _Char (i64,i32,v)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:487	52	202	N	N		0	N	yes
+elm-kernel-cpp	elm/core	JsArray	push	kernel	Elm_Kernel_JsArray_push Elm_Kernel_JsArray_push_Int Elm_Kernel_JsArray_push_Float Elm_Kernel_JsArray_push_Char		(v,v)->v | _Int (i64,v)->v | _Float (f64,v)->v | _Char (i32,v)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:514	28	196	N	N		0	N	yes
+elm-kernel-cpp	elm/core	JsArray	slice	kernel	Elm_Kernel_JsArray_slice Elm_Kernel_JsArray_slice_Int		(v,v,v)->v | _Int (i64,i64,v)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:540	40	189	N	N		0	N	yes
+elm-kernel-cpp	elm/core	JsArray	appendN	kernel	Elm_Kernel_JsArray_appendN Elm_Kernel_JsArray_appendN_Int		(v,v,v)->v | _Int (i64,v,v)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:578	63	222	N	N		0	N	yes
+elm-kernel-cpp	elm/core	JsArray	initialize	kernel	Elm_Kernel_JsArray_initialize Elm_Kernel_JsArray_initialize_Int Elm_Kernel_JsArray_initialize_Int_Int Elm_Kernel_JsArray_initialize_Int_Float Elm_Kernel_JsArray_initialize_Int_Char		(v,v,v)->v | _Int (i64,i64,v)->v | _Int_Int (i64,i64,v)->v | _Int_Float (i64,i64,v)->v | _Int_Char (i64,i64,v)->v	c++,corpus	elm-kernel-cpp/src/core/JsArrayExports.cpp:645	15	43	Y	N		23	N	yes
+elm-kernel-cpp	elm/core	JsArray	initializeFromList	kernel	Elm_Kernel_JsArray_initializeFromList Elm_Kernel_JsArray_initializeFromList_Int Elm_Kernel_JsArray_initializeFromList_Int_Int Elm_Kernel_JsArray_initializeFromList_Int_Float Elm_Kernel_JsArray_initializeFromList_Int_Char		(v,v)->v | _Int (i64,v)->v | _Int_Int (i64,v)->v | _Int_Float (i64,v)->v | _Int_Char (i64,v)->v	c++,corpus	elm-kernel-cpp/src/core/JsArrayExports.cpp:649	22	206	N	N		115	Y	yes
+elm-kernel-cpp	elm/core	JsArray	map	kernel	Elm_Kernel_JsArray_map Elm_Kernel_JsArray_map_Int Elm_Kernel_JsArray_map_Float Elm_Kernel_JsArray_map_Char		(v,v)->v | _Int (v,v)->v | _Float (v,v)->v | _Char (v,v)->v	corpus	elm-kernel-cpp/src/core/JsArrayExports.cpp:655	6	64	Y	N		33	N	yes
+elm-kernel-cpp	elm/core	JsArray	indexedMap	kernel	Elm_Kernel_JsArray_indexedMap Elm_Kernel_JsArray_indexedMap_Int Elm_Kernel_JsArray_indexedMap_Int_Int Elm_Kernel_JsArray_indexedMap_Int_Float Elm_Kernel_JsArray_indexedMap_Int_Char		(v,v,v)->v | _Int (v,i64,v)->v | _Int_Int (v,i64,v)->v | _Int_Float (v,i64,v)->v | _Int_Char (v,i64,v)->v	c++,corpus	elm-kernel-cpp/src/core/JsArrayExports.cpp:659	15	70	Y	N		8	N	yes
+elm-kernel-cpp	elm/core	JsArray	foldl	kernel	Elm_Kernel_JsArray_foldl		(v,v,v)->v	corpus	elm-kernel-cpp/src/core/JsArrayExports.cpp:779	3	110	Y	N		55	Y	yes
+elm-kernel-cpp	elm/core	JsArray	foldr	kernel	Elm_Kernel_JsArray_foldr		(v,v,v)->v	corpus	elm-kernel-cpp/src/core/JsArrayExports.cpp:783	3	110	Y	N		76	N	yes
+elm-kernel-cpp	elm/core	Intrinsic	elm_array_empty	intrinsic-target	elm_array_empty		()->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:792	4	10	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Intrinsic	elm_array_singleton_int	intrinsic-target	elm_array_singleton_int		(i64)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:797	7	13	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Intrinsic	elm_array_singleton_float	intrinsic-target	elm_array_singleton_float		(f64)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:805	7	13	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Intrinsic	elm_array_singleton_char	intrinsic-target	elm_array_singleton_char		(i32)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:815	7	13	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Intrinsic	elm_array_singleton_box	intrinsic-target	elm_array_singleton_box		(v)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:823	11	146	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Intrinsic	elm_array_push_int	intrinsic-target	elm_array_push_int		(i64,v)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:837	9	59	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Intrinsic	elm_array_push_float	intrinsic-target	elm_array_push_float		(f64,v)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:847	9	59	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Intrinsic	elm_array_push_char	intrinsic-target	elm_array_push_char		(i32,v)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:857	9	59	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Intrinsic	elm_array_push_box	intrinsic-target	elm_array_push_box		(v,v)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:867	29	173	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Intrinsic	elm_array_slice	intrinsic-target	elm_array_slice		(i64,i64,v)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:897	34	180	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	JsArray	unsafeInsert	kernel	Elm_Kernel_JsArray_unsafeInsert		(i64,v,v)->v	corpus	elm-kernel-cpp/src/core/JsArrayExports.cpp:1020	25	201	N	N		4	Y	yes
+elm-kernel-cpp	elm/core	JsArray	removeIndex	kernel	Elm_Kernel_JsArray_removeIndex		(i64,v)->v	corpus	elm-kernel-cpp/src/core/JsArrayExports.cpp:1047	5	36	N	N		1	Y	yes
+elm-kernel-cpp	elm/core	Intrinsic	elm_array_append_n	intrinsic-target	elm_array_append_n		(i64,v,v)->v	c++	elm-kernel-cpp/src/core/JsArrayExports.cpp:1108	53	197	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	List	cons	kernel	Elm_Kernel_List_cons Elm_Kernel_List_cons_Int Elm_Kernel_List_cons_Float Elm_Kernel_List_cons_Char		(v,v)->v | _Int (i64,v)->v | _Float (f64,v)->v | _Char (i32,v)->v	c++	elm-kernel-cpp/src/core/ListExports.cpp:560	23	149	N	N		0	N	yes
+elm-kernel-cpp	elm/core	List	fromArray	kernel	Elm_Kernel_List_fromArray		(v)->v	corpus	elm-kernel-cpp/src/core/ListExports.cpp:590	20	187	N	N		332	Y	yes
+elm-kernel-cpp	elm/core	List	toArray	kernel	Elm_Kernel_List_toArray		(v)->v	corpus	elm-kernel-cpp/src/core/ListExports.cpp:611	19	205	N	N		342	Y	yes
+elm-kernel-cpp	elm/core	List	map2	kernel	Elm_Kernel_List_map2 Elm_Kernel_List_map2_Int Elm_Kernel_List_map2_Float Elm_Kernel_List_map2_Char		(v,v,v)->v | _Int (v,v,v)->v | _Float (v,v,v)->v | _Char (v,v,v)->v	corpus	elm-kernel-cpp/src/core/ListExports.cpp:639	6	12	N	N		187	N	yes
+elm-kernel-cpp	elm/core	List	map3	kernel	Elm_Kernel_List_map3 Elm_Kernel_List_map3_Int Elm_Kernel_List_map3_Float Elm_Kernel_List_map3_Char		(v,v,v,v)->v | _Int (v,v,v,v)->v | _Float (v,v,v,v)->v | _Char (v,v,v,v)->v	c++,corpus	elm-kernel-cpp/src/core/ListExports.cpp:646	12	13	N	N		12	N	yes
+elm-kernel-cpp	elm/core	List	map4	kernel	Elm_Kernel_List_map4 Elm_Kernel_List_map4_Int Elm_Kernel_List_map4_Float Elm_Kernel_List_map4_Char		(v,v,v,v,v)->v | _Int (v,v,v,v,v)->v | _Float (v,v,v,v,v)->v | _Char (v,v,v,v,v)->v	c++,corpus	elm-kernel-cpp/src/core/ListExports.cpp:659	12	14	N	N		2	N	yes
+elm-kernel-cpp	elm/core	List	map5	kernel	Elm_Kernel_List_map5 Elm_Kernel_List_map5_Int Elm_Kernel_List_map5_Float Elm_Kernel_List_map5_Char		(v,v,v,v,v,v)->v | _Int (v,v,v,v,v,v)->v | _Float (v,v,v,v,v,v)->v | _Char (v,v,v,v,v,v)->v	c++,corpus	elm-kernel-cpp/src/core/ListExports.cpp:672	12	15	N	N		2	N	yes
+elm-kernel-cpp	elm/core	List	reverse	kernel	Elm_Kernel_List_reverse		(v)->v	corpus	elm-kernel-cpp/src/core/ListExports.cpp:694	4	142	N	N		776	N	yes
+elm-kernel-cpp	elm/core	List	append	kernel	Elm_Kernel_List_append		(v,v)->v	corpus	elm-kernel-cpp/src/core/ListExports.cpp:699	5	165	N	N		162	N	yes
+elm-kernel-cpp	elm/core	List	concat	kernel	Elm_Kernel_List_concat		(v)->v	corpus	elm-kernel-cpp/src/core/ListExports.cpp:705	4	139	N	N		160	N	yes
+elm-kernel-cpp	elm/core	List	take	kernel	Elm_Kernel_List_take		(i64,v)->v	corpus	elm-kernel-cpp/src/core/ListExports.cpp:710	4	139	N	N		150	N	yes
+elm-kernel-cpp	elm/core	List	drop	kernel	Elm_Kernel_List_drop		(i64,v)->v	c++	elm-kernel-cpp/src/core/ListExports.cpp:715	4	139	N	N		0	N	yes
+elm-kernel-cpp	elm/core	List	sortBy	kernel	Elm_Kernel_List_sortBy		(v,v)->v	corpus	elm-kernel-cpp/src/core/ListExports.cpp:720	106	386	Y	N		57	Y	yes
+elm-kernel-cpp	elm/core	List	sortWith	kernel	Elm_Kernel_List_sortWith		(v,v)->v	corpus	elm-kernel-cpp/src/core/ListExports.cpp:827	73	303	Y	N		26	N	yes
+elm-kernel-cpp	elm/core	Platform	batch	kernel	Elm_Kernel_Platform_batch		(v)->v	corpus	elm-kernel-cpp/src/core/PlatformExports.cpp:82	8	143	N	N		608	Y	yes
+elm-kernel-cpp	elm/core	Platform	map	kernel	Elm_Kernel_Platform_map		(v,v)->v	corpus	elm-kernel-cpp/src/core/PlatformExports.cpp:91	11	146	N	N		13	N	yes
+elm-kernel-cpp	elm/core	Platform	sendToApp	kernel	Elm_Kernel_Platform_sendToApp		(v,v)->v	c++	elm-kernel-cpp/src/core/PlatformExports.cpp:103	4	25	Y	task-sync		0	N	yes
+elm-kernel-cpp	elm/core	Platform	sendToSelf	kernel	Elm_Kernel_Platform_sendToSelf		(v,v)->v	c++	elm-kernel-cpp/src/core/PlatformExports.cpp:108	4	23	N	task-sync		0	N	yes
+elm-kernel-cpp	elm/core	Platform	worker	kernel	Elm_Kernel_Platform_worker		(v)->v	corpus	elm-kernel-cpp/src/core/PlatformExports.cpp:113	6	141	N	N		603	Y	yes
+elm-kernel-cpp	elm/core	Platform	leaf	kernel	Elm_Kernel_Platform_leaf Elm_Kernel_Platform_leaf_Int Elm_Kernel_Platform_leaf_Float Elm_Kernel_Platform_leaf_Char		(v,v)->v | _Int (v,i64)->v | _Float (v,f64)->v | _Char (v,i32)->v	c++,corpus	elm-kernel-cpp/src/core/PlatformExports.cpp:120	16	146	N	N		516	Y	yes
+elm-kernel-cpp	elm/core	Platform	registerIncomingPort	kernel	Elm_Kernel_Platform_registerIncomingPort		(v,v,v)->v	corpus	elm-kernel-cpp/src/core/PlatformExports.cpp:155	4	30	N	N		26	N	no
+elm-kernel-cpp	elm/core	Platform	registerOutgoingPort	kernel	Elm_Kernel_Platform_registerOutgoingPort		(v)->v	corpus	elm-kernel-cpp/src/core/PlatformExports.cpp:160	4	30	N	N		28	N	no
+elm-kernel-cpp	elm/core	Platform	registerFlagsType	kernel	Elm_Kernel_Platform_registerFlagsType		(i64)->v	c++	elm-kernel-cpp/src/core/PlatformExports.cpp:166	4	25	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Platform	registerFlagsInit	kernel	Elm_Kernel_Platform_registerFlagsInit		(v)->v	c++	elm-kernel-cpp/src/core/PlatformExports.cpp:172	4	154	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Process	sleep	kernel	Elm_Kernel_Process_sleep		(f64)->v	corpus	elm-kernel-cpp/src/core/ProcessExports.cpp:55	7	39	N	async	clock	118	N	yes
+elm-kernel-cpp	elm/core	Scheduler	succeed	kernel	Elm_Kernel_Scheduler_succeed Elm_Kernel_Scheduler_succeed_Int Elm_Kernel_Scheduler_succeed_Float Elm_Kernel_Scheduler_succeed_Char		(v)->v | _Int (i64)->v | _Float (f64)->v | _Char (i32)->v	c++,corpus	elm-kernel-cpp/src/core/SchedulerExports.cpp:16	16	141	N	N		483	Y	yes
+elm-kernel-cpp	elm/core	Scheduler	fail	kernel	Elm_Kernel_Scheduler_fail Elm_Kernel_Scheduler_fail_Int Elm_Kernel_Scheduler_fail_Float Elm_Kernel_Scheduler_fail_Char		(v)->v | _Int (i64)->v | _Float (f64)->v | _Char (i32)->v	c++,corpus	elm-kernel-cpp/src/core/SchedulerExports.cpp:23	16	144	N	N		307	Y	yes
+elm-kernel-cpp	elm/core	Scheduler	andThen	kernel	Elm_Kernel_Scheduler_andThen		(v,v)->v	corpus	elm-kernel-cpp/src/core/SchedulerExports.cpp:58	8	143	N	N		483	Y	yes
+elm-kernel-cpp	elm/core	Scheduler	onError	kernel	Elm_Kernel_Scheduler_onError		(v,v)->v	corpus	elm-kernel-cpp/src/core/SchedulerExports.cpp:67	8	143	N	N		352	Y	yes
+elm-kernel-cpp	elm/core	Scheduler	spawn	kernel	Elm_Kernel_Scheduler_spawn		(v)->v	corpus	elm-kernel-cpp/src/core/SchedulerExports.cpp:76	6	141	N	N		86	Y	yes
+elm-kernel-cpp	elm/core	Scheduler	kill	kernel	Elm_Kernel_Scheduler_kill		(v)->v	corpus	elm-kernel-cpp/src/core/SchedulerExports.cpp:83	6	141	N	N		14	N	yes
+elm-kernel-cpp	elm/core	String	length	kernel	Elm_Kernel_String_length		(v)->i64	c++	elm-kernel-cpp/src/core/StringExports.cpp:20	10	188	N	N		0	N	yes
+elm-kernel-cpp	elm/core	String	append	kernel	Elm_Kernel_String_append		(v,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:31	4	60	N	N		3	N	yes
+elm-kernel-cpp	elm/core	String	join	kernel	Elm_Kernel_String_join		(v,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:36	4	167	N	N		342	Y	yes
+elm-kernel-cpp	elm/core	String	cons	kernel	Elm_Kernel_String_cons		(i32,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:43	5	45	N	N		139	Y	yes
+elm-kernel-cpp	elm/core	String	uncons	kernel	Elm_Kernel_String_uncons		(v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:49	4	41	N	N		43	Y	yes
+elm-kernel-cpp	elm/core	String	fromList	kernel	Elm_Kernel_String_fromList		(v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:54	4	185	N	N		112	Y	yes
+elm-kernel-cpp	elm/core	String	slice	kernel	Elm_Kernel_String_slice		(i64,i64,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:59	4	41	N	N		401	N	yes
+elm-kernel-cpp	elm/core	String	split	kernel	Elm_Kernel_String_split		(v,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:64	4	41	N	N		332	Y	yes
+elm-kernel-cpp	elm/core	String	lines	kernel	Elm_Kernel_String_lines		(v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:69	4	135	N	N		29	Y	yes
+elm-kernel-cpp	elm/core	String	words	kernel	Elm_Kernel_String_words		(v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:74	4	134	N	N		10	Y	yes
+elm-kernel-cpp	elm/core	String	reverse	kernel	Elm_Kernel_String_reverse		(v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:79	4	41	N	N		16	N	yes
+elm-kernel-cpp	elm/core	String	toUpper	kernel	Elm_Kernel_String_toUpper		(v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:84	4	44	N	N		14	Y	yes
+elm-kernel-cpp	elm/core	String	toLower	kernel	Elm_Kernel_String_toLower		(v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:89	4	44	N	N		305	Y	yes
+elm-kernel-cpp	elm/core	String	trim	kernel	Elm_Kernel_String_trim		(v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:94	4	41	N	N		62	Y	yes
+elm-kernel-cpp	elm/core	String	trimLeft	kernel	Elm_Kernel_String_trimLeft		(v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:99	4	41	N	N		3	Y	yes
+elm-kernel-cpp	elm/core	String	trimRight	kernel	Elm_Kernel_String_trimRight		(v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:104	4	41	N	N		3	N	yes
+elm-kernel-cpp	elm/core	String	startsWith	kernel	Elm_Kernel_String_startsWith		(v,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:109	3	40	N	N		320	Y	yes
+elm-kernel-cpp	elm/core	String	endsWith	kernel	Elm_Kernel_String_endsWith		(v,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:113	3	37	N	N		70	Y	yes
+elm-kernel-cpp	elm/core	String	contains	kernel	Elm_Kernel_String_contains		(v,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:117	3	34	N	N		155	Y	yes
+elm-kernel-cpp	elm/core	String	indexes	kernel	Elm_Kernel_String_indexes		(v,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:121	4	38	N	N		312	Y	yes
+elm-kernel-cpp	elm/core	String	toInt	kernel	Elm_Kernel_String_toInt		(v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:126	4	41	N	N		150	Y	yes
+elm-kernel-cpp	elm/core	String	toFloat	kernel	Elm_Kernel_String_toFloat		(v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:131	4	44	N	N		27	Y	yes
+elm-kernel-cpp	elm/core	String	fromNumber	kernel	Elm_Kernel_String_fromNumber Elm_Kernel_String_fromNumber_Int Elm_Kernel_String_fromNumber_Float		(v)->v | _Int (i64)->v | _Float (f64)->v	c++	elm-kernel-cpp/src/core/StringExports.cpp:136	15	50	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Intrinsic	elm_string_from_int	intrinsic-target	elm_string_from_int		(i64)->v	c++	elm-kernel-cpp/src/core/StringExports.cpp:158	4	10	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Intrinsic	elm_string_from_double	intrinsic-target	elm_string_from_double		(f64)->v	c++	elm-kernel-cpp/src/core/StringExports.cpp:163	4	10	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	String	map	kernel	Elm_Kernel_String_map		(v,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:297	31	274	Y	N		58	N	yes
+elm-kernel-cpp	elm/core	String	filter	kernel	Elm_Kernel_String_filter		(v,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:329	34	288	Y	N		13	N	yes
+elm-kernel-cpp	elm/core	String	any	kernel	Elm_Kernel_String_any		(v,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:364	29	261	Y	N		78	N	yes
+elm-kernel-cpp	elm/core	String	all	kernel	Elm_Kernel_String_all		(v,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:394	29	261	Y	N		139	N	yes
+elm-kernel-cpp	elm/core	String	foldl	kernel	Elm_Kernel_String_foldl		(v,v,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:424	32	276	Y	N		146	N	yes
+elm-kernel-cpp	elm/core	String	foldr	kernel	Elm_Kernel_String_foldr		(v,v,v)->v	corpus	elm-kernel-cpp/src/core/StringExports.cpp:457	33	277	Y	N		135	N	yes
+elm-kernel-cpp	eco-runtime	Manager	eco_register_task_effect_manager	manager-hook	eco_register_task_effect_manager		()->void	c++	elm-kernel-cpp/src/core/TaskEffectManager.cpp:190	22	120	Y	N		0	N	yes (eco.kernel.platform.TaskManager)
+elm-kernel-cpp	elm/core	Utils	compare	kernel	Elm_Kernel_Utils_compare Elm_Kernel_Utils_compare_Int Elm_Kernel_Utils_compare_Float Elm_Kernel_Utils_compare_Char		(v,v)->v | _Int (i64,i64)->v | _Float (f64,f64)->v | _Char (i32,i32)->v	c++,corpus	elm-kernel-cpp/src/core/UtilsExports.cpp:24	26	42	N	N		29	N	yes
+elm-kernel-cpp	elm/core	Utils	cmp3	kernel	Elm_Kernel_Utils_cmp3		(v,v)->i64	c++	elm-kernel-cpp/src/core/UtilsExports.cpp:35	3	31	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Intrinsic	eco_string_cmp3	intrinsic-target	eco_string_cmp3		(v,v)->i64	c++	elm-kernel-cpp/src/core/UtilsExports.cpp:43	9	41	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Intrinsic	eco_order_from_sign	intrinsic-target	eco_order_from_sign		(i64)->v	c++	elm-kernel-cpp/src/core/UtilsExports.cpp:53	6	10	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Intrinsic	eco_string_cmp_order	intrinsic-target	eco_string_cmp_order		(v,v)->v	c++	elm-kernel-cpp/src/core/UtilsExports.cpp:60	3	3	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Utils	equal	kernel	Elm_Kernel_Utils_equal Elm_Kernel_Utils_equal_Int Elm_Kernel_Utils_equal_Float Elm_Kernel_Utils_equal_Char		(v,v)->v | _Int (i64,i64)->v | _Float (f64,f64)->v | _Char (i32,i32)->v	c++,corpus	elm-kernel-cpp/src/core/UtilsExports.cpp:123	6	29	N	N		4	N	yes
+elm-kernel-cpp	elm/core	Utils	notEqual	kernel	Elm_Kernel_Utils_notEqual Elm_Kernel_Utils_notEqual_Int Elm_Kernel_Utils_notEqual_Float Elm_Kernel_Utils_notEqual_Char		(v,v)->v | _Int (i64,i64)->v | _Float (f64,f64)->v | _Char (i32,i32)->v	c++	elm-kernel-cpp/src/core/UtilsExports.cpp:127	6	29	N	N		0	N	yes
+elm-kernel-cpp	elm/core	Utils	lt	kernel	Elm_Kernel_Utils_lt Elm_Kernel_Utils_lt_Int Elm_Kernel_Utils_lt_Float Elm_Kernel_Utils_lt_Char		(v,v)->v | _Int (i64,i64)->v | _Float (f64,f64)->v | _Char (i32,i32)->v	c++,corpus	elm-kernel-cpp/src/core/UtilsExports.cpp:131	6	36	N	N		12	N	yes
+elm-kernel-cpp	elm/core	Utils	le	kernel	Elm_Kernel_Utils_le Elm_Kernel_Utils_le_Int Elm_Kernel_Utils_le_Float Elm_Kernel_Utils_le_Char		(v,v)->v | _Int (i64,i64)->v | _Float (f64,f64)->v | _Char (i32,i32)->v	c++,corpus	elm-kernel-cpp/src/core/UtilsExports.cpp:135	6	36	N	N		6	N	yes
+elm-kernel-cpp	elm/core	Utils	gt	kernel	Elm_Kernel_Utils_gt Elm_Kernel_Utils_gt_Int Elm_Kernel_Utils_gt_Float Elm_Kernel_Utils_gt_Char		(v,v)->v | _Int (i64,i64)->v | _Float (f64,f64)->v | _Char (i32,i32)->v	c++,corpus	elm-kernel-cpp/src/core/UtilsExports.cpp:139	6	36	N	N		11	N	yes
+elm-kernel-cpp	elm/core	Utils	ge	kernel	Elm_Kernel_Utils_ge Elm_Kernel_Utils_ge_Int Elm_Kernel_Utils_ge_Float Elm_Kernel_Utils_ge_Char		(v,v)->v | _Int (i64,i64)->v | _Float (f64,f64)->v | _Char (i32,i32)->v	c++,corpus	elm-kernel-cpp/src/core/UtilsExports.cpp:143	6	36	N	N		10	N	yes
+elm-kernel-cpp	elm/core	Utils	append	kernel	Elm_Kernel_Utils_append		(v,v)->v	corpus	elm-kernel-cpp/src/core/UtilsExports.cpp:173	10	67	N	N		20	Y	yes
+elm-kernel-cpp	elm/core	Intrinsic	eco_string_append	intrinsic-target	eco_string_append		(v,v)->v	c++	elm-kernel-cpp/src/core/UtilsExports.cpp:188	7	63	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Intrinsic	eco_list_append	intrinsic-target	eco_list_append		(v,v)->v	c++	elm-kernel-cpp/src/core/UtilsExports.cpp:196	14	70	N	N		0	N	n/a: eco.* op target; op absent under profile or lowered inline by eco-jvmc
+elm-kernel-cpp	elm/core	Order	Eco_Runtime_getOrderLT	runtime-entry	Eco_Runtime_getOrderLT		()->v	c++	elm-kernel-cpp/src/core/UtilsExports.cpp:215	1	2	N	N		0	N	n/a: native runtime/GC entry
+elm-kernel-cpp	elm/core	Order	Eco_Runtime_getOrderEQ	runtime-entry	Eco_Runtime_getOrderEQ		()->v	c++	elm-kernel-cpp/src/core/UtilsExports.cpp:216	1	2	N	N		0	N	n/a: native runtime/GC entry
+elm-kernel-cpp	elm/core	Order	Eco_Runtime_getOrderGT	runtime-entry	Eco_Runtime_getOrderGT		()->v	c++	elm-kernel-cpp/src/core/UtilsExports.cpp:217	1	2	N	N		0	N	n/a: native runtime/GC entry
+elm-kernel-cpp	elm/core	Order	Eco_Kernel_Order_register_gc_roots	runtime-entry	Eco_Kernel_Order_register_gc_roots		()->void	c++	elm-kernel-cpp/src/core/UtilsExports.cpp:219	3	4	N	N		0	N	n/a: native runtime/GC entry
+elm-kernel-cpp	elm/file	File	decoder	kernel	Elm_Kernel_File_decoder		()->v	c++	elm-kernel-cpp/src/file/FileExports.cpp:17	3	8	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/file	File	name	kernel	Elm_Kernel_File_name		(v)->v	c++	elm-kernel-cpp/src/file/FileExports.cpp:21	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/file	File	mime	kernel	Elm_Kernel_File_mime		(v)->v	c++	elm-kernel-cpp/src/file/FileExports.cpp:26	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/file	File	size	kernel	Elm_Kernel_File_size		(v)->i64	c++	elm-kernel-cpp/src/file/FileExports.cpp:31	4	11	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/file	File	lastModified	kernel	Elm_Kernel_File_lastModified		(v)->i64	c++	elm-kernel-cpp/src/file/FileExports.cpp:36	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/file	File	toString	kernel	Elm_Kernel_File_toString		(v)->v	c++	elm-kernel-cpp/src/file/FileExports.cpp:41	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/file	File	toBytes	kernel	Elm_Kernel_File_toBytes		(v)->v	c++	elm-kernel-cpp/src/file/FileExports.cpp:46	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/file	File	toUrl	kernel	Elm_Kernel_File_toUrl		(v)->v	c++	elm-kernel-cpp/src/file/FileExports.cpp:51	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/file	File	download	kernel	Elm_Kernel_File_download		(v,v,v)->v	c++	elm-kernel-cpp/src/file/FileExports.cpp:56	6	26	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/file	File	downloadUrl	kernel	Elm_Kernel_File_downloadUrl		(v,v)->v	c++	elm-kernel-cpp/src/file/FileExports.cpp:63	5	10	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/file	File	uploadOne	kernel	Elm_Kernel_File_uploadOne		(v)->v	c++	elm-kernel-cpp/src/file/FileExports.cpp:69	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/file	File	uploadOneOrMore	kernel	Elm_Kernel_File_uploadOneOrMore		(v)->v	c++	elm-kernel-cpp/src/file/FileExports.cpp:74	4	9	N	N	stub: exits 1 "not supported natively"	0	N	no
+elm-kernel-cpp	elm/file	File	makeBytesSafeForInternetExplorer	kernel	Elm_Kernel_File_makeBytesSafeForInternetExplorer		(v)->v	c++	elm-kernel-cpp/src/file/FileExports.cpp:79	3	18	N	N	stub: pass-through	0	N	no
+elm-kernel-cpp	eco-runtime	Manager	eco_register_http_effect_manager	manager-hook	eco_register_http_effect_manager		()->void	c++	elm-kernel-cpp/src/http/HttpEffectManager.cpp:397	24	242	Y	N		0	N	no
+elm-kernel-cpp	elm/http	Http	emptyBody	kernel	Elm_Kernel_Http_emptyBody		()->v	corpus	elm-kernel-cpp/src/http/HttpExports.cpp:852	4	10	N	N		33	N	no
+elm-kernel-cpp	elm/http	Http	pair	kernel	Elm_Kernel_Http_pair		(v,v)->v	corpus	elm-kernel-cpp/src/http/HttpExports.cpp:859	9	144	N	N		9	N	no
+elm-kernel-cpp	elm/http	Http	toTask	kernel	Elm_Kernel_Http_toTask		(v,v,v)->v	corpus	elm-kernel-cpp/src/http/HttpExports.cpp:871	6	154	N	async		10	N	no
+elm-kernel-cpp	elm/http	Http	Eco_Http_toTaskForSpawn	effect-manager-helper	Eco_Http_toTaskForSpawn		(v,v,v,v)->v	c++	elm-kernel-cpp/src/http/HttpExports.cpp:886	17	210	N	async	threads	0	N	no
+elm-kernel-cpp	elm/http	Http	Eco_Http_cancelTracker	effect-manager-helper	Eco_Http_cancelTracker		(v)->void	c++	elm-kernel-cpp/src/http/HttpExports.cpp:914	38	118	N	async	threads	0	N	no
+elm-kernel-cpp	elm/http	Http	expect	kernel	Elm_Kernel_Http_expect		(v,v,v)->v	corpus	elm-kernel-cpp/src/http/HttpExports.cpp:954	11	146	N	N		40	N	no
+elm-kernel-cpp	elm/http	Http	mapExpect	kernel	Elm_Kernel_Http_mapExpect		(v,v)->v	c++	elm-kernel-cpp/src/http/HttpExports.cpp:970	18	178	N	N		0	N	no
+elm-kernel-cpp	elm/http	Http	bytesToBlob	kernel	Elm_Kernel_Http_bytesToBlob		(v,v)->v	corpus	elm-kernel-cpp/src/http/HttpExports.cpp:991	9	159	N	N		1	N	no
+elm-kernel-cpp	elm/http	Http	toDataView	kernel	Elm_Kernel_Http_toDataView		(v)->v	c++	elm-kernel-cpp/src/http/HttpExports.cpp:1003	3	18	N	N		2	N	no
+elm-kernel-cpp	elm/http	Http	toFormData	kernel	Elm_Kernel_Http_toFormData		(v)->v	corpus	elm-kernel-cpp/src/http/HttpExports.cpp:1009	7	142	N	N		2	N	no
+elm-kernel-cpp	elm/json	Json	decodeString	kernel	Elm_Kernel_Json_decodeString		()->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2467	3	6	N	N		90	Y	no
+elm-kernel-cpp	elm/json	Json	decodeBool	kernel	Elm_Kernel_Json_decodeBool		()->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2471	3	6	N	N		159	N	no
+elm-kernel-cpp	elm/json	Json	decodeInt	kernel	Elm_Kernel_Json_decodeInt		()->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2475	3	6	N	N		166	Y	no
+elm-kernel-cpp	elm/json	Json	decodeFloat	kernel	Elm_Kernel_Json_decodeFloat		()->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2479	3	6	N	N		57	N	no
+elm-kernel-cpp	elm/json	Json	decodeNull	kernel	Elm_Kernel_Json_decodeNull Elm_Kernel_Json_decodeNull_Int Elm_Kernel_Json_decodeNull_Float Elm_Kernel_Json_decodeNull_Char		(v)->v | _Int (i64)->v | _Float (f64)->v | _Char (i32)->v	c++,corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2483	12	18	N	N		54	N	no
+elm-kernel-cpp	elm/json	Json	decodeList	kernel	Elm_Kernel_Json_decodeList		(v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2501	3	18	N	N		30	N	no
+elm-kernel-cpp	elm/json	Json	decodeArray	kernel	Elm_Kernel_Json_decodeArray		(v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2505	3	18	N	N		14	N	no
+elm-kernel-cpp	elm/json	Json	decodeField	kernel	Elm_Kernel_Json_decodeField		(v,v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2509	3	22	N	N		146	Y	no
+elm-kernel-cpp	elm/json	Json	decodeIndex	kernel	Elm_Kernel_Json_decodeIndex		(i64,v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2513	3	20	N	N		17	N	no
+elm-kernel-cpp	elm/json	Json	decodeKeyValuePairs	kernel	Elm_Kernel_Json_decodeKeyValuePairs		(v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2517	3	18	N	N		18	N	no
+elm-kernel-cpp	elm/json	Json	decodeValue	kernel	Elm_Kernel_Json_decodeValue		()->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2521	3	6	N	N		301	N	no
+elm-kernel-cpp	elm/json	Json	succeed	kernel	Elm_Kernel_Json_succeed Elm_Kernel_Json_succeed_Int Elm_Kernel_Json_succeed_Float Elm_Kernel_Json_succeed_Char		(v)->v | _Int (i64)->v | _Float (f64)->v | _Char (i32)->v	c++,corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2529	12	18	N	N		361	Y	no
+elm-kernel-cpp	elm/json	Json	fail	kernel	Elm_Kernel_Json_fail		(v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2545	3	18	N	N		4	N	no
+elm-kernel-cpp	elm/json	Json	andThen	kernel	Elm_Kernel_Json_andThen		(v,v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2549	3	22	N	N		127	N	no
+elm-kernel-cpp	elm/json	Json	oneOf	kernel	Elm_Kernel_Json_oneOf		(v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2553	3	18	N	N		57	N	no
+elm-kernel-cpp	elm/json	Json	map1	kernel	Elm_Kernel_Json_map1		(v,v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2561	3	22	N	N		319	N	no
+elm-kernel-cpp	elm/json	Json	map2	kernel	Elm_Kernel_Json_map2		(v,v,v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2594	4	29	N	N		15	Y	no
+elm-kernel-cpp	elm/json	Json	map3	kernel	Elm_Kernel_Json_map3		(v,v,v,v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2599	4	29	N	N		3	N	no
+elm-kernel-cpp	elm/json	Json	map4	kernel	Elm_Kernel_Json_map4		(v,v,v,v,v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2604	4	29	N	N		2	N	no
+elm-kernel-cpp	elm/json	Json	map5	kernel	Elm_Kernel_Json_map5		(v,v,v,v,v,v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2609	4	29	N	N		1	N	no
+elm-kernel-cpp	elm/json	Json	map6	kernel	Elm_Kernel_Json_map6		(v,v,v,v,v,v,v)->v	c++	elm-kernel-cpp/src/json/JsonExports.cpp:2614	4	29	N	N		0	N	no
+elm-kernel-cpp	elm/json	Json	map7	kernel	Elm_Kernel_Json_map7		(v,v,v,v,v,v,v,v)->v	c++	elm-kernel-cpp/src/json/JsonExports.cpp:2619	4	29	N	N		0	N	no
+elm-kernel-cpp	elm/json	Json	map8	kernel	Elm_Kernel_Json_map8		(v,v,v,v,v,v,v,v,v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2624	4	29	N	N		1	N	no
+elm-kernel-cpp	elm/json	Json	run	kernel	Elm_Kernel_Json_run		(v,v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2670	14	557	N	N		51	N	no
+elm-kernel-cpp	elm/json	Json	runOnString	kernel	Elm_Kernel_Json_runOnString		(v,v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2688	28	674	N	N		80	Y	no
+elm-kernel-cpp	elm/json	Json	encode	kernel	Elm_Kernel_Json_encode		(i64,v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2722	13	97	N	N		57	Y	no
+elm-kernel-cpp	elm/json	Json	wrap	kernel	Elm_Kernel_Json_wrap Elm_Kernel_Json_wrap_Int Elm_Kernel_Json_wrap_Float Elm_Kernel_Json_wrap_Char		(v)->v | _Int (i64)->v | _Float (f64)->v | _Char (i32)->v	c++,corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2741	34	258	N	N		76	Y	no
+elm-kernel-cpp	elm/json	Json	encodeNull	kernel	Elm_Kernel_Json_encodeNull		()->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2783	3	3	N	N		14	Y	no
+elm-kernel-cpp	elm/json	Json	emptyArray	kernel	Elm_Kernel_Json_emptyArray		(v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2789	3	18	N	N		38	Y	no
+elm-kernel-cpp	elm/json	Json	emptyObject	kernel	Elm_Kernel_Json_emptyObject		(v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2793	3	18	N	N		28	Y	no
+elm-kernel-cpp	elm/json	Json	addEntry	kernel	Elm_Kernel_Json_addEntry Elm_Kernel_Json_addEntry_Int Elm_Kernel_Json_addEntry_Float Elm_Kernel_Json_addEntry_Char		(v,v,v)->v | _Int (v,i64,v)->v | _Float (v,f64,v)->v | _Char (v,i32,v)->v	c++,corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2799	21	149	Y	N		38	Y	no
+elm-kernel-cpp	elm/json	Json	addField	kernel	Elm_Kernel_Json_addField		(v,v,v)->v	corpus	elm-kernel-cpp/src/json/JsonExports.cpp:2846	5	149	N	N		28	Y	no
+elm-kernel-cpp	elm/parser	Parser	isAsciiCode	kernel	Elm_Kernel_Parser_isAsciiCode		(i64,i64,v)->v	corpus	elm-kernel-cpp/src/parser/ParserExports.cpp:182	6	27	N	N		23	N	no
+elm-kernel-cpp	elm/parser	Parser	isSubChar	kernel	Elm_Kernel_Parser_isSubChar		(v,i64,v)->i64	corpus	elm-kernel-cpp/src/parser/ParserExports.cpp:195	36	93	Y	N		25	N	no
+elm-kernel-cpp	elm/parser	Parser	isSubString	kernel	Elm_Kernel_Parser_isSubString		(v,i64,i64,i64,v)->v	corpus	elm-kernel-cpp/src/parser/ParserExports.cpp:238	28	68	N	N		25	N	no
+elm-kernel-cpp	elm/parser	Parser	findSubString	kernel	Elm_Kernel_Parser_findSubString		(v,i64,i64,i64,v)->v	corpus	elm-kernel-cpp/src/parser/ParserExports.cpp:274	33	70	N	N		10	N	no
+elm-kernel-cpp	elm/parser	Parser	chompBase10	kernel	Elm_Kernel_Parser_chompBase10		(i64,v)->i64	corpus	elm-kernel-cpp/src/parser/ParserExports.cpp:312	12	30	N	N		23	N	no
+elm-kernel-cpp	elm/parser	Parser	consumeBase	kernel	Elm_Kernel_Parser_consumeBase		(i64,i64,v)->v	corpus	elm-kernel-cpp/src/parser/ParserExports.cpp:332	15	37	N	N		23	N	no
+elm-kernel-cpp	elm/parser	Parser	consumeBase16	kernel	Elm_Kernel_Parser_consumeBase16		(i64,v)->v	corpus	elm-kernel-cpp/src/parser/ParserExports.cpp:351	21	43	N	N		23	N	no
+elm-kernel-cpp	elm/regex	Regex	never	kernel	Elm_Kernel_Regex_never		()->v	corpus	elm-kernel-cpp/src/regex/RegexExports.cpp:299	11	71	N	N	regex(SRELL),regex(SRELL, vendored)	16	Y	no
+elm-kernel-cpp	elm/regex	Regex	infinity	kernel	Elm_Kernel_Regex_infinity		()->i64	corpus	elm-kernel-cpp/src/regex/RegexExports.cpp:311	4	4	N	N	regex(SRELL, vendored)	14	N	no
+elm-kernel-cpp	elm/regex	Regex	fromStringWith	kernel	Elm_Kernel_Regex_fromStringWith		(v,v)->v	corpus	elm-kernel-cpp/src/regex/RegexExports.cpp:316	32	100	N	N	regex(SRELL),regex(SRELL, vendored)	16	Y	no
+elm-kernel-cpp	elm/regex	Regex	contains	kernel	Elm_Kernel_Regex_contains		(v,v)->v	corpus	elm-kernel-cpp/src/regex/RegexExports.cpp:349	19	46	N	N	regex(SRELL),regex(SRELL, vendored)	3	N	no
+elm-kernel-cpp	elm/regex	Regex	findAtMost	kernel	Elm_Kernel_Regex_findAtMost		(i64,v,v)->v	corpus	elm-kernel-cpp/src/regex/RegexExports.cpp:369	45	138	N	N	regex(SRELL),regex(SRELL, vendored)	9	Y	no
+elm-kernel-cpp	elm/regex	Regex	replaceAtMost	kernel	Elm_Kernel_Regex_replaceAtMost		(i64,v,v,v)->v	corpus	elm-kernel-cpp/src/regex/RegexExports.cpp:415	73	374	Y	N	regex(SRELL),regex(SRELL, vendored)	5	N	no
+elm-kernel-cpp	elm/regex	Regex	splitAtMost	kernel	Elm_Kernel_Regex_splitAtMost		(i64,v,v)->v	corpus	elm-kernel-cpp/src/regex/RegexExports.cpp:489	60	245	N	N	regex(SRELL),regex(SRELL, vendored)	6	N	no
+elm-kernel-cpp	eco-runtime	Manager	eco_register_time_effect_manager	manager-hook	eco_register_time_effect_manager		()->void	c++	elm-kernel-cpp/src/time/TimeEffectManager.cpp:375	23	149	N	async	threads	0	N	no
+elm-kernel-cpp	elm/time	Time	now	kernel	Elm_Kernel_Time_now		(v)->v	corpus	elm-kernel-cpp/src/time/TimeExports.cpp:278	20	193	Y	task-sync	clock	117	Y	no
+elm-kernel-cpp	elm/time	Time	here	kernel	Elm_Kernel_Time_here		(v)->v	corpus	elm-kernel-cpp/src/time/TimeExports.cpp:299	5	31	N	task-sync	clock,tz(localtime)	1	N	no
+elm-kernel-cpp	elm/time	Time	getZoneName	kernel	Elm_Kernel_Time_getZoneName		(v)->v	corpus	elm-kernel-cpp/src/time/TimeExports.cpp:305	6	38	N	task-sync	tz(localtime/TZ env)	2	N	no
+elm-kernel-cpp	elm/time	Time	setInterval	kernel	Elm_Kernel_Time_setInterval		(f64,v)->v	c++	elm-kernel-cpp/src/time/TimeExports.cpp:312	9	151	N	N	TimerService thread,clock	0	N	no
+elm-kernel-cpp	elm/url	Url	percentEncode	kernel	Elm_Kernel_Url_percentEncode		(v)->v	corpus	elm-kernel-cpp/src/url/UrlExports.cpp:120	19	75	N	N		4	N	no
+elm-kernel-cpp	elm/url	Url	percentDecode	kernel	Elm_Kernel_Url_percentDecode		(v)->v	corpus	elm-kernel-cpp/src/url/UrlExports.cpp:140	35	146	N	N		4	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	text	kernel	Elm_Kernel_VirtualDom_text		(v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:99	3	18	N	N		1257	N	yes
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	node	kernel	Elm_Kernel_VirtualDom_node		(v,v,v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:103	3	15	N	N		16	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	nodeNS	kernel	Elm_Kernel_VirtualDom_nodeNS		(v,v,v,v)->v	c++	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:107	3	10	N	N		3	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	keyedNode	kernel	Elm_Kernel_VirtualDom_keyedNode		(v,v,v)->v	c++	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:111	4	16	N	N		5	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	keyedNodeNS	kernel	Elm_Kernel_VirtualDom_keyedNodeNS		(v,v,v,v)->v	c++	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:116	3	10	N	N		0	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	map	kernel	Elm_Kernel_VirtualDom_map		(v,v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:121	3	15	N	N		6	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	attribute	kernel	Elm_Kernel_VirtualDom_attribute		(v,v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:129	3	20	N	N		5	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	attributeNS	kernel	Elm_Kernel_VirtualDom_attributeNS		(v,v,v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:133	3	20	N	N		3	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	property	kernel	Elm_Kernel_VirtualDom_property		(v,v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:137	3	20	N	N		11	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	style	kernel	Elm_Kernel_VirtualDom_style		(v,v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:141	3	20	N	N		5	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	on	kernel	Elm_Kernel_VirtualDom_on		(v,v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:145	3	15	N	N		3	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	mapAttribute	kernel	Elm_Kernel_VirtualDom_mapAttribute		(v,v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:149	16	68	N	N		3	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	lazyThunk	kernel	Elm_Kernel_VirtualDom_lazyThunk		(v)->v	c++	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:170	4	25	Y	N		0	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	noScript	kernel	Elm_Kernel_VirtualDom_noScript		(v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:179	3	8	N	N		7	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	noOnOrFormAction	kernel	Elm_Kernel_VirtualDom_noOnOrFormAction		(v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:183	4	17	N	N		5	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	noInnerHtmlOrFormAction	kernel	Elm_Kernel_VirtualDom_noInnerHtmlOrFormAction		(v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:188	4	16	N	N		4	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	noJavaScriptUri	kernel	Elm_Kernel_VirtualDom_noJavaScriptUri		(v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:193	3	8	N	N		2	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	noJavaScriptOrHtmlUri	kernel	Elm_Kernel_VirtualDom_noJavaScriptOrHtmlUri		(v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:197	3	12	N	N		5	N	no
+elm-kernel-cpp	elm/virtual-dom	VirtualDom	noJavaScriptOrHtmlJson	kernel	Elm_Kernel_VirtualDom_noJavaScriptOrHtmlJson		(v)->v	corpus	elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:201	5	27	N	N		4	N	no
+system-kernel-cpp	eco/system	Bitmap	index	kernel	Eco_Kernel_Bitmap_index		(i64,i64)->i64	c++	system-kernel-cpp/src/eco-system/Bitmap/BitmapExports.cpp:14	4	4	N	N		0	N	no
+system-kernel-cpp	eco/system	Bitmap	popCount32	kernel	Eco_Kernel_Bitmap_popCount32		(i64)->i64	c++	system-kernel-cpp/src/eco-system/Bitmap/BitmapExports.cpp:19	3	3	N	N		0	N	no
+system-kernel-cpp	eco/system	ChildProcess	run	kernel	Eco_Kernel_ChildProcess_run		(v,v,v,v,v,v)->v	corpus	system-kernel-cpp/src/eco-system/ChildProcess/ChildProcessExports.cpp:24	20	114	Y	async	IoReactor,child-processes,pipes/fds,signals	26	N	no
+system-kernel-cpp	eco/system	Manager	ChildProcess	manager-hook	Eco_System_registerManager_ChildProcess		()->v	c++	system-kernel-cpp/src/eco-system/ChildProcess/ChildProcessManager.cpp:337	6	22	N	N	child-processes	0	N	no
+system-kernel-cpp	eco/system	Dom	fromNode	kernel	Eco_Kernel_Dom_fromNode		(v)->v	corpus	system-kernel-cpp/src/eco-system/Dom/DomExports.cpp:30	5	10	N	N		6	N	no
+system-kernel-cpp	eco/system	Dom	fromAttribute	kernel	Eco_Kernel_Dom_fromAttribute		(v)->v	corpus	system-kernel-cpp/src/eco-system/Dom/DomExports.cpp:38	5	5	N	N		1	N	no
+system-kernel-cpp	eco/system	Dom	toString	kernel	Eco_Kernel_Dom_toString		(v)->v	corpus	system-kernel-cpp/src/eco-system/Dom/DomExports.cpp:46	8	16	N	async		4	N	no
+system-kernel-cpp	eco/system	FNV	hash	kernel	Eco_Kernel_FNV_hash		(v)->i64	c++	system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp:29	3	3	N	N		0	N	no
+system-kernel-cpp	eco/system	FNV	hashed	kernel	Eco_Kernel_FNV_hashed Eco_Kernel_FNV_hashed_Int Eco_Kernel_FNV_hashed_Float Eco_Kernel_FNV_hashed_Char		(v)->v | _Int (i64)->v | _Float (f64)->v | _Char (i32)->v	c++,corpus	system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp:52	50	65	N	N		16	Y	no
+system-kernel-cpp	eco/system	FNV	value	kernel	Eco_Kernel_FNV_value		(v)->v	c++	system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp:113	17	20	N	N		0	N	no
+system-kernel-cpp	eco/system	FileSystem	stat	kernel	Eco_Kernel_FileSystem_stat	Bool -> String -> Task FErr (List Int)	(v,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:22	6	42	N	async	SysWorkPool,files	6	Y	no
+system-kernel-cpp	eco/system	FileSystem	access	kernel	Eco_Kernel_FileSystem_access	Int -> String -> Task FErr ()	(i64,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:30	6	29	N	async	SysWorkPool,files	1	N	no
+system-kernel-cpp	eco/system	FileSystem	chmod	kernel	Eco_Kernel_FileSystem_chmod	Int -> String -> Task FErr ()	(i64,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:38	6	25	N	async	SysWorkPool,files	1	N	no
+system-kernel-cpp	eco/system	FileSystem	chown	kernel	Eco_Kernel_FileSystem_chown	Bool -> Int -> Int -> String -> Task FErr ()	(v,i64,i64,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:46	6	28	N	async	SysWorkPool,files	1	N	no
+system-kernel-cpp	eco/system	FileSystem	utimes	kernel	Eco_Kernel_FileSystem_utimes	Bool -> Int -> Int -> String -> Task FErr ()	(v,i64,i64,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:54	6	43	N	async	SysWorkPool,files	1	Y	no
+system-kernel-cpp	eco/system	FileSystem	rename	kernel	Eco_Kernel_FileSystem_rename	String -> String -> Task FErr ()	(v,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:62	6	31	N	async	SysWorkPool,files	4	Y	no
+system-kernel-cpp	eco/system	FileSystem	realpath	kernel	Eco_Kernel_FileSystem_realpath	String -> Task FErr String	(v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:70	6	51	N	async	SysWorkPool,files	2	Y	no
+system-kernel-cpp	eco/system	FileSystem	copyFile	kernel	Eco_Kernel_FileSystem_copyFile	String -> String -> Task FErr ()	(v,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:78	6	64	N	async	SysWorkPool,files	1	N	no
+system-kernel-cpp	eco/system	FileSystem	appendFile	kernel	Eco_Kernel_FileSystem_appendFile	Bytes -> String -> Task FErr ()	(v,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:86	6	27	N	async	SysWorkPool,files	3	Y	no
+system-kernel-cpp	eco/system	FileSystem	readFile	kernel	Eco_Kernel_FileSystem_readFile	String -> Task FErr Bytes	(v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:94	6	71	N	async	SysWorkPool,files	18	Y	no
+system-kernel-cpp	eco/system	FileSystem	writeFile	kernel	Eco_Kernel_FileSystem_writeFile	Bytes -> String -> Task FErr ()	(v,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:102	6	27	N	async	SysWorkPool,files	29	Y	no
+system-kernel-cpp	eco/system	FileSystem	truncate	kernel	Eco_Kernel_FileSystem_truncate	Int -> String -> Task FErr ()	(i64,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:110	6	27	N	async	SysWorkPool,files	2	N	no
+system-kernel-cpp	eco/system	FileSystem	remove	kernel	Eco_Kernel_FileSystem_remove	Bool -> String -> Task FErr ()	(v,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:118	6	61	N	async	SysWorkPool,files	32	Y	no
+system-kernel-cpp	eco/system	FileSystem	listDirectory	kernel	Eco_Kernel_FileSystem_listDirectory	String -> Task FErr (List ( String, Int ))	(v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:126	6	94	N	async	SysWorkPool,files	6	Y	no
+system-kernel-cpp	eco/system	FileSystem	makeDirectory	kernel	Eco_Kernel_FileSystem_makeDirectory	Bool -> String -> Task FErr ()	(v,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:134	6	38	N	async	SysWorkPool,files	10	Y	no
+system-kernel-cpp	eco/system	FileSystem	makeTempDirectory	kernel	Eco_Kernel_FileSystem_makeTempDirectory	String -> Task FErr String	(v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:142	6	29	N	async	SysWorkPool,files	32	N	no
+system-kernel-cpp	eco/system	FileSystem	link	kernel	Eco_Kernel_FileSystem_link	String -> String -> Task FErr ()	(v,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:150	6	25	N	async	SysWorkPool,files	2	N	no
+system-kernel-cpp	eco/system	FileSystem	symlink	kernel	Eco_Kernel_FileSystem_symlink	String -> String -> Task FErr ()	(v,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:158	6	25	N	async	SysWorkPool,files	4	N	no
+system-kernel-cpp	eco/system	FileSystem	readLink	kernel	Eco_Kernel_FileSystem_readLink	String -> Task FErr String	(v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:166	6	31	N	async	SysWorkPool,files	1	N	no
+system-kernel-cpp	eco/system	FileSystem	unlink	kernel	Eco_Kernel_FileSystem_unlink	String -> Task FErr ()	(v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:174	6	25	N	async	SysWorkPool,files	2	N	no
+system-kernel-cpp	eco/system	FileSystem	open	kernel	Eco_Kernel_FileSystem_open	String -> String -> Task FErr Int	(v,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:183	6	62	N	async	SysWorkPool,files	6	Y	no
+system-kernel-cpp	eco/system	FileSystem	close	kernel	Eco_Kernel_FileSystem_close	Int -> Task FErr ()	(i64)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:191	6	29	N	async	SysWorkPool,files	6	Y	no
+system-kernel-cpp	eco/system	FileSystem	fstat	kernel	Eco_Kernel_FileSystem_fstat	Int -> Task FErr (List Int)	(i64)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:199	6	29	N	async	SysWorkPool,files	2	N	no
+system-kernel-cpp	eco/system	FileSystem	fchmod	kernel	Eco_Kernel_FileSystem_fchmod	Int -> Int -> Task FErr ()	(i64,i64)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:207	6	25	N	async	SysWorkPool,files	1	N	no
+system-kernel-cpp	eco/system	FileSystem	fchown	kernel	Eco_Kernel_FileSystem_fchown	Int -> Int -> Int -> Task FErr ()	(i64,i64,i64)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:215	6	26	N	async	SysWorkPool,files	1	N	no
+system-kernel-cpp	eco/system	FileSystem	futimes	kernel	Eco_Kernel_FileSystem_futimes	Int -> Int -> Int -> Task FErr ()	(i64,i64,i64)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:223	6	30	N	async	SysWorkPool,files	1	N	no
+system-kernel-cpp	eco/system	FileSystem	readFromOffset	kernel	Eco_Kernel_FileSystem_readFromOffset	Int -> Int -> Int -> Task FErr Bytes	(i64,i64,i64)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:231	6	42	N	async	SysWorkPool,files	4	N	no
+system-kernel-cpp	eco/system	FileSystem	writeFromOffset	kernel	Eco_Kernel_FileSystem_writeFromOffset	Int -> Int -> Bytes -> Task FErr ()	(i64,i64,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:239	6	38	N	async	SysWorkPool,files	5	Y	no
+system-kernel-cpp	eco/system	FileSystem	ftruncate	kernel	Eco_Kernel_FileSystem_ftruncate	Int -> Int -> Task FErr ()	(i64,i64)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:247	6	27	N	async	SysWorkPool,files	2	N	no
+system-kernel-cpp	eco/system	FileSystem	fsync	kernel	Eco_Kernel_FileSystem_fsync	Int -> Task FErr ()	(i64)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:255	6	33	N	async	SysWorkPool,files	3	Y	no
+system-kernel-cpp	eco/system	FileSystem	fdatasync	kernel	Eco_Kernel_FileSystem_fdatasync	Int -> Task FErr ()	(i64)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:263	6	31	N	async	SysWorkPool,files	1	N	no
+system-kernel-cpp	eco/system	FileSystem	readFileStream	kernel	Eco_Kernel_FileSystem_readFileStream	Int -> Int -> String -> Task FErr Int	(i64,i64,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:271	6	48	N	async	SysWorkPool,files	5	N	no
+system-kernel-cpp	eco/system	FileSystem	writeFileStream	kernel	Eco_Kernel_FileSystem_writeFileStream	Int -> Int -> String -> Task FErr Int	(i64,i64,v)->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:279	6	49	N	async	SysWorkPool,files	4	N	no
+system-kernel-cpp	eco/system	FileSystem	homeDirectory	kernel	Eco_Kernel_FileSystem_homeDirectory	Task Never String	()->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:287	5	9	N	task-sync	SysWorkPool,files	1	Y	no
+system-kernel-cpp	eco/system	FileSystem	currentWorkingDirectory	kernel	Eco_Kernel_FileSystem_currentWorkingDirectory	Task Never String	()->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:294	5	9	N	task-sync	SysWorkPool,files	1	Y	no
+system-kernel-cpp	eco/system	FileSystem	tmpDirectory	kernel	Eco_Kernel_FileSystem_tmpDirectory	Task Never String	()->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:301	5	9	N	task-sync	SysWorkPool,files	33	N	no
+system-kernel-cpp	eco/system	FileSystem	devNull	kernel	Eco_Kernel_FileSystem_devNull	Task Never String	()->v	corpus	system-kernel-cpp/src/eco-system/FileSystem/FileSystemExports.cpp:308	5	9	N	task-sync	SysWorkPool,files	1	N	no
+system-kernel-cpp	eco/system	Manager	FileSystem	manager-hook	Eco_System_registerManager_FileSystem		()->v	c++	system-kernel-cpp/src/eco-system/FileSystem/FileSystemManager.cpp:287	6	21	N	N		0	N	no
+system-kernel-cpp	eco/system	HttpServer	createServer	kernel	Eco_Kernel_HttpServer_createServer		(v,i64)->v	corpus	system-kernel-cpp/src/eco-system/HttpServer/HttpServerExports.cpp:20	8	38	N	async	IoReactor,OpenSSL(TLS),llhttp,nghttp2,sockets,threads	12	N	no
+system-kernel-cpp	eco/system	HttpServer	respond	kernel	Eco_Kernel_HttpServer_respond		(i64,i64,v,v)->v	corpus	system-kernel-cpp/src/eco-system/HttpServer/HttpServerExports.cpp:31	15	39	N	async	IoReactor,OpenSSL(TLS),llhttp,nghttp2,sockets	37	N	no
+system-kernel-cpp	eco/system	HttpServer	respondHtml	kernel	Eco_Kernel_HttpServer_respondHtml		(i64,i64,v,v,v)->v	corpus	system-kernel-cpp/src/eco-system/HttpServer/HttpServerExports.cpp:50	14	44	N	async	IoReactor,OpenSSL(TLS),llhttp,nghttp2,sockets	37	N	no
+system-kernel-cpp	eco/system	HttpServer	createServerWith	kernel	Eco_Kernel_HttpServer_createServerWith		(v,v,v)->v	corpus	system-kernel-cpp/src/eco-system/HttpServer/HttpServerExports.cpp:70	11	109	Y	async	IoReactor,OpenSSL(TLS),llhttp,nghttp2,sockets,threads	35	N	no
+system-kernel-cpp	eco/system	HttpServer	closeServer	kernel	Eco_Kernel_HttpServer_closeServer		(i64,i64)->v	corpus	system-kernel-cpp/src/eco-system/HttpServer/HttpServerExports.cpp:84	7	28	N	async	IoReactor,OpenSSL(TLS),llhttp,nghttp2,sockets	13	N	no
+system-kernel-cpp	eco/system	HttpServer	takeUpgrade	kernel	Eco_Kernel_HttpServer_takeUpgrade		(i64)->v	corpus	system-kernel-cpp/src/eco-system/HttpServer/HttpServerExports.cpp:96	5	61	N	async	IoReactor,OpenSSL(TLS),llhttp,nghttp2,sockets,threads	10	N	no
+system-kernel-cpp	eco/system	Manager	Http_Server	manager-hook	Eco_System_registerManager_Http_Server		()->v	c++	system-kernel-cpp/src/eco-system/HttpServer/HttpServerManager.cpp:278	6	27	N	N		0	N	no
+system-kernel-cpp	eco/system	HttpStream	send	kernel	Eco_Kernel_HttpStream_send		(v,v,v,v)->v	corpus	system-kernel-cpp/src/eco-system/HttpStream/HttpStreamExports.cpp:19	15	65	N	async	OpenSSL(via curl),libcurl,service thread,sockets	21	Y	no
+system-kernel-cpp	eco/system	SeqDictTrie	remap	kernel	Eco_Kernel_SeqDictTrie_remap		(v,v,v)->v	corpus	system-kernel-cpp/src/eco-system/SeqDictTrie/SeqDictTrieExports.cpp:189	9	14	N	N		3	N	no
+system-kernel-cpp	eco/system	Socket	lookup	kernel	Eco_Kernel_Socket_lookup		(v)->v	corpus	system-kernel-cpp/src/eco-system/Socket/SocketExports.cpp:42	3	21	N	async	DNS(getaddrinfo),IoReactor,sockets,threads	27	N	no
+system-kernel-cpp	eco/system	Socket	tcpConnect	kernel	Eco_Kernel_Socket_tcpConnect		(v,v)->v	corpus	system-kernel-cpp/src/eco-system/Socket/SocketExports.cpp:49	6	44	N	async	DNS(getaddrinfo),IoReactor,sockets	44	N	no
+system-kernel-cpp	eco/system	Socket	unixConnect	kernel	Eco_Kernel_Socket_unixConnect		(v)->v	corpus	system-kernel-cpp/src/eco-system/Socket/SocketExports.cpp:58	3	23	N	async	DNS(getaddrinfo),IoReactor,sockets	4	N	no
+system-kernel-cpp	eco/system	Socket	tcpListen	kernel	Eco_Kernel_Socket_tcpListen		(v,v)->v	corpus	system-kernel-cpp/src/eco-system/Socket/SocketExports.cpp:65	6	45	N	async	DNS(getaddrinfo),IoReactor,sockets,threads	52	N	no
+system-kernel-cpp	eco/system	Socket	unixListen	kernel	Eco_Kernel_Socket_unixListen		(v,v)->v	corpus	system-kernel-cpp/src/eco-system/Socket/SocketExports.cpp:75	6	42	N	async	DNS(getaddrinfo),IoReactor,sockets,threads	4	N	no
+system-kernel-cpp	eco/system	Socket	accept	kernel	Eco_Kernel_Socket_accept		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Socket/SocketExports.cpp:84	5	36	N	async	DNS(getaddrinfo),IoReactor,sockets	55	N	no
+system-kernel-cpp	eco/system	Socket	closeListener	kernel	Eco_Kernel_Socket_closeListener		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Socket/SocketExports.cpp:92	5	45	Y	async	DNS(getaddrinfo),IoReactor,sockets	56	N	no
+system-kernel-cpp	eco/system	Socket	close	kernel	Eco_Kernel_Socket_close		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Socket/SocketExports.cpp:100	5	12	N	async	DNS(getaddrinfo),IoReactor,sockets	33	N	no
+system-kernel-cpp	eco/system	Socket	reset	kernel	Eco_Kernel_Socket_reset		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Socket/SocketExports.cpp:108	5	12	N	async	DNS(getaddrinfo),IoReactor,sockets	2	N	no
+system-kernel-cpp	eco/system	Socket	setNoDelay	kernel	Eco_Kernel_Socket_setNoDelay		(v,i64)->v	corpus	system-kernel-cpp/src/eco-system/Socket/SocketExports.cpp:116	7	24	N	async	DNS(getaddrinfo),IoReactor,sockets	1	N	no
+system-kernel-cpp	eco/system	Socket	setKeepAlive	kernel	Eco_Kernel_Socket_setKeepAlive		(i64,i64)->v	corpus	system-kernel-cpp/src/eco-system/Socket/SocketExports.cpp:127	7	22	N	async	DNS(getaddrinfo),IoReactor,sockets	1	N	no
+system-kernel-cpp	eco/system	Socket	peerCredentials	kernel	Eco_Kernel_Socket_peerCredentials		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Socket/SocketExports.cpp:137	5	19	N	task-sync	DNS(getaddrinfo),IoReactor,sockets	1	N	no
+system-kernel-cpp	eco/system	Manager	Socket	manager-hook	Eco_System_registerManager_Socket		()->v	c++	system-kernel-cpp/src/eco-system/Socket/SocketManager.cpp:200	6	22	N	N		0	N	no
+system-kernel-cpp	eco/system	Socket	udpBind	kernel	Eco_Kernel_Socket_udpBind		(v,v)->v	corpus	system-kernel-cpp/src/eco-system/Socket/UdpExports.cpp:26	9	44	N	async	DNS(getaddrinfo),IoReactor,sockets,threads	12	N	no
+system-kernel-cpp	eco/system	Socket	udpSend	kernel	Eco_Kernel_Socket_udpSend		(v,v,i64)->v	corpus	system-kernel-cpp/src/eco-system/Socket/UdpExports.cpp:38	10	40	N	async	DNS(getaddrinfo),IoReactor,sockets	9	N	no
+system-kernel-cpp	eco/system	Socket	udpReceive	kernel	Eco_Kernel_Socket_udpReceive		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Socket/UdpExports.cpp:51	5	35	N	async	DNS(getaddrinfo),IoReactor,sockets	8	N	no
+system-kernel-cpp	eco/system	Socket	udpClose	kernel	Eco_Kernel_Socket_udpClose		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Socket/UdpExports.cpp:59	5	31	Y	async	DNS(getaddrinfo),IoReactor,sockets	10	N	no
+system-kernel-cpp	eco/system	Socket	udpMembership	kernel	Eco_Kernel_Socket_udpMembership		(v,v,v,i64)->v	corpus	system-kernel-cpp/src/eco-system/Socket/UdpExports.cpp:68	12	48	N	async	DNS(getaddrinfo),IoReactor,sockets	1	N	no
+system-kernel-cpp	eco/system	Manager	Socket_Udp	manager-hook	Eco_System_registerManager_Socket_Udp		()->v	c++	system-kernel-cpp/src/eco-system/Socket/UdpManager.cpp:195	6	22	N	N		0	N	no
+system-kernel-cpp	eco/system	Stream	identity	kernel	Eco_Kernel_Stream_identity		(i64,i64)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:42	7	24	N	task-sync		78	N	no
+system-kernel-cpp	eco/system	Stream	custom	kernel	Eco_Kernel_Stream_custom Eco_Kernel_Stream_custom_Int Eco_Kernel_Stream_custom_Float Eco_Kernel_Stream_custom_Char		(v,v,i64,i64)->v | _Int (v,i64,i64,i64)->v | _Float (v,f64,i64,i64)->v | _Char (v,v,i64,i64)->v	c++,corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:52	24	37	N	task-sync		8	N	no
+system-kernel-cpp	eco/system	Stream	textEncoder	kernel	Eco_Kernel_Stream_textEncoder		()->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:96	5	11	N	task-sync		4	N	no
+system-kernel-cpp	eco/system	Stream	textDecoder	kernel	Eco_Kernel_Stream_textDecoder		()->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:104	5	11	N	task-sync		3	N	no
+system-kernel-cpp	eco/system	Stream	compressor	kernel	Eco_Kernel_Stream_compressor		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:112	5	12	N	task-sync	zlib	2	N	no
+system-kernel-cpp	eco/system	Stream	decompressor	kernel	Eco_Kernel_Stream_decompressor		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:120	5	12	N	task-sync	zlib	3	N	no
+system-kernel-cpp	eco/system	Stream	pipeThrough	kernel	Eco_Kernel_Stream_pipeThrough		(i64,i64)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:128	7	27	N	task-sync		9	N	no
+system-kernel-cpp	eco/system	Stream	pipeTo	kernel	Eco_Kernel_Stream_pipeTo		(i64,i64)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:138	7	30	N	async		8	N	no
+system-kernel-cpp	eco/system	Stream	read	kernel	Eco_Kernel_Stream_read		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:148	5	10	N	async		129	Y	no
+system-kernel-cpp	eco/system	Stream	readChunk	kernel	Eco_Kernel_Stream_readChunk		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:156	5	10	N	async		1	Y	no
+system-kernel-cpp	eco/system	Stream	carryLine	kernel	Eco_Kernel_Stream_carryLine		(v,i64)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:165	7	48	N	task-sync		1	Y	no
+system-kernel-cpp	eco/system	Stream	carryAppend	kernel	Eco_Kernel_Stream_carryAppend		(v,i64)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:175	8	22	N	task-sync		1	Y	no
+system-kernel-cpp	eco/system	Stream	write	kernel	Eco_Kernel_Stream_write Eco_Kernel_Stream_write_Int Eco_Kernel_Stream_write_Float Eco_Kernel_Stream_write_Char		(v,i64)->v | _Int (i64,i64)->v | _Float (f64,i64)->v | _Char (v,i64)->v	c++,corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:187	17	19	N	async		238	Y	no
+system-kernel-cpp	eco/system	Stream	enqueue	kernel	Eco_Kernel_Stream_enqueue Eco_Kernel_Stream_enqueue_Int Eco_Kernel_Stream_enqueue_Float Eco_Kernel_Stream_enqueue_Char		(v,i64)->v | _Int (i64,i64)->v | _Float (f64,i64)->v | _Char (v,i64)->v	c++,corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:198	17	19	N	async		26	N	no
+system-kernel-cpp	eco/system	Stream	closeWritable	kernel	Eco_Kernel_Stream_closeWritable		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:240	5	48	N	async		49	N	no
+system-kernel-cpp	eco/system	Stream	cancelReadable	kernel	Eco_Kernel_Stream_cancelReadable		(v,i64)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:248	8	25	N	task-sync		75	Y	no
+system-kernel-cpp	eco/system	Stream	cancelWritable	kernel	Eco_Kernel_Stream_cancelWritable		(v,i64)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:259	8	25	N	task-sync		9	N	no
+system-kernel-cpp	eco/system	Stream	utf8ToString	kernel	Eco_Kernel_Stream_utf8ToString		(v)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:270	8	44	N	N		20	Y	no
+system-kernel-cpp	eco/system	Stream	stringToUtf8	kernel	Eco_Kernel_Stream_stringToUtf8		(v)->v	corpus	system-kernel-cpp/src/eco-system/Stream/StreamExports.cpp:280	9	20	N	N		235	Y	no
+system-kernel-cpp	eco/system	System	environmentNow	kernel	Eco_Kernel_System_environmentNow		(v)->v	corpus	system-kernel-cpp/src/eco-system/System/SystemExports.cpp:18	5	34	N	N	clock,env	291	N	no
+system-kernel-cpp	eco/system	System	environment	kernel	Eco_Kernel_System_environment		()->v	corpus	system-kernel-cpp/src/eco-system/System/SystemExports.cpp:26	5	11	N	task-sync	env	3	Y	no
+system-kernel-cpp	eco/system	System	getEnvironmentVariables	kernel	Eco_Kernel_System_getEnvironmentVariables		()->v	corpus	system-kernel-cpp/src/eco-system/System/SystemExports.cpp:34	5	23	N	task-sync	env	64	Y	no
+system-kernel-cpp	eco/system	System	exitWithCode	kernel	Eco_Kernel_System_exitWithCode		(i64)->v	corpus	system-kernel-cpp/src/eco-system/System/SystemExports.cpp:42	5	21	N	task-sync	env,process-exit	49	Y	no
+system-kernel-cpp	eco/system	System	setExitCode	kernel	Eco_Kernel_System_setExitCode		(i64)->v	corpus	system-kernel-cpp/src/eco-system/System/SystemExports.cpp:50	5	12	N	task-sync	env	187	N	no
+system-kernel-cpp	eco/system	System	rearmEmptyEventLoop	kernel	Eco_Kernel_System_rearmEmptyEventLoop		()->v	corpus	system-kernel-cpp/src/eco-system/System/SystemExports.cpp:58	5	12	N	task-sync	env	3	N	no
+system-kernel-cpp	eco/system	Manager	System	manager-hook	Eco_System_registerManager_System		()->v	c++	system-kernel-cpp/src/eco-system/System/SystemManager.cpp:297	6	23	N	N		0	N	no
+system-kernel-cpp	eco/system	Terminal	getConfiguration	kernel	Eco_Kernel_Terminal_getConfiguration		()->v	corpus	system-kernel-cpp/src/eco-system/Terminal/TerminalExports.cpp:17	5	24	N	task-sync	stdio/tty	1	N	no
+system-kernel-cpp	eco/system	Terminal	isTerminal	kernel	Eco_Kernel_Terminal_isTerminal		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Terminal/TerminalExports.cpp:25	5	20	N	task-sync	stdio/tty	2	Y	no
+system-kernel-cpp	eco/system	Terminal	setStdInRawMode	kernel	Eco_Kernel_Terminal_setStdInRawMode		(v)->v	corpus	system-kernel-cpp/src/eco-system/Terminal/TerminalExports.cpp:32	5	19	N	task-sync	stdio/tty	1	N	no
+system-kernel-cpp	eco/system	Terminal	setTitle	kernel	Eco_Kernel_Terminal_setTitle		(v)->v	corpus	system-kernel-cpp/src/eco-system/Terminal/TerminalExports.cpp:39	5	28	N	task-sync	stdio/tty	1	N	no
+system-kernel-cpp	eco/system	Manager	Terminal	manager-hook	Eco_System_registerManager_Terminal		()->v	c++	system-kernel-cpp/src/eco-system/Terminal/TerminalManager.cpp:207	6	22	N	N		0	N	no
+system-kernel-cpp	eco/system	Tls	connect	kernel	Eco_Kernel_Tls_connect		(v,v,v)->v	corpus	system-kernel-cpp/src/eco-system/Tls/TlsExports.cpp:32	6	87	N	async	IoReactor,OpenSSL,sockets,threads	12	N	no
+system-kernel-cpp	eco/system	Tls	listen	kernel	Eco_Kernel_Tls_listen		(v,v,v)->v	corpus	system-kernel-cpp/src/eco-system/Tls/TlsExports.cpp:41	6	71	N	async	IoReactor,OpenSSL,sockets,threads	10	N	no
+system-kernel-cpp	eco/system	Tls	info	kernel	Eco_Kernel_Tls_info		(i64)->v	corpus	system-kernel-cpp/src/eco-system/Tls/TlsExports.cpp:50	5	33	N	task-sync	IoReactor,OpenSSL,sockets	8	N	no
+system-kernel-cpp	eco/system	WebSocket	handshakeKey	kernel	Eco_Kernel_WebSocket_handshakeKey		()->v	corpus	system-kernel-cpp/src/eco-system/WebSocket/WebSocketExports.cpp:52	5	19	N	task-sync	IoReactor,sockets	24	N	no
+system-kernel-cpp	eco/system	WebSocket	acceptFor	kernel	Eco_Kernel_WebSocket_acceptFor		(v)->v	corpus	system-kernel-cpp/src/eco-system/WebSocket/WebSocketExports.cpp:60	6	24	N	N	IoReactor,OpenSSL,sockets	33	N	no
+system-kernel-cpp	eco/system	WebSocket	dial	kernel	Eco_Kernel_WebSocket_dial		(v,v,v)->v	corpus	system-kernel-cpp/src/eco-system/WebSocket/WebSocketExports.cpp:70	6	88	N	async	IoReactor,sockets,threads	24	N	no
+system-kernel-cpp	eco/system	WebSocket	readUpgrade	kernel	Eco_Kernel_WebSocket_readUpgrade		(i64,i64)->v	corpus	system-kernel-cpp/src/eco-system/WebSocket/WebSocketExports.cpp:80	6	61	N	async	IoReactor,sockets	23	N	no
+system-kernel-cpp	eco/system	WebSocket	open	kernel	Eco_Kernel_WebSocket_open		(i64,v,v,v,v)->v	corpus	system-kernel-cpp/src/eco-system/WebSocket/WebSocketExports.cpp:92	6	158	N	async	IoReactor,sockets	37	N	no
+system-kernel-cpp	eco/system	WebSocket	reject	kernel	Eco_Kernel_WebSocket_reject		(i64,v)->v	corpus	system-kernel-cpp/src/eco-system/WebSocket/WebSocketExports.cpp:102	8	81	N	async	IoReactor,sockets	31	N	no
+system-kernel-cpp	eco/system	WebSocket	abandon	kernel	Eco_Kernel_WebSocket_abandon		(i64)->v	corpus	system-kernel-cpp/src/eco-system/WebSocket/WebSocketExports.cpp:112	5	24	N	async	IoReactor,sockets	24	N	no
+system-kernel-cpp	eco/system	WebSocket	close	kernel	Eco_Kernel_WebSocket_close		(i64,i64,v)->v	corpus	system-kernel-cpp/src/eco-system/WebSocket/WebSocketExports.cpp:119	9	38	N	async	IoReactor,sockets	21	N	no
+system-kernel-cpp	eco/system	WebSocket	closed	kernel	Eco_Kernel_WebSocket_closed		(i64)->v	corpus	system-kernel-cpp/src/eco-system/WebSocket/WebSocketExports.cpp:130	5	28	N	async	IoReactor,sockets	27	N	no
+system-kernel-cpp	eco/system	WebSocket	ping	kernel	Eco_Kernel_WebSocket_ping		(i64)->v	corpus	system-kernel-cpp/src/eco-system/WebSocket/WebSocketExports.cpp:137	5	25	N	async	IoReactor,sockets	1	N	no
+system-kernel-cpp	eco/system	WebSocket	openOutgoing	kernel	Eco_Kernel_WebSocket_openOutgoing		(i64,i64)->v	corpus	system-kernel-cpp/src/eco-system/WebSocket/WebSocketExports.cpp:144	6	28	N	async	IoReactor,sockets	5	N	no
+system-kernel-cpp	eco/system	Manager	WebSocket	manager-hook	Eco_System_registerManager_WebSocket		()->v	c++	system-kernel-cpp/src/eco-system/WebSocket/WsManager.cpp:415	6	22	N	N		0	N	no

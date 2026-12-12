@@ -3,6 +3,8 @@
 // eco.call (R1 §8.1): always direct in compiler output; an invokestatic
 // through the symbol map, after checking the call's operand and result types
 // against the callee's declaration (the check the native path lacks).
+// func.call (hand-written fixtures) is the same direct call. An indirect
+// eco.call (no callee; the closure first) is a saturated Closure.apply.
 //
 // Closures (D5; R1 §8.2-8.4; runtime/src/codegen/Passes/EcoToLLVMClosures.cpp):
 //
@@ -36,7 +38,7 @@ namespace eco::jvm {
 bool FunctionLowerer::lowerCallOp(mlir::Operation *op, bool &handled) {
     llvm::StringRef n = op->getName().getStringRef();
     handled = true;
-    if (n == "eco.call") {
+    if (n == "eco.call" || n == "func.call") {
         return lowerCall(op);
     }
     if (n == "eco.papCreate") {
@@ -55,7 +57,15 @@ bool FunctionLowerer::lowerCallOp(mlir::Operation *op, bool &handled) {
 bool FunctionLowerer::lowerCall(mlir::Operation *op) {
     auto callee = op->getAttrOfType<mlir::FlatSymbolRefAttr>("callee");
     if (!callee) {
-        return fail(op, "indirect eco.call (without callee) is not supported; closures are applied with eco.papExtend");
+        // An indirect eco.call: a saturated application of the closure in operand 0
+        // (EcoToLLVMClosures.cpp CallOpLowering: remaining_arity must equal the number of new
+        // arguments). Closure.apply handles it exactly as eco.papExtend.
+        auto ra = op->getAttrOfType<mlir::IntegerAttr>("remaining_arity");
+        if (op->getName().getStringRef() != "eco.call" || !ra || op->getNumOperands() < 1 ||
+            ra.getInt() != static_cast<int64_t>(op->getNumOperands() - 1) || op->getNumResults() != 1) {
+            return fail(op, "indirect call without a remaining_arity equal to its new arguments and one result");
+        }
+        return lowerPapExtend(op);
     }
     const FuncSym *f = syms.lookup(callee.getValue());
     if (!f) {

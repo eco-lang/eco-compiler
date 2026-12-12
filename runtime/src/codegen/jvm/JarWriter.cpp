@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <system_error>
 
 namespace eco::jvm {
@@ -223,6 +224,96 @@ Result<std::vector<u8>> JarWriter::build() const {
     le4(out, static_cast<u32>(central.size()));
     le4(out, central_offset);
     le2(out, 0); // Comment length.
+    return out;
+}
+
+namespace {
+
+u32 rd2(const std::vector<u8> &b, size_t at) { return static_cast<u32>(b[at]) | (static_cast<u32>(b[at + 1]) << 8); }
+
+u32 rd4(const std::vector<u8> &b, size_t at) { return rd2(b, at) | (rd2(b, at + 2) << 16); }
+
+} // namespace
+
+Result<std::vector<JarEntry>> readStoredJar(const std::string &path) {
+    std::vector<u8> b;
+    {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            return Error{"cannot open " + path};
+        }
+        b.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        if (f.bad()) {
+            return Error{"cannot read " + path};
+        }
+    }
+    auto bad = [&](const std::string &why) { return Error{path + ": " + why}; };
+    // End of central directory: 22 bytes plus a comment of at most 65535 bytes, at the end.
+    if (b.size() < 22) {
+        return bad("not a jar (too short)");
+    }
+    size_t eocd = std::string::npos;
+    size_t lowest = b.size() >= 22 + 65535 ? b.size() - 22 - 65535 : 0;
+    for (size_t at = b.size() - 22 + 1; at-- > lowest;) {
+        if (rd4(b, at) == 0x06054b50 && at + 22 + rd2(b, at + 20) == b.size()) {
+            eocd = at;
+            break;
+        }
+    }
+    if (eocd == std::string::npos) {
+        return bad("not a jar (no end of central directory)");
+    }
+    if (rd2(b, eocd + 4) != 0 || rd2(b, eocd + 6) != 0 || rd2(b, eocd + 8) != rd2(b, eocd + 10)) {
+        return bad("multi-disk archives are not supported");
+    }
+    u32 count = rd2(b, eocd + 10);
+    size_t cd = rd4(b, eocd + 16);
+    if (count == 0xFFFF || cd == 0xFFFFFFFFu || cd > eocd) {
+        return bad("ZIP64 or malformed central directory");
+    }
+    std::vector<JarEntry> out;
+    out.reserve(count);
+    for (u32 i = 0; i < count; i++) {
+        if (cd + 46 > eocd || rd4(b, cd) != 0x02014b50) {
+            return bad("malformed central directory");
+        }
+        u32 flags = rd2(b, cd + 8);
+        u32 method = rd2(b, cd + 10);
+        u32 crc = rd4(b, cd + 16);
+        u32 csize = rd4(b, cd + 20);
+        u32 usize = rd4(b, cd + 24);
+        u32 name_len = rd2(b, cd + 28);
+        u32 extra_len = rd2(b, cd + 30);
+        u32 comment_len = rd2(b, cd + 32);
+        size_t local = rd4(b, cd + 42);
+        if (cd + 46 + name_len > eocd) {
+            return bad("malformed central directory");
+        }
+        std::string name(b.begin() + static_cast<std::ptrdiff_t>(cd + 46),
+                         b.begin() + static_cast<std::ptrdiff_t>(cd + 46 + name_len));
+        if (flags & 0x1) {
+            return bad("entry " + name + " is encrypted");
+        }
+        if (method != 0 || csize != usize) {
+            return bad("entry " + name + " is compressed; only stored jars can be bundled (jar --create --no-compress)");
+        }
+        if (local + 30 > b.size() || rd4(b, local) != 0x04034b50) {
+            return bad("malformed local header of " + name);
+        }
+        size_t data = local + 30 + rd2(b, local + 26) + rd2(b, local + 28);
+        if (data + usize > b.size()) {
+            return bad("entry " + name + " is truncated");
+        }
+        JarEntry e;
+        e.path = std::move(name);
+        e.data.assign(b.begin() + static_cast<std::ptrdiff_t>(data),
+                      b.begin() + static_cast<std::ptrdiff_t>(data + usize));
+        if (crc32(e.data.data(), e.data.size()) != crc) {
+            return bad("CRC-32 mismatch in entry " + e.path);
+        }
+        out.push_back(std::move(e));
+        cd += 46 + name_len + extra_len + comment_len;
+    }
     return out;
 }
 

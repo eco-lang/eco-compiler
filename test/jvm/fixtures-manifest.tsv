@@ -1,0 +1,530 @@
+# test/jvm/fixtures-manifest.tsv — every .mlir fixture under test/codegen, test/span-codegen,
+# test/jvm/lowering and test/max, and whether it runs on the JVM backend
+# (plans/jvm-phase2-07-mlir-fixtures.md; design_docs/jvm-backend/mlir-fixtures.md). Read by
+# test/scripts/run-jvm-fixtures.js (target jvm-fixtures), whose --self-test fails when a file has no
+# row, a row has no file, or a row disagrees with its file's RUN lines. Columns and reasons:
+# test/scripts/jvm-fixtures/manifest.js. Seeded 2026-12-12 from
+# design_docs/jvm-backend/research2/RC-mlir-tests.tsv (tier column) and re-measured with eco-jvmc.
+suite	file	kind	subkind	tier	status	reason	runs	emits	note
+codegen	aggregate_boundary_unboxed_ok.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	allocate_closure_funcptr.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	allocate_closure_large_arity.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	allocate_generic.mlir	A	jit	c-repr	out	native-repr	-	jit	op:eco.allocate
+codegen	allocate_lowlevel.mlir	A	jit	c-repr	out	native-repr	-	jit	op:eco.allocate_string
+codegen	allocate_needs_root.mlir	A	jit	c-repr	out	native-repr	-	jit	op:eco.allocate
+codegen	allocate_string_sizes.mlir	A	jit	c-repr	out	native-repr	-	jit	op:eco.allocate_string
+codegen	allocate_string_zero_size.mlir	A	jit	c-repr	out	native-repr	-	jit	op:eco.allocate_string
+codegen	arithmetic_bitwise.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	arithmetic_bitwise_identity.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	arithmetic_bitwise_shift_edge.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	arithmetic_cmp.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	arithmetic_float.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	arithmetic_float_cmp_nan.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.divf
+codegen	arithmetic_float_conversion_edge.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.divf
+codegen	arithmetic_float_infinity.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	arithmetic_float_minmax_special.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.divf
+codegen	arithmetic_float_nan.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.divf
+codegen	arithmetic_int.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	arithmetic_int_minmax.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	arithmetic_int_overflow.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	arithmetic_modby_negative.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	arithmetic_pow_edge.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	arithmetic_remainderby_edge.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	array_kind_set.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	bitmap_index_ctpop.mlir	A	jit+ir	b2	run	-	2	mlir-llvm,jit	JIT part only: RUN 1 (-emit=mlir-llvm) not run (native IR shape); research tier 2: op:eco.int.bitmap_index
+codegen	bool_and.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	bool_demorgan.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	bool_not.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	bool_or.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	bool_xor.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	box_assert_aborts.mlir	A	jit	d-native-flag	out	native-flag	-	!!jit+args	JIT line passes -forbid-primitive-boxes
+codegen	box_bool_values.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	box_char_unicode.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	box_float_special.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	box_int_range.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	box_primitive_always_calls_runtime.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	box_unbox.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	box_unbox_bool_roundtrip.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	box_unbox_extreme.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.divf op:arith.negf
+codegen	box_unbox_nan_preservation.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.bitcast op:arith.divf
+codegen	caf_memo_basic.mlir	A	jit+ir	b1-pass	run	-	2	mlir-llvm,jit	JIT part only: RUN 1 (-emit=mlir-llvm) not run (native IR shape)
+codegen	caf_memo_caller_fast.mlir	A	jit+ir	b1-pass	run	-	2	mlir-llvm,jit	JIT part only: RUN 1 (-emit=mlir-llvm) not run (native IR shape)
+codegen	caf_memo_constant.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	caf_memo_enum.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	caf_memo_gc.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	call_direct.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	call_direct_many_args.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	call_direct_void.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	call_indirect.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	call_indirect_closure_only.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	call_indirect_float_result.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.mulf
+codegen	call_indirect_many_captured.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	call_indirect_zero_args.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	call_indirect_zero_captured.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	call_purity_attr_conservative.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	call_purity_attr_indirect.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	call_purity_attr_musttail.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	call_purity_attr_roundtrip.mlir	D	parse-print	backend-independent	out	parse-print	-	mlir	
+codegen	call_purity_attr_stripped.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	call_purity_attr_survives_eco.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco	
+codegen	call_purity_cse_merge.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	caphoist_plan_decl_callee.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	caphoist_plan_external_covered.mlir	C	late-rejection	d-native	out	late-rejection	-	!llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+codegen	caphoist_plan_gcleaf_covered.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	caphoist_plan_listtail_mistabled.mlir	C	late-rejection	d-native	out	late-rejection	-	!llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+codegen	caphoist_plan_loop_covered.mlir	C	late-rejection	d-native	out	late-rejection	-	!llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+codegen	caphoist_plan_markerfree.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	caphoist_plan_stale_k.mlir	C	late-rejection	d-native	out	late-rejection	-	!llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+codegen	caphoist_plan_untrusted_leaf.mlir	C	late-rejection	d-native	out	late-rejection	-	!llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+codegen	case_char_high_codepoints_jit.mlir	A	jit	b1-divergence	run	-	1	jit	
+codegen	case_inside_joinpoint.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
+codegen	case_int_large_tags_jit.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	case_jump_to_outer.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
+codegen	case_maybe_value.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	case_string_two_alt_jit.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	char_fromInt.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	char_roundtrip.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	char_toInt.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	char_toInt_cmp_plain.mlir	A	jit+ir	b1-pass	run	-	2	mlir-llvm,jit	JIT part only: RUN 1 (-emit=mlir-llvm) not run (native IR shape)
+codegen	closure_higher_order.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	closure_recursive.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	cmp_equal_values.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	compare_case_rewrite_bails.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco	
+codegen	compare_case_rewrite_jit.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	compare_case_rewrite_structural.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco	
+codegen	constant.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	constant_all.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_all_unboxed.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_alternating_types.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_constants.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_custom.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_custom_2040.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	construct_custom_2041_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	construct_custom_i1_operand_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	construct_large_slot_kinds.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_list.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_many_unboxed.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_max_fields.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_max_unboxed.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_mixed_ordering.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_mixed_unboxed.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_nested.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_record_2047.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	construct_record_2048_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	construct_record_i1_operand_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	construct_tuple.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_tuple2_char.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	construct_unboxed_fields.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	crash.mlir	A	jit	b1-pass	run	-	1	!jit	
+codegen	crash_empty_message.mlir	A	jit	b1-pass	run	-	1	!jit	
+codegen	crash_with_construct.mlir	A	jit	b1-pass	run	-	1	!jit	
+codegen	cse_pure_dedup.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+codegen	ctor_census_construct_llvm.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	dbg_all_values.mlir	A	jit	c-repr	out	native-repr	-	jit	op:eco.allocate_string
+codegen	dbg_multiple_args.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	dbg_unboxed_types.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	eco-case-missing-case-kind.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir-llvm	
+codegen	eco-case-missing-result-types.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir-llvm	
+codegen	eco-case-result-types.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco	
+codegen	eco-case-scrutinee-invalid-chr.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir-llvm	
+codegen	eco-case-scrutinee-invalid-i16.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir-llvm	
+codegen	eco-case-scrutinee-invalid.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir-llvm	
+codegen	eco-case-scrutinee-types.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco	
+codegen	eco-case-string-patterns.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco	
+codegen	eco-case-type-mismatch.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir-llvm	
+codegen	eval_desc_sat_sizes.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	eval_desc_sat_wide_jit.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	expect_computed_condition.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	expect_fail.mlir	A	jit	b1-pass	run	-	1	!jit	
+codegen	expect_pass.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	expect_unboxed_char.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	expect_unboxed_float.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	expect_unboxed_passthrough.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	fast_dispatch_direct_call.mlir	A	jit+ir	b1-pass	run	-	2	llvm+args,jit	JIT part only: RUN 1 (-emit=llvm) not run (native IR shape)
+codegen	fast_dispatch_pap_prefix.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_abs_basic.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.divf op:arith.negf
+codegen	float_ceiling_basic.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_chain_ops.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_classification.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.divf
+codegen	float_cmp_all_predicates_nan.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.bitcast
+codegen	float_cmp_negative_zero.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_cmp_unordered.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.divf
+codegen	float_div_by_zero.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_floor_basic.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_floor_ceiling_special.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_isnan_pattern.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_minmax_both_nan.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.bitcast
+codegen	float_minmax_nan.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.divf
+codegen	float_negate_special.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.divf op:arith.negf
+codegen	float_negative_zero.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_pow_edge.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_pow_special.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_round_half.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_round_ties.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_round_ties_to_even.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_sqrt_edge.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_subnormal.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_to_int_overflow.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_trig.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	float_truncate_nan.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.divf
+codegen	float_truncate_overflow.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	fold_extract_value_prefix_insert.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	fold_extract_value_queued_freed.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	fold_extract_value_undef_base.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	fold_project_of_construct.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	free_rejected.mlir	C	late-rejection	d-native	out	late-rejection	-	!llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+codegen	from_heap_jit_contract.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	from_heap_record.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	from_heap_rejects_closure_env.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	from_heap_tuple2.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	gc_group_split_inline.mlir	C	ir-shape	d-native	out	native-ir	-	llvm,llvm+env	
+codegen	gcfree_plan_addressof.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	gcfree_plan_basic.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	gcfree_plan_covered.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	gcfree_plan_list_pos_view.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm,llvm	
+codegen	gcfree_plan_local_check.mlir	C	late-rejection	d-native	out	late-rejection	-	!!llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+codegen	gcfree_plan_markers.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	gcfree_plan_mismatched_breaker.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	gcfree_plan_no_marker_row.mlir	C	late-rejection	d-native	out	late-rejection	-	!mlir-llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+codegen	gcfree_plan_veq_mismatch.mlir	C	late-rejection	d-native	out	late-rejection	-	!llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+codegen	get_tag.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	global_basic.mlir	A	jit	b2	run	-	1	jit	research tier 2: eco.global
+codegen	global_gc_multiple.mlir	A	jit	b2	run	-	1	jit	research tier 2: eco.global
+codegen	global_gc_root_registration.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	global_gc_root_runtime.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	global_init_order.mlir	A	jit	b2	run	-	1	jit	research tier 2: eco.global
+codegen	global_multiple.mlir	A	jit	b2	run	-	1	jit	research tier 2: eco.global
+codegen	global_nested_construct.mlir	A	jit	b2	run	-	1	jit	research tier 2: eco.global
+codegen	global_overwrite.mlir	A	jit	b2	run	-	1	jit	research tier 2: eco.global
+codegen	global_store_float.mlir	A	jit	b2	run	-	1	jit	research tier 2: eco.global
+codegen	global_store_load_cycle.mlir	A	jit	b2	run	-	1	jit	research tier 2: eco.global
+codegen	global_with_initializer.mlir	A	jit	b2	run	-	1	jit	research tier 2: eco.global
+codegen	hash_hashed_inline.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	hash_inline_matches_runtime.mlir	A	jit+ir	b2	run	-	2	mlir-llvm,jit	JIT part only: RUN 1 (-emit=mlir-llvm) not run (native IR shape); research tier 2: op:eco.hash
+codegen	hashed_view_slot.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	indirect_call_with_captures.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	inline_alloc_tuple.mlir	A	jit+ir	b1-pass	run	-	3	mlir-llvm,llvm,jit	JIT part only: RUN 1 (-emit=mlir-llvm), 2 (-emit=llvm) not run (native IR shape)
+codegen	int_abs_overflow.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_cmp_signed_overflow.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_div_minint.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_div_minint_minus1.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_div_overflow.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_div_rem_min_by_neg1.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_div_truncation.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_minmax_extremes.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_modby_sign_cases.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_negate_overflow.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_pow_negative_exponent.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_pow_zero.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_remainderby_sign_cases.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_toFloat_precision_loss.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	int_to_float_precision.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	integration_map.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	invalid_fast_evaluator_capture_abi.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	invalid_pap_arity_2048.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	invalid_pap_extend_newarg_vs_evaluator.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	invalid_pap_extend_newarg_vs_evaluator_chain.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	invalid_pap_slot_kinds_mismatch.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	invalid_to_heap_closure_env.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	is_constant.mlir	A	jit	c-repr	out	native-repr	-	jit	op:eco.is_constant
+codegen	jit_backend_error_reported.mlir	A	jit	d-llvm	out	llvm-dialect	-	!jit	hand-written llvm.module_flags (eco-jvmc does not register the LLVM dialect)
+codegen	jit_list_chunks_enable.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	joinpoint_eco_value_args.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
+codegen	joinpoint_loop.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
+codegen	joinpoint_loop_iteration.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
+codegen	joinpoint_many_args.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
+codegen	joinpoint_mixed_arg_types.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
+codegen	joinpoint_nested.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
+codegen	joinpoint_zero_args.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
+codegen	jump_multiple_args.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
+codegen	kernel_gcleaf_stamp.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	list_cursor_escape_slot.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm+env,llvm	
+codegen	list_cursor_fused_walk.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	llvm_statepoint_struct_return_1.mlir	C	probe	d-native	out	native-probe	-	none	
+codegen	llvm_statepoint_struct_return_2.mlir	C	probe	d-native	out	native-probe	-	none	
+codegen	llvm_statepoint_struct_return_3.mlir	C	probe	d-native	out	native-probe	-	none	
+codegen	llvm_statepoint_struct_return_4.mlir	C	probe	d-native	out	native-probe	-	none	
+codegen	llvm_statepoint_struct_return_5.mlir	C	probe	d-native	out	native-probe	-	none	
+codegen	llvm_statepoint_struct_return_6.mlir	C	probe	d-native	out	native-probe	-	none	
+codegen	llvm_statepoint_struct_return_7.mlir	C	probe	d-native	out	native-probe	-	none	
+codegen	llvm_statepoint_struct_return_8.mlir	C	probe	d-native	out	native-probe	-	none	
+codegen	lowering_constant.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	make_closure_env_arg_fca.mlir	C	late-rejection	d-native	out	late-rejection	-	!llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+codegen	make_closure_packed_word.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	map_closure.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	modby_all_signs.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	modby_remainderby_comprehensive.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	musttail_call.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	nested_joinpoint.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
+codegen	null_cons_constant.mlir	A	jit+ir	b1-pass	run	-	2	llvm,jit	JIT part only: RUN 1 (-emit=llvm) not run (native IR shape)
+codegen	order_from_sign.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	pap_arity_63.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	pap_basic.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	pap_chain.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	pap_curried.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	pap_extend_chain_saturate.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	pap_extend_stage_hint_fusion.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco	
+codegen	pap_group_root_chunks.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	pap_large_arity.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	pap_max_arity.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	pap_multiarg.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	pap_no_captured.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	pap_saturate_zero_captured.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	pap_simplify_chain_fusion.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	pap_simplify_create_extend_fusion.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	pap_simplify_create_extend_fusion_ir.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco	
+codegen	pap_simplify_dead_extend_erase.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco	
+codegen	pap_simplify_fusion_slot_cap.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco	
+codegen	pap_simplify_generic_chain_fusion.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	pap_simplify_multi_use_elision.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	pap_simplify_multi_use_elision_ir.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco	
+codegen	pap_simplify_multi_use_escape_guard.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco	
+codegen	pap_simplify_multi_use_fast_evaluator.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco	
+codegen	pap_simplify_saturated_to_call.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	pap_slot_kinds_verify.mlir	D	parse-print	backend-independent	out	parse-print	-	mlir	
+codegen	pap_unboxed_captured.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	papcreate_arity2047.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	papcreate_fully_captured.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	papcreate_kinds_20_21.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	papcreate_missing_slot_kinds_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	papextend_70_args_root_chunks.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	papextend_capture_abi_layout.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	papextend_chain.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	papextend_exact_saturation.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	papextend_mixed_unboxed.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	papextend_no_realloc.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	papextend_saturated_float_result.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.addf
+codegen	papextend_typed_saturation.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	papextend_undersaturate.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	project_all_indices.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	project_fields.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	project_large_index.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	project_out_of_bounds.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	project_unboxed_float.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	project_unboxed_i32.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	rc_placeholder_ops_roundtrip.mlir	D	parse-print	backend-independent	out	parse-print	-	mlir	
+codegen	reach_basic.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm+args	
+codegen	reach_global_init.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm+args	
+codegen	reach_jit_rejected.mlir	A	jit	d-native-flag	out	native-flag	-	!jit+args	JIT line passes --exe-reachability
+codegen	reach_no_main.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm+args	
+codegen	refcount_rejected.mlir	C	late-rejection	d-native	out	late-rejection	-	!llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+codegen	reset_rejected.mlir	C	late-rejection	d-native	out	late-rejection	-	!llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+codegen	safepoint_loop_gc_relocate.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	safepoint_no_gc_roots.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	safepoint_relocate_ssa_rewrite.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	safepoint_statepoint_emission.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	safepoint_two_in_one_block.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	sat_bracket_primitive_result.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	sd4_list_head_kind_mismatch.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	sd4_tuple2_unboxed_bitmap_mismatch.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	sd4_tuple3_unboxed_bitmap_mismatch.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	sd6_direct_call_arg_count_mismatch.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	sd6_direct_call_arg_type_mismatch.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	sd7_pap_extend_newarg_via_block_arg.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	sd7_pap_extend_newarg_via_param_fast_evaluator.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	shift_by_64.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	shift_by_large.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	shift_large_amount.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	slot_cast_barriers_emit.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	slot_cast_barriers_strip.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	spare_word.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	stale_unboxed_bitmap_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	string_length_structural.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-eco,mlir-llvm	
+codegen	string_list_append.mlir	A	jit+ir	b1-pass	run	-	2	mlir-llvm,jit	JIT part only: RUN 1 (-emit=mlir-llvm) not run (native IR shape)
+codegen	string_literal_all_escapes.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	string_literal_basic.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	string_literal_bom.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	string_literal_empty.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	string_literal_escapes.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	string_literal_invalid_utf8.mlir	A	jit	b2	run	-	1	jit	research tier 2: dyn:eco-jvmc: unsupported op 'eco.string_literal'
+codegen	string_literal_loc_prefix.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	string_literal_long.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	string_literal_max_length.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	string_literal_null.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	string_literal_null_middle.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	string_literal_replacement_char.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	string_literal_surrogate.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	string_literal_surrogate_pairs.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	string_literal_truncated_utf8.mlir	A	jit	b2	run	-	1	jit	research tier 2: dyn:eco-jvmc: unsupported op 'eco.string_literal'
+codegen	string_literal_unicode.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	tagged_words.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	template_callee_inlined.mlir	C	ir-shape	d-native	out	native-ir	-	llvm+args	
+codegen	to_heap_cons_boxed_head_no_ptrtoint.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	to_heap_cons_head_kind_mismatch.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir-llvm	
+codegen	to_heap_custom_no_fca.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	to_heap_record_no_fca.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	to_heap_tuple2_boxed_field_no_ptrtoint.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	triple_nested_joinpoint.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
+codegen	type_table_meta_llvm.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	type_table_wrapper_nullable_llvm.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	type_table_wrapper_nullable_print.mlir	A	jit	c-repr	out	native-repr	-	jit	op:eco.constant.spare
+codegen	typetable_polymorphic_constraint.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	unbox_bool.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	unbox_char.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	unbox_roundtrip.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	uncons_fusion_inline.mlir	A	jit+ir	b1-pass	run	-	3	mlir-eco,mlir-llvm,jit	JIT part only: RUN 1 (-emit=mlir-eco), 2 (-emit=mlir-llvm) not run (native IR shape)
+codegen	value_closure_env.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	value_cons.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	value_custom.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	value_dead_agg_chain_llvm.mlir	C	ir-shape	d-native	out	native-ir	-	llvm+args	
+codegen	value_eq_fastpath.mlir	A	jit+ir	b1-pass	run	-	3	mlir-llvm,llvm,jit	JIT part only: RUN 1 (-emit=mlir-llvm), 2 (-emit=llvm) not run (native IR shape)
+codegen	value_make_closure.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm,llvm+env	
+codegen	value_record3.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	value_sret_result_llvm.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	value_sroa_statepoint_llvm.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	value_to_heap_cons.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	value_to_heap_custom.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	value_to_heap_record.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	value_to_heap_tuple2.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	value_to_heap_tuple3.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	value_tuple2.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	value_tuple3.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	verify_constants_boxed.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	verify_construct.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	wide_custom_600_group_jit.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	wide_custom_60_jit.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	wide_record_33_kind_mismatch.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	wide_record_33_llvm.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
+codegen	wide_record_40_jit.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	wide_record_600_group_jit.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	wide_record_600_jit.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	wrapper_boxed_return_boxes_primitive.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	wrapper_primitive_return_char.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	wrapper_primitive_return_float.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+codegen	wrapper_primitive_return_int.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
+span-codegen	array_map_alloc_keeps_statepoint.mlir	C	ir-shape	d-native	out	native-ir	-	llvm+args	
+span-codegen	array_map_int_fold.mlir	C	ir-shape	d-native	out	native-ir	-	llvm+args	
+span-codegen	list_templates_anyall.mlir	A	jit	b1-pass	run	-	1	jit	
+span-codegen	list_templates_basic.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.remsi
+span-codegen	list_templates_kinds_gc.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+span-codegen	list_templates_segments.mlir	A	jit	b2	run	-	1	jit	research tier 2: op:arith.remsi op:scf.for
+span-codegen	span_alloc_basic.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_alloc_large.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_alloc_large_gc_reads.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+span-codegen	span_alloc_zero.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_alloc_zero_finish.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_array_boxed_gc.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+span-codegen	span_array_bulk_ops.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+span-codegen	span_array_family_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir-llvm	
+span-codegen	span_array_kinds.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_array_store_type_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir-llvm	
+span-codegen	span_array_template.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_cursor_chain.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_cursor_gc_loop_outer_cursor_rejected.mlir	C	late-rejection	d-native	out	late-rejection	-	!mlir-llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+span-codegen	span_cursor_gc_unknown_buffer_rejected.mlir	C	late-rejection	d-native	out	late-rejection	-	!mlir-llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+span-codegen	span_cursor_init.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_cursor_mixed.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_cursor_read_chain.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_cursor_survives_minor_gc.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+span-codegen	span_cursor_while_yield.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_decode_encode_mixed.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_decode_encode_u32_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_decode_encode_u8.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_decode_just.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_decode_nothing.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_endian_f32_verify.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_endian_f64_verify.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_endian_u16_verify.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_endian_u32_verify.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_finish_after_gc.mlir	A	jit+ir	d-llvm	out	llvm-dialect	-	mlir-llvm,jit	hand-written llvm.call (eco-jvmc does not register the LLVM dialect)
+span-codegen	span_integration_count_prefix.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_integration_length_prefix.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_integration_packet.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_loop_decode_bounds_fail.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_loop_decode_empty.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_loop_decode_multiple.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_loop_decode_nested.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_loop_decode_single.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_bytes.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_bytes_empty.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_f32_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_f32_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_f64_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_f64_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_i16_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_i16_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_i32_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_i32_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_i8.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_i8_negative.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_incomplete_f64.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_incomplete_u32.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_past_end.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_sequence.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_u16_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_u16_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_u32_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_u32_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_u8.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_u8_boundary.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_utf8.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_utf8_empty.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_utf8_multibyte.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_read_utf8_strict.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_require_exact.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_require_fail.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_require_huge.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_require_negative.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_require_overflow.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_require_pass.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_require_zero.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_roundtrip_bytes.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_roundtrip_f32_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_roundtrip_f32_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_roundtrip_f64_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_roundtrip_f64_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_roundtrip_mixed.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_roundtrip_signed.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_roundtrip_u16_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_roundtrip_u16_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_roundtrip_u32_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_roundtrip_u32_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_roundtrip_u8.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_roundtrip_utf8.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_string_builder_gc_rejected.mlir	C	late-rejection	d-native	out	late-rejection	-	!mlir-llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+span-codegen	span_string_cursor.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+span-codegen	span_string_data_reuse.mlir	A	jit+ir	b3-span	out	span	-	llvm+args,jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_string_inline_shape_data.mlir	A	jit+ir	d-llvm	out	llvm-dialect	-	llvm+args,jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+span-codegen	span_string_view_builder_rejected.mlir	C	late-rejection	d-native	out	late-rejection	-	!mlir-llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
+span-codegen	span_verify_cursor_elem.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+span-codegen	span_verify_read_scalar_no_endian.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+span-codegen	span_verify_read_scalar_value_type.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+span-codegen	span_verify_write_scalar_i8.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+span-codegen	span_write_bytes_copy.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_bytes_empty.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_f32_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_f32_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_f32_special.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_f64_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_f64_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_f64_special.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_sequence.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_u16_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_u16_boundary.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_u16_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_u32_be.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_u32_boundary.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_u32_le.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_u8.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_u8_boundary.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_utf8.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_utf8_ascii.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_utf8_empty.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+span-codegen	span_write_utf8_multibyte.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
+jvm/lowering	caf.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	case-dispatch.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	closures.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	control.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	crash.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	error-kernel.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	error-unsupported-op.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	fixture-shapes.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	hash.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	heap.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	joinpoints.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	kernel-binding.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	lists.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	scalar.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	wide.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+max	graph-properties.mlir	D	max	n/a	out	not-eco	-	none	
+max	graph.mlir	D	max	n/a	out	not-eco	-	none	
