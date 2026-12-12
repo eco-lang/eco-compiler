@@ -1,0 +1,3358 @@
+diff -ruN x7c/pristine/compiler/src/Builder/Generate.elm src-x7c/Builder/Generate.elm
+--- x7c/pristine/compiler/src/Builder/Generate.elm	2026-12-04 18:18:20.000000000 +0000
++++ src-x7c/Builder/Generate.elm	2026-12-06 11:12:50.120887203 +0000
+@@ -71,6 +71,7 @@
+ import Compiler.Docs.Type.Extract as Extract
+ import Compiler.Elm.ModuleName as ModuleName
+ import Compiler.Elm.Package as Pkg
++import Compiler.Elm.Version as V
+ import Compiler.GenerateJs as JavaScript
+ import Compiler.GenerateJs.CodeGen as CodeGen
+ import Compiler.GenerateJs.Mode as Mode
+@@ -107,6 +108,7 @@
+ import Compiler.PreMono.InlineSimplify as InlineSimplify
+ import Compiler.PreMono.LiftClosedArgs as LiftClosedArgs
+ import Data.Map
++import Json.Encode as JsonE
+ import Data.NonEmptyList as NE
+ import Dict exposing (Dict)
+ import System.IO exposing (FilePath, MVar)
+@@ -798,11 +800,73 @@
+     -- Nothing on this path reads the cached-interface MVars, and an MVar keeps
+     -- its contents alive until it is dropped.
+     Task.io (Utils.listTraverse_ dropCachedInterfaceMVar artifacts.modules)
++        |> Task.andThen (\_ -> Task.io (ownerCensusImports root artifacts.pkg localPackages details))
+         |> Task.andThen (\_ -> loadTypedObjects root maybeBuildDir localPackages details modules)
+         |> Task.andThen finalizeAndMergeTypedObjects
+         |> Task.andThen (buildMonoGraphFromMerged ecoConfig stats artifacts.pkg roots)
+ 
+ 
++{-| X7b (incremental-builds experiment): with `ECO_INC_OWNER_CENSUS=<path>`
++set, writes `<path>.imports.jsonl`: the root package, the project root, every
++local module's imports and source path as the project details record them
++(empty on a cold build: the offline analysis then parses the project's source
++directories), the foreign module map,
++and every dependency package with its version and source directory, from which
++the offline analysis builds the module import graph. Does nothing otherwise.
++-}
++ownerCensusImports : FilePath -> Pkg.Name -> List ( Pkg.Name, FilePath ) -> Details.Details -> Task Never ()
++ownerCensusImports projectRoot rootPkg localPackages (Details.Details d) =
++    ownerCensusPath ()
++        |> Task.andThen
++            (\maybePath ->
++                case maybePath of
++                    Nothing ->
++                        Task.succeed ()
++
++                    Just path ->
++                        Stuff.getPackageCache localPackages
++                            |> Task.andThen
++                                (\cache ->
++                                    let
++                                        jline vs =
++                                            JsonE.encode 0 (JsonE.list identity vs)
++
++                                        localLines =
++                                            Dict.foldr
++                                                (\name (Details.Local l) acc ->
++                                                    jline [ JsonE.string "local", JsonE.string name, JsonE.list JsonE.string l.deps, JsonE.string l.path ] :: acc
++                                                )
++                                                []
++                                                d.locals
++
++                                        foreignLines =
++                                            Dict.foldr
++                                                (\name (Details.Foreign pkg others) acc ->
++                                                    jline [ JsonE.string "foreign", JsonE.string name, JsonE.string (Pkg.toChars pkg), JsonE.list (JsonE.string << Pkg.toChars) others ] :: acc
++                                                )
++                                                []
++                                                d.foreigns
++
++                                        pkgLines =
++                                            Dict.foldr
++                                                (\name version acc ->
++                                                    jline
++                                                        [ JsonE.string "pkg"
++                                                        , JsonE.string (Pkg.toChars name)
++                                                        , JsonE.string (V.toChars version)
++                                                        , JsonE.string (Maybe.withDefault (Stuff.package cache name version) (Stuff.localPackageSource cache name))
++                                                        ]
++                                                        :: acc
++                                                )
++                                                []
++                                                d.deps
++                                    in
++                                    File.writeUtf8 (path ++ ".imports.jsonl")
++                                        (String.join "\n" (jline [ JsonE.string "root", JsonE.string (Pkg.toChars rootPkg) ] :: jline [ JsonE.string "project", JsonE.string projectRoot ] :: localLines ++ foreignLines ++ pkgLines) ++ "\n")
++                                )
++            )
++
++
+ {-| Drops a cached module's interface MVar, and does nothing for a fresh module.
+ -}
+ dropCachedInterfaceMVar : Build.Module -> Task Never ()
+@@ -958,22 +1022,129 @@
+ -}
+ monoPipelineFrom : Config.EcoConfig -> FEStats.Handle -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Task Exit.Generate MonoBuildResult
+ monoPipelineFrom ecoConfig stats globalTypeEnv assigned =
++    -- X7b (incremental-builds experiment): ECO_INC_OWNER_CENSUS=<path> turns on
++    -- the owner census (solver engine only) and writes it to <path>.
++    Task.io (ownerCensusPath ())
++        |> Task.andThen
++            (\censusPath ->
++                Task.io (Utils.envLookupEnv "ECO_EXP_SETTLE")
++                    |> Task.andThen
++                        (\settleMode ->
++                            monoPipelineFromCensus ( censusPath, Maybe.withDefault "global" (Maybe.andThen (\m -> if String.isEmpty m then Nothing else Just m) settleMode) ) ecoConfig stats globalTypeEnv assigned
++                        )
++            )
++
++
++{-| X7b: the owner census path, from `ECO_INC_OWNER_CENSUS`; `Nothing` when it
++is unset or empty.
++-}
++ownerCensusPath : () -> Task Never (Maybe String)
++ownerCensusPath () =
++    Utils.envLookupEnv "ECO_INC_OWNER_CENSUS"
++        |> Task.map
++            (\maybePath ->
++                case maybePath of
++                    Just p ->
++                        if String.isEmpty p then
++                            Nothing
++
++                        else
++                            Just p
++
++                    Nothing ->
++                        Nothing
++            )
++
++
++{-| X7b: monomorphizes with the owner census when `censusPath` is given and the
++solver engine is selected, otherwise exactly as `Steps.monomorphize`.
++-}
++monomorphizeMaybeCensus : ( Maybe String, String ) -> Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, Maybe String )
++monomorphizeMaybeCensus ( censusPath, settleMode ) ecoConfig globalTypeEnv assigned =
++    case ( censusPath, ecoConfig.mono.engine ) of
++        ( Just _, Config.EngineSolver ) ->
++            MonoSolver.monomorphizeExp True settleMode ecoConfig.mono.lss ecoConfig.mono.limits "main" globalTypeEnv assigned
++
++        ( Nothing, Config.EngineSolver ) ->
++            -- X7c: ECO_EXP_SETTLE=spanTop|off (global, the default, is today's path)
++            if settleMode == "global" then
++                Result.map (\( g, r ) -> ( g, r, Nothing )) (Steps.monomorphize ecoConfig globalTypeEnv assigned)
++
++            else
++                MonoSolver.monomorphizeExp False settleMode ecoConfig.mono.lss ecoConfig.mono.limits "main" globalTypeEnv assigned
++
++        _ ->
++            Result.map (\( g, r ) -> ( g, r, Nothing )) (Steps.monomorphize ecoConfig globalTypeEnv assigned)
++
++
++{-| X7b: the census lines that need the full configuration: each live spec's
++inliner cost (`MonoInlineSimplify.computeCost`) in the pruned mono graph.
++-}
++ownerCensusCostLines : Config.EcoConfig -> Mono.MonoGraph -> String
++ownerCensusCostLines ecoConfig (Mono.MonoGraph g) =
++    Array.foldl
++        (\maybeNode ( i, acc ) ->
++            ( i + 1
++            , case maybeNode of
++                Just node ->
++                    let
++                        cost =
++                            case node of
++                                Mono.MonoDefine e _ ->
++                                    MonoInlineSimplify.computeCost ecoConfig.inline e
++
++                                Mono.MonoTailFunc _ e _ ->
++                                    MonoInlineSimplify.computeCost ecoConfig.inline e
++
++                                Mono.MonoPortIncoming e _ ->
++                                    MonoInlineSimplify.computeCost ecoConfig.inline e
++
++                                Mono.MonoPortOutgoing e _ ->
++                                    MonoInlineSimplify.computeCost ecoConfig.inline e
++
++                                _ ->
++                                    1
++                    in
++                    ("[\"cost\"," ++ String.fromInt i ++ "," ++ String.fromInt cost ++ "]") :: acc
++
++                Nothing ->
++                    acc
++            )
++        )
++        ( 0, [] )
++        g.nodes
++        |> Tuple.second
++        |> List.reverse
++        |> String.join "\n"
++
++
++monoPipelineFromCensus : ( Maybe String, String ) -> Config.EcoConfig -> FEStats.Handle -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Task Exit.Generate MonoBuildResult
++monoPipelineFromCensus ( censusPath, settleMode ) ecoConfig stats globalTypeEnv assigned =
+     FEStats.withPhaseLazy stats
+         FEStats.PhaseMono
+         (\() ->
+-            case Steps.monomorphize ecoConfig globalTypeEnv assigned of
++            case monomorphizeMaybeCensus ( censusPath, settleMode ) ecoConfig globalTypeEnv assigned of
+                 Err err ->
+                     Task.throw (Exit.GenerateMonomorphizationError err)
+ 
+-                Ok ( monoGraph0, maybeLssReport ) ->
+-                    (case maybeLssReport of
+-                        Just report ->
+-                            Task.io (System.IO.writeLn System.IO.stderr report)
+-                                |> Task.map (\_ -> monoGraph0)
++                Ok ( monoGraph0, maybeLssReport, maybeCensus ) ->
++                    (case ( censusPath, maybeCensus ) of
++                        ( Just path, Just census ) ->
++                            Task.io (File.writeUtf8 path (census ++ ownerCensusCostLines ecoConfig monoGraph0 ++ "\n"))
+ 
+-                        Nothing ->
+-                            Task.succeed monoGraph0
++                        _ ->
++                            Task.succeed ()
+                     )
++                        |> Task.andThen
++                            (\_ ->
++                                case maybeLssReport of
++                                    Just report ->
++                                        Task.io (System.IO.writeLn System.IO.stderr report)
++                                            |> Task.map (\_ -> monoGraph0)
++
++                                    Nothing ->
++                                        Task.succeed monoGraph0
++                            )
+                         -- Not behind mono.validate.
+                         |> Task.andThen validateStageArityLimit
+                         |> Task.andThen
+diff -ruN x7c/pristine/compiler/src/Compiler/Monomorphize/Solver/Engine.elm src-x7c/Compiler/Monomorphize/Solver/Engine.elm
+--- x7c/pristine/compiler/src/Compiler/Monomorphize/Solver/Engine.elm	2026-12-04 18:18:20.000000000 +0000
++++ src-x7c/Compiler/Monomorphize/Solver/Engine.elm	2026-12-06 09:40:56.081207293 +0000
+@@ -3,6 +3,7 @@
+     , traverse, traverseNonempty, foldlS, liftIO
+     , freshVar, enqueueSpec
+     , freshStore, resetItem
++    , OwnerCensus, emptyOwnerCensus, ocOn, ocUpdate, ocCurSpec, ocSeed, ocLicense, isScalarVarStatic
+     , mvarIdKey, pointKey
+     , GlobalRef, globalIdOf, globalRef, mintGlobalId, nodeOf, nodeOfMono, nodeOfId, nodeGlobals, annotationOf, annotationOfId, lssSignatureOf, putLssSignature
+     , AliasKey, AliasVerdict(..), ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey(..), KeyQualifier(..), MemberKey(..), MemberSource(..), MonoMemo, NodeResolution, NumberInstance, NumberMultiEntry, QEntry(..), QPre(..), QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, consS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, harvestSuperTableExcept, insertVar, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, markFlexCtorSpec, memberIdFor, memberKeyToString, memberTokens, membersClass, memoizedSignatureTrivial, mixTag, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
+@@ -79,6 +80,7 @@
+ @docs traverse, traverseNonempty, foldlS, liftIO
+ @docs freshVar, enqueueSpec
+ @docs freshStore, resetItem
++@docs OwnerCensus, emptyOwnerCensus, ocOn, ocUpdate, ocCurSpec, ocSeed, ocLicense, isScalarVarStatic
+ @docs mvarIdKey, pointKey
+ @docs GlobalRef, globalIdOf, globalRef, mintGlobalId, nodeOf, nodeOfMono, nodeOfId, nodeGlobals, annotationOf, annotationOfId, lssSignatureOf, putLssSignature
+ @docs AliasKey, AliasVerdict, ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey, KeyQualifier, MemberKey, MemberSource, MonoMemo, NodeResolution, NumberInstance, NumberMultiEntry, QEntry, QPre, QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, consS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, harvestSuperTableExcept, insertVar, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, markFlexCtorSpec, memberIdFor, memberKeyToString, memberTokens, membersClass, memoizedSignatureTrivial, mixTag, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
+@@ -244,6 +246,10 @@
+     , grounding : GroundingStats
+     , sigStats : SigFlowStats
+     , layoutQual : LayoutQualStats
++
++    -- X7b incremental-builds experiment (ECO_INC_OWNER_CENSUS): raw owner
++    -- census events. Inert unless `ownerCensus.on`; the engine never reads it.
++    , ownerCensus : OwnerCensus
+     }
+ 
+ 
+@@ -688,7 +694,197 @@
+ -}
+ emptyLssStats : LssStats
+ emptyLssStats =
+-    { setsZonked = 0, flexCtorSpecs = CoreDict.empty, joinRounds = 0, retranslations = 0, widenedBySize = 0, widenedByKernel = 0, widenedByBudget = 0, devirtDirect = 0, devirtKernel = 0, sizeHist = CoreDict.empty, unqualifiedLambdaMints = 0, declinedKernelShape = 0, declinedKernelCNumber = 0, declinedKernelEmission = 0, declinedKernelArity = 0, kernelUnsolvedHist = CoreDict.empty, kernelMissHist = CoreDict.empty, setWriteSkip = 0, setWriteFlex = 0, setWriteTopJoin = 0, setWriteUnion = 0, joinIdenticalHit = 0, joinNoop = 0, joinChanged = 0, completionJoins = 0, completionJoinNoop = 0, widenedSizeHist = CoreDict.empty, slotsMinted = 0, grounding = { grounded = 0, deferred = 0 }, sigStats = { widenedBySigSize = 0, widenedByCf = 0, kernelFactHits = 0, kernelLicensed = 0, edgesInstalled = 0, flowDegraded = 0, multiSetsByArrow = CoreDict.empty, appliedArrows = CoreDict.empty, topMixedFlexSig = 0, topMixedFlexDemand = 0, argFlowCensus = CoreDict.empty, settled = emptySettledStats, qShadow = emptyQShadowStats, qInfer = emptyQShadowStats }, layoutQual = { mints = 0, shared = 0, fallback = 0, tieBypass = 0, instApplied = 0, instCapped = 0, instRootSkip = 0, capQualified = 0, capOpaque = 0, capMissing = 0, memoHit = 0, sigDrift = 0 } }
++    { setsZonked = 0, flexCtorSpecs = CoreDict.empty, joinRounds = 0, retranslations = 0, widenedBySize = 0, widenedByKernel = 0, widenedByBudget = 0, devirtDirect = 0, devirtKernel = 0, sizeHist = CoreDict.empty, unqualifiedLambdaMints = 0, declinedKernelShape = 0, declinedKernelCNumber = 0, declinedKernelEmission = 0, declinedKernelArity = 0, kernelUnsolvedHist = CoreDict.empty, kernelMissHist = CoreDict.empty, setWriteSkip = 0, setWriteFlex = 0, setWriteTopJoin = 0, setWriteUnion = 0, joinIdenticalHit = 0, joinNoop = 0, joinChanged = 0, completionJoins = 0, completionJoinNoop = 0, widenedSizeHist = CoreDict.empty, slotsMinted = 0, grounding = { grounded = 0, deferred = 0 }, sigStats = { widenedBySigSize = 0, widenedByCf = 0, kernelFactHits = 0, kernelLicensed = 0, edgesInstalled = 0, flowDegraded = 0, multiSetsByArrow = CoreDict.empty, appliedArrows = CoreDict.empty, topMixedFlexSig = 0, topMixedFlexDemand = 0, argFlowCensus = CoreDict.empty, settled = emptySettledStats, qShadow = emptyQShadowStats, qInfer = emptyQShadowStats }, layoutQual = { mints = 0, shared = 0, fallback = 0, tieBypass = 0, instApplied = 0, instCapped = 0, instRootSkip = 0, capQualified = 0, capOpaque = 0, capMissing = 0, memoHit = 0, sigDrift = 0 }, ownerCensus = emptyOwnerCensus }
++
++
++{-| X7b owner census (incremental-builds experiment, `ECO_INC_OWNER_CENSUS`):
++raw events recorded during the drain, which
++`Compiler.Monomorphize.Solver.OwnerCensus` dumps after it. Every field stays
++empty unless `on`, and nothing in the engine reads any of them, so the census
++cannot change the output.
++
++`enq` holds one entry per keyed enqueue and per call-memo hit: the requesting
++spec (the spec being translated, or -1 outside any item), the callee spec, and
++a code: 0 created, 1 identical hit, 2 no-op join, 3 changed join, 4 call-memo
++hit (no enqueue happened); plus 8 when the demand was widened by the per-global
++budget. `creation` holds, for each spec created through `enqueueSpec` or seeded,
++its creation demand and whether that demand was budget-widened. `seeds` are the
++specs created by `seedSpec` (main, the flags decoder). `harvest` holds, per
++finished item, the non-static MVar keys its store marked `number` (the
++`harvestSuperTableExcept` twin). `licReads` holds kernel-license checks that
++mention a harvested key or whose answer the harvested keys flip: (reader spec,
++(flipped, harvested keys)). `flexMarks` holds (marking spec, marked ctor spec).
++
++-}
++type alias OwnerCensus =
++    { on : Bool
++    , enq : List ( Int, Int, Int )
++    , creation : CoreDict.Dict Int ( Mono.MonoType, Bool )
++    , seeds : List Int
++    , harvest : List ( Int, List Int )
++    , licReads : List ( Int, ( Bool, List Int ) )
++    , flexMarks : List ( Int, Int )
++    }
++
++
++{-| The census with every log empty and the switch off.
++-}
++emptyOwnerCensus : OwnerCensus
++emptyOwnerCensus =
++    { on = False, enq = [], creation = CoreDict.empty, seeds = [], harvest = [], licReads = [], flexMarks = [] }
++
++
++{-| Whether the X7b owner census is on.
++-}
++ocOn : S -> Bool
++ocOn s =
++    s.lssStats.ownerCensus.on
++
++
++{-| Applies `f` to the owner census.
++-}
++ocUpdate : (OwnerCensus -> OwnerCensus) -> S -> S
++ocUpdate f s =
++    let
++        stats =
++            s.lssStats
++    in
++    { s | lssStats = { stats | ownerCensus = f stats.ownerCensus } }
++
++
++{-| The spec being translated, or -1 outside any work item.
++-}
++ocCurSpec : S -> Int
++ocCurSpec s =
++    Maybe.withDefault -1 s.itemAux.currentSpecId
++
++
++{-| Census: one enqueue of `specId` (see `OwnerCensus.enq`).
++-}
++ocEnqueue : Int -> Int -> Mono.MonoType -> Bool -> Bool -> S -> S
++ocEnqueue specId code demand widened created s =
++    ocUpdate
++        (\c ->
++            { c
++                | enq =
++                    ( ocCurSpec s
++                    , specId
++                    , code
++                        + (if widened then
++                            8
++
++                           else
++                            0
++                          )
++                    )
++                        :: c.enq
++                , creation =
++                    if created && not (CoreDict.member specId c.creation) then
++                        CoreDict.insert specId ( demand, widened ) c.creation
++
++                    else
++                        c.creation
++            }
++        )
++        s
++
++
++{-| Census: a seeded spec and its creation type.
++-}
++ocSeed : Int -> Mono.MonoType -> S -> S
++ocSeed specId monoType s =
++    if ocOn s then
++        ocUpdate (\c -> { c | seeds = specId :: c.seeds, creation = CoreDict.insert specId ( monoType, False ) c.creation }) s
++
++    else
++        s
++
++
++{-| `isScalarVar` against the type checker's constraints only
++(`Env.superStatic`), without the harvested `number` taint. Census use only.
++-}
++isScalarVarStatic : S -> TypeIds.MVarId -> Bool
++isScalarVarStatic s mid =
++    case CoreDict.get (mvarIdKey mid) s.env.superStatic of
++        Just Vars.Number ->
++            True
++
++        Just Vars.Comparable ->
++            True
++
++        _ ->
++            False
++
++
++{-| Census: a kernel-license check over an occurrence type whose free variable
++keys are `ids`; `flipped` says the decision with the full super table differs
++from the static-only one. Records only checks that mention a harvested key, or
++that flipped.
++-}
++ocLicense : Bool -> List Int -> S -> S
++ocLicense flipped ids s =
++    if ocOn s then
++        let
++            harvested =
++                List.filter
++                    (\k -> CoreDict.get k s.superTable == Just Vars.Number && CoreDict.get k s.env.superStatic /= Just Vars.Number)
++                    ids
++        in
++        if List.isEmpty harvested && not flipped then
++            s
++
++        else
++            ocUpdate (\c -> { c | licReads = ( ocCurSpec s, ( flipped, harvested ) ) :: c.licReads }) s
++
++    else
++        s
++
++
++{-| Census twin of the `harvestSuperTableExcept` walk: the non-static keys this
++item's store marks `number` (with the same exclusion), recorded against the
++harvesting spec.
++-}
++ocHarvest : EverySet.EverySet Int Int -> S -> S
++ocHarvest excluded s =
++    let
++        step maybeMvarId ( pointIdx, acc ) =
++            ( pointIdx + 1
++            , case maybeMvarId of
++                Nothing ->
++                    acc
++
++                Just mvarId ->
++                    let
++                        key =
++                            mvarIdKey mvarId
++                    in
++                    if EverySet.member identity key excluded || CoreDict.get key s.env.superStatic == Just Vars.Number then
++                        acc
++
++                    else
++                        let
++                            ( _, desc ) =
++                                UF.get (Vars.Pt pointIdx) s.store
++                        in
++                        case desc.content of
++                            Vars.FlexSuper Vars.Number _ ->
++                                key :: acc
++
++                            Vars.RigidSuper Vars.Number _ ->
++                                key :: acc
++
++                            _ ->
++                                acc
++            )
++
++        ( _, keys ) =
++            Array.foldl step ( 0, [] ) s.revMemo
++    in
++    if List.isEmpty keys then
++        s
++
++    else
++        ocUpdate (\c -> { c | harvest = ( ocCurSpec s, keys ) :: c.harvest }) s
+ 
+ 
+ {-| The signature that says nothing: no arrow facts, and trivial, so no
+@@ -1542,8 +1738,15 @@
+ because the settle pass `settleVarCtorRows` reads it.
+ -}
+ markFlexCtorSpec : Int -> S -> S
+-markFlexCtorSpec specId s =
++markFlexCtorSpec specId s0 =
+     let
++        s =
++            if ocOn s0 then
++                ocUpdate (\c -> { c | flexMarks = ( ocCurSpec s0, specId ) :: c.flexMarks }) s0
++
++            else
++                s0
++
+         stats =
+             s.lssStats
+     in
+@@ -2864,12 +3067,35 @@
+                 else
+                     ( Nothing, s0 )
+         in
++        let
++            -- X7b owner census (inert off).
++            swc =
++                if ocOn sw then
++                    let
++                        createdHere =
++                            reg1.nextId > s0.registry.nextId
++                    in
++                    ocEnqueue specId
++                        (if createdHere then
++                            0
++
++                         else
++                            1
++                        )
++                        monoType
++                        False
++                        createdHere
++                        sw
++
++                else
++                    sw
++        in
+         case watchdog of
+             Just failure ->
+-                enqueueSpecCommit specId reg1 False (notePendingFailure failure sw)
++                enqueueSpecCommit specId reg1 False (notePendingFailure failure swc)
+ 
+             Nothing ->
+-                enqueueSpecCommit specId reg1 False sw
++                enqueueSpecCommit specId reg1 False swc
+ 
+ 
+ {-| Finishes an enqueue of spec `specId`, given the registry `reg1` the probe
+@@ -3059,13 +3285,39 @@
+                         { stats0 | widenedByBudget = stats0.widenedByBudget + 1 }
+             }
+ 
+-        s2 =
++        s2c =
+             case ( created, maybeWidened ) of
+                 ( True, Just keyType ) ->
+                     recordSpecWidenedKey specId (specWidenedKeyOf keyType) s1
+ 
+                 _ ->
+                     s1
++
++        -- X7b owner census (inert off): the requester -> callee edge and, on
++        -- creation, the creation demand.
++        s2 =
++            if ocOn s2c then
++                ocEnqueue specId
++                    (case hit of
++                        Registry.CreatedNew ->
++                            0
++
++                        Registry.HitIdentical ->
++                            1
++
++                        Registry.HitNoopJoin ->
++                            2
++
++                        Registry.HitChangedJoin ->
++                            3
++                    )
++                    monoType
++                    (not underBudget)
++                    created
++                    s2c
++
++            else
++                s2c
+     in
+     case
+         if created then
+@@ -3367,7 +3619,11 @@
+         ( _, ( _, superTable1 ) ) =
+             Array.foldl step ( 0, ( s.store, s.superTable ) ) s.revMemo
+     in
+-    { s | superTable = superTable1 }
++    if ocOn s then
++        ocHarvest excluded { s | superTable = superTable1 }
++
++    else
++        { s | superTable = superTable1 }
+ 
+ 
+ 
+@@ -3399,7 +3655,21 @@
+ -}
+ lookupCallMemo : Mono.SpecKey -> S -> ( Maybe ( Mono.MonoType, Mono.MonoType, Mono.SpecId ), S )
+ lookupCallMemo key s =
+-    ( Mono.specKeyMapGet key s.monoMemo.callMemo, s )
++    let
++        hit =
++            Mono.specKeyMapGet key s.monoMemo.callMemo
++    in
++    case hit of
++        Just ( _, _, hitSpecId ) ->
++            if ocOn s then
++                -- X7b census: a memo hit skips the enqueue, so the edge is recorded here.
++                ( hit, ocUpdate (\c -> { c | enq = ( ocCurSpec s, hitSpecId, 4 ) :: c.enq }) s )
++
++            else
++                ( hit, s )
++
++        Nothing ->
++            ( hit, s )
+ 
+ 
+ {-| Records the callee type, result type and `SpecId` of a call in
+diff -ruN x7c/pristine/compiler/src/Compiler/Monomorphize/Solver/LssInfer.elm src-x7c/Compiler/Monomorphize/Solver/LssInfer.elm
+--- x7c/pristine/compiler/src/Compiler/Monomorphize/Solver/LssInfer.elm	2026-12-04 18:18:20.000000000 +0000
++++ src-x7c/Compiler/Monomorphize/Solver/LssInfer.elm	2026-12-06 09:41:10.978142497 +0000
+@@ -4,6 +4,7 @@
+     , injectPapSuccessors, injectPapSuccessorsFrom, papMemberKey
+     , noteApplied, declaredArityOf, declaredArityOfRef, kernelAliasOf
+     , canTypeArrowDepth, canTypeMentionsArrow
++    , ocLicenseAt, ocLicenseKernel
+     )
+ 
+ {-| Infers each definition's lambda-set signature, so that a call site can learn
+@@ -82,17 +83,20 @@
+ 
+ @docs noteApplied, declaredArityOf, declaredArityOfRef, kernelAliasOf
+ @docs canTypeArrowDepth, canTypeMentionsArrow
++@docs ocLicenseAt, ocLicenseKernel
+ 
+ -}
+ 
+ import Array exposing (Array)
+ import Compiler.Core.Annotation as A
++import Compiler.Core.Id as Id
+ import Compiler.Core.Name exposing (Name)
+ import Compiler.Core.TypeIds as TypeIds
+ import Compiler.IR.Canonical as Can
+ import Compiler.IR.Mono as Mono
+ import Compiler.IR.Typed.Optimized as TOpt
+ import Compiler.IR.Typed.TypeVars as Vars
++import Compiler.Monomorphize.KernelAbi as KernelAbi
+ import Compiler.Monomorphize.Solver.Engine as Engine exposing (Failure(..))
+ import Compiler.Monomorphize.Solver.KernelSetFacts as KernelSetFacts
+ import Compiler.Monomorphize.Solver.Store as Store
+@@ -181,6 +185,41 @@
+             False
+ 
+ 
++{-| X7b owner census (inert off): records a kernel-license check over `tipe`
++that mentions harvested `number` taint, and whether the harvested taint flips
++the decision (`Engine.ocLicense`).
++-}
++ocLicenseAt : KernelSetFacts.License -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
++ocLicenseAt license tipe s =
++    if Engine.ocOn s then
++        Engine.ocLicense
++            (KernelSetFacts.licenseApplies (Engine.isScalarVar s) license tipe
++                /= KernelSetFacts.licenseApplies (Engine.isScalarVarStatic s) license tipe
++            )
++            (List.map Id.toComparable (KernelAbi.freeVarIds tipe []))
++            s
++
++    else
++        s
++
++
++{-| `ocLicenseAt` for an occurrence of the kernel `prefix home name`, when it
++has a type-faithful row; otherwise the state is unchanged.
++-}
++ocLicenseKernel : Name -> Name -> Name -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
++ocLicenseKernel prefix home name tipe s =
++    if Engine.ocOn s then
++        case KernelSetFacts.factFor prefix home name of
++            Just (KernelSetFacts.TypeFaithful license) ->
++                ocLicenseAt license tipe s
++
++            _ ->
++                s
++
++    else
++        s
++
++
+ {-| Loads `funcCanType` as a fresh instantiation and applies the signature of
+ `global` to its arrow slots, returning the instantiation's root.
+ 
+@@ -1927,7 +1966,12 @@
+ 
+ -}
+ kernelCallBoundary : Name -> Name -> Name -> TOpt.Meta TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( WalkPoint, Engine.S )
+-kernelCallBoundary prefix home name funcMeta args meta s0 =
++kernelCallBoundary prefix home name funcMeta args meta s0raw =
++    let
++        -- X7b owner census (inert off).
++        s0 =
++            ocLicenseKernel prefix home name funcMeta.tipe s0raw
++    in
+     case KernelSetFacts.factFor prefix home name of
+         Nothing ->
+             poisonCallBoundary args meta s0
+diff -ruN x7c/pristine/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm src-x7c/Compiler/Monomorphize/Solver/Monomorphize.elm
+--- x7c/pristine/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-04 18:18:20.000000000 +0000
++++ src-x7c/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-06 11:12:33.931849108 +0000
+@@ -1,4 +1,4 @@
+-module Compiler.Monomorphize.Solver.Monomorphize exposing (monomorphizeWithReportAssigned)
++module Compiler.Monomorphize.Solver.Monomorphize exposing (monomorphizeWithReportAssigned, monomorphizeWithCensus, monomorphizeExp)
+ 
+ {-| The driver of the solver-based monomorphizer: it turns a typed optimized
+ program graph into a monomorphized one, in which every function is used at one
+@@ -56,7 +56,7 @@
+ text when `lss.report` is on. It reads the final state and the pruned graph and
+ changes neither.
+ 
+-@docs monomorphizeWithReportAssigned
++@docs monomorphizeWithReportAssigned, monomorphizeWithCensus, monomorphizeExp
+ 
+ -}
+ 
+@@ -83,6 +83,7 @@
+ import Compiler.Monomorphize.Solver.GlobalIds as GlobalIds
+ import Compiler.Monomorphize.Solver.KernelSetFacts as KernelSetFacts
+ import Compiler.Monomorphize.Solver.LssInfer as LssInfer
++import Compiler.Monomorphize.Solver.OwnerCensus as OwnerCensus
+ import Compiler.Monomorphize.Solver.Store as Store
+ import Compiler.Monomorphize.Solver.Translate as Translate
+ import Compiler.Monomorphize.Solver.Zonk as Zonk
+@@ -113,7 +114,36 @@
+ -}
+ monomorphizeWithReportAssigned : Config.LssConfig -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String )
+ monomorphizeWithReportAssigned lssConfig limits entryPointName globalTypeEnv assigned =
++    Result.map (\( graph, report, _ ) -> ( graph, report ))
++        (monomorphizeWithCensus False lssConfig limits entryPointName globalTypeEnv assigned)
++
++
++{-| `monomorphizeWithReportAssigned` with the X7b owner census switch
++(incremental-builds experiment, `ECO_INC_OWNER_CENSUS`). With the switch off
++the third component is `Nothing` and everything else is exactly what
++`monomorphizeWithReportAssigned` returns; with it on, the engine records raw
++census events and the third component is the census dump
++(`Compiler.Monomorphize.Solver.OwnerCensus`). The graph is the same either way:
++nothing the census records is read by the engine.
++-}
++monomorphizeWithCensus : Bool -> Config.LssConfig -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, Maybe String )
++monomorphizeWithCensus ownerCensusOn =
++    monomorphizeExp ownerCensusOn "global"
++
++
++{-| X7c (incremental-builds experiment): `monomorphizeWithCensus` with a settle
++mode (`ECO_EXP_SETTLE`): `"global"` (today), `"spanTop"` (option (b): no settle
++write to a row whose group spans more than one rule-K owner; the census's
++recording is switched on to compute the owners, its dump only when asked) or
++`"off"` (no `settleVarCtorRows`/`settleCtorRows`/`settleVarLambda` writes at
++all; `settleVarSuccessors` still runs).
++-}
++monomorphizeExp : Bool -> String -> Config.LssConfig -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, Maybe String )
++monomorphizeExp ownerCensusDump settleMode lssConfig limits entryPointName globalTypeEnv assigned =
+     let
++        ownerCensusOn =
++            ownerCensusDump || settleMode == "spanTop"
++
+         (TOpt.GlobalGraph nodesWithIds _ annotationsWithIds _) =
+             assigned.graph
+ 
+@@ -137,7 +167,11 @@
+ 
+                 s0 : S
+                 s0 =
+-                    initState lssConfig limits mainHome nodesWithIds annotationsWithIds globalTypeEnv mvarState
++                    if ownerCensusOn then
++                        Engine.ocUpdate (\c -> { c | on = True }) (initState lssConfig limits mainHome nodesWithIds annotationsWithIds globalTypeEnv mvarState)
++
++                    else
++                        initState lssConfig limits mainHome nodesWithIds annotationsWithIds globalTypeEnv mvarState
+ 
+                 mainMonoType : Mono.MonoType
+                 mainMonoType =
+@@ -158,12 +192,57 @@
+ 
+                 Ok sDrained ->
+                     let
++                        -- X7c: the option (b) gate; Nothing outside spanTop.
++                        spanInfo =
++                            if settleMode == "spanTop" then
++                                Just (OwnerCensus.spanInfo sDrained)
++
++                            else
++                                Nothing
++
++                        gated tag settle sIn =
++                            if settleMode == "off" then
++                                sIn
++
++                            else
++                                case spanInfo of
++                                    Nothing ->
++                                        settle sIn
++
++                                    Just info ->
++                                        let
++                                            sOut =
++                                                settle sIn
++                                        in
++                                        { sOut
++                                            | registry =
++                                                Registry.foldlLive
++                                                    (\idx _ inT reg ->
++                                                        if OwnerCensus.spanKeep info tag sIn idx then
++                                                            reg
++
++                                                        else
++                                                            Registry.updateRegistryType idx inT reg
++                                                    )
++                                                    sOut.registry
++                                                    sIn.registry
++                                        }
++
+                         -- The order of the settle passes matters; see the module docstring.
++                        sVC =
++                            gated "vc" settleVarCtorRows sDrained
++
++                        sCR =
++                            gated "cr" settleCtorRows sVC
++
++                        sVS1 =
++                            settleVarSuccessors sCR
++
++                        sVL =
++                            gated "vl" settleVarLambda sVS1
++
+                         sSettled =
+-                            settleVarSuccessors
+-                                (settleVarLambda
+-                                    (settleVarSuccessors (settleCtorRows (settleVarCtorRows sDrained)))
+-                                )
++                            settleVarSuccessors sVL
+ 
+                         ( ( finalMainSpecId, finalFlagsSpecId ), sFinal ) =
+                             mergeConvergedSpecs mainSpecId maybeFlagsSpecId sSettled
+@@ -185,8 +264,31 @@
+ 
+                             else
+                                 Nothing
++
++                        -- X7b owner census (inert off).
++                        census =
++                            if ownerCensusDump then
++                                Just
++                                    (OwnerCensus.dump
++                                        { drained = sDrained
++                                        , vc = sVC
++                                        , cr = sCR
++                                        , vs1 = sVS1
++                                        , vl = sVL
++                                        , settled = sSettled
++                                        , graph = graph
++                                        , mainSpecId = mainSpecId
++                                        , flagsSpecId = maybeFlagsSpecId
++                                        , settleVarCtorRows = settleVarCtorRows
++                                        , settleCtorRows = settleCtorRows
++                                        , settleVarLambda = settleVarLambda
++                                        }
++                                    )
++
++                            else
++                                Nothing
+                     in
+-                    Ok ( graph, report )
++                    Ok ( graph, report, census )
+ 
+ 
+ {-| Merges every spec whose registry entry has become the same specialization
+@@ -3656,11 +3758,13 @@
+                 s
+     in
+     ( specId
+-    , { s1
+-        | registry = reg1
+-        , worklist = SpecializeGlobal specId :: s1.worklist
+-        , scheduled = BitSet.insertGrowing specId s1.scheduled
+-      }
++    , Engine.ocSeed specId
++        monoType
++        { s1
++            | registry = reg1
++            , worklist = SpecializeGlobal specId :: s1.worklist
++            , scheduled = BitSet.insertGrowing specId s1.scheduled
++        }
+     )
+ 
+ 
+@@ -3893,9 +3997,17 @@
+                                         Ok ( monoNode0, s1raw ) ->
+                                             let
+                                                 -- The global's own annotation variables are left out: each spec binds them differently.
+-                                                s1 =
++                                                s1h =
+                                                     Engine.harvestSuperTableExcept resolution.annIds s1raw
+ 
++                                                -- X7b owner census (inert off): the kernel-alias license read below.
++                                                s1 =
++                                                    if Engine.ocOn s1h && s1h.env.lss.enabled && nodeSupportsRetranslation node then
++                                                        censusKernelAlias 8 node s1h
++
++                                                    else
++                                                        s1h
++
+                                                 ( monoNode, newLambdaCounter ) =
+                                                     ResolveAccessorValues.rewriteNode home s1.lambdaCounter monoNode0
+ 
+@@ -4336,6 +4448,34 @@
+             False
+ 
+ 
++{-| X7b owner census: records the license read `licensedKernelAliasNode` makes
++for `nd` (`LssInfer.ocLicenseKernel`), following links for at most `fuel` steps.
++-}
++censusKernelAlias : Int -> TOpt.Node TypeIds.MVarId -> S -> S
++censusKernelAlias fuel nd s =
++    case nd of
++        TOpt.Define (TOpt.VarKernel _ kPrefix kHome kName kMeta) _ _ ->
++            LssInfer.ocLicenseKernel kPrefix kHome kName kMeta.tipe s
++
++        TOpt.TrackedDefine _ (TOpt.VarKernel _ kPrefix kHome kName kMeta) _ _ ->
++            LssInfer.ocLicenseKernel kPrefix kHome kName kMeta.tipe s
++
++        TOpt.Link target ->
++            if fuel <= 0 then
++                s
++
++            else
++                case Engine.nodeOf target s.env of
++                    Just nd2 ->
++                        censusKernelAlias (fuel - 1) nd2 s
++
++                    Nothing ->
++                        s
++
++        _ ->
++            s
++
++
+ {-| Returns the state with `monoNode` stored as the node of `specId` and the
+ item closed: no global or spec is current,
+ and `qLog` is empty. First the item's read-backs are replayed
+diff -ruN x7c/pristine/compiler/src/Compiler/Monomorphize/Solver/OwnerCensus.elm src-x7c/Compiler/Monomorphize/Solver/OwnerCensus.elm
+--- x7c/pristine/compiler/src/Compiler/Monomorphize/Solver/OwnerCensus.elm	1970-01-01 00:00:00.000000000 +0000
++++ src-x7c/Compiler/Monomorphize/Solver/OwnerCensus.elm	2026-12-06 11:13:34.967762943 +0000
+@@ -0,0 +1,2411 @@
++module Compiler.Monomorphize.Solver.OwnerCensus exposing (Input, dump, SpanInfo, spanInfo, spanKeep)
++
++{-| X7b (incremental-builds experiment): the owner census dump.
++
++Inert unless `ECO_INC_OWNER_CENSUS=<path>` is set: the Builder then calls the
++solver driver with the census switched on, the engine records raw events in
++`Engine.OwnerCensus`, and after the drain `dump` renders them, together with
++facts read off the drained and settled states, as JSON lines. Nothing here
++feeds back into the engine or the graph, so the census cannot change the
++output. The offline analysis lives outside the compiler
++(`/tmp/x7k/analysis/analyze.py`, see `X7B-INSTRUMENTATION.md`).
++
++Spec ids are the drained state's (before `mergeConvergedSpecs` and prune).
++
++Two ownership rules are computed here (and recomputed offline as a check):
++
++  - **R** (X7): a spec is home-owned when its global's declared type has no type
++    variable and its creation demand carries no lambda set at an argument-side
++    position of its arrow spine.
++  - **K** (key ownership): a spec is home-owned when its global's declared type
++    has no type variable, its creation demand was not budget-widened, and its
++    creation key equals the home module's _canonical seed key_ for the global
++    modulo "unknown" annotations: every `LTop` and `LVar` counts as one
++    unknown token, and `LSet`/`LPartial` member lists must match exactly. The
++    canonical seed keys are what a demand that carries no caller information
++    produces: `stampSelfSpine g (zonk (instantiateWithSignature g ann))` (the
++    full path with only the callee's own LSS signature applied) and
++    `stampSelfSpine g (canTypeToMono ann)` (the ground fast path). `Ks` is the
++    strict variant: spec-key equality (`Mono.eqKeySpec`) with either.
++
++Under both rules every other spec is requester-owned: its owners are the union
++of the owners of the specs that enqueued it (requester -1, an enqueue outside
++any item, counts as the main module), a fixpoint over the enqueue edges. Specs
++nobody enqueued (the seeds) are owned by their home module.
++
++The settle re-runs call the real settle functions (passed in from the driver)
++on compact registries holding only one owner's rows, so the per-owner result is
++exactly what the real settle would compute over that owner's specs.
++
++-}
++
++import Array exposing (Array)
++import Compiler.Core.Id as Id
++import Compiler.Core.TypeIds as TypeIds
++import Compiler.Elm.ModuleName as ModuleName
++import Compiler.IR.Canonical as Can
++import Compiler.IR.Mono as Mono
++import Compiler.IR.Mono.Registry as Registry
++import Compiler.IR.Mono.Traverse as Traverse
++import Compiler.IR.Typed.FreeLocals as FreeLocals
++import Compiler.IR.Typed.Optimized as TOpt
++import Compiler.Monomorphize.KernelAbi as KernelAbi
++import Compiler.Monomorphize.Solver.Engine as Engine exposing (S)
++import Compiler.Monomorphize.Solver.LssInfer as LssInfer
++import Compiler.Monomorphize.Solver.Store as Store
++import Compiler.Monomorphize.Solver.Translate as Translate
++import Compiler.Monomorphize.Solver.Zonk as Zonk
++import Data.Set as EverySet
++import Dict exposing (Dict)
++import Hash
++import Json.Encode as E
++import Kv
++
++
++{-| The drained state, the state after each settle pass, the merged state, the
++pruned graph, the seeded entry specs, and the three settle passes the census
++re-runs per owner.
++-}
++type alias Input =
++    { drained : S
++    , vc : S
++    , cr : S
++    , vs1 : S
++    , vl : S
++    , settled : S
++    , graph : Mono.MonoGraph
++    , mainSpecId : Int
++    , flagsSpecId : Maybe Int
++    , settleVarCtorRows : S -> S
++    , settleCtorRows : S -> S
++    , settleVarLambda : S -> S
++    }
++
++
++
++-- ====== SMALL HELPERS ======
++
++
++modString : ModuleName.Canonical -> String
++modString (ModuleName.Canonical ( a, p ) m) =
++    a ++ "/" ++ p ++ ":" ++ m
++
++
++line : List E.Value -> String
++line vs =
++    E.encode 0 (E.list identity vs)
++
++
++ints : List Int -> E.Value
++ints xs =
++    E.list E.int xs
++
++
++bool01 : Bool -> E.Value
++bool01 b =
++    E.int
++        (if b then
++            1
++
++         else
++            0
++        )
++
++
++uniqSorted : List Int -> List Int
++uniqSorted xs =
++    dedupAsc (List.sort xs)
++
++
++dedupAsc : List Int -> List Int
++dedupAsc xs =
++    case xs of
++        a :: ((b :: _) as rest) ->
++            if a == b then
++                dedupAsc rest
++
++            else
++                a :: dedupAsc rest
++
++        _ ->
++            xs
++
++
++canHasFreeVar : Can.Type TypeIds.MVarId -> Bool
++canHasFreeVar t =
++    not (List.isEmpty (KernelAbi.freeVarIds t []))
++
++
++
++-- ====== NODE KINDS ======
++
++
++{-| A node's kind and declared type, following links for at most `fuel` steps.
++-}
++nodeKindAndType : Engine.Env -> Int -> TOpt.Global -> ( String, Maybe (Can.Type TypeIds.MVarId) )
++nodeKindAndType env fuel g =
++    case Engine.nodeOf g env of
++        Nothing ->
++            ( "extern", Nothing )
++
++        Just node ->
++            case node of
++                TOpt.Define _ _ meta ->
++                    ( "define", Just meta.tipe )
++
++                TOpt.TrackedDefine _ _ _ meta ->
++                    ( "define", Just meta.tipe )
++
++                TOpt.Ctor _ _ t ->
++                    ( "ctor", Just t )
++
++                TOpt.Enum _ t ->
++                    ( "enum", Just t )
++
++                TOpt.Box t ->
++                    ( "box", Just t )
++
++                TOpt.Link target ->
++                    if fuel <= 0 then
++                        ( "link", Nothing )
++
++                    else
++                        -- Always "link": the settles test the global's own node, not its target's.
++                        ( "link", Tuple.second (nodeKindAndType env (fuel - 1) target) )
++
++                TOpt.Cycle _ _ _ _ ->
++                    ( "cycle", Nothing )
++
++                TOpt.Manager ->
++                    ( "manager", Nothing )
++
++                TOpt.PortIncoming _ _ meta ->
++                    ( "port", Just meta.tipe )
++
++                TOpt.PortOutgoing _ _ meta ->
++                    ( "port", Just meta.tipe )
++
++
++isCtorGlobal : Engine.Env -> Mono.Global -> Bool
++isCtorGlobal env g =
++    case g of
++        Mono.Global _ _ ->
++            case Engine.nodeOfMono g env of
++                Just (TOpt.Ctor _ _ _) ->
++                    True
++
++                Just (TOpt.Box _) ->
++                    True
++
++                _ ->
++                    False
++
++        Mono.Accessor _ ->
++            False
++
++
++
++-- ====== TYPE WALKS ======
++
++
++isSetAnno : Mono.LambdaSetAnno -> Bool
++isSetAnno a =
++    case a of
++        Mono.LSet _ ->
++            True
++
++        Mono.LPartial _ ->
++            True
++
++        _ ->
++            False
++
++
++hasSet : Mono.MonoType -> Bool
++hasSet t =
++    case t of
++        Mono.MFunction anno args result ->
++            isSetAnno anno || List.any (hasSet << Hash.value) args || hasSet (Hash.value result)
++
++        Mono.MList i ->
++            hasSet (Hash.value i)
++
++        Mono.MTuple es ->
++            List.any (hasSet << Hash.value) (Mono.tupleToList es)
++
++        Mono.MRecord fs ->
++            Dict.foldl (\_ v acc -> acc || hasSet (Hash.value v)) False fs
++
++        Mono.MCustom _ _ args ->
++            List.any (hasSet << Hash.value) args
++
++        _ ->
++            False
++
++
++{-| X7's rule R test: a lambda set at an argument-side position of the arrow
++spine.
++-}
++argSets : Mono.MonoType -> Bool
++argSets t =
++    case t of
++        Mono.MFunction _ args result ->
++            List.any (hasSet << Hash.value) args || argSets (Hash.value result)
++
++        _ ->
++            False
++
++
++hasLVar : Mono.MonoType -> Bool
++hasLVar t =
++    case t of
++        Mono.MFunction anno args result ->
++            (case anno of
++                Mono.LVar _ ->
++                    True
++
++                _ ->
++                    False
++            )
++                || List.any (hasLVar << Hash.value) args
++                || hasLVar (Hash.value result)
++
++        Mono.MList i ->
++            hasLVar (Hash.value i)
++
++        Mono.MTuple es ->
++            List.any (hasLVar << Hash.value) (Mono.tupleToList es)
++
++        Mono.MRecord fs ->
++            Dict.foldl (\_ v acc -> acc || hasLVar (Hash.value v)) False fs
++
++        Mono.MCustom _ _ args ->
++            List.any (hasLVar << Hash.value) args
++
++        _ ->
++            False
++
++
++{-| The homes of the custom types in a type.
++-}
++customHomes : Mono.MonoType -> List String -> List String
++customHomes t acc =
++    case t of
++        Mono.MFunction _ args result ->
++            List.foldl (\a ac -> customHomes (Hash.value a) ac) (customHomes (Hash.value result) acc) args
++
++        Mono.MList i ->
++            customHomes (Hash.value i) acc
++
++        Mono.MTuple es ->
++            List.foldl (\a ac -> customHomes (Hash.value a) ac) acc (Mono.tupleToList es)
++
++        Mono.MRecord fs ->
++            Dict.foldl (\_ v ac -> customHomes (Hash.value v) ac) acc fs
++
++        Mono.MCustom home _ args ->
++            List.foldl (\a ac -> customHomes (Hash.value a) ac) (modString home :: acc) args
++
++        _ ->
++            acc
++
++
++{-| A key rendering in which every `LTop` and every `LVar` is the same unknown
++token `?`, and every member is named by what it stands for (`memberName`), so
++that the provisional, ground and qualified ids of one global or one source
++lambda read alike; `LPartial` is marked with `+`.
++-}
++normKeyWith : (Int -> String) -> Mono.MonoType -> String
++normKeyWith names t =
++    let
++        go x =
++            normKeyWith names (Hash.value x)
++    in
++    case t of
++        Mono.MInt ->
++            "i"
++
++        Mono.MFloat ->
++            "f"
++
++        Mono.MBool ->
++            "b"
++
++        Mono.MChar ->
++            "c"
++
++        Mono.MString ->
++            "s"
++
++        Mono.MUnit ->
++            "u"
++
++        Mono.MList i ->
++            "L(" ++ go i ++ ")"
++
++        Mono.MTuple es ->
++            "T(" ++ String.join "," (List.map go (Mono.tupleToList es)) ++ ")"
++
++        Mono.MRecord fs ->
++            "R{" ++ String.join "," (List.map (\( k, v ) -> k ++ ":" ++ go v) (Dict.toList fs)) ++ "}"
++
++        Mono.MCustom home name args ->
++            "C" ++ modString home ++ "." ++ name ++ "(" ++ String.join "," (List.map go args) ++ ")"
++
++        Mono.MFunction anno args result ->
++            "F"
++                ++ normAnno names anno
++                ++ "("
++                ++ String.join "," (List.map go args)
++                ++ "->"
++                ++ go result
++                ++ ")"
++
++        Mono.MVar _ c ->
++            case c of
++                Mono.CNumber ->
++                    "Vn"
++
++                Mono.CEcoValue ->
++                    "Ve"
++
++
++normAnno : (Int -> String) -> Mono.LambdaSetAnno -> String
++normAnno names a =
++    let
++        ms xs =
++            String.join " " (dedupStrings (List.map names xs))
++    in
++    case a of
++        Mono.LSet xs ->
++            "[" ++ ms xs ++ "]"
++
++        Mono.LPartial xs ->
++            "[" ++ ms xs ++ "+]"
++
++        Mono.LTop _ ->
++            "?"
++
++        Mono.LVar _ ->
++            "?"
++
++
++{-| What a member stands for, as `normKeyWith` names it: `g:<global>` for a
++global or constructor (provisional `g|`/`c|` and ground `g|..|key` alike),
++`p:<global>/<k>` for a partial application, `k:<kernel>`, `a:<field>`, and
++`l:<raw source lambda id>` for every instance of one source lambda.
++-}
++memberNames : Engine.LssMemberTable -> Dict Int String
++memberNames table =
++    let
++        gs (TOpt.Global home name) =
++            modString home ++ "." ++ name
++    in
++    Kv.foldl
++        (\key mid acc ->
++            Dict.insert mid
++                (case key of
++                    Engine.KeyGlobal g ->
++                        "g:" ++ gs g
++
++                    Engine.KeyGround g _ ->
++                        "g:" ++ gs g
++
++                    Engine.KeyCtor g ->
++                        "g:" ++ gs g
++
++                    Engine.KeyPap g k ->
++                        "p:" ++ gs g ++ "/" ++ String.fromInt k
++
++                    Engine.KeyKernel h n ->
++                        "k:" ++ h ++ "." ++ n
++
++                    Engine.KeyAccessor f ->
++                        "a:" ++ f
++
++                    Engine.KeyLambda (Engine.FamilyKey raw _ _) _ ->
++                        "l:" ++ String.fromInt raw
++                )
++                acc
++        )
++        Dict.empty
++        table.byKey
++
++
++{-| `(mvar key, is CNumber)` for every residual MVar in a type.
++-}
++collectMVars : Mono.MonoType -> Dict Int Bool -> Dict Int Bool
++collectMVars t acc =
++    case t of
++        Mono.MVar mid c ->
++            let
++                isNum =
++                    c == Mono.CNumber
++            in
++            Dict.update (Id.toComparable mid) (\v -> Just (isNum || Maybe.withDefault False v)) acc
++
++        Mono.MList i ->
++            collectMVars (Hash.value i) acc
++
++        Mono.MTuple es ->
++            List.foldl (\e a -> collectMVars (Hash.value e) a) acc (Mono.tupleToList es)
++
++        Mono.MRecord fs ->
++            Dict.foldl (\_ v a -> collectMVars (Hash.value v) a) acc fs
++
++        Mono.MCustom _ _ args ->
++            List.foldl (\e a -> collectMVars (Hash.value e) a) acc args
++
++        Mono.MFunction _ args r ->
++            List.foldl (\e a -> collectMVars (Hash.value e) a) (collectMVars (Hash.value r) acc) args
++
++        _ ->
++            acc
++
++
++
++-- ====== ANNOTATION DIFF (ported from X7) ======
++
++
++type alias Diff =
++    { narrower : Int
++    , wider : Int
++    , incomparable : Int
++    , ownerWrites : Int
++    , ownerLoses : Int
++    , otherDiff : Int
++    , topKind : Int
++    , shape : Int
++    }
++
++
++emptyDiff : Diff
++emptyDiff =
++    { narrower = 0, wider = 0, incomparable = 0, ownerWrites = 0, ownerLoses = 0, otherDiff = 0, topKind = 0, shape = 0 }
++
++
++diffTotal : Diff -> Int
++diffTotal d =
++    d.narrower + d.wider + d.incomparable + d.ownerWrites + d.ownerLoses + d.otherDiff + d.topKind + d.shape
++
++
++diffValue : Diff -> E.Value
++diffValue d =
++    ints [ d.narrower, d.wider, d.incomparable, d.ownerWrites, d.ownerLoses, d.otherDiff, d.topKind, d.shape ]
++
++
++{-| Compares reference `g` against `p` arrow by arrow. The categories read "p
++relative to g": `narrower` p's set is a strict subset, `wider` a strict
++superset, `ownerWrites` p has a set where g has none, `ownerLoses` g has a set
++where p has none.
++-}
++annoDiff : Mono.MonoType -> Mono.MonoType -> Diff -> Diff
++annoDiff g p d =
++    if g == p then
++        d
++
++    else
++        case ( g, p ) of
++            ( Mono.MFunction ag argsG resG, Mono.MFunction ap argsP resP ) ->
++                let
++                    d1 =
++                        annoCmp ag ap d
++
++                    d2 =
++                        listDiff argsG argsP d1
++                in
++                annoDiff (Hash.value resG) (Hash.value resP) d2
++
++            ( Mono.MList x, Mono.MList y ) ->
++                annoDiff (Hash.value x) (Hash.value y) d
++
++            ( Mono.MTuple xs, Mono.MTuple ys ) ->
++                listDiff (Mono.tupleToList xs) (Mono.tupleToList ys) d
++
++            ( Mono.MRecord fx, Mono.MRecord fy ) ->
++                Dict.foldl
++                    (\k x acc ->
++                        case Dict.get k fy of
++                            Just y ->
++                                annoDiff (Hash.value x) (Hash.value y) acc
++
++                            Nothing ->
++                                { acc | shape = acc.shape + 1 }
++                    )
++                    d
++                    fx
++
++            ( Mono.MCustom _ _ xs, Mono.MCustom _ _ ys ) ->
++                listDiff xs ys d
++
++            ( Mono.MFunction _ _ _, _ ) ->
++                { d | shape = d.shape + 1 }
++
++            ( _, Mono.MFunction _ _ _ ) ->
++                { d | shape = d.shape + 1 }
++
++            _ ->
++                d
++
++
++listDiff : List (Hash.Hashed Mono.MonoType) -> List (Hash.Hashed Mono.MonoType) -> Diff -> Diff
++listDiff xs ys d =
++    if List.length xs == List.length ys then
++        List.foldl (\( x, y ) acc -> annoDiff (Hash.value x) (Hash.value y) acc) d (List.map2 Tuple.pair xs ys)
++
++    else
++        { d | shape = d.shape + 1 }
++
++
++annoCmp : Mono.LambdaSetAnno -> Mono.LambdaSetAnno -> Diff -> Diff
++annoCmp ag ap d =
++    case ( ag, ap ) of
++        ( Mono.LSet xs, Mono.LSet ys ) ->
++            if xs == ys then
++                d
++
++            else if subset ys xs then
++                { d | narrower = d.narrower + 1 }
++
++            else if subset xs ys then
++                { d | wider = d.wider + 1 }
++
++            else
++                { d | incomparable = d.incomparable + 1 }
++
++        ( Mono.LSet _, _ ) ->
++            { d | ownerLoses = d.ownerLoses + 1 }
++
++        ( _, Mono.LSet _ ) ->
++            { d | ownerWrites = d.ownerWrites + 1 }
++
++        ( Mono.LTop ka, Mono.LTop kb ) ->
++            if ka == kb then
++                d
++
++            else
++                { d | topKind = d.topKind + 1 }
++
++        ( Mono.LVar a, Mono.LVar b ) ->
++            if a == b then
++                d
++
++            else
++                { d | otherDiff = d.otherDiff + 1 }
++
++        ( Mono.LPartial xs, Mono.LPartial ys ) ->
++            if xs == ys then
++                d
++
++            else
++                { d | otherDiff = d.otherDiff + 1 }
++
++        _ ->
++            { d | otherDiff = d.otherDiff + 1 }
++
++
++subset : List Int -> List Int -> Bool
++subset xs ys =
++    List.all (\x -> List.member x ys) xs
++
++
++
++-- ====== SPEC INFO ======
++
++
++type alias Info =
++    { global : Maybe Mono.Global
++    , home : Int
++    , modStr : String
++    , name : String
++    , kind : String
++    , generic : Bool
++    , creation : Maybe Mono.MonoType
++    , widened : Bool
++    , argSets : Bool
++    , canonK : Int
++    , canonKs : Int
++    }
++
++
++noInfo : Info
++noInfo =
++    { global = Nothing, home = -1, modStr = "", name = "", kind = "none", generic = False, creation = Nothing, widened = False, argSets = False, canonK = -1, canonKs = -1 }
++
++
++{-| The canonical seed keys of one non-generic global, as the raw keys a
++caller-free demand can produce: the full path (the callee's own LSS signature
++applied, nothing unified with a caller) and the ground fast path
++(`canTypeToMono`, all ⊤), each stamped with the global's own spine
++(`stampSelfSpine`), and each also re-read through the store, which grounds the
++provisional `c|`/`g|` members a stamp writes (a real demand's head is usually
++read back after the member was injected, so it carries the ground id).
++`sigMemo` says whether a signature was memoized for the global.
++-}
++type alias Canon =
++    { variants : List Mono.MonoType
++    , sigMemo : Bool
++    }
++
++
++canonFor : TOpt.Global -> Can.Type TypeIds.MVarId -> S -> ( Canon, S )
++canonFor tg annT s0 =
++    let
++        ( fast, s1 ) =
++            Translate.stampSelfSpine tg (Zonk.canTypeToMono annT) (Engine.resetItem s0)
++
++        sigMemo =
++            case Engine.globalIdOf tg s1 of
++                Just gid ->
++                    case Engine.lssSignatureOf gid s1 of
++                        Just _ ->
++                            True
++
++                        Nothing ->
++                            False
++
++                Nothing ->
++                    False
++
++        ( var, s2 ) =
++            if sigMemo then
++                LssInfer.instantiateWithSignature tg annT (Engine.resetItem s1)
++
++            else
++                Store.loadTypeIsolated annT (Engine.resetItem s1)
++
++        ( zonked, s3 ) =
++            Store.zonkToMono var s2
++
++        ( slow, s4 ) =
++            Translate.stampSelfSpine tg zonked s3
++
++        rezonk t st =
++            case Store.monoTypeToVarS t (Engine.resetItem st) of
++                ( v, st1 ) ->
++                    Store.zonkToMono v st1
++
++        ( fastZ, s5 ) =
++            rezonk fast s4
++
++        ( slowZ, s6 ) =
++            rezonk slow s5
++    in
++    ( { variants = [ slow, slowZ, fast, fastZ ], sigMemo = sigMemo }, s6 )
++
++
++annotationType : Engine.Env -> TOpt.Global -> Maybe (Can.Type TypeIds.MVarId) -> Maybe (Can.Type TypeIds.MVarId)
++annotationType env tg nodeT =
++    case Engine.annotationOf tg env of
++        Just (Can.Forall _ at) ->
++            Just at
++
++        Nothing ->
++            nodeT
++
++
++type alias SpecTable =
++    { infos : Array Info
++    , canons : Dict String ( String, Bool, List String )
++    , nameOf : Int -> String
++    , modIdx : Dict String Int
++    , modNames : Array String
++    }
++
++
++buildSpecTable : S -> SpecTable
++buildSpecTable s =
++    let
++        census =
++            s.lssStats.ownerCensus
++
++        env =
++            s.env
++
++        mainMod =
++            modString env.currentModule
++
++        entries =
++            Array.toIndexedList s.registry.reverseMapping
++
++        -- module index: main module first
++        modIdx0 =
++            Dict.singleton mainMod 0
++
++        modIdx =
++            List.foldl
++                (\( _, e ) mi ->
++                    case e of
++                        Just ( Mono.Global home _, _ ) ->
++                            let
++                                ms =
++                                    modString home
++                            in
++                            if Dict.member ms mi then
++                                mi
++
++                            else
++                                Dict.insert ms (Dict.size mi) mi
++
++                        _ ->
++                            mi
++                )
++                modIdx0
++                entries
++
++        -- per global: kind, declared type (computed once)
++        globalFacts =
++            List.foldl
++                (\( _, e ) acc ->
++                    case e of
++                        Just ( Mono.Global home name, _ ) ->
++                            let
++                                key =
++                                    modString home ++ "." ++ name
++                            in
++                            if Dict.member key acc then
++                                acc
++
++                            else
++                                let
++                                    tg =
++                                        TOpt.Global home name
++
++                                    ( kind, nodeT ) =
++                                        nodeKindAndType env 8 tg
++
++                                    annT =
++                                        annotationType env tg nodeT
++
++                                    generic =
++                                        case annT of
++                                            Just at ->
++                                                canHasFreeVar at
++
++                                            Nothing ->
++                                                kind == "cycle"
++                                in
++                                Dict.insert key ( kind, generic, annT ) acc
++
++                        _ ->
++                            acc
++                )
++                Dict.empty
++                entries
++
++        -- canonical seed keys of every non-generic global with a member-carrying node kind
++        ( canons, sCanon ) =
++            List.foldl
++                (\( _, e ) ( acc, sAcc ) ->
++                    case e of
++                        Just ( Mono.Global home name, _ ) ->
++                            let
++                                key =
++                                    modString home ++ "." ++ name
++                            in
++                            if Dict.member key acc then
++                                ( acc, sAcc )
++
++                            else
++                                case Dict.get key globalFacts of
++                                    Just ( kind, False, Just annT ) ->
++                                        if s.env.lss.enabled && List.member kind [ "define", "ctor", "box", "link", "enum" ] then
++                                            case canonFor (TOpt.Global home name) annT sAcc of
++                                                ( c, sAcc1 ) ->
++                                                    ( Dict.insert key ( kind, c ) acc, sAcc1 )
++
++                                        else
++                                            ( acc, sAcc )
++
++                                    _ ->
++                                        ( acc, sAcc )
++
++                        _ ->
++                            ( acc, sAcc )
++                )
++                ( Dict.empty, s )
++                entries
++
++        names =
++            memberNames sCanon.lssMemberTable
++
++        nameOf mid =
++            Maybe.withDefault ("#" ++ String.fromInt mid) (Dict.get mid names)
++
++        canonNorms =
++            Dict.map (\_ ( _, c ) -> dedupStrings (List.map (normKeyWith nameOf) c.variants)) canons
++
++        infoOf i e =
++            case e of
++                Just ( (Mono.Global home name) as g, t ) ->
++                    let
++                        key =
++                            modString home ++ "." ++ name
++
++                        ( kind, generic ) =
++                            case Dict.get key globalFacts of
++                                Just ( k, gen, _ ) ->
++                                    ( k, gen )
++
++                                Nothing ->
++                                    ( "?", True )
++
++                        ( creation, widened, hasCreation ) =
++                            case Dict.get i census.creation of
++                                Just ( d, w ) ->
++                                    ( d, w, True )
++
++                                Nothing ->
++                                    ( t, False, False )
++
++                        ( canonK, canonKs ) =
++                            if generic then
++                                ( -1, -1 )
++
++                            else if not s.env.lss.enabled then
++                                ( 1, 1 )
++
++                            else
++                                case Dict.get key canons of
++                                    Just ( _, c ) ->
++                                        if widened then
++                                            ( 0, 0 )
++
++                                        else
++                                            let
++                                                nk =
++                                                    normKeyWith nameOf creation
++                                            in
++                                            ( if List.member nk (Maybe.withDefault [] (Dict.get key canonNorms)) then
++                                                1
++
++                                              else
++                                                0
++                                            , if List.any (Mono.eqKeySpec creation) c.variants then
++                                                1
++
++                                              else
++                                                0
++                                            )
++
++                                    Nothing ->
++                                        -- kinds without a member (port, manager, extern, cycle handle): no
++                                        -- caller-supplied set can reach the key's spine; treat as canonical
++                                        -- when the creation demand has no set at all.
++                                        if hasSet creation then
++                                            ( 0, 0 )
++
++                                        else
++                                            ( 1, 1 )
++                    in
++                    { global = Just g
++                    , home = Maybe.withDefault -1 (Dict.get (modString home) modIdx)
++                    , modStr = modString home
++                    , name = name
++                    , kind = kind
++                    , generic = generic
++                    , creation =
++                        if hasCreation then
++                            Just creation
++
++                        else
++                            Nothing
++                    , widened = widened
++                    , argSets = argSets creation
++                    , canonK = canonK
++                    , canonKs = canonKs
++                    }
++
++                Just ( (Mono.Accessor f) as g, t ) ->
++                    { noInfo
++                        | global = Just g
++                        , name = "." ++ f
++                        , kind = "accessor"
++                        , generic = True
++                        , creation = Maybe.map Tuple.first (Dict.get i census.creation)
++                        , argSets = argSets (Maybe.withDefault t (Maybe.map Tuple.first (Dict.get i census.creation)))
++                    }
++
++                Nothing ->
++                    noInfo
++    in
++    { infos = Array.fromList (List.map (\( i, e ) -> infoOf i e) entries)
++    , canons = Dict.map (\k ( kind, c ) -> ( kind, c.sigMemo, Maybe.withDefault [] (Dict.get k canonNorms) )) canons
++    , nameOf = nameOf
++    , modIdx = modIdx
++    , modNames = Array.fromList (List.map Tuple.first (List.sortBy Tuple.second (Dict.toList modIdx)))
++    }
++
++
++
++-- ====== OWNERS ======
++
++
++{-| Owners (module indices) of every spec under a rule given by its
++home-owned test.
++-}
++computeOwners : Array Info -> Dict Int (List Int) -> Dict Int () -> (Info -> Bool) -> Array (List Int)
++computeOwners infos fwd requested homeOwned =
++    let
++        ho =
++            Array.map homeOwned infos
++
++        isRoot i inf =
++            Maybe.withDefault False (Array.get i ho) || (inf.home >= 0 && not (Dict.member i requested))
++
++        initOwners =
++            Array.indexedMap
++                (\i inf ->
++                    if isRoot i inf then
++                        [ inf.home ]
++
++                    else
++                        []
++                )
++                infos
++
++        seeds =
++            -1 :: List.filterMap (\( i, inf ) -> if isRoot i inf then Just i else Nothing) (Array.toIndexedList infos)
++
++        rootArr =
++            Array.indexedMap isRoot infos
++    in
++    propagate fwd rootArr initOwners seeds
++
++
++propagate : Dict Int (List Int) -> Array Bool -> Array (List Int) -> List Int -> Array (List Int)
++propagate fwd fixed arr work =
++    case work of
++        [] ->
++            arr
++
++        p :: rest ->
++            let
++                op =
++                    if p < 0 then
++                        [ 0 ]
++
++                    else
++                        Maybe.withDefault [] (Array.get p arr)
++
++                callees =
++                    Maybe.withDefault [] (Dict.get p fwd)
++            in
++            if List.isEmpty op then
++                propagate fwd fixed arr rest
++
++            else
++                let
++                    ( arr1, work1 ) =
++                        List.foldl
++                            (\c ( a, w ) ->
++                                if c < 0 || Maybe.withDefault True (Array.get c fixed) then
++                                    ( a, w )
++
++                                else
++                                    let
++                                        cur =
++                                            Maybe.withDefault [] (Array.get c a)
++
++                                        nu =
++                                            Mono.unionSortedInts cur op
++                                    in
++                                    if List.length nu == List.length cur then
++                                        ( a, w )
++
++                                    else
++                                        ( Array.set c nu a, c :: w )
++                            )
++                            ( arr, rest )
++                            callees
++                in
++                propagate fwd fixed arr1 work1
++
++
++
++-- ====== BODY FACTS ======
++
++
++type alias Body =
++    { refs : List Int
++    , callMids : List Int
++    , closureMids : List Int
++    , size : Int
++    }
++
++
++emptyBody : Body
++emptyBody =
++    { refs = [], callMids = [], closureMids = [], size = 0 }
++
++
++bodyStep : Mono.MonoExpr -> Body -> Body
++bodyStep e b =
++    let
++        b1 =
++            { b | size = b.size + 1 }
++    in
++    case e of
++        Mono.MonoVarGlobal _ sid _ ->
++            { b1 | refs = sid :: b1.refs }
++
++        Mono.MonoCall _ func _ _ _ ->
++            case Mono.headAnno (Mono.typeOf func) of
++                Mono.LSet ms ->
++                    { b1 | callMids = ms ++ b1.callMids }
++
++                Mono.LPartial ms ->
++                    { b1 | callMids = ms ++ b1.callMids }
++
++                _ ->
++                    b1
++
++        Mono.MonoClosure info _ _ ->
++            case info.lssMember of
++                Just mid ->
++                    { b1 | closureMids = mid :: b1.closureMids }
++
++                Nothing ->
++                    b1
++
++        _ ->
++            b1
++
++
++nodeExpr : Mono.MonoNode -> Maybe Mono.MonoExpr
++nodeExpr node =
++    case node of
++        Mono.MonoDefine e _ ->
++            Just e
++
++        Mono.MonoTailFunc _ e _ ->
++            Just e
++
++        Mono.MonoPortIncoming e _ ->
++            Just e
++
++        Mono.MonoPortOutgoing e _ ->
++            Just e
++
++        _ ->
++            Nothing
++
++
++bodyOf : Mono.MonoNode -> Body
++bodyOf node =
++    case nodeExpr node of
++        Just e ->
++            let
++                b =
++                    Traverse.foldExpr bodyStep emptyBody e
++            in
++            { refs = uniqSorted b.refs, callMids = uniqSorted b.callMids, closureMids = uniqSorted b.closureMids, size = b.size }
++
++        Nothing ->
++            { emptyBody | size = 1 }
++
++
++nodeMVars : Mono.MonoNode -> Dict Int Bool
++nodeMVars node =
++    let
++        base =
++            collectMVars (Mono.nodeType node) Dict.empty
++    in
++    case node of
++        Mono.MonoTailFunc params e _ ->
++            List.foldl (\( _, pt ) acc -> collectMVars pt acc) (Traverse.foldExpr (\x acc -> collectMVars (Mono.typeOf x) acc) base e) params
++
++        _ ->
++            case nodeExpr node of
++                Just e ->
++                    Traverse.foldExpr (\x acc -> collectMVars (Mono.typeOf x) acc) base e
++
++                Nothing ->
++                    base
++
++
++
++-- ====== LAMBDA HOMES (raw source lambda -> module) ======
++
++
++lambdaModules : Engine.Env -> Dict Int (List String)
++lambdaModules env =
++    List.foldl
++        (\((TOpt.Global home _) as g) acc ->
++            let
++                ms =
++                    modString home
++
++                addMod raw a =
++                    Dict.update raw
++                        (\v ->
++                            case v of
++                                Just xs ->
++                                    if List.member ms xs then
++                                        Just xs
++
++                                    else
++                                        Just (ms :: xs)
++
++                                Nothing ->
++                                    Just [ ms ]
++                        )
++                        a
++
++                walk expr a =
++                    let
++                        a1 =
++                            case expr of
++                                TOpt.Function (Just lam) _ _ _ ->
++                                    addMod (Id.toComparable lam) a
++
++                                TOpt.TrackedFunction (Just lam) _ _ _ ->
++                                    addMod (Id.toComparable lam) a
++
++                                _ ->
++                                    a
++                    in
++                    List.foldl walk a1 (FreeLocals.children expr)
++            in
++            case Engine.nodeOf g env of
++                Just (TOpt.Define body _ _) ->
++                    walk body acc
++
++                Just (TOpt.TrackedDefine _ body _ _) ->
++                    walk body acc
++
++                Just (TOpt.PortIncoming body _ _) ->
++                    walk body acc
++
++                Just (TOpt.PortOutgoing body _ _) ->
++                    walk body acc
++
++                Just (TOpt.Cycle _ valueDefs funcDefs _) ->
++                    List.foldl
++                        (\d a ->
++                            case d of
++                                TOpt.Def _ _ bound _ ->
++                                    walk bound a
++
++                                TOpt.TailDef _ _ _ body _ _ ->
++                                    walk body a
++                        )
++                        (List.foldl (\( _, e ) a -> walk e a) acc valueDefs)
++                        funcDefs
++
++                _ ->
++                    acc
++        )
++        Dict.empty
++        (Engine.nodeGlobals env)
++
++
++useGraph : Engine.Env -> Dict String (Dict String ())
++useGraph env =
++    List.foldl
++        (\((TOpt.Global home _) as g) acc ->
++            let
++                ms =
++                    modString home
++
++                deps =
++                    case Engine.nodeOf g env of
++                        Just (TOpt.Define _ ds _) ->
++                            EverySet.toList ds
++
++                        Just (TOpt.TrackedDefine _ _ ds _) ->
++                            EverySet.toList ds
++
++                        Just (TOpt.Cycle _ _ _ ds) ->
++                            EverySet.toList ds
++
++                        Just (TOpt.PortIncoming _ ds _) ->
++                            EverySet.toList ds
++
++                        Just (TOpt.PortOutgoing _ ds _) ->
++                            EverySet.toList ds
++
++                        Just (TOpt.Link target) ->
++                            [ target ]
++
++                        _ ->
++                            []
++            in
++            List.foldl
++                (\(TOpt.Global dh _) a ->
++                    let
++                        dm =
++                            modString dh
++                    in
++                    if dm == ms then
++                        a
++
++                    else
++                        Dict.update ms (\v -> Just (Dict.insert dm () (Maybe.withDefault Dict.empty v))) a
++                )
++                acc
++                deps
++        )
++        Dict.empty
++        (Engine.nodeGlobals env)
++
++
++
++-- ====== MEMBERS ======
++
++
++memberLines : Engine.LssMemberTable -> Dict Int (List String) -> List String
++memberLines table lamMods =
++    let
++        gm (TOpt.Global home name) =
++            ( modString home, name )
++
++        one tag ( m, n ) mid =
++            line [ E.string "mem", E.int mid, E.string tag, E.string m, E.string n ]
++    in
++    Kv.foldl
++        (\key mid acc ->
++            (case key of
++                Engine.KeyGlobal g ->
++                    one "g" (gm g) mid
++
++                Engine.KeyGround g _ ->
++                    one "G" (gm g) mid
++
++                Engine.KeyCtor g ->
++                    one "c" (gm g) mid
++
++                Engine.KeyPap g k ->
++                    one "p" (Tuple.mapSecond (\n -> n ++ "/" ++ String.fromInt k) (gm g)) mid
++
++                Engine.KeyKernel h n ->
++                    one "k" ( "", h ++ "." ++ n ) mid
++
++                Engine.KeyAccessor f ->
++                    one "a" ( "", f ) mid
++
++                Engine.KeyLambda (Engine.FamilyKey raw _ _) _ ->
++                    -- every module whose (post pre-mono) node holds the source lambda
++                    let
++                        mods =
++                            List.sort (Maybe.withDefault [] (Dict.get raw lamMods))
++                    in
++                    line [ E.string "mem", E.int mid, E.string "l", E.string (Maybe.withDefault "" (List.head mods)), E.string (String.fromInt raw), E.list E.string mods ]
++            )
++                :: acc
++        )
++        []
++        table.byKey
++
++
++
++-- ====== SETTLE RE-RUNS ======
++
++
++{-| Runs `settle` on a compact copy of `base` whose registry holds only the
++rows `rowIds` (renumbered 0..) and whose node array holds only `nodeIds` (when
++given); returns each row's resulting type by its original id.
++-}
++compactRun : (S -> S) -> S -> List Int -> Maybe (List Int) -> Dict Int Mono.MonoType
++compactRun settle base rowIds nodeIds =
++    let
++        rows =
++            List.filterMap (\i -> Maybe.map (\( g, t ) -> ( i, g, t )) (Registry.lookupSpecKey i base.registry)) rowIds
++
++        rowArr =
++            Array.fromList (List.map (\( _, g, t ) -> Just ( g, t )) rows)
++
++        flex0 =
++            base.lssStats.flexCtorSpecs
++
++        flex =
++            List.foldl
++                (\( k, ( i, _, _ ) ) acc ->
++                    if Dict.member i flex0 then
++                        Dict.insert k () acc
++
++                    else
++                        acc
++                )
++                Dict.empty
++                (List.indexedMap Tuple.pair rows)
++
++        nodesArr =
++            case nodeIds of
++                Just ids ->
++                    Array.fromList (List.map (\i -> Maybe.andThen identity (Array.get i base.nodes)) ids)
++
++                Nothing ->
++                    Array.empty
++
++        reg =
++            base.registry
++
++        stats =
++            base.lssStats
++
++        sIn =
++            { base
++                | registry = { reg | reverseMapping = rowArr, nextId = Array.length rowArr }
++                , nodes = nodesArr
++                , lssStats = { stats | flexCtorSpecs = flex }
++            }
++
++        sOut =
++            settle sIn
++    in
++    List.indexedMap
++        (\k ( i, _, t ) ->
++            ( i
++            , case Array.get k sOut.registry.reverseMapping of
++                Just (Just ( _, t2 )) ->
++                    t2
++
++                _ ->
++                    t
++            )
++        )
++        rows
++        |> Dict.fromList
++
++
++type alias SettleDef =
++    { tag : String
++    , run : S -> S
++    , input : S
++    , output : S
++    , inScope : Mono.Global -> Mono.MonoType -> Bool
++    , isTarget : Mono.MonoType -> Bool
++    , withNodes : Bool
++    }
++
++
++groupBy : (Int -> List comparable) -> List Int -> Dict comparable (List Int)
++groupBy keysOf ids =
++    List.foldl
++        (\i acc -> List.foldl (\k a -> Dict.update k (\v -> Just (i :: Maybe.withDefault [] v)) a) acc (keysOf i))
++        Dict.empty
++        (List.reverse ids)
++
++
++{-| Per-owner results of a settle under one rule: row -> [(owner, type)].
++-}
++perOwner : SettleDef -> Array (List Int) -> List Int -> List Int -> Dict Int (List ( Int, Mono.MonoType ))
++perOwner sd owners rowIds liveIds =
++    let
++        ownersOf i =
++            Maybe.withDefault [] (Array.get i owners)
++
++        rowsByOwner =
++            groupBy ownersOf rowIds
++
++        nodesByOwner =
++            if sd.withNodes then
++                groupBy ownersOf liveIds
++
++            else
++                Dict.empty
++    in
++    Dict.foldl
++        (\o rs acc ->
++            let
++                res =
++                    compactRun sd.run
++                        sd.input
++                        rs
++                        (if sd.withNodes then
++                            Just (Maybe.withDefault [] (Dict.get o nodesByOwner))
++
++                         else
++                            Nothing
++                        )
++            in
++            Dict.foldl (\i t a -> Dict.update i (\v -> Just (( o, t ) :: Maybe.withDefault [] v)) a) acc res
++        )
++        Dict.empty
++        rowsByOwner
++
++
++ownerDiffs : (Int -> String) -> Mono.MonoType -> List ( Int, Mono.MonoType ) -> E.Value
++ownerDiffs modName ref results =
++    E.list identity
++        (List.filterMap
++            (\( o, p ) ->
++                if p == ref then
++                    Nothing
++
++                else
++                    let
++                        d =
++                            annoDiff ref p emptyDiff
++                    in
++                    if diffTotal d == 0 then
++                        Nothing
++
++                    else
++                        Just (E.list identity [ E.string (modName o), diffValue d ])
++            )
++            (List.reverse results)
++        )
++
++
++settleLines : (Int -> String) -> List ( String, Array (List Int) ) -> Array (List Int) -> Array Info -> List Int -> SettleDef -> List String
++settleLines modName rules ownersK infos liveIds sd =
++    let
++        rowIds =
++            Registry.foldlLive
++                (\i g t acc ->
++                    if sd.inScope g t then
++                        i :: acc
++
++                    else
++                        acc
++                )
++                []
++                sd.input.registry
++                |> List.reverse
++
++        targets =
++            List.filter
++                (\i ->
++                    case Registry.lookupSpecKey i sd.input.registry of
++                        Just ( _, t ) ->
++                            sd.isTarget t
++
++                        Nothing ->
++                            False
++                )
++                rowIds
++
++        globalRes =
++            compactRun sd.run
++                sd.input
++                rowIds
++                (if sd.withNodes then
++                    Just liveIds
++
++                 else
++                    Nothing
++                )
++
++        ruleRes =
++            List.map (\( name, owners ) -> ( name, perOwner sd owners rowIds liveIds )) rules
++
++        -- varCtor only: cells keyed by constructor GLOBAL instead of name
++        globalKeyOf i =
++            case Array.get i infos of
++                Just inf ->
++                    [ inf.modStr ++ "." ++ inf.name ]
++
++                Nothing ->
++                    []
++
++        byGlobal =
++            if sd.tag == "vc" then
++                Dict.foldl (\_ rs acc -> Dict.union (compactRun sd.run sd.input rs Nothing) acc) Dict.empty (groupBy globalKeyOf rowIds)
++
++            else
++                Dict.empty
++
++        byGlobalK =
++            if sd.tag == "vc" then
++                let
++                    ownerGlobalKeys i =
++                        List.concatMap (\o -> List.map (\gk -> String.fromInt o ++ "#" ++ gk) (globalKeyOf i)) (Maybe.withDefault [] (Array.get i ownersK))
++                in
++                Dict.foldl
++                    (\k rs acc ->
++                        let
++                            o =
++                                Maybe.withDefault -1 (String.toInt (Maybe.withDefault "" (List.head (String.split "#" k))))
++                        in
++                        Dict.foldl (\i t a -> Dict.update i (\v -> Just (( o, t ) :: Maybe.withDefault [] v)) a) acc (compactRun sd.run sd.input rs Nothing)
++                    )
++                    Dict.empty
++                    (groupBy ownerGlobalKeys rowIds)
++
++            else
++                Dict.empty
++    in
++    List.filterMap
++        (\i ->
++            case ( Registry.lookupSpecKey i sd.input.registry, Dict.get i globalRes ) of
++                ( Just ( _, inT ), Just g ) ->
++                    let
++                        actual =
++                            Maybe.map Tuple.second (Registry.lookupSpecKey i sd.output.registry)
++
++                        wrote =
++                            diffTotal (annoDiff inT g emptyDiff)
++
++                        ruleFields =
++                            List.map
++                                (\( name, res ) -> ( name, ownerDiffs modName g (Maybe.withDefault [] (Dict.get i res)) ))
++                                ruleRes
++
++                        extra =
++                            if sd.tag == "vc" then
++                                case Dict.get i byGlobal of
++                                    Just gg ->
++                                        [ ( "GN", diffValue (annoDiff g gg emptyDiff) )
++                                        , ( "GW", E.int (diffTotal (annoDiff inT gg emptyDiff)) )
++                                        , ( "GK", ownerDiffs modName gg (Maybe.withDefault [] (Dict.get i byGlobalK)) )
++                                        ]
++
++                                    Nothing ->
++                                        []
++
++                            else if sd.tag == "vl" then
++                                [ ( "mids", ints (uniqSorted (Mono.collectAnnoMembers inT)) ) ]
++
++                            else
++                                []
++                    in
++                    Just
++                        (line
++                            [ E.string "sr"
++                            , E.string sd.tag
++                            , E.int i
++                            , E.int wrote
++                            , bool01 (actual == Just g)
++                            , E.object (ruleFields ++ extra)
++                            ]
++                        )
++
++                _ ->
++                    Nothing
++        )
++        targets
++
++
++
++-- ====== DUMP ======
++
++
++{-| Renders the census as JSON lines (see `X7B-INSTRUMENTATION.md`).
++-}
++dump : Input -> String
++dump input =
++    let
++        s =
++            input.drained
++
++        env =
++            s.env
++
++        census =
++            s.lssStats.ownerCensus
++
++        table =
++            buildSpecTable s
++
++        infos =
++            table.infos
++
++        modName o =
++            Maybe.withDefault "?" (Array.get o table.modNames)
++
++        n =
++            Array.length infos
++
++        -- enqueue edges, deduplicated with counts
++        edgeCounts =
++            List.foldl
++                (\( r, c, code ) acc -> Dict.update ( r, c, code ) (\v -> Just (1 + Maybe.withDefault 0 v)) acc)
++                Dict.empty
++                census.enq
++
++        fwd =
++            Dict.foldl
++                (\( r, c, _ ) _ acc -> Dict.update r (\v -> Just (c :: Maybe.withDefault [] v)) acc)
++                Dict.empty
++                edgeCounts
++                |> Dict.map (\_ cs -> uniqSorted cs)
++
++        requested =
++            Dict.foldl (\( _, c, _ ) _ acc -> Dict.insert c () acc) Dict.empty edgeCounts
++
++        isGlobal inf =
++            case inf.global of
++                Just (Mono.Global _ _) ->
++                    True
++
++                _ ->
++                    False
++
++        ownersR =
++            computeOwners infos fwd requested (\inf -> isGlobal inf && not inf.generic && not inf.argSets)
++
++        ownersK =
++            computeOwners infos fwd requested (\inf -> isGlobal inf && not inf.generic && inf.canonK == 1)
++
++        ownersKs =
++            computeOwners infos fwd requested (\inf -> isGlobal inf && not inf.generic && inf.canonKs == 1)
++
++        ownerNames arr i =
++            E.list E.string (List.map modName (Maybe.withDefault [] (Array.get i arr)))
++
++        -- liveness in the final pruned graph, and the merge map
++        (Mono.MonoGraph g) =
++            input.graph
++
++        mergeMap =
++            Registry.foldlLive
++                (\idx global monoType ( seen, acc ) ->
++                    let
++                        key =
++                            Mono.SpecKey global monoType
++                    in
++                    case Mono.specKeyMapGet key seen of
++                        Just keptId ->
++                            ( seen, Dict.insert idx keptId acc )
++
++                        Nothing ->
++                            ( Mono.specKeyMapInsert key idx seen, acc )
++                )
++                ( Mono.specKeyMapEmpty, Dict.empty )
++                input.settled.registry
++                |> Tuple.second
++
++        isLive i =
++            case Array.get i g.nodes of
++                Just (Just _) ->
++                    True
++
++                _ ->
++                    False
++
++        -- specs with a translated node in the drained state
++        liveIds =
++            List.filter
++                (\i ->
++                    case Array.get i s.nodes of
++                        Just (Just _) ->
++                            True
++
++                        _ ->
++                            False
++                )
++                (List.range 0 (n - 1))
++
++        lamMods =
++            lambdaModules env
++
++        -- taint
++        harvested =
++            List.foldl
++                (\( sp, keys ) acc -> List.foldl (\k a -> Dict.update k (\v -> Just (sp :: Maybe.withDefault [] v)) a) acc keys)
++                Dict.empty
++                census.harvest
++
++        specLine i inf =
++            let
++                body =
++                    case Array.get i s.nodes of
++                        Just (Just node) ->
++                            Just (bodyOf node)
++
++                        _ ->
++                            Nothing
++
++                keyT =
++                    case inf.creation of
++                        Just t ->
++                            Just t
++
++                        Nothing ->
++                            Maybe.map Tuple.second (Registry.lookupSpecKey i s.registry)
++
++                keyFields =
++                    case keyT of
++                        Just t ->
++                            let
++                                ks =
++                                    Mono.toComparableMonoType t
++                            in
++                            [ ( "km", E.list E.string (List.sort (dedupStrings (customHomes t []))) )
++                            , ( "kmid", ints (uniqSorted (Mono.collectAnnoMembers t)) )
++                            , ( "kl", E.int (String.length ks) )
++                            , ( "ck", E.string (String.left 300 ks) )
++                            ]
++                                ++ [ ( "nk", E.string (String.left 20000 (normKeyWith table.nameOf t)) ) ]
++
++                        Nothing ->
++                            []
++
++                bodyFields =
++                    case body of
++                        Just b ->
++                            [ ( "sz", E.int b.size ), ( "refs", ints b.refs ), ( "cm", ints b.callMids ), ( "lh", ints b.closureMids ) ]
++
++                        Nothing ->
++                            [ ( "sz", E.int 0 ) ]
++            in
++            E.encode 0
++                (E.object
++                    ([ ( "t", E.string "s" )
++                     , ( "id", E.int i )
++                     , ( "m", E.string inf.modStr )
++                     , ( "n", E.string inf.name )
++                     , ( "k", E.string inf.kind )
++                     , ( "gen", bool01 inf.generic )
++                     , ( "cr", bool01 (inf.creation /= Nothing) )
++                     , ( "wid", bool01 inf.widened )
++                     , ( "aS", bool01 inf.argSets )
++                     , ( "cK", E.int inf.canonK )
++                     , ( "cKs", E.int inf.canonKs )
++                     , ( "live", bool01 (isLive i) )
++                     , ( "mrg", E.int (Maybe.withDefault -1 (Dict.get i mergeMap)) )
++                     , ( "oR", ownerNames ownersR i )
++                     , ( "oK", ownerNames ownersK i )
++                     , ( "oKs", ownerNames ownersKs i )
++                     ]
++                        ++ keyFields
++                        ++ bodyFields
++                    )
++                )
++
++        specLines =
++            List.filterMap
++                (\( i, inf ) ->
++                    if inf.global == Nothing then
++                        Nothing
++
++                    else
++                        Just (specLine i inf)
++                )
++                (Array.toIndexedList infos)
++
++        canonLines =
++            Dict.foldl
++                (\key ( kind, sigMemo, norms ) acc ->
++                    line
++                        [ E.string "canon"
++                        , E.string key
++                        , E.string kind
++                        , bool01 sigMemo
++                        , E.list (E.string << String.left 20000) norms
++                        ]
++                        :: acc
++                )
++                []
++                table.canons
++
++        edgeLines =
++            Dict.foldl (\( r, c, code ) cnt acc -> line [ E.string "e", E.int r, E.int c, E.int code, E.int cnt ] :: acc) [] edgeCounts
++
++        rootLines =
++            List.concat
++                [ [ line [ E.string "root", E.string "main", E.int input.mainSpecId ] ]
++                , case input.flagsSpecId of
++                    Just f ->
++                        [ line [ E.string "root", E.string "flags", E.int f ] ]
++
++                    Nothing ->
++                        []
++                , List.filterMap
++                    (\p ->
++                        Maybe.map (\d -> line [ E.string "root", E.string "port", E.int d, E.string p.name ]) p.decoderSpecId
++                    )
++                    s.ports
++                , List.map (\sp -> line [ E.string "seed", E.int sp ]) census.seeds
++                ]
++
++        useLines =
++            Dict.foldl (\m ds acc -> line [ E.string "use", E.string m, E.list E.string (Dict.keys ds) ] :: acc) [] (useGraph env)
++
++        taintLines =
++            List.map (\( sp, keys ) -> line [ E.string "hv", E.int sp, ints keys ]) census.harvest
++                ++ List.map (\( sp, ( fl, keys ) ) -> line [ E.string "lic", E.int sp, bool01 fl, ints keys ]) census.licReads
++                ++ (if Dict.isEmpty harvested then
++                        []
++
++                    else
++                        List.filterMap
++                            (\i ->
++                                case Array.get i s.nodes of
++                                    Just (Just node) ->
++                                        let
++                                            mvs0 =
++                                                nodeMVars node
++
++                                            mvs =
++                                                case Registry.lookupSpecKey i s.registry of
++                                                    Just ( _, rt ) ->
++                                                        collectMVars rt mvs0
++
++                                                    Nothing ->
++                                                        mvs0
++
++                                            hits =
++                                                Dict.filter (\k _ -> Dict.member k harvested) mvs
++
++                                            anns =
++                                                case Array.get i infos of
++                                                    Just inf ->
++                                                        case inf.global of
++                                                            Just (Mono.Global h nm) ->
++                                                                case nodeKindAndType env 0 (TOpt.Global h nm) of
++                                                                    ( "define", Just t ) ->
++                                                                        List.map Id.toComparable (KernelAbi.freeVarIds t [])
++
++                                                                    _ ->
++                                                                        []
++
++                                                            _ ->
++                                                                []
++
++                                                    Nothing ->
++                                                        []
++                                        in
++                                        if Dict.isEmpty hits then
++                                            Nothing
++
++                                        else
++                                            Just
++                                                (line
++                                                    [ E.string "mv"
++                                                    , E.int i
++                                                    , E.list (\( k, num ) -> E.list identity [ E.int k, bool01 num ]) (Dict.toList hits)
++                                                    , ints anns
++                                                    ]
++                                                )
++
++                                    _ ->
++                                        Nothing
++                            )
++                            (List.range 0 (n - 1))
++                   )
++                ++ List.map (\( r, m ) -> line [ E.string "flex", E.int r, E.int m ]) census.flexMarks
++
++        rules =
++            [ ( "R", ownersR ), ( "K", ownersK ) ]
++
++        ctorScope gl _ =
++            isCtorGlobal env gl
++
++        settleSections =
++            if env.lss.enabled then
++                List.concatMap (settleLines modName rules ownersK infos liveIds)
++                    [ { tag = "vc", run = input.settleVarCtorRows, input = input.drained, output = input.vc, inScope = ctorScope, isTarget = hasLVar, withNodes = False }
++                    , { tag = "cr", run = input.settleCtorRows, input = input.vc, output = input.cr, inScope = ctorScope, isTarget = Mono.hasTopAnno, withNodes = False }
++                    , { tag = "vl", run = input.settleVarLambda, input = input.vs1, output = input.vl, inScope = \_ t -> hasLVar t, isTarget = hasLVar, withNodes = True }
++                    ]
++
++            else
++                []
++
++        meta =
++            line
++                [ E.string "meta"
++                , E.object
++                    [ ( "version", E.string "x7b-1" )
++                    , ( "mainModule", E.string (modString env.currentModule) )
++                    , ( "lss", bool01 env.lss.enabled )
++                    , ( "maxSpecsPerGlobal", E.int env.lss.maxSpecsPerGlobal )
++                    , ( "specs", E.int n )
++                    , ( "joinRounds", E.int s.lssStats.joinRounds )
++                    , ( "retranslations", E.int s.lssStats.retranslations )
++                    , ( "modules", E.list E.string (Array.toList table.modNames) )
++                    ]
++                ]
++    in
++    String.join "\n"
++        (List.concat
++            [ [ meta ]
++            , specLines
++            , canonLines
++            , edgeLines
++            , rootLines
++            , memberLines input.settled.lssMemberTable lamMods
++            , useLines
++            , taintLines
++            , settleSections
++            , if env.lss.enabled then
++                settleStableLines input modName ownersK
++
++              else
++                []
++            ]
++        )
++        ++ "\n"
++
++
++
++
++-- ====== X7c: STABLE SETTLE DUMP (churn under edits) ======
++
++
++{-| Stable names for source lambdas: `L:<module>.<global>#<ordinal>`, the
++ordinal being the lambda's pre-order position in the global's node body; a
++lambda found in several nodes takes the smallest name.
++-}
++stableLamNames : Engine.Env -> Dict Int String
++stableLamNames env =
++    List.foldl
++        (\((TOpt.Global home gname) as g) acc ->
++            let
++                prefix =
++                    "L:" ++ modString home ++ "." ++ gname ++ "#"
++
++                add raw ( ord, a ) =
++                    let
++                        nm =
++                            prefix ++ String.fromInt ord
++                    in
++                    ( ord + 1
++                    , Dict.update raw
++                        (\v ->
++                            case v of
++                                Just old ->
++                                    if old <= nm then
++                                        Just old
++
++                                    else
++                                        Just nm
++
++                                Nothing ->
++                                    Just nm
++                        )
++                        a
++                    )
++
++                walk expr st =
++                    let
++                        st1 =
++                            case expr of
++                                TOpt.Function (Just lam) _ _ _ ->
++                                    add (Id.toComparable lam) st
++
++                                TOpt.TrackedFunction (Just lam) _ _ _ ->
++                                    add (Id.toComparable lam) st
++
++                                _ ->
++                                    st
++                    in
++                    List.foldl walk st1 (FreeLocals.children expr)
++
++                run e =
++                    Tuple.second (walk e ( 0, acc ))
++            in
++            case Engine.nodeOf g env of
++                Just (TOpt.Define body _ _) ->
++                    run body
++
++                Just (TOpt.TrackedDefine _ body _ _) ->
++                    run body
++
++                Just (TOpt.PortIncoming body _ _) ->
++                    run body
++
++                Just (TOpt.PortOutgoing body _ _) ->
++                    run body
++
++                Just (TOpt.Cycle _ valueDefs funcDefs _) ->
++                    Tuple.second
++                        (List.foldl
++                            (\d st ->
++                                case d of
++                                    TOpt.Def _ _ bound _ ->
++                                        walk bound st
++
++                                    TOpt.TailDef _ _ _ body _ _ ->
++                                        walk body st
++                            )
++                            (List.foldl (\( _, e ) st -> walk e st) ( 0, acc ) valueDefs)
++                            funcDefs
++                        )
++
++                _ ->
++                    acc
++        )
++        Dict.empty
++        (Engine.nodeGlobals env)
++
++
++stableMemberNames : Engine.LssMemberTable -> Dict Int String -> Dict Int String
++stableMemberNames table lamNames =
++    let
++        base =
++            memberNames table
++    in
++    Kv.foldl
++        (\key mid acc ->
++            case key of
++                Engine.KeyLambda (Engine.FamilyKey raw _ _) _ ->
++                    Dict.insert mid (Maybe.withDefault ("L?" ++ String.fromInt raw) (Dict.get raw lamNames)) acc
++
++                _ ->
++                    acc
++        )
++        base
++        table.byKey
++
++
++type alias XCell =
++    { top : Bool, flex : Bool, sets : List Int }
++
++
++xCollect : Bool -> String -> Mono.MonoType -> Dict String XCell -> Dict String XCell
++xCollect marked path t acc =
++    case t of
++        Mono.MFunction anno args result ->
++            let
++                cell0 =
++                    Maybe.withDefault { top = False, flex = False, sets = [] } (Dict.get path acc)
++
++                cell1 =
++                    case anno of
++                        Mono.LTop _ ->
++                            { cell0 | top = True }
++
++                        Mono.LSet ms ->
++                            { cell0 | sets = Mono.unionSortedInts ms cell0.sets }
++
++                        Mono.LPartial ms ->
++                            { cell0 | flex = True, sets = Mono.unionSortedInts ms cell0.sets }
++
++                        Mono.LVar _ ->
++                            if marked then
++                                { cell0 | flex = True }
++
++                            else
++                                cell0
++
++                acc1 =
++                    xCollect marked (path ++ "/r") (Hash.value result) (Dict.insert path cell1 acc)
++            in
++            List.foldl (\( i, a ) aa -> xCollect marked (path ++ "/a" ++ String.fromInt i) (Hash.value a) aa) acc1 (List.indexedMap Tuple.pair args)
++
++        Mono.MList inner ->
++            xCollect marked (path ++ "/l") (Hash.value inner) acc
++
++        Mono.MTuple elems ->
++            List.foldl (\( i, e ) aa -> xCollect marked (path ++ "/t" ++ String.fromInt i) (Hash.value e) aa) acc (List.indexedMap Tuple.pair (Mono.tupleToList elems))
++
++        Mono.MRecord fields ->
++            Dict.foldl (\fname ft aa -> xCollect marked (path ++ "/f:" ++ fname) (Hash.value ft) aa) acc fields
++
++        Mono.MCustom _ _ args ->
++            List.foldl (\( i, a ) aa -> xCollect marked (path ++ "/c" ++ String.fromInt i) (Hash.value a) aa) acc (List.indexedMap Tuple.pair args)
++
++        _ ->
++            acc
++
++
++xCellsNorm : (Int -> String) -> Dict String XCell -> String
++xCellsNorm nameOf cells =
++    String.join ";"
++        (List.map
++            (\( p, c ) ->
++                p
++                    ++ ":"
++                    ++ (if c.top then
++                            "T"
++
++                        else
++                            ""
++                       )
++                    ++ (if c.flex then
++                            "F"
++
++                        else
++                            ""
++                       )
++                    ++ "["
++                    ++ String.join " " (dedupStrings (List.map nameOf c.sets))
++                    ++ "]"
++            )
++            (Dict.toList cells)
++        )
++
++
++{-| The X7c lines: `["sxr", tag, global, owners, inNorm, outNorm]` for every
++target row of each settle (stable member names), and `["sxg", tag, group,
++unionNorm, [[owner, partialNorm]…]]` for every `vc` (ctor name: the cells) and
++`cr` (ctor global: the `enrichAnnotations` union) group with a target row. A
++partial is what the group's rows owned by one owner (rule K) give on their
++own; a row with several owners counts for each.
++-}
++settleStableLines : Input -> (Int -> String) -> Array (List Int) -> List String
++settleStableLines input modName ownersK =
++    let
++        env =
++            input.drained.env
++
++        nameOf =
++            let
++                names =
++                    stableMemberNames input.settled.lssMemberTable (stableLamNames env)
++            in
++            \mid -> Maybe.withDefault ("#" ++ String.fromInt mid) (Dict.get mid names)
++
++        norm =
++            normKeyWith nameOf
++
++        ownersOf i =
++            Maybe.withDefault [] (Array.get i ownersK)
++
++        ownerStrs i =
++            E.list E.string (List.map modName (ownersOf i))
++
++        gkeyOf g =
++            case g of
++                Mono.Global home name ->
++                    modString home ++ "." ++ name
++
++                Mono.Accessor f ->
++                    "." ++ f
++
++        rowLines tag inS outS inScope isTarget =
++            Registry.foldlLive
++                (\i g t acc ->
++                    if inScope g t && isTarget t then
++                        let
++                            out =
++                                Maybe.withDefault t (Maybe.map Tuple.second (Registry.lookupSpecKey i outS.registry))
++                        in
++                        line [ E.string "sxr", E.string tag, E.string (gkeyOf g), ownerStrs i, E.string (norm t), E.string (norm out) ] :: acc
++
++                    else
++                        acc
++                )
++                []
++                inS.registry
++
++        ctorScope g _ =
++            isCtorGlobal env g
++
++        -- groups: key -> rows (ascending)
++        groupRows keyOf inS =
++            Registry.foldlLive
++                (\i g t acc ->
++                    if isCtorGlobal env g then
++                        Dict.update (keyOf g) (\v -> Just (( i, t ) :: Maybe.withDefault [] v)) acc
++
++                    else
++                        acc
++                )
++                Dict.empty
++                inS.registry
++                |> Dict.map (\_ rs -> List.reverse rs)
++
++        nameKey g =
++            case g of
++                Mono.Global _ n ->
++                    n
++
++                Mono.Accessor f ->
++                    f
++
++        vcGroups =
++            let
++                inS =
++                    input.drained
++
++                flex =
++                    inS.lssStats.flexCtorSpecs
++
++                cellsOf rs =
++                    List.foldl (\( i, t ) acc -> xCollect (Dict.member i flex) "" t acc) Dict.empty rs
++            in
++            Dict.foldl
++                (\k rs acc ->
++                    if List.any (\( _, t ) -> hasLVar t) rs then
++                        let
++                            byOwner =
++                                List.foldl (\( i, t ) a -> List.foldl (\o a2 -> Dict.update o (\v -> Just (( i, t ) :: Maybe.withDefault [] v)) a2) a (ownersOf i)) Dict.empty rs
++                        in
++                        line
++                            [ E.string "sxg"
++                            , E.string "vc"
++                            , E.string k
++                            , E.string (xCellsNorm nameOf (cellsOf rs))
++                            , E.list (\( o, ors ) -> E.list identity [ E.string (modName o), E.string (xCellsNorm nameOf (cellsOf (List.reverse ors))) ]) (Dict.toList byOwner)
++                            ]
++                            :: acc
++
++                    else
++                        acc
++                )
++                []
++                (groupRows nameKey inS)
++
++        crGroups =
++            let
++                inS =
++                    input.vc
++
++                unionOf rs =
++                    case rs of
++                        [] ->
++                            ""
++
++                        ( _, first ) :: rest ->
++                            norm (List.foldl (\( _, t ) u -> Mono.enrichAnnotations u t) first rest)
++            in
++            Dict.foldl
++                (\k rs acc ->
++                    if List.any (\( _, t ) -> Mono.hasTopAnno t) rs then
++                        let
++                            byOwner =
++                                List.foldl (\( i, t ) a -> List.foldl (\o a2 -> Dict.update o (\v -> Just (( i, t ) :: Maybe.withDefault [] v)) a2) a (ownersOf i)) Dict.empty rs
++                        in
++                        line
++                            [ E.string "sxg"
++                            , E.string "cr"
++                            , E.string k
++                            , E.string (unionOf rs)
++                            , E.list (\( o, ors ) -> E.list identity [ E.string (modName o), E.string (unionOf (List.reverse ors)) ]) (Dict.toList byOwner)
++                            ]
++                            :: acc
++
++                    else
++                        acc
++                )
++                []
++                (groupRows gkeyOf inS)
++    in
++    List.concat
++        [ rowLines "vc" input.drained input.vc ctorScope hasLVar
++        , rowLines "cr" input.vc input.cr ctorScope Mono.hasTopAnno
++        , rowLines "vl" input.vs1 input.vl (\_ t -> hasLVar t) hasLVar
++        , vcGroups
++        , crGroups
++        ]
++
++
++-- ====== X7c: OPTION (b) SPAN GATE ======
++
++
++{-| X7c (incremental-builds experiment, `ECO_EXP_SETTLE=spanTop`): what the
++settle gate needs, computed once from the drained state with the census's
++own owner machinery (rule K): the K owners of every spec, the ctor-name and
++ctor-global groups that span more than one owner, and for each lambda member
++the union of the owners of the specs whose bodies hold one of its closures.
++-}
++type alias SpanInfo =
++    { owners : Array (List Int)
++    , nameSpan : Dict String Bool
++    , globalSpan : Dict String Bool
++    , hostOwners : Dict Int (List Int)
++    }
++
++
++ownersKOf : S -> ( SpecTable, Array (List Int) )
++ownersKOf s =
++    let
++        table =
++            buildSpecTable s
++
++        census =
++            s.lssStats.ownerCensus
++
++        edgeSet =
++            List.foldl (\( r, c, _ ) acc -> Dict.insert ( r, c ) () acc) Dict.empty census.enq
++
++        fwd =
++            Dict.foldl (\( r, c ) _ acc -> Dict.update r (\v -> Just (c :: Maybe.withDefault [] v)) acc) Dict.empty edgeSet
++                |> Dict.map (\_ cs -> uniqSorted cs)
++
++        requested =
++            Dict.foldl (\( _, c ) _ acc -> Dict.insert c () acc) Dict.empty edgeSet
++
++        isGlobal inf =
++            case inf.global of
++                Just (Mono.Global _ _) ->
++                    True
++
++                _ ->
++                    False
++    in
++    ( table, computeOwners table.infos fwd requested (\inf -> isGlobal inf && not inf.generic && inf.canonK == 1) )
++
++
++spanInfo : S -> SpanInfo
++spanInfo s =
++    let
++        ( table, owners ) =
++            ownersKOf s
++
++        ownersOf i =
++            Maybe.withDefault [] (Array.get i owners)
++
++        addGroup k i acc =
++            Dict.update k (\v -> Just (Mono.unionSortedInts (ownersOf i) (Maybe.withDefault [] v))) acc
++
++        ( byName, byGlobal ) =
++            Array.foldl
++                (\inf ( i, ( an, ag ) ) ->
++                    case inf.global of
++                        Just g ->
++                            if isCtorGlobal s.env g then
++                                ( i + 1, ( addGroup inf.name i an, addGroup (inf.modStr ++ "." ++ inf.name) i ag ) )
++
++                            else
++                                ( i + 1, ( an, ag ) )
++
++                        Nothing ->
++                            ( i + 1, ( an, ag ) )
++                )
++                ( 0, ( Dict.empty, Dict.empty ) )
++                table.infos
++                |> Tuple.second
++
++        hosts =
++            Array.foldl
++                (\mn ( i, acc ) ->
++                    case mn of
++                        Just node ->
++                            ( i + 1
++                            , List.foldl
++                                (\mid a -> Dict.update mid (\v -> Just (Mono.unionSortedInts (ownersOf i) (Maybe.withDefault [] v))) a)
++                                acc
++                                (bodyOf node).closureMids
++                            )
++
++                        Nothing ->
++                            ( i + 1, acc )
++                )
++                ( 0, Dict.empty )
++                s.nodes
++                |> Tuple.second
++    in
++    { owners = owners
++    , nameSpan = Dict.map (\_ os -> List.length os > 1) byName
++    , globalSpan = Dict.map (\_ os -> List.length os > 1) byGlobal
++    , hostOwners = hosts
++    }
++
++
++{-| Whether settle `tag` (`vc`, `cr`, `vl`) may write row `i` of state `s`
++(the settle's input) under option (b): the row's group spans at most one
++owner (`vc` by ctor name, `cr` by ctor global, as `analyze.py` groups them);
++for `vl`, the row has at most one owner and every member of its type has its
++closures hosted only by the row's owners.
++-}
++spanKeep : SpanInfo -> String -> S -> Int -> Bool
++spanKeep info tag s i =
++    case Registry.lookupSpecKey i s.registry of
++        Just ( g, t ) ->
++            case ( tag, g ) of
++                ( "vc", Mono.Global _ name ) ->
++                    not (Maybe.withDefault False (Dict.get name info.nameSpan))
++
++                ( "cr", Mono.Global home name ) ->
++                    not (Maybe.withDefault False (Dict.get (modString home ++ "." ++ name) info.globalSpan))
++
++                _ ->
++                    let
++                        own =
++                            Maybe.withDefault [] (Array.get i info.owners)
++                    in
++                    List.length own <= 1 && List.all (\m -> subset (Maybe.withDefault [] (Dict.get m info.hostOwners)) own) (Mono.collectAnnoMembers t)
++
++        Nothing ->
++            True
++
++
++dedupStrings : List String -> List String
++dedupStrings xs =
++    Dict.keys (List.foldl (\x acc -> Dict.insert x () acc) Dict.empty xs)
+diff -ruN x7c/pristine/compiler/src/Compiler/MonoOpt/InlineSimplify.elm src-x7c/Compiler/MonoOpt/InlineSimplify.elm
+--- x7c/pristine/compiler/src/Compiler/MonoOpt/InlineSimplify.elm	2026-12-04 18:18:20.000000000 +0000
++++ src-x7c/Compiler/MonoOpt/InlineSimplify.elm	2026-12-06 09:47:18.901240063 +0000
+@@ -2,6 +2,7 @@
+     ( Metrics, emptyMetrics, optimize, buildBodyLookup, countClosures, unmatchedBareNames
+     , InlineNameSet, resolveInlineNames, isWhitelisted
+     , functionResultCensus, reshapeCensus, reshapeReturnedUids, residualTaxonomy
++    , computeCost
+     )
+ 
+ {-| Removes higher-order plumbing from a monomorphized program, so that less of
+@@ -76,6 +77,7 @@
+ @docs Metrics, emptyMetrics, optimize, buildBodyLookup, countClosures, unmatchedBareNames
+ @docs InlineNameSet, resolveInlineNames, isWhitelisted
+ @docs functionResultCensus, reshapeCensus, reshapeReturnedUids, residualTaxonomy
++@docs computeCost
+ 
+ -}
+ 

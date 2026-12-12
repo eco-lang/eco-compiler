@@ -1,0 +1,52 @@
+{
+ "itemsA": 58300,
+ "itemsB": 58304,
+ "linesA": 1121839,
+ "linesB": 1121884,
+ "L1": {
+  "changedA": 0,
+  "changedB": 4,
+  "groups": 3,
+  "linesA": 0,
+  "linesB": 45,
+  "modules": 2,
+  "byModule": {
+   "Compiler_Type_State_IO": [
+    0,
+    1
+   ],
+   "Compiler_Type_Type": [
+    0,
+    3
+   ]
+  },
+  "groupList": [
+   "Compiler_Type_Type_toAnnotation_$_#",
+   "Terminal_Main_lambda_#",
+   "Terminal_Main_lambda_#$cap"
+  ]
+ },
+ "L2": {
+  "changedA": 0,
+  "changedB": 4,
+  "groups": 3,
+  "linesA": 0,
+  "linesB": 45,
+  "modules": 2,
+  "byModule": {
+   "Compiler_Type_State_IO": [
+    0,
+    1
+   ],
+   "Compiler_Type_Type": [
+    0,
+    3
+   ]
+  },
+  "groupList": [
+   "Compiler_Type_Type_toAnnotation_$_#",
+   "Terminal_Main_lambda_#",
+   "Terminal_Main_lambda_#$cap"
+  ]
+ }
+}

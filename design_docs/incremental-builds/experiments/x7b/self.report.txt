@@ -1,0 +1,223 @@
+X7b owner census: {"version": "x7b-1", "mainModule": "eco/compiler:Terminal.Main", "lss": 1, "maxSpecsPerGlobal": 0, "specs": 53145, "joinRounds": 1, "retranslations": 1}
+
+==============================================================================
+1. OWNERSHIP (rules R = X7, K = key/normalized, Ks = key/strict, Kh = K ignoring the head set)
+==============================================================================
+  rule  specs  home    req  multiOwner  share  orphan  A-copies   copyF  nodesF   costF  maxOwn
+  ----  -----  ----  -----  ----------  -----  ------  --------  ------  ------  ------  ------
+  R     53145  9255  43890        4884  9.19%       0     69270  x1.303  x1.179  x1.170     147
+  K     53145  9192  43953        4919  9.26%       0     69320  x1.304  x1.180  x1.170     147
+  Ks    53145  9177  43968        4962  9.34%       0     69367  x1.305  x1.181  x1.171     147
+  Kh    53145  9217  43928        4903  9.23%       0     69303  x1.304  x1.180  x1.170     147
+  check: R owners recomputed offline differ from the compiler's on 0 specs
+  check: K owners recomputed offline differ from the compiler's on 0 specs
+  check: Ks owners recomputed offline differ from the compiler's on 0 specs
+
+  non-generic global specs: 9782
+    R-home: 9255   K-home: 9192   Ks-home: 9177   Kh-home: 9217
+    R-home but K-requester (caller-shaped keys R misses): 65
+    K-home but R-requester: 2
+    budget-widened creation demands: 0
+    non-generic globals without a canonical key computed: 0 specs
+  R: non-generic globals with >1 home-owned spec: 463 (474 extra specs)
+        6  eco/compiler:Compiler.Type.Solve.restore
+        4  eco/compiler:Compiler.Type.Solve.register
+        3  eco/compiler:Compiler.IR.Typed.TypeVars.FlexVar
+        3  eco/compiler:Compiler.IR.Typed.Optimized.typedLocatedNameEncoderD
+        3  eco/compiler:Compiler.MonoOpt.Borrow.Constrain.bumpClosure
+  K: non-generic globals with >1 home-owned spec: 442 (442 extra specs)
+        2  eco/compiler:Text.PrettyPrint.ANSI.Leijen.green
+        2  eco/compiler:Text.PrettyPrint.ANSI.Leijen.red
+        2  elm/time:Time.millisToPosix
+        2  eco/compiler:Compiler.Elm.Version.Version
+        2  eco/compiler:Compiler.Core.Annotation.Position
+  K-requester non-generic specs by where the key departs from the canonical seed key:
+      argSide                      333
+          eco/compiler:Text.PrettyPrint.ANSI.Leijen.updateStyle
+            key  : F[g:eco/compiler:Text.PrettyPrint.ANSI.Leijen.updateStyle](F[l:12173](R{bold:b,color:Celm/core:Maybe.Maybe(Ceco/compiler:Text.PrettyPrint.ANSI.Leijen.Color()),underline:b}->R{bold:b,color:Celm/core:Ma
+            canon: F[g:eco/compiler:Text.PrettyPrint.ANSI.Leijen.updateStyle](F?(R{bold:b,color:Celm/core:Maybe.Maybe(Ceco/compiler:Text.PrettyPrint.ANSI.Leijen.Color()),underline:b}->R{bold:b,color:Celm/core:Maybe.Mayb
+          dasch/levenshtein:Table.fetch
+            key  : F[g:dasch/levenshtein:Table.fetch](T(i,i)->F[p:dasch/levenshtein:Table.fetch/1](F[l:117](Cdasch/levenshtein:Table.Table()->F[l:117](T(i,i)->T(Cdasch/levenshtein:Table.Table(),i)))->F[p:dasch/levenshte
+            canon: F[g:dasch/levenshtein:Table.fetch](T(i,i)->F[p:dasch/levenshtein:Table.fetch/1](F?(Cdasch/levenshtein:Table.Table()->F?(T(i,i)->T(Cdasch/levenshtein:Table.Table(),i)))->F[p:dasch/levenshtein:Table.fet
+          eco/compiler:Text.PrettyPrint.ANSI.Leijen.updateStyle
+            key  : F[g:eco/compiler:Text.PrettyPrint.ANSI.Leijen.updateStyle](F[l:12162](R{bold:b,color:Celm/core:Maybe.Maybe(Ceco/compiler:Text.PrettyPrint.ANSI.Leijen.Color()),underline:b}->R{bold:b,color:Celm/core:Ma
+            canon: F[g:eco/compiler:Text.PrettyPrint.ANSI.Leijen.updateStyle](F?(R{bold:b,color:Celm/core:Maybe.Maybe(Ceco/compiler:Text.PrettyPrint.ANSI.Leijen.Color()),underline:b}->R{bold:b,color:Celm/core:Maybe.Mayb
+      unparsed(truncated?)         107
+          eco/compiler:Compiler.GenerateMlir.Expr.finishSpineCase
+            key  : F[g:eco/compiler:Compiler.GenerateMlir.Expr.finishSpineCase](R{arity0BySpec:Ceco/system:Kv.Kv(i,Ceco/compiler:Compiler.GenerateMlir.Context.Arity0Ref()),ctorBySpec:Ceco/system:Kv.Kv(i,R{fieldTypes:L(C
+            canon: F[g:eco/compiler:Compiler.GenerateMlir.Expr.finishSpineCase](R{arity0BySpec:Ceco/system:Kv.Kv(i,Ceco/compiler:Compiler.GenerateMlir.Context.Arity0Ref()),ctorBySpec:Ceco/system:Kv.Kv(i,R{fieldTypes:L(C
+          eco/compiler:Compiler.GenerateMlir.Expr.finishSpineCase
+            key  : F[g:eco/compiler:Compiler.GenerateMlir.Expr.finishSpineCase](R{arity0BySpec:Ceco/system:Kv.Kv(i,Ceco/compiler:Compiler.GenerateMlir.Context.Arity0Ref()),ctorBySpec:Ceco/system:Kv.Kv(i,R{fieldTypes:L(C
+            canon: F[g:eco/compiler:Compiler.GenerateMlir.Expr.finishSpineCase](R{arity0BySpec:Ceco/system:Kv.Kv(i,Ceco/compiler:Compiler.GenerateMlir.Context.Arity0Ref()),ctorBySpec:Ceco/system:Kv.Kv(i,R{fieldTypes:L(C
+          eco/compiler:Compiler.GenerateMlir.Expr.finishSpineCase
+            key  : F[g:eco/compiler:Compiler.GenerateMlir.Expr.finishSpineCase](R{arity0BySpec:Ceco/system:Kv.Kv(i,Ceco/compiler:Compiler.GenerateMlir.Context.Arity0Ref()),ctorBySpec:Ceco/system:Kv.Kv(i,R{fieldTypes:L(C
+            canon: F[g:eco/compiler:Compiler.GenerateMlir.Expr.finishSpineCase](R{arity0BySpec:Ceco/system:Kv.Kv(i,Ceco/compiler:Compiler.GenerateMlir.Context.Arity0Ref()),ctorBySpec:Ceco/system:Kv.Kv(i,R{fieldTypes:L(C
+      inData                       58
+          guida-lang/glsl:Language.GLSL.Parser.dotFunctionCallGeneric
+            key  : Candre-dietrich/parser-combinators:Combine.Parser(u,F[p:pilatch/flip:Flip.flip/2](Cguida-lang/glsl:Language.GLSL.Syntax.Expr()->Cguida-lang/glsl:Language.GLSL.Syntax.Expr()))
+            canon: Candre-dietrich/parser-combinators:Combine.Parser(u,F?(Cguida-lang/glsl:Language.GLSL.Syntax.Expr()->Cguida-lang/glsl:Language.GLSL.Syntax.Expr()))
+          eco/compiler:Compiler.IR.Typed.Optimized.writeList
+            key  : F[g:eco/compiler:Compiler.IR.Typed.Optimized.writeList](R{idxToStr:Celm/core:Array.Array(s),strToIdx:Celm/core:Dict.Dict(s,i),width:i}->F[p:eco/compiler:Compiler.IR.Typed.Optimized.writeList/1](Ceco/c
+            canon: F[g:eco/compiler:Compiler.IR.Typed.Optimized.writeList](R{idxToStr:Celm/core:Array.Array(s),strToIdx:Celm/core:Dict.Dict(s,i),width:i}->F[p:eco/compiler:Compiler.IR.Typed.Optimized.writeList/1](Ceco/c
+          eco/compiler:Compiler.IR.Typed.Optimized.writeList
+            key  : F[g:eco/compiler:Compiler.IR.Typed.Optimized.writeList](R{idxToStr:Celm/core:Array.Array(s),strToIdx:Celm/core:Dict.Dict(s,i),width:i}->F[p:eco/compiler:Compiler.IR.Typed.Optimized.writeList/1](Ceco/c
+            canon: F[g:eco/compiler:Compiler.IR.Typed.Optimized.writeList](R{idxToStr:Celm/core:Array.Array(s),strToIdx:Celm/core:Dict.Dict(s,i),width:i}->F[p:eco/compiler:Compiler.IR.Typed.Optimized.writeList/1](Ceco/c
+      resultSpine                  35
+          eco/compiler:Compiler.LocalOpt.Erased.DecisionTree.smallBranchingFactor
+            key  : F[g:eco/compiler:Compiler.LocalOpt.Erased.DecisionTree.smallBranchingFactor](L(Ceco/compiler:Compiler.LocalOpt.Erased.DecisionTree.Branch())->F[p:eco/compiler:Compiler.LocalOpt.Erased.DecisionTree.sma
+            canon: F[g:eco/compiler:Compiler.LocalOpt.Erased.DecisionTree.smallBranchingFactor](L(Ceco/compiler:Compiler.LocalOpt.Erased.DecisionTree.Branch())->F[p:eco/compiler:Compiler.LocalOpt.Erased.DecisionTree.sma
+          eco/compiler:Compiler.IR.Typed.TypeVars.RigidSuper
+            key  : F[g:eco/compiler:Compiler.IR.Typed.TypeVars.RigidSuper](Ceco/compiler:Compiler.IR.Typed.TypeVars.SuperType()->F[g:eco/compiler:Compiler.IR.Typed.TypeVars.RigidVar p:eco/compiler:Compiler.IR.Typed.Type
+            canon: F[g:eco/compiler:Compiler.IR.Typed.TypeVars.RigidSuper](Ceco/compiler:Compiler.IR.Typed.TypeVars.SuperType()->F[p:eco/compiler:Compiler.IR.Typed.TypeVars.RigidSuper/1](s->Ceco/compiler:Compiler.IR.Typ
+          eco/compiler:Compiler.IR.Typed.TypeVars.FlexSuper
+            key  : F[g:eco/compiler:Compiler.IR.Typed.TypeVars.FlexSuper](Ceco/compiler:Compiler.IR.Typed.TypeVars.SuperType()->F[g:eco/compiler:Compiler.IR.Typed.TypeVars.FlexVar p:eco/compiler:Compiler.IR.Typed.TypeVa
+            canon: F[g:eco/compiler:Compiler.IR.Typed.TypeVars.FlexSuper](Ceco/compiler:Compiler.IR.Typed.TypeVars.SuperType()->F[p:eco/compiler:Compiler.IR.Typed.TypeVars.FlexSuper/1](Celm/core:Maybe.Maybe(s)->Ceco/com
+      argSide+inData               26
+          eco/compiler:Compiler.Parse.Module.chompModuleHeaderCommon
+            key  : F[g:eco/compiler:Compiler.Parse.Module.chompModuleHeaderCommon](R{exposingErr:F[g:eco/compiler:Compiler.Parse.Error.PortModuleExposing](Ceco/compiler:Compiler.Parse.Error.Exposing()->F[p:eco/compiler:
+            canon: F[g:eco/compiler:Compiler.Parse.Module.chompModuleHeaderCommon](R{exposingErr:F?(Ceco/compiler:Compiler.Parse.Error.Exposing()->F?(i->F?(i->Ceco/compiler:Compiler.Parse.Error.Module()))),nameErr:F?(i-
+          eco/compiler:Compiler.Parse.Module.chompModuleHeaderCommon
+            key  : F[g:eco/compiler:Compiler.Parse.Module.chompModuleHeaderCommon](R{exposingErr:F[g:eco/compiler:Compiler.Parse.Error.ModuleExposing](Ceco/compiler:Compiler.Parse.Error.Exposing()->F[p:eco/compiler:Comp
+            canon: F[g:eco/compiler:Compiler.Parse.Module.chompModuleHeaderCommon](R{exposingErr:F?(Ceco/compiler:Compiler.Parse.Error.Exposing()->F?(i->F?(i->Ceco/compiler:Compiler.Parse.Error.Module()))),nameErr:F?(i-
+          eco/compiler:Compiler.IR.Typed.Optimized.leafExprD
+            key  : F[g:eco/compiler:Compiler.IR.Typed.Optimized.leafExprD](i->F[p:eco/compiler:Compiler.IR.Typed.Optimized.leafExprD/1](F[l:4581](R{idxToStr:Celm/core:Array.Array(s),strToIdx:Celm/core:Dict.Dict(s,i),wid
+            canon: F[g:eco/compiler:Compiler.IR.Typed.Optimized.leafExprD](i->F[p:eco/compiler:Compiler.IR.Typed.Optimized.leafExprD/1](F?(R{idxToStr:Celm/core:Array.Array(s),strToIdx:Celm/core:Dict.Dict(s,i),width:i}->
+      head                         25
+          eco/compiler:Text.PrettyPrint.ANSI.Leijen.plain
+            key  : F[g:eco/compiler:Text.PrettyPrint.ANSI.Leijen.plain g:elm/core:Basics.identity](Cthe-sett/elm-pretty-printer:Internals.Doc(R{bold:b,color:Celm/core:Maybe.Maybe(Ceco/compiler:Text.PrettyPrint.ANSI.Leij
+            canon: F[g:eco/compiler:Text.PrettyPrint.ANSI.Leijen.plain](Cthe-sett/elm-pretty-printer:Internals.Doc(R{bold:b,color:Celm/core:Maybe.Maybe(Ceco/compiler:Text.PrettyPrint.ANSI.Leijen.Color()),underline:b})->
+          elm/core:Char.isLower
+            key  : F[g:elm/core:Char.isAlphaNum g:elm/core:Char.isLower](c->b)
+            canon: F[g:elm/core:Char.isLower](c->b)
+          eco/compiler:Compiler.Elm.Package.isLowerOrDigit
+            key  : F[g:eco/compiler:Compiler.Elm.Package.isLowerOrDigit g:elm/core:Char.isAlphaNum](c->b)
+            canon: F[g:eco/compiler:Compiler.Elm.Package.isLowerOrDigit](c->b)
+      argSide+resultSpine          5
+          eco/compiler:Compiler.Type.UnionFind.modify
+            key  : F[g:eco/compiler:Compiler.Type.UnionFind.modify](Ceco/compiler:Compiler.IR.Typed.TypeVars.Point()->F[p:eco/compiler:Compiler.Type.UnionFind.modify/1](F[l:11375](R{content:Ceco/compiler:Compiler.IR.Typ
+            canon: F[g:eco/compiler:Compiler.Type.UnionFind.modify](Ceco/compiler:Compiler.IR.Typed.TypeVars.Point()->F[p:eco/compiler:Compiler.Type.UnionFind.modify/1](F?(R{content:Ceco/compiler:Compiler.IR.Typed.TypeV
+          eco/compiler:Compiler.Type.UnionFind.modify
+            key  : F[g:eco/compiler:Compiler.Type.UnionFind.modify](Ceco/compiler:Compiler.IR.Typed.TypeVars.Point()->F[p:eco/compiler:Compiler.Type.UnionFind.modify/1](F[l:11375](R{content:Ceco/compiler:Compiler.IR.Typ
+            canon: F[g:eco/compiler:Compiler.Type.UnionFind.modify](Ceco/compiler:Compiler.IR.Typed.TypeVars.Point()->F[p:eco/compiler:Compiler.Type.UnionFind.modify/1](F?(R{content:Ceco/compiler:Compiler.IR.Typed.TypeV
+          eco/compiler:Compiler.Type.UnionFind.modify
+            key  : F[g:eco/compiler:Compiler.Type.UnionFind.modify](Ceco/compiler:Compiler.IR.Typed.TypeVars.Point()->F[p:eco/compiler:Compiler.Type.UnionFind.modify/1](F[l:11375](R{content:Ceco/compiler:Compiler.IR.Typ
+            canon: F[g:eco/compiler:Compiler.Type.UnionFind.modify](Ceco/compiler:Compiler.IR.Typed.TypeVars.Point()->F[p:eco/compiler:Compiler.Type.UnionFind.modify/1](F?(R{content:Ceco/compiler:Compiler.IR.Typed.TypeV
+      head+resultSpine             1
+          eco/compiler:Compiler.MonoOpt.Borrow.LssFacts.modeBorrowedWins
+            key  : F[g:eco/compiler:Compiler.MonoOpt.Borrow.LssFacts.modeBorrowedWins g:eco/compiler:Compiler.MonoOpt.Borrow.LssFacts.modeOwnedWins](Ceco/compiler:Compiler.MonoOpt.Borrow.Mode.Mode()->F[p:eco/compiler:Co
+            canon: F[g:eco/compiler:Compiler.MonoOpt.Borrow.LssFacts.modeBorrowedWins](Ceco/compiler:Compiler.MonoOpt.Borrow.Mode.Mode()->F[p:eco/compiler:Compiler.MonoOpt.Borrow.LssFacts.modeBorrowedWins/1](Ceco/compil
+  top multi-owner globals under K (max owners of one spec):
+       147  elm/core:Basics.append
+        83  elm/core:Maybe.Nothing
+        79  elm/core:List.cons
+        78  elm/core:List.foldl
+        78  elm/core:List.reverse
+        76  elm/core:Maybe.Just
+        60  elm/core:Basics.max
+        52  elm/core:Basics.negate
+        48  elm/core:Maybe.withDefault
+        43  eco/system:Hash.value
+
+  rule  edges(r,c,code)  toReqOwned  toHomeSameMod  toHomeOtherMod  cross%  joinsFromForeignOwner  changedJoinsForeign
+  ----  ---------------  ----------  -------------  --------------  ------  ---------------------  -------------------
+  R              113545       80752          13033           19760  17.40%                     54                    0
+  K              113545       80855          12964           19726  17.37%                     54                    0
+  Ks             113545       80879          12924           19742  17.39%                     51                    0
+  Kh             113545       80820          12980           19745  17.39%                     54                    0
+  (edges are distinct (requester, callee, hit-code) triples; joins = hit codes 2/3)
+  R: home-owned specs demanded by another module: 3510, ONLY by other modules: 2566
+  K: home-owned specs demanded by another module: 3486, ONLY by other modules: 2534
+  body references covered by the enqueue log: 106259, missing: 0 []
+
+==============================================================================
+2. OWNER VALIDITY (spec needs vs owner's transitive import closure)
+==============================================================================
+  import graph: 459 modules with imports, 8498 edges; notes: {'localParsedFromSource': 311}
+  TOpt use-graph edges (post pre-mono, kernels excluded) outside the import closure: 1 [('obiloud/numeric-decimal:Numeric.Decimal', 'elm/parser:Parser.Advanced')]
+  R: (spec, owner) pairs 69270, invalid 4 (0.01%), of which home-owned 4; invalid pairs by missing kind {'memberHome': 4}
+      guida-lang/glsl:Language.GLSL.Syntax.PostInc  owner=guida-lang/glsl:Language.GLSL.Syntax  missing memberHome pilatch/flip:Flip
+      guida-lang/glsl:Language.GLSL.Syntax.PostDec  owner=guida-lang/glsl:Language.GLSL.Syntax  missing memberHome pilatch/flip:Flip
+      eco/compiler:Compiler.GenerateMlir.Context.addVarMapping  owner=eco/compiler:Compiler.GenerateMlir.Context  missing memberHome eco/compiler:Compiler.GenerateMlir.Functions
+      eco/compiler:Compiler.IR.Mono.hasTopAnno  owner=eco/compiler:Compiler.IR.Mono  missing memberHome eco/compiler:Compiler.Monomorphize.Solver.OwnerCensus
+  K: (spec, owner) pairs 69320, invalid 0 (0.00%), of which home-owned 0; invalid pairs by missing kind {}
+  Ks: (spec, owner) pairs 69367, invalid 0 (0.00%), of which home-owned 0; invalid pairs by missing kind {}
+  Kh: (spec, owner) pairs 69303, invalid 3 (0.00%), of which home-owned 3; invalid pairs by missing kind {'memberHome': 3}
+      guida-lang/glsl:Language.GLSL.Syntax.PostInc  owner=guida-lang/glsl:Language.GLSL.Syntax  missing memberHome pilatch/flip:Flip
+      guida-lang/glsl:Language.GLSL.Syntax.PostDec  owner=guida-lang/glsl:Language.GLSL.Syntax  missing memberHome pilatch/flip:Flip
+      eco/compiler:Compiler.IR.Mono.hasTopAnno  owner=eco/compiler:Compiler.IR.Mono  missing memberHome eco/compiler:Compiler.Monomorphize.Solver.OwnerCensus
+
+==============================================================================
+3. PER-OWNER DISCOVERY REACHABILITY
+==============================================================================
+  R: specs assigned to an owner but not reachable from its own roots: 0 []
+     home-owned roots that are NOT self-derivable (key not canonical): 65
+  K: specs assigned to an owner but not reachable from its own roots: 0 []
+     home-owned roots that are NOT self-derivable (key not canonical): 0
+  Ks: specs assigned to an owner but not reachable from its own roots: 0 []
+     home-owned roots that are NOT self-derivable (key not canonical): 0
+  Kh: specs assigned to an owner but not reachable from its own roots: 0 []
+     home-owned roots that are NOT self-derivable (key not canonical): 25
+
+==============================================================================
+4. DUPLICATION (variant A = per-requester copies, A+C = package pool)
+==============================================================================
+  specs: 53145 registry entries, 52239 live in the pruned graph, 894 merged away
+  scope  rule  specs  A-copies   A/spec  A/nodes   A/cost    A+C  A+C/spec  A+C/nodes  A+C/cost
+  -----  ----  -----  --------  -------  -------  -------  -----  --------  ---------  --------
+  all       R  53145     69270  130.34%  117.93%  116.98%  63746   119.95%    110.89%   110.48%
+  all       K  53145     69320  130.44%  117.99%  117.04%  63796   120.04%    110.96%   110.54%
+  all      Ks  53145     69367  130.52%  118.07%  117.12%  63838   120.12%    111.03%   110.62%
+  all      Kh  53145     69303  130.40%  117.97%  117.02%  63779   120.01%    110.94%   110.52%
+  live      R  52239     67495  129.20%  117.87%  116.98%  62365   119.38%    110.86%   110.48%
+  live      K  52239     67540  129.29%  117.93%  117.04%  62410   119.47%    110.92%   110.54%
+  live     Ks  52239     67587  129.38%  118.01%  117.12%  62452   119.55%    111.00%   110.62%
+  live     Kh  52239     67523  129.26%  117.91%  117.02%  62393   119.44%    110.90%   110.52%
+  (cost = inliner computeCost of the pruned mono graph; only live specs have one)
+  most duplicated (K, live, extra cost):
+         47112  elm/core:Dict.balance
+         44202  elm/core:List.foldrHelper
+         32200  elm/core:List.foldl
+         26959  elm/core:Dict.insertHelp
+         14384  elm/core:List.reverse
+         13420  elm/core:Dict.insert
+          9456  elm/core:Dict.get
+          7520  elm/core:Dict.moveRedLeft
+
+==============================================================================
+5. POST-DRAIN SETTLES (global vs per-owner; consumers of a link-time settle)
+==============================================================================
+  ctor names shared by distinct ctor globals: 203 (5695 ctor rows in such groups)
+
+  [vc] settleVarCtorRows (cells keyed by ctor NAME)
+    target rows 95, compact-rerun vs real settle mismatches 0, rows written 3 (6 positions)
+  rule  groups  multiOwnerGroups  (row,owner)  differing  rowsDiffering  writtenRowsInMultiOwner  positions  per-owner vs global
+  ----  ------  ----------------  -----------  ---------  -------------  -----------------------  ---------  -------------------
+  R       1829               324           96          3              3                      3/3        6/6           narrower=4
+  K       1829               325           96          3              3                      3/3        6/6           narrower=4
+    keyed by ctor GLOBAL instead of name: rows whose result changes 2; positions written 6 (name-keyed 6); per-owner(K) vs global-keyed differing (row,owner) 1 in 1 rows
+    consumers of written rows (row spec, its referrers, specs whose call heads name its global, same-global siblings): 1282 specs in 4 K-owner modules; (row, consumer) pairs with a foreign owner: 16
+
+  [cr] settleCtorRows (top-heal, by ctor global)
+    target rows 459, compact-rerun vs real settle mismatches 0, rows written 442 (1572 positions)
+  rule  groups  multiOwnerGroups  (row,owner)  differing  rowsDiffering  writtenRowsInMultiOwner  positions  per-owner vs global
+  ----  ------  ----------------  -----------  ---------  -------------  -----------------------  ---------  -------------------
+  R       2212               243          476        450            433                  433/442  1539/1572        narrower=1462
+  K       2212               246          476        450            433                  433/442  1539/1572        narrower=1462
+    consumers of written rows (row spec, its referrers, specs whose call heads name its global, same-global siblings): 9668 specs in 253 K-owner modules; (row, consumer) pairs with a foreign owner: 669726
+
+  [vl] settleVarLambda (lambda homes by member)
+    target rows 389, compact-rerun vs real settle mismatches 0, rows written 7 (10 positions)
+  rule  groups  multiOwnerGroups  (row,owner)  differing  rowsDiffering  writtenRowsInMultiOwner  positions  per-owner vs global
+  ----  ------  ----------------  -----------  ---------  -------------  -----------------------  ---------  -------------------
+  R        153                30          390          2              2                      4/7       6/10         ownerLoses=2
+  K        153                30          390          2              2                      4/7       6/10         ownerLoses=2
+    consumers of written rows (row spec, its referrers, specs whose call heads name its global, same-global siblings): 443 specs in 17 K-owner modules; (row, consumer) pairs with a foreign owner: 415
+
+==============================================================================
+6. NUMBER TAINT (superTable harvest) CROSS-OWNER READS
+==============================================================================
+  harvested keys 75, harvest events 421, kernel-license checks recorded 161 (flipped 0), flex marks 44
+  R: keys harvested in >1 owner 23; residual occurrences {'local': 158, 'crossNum': 5, 'sameNum': 5}; specs with cross-owner taint 5; license flips from cross-owner taint 0
+  K: keys harvested in >1 owner 23; residual occurrences {'local': 158, 'crossNum': 5, 'sameNum': 5}; specs with cross-owner taint 5; license flips from cross-owner taint 0
+  R: flex-construction marks from a requester outside the marked spec's owners: 0
+  K: flex-construction marks from a requester outside the marked spec's owners: 0

@@ -12,6 +12,10 @@
 > - **X1/X2:** variant costs measured (A +19.5 %, A+C +13.3 %, B +1.7 % code). Requester
 >   ownership cuts a typical edit's blast radius to ~0.25 % of the program.
 > - **X3** (`exp-x3-restriction-costs.md`): runtime cost of the §4 restrictions.
+> - **X7b** (`exp-x7b-key-ownership.md`, 2026-12-06): ownership by key (§2.2, rule K) is a valid
+>   placement, with 0 invalid (spec, owner) pairs and 0 unreachable specs. Only 65 specs are truly
+>   caller-shaped, not 2,379. K needs one canonical key per global (P1) and stable source-lambda
+>   ids (P2), and it does not fix the settles.
 
 ## 1. Why monomorphization and inlining break module-level incrementality
 
@@ -98,6 +102,67 @@ example `Dict.get@A.T` where A doesn't import Dict). Only the dominator form is 
 **Likely shape: A for user-typed instances, C for package-typed ones.** It needs a census of
 fan-in and duplication (07).
 
+### 2.2 Which specs stay home: ownership by key (rule K)
+
+X7 showed that "non-generic definitions belong to their defining module" is wrong: a caller's
+lambda sets can shape the key of a non-generic definition. The placement rule is therefore
+decided per spec key, not per definition:
+
+> **Rule K.** A spec of global G is *home-owned* (it lives in G's module and is referenced by its
+> exported symbol) iff
+> 1. G's declared type has no type variable,
+> 2. its creation demand was not budget-widened, and
+> 3. its key **equals G's canonical key**: the key G's own module produces for G with no caller
+>    information.
+>
+> Every other spec is *requester-owned* and placed per §2.1.
+
+**How a requester decides.** Owner O demands G at key k. If k = canon(G), O references G's
+exported spec. Otherwise O creates and owns the spec. canon(G) must therefore be computable from
+G's **interface** alone: G's declared type plus G's published LSS signature (§6).
+
+**Measured (X7b, `exp-x7b-key-ownership.md`).** On the self-compile and on `examples/benchmarks`:
+- **0** (spec, owner) pairs need a module outside the owner's import closure;
+- **0** home-owned specs have a key that is not self-derivable;
+- **0** specs are unreachable from their owner's own roots.
+
+Only 65 of the self-compile's non-generic specs (194 on benchmarks) are caller-shaped. X7's
+2,379 were mostly canonical specs that happen to be called from importers, which is an ordinary
+callee → caller dependency.
+
+**Prerequisites.** Rule K needs two properties that master lacks.
+- **P1, one canonical key per global.**
+  - **Today 442 non-generic globals have two home-owned specs.** In 408 of them the keys differ
+    only in the head member: one key holds the constructor member (`c`) and the other the
+    ground-global member (`G`) for the same global. 25 more are equal after normalization but were
+    not classified. In 9 the solver's two demand paths produce different keys: the full path
+    applies the global's own LSS signature, while the fast path (`translateGlobalCallFast`) does
+    not.
+  - **Fix:**
+    - **Intern one member per global.** Whether a global was first met as a constructor tag, as
+      a provisional `g|` stamp or as a value reference, it gets the same member, and a
+      provisional member is resolved before a key is interned. This also removes today's ~430
+      duplicate live specs, mostly constructors.
+    - **Define canon(G) once, as the full path:** `instantiateWithSignature G ann` with G's own
+      signature, then `zonkToMono` and `stampSelfSpine`. The fast path must produce the same
+      key: it applies the memoized signature, or it defers to the full path when the signature
+      is non-trivial.
+    - **Keep ⊤ and `LVar` distinct in real keys.** The census normalizes them together, but the
+      solver must not: `settleVarLambda` writes into `LVar` rows and never into ⊤ rows. A
+      canonical demand leaves unconstrained positions as `LVar` (settle-able). ⊤ appears only
+      where LSS_004 widens.
+  - **Gate:** re-run X7b. Every non-generic global must have at most one home-owned spec, and the
+    validity and reachability counts must stay 0.
+- **P2, stable source-lambda ids in keys.** Requester-owned keys name the source lambdas that
+  callers pass (`l:<SrcLambdaId>`), and SrcLambdaIds are whole-program counters today. They become
+  `(defining global, ordinal)` (03 §5).
+
+**What rule K does not fix: the post-drain settles.** Their numbers are identical under R and K.
+The trouble is not where a spec lives, but that importers construct the inhabitants of a
+home-owned constructor's lambda-set row. See 04 §5.
+X7c settled it: owner-spanning rows stay at ⊤ (option (b)), with no change to the emitted code
+on the self-compile (`exp-x7c-owner-spanning-settles.md`).
+
 ## 3. Flow audit of every pass after type checking
 
 The audit was read-only, against defaults (`Compiler/Config.elm:517-556`). Paths are under
@@ -109,7 +174,7 @@ The audit was read-only, against defaults (`Compiler/Config.elm:517-556`). Paths
 | LSS signatures (`LssInfer`) | callee → caller | Demand-lazy, SCC-granular summaries (`LssInfer.elm:22-30, 81-110`) |
 | LSS demands into callee keys | caller → callee, but **keyed** | Argument lambda sets ride in the demanded type and become part of the callee's spec key (`Engine.elm:2316-2360`; unlimited budget by default, `Config.elm:335-344`). Under requester ownership the keyed instance is the requester's, so this is fine. |
 | LSS shared-key join (LSS_010) | **caller → callee** | When demands collide on one key, the stored type is the join over all callers. If it changed, the spec is re-translated (`Registry.elm:180-200`, `Engine.elm:2283`). Dormant on the self-compile (`rounds=0`, `benchmarks/lss-opt.md:1356`), but required for soundness. Reactivated by any non-zero `maxSpecsPerGlobal`. |
-| Post-drain ctor-row settles | **global** | Need the complete union over sibling specs (`Monomorphize.elm:150-190, 330-345`) |
+| Post-drain ctor-row settles | **global** | Need the complete union over sibling specs (`Monomorphize.elm:150-190, 330-345`). Incremental profile: per owner for owner-local groups, ⊤ for owner-spanning ones, at zero measured cost (X7c). |
 | Number-taint `superTable` | **global, order-dependent** | Harvested per item and read during zonk of later items (`Monomorphize.elm:4249`, `Store.elm:2895-2901`). It only grows. |
 | MonoInlineSimplify decisions | callee → caller | Candidacy and cost come from the callee's body (`MonoInlineSimplify.elm:2456`); recursion from SCCs (`:1104-1245`); budget per caller (`:4818`) |
 | Inliner arity-raise gate (off by default) | caller → callee | A program-wide census of call sites (`:618, 846-847`) |

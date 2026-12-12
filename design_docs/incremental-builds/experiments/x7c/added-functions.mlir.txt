@@ -1,0 +1,54 @@
+=== Compiler_Type_Type_toAnnotation_$_# :: Compiler_Type_Type_toAnnotation_$_19014
+  func.func private @Compiler_Type_Type_toAnnotation_$_19014(%arg0: !eco.value) -> !eco.value attributes {eco.logical_param_types = ["custom:0:1:i"], eco.logical_result_types = ["value"]} {
+    %0 = "eco.papCreate"() {arity = 3 : i64, function = @Compiler_Type_State_IO_andThen_$_19039, num_captured = 0 : i64} : () -> !eco.value
+    %1 = "eco.papCreate"(%arg0) {_fast_evaluator = @Terminal_Main_lambda_14856$cap, arity = 2 : i64, function = @Terminal_Main_lambda_14856$cap, num_captured = 1 : i64, slot_kinds = array<i8: 0>} : (!eco.value) -> !eco.value
+    %2 = "eco.papCreate"() {arity = 3 : i64, function = @Compiler_Type_State_IO_andThen_$_19030, num_captured = 0 : i64} : () -> !eco.value
+    %3 = "eco.papCreate"(%arg0) {_fast_evaluator = @Terminal_Main_lambda_14854$cap, arity = 3 : i64, function = @Terminal_Main_lambda_14854$cap, num_captured = 1 : i64, slot_kinds = array<i8: 0>} : (!eco.value) -> !eco.value
+    %4 = "eco.papCreate"() {arity = 2 : i64, function = @Compiler_Type_Type_markedVarNames_$_19027, num_captured = 0 : i64} : () -> !eco.value
+    %5 = "eco.papExtend"(%4, %arg0) {_call_kind = "direct_known_segmentation", remaining_arity = 2 : i64, slot_kinds = array<i8: 0>} : (!eco.value, !eco.value) -> !eco.value
+    %6 = "eco.papExtend"(%2, %3, %5) {_call_kind = "direct_known_segmentation", remaining_arity = 3 : i64, slot_kinds = array<i8: 0, 0>} : (!eco.value, !eco.value, !eco.value) -> !eco.value
+    %7 = "eco.papExtend"(%0, %1, %6) {_call_kind = "direct_known_segmentation", remaining_arity = 3 : i64, slot_kinds = array<i8: 0, 0>} : (!eco.value, !eco.value, !eco.value) -> !eco.value
+    "eco.return"(%7) : (!eco.value) -> ()
+  }
+=== Terminal_Main_lambda_# :: Terminal_Main_lambda_14857
+  func.func private @Terminal_Main_lambda_14857(%arg0: !eco.value, %arg1: !eco.value) -> !eco.value attributes {eco.logical_param_types = ["value", "record:4:v:v:v:v"], eco.logical_result_types = ["tuple2:v:v"]} {
+    %0 = "eco.project.record"(%arg1) {field_index = 2 : i64} : (!eco.value) -> !eco.value
+    %1 = "eco.construct.tuple2"(%arg1, %0) {unboxed_bitmap = 0 : i64} : (!eco.value, !eco.value) -> !eco.value
+    %2 = "eco.project.tuple2"(%1) {field = 0 : i64} : (!eco.value) -> !eco.value
+    %3 = "eco.project.tuple2"(%1) {field = 1 : i64} : (!eco.value) -> !eco.value
+    %4 = "eco.project.record"(%3) {field_index = 6 : i64} : (!eco.value) -> !eco.value
+    %5 = "eco.call"(%arg0, %4) {callee = @Compiler_Type_Type_addTypeVarNames_$_19035} : (!eco.value, !eco.value) -> !eco.value
+    %6 = "eco.construct.custom"(%5, %arg0) {constructor = "Forall", size = 2 : i64, slot_kinds = array<i8: 0, 0>, tag = 0 : i64} : (!eco.value, !eco.value) -> !eco.value
+    %7 = "eco.construct.tuple2"(%2, %6) {unboxed_bitmap = 0 : i64} : (!eco.value, !eco.value) -> !eco.value
+    "eco.return"(%7) : (!eco.value) -> ()
+  }
+=== Terminal_Main_lambda_#$cap :: Terminal_Main_lambda_20523$cap
+  func.func private @Terminal_Main_lambda_20523$cap(%arg0: !eco.value, %arg1: !eco.value, %arg2: !eco.value) -> !eco.value attributes {eco.logical_param_types = ["custom:0:1:i", "value", "record:4:v:v:v:v"], eco.logical_result_types = ["tuple2:v:v"]} {
+    %0 = "eco.constant.null_cons"() {tag = 1 : i64} : () -> !eco.value
+    %1 = "eco.call"(%arg1, %arg0, %0, %arg2) {callee = @Compiler_Type_Type_getVarNamesAvoiding_$_19028} : (!eco.value, !eco.value, !eco.value, !eco.value) -> !eco.value
+    %2 = "eco.project.tuple2"(%1) {field = 0 : i64} : (!eco.value) -> !eco.value
+    %3 = "eco.project.tuple2"(%1) {field = 1 : i64} : (!eco.value) -> !eco.value
+    %4 = "eco.construct.tuple2"(%arg1, %3) {unboxed_bitmap = 0 : i64} : (!eco.value, !eco.value) -> !eco.value
+    %5 = "eco.construct.tuple2"(%2, %4) {unboxed_bitmap = 0 : i64} : (!eco.value, !eco.value) -> !eco.value
+    "eco.return"(%5) : (!eco.value) -> ()
+  }
+=== Terminal_Main_lambda_#$cap :: Terminal_Main_lambda_20525$cap
+  func.func private @Terminal_Main_lambda_20525$cap(%arg0: !eco.value, %arg1: !eco.value) -> !eco.value attributes {eco.logical_param_types = ["custom:0:1:i", "tuple2:v:v"], eco.logical_result_types = ["value"]} {
+    %0 = "eco.project.tuple2"(%arg1) {field = 0 : i64} : (!eco.value) -> !eco.value
+    %1 = "eco.project.tuple2"(%arg1) {field = 1 : i64} : (!eco.value) -> !eco.value
+    %2 = "eco.papCreate"() {arity = 3 : i64, function = @Compiler_Type_State_IO_withFreshNames_$_19038, num_captured = 0 : i64} : () -> !eco.value
+    %3 = "eco.call"(%1) {callee = @Compiler_Type_Type_makeNameState_$_19031} : (!eco.value) -> !eco.value
+    %4 = "eco.call"(%0, %3) {callee = @Compiler_Type_Type_reserveNames_$_19032} : (!eco.value, !eco.value) -> !eco.value
+    %5 = "eco.papCreate"() {arity = 3 : i64, function = @Compiler_Type_State_IO_andThen_$_19037, num_captured = 0 : i64} : () -> !eco.value
+    %6 = "eco.papCreate"() {arity = 2 : i64, function = @Terminal_Main_lambda_20526, num_captured = 0 : i64} : () -> !eco.value
+    %7 = "eco.papCreate"() {arity = 2 : i64, function = @Compiler_Type_Type_variableToCanType_$_19033, num_captured = 0 : i64} : () -> !eco.value
+    %8 = "eco.papExtend"(%7, %arg0) {_call_kind = "direct_known_segmentation", remaining_arity = 2 : i64, slot_kinds = array<i8: 0>} : (!eco.value, !eco.value) -> !eco.value
+    %9 = "eco.papExtend"(%5, %6, %8) {_call_kind = "direct_known_segmentation", remaining_arity = 3 : i64, slot_kinds = array<i8: 0, 0>} : (!eco.value, !eco.value, !eco.value) -> !eco.value
+    %10 = "eco.papExtend"(%2, %4, %9) {_call_kind = "direct_known_segmentation", remaining_arity = 3 : i64, slot_kinds = array<i8: 0, 0>} : (!eco.value, !eco.value, !eco.value) -> !eco.value
+    "eco.return"(%10) : (!eco.value) -> ()
+  }
+=== Maybe_Nothing_$_# :: Maybe_Nothing_$_45
+  func.func private @Maybe_Nothing_$_45() -> !eco.value attributes {eco.logical_param_types = [], eco.logical_result_types = ["value"]} {
+    %0 = "eco.constant"() {kind = 2 : i32} : () -> !eco.value
+    "eco.return"(%0) : (!eco.value) -> ()
+  }

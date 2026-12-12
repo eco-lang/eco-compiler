@@ -1,0 +1,40 @@
+{
+ "itemsA": 6575,
+ "itemsB": 6576,
+ "linesA": 126172,
+ "linesB": 126176,
+ "L1": {
+  "changedA": 0,
+  "changedB": 1,
+  "groups": 1,
+  "linesA": 0,
+  "linesB": 4,
+  "modules": 1,
+  "byModule": {
+   "?": [
+    0,
+    1
+   ]
+  },
+  "groupList": [
+   "Maybe_Nothing_$_#"
+  ]
+ },
+ "L2": {
+  "changedA": 0,
+  "changedB": 1,
+  "groups": 1,
+  "linesA": 0,
+  "linesB": 4,
+  "modules": 1,
+  "byModule": {
+   "?": [
+    0,
+    1
+   ]
+  },
+  "groupList": [
+   "Maybe_Nothing_$_#"
+  ]
+ }
+}

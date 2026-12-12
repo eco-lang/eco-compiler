@@ -1,0 +1,546 @@
+{
+ "base2": {
+  "rows_added": 0,
+  "rows_removed": 0,
+  "rows_result_changed": 0,
+  "rows_result_changed_by_tag": {},
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 0,
+  "changed_examples": [],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 0,
+  "groups_union_changed_list": [],
+  "groups_partial_changed": 0,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 0,
+  "owners_with_changed_partial": [],
+  "n_owners_with_changed_partial": 0,
+  "mlir_dirty_groups_global": 0,
+  "mlir_dirty_funcs_global": 0,
+  "mlir_dirty_groups_off": 0,
+  "mlir_dirty_modules_global": 0,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 0,
+  "L2_settle_induced_groups": []
+ },
+ "e1": {
+  "rows_added": 0,
+  "rows_removed": 0,
+  "rows_result_changed": 0,
+  "rows_result_changed_by_tag": {},
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 0,
+  "changed_examples": [],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 0,
+  "groups_union_changed_list": [],
+  "groups_partial_changed": 0,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 0,
+  "owners_with_changed_partial": [],
+  "n_owners_with_changed_partial": 0,
+  "mlir_dirty_groups_global": 1,
+  "mlir_dirty_funcs_global": 2,
+  "mlir_dirty_groups_off": 1,
+  "mlir_dirty_modules_global": 1,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 2,
+  "L2_settle_induced_groups": []
+ },
+ "e2": {
+  "rows_added": 0,
+  "rows_removed": 0,
+  "rows_result_changed": 0,
+  "rows_result_changed_by_tag": {},
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 0,
+  "changed_examples": [],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 0,
+  "groups_union_changed_list": [],
+  "groups_partial_changed": 0,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 0,
+  "owners_with_changed_partial": [],
+  "n_owners_with_changed_partial": 0,
+  "mlir_dirty_groups_global": 1,
+  "mlir_dirty_funcs_global": 4,
+  "mlir_dirty_groups_off": 1,
+  "mlir_dirty_modules_global": 1,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 2,
+  "L2_settle_induced_groups": []
+ },
+ "e3": {
+  "rows_added": 0,
+  "rows_removed": 0,
+  "rows_result_changed": 0,
+  "rows_result_changed_by_tag": {},
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 0,
+  "changed_examples": [],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 0,
+  "groups_union_changed_list": [],
+  "groups_partial_changed": 0,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 0,
+  "owners_with_changed_partial": [],
+  "n_owners_with_changed_partial": 0,
+  "mlir_dirty_groups_global": 15,
+  "mlir_dirty_funcs_global": 18,
+  "mlir_dirty_groups_off": 15,
+  "mlir_dirty_modules_global": 3,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 16,
+  "L2_settle_induced_groups": []
+ },
+ "e4": {
+  "rows_added": 33,
+  "rows_removed": 33,
+  "rows_result_changed": 0,
+  "rows_result_changed_by_tag": {},
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 0,
+  "changed_examples": [],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 0,
+  "groups_union_changed_list": [],
+  "groups_partial_changed": 0,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 0,
+  "owners_with_changed_partial": [],
+  "n_owners_with_changed_partial": 0,
+  "mlir_dirty_groups_global": 16,
+  "mlir_dirty_funcs_global": 36,
+  "mlir_dirty_groups_off": 16,
+  "mlir_dirty_modules_global": 3,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 34,
+  "L2_settle_induced_groups": []
+ },
+ "e5": {
+  "rows_added": 0,
+  "rows_removed": 0,
+  "rows_result_changed": 0,
+  "rows_result_changed_by_tag": {},
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 0,
+  "changed_examples": [],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 0,
+  "groups_union_changed_list": [],
+  "groups_partial_changed": 0,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 0,
+  "owners_with_changed_partial": [],
+  "n_owners_with_changed_partial": 0,
+  "mlir_dirty_groups_global": 0,
+  "mlir_dirty_funcs_global": 0,
+  "mlir_dirty_groups_off": 0,
+  "mlir_dirty_modules_global": 0,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 0,
+  "L2_settle_induced_groups": []
+ },
+ "e6": {
+  "rows_added": 4,
+  "rows_removed": 4,
+  "rows_result_changed": 0,
+  "rows_result_changed_by_tag": {},
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 0,
+  "changed_examples": [],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 0,
+  "groups_union_changed_list": [],
+  "groups_partial_changed": 0,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 0,
+  "owners_with_changed_partial": [],
+  "n_owners_with_changed_partial": 0,
+  "mlir_dirty_groups_global": 0,
+  "mlir_dirty_funcs_global": 0,
+  "mlir_dirty_groups_off": 0,
+  "mlir_dirty_modules_global": 0,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 0,
+  "L2_settle_induced_groups": []
+ },
+ "e7": {
+  "rows_added": 0,
+  "rows_removed": 0,
+  "rows_result_changed": 0,
+  "rows_result_changed_by_tag": {},
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 0,
+  "changed_examples": [],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 0,
+  "groups_union_changed_list": [],
+  "groups_partial_changed": 0,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 0,
+  "owners_with_changed_partial": [],
+  "n_owners_with_changed_partial": 0,
+  "mlir_dirty_groups_global": 1,
+  "mlir_dirty_funcs_global": 12,
+  "mlir_dirty_groups_off": 1,
+  "mlir_dirty_modules_global": 1,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 9,
+  "L2_settle_induced_groups": []
+ },
+ "e8": {
+  "rows_added": 4,
+  "rows_removed": 4,
+  "rows_result_changed": 0,
+  "rows_result_changed_by_tag": {},
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 0,
+  "changed_examples": [],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 0,
+  "groups_union_changed_list": [],
+  "groups_partial_changed": 0,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 0,
+  "owners_with_changed_partial": [],
+  "n_owners_with_changed_partial": 0,
+  "mlir_dirty_groups_global": 2,
+  "mlir_dirty_funcs_global": 3,
+  "mlir_dirty_groups_off": 2,
+  "mlir_dirty_modules_global": 1,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 5,
+  "L2_settle_induced_groups": []
+ },
+ "e9": {
+  "rows_added": 0,
+  "rows_removed": 0,
+  "rows_result_changed": 0,
+  "rows_result_changed_by_tag": {},
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 0,
+  "changed_examples": [],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 0,
+  "groups_union_changed_list": [],
+  "groups_partial_changed": 0,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 0,
+  "owners_with_changed_partial": [],
+  "n_owners_with_changed_partial": 0,
+  "mlir_dirty_groups_global": 0,
+  "mlir_dirty_funcs_global": 0,
+  "mlir_dirty_groups_off": 0,
+  "mlir_dirty_modules_global": 0,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 0,
+  "L2_settle_induced_groups": []
+ },
+ "e10": {
+  "rows_added": 0,
+  "rows_removed": 0,
+  "rows_result_changed": 0,
+  "rows_result_changed_by_tag": {},
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 0,
+  "changed_examples": [],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 0,
+  "groups_union_changed_list": [],
+  "groups_partial_changed": 0,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 0,
+  "owners_with_changed_partial": [],
+  "n_owners_with_changed_partial": 0,
+  "mlir_dirty_groups_global": 1,
+  "mlir_dirty_funcs_global": 2,
+  "mlir_dirty_groups_off": 1,
+  "mlir_dirty_modules_global": 1,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 5,
+  "L2_settle_induced_groups": []
+ },
+ "e11": {
+  "rows_added": 4,
+  "rows_removed": 4,
+  "rows_result_changed": 4,
+  "rows_result_changed_by_tag": {
+   "cr": 4
+  },
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 4,
+  "changed_examples": [
+   [
+    "cr",
+    "eco/compiler:Compiler.Reporting.Result.RResult"
+   ],
+   [
+    "cr",
+    "eco/compiler:Compiler.Reporting.Result.RResult"
+   ],
+   [
+    "cr",
+    "eco/compiler:Compiler.Reporting.Result.RResult"
+   ],
+   [
+    "cr",
+    "eco/compiler:Compiler.Reporting.Result.RResult"
+   ]
+  ],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 1,
+  "groups_union_changed_list": [
+   [
+    "cr",
+    "eco/compiler:Compiler.Reporting.Result.RResult"
+   ]
+  ],
+  "groups_partial_changed": 1,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 1,
+  "owners_with_changed_partial": [
+   "eco/compiler:Compiler.Docs"
+  ],
+  "n_owners_with_changed_partial": 1,
+  "mlir_dirty_groups_global": 2,
+  "mlir_dirty_funcs_global": 3,
+  "mlir_dirty_groups_off": 2,
+  "mlir_dirty_modules_global": 1,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 3,
+  "L2_settle_induced_groups": []
+ },
+ "e12": {
+  "rows_added": 0,
+  "rows_removed": 0,
+  "rows_result_changed": 4,
+  "rows_result_changed_by_tag": {
+   "cr": 4
+  },
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 4,
+  "changed_examples": [
+   [
+    "cr",
+    "eco/compiler:Compiler.Reporting.Result.RResult"
+   ],
+   [
+    "cr",
+    "eco/compiler:Compiler.Reporting.Result.RResult"
+   ],
+   [
+    "cr",
+    "eco/compiler:Compiler.Reporting.Result.RResult"
+   ],
+   [
+    "cr",
+    "eco/compiler:Compiler.Reporting.Result.RResult"
+   ]
+  ],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 1,
+  "groups_union_changed_list": [
+   [
+    "cr",
+    "eco/compiler:Compiler.Reporting.Result.RResult"
+   ]
+  ],
+  "groups_partial_changed": 1,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 1,
+  "owners_with_changed_partial": [
+   "eco/compiler:Compiler.Compile"
+  ],
+  "n_owners_with_changed_partial": 1,
+  "mlir_dirty_groups_global": 7,
+  "mlir_dirty_funcs_global": 90,
+  "mlir_dirty_groups_off": 7,
+  "mlir_dirty_modules_global": 2,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 12,
+  "L2_settle_induced_groups": []
+ },
+ "e13": {
+  "rows_added": 8,
+  "rows_removed": 24,
+  "rows_result_changed": 0,
+  "rows_result_changed_by_tag": {},
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 4,
+  "changed_examples": [],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 2,
+  "groups_union_changed": 5,
+  "groups_union_changed_list": [
+   [
+    "vc",
+    "Chomper"
+   ],
+   [
+    "vc",
+    "ChomperErr"
+   ],
+   [
+    "vc",
+    "ChomperOk"
+   ],
+   [
+    "vc",
+    "Just"
+   ],
+   [
+    "vc",
+    "Nothing"
+   ]
+  ],
+  "groups_partial_changed": 5,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 5,
+  "owners_with_changed_partial": [
+   "eco/compiler:Terminal.Make"
+  ],
+  "n_owners_with_changed_partial": 1,
+  "mlir_dirty_groups_global": 3,
+  "mlir_dirty_funcs_global": 6,
+  "mlir_dirty_groups_off": 3,
+  "mlir_dirty_modules_global": 2,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 3,
+  "L2_settle_induced_groups": []
+ },
+ "e14": {
+  "rows_added": 0,
+  "rows_removed": 0,
+  "rows_result_changed": 129,
+  "rows_result_changed_by_tag": {
+   "cr": 129
+  },
+  "written_rows_base": 436,
+  "written_rows_edit": 436,
+  "written_rows_churned": 129,
+  "changed_examples": [
+   [
+    "cr",
+    "eco/compiler:Compiler.Lexer.Primitives.Eerr"
+   ],
+   [
+    "cr",
+    "eco/compiler:Compiler.Lexer.Primitives.Eerr"
+   ],
+   [
+    "cr",
+    "eco/compiler:Compiler.Lexer.Primitives.Eerr"
+   ],
+   [
+    "cr",
+    "eco/compiler:Compiler.Lexer.Primitives.Eerr"
+   ],
+   [
+    "cr",
+    "eco/compiler:Compiler.Lexer.Primitives.Eerr"
+   ],
+   [
+    "cr",
+    "eco/compiler:Compiler.Lexer.Primitives.Eerr"
+   ],
+   [
+    "cr",
+    "eco/compiler:Compiler.Lexer.Primitives.Eerr"
+   ],
+   [
+    "cr",
+    "eco/compiler:Compiler.Lexer.Primitives.Eerr"
+   ]
+  ],
+  "groups": 30,
+  "groups_added": 0,
+  "groups_removed": 0,
+  "groups_union_changed": 2,
+  "groups_union_changed_list": [
+   [
+    "cr",
+    "eco/compiler:Compiler.Lexer.Primitives.Eerr"
+   ],
+   [
+    "vc",
+    "Eerr"
+   ]
+  ],
+  "groups_partial_changed": 2,
+  "groups_partial_changed_union_same": 0,
+  "owner_partials_changed": 8,
+  "owners_with_changed_partial": [
+   "eco/compiler:Compiler.Docs",
+   "eco/compiler:Compiler.Parse.Declaration",
+   "eco/compiler:Compiler.Parse.Module",
+   "eco/compiler:Compiler.Parse.Type"
+  ],
+  "n_owners_with_changed_partial": 4,
+  "mlir_dirty_groups_global": 4,
+  "mlir_dirty_funcs_global": 37,
+  "mlir_dirty_groups_off": 4,
+  "mlir_dirty_modules_global": 2,
+  "settle_induced_groups": [],
+  "off_only_groups": [],
+  "L2_dirty_groups_global": 8,
+  "L2_settle_induced_groups": []
+ }
+}

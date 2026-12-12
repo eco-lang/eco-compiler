@@ -1,0 +1,194 @@
+X7b owner census: {"version": "x7b-1", "mainModule": "author/project:Bench", "lss": 1, "maxSpecsPerGlobal": 0, "specs": 6135, "joinRounds": 1, "retranslations": 2}
+
+==============================================================================
+1. OWNERSHIP (rules R = X7, K = key/normalized, Ks = key/strict, Kh = K ignoring the head set)
+==============================================================================
+  rule  specs  home   req  multiOwner   share  orphan  A-copies   copyF  nodesF   costF  maxOwn
+  ----  -----  ----  ----  ----------  ------  ------  --------  ------  ------  ------  ------
+  R      6135  1076  5059         652  10.63%       0      8260  x1.346  x1.224  x1.214      62
+  K      6135   883  5252         766  12.49%       0      7806  x1.272  x1.193  x1.184      46
+  Ks     6135   880  5255         766  12.49%       0      7806  x1.272  x1.193  x1.184      46
+  Kh     6135  1073  5062         652  10.63%       0      8276  x1.349  x1.226  x1.216      63
+  check: R owners recomputed offline differ from the compiler's on 0 specs
+  check: K owners recomputed offline differ from the compiler's on 0 specs
+  check: Ks owners recomputed offline differ from the compiler's on 0 specs
+
+  non-generic global specs: 1306
+    R-home: 1076   K-home: 883   Ks-home: 880   Kh-home: 1073
+    R-home but K-requester (caller-shaped keys R misses): 194
+    K-home but R-requester: 1
+    budget-widened creation demands: 0
+    non-generic globals without a canonical key computed: 0 specs
+  R: non-generic globals with >1 home-owned spec: 23 (23 extra specs)
+        2  elm/time:Time.millisToPosix
+        2  author/project:Bench.defaultSize
+        2  author/project:Fasta.output
+        2  elm/bytes:Bytes.Encode.U8
+        2  author/project:JsonEncode.VList
+  K: non-generic globals with >1 home-owned spec: 22 (22 extra specs)
+        2  elm/time:Time.millisToPosix
+        2  author/project:Bench.defaultSize
+        2  elm/bytes:Bytes.Encode.U8
+        2  author/project:JsonEncode.VList
+        2  author/project:JsonEncode.VInt
+  K-requester non-generic specs by where the key departs from the canonical seed key:
+      head                         190
+          author/project:SeqDictKeys.benchString
+            key  : F[g:author/project:SeqDictKeys.benchInt g:author/project:SeqDictKeys.benchString](i->b)
+            canon: F[g:author/project:SeqDictKeys.benchString](i->b)
+          author/project:SeqDictKeys.benchTuple
+            key  : F[g:author/project:SeqDictKeys.benchInt g:author/project:SeqDictKeys.benchString g:author/project:SeqDictKeys.benchTuple](i->b)
+            canon: F[g:author/project:SeqDictKeys.benchTuple](i->b)
+          author/project:SeqDictKeys.benchCustom
+            key  : F[g:author/project:SeqDictKeys.benchCustom g:author/project:SeqDictKeys.benchInt g:author/project:SeqDictKeys.benchString g:author/project:SeqDictKeys.benchTuple](i->b)
+            canon: F[g:author/project:SeqDictKeys.benchCustom](i->b)
+      argSide+inData               186
+          author/project:Bench.Workload
+            key  : F[g:author/project:Bench.Workload](s->F[p:author/project:Bench.Workload/1](s->F[p:author/project:Bench.Workload/2](F[g:author/project:SeqDictKeys.benchInt](i->b)->F[p:author/project:Bench.Workload/3](
+            canon: F[g:author/project:Bench.Workload](s->F[p:author/project:Bench.Workload/1](s->F[p:author/project:Bench.Workload/2](F?(i->b)->F[p:author/project:Bench.Workload/3](i->F[p:author/project:Bench.Workload/4
+          author/project:Bench.Workload
+            key  : F[g:author/project:Bench.Workload](s->F[p:author/project:Bench.Workload/1](s->F[p:author/project:Bench.Workload/2](F[g:author/project:SeqDictKeys.benchInt g:author/project:SeqDictKeys.benchString](i->
+            canon: F[g:author/project:Bench.Workload](s->F[p:author/project:Bench.Workload/1](s->F[p:author/project:Bench.Workload/2](F?(i->b)->F[p:author/project:Bench.Workload/3](i->F[p:author/project:Bench.Workload/4
+          author/project:Bench.Workload
+            key  : F[g:author/project:Bench.Workload](s->F[p:author/project:Bench.Workload/1](s->F[p:author/project:Bench.Workload/2](F[g:author/project:SeqDictKeys.benchInt g:author/project:SeqDictKeys.benchString g:au
+            canon: F[g:author/project:Bench.Workload](s->F[p:author/project:Bench.Workload/1](s->F[p:author/project:Bench.Workload/2](F?(i->b)->F[p:author/project:Bench.Workload/3](i->F[p:author/project:Bench.Workload/4
+      argSide                      43
+          author/project:KernelInline.rounds
+            key  : F[g:author/project:KernelInline.rounds](i->F[p:author/project:KernelInline.rounds/1](F[l:657](i->i)->i))
+            canon: F[g:author/project:KernelInline.rounds](i->F[p:author/project:KernelInline.rounds/1](F?(i->i)->i))
+          author/project:KernelInline.rounds
+            key  : F[g:author/project:KernelInline.rounds](i->F[p:author/project:KernelInline.rounds/1](F[l:662](i->i)->i))
+            canon: F[g:author/project:KernelInline.rounds](i->F[p:author/project:KernelInline.rounds/1](F?(i->i)->i))
+          author/project:KernelInline.rounds
+            key  : F[g:author/project:KernelInline.rounds](i->F[p:author/project:KernelInline.rounds/1](F[l:651](i->i)->i))
+            canon: F[g:author/project:KernelInline.rounds](i->F[p:author/project:KernelInline.rounds/1](F?(i->i)->i))
+      resultSpine                  4
+          author/project:StringSearch.benchContains
+            key  : F[g:author/project:StringSearch.benchContains](Cauthor/project:StringSearch.Form()->F[g:author/project:Adler32.bench g:author/project:ArrayBuild.bench g:author/project:Base64.bench g:author/project:Bi
+            canon: F[g:author/project:StringSearch.benchContains](Cauthor/project:StringSearch.Form()->F[p:author/project:StringSearch.benchContains/1](i->b))
+          author/project:StringSearch.benchIndexes
+            key  : F[g:author/project:StringSearch.benchIndexes](Cauthor/project:StringSearch.Form()->F[g:author/project:Adler32.bench g:author/project:ArrayBuild.bench g:author/project:Base64.bench g:author/project:Bin
+            canon: F[g:author/project:StringSearch.benchIndexes](Cauthor/project:StringSearch.Form()->F[p:author/project:StringSearch.benchIndexes/1](i->b))
+          author/project:StringSearch.benchSplit
+            key  : F[g:author/project:StringSearch.benchSplit](Cauthor/project:StringSearch.Form()->F[g:author/project:Adler32.bench g:author/project:ArrayBuild.bench g:author/project:Base64.bench g:author/project:Binar
+            canon: F[g:author/project:StringSearch.benchSplit](Cauthor/project:StringSearch.Form()->F[p:author/project:StringSearch.benchSplit/1](i->b))
+  top multi-owner globals under K (max owners of one spec):
+        46  elm/core:List.reverse
+        46  elm/core:List.cons
+        46  elm/core:List.foldl
+        29  elm/core:Maybe.Just
+        28  elm/core:Maybe.Nothing
+        27  elm/core:Basics.append
+        25  elm/core:Basics.max
+        23  elm/core:Maybe.withDefault
+        18  elm/core:Basics.negate
+        12  elm/core:Tuple.first
+
+  rule  edges(r,c,code)  toReqOwned  toHomeSameMod  toHomeOtherMod  cross%  joinsFromForeignOwner  changedJoinsForeign
+  ----  ---------------  ----------  -------------  --------------  ------  ---------------------  -------------------
+  R               12056        9174           1392            1490  12.36%                      1                    0
+  K               12056        9370            840            1846  15.31%                      1                    0
+  Ks              12056        9374            836            1846  15.31%                      1                    0
+  Kh              12056        9180           1375            1501  12.45%                      1                    0
+  (edges are distinct (requester, callee, hit-code) triples; joins = hit codes 2/3)
+  R: home-owned specs demanded by another module: 323, ONLY by other modules: 293
+  K: home-owned specs demanded by another module: 423, ONLY by other modules: 340
+  body references covered by the enqueue log: 11063, missing: 0 []
+
+==============================================================================
+2. OWNER VALIDITY (spec needs vs owner's transitive import closure)
+==============================================================================
+  import graph: 158 modules with imports, 2140 edges; notes: {'localParsedFromSource': 85}
+  TOpt use-graph edges (post pre-mono, kernels excluded) outside the import closure: 0 []
+  R: (spec, owner) pairs 8260, invalid 191 (2.31%), of which home-owned 191; invalid pairs by missing kind {'memberHome': 191}
+      author/project:SeqDictOps.benchChurn  owner=author/project:SeqDictOps  missing memberHome author/project:SeqDictKeys
+      author/project:SeqDictOps.benchUpdate  owner=author/project:SeqDictOps  missing memberHome author/project:SeqDictKeys
+      author/project:SeqDictOps.benchIterate  owner=author/project:SeqDictOps  missing memberHome author/project:SeqDictKeys
+      author/project:SeqDictOps.benchSmall  owner=author/project:SeqDictOps  missing memberHome author/project:SeqDictKeys
+      author/project:SeqDictOps.benchEquality  owner=author/project:SeqDictOps  missing memberHome author/project:SeqDictKeys
+      author/project:SeqDictAlgebra.bench  owner=author/project:SeqDictAlgebra  missing memberHome author/project:SeqDictOps
+  K: (spec, owner) pairs 7806, invalid 0 (0.00%), of which home-owned 0; invalid pairs by missing kind {}
+  Ks: (spec, owner) pairs 7806, invalid 0 (0.00%), of which home-owned 0; invalid pairs by missing kind {}
+  Kh: (spec, owner) pairs 8276, invalid 187 (2.26%), of which home-owned 187; invalid pairs by missing kind {'memberHome': 187}
+      author/project:SeqDictOps.benchChurn  owner=author/project:SeqDictOps  missing memberHome author/project:SeqDictKeys
+      author/project:SeqDictOps.benchUpdate  owner=author/project:SeqDictOps  missing memberHome author/project:SeqDictKeys
+      author/project:SeqDictOps.benchIterate  owner=author/project:SeqDictOps  missing memberHome author/project:SeqDictKeys
+      author/project:SeqDictOps.benchSmall  owner=author/project:SeqDictOps  missing memberHome author/project:SeqDictKeys
+      author/project:SeqDictOps.benchEquality  owner=author/project:SeqDictOps  missing memberHome author/project:SeqDictKeys
+      author/project:SeqDictAlgebra.bench  owner=author/project:SeqDictAlgebra  missing memberHome author/project:SeqDictOps
+
+==============================================================================
+3. PER-OWNER DISCOVERY REACHABILITY
+==============================================================================
+  R: specs assigned to an owner but not reachable from its own roots: 0 []
+     home-owned roots that are NOT self-derivable (key not canonical): 194
+  K: specs assigned to an owner but not reachable from its own roots: 0 []
+     home-owned roots that are NOT self-derivable (key not canonical): 0
+  Ks: specs assigned to an owner but not reachable from its own roots: 0 []
+     home-owned roots that are NOT self-derivable (key not canonical): 0
+  Kh: specs assigned to an owner but not reachable from its own roots: 0 []
+     home-owned roots that are NOT self-derivable (key not canonical): 190
+
+==============================================================================
+4. DUPLICATION (variant A = per-requester copies, A+C = package pool)
+==============================================================================
+  specs: 6135 registry entries, 5851 live in the pruned graph, 284 merged away
+  scope  rule  specs  A-copies   A/spec  A/nodes   A/cost   A+C  A+C/spec  A+C/nodes  A+C/cost
+  -----  ----  -----  --------  -------  -------  -------  ----  --------  ---------  --------
+  all       R   6135      8260  134.64%  122.41%  121.39%  6156   100.34%    100.12%   100.14%
+  all       K   6135      7806  127.24%  119.26%  118.43%  6174   100.64%    100.12%   100.12%
+  all      Ks   6135      7806  127.24%  119.26%  118.43%  6174   100.64%    100.12%   100.12%
+  all      Kh   6135      8276  134.90%  122.61%  121.59%  6156   100.34%    100.12%   100.14%
+  live      R   5851      7740  132.29%  122.27%  121.39%  5871   100.34%    100.12%   100.14%
+  live      K   5851      7327  125.23%  119.14%  118.43%  5881   100.51%    100.12%   100.12%
+  live     Ks   5851      7327  125.23%  119.14%  118.43%  5881   100.51%    100.12%   100.12%
+  live     Kh   5851      7756  132.56%  122.47%  121.59%  5871   100.34%    100.12%   100.14%
+  (cost = inliner computeCost of the pruned mono graph; only live specs have one)
+  most duplicated (K, live, extra cost):
+          3696  elm/core:List.foldrHelper
+          3168  elm/core:List.foldl
+          1995  elm/core:Array.builderToArray
+          1812  elm/core:Dict.balance
+          1616  elm/core:List.reverse
+          1612  eco/system:SeqDict.insertHelp
+          1077  elm/core:Dict.insertHelp
+           940  elm/core:Dict.moveRedLeft
+
+==============================================================================
+5. POST-DRAIN SETTLES (global vs per-owner; consumers of a link-time settle)
+==============================================================================
+  ctor names shared by distinct ctor globals: 19 (195 ctor rows in such groups)
+
+  [vc] settleVarCtorRows (cells keyed by ctor NAME)
+    target rows 19, compact-rerun vs real settle mismatches 0, rows written 1 (1 positions)
+  rule  groups  multiOwnerGroups  (row,owner)  differing  rowsDiffering  writtenRowsInMultiOwner  positions  per-owner vs global
+  ----  ------  ----------------  -----------  ---------  -------------  -----------------------  ---------  -------------------
+  R        146                36           19          0              0                      1/1        1/1                     
+  K        146                38           19          0              0                      1/1        1/1                     
+    keyed by ctor GLOBAL instead of name: rows whose result changes 0; positions written 1 (name-keyed 1); per-owner(K) vs global-keyed differing (row,owner) 0 in 0 rows
+    consumers of written rows (row spec, its referrers, specs whose call heads name its global, same-global siblings): 56 specs in 43 K-owner modules; (row, consumer) pairs with a foreign owner: 35
+
+  [cr] settleCtorRows (top-heal, by ctor global)
+    target rows 6, compact-rerun vs real settle mismatches 0, rows written 2 (6 positions)
+  rule  groups  multiOwnerGroups  (row,owner)  differing  rowsDiffering  writtenRowsInMultiOwner  positions  per-owner vs global
+  ----  ------  ----------------  -----------  ---------  -------------  -----------------------  ---------  -------------------
+  R        173                30            6          2              2                      2/2        6/6           narrower=6
+  K        173                37            6          2              2                      2/2        6/6           narrower=6
+    consumers of written rows (row spec, its referrers, specs whose call heads name its global, same-global siblings): 119 specs in 9 K-owner modules; (row, consumer) pairs with a foreign owner: 180
+
+  [vl] settleVarLambda (lambda homes by member)
+    target rows 130, compact-rerun vs real settle mismatches 0, rows written 0 (0 positions)
+  rule  groups  multiOwnerGroups  (row,owner)  differing  rowsDiffering  writtenRowsInMultiOwner  positions  per-owner vs global
+  ----  ------  ----------------  -----------  ---------  -------------  -----------------------  ---------  -------------------
+  R         28                 2          130          0              0                      0/0        0/0                     
+  K         28                 0          130          0              0                      0/0        0/0                     
+    consumers of written rows (row spec, its referrers, specs whose call heads name its global, same-global siblings): 0 specs in 0 K-owner modules; (row, consumer) pairs with a foreign owner: 0
+
+==============================================================================
+6. NUMBER TAINT (superTable harvest) CROSS-OWNER READS
+==============================================================================
+  harvested keys 92, harvest events 224, kernel-license checks recorded 148 (flipped 0), flex marks 5
+  R: keys harvested in >1 owner 31; residual occurrences {'local': 115, 'crossNum': 2, 'sameNum': 2}; specs with cross-owner taint 2; license flips from cross-owner taint 0
+  K: keys harvested in >1 owner 22; residual occurrences {'local': 115, 'crossNum': 1, 'sameNum': 3}; specs with cross-owner taint 1; license flips from cross-owner taint 0
+  R: flex-construction marks from a requester outside the marked spec's owners: 0
+  K: flex-construction marks from a requester outside the marked spec's owners: 0

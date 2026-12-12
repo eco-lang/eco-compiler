@@ -1,0 +1,26 @@
+{
+ "itemsA": 58300,
+ "itemsB": 58300,
+ "linesA": 1121839,
+ "linesB": 1121839,
+ "L1": {
+  "changedA": 0,
+  "changedB": 0,
+  "groups": 0,
+  "linesA": 0,
+  "linesB": 0,
+  "modules": 0,
+  "byModule": {},
+  "groupList": []
+ },
+ "L2": {
+  "changedA": 0,
+  "changedB": 0,
+  "groups": 0,
+  "linesA": 0,
+  "linesB": 0,
+  "modules": 0,
+  "byModule": {},
+  "groupList": []
+ }
+}

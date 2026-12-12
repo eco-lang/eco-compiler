@@ -7,6 +7,10 @@
 >   where stable names would dirty 21.
 > - LSS member and closure-kind ids never reach the emitted bytecode. Local names reach text MLIR
 >   but not bytecode.
+>
+> **Measured update (2026-12-06, X7b).** Requester-owned keys under rule K (02 §2.2) embed raw
+> source-lambda ids, which are whole-program counters. §5 gives the design for structured
+> `(holder, origin, ordinal)` ids.
 
 ## 1. The problem today
 
@@ -155,3 +159,92 @@ everything else.
 - Kernel closure-artifact ownership (hand-off plan §7.3: "lowest-index partition that creates
   it" is usage-dependent). Use a fixed owner, such as a kernel-artifacts unit.
 - The `eco/hoisted` and `eco/internal` synthetic homes (02 §7).
+
+## 5. Source-lambda ids in spec keys (rule K prerequisite P2)
+
+**Why this matters.** Under rule K (02 §2.2), a requester-owned key names the source lambdas its
+callers pass, e.g. `Leijen.updateStyle @ F[l:12173](…)`. X7b measured 333 non-generic specs on the
+self-compile keyed this way, plus every generic instance keyed by a lambda set. Several parts of
+the design compare these keys across runs and across owners:
+- O's cached units;
+- the canonical-key test (whether a key equals canon(G));
+- the link-time dedup of per-requester copies (§2.3).
+
+So they must not contain whole-program counters.
+
+**Today.**
+- **One supply mints every `SrcLambdaId`.** `AssignMVarIds.assignIds` runs over the merged graph
+  and draws every `SrcLambdaId` from the single `nextLam` supply (`PreMono/AssignMVarIds.elm`,
+  `GlobalMVarState`).
+- **Copies and new nodes draw from it too.** `PreMono/Fresh.elm` takes from the same supply for
+  inlined copies (`freshenCopy`: every lambda in a copy gets a new id) and for nodes a pass creates
+  (`mintNewNode`).
+- **The result:**
+  - one source lambda can carry several ids;
+  - adding a lambda anywhere shifts the ids of every lambda minted after it;
+  - LSS members are interned from key strings that embed these ids (`l:<raw id>`).
+- **ArrowIds and MVarIds** come from the same kind of supply. Residual set and type variables
+  can stay in a key after zonking; X7 saw "residual MVar ids" in its join comparison.
+
+**Design: renumber relative to the holder, once, at the end of PreMono.**
+- **Keep the PreMono supplies as they are.** They guarantee uniqueness while passes copy and
+  create nodes, and `Fresh`'s checks ("SrcLambdaId … occurs twice", "Function with no
+  SrcLambdaId") already enforce it.
+- **Run one stabilizing pass after the last PreMono transform, before mono.** It replaces every
+  `SrcLambdaId` with a structured id:
+
+  ```
+  SrcLambdaId = (holder : Global, origin : Origin, ordinal : Int)
+  Origin      = Own                          -- written in the holder's source
+              | CopyOf Global                -- a freshenCopy of another global's body (PreMono inlining)
+              | Minted PassTag               -- created by a pass (TypedKernelValues, EtaExpand,
+                                             --   LiftClosedArgs, AliasForward, wrapTopLevelCallables …)
+  ```
+
+  - **holder** is the top-level global whose post-PreMono body contains the node.
+  - **ordinal** is the node's position in a deterministic pre-order walk of the holder's body,
+    counted separately for each `(holder, origin)`.
+- **Uniqueness holds by construction:** two nodes share an id only if they share holder, origin
+  and walk position. The existing duplicate check stays as an assertion.
+- **The Origin split limits churn.** An edit that inlines one more copy of `f` into `g` shifts
+  only `g`'s `CopyOf f` ordinals, not `g`'s own lambdas.
+- **The same pass alpha-renames residual variables.** Residual MVar/ArrowId/set variables that
+  survive into a spec key are renamed by first appearance in the key (the X7b census's
+  normalization does exactly this). So a key's text depends on its content only.
+- **Member keys use the structured id:** `l:<holder>#<origin>#<ordinal>`. Member ints stay
+  per-run, in memory only. They never reach names or bytecode (X1), so they need no stability.
+- **Lambdas minted after mono are not `SrcLambdaId`s.** The inliner, AbiCloning and CafHoist mint
+  their own. They are owner-private and named `(enclosing spec, ordinal)` (§2.2). X7b found 0
+  requester-owned keys naming a lambda whose home lies outside the owner's import closure, so no
+  post-mono lambda leaks into another owner's key.
+
+**Escaping lambdas go in the interface.**
+- A lambda that leaves its module can appear in an importer's key. That happens when it is
+  returned from an exported function, stored in exported data or a CAF, or in an LSS signature's
+  result.
+- Its structured id is therefore published in the module's back-end interface, next to the LSS
+  signatures (02 §6; X7: 90 % of signature reads cross owners).
+- An importer is invalidated through that interface only if a published id or signature actually
+  changed, which gives early cutoff.
+
+**Why holder ordinals rather than content hashes.**
+- An edit that changes holder H dirties H's unit anyway, and with it any importer whose key names
+  an escaping lambda of H. That importer depends on the lambda's code too.
+- The residual cost: H's edit shifts an *unchanged* escaping lambda's ordinal. A per-binding
+  path, `(holder, let-binding path, ordinal)`, or a content hash of the lambda (§2.3) would avoid
+  it, at the price of canonicalization work.
+- **Measure before choosing.** Over the X1 edit set, count importer keys that change only because
+  an unchanged escaping lambda was renumbered.
+
+**Prior art in PR #33** (`Compiler/StableIdentity.elm`, not merged). `sourceTable` maps each raw
+lambda id to `(package-qualified definition, local traversal ordinal)` after PreMono. That is the
+same mapping without the Origin split. It also surfaced a real bug:
+- `TypedKernelValues.mint` dropped its fresh-id state, so all synthetic kernel-value lambdas
+  shared one id.
+- Any pass that mints must thread the supply; the stabilizing pass's uniqueness assertion catches
+  it.
+
+**Gates.**
+1. A uniqueness assertion over structured ids.
+2. Across the X1 edits, every global whose post-PreMono body is unchanged keeps its structured ids.
+3. X7b stays at 0 invalid pairs and 0 unreachable specs, with member keys in the structured form.

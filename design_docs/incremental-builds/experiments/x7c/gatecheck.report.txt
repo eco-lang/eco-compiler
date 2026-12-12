@@ -1,0 +1,12 @@
+== gatecheck/bench-spanTop.jsonl
+vc targets 19 written 1 positions 1 {('span', 'GATED'): 1}
+cr targets 6 written 2 positions 6 {('span', 'GATED'): 2}
+vl targets 131 written 0 positions 0 {}
+== gatecheck/self-spanTop.jsonl
+vc targets 95 written 3 positions 6 {('span', 'GATED'): 3}
+cr targets 459 written 442 positions 1572 {('span', 'GATED'): 433, ('single', 'matched'): 9}
+vl targets 381 written 7 positions 10 {('?', 'GATED'): 4, ('?', 'matched'): 3}
+== gatecheck/bench-global.jsonl
+vc targets 19 written 1 positions 1 {('span', 'matched'): 1}
+cr targets 6 written 2 positions 6 {('span', 'matched'): 2}
+vl targets 130 written 0 positions 0 {}

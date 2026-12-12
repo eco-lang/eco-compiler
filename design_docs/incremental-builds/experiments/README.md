@@ -14,6 +14,8 @@ by default.
 | `x12-inc-census.diff`, `x12/` | X1, X2 | `Compiler/GlobalOpt/IncCensus.elm` (`ECO_INC_CENSUS`); analysis scripts, edit diffs, result tables |
 | `x3-restrictions.diff`, `x3/` | X3 | `ECO_EXP_R1/R2/R3` and `Compiler/GlobalOpt/IncOwner.elm`; timing table and scripts |
 | `x7-owner-census.diff`, `x7-counterexample/` | X7 | `ECO_INC_OWNER_CENSUS` in the solver engine; the two-module settles counterexample |
+| `x7c-settle-ablation.diff`, `x7c/` | X7c | X7b's census plus `ECO_EXP_SETTLE=global\|spanTop\|off` (option (b) gate). `x7c/make_edits.py` builds edits e1-e14; `mlir_funcs.py` is the name-normalized per-function MLIR diff; `step3_analyze.py` the churn analysis; `gatecheck.py` verifies the gate. Results: `step3-table.tsv`, `step3-result.json`, `step1/*.json`, `gatecheck.report.txt`, `added-functions.mlir.txt`. Scripts carry `/tmp/x7k` paths. |
+| `x7b-owner-census.diff`, `x7b/` | X7b | X7's census ported to master `7d2b5e8` (2026-12-06) plus rule K (ownership by key), owner validity, per-owner reachability, settle consumers. `x7b/INSTRUMENTATION.md` documents the dump and the rules; `x7b/analyze.py` is the offline analysis; `x7b/*.report.txt` are the raw reports. |
 | `x8-repeat-mode.diff` | X8 | `ECO_EXP_REPEAT`, `_GC`, `_EDIT` and `_RETAIN` repeat mode in `Terminal/Make.elm` |
 | `inliner-bug-repro/` | (side finding) | Reproduces `lookupVar: unbound variable mono_inline_…` in the stock compiler |
 

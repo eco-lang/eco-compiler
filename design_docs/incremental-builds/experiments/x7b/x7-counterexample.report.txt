@@ -1,0 +1,134 @@
+X7b owner census: {"version": "x7b-1", "mainModule": "author/project:X7CtorOwnerTest", "lss": 1, "maxSpecsPerGlobal": 0, "specs": 30, "joinRounds": 0, "retranslations": 0}
+
+==============================================================================
+1. OWNERSHIP (rules R = X7, K = key/normalized, Ks = key/strict, Kh = K ignoring the head set)
+==============================================================================
+  rule  specs  home  req  multiOwner  share  orphan  A-copies   copyF  nodesF   costF  maxOwn
+  ----  -----  ----  ---  ----------  -----  ------  --------  ------  ------  ------  ------
+  R        30     5   25           0  0.00%       0        30  x1.000  x1.000  x1.000       1
+  K        30     5   25           0  0.00%       0        30  x1.000  x1.000  x1.000       1
+  Ks       30     5   25           0  0.00%       0        30  x1.000  x1.000  x1.000       1
+  Kh       30     5   25           0  0.00%       0        30  x1.000  x1.000  x1.000       1
+  check: R owners recomputed offline differ from the compiler's on 0 specs
+  check: K owners recomputed offline differ from the compiler's on 0 specs
+  check: Ks owners recomputed offline differ from the compiler's on 0 specs
+
+  non-generic global specs: 9
+    R-home: 5   K-home: 5   Ks-home: 5   Kh-home: 5
+    R-home but K-requester (caller-shaped keys R misses): 0
+    K-home but R-requester: 0
+    budget-widened creation demands: 0
+    non-generic globals without a canonical key computed: 0 specs
+  R: non-generic globals with >1 home-owned spec: 0 (0 extra specs)
+  K: non-generic globals with >1 home-owned spec: 0 (0 extra specs)
+  K-requester non-generic specs by where the key departs from the canonical seed key:
+      argSide                      4
+          author/project:X7.Lib.Op
+            key  : F[g:author/project:X7.Lib.Op](F[l:9](i->i)->Cauthor/project:X7.Lib.Op())
+            canon: F[g:author/project:X7.Lib.Op](F?(i->i)->Cauthor/project:X7.Lib.Op())
+          author/project:X7.Lib.Op
+            key  : F[g:author/project:X7.Lib.Op](F[g:author/project:X7CtorOwnerTest.double](i->i)->Cauthor/project:X7.Lib.Op())
+            canon: F[g:author/project:X7.Lib.Op](F?(i->i)->Cauthor/project:X7.Lib.Op())
+          author/project:X7.Lib.Op
+            key  : F[g:author/project:X7.Lib.Op](F[l:2](i->i)->Cauthor/project:X7.Lib.Op())
+            canon: F[g:author/project:X7.Lib.Op](F?(i->i)->Cauthor/project:X7.Lib.Op())
+  top multi-owner globals under K (max owners of one spec):
+         1  author/project:X7CtorOwnerTest.main
+         1  author/project:X7.Lib.Op
+         1  elm/core:List.map
+         1  author/project:X7.Lib.mkLib
+         1  author/project:X7CtorOwnerTest.double
+         1  elm/core:Basics.append
+         1  author/project:X7.Lib.runAll
+         1  author/project:X7.Lib.applyTwice
+         1  elm/html:Html.text
+         1  elm/virtual-dom:VirtualDom.text
+
+  rule  edges(r,c,code)  toReqOwned  toHomeSameMod  toHomeOtherMod  cross%  joinsFromForeignOwner  changedJoinsForeign
+  ----  ---------------  ----------  -------------  --------------  ------  ---------------------  -------------------
+  R                  37          30              4               3   8.11%                      0                    0
+  K                  37          30              4               3   8.11%                      0                    0
+  Ks                 37          30              4               3   8.11%                      0                    0
+  Kh                 37          30              4               3   8.11%                      0                    0
+  (edges are distinct (requester, callee, hit-code) triples; joins = hit codes 2/3)
+  R: home-owned specs demanded by another module: 3, ONLY by other modules: 3
+  K: home-owned specs demanded by another module: 3, ONLY by other modules: 3
+  body references covered by the enqueue log: 32, missing: 0 []
+
+==============================================================================
+2. OWNER VALIDITY (spec needs vs owner's transitive import closure)
+==============================================================================
+  import graph: 31 modules with imports, 358 edges; notes: {'localParsedFromSource': 2}
+  TOpt use-graph edges (post pre-mono, kernels excluded) outside the import closure: 0 []
+  R: (spec, owner) pairs 30, invalid 0 (0.00%), of which home-owned 0; invalid pairs by missing kind {}
+  K: (spec, owner) pairs 30, invalid 0 (0.00%), of which home-owned 0; invalid pairs by missing kind {}
+  Ks: (spec, owner) pairs 30, invalid 0 (0.00%), of which home-owned 0; invalid pairs by missing kind {}
+  Kh: (spec, owner) pairs 30, invalid 0 (0.00%), of which home-owned 0; invalid pairs by missing kind {}
+
+==============================================================================
+3. PER-OWNER DISCOVERY REACHABILITY
+==============================================================================
+  R: specs assigned to an owner but not reachable from its own roots: 0 []
+     home-owned roots that are NOT self-derivable (key not canonical): 0
+  K: specs assigned to an owner but not reachable from its own roots: 0 []
+     home-owned roots that are NOT self-derivable (key not canonical): 0
+  Ks: specs assigned to an owner but not reachable from its own roots: 0 []
+     home-owned roots that are NOT self-derivable (key not canonical): 0
+  Kh: specs assigned to an owner but not reachable from its own roots: 0 []
+     home-owned roots that are NOT self-derivable (key not canonical): 0
+
+==============================================================================
+4. DUPLICATION (variant A = per-requester copies, A+C = package pool)
+==============================================================================
+  specs: 30 registry entries, 29 live in the pruned graph, 1 merged away
+  scope  rule  specs  A-copies   A/spec  A/nodes   A/cost  A+C  A+C/spec  A+C/nodes  A+C/cost
+  -----  ----  -----  --------  -------  -------  -------  ---  --------  ---------  --------
+  all       R     30        30  100.00%  100.00%  100.00%   30   100.00%    100.00%   100.00%
+  all       K     30        30  100.00%  100.00%  100.00%   30   100.00%    100.00%   100.00%
+  all      Ks     30        30  100.00%  100.00%  100.00%   30   100.00%    100.00%   100.00%
+  all      Kh     30        30  100.00%  100.00%  100.00%   30   100.00%    100.00%   100.00%
+  live      R     29        29  100.00%  100.00%  100.00%   29   100.00%    100.00%   100.00%
+  live      K     29        29  100.00%  100.00%  100.00%   29   100.00%    100.00%   100.00%
+  live     Ks     29        29  100.00%  100.00%  100.00%   29   100.00%    100.00%   100.00%
+  live     Kh     29        29  100.00%  100.00%  100.00%   29   100.00%    100.00%   100.00%
+  (cost = inliner computeCost of the pruned mono graph; only live specs have one)
+  most duplicated (K, live, extra cost):
+
+==============================================================================
+5. POST-DRAIN SETTLES (global vs per-owner; consumers of a link-time settle)
+==============================================================================
+  ctor names shared by distinct ctor globals: 0 (0 ctor rows in such groups)
+
+  [vc] settleVarCtorRows (cells keyed by ctor NAME)
+    target rows 1, compact-rerun vs real settle mismatches 0, rows written 1 (1 positions)
+  rule  groups  multiOwnerGroups  (row,owner)  differing  rowsDiffering  writtenRowsInMultiOwner  positions  per-owner vs global
+  ----  ------  ----------------  -----------  ---------  -------------  -----------------------  ---------  -------------------
+  R          1                 1            1          1              1                      1/1        1/1           narrower=1
+  K          1                 1            1          1              1                      1/1        1/1           narrower=1
+    keyed by ctor GLOBAL instead of name: rows whose result changes 0; positions written 1 (name-keyed 1); per-owner(K) vs global-keyed differing (row,owner) 1 in 1 rows
+    consumers of written rows (row spec, its referrers, specs whose call heads name its global, same-global siblings): 8 specs in 2 K-owner modules; (row, consumer) pairs with a foreign owner: 5
+
+  [cr] settleCtorRows (top-heal, by ctor global)
+    target rows 0, compact-rerun vs real settle mismatches 0, rows written 0 (0 positions)
+  rule  groups  multiOwnerGroups  (row,owner)  differing  rowsDiffering  writtenRowsInMultiOwner  positions  per-owner vs global
+  ----  ------  ----------------  -----------  ---------  -------------  -----------------------  ---------  -------------------
+  R          1                 1            0          0              0                      0/0        0/0                     
+  K          1                 1            0          0              0                      0/0        0/0                     
+    consumers of written rows (row spec, its referrers, specs whose call heads name its global, same-global siblings): 0 specs in 0 K-owner modules; (row, consumer) pairs with a foreign owner: 0
+
+  [vl] settleVarLambda (lambda homes by member)
+    target rows 0, compact-rerun vs real settle mismatches 0, rows written 0 (0 positions)
+  rule  groups  multiOwnerGroups  (row,owner)  differing  rowsDiffering  writtenRowsInMultiOwner  positions  per-owner vs global
+  ----  ------  ----------------  -----------  ---------  -------------  -----------------------  ---------  -------------------
+  R          0                 0            0          0              0                      0/0        0/0                     
+  K          0                 0            0          0              0                      0/0        0/0                     
+    consumers of written rows (row spec, its referrers, specs whose call heads name its global, same-global siblings): 0 specs in 0 K-owner modules; (row, consumer) pairs with a foreign owner: 0
+
+==============================================================================
+6. NUMBER TAINT (superTable harvest) CROSS-OWNER READS
+==============================================================================
+  harvested keys 0, harvest events 0, kernel-license checks recorded 0 (flipped 0), flex marks 0
+  R: keys harvested in >1 owner 0; residual occurrences {}; specs with cross-owner taint 0; license flips from cross-owner taint 0
+  K: keys harvested in >1 owner 0; residual occurrences {}; specs with cross-owner taint 0; license flips from cross-owner taint 0
+  R: flex-construction marks from a requester outside the marked spec's owners: 0
+  K: flex-construction marks from a requester outside the marked spec's owners: 0

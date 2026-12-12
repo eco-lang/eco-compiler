@@ -1,0 +1,38 @@
+x7c-global exit=0 wall=0:03.31 rss_kb=689064
+x7c-spanTop exit=0 wall=0:03.41 rss_kb=698884
+x7c-off exit=0 wall=0:03.28 rss_kb=692564
+x7c-global2 exit=0 wall=0:03.30 rss_kb=691948
+x7c-base exit=0 wall=0:03.29 rss_kb=684032
+x7c-global exit=0 wall=1:01.67 rss_kb=7304408
+x7c-global2 exit=0 wall=1:01.60 rss_kb=7190668
+x7c-spanTop exit=0 wall=1:05.41 rss_kb=7393916
+x7c-off exit=0 wall=1:00.20 rss_kb=7192560
+x7c-base exit=0 wall=1:01.30 rss_kb=7121048
+total 533892
+drwxr-xr-x 4 dev dev     4096 Dec  6 11:21 .
+drwxr-xr-x 6 dev dev     4096 Dec  6 11:19 ..
+-rw-r--r-- 1 dev dev      815 Dec  6 11:16 bench-base.time
+-rw-r--r-- 1 dev dev 10029165 Dec  6 11:16 bench-base.txt
+-rw-r--r-- 1 dev dev      817 Dec  6 11:16 bench-global2.time
+-rw-r--r-- 1 dev dev 10029165 Dec  6 11:16 bench-global2.txt
+-rw-r--r-- 1 dev dev      816 Dec  6 11:16 bench-global.time
+-rw-r--r-- 1 dev dev 10029165 Dec  6 11:16 bench-global.txt
+-rw-r--r-- 1 dev dev      814 Dec  6 11:16 bench-off.time
+-rw-r--r-- 1 dev dev 10029413 Dec  6 11:16 bench-off.txt
+-rw-r--r-- 1 dev dev      817 Dec  6 11:16 bench-spanTop.time
+-rw-r--r-- 1 dev dev 10029413 Dec  6 11:16 bench-spanTop.txt
+-rw-r--r-- 1 dev dev      758 Dec  6 11:21 cmp-global-off.json
+-rw-r--r-- 1 dev dev      366 Dec  6 11:21 cmp-global-spanTop.json
+drwxr-xr-x 2 dev dev     4096 Dec  6 11:21 diff-off
+drwxr-xr-x 2 dev dev     4096 Dec  6 11:21 diff-spanTop
+-rw-r--r-- 1 dev dev      366 Dec  6 11:19 noise-global-global2.json
+-rw-r--r-- 1 dev dev      967 Dec  6 11:21 self-base.time
+-rw-r--r-- 1 dev dev 99291712 Dec  6 11:22 self-base.txt
+-rw-r--r-- 1 dev dev      965 Dec  6 11:18 self-global2.time
+-rw-r--r-- 1 dev dev 99291712 Dec  6 11:18 self-global2.txt
+-rw-r--r-- 1 dev dev      965 Dec  6 11:17 self-global.time
+-rw-r--r-- 1 dev dev 99291712 Dec  6 11:17 self-global.txt
+-rw-r--r-- 1 dev dev      965 Dec  6 11:20 self-off.time
+-rw-r--r-- 1 dev dev 99297182 Dec  6 11:20 self-off.txt
+-rw-r--r-- 1 dev dev      966 Dec  6 11:19 self-spanTop.time
+-rw-r--r-- 1 dev dev 99291712 Dec  6 11:19 self-spanTop.txt

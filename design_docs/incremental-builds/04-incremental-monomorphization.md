@@ -11,6 +11,16 @@
 >
 > The §5 question "can the settles be scoped per owner?" is answered **no, not as proposed**.
 
+> **Measured update (2026-12-06, X7b: `exp-x7b-key-ownership.md`).**
+> - Ownership by key is now defined as rule K (02 §2.2). It is a valid placement: 0 invalid
+>   pairs and 0 unreachable specs.
+> - It depends on one canonical key per global (02 §2.2 P1) and on structured source-lambda ids
+>   (03 §5).
+> - The settles are unchanged under K; see §5.
+
+> **Measured update (2026-12-08, X7c: `exp-x7c-owner-spanning-settles.md`).** Owner-spanning
+> settle rows can stay at ⊤ (option (b)) with no change to the emitted code; see §5.
+
 > User: "Monomorphization is currently demand driven, as is our LSS analysis. This means that we
 > can demand a fresh pass for only what changes. Correct?"
 
@@ -48,7 +58,8 @@
 | Post-drain settles (ctor rows, var successors, var lambda) need the complete union over sibling specs; a partial union is "the false-singleton miscompile class" | `Monomorphize.elm:150-190, 330-345` | Re-run per owner over the owner's specs, *if* siblings never span owners. Must be verified, because ctor-row settles may group by ctor global, not by owner. |
 | Monotone-only tables: joins, taints, `muTied`, members never shrink | Mono audit | See §3 |
 | μ-tie / `demandQualified` read ids other specs minted earlier | `Engine.elm:478, 960`; `Monomorphize.elm:4450` | Owner-scoped |
-| Input ids (SrcLambdaId, ArrowId, MVarId) assigned over the merged whole-program graph | `AssignMVarIds.elm:224-262` | Must become relative to their definition |
+| Input ids (SrcLambdaId, ArrowId, MVarId) assigned over the merged whole-program graph | `AssignMVarIds.elm:224-262` | A stabilizing pass at the end of PreMono gives structured `(holder, origin, ordinal)` lambda ids and alpha-renames residual variables in keys (03 §5) |
+| Two keys for one canonical spec: constructor vs ground-global member, and the fast vs full demand path (X7b: 442 globals) | `Engine.elm` member interning, `translateGlobalCallFast` | One member per global; canon(G) defined once (02 §2.2 P1) |
 | AliasForward makes a caller's body depend on whether its callee is an alias | `GlobalOpt/PreMono/AliasForward.elm` (on by default) | Callee → caller; fine across modules, needs a dependency edge |
 | Downstream: the inliner's global counters, Prune, AbiCloning's whole-graph index | 02 §3 | 02 §4 restrictions |
 
@@ -80,11 +91,16 @@ Options:
 - imported modules' published LSS signatures and back-end interfaces (02 §6);
 - M's own exposed demands.
 
+**Inputs, added by X7b:** canon(G) for every non-generic global G that M calls. It is computed
+from G's declared type and published LSS signature (02 §2.2).
+
 **Process:**
-1. Seed the worklist with M's top-level definitions that are live, plus the instances M
-   requests.
-2. Drain with owner-scoped tables.
-3. Settle per owner.
+1. Seed the worklist with M's top-level definitions that are live, each at its canonical key,
+   plus the instances M requests.
+2. Drain with owner-scoped tables. For each demand of a non-generic global G at key k:
+   - if k = canon(G), reference G's exported home spec and enqueue nothing;
+   - otherwise create the spec in M, which owns it (rule K).
+3. Settle per owner over owner-local groups; owner-spanning rows stay ⊤ (§5, X7c).
 
 **Outputs:**
 - M's instances, numbered owner-locally;
@@ -102,6 +118,29 @@ exported symbols can be kept and stripped at link (`--gc-sections`), which is th
 that `Prune` already has.
 
 ## 5. Open soundness questions
+
+> **Status (2026-12-06).**
+> - X7 answered the first question **no**. X7b confirms it under rule K: identical settle
+>   numbers.
+> - **The gap is `settleCtorRows`.** On the self-compile it writes 1,572 of 1,588 settle
+>   positions. 433 of its 442 written rows lie in groups that span owners, and the per-owner
+>   result is narrower in 1,462 positions.
+> - **Two candidate designs:**
+>   - (b) leave owner-spanning rows at ⊤;
+>   - (a) a link-time union of per-owner partial rows, with early cutoff on settled rows.
+> - **Decided by X7c (2026-12-08, `exp-x7c-owner-spanning-settles.md`): option (b).**
+>   - Settle per owner where a row's group is owner-local; leave owner-spanning rows at ⊤.
+>   - On the self-compile, (b) gates 433 `cr`, 3 `vc` and 4 `vl` rows and the MLIR is
+>     unchanged (0 of 57,105 functions). On the bench it adds one duplicate 4-line function.
+>     Runtime cost: 0.
+>   - Even with all settles off, no function's code changes; only 1-4 duplicate instances
+>     appear.
+>   - Option (a) is not needed. Ordinary edits change 0 settled rows. Settle-stressing edits
+>     change up to 129 rows, and every changed partial changes its union, so union-level cutoff
+>     never fires. Settle-induced dirty functions: 0 in all 14 edits.
+>   - Sound by construction: ⊤ is the pre-heal value, so the false-singleton class cannot
+>     arise.
+>   - Guard: an E2E check that `spanTop` vs `global` changes no function.
 
 - Can the ctor-row and var-lambda settles really be scoped to an owner? Their documented reason
   is completeness of a union over *sibling specs of one ctor global*. Siblings in other owners
