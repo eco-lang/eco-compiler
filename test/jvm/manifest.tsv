@@ -1,0 +1,2171 @@
+suite	test	gate	reason	noncore_kernels
+conformance	WsAutobahnClient	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core; suite conformance is not registered in the `test` binary	
+eco-divergence	BitwiseLargeShiftTest	G1		
+eco-divergence	CaseMappingDivergenceTest	G2		
+eco-divergence	CharAstralRoundTripTest	G1		
+eco-divergence	CharCaseMappedOpsTest	G2		
+eco-divergence	CharSimpleCaseTest	G1		
+eco-divergence	DebugTodoFunctionTest	G1		
+eco-divergence	DebugTodoPendingTimerTest	G2		
+eco-divergence	DecodeIntRangeTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+eco-divergence	DecodeStringNegativeLengthTest	out	not compiled: R2 class "bytes [json-implicit]" uses packages beyond elm/core	
+eco-divergence	DecodeStringStrictFusedTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-divergence	DecodeStringStrictKernelTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-divergence	FlagsBytesNativeTest	out	not compiled: R2 class "bytes" uses packages beyond elm/core	
+eco-divergence	FlagsNativeTypesTest	G2		
+eco-divergence	FloatDivergenceTest	G2		
+eco-divergence	FloatIeeeSemanticsTest	G1		
+eco-divergence	FloatNaNOrderTest	G2		
+eco-divergence	FloatToIntRangeTest	G2		
+eco-divergence	FunctionEqualityFalseTest	G1		
+eco-divergence	HexLiteralNegativeI64Test	G1		
+eco-divergence	HtmlLargeTreeTest	out	not compiled: R2 class "html+virtual-dom [json-implicit]" uses packages beyond elm/core	
+eco-divergence	IntNegativeZeroTest	G1		
+eco-divergence	JsonValueEqualityDivergenceTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+eco-divergence	ModByZeroKernelPathTest	G1		
+eco-divergence	MonomorphizationErrorAShaderTest	out	COMPILE-ERROR test (nothing runs)	
+eco-divergence	ParserIntOverflowTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+eco-divergence	PolymorphicRecursionThroughNestedListTest	out	COMPILE-ERROR test (nothing runs)	
+eco-divergence	PortBytesEchoSizesTest	out	not compiled: R2 class "bytes [json-implicit]" uses packages beyond elm/core	
+eco-divergence	PortBytesEchoTest	out	not compiled: R2 class "bytes [json-implicit]" uses packages beyond elm/core	
+eco-divergence	PortBytesEmitTest	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-divergence	PortBytesLentTest	out	not compiled: R2 class "bytes [json-implicit]" uses packages beyond elm/core	
+eco-divergence	PortBytesNestedNativeTest	out	not compiled: R2 class "bytes" uses packages beyond elm/core	
+eco-divergence	PortCharEchoTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+eco-divergence	PortCustomEchoTest	out	not compiled: R2 class "bytes+time" uses packages beyond elm/core	
+eco-divergence	PortDictSetEchoTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+eco-divergence	PortDirectBuildNamedTest	out	not compiled: R2 class "bytes" uses packages beyond elm/core	
+eco-divergence	PortDirectBuildNoCfiTest	out	not compiled: R2 class "bytes" uses packages beyond elm/core	
+eco-divergence	PortDirectBuildTest	out	not compiled: R2 class "bytes" uses packages beyond elm/core	
+eco-divergence	PortTypeTaskTest	out	COMPILE-ERROR test (nothing runs)	
+eco-divergence	PortUnbuiltCtorTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+eco-divergence	RegexCatchRootingTest	out	not compiled: R2 class "regex [html-text-main]" uses packages beyond elm/core	
+eco-divergence	RemainderByZeroTest	G1		
+eco-divergence	ShaderInLambdasReturnedByCaseTest	out	COMPILE-ERROR test (nothing runs)	
+eco-divergence	StringLoneSurrogateTest	G1		
+eco-divergence	TimeZoneNamePathTzTest	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core	
+eco-divergence	TimeZoneNamePosixTzTest	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core	
+eco-divergence	TypeMismatchResultUsedAtTwoTypesTest	out	COMPILE-ERROR test (nothing runs)	
+eco-divergence	TypeVarNameCollisionTest	G1		
+eco-divergence	WideClosureArity2047Test	G1		
+eco-divergence	WideCtor1100Test	G1		
+eco-elm	AggPromoteTupleTest	G1		
+eco-elm	AnnotatedLetRecPolyTailTest	G1		
+eco-elm	BoxesDirectiveSortByTest	G1		
+eco-elm	BoxesDirectiveZeroTest	G1		
+eco-elm	CaptureQualMapTest	G1		
+eco-elm	CasePositionProbe	G1		
+eco-elm	CaseSafepointLeakTest	G1		
+eco-elm	ConsDevirtTest	G1		
+eco-elm	ConsNumberTaintTest	G1		
+eco-elm	CovBackendCallsTest	G1		
+eco-elm	CovBackendSpineTest	G1		
+eco-elm	CovBackendTailSplitTest	G1		
+eco-elm	CovCodegenBoundaryPromotedResultPassedToASplitParameterTest	G1		
+eco-elm	CovCodegenBoundaryPromotedResultsThroughCaseJumpsTest	G1		
+eco-elm	CovCodegenBoundaryThreeSlotResultPromotionTest	G1		
+eco-elm	CovInlineForwardedPartialApplicationIntoACaseBranchTest	G1		
+eco-elm	CovInlineManyInlinableCallsInOneFunctionTest	G1		
+eco-elm	CovInlineSimplifyForwardLetBoundClosuresIntoLaterBranchesAndFallbacksTest	G1		
+eco-elm	CovInlineSimplifyForwardLetBoundClosuresToTheirOneUseTest	G1		
+eco-elm	CovInlineSimplifyForwardPastAUnitAndAKernelValueTest	G1		
+eco-elm	CovInlineSimplifyInlineIntoBodiesThatReuseAParameterNameInALambdaOrLocTest	G1		
+eco-elm	CovInlineSimplifyLoopifyAFunctionThatReturnsALambdaTest	G1		
+eco-elm	CovInlineSimplifyLoopifySmallFunctionsWithOneBodyFormEachTest	G1		
+eco-elm	CovInlineSimplifyLoopifyThroughRecordTupleAndListBodiesTest	G1		
+eco-elm	CovPreMonoCheapLetChainBeforeAPartialApplicationTest	G1		
+eco-elm	CovPreMonoConstructorAliasAndSaturatedCallReturningAFunctionTest	G1		
+eco-elm	CovPreMonoEtaExpandedBodyHoldingEveryLeafKindTest	G1		
+eco-elm	CovPreMonoParameterizedFunctionAliasTest	G1		
+eco-elm	CrossSpecChainedReturnsTest	G1		
+eco-elm	CrossSpecConditionalReturnTest	G1		
+eco-elm	CrossSpecMutualRecursiveTest	G1		
+eco-elm	CrossSpecPairSumTest	G1		
+eco-elm	CrossSpecReturnPointerTupleTest	G1		
+eco-elm	CrossSpecSretMixedRecordTest	G1		
+eco-elm	CrossSpecTupleEscapesTest	G1		
+eco-elm	CrossSpecWideRecordTest	G1		
+eco-elm	CtorDevirtTest	G1		
+eco-elm	ElmPipeProbe	G1		
+eco-elm	EqDepthCutoffTest	G1		
+eco-elm	EqualityCharPapTest	G1		
+eco-elm	EqualityFloatPapTest	G1		
+eco-elm	EqualityIntPapTest	G1		
+eco-elm	EqualityIntPapWithStringChainTest	G1		
+eco-elm	EqualityMultiTypePapTest	G1		
+eco-elm	EqualityPapWithStringChainTest	G1		
+eco-elm	EscapeRecordPapCaptureTest	G1		
+eco-elm	FnDevirtInlineTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm	FoldPureAccumulatorTest	G1		
+eco-elm	HeteroClosureBoxedUnboxedTest	G1		
+eco-elm	HofCaseKindsInlineTest	G1		
+eco-elm	HofCaseLoopGCTest	G1		
+eco-elm	HofForwardGCPressureTest	G1		
+eco-elm	HofLoopifyGuardTest	G1		
+eco-elm	HofMultiUseElisionTest	G1		
+eco-elm	HofPapPrefixDispatchTest	G1		
+eco-elm	HofResidualPartialTest	G1		
+eco-elm	HofStringCaseInlineTest	G1		
+eco-elm	IfLetSafepointTest	G1		
+eco-elm	InlineAllocConsTest	G1		
+eco-elm	InlineVarCollisionTest	G1		
+eco-elm	IntCaseLargeLiteralTest	G1		
+eco-elm	KernelLicenseDeclaredTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+eco-elm	KernelLicenseTaskTest	G2		
+eco-elm	KernelLicenseTest	G1		
+eco-elm	KernelVariantSmokeTest	G1		
+eco-elm	LetNumberFloatMulTest	G1		
+eco-elm	ListCursorEscapeTest	G1		
+eco-elm	ListMapTemplateCleanHofTest	G1		
+eco-elm	ListMapTemplateGlobalHofTaintTest	G1		
+eco-elm	ListMapTemplateKindsTest	G1		
+eco-elm	ListMapTemplateNestedTest	G1		
+eco-elm	LoopifyLastRoundCaptureTest	G1		
+eco-elm	LssGapAliasCombinator	G1		
+eco-elm	LssGapBranchSelect	G1		
+eco-elm	LssGapCtorRebuild	G1		
+eco-elm	LssGapCtorTypeArgFn	G1		
+eco-elm	LssGapDecoderChain	G1		
+eco-elm	LssGapEnumNoArrows	G1		
+eco-elm	LssGapKernelPipeline	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+eco-elm	LssGapLambdaArgSpine	G1		
+eco-elm	LssGapLambdaStages	G1		
+eco-elm	LssGapListOfFns	G1		
+eco-elm	LssGapMonoAnnotated	G1		
+eco-elm	LssGapPapDeepArg	G1		
+eco-elm	LssGapPolyAnnotated	G1		
+eco-elm	LssGapPolyTwoTypes	G1		
+eco-elm	LssGapRecordField	G1		
+eco-elm	LssGapRecordNoFn	G1		
+eco-elm	LssGapReturnedClosure	G1		
+eco-elm	LssGroundStandaloneTest	G1		
+eco-elm	LssInstanceQualTest	G1		
+eco-elm	LssInstanceTagCollisionTest	G1		
+eco-elm	LssKeyedFanoutTest	G1		
+eco-elm	LssLayoutQualMemberTest	G1		
+eco-elm	LssMixedSigHonestyTest	G1		
+eco-elm	LssSharedSpecJoinTest	G1		
+eco-elm	LssSigFlowTest	G1		
+eco-elm	LssSingletonFastDispatchTest	G1		
+eco-elm	LssSingletonLetBoundLambdaTest	G1		
+eco-elm	LssTaskSetProbe	G2		
+eco-elm	LssVerbatimCopiesFastDispatchTest	G1		
+eco-elm	MergeProbe	G1		
+eco-elm	MonoCompoundNestedLetWithShadowingTest	G1		
+eco-elm	MsgCharCmdMapTest	G2		
+eco-elm	MsgErasedWrapperTaskTest	G2		
+eco-elm	MsgIntPortSubTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+eco-elm	MsgIntSubMapTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+eco-elm	NestedUnboxLetDestructFloatTest	G1		
+eco-elm	NullConsDictEmptyTest	G1		
+eco-elm	NullConsEnumRoundTripTest	G1		
+eco-elm	NullConsNormalUnionTest	G1		
+eco-elm	NullConsOrderTest	G1		
+eco-elm	PapExtendArityTest	G1		
+eco-elm	PapFastStampTest	G1		
+eco-elm	PapSaturatePolyPipeMinimalTest	G1		
+eco-elm	PapStampTest	G1		
+eco-elm	PolyStepLoopIntResultTest	G1		
+eco-elm	PolyStepLoopMinimalDisagreeTest	G1		
+eco-elm	PolyStepLoopMultiSpecTest	G1		
+eco-elm	PortLeafRawFloatCharTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+eco-elm	PortLeafRawIntTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+eco-elm	PreMonoInlineTest	G1		
+eco-elm	ProgramIntMsgTest	G2		
+eco-elm	RaiseProbe	G1		
+eco-elm	RecordNarrow07UnboxedMixedTest	G1		
+eco-elm	ReprDerefStressTest	G1		
+eco-elm	RootStackAppendLargeTest	G1		
+eco-elm	RootStackAppendTest	G1		
+eco-elm	RootStackConcatTest	G1		
+eco-elm	RootStackMapNTest	G1		
+eco-elm	RootStackReverseTest	G1		
+eco-elm	RootStackSortByTest	G1		
+eco-elm	RootStackSortTest	G1		
+eco-elm	RootStackSortWithTest	G1		
+eco-elm	RootStackStringLinesTest	G1		
+eco-elm	RootStackStringSplitTest	G1		
+eco-elm	RootStackStringWordsTest	G1		
+eco-elm	RootStackTakeDropTest	G1		
+eco-elm	SolverLayoutErasedThreadTest	G1		
+eco-elm	SolverLayoutFoldMCycleTest	G1		
+eco-elm	SolverLayoutFoldMTest	G1		
+eco-elm	SolverLayoutLeakTest	G1		
+eco-elm	SolverLayoutStepMonadTest	G1		
+eco-elm	SolverLayoutTailStateTest	G1		
+eco-elm	SortByPrimitiveKeysTest	G1		
+eco-elm	SpineStandalonePapTest	G1		
+eco-elm	StagedFastDispatchTest	G1		
+eco-elm	StagedResultTest	G1		
+eco-elm	StringOrderIntrinsicTest	G1		
+eco-elm	TailRecFanOutSafepointTest	G1		
+eco-elm	TailRecWithLocalTailDefTest	G1		
+eco-elm	TupleProjectedClosureApplyTest	G1		
+eco-elm	TupleSlotBoxingArrayTest	G1		
+eco-elm	TupleSlotBoxingClosureTest	G1		
+eco-elm	TupleSlotBoxingCustomMultiCtorTest	G1		
+eco-elm	TupleSlotBoxingCustomMultiTest	G1		
+eco-elm	TupleSlotBoxingCustomSingleTest	G1		
+eco-elm	TupleSlotBoxingListConsTest	G1		
+eco-elm	TupleSlotBoxingMismatchTest	G1		
+eco-elm	TupleSlotBoxingRecordMultiTest	G1		
+eco-elm	TupleSlotBoxingRecordSingleTest	G1		
+eco-elm	TupleSlotBoxingT2Slot0Test	G1		
+eco-elm	TupleSlotBoxingT2Slot1Test	G1		
+eco-elm	TupleSlotBoxingT3Slot0Test	G1		
+eco-elm	TupleSlotBoxingT3Slot2Test	G1		
+eco-elm	UnboxAndThenNothingTest	G1		
+eco-elm	UnboxApplyNothingTest	G1		
+eco-elm	UnboxWrapperEmptyStringTest	G1		
+eco-elm	UnboxWrapperNilTest	G1		
+eco-elm	UnboxWrapperNothingTest	G1		
+eco-elm	UnboxWrapperTrueFalseTest	G1		
+eco-elm	UnboxWrapperUnitTest	G1		
+eco-elm	WideClosureArity63Test	G1		
+eco-elm	WideClosureBoxed27Test	G1		
+eco-elm	WideClosureCapture27Test	G1		
+eco-elm	WideClosureGroupTest	G1		
+eco-elm	WideClosurePap27bTest	G1		
+eco-elm	WorkerIntModelTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+eco-elm-bytes	AllocGroupNoInlineSpanCastTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	BytesDecoderMixedValueFunctionCycleTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	BytesEncoderFloatSurvivesGCTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	BytesEncoderSurvivesGCTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	BytesFusedOpsOnSliceTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	BytesLoopNearMissFusionTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	BytesSliceOfLargeParentGCTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovBytesFusionDecodeCountLoopWithLetBoundCountTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovBytesFusionDecodeCountLoopsOfEveryIntegerWidthTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovBytesFusionDecodeCountLoopsThatDifferFromTheIdiomTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovBytesFusionDecodeLoopsWhoseCombinatorsAreTheWrongCallTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovBytesFusionDecodeLoopsWhosePartsAreParametersTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovBytesFusionDecodeSentinelLoopTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovBytesFusionDecodeSentinelLoopWithANamedStepTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovBytesFusionDecodeSentinelLoopsThatDifferFromTheIdiomTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovBytesFusionDecodeThroughCurriedCallLetBoundPartialAndGlobalsTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovBytesFusionEncodeLengthPrefixesThatDifferFromTheShapeTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovBytesFusionEncodePartialApplicationThroughLetTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovBytesFusionEncodeSequenceOfAParameterAndALetRecElementTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovBytesFusionEncodeWithEndiannessThatIsNotAConstructorTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-elm-bytes	CovMonoAccessorAccessorValuesAtUnusualExpectedTypesTest	G1		
+eco-elm-bytes	CovMonoRefineATwoParameterFunctionFieldAndAnAliasFieldTest	G1		
+eco-elm-bytes	CovMonoRefineSlotsSharingANumberVariableWithMaybeFunctionAndUnitPartsTest	G1		
+eco-elm-bytes	CovMonoRound4BranchesJoiningLambdasWithKernelOperatorsTest	G1		
+eco-elm-bytes	CovMonoRound4LocalsBoundToValuesDefinedByIfAndCaseTest	G1		
+eco-elm-bytes	CovMonoRound4OverApplicationIntoAStagedIfOfLambdasBodyTest	G1		
+eco-elm-bytes	CovMonoRound4TailFunctionsWhoseTailCallFoldsAwayTest	G1		
+eco-elm-bytes	CovMonoSettleCycleValuesReferencedFromDefinitionsWithADeficitTest	G1		
+eco-elm-bytes	CovMonoSettleFunctionValuesFromEveryExpressionFormTest	G1		
+eco-elm-bytes	CovMonoSolverAccessorsOfFunctionTypedFieldsTest	G1		
+eco-elm-bytes	CovMonoSolverCycleWithATailRecursiveMemberTest	G1		
+eco-elm-bytes	CovMonoSolverExtensibleRecordInsideAConstructorTest	G1		
+eco-elm-bytes	CovMonoSolverLiteralsTypedByAliasesTest	G1		
+eco-elm-bytes	CovMonoSolverUnusedLocalTailRecursiveFunctionTest	G1		
+eco-elm-bytes	KernelIntrinsicKBasicsXorTest	G1		
+eco-elm-conformance	DebugLogIntCompareTest	G2		
+eco-elm-conformance	ListMapNFunctionValueKindTest	G2		
+eco-elm-conformance	ListMapNKernelClosureKindTest	G2		
+eco-elm-core	CharThroughFunctionRegressionBTest	G1		
+eco-elm-core	HeapStringFieldRegressionATest	G1		
+eco-elm-core	InlineJsonStringParserRegressionCTest	G1		
+eco-elm-core	JsArrayInitializeFromListCharUnboxedTest	G1		
+eco-elm-core	JsArrayInitializeFromListFloatUnboxedTest	G1		
+eco-elm-core	ParseLengthSweepRegressionDTest	G1		
+eco-elm-core	StateRecordOneOfRegressionGTest	G1		
+eco-elm-core	StringSliceOfLargeParentGCTest	G1		
+eco-elm-json	DecodeUnboxedSlotsTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+eco-elm-json	JsonEncodeIntListNoBoxTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+eco-elm-json	RootStackJsonKeyValueTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+eco-elm-json	RootStackJsonLargeKeyValueTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+eco-elm-json	RootStackJsonLargeListTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+eco-elm-json	RootStackJsonListTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+eco-elm-regex	RootStackRegexFindTest	out	not compiled: R2 class "regex [html-text-main]" uses packages beyond elm/core	
+eco-elm-regex	RootStackRegexSplitTest	out	not compiled: R2 class "regex [html-text-main]" uses packages beyond elm/core	
+eco-kernel	CrashExitPendingTimerTest	out	not compiled: R2 class "eco/kernel [json-implicit]" uses packages beyond elm/core	
+eco-kernel	CrashOverAppliedTest	out	not compiled: R2 class "eco/kernel [html-text-main]" uses packages beyond elm/core	
+eco-kernel	CrashPrimitiveBranchTest	out	not compiled: R2 class "eco/kernel [html-text-main]" uses packages beyond elm/core	
+eco-kernel	CrashPrimitiveExitTest	out	not compiled: R2 class "eco/kernel [html-text-main]" uses packages beyond elm/core	
+eco-kernel	GcReportTest	out	not compiled: R2 class "eco/kernel [json-implicit]" uses packages beyond elm/core	
+eco-kernel	HashNegativeSeedTest	out	not compiled: R2 class "eco/kernel [json-implicit]" uses packages beyond elm/core	
+eco-kernel	IfPrimitiveJoinTest	out	not compiled: R2 class "eco/kernel [html-text-main]" uses packages beyond elm/core	
+eco-kernel	MVarDropReleasesSlotTest	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core	
+eco-kernel	MVarHoldingClosureDirectTest	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core	
+eco-kernel	MVarHoldingMVarDirectTest	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core	
+eco-kernel	MVarHoldingTaskDirectTest	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core	
+eco-kernel	MVarIntRoundTripTest	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core	
+eco-kernel	MVarNewPutTakeRoundtripTest	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core	
+eco-kernel	MVarPutAfterDropFailsTest	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core	
+eco-kernel	MVarReadAfterDropFailsTest	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core	
+eco-kernel	MVarReadDoesNotEmptyTest	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core	
+eco-kernel	MVarSharedNewTaskTest	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core	
+eco-kernel	MVarTakeThenPutCycleTest	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core	
+eco-kernel	NativeDriverEmptyBytesTest	out	not compiled: R2 class "eco/kernel+eco/system+bytes [json-implicit]" uses packages beyond elm/core	
+eco-kernel	WideClosureGcTest	out	not compiled: R2 class "eco/kernel [json-implicit]" uses packages beyond elm/core	
+eco-kernel	WideHeapGcTest	out	not compiled: R2 class "eco/kernel [json-implicit]" uses packages beyond elm/core	
+eco-mlir	AndThenProbe	G1		
+eco-mlir	ArrayGetIntInlineTest	G1		
+eco-mlir	ArrayTemplateTiersTest	G2		
+eco-mlir	BytesDecodeInlinedFusionTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-mlir	BytesEncodeRecordListFusionTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-mlir	BytesFusedCalleeTest	out	not compiled: R2 class "bytes [json-implicit]" uses packages beyond elm/core	
+eco-mlir	BytesFusedEncodeCursorSurvivesGCTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-mlir	BytesLoopDoneAccTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-mlir	BytesLoopDoneLengthTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-mlir	BytesLoopDoneReverseTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-mlir	BytesLoopFusionGcStressTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-mlir	BytesLoopFusionRealOrderTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-mlir	BytesLoopFusionShapesTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-mlir	BytesSkipUnusedTest	out	not compiled: R2 class "bytes [json-implicit]" uses packages beyond elm/core	
+eco-mlir	CallbackKernelAccessorTest	G2		
+eco-mlir	CallbackPapTest	G2		
+eco-mlir	CaptureQualFoldTest	G1		
+eco-mlir	ConstThunkFoldTest	G1		
+eco-mlir	ContainerCompareFloatTest	G1		
+eco-mlir	ContainerCompareStringTest	G1		
+eco-mlir	CrossStageCallKindTest	G1		
+eco-mlir	DebugRawPrimitiveTest	G1		
+eco-mlir	DebugValueKindTest	G2		
+eco-mlir	DebugValueTypedTest	G1		
+eco-mlir	DecodeFailureInCombinatorTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-mlir	ErasedWrapperTaskTest	G2		
+eco-mlir	FusionGlobalMapFnTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-mlir	FusionPartialOpaqueTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+eco-mlir	Gopt003CaseStagingTest	G1		
+eco-mlir	HofClosureDCETest	G1		
+eco-mlir	HofCurriedForwardTest	G1		
+eco-mlir	HofFoldlLoopifyTest	G1		
+eco-mlir	HofLetClosureForwardTest	G1		
+eco-mlir	HofPipeLambdaTest	G1		
+eco-mlir	HofSinkGuardTest	G1		
+eco-mlir	JsonDecodeScalarResult	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+eco-mlir	KernelPapCalleeTest	G2		
+eco-mlir	KernelSequenceTest	G2		
+eco-mlir	KernelValueCanonicalTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+eco-mlir	KnownCtorCaseFoldTest	G1		
+eco-mlir	ListAppendKindTest	G2		
+eco-mlir	ListConsIntrinsicTest	G1		
+eco-mlir	ListTemplateCalleeTest	G2		
+eco-mlir	PapCopyStampTest	G1		
+eco-mlir	StageHintLoopTest	G1		
+eco-mlir	StageHintOverApplyTest	G1		
+eco-mlir	StringCaseTwoAltTest	G2		
+eco-mlir	StringEqOpTest	G2		
+eco-mlir	StringEscapeSingleQuoteTest	G1		
+eco-mlir	StringRopeLeavesTest	G2		
+eco-mlir	StringSpanSliceReverseTest	G2		
+eco-mlir	StringTemplateGcTest	G2		
+eco-mlir	StringTemplateTiersTest	G2		
+eco-system	ArgsTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	DomDeepTest	out	not compiled: R2 class "eco/system+time+virtual-dom [json-implicit]" uses packages beyond elm/core	
+eco-system	DomDifferentialTest	out	not compiled: R2 class "eco/system+html+json+time+virtual-dom" uses packages beyond elm/core	
+eco-system	DomGoldenTest	out	not compiled: R2 class "eco/system+html+json+time+virtual-dom" uses packages beyond elm/core	
+eco-system	DomLayoutTest	out	not compiled: R2 class "eco/system+html+json+time+virtual-dom" uses packages beyond elm/core	
+eco-system	DynamicCodegenTest	out	not compiled: R2 class "eco/experimental+eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	DynamicEqualityTest	out	not compiled: R2 class "eco/experimental+eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	DynamicInspectTest	out	not compiled: R2 class "eco/experimental+eco/system+json+time" uses packages beyond elm/core	
+eco-system	DynamicJsonEqualityTest	out	not compiled: R2 class "eco/experimental+eco/system+json+time" uses packages beyond elm/core	
+eco-system	DynamicRawPrimitiveTest	out	not compiled: R2 class "eco/experimental+eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	DynamicRoundTripTest	out	not compiled: R2 class "eco/experimental+eco/system+json+time" uses packages beyond elm/core	
+eco-system	DynamicWitnessCmdErrorTest	out	COMPILE-ERROR test (nothing runs)	
+eco-system	DynamicWitnessFunctionErrorTest	out	COMPILE-ERROR test (nothing runs)	
+eco-system	DynamicWitnessVarErrorTest	out	COMPILE-ERROR test (nothing runs)	
+eco-system	EnvVarsTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	EnvironmentStartTimeTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ExitWithCodeTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileCopyMoveTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileDirectoryTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileHandleStaleTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileHandleTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileLinksTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileMetadataTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileReadWriteTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileRemoveTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileSpecialFilesTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileSpecialPathsTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileStreamFailureTest	out	not compiled: R2 class "eco/system+bytes+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileStreamTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileWatchMoveOutTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileWatchNewTreeTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileWatchRecursiveTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileWatchRenameDirTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileWatchTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FileWriteOptionsTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FlatArrayTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	FlateNativeTest	out	not compiled: R2 class "eco/system+bytes+time+folkertdev/elm-flate [json-implicit]" uses packages beyond elm/core	
+eco-system	HarnessExitNonZeroTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HarnessExitZeroTest	G2		
+eco-system	HarnessFdOutputTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HarnessStdinDevNullTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HarnessStdinTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HarnessTestPortTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashBytesTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashConsTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashDeepTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashIdentityGenericTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashIdentityTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashTypedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashValueCallbackTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashedDictTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashedHttpMetadataTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+eco-system	HashedIdentityGenericTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashedIdentityTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashedParityTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashedRawPrimitiveTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashedSetTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashedSpineTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashedViewTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HashedWorkerTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HelloStdoutTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpMethodOptionsTest	out	not compiled: R2 class "eco/system+http+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerCloseTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerConnectTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerEndpointTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerExpectHttp10Test	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerHostStrictTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerHostTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerHtmlTest	out	not compiled: R2 class "eco/system+html+http+time+url+virtual-dom [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerHttp2AuthorityTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerHttp2CloseTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerHttp2ConcurrencyTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerHttp2LimitsTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerHttp2Test	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerJsonTest	out	not compiled: R2 class "eco/system+bytes+http+json+time+url" uses packages beyond elm/core	
+eco-system	HttpServerKeepAliveTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerLimitsTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerMethodsTest	out	not compiled: R2 class "eco/system+http+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerNotFoundTest	out	not compiled: R2 class "eco/system+http+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerOneXxTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerPipelineTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerRequestTest	out	not compiled: R2 class "eco/system+http+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerSmugglingTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerStartErrorTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerTimeoutTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerTlsTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerUnknownUpgradeTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerUpgradeDeclinedTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpServerWebSocketTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStream404BodyTest	out	not compiled: R2 class "eco/system+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStream404Test	out	not compiled: R2 class "eco/system+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStreamBadUrlTest	out	not compiled: R2 class "eco/system+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStreamDownloadTest	out	not compiled: R2 class "eco/system+bytes+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStreamDripTest	out	not compiled: R2 class "eco/system+bytes+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStreamEmptyLocationTest	out	not compiled: R2 class "eco/system+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStreamFallbackBodyTest	out	not compiled: R2 class "eco/system+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStreamHeadStreamBodyTest	out	not compiled: R2 class "eco/system+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStreamHeadersTest	out	not compiled: R2 class "eco/system+http+json+time" uses packages beyond elm/core	
+eco-system	HttpStreamKillTest	out	not compiled: R2 class "eco/system+bytes+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStreamMethodValidationTest	out	not compiled: R2 class "eco/system+bytes+http+json+time" uses packages beyond elm/core	
+eco-system	HttpStreamProxyTest	out	not compiled: R2 class "eco/system+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStreamRedirectTest	out	not compiled: R2 class "eco/system+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStreamTaskTest	out	not compiled: R2 class "eco/system+bytes+http+json+time" uses packages beyond elm/core	
+eco-system	HttpStreamTimeoutTest	out	not compiled: R2 class "eco/system+bytes+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStreamTruncatedTest	out	not compiled: R2 class "eco/system+bytes+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStreamUploadConsumedTest	out	not compiled: R2 class "eco/system+bytes+http+json+time" uses packages beyond elm/core	
+eco-system	HttpStreamUploadErrorTest	out	not compiled: R2 class "eco/system+bytes+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	HttpStreamUploadTest	out	not compiled: R2 class "eco/system+bytes+http+json+time" uses packages beyond elm/core	
+eco-system	HttpsServerWebSocketTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	InternedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	JsArrayEditTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	JsonAutoEqualityTest	out	not compiled: R2 class "eco/experimental+eco/system+json+time" uses packages beyond elm/core	
+eco-system	JsonAutoRoundTripTest	out	not compiled: R2 class "eco/experimental+eco/system+bytes+json+time" uses packages beyond elm/core	
+eco-system	KvCollisionTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	KvRandomizedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LargeBytesChurnTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LargeBytesHoldChurnTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveDetachedChildTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveDetachedRunDurationTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveHttpCancelQueuedTest	out	not compiled: R2 class "eco/system+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveHttpCancelSameBatchTest	out	not compiled: R2 class "eco/system+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveHttpCancelTest	out	not compiled: R2 class "eco/system+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveHttpKillTest	out	not compiled: R2 class "eco/system+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveHttpServerCloseUnansweredTest	out	not compiled: R2 class "eco/system+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveHttpServerOnRequestTest	out	not compiled: R2 class "eco/system+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveHttpServerUnansweredTest	out	not compiled: R2 class "eco/system+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveHttpServerUnsubscribedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveHttpTrackerReuseTest	out	not compiled: R2 class "eco/system+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveHttpUpgradeGoneTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveHttpUpgradeLateTest	out	not compiled: R2 class "eco/system+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveHttpUpgradeTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveListenerAcceptKilledTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveListenerAcceptTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveListenerHeldTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveListenerSubscribedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveListenerUnsubscribedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveResizeOnlyTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveSignalOnlyTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveSleepKilledTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveSpawnedChildTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveStreamCancelTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveStreamReadKilledDataTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveStreamReadKilledTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveTimeEveryDropTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveUdpOnMessageTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	LiveUdpUnsubscribedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	MsgFloatTimeSubMapTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	OnEmptyEventLoopJobQueueTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	OnEmptyEventLoopLateTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	OnEmptyEventLoopLogTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	OnEmptyEventLoopRearmBusyTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	OnEmptyEventLoopRearmUnsubscribedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	OnEmptyEventLoopResubscribeTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	OnEmptyEventLoopSleepTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	OnEmptyEventLoopTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	OnEmptyEventLoopTwoSubsTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	PackageLinksTest	G2		
+eco-system	PlatformArchTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	PortDynamicEchoTest	out	not compiled: R2 class "eco/experimental" uses packages beyond elm/core	
+eco-system	ProcessKillExitedRunTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ProcessKillTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ProcessRunConcurrentTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ProcessRunDurationTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ProcessRunEchoTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ProcessRunEmptyArgTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ProcessRunEnvCwdTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ProcessRunExitCodeTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ProcessRunHugeDurationTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ProcessRunInitErrorTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ProcessRunLargeOutputTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ProcessRunMaxBytesTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ProcessSpawnExternalTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	ProcessSpawnIntegratedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SeqDictChurnTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SeqDictCollisionTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SeqDictCompactionTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SeqDictEqualityTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SeqDictHashOnceTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SeqDictKeyKindsTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SeqDictMapTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SeqDictOrderTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SeqDictRandomizedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SeqDictReprKeysTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SeqDictSemanticsTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SeqDictShapeTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SeqSetTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SetExitCodeTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SignalInterruptTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SimpleProgramFailExitTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SimpleProgramFreeMsgTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SimpleProgramSucceedExitTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketCloseListenerTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketLookupTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketSmokeTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTcpAcceptTaskTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTcpBothTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTcpCloseTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTcpConnectToHostTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTcpEchoTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTcpHeldTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTcpInUseTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTcpIpv6Test	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTcpKillAcceptTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTcpOptionsTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTcpRefusedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTcpResetTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTcpTimeoutTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTlsAlpnEmptyTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTlsAlpnTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTlsBulkTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTlsEchoTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTlsInfoTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTlsResetTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTlsTimeoutTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTlsTrustedCorruptBlockTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTlsTrustedEmptyTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketTlsVerifyTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketUdpBothTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketUdpBroadcastTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketUdpCloseTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketUdpEchoTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketUdpIpv6Test	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketUdpLargeTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketUdpMulticastTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketUdpReceiveTaskTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketUnixPathErrorsTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketUnixPeerCredentialsTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SocketUnixTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StderrTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StdinEchoTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StdioCloseTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamBackpressureTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamCancelReadableTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamCancelWritableTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamCloseThenReadTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamCodecGzipMultiMemberTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamCodecGzipTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamCodecTextTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamFromListTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamIdentityRoundTripTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamIntNoBoxTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamPipeErrorTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamPipeStdioTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamPipeThroughTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamPipeToTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamReadLineTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamReadUntilClosedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamTransformCancelTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamTransformCapacityTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamTransformCloseTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamTransformCustomTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamTransformTypesTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	StreamWriteAfterCloseTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SystemEmptyLoopIntMsgTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SystemEnvironmentStdioSharedTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SystemEnvironmentTaskTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SystemEnvironmentWorkerTest	out	not compiled: R2 class "eco/system+bytes+http+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SystemExitTaskAfterWriteTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SystemExitTaskCodeTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	SystemProgramTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	TerminalOnResizeTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	TerminalTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	UdpBindNoReactorTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	UnhandledTaskFailWarnsTest	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core	
+eco-system	Utf8StrictTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketCloseChurnTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketCloseOrderTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketCloseTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketCloseTimeoutTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketDeflateBombTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketDeflateMatrixTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketDeflateStreamedTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketDeflateTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketEarlyFrameTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketEchoTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketExitTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketFragmentsTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketFramingErrorsTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketHandshakeClientTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketHandshakeServerTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketHeartbeatTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketHttp2ClientTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketHttp2ManyTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketHttp2ServerTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketHttp2StreamedTest	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketLateOnCloseRetiredTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketSendStreamInterleaveTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketSmokeTest	out	not compiled: R2 class "eco/system+bytes+http+time+url [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketStreamedCancelTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketStreamedMemoryTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketStreamedTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketStreamedUtf8Test	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketSubscriptionTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketTlsTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketUrlTest	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+eco-system	WebSocketUtf8Test	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core	
+elm	AccessorFunctionFieldInListTest	G1		
+elm	AccessorFunctionFieldTailCallTest	G1		
+elm	AccessorPlaceholderAccessorOfAFunctionFieldPassedInTailCallsTest	G1		
+elm	AccessorToLocalFuncTest	G1		
+elm	AccessorVariableTest	G1		
+elm	AddTest	G1		
+elm	AliasForwardTest	G1		
+elm	AnnotatedLetRecFnResultTest	G1		
+elm	AnonymousFunctionTest	G1		
+elm	AppendTypeSplitTest	G1		
+elm	AstralCharCasePatternTest	G1		
+elm	AstralCharLiteralTest	G1		
+elm	BitwiseAndTest	G1		
+elm	BitwiseComplementTest	G1		
+elm	BitwiseIdentityTest	G1		
+elm	BitwiseOrTest	G1		
+elm	BitwiseShiftLeftTest	G1		
+elm	BitwiseShiftRightTest	G1		
+elm	BitwiseShiftRightZfTest	G1		
+elm	BitwiseXorTest	G1		
+elm	BoolAndTest	G1		
+elm	BoolNotTest	G1		
+elm	BoolOrTest	G1		
+elm	BoolShortCircuitParserIdiomTest	G1		
+elm	BoolShortCircuitTest	G1		
+elm	BoolTrueFalseTest	G1		
+elm	BoolXorTest	G1		
+elm	CapturedStagedFuncCallTest	G1		
+elm	CaseAsPatternTest	G1		
+elm	CaseBoolTest	G1		
+elm	CaseCharManyBranchTest	G1		
+elm	CaseCharTest	G1		
+elm	CaseCtorArgPatternTest	G1		
+elm	CaseCustomType4Test	G1		
+elm	CaseCustomType4WildcardTest	G1		
+elm	CaseCustomTypeTest	G1		
+elm	CaseDeepNestTest	G1		
+elm	CaseDeeplyNestedTest	G1		
+elm	CaseDefaultTest	G1		
+elm	CaseFanOutShadowTest	G1		
+elm	CaseGuardLikeTest	G1		
+elm	CaseInLambdaTest	G1		
+elm	CaseInLetTest	G1		
+elm	CaseIntTest	G1		
+elm	CaseListConsTest	G1		
+elm	CaseListTest	G1		
+elm	CaseListThreeWayTest	G1		
+elm	CaseManyBranchesTest	G1		
+elm	CaseMaybePairTest	G1		
+elm	CaseMaybeTest	G1		
+elm	CaseMixedPatternTest	G1		
+elm	CaseMultiFieldExtractTest	G1		
+elm	CaseNestedCtorTest	G1		
+elm	CaseNestedRecordAccessTest	G1		
+elm	CaseNestedTest	G1		
+elm	CaseOrderTest	G1		
+elm	CaseResultTest	G1		
+elm	CaseReturnFunctionTest	G1		
+elm	CaseReturningLambdaTest	G1		
+elm	CaseSharedBranchTest	G1		
+elm	CaseSingleCtorBoolMultiTypeTest	G1		
+elm	CaseSingleCtorBoolTest	G1		
+elm	CaseStringEmptyPatternTest	G1		
+elm	CaseStringEscapeTest	G1		
+elm	CaseStringManyBranchTest	G1		
+elm	CaseStringTest	G1		
+elm	CaseTreeTest	G1		
+elm	CaseTripleTest	G1		
+elm	CaseTupleLiteralTest	G1		
+elm	CaseTupleTest	G1		
+elm	CaseUnicodeCharTest	G1		
+elm	CeilingToIntTest	G1		
+elm	CharAstralArrayTest	G1		
+elm	CharAstralClosureCaptureTest	G1		
+elm	CharAstralCodeTest	G1		
+elm	CharAstralCustomFieldTest	G1		
+elm	CharAstralDebugLogTest	G1		
+elm	CharAstralListHeadTest	G1		
+elm	CharAstralRecordFieldTest	G1		
+elm	CharAstralTupleTest	G1		
+elm	CharCaptureEscapedTailDefTest	G1		
+elm	CharCasePredicateTest	G1		
+elm	CharFromCodeTest	G1		
+elm	CharGetCharWidthTest	G1		
+elm	CharIsAlphaTest	G1		
+elm	CharIsDigitTest	G1		
+elm	CharToCodeFoldStringTest	G1		
+elm	CharToCodeFromStringTest	G1		
+elm	CharToCodeTest	G1		
+elm	CharToCodeThroughFunctionTest	G1		
+elm	CharToLowerTest	G1		
+elm	CharToUpperTest	G1		
+elm	CharUnicodeTest	G1		
+elm	ClosureCapture01Test	G1		
+elm	ClosureCapture02Test	G1		
+elm	ClosureCapture03Test	G1		
+elm	ClosureCapture04Test	G1		
+elm	ClosureCapture05Test	G1		
+elm	ClosureCapture06Test	G1		
+elm	ClosureCaptureBoolTest	G1		
+elm	ClosureCaptureRecordTest	G1		
+elm	ClosureCaptureTupleTest	G1		
+elm	ClosureDifferentClosuresPerIfBranchInsideACaseTest	G1		
+elm	CmdBatchOrderTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	CombinatorBComposeTest	G1		
+elm	CombinatorBSumMapTest	G1		
+elm	CombinatorCConsTest	G1		
+elm	CombinatorCFlipTest	G1		
+elm	CombinatorIIdentityTest	G1		
+elm	CombinatorListStringTest	G1		
+elm	CombinatorPLengthsTest	G1		
+elm	CombinatorRefIdentityBugTest	G1		
+elm	CombinatorSFeedTest	G1		
+elm	CombinatorSPalindromeTest	G1		
+elm	CombinatorSpCombineTest	G1		
+elm	CombinatorSpMulTest	G1		
+elm	CombinatorStdlibTCombinatorPipeListIntoComposedOpsTest	G1		
+elm	CombinatorTPipeTest	G1		
+elm	CombinatorTThrushTest	G1		
+elm	CombinatorTest	G1		
+elm	CombinatorWConcatTest	G1		
+elm	CombinatorWDupTest	G1		
+elm	ComparableMinMaxTest	G1		
+elm	CompareCharCaptureTest	G1		
+elm	CompareCharTest	G1		
+elm	CompareCustomWithEmptyListFieldTest	G1		
+elm	CompareEmptyListTest	G1		
+elm	CompareEmptyStringTest	G1		
+elm	CompareFloatCaptureTest	G1		
+elm	CompareFloatTest	G1		
+elm	CompareIntCaptureTest	G1		
+elm	CompareIntTest	G1		
+elm	CompareNestedEmptyListTest	G1		
+elm	CompareRecordWithEmptyListFieldTest	G1		
+elm	CompareStringTest	G1		
+elm	CompareTupleWithEmptyListNestedTest	G1		
+elm	CompareTupleWithEmptyListTest	G1		
+elm	CompareTupleWithEmptyStringTest	G1		
+elm	CompositionTest	G1		
+elm	ContainerCompareCharTest	G1		
+elm	ContainerCompareIntTest	G1		
+elm	ContainerEqualityCharTest	G1		
+elm	ContainerEqualityCustomFloatTest	G1		
+elm	ContainerEqualityFloatTest	G1		
+elm	ContainerEqualityIntTest	G1		
+elm	ContainerEqualityRecordFloatTest	G1		
+elm	ContainerEqualityStringTest	G1		
+elm	ControlFlowBooleanWithNotTest	G1		
+elm	CovEtaDebugLogTest	G1		
+elm	CovForeignTypesTest	G1		
+elm	CovLambdaBoundaryCaseBoundaryInARecursiveValueTest	G1		
+elm	CovLambdaBoundaryCaseBoundaryUnderAFunctionAliasTest	G1		
+elm	CovLambdaSetFunctionsDestructuredFromTuplesAndRecordsTest	G1		
+elm	CovLambdaSetFunctionsInRecordsTuplesAndMaybeTest	G1		
+elm	CovPatternSplitTupleAndConstructorParametersMatchedByCaseTest	G1		
+elm	CovPortIncomingArrayTest	G1		
+elm	CovPortIncomingJSONValueTest	G1		
+elm	CovPortIncomingTripleTest	G1		
+elm	CovPortIncomingUnitTest	G1		
+elm	CovPortOutgoingJSONValueTest	G1		
+elm	CovPortOutgoingUnitTest	G1		
+elm	CovTailRecPairParameterPassedUnchangedLetBoundAndRebuiltTest	G1		
+elm	CovTailRecPairParametersSwappedAndALoopReturningALambdaTest	G1		
+elm	CovTailRecSplitATripleParameterTest	G1		
+elm	CustomTypeBasicTest	G1		
+elm	CustomTypeFuncFieldTest	G1		
+elm	CustomTypeMultiFieldTest	G1		
+elm	CustomTypeNestedTest	G1		
+elm	CustomTypePatternTest	G1		
+elm	DebugLogLambdaBoundaryTest	G1		
+elm	DebugLogNoDropTest	G1		
+elm	DebugLogOrderingTest	G1		
+elm	DebugLogPartialInTwoFunctionsTest	G1		
+elm	DebugLogRecordTupleFieldTest	G1		
+elm	DebugNumberAtFloatTest	G1		
+elm	DebugToStringAsValueTest	G1		
+elm	DebugValueContextTest	G1		
+elm	DecisionTreeAdvancedDeepNestingWithFallbackTest	G1		
+elm	DeepNestStressTest	G1		
+elm	DestructCaptureTest	G1		
+elm	DictDiffFoldlStringKeysTest	G1		
+elm	DictMapStagedCaptureTest	G1		
+elm	DictTupleListKeyTest	G1		
+elm	EdgeCaseAllDestructPatternsTest	G1		
+elm	EitherTypeTest	G1		
+elm	EmbeddedConstantsInListTest	G1		
+elm	EmbeddedEmptyStringCaptureTest	G1		
+elm	EmbeddedMixedConstantsTest	G1		
+elm	EmbeddedNilCaptureTest	G1		
+elm	EmbeddedNilFoldTest	G1		
+elm	EmbeddedNilInCustomTypeTest	G1		
+elm	EmbeddedNilRecursiveTest	G1		
+elm	EmbeddedNothingAndThenTest	G1		
+elm	EmbeddedNothingCallbackTest	G1		
+elm	EmbeddedNothingCaptureTest	G1		
+elm	EmbeddedNothingInCustomTypeTest	G1		
+elm	EmbeddedNothingInRecordTest	G1		
+elm	EmbeddedNothingInTupleTest	G1		
+elm	EmbeddedNothingMapTest	G1		
+elm	EmbeddedNothingPolymorphicTest	G1		
+elm	EmbeddedNothingRecursiveTest	G1		
+elm	EmbeddedResultErrOkTest	G1		
+elm	EmbeddedReturnEmptyStringTest	G1		
+elm	EmbeddedReturnNilTest	G1		
+elm	EmbeddedReturnNothingTest	G1		
+elm	EmbeddedUnitCaptureTest	G1		
+elm	EntryAuxWithMain	G1		
+elm	EntryMainOfRootModuleTest	G1		
+elm	EqBoxedFastPathTest	G1		
+elm	EqualityBoolCaseTest	G1		
+elm	EqualityBoolContainerTest	G1		
+elm	EqualityBoolIfTest	G1		
+elm	EqualityBoolListMemberTest	G1		
+elm	EqualityBoolMaybeTest	G1		
+elm	EqualityBoolPapTest	G1		
+elm	EqualityBoolRecordTest	G1		
+elm	EqualityBoolTest	G1		
+elm	EqualityBoolVarTest	G1		
+elm	EqualityFloatViaSetTest	G1		
+elm	EqualityOtherConstantsTest	G1		
+elm	EqualityStringChainCaseTest	G1		
+elm	EqualityTest	G1		
+elm	EraseWrapperBasicTest	G1		
+elm	EraseWrapperDebugTest	G1		
+elm	EraseWrapperFloatTest	G1		
+elm	EraseWrapperFunctionTest	G1		
+elm	EraseWrapperModelTest	G2		
+elm	EraseWrapperMoveOnlyTest	G1		
+elm	EraseWrapperNullableDebugTest	G1		
+elm	EraseWrapperPolyTest	G1		
+elm	EraseWrapperRecursiveTest	G1		
+elm	EraseWrapperSetDictTest	G1		
+elm	ErasedListSpecializationTest	G1		
+elm	EscapeCustomCaseScrutineeTest	G1		
+elm	EscapeTopLevelTupleTest	G1		
+elm	EtaExpandLogOrderTest	G1		
+elm	EtaExpandSeventeenArgumentAliasTest	G1		
+elm	EtaExpandStateFunctionSequenceTest	G1		
+elm	EtaExpandStateTest	G1		
+elm	FlagsRecordTest	G2		
+elm	FlipFunctionTest	G1		
+elm	FloatAbsTest	G1		
+elm	FloatAddTest	G1		
+elm	FloatCeilingTest	G1		
+elm	FloatCompareTest	G1		
+elm	FloatDivTest	G1		
+elm	FloatFloorTest	G1		
+elm	FloatInfinityTest	G1		
+elm	FloatMathAcosTest	G1		
+elm	FloatMathAsinTest	G1		
+elm	FloatMathAtan2Test	G1		
+elm	FloatMathAtanTest	G1		
+elm	FloatMathBasicsETest	G1		
+elm	FloatMathFloatLessThanTest	G1		
+elm	FloatMathIsNaNTest	G1		
+elm	FloatMathSin2PlusCos21Test	G1		
+elm	FloatMathTanTest	G1		
+elm	FloatMinMaxTest	G1		
+elm	FloatMulTest	G1		
+elm	FloatNaNTest	G1		
+elm	FloatNegateTest	G1		
+elm	FloatNegativeZeroTest	G1		
+elm	FloatPowTest	G1		
+elm	FloatRoundTest	G1		
+elm	FloatSqrtTest	G1		
+elm	FloatSubTest	G1		
+elm	FloatTruncateTest	G1		
+elm	FloorToIntTest	G1		
+elm	FunctionAccumulatorFunctionLookupTest	G1		
+elm	FunctionBasicTest	G1		
+elm	FunctionChainedPartialApplicationTest	G1		
+elm	FunctionCompappendWithStringTest	G1		
+elm	FunctionMultiArgTest	G1		
+elm	FunctionUnannotatedCompappendTest	G1		
+elm	FunctionValueChoiceTest	G1		
+elm	FunctionValuesChosenByIfCaseAndTupleTest	G1		
+elm	HOParamApplyTwoTest	G1		
+elm	HelloTest	G1		
+elm	HeteroClosureIntFloatTest	G1		
+elm	HigherOrderFilterLikeFunctionTest	G1		
+elm	HigherOrderFunctionChosenByIfTest	G1		
+elm	HigherOrderFunctionFactoryTest	G1		
+elm	HigherOrderReturnLambdaBasedOnConditionTest	G1		
+elm	HigherOrderTest	G1		
+elm	HigherOrderTripleNestedFunctionTest	G1		
+elm	HoleyAliasTwoParamsTest	G1		
+elm	ImportResolutionQualifiedImportedFunctionTest	G1		
+elm	IndirectCallFloatTest	G1		
+elm	InlineDupLetNamesTest	G1		
+elm	IntAbsTest	G1		
+elm	IntAddTest	G1		
+elm	IntCompareTest	G1		
+elm	IntDivByZeroTest	G1		
+elm	IntDivTest	G1		
+elm	IntMinMaxTest	G1		
+elm	IntModByTest	G1		
+elm	IntMulTest	G1		
+elm	IntNegateTest	G1		
+elm	IntPowNegativeExponentTest	G1		
+elm	IntPowTest	G1		
+elm	IntRemainderByTest	G1		
+elm	IntSubTest	G1		
+elm	JoinpointABI23Majority3FlatTest	G1		
+elm	JsonEncodeBigStringTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm	KernelCallOverAppliedTest	G1		
+elm	KnownCtorCaseTest	G1		
+elm	LambdaBoundaryCaptureTest	G1		
+elm	LambdaCaseBoundaryTest	G1		
+elm	LambdaLetBoundaryTest	G1		
+elm	LambdaPatternArgTest	G1		
+elm	LargeDispatchCaseTest	G1		
+elm	LetBasicTest	G1		
+elm	LetBoundLambdaCallTest	G1		
+elm	LetBoundaryShareTest	G1		
+elm	LetDestructAliasTest	G1		
+elm	LetDestructFuncTupleTest	G1		
+elm	LetDestructNestedSingleConstructorNumberTest	G1		
+elm	LetDestructRecordTest	G1		
+elm	LetDestructTupleNestedTest	G1		
+elm	LetDestructuringTest	G1		
+elm	LetMultiFuncTest	G1		
+elm	LetMultipleTest	G1		
+elm	LetMutualRecursionBetweenLocalsTest	G1		
+elm	LetNestedTest	G1		
+elm	LetNumberAndThenTest	G1		
+elm	LetNumberApplyToTest	G1		
+elm	LetNumberArrayMapTest	G1		
+elm	LetNumberAsPatternTest	G1		
+elm	LetNumberBoxedSilentMiscompileTest	G1		
+elm	LetNumberCaseLetTest	G1		
+elm	LetNumberCaseTuple3Test	G1		
+elm	LetNumberClosureInRecordTest	G1		
+elm	LetNumberContainerDualTest	G1		
+elm	LetNumberCustomTriple3Test	G1		
+elm	LetNumberCustomTypeTest	G1		
+elm	LetNumberDeepNestRecordTest	G1		
+elm	LetNumberDestructureTest	G1		
+elm	LetNumberDualUseTest	G1		
+elm	LetNumberFloatArithCrashTest	G1		
+elm	LetNumberFoldrTest	G1		
+elm	LetNumberFracRecordTest	G1		
+elm	LetNumberIfBranchTest	G1		
+elm	LetNumberIndirectCaptureTest	G1		
+elm	LetNumberIndirectDualTest	G1		
+elm	LetNumberIndirectFoldlTest	G1		
+elm	LetNumberIndirectIdentityTest	G1		
+elm	LetNumberIndirectTopFnTest	G1		
+elm	LetNumberLetInLambdaTest	G1		
+elm	LetNumberListCaseTest	G1		
+elm	LetNumberListConsHeadTest	G1		
+elm	LetNumberListFixedTest	G1		
+elm	LetNumberListOfClosuresTest	G1		
+elm	LetNumberListOfMaybeTest	G1		
+elm	LetNumberListOfRecordsTest	G1		
+elm	LetNumberLogBaseTest	G1		
+elm	LetNumberMap2Test	G1		
+elm	LetNumberMaybeCaseDirectTest	G1		
+elm	LetNumberMaybeChainTest	G1		
+elm	LetNumberMixedTupleSlotTest	G1		
+elm	LetNumberMulFnTest	G1		
+elm	LetNumberNegateTest	G1		
+elm	LetNumberNestedCustomTest	G1		
+elm	LetNumberNestedLetTest	G1		
+elm	LetNumberNestedTupleTest	G1		
+elm	LetNumberRecordDestructureTest	G1		
+elm	LetNumberRecordMultiFieldTest	G1		
+elm	LetNumberRecordToFnTest	G1		
+elm	LetNumberResultMapTest	G1		
+elm	LetNumberScaleFnTest	G1		
+elm	LetNumberSumMapTest	G1		
+elm	LetNumberTupleBothTest	G1		
+elm	LetNumberTupleRecordNestTest	G1		
+elm	LetNumberTupleSecondTest	G1		
+elm	LetNumberTupleToFnTest	G1		
+elm	LetNumberUnionBranchTest	G1		
+elm	LetNumberWildcardSlotTest	G1		
+elm	LetRecClosureTest	G1		
+elm	LetRecMultiArgTest	G1		
+elm	LetSeparatedStagingTest	G1		
+elm	LetValueSpecializedAtTwoTypesTest	G1		
+elm	ListAnyBoolTest	G1		
+elm	ListCompoundElementsTest	G1		
+elm	ListConcatTest	G1		
+elm	ListConsTest	G1		
+elm	ListEmptyTest	G1		
+elm	ListFilterTest	G1		
+elm	ListFoldlTest	G1		
+elm	ListFoldrTest	G1		
+elm	ListHeadTailTest	G1		
+elm	ListIndexedMapTest	G1		
+elm	ListLengthTest	G1		
+elm	ListLiteralTest	G1		
+elm	ListMap2FloatSumTest	G1		
+elm	ListMap2FloatTest	G1		
+elm	ListMap3FloatTripleSumTest	G1		
+elm	ListMap4FloatAggregateTest	G1		
+elm	ListMap5FloatAggregateTest	G1		
+elm	ListMapBoolTest	G1		
+elm	ListMapTemplateCalleeMemberTest	G1		
+elm	ListMapTemplateCapturedDebugTest	G1		
+elm	ListMapTemplateCtorTest	G1		
+elm	ListMapTemplateLaunderedDebugTest	G1		
+elm	ListMapTemplateLongTest	G1		
+elm	ListMapTemplateMemberTaintTest	G1		
+elm	ListMapTemplateOrderTest	G1		
+elm	ListMapTemplateTwoLevelTaintTest	G1		
+elm	ListMapTest	G1		
+elm	ListMapTypeMismatchTest	G1		
+elm	ListRebuildKindPreservationTest	G1		
+elm	ListReverseTest	G1		
+elm	ListSortByFloatIdentityTest	G1		
+elm	ListSortByKindPreservationTest	G1		
+elm	ListSortWithFloatCompareTest	G1		
+elm	ListSortWithKindPreservationTest	G1		
+elm	ListTakeDropTest	G1		
+elm	LocalMultiNonTailRecTest	G1		
+elm	LocalRecCaptureBoolTest	G1		
+elm	LocalRecCaptureKindsTest	G1		
+elm	LocalRecCaptureSplitParamTest	G1		
+elm	LocalTailRecSimpleTest	G1		
+elm	LssGapBodyTieAnnoAB	G1		
+elm	LssGapCtorAsValue	G1		
+elm	LssGapCtorInList	G1		
+elm	LssGapCtorScale	G1		
+elm	LssGapCustomTypeFn	G1		
+elm	LssGapNoDecls	G1		
+elm	LssGapRecordFnNoAlias	G1		
+elm	LssGapTupleFn	G1		
+elm	MaybeAndThenTest	G1		
+elm	MaybeJustTest	G1		
+elm	MaybeMapFloatToBoolTest	G1		
+elm	MaybeMapIntToBoolTest	G1		
+elm	MaybeMapStringToBoolTest	G1		
+elm	MaybeMapTest	G1		
+elm	MaybeMapToStringTest	G1		
+elm	MaybeMapToUnitTest	G1		
+elm	MaybeMapTypeMismatchTest	G1		
+elm	MaybeNothingTest	G1		
+elm	MaybePatternMatchTest	G1		
+elm	MaybeWithDefaultTest	G1		
+elm	MultiLocalTailRecTest	G1		
+elm	MutualLetRecClosuresTest	G1		
+elm	MutualLetRecIntAfterSiblingCaptureTest	G1		
+elm	MutualLetRecManyCapturesTest	G1		
+elm	MutualLetRecNestedTest	G1		
+elm	MutualRecursionTest	G1		
+elm	MutualRecursionThreeWayTest	G1		
+elm	NestedCaseReturnTest	G1		
+elm	NonAsciiIdentifierTest	G1		
+elm	NonEntryMainAux	G1		
+elm	NonEntryMainEvaluatedOnceTest	G1		
+elm	NonZeroArityRecursionTest	G1		
+elm	NotEqualBoolCaseTest	G1		
+elm	NotEqualBoolIfTest	G1		
+elm	NotEqualBoolListMemberTest	G1		
+elm	NotEqualBoolMaybeTest	G1		
+elm	NotEqualBoolPapTest	G1		
+elm	NotEqualBoolRecordTest	G1		
+elm	NotEqualBoolTest	G1		
+elm	NotEqualBoolVarTest	G1		
+elm	NullableChainClosureTest	G1		
+elm	NullableMaybeFlowTest	G1		
+elm	NullableMaybeKernelTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm	NullableMaybeMeetsTest	G1		
+elm	NullableMaybePayloadsTest	G1		
+elm	NullableMaybePolymorphicTest	G1		
+elm	NullableMaybePortTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	NullableMaybeRecursiveTest	G1		
+elm	NullableMaybeTypeVarTest	G1		
+elm	NullableSpareWordTest	G1		
+elm	NullableUserTypeTest	G1		
+elm	NumberDestructFieldTest	G1		
+elm	NumberGenericAppCustom	G1		
+elm	NumberGenericAppList	G1		
+elm	NumberGenericAppMaybe	G1		
+elm	NumberGenericAppTuple	G1		
+elm	OrderingEmptyListPapTest	G1		
+elm	OrderingEmptyListTest	G1		
+elm	OrderingEmptyStringPapTest	G1		
+elm	OrderingEmptyStringTest	G1		
+elm	OrderingMixedCaptureTest	G1		
+elm	OrderingTupleWithEmptyListTest	G1		
+elm	OrderingTupleWithEmptyStringTest	G1		
+elm	OutgoingPortTuple3Test	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerOutgoingPort	
+elm	PapEtaCtorProbe	G1		
+elm	PartialAppCaptureTypesTest	G1		
+elm	PartialAppChainTest	G1		
+elm	PartialApplicationTest	G1		
+elm	PhantomTypeVarTest	G1		
+elm	PipelineTest	G1		
+elm	PolyApplyLambdaTest	G1		
+elm	PolyChainCallTest	G1		
+elm	PolyChainDictLikeInsertChained5TimesWithTupleKeysConcreteCallerTest	G1		
+elm	PolyChainFoldlLikeCalled8TimesOverTupleKeyedStructureTest	G1		
+elm	PolyEscapePolymorphicFunctionExtractedFromTupleTest	G1		
+elm	PolyEscapeRecordTest	G1		
+elm	PolyLetConstTest	G1		
+elm	PolyLetTailRecTwoTypesTest	G1		
+elm	PolySpecializeRecursiveTest	G1		
+elm	PolyStepLoopFloatResultTest	G1		
+elm	PolyStepLoopFoldMIntTest	G1		
+elm	PolyTailRecReverseTest	G1		
+elm	PortAliasEchoTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEchoArrayStringTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEchoBoolTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEchoDagTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEchoFloatTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEchoIntTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEchoJsonValueTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm	PortEchoListIntTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEchoMaybeIntTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEchoNestedTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEchoStringTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEchoTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEchoTuple2Test	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEchoTuple3Test	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEchoUnitTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort	
+elm	PortEncodingDecodeFloatTest	G1		
+elm	PortEncodingDecodeListIntTest	G1		
+elm	PortEncodingDecodeMaybeIntTest	G1		
+elm	PortEncodingDecodeTuple2Test	G1		
+elm	PortEncodingEncodeBoolTest	G1		
+elm	PortEncodingEncodeFloatTest	G1		
+elm	PortEncodingEncodeMaybeRecordTest	G1		
+elm	PortEncodingEncodeTuple2Test	G1		
+elm	PortEncodingPortWithArrayTest	G1		
+elm	PureMutualRecursiveValueTest	G1		
+elm	PureRecursiveValueThunkTest	G1		
+elm	RecordAccessTest	G1		
+elm	RecordAccessorFunctionCaseTest	G1		
+elm	RecordAccessorFunctionTest	G1		
+elm	RecordChainedUpdateTest	G1		
+elm	RecordChainedUpdatesTest	G1		
+elm	RecordCreateTest	G1		
+elm	RecordNarrow01CapturesNonEmptyTest	G1		
+elm	RecordNarrow02CapturesNothingTest	G1		
+elm	RecordNarrow03FullAnnotationTest	G1		
+elm	RecordNarrow04SingleFieldTest	G1		
+elm	RecordNarrow05NoNestingTest	G1		
+elm	RecordNarrow06RowPolyAnnotationTest	G1		
+elm	RecordNarrow08NoDestructureTest	G1		
+elm	RecordNarrow09DirectCallTest	G1		
+elm	RecordNarrow10TripleNestingTest	G1		
+elm	RecordNestedAccessTest	G1		
+elm	RecordOpenNarrowFieldIndexTest	G1		
+elm	RecordUpdatePolyFieldTest	G1		
+elm	RecordUpdateTest	G1		
+elm	RecordWithFunctionsTest	G1		
+elm	RecursiveFactorialTest	G1		
+elm	RecursiveFibonacciTest	G1		
+elm	RecursiveListLengthTest	G1		
+elm	RecursiveMutualTypeTest	G1		
+elm	RecursiveTopLevelLambdaTest	G1		
+elm	RecursiveTreeTest	G1		
+elm	RecursiveTypeInRecordTest	G1		
+elm	ResultAndThenTest	G1		
+elm	ResultErrTest	G1		
+elm	ResultMapTest	G1		
+elm	ResultMapTypeMismatchTest	G1		
+elm	ResultOkTest	G1		
+elm	ResultWithDefaultTest	G1		
+elm	RoundToIntTest	G1		
+elm	SetTupleListKeyTest	G1		
+elm	SingleCtorPairBoolCharTest	G1		
+elm	SingleCtorPairBoolFloatTest	G1		
+elm	SingleCtorPairBoolIntBidiTest	G1		
+elm	SingleCtorPairCharFloatTest	G1		
+elm	SingleCtorPairCharIntTest	G1		
+elm	SingleCtorPairFloatBoolTest	G1		
+elm	SingleCtorPairIntFloatTest	G1		
+elm	SingleCtorPairStringBoolTest	G1		
+elm	SingleCtorPairStringIntTest	G1		
+elm	SingleCtorPairUnitIntTest	G1		
+elm	SortByAlwaysEmptyListKeyTest	G1		
+elm	SortByAlwaysEmptyStringKeyTest	G1		
+elm	SortByDerivedEmptyListTest	G1		
+elm	SortByDerivedEmptyStringTest	G1		
+elm	SortByEmptyListKeyMixedTest	G1		
+elm	SortByEmptyStringKeyMixedTest	G1		
+elm	SortByIdentityEmptyListTest	G1		
+elm	SortByIdentityEmptyStringTest	G1		
+elm	SortByTupleWithEmptyListTest	G1		
+elm	SortByTupleWithEmptyStringTest	G1		
+elm	SortByTupleWithMixedConstantsTest	G1		
+elm	SortCharTest	G1		
+elm	SortEmptyListInListTest	G1		
+elm	SortEmptyStringInListTest	G1		
+elm	SortFloatTest	G1		
+elm	SortWithCompareEmptyListTest	G1		
+elm	SortWithCompareEmptyStringTest	G1		
+elm	SretCtorTest	G1		
+elm	StringAstralLengthTest	G1		
+elm	StringCasePatternCommaTest	G1		
+elm	StringConcatTest	G1		
+elm	StringConsDynamicTest	G1		
+elm	StringEmptyTest	G1		
+elm	StringEscapesTest	G1		
+elm	StringFromFloatJsFormatTest	G1		
+elm	StringFromNumberCaptureTest	G1		
+elm	StringFromNumberFloatTest	G1		
+elm	StringFromNumberIntTest	G1		
+elm	StringLengthFormsTest	G1		
+elm	StringLengthTest	G1		
+elm	StringLiteralTest	G1		
+elm	StringMagicPrefixTest	G1		
+elm	StringUnicodeTest	G1		
+elm	TaggedUnionConstantPayloadTest	G1		
+elm	TaggedUnionDerefExtTest	G1		
+elm	TaggedUnionTest	G1		
+elm	TailLoopMutualRecMutualRecursionInsideATailLoopTest	G1		
+elm	TailRecBoolCarryTest	G1		
+elm	TailRecCaseDestructTest	G1		
+elm	TailRecCaseMultiBranchTypesTest	G1		
+elm	TailRecClosureAccTest	G1		
+elm	TailRecCustomCaseTest	G1		
+elm	TailRecDeciderSearchTest	G1		
+elm	TailRecDecoderLoopTest	G1		
+elm	TailRecFoldlCaseTest	G1		
+elm	TailRecManyBranchStringTest	G1		
+elm	TailRecMultiCaseWhileTest	G1		
+elm	TailRecNestedCaseTest	G1		
+elm	TailRecNestedStringCaseTest	G1		
+elm	TailRecTypeTraversalTest	G1		
+elm	TailRecursiveSumTest	G1		
+elm	TaskAttemptErrorTest	G2		
+elm	TaskPerformValueTest	G2		
+elm	TaskSucceedAsArgTest	G2		
+elm	TemplateCallbackFunctionValueTest	G1		
+elm	TimerEffectTest	G2		
+elm	ToFloatTest	G1		
+elm	TopLevelFunctionValueOnceTest	G1		
+elm	TruncateToIntTest	G1		
+elm	TupleCharFieldTest	G1		
+elm	TupleFirstTest	G1		
+elm	TupleIndexedCharTest	G1		
+elm	TupleMapFirstTest	G1		
+elm	TupleMapSecondTest	G1		
+elm	TuplePairFuncTest	G1		
+elm	TuplePairTest	G1		
+elm	TupleSecondTest	G1		
+elm	TupleTripleTest	G1		
+elm	TypeAliasCtorTest	G1		
+elm	TypeClassConstraintTest	G1		
+elm	UserBoolNamedCtorTest	G1		
+elm	WideClosureArity300Test	G1		
+elm	WideClosureSat26Test	G1		
+elm	WideCtorField24Test	G1		
+elm	WideCtorMixedTest	G1		
+elm	WideRecord1100Test	G1		
+elm	WideRecord33Test	G1		
+elm	WideRecord40Test	G1		
+elm	WideRecord600Test	G1		
+elm	WideRecordDecoder26Test	G1		
+elm	WideRecordDecoder300Test	G1		
+elm	WideRecordDecoder30Test	G1		
+elm	WideRecordDecoder70Test	G1		
+elm	WideRecordGcBitmapTest	G1		
+elm	WideRecordPatternTest	G1		
+elm	WrapperUnionFieldTest	G1		
+elm-bug-fixes	CaseCharEscapedDuplicateTest	out	COMPILE-ERROR test (nothing runs); suite elm-bug-fixes is not registered in the `test` binary	
+elm-bug-fixes	CompilerIssue1890RecordUpdateMutualRecursionCrashTest	out	suite elm-bug-fixes is not registered in the `test` binary	
+elm-bug-fixes	CompilerIssue2012NameClashCaretSpacesTest	out	COMPILE-ERROR test (nothing runs); suite elm-bug-fixes is not registered in the `test` binary	
+elm-bug-fixes	CompilerIssue2147NameClashWhitespaceTest	out	COMPILE-ERROR test (nothing runs); suite elm-bug-fixes is not registered in the `test` binary	
+elm-bug-fixes	CompilerIssue2206RecordUpdateLetCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bug-fixes is not registered in the `test` binary	
+elm-bug-fixes	CompilerIssue2281LongLineListTest	out	suite elm-bug-fixes is not registered in the `test` binary	
+elm-bug-fixes	CompilerIssue2302NameClashListPatternWhitespaceTest	out	COMPILE-ERROR test (nothing runs); suite elm-bug-fixes is not registered in the `test` binary	
+elm-bug-fixes	ErrorMessagesIssue372EmptyRecordUpdateExtraCommaTest	out	COMPILE-ERROR test (nothing runs); suite elm-bug-fixes is not registered in the `test` binary	
+elm-bug-fixes	ParseErrorCasePatternUnfinishedTest	out	COMPILE-ERROR test (nothing runs); suite elm-bug-fixes is not registered in the `test` binary	
+elm-bugs	BytesIssue15BytesEqualityTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	BytesIssue20InvalidUtf8StringTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	BytesIssue9DecoderSwallowsExceptionTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1246LargeIntLiteralTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1491PhantomTupleUnsoundTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1550RecordExtensionDuplicateFieldTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1639LetAnnotationTypeVarCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1669InfiniteTypeArrayGetSetHangTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1691ContradictoryExtensibleRecordHangTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1700InfiniteTypeFoldrLambdaHangTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1748DestructureMissingFieldCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1766LetMutualRecursionMismatchTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1785ExtensibleAliasOfUnitTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1789RankCrashMissingJustTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1793ComparableTupleLetCrashTest	out	compile-fail under the JVM profile: compiler crash: Error: You ran into a compiler bug. Here are some details for the developers: comparable [rank = 2]	
+elm-bugs	CompilerIssue1813TcoClosureCapturesMutatedArgTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1822AliasOfRecordAliasConstructorTest	out	compile-fail under the JVM profile: declarations work in Elm.	
+elm-bugs	CompilerIssue1839RigidLetAnnotationCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1858AnnotatedPolymorphicRecursionTest	out	compile-fail under the JVM profile: Read <https://elm-lang.org/0.19.1/type-annotations> for more advice!	
+elm-bugs	CompilerIssue1866PhantomExtensibleRecordHangTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1896ExtendCustomTypeCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1916PhantomExtensibleAliasCrashTest	out	compile-fail under the JVM profile: compiler crash: Error: Map.!: given key is not an element in the map	
+elm-bugs	CompilerIssue1947MultilineStringInLetBinopTest	out	not compiled: R2 class "html" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1951OpenRecordLetCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1952ExtendIntCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1964AnnotatedPolymorphicRecursionWrapperTest	out	compile-fail under the JVM profile: Read <https://elm-lang.org/0.19.1/type-annotations> for more advice!	
+elm-bugs	CompilerIssue1974RankCrashWrongAnnotationTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1975LetOrderCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1979ImportOpaqueConstructorsTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue1985ImportOrderTypeAmbiguityTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2001RankCrashParametricLetAnnotationTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2006IndexOutOfBoundsMaybeWithDefaultTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2013RankCrashLambdaLetAnnotationTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2014RankCrashIdentityLetAnnotationTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2017TcoContinuationShadowedTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2019AliasOfTypeVariableTest	out	compile-fail under the JVM profile: Different types can never be equal though! Which side is messed up?	
+elm-bugs	CompilerIssue2027IncompatibleExtensibleRecordsHangTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2036LensRecordUpdateHangTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2057CallSiteChangesInferredTypeTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2064ExtendStringNotEnoughBytesTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2066RankCrashNumberFloatTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2072ExtendUnitInResultCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2077RankCrashExtensibleLetAnnotationTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2083ExtendCustomTypeFieldAccessCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2097ExtensibleUnitArgCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2100LetAnnotationRank2CrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2104IfBranchWrongTypeReportedTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2105ExtensibleFoldlCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2106FoldlExtensibleRecordHangTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2107PipeIfInfiniteTypeReportedTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2108IfBranchExtensibleRecordHangTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2112CaseBranchInfiniteTypeHangTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2119MutualRecursionUnannotatedTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2146RoseLambdaPatternCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2148RecordUpdateFoldrCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2153RecursiveCallWrongArgCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2176ExtensibleUnitAliasCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2182ExtensibleFunctionAliasCrashTest	out	compile-fail under the JVM profile: compiler crash: Error: Map.!: given key is not an element in the map	
+elm-bugs	CompilerIssue2184LetRecursionTooManyArgsCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2185PhantomWrapperLetAnnotationTest	out	compile-fail under the JVM profile: compiler crash: Error: You ran into a compiler bug. Here are some details for the developers: a [rank = 2]	
+elm-bugs	CompilerIssue2200ConstrainedExtensibleErrorCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2207MutualRecursionSecondFunctionTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2214LensSetterArgumentOrderHangTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2221TcoContinuationTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2241FoldMapInfiniteTypeHangTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2252IdentityAliasTest	out	compile-fail under the JVM profile: Identity a -> Identity b	
+elm-bugs	CompilerIssue2268TcoClosureCaptureTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2274MutualRecursionTransmuteTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2295LambdaLetAnnotationCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2296LetAnnotationFreeVarCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2298IdentityAliasResultTest	out	compile-fail under the JVM profile: a -> Msg a	
+elm-bugs	CompilerIssue2301InnerSkolemOuterVarCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2338LambdaLetAnnotationTupleCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2362NanTupleEqualityTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CompilerIssue2366LoneSurrogateCharLiteralTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1001CharToUpperSharpSTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1019StringWordsEmptyTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1043PortErrorObjectObjectTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1048LogBaseTenTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1050NanGreaterThanNanTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1060StringToListLoneSurrogateTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1080ClampNanTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1110PortDeclarationOrderTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1115NanEqualsLiteralZeroTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1123NestedCmdBatchStackOverflowTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1141UnusedPortCallBreaksSubscriptionTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1142StringToIntMaxSafeTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1150CharToCodeLoneSurrogateTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue1154PortSubscribedWithCmdTest	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerIncomingPort Elm_Kernel_Platform_registerOutgoingPort; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue955KillProcessTwiceTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue960PowNegativeExponentIntTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue988NanContainerSelfEqualityTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	CoreIssue988NanEqualityReferenceTest	out	suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ErrorMessagesIssue228ComparableListHintTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ErrorMessagesIssue288ConsOntoListAliasTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ErrorMessagesIssue306AmbiguousImportedTypeTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ErrorMessagesIssue322LetRecursiveRecordLambdaTest	out	compile-fail under the JVM profile: especially if you actually do need a recursive value.	
+elm-bugs	ErrorMessagesIssue356UnicodeEscapeBadSuggestionTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ErrorMessagesIssue361ExtensibleAliasOfUnitCrashTest	out	COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	
+elm-bugs	File	out	compile-fail under the JVM profile: mean either. Try choosing a different name for your local file.	
+elm-bugs	HtmlIssue184SelectTypeTest	out	not compiled: R2 class "browser+html+virtual-dom [json-implicit]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	HtmlIssue215TextareaTypeOnPatchTest	out	not compiled: R2 class "browser+html+virtual-dom [json-implicit]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	HtmlIssue251EmptyAttributeNameTest	out	not compiled: R2 class "browser+virtual-dom [json-implicit]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	JsonIssue18IndexNegativeTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ParserIssue18IntLeadingZeroTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ParserIssue20ChompUntilChompedStringTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ParserIssue24GetIndentDefaultTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ParserIssue25IntCommitsOnLeadingETest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ParserIssue2MultiCommentNotNestableTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ParserIssue41NumberFloatProblemTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ParserIssue44FloatCommitsOnLeadingETest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ParserIssue46LineCommentNewlineTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ParserIssue53ChompUntilOffsetPositionTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ParserIssue58FloatAboveMaxIntTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	ParserIssue9DeadEndsToStringTodoTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	RandomIssue21FloatSwappedBoundsTest	out	not compiled: R2 class "random [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	RegexIssue13FindStopsAtEmptyMatchTest	out	not compiled: R2 class "regex [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	RegexIssue18SplitWordBoundaryTest	out	not compiled: R2 class "regex [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	RegexIssue5EmptyCaptureGroupTest	out	not compiled: R2 class "regex [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	RegexIssue6SplitEmptyRegexTest	out	not compiled: R2 class "regex [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	TimeIssue16CustomZoneEraOrderTest	out	not compiled: R2 class "time [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	TimeIssue7ZoneTransitionStartTest	out	not compiled: R2 class "time [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	UrlIssue12Ipv6HostTest	out	not compiled: R2 class "url [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	UrlIssue54PercentEncodeLoneSurrogateTest	out	not compiled: R2 class "url [html-text-main]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	VirtualDomIssue110LazyRootRedrawTest	out	not compiled: R2 class "browser+html+virtual-dom [json-implicit]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bugs	VirtualDomIssue181TextareaTypeTest	out	not compiled: R2 class "browser+html+virtual-dom [json-implicit]" uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	
+elm-bytes	BytesDecodeFloat64RoundtripTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	BytesDecodeI32RoundtripTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	BytesDecoderMixedCycleTwoFunctionsTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	BytesDecoderMixedCycleTwoValuesTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	BytesDecoderMutualRecursiveTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	BytesDecoderSelfRecursiveMinimalTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	BytesLargeHeterogeneousBufferTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	BytesSliceOpMatrixTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	BytesSliceViewTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	BytesWidthOfSliceTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	BytesWidthTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeAndThenTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeBytesTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeEmptyBytesTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeFailTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeFloat32BETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeFloat64BETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeInsufficientBytesTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeLetNameInTwoDecodersTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeListMaybeTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeLoopTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeMap2Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeMap3Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeMap4Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeMap5Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeMapTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeMixedTupleRoundtripTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeNegativeLengthTest	out	not compiled: R2 class "bytes [json-implicit]" uses packages beyond elm/core	
+elm-bytes	DecodeSignedInt16BETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeSignedInt32BETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeSignedInt8Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeStringEmptyTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeStringNonAsciiTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeStringReprMatrixTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeStringTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeStringUtf8ViewTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeSucceedTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeUnsignedInt16BETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeUnsignedInt16LETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeUnsignedInt32BETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeUnsignedInt32LETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodeUnsignedInt8Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	DecodedStringAsKeyTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeBytesTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeDecodeStringAstralTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeDecodeStringUnicodeContentTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeFloat32BETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeFloat32LETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeFloat64BETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeInlinedLetTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeLargeSequenceTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeLetNameInTwoEncodersTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeMappedLambdaNestedTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeMappedLambdaTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeMappedListLetsTest	out	not compiled: R2 class "bytes [html-text-main?]" uses packages beyond elm/core	
+elm-bytes	EncodeMappedListTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeNestedSequenceTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeSequenceEmptyTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeSequenceTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeSignedInt16BETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeSignedInt32BETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeSignedInt8Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeStringEmptyTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeStringTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeStringUnicodeTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeUnsignedInt16BETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeUnsignedInt16LETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeUnsignedInt32BETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeUnsignedInt32LETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeUnsignedInt8MaxTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeUnsignedInt8Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EncodeUnsignedInt8ZeroTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	EndiannessBELETest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	FloatSpecialValuesTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	IntegrationBinaryProtocolTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	IntegrationConditionalDecodingTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	IntegrationLengthPrefixedStringTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	IntegrationListEncodingTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	IntegrationMultipleStringsTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	IntegrationNestedStructureTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	IntegrationRecordEncodingTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	RoundtripFloat32Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	RoundtripFloat64Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	RoundtripMixedTypesTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	RoundtripSignedInt16Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	RoundtripSignedInt32Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	RoundtripSignedInt8Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	RoundtripStringTest	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	RoundtripUnsignedInt16Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	RoundtripUnsignedInt32Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-bytes	RoundtripUnsignedInt8Test	out	not compiled: R2 class "bytes [html-text-main]" uses packages beyond elm/core	
+elm-compile-errors	AliasProblemExtensibleRecordUnitTupleAndFunctionTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	AliasProblemQualifiedTypeTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	AliasProblemRecursiveAliasWithCommentedParensTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	BadMainRecursiveMainTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	BadMainRecursiveUnannotatedMainTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	BadMainTypeAliasMainTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	BadMainTypeFunctionMainTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	BadMainTypeRecordMainTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	BadMainTypeThreeArgumentTypeMainTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	BadMainTypeTypeVariableMainTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	BadMainTypeUnitMainTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	BadTupleATupleOfFourTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	CyclicDefinitionATopLevelValueDefinedByItselfTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	CyclicValueALetValueDefinedByItselfTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	ErrorMessagesIssue103ImportedModuleWithoutModuleLineTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	ErrorMessagesIssue188TypeAnnotationJuxtapositionTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	ErrorMessagesIssue203ListWithoutArgumentTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	ErrorMessagesIssue234DivTooManyArgsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	ErrorMessagesIssue34UnexposedQualifiedTypeTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	InfiniteTypeSelfAppliedArgumentOnBothSidesTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	MissingPatternsAMissingListLengthTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	MissingPatternsAMissingTupleShapeTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	NameClashARecordFieldGivenTwiceTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	NameClashTwoArgumentsOfOneNameTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	NameClashTwoLetBindingsOfOneNameTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	NamingErrorAnUnknownVariableTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	ParseErrorNumberBadHexDigitTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	ParseErrorNumberFractionThenLetterTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	ParseErrorStringEscapeTooFewDigitsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	ParseErrorStringEscapeUnclosedTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	PortProblemCharPayloadTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	PortProblemDeclarationWithoutNameTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	RedundantPatternABranchAfterAWildcardTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	ShadowingAnArgumentShadowingATopLevelValueTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	ShadowingShadowingInLambdaTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TooFewArgsAConstructorPatternWithTooFewArgumentsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TooManyArgsAConstructorPatternWithTooManyArgumentsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TooManyArgsTooManyArgumentsToAConstructorTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TooManyArgsTooManyArgumentsToAFunctionTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TooManyArgsTooManyArgumentsToALambdaTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TooManyArgsTooManyArgumentsToALiteralTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TooManyArgsTooManyArgumentsToALocalTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TooManyArgsTooManyArgumentsToANullaryConstructorTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TooManyArgsTooManyArgumentsToAnOperatorTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchAccessOnANumberTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchAccessOnAnEmptyRecordTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchAccessorUnderIntTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchAliasNamedLikeAnImportedTypeTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchAliasWhereARecordTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchAliasedRecordFieldOfTheWrongTypeTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchAppendableAgainstATupleTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchArgumentOfAFixedConstructorPatternTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchArgumentToAConstructorTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchArgumentToAnOperatorFunctionTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchBoolLeftOfAppendTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchBoolLeftOfMinusTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchBoolLeftOfPowerTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchBoolLeftOfTimesTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchBoolPatternTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchBoolRightOfAppendWithAStringTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchBoolRightOfPlusTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchBoolsComparedTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchCaseAsAnArgumentTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchCharUnderIntTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchClosedRecordWhereExtensibleTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchCompappendAgainstARigidVarTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchCompappendAgainstATupleTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchCompappendListEntryWithABoolTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchComparableAgainstATupleTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchComposedWithANumberTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchConsHeadAgainstAConsTailTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchConsedOntoABoolTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchConsedOntoAMaybeTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchConstructorPatternTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchDestructureTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchDifferentlyNamedComparableVarsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchDifferentlyNamedFlexVarsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchExtensibleRecordGivenAClosedOneTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchExtensibleRecordMissingAFieldTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFieldAccessUnderIntTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFieldTypoTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFlexibleRecordWhereClosedAfterAMismatchTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFlexibleRecordWithAnExtraFieldWhereClosedTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFloatComparedForEqualityTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFloatLeftOfAppendTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFloatLeftOfIntDivideTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFloatRightOfIntDivideTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFloatRightOfMinusWithIntTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFloatRightOfPlusWithIntTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFloatRightOfPowerWithIntTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFloatRightOfTimesWithIntTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFloatUnderIntTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFunctionInATypeArgumentTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchFunctionLeftOfGreaterThanTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchIfBranchTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchIfConditionIntTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchIfUnderIntTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchImportedTypeNamedLikeAnAliasTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchIntAgainstNumberAfterAMismatchTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchIntRightOfAppendTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchIntRightOfAppendWithAListTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchIntRightOfDivideTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchIntRightOfMinusWithFloatTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchIntRightOfPlusWithFloatTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchIntRightOfPowerWithFloatTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchIntRightOfTimesWithFloatTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchIntWhereFloatTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchLambdaArgumentPatternTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchLambdaCallAsAnArgumentTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchListConsedOntoAListOfStringsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchListEntryPatternTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchListMultipliedTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchListPatternTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchListRightOfAppendWithAStringTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchListRightOfPlusTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchListRightOfTimesTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchListsAddedTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchLocalTypeNamedLikeAnImportedOneTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchMaybeConsedOntoAListOfStringsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchMaybeOfANumberAgainstARigidVarTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchMisspeltFieldAmongManyTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchMisspeltFieldOfExtensibleRecordTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNegateTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNumberAndAppendableListEntriesTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNumberAndCompappendListEntriesTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNumberIntoNotWithPipeLeftTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNumberLeftOfAndTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNumberLeftOfComposeRightTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNumberLeftOfOrTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNumberLeftOfPipeLeftTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNumberListEntryWithAnAliasTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNumberPipedIntoANumberTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNumberPipedIntoNotTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNumberPlusAppendableTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNumberRightOfAndTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchNumberRightOfOrTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchOneArgumentFunctionWhereTwoTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchParameterisedAliasTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRecordFieldExtraTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRecordFieldsMissingTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRecordLeftOfAtMostTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRecordPatternTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRecordWhereEmptyClosedRecordTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidAppendableAddedTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidCompappendAsIntTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidComparableAsANumberTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidComparableAsNumberTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidExtensionWhereClosedTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidExtensionWhereFlexibleAfterAMismatchTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidNumberAsAliasTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidNumberAsFunctionTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidNumberAsMaybeTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidNumberAsRecordTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidNumberAsRigidVarTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidNumberAsTupleTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidNumberAsUnitTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidVarAgainstItsListTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidVarAgainstItsMaybeTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidVarAppendedTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidVarAsAliasTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidVarAsFunctionTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidVarAsMaybeTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidVarAsRecordTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidVarAsRigidNumberTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidVarAsTupleTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidVarAsUnitTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchRigidVarComparedTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchSameRigidExtensionTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchSecondArgumentToAFunctionTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchSecondCasePatternTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchSelfAppliedArgumentAgainstANumberTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchSelfAppliedArgumentAgainstARigidNumberTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchSelfAppliedArgumentAgainstARigidVarTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchShaderUnderIntTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringAppendedToListTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringLeftOfConsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringLeftOfDivideTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringLeftOfIntDivideTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringLeftOfLessThanTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringLeftOfPlusTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringRightOfAtLeastTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringRightOfAtMostTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringRightOfGreaterThanTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringRightOfMinusTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringRightOfNotEqualsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringRightOfPlusTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringRightOfPowerTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchStringRightOfTimesTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTailPatternTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchThirdCaseBranchTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTriplesDifferTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTupleAgainstAnAliasTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTupleComponentPatternTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTupleSizesDifferTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTwentyEightTypeVariablesTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTwoAliasedRecordsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTwoArgumentLambdaWhereOneTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTwoComparableVarsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTwoExtensibleRecordsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTwoFlexibleRecordsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTwoRigidVarsTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTypeOfAModuleThatIsNotImportedTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTypeUnderAnExposingListTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchTypeWhereAnAliasTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchUnitLeftOfAtLeastTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchUnitPatternTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchUnitsOnBothSidesTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchUnknownTypeAgainstANumberTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchUnknownTypeAgainstARigidNumberTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchUnknownTypeAgainstARigidVarTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchUnknownTypesOnBothSidesTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchUpdateOfANearFieldTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchUpdateOfANumberTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchUpdateOfAnEmptyRecordTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	TypeMismatchUpdateValueTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	UnexpectedPatternFloatWithExponentTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	UnknownOperatorAnUnknownOperatorTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	UnsafePatternAllDestructPatternsEdgeCaseCasesTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	UnsafePatternDestructFixedListPatternLetDestructCasesTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	UnsafePatternMixedNestedAliasesAsPatternCasesTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	UnsafePatternTripleNestedPatternsPatternArgCasesTest	out	COMPILE-ERROR test (nothing runs)	
+elm-compile-errors	WeirdElseBranchElseNotIndentedTest	out	COMPILE-ERROR test (nothing runs)	
+elm-conformance	AppendFormsTest	out	not compiled: R2 class "bytes [json-implicit]" uses packages beyond elm/core	
+elm-conformance	ArrayBoxedGcTest	G2		
+elm-conformance	ArrayCallbackOrderTest	G2		
+elm-conformance	ArrayMapDebugLogKindTest	G2		
+elm-conformance	ArrayTemplateKindsTest	G2		
+elm-conformance	BytesDecodeStringTest	out	not compiled: R2 class "bytes [json-implicit]" uses packages beyond elm/core	
+elm-conformance	BytesHostEndiannessTest	out	not compiled: R2 class "bytes [json-implicit]" uses packages beyond elm/core	
+elm-conformance	CharCaseFullRangeTest	G2		
+elm-conformance	CharCaseOrdinaryTest	G2		
+elm-conformance	CharCaseSpecialTest	G2		
+elm-conformance	CharCaseTest	G2		
+elm-conformance	CharFromCodeWideIntTest	G2		
+elm-conformance	CharLocaleCaseTest	G2		
+elm-conformance	CompositeCompareTest	G2		
+elm-conformance	DebugToStringTest	G2		
+elm-conformance	DecodeBytesNegativeLengthTest	out	not compiled: R2 class "bytes [json-implicit]" uses packages beyond elm/core	
+elm-conformance	DeepEqualityTest	G2		
+elm-conformance	DirectCallKernelsTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm-conformance	FloatEdgeTest	G2		
+elm-conformance	JsonDecodeArrayKindTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm-conformance	JsonDecodeErrorTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm-conformance	JsonDecodeIntIntegralFloatTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm-conformance	JsonDecodeLoneSurrogateTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm-conformance	JsonEncodeFloatFormatTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm-conformance	JsonEncodeLoneSurrogateTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm-conformance	JsonLargeUnsignedTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm-conformance	JsonObjectOrderTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm-conformance	JsonRawPayloadTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm-conformance	JsonValueEqualityTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm-conformance	JsonValueFormsTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm-conformance	KernelBuiltFieldsTest	out	not compiled: R2 class "bytes+json+regex" uses packages beyond elm/core	
+elm-conformance	KernelValueCallbackTest	out	not compiled: R2 class "json" uses packages beyond elm/core	
+elm-conformance	ListAppendShapesTest	G2		
+elm-conformance	ListLiteralDebugLogKindTest	G2		
+elm-conformance	ListTemplatesTest	G2		
+elm-conformance	ListWalkShapesTest	G2		
+elm-conformance	NonBmpStringTest	G2		
+elm-conformance	OutgoingPortTuple3Test	out	worker with ports (G2 excludes ports): Elm_Kernel_Platform_registerOutgoingPort	
+elm-conformance	ParserLoneLowSurrogateTest	out	not compiled: R2 class "parser [json-implicit]" uses packages beyond elm/core	
+elm-conformance	ParserRopeAlternationTest	out	not compiled: R2 class "parser [json-implicit]" uses packages beyond elm/core	
+elm-conformance	ParserRopeSourceTest	out	not compiled: R2 class "parser [json-implicit]" uses packages beyond elm/core	
+elm-conformance	ParserSpanKernelsTest	out	not compiled: R2 class "parser [json-implicit]" uses packages beyond elm/core	
+elm-conformance	ProcessKillRunnableTest	G2		
+elm-conformance	RegexMatchFormsTest	out	not compiled: R2 class "regex [json-implicit]" uses packages beyond elm/core	
+elm-conformance	RegexMatchRecordTest	out	not compiled: R2 class "regex [json-implicit]" uses packages beyond elm/core	
+elm-conformance	RegexNonAsciiTest	out	not compiled: R2 class "regex [json-implicit]" uses packages beyond elm/core	
+elm-conformance	RegexUtf16IndexTest	out	not compiled: R2 class "regex [json-implicit]" uses packages beyond elm/core	
+elm-conformance	RopeSearchRepeatTest	G2		
+elm-conformance	SliceFormsTest	G2		
+elm-conformance	SortTemplatesTest	G2		
+elm-conformance	StringAffixTest	G2		
+elm-conformance	StringCallbackTemplatesTest	G2		
+elm-conformance	StringCaseTest	G2		
+elm-conformance	StringConsTest	G2		
+elm-conformance	StringEqFormsTest	out	not compiled: R2 class "bytes [json-implicit]" uses packages beyond elm/core	
+elm-conformance	StringKernelEdgeTest	G2		
+elm-conformance	StringRopeSearchTest	G2		
+elm-conformance	StringSliceReverseSpanTest	G2		
+elm-conformance	StringToIntTest	G2		
+elm-conformance	StringWordsUnicodeSpaceTest	G2		
+elm-conformance	TaskRawPayloadTest	G2		
+elm-conformance	TemplatePapOrderTest	G2		
+elm-conformance	TimeEveryDuplicateIntervalTest	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core	
+elm-conformance	TimeEveryZeroIntervalTest	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core	
+elm-conformance	UnconsFormsTest	out	not compiled: R2 class "bytes [json-implicit]" uses packages beyond elm/core	
+elm-conformance	UnconsFusionTest	G2		
+elm-conformance	UrlPercentDecodeInvalidUtf8Test	out	not compiled: R2 class "url [json-implicit]" uses packages beyond elm/core	
+elm-conformance	UrlPercentDecodePlusTest	out	not compiled: R2 class "url [json-implicit]" uses packages beyond elm/core	
+elm-conformance	UrlPercentEncodeReservedTest	out	not compiled: R2 class "url [json-implicit]" uses packages beyond elm/core	
+elm-core	ArrayAppendCanonicalTest	G1		
+elm-core	ArrayAppendRepeatedTest	G1		
+elm-core	ArrayCallbackKindsTest	G1		
+elm-core	ArrayEqAfterPushTest	G1		
+elm-core	ArrayFoldlFloatSumTest	G1		
+elm-core	ArrayFoldrFloatSumTest	G1		
+elm-core	ArrayGetPrimitiveTest	G1		
+elm-core	ArrayIndexedMapFloatAddIndexTest	G1		
+elm-core	ArrayMapFloatIncrementTest	G1		
+elm-core	ArrayUnsafeGetCharElementTest	G1		
+elm-core	ArrayUnsafeGetFloatElementTest	G1		
+elm-core	ArrayUnsafeSetCharOverwriteTest	G1		
+elm-core	BasicsClampTest	G1		
+elm-core	BasicsIdentityTest	G1		
+elm-core	BasicsIsNaNTest	G1		
+elm-core	BasicsModByTest	G1		
+elm-core	CharLiteralPatternMatchMinimalTest	G1		
+elm-core	CharLiteralPatternMatchVariousTest	G1		
+elm-core	DebugToStringTest	G1		
+elm-core	DictFromListToListRoundtripTest	G1		
+elm-core	DictRemoveMinimalTest	G1		
+elm-core	DictUnionDiffIterTest	G1		
+elm-core	FromArrayCharListCompareSortTest	G1		
+elm-core	FromArrayCharListEqualityTest	G1		
+elm-core	FromArrayCharListMapTest	G1		
+elm-core	FromArrayCharListRoundtripTest	G1		
+elm-core	FromArrayFloatListCompareSortTest	G1		
+elm-core	FromArrayFloatListEqualityTest	G1		
+elm-core	FromArrayFloatListMapTest	G1		
+elm-core	FromArrayFloatListRoundtripTest	G1		
+elm-core	JsArrayBasicsTest	G1		
+elm-core	JsArrayFloatFoldlTest	G1		
+elm-core	JsArrayFloatMapTest	G1		
+elm-core	JsArrayGetSetTest	G1		
+elm-core	JsArrayIndexedFilterTest	G1		
+elm-core	JsArrayInitializeRepeatTest	G1		
+elm-core	JsArrayMapFoldTest	G1		
+elm-core	JsArrayPushSliceTest	G1		
+elm-core	JsArraySingletonAndPushPrimitivesTest	G1		
+elm-core	JsArrayUnsafeGetIntTest	G1		
+elm-core	JsArrayUnsafeSetCharElementTest	G1		
+elm-core	JsArrayUnsafeSetFloatElementTest	G1		
+elm-core	JsArrayUnsafeSetIntElementTest	G1		
+elm-core	ListAppendTest	G1		
+elm-core	ListConcatMapTest	G1		
+elm-core	ListConsCharTest	G1		
+elm-core	ListConsFloatTest	G1		
+elm-core	ListConsIntTest	G1		
+elm-core	ListIntersperseMemberTest	G1		
+elm-core	ListMap2345Test	G1		
+elm-core	ListMapNFunctionResultTest	G1		
+elm-core	ListPartitionTest	G1		
+elm-core	ListRangeTest	G1		
+elm-core	ListRepeatTest	G1		
+elm-core	ListToArrayCharRoundtripTest	G1		
+elm-core	ListToArrayFloatRoundtripTest	G1		
+elm-core	ProcessSleepNonFiniteTest	G2		
+elm-core	ProcessSpawnKillHalfTest	G2		
+elm-core	ProcessSpawnRecursiveTest	G2		
+elm-core	ProcessYieldThrashingTest	G2		
+elm-core	RecordFieldPrimitivesRegressionFTest	G1		
+elm-core	StringAnyAllTest	G1		
+elm-core	StringAstralAnyAllFilterTest	G1		
+elm-core	StringAstralFoldTest	G1		
+elm-core	StringAstralMapTest	G1		
+elm-core	StringAstralReverseTest	G1		
+elm-core	StringAstralToListFromListTest	G1		
+elm-core	StringAstralUnconsTest	G1		
+elm-core	StringConcatContentTest	G1		
+elm-core	StringContainsTest	G1		
+elm-core	StringCreationMatrixTest	G1		
+elm-core	StringEscapeCrTest	G1		
+elm-core	StringFoldlTest	G1		
+elm-core	StringFromIntFloatTest	G1		
+elm-core	StringIndexesTest	G1		
+elm-core	StringJoinTest	G1		
+elm-core	StringLargeSliceTest	G1		
+elm-core	StringLeftRightDropTest	G1		
+elm-core	StringMapFilterTest	G1		
+elm-core	StringOpChainSurvivalTest	G1		
+elm-core	StringPadTest	G1		
+elm-core	StringRepeatTest	G1		
+elm-core	StringRopeContentTest	G1		
+elm-core	StringRopeFoldlSliceTest	G1		
+elm-core	StringSliceTest	G1		
+elm-core	StringSourceSweepRegressionETest	G1		
+elm-core	StringSplitTest	G1		
+elm-core	StringStartsEndsTest	G1		
+elm-core	StringToFloatOutOfRangeTest	G1		
+elm-core	StringToIntFloatTest	G1		
+elm-core	StringToListFromListTest	G1		
+elm-core	StringTrimTest	G1		
+elm-core	StringWordsLinesTest	G1		
+elm-core	StringZeroLenJoinTest	G1		
+elm-core	StringZeroLenJoinUtf16Test	G1		
+elm-core	StringZeroLenSliceTest	G1		
+elm-core	StringZeroLenSplitLongSepTest	G1		
+elm-core	StringZeroLenSplitTest	G1		
+elm-core	StringZeroLenTransformTest	G1		
+elm-core	TaskOnErrorCascadeTest	G2		
+elm-core	TestIndexedMap	G1		
+elm-core	TestIndexedMap2	G1		
+elm-core	TestIndexedMap3	G1		
+elm-core	UtilsEqualityCaptureCharTest	G1		
+elm-core	UtilsEqualityCaptureFloatTest	G1		
+elm-core	UtilsEqualityCaptureIntTest	G1		
+elm-core	UtilsOrderingCaptureCharTest	G1		
+elm-core	UtilsOrderingCaptureFloatTest	G1		
+elm-core	UtilsOrderingCaptureIntTest	G1		
+elm-html	DebugInternalsTest	out	not compiled: R2 class "html+json+virtual-dom" uses packages beyond elm/core	
+elm-html	HtmlApiCoverageTest	out	not compiled: R2 class "html+json+virtual-dom" uses packages beyond elm/core	
+elm-html	HtmlLazyTest	out	not compiled: R2 class "html+virtual-dom" uses packages beyond elm/core	
+elm-html	LazyThunkTest	out	not compiled: R2 class "html+virtual-dom" uses packages beyond elm/core	
+elm-http	HttpBadStatusTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpBadUrlStringTest	out	not compiled: R2 class "http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpBadUrlTest	out	not compiled: R2 class "http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpBytesBodyTest	out	not compiled: R2 class "eco/system+bytes+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpCancelTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpCmdMapTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpDeleteTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpExpectBytesTest	out	not compiled: R2 class "eco/system+bytes+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpExpectJsonTest	out	not compiled: R2 class "eco/system+http+json" uses packages beyond elm/core	
+elm-http	HttpExpectWhateverTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpGetTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpHeaderTest	out	not compiled: R2 class "http [html-text-main]" uses packages beyond elm/core	
+elm-http	HttpInvalidMethodTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpJsonBodyTest	out	not compiled: R2 class "http+json [html-text-main]" uses packages beyond elm/core	
+elm-http	HttpMultipartTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpNetworkErrorTest	out	not compiled: R2 class "http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpPostJsonTest	out	not compiled: R2 class "eco/system+http+json" uses packages beyond elm/core	
+elm-http	HttpPutTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpRedirectTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpRequestHeaderTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpResponseHeadersDictTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpResponseHeadersTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpSubMapTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpTaskTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpTimeoutTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpTrackChunkedTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpTrackProgressTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-http	HttpsGetTest	out	not compiled: R2 class "eco/system+http [json-implicit]" uses packages beyond elm/core	
+elm-json	DecodeArrayShapeTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	DecodeAtTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	DecodeBoolTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	DecodeFieldTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	DecodeFloatTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	DecodeIndexTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	DecodeIntTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	DecodeKeyValuePairsTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	DecodeLargeArrayTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	DecodeListTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	DecodeNullTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	DecodeStringTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	DecodeSucceedFailTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	DecodeValueEncodeNullTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	EncodeCharTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	EncodeEmptyStringTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	EncodeFloatTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	EncodeIntTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	JsonDecoderMixedValueFunctionCycleTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	JsonDecoderSelfRecursiveNoLazyTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	JsonDecoderSelfRecursiveTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	RoundTripBoolTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	RoundTripFloatTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	RoundTripIndexTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	RoundTripIntTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	RoundTripKeyValuePairsTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	RoundTripListTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	RoundTripNegativeIntTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	RoundTripNestedTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	RoundTripNullTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	RoundTripObjectTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-json	RoundTripStringTest	out	not compiled: R2 class "json [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserAdvancedDeadEndTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserAdvancedInContextTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserAdvancedKeywordTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserAdvancedLoopTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserAdvancedRunTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserAdvancedSequenceTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserAdvancedTokenTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserAndThenTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserBacktrackableTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserChompIfAstralTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserChompIfTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserChompUntilEndOrTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserChompUntilTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserChompWhileTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserCommentsTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserCommitTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserEndTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserFloatTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserHexIntTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserIndentTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserIntTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserKeywordTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserLargeRopeInputTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserLazyTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserLoopTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserMapChompedStringTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserMapTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserNumberTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserOctalBinaryIntTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserOneOfTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserPipelineTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserPositionTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserProblemTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserSequenceTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserSpacesTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserSpanSequencesTest	out	not compiled: R2 class "parser [json-implicit]" uses packages beyond elm/core	
+elm-parser	ParserSucceedTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserSymbolTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserTokenTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-parser	ParserVariableTest	out	not compiled: R2 class "parser [html-text-main]" uses packages beyond elm/core	
+elm-regex	RegexContainsTest	out	not compiled: R2 class "regex [html-text-main]" uses packages beyond elm/core	
+elm-regex	RegexFindTest	out	not compiled: R2 class "regex [html-text-main]" uses packages beyond elm/core	
+elm-regex	RegexFromStringTest	out	not compiled: R2 class "regex [html-text-main]" uses packages beyond elm/core	
+elm-regex	RegexNeverTest	out	not compiled: R2 class "regex [html-text-main]" uses packages beyond elm/core	
+elm-regex	RegexSplitTest	out	not compiled: R2 class "regex [html-text-main]" uses packages beyond elm/core	
+elm-time	TimeEveryTest	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core	
+elm-time	TimeHereTzUtcTest	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core	
+elm-time	TimePartsTest	out	not compiled: R2 class "time [html-text-main]" uses packages beyond elm/core	
+elm-time	TimePosixTest	out	not compiled: R2 class "time [html-text-main]" uses packages beyond elm/core	
+elm-url	UrlPercentDecodeTest	out	not compiled: R2 class "url [html-text-main]" uses packages beyond elm/core	
+elm-url	UrlPercentEncodeTest	out	not compiled: R2 class "url [html-text-main]" uses packages beyond elm/core	
+elm-url	UrlRoundTripTest	out	not compiled: R2 class "url [html-text-main]" uses packages beyond elm/core	
+stress-elm	ArrayBuilderStress	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ArrayConcatMap	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ArrayFilterRebuild	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ArrayIntersperse	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ArrayMapRoundtrip	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ArrayReverse	out	suite stress-elm is not registered in the `test` binary	
+stress-elm	ArraySort	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ArrayZipUnzip	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripAndThenChain	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripFloat32	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripFloat64	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripGrowingLoopList	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripInt16Mixed	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripInt32	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripInt8	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripListOfListsOfStrings	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripListOfMaybeRecords	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripListOfRecords	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripMixedRecord	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripMixedTupleLoopState	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripNestedBytes	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripNestedList	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripNestedRecord	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripPapReuse	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripString	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripTaggedUnion	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	BytesRoundtripUIntMixed	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	CharArrayRoundtrip	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	CharListRoundtrip	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ClosureAccum	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ClosureCaptureVary	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	DeepTreeMap	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	DiagBytesString	out	not compiled: R2 class "bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	DictFoldRebuild	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	DictFromArrayToArray	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	DictFromListToList	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	DictMapRoundtrip	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	DictUnionDiff	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	DirectCallKernels	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	EcoSystemFileManySmall	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	EcoSystemFileStreams	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	EcoSystemHttpServerHtml	out	not compiled: R2 class "eco/system+html+http+time+url+virtual-dom [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	EcoSystemHttpServerKeepAlive	out	not compiled: R2 class "eco/system+bytes+time+url [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	EcoSystemHttpServerSequential	out	not compiled: R2 class "eco/system+http+time+url [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	EcoSystemProcessKill	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	EcoSystemProcessRun	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	EcoSystemSocket	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	EcoSystemStreamBackpressure	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	EcoSystemStreamIdentityRoundTrip	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	EcoSystemStreamReadUntilClosed	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	EcoSystemTransformChain	out	not compiled: R2 class "eco/system+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	EcoSystemWebSocket	out	not compiled: R2 class "eco/system+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	GetCommentsRepro	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	JsonLargeArray	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	JsonRoundtripArray	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	JsonRoundtripBool	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	JsonRoundtripDict	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	JsonRoundtripFloat	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	JsonRoundtripIndex	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	JsonRoundtripInt	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	JsonRoundtripKeyValuePairs	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	JsonRoundtripNestedTree	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	JsonRoundtripNullable	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	JsonRoundtripObject	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	JsonRoundtripOneOf	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	JsonRoundtripString	out	not compiled: R2 class "json+time" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ListConcatMap	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ListFilterRebuild	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ListIntersperse	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ListMapRoundtrip	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ListReverseStressTest	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ListSort	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ListZipUnzip	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MVarBackgroundWriterLikeStress	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MVarBlockingReadAwaitsPutStress	out	not compiled: R2 class "eco/kernel+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MVarChanPipelineStress	out	not compiled: R2 class "eco/kernel+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MVarChurnNewDropStress	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MVarHoldingClosureStress	out	not compiled: R2 class "eco/kernel+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MVarHoldingEmbeddedConstantsAcrossGC	out	not compiled: R2 class "eco/kernel+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MVarHoldingHugeListAcrossGC	out	not compiled: R2 class "eco/kernel+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MVarHoldingLargeStringAcrossGC	out	not compiled: R2 class "eco/kernel+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MVarHoldingListOfMaybeAcrossGC	out	not compiled: R2 class "eco/kernel+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MVarHoldingMVarStress	out	not compiled: R2 class "eco/kernel+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MVarHoldingNestedRecordAcrossGC	out	not compiled: R2 class "eco/kernel+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MVarHoldingTaskValueStress	out	not compiled: R2 class "eco/kernel+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ManyLiveMVarsStress	out	not compiled: R2 class "eco/kernel+bytes+time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MaybeChainMap	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MixedAlloc	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ModifyMVarAccumulateListStress	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	ModifyMVarCounterStress	out	not compiled: R2 class "eco/kernel+bytes [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	MultiVariantADT	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	NestedArrayMap	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	NestedListMap	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	NestedMaybeMap	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	NestedRecord	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	PartialAppArray	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	PartialAppList	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	RecordUpdateArray	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	RecordUpdateList	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	RecordUpdateRowPoly	out	suite stress-elm is not registered in the `test` binary	
+stress-elm	ResultMapChain	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	SetBuildFold	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	SpawnFanout	out	suite stress-elm is not registered in the `test` binary	
+stress-elm	SpawnGCChurn	out	suite stress-elm is not registered in the `test` binary	
+stress-elm	SpawnThenAndThenChain	out	suite stress-elm is not registered in the `test` binary	
+stress-elm	StringBuildChunk	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	StringSplitJoin	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	TailRecurse	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	TailRecurseCallback	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	TaskAndThenDeepChain	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	TaskAndThenPapCapture	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	TaskSequenceMassive	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	TreeBuildFold	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	TupleMapArray	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	
+stress-elm	TupleMapList	out	not compiled: R2 class "time [json-implicit]" uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	

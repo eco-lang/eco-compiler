@@ -1,0 +1,143 @@
+{
+ "programs": 961,
+ "funcs_per_program_max": 929,
+ "funcs_per_program_median": 5,
+ "largest_functions": [
+  [
+   7369,
+   "eco-divergence/WideClosureArity2047Test",
+   "WideClosureArity2047Test_big_$_1"
+  ],
+  [
+   6719,
+   "eco-divergence/WideClosureArity2047Test",
+   "WideClosureArity2047Test_step7_$_17"
+  ],
+  [
+   4842,
+   "elm/WideRecord1100Test",
+   "WideRecord1100Test_make_$_2"
+  ],
+  [
+   4842,
+   "eco-divergence/WideCtor1100Test",
+   "WideCtor1100Test_make_$_2"
+  ],
+  [
+   4303,
+   "eco-elm/CovInlineManyInlinableCallsInOneFunctionTest",
+   "CovInlineManyInlinableCallsInOneFunctionTest_testValue_$_1"
+  ],
+  [
+   2642,
+   "elm/WideRecord600Test",
+   "WideRecord600Test_make_$_2"
+  ],
+  [
+   2255,
+   "elm/WideRecord1100Test",
+   "WideRecord1100Test_main_$_0"
+  ],
+  [
+   1923,
+   "elm/WideRecordDecoder300Test",
+   "WideRecordDecoder300Test_build_$_2"
+  ],
+  [
+   1349,
+   "eco-divergence/FloatIeeeSemanticsTest",
+   "FloatIeeeSemanticsTest_rows_$_1"
+  ],
+  [
+   1322,
+   "eco-divergence/WideClosureArity2047Test",
+   "WideClosureArity2047Test_step6_$_15"
+  ]
+ ],
+ "deepest_functions": [
+  [
+   8,
+   "elm/DeepNestStressTest",
+   "DeepNestStressTest_main_$_0"
+  ],
+  [
+   7,
+   "elm/ListTakeDropTest",
+   "List_takeFast_$_5"
+  ],
+  [
+   7,
+   "elm/ListRebuildKindPreservationTest",
+   "List_takeFast_$_71"
+  ],
+  [
+   7,
+   "elm/ListRebuildKindPreservationTest",
+   "List_takeFast_$_40"
+  ],
+  [
+   7,
+   "elm/LargeDispatchCaseTest",
+   "LargeDispatchCaseTest_dispatch_$_2"
+  ],
+  [
+   7,
+   "elm/EraseWrapperSetDictTest",
+   "Dict_removeHelp_$_43"
+  ],
+  [
+   7,
+   "elm/EraseWrapperSetDictTest",
+   "Dict_removeHelp_$_20"
+  ],
+  [
+   7,
+   "elm/EraseWrapperFloatTest",
+   "List_takeFast_$_15"
+  ],
+  [
+   7,
+   "elm/DictDiffFoldlStringKeysTest",
+   "List_takeFast_$_44"
+  ],
+  [
+   7,
+   "elm/DictDiffFoldlStringKeysTest",
+   "Dict_removeHelp_$_20"
+  ]
+ ],
+ "multi_result_funcs": [],
+ "multi_result_func_count": 0,
+ "multi_result_ops": {
+  "scf.while": 896,
+  "eco.case": 820,
+  "eco.papCreateGroup": 9
+ },
+ "max_string_literal_utf16": [
+  47,
+  "elm/MutualLetRecIntAfterSiblingCaptureTest"
+ ],
+ "string_literals_over_20000": [],
+ "distinct_ops": 137,
+ "kernel_symbols": 77,
+ "kernels_with_multiple_signatures": [],
+ "value_word_ops_present": {},
+ "caf_memo_signatures": {
+  "() -> !eco.value": 238
+ },
+ "main_signatures": {
+  "() -> !eco.value": 961
+ },
+ "main_bodies": {
+  "eco.call(main) ; eco.return": 961
+ },
+ "eco_global_count": 238,
+ "eco_global_without_caf_memo_func": [],
+ "type_table_attribute_sets": {
+  "ctors fields func_args strings type_meta types": 961
+ },
+ "func_visibility": {
+  "private": 14192
+ },
+ "ops_not_in_current_dialect": {}
+}

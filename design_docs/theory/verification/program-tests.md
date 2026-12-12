@@ -105,6 +105,7 @@ The runners share the corpus and differ in what a pass proves. The table orders 
 | JavaScript runner | The JavaScript back end under Node | The system library behaves the same on both back ends | Its own target, and the last step of `full` |
 | AOT runner | Native executables, compiled by the self-built JavaScript compiler and lowered by the native back end | The native pipeline passes what the JIT passes | The bootstrap's AOT gate; continuous integration on Linux |
 | MLIR equivalence | No run: the MLIR of two bootstrap stages is compared byte for byte | A rebuilt compiler emits the same programs | On request |
+| JVM runner | Java class files lowered by `eco-jvmc` from MLIR compiled under the JVM profile, on the pinned JDK 27 with `-Xverify:all`, one JVM per program | The compiler's output, lowered by a second back end over the Java runtime and kernel, behaves as the directives say: gate G1 (961 elm/core `Html.text` programs) and G2 (78 workers without ports) of `test/jvm/manifest.tsv` | Its own target, `jvm-e2e` (G1; G2 by `--gate G2`); not in `check`, `full` or continuous integration |
 | Conformance scripts | The example echo server and the WebSocket client, on both back ends | The protocols comply with third-party suites | By hand, never in continuous integration |
 
 ### Stress
@@ -116,6 +117,10 @@ The shared harness module (`StressHarness.elm`) runs one iteration per update cy
 ### JavaScript
 
 The JavaScript runner (`test/scripts/run-js-e2e.js`) runs the system suite under Node. The system library promises one Elm interface over two back ends, and running the identical programs with the same directives on both is the check that the wrappers and decoders really are shared. The runner brings a Node twin of the HTTP test server and a stand-in for the browser's request object. The marker that keeps a test off the JavaScript path is for behavior that is genuinely native-only, such as comparing the C++ HTML writer with the Elm reference serializer.
+
+### JVM
+
+The JVM runner (`test/scripts/run-jvm-e2e.js`) runs the elm/core part of the language corpus on the JVM backend ([jvm-backend.md](../backend/jvm-backend.md)). The manifest `test/jvm/manifest.tsv` decides which programs it runs, from their freshly compiled MLIR, and gives a reason for every program it leaves out. Each program is compiled under the JVM profile in a shadow tree (`build/test-jvm/`), never in `build/test/`, so it cannot disturb the native runners' files; its compile cache is keyed on the profile and the compiler, unlike the native harness's. A pass proves the same thing as the JavaScript runner's, for a different back end: the identical program with the identical directives behaves the same on a second target. Its directive reader is a third reader of the grammar, ported from the C++ parser, and it rejects any directive it does not know, so a directive added to the C++ parser must be added to it too. Its own marker, `-- SKIP-JVM:`, needs a reason, and no program uses it. The runner is its own target, outside `check` and `full`, until the JVM backend becomes an output kind of `eco make`.
 
 ### AOT and MLIR equivalence
 
@@ -178,6 +183,7 @@ Parent: [verification.md](verification.md).
 - `test/elm/`, `test/elm-core/` and the other `test/elm-*/` packages, `test/eco-kernel/`, `test/eco-system/`: the corpus. `test/eco-system/EcoSystemTest.hpp`: the system suite's runner.
 - `test/stress-elm/main.cpp`, `test/stress-elm/StressElmTest.hpp`, `test/stress-elm/src/StressHarness.elm`: the stress binary and harness.
 - `test/scripts/run-js-e2e.js`, `test/aot_e2e_main.cpp`, `test/mlir_equivalence_main.cpp`: the JavaScript, AOT and equivalence runners.
+- `test/scripts/run-jvm-e2e.js`, `test/scripts/jvm-e2e/directives.js`, `test/jvm/manifest.tsv`: the JVM runner, its directive reader and its gate manifest (JVM_TEST_001).
 - `test/conformance/autobahn.sh`, `test/conformance/h2spec.sh`, `test/conformance/h2spec-baseline.txt`: the conformance scripts and baseline.
 - `test/TestServerConfig.hpp`, `test/TestHttpServer.hpp`: the HTTP test server and its addresses (`ECO_TEST_HTTP_URL`, `ECO_TEST_HTTPS_URL`).
 - `test/kernel/`, `test/eco-system-core/`: C++ unit tests kept beside the corpus. `test/fixtures/`: the manual hang reproduction.

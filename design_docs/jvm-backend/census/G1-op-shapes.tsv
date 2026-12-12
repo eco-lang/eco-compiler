@@ -1,0 +1,648 @@
+op	shape	occurrences
+arith.addi	(i32, i32) -> (i32)	6
+arith.andi	(i1, i1) -> (i1)	288
+arith.cmpf	(f64, f64) -> (i1)	282
+arith.cmpi	(i32, i32) -> (i1)	5073
+arith.cmpi	(i64, i64) -> (i1)	634
+arith.constant	() -> (i64)	20954
+arith.constant	() -> (i32)	5549
+arith.constant	() -> (f64)	4653
+arith.constant	() -> (i1)	3884
+arith.extui	(i1) -> (i64)	672
+arith.ori	(i1, i1) -> (i1)	94
+arith.select	(i1, i64, i64) -> (i64)	97
+arith.select	(i1, i32, i32) -> (i32)	22
+arith.subi	(i64, i64) -> (i64)	336
+arith.subi	(i32, i32) -> (i32)	38
+arith.xori	(i1, i1) -> (i1)	817
+eco.bool.and	(i1, i1) -> (i1)	1
+eco.bool.not	(i1) -> (i1)	77
+eco.bool.xor	(i1, i1) -> (i1)	63
+eco.box	(i1) -> (!eco.value)	2179
+eco.box	(i64) -> (!eco.value)	26
+eco.box	(f64) -> (!eco.value)	21
+eco.call	(!eco.value, !eco.value) -> (!eco.value)	2835
+eco.call	(!eco.value) -> (!eco.value)	2419
+eco.call	() -> (!eco.value)	1577
+eco.call	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	986
+eco.call	(i64, !eco.value, !eco.value) -> (!eco.value)	788
+eco.call	(!eco.value) -> (i64)	552
+eco.call	(i64, !eco.value) -> (!eco.value)	508
+eco.call	(!eco.value, !eco.value, i64, !eco.value) -> (!eco.value)	460
+eco.call	(i64, i64, !eco.value) -> (!eco.value)	275
+eco.call	(i64) -> (i64)	199
+eco.call	(i64) -> (!eco.value)	174
+eco.call	(!eco.value, i64) -> (!eco.value)	134
+eco.call	(i64, i64) -> (!eco.value)	90
+eco.call	(!eco.value, i64, !eco.value) -> (i64)	86
+eco.call	(!eco.value, !eco.value, i64) -> (!eco.value)	66
+eco.call	() -> (i64)	63
+eco.call	(i64, i64, !eco.value, !eco.value) -> (!eco.value)	57
+eco.call	(i32, !eco.value) -> (!eco.value)	47
+eco.call	(i64, i32, !eco.value) -> (!eco.value)	40
+eco.call	(!eco.value, i64, i64, !eco.value, !eco.value) -> (!eco.value)	40
+eco.call	(i64, !eco.value) -> (i64)	38
+eco.call	(f64) -> (!eco.value)	37
+eco.call	(!eco.value, i64, !eco.value, !eco.value, !eco.value) -> (!eco.value)	36
+eco.call	(!eco.value, i64) -> (i64)	35
+eco.call	(i64, i64) -> (i64)	35
+eco.call	(!eco.value, i64, !eco.value) -> (!eco.value)	29
+eco.call	(!eco.value, f64, !eco.value) -> (f64)	27
+eco.call	(i32) -> (i32)	24
+eco.call	(i32) -> (!eco.value)	22
+eco.call	(!eco.value, !eco.value, i64, !eco.value, !eco.value) -> (!eco.value)	18
+eco.call	(!eco.value, i64, i64) -> (i64)	16
+eco.call	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	16
+eco.call	(!eco.value, !eco.value, i64) -> (i64)	11
+eco.call	(!eco.value, i64) -> (i32)	11
+eco.call	(i64, i64, i64, !eco.value) -> (!eco.value)	11
+eco.call	(f64, !eco.value) -> (!eco.value)	10
+eco.call	(!eco.value, !eco.value) -> (i64)	10
+eco.call	(f64, !eco.value, !eco.value) -> (!eco.value)	8
+eco.call	(i64, i64, i64) -> (i64)	7
+eco.call	(i64, i64, i64) -> (!eco.value)	6
+eco.call	(!eco.value, i64, i64) -> (!eco.value)	6
+eco.call	(i64, i64, i32, !eco.value) -> (!eco.value)	6
+eco.call	(!eco.value, f64, !eco.value) -> (i64)	6
+eco.call	(!eco.value, i32, !eco.value) -> (i64)	6
+eco.call	(i64, f64, !eco.value) -> (!eco.value)	5
+eco.call	(!eco.value, i64, !eco.value, !eco.value) -> (!eco.value)	5
+eco.call	(i64, i64, !eco.value) -> (i64)	5
+eco.call	(i64, i64, !eco.value) -> (i32)	5
+eco.call	(i32, i32) -> (!eco.value)	5
+eco.call	(i32, !eco.value, !eco.value) -> (!eco.value)	4
+eco.call	(f64, f64) -> (!eco.value)	4
+eco.call	(!eco.value, f64, !eco.value, !eco.value, !eco.value) -> (!eco.value)	4
+eco.call	(!eco.value) -> (f64)	4
+eco.call	() -> (f64)	4
+eco.call	(f64, i64) -> (!eco.value)	4
+eco.call	(i32) -> (i64)	4
+eco.call	(!eco.value, !eco.value, !eco.value) -> (i64)	4
+eco.call	(i64, i64, i64, i64, i64) -> (i64)	4
+eco.call	(i64, !eco.value, !eco.value, i64, !eco.value, !eco.value, !eco.value) -> (!eco.value)	3
+eco.call	(f64) -> (f64)	3
+eco.call	(i64, !eco.value, i64) -> (i64)	3
+eco.call	(!eco.value, !eco.value, !eco.value, !eco.value) -> (i64)	3
+eco.call	(i64, !eco.value, !eco.value) -> (i64)	3
+eco.call	(i64, i64, !eco.value) -> (f64)	3
+eco.call	(i32, i64) -> (!eco.value)	2
+eco.call	(!eco.value, i32, !eco.value, !eco.value, !eco.value) -> (!eco.value)	2
+eco.call	(!eco.value, !eco.value, !eco.value, !eco.value, i64, !eco.value, !eco.value) -> (!eco.value)	2
+eco.call	(!eco.value, !eco.value, !eco.value, i64) -> (i64)	2
+eco.call	(i64, i64, i64, i64) -> (i64)	2
+eco.call	(i64, !eco.value, !eco.value, i64, i64, !eco.value, !eco.value) -> (!eco.value)	2
+eco.call	(i64, i64, f64, !eco.value) -> (!eco.value)	2
+eco.call	(!eco.value, f64) -> (!eco.value)	1
+eco.call	(!eco.value, f64) -> (f64)	1
+eco.call	(f64, i64) -> (i64)	1
+eco.call	(i64, !eco.value, i64) -> (!eco.value)	1
+eco.call	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.call	(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, !eco.value) -> (!eco.value)	1
+eco.call	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, i64) -> (i64)	1
+eco.call	(i64, !eco.value) -> (i32)	1
+eco.call	(i64, !eco.value) -> (f64)	1
+eco.call	(!eco.value, f64, i64, !eco.value) -> (f64)	1
+eco.call	(!eco.value, i64, i64, !eco.value) -> (i64)	1
+eco.call	(i64, f64, i32, !eco.value, i64) -> (i64)	1
+eco.call	(i64, f64, i32, !eco.value) -> (!eco.value)	1
+eco.call	(!eco.value, i64, !eco.value, i64) -> (!eco.value)	1
+eco.call	(!eco.value) -> (i32)	1
+eco.call	(i64, f64) -> (!eco.value)	1
+eco.call	(i64, i32) -> (!eco.value)	1
+eco.call	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.case	(i1) -> (!eco.value)	5142
+eco.case	(i1) -> (i64)	832
+eco.case	(i1) -> (i64, !eco.value, i1, i64)	186
+eco.case	(i1) -> (!eco.value, !eco.value, i1, !eco.value)	136
+eco.case	(!eco.value) -> (!eco.value)	94
+eco.case	(i1) -> (i64, i64, !eco.value, i1, !eco.value)	75
+eco.case	(i1) -> (!eco.value, i64, i1, !eco.value)	74
+eco.case	(i1) -> (i1)	69
+eco.case	(i1) -> (!eco.value, !eco.value, i64, i1, !eco.value)	60
+eco.case	(i1) -> (!eco.value, i1, !eco.value)	43
+eco.case	(i1) -> (i64, !eco.value, i1, !eco.value)	36
+eco.case	(i1) -> (i64, i64, i1, i64)	33
+eco.case	(i64) -> (!eco.value)	32
+eco.case	(i1) -> (f64)	32
+eco.case	(!eco.value) -> (i64)	21
+eco.case	(i1) -> (i64, !eco.value, !eco.value, i1, !eco.value)	20
+eco.case	(i1) -> (!eco.value, i64, i64, !eco.value, !eco.value, i1, !eco.value)	20
+eco.case	(i1) -> (!eco.value, !eco.value, !eco.value, i1, !eco.value)	20
+eco.case	(i32) -> (!eco.value)	14
+eco.case	(i1) -> (i64, i1, i64)	13
+eco.case	(i1) -> (i32)	11
+eco.case	(i1) -> (!eco.value, i64, !eco.value, i1, i64)	9
+eco.case	(i1) -> (!eco.value, i64, i1, i64)	8
+eco.case	(i64) -> (i64)	7
+eco.case	(!eco.value) -> (!eco.value, !eco.value, i1, !eco.value)	6
+eco.case	(i1) -> (i64, !eco.value, !eco.value, i1, i64)	6
+eco.case	(!eco.value) -> (!eco.value, i1, !eco.value)	6
+eco.case	(i1) -> (!eco.value, i64, !eco.value, i1, !eco.value)	5
+eco.case	(i1) -> (i64, i1, !eco.value)	5
+eco.case	(i1) -> (!eco.value, i64, i64, i1, i64)	5
+eco.case	(i1) -> (i64, i64, !eco.value, i1, i64)	5
+eco.case	(i1) -> (i64, i64, !eco.value, i1, i32)	5
+eco.case	(i1) -> (i64, i64, i64, !eco.value, i1, !eco.value)	5
+eco.case	(i1) -> (f64, !eco.value, i1, !eco.value)	4
+eco.case	(!eco.value) -> (i64, !eco.value, i1, !eco.value)	4
+eco.case	(i1) -> (!eco.value, i64, i64, i1, !eco.value)	4
+eco.case	(i1) -> (i64, i64, i1, !eco.value)	3
+eco.case	(i1) -> (i64, i64, !eco.value, i1, f64)	3
+eco.case	(!eco.value) -> (f64, !eco.value, i1, !eco.value)	2
+eco.case	(i1) -> (!eco.value, i64, !eco.value, !eco.value, i1, !eco.value)	2
+eco.case	(!eco.value) -> (!eco.value, i64, i1, !eco.value)	2
+eco.case	(!eco.value) -> (!eco.value, i64, i64, i1, !eco.value)	2
+eco.case	(i1) -> (i64, i64, i64, i1, !eco.value)	1
+eco.case	(i64) -> (!eco.value, i64, i1, !eco.value)	1
+eco.case	(i1) -> (i64, i64, i64, i1, i64)	1
+eco.case	(i64) -> (i64, !eco.value, i1, i64)	1
+eco.case	(!eco.value) -> (i64, !eco.value, i1, i64)	1
+eco.case	(i1) -> (!eco.value, f64, i1, !eco.value)	1
+eco.case	(i1) -> (!eco.value, f64, i1, f64)	1
+eco.case	(i32) -> (i64)	1
+eco.case	(!eco.value) -> (i64, !eco.value, !eco.value, i1, i64)	1
+eco.case	(i64) -> (i64, !eco.value, !eco.value, i1, i64)	1
+eco.case	(i1) -> (i64, !eco.value, i1, f64)	1
+eco.case	(i1) -> (!eco.value, i1, i64)	1
+eco.case	(!eco.value) -> (!eco.value, i1, i64)	1
+eco.case	(i1) -> (!eco.value, !eco.value, i64, !eco.value, i1, !eco.value)	1
+eco.char.cmp_order	(i32, i32) -> (!eco.value)	15
+eco.char.eq	(i32, i32) -> (i1)	13
+eco.char.fromInt	(i64) -> (i32)	1194
+eco.char.ge	(i32, i32) -> (i1)	3
+eco.char.gt	(i32, i32) -> (i1)	3
+eco.char.le	(i32, i32) -> (i1)	1
+eco.char.lt	(i32, i32) -> (i1)	8
+eco.char.ne	(i32, i32) -> (i1)	6
+eco.char.toInt	(i32) -> (i64)	563
+eco.constant	() -> (!eco.value)	7712
+eco.constant.null_cons	() -> (!eco.value)	1051
+eco.construct.custom	(!eco.value) -> (!eco.value)	2251
+eco.construct.custom	(i64) -> (!eco.value)	558
+eco.construct.custom	(!eco.value, i64, !eco.value, !eco.value, !eco.value) -> (!eco.value)	353
+eco.construct.custom	(i64, i64, !eco.value, !eco.value) -> (!eco.value)	345
+eco.construct.custom	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	201
+eco.construct.custom	(f64) -> (!eco.value)	186
+eco.construct.custom	(!eco.value, i64, i64, !eco.value, !eco.value) -> (!eco.value)	183
+eco.construct.custom	(!eco.value, !eco.value, i64, !eco.value, !eco.value) -> (!eco.value)	156
+eco.construct.custom	(i32) -> (!eco.value)	121
+eco.construct.custom	(!eco.value, !eco.value) -> (!eco.value)	51
+eco.construct.custom	(!eco.value, f64, !eco.value, !eco.value, !eco.value) -> (!eco.value)	50
+eco.construct.custom	(i64, i64) -> (!eco.value)	49
+eco.construct.custom	(i64, !eco.value) -> (!eco.value)	43
+eco.construct.custom	(!eco.value, i64) -> (!eco.value)	40
+eco.construct.custom	(!eco.value, i32, !eco.value, !eco.value, !eco.value) -> (!eco.value)	25
+eco.construct.custom	(f64, f64) -> (!eco.value)	19
+eco.construct.custom	(!eco.value, i64, !eco.value) -> (!eco.value)	16
+eco.construct.custom	(f64, f64, f64) -> (!eco.value)	15
+eco.construct.custom	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	10
+eco.construct.custom	(i64, i64, i64) -> (!eco.value)	8
+eco.construct.custom	(i64, i32) -> (!eco.value)	5
+eco.construct.custom	(i64, i64, i64, i64) -> (!eco.value)	4
+eco.construct.custom	(i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value) -> (!eco.value)	2
+eco.construct.custom	(i64, f64) -> (!eco.value)	2
+eco.construct.custom	(i64, f64, i64) -> (!eco.value)	2
+eco.construct.custom	(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f64, i32) -> (!eco.value)	2
+eco.construct.custom	(i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value) -> (!eco.value)	2
+eco.construct.custom	(i64, !eco.value, !eco.value) -> (!eco.value)	1
+eco.construct.list	(i64, !eco.value) -> (!eco.value)	2813
+eco.construct.list	(!eco.value, !eco.value) -> (!eco.value)	1946
+eco.construct.list	(f64, !eco.value) -> (!eco.value)	469
+eco.construct.list	(i32, !eco.value) -> (!eco.value)	267
+eco.construct.record	(i64, !eco.value, !eco.value) -> (!eco.value)	126
+eco.construct.record	(i64) -> (!eco.value)	67
+eco.construct.record	(i64, !eco.value) -> (!eco.value)	49
+eco.construct.record	(!eco.value) -> (!eco.value)	40
+eco.construct.record	(i64, i64) -> (!eco.value)	27
+eco.construct.record	(!eco.value, !eco.value) -> (!eco.value)	24
+eco.construct.record	(i64, i64, !eco.value, !eco.value) -> (!eco.value)	18
+eco.construct.record	(f64, f64) -> (!eco.value)	15
+eco.construct.record	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	11
+eco.construct.record	(f64, f64, f64) -> (!eco.value)	10
+eco.construct.record	(i64, i64, i64) -> (!eco.value)	9
+eco.construct.record	(f64) -> (!eco.value)	7
+eco.construct.record	(i64, i64, !eco.value) -> (!eco.value)	6
+eco.construct.record	(i64, f64) -> (!eco.value)	4
+eco.construct.record	(f64, i64) -> (!eco.value)	4
+eco.construct.record	(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (!eco.value)	4
+eco.construct.record	(i32, i64) -> (!eco.value)	3
+eco.construct.record	(i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	3
+eco.construct.record	(i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	3
+eco.construct.record	(i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	3
+eco.construct.record	(i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	3
+eco.construct.record	(i64, i64, i64, i64, i64, i64) -> (!eco.value)	2
+eco.construct.record	(i32) -> (!eco.value)	2
+eco.construct.record	(i64, i64, i64, i64, !eco.value) -> (!eco.value)	2
+eco.construct.record	(i32, i64, f64) -> (!eco.value)	1
+eco.construct.record	(i64, i64, i64, i64, i64) -> (!eco.value)	1
+eco.construct.record	(i64, i64, i64, i64, i64, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.construct.record	(i64, i64, i64, i64, i64, i64, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.construct.record	(i64, f64, i64) -> (!eco.value)	1
+eco.construct.record	(i64, i64, i64, i64, i64, i64, i64, i64) -> (!eco.value)	1
+eco.construct.record	(i64, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.construct.record	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.construct.record	(i64, f64, !eco.value) -> (!eco.value)	1
+eco.construct.record	(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (!eco.value)	1
+eco.construct.record	(i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.construct.record	(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f64, i32, i64, i64, !eco.value) -> (!eco.value)	1
+eco.construct.record	(i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, i64, f64, i32, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.construct.record	(i64, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.construct.tuple2	(!eco.value, !eco.value) -> (!eco.value)	696
+eco.construct.tuple2	(i64, i64) -> (!eco.value)	221
+eco.construct.tuple2	(i64, !eco.value) -> (!eco.value)	181
+eco.construct.tuple2	(!eco.value, i64) -> (!eco.value)	86
+eco.construct.tuple2	(f64, f64) -> (!eco.value)	41
+eco.construct.tuple2	(i32, i32) -> (!eco.value)	30
+eco.construct.tuple2	(f64, i64) -> (!eco.value)	22
+eco.construct.tuple2	(f64, !eco.value) -> (!eco.value)	11
+eco.construct.tuple2	(i64, f64) -> (!eco.value)	10
+eco.construct.tuple2	(i64, i32) -> (!eco.value)	5
+eco.construct.tuple2	(!eco.value, f64) -> (!eco.value)	2
+eco.construct.tuple2	(i32, !eco.value) -> (!eco.value)	2
+eco.construct.tuple2	(i32, i64) -> (!eco.value)	2
+eco.construct.tuple3	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	52
+eco.construct.tuple3	(i64, i64, i64) -> (!eco.value)	45
+eco.construct.tuple3	(f64, f64, f64) -> (!eco.value)	21
+eco.construct.tuple3	(i32, i32, i32) -> (!eco.value)	18
+eco.construct.tuple3	(i64, i64, !eco.value) -> (!eco.value)	5
+eco.construct.tuple3	(i64, !eco.value, !eco.value) -> (!eco.value)	4
+eco.construct.tuple3	(i64, f64, !eco.value) -> (!eco.value)	2
+eco.construct.tuple3	(i64, i64, f64) -> (!eco.value)	2
+eco.construct.tuple3	(!eco.value, i64, i64) -> (!eco.value)	1
+eco.construct.tuple3	(!eco.value, !eco.value, i64) -> (!eco.value)	1
+eco.construct.tuple3	(!eco.value, !eco.value, f64) -> (!eco.value)	1
+eco.construct.tuple3	(i64, f64, i32) -> (!eco.value)	1
+eco.construct.tuple3	(i32, i32, i64) -> (!eco.value)	1
+eco.construct.tuple3	(i64, f64, i64) -> (!eco.value)	1
+eco.construct.tuple3	(f64, !eco.value, f64) -> (!eco.value)	1
+eco.construct.tuple3	(f64, i64, f64) -> (!eco.value)	1
+eco.dbg	(!eco.value, !eco.value) -> ()	1953
+eco.dbg	(!eco.value, i64) -> ()	963
+eco.dbg	(!eco.value, f64) -> ()	103
+eco.dbg	(!eco.value, i32) -> ()	25
+eco.float.abs	(f64) -> (f64)	3
+eco.float.acos	(f64) -> (f64)	2
+eco.float.add	(f64, f64) -> (f64)	1220
+eco.float.asin	(f64) -> (f64)	2
+eco.float.atan	(f64) -> (f64)	2
+eco.float.atan2	(f64, f64) -> (f64)	2
+eco.float.ceiling	(f64) -> (i64)	569
+eco.float.cmp_order	(f64, f64) -> (!eco.value)	25
+eco.float.cos	(f64) -> (f64)	2
+eco.float.div	(f64, f64) -> (f64)	758
+eco.float.eq	(f64, f64) -> (i1)	13
+eco.float.floor	(f64) -> (i64)	88
+eco.float.ge	(f64, f64) -> (i1)	10
+eco.float.gt	(f64, f64) -> (i1)	17
+eco.float.isInfinite	(f64) -> (i1)	6
+eco.float.isNaN	(f64) -> (i1)	7
+eco.float.le	(f64, f64) -> (i1)	6
+eco.float.log	(f64) -> (f64)	1128
+eco.float.lt	(f64, f64) -> (i1)	14
+eco.float.max	(f64, f64) -> (f64)	21
+eco.float.min	(f64, f64) -> (f64)	16
+eco.float.mul	(f64, f64) -> (f64)	585
+eco.float.ne	(f64, f64) -> (i1)	7
+eco.float.negate	(f64) -> (f64)	129
+eco.float.pow	(f64, f64) -> (f64)	6
+eco.float.round	(f64) -> (i64)	588
+eco.float.sin	(f64) -> (f64)	2
+eco.float.sqrt	(f64) -> (f64)	6
+eco.float.sub	(f64, f64) -> (f64)	1144
+eco.float.tan	(f64) -> (f64)	2
+eco.float.truncate	(f64) -> (i64)	14
+eco.get_tag	(!eco.value) -> (i32)	4937
+eco.global	() -> ()	238
+eco.int.abs	(i64) -> (i64)	4
+eco.int.add	(i64, i64) -> (i64)	10249
+eco.int.and	(i64, i64) -> (i64)	152
+eco.int.cmp_order	(i64, i64) -> (!eco.value)	149
+eco.int.complement	(i64) -> (i64)	2
+eco.int.div	(i64, i64) -> (i64)	44
+eco.int.eq	(i64, i64) -> (i1)	1503
+eco.int.ge	(i64, i64) -> (i1)	113
+eco.int.gt	(i64, i64) -> (i1)	696
+eco.int.le	(i64, i64) -> (i1)	296
+eco.int.lt	(i64, i64) -> (i1)	224
+eco.int.modby	(i64, i64) -> (i64)	1175
+eco.int.mul	(i64, i64) -> (i64)	1111
+eco.int.ne	(i64, i64) -> (i1)	6
+eco.int.negate	(i64) -> (i64)	256
+eco.int.or	(i64, i64) -> (i64)	4
+eco.int.pow	(i64, i64) -> (i64)	10
+eco.int.remainderby	(i64, i64) -> (i64)	32
+eco.int.shl	(i64, i64) -> (i64)	67
+eco.int.shr	(i64, i64) -> (i64)	39
+eco.int.shru	(i64, i64) -> (i64)	244
+eco.int.sub	(i64, i64) -> (i64)	754
+eco.int.toFloat	(i64) -> (f64)	1934
+eco.int.xor	(i64, i64) -> (i64)	4
+eco.list.all	(!eco.value, !eco.value) -> (!eco.value)	2
+eco.list.any	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	2
+eco.list.any	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	2
+eco.list.any	(!eco.value, !eco.value) -> (!eco.value)	2
+eco.list.append	(!eco.value, !eco.value) -> (!eco.value)	70
+eco.list.concat	(!eco.value) -> (!eco.value)	17
+eco.list.drop	(i64, !eco.value) -> (!eco.value)	11
+eco.list.filter	(!eco.value, !eco.value) -> (!eco.value)	32
+eco.list.filter	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	8
+eco.list.filter	(!eco.value, !eco.value, i64) -> (!eco.value)	1
+eco.list.filter_map	(!eco.value, !eco.value) -> (!eco.value)	18
+eco.list.foldl	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	564
+eco.list.foldl	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	311
+eco.list.foldl	(!eco.value, i64, !eco.value) -> (i64)	45
+eco.list.foldl	(!eco.value, f64, !eco.value) -> (f64)	15
+eco.list.foldl	(!eco.value, !eco.value, !eco.value, f64) -> (!eco.value)	1
+eco.list.foldl	(!eco.value, !eco.value, !eco.value, i64) -> (!eco.value)	1
+eco.list.foldr	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	311
+eco.list.foldr	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	146
+eco.list.foldr	(!eco.value, f64, !eco.value) -> (f64)	1
+eco.list.foldr	(!eco.value, i64, !eco.value) -> (i64)	1
+eco.list.foldr	(!eco.value, !eco.value, !eco.value, f64) -> (!eco.value)	1
+eco.list.foldr	(!eco.value, !eco.value, !eco.value, i64) -> (!eco.value)	1
+eco.list.indexed_map	(!eco.value, !eco.value) -> (!eco.value)	21
+eco.list.indexed_map	(!eco.value, !eco.value, i64) -> (!eco.value)	9
+eco.list.length	(!eco.value) -> (i64)	120
+eco.list.map	(!eco.value, !eco.value) -> (!eco.value)	255
+eco.list.map	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	42
+eco.list.map	(!eco.value, !eco.value, i64) -> (!eco.value)	34
+eco.list.map	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	16
+eco.list.map	(!eco.value, !eco.value, i64, i64) -> (!eco.value)	3
+eco.list.map	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	2
+eco.list.map	(!eco.value, !eco.value, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (!eco.value)	1
+eco.list.map	(!eco.value, !eco.value, i32) -> (!eco.value)	1
+eco.list.map	(!eco.value, !eco.value, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (!eco.value)	1
+eco.list.map	(!eco.value, !eco.value, f64) -> (!eco.value)	1
+eco.list.map2	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	18
+eco.list.map3	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	4
+eco.list.map4	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	2
+eco.list.map5	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	2
+eco.list.reverse	(!eco.value) -> (!eco.value)	407
+eco.list.sort_with	(!eco.value, !eco.value) -> (!eco.value)	28
+eco.list.take	(i64, !eco.value) -> (!eco.value)	9
+eco.list.unwrap_yield	(i1) -> ()	18
+eco.list.unwrap_yield	(!eco.value) -> ()	14
+eco.list.unwrap_yield	(i64) -> ()	3
+eco.list.unwrap_yield	(f64) -> ()	1
+eco.papCreate	() -> (!eco.value)	1868
+eco.papCreate	(i64) -> (!eco.value)	139
+eco.papCreate	(!eco.value) -> (!eco.value)	98
+eco.papCreate	(!eco.value, !eco.value) -> (!eco.value)	89
+eco.papCreate	(f64) -> (!eco.value)	19
+eco.papCreate	(i32) -> (!eco.value)	16
+eco.papCreate	(i64, i64) -> (!eco.value)	10
+eco.papCreate	(i32, f64, !eco.value, i64, !eco.value) -> (!eco.value)	4
+eco.papCreate	(!eco.value, i64) -> (!eco.value)	3
+eco.papCreate	(i64, !eco.value) -> (!eco.value)	2
+eco.papCreate	(i64, i64, i64) -> (!eco.value)	2
+eco.papCreate	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.papCreate	(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (!eco.value)	1
+eco.papCreateGroup	() -> (!eco.value, !eco.value)	4
+eco.papCreateGroup	(i64, i64, i64, i64, i64, i64, i64, i64) -> (!eco.value, !eco.value)	2
+eco.papCreateGroup	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value, !eco.value, !eco.value)	1
+eco.papCreateGroup	(i64, i64) -> (!eco.value, !eco.value)	1
+eco.papCreateGroup	(!eco.value, i64, i64, f64) -> (!eco.value, !eco.value)	1
+eco.papExtend	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	2471
+eco.papExtend	(!eco.value, i64, !eco.value) -> (!eco.value)	1513
+eco.papExtend	(!eco.value, !eco.value) -> (!eco.value)	552
+eco.papExtend	(!eco.value, i64) -> (!eco.value)	308
+eco.papExtend	(!eco.value, f64, !eco.value) -> (!eco.value)	260
+eco.papExtend	(!eco.value, i64) -> (i64)	215
+eco.papExtend	(!eco.value, i32, !eco.value) -> (!eco.value)	150
+eco.papExtend	(!eco.value, i32) -> (!eco.value)	89
+eco.papExtend	(!eco.value, f64) -> (!eco.value)	88
+eco.papExtend	(!eco.value, !eco.value) -> (i64)	68
+eco.papExtend	(!eco.value, i64, i64) -> (i64)	50
+eco.papExtend	(!eco.value, i64, !eco.value) -> (i64)	48
+eco.papExtend	(!eco.value, i64, i64) -> (!eco.value)	16
+eco.papExtend	(!eco.value, f64) -> (f64)	15
+eco.papExtend	(!eco.value, i64, !eco.value, !eco.value) -> (!eco.value)	13
+eco.papExtend	(!eco.value, !eco.value, i64) -> (!eco.value)	13
+eco.papExtend	(!eco.value, !eco.value, i64) -> (i64)	13
+eco.papExtend	(!eco.value, f64, f64) -> (f64)	11
+eco.papExtend	(!eco.value, i64) -> (f64)	8
+eco.papExtend	(!eco.value, !eco.value, !eco.value) -> (i64)	8
+eco.papExtend	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	7
+eco.papExtend	(!eco.value, !eco.value) -> (f64)	7
+eco.papExtend	(!eco.value, i64, i64, i64) -> (i64)	6
+eco.papExtend	(!eco.value, f64) -> (i64)	5
+eco.papExtend	(!eco.value, i64, !eco.value, i64) -> (i64)	5
+eco.papExtend	(!eco.value, !eco.value) -> (i32)	5
+eco.papExtend	(!eco.value, i64, i64, !eco.value) -> (!eco.value)	4
+eco.papExtend	(!eco.value, i64) -> (i32)	4
+eco.papExtend	(!eco.value, !eco.value, i64, i64) -> (i64)	3
+eco.papExtend	(!eco.value, !eco.value, i64, !eco.value) -> (i64)	3
+eco.papExtend	(!eco.value, f64, i32, !eco.value, !eco.value, i64, f64, i32) -> (!eco.value)	2
+eco.papExtend	(!eco.value, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32) -> (!eco.value)	2
+eco.papExtend	(!eco.value, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64) -> (!eco.value)	2
+eco.papExtend	(!eco.value, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value) -> (!eco.value)	2
+eco.papExtend	(!eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value) -> (!eco.value)	2
+eco.papExtend	(!eco.value, i64, i64, i64, i64, i64, i64, i64) -> (!eco.value)	2
+eco.papExtend	(!eco.value, !eco.value, i64, !eco.value) -> (!eco.value)	2
+eco.papExtend	(!eco.value, i64, !eco.value, !eco.value, i64) -> (i64)	2
+eco.papExtend	(!eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value) -> (!eco.value)	1
+eco.papExtend	(!eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64) -> (i64)	1
+eco.papExtend	(!eco.value, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f64, i32, i64, i64, i64, f64, i32, i64, i64) -> (!eco.value)	1
+eco.papExtend	(!eco.value, i64, i64, i64, i64, i64, !eco.value, i64, i64, i64, i64, i64, i64, !eco.value, i64, i64, i64, i64, i64, i64, i64) -> (!eco.value)	1
+eco.papExtend	(!eco.value, i64, i64, i64, f64, i32, i64, i64, i64, i64, i64, i64, i64, i64, i64, f64) -> (i64)	1
+eco.papExtend	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.papExtend	(!eco.value, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (!eco.value)	1
+eco.papExtend	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.papExtend	(!eco.value, !eco.value, !eco.value, !eco.value, i64) -> (i64)	1
+eco.papExtend	(!eco.value, i64, i64, i64, i64) -> (!eco.value)	1
+eco.papExtend	(!eco.value, i64, i64, i64) -> (!eco.value)	1
+eco.papExtend	(!eco.value, i32) -> (i32)	1
+eco.papExtend	(!eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value, i64, f64, i32, !eco.value, !eco.value) -> (i64)	1
+eco.papExtend	(!eco.value, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (!eco.value)	1
+eco.project.closure	(!eco.value) -> (!eco.value)	764
+eco.project.closure	(!eco.value) -> (i64)	105
+eco.project.closure	(!eco.value) -> (f64)	3
+eco.project.closure	(!eco.value) -> (i32)	1
+eco.project.custom	(!eco.value) -> (!eco.value)	6395
+eco.project.custom	(!eco.value) -> (i64)	2250
+eco.project.custom	(!eco.value) -> (f64)	1297
+eco.project.custom	(!eco.value) -> (i32)	1252
+eco.project.list_head	(!eco.value) -> (!eco.value)	1289
+eco.project.list_head	(!eco.value) -> (i64)	946
+eco.project.list_head	(!eco.value) -> (f64)	171
+eco.project.list_head	(!eco.value) -> (i32)	117
+eco.project.list_tail	(!eco.value) -> (!eco.value)	2543
+eco.project.record	(!eco.value) -> (!eco.value)	2065
+eco.project.record	(!eco.value) -> (i64)	1235
+eco.project.record	(!eco.value) -> (f64)	736
+eco.project.record	(!eco.value) -> (i32)	722
+eco.project.tuple2	(!eco.value) -> (!eco.value)	2525
+eco.project.tuple2	(!eco.value) -> (i64)	521
+eco.project.tuple2	(!eco.value) -> (f64)	75
+eco.project.tuple2	(!eco.value) -> (i32)	65
+eco.project.tuple3	(!eco.value) -> (i64)	94
+eco.project.tuple3	(!eco.value) -> (!eco.value)	58
+eco.project.tuple3	(!eco.value) -> (f64)	41
+eco.project.tuple3	(!eco.value) -> (i32)	31
+eco.return	(!eco.value) -> ()	12412
+eco.return	(i64) -> ()	1548
+eco.return	(f64) -> ()	174
+eco.return	(i32) -> ()	58
+eco.span.length	(!eco.value) -> (i64)	717
+eco.string.cmp3	(!eco.value, !eco.value) -> (i64)	96
+eco.string.cmp_order	(!eco.value, !eco.value) -> (!eco.value)	29
+eco.string.eq	(!eco.value, !eco.value) -> (i1)	70
+eco.string.from_float	(f64) -> (!eco.value)	14
+eco.string.from_int	(i64) -> (!eco.value)	805
+eco.string_literal	() -> (!eco.value)	7320
+eco.type_table	() -> ()	961
+eco.unbox	(!eco.value) -> (i1)	684
+eco.unbox	(!eco.value) -> (i64)	33
+eco.unbox	(!eco.value) -> (f64)	27
+eco.unbox	(!eco.value) -> (i32)	10
+eco.value.eq	(!eco.value, !eco.value) -> (i1)	309
+eco.yield	(!eco.value) -> ()	10788
+eco.yield	(i64) -> ()	1768
+eco.yield	(i64, !eco.value, i1, i64) -> ()	379
+eco.yield	(!eco.value, !eco.value, i1, !eco.value) -> ()	290
+eco.yield	(!eco.value, i64, i1, !eco.value) -> ()	157
+eco.yield	(i64, i64, !eco.value, i1, !eco.value) -> ()	150
+eco.yield	(i1) -> ()	138
+eco.yield	(!eco.value, !eco.value, i64, i1, !eco.value) -> ()	120
+eco.yield	(!eco.value, i1, !eco.value) -> ()	110
+eco.yield	(i64, !eco.value, i1, !eco.value) -> ()	84
+eco.yield	(i64, i64, i1, i64) -> ()	66
+eco.yield	(f64) -> ()	64
+eco.yield	(i64, !eco.value, !eco.value, i1, !eco.value) -> ()	40
+eco.yield	(!eco.value, i64, i64, !eco.value, !eco.value, i1, !eco.value) -> ()	40
+eco.yield	(!eco.value, !eco.value, !eco.value, i1, !eco.value) -> ()	40
+eco.yield	(i64, i1, i64) -> ()	26
+eco.yield	(i32) -> ()	22
+eco.yield	(!eco.value, i64, !eco.value, i1, i64) -> ()	18
+eco.yield	(i64, !eco.value, !eco.value, i1, i64) -> ()	18
+eco.yield	(!eco.value, i64, i1, i64) -> ()	16
+eco.yield	(f64, !eco.value, i1, !eco.value) -> ()	14
+eco.yield	(!eco.value, i64, i64, i1, !eco.value) -> ()	14
+eco.yield	(!eco.value, i64, !eco.value, i1, !eco.value) -> ()	10
+eco.yield	(i64, i1, !eco.value) -> ()	10
+eco.yield	(!eco.value, i64, i64, i1, i64) -> ()	10
+eco.yield	(i64, i64, !eco.value, i1, i64) -> ()	10
+eco.yield	(i64, i64, !eco.value, i1, i32) -> ()	10
+eco.yield	(i64, i64, i64, !eco.value, i1, !eco.value) -> ()	10
+eco.yield	(i64, i64, i1, !eco.value) -> ()	6
+eco.yield	(i64, i64, !eco.value, i1, f64) -> ()	6
+eco.yield	(!eco.value, i1, i64) -> ()	5
+eco.yield	(!eco.value, i64, !eco.value, !eco.value, i1, !eco.value) -> ()	4
+eco.yield	(i64, i64, i64, i1, !eco.value) -> ()	2
+eco.yield	(i64, i64, i64, i1, i64) -> ()	2
+eco.yield	(!eco.value, f64, i1, !eco.value) -> ()	2
+eco.yield	(!eco.value, f64, i1, f64) -> ()	2
+eco.yield	(i64, !eco.value, i1, f64) -> ()	2
+eco.yield	(!eco.value, !eco.value, i64, !eco.value, i1, !eco.value) -> ()	2
+scf.condition	(i1, i64, !eco.value, i1, i64) -> ()	183
+scf.condition	(i1, !eco.value, !eco.value, i1, !eco.value) -> ()	129
+scf.condition	(i1, !eco.value, !eco.value, i64) -> ()	97
+scf.condition	(i1, !eco.value, i64, i1, !eco.value) -> ()	74
+scf.condition	(i1, i64, i64, !eco.value, i1, !eco.value) -> ()	70
+scf.condition	(i1, !eco.value, !eco.value, i64, i1, !eco.value) -> ()	60
+scf.condition	(i1, !eco.value, i1, !eco.value) -> ()	40
+scf.condition	(i1, !eco.value, i1, i64) -> ()	39
+scf.condition	(i1, i64, i64, i1, i64) -> ()	33
+scf.condition	(i1, i64, !eco.value, i1, !eco.value) -> ()	30
+scf.condition	(i1, !eco.value, i64, i64, !eco.value, !eco.value, i1, !eco.value) -> ()	20
+scf.condition	(i1, !eco.value, !eco.value, !eco.value, i1, !eco.value) -> ()	20
+scf.condition	(i1, i64, i1, i64) -> ()	12
+scf.condition	(i1, i64, !eco.value, !eco.value, i1, !eco.value) -> ()	11
+scf.condition	(i1, !eco.value, i64, i1, i64) -> ()	8
+scf.condition	(i1, !eco.value, i64, !eco.value, i1, i64) -> ()	7
+scf.condition	(i1, !eco.value, i64, !eco.value, i1, !eco.value) -> ()	5
+scf.condition	(i1, i64, i1, !eco.value) -> ()	5
+scf.condition	(i1, !eco.value, i64, i64, i1, i64) -> ()	5
+scf.condition	(i1, i64, i64, !eco.value, i1, i64) -> ()	5
+scf.condition	(i1, i64, i64, !eco.value, i1, i32) -> ()	5
+scf.condition	(i1, i64, i64, i64, !eco.value, i1, !eco.value) -> ()	5
+scf.condition	(i1, !eco.value, i1, f64) -> ()	5
+scf.condition	(i1, !eco.value, i64, i64, i1, !eco.value) -> ()	4
+scf.condition	(i1, !eco.value, i1, i32) -> ()	4
+scf.condition	(i1, f64, !eco.value, i1, !eco.value) -> ()	3
+scf.condition	(i1, i64, i64, i1, !eco.value) -> ()	3
+scf.condition	(i1, i64, !eco.value, !eco.value, i1, i64) -> ()	3
+scf.condition	(i1, i64, i64, !eco.value, i1, f64) -> ()	3
+scf.condition	(i1, !eco.value, i64, !eco.value, !eco.value, i1, !eco.value) -> ()	2
+scf.condition	(i1, i64, i64, i64, i1, !eco.value) -> ()	1
+scf.condition	(i1, i64, i64, i64, i1, i64) -> ()	1
+scf.condition	(i1, !eco.value, f64, i1, !eco.value) -> ()	1
+scf.condition	(i1, !eco.value, f64, i1, f64) -> ()	1
+scf.condition	(i1, i64, !eco.value, i1, f64) -> ()	1
+scf.condition	(i1, !eco.value, !eco.value, i64, !eco.value, i1, !eco.value) -> ()	1
+scf.if	(i1) -> (i64)	130
+scf.if	(i1) -> (i32)	22
+scf.while	(i64, !eco.value, i1, i64) -> (i64, !eco.value, i1, i64)	183
+scf.while	(!eco.value, !eco.value, i1, !eco.value) -> (!eco.value, !eco.value, i1, !eco.value)	129
+scf.while	(!eco.value, !eco.value, i64) -> (!eco.value, !eco.value, i64)	97
+scf.while	(!eco.value, i64, i1, !eco.value) -> (!eco.value, i64, i1, !eco.value)	74
+scf.while	(i64, i64, !eco.value, i1, !eco.value) -> (i64, i64, !eco.value, i1, !eco.value)	70
+scf.while	(!eco.value, !eco.value, i64, i1, !eco.value) -> (!eco.value, !eco.value, i64, i1, !eco.value)	60
+scf.while	(!eco.value, i1, !eco.value) -> (!eco.value, i1, !eco.value)	40
+scf.while	(!eco.value, i1, i64) -> (!eco.value, i1, i64)	39
+scf.while	(i64, i64, i1, i64) -> (i64, i64, i1, i64)	33
+scf.while	(i64, !eco.value, i1, !eco.value) -> (i64, !eco.value, i1, !eco.value)	30
+scf.while	(!eco.value, i64, i64, !eco.value, !eco.value, i1, !eco.value) -> (!eco.value, i64, i64, !eco.value, !eco.value, i1, !eco.value)	20
+scf.while	(!eco.value, !eco.value, !eco.value, i1, !eco.value) -> (!eco.value, !eco.value, !eco.value, i1, !eco.value)	20
+scf.while	(i64, i1, i64) -> (i64, i1, i64)	12
+scf.while	(i64, !eco.value, !eco.value, i1, !eco.value) -> (i64, !eco.value, !eco.value, i1, !eco.value)	11
+scf.while	(!eco.value, i64, i1, i64) -> (!eco.value, i64, i1, i64)	8
+scf.while	(!eco.value, i64, !eco.value, i1, i64) -> (!eco.value, i64, !eco.value, i1, i64)	7
+scf.while	(!eco.value, i64, !eco.value, i1, !eco.value) -> (!eco.value, i64, !eco.value, i1, !eco.value)	5
+scf.while	(i64, i1, !eco.value) -> (i64, i1, !eco.value)	5
+scf.while	(!eco.value, i64, i64, i1, i64) -> (!eco.value, i64, i64, i1, i64)	5
+scf.while	(i64, i64, !eco.value, i1, i64) -> (i64, i64, !eco.value, i1, i64)	5
+scf.while	(i64, i64, !eco.value, i1, i32) -> (i64, i64, !eco.value, i1, i32)	5
+scf.while	(i64, i64, i64, !eco.value, i1, !eco.value) -> (i64, i64, i64, !eco.value, i1, !eco.value)	5
+scf.while	(!eco.value, i1, f64) -> (!eco.value, i1, f64)	5
+scf.while	(!eco.value, i64, i64, i1, !eco.value) -> (!eco.value, i64, i64, i1, !eco.value)	4
+scf.while	(!eco.value, i1, i32) -> (!eco.value, i1, i32)	4
+scf.while	(f64, !eco.value, i1, !eco.value) -> (f64, !eco.value, i1, !eco.value)	3
+scf.while	(i64, i64, i1, !eco.value) -> (i64, i64, i1, !eco.value)	3
+scf.while	(i64, !eco.value, !eco.value, i1, i64) -> (i64, !eco.value, !eco.value, i1, i64)	3
+scf.while	(i64, i64, !eco.value, i1, f64) -> (i64, i64, !eco.value, i1, f64)	3
+scf.while	(!eco.value, i64, !eco.value, !eco.value, i1, !eco.value) -> (!eco.value, i64, !eco.value, !eco.value, i1, !eco.value)	2
+scf.while	(i64, i64, i64, i1, !eco.value) -> (i64, i64, i64, i1, !eco.value)	1
+scf.while	(i64, i64, i64, i1, i64) -> (i64, i64, i64, i1, i64)	1
+scf.while	(!eco.value, f64, i1, !eco.value) -> (!eco.value, f64, i1, !eco.value)	1
+scf.while	(!eco.value, f64, i1, f64) -> (!eco.value, f64, i1, f64)	1
+scf.while	(i64, !eco.value, i1, f64) -> (i64, !eco.value, i1, f64)	1
+scf.while	(!eco.value, !eco.value, i64, !eco.value, i1, !eco.value) -> (!eco.value, !eco.value, i64, !eco.value, i1, !eco.value)	1
+scf.yield	(i64) -> ()	260
+scf.yield	(i64, !eco.value, i1, i64) -> ()	183
+scf.yield	(!eco.value, !eco.value, i1, !eco.value) -> ()	129
+scf.yield	(!eco.value, !eco.value, i64) -> ()	97
+scf.yield	(!eco.value, i64, i1, !eco.value) -> ()	74
+scf.yield	(i64, i64, !eco.value, i1, !eco.value) -> ()	70
+scf.yield	(!eco.value, !eco.value, i64, i1, !eco.value) -> ()	60
+scf.yield	(i32) -> ()	44
+scf.yield	(!eco.value, i1, !eco.value) -> ()	40
+scf.yield	(!eco.value, i1, i64) -> ()	39
+scf.yield	(i64, i64, i1, i64) -> ()	33
+scf.yield	(i64, !eco.value, i1, !eco.value) -> ()	30
+scf.yield	(!eco.value, i64, i64, !eco.value, !eco.value, i1, !eco.value) -> ()	20
+scf.yield	(!eco.value, !eco.value, !eco.value, i1, !eco.value) -> ()	20
+scf.yield	(i64, i1, i64) -> ()	12
+scf.yield	(i64, !eco.value, !eco.value, i1, !eco.value) -> ()	11
+scf.yield	(!eco.value, i64, i1, i64) -> ()	8
+scf.yield	(!eco.value, i64, !eco.value, i1, i64) -> ()	7
+scf.yield	(!eco.value, i64, !eco.value, i1, !eco.value) -> ()	5
+scf.yield	(i64, i1, !eco.value) -> ()	5
+scf.yield	(!eco.value, i64, i64, i1, i64) -> ()	5
+scf.yield	(i64, i64, !eco.value, i1, i64) -> ()	5
+scf.yield	(i64, i64, !eco.value, i1, i32) -> ()	5
+scf.yield	(i64, i64, i64, !eco.value, i1, !eco.value) -> ()	5
+scf.yield	(!eco.value, i1, f64) -> ()	5
+scf.yield	(!eco.value, i64, i64, i1, !eco.value) -> ()	4
+scf.yield	(!eco.value, i1, i32) -> ()	4
+scf.yield	(f64, !eco.value, i1, !eco.value) -> ()	3
+scf.yield	(i64, i64, i1, !eco.value) -> ()	3
+scf.yield	(i64, !eco.value, !eco.value, i1, i64) -> ()	3
+scf.yield	(i64, i64, !eco.value, i1, f64) -> ()	3
+scf.yield	(!eco.value, i64, !eco.value, !eco.value, i1, !eco.value) -> ()	2
+scf.yield	(i64, i64, i64, i1, !eco.value) -> ()	1
+scf.yield	(i64, i64, i64, i1, i64) -> ()	1
+scf.yield	(!eco.value, f64, i1, !eco.value) -> ()	1
+scf.yield	(!eco.value, f64, i1, f64) -> ()	1
+scf.yield	(i64, !eco.value, i1, f64) -> ()	1
+scf.yield	(!eco.value, !eco.value, i64, !eco.value, i1, !eco.value) -> ()	1

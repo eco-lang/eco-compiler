@@ -226,6 +226,44 @@ RUN set -eu; \
 
 ENV TLA_TOOLS_DIR=/opt/tlaplus
 
+# ============================================================
+# The JDK of the JVM backend (plans/jvm-backend-01-toolchain.md): the Eclipse
+# Temurin release deps/versions.env pins (JDK_FEATURE, JDK_VERSION,
+# JDK_SHA256_LINUX_<ARCH>), read from that file so the pin is written once and
+# no build argument is needed. Installed under /opt/jdk-<JDK_FEATURE>, with
+# ECO_JDK_HOME pointing at it: cmake/EcoJdk.cmake then uses it (after checking
+# its feature release) instead of fetching the same JDK into the build tree.
+# Nothing is put on PATH: `java` stays the TLA+ layer's JRE above, and eco's
+# build reaches this JDK only through ECO_JDK_HOME.
+#
+# --build-arg INSTALL_JDK=0 skips it. ECO_JDK_HOME is still set, so configure
+# such an image's build with -DECO_JDK_HOME= (fetch the JDK) or
+# -DECO_JVM_BACKEND=OFF.
+# ============================================================
+ARG INSTALL_JDK=1
+COPY deps/versions.env /tmp/eco-versions.env
+RUN set -eu; \
+    if [ "${INSTALL_JDK}" != "1" ]; then rm /tmp/eco-versions.env; exit 0; fi; \
+    . /tmp/eco-versions.env; \
+    rm /tmp/eco-versions.env; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) JDK_ARCH=x64;     JDK_SHA256="${JDK_SHA256_LINUX_X64}" ;; \
+      arm64) JDK_ARCH=aarch64; JDK_SHA256="${JDK_SHA256_LINUX_AARCH64}" ;; \
+      *) echo "no JDK pinned for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    JDK_TAG="jdk-$(echo "${JDK_VERSION}" | sed 's/+/%2B/')"; \
+    JDK_FILE="OpenJDK${JDK_FEATURE}U-jdk_${JDK_ARCH}_linux_hotspot_$(echo "${JDK_VERSION}" | tr + _).tar.gz"; \
+    curl -fsSL -o /tmp/jdk.tgz \
+      "https://github.com/adoptium/temurin${JDK_FEATURE}-binaries/releases/download/${JDK_TAG}/${JDK_FILE}"; \
+    echo "${JDK_SHA256}  /tmp/jdk.tgz" | sha256sum -c -; \
+    mkdir -p "/opt/jdk-${JDK_FEATURE}"; \
+    tar -xzf /tmp/jdk.tgz -C "/opt/jdk-${JDK_FEATURE}" --strip-components=1; \
+    rm /tmp/jdk.tgz; \
+    [ "/opt/jdk-${JDK_FEATURE}" = /opt/jdk-27 ] \
+      || { echo "JDK_FEATURE is ${JDK_FEATURE}: update ECO_JDK_HOME below" >&2; exit 1; }; \
+    /opt/jdk-27/bin/javac -version
+ENV ECO_JDK_HOME=/opt/jdk-27
+
 # GenMC (the C11 model checker of test/genmc, target genmc-check) is NOT in this
 # image: it is an opt-in layer, docker/eco-dev-genmc.Dockerfile (built FROM this
 # image), so CI's eco-dev build does not depend on the GenMC image.

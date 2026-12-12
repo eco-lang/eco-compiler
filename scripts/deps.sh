@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Shows, changes and checks the versions eco builds against (deps/versions.env): Modular MAX, the
-# llvm-project commit, uv and Python. See plans/llvm-24-upgrade.md, section 1.
+# llvm-project commit, uv, Python, the Windows clang-cl and the JDK of the JVM backend. See
+# plans/llvm-24-upgrade.md, section 1, and plans/jvm-backend-01-toolchain.md.
 #
 #   scripts/deps.sh show               every pin, and whether this machine's LLVM matches it
 #   scripts/deps.sh get KEY            one value (e.g. LLVM_COMMIT), for scripts
@@ -13,6 +14,9 @@
 #   scripts/deps.sh python VERSION     pin the Python MAX is installed for (major.minor)
 #   scripts/deps.sh win-clang VERSION  pin the clang-cl Windows CI compiles with (an LLVM release,
 #                                      e.g. 23.1.5): records its x86_64-pc-windows-msvc archive's sha256
+#   scripts/deps.sh jdk FEATURE        pin the JDK the JVM backend uses to the newest GA Eclipse Temurin
+#                                      release of Java FEATURE (e.g. 27): records its version and each
+#                                      platform's archive sha256, as api.adoptium.net reports them
 #   scripts/deps.sh lock               rewrite deps/max/pyproject.toml from the pins and re-lock
 #   scripts/deps.sh check [--offline]  fail on any inconsistency (CI runs this); --offline skips the
 #                                      look-up of MAX's LLVM pin
@@ -60,6 +64,19 @@ sha256() { # stdin -> hex
     if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1
     else shasum -a 256 | cut -d' ' -f1
     fi
+}
+
+# The platforms a JDK is pinned for: the JDK_SHA256_<this> keys, and the os/architecture names
+# api.adoptium.net uses for each.
+jdk_platforms="LINUX_X64 LINUX_AARCH64 MAC_AARCH64 WINDOWS_X64"
+adoptium_os_arch() {
+    case "$1" in
+        LINUX_X64) echo "linux x64" ;;
+        LINUX_AARCH64) echo "linux aarch64" ;;
+        MAC_AARCH64) echo "mac aarch64" ;;
+        WINDOWS_X64) echo "windows x64" ;;
+        *) die "no Adoptium platform for $1" ;;
+    esac
 }
 
 is_commit() { printf '%s' "$1" | grep -Eq '^[0-9a-f]{40}$'; }
@@ -142,6 +159,7 @@ show() {
     echo "UV_VERSION      $(get UV_VERSION)"
     echo "PYTHON_VERSION  $(get PYTHON_VERSION)"
     echo "WIN_CLANG       $(get WIN_CLANG_VERSION) (archive sha256 $(get WIN_CLANG_SHA256 | cut -c1-12)...)"
+    echo "JDK             Temurin $(get JDK_VERSION) (Java $(get JDK_FEATURE); linux x64 sha256 $(get JDK_SHA256_LINUX_X64 | cut -c1-12)...)"
     echo "this machine's LLVM: $(installed_llvm)"
     if command -v uv >/dev/null 2>&1; then echo "this machine's uv:   $(uv --version)"; fi
 }
@@ -156,6 +174,18 @@ check() {
         || { echo "deps: WIN_CLANG_VERSION is not an LLVM release number (N.N.N)" >&2; bad=1; }
     get WIN_CLANG_SHA256 | grep -qE '^[0-9a-f]{64}$' \
         || { echo "deps: WIN_CLANG_SHA256 is not 64 lowercase hex digits; run scripts/deps.sh win-clang" >&2; bad=1; }
+    get JDK_FEATURE | grep -qE '^[0-9]+$' \
+        || { echo "deps: JDK_FEATURE is not a Java feature release number (e.g. 27)" >&2; bad=1; }
+    get JDK_VERSION | grep -qE '^[0-9]+(\.[0-9]+)*\+[0-9]+$' \
+        || { echo "deps: JDK_VERSION is not a Temurin version (N.N.N+B, e.g. 27.0.1.1+4)" >&2; bad=1; }
+    case "$(get JDK_VERSION)" in
+        "$(get JDK_FEATURE)".*|"$(get JDK_FEATURE)"+*) ;;
+        *) echo "deps: JDK_VERSION $(get JDK_VERSION) is not a Java $(get JDK_FEATURE) release" >&2; bad=1 ;;
+    esac
+    for f in $jdk_platforms; do
+        get "JDK_SHA256_$f" | grep -qE '^[0-9a-f]{64}$' \
+            || { echo "deps: JDK_SHA256_$f is not 64 lowercase hex digits; run scripts/deps.sh jdk FEATURE" >&2; bad=1; }
+    done
 
     # deps/max/ in step with the pins.
     grep -q "^    \"max==$(get MAX_VERSION)\",\$" "$maxdir/pyproject.toml" \
@@ -191,6 +221,34 @@ check() {
 
     [ "$bad" = 0 ] || exit 1
     echo "deps: OK (MAX $(get MAX_VERSION), LLVM $c, follows $follows)"
+}
+
+# Pins the JDK to the newest GA Temurin release of Java FEATURE: one release for every platform,
+# each archive's sha256 as api.adoptium.net reports it.
+pin_jdk() {
+    local feature="$1" version="" f os arch line rel sum sums=""
+    printf '%s' "$feature" | grep -qE '^[0-9]+$' || die "'$feature' is not a Java feature release number"
+    for f in $jdk_platforms; do
+        read -r os arch <<EOF_PLATFORM
+$(adoptium_os_arch "$f")
+EOF_PLATFORM
+        # The answer is a list holding one asset: the platform's newest GA release.
+        line=$(fetch "https://api.adoptium.net/v3/assets/latest/$feature/hotspot?os=$os&architecture=$arch&image_type=jdk" \
+               | python3 -c 'import json,sys
+a = json.load(sys.stdin)
+print(a[0]["release_name"] + " " + a[0]["binary"]["package"]["checksum"] if a else "")') || line=""
+        [ -n "$line" ] || die "api.adoptium.net has no Java $feature JDK for $os $arch"
+        rel=${line%% *}; sum=${line#* }
+        [ -z "$version" ] || [ "$version" = "${rel#jdk-}" ] \
+            || die "Java $feature's newest release differs by platform ($version; ${rel#jdk-} for $os $arch): pin by hand"
+        version=${rel#jdk-}
+        printf '%s' "$sum" | grep -qE '^[0-9a-f]{64}$' || die "no sha256 for the Java $feature JDK for $os $arch"
+        sums="$sums $f=$sum"
+    done
+    set_var JDK_FEATURE "$feature"
+    set_var JDK_VERSION "$version"
+    for f in $sums; do set_var "JDK_SHA256_${f%%=*}" "${f#*=}"; done
+    echo "deps: JDK pinned to Temurin $version (Java $feature): $jdk_platforms"
 }
 
 cmd="${1:-show}"
@@ -246,6 +304,7 @@ print(d[len("sha256:"):] if d.startswith("sha256:") else "")' "$asset")
         set_var WIN_CLANG_SHA256 "$sum"
         echo "deps: Windows CI clang-cl pinned to LLVM $1 ($asset, sha256 $sum)"
         ;;
+    jdk) [ $# = 1 ] || die "usage: deps.sh jdk FEATURE (a Java feature release, e.g. 27)"; pin_jdk "$1" ;;
     lock) lock ;;
     check) check "${1:-}" ;;
     max-pin) [ $# = 1 ] || die "usage: deps.sh max-pin VERSION"; max_pin "$1" ;;

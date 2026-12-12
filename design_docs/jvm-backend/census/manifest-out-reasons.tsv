@@ -1,0 +1,14 @@
+reason	count
+not compiled: R2 class uses packages beyond elm/core	625
+COMPILE-ERROR test (nothing runs)	230
+not compiled: R2 class uses packages beyond elm/core; suite stress-elm is not registered in the `test` binary	110
+COMPILE-ERROR test (nothing runs); suite elm-bugs is not registered in the `test` binary	55
+not compiled: R2 class uses packages beyond elm/core; suite elm-bugs is not registered in the `test` binary	30
+worker with ports (G2 excludes ports)	25
+suite elm-bugs is not registered in the `test` binary	25
+compile-fail under the JVM profile	12
+COMPILE-ERROR test (nothing runs); suite elm-bug-fixes is not registered in the `test` binary	7
+suite stress-elm is not registered in the `test` binary	5
+worker with ports (G2 excludes ports); suite elm-bugs is not registered in the `test` binary	4
+suite elm-bug-fixes is not registered in the `test` binary	2
+not compiled: R2 class uses packages beyond elm/core; suite conformance is not registered in the `test` binary	1

@@ -1,0 +1,142 @@
+{
+ "programs": 78,
+ "funcs_per_program_max": 199,
+ "funcs_per_program_median": 35.5,
+ "largest_functions": [
+  [
+   1223,
+   "eco-divergence/CharCaseMappedOpsTest",
+   "CharCaseMappedOpsTest_report_$_1"
+  ],
+  [
+   770,
+   "elm-conformance/CompositeCompareTest",
+   "CompositeCompareTest_lambda_0"
+  ],
+  [
+   514,
+   "elm-conformance/DebugToStringTest",
+   "DebugToStringTest_report_$_1"
+  ],
+  [
+   404,
+   "elm-conformance/ListTemplatesTest",
+   "ListTemplatesTest_lambda_0"
+  ],
+  [
+   325,
+   "elm-conformance/FloatEdgeTest",
+   "FloatEdgeTest_report_$_1"
+  ],
+  [
+   301,
+   "eco-divergence/FloatNaNOrderTest",
+   "FloatNaNOrderTest_report_$_1"
+  ],
+  [
+   252,
+   "eco-mlir/KernelSequenceTest",
+   "KernelSequenceTest_lambda_0"
+  ],
+  [
+   240,
+   "elm-conformance/ArrayTemplateKindsTest",
+   "ArrayTemplateKindsTest_line_$_2"
+  ],
+  [
+   215,
+   "elm-conformance/CharCaseFullRangeTest",
+   "CharCaseFullRangeTest_skip_$_15"
+  ],
+  [
+   208,
+   "eco-divergence/CaseMappingDivergenceTest",
+   "CaseMappingDivergenceTest_expanding_$_21"
+  ]
+ ],
+ "deepest_functions": [
+  [
+   7,
+   "elm-conformance/UnconsFusionTest",
+   "List_takeFast_$_63"
+  ],
+  [
+   7,
+   "elm-conformance/StringRopeSearchTest",
+   "List_takeFast_$_33"
+  ],
+  [
+   7,
+   "elm-conformance/StringConsTest",
+   "List_takeFast_$_42"
+  ],
+  [
+   7,
+   "elm-conformance/SortTemplatesTest",
+   "List_takeFast_$_31"
+  ],
+  [
+   7,
+   "elm-conformance/SliceFormsTest",
+   "Dict_removeHelp_$_57"
+  ],
+  [
+   7,
+   "elm-conformance/RopeSearchRepeatTest",
+   "List_takeFast_$_55"
+  ],
+  [
+   7,
+   "elm-conformance/ListWalkShapesTest",
+   "List_takeFast_$_66"
+  ],
+  [
+   7,
+   "elm-conformance/ListWalkShapesTest",
+   "List_takeFast_$_42"
+  ],
+  [
+   7,
+   "elm-conformance/ListWalkShapesTest",
+   "List_takeFast_$_31"
+  ],
+  [
+   7,
+   "elm-conformance/ListTemplatesTest",
+   "List_takeFast_$_122"
+  ]
+ ],
+ "multi_result_funcs": [],
+ "multi_result_func_count": 0,
+ "multi_result_ops": {
+  "scf.while": 221,
+  "eco.case": 235
+ },
+ "max_string_literal_utf16": [
+  26,
+  "eco-divergence/FlagsNativeTypesTest"
+ ],
+ "string_literals_over_20000": [],
+ "distinct_ops": 119,
+ "kernel_symbols": 83,
+ "kernels_with_multiple_signatures": [],
+ "value_word_ops_present": {},
+ "caf_memo_signatures": {
+  "() -> !eco.value": 270
+ },
+ "main_signatures": {
+  "() -> !eco.value": 78
+ },
+ "main_bodies": {
+  "eco.call(ports) ; eco.call(main) ; eco.return": 78
+ },
+ "eco_global_count": 270,
+ "eco_global_without_caf_memo_func": [],
+ "type_table_attribute_sets": {
+  "ctors fields func_args strings type_meta types": 78
+ },
+ "func_visibility": {
+  "private": 4297
+ },
+ "ops_not_in_current_dialect": {}
+}

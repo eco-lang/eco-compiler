@@ -36,6 +36,21 @@ This reference was verified against the project's `CMakeLists.txt` files.
 | `genmc-check` | Weak-memory drivers under GenMC (`test/genmc/`; needs the GenMC image) |
 | `register-guards` / `register-guards-stress` | Code guards for the GC concurrency register |
 
+## JVM backend targets
+
+Defined when `ECO_JVM_BACKEND` is on (the default on Linux); none is in ALL. See
+[jvm-backend.md](jvm-backend.md).
+
+| Target | Purpose |
+|---|---|
+| `jvm-jdk` | Fetch the pinned JDK 27 (`deps/versions.env` `JDK_*`) into `build/toolchain/jdk/`, or use `ECO_JDK_HOME` |
+| `jvm-runtime` | Build `build/jvm/eco-runtime.jar` (Java runtime and elm/core kernel) |
+| `jvm-selftest` | Compile and run the Java self-tests in `jvm/test/` |
+| `eco-jvmc` | The eco-dialect to JVM lowering tool |
+| `jvm-classfile-test` | C++ class-file and jar writer tests, run against the JDK |
+| `jvm-lowering-test` | Lower and run the fixtures in `test/jvm/lowering/` |
+| `jvm-e2e` | JVM E2E gate G1 of `test/jvm/manifest.tsv` (`TEST_FILTER=` to filter; not on Windows) |
+
 ## Bootstrap chain
 
 The 9-stage self-compilation pipeline. See [bootstrap.md](bootstrap.md) for the
