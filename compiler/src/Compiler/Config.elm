@@ -746,13 +746,19 @@ that compiles fastest while keeping the program's behaviour; optimized mode
 starts from `default`. The file, the environment and the command line then
 override either mode's defaults setting by setting (`decoderWith`).
 
-For now it equals `default`: the two modes compile the same code, and each
-dev-mode change is added here one setting at a time.
+It is `default` with these settings changed, each added on its own
+(plans/dev-and-optimized-modes.md, phase 3):
+
+  - `native.optLevel` is 0: LLVM runs no IR optimization pipeline and generates
+    code at its fastest level (PR 44's aim, made as a mode default).
+
+None of them is in `hash`, so the front end compiles every module the same in
+both modes, and only the native backend's work differs.
 
 -}
 devDefaults : EcoConfig
 devDefaults =
-    default
+    { default | native = { defaultNative | optLevel = 0 } }
 
 
 {-| The `repr` settings of `default`: every representation pass on, and the

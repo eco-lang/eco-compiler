@@ -95,7 +95,7 @@ Flag syntax, from `compiler/src/Terminal/Terminal/Chomp.elm:404-442`: a value fl
 | `--config` | any non-empty path; default `<root>/eco-config.json` | Path to the tunable `eco-config.json` (see §3). A missing explicit path is a hard error; a missing default file is silently ignored | compiler/src/Terminal/Main.elm:304; compiler/src/Builder/Eco/Config.elm:36-72 |
 | `--stats` | on/off; off | Collects front-end per-phase and per-module timing stats and prints them to stderr | compiler/src/Terminal/Main.elm:309 |
 | `--no-cache` | on/off; off | Writes no per-module caches and no local build state | compiler/src/Terminal/Main.elm |
-| `--opt-level`, `-O` | `0`..`3`; 2 | `native.optLevel`: the LLVM optimization level of native output. `-O2`, `-O=2` and `-O 2` are `--opt-level=2` (`Chomp.expandShortFlags`) | compiler/src/Builder/Eco/Config.elm (`subset`) |
+| `--opt-level`, `-O` | `0`..`3`; 0 in dev mode, 2 with `--optimize` | `native.optLevel`: the LLVM optimization level of native output. `-O2`, `-O=2` and `-O 2` are `--opt-level=2` (`Chomp.expandShortFlags`) | compiler/src/Builder/Eco/Config.elm (`subset`) |
 | `--split-codegen` | int >= 0; 0 | `native.splitCodegen`: partitions native output is lowered in, in parallel. `0` chooses, `1` splits nothing | compiler/src/Builder/Eco/Config.elm |
 | `--parallel-opt` | `none\|dev\|cgu`; cgu | `native.parallelOpt`: how a split program is optimized | compiler/src/Builder/Eco/Config.elm |
 | `--mono-engine` | `subst\|solver\|diff`; solver | `mono.engine` | compiler/src/Builder/Eco/Config.elm |
@@ -146,7 +146,7 @@ All reads go through `Utils.envLookupEnv`, which reads eco/system's `System.envi
 
 | Name | Flag | Values / default | Setting |
 |---|---|---|---|
-| `ECO_OPT_LEVEL` | `--opt-level`, `-O` | `0`..`3`; 2 | `native.optLevel` (no-hash) |
+| `ECO_OPT_LEVEL` | `--opt-level`, `-O` | `0`..`3`; 0 in dev mode, 2 with `--optimize` | `native.optLevel` (no-hash) |
 | `ECO_SPLIT_CODEGEN` | `--split-codegen` | int >= 0; 0 | `native.splitCodegen` (no-hash) |
 | `ECO_PARALLEL_OPT` | `--parallel-opt` | `none\|dev\|cgu`; cgu | `native.parallelOpt` (no-hash) |
 | `ECO_MONO_ENGINE` | `--mono-engine` | `subst\|solver\|diff`; solver | `mono.engine`; `diff` runs both engines and asserts they match |
@@ -226,7 +226,7 @@ All reads go through `Utils.envLookupEnv`, which reads eco/system's `System.envi
 | `gc.{preLink,report}` | true / false | The pre-link collection and its report line | compiler/src/Compiler/Config.elm |
 | `repr.eraseWrappers`, `repr.eraseUnboxed`, `repr.nullableMaybe`, `repr.nullableUser`, `repr.knownCtorCase`, `repr.sretCtors`, `repr.taggedUnions`, `repr.validate` | bool; all true but `validate` | The representation switches of plans/constructor-representation-levels.md | compiler/src/Compiler/Config.elm (`defaultRepr`) |
 | `repr.census` | string; unset | The constructor census table path (also `ECO_REPORT_CTOR`) | compiler/src/Compiler/Config.elm |
-| `native.{optLevel,splitCodegen,parallelOpt}` | 2 / 0 / `"cgu"` (`none\|dev\|cgu`) | The native backend's settings, passed to `Eco.NativeDriver.lowerAndLink`; `optLevel` is clamped to 0..3. No cache token | compiler/src/Compiler/Config.elm (`NativeConfig`) |
+| `native.{optLevel,splitCodegen,parallelOpt}` | 2 (0 in dev mode) / 0 / `"cgu"` (`none\|dev\|cgu`) | The native backend's settings, passed to `Eco.NativeDriver.lowerAndLink`; `optLevel` is clamped to 0..3. No cache token | compiler/src/Compiler/Config.elm (`NativeConfig`) |
 
 Hard-coded source constants that behave like tuning knobs but have no switch:
 
@@ -332,7 +332,7 @@ The unified `eco` binary (`compiler/CMakeLists.txt`, plus `eco-quick`) gets its 
 
 | Field | Default | `eco-boot-native` equivalent | Effect |
 |---|---|---|---|
-| `optLevel` | `2`; set by `native.optLevel` | `-O` | LLVM opt level |
+| `optLevel` | `2`; set by `native.optLevel` (0 in dev mode) | `-O` | LLVM opt level |
 | `splitCodegen` | `0` (auto); set by `native.splitCodegen` | `--split-codegen` | Parallel lowering |
 | `parallelOpt` | `2` = cgu (`0` = none, `1` = dev); set by `native.parallelOpt` | `--parallel-opt` | Parallel opt tier |
 | `verbose` | `false` | `--verbose` | Echo link command |

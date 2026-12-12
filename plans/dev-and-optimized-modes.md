@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-12
-remaining: "Phases 1 and 2 done 2026-12-12 (uncommitted). Phase 3 (dev-mode coverage, then PRs 44, 43, 55, 47, 45 one at a time) not started."
+remaining: "Phases 1 and 2 done 2026-12-12 (committed). Phase 3 (dev-mode coverage, then PRs one at a time): PR 43 cherry-picked and PR 44 done as devDefaults optLevel 0 (2026-12-12, PR 44 part uncommitted, tested outside the gate); dev-mode E2E coverage, PRs 55, 47, 45 not started."
 ---
 
 # Dev mode and optimized mode for native builds
@@ -267,6 +267,10 @@ tests or measures, and the history in `local-dev/bench-history/` stays comparabl
   bootstrap passed with both fixed points (Stages 4b and 8c). The pre-phase-1
   `eco-compiler-boot-2` compiling the new source gives MLIR byte-identical to Stage 8a's
   (`eco-compiler-boot-2.mlir`, sha256 `c5cbeb0c6dc54db6…`).
+- **Bench history 2026-12-12 (label `dev-opt-modes`, vs `lld24-link`):** self-build median 62.74 s vs
+  62.05 s (+1.1 %, deterministic, fixed point same); lowering wall 32.23 s vs 31.93 s (+0.9 %, MLIR
+  differs only because the compiler's source changed); suite geomean 1.0016 over 226 workloads, 14
+  outside ±8 % in both directions, all ok. All flat: the suite's `Bench.mlir` is byte-identical.
 - **Docs:** `CLAUDE.md` has a "Build modes" section with the rule; `TestPipeline.elm`'s comments now
   call `Config.default` optimized mode's defaults.
 
@@ -303,17 +307,46 @@ sret/psplit/sretFresh ABI rewrites when not `--optimize`. Reported: warm dev reb
   reproduced and fixed whatever happens to this PR.
 - Check `Config.hash` covers each switch.
 
-### PR 44: dev builds default to `-O0`, `--optimize` keeps `-O2`
+### PR 44: dev mode runs the backend at `-O0` (done ourselves, not by applying the PR)
 
-Makes `native.optLevel` a `Maybe Int` (`auto` in the CLI and environment): `Nothing` is `0` in dev mode
-and `2` in optimized mode; an explicit level wins. Reported: cold dev build of a 20-module app
-4.04 s → 1.12 s, together with PR 43.
+The PR makes `native.optLevel` a `Maybe Int` (`auto` in the CLI and environment, `Nothing` resolved
+by `resolveOptLevel` to `0` in dev mode and `2` with `--optimize`). Reported: cold dev build of a
+20-module app 4.04 s → 1.12 s, together with PR 43.
 
-- The core of the native dev mode. With `devDefaults` (phase 1) it may not need the `Maybe Int`: dev
-  mode's default can simply be `0`.
-- Check how an explicit `optLevel` in `eco-config.json` interacts with the mode, and that any `auto`
-  spelling fits `plans/native-options-tidy-up.md`.
-- `-O0` must be a tested configuration: today almost nothing in CI builds at `-O0`.
+**Decision (2026-12-12): do not apply it; make the equivalent change on the current code.** Its
+`Maybe Int`, the `auto` spelling and `resolveOptLevel` exist only to tell "unset" from "set to 2",
+which phase 1's mode-defaults layer already does (`Config.decoderWith`, `devDefaults`), and its
+`desiredMode == Prod` no longer compiles. The equivalent:
+
+1. `Config.devDefaults` sets `native.optLevel = 0`; `Config.default` keeps `2`. An explicit level in
+   `eco-config.json`, `ECO_OPT_LEVEL` or `-O`/`--opt-level` still wins in either mode.
+2. The `--opt-level` help string and `docs/options.md` say "0 in dev mode, 2 with `--optimize`".
+3. Tests: dev mode resolves to 0, optimized mode to 2, and each explicit layer wins in both modes.
+4. `local-dev/bench-dev-history/bin/dev-native-flags.sh` becomes `-O=0`, with a row in that README's
+   change table.
+5. The commit credits the PR's author; the PR is closed with a pointer to it.
+
+No `auto`: its only use is to undo a level pinned in `eco-config.json`; if wanted, it belongs to
+`plans/native-options-tidy-up.md`.
+
+- **Land it with PR 43, or after it.** At `-O0` today EcoSplit is off, so the MLIR→LLVM translation,
+  RS4GC and the `SplitModule` bitcode split run serially; the PR 43 author measured the compiler's
+  `-O0` lowering at ~63 s, against ~33 s at `-O2` today. `-O0` alone would slow dev builds of large
+  programs.
+- `-O0` must be a tested configuration (the dev-mode E2E pass that opens this phase).
+- Native settings stay out of `Config.hash`, so caches are unaffected.
+
+**Done 2026-12-12, with PR 43 cherry-picked first** (commit message in `commit.txt`). Checked
+outside the gate, with a candidate `eco` built from the tree:
+- `examples/benchmarks` in dev mode is byte-identical to explicit `-O0` builds (dev and optimized
+  mode), `--optimize` to `-O2`; dev and optimized binaries pass all 229 workloads, and so does a
+  dev build forced into 8 partitions.
+- Lowering the compiler's MLIR: `-O0` with EcoSplit 9.4 s, `-O0` without it (`ECO_MLIR_SPLIT=0`,
+  the pre-PR-43 path) 126.4 s, `-O2` 32.0 s.
+- The compiler built in dev mode (`-O0`, split; 74.8 s for the whole `eco make`) compiles itself to
+  MLIR identical to the `-O2` compiler's, in 136 s against about 62 s: `-O0` code runs about 2.2x
+  slower.
+- Not yet run: the dev-mode E2E pass (nothing in the gate builds at `-O0`).
 
 ### PR 47: skip optimisation-only MLIR and LLVM passes at `-O0`
 
@@ -329,6 +362,10 @@ propagation. Reported: MLIR→LLVM translation 8.25 s → 2.80 s, `-O0` partitio
 - The diff rewrites the comment by the span template passes; confirm those passes still run.
 
 ### PR 43: parallel MLIR splitting (EcoSplit) at `-O0`
+
+**Cherry-picked 2026-12-12** (results under PR 44). Of its three hunks, the `EcoBackend.cpp` one
+changes only which stats row a worker's RS4GC is reported under: a worker at `-O0` already ran RS4GC
+on its own partition.
 
 Removes the `-O0` bail-out in `mlirSplitPartitionCount`, and runs RS4GC in each partition worker at
 `-O0` as at `-O2`. Reported: `-O0` backend lowering of the compiler ~63 s → ~25 s.

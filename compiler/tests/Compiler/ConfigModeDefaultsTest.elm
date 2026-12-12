@@ -10,10 +10,11 @@ Without these tests, a dev-mode default could be lost whenever a project has an
 `eco-config.json` (if omitted keys came from `Config.default` again), or
 override the file's own settings (if dev mode were applied after decoding).
 
-`Config.devDefaults` still equals `Config.default`, so the tests use a
-test-only base, `testBase`, that differs from `Config.default` in a top-level
-switch, a nested block, a doubly nested block, the engine, `borrow.reify` and
-`native.optLevel`. The fixtures are short JSON documents written inline.
+`Config.devDefaults` differs from `Config.default` only in `native.optLevel`, so
+the layering tests use a test-only base, `testBase`, that differs from
+`Config.default` in a top-level switch, a nested block, a doubly nested block,
+the engine, `borrow.reify` and `native.optLevel`. The fixtures are short JSON
+documents written inline.
 
 What the tests establish:
 
@@ -24,6 +25,9 @@ What the tests establish:
   - `Config.decoder` is `decoderWith Config.default`.
   - An environment or command-line setting applied to `testBase` changes that
     setting alone.
+  - Dev mode's defaults are `Config.default` with `native.optLevel` 0, and the
+    cache key is the same in both modes. An `optLevel` from the file, the
+    environment or the command line wins over either mode's default.
 
 -}
 
@@ -148,6 +152,40 @@ suite =
             \_ ->
                 applySetting "ECO_OPT_LEVEL" "2" testBase
                     |> Expect.equal (Just (withOptLevel 2 testBase))
+        , describe "dev mode's defaults"
+            [ test "dev mode lowers at -O0, optimized mode at -O2" <|
+                \_ ->
+                    ( Config.devDefaults.native.optLevel, Config.default.native.optLevel )
+                        |> Expect.equal ( 0, 2 )
+            , test "dev mode differs from optimized mode only in native.optLevel" <|
+                \_ ->
+                    withOptLevel Config.default.native.optLevel Config.devDefaults
+                        |> Expect.equal Config.default
+            , test "the cache key is the same in both modes" <|
+                \_ -> Config.hash Config.devDefaults |> Expect.equal (Config.hash Config.default)
+            , test "without eco-config.json settings, dev mode keeps -O0" <|
+                \_ ->
+                    decodeWith Config.devDefaults """{ "native": { "splitCodegen": 4 } }"""
+                        |> Result.map (.native >> .optLevel)
+                        |> Expect.equal (Ok 0)
+            , test "a file's optLevel wins in dev mode" <|
+                \_ ->
+                    decodeWith Config.devDefaults """{ "native": { "optLevel": 2 } }"""
+                        |> Result.map (.native >> .optLevel)
+                        |> Expect.equal (Ok 2)
+            , test "a file's optLevel 0 wins in optimized mode" <|
+                \_ ->
+                    decodeWith Config.default """{ "native": { "optLevel": 0 } }"""
+                        |> Result.map (.native >> .optLevel)
+                        |> Expect.equal (Ok 0)
+            , test "ECO_OPT_LEVEL or -O wins in either mode" <|
+                \_ ->
+                    [ applySetting "ECO_OPT_LEVEL" "3" Config.devDefaults
+                    , applySetting "ECO_OPT_LEVEL" "0" Config.default
+                    ]
+                        |> List.map (Maybe.map (.native >> .optLevel))
+                        |> Expect.equal [ Just 3, Just 0 ]
+            ]
         ]
 
 

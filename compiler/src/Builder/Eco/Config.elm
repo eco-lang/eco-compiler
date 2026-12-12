@@ -183,7 +183,7 @@ set, with the same meaning (plans/native-options-tidy-up.md):
 -}
 subset : List Setting
 subset =
-    [ intSetting (valueFlag "opt-level" "level" "The LLVM optimization level of native output, 0 to 3 (default 2). -O is short for it: -O1 or -O 1.") "ECO_OPT_LEVEL" "native.optLevel" 0 (Just 3) [ "0", "1", "2", "3" ] (\n cfg -> updateNative (\nc -> { nc | optLevel = n }) cfg)
+    [ intSetting (valueFlag "opt-level" "level" "The LLVM optimization level of native output, 0 to 3 (default 0 in dev mode, 2 with --optimize). -O is short for it: -O1 or -O 1.") "ECO_OPT_LEVEL" "native.optLevel" 0 (Just 3) [ "0", "1", "2", "3" ] (\n cfg -> updateNative (\nc -> { nc | optLevel = n }) cfg)
     , intSetting (valueFlag "split-codegen" "count" "How many partitions native output is split into and lowered in parallel: 0 chooses (default), 1 splits nothing.") "ECO_SPLIT_CODEGEN" "native.splitCodegen" 0 Nothing [ "0", "1", "8" ] (\n cfg -> updateNative (\nc -> { nc | splitCodegen = n }) cfg)
     , { flag = valueFlag "parallel-opt" "tier" "How native output split into partitions is optimized: none, dev (fastest, no inlining) or cgu (default)."
       , env = "ECO_PARALLEL_OPT"
