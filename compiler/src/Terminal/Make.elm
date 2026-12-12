@@ -91,22 +91,27 @@ import Builder.Generate as Generate
 import Builder.Reporting as Reporting
 import Builder.Reporting.Exit as Exit
 import Builder.Stuff as Stuff
+import Bytes.Encode
+import Codec.Sha1 as Sha1
 import Compiler.Config as Config
 import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
+import Compiler.Elm.Version as V
 import Compiler.GenerateJs.CodeGen as CodeGen
 import Compiler.GenerateJs.Html as Html
 import Compiler.IR.Optimized as Opt
 import Compiler.IR.Typed.ModuleArtifact as TMod
 import Compiler.IR.Typed.Optimized as TOpt
 import Data.NonEmptyList as NE
+import Dict
 import Eco.NativeDriver
 import Maybe.Extra as Maybe
 import System.IO exposing (FilePath)
 import Task exposing (Task)
 import Terminal.Terminal.Chomp as Chomp
 import Terminal.Terminal.Internal as Internal exposing (Parser(..))
+import Time
 import Utils.Main as Utils
 import Utils.Task.Extra as Task
 
@@ -246,6 +251,7 @@ type alias BuildContext =
     , textMlir : Bool
     , ecoConfig : Config.EcoConfig
     , stats : FEStats.Handle
+    , noCache : Bool
     }
 
 
@@ -308,7 +314,7 @@ buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybe
     let
         ctx : BuildContext
         ctx =
-            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeBuildDir desiredMode details localPackages textMlir ecoConfig stats
+            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeBuildDir desiredMode details localPackages textMlir ecoConfig stats noCache
     in
     case paths of
         [] ->
@@ -393,8 +399,10 @@ handleJsOutput ctx target artifacts =
                 style =
                     ctx.style
             in
-            toBuilder Generate.javascriptBackend ctx.withSourceMaps 0 ctx.root ctx.maybeBuildDir ctx.details ctx.desiredMode artifacts
-                |> Task.andThen (\builder -> generate style target builder rootNames)
+            withOutputStamp ctx "js" target artifacts rootNames <|
+                (toBuilder Generate.javascriptBackend ctx.withSourceMaps 0 ctx.root ctx.maybeBuildDir ctx.details ctx.desiredMode artifacts
+                    |> Task.andThen (\builder -> generate style target builder rootNames)
+                )
 
         name :: names ->
             Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
@@ -414,8 +422,10 @@ runs module `name`.
 -}
 buildAndGenerateHtml : BuildContext -> FilePath -> Build.Artifacts -> ModuleName.Raw -> Task Exit.Make ()
 buildAndGenerateHtml ctx target artifacts name =
-    toBuilder Generate.javascriptBackend ctx.withSourceMaps Html.leadingLines ctx.root ctx.maybeBuildDir ctx.details ctx.desiredMode artifacts
-        |> Task.andThen (generateHtml ctx.style target name)
+    withOutputStamp ctx "html" target artifacts (NE.Nonempty name []) <|
+        (toBuilder Generate.javascriptBackend ctx.withSourceMaps Html.leadingLines ctx.root ctx.maybeBuildDir ctx.details ctx.desiredMode artifacts
+            |> Task.andThen (generateHtml ctx.style target name)
+        )
 
 
 {-| Writes `builder`, the generated JavaScript, to `target` inside a page that
@@ -465,14 +475,22 @@ handleMlirOutput ctx target artifacts =
                             ctx.details
                             artifacts
                             target
+                outputKind =
+                    if ctx.textMlir then
+                        "mlir-text"
+
+                    else
+                        "mlir"
             in
-            Task.io
-                (Utils.dirCreateDirectoryIfMissing True (Utils.fpTakeDirectory target))
-                |> Task.andThen (\_ -> writeTask |> Task.mapError Exit.MakeBadGenerate)
-                |> Task.andThen
-                    (\_ ->
-                        Task.io (Reporting.reportGenerate style rootNames target)
-                    )
+            withOutputStamp ctx outputKind target artifacts rootNames <|
+                (Task.io
+                    (Utils.dirCreateDirectoryIfMissing True (Utils.fpTakeDirectory target))
+                    |> Task.andThen (\_ -> writeTask |> Task.mapError Exit.MakeBadGenerate)
+                    |> Task.andThen
+                        (\_ ->
+                            Task.io (Reporting.reportGenerate style rootNames target)
+                        )
+                )
 
         name :: names ->
             Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
@@ -566,40 +584,305 @@ handleElfOutput ctx target artifacts =
                             tempMlirPath
                             |> Task.mapError Exit.MakeBadGenerate
             in
-            Task.io
-                (Utils.dirCreateDirectoryIfMissing True
-                    (Utils.fpTakeDirectory target)
+            withOutputStamp ctx "elf" target artifacts rootNames <|
+                (Task.io
+                    (Utils.dirCreateDirectoryIfMissing True
+                        (Utils.fpTakeDirectory target)
+                    )
+                    |> Task.andThen
+                        (\_ ->
+                            Task.io
+                                (Utils.dirCreateDirectoryIfMissing True tempMlirDir)
+                        )
+                    |> Task.andThen (\_ -> writeMlirTask)
+                    -- The collection is its own step: the step holding
+                    -- `writeMlirTask`, and with it `artifacts`, has returned, so
+                    -- codegen's values are unreachable.
+                    |> Task.andThen (\_ -> GcPoints.preLink gcCfg)
+                    |> Task.andThen
+                        (\_ ->
+                            -- On failure the temporary file is deliberately
+                            -- kept, so the lowering can be reproduced from it.
+                            Eco.NativeDriver.lowerAndLink (nativeSettings ctx.ecoConfig.native) tempMlirPath target rootModuleName
+                                |> Task.mapError
+                                    (Exit.MakeBadGenerate << Exit.GenerateNativeDriverError)
+                        )
+                    |> Task.andThen
+                        (\_ ->
+                            Task.io (Utils.dirRemoveFile tempMlirPath)
+                        )
+                    |> Task.andThen
+                        (\_ ->
+                            Task.io (Reporting.reportGenerate style rootNames target)
+                        )
                 )
-                |> Task.andThen
-                    (\_ ->
-                        Task.io
-                            (Utils.dirCreateDirectoryIfMissing True tempMlirDir)
-                    )
-                |> Task.andThen (\_ -> writeMlirTask)
-                -- The collection is its own step: the step holding
-                -- `writeMlirTask`, and with it `artifacts`, has returned, so
-                -- codegen's values are unreachable.
-                |> Task.andThen (\_ -> GcPoints.preLink gcCfg)
-                |> Task.andThen
-                    (\_ ->
-                        -- On failure the temporary file is deliberately
-                        -- kept, so the lowering can be reproduced from it.
-                        Eco.NativeDriver.lowerAndLink (nativeSettings ctx.ecoConfig.native) tempMlirPath target rootModuleName
-                            |> Task.mapError
-                                (Exit.MakeBadGenerate << Exit.GenerateNativeDriverError)
-                    )
-                |> Task.andThen
-                    (\_ ->
-                        Task.io (Utils.dirRemoveFile tempMlirPath)
-                    )
-                |> Task.andThen
-                    (\_ ->
-                        Task.io (Reporting.reportGenerate style rootNames target)
-                    )
 
         name :: names ->
             Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
 
+
+
+-- ====== OUTPUT UP-TO-DATE STAMP ======
+
+
+{-| Skips running `buildTask` when `target` is already up to date with every
+input of this build, and records a fresh stamp after `buildTask` succeeds.
+
+A build is skipped only when caching is enabled (`not ctx.noCache`), no
+diagnostic report flag is active, every reachable project module was reused
+from cache (`Build.Cached`), `target` exists on disk, and the stamp file under
+`eco-stuff/<ver>[/<builddir>]/out-stamps/` matches both the input digest and
+`target`'s current modification time.
+
+The stamp key is computed before `buildTask` runs so that the closure waiting
+to write the stamp holds only small strings and does not retain `ctx` or
+`artifacts` across `GcPoints.preLink` and native lowering.
+-}
+withOutputStamp : BuildContext -> String -> FilePath -> Build.Artifacts -> NE.Nonempty ModuleName.Raw -> Task Exit.Make () -> Task Exit.Make ()
+withOutputStamp ctx outputKind target artifacts rootNames buildTask =
+    if ctx.noCache then
+        buildTask
+
+    else
+        let
+            stampDir : FilePath
+            stampDir =
+                Stuff.stuffWithBuildDir ctx.root ctx.maybeBuildDir ++ "/out-stamps"
+
+            stampPath : FilePath
+            stampPath =
+                stampDir ++ "/" ++ sha1String (outputKind ++ "\n" ++ target) ++ ".stamp"
+
+            inputDigest : Maybe String
+            inputDigest =
+                computeOutputDigest ctx outputKind target artifacts rootNames
+
+            style : Reporting.Style
+            style =
+                ctx.style
+
+            canSkip : Bool
+            canSkip =
+                allModulesCached artifacts && not (hasReportEnabled ctx.ecoConfig)
+
+            runAndRecord : Maybe String -> Task Exit.Make ()
+            runAndRecord maybeDigest =
+                buildTask
+                    |> Task.andThen
+                        (\_ ->
+                            case maybeDigest of
+                                Just digest ->
+                                    writeOutputStamp stampDir stampPath target digest
+
+                                Nothing ->
+                                    Task.succeed ()
+                        )
+        in
+        case ( canSkip, inputDigest ) of
+            ( True, Just digest ) ->
+                Task.io (isOutputUpToDate stampPath target digest)
+                    |> Task.andThen
+                        (\upToDate ->
+                            if upToDate then
+                                Task.io (Reporting.reportGenerate style rootNames target)
+
+                            else
+                                runAndRecord (Just digest)
+                        )
+
+            _ ->
+                runAndRecord inputDigest
+
+
+{-| Returns whether every module in `artifacts` was reused from cache.
+-}
+allModulesCached : Build.Artifacts -> Bool
+allModulesCached (Build.Artifacts art) =
+    List.all
+        (\mod ->
+            case mod of
+                Build.Cached _ _ _ ->
+                    True
+
+                Build.Fresh _ _ _ _ ->
+                    False
+        )
+        art.modules
+
+
+{-| Returns whether any compiler report flag is turned on in `cfg`. When a
+report is requested, skipping codegen would suppress the requested output.
+-}
+hasReportEnabled : Config.EcoConfig -> Bool
+hasReportEnabled cfg =
+    cfg.mono.lss.report
+        || cfg.mono.stagingReport
+        || cfg.inline.report
+        || cfg.gc.report
+        || cfg.borrow.report
+        || cfg.list.report
+        || cfg.cse.report
+
+
+{-| Computes a deterministic SHA-1 digest over every input that affects the
+artifact written to `target`, or `Nothing` if any reachable module has no
+`Details.Local` record (for example an outside root).
+-}
+computeOutputDigest : BuildContext -> String -> FilePath -> Build.Artifacts -> NE.Nonempty ModuleName.Raw -> Maybe String
+computeOutputDigest ctx outputKind target (Build.Artifacts art) rootNames =
+    let
+        (Details.Details detailsData) =
+            ctx.details
+
+        moduleNameOf : Build.Module -> ModuleName.Raw
+        moduleNameOf mod =
+            case mod of
+                Build.Cached name _ _ ->
+                    name
+
+                Build.Fresh name _ _ _ ->
+                    name
+
+        sortedNames : List ModuleName.Raw
+        sortedNames =
+            List.sort (List.map moduleNameOf art.modules)
+
+        moduleStamp : ModuleName.Raw -> Maybe String
+        moduleStamp name =
+            Dict.get name art.locals
+                |> Maybe.map
+                    (\(Details.Local loc) ->
+                        name
+                            ++ "\t"
+                            ++ loc.path
+                            ++ "\t"
+                            ++ String.fromInt (fileTimeMillis loc.time)
+                            ++ "\t"
+                            ++ String.fromInt loc.lastChange
+                            ++ "\t"
+                            ++ String.fromInt loc.lastCompile
+                    )
+
+        modeStr : String
+        modeStr =
+            case ctx.desiredMode of
+                Debug ->
+                    "debug"
+
+                Dev ->
+                    "dev"
+
+                Prod ->
+                    "prod"
+
+        native : Eco.NativeDriver.Settings
+        native =
+            nativeSettings ctx.ecoConfig.native
+
+        header : String
+        header =
+            String.join "\n"
+                [ "v1"
+                , V.toChars V.compiler
+                , outputKind
+                , target
+                , modeStr
+                , if ctx.withSourceMaps then
+                    "sm1"
+
+                  else
+                    "sm0"
+                , String.fromInt (fileTimeMillis detailsData.time)
+                , detailsData.configHash
+                , detailsData.localFingerprint
+                , if detailsData.hasTypedOpt then
+                    "t1"
+
+                  else
+                    "t0"
+                , String.fromInt native.optLevel
+                , String.fromInt native.splitCodegen
+                , String.fromInt native.parallelOpt
+                , String.join "," (NE.toList rootNames)
+                ]
+    in
+    collectMaybes moduleStamp sortedNames
+        |> Maybe.map (\modLines -> sha1String (header ++ "\n" ++ String.join "\n" modLines))
+
+
+{-| Applies `f` to every element of `xs`, returning `Nothing` if any yields
+`Nothing`.
+-}
+collectMaybes : (a -> Maybe b) -> List a -> Maybe (List b)
+collectMaybes f xs =
+    List.foldr
+        (\x acc ->
+            case ( f x, acc ) of
+                ( Just y, Just ys ) ->
+                    Just (y :: ys)
+
+                _ ->
+                    Nothing
+        )
+        (Just [])
+        xs
+
+
+{-| Returns whether `target` exists and `stampPath` holds `digest` paired with
+`target`'s current modification time.
+-}
+isOutputUpToDate : FilePath -> FilePath -> String -> Task Never Bool
+isOutputUpToDate stampPath target digest =
+    File.exists target
+        |> Task.andThen
+            (\targetExists ->
+                if not targetExists then
+                    Task.succeed False
+
+                else
+                    File.getTime target
+                        |> Task.andThen
+                            (\targetTime ->
+                                File.readUtf8OrError stampPath
+                                    |> Task.map (\content -> content == formatStamp digest targetTime)
+                                    |> Task.onError (\_ -> Task.succeed False)
+                            )
+            )
+
+
+{-| Writes `digest` paired with `target`'s current modification time to
+`stampPath`, creating `stampDir` if needed.
+-}
+writeOutputStamp : FilePath -> FilePath -> FilePath -> String -> Task Exit.Make ()
+writeOutputStamp stampDir stampPath target digest =
+    Task.io
+        (File.exists target
+            |> Task.andThen
+                (\targetExists ->
+                    if not targetExists then
+                        Task.succeed ()
+
+                    else
+                        Utils.dirCreateDirectoryIfMissing True stampDir
+                            |> Task.andThen (\_ -> File.getTime target)
+                            |> Task.andThen (\targetTime -> File.writeUtf8 stampPath (formatStamp digest targetTime))
+                )
+        )
+
+
+formatStamp : String -> File.Time -> String
+formatStamp digest targetTime =
+    digest ++ "\n" ++ String.fromInt (fileTimeMillis targetTime)
+
+
+fileTimeMillis : File.Time -> Int
+fileTimeMillis (File.Time posix) =
+    Time.posixToMillis posix
+
+
+sha1String : String -> String
+sha1String str =
+    Sha1.hex (Bytes.Encode.encode (Bytes.Encode.string str))
 
 
 -- ====== GET INFORMATION ======
