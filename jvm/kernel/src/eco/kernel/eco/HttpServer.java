@@ -28,6 +28,7 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
 import java.io.IOException;
@@ -153,7 +154,7 @@ public final class HttpServer {
 
     /** {@code serverResult}: {@code ( id, address, port )}. */
     private static Task serverResult(long id, String address, long port) {
-        return Task.succeed(new Tuple3(id, Rt.fromJavaString(address), port));
+        return Task.succeed(Shapes.tuple3(id, Rt.fromJavaString(address), port));
     }
 
     /** {@code createServer : String -> Int -> Task ( String, String ) ( Int, String, Int )}. */
@@ -180,30 +181,30 @@ public final class HttpServer {
      */
     public static Object createServerWith(Object target, Object tls, Object limits) {
         Tuple2 t = (Tuple2) target;
-        Tuple2 ap = (Tuple2) t.a;
-        Tuple2 hm = (Tuple2) t.b;
-        String address = HttpText.decodeLenient(HttpText.byteString(ap.a));
-        long port = i(ap.b);
-        long protocols = i(hm.a);
-        long maxConnections = i(hm.b);
+        Tuple2 ap = (Tuple2) t.get(0);
+        Tuple2 hm = (Tuple2) t.get(1);
+        String address = HttpText.decodeLenient(HttpText.byteString(ap.get(0)));
+        long port = i(ap.get(1));
+        long protocols = i(hm.get(0));
+        long maxConnections = i(hm.get(1));
         boolean hasTls = tls instanceof Custom;
         String chain = "";
         String key = "";
         if (hasTls) {
-            Tuple2 pair = (Tuple2) ((Custom) tls).fields[0];
-            chain = HttpText.decodeLenient(HttpText.byteString(pair.a));
-            key = HttpText.decodeLenient(HttpText.byteString(pair.b));
+            Tuple2 pair = (Tuple2) ((Custom) tls).get(0);
+            chain = HttpText.decodeLenient(HttpText.byteString(pair.get(0)));
+            key = HttpText.decodeLenient(HttpText.byteString(pair.get(1)));
         }
         Tuple2 lim = (Tuple2) limits;
-        Tuple3 times = (Tuple3) lim.a;
-        Tuple3 sizes = (Tuple3) lim.b;
+        Tuple3 times = (Tuple3) lim.get(0);
+        Tuple3 sizes = (Tuple3) lim.get(1);
         ServerConfig cfg = new ServerConfig();
-        cfg.keepAliveMs = i(times.a);
-        cfg.headersMs = i(times.b);
-        cfg.requestMs = i(times.c);
-        cfg.maxBodySize = i(sizes.a);
-        cfg.maxHeaderSize = i(sizes.b);
-        cfg.maxConcurrentStreams = i(sizes.c);
+        cfg.keepAliveMs = i(times.get(0));
+        cfg.headersMs = i(times.get(1));
+        cfg.requestMs = i(times.get(2));
+        cfg.maxBodySize = i(sizes.get(0));
+        cfg.maxHeaderSize = i(sizes.get(1));
+        cfg.maxConcurrentStreams = i(sizes.get(2));
         cfg.tls = hasTls;
         cfg.http1 = (protocols & 1) != 0;
         cfg.http2 = (protocols & 2) != 0;
@@ -262,11 +263,11 @@ public final class HttpServer {
     /** {@code copyHeaders}: one line per value of each {@code ( name, values )}. */
     private static List<Header> copyHeaders(Object headers) {
         List<Header> out = new ArrayList<>();
-        for (Object l = headers; l instanceof Cons c; l = c.tail) {
-            Tuple2 h = (Tuple2) c.head;
-            String name = HttpText.byteString(h.a);
-            for (Object v = h.b; v instanceof Cons vc; v = vc.tail) {
-                out.add(new Header(name, HttpText.byteString(vc.head)));
+        for (Object l = headers; l instanceof Cons c; l = c.tail()) {
+            Tuple2 h = (Tuple2) c.head();
+            String name = HttpText.byteString(h.get(0));
+            for (Object v = h.get(1); v instanceof Cons vc; v = vc.tail()) {
+                out.add(new Header(name, HttpText.byteString(vc.head())));
             }
         }
         return out;
@@ -397,17 +398,17 @@ public final class HttpServer {
             Map<Long, List<Object>> wanted = new TreeMap<>();
             for (Object o : subs) {
                 Custom sub = (Custom) o;
-                if (sub.tag != 0) {
+                if (sub.tag() != 0) {
                     continue;
                 }
-                wanted.computeIfAbsent((Long) sub.fields[0], k -> new ArrayList<>()).add(sub.fields[1]);
+                wanted.computeIfAbsent(sub.getLong(0), k -> new ArrayList<>()).add(sub.get(1));
             }
             router = r;
             taggers = wanted;
             HttpTables.subscriptionsChanged();
             boolean spawned = false;
             for (Object o : cmds) {
-                EventLoop.rawSpawn((Task) ((Custom) o).fields[0]);
+                EventLoop.rawSpawn((Task) ((Custom) o).get(0));
                 spawned = true;
             }
             if (spawned) {
@@ -434,12 +435,12 @@ public final class HttpServer {
             Object hdrs = Empty.INSTANCE;
             for (int k = ev.headers.size() - 1; k >= 0; k--) {
                 Header h = ev.headers.get(k);
-                Object values = new Cons(HttpText.elm(h.value()), Empty.INSTANCE);
-                hdrs = new Cons(new Tuple2(HttpText.elm(h.name()), values), hdrs);
+                Object values = Shapes.cons(HttpText.elm(h.value()), Empty.INSTANCE);
+                hdrs = Shapes.cons(Shapes.tuple2(HttpText.elm(h.name()), values), hdrs);
             }
             Object body = ElmBytes.wrap(ev.body);
-            Object arg = new Tuple3(new Tuple2(HttpText.elm(ev.method), HttpText.elm(ev.url)), new Tuple2(hdrs, body),
-                    new Tuple3(key, ev.flags, HttpText.elm(ev.upgrade)));
+            Object arg = Shapes.tuple3(Shapes.tuple2(HttpText.elm(ev.method), HttpText.elm(ev.url)), Shapes.tuple2(hdrs, body),
+                    Shapes.tuple3(key, ev.flags, HttpText.elm(ev.upgrade)));
             List<Object> snapshot = List.copyOf(ts);
             Router r = router;
             for (Object tagger : snapshot) {
@@ -466,11 +467,11 @@ public final class HttpServer {
         @Override
         public Object subMap(Object f, Object sub) {
             Custom s = (Custom) sub;
-            if (s.tag != 0) {
+            if (s.tag() != 0) {
                 return sub;
             }
-            Object old = s.fields[1];
-            return new Custom(0, new Object[] {s.fields[0], Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(old, v)))});
+            Object old = s.get(1);
+            return Shapes.custom(0, s.get(0), Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(old, v))));
         }
     }
 }

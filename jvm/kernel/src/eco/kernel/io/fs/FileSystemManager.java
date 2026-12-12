@@ -65,11 +65,11 @@ public final class FileSystemManager implements Manager {
     public Task onEffects(Router r, List<Object> cmds, List<Object> subs, Object state) {
         Map<Key, List<Object>> wanted = new TreeMap<>(KEY_ORDER);
         for (Object s : subs) {
-            if (!(s instanceof Custom c) || c.tag != 0) {
+            if (!(s instanceof Custom c) || c.tag() != 0) {
                 continue;
             }
-            Key k = new Key(Rt.str(c.fields[0]), c.fields[1] == Boolean.TRUE);
-            wanted.computeIfAbsent(k, x -> new ArrayList<>()).add(c.fields[2]);
+            Key k = new Key(Rt.str(c.get(0)), c.get(1) == Boolean.TRUE);
+            wanted.computeIfAbsent(k, x -> new ArrayList<>()).add(c.get(2));
         }
         router = r;
         for (Iterator<Map.Entry<Key, WatchEntry>> it = watches.entrySet().iterator(); it.hasNext();) {
@@ -139,11 +139,11 @@ public final class FileSystemManager implements Manager {
 
     @Override
     public Object subMap(Object f, Object sub) {
-        if (!(sub instanceof Custom c) || c.tag != 0) {
+        if (!(sub instanceof Custom c) || c.tag() != 0) {
             return sub;
         }
-        Object old = c.fields[2];
+        Object old = c.get(2);
         Object composed = Closure.ofFn1(x -> Closure.apply1(f, Closure.apply1(old, x)));
-        return Rt.custom(0, new Object[] {c.fields[0], c.fields[1], composed});
+        return Rt.custom(0, new Object[] {c.get(0), c.get(1), composed});
     }
 }

@@ -243,7 +243,7 @@ public final class JsonTest {
                 field("e", FLOAT), field("f", INT), field("g", BOOL), field("h", INT));
         Object r8 = decode(m8, "{\"a\":1,\"b\":2.5,\"c\":\"s\",\"d\":-4,\"e\":0.125,\"f\":65,\"g\":true,\"h\":9007199254740}");
         t.eq("map8", "[1, 2.5, s, -4, 0.125, 65, true, 9007199254740]",
-                java.util.Arrays.toString(((eco.runtime.Record) payload(r8)).fields));
+                recordFields((eco.runtime.Record) payload(r8)));
         Object add3 = closureN(3, a -> Rt.fromJavaString(a[0] + "x" + a[1] + a[2]));
         t.eq("map3", "Ok \"1xs1.5\"", run(Json.map3(add3, Json.decodeIndex(0, INT), Json.decodeIndex(1, STRING),
                 Json.decodeIndex(2, FLOAT)), "[1,\"s\",1.5]"));
@@ -359,7 +359,7 @@ public final class JsonTest {
         t.eq("negative index", "Failure Expecting a LONGER array. Need index -1 but only see 1 entries [1]", shape(payload(neg)));
         // The Failure of a parse error carries the text itself, a String Value (Empty for "").
         Object e0 = payload(decode(STRING, ""));
-        t.same("parse error value", Empty.INSTANCE, ((Custom) e0).fields[1]);
+        t.same("parse error value", Empty.INSTANCE, ((Custom) e0).get(1));
     }
 
     private static void parseErrors(KT t) {
@@ -394,7 +394,7 @@ public final class JsonTest {
         };
         for (String[] row : rows) {
             Object r = decode(VALUE, row[0]);
-            String got = isOk(r) ? "accepted" : Rt.str(((Custom) payload(r)).fields[0]);
+            String got = isOk(r) ? "accepted" : Rt.str(((Custom) payload(r)).get(0));
             t.eq("parse error `" + row[0] + "`", "This is not valid JSON! " + row[1], got);
         }
     }
@@ -472,18 +472,18 @@ public final class JsonTest {
             }
             Object r = decode(Json.decodeArray(INT), sb.append(']').toString());
             Custom a = (Custom) payload(r);
-            boolean good = a.tag == 0 && (Long) a.fields[0] == n && ((Object[]) a.fields[3]).length == n % 32;
+            boolean good = a.tag() == 0 && (Long) a.get(0) == n && ((Object[]) a.get(3)).length == n % 32;
             // Walk the tree in order and check every element.
             long next = 0;
             java.util.ArrayDeque<Object> todo = new java.util.ArrayDeque<>();
-            Object[] top = (Object[]) a.fields[2];
+            Object[] top = (Object[]) a.get(2);
             for (int k = top.length - 1; k >= 0; k--) {
                 todo.push(top[k]);
             }
             while (!todo.isEmpty() && good) {
                 Custom node = (Custom) todo.pop();
-                Object[] kids = (Object[]) node.fields[0];
-                if (node.tag == 1) {
+                Object[] kids = (Object[]) node.get(0);
+                if (node.tag() == 1) {
                     for (Object x : kids) {
                         good &= (Long) x == next++;
                     }
@@ -493,11 +493,11 @@ public final class JsonTest {
                     }
                 }
             }
-            for (Object x : (Object[]) a.fields[3]) {
+            for (Object x : (Object[]) a.get(3)) {
                 good &= (Long) x == next++;
             }
             long shift = n <= 32 ? 5 : n <= 1024 + 32 ? 5 : n <= 32768 + 32 ? 10 : 15;
-            t.ok("array of " + n + " (shift " + a.fields[1] + ")", good && next == n && (Long) a.fields[1] == shift);
+            t.ok("array of " + n + " (shift " + a.get(1) + ")", good && next == n && (Long) a.get(1) == shift);
         }
     }
 
@@ -585,5 +585,14 @@ public final class JsonTest {
         }
         t.eq("JSONTestSuite files", 318, files);
         t.eq("JSONTestSuite failures", "", failures.toString());
+    }
+
+    /** The fields of {@code r} as {@code java.util.Arrays.toString} shows them. */
+    private static String recordFields(eco.runtime.Record r) {
+        Object[] f = new Object[r.arity()];
+        for (int i = 0; i < f.length; i++) {
+            f[i] = r.get(i);
+        }
+        return java.util.Arrays.toString(f);
     }
 }

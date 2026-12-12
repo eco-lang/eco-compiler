@@ -285,7 +285,7 @@ public final class Printer {
 
     /** {@code is_list_cons}: a Custom of the shape of a list cell (tag 1, two fields, the second boxed). */
     private static boolean isListCons(Custom c) {
-        return c.tag == 1 && c.fields.length == 2 && kindOf(c.fields[1]) == 0;
+        return c.tag() == 1 && c.arity() == 2 && c.kind(1) == 0;
     }
 
     void untyped(Object v, int depth) {
@@ -317,18 +317,18 @@ public final class Printer {
             case String s -> printString(s);
             case Tuple2 t -> {
                 out.append('(');
-                unboxableSlot(t.a, depth);
+                unboxableSlot(t.get(0), depth);
                 out.append(',');
-                unboxableSlot(t.b, depth);
+                unboxableSlot(t.get(1), depth);
                 out.append(')');
             }
             case Tuple3 t -> {
                 out.append('(');
-                unboxableSlot(t.a, depth);
+                unboxableSlot(t.get(0), depth);
                 out.append(',');
-                unboxableSlot(t.b, depth);
+                unboxableSlot(t.get(1), depth);
                 out.append(',');
-                unboxableSlot(t.c, depth);
+                unboxableSlot(t.get(2), depth);
                 out.append(')');
             }
             case Cons c -> untypedList(c, depth);
@@ -341,12 +341,12 @@ public final class Printer {
             }
             case Record r -> {
                 out.append("{ ");
-                for (int i = 0; i < r.fields.length; i++) {
+                for (int i = 0; i < r.arity(); i++) {
                     if (i > 0) {
                         out.append(", ");
                     }
                     out.append('f').append(i).append(" = ");
-                    unboxableSlot(r.fields[i], depth);
+                    unboxableSlot(r.get(i), depth);
                 }
                 out.append(" }");
             }
@@ -398,11 +398,11 @@ public final class Printer {
                     out.append("<non_cons_custom>");
                     break;
                 }
-                head = c.fields[0];
-                tail = c.fields[1];
+                head = c.get(0);
+                tail = c.get(1);
             } else if (current instanceof Cons c) {
-                head = c.head;
-                tail = c.tail;
+                head = c.head();
+                tail = c.tail();
             } else {
                 if (!first) {
                     out.append(',');
@@ -422,8 +422,9 @@ public final class Printer {
 
     /** {@code print_custom}: {@code Ctor<tag>} and the fields. */
     private void untypedCustom(Custom c, int depth) {
-        out.append("Ctor").append(Integer.toUnsignedString(c.tag & 0xFFFF));
-        for (Object f : c.fields) {
+        out.append("Ctor").append(Integer.toUnsignedString(c.tag() & 0xFFFF));
+        for (int i = 0; i < c.arity(); i++) {
+            Object f = c.get(i);
             out.append(' ');
             ctorArg(() -> {
                 if (kindOf(f) != 0) {
@@ -543,11 +544,11 @@ public final class Printer {
             Object head;
             Object tail;
             if (current instanceof Cons c) {
-                head = c.head;
-                tail = c.tail;
+                head = c.head();
+                tail = c.tail();
             } else if (current instanceof Custom c && isListCons(c)) {
-                head = c.fields[0];
-                tail = c.fields[1];
+                head = c.get(0);
+                tail = c.get(1);
             } else {
                 break;
             }
@@ -586,17 +587,17 @@ public final class Printer {
         }
         if (v instanceof Tuple2 t && arity == 2) {
             out.append('(');
-            typedField(t.a, tt.fieldType(ff), depth);
+            typedField(t.get(0), tt.fieldType(ff), depth);
             out.append(',');
-            typedField(t.b, tt.fieldType(ff + 1), depth);
+            typedField(t.get(1), tt.fieldType(ff + 1), depth);
             out.append(')');
         } else if (v instanceof Tuple3 t && arity == 3) {
             out.append('(');
-            typedField(t.a, tt.fieldType(ff), depth);
+            typedField(t.get(0), tt.fieldType(ff), depth);
             out.append(',');
-            typedField(t.b, tt.fieldType(ff + 1), depth);
+            typedField(t.get(1), tt.fieldType(ff + 1), depth);
             out.append(',');
-            typedField(t.c, tt.fieldType(ff + 2), depth);
+            typedField(t.get(2), tt.fieldType(ff + 2), depth);
             out.append(')');
         } else {
             out.append("<tuple-mismatch>");
@@ -634,7 +635,7 @@ public final class Printer {
             untyped(v, depth);
             return;
         }
-        int shown = Math.min(r.fields.length, fc);
+        int shown = Math.min(r.arity(), fc);
         // Elm prints a record's fields sorted by name; the slots are in layout order.
         Integer[] order = new Integer[shown];
         boolean named = true;
@@ -659,10 +660,10 @@ public final class Printer {
                     out.append('f').append(i);
                 }
                 out.append(" = ");
-                typedField(r.fields[i], tt.fieldType(ff + i), depth);
+                typedField(r.get(i), tt.fieldType(ff + i), depth);
             } else {
                 out.append('f').append(i).append(" = ");
-                untyped(r.fields[i], depth + 1);
+                untyped(r.get(i), depth + 1);
             }
         }
         out.append(" }");
@@ -735,12 +736,12 @@ public final class Printer {
         int info = -1;
         for (int i = 0; i < ctorCount; i++) {
             int c = firstCtor + i;
-            if (c >= 0 && c < tt.ctorTableSize() && tt.ctorTag(c) == custom.tag) {
+            if (c >= 0 && c < tt.ctorTableSize() && tt.ctorTag(c) == custom.tag()) {
                 info = c;
                 break;
             }
         }
-        int size = custom.fields.length;
+        int size = custom.arity();
         if (info < 0 || tt.ctorFieldCount(info) != size) {
             out.append("<internals>");
             return;
@@ -749,7 +750,7 @@ public final class Printer {
         int ff = tt.ctorFirstField(info);
         for (int i = 0; i < size; i++) {
             out.append(' ');
-            Object f = custom.fields[i];
+            Object f = custom.get(i);
             int ft = tt.fieldType(ff + i);
             ctorArg(() -> {
                 int k = kindOf(f);
@@ -796,29 +797,29 @@ public final class Printer {
         if (!(node instanceof Custom c) || !validType(dictType)) {
             return;
         }
-        int ci = tt.findCtor(dictType, c.tag);
-        if (ci < 0 || tt.ctorFieldCount(ci) != 5 || c.fields.length != 5) {
+        int ci = tt.findCtor(dictType, c.tag());
+        if (ci < 0 || tt.ctorFieldCount(ci) != 5 || c.arity() != 5) {
             return;
         }
-        if (kindOf(c.fields[3]) != 0 || kindOf(c.fields[4]) != 0) {
+        if (c.kind(3) != 0 || c.kind(4) != 0) {
             return; // subtrees are boxed
         }
         int ff = tt.ctorFirstField(ci);
-        dictEntries(c.fields[3], tt.fieldType(ff + 3), depth + 1, keysOnly, first);
+        dictEntries(c.get(3), tt.fieldType(ff + 3), depth + 1, keysOnly, first);
         if (!first[0]) {
             out.append(',');
         }
         first[0] = false;
         if (keysOnly) {
-            typedSlot(c.fields[1], kindOf(c.fields[1]), tt.fieldType(ff + 1), depth);
+            typedSlot(c.get(1), c.kind(1), tt.fieldType(ff + 1), depth);
         } else {
             out.append('(');
-            typedSlot(c.fields[1], kindOf(c.fields[1]), tt.fieldType(ff + 1), depth);
+            typedSlot(c.get(1), c.kind(1), tt.fieldType(ff + 1), depth);
             out.append(',');
-            typedSlot(c.fields[2], kindOf(c.fields[2]), tt.fieldType(ff + 2), depth);
+            typedSlot(c.get(2), c.kind(2), tt.fieldType(ff + 2), depth);
             out.append(')');
         }
-        dictEntries(c.fields[4], tt.fieldType(ff + 4), depth + 1, keysOnly, first);
+        dictEntries(c.get(4), tt.fieldType(ff + 4), depth + 1, keysOnly, first);
     }
 
     /** {@code print_jsarray_elements}: a JsArray ({@code Object[]} on the JVM). */
@@ -846,11 +847,11 @@ public final class Printer {
             return;
         }
         for (Object n : a) {
-            if (!(n instanceof Custom node) || node.fields.length != 1 || kindOf(node.fields[0]) != 0) {
+            if (!(n instanceof Custom node) || node.arity() != 1 || node.kind(0) != 0) {
                 continue;
             }
-            Object inner = node.fields[0];
-            if (node.tag == 0) {
+            Object inner = node.get(0);
+            if (node.tag() == 0) {
                 arrayTree(inner, elemType, depth + 1, first);
             } else {
                 jsArrayElements(inner, elemType, depth + 1, first);
@@ -860,7 +861,7 @@ public final class Printer {
 
     /** {@code array_elem_type_id}: the element type, from the type of Array_elm_builtin's tail field. */
     private int arrayElemType(Custom c, int arrayType) {
-        int ci = tt.findCtor(arrayType, c.tag);
+        int ci = tt.findCtor(arrayType, c.tag());
         if (ci < 0 || tt.ctorFieldCount(ci) != 4) {
             return -1;
         }
@@ -892,26 +893,26 @@ public final class Printer {
                 Custom c = null;
                 if (v instanceof Custom cc) {
                     c = cc;
-                    ci = tt.findCtor(typeId, cc.tag);
+                    ci = tt.findCtor(typeId, cc.tag());
                 }
-                if (c == null || ci < 0 || tt.ctorFieldCount(ci) != 1 || c.fields.length != 1
-                        || kindOf(c.fields[0]) != 0) {
+                if (c == null || ci < 0 || tt.ctorFieldCount(ci) != 1 || c.arity() != 1
+                        || c.kind(0) != 0) {
                     out.append("<internals>");
                     return;
                 }
                 out.append("Set.fromList [");
-                dictEntries(c.fields[0], tt.fieldType(tt.ctorFirstField(ci)), depth + 1, true, first);
+                dictEntries(c.get(0), tt.fieldType(tt.ctorFirstField(ci)), depth + 1, true, first);
                 out.append(']');
             }
             default -> {
-                if (!(v instanceof Custom c) || c.fields.length != 4) {
+                if (!(v instanceof Custom c) || c.arity() != 4) {
                     out.append("<internals>");
                     return;
                 }
                 int elem = arrayElemType(c, typeId);
                 out.append("Array.fromList [");
-                arrayTree(c.fields[2], elem, depth + 1, first);
-                jsArrayElements(c.fields[3], elem, depth + 1, first);
+                arrayTree(c.get(2), elem, depth + 1, first);
+                jsArrayElements(c.get(3), elem, depth + 1, first);
                 out.append(']');
             }
         }

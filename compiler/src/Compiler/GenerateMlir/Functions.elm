@@ -1240,6 +1240,10 @@ generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sret
         ( wCoerceOps, wAggVar, wCtx1 ) =
             Expr.coerceResultToType workerRes.ctx workerRes.resultVar workerRes.resultType aggTy
 
+        -- JVM_CGEN_009
+        wKinds =
+            Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind (Mono.tupleToList sretInfo.slotTypes))
+
         ( wProjOpsRev, wSlotPairsRev, wCtx2 ) =
             List.foldl
                 (\( idx, slotTy ) ( opsAcc, pairsAcc, ctxAcc ) ->
@@ -1249,10 +1253,10 @@ generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sret
 
                         ( ctxP, projOp ) =
                             if Mono.tupleArity sretInfo.layout.elements == 2 then
-                                Ops.ecoProjectTuple2Agg ctxF pv idx slotTy ( wAggVar, aggTy )
+                                Ops.ecoProjectTuple2Agg ctxF pv idx wKinds slotTy ( wAggVar, aggTy )
 
                             else
-                                Ops.ecoProjectTuple3Agg ctxF pv idx slotTy ( wAggVar, aggTy )
+                                Ops.ecoProjectTuple3Agg ctxF pv idx wKinds slotTy ( wAggVar, aggTy )
                     in
                     ( projOp :: opsAcc, ( pv, slotTy ) :: pairsAcc, ctxP )
                 )
@@ -1441,6 +1445,11 @@ generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType ps
                             ( opsAcc, ( "%" ++ name, Types.monoTypeToAbi ty ) :: argsAcc, ctxAcc )
 
                         Just plan ->
+                            let
+                                -- The split value's slots are all of its slots (JVM_CGEN_009).
+                                kinds =
+                                    Ops.projectionLayout ctxAcc (\_ -> List.map Types.mlirTypeToKind plan.slotTypes)
+                            in
                             List.foldl
                                 (\( idx, slotTy ) ( oa, aa, ca ) ->
                                     let
@@ -1451,13 +1460,13 @@ generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType ps
                                             case plan.spec of
                                                 Ctx.SplitTuple layout ->
                                                     if Mono.tupleArity layout.elements == 2 then
-                                                        Ops.ecoProjectTuple2 ca1 pv idx slotTy ("%" ++ name)
+                                                        Ops.ecoProjectTuple2 ca1 pv idx kinds slotTy ("%" ++ name)
 
                                                     else
-                                                        Ops.ecoProjectTuple3 ca1 pv idx slotTy ("%" ++ name)
+                                                        Ops.ecoProjectTuple3 ca1 pv idx kinds slotTy ("%" ++ name)
 
                                                 Ctx.SplitCtor _ ->
-                                                    Ops.ecoProjectCustom ca1 pv idx slotTy ("%" ++ name)
+                                                    Ops.ecoProjectCustom ca1 pv idx kinds slotTy ("%" ++ name)
                                     in
                                     ( projOp :: oa, ( pv, slotTy ) :: aa, ca2 )
                                 )

@@ -4,6 +4,7 @@ import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Structural;
 import java.util.ArrayDeque;
 import java.util.Arrays;
@@ -148,7 +149,7 @@ public final class JsonValue {
             return n.tag == K_NULL ? Kind.NULL : Kind.OTHER;
         }
         if (v instanceof Custom c) {
-            return switch (c.tag) {
+            return switch (c.tag()) {
                 case K_INT -> Kind.INT;
                 case K_FLOAT -> Kind.FLOAT;
                 case K_ARRAY, K_ARRAY_CHUNKED -> Kind.ARRAY;
@@ -171,7 +172,7 @@ public final class JsonValue {
 
     /** {@code json::makeInt}: an Int Value. */
     public static Object makeInt(long v) {
-        return new Custom(K_INT, new Object[] {Long.valueOf(v)});
+        return Shapes.custom(K_INT, Long.valueOf(v));
     }
 
     /** {@code json::makeFloat}: a Float Value, or null for NaN, which JSON cannot hold. */
@@ -179,44 +180,44 @@ public final class JsonValue {
         if (Double.isNaN(v)) {
             return NULL;
         }
-        return new Custom(K_FLOAT, new Object[] {Double.valueOf(v)});
+        return Shapes.custom(K_FLOAT, Double.valueOf(v));
     }
 
     /** The array form of {@code elements} ({@code buildArrayForm}); the array is kept. */
     public static Object arrayForm(Object[] elements) {
-        return new Custom(K_ARRAY, new Object[] {elements});
+        return Shapes.custom(K_ARRAY, new Object[] {elements});
     }
 
     /** The object form of the members {@code keys[i]: values[i]}, already in JavaScript's order. */
     public static Object objectForm(Object[] keys, Object[] values) {
-        return new Custom(K_OBJECT, new Object[] {arrayForm(keys), arrayForm(values)});
+        return Shapes.custom(K_OBJECT, arrayForm(keys), arrayForm(values));
     }
 
     // --- Reading --------------------------------------------------------------------------------------
 
     /** The Int of an Int Value ({@code json::intOf}): a {@code kInt} Custom or a boxed Int. */
     public static long intOf(Object v) {
-        return v instanceof Custom c ? (Long) c.fields[0] : (Long) v;
+        return v instanceof Custom c ? c.getLong(0) : (Long) v;
     }
 
     /** The Float of a Float Value ({@code json::floatOf}). */
     public static double floatOf(Object v) {
-        return v instanceof Custom c ? (Double) c.fields[0] : (Double) v;
+        return v instanceof Custom c ? c.getDouble(0) : (Double) v;
     }
 
     /** The elements of an array form. */
     public static Object[] elements(Object arrayForm) {
-        return (Object[]) ((Custom) arrayForm).fields[0];
+        return (Object[]) ((Custom) arrayForm).get(0);
     }
 
     /** The keys of an object form, in member order. */
     public static Object[] keys(Object object) {
-        return elements(((Custom) object).fields[0]);
+        return elements(((Custom) object).get(0));
     }
 
     /** The values of an object form, in member order. */
     public static Object[] values(Object object) {
-        return elements(((Custom) object).fields[1]);
+        return elements(((Custom) object).get(1));
     }
 
     /**

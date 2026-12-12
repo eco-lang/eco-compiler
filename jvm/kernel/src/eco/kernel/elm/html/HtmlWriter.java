@@ -52,7 +52,7 @@ public final class HtmlWriter {
             if (n == null) {
                 continue;
             }
-            switch (n.tag) {
+            switch (n.tag()) {
                 case Layout.NODE_TEXT -> {
                     if (w.raw) {
                         rawText(str(field(n, Layout.TEXT_STRING)), out);
@@ -77,7 +77,7 @@ public final class HtmlWriter {
 
     /** Field {@code i} of {@code c}, or Nothing (Empty) if {@code c} has no such field. */
     private static Object field(Custom c, int i) {
-        return i < c.fields.length ? c.fields[i] : eco.runtime.Empty.INSTANCE;
+        return i < c.arity() ? c.get(i) : eco.runtime.Empty.INSTANCE;
     }
 
     /** The text of the Elm String {@code v}; {@code ""} for Empty or any other value. */
@@ -107,8 +107,8 @@ public final class HtmlWriter {
             @Override
             public Object next() {
                 Cons c = (Cons) cur;
-                cur = c.tail;
-                return c.head;
+                cur = c.tail();
+                return c.head();
             }
         };
     }
@@ -497,7 +497,7 @@ public final class HtmlWriter {
         if (f == null) {
             return;
         }
-        switch (f.tag) {
+        switch (f.tag()) {
             case Layout.FACT_ATTRIBUTE -> {
                 String k = str(field(f, Layout.FACT_KEY));
                 String v = str(field(f, Layout.FACT_VALUE));
@@ -688,7 +688,7 @@ public final class HtmlWriter {
                 if (!(kid instanceof Tuple2 t)) {
                     continue;
                 }
-                kid = t.b;
+                kid = t.get(1);
             }
             kids.add(kid);
         }

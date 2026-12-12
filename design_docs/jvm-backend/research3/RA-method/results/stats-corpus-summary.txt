@@ -1,0 +1,156 @@
+programs 1859
+distinct record             69  with-unboxed     58 (84.1%)  construct-sites     8269  sites-with-unboxed     3342 (40.4%)
+distinct custom             46  with-unboxed     41 (89.1%)  construct-sites    66322  sites-with-unboxed    19814 (29.9%)
+distinct custom_tagged     105  with-unboxed     73 (69.5%)  construct-sites    66322  sites-with-unboxed    19814 (29.9%)
+distinct tuple2             16  with-unboxed     15 (93.8%)  construct-sites    13628  sites-with-unboxed     5045 (37.0%)
+distinct tuple3             23  with-unboxed     22 (95.7%)  construct-sites     3592  sites-with-unboxed     3323 (92.5%)
+distinct cons                4  with-unboxed      3 (75.0%)  construct-sites    59801  sites-with-unboxed    34652 (57.9%)
+distinct closure capture signatures 64 with-unboxed 52
+closure targets with captures (sum over programs) 12238 with an unboxed capture 1565
+distinct (ctor name, tag, kinds) 634 with-unboxed 242
+type-table record types (sum over programs) 5214 distinct by kinds 72 distinct by (name,kind) 400
+max record fields 1100 max ctor fields 1100
+
+projection sites: how the full layout of the projected object is recoverable from today's MLIR
+  cons_tail|base-field                        28819
+  cons|self                                   27240
+  custom|call-logical-type                      420
+  custom|local-construct                        613
+  custom|param-logical-type                    9705
+  custom|unknown                              54981
+  record|call-logical-type                     4164
+  record|local-construct                        350
+  record|param-logical-type                   18312
+  record|unknown                               5446
+  tuple2|call-logical-type                     2782
+  tuple2|local-construct                       5372
+  tuple2|param-logical-type                    4128
+  tuple2|unknown                               6989
+  tuple3|call-logical-type                     1655
+  tuple3|local-construct                        195
+  tuple3|param-logical-type                    3146
+  tuple3|unknown                               2956
+projection sites by result kind
+  cons_tail|L                                 28819
+  cons|D                                        275
+  cons|I                                        673
+  cons|J                                       6878
+  cons|L                                      19414
+  custom|D                                     1559
+  custom|I                                     1324
+  custom|J                                    14384
+  custom|L                                    48452
+  record|D                                      753
+  record|I                                      725
+  record|J                                     6817
+  record|L                                    19977
+  tuple2|D                                      145
+  tuple2|I                                      129
+  tuple2|J                                     4700
+  tuple2|L                                    14297
+  tuple3|D                                       41
+  tuple3|I                                       33
+  tuple3|J                                     3208
+  tuple3|L                                     4670
+
+op counts
+  box.f64                                        53
+  box.i1                                      12866
+  box.i32                                         9
+  box.i64                                       322
+  call                                       174939
+  case.bool                                   80739
+  case.chr                                       51
+  case.ctor                                    2159
+  case.int                                      607
+  case.str                                      997
+  constant                                    69929
+  construct.custom                            66322
+  construct.list                              59801
+  construct.record                             8269
+  construct.tuple2                            13628
+  construct.tuple3                             3592
+  dbg                                          4640
+  dbg.typed                                    4640
+  eco.list.all                                  160
+  eco.list.any                                  158
+  eco.list.append                              2439
+  eco.list.concat                               280
+  eco.list.drop                                 224
+  eco.list.filter                               543
+  eco.list.filter_map                           142
+  eco.list.foldl                               7740
+  eco.list.foldr                               4316
+  eco.list.indexed_map                          360
+  eco.list.length                               618
+  eco.list.map                                 2673
+  eco.list.map2                                  65
+  eco.list.map3                                  12
+  eco.list.map4                                   4
+  eco.list.map5                                   5
+  eco.list.reverse                             3050
+  eco.list.sort_with                             42
+  eco.list.take                                 155
+  eco.list.unwrap_yield                         284
+  eco.project.custom                          65719
+  eco.project.list_head                       27240
+  eco.project.list_tail                       28819
+  eco.project.record                          28272
+  eco.project.tuple2                          19271
+  eco.project.tuple3                           7952
+  get_tag                                     45774
+  jsarray_kernel_call                         11060
+  jsarray_kernel_call_typed_variant            2216
+  kernel_call                                 67432
+  kernel_call_prim_args                       13785
+  list_copy.kind0                              4362
+  list_copy.kind1                              1580
+  list_copy.kind2                                42
+  list_copy.kind3                               164
+  list_template.prim_in                        4097
+  list_template.prim_result                     581
+  null_cons                                   30445
+  papCreate                                   44272
+  papCreate.with_captures                     12960
+  papCreateGroup                                 11
+  papExtend                                   58260
+  papExtend.prim_args                         15959
+  papExtend.prim_result                        1236
+  prim_into_closure                            2256
+  prim_into_heap                              82430
+  prim_out_of_heap                            41644
+  project.closure                              8871
+  project.closure.prim                          536
+  unbox.f64                                      41
+  unbox.i1                                     9868
+  unbox.i32                                      29
+  unbox.i64                                     276
+
+top closure capture signatures
+  L                        9508
+  LL                       1516
+  J                         489
+  LJ                        404
+  LLL                       241
+  JL                        192
+  LJJLJ                      73
+  JJLJL                      73
+  LLLL                       57
+  LLLJ                       48
+  JJ                         45
+  JJLL                       36
+  LJJJL                      33
+  I                          31
+  LLJ                        30
+largest record layouts
+  1100 fields: JDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDILLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL
+  600 fields: JDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDILLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL
+  300 fields: JDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDILLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL
+  70 fields: JDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDIJDILLLLLLLLLLLLLLLLLLLLLLLLLLLL
+  40 fields: JDIJDIJDIJDIJDIJDIJDIJDILLLLLLLLLLLLLLLL
+largest ctor layouts
+  1100 fields: JDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILL
+  60 fields: JDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILLJDILL
+  30 fields: JJJJJJJJJJJJJJJJJJJJJJJJJJJJJL
+  27 fields: JJJJJJJJJJJJJJJJJJJJJJJJJDI
+  10 fields: JJJJJJJJJJ

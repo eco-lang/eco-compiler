@@ -9,6 +9,7 @@ import static kernel.support.StrCheck.units;
 import eco.runtime.Closure;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
+import eco.runtime.Shapes;
 import java.util.ArrayList;
 import java.util.List;
 import kernel.support.StrCheck;
@@ -29,7 +30,7 @@ public final class StringTest {
     }
 
     /** {@code \c -> c} with the Char boxed (D4). */
-    private static final Object CONS_CODE = Closure.ofFn2((c, acc) -> new eco.runtime.Cons(
+    private static final Object CONS_CODE = Closure.ofFn2((c, acc) -> Shapes.cons(
             Long.valueOf(((ElmChar) c).code), acc));
 
     public static void main(String[] args) {

@@ -106,6 +106,14 @@ for a back end without spans (plans/jvm-backend-02-profile-and-corpus.md).
 governed by `stringLengthOp`. On in `default`; it has the token `span=0` only
 when off, so the default's `hash` is unchanged.
 
+`projectionLayouts` gives every `eco.project.record`, `eco.project.custom`,
+`eco.project.tuple2` and `eco.project.tuple3` a `layout` attribute: the slot
+kinds of the object read, in slot order, as the `slot_kinds` of the construct
+op that builds such an object (plans/jvm-phase3-01-layout-attribute.md, F6).
+The JVM backend keys its per-layout classes by it; the native lowering ignores
+it. Off in `default`, so default MLIR is unchanged; it has the token `playout=1`
+only when on, so the default's `hash` is unchanged (JVM\_CGEN\_009).
+
 `stringTinySliceLimit` is the length, in UTF-16 units, up to which a compiled
 `String.slice` (plans/eco-span-04-string.md) copies its range rather than sharing
 it (D4); the runtime's `string_tiny_slice_limit` has the same default and
@@ -149,6 +157,7 @@ type alias EcoConfig =
     , valueEq : Bool
     , arrayTemplates : Bool
     , spanIntrinsics : Bool
+    , projectionLayouts : Bool
     , stringTinySliceLimit : Int
     , hashIntrinsic : Bool
     , hashedSpine : Bool
@@ -755,6 +764,7 @@ default =
     , valueEq = True
     , arrayTemplates = True
     , spanIntrinsics = True
+    , projectionLayouts = False
     , stringTinySliceLimit = 128
     , hashIntrinsic = True
     , hashedSpine = True
@@ -784,7 +794,9 @@ type alias ProfileSetting =
 before `hash`. Each turns off a rewrite whose ops the JVM lowering does not
 implement (eco-jvmc names the switch when one gets through, JVM_CGEN_003), or,
 for `list.chunks`, keeps the List templates that give `List.map` its native
-callback order (JVM_LIST_001). Every other setting stays the user's.
+callback order (JVM_LIST_001), or, for `projectionLayouts`, turns on the
+`layout` of every projection, which the JVM's per-layout classes are keyed by
+(JVM_CGEN_009). Every other setting stays the user's.
 
 `test/jvm/eco-jvm-profile.json`, which the JVM test corpus is compiled with,
 sets exactly these keys to these values; `Compiler.ConfigJvmProfileTest` and
@@ -816,6 +828,7 @@ jvmProfile =
     , ProfileSetting "kernelGcLeaf" False .kernelGcLeaf (\b c -> { c | kernelGcLeaf = b })
     , ProfileSetting "arrayTemplates" False .arrayTemplates (\b c -> { c | arrayTemplates = b })
     , ProfileSetting "spanIntrinsics" False .spanIntrinsics (\b c -> { c | spanIntrinsics = b })
+    , ProfileSetting "projectionLayouts" True .projectionLayouts (\b c -> { c | projectionLayouts = b })
     ]
 
 
@@ -905,6 +918,7 @@ decoder =
         |> D.apply (D.optionalField "valueEq" D.bool default.valueEq)
         |> D.apply (D.optionalField "arrayTemplates" D.bool default.arrayTemplates)
         |> D.apply (D.optionalField "spanIntrinsics" D.bool default.spanIntrinsics)
+        |> D.apply (D.optionalField "projectionLayouts" D.bool default.projectionLayouts)
         |> D.apply (D.optionalField "stringTinySliceLimit" D.int default.stringTinySliceLimit)
         |> D.apply (D.optionalField "hashIntrinsic" D.bool default.hashIntrinsic)
         |> D.apply (D.optionalField "hashedSpine" D.bool default.hashedSpine)
@@ -1710,6 +1724,12 @@ hash cfg =
 
                 else
                     [ "bfd=0" ]
+               )
+            ++ (if cfg.projectionLayouts then
+                    [ "playout=1" ]
+
+                else
+                    []
                )
             ++ [ "strtiny=" ++ String.fromInt cfg.stringTinySliceLimit ]
             ++ (if cfg.hashIntrinsic then

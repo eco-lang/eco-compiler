@@ -7,6 +7,7 @@ import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
+import eco.runtime.Shapes;
 import kernel.support.KT;
 
 /**
@@ -21,7 +22,7 @@ public final class VirtualDomTest {
     private static Object list(Object... xs) {
         Object l = Empty.INSTANCE;
         for (int i = xs.length - 1; i >= 0; i--) {
-            l = new Cons(xs[i], l);
+            l = Shapes.cons(xs[i], l);
         }
         return l;
     }
@@ -32,7 +33,7 @@ public final class VirtualDomTest {
 
     /** A Json array Value as elm/json's kernel builds it (JsonValue.K_ARRAY). */
     private static Object jsonArray(Object... xs) {
-        return new Custom(0xFFF2, new Object[] {xs});
+        return Shapes.custom(0xFFF2, new Object[] {xs});
     }
 
     public static void main(String[] args) {
@@ -40,58 +41,58 @@ public final class VirtualDomTest {
 
         // Nodes (VirtualDomExports.cpp:99-123).
         Custom text = c(VirtualDom.text("hello"));
-        t.eq("text tag", 0, text.tag);
-        t.eq("text field", "hello", text.fields[0]);
-        t.same("text of \"\"", NIL, c(VirtualDom.text(NIL)).fields[0]);
+        t.eq("text tag", 0, text.tag());
+        t.eq("text field", "hello", text.get(0));
+        t.same("text of \"\"", NIL, c(VirtualDom.text(NIL)).get(0));
 
         Object kids = list(VirtualDom.text("a"));
         Custom el = c(VirtualDom.node("div", NIL, kids));
-        t.eq("node tag", 1, el.tag);
-        t.eq("node arity", 4, el.fields.length);
-        t.same("node ns Nothing", NIL, el.fields[0]);
-        t.eq("node tag name", "div", el.fields[1]);
-        t.same("node kids", kids, el.fields[3]);
+        t.eq("node tag", 1, el.tag());
+        t.eq("node arity", 4, el.arity());
+        t.same("node ns Nothing", NIL, el.get(0));
+        t.eq("node tag name", "div", el.get(1));
+        t.same("node kids", kids, el.get(3));
 
         Custom ns = c(VirtualDom.nodeNS("http://www.w3.org/2000/svg", "svg", NIL, NIL));
-        t.eq("nodeNS tag", 1, ns.tag);
-        t.ok("nodeNS ns is Just", ns.fields[0] instanceof Custom j && j.tag == 0 && j.fields.length == 1
-                && "http://www.w3.org/2000/svg".equals(j.fields[0]));
+        t.eq("nodeNS tag", 1, ns.tag());
+        t.ok("nodeNS ns is Just", ns.get(0) instanceof Custom j && j.tag() == 0 && j.arity() == 1
+                && "http://www.w3.org/2000/svg".equals(j.get(0)));
 
         Custom keyed = c(VirtualDom.keyedNode("ul", NIL, NIL));
-        t.eq("keyedNode tag", 2, keyed.tag);
-        t.same("keyedNode ns Nothing", NIL, keyed.fields[0]);
+        t.eq("keyedNode tag", 2, keyed.tag());
+        t.same("keyedNode ns Nothing", NIL, keyed.get(0));
         Custom keyedNs = c(VirtualDom.keyedNodeNS("n", "g", NIL, NIL));
-        t.eq("keyedNodeNS tag", 2, keyedNs.tag);
-        t.ok("keyedNodeNS ns is Just", keyedNs.fields[0] instanceof Custom j && "n".equals(j.fields[0]));
+        t.eq("keyedNodeNS tag", 2, keyedNs.tag());
+        t.ok("keyedNodeNS ns is Just", keyedNs.get(0) instanceof Custom j && "n".equals(j.get(0)));
 
         Object tagger = Closure.ofFn1(x -> x);
         Custom mapped = c(VirtualDom.map(tagger, text));
-        t.eq("map tag", 3, mapped.tag);
-        t.same("map keeps the tagger", tagger, mapped.fields[0]);
-        t.same("map keeps the node", text, mapped.fields[1]);
+        t.eq("map tag", 3, mapped.tag());
+        t.same("map keeps the tagger", tagger, mapped.get(0));
+        t.same("map keeps the node", text, mapped.get(1));
 
         // Facts (VirtualDomExports.cpp:129-147).
-        t.eq("attribute tag", 0, c(VirtualDom.attribute("k", "v")).tag);
+        t.eq("attribute tag", 0, c(VirtualDom.attribute("k", "v")).tag());
         Custom ans = c(VirtualDom.attributeNS("n", "k", "v"));
-        t.eq("attributeNS tag", 1, ans.tag);
-        t.eq("attributeNS fields", "n k v", ans.fields[0] + " " + ans.fields[1] + " " + ans.fields[2]);
-        t.eq("property tag", 2, c(VirtualDom.property("k", "v")).tag);
-        t.eq("style tag", 3, c(VirtualDom.style("k", "v")).tag);
-        Object handler = new Custom(0, new Object[] {"decoder"});
+        t.eq("attributeNS tag", 1, ans.tag());
+        t.eq("attributeNS fields", "n k v", ans.get(0) + " " + ans.get(1) + " " + ans.get(2));
+        t.eq("property tag", 2, c(VirtualDom.property("k", "v")).tag());
+        t.eq("style tag", 3, c(VirtualDom.style("k", "v")).tag());
+        Object handler = Shapes.custom(0, "decoder");
         Custom ev = c(VirtualDom.on("click", handler));
-        t.eq("on tag", 4, ev.tag);
-        t.same("on handler", handler, ev.fields[1]);
-        t.same("on taggers []", NIL, ev.fields[2]);
+        t.eq("on tag", 4, ev.tag());
+        t.same("on handler", handler, ev.get(1));
+        t.same("on taggers []", NIL, ev.get(2));
 
         // mapAttribute (VirtualDomExports.cpp:149-164): outermost tagger first.
         Object inner = Closure.ofFn1(x -> x);
         Object outer = Closure.ofFn1(x -> x);
         Custom ev1 = c(VirtualDom.mapAttribute(inner, ev));
         Custom ev2 = c(VirtualDom.mapAttribute(outer, ev1));
-        t.ok("mapAttribute builds a new event", ev1 != ev && ev1.tag == 4 && ev1.fields[0] == ev.fields[0]);
-        t.same("mapAttribute leaves the original", NIL, ev.fields[2]);
-        t.ok("mapAttribute taggers outermost first", ev2.fields[2] instanceof Cons a && a.head == outer
-                && a.tail instanceof Cons b && b.head == inner && b.tail == NIL);
+        t.ok("mapAttribute builds a new event", ev1 != ev && ev1.tag() == 4 && ev1.get(0) == ev.get(0));
+        t.same("mapAttribute leaves the original", NIL, ev.get(2));
+        t.ok("mapAttribute taggers outermost first", ev2.get(2) instanceof Cons a && a.head() == outer
+                && a.tail() instanceof Cons b && b.head() == inner && b.tail() == NIL);
         Object attr = VirtualDom.attribute("k", "v");
         t.same("mapAttribute of a non-event", attr, VirtualDom.mapAttribute(outer, attr));
 
@@ -103,7 +104,7 @@ public final class VirtualDomTest {
         });
         Custom lazy = c(VirtualDom.lazyThunk(thunk));
         t.same("lazyThunk passes ()", NIL, seen[0]);
-        t.eq("lazyThunk returns the node", "lazy", lazy.fields[0]);
+        t.eq("lazyThunk returns the node", "lazy", lazy.get(0));
 
         // XSS filters (XssFilters.cpp).
         t.eq("noScript script", "p", VirtualDom.noScript("script"));
@@ -148,7 +149,7 @@ public final class VirtualDomTest {
                 VirtualDom.noJavaScriptOrHtmlJson(jsonArray("javascript:a", "b")));
         Object arr = jsonArray("x", "javascript:");
         t.same("noJavaScriptOrHtmlJson array not at start", arr, VirtualDom.noJavaScriptOrHtmlJson(arr));
-        Object num = new Custom(0xFFF0, new Object[] {Long.valueOf(1)});
+        Object num = Shapes.custom(0xFFF0, Long.valueOf(1));
         t.same("noJavaScriptOrHtmlJson number unchanged", num, VirtualDom.noJavaScriptOrHtmlJson(num));
         Object nested = jsonArray(jsonArray("java", Boolean.TRUE), "script:");
         t.same("noJavaScriptOrHtmlJson nested array \"java,true,script:\" kept", nested,

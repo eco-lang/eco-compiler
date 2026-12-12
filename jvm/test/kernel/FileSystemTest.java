@@ -63,7 +63,7 @@ public final class FileSystemTest {
             return "no error: " + show(r[1]);
         }
         Tuple2 e = (Tuple2) r[1];
-        return Rt.str(e.a) + "|" + Rt.str(e.b);
+        return Rt.str(e.get(0)) + "|" + Rt.str(e.get(1));
     }
 
     private static Object b(String s) {
@@ -76,8 +76,8 @@ public final class FileSystemTest {
 
     private static List<Object> items(Object list) {
         List<Object> out = new ArrayList<>();
-        for (Object c = list; c instanceof Cons cell; c = cell.tail) {
-            out.add(cell.head);
+        for (Object c = list; c instanceof Cons cell; c = cell.tail()) {
+            out.add(cell.head());
         }
         return out;
     }
@@ -118,7 +118,7 @@ public final class FileSystemTest {
             List<String> names = new ArrayList<>();
             for (Object e : items(ok(t, "list", FileSystem.listDirectory(d)))) {
                 Tuple2 p = (Tuple2) e;
-                names.add(Rt.str(p.a) + ":" + p.b);
+                names.add(Rt.str(p.get(0)) + ":" + p.get(1));
             }
             t.eq("listing", "[B.txt:0, a.txt:0, l:3, sub:1]", names.toString());
             t.eq("list file", "ENOTDIR|ENOTDIR: not a directory, scandir '" + a + "'", err(FileSystem.listDirectory(a)));

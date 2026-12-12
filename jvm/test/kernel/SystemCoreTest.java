@@ -17,6 +17,7 @@ import eco.runtime.Custom;
 import eco.runtime.EcoMain;
 import eco.runtime.Empty;
 import eco.runtime.Record;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
 import java.io.File;
@@ -56,28 +57,28 @@ public final class SystemCoreTest {
         // --- environment ---
         Object env = eco.kernel.eco.System.environmentNow(NIL);
         Tuple3 e = (Tuple3) env;
-        Tuple3 names = (Tuple3) e.a;
-        t.eq("platform", "linux", names.a);
-        t.ok("arch is a Node name", List.of("x64", "arm64").contains(names.b));
-        String app = (String) names.c;
+        Tuple3 names = (Tuple3) e.get(0);
+        t.eq("platform", "linux", names.get(0));
+        t.ok("arch is a Node name", List.of("x64", "arm64").contains(names.get(1)));
+        String app = (String) names.get(2);
         t.ok("applicationPath is absolute", Path.of(app).isAbsolute());
-        Tuple2 argsTime = (Tuple2) e.b;
-        t.eq("argv starts with the application path", app, ((Cons) argsTime.a).head);
+        Tuple2 argsTime = (Tuple2) e.get(1);
+        t.eq("argv starts with the application path", app, ((Cons) argsTime.get(0)).head());
         long now = java.lang.System.currentTimeMillis();
-        t.ok("startMillis is now", Math.abs(now - (Long) argsTime.b) < 60_000);
-        Tuple3 stdio = (Tuple3) e.c;
-        t.ok("stdio ids are Ints", stdio.a instanceof Long && stdio.b instanceof Long && stdio.c instanceof Long);
+        t.ok("startMillis is now", Math.abs(now - argsTime.getLong(1)) < 60_000);
+        Tuple3 stdio = (Tuple3) e.get(2);
+        t.ok("stdio ids are Ints", stdio.get(0) instanceof Long && stdio.get(1) instanceof Long && stdio.get(2) instanceof Long);
         Object envTask = run(eco.kernel.eco.System.environment());
-        t.eq("environment's Task gives the same application path", app, ((Tuple3) ((Tuple3) envTask).a).c);
+        t.eq("environment's Task gives the same application path", app, ((Tuple3) ((Tuple3) envTask).get(0)).get(2));
 
         Object vars = run(eco.kernel.eco.System.getEnvironmentVariables());
         String path = null;
         int count = 0;
-        for (Object p = vars; p instanceof Cons c; p = c.tail) {
-            Tuple2 kv = (Tuple2) c.head;
+        for (Object p = vars; p instanceof Cons c; p = c.tail()) {
+            Tuple2 kv = (Tuple2) c.head();
             count++;
-            if ("PATH".equals(kv.a)) {
-                path = (String) kv.b;
+            if ("PATH".equals(kv.get(0))) {
+                path = (String) kv.get(1);
             }
         }
         t.eq("PATH is read", java.lang.System.getenv("PATH"), path);
@@ -96,7 +97,7 @@ public final class SystemCoreTest {
         t.eq("fd 9 is no terminal", Boolean.FALSE, run(Terminal.isTerminal(9)));
         Object conf = run(Terminal.getConfiguration());
         t.ok("getConfiguration is Nothing or Just a triple",
-                conf == Empty.INSTANCE || (conf instanceof Custom c && c.fields[0] instanceof Tuple3));
+                conf == Empty.INSTANCE || (conf instanceof Custom c && c.get(0) instanceof Tuple3));
         run(Terminal.setStdInRawMode(Boolean.FALSE));
         run(Terminal.setTitle("t"));
 
@@ -105,22 +106,20 @@ public final class SystemCoreTest {
         Effects.reset();
         log.clear();
         Managers.registerManager_System();
-        Object exec1 = Platform.leaf("System", new Custom(0, new Object[] {
-            Scheduler.andThen(fn1(v -> { log.add("exec one"); return Scheduler.succeed(NIL); }), Scheduler.succeed(NIL))}));
-        Object exec2 = Platform.leaf("System", new Custom(0, new Object[] {
-            Scheduler.andThen(fn1(v -> { log.add("exec two"); return Scheduler.succeed(NIL); }), Scheduler.succeed(NIL))}));
-        Object init = fn1(flags -> new Tuple2(i(0), Platform.batch(list(exec1, exec2))));
+        Object exec1 = Platform.leaf("System", Shapes.custom(0, Scheduler.andThen(fn1(v -> { log.add("exec one"); return Scheduler.succeed(NIL); }), Scheduler.succeed(NIL))));
+        Object exec2 = Platform.leaf("System", Shapes.custom(0, Scheduler.andThen(fn1(v -> { log.add("exec two"); return Scheduler.succeed(NIL); }), Scheduler.succeed(NIL))));
+        Object init = fn1(flags -> Shapes.tuple2(i(0), Platform.batch(list(exec1, exec2))));
         Object update = fn2((msg, model) -> {
             log.add("msg " + show(msg) + " @" + show(model));
             Object cmd = l(model) == 0
-                    ? Platform.leaf("System", new Custom(0, new Object[] {eco.kernel.eco.System.rearmEmptyEventLoop()}))
+                    ? Platform.leaf("System", Shapes.custom(0, eco.kernel.eco.System.rearmEmptyEventLoop()))
                     : Platform.batch(NIL);
-            return new Tuple2(i(l(model) + 1), cmd);
+            return Shapes.tuple2(i(l(model) + 1), cmd);
         });
         Object subscriptions = fn1(m -> l(m) < 3
-                ? Platform.leaf("System", new Custom(0, new Object[] {s("empty")}))
+                ? Platform.leaf("System", Shapes.custom(0, s("empty")))
                 : Platform.batch(NIL));
-        Platform.worker(new Record(new Object[] {init, subscriptions, update}));
+        Platform.worker(Shapes.record(init, subscriptions, update));
         t.eq("commands run last first; the empty loop is delivered once per arming",
                 List.of("exec two", "exec one", "msg \"empty\" @0", "msg \"empty\" @1"), log);
 

@@ -5,6 +5,7 @@ import eco.runtime.Custom;
 import eco.runtime.DebugOutput;
 import eco.runtime.EcoMain;
 import eco.runtime.Empty;
+import eco.runtime.Shapes;
 
 /**
  * eco/system's {@code SeqDictTrie.remap flat probe root} (system-kernel-cpp/src/eco-system/SeqDictTrie/
@@ -27,40 +28,40 @@ public final class SeqDictTrie {
     }
 
     private static Object node(Object[] flat, Custom n) {
-        if (n.tag == 1) {
+        if (n.tag() == 1) {
             // Collision: the entries in list order.
             java.util.ArrayList<Object> entries = new java.util.ArrayList<>();
-            for (Object p = n.fields[1]; p instanceof Cons c; p = c.tail) {
-                entries.add(newEntry(flat, (Custom) c.head));
+            for (Object p = n.get(1); p instanceof Cons c; p = c.tail()) {
+                entries.add(newEntry(flat, (Custom) c.head()));
             }
             Object list = Empty.INSTANCE;
             for (int i = entries.size() - 1; i >= 0; i--) {
-                list = new Cons(entries.get(i), list);
+                list = Shapes.cons(entries.get(i), list);
             }
-            return new Custom(n.tag, new Object[] {n.fields[0], list});
+            return Shapes.custom(n.tag(), n.get(0), list);
         }
-        Object[] slots = (Object[]) n.fields[1];
+        Object[] slots = (Object[]) n.get(1);
         Object[] out = new Object[slots.length];
         for (int i = 0; i < slots.length; i++) {
             Custom w = (Custom) slots[i];
             Object target;
             boolean sub;
-            if (w.fields.length == 1) {
-                target = w.fields[0];
-                sub = w.tag == 1;
+            if (w.arity() == 1) {
+                target = w.get(0);
+                sub = w.tag() == 1;
             } else {
                 target = w;
-                sub = w.fields.length == 2;
+                sub = w.arity() == 2;
             }
             out[i] = sub
-                    ? new Custom(1, new Object[] {node(flat, (Custom) target)})
-                    : new Custom(0, new Object[] {newEntry(flat, (Custom) target)});
+                    ? Shapes.custom(1, node(flat, (Custom) target))
+                    : Shapes.custom(0, newEntry(flat, (Custom) target));
         }
-        return new Custom(n.tag, new Object[] {n.fields[0], out});
+        return Shapes.custom(n.tag(), n.get(0), out);
     }
 
     private static Object newEntry(Object[] flat, Custom e) {
-        long idx = (Long) e.fields[1];
+        long idx = e.getLong(1);
         if (idx < 0 || idx >= flat.length) {
             throw abort("SeqDictTrie.remap: entry index " + idx + " outside the order array\n");
         }
@@ -68,7 +69,7 @@ public final class SeqDictTrie {
         if (!(w instanceof Custom obj)) {
             throw abort("SeqDictTrie.remap: no new entry at index " + idx + "\n");
         }
-        return obj.fields.length == 1 ? obj.fields[0] : obj;
+        return obj.arity() == 1 ? obj.get(0) : obj;
     }
 
     private static Error abort(String message) {

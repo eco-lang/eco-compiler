@@ -9,6 +9,7 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.NullCons;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import kernel.support.KT;
 
@@ -26,7 +27,7 @@ public final class DomTest {
     private static Object list(Object... xs) {
         Object l = Empty.INSTANCE;
         for (int i = xs.length - 1; i >= 0; i--) {
-            l = new Cons(xs[i], l);
+            l = Shapes.cons(xs[i], l);
         }
         return l;
     }
@@ -56,11 +57,11 @@ public final class DomTest {
     }
 
     private static Object jsonInt(long v) {
-        return new Custom(0xFFF0, new Object[] {Long.valueOf(v)});
+        return Shapes.custom(0xFFF0, Long.valueOf(v));
     }
 
     private static Object jsonFloat(double v) {
-        return new Custom(0xFFF1, new Object[] {Double.valueOf(v)});
+        return Shapes.custom(0xFFF1, Double.valueOf(v));
     }
 
     private static Object cls(String c) {
@@ -122,7 +123,7 @@ public final class DomTest {
         t.eq("22", "<div tabindex=\"2\"></div>",
                 html(node("div", list(attribute("tabIndex", "1"), attribute("TABINDEX", "2")), NIL)));
         t.eq("23", "<ul><li>1</li></ul>", html(VirtualDom.map(Closure.ofFn1(x -> x),
-                VirtualDom.keyedNode("ul", NIL, list(new Tuple2("a", node("li", NIL, list(text("1")))))))));
+                VirtualDom.keyedNode("ul", NIL, list(Shapes.tuple2("a", node("li", NIL, list(text("1")))))))));
         t.eq("24", "<textarea>a&lt;b</textarea>",
                 html(node("textarea", list(stringProperty("value", "a<b")), list(text("ignored")))));
         t.eq("25", "<select><option value=\"a\"></option><option value=\"b\"></option></select>",
@@ -135,7 +136,7 @@ public final class DomTest {
                         VirtualDom.nodeNS(svg, "use", list(VirtualDom.attributeNS("http://www.w3.org/1999/xlink",
                                 "xlink:href", "#a")), NIL)))));
         t.eq("27", "<div id=\"e\"></div>", html(node("div",
-                list(VirtualDom.on("click", new Custom(0, new Object[] {"d"})), stringProperty("id", "e")), NIL)));
+                list(VirtualDom.on("click", Shapes.custom(0, "d")), stringProperty("id", "e")), NIL)));
         t.eq("28", "5", html(VirtualDom.lazyThunk(Closure.ofFn1(u -> text("5")))));
         t.eq("29", "<div title=\"3\"></div>",
                 html(node("div", list(property("title", jsonInt(3)), property("foo", "x")), NIL)));
@@ -155,8 +156,8 @@ public final class DomTest {
         t.eq("null and bool as strings", "<div title=\"null\" id=\"true\"></div>", html(node("div",
                 list(property("title", NullCons.of(100)), property("id", Boolean.TRUE)), NIL)));
         t.eq("array property not reflected as string", "<div hidden></div>", html(node("div",
-                list(property("title", new Custom(0xFFF2, new Object[] {new Object[0]})),
-                        property("hidden", new Custom(0xFFF2, new Object[] {new Object[0]}))), NIL)));
+                list(property("title", Shapes.custom(0xFFF2, new Object[] {new Object[0]})),
+                        property("hidden", Shapes.custom(0xFFF2, new Object[] {new Object[0]}))), NIL)));
         t.eq("bool property removed when falsy", "<input>", html(node("input",
                 list(attribute("disabled", ""), property("disabled", jsonInt(0))), NIL)));
         t.eq("NaN is falsy, readOnly renamed", "<input readonly>", html(node("input",
@@ -167,7 +168,7 @@ public final class DomTest {
                 html(node("label", list(stringProperty("htmlFor", "f"), stringProperty("httpEquiv", "r")), NIL)));
         t.eq("unknown property not written", "<div></div>", html(node("div", list(stringProperty("foo", "x")), NIL)));
         t.eq("textarea value compound keeps children", "<textarea>k</textarea>", html(node("textarea",
-                list(property("value", new Custom(0xFFF4, new Object[] {NIL, NIL}))), list(text("k")))));
+                list(property("value", Shapes.custom(0xFFF4, NIL, NIL))), list(text("k")))));
 
         // Styles (cssName, setStyle, finishStyle).
         t.eq("vendor prefix and cssFloat", "<div style=\"-webkit-transition:x;float:left;--my-var:1;\"></div>",
@@ -188,7 +189,7 @@ public final class DomTest {
         t.eq("non-ASCII passes", "<p title=\"é\">é😀</p>",
                 html(node("p", list(attribute("title", "é")), list(text("é😀")))));
         t.eq("keyed child that is not a tuple is skipped", "<ul>b</ul>",
-                html(VirtualDom.keyedNode("ul", NIL, list(text("a"), new Tuple2("k", text("b"))))));
+                html(VirtualDom.keyedNode("ul", NIL, list(text("a"), Shapes.tuple2("k", text("b"))))));
         t.eq("events and non-nodes write nothing", "<div></div>",
                 html(node("div", list(VirtualDom.on("x", NIL)), list(Long.valueOf(3), NIL))));
         t.eq("mapped text in style stays raw", "<style><\\/</style>",
@@ -203,7 +204,7 @@ public final class DomTest {
         t.eq("deep length", 200_000 * 7 + 1, d.length());
         Object wide = Empty.INSTANCE;
         for (int i = 0; i < 200_000; i++) {
-            wide = new Cons(text("y"), wide);
+            wide = Shapes.cons(text("y"), wide);
         }
         t.eq("wide length", 200_000 + 11, html(node("div", NIL, wide)).length());
 

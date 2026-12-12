@@ -5,6 +5,7 @@ import eco.runtime.Cons;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.util.Objects;
 
 /**
@@ -107,7 +108,7 @@ public final class KT {
     public static Object list(Object... xs) {
         Object l = Empty.INSTANCE;
         for (int k = xs.length - 1; k >= 0; k--) {
-            l = new Cons(xs[k], l);
+            l = Shapes.cons(xs[k], l);
         }
         return l;
     }
@@ -115,7 +116,7 @@ public final class KT {
     public static Object ints(long... xs) {
         Object l = Empty.INSTANCE;
         for (int k = xs.length - 1; k >= 0; k--) {
-            l = new Cons(Long.valueOf(xs[k]), l);
+            l = Shapes.cons(Long.valueOf(xs[k]), l);
         }
         return l;
     }
@@ -124,7 +125,7 @@ public final class KT {
     public static Object range(long from, long to) {
         Object l = Empty.INSTANCE;
         for (long k = to; k >= from; k--) {
-            l = new Cons(Long.valueOf(k), l);
+            l = Shapes.cons(Long.valueOf(k), l);
         }
         return l;
     }
@@ -182,12 +183,12 @@ public final class KT {
         } else if (v instanceof Cons) {
             sb.append('[');
             boolean first = true;
-            for (Object p = v; p instanceof Cons c; p = c.tail) {
+            for (Object p = v; p instanceof Cons c; p = c.tail()) {
                 if (!first) {
                     sb.append(',');
                 }
                 first = false;
-                show(c.head, sb);
+                show(c.head(), sb);
             }
             sb.append(']');
         } else if (v instanceof Object[] a) {
@@ -201,17 +202,17 @@ public final class KT {
             sb.append(']');
         } else if (v instanceof eco.runtime.Tuple2 t) {
             sb.append('(');
-            show(t.a, sb);
+            show(t.get(0), sb);
             sb.append(',');
-            show(t.b, sb);
+            show(t.get(1), sb);
             sb.append(')');
         } else if (v instanceof eco.runtime.Tuple3 t) {
             sb.append('(');
-            show(t.a, sb);
+            show(t.get(0), sb);
             sb.append(',');
-            show(t.b, sb);
+            show(t.get(1), sb);
             sb.append(',');
-            show(t.c, sb);
+            show(t.get(2), sb);
             sb.append(')');
         } else {
             sb.append(v);

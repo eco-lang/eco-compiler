@@ -860,17 +860,32 @@ def Eco_Tuple2ProjectOp : Eco_Op<"project.tuple2", [Pure]> {
     heap-load lowering) or `!eco.tuple2<...>` (value-level aggregate —
     lowers to LLVM extractvalue).
 
+    `layout` (optional; set by the compiler only under the JVM profile's
+    `projectionLayouts` switch, JVM_CGEN_009) is the layout of the object read:
+    one slot kind per slot, in slot order (0 boxed, 1 Int, 2 Float, 3 Char),
+    as `slot_kinds` on the construct op of the same object. Unlike a
+    construct, whose layout the lowering derives from its operand types, a
+    projection has no operand that carries the layout, so the compiler states
+    it here. The verifier checks that `field` is within it, that it has
+    exactly 2 entries, and that the kind at `field` is the result type's (i64 1, f64 2, i32 3,
+    anything else 0; a Bool field is boxed and read as `!eco.value`). The
+    native lowering ignores it; the JVM backend keys its per-layout classes
+    by it (plans/jvm-phase3-01-layout-attribute.md, F5/F6).
+
     Example:
     ```mlir
     %first = eco.project.tuple2 %tuple[0] : !eco.value -> !eco.value
+    %n     = eco.project.tuple2 %tuple[1] <{layout = array<i8: 0, 1>}> : !eco.value -> i64
     %a     = eco.project.tuple2 %agg[0]   : !eco.tuple2<i64, !eco.value> -> i64
     ```
   }];
 
-  let arguments = (ins Eco_Tuple2OrValue:$tuple, I64Attr:$field);
+  let arguments = (ins Eco_Tuple2OrValue:$tuple, I64Attr:$field,
+                       OptionalAttr<DenseI8ArrayAttr>:$layout);
   let results = (outs Eco_AnyValueOrAggregate:$result);
 
-  let assemblyFormat = "$tuple `[` $field `]` attr-dict `:` type($tuple) `->` type($result)";
+  let assemblyFormat = "$tuple `[` $field `]` prop-dict attr-dict `:` type($tuple) `->` type($result)";
+  let hasVerifier = 1; // `layout` against field and result type (JVM_CGEN_009)
   let hasFolder = 1; // kernel-opt-10: fold through a dominating eco.construct.*
 }
 
@@ -882,16 +897,31 @@ def Eco_Tuple3ProjectOp : Eco_Op<"project.tuple3", [Pure]> {
     Operand may be either `!eco.value` or `!eco.tuple3<...>`; lowering
     dispatches on the converted operand LLVM type.
 
+    `layout` (optional; set by the compiler only under the JVM profile's
+    `projectionLayouts` switch, JVM_CGEN_009) is the layout of the object read:
+    one slot kind per slot, in slot order (0 boxed, 1 Int, 2 Float, 3 Char),
+    as `slot_kinds` on the construct op of the same object. Unlike a
+    construct, whose layout the lowering derives from its operand types, a
+    projection has no operand that carries the layout, so the compiler states
+    it here. The verifier checks that `field` is within it, that it has
+    exactly 3 entries, and that the kind at `field` is the result type's (i64 1, f64 2, i32 3,
+    anything else 0; a Bool field is boxed and read as `!eco.value`). The
+    native lowering ignores it; the JVM backend keys its per-layout classes
+    by it (plans/jvm-phase3-01-layout-attribute.md, F5/F6).
+
     Example:
     ```mlir
     %second = eco.project.tuple3 %tuple[1] : !eco.value -> !eco.value
+    %x      = eco.project.tuple3 %tuple[2] <{layout = array<i8: 0, 0, 2>}> : !eco.value -> f64
     ```
   }];
 
-  let arguments = (ins Eco_Tuple3OrValue:$tuple, I64Attr:$field);
+  let arguments = (ins Eco_Tuple3OrValue:$tuple, I64Attr:$field,
+                       OptionalAttr<DenseI8ArrayAttr>:$layout);
   let results = (outs Eco_AnyValueOrAggregate:$result);
 
-  let assemblyFormat = "$tuple `[` $field `]` attr-dict `:` type($tuple) `->` type($result)";
+  let assemblyFormat = "$tuple `[` $field `]` prop-dict attr-dict `:` type($tuple) `->` type($result)";
+  let hasVerifier = 1; // `layout` against field and result type (JVM_CGEN_009)
   let hasFolder = 1; // kernel-opt-10: fold through a dominating eco.construct.*
 }
 
@@ -940,16 +970,31 @@ def Eco_RecordProjectOp : Eco_Op<"project.record", [Pure]> {
     lowering) or `!eco.record<...>` (value-level aggregate — lowers to
     LLVM extractvalue).
 
+    `layout` (optional; set by the compiler only under the JVM profile's
+    `projectionLayouts` switch, JVM_CGEN_009) is the layout of the object read:
+    one slot kind per slot, in slot order (0 boxed, 1 Int, 2 Float, 3 Char),
+    as `slot_kinds` on the construct op of the same object. Unlike a
+    construct, whose layout the lowering derives from its operand types, a
+    projection has no operand that carries the layout, so the compiler states
+    it here. The verifier checks that `field_index` is within it, that it has
+    at most 2047 entries (HEAP_019), and that the kind at `field_index` is the result type's (i64 1, f64 2, i32 3,
+    anything else 0; a Bool field is boxed and read as `!eco.value`). The
+    native lowering ignores it; the JVM backend keys its per-layout classes
+    by it (plans/jvm-phase3-01-layout-attribute.md, F5/F6).
+
     Example:
     ```mlir
     %x = eco.project.record %rec[0] : !eco.value -> !eco.value
+    %n = eco.project.record %rec[0] <{layout = array<i8: 1, 0>}> : !eco.value -> i64
     ```
   }];
 
-  let arguments = (ins Eco_RecordOrValue:$record, I64Attr:$field_index);
+  let arguments = (ins Eco_RecordOrValue:$record, I64Attr:$field_index,
+                       OptionalAttr<DenseI8ArrayAttr>:$layout);
   let results = (outs Eco_AnyValueOrAggregate:$result);
 
-  let assemblyFormat = "$record `[` $field_index `]` attr-dict `:` type($record) `->` type($result)";
+  let assemblyFormat = "$record `[` $field_index `]` prop-dict attr-dict `:` type($record) `->` type($result)";
+  let hasVerifier = 1; // `layout` against field and result type (JVM_CGEN_009)
   let hasFolder = 1; // kernel-opt-10: fold through a dominating eco.construct.*
 }
 
@@ -1016,16 +1061,33 @@ def Eco_CustomProjectOp : Eco_Op<"project.custom", [Pure]> {
     lowering) or `!eco.custom<...>` (value-level aggregate — lowers to
     LLVM extractvalue).
 
+    `layout` (optional; set by the compiler only under the JVM profile's
+    `projectionLayouts` switch, JVM_CGEN_009) is the layout of the object read:
+    one slot kind per slot, in slot order (0 boxed, 1 Int, 2 Float, 3 Char),
+    as `slot_kinds` on the construct op of the same object. Unlike a
+    construct, whose layout the lowering derives from its operand types, a
+    projection has no operand that carries the layout, so the compiler states
+    it here. The verifier checks that `field_index` is within it, that it has
+    at most 2040 entries (HEAP_019), and that the kind at `field_index` is the result type's (i64 1, f64 2, i32 3,
+    anything else 0; a Bool field is boxed and read as `!eco.value`). The
+    native lowering ignores it; the JVM backend keys its per-layout classes
+    by it (plans/jvm-phase3-01-layout-attribute.md, F5/F6). It names no
+    constructor tag: those classes are keyed by layout alone (F5), and the
+    object's tag is read from the object (`eco.get_tag`).
+
     Example:
     ```mlir
     %inner = eco.project.custom %just[0] : !eco.value -> !eco.value
+    %c     = eco.project.custom %ctor[1] <{layout = array<i8: 0, 3>}> : !eco.value -> i32
     ```
   }];
 
-  let arguments = (ins Eco_CustomOrValue:$container, I64Attr:$field_index);
+  let arguments = (ins Eco_CustomOrValue:$container, I64Attr:$field_index,
+                       OptionalAttr<DenseI8ArrayAttr>:$layout);
   let results = (outs Eco_AnyValueOrAggregate:$result);
 
-  let assemblyFormat = "$container `[` $field_index `]` attr-dict `:` type($container) `->` type($result)";
+  let assemblyFormat = "$container `[` $field_index `]` prop-dict attr-dict `:` type($container) `->` type($result)";
+  let hasVerifier = 1; // `layout` against field and result type (JVM_CGEN_009)
   let hasFolder = 1; // kernel-opt-10: fold through a dominating eco.construct.*
 }
 

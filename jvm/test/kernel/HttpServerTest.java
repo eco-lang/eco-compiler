@@ -10,6 +10,7 @@ import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Task;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
 import java.io.ByteArrayInputStream;
@@ -74,7 +75,7 @@ public final class HttpServerTest {
             seen.add(req.method + " " + req.url + " " + version);
             String body = "echo " + req.method + " " + req.url + " "
                     + new String(req.body, StandardCharsets.ISO_8859_1);
-            Object headers = list(new Tuple2(s("X-Test"), list(s("Yes"))));
+            Object headers = list(Shapes.tuple2(s("X-Test"), list(s("Yes"))));
             Object task = HttpServer.respond(key, 200, headers, ElmBytes.wrap(body.getBytes(StandardCharsets.UTF_8)));
             EventLoop.rawSpawn((Task) task);
         }
@@ -90,10 +91,10 @@ public final class HttpServerTest {
         seen.clear();
         Hooks hooks = new Hooks();
         HttpTables.setHooks(hooks);
-        Object target = new Tuple2(new Tuple2(s("127.0.0.1"), 0L), new Tuple2((long) protocols, -1L));
-        Object tlsOpt = tls ? new Custom(0, new Object[] {new Tuple2(s(TlsTestFixtures.serverCertPem),
-            s(TlsTestFixtures.serverKeyPem))}) : Empty.INSTANCE;
-        Object limits = new Tuple2(new Tuple3(5000L, 60000L, 300000L), new Tuple3(1024L * 1024, 64L * 1024, -1L));
+        Object target = Shapes.tuple2(Shapes.tuple2(s("127.0.0.1"), 0L), Shapes.tuple2((long) protocols, -1L));
+        Object tlsOpt = tls ? Shapes.custom(0, Shapes.tuple2(s(TlsTestFixtures.serverCertPem),
+            s(TlsTestFixtures.serverKeyPem))) : Empty.INSTANCE;
+        Object limits = Shapes.tuple2(Shapes.tuple3(5000L, 60000L, 300000L), Shapes.tuple3(1024L * 1024, 64L * 1024, -1L));
         Task start = (Task) HttpServer.createServerWith(target, tlsOpt, limits);
         Object[] failure = new Object[1];
         EventLoop.rawSpawn(Task.onError(fn1(e -> {
@@ -101,8 +102,8 @@ public final class HttpServerTest {
             return Task.succeed(Empty.INSTANCE);
         }), Task.andThen(fn1(res -> {
             Tuple3 r = (Tuple3) res;
-            long id = (Long) r.a;
-            int port = (int) (long) (Long) r.c;
+            long id = r.getLong(0);
+            int port = (int) r.getLong(2);
             HttpTables.subscriptionsChanged();
             Thread.ofVirtual().start(() -> {
                 try {

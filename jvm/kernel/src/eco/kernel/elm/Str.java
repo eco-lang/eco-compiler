@@ -3,6 +3,7 @@ package eco.kernel.elm;
 import eco.runtime.Cons;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 
 /**
  * Helpers the String and Char kernels share: the String boundary (D4: the empty String is only ever
@@ -81,7 +82,7 @@ public final class Str {
     static Object list(java.util.List<Object> items) {
         Object result = Empty.INSTANCE;
         for (int i = items.size() - 1; i >= 0; i--) {
-            result = new Cons(items.get(i), result);
+            result = Shapes.cons(items.get(i), result);
         }
         return result;
     }

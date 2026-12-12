@@ -48,8 +48,8 @@ public final class SocketTest {
         if (v instanceof ElmBytes) {
             return "bytes:" + new String(ElmBytes.toByteArray(v), StandardCharsets.ISO_8859_1);
         }
-        if (v instanceof Custom c && c.tag == 0 && c.fields.length == 1) {
-            return "Just " + showV(c.fields[0]);
+        if (v instanceof Custom c && c.tag() == 0 && c.arity() == 1) {
+            return "Just " + showV(c.get(0));
         }
         return show(v).replace("\u0001","^A").replace("\u001f","|");
     }
@@ -66,27 +66,27 @@ public final class SocketTest {
     }
 
     private static long connId(Object connT) {
-        return (Long) ((Tuple3) connT).a;
+        return ((Tuple3) connT).getLong(0);
     }
 
     private static long readable(Object connT) {
-        return (Long) ((Tuple2) ((Tuple3) connT).b).a;
+        return ((Tuple2) ((Tuple3) connT).get(1)).getLong(0);
     }
 
     private static long writable(Object connT) {
-        return (Long) ((Tuple2) ((Tuple3) connT).b).b;
+        return ((Tuple2) ((Tuple3) connT).get(1)).getLong(1);
     }
 
     private static Tuple3 remote(Object connT) {
-        return (Tuple3) ((Tuple2) ((Tuple3) connT).c).b;
+        return (Tuple3) ((Tuple2) ((Tuple3) connT).get(2)).get(1);
     }
 
     private static Tuple3 local(Object connT) {
-        return (Tuple3) ((Tuple2) ((Tuple3) connT).c).a;
+        return (Tuple3) ((Tuple2) ((Tuple3) connT).get(2)).get(0);
     }
 
     private static long listenPort(Object listenT) {
-        return (Long) ((Tuple3) ((Tuple2) listenT).b).c;
+        return ((Tuple3) ((Tuple2) listenT).get(1)).getLong(2);
     }
 
     /** Reads until the end (a read failing with {@code Closed}, kind 0), logging the text under {@code label}. */
@@ -96,7 +96,7 @@ public final class SocketTest {
             return readAll(label, id, acc);
         });
         return Task.onError(fn1(e -> {
-            if (((Tuple2) e).a.equals(0L)) {
+            if (((Tuple2) e).get(0).equals(0L)) {
                 log.add(label + ": " + acc);
                 return Task.succeed(Empty.INSTANCE);
             }
@@ -140,14 +140,14 @@ public final class SocketTest {
         EventLoop.reset();
         Streams.resetForTest();
         List<String> got = run(then(tcpListenLocal(), lt -> {
-            long lid = (Long) ((Tuple2) lt).a;
+            long lid = ((Tuple2) lt).getLong(0);
             long port = listenPort(lt);
             log.add("port nonzero: " + (port > 0));
             Task server = then(Socket.accept(lid), sc -> then(readAll("server got", readable(sc), new StringBuilder()),
                     x -> then(Stream.write(bytes("pong"), writable(sc)), y -> Stream.closeWritable(writable(sc)))));
             Task client = then(tcpConnect(port), cc -> {
                 log.add("client remote: " + show(remote(cc)).replace(Long.toString(port), "P"));
-                log.add("client local host: " + show(local(cc).b));
+                log.add("client local host: " + show(local(cc).get(1)));
                 return then(Stream.write(bytes("ping"), writable(cc)), x -> then(Stream.closeWritable(writable(cc)),
                         y -> then(readAll("client got", readable(cc), new StringBuilder()),
                                 z -> then(Socket.close(connId(cc)), w -> Socket.closeListener(lid)))));
@@ -168,7 +168,7 @@ public final class SocketTest {
 
         // --- listener: accept after close, close twice --------------------------------------------------------
         got = run(then(tcpListenLocal(), lt -> {
-            long lid = (Long) ((Tuple2) lt).a;
+            long lid = ((Tuple2) lt).getLong(0);
             return then(Socket.closeListener(lid), a -> then(Socket.closeListener(lid),
                     b -> orLog("accept after close", Socket.accept(lid))));
         }));
@@ -186,15 +186,15 @@ public final class SocketTest {
         Object bindLocal = Socket.udpBind(Rt.tuple2("127.0.0.1", 0L),
                 Rt.tuple3(Boolean.FALSE, Boolean.FALSE, Boolean.FALSE));
         got = run(then(bindLocal, a -> then(bindLocal, b -> {
-            long aId = (Long) ((Tuple2) a).a;
-            long bId = (Long) ((Tuple2) b).a;
-            long bPort = (Long) ((Tuple2) ((Tuple2) b).b).b;
-            long aPort = (Long) ((Tuple2) ((Tuple2) a).b).b;
+            long aId = ((Tuple2) a).getLong(0);
+            long bId = ((Tuple2) b).getLong(0);
+            long bPort = ((Tuple2) ((Tuple2) b).get(1)).getLong(1);
+            long aPort = ((Tuple2) ((Tuple2) a).get(1)).getLong(1);
             return then(Socket.udpSend(Rt.tuple2("127.0.0.1", bPort), bytes("dgram"), aId),
                     x -> then(Socket.udpReceive(bId), d -> {
                         Tuple2 dg = (Tuple2) d;
-                        Tuple2 from = (Tuple2) dg.b;
-                        log.add("udp " + showV(dg.a) + " from " + from.a + " port ok " + (from.b.equals(aPort)));
+                        Tuple2 from = (Tuple2) dg.get(1);
+                        log.add("udp " + showV(dg.get(0)) + " from " + from.get(0) + " port ok " + (from.get(1).equals(aPort)));
                         return then(Socket.udpClose(aId), y -> then(Socket.udpClose(bId),
                                 z -> orLog("receive after close", Socket.udpReceive(bId))));
                     }));
@@ -206,7 +206,7 @@ public final class SocketTest {
         Path dir = Files.createTempDirectory("eco-sock-test");
         String path = dir.resolve("s.sock").toString();
         got = run(then(Socket.unixListen(path, Rt.tuple2(Boolean.FALSE, 0600L)), lt -> {
-            long lid = (Long) ((Tuple2) lt).a;
+            long lid = ((Tuple2) lt).getLong(0);
             try {
                 log.add("mode: " + java.nio.file.attribute.PosixFilePermissions.toString(
                         Files.getPosixFilePermissions(Path.of(path))));
@@ -215,10 +215,10 @@ public final class SocketTest {
             }
             return then(EventLoop.spawnTask(then(Socket.accept(lid), sc -> then(
                     Socket.peerCredentials(connId(sc)), cr -> {
-                        log.add("server cred pid self: " + ((Tuple3) cr).a.equals(ProcessHandle.current().pid()));
+                        log.add("server cred pid self: " + ((Tuple3) cr).get(0).equals(ProcessHandle.current().pid()));
                         return Task.succeed(Empty.INSTANCE);
                     }))), p -> then(Socket.unixConnect(path), cc -> then(Socket.peerCredentials(connId(cc)), cr -> {
-                        log.add("client cred pid self: " + ((Tuple3) cr).a.equals(ProcessHandle.current().pid()));
+                        log.add("client cred pid self: " + ((Tuple3) cr).get(0).equals(ProcessHandle.current().pid()));
                         log.add("client remote: " + show(remote(cc)));
                         return then(Socket.setNoDelay(Boolean.TRUE, connId(cc)), x -> then(sleep(300),
                                 w -> then(Socket.close(connId(cc)), y -> Socket.closeListener(lid))));
@@ -233,7 +233,7 @@ public final class SocketTest {
 
         // --- TCP options on a live connection; peer credentials of TCP -------------------------------------------
         got = run(then(tcpListenLocal(), lt -> {
-            long lid = (Long) ((Tuple2) lt).a;
+            long lid = ((Tuple2) lt).getLong(0);
             return then(tcpConnect(listenPort(lt)), cc -> then(Socket.setNoDelay(Boolean.TRUE, connId(cc)),
                     a -> then(Socket.setKeepAlive(2L, connId(cc)), b -> then(orLog("tcp cred",
                             Socket.peerCredentials(connId(cc))), c -> {

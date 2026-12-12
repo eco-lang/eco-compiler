@@ -6,6 +6,7 @@ import eco.kernel.platform.Router;
 import eco.kernel.platform.Task;
 import eco.runtime.Closure;
 import eco.runtime.Custom;
+import eco.runtime.Shapes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -53,11 +54,11 @@ public final class SocketManager implements Manager {
     public Task onEffects(Router router, List<Object> cmds, List<Object> subs, Object state) {
         Map<Long, List<Object>> wanted = new TreeMap<>();
         for (Object s : subs) {
-            if (!(s instanceof Custom c) || c.tag != 0) {
+            if (!(s instanceof Custom c) || c.tag() != 0) {
                 continue;
             }
-            long id = (Long) c.fields[0];
-            wanted.computeIfAbsent(id, k -> new ArrayList<>()).add(c.fields[1]);
+            long id = c.getLong(0);
+            wanted.computeIfAbsent(id, k -> new ArrayList<>()).add(c.get(1));
         }
         this.router = router;
         this.taggers = wanted;
@@ -78,11 +79,11 @@ public final class SocketManager implements Manager {
 
     @Override
     public Object subMap(Object f, Object sub) {
-        if (!(sub instanceof Custom c) || c.tag != 0) {
+        if (!(sub instanceof Custom c) || c.tag() != 0) {
             return sub;
         }
-        Object old = c.fields[1];
-        return new Custom(0, new Object[] {c.fields[0], Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(old, v)))});
+        Object old = c.get(1);
+        return Shapes.custom(0, c.get(0), Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(old, v))));
     }
 
     private boolean has(long id) {

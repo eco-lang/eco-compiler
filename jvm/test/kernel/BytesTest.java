@@ -10,6 +10,7 @@ import eco.runtime.Closure;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.NullCons;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import kernel.support.BytesBuild;
 import kernel.support.KT;
@@ -58,7 +59,7 @@ public final class BytesTest {
         if (r == Empty.INSTANCE) {
             return "Nothing";
         }
-        Object v = ((Custom) r).fields[0];
+        Object v = ((Custom) r).get(0);
         return "Just " + (v instanceof ElmBytes ? hex(v) : show(v));
     }
 
@@ -126,7 +127,7 @@ public final class BytesTest {
         t.eq("bytes node", "[de ad be ef 01]",
                 hex(enc(BytesBuild.seq(BytesBuild.bytes(four), BytesBuild.bytes(Empty.INSTANCE), BytesBuild.u8(1)))));
         // An unknown constructor has width 0 and writes nothing.
-        t.same("unknown ctor", Empty.INSTANCE, enc(new Custom(42, new Object[] {1L})));
+        t.same("unknown ctor", Empty.INSTANCE, enc(Shapes.custom(42, 1L)));
     }
 
     static void strings(KT t) {
@@ -176,7 +177,7 @@ public final class BytesTest {
         t.shows("f64 LE 0.5", "(8,0.5f)", Bytes.read_f64(Boolean.TRUE, enc(BytesBuild.f64(LE, 0.5)), 0));
         t.shows("f32 BE 3.14", "(4,3.140000104904175f)", Bytes.read_f32(Boolean.FALSE, enc(BytesBuild.f32(BE, 3.14)), 0));
         t.shows("f32 LE 1.5", "(4,1.5f)", Bytes.read_f32(Boolean.TRUE, enc(BytesBuild.f32(LE, 1.5)), 0));
-        Object nan = ((Tuple2) Bytes.read_f32(Boolean.FALSE, BytesBuild.raw(0x7f, 0xc0, 0, 0), 0)).b;
+        Object nan = ((Tuple2) Bytes.read_f32(Boolean.FALSE, BytesBuild.raw(0x7f, 0xc0, 0, 0), 0)).get(1);
         t.ok("f32 NaN", Double.isNaN((Double) nan));
         // Bounds: past the end, negative offset, huge offset.
         Object two = BytesBuild.raw(1, 2);
@@ -197,9 +198,9 @@ public final class BytesTest {
         // read_string 0 succeeds at any offset with no bounds check (BytesExports.cpp:612-614).
         t.shows("string 0 past end", "(99,<>)", Bytes.read_string(0, two, 99));
         t.shows("string 0 negative offset", "(-5,<>)", Bytes.read_string(0, two, -5));
-        t.same("string 0 is Empty", Empty.INSTANCE, ((Tuple2) Bytes.read_string(0, Empty.INSTANCE, 0)).b);
+        t.same("string 0 is Empty", Empty.INSTANCE, ((Tuple2) Bytes.read_string(0, Empty.INSTANCE, 0)).get(1));
         // read_bytes 0 is bounds-checked, and gives the empty Bytes.
-        t.same("bytes 0 is Empty", Empty.INSTANCE, ((Tuple2) Bytes.read_bytes(0, two, 2)).b);
+        t.same("bytes 0 is Empty", Empty.INSTANCE, ((Tuple2) Bytes.read_bytes(0, two, 2)).get(1));
         t.throwsA("bytes 0 past end", DecodeFailure.class, () -> Bytes.read_bytes(0, two, 3));
         // Strict UTF-8 (DecodeStringTest: "hello"; NonAscii; Astral; eco-divergence strict cases).
         Object hello = enc(BytesBuild.string("hello"));
@@ -229,7 +230,7 @@ public final class BytesTest {
         };
         for (String[] c : good) {
             Object bb = BytesBuild.hex(c[1]);
-            Object got = ((Tuple2) Bytes.read_string(ElmBytes.width(bb), bb, 0)).b;
+            Object got = ((Tuple2) Bytes.read_string(ElmBytes.width(bb), bb, 0)).get(1);
             t.eq("strict ok: " + c[0], c[2], got);
         }
     }
@@ -241,25 +242,25 @@ public final class BytesTest {
         Object one = enc(BytesBuild.u8(42));
         // DecodeUnsignedInt8Test: 42; DecodeSucceedTest: 42.
         t.eq("decode u8", "Just 42", decodeShow(u8, one));
-        t.eq("decode succeed", "Just 42", decodeShow(dec((b, o) -> new Tuple2(o, 42L)), Empty.INSTANCE));
+        t.eq("decode succeed", "Just 42", decodeShow(dec((b, o) -> Shapes.tuple2(o, 42L)), Empty.INSTANCE));
         // DecodeInsufficientBytesTest: u16 of one byte is Nothing; DecodeFailTest: "Nothing".
         t.eq("decode short", "Nothing", decodeShow(u16be, one));
         t.eq("decode fail", "Nothing", decodeShow(failD, one));
         t.eq("decode u8 of empty", "Nothing", decodeShow(u8, Empty.INSTANCE));
         // DecodeEmptyBytesTest: succeed on the empty Bytes.
-        t.eq("decode succeed on empty", "Just <>", decodeShow(dec((b, o) -> new Tuple2(o, Empty.INSTANCE)), Empty.INSTANCE));
+        t.eq("decode succeed on empty", "Just <>", decodeShow(dec((b, o) -> Shapes.tuple2(o, Empty.INSTANCE)), Empty.INSTANCE));
         // A failure deep in a chain (map2 of u8 then u16 over 2 bytes) is Nothing.
         Object map2 = dec((b, o) -> {
             Tuple2 a = (Tuple2) Closure.apply2(u8, b, o);
-            Tuple2 c = (Tuple2) Closure.apply2(u16be, b, a.a);
-            return new Tuple2(c.a, (Long) a.b + (Long) c.b);
+            Tuple2 c = (Tuple2) Closure.apply2(u16be, b, a.get(0));
+            return Shapes.tuple2(c.get(0), (Long) a.get(1) + (Long) c.get(1));
         });
         t.eq("map2 short", "Nothing", decodeShow(map2, BytesBuild.raw(1, 2)));
         t.eq("map2 ok", "Just 516", decodeShow(map2, BytesBuild.raw(1, 2, 3)));
         // A decode nested in a decoder catches only its own failure.
         Object nested = dec((b, o) -> {
             Object inner = Bytes.decode(u16be, BytesBuild.raw(7));
-            return new Tuple2(o, inner == Empty.INSTANCE ? "inner-nothing" : "inner-just");
+            return Shapes.tuple2(o, inner == Empty.INSTANCE ? "inner-nothing" : "inner-just");
         });
         t.eq("nested decode", "Just \"inner-nothing\"", decodeShow(nested, Empty.INSTANCE));
         // A decoder given as a partial application of a 3-argument function (read_u16 isLE).
@@ -274,10 +275,10 @@ public final class BytesTest {
             long total = 0;
             for (int k = 0; k < 100_000; k++) {
                 Tuple2 r = (Tuple2) Closure.apply2(u8, b, at);
-                at = (Long) r.a;
-                total += (Long) r.b;
+                at = (Long) r.get(0);
+                total += (Long) r.get(1);
             }
-            return new Tuple2(at, total);
+            return Shapes.tuple2(at, total);
         });
         t.eq("loop of reads", "Just 100000", decodeShow(sum, many));
         // getHostEndianness: Task.succeed LE (elm-conformance BytesHostEndiannessTest).
@@ -292,20 +293,20 @@ public final class BytesTest {
         t.eq("slice_width: 40 (parent)", 40L, Bytes.width(parent));
         // read_bytes of 32 bytes or more shares the parent (a slice); fewer is a copy. Both read alike.
         Tuple2 bigSlice = (Tuple2) Bytes.read_bytes(36, parent, 2);
-        t.eq("big slice width", 36L, Bytes.width(bigSlice.b));
-        t.shows("big slice u32", "(4,16908546)", Bytes.read_u32(Boolean.FALSE, bigSlice.b, 0));
-        Tuple2 sliceOfSlice = (Tuple2) Bytes.read_bytes(33, bigSlice.b, 1);
-        t.shows("slice of slice u16", "(2,513)", Bytes.read_u16(Boolean.FALSE, sliceOfSlice.b, 0));
+        t.eq("big slice width", 36L, Bytes.width(bigSlice.get(1)));
+        t.shows("big slice u32", "(4,16908546)", Bytes.read_u32(Boolean.FALSE, bigSlice.get(1), 0));
+        Tuple2 sliceOfSlice = (Tuple2) Bytes.read_bytes(33, bigSlice.get(1), 1);
+        t.shows("slice of slice u16", "(2,513)", Bytes.read_u16(Boolean.FALSE, sliceOfSlice.get(1), 0));
         Tuple2 small = (Tuple2) Bytes.read_bytes(3, parent, 1);
-        t.eq("small slice", "[02 01 02]", hex(small.b));
-        t.shows("slice_u8: 1", "(1,1)", Bytes.read_u8(((Tuple2) Bytes.read_bytes(4, parent, 0)).b, 0));
+        t.eq("small slice", "[02 01 02]", hex(small.get(1)));
+        t.shows("slice_u8: 1", "(1,1)", Bytes.read_u8(((Tuple2) Bytes.read_bytes(4, parent, 0)).get(1), 0));
         // Content equality (Utils.cpp:610-616): a slice equals a fresh encoding of the same bytes.
         Object again = enc(BytesBuild.seq(repeat(BytesBuild.u16(BE, 0x0102), 18)));
-        t.ok("slice equals fresh encoding", bigSlice.b.equals(again));
-        t.ok("different contents differ", !bigSlice.b.equals(sliceOfSlice.b));
-        t.eq("hashCode follows content", again.hashCode(), bigSlice.b.hashCode());
+        t.ok("slice equals fresh encoding", bigSlice.get(1).equals(again));
+        t.ok("different contents differ", !bigSlice.get(1).equals(sliceOfSlice.get(1)));
+        t.eq("hashCode follows content", again.hashCode(), bigSlice.get(1).hashCode());
         // Encoding a slice copies its bytes (EncodeBytesTest over a slice).
-        Object reencoded = enc(BytesBuild.seq(BytesBuild.bytes(((Tuple2) Bytes.read_bytes(33, parent, 0)).b)));
+        Object reencoded = enc(BytesBuild.seq(BytesBuild.bytes(((Tuple2) Bytes.read_bytes(33, parent, 0)).get(1))));
         t.eq("encode a slice: width", 33L, Bytes.width(reencoded));
         t.eq("encode a slice: last byte", 1, ElmBytes.byteAt(reencoded, 32));
         // The untyped printer's text (RuntimeExports.cpp:3754-3758).

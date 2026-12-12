@@ -2,6 +2,7 @@ package eco.kernel.elm;
 
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.io.ByteArrayOutputStream;
 
 /**
@@ -124,7 +125,7 @@ public final class Url {
         if (units == null) {
             return Empty.INSTANCE;
         }
-        return Rt.custom(0, new Object[] {Str.out(units)});
+        return Shapes.custom(0, new Object[] {Str.out(units)});
     }
 
     /**

@@ -20,6 +20,7 @@ import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
 import java.io.ByteArrayOutputStream;
@@ -227,10 +228,10 @@ public final class WebSocketTest {
 
     private static String show(Object v) {
         if (v instanceof Tuple3 t3) {
-            return "(" + show(t3.a) + "," + show(t3.b) + "," + show(t3.c) + ")";
+            return "(" + show(t3.get(0)) + "," + show(t3.get(1)) + "," + show(t3.get(2)) + ")";
         }
         if (v instanceof Tuple2 t2) {
-            return "(" + show(t2.a) + "," + show(t2.b) + ")";
+            return "(" + show(t2.get(0)) + "," + show(t2.get(1)) + ")";
         }
         if (v instanceof ElmBytes) {
             return "bytes" + ElmBytes.toByteArray(v).length;
@@ -247,7 +248,7 @@ public final class WebSocketTest {
     private static Object list(Object... xs) {
         Object acc = Empty.INSTANCE;
         for (int i = xs.length - 1; i >= 0; i--) {
-            acc = new Cons(xs[i], acc);
+            acc = Shapes.cons(xs[i], acc);
         }
         return acc;
     }
@@ -257,10 +258,10 @@ public final class WebSocketTest {
     }
 
     private static String header(Object headers, String name) {
-        for (Object c = headers; c instanceof Cons cons; c = cons.tail) {
-            Tuple2 h = (Tuple2) cons.head;
-            if (Rt.str(h.a).equalsIgnoreCase(name)) {
-                return Rt.str(((Cons) h.b).head);
+        for (Object c = headers; c instanceof Cons cons; c = cons.tail()) {
+            Tuple2 h = (Tuple2) cons.head();
+            if (Rt.str(h.get(0)).equalsIgnoreCase(name)) {
+                return Rt.str(((Cons) h.get(1)).head());
             }
         }
         return null;
@@ -299,8 +300,8 @@ public final class WebSocketTest {
         }, id -> Task.succeed(id));
         return then(accept, id -> then(logged("server upgrade", WebSocket.readUpgrade((Long) id, 5000)), up -> {
             Tuple3 u = (Tuple3) up;
-            long hsId = (Long) u.a;
-            Object headers = ((Tuple3) u.c).a;
+            long hsId = u.getLong(0);
+            Object headers = ((Tuple3) u.get(2)).get(0);
             String key = header(headers, "Sec-WebSocket-Key");
             List<Object> hs = new ArrayList<>(List.of(pair("Upgrade", "websocket"), pair("Connection", "Upgrade"),
                     pair("Sec-WebSocket-Accept", Rt.str(WebSocket.acceptFor(Rt.fromJavaString(key))))));
@@ -310,8 +311,8 @@ public final class WebSocketTest {
             Object resp = Rt.tuple2(101L, list(hs.toArray()));
             return then(WebSocket.open(hsId, resp, params(1, threshold), ID, ID), opened -> {
                 Tuple3 o = (Tuple3) opened;
-                long wsId = (Long) o.a;
-                long rid = (Long) ((Tuple2) o.b).a, wid = (Long) ((Tuple2) o.b).b;
+                long wsId = o.getLong(0);
+                long rid = ((Tuple2) o.get(1)).getLong(0), wid = ((Tuple2) o.get(1)).getLong(1);
                 return then(logged("server got", Stream.read(rid)), msg ->
                         then(Stream.write(msg, wid), x -> Task.onError(Closure.ofFn1(e -> {
                             log.add("server end: " + show(e));
@@ -335,13 +336,13 @@ public final class WebSocketTest {
             long threshold = compress ? 0 : -1;
             Task client = then(logged("dial", WebSocket.dial(target, tls, request)), d -> {
                 Tuple3 r = (Tuple3) d;
-                String accept = header(r.c, "Sec-WebSocket-Accept");
+                String accept = header(r.get(2), "Sec-WebSocket-Accept");
                 log.add("accept ok: " + WsHandshake.acceptFor(key).equals(accept));
-                return then(WebSocket.open((Long) r.a, Rt.tuple2(0L, Empty.INSTANCE), params(0, threshold), ID, ID),
+                return then(WebSocket.open(r.getLong(0), Rt.tuple2(0L, Empty.INSTANCE), params(0, threshold), ID, ID),
                         opened -> {
                             Tuple3 o = (Tuple3) opened;
-                            long wsId = (Long) o.a;
-                            long rid = (Long) ((Tuple2) o.b).a, wid = (Long) ((Tuple2) o.b).b;
+                            long wsId = o.getLong(0);
+                            long rid = ((Tuple2) o.get(1)).getLong(0), wid = ((Tuple2) o.get(1)).getLong(1);
                             return then(Stream.write(text("hello " + "x".repeat(300)), wid), x ->
                                     then(logged("client got", Stream.read(rid)), y ->
                                             then(logged("ping", then(WebSocket.ping(wsId), rtt -> Task.succeed(
@@ -365,7 +366,7 @@ public final class WebSocketTest {
     private static List<String> normalise(List<String> l) {
         List<String> out = new ArrayList<>();
         for (String s : l) {
-            s = s.replaceAll("\\(\"[A-Za-z-]+\",\\[[^]]*\\]\\)", "H").replaceAll("[A-Za-z.@0-9]*Cons@[0-9a-f]+", "<h>");
+            s = s.replaceAll("\\(\"[A-Za-z-]+\",\\[[^]]*\\]\\)", "H").replaceAll("[A-Za-z.@0-9]*Cons[OJDC]?@[0-9a-f]+", "<h>");
             s = s.replaceAll(",\\(0,\"127.0.0.1\",[0-9]+\\)", ",(0,\"127.0.0.1\",<p>)");
             out.add(s);
         }
@@ -469,10 +470,10 @@ public final class WebSocketTest {
                 Rt.tuple2(1L, Rt.fromJavaString(TlsTestFixtures.caPem)), Rt.tuple2(Boolean.TRUE, Boolean.FALSE));
         Task client = then(logged("dial", WebSocket.dial(target, tls, request)), d -> {
             Tuple3 r = (Tuple3) d;
-            return then(WebSocket.open((Long) r.a, Rt.tuple2(0L, Empty.INSTANCE), params(0, -1), ID, ID), opened -> {
+            return then(WebSocket.open(r.getLong(0), Rt.tuple2(0L, Empty.INSTANCE), params(0, -1), ID, ID), opened -> {
                 Tuple3 o = (Tuple3) opened;
-                long wsId = (Long) o.a;
-                long rid = (Long) ((Tuple2) o.b).a, wid = (Long) ((Tuple2) o.b).b;
+                long wsId = o.getLong(0);
+                long rid = ((Tuple2) o.get(1)).getLong(0), wid = ((Tuple2) o.get(1)).getLong(1);
                 return then(Stream.write(text("over h2"), wid), x ->
                         then(logged("got", Stream.read(rid)), y ->
                                 then(WebSocket.close(wsId, 1000, Rt.fromJavaString("h2 bye")), w ->

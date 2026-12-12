@@ -27,6 +27,7 @@ public final class Rt {
     }
 
     // --- Construction (eco.construct.*, eco.constant) -------------------------------------------------
+    // Generated code calls these with fixed descriptors; Java code uses {@link Shapes} instead.
 
     /** {@code eco.constant Empty}. */
     public static Object empty() {
@@ -40,17 +41,17 @@ public final class Rt {
 
     /** {@code eco.construct.list}: a list cell. */
     public static Cons cons(Object head, Object tail) {
-        return new Cons(head, tail);
+        return Shapes.cons(head, tail);
     }
 
     /** {@code eco.construct.tuple2} / {@code eco.make.tuple2}. */
     public static Tuple2 tuple2(Object a, Object b) {
-        return new Tuple2(a, b);
+        return Shapes.tuple2(a, b);
     }
 
     /** {@code eco.construct.tuple3} / {@code eco.make.tuple3}. */
     public static Tuple3 tuple3(Object a, Object b, Object c) {
-        return new Tuple3(a, b, c);
+        return Shapes.tuple3(a, b, c);
     }
 
     /**
@@ -58,7 +59,7 @@ public final class Rt {
      * {@link Empty#INSTANCE} (the empty record is the Empty constant, D4). The array is kept.
      */
     public static Object record(Object[] fields) {
-        return fields.length == 0 ? Empty.INSTANCE : new Record(fields);
+        return Shapes.record(fields);
     }
 
     /**
@@ -67,7 +68,7 @@ public final class Rt {
      */
     public static Object custom(int tag, Object[] fields) {
         assert fields.length > 0 : "Rt.custom: a nullary constructor is NullCons or Empty, not a Custom";
-        return new Custom(tag, fields);
+        return Shapes.custom(tag, fields);
     }
 
     // --- Tags ------------------------------------------------------------------------------------------
@@ -77,6 +78,12 @@ public final class Rt {
      * False 0; a nullary constructor its tag; Empty 0xFFFD; a list cell 1; anything else 0.
      */
     public static int getTag(Object v) {
+        // The generic class first: an instanceof of the final class is one klass compare, while one of
+        // the abstract base is a supertype-display load (measured +5% on BenchDictInt without it,
+        // shapes.md §9). Generated code reads Custom.tag directly where it knows it has a Custom.
+        if (v instanceof GenericCustom g) {
+            return g.tag;
+        }
         if (v instanceof Custom c) {
             return c.tag;
         }
@@ -354,17 +361,13 @@ public final class Rt {
         if (b == Empty.INSTANCE) {
             return a;
         }
-        java.util.ArrayList<Object> heads = new java.util.ArrayList<>();
+        java.util.ArrayList<Cons> cells = new java.util.ArrayList<>();
         Object p = a;
         while (p instanceof Cons c) {
-            heads.add(c.head);
-            p = c.tail;
+            cells.add(c);
+            p = c.tail();
         }
-        Object result = b;
-        for (int i = heads.size() - 1; i >= 0; i--) {
-            result = new Cons(heads.get(i), result);
-        }
-        return result;
+        return ListOps.copyCells(cells, b);
     }
 
     // --- Crash and Debug ---------------------------------------------------------------------------------

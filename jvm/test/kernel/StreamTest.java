@@ -75,8 +75,8 @@ public final class StreamTest {
         if (v instanceof ElmBytes) {
             return "bytes:" + new String(ElmBytes.toByteArray(v), StandardCharsets.ISO_8859_1);
         }
-        if (v instanceof Custom c && c.tag == 0 && c.fields.length == 1) {
-            return "Just " + showV(c.fields[0]);
+        if (v instanceof Custom c && c.tag() == 0 && c.arity() == 1) {
+            return "Just " + showV(c.get(0));
         }
         return show(v).replace("\u0001", "^A").replace("\u0002", "^B").replace("\u001f", "|");
     }
@@ -426,7 +426,7 @@ public final class StreamTest {
         // --- Pure conversions --------------------------------------------------------------------------
         t.eq("utf8ToString ok", "<Just \"h\u00e9\">", wrapJust(Stream.utf8ToString(raw(new byte[] {'h', (byte) 0xC3, (byte) 0xA9}))));
         t.same("utf8ToString surrogate", Empty.INSTANCE, Stream.utf8ToString(raw(new byte[] {(byte) 0xED, (byte) 0xA0, (byte) 0x80})));
-        t.same("utf8ToString empty is Just \"\"", Empty.INSTANCE, ((Custom) Stream.utf8ToString(Empty.INSTANCE)).fields[0]);
+        t.same("utf8ToString empty is Just \"\"", Empty.INSTANCE, ((Custom) Stream.utf8ToString(Empty.INSTANCE)).get(0));
         t.eq("stringToUtf8 lone surrogate", "ED A0 80", hex(ElmBytes.toByteArray(Stream.stringToUtf8("\ud800"))));
         t.same("stringToUtf8 empty", Empty.INSTANCE, Stream.stringToUtf8(Empty.INSTANCE));
 
@@ -437,7 +437,7 @@ public final class StreamTest {
     }
 
     private static Object wrapJust(Object m) {
-        return m instanceof Custom c ? "<Just \"" + c.fields[0] + "\">" : m;
+        return m instanceof Custom c ? "<Just \"" + c.get(0) + "\">" : m;
     }
 
     private static Task sleepTask(double ms) {

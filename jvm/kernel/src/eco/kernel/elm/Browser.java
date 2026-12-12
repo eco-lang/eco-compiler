@@ -2,6 +2,7 @@ package eco.kernel.elm;
 
 import eco.kernel.platform.Tasks;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 
 /**
  * The elm/browser kernel ({@code Elm_Kernel_Browser_*}), a port of
@@ -24,7 +25,7 @@ public final class Browser {
      * constructor 0 with the String {@code id} in its one field.
      */
     private static Object notFound(Object id) {
-        return Tasks.fail(Rt.custom(0, new Object[] {id}));
+        return Tasks.fail(Shapes.custom(0, new Object[] {id}));
     }
 
     /** BrowserExports.cpp:33-35: the argument unchanged. */

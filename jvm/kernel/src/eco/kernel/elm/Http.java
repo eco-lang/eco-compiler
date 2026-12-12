@@ -5,6 +5,7 @@ import eco.kernel.elm.http.HttpManager;
 import eco.kernel.platform.Managers;
 import eco.runtime.Custom;
 import eco.runtime.NullCons;
+import eco.runtime.Shapes;
 
 /**
  * The elm/http kernel ({@code Elm_Kernel_Http_*}), a port of elm-kernel-cpp/src/http/HttpExports.cpp,
@@ -44,7 +45,7 @@ public final class Http {
 
     /** {@code pair : a -> b -> c}: every body and multipart part, [first, second]. */
     public static Object pair(Object a, Object b) {
-        return new Custom(1, new Object[] {a, b});
+        return Shapes.custom(1, a, b);
     }
 
     /** {@code toTask : router -> (a -> Task x b) -> Request -> Task x b}, with no spawn ticket. */
@@ -54,7 +55,7 @@ public final class Http {
 
     /** {@code expect : String -> (a -> body) -> (Response body -> b) -> Expect b}. */
     public static Object expect(Object type, Object toBody, Object toValue) {
-        return new Custom(0, new Object[] {type, toBody, toValue});
+        return Shapes.custom(0, type, toBody, toValue);
     }
 
     /** {@code mapExpect : (a -> b) -> Expect a -> Expect b}. */
@@ -64,7 +65,7 @@ public final class Http {
 
     /** {@code bytesToBlob mime bytes}: a blob of [bytes, mime]. */
     public static Object bytesToBlob(Object mimeType, Object bytes) {
-        return new Custom(3, new Object[] {bytes, mimeType});
+        return Shapes.custom(3, bytes, mimeType);
     }
 
     /** {@code toDataView}: the body of a Bytes expect is already Bytes. */
@@ -74,6 +75,6 @@ public final class Http {
 
     /** {@code toFormData : List Part -> body}: a form of [parts]. */
     public static Object toFormData(Object parts) {
-        return new Custom(2, new Object[] {parts});
+        return Shapes.custom(2, new Object[] {parts});
     }
 }

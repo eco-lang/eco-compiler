@@ -3,6 +3,7 @@ package eco.kernel.elm;
 import eco.runtime.Closure;
 import eco.runtime.ElmChar;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 
 /**
  * The elm/parser kernel ({@code Elm_Kernel_Parser_*}), a port of
@@ -103,7 +104,7 @@ public final class Parser {
             }
         }
         long resultOffset = isGood ? off : -1;
-        return Rt.tuple3(resultOffset, row, col);
+        return Shapes.tuple3(resultOffset, row, col);
     }
 
     /**
@@ -158,7 +159,7 @@ public final class Parser {
                 }
             }
         }
-        return Rt.tuple3(index, row, col);
+        return Shapes.tuple3(index, row, col);
     }
 
     /**
@@ -196,7 +197,7 @@ public final class Parser {
             total = base * total + digit;
             offset++;
         }
-        return Rt.tuple2(offset, total);
+        return Shapes.tuple2(offset, total);
     }
 
     /**
@@ -222,6 +223,6 @@ public final class Parser {
             total = 16 * total + digit;
             offset++;
         }
-        return Rt.tuple2(offset, total);
+        return Shapes.tuple2(offset, total);
     }
 }

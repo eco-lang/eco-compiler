@@ -455,8 +455,8 @@ final class StreamTable {
             if (p == null) {
                 return;
             }
-            p.readQ.add(cell.head);
-            c = cell.tail;
+            p.readQ.add(cell.head());
+            c = cell.tail();
         }
     }
 
@@ -470,11 +470,11 @@ final class StreamTable {
             st = p.customState;
         }
         Tuple3 res = (Tuple3) Closure.apply2(fn, st, pw.value);
-        long ctor = (Long) res.a;
-        Object newState = res.b;
-        Tuple2 inner = (Tuple2) res.c;
-        Object outs = inner.a;
-        String reason = ctor == 3 ? Rt.str(inner.b) : "";
+        long ctor = res.getLong(0);
+        Object newState = res.get(1);
+        Tuple2 inner = (Tuple2) res.get(2);
+        Object outs = inner.get(0);
+        String reason = ctor == 3 ? Rt.str(inner.get(1)) : "";
 
         Pair p = find(id);
         if (p == null) {
@@ -1067,12 +1067,12 @@ final class StreamTable {
     /** {@code streamMapForSink}: applies {@code toWire} and copies {@code ( Int, String, Bytes )} out. */
     static Wire mapForSink(Object toWire, Object value) {
         Tuple3 t3 = (Tuple3) Closure.apply1(toWire, value);
-        long tag = (Long) t3.a;
-        byte[] str = toUtf8(t3.b);
+        long tag = t3.getLong(0);
+        byte[] str = toUtf8(t3.get(1));
         if (str.length > 0) {
             return new Wire(tag, true, str);
         }
-        return new Wire(tag, false, toBytes(t3.c));
+        return new Wire(tag, false, toBytes(t3.get(2)));
     }
 
     static long createMappedSource(ByteChannel channel, Object fromWire) {

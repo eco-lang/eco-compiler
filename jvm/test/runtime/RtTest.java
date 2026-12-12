@@ -9,6 +9,7 @@ import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import runtime.support.T;
 
 /** Construction, tags, boxing and the Elm-semantics helpers of Rt (R1 §2.1, R3 §§3, 7, 8). */
@@ -32,7 +33,7 @@ public final class RtTest {
         t.eq("getTag False", 0, Rt.getTag(Boolean.FALSE));
         t.eq("getTag NullCons", 7, Rt.getTag(NullCons.of(7)));
         t.eq("getTag Empty", 0xFFFD, Rt.getTag(Empty.INSTANCE));
-        t.eq("getTag list cell", 1, Rt.getTag(new Cons(i(1), NIL)));
+        t.eq("getTag list cell", 1, Rt.getTag(Shapes.cons(i(1), NIL)));
         t.eq("getTag other", 0, Rt.getTag(t2(i(1), i(2))));
 
         // Boxing.
@@ -119,14 +120,14 @@ public final class RtTest {
         Object tail = list(i(3));
         Object appended = Rt.listAppend(list(i(1), i(2)), tail);
         t.eq("append", "[1,2,3]", Rt.str(Rt.debugToStringUntyped(appended)));
-        t.ok("append shares the right list", ((Cons) ((Cons) appended).tail).tail == tail);
+        t.ok("append shares the right list", ((Cons) ((Cons) appended).tail()).tail() == tail);
         Object big = NIL;
         for (int k = 0; k < 500_000; k++) {
-            big = new Cons(i(k), big);
+            big = Shapes.cons(i(k), big);
         }
         Object big2 = Rt.listAppend(big, list(i(-1)));
         int len = 0;
-        for (Object p = big2; p instanceof Cons c; p = c.tail) {
+        for (Object p = big2; p instanceof Cons c; p = c.tail()) {
             len++;
         }
         t.eq("long append", 500_001, len);

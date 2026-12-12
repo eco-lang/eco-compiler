@@ -35,35 +35,35 @@ public final class SpawnSpec {
     /** {@code decodeProgram}: {@code ( String, List String )}. */
     public void decodeProgram(Object progTuple) {
         Tuple2 t = (Tuple2) progTuple;
-        program = Rt.str(t.a);
+        program = Rt.str(t.get(0));
         args = new ArrayList<>();
-        for (Object c = t.b; c instanceof Cons cell; c = cell.tail) {
-            args.add(Rt.str(cell.head));
+        for (Object c = t.get(1); c instanceof Cons cell; c = cell.tail()) {
+            args.add(Rt.str(cell.head()));
         }
     }
 
     /** {@code decodeShell}: {@code ( Int, String )}. */
     public void decodeShell(Object shellTuple) {
         Tuple2 t = (Tuple2) shellTuple;
-        shellKind = (int) intOf(t.a);
-        customShell = Rt.str(t.b);
+        shellKind = (int) intOf(t.get(0));
+        customShell = Rt.str(t.get(1));
     }
 
     /** {@code decodeCwd}: {@code ( Bool, String )}. */
     public void decodeCwd(Object cwdTuple) {
         Tuple2 t = (Tuple2) cwdTuple;
-        inheritCwd = t.a == Boolean.TRUE;
-        cwd = Rt.str(t.b);
+        inheritCwd = t.get(0) == Boolean.TRUE;
+        cwd = Rt.str(t.get(1));
     }
 
     /** {@code decodeEnv}: {@code ( Int, List ( String, String ) )}. */
     public void decodeEnv(Object envTuple) {
         Tuple2 t = (Tuple2) envTuple;
-        envMode = (int) intOf(t.a);
+        envMode = (int) intOf(t.get(0));
         env = new ArrayList<>();
-        for (Object c = t.b; c instanceof Cons cell; c = cell.tail) {
-            Tuple2 kv = (Tuple2) cell.head;
-            env.add(new String[] {Rt.str(kv.a), Rt.str(kv.b)});
+        for (Object c = t.get(1); c instanceof Cons cell; c = cell.tail()) {
+            Tuple2 kv = (Tuple2) cell.head();
+            env.add(new String[] {Rt.str(kv.get(0)), Rt.str(kv.get(1))});
         }
     }
 

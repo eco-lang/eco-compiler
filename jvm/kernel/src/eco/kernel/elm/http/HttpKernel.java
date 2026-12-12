@@ -14,6 +14,7 @@ import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -245,8 +246,7 @@ public final class HttpKernel {
         Object left = buildTree(keys, values, lo, mid, depth + 1, height);
         Object right = buildTree(keys, values, mid + 1, hi, depth + 1, height);
         boolean red = depth == height && depth > 1;
-        return new Custom(CTOR_DICT_RBNODE, new Object[] {
-            NullCons.of(red ? DICT_RED : DICT_BLACK), elmText(keys[mid]), elmText(values[mid]), left, right});
+        return Shapes.custom(CTOR_DICT_RBNODE, NullCons.of(red ? DICT_RED : DICT_BLACK), elmText(keys[mid]), elmText(values[mid]), left, right);
     }
 
     /** {@code buildMetadata}: {@code {statusCode, headers, statusText, url}} in layout order. */
@@ -254,7 +254,7 @@ public final class HttpKernel {
         Object headers = buildHeadersDict(r.headers);
         Object statusText = elmText(r.statusText.isEmpty() ? reasonPhrase(r.status) : r.statusText);
         Object url = elmText(r.finalUrl);
-        return new Record(new Object[] {r.status, headers, statusText, url});
+        return Shapes.record(r.status, headers, statusText, url);
     }
 
     /** {@code buildResponse} (HttpExports.cpp:330-361). */
@@ -265,22 +265,22 @@ public final class HttpKernel {
             case NETWORK_ERROR:
                 return NullCons.of(RESP_NETWORK);
             case BAD_URL:
-                return new Custom(RESP_BAD_URL, new Object[] {elmText(r.finalUrl)});
+                return Shapes.custom(RESP_BAD_URL, new Object[] {elmText(r.finalUrl)});
             default:
                 break;
         }
         Object md = buildMetadata(r);
         boolean good = r.status >= 200 && r.status < 300;
-        return new Custom(good ? RESP_GOOD_STATUS : RESP_BAD_STATUS, new Object[] {md, body});
+        return Shapes.custom(good ? RESP_GOOD_STATUS : RESP_BAD_STATUS, md, body);
     }
 
     /** {@code buildProgress} (HttpExports.cpp:430-458). */
     static Object buildProgress(boolean isUpload, long now, long total) {
         if (isUpload) {
-            return new Custom(PROGRESS_SENDING, new Object[] {new Record(new Object[] {now, total})});
+            return Shapes.custom(PROGRESS_SENDING, Shapes.record(now, total));
         }
-        Object size = total > 0 ? new Custom(0, new Object[] {total}) : Empty.INSTANCE;
-        return new Custom(PROGRESS_RECEIVING, new Object[] {new Record(new Object[] {now, size})});
+        Object size = total > 0 ? Shapes.custom(0, new Object[] {total}) : Empty.INSTANCE;
+        return Shapes.custom(PROGRESS_RECEIVING, Shapes.record(now, size));
     }
 
     // --- drain (HttpExports.cpp:460-560) -----------------------------------------------------------
@@ -297,7 +297,7 @@ public final class HttpKernel {
                 continue;
             }
             Object progress = buildProgress(ev.isUpload(), ev.now(), ev.total());
-            Object selfMsg = new Tuple2(tr.trackerValue, progress);
+            Object selfMsg = Shapes.tuple2(tr.trackerValue, progress);
             if (tr.router instanceof Router router) {
                 router.sendToSelf(selfMsg);
             }
@@ -361,31 +361,30 @@ public final class HttpKernel {
         if (!(requestValue instanceof Record rec)) {
             return out;
         }
-        Object[] req = rec.fields;
-        out.pod.method = utf8(req[REQ_METHOD]);
-        out.pod.url = utf8(req[REQ_URL]);
-        for (Object l = req[REQ_HEADERS]; l instanceof Cons c; l = c.tail) {
-            if (c.head instanceof Custom hdr) {
-                out.pod.headers.add(new String[] {utf8(hdr.fields[0]), utf8(hdr.fields[1])});
+        out.pod.method = utf8(rec.get(REQ_METHOD));
+        out.pod.url = utf8(rec.get(REQ_URL));
+        for (Object l = rec.get(REQ_HEADERS); l instanceof Cons c; l = c.tail()) {
+            if (c.head() instanceof Custom hdr) {
+                out.pod.headers.add(new String[] {utf8(hdr.get(0)), utf8(hdr.get(1))});
             }
         }
-        if (req[REQ_BODY] instanceof Custom body && body.tag == BODY_PAIR) {
-            out.pod.contentType = utf8(body.fields[0]);
-            Object content = body.fields[1];
-            if (content instanceof Custom form && form.tag == BODY_FORM) {
+        if (rec.get(REQ_BODY) instanceof Custom body && body.tag() == BODY_PAIR) {
+            out.pod.contentType = utf8(body.get(0));
+            Object content = body.get(1);
+            if (content instanceof Custom form && form.tag() == BODY_FORM) {
                 java.io.ByteArrayOutputStream mp = new java.io.ByteArrayOutputStream();
-                for (Object l = form.fields[0]; l instanceof Cons c; l = c.tail) {
-                    if (!(c.head instanceof Custom part)) {
+                for (Object l = form.get(0); l instanceof Cons c; l = c.tail()) {
+                    if (!(c.head() instanceof Custom part)) {
                         continue;
                     }
-                    String key = utf8(part.fields[0]);
-                    Object value = part.fields[1];
+                    String key = utf8(part.get(0));
+                    Object value = part.get(1);
                     write(mp, "--" + BOUNDARY + "\r\n");
-                    if (value instanceof Custom blob && blob.tag == BODY_BLOB) {
-                        String mime = utf8(blob.fields[1]);
+                    if (value instanceof Custom blob && blob.tag() == BODY_BLOB) {
+                        String mime = utf8(blob.get(1));
                         write(mp, "Content-Disposition: form-data; name=\"" + key + "\"; filename=\"blob\"\r\n");
                         write(mp, "Content-Type: " + (mime.isEmpty() ? "application/octet-stream" : mime) + "\r\n\r\n");
-                        mp.writeBytes(bodyBytes(blob.fields[0]));
+                        mp.writeBytes(bodyBytes(blob.get(0)));
                         write(mp, "\r\n");
                     } else {
                         write(mp, "Content-Disposition: form-data; name=\"" + key + "\"\r\n\r\n");
@@ -400,19 +399,19 @@ public final class HttpKernel {
                 out.pod.body = bodyBytes(content);
             }
         }
-        if (req[REQ_TIMEOUT] instanceof Custom just) {
-            out.pod.timeoutMs = (long) ((Double) just.fields[0]).doubleValue();
+        if (rec.get(REQ_TIMEOUT) instanceof Custom just) {
+            out.pod.timeoutMs = (long) just.getDouble(0);
         }
-        if (req[REQ_TRACKER] instanceof Custom just) {
-            out.trackerValue = just.fields[0];
+        if (rec.get(REQ_TRACKER) instanceof Custom just) {
+            out.trackerValue = just.get(0);
             out.tracker = utf8(out.trackerValue);
         }
-        if (!(req[REQ_EXPECT] instanceof Custom expect)) {
+        if (!(rec.get(REQ_EXPECT) instanceof Custom expect)) {
             return out;
         }
-        out.type = Rt.str(expect.fields[0]);
-        out.toBody = expect.fields[1];
-        out.toValue = expect.fields[2];
+        out.type = Rt.str(expect.get(0));
+        out.toBody = expect.get(1);
+        out.toValue = expect.get(2);
         out.ok = true;
         return out;
     }
@@ -526,16 +525,16 @@ public final class HttpKernel {
         if (!(expectValue instanceof Custom e)) {
             return expectValue;
         }
-        Object oldTv = e.fields[2];
+        Object oldTv = e.get(2);
         Object composed = Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(oldTv, v)));
-        return new Custom(EXPECT_CTOR, new Object[] {e.fields[0], e.fields[1], composed});
+        return Shapes.custom(EXPECT_CTOR, e.get(0), e.get(1), composed);
     }
 
     /** An Elm list of {@code xs}. */
     static Object list(List<Object> xs) {
         Object l = Empty.INSTANCE;
         for (int i = xs.size() - 1; i >= 0; i--) {
-            l = new Cons(xs.get(i), l);
+            l = Shapes.cons(xs.get(i), l);
         }
         return l;
     }
@@ -543,8 +542,8 @@ public final class HttpKernel {
     /** The elements of an Elm list. */
     static List<Object> elements(Object l) {
         List<Object> out = new ArrayList<>();
-        for (Object x = l; x instanceof Cons c; x = c.tail) {
-            out.add(c.head);
+        for (Object x = l; x instanceof Cons c; x = c.tail()) {
+            out.add(c.head());
         }
         return out;
     }

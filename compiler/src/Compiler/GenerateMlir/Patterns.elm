@@ -650,29 +650,43 @@ generateMonoIndexOnHeap ctx targetType revAcc index containerKind resultType sub
                 _ ->
                     Nothing
 
+        -- The layout of the object read (JVM_CGEN_009): a tuple's from its type, a
+        -- constructor's from the registered shape that gives the field.
+        tupleKinds () =
+            Ops.projectionLayout ctx1 (\_ -> pathTupleKinds subPath)
+
         projCustom ctxP rv idx rt =
+            let
+                kinds =
+                    case containerKind of
+                        Mono.CustomContainer ctorName ->
+                            Ops.projectionLayout ctxP (\_ -> lookupCtorSlotKinds ctxP (Mono.getMonoPathType subPath) ctorName)
+
+                        _ ->
+                            []
+            in
             case aggOperand of
                 Just aggTy ->
-                    Ops.ecoProjectCustomAgg ctxP rv idx rt ( subVar, aggTy )
+                    Ops.ecoProjectCustomAgg ctxP rv idx kinds rt ( subVar, aggTy )
 
                 Nothing ->
-                    Ops.ecoProjectCustom ctxP rv idx rt subVar
+                    Ops.ecoProjectCustom ctxP rv idx kinds rt subVar
 
         projTuple2 ctxP rv idx rt =
             case aggOperand of
                 Just aggTy ->
-                    Ops.ecoProjectTuple2Agg ctxP rv idx rt ( subVar, aggTy )
+                    Ops.ecoProjectTuple2Agg ctxP rv idx (tupleKinds ()) rt ( subVar, aggTy )
 
                 Nothing ->
-                    Ops.ecoProjectTuple2 ctxP rv idx rt subVar
+                    Ops.ecoProjectTuple2 ctxP rv idx (tupleKinds ()) rt subVar
 
         projTuple3 ctxP rv idx rt =
             case aggOperand of
                 Just aggTy ->
-                    Ops.ecoProjectTuple3Agg ctxP rv idx rt ( subVar, aggTy )
+                    Ops.ecoProjectTuple3Agg ctxP rv idx (tupleKinds ()) rt ( subVar, aggTy )
 
                 Nothing ->
-                    Ops.ecoProjectTuple3 ctxP rv idx rt subVar
+                    Ops.ecoProjectTuple3 ctxP rv idx (tupleKinds ()) rt subVar
 
         ( resultVar, ctx2 ) =
             Ctx.freshVar ctx1
@@ -891,7 +905,7 @@ generateMonoFieldOnHeap ctx targetType revAcc fieldName subPath =
     if storedType == targetType then
         let
             ( ctx3, projectOp ) =
-                Ops.ecoProjectRecord ctx2 resultVar fieldInfo.index targetType subVar
+                Ops.ecoProjectRecord ctx2 resultVar fieldInfo.index (Ops.projectionLayout ctx2 (\_ -> Types.recordSlotKinds layout)) targetType subVar
         in
         ( projectOp :: revAcc1, resultVar, ctx3 )
 
@@ -945,13 +959,26 @@ generateMonoUnboxOnHeap ctx targetType revAcc subPath =
                 _ ->
                     Nothing
 
+        -- The layout of the one-field constructor read (JVM_CGEN_009), from the
+        -- same registered shape as `fieldInfo`.
+        unboxKinds ctxP =
+            Ops.projectionLayout ctxP
+                (\_ ->
+                    case Mono.layoutMapGet containerType ctxP.typeRegistry.ctorShapes of
+                        Just (shape :: _) ->
+                            Types.ctorSlotKinds (Types.computeCtorLayout shape)
+
+                        _ ->
+                            unboxWithoutField ()
+                )
+
         projCustomUnbox ctxP rv rt =
             case unboxAggOperand of
                 Just aggTy ->
-                    Ops.ecoProjectCustomAgg ctxP rv 0 rt ( subVar, aggTy )
+                    Ops.ecoProjectCustomAgg ctxP rv 0 (unboxKinds ctxP) rt ( subVar, aggTy )
 
                 Nothing ->
-                    Ops.ecoProjectCustom ctxP rv 0 rt subVar
+                    Ops.ecoProjectCustom ctxP rv 0 (unboxKinds ctxP) rt subVar
 
         fieldInfo =
             case Mono.layoutMapGet containerType ctx1.typeRegistry.ctorShapes of
@@ -1074,6 +1101,42 @@ lookupCtorFieldInfo ctx containerType ctorName fieldIndex =
                     ++ " of constructor "
                     ++ ctorName
                 )
+
+
+{-| Returns the slot kinds (`Types.ctorSlotKinds`) of constructor `ctorName`,
+from the first shape of that name registered for `containerType`, the shape
+`lookupCtorFieldInfo` reads a field of: the `layout` of a projection from it
+(JVM\_CGEN\_009). A container type with no such shape crashes the compile, as
+it does in `lookupCtorFieldInfo` (MONO\_013).
+-}
+lookupCtorSlotKinds : Ctx.Context -> Mono.MonoType -> Name.Name -> List Int
+lookupCtorSlotKinds ctx containerType ctorName =
+    let
+        shapes : List Mono.CtorShape
+        shapes =
+            Mono.layoutMapGet containerType ctx.typeRegistry.ctorShapes
+                |> Maybe.withDefault []
+    in
+    case List.filter (\shape -> shape.name == ctorName) shapes of
+        shape :: _ ->
+            Types.ctorSlotKinds (Types.computeCtorLayout shape)
+
+        [] ->
+            System.Crash.crash ("Patterns.lookupCtorSlotKinds: MONO_013 no registered shape for constructor " ++ ctorName)
+
+
+{-| Returns the slot kinds of the tuple that `path` reaches, one per element
+by `Types.slotKindOf` of its type: the `layout` of a projection from it
+(JVM\_CGEN\_009). A path whose type is not a tuple crashes the compile.
+-}
+pathTupleKinds : Mono.MonoPath -> List Int
+pathTupleKinds path =
+    case Mono.getMonoPathType path of
+        Mono.MTuple shape ->
+            List.map (\t -> Types.slotKindOf (Hash.value t)) (Mono.tupleToList shape)
+
+        _ ->
+            System.Crash.crash "Patterns.pathTupleKinds: a tuple element path whose container is not a tuple"
 
 
 {-| Returns the layout entry of field `fieldIndex` of the first shape named

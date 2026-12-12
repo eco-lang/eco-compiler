@@ -8,6 +8,7 @@ import eco.kernel.elm.bytes.Utf8;
 import eco.runtime.Closure;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 
 /**
@@ -111,52 +112,52 @@ public final class Bytes {
 
     /** {@code Elm_Kernel_Bytes_write_i8 : (i64) -> v} (:756): the node {@code I8 value}. */
     public static Object write_i8(long value) {
-        return new Custom(0, new Object[] {value});
+        return Shapes.custom(0, new Object[] {value});
     }
 
     /** {@code Elm_Kernel_Bytes_write_i16 : (v, i64) -> v} (:760): {@code I16 endianness value}. */
     public static Object write_i16(Object endianness, long value) {
-        return new Custom(1, new Object[] {endianness, value});
+        return Shapes.custom(1, endianness, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_i32 : (v, i64) -> v} (:764): {@code I32 endianness value}. */
     public static Object write_i32(Object endianness, long value) {
-        return new Custom(2, new Object[] {endianness, value});
+        return Shapes.custom(2, endianness, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_u8 : (i64) -> v} (:768): {@code U8 value}. */
     public static Object write_u8(long value) {
-        return new Custom(3, new Object[] {value});
+        return Shapes.custom(3, new Object[] {value});
     }
 
     /** {@code Elm_Kernel_Bytes_write_u16 : (v, i64) -> v} (:772): {@code U16 endianness value}. */
     public static Object write_u16(Object endianness, long value) {
-        return new Custom(4, new Object[] {endianness, value});
+        return Shapes.custom(4, endianness, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_u32 : (v, i64) -> v} (:776): {@code U32 endianness value}. */
     public static Object write_u32(Object endianness, long value) {
-        return new Custom(5, new Object[] {endianness, value});
+        return Shapes.custom(5, endianness, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_f32 : (v, f64) -> v} (:780): {@code F32 endianness value}. */
     public static Object write_f32(Object endianness, double value) {
-        return new Custom(6, new Object[] {endianness, value});
+        return Shapes.custom(6, endianness, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_f64 : (v, f64) -> v} (:784): {@code F64 endianness value}. */
     public static Object write_f64(Object endianness, double value) {
-        return new Custom(7, new Object[] {endianness, value});
+        return Shapes.custom(7, endianness, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_bytes : (v) -> v} (:788): {@code Bytes bytes}. */
     public static Object write_bytes(Object bytes) {
-        return new Custom(10, new Object[] {bytes});
+        return Shapes.custom(10, new Object[] {bytes});
     }
 
     /** {@code Elm_Kernel_Bytes_write_string : (v) -> v} (:792, {@code makeEncoderUtf8}): {@code Utf8 width str}. */
     public static Object write_string(Object str) {
-        return new Custom(9, new Object[] {Utf8.width(str), str});
+        return Shapes.custom(9, Utf8.width(str), str);
     }
 
     // --- Decode -----------------------------------------------------------------------------------
@@ -175,7 +176,7 @@ public final class Bytes {
         if (!(result instanceof Tuple2 t)) {
             return Empty.INSTANCE;
         }
-        return new Custom(0, new Object[] {t.b});
+        return Shapes.custom(0, new Object[] {t.get(1)});
     }
 
     /**

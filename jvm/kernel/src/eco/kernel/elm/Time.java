@@ -7,6 +7,7 @@ import eco.kernel.platform.Tasks;
 import eco.runtime.Closure;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 
 /**
  * The elm/time kernel ({@code Elm_Kernel_Time_*}), a port of elm-kernel-cpp/src/time/TimeExports.cpp,
@@ -43,7 +44,7 @@ public final class Time {
      * {@code ()} elm/time applies it to.
      */
     public static Object here(Object unit) {
-        return Tasks.sync(() -> Tasks.succeed(Rt.custom(0, new Object[] {(long) LocalZone.offsetMinutes(), Empty.INSTANCE})));
+        return Tasks.sync(() -> Tasks.succeed(Shapes.custom(0, new Object[] {(long) LocalZone.offsetMinutes(), Empty.INSTANCE})));
     }
 
     /**
@@ -55,9 +56,9 @@ public final class Time {
         return Tasks.sync(() -> {
             java.lang.String name = LocalZone.name();
             if (!name.isEmpty()) {
-                return Tasks.succeed(Rt.custom(0, new Object[] {name}));
+                return Tasks.succeed(Shapes.custom(0, new Object[] {name}));
             }
-            return Tasks.succeed(Rt.custom(1, new Object[] {(long) LocalZone.offsetMinutes()}));
+            return Tasks.succeed(Shapes.custom(1, new Object[] {(long) LocalZone.offsetMinutes()}));
         });
     }
 
@@ -67,6 +68,6 @@ public final class Time {
      * calls it is replaced by the Java manager.
      */
     public static Object setInterval(double intervalMs, Object task) {
-        return Rt.custom(0, new Object[] {intervalMs, task});
+        return Shapes.custom(0, new Object[] {intervalMs, task});
     }
 }

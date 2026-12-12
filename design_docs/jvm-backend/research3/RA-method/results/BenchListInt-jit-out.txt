@@ -1,0 +1,2 @@
+JIT session error: Symbols not found: [ eco_scratch_finish, eco_scratch_push_scalar, eco_scratch_mark ]
+Failed to look up main: Failed to materialize symbols: { (main, { main }) }

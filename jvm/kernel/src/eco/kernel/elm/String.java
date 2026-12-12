@@ -6,6 +6,7 @@ import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.JsNumber;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.util.ArrayList;
 
 /**
@@ -47,12 +48,12 @@ public final class String {
         java.lang.String s = Str.in(sep);
         StringBuilder sb = new StringBuilder();
         boolean first = true;
-        for (Object p = strings; p instanceof Cons c; p = c.tail) {
+        for (Object p = strings; p instanceof Cons c; p = c.tail()) {
             if (!first) {
                 sb.append(s);
             }
             first = false;
-            sb.append(Str.in(c.head));
+            sb.append(Str.in(c.head()));
         }
         return Str.out(sb);
     }
@@ -78,14 +79,14 @@ public final class String {
         }
         int cp = s.codePointAt(0);
         Object rest = Str.out(s.substring(Character.charCount(cp)));
-        return Rt.custom(0, new Object[] {Rt.tuple2(ElmChar.of(cp), rest)});
+        return Shapes.custom(0, new Object[] {Shapes.tuple2(ElmChar.of(cp), rest)});
     }
 
     /** {@code String.fromList} (String.cpp:50): each Char's units, astral Chars as a pair. */
     public static Object fromList(Object chars) {
         StringBuilder sb = new StringBuilder();
-        for (Object p = chars; p instanceof Cons c; p = c.tail) {
-            Str.appendChar(sb, ((ElmChar) c.head).code);
+        for (Object p = chars; p instanceof Cons c; p = c.tail()) {
+            Str.appendChar(sb, c.headChar());
         }
         return Str.out(sb);
     }
@@ -123,7 +124,7 @@ public final class String {
     public static Object split(Object sep, Object str) {
         java.lang.String s = Str.in(str);
         if (s.isEmpty()) {
-            return new Cons(Empty.INSTANCE, Empty.INSTANCE);
+            return Shapes.cons(Empty.INSTANCE, Empty.INSTANCE);
         }
         java.lang.String p = Str.in(sep);
         ArrayList<Object> parts = new ArrayList<>();
@@ -372,7 +373,7 @@ public final class String {
         } catch (NumberFormatException e) {
             return Empty.INSTANCE; // out of 64-bit range
         }
-        return Rt.custom(0, new Object[] {Long.valueOf(v)});
+        return Shapes.custom(0, new Object[] {Long.valueOf(v)});
     }
 
     /**
@@ -442,7 +443,7 @@ public final class String {
     }
 
     private static Object justFloat(double d) {
-        return Rt.custom(0, new Object[] {Double.valueOf(d)});
+        return Shapes.custom(0, new Object[] {Double.valueOf(d)});
     }
 
     /** {@code String.fromNumber} at an unknown number type (String.cpp:388): an Int or a Float box. */

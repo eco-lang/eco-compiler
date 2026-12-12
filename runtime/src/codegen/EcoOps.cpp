@@ -1205,6 +1205,95 @@ void CallOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// Projection layouts (JVM_CGEN_009)
+//===----------------------------------------------------------------------===//
+//
+// Under the JVM profile's `projectionLayouts` switch the compiler states, on every projection from a record,
+// constructor or tuple, the layout of the object read: one slot kind per slot (0 boxed, 1 Int, 2 Float, 3 Char).
+// A construct carries its layout in its operand types; a projection has no operand that does, so the attribute is
+// the only source. Without the attribute (every default-config program) these checks do nothing.
+
+// Checks a projection's optional `layout`: at most `maxSlots` entries (exactly `maxSlots` when `exact`), each a kind
+// 0..3; `index` within it; and the kind at `index` equal to the result type's (`fieldKind`). An `i1` result is
+// rejected: a Bool field is boxed and read as `!eco.value`, then unboxed. When the operand is defined directly by a
+// construct, `constructKinds` (non-empty) is that construct's layout and `layout` must equal it.
+static LogicalResult verifyProjectionLayout(Operation *op, std::optional<ArrayRef<int8_t>> layout, int64_t index,
+                                            StringRef indexName, Type resultTy, int64_t maxSlots, bool exact,
+                                            ArrayRef<int8_t> constructKinds) {
+    if (!layout)
+        return success();
+    const int64_t n = static_cast<int64_t>(layout->size());
+    if (exact ? n != maxSlots : (n == 0 || n > maxSlots))
+        return op->emitOpError("layout has ") << n << " entries; expected "
+               << (exact ? "exactly " : "1 to ") << maxSlots << " (JVM_CGEN_009)";
+    for (int64_t i = 0; i < n; ++i) {
+        const int8_t k = (*layout)[i];
+        if (k < 0 || k > 3)
+            return op->emitOpError("layout[") << i << "] = " << int(k) << " is not a kind (0..3)";
+    }
+    if (index < 0 || index >= n)
+        return op->emitOpError(indexName) << " " << index << " is outside layout of " << n
+               << " entries (JVM_CGEN_009)";
+    if (resultTy.isInteger(1))
+        return op->emitOpError("has i1 result with a layout: a Bool field is boxed and is read as !eco.value "
+                               "(JVM_CGEN_009)");
+    const uint8_t want = fieldKind(resultTy);
+    if (uint8_t((*layout)[index]) != want)
+        return op->emitOpError("layout[") << index << "] = " << int((*layout)[index])
+               << " does not match result type " << resultTy << " (kind " << int(want) << ") (JVM_CGEN_009)";
+    if (!constructKinds.empty() && ArrayRef<int8_t>(*layout) != constructKinds)
+        return op->emitOpError("layout differs from the slot kinds of the construct that defines the operand "
+                               "(JVM_CGEN_009)");
+    return success();
+}
+
+// The slot kinds of a tuple construct's bitmap, slot `i` in bits `2i` and `2i+1`.
+static SmallVector<int8_t, 3> tupleBitmapKinds(int64_t bitmap, unsigned arity) {
+    SmallVector<int8_t, 3> kinds;
+    for (unsigned i = 0; i < arity; ++i)
+        kinds.push_back(static_cast<int8_t>((bitmap >> (2 * i)) & 3));
+    return kinds;
+}
+
+// Checks a record projection's `layout` (JVM_CGEN_009).
+LogicalResult RecordProjectOp::verify() {
+    SmallVector<int8_t> ctorKinds;
+    if (auto c = getRecord().getDefiningOp<eco::RecordConstructOp>())
+        ctorKinds.assign(c.getSlotKinds().begin(), c.getSlotKinds().end());
+    return verifyProjectionLayout(getOperation(), getLayout(), static_cast<int64_t>(getFieldIndex()),
+                                  "field_index", getResult().getType(),
+                                  static_cast<int64_t>(Elm::RECORD_MAX_FIELDS), false, ctorKinds);
+}
+
+// Checks a constructor-field projection's `layout` (JVM_CGEN_009).
+LogicalResult CustomProjectOp::verify() {
+    SmallVector<int8_t> ctorKinds;
+    if (auto c = getContainer().getDefiningOp<eco::CustomConstructOp>())
+        ctorKinds.assign(c.getSlotKinds().begin(), c.getSlotKinds().end());
+    return verifyProjectionLayout(getOperation(), getLayout(), static_cast<int64_t>(getFieldIndex()),
+                                  "field_index", getResult().getType(),
+                                  static_cast<int64_t>(Elm::CUSTOM_MAX_FIELDS), false, ctorKinds);
+}
+
+// Checks a pair projection's `layout` (JVM_CGEN_009).
+LogicalResult Tuple2ProjectOp::verify() {
+    SmallVector<int8_t, 3> ctorKinds;
+    if (auto c = getTuple().getDefiningOp<eco::Tuple2ConstructOp>())
+        ctorKinds = tupleBitmapKinds(c.getUnboxedBitmap(), 2);
+    return verifyProjectionLayout(getOperation(), getLayout(), static_cast<int64_t>(getField()), "field",
+                                  getResult().getType(), 2, true, ctorKinds);
+}
+
+// Checks a triple projection's `layout` (JVM_CGEN_009).
+LogicalResult Tuple3ProjectOp::verify() {
+    SmallVector<int8_t, 3> ctorKinds;
+    if (auto c = getTuple().getDefiningOp<eco::Tuple3ConstructOp>())
+        ctorKinds = tupleBitmapKinds(c.getUnboxedBitmap(), 3);
+    return verifyProjectionLayout(getOperation(), getLayout(), static_cast<int64_t>(getField()), "field",
+                                  getResult().getType(), 3, true, ctorKinds);
+}
+
+//===----------------------------------------------------------------------===//
 // Projection Folders
 //===----------------------------------------------------------------------===//
 //

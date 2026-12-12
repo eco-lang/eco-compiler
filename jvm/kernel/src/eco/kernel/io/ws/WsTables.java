@@ -9,6 +9,7 @@ import eco.kernel.platform.Task;
 import eco.runtime.Cons;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -91,7 +92,7 @@ public final class WsTables {
     static Object list(List<Object> xs) {
         Object acc = Empty.INSTANCE;
         for (int i = xs.size() - 1; i >= 0; i--) {
-            acc = new Cons(xs.get(i), acc);
+            acc = Shapes.cons(xs.get(i), acc);
         }
         return acc;
     }
@@ -106,7 +107,7 @@ public final class WsTables {
         for (String[] h : headers) {
             Object n = headForm ? headString(h[0]) : Rt.fromJavaString(h[0]);
             Object v = headForm ? headString(h[1]) : Rt.fromJavaString(h[1]);
-            out.add(Rt.tuple2(n, new Cons(v, Empty.INSTANCE)));
+            out.add(Rt.tuple2(n, Shapes.cons(v, Empty.INSTANCE)));
         }
         return list(out);
     }

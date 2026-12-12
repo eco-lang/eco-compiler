@@ -6,6 +6,7 @@ import eco.kernel.elm.List;
 import eco.runtime.Cons;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.util.ArrayList;
 import kernel.support.KT;
 
@@ -25,7 +26,7 @@ public final class ListTest {
         t.shows("cons_Int", "[7]", List.cons_Int(7, NIL));
         t.shows("cons_Float", "[1.5f]", List.cons_Float(1.5, NIL));
         t.shows("cons_Char", "['a','b']", List.cons_Char('a', List.cons_Char('b', NIL)));
-        t.ok("cons_Char astral boxes the code point", ((eco.runtime.ElmChar) ((Cons) List.cons_Char(0x1F600, NIL)).head).code == 0x1F600);
+        t.ok("cons_Char astral boxes the code point", ((eco.runtime.ElmChar) ((Cons) List.cons_Char(0x1F600, NIL)).head()).code == 0x1F600);
 
         // reverse
         t.shows("reverse", "[3,2,1]", List.reverse(ints(1, 2, 3)));
@@ -35,7 +36,7 @@ public final class ListTest {
         Object b = ints(3, 4);
         Object ab = List.append(ints(1, 2), b);
         t.shows("append", "[1,2,3,4]", ab);
-        t.same("append shares b", b, ((Cons) ((Cons) ab).tail).tail);
+        t.same("append shares b", b, ((Cons) ((Cons) ab).tail()).tail());
         t.same("append [] b", b, List.append(NIL, b));
         t.same("append a []", b, List.append(b, NIL));
 
@@ -51,7 +52,7 @@ public final class ListTest {
         t.same("take -1", NIL, List.take(-1, ints(1, 2, 3)));
         Object xs = ints(1, 2, 3);
         t.shows("drop 1", "[2,3]", List.drop(1, xs));
-        t.same("drop shares the suffix", ((Cons) xs).tail, List.drop(1, xs));
+        t.same("drop shares the suffix", ((Cons) xs).tail(), List.drop(1, xs));
         t.same("drop 0 is the list", xs, List.drop(0, xs));
         t.same("drop -5 is the list", xs, List.drop(-5, xs));
         t.same("drop all", NIL, List.drop(3, xs));
@@ -100,16 +101,16 @@ public final class ListTest {
         // Stability on many equal keys: sort pairs by first only.
         Object pairs = NIL;
         for (int k = 199; k >= 0; k--) {
-            pairs = new Cons(Rt.tuple2(i(k % 3), i(k)), pairs);
+            pairs = Shapes.cons(Rt.tuple2(i(k % 3), i(k)), pairs);
         }
-        Object byFirst = List.sortBy(fn1(p -> ((eco.runtime.Tuple2) p).a), pairs);
+        Object byFirst = List.sortBy(fn1(p -> ((eco.runtime.Tuple2) p).get(0)), pairs);
         boolean stable = true;
         long prevKey = -1;
         long prevIdx = -1;
-        for (Object p = byFirst; p instanceof Cons cc; p = cc.tail) {
-            eco.runtime.Tuple2 tp = (eco.runtime.Tuple2) cc.head;
-            long key = l(tp.a);
-            long idx = l(tp.b);
+        for (Object p = byFirst; p instanceof Cons cc; p = cc.tail()) {
+            eco.runtime.Tuple2 tp = (eco.runtime.Tuple2) cc.head();
+            long key = l(tp.get(0));
+            long idx = l(tp.get(1));
             if (key < prevKey || (key == prevKey && idx < prevIdx)) {
                 stable = false;
             }
@@ -123,7 +124,7 @@ public final class ListTest {
         t.shows("sortWith descending", "[9,7,4,2]", List.sortWith(desc, ints(2, 9, 4, 7)));
         t.shows("sortWith compare Float", "[1.0f,2.0f,3.0f]", List.sortWith(fn2(Rt::compare), list(f(3), f(1), f(2))));
         // DirectCallKernelsTest.elm: sortWith on first component is stable: [(1,"a"),(1,"c"),(2,"b"),(2,"d")]
-        Object byFst = fn2((x, y) -> Rt.compare(((eco.runtime.Tuple2) x).a, ((eco.runtime.Tuple2) y).a));
+        Object byFst = fn2((x, y) -> Rt.compare(((eco.runtime.Tuple2) x).get(0), ((eco.runtime.Tuple2) y).get(0)));
         t.shows("sortWith stable", "[(1,\"a\"),(1,\"c\"),(2,\"b\"),(2,\"d\")]",
                 List.sortWith(byFst, list(Rt.tuple2(i(2), "b"), Rt.tuple2(i(1), "a"), Rt.tuple2(i(2), "d"), Rt.tuple2(i(1), "c"))));
         t.shows("sortWith always EQ keeps order", "[3,1,2]", List.sortWith(fn2((x, y) -> Rt.EQ), ints(3, 1, 2)));
@@ -132,17 +133,17 @@ public final class ListTest {
         java.util.Random rnd = new java.util.Random(42);
         Object big = NIL;
         for (int k = 0; k < 2000; k++) {
-            big = new Cons(i(rnd.nextInt(100)), big);
+            big = Shapes.cons(i(rnd.nextInt(100)), big);
         }
         Object chaos = List.sortWith(fn2((x, y) -> rnd.nextBoolean() ? Rt.LT : Rt.GT), big);
         long[] counts = new long[100];
         int len = 0;
-        for (Object p = chaos; p instanceof Cons cc; p = cc.tail) {
-            counts[(int) l(cc.head)]++;
+        for (Object p = chaos; p instanceof Cons cc; p = cc.tail()) {
+            counts[(int) l(cc.head())]++;
             len++;
         }
-        for (Object p = big; p instanceof Cons cc; p = cc.tail) {
-            counts[(int) l(cc.head)]--;
+        for (Object p = big; p instanceof Cons cc; p = cc.tail()) {
+            counts[(int) l(cc.head())]--;
         }
         boolean perm = len == 2000;
         for (long n : counts) {
@@ -163,13 +164,13 @@ public final class ListTest {
         // Long lists: nothing recurses on the length.
         Object million = range(1, 1_000_000);
         Object rev = List.reverse(million);
-        t.eq("reverse 1e6 head", 1_000_000L, ((Cons) rev).head);
-        t.eq("append 1e6", 1L, ((Cons) List.append(million, ints(0))).head);
-        t.eq("take 1e6", 1L, ((Cons) List.take(999_999, million)).head);
-        t.eq("drop 1e6", 1_000_000L, ((Cons) List.drop(999_999, million)).head);
-        t.eq("sortBy 1e6 descending", 1L, ((Cons) List.sortBy(fn1(x -> x), rev)).head);
-        t.eq("map2 1e6", 2L, ((Cons) List.map2(plus, million, million)).head);
-        t.eq("concat 1e6", 1L, ((Cons) List.concat(list(million, million))).head);
+        t.eq("reverse 1e6 head", 1_000_000L, ((Cons) rev).head());
+        t.eq("append 1e6", 1L, ((Cons) List.append(million, ints(0))).head());
+        t.eq("take 1e6", 1L, ((Cons) List.take(999_999, million)).head());
+        t.eq("drop 1e6", 1_000_000L, ((Cons) List.drop(999_999, million)).head());
+        t.eq("sortBy 1e6 descending", 1L, ((Cons) List.sortBy(fn1(x -> x), rev)).head());
+        t.eq("map2 1e6", 2L, ((Cons) List.map2(plus, million, million)).head());
+        t.eq("concat 1e6", 1L, ((Cons) List.concat(list(million, million))).head());
         t.ok("Empty is the only []", List.take(0, million) == Empty.INSTANCE);
 
         t.done();

@@ -26,6 +26,7 @@ import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Structural;
 import eco.runtime.Tuple2;
 import kernel.support.DynamicFixture;
@@ -54,11 +55,11 @@ public final class JsonAutoTest {
     }
 
     private static boolean isOk(Object r) {
-        return ((Custom) r).tag == 0;
+        return ((Custom) r).tag() == 0;
     }
 
     private static Object payload(Object r) {
-        return ((Custom) r).fields[0];
+        return ((Custom) r).get(0);
     }
 
     /** The error of the {@code Err} result {@code r} as a path and message: {@code .a[1]: Expecting ... | value}. */
@@ -70,18 +71,18 @@ public final class JsonAutoTest {
         Object e = payload(r);
         while (true) {
             Custom c = (Custom) e;
-            switch (c.tag) {
+            switch (c.tag()) {
                 case 0 -> {
-                    sb.append('.').append(Rt.str(c.fields[0]));
-                    e = c.fields[1];
+                    sb.append('.').append(Rt.str(c.get(0)));
+                    e = c.get(1);
                 }
                 case 1 -> {
-                    sb.append('[').append(c.fields[0]).append(']');
-                    e = c.fields[1];
+                    sb.append('[').append(c.get(0)).append(']');
+                    e = c.get(1);
                 }
                 default -> {
-                    return sb.append(": ").append(Rt.str(c.fields[0])).append(" | ")
-                            .append(JsonWriter.write(c.fields[1], 0)).toString();
+                    return sb.append(": ").append(Rt.str(c.get(0))).append(" | ")
+                            .append(JsonWriter.write(c.get(1), 0)).toString();
                 }
             }
         }
@@ -90,7 +91,7 @@ public final class JsonAutoTest {
     private static Object list(Object... xs) {
         Object l = Empty.INSTANCE;
         for (int i = xs.length - 1; i >= 0; i--) {
-            l = new Cons(xs[i], l);
+            l = Shapes.cons(xs[i], l);
         }
         return l;
     }
@@ -98,8 +99,8 @@ public final class JsonAutoTest {
     public static void main(String[] args) {
         DynamicFixture.install();
         KT t = KT.start("JsonAutoTest");
-        Object ab = new Record(new Object[] {1L, "x"});
-        Object rect = new Custom(1, new Object[] {1L, 2L});
+        Object ab = Shapes.record(1L, "x");
+        Object rect = Shapes.custom(1, 1L, 2L);
 
         // The mapping, written (decisions O1-O4).
         t.eq("Int", "5", text(5L, INT));
@@ -108,14 +109,14 @@ public final class JsonAutoTest {
         t.eq("record", "{\"a\":1,\"b\":\"x\"}", text(ab, RECORD_AB));
         t.eq("indented record", "{\n  \"a\": 1,\n  \"b\": \"x\"\n}", JsonWriter.write(enc(ab, RECORD_AB), 2));
         t.eq("Rect", "{\"tag\":\"Rect\",\"contents\":[1,2]}", text(rect, SHAPE));
-        t.eq("Circle", "{\"tag\":\"Circle\",\"contents\":1.5}", text(new Custom(0, new Object[] {1.5}), SHAPE));
+        t.eq("Circle", "{\"tag\":\"Circle\",\"contents\":1.5}", text(Shapes.custom(0, 1.5), SHAPE));
         t.eq("Dot", "{\"tag\":\"Dot\"}", text(NullCons.of(2), SHAPE));
         t.eq("Nothing", "null", text(Empty.INSTANCE, MAYBE_INT));
-        t.eq("Just 5", "5", text(new Custom(0, new Object[] {5L}), MAYBE_INT));
+        t.eq("Just 5", "5", text(Shapes.custom(0, 5L), MAYBE_INT));
         t.eq("Maybe (Maybe Int): Just Nothing", "[null]",
-                text(new Custom(0, new Object[] {Empty.INSTANCE}), MAYBE_MAYBE_INT));
+                text(Shapes.custom(0, Empty.INSTANCE), MAYBE_MAYBE_INT));
         t.eq("Maybe (Maybe Int): Nothing", "[]", text(Empty.INSTANCE, MAYBE_MAYBE_INT));
-        t.eq("tuple", "[4,\"four\"]", text(new Tuple2(4L, "four"), TUPLE_IS));
+        t.eq("tuple", "[4,\"four\"]", text(Shapes.tuple2(4L, "four"), TUPLE_IS));
         t.eq("function: the sentinel", "{\"$eco\":\"Json.Auto cannot encode Int -> String\"}", text("f", FN_INT_STRING));
         t.eq("list of customs", "[{\"tag\":\"Dot\"},{\"tag\":\"Rect\",\"contents\":[1,2]}]",
                 text(list(NullCons.of(2), rect), LIST_SHAPE));
@@ -124,7 +125,7 @@ public final class JsonAutoTest {
 
         // Views: the forms, equality as JSON, the HTML reader.
         Object view = enc(ab, RECORD_AB);
-        t.ok("a record encodes to a view", view instanceof Custom c && c.tag == JsonValue.K_VIEW);
+        t.ok("a record encodes to a view", view instanceof Custom c && c.tag() == JsonValue.K_VIEW);
         t.ok("a scalar encodes to its plain form", JsonValue.classify(enc(5L, INT)) == JsonValue.Kind.INT);
         t.ok("view == parsed text, any member order", Structural.equal(view, parse("{\"b\":\"x\",\"a\":1.0}")));
         t.ok("parsed text == view", Structural.equal(parse("{\"b\":\"x\",\"a\":1}"), view));
@@ -133,7 +134,7 @@ public final class JsonAutoTest {
                 eco.kernel.eco.ValueHash.hash(view));
         t.eq("a list view hashes like its parsed text", eco.kernel.eco.ValueHash.hash(parse("[3,4]")),
                 eco.kernel.eco.ValueHash.hash(enc(list(3L, 4L), LIST_INT)));
-        t.ok("tuple view == list view", Structural.equal(enc(new Tuple2(1L, "a"), TUPLE_IS), parse("[1,\"a\"]")));
+        t.ok("tuple view == list view", Structural.equal(enc(Shapes.tuple2(1L, "a"), TUPLE_IS), parse("[1,\"a\"]")));
         t.ok("expandView gives an object form", JsonValue.classify(JsonValue.expandView(view)) == JsonValue.Kind.OBJECT);
         t.eq("JsonRead joins a view array", "3,4", JsonRead.jsToString(enc(list(3L, 4L), LIST_INT)));
         t.ok("JsonRead sees a record view as an object", JsonRead.kind(view) == JsonRead.Kind.OBJECT);
@@ -145,20 +146,20 @@ public final class JsonAutoTest {
         t.ok("list on a view", Structural.equal(list(3L, 4L), payload(Decoders.run(listInt, enc(list(3L, 4L), LIST_INT)))));
         Object missing = Decoders.run(Decoders.decoder(Decoders.DEC_FIELD, "z", Decoders.decoder0(Decoders.DEC_INT)), view);
         t.ok("a missing field fails showing the view itself", !isOk(missing)
-                && ((Custom) payload(missing)).fields[1] == view);
+                && ((Custom) payload(missing)).get(1) == view);
         t.ok("string on a view fails", !isOk(Decoders.run(Decoders.decoder0(Decoders.DEC_STRING), view)));
 
         // The auto decoder.
         t.same("a view of the same type comes back at once", ab, payload(Decoders.run(JsonAuto.decoder(RECORD_AB), view)));
         Object r = Decoders.runOnString(JsonAuto.decoder(RECORD_AB), "{\"b\":\"y\",\"a\":3}");
-        t.ok("record from text", isOk(r) && Structural.equal(new Record(new Object[] {3L, "y"}), payload(r)));
+        t.ok("record from text", isOk(r) && Structural.equal(Shapes.record(3L, "y"), payload(r)));
         t.ok("Rect from text", Structural.equal(rect,
                 payload(Decoders.runOnString(JsonAuto.decoder(SHAPE), "{\"tag\":\"Rect\",\"contents\":[1,2]}"))));
         t.same("Dot from text", NullCons.of(2), payload(Decoders.runOnString(JsonAuto.decoder(SHAPE), "{\"tag\":\"Dot\"}")));
         t.same("Nothing from null", Empty.INSTANCE, payload(Decoders.runOnString(JsonAuto.decoder(MAYBE_INT), "null")));
-        t.ok("Just Nothing from [null]", Structural.equal(new Custom(0, new Object[] {Empty.INSTANCE}),
+        t.ok("Just Nothing from [null]", Structural.equal(Shapes.custom(0, Empty.INSTANCE),
                 payload(Decoders.runOnString(JsonAuto.decoder(MAYBE_MAYBE_INT), "[null]"))));
-        t.ok("tuple from text", Structural.equal(new Tuple2(1L, "z"),
+        t.ok("tuple from text", Structural.equal(Shapes.tuple2(1L, "z"),
                 payload(Decoders.runOnString(JsonAuto.decoder(TUPLE_IS), "[1,\"z\",true]"))));
         t.ok("Float from null is NaN", Double.isNaN((Double) payload(Decoders.runOnString(JsonAuto.decoder(FLOAT), "null"))));
         t.eq("Int from 3.0", 3L, payload(Decoders.runOnString(JsonAuto.decoder(INT), "3.0")));
@@ -173,7 +174,7 @@ public final class JsonAutoTest {
         t.eq("list element path", "[1]: Expecting an INT | \"x\"",
                 err(Decoders.runOnString(JsonAuto.decoder(LIST_INT), "[1,\"x\"]")));
         Object fn = Decoders.runOnString(JsonAuto.decoder(FN_INT_STRING), "1");
-        t.ok("a function type cannot be decoded", !isOk(fn) && Rt.str(((Custom) payload(fn)).fields[0])
+        t.ok("a function type cannot be decoded", !isOk(fn) && Rt.str(((Custom) payload(fn)).get(0))
                 .equals("Json.Auto cannot decode Int -> String: it contains Int -> String"));
         t.eq("String at 5", ": Expecting a STRING | 5", err(Decoders.runOnString(JsonAuto.decoder(STRING), "5")));
         t.eq("dict of String keys wants an object", ": Expecting an OBJECT | []",

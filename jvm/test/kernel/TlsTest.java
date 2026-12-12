@@ -40,7 +40,7 @@ public final class TlsTest {
 
     private static Task orLog(String label, Object task) {
         return Task.onError(fn1(e -> {
-            log.add(label + ": err " + show(((Tuple2) e).a));
+            log.add(label + ": err " + show(((Tuple2) e).get(0)));
             return Task.succeed(Empty.INSTANCE);
         }), (Task) task);
     }
@@ -99,7 +99,7 @@ public final class TlsTest {
     }
 
     private static long port(Object listenT) {
-        return (Long) ((Tuple3) ((Tuple2) listenT).b).c;
+        return ((Tuple3) ((Tuple2) listenT).get(1)).getLong(2);
     }
 
     public static void main(String[] args) {
@@ -160,22 +160,22 @@ public final class TlsTest {
         EventLoop.reset();
         Streams.resetForTest();
         List<String> got = run(then(listen("http/1.1", "h2"), lt -> {
-            long lid = (Long) ((Tuple2) lt).a;
+            long lid = ((Tuple2) lt).getLong(0);
             long port = port(lt);
-            Task server = then(Socket.accept(lid), sc -> then(Tls.info((Long) ((Tuple3) sc).a), info -> {
-                Object alpn = ((Tuple3) info).b;
-                log.add("server " + show(((Tuple3) info).a) + " "
-                        + (alpn instanceof eco.runtime.Custom c ? "Just " + show(c.fields[0]) : "Nothing"));
-                long r = (Long) ((Tuple2) ((Tuple3) sc).b).a;
+            Task server = then(Socket.accept(lid), sc -> then(Tls.info(((Tuple3) sc).getLong(0)), info -> {
+                Object alpn = ((Tuple3) info).get(1);
+                log.add("server " + show(((Tuple3) info).get(0)) + " "
+                        + (alpn instanceof eco.runtime.Custom c ? "Just " + show(c.get(0)) : "Nothing"));
+                long r = ((Tuple2) ((Tuple3) sc).get(1)).getLong(0);
                 return then(Stream.read(r), v -> {
                     log.add("server got " + new String(ElmBytes.toByteArray(v), StandardCharsets.ISO_8859_1));
-                    return Socket.close((Long) ((Tuple3) sc).a);
+                    return Socket.close(((Tuple3) sc).getLong(0));
                 });
             }));
-            Task client = then(connect(port, "h2", "http/1.1"), cc -> then(Tls.info((Long) ((Tuple3) cc).a),
+            Task client = then(connect(port, "h2", "http/1.1"), cc -> then(Tls.info(((Tuple3) cc).getLong(0)),
                     info -> {
-                        log.add("client cipher named " + !show(((Tuple3) info).c).isEmpty());
-                        long w = (Long) ((Tuple2) ((Tuple3) cc).b).b;
+                        log.add("client cipher named " + !show(((Tuple3) info).get(2)).isEmpty());
+                        long w = ((Tuple2) ((Tuple3) cc).get(1)).getLong(1);
                         return then(Stream.write(ElmBytes.wrap("secret".getBytes(StandardCharsets.ISO_8859_1)), w),
                                 x -> then(EventLoop.spawnTask(orLog("second accept", Socket.accept(lid))),
                                         q -> orLog("no overlap", connect(port, "spdy/3"))));

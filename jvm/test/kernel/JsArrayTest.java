@@ -4,6 +4,7 @@ import static kernel.support.KT.*;
 
 import eco.kernel.elm.JsArray;
 import eco.runtime.Cons;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import java.util.ArrayList;
 import kernel.support.KT;
@@ -49,7 +50,7 @@ public final class JsArrayTest {
         Object r = JsArray.initializeFromList_Int(3, xs);
         t.ok("initializeFromList gives a Tuple2", r instanceof Tuple2);
         t.shows("initializeFromList_Int", "(#[1,2,3],[4,5])", r);
-        t.same("initializeFromList rest is shared", ((Cons) ((Cons) ((Cons) xs).tail).tail).tail, ((Tuple2) r).b);
+        t.same("initializeFromList rest is shared", ((Cons) ((Cons) ((Cons) xs).tail()).tail()).tail(), ((Tuple2) r).get(1));
         t.shows("initializeFromList all", "(#[1,2,3,4,5],<>)", JsArray.initializeFromList_Int_Int(32, xs));
         t.shows("initializeFromList exact", "(#[1,2,3,4,5],<>)", JsArray.initializeFromList_Int_Float(5, xs));
         t.shows("initializeFromList 0", "(#[],[1,2,3,4,5])", JsArray.initializeFromList_Int_Char(0, xs));
@@ -80,7 +81,7 @@ public final class JsArrayTest {
         t.ok("empty stays empty after push", ((Object[]) JsArray.empty()).length == 0);
 
         // foldl / foldr: f element acc
-        Object consF = fn2((x, acc) -> new Cons(x, acc));
+        Object consF = fn2((x, acc) -> Shapes.cons(x, acc));
         t.shows("foldl", "[3,2,1]", JsArray.foldl(consF, NIL, arr(i(1), i(2), i(3))));
         t.shows("foldr", "[1,2,3]", JsArray.foldr(consF, NIL, arr(i(1), i(2), i(3))));
         Object acc = "acc";
@@ -96,7 +97,7 @@ public final class JsArrayTest {
         t.shows("map_Float", "#[2.0f]", JsArray.map_Float(fn1(x -> f((Double) x + 1)), arr(f(1))));
         t.shows("map_Char", "#['b']", JsArray.map_Char(fn1(x -> c(((eco.runtime.ElmChar) x).code + 1)), arr(c('a'))));
         t.shows("map empty", "#[]", JsArray.map(inc, JsArray.empty()));
-        Object pair = fn2((k, x) -> new Tuple2(k, x));
+        Object pair = fn2((k, x) -> Shapes.tuple2(k, x));
         t.shows("indexedMap_Int", "#[(5,\"a\"),(6,\"b\")]", JsArray.indexedMap_Int(pair, 5, arr("a", "b")));
         t.shows("indexedMap boxed offset", "#[(0,\"a\")]", JsArray.indexedMap(pair, i(0), arr("a")));
         t.shows("indexedMap_Int_Int", "#[(1,\"a\")]", JsArray.indexedMap_Int_Int(pair, 1, arr("a")));

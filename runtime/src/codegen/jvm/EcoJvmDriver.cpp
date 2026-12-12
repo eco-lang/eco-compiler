@@ -8,7 +8,11 @@
 #include "EcoJvmDriver.h"
 
 #include "JarWriter.h"
-#include "JvmLowering.h"
+#include "JvmConversion.h"
+#include "dialect/JvmDialect.h"
+#include "dialect/JvmEmitter.h"
+#include "dialect/JvmPeephole.h"
+#include "dialect/JvmStackify.h"
 
 #include "EcoDialect.h"
 #include "EcoOps.h"
@@ -20,13 +24,20 @@
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/Verifier.h"
+#include "mlir/Pass/PassManager.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/FileUtilities.h"
 #include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/ThreadPool.h"
+#include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <chrono>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 namespace eco::jvm {
@@ -54,6 +65,24 @@ Status bundleRuntime(JarWriter &jar, const std::string &runtime_jar) {
     return Status();
 }
 
+// Writes `module` as MLIR text to `path` ("" or "-": stdout).
+Status printModule(mlir::ModuleOp module, const std::string &path) {
+    if (path.empty() || path == "-") {
+        module->print(llvm::outs());
+        llvm::outs() << "\n";
+        return Status();
+    }
+    std::string err;
+    auto out = mlir::openOutputFile(path, &err);
+    if (!out) {
+        return Error{err};
+    }
+    module->print(out->os());
+    out->os() << "\n";
+    out->keep();
+    return Status();
+}
+
 } // namespace
 
 bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
@@ -61,7 +90,11 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         report.errors.push_back(msg);
         return false;
     };
-    if (job.output.empty() && job.classes_dir.empty()) {
+    bool emit_mlir = job.emit == "jvm-mlir" || job.emit == "jvm-stack-mlir";
+    if (!emit_mlir && job.emit != "jar" && job.emit != "classes") {
+        return fail("--emit must be jar, classes, jvm-mlir or jvm-stack-mlir");
+    }
+    if (!emit_mlir && job.output.empty() && job.classes_dir.empty()) {
         return fail("no output: give -o <out.jar> or --classes-dir <dir>");
     }
 
@@ -70,6 +103,7 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
     context.getOrLoadDialect<mlir::func::FuncDialect>();
     context.getOrLoadDialect<mlir::arith::ArithDialect>();
     context.getOrLoadDialect<mlir::scf::SCFDialect>();
+    context.getOrLoadDialect<ir::JvmDialect>();
 
     std::string err;
     auto file = mlir::openInputFile(job.input, &err);
@@ -81,13 +115,16 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
 
     // Parse and verifier diagnostics go to stderr through the default handler, unless the caller
     // collects them (the in-process driver hands them to the Elm Task).
+    // (The per-class workers below may report concurrently.)
     std::vector<std::string> diagnostics;
+    std::mutex diagnostics_mutex;
     std::optional<mlir::ScopedDiagnosticHandler> capture;
     if (job.capture_diagnostics) {
         capture.emplace(&context, [&](mlir::Diagnostic &d) {
             std::string text;
             llvm::raw_string_ostream os(text);
             os << d.getLocation() << ": " << d;
+            std::lock_guard<std::mutex> lock(diagnostics_mutex);
             diagnostics.push_back(os.str());
             return mlir::success();
         });
@@ -101,28 +138,193 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
 
     std::string mc = job.main_class;
     std::replace(mc.begin(), mc.end(), '.', '/');
-    JvmLowerOptions opts;
-    opts.main_class = mc;
-    JvmProgram prog;
-    std::vector<std::string> errors;
-    bool ok = lowerModule(*module, opts, prog, errors);
-    report.warnings = prog.warnings;
-    if (!ok) {
-        report.errors.insert(report.errors.end(), errors.begin(), errors.end());
-        if (report.errors.empty()) {
-            report.errors.push_back("lowering failed");
+
+    // The pipeline (README.md, "Pipeline"): convert-eco-to-jvm (eco input only), then per class
+    // jvm-peephole, jvm-stackify, verification and the emitter. For a jar, each class goes on as soon
+    // as the conversion finishes it: it is taken out of the module and handed to a worker of a
+    // thread pool, which runs the per-class passes, verifies, emits and erases it, so the
+    // whole jvm module never exists at once (only the eco module and the classes in flight).
+    bool eco_input = module->getOps<ir::ClassOp>().empty();
+    if (!eco_input) {
+        for (mlir::Operation &op : module->getBody()->getOperations()) {
+            if (!mlir::isa<ir::ClassOp>(op)) {
+                return fail("a jvm-dialect module holds only jvm.class ops at the top level, not '" +
+                            op.getName().getStringRef().str() + "'");
+            }
         }
+        if (!job.emit_map.empty()) {
+            return fail("--emit-map needs an eco-dialect input");
+        }
+        if (auto main = (*module)->getAttrOfType<mlir::StringAttr>("jvm.main_class")) {
+            mc = main.getValue().str();
+        }
+    }
+    using Clock = std::chrono::steady_clock;
+    auto secs = [](Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); };
+
+    // The per-class passes, on one jvm.class (SSA form in, stack form out).
+    auto classPasses = [&](mlir::OpPassManager &pm) {
+        pm.addPass(ir::createJvmPeepholePass());
+        if (job.emit != "jvm-mlir") {
+            pm.addPass(ir::createJvmStackifyPass());
+        }
+    };
+
+    ConversionResult cr;
+    if (emit_mlir) {
+        // The whole module, printed: no streaming.
+        mlir::PassManager pm(&context);
+        ConvertOptions opts;
+        opts.main_class = mc;
+        if (eco_input) {
+            pm.addPass(createEcoToJvmPass(opts, &cr));
+        }
+        classPasses(pm);
+        mlir::LogicalResult r = pm.run(*module);
+        report.warnings = cr.program.warnings;
+        if (mlir::failed(r)) {
+            report.errors.insert(report.errors.end(), cr.errors.begin(), cr.errors.end());
+            report.errors.insert(report.errors.end(), diagnostics.begin(), diagnostics.end());
+            return fail(eco_input ? "the eco -> jvm conversion failed" : "the jvm pipeline failed");
+        }
+        if (Status s = printModule(*module, job.output); !s) {
+            return fail(s.error().message);
+        }
+        if (!job.emit_map.empty()) {
+            std::vector<u8> bytes(cr.program.symbol_map.begin(), cr.program.symbol_map.end());
+            if (Status s = writeFileAtomically(job.emit_map, bytes); !s) {
+                return fail(s.error().message);
+            }
+        }
+        return true;
+    }
+
+    // One class: its slot in the jar order, its result, and where its time went.
+    struct ClassResult {
+        std::optional<ir::EmittedClass> emitted;
+        std::string error;
+    };
+    std::mutex times_mutex;
+    double t_peep_stack = 0, t_verify = 0, t_emit = 0;
+    // The class tasks run on a pool of their own, not the context's: a task waiting on a nested
+    // parallel loop (the verifier's) may run other tasks of its pool meanwhile, which would nest
+    // whole classes inside each other. Without multithreading each class is processed at hand-off.
+    bool threaded = context.isMultithreadingEnabled();
+    std::optional<llvm::StdThreadPool> class_pool;
+    std::optional<llvm::ThreadPoolTaskGroup> tasks;
+    if (threaded) {
+        class_pool.emplace(llvm::hardware_concurrency());
+        tasks.emplace(*class_pool);
+    }
+    std::deque<ClassResult> slots;     // Stable addresses for the workers.
+    auto processClass = [&](mlir::Operation *op, ClassResult &res) {
+        ir::ClassOp cls = mlir::cast<ir::ClassOp>(op);
+        auto t0 = Clock::now();
+        mlir::PassManager pm(&context, ir::ClassOp::getOperationName());
+        pm.enableVerifier(false);
+        classPasses(pm);
+        bool ok = mlir::succeeded(pm.run(cls));
+        double d_pass = secs(t0);
+        auto t1 = Clock::now();
+        if (ok && mlir::failed(mlir::verify(cls))) {
+            res.error = "class " + cls.getSymName().str() + " does not verify after jvm-stackify";
+            ok = false;
+        }
+        double d_verify = secs(t1);
+        auto t2 = Clock::now();
+        if (ok) {
+            Result<ir::EmittedClass> c = ir::emitClass(cls);
+            if (c) {
+                res.emitted = std::move(*c);
+            } else {
+                res.error = "class " + cls.getSymName().str() + ": " + c.error().message;
+            }
+        } else if (res.error.empty()) {
+            res.error = "class " + cls.getSymName().str() + ": the per-class passes failed";
+        }
+        double d_emit = secs(t2);
+        op->erase();
+        std::lock_guard<std::mutex> lock(times_mutex);
+        t_peep_stack += d_pass;
+        t_verify += d_verify;
+        t_emit += d_emit;
+    };
+    auto handOff = [&](mlir::Operation *op) {
+        op->remove();
+        ClassResult &res = slots.emplace_back();
+        if (threaded) {
+            tasks->async([&processClass, op, &res] { processClass(op, res); });
+        } else {
+            processClass(op, res);
+        }
+    };
+
+    auto t_all = Clock::now();
+    if (eco_input) {
+        mlir::PassManager pm(&context);
+        ConvertOptions opts;
+        opts.main_class = mc;
+        pm.addPass(createEcoToJvmPass(opts, &cr, handOff));
+        mlir::LogicalResult r = pm.run(*module);
+        report.warnings = cr.program.warnings;
+        if (mlir::failed(r)) {
+            if (threaded) {
+                tasks->wait();
+            }
+            report.errors.insert(report.errors.end(), cr.errors.begin(), cr.errors.end());
+            report.errors.insert(report.errors.end(), diagnostics.begin(), diagnostics.end());
+            return fail("the eco -> jvm conversion failed");
+        }
+    } else {
+        std::vector<mlir::Operation *> classes;
+        for (mlir::Operation &op : module->getBody()->getOperations()) {
+            classes.push_back(&op);
+        }
+        for (mlir::Operation *op : classes) {
+            handOff(op);
+        }
+    }
+    double t_convert = secs(t_all);
+    if (threaded) {
+        tasks->wait();
+    }
+    double t_total = secs(t_all);
+
+    std::vector<std::pair<std::string, std::vector<u8>>> classes;
+    struct MethodSize {
+        std::string method;
+        u32 code_length;
+    };
+    std::vector<MethodSize> methods;
+    for (ClassResult &res : slots) {
+        if (!res.error.empty()) {
+            report.errors.push_back(res.error);
+            continue;
+        }
+        for (const ir::EmittedMethod &m : res.emitted->methods) {
+            methods.push_back(MethodSize{res.emitted->name + "." + m.name, m.code_length});
+        }
+        classes.emplace_back(res.emitted->name, std::move(res.emitted->bytes));
+    }
+    if (!report.errors.empty()) {
+        report.errors.insert(report.errors.end(), diagnostics.begin(), diagnostics.end());
         return false;
     }
 
     if (job.method_stats) {
-        std::vector<MethodSize> m = prog.methods;
+        auto f = [](double d) { return std::to_string(d) + " s"; };
+        report.stats.push_back(std::to_string(classes.size()) + " classes, " + std::to_string(methods.size()) +
+                               " methods");
+        report.stats.push_back("wall: " + f(t_total) + " (conversion, with emission overlapping: " + f(t_convert) +
+                               ")");
+        report.stats.push_back("summed over classes on " +
+                               std::to_string(threaded ? class_pool->getMaxConcurrency() : 1) +
+                               " threads: peephole+stackify " + f(t_peep_stack) + ", verify " + f(t_verify) +
+                               ", emit " + f(t_emit));
+        std::vector<MethodSize> m = methods;
         std::stable_sort(m.begin(), m.end(), [](auto &a, auto &b) { return a.code_length > b.code_length; });
-        report.stats.push_back(std::to_string(prog.classes.size()) + " classes, " + std::to_string(prog.methods.size()) +
-                               " functions");
         for (size_t i = 0; i < m.size() && i < 5; ++i) {
-            report.stats.push_back("method " + m[i].method + " (@" + m[i].function +
-                                   "): " + std::to_string(m[i].code_length) + " bytes");
+            report.stats.push_back("method " + m[i].method + ": " + std::to_string(m[i].code_length) + " bytes");
         }
     }
 
@@ -132,7 +334,7 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         jar.setClassPath(job.class_path);
     }
     jar.setManifestAttribute("Enable-Native-Access", "ALL-UNNAMED");
-    for (auto &[name, bytes] : prog.classes) {
+    for (auto &[name, bytes] : classes) {
         if (Status s = jar.addClass(name, bytes); !s) {
             return fail(s.error().message);
         }
@@ -143,7 +345,7 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         }
     }
     if (!job.emit_map.empty()) {
-        std::vector<u8> bytes(prog.symbol_map.begin(), prog.symbol_map.end());
+        std::vector<u8> bytes(cr.program.symbol_map.begin(), cr.program.symbol_map.end());
         if (Status s = writeFileAtomically(job.emit_map, bytes); !s) {
             return fail(s.error().message);
         }
@@ -153,7 +355,11 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
             return fail(s.error().message);
         }
     }
-    if (!job.output.empty()) {
+    if (!job.output.empty() && job.emit == "classes") {
+        if (Status s = jar.writeToDirectory(job.output); !s) {
+            return fail(s.error().message);
+        }
+    } else if (!job.output.empty()) {
         if (Status s = jar.writeFile(job.output); !s) {
             return fail(s.error().message);
         }
