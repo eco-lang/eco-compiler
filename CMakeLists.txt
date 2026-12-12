@@ -639,6 +639,21 @@ if(NOT ECO_STATIC AND NOT WIN32 AND NOT APPLE AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
     endif()
 endif()
 
+# JVM backend's Java side (plans/jvm-backend-00-master.md): the pinned JDK
+# (cmake/EcoJdk.cmake) and the jvm-* targets, none in ALL; the JDK is fetched
+# only when one of them is built. Added before test/ and compiler/ so their
+# CMake sees ECO_JAVA, ECO_JAVAC, ECO_JAR and ECO_JVM_RUNTIME_JAR.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_eco_jvm_default ON)
+else()
+    set(_eco_jvm_default OFF)
+endif()
+option(ECO_JVM_BACKEND "Define the JVM backend's targets (jvm-jdk, jvm-runtime, jvm-selftest)"
+       ${_eco_jvm_default})
+if(ECO_JVM_BACKEND)
+    add_subdirectory(jvm)
+endif()
+
 # Stage D archive-only mode: the test tree (needs rapidcheck) and the
 # compiler (hard-requires node + pnpm at configure time,
 # compiler/CMakeLists.txt) are all gated off — the Debian glibc-runtime

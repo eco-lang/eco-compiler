@@ -1358,7 +1358,10 @@ decides what op a call could become; this decides whether to use it, given the
 configuration and the SSA types of the operands.
 
 `StringLength`, `AppendString`, `AppendList` and `StringOrderCompare` are
-admitted when their configuration flag is on. `ValueEq` also needs both
+admitted when their configuration flag is on. The intrinsics that compile to
+span sequences (`spanIntrinsic`: JsArray's, String's slice, reverse, affixes,
+case, toInt, cons and append, and elm/parser's) also need `spanIntrinsics`.
+`ValueEq` also needs both
 operands to be an `!eco.value` already (`StringEq` needs only that), because the intrinsic path can unbox
 but not box, and an operand may arrive as a value aggregate; so does
 `CompositeCompare`, which has no flag. `ConstructList`
@@ -1390,30 +1393,103 @@ gateIntrinsic ctx intrinsic =
                 )
 
         KernelIntrinsics.Operation operation ->
-            case operation of
-                KernelIntrinsics.StringLength _ ->
-                    admitIf ctx.ecoConfig.stringLengthOp
+            if not ctx.ecoConfig.spanIntrinsics && spanIntrinsic operation then
+                Nothing
 
-                KernelIntrinsics.AppendString _ _ ->
-                    admitIf ctx.ecoConfig.appendSplit
+            else
+                case operation of
+                    KernelIntrinsics.StringLength _ ->
+                        admitIf ctx.ecoConfig.stringLengthOp
 
-                KernelIntrinsics.AppendList _ _ _ ->
-                    admitIf ctx.ecoConfig.appendSplit
+                    KernelIntrinsics.AppendString _ _ ->
+                        admitIf ctx.ecoConfig.appendSplit
 
-                KernelIntrinsics.StringOrderCompare _ _ _ ->
-                    admitIf ctx.ecoConfig.stringOrderIntrinsic
+                    KernelIntrinsics.AppendList _ _ _ ->
+                        admitIf ctx.ecoConfig.appendSplit
 
-                KernelIntrinsics.ValueEq _ ( _, lhsTy ) ( _, rhsTy ) ->
-                    admitIf (ctx.ecoConfig.valueEq && Types.isEcoValueType lhsTy && Types.isEcoValueType rhsTy)
+                    KernelIntrinsics.StringOrderCompare _ _ _ ->
+                        admitIf ctx.ecoConfig.stringOrderIntrinsic
 
-                KernelIntrinsics.StringEq _ ( _, lhsTy ) ( _, rhsTy ) ->
-                    admitIf (Types.isEcoValueType lhsTy && Types.isEcoValueType rhsTy)
+                    KernelIntrinsics.ValueEq _ ( _, lhsTy ) ( _, rhsTy ) ->
+                        admitIf (ctx.ecoConfig.valueEq && Types.isEcoValueType lhsTy && Types.isEcoValueType rhsTy)
 
-                KernelIntrinsics.CompositeCompare _ ( _, lhsTy ) ( _, rhsTy ) ->
-                    admitIf (Types.isEcoValueType lhsTy && Types.isEcoValueType rhsTy)
+                    KernelIntrinsics.StringEq _ ( _, lhsTy ) ( _, rhsTy ) ->
+                        admitIf (Types.isEcoValueType lhsTy && Types.isEcoValueType rhsTy)
 
-                _ ->
-                    Just intrinsic
+                    KernelIntrinsics.CompositeCompare _ ( _, lhsTy ) ( _, rhsTy ) ->
+                        admitIf (Types.isEcoValueType lhsTy && Types.isEcoValueType rhsTy)
+
+                    _ ->
+                        Just intrinsic
+
+
+{-| Whether `operation` compiles to a span sequence (`Compiler.GenerateMlir.ArraySpan`,
+`StringSpan`, `ParserSpan`), and so is admitted only under `spanIntrinsics`.
+`StringLength`, a single `eco.span.length` of a String, is left to
+`stringLengthOp`.
+-}
+spanIntrinsic : KernelIntrinsics.Operation a -> Bool
+spanIntrinsic operation =
+    case operation of
+        KernelIntrinsics.ArrayGet _ _ _ ->
+            True
+
+        KernelIntrinsics.ArraySet _ _ _ _ ->
+            True
+
+        KernelIntrinsics.ArrayLength _ ->
+            True
+
+        KernelIntrinsics.ArraySingleton _ _ ->
+            True
+
+        KernelIntrinsics.ArrayPush _ _ _ ->
+            True
+
+        KernelIntrinsics.ArraySlice _ _ _ _ ->
+            True
+
+        KernelIntrinsics.ArrayAppendN _ _ _ _ ->
+            True
+
+        KernelIntrinsics.StringSlice _ _ _ ->
+            True
+
+        KernelIntrinsics.StringReverse _ ->
+            True
+
+        KernelIntrinsics.StringAffix _ _ _ ->
+            True
+
+        KernelIntrinsics.StringCase _ _ ->
+            True
+
+        KernelIntrinsics.StringToInt _ ->
+            True
+
+        KernelIntrinsics.StringCons _ _ ->
+            True
+
+        KernelIntrinsics.AppendString _ _ ->
+            True
+
+        KernelIntrinsics.ParserIsAsciiCode _ _ _ ->
+            True
+
+        KernelIntrinsics.ParserChompBase10 _ _ ->
+            True
+
+        KernelIntrinsics.ParserConsumeBase _ _ _ ->
+            True
+
+        KernelIntrinsics.ParserConsumeBase16 _ _ ->
+            True
+
+        KernelIntrinsics.ParserIsSubString _ _ _ _ _ ->
+            True
+
+        _ ->
+            False
 
 
 {-| The kernel home whose intrinsics a call of an elm/core global of module
@@ -8589,7 +8665,8 @@ its captures are projected out of the closure here, once; without one the
 expansion applies the closure. `elem_kind` and `result_kind` are the slot kinds
 of the element read and of the callback's result, those of their ABI types.
 
-Nothing is emitted while `arrayTemplates` is off, or when the callback's type
+Nothing is emitted for JsArray while `arrayTemplates` is off, for String and
+elm/parser while `spanIntrinsics` is off, or when the callback's type
 does not take the kernel's number of arguments in its stages.
 -}
 generateArrayTemplate : Ctx.Context -> List MlirOp -> String -> String -> List Mono.MonoExpr -> List ( String, MlirType ) -> Mono.MonoType -> Mono.CallInfo -> Maybe ExprResult
@@ -8664,7 +8741,7 @@ generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInf
                     _ ->
                         Nothing
 
-            else if home == "String" then
+            else if home == "String" && ctx.ecoConfig.spanIntrinsics then
                 case ( name, pairs ) of
                     ( "foldl", [ cb, acc, str ] ) ->
                         string "eco.string.foldl" cb [ accOf acc, ( str, Nothing ) ] 2 FromCallback
@@ -8718,7 +8795,7 @@ generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInf
                     _ ->
                         Nothing
 
-            else if home == "Parser" then
+            else if home == "Parser" && ctx.ecoConfig.spanIntrinsics then
                 case ( name, pairs ) of
                     ( "isSubChar", [ cb, offset, str ] ) ->
                         string "eco.parser.is_sub_char" cb [ ( offset, Just Mono.MInt ), ( str, Nothing ) ] 1 RawInt

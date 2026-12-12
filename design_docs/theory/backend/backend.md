@@ -27,6 +27,8 @@ The lowering passes run in a fixed order, and each sits where one fact first bec
 
 The native drivers turn the lowered module into something that runs. An in-process JIT serves the tests and the developer tools. The AOT pipeline partitions the module in MLIR, emits objects in parallel and links them into a self-contained binary. An embedding layer exposes a compiled program as a library to C and Node hosts. One lowering pipeline sits under all of them, and they differ only in what happens after it. See [native-drivers.md](native-drivers.md).
 
+A second target reads the same dialect. The JVM backend, a standalone tool `eco-jvmc` beside this pipeline, lowers an eco-dialect module compiled under a JVM configuration profile directly to Java class files and runs it on a Java runtime and a Java port of the elm/core kernels. It shares the dialect and its verifier with the native back end and nothing after them. See [jvm-backend.md](jvm-backend.md).
+
 ## The path of one module
 
 The compiler writes the module as MLIR bytecode to a temporary file and calls the backend, which is compiled into the same `eco` executable. Before lowering starts, the front end's heap is released, since it would otherwise stay resident through all of the LLVM work. The backend loads the module with the eco dialect and the byte-sequence dialect registered, and runs the verifier.
@@ -136,7 +138,7 @@ A change fits when it carries out a decision the compiler made rather than makin
 
 ## References
 
-Parent: [eco.md](../../../THEORY.md). Children: [eco-dialect.md](eco-dialect.md), [lowering-passes.md](lowering-passes.md), [native-drivers.md](native-drivers.md).
+Parent: [eco.md](../../../THEORY.md). Children: [eco-dialect.md](eco-dialect.md), [lowering-passes.md](lowering-passes.md), [native-drivers.md](native-drivers.md), [jvm-backend.md](jvm-backend.md).
 
 Code:
 

@@ -41,6 +41,8 @@ capable.
 - [Build targets](docs/build-targets.md) — reference for every CMake target.
 - [Options and flags](docs/options.md) — every CLI flag, environment variable,
   `eco-config.json` key, heap/GC setting and CMake option, with defaults.
+- [JVM backend](docs/jvm-backend.md) — running elm/core programs on a JVM with
+  `eco-jvmc`: building, compiling one program by hand, and the `jvm-e2e` gate.
 
 ## Getting Started
 

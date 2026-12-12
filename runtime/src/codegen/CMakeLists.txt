@@ -611,6 +611,11 @@ else()
     target_link_libraries(obj.EcoRunner PRIVATE CURL::libcurl)
 endif()
 
+# JVM backend, C++ side (plans/jvm-backend-00-master.md): class-file writer, later eco-jvmc.
+if(ECO_JVM_BACKEND)
+    add_subdirectory(jvm)
+endif()
+
 endif() # NOT ECO_GLIBC_OUTPUT_RUNTIME — MLIR dialects/passes/tools half
 
 #------------------------------------------------------------------------------

@@ -1,0 +1,78 @@
+symbol	programs	signatures	n_signatures	decl_attributes
+Elm_Kernel_Char_toLocaleLower	1	(i32) -> i32 (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_Char_toLocaleUpper	1	(i32) -> i32 (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_Char_toLower	2	(i32) -> i32 (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_Char_toUpper	6	(i32) -> i32 (6)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_Debug_toString_typed	9	(!eco.value, i64) -> !eco.value (9)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_Debug_toString_typed_Char	2	(i32, i64) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_Debug_toString_typed_Float	4	(f64, i64) -> !eco.value (4)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_Debug_toString_typed_Int	5	(i64, i64) -> !eco.value (5)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_Debug_todo	3	(!eco.value) -> !eco.value (3)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_Debug_todo_Float	1	(!eco.value) -> f64 (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_Debug_todo_Int	1	(!eco.value) -> i64 (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_appendN_Int	6	(i64, !eco.value, !eco.value) -> !eco.value (6)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_empty	51	() -> !eco.value (51)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_foldl	16	(!eco.value, !eco.value, !eco.value) -> !eco.value (16)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_foldr	41	(!eco.value, !eco.value, !eco.value) -> !eco.value (41)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_indexedMap_Int	2	(!eco.value, i64, !eco.value) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_indexedMap_Int_Float	1	(!eco.value, i64, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_indexedMap_Int_Int	2	(!eco.value, i64, !eco.value) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_initializeFromList_Int	51	(i64, !eco.value) -> !eco.value (51)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_initializeFromList_Int_Char	13	(i64, !eco.value) -> !eco.value (13)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_initializeFromList_Int_Float	18	(i64, !eco.value) -> !eco.value (18)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_initializeFromList_Int_Int	15	(i64, !eco.value) -> !eco.value (15)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_initialize_Int	2	(i64, i64, !eco.value) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_initialize_Int_Char	3	(i64, i64, !eco.value) -> !eco.value (3)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_initialize_Int_Float	2	(i64, i64, !eco.value) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_initialize_Int_Int	7	(i64, i64, !eco.value) -> !eco.value (7)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_length	51	(!eco.value) -> i64 (51)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_map	8	(!eco.value, !eco.value) -> !eco.value (8)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_map_Char	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_map_Float	3	(!eco.value, !eco.value) -> !eco.value (3)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_map_Int	5	(!eco.value, !eco.value) -> !eco.value (5)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_push	9	(!eco.value, !eco.value) -> !eco.value (9)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_push_Char	2	(i32, !eco.value) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_push_Float	1	(f64, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_push_Int	4	(i64, !eco.value) -> !eco.value (4)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_singleton	9	(!eco.value) -> !eco.value (9)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_slice_Int	6	(i64, i64, !eco.value) -> !eco.value (6)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_unsafeGet_Int	19	(i64, !eco.value) -> !eco.value (19)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_unsafeSet	14	(i64, !eco.value, !eco.value) -> !eco.value (14)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_unsafeSet_Char	3	(i64, i32, !eco.value) -> !eco.value (3)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_unsafeSet_Float	1	(i64, f64, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_JsArray_unsafeSet_Int	3	(i64, i64, !eco.value) -> !eco.value (3)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_List_fromArray	7	(!eco.value) -> !eco.value (7)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_List_map2	1	(!eco.value, !eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_List_map3	1	(!eco.value, !eco.value, !eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_List_sortBy	27	(!eco.value, !eco.value) -> !eco.value (27)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_List_toArray	35	(!eco.value) -> !eco.value (35)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_all	2	(!eco.value, !eco.value) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_any	2	(!eco.value, !eco.value) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_append	2	(!eco.value, !eco.value) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_cons	30	(i32, !eco.value) -> !eco.value (30)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_contains	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_endsWith	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_filter	4	(!eco.value, !eco.value) -> !eco.value (4)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_foldl	5	(!eco.value, !eco.value, !eco.value) -> !eco.value (5)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_foldr	13	(!eco.value, !eco.value, !eco.value) -> !eco.value (13)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_fromList	12	(!eco.value) -> !eco.value (12)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_indexes	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_join	35	(!eco.value, !eco.value) -> !eco.value (35)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_lines	3	(!eco.value) -> !eco.value (3)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_map	6	(!eco.value, !eco.value) -> !eco.value (6)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_reverse	10	(!eco.value) -> !eco.value (10)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_slice	23	(i64, i64, !eco.value) -> !eco.value (23)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_split	7	(!eco.value, !eco.value) -> !eco.value (7)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_startsWith	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_toFloat	2	(!eco.value) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_toInt	1	(!eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_toLower	4	(!eco.value) -> !eco.value (4)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_toUpper	4	(!eco.value) -> !eco.value (4)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_trim	2	(!eco.value) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_trimLeft	2	(!eco.value) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_trimRight	2	(!eco.value) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_uncons	17	(!eco.value) -> !eco.value (17)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_String_words	2	(!eco.value) -> !eco.value (2)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_Utils_append	128	(!eco.value, !eco.value) -> !eco.value (128)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_Utils_equal	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel
+Elm_Kernel_VirtualDom_text	961	(!eco.value) -> !eco.value (961)	1	eco.logical_param_types eco.logical_result_types is_kernel

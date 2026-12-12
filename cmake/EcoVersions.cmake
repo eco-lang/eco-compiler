@@ -1,7 +1,13 @@
 # Reads deps/versions.env, the one file eco's pinned versions are written in, into ECO_PIN_<KEY>
 # variables (ECO_PIN_LLVM_COMMIT, ECO_PIN_MAX_VERSION, ECO_PIN_UV_VERSION, ...), and makes CMake
 # reconfigure when it, or MAX's lock, changes. See scripts/deps.sh and plans/llvm-24-upgrade.md §1.
-include_guard(GLOBAL)
+# The JDK pins (ECO_PIN_JDK_FEATURE, ECO_PIN_JDK_VERSION, ECO_PIN_JDK_SHA256_<OS>_<ARCH>) are not
+# required here: only the JVM backend reads them, and cmake/EcoJdk.cmake checks them itself.
+# Guarded per directory, not globally: the ECO_PIN_ variables are directory-scoped, so every
+# directory that includes this file (runtime/src/codegen via EcoLlvmPin.cmake, jvm/ via
+# EcoJdk.cmake, ...) must read the file itself; a GLOBAL guard would leave all but the first
+# without them.
+include_guard(DIRECTORY)
 
 set(_eco_versions_file "${CMAKE_SOURCE_DIR}/deps/versions.env")
 if(NOT EXISTS "${_eco_versions_file}")

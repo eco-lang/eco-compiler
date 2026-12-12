@@ -1,0 +1,310 @@
+package eco.kernel.platform;
+
+import eco.runtime.Closure;
+import eco.runtime.Cons;
+import eco.runtime.Custom;
+import eco.runtime.Empty;
+import eco.runtime.Record;
+import eco.runtime.Tuple2;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * The platform runtime: effect bags, the manager table, effect dispatch and {@code Platform.worker}
+ * start-up (runtime/src/platform/PlatformRuntime.cpp; scheduler-and-services.md "Effect managers").
+ *
+ * <p>Effect bags are the native Customs ({@code FxBagTag}, HeapHelpers.hpp): {@code Fx_Leaf home value}
+ * (constructor 0), {@code Fx_Node [bags]} (1) and {@code Fx_Map tagger bag} (2).
+ *
+ * <p>Dispatch is synchronous and complete, as natively (LIVE_004): batches queue and are handled one
+ * at a time; gathering hands every leaf to its manager with the taggers applied; then every
+ * manager's {@code onEffects} runs, even with empty lists, its task is spawned, the whole run queue
+ * is drained, and the manager's new state is read back.
+ */
+public final class Effects {
+    private Effects() {}
+
+    /** Constructor of an effect-bag leaf, node and map (FxBagTag). */
+    public static final int FX_LEAF = 0;
+    public static final int FX_NODE = 1;
+    public static final int FX_MAP = 2;
+
+    /** A registered manager and its runtime state. */
+    private static final class Entry {
+        final Manager manager;
+        Router router;
+        Object state = Empty.INSTANCE;
+
+        Entry(Manager manager) {
+            this.manager = manager;
+        }
+    }
+
+    private static final Map<String, Entry> managers = new LinkedHashMap<>();
+    private static final ArrayDeque<Object[]> effectsQueue = new ArrayDeque<>();
+    private static boolean effectsActive;
+    private static Object model = Empty.INSTANCE;
+
+    /** Forgets every manager, queued batch and the model (self-tests). */
+    public static void reset() {
+        managers.clear();
+        effectsQueue.clear();
+        effectsActive = false;
+        model = Empty.INSTANCE;
+    }
+
+    /** {@code PlatformRuntime::registerManager}: a later registration of the same home replaces it. */
+    public static void registerManager(String home, Manager manager) {
+        managers.put(home, new Entry(manager));
+    }
+
+    /** Registers the elm/core managers if they are not yet ({@code eco_register_all_effect_managers}, Task only). */
+    public static void registerCoreManagers() {
+        if (!managers.containsKey(TaskManager.HOME)) {
+            registerManager(TaskManager.HOME, new TaskManager());
+        }
+    }
+
+    // --- Bags --------------------------------------------------------------------------------------
+
+    /** {@code Platform.batch}. */
+    public static Object batch(Object bags) {
+        return new Custom(FX_NODE, new Object[] {bags});
+    }
+
+    /** {@code Platform.map}. */
+    public static Object map(Object tagger, Object bag) {
+        return new Custom(FX_MAP, new Object[] {tagger, bag});
+    }
+
+    /** {@code Platform.leaf}. */
+    public static Object leaf(Object home, Object value) {
+        return new Custom(FX_LEAF, new Object[] {home, value});
+    }
+
+    // --- Worker ------------------------------------------------------------------------------------
+
+    /**
+     * {@code PlatformRuntime::initWorker}: makes the flags, calls {@code init}, sets up every manager,
+     * dispatches the initial effects, then runs the event loop until the program is quiescent.
+     * {@code impl} is the record {@code { init, subscriptions, update }} in canonical slot order
+     * (fields by name, all boxed): 0 init, 1 subscriptions, 2 update. Returns {@code {}} (Empty).
+     */
+    public static Object initWorker(Object impl) {
+        registerCoreManagers();
+        Object[] f = ((Record) impl).fields;
+        Object init = f[0];
+        Object subscriptions = f[1];
+        Object update = f[2];
+
+        Object flags = Flags.make();
+        Tuple2 initPair = (Tuple2) Closure.apply1(init, flags);
+        model = initPair.a;
+        Object cmd0 = initPair.b;
+
+        // workerSendToAppEvaluator: update, store the model, subscriptions, queue the effects.
+        java.util.function.Consumer<Object> sendToApp = msg -> {
+            Tuple2 pair = (Tuple2) Closure.apply2(update, msg, model);
+            model = pair.a;
+            Object newCmd = pair.b;
+            Object newSubs = Closure.apply1(subscriptions, model);
+            enqueueEffects(newCmd, newSubs);
+        };
+
+        setupEffects(sendToApp);
+
+        Object subs0 = Closure.apply1(subscriptions, model);
+        enqueueEffects(cmd0, subs0);
+
+        EventLoop.runEventLoop();
+        return Empty.INSTANCE;
+    }
+
+    /** The current model (tests). */
+    public static Object model() {
+        return model;
+    }
+
+    /**
+     * {@code PlatformRuntime::setupEffects}: for each manager, in registration order, spawns its
+     * self-process (a Receive), builds its router, runs its {@code init} task in a process of its own,
+     * drains, and keeps the state it succeeded with.
+     */
+    static void setupEffects(java.util.function.Consumer<Object> sendToApp) {
+        for (Map.Entry<String, Entry> me : managers.entrySet()) {
+            String home = me.getKey();
+            Entry entry = me.getValue();
+            Manager m = entry.manager;
+            ElmProcess self = EventLoop.rawSpawn(Task.receive(Closure.ofFn1(msg -> Task.succeed(Empty.INSTANCE))));
+            entry.router = new Router(sendToApp, self);
+            EventLoop.registerSelfProcess(self, msg -> handleSelfMsg(home, msg));
+            Task initTask = m.init();
+            entry.state = Empty.INSTANCE;
+            if (initTask != null) {
+                ElmProcess p = EventLoop.rawSpawn(initTask);
+                EventLoop.drain();
+                if (!p.isLive() && p.root() != null && p.root().ctor == Task.SUCCEED) {
+                    entry.state = p.root().value;
+                }
+            }
+        }
+    }
+
+    /** {@code PlatformRuntime::enqueueEffects}: queues a batch; dispatches queued batches unless a dispatch is already running. */
+    public static void enqueueEffects(Object cmdBag, Object subBag) {
+        effectsQueue.addLast(new Object[] {cmdBag, subBag});
+        if (effectsActive) {
+            return;
+        }
+        effectsActive = true;
+        try {
+            Object[] batch;
+            while ((batch = effectsQueue.pollFirst()) != null) {
+                dispatchEffects(batch[0], batch[1]);
+            }
+        } finally {
+            effectsActive = false;
+        }
+    }
+
+    private static final class Gathered {
+        final List<Object> cmds = new ArrayList<>();
+        final List<Object> subs = new ArrayList<>();
+    }
+
+    /** {@code PlatformRuntime::dispatchEffects}. */
+    private static void dispatchEffects(Object cmdBag, Object subBag) {
+        if (managers.isEmpty()) {
+            return;
+        }
+        Map<String, Gathered> scratch = new LinkedHashMap<>();
+        for (String home : managers.keySet()) {
+            scratch.put(home, new Gathered());
+        }
+        gatherEffects(true, cmdBag, scratch);
+        gatherEffects(false, subBag, scratch);
+
+        for (Map.Entry<String, Gathered> ge : scratch.entrySet()) {
+            Entry entry = managers.get(ge.getKey());
+            if (entry == null) {
+                continue;
+            }
+            Gathered g = ge.getValue();
+            Task t = entry.manager.onEffects(entry.router, g.cmds, g.subs, entry.state);
+            ElmProcess p = EventLoop.rawSpawn(t);
+            EventLoop.drain();
+            if (!p.isLive() && p.root() != null && p.root().ctor == Task.SUCCEED) {
+                entry.state = p.root().value;
+            }
+        }
+    }
+
+    private record Pending(Object bag, Object taggers) {}
+
+    /**
+     * {@code PlatformRuntime::gatherEffects}: walks {@code bag} with an explicit worklist (no
+     * recursion per nesting level), visiting leaves in order; an {@code Fx_Map} conses its tagger on
+     * the taggers list, so the list holds the innermost tagger first. A leaf whose home has no manager
+     * is dropped.
+     */
+    private static void gatherEffects(boolean isCmd, Object bag, Map<String, Gathered> scratch) {
+        ArrayDeque<Pending> stack = new ArrayDeque<>();
+        stack.push(new Pending(bag, Empty.INSTANCE));
+        while (!stack.isEmpty()) {
+            Pending item = stack.pop();
+            if (!(item.bag() instanceof Custom node)) {
+                continue;
+            }
+            Object taggers = item.taggers();
+            switch (node.tag) {
+                case FX_LEAF -> {
+                    String home = node.fields[0] instanceof String s ? s : "";
+                    Gathered g = scratch.get(home);
+                    if (g == null) {
+                        continue;
+                    }
+                    Object value = node.fields[1];
+                    Object effect;
+                    if (taggers == Empty.INSTANCE) {
+                        effect = value;
+                    } else {
+                        Manager m = managers.get(home).manager;
+                        boolean hasMap = isCmd ? m.hasCmdMap() : m.hasSubMap();
+                        if (!hasMap) {
+                            effect = applyTaggers(taggers, value);
+                        } else {
+                            Object applyFn = applyTaggersClosure(taggers);
+                            effect = isCmd ? m.cmdMap(applyFn, value) : m.subMap(applyFn, value);
+                        }
+                    }
+                    (isCmd ? g.cmds : g.subs).add(effect);
+                }
+                case FX_NODE -> {
+                    ArrayList<Object> children = new ArrayList<>();
+                    for (Object l = node.fields[0]; l instanceof Cons c; l = c.tail) {
+                        children.add(c.head);
+                    }
+                    for (int i = children.size() - 1; i >= 0; i--) {
+                        stack.push(new Pending(children.get(i), taggers));
+                    }
+                }
+                case FX_MAP -> stack.push(new Pending(node.fields[1], new Cons(node.fields[0], taggers)));
+                default -> {
+                    // Not a bag: ignored, as natively.
+                }
+            }
+        }
+    }
+
+    /** {@code PlatformRuntime::applyTaggers}: applies the taggers, innermost first. */
+    static Object applyTaggers(Object taggers, Object value) {
+        Object result = value;
+        for (Object l = taggers; l instanceof Cons c; l = c.tail) {
+            result = Closure.apply1(c.head, result);
+        }
+        return result;
+    }
+
+    private static Object applyTaggersClosure(Object taggers) {
+        return Closure.ofFn1(v -> applyTaggers(taggers, v));
+    }
+
+    // --- Routing -----------------------------------------------------------------------------------
+
+    /** {@code PlatformRuntime::sendToApp}. */
+    public static void sendToApp(Object router, Object msg) {
+        ((Router) router).sendToApp.accept(msg);
+    }
+
+    /** {@code PlatformRuntime::sendToSelf}: puts {@code msg} in the manager's self-process mailbox; succeeds with (). */
+    public static Task sendToSelf(Object router, Object msg) {
+        ElmProcess self = ((Router) router).self;
+        if (self.isLive()) {
+            EventLoop.rawSend(self, msg);
+        }
+        return Task.succeed(Empty.INSTANCE);
+    }
+
+    /** {@code PlatformRuntime::handleSelfMsg}: runs {@code onSelfMsg}, drains, and stores a changed state. */
+    private static void handleSelfMsg(String home, Object msg) {
+        Entry entry = managers.get(home);
+        if (entry == null) {
+            return;
+        }
+        Object state = entry.state;
+        Task t = entry.manager.onSelfMsg(entry.router, msg, state);
+        ElmProcess p = EventLoop.rawSpawn(t);
+        EventLoop.drain();
+        if (!p.isLive() && p.root() != null && p.root().ctor == Task.SUCCEED) {
+            Object newState = p.root().value;
+            // Only a changed state is written back: a sendToApp inside onSelfMsg may already have
+            // updated the state through a nested dispatch.
+            if (newState != state) {
+                entry.state = newState;
+            }
+        }
+    }
+}

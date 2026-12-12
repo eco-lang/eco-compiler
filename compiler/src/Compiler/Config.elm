@@ -90,6 +90,20 @@ Elm (`map`, `indexedMap`, `initialize`, `foldl`, `foldr`) as that kernel's
 callback op (`eco.array.map`, ...), which compiled code expands into a loop over
 the array instead of calling the kernel (plans/eco-span-03-jsarray.md).
 
+`spanIntrinsics` lets the kernel calls that compile to span sequences
+(`eco.span.*` with `eco.string.shape`, `width`, `utf8_enabled`, `rest_view`
+and `reverse`) be compiled that way: JsArray's `unsafeGet`, `unsafeSet`,
+`length`, `singleton`, `push`, `slice` and `appendN` (plans/eco-span-03-jsarray.md),
+String's `slice`, `reverse`, `startsWith`, `endsWith`, `toUpper`, `toLower`,
+`toInt`, `cons` and `++` (plans/eco-span-04-string.md, plans/eco-span-06), and
+elm/parser's span intrinsics; and it lets String's `foldl`, `foldr`, `any`, `all`,
+`map` and `filter` and elm/parser's `isSubChar` be emitted as their span
+template ops (`eco.string.foldl`, ...). Off, each stays an ordinary kernel call,
+for a back end without spans (plans/jvm-backend-02-profile-and-corpus.md).
+`String.length` is not affected: its op, `eco.span.length` of a String, is
+governed by `stringLengthOp`. On in `default`; it has the token `span=0` only
+when off, so the default's `hash` is unchanged.
+
 `stringTinySliceLimit` is the length, in UTF-16 units, up to which a compiled
 `String.slice` (plans/eco-span-04-string.md) copies its range rather than sharing
 it (D4); the runtime's `string_tiny_slice_limit` has the same default and
@@ -132,6 +146,7 @@ type alias EcoConfig =
     , stringOrderIntrinsic : Bool
     , valueEq : Bool
     , arrayTemplates : Bool
+    , spanIntrinsics : Bool
     , stringTinySliceLimit : Int
     , hashIntrinsic : Bool
     , hashedSpine : Bool
@@ -733,6 +748,7 @@ default =
     , stringOrderIntrinsic = True
     , valueEq = True
     , arrayTemplates = True
+    , spanIntrinsics = True
     , stringTinySliceLimit = 128
     , hashIntrinsic = True
     , hashedSpine = True
@@ -879,6 +895,7 @@ decoderWith base =
         |> D.apply (D.optionalField "stringOrderIntrinsic" D.bool base.stringOrderIntrinsic)
         |> D.apply (D.optionalField "valueEq" D.bool base.valueEq)
         |> D.apply (D.optionalField "arrayTemplates" D.bool base.arrayTemplates)
+        |> D.apply (D.optionalField "spanIntrinsics" D.bool base.spanIntrinsics)
         |> D.apply (D.optionalField "stringTinySliceLimit" D.int base.stringTinySliceLimit)
         |> D.apply (D.optionalField "hashIntrinsic" D.bool base.hashIntrinsic)
         |> D.apply (D.optionalField "hashedSpine" D.bool base.hashedSpine)
@@ -1677,6 +1694,12 @@ hash cfg =
 
                 else
                     []
+               )
+            ++ (if cfg.spanIntrinsics then
+                    []
+
+                else
+                    [ "span=0" ]
                )
             ++ [ "strtiny=" ++ String.fromInt cfg.stringTinySliceLimit ]
             ++ (if cfg.hashIntrinsic then

@@ -1,0 +1,406 @@
+op	shape	occurrences
+arith.addi	(i32, i32) -> (i32)	20
+arith.andi	(i1, i1) -> (i1)	60
+arith.cmpf	(f64, f64) -> (i1)	96
+arith.cmpi	(i32, i32) -> (i1)	1664
+arith.cmpi	(i64, i64) -> (i1)	113
+arith.constant	() -> (i64)	3101
+arith.constant	() -> (i32)	2120
+arith.constant	() -> (i1)	1082
+arith.constant	() -> (f64)	544
+arith.extui	(i1) -> (i64)	132
+arith.ori	(i1, i1) -> (i1)	32
+arith.select	(i1, i32, i32) -> (i32)	105
+arith.select	(i1, i64, i64) -> (i64)	14
+arith.subi	(i32, i32) -> (i32)	190
+arith.subi	(i64, i64) -> (i64)	66
+arith.xori	(i1, i1) -> (i1)	232
+eco.bool.not	(i1) -> (i1)	35
+eco.bool.xor	(i1, i1) -> (i1)	2
+eco.box	(i1) -> (!eco.value)	255
+eco.box	(i64) -> (!eco.value)	49
+eco.box	(f64) -> (!eco.value)	9
+eco.call	(!eco.value) -> (!eco.value)	1194
+eco.call	(!eco.value, !eco.value) -> (!eco.value)	1125
+eco.call	() -> (!eco.value)	890
+eco.call	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	364
+eco.call	(i64) -> (!eco.value)	237
+eco.call	(!eco.value, i64) -> (!eco.value)	184
+eco.call	(i64, !eco.value) -> (!eco.value)	170
+eco.call	(!eco.value, !eco.value, i64, !eco.value) -> (!eco.value)	156
+eco.call	(!eco.value) -> (i64)	135
+eco.call	(i64, i64, !eco.value) -> (!eco.value)	129
+eco.call	(i32) -> (i32)	109
+eco.call	(i64, !eco.value, !eco.value) -> (!eco.value)	83
+eco.call	(i64, i64) -> (!eco.value)	82
+eco.call	(!eco.value, i64, !eco.value) -> (i64)	61
+eco.call	(i32) -> (!eco.value)	54
+eco.call	(f64) -> (!eco.value)	41
+eco.call	(i32, !eco.value) -> (!eco.value)	32
+eco.call	(!eco.value, i64, !eco.value) -> (!eco.value)	29
+eco.call	(!eco.value, !eco.value, i64, !eco.value, !eco.value) -> (!eco.value)	26
+eco.call	(f64, i64) -> (!eco.value)	21
+eco.call	(!eco.value, f64, !eco.value) -> (f64)	18
+eco.call	(!eco.value, !eco.value, i64) -> (!eco.value)	17
+eco.call	(!eco.value, i64, i64, !eco.value, !eco.value) -> (!eco.value)	16
+eco.call	(i64, !eco.value) -> (i64)	15
+eco.call	(!eco.value, i64, !eco.value, !eco.value, !eco.value) -> (!eco.value)	14
+eco.call	(i64, i64, !eco.value, !eco.value) -> (!eco.value)	10
+eco.call	(i32, !eco.value, !eco.value) -> (!eco.value)	8
+eco.call	(!eco.value, !eco.value) -> (i64)	7
+eco.call	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	6
+eco.call	(!eco.value, i64, i64) -> (i64)	5
+eco.call	(i64, i64) -> (i64)	5
+eco.call	(!eco.value, i64, i64, !eco.value) -> (i64)	5
+eco.call	(!eco.value, i64) -> (i64)	5
+eco.call	(!eco.value, i32, !eco.value, !eco.value, !eco.value) -> (!eco.value)	4
+eco.call	(f64, f64) -> (!eco.value)	4
+eco.call	(i32, i64, !eco.value) -> (!eco.value)	4
+eco.call	(!eco.value, !eco.value, !eco.value, !eco.value, i64, !eco.value, !eco.value) -> (!eco.value)	3
+eco.call	(i32, i64) -> (!eco.value)	3
+eco.call	(i32) -> (i64)	3
+eco.call	(!eco.value, f64) -> (!eco.value)	2
+eco.call	(i64, i64, i64) -> (i64)	2
+eco.call	(!eco.value, !eco.value, i64) -> (i64)	2
+eco.call	(!eco.value, i32, i64, !eco.value, !eco.value) -> (!eco.value)	2
+eco.call	(!eco.value, i32) -> (!eco.value)	2
+eco.call	(i64, i64, !eco.value) -> (i64)	1
+eco.call	(i64, i64, !eco.value) -> (i32)	1
+eco.call	(!eco.value, f64, i64, !eco.value) -> (f64)	1
+eco.call	(!eco.value, !eco.value, f64) -> (f64)	1
+eco.call	(i64, i32, !eco.value) -> (!eco.value)	1
+eco.case	(i1) -> (!eco.value)	1594
+eco.case	(i1) -> (i64)	93
+eco.case	(i1) -> (!eco.value, !eco.value, i1, !eco.value)	63
+eco.case	(i1) -> (i64, !eco.value, i1, i64)	28
+eco.case	(!eco.value) -> (!eco.value)	27
+eco.case	(i1) -> (!eco.value, i64, i1, !eco.value)	24
+eco.case	(i1) -> (i64, i64, !eco.value, i1, !eco.value)	23
+eco.case	(i1) -> (i64, !eco.value, !eco.value, i1, !eco.value)	22
+eco.case	(i1) -> (i1)	20
+eco.case	(i1) -> (!eco.value, i1, !eco.value)	18
+eco.case	(i1) -> (!eco.value, i64, i64, !eco.value, !eco.value, i1, !eco.value)	16
+eco.case	(i1) -> (!eco.value, !eco.value, i64, i1, !eco.value)	15
+eco.case	(i1) -> (i64, !eco.value, i1, !eco.value)	13
+eco.case	(i64) -> (!eco.value)	11
+eco.case	(i1) -> (f64)	9
+eco.case	(i1) -> (!eco.value, !eco.value, !eco.value, i1, !eco.value)	8
+eco.case	(i1) -> (i32)	5
+eco.case	(i1) -> (!eco.value, i64, i1, i64)	4
+eco.case	(i1) -> (i64, i64, i64, i1, i64)	3
+eco.case	(!eco.value) -> (!eco.value, !eco.value, i1, !eco.value)	3
+eco.case	(i1) -> (!eco.value, !eco.value, i64, i1, i64)	2
+eco.case	(i1) -> (!eco.value, !eco.value, f64, i1, f64)	2
+eco.case	(i1) -> (i64, i64, i1, i64)	2
+eco.case	(!eco.value) -> (i64)	2
+eco.case	(i1) -> (i32, !eco.value, i1, !eco.value)	2
+eco.case	(!eco.value) -> (i32, !eco.value, i1, !eco.value)	2
+eco.case	(i1) -> (!eco.value, i64, !eco.value, i1, !eco.value)	1
+eco.case	(i1) -> (i64, i64, !eco.value, i1, i64)	1
+eco.case	(i1) -> (i64, i64, !eco.value, i1, i32)	1
+eco.case	(!eco.value) -> (i64, !eco.value, i1, !eco.value)	1
+eco.char.cmp_order	(i32, i32) -> (!eco.value)	12
+eco.char.eq	(i32, i32) -> (i1)	8
+eco.char.fromInt	(i64) -> (i32)	25
+eco.char.gt	(i32, i32) -> (i1)	2
+eco.char.lt	(i32, i32) -> (i1)	1
+eco.char.ne	(i32, i32) -> (i1)	2
+eco.char.toInt	(i32) -> (i64)	87
+eco.constant	() -> (!eco.value)	2771
+eco.constant.null_cons	() -> (!eco.value)	482
+eco.construct.custom	(!eco.value) -> (!eco.value)	394
+eco.construct.custom	(!eco.value, !eco.value, i64, !eco.value, !eco.value) -> (!eco.value)	220
+eco.construct.custom	(!eco.value, i64, !eco.value, !eco.value, !eco.value) -> (!eco.value)	175
+eco.construct.custom	(i64, i64, !eco.value, !eco.value) -> (!eco.value)	124
+eco.construct.custom	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	75
+eco.construct.custom	(i64) -> (!eco.value)	70
+eco.construct.custom	(!eco.value, i32, !eco.value, !eco.value, !eco.value) -> (!eco.value)	50
+eco.construct.custom	(!eco.value, i32, i64, !eco.value, !eco.value) -> (!eco.value)	25
+eco.construct.custom	(f64) -> (!eco.value)	22
+eco.construct.custom	(i32) -> (!eco.value)	8
+eco.construct.custom	(i64, i64) -> (!eco.value)	3
+eco.construct.custom	(!eco.value, !eco.value) -> (!eco.value)	2
+eco.construct.list	(!eco.value, !eco.value) -> (!eco.value)	1293
+eco.construct.list	(i64, !eco.value) -> (!eco.value)	728
+eco.construct.list	(i32, !eco.value) -> (!eco.value)	144
+eco.construct.list	(f64, !eco.value) -> (!eco.value)	100
+eco.construct.record	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	114
+eco.construct.record	(!eco.value, !eco.value) -> (!eco.value)	66
+eco.construct.record	(i64, !eco.value, !eco.value) -> (!eco.value)	43
+eco.construct.record	(i64) -> (!eco.value)	15
+eco.construct.record	(!eco.value) -> (!eco.value)	9
+eco.construct.record	(i64, !eco.value) -> (!eco.value)	7
+eco.construct.record	(i64, i64) -> (!eco.value)	3
+eco.construct.record	(i32, i64, f64, !eco.value, !eco.value) -> (!eco.value)	1
+eco.construct.record	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.construct.tuple2	(!eco.value, !eco.value) -> (!eco.value)	579
+eco.construct.tuple2	(i64, !eco.value) -> (!eco.value)	69
+eco.construct.tuple2	(i64, i64) -> (!eco.value)	56
+eco.construct.tuple2	(f64, f64) -> (!eco.value)	30
+eco.construct.tuple2	(!eco.value, i32) -> (!eco.value)	12
+eco.construct.tuple2	(!eco.value, i64) -> (!eco.value)	11
+eco.construct.tuple2	(i32, i32) -> (!eco.value)	8
+eco.construct.tuple2	(i64, i32) -> (!eco.value)	8
+eco.construct.tuple2	(f64, i64) -> (!eco.value)	8
+eco.construct.tuple2	(i32, !eco.value) -> (!eco.value)	8
+eco.construct.tuple2	(i32, i64) -> (!eco.value)	7
+eco.construct.tuple2	(f64, !eco.value) -> (!eco.value)	4
+eco.construct.tuple3	(i64, !eco.value, i32) -> (!eco.value)	12
+eco.construct.tuple3	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	7
+eco.construct.tuple3	(i64, i64, !eco.value) -> (!eco.value)	6
+eco.construct.tuple3	(i64, !eco.value, !eco.value) -> (!eco.value)	3
+eco.construct.tuple3	(i64, f64, !eco.value) -> (!eco.value)	2
+eco.construct.tuple3	(!eco.value, i64, !eco.value) -> (!eco.value)	2
+eco.construct.tuple3	(i64, !eco.value, i64) -> (!eco.value)	2
+eco.construct.tuple3	(i64, i64, i64) -> (!eco.value)	2
+eco.construct.tuple3	(i64, f64, i32) -> (!eco.value)	1
+eco.dbg	(!eco.value, !eco.value) -> ()	281
+eco.dbg	(!eco.value, i64) -> ()	83
+eco.dbg	(!eco.value, f64) -> ()	18
+eco.dbg	(!eco.value, i32) -> ()	8
+eco.float.add	(f64, f64) -> (f64)	26
+eco.float.ceiling	(f64) -> (i64)	143
+eco.float.cmp_order	(f64, f64) -> (!eco.value)	6
+eco.float.div	(f64, f64) -> (f64)	265
+eco.float.eq	(f64, f64) -> (i1)	2
+eco.float.floor	(f64) -> (i64)	25
+eco.float.ge	(f64, f64) -> (i1)	5
+eco.float.gt	(f64, f64) -> (i1)	5
+eco.float.isInfinite	(f64) -> (i1)	2
+eco.float.isNaN	(f64) -> (i1)	2
+eco.float.le	(f64, f64) -> (i1)	5
+eco.float.log	(f64) -> (f64)	284
+eco.float.lt	(f64, f64) -> (i1)	9
+eco.float.max	(f64, f64) -> (f64)	5
+eco.float.min	(f64, f64) -> (f64)	5
+eco.float.mul	(f64, f64) -> (f64)	8
+eco.float.ne	(f64, f64) -> (i1)	2
+eco.float.negate	(f64) -> (f64)	24
+eco.float.round	(f64) -> (i64)	13
+eco.float.sqrt	(f64) -> (f64)	1
+eco.float.truncate	(f64) -> (i64)	3
+eco.get_tag	(!eco.value) -> (i32)	1440
+eco.global	() -> ()	359
+eco.int.add	(i64, i64) -> (i64)	424
+eco.int.and	(i64, i64) -> (i64)	29
+eco.int.cmp_order	(i64, i64) -> (!eco.value)	33
+eco.int.div	(i64, i64) -> (i64)	33
+eco.int.eq	(i64, i64) -> (i1)	98
+eco.int.ge	(i64, i64) -> (i1)	24
+eco.int.gt	(i64, i64) -> (i1)	219
+eco.int.le	(i64, i64) -> (i1)	87
+eco.int.lt	(i64, i64) -> (i1)	102
+eco.int.modby	(i64, i64) -> (i64)	57
+eco.int.mul	(i64, i64) -> (i64)	115
+eco.int.ne	(i64, i64) -> (i1)	3
+eco.int.negate	(i64) -> (i64)	67
+eco.int.pow	(i64, i64) -> (i64)	1
+eco.int.remainderby	(i64, i64) -> (i64)	16
+eco.int.shl	(i64, i64) -> (i64)	13
+eco.int.shr	(i64, i64) -> (i64)	12
+eco.int.shru	(i64, i64) -> (i64)	41
+eco.int.sub	(i64, i64) -> (i64)	199
+eco.int.toFloat	(i64) -> (f64)	221
+eco.list.all	(!eco.value, !eco.value) -> (!eco.value)	18
+eco.list.all	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.list.any	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	7
+eco.list.any	(!eco.value, !eco.value) -> (!eco.value)	6
+eco.list.append	(!eco.value, !eco.value) -> (!eco.value)	51
+eco.list.concat	(!eco.value) -> (!eco.value)	9
+eco.list.drop	(i64, !eco.value) -> (!eco.value)	7
+eco.list.filter	(!eco.value, !eco.value) -> (!eco.value)	8
+eco.list.filter	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	4
+eco.list.filter_map	(!eco.value, !eco.value) -> (!eco.value)	4
+eco.list.filter_map	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.list.foldl	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	175
+eco.list.foldl	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	113
+eco.list.foldl	(!eco.value, i64, !eco.value) -> (i64)	17
+eco.list.foldl	(!eco.value, f64, !eco.value) -> (f64)	9
+eco.list.foldl	(!eco.value, i64, !eco.value, i64) -> (i64)	1
+eco.list.foldr	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	113
+eco.list.foldr	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	43
+eco.list.foldr	(!eco.value, i64, !eco.value) -> (i64)	5
+eco.list.foldr	(!eco.value, f64, !eco.value) -> (f64)	1
+eco.list.indexed_map	(!eco.value, !eco.value) -> (!eco.value)	2
+eco.list.length	(!eco.value) -> (i64)	21
+eco.list.map	(!eco.value, !eco.value) -> (!eco.value)	93
+eco.list.map	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	13
+eco.list.map	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	5
+eco.list.map	(!eco.value, !eco.value, i64) -> (!eco.value)	5
+eco.list.map	(!eco.value, !eco.value, i32) -> (!eco.value)	2
+eco.list.map	(!eco.value, !eco.value, !eco.value, i64, !eco.value) -> (!eco.value)	1
+eco.list.map2	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	31
+eco.list.map3	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	5
+eco.list.map4	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.list.map5	(!eco.value, !eco.value, !eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	1
+eco.list.reverse	(!eco.value) -> (!eco.value)	133
+eco.list.sort_with	(!eco.value, !eco.value) -> (!eco.value)	5
+eco.list.sort_with	(!eco.value, !eco.value, i64) -> (!eco.value)	1
+eco.list.take	(i64, !eco.value) -> (!eco.value)	11
+eco.list.unwrap_yield	(i1) -> ()	5
+eco.list.unwrap_yield	(!eco.value) -> ()	3
+eco.list.unwrap_yield	(i32) -> ()	1
+eco.list.unwrap_yield	(i64) -> ()	1
+eco.papCreate	() -> (!eco.value)	1111
+eco.papCreate	(!eco.value) -> (!eco.value)	88
+eco.papCreate	(!eco.value, !eco.value) -> (!eco.value)	57
+eco.papCreate	(i64) -> (!eco.value)	19
+eco.papCreate	(i32) -> (!eco.value)	9
+eco.papCreate	(i64, !eco.value) -> (!eco.value)	8
+eco.papCreate	(!eco.value, i64, !eco.value) -> (!eco.value)	3
+eco.papCreate	(i64, i64, !eco.value) -> (!eco.value)	3
+eco.papCreate	(i64, i64) -> (!eco.value)	2
+eco.papCreate	(f64) -> (!eco.value)	1
+eco.papExtend	(!eco.value, !eco.value, !eco.value) -> (!eco.value)	671
+eco.papExtend	(!eco.value, i64, !eco.value) -> (!eco.value)	423
+eco.papExtend	(!eco.value, i32, !eco.value) -> (!eco.value)	340
+eco.papExtend	(!eco.value, !eco.value) -> (!eco.value)	118
+eco.papExtend	(!eco.value, i64) -> (!eco.value)	71
+eco.papExtend	(!eco.value, i64) -> (i64)	22
+eco.papExtend	(!eco.value, f64, !eco.value) -> (!eco.value)	20
+eco.papExtend	(!eco.value, i32, i64) -> (i64)	20
+eco.papExtend	(!eco.value, i32) -> (!eco.value)	15
+eco.papExtend	(!eco.value, !eco.value) -> (i64)	14
+eco.papExtend	(!eco.value, i64, i64) -> (i64)	10
+eco.papExtend	(!eco.value, f64) -> (!eco.value)	6
+eco.papExtend	(!eco.value, i64, i64) -> (!eco.value)	5
+eco.papExtend	(!eco.value, i64, !eco.value) -> (i64)	4
+eco.papExtend	(!eco.value, i32) -> (i32)	4
+eco.papExtend	(!eco.value, !eco.value, !eco.value, !eco.value) -> (!eco.value)	3
+eco.papExtend	(!eco.value, !eco.value, i64, !eco.value) -> (!eco.value)	3
+eco.papExtend	(!eco.value, i32) -> (i64)	2
+eco.papExtend	(!eco.value, i32, i64, !eco.value) -> (!eco.value)	2
+eco.papExtend	(!eco.value, i64) -> (f64)	1
+eco.papExtend	(!eco.value, !eco.value) -> (f64)	1
+eco.papExtend	(!eco.value, i32, !eco.value, !eco.value) -> (!eco.value)	1
+eco.papExtend	(!eco.value, i64, !eco.value, !eco.value) -> (!eco.value)	1
+eco.project.closure	(!eco.value) -> (!eco.value)	272
+eco.project.closure	(!eco.value) -> (i64)	8
+eco.project.closure	(!eco.value) -> (i32)	2
+eco.project.custom	(!eco.value) -> (!eco.value)	1605
+eco.project.custom	(!eco.value) -> (i64)	304
+eco.project.custom	(!eco.value) -> (i32)	34
+eco.project.custom	(!eco.value) -> (f64)	7
+eco.project.list_head	(!eco.value) -> (!eco.value)	415
+eco.project.list_head	(!eco.value) -> (i64)	312
+eco.project.list_head	(!eco.value) -> (i32)	153
+eco.project.list_head	(!eco.value) -> (f64)	32
+eco.project.list_tail	(!eco.value) -> (!eco.value)	954
+eco.project.record	(!eco.value) -> (!eco.value)	244
+eco.project.record	(!eco.value) -> (i64)	110
+eco.project.record	(!eco.value) -> (i32)	1
+eco.project.tuple2	(!eco.value) -> (!eco.value)	292
+eco.project.tuple2	(!eco.value) -> (i64)	81
+eco.project.tuple2	(!eco.value) -> (f64)	28
+eco.project.tuple2	(!eco.value) -> (i32)	22
+eco.project.tuple3	(!eco.value) -> (i64)	4
+eco.project.tuple3	(!eco.value) -> (!eco.value)	2
+eco.project.tuple3	(!eco.value) -> (i32)	2
+eco.return	(!eco.value) -> ()	4774
+eco.return	(i64) -> ()	317
+eco.return	(f64) -> ()	57
+eco.return	(i32) -> ()	54
+eco.span.length	(!eco.value) -> (i64)	53
+eco.string.cmp3	(!eco.value, !eco.value) -> (i64)	9
+eco.string.cmp_order	(!eco.value, !eco.value) -> (!eco.value)	4
+eco.string.eq	(!eco.value, !eco.value) -> (i1)	10
+eco.string.from_float	(f64) -> (!eco.value)	5
+eco.string.from_int	(i64) -> (!eco.value)	64
+eco.string_literal	() -> (!eco.value)	1405
+eco.type_table	() -> ()	113
+eco.unbox	(!eco.value) -> (i1)	101
+eco.unbox	(!eco.value) -> (i64)	49
+eco.unbox	(!eco.value) -> (f64)	9
+eco.unbox	(!eco.value) -> (i32)	2
+eco.value.eq	(!eco.value, !eco.value) -> (i1)	39
+eco.yield	(!eco.value) -> ()	3314
+eco.yield	(i64) -> ()	194
+eco.yield	(!eco.value, !eco.value, i1, !eco.value) -> ()	135
+eco.yield	(i64, !eco.value, i1, i64) -> ()	56
+eco.yield	(!eco.value, i64, i1, !eco.value) -> ()	48
+eco.yield	(i64, i64, !eco.value, i1, !eco.value) -> ()	46
+eco.yield	(i64, !eco.value, !eco.value, i1, !eco.value) -> ()	44
+eco.yield	(i1) -> ()	40
+eco.yield	(!eco.value, i1, !eco.value) -> ()	36
+eco.yield	(!eco.value, i64, i64, !eco.value, !eco.value, i1, !eco.value) -> ()	32
+eco.yield	(!eco.value, !eco.value, i64, i1, !eco.value) -> ()	30
+eco.yield	(i64, !eco.value, i1, !eco.value) -> ()	29
+eco.yield	(f64) -> ()	18
+eco.yield	(!eco.value, !eco.value, !eco.value, i1, !eco.value) -> ()	16
+eco.yield	(i32) -> ()	10
+eco.yield	(i32, !eco.value, i1, !eco.value) -> ()	10
+eco.yield	(!eco.value, i64, i1, i64) -> ()	8
+eco.yield	(i64, i64, i64, i1, i64) -> ()	6
+eco.yield	(!eco.value, !eco.value, i64, i1, i64) -> ()	4
+eco.yield	(!eco.value, !eco.value, f64, i1, f64) -> ()	4
+eco.yield	(i64, i64, i1, i64) -> ()	4
+eco.yield	(!eco.value, i64, !eco.value, i1, !eco.value) -> ()	2
+eco.yield	(i64, i64, !eco.value, i1, i64) -> ()	2
+eco.yield	(i64, i64, !eco.value, i1, i32) -> ()	2
+scf.condition	(i1, !eco.value, !eco.value, i1, !eco.value) -> ()	63
+scf.condition	(i1, i64, !eco.value, i1, i64) -> ()	28
+scf.condition	(i1, !eco.value, i64, i1, !eco.value) -> ()	24
+scf.condition	(i1, i64, i64, !eco.value, i1, !eco.value) -> ()	23
+scf.condition	(i1, !eco.value, i64, i64, !eco.value, !eco.value, i1, !eco.value) -> ()	16
+scf.condition	(i1, !eco.value, !eco.value, i64, i1, !eco.value) -> ()	15
+scf.condition	(i1, !eco.value, !eco.value, i64) -> ()	14
+scf.condition	(i1, i64, !eco.value, i1, !eco.value) -> ()	12
+scf.condition	(i1, !eco.value, i1, !eco.value) -> ()	11
+scf.condition	(i1, i64, !eco.value, !eco.value, i1, !eco.value) -> ()	11
+scf.condition	(i1, !eco.value, !eco.value, !eco.value, i1, !eco.value) -> ()	8
+scf.condition	(i1, !eco.value, i64, i1, i64) -> ()	3
+scf.condition	(i1, i64, i64, i64, i1, i64) -> ()	2
+scf.condition	(i1, i64, i64, i1, i64) -> ()	2
+scf.condition	(i1, !eco.value, i1, i64) -> ()	2
+scf.condition	(i1, i32, !eco.value, i1, !eco.value) -> ()	2
+scf.condition	(i1, !eco.value, i64, !eco.value, i1, !eco.value) -> ()	1
+scf.condition	(i1, i64, i64, !eco.value, i1, i64) -> ()	1
+scf.condition	(i1, i64, i64, !eco.value, i1, i32) -> ()	1
+scf.condition	(i1, !eco.value, !eco.value, i64, i1, i64) -> ()	1
+scf.condition	(i1, !eco.value, !eco.value, f64, i1, f64) -> ()	1
+scf.if	(i1) -> (i32)	105
+scf.if	(i1) -> (i64)	25
+scf.while	(!eco.value, !eco.value, i1, !eco.value) -> (!eco.value, !eco.value, i1, !eco.value)	63
+scf.while	(i64, !eco.value, i1, i64) -> (i64, !eco.value, i1, i64)	28
+scf.while	(!eco.value, i64, i1, !eco.value) -> (!eco.value, i64, i1, !eco.value)	24
+scf.while	(i64, i64, !eco.value, i1, !eco.value) -> (i64, i64, !eco.value, i1, !eco.value)	23
+scf.while	(!eco.value, i64, i64, !eco.value, !eco.value, i1, !eco.value) -> (!eco.value, i64, i64, !eco.value, !eco.value, i1, !eco.value)	16
+scf.while	(!eco.value, !eco.value, i64, i1, !eco.value) -> (!eco.value, !eco.value, i64, i1, !eco.value)	15
+scf.while	(!eco.value, !eco.value, i64) -> (!eco.value, !eco.value, i64)	14
+scf.while	(i64, !eco.value, i1, !eco.value) -> (i64, !eco.value, i1, !eco.value)	12
+scf.while	(!eco.value, i1, !eco.value) -> (!eco.value, i1, !eco.value)	11
+scf.while	(i64, !eco.value, !eco.value, i1, !eco.value) -> (i64, !eco.value, !eco.value, i1, !eco.value)	11
+scf.while	(!eco.value, !eco.value, !eco.value, i1, !eco.value) -> (!eco.value, !eco.value, !eco.value, i1, !eco.value)	8
+scf.while	(!eco.value, i64, i1, i64) -> (!eco.value, i64, i1, i64)	3
+scf.while	(i64, i64, i64, i1, i64) -> (i64, i64, i64, i1, i64)	2
+scf.while	(i64, i64, i1, i64) -> (i64, i64, i1, i64)	2
+scf.while	(!eco.value, i1, i64) -> (!eco.value, i1, i64)	2
+scf.while	(i32, !eco.value, i1, !eco.value) -> (i32, !eco.value, i1, !eco.value)	2
+scf.while	(!eco.value, i64, !eco.value, i1, !eco.value) -> (!eco.value, i64, !eco.value, i1, !eco.value)	1
+scf.while	(i64, i64, !eco.value, i1, i64) -> (i64, i64, !eco.value, i1, i64)	1
+scf.while	(i64, i64, !eco.value, i1, i32) -> (i64, i64, !eco.value, i1, i32)	1
+scf.while	(!eco.value, !eco.value, i64, i1, i64) -> (!eco.value, !eco.value, i64, i1, i64)	1
+scf.while	(!eco.value, !eco.value, f64, i1, f64) -> (!eco.value, !eco.value, f64, i1, f64)	1
+scf.yield	(i32) -> ()	210
+scf.yield	(!eco.value, !eco.value, i1, !eco.value) -> ()	63
+scf.yield	(i64) -> ()	50
+scf.yield	(i64, !eco.value, i1, i64) -> ()	28
+scf.yield	(!eco.value, i64, i1, !eco.value) -> ()	24
+scf.yield	(i64, i64, !eco.value, i1, !eco.value) -> ()	23
+scf.yield	(!eco.value, i64, i64, !eco.value, !eco.value, i1, !eco.value) -> ()	16
+scf.yield	(!eco.value, !eco.value, i64, i1, !eco.value) -> ()	15
+scf.yield	(!eco.value, !eco.value, i64) -> ()	14
+scf.yield	(i64, !eco.value, i1, !eco.value) -> ()	12
+scf.yield	(!eco.value, i1, !eco.value) -> ()	11
+scf.yield	(i64, !eco.value, !eco.value, i1, !eco.value) -> ()	11
+scf.yield	(!eco.value, !eco.value, !eco.value, i1, !eco.value) -> ()	8
+scf.yield	(!eco.value, i64, i1, i64) -> ()	3
+scf.yield	(i64, i64, i64, i1, i64) -> ()	2
+scf.yield	(i64, i64, i1, i64) -> ()	2
+scf.yield	(!eco.value, i1, i64) -> ()	2
+scf.yield	(i32, !eco.value, i1, !eco.value) -> ()	2
+scf.yield	(!eco.value, i64, !eco.value, i1, !eco.value) -> ()	1
+scf.yield	(i64, i64, !eco.value, i1, i64) -> ()	1
+scf.yield	(i64, i64, !eco.value, i1, i32) -> ()	1
+scf.yield	(!eco.value, !eco.value, i64, i1, i64) -> ()	1
+scf.yield	(!eco.value, !eco.value, f64, i1, f64) -> ()	1

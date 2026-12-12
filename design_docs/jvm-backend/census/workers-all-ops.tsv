@@ -1,0 +1,120 @@
+op	occurrences	programs	attributes(name=count)	multi_result_count	in_current_dialect
+arith.addi	20	6	overflowFlags=20	0	-
+arith.andi	60	3		0	-
+arith.cmpf	96	3	fastmath=96 predicate=96	0	-
+arith.cmpi	1777	78	predicate=1777	0	-
+arith.constant	6847	113	value=6847	0	-
+arith.extui	132	4		0	-
+arith.ori	32	3		0	-
+arith.select	119	13		0	-
+arith.subi	256	14	overflowFlags=256	0	-
+arith.xori	232	50		0	-
+eco.bool.not	35	12		0	yes
+eco.bool.xor	2	1		0	yes
+eco.box	313	55		0	yes
+eco.call	5289	113	callee=5289 eco.cse_safe=660	0	yes
+eco.case	2015	94	case_kind=2015 string_patterns=1 tags=2015	254	yes
+eco.char.cmp_order	12	2		0	yes
+eco.char.eq	8	4		0	yes
+eco.char.fromInt	25	13		0	yes
+eco.char.gt	2	1		0	yes
+eco.char.lt	1	1		0	yes
+eco.char.ne	2	2		0	yes
+eco.char.toInt	87	26		0	yes
+eco.constant	2771	113	kind=2771	0	yes
+eco.constant.null_cons	482	23	tag=482	0	yes
+eco.construct.custom	1168	73	constructor=1168 size=1168 slot_kinds=1168 tag=1168	0	yes
+eco.construct.list	2265	88	head_kind=2265 head_unboxed=2265	0	yes
+eco.construct.record	259	113	field_count=259 slot_kinds=259	0	yes
+eco.construct.tuple2	800	113	unboxed_bitmap=800	0	yes
+eco.construct.tuple3	37	14	unboxed_bitmap=37	0	yes
+eco.dbg	390	112	arg_type_ids=390	0	yes
+eco.float.add	26	11		0	yes
+eco.float.ceiling	143	11		0	yes
+eco.float.cmp_order	6	2		0	yes
+eco.float.div	265	18		0	yes
+eco.float.eq	2	2		0	yes
+eco.float.floor	25	11		0	yes
+eco.float.ge	5	1		0	yes
+eco.float.gt	5	1		0	yes
+eco.float.isInfinite	2	1		0	yes
+eco.float.isNaN	2	2		0	yes
+eco.float.le	5	1		0	yes
+eco.float.log	284	10		0	yes
+eco.float.lt	9	4		0	yes
+eco.float.max	5	1		0	yes
+eco.float.min	5	3		0	yes
+eco.float.mul	8	3		0	yes
+eco.float.ne	2	1		0	yes
+eco.float.negate	24	6		0	yes
+eco.float.round	13	4		0	yes
+eco.float.sqrt	1	1		0	yes
+eco.float.truncate	3	3		0	yes
+eco.get_tag	1440	78		0	yes
+eco.global	359	113	sym_name=359	0	yes
+eco.int.add	424	73		0	yes
+eco.int.and	29	15		0	yes
+eco.int.cmp_order	33	9		0	yes
+eco.int.div	33	18		0	yes
+eco.int.eq	98	33		0	yes
+eco.int.ge	24	14		0	yes
+eco.int.gt	219	51		0	yes
+eco.int.le	87	40		0	yes
+eco.int.lt	102	38		0	yes
+eco.int.modby	57	21		0	yes
+eco.int.mul	115	26		0	yes
+eco.int.ne	3	3		0	yes
+eco.int.negate	67	20		0	yes
+eco.int.pow	1	1		0	yes
+eco.int.remainderby	16	7		0	yes
+eco.int.shl	13	5		0	yes
+eco.int.shr	12	12		0	yes
+eco.int.shru	41	5		0	yes
+eco.int.sub	199	36		0	yes
+eco.int.toFloat	221	14		0	yes
+eco.list.all	19	7	callee=19 in_kinds=19 result_kind=19	0	yes
+eco.list.any	13	8	callee=9 in_kinds=13 result_kind=13	0	yes
+eco.list.append	51	18	kind=51	0	yes
+eco.list.concat	9	8	kind=9	0	yes
+eco.list.drop	7	6	kind=7	0	yes
+eco.list.filter	12	8	callee=12 in_kinds=12 result_kind=12	0	yes
+eco.list.filter_map	5	3	callee=5 in_kinds=5 result_kind=5	0	yes
+eco.list.foldl	315	56	callee=311 in_kinds=315 result_kind=315	0	yes
+eco.list.foldr	162	41	callee=159 in_kinds=162 result_kind=162	0	yes
+eco.list.indexed_map	2	2	callee=2 in_kinds=2 result_kind=2	0	yes
+eco.list.length	21	17		0	yes
+eco.list.map	119	41	callee=114 in_kinds=119 result_kind=119	0	yes
+eco.list.map2	31	9	callee=25 in_kinds=31 result_kind=31	0	yes
+eco.list.map3	5	4	callee=1 in_kinds=5 result_kind=5	0	yes
+eco.list.map4	1	1	in_kinds=1 result_kind=1	0	yes
+eco.list.map5	1	1	in_kinds=1 result_kind=1	0	yes
+eco.list.reverse	133	48	kind=133	0	yes
+eco.list.sort_with	6	2	callee=6 in_kinds=6 result_kind=6	0	yes
+eco.list.take	11	9	kind=11	0	yes
+eco.list.unwrap_yield	10	3		0	yes
+eco.papCreate	1301	113	_fast_evaluator=190 _result_kind=288 arity=1301 function=1301 num_captured=1301 self_capture_indices=60 slot_kinds=190	0	yes
+eco.papExtend	1757	75	_call_kind=1757 _capture_abi=1578 _fast_evaluator=1578 _pap_prefix=113 _result_kind=18 _stage_hint=41 remaining_arity=1706 slot_kinds=1757	0	yes
+eco.project.closure	282	40	index=282 is_unboxed=282	0	yes
+eco.project.custom	1950	59	field_index=1950	0	yes
+eco.project.list_head	912	63		0	yes
+eco.project.list_tail	954	62		0	yes
+eco.project.record	355	38	field_index=355	0	yes
+eco.project.tuple2	423	39	field=423	0	yes
+eco.project.tuple3	8	2	field=8	0	yes
+eco.return	5202	113		0	yes
+eco.span.length	53	22	family=53 published=53	0	yes
+eco.string.cmp3	9	3		0	yes
+eco.string.cmp_order	4	3		0	yes
+eco.string.eq	10	5		0	yes
+eco.string.from_float	5	1		0	yes
+eco.string.from_int	64	22		0	yes
+eco.string_literal	1405	113	value=1405	0	yes
+eco.type_table	113	113	ctors=113 fields=113 func_args=113 strings=113 type_meta=113 types=113	0	yes
+eco.unbox	161	44		0	yes
+eco.value.eq	39	15		0	yes
+eco.yield	4090	94		0	yes
+func.func	5202	113	eco.caf_memo=359 eco.flags_type=113 eco.list_chunks=113 eco.logical_param_types=4461 eco.logical_result_types=4461 eco.shadow_roots=113 function_type=5202 is_kernel=910 sym_name=5202 sym_visibility=5202	0	-
+scf.condition	241	51		0	-
+scf.if	130	14		0	-
+scf.while	241	51		241	-
+scf.yield	501	53		0	-

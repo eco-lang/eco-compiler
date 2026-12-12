@@ -568,6 +568,38 @@ add_custom_target(run-aot-e2e
 )
 endif() # NOT WIN32 (mlir-equivalence + aot-e2e-runner)
 
+# The JVM backend's E2E runner (plans/jvm-backend-07-e2e-runner.md), a sibling of run-js-e2e:
+# test/scripts/run-jvm-e2e.js compiles each G1 test of test/jvm/manifest.tsv under the JVM profile
+# (through test/scripts/jvm-compile-corpus.sh, so it needs ecoc too), lowers it with eco-jvmc,
+# runs it on the pinned JDK and matches its directives; report in build/test-jvm/report.tsv.
+# Not part of full/check until G1 is green (plans/jvm-backend-08-burn-down-and-integration.md).
+# Usage: cmake --build build --target jvm-e2e
+#        TEST_FILTER=AddTest cmake --build build --target jvm-e2e   (comma-separated substrings)
+# compiler/ and runtime/src/codegen/ are added after test/, so the tool targets are attached at
+# the end of the configure, and only if they exist (eco-jvmc is being written).
+if(ECO_JVM_BACKEND AND NOT WIN32)
+    find_program(NODE_EXECUTABLE node REQUIRED)
+    add_custom_target(jvm-e2e
+        COMMAND ${NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/scripts/run-jvm-e2e.js
+            --build-dir ${CMAKE_BINARY_DIR} --repo-root ${CMAKE_SOURCE_DIR}
+            --java ${ECO_JAVA} --runtime-jar ${ECO_JVM_RUNTIME_JAR}
+            --jvmc ${CMAKE_BINARY_DIR}/runtime/src/codegen/jvm/eco-jvmc
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the JVM backend's E2E tests (test/jvm/manifest.tsv, gate G1)"
+    )
+    function(_eco_jvm_e2e_deps)
+        foreach(_t eco-jvmc jvm-runtime jvm-jdk guida ecoc)
+            if(TARGET ${_t})
+                add_dependencies(jvm-e2e ${_t})
+            else()
+                message(STATUS "jvm-e2e: target ${_t} is not defined; jvm-e2e does not build it")
+            endif()
+        endforeach()
+    endfunction()
+    cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL _eco_jvm_e2e_deps)
+endif()
+
 # Weak-memory companions W1-W5 of the GC's TLA+ models: the genmc-check target
 # (test/genmc/CMakeLists.txt; option ECO_GENMC).
 add_subdirectory(genmc)
