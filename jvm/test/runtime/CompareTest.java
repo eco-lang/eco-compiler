@@ -3,6 +3,7 @@ package runtime;
 import static runtime.support.V.*;
 
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Structural;
 import runtime.support.T;
 
@@ -68,8 +69,8 @@ public final class CompareTest {
         Object a = NIL;
         Object b = NIL;
         for (int k = 0; k < 1_000_000; k++) {
-            a = new eco.runtime.Cons(i(k), a);
-            b = new eco.runtime.Cons(i(k), b);
+            a = Shapes.cons(i(k), a);
+            b = Shapes.cons(i(k), b);
         }
         t.ok("long lists EQ", Rt.compare(a, b) == Rt.EQ);
         t.done();

@@ -7,6 +7,7 @@ import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
 import eco.runtime.TypeTable;
@@ -345,8 +346,8 @@ public final class PortJson {
             case K_UNIT -> out.append("null");
             case K_STRING -> quote(Rt.str(v), out);
             case K_MAYBE -> {
-                if (v instanceof Custom c && c.fields.length == 1) {
-                    toJson(t, c.fields[0], ctorArgType(t, type, c.tag, 0), out);
+                if (v instanceof Custom c && c.arity() == 1) {
+                    toJson(t, c.get(0), ctorArgType(t, type, c.tag(), 0), out);
                 } else {
                     out.append("null");
                 }
@@ -355,19 +356,19 @@ public final class PortJson {
                 out.append('[');
                 int elem = t.listElem(type);
                 boolean first = true;
-                for (Object l = v; l instanceof Cons c; l = c.tail) {
+                for (Object l = v; l instanceof Cons c; l = c.tail()) {
                     if (!first) {
                         out.append(',');
                     }
                     first = false;
-                    toJson(t, c.head, elem, out);
+                    toJson(t, c.head(), elem, out);
                 }
                 out.append(']');
             }
             case K_ARRAY, K_SET, K_DICT -> containerToJson(t, v, type, out);
             case K_TUPLE -> {
-                Object[] items = v instanceof Tuple2 p ? new Object[] {p.a, p.b}
-                        : v instanceof Tuple3 p3 ? new Object[] {p3.a, p3.b, p3.c} : new Object[0];
+                Object[] items = v instanceof Tuple2 p ? new Object[] {p.get(0), p.get(1)}
+                        : v instanceof Tuple3 p3 ? new Object[] {p3.get(0), p3.get(1), p3.get(2)} : new Object[0];
                 out.append('[');
                 for (int i = 0; i < items.length; i++) {
                     if (i > 0) {
@@ -378,7 +379,8 @@ public final class PortJson {
                 out.append(']');
             }
             case K_RECORD -> {
-                Object[] f = v instanceof Record r ? r.fields : new Object[0];
+                Record f = v instanceof Record r ? r : null;
+                int fn = f == null ? 0 : f.arity();
                 out.append('{');
                 int n = t.recordFieldCount(type);
                 for (int k = 0; k < n; k++) {
@@ -390,23 +392,23 @@ public final class PortJson {
                     String name = t.fieldName(fi);
                     quote(name == null ? "" : name, out);
                     out.append(':');
-                    toJson(t, slot < f.length ? f[slot] : Empty.INSTANCE, t.fieldType(fi), out);
+                    toJson(t, slot < fn ? f.get(slot) : Empty.INSTANCE, t.fieldType(fi), out);
                 }
                 out.append('}');
             }
             case K_CUSTOM -> {
-                int tag = v instanceof Custom c ? c.tag : v instanceof NullCons nc ? nc.tag : firstNullaryTag(t, type);
+                int tag = v instanceof Custom c ? c.tag() : v instanceof NullCons nc ? nc.tag : firstNullaryTag(t, type);
                 int ci = t.findCtor(type, tag);
                 out.append("{\"$\":");
                 String cname = ci >= 0 ? t.ctorName(ci) : null;
                 quote(cname == null ? "" : cname, out);
-                if (v instanceof Custom c && c.fields.length > 0) {
+                if (v instanceof Custom c && c.arity() > 0) {
                     out.append(",\"a\":[");
-                    for (int i = 0; i < c.fields.length; i++) {
+                    for (int i = 0; i < c.arity(); i++) {
                         if (i > 0) {
                             out.append(',');
                         }
-                        toJson(t, c.fields[i], ci >= 0 ? t.fieldType(t.ctorFirstField(ci) + i) : -1, out);
+                        toJson(t, c.get(i), ci >= 0 ? t.fieldType(t.ctorFirstField(ci) + i) : -1, out);
                     }
                     out.append(']');
                 }
@@ -441,8 +443,8 @@ public final class PortJson {
         out.append('[');
         boolean[] first = {true};
         if (k == K_ARRAY) {
-            if (v instanceof Custom c && c.fields.length == 4) {
-                int ci = t.findCtor(type, c.tag);
+            if (v instanceof Custom c && c.arity() == 4) {
+                int ci = t.findCtor(type, c.tag());
                 int elem = -1;
                 if (ci >= 0) {
                     int tail = t.fieldType(t.ctorFirstField(ci) + 3);
@@ -451,10 +453,10 @@ public final class PortJson {
                     }
                 }
                 List<Object> elems = new ArrayList<>();
-                if (c.fields[2] instanceof Object[] tree) {
+                if (c.get(2) instanceof Object[] tree) {
                     collectArrayTree(tree, elems);
                 }
-                if (c.fields[3] instanceof Object[] tailArr) {
+                if (c.get(3) instanceof Object[] tailArr) {
                     elems.addAll(List.of(tailArr));
                 }
                 for (Object e : elems) {
@@ -466,12 +468,12 @@ public final class PortJson {
             Object dict = v;
             int dictType = type;
             if (k == K_SET) {
-                int ci = v instanceof Custom c ? t.findCtor(type, c.tag) : -1;
+                int ci = v instanceof Custom c ? t.findCtor(type, c.tag()) : -1;
                 if (ci < 0) {
                     out.append(']');
                     return;
                 }
-                dict = ((Custom) v).fields[0];
+                dict = ((Custom) v).get(0);
                 dictType = t.fieldType(t.ctorFirstField(ci));
             }
             dictToJson(t, dict, dictType, k == K_DICT, first, out, 0);
@@ -494,8 +496,8 @@ public final class PortJson {
                 continue;
             }
             Object n = arr[p[0]++];
-            if (n instanceof Custom node && node.fields.length == 1 && node.fields[0] instanceof Object[] inner) {
-                if (node.tag == 0) {
+            if (n instanceof Custom node && node.arity() == 1 && node.get(0) instanceof Object[] inner) {
+                if (node.tag() == 0) {
                     stack.push(inner);
                     pos.push(new int[] {0});
                 } else {
@@ -508,26 +510,26 @@ public final class PortJson {
     /** In-order over an RBNode_elm_builtin tree (recursion bounded by the tree's height, O(log n)). */
     private static void dictToJson(TypeTable t, Object node, int dictType, boolean pairs, boolean[] first,
             StringBuilder out, int depth) {
-        if (!(node instanceof Custom c) || c.fields.length != 5 || depth > 128) {
+        if (!(node instanceof Custom c) || c.arity() != 5 || depth > 128) {
             return;
         }
-        int ci = t.findCtor(dictType, c.tag);
+        int ci = t.findCtor(dictType, c.tag());
         if (ci < 0) {
             return;
         }
         int ff = t.ctorFirstField(ci);
-        dictToJson(t, c.fields[3], t.fieldType(ff + 3), pairs, first, out, depth + 1);
+        dictToJson(t, c.get(3), t.fieldType(ff + 3), pairs, first, out, depth + 1);
         comma(first, out);
         if (pairs) {
             out.append('[');
-            toJson(t, c.fields[1], t.fieldType(ff + 1), out);
+            toJson(t, c.get(1), t.fieldType(ff + 1), out);
             out.append(',');
-            toJson(t, c.fields[2], t.fieldType(ff + 2), out);
+            toJson(t, c.get(2), t.fieldType(ff + 2), out);
             out.append(']');
         } else {
-            toJson(t, c.fields[1], t.fieldType(ff + 1), out);
+            toJson(t, c.get(1), t.fieldType(ff + 1), out);
         }
-        dictToJson(t, c.fields[4], t.fieldType(ff + 4), pairs, first, out, depth + 1);
+        dictToJson(t, c.get(4), t.fieldType(ff + 4), pairs, first, out, depth + 1);
     }
 
     private static void comma(boolean[] first, StringBuilder out) {
@@ -1007,7 +1009,7 @@ public final class PortJson {
                         return fail(v, "a Maybe");
                     }
                     Object inner = go(t.fieldType(t.ctorFirstField(ci)), v, false);
-                    return problem != null ? null : new Custom(t.ctorTag(ci), new Object[] {inner});
+                    return problem != null ? null : Shapes.custom(t.ctorTag(ci), inner);
                 }
                 case K_LIST -> {
                     if (!(v instanceof List<?> arr)) {
@@ -1024,7 +1026,7 @@ public final class PortJson {
                     }
                     Object list = Empty.INSTANCE;
                     for (int i = items.length - 1; i >= 0; i--) {
-                        list = new Cons(items[i], list);
+                        list = Shapes.cons(items[i], list);
                     }
                     return list;
                 }
@@ -1049,8 +1051,8 @@ public final class PortJson {
                         }
                         path.remove(path.size() - 1);
                     }
-                    return arity == 2 ? new Tuple2(items[0], items[1])
-                            : arity == 3 ? new Tuple3(items[0], items[1], items[2]) : Empty.INSTANCE;
+                    return arity == 2 ? Shapes.tuple2(items[0], items[1])
+                            : arity == 3 ? Shapes.tuple3(items[0], items[1], items[2]) : Empty.INSTANCE;
                 }
                 case K_RECORD -> {
                     int n = t.recordFieldCount(type);
@@ -1075,7 +1077,7 @@ public final class PortJson {
                         }
                         path.remove(path.size() - 1);
                     }
-                    return new Record(fields);
+                    return Shapes.record(fields);
                 }
                 case K_JSON -> {
                     JsonBridge b = bridge();
@@ -1113,7 +1115,7 @@ public final class PortJson {
                         }
                         path.remove(path.size() - 1);
                     }
-                    return new Custom(t.ctorTag(ci), fields);
+                    return Shapes.custom(t.ctorTag(ci), fields);
                 }
                 case K_BYTES -> {
                     return fail(v, "BYTES, which JSON cannot carry");

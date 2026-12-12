@@ -7,6 +7,7 @@ import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
+import eco.runtime.Shapes;
 
 /**
  * elm/virtual-dom's kernel, a port of elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp.
@@ -35,64 +36,64 @@ public final class VirtualDom {
 
     /** {@code Elm_Kernel_VirtualDom_text} (VirtualDomExports.cpp:99-101): {@code Text str}. */
     public static Object text(Object str) {
-        return new Custom(Layout.NODE_TEXT, new Object[] {str});
+        return Shapes.custom(Layout.NODE_TEXT, new Object[] {str});
     }
 
     /** {@code Elm_Kernel_VirtualDom_node} (:103-105): {@code Element Nothing tag facts kids}. */
     public static Object node(Object tag, Object factList, Object kidList) {
-        return new Custom(Layout.NODE_ELEMENT, new Object[] {Empty.INSTANCE, tag, factList, kidList});
+        return Shapes.custom(Layout.NODE_ELEMENT, Empty.INSTANCE, tag, factList, kidList);
     }
 
     /** {@code Elm_Kernel_VirtualDom_nodeNS} (:107-109): {@code Element (Just ns) tag facts kids}. */
     public static Object nodeNS(Object ns, Object tag, Object factList, Object kidList) {
-        return new Custom(Layout.NODE_ELEMENT, new Object[] {just(ns), tag, factList, kidList});
+        return Shapes.custom(Layout.NODE_ELEMENT, just(ns), tag, factList, kidList);
     }
 
     /** {@code Elm_Kernel_VirtualDom_keyedNode} (:111-114): {@code KeyedElement Nothing tag facts keyedKids}. */
     public static Object keyedNode(Object tag, Object factList, Object keyedKidList) {
-        return new Custom(Layout.NODE_KEYED_ELEMENT, new Object[] {Empty.INSTANCE, tag, factList, keyedKidList});
+        return Shapes.custom(Layout.NODE_KEYED_ELEMENT, Empty.INSTANCE, tag, factList, keyedKidList);
     }
 
     /** {@code Elm_Kernel_VirtualDom_keyedNodeNS} (:116-118): {@code KeyedElement (Just ns) tag facts keyedKids}. */
     public static Object keyedNodeNS(Object ns, Object tag, Object factList, Object keyedKidList) {
-        return new Custom(Layout.NODE_KEYED_ELEMENT, new Object[] {just(ns), tag, factList, keyedKidList});
+        return Shapes.custom(Layout.NODE_KEYED_ELEMENT, just(ns), tag, factList, keyedKidList);
     }
 
     /** {@code Elm_Kernel_VirtualDom_map} (:120-123): {@code Mapped tagger node}; no closure is built. */
     public static Object map(Object closure, Object vnode) {
-        return new Custom(Layout.NODE_MAPPED, new Object[] {closure, vnode});
+        return Shapes.custom(Layout.NODE_MAPPED, closure, vnode);
     }
 
-    /** {@code Just x} ({@code alloc::just}; D4: {@code Rt.custom(0, [x])}). */
+    /** {@code Just x} ({@code alloc::just}; D4: {@code Shapes.custom(0, [x])}). */
     private static Object just(Object x) {
-        return new Custom(0, new Object[] {x});
+        return Shapes.custom(0, new Object[] {x});
     }
 
     // --- Facts (VirtualDomExports.cpp:125-166) ---------------------------------------------------------
 
     /** {@code Elm_Kernel_VirtualDom_attribute} (:129-131). */
     public static Object attribute(Object key, Object value) {
-        return new Custom(Layout.FACT_ATTRIBUTE, new Object[] {key, value});
+        return Shapes.custom(Layout.FACT_ATTRIBUTE, key, value);
     }
 
     /** {@code Elm_Kernel_VirtualDom_attributeNS} (:133-135). */
     public static Object attributeNS(Object ns, Object key, Object value) {
-        return new Custom(Layout.FACT_ATTRIBUTE_NS, new Object[] {ns, key, value});
+        return Shapes.custom(Layout.FACT_ATTRIBUTE_NS, ns, key, value);
     }
 
     /** {@code Elm_Kernel_VirtualDom_property} (:137-139); the value is a {@code Json.Value}. */
     public static Object property(Object key, Object value) {
-        return new Custom(Layout.FACT_PROPERTY, new Object[] {key, value});
+        return Shapes.custom(Layout.FACT_PROPERTY, key, value);
     }
 
     /** {@code Elm_Kernel_VirtualDom_style} (:141-143). */
     public static Object style(Object key, Object value) {
-        return new Custom(Layout.FACT_STYLE, new Object[] {key, value});
+        return Shapes.custom(Layout.FACT_STYLE, key, value);
     }
 
     /** {@code Elm_Kernel_VirtualDom_on} (:145-147): {@code Event name handler []}. */
     public static Object on(Object event, Object decoder) {
-        return new Custom(Layout.FACT_EVENT, new Object[] {event, decoder, Empty.INSTANCE});
+        return Shapes.custom(Layout.FACT_EVENT, event, decoder, Empty.INSTANCE);
     }
 
     /**
@@ -100,13 +101,13 @@ public final class VirtualDom {
      * taggers; any other fact unchanged.
      */
     public static Object mapAttribute(Object closure, Object fact) {
-        if (!(fact instanceof Custom ev) || ev.tag != Layout.FACT_EVENT) {
+        if (!(fact instanceof Custom ev) || ev.tag() != Layout.FACT_EVENT) {
             return fact;
         }
-        Object name = ev.fields[Layout.EV_NAME];
-        Object handler = ev.fields[Layout.EV_HANDLER];
-        Object taggers = ev.fields[Layout.EV_TAGGERS];
-        return new Custom(Layout.FACT_EVENT, new Object[] {name, handler, new Cons(closure, taggers)});
+        Object name = ev.get(Layout.EV_NAME);
+        Object handler = ev.get(Layout.EV_HANDLER);
+        Object taggers = ev.get(Layout.EV_TAGGERS);
+        return Shapes.custom(Layout.FACT_EVENT, name, handler, Shapes.cons(closure, taggers));
     }
 
     // --- Lazy (VirtualDomExports.cpp:166-173) ----------------------------------------------------------

@@ -3,7 +3,9 @@
 // The whole JVM lowering of one MLIR file, shared by the `eco-jvmc` tool and
 // the in-process driver behind `eco_jvm_lower_to_jar` (EcoNativeAPI.h,
 // plans/jvm-phase2-08-driver.md): parse the module (bytecode or text) with the
-// eco, func, arith and scf dialects, verify it, lower it (JvmLowering.h) and
+// eco, func, arith, scf and jvm dialects, verify it, run the pipeline
+// (convert-eco-to-jvm, JvmConversion.h, for eco input; then per class
+// jvm-peephole, jvm-stackify, verification and the emitter, in parallel) and
 // write a deterministic jar (JarWriter.h), optionally with the entries of
 // eco-runtime.jar copied in so that `java -jar` runs it alone (E10).
 //
@@ -35,6 +37,11 @@ struct JarJob {
     std::string bundle_runtime;                // Stored eco-runtime.jar whose entries are copied in, or empty.
     bool method_stats = false;                 // Report class count and the largest methods in `stats`.
     bool capture_diagnostics = false;          // Parse/verify diagnostics go to `errors` instead of stderr.
+    // What to produce: "jar" (the default; -o is the jar), "classes" (-o is a directory of class
+    // files), "jvm-mlir" (the module after the conversion and jvm-peephole, SSA form) or
+    // "jvm-stack-mlir" (after jvm-stackify, stack form); for these two -o is a file, "-" or empty
+    // for stdout.
+    std::string emit = "jar";
 };
 
 /**
@@ -46,8 +53,10 @@ struct JarJobReport {
     std::vector<std::string> stats;    // The --method-stats lines.
 };
 
-// Runs `job`. Returns true on success; on failure `report.errors` holds at least one message and
-// no output file has been written or replaced (a jar is written through a temporary file).
+// Runs `job`. The input is an eco-dialect module (func.func & co.) or a jvm-dialect module
+// (top-level jvm.class ops, methods in SSA or stack form), which skips the conversion. Returns true
+// on success; on failure `report.errors` holds at least one message and no output file has been
+// written or replaced (a jar is written through a temporary file).
 bool lowerFileToJar(const JarJob &job, JarJobReport &report);
 
 } // namespace eco::jvm

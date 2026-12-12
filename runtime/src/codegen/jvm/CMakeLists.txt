@@ -55,15 +55,18 @@ add_dependencies(jvm-classfile-test jvm-jdk eco-jvm-classfile-test)
 #              references it, so it is not linked there.
 set(_eco_jvm_lowering_srcs
     EcoJvmDriver.cpp
-    JvmLowering.cpp
+    JvmConversion.cpp
+    JvmSsaBuilder.cpp
+    EcoToJvmModule.cpp
+    EcoToJvmFunction.cpp
+    EcoToJvmScalar.cpp
+    EcoToJvmHeap.cpp
+    EcoToJvmCall.cpp
+    EcoToJvmList.cpp
+    EcoToJvmShapes.cpp
     JvmSymbols.cpp
     JvmTypes.cpp
     JvmTypeTable.cpp
-    JvmFunction.cpp
-    JvmOpsScalar.cpp
-    JvmOpsHeap.cpp
-    JvmOpsCall.cpp
-    JvmOpsList.cpp
 )
 add_library(EcoJvmDriverStatic STATIC EXCLUDE_FROM_ALL
     ${_eco_jvm_lowering_srcs}
@@ -76,8 +79,11 @@ target_include_directories(EcoJvmDriverStatic PRIVATE
 )
 target_link_libraries(EcoJvmDriverStatic PUBLIC
     EcoJvmClassFile
+    EcoJvmEmitter
+    EcoJvmTransforms
+    EcoJvmDialect
     EcoDialect
-    MLIRIR MLIRParser MLIRSupport MLIRFuncDialect MLIRArithDialect MLIRSCFDialect LLVMSupport
+    MLIRIR MLIRParser MLIRPass MLIRSupport MLIRFuncDialect MLIRArithDialect MLIRSCFDialect LLVMSupport
 )
 target_compile_features(EcoJvmDriverStatic PRIVATE cxx_std_20)
 target_compile_options(EcoJvmDriverStatic PRIVATE -Wno-ambiguous-reversed-operator)
@@ -86,7 +92,7 @@ target_compile_definitions(EcoJvmDriverStatic PRIVATE
     "ECO_JVM_RUNTIME_JAR_BUILD_PATH=\"${ECO_JVM_RUNTIME_JAR}\"")
 set_source_files_properties(${_eco_jvm_lowering_srcs} EcoJvmNativeAPI.cpp eco-jvmc.cpp
     PROPERTIES OBJECT_DEPENDS "${ECO_TABLEGEN_OUTPUTS}")
-add_dependencies(EcoJvmDriverStatic EcoOpsIncGen)
+add_dependencies(EcoJvmDriverStatic EcoOpsIncGen EcoJvmOpsIncGen)
 
 add_llvm_executable(eco-jvmc
     eco-jvmc.cpp
@@ -110,3 +116,7 @@ add_custom_target(jvm-lowering-test
     COMMENT "JVM lowering fixtures (test/jvm/lowering)"
 )
 add_dependencies(jvm-lowering-test eco-jvmc jvm-runtime jvm-jdk)
+# --- the `jvm` MLIR dialect and its emitter (plans/jvm-phase3-03-dialect-and-emitter.md) ---
+# EcoJvmDialect, EcoJvmEmitter, jvm-dialect-tool and the jvm-dialect-test target (dialect/README.md).
+# They link MLIR core and EcoJvmClassFile only (not EcoDialect, not EcoJvmDriverStatic).
+add_subdirectory(dialect)

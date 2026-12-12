@@ -66,7 +66,7 @@ public final class UtilsTest {
         Object tail = ints(3);
         Object joined = Utils.append(ints(1, 2), tail);
         t.shows("append lists", "[1,2,3]", joined);
-        t.same("append lists shares the second", tail, ((Cons) ((Cons) joined).tail).tail);
+        t.same("append lists shares the second", tail, ((Cons) ((Cons) joined).tail()).tail());
         t.same("append [] list", tail, Utils.append(NIL, tail));
 
         // Typed variants

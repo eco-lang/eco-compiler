@@ -60,7 +60,7 @@ public final class ListOpsTest {
         Object cat = ListOps.concat(list(list(i(1), i(2)), NIL, tail, NIL));
         t.eq("concat", "[1,2,3]", show(cat));
         t.ok("concat shares the last non-empty list",
-                ((eco.runtime.Cons) ((eco.runtime.Cons) cat).tail).tail == tail);
+                ((eco.runtime.Cons) ((eco.runtime.Cons) cat).tail()).tail() == tail);
         // sortWith: the native template's comparator calls (insertion in runs of 16, then merges).
         List<String> cmps = new ArrayList<>();
         Object cmp = Closure.ofFn2((a, c) -> {
@@ -75,16 +75,16 @@ public final class ListOpsTest {
         for (int k = 0; k < 40; k++) {
             big[k] = t2(i((k * 7) % 5), i(k));
         }
-        Object byFirst = Closure.ofFn2((a, c) -> Rt.compare(((eco.runtime.Tuple2) a).a, ((eco.runtime.Tuple2) c).a));
+        Object byFirst = Closure.ofFn2((a, c) -> Rt.compare(((eco.runtime.Tuple2) a).get(0), ((eco.runtime.Tuple2) c).get(0)));
         Object sorted = ListOps.sortWith(byFirst, list(big));
         boolean stable = true;
         Object prev = null;
-        for (Object p = sorted; p instanceof eco.runtime.Cons c; p = c.tail) {
-            eco.runtime.Tuple2 x = (eco.runtime.Tuple2) c.head;
+        for (Object p = sorted; p instanceof eco.runtime.Cons c; p = c.tail()) {
+            eco.runtime.Tuple2 x = (eco.runtime.Tuple2) c.head();
             if (prev != null) {
                 eco.runtime.Tuple2 y = (eco.runtime.Tuple2) prev;
-                long ka = Rt.unboxInt(y.a), kb = Rt.unboxInt(x.a);
-                stable &= ka < kb || (ka == kb && Rt.unboxInt(y.b) < Rt.unboxInt(x.b));
+                long ka = y.getLong(0), kb = x.getLong(0);
+                stable &= ka < kb || (ka == kb && y.getLong(1) < x.getLong(1));
             }
             prev = x;
         }

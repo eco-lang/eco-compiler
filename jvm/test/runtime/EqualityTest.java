@@ -4,6 +4,7 @@ import static runtime.support.V.*;
 
 import eco.runtime.Closure;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Structural;
 import runtime.support.T;
 
@@ -114,7 +115,7 @@ public final class EqualityTest {
 
         // A registered equality for Customs with reserved tags (as elm/json's Values use).
         Structural.registerCustomEquality(0xFFE0, 0xFFE1, (a, b) ->
-                Rt.unboxInt(((eco.runtime.Custom) a).fields[0]) % 10 == Rt.unboxInt(((eco.runtime.Custom) b).fields[0]) % 10);
+                Rt.unboxInt(((eco.runtime.Custom) a).get(0)) % 10 == Rt.unboxInt(((eco.runtime.Custom) b).get(0)) % 10);
         Object r3 = Rt.custom(0xFFE0, new Object[] {i(3)});
         Object r13 = Rt.custom(0xFFE1, new Object[] {i(13)});
         Object r4 = Rt.custom(0xFFE0, new Object[] {i(4)});
@@ -147,6 +148,6 @@ public final class EqualityTest {
     }
 
     private static Object cons(Object h, Object tl) {
-        return new eco.runtime.Cons(h, tl);
+        return Shapes.cons(h, tl);
     }
 }

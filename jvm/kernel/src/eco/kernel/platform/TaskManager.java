@@ -3,6 +3,7 @@ package eco.kernel.platform;
 import eco.runtime.Closure;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
+import eco.runtime.Shapes;
 import java.util.List;
 
 /**
@@ -34,7 +35,7 @@ public final class TaskManager implements Manager {
             return Task.succeed(Empty.INSTANCE);
         });
         for (int i = cmds.size() - 1; i >= 0; i--) {
-            Object inner = ((Custom) cmds.get(i)).fields[0];
+            Object inner = ((Custom) cmds.get(i)).get(0);
             EventLoop.rawSpawn(Task.andThen(sendToApp, inner));
         }
         return Task.succeed(state);
@@ -57,8 +58,8 @@ public final class TaskManager implements Manager {
      */
     @Override
     public Object cmdMap(Object tagger, Object cmd) {
-        Object inner = ((Custom) cmd).fields[0];
+        Object inner = ((Custom) cmd).get(0);
         Object continuation = Closure.ofFn1(v -> Task.succeed(Closure.apply1(tagger, v)));
-        return new Custom(0, new Object[] {Task.andThen(continuation, inner)});
+        return Shapes.custom(0, Task.andThen(continuation, inner));
     }
 }

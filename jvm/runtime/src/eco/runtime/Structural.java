@@ -173,18 +173,13 @@ public final class Structural {
                 if (!(y instanceof Tuple2 ty)) {
                     return false;
                 }
-                push(work, tx.a, ty.a);
-                push(work, tx.b, ty.b);
-                return true;
+                return pushSlots(tx, ty, 2, work);
             }
             case Tuple3 tx -> {
                 if (!(y instanceof Tuple3 ty)) {
                     return false;
                 }
-                push(work, tx.a, ty.a);
-                push(work, tx.b, ty.b);
-                push(work, tx.c, ty.c);
-                return true;
+                return pushSlots(tx, ty, 3, work);
             }
             case Cons cx -> {
                 if (!(y instanceof Cons cy)) {
@@ -197,9 +192,16 @@ public final class Structural {
                     if (pc == qc) {
                         return true; // shared tail
                     }
-                    push(work, pc.head, qc.head);
-                    p = pc.tail;
-                    q = qc.tail;
+                    int k = pc.headKind();
+                    if (k == Shapes.KIND_BOXED || k != qc.headKind()) {
+                        push(work, pc.head(), qc.head());
+                    } else if (!(k == Shapes.KIND_INT ? pc.headLong() == qc.headLong()
+                            : k == Shapes.KIND_FLOAT ? pc.headDouble() == qc.headDouble()
+                            : pc.headChar() == qc.headChar())) {
+                        return false;
+                    }
+                    p = pc.tail();
+                    q = qc.tail();
                 }
                 return p == q || shallowEqual(p, q, work);
             }
@@ -207,30 +209,24 @@ public final class Structural {
                 if (!(y instanceof Custom uy)) {
                     return false;
                 }
-                if (ux.tag == CTOR_DICT_RBNODE || uy.tag == CTOR_DICT_RBNODE) {
+                if (ux.tag() == CTOR_DICT_RBNODE || uy.tag() == CTOR_DICT_RBNODE) {
                     return dictPairs(ux, uy, work);
                 }
                 for (CustomEquality c : customEqualities) {
-                    if (ux.tag >= c.min && ux.tag <= c.max && uy.tag >= c.min && uy.tag <= c.max) {
+                    if (ux.tag() >= c.min && ux.tag() <= c.max && uy.tag() >= c.min && uy.tag() <= c.max) {
                         return c.eq.test(ux, uy);
                     }
                 }
-                if (ux.tag != uy.tag || ux.fields.length != uy.fields.length) {
+                if (ux.tag() != uy.tag() || ux.arity() != uy.arity()) {
                     return false;
                 }
-                for (int i = 0; i < ux.fields.length; i++) {
-                    push(work, ux.fields[i], uy.fields[i]);
-                }
-                return true;
+                return pushSlots(ux, uy, ux.arity(), work);
             }
             case Record rx -> {
-                if (!(y instanceof Record ry) || rx.fields.length != ry.fields.length) {
+                if (!(y instanceof Record ry) || rx.arity() != ry.arity()) {
                     return false;
                 }
-                for (int i = 0; i < rx.fields.length; i++) {
-                    push(work, rx.fields[i], ry.fields[i]);
-                }
-                return true;
+                return pushSlots(rx, ry, rx.arity(), work);
             }
             case Object[] ax -> {
                 if (!(y instanceof Object[] ay) || ax.length != ay.length) {
@@ -253,6 +249,35 @@ public final class Structural {
     }
 
     /**
+     * Slots {@code 0..n-1} of two shapes of the same family: a pair of typed slots of one kind is compared
+     * here, without boxing (Ints and Chars by value, Floats by IEEE {@code ==}, as a pushed pair of boxes
+     * would be); any other pair is pushed. Returns false if a typed pair is already unequal. Comparing
+     * by kind, never by class, makes a generic and a typed instance of one value equal (shapes.md
+     * "Generic walkers").
+     */
+    private static boolean pushSlots(Shape x, Shape y, int n, ArrayDeque<Object> work) {
+        for (int i = 0; i < n; i++) {
+            if (!pushSlot(x, y, i, work)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean pushSlot(Shape x, Shape y, int i, ArrayDeque<Object> work) {
+        int k = x.kind(i);
+        if (k == Shapes.KIND_BOXED || k != y.kind(i)) {
+            push(work, x.get(i), y.get(i));
+            return true;
+        }
+        return switch (k) {
+            case Shapes.KIND_INT -> x.getLong(i) == y.getLong(i);
+            case Shapes.KIND_FLOAT -> x.getDouble(i) == y.getDouble(i);
+            default -> x.getChar(i) == y.getChar(i);
+        };
+    }
+
+    /**
      * {@code dictEq} (Utils.cpp:865-913): walks both trees in order, in step, and pushes their key and
      * value pairs; colours and shape are ignored. A node that is not a Dict node ends that tree's walk.
      */
@@ -264,10 +289,11 @@ public final class Structural {
         while (!as.isEmpty() && !bs.isEmpty()) {
             Custom an = as.pop();
             Custom bn = bs.pop();
-            push(work, an.fields[1], bn.fields[1]);
-            push(work, an.fields[2], bn.fields[2]);
-            pushLeftSpine(as, asDictNode(an.fields[4]));
-            pushLeftSpine(bs, asDictNode(bn.fields[4]));
+            if (!pushSlot(an, bn, 1, work) || !pushSlot(an, bn, 2, work)) {
+                return false;
+            }
+            pushLeftSpine(as, asDictNode(an.get(4)));
+            pushLeftSpine(bs, asDictNode(bn.get(4)));
         }
         return as.isEmpty() && bs.isEmpty();
     }
@@ -277,9 +303,9 @@ public final class Structural {
     }
 
     private static void pushLeftSpine(ArrayDeque<Custom> stack, Custom node) {
-        while (node != null && node.tag == CTOR_DICT_RBNODE && node.fields.length == 5) {
+        while (node != null && node.tag() == CTOR_DICT_RBNODE && node.arity() == 5) {
             stack.push(node);
-            node = asDictNode(node.fields[3]);
+            node = asDictNode(node.get(3));
         }
     }
 
@@ -344,28 +370,32 @@ public final class Structural {
             }
             case Tuple2 x -> {
                 Tuple2 y = (Tuple2) b;
-                int o = cmpSlot(x.a, y.a);
-                return o != 0 ? o : cmpSlot(x.b, y.b);
+                int o = cmpSlotAt(x, y, 0);
+                return o != 0 ? o : cmpSlotAt(x, y, 1);
             }
             case Tuple3 x -> {
                 Tuple3 y = (Tuple3) b;
-                int o = cmpSlot(x.a, y.a);
+                int o = cmpSlotAt(x, y, 0);
                 if (o != 0) {
                     return o;
                 }
-                o = cmpSlot(x.b, y.b);
-                return o != 0 ? o : cmpSlot(x.c, y.c);
+                o = cmpSlotAt(x, y, 1);
+                return o != 0 ? o : cmpSlotAt(x, y, 2);
             }
             case Cons x -> {
                 Object p = x;
                 Object q = b;
                 while (p instanceof Cons pc && q instanceof Cons qc) {
-                    int o = cmpSlot(pc.head, qc.head);
+                    int k = pc.headKind();
+                    int o = k == Shapes.KIND_BOXED || k != qc.headKind() ? cmpSlot(pc.head(), qc.head())
+                            : k == Shapes.KIND_INT ? Long.compare(pc.headLong(), qc.headLong())
+                            : k == Shapes.KIND_FLOAT ? compareFloat(pc.headDouble(), qc.headDouble())
+                            : Integer.compareUnsigned(pc.headChar(), qc.headChar());
                     if (o != 0) {
                         return o;
                     }
-                    p = pc.tail;
-                    q = qc.tail;
+                    p = pc.tail();
+                    q = qc.tail();
                 }
                 boolean pMore = p instanceof Cons;
                 boolean qMore = q instanceof Cons;
@@ -381,6 +411,22 @@ public final class Structural {
                 return 0;
             }
         }
+    }
+
+    /**
+     * {@code compareUnboxableSlot}: slot {@code i} of two tuples; a pair of typed slots of one kind is
+     * ordered here without boxing, exactly as {@link #cmp} orders the two boxes.
+     */
+    private static int cmpSlotAt(Shape x, Shape y, int i) {
+        int k = x.kind(i);
+        if (k == Shapes.KIND_BOXED || k != y.kind(i)) {
+            return cmpSlot(x.get(i), y.get(i));
+        }
+        return switch (k) {
+            case Shapes.KIND_INT -> Long.compare(x.getLong(i), y.getLong(i));
+            case Shapes.KIND_FLOAT -> compareFloat(x.getDouble(i), y.getDouble(i));
+            default -> Integer.compareUnsigned(x.getChar(i), y.getChar(i));
+        };
     }
 
     /**

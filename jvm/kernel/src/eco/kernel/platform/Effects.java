@@ -5,6 +5,7 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Record;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -153,17 +154,17 @@ public final class Effects {
 
     /** {@code Platform.batch}. */
     public static Object batch(Object bags) {
-        return new Custom(FX_NODE, new Object[] {bags});
+        return Shapes.custom(FX_NODE, bags);
     }
 
     /** {@code Platform.map}. */
     public static Object map(Object tagger, Object bag) {
-        return new Custom(FX_MAP, new Object[] {tagger, bag});
+        return Shapes.custom(FX_MAP, tagger, bag);
     }
 
     /** {@code Platform.leaf}. */
     public static Object leaf(Object home, Object value) {
-        return new Custom(FX_LEAF, new Object[] {home, value});
+        return Shapes.custom(FX_LEAF, home, value);
     }
 
     // --- Worker ------------------------------------------------------------------------------------
@@ -178,21 +179,21 @@ public final class Effects {
         registerCoreManagers();
         EventLoop.bindEcoThread();
         Ports.attachHost();
-        Object[] f = ((Record) impl).fields;
-        Object init = f[0];
-        Object subscriptions = f[1];
-        Object update = f[2];
+        Record f = (Record) impl;
+        Object init = f.get(0);
+        Object subscriptions = f.get(1);
+        Object update = f.get(2);
 
         Object flags = Flags.make();
         Tuple2 initPair = (Tuple2) Closure.apply1(init, flags);
-        model = initPair.a;
-        Object cmd0 = initPair.b;
+        model = initPair.get(0);
+        Object cmd0 = initPair.get(1);
 
         // workerSendToAppEvaluator: update, store the model, subscriptions, queue the effects.
         java.util.function.Consumer<Object> sendToApp = msg -> {
             Tuple2 pair = (Tuple2) Closure.apply2(update, msg, model);
-            model = pair.a;
-            Object newCmd = pair.b;
+            model = pair.get(0);
+            Object newCmd = pair.get(1);
             Object newSubs = Closure.apply1(subscriptions, model);
             enqueueEffects(newCmd, newSubs);
         };
@@ -314,14 +315,14 @@ public final class Effects {
                 continue;
             }
             Object taggers = item.taggers();
-            switch (node.tag) {
+            switch (node.tag()) {
                 case FX_LEAF -> {
-                    String home = node.fields[0] instanceof String s ? s : "";
+                    String home = node.get(0) instanceof String s ? s : "";
                     Gathered g = scratch.get(home);
                     if (g == null) {
                         continue;
                     }
-                    Object value = node.fields[1];
+                    Object value = node.get(1);
                     Object effect;
                     if (taggers == Empty.INSTANCE) {
                         effect = value;
@@ -339,14 +340,14 @@ public final class Effects {
                 }
                 case FX_NODE -> {
                     ArrayList<Object> children = new ArrayList<>();
-                    for (Object l = node.fields[0]; l instanceof Cons c; l = c.tail) {
-                        children.add(c.head);
+                    for (Object l = node.get(0); l instanceof Cons c; l = c.tail()) {
+                        children.add(c.head());
                     }
                     for (int i = children.size() - 1; i >= 0; i--) {
                         stack.push(new Pending(children.get(i), taggers));
                     }
                 }
-                case FX_MAP -> stack.push(new Pending(node.fields[1], new Cons(node.fields[0], taggers)));
+                case FX_MAP -> stack.push(new Pending(node.get(1), Shapes.cons(node.get(0), taggers)));
                 default -> {
                     // Not a bag: ignored, as natively.
                 }
@@ -357,8 +358,8 @@ public final class Effects {
     /** {@code PlatformRuntime::applyTaggers}: applies the taggers, innermost first. */
     static Object applyTaggers(Object taggers, Object value) {
         Object result = value;
-        for (Object l = taggers; l instanceof Cons c; l = c.tail) {
-            result = Closure.apply1(c.head, result);
+        for (Object l = taggers; l instanceof Cons c; l = c.tail()) {
+            result = Closure.apply1(c.head(), result);
         }
         return result;
     }

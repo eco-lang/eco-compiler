@@ -43,11 +43,11 @@ public final class Encoder {
     static final long JVM_MAX_BYTES = Integer.MAX_VALUE - 8;
 
     private static long longField(Custom c, int i) {
-        return ((Long) c.fields[i]).longValue();
+        return c.getLong(i);
     }
 
     private static double floatField(Custom c, int i) {
-        return ((Double) c.fields[i]).doubleValue();
+        return c.getDouble(i);
     }
 
     /** {@code endiannessHPointerToBool} (BytesExports.cpp:144-146): BE is the nullary constructor with tag 1. */
@@ -64,13 +64,13 @@ public final class Encoder {
         if (!(node instanceof Custom c)) {
             return 0;
         }
-        return switch (c.tag) {
+        return switch (c.tag()) {
             case I8, U8 -> 1;
             case I16, U16 -> 2;
             case I32, U32, F32 -> 4;
             case F64 -> 8;
             case SEQ, UTF8 -> longField(c, 0);
-            case BYTES -> ElmBytes.width(c.fields[0]);
+            case BYTES -> ElmBytes.width(c.get(0));
             default -> 0;
         };
     }
@@ -120,11 +120,11 @@ public final class Encoder {
         Object node = root;
         while (true) {
             if (node instanceof Custom c) {
-                switch (c.tag) {
+                switch (c.tag()) {
                     case I8, U8 -> buf[o++] = (byte) longField(c, 0);
                     case I16, U16 -> {
                         long v = longField(c, 1);
-                        if (isBigEndian(c.fields[0])) {
+                        if (isBigEndian(c.get(0))) {
                             buf[o++] = (byte) (v >>> 8);
                             buf[o++] = (byte) v;
                         } else {
@@ -132,24 +132,24 @@ public final class Encoder {
                             buf[o++] = (byte) (v >>> 8);
                         }
                     }
-                    case I32, U32 -> o = put32(buf, o, (int) longField(c, 1), isBigEndian(c.fields[0]));
+                    case I32, U32 -> o = put32(buf, o, (int) longField(c, 1), isBigEndian(c.get(0)));
                     case F32 -> {
                         // static_cast<float> then the raw bits: round to nearest, NaN payload kept.
                         int bits = Float.floatToRawIntBits((float) floatField(c, 1));
-                        o = put32(buf, o, bits, isBigEndian(c.fields[0]));
+                        o = put32(buf, o, bits, isBigEndian(c.get(0)));
                     }
                     case F64 -> {
                         long bits = Double.doubleToRawLongBits(floatField(c, 1));
-                        boolean be = isBigEndian(c.fields[0]);
+                        boolean be = isBigEndian(c.get(0));
                         for (int k = 0; k < 8; k++) {
                             int shift = be ? 56 - 8 * k : 8 * k;
                             buf[o++] = (byte) (bits >>> shift);
                         }
                     }
-                    case SEQ -> pending.push(c.fields[1]);
-                    case UTF8 -> o = Utf8.encodeInto(c.fields[1], buf, o);
+                    case SEQ -> pending.push(c.get(1));
+                    case UTF8 -> o = Utf8.encodeInto(c.get(1), buf, o);
                     case BYTES -> {
-                        Object b = c.fields[0];
+                        Object b = c.get(0);
                         ElmBytes.copyTo(b, buf, o);
                         o += ElmBytes.width(b);
                     }
@@ -163,8 +163,8 @@ public final class Encoder {
             while (!pending.isEmpty()) {
                 Object list = pending.pop();
                 if (list instanceof Cons cell) {
-                    pending.push(cell.tail);
-                    node = cell.head;
+                    pending.push(cell.tail());
+                    node = cell.head();
                     break;
                 }
             }

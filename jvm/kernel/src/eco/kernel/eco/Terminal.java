@@ -11,6 +11,7 @@ import eco.runtime.Custom;
 import eco.runtime.EcoMain;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileDescriptor;
@@ -70,7 +71,7 @@ public final class Terminal {
             long cols = size == null ? 0 : size[0];
             long rows = size == null ? 0 : size[1];
             Object conf = Rt.tuple3((long) colorDepth(), cols, rows);
-            return Task.succeed(new Custom(0, new Object[] {conf}));
+            return Task.succeed(Shapes.custom(0, conf));
         });
     }
 
@@ -447,8 +448,8 @@ public final class Terminal {
             List<Object> wanted = new ArrayList<>();
             for (Object o : subs) { // in subscription order, as natively (OnEmptyEventLoopTwoSubsTest)
                 Custom sub = (Custom) o;
-                if (sub.tag == 0) {
-                    wanted.add(sub.fields[0]);
+                if (sub.tag() == 0) {
+                    wanted.add(sub.get(0));
                 }
             }
             taggers = wanted;
@@ -482,11 +483,11 @@ public final class Terminal {
         @Override
         public Object subMap(Object f, Object sub) {
             Custom s = (Custom) sub;
-            if (s.tag != 0) {
+            if (s.tag() != 0) {
                 return sub;
             }
-            Object tagger = s.fields[0];
-            return new Custom(0, new Object[] {Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(tagger, v)))});
+            Object tagger = s.get(0);
+            return Shapes.custom(0, Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(tagger, v))));
         }
     }
 }

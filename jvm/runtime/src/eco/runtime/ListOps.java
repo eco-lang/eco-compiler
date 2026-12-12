@@ -20,10 +20,22 @@ public final class ListOps {
 
     private static final Object NIL = Empty.INSTANCE;
 
+    /**
+     * The cells {@code cells} copied in order onto {@code tail}, each keeping its own head and class
+     * ({@link Cons#withTail}: no boxing of a typed head).
+     */
+    static Object copyCells(ArrayList<Cons> cells, Object tail) {
+        Object l = tail;
+        for (int i = cells.size() - 1; i >= 0; i--) {
+            l = cells.get(i).withTail(l);
+        }
+        return l;
+    }
+
     private static Object fromList(ArrayList<Object> xs, Object tail) {
         Object l = tail;
         for (int i = xs.size() - 1; i >= 0; i--) {
-            l = new Cons(xs.get(i), l);
+            l = Shapes.cons(xs.get(i), l);
         }
         return l;
     }
@@ -31,8 +43,8 @@ public final class ListOps {
     /** {@code eco.list.map}: {@code f} over the elements first to last (SPAN_014). */
     public static Object map(Object f, Object list) {
         ArrayList<Object> out = new ArrayList<>();
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
-            out.add(Closure.apply1(f, c.head));
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
+            out.add(Closure.apply1(f, c.head()));
         }
         return fromList(out, NIL);
     }
@@ -41,8 +53,8 @@ public final class ListOps {
     public static Object indexedMap(Object f, Object list) {
         ArrayList<Object> out = new ArrayList<>();
         long i = 0;
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
-            out.add(Closure.apply2(f, Long.valueOf(i), c.head));
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
+            out.add(Closure.apply2(f, Long.valueOf(i), c.head()));
             i++;
         }
         return fromList(out, NIL);
@@ -58,8 +70,8 @@ public final class ListOps {
                 if (!(cur[k] instanceof Cons c)) {
                     return fromList(out, NIL);
                 }
-                args[k] = c.head;
-                cur[k] = c.tail;
+                args[k] = c.head();
+                cur[k] = c.tail();
             }
             out.add(Closure.apply(f, args));
         }
@@ -68,9 +80,9 @@ public final class ListOps {
     /** {@code eco.list.filter}: the elements {@code f} keeps ({@code f} returns a Bool), first to last. */
     public static Object filter(Object f, Object list) {
         ArrayList<Object> out = new ArrayList<>();
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
-            if (Closure.apply1(f, c.head) == Boolean.TRUE) {
-                out.add(c.head);
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
+            if (Closure.apply1(f, c.head()) == Boolean.TRUE) {
+                out.add(c.head());
             }
         }
         return fromList(out, NIL);
@@ -79,8 +91,8 @@ public final class ListOps {
     /** {@code eco.list.foldl}: {@code f x acc} over the elements first to last. */
     public static Object foldl(Object f, Object acc, Object list) {
         Object a = acc;
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
-            a = Closure.apply2(f, c.head, a);
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
+            a = Closure.apply2(f, c.head(), a);
         }
         return a;
     }
@@ -88,8 +100,8 @@ public final class ListOps {
     /** {@code eco.list.foldr}: {@code f x acc} over the elements last to first. */
     public static Object foldr(Object f, Object acc, Object list) {
         ArrayList<Object> xs = new ArrayList<>();
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
-            xs.add(c.head);
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
+            xs.add(c.head());
         }
         Object a = acc;
         for (int i = xs.size() - 1; i >= 0; i--) {
@@ -100,8 +112,8 @@ public final class ListOps {
 
     /** {@code eco.list.any}: first to last until {@code f} returns True; a Bool. */
     public static Object any(Object f, Object list) {
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
-            if (Closure.apply1(f, c.head) == Boolean.TRUE) {
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
+            if (Closure.apply1(f, c.head()) == Boolean.TRUE) {
                 return Boolean.TRUE;
             }
         }
@@ -110,8 +122,8 @@ public final class ListOps {
 
     /** {@code eco.list.all}: first to last until {@code f} returns False; a Bool. */
     public static Object all(Object f, Object list) {
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
-            if (Closure.apply1(f, c.head) != Boolean.TRUE) {
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
+            if (Closure.apply1(f, c.head()) != Boolean.TRUE) {
                 return Boolean.FALSE;
             }
         }
@@ -121,7 +133,7 @@ public final class ListOps {
     /** {@code eco.list.length}. */
     public static long length(Object list) {
         long n = 0;
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
             n++;
         }
         return n;
@@ -130,8 +142,8 @@ public final class ListOps {
     /** {@code eco.list.reverse}: a new list (Empty for an empty one). */
     public static Object reverse(Object list) {
         Object r = NIL;
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
-            r = new Cons(c.head, r);
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
+            r = c.withTail(r);
         }
         return r;
     }
@@ -143,22 +155,22 @@ public final class ListOps {
     public static Object concat(Object lists) {
         ArrayList<Object> inner = new ArrayList<>();
         int last = -1;
-        for (Object p = lists; p instanceof Cons c; p = c.tail) {
-            if (c.head instanceof Cons) {
+        for (Object p = lists; p instanceof Cons c; p = c.tail()) {
+            if (c.head() instanceof Cons) {
                 last = inner.size();
             }
-            inner.add(c.head);
+            inner.add(c.head());
         }
         if (last < 0) {
             return NIL;
         }
-        ArrayList<Object> out = new ArrayList<>();
+        ArrayList<Cons> out = new ArrayList<>();
         for (int i = 0; i < last; i++) {
-            for (Object p = inner.get(i); p instanceof Cons c; p = c.tail) {
-                out.add(c.head);
+            for (Object p = inner.get(i); p instanceof Cons c; p = c.tail()) {
+                out.add(c);
             }
         }
-        return fromList(out, inner.get(last));
+        return copyCells(out, inner.get(last));
     }
 
     /** {@code eco.list.take}: Empty when n <= 0, the list itself when n reaches its length, else a copy. */
@@ -169,19 +181,19 @@ public final class ListOps {
         if (n >= length(list)) {
             return list;
         }
-        ArrayList<Object> out = new ArrayList<>();
+        ArrayList<Cons> out = new ArrayList<>();
         Object p = list;
-        for (long i = 0; i < n && p instanceof Cons c; i++, p = c.tail) {
-            out.add(c.head);
+        for (long i = 0; i < n && p instanceof Cons c; i++, p = c.tail()) {
+            out.add(c);
         }
-        return fromList(out, NIL);
+        return copyCells(out, NIL);
     }
 
     /** {@code eco.list.drop}: the suffix after the first n elements, shared. */
     public static Object drop(long n, Object list) {
         Object p = list;
         for (long i = 0; i < n && p instanceof Cons c; i++) {
-            p = c.tail;
+            p = c.tail();
         }
         return p;
     }
@@ -212,8 +224,8 @@ public final class ListOps {
      */
     public static Object sortWith(Object f, Object list) {
         ArrayList<Object> es = new ArrayList<>();
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
-            es.add(c.head);
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
+            es.add(c.head());
         }
         int n = es.size();
         if (n < 2) {
@@ -254,7 +266,7 @@ public final class ListOps {
         }
         Object r = NIL;
         for (int i = n - 1; i >= 0; i--) {
-            r = new Cons(e[src[i]], r);
+            r = Shapes.cons(e[src[i]], r);
         }
         return r;
     }

@@ -571,7 +571,7 @@ generateExpr ctx0 expr =
                         Nothing ->
                             crash ("Expr.generateExpr: MONO_001 record access of field " ++ fieldName ++ " not in the record's layout")
             in
-            generateRecordAccess ctx record fieldInfo.index fieldInfo.isUnboxed fieldType
+            generateRecordAccess ctx record fieldInfo.index (Ops.projectionLayout ctx (\_ -> Types.recordSlotKinds layout)) fieldInfo.isUnboxed fieldType
 
         Mono.MonoRecordUpdate record namedUpdates _ ->
             let
@@ -3873,6 +3873,10 @@ emitPsplitSlotArg ctx plan parg =
                 ( varName, varTy ) =
                     Ctx.lookupVar ctx v
 
+                -- The split value's slots are all of its slots (JVM_CGEN_009).
+                kinds =
+                    Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind plan.slotTypes)
+
                 ( opsRev, pairsRev, ctxOut ) =
                     List.foldl
                         (\( idx, slotTy ) ( oa, pa, ca ) ->
@@ -3884,13 +3888,13 @@ emitPsplitSlotArg ctx plan parg =
                                     case plan.spec of
                                         Ctx.SplitTuple layout ->
                                             if Mono.tupleArity layout.elements == 2 then
-                                                Ops.ecoProjectTuple2Agg ca1 pv idx slotTy ( varName, varTy )
+                                                Ops.ecoProjectTuple2Agg ca1 pv idx kinds slotTy ( varName, varTy )
 
                                             else
-                                                Ops.ecoProjectTuple3Agg ca1 pv idx slotTy ( varName, varTy )
+                                                Ops.ecoProjectTuple3Agg ca1 pv idx kinds slotTy ( varName, varTy )
 
                                         Ctx.SplitCtor _ ->
-                                            Ops.ecoProjectCustomAgg ca1 pv idx slotTy ( varName, varTy )
+                                            Ops.ecoProjectCustomAgg ca1 pv idx kinds slotTy ( varName, varTy )
                             in
                             ( projOp :: oa, ( pv, slotTy ) :: pa, ca2 )
                         )
@@ -4208,7 +4212,8 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                     Ctx.freshVar ctx1b
 
                                 ( ctx1d, projectOp ) =
-                                    Ops.ecoProjectCustom ctx1c innerVar 0 Types.ecoValue (Tuple.first decoderVar)
+                                    -- A Decoder is one boxed field (JVM_CGEN_009).
+                                    Ops.ecoProjectCustom ctx1c innerVar 0 (Ops.projectionLayout ctx1c (\_ -> [ 0 ])) Types.ecoValue (Tuple.first decoderVar)
 
                                 kernelArgPairs : List ( String, MlirType )
                                 kernelArgPairs =
@@ -6614,14 +6619,15 @@ generateRecordCreate ctx fields layout recordType =
 
 
 {-| Generates a read of the field at layout position `index` of `record`,
-whose value is of the ABI type of `fieldType`. The layout stores a field
+whose value is of the ABI type of `fieldType`; `kinds` is the record's slot
+kinds, the projection's `layout` (`Ops.projectionLayout`, JVM\_CGEN\_009). The layout stores a field
 unboxed exactly when its type is Int, Float or Char, the types whose ABI is a
 primitive, so a field stored boxed is read as `!eco.value`; one whose
 `fieldType` has a primitive ABI is a layout disagreement (MONO\_029) and
 crashes the compile.
 -}
-generateRecordAccess : Ctx.Context -> Mono.MonoExpr -> Int -> Bool -> Mono.MonoType -> ExprResult
-generateRecordAccess ctx record index isUnboxed fieldType =
+generateRecordAccess : Ctx.Context -> Mono.MonoExpr -> Int -> List Int -> Bool -> Mono.MonoType -> ExprResult
+generateRecordAccess ctx record index kinds isUnboxed fieldType =
     let
         recordResult : ExprResult
         recordResult =
@@ -6636,7 +6642,7 @@ generateRecordAccess ctx record index isUnboxed fieldType =
     if isUnboxed then
         let
             ( ctx2, projectOp ) =
-                Ops.ecoProjectRecord ctx1 projectVar index fieldMlirType recordResult.resultVar
+                Ops.ecoProjectRecord ctx1 projectVar index kinds fieldMlirType recordResult.resultVar
         in
         { ops = recordResult.ops ++ [ projectOp ]
         , resultVar = projectVar
@@ -6647,7 +6653,7 @@ generateRecordAccess ctx record index isUnboxed fieldType =
     else if Types.isEcoValueType fieldMlirType then
         let
             ( ctx2, projectOp ) =
-                Ops.ecoProjectRecord ctx1 projectVar index Types.ecoValue recordResult.resultVar
+                Ops.ecoProjectRecord ctx1 projectVar index kinds Types.ecoValue recordResult.resultVar
         in
         { ops = recordResult.ops ++ [ projectOp ]
         , resultVar = projectVar
@@ -6674,6 +6680,10 @@ generateRecordUpdate ctx record updates layout =
         updateArr : Array (Maybe Mono.MonoExpr)
         updateArr =
             pairsToSparseArray updates
+
+        -- The layout of the old record, on each projection of a field kept (JVM_CGEN_009).
+        kinds =
+            Ops.projectionLayout ctx (\_ -> Types.recordSlotKinds layout)
 
         ( fieldVarsAndTypesReversed, allOpsReversed, finalCtx ) =
             List.foldl
@@ -6706,7 +6716,7 @@ generateRecordUpdate ctx record updates layout =
                                     Ctx.freshVar accCtx
 
                                 ( ctxProj2, projectOp ) =
-                                    Ops.ecoProjectRecord ctxProj1 projectVar fieldInfo.index storageType recordResult.resultVar
+                                    Ops.ecoProjectRecord ctxProj1 projectVar fieldInfo.index kinds storageType recordResult.resultVar
                             in
                             ( ( projectVar, storageType ) :: accVarsTypes
                             , projectOp :: accOps
@@ -6950,6 +6960,10 @@ emitSpineYield ctx finalVar resultTy =
                     slotTys =
                         Mono.tupleToList (Types.tupleSlotTypes layout)
 
+                    -- JVM_CGEN_009
+                    kinds =
+                        Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind slotTys)
+
                     ( projOpsRev, pairsRev, ctxA ) =
                         List.foldl
                             (\( idx, slotTy ) ( opsAcc, pairsAcc, ctxAcc ) ->
@@ -6959,10 +6973,10 @@ emitSpineYield ctx finalVar resultTy =
 
                                     ( ctxP, projOp ) =
                                         if Mono.tupleArity layout.elements == 2 then
-                                            Ops.ecoProjectTuple2Agg ctxF pv idx slotTy ( finalVar, resultTy )
+                                            Ops.ecoProjectTuple2Agg ctxF pv idx kinds slotTy ( finalVar, resultTy )
 
                                         else
-                                            Ops.ecoProjectTuple3Agg ctxF pv idx slotTy ( finalVar, resultTy )
+                                            Ops.ecoProjectTuple3Agg ctxF pv idx kinds slotTy ( finalVar, resultTy )
                                 in
                                 ( projOp :: opsAcc, ( pv, slotTy ) :: pairsAcc, ctxP )
                             )

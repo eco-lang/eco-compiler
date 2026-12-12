@@ -108,10 +108,10 @@ public final class TestHosts implements PortHost {
     /** Field {@code name} of record value {@code v} of type {@code typeId}. */
     static Object field(Object v, long typeId, String name) {
         int slot = fieldSlot(typeId, name);
-        if (slot < 0 || !(v instanceof Record r) || slot >= r.fields.length) {
+        if (slot < 0 || !(v instanceof Record r) || slot >= r.arity()) {
             throw new IllegalStateException("host: no field " + name + " in a value of type " + typeId);
         }
-        return r.fields[slot];
+        return r.get(slot);
     }
 
     /** The tag of constructor {@code name} of custom type {@code typeId}. */

@@ -42,11 +42,13 @@ runner (sub-plan 07) and `--output=x.jar` (sub-plan 08) should do the same.
   "bytesFusion": { "enabled": false, "decode": false },
   "kernelGcLeaf": false,
   "arrayTemplates": false,
-  "spanIntrinsics": false
+  "spanIntrinsics": false,
+  "projectionLayouts": true
 }
 ```
 
 `list.chunks` is **on** (2026-12-12, master ruling on the ListMapTemplate* tests): see §2.1.
+`projectionLayouts` is **on** (phase 3, F6): it adds an attribute and removes nothing (§4c).
 
 Effect of each switch, measured two ways: the 1,100 candidate programs that compile, under the
 default config and under the profile (`census/default-vs-profile.tsv`), and a 30-program sample
@@ -67,6 +69,7 @@ flipped, `v-p-X` = profile with X flipped). Corpus counts are default → profil
 | **`bytesFusion.decode`** (new, §4b) | on | **off** | decoder fusion: every `eco.span.{cursor,require,advance,extract,read,read_scalar}` and `eco.string.utf8_decode` a fused `Bytes.Decode.decode` emits; the decode stays an `Elm_Kernel_Bytes_decode` call |
 | `kernelGcLeaf` | on | **off** | the `eco.gc_leaf` attribute (6 → 0) |
 | `arrayTemplates` | on | **off** | `eco.array.map/indexed_map/initialize/foldl/foldr` (140/22/72/166/266 → 0) |
+| **`projectionLayouts`** (new, phase 3, §4c) | off | **on** | nothing: it adds `layout` (the slot kinds of the object read) to every `eco.project.record/custom/tuple2/tuple3`, which the per-layout classes are keyed by |
 | **`spanIntrinsics`** (new, §4) | on | **off** | every `eco.span.*` op except String `eco.span.length`, and `eco.string.{shape,width,utf8_enabled,rest_view,reverse,append,foldl,foldr,any,all,map,filter}`; on the sample, flipping it back adds 2,013 span ops, 599 `eco.string.*` ops, `arith.maxsi/minsi/muli/trunci` and 431 `scf.if` |
 
 Left on (each measured by flipping it on top of the profile):
@@ -163,6 +166,55 @@ unconditional span-emitting intrinsic was found: the only span emitters are `Arr
 `ParserSpan` (all under `spanIntrinsics`, `StringLength` under `stringLengthOp`) and
 `BytesFusion.Emit` (under `bytesFusion.enabled` / `bytesFusion.decode`). `eco.int.bitmap_index`
 (eco/system's `Bitmap.index`, ungated) is plain value arithmetic and is lowered instead.
+
+## 4c. The compiler change: `projectionLayouts` (phase 3, sub-plan 01, F6)
+
+A construct op carries the layout of the object it builds in its operand types (and `slot_kinds`,
+`unboxed_bitmap`); a projection carries only its index and result type, so the JVM backend could
+not tell which per-layout class (F5) an `eco.project.*` reads. The compiler knows the layout at
+every projection site, so it writes it down, behind a switch that is the opposite polarity of
+`spanIntrinsics`: off by default, on in the profile (`list.chunks` is the other forced `true`).
+
+- `runtime/src/codegen/Ops.td`: `OptionalAttr<DenseI8ArrayAttr>:$layout` on `eco.project.record`,
+  `.custom`, `.tuple2`, `.tuple3` (the formats gain `prop-dict`; absent, nothing prints, so every
+  existing text fixture and dump is unchanged). Printed `<layout = [1, 0]>`; written by hand
+  `<{layout = array<i8: 1, 0>}>`. No constructor tag: classes are keyed by kinds alone (F5).
+- `runtime/src/codegen/EcoOps.cpp` `verifyProjectionLayout`: entry count (record 1..2047, custom
+  1..2040, tuple exactly 2/3), kinds 0..3, index within the layout, the kind at the index equal to
+  the result type's (an `i1` result is rejected: Bool is boxed), and equality with the defining
+  construct's kinds when the operand is one. Fixtures `test/codegen/project_layout_*.mlir` (one
+  executable, seven `*_rejected`).
+- `compiler/src/Compiler/Config.elm`: `projectionLayouts : Bool`, file key `projectionLayouts`,
+  `default` `False`, `hash` token `playout=1` **only when on**; `jvmProfile` forces it `True`.
+- `compiler/src/Compiler/GenerateMlir/Ops.elm`: every projection builder takes the layout
+  (`ecoProjectRecord/Custom/Tuple2/Tuple3` and their `Agg` forms) and writes it only under the
+  switch (`withLayout`); `projectionLayout` computes a site's layout only under the switch, so the
+  default path does no extra work and cannot crash; `layoutAttrs` for `CompareSpan.project`. Call
+  sites: `Patterns.elm` (tuple element: the tuple type; constructor field and wrapper unbox: the
+  registered shape that gives the field; record field: `computeRecordLayout`), `Expr.elm` (record
+  access and update, the `Bytes.Decode` decoder field, split and sret slots), `TailRec.elm`,
+  `Functions.elm` (split and sret slots), `CompareSpan.elm` (tuple comparison).
+- The elm-mlir bytecode writer keeps the attribute (only `_operand_types` is dropped); `eco-jvmc`
+  accepts it and, for now, ignores it, as the native lowering does.
+
+**Native neutrality:** 40 E2E programs (the 30-program sample plus 10 record/tuple/custom-heavy
+ones) compiled under the default config by the compiler before the edit
+(`/tmp/jvm3/p01/guida.pre.js`) and after it: **all 40 bytecode files byte-identical and the same
+settings hash string**. Under the old profile file the two compilers also agree byte for byte.
+Under the new profile versus the old one with the old compiler, the only text difference is the
+attribute: 21 programs differ, each only by `<layout = [...]>` on its projections (1,361
+projections: 152 record, 1,067 custom, 140 tuple2, 2 tuple3), and the 19 others (no projection)
+are identical; the hash string gains exactly `|playout=1`.
+
+**Completeness:** `test/scripts/jvm-check-projection-layouts.sh <corpus dir or .mlir>...` dumps
+each program with `ecoc --emit=mlir` (verifying it) and fails on any projection of the four kinds
+without `layout`. Results (2026-12-12): the regenerated corpus (`corpus/jvm`, 1,859 programs:
+e2e and stress tiers plus 28 stale out-of-tier files recompiled) has 121,214 projections, all
+with `layout` (record 28,272, custom 65,719, tuple2 19,271, tuple3 7,952); the compiler's own MLIR
+(bootstrap `stage1`, M1) has 168,222, all with `layout` (record 40,220, custom 89,514, tuple2
+31,401, tuple3 7,087). No corpus program fails the verifier. Gates with the attribute present and
+ignored by the lowering: E2E 1,913 pass / 6 skip, stress 115, fixtures 243 (235 + 8 new),
+`jvm-lowering-test` 15, `run-jar-output-tests` 9, `elm-tests` 918 + 22,566.
 
 ## 5. Shapes the lowering relies on
 

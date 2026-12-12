@@ -7,6 +7,7 @@ import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
 
@@ -42,32 +43,32 @@ public final class V {
     public static Object list(Object... xs) {
         Object l = Empty.INSTANCE;
         for (int k = xs.length - 1; k >= 0; k--) {
-            l = new Cons(xs[k], l);
+            l = Shapes.cons(xs[k], l);
         }
         return l;
     }
 
     public static Object t2(Object a, Object b) {
-        return new Tuple2(a, b);
+        return Shapes.tuple2(a, b);
     }
 
     public static Object t3(Object a, Object b, Object c) {
-        return new Tuple3(a, b, c);
+        return Shapes.tuple3(a, b, c);
     }
 
     /** A record with fields in layout order. */
     public static Object rec(Object... fields) {
-        return fields.length == 0 ? Empty.INSTANCE : new Record(fields);
+        return fields.length == 0 ? Empty.INSTANCE : Shapes.record(fields);
     }
 
     /** A constructor: a Custom with fields, or a NullCons without. */
     public static Object ctor(int tag, Object... fields) {
-        return fields.length == 0 ? NullCons.of(tag) : new Custom(tag, fields);
+        return fields.length == 0 ? NullCons.of(tag) : Shapes.custom(tag, fields);
     }
 
     /** Maybe as the compiler builds it here: Just is tag 0 with one field, Nothing is Empty. */
     public static Object just(Object v) {
-        return new Custom(0, new Object[] {v});
+        return Shapes.custom(0, new Object[] {v});
     }
 
     /** elm/core's Dict colours in the corpus tables: Red tag 0, Black tag 1. */
@@ -78,7 +79,7 @@ public final class V {
 
     /** RBNode_elm_builtin colour key value left right, tag 0xFFFF. */
     public static Object node(Object color, Object k, Object v, Object left, Object right) {
-        return new Custom(0xFFFF, new Object[] {color, k, v, left, right});
+        return Shapes.custom(0xFFFF, color, k, v, left, right);
     }
 
     /** A balanced-enough Dict of the given sorted keys and values (shape does not matter to printing). */

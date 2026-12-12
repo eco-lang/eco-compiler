@@ -1,0 +1,423 @@
+file	pattern	count
+kernel/src/eco/kernel/eco/ChildProcess.java	new Tuple2(	1
+kernel/src/eco/kernel/eco/ChildProcess.java	.a/.b/.c (tuple files)	2
+kernel/src/eco/kernel/eco/ChildProcess.java	(Tuple2)/(Tuple3)	1
+kernel/src/eco/kernel/eco/ChildProcess.java	(Long)/(Double)/(ElmChar) cast	2
+kernel/src/eco/kernel/eco/Dynamic.java	.fields	9
+kernel/src/eco/kernel/eco/Dynamic.java	new Custom(	2
+kernel/src/eco/kernel/eco/Dynamic.java	new Cons(	1
+kernel/src/eco/kernel/eco/Dynamic.java	.tag	1
+kernel/src/eco/kernel/eco/Dynamic.java	instanceof Custom	1
+kernel/src/eco/kernel/eco/Dynamic.java	(Custom)	1
+kernel/src/eco/kernel/eco/Dynamic.java	Long.valueOf	4
+kernel/src/eco/kernel/eco/Dynamic.java	Double.valueOf	1
+kernel/src/eco/kernel/eco/Dynamic.java	ElmChar.of	1
+kernel/src/eco/kernel/eco/Dynamic.java	(Long)/(Double)/(ElmChar) cast	6
+kernel/src/eco/kernel/eco/FNV.java	(Custom)	2
+kernel/src/eco/kernel/eco/FNV.java	ElmChar.of	1
+kernel/src/eco/kernel/eco/FileSystem.java	Rt.tuple2(	1
+kernel/src/eco/kernel/eco/FileSystem.java	Rt.cons(	2
+kernel/src/eco/kernel/eco/HttpServer.java	.fields	6
+kernel/src/eco/kernel/eco/HttpServer.java	new Custom(	1
+kernel/src/eco/kernel/eco/HttpServer.java	new Tuple2(	3
+kernel/src/eco/kernel/eco/HttpServer.java	new Tuple3(	3
+kernel/src/eco/kernel/eco/HttpServer.java	new Cons(	2
+kernel/src/eco/kernel/eco/HttpServer.java	.head	2
+kernel/src/eco/kernel/eco/HttpServer.java	.tail	2
+kernel/src/eco/kernel/eco/HttpServer.java	.tag	2
+kernel/src/eco/kernel/eco/HttpServer.java	.a/.b/.c (tuple files)	18
+kernel/src/eco/kernel/eco/HttpServer.java	instanceof Custom	1
+kernel/src/eco/kernel/eco/HttpServer.java	instanceof Cons	2
+kernel/src/eco/kernel/eco/HttpServer.java	(Custom)	4
+kernel/src/eco/kernel/eco/HttpServer.java	(Tuple2)/(Tuple3)	8
+kernel/src/eco/kernel/eco/HttpServer.java	(Long)/(Double)/(ElmChar) cast	2
+kernel/src/eco/kernel/eco/HttpStream.java	.fields	2
+kernel/src/eco/kernel/eco/HttpStream.java	new Tuple2(	1
+kernel/src/eco/kernel/eco/HttpStream.java	new Tuple3(	3
+kernel/src/eco/kernel/eco/HttpStream.java	new Cons(	1
+kernel/src/eco/kernel/eco/HttpStream.java	.head	1
+kernel/src/eco/kernel/eco/HttpStream.java	.tail	1
+kernel/src/eco/kernel/eco/HttpStream.java	.a/.b/.c (tuple files)	8
+kernel/src/eco/kernel/eco/HttpStream.java	instanceof Cons	1
+kernel/src/eco/kernel/eco/HttpStream.java	(Custom)	1
+kernel/src/eco/kernel/eco/HttpStream.java	(Tuple2)/(Tuple3)	3
+kernel/src/eco/kernel/eco/HttpStream.java	(Long)/(Double)/(ElmChar) cast	1
+kernel/src/eco/kernel/eco/JsonAuto.java	new Custom(	1
+kernel/src/eco/kernel/eco/JsonAuto.java	Long.valueOf	1
+kernel/src/eco/kernel/eco/MVar.java	ElmChar.of	1
+kernel/src/eco/kernel/eco/SeqDictTrie.java	.fields	10
+kernel/src/eco/kernel/eco/SeqDictTrie.java	new Custom(	4
+kernel/src/eco/kernel/eco/SeqDictTrie.java	new Cons(	1
+kernel/src/eco/kernel/eco/SeqDictTrie.java	.head	1
+kernel/src/eco/kernel/eco/SeqDictTrie.java	.tail	1
+kernel/src/eco/kernel/eco/SeqDictTrie.java	.tag	4
+kernel/src/eco/kernel/eco/SeqDictTrie.java	instanceof Custom	1
+kernel/src/eco/kernel/eco/SeqDictTrie.java	instanceof Cons	1
+kernel/src/eco/kernel/eco/SeqDictTrie.java	(Custom)	5
+kernel/src/eco/kernel/eco/SeqDictTrie.java	(Long)/(Double)/(ElmChar) cast	1
+kernel/src/eco/kernel/eco/Stream.java	Long.valueOf	3
+kernel/src/eco/kernel/eco/Stream.java	Double.valueOf	3
+kernel/src/eco/kernel/eco/Stream.java	ElmChar.of	3
+kernel/src/eco/kernel/eco/System.java	.fields	3
+kernel/src/eco/kernel/eco/System.java	new Custom(	1
+kernel/src/eco/kernel/eco/System.java	new Cons(	3
+kernel/src/eco/kernel/eco/System.java	Rt.tuple2(	2
+kernel/src/eco/kernel/eco/System.java	Rt.tuple3(	3
+kernel/src/eco/kernel/eco/System.java	.tag	4
+kernel/src/eco/kernel/eco/System.java	(Custom)	3
+kernel/src/eco/kernel/eco/Terminal.java	.fields	2
+kernel/src/eco/kernel/eco/Terminal.java	new Custom(	2
+kernel/src/eco/kernel/eco/Terminal.java	Rt.tuple2(	1
+kernel/src/eco/kernel/eco/Terminal.java	Rt.tuple3(	1
+kernel/src/eco/kernel/eco/Terminal.java	.tag	2
+kernel/src/eco/kernel/eco/Terminal.java	(Custom)	2
+kernel/src/eco/kernel/eco/ValueHash.java	.fields	27
+kernel/src/eco/kernel/eco/ValueHash.java	.head	1
+kernel/src/eco/kernel/eco/ValueHash.java	.tail	1
+kernel/src/eco/kernel/eco/ValueHash.java	.tag	16
+kernel/src/eco/kernel/eco/ValueHash.java	.a/.b/.c (tuple files)	5
+kernel/src/eco/kernel/eco/ValueHash.java	instanceof Record	1
+kernel/src/eco/kernel/eco/ValueHash.java	instanceof Custom	7
+kernel/src/eco/kernel/eco/ValueHash.java	instanceof Cons	1
+kernel/src/eco/kernel/eco/ValueHash.java	(Custom)	2
+kernel/src/eco/kernel/eco/ValueHash.java	(Long)/(Double)/(ElmChar) cast	2
+kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	.fields	6
+kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	new Record(	1
+kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	new Custom(	8
+kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	new Tuple2(	1
+kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	new Tuple3(	1
+kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	new Cons(	1
+kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	.tag	4
+kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	(Custom)	2
+kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	Long.valueOf	3
+kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	Double.valueOf	3
+kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	ElmChar.of	2
+kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	(Long)/(Double)/(ElmChar) cast	1
+kernel/src/eco/kernel/eco/dynamic/JsonMapping.java	.fields	2
+kernel/src/eco/kernel/eco/dynamic/JsonMapping.java	new Custom(	1
+kernel/src/eco/kernel/eco/dynamic/JsonMapping.java	.tag	1
+kernel/src/eco/kernel/eco/dynamic/JsonMapping.java	(Custom)	2
+kernel/src/eco/kernel/eco/dynamic/JsonMapping.java	Long.valueOf	1
+kernel/src/eco/kernel/eco/dynamic/JsonMapping.java	(Long)/(Double)/(ElmChar) cast	4
+kernel/src/eco/kernel/eco/dynamic/Walker.java	.fields	19
+kernel/src/eco/kernel/eco/dynamic/Walker.java	.head	1
+kernel/src/eco/kernel/eco/dynamic/Walker.java	.tail	1
+kernel/src/eco/kernel/eco/dynamic/Walker.java	.tag	4
+kernel/src/eco/kernel/eco/dynamic/Walker.java	.a/.b/.c (tuple files)	5
+kernel/src/eco/kernel/eco/dynamic/Walker.java	instanceof Record	1
+kernel/src/eco/kernel/eco/dynamic/Walker.java	instanceof Custom	6
+kernel/src/eco/kernel/eco/dynamic/Walker.java	instanceof Tuple2	2
+kernel/src/eco/kernel/eco/dynamic/Walker.java	instanceof Tuple3	1
+kernel/src/eco/kernel/eco/dynamic/Walker.java	instanceof Cons	1
+kernel/src/eco/kernel/eco/dynamic/Walker.java	(Record)	1
+kernel/src/eco/kernel/eco/dynamic/Walker.java	(Custom)	1
+kernel/src/eco/kernel/eco/dynamic/Walker.java	(Tuple2)/(Tuple3)	1
+kernel/src/eco/kernel/eco/dynamic/Walker.java	instanceof Long/Double/ElmChar	3
+kernel/src/eco/kernel/elm/Basics.java	Long.valueOf	4
+kernel/src/eco/kernel/elm/Basics.java	Double.valueOf	4
+kernel/src/eco/kernel/elm/Basics.java	(Long)/(Double)/(ElmChar) cast	12
+kernel/src/eco/kernel/elm/Basics.java	instanceof Long/Double/ElmChar	4
+kernel/src/eco/kernel/elm/Browser.java	Rt.custom(	1
+kernel/src/eco/kernel/elm/Bytes.java	new Custom(	11
+kernel/src/eco/kernel/elm/Bytes.java	.a/.b/.c (tuple files)	1
+kernel/src/eco/kernel/elm/Bytes.java	instanceof Tuple2	1
+kernel/src/eco/kernel/elm/Debug.java	Long.valueOf	1
+kernel/src/eco/kernel/elm/Debug.java	Double.valueOf	1
+kernel/src/eco/kernel/elm/Debug.java	ElmChar.of	1
+kernel/src/eco/kernel/elm/Http.java	new Custom(	4
+kernel/src/eco/kernel/elm/JsArray.java	Rt.tuple2(	1
+kernel/src/eco/kernel/elm/JsArray.java	.head	1
+kernel/src/eco/kernel/elm/JsArray.java	.tail	1
+kernel/src/eco/kernel/elm/JsArray.java	instanceof Cons	2
+kernel/src/eco/kernel/elm/JsArray.java	Long.valueOf	5
+kernel/src/eco/kernel/elm/JsArray.java	Double.valueOf	3
+kernel/src/eco/kernel/elm/JsArray.java	ElmChar.of	3
+kernel/src/eco/kernel/elm/JsArray.java	(Long)/(Double)/(ElmChar) cast	1
+kernel/src/eco/kernel/elm/Json.java	new Custom(	4
+kernel/src/eco/kernel/elm/Json.java	.tag	4
+kernel/src/eco/kernel/elm/Json.java	Long.valueOf	4
+kernel/src/eco/kernel/elm/Json.java	Double.valueOf	3
+kernel/src/eco/kernel/elm/Json.java	ElmChar.of	3
+kernel/src/eco/kernel/elm/List.java	new Cons(	7
+kernel/src/eco/kernel/elm/List.java	.head	6
+kernel/src/eco/kernel/elm/List.java	.tail	8
+kernel/src/eco/kernel/elm/List.java	instanceof Cons	10
+kernel/src/eco/kernel/elm/List.java	Long.valueOf	1
+kernel/src/eco/kernel/elm/List.java	Double.valueOf	1
+kernel/src/eco/kernel/elm/List.java	ElmChar.of	1
+kernel/src/eco/kernel/elm/Parser.java	Rt.tuple2(	2
+kernel/src/eco/kernel/elm/Parser.java	Rt.tuple3(	2
+kernel/src/eco/kernel/elm/Parser.java	ElmChar.of	1
+kernel/src/eco/kernel/elm/Platform.java	ElmChar.of	1
+kernel/src/eco/kernel/elm/Regex.java	.fields	3
+kernel/src/eco/kernel/elm/Regex.java	new Cons(	5
+kernel/src/eco/kernel/elm/Regex.java	Rt.record(	1
+kernel/src/eco/kernel/elm/Regex.java	Rt.custom(	3
+kernel/src/eco/kernel/elm/Regex.java	.tag	1
+kernel/src/eco/kernel/elm/Regex.java	instanceof Record	1
+kernel/src/eco/kernel/elm/Regex.java	instanceof Custom	1
+kernel/src/eco/kernel/elm/Regex.java	Long.valueOf	5
+kernel/src/eco/kernel/elm/Regex.java	(Long)/(Double)/(ElmChar) cast	1
+kernel/src/eco/kernel/elm/Scheduler.java	ElmChar.of	2
+kernel/src/eco/kernel/elm/Str.java	new Cons(	1
+kernel/src/eco/kernel/elm/String.java	new Cons(	1
+kernel/src/eco/kernel/elm/String.java	Rt.custom(	3
+kernel/src/eco/kernel/elm/String.java	Rt.tuple2(	1
+kernel/src/eco/kernel/elm/String.java	.head	2
+kernel/src/eco/kernel/elm/String.java	.tail	2
+kernel/src/eco/kernel/elm/String.java	instanceof Cons	2
+kernel/src/eco/kernel/elm/String.java	Long.valueOf	2
+kernel/src/eco/kernel/elm/String.java	Double.valueOf	1
+kernel/src/eco/kernel/elm/String.java	ElmChar.of	7
+kernel/src/eco/kernel/elm/String.java	(Long)/(Double)/(ElmChar) cast	2
+kernel/src/eco/kernel/elm/String.java	instanceof Long/Double/ElmChar	2
+kernel/src/eco/kernel/elm/Time.java	Rt.custom(	4
+kernel/src/eco/kernel/elm/Url.java	Rt.custom(	1
+kernel/src/eco/kernel/elm/Utils.java	instanceof Cons	1
+kernel/src/eco/kernel/elm/Utils.java	instanceof Long/Double/ElmChar	8
+kernel/src/eco/kernel/elm/VirtualDom.java	.fields	3
+kernel/src/eco/kernel/elm/VirtualDom.java	new Custom(	13
+kernel/src/eco/kernel/elm/VirtualDom.java	new Cons(	1
+kernel/src/eco/kernel/elm/VirtualDom.java	.tag	1
+kernel/src/eco/kernel/elm/VirtualDom.java	instanceof Custom	1
+kernel/src/eco/kernel/elm/bytes/Encoder.java	.fields	10
+kernel/src/eco/kernel/elm/bytes/Encoder.java	.head	1
+kernel/src/eco/kernel/elm/bytes/Encoder.java	.tail	1
+kernel/src/eco/kernel/elm/bytes/Encoder.java	.tag	3
+kernel/src/eco/kernel/elm/bytes/Encoder.java	instanceof Custom	2
+kernel/src/eco/kernel/elm/bytes/Encoder.java	instanceof Cons	1
+kernel/src/eco/kernel/elm/bytes/Encoder.java	(Long)/(Double)/(ElmChar) cast	2
+kernel/src/eco/kernel/elm/bytes/Reads.java	new Tuple2(	6
+kernel/src/eco/kernel/elm/html/HtmlWriter.java	.fields	2
+kernel/src/eco/kernel/elm/html/HtmlWriter.java	.head	1
+kernel/src/eco/kernel/elm/html/HtmlWriter.java	.tail	1
+kernel/src/eco/kernel/elm/html/HtmlWriter.java	.tag	2
+kernel/src/eco/kernel/elm/html/HtmlWriter.java	.a/.b/.c (tuple files)	4
+kernel/src/eco/kernel/elm/html/HtmlWriter.java	instanceof Custom	1
+kernel/src/eco/kernel/elm/html/HtmlWriter.java	instanceof Tuple2	1
+kernel/src/eco/kernel/elm/html/HtmlWriter.java	instanceof Cons	1
+kernel/src/eco/kernel/elm/html/HtmlWriter.java	(Cons)	1
+kernel/src/eco/kernel/elm/html/JsonRead.java	.fields	3
+kernel/src/eco/kernel/elm/html/JsonRead.java	.tag	2
+kernel/src/eco/kernel/elm/html/JsonRead.java	instanceof Custom	4
+kernel/src/eco/kernel/elm/html/JsonRead.java	(Long)/(Double)/(ElmChar) cast	1
+kernel/src/eco/kernel/elm/html/JsonRead.java	instanceof Long/Double/ElmChar	3
+kernel/src/eco/kernel/elm/http/HttpKernel.java	.fields	18
+kernel/src/eco/kernel/elm/http/HttpKernel.java	new Record(	3
+kernel/src/eco/kernel/elm/http/HttpKernel.java	new Custom(	7
+kernel/src/eco/kernel/elm/http/HttpKernel.java	new Tuple2(	1
+kernel/src/eco/kernel/elm/http/HttpKernel.java	new Cons(	1
+kernel/src/eco/kernel/elm/http/HttpKernel.java	.head	3
+kernel/src/eco/kernel/elm/http/HttpKernel.java	.tail	3
+kernel/src/eco/kernel/elm/http/HttpKernel.java	.tag	3
+kernel/src/eco/kernel/elm/http/HttpKernel.java	instanceof Record	1
+kernel/src/eco/kernel/elm/http/HttpKernel.java	instanceof Custom	9
+kernel/src/eco/kernel/elm/http/HttpKernel.java	instanceof Cons	3
+kernel/src/eco/kernel/elm/http/HttpKernel.java	(Long)/(Double)/(ElmChar) cast	1
+kernel/src/eco/kernel/elm/http/HttpManager.java	.fields	10
+kernel/src/eco/kernel/elm/http/HttpManager.java	new Record(	1
+kernel/src/eco/kernel/elm/http/HttpManager.java	new Custom(	2
+kernel/src/eco/kernel/elm/http/HttpManager.java	.tag	3
+kernel/src/eco/kernel/elm/http/HttpManager.java	.a/.b/.c (tuple files)	2
+kernel/src/eco/kernel/elm/http/HttpManager.java	instanceof Record	2
+kernel/src/eco/kernel/elm/http/HttpManager.java	instanceof Custom	6
+kernel/src/eco/kernel/elm/http/HttpManager.java	instanceof Tuple2	1
+kernel/src/eco/kernel/elm/json/Decoders.java	.fields	2
+kernel/src/eco/kernel/elm/json/Decoders.java	new Custom(	8
+kernel/src/eco/kernel/elm/json/Decoders.java	new Tuple2(	1
+kernel/src/eco/kernel/elm/json/Decoders.java	new Cons(	3
+kernel/src/eco/kernel/elm/json/Decoders.java	.head	1
+kernel/src/eco/kernel/elm/json/Decoders.java	.tail	1
+kernel/src/eco/kernel/elm/json/Decoders.java	.tag	3
+kernel/src/eco/kernel/elm/json/Decoders.java	instanceof Custom	1
+kernel/src/eco/kernel/elm/json/Decoders.java	instanceof Cons	1
+kernel/src/eco/kernel/elm/json/Decoders.java	(Custom)	3
+kernel/src/eco/kernel/elm/json/Decoders.java	Long.valueOf	2
+kernel/src/eco/kernel/elm/json/Decoders.java	Double.valueOf	2
+kernel/src/eco/kernel/elm/json/Decoders.java	(Long)/(Double)/(ElmChar) cast	2
+kernel/src/eco/kernel/elm/json/ElmArrays.java	new Custom(	3
+kernel/src/eco/kernel/elm/json/ElmArrays.java	Long.valueOf	2
+kernel/src/eco/kernel/elm/json/JsonBuild.java	.fields	6
+kernel/src/eco/kernel/elm/json/JsonBuild.java	.tag	2
+kernel/src/eco/kernel/elm/json/JsonBuild.java	instanceof Custom	2
+kernel/src/eco/kernel/elm/json/JsonValue.java	.fields	5
+kernel/src/eco/kernel/elm/json/JsonValue.java	new Custom(	4
+kernel/src/eco/kernel/elm/json/JsonValue.java	.tag	2
+kernel/src/eco/kernel/elm/json/JsonValue.java	instanceof Custom	3
+kernel/src/eco/kernel/elm/json/JsonValue.java	(Custom)	3
+kernel/src/eco/kernel/elm/json/JsonValue.java	Long.valueOf	1
+kernel/src/eco/kernel/elm/json/JsonValue.java	Double.valueOf	1
+kernel/src/eco/kernel/elm/json/JsonValue.java	(Long)/(Double)/(ElmChar) cast	4
+kernel/src/eco/kernel/elm/json/JsonValue.java	instanceof Long/Double/ElmChar	2
+kernel/src/eco/kernel/elm/time/TimeManager.java	.fields	4
+kernel/src/eco/kernel/elm/time/TimeManager.java	Rt.custom(	2
+kernel/src/eco/kernel/elm/time/TimeManager.java	.tag	2
+kernel/src/eco/kernel/elm/time/TimeManager.java	instanceof Custom	2
+kernel/src/eco/kernel/elm/time/TimeManager.java	(Long)/(Double)/(ElmChar) cast	1
+kernel/src/eco/kernel/io/Errno.java	Rt.tuple2(	2
+kernel/src/eco/kernel/io/Errno.java	Rt.tuple3(	3
+kernel/src/eco/kernel/io/fs/FileSystemManager.java	.fields	6
+kernel/src/eco/kernel/io/fs/FileSystemManager.java	Rt.custom(	2
+kernel/src/eco/kernel/io/fs/FileSystemManager.java	Rt.tuple2(	1
+kernel/src/eco/kernel/io/fs/FileSystemManager.java	.tag	2
+kernel/src/eco/kernel/io/fs/FileSystemManager.java	instanceof Custom	2
+kernel/src/eco/kernel/io/fs/FsOps.java	(Long)/(Double)/(ElmChar) cast	2
+kernel/src/eco/kernel/io/fs/WatchService.java	(Long)/(Double)/(ElmChar) cast	3
+kernel/src/eco/kernel/io/http/H2Session.java	.fields	1
+kernel/src/eco/kernel/io/net/SocketKernels.java	new Cons(	1
+kernel/src/eco/kernel/io/net/SocketKernels.java	Rt.custom(	1
+kernel/src/eco/kernel/io/net/SocketKernels.java	Rt.tuple3(	2
+kernel/src/eco/kernel/io/net/SocketKernels.java	.head	1
+kernel/src/eco/kernel/io/net/SocketKernels.java	.tail	1
+kernel/src/eco/kernel/io/net/SocketKernels.java	.a/.b/.c (tuple files)	35
+kernel/src/eco/kernel/io/net/SocketKernels.java	instanceof Cons	1
+kernel/src/eco/kernel/io/net/SocketKernels.java	(Tuple2)/(Tuple3)	15
+kernel/src/eco/kernel/io/net/SocketKernels.java	(Long)/(Double)/(ElmChar) cast	1
+kernel/src/eco/kernel/io/net/SocketManager.java	.fields	4
+kernel/src/eco/kernel/io/net/SocketManager.java	new Custom(	1
+kernel/src/eco/kernel/io/net/SocketManager.java	.tag	2
+kernel/src/eco/kernel/io/net/SocketManager.java	instanceof Custom	2
+kernel/src/eco/kernel/io/net/SocketManager.java	(Long)/(Double)/(ElmChar) cast	1
+kernel/src/eco/kernel/io/net/SocketTables.java	Rt.tuple2(	3
+kernel/src/eco/kernel/io/net/SocketTables.java	Rt.tuple3(	2
+kernel/src/eco/kernel/io/net/UdpTables.java	Rt.tuple2(	4
+kernel/src/eco/kernel/io/proc/ChildJobs.java	Rt.tuple2(	2
+kernel/src/eco/kernel/io/proc/ChildProcessManager.java	.fields	6
+kernel/src/eco/kernel/io/proc/ChildProcessManager.java	Rt.custom(	2
+kernel/src/eco/kernel/io/proc/ChildProcessManager.java	Rt.tuple2(	2
+kernel/src/eco/kernel/io/proc/ChildProcessManager.java	Rt.tuple3(	1
+kernel/src/eco/kernel/io/proc/ChildProcessManager.java	.tag	2
+kernel/src/eco/kernel/io/proc/ChildProcessManager.java	.a/.b/.c (tuple files)	8
+kernel/src/eco/kernel/io/proc/ChildProcessManager.java	instanceof Custom	2
+kernel/src/eco/kernel/io/proc/ChildProcessManager.java	(Tuple2)/(Tuple3)	2
+kernel/src/eco/kernel/io/proc/ChildProcessManager.java	(Long)/(Double)/(ElmChar) cast	2
+kernel/src/eco/kernel/io/proc/SpawnSpec.java	.head	2
+kernel/src/eco/kernel/io/proc/SpawnSpec.java	.tail	2
+kernel/src/eco/kernel/io/proc/SpawnSpec.java	.a/.b/.c (tuple files)	10
+kernel/src/eco/kernel/io/proc/SpawnSpec.java	instanceof Cons	2
+kernel/src/eco/kernel/io/proc/SpawnSpec.java	(Tuple2)/(Tuple3)	5
+kernel/src/eco/kernel/io/proc/SpawnSpec.java	(Long)/(Double)/(ElmChar) cast	1
+kernel/src/eco/kernel/io/stream/FdChannel.java	(Long)/(Double)/(ElmChar) cast	2
+kernel/src/eco/kernel/io/stream/StreamKernels.java	Rt.custom(	1
+kernel/src/eco/kernel/io/stream/StreamTable.java	Rt.custom(	1
+kernel/src/eco/kernel/io/stream/StreamTable.java	Rt.tuple2(	1
+kernel/src/eco/kernel/io/stream/StreamTable.java	Rt.tuple3(	1
+kernel/src/eco/kernel/io/stream/StreamTable.java	.head	1
+kernel/src/eco/kernel/io/stream/StreamTable.java	.tail	1
+kernel/src/eco/kernel/io/stream/StreamTable.java	.tag	1
+kernel/src/eco/kernel/io/stream/StreamTable.java	.a/.b/.c (tuple files)	8
+kernel/src/eco/kernel/io/stream/StreamTable.java	instanceof Cons	1
+kernel/src/eco/kernel/io/stream/StreamTable.java	(Tuple2)/(Tuple3)	3
+kernel/src/eco/kernel/io/stream/StreamTable.java	Long.valueOf	5
+kernel/src/eco/kernel/io/stream/StreamTable.java	(Long)/(Double)/(ElmChar) cast	2
+kernel/src/eco/kernel/io/ws/WsCore.java	.tag	7
+kernel/src/eco/kernel/io/ws/WsKernels.java	Rt.tuple2(	1
+kernel/src/eco/kernel/io/ws/WsKernels.java	.head	2
+kernel/src/eco/kernel/io/ws/WsKernels.java	.tail	2
+kernel/src/eco/kernel/io/ws/WsKernels.java	.a/.b/.c (tuple files)	36
+kernel/src/eco/kernel/io/ws/WsKernels.java	instanceof Cons	2
+kernel/src/eco/kernel/io/ws/WsKernels.java	(Tuple2)/(Tuple3)	15
+kernel/src/eco/kernel/io/ws/WsKernels.java	Long.valueOf	1
+kernel/src/eco/kernel/io/ws/WsKernels.java	(Long)/(Double)/(ElmChar) cast	1
+kernel/src/eco/kernel/io/ws/WsManager.java	.fields	4
+kernel/src/eco/kernel/io/ws/WsManager.java	new Custom(	1
+kernel/src/eco/kernel/io/ws/WsManager.java	Rt.tuple3(	1
+kernel/src/eco/kernel/io/ws/WsManager.java	.tag	7
+kernel/src/eco/kernel/io/ws/WsManager.java	(Custom)	2
+kernel/src/eco/kernel/io/ws/WsManager.java	Long.valueOf	1
+kernel/src/eco/kernel/io/ws/WsManager.java	(Long)/(Double)/(ElmChar) cast	1
+kernel/src/eco/kernel/io/ws/WsTables.java	new Cons(	2
+kernel/src/eco/kernel/io/ws/WsTables.java	Rt.tuple2(	4
+kernel/src/eco/kernel/io/ws/WsTables.java	Rt.tuple3(	10
+kernel/src/eco/kernel/io/ws/WsTables.java	Long.valueOf	12
+kernel/src/eco/kernel/platform/Effects.java	.fields	6
+kernel/src/eco/kernel/platform/Effects.java	new Custom(	3
+kernel/src/eco/kernel/platform/Effects.java	new Cons(	1
+kernel/src/eco/kernel/platform/Effects.java	.head	2
+kernel/src/eco/kernel/platform/Effects.java	.tail	2
+kernel/src/eco/kernel/platform/Effects.java	.tag	1
+kernel/src/eco/kernel/platform/Effects.java	.a/.b/.c (tuple files)	4
+kernel/src/eco/kernel/platform/Effects.java	instanceof Custom	1
+kernel/src/eco/kernel/platform/Effects.java	instanceof Cons	2
+kernel/src/eco/kernel/platform/Effects.java	(Record)	1
+kernel/src/eco/kernel/platform/Effects.java	(Tuple2)/(Tuple3)	2
+kernel/src/eco/kernel/platform/Flags.java	new Record(	1
+kernel/src/eco/kernel/platform/Flags.java	new Custom(	4
+kernel/src/eco/kernel/platform/Flags.java	new Tuple2(	1
+kernel/src/eco/kernel/platform/Flags.java	new Tuple3(	1
+kernel/src/eco/kernel/platform/Flags.java	new Cons(	1
+kernel/src/eco/kernel/platform/Flags.java	ElmChar.of	1
+kernel/src/eco/kernel/platform/PortJson.java	.fields	18
+kernel/src/eco/kernel/platform/PortJson.java	new Record(	1
+kernel/src/eco/kernel/platform/PortJson.java	new Custom(	2
+kernel/src/eco/kernel/platform/PortJson.java	new Tuple2(	1
+kernel/src/eco/kernel/platform/PortJson.java	new Tuple3(	1
+kernel/src/eco/kernel/platform/PortJson.java	new Cons(	1
+kernel/src/eco/kernel/platform/PortJson.java	.head	1
+kernel/src/eco/kernel/platform/PortJson.java	.tail	1
+kernel/src/eco/kernel/platform/PortJson.java	.tag	7
+kernel/src/eco/kernel/platform/PortJson.java	.a/.b/.c (tuple files)	5
+kernel/src/eco/kernel/platform/PortJson.java	instanceof Record	1
+kernel/src/eco/kernel/platform/PortJson.java	instanceof Custom	7
+kernel/src/eco/kernel/platform/PortJson.java	instanceof Tuple2	1
+kernel/src/eco/kernel/platform/PortJson.java	instanceof Tuple3	1
+kernel/src/eco/kernel/platform/PortJson.java	instanceof Cons	1
+kernel/src/eco/kernel/platform/PortJson.java	(Custom)	1
+kernel/src/eco/kernel/platform/PortJson.java	ElmChar.of	1
+kernel/src/eco/kernel/platform/PortJson.java	(Long)/(Double)/(ElmChar) cast	3
+kernel/src/eco/kernel/platform/PortJson.java	instanceof Long/Double/ElmChar	6
+kernel/src/eco/kernel/platform/TaskManager.java	.fields	2
+kernel/src/eco/kernel/platform/TaskManager.java	new Custom(	1
+kernel/src/eco/kernel/platform/TaskManager.java	(Custom)	2
+runtime/src/eco/runtime/Closure.java	Closure.applied	6
+runtime/src/eco/runtime/Cons.java	.head	1
+runtime/src/eco/runtime/Cons.java	.tail	1
+runtime/src/eco/runtime/Custom.java	.fields	1
+runtime/src/eco/runtime/Custom.java	.tag	1
+runtime/src/eco/runtime/ListOps.java	new Cons(	3
+runtime/src/eco/runtime/ListOps.java	.head	15
+runtime/src/eco/runtime/ListOps.java	.tail	15
+runtime/src/eco/runtime/ListOps.java	instanceof Cons	16
+runtime/src/eco/runtime/ListOps.java	Long.valueOf	1
+runtime/src/eco/runtime/NullCons.java	.tag	1
+runtime/src/eco/runtime/Printer.java	.fields	34
+runtime/src/eco/runtime/Printer.java	.head	2
+runtime/src/eco/runtime/Printer.java	.tail	2
+runtime/src/eco/runtime/Printer.java	.tag	11
+runtime/src/eco/runtime/Printer.java	.a/.b/.c (tuple files)	10
+runtime/src/eco/runtime/Printer.java	instanceof Record	1
+runtime/src/eco/runtime/Printer.java	instanceof Custom	7
+runtime/src/eco/runtime/Printer.java	instanceof Tuple2	1
+runtime/src/eco/runtime/Printer.java	instanceof Tuple3	1
+runtime/src/eco/runtime/Printer.java	instanceof Cons	2
+runtime/src/eco/runtime/Printer.java	instanceof Long/Double/ElmChar	6
+runtime/src/eco/runtime/Record.java	.fields	1
+runtime/src/eco/runtime/Rt.java	new Record(	1
+runtime/src/eco/runtime/Rt.java	new Custom(	1
+runtime/src/eco/runtime/Rt.java	new Tuple2(	1
+runtime/src/eco/runtime/Rt.java	new Tuple3(	1
+runtime/src/eco/runtime/Rt.java	new Cons(	2
+runtime/src/eco/runtime/Rt.java	.head	1
+runtime/src/eco/runtime/Rt.java	.tail	1
+runtime/src/eco/runtime/Rt.java	.tag	2
+runtime/src/eco/runtime/Rt.java	instanceof Custom	1
+runtime/src/eco/runtime/Rt.java	instanceof Cons	2
+runtime/src/eco/runtime/Rt.java	Long.valueOf	1
+runtime/src/eco/runtime/Rt.java	Double.valueOf	1
+runtime/src/eco/runtime/Rt.java	ElmChar.of	1
+runtime/src/eco/runtime/Rt.java	(Long)/(Double)/(ElmChar) cast	3
+runtime/src/eco/runtime/Structural.java	.fields	18
+runtime/src/eco/runtime/Structural.java	.head	4
+runtime/src/eco/runtime/Structural.java	.tail	4
+runtime/src/eco/runtime/Structural.java	.tag	9
+runtime/src/eco/runtime/Structural.java	.a/.b/.c (tuple files)	20
+runtime/src/eco/runtime/Structural.java	instanceof Record	1
+runtime/src/eco/runtime/Structural.java	instanceof Custom	2
+runtime/src/eco/runtime/Structural.java	instanceof Tuple2	1
+runtime/src/eco/runtime/Structural.java	instanceof Tuple3	1
+runtime/src/eco/runtime/Structural.java	instanceof Cons	7
+runtime/src/eco/runtime/Structural.java	(Tuple2)/(Tuple3)	2
+runtime/src/eco/runtime/Structural.java	(Long)/(Double)/(ElmChar) cast	3
+runtime/src/eco/runtime/Structural.java	instanceof Long/Double/ElmChar	5
+runtime/src/eco/runtime/Tuple2.java	.a/.b/.c (tuple files)	2
+runtime/src/eco/runtime/Tuple3.java	.a/.b/.c (tuple files)	3

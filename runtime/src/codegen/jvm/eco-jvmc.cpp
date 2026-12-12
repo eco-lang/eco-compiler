@@ -1,21 +1,29 @@
 //===- eco-jvmc.cpp - Eco dialect to JVM bytecode ---------------------------===//
 //
-//   eco-jvmc <in.mlir> -o <out.jar> [--classes-dir d] [--main-class Name]
-//            [--emit-map f] [--class-path cp] [--bundle-runtime eco-runtime.jar]
-//            [--method-stats]
+//   eco-jvmc <in.mlir> -o <out> [--emit=jar|classes|jvm-mlir|jvm-stack-mlir]
+//            [--classes-dir d] [--main-class Name] [--emit-map f] [--class-path cp]
+//            [--bundle-runtime eco-runtime.jar] [--method-stats]
 //
 // Parses an eco-dialect module (bytecode or text) with the eco, func, arith
-// and scf dialects, verifies it, lowers it to JVM classes
-// (plans/jvm-backend-05-lowering.md) and writes a jar whose Main-Class starts
-// the program on eco-runtime.jar; with --bundle-runtime the runtime's entries
-// are copied into the jar, so `java -jar out.jar` runs it alone (E10). The
-// work is EcoJvmDriver.h's lowerFileToJar, which `eco make --output=x.jar`
-// also runs in process. Errors go to stderr as `eco-jvmc: <message>`, one per
-// line, and the exit status is 1.
+// and scf dialects, verifies it, and runs the JVM pipeline (README.md,
+// "Pipeline"): convert-eco-to-jvm (SSA-form `jvm` dialect), then per class
+// jvm-peephole, jvm-stackify, verification and the emitter; it writes a jar
+// whose Main-Class starts the program on eco-runtime.jar; with
+// --bundle-runtime the runtime's entries are copied into the jar, so
+// `java -jar out.jar` runs it alone (E10). The work is EcoJvmDriver.h's
+// lowerFileToJar, which `eco make --output=x.jar` also runs in process. Errors
+// go to stderr as `eco-jvmc: <message>`, one per line, and the exit status is 1.
+//
+// --emit=classes writes the class files under the -o directory; --emit=jvm-mlir prints the module
+// after the conversion and jvm-peephole (SSA form), --emit=jvm-stack-mlir after jvm-stackify (stack
+// form; -o file, default stdout). A module whose top level holds jvm.class ops is jvm-dialect input
+// and continues the same pipeline after the conversion (stack-form methods pass through unchanged).
 //
 //===----------------------------------------------------------------------===//
 
 #include "EcoJvmDriver.h"
+
+#include <cstdlib>
 
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/InitLLVM.h"
@@ -36,7 +44,8 @@ static cl::opt<std::string> class_path("class-path", cl::desc("Class-Path manife
 static cl::opt<std::string> bundle_runtime("bundle-runtime",
                                            cl::desc("Copy the entries of this stored eco-runtime.jar into the jar"),
                                            cl::value_desc("jar"), cl::init(""));
-static cl::opt<bool> stats("method-stats", cl::desc("Print class count and the largest methods to stderr"));
+static cl::opt<bool> stats("method-stats", cl::desc("Print class count, the time per pipeline stage and the largest methods to stderr"));
+static cl::opt<std::string> emit("emit", cl::desc("jar | classes | jvm-mlir | jvm-stack-mlir"), cl::init("jar"));
 
 int main(int argc, char **argv) {
     llvm::InitLLVM init_llvm(argc, argv);
@@ -51,6 +60,7 @@ int main(int argc, char **argv) {
     job.class_path = class_path;
     job.bundle_runtime = bundle_runtime;
     job.method_stats = stats;
+    job.emit = emit;
     eco::jvm::JarJobReport report;
     bool ok = eco::jvm::lowerFileToJar(job, report);
     for (const std::string &w : report.warnings) {

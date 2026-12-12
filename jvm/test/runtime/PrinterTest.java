@@ -5,6 +5,7 @@ import static runtime.support.V.*;
 import eco.runtime.Closure;
 import eco.runtime.DebugOutput;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.TypeTable;
 import runtime.support.T;
 
@@ -486,7 +487,7 @@ u
         // A long list prints iteratively.
         Object longList = NIL;
         for (int k = 0; k < 300_000; k++) {
-            longList = new eco.runtime.Cons(i(1), longList);
+            longList = Shapes.cons(i(1), longList);
         }
         t.eq("300000-element list length", 2 * 300_000 + 1, show(longList, 6).length());
         t.done();

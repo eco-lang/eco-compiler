@@ -14,6 +14,7 @@ import eco.kernel.platform.Task;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Record;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -77,39 +78,39 @@ public final class TimeTest {
 
     private static void tasks() {
         reset();
-        Object millisToPosix = fn1(ms -> new Custom(0, new Object[] {ms}));
+        Object millisToPosix = fn1(ms -> Shapes.custom(0, new Object[] {ms}));
         Object now = Time.now(millisToPosix);
         long before = System.currentTimeMillis();
         Object p1 = run(now);
         long after = System.currentTimeMillis();
-        long ms1 = (Long) ((Custom) p1).fields[0];
+        long ms1 = (Long) ((Custom) p1).get(0);
         t.ok("now reads the clock when run", ms1 >= before && ms1 <= after);
         try {
             Thread.sleep(5);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        long ms2 = (Long) ((Custom) run(now)).fields[0];
+        long ms2 = (Long) ((Custom) run(now)).get(0);
         t.ok("the same now Task reads the clock again", ms2 >= ms1 + 5);
 
         Custom zone = (Custom) run(Time.here(Empty.INSTANCE));
-        t.eq("here: Zone ctor 0", 0, zone.tag);
-        t.eq("here: offset is LocalZone's", (long) LocalZone.offsetMinutes(), zone.fields[0]);
-        t.ok("here: offset is a Long", zone.fields[0] instanceof Long);
-        t.same("here: no eras", Empty.INSTANCE, zone.fields[1]);
+        t.eq("here: Zone ctor 0", 0, zone.tag());
+        t.eq("here: offset is LocalZone's", (long) LocalZone.offsetMinutes(), zone.get(0));
+        t.ok("here: offset is a Long", zone.get(0) instanceof Long);
+        t.same("here: no eras", Empty.INSTANCE, zone.get(1));
 
         Custom name = (Custom) run(Time.getZoneName(Empty.INSTANCE));
         String n = LocalZone.name();
         if (n.isEmpty()) {
-            t.eq("getZoneName: Offset", 1, name.tag);
-            t.eq("getZoneName: offset", (long) LocalZone.offsetMinutes(), name.fields[0]);
+            t.eq("getZoneName: Offset", 1, name.tag());
+            t.eq("getZoneName: offset", (long) LocalZone.offsetMinutes(), name.get(0));
         } else {
-            t.eq("getZoneName: Name", 0, name.tag);
-            t.eq("getZoneName: the name", n, name.fields[0]);
+            t.eq("getZoneName: Name", 0, name.tag());
+            t.eq("getZoneName: the name", n, name.get(0));
         }
         Custom every = (Custom) Time.setInterval(20.0, Empty.INSTANCE);
-        t.eq("setInterval builds Every", 0, every.tag);
-        t.eq("setInterval interval", 20.0, every.fields[0]);
+        t.eq("setInterval builds Every", 0, every.tag());
+        t.eq("setInterval interval", 20.0, every.get(0));
     }
 
     private static void at(String tz, String iso, long want) {
@@ -254,8 +255,8 @@ public final class TimeTest {
     private static final List<Msg> msgs = new ArrayList<>();
 
     private static Object every(double interval, String name) {
-        Object tagger = fn1(posix -> new Msg(name, (Long) ((Custom) posix).fields[0]));
-        return Platform.leaf("Time", new Custom(0, new Object[] {interval, tagger}));
+        Object tagger = fn1(posix -> new Msg(name, (Long) ((Custom) posix).get(0)));
+        return Platform.leaf("Time", Shapes.custom(0, interval, tagger));
     }
 
     /** Runs a worker whose subscriptions are {@code subs} while fewer than {@code stopAfter} messages arrived. */
@@ -263,13 +264,13 @@ public final class TimeTest {
         reset();
         msgs.clear();
         Object none = Platform.batch(Empty.INSTANCE);
-        Object init = fn1(flags -> new Tuple2(0L, none));
+        Object init = fn1(flags -> Shapes.tuple2(0L, none));
         Object update = fn2((msg, model) -> {
             msgs.add((Msg) msg);
-            return new Tuple2((Long) model + 1, none);
+            return Shapes.tuple2((Long) model + 1, none);
         });
         Object subscriptions = fn1(model -> (Long) model >= stopAfter ? none : subs.get());
-        Object ret = Platform.worker(new Record(new Object[] {init, subscriptions, update}));
+        Object ret = Platform.worker(Shapes.record(init, subscriptions, update));
         t.same("worker returns {}", Empty.INSTANCE, ret);
         t.eq("no hold remains after the worker", 0, EventLoop.holds());
     }

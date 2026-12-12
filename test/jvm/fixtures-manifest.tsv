@@ -1,5 +1,5 @@
 # test/jvm/fixtures-manifest.tsv — every .mlir fixture under test/codegen, test/span-codegen,
-# test/jvm/lowering and test/max, and whether it runs on the JVM backend
+# test/jvm/lowering, test/jvm/dialect and test/max, and whether it runs on the JVM backend
 # (plans/jvm-phase2-07-mlir-fixtures.md; design_docs/jvm-backend/mlir-fixtures.md). Read by
 # test/scripts/run-jvm-fixtures.js (target jvm-fixtures), whose --self-test fails when a file has no
 # row, a row has no file, or a row disagrees with its file's RUN lines. Columns and reasons:
@@ -299,6 +299,14 @@ codegen	papextend_undersaturate.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-wr
 codegen	project_all_indices.mlir	A	jit	b1-pass	run	-	1	jit	
 codegen	project_fields.mlir	A	jit	b1-pass	run	-	1	jit	
 codegen	project_large_index.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	project_layout_bad_kind_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	project_layout_construct_mismatch_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	project_layout_i1_result_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	project_layout_index_out_of_range_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	project_layout_jit.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	project_layout_kind_mismatch_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	project_layout_record_2048_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	project_layout_tuple_size_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
 codegen	project_out_of_bounds.mlir	A	jit	b1-pass	run	-	1	jit	
 codegen	project_unboxed_float.mlir	A	jit	b1-pass	run	-	1	jit	
 codegen	project_unboxed_i32.mlir	A	jit	b1-pass	run	-	1	jit	
@@ -523,8 +531,31 @@ jvm/lowering	hash.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none
 jvm/lowering	heap.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	joinpoints.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	kernel-binding.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	lists-direct.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	lists.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	scalar.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	shapes-wide.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	shapes.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	wide.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/dialect	arith.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	branch-relaxation.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	constants.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	control.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	conversion-control.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
+jvm/dialect	conversion-straight.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
+jvm/dialect	coverage.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	eco-jvmc-input.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (jvm-dialect input), not ecoc
+jvm/dialect	emitter-errors.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	ldc-wide.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	list-direct.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	locals.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	lowering-patterns.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	objects.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	peephole.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	scale.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	shapes.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	ssa-form.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	stackify.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	verifier-negative.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
 max	graph-properties.mlir	D	max	n/a	out	not-eco	-	none	
 max	graph.mlir	D	max	n/a	out	not-eco	-	none	

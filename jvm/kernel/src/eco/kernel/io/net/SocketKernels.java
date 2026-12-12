@@ -7,6 +7,7 @@ import eco.kernel.platform.Tasks;
 import eco.runtime.Cons;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
 import java.util.ArrayList;
@@ -53,8 +54,8 @@ public final class SocketKernels {
 
     static List<String> strings(Object list) {
         List<String> out = new ArrayList<>();
-        for (Object l = list; l instanceof Cons c; l = c.tail) {
-            out.add(s(c.head));
+        for (Object l = list; l instanceof Cons c; l = c.tail()) {
+            out.add(s(c.head()));
         }
         return out;
     }
@@ -70,7 +71,7 @@ public final class SocketKernels {
             }
             Object list = Empty.INSTANCE;
             for (int k = r.addresses().size() - 1; k >= 0; k--) {
-                list = new Cons(Rt.fromJavaString(r.addresses().get(k)), list);
+                list = Shapes.cons(Rt.fromJavaString(r.addresses().get(k)), list);
             }
             return Task.succeed(list);
         }, e -> Errno.failFErr("EIO", "getaddrinfo EIO " + n));
@@ -107,7 +108,7 @@ public final class SocketKernels {
     public static Object tcpConnect(Object target, Object settings) {
         Tuple3 t = (Tuple3) target;
         Tuple2 st = (Tuple2) settings;
-        Conn.ConnectSpec spec = new Conn.ConnectSpec(false, s(t.a), i(t.b), Math.max(0, i(t.c)), b(st.a), i(st.b));
+        Conn.ConnectSpec spec = new Conn.ConnectSpec(false, s(t.get(0)), i(t.get(1)), Math.max(0, i(t.get(2))), b(st.get(0)), i(st.get(1)));
         return Tasks.binding(done -> startConnect(spec, null, done));
     }
 
@@ -158,10 +159,10 @@ public final class SocketKernels {
     public static Object tcpListen(Object target, Object settings) {
         Tuple2 t = (Tuple2) target;
         Tuple2 st = (Tuple2) settings;
-        String address = s(t.a);
-        long port = i(t.b);
-        long backlog = i(st.a);
-        boolean v6only = b(st.b);
+        String address = s(t.get(0));
+        long port = i(t.get(1));
+        long backlog = i(st.get(0));
+        boolean v6only = b(st.get(1));
         return listenTask(() -> NetOps.tcpListen(address, port, backlog, v6only), r -> completeListen(r, null));
     }
 
@@ -169,8 +170,8 @@ public final class SocketKernels {
     public static Object unixListen(Object path, Object settings) {
         String p = s(path);
         Tuple2 st = (Tuple2) settings;
-        boolean remove = b(st.a);
-        long mode = i(st.b);
+        boolean remove = b(st.get(0));
+        long mode = i(st.get(1));
         return listenTask(() -> NetOps.unixListen(p, remove, mode), r -> completeListen(r, null));
     }
 
@@ -271,11 +272,11 @@ public final class SocketKernels {
     public static Object udpBind(Object target, Object settings) {
         Tuple2 t = (Tuple2) target;
         Tuple3 st = (Tuple3) settings;
-        String address = s(t.a);
-        long port = i(t.b);
-        boolean reuse = b(st.a);
-        boolean broadcast = b(st.b);
-        boolean v6only = b(st.c);
+        String address = s(t.get(0));
+        long port = i(t.get(1));
+        boolean reuse = b(st.get(0));
+        boolean broadcast = b(st.get(1));
+        boolean v6only = b(st.get(2));
         return Tasks.binding(done -> {
             UdpTables.ensure();
             if (!ioAvailable()) {
@@ -301,8 +302,8 @@ public final class SocketKernels {
     /** {@code udpSend : ( String, Int ) -> Bytes -> Int -> Task FErr ()} (R). */
     public static Object udpSend(Object to, Object data, long id) {
         Tuple2 t = (Tuple2) to;
-        String address = s(t.a);
-        long port = i(t.b);
+        String address = s(t.get(0));
+        long port = i(t.get(1));
         byte[] bytes = eco.kernel.elm.bytes.ElmBytes.toByteArray(data);
         return Tasks.binding(done -> {
             UdpTables.ensure();
@@ -365,12 +366,12 @@ public final class SocketKernels {
         Tuple3 t = (Tuple3) target;
         Tuple2 st = (Tuple2) settings;
         Tuple3 tt = (Tuple3) tls;
-        Tuple2 vt = (Tuple2) tt.b;
-        Conn.ConnectSpec spec = new Conn.ConnectSpec(false, s(t.a), i(t.b), Math.max(0, i(t.c)), b(st.a), i(st.b));
-        String serverName = s(tt.a);
-        long mode = i(vt.a);
-        String pem = s(vt.b);
-        List<String> alpn = strings(tt.c);
+        Tuple2 vt = (Tuple2) tt.get(1);
+        Conn.ConnectSpec spec = new Conn.ConnectSpec(false, s(t.get(0)), i(t.get(1)), Math.max(0, i(t.get(2))), b(st.get(0)), i(st.get(1)));
+        String serverName = s(tt.get(0));
+        long mode = i(vt.get(0));
+        String pem = s(vt.get(1));
+        List<String> alpn = strings(tt.get(2));
         return Tasks.binding(done -> {
             SocketTables.ensure();
             if (!ioAvailable()) {
@@ -410,13 +411,13 @@ public final class SocketKernels {
         Tuple2 t = (Tuple2) target;
         Tuple2 st = (Tuple2) settings;
         Tuple3 tt = (Tuple3) tls;
-        String address = s(t.a);
-        long port = i(t.b);
-        long backlog = i(st.a);
-        boolean v6only = b(st.b);
-        String chain = s(tt.a);
-        String key = s(tt.b);
-        List<String> alpn = strings(tt.c);
+        String address = s(t.get(0));
+        long port = i(t.get(1));
+        long backlog = i(st.get(0));
+        boolean v6only = b(st.get(1));
+        String chain = s(tt.get(0));
+        String key = s(tt.get(1));
+        List<String> alpn = strings(tt.get(2));
         TlsConfig.Server[] cfg = new TlsConfig.Server[1];
         return listenTask(() -> {
             try {

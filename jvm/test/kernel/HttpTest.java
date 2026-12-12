@@ -22,6 +22,7 @@ import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -378,14 +379,14 @@ public final class HttpTest {
     private static void worker(Supplier<Object> init, BiFunction<Object, Integer, Object> onMsg, Supplier<Object> subs) {
         reset();
         msgs.clear();
-        Object initFn = fn1(flags -> new Tuple2(0L, init.get()));
+        Object initFn = fn1(flags -> Shapes.tuple2(0L, init.get()));
         Object update = fn2((msg, model) -> {
             msgs.add(msg);
             Object next = onMsg == null ? null : onMsg.apply(msg, msgs.size());
-            return new Tuple2(model, next == null ? NONE : next);
+            return Shapes.tuple2(model, next == null ? NONE : next);
         });
         Object subscriptions = fn1(model -> subs == null ? NONE : subs.get());
-        Platform.worker(new Record(new Object[] {initFn, subscriptions, update}));
+        Platform.worker(Shapes.record(initFn, subscriptions, update));
         t.eq("no hold remains", 0, EventLoop.holds());
     }
 
@@ -398,21 +399,21 @@ public final class HttpTest {
     private static final Object EXPECT_BYTES = Http.expect(s("arraybuffer"), fn1(Http::toDataView), IDENTITY);
 
     private static Object header(String k, String v) {
-        return new Custom(0, new Object[] {s(k), s(v)});
+        return Shapes.custom(0, s(k), s(v));
     }
 
     private static Object just(Object v) {
-        return new Custom(0, new Object[] {v});
+        return Shapes.custom(0, new Object[] {v});
     }
 
     private static Object request(String method, String url, Object headers, Object body, Object expect, Object timeout,
             Object tracker) {
-        return new Record(new Object[] {Boolean.FALSE, body, expect, headers, s(method), timeout, tracker, s(url)});
+        return Shapes.record(Boolean.FALSE, body, expect, headers, s(method), timeout, tracker, s(url));
     }
 
     private static Object cmd(String method, String path, Object headers, Object body, Object expect, Object timeout, Object tracker) {
         String url = path.contains("://") || !path.startsWith("/") ? path : server.base() + path;
-        return Platform.leaf(s("Http"), new Custom(1, new Object[] {request(method, url, headers, body, expect, timeout, tracker)}));
+        return Platform.leaf(s("Http"), Shapes.custom(1, new Object[] {request(method, url, headers, body, expect, timeout, tracker)}));
     }
 
     private static Object get(String path) {
@@ -427,17 +428,17 @@ public final class HttpTest {
     }
 
     private static Record meta(Object response) {
-        return (Record) ((Custom) response).fields[0];
+        return (Record) ((Custom) response).get(0);
     }
 
     private static String body(Object response) {
-        return Rt.str(((Custom) response).fields[1]);
+        return Rt.str(((Custom) response).get(1));
     }
 
     /** The Dict's pairs in order, after checking it is a valid red-black tree. */
     private static Map<String, String> dict(Object d) {
         Map<String, String> out = new java.util.LinkedHashMap<>();
-        t.ok("Dict root is black", !(d instanceof Custom c) || c.fields[0] == NullCons.of(1));
+        t.ok("Dict root is black", !(d instanceof Custom c) || c.get(0) == NullCons.of(1));
         int bh = blackHeight(d, out, false);
         t.ok("Dict black heights agree", bh >= 0);
         List<String> keys = new ArrayList<>(out.keySet());
@@ -452,12 +453,12 @@ public final class HttpTest {
             t.same("Dict leaf is RBEmpty", NullCons.of(1), n);
             return 1;
         }
-        t.eq("RBNode tag", 0xFFFF, c.tag);
-        boolean red = c.fields[0] == NullCons.of(0);
+        t.eq("RBNode tag", 0xFFFF, c.tag());
+        boolean red = c.get(0) == NullCons.of(0);
         t.ok("no red node with a red parent", !(red && parentRed));
-        int l = blackHeight(c.fields[3], out, red);
-        out.put(Rt.str(c.fields[1]), Rt.str(c.fields[2]));
-        int r = blackHeight(c.fields[4], out, red);
+        int l = blackHeight(c.get(3), out, red);
+        out.put(Rt.str(c.get(1)), Rt.str(c.get(2)));
+        int r = blackHeight(c.get(4), out, red);
         return l < 0 || l != r ? -1 : l + (red ? 0 : 1);
     }
 
@@ -465,28 +466,28 @@ public final class HttpTest {
         String port = String.valueOf(server.port());
         // GoodStatus_ with metadata
         Object r = one(cmd("GET", "/echo", list(header("X-Client", "abc")), Http.emptyBody(), EXPECT_STRING, Empty.INSTANCE, Empty.INSTANCE));
-        t.eq("GoodStatus_", 4, ((Custom) r).tag);
+        t.eq("GoodStatus_", 4, ((Custom) r).tag());
         Record md = meta(r);
-        t.eq("statusCode", 200L, md.fields[0]);
-        t.eq("statusText", "OK", Rt.str(md.fields[2]));
-        t.eq("url", server.base() + "/echo", Rt.str(md.fields[3]));
+        t.eq("statusCode", 200L, md.get(0));
+        t.eq("statusText", "OK", Rt.str(md.get(2)));
+        t.eq("url", server.base() + "/echo", Rt.str(md.get(3)));
         t.eq("request bytes", "GET /echo HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nAccept: */*\r\n"
                 + "Accept-Encoding: deflate, gzip\r\nX-Client: abc\r\n\r\n", body(r));
-        Map<String, String> h = dict(md.fields[1]);
+        Map<String, String> h = dict(md.get(1));
         t.eq("headers lower-cased", "text/plain", h.get("content-type"));
 
         // BadStatus_, reason table, duplicate headers, every hop's headers
         r = one(get("/status/404"));
-        t.eq("BadStatus_", 3, ((Custom) r).tag);
-        t.eq("404 statusText from the table", "Not Found", Rt.str(meta(r).fields[2]));
+        t.eq("BadStatus_", 3, ((Custom) r).tag());
+        t.eq("404 statusText from the table", "Not Found", Rt.str(meta(r).get(2)));
         r = one(get("/status/418"));
-        t.same("unknown code has an empty statusText", Empty.INSTANCE, meta(r).fields[2]);
-        h = dict(meta(one(get("/dup"))).fields[1]);
+        t.same("unknown code has an empty statusText", Empty.INSTANCE, meta(r).get(2));
+        h = dict(meta(one(get("/dup"))).get(1));
         t.eq("last duplicate wins", "two", h.get("x-dup"));
         t.eq("mixed-case name lower-cased", "v", h.get("x-mixed"));
         r = one(get("/redirect"));
-        t.eq("redirect followed", server.base() + "/echo", Rt.str(meta(r).fields[3]));
-        t.eq("the redirect's headers are kept", "one", dict(meta(r).fields[1]).get("x-hop"));
+        t.eq("redirect followed", server.base() + "/echo", Rt.str(meta(r).get(3)));
+        t.eq("the redirect's headers are kept", "one", dict(meta(r).get(1)).get("x-hop"));
 
         // bodies
         r = one(cmd("POST", "/echo", Empty.INSTANCE, Http.pair(s("text/plain"), s("abc")), EXPECT_STRING, Empty.INSTANCE, Empty.INSTANCE));
@@ -511,16 +512,16 @@ public final class HttpTest {
         t.ok("multipart body", body(r).endsWith("Content-Type: multipart/form-data; boundary=EcoBoundary7MA4YWxkTrZu0gW\r\n"
                 + "Content-Length: " + b.length() + "\r\n\r\n" + b));
         r = one(cmd("GET", "/status/200", Empty.INSTANCE, Http.emptyBody(), EXPECT_BYTES, Empty.INSTANCE, Empty.INSTANCE));
-        t.ok("arraybuffer expect gives Bytes", ((Custom) r).fields[1] instanceof ElmBytes);
+        t.ok("arraybuffer expect gives Bytes", ((Custom) r).get(1) instanceof ElmBytes);
         t.eq("UTF-8 body decoded", "café", body(one(cmdCanned("utf8", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\ncafÃ©"))));
 
         // errors
         r = one(cmd("GE T", "/echo", Empty.INSTANCE, Http.emptyBody(), EXPECT_STRING, Empty.INSTANCE, Empty.INSTANCE));
-        t.eq("invalid method is BadUrl_ url", "0 " + server.base() + "/echo", ((Custom) r).tag + " " + Rt.str(((Custom) r).fields[0]));
+        t.eq("invalid method is BadUrl_ url", "0 " + server.base() + "/echo", ((Custom) r).tag() + " " + Rt.str(((Custom) r).get(0)));
         r = one(cmd("", "/echo", Empty.INSTANCE, Http.emptyBody(), EXPECT_STRING, Empty.INSTANCE, Empty.INSTANCE));
-        t.eq("empty method is BadUrl_", 0, ((Custom) r).tag);
+        t.eq("empty method is BadUrl_", 0, ((Custom) r).tag());
         r = one(get("not a url"));
-        t.eq("bad URL", "0 not a url", ((Custom) r).tag + " " + Rt.str(((Custom) r).fields[0]));
+        t.eq("bad URL", "0 not a url", ((Custom) r).tag() + " " + Rt.str(((Custom) r).get(0)));
         t.eq("unsupported scheme", 0, Rt.getTag(one(get("foo://example.invalid/x"))));
         t.same("refused is NetworkError_", NullCons.of(2), one(get("http://127.0.0.1:9/")));
         t.same("truncated is NetworkError_", NullCons.of(2), one(cmdCanned("trunc", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab")));
@@ -530,41 +531,41 @@ public final class HttpTest {
         t.ok("timeout prompt", (System.nanoTime() - t0) / 1_000_000 < 2000);
 
         // progress, its subscription and Sub.map
-        Object track = Platform.leaf(s("Http"), new Custom(0, new Object[] {s("p"), fn1(p -> new Tuple2(s("tick"), p))}));
+        Object track = Platform.leaf(s("Http"), Shapes.custom(0, s("p"), fn1(p -> Shapes.tuple2(s("tick"), p))));
         worker(() -> cmd("GET", "/drip?bytes=2048&ms=200", Empty.INSTANCE, Http.emptyBody(), EXPECT_STRING, Empty.INSTANCE, just(s("p"))),
                 null, () -> track);
         List<Object> ticks = new ArrayList<>();
         for (Object m : msgs) {
             if (m instanceof Tuple2 tp) {
-                ticks.add(tp.b);
+                ticks.add(tp.get(1));
             }
         }
         t.ok("receiving ticks", !ticks.isEmpty());
         Custom lastTick = (Custom) ticks.get(ticks.size() - 1);
-        Record lr = (Record) lastTick.fields[0];
-        t.eq("last tick: Receiving 2048 of Just 2048", "1 2048 2048", lastTick.tag + " " + lr.fields[0] + " " + ((Custom) lr.fields[1]).fields[0]);
-        t.ok("response after the ticks", msgs.get(msgs.size() - 1) instanceof Custom c && c.tag == 4);
-        Object mapped = Platform.map(fn1(m -> new Tuple2(s("mapped"), m)), track);
+        Record lr = (Record) lastTick.get(0);
+        t.eq("last tick: Receiving 2048 of Just 2048", "1 2048 2048", lastTick.tag() + " " + lr.get(0) + " " + ((Custom) lr.get(1)).get(0));
+        t.ok("response after the ticks", msgs.get(msgs.size() - 1) instanceof Custom c && c.tag() == 4);
+        Object mapped = Platform.map(fn1(m -> Shapes.tuple2(s("mapped"), m)), track);
         worker(() -> cmd("GET", "/drip?bytes=64&ms=50&chunked=1", Empty.INSTANCE, Http.emptyBody(), EXPECT_STRING, Empty.INSTANCE, just(s("p"))),
                 null, () -> mapped);
         Tuple2 first = (Tuple2) msgs.get(0);
-        t.eq("Sub.map applied", "mapped", Rt.str(first.a));
-        Record chunkTick = (Record) ((Custom) ((Tuple2) first.b).b).fields[0];
-        t.same("chunked: size Nothing", Empty.INSTANCE, chunkTick.fields[1]);
-        Object sendTrack = Platform.leaf(s("Http"), new Custom(0, new Object[] {s("u"), fn1(p -> new Tuple2(s("tick"), p))}));
+        t.eq("Sub.map applied", "mapped", Rt.str(first.get(0)));
+        Record chunkTick = (Record) ((Custom) ((Tuple2) first.get(1)).get(1)).get(0);
+        t.same("chunked: size Nothing", Empty.INSTANCE, chunkTick.get(1));
+        Object sendTrack = Platform.leaf(s("Http"), Shapes.custom(0, s("u"), fn1(p -> Shapes.tuple2(s("tick"), p))));
         worker(() -> cmd("POST", "/echo", Empty.INSTANCE, Http.pair(s("text/plain"), s("12345")), EXPECT_STRING, Empty.INSTANCE, just(s("u"))),
                 null, () -> sendTrack);
-        Custom up = (Custom) ((Tuple2) msgs.get(0)).b;
-        Record ur = (Record) up.fields[0];
-        t.eq("upload tick: Sending 5 of 5", "0 5 5", up.tag + " " + ur.fields[0] + " " + ur.fields[1]);
+        Custom up = (Custom) ((Tuple2) msgs.get(0)).get(1);
+        Record ur = (Record) up.get(0);
+        t.eq("upload tick: Sending 5 of 5", "0 5 5", up.tag() + " " + ur.get(0) + " " + ur.get(1));
 
         // Cmd.map through cmdMap
-        r = one(Platform.map(fn1(m -> new Tuple2(s("wrapped"), m)), get("/status/200")));
-        t.eq("Cmd.map applied", "wrapped", Rt.str(((Tuple2) r).a));
+        r = one(Platform.map(fn1(m -> Shapes.tuple2(s("wrapped"), m)), get("/status/200")));
+        t.eq("Cmd.map applied", "wrapped", Rt.str(((Tuple2) r).get(0)));
 
         // cancel after the first tick: no response, no hold
-        Object cancel = Platform.leaf(s("Http"), new Custom(0, new Object[] {s("c")}));
-        Object trackC = Platform.leaf(s("Http"), new Custom(0, new Object[] {s("c"), fn1(p -> s("tick"))}));
+        Object cancel = Platform.leaf(s("Http"), Shapes.custom(0, new Object[] {s("c")}));
+        Object trackC = Platform.leaf(s("Http"), Shapes.custom(0, s("c"), fn1(p -> s("tick"))));
         t0 = System.nanoTime();
         worker(() -> cmd("GET", "/drip?bytes=8192&ms=1500", Empty.INSTANCE, Http.emptyBody(), EXPECT_STRING, Empty.INSTANCE, just(s("c"))),
                 (m, n) -> n == 1 ? cancel : null, () -> trackC);
@@ -576,9 +577,9 @@ public final class HttpTest {
         t.ok("cancelled: ends before the body would", (System.nanoTime() - t0) / 1_000_000 < 1400);
         // cancel in the same batch, listed after the request: handled first, so the request runs
         worker(() -> Platform.batch(list(cmd("GET", "/status/200", Empty.INSTANCE, Http.emptyBody(), EXPECT_STRING, Empty.INSTANCE, just(s("b"))),
-                Platform.leaf(s("Http"), new Custom(0, new Object[] {s("b")})))), null, null);
+                Platform.leaf(s("Http"), Shapes.custom(0, new Object[] {s("b")})))), null, null);
         t.eq("cancel listed after its request runs first", 1, msgs.size());
-        worker(() -> Platform.batch(list(Platform.leaf(s("Http"), new Custom(0, new Object[] {s("b")})),
+        worker(() -> Platform.batch(list(Platform.leaf(s("Http"), Shapes.custom(0, new Object[] {s("b")})),
                 cmd("GET", "/status/200", Empty.INSTANCE, Http.emptyBody(), EXPECT_STRING, Empty.INSTANCE, just(s("b"))))), null, null);
         t.eq("cancel listed before its request withdraws it", 0, msgs.size());
 
@@ -603,7 +604,7 @@ public final class HttpTest {
         ElmProcess p2 = EventLoop.rawSpawn(again);
         EventLoop.runEventLoop();
         t.ok("the same Task ran twice", p1.root().ctor == Task.SUCCEED && p2.root().ctor == Task.SUCCEED);
-        t.eq("201 Created", "Created", Rt.str(meta(p2.root().value).fields[2]));
+        t.eq("201 Created", "Created", Rt.str(meta(p2.root().value).get(2)));
     }
 
     private static Object cmdCanned(String name, String response) {

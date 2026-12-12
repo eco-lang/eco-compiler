@@ -1,0 +1,37 @@
+total sampled weight 11148.8 MB, 1915 events
+
+by class
+ 40.08%      4468.1 MB  java.lang.Long
+ 33.90%      3779.1 MB  java.lang.Object[]
+ 26.00%      2898.5 MB  eco.runtime.Custom
+  0.00%         0.4 MB  jdk.internal.classfile.impl.AbstractPoolEntry$Utf8EntryImpl
+  0.00%         0.4 MB  [B
+  0.00%         0.3 MB  java.lang.classfile.constantpool.PoolEntry[]
+  0.00%         0.3 MB  [I
+  0.00%         0.3 MB  java.util.concurrent.ConcurrentHashMap$Node[]
+  0.00%         0.2 MB  jdk.internal.classfile.impl.StackMapGenerator$Type[]
+  0.00%         0.2 MB  jdk.internal.classfile.impl.StackMapGenerator$Frame[]
+  0.00%         0.1 MB  java.lang.String
+  0.00%         0.1 MB  jdk.internal.constant.MethodTypeDescImpl
+  0.00%         0.1 MB  java.lang.Byte
+  0.00%         0.1 MB  java.util.concurrent.ConcurrentHashMap$Node
+  0.00%         0.1 MB  jdk.internal.classfile.impl.StackMapGenerator$Frame
+  0.00%         0.1 MB  jdk.internal.classfile.impl.AbstractPoolEntry$MethodRefEntryImpl
+  0.00%         0.1 MB  jdk.internal.classfile.impl.MethodImpl[]
+  0.00%         0.1 MB  jdk.internal.classfile.impl.DirectMethodBuilder
+  0.00%         0.1 MB  java.lang.Class[]
+  0.00%         0.1 MB  jdk.internal.classfile.impl.AbstractInstruction$UnboundLoadInstruction
+  0.00%         0.1 MB  jdk.internal.classfile.impl.BufWriterImpl
+  0.00%         0.1 MB  jdk.jfr.internal.EventWriterMethod[]
+  0.00%         0.0 MB  java.lang.invoke.InfoFromMemberName
+  0.00%         0.0 MB  jdk.internal.classfile.impl.BootstrapMethodEntryImpl[]
+  0.00%         0.0 MB  java.util.ArrayList$Itr
+
+Object[] / boxes by first non-JDK frame
+ 40.08%  java.lang.Long         eco.runtime.Rt.boxInt
+ 31.49%  java.lang.Object[]     eco.program.P0.Dict_balance_$_20
+  1.95%  java.lang.Object[]     eco.program.P0.Dict_insertHelp_$_16
+  0.45%  java.lang.Object[]     eco.program.P0.Dict_get_$_12
+
+Object[] by allocator group
+ 33.90%  generated code (Custom/Record field arrays, papCreate captures, apply>4 args)

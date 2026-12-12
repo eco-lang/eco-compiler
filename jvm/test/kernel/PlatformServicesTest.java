@@ -22,6 +22,7 @@ import eco.runtime.Closure;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Record;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -64,7 +65,7 @@ public final class PlatformServicesTest {
     }
 
     private static Object worker(Closure.Fn1 init, Closure.Fn2 update, Closure.Fn1 subs) {
-        return Platform.worker(new Record(new Object[] {fn1(init), fn1(subs), fn2(update)}));
+        return Platform.worker(Shapes.record(fn1(init), fn1(subs), fn2(update)));
     }
 
     public static void main(String[] args) throws Exception {
@@ -279,7 +280,7 @@ public final class PlatformServicesTest {
             });
         }
         t.ok("isRegistered", Managers.isRegistered("q") && !Managers.isRegistered("zz"));
-        worker(f -> new Tuple2(i(0), Platform.batch(NIL)), (msg, model) -> new Tuple2(msg, Platform.batch(NIL)),
+        worker(f -> Shapes.tuple2(i(0), Platform.batch(NIL)), (msg, model) -> Shapes.tuple2(msg, Platform.batch(NIL)),
                 m -> Platform.batch(NIL));
         // Expected: the libstdc++ orders for keys Time Http Task a..z (NativeHashOrderTest), letters only.
         t.eq("setupEffects order (managers_)", letters("y x z w t v s r q o m l Time a n k d Task Http b u p h c i f g e j"),
@@ -299,7 +300,7 @@ public final class PlatformServicesTest {
             public Task onEffects(Router router, List<Object> cmds, List<Object> subs, Object state) {
                 seen.add("cmds=" + cmds.size() + " subs=" + subs.size());
                 for (int k = cmds.size() - 1; k >= 0; k--) {
-                    router.sendToApp(((Custom) cmds.get(k)).fields[0]);
+                    router.sendToApp(((Custom) cmds.get(k)).get(0));
                 }
                 return Task.succeed(state);
             }
@@ -311,18 +312,18 @@ public final class PlatformServicesTest {
 
             @Override
             public Object cmdMap(Object f, Object cmd) {
-                return new Custom(0, new Object[] {Closure.apply1(f, ((Custom) cmd).fields[0])});
+                return Shapes.custom(0, Closure.apply1(f, ((Custom) cmd).get(0)));
             }
         });
-        Object ping1 = Platform.leaf(s("Clock"), new Custom(0, new Object[] {i(1)}));
-        Object ping2 = Platform.leaf(s("Clock"), new Custom(0, new Object[] {i(2)}));
-        Object tick = Platform.leaf(s("Clock"), new Custom(0, new Object[] {i(0)}));
+        Object ping1 = Platform.leaf(s("Clock"), Shapes.custom(0, i(1)));
+        Object ping2 = Platform.leaf(s("Clock"), Shapes.custom(0, i(2)));
+        Object tick = Platform.leaf(s("Clock"), Shapes.custom(0, i(0)));
         List<Long> updates = new ArrayList<>();
         int[] subsCalls = {0};
-        worker(f -> new Tuple2(i(0), Platform.map(fn1(v -> i(l(v) * 10)), Platform.batch(list(ping1, ping2)))),
+        worker(f -> Shapes.tuple2(i(0), Platform.map(fn1(v -> i(l(v) * 10)), Platform.batch(list(ping1, ping2)))),
                 (msg, model) -> {
                     updates.add(l(msg));
-                    return new Tuple2(i(l(model) + 1), Platform.batch(NIL));
+                    return Shapes.tuple2(i(l(model) + 1), Platform.batch(NIL));
                 },
                 m -> {
                     subsCalls[0]++;
@@ -379,10 +380,10 @@ public final class PlatformServicesTest {
         Object echoOut1 = Platform.leaf(s("echoOut"), i(1));
         Object echoOut2 = Platform.leaf(s("echoOut"), i(2));
         List<Long> back = new ArrayList<>();
-        worker(f -> new Tuple2(i(0), Platform.batch(list(echoOut1, echoOut2))),
+        worker(f -> Shapes.tuple2(i(0), Platform.batch(list(echoOut1, echoOut2))),
                 (msg, model) -> {
                     back.add(l(msg));
-                    return new Tuple2(i(l(model) + 1), l(msg) == 2 ? Platform.leaf(s("echoOut"), i(3))
+                    return Shapes.tuple2(i(l(model) + 1), l(msg) == 2 ? Platform.leaf(s("echoOut"), i(3))
                             : Platform.batch(NIL));
                 },
                 m -> l(m) < 3 ? Platform.leaf(s("echoIn"), fn1(v -> i(l(v) * 1))) : Platform.batch(NIL));
@@ -394,7 +395,7 @@ public final class PlatformServicesTest {
         // Payloads sent before the first subscriber are buffered and handed to it.
         reset();
         Platform.registerOutgoingPort(s("out"), 3);
-        worker(f -> new Tuple2(i(0), Platform.leaf(s("out"), i(9))), (msg, model) -> new Tuple2(model, Platform.batch(NIL)),
+        worker(f -> Shapes.tuple2(i(0), Platform.leaf(s("out"), i(9))), (msg, model) -> Shapes.tuple2(model, Platform.batch(NIL)),
                 m -> Platform.batch(NIL));
         List<String> late = new ArrayList<>();
         Ports.subscribe("out", (v, type) -> late.add(show(v)));
@@ -411,9 +412,9 @@ public final class PlatformServicesTest {
             hostHold.release();
         }));
         List<Long> fromHost = new ArrayList<>();
-        worker(f -> new Tuple2(i(0), Platform.batch(NIL)), (msg, model) -> {
+        worker(f -> Shapes.tuple2(i(0), Platform.batch(NIL)), (msg, model) -> {
             fromHost.add(l(msg));
-            return new Tuple2(model, Platform.batch(NIL));
+            return Shapes.tuple2(model, Platform.batch(NIL));
         }, m -> Platform.leaf(s("inp"), fn1(v -> v)));
         t.eq("cross-thread port send delivered", List.of(5L), fromHost);
 

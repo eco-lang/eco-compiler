@@ -5,6 +5,7 @@ import eco.runtime.Cons;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 
 /**
  * The elm/core {@code JsArray} kernel ({@code Elm_Kernel_JsArray_*}, sub-plan 06), a port of
@@ -112,11 +113,11 @@ public final class JsArray {
         java.util.ArrayList<Object> out = new java.util.ArrayList<>();
         Object p = list;
         while (out.size() < max && p instanceof Cons c) {
-            out.add(c.head);
-            p = c.tail;
+            out.add(c.head());
+            p = c.tail();
         }
         Object rest = p instanceof Cons ? p : Empty.INSTANCE;
-        return Rt.tuple2(out.isEmpty() ? EMPTY : out.toArray(), rest);
+        return Shapes.tuple2(out.isEmpty() ? EMPTY : out.toArray(), rest);
     }
 
     /** {@code Elm_Kernel_JsArray_initializeFromList}: max boxed; returns a Tuple2 {@code (array, rest)}. */

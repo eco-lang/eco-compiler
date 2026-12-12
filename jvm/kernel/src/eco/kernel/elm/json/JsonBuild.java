@@ -99,8 +99,8 @@ public final class JsonBuild {
      */
     public static Object finishArray(Object b) {
         ArrayList<Object> s = new ArrayList<>();
-        for (Object p = b; p instanceof Custom c && c.tag == JsonValue.K_ENC_ARRAY_CELL; p = c.fields[1]) {
-            s.add(c.fields[0]);
+        for (Object p = b; p instanceof Custom c && c.tag() == JsonValue.K_ENC_ARRAY_CELL; p = c.get(1)) {
+            s.add(c.get(0));
         }
         int n = s.size();
         Object[] out = new Object[n];
@@ -119,12 +119,12 @@ public final class JsonBuild {
     public static Object finishObject(Object b) {
         ArrayList<Object> ks = new ArrayList<>();
         ArrayList<Object> vs = new ArrayList<>();
-        for (Object p = b; p instanceof Custom c && c.tag == JsonValue.K_ENC_OBJECT_CELL; p = c.fields[2]) {
-            if ("__proto__".equals(Rt.str(c.fields[0]))) {
+        for (Object p = b; p instanceof Custom c && c.tag() == JsonValue.K_ENC_OBJECT_CELL; p = c.get(2)) {
+            if ("__proto__".equals(Rt.str(c.get(0)))) {
                 continue;
             }
-            ks.add(c.fields[0]);
-            vs.add(c.fields[1]);
+            ks.add(c.get(0));
+            vs.add(c.get(1));
         }
         int n = ks.size();
         Object[] keys = new Object[n];

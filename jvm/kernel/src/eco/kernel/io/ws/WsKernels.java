@@ -39,17 +39,17 @@ public final class WsKernels {
     /** {@code headerPairs}: an Elm {@code List ( String, String )} in head form. */
     private static List<String[]> headerPairs(Object list) {
         List<String[]> out = new ArrayList<>();
-        for (Object c = list; c instanceof Cons cons; c = cons.tail) {
-            Tuple2 t = (Tuple2) cons.head;
-            out.add(new String[] {hs(t.a), hs(t.b)});
+        for (Object c = list; c instanceof Cons cons; c = cons.tail()) {
+            Tuple2 t = (Tuple2) cons.head();
+            out.add(new String[] {hs(t.get(0)), hs(t.get(1))});
         }
         return out;
     }
 
     private static List<String> strings(Object list) {
         List<String> out = new ArrayList<>();
-        for (Object c = list; c instanceof Cons cons; c = cons.tail) {
-            out.add(Rt.str(cons.head));
+        for (Object c = list; c instanceof Cons cons; c = cons.tail()) {
+            out.add(Rt.str(cons.head()));
         }
         return out;
     }
@@ -121,18 +121,18 @@ public final class WsKernels {
         Tuple3 tl = (Tuple3) tls;
         Tuple2 rq = (Tuple2) request;
         DialArgs a = new DialArgs();
-        a.addresses = strings(tt.a);
-        a.port = i(tt.b);
-        a.timeoutMs = i(tt.c);
-        Tuple2 first = (Tuple2) tl.a;
-        a.tls = b(first.a);
-        a.serverName = Rt.str(first.b);
-        Tuple2 verif = (Tuple2) tl.b;
-        a.verification = i(verif.a);
-        a.pem = Rt.str(verif.b);
-        a.http2 = b(((Tuple2) tl.c).a);
-        a.target = hs(rq.a);
-        List<String[]> pairs = headerPairs(rq.b);
+        a.addresses = strings(tt.get(0));
+        a.port = i(tt.get(1));
+        a.timeoutMs = i(tt.get(2));
+        Tuple2 first = (Tuple2) tl.get(0);
+        a.tls = b(first.get(0));
+        a.serverName = Rt.str(first.get(1));
+        Tuple2 verif = (Tuple2) tl.get(1);
+        a.verification = i(verif.get(0));
+        a.pem = Rt.str(verif.get(1));
+        a.http2 = b(((Tuple2) tl.get(2)).get(0));
+        a.target = hs(rq.get(0));
+        List<String[]> pairs = headerPairs(rq.get(1));
         a.request = WsHandshake.serializeRequest(a.target, pairs);
         if (a.http2) {
             String[] auth = {""};
@@ -258,16 +258,16 @@ public final class WsKernels {
 
     public static Object open(long id, Object response, Object params, Object fromWire, Object toWire) {
         Tuple2 resp = (Tuple2) response;
-        long status = i(resp.a);
-        List<String[]> headers = headerPairs(resp.b);
+        long status = i(resp.get(0));
+        List<String[]> headers = headerPairs(resp.get(1));
         Tuple3 p = (Tuple3) params;
-        Tuple3 t1 = (Tuple3) p.a, t2 = (Tuple3) p.b, t3 = (Tuple3) p.c;
-        long role = i(t1.a), mode = i(t1.b), maxMsg = i(t1.c);
-        long hbInterval = i(t2.a), hbTimeout = i(t2.b), closeTimeout = i(t2.c);
-        long threshold = i(t3.a);
-        Tuple2 ours = (Tuple2) t3.b, peers = (Tuple2) t3.c;
-        boolean ourNoCtx = b(ours.a), peerNoCtx = b(peers.a);
-        long ourBits = i(ours.b), peerBits = i(peers.b);
+        Tuple3 t1 = (Tuple3) p.get(0), t2 = (Tuple3) p.get(1), t3 = (Tuple3) p.get(2);
+        long role = i(t1.get(0)), mode = i(t1.get(1)), maxMsg = i(t1.get(2));
+        long hbInterval = i(t2.get(0)), hbTimeout = i(t2.get(1)), closeTimeout = i(t2.get(2));
+        long threshold = i(t3.get(0));
+        Tuple2 ours = (Tuple2) t3.get(1), peers = (Tuple2) t3.get(2);
+        boolean ourNoCtx = b(ours.get(0)), peerNoCtx = b(peers.get(0));
+        long ourBits = i(ours.get(1)), peerBits = i(peers.get(1));
         return Task.binding(resume -> {
             WsTables.ensure();
             WsTables.Handshake h = WsTables.handshakes.get(id);
@@ -400,9 +400,9 @@ public final class WsKernels {
 
     public static Object reject(long id, Object response) {
         Tuple3 r = (Tuple3) response;
-        long status0 = i(r.a);
-        List<String[]> headers = headerPairs(r.b);
-        String body = hs(r.c);
+        long status0 = i(r.get(0));
+        List<String[]> headers = headerPairs(r.get(1));
+        String body = hs(r.get(2));
         return Task.binding(resume -> {
             WsTables.ensure();
             WsTables.Handshake h = WsTables.handshakes.get(id);

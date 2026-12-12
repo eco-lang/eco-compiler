@@ -2,7 +2,7 @@ module Compiler.GenerateMlir.Ops exposing
     ( opBuilder, mlirOp, mkRegion, funcFunc
     , ecoConstantUnit, ecoConstantEmptyRec, ecoConstantNil, ecoConstantNothing, ecoConstantEmptyString, ecoConstantNullCons, ecoConstantSpare, ecoNullWord
     , ecoConstructList, ecoConstructTuple2, ecoConstructTuple3, ecoConstructRecord, ecoConstructCustom, withCensusId
-    , ecoProjectListHead, ecoProjectListTail, ecoProjectTuple2, ecoProjectTuple3, ecoProjectRecord, ecoProjectCustom
+    , ecoProjectListHead, ecoProjectListTail, ecoProjectTuple2, ecoProjectTuple3, ecoProjectRecord, ecoProjectCustom, layoutAttrs, projectionLayout
     , ecoCallNamed, ecoReturn, ecoYield, ecoStringLiteral, ecoUnaryOp, ecoBinaryOp, ecoCase, ecoCaseString, ecoGetTag, ecoIsWord, ecoWordTag, ecoTagWord, ecoUntag
     , arithConstantInt, arithConstantInt32, arithConstantFloat, arithConstantBool, arithConstantChar, CmpIPred(..), arithCmpI
     , scfWhile, scfCondition
@@ -58,7 +58,7 @@ Several facts recur across the builders:
 
 # Eco Projections
 
-@docs ecoProjectListHead, ecoProjectListTail, ecoProjectTuple2, ecoProjectTuple3, ecoProjectRecord, ecoProjectCustom
+@docs ecoProjectListHead, ecoProjectListTail, ecoProjectTuple2, ecoProjectTuple3, ecoProjectRecord, ecoProjectCustom, layoutAttrs, projectionLayout
 
 
 # Eco Operations
@@ -404,16 +404,18 @@ ecoProjectListTail ctx resultVar listVar =
 
 
 {-| Builds an `eco.project.tuple2` reading field `field` of a heap 2-tuple at
-`resultType`.
+`resultType`. `layout` is the pair's two slot kinds, written as the op's
+`layout` when the `projectionLayouts` switch is on (`withLayout`).
 -}
-ecoProjectTuple2 : Ctx.Context -> String -> Int -> MlirType -> String -> ( Ctx.Context, MlirOp )
-ecoProjectTuple2 ctx resultVar field resultType tupleVar =
+ecoProjectTuple2 : Ctx.Context -> String -> Int -> List Int -> MlirType -> String -> ( Ctx.Context, MlirOp )
+ecoProjectTuple2 ctx resultVar field layout resultType tupleVar =
     let
         attrs =
-            Dict.fromList
-                [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr Types.ecoValue ] )
-                , ( "field", IntAttr Nothing field )
-                ]
+            withLayout ctx layout <|
+                Dict.fromList
+                    [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr Types.ecoValue ] )
+                    , ( "field", IntAttr Nothing field )
+                    ]
     in
     mlirOp ctx "eco.project.tuple2"
         |> opBuilder.withOperands [ tupleVar ]
@@ -423,16 +425,18 @@ ecoProjectTuple2 ctx resultVar field resultType tupleVar =
 
 
 {-| Builds an `eco.project.tuple3` reading field `field` of a heap 3-tuple at
-`resultType`.
+`resultType`. `layout` is the triple's three slot kinds, written as the op's
+`layout` when the `projectionLayouts` switch is on (`withLayout`).
 -}
-ecoProjectTuple3 : Ctx.Context -> String -> Int -> MlirType -> String -> ( Ctx.Context, MlirOp )
-ecoProjectTuple3 ctx resultVar field resultType tupleVar =
+ecoProjectTuple3 : Ctx.Context -> String -> Int -> List Int -> MlirType -> String -> ( Ctx.Context, MlirOp )
+ecoProjectTuple3 ctx resultVar field layout resultType tupleVar =
     let
         attrs =
-            Dict.fromList
-                [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr Types.ecoValue ] )
-                , ( "field", IntAttr Nothing field )
-                ]
+            withLayout ctx layout <|
+                Dict.fromList
+                    [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr Types.ecoValue ] )
+                    , ( "field", IntAttr Nothing field )
+                    ]
     in
     mlirOp ctx "eco.project.tuple3"
         |> opBuilder.withOperands [ tupleVar ]
@@ -568,14 +572,15 @@ ecoMakeCustom ctx resultVar tag ctorName operands =
 custom-type value. Its `_operand_types` names the aggregate type, as for
 `ecoProjectTuple2Agg`.
 -}
-ecoProjectCustomAgg : Ctx.Context -> String -> Int -> MlirType -> ( String, MlirType ) -> ( Ctx.Context, MlirOp )
-ecoProjectCustomAgg ctx resultVar fieldIndex resultType ( containerVar, containerType ) =
+ecoProjectCustomAgg : Ctx.Context -> String -> Int -> List Int -> MlirType -> ( String, MlirType ) -> ( Ctx.Context, MlirOp )
+ecoProjectCustomAgg ctx resultVar fieldIndex layout resultType ( containerVar, containerType ) =
     let
         attrs =
-            Dict.fromList
-                [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr containerType ] )
-                , ( "field_index", IntAttr Nothing fieldIndex )
-                ]
+            withLayout ctx layout <|
+                Dict.fromList
+                    [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr containerType ] )
+                    , ( "field_index", IntAttr Nothing fieldIndex )
+                    ]
     in
     mlirOp ctx "eco.project.custom"
         |> opBuilder.withOperands [ containerVar ]
@@ -592,14 +597,15 @@ aggregate type rather than `!eco.value`, and it must do so for the op to be
 read as a projection from an aggregate.
 
 -}
-ecoProjectTuple2Agg : Ctx.Context -> String -> Int -> MlirType -> ( String, MlirType ) -> ( Ctx.Context, MlirOp )
-ecoProjectTuple2Agg ctx resultVar field resultType ( tupleVar, tupleType ) =
+ecoProjectTuple2Agg : Ctx.Context -> String -> Int -> List Int -> MlirType -> ( String, MlirType ) -> ( Ctx.Context, MlirOp )
+ecoProjectTuple2Agg ctx resultVar field layout resultType ( tupleVar, tupleType ) =
     let
         attrs =
-            Dict.fromList
-                [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr tupleType ] )
-                , ( "field", IntAttr Nothing field )
-                ]
+            withLayout ctx layout <|
+                Dict.fromList
+                    [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr tupleType ] )
+                    , ( "field", IntAttr Nothing field )
+                    ]
     in
     mlirOp ctx "eco.project.tuple2"
         |> opBuilder.withOperands [ tupleVar ]
@@ -612,14 +618,15 @@ ecoProjectTuple2Agg ctx resultVar field resultType ( tupleVar, tupleType ) =
 3-tuple, with `_operand_types` naming the aggregate type as for
 `ecoProjectTuple2Agg`.
 -}
-ecoProjectTuple3Agg : Ctx.Context -> String -> Int -> MlirType -> ( String, MlirType ) -> ( Ctx.Context, MlirOp )
-ecoProjectTuple3Agg ctx resultVar field resultType ( tupleVar, tupleType ) =
+ecoProjectTuple3Agg : Ctx.Context -> String -> Int -> List Int -> MlirType -> ( String, MlirType ) -> ( Ctx.Context, MlirOp )
+ecoProjectTuple3Agg ctx resultVar field layout resultType ( tupleVar, tupleType ) =
     let
         attrs =
-            Dict.fromList
-                [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr tupleType ] )
-                , ( "field", IntAttr Nothing field )
-                ]
+            withLayout ctx layout <|
+                Dict.fromList
+                    [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr tupleType ] )
+                    , ( "field", IntAttr Nothing field )
+                    ]
     in
     mlirOp ctx "eco.project.tuple3"
         |> opBuilder.withOperands [ tupleVar ]
@@ -629,16 +636,19 @@ ecoProjectTuple3Agg ctx resultVar field resultType ( tupleVar, tupleType ) =
 
 
 {-| Builds an `eco.project.record` reading the field at layout index
-`fieldIndex` of a heap record at `resultType`.
+`fieldIndex` of a heap record at `resultType`. `layout` is the record's slot
+kinds (`Types.recordSlotKinds`), written as the op's `layout` when the
+`projectionLayouts` switch is on (`withLayout`).
 -}
-ecoProjectRecord : Ctx.Context -> String -> Int -> MlirType -> String -> ( Ctx.Context, MlirOp )
-ecoProjectRecord ctx resultVar fieldIndex resultType recordVar =
+ecoProjectRecord : Ctx.Context -> String -> Int -> List Int -> MlirType -> String -> ( Ctx.Context, MlirOp )
+ecoProjectRecord ctx resultVar fieldIndex layout resultType recordVar =
     let
         attrs =
-            Dict.fromList
-                [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr Types.ecoValue ] )
-                , ( "field_index", IntAttr Nothing fieldIndex )
-                ]
+            withLayout ctx layout <|
+                Dict.fromList
+                    [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr Types.ecoValue ] )
+                    , ( "field_index", IntAttr Nothing fieldIndex )
+                    ]
     in
     mlirOp ctx "eco.project.record"
         |> opBuilder.withOperands [ recordVar ]
@@ -648,16 +658,19 @@ ecoProjectRecord ctx resultVar fieldIndex resultType recordVar =
 
 
 {-| Builds an `eco.project.custom` reading field `fieldIndex` of a heap
-custom-type value at `resultType`.
+custom-type value at `resultType`. `layout` is the constructor's slot kinds
+(`Types.ctorSlotKinds`), written as the op's `layout` when the
+`projectionLayouts` switch is on (`withLayout`).
 -}
-ecoProjectCustom : Ctx.Context -> String -> Int -> MlirType -> String -> ( Ctx.Context, MlirOp )
-ecoProjectCustom ctx resultVar fieldIndex resultType containerVar =
+ecoProjectCustom : Ctx.Context -> String -> Int -> List Int -> MlirType -> String -> ( Ctx.Context, MlirOp )
+ecoProjectCustom ctx resultVar fieldIndex layout resultType containerVar =
     let
         attrs =
-            Dict.fromList
-                [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr Types.ecoValue ] )
-                , ( "field_index", IntAttr Nothing fieldIndex )
-                ]
+            withLayout ctx layout <|
+                Dict.fromList
+                    [ ( "_operand_types", ArrayAttr Nothing [ TypeAttr Types.ecoValue ] )
+                    , ( "field_index", IntAttr Nothing fieldIndex )
+                    ]
     in
     mlirOp ctx "eco.project.custom"
         |> opBuilder.withOperands [ containerVar ]
@@ -1330,6 +1343,45 @@ slotKindsAttr tys =
 slotKindListAttr : List Int -> MlirAttr
 slotKindListAttr kinds =
     ArrayAttr (Just I8) (List.map (IntAttr Nothing) kinds)
+
+
+{-| Returns `attrs` with `layout` set to the slot kinds `kinds` (0 boxed, 1 Int,
+2 Float, 3 Char, in slot order) of the object a projection reads, when the
+`projectionLayouts` switch is on (JVM\_CGEN\_009), and unchanged otherwise.
+-}
+withLayout : Ctx.Context -> List Int -> Dict.Dict String MlirAttr -> Dict.Dict String MlirAttr
+withLayout ctx kinds attrs =
+    if ctx.ecoConfig.projectionLayouts then
+        Dict.insert "layout" (slotKindListAttr kinds) attrs
+
+    else
+        attrs
+
+
+{-| `kinds ()` when the `projectionLayouts` switch is on, and `[]` when it is
+off, so that a projection site computes its layout only when it is written
+(JVM\_CGEN\_009).
+-}
+projectionLayout : Ctx.Context -> (() -> List Int) -> List Int
+projectionLayout ctx kinds =
+    if ctx.ecoConfig.projectionLayouts then
+        kinds ()
+
+    else
+        []
+
+
+{-| The `layout` attribute of a projection from an object with slot kinds
+`kinds`, as a list for builders that take one: `[]` when the
+`projectionLayouts` switch is off (JVM\_CGEN\_009).
+-}
+layoutAttrs : Ctx.Context -> List Int -> List ( String, MlirAttr )
+layoutAttrs ctx kinds =
+    if ctx.ecoConfig.projectionLayouts then
+        [ ( "layout", slotKindListAttr kinds ) ]
+
+    else
+        []
 
 
 {-| Returns `attrs` with `slot_kinds` set to `slotKindsAttr tys`, or unchanged

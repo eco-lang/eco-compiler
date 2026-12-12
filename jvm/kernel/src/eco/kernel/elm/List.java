@@ -5,6 +5,7 @@ import eco.runtime.Cons;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 
 /**
  * The elm/core {@code List} kernel ({@code Elm_Kernel_List_*}, sub-plan 06), a port of
@@ -31,13 +32,13 @@ public final class List {
     /** The elements of {@code list} in order. */
     static Object[] toObjects(Object list) {
         int n = 0;
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
             n++;
         }
         Object[] out = new Object[n];
         int i = 0;
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
-            out[i++] = c.head;
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
+            out[i++] = c.head();
         }
         return out;
     }
@@ -46,7 +47,7 @@ public final class List {
     static Object fromObjects(Object[] xs, int n, Object tail) {
         Object l = tail;
         for (int i = n - 1; i >= 0; i--) {
-            l = new Cons(xs[i], l);
+            l = Shapes.cons(xs[i], l);
         }
         return l;
     }
@@ -55,22 +56,22 @@ public final class List {
 
     /** {@code Elm_Kernel_List_cons}: {@code head :: tail}. */
     public static Object cons(Object head, Object tail) {
-        return new Cons(head, tail);
+        return Shapes.cons(head, tail);
     }
 
-    /** {@code Elm_Kernel_List_cons_Int}: the head arrives raw and is stored boxed (D4). */
+    /** {@code Elm_Kernel_List_cons_Int}: the head arrives raw; the factory stores it (D4). */
     public static Object cons_Int(long head, Object tail) {
-        return new Cons(Long.valueOf(head), tail);
+        return Shapes.cons(head, tail);
     }
 
     /** {@code Elm_Kernel_List_cons_Float}. */
     public static Object cons_Float(double head, Object tail) {
-        return new Cons(Double.valueOf(head), tail);
+        return Shapes.cons(head, tail);
     }
 
     /** {@code Elm_Kernel_List_cons_Char}: the head is a code point. */
     public static Object cons_Char(int head, Object tail) {
-        return new Cons(ElmChar.of(head), tail);
+        return Shapes.consChar(head, tail);
     }
 
     // --- fromArray / toArray (ListExports.cpp:590-627) ---------------------------------------------------
@@ -110,8 +111,8 @@ public final class List {
                 if (!(cur[j] instanceof Cons c)) {
                     return fromObjects(out.toArray(), out.size(), Empty.INSTANCE);
                 }
-                args[j] = c.head;
-                cur[j] = c.tail;
+                args[j] = c.head();
+                cur[j] = c.tail();
             }
             out.add(Closure.apply(f, args));
         }
@@ -202,8 +203,8 @@ public final class List {
     /** {@code Elm_Kernel_List_reverse}. */
     public static Object reverse(Object list) {
         Object r = Empty.INSTANCE;
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
-            r = new Cons(c.head, r);
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
+            r = c.withTail(r);
         }
         return r;
     }
@@ -219,9 +220,9 @@ public final class List {
     /** {@code Elm_Kernel_List_concat}: the elements of every list in {@code lists}, in order, as one new list. */
     public static Object concat(Object lists) {
         java.util.ArrayList<Object> out = new java.util.ArrayList<>();
-        for (Object p = lists; p instanceof Cons c; p = c.tail) {
-            for (Object q = c.head; q instanceof Cons d; q = d.tail) {
-                out.add(d.head);
+        for (Object p = lists; p instanceof Cons c; p = c.tail()) {
+            for (Object q = c.head(); q instanceof Cons d; q = d.tail()) {
+                out.add(d.head());
             }
         }
         return fromObjects(out.toArray(), out.size(), Empty.INSTANCE);
@@ -234,8 +235,8 @@ public final class List {
         }
         java.util.ArrayList<Object> out = new java.util.ArrayList<>();
         long k = 0;
-        for (Object p = list; k < n && p instanceof Cons c; p = c.tail, k++) {
-            out.add(c.head);
+        for (Object p = list; k < n && p instanceof Cons c; p = c.tail(), k++) {
+            out.add(c.head());
         }
         return fromObjects(out.toArray(), out.size(), Empty.INSTANCE);
     }
@@ -247,7 +248,7 @@ public final class List {
             if (!(p instanceof Cons c)) {
                 return Empty.INSTANCE;
             }
-            p = c.tail;
+            p = c.tail();
         }
         return p instanceof Cons ? p : Empty.INSTANCE;
     }
@@ -305,7 +306,7 @@ public final class List {
     private static Object fromPermutation(int[] perm, Object[] elems) {
         Object l = Empty.INSTANCE;
         for (int i = perm.length - 1; i >= 0; i--) {
-            l = new Cons(elems[perm[i]], l);
+            l = Shapes.cons(elems[perm[i]], l);
         }
         return l;
     }

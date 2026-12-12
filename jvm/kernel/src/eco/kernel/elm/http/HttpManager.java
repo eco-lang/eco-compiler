@@ -9,6 +9,7 @@ import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Record;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import java.util.List;
 
@@ -46,16 +47,16 @@ public final class HttpManager implements Manager {
     public Task onEffects(Router router, List<Object> cmds, List<Object> subs, Object state) {
         for (int i = cmds.size() - 1; i >= 0; i--) {
             Object cmd = cmds.get(i);
-            if (cmd instanceof Custom c && c.tag == 1) {
-                Object req = c.fields[0];
+            if (cmd instanceof Custom c && c.tag() == 1) {
+                Object req = c.get(0);
                 Object success = successHandler(router);
                 String tracker = null;
-                if (req instanceof Record r && r.fields[HttpKernel.REQ_TRACKER] instanceof Custom just) {
-                    tracker = HttpKernel.utf8(just.fields[0]);
+                if (req instanceof Record r && r.get(HttpKernel.REQ_TRACKER) instanceof Custom just) {
+                    tracker = HttpKernel.utf8(just.get(0));
                 }
                 EventLoop.rawSpawn(HttpKernel.toTaskForSpawn(router, success, req, tracker));
-            } else if (cmd instanceof Custom c && c.tag == 0) {
-                HttpKernel.cancelTracker(HttpKernel.utf8(c.fields[0]));
+            } else if (cmd instanceof Custom c && c.tag() == 0) {
+                HttpKernel.cancelTracker(HttpKernel.utf8(c.get(0)));
             } else if (cmd instanceof Task t) {
                 EventLoop.rawSpawn(Task.andThen(successHandler(router), t));
             }
@@ -70,11 +71,11 @@ public final class HttpManager implements Manager {
     @Override
     public Task onSelfMsg(Router router, Object msg, Object state) {
         if (msg instanceof Tuple2 sm) {
-            String want = Rt.str(sm.a);
+            String want = Rt.str(sm.get(0));
             List<Object> subs = HttpKernel.elements(state);
             for (int i = subs.size() - 1; i >= 0; i--) {
-                if (subs.get(i) instanceof Custom sub && Rt.str(sub.fields[0]).equals(want)) {
-                    router.sendToApp(Closure.apply1(sub.fields[1], sm.b));
+                if (subs.get(i) instanceof Custom sub && Rt.str(sub.get(0)).equals(want)) {
+                    router.sendToApp(Closure.apply1(sub.get(1), sm.get(1)));
                 }
             }
         }
@@ -93,12 +94,15 @@ public final class HttpManager implements Manager {
     @Override
     public Object cmdMap(Object tagger, Object cmd) {
         if (cmd instanceof Custom c) {
-            if (c.tag != 1 || !(c.fields[0] instanceof Record req)) {
+            if (c.tag() != 1 || !(c.get(0) instanceof Record req)) {
                 return cmd;
             }
-            Object[] fields = req.fields.clone();
+            Object[] fields = new Object[req.arity()];
+            for (int i = 0; i < fields.length; i++) {
+                fields[i] = req.get(i);
+            }
             fields[HttpKernel.REQ_EXPECT] = HttpKernel.mapExpect(tagger, fields[HttpKernel.REQ_EXPECT]);
-            return new Custom(1, new Object[] {new Record(fields)});
+            return Shapes.custom(1, Shapes.record(fields));
         }
         if (!(cmd instanceof Task t)) {
             return cmd;
@@ -117,7 +121,7 @@ public final class HttpManager implements Manager {
         if (!(sub instanceof Custom c)) {
             return sub;
         }
-        Object toMsg = c.fields[1];
-        return new Custom(0, new Object[] {c.fields[0], Closure.ofFn1(v -> Closure.apply1(tagger, Closure.apply1(toMsg, v)))});
+        Object toMsg = c.get(1);
+        return Shapes.custom(0, c.get(0), Closure.ofFn1(v -> Closure.apply1(tagger, Closure.apply1(toMsg, v))));
     }
 }

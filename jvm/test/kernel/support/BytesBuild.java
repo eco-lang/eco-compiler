@@ -6,6 +6,7 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 
 /**
  * Builds elm/bytes {@code Encoder} values as compiled Elm code does under the JVM profile: a
@@ -17,35 +18,35 @@ public final class BytesBuild {
     private BytesBuild() {}
 
     public static Object i8(long v) {
-        return new Custom(0, new Object[] {v});
+        return Shapes.custom(0, new Object[] {v});
     }
 
     public static Object i16(Object e, long v) {
-        return new Custom(1, new Object[] {e, v});
+        return Shapes.custom(1, e, v);
     }
 
     public static Object i32(Object e, long v) {
-        return new Custom(2, new Object[] {e, v});
+        return Shapes.custom(2, e, v);
     }
 
     public static Object u8(long v) {
-        return new Custom(3, new Object[] {v});
+        return Shapes.custom(3, new Object[] {v});
     }
 
     public static Object u16(Object e, long v) {
-        return new Custom(4, new Object[] {e, v});
+        return Shapes.custom(4, e, v);
     }
 
     public static Object u32(Object e, long v) {
-        return new Custom(5, new Object[] {e, v});
+        return Shapes.custom(5, e, v);
     }
 
     public static Object f32(Object e, double v) {
-        return new Custom(6, new Object[] {e, v});
+        return Shapes.custom(6, e, v);
     }
 
     public static Object f64(Object e, double v) {
-        return new Custom(7, new Object[] {e, v});
+        return Shapes.custom(7, e, v);
     }
 
     /** {@code Bytes.Encode.sequence}: {@code Seq (getWidths 0 encoders) encoders}. */
@@ -53,32 +54,32 @@ public final class BytesBuild {
         Object list = Empty.INSTANCE;
         long width = 0;
         for (int k = encoders.length - 1; k >= 0; k--) {
-            list = new Cons(encoders[k], list);
+            list = Shapes.cons(encoders[k], list);
             width += width(encoders[k]);
         }
-        return new Custom(8, new Object[] {width, list});
+        return Shapes.custom(8, width, list);
     }
 
     /** {@code Bytes.Encode.string}: {@code Utf8 (getStringWidth s) s}. */
     public static Object string(String s) {
         Object str = Rt.fromJavaString(s);
-        return new Custom(9, new Object[] {Bytes.getStringWidth(str), str});
+        return Shapes.custom(9, Bytes.getStringWidth(str), str);
     }
 
     public static Object bytes(Object b) {
-        return new Custom(10, new Object[] {b});
+        return Shapes.custom(10, new Object[] {b});
     }
 
     /** elm/bytes' {@code getWidth} (Encode.elm:313-328). */
     static long width(Object encoder) {
         Custom c = (Custom) encoder;
-        return switch (c.tag) {
+        return switch (c.tag()) {
             case 0, 3 -> 1;
             case 1, 4 -> 2;
             case 2, 5, 6 -> 4;
             case 7 -> 8;
-            case 8, 9 -> (Long) c.fields[0];
-            case 10 -> ElmBytes.width(c.fields[0]);
+            case 8, 9 -> (Long) c.get(0);
+            case 10 -> ElmBytes.width(c.get(0));
             default -> 0;
         };
     }

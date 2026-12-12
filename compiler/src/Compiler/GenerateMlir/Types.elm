@@ -6,7 +6,7 @@ module Compiler.GenerateMlir.Types exposing
     , isUnboxable, mlirTypeToKind
     , RecordLayout, FieldInfo, TupleLayout, CtorLayout
     , computeRecordLayout, computeTupleLayout, computeCtorLayout
-    , ctorSlotKinds, recordSlotKinds
+    , ctorSlotKinds, recordSlotKinds, slotKindOf
     , ctorSlotTypes, isAggCustomType, isAggValueType, tupleSlotTypes
     )
 
@@ -55,7 +55,7 @@ rather than as heap objects.
 @docs isUnboxable, mlirTypeToKind
 @docs RecordLayout, FieldInfo, TupleLayout, CtorLayout
 @docs computeRecordLayout, computeTupleLayout, computeCtorLayout
-@docs ctorSlotKinds, recordSlotKinds
+@docs ctorSlotKinds, recordSlotKinds, slotKindOf
 @docs ctorSlotTypes, isAggCustomType, isAggValueType, tupleSlotTypes
 
 -}

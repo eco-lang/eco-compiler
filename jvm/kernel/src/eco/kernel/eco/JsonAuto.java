@@ -4,6 +4,7 @@ import eco.kernel.eco.dynamic.AutoDecode;
 import eco.kernel.eco.dynamic.JsonMapping;
 import eco.kernel.elm.json.JsonValue;
 import eco.runtime.Custom;
+import eco.runtime.Shapes;
 
 /**
  * eco/experimental's {@code Json.Auto} kernel ({@code Eco.Kernel.JsonAuto}): a port of
@@ -63,6 +64,6 @@ public final class JsonAuto {
 
     /** {@code Eco_Kernel_JsonAuto_decoder}: the decoder node {@code { type id }} that elm/json runs. */
     public static Object decoder(long id) {
-        return new Custom(DEC_AUTO, new Object[] {Long.valueOf(id)});
+        return Shapes.custom(DEC_AUTO, Long.valueOf(id));
     }
 }

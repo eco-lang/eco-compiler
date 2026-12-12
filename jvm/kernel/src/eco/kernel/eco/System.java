@@ -11,6 +11,7 @@ import eco.runtime.Custom;
 import eco.runtime.EcoMain;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -80,7 +81,7 @@ public final class System {
             Object list = Empty.INSTANCE;
             for (int i = vars.size() - 1; i >= 0; i--) {
                 String[] kv = vars.get(i);
-                list = new Cons(Rt.tuple2(Rt.fromJavaString(kv[0]), Rt.fromJavaString(kv[1])), list);
+                list = Shapes.cons(Rt.tuple2(Rt.fromJavaString(kv[0]), Rt.fromJavaString(kv[1])), list);
             }
             return Task.succeed(list);
         });
@@ -118,9 +119,9 @@ public final class System {
         Object argv = Empty.INSTANCE;
         String[] args = EcoMain.args();
         for (int i = args.length - 1; i >= 0; i--) {
-            argv = new Cons(Rt.fromJavaString(args[i]), argv);
+            argv = Shapes.cons(Rt.fromJavaString(args[i]), argv);
         }
-        argv = new Cons(Rt.fromJavaString(app), argv);
+        argv = Shapes.cons(Rt.fromJavaString(app), argv);
         long[] ids = stdioIds();
         Object names = Rt.tuple3(Rt.fromJavaString(platformName()), Rt.fromJavaString(archName()),
                 Rt.fromJavaString(app));
@@ -304,8 +305,8 @@ public final class System {
             List<List<Object>> wanted = List.of(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
             for (Object o : subs) { // in subscription order, as natively (OnEmptyEventLoopTwoSubsTest)
                 Custom sub = (Custom) o;
-                if (sub.tag >= 0 && sub.tag < SUB_COUNT) {
-                    wanted.get(sub.tag).add(sub.fields[0]);
+                if (sub.tag() >= 0 && sub.tag() < SUB_COUNT) {
+                    wanted.get(sub.tag()).add(sub.get(0));
                 }
             }
             msgs = wanted;
@@ -318,7 +319,7 @@ public final class System {
             boolean spawned = false;
             for (int i = cmds.size() - 1; i >= 0; i--) {
                 Custom cmd = (Custom) cmds.get(i);
-                EventLoop.rawSpawn((Task) cmd.fields[0]);
+                EventLoop.rawSpawn((Task) cmd.get(0));
                 spawned = true;
             }
             if (spawned) {
@@ -377,7 +378,7 @@ public final class System {
         @Override
         public Object subMap(Object tagger, Object sub) {
             Custom s = (Custom) sub;
-            return new Custom(s.tag, new Object[] {eco.runtime.Closure.apply1(tagger, s.fields[0])});
+            return Shapes.custom(s.tag(), eco.runtime.Closure.apply1(tagger, s.get(0)));
         }
     }
 }

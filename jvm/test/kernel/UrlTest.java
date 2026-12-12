@@ -24,10 +24,10 @@ public final class UrlTest {
             return "Nothing";
         }
         Custom c = (Custom) v;
-        if (c.tag != 0 || c.fields.length != 1) {
+        if (c.tag() != 0 || c.arity() != 1) {
             return "BAD " + v;
         }
-        return "Just " + KT.show(c.fields[0]);
+        return "Just " + KT.show(c.get(0));
     }
 
     private static void dec(String what, String want, String in) {

@@ -8,7 +8,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "JvmLowering.h"
+#include "EcoToJvmModule.h"
 
 #include "mlir/IR/BuiltinAttributes.h"
 

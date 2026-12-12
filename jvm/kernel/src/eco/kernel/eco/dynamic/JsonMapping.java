@@ -7,6 +7,7 @@ import eco.kernel.elm.json.JsonWriter;
 import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Structural;
 import eco.runtime.TypeTable;
 import java.util.ArrayDeque;
@@ -177,13 +178,13 @@ public final class JsonMapping {
             }
             case ARRAY, OBJECT -> {
                 n.src = Src.WORD;
-                n.kind = ((Custom) w).tag == JsonValue.K_OBJECT ? Kind.OBJECT : Kind.ARRAY;
+                n.kind = ((Custom) w).tag() == JsonValue.K_OBJECT ? Kind.OBJECT : Kind.ARRAY;
                 n.word = w;
                 return n;
             }
             case VIEW -> {
                 Custom c = (Custom) w;
-                return nodeOfSlot(new Slot(c.fields[1], (int) (long) (Long) c.fields[0]));
+                return nodeOfSlot(new Slot(c.get(1), (int) c.getLong(0)));
             }
             default -> {
                 n.src = Src.WORD;
@@ -490,7 +491,7 @@ public final class JsonMapping {
 
     /** {@code json::makeView}: the view of the typed value {@code (typeId, payload)}. */
     public static Object makeView(int typeId, Object payload) {
-        return new Custom(JsonValue.K_VIEW, new Object[] {Long.valueOf(typeId & 0xFFFFFFFFL), payload});
+        return Shapes.custom(JsonValue.K_VIEW, Long.valueOf(typeId & 0xFFFFFFFFL), payload);
     }
 
     private static Object stringOf(String s, Object word) {

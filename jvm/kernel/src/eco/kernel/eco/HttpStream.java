@@ -11,6 +11,7 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
 import java.util.HashMap;
@@ -61,23 +62,23 @@ public final class HttpStream {
     /** {@code decodeSend}: the payload as plain data; the stream id of a stream body, else -1. */
     private static long decode(Object request, Object headers, Object body, Object discard, HttpTransfer.Spec spec) {
         Tuple3 req = (Tuple3) request;
-        spec.method = ByteText.fromText(Rt.str(req.a));
-        spec.url = ByteText.fromText(Rt.str(req.b));
-        spec.timeoutMs = longOf(req.c);
+        spec.method = ByteText.fromText(Rt.str(req.get(0)));
+        spec.url = ByteText.fromText(Rt.str(req.get(1)));
+        spec.timeoutMs = longOf(req.get(2));
         if (spec.timeoutMs < 0) {
             spec.timeoutMs = 0;
         }
-        for (Object l = headers; l instanceof Cons c; l = c.tail) {
-            Custom h = (Custom) c.head;
-            spec.headers.add(new String[] {ByteText.fromText(Rt.str(h.fields[0])), ByteText.fromText(Rt.str(h.fields[1]))});
+        for (Object l = headers; l instanceof Cons c; l = c.tail()) {
+            Custom h = (Custom) c.head();
+            spec.headers.add(new String[] {ByteText.fromText(Rt.str(h.get(0))), ByteText.fromText(Rt.str(h.get(1)))});
         }
         Tuple3 b = (Tuple3) body;
-        spec.bodyKind = (int) longOf(b.a);
-        spec.contentType = ByteText.fromText(Rt.str(b.b));
-        Tuple2 inner = (Tuple2) b.c;
-        long streamId = longOf(inner.b);
+        spec.bodyKind = (int) longOf(b.get(0));
+        spec.contentType = ByteText.fromText(Rt.str(b.get(1)));
+        Tuple2 inner = (Tuple2) b.get(2);
+        long streamId = longOf(inner.get(1));
         if (spec.bodyKind == 1) {
-            spec.bytes = ElmBytes.toByteArray(inner.a);
+            spec.bytes = ElmBytes.toByteArray(inner.get(0));
         }
         if (spec.bodyKind != 2) {
             streamId = -1;
@@ -88,14 +89,14 @@ public final class HttpStream {
 
     /** {@code buildResult}: {@code ( kind, badUrl, ( ( status, statusText, url ), headers, streamId ) )}. */
     private static Object buildResult(HttpTransfer.Event ev, long streamId) {
-        Object meta = new Tuple3(ev.status, text(ev.statusText), text(ev.url));
+        Object meta = Shapes.tuple3(ev.status, text(ev.statusText), text(ev.url));
         Object hs = Empty.INSTANCE;
         List<String[]> list = ev.headers;
         for (int i = list.size() - 1; i >= 0; i--) {
-            hs = new Cons(new Tuple2(text(list.get(i)[0]), text(list.get(i)[1])), hs);
+            hs = Shapes.cons(Shapes.tuple2(text(list.get(i)[0]), text(list.get(i)[1])), hs);
         }
-        Object mid = new Tuple3(meta, hs, streamId);
-        return new Tuple3((long) ev.kind, text(ev.badUrl), mid);
+        Object mid = Shapes.tuple3(meta, hs, streamId);
+        return Shapes.tuple3((long) ev.kind, text(ev.badUrl), mid);
     }
 
     /** A received byte string as an Elm String ({@code allocStringFromUTF8}). */

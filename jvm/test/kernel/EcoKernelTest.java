@@ -18,6 +18,7 @@ import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.Record;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
 import java.io.File;
@@ -67,7 +68,7 @@ public final class EcoKernelTest {
     private static Object cons(Object... xs) {
         Object l = Empty.INSTANCE;
         for (int i = xs.length - 1; i >= 0; i--) {
-            l = new Cons(xs[i], l);
+            l = Shapes.cons(xs[i], l);
         }
         return l;
     }
@@ -103,19 +104,19 @@ public final class EcoKernelTest {
         t.eq("collide", List.of(2998167067L, 2998167067L, 2998167067L),
                 List.of(h("collisio"), h("klsygdlo"), h("fskwtmhm")));
         t.eq("values (representation-independent ones)", List.of(2963535345L, 866040821L, 2240964614L),
-                List.of(h(new Tuple2(1L, "a")), h(new Record(new Object[] {2L, 1L})),
+                List.of(h(Shapes.tuple2(1L, "a")), h(Shapes.record(2L, 1L)),
                         h(cons(cons(1L, 2L), cons(3L)))));
         t.eq("a nullable Just is its value: the tuple's native number", 2612630852L,
-                h(new Tuple2(1.5, ElmChar.of('c'))));
+                h(Shapes.tuple2(1.5, ElmChar.of('c'))));
         t.eq("alone", List.of(4050385010L, 3742212023L, 3448930348L, 2963535345L),
                 List.of(h(FNV.hashed_Int(42)), h(FNV.hashed("abc")), h(FNV.hashed(cons(1L, 2L, 3L))),
-                        h(FNV.hashed(new Tuple2(1L, "a")))));
+                        h(FNV.hashed(Shapes.tuple2(1L, "a")))));
         t.eq("fields", List.of(611092403L, 2044774761L, 3596694188L, 1482168284L, 4122524957L, 4164087311L),
-                List.of(h(new Tuple2(FNV.hashed_Int(1), 2L)), h(new Tuple2(2L, FNV.hashed_Int(1))),
-                        h(new Record(new Object[] {ElmChar.of('c'), FNV.hashed("x")})),
-                        h(new Tuple2(1L, new Tuple2(FNV.hashed(cons(ElmChar.of('a'))), FNV.hashed(NIL)))),
-                        h(new Tuple2(FNV.hashed(new Tuple2(FNV.hashed_Int(1), 2L)), 3L)),
-                        h(new Tuple3(FNV.hashed_Int(1), FNV.hashed_Int(1), FNV.hashed_Int(2)))));
+                List.of(h(Shapes.tuple2(FNV.hashed_Int(1), 2L)), h(Shapes.tuple2(2L, FNV.hashed_Int(1))),
+                        h(Shapes.record(ElmChar.of('c'), FNV.hashed("x"))),
+                        h(Shapes.tuple2(1L, Shapes.tuple2(FNV.hashed(cons(ElmChar.of('a'))), FNV.hashed(NIL)))),
+                        h(Shapes.tuple2(FNV.hashed(Shapes.tuple2(FNV.hashed_Int(1), 2L)), 3L)),
+                        h(Shapes.tuple3(FNV.hashed_Int(1), FNV.hashed_Int(1), FNV.hashed_Int(2)))));
         t.eq("value of hashed", 42L, FNV.value(FNV.hashed_Int(42)));
         t.eq("hashed_Float and a boxed Float hash alike", h(FNV.hashed(2.5)), h(FNV.hashed_Float(2.5)));
         t.eq("hashed_Char and a boxed Char hash alike", h(FNV.hashed(ElmChar.of('z'))), h(FNV.hashed_Char('z')));
@@ -123,18 +124,18 @@ public final class EcoKernelTest {
                 h(ElmBytes.copyOf(new byte[] {9, 1, 2, 3}, 1, 3)));
         Object deep = 0L;
         for (int i = 0; i < 100000; i++) {
-            deep = new Custom(1, new Object[] {deep});
+            deep = Shapes.custom(1, deep);
         }
         t.ok("a deep value hashes within the depth bound", h(deep) > 0);
         Object longList = Empty.INSTANCE;
         for (int i = 0; i < 1000000; i++) {
-            longList = new Cons((long) i, longList);
+            longList = Shapes.cons((long) i, longList);
         }
         t.ok("a long list hashes within the item bound", h(longList) > 0);
         t.eq("JSON: an integral Float hashes as its Int",
-                h(new Custom(0xFFF0, new Object[] {3L})), h(new Custom(0xFFF1, new Object[] {3.0})));
-        Object objAB = new Custom(0xFFF4, new Object[] {new Object[] {"a", "b"}, new Object[] {1L, 2L}});
-        Object objBA = new Custom(0xFFF4, new Object[] {new Object[] {"b", "a"}, new Object[] {2L, 1L}});
+                h(Shapes.custom(0xFFF0, 3L)), h(Shapes.custom(0xFFF1, 3.0)));
+        Object objAB = Shapes.custom(0xFFF4, new Object[] {"a", "b"}, new Object[] {1L, 2L});
+        Object objBA = Shapes.custom(0xFFF4, new Object[] {"b", "a"}, new Object[] {2L, 1L});
         t.eq("JSON: object member order does not matter", h(objAB), h(objBA));
 
         // --- MVar ---

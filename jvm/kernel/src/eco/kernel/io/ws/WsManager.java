@@ -10,6 +10,7 @@ import eco.runtime.Closure;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.TreeMap;
@@ -193,11 +194,11 @@ public final class WsManager implements Manager {
         TreeMap<Long, Subs> wanted = new TreeMap<>();
         for (Object o : subList) {
             Custom sub = (Custom) o;
-            if (sub.tag != CTOR_ON_MESSAGE && sub.tag != CTOR_ON_CLOSE) {
+            if (sub.tag() != CTOR_ON_MESSAGE && sub.tag() != CTOR_ON_CLOSE) {
                 continue;
             }
-            Subs s = wanted.computeIfAbsent((Long) sub.fields[0], k -> new Subs());
-            (sub.tag == CTOR_ON_MESSAGE ? s.messages : s.closes).add(sub.fields[1]);
+            Subs s = wanted.computeIfAbsent(sub.getLong(0), k -> new Subs());
+            (sub.tag() == CTOR_ON_MESSAGE ? s.messages : s.closes).add(sub.get(1));
         }
         TreeSet<Long> ids = new TreeSet<>(subs.keySet());
         router = r;
@@ -223,11 +224,11 @@ public final class WsManager implements Manager {
     @Override
     public Object subMap(Object f, Object sub) {
         Custom s = (Custom) sub;
-        if (s.tag != CTOR_ON_MESSAGE && s.tag != CTOR_ON_CLOSE) {
+        if (s.tag() != CTOR_ON_MESSAGE && s.tag() != CTOR_ON_CLOSE) {
             return sub;
         }
-        Object old = s.fields[1];
-        return new Custom(s.tag, new Object[] {s.fields[0], Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(old, v)))});
+        Object old = s.get(1);
+        return Shapes.custom(s.tag(), s.get(0), Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(old, v))));
     }
 
     /** {@code wsManagerOnClosed}. */

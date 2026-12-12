@@ -10,6 +10,8 @@ import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
+import eco.runtime.Shape;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
 import java.util.zip.CRC32C;
@@ -280,7 +282,7 @@ public final class ValueHash {
                 default -> {
                 }
             }
-            if (p instanceof Custom c && c.tag >= JSON_INT && c.tag <= JSON_VIEW) {
+            if (p instanceof Custom c && c.tag() >= JSON_INT && c.tag() <= JSON_VIEW) {
                 jsonNode(p, depth);
                 return;
             }
@@ -290,44 +292,55 @@ public final class ValueHash {
             switch (p) {
                 case Tuple2 t -> {
                     mix(K_TUPLE);
-                    boxed(t.a, depth + 1);
-                    boxed(t.b, depth + 1);
+                    slot(t, 0, depth + 1);
+                    slot(t, 1, depth + 1);
                 }
                 case Tuple3 t -> {
                     mix(K_TUPLE);
-                    boxed(t.a, depth + 1);
-                    boxed(t.b, depth + 1);
-                    boxed(t.c, depth + 1);
+                    slot(t, 0, depth + 1);
+                    slot(t, 1, depth + 1);
+                    slot(t, 2, depth + 1);
                 }
                 case Cons first -> {
                     mix(K_LIST);
-                    for (Object q = first; q instanceof Cons c && items > 0; q = c.tail) {
+                    for (Object q = first; q instanceof Cons c && items > 0; q = c.tail()) {
                         items--;
-                        boxed(c.head, depth + 1);
+                        switch (c.headKind()) {
+                            case Shapes.KIND_INT -> {
+                                mix(K_INT);
+                                mix64(c.headLong());
+                            }
+                            case Shapes.KIND_FLOAT -> floatValue(c.headDouble());
+                            case Shapes.KIND_CHAR -> {
+                                mix(K_CHAR);
+                                mix(c.headChar());
+                            }
+                            default -> boxed(c.head(), depth + 1);
+                        }
                     }
                     mix(K_LIST_END);
                 }
                 case Custom c -> {
-                    if (c.tag == CTOR_DICT_NODE) {
+                    if (c.tag() == CTOR_DICT_NODE) {
                         mix(K_DICT);
                         dict(c, depth);
                         return;
                     }
-                    if (c.tag == CTOR_SEQDICT) {
+                    if (c.tag() == CTOR_SEQDICT) {
                         mix(K_SEQDICT);
                         seqDict(c, depth);
                         return;
                     }
                     mix(K_CUSTOM);
-                    mix(c.tag);
-                    for (int i = 0; i < c.fields.length && items > 0; ++i, --items) {
-                        boxed(c.fields[i], depth + 1);
+                    mix(c.tag());
+                    for (int i = 0; i < c.arity() && items > 0; ++i, --items) {
+                        slot(c, i, depth + 1);
                     }
                 }
                 case Record r -> {
                     mix(K_RECORD);
-                    for (int i = 0; i < r.fields.length && items > 0; ++i, --items) {
-                        boxed(r.fields[i], depth + 1);
+                    for (int i = 0; i < r.arity() && items > 0; ++i, --items) {
+                        slot(r, i, depth + 1);
                     }
                 }
                 case Object[] a -> {
@@ -355,17 +368,36 @@ public final class ValueHash {
             }
         }
 
+        /**
+         * Slot {@code i} of a shape as {@link #boxed} hashes its boxed value, without boxing a typed slot
+         * (an Int, Float or Char hashes the same boxed or unboxed: kInt/kFloat/kChar).
+         */
+        void slot(Shape s, int i, int depth) {
+            switch (s.kind(i)) {
+                case Shapes.KIND_INT -> {
+                    mix(K_INT);
+                    mix64(s.getLong(i));
+                }
+                case Shapes.KIND_FLOAT -> floatValue(s.getDouble(i));
+                case Shapes.KIND_CHAR -> {
+                    mix(K_CHAR);
+                    mix(s.getChar(i));
+                }
+                default -> boxed(s.get(i), depth);
+            }
+        }
+
         /** The Dict entries in key order: left subtree, key, value, right subtree (ValueHash.cpp {@code dict}). */
         void dict(Object p, int depth) {
-            while (items > 0 && p instanceof Custom n && n.tag == CTOR_DICT_NODE && n.fields.length == 5) {
-                dict(n.fields[3], depth);
+            while (items > 0 && p instanceof Custom n && n.tag() == CTOR_DICT_NODE && n.arity() == 5) {
+                dict(n.get(3), depth);
                 if (items <= 0) {
                     return;
                 }
                 items--;
-                boxed(n.fields[1], depth + 1);
-                boxed(n.fields[2], depth + 1);
-                p = n.fields[4];
+                slot(n, 1, depth + 1);
+                slot(n, 2, depth + 1);
+                p = n.get(4);
             }
         }
 
@@ -389,19 +421,19 @@ public final class ValueHash {
 
         /** Calls {@code f} on each entry of the SeqDict {@code sd} in insertion order, until it returns false. */
         static boolean forEachSeqDictEntry(Custom sd, EntryVisitor f) {
-            if (sd.fields.length < 2 || !(sd.fields[1] instanceof Record order)) {
+            if (sd.arity() < 2 || !(sd.get(1) instanceof Record order)) {
                 return true;
             }
             Custom array = null;
-            for (Object o : order.fields) {
-                if (o instanceof Custom c) {
+            for (int i = 0, n = order.arity(); i < n; i++) {
+                if (order.get(i) instanceof Custom c) {
                     array = c;
                 }
             }
-            if (array == null || array.fields.length < 4) {
+            if (array == null || array.arity() < 4) {
                 return true;
             }
-            return entriesInTree(array.fields[2], f) && entriesIn(array.fields[3], f);
+            return entriesInTree(array.get(2), f) && entriesIn(array.get(3), f);
         }
 
         private static boolean entriesInTree(Object nodes, EntryVisitor f) {
@@ -410,7 +442,7 @@ public final class ValueHash {
             }
             for (Object o : arr) {
                 Custom node = (Custom) o;
-                boolean ok = node.tag == 0 ? entriesInTree(node.fields[0], f) : entriesIn(node.fields[0], f);
+                boolean ok = node.tag() == 0 ? entriesInTree(node.get(0), f) : entriesIn(node.get(0), f);
                 if (!ok) {
                     return false;
                 }
@@ -426,10 +458,10 @@ public final class ValueHash {
                 if (!(elem instanceof Custom obj)) {
                     continue; // Nothing: a removed entry
                 }
-                if (obj.fields.length == 1) {
-                    obj = (Custom) obj.fields[0];
+                if (obj.arity() == 1) {
+                    obj = (Custom) obj.get(0);
                 }
-                if (!f.visit(obj.fields[2], obj.fields[3])) {
+                if (!f.visit(obj.get(2), obj.get(3))) {
                     return false;
                 }
             }
@@ -438,21 +470,21 @@ public final class ValueHash {
 
         /** {@code jsonNode} (ValueHash.cpp): a Json.Value hashed as JSON's equality compares (definition v6). */
         void jsonNode(Object w, int depth) {
-            if (w instanceof Custom v && v.tag == JSON_VIEW) {
+            if (w instanceof Custom v && v.tag() == JSON_VIEW) {
                 // A Json.Auto view hashes like the Value it maps to, one level at a time (ValueHash.cpp).
                 w = eco.kernel.elm.json.JsonValue.expandView(w);
             }
-            if (!(w instanceof Custom c) || c.tag < JSON_INT || c.tag > JSON_OBJECT) {
+            if (!(w instanceof Custom c) || c.tag() < JSON_INT || c.tag() > JSON_OBJECT) {
                 boxed(w, depth);
                 return;
             }
-            switch (c.tag) {
+            switch (c.tag()) {
                 case JSON_INT -> {
                     mix(K_INT);
-                    mix64((Long) c.fields[0]);
+                    mix64(c.getLong(0));
                 }
                 case JSON_FLOAT -> {
-                    double d = (Double) c.fields[0];
+                    double d = c.getDouble(0);
                     if (d == 0.0 || floatIsInt(d)) {
                         mix(K_INT);
                         mix64(d == 0.0 ? 0 : (long) d);
@@ -475,8 +507,8 @@ public final class ValueHash {
                     if (depth >= MAX_DEPTH || items <= 0) {
                         return;
                     }
-                    Object[] keys = jsonElements(c.fields[0]);
-                    Object[] values = jsonElements(c.fields[1]);
+                    Object[] keys = jsonElements(c.get(0));
+                    Object[] values = jsonElements(c.get(1));
                     int count = 0;
                     int sum = 0;
                     int n = Math.min(keys.length, values.length);
@@ -506,8 +538,8 @@ public final class ValueHash {
             if (form instanceof Object[] a) {
                 return a;
             }
-            if (form instanceof Custom c && c.fields.length > 0) {
-                return jsonElements(c.fields[0]);
+            if (form instanceof Custom c && c.arity() > 0) {
+                return jsonElements(c.get(0));
             }
             return new Object[0];
         }

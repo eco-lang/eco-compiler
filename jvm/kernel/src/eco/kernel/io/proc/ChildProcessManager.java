@@ -37,18 +37,18 @@ public final class ChildProcessManager implements Manager {
     @Override
     public Task onEffects(Router router, List<Object> cmds, List<Object> subs, Object state) {
         for (Object cmd : cmds) {
-            if (cmd instanceof Custom c && c.tag == 0) {
-                Tuple3 spec = (Tuple3) c.fields[0];
+            if (cmd instanceof Custom c && c.tag() == 0) {
+                Tuple3 spec = (Tuple3) c.get(0);
                 SpawnSpec s = new SpawnSpec();
-                s.decodeProgram(spec.a);
-                Object opts = spec.b;
-                s.decodeShell(((eco.runtime.Tuple2) opts).a);
-                s.decodeCwd(((eco.runtime.Tuple2) opts).b);
-                Tuple3 triple = (Tuple3) spec.c;
-                s.decodeEnv(triple.a);
-                long runMs = (Long) triple.b;
-                long conn = (Long) triple.c;
-                handleSpawn(router, s, runMs, conn, c.fields[1], c.fields[2]);
+                s.decodeProgram(spec.get(0));
+                Object opts = spec.get(1);
+                s.decodeShell(((eco.runtime.Tuple2) opts).get(0));
+                s.decodeCwd(((eco.runtime.Tuple2) opts).get(1));
+                Tuple3 triple = (Tuple3) spec.get(2);
+                s.decodeEnv(triple.get(0));
+                long runMs = triple.getLong(1);
+                long conn = triple.getLong(2);
+                handleSpawn(router, s, runMs, conn, c.get(1), c.get(2));
             }
         }
         return Task.succeed(state);
@@ -126,13 +126,13 @@ public final class ChildProcessManager implements Manager {
 
     @Override
     public Object cmdMap(Object f, Object cmd) {
-        if (!(cmd instanceof Custom c) || c.tag != 0) {
+        if (!(cmd instanceof Custom c) || c.tag() != 0) {
             return cmd;
         }
-        Object onInit = c.fields[1];
-        Object onExit = c.fields[2];
+        Object onInit = c.get(1);
+        Object onExit = c.get(2);
         return Rt.custom(0, new Object[] {
-            c.fields[0],
+            c.get(0),
             Closure.ofFn1(x -> Closure.apply1(f, Closure.apply1(onInit, x))),
             Closure.ofFn1(x -> Closure.apply1(f, Closure.apply1(onExit, x))),
         });

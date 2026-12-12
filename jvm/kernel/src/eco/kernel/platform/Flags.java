@@ -9,6 +9,7 @@ import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
+import eco.runtime.Shapes;
 import eco.runtime.Structural;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
@@ -206,7 +207,7 @@ public final class Flags {
                     }
                     Object list = Empty.INSTANCE;
                     for (int i = a.size() - 1; i >= 0; i--) {
-                        list = new Cons(decode(a.get(i), tt.listElem(t), path + "[" + i + "]"), list);
+                        list = Shapes.cons(decode(a.get(i), tt.listElem(t), path + "[" + i + "]"), list);
                     }
                     return list;
                 }
@@ -224,7 +225,7 @@ public final class Flags {
                     for (int i = 0; i < n; i++) {
                         xs[i] = decode(a.get(i), tt.fieldType(ff + i), path + "[" + i + "]");
                     }
-                    return n == 2 ? new Tuple2(xs[0], xs[1]) : new Tuple3(xs[0], xs[1], xs[2]);
+                    return n == 2 ? Shapes.tuple2(xs[0], xs[1]) : Shapes.tuple3(xs[0], xs[1], xs[2]);
                 }
                 case TypeTable.KIND_RECORD -> {
                     if (!(v instanceof Map<?, ?> o)) {
@@ -243,7 +244,7 @@ public final class Flags {
                         }
                         fields[i] = decode(o.get(name), tt.fieldType(ff + i), path + "." + name);
                     }
-                    return new Record(fields);
+                    return Shapes.record(fields);
                 }
                 case TypeTable.KIND_CUSTOM -> {
                     return custom(v, t, path);
@@ -319,7 +320,7 @@ public final class Flags {
                     int just = ctorNamed(t, "Just");
                     int tag = just < 0 ? 0 : tt.ctorTag(just);
                     int payload = just < 0 ? -1 : tt.fieldType(tt.ctorFirstField(just));
-                    return new Custom(tag, new Object[] {decode(v, payload, path)});
+                    return Shapes.custom(tag, decode(v, payload, path));
                 }
                 case TypeTable.BUILTIN_DICT -> {
                     if (!(v instanceof List<?> a)) {
@@ -336,7 +337,7 @@ public final class Flags {
                         throw bad("flags: malformed Set type " + t);
                     }
                     int dictType = tt.fieldType(tt.ctorFirstField(setCtor));
-                    return new Custom(tt.ctorTag(setCtor), new Object[] {dict(dictType, a, true, path)});
+                    return Shapes.custom(tt.ctorTag(setCtor), dict(dictType, a, true, path));
                 }
                 case TypeTable.BUILTIN_ARRAY -> throw bad("Array flags are not supported on the JVM");
                 default -> {
@@ -360,7 +361,7 @@ public final class Flags {
                     for (int i = 0; i < n; i++) {
                         fields[i] = decode(a.get(i), tt.fieldType(ff + i), path + ".a[" + i + "]");
                     }
-                    return new Custom(tt.ctorTag(c), fields);
+                    return Shapes.custom(tt.ctorTag(c), fields);
                 }
             }
         }
@@ -421,7 +422,7 @@ public final class Flags {
             Object left = build(lo, mid - 1, depth + 1);
             Object right = build(mid + 1, hi, depth + 1);
             Object color = depth == redDepth ? red : black;
-            return new Custom(nodeTag, new Object[] {color, keys[mid], values[mid], left, right});
+            return Shapes.custom(nodeTag, color, keys[mid], values[mid], left, right);
         }
     }
 

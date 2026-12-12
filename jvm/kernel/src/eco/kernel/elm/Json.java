@@ -8,6 +8,7 @@ import eco.runtime.Closure;
 import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
+import eco.runtime.Shapes;
 
 /**
  * The elm/json kernel ({@code Elm_Kernel_Json_*}), a port of elm-kernel-cpp/src/json/JsonExports.cpp:2461-2852.
@@ -184,9 +185,9 @@ public final class Json {
             case Long l -> JsonValue.makeInt(l);
             case Double d -> JsonValue.makeFloat(d);
             case ElmChar c -> Str.fromChar(c.code);
-            case Custom c when c.tag == JsonValue.K_ENC_ARRAY_CELL || c.tag == JsonValue.K_ENC_ARRAY_END ->
+            case Custom c when c.tag() == JsonValue.K_ENC_ARRAY_CELL || c.tag() == JsonValue.K_ENC_ARRAY_END ->
                 JsonBuild.finishArray(c);
-            case Custom c when c.tag == JsonValue.K_ENC_OBJECT_CELL || c.tag == JsonValue.K_ENC_OBJECT_END ->
+            case Custom c when c.tag() == JsonValue.K_ENC_OBJECT_CELL || c.tag() == JsonValue.K_ENC_OBJECT_END ->
                 JsonBuild.finishObject(c);
             case null, default -> value;
         };
@@ -212,17 +213,17 @@ public final class Json {
 
     /** The end of an array builder (called with {@code ()}), a one-field Custom as natively. */
     public static Object emptyArray(Object unit) {
-        return new Custom(JsonValue.K_ENC_ARRAY_END, new Object[] {Empty.INSTANCE});
+        return Shapes.custom(JsonValue.K_ENC_ARRAY_END, Empty.INSTANCE);
     }
 
     /** The end of an object builder (called with {@code ()}). */
     public static Object emptyObject(Object unit) {
-        return new Custom(JsonValue.K_ENC_OBJECT_END, new Object[] {Empty.INSTANCE});
+        return Shapes.custom(JsonValue.K_ENC_OBJECT_END, Empty.INSTANCE);
     }
 
     /** A new array cell {@code { func entry, array }}, newest first; {@code array} is not changed. */
     public static Object addEntry(Object func, Object entry, Object array) {
-        return new Custom(JsonValue.K_ENC_ARRAY_CELL, new Object[] {Closure.apply1(func, entry), array});
+        return Shapes.custom(JsonValue.K_ENC_ARRAY_CELL, Closure.apply1(func, entry), array);
     }
 
     public static Object addEntry_Int(Object func, long entry, Object array) {
@@ -239,6 +240,6 @@ public final class Json {
 
     /** A new object cell {@code { key, value, object }}, newest first; {@code object} is not changed. */
     public static Object addField(Object key, Object value, Object object) {
-        return new Custom(JsonValue.K_ENC_OBJECT_CELL, new Object[] {key, value, object});
+        return Shapes.custom(JsonValue.K_ENC_OBJECT_CELL, key, value, object);
     }
 }

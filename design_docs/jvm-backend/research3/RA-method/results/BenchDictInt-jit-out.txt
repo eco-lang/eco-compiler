@@ -1,0 +1,4 @@
+result: 129602730
+main() returned: 1120997115864
+Stack map: 3312 bytes
+JIT execution completed successfully

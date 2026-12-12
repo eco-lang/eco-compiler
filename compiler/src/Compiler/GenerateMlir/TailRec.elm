@@ -703,17 +703,21 @@ types in `slotTypes`, and the values read.
 projectSlotsFromHeap : Ctx.Context -> Ctx.SplitSpec -> List MlirType -> String -> ( List MlirOp, List String, Ctx.Context )
 projectSlotsFromHeap ctx spec slotTypes containerVar =
     let
+        -- The value's slots are all of its slots (JVM_CGEN_009).
+        kinds =
+            Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind slotTypes)
+
         projectOne idx slotTy ctxA rv =
             case spec of
                 Ctx.SplitTuple layout ->
                     if Mono.tupleArity layout.elements == 2 then
-                        Ops.ecoProjectTuple2 ctxA rv idx slotTy containerVar
+                        Ops.ecoProjectTuple2 ctxA rv idx kinds slotTy containerVar
 
                     else
-                        Ops.ecoProjectTuple3 ctxA rv idx slotTy containerVar
+                        Ops.ecoProjectTuple3 ctxA rv idx kinds slotTy containerVar
 
                 Ctx.SplitCtor _ ->
-                    Ops.ecoProjectCustom ctxA rv idx slotTy containerVar
+                    Ops.ecoProjectCustom ctxA rv idx kinds slotTy containerVar
 
         ( opsRev, varsRev, ctxOut ) =
             List.foldl
@@ -740,17 +744,21 @@ and the values read.
 projectSlotsFromAgg : Ctx.Context -> Ctx.SplitSpec -> List MlirType -> ( String, MlirType ) -> ( List MlirOp, List String, Ctx.Context )
 projectSlotsFromAgg ctx spec slotTypes aggOperand =
     let
+        -- JVM_CGEN_009
+        kinds =
+            Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind slotTypes)
+
         projectOne idx slotTy ctxA rv =
             case spec of
                 Ctx.SplitTuple layout ->
                     if Mono.tupleArity layout.elements == 2 then
-                        Ops.ecoProjectTuple2Agg ctxA rv idx slotTy aggOperand
+                        Ops.ecoProjectTuple2Agg ctxA rv idx kinds slotTy aggOperand
 
                     else
-                        Ops.ecoProjectTuple3Agg ctxA rv idx slotTy aggOperand
+                        Ops.ecoProjectTuple3Agg ctxA rv idx kinds slotTy aggOperand
 
                 Ctx.SplitCtor _ ->
-                    Ops.ecoProjectCustomAgg ctxA rv idx slotTy aggOperand
+                    Ops.ecoProjectCustomAgg ctxA rv idx kinds slotTy aggOperand
 
         ( opsRev, varsRev, ctxOut ) =
             List.foldl
@@ -1031,6 +1039,10 @@ compileBaseReturnStep ctx loopSpec expr =
                         aggTy =
                             Ops.aggTupleType (Mono.tupleToList info.slotTypes)
 
+                        -- JVM_CGEN_009
+                        kinds =
+                            Ops.projectionLayout exprResult.ctx (\_ -> List.map Types.mlirTypeToKind (Mono.tupleToList info.slotTypes))
+
                         ( cOps, aggVar, cCtx ) =
                             Expr.coerceResultToType
                                 exprResult.ctx
@@ -1047,10 +1059,10 @@ compileBaseReturnStep ctx loopSpec expr =
 
                                         ( cP, projOp ) =
                                             if Mono.tupleArity info.layout.elements == 2 then
-                                                Ops.ecoProjectTuple2Agg cF pv idx slotTy ( aggVar, aggTy )
+                                                Ops.ecoProjectTuple2Agg cF pv idx kinds slotTy ( aggVar, aggTy )
 
                                             else
-                                                Ops.ecoProjectTuple3Agg cF pv idx slotTy ( aggVar, aggTy )
+                                                Ops.ecoProjectTuple3Agg cF pv idx kinds slotTy ( aggVar, aggTy )
                                     in
                                     ( projOp :: oAcc, ( pv, slotTy ) :: pAcc, cP )
                                 )

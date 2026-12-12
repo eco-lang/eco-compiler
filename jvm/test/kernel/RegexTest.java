@@ -130,7 +130,7 @@ public final class RegexTest {
     /** {@code Regex.fromString s |> Maybe.withDefault Regex.never}. */
     private static Object re(String pattern) {
         Object m = Regex.fromStringWith(opts(false, false), Rt.fromJavaString(pattern));
-        return m == Empty.INSTANCE ? Regex.never() : ((Custom) m).fields[0];
+        return m == Empty.INSTANCE ? Regex.never() : ((Custom) m).get(0);
     }
 
     private static Object s(String v) {
@@ -139,24 +139,24 @@ public final class RegexTest {
 
     private static List<Object> elems(Object l) {
         List<Object> out = new ArrayList<>();
-        for (Object p = l; p instanceof Cons c; p = c.tail) {
-            out.add(c.head);
+        for (Object p = l; p instanceof Cons c; p = c.tail()) {
+            out.add(c.head());
         }
         return out;
     }
 
     /** A Match record as Elm's Debug.toString shows it. */
     private static String showMatch(Object m) {
-        Object[] f = ((Record) m).fields;
-        StringBuilder sb = new StringBuilder("{ index = ").append(f[0]).append(", match = ")
-                .append(showStr(f[2])).append(", number = ").append(f[1]).append(", submatches = [");
+        Record r = (Record) m;
+        StringBuilder sb = new StringBuilder("{ index = ").append(r.get(0)).append(", match = ")
+                .append(showStr(r.get(2))).append(", number = ").append(r.get(1)).append(", submatches = [");
         boolean first = true;
-        for (Object sub : elems(f[3])) {
+        for (Object sub : elems(r.get(3))) {
             if (!first) {
                 sb.append(',');
             }
             first = false;
-            sb.append(sub == Empty.INSTANCE ? "Nothing" : "Just " + showStr(((Custom) sub).fields[0]));
+            sb.append(sub == Empty.INSTANCE ? "Nothing" : "Just " + showStr(((Custom) sub).get(0)));
         }
         return sb.append("] }").toString();
     }
@@ -182,7 +182,7 @@ public final class RegexTest {
     }
 
     private static Object field(Object match, int slot) {
-        return ((Record) match).fields[slot];
+        return ((Record) match).get(slot);
     }
 
     private static Object find(Object re, String subject) {
@@ -288,7 +288,7 @@ public final class RegexTest {
         t.eq("dot on emoji", 2, elems(find(re("."), "😀")).size());
         t.eq("class e-acute/u-umlaut", Boolean.TRUE, Regex.contains(re("^[éü]$"), s("ü")));
         t.eq("escape u00e9", Boolean.TRUE, Regex.contains(re("\\u00e9"), s("é")));
-        Object icase = ((Custom) Regex.fromStringWith(opts(true, false), s("é"))).fields[0];
+        Object icase = ((Custom) Regex.fromStringWith(opts(true, false), s("é"))).get(0);
         t.eq("icase e-acute", Boolean.TRUE, Regex.contains(icase, s("É")));
         t.eq("replace dots", "xx", Rt.str(replace(re("."), m -> s("x"), "é中")));
         t.eq("split cjk", "[\"é\",\"b\"]", showStrings(split(re("中"), "é中b")));
@@ -369,16 +369,16 @@ public final class RegexTest {
         Object a = Regex.fromStringWith(opts(false, false), s("a+"));
         Object b = Regex.fromStringWith(opts(false, false), s("a+"));
         Object c = Regex.fromStringWith(opts(true, false), s("a+"));
-        Object ra = ((Custom) a).fields[0];
-        t.eq("Just tag", 0, ((Custom) a).tag);
-        t.eq("Regex tag", 0xFF00, ((Custom) ra).tag);
-        t.eq("interned", ((Custom) ra).fields[0], ((Custom) ((Custom) b).fields[0]).fields[0]);
-        t.ok("flags make another id", !((Custom) ra).fields[0].equals(((Custom) ((Custom) c).fields[0]).fields[0]));
+        Object ra = ((Custom) a).get(0);
+        t.eq("Just tag", 0, ((Custom) a).tag());
+        t.eq("Regex tag", 0xFF00, ((Custom) ra).tag());
+        t.eq("interned", ((Custom) ra).get(0), ((Custom) ((Custom) b).get(0)).get(0));
+        t.ok("flags make another id", !((Custom) ra).get(0).equals(((Custom) ((Custom) c).get(0)).get(0)));
         t.eq("options stored", "[1, 1, 0]", java.util.Arrays.toString(new Object[] {
-            1, ((Custom) ((Custom) c).fields[0]).fields[1], ((Custom) ((Custom) c).fields[0]).fields[2]}));
+            1, ((Custom) ((Custom) c).get(0)).get(1), ((Custom) ((Custom) c).get(0)).get(2)}));
         Object never = Regex.never();
-        Object neverAgain = ((Custom) Regex.fromStringWith(opts(false, false), s("(?!)"))).fields[0];
-        t.eq("never is (?!)", ((Custom) never).fields[0], ((Custom) neverAgain).fields[0]);
+        Object neverAgain = ((Custom) Regex.fromStringWith(opts(false, false), s("(?!)"))).get(0);
+        t.eq("never is (?!)", ((Custom) never).get(0), ((Custom) neverAgain).get(0));
         t.same("empty pattern ok", Boolean.TRUE, Regex.contains(re(""), Empty.INSTANCE));
         // An empty participating capture is Just "" natively (RegexExports.cpp:228-237).
         t.eq("empty capture", "[{ index = 0, match = \"b\", number = 1, submatches = [Just \"\"] }]",
@@ -392,10 +392,10 @@ public final class RegexTest {
         t.same("unknown replace", subj, Regex.replaceAtMost(-1, bogus, Closure.ofFn1(m -> s("")), subj));
         t.same("unknown split", subj, elems(Regex.splitAtMost(-1, bogus, subj)).get(0));
         // Case folding: SRELL's simple case folding (U+017F, U+212A), not JavaScript's toUpperCase.
-        Object icaseK = ((Custom) Regex.fromStringWith(opts(true, false), s("k"))).fields[0];
+        Object icaseK = ((Custom) Regex.fromStringWith(opts(true, false), s("k"))).get(0);
         t.eq("icase kelvin", "[0,1,2]", indexes(find(icaseK, "kKK")));
         // Multiline.
-        Object ml = ((Custom) Regex.fromStringWith(opts(false, true), s("^\\w"))).fields[0];
+        Object ml = ((Custom) Regex.fromStringWith(opts(false, true), s("^\\w"))).get(0);
         t.eq("multiline", "[0,2,4]", indexes(find(ml, "a\nb\rc")));
     }
 

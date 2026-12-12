@@ -4,6 +4,7 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import java.util.ArrayList;
 import java.util.List;
@@ -86,7 +87,7 @@ public final class StrCheck {
     public static Object list(Object... items) {
         Object r = Empty.INSTANCE;
         for (int i = items.length - 1; i >= 0; i--) {
-            r = new Cons(items[i], r);
+            r = Shapes.cons(items[i], r);
         }
         return r;
     }
@@ -94,8 +95,8 @@ public final class StrCheck {
     /** The elements of the Elm list {@code l}. */
     public static List<Object> elems(Object l) {
         List<Object> out = new ArrayList<>();
-        for (Object p = l; p instanceof Cons c; p = c.tail) {
-            out.add(c.head);
+        for (Object p = l; p instanceof Cons c; p = c.tail()) {
+            out.add(c.head());
         }
         return out;
     }
@@ -154,11 +155,11 @@ public final class StrCheck {
             }
             return sb.append(']').toString();
         }
-        if (v instanceof Custom c && c.tag == 0 && c.fields.length == 1) {
-            return "Just " + show(c.fields[0]);
+        if (v instanceof Custom c && c.tag() == 0 && c.arity() == 1) {
+            return "Just " + show(c.get(0));
         }
         if (v instanceof Tuple2 t) {
-            return "(" + show(t.a) + "," + show(t.b) + ")";
+            return "(" + show(t.get(0)) + "," + show(t.get(1)) + ")";
         }
         return String.valueOf(v);
     }

@@ -11,6 +11,7 @@ import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.Printer;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.TypeTable;
 import java.util.ArrayList;
 import java.util.List;
@@ -60,12 +61,12 @@ public final class Dynamic {
 
     /** {@code dyn::makeDynamicSlot}: a Dynamic of type {@code typeId} holding {@code payload}. */
     public static Object make(long typeId, Object payload) {
-        return new Custom(CTOR_DYNAMIC, new Object[] {Long.valueOf(typeId & 0xFFFFFFFFL), payload});
+        return Shapes.custom(CTOR_DYNAMIC, Long.valueOf(typeId & 0xFFFFFFFFL), payload);
     }
 
     /** {@code dyn::isDynamic}. */
     public static boolean isDynamic(Object v) {
-        return v instanceof Custom c && c.tag == CTOR_DYNAMIC && c.fields.length == 2;
+        return v instanceof Custom c && c.tag() == CTOR_DYNAMIC && c.arity() == 2;
     }
 
     private static Custom object(Object d) {
@@ -77,13 +78,13 @@ public final class Dynamic {
 
     /** {@code dyn::typeIdOf}: the type id (a u32, so {@code tg::kNoType} reads as -1 when narrowed). */
     public static int typeOf(Object d) {
-        return (int) (long) (Long) object(d).fields[0];
+        return (int) object(d).getLong(0);
     }
 
     /** {@code dyn::slotOf}: the payload with its type. */
     public static Slot slotOf(Object d) {
         Custom c = object(d);
-        return new Slot(c.fields[1], (int) (long) (Long) c.fields[0]);
+        return new Slot(c.get(1), (int) c.getLong(0));
     }
 
     /** {@code dyn::dynamicOfSlot}. */
@@ -242,7 +243,7 @@ public final class Dynamic {
     private static Object list(List<?> xs) {
         Object l = Empty.INSTANCE;
         for (int i = xs.size() - 1; i >= 0; i--) {
-            l = new Cons(xs.get(i), l);
+            l = Shapes.cons(xs.get(i), l);
         }
         return l;
     }
@@ -297,7 +298,7 @@ public final class Dynamic {
 
     /** {@code Eco_Kernel_Dynamic_witnessFor_typed}: the Witness of the type {@code typeId}. */
     public static Object witnessFor_typed(Object unit, long typeId) {
-        return new Custom(0, new Object[] {Long.valueOf(typeId & 0xFFFFFFFFL)});
+        return Shapes.custom(0, Long.valueOf(typeId & 0xFFFFFFFFL));
     }
 
     /** {@code Eco_Kernel_Dynamic_witnessFor}: never called by compiled code; fails as natively. */
@@ -308,25 +309,25 @@ public final class Dynamic {
 
     /** {@code Eco_Kernel_Dynamic_typeIdOf}. */
     public static long typeIdOf(Object d) {
-        return (Long) object(d).fields[0];
+        return object(d).getLong(0);
     }
 
     /** {@code Eco_Kernel_Dynamic_unsafeValue}: the payload, boxed (on the JVM every payload is). */
     public static Object unsafeValue(Object d) {
-        return object(d).fields[1];
+        return object(d).get(1);
     }
 
     /** {@code Eco_Kernel_Dynamic_unsafeValue_Int}: the payload as an Int ({@code rawPayload}). */
     public static long unsafeValue_Int(Object d) {
-        return (Long) object(d).fields[1];
+        return object(d).getLong(1);
     }
 
     public static double unsafeValue_Float(Object d) {
-        return (Double) object(d).fields[1];
+        return object(d).getDouble(1);
     }
 
     public static int unsafeValue_Char(Object d) {
-        return ((ElmChar) object(d).fields[1]).code;
+        return object(d).getChar(1);
     }
 
     /** {@code Eco_Kernel_Dynamic_children}: each child a Dynamic of its own type. */

@@ -16,6 +16,7 @@ import eco.runtime.DebugOutput;
 import eco.runtime.Empty;
 import eco.runtime.Printer;
 import eco.runtime.Record;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.TypeTable;
 import java.util.ArrayList;
@@ -57,7 +58,7 @@ public final class PlatformTest {
 
     private static Object perform(Object task, Closure.Fn1 toMsg) {
         Object mapped = Scheduler.andThen(fn1(v -> Scheduler.succeed(toMsg.apply(v))), task);
-        return Platform.leaf("Task", new Custom(0, new Object[] {mapped}));
+        return Platform.leaf("Task", Shapes.custom(0, mapped));
     }
 
     private static Object none() {
@@ -161,7 +162,7 @@ public final class PlatformTest {
 
         // --- Platform.worker ---
         reset();
-        Object init = fn1(flags -> new Tuple2(i(0), Platform.batch(list(
+        Object init = fn1(flags -> Shapes.tuple2(i(0), Platform.batch(list(
                 perform(Scheduler.succeed_Int(1), v -> s("one")),
                 perform(Scheduler.succeed_Int(2), v -> s("two")),
                 Platform.map(fn1(m -> s("mapped " + show(m))), perform(Scheduler.succeed(NIL), v -> s("three"))),
@@ -171,10 +172,10 @@ public final class PlatformTest {
             Object cmd = "\"two\"".equals(show(msg))
                     ? perform(Process.sleep(5), v -> s("after sleep"))
                     : none();
-            return new Tuple2(i(l(model) + 1), cmd);
+            return Shapes.tuple2(i(l(model) + 1), cmd);
         });
         Object subscriptions = fn1(m -> none());
-        Object ret = Platform.worker(new Record(new Object[] {init, subscriptions, update}));
+        Object ret = Platform.worker(Shapes.record(init, subscriptions, update));
         t.same("worker returns {}", Empty.INSTANCE, ret);
         t.eq("a batch's commands run last first; Cmd.map applies; update chains",
                 List.of("\"mapped \"three\"\" @0", "\"two\" @1", "\"one\" @2", "\"after sleep\" @3"), log);
@@ -196,12 +197,12 @@ public final class PlatformTest {
         Platform.registerFlagsType(3);
         Object flags = Flags.make("{\"label\":\"x\",\"count\":42,\"enabled\":true,\"extra\":null}");
         t.ok("record flags", flags instanceof Record);
-        Object[] ff = ((Record) flags).fields;
-        t.eq("record flags: Int", 42L, ff[0]);
-        t.eq("record flags: String", "x", ff[1]);
-        t.same("record flags: Bool", Boolean.TRUE, ff[2]);
+        Record ff = (Record) flags;
+        t.eq("record flags: Int", 42L, ff.get(0));
+        t.eq("record flags: String", "x", ff.get(1));
+        t.same("record flags: Bool", Boolean.TRUE, ff.get(2));
         t.same("record flags: empty String is Empty", Empty.INSTANCE,
-                ((Record) Flags.make("{\"label\":\"\",\"count\":4.0,\"enabled\":false}")).fields[1]);
+                ((Record) Flags.make("{\"label\":\"\",\"count\":4.0,\"enabled\":false}")).get(1));
 
         // --- Debug rendering ---
         t.eq("a Task prints <task>", "<task>", Printer.toStringUntyped(Scheduler.succeed(NIL)));

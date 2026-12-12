@@ -1,6 +1,7 @@
 package eco.kernel.elm.bytes;
 
 import eco.runtime.Empty;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 
 /**
@@ -61,7 +62,7 @@ public final class Reads {
     }
 
     private static Tuple2 result(long newOffset, long value) {
-        return new Tuple2(newOffset, value);
+        return Shapes.tuple2(newOffset, value);
     }
 
     /** {@code Elm_Kernel_Bytes_read_i8} (:517-522). */
@@ -104,14 +105,14 @@ public final class Reads {
     public static Object f32(Object isLE, Object bytes, long offset) {
         ElmBytes b = need(bytes, offset, 4);
         double v = Float.intBitsToFloat(raw32(b, offset, isLE(isLE)));
-        return new Tuple2(offset + 4, v);
+        return Shapes.tuple2(offset + 4, v);
     }
 
     /** {@code Elm_Kernel_Bytes_read_f64} (:586-596). */
     public static Object f64(Object isLE, Object bytes, long offset) {
         ElmBytes b = need(bytes, offset, 8);
         double v = Double.longBitsToDouble(raw64(b, offset, isLE(isLE)));
-        return new Tuple2(offset + 8, v);
+        return Shapes.tuple2(offset + 8, v);
     }
 
     /**
@@ -125,7 +126,7 @@ public final class Reads {
             throw DecodeFailure.INSTANCE;
         }
         Object slice = length == 0 ? Empty.INSTANCE : ElmBytes.slice((ElmBytes) bytes, (int) offset, (int) length);
-        return new Tuple2(offset + length, slice);
+        return Shapes.tuple2(offset + length, slice);
     }
 
     /**
@@ -135,13 +136,13 @@ public final class Reads {
      */
     public static Object string(long length, Object bytes, long offset) {
         if (length == 0) {
-            return new Tuple2(offset, Empty.INSTANCE);
+            return Shapes.tuple2(offset, Empty.INSTANCE);
         }
         ElmBytes b = need(bytes, offset, length);
         Object s = Utf8.decode(b.array(), b.arrayOffset() + (int) offset, (int) length);
         if (s == null) {
             throw DecodeFailure.INSTANCE;
         }
-        return new Tuple2(offset + length, s);
+        return Shapes.tuple2(offset + length, s);
     }
 }

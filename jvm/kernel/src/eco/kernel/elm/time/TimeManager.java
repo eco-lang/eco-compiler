@@ -8,6 +8,7 @@ import eco.runtime.Closure;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -96,7 +97,7 @@ public final class TimeManager implements Manager {
         }
         Router router = e.router;
         List<Object> taggers = e.taggers;
-        Object posix = Rt.custom(0, new Object[] {System.currentTimeMillis()});
+        Object posix = Shapes.custom(0, new Object[] {System.currentTimeMillis()});
         for (Object tagger : taggers) {
             Object msg = Closure.apply1(tagger, posix);
             router.sendToApp(msg);
@@ -115,12 +116,12 @@ public final class TimeManager implements Manager {
     public Task onEffects(Router router, List<Object> cmds, List<Object> subs, Object state) {
         LinkedHashMap<Double, List<Object>> requested = new LinkedHashMap<>();
         for (Object sub : subs) {
-            if (sub instanceof Custom c && c.tag == CTOR_TIME_EVERY) {
-                double interval = (Double) c.fields[0];
+            if (sub instanceof Custom c && c.tag() == CTOR_TIME_EVERY) {
+                double interval = c.getDouble(0);
                 if (Double.isNaN(interval)) {
                     continue;
                 }
-                requested.computeIfAbsent(fold(interval), k -> new ArrayList<>()).add(c.fields[1]);
+                requested.computeIfAbsent(fold(interval), k -> new ArrayList<>()).add(c.get(1));
             }
         }
 
@@ -177,12 +178,12 @@ public final class TimeManager implements Manager {
      */
     @Override
     public Object subMap(Object mapper, Object sub) {
-        if (!(sub instanceof Custom c) || c.tag != CTOR_TIME_EVERY) {
+        if (!(sub instanceof Custom c) || c.tag() != CTOR_TIME_EVERY) {
             return sub;
         }
-        Object interval = c.fields[0];
-        Object tagger = c.fields[1];
+        Object interval = c.get(0);
+        Object tagger = c.get(1);
         Object composed = Closure.ofFn1(posix -> Closure.apply1(mapper, Closure.apply1(tagger, posix)));
-        return Rt.custom(CTOR_TIME_EVERY, new Object[] {interval, composed});
+        return Shapes.custom(CTOR_TIME_EVERY, new Object[] {interval, composed});
     }
 }

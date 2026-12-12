@@ -54,6 +54,7 @@
 #include "../EcoDialect.h"
 #include "../EcoOps.h"
 #include "../Passes.h"
+#include "EcoCaseDispatch.h"
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/Debug.h"
@@ -69,23 +70,6 @@ namespace {
 //===----------------------------------------------------------------------===//
 // Helpers
 //===----------------------------------------------------------------------===//
-
-// Returns whether every alternative of `op` is non-empty and ends in `eco.yield`, which every case pattern requires.
-bool hasPureYieldAlternatives(CaseOp op) {
-    for (Region &alt : op.getAlternatives()) {
-        if (alt.empty())
-            return false;
-
-        Block &block = alt.front();
-        if (block.empty())
-            return false;
-
-        Operation *term = block.getTerminator();
-        if (!isa<YieldOp>(term))
-            return false;
-    }
-    return true;
-}
 
 // Returns the result types of `op`, which the replacing SCF op takes as its own.
 SmallVector<Type> getCaseResultTypes(CaseOp op) {
@@ -129,28 +113,6 @@ bool isCharCase(CaseOp op) {
     return caseKindAttr.getValue() == "chr";
 }
 
-// Returns whether `op` has `case_kind` `str`.
-bool isStringCase(CaseOp op) {
-    auto caseKindAttr = op.getCaseKindAttr();
-    if (!caseKindAttr)
-        return false;
-    return caseKindAttr.getValue() == "str";
-}
-
-// Returns whether any case nested at any depth inside `op`, other than `op` itself, is a `str` case.
-//
-// EcoToLLVM treats an `eco.case` inside an `scf.if`, `scf.index_switch` or `scf.while` as legal and does not lower
-// it, so lowering `op` to SCF would
-// leave such a nested string case to `CaseStringToScfIfChainPattern` alone.
-bool computeContainsNestedStringCase(CaseOp op) {
-    auto result = op.walk([&](CaseOp nested) -> WalkResult {
-        if (nested != op && isStringCase(nested))
-            return WalkResult::interrupt();
-        return WalkResult::advance();
-    });
-    return result.wasInterrupted();
-}
-
 /**
  * A cache of `computeContainsNestedStringCase` answers, keyed by case op, that forgets an op when the rewriter erases
  * it.
@@ -184,19 +146,6 @@ struct StringCaseMemo : public RewriterBase::Listener {
 //===----------------------------------------------------------------------===//
 // Pattern: eco.case with pure yields -> scf.if (2-way case)
 //===----------------------------------------------------------------------===//
-
-// Returns whether any result of `op` has a value-aggregate type: a tuple, record, custom, cons or closure-environment
-// type.
-//
-// Every case pattern declines such a case, which is left for EcoToLLVM's `eco.case` lowering, whose result types
-// admit aggregates.
-static bool hasAggregateResults(CaseOp op) {
-    for (Type t : op.getResultTypes())
-        if (isa<eco::Tuple2Type, eco::Tuple3Type, eco::RecordType,
-                eco::CustomType, eco::ConsType, eco::ClosureEnvType>(t))
-            return true;
-    return false;
-}
 
 /**
  * A pattern that lowers an `eco.case` with exactly two alternatives to an `scf.if`.
@@ -234,32 +183,13 @@ struct CaseToScfIfPattern : public OpRewritePattern<CaseOp> {
 
     LogicalResult matchAndRewrite(CaseOp op,
                                   PatternRewriter &rewriter) const override {
-        if (hasAggregateResults(op))
-            return failure();
         LLVM_DEBUG(llvm::dbgs() << "CaseToScfIfPattern: trying to match eco.case at "
                                  << op.getLoc() << "\n");
 
+        // The applicability rule is shared with the JVM lowering (EcoCaseDispatch.h).
+        if (!caseLowersToScfIf(op, [&](CaseOp c) { return stringCaseMemo->contains(c); }))
+            return failure();
         auto alts = op.getAlternatives();
-        if (alts.size() != 2) {
-            LLVM_DEBUG(llvm::dbgs() << "  -> rejected: " << alts.size() << " alternatives (need 2)\n");
-            return failure();
-        }
-
-        if (isStringCase(op)) {
-            LLVM_DEBUG(llvm::dbgs() << "  -> rejected: string case (compared by contents, not tag)\n");
-            return failure();
-        }
-
-        if (!hasPureYieldAlternatives(op)) {
-            LLVM_DEBUG(llvm::dbgs() << "  -> rejected: not all alternatives end with eco.yield\n");
-            return failure();
-        }
-
-        if (op->getParentOfType<JoinpointOp>())
-            return failure();
-
-        if (stringCaseMemo->contains(op))
-            return failure();
 
         // A case nested in another case or in an `scf` op is lowered too, to a nested scf op.
         auto resultTypes = getCaseResultTypes(op);

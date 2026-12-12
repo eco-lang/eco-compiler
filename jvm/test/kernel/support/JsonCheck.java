@@ -6,6 +6,7 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.ArrayList;
@@ -30,18 +31,18 @@ public final class JsonCheck {
     }
 
     public static boolean isOk(Object result) {
-        return ((Custom) result).tag == 0;
+        return ((Custom) result).tag() == 0;
     }
 
     public static Object payload(Object result) {
-        return ((Custom) result).fields[0];
+        return ((Custom) result).get(0);
     }
 
     /** An Elm list of the items. */
     public static Object list(Object... xs) {
         Object l = Empty.INSTANCE;
         for (int k = xs.length - 1; k >= 0; k--) {
-            l = new Cons(xs[k], l);
+            l = Shapes.cons(xs[k], l);
         }
         return l;
     }
@@ -49,8 +50,8 @@ public final class JsonCheck {
     /** The items of an Elm list. */
     public static List<Object> items(Object l) {
         List<Object> out = new ArrayList<>();
-        for (Object p = l; p instanceof Cons c; p = c.tail) {
-            out.add(c.head);
+        for (Object p = l; p instanceof Cons c; p = c.tail()) {
+            out.add(c.head());
         }
         return out;
     }
@@ -94,14 +95,14 @@ public final class JsonCheck {
     /** elm-conformance JsonDecodeErrorTest's {@code shape}: the four constructors, each value re-encoded. */
     public static String shape(Object error) {
         Custom e = (Custom) error;
-        switch (e.tag) {
+        switch (e.tag()) {
             case 0:
-                return "Field " + Rt.str(e.fields[0]) + " (" + shape(e.fields[1]) + ")";
+                return "Field " + Rt.str(e.get(0)) + " (" + shape(e.get(1)) + ")";
             case 1:
-                return "Index " + e.fields[0] + " (" + shape(e.fields[1]) + ")";
+                return "Index " + e.get(0) + " (" + shape(e.get(1)) + ")";
             case 2: {
                 StringBuilder sb = new StringBuilder("OneOf [");
-                List<Object> es = items(e.fields[0]);
+                List<Object> es = items(e.get(0));
                 for (int i = 0; i < es.size(); i++) {
                     if (i > 0) {
                         sb.append(", ");
@@ -111,11 +112,11 @@ public final class JsonCheck {
                 return sb.append(']').toString();
             }
             default: {
-                String msg = Rt.str(e.fields[0]);
+                String msg = Rt.str(e.get(0));
                 if (msg.startsWith("This is not valid JSON! ")) {
-                    return "Failure <parse error> " + encode(0, e.fields[1]);
+                    return "Failure <parse error> " + encode(0, e.get(1));
                 }
-                return "Failure " + msg + " " + encode(0, e.fields[1]);
+                return "Failure " + msg + " " + encode(0, e.get(1));
             }
         }
     }
@@ -127,9 +128,9 @@ public final class JsonCheck {
 
     private static String help(Object error, List<String> context) {
         Custom e = (Custom) error;
-        switch (e.tag) {
+        switch (e.tag()) {
             case 0: {
-                String f = Rt.str(e.fields[0]);
+                String f = Rt.str(e.get(0));
                 boolean simple = !f.isEmpty() && Character.isLetter(f.charAt(0));
                 for (int i = 1; i < f.length() && simple; i++) {
                     simple = Character.isLetterOrDigit(f.charAt(i));
@@ -137,16 +138,16 @@ public final class JsonCheck {
                 List<String> c = new ArrayList<>();
                 c.add(simple ? "." + f : "['" + f + "']");
                 c.addAll(context);
-                return help(e.fields[1], c);
+                return help(e.get(1), c);
             }
             case 1: {
                 List<String> c = new ArrayList<>();
-                c.add("[" + e.fields[0] + "]");
+                c.add("[" + e.get(0) + "]");
                 c.addAll(context);
-                return help(e.fields[1], c);
+                return help(e.get(1), c);
             }
             case 2: {
-                List<Object> es = items(e.fields[0]);
+                List<Object> es = items(e.get(0));
                 if (es.isEmpty()) {
                     return "Ran into a Json.Decode.oneOf with no possibilities"
                             + (context.isEmpty() ? "!" : " at json" + path(context));
@@ -166,7 +167,7 @@ public final class JsonCheck {
             default: {
                 String intro = context.isEmpty() ? "Problem with the given value:\n\n"
                         : "Problem with the value at json" + path(context) + ":\n\n    ";
-                return intro + indent(encode(4, e.fields[1])) + "\n\n" + Rt.str(e.fields[0]);
+                return intro + indent(encode(4, e.get(1))) + "\n\n" + Rt.str(e.get(0));
             }
         }
     }

@@ -6,6 +6,7 @@ import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import java.util.ArrayList;
 
@@ -62,30 +63,30 @@ public final class Decoders {
 
     /** A decoder of {@code tag} with the arguments {@code args}, in the order the kernel takes them. */
     public static Object decoder(int tag, Object... args) {
-        return new Custom(tag, args);
+        return Shapes.custom(tag, args);
     }
 
     // --- Results and errors (JsonExports.cpp:104-180) ------------------------------------------------
 
     static Object ok(Object v) {
-        return new Custom(0, new Object[] {v});
+        return Shapes.custom(0, new Object[] {v});
     }
 
     private static Object err(Object e) {
-        return new Custom(1, new Object[] {e});
+        return Shapes.custom(1, new Object[] {e});
     }
 
     private static boolean isOk(Object r) {
-        return ((Custom) r).tag == 0;
+        return ((Custom) r).tag() == 0;
     }
 
     private static Object payload(Object r) {
-        return ((Custom) r).fields[0];
+        return ((Custom) r).get(0);
     }
 
     /** {@code makeFailure}: {@code Err (Failure message value)}. */
     static Object failure(String message, Object value) {
-        return err(new Custom(ERR_FAILURE, new Object[] {Rt.fromJavaString(message), value}));
+        return err(Shapes.custom(ERR_FAILURE, Rt.fromJavaString(message), value));
     }
 
     /** {@code expecting}: {@code Err (Failure ("Expecting " ++ type) value)}, as {@code _Json_expecting}. */
@@ -95,12 +96,12 @@ public final class Decoders {
 
     /** {@code wrapField}: {@code Err (Field key inner)} for the {@code Err inner} result {@code inner}. */
     private static Object wrapField(Object key, Object innerResult) {
-        return err(new Custom(ERR_FIELD, new Object[] {key, payload(innerResult)}));
+        return err(Shapes.custom(ERR_FIELD, key, payload(innerResult)));
     }
 
     /** {@code wrapIndex}: {@code Err (Index index inner)}. */
     private static Object wrapIndex(long index, Object innerResult) {
-        return err(new Custom(ERR_INDEX, new Object[] {Long.valueOf(index), payload(innerResult)}));
+        return err(Shapes.custom(ERR_INDEX, Long.valueOf(index), payload(innerResult)));
     }
 
     // --- Entry points ---------------------------------------------------------------------------------
@@ -135,7 +136,7 @@ public final class Decoders {
     /** The decoder's tag: a Custom's, a null-cons constant's, and 0 for any other constant. */
     private static int tagOf(Object decoder) {
         if (decoder instanceof Custom c) {
-            return c.tag;
+            return c.tag();
         }
         if (decoder instanceof NullCons n) {
             return n.tag;
@@ -143,8 +144,9 @@ public final class Decoders {
         return 0;
     }
 
-    private static Object[] args(Object decoder) {
-        return ((Custom) decoder).fields;
+    /** Field {@code i} of the decoder node {@code decoder} (a Custom). */
+    private static Object arg(Object decoder, int i) {
+        return ((Custom) decoder).get(i);
     }
 
     /** Runs {@code decoderIn} on the Value {@code value} and returns the {@code Result}. */
@@ -203,19 +205,19 @@ public final class Decoders {
                     return expecting("a FLOAT", value);
                 }
                 case DEC_NULL -> {
-                    return kind == JsonValue.Kind.NULL ? ok(args(decoder)[0]) : expecting("null", value);
+                    return kind == JsonValue.Kind.NULL ? ok(arg(decoder, 0)) : expecting("null", value);
                 }
                 case DEC_VALUE -> {
                     return ok(value);
                 }
                 case DEC_LIST -> {
-                    return decodeList(args(decoder)[0], value, kind);
+                    return decodeList(arg(decoder, 0), value, kind);
                 }
                 case DEC_ARRAY -> {
-                    return decodeArray(args(decoder)[0], value, kind);
+                    return decodeArray(arg(decoder, 0), value, kind);
                 }
                 case DEC_FIELD -> {
-                    Object name = args(decoder)[0];
+                    Object name = arg(decoder, 0);
                     if (kind != JsonValue.Kind.OBJECT) {
                         return expecting("an OBJECT with a field named `" + Rt.str(name) + "`", value);
                     }
@@ -224,7 +226,7 @@ public final class Decoders {
                     Object[] keys = JsonValue.keys(value);
                     for (int i = 0; i < keys.length; i++) {
                         if (keys[i] == name || Rt.str(keys[i]).equals(want)) {
-                            Object result = runDecoder(args(decoder)[1], JsonValue.values(value)[i]);
+                            Object result = runDecoder(arg(decoder, 1), JsonValue.values(value)[i]);
                             return isOk(result) ? result : wrapField(name, result);
                         }
                     }
@@ -234,36 +236,36 @@ public final class Decoders {
                     if (kind != JsonValue.Kind.ARRAY) {
                         return expecting("an ARRAY", value);
                     }
-                    long index = (Long) args(decoder)[0];
+                    long index = ((Custom) decoder).getLong(0);
                     Object[] elements = JsonValue.elements(value);
                     if (index < 0 || index >= elements.length) {
                         return expecting("a LONGER array. Need index " + index + " but only see "
                                 + elements.length + " entries", shown);
                     }
-                    Object result = runDecoder(args(decoder)[1], elements[(int) index]);
+                    Object result = runDecoder(arg(decoder, 1), elements[(int) index]);
                     return isOk(result) ? result : wrapIndex(index, result);
                 }
                 case DEC_KEYVALUE -> {
-                    return decodeKeyValuePairs(args(decoder)[0], value, kind);
+                    return decodeKeyValuePairs(arg(decoder, 0), value, kind);
                 }
                 case DEC_SUCCEED -> {
-                    return ok(args(decoder)[0]);
+                    return ok(arg(decoder, 0));
                 }
                 case DEC_FAIL -> {
-                    return err(new Custom(ERR_FAILURE, new Object[] {args(decoder)[0], value}));
+                    return err(Shapes.custom(ERR_FAILURE, arg(decoder, 0), value));
                 }
                 case DEC_ANDTHEN -> {
-                    Object inner = runDecoder(args(decoder)[1], value);
+                    Object inner = runDecoder(arg(decoder, 1), value);
                     if (!isOk(inner)) {
                         return inner;
                     }
                     // The continuation's decoder runs on the same value: a loop, not a call.
-                    decoder = Closure.apply1(args(decoder)[0], payload(inner));
+                    decoder = Closure.apply1(arg(decoder, 0), payload(inner));
                 }
                 case DEC_ONEOF -> {
                     ArrayList<Object> errors = new ArrayList<>();
-                    for (Object p = args(decoder)[0]; p instanceof Cons c; p = c.tail) {
-                        Object result = runDecoder(c.head, value);
+                    for (Object p = arg(decoder, 0); p instanceof Cons c; p = c.tail()) {
+                        Object result = runDecoder(c.head(), value);
                         if (isOk(result)) {
                             return result;
                         }
@@ -271,22 +273,22 @@ public final class Decoders {
                     }
                     Object list = Empty.INSTANCE;
                     for (int i = errors.size() - 1; i >= 0; i--) {
-                        list = new Cons(errors.get(i), list);
+                        list = Shapes.cons(errors.get(i), list);
                     }
-                    return err(new Custom(ERR_ONE_OF, new Object[] {list}));
+                    return err(Shapes.custom(ERR_ONE_OF, new Object[] {list}));
                 }
                 case 15, 16, 17, 18, 19, 20, 21, 22 -> {
-                    Object[] a = args(decoder);
+                    Custom a = (Custom) decoder;
                     int n = tagOf(decoder) - DEC_MAP1 + 1;
                     Object[] vals = new Object[n];
                     for (int i = 0; i < n; i++) {
-                        Object r = runDecoder(a[i + 1], value);
+                        Object r = runDecoder(a.get(i + 1), value);
                         if (!isOk(r)) {
                             return r;
                         }
                         vals[i] = payload(r);
                     }
-                    return ok(Closure.apply(a[0], vals));
+                    return ok(Closure.apply(a.get(0), vals));
                 }
                 case DEC_AUTO -> {
                     // Json.Auto's decoder node { type id } (eco/experimental, JsonExports.cpp:1646-1666).
@@ -294,7 +296,7 @@ public final class Decoders {
                     if (auto == null) {
                         return failure("Unknown decoder type", value);
                     }
-                    return auto.decodeAuto((Long) args(decoder)[0], value);
+                    return auto.decodeAuto(((Custom) decoder).getLong(0), value);
                 }
                 default -> {
                     return failure("Unknown decoder type", value);
@@ -332,7 +334,7 @@ public final class Decoders {
             if (!isOk(r)) {
                 return firstFailingElement(elemDecoder, elements);
             }
-            result = new Cons(payload(r), result);
+            result = Shapes.cons(payload(r), result);
         }
         return ok(result);
     }
@@ -389,7 +391,7 @@ public final class Decoders {
                 }
                 return expecting("an OBJECT", value);
             }
-            result = new Cons(new Tuple2(keys[i], payload(r)), result);
+            result = Shapes.cons(Shapes.tuple2(keys[i], payload(r)), result);
         }
         return ok(result);
     }

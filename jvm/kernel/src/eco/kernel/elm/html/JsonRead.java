@@ -47,7 +47,7 @@ public final class JsonRead {
             return Kind.NUMBER;
         }
         if (v instanceof Custom c) {
-            return switch (c.tag) {
+            return switch (c.tag()) {
                 case K_INT, K_FLOAT -> Kind.NUMBER;
                 case K_ARRAY, K_ARRAY_CHUNKED -> Kind.ARRAY;
                 case K_OBJECT -> Kind.OBJECT;
@@ -66,7 +66,7 @@ public final class JsonRead {
 
     /** The number of a NUMBER Value; an Int is converted to a double, as JsonRead.cpp:80 does. */
     public static double number(Object v) {
-        Object x = v instanceof Custom c ? c.fields[0] : v;
+        Object x = v instanceof Custom c ? c.get(0) : v;
         return x instanceof Long l ? (double) l.longValue() : ((Double) x).doubleValue();
     }
 
@@ -120,10 +120,10 @@ public final class JsonRead {
 
     /** The elements of an array Value, or none for a form this reader does not know. */
     private static Object[] arrayElements(Object v) {
-        if (v instanceof Custom view && view.tag == K_VIEW) {
+        if (v instanceof Custom view && view.tag() == K_VIEW) {
             v = JsonValue.expandView(v); // a Json.Auto view's elements, one level (JsonRead.cpp:28-63 reads its nodes)
         }
-        if (v instanceof Custom c && c.fields.length > 0 && c.fields[0] instanceof Object[] elements) {
+        if (v instanceof Custom c && c.arity() > 0 && c.get(0) instanceof Object[] elements) {
             return elements;
         }
         return new Object[0];

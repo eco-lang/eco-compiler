@@ -61,7 +61,8 @@ profileJson =
   },
   "kernelGcLeaf": false,
   "arrayTemplates": false,
-  "spanIntrinsics": false
+  "spanIntrinsics": false,
+  "projectionLayouts": true
 }
 """
 

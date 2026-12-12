@@ -1,14 +1,14 @@
 // manifest.js — test/jvm/fixtures-manifest.tsv: one row per `.mlir` file under test/codegen,
-// test/span-codegen, test/jvm/lowering and test/max (plans/jvm-phase2-07-mlir-fixtures.md).
+// test/span-codegen, test/jvm/lowering, test/jvm/dialect and test/max (plans/jvm-phase2-07-mlir-fixtures.md).
 //
 // Columns (tab-separated; `#` lines are comments; the first non-comment line is the header):
-//   suite    directory below test/ (codegen, span-codegen, jvm/lowering, max)
+//   suite    directory below test/ (codegen, span-codegen, jvm/lowering, jvm/dialect, max)
 //   file     the fixture's file name
 //   kind     A executable (a `-emit=jit` RUN line), B verifier-negative (every line `not`, rejected
 //            by the shared verifier), C native IR shape (IR-shape lines, late native rejections,
 //            no-RUN probes), D other (parse/print round trips, MAX graphs, the JVM's own fixtures)
 //   subkind  jit | jit+ir | verifier | ir-shape | late-rejection | probe | parse-print | max |
-//            jvm-lowering
+//            jvm-lowering | jvm-dialect
 //   tier     the research tier (design_docs/jvm-backend/research2/RC-mlir-tests.tsv jvm_tier), or
 //            the tier assigned since
 //   status   run | out
@@ -23,7 +23,7 @@ const path = require('path');
 
 const COLUMNS = ['suite', 'file', 'kind', 'subkind', 'tier', 'status', 'reason', 'runs', 'emits', 'note'];
 const KINDS = ['A', 'B', 'C', 'D'];
-const SUBKINDS = ['jit', 'jit+ir', 'verifier', 'ir-shape', 'late-rejection', 'probe', 'parse-print', 'max', 'jvm-lowering'];
+const SUBKINDS = ['jit', 'jit+ir', 'verifier', 'ir-shape', 'late-rejection', 'probe', 'parse-print', 'max', 'jvm-lowering', 'jvm-dialect'];
 const REASONS = {
     'native-ir': 'asserts the shape of native IR (eco/LLVM dialect, LLVM IR): no JVM meaning',
     'late-rejection': 'rejected by a native pass or the LLVM lowering, not by the shared verifier',
@@ -34,6 +34,7 @@ const REASONS = {
     'native-crash': '`not --crash`: expects a native fatal signal',
     'span': 'span/cursor model (elm/bytes machinery), out of the JVM backend for this phase',
     'own-runner': 'the JVM lowering fixtures: run by jvm-lowering-test (run-lowering-tests.sh)',
+    'dialect-runner': 'the jvm dialect fixtures: run by jvm-dialect-test (test/jvm/dialect/run-jvm-dialect-tests.js)',
     'not-eco': 'not an eco-dialect module (MAX graph)',
     'parse-print': 'prints ecoc\'s parsed MLIR (-emit=mlir): backend-independent, not a JVM test',
     'lowering-gap': 'needs an op or shape eco-jvmc does not lower yet (see note; lowering list)',
@@ -79,8 +80,8 @@ function rowErrors(r) {
     return e;
 }
 
-// Every .mlir file of the four fixture directories, as "<suite>/<file>".
-const SUITE_DIRS = ['codegen', 'span-codegen', 'jvm/lowering', 'max'];
+// Every .mlir file of the fixture directories, as "<suite>/<file>".
+const SUITE_DIRS = ['codegen', 'span-codegen', 'jvm/lowering', 'jvm/dialect', 'max'];
 function fixtureFiles(repoRoot) {
     const out = [];
     for (const s of SUITE_DIRS) {

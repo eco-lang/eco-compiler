@@ -1,7 +1,9 @@
 # runtime/src/codegen/jvm — JVM backend, C++ side
 
 Plans: `plans/jvm-backend-00-master.md` (D1, D6, D7), `plans/jvm-backend-04-classfile.md`
-(this library), `plans/jvm-backend-05-lowering.md` (its consumer, `eco-jvmc`).
+(this library), `plans/jvm-backend-05-lowering.md` (its consumer, `eco-jvmc`); phase 3:
+`plans/jvm-phase3-00-master.md` (the `jvm` dialect, `dialect/README.md`, and the pipeline below:
+sub-plans 03–06).
 
 ## The class-file library (`EcoJvmClassFile`)
 
@@ -128,12 +130,14 @@ the local headers (no data descriptors), no extra fields. Same input, same bytes
 ## The lowering and `eco-jvmc` (sub-plan 05)
 
 `eco-jvmc <in.mlir> -o <out.jar> [--classes-dir d] [--main-class Name] [--emit-map f]
-[--class-path cp] [--bundle-runtime eco-runtime.jar] [--method-stats]` parses an eco-dialect module (bytecode or text) with the eco,
-func, arith and scf dialects (verified), lowers it and writes a deterministic jar. Run it with
+[--class-path cp] [--bundle-runtime eco-runtime.jar] [--method-stats] [--emit=…]` parses an
+eco-dialect module (bytecode or text) with the eco, func, arith and scf dialects (verified), lowers
+it through the pipeline below and writes a deterministic jar. Run it with
 `java -Xverify:all -cp eco-runtime.jar:out.jar eco.program.Main`. Errors are
 `eco-jvmc: <message> in @<function>`; every unsupported op, type or attribute is one (with the
 profile switch that removes the op, where known), nothing is skipped. CMake targets: `EcoJvmDriverStatic`, a static library of everything
-but `eco-jvmc.cpp` (EcoDialect + MLIR IR/Parser/Func/Arith/SCF, no LLVM lowering), which the unified
+but `eco-jvmc.cpp` (EcoDialect, EcoJvmDialect, EcoJvmEmitter + MLIR IR/Parser/Func/Arith/SCF, no
+LLVM lowering), which the unified
 `eco` links whole-archive (`compiler/CMakeLists.txt` `eco_apply_unified_link`); and `eco-jvmc` over
 it. Neither is in ALL.
 
@@ -151,21 +155,33 @@ path in every host (docs/jvm-backend.md, JVM_DRIVER_001).
 | `eco-jvmc.cpp` | the tool: a thin main over `lowerFileToJar` |
 | `EcoJvmDriver.{h,cpp}` | `JarJob`, `lowerFileToJar`: parse and verify a file, lower, write the jar (manifest Main-Class, Class-Path, `Enable-Native-Access: ALL-UNNAMED`), bundle a stored runtime jar |
 | `EcoJvmNativeAPI.cpp` | `eco_jvm_lower_to_jar` (`../EcoNativeAPI.h`), the in-process driver of `eco make --output=x.jar` in the unified `eco`; finds the runtime jar (`ECO_JVM_RUNTIME_JAR`, then `eco::config::resolveFile` of `jvm/eco-runtime.jar`) |
-| `JvmLowering.{h,cpp}` | module level: top-level ops, partition retry on constant-pool overflow, kernel entry class, main class |
-| `JvmSymbols.{h,cpp}` | symbol map (pass 1): kernel binding, class partition, method names, wide functions, CAF fields, closure entries |
+| `JvmConversion.{h,cpp}` | the pass `convert-eco-to-jvm` (eco module -> `jvm.class` ops, SSA form) |
+| `EcoToJvmModule.{h,cpp}` | module level of the conversion: top-level ops, the symbol map, the classes in order (program classes, kernel entry class `K`, globals class `G`, main class) |
+| `JvmSymbols.{h,cpp}` | symbol map: kernel binding, class partition, method names, wide functions, CAF fields, closure entries |
 | `JvmTypes.{h,cpp}` | `SsaKind` (D4), descriptors, runtime class names |
-| `JvmFunction.{h,cpp}` | one function -> one static method: local allocation, forwarding, control flow (`eco.case`, `scf.while`, `scf.for`, `scf.if`, `eco.joinpoint`/`eco.jump`), globals, closure entries |
-| `JvmOpsScalar.cpp` | constants, `eco.int/float/char/bool.*`, `arith.*` |
-| `JvmOpsHeap.cpp` | construct/project/box/aggregates, strings (invalid UTF-8 literals as native stores them), lists, `eco.dbg` (typed and untyped) |
-| `JvmOpsCall.cpp` | `eco.call` (direct, and indirect = saturated `Closure.apply`), `func.call`, `eco.papCreate`, `eco.papCreateGroup`, `eco.papExtend` |
-| `JvmOpsList.cpp` | the `eco.list.*` templates (one `eco.runtime.ListOps` call each; `filter_map` inline), `eco.project.closure` |
+| `EcoToJvmFunction.{h,cpp}` | one function -> one SSA-form `jvm.method`: values, control flow (`eco.case`, `scf.while`, `scf.for`, `scf.if`, `eco.joinpoint`/`eco.jump`), globals, closure entries, the `jvm.remat`/`jvm.sink` hints |
+| `EcoToJvmScalar.cpp` | constants, `eco.int/float/char/bool.*`, `arith.*` |
+| `EcoToJvmShapes.{h,cpp}` | heap shapes (`design_docs/jvm-backend/shapes.md`): slot letters, layout keys and class names, the module's layouts, the generated classes `eco/program/shapes/Record<RLE>`/`Custom<RLE>` and their registration |
+| `EcoToJvmHeap.cpp` | construct/project (typed classes and families, or the wide/accessor path)/box/aggregates, strings (invalid UTF-8 literals as native stores them), lists, `eco.dbg` (typed and untyped) |
+| `EcoToJvmCall.cpp` | `eco.call` (direct, and indirect = saturated `Closure.apply`), `func.call`, `eco.papCreate`, `eco.papCreateGroup`, `eco.papExtend` |
+| `EcoToJvmList.cpp` | the `eco.list.*` templates: with a named `callee`, an inline loop calling it directly with typed heads and a typed `eco.runtime.ListBuilder` (map, indexed_map, map2..5, filter, foldl, foldr, any, all, filter_map); otherwise one `eco.runtime.ListOps` call each (`filter_map` always inline); `eco.project.closure` |
+| `JvmSsaBuilder.{h,cpp}` | `ClassBuilder`/`MethodBuilder`: the instruction-level API the per-op conversions write against (`ClassWriter`'s and `CodeBuilder`'s, as they use it), building SSA-form `jvm` ops by on-the-fly SSA construction |
 | `JvmTypeTable.cpp` | `eco.type_table` -> payload of `design_docs/jvm-backend/type-table-format.md` |
 
 Program layout: defined functions in classes `eco/program/P0, P1, ...` (module order, budgeted by
-estimated constant-pool slots and method count; a pool overflow halves the budget and redoes the
-partition), one public static method each, named by the MLIR symbol with `~` and `. ; [ / < >`
+estimated constant-pool slots and method count), one public static method each, named by the MLIR symbol with `~` and `. ; [ / < >`
 escaped as `~XX`. A function with more than 255 parameter slots takes one `Object[]` of boxed
-arguments. Kernels bind through one table (`kernelBindingRules` in `JvmSymbols.cpp`, phase-2 E1;
+arguments. Heap shapes follow `design_docs/jvm-backend/shapes.md` (sub-plan 08, JVM_REP_004): each
+narrow record or constructor layout (1..125 slots) constructed or projected anywhere in the module
+gets a class `eco/program/shapes/Record<RLE>`/`Custom<RLE>` with typed fields (after the program
+classes, in key order), registered with `eco.runtime.Shapes.register` first thing in the main class's
+`<clinit>`; constructs are `new` + the typed constructor and projections `checkcast` + `getfield` at
+the slot's type (no boxing for Int, Float, Char); tuples and list cells are the runtime's fixed
+families (`eco/runtime/shape/Tuple2xy`, `Tuple3xyz`, `Cons<x>`, the cell's letter from the head
+projection's result type); a wider layout is built through `Rt.record`/`Rt.custom` and read through
+the base accessors (`getLong(i)` etc.), as is a projection without `layout` (hand-written fixtures:
+compiler output under the profile always has it, `test/scripts/jvm-check-projection-layouts.sh`).
+`eco.get_tag` stays `Rt.getTag` (a `!eco.value` operand may be a NullCons, Bool or Empty). Kernels bind through one table (`kernelBindingRules` in `JvmSymbols.cpp`, phase-2 E1;
 `test/scripts/jvm-check-kernel-abi.sh` carries a copy), with the descriptor of their MLIR declaration:
 
 | Symbol | Java method |
@@ -211,16 +227,61 @@ does); a kernel value that is a `Custom` with reserved tags registers
 kernel value the typed printer shows as the value it wraps (eco/system's `Hash.Hashed`) implements
 `eco.runtime.TypedWrapper` (`wrappedValue()`).
 
-Code size (the 64 KB method limit): constants are re-emitted at each use; a projection with one use
-in the same block is emitted at that use; a single-use value consumed first by the next op stays on
-the operand stack; locals are shared between values whose live ranges do not overlap (linear scan);
-a wide function's arguments are read from its array at each use; `eco.dbg` of two operands calls
-`Rt.dbg2`. The largest method in the corpus is about 55 KB.
+Code size (the 64 KB method limit) is jvm-stackify's (`dialect/README.md`): constants are
+re-emitted at each use; a projection with one use in its eco block is evaluated at that use; values
+stay on the operand stack where the op order allows; locals are shared between values whose live
+ranges do not overlap (linear scan); a wide function's arguments are read from its array at each
+use; `eco.dbg` of two operands calls `Rt.dbg2`. The largest method in the corpus and the compiler is
+about 52 KB.
 
 Tests: `cmake --build build --target jvm-lowering-test` runs the fixtures of `test/jvm/lowering/`
 (`run-lowering-tests.sh`: lower twice and compare the jars, check `// MAP:` lines against the
 symbol map, run with `-Xverify:all`, compare the output). `case-dispatch`, `joinpoints` and
 `fixture-shapes` carry native `ecoc -emit=jit` output as their expectation. `test/scripts/jvm-lower-corpus.sh [--run]` sweeps the G1 corpus.
+
+## Pipeline (phase 3, sub-plans 03–06)
+
+`dialect/` holds the `jvm` MLIR dialect, its emitter and its passes (`dialect/README.md`). The
+lowering is a pipeline of MLIR passes (`EcoJvmDriver.cpp`):
+
+```
+eco module ──convert-eco-to-jvm──> jvm.class ops, SSA form ──per class: jvm-peephole,
+jvm-stackify, verify, emitter──> class files ──JarWriter──> jar
+```
+
+1. **`convert-eco-to-jvm`** (`JvmConversion.h`), a module pass: the symbol map, then the classes,
+   fields and methods in class-file order (`EcoToJvmModule.cpp`; no separate class-assembly pass),
+   each function converted through the per-op conversions (`EcoToJvm*.cpp`) into the SSA builder
+   (`JvmSsaBuilder.h`). Each eco value is one jvm SSA value; joins take block arguments; constants
+   and wide-argument reads carry `jvm.remat`, single-use projections `jvm.sink`. The `layout`
+   attribute of eco types is ignored (generic shapes, as before).
+2. **`jvm-peephole`** (`dialect/JvmPeephole.h`): unbox-of-box pairs, redundant checkcasts, dead
+   pure ops.
+3. **`jvm-stackify`** (`dialect/JvmStackify.h`): SSA form -> stack form (operand-stack scheduling,
+   rematerialisation, sinking, phi copies, local allocation).
+4. **verification** of the stack-form class and **the emitter** (`dialect/JvmEmitter.h`), which
+   writes the class file (one `CodeBuilder` call per op).
+
+For a jar the classes stream: the conversion hands each `jvm.class` to the driver as soon as it is
+complete (`createEcoToJvmPass(..., on_class)`); the driver takes it out of the module and runs
+steps 2–4 on it in a task of a thread pool of its own (a `PassManager` anchored on
+`jvm.class`), then erases it. Only the eco module and the classes in flight exist at once; the jar's
+entries keep the conversion's order, so the output does not depend on the thread count.
+A context without multithreading processes each class at hand-off.
+
+`eco-jvmc --emit=jar|classes|jvm-mlir|jvm-stack-mlir`: `classes` writes class files under the `-o`
+directory; `jvm-mlir` prints the whole module after steps 1–2 (SSA form), `jvm-stack-mlir` after
+step 3 (stack form; `-o` file or stdout). A module whose top level holds `jvm.class` ops is
+jvm-dialect input and starts at step 2 (a stack-form method passes 2 and 3 unchanged; Main-Class
+from the `jvm.main_class` module attribute). `--method-stats` reports the class and method counts,
+the wall time (and the conversion's share, which overlaps the per-class work), the per-class time
+summed over threads (peephole+stackify, verify, emit) and the largest methods.
+
+History: sub-plan 04 put a stack-form recorder (the *bridge*) under the old direct lowering and
+proved it byte-identical; sub-plan 05 added the conversion beside it and compared the two
+structurally; sub-plan 06 deleted the bridge, the direct `ClassWriter` path and the lowering's own
+scheduling and local allocation. `test/scripts/jvm-compare-pipelines.sh --reference BIN` compares
+the jars of the current eco-jvmc with a saved earlier build (symbol maps, member lists, code size).
 
 ## Tests
 
@@ -230,3 +291,8 @@ symbol map, run with `-Xverify:all`, compare the output). `case-dispatch`, `join
 comparing standard output, runs `javap -v -p -c` on each (kept as `*.javap` beside them),
 builds jars and runs them with `-cp` and `-jar`, checks reproducibility and CRCs (through
 `ZipCheck.java` and `JarInputStream`), and checks the documented errors.
+
+`cmake --build build --target jvm-dialect-test` runs `test/jvm/dialect/` (`dialect/README.md`):
+the `jvm` dialect's round trips, verifier negatives, emitted classes under `-Xverify:all`, encoding
+checks with `javap`, the instruction-table self-check, the scale test, jvm-stackify and jvm-peephole
+on hand-written SSA, the conversion's SSA form (`--emit=jvm-mlir` CHECKs) and eco-jvmc on jvm input.

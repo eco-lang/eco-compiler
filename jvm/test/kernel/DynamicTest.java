@@ -24,6 +24,7 @@ import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Structural;
 import eco.runtime.Tuple2;
 import java.util.ArrayList;
@@ -42,8 +43,8 @@ public final class DynamicTest {
 
     private static List<Object> items(Object l) {
         List<Object> out = new ArrayList<>();
-        for (Object p = l; p instanceof Cons c; p = c.tail) {
-            out.add(c.head);
+        for (Object p = l; p instanceof Cons c; p = c.tail()) {
+            out.add(c.head());
         }
         return out;
     }
@@ -70,8 +71,8 @@ public final class DynamicTest {
 
         // The object (DynamicHeap.hpp): Custom 0xFFFA [type id, payload], raw primitives kept raw.
         Object d42 = Dynamic.from_typed_Int(42, INT);
-        t.ok("a Dynamic is Custom 0xFFFA of two fields", d42 instanceof Custom c && c.tag == 0xFFFA
-                && c.fields.length == 2);
+        t.ok("a Dynamic is Custom 0xFFFA of two fields", d42 instanceof Custom c && c.tag() == 0xFFFA
+                && c.arity() == 2);
         t.eq("typeIdOf", 0L, Dynamic.typeIdOf(d42));
         t.eq("unsafeValue_Int", 42L, Dynamic.unsafeValue_Int(d42));
         t.eq("unsafeValue_Float", 2.5, Dynamic.unsafeValue_Float(Dynamic.from_typed_Float(2.5, FLOAT)));
@@ -81,7 +82,7 @@ public final class DynamicTest {
         t.eq("toString String", "\"s\"", Rt.str(Dynamic.toString(Dynamic.from_typed("s", STRING))));
         t.eq("isSupported", Boolean.TRUE, Dynamic.isSupported());
         Object w = Dynamic.witnessFor_typed(Empty.INSTANCE, SHAPE);
-        t.ok("witness is Custom 0 [id]", w instanceof Custom c && c.tag == 0 && Long.valueOf(SHAPE).equals(c.fields[0]));
+        t.ok("witness is Custom 0 [id]", w instanceof Custom c && c.tag() == 0 && Long.valueOf(SHAPE).equals(c.get(0)));
         t.throwsA("plain from fails", IllegalStateException.class, () -> Dynamic.from("x"));
         t.throwsA("plain witnessFor fails", IllegalStateException.class, () -> Dynamic.witnessFor(Empty.INSTANCE));
 
@@ -91,7 +92,7 @@ public final class DynamicTest {
         t.ok("unequal payloads", !Structural.equal(Dynamic.from_typed_Int(7, INT), Dynamic.from_typed_Int(8, INT)));
 
         // Records: children in field-name order; fields by name.
-        Object rec = Dynamic.from_typed(new Record(new Object[] {1L, "x"}), RECORD_AB);
+        Object rec = Dynamic.from_typed(Shapes.record(1L, "x"), RECORD_AB);
         List<Object> kids = items(Dynamic.children(rec));
         t.eq("record children", 2, kids.size());
         t.eq("child a", 1L, Dynamic.unsafeValue(kids.get(0)));
@@ -108,7 +109,7 @@ public final class DynamicTest {
         t.eq("record toString", "{ a = 1, b = \"x\" }", Rt.str(Dynamic.toString(rec)));
 
         // Custom types: constructor names, arguments, nullary constructors.
-        Object rect = Dynamic.from_typed(new Custom(1, new Object[] {1L, 2L}), SHAPE);
+        Object rect = Dynamic.from_typed(Shapes.custom(1, 1L, 2L), SHAPE);
         t.eq("ctorNameOf Rect", "Rect", Rt.str(Dynamic.ctorNameOf(rect)));
         t.eq("Rect children", "1,2", ints(listOfPayloads(Dynamic.children(rect))));
         t.eq("ctorNameOf Dot", "Dot", Rt.str(Dynamic.ctorNameOf(Dynamic.from_typed(NullCons.of(2), SHAPE))));
@@ -125,16 +126,16 @@ public final class DynamicTest {
         t.eq("Rect toString", "Rect 1 2", Rt.str(Dynamic.toString(rect)));
 
         // Lists, tuples, Dicts.
-        Object lst = Dynamic.from_typed(new Cons(3L, new Cons(4L, Empty.INSTANCE)), LIST_INT);
+        Object lst = Dynamic.from_typed(Shapes.cons(3L, Shapes.cons(4L, Empty.INSTANCE)), LIST_INT);
         t.eq("list children", "3,4", ints(listOfPayloads(Dynamic.children(lst))));
         t.eq("list kind", 6L, Dynamic.typeKind(LIST_INT));
         t.eq("list typeArgs", "0", ints(Dynamic.typeArgs(LIST_INT)));
-        Object tup = Dynamic.from_typed(new Tuple2(5L, "t"), TUPLE_IS);
+        Object tup = Dynamic.from_typed(Shapes.tuple2(5L, "t"), TUPLE_IS);
         t.eq("tuple typeName", "( Int, String )", Rt.str(Dynamic.typeName(TUPLE_IS)));
         t.eq("tuple typeArgs", INT + "," + STRING, ints(Dynamic.typeArgs(TUPLE_IS)));
         t.eq("tuple child 1", "t", Dynamic.unsafeValue(Dynamic.childAt(1, tup)));
         Object dictResult = Decoders.runOnString(JsonAuto.decoder(DICT_SI), "{\"b\":2,\"a\":1}");
-        Object dict = ((Custom) dictResult).fields[0];
+        Object dict = ((Custom) dictResult).get(0);
         List<Object> entries = items(Dynamic.children(Dynamic.from_typed(dict, DICT_SI)));
         t.eq("dict children: keys and values in key order", 4, entries.size());
         t.eq("dict first key", "a", Dynamic.unsafeValue(entries.get(0)));
@@ -164,7 +165,7 @@ public final class DynamicTest {
         List<Object> xs = items(dynamics);
         Object l = Empty.INSTANCE;
         for (int i = xs.size() - 1; i >= 0; i--) {
-            l = new Cons(Dynamic.unsafeValue(xs.get(i)), l);
+            l = Shapes.cons(Dynamic.unsafeValue(xs.get(i)), l);
         }
         return l;
     }

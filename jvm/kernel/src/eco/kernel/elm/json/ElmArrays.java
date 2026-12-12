@@ -1,6 +1,7 @@
 package eco.kernel.elm.json;
 
 import eco.runtime.Custom;
+import eco.runtime.Shapes;
 
 /**
  * elm/core {@code Array} values built by a kernel: a port of {@code buildElmArrayFromElements}
@@ -37,7 +38,7 @@ public final class ElmArrays {
         for (int k = 0; k < numLeaves; k++) {
             Object[] leaf = new Object[BRANCH];
             System.arraycopy(elements, k * BRANCH, leaf, 0, BRANCH);
-            level[k] = new Custom(CTOR_LEAF, new Object[] {leaf});
+            level[k] = Shapes.custom(CTOR_LEAF, new Object[] {leaf});
         }
         while (level.length > BRANCH) {
             int groups = (level.length + BRANCH - 1) / BRANCH;
@@ -47,7 +48,7 @@ public final class ElmArrays {
                 int count = Math.min(BRANCH, level.length - start);
                 Object[] sub = new Object[count];
                 System.arraycopy(level, start, sub, 0, count);
-                above[g] = new Custom(CTOR_SUBTREE, new Object[] {sub});
+                above[g] = Shapes.custom(CTOR_SUBTREE, new Object[] {sub});
             }
             level = above;
         }
@@ -62,6 +63,6 @@ public final class ElmArrays {
             }
             startShift = Math.max(5, 5 * depth);
         }
-        return new Custom(CTOR_ARRAY, new Object[] {Long.valueOf(len), Long.valueOf(startShift), level, tail});
+        return Shapes.custom(CTOR_ARRAY, Long.valueOf(len), Long.valueOf(startShift), level, tail);
     }
 }

@@ -135,18 +135,18 @@ public final class Walker {
             case TypeTable.BUILTIN_SET -> {
                 // Set_elm_builtin dict: a Custom of one boxed field holding the Dict.
                 Custom c = x instanceof Custom cc ? cc : null;
-                int ci = c != null ? TypeGraph.findCtor(type, c.tag) : -1;
-                if (ci < 0 || TypeGraph.ctorFieldCount(ci) != 1 || c.fields.length != 1
-                        || kindOf(c.fields[0]) != 0) {
+                int ci = c != null ? TypeGraph.findCtor(type, c.tag()) : -1;
+                if (ci < 0 || TypeGraph.ctorFieldCount(ci) != 1 || c.arity() != 1
+                        || kindOf(c.get(0)) != 0) {
                     return v;
                 }
                 v.form = Form.SET;
-                v.container = c.fields[0];
+                v.container = c.get(0);
                 setDictTypes(v, TypeGraph.ctorFieldType(ci, 0));
                 return v;
             }
             case TypeTable.BUILTIN_ARRAY -> {
-                if (!(x instanceof Custom c) || c.fields.length != 4) {
+                if (!(x instanceof Custom c) || c.arity() != 4) {
                     return v;
                 }
                 v.form = Form.ARRAY;
@@ -183,15 +183,15 @@ public final class Walker {
         if (!(x instanceof Custom c)) {
             return v;
         }
-        int ci = TypeGraph.findCtor(type, c.tag);
-        if (ci < 0 || TypeGraph.ctorFieldCount(ci) != c.fields.length) {
+        int ci = TypeGraph.findCtor(type, c.tag());
+        if (ci < 0 || TypeGraph.ctorFieldCount(ci) != c.arity()) {
             return v;
         }
         v.form = Form.CTOR;
         v.ctorName = TypeGraph.ctorName(ci);
         v.obj = c;
         v.ctor = ci;
-        v.count = c.fields.length;
+        v.count = c.arity();
         return v;
     }
 
@@ -245,7 +245,7 @@ public final class Walker {
                         return v;
                     }
                     v.obj = r;
-                    v.count = Math.min(r.fields.length, t.recordFieldCount(type));
+                    v.count = Math.min(r.arity(), t.recordFieldCount(type));
                     return v;
                 }
                 case TypeTable.KIND_CUSTOM -> {
@@ -309,10 +309,10 @@ public final class Walker {
                 int ff = t.tupleFirstField(v.slot.type());
                 Object x;
                 if (v.obj instanceof Tuple2 t2) {
-                    x = i == 0 ? t2.a : t2.b;
+                    x = i == 0 ? t2.get(0) : t2.get(1);
                 } else {
                     Tuple3 t3 = (Tuple3) v.obj;
-                    x = i == 0 ? t3.a : (i == 1 ? t3.b : t3.c);
+                    x = i == 0 ? t3.get(0) : (i == 1 ? t3.get(1) : t3.get(2));
                 }
                 return new Slot(x, TypeGraph.fieldType(ff + i));
             }
@@ -320,11 +320,11 @@ public final class Walker {
                 Record r = (Record) v.obj;
                 int slot = t.recordSlotInNameOrder(v.slot.type(), i);
                 int ff = t.recordFirstField(v.slot.type());
-                return new Slot(r.fields[slot], TypeGraph.fieldType(ff + slot));
+                return new Slot(r.get(slot), TypeGraph.fieldType(ff + slot));
             }
             case CTOR -> {
                 Custom c = (Custom) v.obj;
-                return new Slot(c.fields[i], TypeGraph.ctorFieldType(v.ctor, i));
+                return new Slot(c.get(i), TypeGraph.ctorFieldType(v.ctor, i));
             }
             default -> {
                 return new Slot(null, TypeGraph.NO_TYPE);
@@ -347,8 +347,8 @@ public final class Walker {
     /** The elements of a LIST view, in order ({@code tg::ListCursor}). */
     public static List<Slot> listElements(View v) {
         List<Slot> out = new ArrayList<>();
-        for (Object p = v.slot.value(); p instanceof Cons c; p = c.tail) {
-            out.add(new Slot(c.head, v.elemType));
+        for (Object p = v.slot.value(); p instanceof Cons c; p = c.tail()) {
+            out.add(new Slot(c.head(), v.elemType));
         }
         return out;
     }
@@ -359,13 +359,13 @@ public final class Walker {
      */
     public static List<Slot> arrayElements(View v) {
         List<Slot> out = new ArrayList<>();
-        if (!(v.container instanceof Custom c) || c.fields.length != 4) {
+        if (!(v.container instanceof Custom c) || c.arity() != 4) {
             return out;
         }
-        Object[] tail = c.fields[3] instanceof Object[] ta ? ta : null;
+        Object[] tail = c.get(3) instanceof Object[] ta ? ta : null;
         ArrayDeque<Object[]> arrays = new ArrayDeque<>();
         ArrayDeque<int[]> index = new ArrayDeque<>(); // {position, leaf ? 1 : 0}
-        if (c.fields[2] instanceof Object[] tree) {
+        if (c.get(2) instanceof Object[] tree) {
             arrays.push(tree);
             index.push(new int[] {0, 0});
         }
@@ -382,9 +382,9 @@ public final class Walker {
                 out.add(new Slot(x, v.elemType));
                 continue;
             }
-            if (x instanceof Custom node && node.fields.length == 1 && node.fields[0] instanceof Object[] sub) {
+            if (x instanceof Custom node && node.arity() == 1 && node.get(0) instanceof Object[] sub) {
                 arrays.push(sub);
-                index.push(new int[] {0, node.tag != 0 ? 1 : 0});
+                index.push(new int[] {0, node.tag() != 0 ? 1 : 0});
             }
         }
         if (tail != null) {
@@ -405,19 +405,19 @@ public final class Walker {
         pushLeft(stack, v.container);
         while (!stack.isEmpty()) {
             Custom c = stack.pop();
-            out.add(new Slot(c.fields[1], v.keyType));
+            out.add(new Slot(c.get(1), v.keyType));
             if (withValues) {
-                out.add(new Slot(c.fields[2], v.valueType));
+                out.add(new Slot(c.get(2), v.valueType));
             }
-            pushLeft(stack, c.fields[4]);
+            pushLeft(stack, c.get(4));
         }
         return out;
     }
 
     private static void pushLeft(ArrayDeque<Custom> stack, Object node) {
-        while (node instanceof Custom c && c.fields.length == 5) {
+        while (node instanceof Custom c && c.arity() == 5) {
             stack.push(c);
-            node = c.fields[3];
+            node = c.get(3);
         }
     }
 }

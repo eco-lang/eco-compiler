@@ -3,6 +3,7 @@ package eco.kernel.eco;
 import eco.kernel.io.proc.ChildJobs;
 import eco.kernel.io.proc.ChildProcessManager;
 import eco.kernel.io.proc.SpawnSpec;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 
 /**
@@ -28,13 +29,13 @@ public final class ChildProcess {
      */
     public static Object run(Object program, Object args, Object shell, Object cwd, Object env, Object limits) {
         SpawnSpec spec = new SpawnSpec();
-        spec.decodeProgram(new Tuple2(program, args));
+        spec.decodeProgram(Shapes.tuple2(program, args));
         spec.decodeShell(shell);
         spec.decodeCwd(cwd);
         spec.decodeEnv(env);
         Tuple2 lim = (Tuple2) limits;
-        long maxBytes = (Long) lim.a;
-        long runMs = (Long) lim.b;
+        long maxBytes = lim.getLong(0);
+        long runMs = lim.getLong(1);
         return ChildJobs.run(spec, maxBytes, runMs);
     }
 }

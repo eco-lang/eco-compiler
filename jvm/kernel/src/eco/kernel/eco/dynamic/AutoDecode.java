@@ -11,6 +11,7 @@ import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Structural;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
@@ -183,15 +184,15 @@ public final class AutoDecode {
     // --- Results and errors (Json.Decode's, as elm/json's kernel builds them) ---------------------------
 
     private static Object ok(Object v) {
-        return new Custom(0, new Object[] {v});
+        return Shapes.custom(0, v);
     }
 
     private static Object err(Object e) {
-        return new Custom(1, new Object[] {e});
+        return Shapes.custom(1, e);
     }
 
     private static Object failureError(String message, Object value) {
-        return new Custom(3, new Object[] {Rt.fromJavaString(message), value});
+        return Shapes.custom(3, Rt.fromJavaString(message), value);
     }
 
     // --- The decoder (JsonExports.cpp:1296-1666) -----------------------------------------------------
@@ -238,8 +239,8 @@ public final class AutoDecode {
     public static Object decodeAuto(int typeId, Object value) {
         // A view of the type itself: its value, at once (plans/json-value-native-representation.md step 5.6).
         if (JsonValue.classify(value) == JsonValue.Kind.VIEW
-                && (int) (long) (Long) ((Custom) value).fields[0] == typeId) {
-            return ok(((Custom) value).fields[1]);
+                && (int) ((Custom) value).getLong(0) == typeId) {
+            return ok(((Custom) value).get(1));
         }
         String part = JsonMapping.unencodablePart(typeId);
         if (!part.isEmpty()) {
@@ -264,9 +265,9 @@ public final class AutoDecode {
         for (int i = ad.path.size() - 1; i >= 0; i--) {
             Step st = ad.path.get(i);
             if (st.field()) {
-                e = new Custom(0, new Object[] {Rt.fromJavaString(st.name()), e});
+                e = Shapes.custom(0, Rt.fromJavaString(st.name()), e);
             } else {
-                e = new Custom(1, new Object[] {Long.valueOf(st.index()), e});
+                e = Shapes.custom(1, Long.valueOf(st.index()), e);
             }
         }
         return err(e);
@@ -359,14 +360,14 @@ public final class AutoDecode {
             case LIST -> {
                 Object l = Empty.INSTANCE;
                 for (int i = xs.length - 1; i >= 0; i--) {
-                    l = new Cons(xs[i], l);
+                    l = Shapes.cons(xs[i], l);
                 }
                 built = l;
             }
             case ARRAY -> built = ElmArrays.fromElements(xs);
-            case TUPLE -> built = xs.length == 2 ? new Tuple2(xs[0], xs[1]) : new Tuple3(xs[0], xs[1], xs[2]);
-            case RECORD -> built = f.fields.length == 0 ? Empty.INSTANCE : new Record(f.fields);
-            case CTOR, JUST -> built = new Custom(f.tag, xs);
+            case TUPLE -> built = xs.length == 2 ? Shapes.tuple2(xs[0], xs[1]) : Shapes.tuple3(xs[0], xs[1], xs[2]);
+            case RECORD -> built = Shapes.record(f.fields); // the field array itself; none gives Empty
+            case CTOR, JUST -> built = Shapes.custom(f.tag, xs);
             case DICT, SET -> built = dictOrSet(f, xs);
             default -> throw new IllegalStateException();
         }
@@ -402,7 +403,7 @@ public final class AutoDecode {
             return dict;
         }
         int setCtor = TypeGraph.ctorAt(f.type, 0);
-        return new Custom(setCtor >= 0 ? TypeGraph.table().ctorTag(setCtor) : 0, new Object[] {dict});
+        return Shapes.custom(setCtor >= 0 ? TypeGraph.table().ctorTag(setCtor) : 0, dict);
     }
 
     /** elm/core's {@code RBEmpty_elm_builtin}: the null-cons constant of declaration index 1 (HEAP_044). */
@@ -438,8 +439,8 @@ public final class AutoDecode {
         int mid = lo + (hi - lo) / 2;
         Object left = build(kv, lo, mid, depth + 1, redDepth);
         Object right = build(kv, mid + 1, hi, depth + 1, redDepth);
-        return new Custom(CTOR_DICT_NODE, new Object[] {depth == redDepth ? RED : BLACK, kv.get(2 * mid),
-            kv.get(2 * mid + 1), left, right});
+        return Shapes.custom(CTOR_DICT_NODE, depth == redDepth ? RED : BLACK, kv.get(2 * mid),
+            kv.get(2 * mid + 1), left, right);
     }
 
     // --- Decoding by type ------------------------------------------------------------------------------

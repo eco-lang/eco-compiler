@@ -8,6 +8,7 @@ import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Record;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 
 /**
  * The elm/regex kernel ({@code Elm_Kernel_Regex_*}; elm-kernel-cpp/src/regex/RegexExports.cpp). The
@@ -35,7 +36,7 @@ public final class Regex {
 
     /** {@code regexValue} (RegexExports.cpp:143-152). */
     private static Object regexValue(long id, boolean caseInsensitive, boolean multiline) {
-        return Rt.custom(CTOR_REGEX, new Object[] {
+        return Shapes.custom(CTOR_REGEX, new Object[] {
             Long.valueOf(id), Long.valueOf(caseInsensitive ? 1 : 0), Long.valueOf(multiline ? 1 : 0)});
     }
 
@@ -44,10 +45,10 @@ public final class Regex {
      * or null when it is not a Custom with tag {@code CTOR_REGEX} or its id is not in the table.
      */
     private static Program getCompiledRegex(Object regex) {
-        if (!(regex instanceof Custom c) || c.tag != CTOR_REGEX) {
+        if (!(regex instanceof Custom c) || c.tag() != CTOR_REGEX) {
             return null;
         }
-        return Engine.lookup(((Long) c.fields[0]).longValue());
+        return Engine.lookup(c.getLong(0));
     }
 
     /**
@@ -87,15 +88,15 @@ public final class Regex {
         if (!(options instanceof Record opts)) {
             return Empty.INSTANCE;
         }
-        boolean caseInsensitive = opts.fields[0] == Boolean.TRUE;
-        boolean multiline = opts.fields[1] == Boolean.TRUE;
+        boolean caseInsensitive = opts.get(0) == Boolean.TRUE;
+        boolean multiline = opts.get(1) == Boolean.TRUE;
         long id;
         try {
             id = Engine.internRegex(Rt.str(pattern), caseInsensitive, multiline);
         } catch (Engine.RegexError e) {
             return Empty.INSTANCE;
         }
-        return Rt.custom(0, new Object[] {regexValue(id, caseInsensitive, multiline)});
+        return Shapes.custom(0, new Object[] {regexValue(id, caseInsensitive, multiline)});
     }
 
     /**
@@ -125,20 +126,20 @@ public final class Regex {
         for (int i = it.groupCount(); i >= 1; --i) {
             int s = it.groupStart(i);
             Object v = s >= 0
-                    ? Rt.custom(0, new Object[] {Str.out(subject.substring(s, it.groupEnd(i)))})
+                    ? Shapes.custom(0, new Object[] {Str.out(subject.substring(s, it.groupEnd(i)))})
                     : Empty.INSTANCE;
-            submatches = new Cons(v, submatches);
+            submatches = Shapes.cons(v, submatches);
         }
         int at = it.position();
         Object match = Str.out(subject.substring(at, at + it.length()));
-        return Rt.record(new Object[] {Long.valueOf(at), Long.valueOf(number), match, submatches});
+        return Shapes.record(Long.valueOf(at), Long.valueOf(number), match, submatches);
     }
 
     /** The Elm list of {@code items}, in order. */
     private static Object list(java.util.ArrayList<Object> items) {
         Object out = Empty.INSTANCE;
         for (int i = items.size() - 1; i >= 0; --i) {
-            out = new Cons(items.get(i), out);
+            out = Shapes.cons(items.get(i), out);
         }
         return out;
     }
@@ -220,11 +221,11 @@ public final class Regex {
     public static Object splitAtMost(long n, Object regex, Object str) {
         Program re = getCompiledRegex(regex);
         if (re == null) {
-            return new Cons(str, Empty.INSTANCE);
+            return Shapes.cons(str, Empty.INSTANCE);
         }
         java.lang.String subject = Rt.str(str);
         if (n == 0 || subject.isEmpty()) {
-            return new Cons(str, Empty.INSTANCE);
+            return Shapes.cons(str, Empty.INSTANCE);
         }
         java.util.ArrayList<Object> parts = new java.util.ArrayList<>();
         int lastEnd = 0;
@@ -242,7 +243,7 @@ public final class Regex {
             }
             parts.add(Str.out(subject.substring(lastEnd)));
         } catch (Engine.RegexError e) {
-            return new Cons(str, Empty.INSTANCE);
+            return Shapes.cons(str, Empty.INSTANCE);
         }
         return list(parts);
     }
