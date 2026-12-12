@@ -751,14 +751,48 @@ It is `default` with these settings changed, each added on its own
 
   - `native.optLevel` is 0: LLVM runs no IR optimization pipeline and generates
     code at its fastest level (PR 44's aim, made as a mode default).
+  - `mono.lss.enabled`, `inline.etaExpand`, `bytesFusion.enabled`,
+    `aggPromote`, `ctorInline`, `sretResults`, `psplitParams` and `sretFresh`
+    are off: the front-end passes that only make the program run faster
+    (PR 55's aim, made as mode defaults). `inline.postMono` stays on.
 
-None of them is in `hash`, so the front end compiles every module the same in
-both modes, and only the native backend's work differs.
+Of these, `mono.lss.enabled`, `inline.etaExpand` and `bytesFusion.enabled` put
+a token in `hash`, so the two modes have different cache keys; each mode has
+its own cache folder, so switching between them recompiles nothing. None of
+the passes runs while a module or a package is compiled, so package artifacts
+are the same in both modes.
 
 -}
 devDefaults : EcoConfig
 devDefaults =
-    { default | native = { defaultNative | optLevel = 0 } }
+    let
+        mono : MonoConfig
+        mono =
+            default.mono
+
+        lss : LssConfig
+        lss =
+            mono.lss
+
+        inline : InlineConfig
+        inline =
+            default.inline
+
+        bytesFusion : BytesFusionConfig
+        bytesFusion =
+            default.bytesFusion
+    in
+    { default
+        | native = { defaultNative | optLevel = 0 }
+        , mono = { mono | lss = { lss | enabled = False } }
+        , inline = { inline | etaExpand = False }
+        , bytesFusion = { bytesFusion | enabled = False }
+        , aggPromote = False
+        , ctorInline = False
+        , sretResults = False
+        , psplitParams = False
+        , sretFresh = False
+    }
 
 
 {-| The `repr` settings of `default`: every representation pass on, and the

@@ -99,7 +99,7 @@ Flag syntax, from `compiler/src/Terminal/Terminal/Chomp.elm:404-442`: a value fl
 | `--split-codegen` | int >= 0; 0 | `native.splitCodegen`: partitions native output is lowered in, in parallel. `0` chooses, `1` splits nothing | compiler/src/Builder/Eco/Config.elm |
 | `--parallel-opt` | `none\|dev\|cgu`; cgu | `native.parallelOpt`: how a split program is optimized | compiler/src/Builder/Eco/Config.elm |
 | `--mono-engine` | `subst\|solver\|diff`; solver | `mono.engine` | compiler/src/Builder/Eco/Config.elm |
-| `--mono-lss` | on/off value; on | `mono.lss.enabled` | compiler/src/Builder/Eco/Config.elm |
+| `--mono-lss` | on/off value; off in dev mode, on with `--optimize` | `mono.lss.enabled` | compiler/src/Builder/Eco/Config.elm |
 | `--mono-lss-report` | switch | `mono.lss.report`: the LSS census on stderr | compiler/src/Builder/Eco/Config.elm |
 | `--inline-threshold` | int >= 0; 10 | The three inliner budgets `inline.{preMono,postMono,eta}Threshold` together | compiler/src/Builder/Eco/Config.elm |
 | `--inline-report` | switch | `inline.report`: the inliner census on stderr | compiler/src/Builder/Eco/Config.elm |
@@ -150,7 +150,7 @@ All reads go through `Utils.envLookupEnv`, which reads eco/system's `System.envi
 | `ECO_SPLIT_CODEGEN` | `--split-codegen` | int >= 0; 0 | `native.splitCodegen` (no-hash) |
 | `ECO_PARALLEL_OPT` | `--parallel-opt` | `none\|dev\|cgu`; cgu | `native.parallelOpt` (no-hash) |
 | `ECO_MONO_ENGINE` | `--mono-engine` | `subst\|solver\|diff`; solver | `mono.engine`; `diff` runs both engines and asserts they match |
-| `ECO_MONO_LSS` | `--mono-lss` | switch; on | `mono.lss.enabled` |
+| `ECO_MONO_LSS` | `--mono-lss` | switch; off in dev mode, on with `--optimize` | `mono.lss.enabled` |
 | `ECO_REPORT_LSS` | `--mono-lss-report` | switch; off | `mono.lss.report` (no-hash) |
 | `ECO_INLINE_THRESHOLD` | `--inline-threshold` | int >= 0; 10 | `inline.preMonoThreshold`, `inline.postMonoThreshold` and `inline.etaThreshold` together; `0` means no inlining |
 | `ECO_REPORT_INLINE` | `--inline-report` | switch; off | `inline.report` (no-hash) |
@@ -204,23 +204,23 @@ All reads go through `Utils.envLookupEnv`, which reads eco/system's `System.envi
 | `inline.hofThreshold` | int; 25 | HOF budget | compiler/src/Compiler/Config.elm:798 |
 | `inline.loopify` / `arityRaise` / `raiseAppliedShareMin` | true / false / 0 | Recursive-HOF loopification; staged-spec arity raising; the % of applied results needed to raise (0..100) | compiler/src/Compiler/Config.elm |
 | `inline.partialHof` / `preserveSets` / `pruneDead` | false / true / true | HOF-budget inlines at partial call sites; decline the partial inline that clears an LSS member (wins over `partialHof`); prune dead specs after the post-mono inliner | compiler/src/Compiler/Config.elm |
-| `inline.preMono` / `postMono` / `etaExpand` / `aliasForward` | false / true / true / true | Pass switches | compiler/src/Compiler/Config.elm:805-807,816 |
+| `inline.preMono` / `postMono` / `etaExpand` / `aliasForward` | false / true / true (false in dev mode) / true | Pass switches | compiler/src/Compiler/Config.elm:805-807,816 |
 | `inline.etaOnly` / `inline.report` | [] / false | Debug | compiler/src/Compiler/Config.elm:808-809 |
 | `inline.kernelFactsDce` / `kernelCostClasses` | true / true | Kernel-opt-11 | compiler/src/Compiler/Config.elm:810-811 |
 | `inline.kernelCost{Inline,GcLeaf,Alloc,Hof}` | 1 / 4 / 8 / 20 | Kernel call cost vector | compiler/src/Compiler/Config.elm:812-815 |
-| `bytesFusion.enabled` | bool; true | **JSON-only (no env var).** Bytes encoder/decoder fusion in MLIR codegen | compiler/src/Compiler/Config.elm:822; compiler/src/Compiler/GenerateMlir/Expr.elm:3279 |
+| `bytesFusion.enabled` | bool; true (false in dev mode) | **JSON-only (no env var).** Bytes encoder/decoder fusion in MLIR codegen | compiler/src/Compiler/Config.elm:822; compiler/src/Compiler/GenerateMlir/Expr.elm:3279 |
 | `logicalTypes.customMaxFields` | int; 8, clamped to [1,24] with a stderr warning | **JSON-only.** Maximum fields for unboxed-aggregate single-ctor custom types | compiler/src/Compiler/Config.elm:845,963 |
 | `cafMemo.{enabled,census,dedupe}` | true / false / false | CAF memoization | compiler/src/Compiler/Config.elm:828-830 |
 | `cafMemo.hoist.{enabled,minNodes,maxHoists}` | false / 3 / 8192 | CAF hoisting | compiler/src/Compiler/Config.elm:837-839 |
 | `mono.engine` | `subst\|solver\|diff`; `solver` | Engine. A missing or unknown string gives the default | compiler/src/Compiler/Config.elm |
 | `mono.diffDump` / `mono.validate` / `mono.stagingReport` | false / false / false | Diagnostics; also `ECO_REPORT_MONO_DIFF`, `ECO_VALIDATE_MONO`, `ECO_REPORT_STAGING` | compiler/src/Compiler/Config.elm |
-| `mono.lss.{enabled,maxSetSize,maxSpecsPerGlobal,report,qCensus,arrowCensus}` | true / 0 / 0 / false / false / false | LSS knobs | compiler/src/Compiler/Config.elm:919-927 |
+| `mono.lss.{enabled,maxSetSize,maxSpecsPerGlobal,report,qCensus,arrowCensus}` | true (false in dev mode) / 0 / 0 / false / false / false | LSS knobs | compiler/src/Compiler/Config.elm:919-927 |
 | `mono.lss.instanceQualMaxInstances` / `mono.lss.census` | 8 / false | Stamp config | compiler/src/Compiler/Config.elm:936-937 |
 | `mono.limits.{specTypeNodes,specBreadth}` | 400000 / 50000 | Watchdogs | compiler/src/Compiler/Config.elm:909-910 |
 | `borrow.{enabled,reify,report,validate}` | false / `"off"` (`off\|rc`) / false / false | Borrow inference | compiler/src/Compiler/Config.elm |
 | `list.{chunks,consIntrinsic,mapTemplate,report}` | true / true / false / false | Chunked lists, `eco.construct.list` for `::`, the `eco.list.map` template (inert unless `chunks`), the combinator census | compiler/src/Compiler/Config.elm |
 | `cse.{enabled,report,minCost,maxPerDef,hashMerge}` | false / false / 5 / 64 / true | Mono-level CSE; `hashMerge` is the hash-only mode | compiler/src/Compiler/Config.elm |
-| `aggPromote`, `ctorInline`, `sretResults`, `psplitParams`, `sretFresh`, `sretTailFuncs`, `stringLengthOp`, `appendSplit`, `stringOrderIntrinsic`, `valueEq`, `hashIntrinsic`, `hashedSpine`, `kernelGcLeaf`, `callPurityAttrs` | bool; all true | Top-level code-generator rewrites (`Compiler.Config.EcoConfig` documents each) | compiler/src/Compiler/Config.elm |
+| `aggPromote`, `ctorInline`, `sretResults`, `psplitParams`, `sretFresh`, `sretTailFuncs`, `stringLengthOp`, `appendSplit`, `stringOrderIntrinsic`, `valueEq`, `hashIntrinsic`, `hashedSpine`, `kernelGcLeaf`, `callPurityAttrs` | bool; all true (in dev mode `aggPromote`, `ctorInline`, `sretResults`, `psplitParams` and `sretFresh` are false) | Top-level code-generator rewrites (`Compiler.Config.EcoConfig` documents each) | compiler/src/Compiler/Config.elm |
 | `hashedCensus`, `constThunksReport` | false / false | Censuses on stderr | compiler/src/Compiler/Config.elm |
 | `constThunks` | 0..2; 2 | Constant-thunk folding level | compiler/src/Compiler/Config.elm |
 | `gc.{preLink,report}` | true / false | The pre-link collection and its report line | compiler/src/Compiler/Config.elm |

@@ -199,7 +199,7 @@ subset =
       , examples = [ "subst", "solver", "diff" ]
       , parse = Config.monoEngineFromString >> Maybe.map (\e cfg -> updateMono (\m -> { m | engine = e }) cfg)
       }
-    , boolSetting (valueFlag "mono-lss" "on-or-off" "Lambda-set specialization, on (default) or off.") "ECO_MONO_LSS" "mono.lss.enabled" (\b -> updateLss (\lss -> { lss | enabled = b }))
+    , boolSetting (valueFlag "mono-lss" "on-or-off" "Lambda-set specialization, on or off (default off in dev mode, on with --optimize).") "ECO_MONO_LSS" "mono.lss.enabled" (\b -> updateLss (\lss -> { lss | enabled = b }))
     , boolSetting (switchFlag "mono-lss-report" "Print a lambda-set specialization census on stderr.") "ECO_REPORT_LSS" "mono.lss.report" (\b -> updateLss (\lss -> { lss | report = b }))
     , intSetting (valueFlag "inline-threshold" "budget" "The size budget of the inliners and of eta expansion, 0 or more (default 10).")
         "ECO_INLINE_THRESHOLD"

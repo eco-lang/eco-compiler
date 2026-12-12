@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-12
-remaining: "Phases 1 and 2 done 2026-12-12 (committed). Phase 3 (dev-mode coverage, then PRs one at a time): PR 43 cherry-picked and PR 44 done as devDefaults optLevel 0 (2026-12-12, PR 44 part uncommitted, tested outside the gate); dev-mode E2E coverage, PRs 55, 47, 45 not started."
+remaining: "Phases 1 and 2 done 2026-12-12 (committed). Phase 3 (dev-mode coverage, then PRs one at a time): PR 43 cherry-picked and PR 44 done as devDefaults optLevel 0 (2026-12-12, PR 44 part uncommitted, tested outside the gate); PR 47 cherry-picked, measured and reverted (2026-12-12); PR 55 done as devDefaults (2026-12-12, uncommitted, tested outside the gate); dev-mode E2E coverage, PR 45 not started."
 ---
 
 # Dev mode and optimized mode for native builds
@@ -120,7 +120,7 @@ build behaves differently, and every program compiles to the same MLIR as before
    - **Why.** `Config.hash` (`Compiler/Config.elm`) is stored in `d.dat` as `configHash`. When a build's
      hash differs from the stored one, `Details` regenerates `d.dat` with no local module records, so
      every module of the project is recompiled. If dev mode changes any hashed setting (PR 55 switches
-     off pre-mono inlining and eta-expansion, which are hashed), one shared folder would make every
+     off LSS, eta-expansion and bytes fusion, which are hashed), one shared folder would make every
      switch between the modes a full local recompile.
    - **Layout.** Optimized mode keeps today's folder, `eco-stuff/<version>[/<builddir>]/`, so the
      standard builds of phase 2 and the scripts that read or wipe `eco-stuff` see no change. Dev mode
@@ -295,17 +295,58 @@ or nightly is decided with the cost measured; changes to `.github/workflows` are
 Suggested order: PRs 44 and 43 (LLVM level and `-O0` splitting), then 55 (front end), then 47 (MLIR
 passes). PR 45 is decided separately after its binary-speed measurement.
 
-### PR 55: skip optimisation-only MonoOpt passes in dev builds
+### PR 55: skip optimisation-only front-end passes in dev mode (done ourselves, not by applying the PR)
 
 Turns off LSS, eta-expansion, bytes fusion, aggregate promotion, constructor inlining and the
 sret/psplit/sretFresh ABI rewrites when not `--optimize`. Reported: warm dev rebuild 58 s → 34 s.
 
-- Fits phase 3 directly.
-- Its dev defaults apply only when no `eco-config.json` exists; restructure as `devDefaults`.
-- Check that each switch is safe to turn off: the author found that turning off `inline.postMono` broke
-  `Regex.replace` callbacks. That is a latent correctness bug that `postMono` hides, and it should be
-  reproduced and fixed whatever happens to this PR.
-- Check `Config.hash` covers each switch.
+**Decision (2026-12-12): do not apply it; make the equivalent change in `Config.devDefaults`.** It
+does not apply (3 of its 5 hunks fail on phase 1's `load modeDefaults`), its `desiredMode == Prod` no
+longer compiles, and its `loadForMode` applies the dev settings only when no `eco-config.json`
+exists, so a project with a file would silently build dev mode with optimized settings. Phase 1's
+mode-defaults layer already does the job. The equivalent:
+
+1. `Config.devDefaults` also sets `mono.lss.enabled`, `inline.etaExpand`, `bytesFusion.enabled`,
+   `aggPromote`, `ctorInline`, `sretResults`, `psplitParams` and `sretFresh` to `False`.
+   `inline.postMono` stays on (see below). A value from `eco-config.json`, or for LSS from
+   `ECO_MONO_LSS` / `--mono-lss`, still wins in either mode; the other seven are file-only settings.
+2. Checks made before the change:
+   - **Cache key.** `lss`, `eta` and `bf` are in `Config.hash`, so the two modes' keys now differ;
+     each mode has its own cache folder (phase 1, item 4), so switching modes recompiles nothing. The
+     other five gate MLIR generation, which reruns on every build, and need no token.
+   - **Packages.** None of the eight runs while a module or a package is compiled: eta-expansion
+     runs in the whole-program `Steps.preMono`, LSS in monomorphization, the rest in MLIR generation.
+     Package artifacts stay the same in both modes.
+   - **Invariants.** LSS_005: LSS off changes only specialization, never behaviour. BFOPS_018: fusion
+     is purely an optimisation. No invariant requires aggregate promotion, constructor inlining or the
+     ABI rewrites; whether the code is right with them off is a test question (item 4).
+3. Tests in `ConfigModeDefaultsTest` (the switches' dev and optimized values; dev differs from
+   optimized only in these settings; the hashes differ; a file's value wins in either mode); the
+   `--mono-lss` help string, `docs/options.md` and `Config.devDefaults`' doc comment name the dev
+   default.
+4. Measured outside the gate with a candidate `eco`: `examples/benchmarks` in dev mode passes every
+   workload (none of these switches had been tested off before), a dev self-build compiles itself to
+   the same MLIR, and the timings go into `local-dev/bench-dev-history/` with a row in its change
+   table.
+5. The commit credits the PR's author; the PR is closed with a pointer to it.
+
+Results (2026-12-12, uncommitted; outside the gate):
+- Unit tests: 108/108 in the five config and mode test files.
+- `examples/benchmarks` in dev mode passes all 229 workloads, unsplit and split 8; its dev MLIR has
+  3 `sret` mentions against 69 optimized, and no `psplit` against 2.
+- The compiler built in dev mode (all eight passes off, `-O0`) compiles itself with `--optimize` to
+  MLIR identical to the optimized compiler's.
+- The optimized compiler building the compiler in dev mode (`eco make`, front end and in-process
+  lowering, one run each): 74.8 s with PR 44 alone, 57.8 s with this change.
+- Dev history (`local-dev/bench-dev-history/`), `o0-pr44` → `pr55-fe-off`: dev self-build median
+  136.1 → 118.7 s (−12.8 %: monomorphization 53.9 → 28.5 s, but parse/check/build 45 → 57.5 s, since
+  the dev-built compiler itself now runs without these optimizations); the compiler's dev MLIR
+  15.4 → 13.4 MB, its lowering 9.54 → 8.69 s; the suite runs 17.7 % slower (geomean), worst
+  `bytes-frame` ×17 and `bytes-frame-prefixed` ×12 (bytes fusion off), then string and array callback
+  workloads ×2.7–3.5.
+
+Separately: the author found that turning off `inline.postMono` broke `Regex.replace` callbacks. That
+is a latent correctness bug that `postMono` hides; reproduce and fix it whatever dev mode does.
 
 ### PR 44: dev mode runs the backend at `-O0` (done ourselves, not by applying the PR)
 
@@ -349,6 +390,16 @@ outside the gate, with a candidate `eco` built from the tree:
 - Not yet run: the dev-mode E2E pass (nothing in the gate builds at `-O0`).
 
 ### PR 47: skip optimisation-only MLIR and LLVM passes at `-O0`
+
+**Cherry-picked, measured and reverted 2026-12-12: little gain on our tree.** The PR's backend hunks keyed
+off `job.optLevel == None`, which the JIT (all E2E tests) and `eco-boot --emit=llvm` also use after
+the full MLIR pipeline; the fix (uncommitted) carries `EcoBackendJob::fastLower`, set from the same
+`optLevel == 0` as `EcoPipelineOptions::fastLower`. With it: test binary 3440/3440; Bench at `-O0`
+229/229 unsplit and split 8; the `-O0` compiler self-compiles to identical MLIR. Lowering the
+compiler at `-O0`: 9.27 s against 9.40 s with PR 43 alone (MLIR pipeline 2.41 s against 2.94 s;
+translate, RS4GC and emit unchanged), while the `-O0` compiler's self-compile went 136 s → 142 s
+(no capacity hoisting or GC-free stamps). The PR's reported 8.25 → 2.80 s translation saving does
+not reproduce: those passes cost about 0.5 s here. Reverted: about 0.1 s of lowering wall is not worth `-O0` code about 5 % slower plus a pipeline mode only `-O0` AOT builds use; revisit only if the skipped passes become expensive. (If it is ever re-applied, carry the `EcoBackendJob::fastLower` fix with it.)
 
 Adds `EcoPipelineOptions::fastLower` (set when `optLevel == 0`) and skips compare-case rewrite, uncons
 fusion, list template, the early GC-free census, fold-project and MLIR CSE, list cursor, capacity-hoist

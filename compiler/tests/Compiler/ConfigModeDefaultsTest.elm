@@ -10,8 +10,7 @@ Without these tests, a dev-mode default could be lost whenever a project has an
 `eco-config.json` (if omitted keys came from `Config.default` again), or
 override the file's own settings (if dev mode were applied after decoding).
 
-`Config.devDefaults` differs from `Config.default` only in `native.optLevel`, so
-the layering tests use a test-only base, `testBase`, that differs from
+The layering tests use a test-only base, `testBase`, that differs from
 `Config.default` in a top-level switch, a nested block, a doubly nested block,
 the engine, `borrow.reify` and `native.optLevel`. The fixtures are short JSON
 documents written inline.
@@ -25,9 +24,12 @@ What the tests establish:
   - `Config.decoder` is `decoderWith Config.default`.
   - An environment or command-line setting applied to `testBase` changes that
     setting alone.
-  - Dev mode's defaults are `Config.default` with `native.optLevel` 0, and the
-    cache key is the same in both modes. An `optLevel` from the file, the
-    environment or the command line wins over either mode's default.
+  - Dev mode's defaults are `Config.default` with `native.optLevel` 0 and the
+    optimization-only front-end passes off (LSS, eta-expansion, bytes fusion,
+    aggregate promotion, constructor inlining, sret/psplit/sretFresh), and
+    nothing else; `inline.postMono` stays on. The cache key differs between the
+    modes. A value from the file, the environment or the command line wins over
+    either mode's default.
 
 -}
 
@@ -157,12 +159,44 @@ suite =
                 \_ ->
                     ( Config.devDefaults.native.optLevel, Config.default.native.optLevel )
                         |> Expect.equal ( 0, 2 )
-            , test "dev mode differs from optimized mode only in native.optLevel" <|
+            , test "dev mode turns the optimization-only front-end passes off, optimized mode on" <|
                 \_ ->
-                    withOptLevel Config.default.native.optLevel Config.devDefaults
+                    ( frontEndSwitches Config.devDefaults, frontEndSwitches Config.default )
+                        |> Expect.equal ( List.repeat 8 False, List.repeat 8 True )
+            , test "dev mode keeps the post-mono inliner on" <|
+                \_ -> Config.devDefaults.inline.postMono |> Expect.equal Config.default.inline.postMono
+            , test "dev mode differs from optimized mode only in these settings" <|
+                \_ ->
+                    Config.devDefaults
+                        |> withOptLevel Config.default.native.optLevel
+                        |> withFrontEndSwitches True
                         |> Expect.equal Config.default
-            , test "the cache key is the same in both modes" <|
-                \_ -> Config.hash Config.devDefaults |> Expect.equal (Config.hash Config.default)
+            , test "the cache keys of the two modes differ" <|
+                \_ -> Config.hash Config.devDefaults |> Expect.notEqual (Config.hash Config.default)
+            , test "a file's switches win in dev mode" <|
+                \_ ->
+                    decodeWith Config.devDefaults
+                        """{ "mono": { "lss": { "enabled": true } }, "inline": { "etaExpand": true }, "bytesFusion": { "enabled": true }, "aggPromote": true, "ctorInline": true, "sretResults": true, "psplitParams": true, "sretFresh": true }"""
+                        |> Result.map frontEndSwitches
+                        |> Expect.equal (Ok (List.repeat 8 True))
+            , test "a file's switches win in optimized mode" <|
+                \_ ->
+                    decodeWith Config.default
+                        """{ "mono": { "lss": { "enabled": false } }, "inline": { "etaExpand": false }, "bytesFusion": { "enabled": false }, "aggPromote": false, "ctorInline": false, "sretResults": false, "psplitParams": false, "sretFresh": false }"""
+                        |> Result.map frontEndSwitches
+                        |> Expect.equal (Ok (List.repeat 8 False))
+            , test "a file that sets other keys keeps dev mode's switches" <|
+                \_ ->
+                    decodeWith Config.devDefaults """{ "mono": { "lss": { "maxSetSize": 5 } }, "inline": { "postMonoThreshold": 3 }, "bytesFusion": {} }"""
+                        |> Result.map frontEndSwitches
+                        |> Expect.equal (Ok (List.repeat 8 False))
+            , test "ECO_MONO_LSS or --mono-lss wins in either mode" <|
+                \_ ->
+                    [ applySetting "ECO_MONO_LSS" "on" Config.devDefaults
+                    , applySetting "ECO_MONO_LSS" "off" Config.default
+                    ]
+                        |> List.map (Maybe.map (.mono >> .lss >> .enabled))
+                        |> Expect.equal [ Just True, Just False ]
             , test "without eco-config.json settings, dev mode keeps -O0" <|
                 \_ ->
                     decodeWith Config.devDefaults """{ "native": { "splitCodegen": 4 } }"""
@@ -196,6 +230,49 @@ withOptLevel level cfg =
             cfg.native
     in
     { cfg | native = { native | optLevel = level } }
+
+
+{-| The eight optimization-only front-end switches dev mode turns off, in a
+fixed order.
+-}
+frontEndSwitches : Config.EcoConfig -> List Bool
+frontEndSwitches cfg =
+    [ cfg.mono.lss.enabled
+    , cfg.inline.etaExpand
+    , cfg.bytesFusion.enabled
+    , cfg.aggPromote
+    , cfg.ctorInline
+    , cfg.sretResults
+    , cfg.psplitParams
+    , cfg.sretFresh
+    ]
+
+
+withFrontEndSwitches : Bool -> Config.EcoConfig -> Config.EcoConfig
+withFrontEndSwitches on cfg =
+    let
+        mono =
+            cfg.mono
+
+        lss =
+            mono.lss
+
+        inline =
+            cfg.inline
+
+        bytesFusion =
+            cfg.bytesFusion
+    in
+    { cfg
+        | mono = { mono | lss = { lss | enabled = on } }
+        , inline = { inline | etaExpand = on }
+        , bytesFusion = { bytesFusion | enabled = on }
+        , aggPromote = on
+        , ctorInline = on
+        , sretResults = on
+        , psplitParams = on
+        , sretFresh = on
+    }
 
 
 boolJson : Bool -> String
