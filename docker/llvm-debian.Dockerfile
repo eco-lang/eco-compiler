@@ -4,6 +4,10 @@
 # and MAX share one LLVM/MLIR. Modular's own patches on top of that commit
 # (mostly AMDGPU/NVPTX codegen and lldb) are not applied.
 #
+# lld is built too, so /opt/llvm-mlir/bin/ld.lld matches the LLVM that emits eco's
+# objects, for native links that look there first. The system clang's
+# -fuse-ld=lld still resolves to Debian's /usr/bin/ld.lld from its own directory.
+#
 # Consumed by docker/eco-dev.Dockerfile, which copies /opt/llvm-mlir out of
 # it. The final stage holds nothing else, so the image is just the install
 # tree; /opt/llvm-mlir/ECO_LLVM_COMMIT records the commit for eco's CMake
@@ -48,7 +52,7 @@ RUN git init -q llvm-project \
 
 WORKDIR /src/llvm-project
 RUN cmake -S llvm -B build -G Ninja \
-      -DLLVM_ENABLE_PROJECTS="mlir" \
+      -DLLVM_ENABLE_PROJECTS="mlir;lld" \
       -DLLVM_ENABLE_RUNTIMES="libunwind" \
       -DLLVM_TARGETS_TO_BUILD="Native;NVPTX;AMDGPU" \
       -DLLVM_ENABLE_ASSERTIONS=ON \
