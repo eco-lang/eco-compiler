@@ -290,7 +290,7 @@ runHelpWithScope root paths style stats noCache debug optimize withSourceMaps ma
 -}
 loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> Task Exit.Make ()
 loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode =
-    EcoConfigLoader.load configSource root
+    EcoConfigLoader.loadForMode (desiredMode == Prod) configSource root
         |> Task.andThen
             (\ecoConfig ->
                 FEStats.withPhase stats

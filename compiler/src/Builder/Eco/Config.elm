@@ -1,5 +1,5 @@
 module Builder.Eco.Config exposing
-    ( load, Source
+    ( load, loadForMode, Source
     , Setting, CliFlag, subset, diagnostics, retired
     )
 
@@ -26,7 +26,7 @@ warning naming what replaced it. Words are matched after trimming whitespace and
 ignoring case, and numbers after trimming. A switch is on for `1`, `true`, `yes`
 or `on`, and off for `0`, `false`, `no` or `off`.
 
-@docs load, Source
+@docs load, loadForMode, Source
 @docs Setting, CliFlag, subset, diagnostics, retired
 
 -}
@@ -55,18 +55,63 @@ each. The environment's warnings are those the module docstring describes.
 
 -}
 load : Source -> FilePath -> Task Exit.Make EcoConfig
-load source root =
-    loadBase source.configPath root
+load =
+    loadForMode True
+
+
+{-| Like `load`, but disables optimization-only frontend passes (LSS,
+eta-expansion, bytes fusion, aggregate promotion, constructor inlining, and
+sret/psplit ABI rewrites) when `isOptimize` is `False` (dev/debug builds) and
+no `eco-config.json` is present. `--optimize` builds keep full `Config.default`,
+and explicit `ECO_*` / CLI overrides still take precedence.
+-}
+loadForMode : Bool -> Source -> FilePath -> Task Exit.Make EcoConfig
+loadForMode isOptimize source root =
+    let
+        fallback : EcoConfig
+        fallback =
+            if isOptimize then
+                Config.default
+
+            else
+                let
+                    defaultCfg =
+                        Config.default
+
+                    m =
+                        defaultCfg.mono
+
+                    lss =
+                        m.lss
+
+                    inl =
+                        defaultCfg.inline
+
+                    bf =
+                        defaultCfg.bytesFusion
+                in
+                { defaultCfg
+                    | mono = { m | lss = { lss | enabled = False } }
+                    , inline = { inl | etaExpand = False }
+                    , bytesFusion = { bf | enabled = False }
+                    , aggPromote = False
+                    , ctorInline = False
+                    , sretResults = False
+                    , psplitParams = False
+                    , sretFresh = False
+                }
+    in
+    loadBase fallback source.configPath root
         |> Task.andThen applyEnvOverrides
         |> Task.map (\cfg -> List.foldl (\set c -> set c) cfg source.commandLine)
 
 
 {-| Returns the configuration read from the file `load` describes, or
-`Config.default` when the default file does not exist, before any environment
+`fallback` when the default file does not exist, before any environment
 override.
 -}
-loadBase : Maybe FilePath -> FilePath -> Task Exit.Make EcoConfig
-loadBase maybeExplicit root =
+loadBase : EcoConfig -> Maybe FilePath -> FilePath -> Task Exit.Make EcoConfig
+loadBase fallback maybeExplicit root =
     let
         path : FilePath
         path =
@@ -81,7 +126,7 @@ loadBase maybeExplicit root =
                             Task.throw (Exit.MakeConfigNotFound explicitPath)
 
                         Nothing ->
-                            Task.succeed Config.default
+                            Task.succeed fallback
 
                 else
                     (File.readUtf8OrError path |> Task.mapError Exit.MakeFileIO)
