@@ -9,7 +9,9 @@
 #   // MAP: <line>     the --emit-map symbol map must contain exactly this line (fields separated
 #                      by tabs).
 # Every program is lowered twice and the two jars must be byte-identical; it runs with
-# -Xverify:all.
+# -Xverify:all. Lowering takes the kernel twin table of the runtime jar (eco-jvmc --kernel-twins,
+# design_docs/jvm-backend/kernel-twins.md); each program is also lowered and run without twins
+# (--kernel-twins none), and must give the same output and exit status.
 #
 # Usage: run-lowering-tests.sh --eco-jvmc PATH --java PATH --runtime-jar PATH --out DIR [NAME...]
 set -u
@@ -55,9 +57,9 @@ for name in "${names[@]}"; do
             done < <(sed -n 's|^// ERROR: ||p' "$src")
         fi
     else
-        if ! "$ecojvmc" "$src" -o "$jar" --emit-map "$out/$name.map" > "$err" 2>&1; then
+        if ! "$ecojvmc" "$src" -o "$jar" --kernel-twins "$rtjar" --emit-map "$out/$name.map" > "$err" 2>&1; then
             ok=0; why="lowering failed: $(head -1 "$err")"
-        elif ! "$ecojvmc" "$src" -o "$jar.again" > /dev/null 2>&1 || ! cmp -s "$jar" "$jar.again"; then
+        elif ! "$ecojvmc" "$src" -o "$jar.again" --kernel-twins "$rtjar" > /dev/null 2>&1 || ! cmp -s "$jar" "$jar.again"; then
             ok=0; why="lowering is not deterministic (two runs gave different jars)"
         else
             while IFS= read -r want; do
@@ -74,6 +76,16 @@ for name in "${names[@]}"; do
             fi
             if ! sed -n 's|^// CHECK: ||p' "$src" | diff -u - "$res" > "$out/$name.diff"; then
                 ok=0; why="${why:+$why; }output differs (see $out/$name.diff)"
+            fi
+            # Without kernel twins: the same output and exit status.
+            if ! "$ecojvmc" "$src" -o "$jar.notwins" --kernel-twins none > /dev/null 2>&1; then
+                ok=0; why="${why:+$why; }lowering without kernel twins failed"
+            else
+                "$java" -Xverify:all -cp "$rtjar:$jar.notwins" eco.program.Main > "$res.notwins" 2>&1
+                rc2=$?
+                if [ "$rc2" != "$rc" ] || ! cmp -s "$res" "$res.notwins"; then
+                    ok=0; why="${why:+$why; }output without kernel twins differs (see $res.notwins)"
+                fi
             fi
         fi
     fi

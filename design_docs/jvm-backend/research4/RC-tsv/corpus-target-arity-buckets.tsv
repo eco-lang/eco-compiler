@@ -1,0 +1,14 @@
+bucket	distinct_targets
+full<=4	31221
+full<=8	31739
+full>20	16
+full>255	3
+rem<=4	31680
+rem<=8	31749
+rem>20	14
+rem>255	3
+targets	31764
+targets:cap	12200
+targets:global	11466
+targets:kernel	12
+targets:lambda0	8086

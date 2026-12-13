@@ -521,6 +521,8 @@ span-codegen	span_write_utf8_empty.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM
 span-codegen	span_write_utf8_multibyte.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
 jvm/lowering	caf.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	case-dispatch.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	closure-layout-stamp.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	closure-sites.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	closures.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	control.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	crash.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
@@ -531,14 +533,17 @@ jvm/lowering	hash.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none
 jvm/lowering	heap.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	joinpoints.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	kernel-binding.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	kernel-twins.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	lists-direct.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	lists.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	scalar.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	shapes-wide.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	shapes.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	wide.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	wide-stages.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/dialect	arith.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
 jvm/dialect	branch-relaxation.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	closure-sites.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
 jvm/dialect	constants.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
 jvm/dialect	control.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
 jvm/dialect	conversion-control.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
@@ -546,6 +551,7 @@ jvm/dialect	conversion-straight.mlir	D	jvm-dialect	own-runner	out	dialect-runner
 jvm/dialect	coverage.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
 jvm/dialect	eco-jvmc-input.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (jvm-dialect input), not ecoc
 jvm/dialect	emitter-errors.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	kernel-twins.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
 jvm/dialect	ldc-wide.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
 jvm/dialect	list-direct.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
 jvm/dialect	locals.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
@@ -554,6 +560,7 @@ jvm/dialect	objects.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dia
 jvm/dialect	peephole.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
 jvm/dialect	scale.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
 jvm/dialect	shapes.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
+jvm/dialect	type-table-layouts.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
 jvm/dialect	ssa-form.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
 jvm/dialect	stackify.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
 jvm/dialect	verifier-negative.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc

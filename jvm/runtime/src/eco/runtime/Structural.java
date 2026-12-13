@@ -84,8 +84,7 @@ public final class Structural {
             case Custom c -> 7;
             case Record r -> 8;
             case Closure c -> 11;
-            case Object[] a -> 15;
-            default -> 31;
+            default -> JsArrays.isArray(v) ? 15 : 31;
         };
     }
 
@@ -124,6 +123,41 @@ public final class Structural {
             if (!shallowEqual(x, y, work)) {
                 return false;
             }
+        }
+        return true;
+    }
+
+    /**
+     * Two JsArrays (JsArrays): equal lengths (any two zero-length arrays are the empty array, whatever their
+     * class), then element by element: raw for two primitive arrays of one kind, else through the work list
+     * (boxed elements, or a boxed view where the classes differ, which no well-typed program compares).
+     */
+    private static boolean arrayElements(Object x, Object y, ArrayDeque<Object> work) {
+        if (!JsArrays.isArray(y)) {
+            return false;
+        }
+        int n = JsArrays.length(x);
+        if (n != JsArrays.length(y)) {
+            return false;
+        }
+        if (n == 0) {
+            return true;
+        }
+        int kx = JsArrays.kind(x);
+        int ky = JsArrays.kind(y);
+        if (kx == ky && kx != Shapes.KIND_BOXED) {
+            return JsArrays.primitiveElementsEqual(x, y);
+        }
+        if (kx == Shapes.KIND_BOXED && ky == Shapes.KIND_BOXED) {
+            Object[] ax = JsArrays.objects(x);
+            Object[] ay = JsArrays.objects(y);
+            for (int i = 0; i < n; i++) {
+                push(work, ax[i], ay[i]);
+            }
+            return true;
+        }
+        for (int i = 0; i < n; i++) {
+            push(work, JsArrays.get(x, i), JsArrays.get(y, i));
         }
         return true;
     }
@@ -228,20 +262,14 @@ public final class Structural {
                 }
                 return pushSlots(rx, ry, rx.arity(), work);
             }
-            case Object[] ax -> {
-                if (!(y instanceof Object[] ay) || ax.length != ay.length) {
-                    return false;
-                }
-                for (int i = 0; i < ax.length; i++) {
-                    push(work, ax[i], ay[i]);
-                }
-                return true;
-            }
             case StructuralValue sv -> {
                 // A kernel value compared by content (StructuralValue; Bytes: Utils.cpp:610-616).
                 return sv.structEquals(y);
             }
             default -> {
+                if (JsArrays.isArray(x)) {
+                    return arrayElements(x, y, work);
+                }
                 // Closures (Tag_Closure: False, eco's divergence) and any other object.
                 return false;
             }
@@ -310,6 +338,23 @@ public final class Structural {
     }
 
     // --- Ordering ------------------------------------------------------------------------------------
+
+    /**
+     * {@link #equal} of slot {@code i} of {@code a} and slot {@code j} of {@code b}, read in their kinds: two
+     * Int, Float or Char slots compare as primitives (a Float NaN unequal, as two boxed NaNs are), with no box;
+     * anything else as {@code equal(a.get(i), b.get(j))}.
+     */
+    public static boolean equalSlots(Shape a, int i, Shape b, int j) {
+        int k = a.kind(i);
+        if (k != 0 && k == b.kind(j)) {
+            return switch (k) {
+                case 1 -> a.getLong(i) == b.getLong(j);
+                case 2 -> a.getDouble(i) == b.getDouble(j);
+                default -> a.getChar(i) == b.getChar(j);
+            };
+        }
+        return equal(a.get(i), b.get(j));
+    }
 
     /**
      * Float's total order for {@code compare} ({@code compareFloat}, Utils.hpp:89-96): NaN equals NaN

@@ -27,7 +27,7 @@ The lowering passes run in a fixed order, and each sits where one fact first bec
 
 The native drivers turn the lowered module into something that runs. An in-process JIT serves the tests and the developer tools. The AOT pipeline partitions the module in MLIR, emits objects in parallel and links them into a self-contained binary. An embedding layer exposes a compiled program as a library to C and Node hosts. One lowering pipeline sits under all of them, and they differ only in what happens after it. See [native-drivers.md](native-drivers.md).
 
-A second target reads the same dialect. The JVM backend, a standalone tool `eco-jvmc` beside this pipeline, lowers an eco-dialect module compiled under a JVM configuration profile directly to Java class files and runs it on a Java runtime and a Java port of the elm/core kernels. It shares the dialect and its verifier with the native back end and nothing after them. See [jvm-backend.md](jvm-backend.md).
+A second target reads the same dialect. The JVM backend, a standalone tool `eco-jvmc` beside this pipeline, lowers an eco-dialect module compiled under a JVM configuration profile to Java class files, through `jvm`, an MLIR dialect of JVM bytecode, and runs it on a Java runtime and a Java port of the kernels. It shares the eco dialect and its verifier with the native back end, and one header, the rule for when a two-way case becomes an `scf.if` (`Passes/EcoCaseDispatch.h`), and nothing else after them. See [jvm-backend.md](jvm-backend.md).
 
 ## The path of one module
 

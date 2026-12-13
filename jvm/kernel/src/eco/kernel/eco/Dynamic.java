@@ -7,7 +7,6 @@ import eco.kernel.eco.dynamic.Walker.Slot;
 import eco.kernel.eco.dynamic.Walker.View;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
-import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.Printer;
 import eco.runtime.Rt;
@@ -22,9 +21,10 @@ import java.util.List;
  * {@link TypeGraph} and {@link Walker}.
  *
  * <p>A {@code Dynamic} is, as natively (runtime/src/allocator/DynamicHeap.hpp), a {@link Custom} with the
- * reserved constructor tag {@link #CTOR_DYNAMIC} (0xFFFA) and two fields: the type id (a {@code Long}) and the
- * payload in its own kind (HEAP_092: on the JVM a {@code Long}, {@code Double} or {@code ElmChar} payload is a
- * raw Int, Float or Char, anything else a boxed word). Generic {@code ==} therefore compares the ids, then the
+ * reserved constructor tag {@link #CTOR_DYNAMIC} (0xFFFA) and two fields: the type id (an Int slot) and the
+ * payload in its own kind (HEAP_092): a raw Int, Float or Char payload is a slot of that kind (the runtime's
+ * {@code CustomJ2}, {@code CustomJD}, {@code CustomJC}), anything else a boxed word ({@code CustomJO}), so no
+ * primitive payload is ever boxed. Generic {@code ==} therefore compares the ids, then the
  * payloads, exactly as natively, and the value hash hashes them alike. A {@code Witness a} is a plain Custom of
  * constructor 0 holding the id, as compiled code built from {@code type Witness a = Witness Int} reads it.
  *
@@ -61,7 +61,18 @@ public final class Dynamic {
 
     /** {@code dyn::makeDynamicSlot}: a Dynamic of type {@code typeId} holding {@code payload}. */
     public static Object make(long typeId, Object payload) {
-        return Shapes.custom(CTOR_DYNAMIC, Long.valueOf(typeId & 0xFFFFFFFFL), payload);
+        return makeSlot(new Slot(payload, (int) typeId));
+    }
+
+    /** {@code dyn::makeDynamicSlot} of a slot in its kind (HEAP_092): a primitive payload stays raw. */
+    static Object makeSlot(Slot s) {
+        long id = s.type() & 0xFFFFFFFFL;
+        return switch (s.kind()) {
+            case 1 -> Shapes.customJJ(CTOR_DYNAMIC, id, s.bits());
+            case 2 -> Shapes.customJD(CTOR_DYNAMIC, id, Double.longBitsToDouble(s.bits()));
+            case 3 -> Shapes.customJC(CTOR_DYNAMIC, id, (int) s.bits());
+            default -> Shapes.customJO(CTOR_DYNAMIC, id, s.ref());
+        };
     }
 
     /** {@code dyn::isDynamic}. */
@@ -84,12 +95,12 @@ public final class Dynamic {
     /** {@code dyn::slotOf}: the payload with its type. */
     public static Slot slotOf(Object d) {
         Custom c = object(d);
-        return new Slot(c.get(1), (int) c.getLong(0));
+        return Slot.of(c, 1, (int) c.getLong(0));
     }
 
     /** {@code dyn::dynamicOfSlot}. */
     static Object ofSlot(Slot s) {
-        return make(s.type(), s.value());
+        return makeSlot(s);
     }
 
     // --- Kind codes and type descriptions (DynamicExports.cpp:42-139) -----------------------------------
@@ -250,11 +261,12 @@ public final class Dynamic {
 
     /** {@code intList}: type ids as Ints, {@code tg::kNoType} as -1. */
     private static Object intList(List<Integer> xs) {
-        List<Long> v = new ArrayList<>(xs.size());
-        for (int x : xs) {
-            v.add(Long.valueOf(x < 0 ? -1 : x));
+        Object l = Empty.INSTANCE;
+        for (int i = xs.size() - 1; i >= 0; i--) {
+            int x = xs.get(i);
+            l = Shapes.cons((long) (x < 0 ? -1 : x), l);
         }
-        return list(v);
+        return l;
     }
 
     private static Object stringList(List<String> xs) {
@@ -279,15 +291,15 @@ public final class Dynamic {
 
     /** {@code Eco_Kernel_Dynamic_from_typed_Int}: the Int raw (HEAP_092). */
     public static Object from_typed_Int(long v, long typeId) {
-        return make(typeId, Long.valueOf(v));
+        return makeSlot(Slot.raw(1, v, (int) typeId));
     }
 
     public static Object from_typed_Float(double v, long typeId) {
-        return make(typeId, Double.valueOf(v));
+        return makeSlot(Slot.raw(2, Double.doubleToRawLongBits(v), (int) typeId));
     }
 
     public static Object from_typed_Char(int v, long typeId) {
-        return make(typeId, ElmChar.of(v));
+        return makeSlot(Slot.raw(3, v, (int) typeId));
     }
 
     /** {@code Eco_Kernel_Dynamic_from}: never called by compiled code; fails as natively. */
@@ -298,7 +310,7 @@ public final class Dynamic {
 
     /** {@code Eco_Kernel_Dynamic_witnessFor_typed}: the Witness of the type {@code typeId}. */
     public static Object witnessFor_typed(Object unit, long typeId) {
-        return Shapes.custom(0, Long.valueOf(typeId & 0xFFFFFFFFL));
+        return Shapes.customJ(0, typeId & 0xFFFFFFFFL);
     }
 
     /** {@code Eco_Kernel_Dynamic_witnessFor}: never called by compiled code; fails as natively. */
@@ -312,7 +324,7 @@ public final class Dynamic {
         return object(d).getLong(0);
     }
 
-    /** {@code Eco_Kernel_Dynamic_unsafeValue}: the payload, boxed (on the JVM every payload is). */
+    /** {@code Eco_Kernel_Dynamic_unsafeValue}: the payload, boxed (the boxed root's ABI, as natively). */
     public static Object unsafeValue(Object d) {
         return object(d).get(1);
     }
@@ -375,8 +387,9 @@ public final class Dynamic {
     /** {@code Eco_Kernel_Dynamic_toString}: {@code Debug.toString} of the payload, read in its own kind. */
     public static Object toString(Object d) {
         Slot s = slotOf(d);
-        return Rt.fromJavaString(Printer.toStringTypedSlot(s.value(), Walker.kindOf(s.value()),
-                s.type() & 0xFFFFFFFFL));
+        String text = s.kind() == 0 ? Printer.toStringTypedSlot(s.ref(), 0, s.type() & 0xFFFFFFFFL)
+                : Printer.toStringTypedSlotRaw(s.kind(), s.bits(), s.type() & 0xFFFFFFFFL);
+        return Rt.fromJavaString(text);
     }
 
     /** {@code Eco_Kernel_Dynamic_typeKind}. */

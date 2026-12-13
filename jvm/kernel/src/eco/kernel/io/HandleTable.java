@@ -1,8 +1,6 @@
 package eco.kernel.io;
 
-import java.util.HashMap;
-import java.util.Map;
-import java.util.function.BiConsumer;
+import eco.runtime.LongMap;
 
 /**
  * A table from integer handles to Java objects: the JVM form of the native kernels' handle tables
@@ -14,7 +12,7 @@ import java.util.function.BiConsumer;
  * themselves must be safe for whatever threads use them.
  */
 public final class HandleTable<T> {
-    private final Map<Long, T> entries = new HashMap<>();
+    private final LongMap<T> entries = new LongMap<>();
     private final long firstId;
     private long nextId;
 
@@ -29,7 +27,7 @@ public final class HandleTable<T> {
         this.nextId = firstId;
     }
 
-    /** Adds {@code value} and returns its new id. */
+    /** Adds {@code value} (not null) and returns its new id. */
     public synchronized long add(T value) {
         long id = nextId++;
         entries.put(id, value);
@@ -56,13 +54,17 @@ public final class HandleTable<T> {
         return entries.size();
     }
 
-    /** Calls {@code f} on a snapshot of the entries (ascending id order is not guaranteed). */
-    public void forEach(BiConsumer<Long, T> f) {
-        Map<Long, T> copy;
+    /** Calls {@code f} on a snapshot of the entries, in ascending id order (ids are given increasing). */
+    public void forEach(LongMap.Entry<? super T> f) {
+        long[] ks;
+        java.util.List<T> vs;
         synchronized (this) {
-            copy = new HashMap<>(entries);
+            ks = entries.keys();
+            vs = entries.values();
         }
-        copy.forEach(f);
+        for (int i = 0; i < ks.length; i++) {
+            f.accept(ks[i], vs.get(i));
+        }
     }
 
     /** Removes every entry and restarts ids at the first id (self-tests). */

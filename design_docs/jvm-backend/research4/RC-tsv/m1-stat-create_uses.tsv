@@ -1,0 +1,16 @@
+key...	count
+call-arg	8466
+extend-callee	6493
+stored	5366
+unused	2205
+kernel-arg	1299
+extend-arg	1289
+captured	1011
+template-callback	189
+captured+extend-callee	33
+return/flow	30
+call-arg+extend-callee	25
+other:eco.project.closure+template-callback	11
+call-arg+captured	4
+extend-callee+other:eco.project.closure+template-callback	3
+call-arg+captured+extend-callee	2

@@ -3,6 +3,7 @@ package eco.kernel.io;
 import eco.kernel.elm.bytes.ElmBytes;
 import eco.kernel.platform.Task;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.io.IOException;
 import java.net.BindException;
 import java.net.ConnectException;
@@ -508,7 +509,7 @@ public final class Errno {
 
     /** {@code failSErr} (Core.cpp:99-103): a Task failing with {@code ( kind, reason )}. */
     public static Task failSErr(long kind, String reason) {
-        return Task.fail(Rt.tuple2(kind, Rt.fromJavaString(reason)));
+        return Task.fail(Shapes.tuple2JO(kind, Rt.fromJavaString(reason)));
     }
 
     /**
@@ -516,8 +517,8 @@ public final class Errno {
      * {@code ( kind, code, ( exitCode, stdout, stderr ) )}; the byte arrays are handed over.
      */
     public static Task failRun(long kind, String code, long exitCode, byte[] out, byte[] err) {
-        Object inner = Rt.tuple3(exitCode, ElmBytes.wrap(out), ElmBytes.wrap(err));
-        return Task.fail(Rt.tuple3(kind, Rt.fromJavaString(code), inner));
+        Object inner = Shapes.tuple3JOO(exitCode, ElmBytes.wrap(out), ElmBytes.wrap(err));
+        return Task.fail(Shapes.tuple3JOO(kind, Rt.fromJavaString(code), inner));
     }
 
     /**
@@ -543,7 +544,7 @@ public final class Errno {
 
     /** The eco/kernel IO error tuple {@code ( tag, path, message )} (KernelHelpers.hpp {@code taskFailIO}). */
     public static Object ioErrorTuple(long tag, String path, String message) {
-        return Rt.tuple3(tag, Rt.fromJavaString(path), Rt.fromJavaString(message));
+        return Shapes.tuple3JOO(tag, Rt.fromJavaString(path), Rt.fromJavaString(message));
     }
 
     /** {@code taskFailIO}: a Task failing with the IO error tuple. */

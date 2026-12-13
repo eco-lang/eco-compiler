@@ -1,0 +1,12 @@
+key...	count
+typed-partial	stamped-sat	120
+generic-segmentation_unknown	generic-segmentation_unknown	61
+typed-partial	generic-segmentation_unknown	32
+typed-partial	typed-sat	13
+stamped-sat	generic-segmentation_unknown	6
+typed-partial-flat	stamped-sat	5
+typed-sat	generic-segmentation_unknown	4
+generic-segmentation_unknown	typed-sat	2
+generic-generic_apply	stamped-sat	2
+typed-partial	typed-partial	2
+generic-generic_apply	generic-segmentation_unknown	2

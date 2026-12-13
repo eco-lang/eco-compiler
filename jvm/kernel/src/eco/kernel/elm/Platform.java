@@ -5,7 +5,7 @@ import eco.kernel.platform.Flags;
 import eco.kernel.platform.Ports;
 import eco.kernel.platform.Task;
 import eco.runtime.Empty;
-import eco.runtime.ElmChar;
+import eco.runtime.Shapes;
 
 /**
  * The elm/core {@code Platform} kernel ({@code Elm_Kernel_Platform_*}, sub-plan 06 step 3; C++
@@ -33,19 +33,19 @@ public final class Platform {
         return Effects.leaf(home, value);
     }
 
-    /** {@code leaf} with an Int payload (an outgoing port's, natively kept raw); boxed here (D4). */
+    /** {@code leaf} with an Int payload (an outgoing port's): kept raw in the leaf's slot, as natively. */
     public static Object leaf_Int(Object home, long value) {
-        return Effects.leaf(home, value);
+        return Shapes.customOJ(Effects.FX_LEAF, home, value);
     }
 
     /** {@code leaf} with a Float payload. */
     public static Object leaf_Float(Object home, double value) {
-        return Effects.leaf(home, value);
+        return Shapes.customOD(Effects.FX_LEAF, home, value);
     }
 
     /** {@code leaf} with a Char payload. */
     public static Object leaf_Char(Object home, int value) {
-        return Effects.leaf(home, ElmChar.of(value));
+        return Shapes.customOC(Effects.FX_LEAF, home, value);
     }
 
     /**

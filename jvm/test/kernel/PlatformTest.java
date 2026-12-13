@@ -72,7 +72,7 @@ public final class PlatformTest {
         reset();
         ElmProcess p = runTask(Scheduler.andThen(fn1(v -> Scheduler.succeed_Int(l(v) + 1)), Scheduler.succeed_Int(41)));
         t.ok("succeed |> andThen finishes", !p.isLive());
-        t.shows("succeed |> andThen value", "42", p.root().value);
+        t.shows("succeed |> andThen value", "42", p.root().value());
 
         reset();
         Object failing = Scheduler.andThen(fn1(v -> {
@@ -81,7 +81,7 @@ public final class PlatformTest {
         }), Scheduler.fail_Int(7));
         p = runTask(Scheduler.onError(fn1(e -> Scheduler.succeed_Int(l(e) * 10)), failing));
         t.eq("a Fail skips AndThen frames", List.of(), log);
-        t.shows("onError catches", "70", p.root().value);
+        t.shows("onError catches", "70", p.root().value());
 
         reset();
         p = runTask(Scheduler.onError(fn1(e -> {
@@ -89,7 +89,7 @@ public final class PlatformTest {
             return Scheduler.succeed(e);
         }), Scheduler.succeed_Float(1.5)));
         t.eq("a Succeed skips OnError frames", List.of(), log);
-        t.shows("succeed through onError", "1.5f", p.root().value);
+        t.shows("succeed through onError", "1.5f", p.root().value());
 
         reset();
         String out = DebugOutput.capture(() -> runTask(Scheduler.fail_Char('x')));
@@ -103,13 +103,13 @@ public final class PlatformTest {
             deep = Scheduler.andThen(fn1(v -> Scheduler.succeed_Int(l(v) + 1)), deep);
         }
         p = runTask(deep);
-        t.shows("1e6 nested andThen", "1000000", p.root().value);
+        t.shows("1e6 nested andThen", "1000000", p.root().value());
         reset();
         Closure.Fn1[] loop = new Closure.Fn1[1];
         loop[0] = v -> l(v) == 0 ? Scheduler.succeed(i(0))
                 : Scheduler.andThen(fn1(loop[0]), Scheduler.succeed_Int(l(v) - 1));
         p = runTask(Scheduler.andThen(fn1(loop[0]), Scheduler.succeed_Int(1_000_000)));
-        t.shows("1e6-step andThen loop", "0", p.root().value);
+        t.shows("1e6-step andThen loop", "0", p.root().value());
 
         // --- spawn and kill (ProcessKillRunnableTest) ---
         reset();

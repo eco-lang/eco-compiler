@@ -130,7 +130,7 @@ the local headers (no data descriptors), no extra fields. Same input, same bytes
 ## The lowering and `eco-jvmc` (sub-plan 05)
 
 `eco-jvmc <in.mlir> -o <out.jar> [--classes-dir d] [--main-class Name] [--emit-map f]
-[--class-path cp] [--bundle-runtime eco-runtime.jar] [--method-stats] [--emit=…]` parses an
+[--class-path cp] [--bundle-runtime eco-runtime.jar] [--kernel-twins F|none] [--method-stats] [--emit=…]` parses an
 eco-dialect module (bytecode or text) with the eco, func, arith and scf dialects (verified), lowers
 it through the pipeline below and writes a deterministic jar. Run it with
 `java -Xverify:all -cp eco-runtime.jar:out.jar eco.program.Main`. Errors are
@@ -156,14 +156,15 @@ path in every host (docs/jvm-backend.md, JVM_DRIVER_001).
 | `EcoJvmDriver.{h,cpp}` | `JarJob`, `lowerFileToJar`: parse and verify a file, lower, write the jar (manifest Main-Class, Class-Path, `Enable-Native-Access: ALL-UNNAMED`), bundle a stored runtime jar |
 | `EcoJvmNativeAPI.cpp` | `eco_jvm_lower_to_jar` (`../EcoNativeAPI.h`), the in-process driver of `eco make --output=x.jar` in the unified `eco`; finds the runtime jar (`ECO_JVM_RUNTIME_JAR`, then `eco::config::resolveFile` of `jvm/eco-runtime.jar`) |
 | `JvmConversion.{h,cpp}` | the pass `convert-eco-to-jvm` (eco module -> `jvm.class` ops, SSA form) |
-| `EcoToJvmModule.{h,cpp}` | module level of the conversion: top-level ops, the symbol map, the classes in order (program classes, kernel entry class `K`, globals class `G`, main class) |
-| `JvmSymbols.{h,cpp}` | symbol map: kernel binding, class partition, method names, wide functions, CAF fields, closure entries |
+| `EcoToJvmModule.{h,cpp}` | module level of the conversion: top-level ops, the symbol map, the closure plan, the classes in order (program classes, `Fn`, capture-layout classes, closure classes, typed PAP classes, shape classes, globals class `G`, main class) |
+| `JvmSymbols.{h,cpp}` | symbol map: kernel binding, class partition, method names, wide functions, CAF fields |
+| `EcoToJvmClosures.{h,cpp}` | the closure plan (`design_docs/jvm-backend/closures.md`): closure keys and their classes `eco/program/fn/<symbol>`, capture-layout classes `eco/program/fn/caps/Caps<RLE>`, typed PAP classes `<K>~p<k>`, the program's typed entries in `eco/program/Fn`, each closure site's form (`planSite`, `planProject`), the traces through creations and partial applications, and the classes' emission |
 | `JvmTypes.{h,cpp}` | `SsaKind` (D4), descriptors, runtime class names |
-| `EcoToJvmFunction.{h,cpp}` | one function -> one SSA-form `jvm.method`: values, control flow (`eco.case`, `scf.while`, `scf.for`, `scf.if`, `eco.joinpoint`/`eco.jump`), globals, closure entries, the `jvm.remat`/`jvm.sink` hints |
+| `EcoToJvmFunction.{h,cpp}` | one function -> one SSA-form `jvm.method`: values, control flow (`eco.case`, `scf.while`, `scf.for`, `scf.if`, `eco.joinpoint`/`eco.jump`), globals, the `jvm.remat`/`jvm.sink` hints |
 | `EcoToJvmScalar.cpp` | constants, `eco.int/float/char/bool.*`, `arith.*` |
 | `EcoToJvmShapes.{h,cpp}` | heap shapes (`design_docs/jvm-backend/shapes.md`): slot letters, layout keys and class names, the module's layouts, the generated classes `eco/program/shapes/Record<RLE>`/`Custom<RLE>` and their registration |
 | `EcoToJvmHeap.cpp` | construct/project (typed classes and families, or the wide/accessor path)/box/aggregates, strings (invalid UTF-8 literals as native stores them), lists, `eco.dbg` (typed and untyped) |
-| `EcoToJvmCall.cpp` | `eco.call` (direct, and indirect = saturated `Closure.apply`), `func.call`, `eco.papCreate`, `eco.papCreateGroup`, `eco.papExtend` |
+| `EcoToJvmCall.cpp` | `eco.call` (direct, and indirect = a saturating closure application), `func.call`, `eco.papCreate`, `eco.papCreateGroup`, `eco.papExtend`, `eco.project.closure`, by the forms of `EcoToJvmClosures.h` (direct calls of traced closures, stamped capture reads, typed PAPs, the entry choice); creations and partial applications nothing reads are not emitted |
 | `EcoToJvmList.cpp` | the `eco.list.*` templates: with a named `callee`, an inline loop calling it directly with typed heads and a typed `eco.runtime.ListBuilder` (map, indexed_map, map2..5, filter, foldl, foldr, any, all, filter_map); otherwise one `eco.runtime.ListOps` call each (`filter_map` always inline); `eco.project.closure` |
 | `JvmSsaBuilder.{h,cpp}` | `ClassBuilder`/`MethodBuilder`: the instruction-level API the per-op conversions write against (`ClassWriter`'s and `CodeBuilder`'s, as they use it), building SSA-form `jvm` ops by on-the-fly SSA construction |
 | `JvmTypeTable.cpp` | `eco.type_table` -> payload of `design_docs/jvm-backend/type-table-format.md` |
@@ -172,13 +173,13 @@ Program layout: defined functions in classes `eco/program/P0, P1, ...` (module o
 estimated constant-pool slots and method count), one public static method each, named by the MLIR symbol with `~` and `. ; [ / < >`
 escaped as `~XX`. A function with more than 255 parameter slots takes one `Object[]` of boxed
 arguments. Heap shapes follow `design_docs/jvm-backend/shapes.md` (sub-plan 08, JVM_REP_004): each
-narrow record or constructor layout (1..125 slots) constructed or projected anywhere in the module
-gets a class `eco/program/shapes/Record<RLE>`/`Custom<RLE>` with typed fields (after the program
+record or constructor layout of 4 to 125 slots constructed or projected anywhere in the module, or
+named by its `eco.type_table`, gets a class `eco/program/shapes/Record<RLE>`/`Custom<RLE>` with typed fields (after the program
 classes, in key order), registered with `eco.runtime.Shapes.register` first thing in the main class's
 `<clinit>`; constructs are `new` + the typed constructor and projections `checkcast` + `getfield` at
 the slot's type (no boxing for Int, Float, Char); tuples and list cells are the runtime's fixed
 families (`eco/runtime/shape/Tuple2xy`, `Tuple3xyz`, `Cons<x>`, the cell's letter from the head
-projection's result type); a wider layout is built through `Rt.record`/`Rt.custom` and read through
+projection's result type); a layout of one to three slots is the runtime's fixed class `eco/runtime/shape/Record<RLE>`/`Custom<RLE>` (G9: no class, no registration); a wider layout is built through `Rt.record`/`Rt.custom` and read through
 the base accessors (`getLong(i)` etc.), as is a projection without `layout` (hand-written fixtures:
 compiler output under the profile always has it, `test/scripts/jvm-check-projection-layouts.sh`).
 `eco.get_tag` stays `Rt.getTag` (a `!eco.value` operand may be a NullCons, Bool or Empty). Kernels bind through one table (`kernelBindingRules` in `JvmSymbols.cpp`, phase-2 E1;
@@ -193,11 +194,13 @@ compiler output under the profile always has it, `test/scripts/jvm-check-project
 `<Module>` is the text up to the first underscore; typed suffixes (`_Int`, ...) stay in the name. A
 name that is a Java reserved word, `_` or one of `true`, `false`, `null` gets `_` appended
 (`Eco_Kernel_MVar_new` -> `MVar.new_`; it is the only one among all known kernel symbols); contextual
-keywords (`var`, `yield`, `record`) are left alone. Any other prefix is a lowering error. A CAF thunk caches its value in a private static field `<m>~caf` beside it. A closure
-target gets `<m>~entry(Object[])Object` (unbox each slot to the parameter type, call, box the
-result); kernel targets get theirs in `eco/program/K`, named `<class below eco/kernel/>~k~<name>` escaped
-(`elm~2FBasics~k~identity~entry`); a capture-free closure of arity <= 20 is one
-shared object made by `<m>~clo()` (HEAP_033). `eco/program/Main`: `<clinit>` registers the type
+keywords (`var`, `yield`, `record`) are left alone. Any other prefix is a lowering error. A CAF thunk caches its value in a private static field `<m>~caf` beside it. Closures are
+instances of generated classes (`design_docs/jvm-backend/closures.md`, `EcoToJvmClosures.h`): one
+final class per closure key in `eco/program/fn/`, extending the abstract capture-layout class
+`eco/program/fn/caps/Caps<RLE>` that holds its captures (or `eco/program/Fn` without captures), with
+the boxed entry of its stage, its typed entry when its signature is the runtime's or the program's,
+and a shared `INSTANCE` when it has no captures and a stage arity of at most 20 (HEAP_033); kernel
+targets get a class like any target. `eco/program/Main`: `<clinit>` registers the type
 table, `main(String[])` calls `EcoMain.run` with a handle to `@main`.
 
 Beyond compiler output, the lowering accepts the shapes of the hand-written `.mlir` fixtures
@@ -253,9 +256,12 @@ jvm-stackify, verify, emitter──> class files ──JarWriter──> jar
    fields and methods in class-file order (`EcoToJvmModule.cpp`; no separate class-assembly pass),
    each function converted through the per-op conversions (`EcoToJvm*.cpp`) into the SSA builder
    (`JvmSsaBuilder.h`). Each eco value is one jvm SSA value; joins take block arguments; constants
-   and wide-argument reads carry `jvm.remat`, single-use projections `jvm.sink`. The `layout`
-   attribute of eco types is ignored (generic shapes, as before).
-2. **`jvm-peephole`** (`dialect/JvmPeephole.h`): unbox-of-box pairs, redundant checkcasts, dead
+   and wide-argument reads carry `jvm.remat`, single-use projections `jvm.sink`. Heap objects are
+   the per-layout shape classes (`EcoToJvmShapes.cpp`, the program layout paragraph above): a
+   construct's layout comes from its operand types, a projection's from its `layout` attribute.
+2. **`jvm-peephole`** (`dialect/JvmPeephole.h`): kernel twins (`eco-jvmc --kernel-twins`, or the
+   `--bundle-runtime` jar's table: `design_docs/jvm-backend/kernel-twins.md`), unbox-of-box pairs,
+   redundant checkcasts, dead
    pure ops.
 3. **`jvm-stackify`** (`dialect/JvmStackify.h`): SSA form -> stack form (operand-stack scheduling,
    rematerialisation, sinking, phi copies, local allocation).

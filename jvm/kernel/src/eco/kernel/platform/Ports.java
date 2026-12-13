@@ -39,11 +39,32 @@ public final class Ports {
     public static final int SEND_NOT_A_PORT = 1;
     public static final int SEND_REJECTED = 2;
 
-    /** Receives the payloads of an outgoing port, on the eco thread, during the dispatch of its commands. */
+    /**
+     * Receives the payloads of an outgoing port, on the eco thread, during the dispatch of its commands.
+     * A payload of type Int, Float or Char goes to {@link #onInt}, {@link #onFloat} or {@link #onChar},
+     * raw (PORT_008: a host reads the value in its own kind); their defaults box it for {@link #onValue},
+     * the boxed host contract (REP_BOX_001 (2)), so a host that only implements {@code onValue} works as
+     * before.
+     */
     @FunctionalInterface
     public interface PortListener {
-        /** {@code value} is the program's value (boxed per D4), of the port's type {@code typeId}. */
+        /** {@code value} is the program's value (an Int, Float or Char boxed per D4), of the port's type {@code typeId}. */
         void onValue(Object value, long typeId);
+
+        /** An Int payload. */
+        default void onInt(long value, long typeId) {
+            onValue(Long.valueOf(value), typeId);
+        }
+
+        /** A Float payload. */
+        default void onFloat(double value, long typeId) {
+            onValue(Double.valueOf(value), typeId);
+        }
+
+        /** A Char payload (its code point). */
+        default void onChar(int value, long typeId) {
+            onValue(eco.runtime.ElmChar.of(value), typeId);
+        }
     }
 
     /** One registered port. */
@@ -64,7 +85,8 @@ public final class Ports {
         }
     }
 
-    private record Pending(Port port, Object value, EventLoop.Hold hold) {}
+    /** A queued incoming payload, a slot (an Int, Float or Char raw). */
+    private record Pending(Port port, KSlot value, EventLoop.Hold hold) {}
 
     private static final Map<String, Port> ports = new LinkedHashMap<>();
     private static final ArrayDeque<Pending> pending = new ArrayDeque<>();
@@ -217,7 +239,7 @@ public final class Ports {
             p.buffered.clear();
         }
         for (Object v : early) {
-            l.onValue(v, p.typeId);
+            notify(l, v, p.typeId);
         }
         return true;
     }
@@ -240,7 +262,22 @@ public final class Ports {
         if (p == null || !p.incoming) {
             return SEND_NOT_A_PORT;
         }
-        return enqueue(p, value);
+        return enqueue(p, new KSlot().set(value));
+    }
+
+    /** {@link #send(String, Object, long)} of an Int payload, raw: it reaches the port's taggers unboxed. */
+    public static int sendInt(String name, long value, long valueTypeId) {
+        return sendSlot(name, new KSlot().setJ(value), valueTypeId);
+    }
+
+    /** {@link #send(String, Object, long)} of a Float payload, raw. */
+    public static int sendFloat(String name, double value, long valueTypeId) {
+        return sendSlot(name, new KSlot().setD(value), valueTypeId);
+    }
+
+    /** {@link #send(String, Object, long)} of a Char payload (its code point), raw. */
+    public static int sendChar(String name, int value, long valueTypeId) {
+        return sendSlot(name, new KSlot().setC(value), valueTypeId);
     }
 
     /**
@@ -249,6 +286,10 @@ public final class Ports {
      * (PortRuntime.cpp:788-793).
      */
     public static int send(String name, Object value, long valueTypeId) {
+        return sendSlot(name, new KSlot().set(value), valueTypeId);
+    }
+
+    private static int sendSlot(String name, KSlot value, long valueTypeId) {
         Port p = port(name);
         if (p == null || !p.incoming) {
             return SEND_NOT_A_PORT;
@@ -270,7 +311,7 @@ public final class Ports {
         lastError.set(message);
     }
 
-    private static int enqueue(Port p, Object value) {
+    private static int enqueue(Port p, KSlot value) {
         EventLoop.Hold hold = EventLoop.acquireHold(EventLoop.HoldKind.PORT, "port send");
         synchronized (ports) {
             if (stopped) {
@@ -311,8 +352,10 @@ public final class Ports {
             }
             try {
                 List<Object> taggers = item.port().taggers;
+                KSlot msg = new KSlot();
                 for (int i = taggers.size() - 1; i >= 0; i--) {
-                    Object msg = Closure.apply1(taggers.get(i), item.value());
+                    // The payload in its kind to the tagger, the message in its kind to update (PLAT_MSG_001).
+                    msg.set(item.value()).mapBy(taggers.get(i));
                     Effects.deliverToApp(msg);
                 }
             } finally {
@@ -345,7 +388,21 @@ public final class Ports {
             }
         }
         for (PortListener l : p.listeners) {
-            l.onValue(value, p.typeId);
+            notify(l, value, p.typeId);
+        }
+    }
+
+    /** Hands a payload to a listener: a slot of a primitive kind through its typed method. */
+    private static void notify(PortListener l, Object value, long typeId) {
+        if (value instanceof KSlot k) {
+            switch (k.kind) {
+                case eco.runtime.Shapes.KIND_INT -> l.onInt(k.j(), typeId);
+                case eco.runtime.Shapes.KIND_FLOAT -> l.onFloat(k.d(), typeId);
+                case eco.runtime.Shapes.KIND_CHAR -> l.onChar(k.c(), typeId);
+                default -> l.onValue(k.ref, typeId);
+            }
+        } else {
+            l.onValue(value, typeId);
         }
     }
 
@@ -400,7 +457,7 @@ public final class Ports {
         /** {@code incomingPortMapEvaluator}: {@code \v -> f (g v)}. */
         @Override
         public Object subMap(Object f, Object g) {
-            return Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(g, v)));
+            return KSlot.compose(f, g);
         }
     }
 }

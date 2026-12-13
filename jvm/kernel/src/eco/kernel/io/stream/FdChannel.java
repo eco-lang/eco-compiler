@@ -59,7 +59,9 @@ public final class FdChannel extends ByteChannel {
 
     private final Object lock = new Object();
     private final ArrayDeque<long[]> reads = new ArrayDeque<>();          // {token, maxBytes}
-    private final ArrayDeque<Object[]> writes = new ArrayDeque<>();       // {Long token, byte[] bytes}
+    private record QueuedWrite(long token, byte[] bytes) {}
+
+    private final ArrayDeque<QueuedWrite> writes = new ArrayDeque<>();
     private boolean closeRequested;
     private long closeToken;
     private boolean stop;
@@ -127,7 +129,7 @@ public final class FdChannel extends ByteChannel {
             if (finished || stop || closeRequested) {
                 err = Errno.ECANCELED;
             } else {
-                writes.add(new Object[] {token, bytes});
+                writes.add(new QueuedWrite(token, bytes));
                 lock.notifyAll();
                 startWriterLocked();
             }
@@ -285,9 +287,9 @@ public final class FdChannel extends ByteChannel {
                 if (stop || (closeRequested && writes.isEmpty())) {
                     break;
                 }
-                Object[] w = writes.peekFirst();
-                token = (Long) w[0];
-                data = (byte[]) w[1];
+                QueuedWrite w = writes.peekFirst();
+                token = w.token();
+                data = w.bytes();
             }
             ChannelResult res = new ChannelResult(id(), token, ChannelResult.Op.WRITE, 0);
             try {
@@ -321,7 +323,7 @@ public final class FdChannel extends ByteChannel {
 
     private void finish() {
         List<long[]> rs;
-        List<Object[]> ws;
+        List<QueuedWrite> ws;
         boolean closed;
         long closeTok;
         synchronized (lock) {
@@ -337,8 +339,8 @@ public final class FdChannel extends ByteChannel {
         for (long[] r : rs) {
             postSimple(r[0], ChannelResult.Op.READ, Errno.ECANCELED);
         }
-        for (Object[] w : ws) {
-            postSimple((Long) w[0], ChannelResult.Op.WRITE, Errno.ECANCELED);
+        for (QueuedWrite w : ws) {
+            postSimple(w.token(), ChannelResult.Op.WRITE, Errno.ECANCELED);
         }
         int closeErr = 0;
         if (file != null && opts.owns) {

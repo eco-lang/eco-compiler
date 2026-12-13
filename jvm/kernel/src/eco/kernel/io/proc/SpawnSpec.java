@@ -1,5 +1,6 @@
 package eco.kernel.io.proc;
 
+import eco.kernel.io.Args;
 import eco.runtime.Cons;
 import eco.runtime.Rt;
 import eco.runtime.Tuple2;
@@ -45,7 +46,7 @@ public final class SpawnSpec {
     /** {@code decodeShell}: {@code ( Int, String )}. */
     public void decodeShell(Object shellTuple) {
         Tuple2 t = (Tuple2) shellTuple;
-        shellKind = (int) intOf(t.get(0));
+        shellKind = (int) Args.i(t, 0);
         customShell = Rt.str(t.get(1));
     }
 
@@ -59,7 +60,7 @@ public final class SpawnSpec {
     /** {@code decodeEnv}: {@code ( Int, List ( String, String ) )}. */
     public void decodeEnv(Object envTuple) {
         Tuple2 t = (Tuple2) envTuple;
-        envMode = (int) intOf(t.get(0));
+        envMode = (int) Args.i(t, 0);
         env = new ArrayList<>();
         for (Object c = t.get(1); c instanceof Cons cell; c = cell.tail()) {
             Tuple2 kv = (Tuple2) cell.head();

@@ -1,0 +1,16 @@
+kernel	operand_pos	papCreate_results_passed
+Elm_Kernel_Scheduler_andThen	0	888
+Elm_Kernel_JsArray_foldl	0	182
+Elm_Kernel_List_sortBy	0	94
+Elm_Kernel_Scheduler_onError	0	60
+Elm_Kernel_Json_map2	0	25
+Elm_Kernel_JsArray_map	0	15
+Elm_Kernel_JsArray_foldr	0	14
+Elm_Kernel_String_all	0	6
+Elm_Kernel_String_map	0	4
+Elm_Kernel_String_foldl	0	4
+Elm_Kernel_String_foldr	0	2
+Elm_Kernel_Time_now	0	2
+Elm_Kernel_String_filter	0	1
+Elm_Kernel_Scheduler_succeed	0	1
+Elm_Kernel_Json_succeed	0	1

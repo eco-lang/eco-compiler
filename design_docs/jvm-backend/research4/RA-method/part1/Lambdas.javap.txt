@@ -1,0 +1,809 @@
+Classfile /tmp/jvm4/ra/p1/Lambdas.class
+  Last modified Dec 12, 2026; size 5827 bytes
+  SHA-256 checksum 4f2643d3633f85fe072ddf2e27a86fd4202fc75f29dea71227996f7b8df17cb0
+  Compiled from "Lambdas.java"
+public class Lambdas
+  minor version: 0
+  major version: 71
+  flags: (0x0021) ACC_PUBLIC, ACC_SUPER
+  this_class: #76                         // Lambdas
+  super_class: #2                         // java/lang/Object
+  interfaces: 0, fields: 0, methods: 32, attributes: 4
+Constant pool:
+    #1 = Methodref          #2.#3         // java/lang/Object."<init>":()V
+    #2 = Class              #4            // java/lang/Object
+    #3 = NameAndType        #5:#6         // "<init>":()V
+    #4 = Utf8               java/lang/Object
+    #5 = Utf8               <init>
+    #6 = Utf8               ()V
+    #7 = InvokeDynamic      #0:#8         // #0:applyAsLong:()Ljava/util/function/LongUnaryOperator;
+    #8 = NameAndType        #9:#10        // applyAsLong:()Ljava/util/function/LongUnaryOperator;
+    #9 = Utf8               applyAsLong
+   #10 = Utf8               ()Ljava/util/function/LongUnaryOperator;
+   #11 = InvokeDynamic      #1:#12        // #1:applyAsLong:(J)Ljava/util/function/LongUnaryOperator;
+   #12 = NameAndType        #9:#13        // applyAsLong:(J)Ljava/util/function/LongUnaryOperator;
+   #13 = Utf8               (J)Ljava/util/function/LongUnaryOperator;
+   #14 = InvokeDynamic      #2:#15        // #2:applyAsDouble:(D)Ljava/util/function/DoubleUnaryOperator;
+   #15 = NameAndType        #16:#17       // applyAsDouble:(D)Ljava/util/function/DoubleUnaryOperator;
+   #16 = Utf8               applyAsDouble
+   #17 = Utf8               (D)Ljava/util/function/DoubleUnaryOperator;
+   #18 = InvokeDynamic      #3:#19        // #3:apply:(Ljava/lang/String;)Ljava/util/function/Function;
+   #19 = NameAndType        #20:#21       // apply:(Ljava/lang/String;)Ljava/util/function/Function;
+   #20 = Utf8               apply
+   #21 = Utf8               (Ljava/lang/String;)Ljava/util/function/Function;
+   #22 = InvokeDynamic      #4:#23        // #4:getAsInt:(I)Ljava/util/function/IntSupplier;
+   #23 = NameAndType        #24:#25       // getAsInt:(I)Ljava/util/function/IntSupplier;
+   #24 = Utf8               getAsInt
+   #25 = Utf8               (I)Ljava/util/function/IntSupplier;
+   #26 = InvokeDynamic      #5:#27        // #5:get:(J)Ljava/util/function/Supplier;
+   #27 = NameAndType        #28:#29       // get:(J)Ljava/util/function/Supplier;
+   #28 = Utf8               get
+   #29 = Utf8               (J)Ljava/util/function/Supplier;
+   #30 = InvokeDynamic      #6:#31        // #6:applyAsLong:()Ljava/util/function/ToLongFunction;
+   #31 = NameAndType        #9:#32        // applyAsLong:()Ljava/util/function/ToLongFunction;
+   #32 = Utf8               ()Ljava/util/function/ToLongFunction;
+   #33 = InvokeDynamic      #7:#34        // #7:apply:()Ljava/util/function/BiFunction;
+   #34 = NameAndType        #20:#35       // apply:()Ljava/util/function/BiFunction;
+   #35 = Utf8               ()Ljava/util/function/BiFunction;
+   #36 = InvokeDynamic      #8:#37        // #8:applyAsLong:()Ljava/util/function/LongBinaryOperator;
+   #37 = NameAndType        #9:#38        // applyAsLong:()Ljava/util/function/LongBinaryOperator;
+   #38 = Utf8               ()Ljava/util/function/LongBinaryOperator;
+   #39 = InvokeDynamic      #9:#40        // #9:call:(J)LLambdas$Fn2_JJ_J;
+   #40 = NameAndType        #41:#42       // call:(J)LLambdas$Fn2_JJ_J;
+   #41 = Utf8               call
+   #42 = Utf8               (J)LLambdas$Fn2_JJ_J;
+   #43 = InvokeDynamic      #10:#44       // #10:applyAsLong:(LLambdas;)Ljava/util/function/LongUnaryOperator;
+   #44 = NameAndType        #9:#45        // applyAsLong:(LLambdas;)Ljava/util/function/LongUnaryOperator;
+   #45 = Utf8               (LLambdas;)Ljava/util/function/LongUnaryOperator;
+   #46 = InvokeDynamic      #11:#37       // #11:applyAsLong:()Ljava/util/function/LongBinaryOperator;
+   #47 = Methodref          #48.#49       // java/util/Objects.requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;
+   #48 = Class              #50           // java/util/Objects
+   #49 = NameAndType        #51:#52       // requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;
+   #50 = Utf8               java/util/Objects
+   #51 = Utf8               requireNonNull
+   #52 = Utf8               (Ljava/lang/Object;)Ljava/lang/Object;
+   #53 = InvokeDynamic      #12:#44       // #12:applyAsLong:(LLambdas;)Ljava/util/function/LongUnaryOperator;
+   #54 = InvokeDynamic      #13:#31       // #13:applyAsLong:()Ljava/util/function/ToLongFunction;
+   #55 = Long               7l
+   #57 = Class              #58           // Lambdas$1
+   #58 = Utf8               Lambdas$1
+   #59 = Methodref          #57.#60       // Lambdas$1."<init>":(J)V
+   #60 = NameAndType        #5:#61        // "<init>":(J)V
+   #61 = Utf8               (J)V
+   #62 = InterfaceMethodref #63.#64       // java/util/function/LongUnaryOperator.applyAsLong:(J)J
+   #63 = Class              #65           // java/util/function/LongUnaryOperator
+   #64 = NameAndType        #9:#66        // applyAsLong:(J)J
+   #65 = Utf8               java/util/function/LongUnaryOperator
+   #66 = Utf8               (J)J
+   #67 = Fieldref           #68.#69       // java/lang/System.out:Ljava/io/PrintStream;
+   #68 = Class              #70           // java/lang/System
+   #69 = NameAndType        #71:#72       // out:Ljava/io/PrintStream;
+   #70 = Utf8               java/lang/System
+   #71 = Utf8               out
+   #72 = Utf8               Ljava/io/PrintStream;
+   #73 = Long               3l
+   #75 = Methodref          #76.#77       // Lambdas.capLong:(J)Ljava/util/function/LongUnaryOperator;
+   #76 = Class              #78           // Lambdas
+   #77 = NameAndType        #79:#13       // capLong:(J)Ljava/util/function/LongUnaryOperator;
+   #78 = Utf8               Lambdas
+   #79 = Utf8               capLong
+   #80 = Long               4l
+   #82 = Methodref          #76.#83       // Lambdas.use:(Ljava/util/function/LongUnaryOperator;J)J
+   #83 = NameAndType        #84:#85       // use:(Ljava/util/function/LongUnaryOperator;J)J
+   #84 = Utf8               use
+   #85 = Utf8               (Ljava/util/function/LongUnaryOperator;J)J
+   #86 = Methodref          #76.#87       // Lambdas.nonCapturing:()Ljava/util/function/LongUnaryOperator;
+   #87 = NameAndType        #88:#10       // nonCapturing:()Ljava/util/function/LongUnaryOperator;
+   #88 = Utf8               nonCapturing
+   #89 = Class              #90           // Lambdas$AddK
+   #90 = Utf8               Lambdas$AddK
+   #91 = Long               2l
+   #93 = Methodref          #89.#60       // Lambdas$AddK."<init>":(J)V
+   #94 = Methodref          #95.#96       // java/io/PrintStream.println:(J)V
+   #95 = Class              #97           // java/io/PrintStream
+   #96 = NameAndType        #98:#61       // println:(J)V
+   #97 = Utf8               java/io/PrintStream
+   #98 = Utf8               println
+   #99 = Methodref          #95.#100      // java/io/PrintStream.println:(Z)V
+  #100 = NameAndType        #98:#101      // println:(Z)V
+  #101 = Utf8               (Z)V
+  #102 = InterfaceMethodref #63.#103      // java/util/function/LongUnaryOperator.getClass:()Ljava/lang/Class;
+  #103 = NameAndType        #104:#105     // getClass:()Ljava/lang/Class;
+  #104 = Utf8               getClass
+  #105 = Utf8               ()Ljava/lang/Class;
+  #106 = Methodref          #107.#108     // java/lang/String.valueOf:(Ljava/lang/Object;)Ljava/lang/String;
+  #107 = Class              #109          // java/lang/String
+  #108 = NameAndType        #110:#111     // valueOf:(Ljava/lang/Object;)Ljava/lang/String;
+  #109 = Utf8               java/lang/String
+  #110 = Utf8               valueOf
+  #111 = Utf8               (Ljava/lang/Object;)Ljava/lang/String;
+  #112 = InterfaceMethodref #63.#103      // java/util/function/LongUnaryOperator.getClass:()Ljava/lang/Class;
+  #113 = Methodref          #114.#115     // java/lang/Class.isHidden:()Z
+  #114 = Class              #116          // java/lang/Class
+  #115 = NameAndType        #117:#118     // isHidden:()Z
+  #116 = Utf8               java/lang/Class
+  #117 = Utf8               isHidden
+  #118 = Utf8               ()Z
+  #119 = InvokeDynamic      #14:#120      // #14:makeConcatWithConstants:(Ljava/lang/String;Z)Ljava/lang/String;
+  #120 = NameAndType        #121:#122     // makeConcatWithConstants:(Ljava/lang/String;Z)Ljava/lang/String;
+  #121 = Utf8               makeConcatWithConstants
+  #122 = Utf8               (Ljava/lang/String;Z)Ljava/lang/String;
+  #123 = Methodref          #95.#124      // java/io/PrintStream.println:(Ljava/lang/String;)V
+  #124 = NameAndType        #98:#125      // println:(Ljava/lang/String;)V
+  #125 = Utf8               (Ljava/lang/String;)V
+  #126 = InterfaceMethodref #63.#103      // java/util/function/LongUnaryOperator.getClass:()Ljava/lang/Class;
+  #127 = InterfaceMethodref #63.#103      // java/util/function/LongUnaryOperator.getClass:()Ljava/lang/Class;
+  #128 = Methodref          #114.#129     // java/lang/Class.getDeclaredFields:()[Ljava/lang/reflect/Field;
+  #129 = NameAndType        #130:#131     // getDeclaredFields:()[Ljava/lang/reflect/Field;
+  #130 = Utf8               getDeclaredFields
+  #131 = Utf8               ()[Ljava/lang/reflect/Field;
+  #132 = InvokeDynamic      #15:#133      // #15:makeConcatWithConstants:(Ljava/lang/String;I)Ljava/lang/String;
+  #133 = NameAndType        #121:#134     // makeConcatWithConstants:(Ljava/lang/String;I)Ljava/lang/String;
+  #134 = Utf8               (Ljava/lang/String;I)Ljava/lang/String;
+  #135 = Methodref          #76.#136      // Lambdas.inst:(J)J
+  #136 = NameAndType        #137:#66      // inst:(J)J
+  #137 = Utf8               inst
+  #138 = Methodref          #139.#140     // java/lang/Long.longValue:()J
+  #139 = Class              #141          // java/lang/Long
+  #140 = NameAndType        #142:#143     // longValue:()J
+  #141 = Utf8               java/lang/Long
+  #142 = Utf8               longValue
+  #143 = Utf8               ()J
+  #144 = Methodref          #139.#145     // java/lang/Long.valueOf:(J)Ljava/lang/Long;
+  #145 = NameAndType        #110:#146     // valueOf:(J)Ljava/lang/Long;
+  #146 = Utf8               (J)Ljava/lang/Long;
+  #147 = Methodref          #2.#148       // java/lang/Object.hashCode:()I
+  #148 = NameAndType        #149:#150     // hashCode:()I
+  #149 = Utf8               hashCode
+  #150 = Utf8               ()I
+  #151 = InvokeDynamic      #16:#152      // #16:makeConcatWithConstants:(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+  #152 = NameAndType        #121:#153     // makeConcatWithConstants:(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+  #153 = Utf8               (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+  #154 = Utf8               Code
+  #156 = Utf8               addK
+  #157 = Utf8               (JJ)J
+  #158 = Utf8               capDouble
+  #159 = Utf8               capObj
+  #160 = Utf8               Signature
+  #161 = Utf8               (Ljava/lang/String;)Ljava/util/function/Function<Ljava/lang/String;Ljava/lang/String;>;
+  #162 = Utf8               capInt
+  #163 = Utf8               boxedSupplier
+  #164 = Utf8               (J)Ljava/util/function/Supplier<Ljava/lang/Long;>;
+  #165 = Utf8               toLong
+  #166 = Utf8               ()Ljava/util/function/ToLongFunction<Ljava/lang/Object;>;
+  #167 = Utf8               boxedBi
+  #168 = Utf8               ()Ljava/util/function/BiFunction<Ljava/lang/Long;Ljava/lang/Long;Ljava/lang/Long;>;
+  #169 = Utf8               primBi
+  #170 = Utf8               custom
+  #171 = Utf8               capThis
+  #172 = Utf8               staticRef
+  #173 = Utf8               boundRef
+  #174 = Utf8               unboundRef
+  #175 = Utf8               ()Ljava/util/function/ToLongFunction<LLambdas;>;
+  #176 = Utf8               hashOf
+  #177 = Utf8               (LLambdas;)J
+  #178 = Utf8               anon
+  #179 = Utf8               main
+  #180 = Utf8               ([Ljava/lang/String;)V
+  #181 = Utf8               StackMapTable
+  #182 = Class              #183          // "[Ljava/lang/String;"
+  #183 = Utf8               [Ljava/lang/String;
+  #184 = Utf8               lambda$capThis$0
+  #185 = Utf8               lambda$custom$0
+  #186 = Utf8               (JJJ)J
+  #187 = Utf8               lambda$primBi$0
+  #188 = Utf8               lambda$boxedBi$0
+  #189 = Utf8               (Ljava/lang/Long;Ljava/lang/Long;)Ljava/lang/Long;
+  #190 = Utf8               lambda$toLong$0
+  #191 = Utf8               (Ljava/lang/Object;)J
+  #192 = Utf8               lambda$boxedSupplier$0
+  #193 = Utf8               lambda$capInt$0
+  #194 = Utf8               (I)I
+  #195 = Utf8               lambda$capObj$0
+  #196 = Utf8               lambda$capDouble$0
+  #197 = Utf8               (DD)D
+  #198 = Utf8               lambda$capLong$0
+  #199 = Utf8               lambda$nonCapturing$0
+  #200 = Utf8               SourceFile
+  #201 = Utf8               Lambdas.java
+  #202 = Utf8               NestMembers
+  #203 = Class              #204          // Lambdas$AddKRec
+  #204 = Utf8               Lambdas$AddKRec
+  #205 = Class              #206          // Lambdas$Fn1_O_O
+  #206 = Utf8               Lambdas$Fn1_O_O
+  #207 = Class              #208          // Lambdas$Fn2_JJ_J
+  #208 = Utf8               Lambdas$Fn2_JJ_J
+  #209 = Utf8               BootstrapMethods
+  #210 = MethodType         #66           //  (J)J
+  #211 = MethodHandle       6:#212        // REF_invokeStatic Lambdas.lambda$nonCapturing$0:(J)J
+  #212 = Methodref          #76.#213      // Lambdas.lambda$nonCapturing$0:(J)J
+  #213 = NameAndType        #199:#66      // lambda$nonCapturing$0:(J)J
+  #214 = MethodHandle       6:#215        // REF_invokeStatic Lambdas.lambda$capLong$0:(JJ)J
+  #215 = Methodref          #76.#216      // Lambdas.lambda$capLong$0:(JJ)J
+  #216 = NameAndType        #198:#157     // lambda$capLong$0:(JJ)J
+  #217 = MethodType         #218          //  (D)D
+  #218 = Utf8               (D)D
+  #219 = MethodHandle       6:#220        // REF_invokeStatic Lambdas.lambda$capDouble$0:(DD)D
+  #220 = Methodref          #76.#221      // Lambdas.lambda$capDouble$0:(DD)D
+  #221 = NameAndType        #196:#197     // lambda$capDouble$0:(DD)D
+  #222 = MethodType         #52           //  (Ljava/lang/Object;)Ljava/lang/Object;
+  #223 = MethodHandle       6:#224        // REF_invokeStatic Lambdas.lambda$capObj$0:(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+  #224 = Methodref          #76.#225      // Lambdas.lambda$capObj$0:(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+  #225 = NameAndType        #195:#153     // lambda$capObj$0:(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+  #226 = MethodType         #227          //  (Ljava/lang/String;)Ljava/lang/String;
+  #227 = Utf8               (Ljava/lang/String;)Ljava/lang/String;
+  #228 = MethodType         #150          //  ()I
+  #229 = MethodHandle       6:#230        // REF_invokeStatic Lambdas.lambda$capInt$0:(I)I
+  #230 = Methodref          #76.#231      // Lambdas.lambda$capInt$0:(I)I
+  #231 = NameAndType        #193:#194     // lambda$capInt$0:(I)I
+  #232 = MethodType         #233          //  ()Ljava/lang/Object;
+  #233 = Utf8               ()Ljava/lang/Object;
+  #234 = MethodHandle       6:#235        // REF_invokeStatic Lambdas.lambda$boxedSupplier$0:(J)Ljava/lang/Long;
+  #235 = Methodref          #76.#236      // Lambdas.lambda$boxedSupplier$0:(J)Ljava/lang/Long;
+  #236 = NameAndType        #192:#146     // lambda$boxedSupplier$0:(J)Ljava/lang/Long;
+  #237 = MethodType         #238          //  ()Ljava/lang/Long;
+  #238 = Utf8               ()Ljava/lang/Long;
+  #239 = MethodType         #191          //  (Ljava/lang/Object;)J
+  #240 = MethodHandle       6:#241        // REF_invokeStatic Lambdas.lambda$toLong$0:(Ljava/lang/Object;)J
+  #241 = Methodref          #76.#242      // Lambdas.lambda$toLong$0:(Ljava/lang/Object;)J
+  #242 = NameAndType        #190:#191     // lambda$toLong$0:(Ljava/lang/Object;)J
+  #243 = MethodType         #244          //  (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+  #244 = Utf8               (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+  #245 = MethodHandle       6:#246        // REF_invokeStatic Lambdas.lambda$boxedBi$0:(Ljava/lang/Long;Ljava/lang/Long;)Ljava/lang/Long;
+  #246 = Methodref          #76.#247      // Lambdas.lambda$boxedBi$0:(Ljava/lang/Long;Ljava/lang/Long;)Ljava/lang/Long;
+  #247 = NameAndType        #188:#189     // lambda$boxedBi$0:(Ljava/lang/Long;Ljava/lang/Long;)Ljava/lang/Long;
+  #248 = MethodType         #189          //  (Ljava/lang/Long;Ljava/lang/Long;)Ljava/lang/Long;
+  #249 = MethodType         #157          //  (JJ)J
+  #250 = MethodHandle       6:#251        // REF_invokeStatic Lambdas.lambda$primBi$0:(JJ)J
+  #251 = Methodref          #76.#252      // Lambdas.lambda$primBi$0:(JJ)J
+  #252 = NameAndType        #187:#157     // lambda$primBi$0:(JJ)J
+  #253 = MethodHandle       6:#254        // REF_invokeStatic Lambdas.lambda$custom$0:(JJJ)J
+  #254 = Methodref          #76.#255      // Lambdas.lambda$custom$0:(JJJ)J
+  #255 = NameAndType        #185:#186     // lambda$custom$0:(JJJ)J
+  #256 = MethodHandle       5:#257        // REF_invokeVirtual Lambdas.lambda$capThis$0:(J)J
+  #257 = Methodref          #76.#258      // Lambdas.lambda$capThis$0:(J)J
+  #258 = NameAndType        #184:#66      // lambda$capThis$0:(J)J
+  #259 = MethodHandle       6:#260        // REF_invokeStatic Lambdas.addK:(JJ)J
+  #260 = Methodref          #76.#261      // Lambdas.addK:(JJ)J
+  #261 = NameAndType        #156:#157     // addK:(JJ)J
+  #262 = MethodHandle       5:#135        // REF_invokeVirtual Lambdas.inst:(J)J
+  #263 = MethodHandle       6:#264        // REF_invokeStatic Lambdas.hashOf:(LLambdas;)J
+  #264 = Methodref          #76.#265      // Lambdas.hashOf:(LLambdas;)J
+  #265 = NameAndType        #176:#177     // hashOf:(LLambdas;)J
+  #266 = MethodType         #177          //  (LLambdas;)J
+  #267 = String             #268          // \u0001 hidden=\u0001
+  #268 = Utf8               \u0001 hidden=\u0001
+  #269 = String             #270          // \u0001 \u0001 fields
+  #270 = Utf8               \u0001 \u0001 fields
+  #271 = String             #272          // \u0001\u0001
+  #272 = Utf8               \u0001\u0001
+  #273 = MethodHandle       6:#274        // REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+  #274 = Methodref          #275.#276     // java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+  #275 = Class              #277          // java/lang/invoke/LambdaMetafactory
+  #276 = NameAndType        #278:#279     // metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+  #277 = Utf8               java/lang/invoke/LambdaMetafactory
+  #278 = Utf8               metafactory
+  #279 = Utf8               (Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+  #280 = MethodHandle       6:#281        // REF_invokeStatic java/lang/invoke/StringConcatFactory.makeConcatWithConstants:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;
+  #281 = Methodref          #282.#283     // java/lang/invoke/StringConcatFactory.makeConcatWithConstants:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;
+  #282 = Class              #284          // java/lang/invoke/StringConcatFactory
+  #283 = NameAndType        #121:#285     // makeConcatWithConstants:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;
+  #284 = Utf8               java/lang/invoke/StringConcatFactory
+  #285 = Utf8               (Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;
+  #286 = Utf8               InnerClasses
+  #287 = Utf8               Fn2_JJ_J
+  #288 = Utf8               AddK
+  #289 = Utf8               AddKRec
+  #290 = Utf8               Fn1_O_O
+  #291 = Class              #292          // java/lang/invoke/MethodHandles$Lookup
+  #292 = Utf8               java/lang/invoke/MethodHandles$Lookup
+  #293 = Class              #294          // java/lang/invoke/MethodHandles
+  #294 = Utf8               java/lang/invoke/MethodHandles
+  #295 = Utf8               Lookup
+{
+  public Lambdas();
+    descriptor: ()V
+    flags: (0x0001) ACC_PUBLIC
+    Code:
+      stack=1, locals=1, args_size=1
+         0: aload_0
+         1: invokespecial #1                  // Method java/lang/Object."<init>":()V
+         4: return
+        line 4: 0
+
+  static long addK(long, long);
+    descriptor: (JJ)J
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=4, locals=4, args_size=2
+         0: lload_0
+         1: lload_2
+         2: ladd
+         3: lreturn
+        line 8: 0
+
+  long inst(long);
+    descriptor: (J)J
+    flags: (0x0000)
+    Code:
+      stack=4, locals=3, args_size=2
+         0: lload_1
+         1: lconst_1
+         2: ladd
+         3: lreturn
+        line 9: 0
+
+  static java.util.function.LongUnaryOperator nonCapturing();
+    descriptor: ()Ljava/util/function/LongUnaryOperator;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=1, locals=0, args_size=0
+         0: invokedynamic #7,  0              // InvokeDynamic #0:applyAsLong:()Ljava/util/function/LongUnaryOperator;
+         5: areturn
+        line 12: 0
+
+  static java.util.function.LongUnaryOperator capLong(long);
+    descriptor: (J)Ljava/util/function/LongUnaryOperator;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=2, locals=2, args_size=1
+         0: lload_0
+         1: invokedynamic #11,  0             // InvokeDynamic #1:applyAsLong:(J)Ljava/util/function/LongUnaryOperator;
+         6: areturn
+        line 14: 0
+
+  static java.util.function.DoubleUnaryOperator capDouble(double);
+    descriptor: (D)Ljava/util/function/DoubleUnaryOperator;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=2, locals=2, args_size=1
+         0: dload_0
+         1: invokedynamic #14,  0             // InvokeDynamic #2:applyAsDouble:(D)Ljava/util/function/DoubleUnaryOperator;
+         6: areturn
+        line 15: 0
+
+  static java.util.function.Function<java.lang.String, java.lang.String> capObj(java.lang.String);
+    descriptor: (Ljava/lang/String;)Ljava/util/function/Function;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=1, locals=1, args_size=1
+         0: aload_0
+         1: invokedynamic #18,  0             // InvokeDynamic #3:apply:(Ljava/lang/String;)Ljava/util/function/Function;
+         6: areturn
+        line 16: 0
+    Signature: #161                         // (Ljava/lang/String;)Ljava/util/function/Function<Ljava/lang/String;Ljava/lang/String;>;
+
+  static java.util.function.IntSupplier capInt(int);
+    descriptor: (I)Ljava/util/function/IntSupplier;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=1, locals=1, args_size=1
+         0: iload_0
+         1: invokedynamic #22,  0             // InvokeDynamic #4:getAsInt:(I)Ljava/util/function/IntSupplier;
+         6: areturn
+        line 17: 0
+
+  static java.util.function.Supplier<java.lang.Long> boxedSupplier(long);
+    descriptor: (J)Ljava/util/function/Supplier;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=2, locals=2, args_size=1
+         0: lload_0
+         1: invokedynamic #26,  0             // InvokeDynamic #5:get:(J)Ljava/util/function/Supplier;
+         6: areturn
+        line 18: 0
+    Signature: #164                         // (J)Ljava/util/function/Supplier<Ljava/lang/Long;>;
+
+  static java.util.function.ToLongFunction<java.lang.Object> toLong();
+    descriptor: ()Ljava/util/function/ToLongFunction;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=1, locals=0, args_size=0
+         0: invokedynamic #30,  0             // InvokeDynamic #6:applyAsLong:()Ljava/util/function/ToLongFunction;
+         5: areturn
+        line 19: 0
+    Signature: #166                         // ()Ljava/util/function/ToLongFunction<Ljava/lang/Object;>;
+
+  static java.util.function.BiFunction<java.lang.Long, java.lang.Long, java.lang.Long> boxedBi();
+    descriptor: ()Ljava/util/function/BiFunction;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=1, locals=0, args_size=0
+         0: invokedynamic #33,  0             // InvokeDynamic #7:apply:()Ljava/util/function/BiFunction;
+         5: areturn
+        line 20: 0
+    Signature: #168                         // ()Ljava/util/function/BiFunction<Ljava/lang/Long;Ljava/lang/Long;Ljava/lang/Long;>;
+
+  static java.util.function.LongBinaryOperator primBi();
+    descriptor: ()Ljava/util/function/LongBinaryOperator;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=1, locals=0, args_size=0
+         0: invokedynamic #36,  0             // InvokeDynamic #8:applyAsLong:()Ljava/util/function/LongBinaryOperator;
+         5: areturn
+        line 21: 0
+
+  static Lambdas$Fn2_JJ_J custom(long);
+    descriptor: (J)LLambdas$Fn2_JJ_J;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=2, locals=2, args_size=1
+         0: lload_0
+         1: invokedynamic #39,  0             // InvokeDynamic #9:call:(J)LLambdas$Fn2_JJ_J;
+         6: areturn
+        line 22: 0
+
+  java.util.function.LongUnaryOperator capThis();
+    descriptor: ()Ljava/util/function/LongUnaryOperator;
+    flags: (0x0000)
+    Code:
+      stack=1, locals=1, args_size=1
+         0: aload_0
+         1: invokedynamic #43,  0             // InvokeDynamic #10:applyAsLong:(LLambdas;)Ljava/util/function/LongUnaryOperator;
+         6: areturn
+        line 24: 0
+
+  static java.util.function.LongBinaryOperator staticRef();
+    descriptor: ()Ljava/util/function/LongBinaryOperator;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=1, locals=0, args_size=0
+         0: invokedynamic #46,  0             // InvokeDynamic #11:applyAsLong:()Ljava/util/function/LongBinaryOperator;
+         5: areturn
+        line 27: 0
+
+  static java.util.function.LongUnaryOperator boundRef(Lambdas);
+    descriptor: (LLambdas;)Ljava/util/function/LongUnaryOperator;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=2, locals=1, args_size=1
+         0: aload_0
+         1: dup
+         2: invokestatic  #47                 // Method java/util/Objects.requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;
+         5: pop
+         6: invokedynamic #53,  0             // InvokeDynamic #12:applyAsLong:(LLambdas;)Ljava/util/function/LongUnaryOperator;
+        11: areturn
+        line 28: 0
+
+  static java.util.function.ToLongFunction<Lambdas> unboundRef();
+    descriptor: ()Ljava/util/function/ToLongFunction;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=1, locals=0, args_size=0
+         0: invokedynamic #54,  0             // InvokeDynamic #13:applyAsLong:()Ljava/util/function/ToLongFunction;
+         5: areturn
+        line 29: 0
+    Signature: #175                         // ()Ljava/util/function/ToLongFunction<LLambdas;>;
+
+  static long hashOf(Lambdas);
+    descriptor: (LLambdas;)J
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=2, locals=1, args_size=1
+         0: ldc2_w        #55                 // long 7l
+         3: lreturn
+        line 30: 0
+
+  static java.util.function.LongUnaryOperator anon(long);
+    descriptor: (J)Ljava/util/function/LongUnaryOperator;
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=4, locals=2, args_size=1
+         0: new           #57                 // class Lambdas$1
+         3: dup
+         4: lload_0
+         5: invokespecial #59                 // Method Lambdas$1."<init>":(J)V
+         8: areturn
+        line 34: 0
+
+  static long use(java.util.function.LongUnaryOperator, long);
+    descriptor: (Ljava/util/function/LongUnaryOperator;J)J
+    flags: (0x0008) ACC_STATIC
+    Code:
+      stack=3, locals=3, args_size=2
+         0: aload_0
+         1: lload_1
+         2: invokeinterface #62,  3           // InterfaceMethod java/util/function/LongUnaryOperator.applyAsLong:(J)J
+         7: lreturn
+        line 48: 0
+
+  public static void main(java.lang.String[]);
+    descriptor: ([Ljava/lang/String;)V
+    flags: (0x0009) ACC_PUBLIC, ACC_STATIC
+    Code:
+      stack=7, locals=1, args_size=1
+         0: getstatic     #67                 // Field java/lang/System.out:Ljava/io/PrintStream;
+         3: ldc2_w        #73                 // long 3l
+         6: invokestatic  #75                 // Method capLong:(J)Ljava/util/function/LongUnaryOperator;
+         9: ldc2_w        #80                 // long 4l
+        12: invokestatic  #82                 // Method use:(Ljava/util/function/LongUnaryOperator;J)J
+        15: invokestatic  #86                 // Method nonCapturing:()Ljava/util/function/LongUnaryOperator;
+        18: lconst_1
+        19: invokestatic  #82                 // Method use:(Ljava/util/function/LongUnaryOperator;J)J
+        22: ladd
+        23: new           #89                 // class Lambdas$AddK
+        26: dup
+        27: ldc2_w        #91                 // long 2l
+        30: invokespecial #93                 // Method Lambdas$AddK."<init>":(J)V
+        33: lconst_1
+        34: invokestatic  #82                 // Method use:(Ljava/util/function/LongUnaryOperator;J)J
+        37: ladd
+        38: invokevirtual #94                 // Method java/io/PrintStream.println:(J)V
+        41: getstatic     #67                 // Field java/lang/System.out:Ljava/io/PrintStream;
+        44: invokestatic  #86                 // Method nonCapturing:()Ljava/util/function/LongUnaryOperator;
+        47: invokestatic  #86                 // Method nonCapturing:()Ljava/util/function/LongUnaryOperator;
+        50: if_acmpne     57
+        53: iconst_1
+        54: goto          58
+        57: iconst_0
+        58: invokevirtual #99                 // Method java/io/PrintStream.println:(Z)V
+        61: getstatic     #67                 // Field java/lang/System.out:Ljava/io/PrintStream;
+        64: lconst_1
+        65: invokestatic  #75                 // Method capLong:(J)Ljava/util/function/LongUnaryOperator;
+        68: lconst_1
+        69: invokestatic  #75                 // Method capLong:(J)Ljava/util/function/LongUnaryOperator;
+        72: if_acmpne     79
+        75: iconst_1
+        76: goto          80
+        79: iconst_0
+        80: invokevirtual #99                 // Method java/io/PrintStream.println:(Z)V
+        83: getstatic     #67                 // Field java/lang/System.out:Ljava/io/PrintStream;
+        86: lconst_1
+        87: invokestatic  #75                 // Method capLong:(J)Ljava/util/function/LongUnaryOperator;
+        90: invokeinterface #102,  1          // InterfaceMethod java/util/function/LongUnaryOperator.getClass:()Ljava/lang/Class;
+        95: invokestatic  #106                // Method java/lang/String.valueOf:(Ljava/lang/Object;)Ljava/lang/String;
+        98: lconst_1
+        99: invokestatic  #75                 // Method capLong:(J)Ljava/util/function/LongUnaryOperator;
+       102: invokeinterface #112,  1          // InterfaceMethod java/util/function/LongUnaryOperator.getClass:()Ljava/lang/Class;
+       107: invokevirtual #113                // Method java/lang/Class.isHidden:()Z
+       110: invokedynamic #119,  0            // InvokeDynamic #14:makeConcatWithConstants:(Ljava/lang/String;Z)Ljava/lang/String;
+       115: invokevirtual #123                // Method java/io/PrintStream.println:(Ljava/lang/String;)V
+       118: getstatic     #67                 // Field java/lang/System.out:Ljava/io/PrintStream;
+       121: invokestatic  #86                 // Method nonCapturing:()Ljava/util/function/LongUnaryOperator;
+       124: invokeinterface #126,  1          // InterfaceMethod java/util/function/LongUnaryOperator.getClass:()Ljava/lang/Class;
+       129: invokestatic  #106                // Method java/lang/String.valueOf:(Ljava/lang/Object;)Ljava/lang/String;
+       132: lconst_1
+       133: invokestatic  #75                 // Method capLong:(J)Ljava/util/function/LongUnaryOperator;
+       136: invokeinterface #127,  1          // InterfaceMethod java/util/function/LongUnaryOperator.getClass:()Ljava/lang/Class;
+       141: invokevirtual #128                // Method java/lang/Class.getDeclaredFields:()[Ljava/lang/reflect/Field;
+       144: arraylength
+       145: invokedynamic #132,  0            // InvokeDynamic #15:makeConcatWithConstants:(Ljava/lang/String;I)Ljava/lang/String;
+       150: invokevirtual #123                // Method java/io/PrintStream.println:(Ljava/lang/String;)V
+       153: return
+        line 51: 0
+        line 52: 41
+        line 53: 61
+        line 54: 83
+        line 55: 118
+        line 56: 153
+      StackMapTable: number_of_entries = 4
+        frame_type = 121 /* same_locals_1_stack_item */
+          stack = [ class java/io/PrintStream ]
+        frame_type = 255 /* full_frame */
+          offset_delta = 0
+          locals = [ class "[Ljava/lang/String;" ]
+          stack = [ class java/io/PrintStream, int ]
+        frame_type = 84 /* same_locals_1_stack_item */
+          stack = [ class java/io/PrintStream ]
+        frame_type = 255 /* full_frame */
+          offset_delta = 0
+          locals = [ class "[Ljava/lang/String;" ]
+          stack = [ class java/io/PrintStream, int ]
+
+  private long lambda$capThis$0(long);
+    descriptor: (J)J
+    flags: (0x1002) ACC_PRIVATE, ACC_SYNTHETIC
+    Code:
+      stack=3, locals=3, args_size=2
+         0: aload_0
+         1: lload_1
+         2: invokevirtual #135                // Method inst:(J)J
+         5: lreturn
+        line 24: 0
+
+  private static long lambda$custom$0(long, long, long);
+    descriptor: (JJJ)J
+    flags: (0x100a) ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC
+    Code:
+      stack=4, locals=6, args_size=3
+         0: lload_2
+         1: lload         4
+         3: ladd
+         4: lload_0
+         5: ladd
+         6: lreturn
+        line 22: 0
+
+  private static long lambda$primBi$0(long, long);
+    descriptor: (JJ)J
+    flags: (0x100a) ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC
+    Code:
+      stack=4, locals=4, args_size=2
+         0: lload_0
+         1: lload_2
+         2: ladd
+         3: lreturn
+        line 21: 0
+
+  private static java.lang.Long lambda$boxedBi$0(java.lang.Long, java.lang.Long);
+    descriptor: (Ljava/lang/Long;Ljava/lang/Long;)Ljava/lang/Long;
+    flags: (0x100a) ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC
+    Code:
+      stack=4, locals=2, args_size=2
+         0: aload_0
+         1: invokevirtual #138                // Method java/lang/Long.longValue:()J
+         4: aload_1
+         5: invokevirtual #138                // Method java/lang/Long.longValue:()J
+         8: ladd
+         9: invokestatic  #144                // Method java/lang/Long.valueOf:(J)Ljava/lang/Long;
+        12: areturn
+        line 20: 0
+
+  private static long lambda$toLong$0(java.lang.Object);
+    descriptor: (Ljava/lang/Object;)J
+    flags: (0x100a) ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC
+    Code:
+      stack=2, locals=1, args_size=1
+         0: aload_0
+         1: invokevirtual #147                // Method java/lang/Object.hashCode:()I
+         4: i2l
+         5: lreturn
+        line 19: 0
+
+  private static java.lang.Long lambda$boxedSupplier$0(long);
+    descriptor: (J)Ljava/lang/Long;
+    flags: (0x100a) ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC
+    Code:
+      stack=2, locals=2, args_size=1
+         0: lload_0
+         1: invokestatic  #144                // Method java/lang/Long.valueOf:(J)Ljava/lang/Long;
+         4: areturn
+        line 18: 0
+
+  private static int lambda$capInt$0(int);
+    descriptor: (I)I
+    flags: (0x100a) ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC
+    Code:
+      stack=1, locals=1, args_size=1
+         0: iload_0
+         1: ireturn
+        line 17: 0
+
+  private static java.lang.String lambda$capObj$0(java.lang.String, java.lang.String);
+    descriptor: (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+    flags: (0x100a) ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC
+    Code:
+      stack=2, locals=2, args_size=2
+         0: aload_1
+         1: aload_0
+         2: invokedynamic #151,  0            // InvokeDynamic #16:makeConcatWithConstants:(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+         7: areturn
+        line 16: 0
+
+  private static double lambda$capDouble$0(double, double);
+    descriptor: (DD)D
+    flags: (0x100a) ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC
+    Code:
+      stack=4, locals=4, args_size=2
+         0: dload_2
+         1: dload_0
+         2: dmul
+         3: dreturn
+        line 15: 0
+
+  private static long lambda$capLong$0(long, long);
+    descriptor: (JJ)J
+    flags: (0x100a) ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC
+    Code:
+      stack=4, locals=4, args_size=2
+         0: lload_2
+         1: lload_0
+         2: ladd
+         3: lreturn
+        line 14: 0
+
+  private static long lambda$nonCapturing$0(long);
+    descriptor: (J)J
+    flags: (0x100a) ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC
+    Code:
+      stack=4, locals=2, args_size=1
+         0: lload_0
+         1: lconst_1
+         2: ladd
+         3: lreturn
+        line 12: 0
+}
+SourceFile: "Lambdas.java"
+NestMembers:
+  Lambdas$AddKRec
+  Lambdas$AddK
+  Lambdas$Fn1_O_O
+  Lambdas$Fn2_JJ_J
+  Lambdas$1
+BootstrapMethods:
+  0: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #210 (J)J
+      #211 REF_invokeStatic Lambdas.lambda$nonCapturing$0:(J)J
+      #210 (J)J
+  1: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #210 (J)J
+      #214 REF_invokeStatic Lambdas.lambda$capLong$0:(JJ)J
+      #210 (J)J
+  2: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #217 (D)D
+      #219 REF_invokeStatic Lambdas.lambda$capDouble$0:(DD)D
+      #217 (D)D
+  3: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #222 (Ljava/lang/Object;)Ljava/lang/Object;
+      #223 REF_invokeStatic Lambdas.lambda$capObj$0:(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+      #226 (Ljava/lang/String;)Ljava/lang/String;
+  4: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #228 ()I
+      #229 REF_invokeStatic Lambdas.lambda$capInt$0:(I)I
+      #228 ()I
+  5: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #232 ()Ljava/lang/Object;
+      #234 REF_invokeStatic Lambdas.lambda$boxedSupplier$0:(J)Ljava/lang/Long;
+      #237 ()Ljava/lang/Long;
+  6: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #239 (Ljava/lang/Object;)J
+      #240 REF_invokeStatic Lambdas.lambda$toLong$0:(Ljava/lang/Object;)J
+      #239 (Ljava/lang/Object;)J
+  7: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #243 (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+      #245 REF_invokeStatic Lambdas.lambda$boxedBi$0:(Ljava/lang/Long;Ljava/lang/Long;)Ljava/lang/Long;
+      #248 (Ljava/lang/Long;Ljava/lang/Long;)Ljava/lang/Long;
+  8: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #249 (JJ)J
+      #250 REF_invokeStatic Lambdas.lambda$primBi$0:(JJ)J
+      #249 (JJ)J
+  9: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #249 (JJ)J
+      #253 REF_invokeStatic Lambdas.lambda$custom$0:(JJJ)J
+      #249 (JJ)J
+  10: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #210 (J)J
+      #256 REF_invokeVirtual Lambdas.lambda$capThis$0:(J)J
+      #210 (J)J
+  11: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #249 (JJ)J
+      #259 REF_invokeStatic Lambdas.addK:(JJ)J
+      #249 (JJ)J
+  12: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #210 (J)J
+      #262 REF_invokeVirtual Lambdas.inst:(J)J
+      #210 (J)J
+  13: #273 REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #239 (Ljava/lang/Object;)J
+      #263 REF_invokeStatic Lambdas.hashOf:(LLambdas;)J
+      #266 (LLambdas;)J
+  14: #280 REF_invokeStatic java/lang/invoke/StringConcatFactory.makeConcatWithConstants:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #267 \u0001 hidden=\u0001
+  15: #280 REF_invokeStatic java/lang/invoke/StringConcatFactory.makeConcatWithConstants:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #269 \u0001 \u0001 fields
+  16: #280 REF_invokeStatic java/lang/invoke/StringConcatFactory.makeConcatWithConstants:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;
+    Method arguments:
+      #271 \u0001\u0001
+InnerClasses:
+  static #287= #207 of #76;               // Fn2_JJ_J=class Lambdas$Fn2_JJ_J of class Lambdas
+  #57;                                    // class Lambdas$1
+  static final #288= #89 of #76;          // AddK=class Lambdas$AddK of class Lambdas
+  static final #289= #203 of #76;         // AddKRec=class Lambdas$AddKRec of class Lambdas
+  static #290= #205 of #76;               // Fn1_O_O=class Lambdas$Fn1_O_O of class Lambdas
+  public static final #295= #291 of #293; // Lookup=class java/lang/invoke/MethodHandles$Lookup of class java/lang/invoke/MethodHandles

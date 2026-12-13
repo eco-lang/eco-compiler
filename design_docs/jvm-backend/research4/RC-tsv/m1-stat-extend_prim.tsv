@@ -1,0 +1,19 @@
+key...	count
+stamped-sat	-/-	22686
+generic-segmentation_unknown	-/-	6562
+generic-segmentation_unknown	arg/-	4288
+typed-partial	-/-	3324
+stamped-sat	arg/-	1910
+typed-partial-flat	-/-	1417
+typed-sat	-/-	1372
+typed-partial	arg/-	149
+stamped-sat	-/res	138
+stamped-sat	arg/res	106
+typed-sat	arg/res	98
+generic-generic_apply	-/-	89
+typed-partial-flat	arg/-	33
+typed-sat	arg/-	23
+generic-segmentation_unknown	arg/res	13
+generic-segmentation_unknown	-/res	10
+typed-sat	-/res	9
+generic-generic_apply	arg/-	8

@@ -2,7 +2,6 @@ package eco.kernel.elm;
 
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Task;
-import eco.runtime.ElmChar;
 
 /**
  * The elm/core {@code Scheduler} kernel ({@code Elm_Kernel_Scheduler_*}, sub-plan 06 step 3; C++
@@ -11,8 +10,8 @@ import eco.runtime.ElmChar;
  * synchronous Bindings, so they act each time the task is stepped, not when it is built.
  *
  * <p>The {@code _Int}, {@code _Float} and {@code _Char} variants are the compiler's choice for a
- * primitive payload (KernelAbi.elm, by the payload): natively the Task holds it raw with its slot
- * kind; on the JVM a Task's value is boxed (D4), so they box and are otherwise the root.
+ * primitive payload (KernelAbi.elm, by the payload): the Task holds it raw with its slot kind, as
+ * natively (HEAP_089), and the scheduler hands it on through the callback's typed entry.
  */
 public final class Scheduler {
     private Scheduler() {}
@@ -22,15 +21,15 @@ public final class Scheduler {
     }
 
     public static Object succeed_Int(long value) {
-        return Task.succeed(value);
+        return Task.succeedJ(value);
     }
 
     public static Object succeed_Float(double value) {
-        return Task.succeed(value);
+        return Task.succeedD(value);
     }
 
     public static Object succeed_Char(int value) {
-        return Task.succeed(ElmChar.of(value));
+        return Task.succeedC(value);
     }
 
     public static Object fail(Object error) {
@@ -38,18 +37,18 @@ public final class Scheduler {
     }
 
     public static Object fail_Int(long error) {
-        return Task.fail(error);
+        return Task.failJ(error);
     }
 
     public static Object fail_Float(double error) {
-        return Task.fail(error);
+        return Task.failD(error);
     }
 
     public static Object fail_Char(int error) {
-        return Task.fail(ElmChar.of(error));
+        return Task.failC(error);
     }
 
-    /** {@code andThen : (a -> Task x b) -> Task x a -> Task x b}; the callback is applied through {@code Closure.apply}. */
+    /** {@code andThen : (a -> Task x b) -> Task x a -> Task x b}; the callback is applied through the entry of the result's kind (Task.applyResult). */
     public static Object andThen(Object callback, Object task) {
         return Task.andThen(callback, task);
     }

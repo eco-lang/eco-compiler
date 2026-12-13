@@ -12,13 +12,11 @@ import eco.kernel.io.net.Transport;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Tasks;
 import java.nio.channels.ServerSocketChannel;
-import java.util.ArrayDeque;
+import eco.runtime.LongDeque;
+import eco.runtime.LongMap;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.Iterator;
+import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
-import java.util.TreeMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.IntConsumer;
 
@@ -51,7 +49,7 @@ public final class HttpTables {
         boolean closed;
         EventLoop.Hold subHold;
         final List<Tasks.Completion> closeWaiters = new ArrayList<>();
-        final ArrayDeque<Long> parked = new ArrayDeque<>();
+        final LongDeque parked = new LongDeque();
         long parkedBytes;
     }
 
@@ -68,9 +66,9 @@ public final class HttpTables {
     private static final ConcurrentLinkedQueue<HttpEvent> QUEUE = new ConcurrentLinkedQueue<>();
     private static volatile boolean parkedReady;
     private static boolean installed;
-    private static final Map<Long, ServerEntry> SERVERS = new HashMap<>();
-    private static final Map<Long, KeyEntry> KEYS = new HashMap<>();
-    private static final Map<Long, Tasks.Completion> TOKENS = new HashMap<>();
+    private static final LongMap<ServerEntry> SERVERS = new LongMap<>();
+    private static final LongMap<KeyEntry> KEYS = new LongMap<>();
+    private static final LongMap<Tasks.Completion> TOKENS = new LongMap<>();
     private static long nextServerId = 1;
     private static long nextToken = 1;
     private static ManagerHooks hooks;
@@ -226,14 +224,16 @@ public final class HttpTables {
     }
 
     private static void deliverParked() {
-        List<Long> ids = new ArrayList<>();
-        for (Map.Entry<Long, ServerEntry> e : SERVERS.entrySet()) {
-            if (!e.getValue().parked.isEmpty() && hasSubscriber(e.getKey())) {
-                ids.add(e.getKey());
+        long[] ids = SERVERS.keys();
+        Arrays.sort(ids);
+        int n = 0;
+        for (long id : ids) {
+            if (!SERVERS.get(id).parked.isEmpty() && hasSubscriber(id)) {
+                ids[n++] = id;
             }
         }
-        ids.sort(null);
-        for (long id : ids) {
+        for (int i = 0; i < n; i++) {
+            long id = ids[i];
             while (true) {
                 ServerEntry s = SERVERS.get(id);
                 if (s == null || s.parked.isEmpty() || !hasSubscriber(id)) {
@@ -274,13 +274,13 @@ public final class HttpTables {
             e.subHold.release();
             e.subHold = null;
         }
-        for (Iterator<Map.Entry<Long, KeyEntry>> it = KEYS.entrySet().iterator(); it.hasNext();) {
-            KeyEntry k = it.next().getValue();
+        for (long key : KEYS.keys()) {
+            KeyEntry k = KEYS.get(key);
             if (k.gone && k.serverId == id) {
-                it.remove();
+                KEYS.remove(key);
             }
         }
-        for (long key : new ArrayList<>(e.parked)) {
+        for (long key : e.parked.toArray()) {
             respond503(key);
         }
         for (Tasks.Completion c : e.closeWaiters) {
@@ -365,7 +365,7 @@ public final class HttpTables {
             s.subHold.release();
             s.subHold = null;
         }
-        List<Long> parked = new ArrayList<>(s.parked);
+        long[] parked = s.parked.toArray();
         s.parked.clear();
         s.parkedBytes = 0;
         for (long key : parked) {
@@ -423,9 +423,11 @@ public final class HttpTables {
     /** {@code httpTablesSubscriptionsChanged}. */
     public static void subscriptionsChanged() {
         ensure();
-        for (Map.Entry<Long, ServerEntry> kv : new TreeMap<>(SERVERS).entrySet()) {
-            ServerEntry e = kv.getValue();
-            boolean want = !e.closed && hasSubscriber(kv.getKey());
+        long[] ids = SERVERS.keys();
+        Arrays.sort(ids);
+        for (long id : ids) {
+            ServerEntry e = SERVERS.get(id);
+            boolean want = !e.closed && hasSubscriber(id);
             if (want && e.subHold == null) {
                 e.subHold = EventLoop.acquireHold(EventLoop.HoldKind.SUBSCRIPTION, "Http.Server.onRequest");
             }
@@ -434,8 +436,8 @@ public final class HttpTables {
                 e.subHold = null;
             }
         }
-        for (Map.Entry<Long, ServerEntry> kv : SERVERS.entrySet()) {
-            if (!kv.getValue().parked.isEmpty() && hasSubscriber(kv.getKey())) {
+        for (long id : ids) {
+            if (!SERVERS.get(id).parked.isEmpty() && hasSubscriber(id)) {
                 parkedReady = true;
                 return;
             }

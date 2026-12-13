@@ -41,17 +41,22 @@ public final class Debug {
 
     /** {@code Elm_Kernel_Debug_toString_typed_Int}: a raw Int (slot kind 1). */
     public static Object toString_typed_Int(long value, long typeId) {
-        return Rt.debugToStringSlot(Long.valueOf(value), 1, typeId);
+        return slot(1, value, typeId);
     }
 
     /** {@code Elm_Kernel_Debug_toString_typed_Float}: a raw Float (slot kind 2). */
     public static Object toString_typed_Float(double value, long typeId) {
-        return Rt.debugToStringSlot(Double.valueOf(value), 2, typeId);
+        return slot(2, Double.doubleToRawLongBits(value), typeId);
     }
 
     /** {@code Elm_Kernel_Debug_toString_typed_Char}: a raw Char (slot kind 3). */
     public static Object toString_typed_Char(int value, long typeId) {
-        return Rt.debugToStringSlot(eco.runtime.ElmChar.of(value), 3, typeId);
+        return slot(3, value, typeId);
+    }
+
+    /** {@code eco_value_to_string_typed_slot} of a raw slot (kind 1..3, its bits), printed without a box. */
+    private static Object slot(int kind, long bits, long typeId) {
+        return Rt.fromJavaString(DebugOutput.sanitize(Printer.toStringTypedSlotRaw(kind, bits, typeId)));
     }
 
     /**

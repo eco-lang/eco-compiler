@@ -188,6 +188,12 @@ void Stackifier::classify() {
                 continue;
             }
             Operation *u = *r.getUsers().begin();
+            // Not an argument of the superclass constructor call on `this`: that call loads `this`
+            // where it stands, so its arguments are produced after it (re-emitted there).
+            auto super_init = dyn_cast<InvokeSpecialInitOp>(u);
+            if (super_init && isParam(super_init.getReceiver())) {
+                continue;
+            }
             if (u->getBlock() == &b && !isSunk(u) && !(u->getNumResults() == 1 && remat_ops.contains(u))) {
                 tentative.insert(&op);
             }

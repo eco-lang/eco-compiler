@@ -3,17 +3,17 @@ package eco.kernel.elm.time;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Manager;
 import eco.kernel.platform.Router;
+import eco.kernel.platform.KSlot;
 import eco.kernel.platform.Task;
 import eco.runtime.Closure;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
+import eco.runtime.LongDeque;
+import eco.runtime.LongMap;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
 import java.util.ArrayList;
-import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * The effect manager of elm/time, home {@code "Time"}: a port of
@@ -54,7 +54,16 @@ public final class TimeManager implements Manager {
         }
     }
 
-    private final Map<Double, Interval> intervals = new LinkedHashMap<>();
+    /**
+     * The entries by interval, keyed by {@link #key} (the interval's bits: the same equality as the
+     * {@code Double} keys of a map, with -0 folded); in insertion order, as the LinkedHashMap it was.
+     */
+    private final LongMap<Interval> intervals = new LongMap<>();
+
+    /** The map key of a folded interval: {@code Double.equals} as a {@code long}, no box. */
+    private static long key(double interval) {
+        return Double.doubleToLongBits(interval);
+    }
     private long nextGeneration = 1;
 
     /** {@code CTOR_TIME_EVERY} (TimeCtors.hpp:14). */
@@ -78,7 +87,7 @@ public final class TimeManager implements Manager {
      */
     private void scheduleTick(double intervalMs, long generation) {
         EventLoop.Timer t = EventLoop.scheduleCallback(tickDelayMs(intervalMs), () -> tick(intervalMs, generation));
-        Interval e = intervals.get(intervalMs);
+        Interval e = intervals.get(key(intervalMs));
         if (e != null && e.generation == generation) {
             e.tick = t;
         }
@@ -91,16 +100,16 @@ public final class TimeManager implements Manager {
      * natively (a send that changes the subscriptions does not change this round).
      */
     private void tick(double intervalMs, long generation) {
-        Interval e = intervals.get(intervalMs);
+        Interval e = intervals.get(key(intervalMs));
         if (e == null || e.generation != generation) {
             return;
         }
         Router router = e.router;
         List<Object> taggers = e.taggers;
-        Object posix = Shapes.custom(0, new Object[] {System.currentTimeMillis()});
+        Object posix = Shapes.customJ(0, System.currentTimeMillis()); // Posix ms
         for (Object tagger : taggers) {
-            Object msg = Closure.apply1(tagger, posix);
-            router.sendToApp(msg);
+            // The message in the tagger's own result kind (PLAT_MSG_001): a Float message stays raw.
+            router.sendToApp(new KSlot().set(posix).mapBy(tagger));
         }
         scheduleTick(intervalMs, generation);
     }
@@ -114,43 +123,50 @@ public final class TimeManager implements Manager {
     /** {@code timeOnEffectsEvaluator} (TimeEffectManager.cpp:208-301). Returns {@code Task.succeed []}. */
     @Override
     public Task onEffects(Router router, List<Object> cmds, List<Object> subs, Object state) {
-        LinkedHashMap<Double, List<Object>> requested = new LinkedHashMap<>();
+        LongMap<List<Object>> requested = new LongMap<>();
         for (Object sub : subs) {
             if (sub instanceof Custom c && c.tag() == CTOR_TIME_EVERY) {
                 double interval = c.getDouble(0);
                 if (Double.isNaN(interval)) {
                     continue;
                 }
-                requested.computeIfAbsent(fold(interval), k -> new ArrayList<>()).add(c.get(1));
+                long k = key(fold(interval));
+                List<Object> taggers = requested.get(k);
+                if (taggers == null) {
+                    taggers = new ArrayList<>();
+                    requested.put(k, taggers);
+                }
+                taggers.add(c.get(1));
             }
         }
 
         List<EventLoop.Timer> toCancel = new ArrayList<>();
-        List<Double> toStart = new ArrayList<>();
-        for (Iterator<Map.Entry<Double, Interval>> it = intervals.entrySet().iterator(); it.hasNext();) {
-            Map.Entry<Double, Interval> e = it.next();
-            if (!requested.containsKey(e.getKey())) {
-                if (e.getValue().tick != null) {
-                    toCancel.add(e.getValue().tick);
+        LongDeque toStart = new LongDeque();
+        for (long k : intervals.keys()) {
+            if (!requested.containsKey(k)) {
+                Interval e = intervals.remove(k);
+                if (e.tick != null) {
+                    toCancel.add(e.tick);
                 }
-                it.remove();
             }
         }
-        for (Map.Entry<Double, List<Object>> r : requested.entrySet()) {
-            Interval e = intervals.get(r.getKey());
+        for (long k : requested.keys()) {
+            List<Object> taggers = requested.get(k);
+            Interval e = intervals.get(k);
             if (e == null) {
-                intervals.put(r.getKey(), new Interval(nextGeneration++, r.getValue(), router));
-                toStart.add(r.getKey());
+                intervals.put(k, new Interval(nextGeneration++, taggers, router));
+                toStart.add(k);
             } else {
-                e.taggers = r.getValue();
+                e.taggers = taggers;
                 e.router = router;
             }
         }
         for (EventLoop.Timer t : toCancel) {
             EventLoop.withdraw(t);
         }
-        for (double ms : toStart) {
-            scheduleTick(ms, intervals.get(ms).generation);
+        while (!toStart.isEmpty()) {
+            long k = toStart.pollFirst();
+            scheduleTick(Double.longBitsToDouble(k), intervals.get(k).generation);
         }
         return Task.succeed(Empty.INSTANCE);
     }
@@ -181,9 +197,9 @@ public final class TimeManager implements Manager {
         if (!(sub instanceof Custom c) || c.tag() != CTOR_TIME_EVERY) {
             return sub;
         }
-        Object interval = c.get(0);
+        double interval = c.getDouble(0);
         Object tagger = c.get(1);
-        Object composed = Closure.ofFn1(posix -> Closure.apply1(mapper, Closure.apply1(tagger, posix)));
-        return Shapes.custom(CTOR_TIME_EVERY, new Object[] {interval, composed});
+        Object composed = KSlot.compose(mapper, tagger);
+        return Shapes.customDO(CTOR_TIME_EVERY, interval, composed);
     }
 }

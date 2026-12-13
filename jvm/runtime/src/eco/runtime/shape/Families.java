@@ -2,7 +2,9 @@
 package eco.runtime.shape;
 
 import eco.runtime.Cons;
+import eco.runtime.Custom;
 import eco.runtime.ElmChar;
+import eco.runtime.Record;
 import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
@@ -10,7 +12,8 @@ import eco.runtime.Tuple3;
 /**
  * The factory of the fixed families: picks the member from the runtime classes of the values
  * ({@link Shapes#kindOf}: Long Int, Double Float, ElmChar Char, anything else boxed; master plan F7)
- * and unboxes into its typed constructor. {@link Shapes} calls it for every tuple and list cell.
+ * and unboxes into its typed constructor. {@link Shapes} calls it for every tuple and list cell, and
+ * for every record or constructor of up to three slots that no program class overrides.
  */
 public final class Families {
     private Families() {}
@@ -114,6 +117,210 @@ public final class Families {
             case 62 -> new Tuple3CCD(((ElmChar) a).code, ((ElmChar) b).code, ((Double) c).doubleValue());
             case 63 -> new Tuple3CCC(((ElmChar) a).code, ((ElmChar) b).code, ((ElmChar) c).code);
             default -> new Tuple3OOO(a, b, c);
+        };
+    }
+
+    /**
+     * The record of 1 to 3 boxed slots as the fixed class of the values' layout (the layout code
+     * is a 1 bit, then two bits per slot kind); null for any other number of slots.
+     */
+    public static Record record(Object[] boxed) {
+        int n = boxed.length;
+        if (n == 0 || n > 3) {
+            return null;
+        }
+        int code = 1;
+        for (Object v : boxed) {
+            code = (code << 2) | Shapes.kindOf(v);
+        }
+        return switch (code) {
+            case 4 -> new RecordO(boxed[0]);
+            case 5 -> new RecordJ(((Long) boxed[0]).longValue());
+            case 6 -> new RecordD(((Double) boxed[0]).doubleValue());
+            case 7 -> new RecordC(((ElmChar) boxed[0]).code);
+            case 16 -> new RecordO2(boxed[0], boxed[1]);
+            case 17 -> new RecordOJ(boxed[0], ((Long) boxed[1]).longValue());
+            case 18 -> new RecordOD(boxed[0], ((Double) boxed[1]).doubleValue());
+            case 19 -> new RecordOC(boxed[0], ((ElmChar) boxed[1]).code);
+            case 20 -> new RecordJO(((Long) boxed[0]).longValue(), boxed[1]);
+            case 21 -> new RecordJ2(((Long) boxed[0]).longValue(), ((Long) boxed[1]).longValue());
+            case 22 -> new RecordJD(((Long) boxed[0]).longValue(), ((Double) boxed[1]).doubleValue());
+            case 23 -> new RecordJC(((Long) boxed[0]).longValue(), ((ElmChar) boxed[1]).code);
+            case 24 -> new RecordDO(((Double) boxed[0]).doubleValue(), boxed[1]);
+            case 25 -> new RecordDJ(((Double) boxed[0]).doubleValue(), ((Long) boxed[1]).longValue());
+            case 26 -> new RecordD2(((Double) boxed[0]).doubleValue(), ((Double) boxed[1]).doubleValue());
+            case 27 -> new RecordDC(((Double) boxed[0]).doubleValue(), ((ElmChar) boxed[1]).code);
+            case 28 -> new RecordCO(((ElmChar) boxed[0]).code, boxed[1]);
+            case 29 -> new RecordCJ(((ElmChar) boxed[0]).code, ((Long) boxed[1]).longValue());
+            case 30 -> new RecordCD(((ElmChar) boxed[0]).code, ((Double) boxed[1]).doubleValue());
+            case 31 -> new RecordC2(((ElmChar) boxed[0]).code, ((ElmChar) boxed[1]).code);
+            case 64 -> new RecordO3(boxed[0], boxed[1], boxed[2]);
+            case 65 -> new RecordO2J(boxed[0], boxed[1], ((Long) boxed[2]).longValue());
+            case 66 -> new RecordO2D(boxed[0], boxed[1], ((Double) boxed[2]).doubleValue());
+            case 67 -> new RecordO2C(boxed[0], boxed[1], ((ElmChar) boxed[2]).code);
+            case 68 -> new RecordOJO(boxed[0], ((Long) boxed[1]).longValue(), boxed[2]);
+            case 69 -> new RecordOJ2(boxed[0], ((Long) boxed[1]).longValue(), ((Long) boxed[2]).longValue());
+            case 70 -> new RecordOJD(boxed[0], ((Long) boxed[1]).longValue(), ((Double) boxed[2]).doubleValue());
+            case 71 -> new RecordOJC(boxed[0], ((Long) boxed[1]).longValue(), ((ElmChar) boxed[2]).code);
+            case 72 -> new RecordODO(boxed[0], ((Double) boxed[1]).doubleValue(), boxed[2]);
+            case 73 -> new RecordODJ(boxed[0], ((Double) boxed[1]).doubleValue(), ((Long) boxed[2]).longValue());
+            case 74 -> new RecordOD2(boxed[0], ((Double) boxed[1]).doubleValue(), ((Double) boxed[2]).doubleValue());
+            case 75 -> new RecordODC(boxed[0], ((Double) boxed[1]).doubleValue(), ((ElmChar) boxed[2]).code);
+            case 76 -> new RecordOCO(boxed[0], ((ElmChar) boxed[1]).code, boxed[2]);
+            case 77 -> new RecordOCJ(boxed[0], ((ElmChar) boxed[1]).code, ((Long) boxed[2]).longValue());
+            case 78 -> new RecordOCD(boxed[0], ((ElmChar) boxed[1]).code, ((Double) boxed[2]).doubleValue());
+            case 79 -> new RecordOC2(boxed[0], ((ElmChar) boxed[1]).code, ((ElmChar) boxed[2]).code);
+            case 80 -> new RecordJO2(((Long) boxed[0]).longValue(), boxed[1], boxed[2]);
+            case 81 -> new RecordJOJ(((Long) boxed[0]).longValue(), boxed[1], ((Long) boxed[2]).longValue());
+            case 82 -> new RecordJOD(((Long) boxed[0]).longValue(), boxed[1], ((Double) boxed[2]).doubleValue());
+            case 83 -> new RecordJOC(((Long) boxed[0]).longValue(), boxed[1], ((ElmChar) boxed[2]).code);
+            case 84 -> new RecordJ2O(((Long) boxed[0]).longValue(), ((Long) boxed[1]).longValue(), boxed[2]);
+            case 85 -> new RecordJ3(((Long) boxed[0]).longValue(), ((Long) boxed[1]).longValue(), ((Long) boxed[2]).longValue());
+            case 86 -> new RecordJ2D(((Long) boxed[0]).longValue(), ((Long) boxed[1]).longValue(), ((Double) boxed[2]).doubleValue());
+            case 87 -> new RecordJ2C(((Long) boxed[0]).longValue(), ((Long) boxed[1]).longValue(), ((ElmChar) boxed[2]).code);
+            case 88 -> new RecordJDO(((Long) boxed[0]).longValue(), ((Double) boxed[1]).doubleValue(), boxed[2]);
+            case 89 -> new RecordJDJ(((Long) boxed[0]).longValue(), ((Double) boxed[1]).doubleValue(), ((Long) boxed[2]).longValue());
+            case 90 -> new RecordJD2(((Long) boxed[0]).longValue(), ((Double) boxed[1]).doubleValue(), ((Double) boxed[2]).doubleValue());
+            case 91 -> new RecordJDC(((Long) boxed[0]).longValue(), ((Double) boxed[1]).doubleValue(), ((ElmChar) boxed[2]).code);
+            case 92 -> new RecordJCO(((Long) boxed[0]).longValue(), ((ElmChar) boxed[1]).code, boxed[2]);
+            case 93 -> new RecordJCJ(((Long) boxed[0]).longValue(), ((ElmChar) boxed[1]).code, ((Long) boxed[2]).longValue());
+            case 94 -> new RecordJCD(((Long) boxed[0]).longValue(), ((ElmChar) boxed[1]).code, ((Double) boxed[2]).doubleValue());
+            case 95 -> new RecordJC2(((Long) boxed[0]).longValue(), ((ElmChar) boxed[1]).code, ((ElmChar) boxed[2]).code);
+            case 96 -> new RecordDO2(((Double) boxed[0]).doubleValue(), boxed[1], boxed[2]);
+            case 97 -> new RecordDOJ(((Double) boxed[0]).doubleValue(), boxed[1], ((Long) boxed[2]).longValue());
+            case 98 -> new RecordDOD(((Double) boxed[0]).doubleValue(), boxed[1], ((Double) boxed[2]).doubleValue());
+            case 99 -> new RecordDOC(((Double) boxed[0]).doubleValue(), boxed[1], ((ElmChar) boxed[2]).code);
+            case 100 -> new RecordDJO(((Double) boxed[0]).doubleValue(), ((Long) boxed[1]).longValue(), boxed[2]);
+            case 101 -> new RecordDJ2(((Double) boxed[0]).doubleValue(), ((Long) boxed[1]).longValue(), ((Long) boxed[2]).longValue());
+            case 102 -> new RecordDJD(((Double) boxed[0]).doubleValue(), ((Long) boxed[1]).longValue(), ((Double) boxed[2]).doubleValue());
+            case 103 -> new RecordDJC(((Double) boxed[0]).doubleValue(), ((Long) boxed[1]).longValue(), ((ElmChar) boxed[2]).code);
+            case 104 -> new RecordD2O(((Double) boxed[0]).doubleValue(), ((Double) boxed[1]).doubleValue(), boxed[2]);
+            case 105 -> new RecordD2J(((Double) boxed[0]).doubleValue(), ((Double) boxed[1]).doubleValue(), ((Long) boxed[2]).longValue());
+            case 106 -> new RecordD3(((Double) boxed[0]).doubleValue(), ((Double) boxed[1]).doubleValue(), ((Double) boxed[2]).doubleValue());
+            case 107 -> new RecordD2C(((Double) boxed[0]).doubleValue(), ((Double) boxed[1]).doubleValue(), ((ElmChar) boxed[2]).code);
+            case 108 -> new RecordDCO(((Double) boxed[0]).doubleValue(), ((ElmChar) boxed[1]).code, boxed[2]);
+            case 109 -> new RecordDCJ(((Double) boxed[0]).doubleValue(), ((ElmChar) boxed[1]).code, ((Long) boxed[2]).longValue());
+            case 110 -> new RecordDCD(((Double) boxed[0]).doubleValue(), ((ElmChar) boxed[1]).code, ((Double) boxed[2]).doubleValue());
+            case 111 -> new RecordDC2(((Double) boxed[0]).doubleValue(), ((ElmChar) boxed[1]).code, ((ElmChar) boxed[2]).code);
+            case 112 -> new RecordCO2(((ElmChar) boxed[0]).code, boxed[1], boxed[2]);
+            case 113 -> new RecordCOJ(((ElmChar) boxed[0]).code, boxed[1], ((Long) boxed[2]).longValue());
+            case 114 -> new RecordCOD(((ElmChar) boxed[0]).code, boxed[1], ((Double) boxed[2]).doubleValue());
+            case 115 -> new RecordCOC(((ElmChar) boxed[0]).code, boxed[1], ((ElmChar) boxed[2]).code);
+            case 116 -> new RecordCJO(((ElmChar) boxed[0]).code, ((Long) boxed[1]).longValue(), boxed[2]);
+            case 117 -> new RecordCJ2(((ElmChar) boxed[0]).code, ((Long) boxed[1]).longValue(), ((Long) boxed[2]).longValue());
+            case 118 -> new RecordCJD(((ElmChar) boxed[0]).code, ((Long) boxed[1]).longValue(), ((Double) boxed[2]).doubleValue());
+            case 119 -> new RecordCJC(((ElmChar) boxed[0]).code, ((Long) boxed[1]).longValue(), ((ElmChar) boxed[2]).code);
+            case 120 -> new RecordCDO(((ElmChar) boxed[0]).code, ((Double) boxed[1]).doubleValue(), boxed[2]);
+            case 121 -> new RecordCDJ(((ElmChar) boxed[0]).code, ((Double) boxed[1]).doubleValue(), ((Long) boxed[2]).longValue());
+            case 122 -> new RecordCD2(((ElmChar) boxed[0]).code, ((Double) boxed[1]).doubleValue(), ((Double) boxed[2]).doubleValue());
+            case 123 -> new RecordCDC(((ElmChar) boxed[0]).code, ((Double) boxed[1]).doubleValue(), ((ElmChar) boxed[2]).code);
+            case 124 -> new RecordC2O(((ElmChar) boxed[0]).code, ((ElmChar) boxed[1]).code, boxed[2]);
+            case 125 -> new RecordC2J(((ElmChar) boxed[0]).code, ((ElmChar) boxed[1]).code, ((Long) boxed[2]).longValue());
+            case 126 -> new RecordC2D(((ElmChar) boxed[0]).code, ((ElmChar) boxed[1]).code, ((Double) boxed[2]).doubleValue());
+            case 127 -> new RecordC3(((ElmChar) boxed[0]).code, ((ElmChar) boxed[1]).code, ((ElmChar) boxed[2]).code);
+            default -> throw new IllegalStateException("layout code " + code);
+        };
+    }
+
+    /**
+     * The constructor of 1 to 3 boxed slots as the fixed class of the values' layout (the layout code
+     * is a 1 bit, then two bits per slot kind); null for any other number of slots.
+     */
+    public static Custom custom(int tag, Object[] boxed) {
+        int n = boxed.length;
+        if (n == 0 || n > 3) {
+            return null;
+        }
+        int code = 1;
+        for (Object v : boxed) {
+            code = (code << 2) | Shapes.kindOf(v);
+        }
+        return switch (code) {
+            case 4 -> new CustomO(tag, boxed[0]);
+            case 5 -> new CustomJ(tag, ((Long) boxed[0]).longValue());
+            case 6 -> new CustomD(tag, ((Double) boxed[0]).doubleValue());
+            case 7 -> new CustomC(tag, ((ElmChar) boxed[0]).code);
+            case 16 -> new CustomO2(tag, boxed[0], boxed[1]);
+            case 17 -> new CustomOJ(tag, boxed[0], ((Long) boxed[1]).longValue());
+            case 18 -> new CustomOD(tag, boxed[0], ((Double) boxed[1]).doubleValue());
+            case 19 -> new CustomOC(tag, boxed[0], ((ElmChar) boxed[1]).code);
+            case 20 -> new CustomJO(tag, ((Long) boxed[0]).longValue(), boxed[1]);
+            case 21 -> new CustomJ2(tag, ((Long) boxed[0]).longValue(), ((Long) boxed[1]).longValue());
+            case 22 -> new CustomJD(tag, ((Long) boxed[0]).longValue(), ((Double) boxed[1]).doubleValue());
+            case 23 -> new CustomJC(tag, ((Long) boxed[0]).longValue(), ((ElmChar) boxed[1]).code);
+            case 24 -> new CustomDO(tag, ((Double) boxed[0]).doubleValue(), boxed[1]);
+            case 25 -> new CustomDJ(tag, ((Double) boxed[0]).doubleValue(), ((Long) boxed[1]).longValue());
+            case 26 -> new CustomD2(tag, ((Double) boxed[0]).doubleValue(), ((Double) boxed[1]).doubleValue());
+            case 27 -> new CustomDC(tag, ((Double) boxed[0]).doubleValue(), ((ElmChar) boxed[1]).code);
+            case 28 -> new CustomCO(tag, ((ElmChar) boxed[0]).code, boxed[1]);
+            case 29 -> new CustomCJ(tag, ((ElmChar) boxed[0]).code, ((Long) boxed[1]).longValue());
+            case 30 -> new CustomCD(tag, ((ElmChar) boxed[0]).code, ((Double) boxed[1]).doubleValue());
+            case 31 -> new CustomC2(tag, ((ElmChar) boxed[0]).code, ((ElmChar) boxed[1]).code);
+            case 64 -> new CustomO3(tag, boxed[0], boxed[1], boxed[2]);
+            case 65 -> new CustomO2J(tag, boxed[0], boxed[1], ((Long) boxed[2]).longValue());
+            case 66 -> new CustomO2D(tag, boxed[0], boxed[1], ((Double) boxed[2]).doubleValue());
+            case 67 -> new CustomO2C(tag, boxed[0], boxed[1], ((ElmChar) boxed[2]).code);
+            case 68 -> new CustomOJO(tag, boxed[0], ((Long) boxed[1]).longValue(), boxed[2]);
+            case 69 -> new CustomOJ2(tag, boxed[0], ((Long) boxed[1]).longValue(), ((Long) boxed[2]).longValue());
+            case 70 -> new CustomOJD(tag, boxed[0], ((Long) boxed[1]).longValue(), ((Double) boxed[2]).doubleValue());
+            case 71 -> new CustomOJC(tag, boxed[0], ((Long) boxed[1]).longValue(), ((ElmChar) boxed[2]).code);
+            case 72 -> new CustomODO(tag, boxed[0], ((Double) boxed[1]).doubleValue(), boxed[2]);
+            case 73 -> new CustomODJ(tag, boxed[0], ((Double) boxed[1]).doubleValue(), ((Long) boxed[2]).longValue());
+            case 74 -> new CustomOD2(tag, boxed[0], ((Double) boxed[1]).doubleValue(), ((Double) boxed[2]).doubleValue());
+            case 75 -> new CustomODC(tag, boxed[0], ((Double) boxed[1]).doubleValue(), ((ElmChar) boxed[2]).code);
+            case 76 -> new CustomOCO(tag, boxed[0], ((ElmChar) boxed[1]).code, boxed[2]);
+            case 77 -> new CustomOCJ(tag, boxed[0], ((ElmChar) boxed[1]).code, ((Long) boxed[2]).longValue());
+            case 78 -> new CustomOCD(tag, boxed[0], ((ElmChar) boxed[1]).code, ((Double) boxed[2]).doubleValue());
+            case 79 -> new CustomOC2(tag, boxed[0], ((ElmChar) boxed[1]).code, ((ElmChar) boxed[2]).code);
+            case 80 -> new CustomJO2(tag, ((Long) boxed[0]).longValue(), boxed[1], boxed[2]);
+            case 81 -> new CustomJOJ(tag, ((Long) boxed[0]).longValue(), boxed[1], ((Long) boxed[2]).longValue());
+            case 82 -> new CustomJOD(tag, ((Long) boxed[0]).longValue(), boxed[1], ((Double) boxed[2]).doubleValue());
+            case 83 -> new CustomJOC(tag, ((Long) boxed[0]).longValue(), boxed[1], ((ElmChar) boxed[2]).code);
+            case 84 -> new CustomJ2O(tag, ((Long) boxed[0]).longValue(), ((Long) boxed[1]).longValue(), boxed[2]);
+            case 85 -> new CustomJ3(tag, ((Long) boxed[0]).longValue(), ((Long) boxed[1]).longValue(), ((Long) boxed[2]).longValue());
+            case 86 -> new CustomJ2D(tag, ((Long) boxed[0]).longValue(), ((Long) boxed[1]).longValue(), ((Double) boxed[2]).doubleValue());
+            case 87 -> new CustomJ2C(tag, ((Long) boxed[0]).longValue(), ((Long) boxed[1]).longValue(), ((ElmChar) boxed[2]).code);
+            case 88 -> new CustomJDO(tag, ((Long) boxed[0]).longValue(), ((Double) boxed[1]).doubleValue(), boxed[2]);
+            case 89 -> new CustomJDJ(tag, ((Long) boxed[0]).longValue(), ((Double) boxed[1]).doubleValue(), ((Long) boxed[2]).longValue());
+            case 90 -> new CustomJD2(tag, ((Long) boxed[0]).longValue(), ((Double) boxed[1]).doubleValue(), ((Double) boxed[2]).doubleValue());
+            case 91 -> new CustomJDC(tag, ((Long) boxed[0]).longValue(), ((Double) boxed[1]).doubleValue(), ((ElmChar) boxed[2]).code);
+            case 92 -> new CustomJCO(tag, ((Long) boxed[0]).longValue(), ((ElmChar) boxed[1]).code, boxed[2]);
+            case 93 -> new CustomJCJ(tag, ((Long) boxed[0]).longValue(), ((ElmChar) boxed[1]).code, ((Long) boxed[2]).longValue());
+            case 94 -> new CustomJCD(tag, ((Long) boxed[0]).longValue(), ((ElmChar) boxed[1]).code, ((Double) boxed[2]).doubleValue());
+            case 95 -> new CustomJC2(tag, ((Long) boxed[0]).longValue(), ((ElmChar) boxed[1]).code, ((ElmChar) boxed[2]).code);
+            case 96 -> new CustomDO2(tag, ((Double) boxed[0]).doubleValue(), boxed[1], boxed[2]);
+            case 97 -> new CustomDOJ(tag, ((Double) boxed[0]).doubleValue(), boxed[1], ((Long) boxed[2]).longValue());
+            case 98 -> new CustomDOD(tag, ((Double) boxed[0]).doubleValue(), boxed[1], ((Double) boxed[2]).doubleValue());
+            case 99 -> new CustomDOC(tag, ((Double) boxed[0]).doubleValue(), boxed[1], ((ElmChar) boxed[2]).code);
+            case 100 -> new CustomDJO(tag, ((Double) boxed[0]).doubleValue(), ((Long) boxed[1]).longValue(), boxed[2]);
+            case 101 -> new CustomDJ2(tag, ((Double) boxed[0]).doubleValue(), ((Long) boxed[1]).longValue(), ((Long) boxed[2]).longValue());
+            case 102 -> new CustomDJD(tag, ((Double) boxed[0]).doubleValue(), ((Long) boxed[1]).longValue(), ((Double) boxed[2]).doubleValue());
+            case 103 -> new CustomDJC(tag, ((Double) boxed[0]).doubleValue(), ((Long) boxed[1]).longValue(), ((ElmChar) boxed[2]).code);
+            case 104 -> new CustomD2O(tag, ((Double) boxed[0]).doubleValue(), ((Double) boxed[1]).doubleValue(), boxed[2]);
+            case 105 -> new CustomD2J(tag, ((Double) boxed[0]).doubleValue(), ((Double) boxed[1]).doubleValue(), ((Long) boxed[2]).longValue());
+            case 106 -> new CustomD3(tag, ((Double) boxed[0]).doubleValue(), ((Double) boxed[1]).doubleValue(), ((Double) boxed[2]).doubleValue());
+            case 107 -> new CustomD2C(tag, ((Double) boxed[0]).doubleValue(), ((Double) boxed[1]).doubleValue(), ((ElmChar) boxed[2]).code);
+            case 108 -> new CustomDCO(tag, ((Double) boxed[0]).doubleValue(), ((ElmChar) boxed[1]).code, boxed[2]);
+            case 109 -> new CustomDCJ(tag, ((Double) boxed[0]).doubleValue(), ((ElmChar) boxed[1]).code, ((Long) boxed[2]).longValue());
+            case 110 -> new CustomDCD(tag, ((Double) boxed[0]).doubleValue(), ((ElmChar) boxed[1]).code, ((Double) boxed[2]).doubleValue());
+            case 111 -> new CustomDC2(tag, ((Double) boxed[0]).doubleValue(), ((ElmChar) boxed[1]).code, ((ElmChar) boxed[2]).code);
+            case 112 -> new CustomCO2(tag, ((ElmChar) boxed[0]).code, boxed[1], boxed[2]);
+            case 113 -> new CustomCOJ(tag, ((ElmChar) boxed[0]).code, boxed[1], ((Long) boxed[2]).longValue());
+            case 114 -> new CustomCOD(tag, ((ElmChar) boxed[0]).code, boxed[1], ((Double) boxed[2]).doubleValue());
+            case 115 -> new CustomCOC(tag, ((ElmChar) boxed[0]).code, boxed[1], ((ElmChar) boxed[2]).code);
+            case 116 -> new CustomCJO(tag, ((ElmChar) boxed[0]).code, ((Long) boxed[1]).longValue(), boxed[2]);
+            case 117 -> new CustomCJ2(tag, ((ElmChar) boxed[0]).code, ((Long) boxed[1]).longValue(), ((Long) boxed[2]).longValue());
+            case 118 -> new CustomCJD(tag, ((ElmChar) boxed[0]).code, ((Long) boxed[1]).longValue(), ((Double) boxed[2]).doubleValue());
+            case 119 -> new CustomCJC(tag, ((ElmChar) boxed[0]).code, ((Long) boxed[1]).longValue(), ((ElmChar) boxed[2]).code);
+            case 120 -> new CustomCDO(tag, ((ElmChar) boxed[0]).code, ((Double) boxed[1]).doubleValue(), boxed[2]);
+            case 121 -> new CustomCDJ(tag, ((ElmChar) boxed[0]).code, ((Double) boxed[1]).doubleValue(), ((Long) boxed[2]).longValue());
+            case 122 -> new CustomCD2(tag, ((ElmChar) boxed[0]).code, ((Double) boxed[1]).doubleValue(), ((Double) boxed[2]).doubleValue());
+            case 123 -> new CustomCDC(tag, ((ElmChar) boxed[0]).code, ((Double) boxed[1]).doubleValue(), ((ElmChar) boxed[2]).code);
+            case 124 -> new CustomC2O(tag, ((ElmChar) boxed[0]).code, ((ElmChar) boxed[1]).code, boxed[2]);
+            case 125 -> new CustomC2J(tag, ((ElmChar) boxed[0]).code, ((ElmChar) boxed[1]).code, ((Long) boxed[2]).longValue());
+            case 126 -> new CustomC2D(tag, ((ElmChar) boxed[0]).code, ((ElmChar) boxed[1]).code, ((Double) boxed[2]).doubleValue());
+            case 127 -> new CustomC3(tag, ((ElmChar) boxed[0]).code, ((ElmChar) boxed[1]).code, ((ElmChar) boxed[2]).code);
+            default -> throw new IllegalStateException("layout code " + code);
         };
     }
 }

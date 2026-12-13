@@ -60,6 +60,8 @@ public:
     virtual void iconst(i32 value) = 0;
     virtual void lconst(i64 value) = 0;
     virtual void dconst(double value) = 0;
+    // Pushes null (a java/lang/Object reference).
+    virtual void aconstNull() = 0;
     virtual void ldcString(std::string_view utf8) = 0;
     virtual void ldcMethodHandle(RefKind kind, std::string_view owner, std::string_view name,
                                  std::string_view descriptor, bool is_interface = false) = 0;
@@ -113,6 +115,8 @@ public:
     virtual void setSourceFile(std::string_view file_name) = 0;
     // The superclass (default java/lang/Object).
     virtual void setSuperName(std::string_view internal_name) = 0;
+    // The class access flags (default public final super; Acc::*).
+    virtual void setAccess(u16 access) = 0;
     virtual Status addField(u16 access, std::string_view name, std::string_view descriptor) = 0;
     // A builder for a method of this class (CodeBuilder's constructor).
     virtual std::unique_ptr<MethodBuilder> method(u16 access, std::string_view name, std::string_view descriptor) = 0;

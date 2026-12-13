@@ -7,8 +7,6 @@ import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -77,19 +75,12 @@ public final class JsonCheck {
 
     /** A closure of {@code arity} arguments that gives {@code f} of its arguments. */
     public static Object closureN(int arity, java.util.function.Function<Object[], Object> f) {
-        try {
-            var entry = MethodHandles.insertArguments(
-                    MethodHandles.lookup().findStatic(JsonCheck.class, "applyWith",
-                            MethodType.methodType(Object.class, java.util.function.Function.class, Object[].class)),
-                    0, f);
-            return Closure.create(entry, arity, new Object[0]);
-        } catch (ReflectiveOperationException e) {
-            throw new IllegalStateException(e);
-        }
-    }
-
-    static Object applyWith(java.util.function.Function<Object[], Object> f, Object[] slots) {
-        return f.apply(slots);
+        return new Closure(arity) {
+            @Override
+            public Object sat(Object[] a) {
+                return f.apply(a.clone());
+            }
+        };
     }
 
     /** elm-conformance JsonDecodeErrorTest's {@code shape}: the four constructors, each value re-encoded. */

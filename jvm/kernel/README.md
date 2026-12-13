@@ -16,3 +16,11 @@ by `cmake --build build --target jvm-runtime`. Each is a port of its C++ kernel 
   API in `design_docs/jvm-backend/platform.md`).
 - `io/`: the service machinery of the system kernels (errno, handle tables, libc through FFM, signals,
   streams, files, processes, sockets, TLS, HTTP, WebSocket).
+
+Phase 4: a kernel calls its callback's typed entry for the kinds it holds (`call_C_O`, `call_JJ_J`, ...;
+`design_docs/jvm-backend/closures.md` §3.1, §11), builds values through the typed factories of
+`eco.runtime.Shapes`, and keeps runtime state as a raw value plus its kind (`platform/KSlot`, `Task`;
+`design_docs/jvm-backend/state-holders.md`). A *twin* `m$<P>_<R>` is a kernel method with primitive
+positions where the original has `Object` (`design_docs/jvm-backend/kernel-twins.md`); `tools/KernelTwins.java`
+builds the table of twins into the runtime jar, and `jvm/test/kernel/KernelTwinsTest` compares every
+twin with its original.

@@ -1,6 +1,6 @@
 ---
 status: done
-updated: 2026-12-12
+updated: 2026-12-13
 ---
 
 # JVM phase 3 — 04: the bridge and the byte-identity gate

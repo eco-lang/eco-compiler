@@ -578,6 +578,9 @@ endif() # NOT WIN32 (mlir-equivalence + aot-e2e-runner)
 #   jvm-e2e-full     tier e2e: the 22 suites the native `test` binary registers (1,919 tests)
 #   jvm-e2e-stress   tier stress: stress-elm with small flags (-n 10 -m 50, seed 1)
 #   jvm-e2e-compile  compile tiers e2e and stress only, what is stale, 8 at once (resumable)
+#   jvm-e2e-forbid   tiers e2e and stress under the box census in forbid mode: a box outside the
+#                    run-time allow-list (design_docs/jvm-backend/box-allowlist.md) fails its test.
+#                    (phase 4 sub-plan 09; not in full)
 # Not part of full/check until green (plans/jvm-phase2-06-e2e-full.md).
 # Usage: cmake --build build --target jvm-e2e-full
 #        TEST_FILTER=AddTest cmake --build build --target jvm-e2e   (comma-separated substrings)
@@ -607,6 +610,13 @@ if(ECO_JVM_BACKEND AND NOT WIN32)
         USES_TERMINAL
         COMMENT "Running the JVM backend's stress tier (stress-elm, -n 10 -m 50)"
     )
+    set(_eco_jvm_e2e_targets jvm-e2e jvm-e2e-full jvm-e2e-stress jvm-e2e-compile jvm-e2e-forbid)
+    add_custom_target(jvm-e2e-forbid
+        COMMAND ${_eco_jvm_e2e_cmd} --tier e2e,stress --stress-flags n=10,m=50,seed=1 --box-forbid
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the JVM E2E and stress tiers in box forbid mode (box-allowlist.md)"
+    )
     add_custom_target(jvm-e2e-compile
         COMMAND ${_eco_jvm_e2e_cmd} --tier e2e,stress --compile-only --compile-jobs 8
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
@@ -614,9 +624,12 @@ if(ECO_JVM_BACKEND AND NOT WIN32)
         COMMENT "Compiling the JVM E2E corpus (tiers e2e and stress; only what is stale)"
     )
     function(_eco_jvm_e2e_deps)
-        foreach(_t eco-jvmc jvm-runtime jvm-jdk guida ecoc)
+        foreach(_t eco-jvmc jvm-runtime jvm-jdk guida ecoc jvm-box-census)
             if(TARGET ${_t})
-                foreach(_e jvm-e2e jvm-e2e-full jvm-e2e-stress jvm-e2e-compile)
+                foreach(_e ${_eco_jvm_e2e_targets})
+                    if(_t STREQUAL "jvm-box-census" AND NOT _e STREQUAL "jvm-e2e-forbid")
+                        continue()
+                    endif()
                     if(NOT _e STREQUAL "jvm-e2e-compile" OR _t STREQUAL "guida" OR _t STREQUAL "ecoc")
                         add_dependencies(${_e} ${_t})
                     endif()

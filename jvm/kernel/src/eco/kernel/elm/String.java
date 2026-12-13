@@ -19,8 +19,10 @@ import java.util.ArrayList;
  * empty result. Lengths, {@code slice} and {@code indexes} count UTF-16 units. The folds,
  * {@code uncons}, {@code map}, {@code filter}, {@code any}, {@code all}, {@code reverse},
  * {@code split ""} and case mapping go by Char (code point), combining only a valid surrogate pair
- * ({@link Str}). Elm closures are called only through {@link Closure#apply}, with a Char boxed as
- * {@link ElmChar} and a Bool result read as {@code Boolean.TRUE}.
+ * ({@link Str}). Elm closures are called through their typed entries with the Char raw as a code point
+ * ({@link Closure#call_C_C}, {@link Closure#call_C_O}, the fold entries by the accumulator's kind), and a
+ * Bool result is read as {@code Boolean.TRUE}. The folds have kernel twins with a raw accumulator
+ * ({@code foldl$OJO_J} ..., design_docs/jvm-backend/kernel-twins.md).
  *
  * <p>This class shadows {@code java.lang.String} inside package {@code eco.kernel.elm}; Java text is
  * written {@code java.lang.String} here.
@@ -79,7 +81,7 @@ public final class String {
         }
         int cp = s.codePointAt(0);
         Object rest = Str.out(s.substring(Character.charCount(cp)));
-        return Shapes.custom(0, new Object[] {Shapes.tuple2(ElmChar.of(cp), rest)});
+        return Shapes.custom(0, new Object[] {Shapes.tuple2CO(cp, rest)});
     }
 
     /** {@code String.fromList} (String.cpp:50): each Char's units, astral Chars as a pair. */
@@ -330,16 +332,25 @@ public final class String {
     public static Object indexes(Object needle, Object haystack) {
         java.lang.String n = Str.in(needle);
         java.lang.String h = Str.in(haystack);
-        ArrayList<Object> found = new ArrayList<>();
         if (n.isEmpty()) {
             return Empty.INSTANCE;
         }
+        int[] found = new int[8];
+        int count = 0;
         int at = 0;
         while ((at = h.indexOf(n, at)) >= 0) {
-            found.add(Long.valueOf(at));
+            if (count == found.length) {
+                found = java.util.Arrays.copyOf(found, count * 2);
+            }
+            found[count++] = at;
             at += n.length();
         }
-        return Str.list(found);
+        // A list of Ints in ConsJ cells, built from the back (no box).
+        Object list = Empty.INSTANCE;
+        for (int k = count - 1; k >= 0; k--) {
+            list = Shapes.cons((long) found[k], list);
+        }
+        return list;
     }
 
     // --- Conversion -------------------------------------------------------------------------------
@@ -373,7 +384,7 @@ public final class String {
         } catch (NumberFormatException e) {
             return Empty.INSTANCE; // out of 64-bit range
         }
-        return Shapes.custom(0, new Object[] {Long.valueOf(v)});
+        return Shapes.customJ(0, v); // Just v
     }
 
     /**
@@ -443,7 +454,7 @@ public final class String {
     }
 
     private static Object justFloat(double d) {
-        return Shapes.custom(0, new Object[] {Double.valueOf(d)});
+        return Shapes.customD(0, d); // Just d
     }
 
     /** {@code String.fromNumber} at an unknown number type (String.cpp:388): an Int or a Float box. */
@@ -467,7 +478,12 @@ public final class String {
         return JsNumber.toString(n);
     }
 
-    // --- Higher-order (Elm closures through Closure.apply) ----------------------------------------
+    // --- Higher-order: the callback's typed entries (phase 4 G8, sub-plan 04) ----------------------
+    //
+    // A Char is handed to the callback raw, as a code point, through the typed entry of the kinds held:
+    // map `call_C_C`, the predicates `call_C_O` (Bool is O), the folds `call_C?_?` by the accumulator's
+    // kind. A closure whose stage has another signature answers through the base entries (closures.md
+    // §2), so every choice is correct.
 
     /** {@code String.map f str} (StringExports.cpp:297): {@code f} on each Char, results written out. */
     public static Object map(Object f, Object str) {
@@ -476,11 +492,12 @@ public final class String {
         if (n == 0) {
             return Empty.INSTANCE;
         }
+        Closure c = (Closure) f;
         StringBuilder sb = new StringBuilder(n);
         for (int i = 0; i < n;) {
             int cp = s.codePointAt(i);
             i += Character.charCount(cp);
-            Str.appendChar(sb, ((ElmChar) Closure.apply1(f, ElmChar.of(cp))).code);
+            Str.appendChar(sb, c.call_C_C(cp));
         }
         return Str.out(sb);
     }
@@ -495,12 +512,13 @@ public final class String {
         if (n == 0) {
             return Empty.INSTANCE;
         }
+        Closure c = (Closure) p;
         StringBuilder sb = new StringBuilder(n);
         for (int i = 0; i < n;) {
             int start = i;
             int cp = s.codePointAt(i);
             i += Character.charCount(cp);
-            if (Closure.apply1(p, ElmChar.of(cp)) == Boolean.TRUE) {
+            if (c.call_C_O(cp) == Boolean.TRUE) {
                 sb.append(s, start, i);
             }
         }
@@ -510,10 +528,11 @@ public final class String {
     /** {@code String.any p str} (StringExports.cpp:364): stops at the first True. */
     public static Object any(Object p, Object str) {
         java.lang.String s = Str.in(str);
+        Closure c = (Closure) p;
         for (int i = 0; i < s.length();) {
             int cp = s.codePointAt(i);
             i += Character.charCount(cp);
-            if (Closure.apply1(p, ElmChar.of(cp)) == Boolean.TRUE) {
+            if (c.call_C_O(cp) == Boolean.TRUE) {
                 return Boolean.TRUE;
             }
         }
@@ -523,37 +542,133 @@ public final class String {
     /** {@code String.all p str} (StringExports.cpp:394): stops at the first False. */
     public static Object all(Object p, Object str) {
         java.lang.String s = Str.in(str);
+        Closure c = (Closure) p;
         for (int i = 0; i < s.length();) {
             int cp = s.codePointAt(i);
             i += Character.charCount(cp);
-            if (Closure.apply1(p, ElmChar.of(cp)) != Boolean.TRUE) {
+            if (c.call_C_O(cp) != Boolean.TRUE) {
                 return Boolean.FALSE;
             }
         }
         return Boolean.TRUE;
     }
 
-    /** {@code String.foldl f acc str} (StringExports.cpp:424): {@code f c acc} for each Char from the start. */
+    /**
+     * {@code String.foldl f acc str} (StringExports.cpp:424): {@code f c acc} for each Char from the start.
+     * The accumulator's kind is the callback's result kind ({@code b} in {@code Char -> b -> b}; a Long is
+     * only ever an Int, D4), so a boxed Int, Float or Char accumulator is folded raw through the twin of
+     * its kind (kernel-twins.md) and boxed once at the end.
+     */
     public static Object foldl(Object f, Object acc, Object str) {
+        return switch (acc) {
+            case Long l -> Long.valueOf(foldl$OJO_J(f, l.longValue(), str));
+            case Double d -> Double.valueOf(foldl$ODO_D(f, d.doubleValue(), str));
+            case ElmChar ch -> ElmChar.of(foldl$OCO_C(f, ch.code, str));
+            default -> {
+                java.lang.String s = Str.in(str);
+                Closure c = (Closure) f;
+                Object r = acc;
+                for (int i = 0; i < s.length();) {
+                    int cp = s.codePointAt(i);
+                    i += Character.charCount(cp);
+                    r = c.call_CO_O(cp, r);
+                }
+                yield r;
+            }
+        };
+    }
+
+    /** Twin of {@link #foldl} with an Int accumulator and result (kernel-twins.md): {@code call_CJ_J}. */
+    public static long foldl$OJO_J(Object f, long acc, Object str) {
         java.lang.String s = Str.in(str);
+        Closure c = (Closure) f;
         for (int i = 0; i < s.length();) {
             int cp = s.codePointAt(i);
             i += Character.charCount(cp);
-            acc = Closure.apply2(f, ElmChar.of(cp), acc);
+            acc = c.call_CJ_J(cp, acc);
+        }
+        return acc;
+    }
+
+    /** Twin of {@link #foldl} with a Float accumulator and result: {@code call_CD_D}. */
+    public static double foldl$ODO_D(Object f, double acc, Object str) {
+        java.lang.String s = Str.in(str);
+        Closure c = (Closure) f;
+        for (int i = 0; i < s.length();) {
+            int cp = s.codePointAt(i);
+            i += Character.charCount(cp);
+            acc = c.call_CD_D(cp, acc);
+        }
+        return acc;
+    }
+
+    /** Twin of {@link #foldl} with a Char accumulator and result: {@code call_CC_C}. */
+    public static int foldl$OCO_C(Object f, int acc, Object str) {
+        java.lang.String s = Str.in(str);
+        Closure c = (Closure) f;
+        for (int i = 0; i < s.length();) {
+            int cp = s.codePointAt(i);
+            i += Character.charCount(cp);
+            acc = c.call_CC_C(cp, acc);
         }
         return acc;
     }
 
     /**
      * {@code String.foldr f acc str} (StringExports.cpp:457): {@code f c acc} for each Char from the
-     * end; a low surrogate combines only with a high one before it.
+     * end; a low surrogate combines only with a high one before it. Accumulator kinds as {@link #foldl}.
      */
     public static Object foldr(Object f, Object acc, Object str) {
+        return switch (acc) {
+            case Long l -> Long.valueOf(foldr$OJO_J(f, l.longValue(), str));
+            case Double d -> Double.valueOf(foldr$ODO_D(f, d.doubleValue(), str));
+            case ElmChar ch -> ElmChar.of(foldr$OCO_C(f, ch.code, str));
+            default -> {
+                java.lang.String s = Str.in(str);
+                Closure c = (Closure) f;
+                Object r = acc;
+                for (int i = s.length(); i > 0;) {
+                    int cp = s.codePointBefore(i);
+                    i -= Character.charCount(cp);
+                    r = c.call_CO_O(cp, r);
+                }
+                yield r;
+            }
+        };
+    }
+
+    /** Twin of {@link #foldr} with an Int accumulator and result: {@code call_CJ_J}. */
+    public static long foldr$OJO_J(Object f, long acc, Object str) {
         java.lang.String s = Str.in(str);
+        Closure c = (Closure) f;
         for (int i = s.length(); i > 0;) {
             int cp = s.codePointBefore(i);
             i -= Character.charCount(cp);
-            acc = Closure.apply2(f, ElmChar.of(cp), acc);
+            acc = c.call_CJ_J(cp, acc);
+        }
+        return acc;
+    }
+
+    /** Twin of {@link #foldr} with a Float accumulator and result: {@code call_CD_D}. */
+    public static double foldr$ODO_D(Object f, double acc, Object str) {
+        java.lang.String s = Str.in(str);
+        Closure c = (Closure) f;
+        for (int i = s.length(); i > 0;) {
+            int cp = s.codePointBefore(i);
+            i -= Character.charCount(cp);
+            acc = c.call_CD_D(cp, acc);
+        }
+        return acc;
+    }
+
+    /** Twin of {@link #foldr} with a Char accumulator and result: {@code call_CC_C}. */
+    public static int foldr$OCO_C(Object f, int acc, Object str) {
+        java.lang.String s = Str.in(str);
+        Closure c = (Closure) f;
+        for (int i = s.length(); i > 0;) {
+            int cp = s.codePointBefore(i);
+            i -= Character.charCount(cp);
+            acc = c.call_CC_C(cp, acc);
         }
         return acc;
     }

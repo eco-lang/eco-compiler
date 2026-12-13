@@ -173,7 +173,6 @@ std::string sanitizeMethodName(llvm::StringRef symbol) {
 void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolMap &map,
                     std::vector<std::string> &errors) {
     map = SymbolMap();
-    map.kernel_entry_class = opts.package + "K";
     map.globals_class = opts.package + "G";
 
     // CAF slots.
@@ -250,42 +249,24 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
         }
     }
 
-    // Closure targets.
-    auto markTarget = [&](mlir::Operation *op, mlir::Attribute a) {
+    // Closure targets must be functions of the map.
+    auto checkTarget = [&](mlir::Operation *op, mlir::Attribute a) {
         auto ref = llvm::dyn_cast_or_null<mlir::FlatSymbolRefAttr>(a);
         if (!ref) {
             errors.push_back(op->getName().getStringRef().str() + " without a function symbol");
-            return;
-        }
-        auto it = map.index.find(ref.getValue().str());
-        if (it == map.index.end()) {
+        } else if (!map.index.count(ref.getValue().str())) {
             errors.push_back(op->getName().getStringRef().str() + " names an undefined function @" +
                              ref.getValue().str());
-            return;
         }
-        FuncSym &f = map.funcs[it->second];
-        if (!f.needs_entry && f.kernel) {
-            map.kernel_entries.push_back(f.name);
-        }
-        f.needs_entry = true;
     };
     module.walk([&](mlir::Operation *op) {
         llvm::StringRef n = op->getName().getStringRef();
         if (n == "eco.papCreate") {
-            markTarget(op, op->getAttr("function"));
-            auto nc = op->getAttrOfType<mlir::IntegerAttr>("num_captured");
-            auto arity = op->getAttrOfType<mlir::IntegerAttr>("arity");
-            auto ref = op->getAttrOfType<mlir::FlatSymbolRefAttr>("function");
-            if (ref && nc && arity && nc.getInt() == 0 && arity.getInt() <= 20 &&
-                !op->hasAttr("self_capture_indices")) {
-                if (auto it = map.index.find(ref.getValue().str()); it != map.index.end()) {
-                    map.funcs[it->second].intern = true;
-                }
-            }
+            checkTarget(op, op->getAttr("function"));
         } else if (n == "eco.papCreateGroup") {
             if (auto arr = op->getAttrOfType<mlir::ArrayAttr>("functions")) {
                 for (mlir::Attribute a : arr) {
-                    markTarget(op, a);
+                    checkTarget(op, a);
                 }
             } else {
                 errors.push_back("eco.papCreateGroup without functions");
@@ -303,8 +284,8 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
         if (f.kernel) {
             continue;
         }
-        size_t cost = 16 + 5 * f.size_estimate + (f.needs_entry ? 8 : 0) + (f.caf ? 4 : 0);
-        size_t m = 1 + (f.needs_entry ? 1 : 0);
+        size_t cost = 16 + 5 * f.size_estimate + (f.caf ? 4 : 0);
+        size_t m = 1;
         if (any && (pool + cost > opts.pool_budget || methods + m > opts.method_budget)) {
             ++cls;
             pool = 0;
@@ -318,28 +299,6 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
             map.classes.push_back(f.owner);
         }
         map.members[f.owner].push_back(i);
-        if (f.needs_entry) {
-            f.entry_owner = f.owner;
-            f.entry_method = f.method + "~entry";
-        }
-        if (f.intern) {
-            f.intern_method = f.method + "~clo";
-            f.intern_field = f.method + "~clo0";
-        }
-    }
-    for (const std::string &k : map.kernel_entries) {
-        FuncSym &f = map.funcs[map.index[k]];
-        f.entry_owner = map.kernel_entry_class;
-        // The kernel's class (below eco/kernel/) is folded into the name, as two classes may share a
-        // function name (eco/kernel/elm/Http and eco/kernel/eco/Http).
-        llvm::StringRef cls = f.owner;
-        cls.consume_front("eco/kernel/");
-        std::string base = sanitizeMethodName(cls) + "~k~" + f.method;
-        f.entry_method = base + "~entry";
-        if (f.intern) {
-            f.intern_method = base + "~clo";
-            f.intern_field = base + "~clo0";
-        }
     }
 }
 
@@ -355,12 +314,6 @@ std::string symbolMapText(const SymbolMap &map) {
         }
         if (f.caf) {
             out += "\tcaf=" + f.caf_field;
-        }
-        if (f.needs_entry) {
-            out += "\tentry=" + f.entry_owner + "." + f.entry_method;
-        }
-        if (f.intern) {
-            out += "\tintern=" + f.entry_owner + "." + f.intern_method;
         }
         out += "\n";
     }

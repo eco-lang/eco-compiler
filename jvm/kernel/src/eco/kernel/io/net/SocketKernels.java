@@ -1,5 +1,6 @@
 package eco.kernel.io.net;
 
+import eco.kernel.io.Args;
 import eco.kernel.io.Errno;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Task;
@@ -108,7 +109,7 @@ public final class SocketKernels {
     public static Object tcpConnect(Object target, Object settings) {
         Tuple3 t = (Tuple3) target;
         Tuple2 st = (Tuple2) settings;
-        Conn.ConnectSpec spec = new Conn.ConnectSpec(false, s(t.get(0)), i(t.get(1)), Math.max(0, i(t.get(2))), b(st.get(0)), i(st.get(1)));
+        Conn.ConnectSpec spec = new Conn.ConnectSpec(false, s(t.get(0)), Args.i(t, 1), Math.max(0, Args.i(t, 2)), b(st.get(0)), Args.i(st, 1));
         return Tasks.binding(done -> startConnect(spec, null, done));
     }
 
@@ -160,8 +161,8 @@ public final class SocketKernels {
         Tuple2 t = (Tuple2) target;
         Tuple2 st = (Tuple2) settings;
         String address = s(t.get(0));
-        long port = i(t.get(1));
-        long backlog = i(st.get(0));
+        long port = Args.i(t, 1);
+        long backlog = Args.i(st, 0);
         boolean v6only = b(st.get(1));
         return listenTask(() -> NetOps.tcpListen(address, port, backlog, v6only), r -> completeListen(r, null));
     }
@@ -171,7 +172,7 @@ public final class SocketKernels {
         String p = s(path);
         Tuple2 st = (Tuple2) settings;
         boolean remove = b(st.get(0));
-        long mode = i(st.get(1));
+        long mode = Args.i(st, 1);
         return listenTask(() -> NetOps.unixListen(p, remove, mode), r -> completeListen(r, null));
     }
 
@@ -262,7 +263,7 @@ public final class SocketKernels {
             if (e.cred == null) {
                 return Errno.failFErr("ENOTSUP", "peerCredentials ENOTSUP");
             }
-            return Task.succeed(Rt.tuple3(e.cred.pid(), e.cred.uid(), e.cred.gid()));
+            return Task.succeed(Shapes.tuple3JJJ(e.cred.pid(), e.cred.uid(), e.cred.gid()));
         });
     }
 
@@ -273,7 +274,7 @@ public final class SocketKernels {
         Tuple2 t = (Tuple2) target;
         Tuple3 st = (Tuple3) settings;
         String address = s(t.get(0));
-        long port = i(t.get(1));
+        long port = Args.i(t, 1);
         boolean reuse = b(st.get(0));
         boolean broadcast = b(st.get(1));
         boolean v6only = b(st.get(2));
@@ -303,7 +304,7 @@ public final class SocketKernels {
     public static Object udpSend(Object to, Object data, long id) {
         Tuple2 t = (Tuple2) to;
         String address = s(t.get(0));
-        long port = i(t.get(1));
+        long port = Args.i(t, 1);
         byte[] bytes = eco.kernel.elm.bytes.ElmBytes.toByteArray(data);
         return Tasks.binding(done -> {
             UdpTables.ensure();
@@ -367,9 +368,9 @@ public final class SocketKernels {
         Tuple2 st = (Tuple2) settings;
         Tuple3 tt = (Tuple3) tls;
         Tuple2 vt = (Tuple2) tt.get(1);
-        Conn.ConnectSpec spec = new Conn.ConnectSpec(false, s(t.get(0)), i(t.get(1)), Math.max(0, i(t.get(2))), b(st.get(0)), i(st.get(1)));
+        Conn.ConnectSpec spec = new Conn.ConnectSpec(false, s(t.get(0)), Args.i(t, 1), Math.max(0, Args.i(t, 2)), b(st.get(0)), Args.i(st, 1));
         String serverName = s(tt.get(0));
-        long mode = i(vt.get(0));
+        long mode = Args.i(vt, 0);
         String pem = s(vt.get(1));
         List<String> alpn = strings(tt.get(2));
         return Tasks.binding(done -> {
@@ -412,8 +413,8 @@ public final class SocketKernels {
         Tuple2 st = (Tuple2) settings;
         Tuple3 tt = (Tuple3) tls;
         String address = s(t.get(0));
-        long port = i(t.get(1));
-        long backlog = i(st.get(0));
+        long port = Args.i(t, 1);
+        long backlog = Args.i(st, 0);
         boolean v6only = b(st.get(1));
         String chain = s(tt.get(0));
         String key = s(tt.get(1));

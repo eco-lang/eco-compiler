@@ -65,8 +65,6 @@ constexpr const char *EcoMain = "eco/runtime/EcoMain";
 constexpr const char *TypeTable = "eco/runtime/TypeTable";
 constexpr const char *ObjDesc = "Ljava/lang/Object;";
 constexpr const char *ObjArrDesc = "[Ljava/lang/Object;";
-// The type of every closure generic entry (D5): (Object[]) -> Object.
-constexpr const char *EntryDesc = "([Ljava/lang/Object;)Ljava/lang/Object;";
 } // namespace rt
 
 } // namespace eco::jvm

@@ -8,14 +8,14 @@ import eco.kernel.platform.Resume;
 import eco.kernel.platform.Task;
 import eco.runtime.Cons;
 import eco.runtime.Empty;
+import eco.runtime.LongDeque;
+import eco.runtime.LongMap;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * The eco-thread WebSocket tables and the dispatch of every {@link WsEvents.Event} (system-kernel-cpp/src/
@@ -48,7 +48,7 @@ public final class WsTables {
         boolean closed;
         CloseInfo info = CloseInfo.ABNORMAL;
         boolean closeDelivered;
-        final List<Long> closedWaiters = new ArrayList<>();
+        final LongDeque closedWaiters = new LongDeque();
         long closeHold;
         int facesAlive = 2;
         long outSeq;
@@ -63,9 +63,9 @@ public final class WsTables {
 
     private static final int RECENTLY_CLOSED = 4096;
 
-    static final Map<Long, Handshake> handshakes = new HashMap<>();
-    static final Map<Long, Entry> sockets = new HashMap<>();
-    static final Map<Long, WsDial.DialJob> pendingDials = new HashMap<>();
+    static final LongMap<Handshake> handshakes = new LongMap<>();
+    static final LongMap<Entry> sockets = new LongMap<>();
+    static final LongMap<WsDial.DialJob> pendingDials = new LongMap<>();
     static final ArrayDeque<RecentClose> recentlyClosed = new ArrayDeque<>();
     static long nextHsId = 1;
     static long nextWsId = 1;
@@ -114,18 +114,18 @@ public final class WsTables {
 
     /** {@code buildEndpoint}: {@code ( kind, text, port )}. */
     static Object endpoint(WsEndpoint ep) {
-        return Rt.tuple3(Long.valueOf(ep.kind()), Rt.fromJavaString(ep.text()), Long.valueOf(ep.port()));
+        return Shapes.tuple3JOJ(ep.kind(), Rt.fromJavaString(ep.text()), ep.port());
     }
 
     static Object upgradeResult(long hsId, String method, String target, String version, List<String[]> headers,
             boolean isH2, WsEndpoint remote) {
         Object line = Rt.tuple3(Rt.fromJavaString(method), Rt.fromJavaString(target), Rt.fromJavaString(version));
         Object rest = Rt.tuple3(headerList(headers, false), Boolean.valueOf(isH2), endpoint(remote));
-        return Rt.tuple3(Long.valueOf(hsId), line, rest);
+        return Shapes.tuple3JOO(hsId, line, rest);
     }
 
     static Object closeInfoTuple(CloseInfo info) {
-        return Rt.tuple3(Long.valueOf(info.code()), string(info.reason()), Boolean.valueOf(info.clean()));
+        return Shapes.tuple3JOO(info.code(), string(info.reason()), Boolean.valueOf(info.clean()));
     }
 
     // --- Tables -----------------------------------------------------------------------------------------
@@ -268,7 +268,7 @@ public final class WsTables {
     /** {@code cancelClosedWaiter}. */
     static boolean cancelClosedWaiter(long token) {
         for (Entry e : sockets.values()) {
-            if (e.closedWaiters.remove(Long.valueOf(token))) {
+            if (e.closedWaiters.remove(token)) {
                 return true;
             }
         }
@@ -306,8 +306,8 @@ public final class WsTables {
                 h.conn = ev.conn;
                 h.server = false;
                 handshakes.put(hsId, h);
-                Object status = Rt.tuple2(Long.valueOf(ev.status), Boolean.valueOf(ev.isH2));
-                task = Task.succeed(Rt.tuple3(Long.valueOf(hsId), status, headerList(ev.headers, true)));
+                Object status = Shapes.tuple2JO(ev.status, Boolean.valueOf(ev.isH2));
+                task = Task.succeed(Shapes.tuple3JOO(hsId, status, headerList(ev.headers, true)));
             }
             resume.resume(task);
             return true;
@@ -334,7 +334,7 @@ public final class WsTables {
                 handshakes.put(upId, h);
                 Object line = Rt.tuple3(headString(ev.method), headString(ev.target), headString(ev.version));
                 Object rest = Rt.tuple3(headerList(ev.headers, true), Boolean.FALSE, endpoint(ev.remote));
-                task = Task.succeed(Rt.tuple3(Long.valueOf(upId), line, rest));
+                task = Task.succeed(Shapes.tuple3JOO(upId, line, rest));
             }
             resume.resume(task);
             return true;
@@ -377,9 +377,9 @@ public final class WsTables {
                 discardFaces(ev.wsId);
                 task = failFErr(ev.code, ev.message);
             } else {
-                Object ids = Rt.tuple2(Long.valueOf(rid), Long.valueOf(wid));
+                Object ids = Shapes.tuple2JJ(rid, wid);
                 Object eps = Rt.tuple2(endpoint(ev.local), endpoint(ev.remote));
-                task = Task.succeed(Rt.tuple3(Long.valueOf(ev.wsId), ids, eps));
+                task = Task.succeed(Shapes.tuple3JOO(ev.wsId, ids, eps));
             }
             resume.resume(task);
             return true;
@@ -407,7 +407,7 @@ public final class WsTables {
             if (resume == null) {
                 return false;
             }
-            resume.resume(ev.failed ? failFErr(ev.code, ev.message) : Task.succeed(Long.valueOf(ev.rtt)));
+            resume.resume(ev.failed ? failFErr(ev.code, ev.message) : Task.succeedJ(ev.rtt));
             return true;
         } finally {
             WsPark.release(ev.token);
@@ -423,7 +423,7 @@ public final class WsTables {
         e.info = new CloseInfo(ev.closeCode, ev.reason, ev.clean);
         long hs = e.closeHold;
         e.closeHold = 0;
-        List<Long> waiters = new ArrayList<>(e.closedWaiters);
+        long[] waiters = e.closedWaiters.toArray();
         e.closedWaiters.clear();
         CloseInfo info = e.info;
         try {

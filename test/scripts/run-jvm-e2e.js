@@ -41,6 +41,10 @@
 //                      test scratch kernel classes without touching the shared jar
 //   --java-opt OPT     an extra JVM option before the main class (repeatable; after the runner's own).
 //                      A collector option (-XX:+Use...GC) replaces the runner's default -XX:+UseSerialGC
+//   --no-kernel-twins  lower without the kernel twin table (design_docs/jvm-backend/kernel-twins.md),
+//                      for A/B. By default the table is the runtime jar's META-INF/eco/kernel-twins.tsv,
+//                      else <build>/jvm/kernel-twins.tsv, else none; its sha256 is part of each jar's
+//                      lowering stamp, so a changed table lowers again
 //   --no-native-access do not pass --enable-native-access=ALL-UNNAMED (passed by default to every
 //                      program, stress tier included, so eco.kernel.io.Posix's FFM calls are allowed;
 //                      without it the kernels use their ProcessBuilder fallback)
@@ -49,6 +53,31 @@
 //   --build-dir, --repo-root, --verbose
 //   --self-test        the directive parser/matcher and classifier unit cases, then a parse of
 //                      every selected source (default: every manifest row) with a census
+//
+// Box census (plans/jvm-phase4-01-box-census.md; the agent: jvm/tools/boxcensus, target jvm-box-census):
+//   --enforce-boxes    a test with `-- BOXES: n` fails, class `boxes`, when its run makes more than n
+//                      boxed Int/Float/Char OUTSIDE the run-time allow-list (`-- XFAIL-BOXES:` inverts it).
+//                      JVM difference from the native runner, which counts every box: causes the JVM
+//                      cannot avoid (design_docs/jvm-backend/box-allowlist.md, `box-allowlist runtime`:
+//                      W1 wide layouts, W3 the array convention, U1 under-application, ...) are not
+//                      counted against n. The summary shows both numbers and flags a test that passes
+//                      only because of the allow-list.
+//                      The default since phase 4 sub-plan 09.
+//   --no-enforce-boxes report only: the BOXES tests still run under the agent and the summary lists each
+//                      one's count and its verdict if enforced
+//   --box-allow FILE   that allow-list (default <repo>/design_docs/jvm-backend/box-allowlist.md; the
+//                      same list --box-forbid uses unless given its own); `none` counts every box
+//   --box-census       run every selected test under the agent and write the tier census: per test
+//                      (--box-census-out, default <build>/test-jvm/box-census.tsv for a whole `--tier e2e`
+//                      run, box-census-<tiers>.tsv for another whole-tier run, else <run dir>/box-census.tsv),
+//                      per cause (.causes.tsv) and per site (.sites.tsv)
+//   --box-census-out FILE  the tier census's per-test file
+//   --box-forbid[=ALLOW]  run every selected test under the agent in forbid mode: a box whose cause is not
+//                      on the allow-list (default <repo>/design_docs/jvm-backend/box-allowlist.md, its
+//                      `box-allowlist runtime` block) throws; the test fails, class `box-forbidden`
+//   --box-stacks N     with --box-census: every N-th box of a site records its five callers
+//                      (<census>.stacks.tsv per test, in the run directory with --keep); BOXES tests use 1
+//   --box-agent JAR    the agent (default <build>/jvm/eco-box-census.jar)
 //
 // Stages per test (each failure is reported with its stage and class):
 //   parse    the test's directives (jvm-e2e/directives.js, a port of test/CheckPatterns.hpp).
@@ -110,6 +139,11 @@ const { spawn } = require('child_process');
 const D = require('./jvm-e2e/directives');
 const C = require('./jvm-e2e/classify');
 const L = require('./jvm-e2e/locks');
+const B = require('./jvm-e2e/boxes');
+
+// Whether `-- BOXES:` is enforced without --enforce-boxes / --no-enforce-boxes: on since phase 4
+// sub-plan 09 (the bound counts the boxes outside the run-time allow-list).
+const ENFORCE_BOXES_DEFAULT = true;
 
 const OUTPUT_LIMIT = 32 * 1024 * 1024;
 const TIERS = ['e2e', 'stress', 'out'];
@@ -146,6 +180,8 @@ function parseArgs(argv) {
         jvmc: null,
         java: null,
         runtimeJar: null,
+        kernelTwins: true,
+        boxStacks: 0,
         javaOpts: [],
         nativeAccess: true,
         cpPrepend: [],
@@ -154,6 +190,12 @@ function parseArgs(argv) {
         manifest: null,
         selfTest: false,
         verbose: false,
+        enforceBoxes: ENFORCE_BOXES_DEFAULT,
+        boxCensus: false,
+        boxCensusOut: null,
+        boxForbid: null,
+        boxAgent: null,
+        boxAllow: undefined,
     };
     let filterGiven = false;
     const list = (v) => v.split(',').map((s) => s.trim()).filter(Boolean);
@@ -197,6 +239,8 @@ function parseArgs(argv) {
             case '--classpath-prepend': opts.cpPrepend.push(path.resolve(val())); break;
             case '--java-opt': opts.javaOpts.push(val()); break;
             case '--no-native-access': opts.nativeAccess = false; break;
+            case '--no-kernel-twins': opts.kernelTwins = false; break;
+            case '--box-stacks': opts.boxStacks = parseInt(val(), 10); break;
             case '--no-hosts': opts.hosts = false; break;
             case '--stress-flags':
                 for (const kv of list(val())) {
@@ -207,6 +251,15 @@ function parseArgs(argv) {
                 break;
             case '--manifest': opts.manifest = path.resolve(val()); break;
             case '--self-test': opts.selfTest = true; break;
+            case '--enforce-boxes': opts.enforceBoxes = true; break;
+            case '--no-enforce-boxes': opts.enforceBoxes = false; break;
+            case '--box-census': opts.boxCensus = true; break;
+            case '--box-census-out': opts.boxCensus = true; opts.boxCensusOut = path.resolve(val()); break;
+            case '--box-forbid':
+                opts.boxForbid = eq > 0 ? path.resolve(a.slice(eq + 1)) : path.join(opts.repoRoot, 'design_docs', 'jvm-backend', 'box-allowlist.md');
+                break;
+            case '--box-agent': opts.boxAgent = path.resolve(val()); break;
+            case '--box-allow': { const v = val(); opts.boxAllow = v === 'none' ? null : path.resolve(v); break; }
             case '--verbose': case '-v': opts.verbose = true; break;
             case '--help': case '-h':
                 console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(1)
@@ -247,6 +300,14 @@ function parseArgs(argv) {
     // every other selection (G1/G2 runs too) gets its own, so agents never overwrite each other's.
     opts.perInvocationReport = !opts.report && !(opts.tiers.length && !opts.suites.length && !opts.gates.length && !opts.filters.length);
     opts.report = opts.report || (opts.perInvocationReport ? path.join(opts.runDir, 'report.tsv') : path.join(opts.out, 'report.tsv'));
+    opts.boxAgent = opts.boxAgent || path.join(b, 'jvm', 'eco-box-census.jar');
+    if (opts.boxAllow === undefined) {
+        opts.boxAllow = opts.boxForbid || path.join(opts.repoRoot, 'design_docs', 'jvm-backend', 'box-allowlist.md');
+    }
+    if (opts.boxCensus && !opts.boxCensusOut) {
+        opts.boxCensusOut = opts.perInvocationReport ? path.join(opts.runDir, 'box-census.tsv')
+            : path.join(opts.out, opts.tiers.join('+') === 'e2e' ? 'box-census.tsv' : 'box-census-' + opts.tiers.join('+') + '.tsv');
+    }
     return opts;
 }
 
@@ -674,9 +735,9 @@ async function lowerTest(opts, t, logDir) {
         if (upToDate()) { writeText(path.join(logDir, 'lower.log'), '(jar up to date: ' + jar + ', lowered by another runner)\n'); return null; }
         const tmp = jar + '.tmp.' + process.pid + '.jar';
         rmQuiet(tmp);
-        const r = await run(opts.jvmcRun, [p.mlir, '-o', tmp], { timeoutSec: opts.lowerTimeoutSec });
+        const r = await run(opts.jvmcRun, [p.mlir, '-o', tmp, ...opts.twinsArgs], { timeoutSec: opts.lowerTimeoutSec });
         writeText(path.join(logDir, 'lower.log'),
-            '$ ' + opts.jvmc + ' ' + p.mlir + ' -o ' + jar + '\n(snapshot ' + opts.jvmcRun + ')\n' + r.output +
+            '$ ' + opts.jvmc + ' ' + p.mlir + ' -o ' + jar + ' ' + opts.twinsArgs.join(' ') + '\n(snapshot ' + opts.jvmcRun + ')\n' + r.output +
             '\n(exit ' + r.code + (r.signal ? ', signal ' + r.signal : '') + (r.timedOut ? ', timed out' : '') + ')\n');
         const bad = C.classifyLower(r, fs.existsSync(tmp));
         if (bad) {
@@ -764,7 +825,19 @@ async function runTest(opts, t, results, ctx) {
             flagOpts.push('-Deco.flags.file=' + flagsFile);
         }
         const cp = [...opts.cpPrepend, opts.runtimeJar, ...(ctx.hostsCp ? [ctx.hostsCp] : []), jar].join(sep);
-        const javaArgv = [opts.java, '-Xverify:all', ...nativeAccessOpts(opts), ...gcOpts(opts), ...ctx.hostOpts, ...opts.javaOpts, ...flagOpts, '-cp', cp, 'eco.program.Main'];
+        // The box census: every test with --box-census / --box-forbid, a BOXES test whenever the agent
+        // is there (its census file outlives the logs of a passing test).
+        const hasBoxes = t.d.boxes !== null;
+        const useAgent = ctx.boxAgentOk && (opts.boxCensus || opts.boxForbid || hasBoxes);
+        const censusFile = useAgent ? path.join(opts.runDir, 'box-census', t.suite, t.name + '.tsv') : null;
+        const agent = [];
+        if (useAgent) {
+            fs.mkdirSync(path.dirname(censusFile), { recursive: true });
+            rmQuiet(censusFile);
+            agent.push(...B.agentOpts(opts.boxAgent, censusFile, { forbid: opts.boxForbid, allow: opts.boxAllow,
+                stacks: hasBoxes ? 1 : opts.boxStacks }));
+        }
+        const javaArgv = [opts.java, ...agent, '-Xverify:all', ...nativeAccessOpts(opts), ...gcOpts(opts), ...ctx.hostOpts, ...opts.javaOpts, ...flagOpts, '-cp', cp, 'eco.program.Main'];
         const argv = t.d.fsize === null ? javaArgv : [findPrlimit(), '--fsize=' + t.d.fsize + ':' + t.d.fsize, ...javaArgv];
         const workDir = path.join(opts.runDir, 'work', t.suite, t.name);
         rmQuiet(workDir);
@@ -781,22 +854,98 @@ async function runTest(opts, t, results, ctx) {
             (r.signal ? ', signal ' + r.signal : '') + (r.timedOut ? ', timed out' : '') + ', expected ' + expectedExit + ')\n');
         const outTail = '--- output (' + path.join(logDir, 'run.log') + ') ---\n' + r.output.slice(0, 4000);
 
+        // The census and the BOXES check (boxes.js verdict: native applyBoxes), made only when the
+        // test otherwise passed; enforced with --enforce-boxes, else recorded for the summary.
+        const census = useAgent ? B.readCensus(censusFile) : null;
+        const boxes = useAgent ? { census, file: censusFile, verdict: null } : null;
+        const finish = (res) => {
+            if (boxes) res.boxes = boxes;
+            if (useAgent && hasBoxes && res.status === 'PASS' && !r.timedOut && !r.signal) {
+                boxes.verdict = B.verdict(t.d.boxes, t.d.xfailBoxes, census, censusFile);
+                if (opts.enforceBoxes) {
+                    if (!boxes.verdict.ok) {
+                        const f = fail('match', 'boxes', boxes.verdict.error.split('\n')[0], boxes.verdict.error + '\n\n' + outTail);
+                        f.boxes = boxes;
+                        return f;
+                    }
+                    if (boxes.verdict.note) res.message = boxes.verdict.note;
+                }
+            }
+            return res;
+        };
+        // forbid mode: a forbidden box ends the program; that is the failure, whatever else broke.
+        const forbidden = opts.boxForbid ? B.forbiddenLine(r.output) : null;
+        if (forbidden) return done(finish(fail('run', 'box-forbidden', 'forbidden box: ' + forbidden, outTail)));
+
         // match
         const runBad = C.classifyRun(r, expectedExit, false);
-        if (runBad) return done(fail('run', runBad.cls, runBad.message, outTail));
+        if (runBad) return done(finish(fail('run', runBad.cls, runBad.message, outTail)));
         const diag = D.verifyPatterns(r.output, t.d.patterns);
         if (diag) {
             const cause = C.classifyRun(r, expectedExit, true);
-            if (cause) return done(fail('run', cause.cls, cause.message + ' (and: ' + diag + ')', outTail));
-            return done(fail('match', C.classifyMatch(diag), diag, outTail));
+            if (cause) return done(finish(fail('run', cause.cls, cause.message + ' (and: ' + diag + ')', outTail)));
+            return done(finish(fail('match', C.classifyMatch(diag), diag, outTail)));
         }
-        return done({ status: 'PASS', stage: 'match', cls: '', message: '' });
+        return done(finish({ status: 'PASS', stage: 'match', cls: '', message: '' }));
     } finally {
         port.release();
     }
 }
 
 // --- Tools: eco-jvmc snapshot, port hosts -----------------------------------------------------------
+
+// The stored (or deflated) entry `name` of the zip file `file`, or null.
+function zipEntry(file, name) {
+    let b;
+    try { b = fs.readFileSync(file); } catch (e) { return null; }
+    let eocd = -1;
+    for (let i = b.length - 22; i >= Math.max(0, b.length - 22 - 65535); i--) {
+        if (b.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) return null;
+    const n = b.readUInt16LE(eocd + 10);
+    let off = b.readUInt32LE(eocd + 16);
+    for (let k = 0; k < n && off + 46 <= b.length; k++) {
+        if (b.readUInt32LE(off) !== 0x02014b50) return null;
+        const method = b.readUInt16LE(off + 10), csize = b.readUInt32LE(off + 20);
+        const nlen = b.readUInt16LE(off + 28), xlen = b.readUInt16LE(off + 30), clen = b.readUInt16LE(off + 32);
+        const local = b.readUInt32LE(off + 42);
+        if (b.toString('utf8', off + 46, off + 46 + nlen) === name) {
+            const start = local + 30 + b.readUInt16LE(local + 26) + b.readUInt16LE(local + 28);
+            const data = b.subarray(start, start + csize);
+            return method === 0 ? Buffer.from(data) : require('zlib').inflateRawSync(data);
+        }
+        off += 46 + nlen + xlen + clen;
+    }
+    return null;
+}
+
+// The kernel twin table for the run (kernel-twins.md): the runtime jar's resource, else
+// <build>/jvm/kernel-twins.tsv, else none; copied under <out>/tools by content. Sets opts.twinsArgs
+// and returns the stamp suffix (" twins=<sha256>" or " twins=none").
+function kernelTwins(opts) {
+    let text = null;
+    if (opts.kernelTwins) {
+        text = zipEntry(opts.runtimeJar, 'META-INF/eco/kernel-twins.tsv');
+        if (!text) {
+            try { text = fs.readFileSync(path.join(opts.buildDir, 'jvm', 'kernel-twins.tsv')); } catch (e) { text = null; }
+        }
+    }
+    if (!text) {
+        opts.twinsArgs = ['--kernel-twins', 'none'];
+        return ' twins=none';
+    }
+    const sha = crypto.createHash('sha256').update(text).digest('hex');
+    const file = path.join(opts.out, 'tools', 'kernel-twins-' + sha.slice(0, 16) + '.tsv');
+    if (!fs.existsSync(file)) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const tmp = file + '.tmp.' + process.pid;
+        fs.writeFileSync(tmp, text);
+        fs.renameSync(tmp, file);
+    }
+    opts.twinsArgs = ['--kernel-twins', file];
+    return ' twins=' + sha;
+}
 
 // eco-jvmc may be rebuilt while a long run goes on: lower with a copy taken at the start (once per
 // tool version), and stamp jars with the original's real path and mtime.
@@ -809,7 +958,7 @@ async function snapshotJvmc(opts) {
         await new Promise((r) => setTimeout(r, 1000));
     }
     const st = fs.statSync(real);
-    opts.jvmcStamp = real + ' ' + Math.floor(st.mtimeMs);
+    opts.jvmcStamp = real + ' ' + Math.floor(st.mtimeMs) + kernelTwins(opts);
     const snap = path.join(opts.out, 'tools', 'eco-jvmc-' + Math.floor(st.mtimeMs) + '-' + st.size);
     if (!isExecutable(snap)) {
         fs.mkdirSync(path.dirname(snap), { recursive: true });
@@ -894,6 +1043,10 @@ async function main() {
         if (!isExecutable(opts.java)) missing.push('java: ' + opts.java + ' (build target jvm-jdk, or pass --java)');
         if (!fs.existsSync(opts.runtimeJar)) missing.push('runtime jar: ' + opts.runtimeJar + ' (build target jvm-runtime)');
         for (const d of opts.cpPrepend) if (!fs.existsSync(d)) missing.push('--classpath-prepend: ' + d);
+        if ((opts.boxCensus || opts.boxForbid || opts.enforceBoxes) && !fs.existsSync(opts.boxAgent)) {
+            missing.push('box census agent: ' + opts.boxAgent + ' (build target jvm-box-census, or pass --box-agent)');
+        }
+        if (opts.boxForbid && !fs.existsSync(opts.boxForbid.replace(/#[^/]*$/, ''))) missing.push('--box-forbid allow-list: ' + opts.boxForbid);
     }
     if (missing.length) throw new Error('missing tools:\n  ' + missing.join('\n  '));
 
@@ -941,7 +1094,13 @@ async function main() {
 
     // Shared run context: the HTTP test server, the stress flags, the port hosts, eco-jvmc.
     await snapshotJvmc(opts);
-    const ctx = { serverEnv: {}, stressFlags: null, stressTimeoutMs: 0, hostsCp: null, hostOpts: [] };
+    const ctx = { serverEnv: {}, stressFlags: null, stressTimeoutMs: 0, hostsCp: null, hostOpts: [],
+                  boxAgentOk: fs.existsSync(opts.boxAgent) };
+    if (opts.boxCensus || opts.boxForbid) {
+        console.log('Box census: ' + (opts.boxForbid ? 'forbid mode, allow-list ' + opts.boxForbid : 'every test') + ' under ' + opts.boxAgent);
+    } else if (!ctx.boxAgentOk && runnable.some((t) => t.d.boxes !== null)) {
+        console.log('Box census: no agent at ' + opts.boxAgent + ' (target jvm-box-census): the BOXES tests run unmeasured');
+    }
     const todo = runnable.filter((t) => !results.has(t.id));
     let server = null;
     if (todo.some((t) => t.kind !== 'compile-error')) {
@@ -1009,6 +1168,12 @@ async function main() {
         for (const s of suites) { try { fs.rmdirSync(path.join(d, s)); } catch (e) { /* not empty */ } }
         try { fs.rmdirSync(d); } catch (e) { /* not empty */ }
     }
+    const bs = B.boxesSummary(tests, results, opts.enforceBoxes);
+    if (bs) {
+        console.log(bs.text);
+        writeAtomic(opts.report.replace(/\.tsv$/, '') + '.boxes.tsv', bs.tsv, 'utf8');
+    }
+    if (opts.boxCensus) console.log(B.tierCensus(tests, results, opts.boxCensusOut, (f, x) => writeAtomic(f, x, 'utf8')).text);
     const R = require('./jvm-e2e/report');
     const failed = R.writeAll(opts, tests, results, { label, corpusPaths, readOr, writeAtomic });
     return failed ? 1 : 0;

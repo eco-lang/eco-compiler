@@ -61,15 +61,20 @@ with `-DECO_JDK_HOME=<dir>` (or set `ECO_JDK_HOME`; the dev Docker image does).
 | Target | What it does |
 |---|---|
 | `jvm-jdk` | Fetches the pinned JDK into `build/toolchain/jdk/` |
-| `jvm-runtime` | Compiles `jvm/runtime/src` and `jvm/kernel/src` into `build/jvm/eco-runtime.jar` (stored, uncompressed, so its entries can be copied into program jars) |
+| `jvm-runtime` | Compiles `jvm/runtime/src` and `jvm/kernel/src` into `build/jvm/eco-runtime.jar` (stored, uncompressed, so its entries can be copied into program jars), with the kernel twin table inside as `META-INF/eco/kernel-twins.tsv` |
+| `jvm-kernel-twins` | The same as `jvm-runtime`; also leaves a copy of the twin table in `build/jvm/kernel-twins.tsv` |
+| `jvm-box-census` | Builds the box census agent, `build/jvm/eco-box-census.jar` (see "Counting boxes") |
 | `jvm-selftest` | Compiles and runs the Java self-tests in `jvm/test/` |
 | `eco-jvmc` | Builds the lowering tool, `build/runtime/src/codegen/jvm/eco-jvmc` |
 | `jvm-classfile-test` | Tests the C++ class-file and jar writer against the JDK |
 | `jvm-lowering-test` | Lowers and runs the MLIR fixtures in `test/jvm/lowering/` |
+| `jvm-dialect-tool` | Builds the `jvm` dialect's test driver (parse, verify, print, stackify, emit) |
+| `jvm-dialect-test` | Runs the `jvm` dialect fixtures in `test/jvm/dialect/` (round trips, verifier, emitter, `jvm-stackify`, `jvm-peephole`, the conversion's SSA form) |
 | `jvm-e2e` | Runs phase 1's E2E gate G1 (see below) |
 | `jvm-e2e-full` | Runs E2E tier `e2e`, 1,919 tests (see below) |
 | `jvm-e2e-stress` | Runs E2E tier `stress`, 115 tests at reduced size |
 | `jvm-e2e-compile` | Compiles tiers `e2e` and `stress` only, what is stale |
+| `jvm-e2e-forbid` | Runs tiers `e2e` and `stress` with the box census in forbid mode (see "Counting boxes") |
 | `jvm-fixtures` | Runs the `.mlir` fixtures that can run on the JVM (see below) |
 | `run-jar-output-tests` | Tests `eco make --output=x.jar` with the JavaScript-hosted compiler |
 | `run-eco-jar-output-tests`, `run-eco-quick-jar-output-tests` | The same with the native `eco` / `eco-quick` |
@@ -180,8 +185,148 @@ The program prints `squares: [1,4,9]` and exits with status 0.
 | `--main-class <name>` | The main class (default `eco.program.Main`) |
 | `--class-path <cp>` | A `Class-Path` attribute for the jar's manifest, so that `java -jar` finds the runtime jar |
 | `--bundle-runtime <eco-runtime.jar>` | Copy the runtime jar's classes into the jar, so that `java -jar` runs it alone (the runtime jar must be stored, uncompressed, as the `jvm-runtime` target builds it) |
+| `--emit=<stage>` | What to write: `jar` (default), `classes` (class files under the `-o` directory), `jvm-mlir` (the `jvm` dialect in SSA form) or `jvm-stack-mlir` (stack form); see "Looking at the stages" below |
 | `--emit-map <file>` | Write the symbol map: each MLIR function and the class and method it became |
-| `--method-stats` | Print the class count and the five largest methods |
+| `--kernel-twins <F>` | The kernel twin table: a `.tsv`, a jar holding `META-INF/eco/kernel-twins.tsv`, or `none`. Without it the `--bundle-runtime` jar's table is used, else none (see "Heap objects and calls on the JVM") |
+| `--method-stats` | Print the class and method counts, the time per pipeline stage and the five largest methods |
+
+### Looking at the stages
+
+`eco-jvmc` is a pipeline of MLIR passes. It converts the eco dialect into
+`jvm`, a dialect with one operation per JVM instruction, in SSA form; then, for
+each class, it simplifies it (`jvm-peephole`), puts it in operand-stack order
+(`jvm-stackify`), verifies it and writes the class file one instruction per
+operation. `--emit=jvm-mlir` prints the SSA form and `--emit=jvm-stack-mlir`
+the stack form, to `-o` or standard output. The design is in
+[design_docs/theory/backend/jvm-backend.md](../design_docs/theory/backend/jvm-backend.md)
+and `runtime/src/codegen/jvm/dialect/README.md`.
+
+For this program, compiled to `main.mlir` as above:
+
+```elm
+type alias Point =
+    { x : Int, y : Float }
+
+
+norm1 : Point -> Float
+norm1 p =
+    toFloat p.x + p.y
+
+
+main =
+    let
+        _ =
+            Debug.log "n" (norm1 { x = 3, y = 0.5 })
+    in
+    Html.text "done"
+```
+
+the compiler inlines `norm1`, and the eco dialect (`ecoc --emit=mlir main.mlir`
+prints it on standard error) builds the record and reads its two fields, each
+projection naming the record's layout, an Int then a Float slot:
+
+```mlir
+%1 = eco.construct.record(%c3_i64, %cst) <field_count = 2, slot_kinds = [1, 2]> : (i64, f64) -> !eco.value
+%2 = eco.project.record %1[0] <layout = [1, 2]> : !eco.value -> i64
+%3 = eco.int.toFloat %2 : i64 -> f64
+%4 = eco.project.record %1[1] <layout = [1, 2]> : !eco.value -> f64
+%5 = eco.float.add %3, %4 : f64
+```
+
+`eco-jvmc main.mlir --emit=jvm-mlir -o ssa.mlir` (SSA form, trimmed). The
+record is an instance of the runtime's fixed class for that two-slot layout,
+`eco/runtime/shape/RecordJD`, with a `long` and a `double` field (a layout of
+four or more slots would get a class of the program's own, registered by the
+main class). Nothing is boxed, not even for `Debug.log`, which takes the
+`double` through `Rt.dbg2D`:
+
+```mlir
+jvm.method @Main_main_$_0 "()Ljava/lang/Object;" access public|static {
+  %0 = jvm.ldc_string "n" {jvm.remat}
+  %1 = jvm.lconst 3 {jvm.remat}
+  %2 = jvm.dconst 5.000000e-01 {jvm.remat}
+  %3 = jvm.new : !jvm.uninit<"eco/runtime/shape/RecordJD">
+  %4 = jvm.invokespecial_init %3(%1, %2) @"eco/runtime/shape/RecordJD"::@"<init>" "(JD)V" : ...
+  %5 = jvm.getfield %4, @"eco/runtime/shape/RecordJD"::@f0 "J" {jvm.sink} : ... -> i64
+  %6 = jvm.l2d %5
+  %7 = jvm.getfield %4, @"eco/runtime/shape/RecordJD"::@f1 "D" {jvm.sink} : ... -> f64
+  %8 = jvm.dadd %6, %7
+  %9 = jvm.lconst 0
+  %10 = jvm.lconst 3
+  jvm.invokestatic @"eco/runtime/Rt"::@dbg2D(%8, %9, %0, %10) "(DJLjava/lang/Object;J)V" : ...
+  ...
+}
+```
+
+The module also has the program's closure base class `eco/program/Fn` (empty
+here) and the main class, whose static initialiser registers the type table.
+
+`--emit=jvm-stack-mlir` shows the same method in stack form: a locals table,
+explicit `dup`, `store` and `load`, each value used once from the top of the
+stack, the constants (`jvm.remat`) emitted where they are used and the field
+reads (`jvm.sink`) at their uses. Each operation is now one instruction:
+
+```mlir
+jvm.method @Main_main_$_0 "()Ljava/lang/Object;" access public|static stack locals [!jvm.ref<"eco/runtime/shape/RecordJD">] {
+  %0 = jvm.new : !jvm.uninit<"eco/runtime/shape/RecordJD">
+  %a, %b = jvm.dup %0 : !jvm.uninit<"eco/runtime/shape/RecordJD">
+  %1 = jvm.lconst 3
+  %2 = jvm.dconst 5.000000e-01
+  %3 = jvm.invokespecial_init keep %a, %b(%1, %2) @"eco/runtime/shape/RecordJD"::@"<init>" "(JD)V" : ...
+  jvm.store %3, 0 : !jvm.ref<"eco/runtime/shape/RecordJD">
+  %4 = jvm.load 0 : !jvm.ref<"eco/runtime/shape/RecordJD">
+  %5 = jvm.getfield %4, @"eco/runtime/shape/RecordJD"::@f0 "J" : ... -> i64
+  %6 = jvm.l2d %5
+  %7 = jvm.load 0 : !jvm.ref<"eco/runtime/shape/RecordJD">
+  %8 = jvm.getfield %7, @"eco/runtime/shape/RecordJD"::@f1 "D" : ... -> f64
+  %9 = jvm.dadd %6, %8
+  %10 = jvm.lconst 0
+  %11 = jvm.ldc_string "n"
+  %12 = jvm.lconst 3
+  jvm.invokestatic @"eco/runtime/Rt"::@dbg2D(%9, %10, %11, %12) "(DJLjava/lang/Object;J)V" : ...
+  ...
+```
+
+`eco-jvmc` also takes a `jvm`-dialect file in either form as input and
+continues from `jvm-peephole`, so `eco-jvmc stack.mlir -o main.jar` writes the
+same jar.
+
+### Heap objects and calls on the JVM
+
+Int, Float and Char values are kept unboxed (`long`, `double`, `int`) wherever
+the native targets keep them unboxed:
+
+- **Records and custom values.** A layout of 1 to 3 slots uses a fixed class
+  of the runtime, `eco.runtime.shape.Record…` or `Custom…`, shared by every
+  program and the kernels; a layout of 4 to 125 slots gets a class of the
+  program, `eco.program.shapes.Record…` or `Custom…`. Classes are named after
+  the slot kinds (`O` boxed, `J` Int, `D` Float, `C` Char, run-length encoded:
+  `RecordJ2DO` is two Ints, a Float and a boxed field), and their Int, Float
+  and Char fields are `long`, `double` and `int`. Classes are per layout, not
+  per type: `Just 5` and `Ok 5` are one class. Tuples and list cells use fixed
+  classes in the runtime (`eco.runtime.shape.Tuple2JO`, `ConsJ`, ...). Only a
+  layout over 125 slots is a generic object with boxed fields.
+- **Functions.** A closure is an instance of a class generated for its target,
+  with its captures in typed fields. A call through a function value calls a
+  typed method of that class for the arguments' kinds; a call whose function
+  the compiler can see is a direct call. The contract is
+  `design_docs/jvm-backend/closures.md`.
+- **Arrays.** A `JsArray` (the leaves of elm/core's `Array`) is a `long[]`,
+  `double[]` or `int[]` when its elements are Ints, Floats or Chars, otherwise
+  an `Object[]`.
+- **Kernels and runtime state.** Kernels call callbacks with raw values, build
+  records and tuples through typed factories, and keep Task results,
+  messages, the model, port values, flags, `MVar` contents and stream queues
+  as a raw value plus its kind. Where compiled code would box a value only to
+  pass it to a kernel, a kernel may have a *twin* with that parameter
+  primitive (`String.foldl$OJO_J`); `eco-jvmc` selects it from the twin table
+  in the runtime jar (`--kernel-twins`; contract
+  `design_docs/jvm-backend/kernel-twins.md`).
+
+The heap contract is `design_docs/jvm-backend/shapes.md`.
+`-Deco.shapes.stats=true` makes a program print, on standard error at exit,
+how many generic records and constructors it built while its own classes were
+registered.
 
 Run-time settings are Java system properties, given before the main class:
 
@@ -233,7 +378,8 @@ cmake --build build --target jvm-e2e-compile   # compile tiers e2e and stress on
 ```
 
 On 2026-12-13, tier `e2e` passed 1,913 tests and skipped 6 (see "Skipped
-tests" below), with none failing. Tier `stress` passed all 115. A cold run of
+tests" below), with none failing and all 33 `-- BOXES:` tests within
+their bound (see "Counting boxes"). Tier `stress` passed all 115. A cold run of
 tier `e2e` compiles about 2,000 programs with the JavaScript-hosted compiler
 first, so the first run is long and later runs recompile only what changed.
 
@@ -283,12 +429,67 @@ Useful options of `run-jvm-e2e.js` (`--help` lists them all):
 | `--no-native-access`, `--no-hosts` | Run without the native-access grant / without the port hosts |
 | `--keep` | Keep the logs and work directories of passing tests too |
 | `--self-test` | Check the directive parser and matcher, and parse every selected test |
+| `--no-enforce-boxes` | Report `-- BOXES:` results without failing tests (see "Counting boxes") |
+| `--box-census`, `--box-forbid` | Run every selected test under the box census / in forbid mode |
+| `--no-kernel-twins` | Lower without the kernel twin table, to compare |
 
 `TEST_FILTER` also works through the targets:
 
 ```bash
 TEST_FILTER=SocketTls cmake --build build --target jvm-e2e-full
 ```
+
+### Counting boxes
+
+Natively no program boxes an Int, Float or Char (invariant REP_BOX_002), and
+tests carrying `-- BOXES: n` check it. On the JVM the box census agent
+(`jvm/tools/boxcensus/README.md`, target `jvm-box-census`) counts every box a
+program makes, in generated code, the runtime and the kernels, by site and
+cause, without changing its output:
+
+```bash
+cmake --build build --target jvm-box-census
+java -javaagent:build/jvm/eco-box-census.jar=census=out.tsv \
+    -cp build/jvm/eco-runtime.jar:main.jar eco.program.Main    # out.tsv: one row per site
+node test/scripts/run-jvm-e2e.js --tier e2e --box-census       # the whole tier, by test, cause and site
+```
+
+The E2E runner runs every `-- BOXES: n` test under the agent and fails it when
+it makes more than n boxes **outside the allow-list**
+(`design_docs/jvm-backend/box-allowlist.md`). This is where the JVM differs
+from native: natively the bound is absolute and every box counts; on the JVM
+the boxes of four causes that have no typed form there are not counted:
+
+| Cause | What |
+|---|---|
+| W1 | records and constructors over 125 slots, functions over 255 parameter slots (generic objects, one `Object[]` argument) |
+| W3 | applying a closure stage of more than eight parameters (one `Object[]` of arguments) |
+| U1 | a raw argument given to a closure whose stage takes more arguments than the call supplies: the partial application holds it boxed |
+| K3 | a kernel applying a callback of three or more arguments at once (`Json.Decode.map3` to `map8`; `List.map3` to `map5` when the function takes three or more arguments in one stage) |
+
+The summary prints each `-- BOXES:` test's count with and without the
+allowed boxes and flags a test that passes only because of the allow-list.
+Today that is one test, `elm/KernelCallOverAppliedTest`, which makes one
+U1 box (its fold's accumulator is a function, so the step is under-applied
+with a Char). `--no-enforce-boxes` reports without failing.
+
+Forbid mode fails a test at its first box of any cause not on the list:
+
+```bash
+cmake --build build --target jvm-e2e-forbid        # tiers e2e and stress
+node test/scripts/run-jvm-e2e.js --suite eco-elm --box-forbid
+```
+
+The static census counts box and unbox calls in generated code, by cause,
+over the corpus and the compiler, and fails on a cause outside the list's
+static block:
+
+```bash
+python3 test/scripts/jvm-box-census-static.py      # the corpus as last compiled, and the last bootstrap's compiler
+```
+
+The numbers, before and after the work that removed the boxes, are in
+`design_docs/jvm-backend/phase4-report.md`.
 
 ### The `.mlir` fixtures
 
@@ -298,24 +499,38 @@ node test/scripts/run-jvm-fixtures.js --list        # the manifest summary
 node test/scripts/run-jvm-fixtures.js --self-test   # manifest completeness, matcher against the C++
 ```
 
-`test/jvm/fixtures-manifest.tsv` classifies all 522 `.mlir` files under
-`test/codegen`, `test/span-codegen`, `test/jvm/lowering` and `test/max`. 235
-run on the JVM and pass: 198 executable fixtures, each printing what native
-`ecoc -emit=jit` prints, and 37 verifier-negative fixtures that `eco-jvmc`
-must reject with the verifier's message. The other 287 are out with a reason:
-190 are native by construction (IR-shape checks, hand-written `llvm.*`, native
-object layout, native tool flags, the JVM's own lowering fixtures, MAX graphs,
-round trips) and 97 need the span and cursor model, which the JVM leaves out.
+`test/jvm/fixtures-manifest.tsv` classifies all 560 `.mlir` files under
+`test/codegen`, `test/span-codegen`, `test/jvm/lowering`, `test/jvm/dialect`
+and `test/max`. 243 run on the JVM and pass: 199 executable fixtures, each
+printing what native `ecoc -emit=jit` prints, and 44 verifier-negative fixtures
+that `eco-jvmc` must reject with the verifier's message. The other 317 are out
+with a reason: 220 are native by construction (IR-shape checks, hand-written
+`llvm.*`, native object layout, native tool flags, MAX graphs, round trips) or
+run by the JVM's own lowering and dialect runners, and 97 need the span and
+cursor model, which the JVM leaves out.
 A new `.mlir` file needs a manifest row, or the self-test fails. See
 [design_docs/jvm-backend/mlir-fixtures.md](../design_docs/jvm-backend/mlir-fixtures.md).
 
 ### Other JVM tests
 
 `jvm-selftest` (the Java self-tests of the runtime and kernels),
-`jvm-classfile-test` (the class-file writer) and `jvm-lowering-test` (the
-lowering's own fixtures). `test/scripts/jvm-check-kernel-abi.sh` checks that
-the Java kernels have every kernel method a census declares, with the
-descriptor `eco-jvmc` will call (build `jvm-runtime` first).
+`jvm-classfile-test` (the class-file writer), `jvm-lowering-test` (the
+lowering's own fixtures) and `jvm-dialect-test` (the `jvm` dialect: verifier,
+emitter, `jvm-stackify`, `jvm-peephole`, the conversion's SSA form).
+`test/scripts/jvm-check-kernel-abi.sh` checks that the Java kernels have every
+kernel method a census declares, with the descriptor `eco-jvmc` will call
+(build `jvm-runtime` first). Three source checks run by hand:
+
+```bash
+bash test/scripts/check-jvm-shape-access.sh        # no Java code outside the shape classes builds a shape or reads its fields
+bash test/scripts/check-jvm-array-access.sh        # no Java code outside JsArrays and the JsArray kernel casts an array
+python3 jvm/runtime/tools/gen_shapes.py --check    # the generated shape classes are current
+bash test/scripts/jvm-check-projection-layouts.sh build/test-jvm/corpus/jvm   # every projection in the corpus carries `layout`
+bash test/scripts/check-jvm-kernel-boxing.sh       # a report: every box site in the runtime jar, with its cause
+```
+
+`jvm-check-kernel-abi.sh` also checks every row of the kernel twin table
+against the runtime jar.
 
 None of the JVM test targets is part of `check` or `full`, and continuous
 integration runs none of them. Configuring with `-DECO_FULL_JVM=ON` makes
@@ -381,11 +596,14 @@ the file-system and process kernels.
   macOS arm64 and Windows x64, but the backend is not tested there; the
   libc calls (`eco.kernel.io.Posix`, the terminal) are used only on Linux, and
   the `jvm-e2e*` targets do not exist on Windows.
-- No performance work beyond what the compiler's self-build needed: every heap
-  field is boxed, every closure call goes through one generic apply, and each
-  test starts a fresh JVM.
+- A program may still box an Int, Float or Char where the JVM has no typed
+  form (the four causes in "Counting boxes"); natively it never does. A
+  layout over 125 slots stays boxed. Each test starts a fresh JVM, and no
+  class-data-sharing or AOT cache is shipped.
 - A function whose method would exceed the JVM's 64 KB code limit is an
-  `eco-jvmc` error; methods are not split.
+  `eco-jvmc` error; methods are not split. One test outside the native
+  runner's suites hits it (`elm-bug-fixes/CompilerIssue2281LongLineListTest`, a
+  22,000-element list literal: 220,020 bytes).
 - elm/bytes decoding is not fused on the JVM (the profile sets
   `bytesFusion.decode` to false), and the span and cursor fixtures do not run.
 - A port payload or flags value of some types cannot cross as JSON on the

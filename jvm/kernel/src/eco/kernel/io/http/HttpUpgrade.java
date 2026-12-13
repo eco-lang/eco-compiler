@@ -377,11 +377,14 @@ public final class HttpUpgrade {
 
         @Override
         public long tunnelQueued() {
-            Long n = onReactor(() -> {
+            // The count comes back in an array, not as a Long (no box per call).
+            long[] n = new long[1];
+            Boolean answered = onReactor(() -> {
                 Http2Protocol p = h2Of(conn);
-                return p == null ? 0L : p.tunnelQueued(sid);
+                n[0] = p == null ? 0L : p.tunnelQueued(sid);
+                return Boolean.TRUE;
             });
-            return n == null ? 0 : n;
+            return answered == null ? 0 : n[0];
         }
 
         @Override

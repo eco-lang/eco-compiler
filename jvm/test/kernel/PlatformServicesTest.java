@@ -148,14 +148,14 @@ public final class PlatformServicesTest {
         reset();
         ElmProcess p = EventLoop.rawSpawn(Tasks.blocking(() -> 6 * 7, v -> Tasks.succeed((long) v)));
         runLoop();
-        t.shows("blocking succeeds", "42", p.root().value);
+        t.shows("blocking succeeds", "42", p.root().value());
         reset();
         p = EventLoop.rawSpawn((Task) Scheduler.onError(fn1(e -> Scheduler.succeed(e)),
                 Tasks.blocking(() -> {
                     throw new java.io.FileNotFoundException("nope");
                 }, v -> Tasks.succeed(v), e -> Tasks.fail(s(e.getMessage())))));
         runLoop();
-        t.shows("blocking error maps to fail", "\"nope\"", p.root().value);
+        t.shows("blocking error maps to fail", "\"nope\"", p.root().value());
 
         // --- kill of a blocked task: Process.kill interrupts the service thread, releases holds ---------
         reset();
@@ -196,7 +196,7 @@ public final class PlatformServicesTest {
             return null;
         }));
         runLoop();
-        t.shows("binding completed off-thread", "7", p.root().value);
+        t.shows("binding completed off-thread", "7", p.root().value());
         reset();
         Tasks.Completion[] keep = new Tasks.Completion[1];
         AtomicBoolean killRan = new AtomicBoolean();

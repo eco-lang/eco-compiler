@@ -1,7 +1,7 @@
 package eco.kernel.eco;
 
 import eco.kernel.io.stream.StreamKernels;
-import eco.runtime.ElmChar;
+import eco.kernel.platform.KSlot;
 
 /**
  * The {@code Eco.Kernel.Stream} kernels of eco/system (system-kernel-cpp/src/eco-system/Stream/
@@ -10,8 +10,8 @@ import eco.runtime.ElmChar;
  * kernel but the two pure conversions returns a Task; the work is in {@code eco.kernel.io.stream}.
  *
  * <p>The typed variants ({@code _Int}, {@code _Float}, {@code _Char}) take the value raw, as the compiler
- * passes it; natively the queues keep it raw, here it is boxed (Long, Double, ElmChar), which Elm cannot tell
- * apart.
+ * passes it, and keep it raw: a written value and a custom transform's state are slots (a word plus a kind,
+ * {@link KSlot}), as natively the queues keep them (HEAP_046), so a stream of Int carries longs.
  */
 public final class Stream {
     private Stream() {}
@@ -23,19 +23,19 @@ public final class Stream {
 
     /** {@code custom : (s -> a -> ( Int, s, ( List b, String ) )) -> s -> Int -> Int -> Task Never Int}. */
     public static Object custom(Object action, Object state, long readCap, long writeCap) {
-        return StreamKernels.custom(action, state, readCap, writeCap);
+        return StreamKernels.custom(action, new KSlot().set(state), readCap, writeCap);
     }
 
     public static Object custom_Int(Object action, long state, long readCap, long writeCap) {
-        return StreamKernels.custom(action, Long.valueOf(state), readCap, writeCap);
+        return StreamKernels.custom(action, new KSlot().setJ(state), readCap, writeCap);
     }
 
     public static Object custom_Float(Object action, double state, long readCap, long writeCap) {
-        return StreamKernels.custom(action, Double.valueOf(state), readCap, writeCap);
+        return StreamKernels.custom(action, new KSlot().setD(state), readCap, writeCap);
     }
 
     public static Object custom_Char(Object action, int state, long readCap, long writeCap) {
-        return StreamKernels.custom(action, ElmChar.of(state), readCap, writeCap);
+        return StreamKernels.custom(action, new KSlot().setC(state), readCap, writeCap);
     }
 
     /** {@code textEncoder : Task Never Int}. */
@@ -90,36 +90,36 @@ public final class Stream {
 
     /** {@code write : a -> Int -> Task SErr ()}: completes once the value has been passed on. */
     public static Object write(Object value, long id) {
-        return StreamKernels.write(value, id, false);
+        return StreamKernels.write(new KSlot().set(value), id, false);
     }
 
     public static Object write_Int(long value, long id) {
-        return StreamKernels.write(Long.valueOf(value), id, false);
+        return StreamKernels.write(new KSlot().setJ(value), id, false);
     }
 
     public static Object write_Float(double value, long id) {
-        return StreamKernels.write(Double.valueOf(value), id, false);
+        return StreamKernels.write(new KSlot().setD(value), id, false);
     }
 
     public static Object write_Char(int value, long id) {
-        return StreamKernels.write(ElmChar.of(value), id, false);
+        return StreamKernels.write(new KSlot().setC(value), id, false);
     }
 
     /** {@code enqueue : a -> Int -> Task SErr ()}: completes once the value has been accepted. */
     public static Object enqueue(Object value, long id) {
-        return StreamKernels.write(value, id, true);
+        return StreamKernels.write(new KSlot().set(value), id, true);
     }
 
     public static Object enqueue_Int(long value, long id) {
-        return StreamKernels.write(Long.valueOf(value), id, true);
+        return StreamKernels.write(new KSlot().setJ(value), id, true);
     }
 
     public static Object enqueue_Float(double value, long id) {
-        return StreamKernels.write(Double.valueOf(value), id, true);
+        return StreamKernels.write(new KSlot().setD(value), id, true);
     }
 
     public static Object enqueue_Char(int value, long id) {
-        return StreamKernels.write(ElmChar.of(value), id, true);
+        return StreamKernels.write(new KSlot().setC(value), id, true);
     }
 
     /** {@code closeWritable : Int -> Task SErr ()}. */

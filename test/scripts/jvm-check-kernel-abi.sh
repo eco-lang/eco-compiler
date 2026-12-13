@@ -151,4 +151,51 @@ while IFS=$'\t' read -r cls name desc sym sig; do
 done < "$tmp/expected"
 
 echo "jvm-check-kernel-abi: $((total - missing))/$total (symbol, signature) pairs resolve ($CENSUS against $CP)"
-[[ $missing -eq 0 ]]
+
+# 4. The kernel twin table (design_docs/jvm-backend/kernel-twins.md): every row's original and twin
+#    are public static methods of its class with those descriptors (the table is the runtime jar's
+#    META-INF/eco/kernel-twins.tsv; KERNEL_TWINS=<file> checks another one against $CP).
+twins_bad=0
+twins_total=0
+twins="${KERNEL_TWINS:-}"
+if [[ -z "$twins" && "$CP" == *.jar ]]; then
+    JAR="${JAR:-$(dirname "$JAVAP")/jar}"
+    mkdir -p "$tmp/res"
+    if (cd "$tmp/res" && "$JAR" --extract --file "$(cd "$(dirname "$CP")" && pwd)/$(basename "$CP")" \
+            META-INF/eco/kernel-twins.tsv) 2>/dev/null && [[ -f "$tmp/res/META-INF/eco/kernel-twins.tsv" ]]; then
+        twins="$tmp/res/META-INF/eco/kernel-twins.tsv"
+    fi
+fi
+if [[ -n "$twins" ]]; then
+    : > "$tmp/twin-actual"
+    for owner in $(grep -v '^#' "$twins" | cut -f1 | sort -u); do
+        cls="${owner//\//.}"
+        "$JAVAP" -s -p -cp "$CP" "$cls" 2>/dev/null | awk -v cls="$owner" '
+        /^  [a-z].*\(.*\)/ {
+            sig = $0
+            pubstatic = (sig ~ /(^| )public / && sig ~ / static /)
+            name = sig
+            sub(/\(.*$/, "", name)
+            sub(/^.* /, "", name)
+            next
+        }
+        /^    descriptor: / {
+            if (pubstatic) print cls "\t" name "\t" $2
+            pubstatic = 0
+        }' >> "$tmp/twin-actual"
+    done
+    while IFS=$'\t' read -r owner name desc tname tdesc; do
+        [[ -z "$owner" || "$owner" == \#* ]] && continue
+        twins_total=$((twins_total + 1))
+        for m in "$name	$desc" "$tname	$tdesc"; do
+            if ! grep -qxF "$owner	$m" "$tmp/twin-actual"; then
+                twins_bad=$((twins_bad + 1))
+                echo "TWIN-MISSING $owner.${m/	/} (kernel twin table row $owner $name $tname)"
+            fi
+        done
+    done < "$twins"
+    echo "jvm-check-kernel-abi: $twins_total kernel twin rows, $twins_bad missing methods ($twins against $CP)"
+else
+    echo "jvm-check-kernel-abi: no kernel twin table in $CP"
+fi
+[[ $missing -eq 0 && $twins_bad -eq 0 ]]

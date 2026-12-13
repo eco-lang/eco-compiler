@@ -283,7 +283,7 @@ public final class BytesTest {
         t.eq("loop of reads", "Just 100000", decodeShow(sum, many));
         // getHostEndianness: Task.succeed LE (elm-conformance BytesHostEndiannessTest).
         Object task = Bytes.getHostEndianness(LE, BE);
-        t.ok("host endianness is a succeeded task of LE", task instanceof Task tk && tk.ctor == Task.SUCCEED && tk.value == LE);
+        t.ok("host endianness is a succeeded task of LE", task instanceof Task tk && tk.ctor == Task.SUCCEED && tk.value() == LE);
     }
 
     static void emptyAndSlices(KT t) {

@@ -57,15 +57,15 @@ public final class Json {
     }
 
     public static Object decodeNull_Int(long fallback) {
-        return Decoders.decoder(Decoders.DEC_NULL, Long.valueOf(fallback));
+        return Shapes.customJ(Decoders.DEC_NULL, fallback);
     }
 
     public static Object decodeNull_Float(double fallback) {
-        return Decoders.decoder(Decoders.DEC_NULL, Double.valueOf(fallback));
+        return Shapes.customD(Decoders.DEC_NULL, fallback);
     }
 
     public static Object decodeNull_Char(int fallback) {
-        return Decoders.decoder(Decoders.DEC_NULL, ElmChar.of(fallback));
+        return Shapes.customC(Decoders.DEC_NULL, fallback);
     }
 
     public static Object decodeList(Object decoder) {
@@ -81,7 +81,7 @@ public final class Json {
     }
 
     public static Object decodeIndex(long index, Object decoder) {
-        return Decoders.decoder(Decoders.DEC_INDEX, Long.valueOf(index), decoder);
+        return Shapes.customJO(Decoders.DEC_INDEX, index, decoder);
     }
 
     public static Object decodeKeyValuePairs(Object decoder) {
@@ -95,15 +95,15 @@ public final class Json {
     }
 
     public static Object succeed_Int(long value) {
-        return Decoders.decoder(Decoders.DEC_SUCCEED, Long.valueOf(value));
+        return Shapes.customJ(Decoders.DEC_SUCCEED, value);
     }
 
     public static Object succeed_Float(double value) {
-        return Decoders.decoder(Decoders.DEC_SUCCEED, Double.valueOf(value));
+        return Shapes.customD(Decoders.DEC_SUCCEED, value);
     }
 
     public static Object succeed_Char(int value) {
-        return Decoders.decoder(Decoders.DEC_SUCCEED, ElmChar.of(value));
+        return Shapes.customC(Decoders.DEC_SUCCEED, value);
     }
 
     public static Object fail(Object message) {
@@ -223,19 +223,22 @@ public final class Json {
 
     /** A new array cell {@code { func entry, array }}, newest first; {@code array} is not changed. */
     public static Object addEntry(Object func, Object entry, Object array) {
-        return Shapes.custom(JsonValue.K_ENC_ARRAY_CELL, Closure.apply1(func, entry), array);
+        return Shapes.custom(JsonValue.K_ENC_ARRAY_CELL, ((Closure) func).call1(entry), array);
     }
 
+    /** {@link #addEntry} of an Int entry: the encoder gets it raw ({@code call_J_O}). */
     public static Object addEntry_Int(Object func, long entry, Object array) {
-        return addEntry(func, Long.valueOf(entry), array);
+        return Shapes.custom(JsonValue.K_ENC_ARRAY_CELL, ((Closure) func).call_J_O(entry), array);
     }
 
+    /** {@link #addEntry} of a Float entry ({@code call_D_O}). */
     public static Object addEntry_Float(Object func, double entry, Object array) {
-        return addEntry(func, Double.valueOf(entry), array);
+        return Shapes.custom(JsonValue.K_ENC_ARRAY_CELL, ((Closure) func).call_D_O(entry), array);
     }
 
+    /** {@link #addEntry} of a Char entry ({@code call_C_O}). */
     public static Object addEntry_Char(Object func, int entry, Object array) {
-        return addEntry(func, ElmChar.of(entry), array);
+        return Shapes.custom(JsonValue.K_ENC_ARRAY_CELL, ((Closure) func).call_C_O(entry), array);
     }
 
     /** A new object cell {@code { key, value, object }}, newest first; {@code object} is not changed. */

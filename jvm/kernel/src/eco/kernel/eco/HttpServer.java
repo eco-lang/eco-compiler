@@ -1,5 +1,6 @@
 package eco.kernel.eco;
 
+import eco.kernel.io.Args;
 import eco.kernel.elm.bytes.ElmBytes;
 import eco.kernel.elm.html.HtmlWriter;
 import eco.kernel.io.Errno;
@@ -27,6 +28,7 @@ import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
+import eco.runtime.LongMap;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
@@ -41,8 +43,6 @@ import java.net.UnknownHostException;
 import java.nio.channels.ServerSocketChannel;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.TreeMap;
 
 /**
  * The kernels of {@code Eco.Kernel.HttpServer} and the {@code Http.Server} effect manager: a port of
@@ -154,7 +154,7 @@ public final class HttpServer {
 
     /** {@code serverResult}: {@code ( id, address, port )}. */
     private static Task serverResult(long id, String address, long port) {
-        return Task.succeed(Shapes.tuple3(id, Rt.fromJavaString(address), port));
+        return Task.succeed(Shapes.tuple3JOJ(id, Rt.fromJavaString(address), port));
     }
 
     /** {@code createServer : String -> Int -> Task ( String, String ) ( Int, String, Int )}. */
@@ -184,9 +184,9 @@ public final class HttpServer {
         Tuple2 ap = (Tuple2) t.get(0);
         Tuple2 hm = (Tuple2) t.get(1);
         String address = HttpText.decodeLenient(HttpText.byteString(ap.get(0)));
-        long port = i(ap.get(1));
-        long protocols = i(hm.get(0));
-        long maxConnections = i(hm.get(1));
+        long port = Args.i(ap, 1);
+        long protocols = Args.i(hm, 0);
+        long maxConnections = Args.i(hm, 1);
         boolean hasTls = tls instanceof Custom;
         String chain = "";
         String key = "";
@@ -199,12 +199,12 @@ public final class HttpServer {
         Tuple3 times = (Tuple3) lim.get(0);
         Tuple3 sizes = (Tuple3) lim.get(1);
         ServerConfig cfg = new ServerConfig();
-        cfg.keepAliveMs = i(times.get(0));
-        cfg.headersMs = i(times.get(1));
-        cfg.requestMs = i(times.get(2));
-        cfg.maxBodySize = i(sizes.get(0));
-        cfg.maxHeaderSize = i(sizes.get(1));
-        cfg.maxConcurrentStreams = i(sizes.get(2));
+        cfg.keepAliveMs = Args.i(times, 0);
+        cfg.headersMs = Args.i(times, 1);
+        cfg.requestMs = Args.i(times, 2);
+        cfg.maxBodySize = Args.i(sizes, 0);
+        cfg.maxHeaderSize = Args.i(sizes, 1);
+        cfg.maxConcurrentStreams = Args.i(sizes, 2);
         cfg.tls = hasTls;
         cfg.http1 = (protocols & 1) != 0;
         cfg.http2 = (protocols & 2) != 0;
@@ -387,7 +387,7 @@ public final class HttpServer {
      */
     static final class ServerManager implements Manager, HttpTables.ManagerHooks {
         private Router router;
-        private Map<Long, List<Object>> taggers = new TreeMap<>();
+        private LongMap<List<Object>> taggers = new LongMap<>();
 
         ServerManager() {
             HttpTables.setHooks(this);
@@ -395,13 +395,19 @@ public final class HttpServer {
 
         @Override
         public Task onEffects(Router r, List<Object> cmds, List<Object> subs, Object state) {
-            Map<Long, List<Object>> wanted = new TreeMap<>();
+            LongMap<List<Object>> wanted = new LongMap<>();
             for (Object o : subs) {
                 Custom sub = (Custom) o;
                 if (sub.tag() != 0) {
                     continue;
                 }
-                wanted.computeIfAbsent(sub.getLong(0), k -> new ArrayList<>()).add(sub.get(1));
+                long id = sub.getLong(0);
+                List<Object> ts = wanted.get(id);
+                if (ts == null) {
+                    ts = new ArrayList<>();
+                    wanted.put(id, ts);
+                }
+                ts.add(sub.get(1));
             }
             router = r;
             taggers = wanted;
@@ -440,11 +446,11 @@ public final class HttpServer {
             }
             Object body = ElmBytes.wrap(ev.body);
             Object arg = Shapes.tuple3(Shapes.tuple2(HttpText.elm(ev.method), HttpText.elm(ev.url)), Shapes.tuple2(hdrs, body),
-                    Shapes.tuple3(key, ev.flags, HttpText.elm(ev.upgrade)));
+                    Shapes.tuple3JJO(key, ev.flags, HttpText.elm(ev.upgrade)));
             List<Object> snapshot = List.copyOf(ts);
             Router r = router;
             for (Object tagger : snapshot) {
-                r.sendToApp(Closure.apply1(tagger, arg));
+                r.sendToApp(((Closure) tagger).call1(arg));
                 EventLoop.drain();
             }
         }
@@ -471,7 +477,7 @@ public final class HttpServer {
                 return sub;
             }
             Object old = s.get(1);
-            return Shapes.custom(0, s.get(0), Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(old, v))));
+            return Shapes.customJO(0, s.getLong(0), Closure.compose(f, old));
         }
     }
 }

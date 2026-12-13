@@ -1,5 +1,6 @@
 package eco.kernel.io.fs;
 
+import eco.kernel.platform.KSlot;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Manager;
 import eco.kernel.platform.Router;
@@ -8,6 +9,7 @@ import eco.runtime.Closure;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Iterator;
@@ -125,8 +127,8 @@ public final class FileSystemManager implements Manager {
         for (Object tagger : taggers) {
             Object rel = ev.path() == null ? Empty.INSTANCE
                     : Rt.custom(0, new Object[] {Rt.fromJavaString(ev.path())});
-            Object arg = Rt.tuple2((long) ev.kind(), rel);
-            r.sendToApp(Closure.apply1(tagger, arg));
+            Object arg = Shapes.tuple2JO(ev.kind(), rel);
+            r.sendToApp(new KSlot().set(arg).mapBy(tagger));
             EventLoop.drain();
         }
     }
@@ -143,7 +145,7 @@ public final class FileSystemManager implements Manager {
             return sub;
         }
         Object old = c.get(2);
-        Object composed = Closure.ofFn1(x -> Closure.apply1(f, Closure.apply1(old, x)));
+        Object composed = KSlot.compose(f, old);
         return Rt.custom(0, new Object[] {c.get(0), c.get(1), composed});
     }
 }

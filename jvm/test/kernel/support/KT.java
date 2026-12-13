@@ -4,6 +4,7 @@ import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
+import eco.runtime.JsArrays;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
 import java.util.Objects;
@@ -130,8 +131,9 @@ public final class KT {
         return l;
     }
 
+    /** The JsArray of {@code xs} in its canonical class (Ints give a {@code long[]}, JsArrays). */
     public static Object arr(Object... xs) {
-        return xs.clone();
+        return JsArrays.fromBoxed(xs);
     }
 
     public static Object fn1(Closure.Fn1 f) {
@@ -191,13 +193,13 @@ public final class KT {
                 show(c.head(), sb);
             }
             sb.append(']');
-        } else if (v instanceof Object[] a) {
+        } else if (JsArrays.isArray(v)) {
             sb.append("#[");
-            for (int k = 0; k < a.length; k++) {
+            for (int k = 0, n = JsArrays.length(v); k < n; k++) {
                 if (k > 0) {
                     sb.append(',');
                 }
-                show(a[k], sb);
+                show(JsArrays.get(v, k), sb);
             }
             sb.append(']');
         } else if (v instanceof eco.runtime.Tuple2 t) {

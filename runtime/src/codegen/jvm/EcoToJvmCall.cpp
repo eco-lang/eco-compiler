@@ -4,23 +4,27 @@
 // through the symbol map, after checking the call's operand and result types
 // against the callee's declaration (the check the native path lacks).
 // func.call (hand-written fixtures) is the same direct call. An indirect
-// eco.call (no callee; the closure first) is a saturated Closure.apply.
+// eco.call (no callee; the closure first) is a saturating application, lowered
+// as an eco.papExtend.
 //
-// Closures (D5; R1 §8.2-8.4; runtime/src/codegen/Passes/EcoToLLVMClosures.cpp):
+// Closures (design_docs/jvm-backend/closures.md; EcoToJvmClosures.h decides
+// the classes and each site's form):
 //
-//   * eco.papCreate -> Closure.create(handle of the target's generic entry,
-//     arity, boxed captures). `arity` counts captures plus remaining
-//     parameters and must equal the target's parameter count. Every slot in
-//     self_capture_indices is then patched to the closure itself.
-//   * eco.papCreateGroup -> every sibling is created first (its own captures
-//     in slots 0..capture_counts[i]-1), then each cross edge (producer,
-//     consumer, slot) is patched, as eco_alloc_closure_group_l does.
-//   * eco.papExtend -> Closure.apply (apply1..4 for up to four arguments),
-//     which decides under-, exact and over-saturation from the closure alone;
-//     arguments are boxed by their SSA type and the result unboxed to the op's
-//     result type. remaining_arity, _fast_evaluator, _capture_abi, _call_kind
-//     and _stage_hint are optimisation hints and are not needed for
-//     correctness (D5).
+//   * eco.papCreate (§7) -> nothing when no use reads the closure (a direct
+//     template callback, a traced direct call or typed PAP, a traced
+//     eco.project.closure); the class's shared INSTANCE; else `new K` with the
+//     captures at their kinds (a self slot is the object itself, no field); a
+//     wide target's class gets its captures boxed in one array.
+//   * eco.papCreateGroup (§4.6) -> every sibling allocated with its own
+//     captures, then each cross edge written into the consumer's non-final
+//     field, before any sibling is used.
+//   * eco.papExtend / indirect eco.call (§6) -> by form: a direct invokestatic
+//     of the traced creation's target (G4); a stamped site's captures read
+//     from the stamped class (`_pap_prefix`: behind instanceof K~p<k>); a typed
+//     PAP class for a traced typed partial application; else the entry choice
+//     by the site's SSA kinds (Closure.apply above four arguments, call<N>,
+//     call_<sig> of R unguarded, Fn.call_<sig> of P guarded, or boxed
+//     call<N> with Closure.resultJ/D/C).
 //
 //===----------------------------------------------------------------------===//
 
@@ -120,171 +124,503 @@ bool FunctionConverter::lowerCall(mlir::Operation *op) {
     return true;
 }
 
+
+// ========== Closures ==========
+
 namespace {
 
-// The integers of an I64ArrayAttr (ArrayAttr of IntegerAttr) or DenseI64ArrayAttr named `name`.
-std::optional<std::vector<int64_t>> i64Array(mlir::Operation *op, llvm::StringRef name) {
-    mlir::Attribute a = op->getAttr(name);
-    if (auto d = llvm::dyn_cast_or_null<mlir::DenseI64ArrayAttr>(a)) {
-        return std::vector<int64_t>(d.asArrayRef().begin(), d.asArrayRef().end());
-    }
-    if (auto arr = llvm::dyn_cast_or_null<mlir::ArrayAttr>(a)) {
-        std::vector<int64_t> v;
-        for (mlir::Attribute e : arr) {
-            auto i = llvm::dyn_cast<mlir::IntegerAttr>(e);
-            if (!i) {
-                return std::nullopt;
-            }
-            v.push_back(i.getInt());
-        }
-        return v;
-    }
-    return std::nullopt;
-}
-
-// The FuncSym of a closure target attribute, or nullptr.
-const FuncSym *targetOf(const SymbolMap &syms, mlir::Attribute a) {
-    auto ref = llvm::dyn_cast_or_null<mlir::FlatSymbolRefAttr>(a);
-    return ref ? syms.lookup(ref.getValue()) : nullptr;
-}
+constexpr const char *ClosureC = closures::ClosureC;
 
 } // namespace
 
-bool FunctionConverter::lowerPapCreate(mlir::Operation *op) {
-    // A closure used only as the callback of list templates that call their callee directly is never
-    // read (EcoToJvmList.cpp): it is not built.
-    if (op->getNumResults() == 1 && onlyDirectCallback(op->getResult(0))) {
-        return true;
+const closures::SitePlan &FunctionConverter::sitePlan(mlir::Operation *op) {
+    auto it = site_plans.find(op);
+    if (it == site_plans.end()) {
+        it = site_plans.try_emplace(op, plan.planSite(op)).first;
     }
-    const FuncSym *f = targetOf(syms, op->getAttr("function"));
-    auto arity = op->getAttrOfType<mlir::IntegerAttr>("arity");
-    auto num_captured = op->getAttrOfType<mlir::IntegerAttr>("num_captured");
-    if (!f || !arity || !num_captured) {
-        return fail(op, "eco.papCreate without a known function, arity or num_captured");
+    return it->second;
+}
+
+bool FunctionConverter::readsClosure(mlir::OpOperand &use) {
+    mlir::Operation *u = use.getOwner();
+    llvm::StringRef n = u->getName().getStringRef();
+    if (directCallbackUse(use)) {
+        return false;
     }
-    if (static_cast<size_t>(arity.getInt()) != f->params.size()) {
-        return fail(op, "closure arity " + std::to_string(arity.getInt()) + " differs from the " +
-                            std::to_string(f->params.size()) + " parameters of @" + f->name);
+    bool indirect = n == "eco.call" && !u->getAttr("callee");
+    if ((n == "eco.papExtend" || indirect) && use.getOperandNumber() == 0) {
+        const closures::SitePlan &sp = sitePlan(u);
+        if (sp.form == closures::SiteForm::Direct || sp.form == closures::SiteForm::DirectOver ||
+            sp.form == closures::SiteForm::TypedPap) {
+            // Reads the creation's operands and the chain's arguments, not this value.
+            return false;
+        }
+        // A typed partial application that nothing reads is not built either.
+        return !isElided(u);
     }
-    if (static_cast<size_t>(num_captured.getInt()) != op->getNumOperands()) {
-        return fail(op, "num_captured differs from the number of captured operands");
-    }
-    if (!f->needs_entry) {
-        return fail(op, "internal: closure target @" + f->name + " has no generic entry");
-    }
-    mlir::Value r = op->getResult(0);
-    if (num_captured.getInt() == 0 && !op->hasAttr("self_capture_indices") && arity.getInt() <= 20) {
-        // The shared closure (HEAP_033; JvmSymbols.h).
-        cb.invokeStatic(f->entry_owner, f->intern_method, "()Ljava/lang/Object;");
-        pop(r);
-        return true;
-    }
-    cb.ldcMethodHandle(RefKind::InvokeStatic, f->entry_owner, f->entry_method, rt::EntryDesc);
-    cb.iconst(static_cast<i32>(arity.getInt()));
-    pushObjectArray(op->getOperands());
-    cb.invokeStatic(rt::Closure, "create", "(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/Object;");
-    pop(r);
-    if (auto self = op->getAttrOfType<mlir::DenseI64ArrayAttr>("self_capture_indices")) {
-        for (int64_t idx : self.asArrayRef()) {
-            if (idx < 0 || idx >= num_captured.getInt()) {
-                return fail(op, "self_capture_indices entry " + std::to_string(idx) + " is not a capture slot");
-            }
-            push(r);
-            cb.iconst(static_cast<i32>(idx));
-            push(r);
-            cb.invokeStatic(rt::Closure, "patchSelf", "(Ljava/lang/Object;ILjava/lang/Object;)V");
+    if (n == "eco.project.closure") {
+        closures::ProjectPlan pp = plan.planProject(u);
+        if (pp.kind == closures::ProjectPlan::Traced) {
+            auto idx = u->getAttrOfType<mlir::IntegerAttr>("index");
+            return idx && pp.trace->isSelf(static_cast<size_t>(idx.getInt()));
         }
     }
     return true;
 }
 
+bool FunctionConverter::isElided(mlir::Operation *op) {
+    auto it = elided_memo.find(op);
+    if (it != elided_memo.end()) {
+        return it->second;
+    }
+    elided_memo[op] = false; // A cycle (impossible in SSA without block arguments) reads.
+    bool e = false;
+    llvm::StringRef n = op->getName().getStringRef();
+    if (n == "eco.papCreate") {
+        e = !op->hasAttr("self_capture_indices") && plan.classOfCreate(op) != nullptr;
+    } else if (n == "eco.papExtend") {
+        // Only a traceable typed partial application: every reader of its result reads its operands.
+        auto ra = op->getAttrOfType<mlir::IntegerAttr>("remaining_arity");
+        e = ra && op->getNumOperands() > 1 && static_cast<int64_t>(op->getNumOperands() - 1) < ra.getInt() &&
+            closures::traceDef(op->getResult(0)).has_value() && !traceHasSelf(op->getResult(0));
+    }
+    if (e) {
+        for (mlir::OpOperand &u : op->getResult(0).getUses()) {
+            if (readsClosure(u)) {
+                e = false;
+                break;
+            }
+        }
+    }
+    elided_memo[op] = e;
+    return e;
+}
+
+bool FunctionConverter::traceHasSelf(mlir::Value v) {
+    std::optional<closures::Trace> tr = closures::traceDef(v);
+    return tr && tr->create->hasAttr("self_capture_indices");
+}
+
+void FunctionConverter::pushAs(mlir::Value v, SsaKind to, mlir::Operation *where) {
+    push(v);
+    convertTop(kindOf(v, where), to, where);
+}
+
+void FunctionConverter::fromObject(SsaKind k) {
+    switch (k) {
+    case SsaKind::I64:
+        cb.invokeStatic(ClosureC, "resultJ", "(Ljava/lang/Object;)J");
+        break;
+    case SsaKind::F64:
+        cb.invokeStatic(ClosureC, "resultD", "(Ljava/lang/Object;)D");
+        break;
+    case SsaKind::I32:
+        cb.invokeStatic(ClosureC, "resultC", "(Ljava/lang/Object;)I");
+        break;
+    case SsaKind::I1:
+        callRt("unboxBool", "(Ljava/lang/Object;)I");
+        break;
+    case SsaKind::Ref:
+        break;
+    }
+}
+
+void FunctionConverter::emitEntryCall(mlir::Value closure, mlir::ValueRange args, mlir::Value result,
+                                      const std::string &sig, mlir::Operation *op) {
+    emitEntryCallOn([&]() { push(closure); }, args, result, sig, op);
+}
+
+void FunctionConverter::emitEntryCallOn(const std::function<void()> &pushClosure, mlir::ValueRange args,
+                                        mlir::Value result, const std::string &sig, mlir::Operation *op) {
+    size_t n = args.size();
+    SsaKind rk = kindOf(result, op);
+    // Pushes the arguments raw (typed) or boxed; a Bool is always boxed (letter O).
+    auto pushArgs = [&](bool raw) {
+        for (mlir::Value a : args) {
+            SsaKind k = kindOf(a, op);
+            push(a);
+            if (!raw || k == SsaKind::I1) {
+                box(k);
+            }
+        }
+    };
+    bool program_wide = n > 4 && n <= closures::MaxProgramEntryArity && !closures::allBoxed(sig) &&
+                        plan.inProgramSet(sig);
+    if (n == 0 || (n > 4 && !program_wide)) {
+        pushClosure();
+        pushObjectArray(args);
+        cb.invokeStatic(ClosureC, "apply", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;");
+        fromObject(rk);
+        pop(result);
+        return;
+    }
+    char res = sig[n + 1];
+    bool typed = !closures::allBoxed(sig);
+    if (typed && closures::inRuntimeSet(sig)) {
+        pushClosure();
+        cb.checkcast(ClosureC);
+        pushArgs(true);
+        cb.invokeVirtual(ClosureC, "call_" + sig, closures::entryDesc(sig));
+        if (res == 'O') {
+            fromObject(rk);
+        }
+        pop(result);
+        return;
+    }
+    if (typed && plan.inProgramSet(sig)) {
+        // One instanceof of the program's base class; runtime and kernel closures take boxed_<sig>.
+        const std::string &fn = plan.fnClass();
+        Label slow = cb.newLabel(), end = cb.newLabel();
+        pushClosure();
+        cb.instanceOf(fn);
+        cb.ifZero(Cond::Eq, slow);
+        pushClosure();
+        cb.checkcast(fn);
+        pushArgs(true);
+        cb.invokeVirtual(fn, "call_" + sig, closures::entryDesc(sig));
+        if (res == 'O') {
+            fromObject(rk);
+        }
+        pop(result);
+        cb.goTo(end);
+        cb.bind(slow);
+        pushClosure();
+        pushArgs(true);
+        cb.invokeStatic(fn, "boxed_" + sig, "(Ljava/lang/Object;" + closures::entryDesc(sig).substr(1));
+        if (res == 'O') {
+            fromObject(rk);
+        }
+        pop(result);
+        cb.bind(end);
+        return;
+    }
+    pushClosure();
+    cb.checkcast(ClosureC);
+    pushArgs(false);
+    cb.invokeVirtual(ClosureC, "call" + std::to_string(n), closures::boxedEntryDesc(n));
+    fromObject(rk);
+    pop(result);
+}
+
+bool FunctionConverter::lowerPapCreate(mlir::Operation *op) {
+    if (isElided(op)) {
+        ++plan.creates_elided;
+        return true;
+    }
+    const closures::ClosureClass *K = plan.classOfCreate(op);
+    if (!K || op->getNumResults() != 1) {
+        return fail(op, "internal: eco.papCreate without a closure class");
+    }
+    mlir::Value r = op->getResult(0);
+    const FuncSym &t = *K->target;
+    if (K->instance) {
+        ++plan.creates_shared;
+        cb.getStatic(K->name, "INSTANCE", "L" + K->name + ";");
+        pop(r);
+        return true;
+    }
+    ++plan.creates_new;
+    if (K->wide) {
+        // The captures boxed in one array (self slots null until written below), §7.
+        if (K->n > 0) {
+            cb.iconst(static_cast<i32>(K->n));
+            cb.anewarray(rt::Object);
+            for (size_t i = 0; i < K->n; ++i) {
+                if (K->self[i]) {
+                    continue;
+                }
+                cb.dup();
+                cb.iconst(static_cast<i32>(i));
+                pushBoxed(op->getOperand(static_cast<unsigned>(i)));
+                cb.op(Op::AAStore);
+            }
+        }
+        cb.newInit(K->name, K->ctorDesc());
+        pop(r);
+        for (size_t i = 0; i < K->n; ++i) {
+            if (K->self[i]) {
+                push(r);
+                cb.getField(K->name, "cs", rt::ObjArrDesc);
+                cb.iconst(static_cast<i32>(i));
+                push(r);
+                cb.op(Op::AAStore);
+            }
+        }
+        return true;
+    }
+    for (size_t i = 0; i < K->n; ++i) {
+        if (!K->self[i]) {
+            pushAs(op->getOperand(static_cast<unsigned>(i)), t.params[i], op);
+        }
+    }
+    cb.newInit(K->name, K->ctorDesc());
+    pop(r);
+    return true;
+}
+
 bool FunctionConverter::lowerPapCreateGroup(mlir::Operation *op) {
-    auto functions = op->getAttrOfType<mlir::ArrayAttr>("functions");
-    auto arities_a = i64Array(op, "arities");
-    auto num_captured_a = i64Array(op, "num_captured");
-    auto capture_counts_a = i64Array(op, "capture_counts");
-    auto cross_edges_a = i64Array(op, "cross_edges");
-    if (!functions || !arities_a || !num_captured_a || !capture_counts_a || !cross_edges_a) {
-        return fail(op, "eco.papCreateGroup without functions, arities, num_captured, capture_counts or cross_edges");
+    auto capture_counts = op->getAttr("capture_counts");
+    auto edges = op->getAttr("cross_edges");
+    auto ints = [](mlir::Attribute a) -> std::optional<std::vector<int64_t>> {
+        if (auto d = llvm::dyn_cast_or_null<mlir::DenseI64ArrayAttr>(a)) {
+            return std::vector<int64_t>(d.asArrayRef().begin(), d.asArrayRef().end());
+        }
+        if (auto arr = llvm::dyn_cast_or_null<mlir::ArrayAttr>(a)) {
+            std::vector<int64_t> v;
+            for (mlir::Attribute e : arr) {
+                auto i = llvm::dyn_cast<mlir::IntegerAttr>(e);
+                if (!i) {
+                    return std::nullopt;
+                }
+                v.push_back(i.getInt());
+            }
+            return v;
+        }
+        return std::nullopt;
+    };
+    auto cc = ints(capture_counts);
+    auto e = ints(edges);
+    size_t n = op->getNumResults();
+    if (!cc || !e || cc->size() != n || e->size() % 3 != 0) {
+        return fail(op, "eco.papCreateGroup without capture_counts or cross_edges");
     }
-    const std::vector<int64_t> &arities = *arities_a, &num_captured = *num_captured_a,
-                               &capture_counts = *capture_counts_a, &e = *cross_edges_a;
-    size_t n = functions.size();
-    if (static_cast<size_t>(arities.size()) != n || static_cast<size_t>(num_captured.size()) != n ||
-        static_cast<size_t>(capture_counts.size()) != n || op->getNumResults() != n ||
-        e.size() % 3 != 0) {
-        return fail(op, "eco.papCreateGroup attribute lengths disagree");
-    }
+    // Allocate every sibling with its own captures.
     size_t operand = 0;
-    for (size_t i = 0; i < n; ++i) {
-        const FuncSym *f = targetOf(syms, functions[i]);
-        if (!f || !f->needs_entry) {
-            return fail(op, "eco.papCreateGroup sibling " + std::to_string(i) + " has no known target");
+    for (size_t s = 0; s < n; ++s) {
+        const closures::ClosureClass *K = plan.classOfSibling(op, s);
+        if (!K || K->wide) {
+            return fail(op, "internal: eco.papCreateGroup sibling " + std::to_string(s) + " without a closure class");
         }
-        int64_t arity = arities[i], nc = num_captured[i], cc = capture_counts[i];
-        if (static_cast<size_t>(arity) != f->params.size()) {
-            return fail(op, "closure arity " + std::to_string(arity) + " differs from the " +
-                                std::to_string(f->params.size()) + " parameters of @" + f->name);
+        size_t own = static_cast<size_t>((*cc)[s]);
+        if (operand + own > op->getNumOperands()) {
+            return fail(op, "eco.papCreateGroup has fewer operands than capture_counts accounts for");
         }
-        if (cc > nc || nc > arity || operand + static_cast<size_t>(cc) > op->getNumOperands()) {
-            return fail(op, "eco.papCreateGroup sibling " + std::to_string(i) + " has inconsistent capture counts");
+        for (size_t i = 0; i < own; ++i) {
+            pushAs(op->getOperand(static_cast<unsigned>(operand++)), K->target->params[i], op);
         }
-        cb.ldcMethodHandle(RefKind::InvokeStatic, f->entry_owner, f->entry_method, rt::EntryDesc);
-        cb.iconst(static_cast<i32>(arity));
-        cb.iconst(static_cast<i32>(nc));
-        cb.anewarray(rt::Object);
-        for (int64_t k = 0; k < cc; ++k) {
-            cb.dup();
-            cb.iconst(static_cast<i32>(k));
-            pushBoxed(op->getOperand(static_cast<unsigned>(operand++)));
-            cb.op(Op::AAStore);
-        }
-        cb.invokeStatic(rt::Closure, "create",
-                        "(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/Object;");
-        pop(op->getResult(static_cast<unsigned>(i)));
+        cb.newInit(K->name, K->ctorDesc());
+        pop(op->getResult(static_cast<unsigned>(s)));
     }
     if (operand != op->getNumOperands()) {
         return fail(op, "eco.papCreateGroup has more operands than capture_counts accounts for");
     }
-    for (size_t k = 0; k < e.size(); k += 3) {
-        int64_t producer = e[k], consumer = e[k + 1], slot = e[k + 2];
-        if (producer < 0 || static_cast<size_t>(producer) >= n || consumer < 0 || static_cast<size_t>(consumer) >= n ||
-            slot < capture_counts[consumer] || slot >= num_captured[consumer]) {
+    // Then the sibling fields, before any sibling is used (write-before-publish, §4.6).
+    for (size_t k = 0; k < e->size(); k += 3) {
+        int64_t producer = (*e)[k], consumer = (*e)[k + 1], slot = (*e)[k + 2];
+        const closures::ClosureClass *K =
+            consumer >= 0 && static_cast<size_t>(consumer) < n ? plan.classOfSibling(op, static_cast<size_t>(consumer)) : nullptr;
+        if (!K || producer < 0 || static_cast<size_t>(producer) >= n || slot < 0 ||
+            static_cast<size_t>(slot) >= K->n || !K->sibling[static_cast<size_t>(slot)]) {
             return fail(op, "eco.papCreateGroup cross edge out of range");
         }
+        const closures::CapsClass &C = plan.capsOf(*K);
         push(op->getResult(static_cast<unsigned>(consumer)));
-        cb.iconst(static_cast<i32>(slot));
+        cb.checkcast(C.name);
         push(op->getResult(static_cast<unsigned>(producer)));
-        cb.invokeStatic(rt::Closure, "patchSelf", "(Ljava/lang/Object;ILjava/lang/Object;)V");
+        cb.putField(C.name, "c" + std::to_string(slot), rt::ObjDesc);
     }
     return true;
 }
 
 bool FunctionConverter::lowerPapExtend(mlir::Operation *op) {
-    mlir::Value closure = op->getOperand(0);
-    auto args = op->getOperands().drop_front();
-    push(closure);
-    static const char *applyN[] = {
-        nullptr,
-        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)"
-        "Ljava/lang/Object;",
-    };
-    if (args.size() >= 1 && args.size() <= 4) {
-        for (mlir::Value v : args) {
-            pushBoxed(v);
-        }
-        std::string name = "apply" + std::to_string(args.size());
-        cb.invokeStatic(rt::Closure, name, applyN[args.size()]);
-    } else {
-        pushObjectArray(args);
-        cb.invokeStatic(rt::Closure, "apply", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;");
+    if (op->getNumResults() != 1 || op->getNumOperands() < 1) {
+        return fail(op, "closure application without a closure and one result");
     }
+    if (isElided(op)) {
+        ++plan.extends_elided;
+        return true;
+    }
+    mlir::Value closure = op->getOperand(0);
+    mlir::ValueRange args = op->getOperands().drop_front();
     mlir::Value r = op->getResult(0);
-    unbox(kindOf(r, op));
+    SsaKind rk = kindOf(r, op);
+    const closures::SitePlan &sp = sitePlan(op);
+    // Pushes the arguments converted to `f`'s parameters from `first`.
+    auto pushArgsFor = [&](const FuncSym &f, size_t first) {
+        for (size_t j = 0; j < args.size(); ++j) {
+            pushAs(args[j], f.params[first + j], op);
+        }
+    };
+    auto callAndPop = [&](const FuncSym &f) {
+        cb.invokeStatic(f.owner, f.method, f.desc);
+        convertTop(f.results[0], rk, op);
+        pop(r);
+    };
+    switch (sp.form) {
+    case closures::SiteForm::Direct: {
+        // G4: the creation's target, its captures and the partial applications' arguments, then ours.
+        const FuncSym &f = *sp.callee;
+        size_t pre = sp.trace->captures() + sp.trace->held;
+        if (f.wide) {
+            std::vector<mlir::Value> all;
+            for (size_t i = 0; i < pre; ++i) {
+                all.push_back(sp.trace->slot(i));
+            }
+            all.insert(all.end(), args.begin(), args.end());
+            pushObjectArray(all);
+        } else {
+            for (size_t i = 0; i < pre; ++i) {
+                pushAs(sp.trace->slot(i), f.params[i], op);
+            }
+            pushArgsFor(f, pre);
+        }
+        callAndPop(f);
+        return true;
+    }
+    case closures::SiteForm::DirectOver: {
+        // The target with its stage's arguments, then the rest on its result (a closure).
+        const FuncSym &f = *sp.callee;
+        size_t pre = sp.trace->captures() + sp.trace->held;
+        for (size_t i = 0; i < pre; ++i) {
+            pushAs(sp.trace->slot(i), f.params[i], op);
+        }
+        for (size_t j = 0; j < sp.split; ++j) {
+            pushAs(args[j], f.params[pre + j], op);
+        }
+        cb.invokeStatic(f.owner, f.method, f.desc);
+        convertTop(f.results[0], SsaKind::Ref, op);
+        Local fnv = cb.newLocal(JType::Ref, "java/lang/Object");
+        cb.store(fnv);
+        emitEntryCallOn([&]() { cb.load(fnv); }, args.drop_front(sp.split), r, sp.sig.substr(sp.split), op);
+        return true;
+    }
+    case closures::SiteForm::StampedBare:
+        pushArgsFor(*sp.callee, 0);
+        callAndPop(*sp.callee);
+        return true;
+    case closures::SiteForm::Stamped: {
+        // The stamp proves the capture layout (a proven fact, as natively): the closure is an
+        // instance of a class of that layout, whose captures the stamped evaluator reads by position.
+        const closures::CapsClass &C = *sp.caps;
+        size_t n = C.letters.size();
+        Local obj = cb.newLocal(JType::Ref, C.name);
+        push(closure);
+        cb.checkcast(C.name);
+        cb.store(obj);
+        for (size_t i = 0; i < n; ++i) {
+            cb.load(obj);
+            cb.getField(C.name, "c" + std::to_string(i), C.fieldDesc(i));
+        }
+        pushArgsFor(*sp.callee, n);
+        callAndPop(*sp.callee);
+        return true;
+    }
+    case closures::SiteForm::StampedPap: {
+        // A partial application holding k arguments: the typed PAP class, else whatever a base entry
+        // built (a generic Pap).
+        const closures::ClosureClass &K = *sp.cls;
+        const closures::PapClass &P = *sp.pap;
+        Label slow = cb.newLabel(), end = cb.newLabel();
+        push(closure);
+        cb.instanceOf(P.name);
+        cb.ifZero(Cond::Eq, slow);
+        Local obj = cb.newLocal(JType::Ref, P.name);
+        push(closure);
+        cb.checkcast(P.name);
+        cb.store(obj);
+        for (size_t i = 0; i < K.n + P.k; ++i) {
+            cb.load(obj);
+            cb.getField(P.name, "c" + std::to_string(i), P.fieldDesc(K, i));
+        }
+        pushArgsFor(*sp.callee, K.n + P.k);
+        callAndPop(*sp.callee);
+        cb.goTo(end);
+        cb.bind(slow);
+        emitEntryCall(closure, args, r, sp.sig, op);
+        cb.bind(end);
+        return true;
+    }
+    case closures::SiteForm::TypedPap: {
+        const closures::ClosureClass &K = *sp.cls;
+        const closures::PapClass &P = *sp.pap;
+        size_t pre = sp.trace->captures() + sp.trace->held;
+        for (size_t i = 0; i < pre; ++i) {
+            mlir::Value v = sp.trace->slot(i);
+            pushAs(v, i < K.n && K.self[i] ? SsaKind::Ref : K.target->params[i], op);
+        }
+        pushArgsFor(*K.target, pre);
+        cb.newInit(P.name, P.ctorDesc(K));
+        convertTop(SsaKind::Ref, rk, op);
+        pop(r);
+        return true;
+    }
+    case closures::SiteForm::Entry:
+        emitEntryCall(closure, args, r, sp.sig, op);
+        return true;
+    }
+    return fail(op, "internal: unknown closure site form");
+}
+
+bool FunctionConverter::lowerProjectClosure(mlir::Operation *op) {
+    auto idx_attr = op->getAttrOfType<mlir::IntegerAttr>("index");
+    if (!idx_attr || idx_attr.getInt() < 0 || op->getNumResults() != 1) {
+        return fail(op, "eco.project.closure without index");
+    }
+    size_t idx = static_cast<size_t>(idx_attr.getInt());
+    mlir::Value v = op->getOperand(0);
+    mlir::Value r = op->getResult(0);
+    SsaKind rk = kindOf(r, op);
+    closures::ProjectPlan pp = plan.planProject(op);
+    if (pp.kind == closures::ProjectPlan::Traced) {
+        pushAs(pp.trace->slot(idx), rk, op);
+        pop(r);
+        return true;
+    }
+    Label end = cb.newLabel();
+    if (pp.kind == closures::ProjectPlan::Lambda) {
+        if (pp.wide) {
+            push(v);
+            cb.checkcast(pp.wide->name);
+            cb.getField(pp.wide->name, "cs", rt::ObjArrDesc);
+            cb.iconst(static_cast<i32>(idx));
+            cb.op(Op::AALoad);
+            unbox(rk);
+        } else {
+            // By position in the capture layout's class (the template's stamp proves the layout).
+            const closures::CapsClass &C = *pp.caps;
+            if (idx >= C.letters.size()) {
+                return fail(op, "eco.project.closure index " + std::to_string(idx) + " beyond the captures of " +
+                                    C.name);
+            }
+            push(v);
+            cb.checkcast(C.name);
+            cb.getField(C.name, "c" + std::to_string(idx), C.fieldDesc(idx));
+            convertTop(C.letters[idx] == 'O'   ? SsaKind::Ref
+                       : C.letters[idx] == 'J' ? SsaKind::I64
+                       : C.letters[idx] == 'D' ? SsaKind::F64
+                       : C.letters[idx] == 'C' ? SsaKind::I32
+                                               : SsaKind::I1,
+                       rk, op);
+        }
+        pop(r);
+        return true;
+    }
+    // A partial application of a capture-free target: its typed PAP classes, else heldValue.
+    for (const closures::PapClass *P : pp.paps) {
+        Label next = cb.newLabel();
+        const closures::ClosureClass &K = plan.baseOf(*P);
+        if (idx >= K.n + P->k) {
+            continue;
+        }
+        push(v);
+        cb.instanceOf(P->name);
+        cb.ifZero(Cond::Eq, next);
+        push(v);
+        cb.checkcast(P->name);
+        // The PAP's base class has no captures: flat slot idx is field c<idx>.
+        cb.getField(P->name, "c" + std::to_string(idx), P->fieldDesc(K, idx));
+        convertTop(idx < K.n && K.self[idx] ? SsaKind::Ref : K.target->params[idx], rk, op);
+        pop(r);
+        cb.goTo(end);
+        cb.bind(next);
+    }
+    push(v);
+    cb.checkcast(ClosureC);
+    cb.iconst(static_cast<i32>(idx));
+    cb.invokeVirtual(ClosureC, "heldValue", "(I)Ljava/lang/Object;");
+    fromObject(rk);
     pop(r);
+    cb.bind(end);
     return true;
 }
 

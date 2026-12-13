@@ -51,9 +51,14 @@ public final class Effects {
     private static NativeHashOrder scratchOrder = new NativeHashOrder();
     private static final ArrayDeque<Object[]> effectsQueue = new ArrayDeque<>();
     private static boolean effectsActive;
-    private static Object model = Empty.INSTANCE;
-    /** The program's delivery function (the native {@code sendToAppClosure_}), set by {@link #setupEffects}. */
-    private static java.util.function.Consumer<Object> deliver;
+    /** The model, a slot (HEAP_045: an Int, Float or Char model is held raw). */
+    private static final KSlot model = new KSlot().set(Empty.INSTANCE);
+    /**
+     * The program's delivery function (the native {@code sendToAppClosure_}), set by {@link #setupEffects}:
+     * takes the message as a slot, in its own kind (PLAT_MSG_001). It reads the slot before returning and
+     * keeps no reference to it.
+     */
+    private static java.util.function.Consumer<KSlot> deliver;
 
     /**
      * The managers the native runtime registers for every program before {@code main}, in its order
@@ -81,7 +86,7 @@ public final class Effects {
         builtinsRegistered = false;
         effectsQueue.clear();
         effectsActive = false;
-        model = Empty.INSTANCE;
+        model.set(Empty.INSTANCE);
         deliver = null;
     }
 
@@ -174,6 +179,11 @@ public final class Effects {
      * dispatches the initial effects, then runs the event loop until the program is quiescent.
      * {@code impl} is the record {@code { init, subscriptions, update }} in canonical slot order
      * (fields by name, all boxed): 0 init, 1 subscriptions, 2 update. Returns {@code {}} (Empty).
+     *
+     * <p>The flags, the model and every message are slots (PLAT_MSG_001, HEAP_045): {@code init} is
+     * called through the entry of the flags' kind, the model is read from slot 0 of the {@code (model,
+     * cmd)} pair by its kind and kept raw, {@code update} through the entry of the message's and model's
+     * kinds and {@code subscriptions} through the model's (G8).
      */
     public static Object initWorker(Object impl) {
         registerCoreManagers();
@@ -184,32 +194,32 @@ public final class Effects {
         Object subscriptions = f.get(1);
         Object update = f.get(2);
 
-        Object flags = Flags.make();
-        Tuple2 initPair = (Tuple2) Closure.apply1(init, flags);
-        model = initPair.get(0);
+        KSlot flags = Flags.makeSlot(new KSlot());
+        Tuple2 initPair = (Tuple2) flags.applyTo(init);
+        model.setFrom(initPair, 0);
         Object cmd0 = initPair.get(1);
 
         // workerSendToAppEvaluator: update, store the model, subscriptions, queue the effects.
-        java.util.function.Consumer<Object> sendToApp = msg -> {
-            Tuple2 pair = (Tuple2) Closure.apply2(update, msg, model);
-            model = pair.get(0);
+        java.util.function.Consumer<KSlot> sendToApp = msg -> {
+            Tuple2 pair = (Tuple2) msg.applyTo2(update, model);
+            model.setFrom(pair, 0);
             Object newCmd = pair.get(1);
-            Object newSubs = Closure.apply1(subscriptions, model);
+            Object newSubs = model.applyTo(subscriptions);
             enqueueEffects(newCmd, newSubs);
         };
 
         setupEffects(sendToApp);
 
-        Object subs0 = Closure.apply1(subscriptions, model);
+        Object subs0 = model.applyTo(subscriptions);
         enqueueEffects(cmd0, subs0);
 
         EventLoop.runEventLoop();
         return Empty.INSTANCE;
     }
 
-    /** The current model (tests). */
+    /** The current model, boxed (tests). */
     public static Object model() {
-        return model;
+        return model.boxed();
     }
 
     /**
@@ -217,7 +227,7 @@ public final class Effects {
      * self-process (a Receive), builds its router, runs its {@code init} task in a process of its own,
      * drains, and keeps the state it succeeded with.
      */
-    static void setupEffects(java.util.function.Consumer<Object> sendToApp) {
+    static void setupEffects(java.util.function.Consumer<KSlot> sendToApp) {
         deliver = sendToApp;
         for (String home : managerOrder.order()) {
             Entry entry = managers.get(home);
@@ -225,7 +235,7 @@ public final class Effects {
                 continue;
             }
             Manager m = entry.manager;
-            ElmProcess self = EventLoop.rawSpawn(Task.receive(Closure.ofFn1(msg -> Task.succeed(Empty.INSTANCE))));
+            ElmProcess self = EventLoop.rawSpawn(Task.receive(SUCCEED_UNIT));
             entry.router = new Router(sendToApp, self);
             EventLoop.registerSelfProcess(self, msg -> handleSelfMsg(home, msg));
             Task initTask = m.init();
@@ -234,7 +244,7 @@ public final class Effects {
                 ElmProcess p = EventLoop.rawSpawn(initTask);
                 EventLoop.drain();
                 if (!p.isLive() && p.root() != null && p.root().ctor == Task.SUCCEED) {
-                    entry.state = p.root().value;
+                    entry.state = p.root().value();
                 }
             }
         }
@@ -293,7 +303,7 @@ public final class Effects {
             ElmProcess p = EventLoop.rawSpawn(t);
             EventLoop.drain();
             if (!p.isLive() && p.root() != null && p.root().ctor == Task.SUCCEED) {
-                entry.state = p.root().value;
+                entry.state = p.root().value();
             }
         }
     }
@@ -322,7 +332,9 @@ public final class Effects {
                     if (g == null) {
                         continue;
                     }
-                    Object value = node.get(1);
+                    // A port leaf of an Int, Float or Char (Platform.leaf_Int/_Float/_Char) holds its
+                    // payload raw: it is handed to the port's manager as a slot, never boxed.
+                    Object value = node.kind(1) == Shapes.KIND_BOXED ? node.get(1) : new KSlot().setFrom(node, 1);
                     Object effect;
                     if (taggers == Empty.INSTANCE) {
                         effect = value;
@@ -357,16 +369,57 @@ public final class Effects {
 
     /** {@code PlatformRuntime::applyTaggers}: applies the taggers, innermost first. */
     static Object applyTaggers(Object taggers, Object value) {
+        if (value instanceof KSlot slot) {
+            for (Object l = taggers; l instanceof Cons c; l = c.tail()) {
+                slot.mapBy(c.head());
+            }
+            return slot;
+        }
         Object result = value;
         for (Object l = taggers; l instanceof Cons c; l = c.tail()) {
-            result = Closure.apply1(c.head(), result);
+            result = ((Closure) c.head()).call1(result);
         }
         return result;
     }
 
     private static Object applyTaggersClosure(Object taggers) {
-        return Closure.ofFn1(v -> applyTaggers(taggers, v));
+        // The taggers list holds the innermost first; the composition's result is the outermost's.
+        Object outer = null;
+        for (Object l = taggers; l instanceof Cons c; l = c.tail()) {
+            outer = c.head();
+        }
+        return new TaggerChain(taggers, outer == null ? Closure.KIND_BOXED : ((Closure) outer).resultKind);
     }
+
+    /** {@code applyTaggers} as a closure that maps a slot in place, each tagger in its own kinds (PLAT_MSG_001). */
+    private static final class TaggerChain extends Closure.Of1 implements KSlot.SlotFn {
+        private final Object taggers;
+
+        TaggerChain(Object taggers, int resultKind) {
+            super(resultKind);
+            this.taggers = taggers;
+        }
+
+        @Override
+        public void applyIn(KSlot v) {
+            for (Object l = taggers; l instanceof Cons c; l = c.tail()) {
+                v.mapBy(c.head());
+            }
+        }
+
+        @Override
+        public Object call1(Object v) {
+            return applyTaggers(taggers, v);
+        }
+    }
+
+    /** {@code \_ -> succeed ()}: a manager's self process body. */
+    private static final Closure SUCCEED_UNIT = new Closure.Of1() {
+        @Override
+        public Object call1(Object msg) {
+            return Task.succeed(Empty.INSTANCE);
+        }
+    };
 
     // --- Routing -----------------------------------------------------------------------------------
 
@@ -377,13 +430,20 @@ public final class Effects {
      */
     public static void deliverToApp(Object msg) {
         if (deliver != null) {
+            deliver.accept(new KSlot().set(msg));
+        }
+    }
+
+    /** {@link #deliverToApp} of a message in its own kind (PLAT_MSG_001). */
+    public static void deliverToApp(KSlot msg) {
+        if (deliver != null) {
             deliver.accept(msg);
         }
     }
 
     /** {@code PlatformRuntime::sendToApp}. */
     public static void sendToApp(Object router, Object msg) {
-        ((Router) router).sendToApp.accept(msg);
+        ((Router) router).sendToApp(msg);
     }
 
     /** {@code PlatformRuntime::sendToSelf}: puts {@code msg} in the manager's self-process mailbox; succeeds with (). */
@@ -406,7 +466,7 @@ public final class Effects {
         ElmProcess p = EventLoop.rawSpawn(t);
         EventLoop.drain();
         if (!p.isLive() && p.root() != null && p.root().ctor == Task.SUCCEED) {
-            Object newState = p.root().value;
+            Object newState = p.root().value();
             // Only a changed state is written back: a sendToApp inside onSelfMsg may already have
             // updated the state through a nested dispatch.
             if (newState != state) {

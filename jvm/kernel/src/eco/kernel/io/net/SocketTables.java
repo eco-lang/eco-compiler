@@ -4,14 +4,14 @@ import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Task;
 import eco.kernel.platform.Tasks;
 import eco.kernel.io.Errno;
+import eco.runtime.LongDeque;
+import eco.runtime.LongMap;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.Iterator;
+import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
-import java.util.TreeMap;
 
 /**
  * The eco thread's record of every stream socket handed to Elm code and every task waiting on one (a port of
@@ -35,12 +35,12 @@ public final class SocketTables {
     public static final class ListenerEntry {
         public ListenerHandler handler;
         public SocketEvent.Endpoint bound;
-        final ArrayDeque<Long> parkedAccepts = new ArrayDeque<>();
+        final LongDeque parkedAccepts = new LongDeque();
         final ArrayDeque<SocketEvent> held = new ArrayDeque<>();
         EventLoop.Hold subHold;
         boolean subscribed;
         boolean closing;
-        final List<Long> closeTokens = new ArrayList<>();
+        final LongDeque closeTokens = new LongDeque();
     }
 
     /** One materialized connection (SocketTables.hpp {@code ConnEntry}). */
@@ -54,10 +54,11 @@ public final class SocketTables {
         int facesAlive = 2;
     }
 
-    private static final Map<Long, ListenerEntry> LISTENERS = new HashMap<>();
-    private static final Map<Long, ConnEntry> CONNS = new HashMap<>();
-    private static final Map<Long, Conn> PENDING_CONNECTS = new HashMap<>();
-    private static final Map<Long, Tasks.Completion> PARKED = new HashMap<>();
+    // Ids and tokens are fresh and increasing, so the insertion order of these tables is ascending id order.
+    private static final LongMap<ListenerEntry> LISTENERS = new LongMap<>();
+    private static final LongMap<ConnEntry> CONNS = new LongMap<>();
+    private static final LongMap<Conn> PENDING_CONNECTS = new LongMap<>();
+    private static final LongMap<Tasks.Completion> PARKED = new LongMap<>();
     private static long nextListenerId = 1;
     private static long nextConnId = 1;
     private static long nextToken = 1;
@@ -180,7 +181,7 @@ public final class SocketTables {
 
     /** The EpT {@code ( kind, text, port )} of {@code ep}. */
     public static Object buildEndpoint(SocketEvent.Endpoint ep) {
-        return Rt.tuple3((long) ep.kind(), Rt.fromJavaString(ep.text()), ep.port());
+        return Shapes.tuple3JOJ(ep.kind(), Rt.fromJavaString(ep.text()), ep.port());
     }
 
     /** The ConnT {@code ( connId, ( readableId, writableId ), ( local, remote ) )}. */
@@ -192,13 +193,13 @@ public final class SocketTables {
             rid = e.readableId;
             wid = e.writableId;
         }
-        return Rt.tuple3(connId, Rt.tuple2(rid, wid),
+        return Shapes.tuple3JOO(connId, Shapes.tuple2JJ(rid, wid),
                 Rt.tuple2(buildEndpoint(ev.local), buildEndpoint(ev.remote)));
     }
 
     /** The ListenT {@code ( listenerId, endpoint )}. */
     public static Object buildListenT(long listenerId, SocketEvent.Endpoint bound) {
-        return Rt.tuple2(listenerId, buildEndpoint(bound));
+        return Shapes.tuple2JO(listenerId, buildEndpoint(bound));
     }
 
     /** One stream face of {@code connId} was destroyed; the entry goes with the second. */
@@ -242,14 +243,16 @@ public final class SocketTables {
     }
 
     private static void serveAllHeld() {
-        List<Long> ids = new ArrayList<>();
-        for (Map.Entry<Long, ListenerEntry> kv : new TreeMap<>(LISTENERS).entrySet()) {
-            if (!kv.getValue().held.isEmpty()) {
-                ids.add(kv.getKey());
+        long[] ids = LISTENERS.keys();
+        Arrays.sort(ids);
+        int n = 0;
+        for (long id : ids) {
+            if (!LISTENERS.get(id).held.isEmpty()) {
+                ids[n++] = id;
             }
         }
-        for (long id : ids) {
-            serveHeld(id);
+        for (int i = 0; i < n; i++) {
+            serveHeld(ids[i]);
         }
     }
 
@@ -303,10 +306,10 @@ public final class SocketTables {
             abortConn(h.conn);
         }
         boolean resumed = false;
-        for (long token : entry.parkedAccepts) {
+        for (long token : entry.parkedAccepts.toArray()) {
             resumed |= resumeFail(token, "ECANCELED", "accept ECANCELED");
         }
-        for (long token : entry.closeTokens) {
+        for (long token : entry.closeTokens.toArray()) {
             resumed |= resumeOk(token);
         }
         return resumed;
@@ -369,7 +372,7 @@ public final class SocketTables {
             return null;
         }
         e.closing = true;
-        List<Long> parked = new ArrayList<>(e.parkedAccepts);
+        long[] parked = e.parkedAccepts.toArray();
         e.parkedAccepts.clear();
         List<SocketEvent> held = new ArrayList<>(e.held);
         e.held.clear();
@@ -410,10 +413,11 @@ public final class SocketTables {
      */
     public static void syncSubscriptions() {
         boolean heldWaiting = false;
-        for (Iterator<Map.Entry<Long, ListenerEntry>> it = LISTENERS.entrySet().iterator(); it.hasNext();) {
-            Map.Entry<Long, ListenerEntry> kv = it.next();
-            ListenerEntry e = kv.getValue();
-            boolean on = SocketManager.hasSubscribers(kv.getKey());
+        // Insertion order (ascending id), which is also the order the HashMap it was walked small ids in; each
+        // step touches its own listener only.
+        for (long id : LISTENERS.keys()) {
+            ListenerEntry e = LISTENERS.get(id);
+            boolean on = SocketManager.hasSubscribers(id);
             boolean wantHold = !e.closing && e.handler != null && on;
             if (wantHold && e.subHold == null) {
                 e.subHold = EventLoop.acquireHold(EventLoop.HoldKind.SUBSCRIPTION, "Socket.onConnection");

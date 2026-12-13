@@ -13,3 +13,13 @@ Since sub-plan 08's flip there are no TRANSITIONAL boxed fields and no generic t
 registered (`eco.shapes.stats: ...` on standard error at exit). `ListBuilder` is the typed element
 buffer of the list templates the lowering expands inline with a direct callee (`addJ(long)` ...
 `buildJ()`, `getJ(int)` for foldr).
+
+Phase 4 (no primitive boxes): `Closure` is the abstract base of every function value, with the
+boxed entries `call1..call4`/`sat`, the 78 typed entries `call_<sig>` and typed tails `sat_<sig>`,
+`resultKind`, and `Of1..Of4`/`compose` for kernels; `Pap` is the generic partial application
+(`design_docs/jvm-backend/closures.md`). `shape/` also holds the fixed record and constructor classes
+of 1 to 3 slots (`Record<RLE>`, `Custom<RLE>`) and the typed factories are on `Shapes`; `SlotRow`
+builds an aggregate of run-time kinds without boxes. `JsArrays` owns the JsArray representation
+(`long[]`, `double[]`, `int[]`, `Object[]`; `design_docs/jvm-backend/arrays.md`). `ApplyArgs` is the
+one boxing helper for a kernel's 3+-argument callback (census cause K3). `LongMap`, `LongSet`,
+`LongDeque`, `LongLongMap` are primitive-keyed tables for the kernels' id tables.

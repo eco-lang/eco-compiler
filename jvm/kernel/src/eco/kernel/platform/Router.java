@@ -11,11 +11,11 @@ import java.util.function.Consumer;
  */
 public final class Router {
     /** Delivers one message to the program: update, subscriptions, then the new effects. */
-    final Consumer<Object> sendToApp;
+    final Consumer<KSlot> sendToApp;
     /** The manager's self-process. */
     final ElmProcess self;
 
-    Router(Consumer<Object> sendToApp, ElmProcess self) {
+    Router(Consumer<KSlot> sendToApp, ElmProcess self) {
         this.sendToApp = sendToApp;
         this.self = self;
     }
@@ -26,6 +26,11 @@ public final class Router {
      * effects (queued if a dispatch is already running), all before returning.
      */
     public void sendToApp(Object msg) {
+        sendToApp.accept(new KSlot().set(msg));
+    }
+
+    /** {@link #sendToApp(Object)} of a message in its own kind (PLAT_MSG_001): an Int, Float or Char stays raw. */
+    public void sendToApp(KSlot msg) {
         sendToApp.accept(msg);
     }
 

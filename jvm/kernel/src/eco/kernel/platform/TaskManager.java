@@ -30,10 +30,13 @@ public final class TaskManager implements Manager {
      */
     @Override
     public Task onEffects(Router router, List<Object> cmds, List<Object> subs, Object state) {
-        Object sendToApp = Closure.ofFn1(msg -> {
-            router.sendToApp.accept(msg);
-            return Task.succeed(Empty.INSTANCE);
-        });
+        Object sendToApp = new SlotCallback() {
+            @Override
+            Object apply(KSlot msg) {
+                router.sendToApp(msg);
+                return Task.succeed(Empty.INSTANCE);
+            }
+        };
         for (int i = cmds.size() - 1; i >= 0; i--) {
             Object inner = ((Custom) cmds.get(i)).get(0);
             EventLoop.rawSpawn(Task.andThen(sendToApp, inner));
@@ -59,7 +62,46 @@ public final class TaskManager implements Manager {
     @Override
     public Object cmdMap(Object tagger, Object cmd) {
         Object inner = ((Custom) cmd).get(0);
-        Object continuation = Closure.ofFn1(v -> Task.succeed(Closure.apply1(tagger, v)));
-        return Shapes.custom(0, Task.andThen(continuation, inner));
+        return Shapes.custom(0, Task.andThen(succeedWith(tagger), inner));
+    }
+
+    /** {@code \v -> succeed (tagger v)}: the tagger runs when the task does. */
+    public static Closure succeedWith(Object tagger) {
+        return new SlotCallback() {
+            @Override
+            Object apply(KSlot v) {
+                return v.mapBy(tagger).succeed();
+            }
+        };
+    }
+
+    /**
+     * A kernel continuation that takes its argument in its own kind (native {@code setClosureParamKind}):
+     * it overrides the entries the scheduler calls for a result of each kind ({@code call1},
+     * {@code call_J_O}, {@code call_D_O}, {@code call_C_O}), so a raw Int, Float or Char result reaches
+     * {@link #apply} without a box.
+     */
+    abstract static class SlotCallback extends Closure.Of1 {
+        abstract Object apply(KSlot v);
+
+        @Override
+        public Object call1(Object v) {
+            return apply(new KSlot().set(v));
+        }
+
+        @Override
+        public Object call_J_O(long v) {
+            return apply(new KSlot().setJ(v));
+        }
+
+        @Override
+        public Object call_D_O(double v) {
+            return apply(new KSlot().setD(v));
+        }
+
+        @Override
+        public Object call_C_O(int v) {
+            return apply(new KSlot().setC(v));
+        }
     }
 }

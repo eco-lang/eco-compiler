@@ -3,7 +3,9 @@ package eco.kernel.elm.html;
 import eco.kernel.elm.json.JsonValue;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
+import eco.runtime.JsArrays;
 import eco.runtime.JsNumber;
+import eco.runtime.Shapes;
 
 /**
  * A read-only view of {@code Json.Value}s for the VirtualDom kernel and the HTML writer, a port of the parts of
@@ -66,8 +68,11 @@ public final class JsonRead {
 
     /** The number of a NUMBER Value; an Int is converted to a double, as JsonRead.cpp:80 does. */
     public static double number(Object v) {
-        Object x = v instanceof Custom c ? c.get(0) : v;
-        return x instanceof Long l ? (double) l.longValue() : ((Double) x).doubleValue();
+        if (v instanceof Custom c) {
+            // A Json number Value: kInt holds an Int, kFloat a Float (read typed: no box).
+            return c.kind(0) == Shapes.KIND_INT ? (double) c.getLong(0) : c.getDouble(0);
+        }
+        return v instanceof Long l ? (double) l.longValue() : ((Double) v).doubleValue();
     }
 
     /** The text of a STRING Value. */
@@ -123,8 +128,8 @@ public final class JsonRead {
         if (v instanceof Custom view && view.tag() == K_VIEW) {
             v = JsonValue.expandView(v); // a Json.Auto view's elements, one level (JsonRead.cpp:28-63 reads its nodes)
         }
-        if (v instanceof Custom c && c.arity() > 0 && c.get(0) instanceof Object[] elements) {
-            return elements;
+        if (v instanceof Custom c && c.arity() > 0 && JsArrays.isArray(c.get(0))) {
+            return JsArrays.objects(c.get(0));
         }
         return new Object[0];
     }

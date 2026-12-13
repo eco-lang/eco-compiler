@@ -313,3 +313,77 @@ What phase 3 deliberately left, measured on the final toolchain (08 + T; compile
 | **`sort_with` and closure-valued list callbacks** (JVM_LIST_001) | One `ListOps` call that applies the closure, boxed heads | M1: 11 `ListOps.sortWith` and 155 templates without a direct callee (`foldl` 70, `foldr` 37, `map` 20, `any` 20, `indexedMap` 3, `all` 3, `filter` 2), against 3,272 expanded inline; `ListBuilder.addO` is 2.1% of the compiler's bytes |
 | **`Rt.getTag` not specialised** (plan 08) | `eco.get_tag` stays a static call that tests the class (a `!eco.value` may be a `NullCons`, Bool or `Empty`) | 32,277 call sites in M1; it allocates nothing and does not show in the profile |
 | **The list builder's array doubling** | `ListBuilder` grows its typed array by doubling | 54% of BenchListInt's sampled bytes (3,966 MB of `long[]`); pre-sizing needs the input's length, a second walk |
+
+## 12. The close-out run (2026-12-13, final tree)
+
+Every gate once, on the final sources, after the native `full` (which cleaned and rebuilt the build tree, so
+every JVM tool, the runtime jar, the E2E corpus and M1 were rebuilt from scratch). Logs:
+`/tmp/jvm3/closeout/<name>.txt`.
+
+| Gate | Result |
+|---|---|
+| `elm-tests` | passed: 918 (eco/system) + 22,566 (compiler) tests, 0 failed |
+| native `full` (`ECO_HOME` unset) | passed first time (no stale `typed-artifacts.dat`, no cache file renamed): the test binary 3,448/3,448, among them the 394 `test/codegen` fixtures (the eight `project_layout_*` included) and the 119 `test/span-codegen` fixtures, all OK; JS-target E2E 351 passed, 16 skipped; JS kernel overrides 33/33; compiler IO 15/15; the Node addon, eco-boot-native and MAX smoke checks passed |
+| `jvm-selftest` | 43/43 programs (4,757 checks; `ShapeClassesTest` 371) |
+| `jvm-classfile-test` | 81/81 |
+| `jvm-dialect-test` | 20/20 |
+| `jvm-lowering-test` | 18/18 |
+| `check-jvm-shape-access.sh` | OK (695 classes) |
+| `gen_shapes.py --check`, `gen_case_tables.py --check` | OK, OK |
+| E2E tier `e2e` | 1,913 passed, 0 failed, 6 skipped (corpus recompiled: 1,913 compiles); kernel census 373 declarations, 0 unresolved |
+| E2E tier `stress` | 115/115; kernel census 179, 0 unresolved |
+| `jvm-check-projection-layouts.sh` | 1,859 inputs, 121,214 projections (record 28,272, custom 65,719, tuple2 19,271, tuple3 7,952), none without `layout` |
+| `run-jvm-fixtures.js` | 243/243 run rows (199 A, 44 B) |
+| `run-jvm-fixtures.js --self-test` | 4055/4055 checks (553 rows, 553 files) |
+| `run-jar-output-tests` | 9/9 |
+| Kernel ABI | G1 77/77, G2 83/83, compiler census 134/134 |
+| Determinism | M1 lowered on 1, 4 and 12 CPUs (`taskset`): three byte-identical jars of 17,972,401 bytes, byte-identical to sub-plan 08 + T's M1 jar (`p08/m1t.jar`), so sections 1–8 measured exactly the final code generator. 3.8 s / 406 MB on 12 CPUs, 11.1 s / 616 MB on one (while J2 ran) |
+| Largest method | over every program in the corpus: 52,455 bytes (`WideClosureArity2047Test_step7`); only `CompilerIssue2281LongLineListTest` is rejected (220,020 bytes; section 13) |
+| `jvm-bootstrap` (under `flock /tmp/jvm2/heavy.lock`) | fixed point: M1 == M2 (14,603,523 bytes), jar1 == jar2 == jar3 (20,135,196 bytes, the same size as 08 + T's); 25:35 in all. J1a 14:14 / 11,847 MiB (cold: `full` had cleaned the tree, and a corpus sweep of `eco-jvmc` ran beside its first minutes), J2 5:32 / 11,530 MiB, J2j 5:37 / 10,503 MiB, against phase 2's J2 5:20 / 12.1 GiB and 08 + T's 5:05 / 10.1 GB (section 2) |
+
+No test failed, so the runner's cached compile-fail wrinkle (section 13) did not come up.
+
+## 13. Known gaps
+
+Open from phase 2 (re-checked at the close-out; none was closed):
+
+- **The jar driver is unverified on a full-bootstrap `eco`.** `run-eco-jar-output-tests` (the native host
+  linked like `eco-quick` from the stage-1 MLIR) passed in phase 2; a full-bootstrap `eco` has not been
+  checked.
+- **No install or CPack rule for the runtime jar.** Nothing installs `eco-runtime.jar` at
+  `lib/eco-runtime/jvm/` in a bundle, so an installed `eco make --output=x.jar` finds no runtime unless
+  `ECO_JVM_RUNTIME_JAR` points at one.
+- **`ECO_FULL_JVM` is off** (`build/CMakeCache.txt`): `full` does not run `run-jar-output-tests` or
+  `jvm-e2e-full`, and no JVM gate is part of `check`, `full` or CI.
+- **PortJson payload kinds.** `PortJson.fromJson` refuses Dict, Set, Array and Dynamic, `toJson` writes `null`
+  for Bytes and Dynamic, and flags of type Array, `Json.Value`, Bytes and Dynamic are refused.
+- **The runner's cached compile failure.** `run-jvm-e2e.js` still treats a `compile-fail` `.status` as fresh
+  (`staleness()`), so a compile that failed for a cause outside its key stays failed until its `.status` is
+  deleted (phase-2 report, "Known gaps").
+- **The pre-existing MONO_001 compiler crash.** `design_docs/jvm-backend/repro/Ev3-minimal.elm`
+  (`Browser.Events.onVisibilityChange` in a worker's subscriptions) still crashes the compiler under the
+  default configuration with `Expr.getRecordFields: MONO_001 record expression whose type is not an MRecord`
+  (re-run at the close-out with the rebuilt `guida.js`). Not a JVM bug.
+
+From phase 3:
+
+- **The closure calling convention.** Every closure call is `Closure.apply*` with an `Object[]` of boxed
+  arguments: 25.2% of the compiler's sampled allocation, the largest item (section 11). It needs a phase of its
+  own (arity-specific entries, typed captures).
+- **JsArray is `Object[]`** with boxed elements, copied on every update: 10.9% of the compiler's allocation.
+- **Wide layouts are generic.** Records and constructors over 125 slots are `GenericRecord`/`GenericCustom`
+  with boxed slots (four E2E programs; none in the compiler).
+- **`sort_with` and closure-valued list callbacks** stay on `ListOps` with boxed heads (11 and 155 sites in
+  M1); **`Rt.getTag` is not specialised** (32,277 call sites; it allocates nothing).
+- **`CompilerIssue2281LongLineListTest` exceeds the JVM's method limit.** Its `list` function, a
+  22,000-element list literal on one line, needs 220,020 bytes of code (198,020 under the direct lowering;
+  each cell is now `new ConsJ; dup; …; invokespecial`, one byte more than the old `Rt.cons` call), and
+  `eco-jvmc` rejects it: "code is 220020 bytes; the JVM limit is 65535 (split the method)". It is in suite
+  `test/elm-bug-fixes`, tier `out` in `test/jvm/manifest.tsv` ("registered in no native runner"), so neither
+  E2E tier runs it, natively or on the JVM; only `run-jvm-e2e.js --tier out` would, and it would fail at
+  lowering. It was one of the 294 inputs "rejected by both" in the bridge's identity gate. Methods are not
+  split (JVM_CGEN_005); splitting large list literals is the fix if a real program needs it.
+- **The list builder's array doubling.** `ListBuilder` doubles its typed array: 54% of BenchListInt's sampled
+  bytes. Pre-sizing needs the input's length (a second walk) or a chunked builder.
+- **Stale comment in a test fixture.** `test/jvm/dialect/lowering-patterns.mlir`'s header still names the
+  deleted `JvmLowering.cpp` and `JvmFunction.cpp` as the source of its patterns; left unedited (a fixture).

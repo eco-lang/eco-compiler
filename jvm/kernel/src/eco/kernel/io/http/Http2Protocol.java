@@ -11,15 +11,14 @@ import eco.kernel.io.net.Conn;
 import eco.kernel.io.net.ConnProtocol;
 import eco.kernel.io.net.NetReactor;
 import eco.kernel.io.net.SocketEvent;
+import eco.runtime.LongLongMap;
+import eco.runtime.LongSet;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.IntConsumer;
 
 /**
@@ -48,7 +47,7 @@ public final class Http2Protocol implements ConnProtocol, H2Session.Callbacks {
 
     /** What the protocol and the close hook share (native {@code H2Shared}). */
     static final class Shared {
-        final Set<Long> keys = new HashSet<>();
+        final LongSet keys = new LongSet();
         SocketEvent.Endpoint remote = SocketEvent.Endpoint.NONE;
     }
 
@@ -89,7 +88,8 @@ public final class Http2Protocol implements ConnProtocol, H2Session.Callbacks {
     private Conn conn;
 
     private final Map<Integer, Stream> streams = new LinkedHashMap<>();
-    private final Map<Long, Integer> keyStream = new HashMap<>();
+    /** The stream id of each delivered request key (absent: -1). */
+    private final LongLongMap keyStream = new LongLongMap();
 
     private byte[] in = new byte[0];
     private int inStart;
@@ -597,7 +597,7 @@ public final class Http2Protocol implements ConnProtocol, H2Session.Callbacks {
         if (closing) {
             c.setDeadline(Conn.TIMER_IDLE, srv.closeDeadline);
         } else if (sawData) {
-            if (streams.isEmpty() && keyStream.isEmpty()) {
+            if (streams.isEmpty() && keyStream.size() == 0) {
                 c.setDeadline(Conn.TIMER_IDLE, HttpNet.after(cfg.keepAliveMs));
             } else {
                 c.setDeadline(Conn.TIMER_IDLE, 0);
@@ -889,11 +889,10 @@ public final class Http2Protocol implements ConnProtocol, H2Session.Callbacks {
         if (key == 0 || done || session == null) {
             return false;
         }
-        Integer sidBox = keyStream.get(key);
-        if (sidBox == null) {
+        int sid = (int) keyStream.get(key, -1);
+        if (sid < 0) {
             return false;
         }
-        int sid = sidBox;
         retireKey(key);
         Stream s = find(sid);
         if (s == null || s.st != St.DELIVERED) {
@@ -931,8 +930,8 @@ public final class Http2Protocol implements ConnProtocol, H2Session.Callbacks {
 
     /** Whether {@code key} is an outstanding extended CONNECT that {@link #bindTunnel} can take. */
     boolean tunnelPending(long key) {
-        Integer sid = keyStream.get(key);
-        if (sid == null) {
+        int sid = (int) keyStream.get(key, -1);
+        if (sid < 0) {
             return false;
         }
         Stream s = streams.get(sid);
@@ -944,7 +943,7 @@ public final class Http2Protocol implements ConnProtocol, H2Session.Callbacks {
         if (done || !tunnelPending(key)) {
             return 0;
         }
-        int sid = keyStream.get(key);
+        int sid = (int) keyStream.get(key, -1);
         retireKey(key);
         Stream s = find(sid);
         s.key = 0;
@@ -1021,11 +1020,10 @@ public final class Http2Protocol implements ConnProtocol, H2Session.Callbacks {
         if (done || session == null) {
             return;
         }
-        Integer sidBox = keyStream.get(key);
-        if (sidBox == null) {
+        int sid = (int) keyStream.get(key, -1);
+        if (sid < 0) {
             return;
         }
-        int sid = sidBox;
         retireKey(key);
         Stream s = find(sid);
         if (s != null && s.st == St.DELIVERED) {
@@ -1048,9 +1046,9 @@ public final class Http2Protocol implements ConnProtocol, H2Session.Callbacks {
         long serverId = srv.cfg.serverId;
         c.addCloseHook(conn -> {
             srv.conns.remove(conn);
-            List<Long> keys = new ArrayList<>(sh.keys);
+            long[] keys = sh.keys.toArray();
             sh.keys.clear();
-            keys.sort(null);
+            Arrays.sort(keys);
             for (long key : keys) {
                 HttpEvent ev = new HttpEvent();
                 ev.kind = HttpEvent.Kind.CONN_GONE;

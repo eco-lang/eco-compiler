@@ -5,13 +5,19 @@ import eco.kernel.elm.bytes.ElmBytes;
 import eco.kernel.elm.bytes.Utf8;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Resume;
+import eco.kernel.platform.KSlot;
 import eco.kernel.platform.Task;
 import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
+import eco.runtime.LongDeque;
+import eco.runtime.LongLongMap;
+import eco.runtime.LongMap;
+import eco.runtime.LongSet;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -59,14 +65,19 @@ final class StreamTable {
     /** The most bytes one channel read asks for ({@code kChannelReadChunk}, {@code kPipeReadChunk}). */
     static final int CHANNEL_READ_CHUNK = 64 * 1024;
 
-    /** One accepted write, or one waiting for room ({@code PendingWrite}). */
+    /**
+     * One accepted write, or one waiting for room ({@code PendingWrite}). Its value is a slot (null for a
+     * channel write, whose bytes are already on their way): an Int, Float or Char written to a stream is
+     * held raw with its kind, as natively the queues keep it (HEAP_046 "stream queues"). A slot in a queue
+     * is never written after it was made.
+     */
     static final class PendingWrite {
         long token;
-        Object value;
+        KSlot value;
         boolean completeOnTransform;
         boolean counted;
 
-        PendingWrite(long token, Object value, boolean completeOnTransform, boolean counted) {
+        PendingWrite(long token, KSlot value, boolean completeOnTransform, boolean counted) {
             this.token = token;
             this.value = value;
             this.completeOnTransform = completeOnTransform;
@@ -78,7 +89,8 @@ final class StreamTable {
     static final class Pair {
         Kind kind = Kind.IDENTITY;
         final ArrayDeque<PendingWrite> writeQ = new ArrayDeque<>();
-        final ArrayDeque<Object> readQ = new ArrayDeque<>();
+        /** The values ready to read, each a slot (raw when an Int, Float or Char); never written once queued. */
+        final ArrayDeque<KSlot> readQ = new ArrayDeque<>();
         long writeCap = 1;
         long readCap = 1;
         WState w = WState.OPEN;
@@ -99,7 +111,8 @@ final class StreamTable {
         long closeToken;
         boolean closeCounted;
         Object customFn;
-        Object customState;
+        /** A custom transform's state, a slot: an Int, Float or Char state stays raw (custom_Int/_Float/_Char). */
+        KSlot customState;
         Codec codec;
         ByteChannel channel;
         Object mapFn;
@@ -117,9 +130,10 @@ final class StreamTable {
         boolean textSink;
     }
 
-    private static final Map<Long, Pair> table = new HashMap<>();
+    private static final LongMap<Pair> table = new LongMap<>();
     private static long nextPairId = 1;
-    private static final Map<Long, Long> channelPairs = new HashMap<>();
+    /** Channel id to pair id (a pair id is never 0). */
+    private static final LongLongMap channelPairs = new LongLongMap();
     private static boolean dispatchSet;
 
     static Pair find(long id) {
@@ -152,8 +166,8 @@ final class StreamTable {
     // Tokens and holds (the scheduler's pending-resume table, Scheduler::parkResume and kin)
     // ===============================================================================================
 
-    private static final Map<Long, Resume> pending = new HashMap<>();
-    private static final Map<Long, EventLoop.Hold> holds = new HashMap<>();
+    private static final LongMap<Resume> pending = new LongMap<>();
+    private static final LongMap<EventLoop.Hold> holds = new LongMap<>();
     private static long nextToken = 1;
     /** {@code g_nextUncountedToken}: a range of its own (Stream.cpp:68-71). */
     private static long nextUncounted = 1L << 61;
@@ -206,7 +220,7 @@ final class StreamTable {
 
     /** The SErr Task {@code Task.fail ( kind, reason )} ({@code failSErr}, Core.cpp). */
     static Task failSErr(int kind, String reason) {
-        return Task.fail(Rt.tuple2(Long.valueOf(kind), Rt.fromJavaString(reason)));
+        return Task.fail(Shapes.tuple2JO(kind, Rt.fromJavaString(reason)));
     }
 
     static Task succeedUnit() {
@@ -242,9 +256,18 @@ final class StreamTable {
 
     /** {@code streamCompleteOk}: the hold is released after the resumed process is queued. */
     static void completeOk(long token, boolean counted, Object value) {
+        completeOk(token, counted, Task.succeed(value));
+    }
+
+    /** {@link #completeOk} with a queued value, handed on in its kind (a Task of that kind: no box). */
+    static void completeOk(long token, boolean counted, KSlot value) {
+        completeOk(token, counted, value.succeed());
+    }
+
+    private static void completeOk(long token, boolean counted, Task result) {
         Resume r = takePending(token);
         if (r != null) {
-            r.resume(Task.succeed(value));
+            r.resume(result);
         }
         if (counted) {
             releaseHold(token);
@@ -329,7 +352,7 @@ final class StreamTable {
     private record Erased(boolean wErrored, boolean rErrored, String wReason, String rReason) {}
 
     private static final int ERASED_CAP = 4096;
-    private static final LinkedHashMap<Long, Erased> erased = new LinkedHashMap<>();
+    private static final LongMap<Erased> erased = new LongMap<>(); // insertion order: oldest first
 
     private static void rememberErased(long id, Pair p) {
         boolean wErr = p.w == WState.ERRORED;
@@ -338,9 +361,7 @@ final class StreamTable {
             return;
         }
         while (erased.size() >= ERASED_CAP) {
-            Iterator<Long> it = erased.keySet().iterator();
-            it.next();
-            it.remove();
+            erased.remove(erased.firstKey());
         }
         erased.put(id, new Erased(wErr, rErr, wErr ? p.wReason : "", rErr ? p.rReason : ""));
     }
@@ -443,11 +464,11 @@ final class StreamTable {
             if (p == null) {
                 return;
             }
-            p.readQ.add(v);
+            p.readQ.add(new KSlot().set(v));
         }
     }
 
-    /** {@code pushListOutputs}: the elements of an Elm list, in order. */
+    /** {@code pushListOutputs}: the elements of an Elm list, in order, each read by its kind (no box). */
     private static void pushListOutputs(long id, Object outs) {
         Object c = outs;
         while (c instanceof Cons cell) {
@@ -455,23 +476,37 @@ final class StreamTable {
             if (p == null) {
                 return;
             }
-            p.readQ.add(cell.head());
+            p.readQ.add(headSlot(cell));
             c = cell.tail();
         }
     }
 
-    /** {@code transformCustom} (Stream.cpp:466-540). */
+    /** The head of a list cell as a slot, read by the cell's head kind. */
+    private static KSlot headSlot(Cons cell) {
+        return switch (cell.headKind()) {
+            case Shapes.KIND_INT -> new KSlot().setJ(cell.headLong());
+            case Shapes.KIND_FLOAT -> new KSlot().setD(cell.headDouble());
+            case Shapes.KIND_CHAR -> new KSlot().setC(cell.headChar());
+            default -> new KSlot().set(cell.head());
+        };
+    }
+
+    /**
+     * {@code transformCustom} (Stream.cpp:466-540). The action {@code s -> a -> ( Int, s, ( List b, String ) )}
+     * is called through the entry of the state's and the value's kinds (G8), and the new state is read from
+     * the result's slot 1 by its kind.
+     */
     private static void transformCustom(long id, PendingWrite pw) {
         Object fn;
-        Object st;
+        KSlot st;
         {
             Pair p = find(id);
             fn = p.customFn;
             st = p.customState;
         }
-        Tuple3 res = (Tuple3) Closure.apply2(fn, st, pw.value);
+        Tuple3 res = (Tuple3) st.applyTo2(fn, pw.value);
         long ctor = res.getLong(0);
-        Object newState = res.get(1);
+        KSlot newState = new KSlot().setFrom(res, 1);
         Tuple2 inner = (Tuple2) res.get(2);
         Object outs = inner.get(0);
         String reason = ctor == 3 ? Rt.str(inner.get(1)) : "";
@@ -518,9 +553,9 @@ final class StreamTable {
         byte[] bytes = new byte[0];
         String units = "";
         if (codec.takesString()) {
-            units = Rt.str(pw.value);
+            units = Rt.str(pw.value.ref);
         } else {
-            bytes = toBytes(pw.value);
+            bytes = toBytes(pw.value.ref);
         }
         List<Object> outs = new ArrayList<>();
         String err = codec.transform(bytes, units, outs);
@@ -563,7 +598,7 @@ final class StreamTable {
                 p.parkedReadToken = 0;
                 p.parkedReadCounted = false;
                 p.readLock = false;
-                Object v = p.readQ.pollFirst();
+                KSlot v = p.readQ.pollFirst();
                 completeOk(tok, counted, v);
                 continue;
             }
@@ -657,7 +692,7 @@ final class StreamTable {
     }
 
     /** The work list: pair ids, and pipe ids negated ({@code g_work}). */
-    private static final ArrayDeque<Long> work = new ArrayDeque<>();
+    private static final LongDeque work = new LongDeque();
     private static boolean driving;
 
     private static void schedule(long item) {
@@ -719,7 +754,7 @@ final class StreamTable {
     // ===============================================================================================
 
     /** Withdrawn ChannelSource reads still in flight ({@code withdrawnReads}). */
-    private static final Set<Long> withdrawnReads = new HashSet<>();
+    private static final LongSet withdrawnReads = new LongSet();
 
     /** {@code channelFailure}. */
     private static String channelFailure(Pair p, ChannelResult r) {
@@ -734,8 +769,8 @@ final class StreamTable {
                 : Reasons.failure("stream", "", r.reason);
     }
 
-    private static Object chunkValue(ChannelResult r) {
-        return r.text ? stringFromUtf8(r.bytes) : makeBytes(r.bytes);
+    private static KSlot chunkValue(ChannelResult r) {
+        return new KSlot().set(r.text ? stringFromUtf8(r.bytes) : makeBytes(r.bytes));
     }
 
     /** {@code cancelParkedRead}: the kill handle of a parked read. Returns whether it held a hold. */
@@ -760,8 +795,8 @@ final class StreamTable {
     static void channelDispatch(ChannelResult r) {
         long id = 0;
         Pair p = null;
-        Long pid = channelPairs.get(r.channelId);
-        if (pid != null) {
+        long pid = channelPairs.get(r.channelId, 0L);
+        if (pid != 0) {
             id = pid;
             p = find(id);
             if (p != null && (p.channel == null || p.channel.id() != r.channelId)) {
@@ -931,7 +966,7 @@ final class StreamTable {
     private static Object wireTuple(ChannelResult c) {
         Object str = c.text ? stringFromUtf8(c.bytes) : Empty.INSTANCE;
         Object bytes = c.text ? Empty.INSTANCE : makeBytes(c.bytes);
-        return Rt.tuple3(Long.valueOf(c.tag), str, bytes);
+        return Shapes.tuple3JOO(c.tag, str, bytes);
     }
 
     /** {@code mapHead}. */
@@ -946,7 +981,8 @@ final class StreamTable {
             c = p.rawQ.pollFirst();
             fn = p.mapFn;
         }
-        Object res = Closure.apply1(fn, wireTuple(c));
+        // The mapped value in the mapping's own result kind (Closure.resultKind): an Int, Float or Char stays raw.
+        KSlot res = new KSlot().set(wireTuple(c)).mapBy(fn);
         Pair p = find(id);
         if (p == null) {
             return;
@@ -1065,8 +1101,8 @@ final class StreamTable {
     record Wire(long tag, boolean text, byte[] bytes) {}
 
     /** {@code streamMapForSink}: applies {@code toWire} and copies {@code ( Int, String, Bytes )} out. */
-    static Wire mapForSink(Object toWire, Object value) {
-        Tuple3 t3 = (Tuple3) Closure.apply1(toWire, value);
+    static Wire mapForSink(Object toWire, KSlot value) {
+        Tuple3 t3 = (Tuple3) value.applyTo(toWire);
         long tag = t3.getLong(0);
         byte[] str = toUtf8(t3.get(1));
         if (str.length > 0) {
@@ -1159,12 +1195,12 @@ final class StreamTable {
             p.kind = Kind.IDENTITY;
             p.readCap = readCap < 1 ? 1 : readCap;
             p.writeCap = writeCap < 1 ? 1 : writeCap;
-            resume.resume(Task.succeed(Long.valueOf(insert(p))));
+            resume.resume(Task.succeedJ(insert(p)));
             return null;
         });
     }
 
-    static Task custom(Object action, Object state, long readCap, long writeCap) {
+    static Task custom(Object action, KSlot state, long readCap, long writeCap) {
         return Task.binding(resume -> {
             Pair p = new Pair();
             p.kind = Kind.CUSTOM;
@@ -1172,7 +1208,7 @@ final class StreamTable {
             p.customState = state;
             p.readCap = readCap < 0 ? 0 : readCap;
             p.writeCap = writeCap < 1 ? 1 : writeCap;
-            resume.resume(Task.succeed(Long.valueOf(insert(p))));
+            resume.resume(Task.succeedJ(insert(p)));
             return null;
         });
     }
@@ -1185,7 +1221,7 @@ final class StreamTable {
             p.readCap = 1;
             p.writeCap = 1;
             p.codec = make.get();
-            resume.resume(Task.succeed(Long.valueOf(insert(p))));
+            resume.resume(Task.succeedJ(insert(p)));
             return null;
         });
     }
@@ -1219,9 +1255,9 @@ final class StreamTable {
                 }
             }
             if (!p.readQ.isEmpty()) {
-                Object v = p.readQ.pollFirst();
+                KSlot v = p.readQ.pollFirst();
                 pump(id);
-                resume.resume(Task.succeed(v));
+                resume.resume(v.succeed());
                 return null;
             }
             if (p.r == RState.CLOSED) {
@@ -1330,7 +1366,7 @@ final class StreamTable {
     }
 
     /** {@code writeOrEnqueue} (Stream.cpp:1446-1538). */
-    static Task write(Object value, long id, boolean isEnqueue) {
+    static Task write(KSlot value, long id, boolean isEnqueue) {
         return Task.binding(resume -> {
             Pair p = find(id);
             if (p == null) {
@@ -1370,7 +1406,7 @@ final class StreamTable {
                 return null;
             }
             if (p.kind == Kind.CHANNEL_SINK) {
-                byte[] bytes = p.textSink ? toUtf8(value) : toBytes(value);
+                byte[] bytes = p.textSink ? toUtf8(value.ref) : toBytes(value.ref);
                 long req = isEnqueue ? heldToken("Stream.enqueue") : parkResume(resume, "Stream.write");
                 p.writeQ.add(new PendingWrite(req, null, true, true));
                 p.channel.requestWrite(req, bytes);

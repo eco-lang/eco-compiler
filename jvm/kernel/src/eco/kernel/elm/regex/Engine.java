@@ -28,8 +28,8 @@ public final class Engine {
      * compiles regexes.
      */
     private static long nextRegexId = 1;
-    private static final java.util.HashMap<Long, Program> REGEX_TABLE = new java.util.HashMap<>();
-    private static final java.util.HashMap<java.lang.String, Long> INTERN_TABLE = new java.util.HashMap<>();
+    private static final eco.runtime.LongMap<Program> REGEX_TABLE = new eco.runtime.LongMap<>();
+    private static final eco.kernel.io.StringLongMap INTERN_TABLE = new eco.kernel.io.StringLongMap();
 
     /**
      * {@code internRegex} (RegexExports.cpp:120-141): the id of {@code pattern} compiled with the
@@ -39,8 +39,8 @@ public final class Engine {
     public static synchronized long internRegex(java.lang.String pattern, boolean caseInsensitive, boolean multiline) {
         // internKey (RegexExports.cpp:102-111): one unit with the two flag bits, then the pattern.
         java.lang.String key = (char) ((caseInsensitive ? 1 : 0) | (multiline ? 2 : 0)) + pattern;
-        Long known = INTERN_TABLE.get(key);
-        if (known != null) {
+        long known = INTERN_TABLE.get(key, 0L);   // ids start at 1
+        if (known != 0) {
             return known;
         }
         long flags = Consts.ECMASCRIPT;

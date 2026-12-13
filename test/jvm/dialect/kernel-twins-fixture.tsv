@@ -1,0 +1,10 @@
+# eco kernel twins v1: owner name descriptor twin_name twin_descriptor
+# A hand-written table for kernel-twins.mlir (the real one: build/jvm/kernel-twins.tsv).
+eco/kernel/t/K	both	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;	both$JO_J	(JLjava/lang/Object;)J
+eco/kernel/t/K	both	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;	both$JO_O	(JLjava/lang/Object;)Ljava/lang/Object;
+eco/kernel/t/K	both	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;	both$OJ_O	(Ljava/lang/Object;J)Ljava/lang/Object;
+eco/kernel/t/K	get	(JLjava/lang/Object;)Ljava/lang/Object;	get$JO_D	(JLjava/lang/Object;)D
+eco/kernel/t/K	hash	(Ljava/lang/Object;)J	hash$C_J	(I)J
+eco/kernel/t/K	hash	(Ljava/lang/Object;)J	hash$J_J	(J)J
+t/Local	f	(Ljava/lang/Object;)J	f$J_J	(J)J
+eco/kernel/t/K	fold	(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;	fold$OJO_J	(Ljava/lang/Object;JLjava/lang/Object;)J

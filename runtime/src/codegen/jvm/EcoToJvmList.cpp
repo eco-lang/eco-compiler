@@ -22,8 +22,8 @@
 // eco.runtime.ListOps, which applies the closure (D5). eco.list.filter_map is
 // always emitted inline, since its regions decide which results are kept.
 //
-// eco.project.closure reads applied slot `index` of a closure (captures first,
-// as natively), unboxed to the result type.
+// eco.project.closure reads flat slot `index` of a template's callback (captures
+// first, then held arguments, as natively): EcoToJvmCall.cpp, closures.md §8.
 //
 //===----------------------------------------------------------------------===//
 
@@ -129,11 +129,24 @@ bool FunctionConverter::lowerListOp(mlir::Operation *op, bool &handled) {
         if (op->getNumOperands() < 3) {
             return fail(op, "fold without callback, accumulator and list");
         }
+        // An Int, Float or Char accumulator (and result) goes raw to ListOps.foldl{J,D,C}/foldr{J,D,C}.
+        SsaKind ak = kindOf(op->getOperand(1), op);
+        SsaKind rk = kindOf(op->getResult(0), op);
+        const char *suffix = ak != rk ? nullptr : ak == SsaKind::I64 ? "J" : ak == SsaKind::F64 ? "D"
+                                                                    : ak == SsaKind::I32 ? "C" : nullptr;
+        std::string base = n == "eco.list.foldl" ? "foldl" : "foldr";
         push(op->getOperand(0));
+        if (suffix) {
+            push(op->getOperand(1));
+            push(op->getOperand(2));
+            std::string d = descOf(ak);
+            cb.invokeStatic(ListOpsC, base + suffix, "(Ljava/lang/Object;" + d + "Ljava/lang/Object;)" + d);
+            pop(op->getResult(0));
+            return true;
+        }
         pushBoxed(op->getOperand(1));
         push(op->getOperand(2));
-        cb.invokeStatic(ListOpsC, n == "eco.list.foldl" ? "foldl" : "foldr",
-                        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+        cb.invokeStatic(ListOpsC, base, "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
         return finish();
     }
     if (n == "eco.list.map2" || n == "eco.list.map3" || n == "eco.list.map4" || n == "eco.list.map5") {
@@ -170,16 +183,7 @@ bool FunctionConverter::lowerListOp(mlir::Operation *op, bool &handled) {
         return lowerFilterMap(op);
     }
     if (n == "eco.project.closure") {
-        auto idx = op->getAttrOfType<mlir::IntegerAttr>("index");
-        if (!idx) {
-            return fail(op, "eco.project.closure without index");
-        }
-        push(op->getOperand(0));
-        cb.checkcast(rt::Closure);
-        cb.getField(rt::Closure, "applied", rt::ObjArrDesc);
-        cb.iconst(static_cast<i32>(idx.getInt()));
-        cb.op(Op::AALoad);
-        return finish();
+        return lowerProjectClosure(op);
     }
     handled = false;
     return true;
@@ -200,20 +204,12 @@ const FuncSym *FunctionConverter::directCallee(mlir::Operation *op, size_t kerne
     return f;
 }
 
-bool FunctionConverter::onlyDirectCallback(mlir::Value v) {
-    if (v.use_empty()) {
-        return false;
-    }
-    for (mlir::OpOperand &u : v.getUses()) {
-        mlir::Operation *op = u.getOwner();
-        auto [nk, nargs] = directShape(op->getName().getStringRef());
-        if (u.getOperandNumber() != 0 || nk == 0 || op->getNumOperands() < 1 + nk ||
-            !op->getAttrOfType<mlir::DenseI64ArrayAttr>("in_kinds") ||
-            !op->getAttrOfType<mlir::IntegerAttr>("result_kind") || !directCallee(op, nk, nargs)) {
-            return false;
-        }
-    }
-    return true;
+bool FunctionConverter::directCallbackUse(mlir::OpOperand &u) {
+    mlir::Operation *op = u.getOwner();
+    auto [nk, nargs] = directShape(op->getName().getStringRef());
+    return u.getOperandNumber() == 0 && nk != 0 && op->getNumOperands() >= 1 + nk &&
+           op->getAttrOfType<mlir::DenseI64ArrayAttr>("in_kinds") && op->getAttrOfType<mlir::IntegerAttr>("result_kind") &&
+           directCallee(op, nk, nargs);
 }
 
 void FunctionConverter::convertTop(SsaKind from, SsaKind to, mlir::Operation *where) {
@@ -516,8 +512,9 @@ bool FunctionConverter::lowerFilterMap(mlir::Operation *op) {
         convertTop(rk, SsaKind::Ref, op);
     } else {
         push(op->getOperand(0));
+        cb.checkcast(rt::Closure);
         pushHead(cur, 'O'); // Boxed for the closure.
-        cb.invokeStatic(rt::Closure, "apply1", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+        cb.invokeVirtual(rt::Closure, "call1", "(Ljava/lang/Object;)Ljava/lang/Object;");
     }
     mlir::Value a0 = blocks[0]->getArgument(0), a1 = blocks[1]->getArgument(0);
     if (kindOf(a0, op) != SsaKind::Ref || kindOf(a1, op) != SsaKind::Ref) {

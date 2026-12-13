@@ -1,7 +1,7 @@
 //===- EcoCaseDispatch.h - when an eco.case lowers to scf.if ---------------===//
 //
 // The applicability rule of EcoControlFlowToSCF.cpp's CaseToScfIfPattern and
-// the helpers it uses, shared with the JVM lowering (jvm/JvmFunction.cpp),
+// the helpers it uses, shared with the JVM lowering (jvm/EcoToJvmFunction.cpp),
 // which must reproduce the native dispatch of a two-way case that this rule
 // selects: region 1 when the key equals tags[1], else region 0 (JVM_CGEN_008;
 // plans/jvm-phase3-05-conversion.md). Every other case takes the first region

@@ -1,5 +1,6 @@
 package eco.kernel.eco;
 
+import eco.kernel.platform.KSlot;
 import eco.kernel.io.Signals;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Manager;
@@ -70,7 +71,7 @@ public final class Terminal {
             int[] size = terminalSize();
             long cols = size == null ? 0 : size[0];
             long rows = size == null ? 0 : size[1];
-            Object conf = Rt.tuple3((long) colorDepth(), cols, rows);
+            Object conf = Shapes.tuple3JJJ(colorDepth(), cols, rows);
             return Task.succeed(Shapes.custom(0, conf));
         });
     }
@@ -469,8 +470,7 @@ public final class Terminal {
             }
             Router r = router;
             for (Object tagger : List.copyOf(taggers)) {
-                Object msg = Closure.apply1(tagger, Rt.tuple2((long) size[0], (long) size[1]));
-                r.sendToApp(msg);
+                r.sendToApp(new KSlot().set(Shapes.tuple2JJ(size[0], size[1])).mapBy(tagger));
                 EventLoop.drain();
             }
         }
@@ -487,7 +487,7 @@ public final class Terminal {
                 return sub;
             }
             Object tagger = s.get(0);
-            return Shapes.custom(0, Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(tagger, v))));
+            return Shapes.custom(0, KSlot.compose(f, tagger));
         }
     }
 }

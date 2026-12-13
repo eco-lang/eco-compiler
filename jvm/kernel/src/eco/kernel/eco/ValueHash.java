@@ -8,6 +8,7 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
+import eco.runtime.JsArrays;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Shape;
@@ -109,14 +110,27 @@ public final class ValueHash {
     }
 
     /**
-     * The keys and values of the SeqDict {@code sd} in insertion order, flattened (key, value, key, ...), as
+     * The entry nodes of the SeqDict {@code sd} in insertion order (key in slot 2, value in slot 3), as
      * {@code forEachSeqDictEntry} visits them (SeqDictLayout.hpp).
+     */
+    static java.util.List<Custom> seqDictEntryNodes(Custom sd) {
+        java.util.List<Custom> out = new java.util.ArrayList<>();
+        Hasher.forEachSeqDictEntry(sd, e -> {
+            out.add(e);
+            return true;
+        });
+        return out;
+    }
+
+    /**
+     * The keys and values of the SeqDict {@code sd} in insertion order, flattened (key, value, key, ...), as
+     * {@code forEachSeqDictEntry} visits them (SeqDictLayout.hpp). Boxes typed keys; see {@link #seqDictEntryNodes}.
      */
     static java.util.List<Object> seqDictEntries(Custom sd) {
         java.util.List<Object> out = new java.util.ArrayList<>();
-        Hasher.forEachSeqDictEntry(sd, (k, v) -> {
-            out.add(k);
-            out.add(v);
+        Hasher.forEachSeqDictEntry(sd, e -> {
+            out.add(e.get(2));
+            out.add(e.get(3));
             return true;
         });
         return out;
@@ -343,12 +357,6 @@ public final class ValueHash {
                         slot(r, i, depth + 1);
                     }
                 }
-                case Object[] a -> {
-                    mix(K_ARRAY);
-                    for (int i = 0; i < a.length && items > 0; ++i, --items) {
-                        boxed(a[i], depth + 1);
-                    }
-                }
                 case Closure cl -> {
                     mix(K_OTHER);
                     mix(TAG_CLOSURE);
@@ -362,8 +370,50 @@ public final class ValueHash {
                     mix(TAG_TASK);
                 }
                 default -> {
-                    mix(K_OTHER);
-                    mix(TAG_CUSTOM);
+                    if (JsArrays.isArray(p)) {
+                        array(p, depth);
+                    } else {
+                        mix(K_OTHER);
+                        mix(TAG_CUSTOM);
+                    }
+                }
+            }
+        }
+
+        /**
+         * A JsArray: kArray, then each element as {@link #boxed} hashes it, a raw Int, Float or Char element
+         * read in the array's kind (the same words as its box: kInt/kFloat/kChar), so the hash does not
+         * depend on the array's class.
+         */
+        private void array(Object p, int depth) {
+            mix(K_ARRAY);
+            int n = JsArrays.length(p);
+            switch (JsArrays.kind(p)) {
+                case Shapes.KIND_INT -> {
+                    long[] a = JsArrays.longs(p);
+                    for (int i = 0; i < n && items > 0; ++i, --items) {
+                        mix(K_INT);
+                        mix64(a[i]);
+                    }
+                }
+                case Shapes.KIND_FLOAT -> {
+                    double[] a = JsArrays.doubles(p);
+                    for (int i = 0; i < n && items > 0; ++i, --items) {
+                        floatValue(a[i]);
+                    }
+                }
+                case Shapes.KIND_CHAR -> {
+                    int[] a = JsArrays.chars(p);
+                    for (int i = 0; i < n && items > 0; ++i, --items) {
+                        mix(K_CHAR);
+                        mix(a[i]);
+                    }
+                }
+                default -> {
+                    Object[] a = JsArrays.objects(p);
+                    for (int i = 0; i < n && items > 0; ++i, --items) {
+                        boxed(a[i], depth + 1);
+                    }
                 }
             }
         }
@@ -403,20 +453,22 @@ public final class ValueHash {
 
         /** A SeqDict's entries in insertion order (SeqDictLayout.hpp {@code forEachSeqDictEntry}). */
         void seqDict(Custom sd, int depth) {
-            forEachSeqDictEntry(sd, (k, v) -> {
+            forEachSeqDictEntry(sd, e -> {
                 if (items <= 0) {
                     return false;
                 }
                 items--;
-                boxed(k, depth + 1);
-                boxed(v, depth + 1);
+                // The key and value slots (2, 3) hashed in their kinds: no box for an Int key or value.
+                slot(e, 2, depth + 1);
+                slot(e, 3, depth + 1);
                 return true;
             });
         }
 
         @FunctionalInterface
         interface EntryVisitor {
-            boolean visit(Object key, Object value);
+            /** One entry node; its key is slot 2 and its value slot 3. */
+            boolean visit(Custom entry);
         }
 
         /** Calls {@code f} on each entry of the SeqDict {@code sd} in insertion order, until it returns false. */
@@ -426,7 +478,7 @@ public final class ValueHash {
             }
             Custom array = null;
             for (int i = 0, n = order.arity(); i < n; i++) {
-                if (order.get(i) instanceof Custom c) {
+                if (order.kind(i) == 0 && order.get(i) instanceof Custom c) {
                     array = c;
                 }
             }
@@ -437,10 +489,10 @@ public final class ValueHash {
         }
 
         private static boolean entriesInTree(Object nodes, EntryVisitor f) {
-            if (!(nodes instanceof Object[] arr)) {
+            if (!JsArrays.isArray(nodes)) {
                 return true;
             }
-            for (Object o : arr) {
+            for (Object o : JsArrays.objects(nodes)) {
                 Custom node = (Custom) o;
                 boolean ok = node.tag() == 0 ? entriesInTree(node.get(0), f) : entriesIn(node.get(0), f);
                 if (!ok) {
@@ -451,17 +503,17 @@ public final class ValueHash {
         }
 
         private static boolean entriesIn(Object elems, EntryVisitor f) {
-            if (!(elems instanceof Object[] arr)) {
+            if (!JsArrays.isArray(elems)) {
                 return true;
             }
-            for (Object elem : arr) {
+            for (Object elem : JsArrays.objects(elems)) {
                 if (!(elem instanceof Custom obj)) {
                     continue; // Nothing: a removed entry
                 }
                 if (obj.arity() == 1) {
                     obj = (Custom) obj.get(0);
                 }
-                if (!f.visit(obj.get(2), obj.get(3))) {
+                if (!f.visit(obj)) {
                     return false;
                 }
             }
@@ -535,8 +587,8 @@ public final class ValueHash {
 
         /** The elements of an elm/json array form: the Object[] itself, or the one held by a kArray Custom. */
         private static Object[] jsonElements(Object form) {
-            if (form instanceof Object[] a) {
-                return a;
+            if (JsArrays.isArray(form)) {
+                return JsArrays.objects(form);
             }
             if (form instanceof Custom c && c.arity() > 0) {
                 return jsonElements(c.get(0));

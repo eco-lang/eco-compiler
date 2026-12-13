@@ -1,0 +1,12 @@
+key...	count
+eco.box:i64	call:Elm_Kernel_String_foldl	135
+eco.box:i64	call:Eco_Kernel_FNV_hash	98
+eco.box:i64	call:Elm_Kernel_JsArray_foldl	70
+eco.box:f64	call:Eco_Kernel_FNV_hash	22
+eco.box:f64	call:Elm_Kernel_JsArray_foldl	21
+eco.box:i64	call:Elm_Kernel_JsArray_foldr	16
+eco.box:f64	call:Elm_Kernel_JsArray_foldr	9
+eco.box:i32	call:Eco_Kernel_FNV_hash	8
+eco.box:i64	call:Elm_Kernel_String_foldr	3
+eco.box:i32	call:Elm_Kernel_String_foldl	1
+eco.box:f64	call:Elm_Kernel_String_foldr	1

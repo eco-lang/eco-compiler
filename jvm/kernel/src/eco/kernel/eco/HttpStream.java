@@ -1,5 +1,6 @@
 package eco.kernel.eco;
 
+import eco.kernel.io.Args;
 import eco.kernel.elm.bytes.ElmBytes;
 import eco.kernel.io.httpclient.ByteText;
 import eco.kernel.io.httpclient.HttpTransfer;
@@ -14,9 +15,8 @@ import eco.runtime.Rt;
 import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
-import java.util.HashMap;
+import eco.runtime.LongMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * eco/system's {@code Http.Stream} kernel ({@code Eco_Kernel_HttpStream_*}), a port of
@@ -32,8 +32,8 @@ public final class HttpStream {
     private HttpStream() {}
 
     /** Parked resumes and their holds, by token ({@code Scheduler::parkResume}). Eco thread. */
-    private static final Map<Long, Resume> pending = new HashMap<>();
-    private static final Map<Long, EventLoop.Hold> holds = new HashMap<>();
+    private static final LongMap<Resume> pending = new LongMap<>();
+    private static final LongMap<EventLoop.Hold> holds = new LongMap<>();
     private static long nextToken = 1;
     private static boolean sourceRegistered;
 
@@ -64,7 +64,7 @@ public final class HttpStream {
         Tuple3 req = (Tuple3) request;
         spec.method = ByteText.fromText(Rt.str(req.get(0)));
         spec.url = ByteText.fromText(Rt.str(req.get(1)));
-        spec.timeoutMs = longOf(req.get(2));
+        spec.timeoutMs = Args.i(req, 2);
         if (spec.timeoutMs < 0) {
             spec.timeoutMs = 0;
         }
@@ -73,10 +73,10 @@ public final class HttpStream {
             spec.headers.add(new String[] {ByteText.fromText(Rt.str(h.get(0))), ByteText.fromText(Rt.str(h.get(1)))});
         }
         Tuple3 b = (Tuple3) body;
-        spec.bodyKind = (int) longOf(b.get(0));
+        spec.bodyKind = (int) Args.i(b, 0);
         spec.contentType = ByteText.fromText(Rt.str(b.get(1)));
         Tuple2 inner = (Tuple2) b.get(2);
-        long streamId = longOf(inner.get(1));
+        long streamId = Args.i(inner, 1);
         if (spec.bodyKind == 1) {
             spec.bytes = ElmBytes.toByteArray(inner.get(0));
         }
@@ -89,14 +89,14 @@ public final class HttpStream {
 
     /** {@code buildResult}: {@code ( kind, badUrl, ( ( status, statusText, url ), headers, streamId ) )}. */
     private static Object buildResult(HttpTransfer.Event ev, long streamId) {
-        Object meta = Shapes.tuple3(ev.status, text(ev.statusText), text(ev.url));
+        Object meta = Shapes.tuple3JOO(ev.status, text(ev.statusText), text(ev.url));
         Object hs = Empty.INSTANCE;
         List<String[]> list = ev.headers;
         for (int i = list.size() - 1; i >= 0; i--) {
             hs = Shapes.cons(Shapes.tuple2(text(list.get(i)[0]), text(list.get(i)[1])), hs);
         }
-        Object mid = Shapes.tuple3(meta, hs, streamId);
-        return Shapes.tuple3((long) ev.kind, text(ev.badUrl), mid);
+        Object mid = Shapes.tuple3OOJ(meta, hs, streamId);
+        return Shapes.tuple3JOO(ev.kind, text(ev.badUrl), mid);
     }
 
     /** A received byte string as an Elm String ({@code allocStringFromUTF8}). */

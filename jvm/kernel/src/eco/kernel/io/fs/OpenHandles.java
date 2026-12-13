@@ -1,8 +1,7 @@
 package eco.kernel.io.fs;
 
 import java.nio.channels.FileChannel;
-import java.util.HashMap;
-import java.util.Map;
+import eco.runtime.LongMap;
 
 /**
  * The open-handle table of {@code FileSystem.Handle} (native {@code HandleTable}, FileSystem.cpp:46-63):
@@ -29,7 +28,7 @@ public final class OpenHandles {
         }
     }
 
-    private static final Map<Long, Entry> entries = new HashMap<>();
+    private static final LongMap<Entry> entries = new LongMap<>();
     private static long nextId = 1;
 
     /** Enters a newly opened channel under a fresh id ({@code fsCompleteOpen}). */

@@ -1291,6 +1291,16 @@ void testJars() {
     check(!e.addEntry("a//b", {}).ok(), "jar: empty segment rejected");
     check(!e.addEntry("META-INF/MANIFEST.MF", {}).ok(), "jar: explicit manifest rejected");
     check(e.addEntry("x", {}).ok() && !e.addEntry("x", {}).ok(), "jar: duplicate rejected");
+    // No ZIP64: the entry limit is an error naming it (a program of many closure classes; the
+    // compiler's jar has about 20,000 entries).
+    JarWriter many;
+    bool all_ok = true;
+    for (int i = 0; i < 65534; ++i) { // With the manifest: 65,535 entries.
+        all_ok = all_ok && many.addEntry("e" + std::to_string(i), {}).ok();
+    }
+    Status over = many.addEntry("one-more", {});
+    check(all_ok && !over.ok() && over.error().message.find("ZIP64") != std::string::npos,
+          "jar: more than 65535 entries rejected, naming ZIP64");
 }
 
 // ========== Negative tests (no JVM) ==========

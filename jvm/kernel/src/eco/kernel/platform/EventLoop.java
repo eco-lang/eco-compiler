@@ -512,7 +512,7 @@ public final class EventLoop {
                         finished(p);
                         return;
                     }
-                    setRoot(p, Task.asTask(Closure.apply1(frame.callback(), task.value)));
+                    setRoot(p, Task.asTask(task.applyResult(frame.callback())));
                 }
                 case Task.AND_THEN, Task.ON_ERROR -> {
                     int expected = task.ctor == Task.AND_THEN ? Task.SUCCEED : Task.FAIL;
@@ -547,7 +547,7 @@ public final class EventLoop {
                         p.selfHandler.accept(msg);
                         continue;
                     }
-                    setRoot(p, Task.asTask(Closure.apply1(task.callback, msg)));
+                    setRoot(p, Task.asTask(((Closure) task.callback).call1(msg)));
                 }
                 default -> {
                     finished(p);

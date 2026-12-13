@@ -6,12 +6,11 @@ import eco.kernel.io.stream.ChannelResult;
 import eco.kernel.io.stream.Channels;
 import eco.kernel.io.stream.Reasons;
 import eco.kernel.platform.EventLoop;
+import eco.runtime.LongMap;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -133,7 +132,7 @@ public final class HttpTransfer {
     // ---------------------------------------------------------------------------------------------
 
     private static final Object SERVICE = new Object();
-    private static final Map<Long, HttpTransfer> live = new HashMap<>();
+    private static final LongMap<HttpTransfer> live = new LongMap<>(); // under SERVICE
     private static final ArrayDeque<Event> events = new ArrayDeque<>();
 
     /** {@code HttpStreamService::post}: appends {@code ev} and wakes the event loop. Any thread. */

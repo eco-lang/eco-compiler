@@ -1,5 +1,6 @@
 package eco.kernel.io.ws;
 
+import eco.kernel.platform.KSlot;
 import eco.kernel.io.stream.ChannelResult;
 import eco.kernel.io.stream.Streams;
 import eco.kernel.platform.EventLoop;
@@ -11,10 +12,10 @@ import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
+import eco.runtime.LongMap;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
-import java.util.TreeMap;
-import java.util.TreeSet;
 
 /**
  * The "WebSocket" effect manager (system-kernel-cpp/src/eco-system/WebSocket/WsManager.{hpp,cpp}):
@@ -40,14 +41,24 @@ public final class WsManager implements Manager {
     }
 
     private static Router router;
-    private static TreeMap<Long, Subs> subs = new TreeMap<>();
-    private static final TreeMap<Long, Aux> aux = new TreeMap<>();
+    /** Subscriptions and per-socket state by WebSocket id; walked in ascending id order (sorted keys). */
+    private static LongMap<Subs> subs = new LongMap<>();
+    private static final LongMap<Aux> aux = new LongMap<>();
 
     /** Self-tests. */
     public static void resetForTest() {
         router = null;
-        subs = new TreeMap<>();
+        subs = new LongMap<>();
         aux.clear();
+    }
+
+    private static Aux auxOf(long wsId) {
+        Aux a = aux.get(wsId);
+        if (a == null) {
+            a = new Aux();
+            aux.put(wsId, a);
+        }
+        return a;
     }
 
     private static Subs subsOf(long wsId) {
@@ -63,7 +74,7 @@ public final class WsManager implements Manager {
         List<Object> taggers = new ArrayList<>(closes ? s.closes : s.messages);
         Router r = router;
         for (Object t : taggers) {
-            r.sendToApp(Closure.apply1(t, arg));
+            r.sendToApp(new KSlot().set(arg).mapBy(t));
             EventLoop.drain();
         }
     }
@@ -75,7 +86,7 @@ public final class WsManager implements Manager {
 
     private static void readerFn(long wsId, ChannelResult r) {
         if (r.eof || r.err != 0) {
-            aux.computeIfAbsent(wsId, k -> new Aux()).ended = true;
+            auxOf(wsId).ended = true;
             WsTables.Entry e = WsTables.findWs(wsId);
             Subs s = subsOf(wsId);
             if (e != null && e.closed && !e.closeDelivered && s != null && !s.closes.isEmpty()) {
@@ -93,7 +104,7 @@ public final class WsManager implements Manager {
             str = Empty.INSTANCE;
             bytes = eco.kernel.elm.bytes.ElmBytes.wrap(r.bytes);
         }
-        deliver(wsId, false, Rt.tuple3(Long.valueOf(r.tag), str, bytes));
+        deliver(wsId, false, Shapes.tuple3JOO(r.tag, str, bytes));
     }
 
     private static boolean hasCloseTaggers(long wsId) {
@@ -139,7 +150,7 @@ public final class WsManager implements Manager {
         Subs s = subsOf(wsId);
         boolean hasMsg = s != null && !s.messages.isEmpty();
         boolean hasClose = s != null && !s.closes.isEmpty();
-        Aux a = aux.computeIfAbsent(wsId, k -> new Aux());
+        Aux a = auxOf(wsId);
         WsTables.Entry e = WsTables.findWs(wsId);
         if (hasMsg && !a.attached && e != null && e.readableId != 0) {
             a.attached = Streams.attachReader(e.readableId, (pairId, r) -> readerFn(wsId, r));
@@ -170,13 +181,16 @@ public final class WsManager implements Manager {
     }
 
     private static void deliverHeldCloses() {
-        List<Long> ids = new ArrayList<>();
-        for (var kv : subs.entrySet()) {
-            if (!kv.getValue().closes.isEmpty()) {
-                ids.add(kv.getKey());
+        long[] ids = subs.keys();
+        Arrays.sort(ids);
+        int n = 0;
+        for (long id : ids) {
+            if (!subs.get(id).closes.isEmpty()) {
+                ids[n++] = id;
             }
         }
-        for (long id : ids) {
+        for (int i = 0; i < n; i++) {
+            long id = ids[i];
             WsTables.Entry e = WsTables.findWs(id);
             if (e == null) {
                 deliverRecentClose(id);
@@ -191,29 +205,50 @@ public final class WsManager implements Manager {
 
     @Override
     public Task onEffects(Router r, List<Object> cmds, List<Object> subList, Object state) {
-        TreeMap<Long, Subs> wanted = new TreeMap<>();
+        LongMap<Subs> wanted = new LongMap<>();
         for (Object o : subList) {
             Custom sub = (Custom) o;
             if (sub.tag() != CTOR_ON_MESSAGE && sub.tag() != CTOR_ON_CLOSE) {
                 continue;
             }
-            Subs s = wanted.computeIfAbsent(sub.getLong(0), k -> new Subs());
+            long id = sub.getLong(0);
+            Subs s = wanted.get(id);
+            if (s == null) {
+                s = new Subs();
+                wanted.put(id, s);
+            }
             (sub.tag() == CTOR_ON_MESSAGE ? s.messages : s.closes).add(sub.get(1));
         }
-        TreeSet<Long> ids = new TreeSet<>(subs.keySet());
+        long[] oldIds = subs.keys();
         router = r;
         subs = wanted;
-        ids.addAll(subs.keySet());
         WsTables.ensure();
-        ids.addAll(aux.keySet());
+        // The union of the old and new subscribed ids and the ids with state, ascending and distinct (the
+        // TreeSet it was).
+        long[] ids = concat(oldIds, subs.keys(), aux.keys());
         boolean held = false;
-        for (long id : ids) {
+        long prev = 0;
+        for (int i = 0; i < ids.length; i++) {
+            long id = ids[i];
+            if (i > 0 && id == prev) {
+                continue;
+            }
+            prev = id;
             held = reconcile(id) || held;
         }
         if (held) {
             WsEvents.requestWork(DELIVER_HELD);
         }
         return Task.succeed(Empty.INSTANCE);
+    }
+
+    private static long[] concat(long[] a, long[] b, long[] c) {
+        long[] out = new long[a.length + b.length + c.length];
+        System.arraycopy(a, 0, out, 0, a.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        System.arraycopy(c, 0, out, a.length + b.length, c.length);
+        Arrays.sort(out);
+        return out;
     }
 
     @Override
@@ -228,7 +263,7 @@ public final class WsManager implements Manager {
             return sub;
         }
         Object old = s.get(1);
-        return Shapes.custom(s.tag(), s.get(0), Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(old, v))));
+        return Shapes.customJO(s.tag(), s.getLong(0), KSlot.compose(f, old));
     }
 
     /** {@code wsManagerOnClosed}. */

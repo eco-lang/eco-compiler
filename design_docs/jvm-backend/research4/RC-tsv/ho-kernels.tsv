@@ -1,0 +1,49 @@
+Eco.Kernel.HttpServer.attachRequestListener	kAttachRequestListener	Int -> (RequestArg -> Task Never ()) -> Task Never ()	src/Http/Server.elm
+Eco.Kernel.Socket.attachConnectionListener	kAttachConnectionListener	Int -> (ConnArg -> Task Never ()) -> Task Never ()	src/Socket.elm
+Eco.Kernel.Socket.attachMessageListener	kAttachMessageListener	Int -> (DatagramArg -> Task Never ()) -> Task Never ()	src/Socket/Udp.elm
+Eco.Kernel.Stream.custom	kCustom	(s -> a -> ( Int, s, ( List b, String ) )) -> s -> Int -> Int -> Task Never Int	src/Stream/Transformation.elm
+Eco.Kernel.WebSocket.attachCloseListener	kAttachCloseListener	Int -> (CloseArg -> Task Never ()) -> Task Never ()	src/WebSocket.elm
+Eco.Kernel.WebSocket.attachMessageListener	kAttachMessageListener	Int -> (MessageArg -> Task Never ()) -> Task Never ()	src/WebSocket.elm
+Eco.Kernel.WebSocket.open	kOpen	Int -> ( Int, List ( String, String ) ) -> ( ( Int, Int, Int ), ( Int, Int, Int ), ( Int, ( Bool, Int ), ( Bool, Int ) ) ) -> (( Int, String, Bytes ) -> a) -> (b -> ( Int, String, Bytes )) -> Task ( String, String ) Internal.OpenArg	src/WebSocket.elm
+Elm.Kernel.JsArray.foldl	foldl	(a -> b -> b) -> b -> JsArray a -> b	core/1.0.5/src/Elm/JsArray.elm
+Elm.Kernel.JsArray.foldr	foldr	(a -> b -> b) -> b -> JsArray a -> b	core/1.0.5/src/Elm/JsArray.elm
+Elm.Kernel.JsArray.indexedMap	indexedMap	(Int -> a -> b) -> Int -> JsArray a -> JsArray b	core/1.0.5/src/Elm/JsArray.elm
+Elm.Kernel.JsArray.initialize	initialize	Int -> Int -> (Int -> a) -> JsArray a	core/1.0.5/src/Elm/JsArray.elm
+Elm.Kernel.JsArray.map	map	(a -> b) -> JsArray a -> JsArray b	core/1.0.5/src/Elm/JsArray.elm
+Elm.Kernel.Json.andThen	andThen	(a -> Decoder b) -> Decoder a -> Decoder b	json/1.1.4/src/Json/Decode.elm
+Elm.Kernel.Json.map1	map	(a -> value) -> Decoder a -> Decoder value	json/1.1.4/src/Json/Decode.elm
+Elm.Kernel.Json.map2	map2	(a -> b -> value) -> Decoder a -> Decoder b -> Decoder value	json/1.1.4/src/Json/Decode.elm
+Elm.Kernel.Json.map3	map3	(a -> b -> c -> value) -> Decoder a -> Decoder b -> Decoder c -> Decoder value	json/1.1.4/src/Json/Decode.elm
+Elm.Kernel.Json.map4	map4	(a -> b -> c -> d -> value) -> Decoder a -> Decoder b -> Decoder c -> Decoder d -> Decoder value	json/1.1.4/src/Json/Decode.elm
+Elm.Kernel.Json.map5	map5	(a -> b -> c -> d -> e -> value) -> Decoder a -> Decoder b -> Decoder c -> Decoder d -> Decoder e -> Decoder value	json/1.1.4/src/Json/Decode.elm
+Elm.Kernel.Json.map6	map6	(a -> b -> c -> d -> e -> f -> value) -> Decoder a -> Decoder b -> Decoder c -> Decoder d -> Decoder e -> Decoder f -> Decoder value	json/1.1.4/src/Json/Decode.elm
+Elm.Kernel.Json.map7	map7	(a -> b -> c -> d -> e -> f -> g -> value) -> Decoder a -> Decoder b -> Decoder c -> Decoder d -> Decoder e -> Decoder f -> Decoder g -> Decoder value	json/1.1.4/src/Json/Decode.elm
+Elm.Kernel.Json.map8	map8	(a -> b -> c -> d -> e -> f -> g -> h -> value) -> Decoder a -> Decoder b -> Decoder c -> Decoder d -> Decoder e -> Decoder f -> Decoder g -> Decoder h -> Decoder value	json/1.1.4/src/Json/Decode.elm
+Elm.Kernel.Json.wrap	list	(a -> Value) -> List a -> Value	json/1.1.4/src/Json/Encode.elm
+Elm.Kernel.List.map2	map2	(a -> b -> result) -> List a -> List b -> List result	core/1.0.5/src/List.elm
+Elm.Kernel.List.map3	map3	(a -> b -> c -> result) -> List a -> List b -> List c -> List result	core/1.0.5/src/List.elm
+Elm.Kernel.List.map4	map4	(a -> b -> c -> d -> result) -> List a -> List b -> List c -> List d -> List result	core/1.0.5/src/List.elm
+Elm.Kernel.List.map5	map5	(a -> b -> c -> d -> e -> result) -> List a -> List b -> List c -> List d -> List e -> List result	core/1.0.5/src/List.elm
+Elm.Kernel.List.sortBy	sortBy	(a -> comparable) -> List a -> List a	core/1.0.5/src/List.elm
+Elm.Kernel.List.sortWith	sortWith	(a -> a -> Order) -> List a -> List a	core/1.0.5/src/List.elm
+Elm.Kernel.Parser.isSubChar	isSubChar	(Char -> Bool) -> Int -> String -> Int	parser/1.1.0/src/Parser/Advanced.elm
+Elm.Kernel.Platform.map	map	(a -> msg) -> Cmd a -> Cmd msg	core/1.0.5/src/Platform/Cmd.elm
+Elm.Kernel.Regex.replaceAtMost	replaceAtMost	Int -> Regex -> (Match -> String) -> String -> String	regex/1.0.0/src/Regex.elm
+Elm.Kernel.Scheduler.andThen	andThen	(a -> Task x b) -> Task x a -> Task x b	core/1.0.5/src/Task.elm
+Elm.Kernel.Scheduler.onError	onError	(x -> Task y a) -> Task x a -> Task y a	core/1.0.5/src/Task.elm
+Elm.Kernel.String.all	all	(Char -> Bool) -> String -> Bool	core/1.0.5/src/String.elm
+Elm.Kernel.String.any	any	(Char -> Bool) -> String -> Bool	core/1.0.5/src/String.elm
+Elm.Kernel.String.filter	filter	(Char -> Bool) -> String -> String	core/1.0.5/src/String.elm
+Elm.Kernel.String.foldl	foldl	(Char -> b -> b) -> b -> String -> b	core/1.0.5/src/String.elm
+Elm.Kernel.String.foldr	foldr	(Char -> b -> b) -> b -> String -> b	core/1.0.5/src/String.elm
+Elm.Kernel.String.map	map	(Char -> Char) -> String -> String	core/1.0.5/src/String.elm
+Elm.Kernel.VirtualDom.lazy	lazy	(a -> Node msg) -> a -> Node msg	virtual-dom/1.0.3/src/VirtualDom.elm
+Elm.Kernel.VirtualDom.lazy2	lazy2	(a -> b -> Node msg) -> a -> b -> Node msg	virtual-dom/1.0.3/src/VirtualDom.elm
+Elm.Kernel.VirtualDom.lazy3	lazy3	(a -> b -> c -> Node msg) -> a -> b -> c -> Node msg	virtual-dom/1.0.3/src/VirtualDom.elm
+Elm.Kernel.VirtualDom.lazy4	lazy4	(a -> b -> c -> d -> Node msg) -> a -> b -> c -> d -> Node msg	virtual-dom/1.0.3/src/VirtualDom.elm
+Elm.Kernel.VirtualDom.lazy5	lazy5	(a -> b -> c -> d -> e -> Node msg) -> a -> b -> c -> d -> e -> Node msg	virtual-dom/1.0.3/src/VirtualDom.elm
+Elm.Kernel.VirtualDom.lazy6	lazy6	(a -> b -> c -> d -> e -> f -> Node msg) -> a -> b -> c -> d -> e -> f -> Node msg	virtual-dom/1.0.3/src/VirtualDom.elm
+Elm.Kernel.VirtualDom.lazy7	lazy7	(a -> b -> c -> d -> e -> f -> g -> Node msg) -> a -> b -> c -> d -> e -> f -> g -> Node msg	virtual-dom/1.0.3/src/VirtualDom.elm
+Elm.Kernel.VirtualDom.lazy8	lazy8	(a -> b -> c -> d -> e -> f -> g -> h -> Node msg) -> a -> b -> c -> d -> e -> f -> g -> h -> Node msg	virtual-dom/1.0.3/src/VirtualDom.elm
+Elm.Kernel.VirtualDom.map	map	(a -> msg) -> Node a -> Node msg	virtual-dom/1.0.3/src/VirtualDom.elm
+Elm.Kernel.VirtualDom.mapAttribute	mapAttribute	(a -> b) -> Attribute a -> Attribute b	virtual-dom/1.0.3/src/VirtualDom.elm

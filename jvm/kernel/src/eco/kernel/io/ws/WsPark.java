@@ -3,8 +3,7 @@ package eco.kernel.io.ws;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Resume;
 import eco.kernel.platform.Task;
-import java.util.HashMap;
-import java.util.Map;
+import eco.runtime.LongMap;
 import java.util.function.LongPredicate;
 
 /**
@@ -16,8 +15,8 @@ import java.util.function.LongPredicate;
 public final class WsPark {
     private WsPark() {}
 
-    private static final Map<Long, Resume> resumes = new HashMap<>();
-    private static final Map<Long, EventLoop.Hold> holds = new HashMap<>();
+    private static final LongMap<Resume> resumes = new LongMap<>();
+    private static final LongMap<EventLoop.Hold> holds = new LongMap<>();
     private static long next = 1;
 
     /** {@code parkResume}: parks {@code r} under a new token holding a TASK hold. */

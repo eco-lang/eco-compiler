@@ -8,10 +8,12 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
+import eco.runtime.JsArrays;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
+import eco.runtime.SlotRow;
 import eco.runtime.Structural;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
@@ -187,6 +189,11 @@ public final class AutoDecode {
         return Shapes.custom(0, v);
     }
 
+    /** {@code Ok} of the value at stack position {@code i}, in its kind (no box for an Int, Float or Char). */
+    private Object okAt(int i) {
+        return Shapes.custom(0, rowOf(i, 1));
+    }
+
     private static Object err(Object e) {
         return Shapes.custom(1, e);
     }
@@ -212,7 +219,7 @@ public final class AutoDecode {
         final int type;
         final int base;
         int tag;
-        Object[] fields; // RECORD
+        SlotRow fields; // RECORD
         int selected = -1; // RECORD
         int keyType = TypeGraph.NO_TYPE; // DICT, SET
 
@@ -225,7 +232,14 @@ public final class AutoDecode {
 
     private final ArrayList<Op> ops = new ArrayList<>();
     private final ArrayList<Frame> frames = new ArrayList<>();
-    private final ArrayList<Object> stack = new ArrayList<>();
+    /**
+     * The values built so far, each a slot in its kind (a raw Int, Float or Char in {@link #bits}, else in
+     * {@link #refs}): the native builder keeps slots, so a decoded primitive is never boxed.
+     */
+    private Object[] refs = new Object[16];
+    private long[] bits = new long[16];
+    private int[] kinds = new int[16];
+    private int size;
     private final ArrayList<Step> path = new ArrayList<>();
     private String expecting;
     private TNode failNode;
@@ -258,7 +272,7 @@ public final class AutoDecode {
     static Object decodeTape(int typeId, TNode doc) {
         AutoDecode ad = new AutoDecode();
         if (ad.run(doc, typeId)) {
-            return ok(ad.stack.get(0));
+            return ad.okAt(0);
         }
         // The failure at the failing node, wrapped in its path from the inside out.
         Object e = failureError("Expecting " + ad.expecting, valueOfTape(ad.failNode));
@@ -267,7 +281,7 @@ public final class AutoDecode {
             if (st.field()) {
                 e = Shapes.custom(0, Rt.fromJavaString(st.name()), e);
             } else {
-                e = Shapes.custom(1, Long.valueOf(st.index()), e);
+                e = Shapes.customJO(1, st.index(), e);
             }
         }
         return err(e);
@@ -292,7 +306,7 @@ public final class AutoDecode {
                 return false;
             }
         }
-        if (!frames.isEmpty() || stack.size() != 1) {
+        if (!frames.isEmpty() || size != 1) {
             throw new IllegalStateException("Json.Auto decoder: unbalanced build");
         }
         return true;
@@ -329,20 +343,68 @@ public final class AutoDecode {
 
     // --- The builder -------------------------------------------------------------------------------------
 
-    /** A finished value: into the selected record field, or onto the stack. */
+    /** A finished value of the boxed kind (a Long, Double or ElmChar is taken raw): into the selected record field, or onto the stack. */
     private void put(Object v) {
+        switch (Shapes.kindOf(v)) {
+            case Shapes.KIND_INT -> putJ((Long) v);
+            case Shapes.KIND_FLOAT -> putD((Double) v);
+            case Shapes.KIND_CHAR -> putC(((ElmChar) v).code);
+            default -> putSlot(Shapes.KIND_BOXED, v, 0L);
+        }
+    }
+
+    private void putJ(long v) {
+        putSlot(Shapes.KIND_INT, null, v);
+    }
+
+    private void putD(double v) {
+        putSlot(Shapes.KIND_FLOAT, null, Double.doubleToRawLongBits(v));
+    }
+
+    private void putC(int v) {
+        putSlot(Shapes.KIND_CHAR, null, v);
+    }
+
+    private void putSlot(int kind, Object ref, long raw) {
         if (!frames.isEmpty()) {
             Frame f = frames.get(frames.size() - 1);
             if (f.kind == FrameKind.RECORD) {
                 if (f.selected < 0) {
                     throw new IllegalStateException("Json.Auto decoder: a record field without its slot");
                 }
-                f.fields[f.selected] = v;
+                setSlot(f.fields, f.selected, kind, ref, raw);
                 f.selected = -1;
                 return;
             }
         }
-        stack.add(v);
+        if (size == refs.length) {
+            int n = size * 2;
+            refs = Arrays.copyOf(refs, n);
+            bits = Arrays.copyOf(bits, n);
+            kinds = Arrays.copyOf(kinds, n);
+        }
+        refs[size] = ref;
+        bits[size] = raw;
+        kinds[size] = kind;
+        size++;
+    }
+
+    private static void setSlot(SlotRow row, int i, int kind, Object ref, long raw) {
+        switch (kind) {
+            case Shapes.KIND_INT -> row.setJ(i, raw);
+            case Shapes.KIND_FLOAT -> row.setD(i, Double.longBitsToDouble(raw));
+            case Shapes.KIND_CHAR -> row.setC(i, (int) raw);
+            default -> row.set(i, ref);
+        }
+    }
+
+    /** The {@code n} stack slots from {@code from} as a row. */
+    private SlotRow rowOf(int from, int n) {
+        SlotRow row = new SlotRow(n);
+        for (int i = 0; i < n; i++) {
+            setSlot(row, i, kinds[from + i], refs[from + i], bits[from + i]);
+        }
+        return row;
     }
 
     private void begin(Frame f) {
@@ -352,53 +414,70 @@ public final class AutoDecode {
     /** {@code BasicBuilder::end}: closes the top container and puts its value. */
     private void end() {
         Frame f = frames.remove(frames.size() - 1);
-        List<Object> items = stack.subList(f.base, stack.size());
-        Object[] xs = items.toArray();
-        items.clear();
+        int base = f.base;
+        int n = size - base;
         Object built;
         switch (f.kind) {
             case LIST -> {
                 Object l = Empty.INSTANCE;
-                for (int i = xs.length - 1; i >= 0; i--) {
-                    l = Shapes.cons(xs[i], l);
+                for (int i = size - 1; i >= base; i--) {
+                    l = switch (kinds[i]) {
+                        case Shapes.KIND_INT -> Shapes.cons(bits[i], l);
+                        case Shapes.KIND_FLOAT -> Shapes.cons(Double.longBitsToDouble(bits[i]), l);
+                        case Shapes.KIND_CHAR -> Shapes.consChar((int) bits[i], l);
+                        default -> Shapes.cons(refs[i], l);
+                    };
                 }
                 built = l;
             }
-            case ARRAY -> built = ElmArrays.fromElements(xs);
-            case TUPLE -> built = xs.length == 2 ? Shapes.tuple2(xs[0], xs[1]) : Shapes.tuple3(xs[0], xs[1], xs[2]);
-            case RECORD -> built = Shapes.record(f.fields); // the field array itself; none gives Empty
-            case CTOR, JUST -> built = Shapes.custom(f.tag, xs);
-            case DICT, SET -> built = dictOrSet(f, xs);
+            case ARRAY -> {
+                JsArrays.Builder b = new JsArrays.Builder(n);
+                for (int i = base; i < size; i++) {
+                    switch (kinds[i]) {
+                        case Shapes.KIND_INT -> b.addLong(bits[i]);
+                        case Shapes.KIND_FLOAT -> b.addDouble(Double.longBitsToDouble(bits[i]));
+                        case Shapes.KIND_CHAR -> b.addChar((int) bits[i]);
+                        default -> b.add(refs[i]);
+                    }
+                }
+                built = ElmArrays.fromJsArray(b.build());
+            }
+            case TUPLE -> built = Shapes.tuple(rowOf(base, n));
+            case RECORD -> built = Shapes.record(f.fields); // every field set; none gives Empty
+            case CTOR, JUST -> built = Shapes.custom(f.tag, rowOf(base, n));
+            case DICT, SET -> built = dictOrSet(f, base, n);
             default -> throw new IllegalStateException();
         }
+        for (int i = base; i < size; i++) {
+            refs[i] = null;
+        }
+        size = base;
         put(built);
     }
 
     /**
-     * A Dict (key, value, ...) or Set (keys) of {@code xs}: sorted by key with elm/core's {@code compare},
-     * stably, so that of equal keys the last given stays last and is kept (Dict.fromList's last-wins); then a
-     * balanced red-black tree ({@code dictFromSorted}); a Set's Dict holds units and is wrapped in the Set's
-     * constructor.
+     * A Dict (key, value, ...) or Set (keys) of the stack slots {@code [base, base + n)}: sorted by key with
+     * elm/core's {@code compare}, stably, so that of equal keys the last given stays last and is kept
+     * (Dict.fromList's last-wins); then a balanced red-black tree ({@code dictFromSorted}); a Set's Dict holds
+     * units and is wrapped in the Set's constructor. Keys and values stay in their kinds.
      */
-    private static Object dictOrSet(Frame f, Object[] xs) {
+    private Object dictOrSet(Frame f, int base, int n) {
         boolean isDict = f.kind == FrameKind.DICT;
         int stride = isDict ? 2 : 1;
-        int entries = xs.length / stride;
+        int entries = n / stride;
         Integer[] order = new Integer[entries];
         for (int i = 0; i < entries; i++) {
             order[i] = i;
         }
-        Arrays.sort(order, (a, b) -> Structural.cmp(xs[a * stride], xs[b * stride]));
-        ArrayList<Object> kv = new ArrayList<>();
+        Arrays.sort(order, (a, b) -> cmpKeys(base + a * stride, base + b * stride));
+        List<Integer> kept = new ArrayList<>();
         for (int j = 0; j < entries; j++) {
-            if (j + 1 < entries && Structural.cmp(xs[order[j] * stride], xs[order[j + 1] * stride]) == 0) {
+            if (j + 1 < entries && cmpKeys(base + order[j] * stride, base + order[j + 1] * stride) == 0) {
                 continue;
             }
-            int at = order[j] * stride;
-            kv.add(xs[at]);
-            kv.add(isDict ? xs[at + 1] : Empty.INSTANCE);
+            kept.add(base + order[j] * stride);
         }
-        Object dict = dictFromSorted(kv);
+        Object dict = kept.isEmpty() ? DICT_EMPTY : build(kept, isDict, 0, kept.size(), 0, redDepth(kept.size()));
         if (isDict) {
             return dict;
         }
@@ -406,42 +485,68 @@ public final class AutoDecode {
         return Shapes.custom(setCtor >= 0 ? TypeGraph.table().ctorTag(setCtor) : 0, dict);
     }
 
-    /** elm/core's {@code RBEmpty_elm_builtin}: the null-cons constant of declaration index 1 (HEAP_044). */
-    private static final Object DICT_EMPTY = NullCons.of(1);
-    private static final Object RED = NullCons.of(0);
-    private static final Object BLACK = NullCons.of(1);
-    private static final int CTOR_DICT_NODE = 0xFFFF;
-
-    /**
-     * {@code alloc::dictFromSorted} (ElmCoreContainers.hpp:161-171): a balanced red-black tree of the sorted,
-     * distinct entries {@code kv} (key, value, ...) whose deepest level is Red when the tree is not perfect,
-     * every other node Black. Built bottom-up from an explicit stack (the recursion of {@code dictBuild} is
-     * the tree's depth, log2 n; here it is a loop).
-     */
-    static Object dictFromSorted(List<Object> kv) {
-        int n = kv.size() / 2;
-        if (n == 0) {
-            return DICT_EMPTY;
+    /** elm/core's {@code compare} of the keys at stack positions {@code i} and {@code j} (one key type: one kind). */
+    private int cmpKeys(int i, int j) {
+        int k = kinds[i];
+        if (k != kinds[j]) {
+            return Structural.cmp(boxedAt(i), boxedAt(j));
         }
+        return switch (k) {
+            case Shapes.KIND_INT -> Long.compare(bits[i], bits[j]);
+            case Shapes.KIND_FLOAT -> Structural.compareFloat(Double.longBitsToDouble(bits[i]),
+                    Double.longBitsToDouble(bits[j]));
+            case Shapes.KIND_CHAR -> Integer.compare((int) bits[i], (int) bits[j]);
+            default -> Structural.cmp(refs[i], refs[j]);
+        };
+    }
+
+    /** The slot at {@code i} boxed: only for keys of mixed kinds, which a well-typed Dict never has. */
+    private Object boxedAt(int i) {
+        return switch (kinds[i]) {
+            case Shapes.KIND_INT -> Long.valueOf(bits[i]);
+            case Shapes.KIND_FLOAT -> Double.valueOf(Double.longBitsToDouble(bits[i]));
+            case Shapes.KIND_CHAR -> ElmChar.of((int) bits[i]);
+            default -> refs[i];
+        };
+    }
+
+    /** The depth whose nodes are Red ({@code dictFromSorted}): the deepest level when the tree is not perfect. */
+    private static int redDepth(int n) {
         int maxDepth = 0;
         while ((2L << maxDepth) <= n) {
             maxDepth++;
         }
         boolean perfect = ((2L << maxDepth) - 1) == n;
-        int redDepth = (perfect || maxDepth == 0) ? -1 : maxDepth;
-        return build(kv, 0, n, 0, redDepth);
+        return (perfect || maxDepth == 0) ? -1 : maxDepth;
     }
 
-    private static Object build(List<Object> kv, int lo, int hi, int depth, int redDepth) {
+    /** {@code dictBuild} over the kept entries (stack positions of their keys), keys and values in their kinds. */
+    private Object build(List<Integer> at, boolean isDict, int lo, int hi, int depth, int redDepth) {
         if (lo >= hi) {
             return DICT_EMPTY;
         }
         int mid = lo + (hi - lo) / 2;
-        Object left = build(kv, lo, mid, depth + 1, redDepth);
-        Object right = build(kv, mid + 1, hi, depth + 1, redDepth);
-        return Shapes.custom(CTOR_DICT_NODE, depth == redDepth ? RED : BLACK, kv.get(2 * mid),
-            kv.get(2 * mid + 1), left, right);
+        Object left = build(at, isDict, lo, mid, depth + 1, redDepth);
+        Object right = build(at, isDict, mid + 1, hi, depth + 1, redDepth);
+        int k = at.get(mid);
+        SlotRow row = new SlotRow(5);
+        row.set(0, depth == redDepth ? RED : BLACK);
+        setSlot(row, 1, kinds[k], refs[k], bits[k]);
+        if (isDict) {
+            setSlot(row, 2, kinds[k + 1], refs[k + 1], bits[k + 1]);
+        } else {
+            row.set(2, Empty.INSTANCE);
+        }
+        row.set(3, left);
+        row.set(4, right);
+        return Shapes.custom(CTOR_DICT_NODE, row);
     }
+
+    /** elm/core's {@code RBEmpty_elm_builtin}: the null-cons constant of declaration index 1 (HEAP_044). */
+    private static final Object DICT_EMPTY = NullCons.of(1);
+    private static final Object RED = NullCons.of(0);
+    private static final Object BLACK = NullCons.of(1);
+    private static final int CTOR_DICT_NODE = 0xFFFF;
 
     // --- Decoding by type ------------------------------------------------------------------------------
 
@@ -463,7 +568,7 @@ public final class AutoDecode {
                 if (n.type != TType.ARRAY) {
                     return fail(n, "a LIST");
                 }
-                begin(new Frame(FrameKind.LIST, type, stack.size()));
+                begin(new Frame(FrameKind.LIST, type, size));
                 pushOp(OpKind.END);
                 elements(n, t.listElem(type), n.count());
                 return true;
@@ -477,7 +582,7 @@ public final class AutoDecode {
                     return fail(n, "a LONGER array. Need index " + n.count() + " but only see " + n.count()
                             + " entries");
                 }
-                begin(new Frame(FrameKind.TUPLE, type, stack.size()));
+                begin(new Frame(FrameKind.TUPLE, type, size));
                 pushOp(OpKind.END);
                 for (int i = arity - 1; i >= 0; i--) {
                     element(n.kids.get(i), TypeGraph.fieldType(t.tupleFirstField(type) + i), i);
@@ -500,26 +605,26 @@ public final class AutoDecode {
         switch (prim) {
             case TypeTable.PRIM_INT -> {
                 if (n.type == TType.INT) {
-                    put(Long.valueOf(n.integer));
+                    putJ(n.integer);
                     return true;
                 }
                 if (n.type == TType.FLOAT && (n.number == 0.0 || JsonValue.floatIsInt(n.number))) {
-                    put(Long.valueOf(n.number == 0.0 ? 0 : (long) n.number));
+                    putJ(n.number == 0.0 ? 0 : (long) n.number);
                     return true;
                 }
                 return fail(n, "an INT");
             }
             case TypeTable.PRIM_FLOAT -> {
                 if (n.type == TType.INT) {
-                    put(Double.valueOf((double) n.integer));
+                    putD((double) n.integer);
                     return true;
                 }
                 if (n.type == TType.FLOAT) {
-                    put(Double.valueOf(n.number));
+                    putD(n.number);
                     return true;
                 }
                 if (n.type == TType.NULL) {
-                    put(Double.valueOf(Double.NaN));
+                    putD(Double.NaN);
                     return true;
                 }
                 return fail(n, "a FLOAT");
@@ -528,12 +633,12 @@ public final class AutoDecode {
                 if (n.type == TType.STRING) {
                     String u = n.text;
                     if (u.length() == 1) {
-                        put(ElmChar.of(u.charAt(0)));
+                        putC(u.charAt(0));
                         return true;
                     }
                     if (u.length() == 2 && Character.isHighSurrogate(u.charAt(0))
                             && Character.isLowSurrogate(u.charAt(1))) {
-                        put(ElmChar.of(u.codePointAt(0)));
+                        putC(u.codePointAt(0));
                         return true;
                     }
                 }
@@ -588,8 +693,8 @@ public final class AutoDecode {
                 return fail(n, "an OBJECT with a field named `" + names[k] + "`");
             }
         }
-        Frame f = new Frame(FrameKind.RECORD, type, stack.size());
-        f.fields = new Object[nf];
+        Frame f = new Frame(FrameKind.RECORD, type, size);
+        f.fields = new SlotRow(nf);
         begin(f);
         pushOp(OpKind.END);
         for (int k = nf - 1; k >= 0; k--) {
@@ -617,7 +722,7 @@ public final class AutoDecode {
                     put(Empty.INSTANCE);
                     return true;
                 }
-                Frame f = new Frame(FrameKind.JUST, type, stack.size());
+                Frame f = new Frame(FrameKind.JUST, type, size);
                 f.tag = justTag;
                 begin(f);
                 pushOp(OpKind.END);
@@ -628,7 +733,7 @@ public final class AutoDecode {
                 put(Empty.INSTANCE);
                 return true;
             }
-            Frame f = new Frame(FrameKind.JUST, type, stack.size());
+            Frame f = new Frame(FrameKind.JUST, type, size);
             f.tag = justTag;
             begin(f);
             pushOp(OpKind.END);
@@ -642,7 +747,7 @@ public final class AutoDecode {
                 if (n.type != TType.OBJECT) {
                     return fail(n, "an OBJECT");
                 }
-                begin(new Frame(FrameKind.DICT, type, stack.size()));
+                begin(new Frame(FrameKind.DICT, type, size));
                 pushOp(OpKind.END);
                 for (int i = n.count() - 1; i >= 0; i--) {
                     pushOp(OpKind.POP);
@@ -655,7 +760,7 @@ public final class AutoDecode {
             if (n.type != TType.ARRAY) {
                 return fail(n, "an ARRAY of [key, value] pairs");
             }
-            begin(new Frame(FrameKind.DICT, type, stack.size()));
+            begin(new Frame(FrameKind.DICT, type, size));
             pushOp(OpKind.END);
             for (int i = n.count() - 1; i >= 0; i--) {
                 TNode p = n.kids.get(i);
@@ -674,7 +779,7 @@ public final class AutoDecode {
             if (n.type != TType.ARRAY) {
                 return fail(n, "an ARRAY");
             }
-            begin(new Frame(FrameKind.SET, type, stack.size()));
+            begin(new Frame(FrameKind.SET, type, size));
             pushOp(OpKind.END);
             elements(n, TypeGraph.dictKeyType(TypeGraph.setDictType(type)), n.count());
             return true;
@@ -683,7 +788,7 @@ public final class AutoDecode {
             if (n.type != TType.ARRAY) {
                 return fail(n, "an ARRAY");
             }
-            begin(new Frame(FrameKind.ARRAY, type, stack.size()));
+            begin(new Frame(FrameKind.ARRAY, type, size));
             pushOp(OpKind.END);
             elements(n, TypeGraph.arrayElemType(type), n.count());
             return true;
@@ -732,7 +837,7 @@ public final class AutoDecode {
         if (contents == null) {
             return fail(n, "an OBJECT with a field named `contents`");
         }
-        Frame f = new Frame(FrameKind.CTOR, type, stack.size());
+        Frame f = new Frame(FrameKind.CTOR, type, size);
         f.tag = ctorTag;
         begin(f);
         pushOp(OpKind.END);

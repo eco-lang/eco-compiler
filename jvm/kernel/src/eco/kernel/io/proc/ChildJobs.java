@@ -1,5 +1,6 @@
 package eco.kernel.io.proc;
 
+import eco.kernel.platform.KSlot;
 import eco.kernel.elm.bytes.ElmBytes;
 import eco.kernel.io.Errno;
 import eco.kernel.io.Posix;
@@ -9,12 +10,12 @@ import eco.kernel.platform.Router;
 import eco.kernel.platform.Task;
 import eco.runtime.Closure;
 import eco.runtime.Empty;
+import eco.runtime.LongMap;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -64,7 +65,7 @@ public final class ChildJobs {
         Object onExit;
     }
 
-    private static final Map<Long, Job> jobs = new HashMap<>();
+    private static final LongMap<Job> jobs = new LongMap<>();
     private static long nextId = 1;
 
     static Job find(long id) {
@@ -435,7 +436,7 @@ public final class ChildJobs {
             r.resume(Task.succeed(Empty.INSTANCE));
         }
         if (j.onExit != null && j.router != null) {
-            j.router.sendToApp(Closure.apply1(j.onExit, Rt.tuple2(code, sig)));
+            j.router.sendToApp(new KSlot().set(Shapes.tuple2JJ(code, sig)).mapBy(j.onExit));
             EventLoop.drain();
         }
         if (j.hold != null) {

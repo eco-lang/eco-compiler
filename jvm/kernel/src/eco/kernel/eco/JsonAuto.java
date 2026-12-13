@@ -64,6 +64,6 @@ public final class JsonAuto {
 
     /** {@code Eco_Kernel_JsonAuto_decoder}: the decoder node {@code { type id }} that elm/json runs. */
     public static Object decoder(long id) {
-        return Shapes.custom(DEC_AUTO, Long.valueOf(id));
+        return Shapes.customJ(DEC_AUTO, id);
     }
 }

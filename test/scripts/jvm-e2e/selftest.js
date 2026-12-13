@@ -125,9 +125,21 @@ function processDirectiveCases() {
     eq('expandVars', D.expandVars('x${A}y$$z$', (n) => (n === 'A' ? '1' : undefined)), 'x1y$z$');
     throws('expandVars unknown', () => D.expandVars('${NOPE}', () => undefined), /not known/);
     eq('RLIMIT-FSIZE', p('-- RLIMIT-FSIZE: 4096\n').fsize, 4096);
-    eq('BOXES parsed and ignored', p('-- BOXES: 0\n-- CHECK: a\n').patterns.length, 1);
-    throws('BOXES malformed is still an error', () => p('-- BOXES: many\n'), /malformed -- BOXES:/);
-    eq('native-only directives ignored', p('-- XFAIL-NATIVE: x\n-- XFAIL-BOXES: y\n-- TEXT-MLIR: z\n' +
+    eq('BOXES parsed', p('-- BOXES: 0\n-- CHECK: a\n').boxes, 0);
+    eq('BOXES absent', p('-- CHECK: a\n').boxes, null);
+    eq('BOXES trimmed, first wins', p('-- BOXES:  12 \r\n-- BOXES: 3\n').boxes, 12);
+    throws('BOXES malformed is an error', () => p('-- BOXES: many\n'), /malformed -- BOXES:/);
+    throws('BOXES negative is an error', () => p('-- BOXES: -1\n'), /malformed -- BOXES:/);
+    eq('XFAIL-BOXES reason', p('-- BOXES: 0\n-- XFAIL-BOXES:  task payload \n').xfailBoxes, 'task payload');
+    eq('XFAIL-BOXES blank', p('-- BOXES: 0\n-- XFAIL-BOXES:\n').xfailBoxes, 'no reason given');
+    eq('XFAIL-BOXES absent', p('-- BOXES: 0\n').xfailBoxes, null);
+    throws('XFAIL-BOXES needs BOXES', () => p('-- XFAIL-BOXES: y\n'), /XFAIL-BOXES: without -- BOXES:/);
+    throws('BOXES test may not set ECO_BOX_CENSUS_OUT', () => p('-- BOXES: 0\n-- ENV: ECO_BOX_CENSUS_OUT=x\n'),
+        /may not set ECO_BOX_CENSUS_OUT in a -- BOXES: test/);
+    throws('BOXES test may not unset ECO_INLINE_ALLOC', () => p('-- BOXES: 0\n-- UNSETENV: ECO_INLINE_ALLOC\n'),
+        /may not name ECO_INLINE_ALLOC/);
+    eq('ECO_INLINE_ALLOC allowed without BOXES', p('-- ENV: ECO_INLINE_ALLOC=0\n').env, [['ECO_INLINE_ALLOC', '0']]);
+    eq('native-only directives ignored', p('-- XFAIL-NATIVE: x\n-- BOXES: 1\n-- XFAIL-BOXES: y\n-- TEXT-MLIR: z\n' +
         '-- SKIP-JS: j\n-- SKIP-AOT: a\n-- DIVERGENCE: d\n-- ELM: e\n-- CHECK-MLIR: eco.x\n-- CHECK: a\n').skip, null);
     eq('SKIP-JVM', p('-- SKIP-JVM: needs threads\n').skip, { cls: 'skip-jvm', reason: 'SKIP-JVM: needs threads' });
     throws('SKIP-JVM without reason', () => p('-- SKIP-JVM:  \n'), /SKIP-JVM: needs a reason/);
@@ -294,6 +306,7 @@ function dumpRecord(file, content) {
         const fsize = D.extractCount(content, '-- RLIMIT-FSIZE:');
         const delay = D.extractCount(content, '-- STDIN-DELAY-MS:');
         const boxes = D.extractCount(content, '-- BOXES:');
+        const xfb = D.extractReason(content, '-- XFAIL-BOXES:', 'no reason given');
         const env = D.extractEnv(content);
         const unset = D.extractUnsetenv(content);
         const dump = (tag, list) => {
@@ -310,6 +323,7 @@ function dumpRecord(file, content) {
         if (fsize !== null) out.push('FSIZE ' + fsize);
         if (delay !== null) out.push('DELAY ' + delay);
         if (boxes !== null) out.push('BOXES ' + boxes);
+        if (xfb !== null) out.push('XFB ' + esc(xfb));
         for (const [k, v] of env) out.push('ENV ' + esc(k) + '=' + esc(v));
         for (const n of unset) out.push('UNSET ' + esc(n));
         let self = '';
@@ -339,6 +353,21 @@ function parserComparison(opts, tests) {
         fs.renameSync(tmp, exe);
     }
     const files = tests.map((t) => path.join(opts.repoRoot, 'test', t.suite, 'src', t.name + '.elm')).filter((f) => fs.existsSync(f));
+    // Synthetic sources for directive forms no test uses today (the BOXES pair's edge cases).
+    const synth = path.join(opts.out, 'tools', 'checkpatterns-synthetic');
+    fs.mkdirSync(synth, { recursive: true });
+    const synthetic = {
+        'BoxesXfail.elm': '-- BOXES: 0\n-- XFAIL-BOXES:  a reason \t\r\n-- XFAIL-BOXES: second\n-- CHECK: x\n',
+        'BoxesXfailBlank.elm': '-- BOXES:  7\r\n-- XFAIL-BOXES:\t \n',
+        'BoxesXfailEmpty.elm': '-- BOXES: 1\n-- XFAIL-BOXES:\n',
+        'XfailOnly.elm': '-- XFAIL-BOXES: lone\n',
+        'XfailNotAtStart.elm': '-- BOXES: 2\n x -- XFAIL-BOXES: no\n',
+        'BoxesBad.elm': '-- BOXES: 1 2\n',
+    };
+    for (const [n, c] of Object.entries(synthetic)) {
+        fs.writeFileSync(path.join(synth, n), c, 'latin1');
+        files.push(path.join(synth, n));
+    }
     const cppOut = [];
     for (let i = 0; i < files.length; i += 200) {
         cppOut.push(execFileSync(exe, files.slice(i, i + 200), { maxBuffer: 1 << 30 }).toString('latin1'));
@@ -418,11 +447,61 @@ function corpusCensus(opts, tests) {
     return errors.length;
 }
 
+// The box census's reader and the BOXES verdict (boxes.js; ElmE2ETestBase.hpp applyBoxes).
+function boxCases(opts) {
+    const B = require('./boxes');
+    const H = 'site\tkind\tcause\tclass\tmethod\tline\ttarget\tcount\tallocating\tbytes\tallowed\n';
+    const c = B.parseCensus(H + '3\tInt\tKJ elm.Scheduler\teco.kernel.elm.Scheduler\tsucceed_Int\t25\tLong.valueOf\t11\t2\t32\t\n' +
+        '5\tChar\tE1 entry-result\teco.program.P0\tf~entry\t0\tRt.boxChar\t4\t0\t0\tE1 *\n' +
+        '7\tFloat\tD1 dbg\teco.program.P0\tg\t0\tRt.boxFloat\t1\t1\t16\t\n' +
+        '9\tevent\tClosure.apply1\teco.program.P0\tg\t0\tClosure.apply1\t100\t0\t0\t\n');
+    eq('census totals', [c.total, c.int, c.float, c.char, c.allocating, c.bytes, c.events.length], [16, 11, 1, 4, 3, 48, 1]);
+    // The bound counts the boxes outside the run-time allow-list (the census's `allowed` column): 12 here.
+    eq('census: outside the allow-list', c.outside, 12);
+    eq('census: not a census', B.parseCensus('x\ty\n'), null);
+    eq('census: empty census', B.parseCensus(H).total, 0);
+    eq('top site', B.topSites(c, 1), ['11 Int KJ elm.Scheduler @ eco.kernel.elm.Scheduler.succeed_Int:25 (Long.valueOf)']);
+    eq('no BOXES: no check', B.verdict(null, null, c, 'f').ok, true);
+    eq('within the limit', B.verdict(16, null, c, 'f'), { ok: true, error: '', note: '', total: 16 });
+    eq('within the limit by the allow-list', B.verdict(12, null, c, 'f'), { ok: true, error: '', note: '', total: 16 });
+    const over = B.verdict(11, null, c, 'f.tsv');
+    eq('over the limit', [over.ok, over.error.split('\n').slice(0, 2)],
+        [false, ['BOXES: 12 boxed outside the allow-list (16 in all: Int 11, Float 1, Char 4), at most 11 (-- BOXES:)', 'census: f.tsv']]);
+    check('over the limit names the top site', over.error.includes('top: 11 Int KJ elm.Scheduler @'));
+    eq('no census recorded', B.verdict(0, null, null, 'f'), { ok: false, error: 'BOXES: no census recorded', note: '', total: null });
+    eq('XFAIL-BOXES: a failure is expected', B.verdict(0, 'why', c, 'f'),
+        { ok: true, error: '', note: 'XFAIL: why -- BOXES: 12 boxed outside the allow-list (16 in all: Int 11, Float 1, Char 4), at most 0 (-- BOXES:)', total: 16 });
+    eq('XFAIL-BOXES: a pass is XPASS', B.verdict(100, 'why', c, 'f').error,
+        'XPASS: the test is within its -- BOXES: limit; remove its -- XFAIL-BOXES line');
+    eq('agent options', B.agentOpts('/a.jar', '/c.tsv', { forbid: '/l.md', stacks: 1 }),
+        ['-javaagent:/a.jar=census=/c.tsv,stacks=1,forbid,allow=/l.md']);
+    eq('agent options, allow-list only', B.agentOpts('/a.jar', '/c.tsv', { allow: '/l.md' }),
+        ['-javaagent:/a.jar=census=/c.tsv,allow=/l.md']);
+    throws('agent option with a comma', () => B.agentOpts('/a.jar', '/c,d.tsv'), /comma/);
+    eq('forbidden line', B.forbiddenLine('x\neco box census: forbidden box: Int box at A.b (c)\ny'), 'Int box at A.b (c)');
+    const R = require('../run-jvm-e2e');
+    const o = R.parseArgs(['--tier', 'e2e', '--box-census']);
+    eq('--box-census, whole tier e2e', o.boxCensusOut, path.join(o.out, 'box-census.tsv'));
+    const o2 = R.parseArgs(['--tier', 'stress', '--box-census']);
+    eq('--box-census, whole tier stress', o2.boxCensusOut, path.join(o2.out, 'box-census-stress.tsv'));
+    const o3 = R.parseArgs(['--suite', 'elm', '--box-census']);
+    eq('--box-census, a suite: in the run directory', o3.boxCensusOut, path.join(o3.runDir, 'box-census.tsv'));
+    eq('--box-forbid default allow-list', R.parseArgs(['--box-forbid']).boxForbid,
+        path.join(opts.repoRoot, 'design_docs', 'jvm-backend', 'box-allowlist.md'));
+    eq('enforced by default (sub-plan 09)', R.parseArgs([]).enforceBoxes, true);
+    eq('--no-enforce-boxes', R.parseArgs(['--no-enforce-boxes']).enforceBoxes, false);
+    eq('allow-list default', R.parseArgs([]).boxAllow, path.join(opts.repoRoot, 'design_docs', 'jvm-backend', 'box-allowlist.md'));
+    eq('--box-allow none', R.parseArgs(['--box-allow', 'none']).boxAllow, null);
+    eq('--enforce-boxes', R.parseArgs(['--enforce-boxes']).enforceBoxes, true);
+    eq('agent default', R.parseArgs([]).boxAgent, path.join(R.parseArgs([]).buildDir, 'jvm', 'eco-box-census.jar'));
+}
+
 function run(opts, tests) {
     console.log('run-jvm-e2e --self-test');
     parserCases();
     matcherCases();
     processDirectiveCases();
+    boxCases(opts);
     classifierCases();
     runnerCases(opts);
     console.log('Unit cases: ' + (count - failures) + ' of ' + count + ' passed');

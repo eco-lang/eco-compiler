@@ -32,7 +32,8 @@ import runtime.support.T;
  * is built twice, generic (GenericRecord/GenericCustom; tuples and list cells are always the fixed
  * families since sub-plan 08's flip) and specialised (registered classes and families), and the
  * printers (untyped and typed), equality (generic vs specialised in both directions too), ordering,
- * the value hash, getTag and the list operations must not tell them apart.
+ * the value hash, getTag and the list operations must not tell them apart. The fixed record and
+ * constructor classes of up to three slots (phase 4 G9) are checked by {@link #smallFamilies}.
  */
 public final class ShapeClassesTest {
     private ShapeClassesTest() {}
@@ -244,14 +245,16 @@ public final class ShapeClassesTest {
         t.ok("consChar class", Shapes.consChar('c', Empty.INSTANCE) instanceof ConsC);
         t.ok("cons of a String is ConsO", Shapes.cons("s", Empty.INSTANCE) instanceof ConsO);
         t.ok("unregistered record is generic", Shapes.record(i(1), i(2), f(3.5), "n") instanceof GenericRecord);
-        t.ok("unregistered custom is generic", Shapes.custom(0, i(5)) instanceof GenericCustom);
+        t.ok("unregistered small custom is the fixed class", Shapes.custom(0, i(5)) instanceof eco.runtime.shape.CustomJ);
+        t.ok("unregistered small record is the fixed class", Shapes.record(i(1), "x") instanceof eco.runtime.shape.RecordJO);
         t.eq("empty record is Empty", Empty.INSTANCE, Shapes.record());
 
         // The family members hold their slots typed.
         t.ok("ConsJ typed head", ((ConsJ) Families.cons(i(7), Empty.INSTANCE)).head == 7);
         t.ok("Tuple2JO typed a", ((Tuple2JO) Families.tuple2(i(7), "s")).a == 7);
-        Record gr = (Record) Shapes.record(i(1), "x");
-        t.ok("GenericRecord holds its fields", gr instanceof GenericRecord g0 && g0.fields.length == 2);
+        Record gr = (Record) Shapes.record(i(1), "x", "y", "z");
+        t.ok("GenericRecord holds its fields", gr instanceof GenericRecord g0 && g0.fields.length == 4);
+        t.ok("fixed RecordJO typed f0", ((eco.runtime.shape.RecordJO) Shapes.record(i(7), "x")).f0 == 7);
 
         // Registration.
         register("R:JJDO", RecordJ2DO.class);
@@ -308,7 +311,8 @@ public final class ShapeClassesTest {
         t.ok("1,100-slot record is generic", w instanceof GenericRecord && ((Record) w).getLong(1099) == 1099);
         Object wc = Shapes.custom(3, wide1100);
         t.ok("1,100-slot custom is generic", wc instanceof GenericCustom && ((Custom) wc).kind(5) == Shapes.KIND_INT);
-        t.ok("other layout falls back", Shapes.custom(4, i(1), i(2)) instanceof GenericCustom);
+        t.ok("other small layout is the fixed class", Shapes.custom(4, i(1), i(2)) instanceof eco.runtime.shape.CustomJ2);
+        t.ok("other wider layout falls back", Shapes.custom(4, i(1), i(2), i(3), i(4)) instanceof GenericCustom);
         t.ok("Bool slot is boxed", Shapes.record(i(1), Boolean.TRUE) instanceof RecordJO);
 
         // Accessor contract on typed vs generic instances.
@@ -428,7 +432,233 @@ public final class ShapeClassesTest {
 
         Shapes.clearRegistry();
         t.ok("after clearing the registry records are generic", Shapes.record(i(1), i(2), f(3.5), "n") instanceof GenericRecord);
+
+        smallFamilies(t);
         t.done();
+    }
+
+    // --- Fixed record and constructor classes of up to three slots (phase 4, G9) ------------------------
+
+    /** A sample value of slot letter {@code l}, the {@code v}-th of its kind. */
+    static Object sample(char l, int v) {
+        return switch (l) {
+            case 'J' -> i(v * 7L - 3);
+            case 'D' -> f(v == 2 ? Double.NaN : v * 1.5 - 0.5);
+            case 'C' -> c('a' + v);
+            default -> v == 0 ? Boolean.TRUE : v == 1 ? glist(i(v)) : "s" + v;
+        };
+    }
+
+    static String rle(String letters) {
+        StringBuilder sb = new StringBuilder();
+        for (int a = 0; a < letters.length();) {
+            int b = a;
+            while (b < letters.length() && letters.charAt(b) == letters.charAt(a)) {
+                b++;
+            }
+            sb.append(letters.charAt(a));
+            if (b - a >= 2) {
+                sb.append(b - a);
+            }
+            a = b;
+        }
+        return sb.toString();
+    }
+
+    static Class<?> slotType(char l) {
+        return switch (l) {
+            case 'J' -> long.class;
+            case 'D' -> double.class;
+            case 'C' -> int.class;
+            default -> Object.class;
+        };
+    }
+
+    /**
+     * Every record and constructor layout of 1 to 3 slots (84 + 84): the fixed class
+     * eco.runtime.shape.Record/Custom&lt;RLE&gt; has the generated-class member contract (shapes.md §5.2)
+     * and the factory builds it when no program class is registered; it behaves exactly like the generic
+     * class (printer, typed printer slot, equality both ways, ordering, hash, getTag, accessors,
+     * exceptions); a registered program class of the layout wins over it, for the varargs and for the
+     * typed factories, also when the registered handle is not a direct one; the typed tuple factories
+     * build what the varargs factory builds.
+     */
+    static void smallFamilies(T t) throws Throwable {
+        Shapes.clearRegistry();
+        String letters = "OJDC";
+        int layouts = 0;
+        for (boolean rec : new boolean[] {true, false}) {
+            for (int n = 1; n <= 3; n++) {
+                int count = 1 << (2 * n);
+                for (int code = 0; code < count; code++) {
+                    StringBuilder lb = new StringBuilder();
+                    for (int k = n - 1; k >= 0; k--) {
+                        lb.append(letters.charAt((code >> (2 * k)) & 3));
+                    }
+                    String l = lb.toString();
+                    smallLayout(t, rec, l);
+                    layouts++;
+                }
+            }
+        }
+        t.eq("fixed layouts checked", 168, layouts);
+
+        // State 1 (a program compiled before the fixed classes registers its own small classes): the
+        // registered class wins for the varargs and the typed factories.
+        register("C:J", CustomJ.class);
+        register("R:JO", RecordJO.class);
+        register("C:O", CustomO.class);
+        t.ok("registered C:J wins (varargs)", Shapes.custom(0, i(5)) instanceof CustomJ);
+        t.ok("registered C:J wins (customJ)", Shapes.customJ(0, 5) instanceof CustomJ cj && cj.f0 == 5 && cj.tag == 0);
+        t.ok("registered C:J wins (customOfSlot)", Shapes.customOfSlot(3, Shapes.tuple2JJ(1, 9), 1) instanceof CustomJ cj2
+                && cj2.f0 == 9 && cj2.tag == 3);
+        t.ok("registered R:JO wins (recordJO)", Shapes.recordJO(4, "x") instanceof RecordJO rj && rj.f0 == 4 && rj.f1.equals("x"));
+        t.ok("registered R:JO wins (varargs)", Shapes.record(i(4), "x") instanceof RecordJO);
+        t.ok("unregistered C:D is still fixed", Shapes.customD(0, 2.5) instanceof eco.runtime.shape.CustomD);
+        t.ok("unregistered R:JJ is still fixed", Shapes.recordJJ(1, 2) instanceof eco.runtime.shape.RecordJ2);
+        t.ok("unregistered C:OJ is still fixed", Shapes.custom(1, "e", i(2)) instanceof eco.runtime.shape.CustomOJ);
+        t.ok("registered and fixed instances are equal", Structural.equal(Shapes.customJ(0, 5), new eco.runtime.shape.CustomJ(0, 5))
+                && ValueHash.hash(Shapes.customJ(0, 5)) == ValueHash.hash(new eco.runtime.shape.CustomJ(0, 5)));
+        // A registration through a handle that is not a direct method handle: the typed factory boxes
+        // through create, and still builds the registered class.
+        MethodHandle direct = MethodHandles.publicLookup().findStatic(CustomJ.class, "create",
+                MethodType.methodType(Object.class, int.class, Object[].class));
+        Shapes.register("C:J", MethodHandles.filterReturnValue(direct, MethodHandles.identity(Object.class)));
+        t.ok("indirect registration: customJ", Shapes.customJ(2, -7) instanceof CustomJ cj3 && cj3.f0 == -7 && cj3.tag == 2);
+        // Wider typed factories use the registered class's typed constructor, else the runtime's fixed class
+        // of that kernel layout (gen_shapes.py KERNEL_LAYOUTS), which behaves as the generic class.
+        Object[][] kernelLayouts = {
+            {Shapes.recordJJOO(1, 2, "m", Empty.INSTANCE), grec(i(1), i(2), "m", Empty.INSTANCE), "eco.runtime.shape.RecordJ2O2"},
+            {Shapes.recordJOOO(200, "h", "t", "u"), grec(i(200), "h", "t", "u"), "eco.runtime.shape.RecordJO3"},
+            {Shapes.customJJOO(0, 1, 2, "m", Empty.INSTANCE), gctor(0, i(1), i(2), "m", Empty.INSTANCE), "eco.runtime.shape.CustomJ2O2"},
+        };
+        for (Object[] kl : kernelLayouts) {
+            Shape fx = (Shape) kl[0];
+            Shape gn = (Shape) kl[1];
+            boolean same = fx.getClass().getName().equals(kl[2]) && Shapes.layoutKeyOf(fx).equals(Shapes.layoutKeyOf(gn))
+                    && Structural.equal(fx, gn) && Structural.equal(gn, fx) && ValueHash.hash(fx) == ValueHash.hash(gn)
+                    && Printer.toStringUntyped(fx).equals(Printer.toStringUntyped(gn)) && fx.getLong(0) == gn.getLong(0);
+            t.ok("kernel layout " + kl[2] + " unregistered is the fixed class, as the generic one", same);
+            t.throwsA(kl[2] + " getDouble", ClassCastException.class, () -> fx.getDouble(0));
+            t.throwsA(kl[2] + " get out of range", IndexOutOfBoundsException.class, () -> fx.get(4));
+        }
+        register("R:JJDO", RecordJ2DO.class);
+        Shapes.clearRegistry();
+        t.ok("after clearing, customJ is fixed again", Shapes.customJ(0, 5) instanceof eco.runtime.shape.CustomJ);
+
+        // Typed tuple factories.
+        Object[][] tuples = {
+            {Shapes.tuple2JJ(1, -2), Families.tuple2(i(1), i(-2))},
+            {Shapes.tuple2JD(1, 2.5), Families.tuple2(i(1), f(2.5))},
+            {Shapes.tuple2JO(1, "x"), Families.tuple2(i(1), "x")},
+            {Shapes.tuple2OJ("x", 3), Families.tuple2("x", i(3))},
+            {Shapes.tuple2OD("x", -0.0), Families.tuple2("x", f(-0.0))},
+            {Shapes.tuple2CO(0x1F600, "r"), Families.tuple2(c(0x1F600), "r")},
+            {Shapes.tuple3JJJ(1, 2, 3), Families.tuple3(i(1), i(2), i(3))},
+        };
+        for (Object[] p : tuples) {
+            t.ok("typed tuple " + Printer.toStringUntyped(p[1]), p[0].getClass() == p[1].getClass()
+                    && Structural.equal(p[0], p[1]) && Printer.toStringUntyped(p[0]).equals(Printer.toStringUntyped(p[1])));
+        }
+    }
+
+    static void smallLayout(T t, boolean rec, String l) throws Throwable {
+        int n = l.length();
+        String key = (rec ? "R:" : "C:") + l;
+        String name = "eco.runtime.shape." + (rec ? "Record" : "Custom") + rle(l);
+        Class<?> cls = Class.forName(name);
+        // The member contract of a generated class (shapes.md §5.2).
+        boolean contract = java.lang.reflect.Modifier.isFinal(cls.getModifiers())
+                && java.lang.reflect.Modifier.isPublic(cls.getModifiers())
+                && cls.getSuperclass() == (rec ? Record.class : Custom.class);
+        Class<?>[] params = new Class<?>[n + (rec ? 0 : 1)];
+        if (!rec) {
+            params[0] = int.class;
+        }
+        for (int k = 0; k < n; k++) {
+            java.lang.reflect.Field fld = cls.getField("f" + k);
+            contract &= fld.getType() == slotType(l.charAt(k))
+                    && java.lang.reflect.Modifier.isFinal(fld.getModifiers());
+            params[k + (rec ? 0 : 1)] = slotType(l.charAt(k));
+        }
+        contract &= cls.getFields().length == n + (rec ? 0 : 1); // a constructor also has the base's tag
+        contract &= java.lang.reflect.Modifier.isPublic(cls.getConstructor(params).getModifiers());
+        java.lang.reflect.Method create = rec ? cls.getMethod("create", Object[].class)
+                : cls.getMethod("create", int.class, Object[].class);
+        contract &= java.lang.reflect.Modifier.isStatic(create.getModifiers()) && create.getReturnType() == Object.class;
+        t.ok(key + ": the generated-class member contract", contract);
+
+        for (int v = 0; v < 3; v++) {
+            // Fresh boxes for every copy: identity decides NaN equality, so no two copies share one.
+            int tag = 5 + v;
+            int vv = v;
+            Shape fixed = (Shape) (rec ? Shapes.record(fresh(l, vv)) : Shapes.custom(tag, fresh(l, vv)));
+            Shape fixed2 = (Shape) (rec ? Shapes.record(fresh(l, vv)) : Shapes.custom(tag, fresh(l, vv)));
+            Shape generic = (Shape) grecOrCtor(rec, tag, fresh(l, v));
+            Shape created = (Shape) (rec ? create.invoke(null, (Object) fresh(l, v))
+                    : create.invoke(null, tag, fresh(l, v)));
+            Object otherFixed = rec ? Shapes.record(fresh(l, (v + 1) % 3)) : Shapes.custom(tag, fresh(l, (v + 1) % 3));
+            Object otherGeneric = grecOrCtor(rec, tag, fresh(l, (v + 1) % 3));
+            Object[] boxed = fresh(l, v);
+            String w = key + " #" + v;
+            boolean ok = fixed.getClass() == cls && created.getClass() == cls
+                    && Shapes.layoutKeyOf(fixed).equals(key) && fixed.arity() == n;
+            for (int k = 0; k < n; k++) {
+                char x = l.charAt(k);
+                ok &= fixed.kind(k) == generic.kind(k) && Structural.equal(fixed.get(k), generic.get(k)) == (x != 'D' || vv != 2)
+                        && Printer.toStringUntyped(fixed.get(k)).equals(Printer.toStringUntyped(created.get(k)));
+                ok &= x != 'J' || fixed.getLong(k) == generic.getLong(k);
+                ok &= x != 'D' || Double.compare(fixed.getDouble(k), generic.getDouble(k)) == 0;
+                ok &= x != 'C' || fixed.getChar(k) == generic.getChar(k);
+                final int kk = k;
+                if (x != 'J') {
+                    t.throwsA(w + " getLong(" + k + ")", ClassCastException.class, () -> fixed.getLong(kk));
+                }
+                if (x != 'D') {
+                    t.throwsA(w + " getDouble(" + k + ")", ClassCastException.class, () -> fixed.getDouble(kk));
+                }
+                if (x != 'C') {
+                    t.throwsA(w + " getChar(" + k + ")", ClassCastException.class, () -> fixed.getChar(kk));
+                }
+            }
+            t.ok(w + ": accessors as the generic class", ok);
+            t.throwsA(w + " get out of range", IndexOutOfBoundsException.class, () -> fixed.get(n));
+            t.throwsA(w + " kind out of range", IndexOutOfBoundsException.class, () -> fixed.kind(-1));
+            t.throwsA(w + " getLong out of range", IndexOutOfBoundsException.class, () -> fixed.getLong(n + 1));
+            t.throwsA(w + " getDouble out of range", IndexOutOfBoundsException.class, () -> fixed.getDouble(n));
+            t.throwsA(w + " getChar out of range", IndexOutOfBoundsException.class, () -> fixed.getChar(-2));
+            t.eq(w + ": print", Printer.toStringUntyped(generic), Printer.toStringUntyped(fixed));
+            t.eq(w + ": hash", ValueHash.hash(generic), ValueHash.hash(fixed));
+            t.eq(w + ": getTag", Rt.getTag(generic), Rt.getTag(fixed));
+            boolean self = Structural.equal(generic, grecOrCtor(rec, tag, boxed));
+            t.ok(w + ": equality", Structural.equal(fixed, fixed2) == self && Structural.equal(fixed, generic) == self
+                    && Structural.equal(generic, fixed) == self);
+            t.ok(w + ": inequality and order", Structural.equal(fixed, otherFixed) == Structural.equal(generic, otherGeneric)
+                    && Structural.equal(fixed, otherGeneric) == Structural.equal(generic, otherGeneric)
+                    && Integer.signum(Structural.cmp(fixed, otherFixed)) == Integer.signum(Structural.cmp(generic, otherGeneric))
+                    && Integer.signum(Structural.cmp(otherGeneric, fixed)) == Integer.signum(Structural.cmp(otherGeneric, generic)));
+            if (!rec) {
+                // The typed slot copy builds the class of the slot's kind.
+                for (int k = 0; k < n; k++) {
+                    Custom one = Shapes.customOfSlot(1, fixed, k);
+                    t.ok(w + ": customOfSlot " + k, Shapes.layoutKeyOf(one).equals("C:" + l.charAt(k))
+                            && Printer.toStringUntyped(one.get(0)).equals(Printer.toStringUntyped(fixed.get(k))) && one.tag == 1);
+                }
+            }
+        }
+    }
+
+    static Object grecOrCtor(boolean rec, int tag, Object[] boxed) {
+        return rec ? grec(boxed) : gctor(tag, boxed);
+    }
+
+    /** New boxed sample slots of layout {@code l}, the {@code v}-th of each kind. */
+    static Object[] fresh(String l, int v) {
+        Object[] out = new Object[l.length()];
+        for (int k = 0; k < out.length; k++) {
+            out[k] = sample(l.charAt(k), v);
+        }
+        return out;
     }
 
     /** PrinterTest's hand-written type table (runtime.PrinterTest.HAND, package-private). */

@@ -34,6 +34,8 @@ namespace eco::jvm::shapes {
 
 // Shapes.MAX_TYPED_ARITY: a record or constructor layout of more slots is wide.
 constexpr size_t MaxTypedArity = 125;
+// Shapes.SMALL_SLOTS: layouts of 1..3 slots are runtime classes in eco/runtime/shape (G9).
+constexpr size_t SmallFixedSlots = 3;
 
 constexpr const char *ShapesC = "eco/runtime/Shapes";
 
@@ -46,7 +48,8 @@ const char *descOf(char letter);
 // The SSA kind a slot letter is read as.
 SsaKind kindOfLetter(char letter);
 
-// "eco/program/shapes/Record<RLE>" (`record`) or ".../Custom<RLE>".
+// "eco/program/shapes/Record<RLE>" (`record`) or ".../Custom<RLE>"; for a layout of at most
+// SmallFixedSlots slots the runtime's fixed class "eco/runtime/shape/Record<RLE>" / "Custom<RLE>".
 std::string shapeClass(bool record, const std::string &letters);
 // The key "R:<letters>" or "C:<letters>".
 std::string layoutKey(bool record, const std::string &letters);
@@ -60,7 +63,8 @@ std::string operandLetters(mlir::Operation *op);
 // The letters of a projection's `layout` attribute, or "" when it has none.
 std::string layoutLetters(mlir::Operation *op);
 
-// Every narrow record and constructor layout of the module, as keys, sorted.
+// Every narrow record and constructor layout of the module with more than SmallFixedSlots slots
+// (the smaller ones are runtime classes), as keys, sorted.
 std::vector<std::string> collectLayoutKeys(mlir::ModuleOp module);
 
 // Emits the class of `key` (shapes.md §5.2). Returns "" or an error.

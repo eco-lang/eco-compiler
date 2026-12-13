@@ -4,12 +4,13 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
+import eco.runtime.JsArrays;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
+import eco.runtime.Shape;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
 import eco.runtime.TypeTable;
-import java.lang.reflect.Field;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -19,10 +20,10 @@ import java.util.List;
  * {@code child}, {@code childName} and the List, Array and Dict cursors (:84-517) onto the JVM's value model
  * (D4).
  *
- * <p>A native slot is a word, its slot kind (0 boxed, 1 Int, 2 Float, 3 Char) and its type. On the JVM every
- * field is boxed, and a {@code Long}, {@code Double} or {@link ElmChar} stands for a raw slot of kind 1, 2 or
- * 3 (as {@code eco.runtime.Printer} reads it), so a {@link Slot} is just the value and its type; its kind is
- * {@link #kindOf}. The forms the JVM profile never builds (an erased Wrapper, a Nullable type, a Tagged union:
+ * <p>A native slot is a word, its slot kind (0 boxed, 1 Int, 2 Float, 3 Char) and its type; a {@link Slot} is
+ * the same: a raw Int, Float or Char is held in its bits with its kind, read from a shape slot, list head or
+ * array element by its kind (no box), and a {@code Long}, {@code Double} or {@link ElmChar} handed in boxed
+ * (D4) is taken raw. The forms the JVM profile never builds (an erased Wrapper, a Nullable type, a Tagged union:
  * test/jvm/eco-jvm-profile.json) read as {@link Form#INVALID}, except a Wrapper, which is read as natively.
  *
  * <p>Cursors are replaced by methods that collect a container's elements into a list, in the cursors' order;
@@ -31,8 +32,100 @@ import java.util.List;
 public final class Walker {
     private Walker() {}
 
-    /** A value and its type ({@code tg::Slot}). */
-    public record Slot(Object value, int type) {}
+    /**
+     * A value in its slot kind and its type ({@code tg::Slot}): {@link #kind} 0 with {@link #ref}, or 1, 2, 3
+     * with {@link #bits} (the Int, the Float's raw bits, the code point). Immutable.
+     */
+    public static final class Slot {
+        private final Object ref;
+        private final int type;
+        private final int kind;
+        private final long bits;
+
+        private Slot(Object ref, int type, int kind, long bits) {
+            this.ref = ref;
+            this.type = type;
+            this.kind = kind;
+            this.bits = bits;
+        }
+
+        /** A value and its type; a Long, Double or ElmChar is taken as the raw slot it stands for. */
+        public Slot(Object value, int type) {
+            this.type = type;
+            int k = kindOf(value);
+            this.kind = k;
+            this.ref = k == 0 ? value : null;
+            this.bits = switch (k) {
+                case 1 -> (Long) value;
+                case 2 -> Double.doubleToRawLongBits((Double) value);
+                case 3 -> ((ElmChar) value).code;
+                default -> 0L;
+            };
+        }
+
+        /** A raw slot of kind {@code kind} (1, 2, 3). */
+        public static Slot raw(int kind, long bits, int type) {
+            return new Slot(null, type, kind, bits);
+        }
+
+        /** Slot {@code i} of a shape, read in its kind. */
+        public static Slot of(Shape s, int i, int type) {
+            return switch (s.kind(i)) {
+                case 1 -> raw(1, s.getLong(i), type);
+                case 2 -> raw(2, Double.doubleToRawLongBits(s.getDouble(i)), type);
+                case 3 -> raw(3, s.getChar(i), type);
+                default -> new Slot(s.get(i), type, 0, 0L);
+            };
+        }
+
+        /** The head of a list cell, read in its kind. */
+        public static Slot head(Cons c, int type) {
+            return switch (c.headKind()) {
+                case 1 -> raw(1, c.headLong(), type);
+                case 2 -> raw(2, Double.doubleToRawLongBits(c.headDouble()), type);
+                case 3 -> raw(3, c.headChar(), type);
+                default -> new Slot(c.head(), type, 0, 0L);
+            };
+        }
+
+        /** This value at another type. */
+        public Slot at(int newType) {
+            return new Slot(ref, newType, kind, bits);
+        }
+
+        public int type() {
+            return type;
+        }
+
+        /** The slot kind: 0 boxed, 1 Int, 2 Float, 3 Char. */
+        public int kind() {
+            return kind;
+        }
+
+        /** The raw value when {@link #kind} is primitive. */
+        public long bits() {
+            return bits;
+        }
+
+        /** The value when {@link #kind} is 0, else null. */
+        public Object ref() {
+            return ref;
+        }
+
+        /**
+         * The value, boxed when primitive: only for a consumer whose contract is an {@code Object} (a
+         * {@code Json} view payload, the boxed {@code unsafeValue} root); the walkers never call it on a
+         * primitive.
+         */
+        public Object value() {
+            return switch (kind) {
+                case 1 -> Long.valueOf(bits);
+                case 2 -> Double.valueOf(Double.longBitsToDouble(bits));
+                case 3 -> ElmChar.of((int) bits);
+                default -> ref;
+            };
+        }
+    }
 
     /** {@code tg::Form}. */
     public enum Form { PRIM, LIST, TUPLE, RECORD, CTOR, DICT, SET, ARRAY, OPAQUE, FUNCTION, VAR, INVALID }
@@ -78,35 +171,10 @@ public final class Walker {
         return v == Empty.INSTANCE || v instanceof NullCons || v instanceof Boolean;
     }
 
-    // --- eco/system's Hash.Hashed (HEAP_089), read as its value -------------------------------------------
+    // --- eco/system's Hash.Hashed (HEAP_089), read as its value (a slot in its kind) ---------------------
 
-    private static final Class<?> HASHED_CLASS;
-    private static final Field HASHED_VALUE;
-
-    static {
-        Class<?> c = null;
-        Field f = null;
-        try {
-            c = Class.forName("eco.kernel.eco.Hashed", false, Walker.class.getClassLoader());
-            f = c.getField("value");
-        } catch (ReflectiveOperationException | LinkageError e) {
-            c = null;
-            f = null;
-        }
-        HASHED_CLASS = c;
-        HASHED_VALUE = f;
-    }
-
-    private static boolean isHashed(Object v) {
-        return HASHED_CLASS != null && HASHED_CLASS.isInstance(v);
-    }
-
-    private static Object hashedValue(Object v) {
-        try {
-            return HASHED_VALUE.get(v);
-        } catch (IllegalAccessException e) {
-            throw new IllegalStateException(e);
-        }
+    private static Slot hashedSlot(eco.kernel.eco.Hashed h, int type) {
+        return h.kind == 0 ? new Slot(h.ref, type, 0, 0L) : Slot.raw(h.kind, h.bits, type);
     }
 
     // --- view (TypeGraph.cpp:262-412) ---------------------------------------------------------------------
@@ -123,7 +191,7 @@ public final class Walker {
     private static View viewCustom(Slot s, int b) {
         View v = new View();
         v.slot = s;
-        Object x = s.value();
+        Object x = s.ref();
         int type = s.type();
         switch (b) {
             case TypeTable.BUILTIN_DICT -> {
@@ -137,7 +205,7 @@ public final class Walker {
                 Custom c = x instanceof Custom cc ? cc : null;
                 int ci = c != null ? TypeGraph.findCtor(type, c.tag()) : -1;
                 if (ci < 0 || TypeGraph.ctorFieldCount(ci) != 1 || c.arity() != 1
-                        || kindOf(c.get(0)) != 0) {
+                        || c.kind(0) != 0) {
                     return v;
                 }
                 v.form = Form.SET;
@@ -206,7 +274,7 @@ public final class Walker {
                 return v;
             }
             TypeTable t = TypeGraph.table();
-            Object x = s.value();
+            Object x = s.ref();
             switch (t.kind(type)) {
                 case TypeTable.KIND_PRIMITIVE -> {
                     v.form = Form.PRIM;
@@ -256,14 +324,14 @@ public final class Walker {
                         v.form = Form.OPAQUE;
                         return v;
                     }
-                    if (isHashed(x)) {
+                    if (x instanceof eco.kernel.eco.Hashed h) {
                         // eco/system's Hash.Hashed (HEAP_089) is read as its value.
                         int hc = t.ctorCount(type) == 1 ? TypeGraph.ctorAt(type, 0) : -1;
                         if (hc < 0 || TypeGraph.ctorFieldCount(hc) != 1) {
                             v.form = Form.OPAQUE;
                             return v;
                         }
-                        s = new Slot(hashedValue(x), TypeGraph.ctorFieldType(hc, 0));
+                        s = hashedSlot(h, TypeGraph.ctorFieldType(hc, 0));
                         v.slot = s;
                         continue;
                     }
@@ -284,7 +352,7 @@ public final class Walker {
                     v.form = Form.CTOR;
                     v.ctorName = TypeGraph.ctorName(c);
                     v.count = 1;
-                    v.inner = new Slot(x, TypeGraph.ctorFieldType(c, 0));
+                    v.inner = s.at(TypeGraph.ctorFieldType(c, 0));
                     return v;
                 }
                 default -> {
@@ -307,24 +375,17 @@ public final class Walker {
         switch (v.form) {
             case TUPLE -> {
                 int ff = t.tupleFirstField(v.slot.type());
-                Object x;
-                if (v.obj instanceof Tuple2 t2) {
-                    x = i == 0 ? t2.get(0) : t2.get(1);
-                } else {
-                    Tuple3 t3 = (Tuple3) v.obj;
-                    x = i == 0 ? t3.get(0) : (i == 1 ? t3.get(1) : t3.get(2));
-                }
-                return new Slot(x, TypeGraph.fieldType(ff + i));
+                return Slot.of((Shape) v.obj, i, TypeGraph.fieldType(ff + i));
             }
             case RECORD -> {
                 Record r = (Record) v.obj;
                 int slot = t.recordSlotInNameOrder(v.slot.type(), i);
                 int ff = t.recordFirstField(v.slot.type());
-                return new Slot(r.get(slot), TypeGraph.fieldType(ff + slot));
+                return Slot.of(r, slot, TypeGraph.fieldType(ff + slot));
             }
             case CTOR -> {
                 Custom c = (Custom) v.obj;
-                return new Slot(c.get(i), TypeGraph.ctorFieldType(v.ctor, i));
+                return Slot.of(c, i, TypeGraph.ctorFieldType(v.ctor, i));
             }
             default -> {
                 return new Slot(null, TypeGraph.NO_TYPE);
@@ -347,10 +408,36 @@ public final class Walker {
     /** The elements of a LIST view, in order ({@code tg::ListCursor}). */
     public static List<Slot> listElements(View v) {
         List<Slot> out = new ArrayList<>();
-        for (Object p = v.slot.value(); p instanceof Cons c; p = c.tail()) {
-            out.add(new Slot(c.head(), v.elemType));
+        for (Object p = v.slot.ref(); p instanceof Cons c; p = c.tail()) {
+            out.add(Slot.head(c, v.elemType));
         }
         return out;
+    }
+
+    /** Appends a Slot per element of the JsArray {@code leaf}, in the array's kind. */
+    private static void leafElements(Object leaf, int elemType, List<Slot> out) {
+        switch (JsArrays.kind(leaf)) {
+            case 1 -> {
+                for (long x : JsArrays.longs(leaf)) {
+                    out.add(Slot.raw(1, x, elemType));
+                }
+            }
+            case 2 -> {
+                for (double x : JsArrays.doubles(leaf)) {
+                    out.add(Slot.raw(2, Double.doubleToRawLongBits(x), elemType));
+                }
+            }
+            case 3 -> {
+                for (int x : JsArrays.chars(leaf)) {
+                    out.add(Slot.raw(3, x, elemType));
+                }
+            }
+            default -> {
+                for (Object x : JsArrays.objects(leaf)) {
+                    out.add(new Slot(x, elemType));
+                }
+            }
+        }
     }
 
     /**
@@ -362,12 +449,12 @@ public final class Walker {
         if (!(v.container instanceof Custom c) || c.arity() != 4) {
             return out;
         }
-        Object[] tail = c.get(3) instanceof Object[] ta ? ta : null;
+        Object tail = JsArrays.isArray(c.get(3)) ? c.get(3) : null;
         ArrayDeque<Object[]> arrays = new ArrayDeque<>();
-        ArrayDeque<int[]> index = new ArrayDeque<>(); // {position, leaf ? 1 : 0}
-        if (c.get(2) instanceof Object[] tree) {
-            arrays.push(tree);
-            index.push(new int[] {0, 0});
+        ArrayDeque<int[]> index = new ArrayDeque<>(); // {position}
+        if (JsArrays.isArray(c.get(2)) && JsArrays.kind(c.get(2)) == 0) {
+            arrays.push(JsArrays.objects(c.get(2)));
+            index.push(new int[] {0});
         }
         while (!arrays.isEmpty()) {
             Object[] arr = arrays.peek();
@@ -378,19 +465,18 @@ public final class Walker {
                 continue;
             }
             Object x = arr[at[0]++];
-            if (at[1] == 1) {
-                out.add(new Slot(x, v.elemType));
-                continue;
-            }
-            if (x instanceof Custom node && node.arity() == 1 && node.get(0) instanceof Object[] sub) {
-                arrays.push(sub);
-                index.push(new int[] {0, node.tag() != 0 ? 1 : 0});
+            if (x instanceof Custom node && node.arity() == 1 && JsArrays.isArray(node.get(0))) {
+                Object sub = node.get(0);
+                if (node.tag() != 0) {
+                    leafElements(sub, v.elemType, out); // a Leaf: its elements, in the leaf's kind
+                } else if (JsArrays.kind(sub) == 0) {
+                    arrays.push(JsArrays.objects(sub));
+                    index.push(new int[] {0});
+                }
             }
         }
         if (tail != null) {
-            for (Object x : tail) {
-                out.add(new Slot(x, v.elemType));
-            }
+            leafElements(tail, v.elemType, out);
         }
         return out;
     }
@@ -405,9 +491,9 @@ public final class Walker {
         pushLeft(stack, v.container);
         while (!stack.isEmpty()) {
             Custom c = stack.pop();
-            out.add(new Slot(c.get(1), v.keyType));
+            out.add(Slot.of(c, 1, v.keyType));
             if (withValues) {
-                out.add(new Slot(c.get(2), v.valueType));
+                out.add(Slot.of(c, 2, v.valueType));
             }
             pushLeft(stack, c.get(4));
         }
