@@ -4,7 +4,7 @@ package eco.runtime.shape;
 import eco.runtime.Custom;
 
 /** A constructor of slot kinds (boxed, Float, Int): fixed class of layout C:ODJ. */
-public final class CustomODJ extends Custom {
+public class CustomODJ extends Custom {
     /** Field 0, a boxed value. */
     public final Object f0;
     /** Field 1, a Float. */

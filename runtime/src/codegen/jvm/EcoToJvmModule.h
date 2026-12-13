@@ -45,6 +45,9 @@ namespace eco::jvm {
 struct ConvertOptions {
     std::string main_class = "eco/program/Main"; // Internal name of the class with main(String[]).
     PartitionOptions partition;                  // Class partitioning (package, budgets).
+    // H6: every non-empty String literal is a static field of its class holding an EStr, set once in
+    // the class initialiser (EStrs.lit). The literal initialiser code (bytes) above which it moves into $lits<j> helpers of at most this.
+    size_t literal_split_bytes = 60000;
 };
 
 /**

@@ -61,7 +61,7 @@ public final class WalkHoldersTest {
             t.eq("Hashed Char print " + c, Rt.str(Rt.debugToStringUntyped(ElmChar.of(c))), raw.debugRender());
         }
         t.ok("Hashed of different values differ", !Structural.equal(FNV.hashed_Int(1), FNV.hashed_Int(2)));
-        t.ok("Hashed of a String is boxed", ((Hashed) FNV.hashed("s")).kind == Shapes.KIND_BOXED);
+        t.ok("Hashed of a String is boxed", ((Hashed) FNV.hashed(KT.s("s"))).kind == Shapes.KIND_BOXED);
 
         // Dynamic payloads: raw slot kinds, the same object as the boxed make.
         for (long v : ints) {

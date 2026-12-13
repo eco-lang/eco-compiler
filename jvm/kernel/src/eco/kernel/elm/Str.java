@@ -1,7 +1,9 @@
 package eco.kernel.elm;
 
 import eco.runtime.Cons;
+import eco.runtime.EStrs;
 import eco.runtime.Empty;
+
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
 
@@ -30,7 +32,7 @@ public final class Str {
 
     /** The String value of the text in {@code sb}: Empty when it is empty. */
     public static Object out(StringBuilder sb) {
-        return sb.length() == 0 ? Empty.INSTANCE : sb.toString();
+        return EStrs.fromJava(sb.toString());
     }
 
     /**
@@ -52,9 +54,7 @@ public final class Str {
 
     /** The one-Char String of {@code cp} ({@code String.fromChar}, {@code StringOps::fromChar}). */
     public static Object fromChar(int cp) {
-        StringBuilder sb = new StringBuilder(2);
-        appendChar(sb, cp);
-        return sb.toString();
+        return EStrs.fromCodePoint(cp); // the same U+FFFD rule as appendChar
     }
 
     /** {@code Char.toUpper}: the simple uppercase mapping of {@code cp} ({@code CaseMap::upper}). */

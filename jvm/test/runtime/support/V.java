@@ -35,10 +35,11 @@ public final class V {
         return Boolean.valueOf(v);
     }
 
-    /** A String value: Empty for "". */
+    /** A String value ({@code EStrs.fromJava}): Empty for "", else an EStr. */
     public static Object s(String v) {
-        return v.isEmpty() ? Empty.INSTANCE : v;
+        return eco.runtime.EStrs.fromJava(v);
     }
+
 
     public static Object list(Object... xs) {
         Object l = Empty.INSTANCE;

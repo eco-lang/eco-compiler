@@ -43,6 +43,11 @@ import kernel.support.KT;
  * replace, iteration order included.
  */
 public final class KernelShapesTest {
+    /** A test input: the Elm String value of Java text (EStrs.fromJava; Empty for ""). */
+    private static Object es(String s) {
+        return eco.runtime.EStrs.fromJava(s);
+    }
+
     private KernelShapesTest() {}
 
     static KT t;
@@ -106,7 +111,7 @@ public final class KernelShapesTest {
     // --- Json --------------------------------------------------------------------------------------------
 
     static Object parse(String text) {
-        return JsonParser.parse(text).value();
+        return JsonParser.parse(es(text)).value();
     }
 
     static void json() {

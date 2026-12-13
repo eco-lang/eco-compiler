@@ -40,10 +40,18 @@ public final class KT {
     /** Checks {@code Objects.equals(want, got)}. */
     public void eq(String what, Object want, Object got) {
         checks++;
-        if (!Objects.equals(want, got)) {
+        if (!Objects.equals(text(want), text(got))) {
             failures++;
             System.out.println("FAIL " + what + "\n  want: " + want + "\n  got:  " + got);
         }
+    }
+
+    /**
+     * An EStr/ERope String as its Java text, anything else as itself: checks and renderings see a
+     * String value the same in either representation (phase 5, sub-plan 02).
+     */
+    static Object text(Object o) {
+        return o instanceof eco.runtime.EStr || o instanceof eco.runtime.ERope ? eco.runtime.EStrs.toJava(o) : o;
     }
 
     /** Checks that {@code got} is the same reference as {@code want}. */
@@ -163,7 +171,8 @@ public final class KT {
         return sb.toString();
     }
 
-    private static void show(Object v, StringBuilder sb) {
+    private static void show(Object o, StringBuilder sb) {
+        Object v = text(o);
         if (v == Empty.INSTANCE) {
             sb.append("<>");
         } else if (v == Rt.LT) {

@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "EcoToJvmClosures.h"
+#include "EcoToJvmFunction.h"
 
 #include "mlir/IR/BuiltinAttributes.h"
 
@@ -170,10 +171,16 @@ std::string siteSignature(mlir::Operation *op) {
     return signatureOf(params, r);
 }
 
-// Kernel operands of a list template op (after the callback, before the captures).
+// Kernel operands of a list or array template op (after the callback, before the captures).
 size_t templateKernelOperands(llvm::StringRef n) {
     if (n == "eco.list.foldl" || n == "eco.list.foldr") {
         return 2;
+    }
+    if (n.starts_with("eco.array.")) {
+        return arrayDirectShape(n).first;
+    }
+    if (stringDirectShape(n).first != 0) {
+        return stringDirectShape(n).first;
     }
     if (n == "eco.list.map2" || n == "eco.list.map3" || n == "eco.list.map4" || n == "eco.list.map5") {
         return static_cast<size_t>(n.back() - '0');
@@ -977,7 +984,8 @@ ProjectPlan ClosurePlan::planProject(mlir::Operation *op) const {
     size_t c = 0;
     for (mlir::Operation *u : v.getUsers()) {
         auto callee = u->getAttrOfType<mlir::FlatSymbolRefAttr>("callee");
-        if (!callee || !u->getName().getStringRef().starts_with("eco.list.") || u->getNumOperands() == 0 ||
+        llvm::StringRef un = u->getName().getStringRef();
+        if (!callee || !(un.starts_with("eco.list.") || arrayDirectShape(un).first != 0 || stringDirectShape(un).first != 0) || u->getNumOperands() == 0 ||
             u->getOperand(0) != v) {
             continue;
         }

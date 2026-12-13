@@ -5,6 +5,7 @@ import eco.runtime.ApplyArgs;
 import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
+import eco.runtime.EStrs;
 import eco.runtime.Empty;
 import eco.runtime.JsArrays;
 import eco.runtime.NullCons;
@@ -72,7 +73,7 @@ public final class Decoders {
     // --- Results and errors (JsonExports.cpp:104-180) ------------------------------------------------
 
     static Object ok(Object v) {
-        return Shapes.custom(0, new Object[] {v});
+        return Shapes.customO(0, v);
     }
 
     /** {@code Ok v} of a slot, {@code v} in its kind. */
@@ -86,7 +87,7 @@ public final class Decoders {
     }
 
     private static Object err(Object e) {
-        return Shapes.custom(1, new Object[] {e});
+        return Shapes.customO(1, e);
     }
 
     private static boolean isOk(Object r) {
@@ -164,7 +165,7 @@ public final class Decoders {
      * parser's own and {@code string} the text itself.
      */
     public static Object runOnString(Object decoder, Object jsonString) {
-        JsonParser.Result p = JsonParser.parse(Rt.str(jsonString));
+        JsonParser.Result p = JsonParser.parse(jsonString);
         if (!p.ok()) {
             return failure("This is not valid JSON! " + p.error(), jsonString);
         }
@@ -261,16 +262,17 @@ public final class Decoders {
                     if (kind != JsonValue.Kind.OBJECT) {
                         return expecting("an OBJECT with a field named `" + Rt.str(name) + "`", value);
                     }
-                    // Keys are compared as Strings; the first match is decoded.
-                    String want = Rt.str(name);
+                    // Keys are compared as Strings (by units, any form); the first match is decoded.
+                    Object want = Rt.estr(name);
                     Object[] keys = JsonValue.keys(value);
                     for (int i = 0; i < keys.length; i++) {
-                        if (keys[i] == name || Rt.str(keys[i]).equals(want)) {
+                        Object k = keys[i];
+                        if (k == name || EStrs.equal(want, Rt.estr(k))) {
                             Object result = runDecoder(arg(decoder, 1), JsonValue.values(value)[i]);
                             return isOk(result) ? result : wrapField(name, result);
                         }
                     }
-                    return expecting("an OBJECT with a field named `" + want + "`", shown);
+                    return expecting("an OBJECT with a field named `" + Rt.str(name) + "`", shown);
                 }
                 case DEC_INDEX -> {
                     if (kind != JsonValue.Kind.ARRAY) {

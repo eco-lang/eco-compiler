@@ -2,16 +2,15 @@ package eco.kernel.eco;
 
 import eco.kernel.io.Args;
 import eco.kernel.elm.bytes.ElmBytes;
-import eco.kernel.io.httpclient.ByteText;
 import eco.kernel.io.httpclient.HttpTransfer;
 import eco.kernel.io.stream.Streams;
+import eco.kernel.io.stream.Utf8Text;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Resume;
 import eco.kernel.platform.Task;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
-import eco.runtime.Rt;
 import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
@@ -62,19 +61,19 @@ public final class HttpStream {
     /** {@code decodeSend}: the payload as plain data; the stream id of a stream body, else -1. */
     private static long decode(Object request, Object headers, Object body, Object discard, HttpTransfer.Spec spec) {
         Tuple3 req = (Tuple3) request;
-        spec.method = ByteText.fromText(Rt.str(req.get(0)));
-        spec.url = ByteText.fromText(Rt.str(req.get(1)));
+        spec.method = Utf8Text.byteString(req.get(0));
+        spec.url = Utf8Text.byteString(req.get(1));
         spec.timeoutMs = Args.i(req, 2);
         if (spec.timeoutMs < 0) {
             spec.timeoutMs = 0;
         }
         for (Object l = headers; l instanceof Cons c; l = c.tail()) {
             Custom h = (Custom) c.head();
-            spec.headers.add(new String[] {ByteText.fromText(Rt.str(h.get(0))), ByteText.fromText(Rt.str(h.get(1)))});
+            spec.headers.add(new String[] {Utf8Text.byteString(h.get(0)), Utf8Text.byteString(h.get(1))});
         }
         Tuple3 b = (Tuple3) body;
         spec.bodyKind = (int) Args.i(b, 0);
-        spec.contentType = ByteText.fromText(Rt.str(b.get(1)));
+        spec.contentType = Utf8Text.byteString(b.get(1));
         Tuple2 inner = (Tuple2) b.get(2);
         long streamId = Args.i(inner, 1);
         if (spec.bodyKind == 1) {
@@ -101,7 +100,7 @@ public final class HttpStream {
 
     /** A received byte string as an Elm String ({@code allocStringFromUTF8}). */
     private static Object text(String byteString) {
-        return Rt.fromJavaString(ByteText.toText(byteString));
+        return Utf8Text.fromByteString(byteString);
     }
 
     private static void resumeWith(Resume resume, HttpTransfer.Event ev, long streamId) {

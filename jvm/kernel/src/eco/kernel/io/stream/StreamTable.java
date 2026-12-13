@@ -2,7 +2,6 @@ package eco.kernel.io.stream;
 
 import eco.kernel.io.Errno;
 import eco.kernel.elm.bytes.ElmBytes;
-import eco.kernel.elm.bytes.Utf8;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Resume;
 import eco.kernel.platform.KSlot;
@@ -18,7 +17,6 @@ import eco.runtime.LongDeque;
 import eco.runtime.LongLongMap;
 import eco.runtime.LongMap;
 import eco.runtime.LongSet;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -232,17 +230,17 @@ final class StreamTable {
         return ElmBytes.wrap(b);
     }
 
-    /** {@code allocStringFromUTF8}. */
+    /**
+     * {@code allocStringFromUTF8} (lenient, HeapHelpers.hpp:488-556) of a fresh array the caller gives up:
+     * ASCII text keeps it as the String's storage ({@link Utf8Text#decodeOwned}).
+     */
     static Object stringFromUtf8(byte[] b) {
-        Object s = Utf8.decode(b, 0, b.length);
-        return s != null ? s : Rt.fromJavaString(new String(b, StandardCharsets.UTF_8));
+        return Utf8Text.decodeOwned(b);
     }
 
-    /** {@code toStdString}: the generalized UTF-8 of an Elm String. */
+    /** {@code toStdString}: the generalized UTF-8 of an Elm String, a rope written leaf by leaf. */
     static byte[] toUtf8(Object s) {
-        byte[] out = new byte[(int) Utf8.width(s)];
-        Utf8.encodeInto(s, out, 0);
-        return out;
+        return Utf8Text.encode(s);
     }
 
     /** {@code toStdBytes}. */
@@ -456,10 +454,10 @@ final class StreamTable {
         }
     }
 
-    /** {@code pushCodecOutputs}: byte[] outputs become Bytes, Strings stay Strings. */
+    /** {@code pushCodecOutputs}: byte[] outputs become Bytes; the text decoder's are already Elm Strings. */
     private static void pushCodecOutputs(long id, List<Object> outs) {
         for (Object o : outs) {
-            Object v = o instanceof byte[] b ? makeBytes(b) : Rt.fromJavaString((String) o);
+            Object v = o instanceof byte[] b ? makeBytes(b) : o;
             Pair p = find(id);
             if (p == null) {
                 return;
@@ -551,9 +549,9 @@ final class StreamTable {
         Pair p = find(id);
         Codec codec = p.codec;
         byte[] bytes = new byte[0];
-        String units = "";
+        Object units = Empty.INSTANCE;
         if (codec.takesString()) {
-            units = Rt.str(pw.value.ref);
+            units = pw.value.ref;
         } else {
             bytes = toBytes(pw.value.ref);
         }

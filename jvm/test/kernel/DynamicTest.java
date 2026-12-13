@@ -39,6 +39,11 @@ import kernel.support.KT;
  * lookup, type descriptions and names, and {@code toString}.
  */
 public final class DynamicTest {
+    /** A test input: the Elm String value of Java text (EStrs.fromJava; Empty for ""). */
+    private static Object es(String s) {
+        return eco.runtime.EStrs.fromJava(s);
+    }
+
     private DynamicTest() {}
 
     private static List<Object> items(Object l) {
@@ -77,13 +82,13 @@ public final class DynamicTest {
         t.eq("unsafeValue_Int", 42L, Dynamic.unsafeValue_Int(d42));
         t.eq("unsafeValue_Float", 2.5, Dynamic.unsafeValue_Float(Dynamic.from_typed_Float(2.5, FLOAT)));
         t.eq("unsafeValue_Char", (int) 'x', Dynamic.unsafeValue_Char(Dynamic.from_typed_Char('x', 2)));
-        t.eq("unsafeValue boxed", "s", Dynamic.unsafeValue(Dynamic.from_typed("s", STRING)));
+        t.eq("unsafeValue boxed", "s", Dynamic.unsafeValue(Dynamic.from_typed(es("s"), STRING)));
         t.eq("toString Int", "42", Rt.str(Dynamic.toString(d42)));
-        t.eq("toString String", "\"s\"", Rt.str(Dynamic.toString(Dynamic.from_typed("s", STRING))));
+        t.eq("toString String", "\"s\"", Rt.str(Dynamic.toString(Dynamic.from_typed(es("s"), STRING))));
         t.eq("isSupported", Boolean.TRUE, Dynamic.isSupported());
         Object w = Dynamic.witnessFor_typed(Empty.INSTANCE, SHAPE);
         t.ok("witness is Custom 0 [id]", w instanceof Custom c && c.tag() == 0 && Long.valueOf(SHAPE).equals(c.get(0)));
-        t.throwsA("plain from fails", IllegalStateException.class, () -> Dynamic.from("x"));
+        t.throwsA("plain from fails", IllegalStateException.class, () -> Dynamic.from(es("x")));
         t.throwsA("plain witnessFor fails", IllegalStateException.class, () -> Dynamic.witnessFor(Empty.INSTANCE));
 
         // Equality: the ids, then the payloads (decision 2).
@@ -92,14 +97,14 @@ public final class DynamicTest {
         t.ok("unequal payloads", !Structural.equal(Dynamic.from_typed_Int(7, INT), Dynamic.from_typed_Int(8, INT)));
 
         // Records: children in field-name order; fields by name.
-        Object rec = Dynamic.from_typed(Shapes.record(1L, "x"), RECORD_AB);
+        Object rec = Dynamic.from_typed(Shapes.record(1L, es("x")), RECORD_AB);
         List<Object> kids = items(Dynamic.children(rec));
         t.eq("record children", 2, kids.size());
         t.eq("child a", 1L, Dynamic.unsafeValue(kids.get(0)));
         t.eq("child a's type", (long) INT, Dynamic.typeIdOf(kids.get(0)));
         t.eq("child b's type", (long) STRING, Dynamic.typeIdOf(kids.get(1)));
-        t.eq("fieldIndex b", 1L, Dynamic.fieldIndex("b", rec));
-        t.eq("fieldIndex z", -1L, Dynamic.fieldIndex("z", rec));
+        t.eq("fieldIndex b", 1L, Dynamic.fieldIndex(es("b"), rec));
+        t.eq("fieldIndex z", -1L, Dynamic.fieldIndex(es("z"), rec));
         t.eq("childAt 1", "x", Dynamic.unsafeValue(Dynamic.childAt(1, rec)));
         t.same("childAt 5 is d itself", rec, Dynamic.childAt(5, rec));
         t.eq("fieldNames", "a,b", strings(Dynamic.fieldNames(RECORD_AB)));
@@ -130,11 +135,11 @@ public final class DynamicTest {
         t.eq("list children", "3,4", ints(listOfPayloads(Dynamic.children(lst))));
         t.eq("list kind", 6L, Dynamic.typeKind(LIST_INT));
         t.eq("list typeArgs", "0", ints(Dynamic.typeArgs(LIST_INT)));
-        Object tup = Dynamic.from_typed(Shapes.tuple2(5L, "t"), TUPLE_IS);
+        Object tup = Dynamic.from_typed(Shapes.tuple2(5L, es("t")), TUPLE_IS);
         t.eq("tuple typeName", "( Int, String )", Rt.str(Dynamic.typeName(TUPLE_IS)));
         t.eq("tuple typeArgs", INT + "," + STRING, ints(Dynamic.typeArgs(TUPLE_IS)));
         t.eq("tuple child 1", "t", Dynamic.unsafeValue(Dynamic.childAt(1, tup)));
-        Object dictResult = Decoders.runOnString(JsonAuto.decoder(DICT_SI), "{\"b\":2,\"a\":1}");
+        Object dictResult = Decoders.runOnString(JsonAuto.decoder(DICT_SI), es("{\"b\":2,\"a\":1}"));
         Object dict = ((Custom) dictResult).get(0);
         List<Object> entries = items(Dynamic.children(Dynamic.from_typed(dict, DICT_SI)));
         t.eq("dict children: keys and values in key order", 4, entries.size());

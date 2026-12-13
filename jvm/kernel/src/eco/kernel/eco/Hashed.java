@@ -4,7 +4,6 @@ import eco.runtime.DebugOutput;
 import eco.runtime.DebugRender;
 import eco.runtime.ElmChar;
 import eco.runtime.Printer;
-import eco.runtime.Rt;
 import eco.runtime.Shapes;
 import eco.runtime.Structural;
 import eco.runtime.StructuralValue;
@@ -15,7 +14,8 @@ import eco.runtime.TypedWrapper;
  * {@link FNV#hashed} and its typed variants. The JVM has one form, the wrapper ({@code ElmHashed},
  * runtime/src/allocator/Heap.hpp); natively a value with a hash slot may also be its own Hashed through a
  * view word (HEAP_091), which hashes, compares and prints exactly as a wrapper does, so nothing observable
- * is lost. As natively the value field is a slot with its kind ({@code header.unboxed} bits 1:0): an Int,
+ * is lost. A constructor built with a hash slot ({@link eco.runtime.HashSlot}) keeps its hash in the slot,
+so {@code Hash.hashed} of it again is a wrapper made without a walk ({@link FNV#hashed}). As natively the value field is a slot with its kind ({@code header.unboxed} bits 1:0): an Int,
  * Float or Char is held raw in {@link #bits} with {@link #kind}, anything else in {@link #ref}, so a
  * Hashed of a primitive is built and read without a box (phase 4 sub-plan 08).
  *
@@ -53,6 +53,22 @@ public final class Hashed implements DebugRender, StructuralValue, TypedWrapper 
             case Shapes.KIND_CHAR -> ((ElmChar) value).code;
             default -> 0L;
         };
+    }
+
+    /** A Hashed of a boxed-kind value {@code ref} (not a Long, Double or ElmChar), whose hash is {@code hash}. */
+    private Hashed(int hash, Object ref, boolean boxedKind) {
+        this.hash = hash;
+        this.kind = Shapes.KIND_BOXED;
+        this.ref = ref;
+        this.bits = 0L;
+    }
+
+    /**
+     * The Hashed of {@code ref}, a value of boxed kind (a constructor object: {@code eco.hashed.view},
+     * {@link FNV#hashed} of a hash-slotted object), with hash {@code hash}.
+     */
+    static Hashed ofBoxed(int hash, Object ref) {
+        return new Hashed(hash, ref, true);
     }
 
     /** A Hashed of a raw Int, Float or Char of slot kind {@code kind}. */
@@ -116,14 +132,17 @@ public final class Hashed implements DebugRender, StructuralValue, TypedWrapper 
 
     @Override
     public String debugRender() {
+        // The Debug.toString text ({@code Rt.debugToStringUntyped} / {@code debugToStringSlot}) as Java text,
+        // without making the Elm String in between.
         if (kind == Shapes.KIND_BOXED) {
-            return Rt.str(Rt.debugToStringUntyped(ref));
+            return DebugOutput.sanitize(Printer.toStringUntyped(ref));
         }
-        return Rt.str(Rt.fromJavaString(DebugOutput.sanitize(Printer.toStringTypedSlotRaw(kind, bits, -1))));
+        return DebugOutput.sanitize(Printer.toStringTypedSlotRaw(kind, bits, -1));
+
     }
 
     @Override
     public String toString() {
-        return "Hashed(" + hashLong() + ")";
+        return new StringBuilder("Hashed(").append(hashLong()).append(')').toString(); // no indy string concat (D10)
     }
 }

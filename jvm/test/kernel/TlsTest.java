@@ -83,19 +83,19 @@ public final class TlsTest {
     private static Object strings(String... xs) {
         Object l = Empty.INSTANCE;
         for (int i = xs.length - 1; i >= 0; i--) {
-            l = Rt.cons(xs[i], l);
+            l = Rt.cons(s(xs[i]), l);
         }
         return l;
     }
 
     private static Object listen(String... alpn) {
-        return Tls.listen(Rt.tuple2("127.0.0.1", 0L), Rt.tuple2(511L, Boolean.FALSE),
-                Rt.tuple3(TlsTestFixtures.serverCertPem, TlsTestFixtures.serverKeyPem, strings(alpn)));
+        return Tls.listen(Rt.tuple2(s("127.0.0.1"), 0L), Rt.tuple2(511L, Boolean.FALSE),
+                Rt.tuple3(s(TlsTestFixtures.serverCertPem), s(TlsTestFixtures.serverKeyPem), strings(alpn)));
     }
 
     private static Object connect(long port, String... alpn) {
-        return Tls.connect(Rt.tuple3("127.0.0.1", port, 5000L), Rt.tuple2(Boolean.FALSE, 0L),
-                Rt.tuple3("localhost", Rt.tuple2(1L, TlsTestFixtures.caPem), strings(alpn)));
+        return Tls.connect(Rt.tuple3(s("127.0.0.1"), port, 5000L), Rt.tuple2(Boolean.FALSE, 0L),
+                Rt.tuple3(s("localhost"), Rt.tuple2(1L, s(TlsTestFixtures.caPem)), strings(alpn)));
     }
 
     private static long port(Object listenT) {

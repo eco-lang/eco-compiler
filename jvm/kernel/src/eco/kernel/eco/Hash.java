@@ -1,6 +1,9 @@
 package eco.kernel.eco;
 
-import eco.runtime.Empty;
+import eco.runtime.EStr;
+import eco.runtime.EStrs;
+import eco.runtime.Rt;
+
 
 /**
  * eco/kernel's String hashes (eco-kernel-cpp/src/eco-kernel/Hash.{hpp,cpp}), over the UTF-16 code units of
@@ -20,12 +23,21 @@ public final class Hash {
      */
     public static long stringWithSeed(long seed, Object str) {
         long h = ((seed % BASE) + BASE) % BASE;
-        if (str == Empty.INSTANCE) {
-            return h;
+        Object s = Rt.estr(str);
+        if (s instanceof EStr e) {
+            return runWithSeed(h, e);
         }
-        String s = (String) str;
-        for (int i = 0, n = s.length(); i < n; i++) {
-            h = (h * 33 + (s.charAt(i) % BASE) + 7) % BASE;
+        // Empty has no runs; a rope is read run by run, without flattening.
+        EStrs.Segments it = new EStrs.Segments(s);
+        for (EStr e; (e = it.next()) != null;) {
+            h = runWithSeed(h, e);
+        }
+        return h;
+    }
+
+    private static long runWithSeed(long h, EStr e) {
+        for (int i = 0, n = e.length(); i < n; i++) {
+            h = (h * 33 + (e.unitAt(i) % BASE) + 7) % BASE;
         }
         return h;
     }
@@ -35,15 +47,6 @@ public final class Hash {
      * {@code 0xcbf29ce484222325 ^ seed}, prime 1099511628211, as a signed Int.
      */
     public static long string64(long seed, Object str) {
-        long h = 0xcbf29ce484222325L ^ seed;
-        if (str == Empty.INSTANCE) {
-            return h;
-        }
-        String s = (String) str;
-        for (int i = 0, n = s.length(); i < n; i++) {
-            h ^= s.charAt(i);
-            h *= 1099511628211L;
-        }
-        return h;
+        return EStrs.fnv1a64(0xcbf29ce484222325L ^ seed, Rt.estr(str));
     }
 }

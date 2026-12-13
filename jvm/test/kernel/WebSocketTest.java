@@ -239,8 +239,8 @@ public final class WebSocketTest {
         if (v == Empty.INSTANCE) {
             return "\"\"";
         }
-        if (v instanceof String s) {
-            return "\"" + s + "\"";
+        if (Rt.isStr(v)) {
+            return "\"" + Rt.str(v) + "\"";
         }
         return String.valueOf(v);
     }
@@ -330,7 +330,7 @@ public final class WebSocketTest {
             Object request = Rt.tuple2(Rt.fromJavaString("/chat"),
                     list(pair("Host", "127.0.0.1:" + port), pair("Upgrade", "websocket"), pair("Connection", "Upgrade"),
                             pair("Sec-WebSocket-Key", key), pair("Sec-WebSocket-Version", "13")));
-            Object target = Rt.tuple3(list("127.0.0.1"), (long) port, 5000L);
+            Object target = Rt.tuple3(list(Rt.fromJavaString("127.0.0.1")), (long) port, 5000L);
             Object tls = Rt.tuple3(Rt.tuple2(Boolean.FALSE, Empty.INSTANCE), Rt.tuple2(0L, Empty.INSTANCE),
                     Rt.tuple2(Boolean.FALSE, Boolean.FALSE));
             long threshold = compress ? 0 : -1;
@@ -346,7 +346,7 @@ public final class WebSocketTest {
                             return then(Stream.write(text("hello " + "x".repeat(300)), wid), x ->
                                     then(logged("client got", Stream.read(rid)), y ->
                                             then(logged("ping", then(WebSocket.ping(wsId), rtt -> Task.succeed(
-                                                    (Long) rtt >= 0 ? "ok" : "neg"))), z ->
+                                                    Rt.fromJavaString((Long) rtt >= 0 ? "ok" : "neg")))), z ->
                                                     then(WebSocket.close(wsId, 1000, Rt.fromJavaString("bye")), w ->
                                                             logged("client closed", WebSocket.closed(wsId))))));
                         });
@@ -465,7 +465,7 @@ public final class WebSocketTest {
         Object request = Rt.tuple2(Rt.fromJavaString("/h2ws"),
                 list(pair("Host", "localhost:" + port), pair("Upgrade", "websocket"), pair("Connection", "Upgrade"),
                         pair("Sec-WebSocket-Key", WsHandshake.newKey()), pair("Sec-WebSocket-Version", "13")));
-        Object target = Rt.tuple3(list("127.0.0.1"), port, 5000L);
+        Object target = Rt.tuple3(list(Rt.fromJavaString("127.0.0.1")), port, 5000L);
         Object tls = Rt.tuple3(Rt.tuple2(Boolean.TRUE, Rt.fromJavaString("localhost")),
                 Rt.tuple2(1L, Rt.fromJavaString(TlsTestFixtures.caPem)), Rt.tuple2(Boolean.TRUE, Boolean.FALSE));
         Task client = then(logged("dial", WebSocket.dial(target, tls, request)), d -> {

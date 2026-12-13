@@ -5,7 +5,7 @@ import eco.runtime.ElmChar;
 import eco.runtime.Custom;
 
 /** A constructor of slot kinds (Float, Float, Char): fixed class of layout C:DDC. */
-public final class CustomD2C extends Custom {
+public class CustomD2C extends Custom {
     /** Field 0, a Float. */
     public final double f0;
     /** Field 1, a Float. */

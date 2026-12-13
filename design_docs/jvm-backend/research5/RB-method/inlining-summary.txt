@@ -1,0 +1,61 @@
+== inl-B-mono
+     16 BA::length (5 bytes)   accessor
+     16 BA::slice (65 bytes)   inline (hot)
+      8 BA::unit (16 bytes)   inline (hot)
+      4 KB::dropLeft (50 bytes)   failed to inline: callee is too large
+      6 KB::dropLeft (50 bytes)   inline (hot)
+      4 KB::uncons (94 bytes)   failed to inline: callee is too large
+      6 KB::uncons (94 bytes)   inline (hot)
+      4 SB::length (0 bytes)   failed to inline: no static binding
+      4 SB::slice (0 bytes)   failed to inline: no static binding
+      4 SB::unit (0 bytes)   failed to inline: no static binding
+== inl-B-mixed
+     64 BA::length (5 bytes)   accessor
+      1 BA::slice (65 bytes)   inline (hot)
+     31 BA::unit (16 bytes)   inline (hot)
+      6 BR::flat (21 bytes)   inline (hot)
+      1 BR::length (5 bytes)   accessor
+      1 BR::slice (10 bytes)   inline (hot)
+      1 BR::unit (9 bytes)   inline (hot)
+      2 BU::flat (2 bytes)   inline (hot)
+     73 BU::length (5 bytes)   accessor
+      4 BU::slice (69 bytes)   inline (hot)
+      1 BU::unit (36 bytes)   failed to inline: callee is too large
+     36 BU::unit (36 bytes)   inline (hot)
+      4 KB::dropLeft (50 bytes)   failed to inline: callee is too large
+      4 KB::dropLeft (50 bytes)   inline (hot)
+      4 KB::length (20 bytes)   inline (hot)
+      4 KB::uncons (94 bytes)   failed to inline: callee is too large
+      4 KB::uncons (94 bytes)   inline (hot)
+      2 KB::unitAt (9 bytes)   inline (hot)
+      6 SB::flat (0 bytes)   failed to inline: no static binding
+     16 SB::flat (0 bytes)   failed to inline: virtual call
+     24 SB::length (0 bytes)   failed to inline: no static binding
+     10 SB::length (0 bytes)   failed to inline: virtual call
+      3 SB::slice (0 bytes)   failed to inline: no static binding
+     10 SB::slice (0 bytes)   failed to inline: virtual call
+     14 SB::unit (0 bytes)   failed to inline: no static binding
+      7 SB::unit (0 bytes)   failed to inline: virtual call
+== inl-D-mono
+      4 KA::slice (82 bytes)   failed to inline: callee is too large
+     14 KA::slice (82 bytes)   inline (hot)
+      6 KD::dropLeft (54 bytes)   failed to inline: callee is too large
+      5 KD::dropLeft (54 bytes)   inline (hot)
+      6 KD::uncons (93 bytes)   failed to inline: callee is too large
+      5 KD::uncons (93 bytes)   inline (hot)
+      4 SA::unit (56 bytes)   failed to inline: callee is too large
+      7 SA::unit (56 bytes)   inline (hot)
+== inl-D-mixed
+     16 KA::flat (22 bytes)   inline (hot)
+      5 KA::length (38 bytes)   failed to inline: callee is too large
+      5 KA::length (38 bytes)   inline (hot)
+      3 KA::slice (82 bytes)   failed to inline: callee is too large
+     21 KA::slice (82 bytes)   inline (hot)
+      8 KD::dropLeft (54 bytes)   failed to inline: already compiled into a big method
+      9 KD::dropLeft (54 bytes)   failed to inline: callee is too large
+      7 KD::dropLeft (54 bytes)   inline (hot)
+      7 KD::uncons (93 bytes)   failed to inline: callee is too large
+     10 KD::uncons (93 bytes)   inline (hot)
+      4 KD::unitAt (24 bytes)   inline (hot)
+     16 SA::unit (56 bytes)   failed to inline: callee is too large
+     40 SA::unit (56 bytes)   inline (hot)

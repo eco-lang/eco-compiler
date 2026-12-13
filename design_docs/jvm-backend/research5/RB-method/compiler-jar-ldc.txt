@@ -1,0 +1,5 @@
+P classes with String ldc 135 of 146
+ldc String instructions in P*.class 17487
+sum over classes of distinct literals per class 10396
+distinct literals jar-wide 6658  literals appearing in >1 class 1378
+per-class distinct: median 33 max 605

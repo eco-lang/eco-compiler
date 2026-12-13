@@ -37,12 +37,13 @@ runner (sub-plan 07) and `--output=x.jar` (sub-plan 08) should do the same.
             "nullableUser": false, "taggedUnions": false, "sretCtors": false },
   "aggPromote": false,
   "sretResults": false, "sretFresh": false, "sretTailFuncs": false, "psplitParams": false,
-  "hashIntrinsic": false, "hashedSpine": false,
+  "hashIntrinsic": true, "hashedSpine": true,
   "list": { "chunks": true },
   "bytesFusion": { "enabled": false, "decode": false },
   "kernelGcLeaf": false,
-  "arrayTemplates": false,
+  "arrayTemplates": true,
   "spanIntrinsics": false,
+  "stringTemplates": true,
   "projectionLayouts": true
 }
 ```
@@ -64,11 +65,11 @@ flipped, `v-p-X` = profile with X flipped). Corpus counts are default → profil
 | `sretResults` | on | **off** | every multi-result `func.func` (47 in 27 programs → 0), `eco.to_heap` 2, `eco.from_heap` 1 → 0 |
 | `repr.sretCtors`, `sretFresh`, `sretTailFuncs`, `psplitParams` | on | **off** | their share of the `$sret`/split workers (inert or nearly so once `sretResults` is off) |
 | `aggPromote` | on | **off** | every `eco.make.tuple2/tuple3/custom` (142/18/33 → 0) and every SSA aggregate type (566 → 0). On the JVM an aggregate is the heap object (D4), so it buys nothing (master ruling: off) |
-| `hashIntrinsic`, `hashedSpine` | on | **off** | nothing in core-only programs (no `Hash` use); off for safety |
+| `hashIntrinsic`, `hashedSpine` | on | **on** since phase 5 (§4e; off before) | turning them off would remove `eco.hash*` and `eco.hashed.view/value` and the `$hashed` workers (eco/system `Hash` users only) |
 | `bytesFusion.enabled` | on | **off** | encoder fusion: nothing in core-only programs |
 | **`bytesFusion.decode`** (new, §4b) | on | **off** | decoder fusion: every `eco.span.{cursor,require,advance,extract,read,read_scalar}` and `eco.string.utf8_decode` a fused `Bytes.Decode.decode` emits; the decode stays an `Elm_Kernel_Bytes_decode` call |
 | `kernelGcLeaf` | on | **off** | the `eco.gc_leaf` attribute (6 → 0) |
-| `arrayTemplates` | on | **off** | `eco.array.map/indexed_map/initialize/foldl/foldr` (140/22/72/166/266 → 0) |
+| `arrayTemplates` | on | **on** since phase 5 (§4e; off before) | turning it off would remove `eco.array.map/indexed_map/initialize/foldl/foldr` (140/22/72/166/266 → 0) |
 | **`projectionLayouts`** (new, phase 3, §4c) | off | **on** | nothing: it adds `layout` (the slot kinds of the object read) to every `eco.project.record/custom/tuple2/tuple3`, which the per-layout classes are keyed by |
 | **`spanIntrinsics`** (new, §4) | on | **off** | every `eco.span.*` op except String `eco.span.length`, and `eco.string.{shape,width,utf8_enabled,rest_view,reverse,append,foldl,foldr,any,all,map,filter}`; on the sample, flipping it back adds 2,013 span ops, 599 `eco.string.*` ops, `arith.maxsi/minsi/muli/trunci` and 431 `scf.if` |
 
@@ -79,7 +80,7 @@ Left on (each measured by flipping it on top of the profile):
 | **`list.chunks`** | remove the `eco.list_chunks` attribute and every `eco.list.*` template op (`map/map2..5/foldl/foldr/filter/filter_map/indexed_map/any/all/length/reverse/concat/take/drop/sort_with/unwrap_yield`), and `eco.project.closure`; elm/core's `List` functions then compile from their Elm source | **eco semantics**: §2.1 |
 | `stringLengthOp` | replace `eco.span.length` (String) by `Elm_Kernel_String_length` calls | **Still crashes when off** in the current compiler: 2 sample programs (`elm-conformance/SliceFormsTest`, `StringRopeSearchTest`) fail with "Kernel signature mismatch for Elm_Kernel_String_length: existing (eco.value -> i64) vs new (eco.value -> eco.value)" (a CGEN_038 bug). The op it leaves is one `eco.span.length {family = 1 (string), published}` : `(!eco.value) -> i64`, i.e. `String.length()` on the JVM (master ruling: leave on, report) |
 | `valueEq` | replace `eco.value.eq` by `Utils_equal` calls | same runtime equality either way |
-| `appendSplit` | replace `eco.list.append` by kernel calls (String `++` is already a `Utils_append` call under `spanIntrinsics: false`) | trivial op |
+| `appendSplit` | replace `eco.list.append` by kernel calls, and String `++` (the plain `eco.string.append` under `spanIntrinsics: false` since phase 5, §4d) by `Utils_append` calls | trivial ops |
 | `stringOrderIntrinsic` | remove `eco.string.cmp3` | trivial op |
 | `list.consIntrinsic` | replace `eco.construct.list` by `List_cons` calls | needed anyway |
 | `ctorInline` | replace `eco.construct.custom` by calls to constructor functions | no op removed |
@@ -109,16 +110,18 @@ paths reproduce the native expansion's callback order, short-circuits and sharin
 
 ## 3. What remains under the profile (961 G1 programs)
 
-- **Value-word ops: none** (`tag_word`, `untag`, `word_tag`, `is_word`, `constant.spare`,
-  `hashed.view`, `hashed.value`: 0, also in all 113 compiled workers). `eco.constant.null_cons`
+- **Value-word ops: none** (`tag_word`, `untag`, `word_tag`, `is_word`, `constant.spare`: 0, also
+  in all 113 compiled workers; `hashed.view`/`hashed.value` were 0 too until phase 5 turned
+  `hashIntrinsic`/`hashedSpine` on, §4e). `eco.constant.null_cons`
   remains (1,051); D4 models it as `NullCons.of(tag)`.
 - **`$sret` / multi-result functions: none.** Multi-result *ops* remain and are structural:
   `scf.while` (1,850), `eco.case` (1,791 with more than one result) and `eco.papCreateGroup` (9).
 - **SSA aggregates: none.** **Chunk-node ops: none**; the `eco.list.*` templates are present (§2.1).
 - **Span ops: one** — `eco.span.length` on a String (717 in 71 programs), from `stringLengthOp`.
 - **`eco.string.*`: only plain ops** — `eco.string.eq` (new: `==` on Strings, `(!eco.value,
-  !eco.value) -> i1`), `cmp3`, `cmp_order`, `from_int`, `from_float`.
-- **`eco.array.*` templates: none**; `eco.list.*` templates as in §2.1, `eco.list.append` with its
+  !eco.value) -> i1`), `cmp3`, `cmp_order`, `from_int`, `from_float`, and since phase 5 `append`
+  (String `++`, §4d).
+- **`eco.array.*` templates: none** before phase 5 (present since the §4e flip); `eco.list.*` templates as in §2.1, `eco.list.append` with its
   `kind` attribute.
 
 ## 4. The compiler change: `spanIntrinsics`
@@ -217,6 +220,106 @@ with `layout` (record 28,272, custom 65,719, tuple2 19,271, tuple3 7,952); the c
 31,401, tuple3 7,087). No corpus program fails the verifier. Gates with the attribute present and
 ignored by the lowering: E2E 1,913 pass / 6 skip, stress 115, fixtures 243 (235 + 8 new),
 `jvm-lowering-test` 15, `run-jar-output-tests` 9, `elm-tests` 918 + 22,566.
+
+## 4d. The compiler changes of phase 5: `stringTemplates`, String `++`, `valueEqTypes` (sub-plan 05, H12-H15)
+
+`compiler/src/Compiler/Config.elm`, `GenerateMlir/Expr.elm`, `GenerateMlir/Intrinsics.elm`,
+`GenerateMlir/Patterns.elm`. Native-neutral (H15, evidence below).
+
+- **`stringTemplates`** (file key `stringTemplates`, `EcoConfig.stringTemplates : Maybe Bool`):
+  whether String's `foldl/foldr/any/all/map/filter` and elm/parser's `isSubChar` are emitted as
+  their template ops (`eco.string.*`, `eco.parser.is_sub_char`), which hold no span sequence. Unset
+  (`Nothing`, the default) it follows `spanIntrinsics`, so a configuration that does not name it
+  emits what it did before; `Config.stringTemplatesOn` is the effective value, read by
+  `generateArrayTemplate`. `hash` token only when the effective value differs from
+  `spanIntrinsics`: `stmpl=1` (on with spans off, the JVM's intended setting) or `stmpl=0`. With
+  `spanIntrinsics: false, stringTemplates: true` a program has the template ops and still no
+  `eco.span.*` op but the String `eco.span.length`. Off in the profile until the JVM lowering
+  (plan 08) landed; **on since flip 2** (§4f).
+- **String `++` (H13)**: `AppendString` is no longer in `spanIntrinsic`; it is admitted under
+  `appendSplit` alone, and `Intrinsics.generateOperationOps` emits `StringSpan.append` (the span
+  sequence) while `spanIntrinsics` is on and the single op `eco.string.append` (`(!eco.value,
+  !eco.value) -> !eco.value`, `Rt.stringAppend` on the JVM) while it is off. No new switch and no
+  token: under the profile every `++` known to be on Strings that was an
+  `Elm_Kernel_Utils_append` call is now `eco.string.append`.
+- **`valueEqTypes`** (file key `valueEqTypes`, default `false`, token `veqty=1` only when on; off
+  in the profile): every `eco.value.eq` gets `type_id = <id> : i64`, the type-table id
+  (`Ctx.getOrCreateTypeIdForMonoType`, the ids `eco.dbg`'s `arg_type_ids` use, so the type is in the
+  module's `eco.type_table`) of the Mono type both operands have: `Intrinsics.withValueEqType`,
+  called from `Expr.generateIntrinsic` for `ValueEq` (`==`/`/=`, with the first argument's type) and
+  from `Patterns.generateMonoTest` for a String-literal pattern test (String). It is a discardable
+  attribute today (no ODS declaration): `ecoc --emit=mlir` prints and verifies it (`eco.value.eq %4,
+  %4 {type_id = 1 : i64} : !eco.value`), the native lowering ignores it, and eco-jvmc accepts and
+  ignores it. The type is the post-representation-pass Mono type; under the profile no
+  representation pass runs, so it is the declared type.
+
+Tests: `compiler/tests/Compiler/ConfigCompilerSwitchesTest.elm` (defaults, file keys, tokens, the
+profile leaves both switches off) and `compiler/tests/Compiler/GenerateMlir/StringSwitchesTest.elm`
+(`++` with spans on/off, `String.foldl` under the four combinations, `type_id` on and off for `==`
+and for a String pattern).
+
+**Native neutrality (H15):** the Stage-1 compiler built before the edit (md5 `2b97974e…`) and after
+it (`ba7354ce…`), each run on the same inputs under the default configuration (2026-12-13):
+- the compiler itself (the J1a recipe of `jvm-bootstrap.sh`, without `--config`, the pre-edit
+  sources as input): `eco-compiler.mlir` byte-identical (15,437,929 bytes, md5 `69f0f6f6…`);
+- 267 E2E programs (the 30-program sample plus every candidate whose name mentions String, Parser,
+  Span, Append, Eq, Array or Template), fresh build dirs and ECO_HOMEs: all 267 bytecode files
+  byte-identical;
+- the settings hash string recorded in the build's `d.dat` is the same before and after.
+
+**Effect under the profile:** of the same 267 programs, 59 differ, each exactly by its
+`Elm_Kernel_Utils_append` calls becoming `eco.string.append` and the kernel's declaration going
+(no other op count changes); no program keeps a `Utils_append`. JVM E2E on 148 String/append tests
+(those 59 and every String/Parser test of the sample): 148 pass, 0 regressions against the last
+full-tier report. The compiler itself under the profile (J1a recipe, pre-edit sources) against
+bootstrap M1: 4,330 `Utils_append` calls → 4,329 `eco.string.append` and 1 call left (in the
+polymorphic forwarder `Basics_append_$_80`), no other op count changes; eco-jvmc lowers it (6 s),
+and that jar, as the JVM-hosted compiler, matches the JS-hosted one byte for byte on the bootstrap
+smoke list (76 same, 0 different; `default` and the profile).
+
+## 4e. Profile flip 1 (phase 5, H16): `hashIntrinsic`, `hashedSpine`, `arrayTemplates` on
+
+2026-12-13, one step, after the JVM lowering of `eco.hash*`/`eco.hashed.*` (plan 06) and of the
+`eco.array.*` callback ops (plan 07) passed their fixtures: the three keys are `true` in
+`test/jvm/eco-jvm-profile.json`, `Config.jvmProfile` forces them `True` (a jar build always gets
+them; an `eco-config.json` that sets one `false` gets the usual warning), the copy in
+`ConfigJvmProfileTest` follows, JVM_PROFILE_001 is updated, and `jvm_corpus.py` drops
+`eco.hashed.view/value` from `VALUE_WORD_OPS`, puts the kept ops (`jvm:eco.hash`,
+`jvm:eco.hashed.view`, `jvm:eco.array.foldl/map`) in the sample target and adds `hashIntrinsic`
+and `arrayTemplates` to `PROFILE_FLIP`. The settings hash under the profile gains `arrtmpl=1` and
+`hash=1` and loses `hsp=0`, so no JVM artifact of the old profile is reused. To restore the old
+profile, set the three keys back to `false` in those places (the pre-flip copies are in
+`/tmp/jvm5/p05/flip1/pre/`). Validation (eco-jvmc md5 `feedd6a6…`, runtime jar `d92bdd11…`):
+Config/profile elm tests 94/94; JVM E2E tier (`--strings-check=log --java-opt
+-Deco.arrays.check=true`, the corpus recompiled under the new profile) 1,911 pass / 2 fail / 6 skip,
+the 2 being the timing-sensitive `eco-system/LiveHttpUpgradeGoneTest` and `WebSocketHeartbeatTest`
+under a load average of ~40, both passing when rerun alone; BOXES 33/33 within limit and the
+box counts identical to the last full-tier report; strings check 0 records of missed producers;
+stress 115/115; MLIR fixtures 243/243; jar-output 9/9; kernel ABI G1 77/77. The compiler's kernel
+census (`research2/compiler-kernels-jvm-profile.tsv`, regenerated from the new M1) drops from 134
+to 127 symbols (`FNV_hash`, `FNV_value`, `JsArray_foldr/map/indexedMap_Int/initialize_Int/
+initialize_Int_Int` no longer called), 127/127 resolve. Bootstrap (`jvm-bootstrap`, which rebuilt
+eco-jvmc to `07eda230…`; jar `dc235dd0…`): M1 == M2 (14,612,725 bytes), jar1 == jar2 == jar3
+(33,401,542 bytes); J1a 12:27 (9.0 GiB peak), J2 1:25 (11.8 GiB), J2j 1:24 (7.7 GiB).
+
+## 4f. Profile flip 2 (phase 5, H16): `stringTemplates` on
+
+2026-12-13, one step, after eco-jvmc lowered the String/Parser template ops (`eco.string.foldl/
+foldr/any/all/map/filter`, `eco.parser.is_sub_char`, helper `eco.runtime.StringLoops`): the key
+`"stringTemplates": true` is in `test/jvm/eco-jvm-profile.json` and the `ConfigJvmProfileTest`
+copy, `Config.jvmProfile` forces it (`ProfileSetting "stringTemplates" True stringTemplatesOn`),
+the pin test in `ConfigCompilerSwitchesTest` now expects it on (and `stmpl=1` in the hash),
+JVM_PROFILE_001 is updated and `jvm_corpus.py` `PROFILE_FLIP` gains `stringTemplates: false`.
+`spanIntrinsics` stays off, so the hash under the profile gains `stmpl=1`. Restore: remove the key
+and the `ProfileSetting` (pre-flip copies in `/tmp/jvm5/p05/flip2/pre/`). Validation (eco-jvmc `07eda230…`, runtime jar snapshot `44316acb…` with
+`eco.runtime.StringLoops`, private runner build dir): Config/profile elm tests 93/93; JVM E2E tier
+(`--strings-check` in throw mode, `-Deco.arrays.check=true`, corpus recompiled under the new
+profile; 221 programs carry template ops) 1,913 pass / 0 fail / 6 skip, 0 string records, BOXES
+33/33 with counts identical to flip 1; stress 115/115 (0 string records); MLIR fixtures 243/243;
+jar-output 9/9; kernel ABI G1 77/77. The compiler under the profile (J1a recipe) has 26 template
+ops and its kernel census drops from 127 to 122 symbols (`String_all/filter/foldl/foldr/map` no
+longer called; `research2/compiler-kernels-jvm-profile.tsv` regenerated), 122/122 resolve, and
+eco-jvmc lowers it.
 
 ## 5. Shapes the lowering relies on
 

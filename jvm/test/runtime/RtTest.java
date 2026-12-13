@@ -103,13 +103,13 @@ public final class RtTest {
 
         // String.
         t.ok("append Empty Empty", Rt.stringAppend(NIL, NIL) == Empty.INSTANCE);
-        t.eq("append Empty s", "ab", Rt.stringAppend(NIL, "ab"));
-        t.eq("append s Empty", "ab", Rt.stringAppend("ab", NIL));
-        t.eq("append", "abcd", Rt.stringAppend("ab", "cd"));
+        t.eq("append Empty s", "ab", Rt.stringAppend(NIL, s("ab")));
+        t.eq("append s Empty", "ab", Rt.stringAppend(s("ab"), NIL));
+        t.eq("append", "abcd", Rt.stringAppend(s("ab"), s("cd")));
         t.eq("length Empty", 0L, Rt.stringLength(NIL));
-        t.eq("length in UTF-16 units", 3L, Rt.stringLength("a😀"));
+        t.eq("length in UTF-16 units", 3L, Rt.stringLength(s("a😀")));
         t.eq("stringEq", 1, Rt.stringEq(NIL, NIL));
-        t.eq("stringEq content", 0, Rt.stringEq("a", "b"));
+        t.eq("stringEq content", 0, Rt.stringEq(s("a"), s("b")));
         t.eq("fromInt", "-42", Rt.stringFromInt(-42));
         t.eq("fromFloat", "0.1", Rt.stringFromFloat(0.1));
         t.eq("str of Empty", "", Rt.str(NIL));
@@ -134,8 +134,8 @@ public final class RtTest {
 
         // eco.dbg with two operands (Rt.dbg2, sub-plan 05): the same text as Rt.dbg.
         eco.runtime.TypeTable.register(new String[] {"ecotypetable 1\ntypes 2\n0 0 4\n1 0 0\n"});
-        String viaDbg = eco.runtime.DebugOutput.capture(() -> Rt.dbg(new Object[] {"lbl", i(42)}, new long[] {0, 1}));
-        String viaDbg2 = eco.runtime.DebugOutput.capture(() -> Rt.dbg2(i(42), 1, "lbl", 0));
+        String viaDbg = eco.runtime.DebugOutput.capture(() -> Rt.dbg(new Object[] {s("lbl"), i(42)}, new long[] {0, 1}));
+        String viaDbg2 = eco.runtime.DebugOutput.capture(() -> Rt.dbg2(i(42), 1, s("lbl"), 0));
         t.eq("dbg2 prints as dbg", viaDbg, viaDbg2);
         t.eq("dbg2 text", "lbl: 42\n", viaDbg2);
 
@@ -145,7 +145,7 @@ public final class RtTest {
                 eco.runtime.DebugOutput.capture(() -> Rt.dbgUntyped(Double.valueOf(1.5))));
         t.eq("dbgUntyped Char", "[eco.dbg] 'a'\n",
                 eco.runtime.DebugOutput.capture(() -> Rt.dbgUntyped(Rt.boxChar('a'))));
-        t.eq("dbgUntyped String", "[eco.dbg] \"hi\"\n", eco.runtime.DebugOutput.capture(() -> Rt.dbgUntyped("hi")));
+        t.eq("dbgUntyped String", "[eco.dbg] \"hi\"\n", eco.runtime.DebugOutput.capture(() -> Rt.dbgUntyped(s("hi"))));
         t.eq("dbgUntyped Empty", "[eco.dbg] <empty>\n",
                 eco.runtime.DebugOutput.capture(() -> Rt.dbgUntyped(Empty.INSTANCE)));
 

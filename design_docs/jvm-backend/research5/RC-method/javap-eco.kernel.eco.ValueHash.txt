@@ -1,0 +1,405 @@
+Compiled from "ValueHash.java"
+public final class eco.kernel.eco.ValueHash {
+  static final int K_INT;
+
+  static final int K_FLOAT;
+
+  static final int K_CHAR;
+
+  static final int K_STRING;
+
+  static final int K_EMPTY;
+
+  static final int K_CONST;
+
+  static final int K_TUPLE;
+
+  static final int K_LIST;
+
+  static final int K_LIST_END;
+
+  static final int K_CUSTOM;
+
+  static final int K_RECORD;
+
+  static final int K_ARRAY;
+
+  static final int K_DICT;
+
+  static final int K_SEQDICT;
+
+  static final int K_OTHER;
+
+  static final int K_TAG;
+
+  static final int K_BYTES;
+
+  static final int K_HASHED;
+
+  static final int K_JSON_ARRAY;
+
+  static final int K_JSON_OBJECT;
+
+  static final int MAX_DEPTH;
+
+  static final int MAX_ITEMS;
+
+  static final int JSON_OBJECT_MEMBERS_HASHED;
+
+  static final int JSON_MEMBER_ITEMS;
+
+  static final int CTOR_DICT_NODE;
+
+  static final int CTOR_SEQDICT;
+
+  static final int JSON_INT;
+
+  static final int JSON_FLOAT;
+
+  static final int JSON_ARRAY;
+
+  static final int JSON_ARRAY_CHUNKED;
+
+  static final int JSON_OBJECT;
+
+  static final int JSON_VIEW;
+
+  static final int TAG_CUSTOM;
+
+  static final int TAG_CLOSURE;
+
+  static final int TAG_PROCESS;
+
+  static final int TAG_TASK;
+
+  static final long WORD_FALSE;
+
+  static final long WORD_TRUE;
+
+  static final long WORD_NULL_CONS;
+
+  static final int NULL_CONS_MAX;
+
+  static final int FNV_OFFSET;
+
+  static final int FNV_PRIME;
+
+  private eco.kernel.eco.ValueHash();
+    Code:
+         0: aload_0
+         1: invokespecial #1                  // Method java/lang/Object."<init>":()V
+         4: return
+
+  public static long hash(java.lang.Object);
+    Code:
+         0: aload_0
+         1: instanceof    #7                  // class eco/kernel/eco/Hashed
+         4: ifeq          17
+         7: aload_0
+         8: checkcast     #7                  // class eco/kernel/eco/Hashed
+        11: astore_1
+        12: aload_1
+        13: invokevirtual #9                  // Method eco/kernel/eco/Hashed.hashLong:()J
+        16: lreturn
+        17: new           #13                 // class eco/kernel/eco/ValueHash$Hasher
+        20: dup
+        21: invokespecial #15                 // Method eco/kernel/eco/ValueHash$Hasher."<init>":()V
+        24: astore_1
+        25: aload_1
+        26: aload_0
+        27: iconst_0
+        28: invokevirtual #16                 // Method eco/kernel/eco/ValueHash$Hasher.boxed:(Ljava/lang/Object;I)V
+        31: aload_1
+        32: getfield      #20                 // Field eco/kernel/eco/ValueHash$Hasher.h:I
+        35: invokestatic  #24                 // Method finish:(I)I
+        38: i2l
+        39: ldc2_w        #30                 // long 4294967295l
+        42: land
+        43: lreturn
+
+  public static long hashInt(long);
+    Code:
+         0: new           #13                 // class eco/kernel/eco/ValueHash$Hasher
+         3: dup
+         4: invokespecial #15                 // Method eco/kernel/eco/ValueHash$Hasher."<init>":()V
+         7: astore_2
+         8: aload_2
+         9: iconst_1
+        10: invokevirtual #32                 // Method eco/kernel/eco/ValueHash$Hasher.mix:(I)V
+        13: aload_2
+        14: lload_0
+        15: invokevirtual #36                 // Method eco/kernel/eco/ValueHash$Hasher.mix64:(J)V
+        18: aload_2
+        19: getfield      #20                 // Field eco/kernel/eco/ValueHash$Hasher.h:I
+        22: invokestatic  #24                 // Method finish:(I)I
+        25: i2l
+        26: ldc2_w        #30                 // long 4294967295l
+        29: land
+        30: lreturn
+
+  public static long hashFloat(double);
+    Code:
+         0: new           #13                 // class eco/kernel/eco/ValueHash$Hasher
+         3: dup
+         4: invokespecial #15                 // Method eco/kernel/eco/ValueHash$Hasher."<init>":()V
+         7: astore_2
+         8: aload_2
+         9: dload_0
+        10: invokevirtual #40                 // Method eco/kernel/eco/ValueHash$Hasher.floatValue:(D)V
+        13: aload_2
+        14: getfield      #20                 // Field eco/kernel/eco/ValueHash$Hasher.h:I
+        17: invokestatic  #24                 // Method finish:(I)I
+        20: i2l
+        21: ldc2_w        #30                 // long 4294967295l
+        24: land
+        25: lreturn
+
+  public static long hashChar(int);
+    Code:
+         0: new           #13                 // class eco/kernel/eco/ValueHash$Hasher
+         3: dup
+         4: invokespecial #15                 // Method eco/kernel/eco/ValueHash$Hasher."<init>":()V
+         7: astore_1
+         8: aload_1
+         9: iconst_3
+        10: invokevirtual #32                 // Method eco/kernel/eco/ValueHash$Hasher.mix:(I)V
+        13: aload_1
+        14: iload_0
+        15: invokevirtual #32                 // Method eco/kernel/eco/ValueHash$Hasher.mix:(I)V
+        18: aload_1
+        19: getfield      #20                 // Field eco/kernel/eco/ValueHash$Hasher.h:I
+        22: invokestatic  #24                 // Method finish:(I)I
+        25: i2l
+        26: ldc2_w        #30                 // long 4294967295l
+        29: land
+        30: lreturn
+
+  static java.util.List<eco.runtime.Custom> seqDictEntryNodes(eco.runtime.Custom);
+    Code:
+         0: new           #44                 // class java/util/ArrayList
+         3: dup
+         4: invokespecial #46                 // Method java/util/ArrayList."<init>":()V
+         7: astore_1
+         8: aload_0
+         9: aload_1
+        10: invokedynamic #47,  0             // InvokeDynamic #0:visit:(Ljava/util/List;)Leco/kernel/eco/ValueHash$Hasher$EntryVisitor;
+        15: invokestatic  #51                 // Method eco/kernel/eco/ValueHash$Hasher.forEachSeqDictEntry:(Leco/runtime/Custom;Leco/kernel/eco/ValueHash$Hasher$EntryVisitor;)Z
+        18: pop
+        19: aload_1
+        20: areturn
+
+  static java.util.List<java.lang.Object> seqDictEntries(eco.runtime.Custom);
+    Code:
+         0: new           #44                 // class java/util/ArrayList
+         3: dup
+         4: invokespecial #46                 // Method java/util/ArrayList."<init>":()V
+         7: astore_1
+         8: aload_0
+         9: aload_1
+        10: invokedynamic #55,  0             // InvokeDynamic #1:visit:(Ljava/util/List;)Leco/kernel/eco/ValueHash$Hasher$EntryVisitor;
+        15: invokestatic  #51                 // Method eco/kernel/eco/ValueHash$Hasher.forEachSeqDictEntry:(Leco/runtime/Custom;Leco/kernel/eco/ValueHash$Hasher$EntryVisitor;)Z
+        18: pop
+        19: aload_1
+        20: areturn
+
+  static int fmix32(int);
+    Code:
+         0: iload_0
+         1: iload_0
+         2: bipush        16
+         4: iushr
+         5: ixor
+         6: istore_0
+         7: iload_0
+         8: ldc           #56                 // int -2048144789
+        10: imul
+        11: istore_0
+        12: iload_0
+        13: iload_0
+        14: bipush        13
+        16: iushr
+        17: ixor
+        18: istore_0
+        19: iload_0
+        20: ldc           #57                 // int -1028477387
+        22: imul
+        23: istore_0
+        24: iload_0
+        25: iload_0
+        26: bipush        16
+        28: iushr
+        29: ixor
+        30: istore_0
+        31: iload_0
+        32: ireturn
+
+  static int nonZero(int);
+    Code:
+         0: iload_0
+         1: ifne          8
+         4: iconst_1
+         5: goto          9
+         8: iload_0
+         9: ireturn
+
+  static int finish(int);
+    Code:
+         0: iload_0
+         1: invokestatic  #58                 // Method fmix32:(I)I
+         4: invokestatic  #61                 // Method nonZero:(I)I
+         7: ireturn
+
+  static int stringRaw(java.lang.String);
+    Code:
+         0: new           #64                 // class java/util/zip/CRC32C
+         3: dup
+         4: invokespecial #66                 // Method java/util/zip/CRC32C."<init>":()V
+         7: astore_1
+         8: aload_0
+         9: invokevirtual #67                 // Method java/lang/String.length:()I
+        12: istore_2
+        13: iconst_2
+        14: iload_2
+        15: imul
+        16: sipush        8192
+        19: invokestatic  #73                 // Method java/lang/Math.min:(II)I
+        22: newarray       byte
+        24: astore_3
+        25: iconst_0
+        26: istore        4
+        28: iload         4
+        30: iload_2
+        31: if_icmpge     98
+        34: iconst_0
+        35: istore        5
+        37: iload         4
+        39: iload_2
+        40: if_icmpge     87
+        43: iload         5
+        45: aload_3
+        46: arraylength
+        47: if_icmpge     87
+        50: aload_0
+        51: iload         4
+        53: iinc          4, 1
+        56: invokevirtual #79                 // Method java/lang/String.charAt:(I)C
+        59: istore        6
+        61: aload_3
+        62: iload         5
+        64: iinc          5, 1
+        67: iload         6
+        69: i2b
+        70: bastore
+        71: aload_3
+        72: iload         5
+        74: iinc          5, 1
+        77: iload         6
+        79: bipush        8
+        81: iushr
+        82: i2b
+        83: bastore
+        84: goto          37
+        87: aload_1
+        88: aload_3
+        89: iconst_0
+        90: iload         5
+        92: invokevirtual #83                 // Method java/util/zip/CRC32C.update:([BII)V
+        95: goto          28
+        98: aload_1
+        99: invokevirtual #87                 // Method java/util/zip/CRC32C.getValue:()J
+       102: l2i
+       103: iconst_m1
+       104: ixor
+       105: ireturn
+
+  static int stringHash(java.lang.String);
+    Code:
+         0: aload_0
+         1: invokestatic  #90                 // Method stringRaw:(Ljava/lang/String;)I
+         4: aload_0
+         5: invokevirtual #67                 // Method java/lang/String.length:()I
+         8: ixor
+         9: invokestatic  #58                 // Method fmix32:(I)I
+        12: invokestatic  #61                 // Method nonZero:(I)I
+        15: ireturn
+
+  static int bytesRaw(byte[]);
+    Code:
+         0: new           #64                 // class java/util/zip/CRC32C
+         3: dup
+         4: invokespecial #66                 // Method java/util/zip/CRC32C."<init>":()V
+         7: astore_1
+         8: aload_1
+         9: aload_0
+        10: iconst_0
+        11: aload_0
+        12: arraylength
+        13: invokevirtual #83                 // Method java/util/zip/CRC32C.update:([BII)V
+        16: aload_1
+        17: invokevirtual #87                 // Method java/util/zip/CRC32C.getValue:()J
+        20: l2i
+        21: iconst_m1
+        22: ixor
+        23: ireturn
+
+  static boolean floatIsInt(double);
+    Code:
+         0: dload_0
+         1: ldc2_w        #94                 // double -9.223372036854776E18d
+         4: dcmpl
+         5: iflt          16
+         8: dload_0
+         9: ldc2_w        #96                 // double 9.223372036854776E18d
+        12: dcmpg
+        13: iflt          18
+        16: iconst_0
+        17: ireturn
+        18: dload_0
+        19: d2l
+        20: l2d
+        21: dload_0
+        22: dcmpl
+        23: ifeq          28
+        26: iconst_0
+        27: ireturn
+        28: dload_0
+        29: dconst_0
+        30: dcmpl
+        31: ifne          42
+        34: dconst_1
+        35: dload_0
+        36: ddiv
+        37: dconst_0
+        38: dcmpg
+        39: iflt          46
+        42: iconst_1
+        43: goto          47
+        46: iconst_0
+        47: ireturn
+
+  private static boolean lambda$seqDictEntries$0(java.util.List, eco.runtime.Custom);
+    Code:
+         0: aload_0
+         1: aload_1
+         2: iconst_2
+         3: invokevirtual #98                 // Method eco/runtime/Custom.get:(I)Ljava/lang/Object;
+         6: invokeinterface #104,  2          // InterfaceMethod java/util/List.add:(Ljava/lang/Object;)Z
+        11: pop
+        12: aload_0
+        13: aload_1
+        14: iconst_3
+        15: invokevirtual #98                 // Method eco/runtime/Custom.get:(I)Ljava/lang/Object;
+        18: invokeinterface #104,  2          // InterfaceMethod java/util/List.add:(Ljava/lang/Object;)Z
+        23: pop
+        24: iconst_1
+        25: ireturn
+
+  private static boolean lambda$seqDictEntryNodes$0(java.util.List, eco.runtime.Custom);
+    Code:
+         0: aload_0
+         1: aload_1
+         2: invokeinterface #104,  2          // InterfaceMethod java/util/List.add:(Ljava/lang/Object;)Z
+         7: pop
+         8: iconst_1
+         9: ireturn
+}

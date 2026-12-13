@@ -46,6 +46,8 @@ struct JarJob {
     // "jvm-stack-mlir" (after jvm-stackify, stack form); for these two -o is a file, "-" or empty
     // for stdout.
     std::string emit = "jar";
+    // The literal-initialiser split threshold in bytes (0: ConvertOptions' default); for tests.
+    size_t literal_split_bytes = 0;
 };
 
 /**

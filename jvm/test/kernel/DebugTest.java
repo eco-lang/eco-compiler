@@ -3,6 +3,7 @@ package kernel;
 import static kernel.support.KT.*;
 
 import eco.kernel.elm.Debug;
+import eco.runtime.Rt;
 import eco.runtime.DebugOutput;
 import eco.runtime.TypeTable;
 import java.io.ByteArrayOutputStream;
@@ -19,6 +20,11 @@ import kernel.support.KT;
  * DebugTodoPendingTimerTest.elm ("Debug.todo: fn", nothing after, EXIT: 1).
  */
 public final class DebugTest {
+    /** A test input: the Elm String value of Java text (EStrs.fromJava; Empty for ""). */
+    private static Object es(String s) {
+        return eco.runtime.EStrs.fromJava(s);
+    }
+
     private DebugTest() {}
 
     record Result(int status, String out, String err) {}
@@ -60,14 +66,14 @@ public final class DebugTest {
         // log: returns its value; label raw, value untyped
         Object v = ints(1, 2);
         Object[] ret = new Object[1];
-        String logged = DebugOutput.capture(() -> ret[0] = Debug.log("xs", v));
+        String logged = DebugOutput.capture(() -> ret[0] = Debug.log(es("xs"), v));
         t.same("log returns the value", v, ret[0]);
         t.eq("log text", "xs: [1,2]\n", logged);
-        t.eq("log empty label", ": \"a\"\n", DebugOutput.capture(() -> Debug.log(NIL, "a")));
+        t.eq("log empty label", ": \"a\"\n", DebugOutput.capture(() -> Debug.log(NIL, es("a"))));
 
         // toString untyped (the closure-value form)
         t.eq("toString list", "[1,2]", Debug.toString(v));
-        t.eq("toString string", "\"hi\"", Debug.toString("hi"));
+        t.eq("toString string", "\"hi\"", Debug.toString(es("hi")));
         t.eq("toString Float", "1.5", Debug.toString(f(1.5)));
         t.eq("toString tuple", "(1,'c')", Debug.toString(eco.runtime.Rt.tuple2(i(1), c('c'))));
 
@@ -75,14 +81,14 @@ public final class DebugTest {
         t.eq("typed \"\"", "\"\"", Debug.toString_typed(NIL, 0));
         t.eq("typed []", "[]", Debug.toString_typed(NIL, 2));
         t.eq("typed List Int", "[3,4]", Debug.toString_typed(ints(3, 4), 2));
-        t.eq("typed List String", "[\"a\",\"\"]", Debug.toString_typed(list("a", NIL), 5));
+        t.eq("typed List String", "[\"a\",\"\"]", Debug.toString_typed(list(es("a"), NIL), 5));
         t.eq("typed_Int", "-7", Debug.toString_typed_Int(-7, 1));
         t.eq("typed_Float", "0.1", Debug.toString_typed_Float(0.1, 3));
         t.eq("typed_Float integral", "2", Debug.toString_typed_Float(2.0, 3));
         t.eq("typed_Float NaN", "NaN", Debug.toString_typed_Float(Double.NaN, 3));
         t.eq("typed_Char", "'x'", Debug.toString_typed_Char('x', 4));
         t.eq("typed unknown id falls back to untyped", "[5]", Debug.toString_typed(ints(5), 999));
-        t.ok("toString of \"\" is never a zero-length String", Debug.toString_typed(NIL, 0) instanceof String);
+        t.ok("toString of \"\" is never a zero-length String", Rt.isStr(Debug.toString_typed(NIL, 0)));
 
         // todo (child JVMs)
         Result r = run("todo");

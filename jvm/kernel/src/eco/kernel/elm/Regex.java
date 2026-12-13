@@ -5,6 +5,9 @@ import eco.kernel.elm.regex.Program;
 import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
+import eco.runtime.EStr;
+import eco.runtime.EStrBuilder;
+import eco.runtime.EStrs;
 import eco.runtime.Empty;
 import eco.runtime.Record;
 import eco.runtime.Rt;
@@ -24,12 +27,43 @@ import eco.runtime.Shapes;
  * {@code n} no limit. Only the engine's own failure (an invalid pattern, or a match that runs out of
  * its backtracking budget) is caught; anything else, such as an exception thrown by the replacer,
  * propagates (RegexExports.cpp:36-39).
+ *
+ * <p>Strings (phase 5, H4/H7): the subject is handed to the engine as its UTF-16 units, one copy
+ * as natively (RegexExports.cpp converts to {@code std::u16string}), or the char-form array itself
+ * when the String is exactly that array; a rope is flattened once (cached in the node). Matches,
+ * groups and split pieces are slices of the subject ({@link EStrs#sub}: at most 128 units copied,
+ * longer ones share); a replacement is built in an {@link EStrBuilder}. The pattern goes to the
+ * engine as Java text: it is compiled once and is the intern table's key.
  */
 public final class Regex {
     private Regex() {}
 
     /** {@code CTOR_REGEX} (RegexExports.cpp:66). */
     private static final int CTOR_REGEX = 0xFF00;
+
+    /** A String value as Empty or its flat run (a rope's flat copy is cached in the node). */
+    private static Object flatSubject(Object str) {
+        Object s = Rt.estr(str);
+        return s == Empty.INSTANCE ? s : EStrs.flat(s);
+    }
+
+    /**
+     * The UTF-16 units of {@code subj} (Empty or an {@link EStr}) for the engine, which only reads
+     * them: the char-form array itself when the run is that whole array, else a copy.
+     */
+    private static char[] units(Object subj) {
+        if (subj instanceof EStr e) {
+            char[] w = e.wideArray();
+            int n = e.length();
+            if (w != null && e.offset() == 0 && w.length == n) {
+                return w;
+            }
+            char[] c = new char[n];
+            EStrs.copyUnits(e, 0, n, c, 0);
+            return c;
+        }
+        return new char[0];
+    }
 
     /** The id of {@code never}'s pattern, compiled on the first call (RegexExports.cpp:304). */
     private static long neverId;
@@ -108,7 +142,7 @@ public final class Regex {
             return Boolean.FALSE;
         }
         try {
-            return Engine.search(re, Rt.str(str)) ? Boolean.TRUE : Boolean.FALSE;
+            return Engine.search(re, units(flatSubject(str))) ? Boolean.TRUE : Boolean.FALSE;
         } catch (Engine.RegexError e) {
             return Boolean.FALSE;
         }
@@ -120,17 +154,17 @@ public final class Regex {
      * match, submatches; a group that did not participate is Nothing, one that matched the empty
      * string {@code Just ""}.
      */
-    private static Object createMatch(java.lang.String subject, Engine.Iterator it, long number) {
+    private static Object createMatch(Object subject, Engine.Iterator it, long number) {
         Object submatches = Empty.INSTANCE;
         for (int i = it.groupCount(); i >= 1; --i) {
             int s = it.groupStart(i);
             Object v = s >= 0
-                    ? Shapes.custom(0, new Object[] {Str.out(subject.substring(s, it.groupEnd(i)))})
+                    ? Shapes.custom(0, new Object[] {EStrs.sub(subject, s, it.groupEnd(i))})
                     : Empty.INSTANCE;
             submatches = Shapes.cons(v, submatches);
         }
         int at = it.position();
-        Object match = Str.out(subject.substring(at, at + it.length()));
+        Object match = EStrs.sub(subject, at, at + it.length());
         return Shapes.recordJJOO(at, number, match, submatches);
     }
 
@@ -156,11 +190,11 @@ public final class Regex {
         if (re == null) {
             return Empty.INSTANCE;
         }
-        java.lang.String subject = Rt.str(str);
+        Object subject = flatSubject(str);
         java.util.ArrayList<Object> matches = new java.util.ArrayList<>();
         long matchNum = 0;
         try {
-            for (Engine.Iterator it = new Engine.Iterator(re, subject); !it.done(); it.next()) {
+            for (Engine.Iterator it = new Engine.Iterator(re, units(subject)); !it.done(); it.next()) {
                 if (n > 0 && matchNum >= n) {
                     break;
                 }
@@ -187,12 +221,12 @@ public final class Regex {
         if (n == 0) {
             return str;
         }
-        java.lang.String subject = Rt.str(str);
-        StringBuilder result = new StringBuilder();
+        Object subject = flatSubject(str);
+        EStrBuilder result = new EStrBuilder();
         int lastEnd = 0;
         long matchNum = 0;
         try {
-            for (Engine.Iterator it = new Engine.Iterator(re, subject); !it.done(); it.next()) {
+            for (Engine.Iterator it = new Engine.Iterator(re, units(subject)); !it.done(); it.next()) {
                 if (n > 0 && matchNum >= n) {
                     break;
                 }
@@ -201,15 +235,15 @@ public final class Regex {
                 result.append(subject, lastEnd, matchStart);
                 Object matchRecord = createMatch(subject, it, matchNum + 1);
                 Object replacement = ((Closure) closure).call1(matchRecord);
-                result.append(Rt.str(replacement));
+                result.append(Rt.estr(replacement));
                 lastEnd = matchStart + matchLen;
                 ++matchNum;
             }
-            result.append(subject, lastEnd, subject.length());
+            result.append(subject, lastEnd, EStrs.length(subject));
         } catch (Engine.RegexError e) {
             return str;
         }
-        return Str.out(result);
+        return result.build();
     }
 
     /**
@@ -222,25 +256,25 @@ public final class Regex {
         if (re == null) {
             return Shapes.cons(str, Empty.INSTANCE);
         }
-        java.lang.String subject = Rt.str(str);
-        if (n == 0 || subject.isEmpty()) {
+        Object subject = flatSubject(str);
+        if (n == 0 || subject == Empty.INSTANCE) {
             return Shapes.cons(str, Empty.INSTANCE);
         }
         java.util.ArrayList<Object> parts = new java.util.ArrayList<>();
         int lastEnd = 0;
         long splitCount = 0;
         try {
-            for (Engine.Iterator it = new Engine.Iterator(re, subject); !it.done(); it.next()) {
+            for (Engine.Iterator it = new Engine.Iterator(re, units(subject)); !it.done(); it.next()) {
                 if (n > 0 && splitCount >= n) {
                     break;
                 }
                 int matchStart = it.position();
                 int matchLen = it.length();
-                parts.add(Str.out(subject.substring(lastEnd, matchStart)));
+                parts.add(EStrs.sub(subject, lastEnd, matchStart));
                 lastEnd = matchStart + matchLen;
                 ++splitCount;
             }
-            parts.add(Str.out(subject.substring(lastEnd)));
+            parts.add(EStrs.sub(subject, lastEnd, EStrs.length(subject)));
         } catch (Engine.RegexError e) {
             return Shapes.cons(str, Empty.INSTANCE);
         }

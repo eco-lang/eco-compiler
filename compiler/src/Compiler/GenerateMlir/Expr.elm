@@ -96,6 +96,7 @@ rebuilds the tuple after the case.
 import Array exposing (Array)
 import Compiler.Core.Annotation exposing (Region)
 import Compiler.Core.Name as Name
+import Compiler.Config as Config
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
@@ -1360,7 +1361,9 @@ configuration and the SSA types of the operands.
 `StringLength`, `AppendString`, `AppendList` and `StringOrderCompare` are
 admitted when their configuration flag is on. The intrinsics that compile to
 span sequences (`spanIntrinsic`: JsArray's, String's slice, reverse, affixes,
-case, toInt, cons and append, and elm/parser's) also need `spanIntrinsics`.
+case, toInt and cons, and elm/parser's) also need `spanIntrinsics`.
+`AppendString` does not: while `spanIntrinsics` is off it is the plain
+`eco.string.append` (`Intrinsics.generateOperationOps`, H13).
 `ValueEq` also needs both
 operands to be an `!eco.value` already (`StringEq` needs only that), because the intrinsic path can unbox
 but not box, and an operand may arrive as a value aggregate; so does
@@ -1426,7 +1429,8 @@ gateIntrinsic ctx intrinsic =
 {-| Whether `operation` compiles to a span sequence (`Compiler.GenerateMlir.ArraySpan`,
 `StringSpan`, `ParserSpan`), and so is admitted only under `spanIntrinsics`.
 `StringLength`, a single `eco.span.length` of a String, is left to
-`stringLengthOp`.
+`stringLengthOp`, and `AppendString`, which without spans is one
+`eco.string.append`, to `appendSplit`.
 -}
 spanIntrinsic : KernelIntrinsics.Operation a -> Bool
 spanIntrinsic operation =
@@ -1468,9 +1472,6 @@ spanIntrinsic operation =
             True
 
         KernelIntrinsics.StringCons _ _ ->
-            True
-
-        KernelIntrinsics.AppendString _ _ ->
             True
 
         KernelIntrinsics.ParserIsAsciiCode _ _ _ ->
@@ -1527,10 +1528,12 @@ For `ConstructList` the tail is boxed, and the head is boxed into a boxed slot
 or unboxed into a primitive one, before the `eco.construct.list`. An
 `Operation`'s operands are converted by `Intrinsics.unboxOperands`, which only
 unboxes, and its operations come from `Intrinsics.generateOperationOps`.
+`argTypes` are the Mono types of the call's arguments; a `ValueEq` records the
+first one on its `eco.value.eq` under `valueEqTypes` (`Intrinsics.withValueEqType`).
 
 -}
-generateIntrinsic : Ctx.Context -> List MlirOp -> KernelIntrinsics.Intrinsic ( String, MlirType ) -> ExprResult
-generateIntrinsic ctx argOps intrinsic =
+generateIntrinsic : Ctx.Context -> List MlirOp -> List Mono.MonoType -> KernelIntrinsics.Intrinsic ( String, MlirType ) -> ExprResult
+generateIntrinsic ctx argOps argTypes intrinsic =
     case intrinsic of
         KernelIntrinsics.ConstructList { headMlirType } ( headVar, headSsaTy ) ( tailVar, tailSsaTy ) ->
             let
@@ -1573,11 +1576,19 @@ generateIntrinsic ctx argOps intrinsic =
 
                 ( ctx3, operationOps ) =
                     Intrinsics.generateOperationOps ctx2 operands resVar
+
+                ( ctx4, typedOps ) =
+                    case ( operation, argTypes ) of
+                        ( KernelIntrinsics.ValueEq _ _ _, operandType :: _ ) ->
+                            Intrinsics.withValueEqType operandType ctx3 operationOps
+
+                        _ ->
+                            ( ctx3, operationOps )
             in
-            { ops = argOps ++ unboxOps ++ operationOps
+            { ops = argOps ++ unboxOps ++ typedOps
             , resultVar = resVar
             , resultType = Intrinsics.operationResultMlirType operation
-            , ctx = ctx3
+            , ctx = ctx4
             }
 
 
@@ -4254,7 +4265,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                             in
                             case maybeIntrinsic of
                                 Just intrinsic ->
-                                    generateIntrinsic ctx1 argOps intrinsic
+                                    generateIntrinsic ctx1 argOps argTypes intrinsic
 
                                 Nothing ->
                                     let
@@ -4297,7 +4308,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                 genericKernelCall () =
                     case admittedIntrinsic ctx1 home name argTypes argsWithTypes resultType of
                         Just intrinsic ->
-                            generateIntrinsic ctx1 argOps intrinsic
+                            generateIntrinsic ctx1 argOps argTypes intrinsic
 
                         Nothing ->
                             let
@@ -8690,7 +8701,8 @@ expansion applies the closure. `elem_kind` and `result_kind` are the slot kinds
 of the element read and of the callback's result, those of their ABI types.
 
 Nothing is emitted for JsArray while `arrayTemplates` is off, for String and
-elm/parser while `spanIntrinsics` is off, or when the callback's type
+elm/parser while `Config.stringTemplatesOn` is off (by default it follows
+`spanIntrinsics`), or when the callback's type
 does not take the kernel's number of arguments in its stages.
 -}
 generateArrayTemplate : Ctx.Context -> List MlirOp -> String -> String -> List Mono.MonoExpr -> List ( String, MlirType ) -> Mono.MonoType -> Mono.CallInfo -> Maybe ExprResult
@@ -8765,7 +8777,7 @@ generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInf
                     _ ->
                         Nothing
 
-            else if home == "String" && ctx.ecoConfig.spanIntrinsics then
+            else if home == "String" && Config.stringTemplatesOn ctx.ecoConfig then
                 case ( name, pairs ) of
                     ( "foldl", [ cb, acc, str ] ) ->
                         string "eco.string.foldl" cb [ accOf acc, ( str, Nothing ) ] 2 FromCallback
@@ -8819,7 +8831,7 @@ generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInf
                     _ ->
                         Nothing
 
-            else if home == "Parser" && ctx.ecoConfig.spanIntrinsics then
+            else if home == "Parser" && Config.stringTemplatesOn ctx.ecoConfig then
                 case ( name, pairs ) of
                     ( "isSubChar", [ cb, offset, str ] ) ->
                         string "eco.parser.is_sub_char" cb [ ( offset, Just Mono.MInt ), ( str, Nothing ) ] 1 RawInt

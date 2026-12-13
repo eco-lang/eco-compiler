@@ -426,14 +426,26 @@ public final class FsOps {
             if (size > MAX_ARRAY) {
                 return tooLarge();
             }
-            byte[] buf = new byte[(int) Math.max(CHUNK, Math.min(size + 1, MAX_ARRAY))];
+            // Sized to the file, so a file that does not change while read lands in its final array with no
+            // copy (the Bytes, and a String decoded from it, then keep it); a one-byte probe sees the end.
+            byte[] buf = new byte[size > 0 ? (int) size : CHUNK];
             int len = 0;
+            byte[] probe = new byte[1];
             for (;;) {
                 if (len == buf.length) {
+                    int n = c.read(ByteBuffer.wrap(probe));
+                    if (n < 0) {
+                        break;
+                    }
+                    if (n == 0) {
+                        continue;
+                    }
                     if (len >= MAX_ARRAY) {
                         return tooLarge();
                     }
-                    buf = Arrays.copyOf(buf, (int) Math.min((long) buf.length * 2, MAX_ARRAY));
+                    buf = Arrays.copyOf(buf, (int) Math.min(Math.max((long) buf.length * 2, CHUNK), MAX_ARRAY));
+                    buf[len++] = probe[0];
+                    continue;
                 }
                 int n = c.read(ByteBuffer.wrap(buf, len, Math.min(buf.length - len, CHUNK * 16)));
                 if (n < 0) {

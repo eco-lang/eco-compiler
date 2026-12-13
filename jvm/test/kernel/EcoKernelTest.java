@@ -18,6 +18,7 @@ import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.Record;
+import eco.runtime.Rt;
 import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
@@ -34,6 +35,11 @@ import kernel.support.KT;
  * Crash's text and exit status in a child JVM.
  */
 public final class EcoKernelTest {
+    /** A test input: the Elm String value of Java text (EStrs.fromJava; Empty for ""). */
+    private static Object es(String s) {
+        return eco.runtime.EStrs.fromJava(s);
+    }
+
     private EcoKernelTest() {}
 
     private static final List<String> log = new ArrayList<>();
@@ -78,17 +84,17 @@ public final class EcoKernelTest {
 
         // --- Hash (HashNegativeSeedTest.elm pins) ---
         t.eq("negEmpty", 66108864L, Hash.stringWithSeed(-1000000, NIL));
-        t.eq("negA", 34108968L, Hash.stringWithSeed(-1000000, "a"));
-        t.eq("negAb", 51854225L, Hash.stringWithSeed(-1000000, "ab"));
-        t.eq("negHello", 7079474L, Hash.stringWithSeed(-5, "hello"));
-        t.eq("pos", 943378L, Hash.stringWithSeed(23, "abc"));
+        t.eq("negA", 34108968L, Hash.stringWithSeed(-1000000, es("a")));
+        t.eq("negAb", 51854225L, Hash.stringWithSeed(-1000000, es("ab")));
+        t.eq("negHello", 7079474L, Hash.stringWithSeed(-5, es("hello")));
+        t.eq("pos", 943378L, Hash.stringWithSeed(23, es("abc")));
         t.eq("string64 of empty is the offset basis ^ seed", 0xcbf29ce484222325L ^ 7, Hash.string64(7, NIL));
         long fnv = 0xcbf29ce484222325L;
         for (char c : "hé😀".toCharArray()) {
             fnv ^= c;
             fnv *= 1099511628211L;
         }
-        t.eq("string64 is FNV-1a over UTF-16 units", fnv, Hash.string64(0, "hé😀"));
+        t.eq("string64 is FNV-1a over UTF-16 units", fnv, Hash.string64(0, es("hé😀")));
 
         // --- FNV value hash (HashIdentityTest.elm / HashedIdentityTest.elm native numbers) ---
         long max = Long.MAX_VALUE;
@@ -100,20 +106,20 @@ public final class EcoKernelTest {
                 List.of(h(ElmChar.of('a')), h(ElmChar.of(0)), h(ElmChar.of(0x10FFFF))));
         t.eq("bools", List.of(311195553L, 601926293L), List.of(h(Boolean.TRUE), h(Boolean.FALSE)));
         t.eq("strings", List.of(92598572L, 1263390026L, 770305177L, 816104831L),
-                List.of(h(NIL), h("a"), h("hello world"), h("xy".repeat(5000))));
+                List.of(h(NIL), h(es("a")), h(es("hello world")), h(es("xy".repeat(5000)))));
         t.eq("collide", List.of(2998167067L, 2998167067L, 2998167067L),
-                List.of(h("collisio"), h("klsygdlo"), h("fskwtmhm")));
+                List.of(h(es("collisio")), h(es("klsygdlo")), h(es("fskwtmhm"))));
         t.eq("values (representation-independent ones)", List.of(2963535345L, 866040821L, 2240964614L),
-                List.of(h(Shapes.tuple2(1L, "a")), h(Shapes.record(2L, 1L)),
+                List.of(h(Shapes.tuple2(1L, es("a"))), h(Shapes.record(2L, 1L)),
                         h(cons(cons(1L, 2L), cons(3L)))));
         t.eq("a nullable Just is its value: the tuple's native number", 2612630852L,
                 h(Shapes.tuple2(1.5, ElmChar.of('c'))));
         t.eq("alone", List.of(4050385010L, 3742212023L, 3448930348L, 2963535345L),
-                List.of(h(FNV.hashed_Int(42)), h(FNV.hashed("abc")), h(FNV.hashed(cons(1L, 2L, 3L))),
-                        h(FNV.hashed(Shapes.tuple2(1L, "a")))));
+                List.of(h(FNV.hashed_Int(42)), h(FNV.hashed(es("abc"))), h(FNV.hashed(cons(1L, 2L, 3L))),
+                        h(FNV.hashed(Shapes.tuple2(1L, es("a"))))));
         t.eq("fields", List.of(611092403L, 2044774761L, 3596694188L, 1482168284L, 4122524957L, 4164087311L),
                 List.of(h(Shapes.tuple2(FNV.hashed_Int(1), 2L)), h(Shapes.tuple2(2L, FNV.hashed_Int(1))),
-                        h(Shapes.record(ElmChar.of('c'), FNV.hashed("x"))),
+                        h(Shapes.record(ElmChar.of('c'), FNV.hashed(es("x")))),
                         h(Shapes.tuple2(1L, Shapes.tuple2(FNV.hashed(cons(ElmChar.of('a'))), FNV.hashed(NIL)))),
                         h(Shapes.tuple2(FNV.hashed(Shapes.tuple2(FNV.hashed_Int(1), 2L)), 3L)),
                         h(Shapes.tuple3(FNV.hashed_Int(1), FNV.hashed_Int(1), FNV.hashed_Int(2)))));
@@ -134,8 +140,8 @@ public final class EcoKernelTest {
         t.ok("a long list hashes within the item bound", h(longList) > 0);
         t.eq("JSON: an integral Float hashes as its Int",
                 h(Shapes.custom(0xFFF0, 3L)), h(Shapes.custom(0xFFF1, 3.0)));
-        Object objAB = Shapes.custom(0xFFF4, new Object[] {"a", "b"}, new Object[] {1L, 2L});
-        Object objBA = Shapes.custom(0xFFF4, new Object[] {"b", "a"}, new Object[] {2L, 1L});
+        Object objAB = Shapes.custom(0xFFF4, new Object[] {es("a"), es("b")}, new Object[] {1L, 2L});
+        Object objBA = Shapes.custom(0xFFF4, new Object[] {es("b"), es("a")}, new Object[] {2L, 1L});
         t.eq("JSON: object member order does not matter", h(objAB), h(objBA));
 
         // --- MVar ---
@@ -198,8 +204,8 @@ public final class EcoKernelTest {
         EventLoop.reset();
         String[] report = new String[2];
         spawn(then(GC.minorGC(), a -> then(GC.majorGC(), b -> {
-            report[0] = (String) a;
-            report[1] = (String) b;
+            report[0] = Rt.str(a);
+            report[1] = Rt.str(b);
             return Scheduler.succeed(NIL);
         })));
         EventLoop.runEventLoop();
@@ -222,10 +228,10 @@ public final class EcoKernelTest {
         // --- NativeDriver ---
         EventLoop.reset();
         log.clear();
-        spawn(logged("empty", NativeDriver.lowerAndLinkBytes(NIL, "/tmp/x")));
-        spawn(logged("bytes", NativeDriver.lowerAndLinkBytes(ElmBytes.wrap("module {}".getBytes(StandardCharsets.UTF_8)), "/tmp/x")));
-        spawn(logged("file", NativeDriver.lowerAndLink(-1, -1, -1, "/tmp/a.mlir", "/tmp/a", "Main")));
-        spawn(logged("jar", NativeDriver.lowerToJar("/nonexistent/eco-kernel-test.mlir", "/tmp/eco-kernel-test.jar", "Main")));
+        spawn(logged("empty", NativeDriver.lowerAndLinkBytes(NIL, es("/tmp/x"))));
+        spawn(logged("bytes", NativeDriver.lowerAndLinkBytes(ElmBytes.wrap("module {}".getBytes(StandardCharsets.UTF_8)), es("/tmp/x"))));
+        spawn(logged("file", NativeDriver.lowerAndLink(-1, -1, -1, es("/tmp/a.mlir"), es("/tmp/a"), es("Main"))));
+        spawn(logged("jar", NativeDriver.lowerToJar(es("/nonexistent/eco-kernel-test.mlir"), es("/tmp/eco-kernel-test.jar"), es("Main"))));
         EventLoop.runEventLoop();
         t.ok("empty bytes: native's text", log.contains("empty err \"Eco.NativeDriver.lowerAndLinkBytes: the MLIR is empty\""));
         t.ok("bytes: not available", log.contains("bytes err \"Eco.NativeDriver.lowerAndLinkBytes: lowering/linking failed (rc=-1): native output is not available on the JVM host\""));

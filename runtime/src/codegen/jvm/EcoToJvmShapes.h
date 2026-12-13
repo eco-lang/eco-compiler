@@ -67,8 +67,21 @@ std::string layoutLetters(mlir::Operation *op);
 // (the smaller ones are runtime classes), as keys, sorted.
 std::vector<std::string> collectLayoutKeys(mlir::ModuleOp module);
 
-// Emits the class of `key` (shapes.md §5.2). Returns "" or an error.
-std::string emitShapeClass(ModuleBuilder &builder, const std::string &key);
+// Emits the class of `key` (shapes.md §5.2), not final when `open` (a hash-slotted subclass
+// extends it). Returns "" or an error.
+std::string emitShapeClass(ModuleBuilder &builder, const std::string &key, bool open = false);
+
+// ----- Hash slots (JVM phase 5 H10; HEAP_090's analogue) -----
+// A constructor built with `hash_slot` is an instance of "eco/program/shapes/Custom<RLE>$H", a
+// subclass of its layout's class (shapeClass(false, letters): a program class, or for 1..3 slots the
+// runtime's, which are not final for this) that implements eco/runtime/HashSlot with one int
+// field `hashSlot` (0: not computed). Wide layouts (Rt.custom) have no slotted class: their hash_slot
+// is ignored and a view of one is a plain wrapper.
+std::string slottedClass(const std::string &letters);
+// The letters of every narrow constructor layout the module builds with `hash_slot`, sorted.
+std::vector<std::string> collectSlottedLayouts(mlir::ModuleOp module);
+// Emits slottedClass(letters). Returns "" or an error.
+std::string emitSlottedClass(ModuleBuilder &builder, const std::string &letters);
 
 // Registers every class of `keys` with Shapes.register (shapes.md §5.3).
 void emitRegistrations(MethodBuilder &cb, const std::vector<std::string> &keys);

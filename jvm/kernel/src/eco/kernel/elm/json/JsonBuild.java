@@ -1,6 +1,7 @@
 package eco.kernel.elm.json;
 
 import eco.runtime.Custom;
+import eco.runtime.EStrs;
 import eco.runtime.Rt;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -14,6 +15,9 @@ import java.util.HashMap;
 public final class JsonBuild {
     private JsonBuild() {}
 
+    /** The key {@code __proto__}. */
+    private static final Object PROTO = EStrs.lit("__proto__");
+
     /** {@code json::kNoIndex}: a key that is no array index. */
     static final long NO_INDEX = -1L;
 
@@ -21,17 +25,18 @@ public final class JsonBuild {
      * {@code json::arrayIndexOf}: the array index a key names, "0" to "4294967294" without leading zeros (the
      * keys a JavaScript object lists first, in numeric order), or {@link #NO_INDEX}.
      */
-    static long arrayIndexOf(String k) {
-        int n = k.length();
+    static long arrayIndexOf(Object key) {
+        Object k = Rt.estr(key);
+        int n = EStrs.length(k);
         if (n == 0 || n > 10) {
             return NO_INDEX;
         }
-        if (n > 1 && k.charAt(0) == '0') {
+        if (n > 1 && EStrs.unitAt(k, 0) == '0') {
             return NO_INDEX;
         }
         long v = 0;
         for (int i = 0; i < n; i++) {
-            char c = k.charAt(i);
+            int c = EStrs.unitAt(k, i);
             if (c < '0' || c > '9') {
                 return NO_INDEX;
             }
@@ -46,16 +51,16 @@ public final class JsonBuild {
      * array-index keys come first, ascending. Keys are Elm Strings (Empty for ""); equal texts are one key.
      */
     static Object objectOf(Object[] keys, Object[] values, int n) {
-        String[] text = new String[n];
+        Object[] text = new Object[n];
         long[] index = new long[n];
         boolean anyIndex = false;
         for (int i = 0; i < n; i++) {
-            text[i] = Rt.str(keys[i]);
+            text[i] = Rt.estr(keys[i]); // EStr/ERope/Empty: content equals and hashCode
             index[i] = arrayIndexOf(text[i]);
             anyIndex |= index[i] != NO_INDEX;
         }
         // For each key text: its first and last pair.
-        HashMap<String, int[]> firstLast = new HashMap<>();
+        HashMap<Object, int[]> firstLast = new HashMap<>();
         boolean repeat = false;
         for (int i = 0; i < n; i++) {
             int[] fl = firstLast.get(text[i]);
@@ -120,7 +125,7 @@ public final class JsonBuild {
         ArrayList<Object> ks = new ArrayList<>();
         ArrayList<Object> vs = new ArrayList<>();
         for (Object p = b; p instanceof Custom c && c.tag() == JsonValue.K_ENC_OBJECT_CELL; p = c.get(2)) {
-            if ("__proto__".equals(Rt.str(c.get(0)))) {
+            if (JsonValue.strEq(PROTO, c.get(0))) {
                 continue;
             }
             ks.add(c.get(0));

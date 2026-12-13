@@ -112,11 +112,11 @@ public final class SocketTest {
     }
 
     private static Object tcpListenLocal() {
-        return Socket.tcpListen(Rt.tuple2("127.0.0.1", 0L), Rt.tuple2(511L, Boolean.FALSE));
+        return Socket.tcpListen(Rt.tuple2(s("127.0.0.1"), 0L), Rt.tuple2(511L, Boolean.FALSE));
     }
 
     private static Object tcpConnect(long port) {
-        return Socket.tcpConnect(Rt.tuple3("127.0.0.1", port, 0L), Rt.tuple2(Boolean.FALSE, 0L));
+        return Socket.tcpConnect(Rt.tuple3(s("127.0.0.1"), port, 0L), Rt.tuple2(Boolean.FALSE, 0L));
     }
 
     public static void main(String[] args) throws Exception {
@@ -175,7 +175,7 @@ public final class SocketTest {
         t.eq("closed listener", List.of("accept after close: err (\"ECANCELED\",\"accept ECANCELED\")"), got);
 
         // --- lookup ------------------------------------------------------------------------------------------
-        got = run(then(orLog("empty", Socket.lookup(Empty.INSTANCE)), x -> then(Socket.lookup("127.0.0.1"), v -> {
+        got = run(then(orLog("empty", Socket.lookup(Empty.INSTANCE)), x -> then(Socket.lookup(s("127.0.0.1")), v -> {
             log.add("literal: " + show(v));
             return Task.succeed(Empty.INSTANCE);
         })));
@@ -183,14 +183,14 @@ public final class SocketTest {
                 got);
 
         // --- UDP ----------------------------------------------------------------------------------------------
-        Object bindLocal = Socket.udpBind(Rt.tuple2("127.0.0.1", 0L),
+        Object bindLocal = Socket.udpBind(Rt.tuple2(s("127.0.0.1"), 0L),
                 Rt.tuple3(Boolean.FALSE, Boolean.FALSE, Boolean.FALSE));
         got = run(then(bindLocal, a -> then(bindLocal, b -> {
             long aId = ((Tuple2) a).getLong(0);
             long bId = ((Tuple2) b).getLong(0);
             long bPort = ((Tuple2) ((Tuple2) b).get(1)).getLong(1);
             long aPort = ((Tuple2) ((Tuple2) a).get(1)).getLong(1);
-            return then(Socket.udpSend(Rt.tuple2("127.0.0.1", bPort), bytes("dgram"), aId),
+            return then(Socket.udpSend(Rt.tuple2(s("127.0.0.1"), bPort), bytes("dgram"), aId),
                     x -> then(Socket.udpReceive(bId), d -> {
                         Tuple2 dg = (Tuple2) d;
                         Tuple2 from = (Tuple2) dg.get(1);
@@ -205,7 +205,7 @@ public final class SocketTest {
         // --- Unix socket and peer credentials ----------------------------------------------------------------
         Path dir = Files.createTempDirectory("eco-sock-test");
         String path = dir.resolve("s.sock").toString();
-        got = run(then(Socket.unixListen(path, Rt.tuple2(Boolean.FALSE, 0600L)), lt -> {
+        got = run(then(Socket.unixListen(s(path), Rt.tuple2(Boolean.FALSE, 0600L)), lt -> {
             long lid = ((Tuple2) lt).getLong(0);
             try {
                 log.add("mode: " + java.nio.file.attribute.PosixFilePermissions.toString(
@@ -217,7 +217,7 @@ public final class SocketTest {
                     Socket.peerCredentials(connId(sc)), cr -> {
                         log.add("server cred pid self: " + ((Tuple3) cr).get(0).equals(ProcessHandle.current().pid()));
                         return Task.succeed(Empty.INSTANCE);
-                    }))), p -> then(Socket.unixConnect(path), cc -> then(Socket.peerCredentials(connId(cc)), cr -> {
+                    }))), p -> then(Socket.unixConnect(s(path)), cc -> then(Socket.peerCredentials(connId(cc)), cr -> {
                         log.add("client cred pid self: " + ((Tuple3) cr).get(0).equals(ProcessHandle.current().pid()));
                         log.add("client remote: " + show(remote(cc)));
                         return then(Socket.setNoDelay(Boolean.TRUE, connId(cc)), x -> then(sleep(300),
@@ -227,7 +227,7 @@ public final class SocketTest {
         t.eq("unix", List.of("mode: rw-------","client cred pid self: true","client remote: (1,\"" + path
                 + "\",0)","server cred pid self: true"), got);
         t.ok("socket file removed on close", !Files.exists(Path.of(path)));
-        got = run(orLog("connect missing", Socket.unixConnect(path)));
+        got = run(orLog("connect missing", Socket.unixConnect(s(path))));
         t.eq("unix missing", List.of("connect missing: err (\"ENOENT\",\"connect ENOENT " + path + "\")"), got);
         Files.deleteIfExists(dir);
 

@@ -58,7 +58,7 @@ public final class PlatformTest {
 
     private static Object perform(Object task, Closure.Fn1 toMsg) {
         Object mapped = Scheduler.andThen(fn1(v -> Scheduler.succeed(toMsg.apply(v))), task);
-        return Platform.leaf("Task", Shapes.custom(0, mapped));
+        return Platform.leaf(s("Task"), Shapes.custom(0, mapped));
     }
 
     private static Object none() {
@@ -166,7 +166,7 @@ public final class PlatformTest {
                 perform(Scheduler.succeed_Int(1), v -> s("one")),
                 perform(Scheduler.succeed_Int(2), v -> s("two")),
                 Platform.map(fn1(m -> s("mapped " + show(m))), perform(Scheduler.succeed(NIL), v -> s("three"))),
-                Platform.leaf("NoSuchManager", NIL)))));
+                Platform.leaf(s("NoSuchManager"), NIL)))));
         Object update = fn2((msg, model) -> {
             log.add(show(msg) + " @" + show(model));
             Object cmd = "\"two\"".equals(show(msg))

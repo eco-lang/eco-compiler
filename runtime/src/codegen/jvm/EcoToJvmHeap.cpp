@@ -53,6 +53,98 @@ std::vector<std::string> splitUtf8(llvm::StringRef s, size_t max) {
     return out;
 }
 
+namespace {
+
+// Pushes the java.lang.String `text`: one ldc, or for a text over the 65,535-byte constant limit the
+// pieces of splitUtf8 joined by String.concat. Returns the instruction bytes it takes.
+size_t pushJavaString(MethodBuilder &cb, const std::string &text) {
+    std::vector<std::string> pieces = splitUtf8(text, 65535);
+    cb.ldcString(pieces[0]);
+    for (size_t i = 1; i < pieces.size(); ++i) {
+        cb.ldcString(pieces[i]);
+        cb.invokeVirtual(rt::String, "concat", "(Ljava/lang/String;)Ljava/lang/String;");
+    }
+    return 3 + 6 * (pieces.size() - 1);
+}
+
+constexpr const char *EStrsC = "eco/runtime/EStrs";
+
+} // namespace
+
+void FunctionConverter::pushStringLiteral(const std::string &text) {
+    if (text.empty()) {
+        // D4/H2: no zero-length String exists beside Empty.
+        cb.getStatic(rt::Empty, "INSTANCE", "Leco/runtime/Empty;");
+    } else {
+        // H6: the class's literal field, an EStr set once by the class initialiser.
+        cb.getStatic(lits.cls, lits.fieldOf(text), rt::ObjDesc);
+    }
+}
+
+std::string emitClassLiterals(ClassBuilder &cw, const ClassLiterals &lits, size_t split_bytes) {
+    if (lits.texts.empty()) {
+        return "";
+    }
+    // Initialiser code per literal: the String (ldc_w, or pieces and concats), EStrs.lit, putstatic.
+    std::vector<size_t> cost;
+    size_t total = 0;
+    for (const std::string &t : lits.texts) {
+        size_t pieces = splitUtf8(t, 65535).size();
+        cost.push_back(3 + 6 * (pieces - 1) + 3 + 3);
+        total += cost.back();
+    }
+    bool split = total > split_bytes;
+    for (size_t k = 0; k < lits.texts.size(); ++k) {
+        u16 acc = split ? Acc::Private | Acc::Static : Acc::Private | Acc::Static | Acc::Final;
+        if (Status s = cw.addField(acc, "$s" + std::to_string(k), rt::ObjDesc); !s) {
+            return "class " + lits.cls + ": " + s.error().message;
+        }
+    }
+    auto finishMethod = [&](MethodBuilder &cb, const std::string &what) -> std::string {
+        cb.returnValue();
+        Result<MethodInfo> m = cb.finish();
+        if (!m) {
+            return lits.cls + "." + what + ": " + m.error().message;
+        }
+        if (Status s = cw.addMethod(std::move(*m)); !s) {
+            return lits.cls + "." + what + ": " + s.error().message;
+        }
+        return "";
+    };
+    auto initOne = [&](MethodBuilder &cb, size_t k) {
+        pushJavaString(cb, lits.texts[k]);
+        cb.invokeStatic(EStrsC, "lit", "(Ljava/lang/String;)Ljava/lang/Object;");
+        cb.putStatic(lits.cls, "$s" + std::to_string(k), rt::ObjDesc);
+    };
+    if (!split) {
+        std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Static, "<clinit>", "()V");
+        for (size_t k = 0; k < lits.texts.size(); ++k) {
+            initOne(*cb_owner, k);
+        }
+        return finishMethod(*cb_owner, "<clinit>");
+    }
+    // $lits<j>: consecutive literals up to split_bytes of code each (at least one literal).
+    size_t helpers = 0;
+    for (size_t k = 0; k < lits.texts.size();) {
+        std::string name = "$lits" + std::to_string(helpers++);
+        std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Private | Acc::Static | Acc::Synthetic, name, "()V");
+        size_t used = 0;
+        do {
+            initOne(*cb_owner, k);
+            used += cost[k];
+            ++k;
+        } while (k < lits.texts.size() && used + cost[k] <= split_bytes);
+        if (std::string e = finishMethod(*cb_owner, name); !e.empty()) {
+            return e;
+        }
+    }
+    std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Static, "<clinit>", "()V");
+    for (size_t j = 0; j < helpers; ++j) {
+        cb_owner->invokeStatic(lits.cls, "$lits" + std::to_string(j), "()V");
+    }
+    return finishMethod(*cb_owner, "<clinit>");
+}
+
 std::optional<std::string> stringLiteralText(llvm::StringRef raw) {
     if (modifiedUtf8Length(raw).has_value()) {
         return raw.str();
@@ -148,19 +240,7 @@ void FunctionConverter::emitConstant(mlir::Operation *op) {
         }
         callRt("nullCons", "(I)Ljava/lang/Object;");
     } else if (n == "eco.string_literal") {
-        std::string v = stringLiteralText(op->getAttrOfType<mlir::StringAttr>("value").getValue()).value_or("");
-        if (v.empty()) {
-            // D4: no zero-length String exists beside Empty.
-            cb.getStatic(rt::Empty, "INSTANCE", "Leco/runtime/Empty;");
-        } else {
-            // A literal over the 65,535-byte constant limit is split and concatenated.
-            std::vector<std::string> pieces = splitUtf8(v, 65535);
-            cb.ldcString(pieces[0]);
-            for (size_t i = 1; i < pieces.size(); ++i) {
-                cb.ldcString(pieces[i]);
-                cb.invokeVirtual(rt::String, "concat", "(Ljava/lang/String;)Ljava/lang/String;");
-            }
-        }
+        pushStringLiteral(stringLiteralText(op->getAttrOfType<mlir::StringAttr>("value").getValue()).value_or(""));
     } else if (n == "arith.constant") {
         mlir::Type t = op->getResult(0).getType();
         mlir::Attribute a = op->getAttr("value");
@@ -398,9 +478,6 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
             if (op->getNumOperands() == 0) {
                 return fail(op, "constructor with no fields (nullary constructors are constants)");
             }
-            if (op->hasAttr("hash_slot")) {
-                return fail(op, "hash_slot constructors are not supported (JVM profile: hashedSpine=false)");
-            }
         }
         std::string letters = shapes::operandLetters(op);
         if (letters.empty() || letters.size() > shapes::MaxTypedArity) {
@@ -425,7 +502,10 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
             pushSlot(v);
             desc += shapes::descOf(letters[i]);
         }
-        cb.newInit(shapes::shapeClass(record, letters), desc + ")V");
+        // A hash_slot constructor (HEAP_090) is the layout's hash-slotted subclass (EcoToJvmShapes.h),
+        // its slot empty until the first top-level hash (eco.hashed.view fills it at once).
+        bool slotted = !record && op->hasAttr("hash_slot");
+        cb.newInit(slotted ? shapes::slottedClass(letters) : shapes::shapeClass(record, letters), desc + ")V");
         pop(result());
         return true;
     }

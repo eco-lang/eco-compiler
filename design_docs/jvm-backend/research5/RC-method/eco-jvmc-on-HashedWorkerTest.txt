@@ -1,0 +1,11 @@
+eco-jvmc: unsupported op 'eco.hashed.value' in @HashedWorkerTest_report_$_50 (JVM profile: hashIntrinsic=false, hashedSpine=false)
+eco-jvmc: hash_slot constructors are not supported (JVM profile: hashedSpine=false) ('eco.construct.custom') in @HashedWorkerTest_build_$_64$hashed
+eco-jvmc: hash_slot constructors are not supported (JVM profile: hashedSpine=false) ('eco.construct.custom') in @HashedWorkerTest_evens_$_68
+eco-jvmc: hash_slot constructors are not supported (JVM profile: hashedSpine=false) ('eco.construct.custom') in @HashedWorkerTest_evens_$_68$hashed
+eco-jvmc: hash_slot constructors are not supported (JVM profile: hashedSpine=false) ('eco.construct.custom') in @HashedWorkerTest_odds_$_71$hashed
+eco-jvmc: hash_slot constructors are not supported (JVM profile: hashedSpine=false) ('eco.construct.custom') in @HashedWorkerTest_chain_$_72
+eco-jvmc: hash_slot constructors are not supported (JVM profile: hashedSpine=false) ('eco.construct.custom') in @HashedWorkerTest_chain_$_72$hashed
+eco-jvmc: hash_slot constructors are not supported (JVM profile: hashedSpine=false) ('eco.construct.custom') in @HashedWorkerTest_pairBuild_$_81
+eco-jvmc: unsupported op 'eco.hashed.value' in @HashedWorkerTest_lambda_27 (JVM profile: hashIntrinsic=false, hashedSpine=false)
+eco-jvmc: unsupported op 'eco.hashed.value' in @HashedWorkerTest_lambda_26 (JVM profile: hashIntrinsic=false, hashedSpine=false)
+eco-jvmc: the eco -> jvm conversion failed

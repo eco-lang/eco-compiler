@@ -16,7 +16,7 @@ public final class Programs {
     }
 
     private static void log(String label, long n) {
-        Rt.dbg(new Object[] {label, n}, new long[] {0, (1L << 30) | 1});
+        Rt.dbg(new Object[] {eco.runtime.EStrs.fromJava(label), n}, new long[] {0, (1L << 30) | 1});
     }
 
     static Object ok() {
@@ -32,7 +32,7 @@ public final class Programs {
     static Object crash() {
         System.out.print("out-before");
         log("before", 1);
-        throw Rt.crash("boom é!");
+        throw Rt.crash(eco.runtime.EStrs.fromJava("boom é!"));
     }
 
     private static long depth(long n) {

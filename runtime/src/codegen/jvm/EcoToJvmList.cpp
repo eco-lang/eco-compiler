@@ -206,6 +206,16 @@ const FuncSym *FunctionConverter::directCallee(mlir::Operation *op, size_t kerne
 
 bool FunctionConverter::directCallbackUse(mlir::OpOperand &u) {
     mlir::Operation *op = u.getOwner();
+    if (auto [ank, anargs] = arrayDirectShape(op->getName().getStringRef()); ank != 0) {
+        // eco.array.* (EcoToJvmArray.cpp): expanded with a direct call when the callee qualifies.
+        return u.getOperandNumber() == 0 && op->getNumOperands() >= 1 + ank && op->getAttr("elem_kind") &&
+               op->getAttr("result_kind") && op->getNumResults() == 1 && directCallee(op, ank, anargs);
+    }
+    if (auto [snk, snargs] = stringDirectShape(op->getName().getStringRef()); snk != 0) {
+        // The String templates (EcoToJvmString.cpp): the same rule.
+        return u.getOperandNumber() == 0 && op->getNumOperands() >= 1 + snk && op->getAttr("result_kind") &&
+               op->getNumResults() == 1 && directCallee(op, snk, snargs);
+    }
     auto [nk, nargs] = directShape(op->getName().getStringRef());
     return u.getOperandNumber() == 0 && nk != 0 && op->getNumOperands() >= 1 + nk &&
            op->getAttrOfType<mlir::DenseI64ArrayAttr>("in_kinds") && op->getAttrOfType<mlir::IntegerAttr>("result_kind") &&

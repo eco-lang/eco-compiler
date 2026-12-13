@@ -112,7 +112,7 @@ public final class CallbackKindsTest {
         two("String.foldl Char acc", "'c'", "CC_C", "CO_O", (c, acc) -> code(c) > code(acc) ? c : acc,
                 f -> eco.kernel.elm.String.foldl(f, KT.c('a'), KT.s("acb")));
         two("String.foldr String acc", "\"cba\"", "CO_O", "CJ_J",
-                (c, acc) -> KT.s(((String) (acc == KT.NIL ? "" : acc)) + Character.toString(((ElmChar) c).code)),
+                (c, acc) -> KT.s(Rt.str(acc) + Character.toString(((ElmChar) c).code)),
                 f -> eco.kernel.elm.String.foldr(f, KT.NIL, KT.s("abc")));
         two("String.foldl empty", "41", "CJ_J", "CO_O", hash, f -> eco.kernel.elm.String.foldl(f, KT.i(41), KT.NIL));
 
@@ -143,7 +143,7 @@ public final class CallbackKindsTest {
                 f -> JsArray.map_Float(f, doubles));
         one("JsArray.map_Char int[]", "#['X','Y','Z']", "C_C", "C_O",
                 x -> ElmChar.of(Character.toUpperCase(((ElmChar) x).code)), f -> JsArray.map_Char(f, chars));
-        one("JsArray.map_Int Object[]", "#[2,2,2]", "O_J", "O_D", x -> (long) ((String) x).length(),
+        one("JsArray.map_Int Object[]", "#[2,2,2]", "O_J", "O_D", x -> (long) Rt.str(x).length(),
                 f -> JsArray.map_Int(f, strs));
         one("JsArray.map double[] -> Bool", "#[False,True,True]", "D_O", "D_D", x -> (Double) x > 2,
                 f -> JsArray.map(f, doubles));
@@ -154,7 +154,7 @@ public final class CallbackKindsTest {
         two("JsArray.indexedMap_Int_Char int[]", "#['x','z','|']", "JC_C", "JC_O",
                 (i, x) -> ElmChar.of(((ElmChar) x).code + (int) KT.l(i)), f -> JsArray.indexedMap_Int_Char(f, 0, chars));
         two("JsArray.indexedMap Object[]", "#[\"5s1\",\"6s2\",\"7s3\"]", "JO_O", "JO_J",
-                (i, x) -> KT.s(KT.l(i) + (String) x), f -> JsArray.indexedMap(f, KT.i(5), strs));
+                (i, x) -> KT.s(KT.l(i) + Rt.str(x)), f -> JsArray.indexedMap(f, KT.i(5), strs));
         Closure.Fn2 sub = (x, acc) -> KT.l(acc) * 10 + KT.l(x);
         two("JsArray.foldl long[] Int acc", "1234", "JJ_J", "JO_O", sub, f -> JsArray.foldl(f, KT.i(0), longs));
         two("JsArray.foldr long[] Int acc", "4321", "JJ_J", "OJ_J", sub, f -> JsArray.foldr(f, KT.i(0), longs));
@@ -165,12 +165,12 @@ public final class CallbackKindsTest {
         two("JsArray.foldr$ODO_D", "7.5f", "DD_D", "DO_O", (x, acc) -> (Double) x + (Double) acc,
                 f -> KT.f(JsArray.foldr$ODO_D(f, 0, doubles)));
         two("JsArray.foldl int[] String acc", "\"zyx\"", "CO_O", "CC_C",
-                (x, acc) -> KT.s(Character.toString(((ElmChar) x).code) + (acc == KT.NIL ? "" : (String) acc)),
+                (x, acc) -> KT.s(Character.toString(((ElmChar) x).code) + Rt.str(acc)),
                 f -> JsArray.foldl(f, KT.NIL, chars));
         two("JsArray.foldl int[] Char acc", "'z'", "CC_C", "CO_O", (x, acc) -> code(x) > code(acc) ? x : acc,
                 f -> JsArray.foldl(f, KT.c('a'), chars));
         two("JsArray.foldl Object[] Int acc", "6", "OJ_J", "JO_O",
-                (x, acc) -> KT.l(acc) + ((String) x).length(), f -> JsArray.foldl(f, KT.i(0), strs));
+                (x, acc) -> KT.l(acc) + Rt.str(x).length(), f -> JsArray.foldl(f, KT.i(0), strs));
         two("JsArray.foldl empty", "9", "JJ_J", "JO_O", sub, f -> JsArray.foldl(f, KT.i(9), JsArray.empty()));
         t.eq("JsArray.unsafeGet_Int$JO_J", 3L, JsArray.unsafeGet_Int$JO_J(2, longs));
         t.eq("JsArray.unsafeGet_Int$JO_D", 2.5, JsArray.unsafeGet_Int$JO_D(1, doubles));
@@ -199,12 +199,12 @@ public final class CallbackKindsTest {
         one("ListOps.map Float -> Float", "[3.0f,1.0f]", "D_D", "D_O", x -> (Double) x * 2, f -> ListOps.map(f, floats));
         one("ListOps.map Char -> Char", "['B','A']", "C_C", "C_O",
                 x -> ElmChar.of(Character.toUpperCase(((ElmChar) x).code)), f -> ListOps.map(f, cs));
-        one("ListOps.map String -> Int", "[2,1,3]", "O_J", "O_D", x -> (long) ((String) x).length(), f -> ListOps.map(f, ss));
+        one("ListOps.map String -> Int", "[2,1,3]", "O_J", "O_D", x -> (long) Rt.str(x).length(), f -> ListOps.map(f, ss));
         one("ListOps.map empty", "<>", "J_J", "J_O", x -> x, f -> ListOps.map(f, KT.NIL));
         two("ListOps.indexedMap Int -> Int", "[0,1,4]", "JJ_J", "JJ_O", (i, x) -> KT.l(i) * KT.l(x),
                 f -> ListOps.indexedMap(f, ints));
         two("ListOps.indexedMap String -> String", "[\"0bb\",\"1a\",\"2ccc\"]", "JO_O", "JO_J",
-                (i, x) -> KT.s(KT.l(i) + (String) x), f -> ListOps.indexedMap(f, ss));
+                (i, x) -> KT.s(KT.l(i) + Rt.str(x)), f -> ListOps.indexedMap(f, ss));
         one("ListOps.filter", "[3,2]", "J_O", "J_J", x -> KT.l(x) > 1, f -> ListOps.filter(f, ints));
         one("ListOps.any", "True", "C_O", "C_C", x -> code(x) == 'a', f -> ListOps.any(f, cs));
         one("ListOps.all", "False", "J_O", "J_J", x -> KT.l(x) > 1, f -> ListOps.all(f, ints));
@@ -212,7 +212,7 @@ public final class CallbackKindsTest {
         two("ListOps.foldr Int acc", "213", "JJ_J", "OJ_J", sub, f -> ListOps.foldr(f, KT.i(0), ints));
         two("ListOps.foldl Float acc", "2.0f", "DD_D", "DO_O", (x, acc) -> (Double) x + (Double) acc,
                 f -> ListOps.foldl(f, KT.f(0), floats));
-        two("ListOps.foldl String elems Int acc", "6", "OJ_J", "JO_O", (x, acc) -> KT.l(acc) + ((String) x).length(),
+        two("ListOps.foldl String elems Int acc", "6", "OJ_J", "JO_O", (x, acc) -> KT.l(acc) + Rt.str(x).length(),
                 f -> ListOps.foldl(f, KT.i(0), ss));
         two("ListOps.foldr Char acc", "'b'", "CC_C", "CO_O", (x, acc) -> code(x) > code(acc) ? x : acc,
                 f -> ListOps.foldr(f, KT.c('0'), cs));
@@ -225,7 +225,7 @@ public final class CallbackKindsTest {
                 f -> ListOps.map(f, floats));
         kinded("ListOps.map Char -> Char", "['B','A']",
                 KindedFn.of1("C_C", x -> ElmChar.of(Character.toUpperCase(((ElmChar) x).code))), f -> ListOps.map(f, cs));
-        kinded("ListOps.map String -> Int", "[2,1,3]", KindedFn.of1("O_J", x -> (long) ((String) x).length()),
+        kinded("ListOps.map String -> Int", "[2,1,3]", KindedFn.of1("O_J", x -> (long) Rt.str(x).length()),
                 f -> ListOps.map(f, ss));
         kinded("ListOps.map Int -> String", "[\"3\",\"1\",\"2\"]", KindedFn.of1("J_O", x -> KT.s(x.toString())),
                 f -> ListOps.map(f, ints));
@@ -239,7 +239,7 @@ public final class CallbackKindsTest {
                 f -> ListOps.mapN(f, new Object[] {floats, floats}));
         kinded("ListOps.mapN 2 Int Char -> Char", "['c','b']", KindedFn.of2("JC_C", (x, y) -> ElmChar.of((int) code(y) + 1)),
                 f -> ListOps.mapN(f, new Object[] {ints, cs}));
-        kinded("ListOps.mapN 2 String Int -> Int", "[3,2]", KindedFn.of2("OJ_J", (x, y) -> ((String) x).length() + KT.l(y)),
+        kinded("ListOps.mapN 2 String Int -> Int", "[3,2]", KindedFn.of2("OJ_J", (x, y) -> Rt.str(x).length() + KT.l(y)),
                 f -> ListOps.mapN(f, new Object[] {ss, KT.ints(1, 1)}));
         t.shows("ListOps.mapN 2 Float Float -> Int, a closure overriding no typed entry (base DD_J)", "[1,0]",
                 ListOps.mapN(new Closure.Of2(Closure.KIND_INT) {
@@ -263,7 +263,7 @@ public final class CallbackKindsTest {
         one("List.sortBy Int keys", "[3,2,1]", "J_J", "J_O", x -> -KT.l(x), f -> List.sortBy(f, ints));
         one("List.sortBy Float keys", "[0.5f,1.5f]", "D_D", "D_O", x -> x, f -> List.sortBy(f, floats));
         one("List.sortBy Char keys", "['a','b']", "C_C", "C_O", x -> x, f -> List.sortBy(f, cs));
-        one("List.sortBy String keys stable", "[\"a\",\"bb\",\"ccc\"]", "O_J", "O_D", x -> (long) ((String) x).length(),
+        one("List.sortBy String keys stable", "[\"a\",\"bb\",\"ccc\"]", "O_J", "O_D", x -> (long) Rt.str(x).length(),
                 f -> List.sortBy(f, ss));
         one("List.sortBy NaN keys", "[1,2,3]", "J_D", "J_O", x -> Double.NaN, f -> List.sortBy(f, KT.ints(1, 2, 3)));
         t.done();

@@ -51,7 +51,8 @@
 //
 // REG-NOT: jvm.ldc_string "C:J"
 // REG-NOT: jvm.ldc_string "R:J"
-// REG-LABEL: jvm.method @"<clinit>" "()V" access static stack
+// REG-LABEL: jvm.class @"eco/program/Main"
+// REG-NEXT: jvm.method @"<clinit>" "()V" access static stack
 // REG-NEXT: jvm.ldc_string "R:JDCO"
 // REG-NEXT: jvm.ldc_mh invokestatic @"eco/program/shapes/RecordJDCO"::@create "([Ljava/lang/Object;)Ljava/lang/Object;"
 // REG-NEXT: jvm.invokestatic @"eco/runtime/Shapes"::@register

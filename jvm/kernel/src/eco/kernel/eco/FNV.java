@@ -3,6 +3,7 @@ package eco.kernel.eco;
 import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Shapes;
+import eco.runtime.HashSlot;
 import eco.runtime.Structural;
 
 /**
@@ -14,13 +15,10 @@ import eco.runtime.Structural;
 public final class FNV {
     private FNV() {}
 
-    static {
-        // A SeqDict exists only after its first FNV.hash, so the class is loaded before any SeqDict `==`.
-        Structural.registerCustomEquality(ValueHash.CTOR_SEQDICT, ValueHash.CTOR_SEQDICT, FNV::seqDictEqual);
-    }
-
     /**
-     * {@code ==} of two SeqDicts ({@code seqDictEq}, elm-kernel-cpp/src/core/Utils.cpp:818-857): the same
+     * {@code ==} of two SeqDicts (registered with the runtime by {@link ValueHash}'s initialiser: a SeqDict
+     * exists only after its first hash, and every hash path, the generated typed ones included, loads
+     * ValueHash) ({@code seqDictEq}, elm-kernel-cpp/src/core/Utils.cpp:818-857): the same
      * entries, keys and values equal, in the same insertion order, whatever their tries and order arrays
      * hold otherwise (holes left by removals, indices). The native {@code ECO_SEQDICT_VALIDATE} check is a
      * native-only knob and is not made.
@@ -63,8 +61,14 @@ public final class FNV {
     /**
      * {@code Eco_Kernel_FNV_hashed : a -> Hashed a}: a wrapper holding the value and its hash, computed
      * once. A Hashed of a Hashed is a wrapper around it whose hash is the inner one's (FNVExports.cpp:46-55).
+     * A hash-slotted object (HEAP_090: a constructor built by {@code Hash.hashed (Ctor ...)}) gets its hash
+     * from its slot, walked only when the slot is still empty, as native views an object that has a slot
+     * instead of wrapping it (FNVExports.cpp:52-60).
      */
     public static Object hashed(Object value) {
+        if (value instanceof HashSlot s) {
+            return Hashed.ofBoxed(ValueHash.slotHash(s), value);
+        }
         return new Hashed((int) ValueHash.hash(value), value);
     }
 

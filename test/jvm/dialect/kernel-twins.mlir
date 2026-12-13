@@ -30,7 +30,7 @@
 // REAL: @"eco/runtime/Rt"::@dbgUntyped(
 // REAL: @"eco/kernel/elm/JsArray"::@unsafeGet_Int$JO_D(
 // REAL: @"eco/kernel/elm/JsArray"::@unsafeGet_Int$JO_D(
-// REAL-NEXT: jvm.ldc_string "unsafeGet_dbg"
+// REAL-NEXT: jvm.getstatic @"eco/program/P0"::@"$s{{[0-9]+}}" "Ljava/lang/Object;"
 // REAL: @"eco/runtime/Rt"::@dbg2D(
 // REAL: @"eco/kernel/elm/JsArray"::@foldl$ODO_D(
 // REAL: @"eco/kernel/elm/JsArray"::@foldr$ODO_D(

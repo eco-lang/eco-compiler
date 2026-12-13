@@ -26,8 +26,8 @@
 namespace eco::jvm {
 
 FunctionConverter::FunctionConverter(const SymbolMap &syms, const closures::ClosurePlan &plan, ClassBuilder &cw,
-                                     const FuncSym &fn)
-    : syms(syms), plan(plan), cw(cw), fn(fn), cb_owner(cw.method(Acc::Public | Acc::Static, fn.method, fn.desc)), cb(*cb_owner) {}
+                                     const FuncSym &fn, ClassLiterals &lits)
+    : lits(lits), syms(syms), plan(plan), cw(cw), fn(fn), cb_owner(cw.method(Acc::Public | Acc::Static, fn.method, fn.desc)), cb(*cb_owner) {}
 
 // ========== Values ==========
 
@@ -163,9 +163,6 @@ std::string profileHintFor(llvm::StringRef n) {
     if (n == "eco.is_word" || n == "eco.constant.spare") {
         return "repr.nullableMaybe=false";
     }
-    if ((n.starts_with("eco.hash") && n != "eco.hash") || n.starts_with("eco.hashed")) {
-        return "hashIntrinsic=false, hashedSpine=false";
-    }
     if ((n.starts_with("eco.span.") && n != "eco.span.length") || n == "eco.string.shape" || n == "eco.string.width" ||
         n == "eco.string.rest_view" || n == "eco.string.flat" || n.starts_with("eco.string.utf8")) {
         return "spanIntrinsics=false, bytesFusion.enabled=false, bytesFusion.decode=false";
@@ -173,12 +170,12 @@ std::string profileHintFor(llvm::StringRef n) {
     if (n.starts_with("eco.bytes.")) {
         return "bytesFusion.enabled=false";
     }
-    if (n == "eco.array.map" || n == "eco.array.indexed_map" || n == "eco.array.initialize" ||
-        n == "eco.array.foldl" || n == "eco.array.foldr") {
-        return "arrayTemplates=false";
-    }
     if (n.starts_with("eco.list.") && n != "eco.list.append") {
         return "chunk-internal list ops are never compiler output";
+    }
+    if (n == "eco.string.foldl" || n == "eco.string.foldr" || n == "eco.string.any" || n == "eco.string.all" ||
+        n == "eco.string.map" || n == "eco.string.filter" || n == "eco.parser.is_sub_char") {
+        return "stringTemplates=false";
     }
     if (n.starts_with("eco.string.") ) {
         return "string templates (no switch known)";
@@ -282,7 +279,10 @@ bool FunctionConverter::lowerOp(mlir::Operation *op) {
         return true;
     }
     bool handled = false;
-    bool ok = lowerScalarOp(op, handled);
+    bool ok = lowerHashOp(op, handled);
+    if (!handled) {
+        ok = lowerScalarOp(op, handled);
+    }
     if (!handled) {
         ok = lowerArithOp(op, handled);
     }
@@ -294,6 +294,12 @@ bool FunctionConverter::lowerOp(mlir::Operation *op) {
     }
     if (!handled) {
         ok = lowerListOp(op, handled);
+    }
+    if (!handled) {
+        ok = lowerArrayOp(op, handled);
+    }
+    if (!handled) {
+        ok = lowerStringTemplateOp(op, handled);
     }
     if (!handled) {
         return unsupported(op);
@@ -674,7 +680,12 @@ bool FunctionConverter::lowerCase(mlir::Operation *op) {
                 return fail(op, "string_patterns entry is not a string");
             }
             push(scrut);
-            cb.ldcString(s.getValue());
+            // The pattern by its decoded text, as the literal op (one field per text).
+            std::optional<std::string> text = stringLiteralText(s.getValue());
+            if (!text) {
+                return fail(op, "string pattern with an unpaired surrogate");
+            }
+            pushStringLiteral(*text);
             callRt("stringEq", "(Ljava/lang/Object;Ljava/lang/Object;)I");
             cb.ifZero(Cond::Ne, region_labels[i]);
         }

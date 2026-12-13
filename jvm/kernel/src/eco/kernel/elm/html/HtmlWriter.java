@@ -2,7 +2,13 @@ package eco.kernel.elm.html;
 
 import eco.runtime.Cons;
 import eco.runtime.Custom;
+import eco.runtime.EStr;
+import eco.runtime.EStrBuilder;
+import eco.runtime.EStrs;
+import eco.runtime.Empty;
 import eco.runtime.JsNumber;
+import eco.runtime.Rt;
+
 import eco.runtime.Tuple2;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -22,15 +28,24 @@ import java.util.Iterator;
  * characters, and a UTF-8 byte of a non-ASCII character is at least 0x80 just as its UTF-16 unit is, so both
  * produce the same text; a lone surrogate survives the native UTF-8 round trip (StringOps::toStdString writes
  * it as three bytes, HeapHelpers.hpp allocStringFromUTF8 reads them back), as it does here.
+ *
+ * <p>The output is an {@link EStrBuilder}: text node content, the bulk of a page, is escaped straight from
+ * the Elm String (leaf by leaf, unescaped runs copied in bulk); tag names, attributes and property text,
+ * which the fact rules work on, are Java text appended unit by unit.
  */
 public final class HtmlWriter {
     private HtmlWriter() {}
 
-    /** Returns the HTML text of {@code node} ({@code writeHtml}, HtmlWriter.cpp:617-645). */
-    public static String toHtml(Object node) {
-        StringBuilder out = new StringBuilder();
+    /** Returns the HTML text of {@code node} as an Elm String ({@code writeHtml}, HtmlWriter.cpp:617-645). */
+    public static Object toHtmlValue(Object node) {
+        EStrBuilder out = new EStrBuilder(256);
         writeHtml(node, out);
-        return out.toString();
+        return out.build();
+    }
+
+    /** Returns the HTML text of {@code node} as Java text ({@link #toHtmlValue} converted). */
+    public static String toHtml(Object node) {
+        return EStrs.toJava(toHtmlValue(node));
     }
 
     /**
@@ -39,13 +54,13 @@ public final class HtmlWriter {
      * empty or contains a character that would end an HTML token is not written, but its children are. Event
      * handlers are never written.
      */
-    public static void writeHtml(Object node, StringBuilder out) {
+    public static void writeHtml(Object node, EStrBuilder out) {
         ArrayDeque<Work> work = new ArrayDeque<>();
         work.push(new Work(false, false, node, null));
         while (!work.isEmpty()) {
             Work w = work.pop();
             if (w.emit) {
-                out.append(w.text);
+                out.appendJava(w.text);
                 continue;
             }
             Custom n = asCustom(w.node);
@@ -55,9 +70,9 @@ public final class HtmlWriter {
             switch (n.tag()) {
                 case Layout.NODE_TEXT -> {
                     if (w.raw) {
-                        rawText(str(field(n, Layout.TEXT_STRING)), out);
+                        rawText(text(field(n, Layout.TEXT_STRING)), out);
                     } else {
-                        escapeText(str(field(n, Layout.TEXT_STRING)), out);
+                        escapeText(text(field(n, Layout.TEXT_STRING)), out);
                     }
                 }
                 case Layout.NODE_MAPPED -> work.push(new Work(false, w.raw, field(n, Layout.MAPPED_NODE), null));
@@ -82,7 +97,13 @@ public final class HtmlWriter {
 
     /** The text of the Elm String {@code v}; {@code ""} for Empty or any other value. */
     private static String str(Object v) {
-        return v instanceof String s ? s : "";
+        return Rt.isStr(v) ? Rt.str(v) : "";
+
+    }
+
+    /** The Elm String {@code v} itself (no conversion); Empty for Empty or any other value. */
+    private static Object text(Object v) {
+        return Rt.isStr(v) ? Rt.estr(v) : Empty.INSTANCE;
     }
 
     /** {@code s} for {@code Just s}; null for Nothing or anything else that is not a {@code Custom}. */
@@ -187,44 +208,101 @@ public final class HtmlWriter {
         return k;
     }
 
-    /** Appends {@code s} as HTML text content, escaping {@code & < > " '} (HtmlWriter.cpp:131-143). */
-    static void escapeText(String s, StringBuilder out) {
+    /** The entity {@code escapeText} writes for {@code c}, or null when {@code c} is written as itself. */
+    private static String textEntity(int c) {
+        return switch (c) {
+            case '&' -> "&amp;";
+            case '<' -> "&lt;";
+            case '>' -> "&gt;";
+            case '"' -> "&quot;";
+            case '\'' -> "&#039;";
+            default -> null;
+        };
+    }
+
+    /**
+     * Appends the Elm String {@code s} as HTML text content, escaping {@code & < > " '} (HtmlWriter.cpp:131-143):
+     * leaf by leaf, each run between escaped units copied in bulk.
+     */
+    static void escapeText(Object s, EStrBuilder out) {
+        if (s instanceof EStr e) {
+            escapeRun(e, out);
+            return;
+        }
+        EStrs.Segments it = new EStrs.Segments(s);
+        for (EStr e; (e = it.next()) != null;) {
+            escapeRun(e, out);
+        }
+    }
+
+    private static void escapeRun(EStr e, EStrBuilder out) {
+        int n = e.length();
+        int from = 0;
+        for (int i = 0; i < n; i++) {
+            String ent = textEntity(e.unitAt(i));
+            if (ent != null) {
+                if (i > from) {
+                    out.append(e, from, i);
+                }
+                out.appendJava(ent);
+                from = i + 1;
+            }
+        }
+        if (n > from) {
+            out.append(e, from, n);
+        }
+    }
+
+    /** {@link #escapeText(Object, EStrBuilder)} of Java text (a textarea's value). */
+    static void escapeText(String s, EStrBuilder out) {
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            switch (c) {
-                case '&' -> out.append("&amp;");
-                case '<' -> out.append("&lt;");
-                case '>' -> out.append("&gt;");
-                case '"' -> out.append("&quot;");
-                case '\'' -> out.append("&#039;");
-                default -> out.append(c);
+            String ent = textEntity(c);
+            if (ent != null) {
+                out.appendJava(ent);
+            } else {
+                out.appendUnit(c);
             }
         }
     }
 
     /** Appends {@code s} as a double-quoted attribute value, escaping {@code & " < >} but not {@code '} (:147-158). */
-    static void escapeAttr(String s, StringBuilder out) {
+    static void escapeAttr(String s, EStrBuilder out) {
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
             switch (c) {
-                case '&' -> out.append("&amp;");
-                case '"' -> out.append("&quot;");
-                case '<' -> out.append("&lt;");
-                case '>' -> out.append("&gt;");
-                default -> out.append(c);
+                case '&' -> out.appendJava("&amp;");
+                case '"' -> out.appendJava("&quot;");
+                case '<' -> out.appendJava("&lt;");
+                case '>' -> out.appendJava("&gt;");
+                default -> out.appendUnit(c);
             }
         }
     }
 
-    /** Appends {@code s} unescaped as {@code style} element content, each {@code </} as {@code <\/} (:162-172). */
-    static void rawText(String s, StringBuilder out) {
-        for (int i = 0; i < s.length(); i++) {
-            if (s.charAt(i) == '<' && i + 1 < s.length() && s.charAt(i + 1) == '/') {
-                out.append("<\\/");
+    /**
+     * Appends the Elm String {@code s} unescaped as {@code style} element content, each {@code </} as
+     * {@code <\/} (:162-172). A rope is read flat (style text is short).
+     */
+    static void rawText(Object s, EStrBuilder out) {
+        EStr e = EStrs.flat(s);
+        if (e == null) {
+            return;
+        }
+        int n = e.length();
+        int from = 0;
+        for (int i = 0; i + 1 < n; i++) {
+            if (e.unitAt(i) == '<' && e.unitAt(i + 1) == '/') {
+                if (i > from) {
+                    out.append(e, from, i);
+                }
+                out.appendJava("<\\/");
                 i++;
-            } else {
-                out.append(s.charAt(i));
+                from = i + 1;
             }
+        }
+        if (n > from) {
+            out.append(e, from, n);
         }
     }
 
@@ -653,14 +731,14 @@ public final class HtmlWriter {
     }
 
     /** Appends each attribute as {@code  name} or {@code  name="value"} ({@code renderAttrs}, :576-586). */
-    private static void renderAttrs(Entries<String> attrs, StringBuilder out) {
+    private static void renderAttrs(Entries<String> attrs, EStrBuilder out) {
         for (int i = 0; i < attrs.size(); i++) {
-            out.append(' ').append(attrs.keys.get(i));
+            out.appendUnit(' ').appendJava(attrs.keys.get(i));
             String v = attrs.values.get(i);
             if (v != null) {
-                out.append("=\"");
+                out.appendJava("=\"");
                 escapeAttr(v, out);
-                out.append('"');
+                out.appendUnit('"');
             }
         }
     }
@@ -679,7 +757,7 @@ public final class HtmlWriter {
      * Writes the opening tag of {@code el} and pushes its closing tag and children ({@code expand}, :608-645).
      * Keyed children are {@code (key, node)} tuples; one that is not a tuple is skipped.
      */
-    private static void expand(Custom el, boolean keyed, ArrayDeque<Work> work, StringBuilder out) {
+    private static void expand(Custom el, boolean keyed, ArrayDeque<Work> work, EStrBuilder out) {
         String ns = maybeStr(field(el, Layout.EL_NS));
         String tag = str(field(el, Layout.EL_TAG));
         ArrayList<Object> kids = new ArrayList<>();
@@ -701,16 +779,16 @@ public final class HtmlWriter {
         boolean isHtml = ns == null;
         Resolved resolved = resolve(isHtml, lowerTag, field(el, Layout.EL_FACTS));
 
-        out.append('<').append(tag);
+        out.appendUnit('<').appendJava(tag);
         renderAttrs(resolved.attrs, out);
-        out.append('>');
+        out.appendUnit('>');
 
         if (isHtml && isVoidElement(lowerTag)) {
             return;
         }
         if (isHtml && lowerTag.equals("textarea") && resolved.textareaValue != null) {
             escapeText(resolved.textareaValue, out);
-            out.append("</").append(tag).append('>');
+            out.appendJava("</").appendJava(tag).appendUnit('>');
             return;
         }
         work.push(new Work(true, false, null, "</" + tag + ">"));

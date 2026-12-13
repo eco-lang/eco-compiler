@@ -37,7 +37,8 @@ public final class Crash {
     }
 
     private static Error die(Object message) {
-        String msg = message instanceof String || message == eco.runtime.Empty.INSTANCE ? Rt.str(message) : "";
+        String msg = Rt.isStr(message) ? Rt.str(message) : "";
+
         int nul = msg.indexOf('\0');
         if (nul >= 0) {
             msg = msg.substring(0, nul);

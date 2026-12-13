@@ -1,0 +1,253 @@
+file	line	pattern	text
+jvm/kernel/src/eco/kernel/eco/Hashed.java	120	Rt\.str\(	return Rt.str(Rt.debugToStringUntyped(ref));
+jvm/kernel/src/eco/kernel/eco/Hashed.java	122	Rt\.str\(	return Rt.str(Rt.fromJavaString(DebugOutput.sanitize(Printer.toStringTypedSlotRaw(kind, bits, -1))));
+jvm/kernel/src/eco/kernel/elm/http/HttpManager.java	99	Rt\.str\(	String want = Rt.str(sm.get(0));
+jvm/kernel/src/eco/kernel/elm/http/HttpManager.java	102	Rt\.str\(	if (subs.get(i) instanceof Custom sub && Rt.str(sub.get(0)).equals(want)) {
+jvm/kernel/src/eco/kernel/platform/PortJson.java	360	Rt\.str\(	case K_STRING -> quote(Rt.str(v), out);
+jvm/kernel/src/eco/kernel/elm/Debug.java	28	Rt\.str\(	DebugOutput.write(Rt.str(label) + ": " + Printer.toStringUntyped(value) + "\n");
+jvm/kernel/src/eco/kernel/elm/Debug.java	70	Rt\.str\(	java.lang.String msg = Rt.str(message);
+jvm/kernel/src/eco/kernel/elm/json/JsonWriter.java	63	Rt\.str\(	case STRING -> writeString(Rt.str(cur), out);
+jvm/kernel/src/eco/kernel/elm/json/JsonWriter.java	105	Rt\.str\(	writeString(Rt.str(f.keys[f.i]), out);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	157	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	163	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	169	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	176	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	183	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	189	Rt\.str\(	String f = Rt.str(from);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	190	Rt\.str\(	String t = Rt.str(to);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	196	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	202	Rt\.str\(	String s = Rt.str(src);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	203	Rt\.str\(	String d = Rt.str(dest);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	210	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	216	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	223	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	229	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	236	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	242	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	249	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	255	Rt\.str\(	String pre = Rt.str(prefix);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	266	Rt\.str\(	String s = Rt.str(src);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	267	Rt\.str\(	String d = Rt.str(dest);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	273	Rt\.str\(	String s = Rt.str(src);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	274	Rt\.str\(	String d = Rt.str(dest);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	280	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	286	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	296	Rt\.str\(	String f = Rt.str(flags);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	297	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	385	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	391	Rt\.str\(	String p = Rt.str(path);
+jvm/kernel/src/eco/kernel/eco/Dynamic.java	366	Rt\.str\(	String wanted = Rt.str(name);
+jvm/kernel/src/eco/kernel/eco/HttpStream.java	65	Rt\.str\(	spec.method = ByteText.fromText(Rt.str(req.get(0)));
+jvm/kernel/src/eco/kernel/eco/HttpStream.java	66	Rt\.str\(	spec.url = ByteText.fromText(Rt.str(req.get(1)));
+jvm/kernel/src/eco/kernel/eco/HttpStream.java	73	Rt\.str\(	spec.headers.add(new String[] {ByteText.fromText(Rt.str(h.get(0))), ByteText.fromText(Rt.str(h.get(1)))});
+jvm/kernel/src/eco/kernel/eco/HttpStream.java	77	Rt\.str\(	spec.contentType = ByteText.fromText(Rt.str(b.get(1)));
+jvm/kernel/src/eco/kernel/eco/Crash.java	40	Rt\.str\(	String msg = message instanceof String || message == eco.runtime.Empty.INSTANCE ? Rt.str(message) : "";
+jvm/kernel/src/eco/kernel/eco/NativeDriver.java	75	Rt\.str\(	String mlir = Rt.str(mlirPath);
+jvm/kernel/src/eco/kernel/eco/NativeDriver.java	76	Rt\.str\(	String jar = Rt.str(jarPath);
+jvm/kernel/src/eco/kernel/eco/dynamic/JsonMapping.java	147	Rt\.str\(	return scalarString(Rt.str(v), v);
+jvm/kernel/src/eco/kernel/eco/dynamic/JsonMapping.java	178	Rt\.str\(	return scalarString(Rt.str(w), w);
+jvm/kernel/src/eco/kernel/eco/dynamic/JsonMapping.java	283	Rt\.str\(	out.add(new Member(Rt.str(keys[i]), nodeOfWord(values[i])));
+jvm/kernel/src/eco/kernel/eco/dynamic/JsonMapping.java	314	Rt\.str\(	out.add(new Member(Rt.str(kv.get(i).value()), nodeOfSlot(kv.get(i + 1))));
+jvm/kernel/src/eco/kernel/io/net/SocketKernels.java	49	Rt\.str\(	return Rt.str(v);
+jvm/kernel/src/eco/kernel/io/ws/WsKernels.java	53	Rt\.str\(	out.add(Rt.str(cons.head()));
+jvm/kernel/src/eco/kernel/io/ws/WsKernels.java	130	Rt\.str\(	a.serverName = Rt.str(first.get(1));
+jvm/kernel/src/eco/kernel/io/ws/WsKernels.java	133	Rt\.str\(	a.pem = Rt.str(verif.get(1));
+jvm/kernel/src/eco/kernel/io/proc/SpawnSpec.java	39	Rt\.str\(	program = Rt.str(t.get(0));
+jvm/kernel/src/eco/kernel/io/proc/SpawnSpec.java	42	Rt\.str\(	args.add(Rt.str(cell.head()));
+jvm/kernel/src/eco/kernel/io/proc/SpawnSpec.java	50	Rt\.str\(	customShell = Rt.str(t.get(1));
+jvm/kernel/src/eco/kernel/io/proc/SpawnSpec.java	57	Rt\.str\(	cwd = Rt.str(t.get(1));
+jvm/kernel/src/eco/kernel/io/proc/SpawnSpec.java	67	Rt\.str\(	env.add(new String[] {Rt.str(kv.get(0)), Rt.str(kv.get(1))});
+jvm/kernel/src/eco/kernel/io/fs/FileSystemManager.java	73	Rt\.str\(	Key k = new Key(Rt.str(c.get(0)), c.get(1) == Boolean.TRUE);
+jvm/kernel/src/eco/kernel/elm/Url.java	87	Rt\.str\(	byte[] input = utf8(Rt.str(str));
+jvm/kernel/src/eco/kernel/elm/Url.java	106	Rt\.str\(	byte[] input = utf8(Rt.str(str));
+jvm/kernel/src/eco/kernel/elm/Parser.java	23	Rt\.str\(	return Rt.str(s);
+jvm/kernel/src/eco/kernel/elm/Regex.java	94	Rt\.str\(	id = Engine.internRegex(Rt.str(pattern), caseInsensitive, multiline);
+jvm/kernel/src/eco/kernel/elm/Regex.java	111	Rt\.str\(	return Engine.search(re, Rt.str(str)) ? Boolean.TRUE : Boolean.FALSE;
+jvm/kernel/src/eco/kernel/elm/Regex.java	159	Rt\.str\(	java.lang.String subject = Rt.str(str);
+jvm/kernel/src/eco/kernel/elm/Regex.java	190	Rt\.str\(	java.lang.String subject = Rt.str(str);
+jvm/kernel/src/eco/kernel/elm/Regex.java	204	Rt\.str\(	result.append(Rt.str(replacement));
+jvm/kernel/src/eco/kernel/elm/Regex.java	225	Rt\.str\(	java.lang.String subject = Rt.str(str);
+jvm/kernel/src/eco/kernel/elm/Str.java	23	Rt\.str\(	return Rt.str(v);
+jvm/kernel/src/eco/kernel/elm/Platform.java	81	Rt\.str\(	Ports.registerIncoming(eco.runtime.Rt.str(name), typeId);
+jvm/kernel/src/eco/kernel/elm/Platform.java	87	Rt\.str\(	Ports.registerOutgoing(eco.runtime.Rt.str(name), typeId);
+jvm/kernel/src/eco/kernel/io/stream/StreamTable.java	512	Rt\.str\(	String reason = ctor == 3 ? Rt.str(inner.get(1)) : "";
+jvm/kernel/src/eco/kernel/io/stream/StreamTable.java	556	Rt\.str\(	units = Rt.str(pw.value.ref);
+jvm/kernel/src/eco/kernel/io/stream/StreamTable.java	1531	Rt\.str\(	String r = Rt.str(reason);
+jvm/kernel/src/eco/kernel/io/stream/StreamTable.java	1547	Rt\.str\(	String r = Rt.str(reason);
+jvm/kernel/src/eco/kernel/elm/http/HttpKernel.java	219	Rt\.str\(	return ByteText.fromText(Rt.str(elmString));
+jvm/kernel/src/eco/kernel/elm/http/HttpKernel.java	411	Rt\.str\(	out.type = Rt.str(expect.get(0));
+jvm/kernel/src/eco/kernel/elm/json/PortBridge.java	50	Rt\.str\(	case STRING -> quote(Rt.str(cur), out);
+jvm/kernel/src/eco/kernel/elm/json/PortBridge.java	81	Rt\.str\(	quote(Rt.str(keys[i[0]]), out);
+jvm/kernel/src/eco/kernel/elm/json/Decoders.java	167	Rt\.str\(	JsonParser.Result p = JsonParser.parse(Rt.str(jsonString));
+jvm/kernel/src/eco/kernel/elm/json/Decoders.java	262	Rt\.str\(	return expecting("an OBJECT with a field named `" + Rt.str(name) + "`", value);
+jvm/kernel/src/eco/kernel/elm/json/Decoders.java	265	Rt\.str\(	String want = Rt.str(name);
+jvm/kernel/src/eco/kernel/elm/json/Decoders.java	268	Rt\.str\(	if (keys[i] == name || Rt.str(keys[i]).equals(want)) {
+jvm/kernel/src/eco/kernel/elm/json/JsonValue.java	312	Rt\.str\(	if (!Rt.str(x).equals(Rt.str(y))) {
+jvm/kernel/src/eco/kernel/elm/json/JsonValue.java	350	Rt\.str\(	while (same < n && Rt.str(kx[same]).equals(Rt.str(ky[same]))) {
+jvm/kernel/src/eco/kernel/elm/json/JsonValue.java	365	Rt\.str\(	Arrays.sort(ox, (p, q) -> Rt.str(kx[p]).compareTo(Rt.str(kx[q])));
+jvm/kernel/src/eco/kernel/elm/json/JsonValue.java	366	Rt\.str\(	Arrays.sort(oy, (p, q) -> Rt.str(ky[p]).compareTo(Rt.str(ky[q])));
+jvm/kernel/src/eco/kernel/elm/json/JsonValue.java	368	Rt\.str\(	if (!Rt.str(kx[ox[i]]).equals(Rt.str(ky[oy[i]]))) {
+jvm/kernel/src/eco/kernel/elm/json/JsonBuild.java	53	Rt\.str\(	text[i] = Rt.str(keys[i]);
+jvm/kernel/src/eco/kernel/elm/json/JsonBuild.java	123	Rt\.str\(	if ("__proto__".equals(Rt.str(c.get(0)))) {
+jvm/kernel/src/eco/kernel/eco/Terminal.java	94	Rt\.str\(	String t = Rt.str(title);
+jvm/kernel/src/eco/kernel/eco/Dom.java	30	Rt\.fromJavaString\(	return Rt.fromJavaString(HtmlWriter.toHtml(node));
+jvm/kernel/src/eco/kernel/eco/System.java	86	Rt\.fromJavaString\(	list = Shapes.cons(Rt.tuple2(Rt.fromJavaString(kv[0]), Rt.fromJavaString(kv[1])), list);
+jvm/kernel/src/eco/kernel/eco/System.java	124	Rt\.fromJavaString\(	argv = Shapes.cons(Rt.fromJavaString(args[i]), argv);
+jvm/kernel/src/eco/kernel/eco/System.java	126	Rt\.fromJavaString\(	argv = Shapes.cons(Rt.fromJavaString(app), argv);
+jvm/kernel/src/eco/kernel/eco/System.java	128	Rt\.fromJavaString\(	Object names = Rt.tuple3(Rt.fromJavaString(platformName()), Rt.fromJavaString(archName()),
+jvm/kernel/src/eco/kernel/eco/System.java	129	Rt\.fromJavaString\(	Rt.fromJavaString(app));
+jvm/kernel/src/eco/kernel/io/net/SocketTables.java	184	Rt\.fromJavaString\(	return Shapes.tuple3JOJ(ep.kind(), Rt.fromJavaString(ep.text()), ep.port());
+jvm/kernel/src/eco/kernel/io/net/UdpTables.java	68	Rt\.fromJavaString\(	return Shapes.tuple2JO(id, Shapes.tuple2OJ(Rt.fromJavaString(bound.text()), bound.port()));
+jvm/kernel/src/eco/kernel/io/net/UdpTables.java	73	Rt\.fromJavaString\(	return Rt.tuple2(ElmBytes.wrap(ev.data), Shapes.tuple2OJ(Rt.fromJavaString(ev.remote.text()), ev.remote.port()));
+jvm/kernel/src/eco/kernel/io/ws/WsKernels.java	77	Rt\.fromJavaString\(	return Task.succeed(Rt.tuple2(Rt.fromJavaString(key), Rt.fromJavaString(accept)));
+jvm/kernel/src/eco/kernel/io/ws/WsKernels.java	82	Rt\.fromJavaString\(	return Rt.fromJavaString(WsHandshake.acceptFor(hs(key)));
+jvm/kernel/src/eco/kernel/io/ws/WsTables.java	84	Rt\.fromJavaString\(	return s != null ? s : Rt.fromJavaString(new String(b, StandardCharsets.UTF_8));
+jvm/kernel/src/eco/kernel/io/ws/WsTables.java	108	Rt\.fromJavaString\(	Object n = headForm ? headString(h[0]) : Rt.fromJavaString(h[0]);
+jvm/kernel/src/eco/kernel/io/ws/WsTables.java	109	Rt\.fromJavaString\(	Object v = headForm ? headString(h[1]) : Rt.fromJavaString(h[1]);
+jvm/kernel/src/eco/kernel/io/ws/WsTables.java	117	Rt\.fromJavaString\(	return Shapes.tuple3JOJ(ep.kind(), Rt.fromJavaString(ep.text()), ep.port());
+jvm/kernel/src/eco/kernel/io/ws/WsTables.java	122	Rt\.fromJavaString\(	Object line = Rt.tuple3(Rt.fromJavaString(method), Rt.fromJavaString(target), Rt.fromJavaString(version));
+jvm/kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	158	Rt\.fromJavaString\(	keys[i] = Rt.fromJavaString(n.keys.get(i));
+jvm/kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	181	Rt\.fromJavaString\(	case STRING -> Rt.fromJavaString(n.text);
+jvm/kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	202	Rt\.fromJavaString\(	return Shapes.custom(3, Rt.fromJavaString(message), value);
+jvm/kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	282	Rt\.fromJavaString\(	e = Shapes.custom(0, Rt.fromJavaString(st.name()), e);
+jvm/kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	300	Rt\.fromJavaString\(	case PUT_KEY -> put(Rt.fromJavaString(op.text()));
+jvm/kernel/src/eco/kernel/eco/dynamic/AutoDecode.java	656	Rt\.fromJavaString\(	put(Rt.fromJavaString(n.text));
+jvm/kernel/src/eco/kernel/platform/PortJson.java	1071	Rt\.fromJavaString\(	return v instanceof String s ? Rt.fromJavaString(s) : fail(v, "a STRING");
+jvm/kernel/src/eco/kernel/io/net/SocketKernels.java	75	Rt\.fromJavaString\(	list = Shapes.cons(Rt.fromJavaString(r.addresses().get(k)), list);
+jvm/kernel/src/eco/kernel/io/net/SocketKernels.java	446	Rt\.fromJavaString\(	: Rt.custom(0, new Object[] {Rt.fromJavaString(info.alpn())});
+jvm/kernel/src/eco/kernel/io/net/SocketKernels.java	447	Rt\.fromJavaString\(	return Task.succeed(Rt.tuple3(Rt.fromJavaString(info.protocol()), alpn,
+jvm/kernel/src/eco/kernel/io/net/SocketKernels.java	448	Rt\.fromJavaString\(	Rt.fromJavaString(info.cipher())));
+jvm/kernel/src/eco/kernel/eco/HttpServer.java	157	Rt\.fromJavaString\(	return Task.succeed(Shapes.tuple3JOJ(id, Rt.fromJavaString(address), port));
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	65	Rt\.fromJavaString\(	return Task.succeed(Rt.fromJavaString(r.str));
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	78	Rt\.fromJavaString\(	list = Rt.cons(Shapes.tuple2OJ(Rt.fromJavaString(r.names.get(i)), r.entities[i]), list);
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	401	Rt\.fromJavaString\(	return Tasks.sync(() -> Task.succeed(Rt.fromJavaString(FsOps.homeDirectory())));
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	406	Rt\.fromJavaString\(	return Tasks.sync(() -> Task.succeed(Rt.fromJavaString(FsOps.currentWorkingDirectory())));
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	411	Rt\.fromJavaString\(	return Tasks.sync(() -> Task.succeed(Rt.fromJavaString(FsOps.tmpDirectory())));
+jvm/kernel/src/eco/kernel/eco/FileSystem.java	416	Rt\.fromJavaString\(	return Tasks.sync(() -> Task.succeed(Rt.fromJavaString(FsOps.devNull())));
+jvm/kernel/src/eco/kernel/eco/Dynamic.java	275	Rt\.fromJavaString\(	v.add(Rt.fromJavaString(x));
+jvm/kernel/src/eco/kernel/eco/Dynamic.java	384	Rt\.fromJavaString\(	return Rt.fromJavaString(name);
+jvm/kernel/src/eco/kernel/eco/Dynamic.java	392	Rt\.fromJavaString\(	return Rt.fromJavaString(text);
+jvm/kernel/src/eco/kernel/eco/Dynamic.java	402	Rt\.fromJavaString\(	return Rt.fromJavaString(TypeGraph.typeText((int) id));
+jvm/kernel/src/eco/kernel/io/fs/FileSystemManager.java	129	Rt\.fromJavaString\(	: Rt.custom(0, new Object[] {Rt.fromJavaString(ev.path())});
+jvm/kernel/src/eco/kernel/eco/Hashed.java	122	Rt\.fromJavaString\(	return Rt.str(Rt.fromJavaString(DebugOutput.sanitize(Printer.toStringTypedSlotRaw(kind, bits, -1))));
+jvm/kernel/src/eco/kernel/eco/HttpStream.java	104	Rt\.fromJavaString\(	return Rt.fromJavaString(ByteText.toText(byteString));
+jvm/kernel/src/eco/kernel/io/Errno.java	492	Rt\.fromJavaString\(	return Rt.tuple2(Rt.fromJavaString(code), Rt.fromJavaString(message));
+jvm/kernel/src/eco/kernel/io/Errno.java	512	Rt\.fromJavaString\(	return Task.fail(Shapes.tuple2JO(kind, Rt.fromJavaString(reason)));
+jvm/kernel/src/eco/kernel/io/Errno.java	521	Rt\.fromJavaString\(	return Task.fail(Shapes.tuple3JOO(kind, Rt.fromJavaString(code), inner));
+jvm/kernel/src/eco/kernel/io/Errno.java	547	Rt\.fromJavaString\(	return Shapes.tuple3JOO(tag, Rt.fromJavaString(path), Rt.fromJavaString(message));
+jvm/kernel/src/eco/kernel/eco/dynamic/JsonMapping.java	499	Rt\.fromJavaString\(	return word != null ? word : Rt.fromJavaString(s);
+jvm/kernel/src/eco/kernel/eco/dynamic/JsonMapping.java	503	Rt\.fromJavaString\(	return JsonValue.objectForm(new Object[] {Rt.fromJavaString("$eco")},
+jvm/kernel/src/eco/kernel/eco/dynamic/JsonMapping.java	504	Rt\.fromJavaString\(	new Object[] {Rt.fromJavaString(sentinelText(type))});
+jvm/kernel/src/eco/kernel/elm/json/Decoders.java	129	Rt\.fromJavaString\(	return err(Shapes.custom(ERR_FAILURE, Rt.fromJavaString(message), value));
+jvm/kernel/src/eco/kernel/elm/Str.java	28	Rt\.fromJavaString\(	return Rt.fromJavaString(s);
+jvm/kernel/src/eco/kernel/elm/Debug.java	59	Rt\.fromJavaString\(	return Rt.fromJavaString(DebugOutput.sanitize(Printer.toStringTypedSlotRaw(kind, bits, typeId)));
+jvm/kernel/src/eco/kernel/elm/http/HttpKernel.java	214	Rt\.fromJavaString\(	return Rt.fromJavaString(ByteText.toText(byteString));
+jvm/kernel/src/eco/kernel/elm/http/HttpKernel.java	319	Rt\.fromJavaString\(	Object rawBody = b.type().equals("arraybuffer") ? ElmBytes.wrap(r.body) : Rt.fromJavaString(ByteText.decode(r.body));
+jvm/kernel/src/eco/kernel/io/stream/StreamTable.java	223	Rt\.fromJavaString\(	return Task.fail(Shapes.tuple2JO(kind, Rt.fromJavaString(reason)));
+jvm/kernel/src/eco/kernel/io/stream/StreamTable.java	238	Rt\.fromJavaString\(	return s != null ? s : Rt.fromJavaString(new String(b, StandardCharsets.UTF_8));
+jvm/kernel/src/eco/kernel/io/stream/StreamTable.java	462	Rt\.fromJavaString\(	Object v = o instanceof byte[] b ? makeBytes(b) : Rt.fromJavaString((String) o);
+jvm/kernel/src/eco/kernel/elm/String.java	37	Str\.(in|out)\(	return Str.in(str).length();
+jvm/kernel/src/eco/kernel/elm/String.java	50	Str\.(in|out)\(	java.lang.String s = Str.in(sep);
+jvm/kernel/src/eco/kernel/elm/String.java	58	Str\.(in|out)\(	sb.append(Str.in(c.head()));
+jvm/kernel/src/eco/kernel/elm/String.java	60	Str\.(in|out)\(	return Str.out(sb);
+jvm/kernel/src/eco/kernel/elm/String.java	67	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	78	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	83	Str\.(in|out)\(	Object rest = Str.out(s.substring(Character.charCount(cp)));
+jvm/kernel/src/eco/kernel/elm/String.java	93	Str\.(in|out)\(	return Str.out(sb);
+jvm/kernel/src/eco/kernel/elm/String.java	103	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	127	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	131	Str\.(in|out)\(	java.lang.String p = Str.in(sep);
+jvm/kernel/src/eco/kernel/elm/String.java	145	Str\.(in|out)\(	parts.add(Str.out(s.substring(start, at)));
+jvm/kernel/src/eco/kernel/elm/String.java	148	Str\.(in|out)\(	parts.add(Str.out(s.substring(start)));
+jvm/kernel/src/eco/kernel/elm/String.java	157	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	165	Str\.(in|out)\(	parts.add(Str.out(s.substring(start, i)));
+jvm/kernel/src/eco/kernel/elm/String.java	172	Str\.(in|out)\(	parts.add(Str.out(s.substring(start)));
+jvm/kernel/src/eco/kernel/elm/String.java	181	Str\.(in|out)\(	java.lang.String s = Str.in(trim(str));
+jvm/kernel/src/eco/kernel/elm/String.java	212	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	243	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	276	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	286	Str\.(in|out)\(	return Str.out(s.substring(start, end));
+jvm/kernel/src/eco/kernel/elm/String.java	291	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	297	Str\.(in|out)\(	return Str.out(s.substring(start));
+jvm/kernel/src/eco/kernel/elm/String.java	302	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	307	Str\.(in|out)\(	return Str.out(s.substring(0, end));
+jvm/kernel/src/eco/kernel/elm/String.java	314	Str\.(in|out)\(	return Str.in(str).startsWith(Str.in(prefix)) ? Boolean.TRUE : Boolean.FALSE;
+jvm/kernel/src/eco/kernel/elm/String.java	319	Str\.(in|out)\(	return Str.in(str).endsWith(Str.in(suffix)) ? Boolean.TRUE : Boolean.FALSE;
+jvm/kernel/src/eco/kernel/elm/String.java	324	Str\.(in|out)\(	return Str.in(haystack).contains(Str.in(needle)) ? Boolean.TRUE : Boolean.FALSE;
+jvm/kernel/src/eco/kernel/elm/String.java	333	Str\.(in|out)\(	java.lang.String n = Str.in(needle);
+jvm/kernel/src/eco/kernel/elm/String.java	334	Str\.(in|out)\(	java.lang.String h = Str.in(haystack);
+jvm/kernel/src/eco/kernel/elm/String.java	365	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	400	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	490	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	502	Str\.(in|out)\(	return Str.out(sb);
+jvm/kernel/src/eco/kernel/elm/String.java	510	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	525	Str\.(in|out)\(	return Str.out(sb);
+jvm/kernel/src/eco/kernel/elm/String.java	530	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	544	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	568	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	583	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	595	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	607	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	627	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	642	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	654	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/String.java	666	Str\.(in|out)\(	java.lang.String s = Str.in(str);
+jvm/kernel/src/eco/kernel/elm/VirtualDom.java	124	Str\.(in|out)\(	return Xss.isScriptTag(Str.in(tag)) ? "p" : tag;
+jvm/kernel/src/eco/kernel/elm/VirtualDom.java	129	Str\.(in|out)\(	java.lang.String k = Str.in(key);
+jvm/kernel/src/eco/kernel/elm/VirtualDom.java	135	Str\.(in|out)\(	java.lang.String k = Str.in(key);
+jvm/kernel/src/eco/kernel/elm/VirtualDom.java	141	Str\.(in|out)\(	return Xss.isJavaScriptUri(Str.in(value)) ? Empty.INSTANCE : value;
+jvm/kernel/src/eco/kernel/elm/VirtualDom.java	146	Str\.(in|out)\(	return Xss.isJavaScriptOrHtmlUri(Str.in(value)) ? Empty.INSTANCE : value;
+jvm/kernel/src/eco/kernel/elm/Regex.java	128	Str\.(in|out)\(	? Shapes.custom(0, new Object[] {Str.out(subject.substring(s, it.groupEnd(i)))})
+jvm/kernel/src/eco/kernel/elm/Regex.java	133	Str\.(in|out)\(	Object match = Str.out(subject.substring(at, at + it.length()));
+jvm/kernel/src/eco/kernel/elm/Regex.java	212	Str\.(in|out)\(	return Str.out(result);
+jvm/kernel/src/eco/kernel/elm/Regex.java	239	Str\.(in|out)\(	parts.add(Str.out(subject.substring(lastEnd, matchStart)));
+jvm/kernel/src/eco/kernel/elm/Regex.java	243	Str\.(in|out)\(	parts.add(Str.out(subject.substring(lastEnd)));
+jvm/kernel/src/eco/kernel/elm/Url.java	97	Str\.(in|out)\(	return Str.out(sb);
+jvm/kernel/src/eco/kernel/elm/Url.java	128	Str\.(in|out)\(	return Shapes.custom(0, new Object[] {Str.out(units)});
+jvm/runtime/src/eco/runtime/Printer.java	447	instanceof (java\.lang\.)?String\b	if (v instanceof String s) {
+jvm/runtime/src/eco/runtime/Structural.java	188	instanceof (java\.lang\.)?String\b	return (xc ? x : y) == Empty.INSTANCE && other instanceof String s && s.isEmpty();
+jvm/runtime/src/eco/runtime/Structural.java	195	instanceof (java\.lang\.)?String\b	return y instanceof String sy && sx.equals(sy);
+jvm/runtime/src/eco/runtime/Structural.java	393	instanceof (java\.lang\.)?String\b	return b instanceof String s && s.isEmpty() ? 0 : -1;
+jvm/runtime/src/eco/runtime/Structural.java	396	instanceof (java\.lang\.)?String\b	return a instanceof String s && s.isEmpty() ? 0 : 1;
+jvm/runtime/src/eco/runtime/Structural.java	398	instanceof (java\.lang\.)?String\b	if (a instanceof String sa && b instanceof String sb) {
+jvm/kernel/src/eco/kernel/eco/Crash.java	40	instanceof (java\.lang\.)?String\b	String msg = message instanceof String || message == eco.runtime.Empty.INSTANCE ? Rt.str(message) : "";
+jvm/runtime/src/eco/runtime/Rt.java	383	instanceof (java\.lang\.)?String\b	if (msg instanceof String s) {
+jvm/kernel/src/eco/kernel/elm/Utils.java	92	instanceof (java\.lang\.)?String\b	if (a instanceof java.lang.String) {
+jvm/kernel/src/eco/kernel/elm/http/HttpKernel.java	350	instanceof (java\.lang\.)?String\b	if (content instanceof String s) {
+jvm/kernel/src/eco/kernel/platform/Flags.java	303	instanceof (java\.lang\.)?String\b	if (v instanceof String s && !s.isEmpty() && s.codePointCount(0, s.length()) == 1) {
+jvm/kernel/src/eco/kernel/platform/Flags.java	392	instanceof (java\.lang\.)?String\b	if (v instanceof String s) {
+jvm/kernel/src/eco/kernel/platform/Flags.java	398	instanceof (java\.lang\.)?String\b	if (v instanceof String s && !s.isEmpty() && s.codePointCount(0, s.length()) == 1) {
+jvm/kernel/src/eco/kernel/platform/Flags.java	456	instanceof (java\.lang\.)?String\b	if (!(v instanceof Map<?, ?> o) || !(o.get("$") instanceof String name)) {
+jvm/kernel/src/eco/kernel/platform/Flags.java	566	instanceof (java\.lang\.)?String\b	if (v instanceof String s) {
+jvm/kernel/src/eco/kernel/elm/html/JsonRead.java	42	instanceof (java\.lang\.)?String\b	if (v == Empty.INSTANCE || v instanceof String) {
+jvm/kernel/src/eco/kernel/elm/html/JsonRead.java	80	instanceof (java\.lang\.)?String\b	return v instanceof String s ? s : "";
+jvm/kernel/src/eco/kernel/elm/html/HtmlWriter.java	85	instanceof (java\.lang\.)?String\b	return v instanceof String s ? s : "";
+jvm/kernel/src/eco/kernel/elm/json/JsonValue.java	143	instanceof (java\.lang\.)?String\b	if (v == Empty.INSTANCE || v instanceof String) {
+jvm/kernel/src/eco/kernel/platform/PortJson.java	873	instanceof (java\.lang\.)?String\b	} else if (n instanceof String str) {
+jvm/kernel/src/eco/kernel/platform/PortJson.java	994	instanceof (java\.lang\.)?String\b	return v instanceof String s && (s.length() == 1
+jvm/kernel/src/eco/kernel/platform/PortJson.java	1071	instanceof (java\.lang\.)?String\b	return v instanceof String s ? Rt.fromJavaString(s) : fail(v, "a STRING");
+jvm/kernel/src/eco/kernel/platform/PortJson.java	1169	instanceof (java\.lang\.)?String\b	if (!(tag instanceof String name)) {
+jvm/kernel/src/eco/kernel/platform/Effects.java	330	instanceof (java\.lang\.)?String\b	String home = node.get(0) instanceof String s ? s : "";
+jvm/runtime/src/eco/runtime/Rt.java	299	\((java\.lang\.)?String\) 	return v == Empty.INSTANCE ? "" : (String) v;
+jvm/runtime/src/eco/runtime/Rt.java	315	\((java\.lang\.)?String\) 	return ((String) a).concat((String) b);
+jvm/runtime/src/eco/runtime/Rt.java	320	\((java\.lang\.)?String\) 	return s == Empty.INSTANCE ? 0 : ((String) s).length();
+jvm/kernel/src/eco/kernel/io/Errno.java	212	\((java\.lang\.)?String\) 	NAMES.put(code, (String) row[1]);
+jvm/kernel/src/eco/kernel/io/Errno.java	213	\((java\.lang\.)?String\) 	TEXTS.put(code, (String) row[2]);
+jvm/kernel/src/eco/kernel/io/Errno.java	214	\((java\.lang\.)?String\) 	BY_NAME.putIfAbsent((String) row[1], code);
+jvm/kernel/src/eco/kernel/io/Errno.java	215	\((java\.lang\.)?String\) 	BY_TEXT.putIfAbsent(((String) row[2]).toLowerCase(Locale.ROOT), code);
+jvm/kernel/src/eco/kernel/io/ws/WsKernels.java	176	\((java\.lang\.)?String\) 	return fail((String) r[2], (String) r[3]);
+jvm/kernel/src/eco/kernel/io/net/TlsConfig.java	424	\((java\.lang\.)?String\) 	dns.add((String) san.get(1));
+jvm/kernel/src/eco/kernel/io/net/TlsConfig.java	426	\((java\.lang\.)?String\) 	String text = (String) san.get(1);
+jvm/kernel/src/eco/kernel/eco/Hash.java	26	\((java\.lang\.)?String\) 	String s = (String) str;
+jvm/kernel/src/eco/kernel/eco/Hash.java	42	\((java\.lang\.)?String\) 	String s = (String) str;
+jvm/kernel/src/eco/kernel/elm/bytes/Utf8.java	29	\((java\.lang\.)?String\) 	String str = (String) s;
+jvm/kernel/src/eco/kernel/elm/bytes/Utf8.java	65	\((java\.lang\.)?String\) 	String str = (String) s;
+jvm/kernel/src/eco/kernel/io/stream/StreamTable.java	462	\((java\.lang\.)?String\) 	Object v = o instanceof byte[] b ? makeBytes(b) : Rt.fromJavaString((String) o);
+jvm/kernel/src/eco/kernel/platform/PortJson.java	999	\((java\.lang\.)?String\) 	String s = (String) v;
+jvm/runtime/src/eco/runtime/Structural.java	80	case (java\.lang\.)?String [a-z]	case String s -> 3;
+jvm/runtime/src/eco/runtime/Structural.java	194	case (java\.lang\.)?String [a-z]	case String sx -> {
+jvm/runtime/src/eco/runtime/Printer.java	519	case (java\.lang\.)?String [a-z]	case String s -> printString(s);
+jvm/kernel/src/eco/kernel/eco/ValueHash.java	271	case (java\.lang\.)?String [a-z]	case String s -> {
+jvm/kernel/src/eco/kernel/elm/Utils.java	93	Rt\.string(Append|Eq|Cmp3|CmpOrder|Length|FromInt|FromFloat)\(	return Rt.stringAppend(a, b);
+jvm/kernel/src/eco/kernel/elm/String.java	42	Rt\.string(Append|Eq|Cmp3|CmpOrder|Length|FromInt|FromFloat)\(	return Rt.stringAppend(a, b);
+jvm/kernel/src/eco/kernel/elm/String.java	473	Rt\.string(Append|Eq|Cmp3|CmpOrder|Length|FromInt|FromFloat)\(	return Rt.stringFromInt(n);

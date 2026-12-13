@@ -12,6 +12,7 @@ import eco.kernel.io.Signals;
 import eco.kernel.platform.Effects;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Task;
+import eco.runtime.Rt;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.EcoMain;
@@ -59,8 +60,8 @@ public final class SystemCoreTest {
         Tuple3 e = (Tuple3) env;
         Tuple3 names = (Tuple3) e.get(0);
         t.eq("platform", "linux", names.get(0));
-        t.ok("arch is a Node name", List.of("x64", "arm64").contains(names.get(1)));
-        String app = (String) names.get(2);
+        t.ok("arch is a Node name", List.of("x64", "arm64").contains(Rt.str(names.get(1))));
+        String app = Rt.str(names.get(2));
         t.ok("applicationPath is absolute", Path.of(app).isAbsolute());
         Tuple2 argsTime = (Tuple2) e.get(1);
         t.eq("argv starts with the application path", app, ((Cons) argsTime.get(0)).head());
@@ -77,8 +78,8 @@ public final class SystemCoreTest {
         for (Object p = vars; p instanceof Cons c; p = c.tail()) {
             Tuple2 kv = (Tuple2) c.head();
             count++;
-            if ("PATH".equals(kv.get(0))) {
-                path = (String) kv.get(1);
+            if ("PATH".equals(Rt.str(kv.get(0)))) {
+                path = Rt.str(kv.get(1));
             }
         }
         t.eq("PATH is read", java.lang.System.getenv("PATH"), path);
@@ -99,25 +100,25 @@ public final class SystemCoreTest {
         t.ok("getConfiguration is Nothing or Just a triple",
                 conf == Empty.INSTANCE || (conf instanceof Custom c && c.get(0) instanceof Tuple3));
         run(Terminal.setStdInRawMode(Boolean.FALSE));
-        run(Terminal.setTitle("t"));
+        run(Terminal.setTitle(s("t")));
 
         // --- the System manager: Execute (last first) and onEmptyEventLoop, armed once ---
         EventLoop.reset();
         Effects.reset();
         log.clear();
         Managers.registerManager_System();
-        Object exec1 = Platform.leaf("System", Shapes.custom(0, Scheduler.andThen(fn1(v -> { log.add("exec one"); return Scheduler.succeed(NIL); }), Scheduler.succeed(NIL))));
-        Object exec2 = Platform.leaf("System", Shapes.custom(0, Scheduler.andThen(fn1(v -> { log.add("exec two"); return Scheduler.succeed(NIL); }), Scheduler.succeed(NIL))));
+        Object exec1 = Platform.leaf(s("System"), Shapes.custom(0, Scheduler.andThen(fn1(v -> { log.add("exec one"); return Scheduler.succeed(NIL); }), Scheduler.succeed(NIL))));
+        Object exec2 = Platform.leaf(s("System"), Shapes.custom(0, Scheduler.andThen(fn1(v -> { log.add("exec two"); return Scheduler.succeed(NIL); }), Scheduler.succeed(NIL))));
         Object init = fn1(flags -> Shapes.tuple2(i(0), Platform.batch(list(exec1, exec2))));
         Object update = fn2((msg, model) -> {
             log.add("msg " + show(msg) + " @" + show(model));
             Object cmd = l(model) == 0
-                    ? Platform.leaf("System", Shapes.custom(0, eco.kernel.eco.System.rearmEmptyEventLoop()))
+                    ? Platform.leaf(s("System"), Shapes.custom(0, eco.kernel.eco.System.rearmEmptyEventLoop()))
                     : Platform.batch(NIL);
             return Shapes.tuple2(i(l(model) + 1), cmd);
         });
         Object subscriptions = fn1(m -> l(m) < 3
-                ? Platform.leaf("System", Shapes.custom(0, s("empty")))
+                ? Platform.leaf(s("System"), Shapes.custom(0, s("empty")))
                 : Platform.batch(NIL));
         Platform.worker(Shapes.record(init, subscriptions, update));
         t.eq("commands run last first; the empty loop is delivered once per arming",

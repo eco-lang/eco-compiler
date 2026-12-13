@@ -50,7 +50,11 @@ static cl::opt<std::string> kernel_twins(
              "twins (default: the --bundle-runtime jar's table, if any)"),
     cl::value_desc("file"));
 static cl::opt<bool> stats("method-stats", cl::desc("Print class count, the time per pipeline stage and the largest methods to stderr"));
-static cl::opt<std::string> emit("emit", cl::desc("jar | classes | jvm-mlir | jvm-stack-mlir"), cl::init("jar"));
+static cl::opt<std::string> emit("emit", cl::desc("jar | classes | eco-mlir (after the eco rewrites) | jvm-mlir | jvm-stack-mlir"), cl::init("jar"));
+
+static cl::opt<unsigned> literal_split_bytes("literal-split-bytes", cl::Hidden,
+                                             cl::desc("Split a class's literal initialiser above this many bytes (tests)"),
+                                             cl::init(0));
 
 int main(int argc, char **argv) {
     llvm::InitLLVM init_llvm(argc, argv);
@@ -67,6 +71,7 @@ int main(int argc, char **argv) {
     job.kernel_twins = kernel_twins;
     job.method_stats = stats;
     job.emit = emit;
+    job.literal_split_bytes = literal_split_bytes;
     eco::jvm::JarJobReport report;
     bool ok = eco::jvm::lowerFileToJar(job, report);
     for (const std::string &w : report.warnings) {

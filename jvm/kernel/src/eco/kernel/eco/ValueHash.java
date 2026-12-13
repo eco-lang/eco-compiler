@@ -8,6 +8,7 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
+import eco.runtime.HashSlot;
 import eco.runtime.JsArrays;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
@@ -20,7 +21,8 @@ import java.util.zip.CRC32C;
 /**
  * eco's value hash over JVM values: a port of the walker in runtime/src/allocator/ValueHash.cpp
  * (definition v6, design_docs/theory/runtime/value-hash.md), the function behind {@code FNV.hash},
- * {@code Hash.hashed} and every SeqDict, SeqSet, HashedDict and HashedSet.
+ * {@code Hash.hashed}, every SeqDict, SeqSet, HashedDict and HashedSet, and the typed hash helpers that
+ * generated code calls ({@link HashOps}, which must give exactly these numbers: CGEN_095).
  *
  * <p>The walk follows the value's content exactly as the native walker reads the native heap form of the
  * same value. The JVM representation (D4) is the native representation the JVM compiler profile selects
@@ -32,9 +34,9 @@ import java.util.zip.CRC32C;
  *   <li>Boolean: the constants False 0x4 and True 0x5 ({@code kConst}, then the word);
  *   <li>NullCons(tag): the null-cons word {@code (tag << 43) | 0b111} (Heap.hpp:398): for a non-zero
  *       tag {@code kTag, tag}, then {@code kConst, 7};
- *   <li>String: any String form ({@code kString}, the CRC32C-based String hash, definition v4);
+ *   <li>a String ({@link #stringHash}): {@code kString}, the CRC32C-based String hash, definition v4;
  *   <li>ElmBytes: any Bytes form ({@code kBytes}, length, CRC32C, definition v5);
- *   <li>Tuple2/Tuple3, Cons, Custom, Record, Object[] (ElmArray): as the heap objects of those tags;
+ *   <li>Tuple2/Tuple3, Cons, Custom, Record, a JsArray: as the heap objects of those tags;
  *       Customs with tag 0xFFFF (Dict nodes) and 0xFFFB (SeqDict) and the elm/json Value forms
  *       (0xFFF0-0xFFF4, eco.kernel.elm.json.JsonValue) as the walker treats them;
  *   <li>{@link Hashed}: {@code kHashed} and its stored hash;
@@ -45,7 +47,18 @@ import java.util.zip.CRC32C;
  * native default-config representation differs (an erased wrapper, a nullable Maybe, a tagged union)
  * hash differently from a default-config native build, as two native builds with different
  * representations do (value-hash.md "Guarantees"). A Json.Auto view (0xFFF5, eco/experimental) hashes as
- * the Value it maps to, through {@code JsonValue.expandView}. Pure; allocates only its String scratch; any thread.
+ * the Value it maps to, through {@code JsonValue.expandView}.
+ *
+ * <p><b>Hash slots</b> (HEAP_090 analogue, JVM phase 5 H10). A constructor built with {@code hash_slot}
+ * is an instance of a generated {@code <Layout>$H} subclass implementing {@link HashSlot}: an int that
+ * holds this function's result for the object (0: not computed yet). Only a top-level hash reads or fills
+ * it ({@link #hash}, {@link FNV#hashed}, {@code eco.hashed.view}); the walker never trusts a nested slot,
+ * it walks every nested object field by field, as natively. A slot is filled with the number the walk
+ * gives, so reading it never changes a result; concurrent fills write the same int (benign race).
+ *
+ * <p>Dispatch is by {@code instanceof} chains (no pattern {@code switch}, which compiles to
+ * {@code invokedynamic}: D10), split so each hot method stays under HotSpot's 325-byte inlining limit.
+ * Pure; allocates only a long String's CRC scratch; any thread.
  */
 public final class ValueHash {
     private ValueHash() {}
@@ -73,40 +86,73 @@ public final class ValueHash {
     static final int NULL_CONS_MAX = 1023;
     static final int FNV_OFFSET = 0x811C9DC5; // 2166136261
     static final int FNV_PRIME = 16777619;
+    static final long U32 = 0xFFFFFFFFL;
+
+    static {
+        // A SeqDict exists only after its first hash, and every hash (FNV.hash, the typed helpers of
+        // HashOps, a hash slot) runs code of this class first, so the class is initialised before any
+        // SeqDict `==`.
+        eco.runtime.Structural.registerCustomEquality(CTOR_SEQDICT, CTOR_SEQDICT, new SeqDictEquality());
+    }
+
+    /** {@link FNV#seqDictEqual} as the equality the runtime calls (a class, not a method reference: D10). */
+    private static final class SeqDictEquality implements java.util.function.BiPredicate<Object, Object> {
+        @Override
+        public boolean test(Object a, Object b) {
+            return FNV.seqDictEqual(a, b);
+        }
+    }
 
     // ---- the entry points (ValueHash.hpp) --------------------------------------------------------
 
-    /** {@code eco_hash_value}: the hash of any value, in [1, 2^32); a Hashed is its stored hash. */
+    /**
+     * {@code eco_hash_value} (ValueHash.cpp:689-700): the hash of any value, in [1, 2^32); a Hashed is its
+     * stored hash. A top-level hash-slotted object answers (and on first use fills) its slot.
+     */
     public static long hash(Object v) {
         if (v instanceof Hashed h) {
-            return h.hashLong();
+            return h.hash & U32;
         }
+        if (v instanceof HashSlot s) {
+            return slotHash(s) & U32;
+        }
+        return walkHash(v);
+    }
+
+    /** The walker's hash of {@code v} (never reads a slot, not even {@code v}'s own). */
+    static long walkHash(Object v) {
         Hasher w = new Hasher();
         w.boxed(v, 0);
-        return finish(w.h) & 0xFFFFFFFFL;
+        return finish(w.h) & U32;
     }
 
-    /** {@code eco_hash_i64}. */
+    /**
+     * The value hash of the hash-slotted object {@code s} as an int: its slot, filled from one walk when
+     * empty. The walk reads no slot and no lazy hash, so the fill never recurses into other fills.
+     */
+    static int slotHash(HashSlot s) {
+        int h = s.getHashSlot();
+        if (h == 0) {
+            h = (int) walkHash(s);
+            s.setHashSlot(h);
+        }
+        return h;
+    }
+
+    /** {@code eco_hash_i64} (ValueHash.cpp:721-727): {@code kInt}, the Int's halves, finished. */
     public static long hashInt(long v) {
-        Hasher w = new Hasher();
-        w.mix(K_INT);
-        w.mix64(v);
-        return finish(w.h) & 0xFFFFFFFFL;
+        int h = mix64(mix(FNV_OFFSET, K_INT), v);
+        return finish(h) & U32;
     }
 
-    /** {@code eco_hash_f64}. */
+    /** {@code eco_hash_f64} (ValueHash.cpp:729-733). */
     public static long hashFloat(double v) {
-        Hasher w = new Hasher();
-        w.floatValue(v);
-        return finish(w.h) & 0xFFFFFFFFL;
+        return finish(mixFloatValue(FNV_OFFSET, v)) & U32;
     }
 
-    /** {@code eco_hash_char}. */
+    /** {@code eco_hash_char} (ValueHash.cpp:735-741). */
     public static long hashChar(int c) {
-        Hasher w = new Hasher();
-        w.mix(K_CHAR);
-        w.mix(c);
-        return finish(w.h) & 0xFFFFFFFFL;
+        return finish(mix(mix(FNV_OFFSET, K_CHAR), c)) & U32;
     }
 
     /**
@@ -114,11 +160,10 @@ public final class ValueHash {
      * {@code forEachSeqDictEntry} visits them (SeqDictLayout.hpp).
      */
     static java.util.List<Custom> seqDictEntryNodes(Custom sd) {
-        java.util.List<Custom> out = new java.util.ArrayList<>();
-        Hasher.forEachSeqDictEntry(sd, e -> {
-            out.add(e);
-            return true;
-        });
+        Collect c = new Collect(false);
+        Hasher.forEachSeqDictEntry(sd, c);
+        @SuppressWarnings("unchecked")
+        java.util.List<Custom> out = (java.util.List<Custom>) (java.util.List<?>) c.out;
         return out;
     }
 
@@ -127,16 +172,51 @@ public final class ValueHash {
      * {@code forEachSeqDictEntry} visits them (SeqDictLayout.hpp). Boxes typed keys; see {@link #seqDictEntryNodes}.
      */
     static java.util.List<Object> seqDictEntries(Custom sd) {
-        java.util.List<Object> out = new java.util.ArrayList<>();
-        Hasher.forEachSeqDictEntry(sd, e -> {
-            out.add(e.get(2));
-            out.add(e.get(3));
-            return true;
-        });
-        return out;
+        Collect c = new Collect(true);
+        Hasher.forEachSeqDictEntry(sd, c);
+        return c.out;
     }
 
-    // ---- primitives -------------------------------------------------------------------------------
+    /** A visitor collecting the entry nodes, or their keys and values. */
+    private static final class Collect implements Hasher.EntryVisitor {
+        final java.util.List<Object> out = new java.util.ArrayList<>();
+        final boolean keysAndValues;
+
+        Collect(boolean keysAndValues) {
+            this.keysAndValues = keysAndValues;
+        }
+
+        @Override
+        public boolean visit(Custom e) {
+            if (keysAndValues) {
+                out.add(e.get(2));
+                out.add(e.get(3));
+            } else {
+                out.add(e);
+            }
+            return true;
+        }
+    }
+
+    // ---- primitives (ValueHash.cpp mix/mix64/fmix32/finish; EcoToLLVMArith.cpp valuehash 954-1079) ----
+
+    /** One FNV-1a step: {@code (h ^ x) * 16777619} over u32. */
+    static int mix(int h, int x) {
+        return (h ^ x) * FNV_PRIME;
+    }
+
+    /** The low half, then the high half. */
+    static int mix64(int h, long x) {
+        return mix(mix(h, (int) x), (int) (x >>> 32));
+    }
+
+    /** {@code floatValue}: {@code kFloat}, -0.0 as 0.0, then the raw bits (NaN not canonicalised). */
+    static int mixFloatValue(int h, double f) {
+        if (f == 0.0) {
+            f = 0.0; // -0.0 == 0.0
+        }
+        return mix64(mix(h, K_FLOAT), Double.doubleToRawLongBits(f));
+    }
 
     /** MurmurHash3's {@code fmix32}. */
     static int fmix32(int h) {
@@ -156,15 +236,72 @@ public final class ValueHash {
         return nonZero(fmix32(h));
     }
 
+    // ---- Strings (definition v4; Crc32c.hpp; ValueHash.cpp hashFromRaw) ----------------------------
+
     /**
-     * The raw state of a String (definition v4, Crc32c.hpp): the CRC32C register over its UTF-16 units as
-     * little-endian byte pairs from 0xFFFFFFFF, without the final inversion. java.util.zip.CRC32C is the
-     * same polynomial (0x82F63B78) with the standard initial value and final inversion, so the raw state
-     * is its value inverted.
+     * THE String entry of the value hash: the hash of {@code v} when it is a non-empty Elm String
+     * ({@code hashFromRaw}: {@code nonZero(fmix32(raw ^ n))} with {@code raw} the CRC32C register over its
+     * UTF-16 units as little-endian byte pairs, {@code n} the number of units), else 0 (a computed hash is
+     * never 0; the empty String, {@code Empty}, is not a String here: it hashes as {@code kEmpty}). Every String test and String hash of the walker and of {@link HashOps} goes through this
+     * one method, so a change of the String representation changes only its body. Small, so that it
+     * inlines into the walker's dispatch.
      */
-    static int stringRaw(String s) {
-        CRC32C crc = new CRC32C();
+    public static int stringHash(Object v) {
+        if (v instanceof eco.runtime.EStr || v instanceof eco.runtime.ERope) {
+            return eco.runtime.EStrs.hash(v); // the String forms: their cached hashFromRaw (H5)
+        }
+        return 0; // not a String (a stray java.lang.String fails in Walker.otherLeaf)
+    }
+
+    /** {@code hashFromRaw}: a String's hash from its raw CRC state and its length in units. */
+    public static int hashFromRaw(int raw, int units) {
+        return nonZero(fmix32(raw ^ units));
+    }
+
+    private static int stringHashOf(String s) {
         int n = s.length();
+        return hashFromRaw(n <= SHORT_STRING ? rawTable(s, n) : rawLong(s, n), n);
+    }
+
+    /** Strings of at most this many units take the table loop (no allocation); longer ones the intrinsic. */
+    static final int SHORT_STRING = 64;
+
+    /** The CRC32C (reflected 0x82F63B78) byte table. */
+    private static final int[] CRC_TABLE = crcTable();
+
+    private static int[] crcTable() {
+        int[] t = new int[256];
+        for (int i = 0; i < 256; i++) {
+            int c = i;
+            for (int k = 0; k < 8; k++) {
+                c = (c & 1) != 0 ? (c >>> 1) ^ 0x82F63B78 : c >>> 1;
+            }
+            t[i] = c;
+        }
+        return t;
+    }
+
+    /** The CRC32C register after the unit {@code u} as two little-endian bytes, from register {@code crc}. */
+    public static int crcUnit(int crc, char u) {
+        int[] t = CRC_TABLE;
+        crc = t[(crc ^ u) & 0xFF] ^ (crc >>> 8);
+        return t[(crc ^ (u >>> 8)) & 0xFF] ^ (crc >>> 8);
+    }
+
+    private static int rawTable(String s, int n) {
+        int crc = 0xFFFFFFFF;
+        for (int i = 0; i < n; i++) {
+            crc = crcUnit(crc, s.charAt(i));
+        }
+        return crc;
+    }
+
+    /**
+     * The raw state of a long String: java.util.zip.CRC32C (the same polynomial with the standard initial
+     * value and final inversion, so the raw state is its value inverted) over a widened scratch copy.
+     */
+    private static int rawLong(String s, int n) {
+        CRC32C crc = new CRC32C();
         byte[] buf = new byte[Math.min(2 * n, 8192)];
         int i = 0;
         while (i < n) {
@@ -177,11 +314,6 @@ public final class ValueHash {
             crc.update(buf, 0, k);
         }
         return ~(int) crc.getValue();
-    }
-
-    /** {@code hashFromRaw}: a non-empty String's own hash, {@code nonZero(fmix32(raw ^ n))}. */
-    static int stringHash(String s) {
-        return nonZero(fmix32(stringRaw(s) ^ s.length()));
     }
 
     /** CRC32C register of {@code data} from 0xFFFFFFFF, no final inversion (Bytes, definition v5). */
@@ -202,7 +334,7 @@ public final class ValueHash {
         return !(d == 0.0 && 1.0 / d < 0);
     }
 
-    // ---- the walker (struct Hasher) -------------------------------------------------------------
+    // ---- the walker (struct Hasher, ValueHash.cpp) ------------------------------------------------
 
     static final class Hasher {
         int h = FNV_OFFSET;
@@ -218,166 +350,160 @@ public final class ValueHash {
         }
 
         void floatValue(double f) {
-            mix(K_FLOAT);
-            if (f == 0.0) {
-                f = 0.0; // -0.0 == 0.0
-            }
-            mix64(Double.doubleToRawLongBits(f));
+            h = mixFloatValue(h, f);
         }
 
-        void string(String s) {
-            if (s.isEmpty()) {
+        /**
+         * {@code boxed} (ValueHash.cpp): one value at nesting {@code depth}. The leaves the walker always
+         * hashes (whatever the depth and items) come first, then the aggregates.
+         */
+        void boxed(Object p, int depth) {
+            if (p instanceof Custom c) {
+                custom(c, depth);
+                return;
+            }
+            int sh = stringHash(p);
+            if (sh != 0) {
+                mix(K_STRING);
+                mix(sh);
+                return;
+            }
+            if (p instanceof Long l) {
+                mix(K_INT);
+                mix64(l.longValue());
+                return;
+            }
+            if (p instanceof Hashed hd) {
+                mix(K_HASHED);
+                mix(hd.hash);
+                return;
+            }
+            if (p instanceof Empty) {
                 mix(K_EMPTY);
                 return;
             }
-            mix(K_STRING);
-            mix(stringHash(s));
+            if (p instanceof Boolean b) {
+                mix(K_CONST);
+                mix64(b.booleanValue() ? WORD_TRUE : WORD_FALSE);
+                return;
+            }
+            otherLeaf(p, depth);
         }
 
-        void boxed(Object p, int depth) {
-            switch (p) {
-                case Hashed hd -> {
-                    mix(K_HASHED);
-                    mix(hd.hash);
-                    return;
-                }
-                case NullCons nc -> {
-                    if (nc.tag > NULL_CONS_MAX || nc.tag < 0) {
-                        // No null-cons word holds it natively; a heap Custom with no fields.
-                        if (depth >= MAX_DEPTH || items <= 0) {
-                            return;
-                        }
-                        mix(K_CUSTOM);
-                        mix(nc.tag);
-                        return;
-                    }
-                    if (nc.tag != 0) {
-                        mix(K_TAG);
-                        mix(nc.tag);
-                    }
-                    mix(K_CONST);
-                    mix64(WORD_NULL_CONS);
-                    return;
-                }
-                case Empty e -> {
-                    mix(K_EMPTY);
-                    return;
-                }
-                case Boolean b -> {
-                    mix(K_CONST);
-                    mix64(b ? WORD_TRUE : WORD_FALSE);
-                    return;
-                }
-                case String s -> {
-                    string(s);
-                    return;
-                }
-                case ElmBytes bytes -> {
-                    byte[] data = ElmBytes.toByteArray(bytes);
-                    mix(K_BYTES);
-                    mix(data.length);
-                    mix(bytesRaw(data));
-                    return;
-                }
-                case Long l -> {
-                    mix(K_INT);
-                    mix64(l);
-                    return;
-                }
-                case Double d -> {
-                    floatValue(d);
-                    return;
-                }
-                case ElmChar c -> {
-                    mix(K_CHAR);
-                    mix(c.code);
-                    return;
-                }
-                default -> {
-                }
+        /** The rarer leaves (NullCons, Bytes, Float, Char, a zero-length String), then {@link #aggregate}. */
+        private void otherLeaf(Object p, int depth) {
+            if (p instanceof NullCons nc) {
+                nullCons(nc, depth);
+            } else if (p instanceof Double d) {
+                floatValue(d.doubleValue());
+            } else if (p instanceof ElmChar c) {
+                mix(K_CHAR);
+                mix(c.code);
+            } else if (p instanceof ElmBytes bytes) {
+                byte[] data = ElmBytes.toByteArray(bytes);
+                mix(K_BYTES);
+                mix(data.length);
+                mix(bytesRaw(data));
+            } else if (p instanceof String) {
+                throw eco.runtime.StrCheck.stray(p); // not an Elm value (H8 step 4)
+            } else if
+ (depth < MAX_DEPTH && items > 0) {
+                aggregate(p, depth);
             }
-            if (p instanceof Custom c && c.tag() >= JSON_INT && c.tag() <= JSON_VIEW) {
-                jsonNode(p, depth);
+        }
+
+        private void nullCons(NullCons nc, int depth) {
+            if (nc.tag > NULL_CONS_MAX || nc.tag < 0) {
+                // No null-cons word holds it natively; a heap Custom with no fields.
+                if (depth >= MAX_DEPTH || items <= 0) {
+                    return;
+                }
+                mix(K_CUSTOM);
+                mix(nc.tag);
+                return;
+            }
+            if (nc.tag != 0) {
+                mix(K_TAG);
+                mix(nc.tag);
+            }
+            mix(K_CONST);
+            mix64(WORD_NULL_CONS);
+        }
+
+        /** A constructor: the Json forms (at any depth), else within the bounds a Dict, a SeqDict or fields. */
+        private void custom(Custom c, int depth) {
+            int tag = c.tag;
+            if (tag >= JSON_INT && tag <= JSON_VIEW) {
+                jsonNode(c, depth);
                 return;
             }
             if (depth >= MAX_DEPTH || items <= 0) {
                 return;
             }
-            switch (p) {
-                case Tuple2 t -> {
-                    mix(K_TUPLE);
-                    slot(t, 0, depth + 1);
-                    slot(t, 1, depth + 1);
+            if (tag == CTOR_DICT_NODE) {
+                mix(K_DICT);
+                dict(c, depth);
+                return;
+            }
+            if (tag == CTOR_SEQDICT) {
+                mix(K_SEQDICT);
+                seqDict(c, depth);
+                return;
+            }
+            mix(K_CUSTOM);
+            mix(tag);
+            for (int i = 0, n = c.arity(); i < n && items > 0; ++i, --items) {
+                slot(c, i, depth + 1);
+            }
+        }
+
+        /** The aggregates other than constructors, within the bounds (checked by the caller). */
+        private void aggregate(Object p, int depth) {
+            if (p instanceof Cons first) {
+                list(first, depth);
+            } else if (p instanceof Tuple2 t) {
+                mix(K_TUPLE);
+                slot(t, 0, depth + 1);
+                slot(t, 1, depth + 1);
+            } else if (p instanceof Record r) {
+                mix(K_RECORD);
+                for (int i = 0, n = r.arity(); i < n && items > 0; ++i, --items) {
+                    slot(r, i, depth + 1);
                 }
-                case Tuple3 t -> {
-                    mix(K_TUPLE);
-                    slot(t, 0, depth + 1);
-                    slot(t, 1, depth + 1);
-                    slot(t, 2, depth + 1);
-                }
-                case Cons first -> {
-                    mix(K_LIST);
-                    for (Object q = first; q instanceof Cons c && items > 0; q = c.tail()) {
-                        items--;
-                        switch (c.headKind()) {
-                            case Shapes.KIND_INT -> {
-                                mix(K_INT);
-                                mix64(c.headLong());
-                            }
-                            case Shapes.KIND_FLOAT -> floatValue(c.headDouble());
-                            case Shapes.KIND_CHAR -> {
-                                mix(K_CHAR);
-                                mix(c.headChar());
-                            }
-                            default -> boxed(c.head(), depth + 1);
-                        }
+            } else if (p instanceof Tuple3 t) {
+                mix(K_TUPLE);
+                slot(t, 0, depth + 1);
+                slot(t, 1, depth + 1);
+                slot(t, 2, depth + 1);
+            } else if (JsArrays.isArray(p)) {
+                array(p, depth);
+            } else {
+                mix(K_OTHER);
+                mix(p instanceof Closure ? TAG_CLOSURE
+                        : p instanceof ElmProcess ? TAG_PROCESS
+                        : p instanceof Task ? TAG_TASK : TAG_CUSTOM);
+            }
+        }
+
+        /** A list: {@code kList}, the elements (one item each) read in their cells' kinds, {@code kListEnd}. */
+        private void list(Cons first, int depth) {
+            mix(K_LIST);
+            for (Object q = first; q instanceof Cons c && items > 0; q = c.tail) {
+                items--;
+                switch (c.headKind()) {
+                    case Shapes.KIND_INT -> {
+                        mix(K_INT);
+                        mix64(c.headLong());
                     }
-                    mix(K_LIST_END);
-                }
-                case Custom c -> {
-                    if (c.tag() == CTOR_DICT_NODE) {
-                        mix(K_DICT);
-                        dict(c, depth);
-                        return;
+                    case Shapes.KIND_FLOAT -> floatValue(c.headDouble());
+                    case Shapes.KIND_CHAR -> {
+                        mix(K_CHAR);
+                        mix(c.headChar());
                     }
-                    if (c.tag() == CTOR_SEQDICT) {
-                        mix(K_SEQDICT);
-                        seqDict(c, depth);
-                        return;
-                    }
-                    mix(K_CUSTOM);
-                    mix(c.tag());
-                    for (int i = 0; i < c.arity() && items > 0; ++i, --items) {
-                        slot(c, i, depth + 1);
-                    }
-                }
-                case Record r -> {
-                    mix(K_RECORD);
-                    for (int i = 0; i < r.arity() && items > 0; ++i, --items) {
-                        slot(r, i, depth + 1);
-                    }
-                }
-                case Closure cl -> {
-                    mix(K_OTHER);
-                    mix(TAG_CLOSURE);
-                }
-                case ElmProcess pr -> {
-                    mix(K_OTHER);
-                    mix(TAG_PROCESS);
-                }
-                case Task t -> {
-                    mix(K_OTHER);
-                    mix(TAG_TASK);
-                }
-                default -> {
-                    if (JsArrays.isArray(p)) {
-                        array(p, depth);
-                    } else {
-                        mix(K_OTHER);
-                        mix(TAG_CUSTOM);
-                    }
+                    default -> boxed(c.head(), depth + 1);
                 }
             }
+            mix(K_LIST_END);
         }
 
         /**
@@ -387,33 +513,23 @@ public final class ValueHash {
          */
         private void array(Object p, int depth) {
             mix(K_ARRAY);
-            int n = JsArrays.length(p);
-            switch (JsArrays.kind(p)) {
-                case Shapes.KIND_INT -> {
-                    long[] a = JsArrays.longs(p);
-                    for (int i = 0; i < n && items > 0; ++i, --items) {
-                        mix(K_INT);
-                        mix64(a[i]);
-                    }
+            if (p instanceof Object[] a) {
+                for (int i = 0; i < a.length && items > 0; ++i, --items) {
+                    boxed(a[i], depth + 1);
                 }
-                case Shapes.KIND_FLOAT -> {
-                    double[] a = JsArrays.doubles(p);
-                    for (int i = 0; i < n && items > 0; ++i, --items) {
-                        floatValue(a[i]);
-                    }
+            } else if (p instanceof long[] a) {
+                for (int i = 0; i < a.length && items > 0; ++i, --items) {
+                    mix(K_INT);
+                    mix64(a[i]);
                 }
-                case Shapes.KIND_CHAR -> {
-                    int[] a = JsArrays.chars(p);
-                    for (int i = 0; i < n && items > 0; ++i, --items) {
-                        mix(K_CHAR);
-                        mix(a[i]);
-                    }
+            } else if (p instanceof double[] a) {
+                for (int i = 0; i < a.length && items > 0; ++i, --items) {
+                    floatValue(a[i]);
                 }
-                default -> {
-                    Object[] a = JsArrays.objects(p);
-                    for (int i = 0; i < n && items > 0; ++i, --items) {
-                        boxed(a[i], depth + 1);
-                    }
+            } else if (p instanceof int[] a) {
+                for (int i = 0; i < a.length && items > 0; ++i, --items) {
+                    mix(K_CHAR);
+                    mix(a[i]);
                 }
             }
         }
@@ -453,19 +569,32 @@ public final class ValueHash {
 
         /** A SeqDict's entries in insertion order (SeqDictLayout.hpp {@code forEachSeqDictEntry}). */
         void seqDict(Custom sd, int depth) {
-            forEachSeqDictEntry(sd, e -> {
-                if (items <= 0) {
-                    return false;
-                }
-                items--;
-                // The key and value slots (2, 3) hashed in their kinds: no box for an Int key or value.
-                slot(e, 2, depth + 1);
-                slot(e, 3, depth + 1);
-                return true;
-            });
+            forEachSeqDictEntry(sd, new SeqDictEntries(this, depth));
         }
 
-        @FunctionalInterface
+        /** {@link #seqDict}'s visitor: the key and value slots (2, 3) of each entry while items last. */
+        private static final class SeqDictEntries implements EntryVisitor {
+            private final Hasher w;
+            private final int depth;
+
+            SeqDictEntries(Hasher w, int depth) {
+                this.w = w;
+                this.depth = depth;
+            }
+
+            @Override
+            public boolean visit(Custom e) {
+                if (w.items <= 0) {
+                    return false;
+                }
+                w.items--;
+                // The key and value slots hashed in their kinds: no box for an Int key or value.
+                w.slot(e, 2, depth + 1);
+                w.slot(e, 3, depth + 1);
+                return true;
+            }
+        }
+
         interface EntryVisitor {
             /** One entry node; its key is slot 2 and its value slot 3. */
             boolean visit(Custom entry);
@@ -555,33 +684,35 @@ public final class ValueHash {
                         jsonNode(elems[i], depth + 1);
                     }
                 }
-                default -> { // JSON_OBJECT
-                    if (depth >= MAX_DEPTH || items <= 0) {
-                        return;
-                    }
-                    Object[] keys = jsonElements(c.get(0));
-                    Object[] values = jsonElements(c.get(1));
-                    int count = 0;
-                    int sum = 0;
-                    int n = Math.min(keys.length, values.length);
-                    for (int i = 0; count <= JSON_OBJECT_MEMBERS_HASHED && i < n; i++) {
-                        ++count;
-                        if (count > JSON_OBJECT_MEMBERS_HASHED) {
-                            break;
-                        }
-                        Hasher member = new Hasher();
-                        member.items = JSON_MEMBER_ITEMS;
-                        member.jsonNode(keys[i], depth + 1);
-                        member.jsonNode(values[i], depth + 1);
-                        sum += member.h;
-                    }
-                    mix(K_JSON_OBJECT);
-                    mix(count);
-                    items -= count;
-                    if (count <= JSON_OBJECT_MEMBERS_HASHED) {
-                        mix(sum);
-                    }
+                default -> jsonObject(c, depth); // JSON_OBJECT
+            }
+        }
+
+        private void jsonObject(Custom c, int depth) {
+            if (depth >= MAX_DEPTH || items <= 0) {
+                return;
+            }
+            Object[] keys = jsonElements(c.get(0));
+            Object[] values = jsonElements(c.get(1));
+            int count = 0;
+            int sum = 0;
+            int n = Math.min(keys.length, values.length);
+            for (int i = 0; count <= JSON_OBJECT_MEMBERS_HASHED && i < n; i++) {
+                ++count;
+                if (count > JSON_OBJECT_MEMBERS_HASHED) {
+                    break;
                 }
+                Hasher member = new Hasher();
+                member.items = JSON_MEMBER_ITEMS;
+                member.jsonNode(keys[i], depth + 1);
+                member.jsonNode(values[i], depth + 1);
+                sum += member.h;
+            }
+            mix(K_JSON_OBJECT);
+            mix(count);
+            items -= count;
+            if (count <= JSON_OBJECT_MEMBERS_HASHED) {
+                mix(sum);
             }
         }
 

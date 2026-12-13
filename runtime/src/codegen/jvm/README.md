@@ -162,10 +162,12 @@ path in every host (docs/jvm-backend.md, JVM_DRIVER_001).
 | `JvmTypes.{h,cpp}` | `SsaKind` (D4), descriptors, runtime class names |
 | `EcoToJvmFunction.{h,cpp}` | one function -> one SSA-form `jvm.method`: values, control flow (`eco.case`, `scf.while`, `scf.for`, `scf.if`, `eco.joinpoint`/`eco.jump`), globals, the `jvm.remat`/`jvm.sink` hints |
 | `EcoToJvmScalar.cpp` | constants, `eco.int/float/char/bool.*`, `arith.*` |
-| `EcoToJvmShapes.{h,cpp}` | heap shapes (`design_docs/jvm-backend/shapes.md`): slot letters, layout keys and class names, the module's layouts, the generated classes `eco/program/shapes/Record<RLE>`/`Custom<RLE>` and their registration |
+| `EcoToJvmShapes.{h,cpp}` | heap shapes (`design_docs/jvm-backend/shapes.md`): slot letters, layout keys and class names, the module's layouts, the generated classes `eco/program/shapes/Record<RLE>`/`Custom<RLE>` and their registration; for every layout a program constructs with `hash_slot`, the hash-slotted subclass `eco/program/shapes/Custom<RLE>$H` (`eco.runtime.HashSlot`: an int slot, `getHashSlot`/`setHashSlot`), whose base is then not final (the runtime's 1-3-slot constructor classes never are) |
 | `EcoToJvmHeap.cpp` | construct/project (typed classes and families, or the wide/accessor path)/box/aggregates, strings (invalid UTF-8 literals as native stores them), lists, `eco.dbg` (typed and untyped) |
 | `EcoToJvmCall.cpp` | `eco.call` (direct, and indirect = a saturating closure application), `func.call`, `eco.papCreate`, `eco.papCreateGroup`, `eco.papExtend`, `eco.project.closure`, by the forms of `EcoToJvmClosures.h` (direct calls of traced closures, stamped capture reads, typed PAPs, the entry choice); creations and partial applications nothing reads are not emitted |
 | `EcoToJvmList.cpp` | the `eco.list.*` templates: with a named `callee`, an inline loop calling it directly with typed heads and a typed `eco.runtime.ListBuilder` (map, indexed_map, map2..5, filter, foldl, foldr, any, all, filter_map); otherwise one `eco.runtime.ListOps` call each (`filter_map` always inline); `eco.project.closure` |
+| `EcoToJvmHash.cpp` | the value-hash ops (phase 5 H10): `eco.hash`, `eco.hash.mix`, `eco.hash.finish`, `eco.hash.walk` (two results, unpacked from one packed long), `eco.hashed.value`, `eco.hashed.view`; each one `invokestatic` of a small typed helper of `eco.kernel.eco.HashOps` / `ValueHash`; `ECO_HASH_INLINE=0` sends Bools and Hasheds through the walker, as natively |
+| `EcoToJvmArray.cpp` | the `eco.array.*` templates (phase 5 H11): with a named `callee`, a counted loop at the call site over the array in its element class (`JsArrays.longsOf`/...), calling it directly and filling a typed result array (`JsArrays.ofLongs`/...); otherwise one `eco.kernel.elm.JsArray` kernel or typed-twin call each |
 | `JvmSsaBuilder.{h,cpp}` | `ClassBuilder`/`MethodBuilder`: the instruction-level API the per-op conversions write against (`ClassWriter`'s and `CodeBuilder`'s, as they use it), building SSA-form `jvm` ops by on-the-fly SSA construction |
 | `JvmTypeTable.cpp` | `eco.type_table` -> payload of `design_docs/jvm-backend/type-table-format.md` |
 
@@ -208,9 +210,7 @@ Beyond compiler output, the lowering accepts the shapes of the hand-written `.ml
 nothing (ignored, as natively), `func.return`/`func.call`, modules without `eco.type_table`, untyped
 `eco.dbg` (one `[eco.dbg] ` line per operand through `Rt.dbgUntyped`, as `eco_dbg_print*`), non-CAF
 `eco.global` (public static fields of `eco/program/G`, null at start; an `initializer` is ignored as
-natively), indirect `eco.call`, `scf.for`, float and integer `arith.*` ops, `eco.hash` (every kind through
-`eco.kernel.eco.ValueHash`, the one Java port of the native value-hash walker; never compiler output
-under the profile), and
+natively), indirect `eco.call`, `scf.for`, float and integer `arith.*` ops, and
 `eco.joinpoint`/`eco.jump` with the native general lowering's meaning (continuation first, a jump is a
 parallel move into the body's arguments, an `eco.return` directly in a joinpoint region continues
 after the joinpoint; the SCF pass's rewrite of loop-shaped joinpoints is not reproduced).

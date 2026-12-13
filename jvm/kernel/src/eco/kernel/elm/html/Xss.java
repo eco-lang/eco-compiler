@@ -32,7 +32,7 @@ public final class Xss {
     }
 
     /** Whether {@code s} equals the ASCII {@code word}, ASCII-case-insensitively (XssFilters.cpp:18-26). */
-    private static boolean equalsIgnoreCase(String s, String word) {
+    private static boolean equalsIgnoreCase(CharSequence s, String word) {
         if (s.length() != word.length()) {
             return false;
         }
@@ -59,7 +59,7 @@ public final class Xss {
      * JavaScript spaces are skipped before each pattern character, letters match ASCII-case-insensitively, any
      * other character must be equal, and spaces after the last pattern character are not consumed.
      */
-    static int looseMatch(String s, int i, String pattern) {
+    static int looseMatch(CharSequence s, int i, String pattern) {
         for (int p = 0; p < pattern.length(); p++) {
             while (i < s.length() && isJsSpace(s.charAt(i))) {
                 i++;
@@ -82,12 +82,12 @@ public final class Xss {
     }
 
     /** {@code /^script$/i} (XssFilters.cpp:53-55). */
-    public static boolean isScriptTag(String s) {
+    public static boolean isScriptTag(CharSequence s) {
         return equalsIgnoreCase(s, "script");
     }
 
     /** {@code /^(on|formAction$)/i} (XssFilters.cpp:57-60). */
-    public static boolean isOnOrFormAction(String s) {
+    public static boolean isOnOrFormAction(CharSequence s) {
         if (s.length() >= 2 && asciiLower(s.charAt(0)) == 'o' && asciiLower(s.charAt(1)) == 'n') {
             return true;
         }
@@ -95,17 +95,17 @@ public final class Xss {
     }
 
     /** Exactly {@code innerHTML}, {@code outerHTML} or {@code formAction}; case matters (XssFilters.cpp:62-64). */
-    public static boolean isInnerHtmlOrFormAction(String s) {
-        return s.equals("innerHTML") || s.equals("outerHTML") || s.equals("formAction");
+    public static boolean isInnerHtmlOrFormAction(CharSequence s) {
+        return "innerHTML".contentEquals(s) || "outerHTML".contentEquals(s) || "formAction".contentEquals(s);
     }
 
     /** {@code _VirtualDom_RE_js} (XssFilters.cpp:66-68). */
-    public static boolean isJavaScriptUri(String s) {
+    public static boolean isJavaScriptUri(CharSequence s) {
         return looseMatch(s, 0, "javascript:") != NO_MATCH;
     }
 
     /** {@code _VirtualDom_RE_js_html} (XssFilters.cpp:70-76). */
-    public static boolean isJavaScriptOrHtmlUri(String s) {
+    public static boolean isJavaScriptOrHtmlUri(CharSequence s) {
         if (isJavaScriptUri(s)) {
             return true;
         }

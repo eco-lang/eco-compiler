@@ -9,6 +9,7 @@ import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
+import eco.runtime.Rt;
 import eco.runtime.Shapes;
 import eco.runtime.SlotRow;
 import eco.runtime.Structural;
@@ -390,7 +391,8 @@ public final class Flags {
                 }
                 case TypeTable.PRIM_STRING -> {
                     if (v instanceof String s) {
-                        return s.isEmpty() ? Empty.INSTANCE : s;
+                        return Rt.fromJavaString(s);
+
                     }
                     throw fail(path, "a STRING", v);
                 }

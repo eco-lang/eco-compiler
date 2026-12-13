@@ -1,5 +1,10 @@
 package eco.kernel.io.stream;
 
+import eco.runtime.EStr;
+import eco.runtime.EStrBuilder;
+import eco.runtime.EStrs;
+import eco.runtime.Empty;
+import eco.runtime.Rt;
 import java.io.ByteArrayOutputStream;
 import java.util.List;
 import java.util.zip.CRC32;
@@ -22,8 +27,9 @@ import java.util.zip.Inflater;
  *   <li>The text decoder: WHATWG-lenient UTF-8, a sequence cut by a chunk boundary completed from the next
  *       chunk, a leading BOM dropped.</li>
  * </ul>
- * Outputs are {@code byte[]} chunks, except the text decoder's, which are Java Strings. No engine produces an
- * empty output.
+ * Outputs are {@code byte[]} chunks, except the text decoder's, which are Elm Strings ({@code EStr}, built
+ * from the bytes without a Java String; an all-ASCII chunk keeps the chunk's array). The encoder reads its
+ * Elm String input leaf by leaf, without converting it. No engine produces an empty output.
  */
 final class Codec {
     static final int GZIP = 0;
@@ -111,7 +117,7 @@ final class Codec {
      * {@code codecTransform}: feeds one chunk ({@code bytes}, or {@code units} for the encoder) and appends the
      * outputs to {@code out}. Returns null on success or the failure reason.
      */
-    String transform(byte[] bytes, String units, List<Object> out) {
+    String transform(byte[] bytes, Object units, List<Object> out) {
         switch (kind) {
             case DEFLATE, INFLATE -> {
                 if (zFailed) {
@@ -135,10 +141,9 @@ final class Codec {
                 return null;
             }
             default -> {
-                StringBuilder s = new StringBuilder();
-                decodeBytes(bytes, s);
-                if (s.length() > 0) {
-                    out.add(s.toString());
+                Object s = decodeChunk(bytes);
+                if (s != Empty.INSTANCE) {
+                    out.add(s);
                 }
                 return null;
             }
@@ -184,10 +189,10 @@ final class Codec {
                     seen = 0;
                     lower = 0x80;
                     upper = 0xBF;
-                    StringBuilder s = new StringBuilder();
+                    EStrBuilder s = new EStrBuilder();
                     emitDecoded(0xFFFD, s);
-                    if (s.length() > 0) {
-                        out.add(s.toString());
+                    if (!s.isEmpty()) {
+                        out.add(s.build());
                     }
                 }
                 return null;
@@ -449,10 +454,26 @@ final class Codec {
         }
     }
 
-    /** {@code encodeUnits}. */
-    private void encodeUnits(String units, ByteArrayOutputStream out) {
-        for (int i = 0; i < units.length(); i++) {
-            char u = units.charAt(i);
+    /** {@code encodeUnits} over the Elm String {@code units}, leaf by leaf (ASCII leaves copied in bulk). */
+    private void encodeUnits(Object units, ByteArrayOutputStream out) {
+        EStrs.Segments it = new EStrs.Segments(Rt.estr(units));
+        for (EStr e; (e = it.next()) != null;) {
+            if (e.isByteForm()) {
+                if (pendingHigh != 0) {
+                    pendingHigh = 0;
+                    appendUtf8(out, 0xFFFD);
+                }
+                out.write(e.asciiArray(), e.offset(), e.length());
+            } else {
+                encodeWide(e.wideArray(), e.offset(), e.offset() + e.length(), out);
+            }
+        }
+    }
+
+    /** {@code encodeUnits} over the char-form units {@code w[from, to)}. */
+    private void encodeWide(char[] w, int from, int to, ByteArrayOutputStream out) {
+        for (int i = from; i < to; i++) {
+            char u = w[i];
             if (pendingHigh != 0) {
                 char hi = pendingHigh;
                 pendingHigh = 0;
@@ -473,7 +494,7 @@ final class Codec {
     }
 
     /** {@code emitDecoded}: appends {@code c} unless it is a BOM and the first code point decoded. */
-    private void emitDecoded(int c, StringBuilder out) {
+    private void emitDecoded(int c, EStrBuilder out) {
         if (!bomChecked) {
             bomChecked = true;
             if (c == 0xFEFF) {
@@ -483,8 +504,29 @@ final class Codec {
         out.appendCodePoint(c);
     }
 
+    /**
+     * One chunk through {@link #decodeBytes}, as an Elm String (Empty when nothing is emitted). With no
+     * sequence pending and the BOM decided, an all-ASCII chunk is the String over {@code in} itself (the
+     * caller's fresh copy, given up).
+     */
+    private Object decodeChunk(byte[] in) {
+        int n = in.length;
+        if (needed == 0 && bomChecked && n > 1) {
+            int i = 0;
+            while (i < n && in[i] >= 0) {
+                i++;
+            }
+            if (i == n) {
+                return EStrs.ownAscii(in, 0, n);
+            }
+        }
+        EStrBuilder s = new EStrBuilder(n);
+        decodeBytes(in, s);
+        return s.build();
+    }
+
     /** {@code decodeBytes}: the WHATWG UTF-8 decoder. */
-    private void decodeBytes(byte[] in, StringBuilder out) {
+    private void decodeBytes(byte[] in, EStrBuilder out) {
         int i = 0;
         int n = in.length;
         while (i < n) {

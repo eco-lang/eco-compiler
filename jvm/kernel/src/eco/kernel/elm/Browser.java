@@ -25,7 +25,7 @@ public final class Browser {
      * constructor 0 with the String {@code id} in its one field.
      */
     private static Object notFound(Object id) {
-        return Tasks.fail(Shapes.custom(0, new Object[] {id}));
+        return Tasks.fail(Shapes.customO(0, id));
     }
 
     /** BrowserExports.cpp:33-35: the argument unchanged. */

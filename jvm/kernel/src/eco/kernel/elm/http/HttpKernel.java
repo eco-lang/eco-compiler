@@ -1,7 +1,7 @@
 package eco.kernel.elm.http;
 
 import eco.kernel.elm.bytes.ElmBytes;
-import eco.kernel.elm.bytes.Utf8;
+import eco.kernel.io.stream.Utf8Text;
 import eco.kernel.io.httpclient.ByteText;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Resume;
@@ -211,12 +211,12 @@ public final class HttpKernel {
 
     /** An Elm String from a UTF-8 byte string, decoded as {@code allocStringFromUTF8}. */
     static Object elmText(String byteString) {
-        return Rt.fromJavaString(ByteText.toText(byteString));
+        return Utf8Text.fromByteString(byteString);
     }
 
     /** {@code elmStringToUTF8}: an Elm String as a UTF-8 byte string. */
     static String utf8(Object elmString) {
-        return ByteText.fromText(Rt.str(elmString));
+        return Utf8Text.byteString(elmString);
     }
 
     /**
@@ -316,7 +316,7 @@ public final class HttpKernel {
                 releaseHold(r.token);
                 continue;
             }
-            Object rawBody = b.type().equals("arraybuffer") ? ElmBytes.wrap(r.body) : Rt.fromJavaString(ByteText.decode(r.body));
+            Object rawBody = b.type().equals("arraybuffer") ? ElmBytes.wrap(r.body) : Utf8Text.decodeOwned(r.body);
             Object body = ((Closure) b.toBody()).call1(rawBody);
             Object response = buildResponse(r, body);
             Object value = ((Closure) b.toValue()).call1(response);
@@ -347,11 +347,10 @@ public final class HttpKernel {
         if (content instanceof ElmBytes) {
             return ElmBytes.toByteArray(content);
         }
-        if (content instanceof String s) {
-            byte[] out = new byte[(int) Utf8.width(s)];
-            Utf8.encodeInto(s, out, 0);
-            return out;
+        if (Rt.isStr(content)) {
+            return Utf8Text.encode(content);
         }
+
         return new byte[0];
     }
 

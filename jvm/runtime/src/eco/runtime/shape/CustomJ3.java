@@ -4,7 +4,7 @@ package eco.runtime.shape;
 import eco.runtime.Custom;
 
 /** A constructor of slot kinds (Int, Int, Int): fixed class of layout C:JJJ. */
-public final class CustomJ3 extends Custom {
+public class CustomJ3 extends Custom {
     /** Field 0, an Int. */
     public final long f0;
     /** Field 1, an Int. */

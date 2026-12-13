@@ -56,17 +56,17 @@ public final class NativeDriver {
     /** {@code Eco_Kernel_NativeDriver_lowerAndLink opt split par mlirPath outputPath rootModule}. */
     public static Object lowerAndLink(long optLevel, long splitCodegen, long parallelOpt, Object mlirPath,
             Object outputPath, Object rootModule) {
-        return Tasks.sync(() -> Task.fail(
-                "Eco.NativeDriver.lowerAndLink: lowering/linking failed (rc=-1)" + UNAVAILABLE));
+        return Tasks.sync(() -> Task.fail(Rt.fromJavaString(
+                "Eco.NativeDriver.lowerAndLink: lowering/linking failed (rc=-1)" + UNAVAILABLE)));
     }
 
     /** {@code Eco_Kernel_NativeDriver_lowerAndLinkBytes bytes outputPath}. */
     public static Object lowerAndLinkBytes(Object bytes, Object outputPath) {
         return Tasks.sync(() -> {
             if (ElmBytes.width(bytes) == 0) {
-                return Task.fail("Eco.NativeDriver.lowerAndLinkBytes: the MLIR is empty");
+                return Task.fail(Rt.fromJavaString("Eco.NativeDriver.lowerAndLinkBytes: the MLIR is empty"));
             }
-            return Task.fail("Eco.NativeDriver.lowerAndLinkBytes: lowering/linking failed (rc=-1)" + UNAVAILABLE);
+            return Task.fail(Rt.fromJavaString("Eco.NativeDriver.lowerAndLinkBytes: lowering/linking failed (rc=-1)" + UNAVAILABLE));
         });
     }
 
@@ -75,8 +75,8 @@ public final class NativeDriver {
         String mlir = Rt.str(mlirPath);
         String jar = Rt.str(jarPath);
         return Tasks.blocking(() -> runJvmc(mlir, jar),
-                failure -> failure == null ? Task.succeed(Empty.INSTANCE) : Task.fail(failure),
-                e -> Task.fail("Eco.NativeDriver.lowerToJar: " + e));
+                failure -> failure == null ? Task.succeed(Empty.INSTANCE) : Task.fail(Rt.fromJavaString(failure)),
+                e -> Task.fail(Rt.fromJavaString("Eco.NativeDriver.lowerToJar: " + e)));
     }
 
     /** Runs eco-jvmc; returns null on success, else the failure message. Service thread. */

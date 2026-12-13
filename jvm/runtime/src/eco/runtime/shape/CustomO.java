@@ -4,7 +4,7 @@ package eco.runtime.shape;
 import eco.runtime.Custom;
 
 /** A constructor of slot kinds (boxed): fixed class of layout C:O. */
-public final class CustomO extends Custom {
+public class CustomO extends Custom {
     /** Field 0, a boxed value. */
     public final Object f0;
 

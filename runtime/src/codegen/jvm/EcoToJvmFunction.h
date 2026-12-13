@@ -25,7 +25,8 @@
 //
 // The op groups live in EcoToJvmScalar.cpp (constants, arithmetic,
 // comparisons), EcoToJvmHeap.cpp (objects, boxing, strings, lists, debug),
-// EcoToJvmCall.cpp (calls and closures) and EcoToJvmList.cpp (list templates);
+// EcoToJvmCall.cpp (calls and closures), EcoToJvmList.cpp (list templates), EcoToJvmHash.cpp
+// (the value-hash ops) and EcoToJvmArray.cpp (array templates);
 // control flow in EcoToJvmFunction.cpp.
 //
 // Any op, type or attribute the conversion does not support is an error naming
@@ -42,12 +43,14 @@
 #include "JvmSymbols.h"
 #include "JvmTypes.h"
 
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Value.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 
+#include <map>
 #include <optional>
 #include <functional>
 #include <string>
@@ -56,12 +59,37 @@
 namespace eco::jvm {
 
 /**
+ * The String literals of one generated class (JVM phase 5 H6): one static field `$s<k>` per distinct non-empty decoded text, in
+ * first-use order, set once in the class initialiser through eco.runtime.EStrs.lit.
+ */
+struct ClassLiterals {
+    std::string cls;                               // The class's internal name.
+    std::vector<std::string> texts;                // Field k's text (UTF-8, as stringLiteralText decodes it).
+    std::map<std::string, size_t> index;           // text -> k.
+    // The field of `text` (added on first use).
+    std::string fieldOf(const std::string &text) {
+        auto [it, added] = index.emplace(text, texts.size());
+        if (added) {
+            texts.push_back(text);
+        }
+        return "$s" + std::to_string(it->second);
+    }
+};
+
+// Adds the literal fields of `lits` to `cw` and their initialiser: `<clinit>` itself when the code
+// fits in `split_bytes` (final fields), else helpers `$lits<j>` of at most `split_bytes` each that
+// `<clinit>` calls in order (the fields then not final). Returns "" or an error.
+std::string emitClassLiterals(ClassBuilder &cw, const ClassLiterals &lits, size_t split_bytes);
+
+/**
  * Converts one defined function into a static method of a class.
  */
 class FunctionConverter {
 public:
     // A lowerer for `fn` (an entry of `syms`) into `cw`; `plan` holds the module's closure classes.
-    FunctionConverter(const SymbolMap &syms, const closures::ClosurePlan &plan, ClassBuilder &cw, const FuncSym &fn);
+    // Non-empty String literals are reads of the class's literal fields in `lits` (EStr literals, H6).
+    FunctionConverter(const SymbolMap &syms, const closures::ClosurePlan &plan, ClassBuilder &cw, const FuncSym &fn,
+                      ClassLiterals &lits);
 
     // Converts the body and adds the method to the class. Returns "" on success, else the first
     // error, naming the function.
@@ -140,6 +168,8 @@ private:
     void condToBool(mlir::Value dest, llvm::function_ref<void(Label)> branch);
 
     // ----- Op groups -----
+    // EcoToJvmHash.cpp
+    bool lowerHashOp(mlir::Operation *op, bool &handled);
     // EcoToJvmScalar.cpp
     bool lowerScalarOp(mlir::Operation *op, bool &handled);
     bool lowerArithOp(mlir::Operation *op, bool &handled);
@@ -182,8 +212,16 @@ private:
     // Expands a template op with a direct callee inline (typed heads, typed result cells, no closure).
     // `done` is false when the op is not one this expands (it then takes the ListOps path).
     bool lowerListDirect(mlir::Operation *op, bool &done);
+    // EcoToJvmArray.cpp: the eco.array.* templates (a loop at the call site with a direct callee,
+    // else the JsArray kernel or its typed twin).
+    bool lowerArrayOp(mlir::Operation *op, bool &handled);
+    bool lowerArrayDirect(mlir::Operation *op, const FuncSym &f, size_t kernel_operands);
+    // EcoToJvmString.cpp: the eco.string.* callback templates and eco.parser.is_sub_char (a loop over
+    // the Chars at the call site with a direct callee, else the String / Parser kernel or twin).
+    bool lowerStringTemplateOp(mlir::Operation *op, bool &handled);
+    bool lowerStringDirect(mlir::Operation *op, const FuncSym &f, size_t kernel_operands);
     // True when `use` is the callback operand of a template op that lowerListDirect (or
-    // lowerFilterMap) expands with a direct call, so the closure is not read there.
+    // lowerFilterMap, or lowerArrayDirect) expands with a direct call, so the closure is not read there.
     bool directCallbackUse(mlir::OpOperand &use);
     // Converts the value on top of the stack from kind `from` to kind `to` (box, unbox or nothing).
     void convertTop(SsaKind from, SsaKind to, mlir::Operation *where);
@@ -196,6 +234,10 @@ private:
     SsaKind callDirect(const FuncSym &f, mlir::ValueRange captures,
                        const std::vector<std::pair<std::function<void()>, SsaKind>> &args, mlir::Operation *op);
 
+    // Pushes the String literal `text` (decoded): Empty for "", else the class's literal field.
+    void pushStringLiteral(const std::string &text);
+
+    ClassLiterals &lits;                      // The class's literal fields.
     const SymbolMap &syms;                    // The module's symbols.
     const closures::ClosurePlan &plan;        // The module's closure classes.
     llvm::DenseMap<mlir::Operation *, closures::SitePlan> site_plans; // Closure applications' forms.
@@ -223,6 +265,18 @@ std::vector<std::string> splitUtf8(llvm::StringRef s, size_t max);
 // string the native lowering stores for it (utf8ToUtf16's lenient decoding, U+FFFD for a stray
 // byte), or nullopt when that has an unpaired surrogate (EcoToJvmHeap.cpp).
 std::optional<std::string> stringLiteralText(llvm::StringRef raw);
+
+// Kernel operands (after the callback, before the captures) and callee arguments of an eco.array.*
+// template op, or {0, 0} for any other op (EcoToJvmArray.cpp).
+std::pair<size_t, size_t> arrayDirectShape(llvm::StringRef op_name);
+// The same for the String callback templates and eco.parser.is_sub_char (EcoToJvmString.cpp).
+std::pair<size_t, size_t> stringDirectShape(llvm::StringRef op_name);
+
+// H9 uncons fusion (EcoToJvmUncons.cpp), run on the eco module before the conversion: rewrites every
+// eligible String.uncons site (and a dropLeft feeding it); returns the number of sites. Off when
+// ECO_UNCONS_FUSION is "0".
+bool unconsFusionEnabled();
+unsigned fuseUncons(mlir::ModuleOp module);
 
 // The profile switch that removes `op_name` from compiler output, or "" if none is known.
 std::string profileHintFor(llvm::StringRef op_name);

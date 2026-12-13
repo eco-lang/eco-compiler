@@ -236,23 +236,52 @@ public final class Printer {
         }
     }
 
-    /** {@code print_string}: the String in double quotes, escaped, code point by code point. */
-    private void printString(String s) {
+    /**
+     * {@code print_string} (RuntimeExports.cpp:3300-3320, {@code for_each_code_point}): the String
+     * value {@code v} (an {@link EStr}, an {@link ERope}, flattened once, or a {@code java.lang.String}
+     * literal) in double quotes, escaped, code point by code point (a valid pair joined, a lone
+     * surrogate written as U+FFFD), read from the units in place.
+     */
+    private void printString(Object v) {
         out.append('"');
-        for (int i = 0; i < s.length(); ) {
-            int c = s.codePointAt(i);
-            escapedCodePoint(c, '"');
-            i += Character.charCount(c);
+        EStr s = EStrs.flat(Rt.estr(v));
+        if (s != null) {
+            byte[] a = s.a;
+            if (a != null) {
+                for (int i = s.off, end = s.off + s.len; i < end; i++) {
+                    escapedCodePoint(a[i], '"');
+                }
+            } else {
+                for (int i = 0; i < s.len;) {
+                    int c = s.codePointAt(i);
+                    escapedCodePoint(c, '"');
+                    i += EStrs.unitCount(c);
+                }
+            }
         }
         out.append('"');
     }
 
-    /** {@code print_string_content}: the String raw, a lone surrogate as U+FFFD. */
-    private void printStringContent(String s) {
-        for (int i = 0; i < s.length(); ) {
+    /**
+     * {@code print_string_content}: the String value {@code v} raw, a lone surrogate as U+FFFD; the
+     * byte form appended byte by byte.
+     */
+    private void printStringContent(Object v) {
+        EStr s = EStrs.flat(Rt.estr(v));
+        if (s == null) {
+            return;
+        }
+        byte[] a = s.a;
+        if (a != null) {
+            for (int i = s.off, end = s.off + s.len; i < end; i++) {
+                out.append((char) a[i]);
+            }
+            return;
+        }
+        for (int i = 0; i < s.len;) {
             int c = s.codePointAt(i);
             appendCodePoint(c);
-            i += Character.charCount(c);
+            i += EStrs.unitCount(c);
         }
     }
 
@@ -444,8 +473,8 @@ public final class Printer {
 
     /** {@code print_label}: a String raw, a constant (the empty String included) as {@code <null>}, else untyped. */
     private void printLabel(Object v) {
-        if (v instanceof String s) {
-            printStringContent(s);
+        if (Rt.isStr(v)) {
+            printStringContent(v);
         } else if (v == null || isConstant(v)) {
             out.append("<null>");
         } else {
@@ -512,11 +541,16 @@ public final class Printer {
             out.append("<null>");
             return;
         }
+        if (Rt.isStr(v)) {
+            printString(v); // EStr, ERope or (a literal) java.lang.String
+
+            return;
+        }
         switch (v) {
             case Long l -> out.append(l.longValue());
             case Double d -> out.append(JsNumber.toString(d));
             case ElmChar c -> printChar(c.code);
-            case String s -> printString(s);
+
             case Tuple2 t -> {
                 out.append('(');
                 unboxableShapeSlot(t, 0, depth);

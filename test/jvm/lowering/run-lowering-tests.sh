@@ -7,11 +7,13 @@
 #   // EXIT: <n>       its exit status (default 0);
 #   // ERROR: <text>   eco-jvmc must fail, and its stderr must contain <text> (one per line);
 #   // MAP: <line>     the --emit-map symbol map must contain exactly this line (fields separated
-#                      by tabs).
+#                      by tabs);
+#   // LOWER-FLAGS: <args>  extra eco-jvmc options for every lowering of the program.
 # Every program is lowered twice and the two jars must be byte-identical; it runs with
 # -Xverify:all. Lowering takes the kernel twin table of the runtime jar (eco-jvmc --kernel-twins,
 # design_docs/jvm-backend/kernel-twins.md); each program is also lowered and run without twins
-# (--kernel-twins none), and must give the same output and exit status.
+# (--kernel-twins none) and without uncons fusion (ECO_UNCONS_FUSION=0, H9), and must give the same
+# output and exit status.
 #
 # Usage: run-lowering-tests.sh --eco-jvmc PATH --java PATH --runtime-jar PATH --out DIR [NAME...]
 set -u
@@ -46,8 +48,9 @@ for name in "${names[@]}"; do
     res="$out/$name.out"
     ok=1
     why=""
+    read -r -a xflags <<< "$(sed -n 's|^// LOWER-FLAGS: ||p' "$src" | head -1)"
     if grep -q '^// ERROR: ' "$src"; then
-        if "$ecojvmc" "$src" -o "$jar" > "$err" 2>&1; then
+        if "$ecojvmc" "$src" "${xflags[@]}" -o "$jar" > "$err" 2>&1; then
             ok=0; why="lowering succeeded, an error was expected"
         else
             while IFS= read -r want; do
@@ -57,9 +60,9 @@ for name in "${names[@]}"; do
             done < <(sed -n 's|^// ERROR: ||p' "$src")
         fi
     else
-        if ! "$ecojvmc" "$src" -o "$jar" --kernel-twins "$rtjar" --emit-map "$out/$name.map" > "$err" 2>&1; then
+        if ! "$ecojvmc" "$src" "${xflags[@]}" -o "$jar" --kernel-twins "$rtjar" --emit-map "$out/$name.map" > "$err" 2>&1; then
             ok=0; why="lowering failed: $(head -1 "$err")"
-        elif ! "$ecojvmc" "$src" -o "$jar.again" --kernel-twins "$rtjar" > /dev/null 2>&1 || ! cmp -s "$jar" "$jar.again"; then
+        elif ! "$ecojvmc" "$src" "${xflags[@]}" -o "$jar.again" --kernel-twins "$rtjar" > /dev/null 2>&1 || ! cmp -s "$jar" "$jar.again"; then
             ok=0; why="lowering is not deterministic (two runs gave different jars)"
         else
             while IFS= read -r want; do
@@ -78,13 +81,23 @@ for name in "${names[@]}"; do
                 ok=0; why="${why:+$why; }output differs (see $out/$name.diff)"
             fi
             # Without kernel twins: the same output and exit status.
-            if ! "$ecojvmc" "$src" -o "$jar.notwins" --kernel-twins none > /dev/null 2>&1; then
+            if ! "$ecojvmc" "$src" "${xflags[@]}" -o "$jar.notwins" --kernel-twins none > /dev/null 2>&1; then
                 ok=0; why="${why:+$why; }lowering without kernel twins failed"
             else
                 "$java" -Xverify:all -cp "$rtjar:$jar.notwins" eco.program.Main > "$res.notwins" 2>&1
                 rc2=$?
                 if [ "$rc2" != "$rc" ] || ! cmp -s "$res" "$res.notwins"; then
                     ok=0; why="${why:+$why; }output without kernel twins differs (see $res.notwins)"
+                fi
+            fi
+            # Without the eco-level rewrites (ECO_UNCONS_FUSION=0, H9): the same output and exit status.
+            if ! ECO_UNCONS_FUSION=0 "$ecojvmc" "$src" "${xflags[@]}" -o "$jar.nofusion" --kernel-twins "$rtjar" > /dev/null 2>&1; then
+                ok=0; why="${why:+$why; }lowering with ECO_UNCONS_FUSION=0 failed"
+            else
+                "$java" -Xverify:all -cp "$rtjar:$jar.nofusion" eco.program.Main > "$res.nofusion" 2>&1
+                rc4=$?
+                if [ "$rc4" != "$rc" ] || ! cmp -s "$res" "$res.nofusion"; then
+                    ok=0; why="${why:+$why; }output with ECO_UNCONS_FUSION=0 differs (see $res.nofusion)"
                 fi
             fi
         fi

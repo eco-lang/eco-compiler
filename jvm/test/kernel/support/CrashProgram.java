@@ -13,12 +13,13 @@ public final class CrashProgram {
     public static void main(String[] args) {
         System.out.print("before crash\n");
         args[0] = args[0].replace('|', '\0');
+        Object message = eco.runtime.EStrs.fromJava(args[0]); // the Elm String value of the message
         String variant = args.length > 1 ? args[1] : "";
         switch (variant) {
-            case "Int" -> System.out.print("after crash " + Crash.crash_Int(args[0]) + "\n");
-            case "Float" -> System.out.print("after crash " + Crash.crash_Float(args[0]) + "\n");
-            case "Char" -> System.out.print("after crash " + Crash.crash_Char(args[0]) + "\n");
-            default -> System.out.print("after crash " + Crash.crash(args[0]) + "\n");
+            case "Int" -> System.out.print("after crash " + Crash.crash_Int(message) + "\n");
+            case "Float" -> System.out.print("after crash " + Crash.crash_Float(message) + "\n");
+            case "Char" -> System.out.print("after crash " + Crash.crash_Char(message) + "\n");
+            default -> System.out.print("after crash " + Crash.crash(message) + "\n");
         }
     }
 }

@@ -23,6 +23,11 @@ import kernel.support.KT;
  * is exit code -1 as natively; without it (ProcessBuilder) it is 128+n, which is checked instead.
  */
 public final class ChildProcessTest {
+    /** A test input: the Elm String value of Java text (EStrs.fromJava; Empty for ""). */
+    private static Object es(String s) {
+        return eco.runtime.EStrs.fromJava(s);
+    }
+
     private ChildProcessTest() {}
 
     private static Object[] run(Object task) {
@@ -47,7 +52,7 @@ public final class ChildProcessTest {
 
     /** {@code run} with the default shell, inherited cwd and env. */
     private static Object sh(String line, long maxBytes, long runMs) {
-        return ChildProcess.run(line, Empty.INSTANCE, Shapes.tuple2(1L, Empty.INSTANCE),
+        return ChildProcess.run(es(line), Empty.INSTANCE, Shapes.tuple2(1L, Empty.INSTANCE),
                 Shapes.tuple2(Boolean.TRUE, Empty.INSTANCE), Shapes.tuple2(0L, Empty.INSTANCE), Shapes.tuple2(maxBytes, runMs));
     }
 
@@ -70,32 +75,32 @@ public final class ChildProcessTest {
         t.eq("exit 3", "err 1  3 x\n|", describe(run(sh("echo x; exit 3", 0, 0))));
         t.eq("not found in shell", "err 1  127 |",
                 describe(run(sh("eco-no-such-program-selftest 2>/dev/null", 0, 0))));
-        Object noShell = ChildProcess.run("eco-no-such-program-selftest", Empty.INSTANCE,
+        Object noShell = ChildProcess.run(es("eco-no-such-program-selftest"), Empty.INSTANCE,
                 Shapes.tuple2(0L, Empty.INSTANCE), Shapes.tuple2(Boolean.TRUE, Empty.INSTANCE),
                 Shapes.tuple2(0L, Empty.INSTANCE), Shapes.tuple2(0L, 0L));
         t.eq("missing program", "err 0 ENOENT 0 |", describe(run(noShell)));
-        Object notExec = ChildProcess.run("/dev/null", Empty.INSTANCE, Shapes.tuple2(0L, Empty.INSTANCE),
+        Object notExec = ChildProcess.run(es("/dev/null"), Empty.INSTANCE, Shapes.tuple2(0L, Empty.INSTANCE),
                 Shapes.tuple2(Boolean.TRUE, Empty.INSTANCE), Shapes.tuple2(0L, Empty.INSTANCE), Shapes.tuple2(0L, 0L));
         t.eq("not executable", "err 0 EACCES 0 |", describe(run(notExec)));
-        Object noArgs = ChildProcess.run("printf", Rt.cons("[%s]", Rt.cons(Empty.INSTANCE, Empty.INSTANCE)),
-                Shapes.tuple2(0L, Empty.INSTANCE), Shapes.tuple2(Boolean.FALSE, "/"),
-                Shapes.tuple2(2L, Rt.cons(Shapes.tuple2("PATH", "/usr/bin:/bin"), Empty.INSTANCE)), Shapes.tuple2(0L, 0L));
+        Object noArgs = ChildProcess.run(es("printf"), Rt.cons(es("[%s]"), Rt.cons(Empty.INSTANCE, Empty.INSTANCE)),
+                Shapes.tuple2(0L, Empty.INSTANCE), Shapes.tuple2(Boolean.FALSE, es("/")),
+                Shapes.tuple2(2L, Rt.cons(Shapes.tuple2(es("PATH"), es("/usr/bin:/bin")), Empty.INSTANCE)), Shapes.tuple2(0L, 0L));
         t.eq("empty arg, replaced env, cwd", "ok []|", describe(run(noArgs)));
-        Object envRun = ChildProcess.run("env", Empty.INSTANCE, Shapes.tuple2(0L, Empty.INSTANCE),
-                Shapes.tuple2(Boolean.FALSE, "/"),
-                Shapes.tuple2(2L, Rt.cons(Shapes.tuple2("B", "2"), Rt.cons(Shapes.tuple2("A", "1"), Rt.cons(
-                        Shapes.tuple2("B", "3"), Empty.INSTANCE)))), Shapes.tuple2(0L, 0L));
+        Object envRun = ChildProcess.run(es("env"), Empty.INSTANCE, Shapes.tuple2(0L, Empty.INSTANCE),
+                Shapes.tuple2(Boolean.FALSE, es("/")),
+                Shapes.tuple2(2L, Rt.cons(Shapes.tuple2(es("B"), es("2")), Rt.cons(Shapes.tuple2(es("A"), es("1")), Rt.cons(
+                        Shapes.tuple2(es("B"), es("3")), Empty.INSTANCE)))), Shapes.tuple2(0L, 0L));
         String envOut = describe(run(envRun));
         if (Posix.available()) {
             t.eq("replace env order", "ok B=3\nA=1\n|", envOut);
         } else {
             t.ok("replace env (fallback order)", envOut.contains("B=3\n") && envOut.contains("A=1\n"));
         }
-        t.eq("cwd", "ok /usr\n|", describe(run(ChildProcess.run("pwd", Empty.INSTANCE,
-                Shapes.tuple2(1L, Empty.INSTANCE), Shapes.tuple2(Boolean.FALSE, "/usr"), Shapes.tuple2(0L, Empty.INSTANCE),
+        t.eq("cwd", "ok /usr\n|", describe(run(ChildProcess.run(es("pwd"), Empty.INSTANCE,
+                Shapes.tuple2(1L, Empty.INSTANCE), Shapes.tuple2(Boolean.FALSE, es("/usr")), Shapes.tuple2(0L, Empty.INSTANCE),
                 Shapes.tuple2(0L, 0L)))));
-        t.eq("bad cwd", "err 0 ENOENT 0 |", describe(run(ChildProcess.run("pwd", Empty.INSTANCE,
-                Shapes.tuple2(0L, Empty.INSTANCE), Shapes.tuple2(Boolean.FALSE, "/no/such/dir"),
+        t.eq("bad cwd", "err 0 ENOENT 0 |", describe(run(ChildProcess.run(es("pwd"), Empty.INSTANCE,
+                Shapes.tuple2(0L, Empty.INSTANCE), Shapes.tuple2(Boolean.FALSE, es("/no/such/dir")),
                 Shapes.tuple2(0L, Empty.INSTANCE), Shapes.tuple2(0L, 0L)))));
 
         // the output limit cuts both streams and kills the job

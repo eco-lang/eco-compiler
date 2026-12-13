@@ -89,12 +89,13 @@ public final class Utils {
         if (b == Empty.INSTANCE) {
             return a;
         }
-        if (a instanceof java.lang.String) {
-            return Rt.stringAppend(a, b);
-        }
         if (a instanceof Cons) {
             return Rt.listAppend(a, b);
         }
+        if (Rt.isStr(a)) {
+            return Rt.stringAppend(a, b);
+        }
+
         // Elm's ++ takes only Strings and Lists; a well-typed program does not reach this (Utils.cpp:975).
         return a;
     }

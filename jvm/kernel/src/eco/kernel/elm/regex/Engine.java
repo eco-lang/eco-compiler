@@ -82,7 +82,14 @@ public final class Engine {
 
     /** {@code srell::regex_search(begin, end, re)}: whether {@code re} matches anywhere in {@code subject}. */
     public static boolean search(Program re, java.lang.String subject) {
-        char[] text = subject.toCharArray();
+        return search(re, subject.toCharArray());
+    }
+
+    /**
+     * {@link #search(Program, java.lang.String)} over the UTF-16 units {@code text} (read only; the
+     * whole array is the subject).
+     */
+    public static boolean search(Program re, char[] text) {
         try {
             return new Matcher(re, text).search(0, text.length, 0, Consts.MATCH_DEFAULT) != null;
         } catch (Compiler.Error e) {
@@ -107,7 +114,11 @@ public final class Engine {
         private Matcher.Result match;
 
         public Iterator(Program re, java.lang.String subject) {
-            char[] text = subject.toCharArray();
+            this(re, subject.toCharArray());
+        }
+
+        /** An iterator over the UTF-16 units {@code text} (read only; the whole array is the subject). */
+        public Iterator(Program re, char[] text) {
             this.matcher = new Matcher(re, text);
             this.begin = 0;
             this.end = text.length;

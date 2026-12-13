@@ -40,6 +40,11 @@ import kernel.support.KT;
  * and the HTML reader, and the auto decoder's values and errors.
  */
 public final class JsonAutoTest {
+    /** A test input: the Elm String value of Java text (EStrs.fromJava; Empty for ""). */
+    private static Object es(String s) {
+        return eco.runtime.EStrs.fromJava(s);
+    }
+
     private JsonAutoTest() {}
 
     private static Object enc(Object v, int type) {
@@ -51,7 +56,7 @@ public final class JsonAutoTest {
     }
 
     private static Object parse(String s) {
-        return JsonParser.parse(s).value();
+        return JsonParser.parse(es(s)).value();
     }
 
     private static boolean isOk(Object r) {
@@ -99,7 +104,7 @@ public final class JsonAutoTest {
     public static void main(String[] args) {
         DynamicFixture.install();
         KT t = KT.start("JsonAutoTest");
-        Object ab = Shapes.record(1L, "x");
+        Object ab = Shapes.record(1L, es("x"));
         Object rect = Shapes.custom(1, 1L, 2L);
 
         // The mapping, written (decisions O1-O4).
@@ -116,7 +121,7 @@ public final class JsonAutoTest {
         t.eq("Maybe (Maybe Int): Just Nothing", "[null]",
                 text(Shapes.custom(0, Empty.INSTANCE), MAYBE_MAYBE_INT));
         t.eq("Maybe (Maybe Int): Nothing", "[]", text(Empty.INSTANCE, MAYBE_MAYBE_INT));
-        t.eq("tuple", "[4,\"four\"]", text(Shapes.tuple2(4L, "four"), TUPLE_IS));
+        t.eq("tuple", "[4,\"four\"]", text(Shapes.tuple2(4L, es("four")), TUPLE_IS));
         t.eq("function: the sentinel", "{\"$eco\":\"Json.Auto cannot encode Int -> String\"}", text("f", FN_INT_STRING));
         t.eq("list of customs", "[{\"tag\":\"Dot\"},{\"tag\":\"Rect\",\"contents\":[1,2]}]",
                 text(list(NullCons.of(2), rect), LIST_SHAPE));
@@ -134,55 +139,55 @@ public final class JsonAutoTest {
                 eco.kernel.eco.ValueHash.hash(view));
         t.eq("a list view hashes like its parsed text", eco.kernel.eco.ValueHash.hash(parse("[3,4]")),
                 eco.kernel.eco.ValueHash.hash(enc(list(3L, 4L), LIST_INT)));
-        t.ok("tuple view == list view", Structural.equal(enc(Shapes.tuple2(1L, "a"), TUPLE_IS), parse("[1,\"a\"]")));
+        t.ok("tuple view == list view", Structural.equal(enc(Shapes.tuple2(1L, es("a")), TUPLE_IS), parse("[1,\"a\"]")));
         t.ok("expandView gives an object form", JsonValue.classify(JsonValue.expandView(view)) == JsonValue.Kind.OBJECT);
         t.eq("JsonRead joins a view array", "3,4", JsonRead.jsToString(enc(list(3L, 4L), LIST_INT)));
         t.ok("JsonRead sees a record view as an object", JsonRead.kind(view) == JsonRead.Kind.OBJECT);
 
         // Handwritten decoders on views.
-        Object field = Decoders.decoder(Decoders.DEC_FIELD, "a", Decoders.decoder0(Decoders.DEC_INT));
+        Object field = Decoders.decoder(Decoders.DEC_FIELD, es("a"), Decoders.decoder0(Decoders.DEC_INT));
         t.eq("field on a view", 1L, payload(Decoders.run(field, view)));
         Object listInt = Decoders.decoder(Decoders.DEC_LIST, Decoders.decoder0(Decoders.DEC_INT));
         t.ok("list on a view", Structural.equal(list(3L, 4L), payload(Decoders.run(listInt, enc(list(3L, 4L), LIST_INT)))));
-        Object missing = Decoders.run(Decoders.decoder(Decoders.DEC_FIELD, "z", Decoders.decoder0(Decoders.DEC_INT)), view);
+        Object missing = Decoders.run(Decoders.decoder(Decoders.DEC_FIELD, es("z"), Decoders.decoder0(Decoders.DEC_INT)), view);
         t.ok("a missing field fails showing the view itself", !isOk(missing)
                 && ((Custom) payload(missing)).get(1) == view);
         t.ok("string on a view fails", !isOk(Decoders.run(Decoders.decoder0(Decoders.DEC_STRING), view)));
 
         // The auto decoder.
         t.same("a view of the same type comes back at once", ab, payload(Decoders.run(JsonAuto.decoder(RECORD_AB), view)));
-        Object r = Decoders.runOnString(JsonAuto.decoder(RECORD_AB), "{\"b\":\"y\",\"a\":3}");
-        t.ok("record from text", isOk(r) && Structural.equal(Shapes.record(3L, "y"), payload(r)));
+        Object r = Decoders.runOnString(JsonAuto.decoder(RECORD_AB), es("{\"b\":\"y\",\"a\":3}"));
+        t.ok("record from text", isOk(r) && Structural.equal(Shapes.record(3L, es("y")), payload(r)));
         t.ok("Rect from text", Structural.equal(rect,
-                payload(Decoders.runOnString(JsonAuto.decoder(SHAPE), "{\"tag\":\"Rect\",\"contents\":[1,2]}"))));
-        t.same("Dot from text", NullCons.of(2), payload(Decoders.runOnString(JsonAuto.decoder(SHAPE), "{\"tag\":\"Dot\"}")));
-        t.same("Nothing from null", Empty.INSTANCE, payload(Decoders.runOnString(JsonAuto.decoder(MAYBE_INT), "null")));
+                payload(Decoders.runOnString(JsonAuto.decoder(SHAPE), es("{\"tag\":\"Rect\",\"contents\":[1,2]}")))));
+        t.same("Dot from text", NullCons.of(2), payload(Decoders.runOnString(JsonAuto.decoder(SHAPE), es("{\"tag\":\"Dot\"}"))));
+        t.same("Nothing from null", Empty.INSTANCE, payload(Decoders.runOnString(JsonAuto.decoder(MAYBE_INT), es("null"))));
         t.ok("Just Nothing from [null]", Structural.equal(Shapes.custom(0, Empty.INSTANCE),
-                payload(Decoders.runOnString(JsonAuto.decoder(MAYBE_MAYBE_INT), "[null]"))));
-        t.ok("tuple from text", Structural.equal(Shapes.tuple2(1L, "z"),
-                payload(Decoders.runOnString(JsonAuto.decoder(TUPLE_IS), "[1,\"z\",true]"))));
-        t.ok("Float from null is NaN", Double.isNaN((Double) payload(Decoders.runOnString(JsonAuto.decoder(FLOAT), "null"))));
-        t.eq("Int from 3.0", 3L, payload(Decoders.runOnString(JsonAuto.decoder(INT), "3.0")));
-        Object dict = payload(Decoders.runOnString(JsonAuto.decoder(DICT_SI), "{\"b\":2,\"a\":1,\"c\":3}"));
+                payload(Decoders.runOnString(JsonAuto.decoder(MAYBE_MAYBE_INT), es("[null]")))));
+        t.ok("tuple from text", Structural.equal(Shapes.tuple2(1L, es("z")),
+                payload(Decoders.runOnString(JsonAuto.decoder(TUPLE_IS), es("[1,\"z\",true]")))));
+        t.ok("Float from null is NaN", Double.isNaN((Double) payload(Decoders.runOnString(JsonAuto.decoder(FLOAT), es("null")))));
+        t.eq("Int from 3.0", 3L, payload(Decoders.runOnString(JsonAuto.decoder(INT), es("3.0"))));
+        Object dict = payload(Decoders.runOnString(JsonAuto.decoder(DICT_SI), es("{\"b\":2,\"a\":1,\"c\":3}")));
         t.eq("dict re-encoded in key order", "{\"a\":1,\"b\":2,\"c\":3}", text(dict, DICT_SI));
         t.eq("wrong field type", ".a: Expecting an INT | \"no\"",
-                err(Decoders.runOnString(JsonAuto.decoder(RECORD_AB), "{\"a\":\"no\",\"b\":\"y\"}")));
+                err(Decoders.runOnString(JsonAuto.decoder(RECORD_AB), es("{\"a\":\"no\",\"b\":\"y\"}"))));
         t.eq("missing field", ": Expecting an OBJECT with a field named `b` | {\"a\":1}",
-                err(Decoders.runOnString(JsonAuto.decoder(RECORD_AB), "{\"a\":1}")));
+                err(Decoders.runOnString(JsonAuto.decoder(RECORD_AB), es("{\"a\":1}"))));
         t.eq("unknown tag", ".tag: Expecting one of the tags Circle, Rect, Dot | \"Sq\"",
-                err(Decoders.runOnString(JsonAuto.decoder(SHAPE), "{\"tag\":\"Sq\"}")));
+                err(Decoders.runOnString(JsonAuto.decoder(SHAPE), es("{\"tag\":\"Sq\"}"))));
         t.eq("list element path", "[1]: Expecting an INT | \"x\"",
-                err(Decoders.runOnString(JsonAuto.decoder(LIST_INT), "[1,\"x\"]")));
-        Object fn = Decoders.runOnString(JsonAuto.decoder(FN_INT_STRING), "1");
+                err(Decoders.runOnString(JsonAuto.decoder(LIST_INT), es("[1,\"x\"]"))));
+        Object fn = Decoders.runOnString(JsonAuto.decoder(FN_INT_STRING), es("1"));
         t.ok("a function type cannot be decoded", !isOk(fn) && Rt.str(((Custom) payload(fn)).get(0))
                 .equals("Json.Auto cannot decode Int -> String: it contains Int -> String"));
-        t.eq("String at 5", ": Expecting a STRING | 5", err(Decoders.runOnString(JsonAuto.decoder(STRING), "5")));
+        t.eq("String at 5", ": Expecting a STRING | 5", err(Decoders.runOnString(JsonAuto.decoder(STRING), es("5"))));
         t.eq("dict of String keys wants an object", ": Expecting an OBJECT | []",
-                err(Decoders.runOnString(JsonAuto.decoder(DICT_SI), "[]")));
+                err(Decoders.runOnString(JsonAuto.decoder(DICT_SI), es("[]"))));
         t.eq("contents arity", ".contents: Expecting an ARRAY of 2 elements | [1]",
-                err(Decoders.runOnString(JsonAuto.decoder(SHAPE), "{\"tag\":\"Rect\",\"contents\":[1]}")));
+                err(Decoders.runOnString(JsonAuto.decoder(SHAPE), es("{\"tag\":\"Rect\",\"contents\":[1]}"))));
         t.eq("an argument inside a list", "[0].contents[1]: Expecting an INT | true",
-                err(Decoders.runOnString(JsonAuto.decoder(LIST_SHAPE), "[{\"tag\":\"Rect\",\"contents\":[1,true]}]")));
+                err(Decoders.runOnString(JsonAuto.decoder(LIST_SHAPE), es("[{\"tag\":\"Rect\",\"contents\":[1,true]}]"))));
 
         t.done();
     }

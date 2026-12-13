@@ -7,7 +7,11 @@
 
 #include "EcoJvmDriver.h"
 
+#include <cstdlib>
+#include <fstream>
+
 #include "JarWriter.h"
+#include "EcoToJvmFunction.h"
 #include "JvmConversion.h"
 #include "dialect/JvmDialect.h"
 #include "dialect/JvmEmitter.h"
@@ -139,11 +143,12 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         report.errors.push_back(msg);
         return false;
     };
+    bool emit_eco = job.emit == "eco-mlir";
     bool emit_mlir = job.emit == "jvm-mlir" || job.emit == "jvm-stack-mlir";
-    if (!emit_mlir && job.emit != "jar" && job.emit != "classes") {
-        return fail("--emit must be jar, classes, jvm-mlir or jvm-stack-mlir");
+    if (!emit_mlir && !emit_eco && job.emit != "jar" && job.emit != "classes") {
+        return fail("--emit must be jar, classes, eco-mlir, jvm-mlir or jvm-stack-mlir");
     }
-    if (!emit_mlir && job.output.empty() && job.classes_dir.empty()) {
+    if (!emit_mlir && !emit_eco && job.output.empty() && job.classes_dir.empty()) {
         return fail("no output: give -o <out.jar> or --classes-dir <dir>");
     }
 
@@ -223,12 +228,34 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         }
     };
 
+    // Eco-level rewrites before the conversion: H9 uncons fusion (EcoToJvmUncons.cpp).
+    if (eco_input) {
+        fuseUncons(*module);
+    }
+    if (emit_eco) {
+        // The eco module as the conversion will see it (after the rewrites above).
+        std::string text;
+        llvm::raw_string_ostream os(text);
+        module->print(os);
+        os.flush();
+        if (job.output.empty() || job.output == "-") {
+            llvm::outs() << text;
+            return true;
+        }
+        std::ofstream out(job.output, std::ios::binary);
+        out << text;
+        return out.good() || fail("cannot write " + job.output);
+    }
+    ConvertOptions convertOptions;
+    convertOptions.main_class = mc;
+    if (job.literal_split_bytes > 0) {
+        convertOptions.literal_split_bytes = job.literal_split_bytes;
+    }
     ConversionResult cr;
     if (emit_mlir) {
         // The whole module, printed: no streaming.
         mlir::PassManager pm(&context);
-        ConvertOptions opts;
-        opts.main_class = mc;
+        ConvertOptions opts = convertOptions;
         if (eco_input) {
             pm.addPass(createEcoToJvmPass(opts, &cr));
         }
@@ -329,8 +356,7 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
     auto t_all = Clock::now();
     if (eco_input) {
         mlir::PassManager pm(&context);
-        ConvertOptions opts;
-        opts.main_class = mc;
+        ConvertOptions opts = convertOptions;
         pm.addPass(createEcoToJvmPass(opts, &cr, handOff));
         mlir::LogicalResult r = pm.run(*module);
         report.warnings = cr.program.warnings;

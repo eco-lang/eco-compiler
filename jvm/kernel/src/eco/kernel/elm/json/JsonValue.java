@@ -1,6 +1,7 @@
 package eco.kernel.elm.json;
 
 import eco.runtime.Custom;
+import eco.runtime.EStrs;
 import eco.runtime.Empty;
 import eco.runtime.JsArrays;
 import eco.runtime.NullCons;
@@ -22,7 +23,8 @@ import java.util.function.BiPredicate;
  *   <li>a number: {@code Custom(0xFFF0, [Long])} for an integer that fits i64 (not -0), otherwise
  *       {@code Custom(0xFFF1, [Double])} (-0, fractions, the infinities). NaN is never a Value: every
  *       Float-to-Value path gives null ({@code json::makeFloat}, JsonMapping.cpp:27-30);
- *   <li>a string: the Elm String itself ({@code java.lang.String}, or {@code Empty} for "");
+ *   <li>a string: the Elm String itself (an {@code EStr} or {@code ERope}, or {@code Empty} for ""; a
+ *       {@code java.lang.String} literal is still accepted until literals are {@code EStr}s);
  *   <li>an array: {@code Custom(0xFFF2, [Object[]])} ({@code kArray} around the ElmArray of values; the
  *       JVM has no large-object threshold, so there is no {@code kArrayChunked} form);
  *   <li>an object: {@code Custom(0xFFF4, [keys, values])}, each an array form as above, members in
@@ -140,8 +142,9 @@ public final class JsonValue {
         if (v == null) {
             return Kind.OTHER;
         }
-        if (v == Empty.INSTANCE || v instanceof String) {
+        if (v == Empty.INSTANCE || Rt.isStr(v)) {
             return Kind.STRING;
+
         }
         if (v instanceof Boolean) {
             return Kind.BOOL;
@@ -309,7 +312,7 @@ public final class JsonValue {
                     }
                 }
                 case STRING -> {
-                    if (!Rt.str(x).equals(Rt.str(y))) {
+                    if (!strEq(x, y)) {
                         return false;
                     }
                 }
@@ -347,7 +350,7 @@ public final class JsonValue {
             return false;
         }
         int same = 0;
-        while (same < n && Rt.str(kx[same]).equals(Rt.str(ky[same]))) {
+        while (same < n && strEq(kx[same], ky[same])) {
             same++;
         }
         if (same == n) {
@@ -362,14 +365,24 @@ public final class JsonValue {
             ox[i] = i;
             oy[i] = i;
         }
-        Arrays.sort(ox, (p, q) -> Rt.str(kx[p]).compareTo(Rt.str(kx[q])));
-        Arrays.sort(oy, (p, q) -> Rt.str(ky[p]).compareTo(Rt.str(ky[q])));
+        Arrays.sort(ox, (p, q) -> strCmp(kx[p], kx[q]));
+        Arrays.sort(oy, (p, q) -> strCmp(ky[p], ky[q]));
         for (int i = 0; i < n; i++) {
-            if (!Rt.str(kx[ox[i]]).equals(Rt.str(ky[oy[i]]))) {
+            if (!strEq(kx[ox[i]], ky[oy[i]])) {
                 return false;
             }
             todo.push(new Object[] {vx[ox[i]], vy[oy[i]]});
         }
         return true;
+    }
+
+    /** Equality of two String values by units, whatever their forms ({@link EStrs#equal}). */
+    static boolean strEq(Object x, Object y) {
+        return x == y || EStrs.equal(Rt.estr(x), Rt.estr(y));
+    }
+
+    /** Ordering of two String values by unsigned units ({@link EStrs#compare}), as {@code String.compareTo}. */
+    static int strCmp(Object x, Object y) {
+        return EStrs.compare(Rt.estr(x), Rt.estr(y));
     }
 }

@@ -235,37 +235,6 @@ bool FunctionConverter::lowerScalarOp(mlir::Operation *op, bool &handled) {
         pop(op->getResult(0));
         return true;
     }
-    if (n == "eco.hash") {
-        // eco.hash (hand-written fixtures; the JVM profile's hashIntrinsic=false keeps it out of
-        // compiler output). EcoToLLVMArith.cpp HashOpLowering hashes an Int, Float, Char or Bool
-        // inline exactly as the runtime walker does, a String through eco_hash_string, a Hashed as
-        // its stored hash and any other value through eco_hash_value. The one Java implementation of
-        // that walker is the eco/kernel ValueHash class (a port of runtime/src/allocator/ValueHash.cpp,
-        // bit-exact), so every kind calls it: hashInt / hashFloat / hashChar for the raw kinds, hash
-        // (Object) for the rest, a Bool boxed to Boolean (the True/False constant words), a Hashed
-        // answering its stored hash. Result in [1, 2^32).
-        auto kind = op->getAttrOfType<mlir::StringAttr>("kind");
-        if (!kind) {
-            return fail(op, "eco.hash without a kind");
-        }
-        constexpr const char *VH = "eco/kernel/eco/ValueHash";
-        llvm::StringRef k = kind.getValue();
-        push(op->getOperand(0));
-        if (k == "int") {
-            cb.invokeStatic(VH, "hashInt", "(J)J");
-        } else if (k == "float") {
-            cb.invokeStatic(VH, "hashFloat", "(D)J");
-        } else if (k == "char") {
-            cb.invokeStatic(VH, "hashChar", "(I)J");
-        } else if (k == "bool" || k == "string" || k == "value" || k == "hashed") {
-            box(kindOf(op->getOperand(0), op));
-            cb.invokeStatic(VH, "hash", "(Ljava/lang/Object;)J");
-        } else {
-            return fail(op, "eco.hash of kind '" + k.str() + "'");
-        }
-        pop(op->getResult(0));
-        return true;
-    }
     if (n == "eco.bool.not") {
         push(op->getOperand(0));
         cb.iconst(1);

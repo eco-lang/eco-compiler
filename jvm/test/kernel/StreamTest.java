@@ -127,8 +127,8 @@ public final class StreamTest {
 
     private static Task readAll(long id, ByteArrayOutputStream into, StringBuilder text) {
         return Task.andThen(fn1(v -> {
-            if (v instanceof String s) {
-                text.append(s);
+            if (Rt.isStr(v)) {
+                text.append(Rt.str(v));
             } else {
                 byte[] b = ElmBytes.toByteArray(v);
                 into.write(b, 0, b.length);
@@ -213,7 +213,7 @@ public final class StreamTest {
         reset();
         long lk = idOf(Stream.identity(1, 1));
         EventLoop.rawSpawn(describe("parked read", Stream.read(lk)));
-        run(seq(describe("second read", Stream.read(lk)), describe("cancel", Stream.cancelReadable("r", lk)),
+        run(seq(describe("second read", Stream.read(lk)), describe("cancel", Stream.cancelReadable(s("r"), lk)),
                 describe("write", Stream.write(bytes("v"), lk))));
         t.eq("read lock", List.of("second read: err (2,<>)", "cancel: err (2,<>)", "write: ok <>",
                 "parked read: ok bytes:v"), log);
@@ -221,7 +221,7 @@ public final class StreamTest {
         // --- Cancel: readable then writable, reasons kept after erasure -------------------------------
         reset();
         long cw = idOf(Stream.identity(1, 1));
-        run(seq(describe("cancelW", Stream.cancelWritable("boom", cw)),
+        run(seq(describe("cancelW", Stream.cancelWritable(s("boom"), cw)),
                 describe("read", Stream.read(cw)),
                 describe("write", Stream.write(bytes("x"), cw)),
                 describe("read again", Stream.read(cw))));
@@ -232,7 +232,7 @@ public final class StreamTest {
         reset();
         long cr = idOf(Stream.identity(2, 2));
         run(seq(describe("enq", Stream.enqueue(bytes("x"), cr)),
-                describe("cancelR", Stream.cancelReadable("stop", cr)),
+                describe("cancelR", Stream.cancelReadable(s("stop"), cr)),
                 describe("read", Stream.read(cr)),
                 describe("write", Stream.write(bytes("y"), cr))));
         t.eq("cancel readable", List.of("enq: ok <>", "cancelR: ok <>", "read: err (0,<>)",
@@ -245,7 +245,7 @@ public final class StreamTest {
             long x = (Long) v;
             int ctor = x < 0 ? 3 : x == 0 ? 2 : 1;
             Object outs = Rt.cons(Long.valueOf(x * 10), Rt.cons(Long.valueOf(n), Empty.INSTANCE));
-            return Rt.tuple3(Long.valueOf(ctor), Long.valueOf(n), Rt.tuple2(outs, x < 0 ? "neg" : Empty.INSTANCE));
+            return Rt.tuple3(Long.valueOf(ctor), Long.valueOf(n), Rt.tuple2(outs, x < 0 ? s("neg") : Empty.INSTANCE));
         });
         long cu = idOf(Stream.custom_Int(action, 0, 10, 10));
         run(seq(describe("w 5", Stream.write_Int(5, cu)),
@@ -314,7 +314,7 @@ public final class StreamTest {
         t.eq("decoder: BOM split, split char, bad lead, unfinished", "A€�B�", dt.text.toString());
         reset();
         long te = idOf(Stream.textEncoder());
-        Collected et = through(te, List.of("hé", "\ud83d", "\ude00x", "\udc00", "\ud800"));
+        Collected et = through(te, List.of(s("hé"), s("\ud83d"), s("\ude00x"), s("\udc00"), s("\ud800")));
         t.eq("encoder", "68 C3 A9 F0 9F 98 80 78 EF BF BD EF BF BD", hex(et.bytes.toByteArray()));
 
         // --- Pipes: pipeThrough a codec into pipeTo a file sink; file source with a limit ------------
@@ -347,7 +347,7 @@ public final class StreamTest {
         long a = idOf(Stream.identity(1, 1));
         long b = idOf(Stream.identity(1, 1));
         EventLoop.rawSpawn(describe("pipe", Stream.pipeTo(b, a)));
-        run(seq(describe("cancel src", Stream.cancelWritable("boom", a)), describe("dst read", Stream.read(b))));
+        run(seq(describe("cancel src", Stream.cancelWritable(s("boom"), a)), describe("dst read", Stream.read(b))));
         t.eq("pipe source error", List.of("pipe: err (1,\"boom\")", "cancel src: ok <>",
                 "dst read: err (1,\"boom\")"), log);
 
@@ -427,7 +427,7 @@ public final class StreamTest {
         t.eq("utf8ToString ok", "<Just \"h\u00e9\">", wrapJust(Stream.utf8ToString(raw(new byte[] {'h', (byte) 0xC3, (byte) 0xA9}))));
         t.same("utf8ToString surrogate", Empty.INSTANCE, Stream.utf8ToString(raw(new byte[] {(byte) 0xED, (byte) 0xA0, (byte) 0x80})));
         t.same("utf8ToString empty is Just \"\"", Empty.INSTANCE, ((Custom) Stream.utf8ToString(Empty.INSTANCE)).get(0));
-        t.eq("stringToUtf8 lone surrogate", "ED A0 80", hex(ElmBytes.toByteArray(Stream.stringToUtf8("\ud800"))));
+        t.eq("stringToUtf8 lone surrogate", "ED A0 80", hex(ElmBytes.toByteArray(Stream.stringToUtf8(s("\ud800")))));
         t.same("stringToUtf8 empty", Empty.INSTANCE, Stream.stringToUtf8(Empty.INSTANCE));
 
         Files.deleteIfExists(file);

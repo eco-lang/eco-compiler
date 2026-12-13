@@ -1,7 +1,9 @@
 package eco.kernel.io.http;
 
-import eco.kernel.elm.bytes.Utf8;
+import eco.kernel.io.httpclient.ByteText;
+import eco.kernel.io.stream.Utf8Text;
 import eco.runtime.Empty;
+
 import java.nio.charset.StandardCharsets;
 
 /** Conversions between Elm/Java text and the byte strings the HTTP server keeps (see {@link H1Wire}). */
@@ -16,19 +18,17 @@ public final class HttpText {
         if (elmString == Empty.INSTANCE) {
             return new byte[0];
         }
-        byte[] out = new byte[(int) Utf8.width(elmString)];
-        Utf8.encodeInto(elmString, out, 0);
-        return out;
+        return Utf8Text.encode(elmString);
     }
 
     /** The byte string of an Elm String value (its generalized UTF-8 bytes as ISO-8859-1 chars). */
     public static String byteString(Object elmString) {
-        return new String(utf8(elmString), StandardCharsets.ISO_8859_1);
+        return Utf8Text.byteString(elmString);
     }
 
     /** The byte string of a Java string. */
     public static String toByteString(String javaString) {
-        return byteString(javaString.isEmpty() ? Empty.INSTANCE : javaString);
+        return ByteText.fromText(javaString);
     }
 
     /**
@@ -99,7 +99,6 @@ public final class HttpText {
 
     /** The Elm String value of a byte string ({@code allocStringFromUTF8}). */
     public static Object elm(String bytes) {
-        String s = decodeLenient(bytes);
-        return s.isEmpty() ? Empty.INSTANCE : s;
+        return Utf8Text.fromByteString(bytes);
     }
 }

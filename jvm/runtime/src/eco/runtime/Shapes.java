@@ -147,6 +147,9 @@ public final class Shapes {
      * the values' layout, else a {@link GenericRecord} that keeps the array.
      */
     public static Object record(Object... boxed) {
+        if (StrCheck.MODE != 0) {
+            StrCheck.slots(boxed);
+        }
         int n = boxed.length;
         if (n == 0) {
             return Empty.INSTANCE;
@@ -179,6 +182,9 @@ public final class Shapes {
      * layout, else a {@link GenericCustom} that keeps the array.
      */
     public static Custom custom(int tag, Object... boxed) {
+        if (StrCheck.MODE != 0) {
+            StrCheck.slots(boxed);
+        }
         Registry r = customs;
         int n = boxed.length;
         if (n <= SMALL_SLOTS && n > 0) {
@@ -223,6 +229,21 @@ public final class Shapes {
     private static final long CODE_JJJ = code("JJJ");
     private static final long CODE_JJOO = code("JJOO");
     private static final long CODE_JOOO = code("JOOO");
+
+    /**
+     * The one-field constructor {@code tag f0} ({@code Just x}, {@code Ok x}, ...) without the varargs
+     * array and the layout dispatch of {@link #custom(int, Object...)}: when no program registered a
+     * small layout (the usual case) and {@code f0} is a boxed-kind value, the fixed class
+     * {@code C:O}, exactly what {@link #custom} builds then; otherwise (an Int, Float or Char box,
+     * or registered small layouts, whose class must win, JVM_SHAPE_001) it is {@link #custom}.
+     */
+    public static Custom customO(int tag, Object f0) {
+        Registry r = customs;
+        if ((r != null && r.hasSmall) || kindOf(f0) != KIND_BOXED || StrCheck.MODE != 0) {
+            return custom(tag, new Object[] {f0});
+        }
+        return new eco.runtime.shape.CustomO(tag, f0);
+    }
 
     /** The constructor {@code tag f0} of layout {@code C:J} ({@code Just 5}, a Json Int, a {@code Posix}). */
     public static Custom customJ(int tag, long f0) {
@@ -675,11 +696,18 @@ public final class Shapes {
 
     /** The pair {@code (a, b)}. */
     public static Tuple2 tuple2(Object a, Object b) {
+        if (StrCheck.MODE != 0) {
+            StrCheck.v(a);
+            StrCheck.v(b);
+        }
         return Families.tuple2(a, b);
     }
 
     /** The triple {@code (a, b, c)}. */
     public static Tuple3 tuple3(Object a, Object b, Object c) {
+        if (StrCheck.MODE != 0) {
+            StrCheck.slots(new Object[] {a, b, c});
+        }
         return Families.tuple3(a, b, c);
     }
 
@@ -710,6 +738,9 @@ public final class Shapes {
 
     /** The pair {@code (a, b)} of a Char (code point) and a boxed value. */
     public static Tuple2 tuple2CO(int a, Object b) {
+        if (StrCheck.MODE != 0) {
+            StrCheck.v(b);
+        }
         return new Tuple2CO(a, b);
     }
 
@@ -742,7 +773,11 @@ public final class Shapes {
 
     /** The list cell {@code head :: tail} ({@code tail} a Cons or {@link Empty#INSTANCE}). */
     public static Cons cons(Object head, Object tail) {
+        if (StrCheck.MODE != 0) {
+            StrCheck.v(head);
+        }
         return Families.cons(head, tail);
+
     }
 
     /** The list cell {@code head :: tail} of an Int head. */

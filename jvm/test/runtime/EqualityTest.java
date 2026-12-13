@@ -31,32 +31,32 @@ public final class EqualityTest {
         t.ok("True == True", Structural.equal(b(true), b(true)));
         t.ok("True /= False", !Structural.equal(b(true), b(false)));
         t.ok("Empty == Empty", Structural.equal(NIL, NIL));
-        t.ok("Empty == zero-length String", Structural.equal(NIL, ""));
-        t.ok("zero-length String == Empty", Structural.equal("", NIL));
-        t.ok("Empty /= non-empty String", !Structural.equal(NIL, "a"));
+        t.ok("Empty == zero-length String", Structural.equal(NIL, s("")));
+        t.ok("zero-length String == Empty", Structural.equal(s(""), NIL));
+        t.ok("Empty /= non-empty String", !Structural.equal(NIL, s("a")));
         t.ok("NullCons by tag", Structural.equal(ctor(3), ctor(3)));
         t.ok("different NullCons", !Structural.equal(ctor(3), ctor(4)));
         t.ok("NullCons vs Empty", !Structural.equal(ctor(0), NIL));
         t.ok("constant vs object", !Structural.equal(NIL, list(i(1))));
 
         // Strings.
-        t.ok("String content", Structural.equal("abc", new String("abc")));
-        t.ok("String unequal", !Structural.equal("abc", "abd"));
-        t.ok("astral String", Structural.equal("a😀", "a😀"));
+        t.ok("String content", Structural.equal(s("abc"), s(new String("abc"))));
+        t.ok("String unequal", !Structural.equal(s("abc"), s("abd")));
+        t.ok("astral String", Structural.equal(s("a😀"), s("a😀")));
 
         // Containers.
         t.ok("lists", Structural.equal(list(i(1), i(2), i(3)), list(i(1), i(2), i(3))));
         t.ok("lists of different length", !Structural.equal(list(i(1), i(2)), list(i(1), i(2), i(3))));
         t.ok("lists differ late", !Structural.equal(list(i(1), i(2)), list(i(1), i(3))));
         t.ok("[] /= [1]", !Structural.equal(NIL, list(i(1))));
-        t.ok("tuples", Structural.equal(t2(i(1), "a"), t2(i(1), "a")));
-        t.ok("tuple3", !Structural.equal(t3(i(1), "a", c('x')), t3(i(1), "a", c('y'))));
-        t.ok("records", Structural.equal(rec(i(1), "x"), rec(i(1), "x")));
-        t.ok("records unequal", !Structural.equal(rec(i(1), "x"), rec(i(2), "x")));
+        t.ok("tuples", Structural.equal(t2(i(1), s("a")), t2(i(1), s("a"))));
+        t.ok("tuple3", !Structural.equal(t3(i(1), s("a"), c('x')), t3(i(1), s("a"), c('y'))));
+        t.ok("records", Structural.equal(rec(i(1), s("x")), rec(i(1), s("x"))));
+        t.ok("records unequal", !Structural.equal(rec(i(1), s("x")), rec(i(2), s("x"))));
         t.ok("customs", Structural.equal(ctor(1, i(1), NIL), ctor(1, i(1), NIL)));
         t.ok("customs by tag", !Structural.equal(ctor(1, i(1)), ctor(2, i(1))));
         t.ok("Just Nothing vs Nothing", !Structural.equal(just(NOTHING), NOTHING));
-        t.ok("JsArray", Structural.equal(new Object[] {i(1), "a"}, new Object[] {i(1), "a"}));
+        t.ok("JsArray", Structural.equal(new Object[] {i(1), s("a")}, new Object[] {i(1), s("a")}));
         t.ok("JsArray length", !Structural.equal(new Object[] {i(1)}, new Object[] {i(1), i(2)}));
 
         // A NaN inside a container is a raw Float slot natively: IEEE, even the same object.
@@ -76,10 +76,10 @@ public final class EqualityTest {
         t.ok("functions inside are unequal", !Structural.equal(just(fn), just(Closure.ofFn1(x -> x))));
 
         // Dict: by in-order entries, not tree shape or colour.
-        Object d1 = node(BLACK, i(2), "b", node(RED, i(1), "a", RBEMPTY, RBEMPTY), node(RED, i(3), "c", RBEMPTY, RBEMPTY));
-        Object d2 = node(BLACK, i(1), "a", RBEMPTY, node(RED, i(2), "b", RBEMPTY, node(BLACK, i(3), "c", RBEMPTY, RBEMPTY)));
-        Object d3 = node(BLACK, i(1), "a", RBEMPTY, node(RED, i(2), "b", RBEMPTY, RBEMPTY));
-        Object d4 = node(BLACK, i(1), "a", RBEMPTY, node(RED, i(2), "B", RBEMPTY, node(BLACK, i(3), "c", RBEMPTY, RBEMPTY)));
+        Object d1 = node(BLACK, i(2), s("b"), node(RED, i(1), s("a"), RBEMPTY, RBEMPTY), node(RED, i(3), s("c"), RBEMPTY, RBEMPTY));
+        Object d2 = node(BLACK, i(1), s("a"), RBEMPTY, node(RED, i(2), s("b"), RBEMPTY, node(BLACK, i(3), s("c"), RBEMPTY, RBEMPTY)));
+        Object d3 = node(BLACK, i(1), s("a"), RBEMPTY, node(RED, i(2), s("b"), RBEMPTY, RBEMPTY));
+        Object d4 = node(BLACK, i(1), s("a"), RBEMPTY, node(RED, i(2), s("B"), RBEMPTY, node(BLACK, i(3), s("c"), RBEMPTY, RBEMPTY)));
         t.ok("Dicts of different shape, same entries", Structural.equal(d1, d2));
         t.ok("Dict with fewer entries", !Structural.equal(d1, d3));
         t.ok("Dict with a different value", !Structural.equal(d1, d4));

@@ -56,7 +56,8 @@ public final class Time {
         return Tasks.sync(() -> {
             java.lang.String name = LocalZone.name();
             if (!name.isEmpty()) {
-                return Tasks.succeed(Shapes.custom(0, new Object[] {name}));
+                return Tasks.succeed(Shapes.customO(0, Rt.fromJavaString(name)));
+
             }
             return Tasks.succeed(Shapes.customJ(1, LocalZone.offsetMinutes()));
         });

@@ -1,0 +1,1202 @@
+Compiled from "ValueHash.java"
+final class eco.kernel.eco.ValueHash$Hasher {
+  int h;
+
+  int items;
+
+  eco.kernel.eco.ValueHash$Hasher();
+    Code:
+         0: aload_0
+         1: invokespecial #3                  // Method java/lang/Object."<init>":()V
+         4: aload_0
+         5: ldc           #9                  // int -2128831035
+         7: putfield      #10                 // Field h:I
+        10: aload_0
+        11: sipush        256
+        14: putfield      #16                 // Field items:I
+        17: return
+
+  void mix(int);
+    Code:
+         0: aload_0
+         1: aload_0
+         2: getfield      #10                 // Field h:I
+         5: iload_1
+         6: ixor
+         7: ldc           #19                 // int 16777619
+         9: imul
+        10: putfield      #10                 // Field h:I
+        13: return
+
+  void mix64(long);
+    Code:
+         0: aload_0
+         1: lload_1
+         2: l2i
+         3: invokevirtual #20                 // Method mix:(I)V
+         6: aload_0
+         7: lload_1
+         8: bipush        32
+        10: lushr
+        11: l2i
+        12: invokevirtual #20                 // Method mix:(I)V
+        15: return
+
+  void floatValue(double);
+    Code:
+         0: aload_0
+         1: iconst_2
+         2: invokevirtual #20                 // Method mix:(I)V
+         5: dload_1
+         6: dconst_0
+         7: dcmpl
+         8: ifne          13
+        11: dconst_0
+        12: dstore_1
+        13: aload_0
+        14: dload_1
+        15: invokestatic  #24                 // Method java/lang/Double.doubleToRawLongBits:(D)J
+        18: invokevirtual #30                 // Method mix64:(J)V
+        21: return
+
+  void string(java.lang.String);
+    Code:
+         0: aload_1
+         1: invokevirtual #34                 // Method java/lang/String.isEmpty:()Z
+         4: ifeq          13
+         7: aload_0
+         8: iconst_5
+         9: invokevirtual #20                 // Method mix:(I)V
+        12: return
+        13: aload_0
+        14: iconst_4
+        15: invokevirtual #20                 // Method mix:(I)V
+        18: aload_0
+        19: aload_1
+        20: invokestatic  #40                 // Method eco/kernel/eco/ValueHash.stringHash:(Ljava/lang/String;)I
+        23: invokevirtual #20                 // Method mix:(I)V
+        26: return
+
+  void boxed(java.lang.Object, int);
+    Code:
+         0: aload_1
+         1: dup
+         2: invokestatic  #44                 // Method java/util/Objects.requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;
+         5: pop
+         6: astore_3
+         7: iconst_0
+         8: istore        4
+        10: aload_3
+        11: iload         4
+        13: invokedynamic #50,  0             // InvokeDynamic #0:typeSwitch:(Ljava/lang/Object;I)I
+        18: tableswitch   { // 0 to 8
+                       0: 68
+                       1: 90
+                       2: 182
+                       3: 194
+                       4: 228
+                       5: 241
+                       6: 277
+                       7: 298
+                       8: 314
+                 default: 335
+            }
+        68: aload_3
+        69: checkcast     #54                 // class eco/kernel/eco/Hashed
+        72: astore        5
+        74: aload_0
+        75: bipush        18
+        77: invokevirtual #20                 // Method mix:(I)V
+        80: aload_0
+        81: aload         5
+        83: getfield      #56                 // Field eco/kernel/eco/Hashed.hash:I
+        86: invokevirtual #20                 // Method mix:(I)V
+        89: return
+        90: aload_3
+        91: checkcast     #59                 // class eco/runtime/NullCons
+        94: astore        6
+        96: aload         6
+        98: getfield      #61                 // Field eco/runtime/NullCons.tag:I
+       101: sipush        1023
+       104: if_icmpgt     115
+       107: aload         6
+       109: getfield      #61                 // Field eco/runtime/NullCons.tag:I
+       112: ifge          145
+       115: iload_2
+       116: bipush        16
+       118: if_icmpge     128
+       121: aload_0
+       122: getfield      #16                 // Field items:I
+       125: ifgt          129
+       128: return
+       129: aload_0
+       130: bipush        10
+       132: invokevirtual #20                 // Method mix:(I)V
+       135: aload_0
+       136: aload         6
+       138: getfield      #61                 // Field eco/runtime/NullCons.tag:I
+       141: invokevirtual #20                 // Method mix:(I)V
+       144: return
+       145: aload         6
+       147: getfield      #61                 // Field eco/runtime/NullCons.tag:I
+       150: ifeq          168
+       153: aload_0
+       154: bipush        16
+       156: invokevirtual #20                 // Method mix:(I)V
+       159: aload_0
+       160: aload         6
+       162: getfield      #61                 // Field eco/runtime/NullCons.tag:I
+       165: invokevirtual #20                 // Method mix:(I)V
+       168: aload_0
+       169: bipush        6
+       171: invokevirtual #20                 // Method mix:(I)V
+       174: aload_0
+       175: ldc2_w        #64                 // long 7l
+       178: invokevirtual #30                 // Method mix64:(J)V
+       181: return
+       182: aload_3
+       183: checkcast     #66                 // class eco/runtime/Empty
+       186: astore        7
+       188: aload_0
+       189: iconst_5
+       190: invokevirtual #20                 // Method mix:(I)V
+       193: return
+       194: aload_3
+       195: checkcast     #68                 // class java/lang/Boolean
+       198: astore        8
+       200: aload_0
+       201: bipush        6
+       203: invokevirtual #20                 // Method mix:(I)V
+       206: aload_0
+       207: aload         8
+       209: invokevirtual #70                 // Method java/lang/Boolean.booleanValue:()Z
+       212: ifeq          221
+       215: ldc2_w        #73                 // long 5l
+       218: goto          224
+       221: ldc2_w        #75                 // long 4l
+       224: invokevirtual #30                 // Method mix64:(J)V
+       227: return
+       228: aload_3
+       229: checkcast     #35                 // class java/lang/String
+       232: astore        9
+       234: aload_0
+       235: aload         9
+       237: invokevirtual #77                 // Method string:(Ljava/lang/String;)V
+       240: return
+       241: aload_3
+       242: checkcast     #81                 // class eco/kernel/elm/bytes/ElmBytes
+       245: astore        10
+       247: aload         10
+       249: invokestatic  #83                 // Method eco/kernel/elm/bytes/ElmBytes.toByteArray:(Ljava/lang/Object;)[B
+       252: astore        11
+       254: aload_0
+       255: bipush        17
+       257: invokevirtual #20                 // Method mix:(I)V
+       260: aload_0
+       261: aload         11
+       263: arraylength
+       264: invokevirtual #20                 // Method mix:(I)V
+       267: aload_0
+       268: aload         11
+       270: invokestatic  #87                 // Method eco/kernel/eco/ValueHash.bytesRaw:([B)I
+       273: invokevirtual #20                 // Method mix:(I)V
+       276: return
+       277: aload_3
+       278: checkcast     #91                 // class java/lang/Long
+       281: astore        11
+       283: aload_0
+       284: iconst_1
+       285: invokevirtual #20                 // Method mix:(I)V
+       288: aload_0
+       289: aload         11
+       291: invokevirtual #93                 // Method java/lang/Long.longValue:()J
+       294: invokevirtual #30                 // Method mix64:(J)V
+       297: return
+       298: aload_3
+       299: checkcast     #25                 // class java/lang/Double
+       302: astore        12
+       304: aload_0
+       305: aload         12
+       307: invokevirtual #97                 // Method java/lang/Double.doubleValue:()D
+       310: invokevirtual #101                // Method floatValue:(D)V
+       313: return
+       314: aload_3
+       315: checkcast     #105                // class eco/runtime/ElmChar
+       318: astore        13
+       320: aload_0
+       321: iconst_3
+       322: invokevirtual #20                 // Method mix:(I)V
+       325: aload_0
+       326: aload         13
+       328: getfield      #107                // Field eco/runtime/ElmChar.code:I
+       331: invokevirtual #20                 // Method mix:(I)V
+       334: return
+       335: aload_1
+       336: instanceof    #110                // class eco/runtime/Custom
+       339: ifeq          372
+       342: aload_1
+       343: checkcast     #110                // class eco/runtime/Custom
+       346: astore_3
+       347: aload_3
+       348: invokevirtual #112                // Method eco/runtime/Custom.tag:()I
+       351: ldc           #115                // int 65520
+       353: if_icmplt     372
+       356: aload_3
+       357: invokevirtual #112                // Method eco/runtime/Custom.tag:()I
+       360: ldc           #116                // int 65525
+       362: if_icmpgt     372
+       365: aload_0
+       366: aload_1
+       367: iload_2
+       368: invokevirtual #117                // Method jsonNode:(Ljava/lang/Object;I)V
+       371: return
+       372: iload_2
+       373: bipush        16
+       375: if_icmpge     385
+       378: aload_0
+       379: getfield      #16                 // Field items:I
+       382: ifgt          386
+       385: return
+       386: aload_1
+       387: dup
+       388: invokestatic  #44                 // Method java/util/Objects.requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;
+       391: pop
+       392: astore_3
+       393: iconst_0
+       394: istore        4
+       396: aload_3
+       397: iload         4
+       399: invokedynamic #121,  0            // InvokeDynamic #1:typeSwitch:(Ljava/lang/Object;I)I
+       404: tableswitch   { // 0 to 7
+                       0: 452
+                       1: 487
+                       2: 532
+                       3: 689
+                       4: 808
+                       5: 870
+                       6: 891
+                       7: 912
+                 default: 933
+            }
+       452: aload_3
+       453: checkcast     #122                // class eco/runtime/Tuple2
+       456: astore        5
+       458: aload_0
+       459: bipush        7
+       461: invokevirtual #20                 // Method mix:(I)V
+       464: aload_0
+       465: aload         5
+       467: iconst_0
+       468: iload_2
+       469: iconst_1
+       470: iadd
+       471: invokevirtual #124                // Method slot:(Leco/runtime/Shape;II)V
+       474: aload_0
+       475: aload         5
+       477: iconst_1
+       478: iload_2
+       479: iconst_1
+       480: iadd
+       481: invokevirtual #124                // Method slot:(Leco/runtime/Shape;II)V
+       484: goto          961
+       487: aload_3
+       488: checkcast     #128                // class eco/runtime/Tuple3
+       491: astore        6
+       493: aload_0
+       494: bipush        7
+       496: invokevirtual #20                 // Method mix:(I)V
+       499: aload_0
+       500: aload         6
+       502: iconst_0
+       503: iload_2
+       504: iconst_1
+       505: iadd
+       506: invokevirtual #124                // Method slot:(Leco/runtime/Shape;II)V
+       509: aload_0
+       510: aload         6
+       512: iconst_1
+       513: iload_2
+       514: iconst_1
+       515: iadd
+       516: invokevirtual #124                // Method slot:(Leco/runtime/Shape;II)V
+       519: aload_0
+       520: aload         6
+       522: iconst_2
+       523: iload_2
+       524: iconst_1
+       525: iadd
+       526: invokevirtual #124                // Method slot:(Leco/runtime/Shape;II)V
+       529: goto          961
+       532: aload_3
+       533: checkcast     #130                // class eco/runtime/Cons
+       536: astore        7
+       538: aload_0
+       539: bipush        8
+       541: invokevirtual #20                 // Method mix:(I)V
+       544: aload         7
+       546: astore        9
+       548: aload         9
+       550: instanceof    #130                // class eco/runtime/Cons
+       553: ifeq          680
+       556: aload         9
+       558: checkcast     #130                // class eco/runtime/Cons
+       561: astore        8
+       563: aload_0
+       564: getfield      #16                 // Field items:I
+       567: ifle          680
+       570: aload_0
+       571: dup
+       572: getfield      #16                 // Field items:I
+       575: iconst_1
+       576: isub
+       577: putfield      #16                 // Field items:I
+       580: aload         8
+       582: invokevirtual #132                // Method eco/runtime/Cons.headKind:()I
+       585: tableswitch   { // 1 to 3
+                       1: 612
+                       2: 629
+                       3: 641
+                 default: 658
+            }
+       612: aload_0
+       613: iconst_1
+       614: invokevirtual #20                 // Method mix:(I)V
+       617: aload_0
+       618: aload         8
+       620: invokevirtual #135                // Method eco/runtime/Cons.headLong:()J
+       623: invokevirtual #30                 // Method mix64:(J)V
+       626: goto          670
+       629: aload_0
+       630: aload         8
+       632: invokevirtual #138                // Method eco/runtime/Cons.headDouble:()D
+       635: invokevirtual #101                // Method floatValue:(D)V
+       638: goto          670
+       641: aload_0
+       642: iconst_3
+       643: invokevirtual #20                 // Method mix:(I)V
+       646: aload_0
+       647: aload         8
+       649: invokevirtual #141                // Method eco/runtime/Cons.headChar:()I
+       652: invokevirtual #20                 // Method mix:(I)V
+       655: goto          670
+       658: aload_0
+       659: aload         8
+       661: invokevirtual #144                // Method eco/runtime/Cons.head:()Ljava/lang/Object;
+       664: iload_2
+       665: iconst_1
+       666: iadd
+       667: invokevirtual #148                // Method boxed:(Ljava/lang/Object;I)V
+       670: aload         8
+       672: invokevirtual #151                // Method eco/runtime/Cons.tail:()Ljava/lang/Object;
+       675: astore        9
+       677: goto          548
+       680: aload_0
+       681: bipush        9
+       683: invokevirtual #20                 // Method mix:(I)V
+       686: goto          961
+       689: aload_3
+       690: checkcast     #110                // class eco/runtime/Custom
+       693: astore        8
+       695: aload         8
+       697: invokevirtual #112                // Method eco/runtime/Custom.tag:()I
+       700: ldc           #154                // int 65535
+       702: if_icmpne     719
+       705: aload_0
+       706: bipush        13
+       708: invokevirtual #20                 // Method mix:(I)V
+       711: aload_0
+       712: aload         8
+       714: iload_2
+       715: invokevirtual #155                // Method dict:(Ljava/lang/Object;I)V
+       718: return
+       719: aload         8
+       721: invokevirtual #112                // Method eco/runtime/Custom.tag:()I
+       724: ldc           #158                // int 65531
+       726: if_icmpne     743
+       729: aload_0
+       730: bipush        14
+       732: invokevirtual #20                 // Method mix:(I)V
+       735: aload_0
+       736: aload         8
+       738: iload_2
+       739: invokevirtual #159                // Method seqDict:(Leco/runtime/Custom;I)V
+       742: return
+       743: aload_0
+       744: bipush        10
+       746: invokevirtual #20                 // Method mix:(I)V
+       749: aload_0
+       750: aload         8
+       752: invokevirtual #112                // Method eco/runtime/Custom.tag:()I
+       755: invokevirtual #20                 // Method mix:(I)V
+       758: iconst_0
+       759: istore        9
+       761: iload         9
+       763: aload         8
+       765: invokevirtual #163                // Method eco/runtime/Custom.arity:()I
+       768: if_icmpge     805
+       771: aload_0
+       772: getfield      #16                 // Field items:I
+       775: ifle          805
+       778: aload_0
+       779: aload         8
+       781: iload         9
+       783: iload_2
+       784: iconst_1
+       785: iadd
+       786: invokevirtual #124                // Method slot:(Leco/runtime/Shape;II)V
+       789: iinc          9, 1
+       792: aload_0
+       793: dup
+       794: getfield      #16                 // Field items:I
+       797: iconst_1
+       798: isub
+       799: putfield      #16                 // Field items:I
+       802: goto          761
+       805: goto          961
+       808: aload_3
+       809: checkcast     #166                // class eco/runtime/Record
+       812: astore        9
+       814: aload_0
+       815: bipush        11
+       817: invokevirtual #20                 // Method mix:(I)V
+       820: iconst_0
+       821: istore        10
+       823: iload         10
+       825: aload         9
+       827: invokevirtual #168                // Method eco/runtime/Record.arity:()I
+       830: if_icmpge     867
+       833: aload_0
+       834: getfield      #16                 // Field items:I
+       837: ifle          867
+       840: aload_0
+       841: aload         9
+       843: iload         10
+       845: iload_2
+       846: iconst_1
+       847: iadd
+       848: invokevirtual #124                // Method slot:(Leco/runtime/Shape;II)V
+       851: iinc          10, 1
+       854: aload_0
+       855: dup
+       856: getfield      #16                 // Field items:I
+       859: iconst_1
+       860: isub
+       861: putfield      #16                 // Field items:I
+       864: goto          823
+       867: goto          961
+       870: aload_3
+       871: checkcast     #169                // class eco/runtime/Closure
+       874: astore        10
+       876: aload_0
+       877: bipush        15
+       879: invokevirtual #20                 // Method mix:(I)V
+       882: aload_0
+       883: bipush        11
+       885: invokevirtual #20                 // Method mix:(I)V
+       888: goto          961
+       891: aload_3
+       892: checkcast     #171                // class eco/kernel/platform/ElmProcess
+       895: astore        11
+       897: aload_0
+       898: bipush        15
+       900: invokevirtual #20                 // Method mix:(I)V
+       903: aload_0
+       904: bipush        12
+       906: invokevirtual #20                 // Method mix:(I)V
+       909: goto          961
+       912: aload_3
+       913: checkcast     #173                // class eco/kernel/platform/Task
+       916: astore        12
+       918: aload_0
+       919: bipush        15
+       921: invokevirtual #20                 // Method mix:(I)V
+       924: aload_0
+       925: bipush        13
+       927: invokevirtual #20                 // Method mix:(I)V
+       930: goto          961
+       933: aload_1
+       934: invokestatic  #175                // Method eco/runtime/JsArrays.isArray:(Ljava/lang/Object;)Z
+       937: ifeq          949
+       940: aload_0
+       941: aload_1
+       942: iload_2
+       943: invokevirtual #181                // Method array:(Ljava/lang/Object;I)V
+       946: goto          961
+       949: aload_0
+       950: bipush        15
+       952: invokevirtual #20                 // Method mix:(I)V
+       955: aload_0
+       956: bipush        7
+       958: invokevirtual #20                 // Method mix:(I)V
+       961: return
+
+  private void array(java.lang.Object, int);
+    Code:
+         0: aload_0
+         1: bipush        12
+         3: invokevirtual #20                 // Method mix:(I)V
+         6: aload_1
+         7: invokestatic  #184                // Method eco/runtime/JsArrays.length:(Ljava/lang/Object;)I
+        10: istore_3
+        11: aload_1
+        12: invokestatic  #188                // Method eco/runtime/JsArrays.kind:(Ljava/lang/Object;)I
+        15: tableswitch   { // 1 to 3
+                       1: 40
+                       2: 95
+                       3: 145
+                 default: 200
+            }
+        40: aload_1
+        41: invokestatic  #191                // Method eco/runtime/JsArrays.longs:(Ljava/lang/Object;)[J
+        44: astore        4
+        46: iconst_0
+        47: istore        5
+        49: iload         5
+        51: iload_3
+        52: if_icmpge     92
+        55: aload_0
+        56: getfield      #16                 // Field items:I
+        59: ifle          92
+        62: aload_0
+        63: iconst_1
+        64: invokevirtual #20                 // Method mix:(I)V
+        67: aload_0
+        68: aload         4
+        70: iload         5
+        72: laload
+        73: invokevirtual #30                 // Method mix64:(J)V
+        76: iinc          5, 1
+        79: aload_0
+        80: dup
+        81: getfield      #16                 // Field items:I
+        84: iconst_1
+        85: isub
+        86: putfield      #16                 // Field items:I
+        89: goto          49
+        92: goto          250
+        95: aload_1
+        96: invokestatic  #195                // Method eco/runtime/JsArrays.doubles:(Ljava/lang/Object;)[D
+        99: astore        4
+       101: iconst_0
+       102: istore        5
+       104: iload         5
+       106: iload_3
+       107: if_icmpge     142
+       110: aload_0
+       111: getfield      #16                 // Field items:I
+       114: ifle          142
+       117: aload_0
+       118: aload         4
+       120: iload         5
+       122: daload
+       123: invokevirtual #101                // Method floatValue:(D)V
+       126: iinc          5, 1
+       129: aload_0
+       130: dup
+       131: getfield      #16                 // Field items:I
+       134: iconst_1
+       135: isub
+       136: putfield      #16                 // Field items:I
+       139: goto          104
+       142: goto          250
+       145: aload_1
+       146: invokestatic  #199                // Method eco/runtime/JsArrays.chars:(Ljava/lang/Object;)[I
+       149: astore        4
+       151: iconst_0
+       152: istore        5
+       154: iload         5
+       156: iload_3
+       157: if_icmpge     197
+       160: aload_0
+       161: getfield      #16                 // Field items:I
+       164: ifle          197
+       167: aload_0
+       168: iconst_3
+       169: invokevirtual #20                 // Method mix:(I)V
+       172: aload_0
+       173: aload         4
+       175: iload         5
+       177: iaload
+       178: invokevirtual #20                 // Method mix:(I)V
+       181: iinc          5, 1
+       184: aload_0
+       185: dup
+       186: getfield      #16                 // Field items:I
+       189: iconst_1
+       190: isub
+       191: putfield      #16                 // Field items:I
+       194: goto          154
+       197: goto          250
+       200: aload_1
+       201: invokestatic  #203                // Method eco/runtime/JsArrays.objects:(Ljava/lang/Object;)[Ljava/lang/Object;
+       204: astore        4
+       206: iconst_0
+       207: istore        5
+       209: iload         5
+       211: iload_3
+       212: if_icmpge     250
+       215: aload_0
+       216: getfield      #16                 // Field items:I
+       219: ifle          250
+       222: aload_0
+       223: aload         4
+       225: iload         5
+       227: aaload
+       228: iload_2
+       229: iconst_1
+       230: iadd
+       231: invokevirtual #148                // Method boxed:(Ljava/lang/Object;I)V
+       234: iinc          5, 1
+       237: aload_0
+       238: dup
+       239: getfield      #16                 // Field items:I
+       242: iconst_1
+       243: isub
+       244: putfield      #16                 // Field items:I
+       247: goto          209
+       250: return
+
+  void slot(eco.runtime.Shape, int, int);
+    Code:
+         0: aload_1
+         1: iload_2
+         2: invokeinterface #207,  2          // InterfaceMethod eco/runtime/Shape.kind:(I)I
+         7: tableswitch   { // 1 to 3
+                       1: 32
+                       2: 51
+                       3: 65
+                 default: 84
+            }
+        32: aload_0
+        33: iconst_1
+        34: invokevirtual #20                 // Method mix:(I)V
+        37: aload_0
+        38: aload_1
+        39: iload_2
+        40: invokeinterface #212,  2          // InterfaceMethod eco/runtime/Shape.getLong:(I)J
+        45: invokevirtual #30                 // Method mix64:(J)V
+        48: goto          96
+        51: aload_0
+        52: aload_1
+        53: iload_2
+        54: invokeinterface #216,  2          // InterfaceMethod eco/runtime/Shape.getDouble:(I)D
+        59: invokevirtual #101                // Method floatValue:(D)V
+        62: goto          96
+        65: aload_0
+        66: iconst_3
+        67: invokevirtual #20                 // Method mix:(I)V
+        70: aload_0
+        71: aload_1
+        72: iload_2
+        73: invokeinterface #220,  2          // InterfaceMethod eco/runtime/Shape.getChar:(I)I
+        78: invokevirtual #20                 // Method mix:(I)V
+        81: goto          96
+        84: aload_0
+        85: aload_1
+        86: iload_2
+        87: invokeinterface #223,  2          // InterfaceMethod eco/runtime/Shape.get:(I)Ljava/lang/Object;
+        92: iload_3
+        93: invokevirtual #148                // Method boxed:(Ljava/lang/Object;I)V
+        96: return
+
+  void dict(java.lang.Object, int);
+    Code:
+         0: aload_0
+         1: getfield      #16                 // Field items:I
+         4: ifle          91
+         7: aload_1
+         8: instanceof    #110                // class eco/runtime/Custom
+        11: ifeq          91
+        14: aload_1
+        15: checkcast     #110                // class eco/runtime/Custom
+        18: astore_3
+        19: aload_3
+        20: invokevirtual #112                // Method eco/runtime/Custom.tag:()I
+        23: ldc           #154                // int 65535
+        25: if_icmpne     91
+        28: aload_3
+        29: invokevirtual #163                // Method eco/runtime/Custom.arity:()I
+        32: iconst_5
+        33: if_icmpne     91
+        36: aload_0
+        37: aload_3
+        38: iconst_3
+        39: invokevirtual #227                // Method eco/runtime/Custom.get:(I)Ljava/lang/Object;
+        42: iload_2
+        43: invokevirtual #155                // Method dict:(Ljava/lang/Object;I)V
+        46: aload_0
+        47: getfield      #16                 // Field items:I
+        50: ifgt          54
+        53: return
+        54: aload_0
+        55: dup
+        56: getfield      #16                 // Field items:I
+        59: iconst_1
+        60: isub
+        61: putfield      #16                 // Field items:I
+        64: aload_0
+        65: aload_3
+        66: iconst_1
+        67: iload_2
+        68: iconst_1
+        69: iadd
+        70: invokevirtual #124                // Method slot:(Leco/runtime/Shape;II)V
+        73: aload_0
+        74: aload_3
+        75: iconst_2
+        76: iload_2
+        77: iconst_1
+        78: iadd
+        79: invokevirtual #124                // Method slot:(Leco/runtime/Shape;II)V
+        82: aload_3
+        83: iconst_4
+        84: invokevirtual #227                // Method eco/runtime/Custom.get:(I)Ljava/lang/Object;
+        87: astore_1
+        88: goto          0
+        91: return
+
+  void seqDict(eco.runtime.Custom, int);
+    Code:
+         0: aload_1
+         1: aload_0
+         2: iload_2
+         3: invokedynamic #228,  0            // InvokeDynamic #2:visit:(Leco/kernel/eco/ValueHash$Hasher;I)Leco/kernel/eco/ValueHash$Hasher$EntryVisitor;
+         8: invokestatic  #232                // Method forEachSeqDictEntry:(Leco/runtime/Custom;Leco/kernel/eco/ValueHash$Hasher$EntryVisitor;)Z
+        11: pop
+        12: return
+
+  static boolean forEachSeqDictEntry(eco.runtime.Custom, eco.kernel.eco.ValueHash$Hasher$EntryVisitor);
+    Code:
+         0: aload_0
+         1: invokevirtual #163                // Method eco/runtime/Custom.arity:()I
+         4: iconst_2
+         5: if_icmplt     29
+         8: aload_0
+         9: iconst_1
+        10: invokevirtual #227                // Method eco/runtime/Custom.get:(I)Ljava/lang/Object;
+        13: astore_3
+        14: aload_3
+        15: instanceof    #166                // class eco/runtime/Record
+        18: ifeq          29
+        21: aload_3
+        22: checkcast     #166                // class eco/runtime/Record
+        25: astore_2
+        26: goto          31
+        29: iconst_1
+        30: ireturn
+        31: aconst_null
+        32: astore_3
+        33: iconst_0
+        34: istore        4
+        36: aload_2
+        37: invokevirtual #168                // Method eco/runtime/Record.arity:()I
+        40: istore        5
+        42: iload         4
+        44: iload         5
+        46: if_icmpge     90
+        49: aload_2
+        50: iload         4
+        52: invokevirtual #236                // Method eco/runtime/Record.kind:(I)I
+        55: ifne          84
+        58: aload_2
+        59: iload         4
+        61: invokevirtual #237                // Method eco/runtime/Record.get:(I)Ljava/lang/Object;
+        64: astore        7
+        66: aload         7
+        68: instanceof    #110                // class eco/runtime/Custom
+        71: ifeq          84
+        74: aload         7
+        76: checkcast     #110                // class eco/runtime/Custom
+        79: astore        6
+        81: aload         6
+        83: astore_3
+        84: iinc          4, 1
+        87: goto          42
+        90: aload_3
+        91: ifnull        102
+        94: aload_3
+        95: invokevirtual #163                // Method eco/runtime/Custom.arity:()I
+        98: iconst_4
+        99: if_icmpge     104
+       102: iconst_1
+       103: ireturn
+       104: aload_3
+       105: iconst_2
+       106: invokevirtual #227                // Method eco/runtime/Custom.get:(I)Ljava/lang/Object;
+       109: aload_1
+       110: invokestatic  #238                // Method entriesInTree:(Ljava/lang/Object;Leco/kernel/eco/ValueHash$Hasher$EntryVisitor;)Z
+       113: ifeq          132
+       116: aload_3
+       117: iconst_3
+       118: invokevirtual #227                // Method eco/runtime/Custom.get:(I)Ljava/lang/Object;
+       121: aload_1
+       122: invokestatic  #242                // Method entriesIn:(Ljava/lang/Object;Leco/kernel/eco/ValueHash$Hasher$EntryVisitor;)Z
+       125: ifeq          132
+       128: iconst_1
+       129: goto          133
+       132: iconst_0
+       133: ireturn
+
+  private static boolean entriesInTree(java.lang.Object, eco.kernel.eco.ValueHash$Hasher$EntryVisitor);
+    Code:
+         0: aload_0
+         1: invokestatic  #175                // Method eco/runtime/JsArrays.isArray:(Ljava/lang/Object;)Z
+         4: ifne          9
+         7: iconst_1
+         8: ireturn
+         9: aload_0
+        10: invokestatic  #203                // Method eco/runtime/JsArrays.objects:(Ljava/lang/Object;)[Ljava/lang/Object;
+        13: astore_2
+        14: aload_2
+        15: arraylength
+        16: istore_3
+        17: iconst_0
+        18: istore        4
+        20: iload         4
+        22: iload_3
+        23: if_icmpge     85
+        26: aload_2
+        27: iload         4
+        29: aaload
+        30: astore        5
+        32: aload         5
+        34: checkcast     #110                // class eco/runtime/Custom
+        37: astore        6
+        39: aload         6
+        41: invokevirtual #112                // Method eco/runtime/Custom.tag:()I
+        44: ifne          60
+        47: aload         6
+        49: iconst_0
+        50: invokevirtual #227                // Method eco/runtime/Custom.get:(I)Ljava/lang/Object;
+        53: aload_1
+        54: invokestatic  #238                // Method entriesInTree:(Ljava/lang/Object;Leco/kernel/eco/ValueHash$Hasher$EntryVisitor;)Z
+        57: goto          70
+        60: aload         6
+        62: iconst_0
+        63: invokevirtual #227                // Method eco/runtime/Custom.get:(I)Ljava/lang/Object;
+        66: aload_1
+        67: invokestatic  #242                // Method entriesIn:(Ljava/lang/Object;Leco/kernel/eco/ValueHash$Hasher$EntryVisitor;)Z
+        70: istore        7
+        72: iload         7
+        74: ifne          79
+        77: iconst_0
+        78: ireturn
+        79: iinc          4, 1
+        82: goto          20
+        85: iconst_1
+        86: ireturn
+
+  private static boolean entriesIn(java.lang.Object, eco.kernel.eco.ValueHash$Hasher$EntryVisitor);
+    Code:
+         0: aload_0
+         1: invokestatic  #175                // Method eco/runtime/JsArrays.isArray:(Ljava/lang/Object;)Z
+         4: ifne          9
+         7: iconst_1
+         8: ireturn
+         9: aload_0
+        10: invokestatic  #203                // Method eco/runtime/JsArrays.objects:(Ljava/lang/Object;)[Ljava/lang/Object;
+        13: astore_2
+        14: aload_2
+        15: arraylength
+        16: istore_3
+        17: iconst_0
+        18: istore        4
+        20: iload         4
+        22: iload_3
+        23: if_icmpge     86
+        26: aload_2
+        27: iload         4
+        29: aaload
+        30: astore        5
+        32: aload         5
+        34: instanceof    #110                // class eco/runtime/Custom
+        37: ifeq          80
+        40: aload         5
+        42: checkcast     #110                // class eco/runtime/Custom
+        45: astore        6
+        47: aload         6
+        49: invokevirtual #163                // Method eco/runtime/Custom.arity:()I
+        52: iconst_1
+        53: if_icmpne     67
+        56: aload         6
+        58: iconst_0
+        59: invokevirtual #227                // Method eco/runtime/Custom.get:(I)Ljava/lang/Object;
+        62: checkcast     #110                // class eco/runtime/Custom
+        65: astore        6
+        67: aload_1
+        68: aload         6
+        70: invokeinterface #245,  2          // InterfaceMethod eco/kernel/eco/ValueHash$Hasher$EntryVisitor.visit:(Leco/runtime/Custom;)Z
+        75: ifne          80
+        78: iconst_0
+        79: ireturn
+        80: iinc          4, 1
+        83: goto          20
+        86: iconst_1
+        87: ireturn
+
+  void jsonNode(java.lang.Object, int);
+    Code:
+         0: aload_1
+         1: instanceof    #110                // class eco/runtime/Custom
+         4: ifeq          26
+         7: aload_1
+         8: checkcast     #110                // class eco/runtime/Custom
+        11: astore_3
+        12: aload_3
+        13: invokevirtual #112                // Method eco/runtime/Custom.tag:()I
+        16: ldc           #116                // int 65525
+        18: if_icmpne     26
+        21: aload_1
+        22: invokestatic  #250                // Method eco/kernel/elm/json/JsonValue.expandView:(Ljava/lang/Object;)Ljava/lang/Object;
+        25: astore_1
+        26: aload_1
+        27: instanceof    #110                // class eco/runtime/Custom
+        30: ifeq          56
+        33: aload_1
+        34: checkcast     #110                // class eco/runtime/Custom
+        37: astore_3
+        38: aload_3
+        39: invokevirtual #112                // Method eco/runtime/Custom.tag:()I
+        42: ldc           #115                // int 65520
+        44: if_icmplt     56
+        47: aload_3
+        48: invokevirtual #112                // Method eco/runtime/Custom.tag:()I
+        51: ldc           #255                // int 65524
+        53: if_icmple     63
+        56: aload_0
+        57: aload_1
+        58: iload_2
+        59: invokevirtual #148                // Method boxed:(Ljava/lang/Object;I)V
+        62: return
+        63: aload_3
+        64: invokevirtual #112                // Method eco/runtime/Custom.tag:()I
+        67: tableswitch   { // 65520 to 65523
+                   65520: 96
+                   65521: 113
+                   65522: 170
+                   65523: 170
+                 default: 245
+            }
+        96: aload_0
+        97: iconst_1
+        98: invokevirtual #20                 // Method mix:(I)V
+       101: aload_0
+       102: aload_3
+       103: iconst_0
+       104: invokevirtual #256                // Method eco/runtime/Custom.getLong:(I)J
+       107: invokevirtual #30                 // Method mix64:(J)V
+       110: goto          420
+       113: aload_3
+       114: iconst_0
+       115: invokevirtual #257                // Method eco/runtime/Custom.getDouble:(I)D
+       118: dstore        4
+       120: dload         4
+       122: dconst_0
+       123: dcmpl
+       124: ifeq          135
+       127: dload         4
+       129: invokestatic  #258                // Method eco/kernel/eco/ValueHash.floatIsInt:(D)Z
+       132: ifeq          161
+       135: aload_0
+       136: iconst_1
+       137: invokevirtual #20                 // Method mix:(I)V
+       140: aload_0
+       141: dload         4
+       143: dconst_0
+       144: dcmpl
+       145: ifne          152
+       148: lconst_0
+       149: goto          155
+       152: dload         4
+       154: d2l
+       155: invokevirtual #30                 // Method mix64:(J)V
+       158: goto          167
+       161: aload_0
+       162: dload         4
+       164: invokevirtual #101                // Method floatValue:(D)V
+       167: goto          420
+       170: iload_2
+       171: bipush        16
+       173: if_icmpge     183
+       176: aload_0
+       177: getfield      #16                 // Field items:I
+       180: ifgt          184
+       183: return
+       184: aload_0
+       185: bipush        19
+       187: invokevirtual #20                 // Method mix:(I)V
+       190: aload_3
+       191: invokestatic  #262                // Method jsonElements:(Ljava/lang/Object;)[Ljava/lang/Object;
+       194: astore        4
+       196: iconst_0
+       197: istore        5
+       199: iload         5
+       201: aload         4
+       203: arraylength
+       204: if_icmpge     242
+       207: aload_0
+       208: getfield      #16                 // Field items:I
+       211: ifle          242
+       214: aload_0
+       215: dup
+       216: getfield      #16                 // Field items:I
+       219: iconst_1
+       220: isub
+       221: putfield      #16                 // Field items:I
+       224: aload_0
+       225: aload         4
+       227: iload         5
+       229: aaload
+       230: iload_2
+       231: iconst_1
+       232: iadd
+       233: invokevirtual #117                // Method jsonNode:(Ljava/lang/Object;I)V
+       236: iinc          5, 1
+       239: goto          199
+       242: goto          420
+       245: iload_2
+       246: bipush        16
+       248: if_icmpge     258
+       251: aload_0
+       252: getfield      #16                 // Field items:I
+       255: ifgt          259
+       258: return
+       259: aload_3
+       260: iconst_0
+       261: invokevirtual #227                // Method eco/runtime/Custom.get:(I)Ljava/lang/Object;
+       264: invokestatic  #262                // Method jsonElements:(Ljava/lang/Object;)[Ljava/lang/Object;
+       267: astore        4
+       269: aload_3
+       270: iconst_1
+       271: invokevirtual #227                // Method eco/runtime/Custom.get:(I)Ljava/lang/Object;
+       274: invokestatic  #262                // Method jsonElements:(Ljava/lang/Object;)[Ljava/lang/Object;
+       277: astore        5
+       279: iconst_0
+       280: istore        6
+       282: iconst_0
+       283: istore        7
+       285: aload         4
+       287: arraylength
+       288: aload         5
+       290: arraylength
+       291: invokestatic  #265                // Method java/lang/Math.min:(II)I
+       294: istore        8
+       296: iconst_0
+       297: istore        9
+       299: iload         6
+       301: bipush        32
+       303: if_icmpgt     384
+       306: iload         9
+       308: iload         8
+       310: if_icmpge     384
+       313: iinc          6, 1
+       316: iload         6
+       318: bipush        32
+       320: if_icmple     326
+       323: goto          384
+       326: new           #11                 // class eco/kernel/eco/ValueHash$Hasher
+       329: dup
+       330: invokespecial #271                // Method "<init>":()V
+       333: astore        10
+       335: aload         10
+       337: bipush        8
+       339: putfield      #16                 // Field items:I
+       342: aload         10
+       344: aload         4
+       346: iload         9
+       348: aaload
+       349: iload_2
+       350: iconst_1
+       351: iadd
+       352: invokevirtual #117                // Method jsonNode:(Ljava/lang/Object;I)V
+       355: aload         10
+       357: aload         5
+       359: iload         9
+       361: aaload
+       362: iload_2
+       363: iconst_1
+       364: iadd
+       365: invokevirtual #117                // Method jsonNode:(Ljava/lang/Object;I)V
+       368: iload         7
+       370: aload         10
+       372: getfield      #10                 // Field h:I
+       375: iadd
+       376: istore        7
+       378: iinc          9, 1
+       381: goto          299
+       384: aload_0
+       385: bipush        20
+       387: invokevirtual #20                 // Method mix:(I)V
+       390: aload_0
+       391: iload         6
+       393: invokevirtual #20                 // Method mix:(I)V
+       396: aload_0
+       397: dup
+       398: getfield      #16                 // Field items:I
+       401: iload         6
+       403: isub
+       404: putfield      #16                 // Field items:I
+       407: iload         6
+       409: bipush        32
+       411: if_icmpgt     420
+       414: aload_0
+       415: iload         7
+       417: invokevirtual #20                 // Method mix:(I)V
+       420: return
+
+  private static java.lang.Object[] jsonElements(java.lang.Object);
+    Code:
+         0: aload_0
+         1: invokestatic  #175                // Method eco/runtime/JsArrays.isArray:(Ljava/lang/Object;)Z
+         4: ifeq          12
+         7: aload_0
+         8: invokestatic  #203                // Method eco/runtime/JsArrays.objects:(Ljava/lang/Object;)[Ljava/lang/Object;
+        11: areturn
+        12: aload_0
+        13: instanceof    #110                // class eco/runtime/Custom
+        16: ifeq          40
+        19: aload_0
+        20: checkcast     #110                // class eco/runtime/Custom
+        23: astore_1
+        24: aload_1
+        25: invokevirtual #163                // Method eco/runtime/Custom.arity:()I
+        28: ifle          40
+        31: aload_1
+        32: iconst_0
+        33: invokevirtual #227                // Method eco/runtime/Custom.get:(I)Ljava/lang/Object;
+        36: invokestatic  #262                // Method jsonElements:(Ljava/lang/Object;)[Ljava/lang/Object;
+        39: areturn
+        40: iconst_0
+        41: anewarray     #4                  // class java/lang/Object
+        44: areturn
+
+  private boolean lambda$seqDict$0(int, eco.runtime.Custom);
+    Code:
+         0: aload_0
+         1: getfield      #16                 // Field items:I
+         4: ifgt          9
+         7: iconst_0
+         8: ireturn
+         9: aload_0
+        10: dup
+        11: getfield      #16                 // Field items:I
+        14: iconst_1
+        15: isub
+        16: putfield      #16                 // Field items:I
+        19: aload_0
+        20: aload_2
+        21: iconst_2
+        22: iload_1
+        23: iconst_1
+        24: iadd
+        25: invokevirtual #124                // Method slot:(Leco/runtime/Shape;II)V
+        28: aload_0
+        29: aload_2
+        30: iconst_3
+        31: iload_1
+        32: iconst_1
+        33: iadd
+        34: invokevirtual #124                // Method slot:(Leco/runtime/Shape;II)V
+        37: iconst_1
+        38: ireturn
+}

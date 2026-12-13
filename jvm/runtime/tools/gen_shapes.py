@@ -18,7 +18,8 @@ eco.program.shapes), so the lowering names them instead of generating its own.
 
 Slot letters: O a boxed value (Object), J an Int (long), D a Float (double), C a Char (int code
 point). Field names: Cons `head` (the tail is the base's final field), tuples `a`, `b`, `c`. Every class
-is final, extends the abstract base in eco.runtime, has one public constructor taking the slots typed
+is final (except the constructor classes Custom<RLE>, which a program's hash-slotted
+eco/program/shapes/Custom<RLE>$H extends: eco.runtime.HashSlot, JVM phase 5 H10), extends the abstract base in eco.runtime, has one public constructor taking the slots typed
 in order (Cons: head, then tail), overrides kind/get (and head/headKind/withTail for Cons) and the typed
 getters of its typed slots, and does NOT override equals/hashCode (structural equality, ordering and
 hashing are eco.runtime.Structural's and eco.kernel.eco.ValueHash's, over the accessors).
@@ -153,7 +154,10 @@ def small_class(record, layout):
     key = ("R:" if record else "C:") + layout
     s = [HEADER, "package eco.runtime.shape;\n\n", imports(base, layout), "\n"]
     s.append(f"/** A {'record' if record else 'constructor'} of slot kinds ({elm}): fixed class of layout {key}. */\n")
-    s.append(f"public final class {name} extends {base} {{\n")
+    # A constructor class is not final: a program that builds the layout with `hash_slot` extends it with
+    # its hash-slotted eco/program/shapes/<Name>$H (eco.runtime.HashSlot; JVM phase 5 H10).
+    final = "final " if record else ""
+    s.append(f"public {final}class {name} extends {base} {{\n")
     for i, l in enumerate(layout):
         s.append(f"    /** Field {i}, {DESC[l]}. */\n    public final {JTYPE[l]} {names[i]};\n")
     params = ", ".join(f"{JTYPE[l]} {names[i]}" for i, l in enumerate(layout))

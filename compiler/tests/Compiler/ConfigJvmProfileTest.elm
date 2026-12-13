@@ -50,8 +50,8 @@ profileJson =
   "sretFresh": false,
   "sretTailFuncs": false,
   "psplitParams": false,
-  "hashIntrinsic": false,
-  "hashedSpine": false,
+  "hashIntrinsic": true,
+  "hashedSpine": true,
   "list": {
     "chunks": true
   },
@@ -60,8 +60,9 @@ profileJson =
     "decode": false
   },
   "kernelGcLeaf": false,
-  "arrayTemplates": false,
+  "arrayTemplates": true,
   "spanIntrinsics": false,
+  "stringTemplates": true,
   "projectionLayouts": true
 }
 """

@@ -1,6 +1,9 @@
 package eco.kernel.elm.json;
 
 import eco.kernel.platform.PortJson;
+import eco.runtime.EStr;
+import eco.runtime.EStrs;
+import eco.runtime.Empty;
 import eco.runtime.Rt;
 import java.math.BigDecimal;
 import java.math.MathContext;
@@ -47,7 +50,7 @@ public final class PortBridge implements PortJson.JsonBridge {
                 case BOOL -> out.append(cur == Boolean.TRUE ? "true" : "false");
                 case INT -> out.append(JsonValue.intOf(cur));
                 case FLOAT -> out.append(number(JsonValue.floatOf(cur)));
-                case STRING -> quote(Rt.str(cur), out);
+                case STRING -> quote(cur, out);
                 case ARRAY -> {
                     out.append('[');
                     stack.add(new Object[] {null, JsonValue.elements(cur)});
@@ -78,7 +81,7 @@ public final class PortBridge implements PortJson.JsonBridge {
                     out.append(',');
                 }
                 if (keys != null) {
-                    quote(Rt.str(keys[i[0]]), out);
+                    quote(keys[i[0]], out);
                     out.append(':');
                 }
                 cur = values[i[0]];
@@ -90,7 +93,7 @@ public final class PortBridge implements PortJson.JsonBridge {
 
     @Override
     public Object decode(String json) {
-        JsonParser.Result r = JsonParser.parse(json);
+        JsonParser.Result r = JsonParser.parse(EStrs.fromJava(json)); // port text, built once
         if (!r.ok()) {
             throw new IllegalArgumentException("Json.Value port payload is not JSON: " + r.error());
         }
@@ -99,11 +102,17 @@ public final class PortBridge implements PortJson.JsonBridge {
 
     // --- The driver's text conventions (EcoJsonDriver.hpp) --------------------------------------------
 
-    /** {@code ecojson::quote} (EcoJsonDriver.hpp:264-295). */
-    static void quote(String s, StringBuilder out) {
+    /**
+     * {@code ecojson::quote} (EcoJsonDriver.hpp:264-295) of the Elm String {@code str}, read by unit in
+     * place (a rope flattened once); the port text itself is Java text ({@code PortJson.JsonBridge}).
+     */
+    static void quote(Object str, StringBuilder out) {
         out.append('"');
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
+        Object v = Rt.estr(str);
+        EStr s = v == Empty.INSTANCE ? null : EStrs.flat(v);
+        int n = s == null ? 0 : s.length();
+        for (int i = 0; i < n; i++) {
+            char c = (char) s.unitAt(i);
             if (c == '"') {
                 out.append("\\\"");
             } else if (c == '\\') {
@@ -116,8 +125,8 @@ public final class PortBridge implements PortJson.JsonBridge {
                 out.append("\\t");
             } else if (c < 0x20) {
                 hex4(c, out);
-            } else if (Character.isHighSurrogate(c) && i + 1 < s.length() && Character.isLowSurrogate(s.charAt(i + 1))) {
-                out.append(c).append(s.charAt(i + 1));
+            } else if (Character.isHighSurrogate(c) && i + 1 < n && Character.isLowSurrogate((char) s.unitAt(i + 1))) {
+                out.append(c).append((char) s.unitAt(i + 1));
                 i++;
             } else if (Character.isSurrogate(c)) {
                 hex4(c, out);

@@ -1,0 +1,229 @@
+Compiled from "Hashed.java"
+public final class eco.kernel.eco.Hashed implements eco.runtime.DebugRender,eco.runtime.StructuralValue,eco.runtime.TypedWrapper {
+  public final int hash;
+
+  public final int kind;
+
+  public final java.lang.Object ref;
+
+  public final long bits;
+
+  eco.kernel.eco.Hashed(int, java.lang.Object);
+    Code:
+         0: aload_0
+         1: invokespecial #1                  // Method java/lang/Object."<init>":()V
+         4: aload_0
+         5: iload_1
+         6: putfield      #7                  // Field hash:I
+         9: aload_2
+        10: invokestatic  #13                 // Method eco/kernel/eco/dynamic/Walker.kindOf:(Ljava/lang/Object;)I
+        13: istore_3
+        14: aload_0
+        15: iload_3
+        16: putfield      #19                 // Field kind:I
+        19: aload_0
+        20: iload_3
+        21: ifne          28
+        24: aload_2
+        25: goto          29
+        28: aconst_null
+        29: putfield      #22                 // Field ref:Ljava/lang/Object;
+        32: aload_0
+        33: iload_3
+        34: tableswitch   { // 1 to 3
+                       1: 60
+                       2: 70
+                       3: 83
+                 default: 94
+            }
+        60: aload_2
+        61: checkcast     #26                 // class java/lang/Long
+        64: invokevirtual #28                 // Method java/lang/Long.longValue:()J
+        67: goto          95
+        70: aload_2
+        71: checkcast     #32                 // class java/lang/Double
+        74: invokevirtual #34                 // Method java/lang/Double.doubleValue:()D
+        77: invokestatic  #38                 // Method java/lang/Double.doubleToRawLongBits:(D)J
+        80: goto          95
+        83: aload_2
+        84: checkcast     #42                 // class eco/runtime/ElmChar
+        87: getfield      #44                 // Field eco/runtime/ElmChar.code:I
+        90: i2l
+        91: goto          95
+        94: lconst_0
+        95: putfield      #47                 // Field bits:J
+        98: return
+
+  eco.kernel.eco.Hashed(int, int, long);
+    Code:
+         0: aload_0
+         1: invokespecial #1                  // Method java/lang/Object."<init>":()V
+         4: aload_0
+         5: iload_1
+         6: putfield      #7                  // Field hash:I
+         9: aload_0
+        10: iload_2
+        11: putfield      #19                 // Field kind:I
+        14: aload_0
+        15: aconst_null
+        16: putfield      #22                 // Field ref:Ljava/lang/Object;
+        19: aload_0
+        20: lload_3
+        21: putfield      #47                 // Field bits:J
+        24: return
+
+  public java.lang.Object value();
+    Code:
+         0: aload_0
+         1: getfield      #19                 // Field kind:I
+         4: tableswitch   { // 1 to 3
+                       1: 32
+                       2: 42
+                       3: 55
+                 default: 66
+            }
+        32: aload_0
+        33: getfield      #47                 // Field bits:J
+        36: invokestatic  #51                 // Method java/lang/Long.valueOf:(J)Ljava/lang/Long;
+        39: goto          70
+        42: aload_0
+        43: getfield      #47                 // Field bits:J
+        46: invokestatic  #55                 // Method java/lang/Double.longBitsToDouble:(J)D
+        49: invokestatic  #59                 // Method java/lang/Double.valueOf:(D)Ljava/lang/Double;
+        52: goto          70
+        55: aload_0
+        56: getfield      #47                 // Field bits:J
+        59: l2i
+        60: invokestatic  #62                 // Method eco/runtime/ElmChar.of:(I)Leco/runtime/ElmChar;
+        63: goto          70
+        66: aload_0
+        67: getfield      #22                 // Field ref:Ljava/lang/Object;
+        70: areturn
+
+  public java.lang.Object wrappedValue();
+    Code:
+         0: aload_0
+         1: invokevirtual #66                 // Method value:()Ljava/lang/Object;
+         4: areturn
+
+  public int wrappedKind();
+    Code:
+         0: aload_0
+         1: getfield      #19                 // Field kind:I
+         4: ireturn
+
+  public long wrappedBits();
+    Code:
+         0: aload_0
+         1: getfield      #47                 // Field bits:J
+         4: lreturn
+
+  public long hashLong();
+    Code:
+         0: aload_0
+         1: getfield      #7                  // Field hash:I
+         4: i2l
+         5: ldc2_w        #70                 // long 4294967295l
+         8: land
+         9: lreturn
+
+  public static boolean equal(eco.kernel.eco.Hashed, eco.kernel.eco.Hashed);
+    Code:
+         0: aload_0
+         1: aload_1
+         2: if_acmpne     7
+         5: iconst_1
+         6: ireturn
+         7: aload_0
+         8: getfield      #7                  // Field hash:I
+        11: aload_1
+        12: getfield      #7                  // Field hash:I
+        15: if_icmpne     29
+        18: aload_0
+        19: getfield      #19                 // Field kind:I
+        22: aload_1
+        23: getfield      #19                 // Field kind:I
+        26: if_icmpeq     31
+        29: iconst_0
+        30: ireturn
+        31: aload_0
+        32: getfield      #19                 // Field kind:I
+        35: lookupswitch  { // 2
+                       0: 60
+                       2: 74
+                 default: 100
+            }
+        60: aload_0
+        61: getfield      #22                 // Field ref:Ljava/lang/Object;
+        64: aload_1
+        65: getfield      #22                 // Field ref:Ljava/lang/Object;
+        68: invokestatic  #72                 // Method eco/runtime/Structural.equal:(Ljava/lang/Object;Ljava/lang/Object;)Z
+        71: goto          117
+        74: aload_0
+        75: getfield      #47                 // Field bits:J
+        78: invokestatic  #55                 // Method java/lang/Double.longBitsToDouble:(J)D
+        81: aload_1
+        82: getfield      #47                 // Field bits:J
+        85: invokestatic  #55                 // Method java/lang/Double.longBitsToDouble:(J)D
+        88: dcmpl
+        89: ifne          96
+        92: iconst_1
+        93: goto          117
+        96: iconst_0
+        97: goto          117
+       100: aload_0
+       101: getfield      #47                 // Field bits:J
+       104: aload_1
+       105: getfield      #47                 // Field bits:J
+       108: lcmp
+       109: ifne          116
+       112: iconst_1
+       113: goto          117
+       116: iconst_0
+       117: ireturn
+
+  public boolean structEquals(java.lang.Object);
+    Code:
+         0: aload_1
+         1: instanceof    #8                  // class eco/kernel/eco/Hashed
+         4: ifeq          24
+         7: aload_1
+         8: checkcast     #8                  // class eco/kernel/eco/Hashed
+        11: astore_2
+        12: aload_0
+        13: aload_2
+        14: invokestatic  #78                 // Method equal:(Leco/kernel/eco/Hashed;Leco/kernel/eco/Hashed;)Z
+        17: ifeq          24
+        20: iconst_1
+        21: goto          25
+        24: iconst_0
+        25: ireturn
+
+  public java.lang.String debugRender();
+    Code:
+         0: aload_0
+         1: getfield      #19                 // Field kind:I
+         4: ifne          18
+         7: aload_0
+         8: getfield      #22                 // Field ref:Ljava/lang/Object;
+        11: invokestatic  #81                 // Method eco/runtime/Rt.debugToStringUntyped:(Ljava/lang/Object;)Ljava/lang/Object;
+        14: invokestatic  #87                 // Method eco/runtime/Rt.str:(Ljava/lang/Object;)Ljava/lang/String;
+        17: areturn
+        18: aload_0
+        19: getfield      #19                 // Field kind:I
+        22: aload_0
+        23: getfield      #47                 // Field bits:J
+        26: ldc2_w        #91                 // long -1l
+        29: invokestatic  #93                 // Method eco/runtime/Printer.toStringTypedSlotRaw:(IJJ)Ljava/lang/String;
+        32: invokestatic  #99                 // Method eco/runtime/DebugOutput.sanitize:(Ljava/lang/CharSequence;)Ljava/lang/String;
+        35: invokestatic  #105                // Method eco/runtime/Rt.fromJavaString:(Ljava/lang/String;)Ljava/lang/Object;
+        38: invokestatic  #87                 // Method eco/runtime/Rt.str:(Ljava/lang/Object;)Ljava/lang/String;
+        41: areturn
+
+  public java.lang.String toString();
+    Code:
+         0: aload_0
+         1: invokevirtual #109                // Method hashLong:()J
+         4: invokedynamic #112,  0            // InvokeDynamic #0:makeConcatWithConstants:(J)Ljava/lang/String;
+         9: areturn
+}

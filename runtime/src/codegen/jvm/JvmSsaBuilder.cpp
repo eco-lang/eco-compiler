@@ -1157,6 +1157,15 @@ public:
     void setAccess(u16 a) override {
         cls.setAccessAttr(ir::ClassAccessAttr::get(cls.getContext(), static_cast<ir::ClassAccess>(a)));
     }
+    void addInterface(std::string_view i) override {
+        llvm::SmallVector<llvm::StringRef> names;
+        for (mlir::Attribute a : cls.getInterfaces()) {
+            names.push_back(llvm::cast<mlir::StringAttr>(a).getValue());
+        }
+        std::string n = sr(i).str();
+        names.push_back(n);
+        cls.setInterfacesAttr(mlir::Builder(cls.getContext()).getStrArrayAttr(names));
+    }
     void setSourceFile(std::string_view f) override { cls.setSourceFileAttr(mlir::StringAttr::get(cls.getContext(), sr(f))); }
     Status addField(u16 access, std::string_view name, std::string_view descriptor) override {
         mlir::OpBuilder b = mlir::OpBuilder::atBlockEnd(&cls.getMembers());

@@ -117,6 +117,8 @@ public:
     virtual void setSuperName(std::string_view internal_name) = 0;
     // The class access flags (default public final super; Acc::*).
     virtual void setAccess(u16 access) = 0;
+    // Adds an interface the class implements (internal name).
+    virtual void addInterface(std::string_view internal_name) = 0;
     virtual Status addField(u16 access, std::string_view name, std::string_view descriptor) = 0;
     // A builder for a method of this class (CodeBuilder's constructor).
     virtual std::unique_ptr<MethodBuilder> method(u16 access, std::string_view name, std::string_view descriptor) = 0;

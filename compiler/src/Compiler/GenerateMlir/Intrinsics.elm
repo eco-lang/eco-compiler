@@ -1,4 +1,4 @@
-module Compiler.GenerateMlir.Intrinsics exposing (operationResultMlirType, unboxOperands, unboxToType, boxFromType, generateOperationOps)
+module Compiler.GenerateMlir.Intrinsics exposing (operationResultMlirType, unboxOperands, unboxToType, boxFromType, generateOperationOps, withValueEqType)
 
 {-| Emits the MLIR for an intrinsic `Operation`: a kernel call that the back
 end lowers to inline operations instead of a call to the kernel function.
@@ -27,9 +27,12 @@ plans/eco-span-06-eta-expand.md are sequences with loops and a fallback kernel
 call: `CompositeCompare` (`Compiler.GenerateMlir.CompareSpan`), and
 `StringAffix`, `CharCase`, `StringCase`, `StringToInt` and `StringCons`
 (`Compiler.GenerateMlir.StringSpan`). `generateOperationOps` emits every
-operation, these included.
+operation, these included. `AppendString` is the span sequence of
+`StringSpan.append` while `spanIntrinsics` is on, and otherwise the plain
+`eco.string.append` (H13). `withValueEqType` records the operands' type on an
+`eco.value.eq` under `valueEqTypes`.
 
-@docs operationResultMlirType, unboxOperands, unboxToType, boxFromType, generateOperationOps
+@docs operationResultMlirType, unboxOperands, unboxToType, boxFromType, generateOperationOps, withValueEqType
 
 -}
 
@@ -41,6 +44,7 @@ import Compiler.GenerateMlir.ParserSpan as ParserSpan
 import Compiler.GenerateMlir.StringSpan as StringSpan
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Kernel.Intrinsics exposing (CompareKind(..), Operation(..))
+import Compiler.IR.Mono as Mono
 import Dict
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType(..))
 
@@ -603,7 +607,11 @@ generateOperationOps ctx operation resultVar =
             ArraySpan.appendN ctx resultVar n dest source elementMlirType
 
         AppendString a b ->
-            StringSpan.append ctx resultVar a b
+            if ctx.ecoConfig.spanIntrinsics then
+                StringSpan.append ctx resultVar a b
+
+            else
+                single (Ops.ecoBinaryOp ctx "eco.string.append" resultVar ( a, Types.ecoValue ) ( b, Types.ecoValue ) Types.ecoValue)
 
         AppendList { elemKind } a b ->
             -- With chunked lists the element kind lets the list template expand the append
@@ -728,3 +736,28 @@ emitEqMaybeNegated ctx opName operandTy negate resultVar lhs rhs =
     else
         Ops.ecoBinaryOp ctx opName resultVar ( lhs, operandTy ) ( rhs, operandTy ) I1
             |> single
+
+
+{-| `ops` with a `type_id` attribute on each `eco.value.eq` among them, the
+type table id of `operandType`, the Mono type both operands of the equality
+have, when the `valueEqTypes` switch is on (plans/jvm-phase5-05, H14); `ops`
+and `ctx` unchanged when it is off, so nothing is registered in the type table.
+-}
+withValueEqType : Mono.MonoType -> Ctx.Context -> List MlirOp -> ( Ctx.Context, List MlirOp )
+withValueEqType operandType ctx ops =
+    if ctx.ecoConfig.valueEqTypes then
+        let
+            ( typeId, ctx1 ) =
+                Ctx.getOrCreateTypeIdForMonoType operandType ctx
+
+            tag op =
+                if op.name == "eco.value.eq" then
+                    { op | attrs = Dict.insert "type_id" (IntAttr Nothing typeId) op.attrs }
+
+                else
+                    op
+        in
+        ( ctx1, List.map tag ops )
+
+    else
+        ( ctx, ops )

@@ -1,6 +1,6 @@
 package eco.kernel.io.ws;
 
-import eco.kernel.elm.bytes.Utf8;
+import eco.kernel.io.stream.Utf8Text;
 import eco.kernel.io.Errno;
 import eco.kernel.io.stream.Streams;
 import eco.kernel.platform.EventLoop;
@@ -12,7 +12,6 @@ import eco.runtime.LongDeque;
 import eco.runtime.LongMap;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -73,20 +72,19 @@ public final class WsTables {
 
     // --- Elm values -------------------------------------------------------------------------------------
 
+    /** {@code toStdString}: the generalized UTF-8 of an Elm String ({@link Utf8Text#encode}). */
     static byte[] utf8(Object elmString) {
-        byte[] out = new byte[(int) Utf8.width(elmString)];
-        Utf8.encodeInto(elmString, out, 0);
-        return out;
+        return Utf8Text.encode(elmString);
     }
 
+    /** {@code allocStringFromUTF8} (lenient) of a copy of {@code b}. */
     static Object string(byte[] b) {
-        Object s = Utf8.decode(b, 0, b.length);
-        return s != null ? s : Rt.fromJavaString(new String(b, StandardCharsets.UTF_8));
+        return Utf8Text.decode(b);
     }
 
-    /** A head string (one char per byte) as an Elm String ({@code allocStringFromUTF8}). */
+    /** A head string (one char per byte) as an Elm String ({@code allocStringFromUTF8}), no Java text between. */
     static Object headString(String l1) {
-        return string(WsHandshake.bytes(l1));
+        return Utf8Text.fromByteString(l1);
     }
 
     static Object list(List<Object> xs) {

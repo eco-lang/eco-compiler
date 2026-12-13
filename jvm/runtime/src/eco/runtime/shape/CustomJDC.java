@@ -5,7 +5,7 @@ import eco.runtime.ElmChar;
 import eco.runtime.Custom;
 
 /** A constructor of slot kinds (Int, Float, Char): fixed class of layout C:JDC. */
-public final class CustomJDC extends Custom {
+public class CustomJDC extends Custom {
     /** Field 0, an Int. */
     public final long f0;
     /** Field 1, a Float. */

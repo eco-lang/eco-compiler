@@ -1,0 +1,201 @@
+/** Benchmarks for candidate KX (generated from BenchX.java.tmpl by gen.sh). */
+final class BenchX {
+    private BenchX() {}
+
+    static long idx(Object s, int n) {
+        long sum = 0;
+        for (int i = 0; i < n; i++) {
+            sum += KX.unitAt(s, i);
+        }
+        return sum;
+    }
+
+    /** The lexer pattern: {@code uncons (dropLeft i s)} for every i. */
+    static long unc(Object s, int n) {
+        long sum = 0;
+        for (int i = 0; i < n; i++) {
+            Object r = KX.uncons(KX.dropLeft(i, s));
+            if (r != E.I) {
+                sum += ((TupCO) ((Just) r).v).c;
+            }
+        }
+        return sum;
+    }
+
+    /** As {@link #unc} but the rest escapes into a sink, so the slice objects must be allocated. */
+    static long uncEsc(Object s, int n, Object[] sink) {
+        long sum = 0;
+        for (int i = 0; i < n; i++) {
+            Object r = KX.uncons(KX.dropLeft(i, s));
+            if (r != E.I) {
+                TupCO t = (TupCO) ((Just) r).v;
+                sum += t.c;
+                sink[i & 1023] = t.o;
+            }
+        }
+        return sum;
+    }
+
+    static long eq(Object[] a, Object[] b) {
+        long n = 0;
+        for (int i = 0; i < a.length; i++) {
+            if (KX.eq(a[i], b[i])) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    static long cmp(Object[] a, Object[] b) {
+        long n = 0;
+        for (int i = 0; i < a.length; i++) {
+            n += KX.cmp(a[i], b[i]);
+        }
+        return n;
+    }
+
+    static long fnv(Object[] a) {
+        long h = 0;
+        for (Object o : a) {
+            h += KX.fnv(7, o);
+        }
+        return h;
+    }
+
+    static long crc(Object[] a) {
+        long h = 0;
+        for (Object o : a) {
+            h += KX.crc(o);
+        }
+        return h;
+    }
+
+    static long app(Object[] a, Object[] b, Object[] sink) {
+        long n = 0;
+        for (int i = 0; i < a.length; i++) {
+            Object r = KX.append(a[i], b[i]);
+            sink[i] = r;
+            n += KX.length(r);
+        }
+        return n;
+    }
+
+    static Object[] conv(String[] s, boolean wide) {
+        Object[] o = new Object[s.length];
+        for (int i = 0; i < s.length; i++) {
+            o[i] = wide ? KX.utf16(s[i]) : KX.ascii(s[i]);
+        }
+        return o;
+    }
+
+    public static void main(String[] args) {
+        String mode = args.length > 0 ? args[0] : "mono";
+        String only = args.length > 1 ? args[1] : "all";
+        int textLen = Integer.getInteger("textLen", 200_000);
+        String text = new String(H.text(textLen), java.nio.charset.StandardCharsets.ISO_8859_1);
+        Object s = KX.ascii(text);
+        int n = textLen;
+        String[] k1 = H.keys(1024, 20);
+        String[] k2 = H.keys(1024, 20);
+        String[] k3 = new String[1024];
+        for (int i = 0; i < 1024; i++) {
+            k3[i] = k2[i].substring(0, 19) + (char) (k2[i].charAt(19) + 1);
+        }
+        Object[] a = conv(k1, false);
+        Object[] b = conv(k2, false);
+        Object[] c = conv(k3, false);
+        String[] h1 = new String[1024];
+        String[] h2 = new String[1024];
+        for (int i = 0; i < 1024; i++) {
+            h1[i] = k1[i].substring(0, 10);
+            h2[i] = k2[i].substring(10);
+        }
+        Object[] p = conv(h1, false);
+        Object[] q = conv(h2, false);
+        Object[] sink = new Object[1024];
+        String tag = "KX/" + mode;
+        if (mode.equals("check")) {
+            System.out.println(tag + " " + idx(s, n) + " " + unc(s, n / 10) + " " + uncEsc(s, n / 10, sink) + " " + eq(a, b)
+                    + " " + eq(a, c) + " " + cmp(b, c) + " " + cmp(c, b) + " " + fnv(a) + " " + crc(a) + " " + app(p, q, sink)
+                    + " " + KX.fnv(7, KX.utf16("a\u03bbb")) + " " + KX.crc(KX.utf16("a\u03bbb")) + " " + KX.crc(KX.ascii("ab"))
+                    + " " + idx(KX.rope(KX.ascii("ab"), KX.utf16("\u03bbc")), 4));
+            return;
+        }
+        if (mode.equals("mixed")) {
+            // Pollute every profile with UTF-16 and rope inputs before the ASCII measurements.
+            String wtext = text.substring(0, 20_000) + "λ" + text.substring(20_001, 40_000);
+            String[] w1 = new String[1024];
+            String[] w2 = new String[1024];
+            for (int i = 0; i < 1024; i++) {
+                w1[i] = k1[i].substring(0, 19) + "λ";
+                w2[i] = k2[i].substring(0, 19) + "λ";
+            }
+            Object[] wa = conv(w1, true);
+            Object[] wb = conv(w2, true);
+            for (int rep = 0; rep < 30; rep++) {
+                Object ws = KX.utf16(wtext);
+                Object rs = KX.rope(KX.ascii(text.substring(0, 20_000)), KX.utf16(wtext.substring(20_000)));
+                Object rs2 = KX.rope(KX.ascii(text.substring(0, 20_000)), KX.ascii(text.substring(20_000, 40_000)));
+                Object[] ra = new Object[1024];
+                Object[] rb = new Object[1024];
+                for (int i = 0; i < 1024; i++) {
+                    ra[i] = KX.rope(KX.ascii(h1[i]), KX.ascii(h2[i]));
+                    rb[i] = KX.rope(KX.ascii(h1[i]), KX.utf16(w2[i].substring(10)));
+                }
+                for (Object x : new Object[] {ws, rs, rs2, s}) {
+                    H.blackhole += idx(x, 40_000) + unc(x, 4_000) + uncEsc(x, 4_000, sink);
+                }
+                for (Object[][] pr : new Object[][][] {{wa, wb}, {ra, rb}, {a, b}, {ra, b}, {wa, b}}) {
+                    H.blackhole += eq(pr[0], pr[1]) + cmp(pr[0], pr[1]) + fnv(pr[0]) + crc(pr[0]) + app(pr[0], pr[1], sink);
+                }
+            }
+        }
+        boolean slow = tag.startsWith("KJ");
+        if (only.equals("all") || only.equals("idx")) {
+            H.measure(tag + "\tidx", n, 20, 15, () -> idx(s, n));
+        }
+        if (only.equals("all") || only.equals("unc")) {
+            H.measure(tag + "\tunc", n, slow ? 1 : 20, slow ? 3 : 15, () -> unc(s, n));
+            H.measure(tag + "\tuncEsc", n, slow ? 1 : 20, slow ? 3 : 15, () -> uncEsc(s, n, sink));
+        }
+        if (only.equals("all") || only.equals("small")) {
+            int reps = 200;
+            long ops = 1024L * reps;
+            H.measure(tag + "\teq20", ops, 20, 15, () -> {
+                long r = 0;
+                for (int i = 0; i < reps; i++) {
+                    r += eq(a, b);
+                }
+                return r;
+            });
+            H.measure(tag + "\tcmp20", ops, 20, 15, () -> {
+                long r = 0;
+                for (int i = 0; i < reps; i++) {
+                    r += cmp(b, c);
+                }
+                return r;
+            });
+            H.measure(tag + "\tfnv20", ops, 20, 15, () -> {
+                long r = 0;
+                for (int i = 0; i < reps; i++) {
+                    r += fnv(a);
+                }
+                return r;
+            });
+            H.measure(tag + "\tcrc20", ops, 20, 15, () -> {
+                long r = 0;
+                for (int i = 0; i < reps; i++) {
+                    r += crc(a);
+                }
+                return r;
+            });
+            H.measure(tag + "\tapp10+10", ops, 20, 15, () -> {
+                long r = 0;
+                for (int i = 0; i < reps; i++) {
+                    r += app(p, q, sink);
+                }
+                return r;
+            });
+        }
+    }
+}

@@ -1,14 +1,23 @@
 package eco.kernel.elm.json;
 
-import eco.runtime.Empty;
+import eco.runtime.EStr;
+import eco.runtime.EStrBuilder;
+import eco.runtime.EStrs;
+import eco.runtime.Rt;
 import java.util.ArrayList;
 import java.util.HashMap;
 
 /**
  * JSON text to a {@code Json.Value}, as JavaScript's {@code JSON.parse} reads it: a port of the lexer and
- * parser of elm-kernel-cpp/src/json/JsonLex.hpp (its {@code parseUnits} path: a Java String is UTF-16
- * units, as a wide Elm String is natively, and an ASCII String gives the same positions) together with
- * the heap sink of JsonExports.cpp:381-466 ({@code HeapSink}).
+ * parser of elm-kernel-cpp/src/json/JsonLex.hpp (its {@code parseUnits} path: an Elm String is read in
+ * place by UTF-16 unit, byte form or char form, so positions are UTF-16 indexes whatever the form; a
+ * rope is flattened once, cached in the node) together with the heap sink of JsonExports.cpp:381-466
+ * ({@code HeapSink}). No {@code java.lang.String} copy of the document is made (phase 5, H7).
+ *
+ * <p>A string without escapes is a slice of the document ({@link EStrs#sub}: at most 128 units are
+ * copied, so short keys and values never pin the document; a longer run shares it, H4); one with
+ * escapes is decoded into an {@link EStrBuilder} (byte form when all ASCII). Native copies every
+ * parsed string (JsonExports.cpp:619-626); the form is invisible.
  *
  * <p>Numbers: an integer of up to 18 digits is exact; one of 19 digits is an Int when it fits i64; a
  * decimal with at most 15 significant digits and a power-of-ten exponent within +-22 is exact by one
@@ -24,7 +33,8 @@ import java.util.HashMap;
  * {@code "<message> at position N"} (N in UTF-16 units) or {@code "Unexpected end of JSON input"}.
  */
 public final class JsonParser {
-    private final String s;
+    /** The document, or null when it is empty. */
+    private final EStr s;
     private int at;
     private final int end;
     private String error;
@@ -40,7 +50,7 @@ public final class JsonParser {
     private int[] openKeys = new int[16];
     private int open;
     /** Object keys interned for the parse: each distinct key text is one Key (HeapSink's intern table). */
-    private final HashMap<String, Key> keyTable = new HashMap<>();
+    private final HashMap<Object, Key> keyTable = new HashMap<>();
     /** Numbers the objects as they close, for {@link Key#seen} (HeapSink's {@code stamp}). */
     private long stamp;
 
@@ -54,15 +64,20 @@ public final class JsonParser {
         final long index;
         long seen;
 
-        Key(String text) {
-            this.string = text.isEmpty() ? Empty.INSTANCE : text;
+        Key(Object text) {
+            this.string = text;
             this.index = JsonBuild.arrayIndexOf(text);
         }
     }
 
-    private JsonParser(String s) {
+    private JsonParser(EStr s) {
         this.s = s;
-        this.end = s.length();
+        this.end = s == null ? 0 : s.length();
+    }
+
+    /** The unit at {@code i} ({@code 0 <= i < end}). */
+    private int u(int i) {
+        return s.unitAt(i);
     }
 
     /** The outcome of a parse: the Value, or the parser's message. */
@@ -72,9 +87,9 @@ public final class JsonParser {
         }
     }
 
-    /** Parses {@code text} ({@code parseElmString}, JsonExports.cpp:714-728). */
-    public static Result parse(String text) {
-        JsonParser p = new JsonParser(text);
+    /** Parses the Elm String {@code text} ({@code parseElmString}, JsonExports.cpp:714-728). */
+    public static Result parse(Object text) {
+        JsonParser p = new JsonParser(EStrs.flat(Rt.estr(text)));
         if (!p.parseAll()) {
             return new Result(null, p.error);
         }
@@ -93,12 +108,12 @@ public final class JsonParser {
         return true;
     }
 
-    private static boolean isWs(char c) {
+    private static boolean isWs(int c) {
         return c == ' ' || c == '\t' || c == '\n' || c == '\r';
     }
 
     private void skipWs() {
-        while (at != end && isWs(s.charAt(at))) {
+        while (at != end && isWs(u(at))) {
             at++;
         }
     }
@@ -113,10 +128,10 @@ public final class JsonParser {
             error = "Unexpected end of JSON input";
             return false;
         }
-        char c = s.charAt(at);
+        int c = u(at);
         StringBuilder msg = new StringBuilder("Unexpected token ");
         if (c >= 0x20 && c < 0x7F) {
-            msg.append('\'').append(c).append('\'');
+            msg.append('\'').append((char) c).append('\'');
         } else {
             msg.append("U+");
             final String hex = "0123456789ABCDEF";
@@ -143,12 +158,12 @@ public final class JsonParser {
                 if (at == end) {
                     return unexpected();
                 }
-                char c = s.charAt(at);
+                int c = u(at);
                 if (c == '{') {
                     at++;
                     beginContainer();
                     skipWs();
-                    if (at != end && s.charAt(at) == '}') {
+                    if (at != end && u(at) == '}') {
                         at++;
                         endObject();
                     } else {
@@ -163,7 +178,7 @@ public final class JsonParser {
                     at++;
                     beginContainer();
                     skipWs();
-                    if (at != end && s.charAt(at) == ']') {
+                    if (at != end && u(at) == ']') {
                         at++;
                         endArray();
                     } else {
@@ -184,7 +199,7 @@ public final class JsonParser {
                 if (at == end) {
                     return unexpected();
                 }
-                char c = s.charAt(at);
+                int c = u(at);
                 if (stack[depth - 1] == 'a') {
                     if (c == ',') {
                         at++;
@@ -222,16 +237,16 @@ public final class JsonParser {
     }
 
     private boolean parseKeyColon() {
-        if (at == end || s.charAt(at) != '"') {
+        if (at == end || u(at) != '"') {
             return unexpected();
         }
-        String k = lexString();
+        Object k = lexString();
         if (k == null) {
             return false;
         }
         memberKeys.add(intern(k));
         skipWs();
-        if (at == end || s.charAt(at) != ':') {
+        if (at == end || u(at) != ':') {
             return unexpected();
         }
         at++;
@@ -245,7 +260,7 @@ public final class JsonParser {
             return unexpected();
         }
         for (int i = 0; i < n; i++) {
-            if (s.charAt(at + i) != word.charAt(i)) {
+            if (u(at + i) != word.charAt(i)) {
                 at += i;
                 return unexpected();
             }
@@ -254,14 +269,15 @@ public final class JsonParser {
         return true;
     }
 
-    private boolean parseScalar(char c) {
+    private boolean parseScalar(int c) {
         switch (c) {
             case '"' -> {
-                String str = lexString();
+                Object str = lexString();
                 if (str == null) {
                     return false;
                 }
-                vals.add(str.isEmpty() ? Empty.INSTANCE : str);
+                vals.add(str);
+
                 return true;
             }
             case 't' -> {
@@ -342,7 +358,7 @@ public final class JsonParser {
     }
 
     /** The one Key of the key text {@code k} for this parse. */
-    private Key intern(String k) {
+    private Key intern(Object k) {
         Key key = keyTable.get(k);
         if (key == null) {
             key = new Key(k);
@@ -353,7 +369,7 @@ public final class JsonParser {
 
     // --- Strings (JsonLex.hpp lexString, the UTF-16 path) ---------------------------------------------
 
-    private static int hexVal(char c) {
+    private static int hexVal(int c) {
         if (c >= '0' && c <= '9') {
             return c - '0';
         }
@@ -366,17 +382,20 @@ public final class JsonParser {
         return -1;
     }
 
-    /** Lexes the string at {@code at} (a quote), leaving {@code at} past its closing quote; null on error. */
-    private String lexString() {
+    /**
+     * Lexes the string at {@code at} (a quote), leaving {@code at} past its closing quote: its String
+     * value (Empty for ""), or null on error.
+     */
+    private Object lexString() {
         at++; // the opening quote
         int start = at;
         // Fast path: no escape and no control character.
         int q = at;
         while (q != end) {
-            char c = s.charAt(q);
+            int c = u(q);
             if (c == '"') {
                 at = q + 1;
-                return s.substring(start, q);
+                return EStrs.sub(s, start, q);
             }
             if (c == '\\' || c < 0x20) {
                 break;
@@ -384,15 +403,22 @@ public final class JsonParser {
             q++;
         }
         at = q;
-        // Slow path: decode from `start`.
-        StringBuilder sb = new StringBuilder(at - start + 16);
+        return lexStringEscaped(start);
+    }
+
+    /**
+     * The slow path of {@link #lexString}: {@code at} is at the first escape or control unit of the
+     * string whose units start at {@code start}; decodes the rest into a builder.
+     */
+    private Object lexStringEscaped(int start) {
+        EStrBuilder sb = new EStrBuilder(at - start + 16);
         sb.append(s, start, at);
         while (true) {
             if (at == end) {
                 error = "Unterminated string in JSON at position " + at;
                 return null;
             }
-            char c = s.charAt(at);
+            int c = u(at);
             if (c == '"') {
                 at++;
                 break;
@@ -407,16 +433,16 @@ public final class JsonParser {
                     unexpected();
                     return null;
                 }
-                char e = s.charAt(at);
+                int e = u(at);
                 switch (e) {
-                    case '"' -> sb.append('"');
-                    case '\\' -> sb.append('\\');
-                    case '/' -> sb.append('/');
-                    case 'b' -> sb.append('\b');
-                    case 'f' -> sb.append('\f');
-                    case 'n' -> sb.append('\n');
-                    case 'r' -> sb.append('\r');
-                    case 't' -> sb.append('\t');
+                    case '"' -> sb.appendUnit('"');
+                    case '\\' -> sb.appendUnit('\\');
+                    case '/' -> sb.appendUnit('/');
+                    case 'b' -> sb.appendUnit('\b');
+                    case 'f' -> sb.appendUnit('\f');
+                    case 'n' -> sb.appendUnit('\n');
+                    case 'r' -> sb.appendUnit('\r');
+                    case 't' -> sb.appendUnit('\t');
                     case 'u' -> {
                         if (end - at < 5) {
                             at = end;
@@ -425,7 +451,7 @@ public final class JsonParser {
                         }
                         int v = 0;
                         for (int k = 1; k <= 4; k++) {
-                            int d = hexVal(s.charAt(at + k));
+                            int d = hexVal(u(at + k));
                             if (d < 0) {
                                 at += k;
                                 fail("Bad Unicode escape in JSON");
@@ -433,7 +459,7 @@ public final class JsonParser {
                             }
                             v = v * 16 + d;
                         }
-                        sb.append((char) v);
+                        sb.appendUnit(v);
                         at += 4;
                     }
                     default -> {
@@ -444,10 +470,10 @@ public final class JsonParser {
                 at++;
                 continue;
             }
-            sb.append(c);
+            sb.appendUnit(c);
             at++;
         }
-        return sb.toString();
+        return sb.build();
     }
 
     // --- Numbers (JsonLex.hpp lexNumber) -----------------------------------------------------------------
@@ -458,13 +484,13 @@ public final class JsonParser {
     };
 
     private boolean isDigit() {
-        return at != end && s.charAt(at) >= '0' && s.charAt(at) <= '9';
+        return at != end && u(at) >= '0' && u(at) <= '9';
     }
 
     private boolean lexNumber() {
         int start = at;
         boolean neg = false;
-        if (s.charAt(at) == '-') {
+        if (u(at) == '-') {
             neg = true;
             at++;
         }
@@ -476,14 +502,14 @@ public final class JsonParser {
         int digits = 0; // significant digits accumulated in `mant`
         int dropped = 0; // integer digits not accumulated (beyond 19)
         int intDigits = 0;
-        char c0 = s.charAt(at);
+        int c0 = u(at);
         if (c0 == '0') {
             at++;
             intDigits = 1;
         } else if (c0 >= '1' && c0 <= '9') {
             while (isDigit()) {
                 if (digits < 19) {
-                    mant = mant * 10 + (s.charAt(at) - '0');
+                    mant = mant * 10 + (u(at) - '0');
                     digits++;
                 } else {
                     dropped++;
@@ -497,7 +523,7 @@ public final class JsonParser {
         boolean isFloat = false;
         int fracDigits = 0; // fraction digits accumulated in `mant`
         boolean fracLost = false;
-        if (at != end && s.charAt(at) == '.') {
+        if (at != end && u(at) == '.') {
             isFloat = true;
             at++;
             if (!isDigit()) {
@@ -505,7 +531,7 @@ public final class JsonParser {
             }
             while (isDigit()) {
                 if (digits < 19) {
-                    mant = mant * 10 + (s.charAt(at) - '0');
+                    mant = mant * 10 + (u(at) - '0');
                     if (mant != 0) {
                         digits++;
                     }
@@ -518,12 +544,12 @@ public final class JsonParser {
         }
         int exp = 0;
         boolean expBig = false;
-        if (at != end && (s.charAt(at) == 'e' || s.charAt(at) == 'E')) {
+        if (at != end && (u(at) == 'e' || u(at) == 'E')) {
             isFloat = true;
             at++;
             boolean expNeg = false;
-            if (at != end && (s.charAt(at) == '+' || s.charAt(at) == '-')) {
-                expNeg = s.charAt(at) == '-';
+            if (at != end && (u(at) == '+' || u(at) == '-')) {
+                expNeg = u(at) == '-';
                 at++;
             }
             if (!isDigit()) {
@@ -531,7 +557,7 @@ public final class JsonParser {
             }
             while (isDigit()) {
                 if (exp < 100000) {
-                    exp = exp * 10 + (s.charAt(at) - '0');
+                    exp = exp * 10 + (u(at) - '0');
                 } else {
                     expBig = true;
                 }
@@ -586,6 +612,7 @@ public final class JsonParser {
 
     /** {@code slowFloat}: the checked number text from {@code start} read with correct rounding. */
     private double slowFloat(int start) {
-        return Double.parseDouble(s.substring(start, at));
+        // The number text is short and ASCII (checked by the lexer); the JDK parser needs Java text.
+        return Double.parseDouble(EStrs.toJava(EStrs.sub(s, start, at)));
     }
 }

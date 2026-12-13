@@ -28,6 +28,11 @@ import kernel.support.KT;
  * Works in a fresh directory under the system temporary directory.
  */
 public final class FileSystemTest {
+    /** A test input: the Elm String value of Java text (EStrs.fromJava; Empty for ""). */
+    private static Object es(String s) {
+        return eco.runtime.EStrs.fromJava(s);
+    }
+
     private FileSystemTest() {}
 
     /** Runs {@code task} to its end; returns {"ok", value} or {"err", error}. */
@@ -89,83 +94,83 @@ public final class FileSystemTest {
         String d = root.toString();
         try {
             String a = d + "/a.txt";
-            ok(t, "write", FileSystem.writeFile(b("hello"), a));
-            t.eq("read", "hello", text(ok(t, "read", FileSystem.readFile(a))));
-            ok(t, "append", FileSystem.appendFile(b(" world"), a));
-            t.eq("read appended", "hello world", text(ok(t, "read2", FileSystem.readFile(a))));
+            ok(t, "write", FileSystem.writeFile(b("hello"), es(a)));
+            t.eq("read", "hello", text(ok(t, "read", FileSystem.readFile(es(a)))));
+            ok(t, "append", FileSystem.appendFile(b(" world"), es(a)));
+            t.eq("read appended", "hello world", text(ok(t, "read2", FileSystem.readFile(es(a)))));
             t.eq("read missing", "ENOENT|ENOENT: no such file or directory, open '" + d + "/nope'",
-                    err(FileSystem.readFile(d + "/nope")));
-            t.eq("read empty path", "ENOENT|ENOENT: no such file or directory, open", err(FileSystem.readFile("")));
+                    err(FileSystem.readFile(es(d + "/nope"))));
+            t.eq("read empty path", "ENOENT|ENOENT: no such file or directory, open", err(FileSystem.readFile(es(""))));
             t.eq("read dir", "EISDIR|EISDIR: is a directory, read '" + d + "'",
-                    err(FileSystem.readFile(d)));
+                    err(FileSystem.readFile(es(d))));
             t.eq("write into missing dir", "ENOENT|ENOENT: no such file or directory, open '" + d + "/x/y'",
-                    err(FileSystem.writeFile(b("x"), d + "/x/y")));
+                    err(FileSystem.writeFile(b("x"), es(d + "/x/y"))));
 
             // truncate grows with zeros and shrinks; never creates
-            ok(t, "truncate grow", FileSystem.truncate(13, a));
-            byte[] grown = ElmBytes.toByteArray(ok(t, "read grown", FileSystem.readFile(a)));
+            ok(t, "truncate grow", FileSystem.truncate(13, es(a)));
+            byte[] grown = ElmBytes.toByteArray(ok(t, "read grown", FileSystem.readFile(es(a))));
             t.eq("grown size", 13, grown.length);
             t.eq("grown zero", 0, (int) grown[12]);
-            ok(t, "truncate shrink", FileSystem.truncate(5, a));
-            t.eq("shrunk", "hello", text(ok(t, "read shrunk", FileSystem.readFile(a))));
+            ok(t, "truncate shrink", FileSystem.truncate(5, es(a)));
+            t.eq("shrunk", "hello", text(ok(t, "read shrunk", FileSystem.readFile(es(a)))));
             t.eq("truncate missing", "ENOENT|ENOENT: no such file or directory, truncate '" + d + "/nope'",
-                    err(FileSystem.truncate(1, d + "/nope")));
+                    err(FileSystem.truncate(1, es(d + "/nope"))));
 
             // listing in byte order, symlink as Symlink, directory as Directory
-            ok(t, "mkdir", FileSystem.makeDirectory(Boolean.FALSE, d + "/sub"));
-            ok(t, "write B", FileSystem.writeFile(b("B"), d + "/B.txt"));
-            ok(t, "symlink", FileSystem.symlink("a.txt", d + "/l"));
+            ok(t, "mkdir", FileSystem.makeDirectory(Boolean.FALSE, es(d + "/sub")));
+            ok(t, "write B", FileSystem.writeFile(b("B"), es(d + "/B.txt")));
+            ok(t, "symlink", FileSystem.symlink(es("a.txt"), es(d + "/l")));
             List<String> names = new ArrayList<>();
-            for (Object e : items(ok(t, "list", FileSystem.listDirectory(d)))) {
+            for (Object e : items(ok(t, "list", FileSystem.listDirectory(es(d))))) {
                 Tuple2 p = (Tuple2) e;
                 names.add(Rt.str(p.get(0)) + ":" + p.get(1));
             }
             t.eq("listing", "[B.txt:0, a.txt:0, l:3, sub:1]", names.toString());
-            t.eq("list file", "ENOTDIR|ENOTDIR: not a directory, scandir '" + a + "'", err(FileSystem.listDirectory(a)));
+            t.eq("list file", "ENOTDIR|ENOTDIR: not a directory, scandir '" + a + "'", err(FileSystem.listDirectory(es(a))));
 
             // stat / lstat
-            List<Object> st = items(ok(t, "stat", FileSystem.stat(Boolean.TRUE, d + "/l")));
+            List<Object> st = items(ok(t, "stat", FileSystem.stat(Boolean.TRUE, es(d + "/l"))));
             t.eq("stat length", 11, st.size());
             t.eq("stat entity", 0L, st.get(0));
             t.eq("stat size", 5L, st.get(4));
             t.ok("stat blksize > 0", (Long) st.get(5) > 0);
             t.ok("stat mtime", (Long) st.get(8) > 1_500_000_000_000L);
-            t.eq("lstat entity", 3L, items(ok(t, "lstat", FileSystem.stat(Boolean.FALSE, d + "/l"))).get(0));
+            t.eq("lstat entity", 3L, items(ok(t, "lstat", FileSystem.stat(Boolean.FALSE, es(d + "/l")))).get(0));
             t.eq("stat missing", "ENOENT|ENOENT: no such file or directory, lstat '" + d + "/nope'",
-                    err(FileSystem.stat(Boolean.FALSE, d + "/nope")));
-            ok(t, "utimes", FileSystem.utimes(Boolean.TRUE, 1_000_000_000L, 1_500_000_000L, a));
-            List<Object> st2 = items(ok(t, "stat2", FileSystem.stat(Boolean.TRUE, a)));
+                    err(FileSystem.stat(Boolean.FALSE, es(d + "/nope"))));
+            ok(t, "utimes", FileSystem.utimes(Boolean.TRUE, 1_000_000_000L, 1_500_000_000L, es(a)));
+            List<Object> st2 = items(ok(t, "stat2", FileSystem.stat(Boolean.TRUE, es(a))));
             t.eq("atime", 1_000_000_000_000L, st2.get(7));
             t.eq("mtime", 1_500_000_000_000L, st2.get(8));
 
             // mkdir
             t.eq("mkdir exists", "EEXIST|EEXIST: file exists, mkdir '" + d + "/sub'",
-                    err(FileSystem.makeDirectory(Boolean.FALSE, d + "/sub")));
-            ok(t, "mkdir -p", FileSystem.makeDirectory(Boolean.TRUE, d + "/p/q/r"));
-            ok(t, "mkdir -p again", FileSystem.makeDirectory(Boolean.TRUE, d + "/p/q/r"));
+                    err(FileSystem.makeDirectory(Boolean.FALSE, es(d + "/sub"))));
+            ok(t, "mkdir -p", FileSystem.makeDirectory(Boolean.TRUE, es(d + "/p/q/r")));
+            ok(t, "mkdir -p again", FileSystem.makeDirectory(Boolean.TRUE, es(d + "/p/q/r")));
             t.eq("mkdir -p through file", "ENOTDIR|ENOTDIR: not a directory, mkdir '" + a + "/x'",
-                    err(FileSystem.makeDirectory(Boolean.TRUE, a + "/x")));
+                    err(FileSystem.makeDirectory(Boolean.TRUE, es(a + "/x"))));
 
             // remove / unlink
             t.eq("remove dir non-recursive",
                     "ERR_FS_EISDIR|Path is a directory: rm returned EISDIR (is a directory) " + d + "/p",
-                    err(FileSystem.remove(Boolean.FALSE, d + "/p")));
-            ok(t, "remove dir recursive", FileSystem.remove(Boolean.TRUE, d + "/p"));
+                    err(FileSystem.remove(Boolean.FALSE, es(d + "/p"))));
+            ok(t, "remove dir recursive", FileSystem.remove(Boolean.TRUE, es(d + "/p")));
             t.ok("removed", !Files.exists(Path.of(d, "p")));
             t.eq("unlink dir", "EISDIR|EISDIR: is a directory, unlink '" + d + "/sub'",
-                    err(FileSystem.unlink(d + "/sub")));
+                    err(FileSystem.unlink(es(d + "/sub"))));
             t.eq("copy dir", "EISDIR|EISDIR: is a directory, copyfile '" + d + "/c'",
-                    err(FileSystem.copyFile(d + "/sub", d + "/c")));
-            ok(t, "copy", FileSystem.copyFile(a, d + "/c"));
-            t.eq("copied", "hello", text(ok(t, "read copy", FileSystem.readFile(d + "/c"))));
+                    err(FileSystem.copyFile(es(d + "/sub"), es(d + "/c"))));
+            ok(t, "copy", FileSystem.copyFile(es(a), es(d + "/c")));
+            t.eq("copied", "hello", text(ok(t, "read copy", FileSystem.readFile(es(d + "/c")))));
             t.eq("rename missing", "ENOENT|ENOENT: no such file or directory, rename '" + d + "/z'",
-                    err(FileSystem.rename(d + "/nope", d + "/z")));
+                    err(FileSystem.rename(es(d + "/nope"), es(d + "/z"))));
             t.eq("readlink not link", "EINVAL|EINVAL: invalid argument, readlink '" + a + "'",
-                    err(FileSystem.readLink(a)));
-            t.eq("readlink", "a.txt", Rt.str(ok(t, "readlink", FileSystem.readLink(d + "/l"))));
+                    err(FileSystem.readLink(es(a))));
+            t.eq("readlink", "a.txt", Rt.str(ok(t, "readlink", FileSystem.readLink(es(d + "/l")))));
 
             // handles
-            long h = (Long) ok(t, "open w+", FileSystem.open("w+", d + "/h.txt"));
+            long h = (Long) ok(t, "open w+", FileSystem.open(es("w+"), es(d + "/h.txt")));
             ok(t, "write at", FileSystem.writeFromOffset(h, -1, b("hello world!")));
             ok(t, "write offset", FileSystem.writeFromOffset(h, 0, b("J")));
             t.eq("read from offset", "world", text(ok(t, "pread", FileSystem.readFromOffset(h, 6, 5))));
@@ -179,7 +184,7 @@ public final class FileSystemTest {
             t.eq("close twice", "EBADF|EBADF: bad file descriptor", err(FileSystem.close(h)));
             t.eq("stale write", "EBADF|EBADF: bad file descriptor", err(FileSystem.writeFromOffset(h, 0, b("x"))));
             t.eq("no handles left", 0, OpenHandles.size());
-            long h2 = (Long) ok(t, "open r", FileSystem.open("r", d + "/h.txt"));
+            long h2 = (Long) ok(t, "open r", FileSystem.open(es("r"), es(d + "/h.txt")));
             t.ok("ids never reused", h2 > h);
             t.eq("write on read-only", "EBADF|EBADF: bad file descriptor, write",
                     err(FileSystem.writeFromOffset(h2, 0, b("x"))));
@@ -187,16 +192,16 @@ public final class FileSystemTest {
                     err(FileSystem.ftruncate(h2, 0)));
             ok(t, "close r", FileSystem.close(h2));
             t.eq("open wx existing", "EEXIST|EEXIST: file exists, open '" + d + "/h.txt'",
-                    err(FileSystem.open("wx", d + "/h.txt")));
+                    err(FileSystem.open(es("wx"), es(d + "/h.txt"))));
             t.eq("open bad flags", "EINVAL|EINVAL: invalid argument, open '" + d + "/h.txt'",
-                    err(FileSystem.open("a", d + "/h.txt")));
+                    err(FileSystem.open(es("a"), es(d + "/h.txt"))));
 
             // a sparse file larger than any JVM array fails with the native guard's error
-            ok(t, "huge", FileSystem.truncate(1L << 40, d + "/h.txt"));
-            t.eq("huge read", "EIO|std::bad_alloc", err(FileSystem.readFile(d + "/h.txt")));
+            ok(t, "huge", FileSystem.truncate(1L << 40, es(d + "/h.txt")));
+            t.eq("huge read", "EIO|std::bad_alloc", err(FileSystem.readFile(es(d + "/h.txt"))));
 
             // temp directories and getters
-            String tmp = Rt.str(ok(t, "mkdtemp", FileSystem.makeTempDirectory("eco-fs-selftest-x-")));
+            String tmp = Rt.str(ok(t, "mkdtemp", FileSystem.makeTempDirectory(es("eco-fs-selftest-x-"))));
             t.ok("mkdtemp name", tmp.startsWith(FsOps.joinTmp(FsOps.tmpDirectory(), "eco-fs-selftest-x-"))
                     && tmp.length() == FsOps.joinTmp(FsOps.tmpDirectory(), "eco-fs-selftest-x-").length() + 6);
             t.ok("mkdtemp dir", Files.isDirectory(Path.of(tmp)));

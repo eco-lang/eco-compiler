@@ -5,6 +5,8 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Record;
+import eco.runtime.Rt;
+
 import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import java.util.ArrayDeque;
@@ -327,7 +329,9 @@ public final class Effects {
             Object taggers = item.taggers();
             switch (node.tag()) {
                 case FX_LEAF -> {
-                    String home = node.get(0) instanceof String s ? s : "";
+                    Object h = node.get(0);
+                    String home = Rt.isStr(h) ? Rt.str(h) : "";
+
                     Gathered g = scratch.get(home);
                     if (g == null) {
                         continue;

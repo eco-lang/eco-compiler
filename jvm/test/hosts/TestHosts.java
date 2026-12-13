@@ -224,7 +224,8 @@ public final class TestHosts implements PortHost {
             } else if (n <= 8) {
                 size = Rt.custom(ctorTag(sizeType, "Small"), new Object[] {Rt.boxInt(n)});
             } else {
-                size = Rt.custom(ctorTag(sizeType, "Large"), new Object[] {Rt.boxInt(n), "large " + n});
+                size = Rt.custom(ctorTag(sizeType, "Large"), new Object[] {Rt.boxInt(n), Rt.fromJavaString("large " + n)});
+
             }
             Object answer = record(inType, "name", name, "reversed", ElmBytes.wrap(reversed), "items", items, "size", size);
             check(Ports.send(inPort, answer, inType), "send " + inPort);

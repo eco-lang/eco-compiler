@@ -2,9 +2,7 @@ symbol	programs	signatures	n_signatures	decl_attributes	java_method	descriptor
 Eco_Kernel_Crash_crash	1	(!eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.eco.Crash.crash	(Ljava/lang/Object;)Ljava/lang/Object;
 Eco_Kernel_Crash_crash_Char	1	(!eco.value) -> i32 (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.eco.Crash.crash_Char	(Ljava/lang/Object;)I
 Eco_Kernel_Crash_crash_Int	1	(!eco.value) -> i64 (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.eco.Crash.crash_Int	(Ljava/lang/Object;)J
-Eco_Kernel_FNV_hash	1	(!eco.value) -> i64 (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.eco.FNV.hash	(Ljava/lang/Object;)J
 Eco_Kernel_FNV_hashed	1	(!eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.eco.FNV.hashed	(Ljava/lang/Object;)Ljava/lang/Object;
-Eco_Kernel_FNV_value	1	(!eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.eco.FNV.value	(Ljava/lang/Object;)Ljava/lang/Object;
 Eco_Kernel_FileSystem_appendFile	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.eco.FileSystem.appendFile	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 Eco_Kernel_FileSystem_close	1	(i64) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.eco.FileSystem.close	(J)Ljava/lang/Object;
 Eco_Kernel_FileSystem_currentWorkingDirectory	1	() -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.eco.FileSystem.currentWorkingDirectory	()Ljava/lang/Object;
@@ -59,15 +57,10 @@ Elm_Kernel_Char_toLower	1	(i32) -> i32 (1)	1	eco.logical_param_types eco.logical
 Elm_Kernel_JsArray_appendN_Int	1	(i64, !eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.appendN_Int	(JLjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_JsArray_empty	1	() -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.empty	()Ljava/lang/Object;
 Elm_Kernel_JsArray_foldl	1	(!eco.value, !eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.foldl	(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
-Elm_Kernel_JsArray_foldr	1	(!eco.value, !eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.foldr	(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
-Elm_Kernel_JsArray_indexedMap_Int	1	(!eco.value, i64, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.indexedMap_Int	(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_JsArray_initializeFromList_Int	1	(i64, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.initializeFromList_Int	(JLjava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_JsArray_initializeFromList_Int_Char	1	(i64, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.initializeFromList_Int_Char	(JLjava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_JsArray_initializeFromList_Int_Int	1	(i64, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.initializeFromList_Int_Int	(JLjava/lang/Object;)Ljava/lang/Object;
-Elm_Kernel_JsArray_initialize_Int	1	(i64, i64, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.initialize_Int	(JJLjava/lang/Object;)Ljava/lang/Object;
-Elm_Kernel_JsArray_initialize_Int_Int	1	(i64, i64, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.initialize_Int_Int	(JJLjava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_JsArray_length	1	(!eco.value) -> i64 (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.length	(Ljava/lang/Object;)J
-Elm_Kernel_JsArray_map	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.map	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_JsArray_push	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.push	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_JsArray_push_Int	1	(i64, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.push_Int	(JLjava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_JsArray_removeIndex	1	(i64, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.JsArray.removeIndex	(JLjava/lang/Object;)Ljava/lang/Object;
@@ -107,18 +100,13 @@ Elm_Kernel_Scheduler_onError	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.
 Elm_Kernel_Scheduler_spawn	1	(!eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.Scheduler.spawn	(Ljava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_Scheduler_succeed	1	(!eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.Scheduler.succeed	(Ljava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_Scheduler_succeed_Int	1	(i64) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.Scheduler.succeed_Int	(J)Ljava/lang/Object;
-Elm_Kernel_String_all	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.all	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_String_cons	1	(i32, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.cons	(ILjava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_String_contains	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.contains	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_String_endsWith	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.endsWith	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
-Elm_Kernel_String_filter	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.filter	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
-Elm_Kernel_String_foldl	1	(!eco.value, !eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.foldl	(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
-Elm_Kernel_String_foldr	1	(!eco.value, !eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.foldr	(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_String_fromList	1	(!eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.fromList	(Ljava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_String_indexes	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.indexes	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_String_join	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.join	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_String_lines	1	(!eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.lines	(Ljava/lang/Object;)Ljava/lang/Object;
-Elm_Kernel_String_map	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.map	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_String_reverse	1	(!eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.reverse	(Ljava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_String_slice	1	(i64, i64, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.slice	(JJLjava/lang/Object;)Ljava/lang/Object;
 Elm_Kernel_String_split	1	(!eco.value, !eco.value) -> !eco.value (1)	1	eco.logical_param_types eco.logical_result_types is_kernel	eco.kernel.elm.String.split	(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;

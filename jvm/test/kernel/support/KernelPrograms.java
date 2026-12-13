@@ -14,26 +14,26 @@ public final class KernelPrograms {
     /** DebugTodoFunctionTest.elm: "before todo" logged, then Debug.todo "fn", nothing after, exit 1. */
     static Object todo() {
         System.out.print("out-before");
-        Debug.log("before todo", "x");
-        Debug.todo("fn");
-        Debug.log("after todo", "y");
-        return "done";
+        Debug.log(Rt.fromJavaString("before todo"), Rt.fromJavaString("x"));
+        Debug.todo(Rt.fromJavaString("fn"));
+        Debug.log(Rt.fromJavaString("after todo"), Rt.fromJavaString("y"));
+        return Rt.fromJavaString("done");
     }
 
     static Object todoInt() {
-        long n = Debug.todo_Int("boom é😀");
-        Debug.log("after todo", Long.valueOf(n));
-        return "done";
+        long n = Debug.todo_Int(Rt.fromJavaString("boom é😀"));
+        Debug.log(Rt.fromJavaString("after todo"), Long.valueOf(n));
+        return Rt.fromJavaString("done");
     }
 
     static Object todoNul() {
         Debug.todo_Float(Rt.fromJavaString("cut\0here"));
-        return "done";
+        return Rt.fromJavaString("done");
     }
 
     static Object todoEmpty() {
         Debug.todo_Char(Rt.fromJavaString(""));
-        return "done";
+        return Rt.fromJavaString("done");
     }
 
     public static void main(String[] args) throws ReflectiveOperationException {

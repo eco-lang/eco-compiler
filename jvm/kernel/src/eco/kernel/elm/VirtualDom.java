@@ -6,7 +6,9 @@ import eco.kernel.elm.html.Xss;
 import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
+import eco.runtime.EStrs;
 import eco.runtime.Empty;
+import eco.runtime.Rt;
 import eco.runtime.Shapes;
 
 /**
@@ -66,7 +68,7 @@ public final class VirtualDom {
 
     /** {@code Just x} ({@code alloc::just}; D4: {@code Shapes.custom(0, [x])}). */
     private static Object just(Object x) {
-        return Shapes.custom(0, new Object[] {x});
+        return Shapes.customO(0, x);
     }
 
     // --- Facts (VirtualDomExports.cpp:125-166) ---------------------------------------------------------
@@ -119,31 +121,40 @@ public final class VirtualDom {
 
     // --- XSS filters (VirtualDomExports.cpp:175-205; VDOM_003) -----------------------------------------
 
+    private static final Object DATA = EStrs.lit("data-");
+
+    /**
+     * The units of the Elm String {@code v} for the {@link Xss} tests, read in place (an {@code EStr} is a
+     * {@code CharSequence}; a rope through its cached flat copy): no Java String is made.
+     */
+    private static CharSequence units(Object v) {
+        Object s = Rt.estr(v);
+        return s == Empty.INSTANCE ? "" : EStrs.flat(s);
+    }
+
     /** {@code Elm_Kernel_VirtualDom_noScript} (:179-181): {@code p} for a {@code script} tag. */
     public static Object noScript(Object tag) {
-        return Xss.isScriptTag(Str.in(tag)) ? "p" : tag;
+        return Xss.isScriptTag(units(tag)) ? Str.out("p") : tag;
     }
 
     /** {@code Elm_Kernel_VirtualDom_noOnOrFormAction} (:183-186): {@code data-} before an {@code on*} key. */
     public static Object noOnOrFormAction(Object key) {
-        java.lang.String k = Str.in(key);
-        return Xss.isOnOrFormAction(k) ? "data-" + k : key;
+        return Xss.isOnOrFormAction(units(key)) ? EStrs.append(DATA, Rt.estr(key)) : key;
     }
 
     /** {@code Elm_Kernel_VirtualDom_noInnerHtmlOrFormAction} (:188-191). */
     public static Object noInnerHtmlOrFormAction(Object key) {
-        java.lang.String k = Str.in(key);
-        return Xss.isInnerHtmlOrFormAction(k) ? "data-" + k : key;
+        return Xss.isInnerHtmlOrFormAction(units(key)) ? EStrs.append(DATA, Rt.estr(key)) : key;
     }
 
     /** {@code Elm_Kernel_VirtualDom_noJavaScriptUri} (:193-195): {@code ""} for a {@code javascript:} URI. */
     public static Object noJavaScriptUri(Object value) {
-        return Xss.isJavaScriptUri(Str.in(value)) ? Empty.INSTANCE : value;
+        return Xss.isJavaScriptUri(units(value)) ? Empty.INSTANCE : value;
     }
 
     /** {@code Elm_Kernel_VirtualDom_noJavaScriptOrHtmlUri} (:197-199). */
     public static Object noJavaScriptOrHtmlUri(Object value) {
-        return Xss.isJavaScriptOrHtmlUri(Str.in(value)) ? Empty.INSTANCE : value;
+        return Xss.isJavaScriptOrHtmlUri(units(value)) ? Empty.INSTANCE : value;
     }
 
     /**

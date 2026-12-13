@@ -1,7 +1,6 @@
 package eco.kernel.eco;
 
 import eco.kernel.elm.html.HtmlWriter;
-import eco.runtime.Rt;
 
 /**
  * eco/system's {@code Eco.Kernel.Dom}, a port of system-kernel-cpp/src/eco-system/Dom/DomExports.cpp: it lets Elm
@@ -27,6 +26,6 @@ public final class Dom {
 
     /** {@code Eco_Kernel_Dom_toString} (DomExports.cpp:44-53): the HTML text of {@code node}. */
     public static Object toString(Object node) {
-        return Rt.fromJavaString(HtmlWriter.toHtml(node));
+        return HtmlWriter.toHtmlValue(node);
     }
 }

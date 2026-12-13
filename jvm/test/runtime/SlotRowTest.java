@@ -27,7 +27,7 @@ public final class SlotRowTest {
             case 'J' -> Long.valueOf(1000L + i);
             case 'D' -> Double.valueOf(0.5 + i);
             case 'C' -> ElmChar.of(0x1F600 + i);
-            default -> i % 2 == 0 ? "s" + i : Empty.INSTANCE;
+            default -> i % 2 == 0 ? eco.runtime.EStrs.fromJava("s" + i) : Empty.INSTANCE;
         };
     }
 

@@ -38,6 +38,11 @@ import runtime.support.T;
 public final class ShapeClassesTest {
     private ShapeClassesTest() {}
 
+    /** An Elm String value of Java text (H8 step 4: never a java.lang.String). */
+    static Object str(String x) {
+        return EStrs.fromJava(x);
+    }
+
     public static void main(String[] args) throws Throwable {
         Throwable[] failure = new Throwable[1];
         Thread th = new Thread(null, () -> {
@@ -190,28 +195,28 @@ public final class ShapeClassesTest {
     static List<Object> values() {
         List<Object> vs = new ArrayList<>();
         double nan = Double.NaN;
-        vs.add(grec(i(1), i(2), f(3.5), "name"));                      // R:JJDO
-        vs.add(grec(i(1), i(2), f(-0.0), "name"));
+        vs.add(grec(i(1), i(2), f(3.5), str("name")));                      // R:JJDO
+        vs.add(grec(i(1), i(2), f(-0.0), str("name")));
         vs.add(grec(i(1), i(2), f(nan), glist(i(1))));
         vs.add(grec(f(0.5), c('x'), Boolean.TRUE, Empty.INSTANCE));    // R:DCOO
         vs.add(grec(i(42), Boolean.TRUE));                             // R:JO
         vs.add(grec(i(7)));                                            // R:J
         vs.add(gctor(0, i(5)));                                        // C:J (Just 5)
         vs.add(gctor(0, i(-5)));
-        vs.add(gctor(1, "bad"));                                       // C:O
+        vs.add(gctor(1, str("bad")));                                       // C:O
         vs.add(gctor(3, glist(c('a')), c(0x1F600), f(2.25)));          // C:OCD
-        vs.add(gctor(2, "a", "b"));                                    // C:OO
+        vs.add(gctor(2, str("a"), str("b")));                                    // C:OO
         vs.add(gctor(4, i(1), i(2)));                                  // C:JJ (not registered: generic)
         vs.add(gnode(i(2), i(20), gnode(i(1), i(10), NullCons.of(1), NullCons.of(1)),
                 gnode(i(3), i(30), NullCons.of(1), NullCons.of(1))));  // Dict Int Int: C:OJJOO
         vs.add(gnode(i(1), i(10), NullCons.of(1), gnode(i(2), i(20), NullCons.of(1), gnode(i(3), i(30),
                 NullCons.of(1), NullCons.of(1)))));                    // same Dict, other shape
-        vs.add(gt2(i(1), "x"));
+        vs.add(gt2(i(1), str("x")));
         vs.add(gt2(i(1), i(2)));
         vs.add(gt2(f(nan), i(1)));
         vs.add(gt2(c('a'), f(1.0)));
-        vs.add(gt2("x", glist("y")));
-        vs.add(gt3(f(2.5), c('z'), "s p"));
+        vs.add(gt2(str("x"), glist(str("y"))));
+        vs.add(gt3(f(2.5), c('z'), str("s p")));
         vs.add(gt3(i(1), i(2), i(3)));
         vs.add(gt3(i(1), i(2), i(4)));
         vs.add(gt3(c(0xD800), f(-1.5), Boolean.FALSE));
@@ -219,10 +224,10 @@ public final class ShapeClassesTest {
         vs.add(glist(i(1), i(-2)));
         vs.add(glist(f(1.0), f(nan), f(0.0)));
         vs.add(glist(c('a'), c('b')));
-        vs.add(glist("a", "b"));
+        vs.add(glist(str("a"), str("b")));
         vs.add(glist(glist(i(1)), Empty.INSTANCE, glist(i(2), i(3))));
         vs.add(glist(gt2(i(0), Empty.INSTANCE), gt2(i(0), glist(i(1)))));
-        vs.add(glist(gctor(0, i(1)), gctor(1, "bad"), gctor(1, Empty.INSTANCE)));
+        vs.add(glist(gctor(0, i(1)), gctor(1, str("bad")), gctor(1, Empty.INSTANCE)));
         vs.add(gctor(0, (Object) new Object[] {i(1), c('c'), gt2(i(1), f(2.0))}));
         vs.add(grec(i(1), i(2), f(3.5), gctor(0, gt3(i(1), c('q'), glist(f(0.25))))));
         return vs;
@@ -235,26 +240,26 @@ public final class ShapeClassesTest {
         Shapes.clearRegistry();
 
         // Factory defaults.
-        Object pair = Shapes.tuple2(i(1), "x");
+        Object pair = Shapes.tuple2(i(1), str("x"));
         t.ok("tuple2 class", pair instanceof Tuple2JO);
-        Object triple = Shapes.tuple3(f(1), c('c'), "x");
+        Object triple = Shapes.tuple3(f(1), c('c'), str("x"));
         t.ok("tuple3 class", triple instanceof Tuple3DCO);
         t.ok("cons(Object) class", Shapes.cons(i(1), Empty.INSTANCE) instanceof ConsJ);
         t.ok("cons(long) class", Shapes.cons(1L, Empty.INSTANCE) instanceof ConsJ);
         t.ok("cons(double) class", Shapes.cons(1.0, Empty.INSTANCE) instanceof ConsD);
         t.ok("consChar class", Shapes.consChar('c', Empty.INSTANCE) instanceof ConsC);
-        t.ok("cons of a String is ConsO", Shapes.cons("s", Empty.INSTANCE) instanceof ConsO);
-        t.ok("unregistered record is generic", Shapes.record(i(1), i(2), f(3.5), "n") instanceof GenericRecord);
+        t.ok("cons of a String is ConsO", Shapes.cons(str("s"), Empty.INSTANCE) instanceof ConsO);
+        t.ok("unregistered record is generic", Shapes.record(i(1), i(2), f(3.5), str("n")) instanceof GenericRecord);
         t.ok("unregistered small custom is the fixed class", Shapes.custom(0, i(5)) instanceof eco.runtime.shape.CustomJ);
-        t.ok("unregistered small record is the fixed class", Shapes.record(i(1), "x") instanceof eco.runtime.shape.RecordJO);
+        t.ok("unregistered small record is the fixed class", Shapes.record(i(1), str("x")) instanceof eco.runtime.shape.RecordJO);
         t.eq("empty record is Empty", Empty.INSTANCE, Shapes.record());
 
         // The family members hold their slots typed.
         t.ok("ConsJ typed head", ((ConsJ) Families.cons(i(7), Empty.INSTANCE)).head == 7);
-        t.ok("Tuple2JO typed a", ((Tuple2JO) Families.tuple2(i(7), "s")).a == 7);
-        Record gr = (Record) Shapes.record(i(1), "x", "y", "z");
+        t.ok("Tuple2JO typed a", ((Tuple2JO) Families.tuple2(i(7), str("s"))).a == 7);
+        Record gr = (Record) Shapes.record(i(1), str("x"), str("y"), str("z"));
         t.ok("GenericRecord holds its fields", gr instanceof GenericRecord g0 && g0.fields.length == 4);
-        t.ok("fixed RecordJO typed f0", ((eco.runtime.shape.RecordJO) Shapes.record(i(7), "x")).f0 == 7);
+        t.ok("fixed RecordJO typed f0", ((eco.runtime.shape.RecordJO) Shapes.record(i(7), str("x"))).f0 == 7);
 
         // Registration.
         register("R:JJDO", RecordJ2DO.class);
@@ -287,21 +292,21 @@ public final class ShapeClassesTest {
             }
         });
 
-        Object r = Shapes.record(i(1), i(2), f(3.5), "n");
+        Object r = Shapes.record(i(1), i(2), f(3.5), str("n"));
         t.ok("registered record class", r instanceof RecordJ2DO);
         RecordJ2DO rr = (RecordJ2DO) r;
-        t.ok("typed fields", rr.f0 == 1 && rr.f1 == 2 && rr.f2 == 3.5 && rr.f3.equals("n"));
+        t.ok("typed fields", rr.f0 == 1 && rr.f1 == 2 && rr.f2 == 3.5 && EStrs.equal(rr.f3, str("n")));
         Custom just = Shapes.custom(0, i(5));
         t.ok("registered custom class", just instanceof CustomJ && ((CustomJ) just).f0 == 5 && just.tag == 0);
         t.ok("tag from base", Shapes.custom(9, i(5)).tag() == 9 && Rt.getTag(Shapes.custom(9, i(5))) == 9);
-        t.ok("same layout, other tag: same class", Shapes.custom(1, "x", "y") instanceof CustomO2
-                && Shapes.custom(0xFFFB, "x", "y").tag() == 0xFFFB);
+        t.ok("same layout, other tag: same class", Shapes.custom(1, str("x"), str("y")) instanceof CustomO2
+                && Shapes.custom(0xFFFB, str("x"), str("y")).tag() == 0xFFFB);
         Object[] wide40 = new Object[40];
         for (int k = 0; k < 40; k++) {
-            wide40[k] = k < 32 ? i(k) : "s" + k;
+            wide40[k] = k < 32 ? i(k) : str("s" + k);
         }
         t.ok("40-slot layout through the String-keyed table", Shapes.record(wide40) instanceof RecordJ32O8);
-        wide40[0] = "not an Int";
+        wide40[0] = str("not an Int");
         t.ok("40-slot layout of other kinds falls back", Shapes.record(wide40) instanceof GenericRecord);
         Object[] wide1100 = new Object[1100];
         for (int k = 0; k < 1100; k++) {
@@ -316,7 +321,7 @@ public final class ShapeClassesTest {
         t.ok("Bool slot is boxed", Shapes.record(i(1), Boolean.TRUE) instanceof RecordJO);
 
         // Accessor contract on typed vs generic instances.
-        Record g = new GenericRecord(new Object[] {i(1), i(2), f(3.5), "n"});
+        Record g = new GenericRecord(new Object[] {i(1), i(2), f(3.5), str("n")});
         for (Record x : new Record[] {g, rr}) {
             String w2 = x.getClass().getSimpleName();
             t.eq(w2 + " arity", 4, x.arity());
@@ -400,8 +405,8 @@ public final class ShapeClassesTest {
         // 17 List (List Int), 21 a one-Int-field record).
         Object[][] typed = {
             {glist(i(1), i(-2), i(3)), 6L}, {gctor(0, i(-1)), 7L}, {gctor(0, gctor(0, i(1))), 8L},
-            {grec(i(42), Boolean.TRUE), 9L}, {gt3(f(2.5), c('z'), "s p"), 12L},
-            {glist(gctor(0, i(1)), gctor(1, "bad"), gctor(1, Empty.INSTANCE)), 14L},
+            {grec(i(42), Boolean.TRUE), 9L}, {gt3(f(2.5), c('z'), str("s p")), 12L},
+            {glist(gctor(0, i(1)), gctor(1, str("bad")), gctor(1, Empty.INSTANCE)), 14L},
             {glist(glist(i(1)), Empty.INSTANCE, glist(i(2), i(3))), 17L}, {grec(i(1)), 21L},
         };
         for (Object[] row : typed) {
@@ -431,7 +436,7 @@ public final class ShapeClassesTest {
         t.eq("length", 3L, ListOps.length(il));
 
         Shapes.clearRegistry();
-        t.ok("after clearing the registry records are generic", Shapes.record(i(1), i(2), f(3.5), "n") instanceof GenericRecord);
+        t.ok("after clearing the registry records are generic", Shapes.record(i(1), i(2), f(3.5), str("n")) instanceof GenericRecord);
 
         smallFamilies(t);
         t.done();
@@ -445,7 +450,7 @@ public final class ShapeClassesTest {
             case 'J' -> i(v * 7L - 3);
             case 'D' -> f(v == 2 ? Double.NaN : v * 1.5 - 0.5);
             case 'C' -> c('a' + v);
-            default -> v == 0 ? Boolean.TRUE : v == 1 ? glist(i(v)) : "s" + v;
+            default -> v == 0 ? Boolean.TRUE : v == 1 ? glist(i(v)) : str("s" + v);
         };
     }
 
@@ -512,11 +517,11 @@ public final class ShapeClassesTest {
         t.ok("registered C:J wins (customJ)", Shapes.customJ(0, 5) instanceof CustomJ cj && cj.f0 == 5 && cj.tag == 0);
         t.ok("registered C:J wins (customOfSlot)", Shapes.customOfSlot(3, Shapes.tuple2JJ(1, 9), 1) instanceof CustomJ cj2
                 && cj2.f0 == 9 && cj2.tag == 3);
-        t.ok("registered R:JO wins (recordJO)", Shapes.recordJO(4, "x") instanceof RecordJO rj && rj.f0 == 4 && rj.f1.equals("x"));
-        t.ok("registered R:JO wins (varargs)", Shapes.record(i(4), "x") instanceof RecordJO);
+        t.ok("registered R:JO wins (recordJO)", Shapes.recordJO(4, str("x")) instanceof RecordJO rj && rj.f0 == 4 && EStrs.equal(rj.f1, str("x")));
+        t.ok("registered R:JO wins (varargs)", Shapes.record(i(4), str("x")) instanceof RecordJO);
         t.ok("unregistered C:D is still fixed", Shapes.customD(0, 2.5) instanceof eco.runtime.shape.CustomD);
         t.ok("unregistered R:JJ is still fixed", Shapes.recordJJ(1, 2) instanceof eco.runtime.shape.RecordJ2);
-        t.ok("unregistered C:OJ is still fixed", Shapes.custom(1, "e", i(2)) instanceof eco.runtime.shape.CustomOJ);
+        t.ok("unregistered C:OJ is still fixed", Shapes.custom(1, str("e"), i(2)) instanceof eco.runtime.shape.CustomOJ);
         t.ok("registered and fixed instances are equal", Structural.equal(Shapes.customJ(0, 5), new eco.runtime.shape.CustomJ(0, 5))
                 && ValueHash.hash(Shapes.customJ(0, 5)) == ValueHash.hash(new eco.runtime.shape.CustomJ(0, 5)));
         // A registration through a handle that is not a direct method handle: the typed factory boxes
@@ -528,9 +533,9 @@ public final class ShapeClassesTest {
         // Wider typed factories use the registered class's typed constructor, else the runtime's fixed class
         // of that kernel layout (gen_shapes.py KERNEL_LAYOUTS), which behaves as the generic class.
         Object[][] kernelLayouts = {
-            {Shapes.recordJJOO(1, 2, "m", Empty.INSTANCE), grec(i(1), i(2), "m", Empty.INSTANCE), "eco.runtime.shape.RecordJ2O2"},
-            {Shapes.recordJOOO(200, "h", "t", "u"), grec(i(200), "h", "t", "u"), "eco.runtime.shape.RecordJO3"},
-            {Shapes.customJJOO(0, 1, 2, "m", Empty.INSTANCE), gctor(0, i(1), i(2), "m", Empty.INSTANCE), "eco.runtime.shape.CustomJ2O2"},
+            {Shapes.recordJJOO(1, 2, str("m"), Empty.INSTANCE), grec(i(1), i(2), str("m"), Empty.INSTANCE), "eco.runtime.shape.RecordJ2O2"},
+            {Shapes.recordJOOO(200, str("h"), str("t"), str("u")), grec(i(200), str("h"), str("t"), str("u")), "eco.runtime.shape.RecordJO3"},
+            {Shapes.customJJOO(0, 1, 2, str("m"), Empty.INSTANCE), gctor(0, i(1), i(2), str("m"), Empty.INSTANCE), "eco.runtime.shape.CustomJ2O2"},
         };
         for (Object[] kl : kernelLayouts) {
             Shape fx = (Shape) kl[0];
@@ -550,10 +555,10 @@ public final class ShapeClassesTest {
         Object[][] tuples = {
             {Shapes.tuple2JJ(1, -2), Families.tuple2(i(1), i(-2))},
             {Shapes.tuple2JD(1, 2.5), Families.tuple2(i(1), f(2.5))},
-            {Shapes.tuple2JO(1, "x"), Families.tuple2(i(1), "x")},
-            {Shapes.tuple2OJ("x", 3), Families.tuple2("x", i(3))},
-            {Shapes.tuple2OD("x", -0.0), Families.tuple2("x", f(-0.0))},
-            {Shapes.tuple2CO(0x1F600, "r"), Families.tuple2(c(0x1F600), "r")},
+            {Shapes.tuple2JO(1, str("x")), Families.tuple2(i(1), str("x"))},
+            {Shapes.tuple2OJ(str("x"), 3), Families.tuple2(str("x"), i(3))},
+            {Shapes.tuple2OD(str("x"), -0.0), Families.tuple2(str("x"), f(-0.0))},
+            {Shapes.tuple2CO(0x1F600, str("r")), Families.tuple2(c(0x1F600), str("r"))},
             {Shapes.tuple3JJJ(1, 2, 3), Families.tuple3(i(1), i(2), i(3))},
         };
         for (Object[] p : tuples) {
@@ -567,8 +572,9 @@ public final class ShapeClassesTest {
         String key = (rec ? "R:" : "C:") + l;
         String name = "eco.runtime.shape." + (rec ? "Record" : "Custom") + rle(l);
         Class<?> cls = Class.forName(name);
-        // The member contract of a generated class (shapes.md §5.2).
-        boolean contract = java.lang.reflect.Modifier.isFinal(cls.getModifiers())
+        // The member contract of a generated class (shapes.md §5.2). A record class is final; a constructor
+        // class is not (JVM phase 5 H10: a program's hash-slotted eco/program/shapes/Custom<RLE>$H extends it).
+        boolean contract = java.lang.reflect.Modifier.isFinal(cls.getModifiers()) == rec
                 && java.lang.reflect.Modifier.isPublic(cls.getModifiers())
                 && cls.getSuperclass() == (rec ? Record.class : Custom.class);
         Class<?>[] params = new Class<?>[n + (rec ? 0 : 1)];

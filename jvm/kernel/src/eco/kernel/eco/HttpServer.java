@@ -27,6 +27,7 @@ import eco.kernel.platform.Tasks;
 import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
+import eco.runtime.EStrBuilder;
 import eco.runtime.Empty;
 import eco.runtime.LongMap;
 import eco.runtime.Rt;
@@ -302,12 +303,13 @@ public final class HttpServer {
             ResponseData data = new ResponseData();
             data.status = status;
             data.headers = copyHeaders(headers);
-            StringBuilder sb = new StringBuilder();
+            EStrBuilder sb = new EStrBuilder(256);
             if (doctype == Boolean.TRUE) {
-                sb.append("<!DOCTYPE html>");
+                sb.appendJava("<!DOCTYPE html>");
             }
             HtmlWriter.writeHtml(node, sb);
-            data.body = HttpText.utf8(sb.isEmpty() ? Empty.INSTANCE : sb.toString());
+            data.body = HttpText.utf8(sb.build());
+
             HttpTables.ensure();
             if (!HttpTables.respond(key, done, data)) {
                 done.succeed(Empty.INSTANCE);

@@ -6,8 +6,9 @@ package eco.runtime;
  * instruction, String and List intrinsics, crash and {@code eco.dbg}. Each cites its eco op and the
  * C++ it reproduces. Representation (D4): Int {@code long}/{@code Long}, Float
  * {@code double}/{@code Double}, Char {@code int}/{@link ElmChar}, Bool {@code int} 0/1 as {@code i1}
- * and {@code Boolean.TRUE}/{@code FALSE} as a value; Strings are {@code java.lang.String} except that
- * {@code ""} is always {@link Empty#INSTANCE}.
+ * and {@code Boolean.TRUE}/{@code FALSE} as a value; a String is an {@link EStr} or an {@link ERope}
+ * (phase 5; a {@code java.lang.String} is still accepted, see {@link StrCheck}), and {@code ""} is
+ * always {@link Empty#INSTANCE}.
  */
 public final class Rt {
     private Rt() {}
@@ -294,45 +295,102 @@ public final class Rt {
 
     // --- String (Empty is "") ------------------------------------------------------------------------
 
-    /** Returns the Java text of a String value: {@code ""} for Empty. */
+    // Phase 5 (H8 step 4): an Elm String is Empty, an EStr or an ERope, nothing else. The fast paths
+    // test only those; a stray java.lang.String (a missed producer) fails loudly in an out-of-line
+    // slow path (StrCheck.stray: recorded first in the check mode, a Violation either way), and any
+    // other object as a ClassCastException.
+
+    /**
+     * Returns the Java text of a String value, for a JDK API (H7): {@code ""} for Empty; an
+     * {@link EStr} copied once, an {@link ERope} flattened (cached) then copied. Anything else fails
+     * ({@link StrCheck#stray}).
+     */
     public static String str(Object v) {
-        return v == Empty.INSTANCE ? "" : (String) v;
+        if (v instanceof EStr e) {
+            return e.toString();
+        }
+        return strSlow(v);
     }
 
-    /** Returns the String value of {@code s}: Empty for {@code ""} (D4: no zero-length String exists). */
+    private static String strSlow(Object v) {
+        if (v == Empty.INSTANCE) {
+            return "";
+        }
+        if (v instanceof ERope r) {
+            return EStrs.flat(r).toString();
+        }
+        throw StrCheck.stray(v);
+    }
+
+    /**
+     * Whether {@code v} is a String object, i.e. a non-empty Elm String: an {@link EStr} or an
+     * {@link ERope}. False for {@link Empty#INSTANCE} (also unit, [] and Nothing), which callers
+     * that mean {@code ""} test themselves, and for every other value; a stray
+     * {@code java.lang.String} fails ({@link StrCheck#stray}).
+     */
+    public static boolean isStr(Object v) {
+        if (v instanceof EStr || v instanceof ERope) {
+            return true;
+        }
+        return notStr(v);
+    }
+
+    private static boolean notStr(Object v) {
+        if (v instanceof String) {
+            throw StrCheck.stray(v);
+        }
+        return false;
+    }
+
+    /**
+     * Returns the String value of {@code s} ({@link EStrs#fromJava}): Empty for {@code ""} (D4: no
+     * zero-length String exists), else an {@link EStr}, byte form when all ASCII.
+     */
     public static Object fromJavaString(String s) {
-        return s.isEmpty() ? Empty.INSTANCE : s;
+        return EStrs.fromJava(s);
     }
 
-    /** {@code eco.string.append} ({@code eco_string_append}, UtilsExports.cpp:179). */
+    /** {@code eco.string.append} ({@code eco_string_append}, UtilsExports.cpp:179): {@link EStrs#append}. */
     public static Object stringAppend(Object a, Object b) {
-        if (a == Empty.INSTANCE) {
-            return b;
-        }
-        if (b == Empty.INSTANCE) {
-            return a;
-        }
-        return ((String) a).concat((String) b);
+        return EStrs.append(StrCheck.v(a), StrCheck.v(b));
+    }
+
+    /**
+     * {@code s} itself, an Elm String value (Empty, EStr or ERope), checked in the check mode
+     * ({@link StrCheck#v}; the test folds away when the mode is off). Kernels call it at entry, so
+     * a stray {@code java.lang.String} is reported where it arrives; it then fails in the first
+     * {@link EStrs} operation (a ClassCastException).
+     */
+    public static Object estr(Object s) {
+        return StrCheck.v(s);
     }
 
     /** {@code eco.string.length}: the length in UTF-16 units. */
     public static long stringLength(Object s) {
-        return s == Empty.INSTANCE ? 0 : ((String) s).length();
+        return EStrs.length(StrCheck.v(s));
     }
 
-    /** {@code eco.string.eq}: 1 when equal by UTF-16 units; Empty equals itself. */
+    /** {@code eco.string.eq}: 1 when equal by UTF-16 units ({@link EStrs#equal}); Empty equals itself. */
     public static int stringEq(Object a, Object b) {
-        return str(a).equals(str(b)) ? 1 : 0;
+        return EStrs.equal(StrCheck.v(a), StrCheck.v(b)) ? 1 : 0;
     }
 
-    /** {@code eco.string.from_int} ({@code elm_string_from_int}): decimal. */
+    /** {@code eco.string.from_int} ({@code elm_string_from_int}): decimal, in the byte form. */
     public static Object stringFromInt(long v) {
-        return Long.toString(v);
+        if (v >= 0 && v < 10) {
+            return EStrs.fromUnit('0' + (int) v);
+        }
+        byte[] b = Long.toString(v).getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        return EStrs.ownAscii(b, 0, b.length);
     }
 
-    /** {@code eco.string.from_float} ({@code elm_string_from_double}): JavaScript formatting ({@link JsNumber}). */
+    /**
+     * {@code eco.string.from_float} ({@code elm_string_from_double}): JavaScript formatting
+     * ({@link JsNumber}), always ASCII, in the byte form.
+     */
     public static Object stringFromFloat(double v) {
-        return JsNumber.toString(v);
+        byte[] b = JsNumber.toString(v).getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        return EStrs.ownAscii(b, 0, b.length);
     }
 
     /**
@@ -340,12 +398,20 @@ public final class Rt {
      * (StringOps.hpp:2173-2178); Empty is below every non-empty String.
      */
     public static long stringCmp3(Object a, Object b) {
-        return str(a).compareTo(str(b));
+        return stringCompare(a, b);
     }
 
     /** {@code eco.string.cmp_order}: the Order of two Strings ({@code eco_string_cmp_order}). */
     public static Object stringCmpOrder(Object a, Object b) {
-        return orderFromSign(str(a).compareTo(str(b)));
+        return orderFromSign(stringCompare(a, b));
+    }
+
+    /**
+     * The unclamped sign of comparing two String values by unsigned UTF-16 units, first difference
+     * wins, a proper prefix first, Empty first ({@link EStrs#compare}, StringOps.hpp:2179-2230).
+     */
+    public static int stringCompare(Object a, Object b) {
+        return EStrs.compare(StrCheck.v(a), StrCheck.v(b));
     }
 
     // --- List ------------------------------------------------------------------------------------------
@@ -380,7 +446,8 @@ public final class Rt {
      */
     public static Error crash(Object msg) {
         StringBuilder sb = new StringBuilder("Elm runtime error: ");
-        if (msg instanceof String s) {
+        if (isStr(msg)) {
+            String s = str(msg);
             for (int i = 0; i < s.length(); i++) {
                 char c = s.charAt(i);
                 sb.append(c < 128 ? c : '?');

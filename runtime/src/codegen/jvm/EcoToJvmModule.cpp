@@ -10,6 +10,7 @@
 
 #include "mlir/IR/BuiltinAttributes.h"
 
+#include <algorithm>
 #include <set>
 
 namespace eco::jvm {
@@ -34,13 +35,15 @@ bool knownFuncAttr(llvm::StringRef n) {
 }
 
 // Converts every program class with the partition in `syms`. Returns false on an error.
-bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, ModuleBuilder &builder,
-                    std::vector<std::string> &errors) {
+bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, const ConvertOptions &opts,
+                    ModuleBuilder &builder, std::vector<std::string> &errors) {
     bool ok = true;
     for (const std::string &cls : syms.classes) {
         std::unique_ptr<ClassBuilder> cw_owner = builder.newClass(cls);
         ClassBuilder &cw = *cw_owner;
         cw.setSourceFile("eco-program");
+        ClassLiterals lits;
+        lits.cls = cls;
         auto it = syms.members.find(cls);
         for (size_t idx : it->second) {
             const FuncSym &f = syms.funcs[idx];
@@ -50,12 +53,16 @@ bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, Mo
                     ok = false;
                 }
             }
-            FunctionConverter fc(syms, plan, cw, f);
+            FunctionConverter fc(syms, plan, cw, f, lits);
             if (std::string e = fc.run(); !e.empty()) {
                 errors.push_back(e);
                 ok = false;
                 continue;
             }
+        }
+        if (std::string e = emitClassLiterals(cw, lits, opts.literal_split_bytes); !e.empty()) {
+            errors.push_back(e);
+            ok = false;
         }
         if (Status s = cw.finish(); !s) {
             errors.push_back("class " + cls + ": " + s.error().message);
@@ -114,7 +121,7 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
             errors.insert(errors.end(), errs.begin(), errs.end());
             return false;
         }
-        if (!convertClasses(syms, plan, builder, errs)) {
+        if (!convertClasses(syms, plan, opts, builder, errs)) {
             errors.insert(errors.end(), errs.begin(), errs.end());
             return false;
         }
@@ -128,9 +135,18 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
 
     // Shape classes (shapes.md §5): one per narrow record/constructor layout of the module, in key
     // order.
+    // A layout built with hash_slot also gets its hash-slotted subclass <Layout>$H, and its own
+    // class (when the program makes it) is then not final.
     std::vector<std::string> shape_keys = shapes::collectLayoutKeys(module);
+    std::vector<std::string> slotted = shapes::collectSlottedLayouts(module);
     for (const std::string &key : shape_keys) {
-        if (std::string e = shapes::emitShapeClass(builder, key); !e.empty()) {
+        bool open = key[0] == 'C' && std::binary_search(slotted.begin(), slotted.end(), key.substr(2));
+        if (std::string e = shapes::emitShapeClass(builder, key, open); !e.empty()) {
+            errors.push_back(e);
+        }
+    }
+    for (const std::string &letters : slotted) {
+        if (std::string e = shapes::emitSlottedClass(builder, letters); !e.empty()) {
             errors.push_back(e);
         }
     }

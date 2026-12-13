@@ -9,6 +9,7 @@ import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.Shapes;
+import eco.runtime.StrCheck;
 
 /**
  * The elm/json kernel ({@code Elm_Kernel_Json_*}), a port of elm-kernel-cpp/src/json/JsonExports.cpp:2461-2852.
@@ -170,7 +171,8 @@ public final class Json {
 
     /** {@code Json.Encode.encode}: {@code JSON.stringify(value, null, indent)}, indent clamped to 0..10. */
     public static Object encode(long indent, Object value) {
-        return JsonWriter.write(value, indent);
+        return JsonWriter.writeValue(value, indent);
+
     }
 
     /**
@@ -189,7 +191,8 @@ public final class Json {
                 JsonBuild.finishArray(c);
             case Custom c when c.tag() == JsonValue.K_ENC_OBJECT_CELL || c.tag() == JsonValue.K_ENC_OBJECT_END ->
                 JsonBuild.finishObject(c);
-            case null, default -> value;
+            case null, default -> StrCheck.v(value);
+
         };
     }
 

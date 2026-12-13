@@ -1,5 +1,9 @@
 package eco.kernel.elm.json;
 
+import eco.runtime.EStr;
+import eco.runtime.EStrBuilder;
+import eco.runtime.EStrs;
+import eco.runtime.Empty;
 import eco.runtime.JsNumber;
 import eco.runtime.Rt;
 import java.util.ArrayList;
@@ -39,43 +43,49 @@ public final class JsonWriter {
         }
     }
 
-    /** {@code JsonWrite::write}: the text of {@code value} with {@code indent} (clamped to 0..10). */
-    public static String write(Object value, long indent) {
+    /**
+     * {@code JsonWrite::write}: the text of {@code value} with {@code indent} (clamped to 0..10), as an
+     * Elm String built in an {@link EStrBuilder} (byte form when all ASCII; phase 5, H7).
+     */
+    public static Object writeValue(Object value, long indent) {
         int ind = (int) Math.max(0, Math.min(10, indent));
-        StringBuilder out = new StringBuilder();
+        EStrBuilder out = new EStrBuilder(64);
         ArrayList<Frame> stack = new ArrayList<>();
         Object cur = value;
         while (true) {
             switch (JsonValue.classify(cur)) {
-                case NULL, BUILDER, OTHER -> out.append("null");
+                case NULL, BUILDER, OTHER -> out.appendJava("null");
                 case VIEW -> {
-                    // A Json.Auto view, written through the mapping (JsonWrite.cpp:269-273).
+                    // A Json.Auto view, written through the mapping (JsonWrite.cpp:269-273), whose
+                    // writer produces Java text (JsonValue.AutoSupport).
                     JsonValue.AutoSupport auto = JsonValue.autoSupport();
                     if (auto != null) {
-                        auto.writeView(cur, ind, stack.size(), out);
+                        StringBuilder sb = new StringBuilder();
+                        auto.writeView(cur, ind, stack.size(), sb);
+                        out.appendJava(sb);
                     } else {
-                        out.append("null");
+                        out.appendJava("null");
                     }
                 }
-                case BOOL -> out.append(cur == Boolean.TRUE ? "true" : "false");
-                case INT -> out.append(JsonValue.intOf(cur));
+                case BOOL -> out.appendJava(cur == Boolean.TRUE ? "true" : "false");
+                case INT -> out.appendJava(Long.toString(JsonValue.intOf(cur)));
                 case FLOAT -> writeFloat(JsonValue.floatOf(cur), out);
-                case STRING -> writeString(Rt.str(cur), out);
+                case STRING -> writeString(cur, out);
                 case ARRAY -> {
                     Object[] e = JsonValue.elements(cur);
                     if (e.length == 0) {
-                        out.append("[]");
+                        out.appendJava("[]");
                     } else {
-                        out.append('[');
+                        out.appendUnit('[');
                         stack.add(new Frame(null, e));
                     }
                 }
                 case OBJECT -> {
                     Object[] v = JsonValue.values(cur);
                     if (v.length == 0) {
-                        out.append("{}");
+                        out.appendJava("{}");
                     } else {
-                        out.append('{');
+                        out.appendUnit('{');
                         stack.add(new Frame(JsonValue.keys(cur), v));
                     }
                 }
@@ -83,7 +93,7 @@ public final class JsonWriter {
             // The next value to write, closing every container that is complete.
             while (true) {
                 if (stack.isEmpty()) {
-                    return out.toString();
+                    return out.build();
                 }
                 Frame f = stack.get(stack.size() - 1);
                 if (f.i == f.values.length) {
@@ -92,18 +102,22 @@ public final class JsonWriter {
                     if (ind > 0) {
                         newline(out, ind, stack.size());
                     }
-                    out.append(obj ? '}' : ']');
+                    out.appendUnit(obj ? '}' : ']');
                     continue;
                 }
                 if (f.i > 0) {
-                    out.append(',');
+                    out.appendUnit(',');
                 }
                 if (ind > 0) {
                     newline(out, ind, stack.size());
                 }
                 if (f.keys != null) {
-                    writeString(Rt.str(f.keys[f.i]), out);
-                    out.append(ind > 0 ? ": " : ":");
+                    writeString(f.keys[f.i], out);
+                    if (ind > 0) {
+                        out.appendUnit(':').appendUnit(' ');
+                    } else {
+                        out.appendUnit(':');
+                    }
                 }
                 cur = f.values[f.i];
                 f.i++;
@@ -112,21 +126,97 @@ public final class JsonWriter {
         }
     }
 
-    private static void newline(StringBuilder out, int indent, int depth) {
-        out.append('\n');
-        out.repeat(' ', indent * depth);
+    /** {@link #writeValue} as Java text (for tests and Java callers). */
+    public static String write(Object value, long indent) {
+        return EStrs.toJava(writeValue(value, indent));
+    }
+
+    private static void newline(EStrBuilder out, int indent, int depth) {
+        out.appendUnit('\n');
+        for (int k = indent * depth; k > 0; k--) {
+            out.appendUnit(' ');
+        }
     }
 
     /** {@code writeFloat}: a finite Float as JavaScript prints it, a non-finite one as {@code null}. */
-    static void writeFloat(double d, StringBuilder out) {
+    static void writeFloat(double d, EStrBuilder out) {
         if (Double.isNaN(d) || Double.isInfinite(d)) {
-            out.append("null");
+            out.appendJava("null");
             return;
         }
-        out.append(JsNumber.toString(d));
+        out.appendJava(JsNumber.toString(d));
     }
 
-    /** {@code writeString}: the quoted, escaped JSON string of {@code s} (the {@code Escaper}). */
+    /**
+     * {@code writeString} (the {@code Escaper}, JsonWrite.cpp:28-110) of the Elm String {@code str}
+     * (Empty, {@link EStr}, {@link eco.runtime.ERope}, or a Java literal), read run by run: the
+     * stretches that need no escape are copied whole.
+     */
+    public static void writeString(Object str, EStrBuilder out) {
+        out.appendUnit('"');
+        Object s = Rt.estr(str);
+        if (s instanceof EStr e) {
+            writeRun(e, out);
+        } else if (s != Empty.INSTANCE) {
+            writeRun(EStrs.flat(s), out);
+        }
+        out.appendUnit('"');
+    }
+
+    private static void writeRun(EStr e, EStrBuilder out) {
+        int n = e.length();
+        int from = 0;
+        int i = 0;
+        while (i < n) {
+            int u = e.unitAt(i);
+            if (u >= 0x20 && u != '"' && u != '\\' && (u < 0xD800 || u > 0xDFFF)) {
+                i++;
+                continue;
+            }
+            if (u >= 0xD800 && u <= 0xDBFF && i + 1 < n) {
+                int v = e.unitAt(i + 1);
+                if (v >= 0xDC00 && v <= 0xDFFF) {
+                    i += 2; // a valid pair is written as it is
+                    continue;
+                }
+            }
+            if (i > from) {
+                out.append(e, from, i);
+            }
+            escape(u, out);
+            i++;
+            from = i;
+        }
+        if (n > from) {
+            out.append(e, from, n);
+        }
+    }
+
+    /** The escape of the unit {@code u}: a two-character escape, or a six-character one. */
+    private static void escape(int u, EStrBuilder out) {
+        switch (u) {
+            case '"' -> out.appendUnit('\\').appendUnit('"');
+            case '\\' -> out.appendUnit('\\').appendUnit('\\');
+            case '\b' -> out.appendUnit('\\').appendUnit('b');
+            case '\f' -> out.appendUnit('\\').appendUnit('f');
+            case '\n' -> out.appendUnit('\\').appendUnit('n');
+            case '\r' -> out.appendUnit('\\').appendUnit('r');
+            case '\t' -> out.appendUnit('\\').appendUnit('t');
+            default -> escapeUnit(u, out); // another control unit, or a lone surrogate
+        }
+    }
+
+    private static void escapeUnit(int u, EStrBuilder out) {
+        out.appendUnit('\\').appendUnit('u');
+        for (int sh = 12; sh >= 0; sh -= 4) {
+            out.appendUnit(HEX[(u >> sh) & 0xF]);
+        }
+    }
+
+    /**
+     * {@code writeString} into Java text, for Json.Auto's view writer ({@code JsonMapping.writeView},
+     * whose output is the {@link JsonValue.AutoSupport} {@code StringBuilder}).
+     */
     public static void writeString(String s, StringBuilder out) {
         out.append('"');
         int n = s.length();
@@ -143,7 +233,7 @@ public final class JsonWriter {
                     case '\t' -> out.append("\\t");
                     default -> {
                         if (u < 0x20) {
-                            escapeUnit(u, out);
+                            escapeUnitJava(u, out);
                         } else {
                             out.append(u);
                         }
@@ -154,10 +244,10 @@ public final class JsonWriter {
                     out.append(u).append(s.charAt(i + 1));
                     i++;
                 } else {
-                    escapeUnit(u, out);
+                    escapeUnitJava(u, out);
                 }
             } else if (Character.isLowSurrogate(u)) {
-                escapeUnit(u, out);
+                escapeUnitJava(u, out);
             } else {
                 out.append(u);
             }
@@ -165,7 +255,7 @@ public final class JsonWriter {
         out.append('"');
     }
 
-    private static void escapeUnit(int u, StringBuilder out) {
+    private static void escapeUnitJava(int u, StringBuilder out) {
         out.append("\\u");
         for (int sh = 12; sh >= 0; sh -= 4) {
             out.append(HEX[(u >> sh) & 0xF]);

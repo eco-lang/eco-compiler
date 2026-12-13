@@ -40,6 +40,12 @@
 //   --classpath-prepend DIR  put DIR (classes or a jar) before the runtime jar (repeatable), to
 //                      test scratch kernel classes without touching the shared jar
 //   --java-opt OPT     an extra JVM option before the main class (repeatable; after the runner's own).
+//   --strings-check[=log]  run every program with -Deco.strings.check=true (or =log) and a per-test
+//                     record file (eco.runtime.StrCheck; plans/jvm-phase5-02-string-flip.md): a
+//                     java.lang.String used as an Elm value whose text is not a literal of the program's
+//                     classes fails the test, class `strings`; literal records are counted. The summary
+//                     and <report>.strings.tsv list the sites. =true stops a program at the first record
+//                     (a literal too, until eco-jvmc emits literal fields); =log records and goes on.
 //                      A collector option (-XX:+Use...GC) replaces the runner's default -XX:+UseSerialGC
 //   --no-kernel-twins  lower without the kernel twin table (design_docs/jvm-backend/kernel-twins.md),
 //                      for A/B. By default the table is the runtime jar's META-INF/eco/kernel-twins.tsv,
@@ -140,6 +146,7 @@ const D = require('./jvm-e2e/directives');
 const C = require('./jvm-e2e/classify');
 const L = require('./jvm-e2e/locks');
 const B = require('./jvm-e2e/boxes');
+const S = require('./jvm-e2e/strings');
 
 // Whether `-- BOXES:` is enforced without --enforce-boxes / --no-enforce-boxes: on since phase 4
 // sub-plan 09 (the bound counts the boxes outside the run-time allow-list).
@@ -183,6 +190,7 @@ function parseArgs(argv) {
         kernelTwins: true,
         boxStacks: 0,
         javaOpts: [],
+        stringsCheck: null,
         nativeAccess: true,
         cpPrepend: [],
         hosts: true,
@@ -238,6 +246,12 @@ function parseArgs(argv) {
             case '--runtime-jar': opts.runtimeJar = path.resolve(val()); break;
             case '--classpath-prepend': opts.cpPrepend.push(path.resolve(val())); break;
             case '--java-opt': opts.javaOpts.push(val()); break;
+            case '--strings-check': {
+                const m = eq > 0 ? a.slice(eq + 1) : 'true';
+                if (!['true', 'throw', 'log'].includes(m)) throw new Error('--strings-check takes =log (or =true), got ' + m);
+                opts.stringsCheck = m === 'throw' ? 'true' : m;
+                break;
+            }
             case '--no-native-access': opts.nativeAccess = false; break;
             case '--no-kernel-twins': opts.kernelTwins = false; break;
             case '--box-stacks': opts.boxStacks = parseInt(val(), 10); break;
@@ -837,7 +851,11 @@ async function runTest(opts, t, results, ctx) {
             agent.push(...B.agentOpts(opts.boxAgent, censusFile, { forbid: opts.boxForbid, allow: opts.boxAllow,
                 stacks: hasBoxes ? 1 : opts.boxStacks }));
         }
-        const javaArgv = [opts.java, ...agent, '-Xverify:all', ...nativeAccessOpts(opts), ...gcOpts(opts), ...ctx.hostOpts, ...opts.javaOpts, ...flagOpts, '-cp', cp, 'eco.program.Main'];
+        // --strings-check: the check mode and its record file (jvm-e2e/strings.js).
+        const scFile = opts.stringsCheck ? path.join(logDir, 'strings-check.log') : null;
+        if (scFile) rmQuiet(scFile);
+        const scOpts = scFile ? ['-Deco.strings.check=' + opts.stringsCheck, '-Deco.strings.check.file=' + scFile] : [];
+        const javaArgv = [opts.java, ...agent, '-Xverify:all', ...nativeAccessOpts(opts), ...gcOpts(opts), ...ctx.hostOpts, ...opts.javaOpts, ...scOpts, ...flagOpts, '-cp', cp, 'eco.program.Main'];
         const argv = t.d.fsize === null ? javaArgv : [findPrlimit(), '--fsize=' + t.d.fsize + ':' + t.d.fsize, ...javaArgv];
         const workDir = path.join(opts.runDir, 'work', t.suite, t.name);
         rmQuiet(workDir);
@@ -858,8 +876,10 @@ async function runTest(opts, t, results, ctx) {
         // test otherwise passed; enforced with --enforce-boxes, else recorded for the summary.
         const census = useAgent ? B.readCensus(censusFile) : null;
         const boxes = useAgent ? { census, file: censusFile, verdict: null } : null;
+        const strings = scFile ? S.check(scFile, jar) : null;
         const finish = (res) => {
             if (boxes) res.boxes = boxes;
+            if (strings) res.strings = strings;
             if (useAgent && hasBoxes && res.status === 'PASS' && !r.timedOut && !r.signal) {
                 boxes.verdict = B.verdict(t.d.boxes, t.d.xfailBoxes, census, censusFile);
                 if (opts.enforceBoxes) {
@@ -876,6 +896,13 @@ async function runTest(opts, t, results, ctx) {
         // forbid mode: a forbidden box ends the program; that is the failure, whatever else broke.
         const forbidden = opts.boxForbid ? B.forbiddenLine(r.output) : null;
         if (forbidden) return done(finish(fail('run', 'box-forbidden', 'forbidden box: ' + forbidden, outTail)));
+        // String check: a missed producer fails the test, whatever its output.
+        if (strings && strings.produced.length) {
+            const p0 = strings.produced[0];
+            return done(finish(fail('run', 'strings', strings.produced.length + ' java.lang.String value(s) not from a literal, first ' +
+                p0.raw.slice(0, 80) + ' at ' + S.site(p0.frames),
+                strings.produced.map((p) => p.raw + '\t' + p.frames).join('\n') + '\n\n' + outTail)));
+        }
 
         // match
         const runBad = C.classifyRun(r, expectedExit, false);
@@ -1172,6 +1199,11 @@ async function main() {
     if (bs) {
         console.log(bs.text);
         writeAtomic(opts.report.replace(/\.tsv$/, '') + '.boxes.tsv', bs.tsv, 'utf8');
+    }
+    if (opts.stringsCheck) {
+        const ss = S.summary(opts.stringsCheck, tests, results);
+        console.log(ss.text);
+        writeAtomic(opts.report.replace(/\.tsv$/, '') + '.strings.tsv', ss.tsv, 'utf8');
     }
     if (opts.boxCensus) console.log(B.tierCensus(tests, results, opts.boxCensusOut, (f, x) => writeAtomic(f, x, 'utf8')).text);
     const R = require('./jvm-e2e/report');

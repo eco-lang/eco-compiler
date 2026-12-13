@@ -129,7 +129,8 @@ passes `test`, and the variable holding it.
 A constructor, cons or nil test compares the value's `eco.get_tag` with the
 constructor's `ctorTagInt`, with 1 for cons, or with `CtorTag.constantTag` for
 nil. An Int or Char test compares the unboxed value with the literal. A String
-test uses `eco.value.eq` when `ecoConfig.valueEq` is on and otherwise calls
+test uses `eco.value.eq` (with the String type's `type_id` under
+`valueEqTypes`) when `ecoConfig.valueEq` is on and otherwise calls
 `Elm_Kernel_Utils_equal` and unboxes its result. A Bool test is the value
 itself, or its negation.
 
@@ -381,8 +382,11 @@ generateMonoTestRest ctx1 pathOps valVar test =
                         let
                             ( ctx5, veqOp ) =
                                 Ops.ecoBinaryOp ctx4 "eco.value.eq" eqVar ( valVar, Types.ecoValue ) ( strVar, Types.ecoValue ) I1
+
+                            ( ctx5b, veqOps ) =
+                                Intrinsics.withValueEqType Mono.MString ctx5 [ veqOp ]
                         in
-                        ( [ veqOp ], eqVar, ctx5 )
+                        ( veqOps, eqVar, ctx5b )
 
                     else
                         let

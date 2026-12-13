@@ -5,6 +5,7 @@ import eco.kernel.io.Signals;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Manager;
 import eco.kernel.platform.Router;
+import eco.kernel.io.stream.Utf8Text;
 import eco.kernel.platform.Task;
 import eco.kernel.platform.Tasks;
 import eco.runtime.Closure;
@@ -91,10 +92,11 @@ public final class Terminal {
 
     /** {@code Eco_Kernel_Terminal_setTitle title : Task Never ()}: writes OSC 2 to stdout when it is a terminal. */
     public static Object setTitle(Object title) {
-        String t = Rt.str(title);
+        // toStdString's bytes (a lone surrogate as its 3-byte form), straight from the Elm String.
+        byte[] t = Utf8Text.encode(title);
         return Tasks.sync(() -> {
             if (isatty(1)) {
-                byte[] seq = titleSequence(t.getBytes(StandardCharsets.UTF_8));
+                byte[] seq = titleSequence(t);
                 java.lang.System.out.flush();
                 try {
                     FileOutputStream out = new FileOutputStream(FileDescriptor.out);

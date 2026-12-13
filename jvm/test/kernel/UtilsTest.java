@@ -23,7 +23,7 @@ public final class UtilsTest {
         t.same("equal lists", Boolean.TRUE, Utils.equal(ints(1, 2), ints(1, 2)));
         t.same("unequal lists", Boolean.FALSE, Utils.equal(ints(1, 2), ints(1, 3)));
         t.same("notEqual", Boolean.TRUE, Utils.notEqual(ints(1), ints(2)));
-        t.same("equal strings", Boolean.TRUE, Utils.equal("ab", new String("ab")));
+        t.same("equal strings", Boolean.TRUE, Utils.equal(s("ab"), s(new String("ab"))));
         t.same("Empty == Empty", Boolean.TRUE, Utils.equal(NIL, NIL));
         t.same("True /= False", Boolean.FALSE, Utils.equal(Boolean.TRUE, Boolean.FALSE));
         t.same("(nan,1) == (nan,1) built twice is False", Boolean.FALSE,
@@ -33,11 +33,11 @@ public final class UtilsTest {
 
         // compare / cmp3
         t.same("compare Int", Rt.LT, Utils.compare(i(1), i(2)));
-        t.same("compare String", Rt.GT, Utils.compare("b", "a"));
-        t.same("compare \"\" \"a\"", Rt.LT, Utils.compare(NIL, "a"));
+        t.same("compare String", Rt.GT, Utils.compare(s("b"), s("a")));
+        t.same("compare \"\" \"a\"", Rt.LT, Utils.compare(NIL, s("a")));
         t.same("compare list prefix", Rt.LT, Utils.compare(ints(1), ints(1, 0)));
         t.same("compare [] [1]", Rt.LT, Utils.compare(NIL, ints(1)));
-        t.same("compare tuples", Rt.GT, Utils.compare(Rt.tuple2(i(1), "b"), Rt.tuple2(i(1), "a")));
+        t.same("compare tuples", Rt.GT, Utils.compare(Rt.tuple2(i(1), s("b")), Rt.tuple2(i(1), s("a"))));
         t.same("compare NaN NaN is EQ", Rt.EQ, Utils.compare(f(nan), f(nan)));
         t.same("compare NaN 1 is GT", Rt.GT, Utils.compare(f(nan), f(1)));
         t.same("compare -0 0 is EQ", Rt.EQ, Utils.compare(f(-0.0), f(0.0)));
@@ -51,7 +51,7 @@ public final class UtilsTest {
         t.same("ge NaN NaN False", Boolean.FALSE, Utils.ge(f(nan), f(nan)));
         t.same("lt 1.0 2.0", Boolean.TRUE, Utils.lt(f(1), f(2)));
         t.same("le -0 0", Boolean.TRUE, Utils.le(f(-0.0), f(0.0)));
-        t.same("lt strings", Boolean.TRUE, Utils.lt("abc", "abd"));
+        t.same("lt strings", Boolean.TRUE, Utils.lt(s("abc"), s("abd")));
         t.same("gt lists", Boolean.TRUE, Utils.gt(ints(2), ints(1, 9)));
         t.same("ge equal", Boolean.TRUE, Utils.ge(i(3), i(3)));
         t.same("le Chars", Boolean.TRUE, Utils.le(c('a'), c('a')));
@@ -59,9 +59,9 @@ public final class UtilsTest {
                 Utils.lt(Rt.tuple2(f(nan), i(0)), Rt.tuple2(f(1), i(0))));
 
         // append
-        t.eq("append strings", "abcd", Utils.append("ab", "cd"));
-        t.eq("append \"\" s", "cd", Utils.append(NIL, "cd"));
-        t.eq("append s \"\"", "ab", Utils.append("ab", NIL));
+        t.eq("append strings", "abcd", Utils.append(s("ab"), s("cd")));
+        t.eq("append \"\" s", "cd", Utils.append(NIL, s("cd")));
+        t.eq("append s \"\"", "ab", Utils.append(s("ab"), NIL));
         t.same("append \"\" \"\"", NIL, Utils.append(NIL, NIL));
         Object tail = ints(3);
         Object joined = Utils.append(ints(1, 2), tail);

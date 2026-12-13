@@ -30,7 +30,7 @@ public final class StrCheck {
     /** Checks that {@code got} equals {@code want} ({@code Objects.equals}). */
     public void eq(String what, Object want, Object got) {
         checks++;
-        if (!Objects.equals(want, got)) {
+        if (!Objects.equals(text(want), text(got))) {
             failures++;
             System.out.println("FAIL " + what + "\n  want: " + show(want) + "\n  got:  " + show(got));
         }
@@ -44,6 +44,14 @@ public final class StrCheck {
             failures++;
             System.out.println("FAIL " + what + "\n  want: " + want + "\n  got:  " + s);
         }
+    }
+
+    /**
+     * An EStr/ERope String as its Java text, anything else as itself: checks and renderings see a
+     * String value the same in either representation (phase 5, sub-plan 02).
+     */
+    static Object text(Object o) {
+        return o instanceof eco.runtime.EStr || o instanceof eco.runtime.ERope ? eco.runtime.EStrs.toJava(o) : o;
     }
 
     /** Checks {@code cond}. */
@@ -65,10 +73,11 @@ public final class StrCheck {
 
     // --- Values ---------------------------------------------------------------------------------
 
-    /** The Elm String value of {@code s}: Empty for {@code ""}. */
+    /** The Elm String value of {@code s} ({@code EStrs.fromJava}): Empty for {@code ""}, else an EStr. */
     public static Object s(String s) {
-        return s.isEmpty() ? Empty.INSTANCE : s;
+        return eco.runtime.EStrs.fromJava(s);
     }
+
 
     /** The text of the code points {@code cps}, a surrogate value written as its own unit. */
     public static String codes(int... cps) {
@@ -103,7 +112,7 @@ public final class StrCheck {
 
     /** The UTF-16 units of {@code s} as hex, space separated ("" for Empty). */
     public static String units(Object v) {
-        String s = v == Empty.INSTANCE ? "" : (String) v;
+        String s = v == Empty.INSTANCE ? "" : (String) text(v);
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < s.length(); i++) {
             if (i > 0) {
@@ -120,7 +129,8 @@ public final class StrCheck {
      * {@code 'c'} or {@code U+XXXX}, lists in brackets, {@code Just x}, tuples. A zero-length
      * {@code java.lang.String} renders as {@code BAD""} so a D4 violation shows.
      */
-    public static String show(Object v) {
+    public static String show(Object o) {
+        Object v = text(o);
         if (v == Empty.INSTANCE) {
             return "<empty>";
         }

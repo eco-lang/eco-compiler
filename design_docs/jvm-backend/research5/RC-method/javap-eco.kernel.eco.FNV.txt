@@ -1,0 +1,206 @@
+Compiled from "FNV.java"
+public final class eco.kernel.eco.FNV {
+  private eco.kernel.eco.FNV();
+    Code:
+         0: aload_0
+         1: invokespecial #1                  // Method java/lang/Object."<init>":()V
+         4: return
+
+  static boolean seqDictEqual(java.lang.Object, java.lang.Object);
+    Code:
+         0: aload_0
+         1: checkcast     #7                  // class eco/runtime/Custom
+         4: invokestatic  #9                  // Method eco/kernel/eco/ValueHash.seqDictEntryNodes:(Leco/runtime/Custom;)Ljava/util/List;
+         7: astore_2
+         8: aload_1
+         9: checkcast     #7                  // class eco/runtime/Custom
+        12: invokestatic  #9                  // Method eco/kernel/eco/ValueHash.seqDictEntryNodes:(Leco/runtime/Custom;)Ljava/util/List;
+        15: astore_3
+        16: aload_2
+        17: invokeinterface #15,  1           // InterfaceMethod java/util/List.size:()I
+        22: aload_3
+        23: invokeinterface #15,  1           // InterfaceMethod java/util/List.size:()I
+        28: if_icmpeq     33
+        31: iconst_0
+        32: ireturn
+        33: iconst_0
+        34: istore        4
+        36: iload         4
+        38: aload_2
+        39: invokeinterface #15,  1           // InterfaceMethod java/util/List.size:()I
+        44: if_icmpge     115
+        47: aload_2
+        48: iload         4
+        50: invokeinterface #21,  2           // InterfaceMethod java/util/List.get:(I)Ljava/lang/Object;
+        55: checkcast     #25                 // class eco/runtime/Shape
+        58: iconst_2
+        59: aload_3
+        60: iload         4
+        62: invokeinterface #21,  2           // InterfaceMethod java/util/List.get:(I)Ljava/lang/Object;
+        67: checkcast     #25                 // class eco/runtime/Shape
+        70: iconst_2
+        71: invokestatic  #27                 // Method eco/runtime/Structural.equalSlots:(Leco/runtime/Shape;ILeco/runtime/Shape;I)Z
+        74: ifeq          107
+        77: aload_2
+        78: iload         4
+        80: invokeinterface #21,  2           // InterfaceMethod java/util/List.get:(I)Ljava/lang/Object;
+        85: checkcast     #25                 // class eco/runtime/Shape
+        88: iconst_3
+        89: aload_3
+        90: iload         4
+        92: invokeinterface #21,  2           // InterfaceMethod java/util/List.get:(I)Ljava/lang/Object;
+        97: checkcast     #25                 // class eco/runtime/Shape
+       100: iconst_3
+       101: invokestatic  #27                 // Method eco/runtime/Structural.equalSlots:(Leco/runtime/Shape;ILeco/runtime/Shape;I)Z
+       104: ifne          109
+       107: iconst_0
+       108: ireturn
+       109: iinc          4, 1
+       112: goto          36
+       115: iconst_1
+       116: ireturn
+
+  public static long hash(java.lang.Object);
+    Code:
+         0: aload_0
+         1: invokestatic  #33                 // Method eco/kernel/eco/ValueHash.hash:(Ljava/lang/Object;)J
+         4: lreturn
+
+  public static long hash$J_J(long);
+    Code:
+         0: lload_0
+         1: invokestatic  #37                 // Method eco/kernel/eco/ValueHash.hashInt:(J)J
+         4: lreturn
+
+  public static long hash$D_J(double);
+    Code:
+         0: dload_0
+         1: invokestatic  #41                 // Method eco/kernel/eco/ValueHash.hashFloat:(D)J
+         4: lreturn
+
+  public static long hash$C_J(int);
+    Code:
+         0: iload_0
+         1: invokestatic  #45                 // Method eco/kernel/eco/ValueHash.hashChar:(I)J
+         4: lreturn
+
+  public static java.lang.Object hashed(java.lang.Object);
+    Code:
+         0: new           #49                 // class eco/kernel/eco/Hashed
+         3: dup
+         4: aload_0
+         5: invokestatic  #33                 // Method eco/kernel/eco/ValueHash.hash:(Ljava/lang/Object;)J
+         8: l2i
+         9: aload_0
+        10: invokespecial #51                 // Method eco/kernel/eco/Hashed."<init>":(ILjava/lang/Object;)V
+        13: areturn
+
+  public static java.lang.Object hashed_Int(long);
+    Code:
+         0: new           #49                 // class eco/kernel/eco/Hashed
+         3: dup
+         4: lload_0
+         5: invokestatic  #37                 // Method eco/kernel/eco/ValueHash.hashInt:(J)J
+         8: l2i
+         9: iconst_1
+        10: lload_0
+        11: invokespecial #56                 // Method eco/kernel/eco/Hashed."<init>":(IIJ)V
+        14: areturn
+
+  public static java.lang.Object hashed_Float(double);
+    Code:
+         0: new           #49                 // class eco/kernel/eco/Hashed
+         3: dup
+         4: dload_0
+         5: invokestatic  #41                 // Method eco/kernel/eco/ValueHash.hashFloat:(D)J
+         8: l2i
+         9: iconst_2
+        10: dload_0
+        11: invokestatic  #59                 // Method java/lang/Double.doubleToRawLongBits:(D)J
+        14: invokespecial #56                 // Method eco/kernel/eco/Hashed."<init>":(IIJ)V
+        17: areturn
+
+  public static java.lang.Object hashed_Char(int);
+    Code:
+         0: new           #49                 // class eco/kernel/eco/Hashed
+         3: dup
+         4: iload_0
+         5: invokestatic  #45                 // Method eco/kernel/eco/ValueHash.hashChar:(I)J
+         8: l2i
+         9: iconst_3
+        10: iload_0
+        11: i2l
+        12: invokespecial #56                 // Method eco/kernel/eco/Hashed."<init>":(IIJ)V
+        15: areturn
+
+  public static java.lang.Object value(java.lang.Object);
+    Code:
+         0: aload_0
+         1: checkcast     #49                 // class eco/kernel/eco/Hashed
+         4: invokevirtual #64                 // Method eco/kernel/eco/Hashed.value:()Ljava/lang/Object;
+         7: areturn
+
+  public static long value$O_J(java.lang.Object);
+    Code:
+         0: aload_0
+         1: checkcast     #49                 // class eco/kernel/eco/Hashed
+         4: astore_1
+         5: aload_1
+         6: getfield      #68                 // Field eco/kernel/eco/Hashed.kind:I
+         9: iconst_1
+        10: if_icmpne     20
+        13: aload_1
+        14: getfield      #72                 // Field eco/kernel/eco/Hashed.bits:J
+        17: goto          30
+        20: aload_1
+        21: invokevirtual #64                 // Method eco/kernel/eco/Hashed.value:()Ljava/lang/Object;
+        24: checkcast     #76                 // class java/lang/Long
+        27: invokevirtual #78                 // Method java/lang/Long.longValue:()J
+        30: lreturn
+
+  public static double value$O_D(java.lang.Object);
+    Code:
+         0: aload_0
+         1: checkcast     #49                 // class eco/kernel/eco/Hashed
+         4: astore_1
+         5: aload_1
+         6: getfield      #68                 // Field eco/kernel/eco/Hashed.kind:I
+         9: iconst_2
+        10: if_icmpne     23
+        13: aload_1
+        14: getfield      #72                 // Field eco/kernel/eco/Hashed.bits:J
+        17: invokestatic  #82                 // Method java/lang/Double.longBitsToDouble:(J)D
+        20: goto          33
+        23: aload_1
+        24: invokevirtual #64                 // Method eco/kernel/eco/Hashed.value:()Ljava/lang/Object;
+        27: checkcast     #60                 // class java/lang/Double
+        30: invokevirtual #86                 // Method java/lang/Double.doubleValue:()D
+        33: dreturn
+
+  public static int value$O_C(java.lang.Object);
+    Code:
+         0: aload_0
+         1: checkcast     #49                 // class eco/kernel/eco/Hashed
+         4: astore_1
+         5: aload_1
+         6: getfield      #68                 // Field eco/kernel/eco/Hashed.kind:I
+         9: iconst_3
+        10: if_icmpne     21
+        13: aload_1
+        14: getfield      #72                 // Field eco/kernel/eco/Hashed.bits:J
+        17: l2i
+        18: goto          31
+        21: aload_1
+        22: invokevirtual #64                 // Method eco/kernel/eco/Hashed.value:()Ljava/lang/Object;
+        25: checkcast     #90                 // class eco/runtime/ElmChar
+        28: getfield      #92                 // Field eco/runtime/ElmChar.code:I
+        31: ireturn
+
+  static {};
+    Code:
+         0: ldc           #95                 // int 65531
+         2: ldc           #95                 // int 65531
+         4: invokedynamic #96,  0             // InvokeDynamic #0:test:()Ljava/util/function/BiPredicate;
+         9: invokestatic  #100                // Method eco/runtime/Structural.registerCustomEquality:(IILjava/util/function/BiPredicate;)V
+        12: return
+}

@@ -5,7 +5,7 @@ import eco.runtime.ElmChar;
 import eco.runtime.Custom;
 
 /** A constructor of slot kinds (Int, Int, Char): fixed class of layout C:JJC. */
-public final class CustomJ2C extends Custom {
+public class CustomJ2C extends Custom {
     /** Field 0, an Int. */
     public final long f0;
     /** Field 1, an Int. */

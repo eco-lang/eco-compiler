@@ -72,8 +72,9 @@ HTML_STUB = 'Elm_Kernel_VirtualDom_text'
 OUTPUT_CHECKS = ('CHECK', 'CHECK-NOT', 'CHECK-NEXT', 'CHECK-SAME', 'CHECK-DAG', 'CHECK-LABEL')
 NON_OUTPUT_CHECKS = ('CHECK-MLIR', 'CHECK-MLIR-NOT', 'BOXES', 'XFAIL-BOXES', 'TEXT-MLIR')
 
-VALUE_WORD_OPS = ['eco.tag_word', 'eco.untag', 'eco.word_tag', 'eco.is_word', 'eco.constant.spare',
-                  'eco.hashed.view', 'eco.hashed.value']
+# eco.hashed.view/value are no longer here: the profile keeps hashIntrinsic and hashedSpine on since
+# phase 5 (plans/jvm-phase5-05-compiler-switches.md, H16) and the JVM lowers them (HashOps, HashSlot).
+VALUE_WORD_OPS = ['eco.tag_word', 'eco.untag', 'eco.word_tag', 'eco.is_word', 'eco.constant.spare']
 
 
 # ---------------------------------------------------------------------------------------------
@@ -159,6 +160,9 @@ DEFAULT_MINUS = {
 PROFILE_FLIP = {
     'aggPromote': {'aggPromote': True},
     'spanIntrinsics': {'spanIntrinsics': True},
+    'hashIntrinsic': {'hashIntrinsic': False},
+    'arrayTemplates': {'arrayTemplates': False},
+    'stringTemplates': {'stringTemplates': False},
     'ctorInline': {'ctorInline': False},
     'valueEq': {'valueEq': False},
     'stringLengthOp': {'stringLengthOp': False},
@@ -779,8 +783,9 @@ def sample():
         oc = op_counts('default', *c)
         oc2 = op_counts('jvm', *c)
         sets[c] = {k for k, v in oc.items() if v} | {'jvm:' + k for k, v in oc2.items() if v}
-    target = set(VALUE_WORD_OPS) | {'<func with >1 result>', '<func attr eco.list_chunks>', 'eco.hash',
-                                    'eco.hash.mix', 'eco.hash.walk', 'eco.hash.finish', 'eco.list.map',
+    target = set(VALUE_WORD_OPS) | {'<func with >1 result>', '<func attr eco.list_chunks>', 'jvm:eco.hash',
+                                    'jvm:eco.hashed.view', 'jvm:eco.array.foldl', 'jvm:eco.array.map',
+                                    'eco.list.map',
                                     'eco.make.custom', 'eco.make.tuple2', 'eco.make.tuple3',
                                     'jvm:eco.make.custom', 'jvm:eco.make.tuple2', 'jvm:eco.make.tuple3',
                                     'jvm:<!eco.tuple/record/custom/cons aggregate type>', 'jvm:eco.global',

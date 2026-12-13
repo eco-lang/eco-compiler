@@ -3,6 +3,7 @@ package kernel;
 import static eco.kernel.elm.Url.percentDecode;
 import static eco.kernel.elm.Url.percentEncode;
 
+import eco.runtime.Rt;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import kernel.support.KT;
@@ -31,25 +32,25 @@ public final class UrlTest {
     }
 
     private static void dec(String what, String want, String in) {
-        t.eq(what, want, maybe(percentDecode(in.isEmpty() ? Empty.INSTANCE : in)));
+        t.eq(what, want, maybe(percentDecode(KT.s(in))));
     }
 
     public static void main(String[] args) {
         // UrlPercentEncodeTest, UrlPercentEncodeReservedTest
-        t.shows("encode1", "\"hello%20world\"", percentEncode("hello world"));
-        t.shows("encode2", "\"a%26b%3Dc\"", percentEncode("a&b=c"));
-        t.shows("encode3 unreserved kept", "\"a(b)!*'~\"", percentEncode("a(b)!*'~"));
-        t.shows("encode space", "\"a%20b%26c\"", percentEncode("a b&c"));
-        t.shows("encode -_. kept", "\"Az09-_.\"", percentEncode("Az09-_."));
-        t.shows("encode reserved", "\"%2F%3F%23%5B%5D%40%24%2B%2C%3B%3A%25\"", percentEncode("/?#[]@$+,;:%"));
-        t.shows("encode euro as UTF-8", "\"%E2%82%AC\"", percentEncode("€"));
-        t.shows("encode astral", "\"%F0%9F%98%80\"", percentEncode("😀"));
+        t.shows("encode1", "\"hello%20world\"", percentEncode(KT.s("hello world")));
+        t.shows("encode2", "\"a%26b%3Dc\"", percentEncode(KT.s("a&b=c")));
+        t.shows("encode3 unreserved kept", "\"a(b)!*'~\"", percentEncode(KT.s("a(b)!*'~")));
+        t.shows("encode space", "\"a%20b%26c\"", percentEncode(KT.s("a b&c")));
+        t.shows("encode -_. kept", "\"Az09-_.\"", percentEncode(KT.s("Az09-_.")));
+        t.shows("encode reserved", "\"%2F%3F%23%5B%5D%40%24%2B%2C%3B%3A%25\"", percentEncode(KT.s("/?#[]@$+,;:%")));
+        t.shows("encode euro as UTF-8", "\"%E2%82%AC\"", percentEncode(KT.s("€")));
+        t.shows("encode astral", "\"%F0%9F%98%80\"", percentEncode(KT.s("😀")));
         // UrlIssue54: a lone surrogate is encoded as its own 3-byte sequence (StringOps::toStdString).
-        t.shows("encode lone high surrogate", "\"a%ED%A0%80b\"", percentEncode("a\uD800b"));
-        t.shows("encode lone low surrogate", "\"%ED%B0%80\"", percentEncode("\uDC00"));
-        t.shows("encode reversed pair", "\"%ED%B8%80%ED%A0%BD\"", percentEncode("\uDE00\uD83D"));
+        t.shows("encode lone high surrogate", "\"a%ED%A0%80b\"", percentEncode(KT.s("a\uD800b")));
+        t.shows("encode lone low surrogate", "\"%ED%B0%80\"", percentEncode(KT.s("\uDC00")));
+        t.shows("encode reversed pair", "\"%ED%B8%80%ED%A0%BD\"", percentEncode(KT.s("\uDE00\uD83D")));
         t.same("encode empty", Empty.INSTANCE, percentEncode(Empty.INSTANCE));
-        t.shows("encode NUL", "\"%00\"", percentEncode("\0"));
+        t.shows("encode NUL", "\"%00\"", percentEncode(KT.s("\0")));
 
         // UrlPercentDecodeTest, UrlPercentDecodePlusTest
         dec("decode1", "Just \"hello world\"", "hello%20world");
@@ -79,8 +80,8 @@ public final class UrlTest {
         dec("non-ASCII passes", "Just \"é😀\"", "é😀");
         dec("lone surrogate in input", "Nothing", "a\uD800");
         // UrlRoundTripTest
-        dec("roundtrip1", "Just \"hello world\"", (String) percentEncode("hello world"));
-        dec("roundtrip2", "Just \"a/b?c=d&e=f\"", (String) percentEncode("a/b?c=d&e=f"));
+        dec("roundtrip1", "Just \"hello world\"", Rt.str(percentEncode(KT.s("hello world"))));
+        dec("roundtrip2", "Just \"a/b?c=d&e=f\"", Rt.str(percentEncode(KT.s("a/b?c=d&e=f"))));
         t.done();
     }
 }

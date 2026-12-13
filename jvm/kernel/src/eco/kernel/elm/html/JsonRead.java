@@ -5,6 +5,8 @@ import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.JsArrays;
 import eco.runtime.JsNumber;
+import eco.runtime.Rt;
+
 import eco.runtime.Shapes;
 
 /**
@@ -39,7 +41,7 @@ public final class JsonRead {
 
     /** The kind of {@code v} ({@code JsonRead::view}, JsonRead.cpp:69-106). */
     public static Kind kind(Object v) {
-        if (v == Empty.INSTANCE || v instanceof String) {
+        if (v == Empty.INSTANCE || Rt.isStr(v)) {
             return Kind.STRING;
         }
         if (v instanceof Boolean) {
@@ -77,7 +79,8 @@ public final class JsonRead {
 
     /** The text of a STRING Value. */
     public static String string(Object v) {
-        return v instanceof String s ? s : "";
+        return Rt.isStr(v) ? Rt.str(v) : "";
+
     }
 
     /**

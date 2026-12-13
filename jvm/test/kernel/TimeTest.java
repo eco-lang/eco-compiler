@@ -256,7 +256,7 @@ public final class TimeTest {
 
     private static Object every(double interval, String name) {
         Object tagger = fn1(posix -> new Msg(name, (Long) ((Custom) posix).get(0)));
-        return Platform.leaf("Time", Shapes.custom(0, interval, tagger));
+        return Platform.leaf(KT.s("Time"), Shapes.custom(0, interval, tagger));
     }
 
     /** Runs a worker whose subscriptions are {@code subs} while fewer than {@code stopAfter} messages arrived. */

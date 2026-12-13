@@ -27,6 +27,11 @@ import kernel.support.KT;
  * {@code Object[]} form they replace; large arrays; elm/core Array trees built by ElmArrays.
  */
 public final class JsArrayTest {
+    /** A test input: the Elm String value of Java text (EStrs.fromJava; Empty for ""). */
+    private static Object es(String s) {
+        return eco.runtime.EStrs.fromJava(s);
+    }
+
     private JsArrayTest() {}
 
     /** The kind letter of a JsArray: J, D, C, O, or E for the shared empty array. */
@@ -120,7 +125,7 @@ public final class JsArrayTest {
         Object cl = list(c('x'), c('y'));
         t.eq("initializeFromList_Int_Char kind", "C", k(((Tuple2) JsArray.initializeFromList_Int_Char(32, cl)).get(0)));
         t.eq("initializeFromList boxed root of Chars", "C", k(((Tuple2) JsArray.initializeFromList(i(32), cl)).get(0)));
-        t.eq("initializeFromList_Int of Strings", "O", k(((Tuple2) JsArray.initializeFromList_Int(32, list("a", "b"))).get(0)));
+        t.eq("initializeFromList_Int of Strings", "O", k(((Tuple2) JsArray.initializeFromList_Int(32, list(es("a"), es("b")))).get(0)));
 
         // --- unsafeGet ---------------------------------------------------------------------------------
         Object a = arr(i(10), i(20), i(30));
@@ -133,7 +138,7 @@ public final class JsArrayTest {
         t.throwsA("unsafeGet of empty", ArrayIndexOutOfBoundsException.class, () -> JsArray.unsafeGet_Int(0, e));
         t.eq("unsafeGet Float", 2.5, JsArray.unsafeGet_Int(1, arr(f(1), f(2.5))));
         t.shows("unsafeGet Char", "'q'", JsArray.unsafeGet_Int(0, arr(c('q'))));
-        t.eq("unsafeGet boxed", "b", JsArray.unsafeGet_Int(1, arr("a", "b")));
+        t.eq("unsafeGet boxed", "b", JsArray.unsafeGet_Int(1, arr(es("a"), es("b"))));
 
         // The typed readers (kernel twins of unsafeGet, sub-plan 07).
         t.eq("getLong", 30L, JsArrays.getLong(a, 2));
@@ -187,9 +192,9 @@ public final class JsArrayTest {
         t.shows("foldr Float", "[1.0f,2.0f]", JsArray.foldr(consF, NIL, arr(f(1), f(2))));
         t.shows("foldl Char", "['b','a']", JsArray.foldl(consF, NIL, arr(c('a'), c('b'))));
         t.shows("foldr Char", "['a','b']", JsArray.foldr(consF, NIL, arr(c('a'), c('b'))));
-        t.shows("foldl boxed", "[\"b\",\"a\"]", JsArray.foldl(consF, NIL, arr("a", "b")));
-        t.shows("foldr boxed", "[\"a\",\"b\"]", JsArray.foldr(consF, NIL, arr("a", "b")));
-        Object acc = "acc";
+        t.shows("foldl boxed", "[\"b\",\"a\"]", JsArray.foldl(consF, NIL, arr(es("a"), es("b"))));
+        t.shows("foldr boxed", "[\"a\",\"b\"]", JsArray.foldr(consF, NIL, arr(es("a"), es("b"))));
+        Object acc = es("acc");
         t.same("foldl empty is acc", acc, JsArray.foldl(consF, acc, e));
         t.same("foldr empty is acc", acc, JsArray.foldr(consF, acc, e));
         t.eq("foldl Float sum", 6.5, JsArray.foldl(fn2((x, sm) -> f((Double) x + (Double) sm)), f(0), arr(f(1), f(2), f(3.5))));
@@ -270,9 +275,9 @@ public final class JsArrayTest {
         Object e = JsArrays.empty();
         t.ok("isArray of each class", JsArrays.isArray(new long[1]) && JsArrays.isArray(new double[1])
                 && JsArrays.isArray(new int[1]) && JsArrays.isArray(new Object[1]));
-        t.ok("isArray of other values", !JsArrays.isArray("s") && !JsArrays.isArray(i(1)) && !JsArrays.isArray(NIL)
+        t.ok("isArray of other values", !JsArrays.isArray(es("s")) && !JsArrays.isArray(i(1)) && !JsArrays.isArray(NIL)
                 && !JsArrays.isArray(new byte[1]) && !JsArrays.isArray(null));
-        t.eq("kind of a non-array", -1, JsArrays.kind("s"));
+        t.eq("kind of a non-array", -1, JsArrays.kind(es("s")));
         arrIs(t, "fromBoxed Ints", "J", "#[1,2]", JsArrays.fromBoxed(new Object[] {i(1), i(2)}));
         arrIs(t, "fromBoxed none", "E", "#[]", JsArrays.fromBoxed(new Object[0]));
         arrIs(t, "ofLongs empty", "E", "#[]", JsArrays.ofLongs(new long[0]));
@@ -288,20 +293,20 @@ public final class JsArrayTest {
         // An element of another kind (an ill-typed caller) demotes to Object[]; check mode reports it.
         JsArrays.Builder bd = new JsArrays.Builder(2);
         bd.addLong(1);
-        bd.add("x");
+        bd.add(es("x"));
         Object mixed = bd.build();
         t.eq("builder demotes a mixed array to Object[]", "O", k(mixed));
         t.shows("demoted elements", "#[1,\"x\"]", mixed);
         t.throwsA("verify rejects an Object[] holding a Long", IllegalStateException.class, () -> JsArrays.verify(mixed));
         t.throwsA("verify rejects a second zero-length array", IllegalStateException.class, () -> JsArrays.verify(new long[0]));
         t.throwsA("verify rejects null elements", IllegalStateException.class, () -> JsArrays.verify(new Object[] {null}));
-        t.throwsA("verify rejects a non-array", IllegalStateException.class, () -> JsArrays.verify("s"));
-        Object pushedMixed = JsArray.push("s", arr(i(1)));
+        t.throwsA("verify rejects a non-array", IllegalStateException.class, () -> JsArrays.verify(es("s")));
+        Object pushedMixed = JsArray.push(es("s"), arr(i(1)));
         t.shows("push of a String onto a long[] demotes", "#[1,\"s\"]", pushedMixed);
         t.eq("push of a String onto a long[] demotes kind", "O", k(pushedMixed));
         t.throwsA("objects of a long[]", ClassCastException.class, () -> JsArrays.objects(arr(i(1))));
         t.same("objects of a zero-length long[] is the shared empty", e, JsArrays.objects(new long[0]));
-        t.ok("primitive views of other classes are empty", JsArrays.longs(arr("a")).length == 0
+        t.ok("primitive views of other classes are empty", JsArrays.longs(arr(es("a"))).length == 0
                 && JsArrays.doubles(arr(i(1))).length == 0 && JsArrays.chars(e).length == 0);
     }
 
@@ -312,7 +317,7 @@ public final class JsArrayTest {
             arr(i(1), i(-2), i(Long.MAX_VALUE)),
             arr(f(1.5), f(-0.0), f(Double.NaN), f(1e300)),
             arr(c('a'), c(0x1F600), c(0xD800)),
-            arr("a", "b"),
+            arr(es("a"), es("b")),
             arr(Boolean.TRUE, Boolean.FALSE),
             arr(arr(i(1)), arr(f(2))),
             JsArrays.empty(),
@@ -401,7 +406,7 @@ public final class JsArrayTest {
                 good &= JsArrays.getLong(tree.get(3), q) == next++;
             }
             t.ok("Array tree of " + n + " Ints: long[] leaves and tail, in order", good && next == n);
-            Object strs = ElmArrays.fromElements(new Object[] {"a", "b"});
+            Object strs = ElmArrays.fromElements(new Object[] {es("a"), es("b")});
             t.eq("Array tree of Strings: Object[] tail", Shapes.KIND_BOXED, JsArrays.kind(((Custom) strs).get(3)));
         }
     }

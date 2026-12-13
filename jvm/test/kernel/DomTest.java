@@ -4,6 +4,7 @@ import static kernel.support.KT.NIL;
 
 import eco.kernel.eco.Dom;
 import eco.kernel.elm.VirtualDom;
+import eco.runtime.Rt;
 import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
@@ -20,6 +21,11 @@ import kernel.support.KT;
  * and elm/virtual-dom build them, plus property reflection, style and token rules and a deep tree.
  */
 public final class DomTest {
+    /** A test input: the Elm String value of Java text (EStrs.fromJava; Empty for ""). */
+    private static Object es(String s) {
+        return eco.runtime.EStrs.fromJava(s);
+    }
+
     private DomTest() {}
 
     // --- elm/virtual-dom and elm/html, as their Elm code calls the kernel -------------------------------
@@ -33,23 +39,23 @@ public final class DomTest {
     }
 
     private static Object node(String tag, Object attrs, Object kids) {
-        return VirtualDom.node(VirtualDom.noScript(tag), attrs, kids);
+        return VirtualDom.node(VirtualDom.noScript(es(tag)), attrs, kids);
     }
 
     private static Object text(String s) {
-        return VirtualDom.text(s.isEmpty() ? NIL : s);
+        return VirtualDom.text(es(s));
     }
 
     private static Object attribute(String k, String v) {
-        return VirtualDom.attribute(VirtualDom.noOnOrFormAction(k), VirtualDom.noJavaScriptOrHtmlUri(v));
+        return VirtualDom.attribute(VirtualDom.noOnOrFormAction(es(k)), VirtualDom.noJavaScriptOrHtmlUri(es(v)));
     }
 
     private static Object property(String k, Object json) {
-        return VirtualDom.property(VirtualDom.noInnerHtmlOrFormAction(k), VirtualDom.noJavaScriptOrHtmlJson(json));
+        return VirtualDom.property(VirtualDom.noInnerHtmlOrFormAction(es(k)), VirtualDom.noJavaScriptOrHtmlJson(json));
     }
 
     private static Object stringProperty(String k, String v) {
-        return property(k, v.isEmpty() ? NIL : v);
+        return property(k, es(v));
     }
 
     private static Object boolProperty(String k, boolean v) {
@@ -69,12 +75,12 @@ public final class DomTest {
     }
 
     private static Object style(String k, String v) {
-        return VirtualDom.style(k, v);
+        return VirtualDom.style(es(k), es(v));
     }
 
     private static String html(Object node) {
         Object s = Dom.toString(node);
-        return s == Empty.INSTANCE ? "" : (String) s;
+        return Rt.str(s);
     }
 
     public static void main(String[] args) {
@@ -109,11 +115,11 @@ public final class DomTest {
         t.eq("12", "<p>x</p>", html(node("script", NIL, list(text("x")))));
         t.eq("13", "<div data-onclick=\"alert(1)\"></div>", html(node("div", list(attribute("onclick", "alert(1)")), NIL)));
         t.eq("14", "<a href=\"\">x</a>",
-                html(node("a", list(stringProperty("href", jstr(VirtualDom.noJavaScriptUri("javascript:alert(1)")))),
+                html(node("a", list(stringProperty("href", jstr(VirtualDom.noJavaScriptUri(es("javascript:alert(1)"))))),
                         list(text("x")))));
         t.eq("16", "<iframe src=\"\"></iframe>", html(node("iframe",
-                list(stringProperty("src", jstr(VirtualDom.noJavaScriptOrHtmlUri("data:text/html,<b>")))), NIL)));
-        t.eq("17", "<div></div>", html(node("div", list(property("innerHTML", "<b>")), NIL)));
+                list(stringProperty("src", jstr(VirtualDom.noJavaScriptOrHtmlUri(es("data:text/html,<b>"))))), NIL)));
+        t.eq("17", "<div></div>", html(node("div", list(property("innerHTML", es("<b>"))), NIL)));
         t.eq("18", "x", html(node("div onclick=alert(1)", NIL, list(text("x")))));
         t.eq("19", "x", html(node("script ", NIL, list(text("x")))));
         t.eq("20", "<div data-ok=\"1\"></div>", html(node("div",
@@ -123,23 +129,23 @@ public final class DomTest {
         t.eq("22", "<div tabindex=\"2\"></div>",
                 html(node("div", list(attribute("tabIndex", "1"), attribute("TABINDEX", "2")), NIL)));
         t.eq("23", "<ul><li>1</li></ul>", html(VirtualDom.map(Closure.ofFn1(x -> x),
-                VirtualDom.keyedNode("ul", NIL, list(Shapes.tuple2("a", node("li", NIL, list(text("1")))))))));
+                VirtualDom.keyedNode(es("ul"), NIL, list(Shapes.tuple2(es("a"), node("li", NIL, list(text("1")))))))));
         t.eq("24", "<textarea>a&lt;b</textarea>",
                 html(node("textarea", list(stringProperty("value", "a<b")), list(text("ignored")))));
         t.eq("25", "<select><option value=\"a\"></option><option value=\"b\"></option></select>",
                 html(node("select", list(stringProperty("value", "b")), list(
                         node("option", list(stringProperty("value", "a")), NIL),
                         node("option", list(stringProperty("value", "b")), NIL)))));
-        String svg = "http://www.w3.org/2000/svg";
+        Object svg = es("http://www.w3.org/2000/svg");
         t.eq("26", "<svg viewBox=\"0 0 10 10\"><use xlink:href=\"#a\"></use></svg>",
-                html(VirtualDom.nodeNS(svg, "svg", list(attribute("viewBox", "0 0 10 10")), list(
-                        VirtualDom.nodeNS(svg, "use", list(VirtualDom.attributeNS("http://www.w3.org/1999/xlink",
-                                "xlink:href", "#a")), NIL)))));
+                html(VirtualDom.nodeNS(svg, es("svg"), list(attribute("viewBox", "0 0 10 10")), list(
+                        VirtualDom.nodeNS(svg, es("use"), list(VirtualDom.attributeNS(es("http://www.w3.org/1999/xlink"),
+                                es("xlink:href"), es("#a"))), NIL)))));
         t.eq("27", "<div id=\"e\"></div>", html(node("div",
-                list(VirtualDom.on("click", Shapes.custom(0, "d")), stringProperty("id", "e")), NIL)));
+                list(VirtualDom.on(es("click"), Shapes.custom(0, es("d"))), stringProperty("id", "e")), NIL)));
         t.eq("28", "5", html(VirtualDom.lazyThunk(Closure.ofFn1(u -> text("5")))));
         t.eq("29", "<div title=\"3\"></div>",
-                html(node("div", list(property("title", jsonInt(3)), property("foo", "x")), NIL)));
+                html(node("div", list(property("title", jsonInt(3)), property("foo", es("x"))), NIL)));
         t.eq("30", "x", html(node("", NIL, list(text("x")))));
         t.eq("31", "<div contenteditable=\"true\" spellcheck=\"false\"></div>", html(node("div",
                 list(stringProperty("contentEditable", "true"), stringProperty("spellcheck", "false")), NIL)));
@@ -161,7 +167,7 @@ public final class DomTest {
         t.eq("bool property removed when falsy", "<input>", html(node("input",
                 list(attribute("disabled", ""), property("disabled", jsonInt(0))), NIL)));
         t.eq("NaN is falsy, readOnly renamed", "<input readonly>", html(node("input",
-                list(property("checked", jsonFloat(Double.NaN)), property("readOnly", "x")), NIL)));
+                list(property("checked", jsonFloat(Double.NaN)), property("readOnly", es("x"))), NIL)));
         t.eq("className joined with a later className", "<div class=\"a b\"></div>",
                 html(node("div", list(cls("a"), cls("b")), NIL)));
         t.eq("htmlFor and httpEquiv", "<label for=\"f\" http-equiv=\"r\"></label>",
@@ -181,17 +187,17 @@ public final class DomTest {
 
         // Tokens, namespaces and case.
         t.eq("SVG attributes keep case", "<svg viewBox=\"1\"></svg>",
-                html(VirtualDom.nodeNS(svg, "svg", list(attribute("viewBox", "1")), NIL)));
-        t.eq("void only for HTML", "<br></br>", html(VirtualDom.nodeNS(svg, "br", NIL, NIL)));
+                html(VirtualDom.nodeNS(svg, es("svg"), list(attribute("viewBox", "1")), NIL)));
+        t.eq("void only for HTML", "<br></br>", html(VirtualDom.nodeNS(svg, es("br"), NIL, NIL)));
         t.eq("upper-case void", "<BR>", html(node("BR", NIL, list(text("x")))));
         t.eq("STYLE raw inside", "<STYLE><\\/</STYLE>", html(node("STYLE", NIL, list(text("</")))));
-        t.eq("svg style not raw", "<style>&lt;/</style>", html(VirtualDom.nodeNS(svg, "style", NIL, list(text("</")))));
+        t.eq("svg style not raw", "<style>&lt;/</style>", html(VirtualDom.nodeNS(svg, es("style"), NIL, list(text("</")))));
         t.eq("non-ASCII passes", "<p title=\"é\">é😀</p>",
                 html(node("p", list(attribute("title", "é")), list(text("é😀")))));
         t.eq("keyed child that is not a tuple is skipped", "<ul>b</ul>",
-                html(VirtualDom.keyedNode("ul", NIL, list(text("a"), Shapes.tuple2("k", text("b"))))));
+                html(VirtualDom.keyedNode(es("ul"), NIL, list(text("a"), Shapes.tuple2(es("k"), text("b"))))));
         t.eq("events and non-nodes write nothing", "<div></div>",
-                html(node("div", list(VirtualDom.on("x", NIL)), list(Long.valueOf(3), NIL))));
+                html(node("div", list(VirtualDom.on(es("x"), NIL)), list(Long.valueOf(3), NIL))));
         t.eq("mapped text in style stays raw", "<style><\\/</style>",
                 html(node("style", NIL, list(VirtualDom.map(NIL, text("</"))))));
 
@@ -213,6 +219,6 @@ public final class DomTest {
 
     /** The Java text of a String value. */
     private static String jstr(Object v) {
-        return v == Empty.INSTANCE ? "" : (String) v;
+        return Rt.str(v);
     }
 }

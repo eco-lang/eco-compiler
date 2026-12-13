@@ -1,0 +1,17 @@
+"eco.call" 166 118
+"eco.constant" 72 63
+"eco.return" 101 91
+"eco.span.advance" 0 9
+"eco.span.alloc" 0 15
+"eco.span.copy" 0 16
+"eco.span.cursor" 0 33
+"eco.span.extract" 0 9
+"eco.span.finish" 0 15
+"eco.span.length" 0 41
+"eco.span.load" 0 8
+"eco.span.store" 0 7
+"eco.span.write" 0 5
+"eco.string.append" 0 1
+"eco.string.shape" 0 2
+"eco.string.utf8_enabled" 0 1
+"eco.unbox" 10 8

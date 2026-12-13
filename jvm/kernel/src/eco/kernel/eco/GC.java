@@ -2,6 +2,7 @@ package eco.kernel.eco;
 
 import eco.kernel.platform.Task;
 import eco.kernel.platform.Tasks;
+import eco.runtime.Rt;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
 import java.nio.file.Files;
@@ -40,12 +41,13 @@ public final class GC {
 
     /** {@code Eco_Kernel_GC_minorGC : Task Never String}. */
     public static Object minorGC() {
-        return Tasks.sync(() -> Task.succeed(report(false)));
+        return Tasks.sync(() -> Task.succeed(Rt.fromJavaString(report(false))));
     }
 
     /** {@code Eco_Kernel_GC_majorGC : Task Never String}. */
     public static Object majorGC() {
-        return Tasks.sync(() -> Task.succeed(report(true)));
+        return Tasks.sync(() -> Task.succeed(Rt.fromJavaString(report(true))));
+
     }
 
     /** Runs one collection request and returns its JSON report. */

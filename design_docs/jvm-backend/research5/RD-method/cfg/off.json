@@ -1,0 +1,28 @@
+{
+  "repr": {
+    "eraseWrappers": false,
+    "eraseUnboxed": false,
+    "nullableMaybe": false,
+    "nullableUser": false,
+    "taggedUnions": false,
+    "sretCtors": false
+  },
+  "aggPromote": false,
+  "sretResults": false,
+  "sretFresh": false,
+  "sretTailFuncs": false,
+  "psplitParams": false,
+  "hashIntrinsic": false,
+  "hashedSpine": false,
+  "list": {
+    "chunks": true
+  },
+  "bytesFusion": {
+    "enabled": false,
+    "decode": false
+  },
+  "kernelGcLeaf": false,
+  "arrayTemplates": false,
+  "spanIntrinsics": false,
+  "projectionLayouts": true
+}

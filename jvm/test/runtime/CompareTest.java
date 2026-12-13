@@ -32,15 +32,15 @@ public final class CompareTest {
         t.ok("Float NaN above Infinity", Rt.compare(f(nan), f(Double.POSITIVE_INFINITY)) == Rt.GT);
         t.ok("Float number below NaN", Rt.compare(f(-1), f(nan)) == Rt.LT);
         t.ok("Char by code point (astral above U+FFFF)", Rt.compare(c(0x1F600), c(0xFFFF)) == Rt.GT);
-        t.ok("String by UTF-16 units (surrogates below U+E000)", Rt.compare("😀", "") == Rt.LT);
-        t.ok("String prefix", Rt.compare("ab", "abc") == Rt.LT);
-        t.ok("String EQ", Rt.compare("abc", "abc") == Rt.EQ);
-        t.ok("Empty String below", Rt.compare(s(""), "a") == Rt.LT);
+        t.ok("String by UTF-16 units (surrogates below U+E000)", Rt.compare(s("😀"), s("")) == Rt.LT);
+        t.ok("String prefix", Rt.compare(s("ab"), s("abc")) == Rt.LT);
+        t.ok("String EQ", Rt.compare(s("abc"), s("abc")) == Rt.EQ);
+        t.ok("Empty String below", Rt.compare(s(""), s("a")) == Rt.LT);
         t.ok("Empty vs Empty", Rt.compare(NIL, NIL) == Rt.EQ);
-        t.ok("Empty vs zero-length String", Rt.compare(NIL, "") == Rt.EQ);
+        t.ok("Empty vs zero-length String", Rt.compare(NIL, s("")) == Rt.EQ);
 
-        t.ok("tuples left to right", Rt.compare(t2(i(1), "z"), t2(i(2), "a")) == Rt.LT);
-        t.ok("tuples second", Rt.compare(t2(i(1), "b"), t2(i(1), "a")) == Rt.GT);
+        t.ok("tuples left to right", Rt.compare(t2(i(1), s("z")), t2(i(2), s("a"))) == Rt.LT);
+        t.ok("tuples second", Rt.compare(t2(i(1), s("b")), t2(i(1), s("a"))) == Rt.GT);
         t.ok("tuple3", Rt.compare(t3(i(1), i(2), c('b')), t3(i(1), i(2), c('a'))) == Rt.GT);
         t.ok("tuple with NaN", Rt.compare(t2(f(nan), i(1)), t2(f(nan), i(2))) == Rt.LT);
         t.ok("lists element-wise", Rt.compare(list(i(1), i(3)), list(i(1), i(2), i(9))) == Rt.GT);
@@ -51,7 +51,7 @@ public final class CompareTest {
         t.ok("list of tuples", Rt.compare(list(t2(i(1), list(i(2)))), list(t2(i(1), list(i(1), i(5))))) == Rt.GT);
         t.ok("list with empty string elements", Rt.compare(list(s("")), list(s("a"))) == Rt.LT);
 
-        t.eq("cmp3 sign", -1, sign(Rt.cmp3("a", "b")));
+        t.eq("cmp3 sign", -1, sign(Rt.cmp3(s("a"), s("b"))));
         t.eq("cmp3 zero", 0, Rt.cmp3(i(3), i(3)));
         t.eq("cmp3 positive", 1, sign(Rt.cmp3(list(i(2)), list(i(1)))));
 
@@ -63,7 +63,7 @@ public final class CompareTest {
         t.ok("intCmpOrder", Rt.intCmpOrder(-1, 1) == Rt.LT);
         t.ok("charCmpOrder", Rt.charCmpOrder(0x10FFFF, 'a') == Rt.GT);
         t.ok("stringCmpOrder Empty", Rt.stringCmpOrder(NIL, NIL) == Rt.EQ);
-        t.eq("stringCmp3", -1, Long.signum(Rt.stringCmp3(NIL, "a")));
+        t.eq("stringCmp3", -1, Long.signum(Rt.stringCmp3(NIL, s("a"))));
 
         // A long list compares without deep recursion.
         Object a = NIL;

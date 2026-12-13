@@ -5,7 +5,7 @@ import eco.runtime.ElmChar;
 import eco.runtime.Custom;
 
 /** A constructor of slot kinds (boxed, Float, Char): fixed class of layout C:ODC. */
-public final class CustomODC extends Custom {
+public class CustomODC extends Custom {
     /** Field 0, a boxed value. */
     public final Object f0;
     /** Field 1, a Float. */

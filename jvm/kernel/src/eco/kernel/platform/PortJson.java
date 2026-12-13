@@ -2,6 +2,7 @@ package eco.kernel.platform;
 
 import eco.runtime.Cons;
 import eco.runtime.Custom;
+import eco.runtime.EStrs;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.JsArrays;
@@ -357,7 +358,7 @@ public final class PortJson {
             case K_CHAR -> quote(new String(Character.toChars(((ElmChar) v).code)), out);
             case K_BOOL -> out.append(((Boolean) v) ? "true" : "false");
             case K_UNIT -> out.append("null");
-            case K_STRING -> quote(Rt.str(v), out);
+            case K_STRING -> quote(units(v), out);
             case K_MAYBE -> {
                 if (v instanceof Custom c && c.arity() == 1) {
                     slotToJson(t, c, 0, ctorArgType(t, type, c.tag(), 0), out);
@@ -572,7 +573,7 @@ public final class PortJson {
     // --- JSON text ---------------------------------------------------------------------------------
 
     /** {@code ecojson::quote}: a JSON string literal; non-ASCII as itself, lone surrogates and controls as \\u escapes. */
-    public static void quote(String s, StringBuilder out) {
+    public static void quote(CharSequence s, StringBuilder out) {
         out.append('"');
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
@@ -598,6 +599,15 @@ public final class PortJson {
             }
         }
         out.append('"');
+    }
+
+    /**
+     * The units of the Elm String {@code v} for {@link #quote}, read in place (an {@code EStr} is a
+     * {@code CharSequence}; a rope is read through its cached flat copy), with no Java String made.
+     */
+    private static CharSequence units(Object v) {
+        Object s = Rt.estr(v);
+        return s == Empty.INSTANCE ? "" : EStrs.flat(s);
     }
 
     /** {@code ecojson::number}: the shortest {@code %.<p>g} (p = 1..17) that reads back as {@code d}; null for NaN and infinities. */

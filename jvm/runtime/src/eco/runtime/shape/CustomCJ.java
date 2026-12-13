@@ -5,7 +5,7 @@ import eco.runtime.ElmChar;
 import eco.runtime.Custom;
 
 /** A constructor of slot kinds (Char, Int): fixed class of layout C:CJ. */
-public final class CustomCJ extends Custom {
+public class CustomCJ extends Custom {
     /** Field 0, a Char (code point). */
     public final int f0;
     /** Field 1, an Int. */

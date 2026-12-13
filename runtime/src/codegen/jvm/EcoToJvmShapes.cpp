@@ -269,7 +269,7 @@ std::vector<std::string> collectLayoutKeys(mlir::ModuleOp module) {
     return {keys.begin(), keys.end()};
 }
 
-std::string emitShapeClass(ModuleBuilder &builder, const std::string &key) {
+std::string emitShapeClass(ModuleBuilder &builder, const std::string &key, bool open) {
     bool record = key[0] == 'R';
     std::string letters = key.substr(2);
     std::string cls = shapeClass(record, letters);
@@ -277,6 +277,9 @@ std::string emitShapeClass(ModuleBuilder &builder, const std::string &key) {
     std::unique_ptr<ClassBuilder> cw_owner = builder.newClass(cls);
     ClassBuilder &cw = *cw_owner;
     cw.setSuperName(base);
+    if (open) {
+        cw.setAccess(Acc::Public | Acc::Super);
+    }
     cw.setSourceFile("eco-shapes");
     size_t n = letters.size();
     for (size_t i = 0; i < n; ++i) {
@@ -428,6 +431,77 @@ std::string emitShapeClass(ModuleBuilder &builder, const std::string &key) {
         cb.invokeSpecial(base, t.name, t.desc);
         cb.returnValue();
         if (std::string e = addMethod(cw, cb, cls + "." + t.name); !e.empty()) {
+            return e;
+        }
+    }
+    if (Status s = cw.finish(); !s) {
+        return "class " + cls + ": " + s.error().message;
+    }
+    return "";
+}
+
+std::string slottedClass(const std::string &letters) { return "eco/program/shapes/Custom" + rle(letters) + "$H"; }
+
+std::vector<std::string> collectSlottedLayouts(mlir::ModuleOp module) {
+    std::set<std::string> out;
+    module.walk([&](mlir::Operation *op) {
+        if (op->getName().getStringRef() == "eco.construct.custom" && op->hasAttr("hash_slot")) {
+            std::string letters = operandLetters(op);
+            if (!letters.empty() && letters.size() <= MaxTypedArity) {
+                out.insert(letters);
+            }
+        }
+    });
+    return {out.begin(), out.end()};
+}
+
+std::string emitSlottedClass(ModuleBuilder &builder, const std::string &letters) {
+    constexpr const char *HashSlotI = "eco/runtime/HashSlot";
+    std::string cls = slottedClass(letters);
+    std::string base = shapeClass(false, letters);
+    std::unique_ptr<ClassBuilder> cw_owner = builder.newClass(cls);
+    ClassBuilder &cw = *cw_owner;
+    cw.setSuperName(base);
+    cw.addInterface(HashSlotI);
+    cw.setSourceFile("eco-shapes");
+    if (Status s = cw.addField(Acc::Public, "hashSlot", "I"); !s) {
+        return "class " + cls + ": " + s.error().message;
+    }
+    std::string desc = ctorDesc(false, letters);
+    // <init>(tag, slots): the layout class's constructor; the slot starts at 0.
+    {
+        std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Public, "<init>", desc);
+        MethodBuilder &cb = *cb_owner;
+        cb.load(cb.self());
+        for (size_t i = 0; i <= letters.size(); ++i) {
+            cb.load(cb.param(i));
+        }
+        cb.superInit(base, desc);
+        cb.store(cb.self());
+        cb.returnValue();
+        if (std::string e = addMethod(cw, cb, cls + ".<init>"); !e.empty()) {
+            return e;
+        }
+    }
+    // getHashSlot()I and setHashSlot(I)V (eco.runtime.HashSlot).
+    {
+        std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Public, "getHashSlot", "()I");
+        MethodBuilder &cb = *cb_owner;
+        cb.load(cb.self());
+        cb.getField(cls, "hashSlot", "I");
+        cb.returnValue();
+        if (std::string e = addMethod(cw, cb, cls + ".getHashSlot"); !e.empty()) {
+            return e;
+        }
+    }
+    {
+        std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Public, "setHashSlot", "(I)V");
+        MethodBuilder &cb = *cb_owner;
+        cb.load(cb.self());
+        cb.load(cb.param(0));
+        cb.putField(cls, "hashSlot", "I");
+        cb.returnValue();
+        if (std::string e = addMethod(cw, cb, cls + ".setHashSlot"); !e.empty()) {
             return e;
         }
     }

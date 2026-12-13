@@ -1,7 +1,7 @@
 module Compiler.Config exposing
     ( EcoConfig, InlineConfig, BytesFusionConfig, LogicalTypesConfig
     , NativeConfig, ParallelOpt(..), defaultNative, parallelOptFromString, parallelOptToString
-    , default, devDefaults, decoder, decoderWith, hash, clamp
+    , default, devDefaults, decoder, decoderWith, hash, clamp, stringTemplatesOn
     , ProfileSetting, jvmProfile, forJvm
     , InlineName, parseInlineName
     , ReprConfig, defaultRepr
@@ -51,7 +51,7 @@ order swap their values and still compile.
 
 @docs EcoConfig, InlineConfig, BytesFusionConfig, LogicalTypesConfig
 @docs NativeConfig, ParallelOpt, defaultNative, parallelOptFromString, parallelOptToString
-@docs default, devDefaults, decoder, decoderWith, hash, clamp
+@docs default, devDefaults, decoder, decoderWith, hash, clamp, stringTemplatesOn
 @docs ProfileSetting, jvmProfile, forJvm
 @docs InlineName, parseInlineName
 @docs ReprConfig, defaultRepr
@@ -87,6 +87,13 @@ length, string or list append, string ordering comparisons, structural equality
 of two boxed values, and eco/system's value hash (`eco.hash`). `valueEq` also
 applies to the tests of string-literal patterns.
 
+`valueEqTypes` gives every `eco.value.eq` a `type_id` attribute: the type
+table id (`Ctx.getOrCreateTypeIdForMonoType`, the ids `eco.dbg`'s
+`arg_type_ids` use) of the Mono type both operands have, so that a back end
+can compare by type (plans/jvm-phase5-09, H14 stage 2). The native lowering
+ignores it. Off in `default`, so default MLIR is unchanged; it has the token
+`veqty=1` only when on, so the default's `hash` is unchanged.
+
 `arrayTemplates` emits a saturated call of a JsArray kernel that calls back into
 Elm (`map`, `indexedMap`, `initialize`, `foldl`, `foldr`) as that kernel's
 callback op (`eco.array.map`, ...), which compiled code expands into a loop over
@@ -103,8 +110,18 @@ elm/parser's span intrinsics; and it lets String's `foldl`, `foldr`, `any`, `all
 template ops (`eco.string.foldl`, ...). Off, each stays an ordinary kernel call,
 for a back end without spans (plans/jvm-backend-02-profile-and-corpus.md).
 `String.length` is not affected: its op, `eco.span.length` of a String, is
-governed by `stringLengthOp`. On in `default`; it has the token `span=0` only
-when off, so the default's `hash` is unchanged.
+governed by `stringLengthOp`. While it is off, String `++` is the plain
+`eco.string.append` op (H13) rather than its span sequence. On in `default`;
+it has the token `span=0` only when off, so the default's `hash` is unchanged.
+
+`stringTemplates` decides on its own whether String's `foldl`, `foldr`, `any`,
+`all`, `map` and `filter` and elm/parser's `isSubChar` are emitted as their
+template ops, which contain no span sequence (plans/jvm-phase5-05, H12):
+`Just` its value when the file sets the key, and `Nothing`, the default,
+to follow `spanIntrinsics`, so that a configuration that does not name it
+emits exactly what it did before the switch existed. `stringTemplatesOn` is
+its effective value. It has a token only when that differs from
+`spanIntrinsics`: `stmpl=1` or `stmpl=0`.
 
 `projectionLayouts` gives every `eco.project.record`, `eco.project.custom`,
 `eco.project.tuple2` and `eco.project.tuple3` a `layout` attribute: the slot
@@ -155,8 +172,10 @@ type alias EcoConfig =
     , appendSplit : Bool
     , stringOrderIntrinsic : Bool
     , valueEq : Bool
+    , valueEqTypes : Bool
     , arrayTemplates : Bool
     , spanIntrinsics : Bool
+    , stringTemplates : Maybe Bool
     , projectionLayouts : Bool
     , stringTinySliceLimit : Int
     , hashIntrinsic : Bool
@@ -767,8 +786,10 @@ default =
     , appendSplit = True
     , stringOrderIntrinsic = True
     , valueEq = True
+    , valueEqTypes = False
     , arrayTemplates = True
     , spanIntrinsics = True
+    , stringTemplates = Nothing
     , projectionLayouts = False
     , stringTinySliceLimit = 128
     , hashIntrinsic = True
@@ -846,6 +867,15 @@ devDefaults =
     }
 
 
+{-| Whether String's and elm/parser's callback calls are emitted as their
+template ops: `stringTemplates` when the configuration sets it, and
+`spanIntrinsics` otherwise.
+-}
+stringTemplatesOn : EcoConfig -> Bool
+stringTemplatesOn cfg =
+    Maybe.withDefault cfg.spanIntrinsics cfg.stringTemplates
+
+
 {-| One setting a build profile forces: its `eco-config.json` key as a dotted
 path (`"repr.taggedUnions"`), the value it is forced to, and how to read and
 set it on an `EcoConfig`.
@@ -865,7 +895,12 @@ implement (eco-jvmc names the switch when one gets through, JVM_CGEN_003), or,
 for `list.chunks`, keeps the List templates that give `List.map` its native
 callback order (JVM_LIST_001), or, for `projectionLayouts`, turns on the
 `layout` of every projection, which the JVM's per-layout classes are keyed by
-(JVM_CGEN_009). Every other setting stays the user's.
+(JVM_CGEN_009), or, for `hashIntrinsic`, `hashedSpine` and `arrayTemplates`,
+keeps on the hash ops and JsArray callback ops the JVM lowering implements since
+phase 5 (plans/jvm-phase5-05-compiler-switches.md, H16), or, for
+`stringTemplates`, turns on the String and elm/parser callback ops the JVM
+lowers since phase 5 while `spanIntrinsics` stays off, so that a jar build
+always gets them. Every other setting stays the user's.
 
 `test/jvm/eco-jvm-profile.json`, which the JVM test corpus is compiled with,
 sets exactly these keys to these values; `Compiler.ConfigJvmProfileTest` and
@@ -889,14 +924,15 @@ jvmProfile =
     , ProfileSetting "sretFresh" False .sretFresh (\b c -> { c | sretFresh = b })
     , ProfileSetting "sretTailFuncs" False .sretTailFuncs (\b c -> { c | sretTailFuncs = b })
     , ProfileSetting "psplitParams" False .psplitParams (\b c -> { c | psplitParams = b })
-    , ProfileSetting "hashIntrinsic" False .hashIntrinsic (\b c -> { c | hashIntrinsic = b })
-    , ProfileSetting "hashedSpine" False .hashedSpine (\b c -> { c | hashedSpine = b })
+    , ProfileSetting "hashIntrinsic" True .hashIntrinsic (\b c -> { c | hashIntrinsic = b })
+    , ProfileSetting "hashedSpine" True .hashedSpine (\b c -> { c | hashedSpine = b })
     , ProfileSetting "list.chunks" True (\c -> c.list.chunks) (\b c -> { c | list = setChunks b c.list })
     , ProfileSetting "bytesFusion.enabled" False (\c -> c.bytesFusion.enabled) (\b c -> { c | bytesFusion = setFusionEnabled b c.bytesFusion })
     , ProfileSetting "bytesFusion.decode" False (\c -> c.bytesFusion.decode) (\b c -> { c | bytesFusion = setFusionDecode b c.bytesFusion })
     , ProfileSetting "kernelGcLeaf" False .kernelGcLeaf (\b c -> { c | kernelGcLeaf = b })
-    , ProfileSetting "arrayTemplates" False .arrayTemplates (\b c -> { c | arrayTemplates = b })
+    , ProfileSetting "arrayTemplates" True .arrayTemplates (\b c -> { c | arrayTemplates = b })
     , ProfileSetting "spanIntrinsics" False .spanIntrinsics (\b c -> { c | spanIntrinsics = b })
+    , ProfileSetting "stringTemplates" True stringTemplatesOn (\b c -> { c | stringTemplates = Just b })
     , ProfileSetting "projectionLayouts" True .projectionLayouts (\b c -> { c | projectionLayouts = b })
     ]
 
@@ -998,8 +1034,10 @@ decoderWith base =
         |> D.apply (D.optionalField "appendSplit" D.bool base.appendSplit)
         |> D.apply (D.optionalField "stringOrderIntrinsic" D.bool base.stringOrderIntrinsic)
         |> D.apply (D.optionalField "valueEq" D.bool base.valueEq)
+        |> D.apply (D.optionalField "valueEqTypes" D.bool base.valueEqTypes)
         |> D.apply (D.optionalField "arrayTemplates" D.bool base.arrayTemplates)
         |> D.apply (D.optionalField "spanIntrinsics" D.bool base.spanIntrinsics)
+        |> D.apply (D.optionalField "stringTemplates" (D.map Just D.bool) base.stringTemplates)
         |> D.apply (D.optionalField "projectionLayouts" D.bool base.projectionLayouts)
         |> D.apply (D.optionalField "stringTinySliceLimit" D.int base.stringTinySliceLimit)
         |> D.apply (D.optionalField "hashIntrinsic" D.bool base.hashIntrinsic)
@@ -1806,6 +1844,21 @@ hash cfg =
 
                 else
                     [ "span=0" ]
+               )
+            ++ (if stringTemplatesOn cfg == cfg.spanIntrinsics then
+                    []
+
+                else if stringTemplatesOn cfg then
+                    [ "stmpl=1" ]
+
+                else
+                    [ "stmpl=0" ]
+               )
+            ++ (if cfg.valueEqTypes then
+                    [ "veqty=1" ]
+
+                else
+                    []
                )
             ++ (if cfg.bytesFusion.decode then
                     []

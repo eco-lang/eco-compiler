@@ -51,6 +51,8 @@ public final class AutoDecode {
         long integer;
         double number;
         String text;
+        /** STRING: the Elm String the text was read from, when there is one (else null). */
+        Object word;
         final List<TNode> kids = new ArrayList<>();
         final List<String> keys = new ArrayList<>();
 
@@ -95,6 +97,7 @@ public final class AutoDecode {
                 case STRING -> {
                     t.type = TType.STRING;
                     t.text = cur.str;
+                    t.word = cur.word;
                 }
                 case ARRAY, OBJECT -> {
                     t.type = cur.kind == JsonMapping.Kind.OBJECT ? TType.OBJECT : TType.ARRAY;
@@ -173,12 +176,17 @@ public final class AutoDecode {
         return result;
     }
 
+    /** A STRING node's Elm String: the value it was read from (no copy), else one made from its text. */
+    private static Object stringValue(TNode n) {
+        return n.word != null ? n.word : Rt.fromJavaString(n.text);
+    }
+
     private static Object scalarValue(TNode n) {
         return switch (n.type) {
             case BOOL -> n.bool ? Boolean.TRUE : Boolean.FALSE;
             case INT -> JsonValue.makeInt(n.integer);
             case FLOAT -> JsonValue.makeFloat(n.number);
-            case STRING -> Rt.fromJavaString(n.text);
+            case STRING -> stringValue(n);
             default -> JsonValue.NULL;
         };
     }
@@ -653,7 +661,7 @@ public final class AutoDecode {
             }
             case TypeTable.PRIM_STRING -> {
                 if (n.type == TType.STRING) {
-                    put(Rt.fromJavaString(n.text));
+                    put(stringValue(n));
                     return true;
                 }
                 return fail(n, "a STRING");

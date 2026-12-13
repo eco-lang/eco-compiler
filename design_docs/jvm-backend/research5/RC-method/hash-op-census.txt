@@ -1,0 +1,66 @@
+== off HashTypedTest
+     54 Eco_Kernel_FNV_hash
+     37 Eco_Kernel_FNV_hashed
+      3 Eco_Kernel_FNV_hashed_Int
+== off HashedSpineTest
+      3 Eco_Kernel_FNV_hash
+     18 Eco_Kernel_FNV_hashed
+      3 Eco_Kernel_FNV_hashed_Int
+      5 Eco_Kernel_FNV_value
+== off HashedWorkerTest
+      3 Eco_Kernel_FNV_hash
+     33 Eco_Kernel_FNV_hashed
+      4 Eco_Kernel_FNV_value
+== on HashTypedTest
+     27 eco.hash
+      2 eco.hashed.view
+     26 eco.hash.finish
+    117 eco.hash.mix
+     17 eco.hash.walk
+     35 Eco_Kernel_FNV_hashed
+      3 Eco_Kernel_FNV_hashed_Int
+      2 hash_slot
+== on HashedSpineTest
+      2 eco.hash
+      4 eco.hashed.value
+      8 eco.hashed.view
+     14 Eco_Kernel_FNV_hashed
+      3 Eco_Kernel_FNV_hashed_Int
+      8 hash_slot
+== on HashedWorkerTest
+      8 _64$hashed
+      3 _68$hashed
+      3 _71$hashed
+      2 _72$hashed
+      2 eco.hash
+      3 eco.hashed.value
+     15 eco.hashed.view
+     21 Eco_Kernel_FNV_hashed
+     15 hash_slot
+== on HashedViewTest
+      5 eco.hash
+     10 eco.hashed.value
+     18 eco.hashed.view
+      1 eco.hash.finish
+      3 eco.hash.mix
+     25 Eco_Kernel_FNV_hashed
+     18 hash_slot
+== on: op forms (all four tests)
+     43 eco.hashed.view %, % : !eco.value, i64 -> !eco.value
+     39 eco.hash.mix %, % <kind = "marker", marker = 7> : i64 -> i64
+     37 eco.hash.mix %, % <kind = "int"> : i64 -> i64
+     32 eco.hash % <kind = "hashed"> : !eco.value -> i64
+     27 eco.hash.finish % : i64
+     15 eco.hashed.value % : !eco.value -> !eco.value
+     14 eco.hash.mix %, % <kind = "marker", marker = 11> : i64 -> i64
+     12 eco.hash.mix %, % <kind = "string"> : !eco.value -> i64
+     10 eco.hash.walk %, %, % <depth = 1> : !eco.value
+      6 eco.hash.mix %, % <kind = "hashed"> : !eco.value -> i64
+      5 eco.hash.mix %, % <kind = "float"> : f64 -> i64
+      4 eco.hash.walk %, %, % <depth = 2> : !eco.value
+      4 eco.hash.mix %, % <kind = "char"> : i32 -> i64
+      3 eco.hash.walk %, %, % <depth = 3> : !eco.value
+      3 eco.hash.mix %, % <kind = "boolword"> : !eco.value -> i64
+      3 eco.hash % <kind = "value"> : !eco.value -> i64
+      2 eco.hashed.value % : !eco.value -> i64
+      1 eco.hash % <kind = "string"> : !eco.value -> i64

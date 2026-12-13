@@ -221,6 +221,63 @@ public final class JsArrays {
         return arr instanceof int[] a ? a : EMPTY_CHARS;
     }
 
+    // --- Typed views for the array templates (JVM phase 5 H11) --------------------------------------
+    //
+    // The operand of an eco.array.* template expanded at its call site (EcoToJvmArray.cpp) is read
+    // through one of these: the array in its element class, the zero-length array of that class for any
+    // zero-length array (the shared empty JsArray is an Object[], so a typed cast must never meet it),
+    // and a ClassCastException for a non-empty array of another class (a kind mismatch, which
+    // longs/doubles/chars would silently answer as empty). Small, so that they inline at the call site.
+
+    /** The Int elements of {@code arr} (an Int JsArray, or any empty one); do not write. */
+    public static long[] longsOf(Object arr) {
+        if (arr instanceof long[] a) {
+            return a;
+        }
+        return emptyOr(arr, EMPTY_LONGS);
+    }
+
+    /** The Float elements of {@code arr} (a Float JsArray, or any empty one); do not write. */
+    public static double[] doublesOf(Object arr) {
+        if (arr instanceof double[] a) {
+            return a;
+        }
+        return emptyOr(arr, EMPTY_DOUBLES);
+    }
+
+    /** The Char code points of {@code arr} (a Char JsArray, or any empty one); do not write. */
+    public static int[] charsOf(Object arr) {
+        if (arr instanceof int[] a) {
+            return a;
+        }
+        return emptyOr(arr, EMPTY_CHARS);
+    }
+
+    /** The boxed elements of {@code arr} (a boxed-kind JsArray, or any empty one); do not write. */
+    public static Object[] objectsOf(Object arr) {
+        if (arr instanceof Object[] a) {
+            return a;
+        }
+        return emptyOr(arr, EMPTY);
+    }
+
+    /**
+     * The element count of {@code eco.array.initialize} (JsArray.initialize) of {@code size}: 0 for a size
+     * at most 0; an ArithmeticException beyond an int, as the kernel's {@code Math.toIntExact}.
+     */
+    public static int templateSize(long size) {
+        return size <= 0 ? 0 : Math.toIntExact(size);
+    }
+
+    /** {@code empty} when {@code arr} is a zero-length JsArray; otherwise a kind mismatch (out of line). */
+    private static <T> T emptyOr(Object arr, T empty) {
+        if (length(arr) == 0) {
+            return empty;
+        }
+        throw new ClassCastException("JsArray of kind " + kind(arr) + " read as "
+                + empty.getClass().getComponentType() + " elements by an array template");
+    }
+
     private static final long[] EMPTY_LONGS = new long[0];
     private static final double[] EMPTY_DOUBLES = new double[0];
     private static final int[] EMPTY_CHARS = new int[0];

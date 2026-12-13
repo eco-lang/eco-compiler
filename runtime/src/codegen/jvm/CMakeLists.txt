@@ -64,6 +64,10 @@ set(_eco_jvm_lowering_srcs
     EcoToJvmCall.cpp
     EcoToJvmClosures.cpp
     EcoToJvmList.cpp
+    EcoToJvmHash.cpp
+    EcoToJvmArray.cpp
+    EcoToJvmUncons.cpp
+    EcoToJvmString.cpp
     EcoToJvmShapes.cpp
     JvmSymbols.cpp
     JvmTypes.cpp
