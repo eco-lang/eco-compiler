@@ -18,6 +18,7 @@ does not fuse past it (test/codegen/pap_extend_stage_hint_fusion.mlir).
 
 -}
 
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: _stage_hint = 1
 -- CHECK: round0: 13
 -- CHECK-NEXT: round1: 22

@@ -31,6 +31,7 @@ it is filled, so the concurrent tenure job does not copy it from under the write
 -}
 
 -- CHECK: BytesFusedEncodeCursorSurvivesGCTest: "mismatches=0 width=4004"
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: eco.span.write %
 
 import Bytes exposing (Bytes, Endianness(..))

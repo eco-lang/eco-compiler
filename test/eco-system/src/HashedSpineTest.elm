@@ -19,6 +19,7 @@ The Bools are the same on both backends.
 -- CHECK: spineHashes: [True,True,True,True,True,True,True,True,True,True]
 -- CHECK: spineEquality: [True,True,True,True,True,True,True,True,True,True]
 -- CHECK: intSpine: [True,True,True]
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: hash_slot
 -- CHECK-MLIR: eco.hashed.view
 

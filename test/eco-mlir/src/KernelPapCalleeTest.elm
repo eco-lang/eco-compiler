@@ -15,6 +15,7 @@ would be lambdas instead.
 
 -- CHECK: appended: ["xa","xb"]
 -- CHECK: containing: ["ab","b"]
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: "eco.list.map"({{[^)]*}}) <{callee = @String_append_$_{{[0-9]+}}
 -- CHECK-MLIR: "eco.list.filter"({{[^)]*}}) <{callee = @String_contains_$_{{[0-9]+}}
 

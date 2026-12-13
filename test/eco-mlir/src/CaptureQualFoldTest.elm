@@ -26,6 +26,7 @@ test/eco-elm/src/CaptureQualMapTest.elm.
 -- CHECK: doubled: [2,4,6]
 -- CHECK: squared: [1,4,9]
 -- CHECK: shifted: [11,12,13]
+-- CHECK-MODE: optimized
 -- CHECK-MLIR-NOT: generic_apply
 -- CHECK-MLIR-NOT: segmentation_unknown
 

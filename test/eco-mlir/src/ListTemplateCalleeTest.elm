@@ -16,6 +16,7 @@ The results are checked too.
 -- CHECK: fsum: 10.5
 -- CHECK: rev: [3,2,1]
 -- CHECK: set: [1,2,3]
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: "eco.list.foldl"({{[^)]*}}) <{callee = @Basics_add_$_{{[0-9]+}}, in_kinds = array<i64: 1>
 -- CHECK-MLIR: "eco.list.foldl"({{[^)]*}}) <{callee = @Basics_add_$_{{[0-9]+}}, in_kinds = array<i64: 2>
 -- CHECK-MLIR: "eco.list.foldl"({{[^)]*}}) <{callee = @List_cons_$_{{[0-9]+}}

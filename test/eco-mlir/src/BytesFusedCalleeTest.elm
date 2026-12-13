@@ -11,6 +11,7 @@ results are checked too.
 
 -- CHECK: lambda: Just 6
 -- CHECK: pap: Just 6
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: eco.span.read
 -- CHECK-MLIR: eco.int.mul %value, %arg0 : i64
 -- CHECK-MLIR: _fast_evaluator = @BytesFusedCalleeTest_add3_$_{{[0-9]+}}

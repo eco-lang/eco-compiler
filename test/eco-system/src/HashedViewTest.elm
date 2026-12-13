@@ -29,6 +29,7 @@ The Bools are the same on both backends.
 -- CHECK: show: Pair (Leaf 1) (Named "x" [Leaf 2])
 -- CHECK: interned: 3
 -- CHECK: afterGc: [True,True,True]
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: eco.hashed.view
 -- CHECK-MLIR: hash_slot
 

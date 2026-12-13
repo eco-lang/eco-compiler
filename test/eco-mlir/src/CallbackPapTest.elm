@@ -24,6 +24,7 @@ The results are checked too.
 -- CHECK: filterChar: "abc"
 -- CHECK: eqChar: [False,True,False]
 -- CHECK: tagged: (50000,"x50000")
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: "eco.list.map"({{[^)]*}}) <{callee = @CallbackPapTest_add3_$_{{[0-9]+}}
 -- CHECK-MLIR: "eco.list.foldl"({{[^)]*}}) <{callee = @CallbackPapTest_scaled_$_{{[0-9]+}}
 -- CHECK-MLIR: "eco.list.filter"({{[^)]*}}) <{callee = @String_startsWith_$_{{[0-9]+}}

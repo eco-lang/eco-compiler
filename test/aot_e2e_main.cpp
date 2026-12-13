@@ -327,6 +327,15 @@ std::string truncated_tail(const std::string& s, std::size_t cap = 4096) {
     return "... (truncated) ...\n" + s.substr(s.size() - cap);
 }
 
+// Returns whether `ECO_E2E_DEV_MODE` asks for dev mode (set, not empty and not `0`): the
+// programs are compiled without `--optimize` and lowered at `-O0`, as `eco make` builds them in
+// dev mode (plans/dev-and-optimized-modes.md, phase 3). The MLIR caches under build/test do not
+// record the mode: wipe them when switching.
+bool e2eDevMode() {
+    const char* e = std::getenv("ECO_E2E_DEV_MODE");
+    return e && *e && !(e[0] == '0' && e[1] == '\0');
+}
+
 ProcResult compile_to_mlir(const TestCase& tc, const std::string& mlir_out) {
     // Per-test builddir name (under <pkg>/eco-stuff/<version>/<name>/, which
     // holds that test's d.dat/i.dat AND its per-module .eci/.ecot) so
@@ -347,16 +356,19 @@ ProcResult compile_to_mlir(const TestCase& tc, const std::string& mlir_out) {
         "sh", "-c", kNodeBigStackScript, "sh",
         ECO_BOOT_2_RUNNER,
         "make",
-        // Optimized mode, with Debug allowed: the test programs print through Debug.log
-        // (plans/dev-and-optimized-modes.md).
-        "--optimize",
-        "--debug",
         std::string("--builddir=") + builddir,
         "--kernel-package", "eco/compiler",
         local_package,
     };
     if (ecoSystem)
         argv.push_back(std::string("--local-package=eco/experimental=") + ECO_EXPERIMENTAL_DIR);
+    // Optimized mode, with Debug allowed (the test programs print through Debug.log), unless
+    // ECO_E2E_DEV_MODE asks for dev mode, which allows Debug without a flag
+    // (plans/dev-and-optimized-modes.md).
+    if (!e2eDevMode()) {
+        argv.push_back("--optimize");
+        argv.push_back("--debug");
+    }
     argv.push_back(std::string("--output=") + mlir_out);
     argv.push_back(tc.elm_file);
     std::vector<std::string> env = {
@@ -372,6 +384,8 @@ ProcResult lower_to_elf(const std::string& mlir_in, const std::string& elf_out,
         mlir_in,
         "-o", elf_out,
     };
+    if (e2eDevMode())
+        argv.push_back("-O=0");
     // Test hook: inject extra eco-boot-native flags (e.g.
     // ECO_AOT_EXTRA_FLAGS="--parallel-opt=dev") to validate the AOT backend
     // under different codegen configurations without touching the harness.

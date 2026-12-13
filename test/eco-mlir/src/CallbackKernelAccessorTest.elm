@@ -25,6 +25,7 @@ The results are checked too.
 -- CHECK: map2: [11,22]
 -- CHECK: names: [1,2]
 -- CHECK: arrayNames: [3,4]
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: "eco.list.any"({{[^)]*}}) <{callee = @Basics_isNaN_$_{{[0-9]+}}
 -- CHECK-MLIR-NOT: "generic_apply"
 -- CHECK-MLIR-NOT: "segmentation_unknown"

@@ -15,6 +15,7 @@ No call of the String kernels is left. The results are checked too.
 -- CHECK: global: "bcd"
 -- CHECK: unknown: ["ABC","bcd"]
 -- CHECK: any: True
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: "eco.string.foldl"({{[^)]*}}) <{callee = @StringTemplateTiersTest_lambda_{{[0-9]+}}$cap
 -- CHECK-MLIR: "eco.string.map"({{[^)]*}}) <{callee = @StringTemplateTiersTest_shift_{{[^,]*}}, result_kind = 3 : i64
 -- CHECK-MLIR: "eco.string.map"({{[^)]*}}) <{result_kind = 3 : i64

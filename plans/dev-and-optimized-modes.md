@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-12
-remaining: "Phases 1 and 2 done 2026-12-12 (committed). Phase 3 (dev-mode coverage, then PRs one at a time): PR 43 cherry-picked, PR 44 and PR 55 done as devDefaults (optLevel 0; eight front-end passes off), PR 47 reverted, all 2026-12-12; full gate and bootstrap GREEN on them 2026-12-12; PR 45 swept 2026-12-13 (no run-time cost; decision open); dev-mode E2E coverage not started."
+remaining: "Phases 1 and 2 done 2026-12-12 (committed). Phase 3 (dev-mode coverage, then PRs one at a time): PR 43 cherry-picked, PR 44 and PR 55 done as devDefaults (optLevel 0; eight front-end passes off), PR 47 reverted, all 2026-12-12; full gate and bootstrap GREEN on them 2026-12-12; PR 45 swept 2026-12-13, then applied as kMinFnsToSplit 256 / divisor 128; dev-mode E2E coverage: ECO_E2E_DEV_MODE switch added to the E2E/AOT/stress harnesses (2026-12-13, uncommitted), 17 tests marked `-- CHECK-MODE: optimized` (their CHECK-MLIR lines skipped in dev mode); dev run JIT 3440/0, AOT 1643/0, stress 115/0; open: a dev-mode gate step; full gate + bootstrap GREEN 2026-12-13."
 ---
 
 # Dev mode and optimized mode for native builds

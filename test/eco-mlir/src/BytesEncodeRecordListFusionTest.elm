@@ -26,6 +26,7 @@ is deliberately field by field, so it is not fused.
 
 -- CHECK: width: 34
 -- CHECK: decoded: "count 2: 7 1.5 -3 9; 4294967295 -0.25 32767 255"
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: eco.span.write_scalar {{.*}} f64(
 
 import Bytes exposing (Bytes, Endianness(..))

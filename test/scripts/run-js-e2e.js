@@ -155,7 +155,8 @@ function extractCheckPatterns(content) {
             const wordEnd = ws < 0 ? -1 : base + ws;
             if (colon >= 0 && (wordEnd < 0 || colon < wordEnd)) {
                 const word = line.slice(base + 1, colon);
-                if (!word.startsWith('MLIR')) {
+                // `-- CHECK-MODE:` is a harness directive, not a CHECK (CheckPatterns.hpp).
+                if (!word.startsWith('MLIR') && word !== 'MODE') {
                     throw new Error('unsupported CHECK variant in test file: ' + line.slice(pos, colon + 1) +
                         ' (supported: CHECK, CHECK-NOT, CHECK-DAG, CHECK-SAME, CHECK-NEXT, CHECK-LABEL)');
                 }

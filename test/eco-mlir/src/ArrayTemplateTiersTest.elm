@@ -15,6 +15,7 @@ No call of the `Elm_Kernel_JsArray_map` kernel is left. The sums are checked too
 -- CHECK: captured: 4720
 -- CHECK: double: 4680
 -- CHECK: unknown: [2380,7140]
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{callee = @ArrayTemplateTiersTest_lambda_{{[0-9]+}}$cap, elem_kind = 1 : i64
 -- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{callee = @ArrayTemplateTiersTest_double_{{[^,]*}}, elem_kind = 1 : i64
 -- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{elem_kind = 1 : i64

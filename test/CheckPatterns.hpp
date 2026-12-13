@@ -261,14 +261,15 @@ inline std::vector<CheckPattern> extractCheckPatternsImpl(
                 // "CHECK-..." in comments would trip this. The `MLIR` word
                 // family ("-- CHECK-MLIR:" / "-- CHECK-MLIR-NOT:") is a
                 // separate directive family parsed by a second
-                // extractCheckPatterns pass (ElmE2ETestBase) — exempt.
+                // extractCheckPatterns pass (ElmE2ETestBase) — exempt, and so
+                // is "-- CHECK-MODE:", a process directive (below).
                 size_t colon = line.find(':', pos + f.bareBase.size());
                 size_t wordEnd = line.find_first_of(" \t", pos + f.bareBase.size());
                 if (colon != std::string::npos &&
                     (wordEnd == std::string::npos || colon < wordEnd)) {
                     size_t wordStart = pos + f.bareBase.size() + 1;
                     std::string word = line.substr(wordStart, colon - wordStart);
-                    if (word.rfind("MLIR", 0) != 0) {
+                    if (word.rfind("MLIR", 0) != 0 && word != "MODE") {
                         unknown = line.substr(pos, colon - pos + 1);
                     }
                 }
@@ -699,6 +700,13 @@ inline std::string verifyPatterns(const std::string& output,
 //                    through Mlir.Pretty, not bytecode), as ECO_TEXT_MLIR=1 does for
 //                    every test, so that the text printer stays covered and checked
 //                    end to end. The other runners ignore it.
+//   -- CHECK-MODE: optimized
+//                    the test's CHECK-MLIR lines describe optimized-mode codegen,
+//                    made by passes that dev mode turns off (fusion, eta-expansion,
+//                    LSS; plans/dev-and-optimized-modes.md). When ECO_E2E_DEV_MODE
+//                    asks for dev mode, the JIT harness skips those lines and still
+//                    runs the program and checks its output. `optimized` is the
+//                    only value; any other is an error. The other runners ignore it.
 //
 // Child-environment directives (plans/kernel-lib-bug-fixes.md, "Shared
 // infrastructure"). Applied by the JIT harness (ElmE2ETestBase.hpp
@@ -875,6 +883,21 @@ inline std::optional<std::string> compileErrorDirective(const std::string& conte
 inline bool textMlirDirective(const std::string& content) {
     bool found = false;
     detail::forEachDirectiveLine(content, "-- TEXT-MLIR:", [&](const std::string&) { found = true; });
+    return found;
+}
+
+/// Whether the test has `-- CHECK-MODE: optimized` (its CHECK-MLIR lines hold in
+/// optimized mode only). Throws std::runtime_error on any other value.
+inline bool checkModeOptimizedDirective(const std::string& content) {
+    bool found = false;
+    detail::forEachDirectiveLine(content, "-- CHECK-MODE:", [&](const std::string& rest) {
+        const auto b = rest.find_first_not_of(" \t");
+        const auto e = rest.find_last_not_of(" \t");
+        const std::string v = b == std::string::npos ? "" : rest.substr(b, e - b + 1);
+        if (v != "optimized")
+            throw std::runtime_error("-- CHECK-MODE: '" + v + "' (the only mode is 'optimized')");
+        found = true;
+    });
     return found;
 }
 

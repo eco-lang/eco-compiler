@@ -25,6 +25,7 @@ post-inline constructor forms (`U8 n`) the way the header recogniser accepts `U3
 -}
 
 -- CHECK: FusionGlobalMapFnTest: 7
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: scf.while
 -- CHECK-MLIR: eco.span.write %
 

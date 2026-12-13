@@ -36,6 +36,7 @@ import Html exposing (text)
 
 
 -- CHECK: r: 22
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: _fast_evaluator = @PapCopyStampTest_enc_$_
 
 

@@ -522,11 +522,27 @@ inline void ensureMlirDirExists(const std::string& testDir) {
     std::filesystem::create_directories(mlirDir);
 }
 
-// The build mode of every E2E compile: optimized mode, with Debug allowed, since the test
-// programs print through Debug.log. The suites test the compiler as standard builds use it, so a
-// change to dev mode's defaults cannot change what they compile (plans/dev-and-optimized-modes.md,
-// phase 2). Dev mode has its own coverage.
-inline constexpr const char* kE2EModeFlags = " --optimize --debug";
+// Returns whether `ECO_E2E_DEV_MODE` asks for dev mode: set, not empty and not `0`.
+inline bool e2eDevMode() {
+    const char* e = std::getenv("ECO_E2E_DEV_MODE");
+    return e && *e && !(e[0] == '0' && e[1] == '\0');
+}
+
+// Returns the build-mode flags of every E2E compile. By default optimized mode, with Debug
+// allowed, since the test programs print through Debug.log: the suites test the compiler as
+// standard builds use it, so a change to dev mode's defaults cannot change what they compile
+// (plans/dev-and-optimized-modes.md, phase 2). With `ECO_E2E_DEV_MODE` set, dev mode instead (no
+// flag; Debug is allowed there), which is dev mode's own coverage (phase 3). The MLIR caches under
+// build/test do not record the mode: wipe them when switching.
+inline const char* e2eModeFlags() {
+    return e2eDevMode() ? "" : " --optimize --debug";
+}
+
+// Returns whether the CHECK-MLIR lines of the test with source `content` apply in this run: always,
+// except for a test marked `-- CHECK-MODE: optimized` when dev mode is asked for (CheckPatterns.hpp).
+inline bool mlirChecksApply(const std::string& content) {
+    return !(e2eDevMode() && eco_test::checkModeOptimizedDirective(content));
+}
 
 inline CompileResult compileElmToMlir(const std::string& testDir, const std::string& elmPath, const std::string& buildDir = "", const std::string& extraFlags = "") {
     CompileResult result;
@@ -547,7 +563,7 @@ inline CompileResult compileElmToMlir(const std::string& testDir, const std::str
     // Big stack (NodeBigStack.hpp): the Stage-1 JS compiler recurses deeply on very wide
     // programs and otherwise overflows, writing a truncated .mlir while still exiting 0.
     std::string compileCmd = "cd \"" + testDir + "\" && " + getGuidaEnv() + "sh -c '" + kNodeBigStackScript + "' sh \"" + guidaPath +
-                             "\" make \"" + elmPath + "\" --output=\"" + result.mlirPath + "\"" + kE2EModeFlags + textMlirFlag;
+                             "\" make \"" + elmPath + "\" --output=\"" + result.mlirPath + "\"" + e2eModeFlags() + textMlirFlag;
     if (!buildDir.empty()) {
         compileCmd += " --builddir=\"" + buildDir + "\"";
     }
@@ -598,7 +614,7 @@ inline std::string runCompileErrorTest(const std::string& testDir, const std::st
     }
     const std::string out = testDir + "/eco-stuff/mlir/" + buildDir + ".compile-error.mlir";
     std::string cmd = "cd \"" + testDir + "\" && " + getGuidaEnv() + "sh -c '" + kNodeBigStackScript + "' sh \"" + getGuidaPath() +
-                      "\" make \"" + elmPath + "\" --output=\"" + out + "\" --builddir=\"" + buildDir + "\"" + kE2EModeFlags + extraFlags;
+                      "\" make \"" + elmPath + "\" --output=\"" + out + "\" --builddir=\"" + buildDir + "\"" + e2eModeFlags() + extraFlags;
     auto [exitCode, output] = executeCommand(cmd);
     const bool produced = std::filesystem::exists(out);
     std::filesystem::remove(out);
@@ -1061,7 +1077,7 @@ inline void runElmTestFromMlir(const std::string& mlirPath,
     // CHECK-MLIR runs before JIT execution so an MLIR-shape regression
     // surfaces with a precise diagnostic instead of being lost behind
     // a runtime crash or a wrong-output failure.
-    if (!checkMlirPatterns.empty()) {
+    if (!checkMlirPatterns.empty() && mlirChecksApply(elmContent)) {
         std::string mlirText = readMlirAsText(mlirPath);
         std::string error = verifyE2EPatterns(mlirText, checkMlirPatterns);
         if (!error.empty()) {
@@ -1183,7 +1199,7 @@ inline int runElmProgramForProcessCheck(const std::string& mlirPath,
         throw std::runtime_error("MLIR file not found: " + mlirPath +
                                  " (should have been compiled in Phase 1)");
     }
-    if (!checkMlirPatterns.empty()) {
+    if (!checkMlirPatterns.empty() && mlirChecksApply(elmContent)) {
         std::string mlirText = readMlirAsText(mlirPath);
         std::string error = verifyE2EPatterns(mlirText, checkMlirPatterns);
         if (!error.empty()) {

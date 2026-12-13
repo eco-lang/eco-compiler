@@ -16,6 +16,7 @@ apply of two arguments, which always goes through the runtime.
 
 -}
 
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: _stage_hint = 1
 -- CHECK: i0: 7
 -- CHECK-NEXT: i1: 5

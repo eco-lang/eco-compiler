@@ -25,6 +25,7 @@ compiler/src/Builder/Generate.elm) resolves, making the whole encoder fuse and t
 -}
 
 -- CHECK: FusionPartialOpaqueTest: 4
+-- CHECK-MODE: optimized
 -- CHECK-MLIR: eco.span.alloc %{{.*}}!eco.span.cursor<bytes, u8>
 -- CHECK-MLIR: eco.bytes.encoder_write
 -- CHECK-MLIR: eco.span.write %
