@@ -1,5 +1,6 @@
 package eco.kernel.io.proc;
 
+import eco.kernel.platform.KSlot;
 import eco.kernel.io.stream.Streams;
 import eco.kernel.platform.ElmProcess;
 import eco.kernel.platform.EventLoop;
@@ -10,6 +11,7 @@ import eco.runtime.Closure;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Tuple3;
 import java.io.IOException;
 import java.util.List;
@@ -107,13 +109,13 @@ public final class ChildProcessManager implements Manager {
         EventLoop.drain();
         // Step 4.
         Object streams = external
-                ? Rt.custom(0, new Object[] {Rt.tuple3(ids[0], ids[1], ids[2])})
+                ? Rt.custom(0, new Object[] {Shapes.tuple3JJJ(ids[0], ids[1], ids[2])})
                 : Empty.INSTANCE;
-        router.sendToApp(Closure.apply1(onInit, Rt.tuple2(proc, streams)));
+        router.sendToApp(new KSlot().set(Rt.tuple2(proc, streams)).mapBy(onInit));
         EventLoop.drain();
         if (ch.err != 0) {
             // Step 5.
-            router.sendToApp(Closure.apply1(onExit, Rt.tuple2((long) -ch.err, 0L)));
+            router.sendToApp(new KSlot().set(Shapes.tuple2JJ(-ch.err, 0L)).mapBy(onExit));
             EventLoop.drain();
         }
     }
@@ -133,8 +135,8 @@ public final class ChildProcessManager implements Manager {
         Object onExit = c.get(2);
         return Rt.custom(0, new Object[] {
             c.get(0),
-            Closure.ofFn1(x -> Closure.apply1(f, Closure.apply1(onInit, x))),
-            Closure.ofFn1(x -> Closure.apply1(f, Closure.apply1(onExit, x))),
+            KSlot.compose(f, onInit),
+            KSlot.compose(f, onExit),
         });
     }
 }

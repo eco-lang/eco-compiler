@@ -401,7 +401,8 @@ const KNOWN = {
     'SKIP-JVM': 'applied (skip; reason mandatory)', 'JS-ONLY': 'applied (skip, as native)',
     'LINUX-ONLY': 'applied (skip off Linux)',
     'FLAGS': 'applied (JSON through -Deco.flags.file)',
-    'BOXES': 'ignored (JIT box census)', 'XFAIL-BOXES': 'ignored (JIT box census)',
+    'BOXES': 'applied (box census agent; report-only unless --enforce-boxes)',
+    'XFAIL-BOXES': 'applied (with BOXES)',
     'XFAIL-NATIVE': 'ignored (native only)', 'TEXT-MLIR': 'ignored (JIT only)',
     'SKIP-JS': 'ignored (JS runner)', 'SKIP-AOT': 'ignored (AOT runner)',
     'DIVERGENCE': 'ignored (prose)', 'ELM': 'ignored (prose)', 'INTERNAL': 'ignored (prose)',
@@ -449,7 +450,21 @@ function parseTest(content, opts = {}) {
     for (const [name] of t.env) {
         if (t.unset.includes(name)) throw new Error('ENV and UNSETENV both name ' + name);
     }
-    extractCount(content, '-- BOXES:');   // validated, as the C++ reader does, then ignored
+    // -- BOXES: n and -- XFAIL-BOXES: (CheckPatterns.hpp extractBoxesDirective, xfailBoxesReason) and
+    // the JIT harness's checks on them (ElmE2ETestBase.hpp: XFAIL-BOXES needs BOXES; a BOXES test may
+    // not set or unset the census's variables).
+    t.boxes = extractCount(content, '-- BOXES:');
+    t.xfailBoxes = extractReason(content, '-- XFAIL-BOXES:', 'no reason given');
+    if (t.xfailBoxes !== null && t.boxes === null) throw new Error('-- XFAIL-BOXES: without -- BOXES:');
+    if (t.boxes !== null) {
+        const reserved = (n) => n === 'ECO_INLINE_ALLOC' || n === 'ECO_BOX_CENSUS_OUT';
+        for (const [name] of t.env) {
+            if (reserved(name)) throw new Error('-- ENV: may not set ' + name + ' in a -- BOXES: test');
+        }
+        for (const name of t.unset) {
+            if (reserved(name)) throw new Error('-- UNSETENV: may not name ' + name + ' in a -- BOXES: test');
+        }
+    }
     t.compileError = extractReason(content, '-- COMPILE-ERROR:', 'no description given');
     if (t.compileError !== null && !t.patterns.length) {
         throw new Error('a COMPILE-ERROR test needs CHECK lines describing the error report');

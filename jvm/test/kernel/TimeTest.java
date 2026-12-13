@@ -59,7 +59,7 @@ public final class TimeTest {
         ElmProcess p = EventLoop.rawSpawn((Task) task);
         EventLoop.runEventLoop();
         t.ok("task finished", !p.isLive() && p.root().ctor == Task.SUCCEED);
-        return p.root().value;
+        return p.root().value();
     }
 
     private static void reset() {

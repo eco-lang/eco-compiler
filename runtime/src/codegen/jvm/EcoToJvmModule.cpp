@@ -4,6 +4,7 @@
 
 #include "CodeBuilder.h"
 #include "JvmSsaBuilder.h"
+#include "EcoToJvmClosures.h"
 #include "EcoToJvmFunction.h"
 #include "EcoToJvmShapes.h"
 
@@ -33,7 +34,8 @@ bool knownFuncAttr(llvm::StringRef n) {
 }
 
 // Converts every program class with the partition in `syms`. Returns false on an error.
-bool convertClasses(const SymbolMap &syms, ModuleBuilder &builder, std::vector<std::string> &errors) {
+bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, ModuleBuilder &builder,
+                    std::vector<std::string> &errors) {
     bool ok = true;
     for (const std::string &cls : syms.classes) {
         std::unique_ptr<ClassBuilder> cw_owner = builder.newClass(cls);
@@ -48,17 +50,11 @@ bool convertClasses(const SymbolMap &syms, ModuleBuilder &builder, std::vector<s
                     ok = false;
                 }
             }
-            FunctionConverter fc(syms, cw, f);
+            FunctionConverter fc(syms, plan, cw, f);
             if (std::string e = fc.run(); !e.empty()) {
                 errors.push_back(e);
                 ok = false;
                 continue;
-            }
-            if (f.needs_entry) {
-                if (std::string ee = emitClosureEntry(cw, f); !ee.empty()) {
-                    errors.push_back(ee);
-                    ok = false;
-                }
             }
         }
         if (Status s = cw.finish(); !s) {
@@ -105,6 +101,7 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
 
     // Symbols and classes.
     SymbolMap syms;
+    closures::ClosurePlan plan;
     {
         std::vector<std::string> errs;
         buildSymbolMap(module, opts.partition, syms, errs);
@@ -112,10 +109,21 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
             errors.insert(errors.end(), errs.begin(), errs.end());
             return false;
         }
-        if (!convertClasses(syms, builder, errs)) {
+        // The closure classes and every closure site's form (closures.md), before any function.
+        if (!plan.build(module, syms, opts.partition.package, errs)) {
             errors.insert(errors.end(), errs.begin(), errs.end());
             return false;
         }
+        if (!convertClasses(syms, plan, builder, errs)) {
+            errors.insert(errors.end(), errs.begin(), errs.end());
+            return false;
+        }
+    }
+
+    // Closure classes (closures.md §3-§5): eco/program/Fn, one class per closure key, typed PAPs.
+    if (std::string e = plan.emitClasses(builder); !e.empty()) {
+        errors.push_back(e);
+        return false;
     }
 
     // Shape classes (shapes.md §5): one per narrow record/constructor layout of the module, in key
@@ -124,21 +132,6 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
     for (const std::string &key : shape_keys) {
         if (std::string e = shapes::emitShapeClass(builder, key); !e.empty()) {
             errors.push_back(e);
-        }
-    }
-
-    // Kernel closure entries.
-    if (!syms.kernel_entries.empty()) {
-        std::unique_ptr<ClassBuilder> cw_owner = builder.newClass(syms.kernel_entry_class);
-        ClassBuilder &cw = *cw_owner;
-        cw.setSourceFile("eco-program");
-        for (const std::string &k : syms.kernel_entries) {
-            if (std::string e = emitClosureEntry(cw, *syms.lookup(k)); !e.empty()) {
-                errors.push_back(e);
-            }
-        }
-        if (Status st = cw.finish(); !st) {
-            errors.push_back("class " + syms.kernel_entry_class + ": " + st.error().message);
         }
     }
 
@@ -218,7 +211,8 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
             return false;
         }
     }
-    out.symbol_map = symbolMapText(syms);
+    out.symbol_map = symbolMapText(syms) + plan.mapText();
+    out.closure_stats = plan.statsText();
     return errors.size() == errors_before;
 }
 

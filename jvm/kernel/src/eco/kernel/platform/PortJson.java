@@ -4,10 +4,13 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
+import eco.runtime.JsArrays;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Rt;
+import eco.runtime.Shape;
 import eco.runtime.Shapes;
+import eco.runtime.SlotRow;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
 import eco.runtime.TypeTable;
@@ -337,6 +340,16 @@ public final class PortJson {
         return out.toString();
     }
 
+    /** Slot {@code i} of a shape as JSON, an Int, Float or Char read raw by its kind (no box). */
+    private static void slotToJson(TypeTable t, Shape s, int i, int type, StringBuilder out) {
+        switch (s.kind(i)) {
+            case Shapes.KIND_INT -> out.append(s.getLong(i));
+            case Shapes.KIND_FLOAT -> out.append(number(s.getDouble(i)));
+            case Shapes.KIND_CHAR -> quote(new String(Character.toChars(s.getChar(i))), out);
+            default -> toJson(t, s.get(i), type, out);
+        }
+    }
+
     private static void toJson(TypeTable t, Object v, int type, StringBuilder out) {
         switch (kind(t, type)) {
             case K_INT -> out.append(((Long) v).longValue());
@@ -347,7 +360,7 @@ public final class PortJson {
             case K_STRING -> quote(Rt.str(v), out);
             case K_MAYBE -> {
                 if (v instanceof Custom c && c.arity() == 1) {
-                    toJson(t, c.get(0), ctorArgType(t, type, c.tag(), 0), out);
+                    slotToJson(t, c, 0, ctorArgType(t, type, c.tag(), 0), out);
                 } else {
                     out.append("null");
                 }
@@ -361,20 +374,25 @@ public final class PortJson {
                         out.append(',');
                     }
                     first = false;
-                    toJson(t, c.head(), elem, out);
+                    switch (c.headKind()) {
+                        case Shapes.KIND_INT -> out.append(c.headLong());
+                        case Shapes.KIND_FLOAT -> out.append(number(c.headDouble()));
+                        case Shapes.KIND_CHAR -> quote(new String(Character.toChars(c.headChar())), out);
+                        default -> toJson(t, c.head(), elem, out);
+                    }
                 }
                 out.append(']');
             }
             case K_ARRAY, K_SET, K_DICT -> containerToJson(t, v, type, out);
             case K_TUPLE -> {
-                Object[] items = v instanceof Tuple2 p ? new Object[] {p.get(0), p.get(1)}
-                        : v instanceof Tuple3 p3 ? new Object[] {p3.get(0), p3.get(1), p3.get(2)} : new Object[0];
+                Shape items = v instanceof Shape sh && (v instanceof Tuple2 || v instanceof Tuple3) ? sh : null;
+                int n = items == null ? 0 : items.arity();
                 out.append('[');
-                for (int i = 0; i < items.length; i++) {
+                for (int i = 0; i < n; i++) {
                     if (i > 0) {
                         out.append(',');
                     }
-                    toJson(t, items[i], t.fieldType(t.tupleFirstField(type) + i), out);
+                    slotToJson(t, items, i, t.fieldType(t.tupleFirstField(type) + i), out);
                 }
                 out.append(']');
             }
@@ -392,7 +410,11 @@ public final class PortJson {
                     String name = t.fieldName(fi);
                     quote(name == null ? "" : name, out);
                     out.append(':');
-                    toJson(t, slot < fn ? f.get(slot) : Empty.INSTANCE, t.fieldType(fi), out);
+                    if (slot < fn) {
+                        slotToJson(t, f, slot, t.fieldType(fi), out);
+                    } else {
+                        toJson(t, Empty.INSTANCE, t.fieldType(fi), out);
+                    }
                 }
                 out.append('}');
             }
@@ -408,7 +430,7 @@ public final class PortJson {
                         if (i > 0) {
                             out.append(',');
                         }
-                        toJson(t, c.get(i), ci >= 0 ? t.fieldType(t.ctorFirstField(ci) + i) : -1, out);
+                        slotToJson(t, c, i, ci >= 0 ? t.fieldType(t.ctorFirstField(ci) + i) : -1, out);
                     }
                     out.append(']');
                 }
@@ -453,11 +475,11 @@ public final class PortJson {
                     }
                 }
                 List<Object> elems = new ArrayList<>();
-                if (c.get(2) instanceof Object[] tree) {
-                    collectArrayTree(tree, elems);
+                if (JsArrays.isArray(c.get(2)) && JsArrays.kind(c.get(2)) == 0) {
+                    collectArrayTree(JsArrays.objects(c.get(2)), elems);
                 }
-                if (c.get(3) instanceof Object[] tailArr) {
-                    elems.addAll(List.of(tailArr));
+                if (JsArrays.isArray(c.get(3))) {
+                    addLeaf(c.get(3), elems);
                 }
                 for (Object e : elems) {
                     comma(first, out);
@@ -496,14 +518,22 @@ public final class PortJson {
                 continue;
             }
             Object n = arr[p[0]++];
-            if (n instanceof Custom node && node.arity() == 1 && node.get(0) instanceof Object[] inner) {
-                if (node.tag() == 0) {
-                    stack.push(inner);
+            if (n instanceof Custom node && node.arity() == 1 && JsArrays.isArray(node.get(0))) {
+                Object inner = node.get(0);
+                if (node.tag() != 0) {
+                    addLeaf(inner, elems);
+                } else if (JsArrays.kind(inner) == 0) {
+                    stack.push(JsArrays.objects(inner));
                     pos.push(new int[] {0});
-                } else {
-                    elems.addAll(List.of(inner));
                 }
             }
+        }
+    }
+
+    /** Appends the elements of the JsArray {@code leaf} (a leaf or the tail), boxed, in order. */
+    private static void addLeaf(Object leaf, List<Object> elems) {
+        for (int i = 0, n = JsArrays.length(leaf); i < n; i++) {
+            elems.add(JsArrays.get(leaf, i));
         }
     }
 
@@ -815,15 +845,15 @@ public final class PortJson {
             String num = s.substring(start, p);
             if (!isFloat) {
                 try {
-                    return Long.parseLong(num.startsWith("+") ? "x" : num);
+                    return JNum.ofInt(Long.parseLong(num.startsWith("+") ? "x" : num));
                 } catch (NumberFormatException e) {
                     // from_chars failed: read as a double, as the C++ does
                 }
             }
             try {
-                return Double.parseDouble(num);
+                return JNum.ofFloat(Double.parseDouble(num));
             } catch (NumberFormatException e) {
-                return 0.0; // strtod of something it cannot read is 0
+                return JNum.ofFloat(0.0); // strtod of something it cannot read is 0
             }
         }
     }
@@ -834,10 +864,12 @@ public final class PortJson {
             out.append("null");
         } else if (n instanceof Boolean b) {
             out.append(b ? "true" : "false");
-        } else if (n instanceof Long l) {
-            out.append(l.longValue());
-        } else if (n instanceof Double d) {
-            out.append(number(d));
+        } else if (n instanceof JNum j) {
+            if (j.isFloat) {
+                out.append(number(j.d));
+            } else {
+                out.append(j.l);
+            }
         } else if (n instanceof String str) {
             quote(str, out);
         } else if (n instanceof List<?> arr) {
@@ -940,20 +972,73 @@ public final class PortJson {
             return null;
         }
 
-        private static Long asInt(Object v) {
-            if (v instanceof Long l) {
-                return l;
+        /** Whether {@code v} is a JSON number that is an Int ({@code asInt}). */
+        private static boolean isInt(Object v) {
+            if (!(v instanceof JNum j)) {
+                return false;
             }
-            if (!(v instanceof Double d)) {
-                return null;
+            if (!j.isFloat) {
+                return true;
             }
-            if (d == 0.0) {
-                return 0L;
+            double d = j.d;
+            return d == 0.0 || !(Math.rint(d) != d || d < -9223372036854775808.0 || d >= 9223372036854775808.0);
+        }
+
+        /** The Int of a number {@link #isInt} accepted. */
+        private static long intOf(Object v) {
+            JNum j = (JNum) v;
+            return !j.isFloat ? j.l : j.d == 0.0 ? 0L : (long) j.d;
+        }
+
+        private static boolean isChar(Object v) {
+            return v instanceof String s && (s.length() == 1
+                    || (s.length() == 2 && Character.isHighSurrogate(s.charAt(0))));
+        }
+
+        private static int charOf(Object v) {
+            String s = (String) v;
+            return s.length() == 1 ? s.charAt(0) : 0x10000 + ((s.charAt(0) - 0xD800) << 10) + (s.charAt(1) - 0xDC00);
+        }
+
+        /**
+         * {@link #go} into slot {@code i} of a row: an Int, Float or Char stays raw (HEAP_046). Returns false
+         * on a problem.
+         */
+        private boolean goAt(SlotRow row, int i, int type, Object v) {
+            switch (kind(t, type)) {
+                case K_INT -> {
+                    if (!isInt(v)) {
+                        fail(v, "an INT");
+                        return false;
+                    }
+                    row.setJ(i, intOf(v));
+                    return true;
+                }
+                case K_FLOAT -> {
+                    if (!(v instanceof JNum j)) {
+                        fail(v, "a FLOAT");
+                        return false;
+                    }
+                    row.setD(i, j.isFloat ? j.d : (double) j.l);
+                    return true;
+                }
+                case K_CHAR -> {
+                    if (!isChar(v)) {
+                        fail(v, "a CHAR (a string of one character)");
+                        return false;
+                    }
+                    row.setC(i, charOf(v));
+                    return true;
+                }
+                default -> {
+                    Object x = go(type, v, false);
+                    if (problem != null) {
+                        return false;
+                    }
+                    row.set(i, x);
+                    return true;
+                }
             }
-            if (Math.rint(d) != d || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
-                return null;
-            }
-            return d.longValue();
         }
 
         private static Object member(Object v, String name) {
@@ -973,14 +1058,11 @@ public final class PortJson {
             }
             switch (kind(t, type)) {
                 case K_INT -> {
-                    Long i = asInt(v);
-                    return i == null ? fail(v, "an INT") : i;
+                    // A top-level payload: the host API's value is an Object (REP_BOX_001 (2)).
+                    return isInt(v) ? (Object) intOf(v) : fail(v, "an INT");
                 }
                 case K_FLOAT -> {
-                    if (v instanceof Long l) {
-                        return (double) l;
-                    }
-                    return v instanceof Double d ? d : fail(v, "a FLOAT");
+                    return v instanceof JNum j ? (Object) (j.isFloat ? j.d : (double) j.l) : fail(v, "a FLOAT");
                 }
                 case K_BOOL -> {
                     return v instanceof Boolean b ? b : fail(v, "a BOOL");
@@ -992,11 +1074,8 @@ public final class PortJson {
                     return !flagsRoot && v != JNULL ? fail(v, "null") : Empty.INSTANCE;
                 }
                 case K_CHAR -> {
-                    if (v instanceof String s && (s.length() == 1
-                            || (s.length() == 2 && Character.isHighSurrogate(s.charAt(0))))) {
-                        int cp = s.length() == 1 ? s.charAt(0)
-                                : 0x10000 + ((s.charAt(0) - 0xD800) << 10) + (s.charAt(1) - 0xDC00);
-                        return ElmChar.of(cp);
+                    if (isChar(v)) {
+                        return ElmChar.of(charOf(v));
                     }
                     return fail(v, "a CHAR (a string of one character)");
                 }
@@ -1008,25 +1087,25 @@ public final class PortJson {
                     if (ci < 0) {
                         return fail(v, "a Maybe");
                     }
-                    Object inner = go(t.fieldType(t.ctorFirstField(ci)), v, false);
-                    return problem != null ? null : Shapes.custom(t.ctorTag(ci), inner);
+                    SlotRow inner = new SlotRow(1);
+                    return goAt(inner, 0, t.fieldType(t.ctorFirstField(ci)), v) ? Shapes.custom(t.ctorTag(ci), inner)
+                            : null;
                 }
                 case K_LIST -> {
                     if (!(v instanceof List<?> arr)) {
                         return fail(v, "a LIST");
                     }
-                    Object[] items = new Object[arr.size()];
+                    SlotRow items = new SlotRow(arr.size());
                     for (int i = 0; i < arr.size(); i++) {
                         path.add("[" + i + "]");
-                        items[i] = go(t.listElem(type), arr.get(i), false);
-                        if (problem != null) {
+                        if (!goAt(items, i, t.listElem(type), arr.get(i))) {
                             return null;
                         }
                         path.remove(path.size() - 1);
                     }
                     Object list = Empty.INSTANCE;
-                    for (int i = items.length - 1; i >= 0; i--) {
-                        list = Shapes.cons(items[i], list);
+                    for (int i = items.size() - 1; i >= 0; i--) {
+                        list = items.consAt(i, list);
                     }
                     return list;
                 }
@@ -1038,21 +1117,19 @@ public final class PortJson {
                     if (!(v instanceof List<?> arr)) {
                         return fail(v, "an ARRAY");
                     }
-                    Object[] items = new Object[arity];
+                    SlotRow items = new SlotRow(arity);
                     for (int i = 0; i < arity; i++) {
                         if (i >= arr.size()) {
                             return fail(v, "a LONGER array. Need index " + i + " but only see " + arr.size()
                                     + " entries");
                         }
                         path.add("[" + i + "]");
-                        items[i] = go(t.fieldType(t.tupleFirstField(type) + i), arr.get(i), false);
-                        if (problem != null) {
+                        if (!goAt(items, i, t.fieldType(t.tupleFirstField(type) + i), arr.get(i))) {
                             return null;
                         }
                         path.remove(path.size() - 1);
                     }
-                    return arity == 2 ? Shapes.tuple2(items[0], items[1])
-                            : arity == 3 ? Shapes.tuple3(items[0], items[1], items[2]) : Empty.INSTANCE;
+                    return arity == 2 || arity == 3 ? Shapes.tuple(items) : Empty.INSTANCE;
                 }
                 case K_RECORD -> {
                     int n = t.recordFieldCount(type);
@@ -1066,13 +1143,12 @@ public final class PortJson {
                             return fail(v, "an OBJECT with a field named `" + name + "`");
                         }
                     }
-                    Object[] fields = new Object[n];
+                    SlotRow fields = new SlotRow(n);
                     for (int k = 0; k < n; k++) {
                         int slot = slotInNameOrder(t, type, k);
                         String name = t.fieldName(ff + slot);
                         path.add("." + name);
-                        fields[slot] = go(t.fieldType(ff + slot), member(v, name), false);
-                        if (problem != null) {
+                        if (!goAt(fields, slot, t.fieldType(ff + slot), member(v, name))) {
                             return null;
                         }
                         path.remove(path.size() - 1);
@@ -1106,11 +1182,10 @@ public final class PortJson {
                     if (!(args instanceof List<?> arr) || arr.size() < arity) {
                         return fail(v, "an OBJECT with a field named `a`, an ARRAY of " + arity + " arguments");
                     }
-                    Object[] fields = new Object[arity];
+                    SlotRow fields = new SlotRow(arity);
                     for (int i = 0; i < arity; i++) {
                         path.add(".a[" + i + "]");
-                        fields[i] = go(t.fieldType(t.ctorFirstField(ci) + i), arr.get(i), false);
-                        if (problem != null) {
+                        if (!goAt(fields, i, t.fieldType(t.ctorFirstField(ci) + i), arr.get(i))) {
                             return null;
                         }
                         path.remove(path.size() - 1);
@@ -1134,6 +1209,27 @@ public final class PortJson {
                 }
             }
             return -1;
+        }
+    }
+
+    /** A JSON number of the parsed document: an integer literal or a double, held raw (no box). */
+    static final class JNum {
+        final boolean isFloat;
+        final long l;
+        final double d;
+
+        private JNum(boolean isFloat, long l, double d) {
+            this.isFloat = isFloat;
+            this.l = l;
+            this.d = d;
+        }
+
+        static JNum ofInt(long l) {
+            return new JNum(false, l, 0.0);
+        }
+
+        static JNum ofFloat(double d) {
+            return new JNum(true, 0L, d);
         }
     }
 }

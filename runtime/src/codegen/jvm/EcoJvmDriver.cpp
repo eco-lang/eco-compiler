@@ -28,6 +28,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/FileUtilities.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/ThreadPool.h"
 #include "llvm/Support/ToolOutputFile.h"
@@ -63,6 +64,54 @@ Status bundleRuntime(JarWriter &jar, const std::string &runtime_jar) {
         }
     }
     return Status();
+}
+
+// The resource name of the kernel twin table inside a runtime jar.
+constexpr const char *TwinsResource = "META-INF/eco/kernel-twins.tsv";
+
+// Loads the kernel twin table of `job` (kernel-twins.md §3): from --kernel-twins (a TSV, or a jar with
+// the resource), else from the bundled runtime jar when it holds the resource; nullptr when none.
+Result<std::shared_ptr<const ir::KernelTwinTable>> loadTwins(const JarJob &job) {
+    std::string src = job.kernel_twins;
+    if (src == "none") {
+        return std::shared_ptr<const ir::KernelTwinTable>();
+    }
+    if (src.empty()) {
+        if (job.bundle_runtime.empty()) {
+            return std::shared_ptr<const ir::KernelTwinTable>();
+        }
+        src = job.bundle_runtime;
+    }
+    std::string text;
+    if (llvm::StringRef(src).ends_with(".jar")) {
+        Result<std::vector<JarEntry>> entries = readStoredJar(src);
+        if (!entries) {
+            return Error{"kernel twins: " + entries.error().message};
+        }
+        bool found = false;
+        for (JarEntry &e : *entries) {
+            if (e.path == TwinsResource) {
+                text.assign(e.data.begin(), e.data.end());
+                found = true;
+            }
+        }
+        if (!found) {
+            // A runtime without twins (built before them): no twins, as for the bundled runtime.
+            return std::shared_ptr<const ir::KernelTwinTable>();
+        }
+    } else {
+        auto buf = llvm::MemoryBuffer::getFile(src);
+        if (!buf) {
+            return Error{"kernel twins: cannot read " + src + ": " + buf.getError().message()};
+        }
+        text = (*buf)->getBuffer().str();
+    }
+    auto table = std::make_shared<ir::KernelTwinTable>();
+    std::string err;
+    if (!table->parse(text, err)) {
+        return Error{src + ": " + err};
+    }
+    return std::shared_ptr<const ir::KernelTwinTable>(table);
 }
 
 // Writes `module` as MLIR text to `path` ("" or "-": stdout).
@@ -162,9 +211,13 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
     using Clock = std::chrono::steady_clock;
     auto secs = [](Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); };
 
+    Result<std::shared_ptr<const ir::KernelTwinTable>> twins = loadTwins(job);
+    if (!twins) {
+        return fail(twins.error().message);
+    }
     // The per-class passes, on one jvm.class (SSA form in, stack form out).
     auto classPasses = [&](mlir::OpPassManager &pm) {
-        pm.addPass(ir::createJvmPeepholePass());
+        pm.addPass(ir::createJvmPeepholePass(*twins));
         if (job.emit != "jvm-mlir") {
             pm.addPass(ir::createJvmStackifyPass());
         }
@@ -226,7 +279,21 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         bool ok = mlir::succeeded(pm.run(cls));
         double d_pass = secs(t0);
         auto t1 = Clock::now();
-        if (ok && mlir::failed(mlir::verify(cls))) {
+        // The class op, then each member on this thread: mlir::verify of the whole class would hand its
+        // isolated methods to the context's thread pool, which for the many small closure classes costs
+        // far more in scheduling than the verification itself.
+        auto verifyClass = [&]() {
+            if (mlir::failed(mlir::verify(cls, /*verifyRecursively=*/false))) {
+                return false;
+            }
+            for (mlir::Operation &member : cls.getMembers()) {
+                if (mlir::failed(mlir::verify(&member))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (ok && !verifyClass()) {
             res.error = "class " + cls.getSymName().str() + " does not verify after jvm-stackify";
             ok = false;
         }
@@ -315,6 +382,9 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         auto f = [](double d) { return std::to_string(d) + " s"; };
         report.stats.push_back(std::to_string(classes.size()) + " classes, " + std::to_string(methods.size()) +
                                " methods");
+        if (!cr.program.closure_stats.empty()) {
+            report.stats.push_back(cr.program.closure_stats);
+        }
         report.stats.push_back("wall: " + f(t_total) + " (conversion, with emission overlapping: " + f(t_convert) +
                                ")");
         report.stats.push_back("summed over classes on " +

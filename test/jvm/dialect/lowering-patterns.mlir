@@ -1,9 +1,12 @@
-// The instruction patterns today's lowering emits (runtime/src/codegen/jvm/JvmLowering.cpp,
-// JvmFunction.cpp), in stack form with JDK classes standing in for eco.runtime: a CAF thunk with
-// its memo prologue (getstatic; ifnull; getstatic; areturn) and epilogue (dup; putstatic), the
-// members in the lowering's order (the `~caf` field before its method, `~clo0` before `~clo`), a closure entry that unboxes Object[] slots, a lazily created shared value
-// (getstatic; ifnonnull; ...; putstatic), and Main.<clinit> building a String[] with
-// `dup; iconst; ldc; aastore`. Names carry `~` as the lowering's do.
+// Instruction patterns of the phase-3 lowering (before phase 4's closure classes; the eco -> jvm
+// conversion no longer emits the closure ones: closures.md §12), kept as stack-form encodings of
+// common shapes with JDK classes standing in for eco.runtime: a CAF thunk with its memo prologue
+// (getstatic; ifnull; getstatic; areturn) and epilogue (dup; putstatic), members in IR order (the
+// `~caf` field before its method, a static field before the method that fills it), a method that
+// unboxes Object[] slots and calls through a MethodHandle (the old closure entry, `add~entry`), a
+// lazily created shared value (getstatic; ifnonnull; ...; putstatic: the old `~clo`), and
+// Main.<clinit> building a String[] with `dup; iconst; ldc; aastore`. Names carry `~` as the
+// lowering's do.
 //
 // RUN: %tool %s -o %t/1.mlir && %tool %t/1.mlir -o %t/2.mlir && cmp %t/1.mlir %t/2.mlir
 // RUN: %tool %s --emit=jar -o %t/a.jar && %java -jar %t/a.jar | %FileCheck %s

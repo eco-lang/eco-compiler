@@ -1,9 +1,12 @@
 package eco.kernel.elm.json;
 
+import eco.kernel.platform.KSlot;
+import eco.runtime.ApplyArgs;
 import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
+import eco.runtime.JsArrays;
 import eco.runtime.NullCons;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
@@ -17,8 +20,8 @@ import java.util.ArrayList;
  *
  * <p>A {@code Decoder} has native's form: a decoder with no arguments ({@code string}, {@code bool},
  * {@code int}, {@code float}, {@code value}) is the null-cons constant of its tag, every other a
- * {@link Custom} of its tag whose fields are its arguments in the order the kernel takes them (boxed, D4:
- * {@code index}'s Int is a {@code Long}). Debug printing therefore shows a decoder as natively.
+ * {@link Custom} of its tag whose fields are its arguments in the order the kernel takes them ({@code index}'s
+ * Int and a typed {@code succeed}/{@code null} argument are typed slots: no box). Debug printing therefore shows a decoder as natively.
  *
  * <p>Results are elm/core {@code Result}s ({@code Ok} tag 0, {@code Err} tag 1) and errors elm/json's
  * {@code Json.Decode.Error} ({@code Field} 0, {@code Index} 1, {@code OneOf} 2, {@code Failure} 3), built as
@@ -72,6 +75,16 @@ public final class Decoders {
         return Shapes.custom(0, new Object[] {v});
     }
 
+    /** {@code Ok v} of a slot, {@code v} in its kind. */
+    private static Object okSlot(KSlot v) {
+        return switch (v.kind) {
+            case Shapes.KIND_INT -> Shapes.customJ(0, v.j());
+            case Shapes.KIND_FLOAT -> Shapes.customD(0, v.d());
+            case Shapes.KIND_CHAR -> Shapes.customC(0, v.c());
+            default -> ok(v.ref);
+        };
+    }
+
     private static Object err(Object e) {
         return Shapes.custom(1, new Object[] {e});
     }
@@ -82,6 +95,33 @@ public final class Decoders {
 
     private static Object payload(Object r) {
         return ((Custom) r).get(0);
+    }
+
+    /** The cell {@code payload :: tail} of the {@code Ok} result {@code r}, its payload copied in its kind (no box). */
+    private static Object consPayload(Object r, Object tail) {
+        Custom c = (Custom) r;
+        return switch (c.kind(0)) {
+            case Shapes.KIND_INT -> Shapes.cons(c.getLong(0), tail);
+            case Shapes.KIND_FLOAT -> Shapes.cons(c.getDouble(0), tail);
+            case Shapes.KIND_CHAR -> Shapes.consChar(c.getChar(0), tail);
+            default -> Shapes.cons(c.get(0), tail);
+        };
+    }
+
+    /** The pair {@code (key, payload)} of the {@code Ok} result {@code r}, its payload copied in its kind. */
+    private static Object pairPayload(Object key, Object r) {
+        Custom c = (Custom) r;
+        return switch (c.kind(0)) {
+            case Shapes.KIND_INT -> Shapes.tuple2OJ(key, c.getLong(0));
+            case Shapes.KIND_FLOAT -> Shapes.tuple2OD(key, c.getDouble(0));
+            case Shapes.KIND_CHAR -> Shapes.tuple(new eco.runtime.SlotRow(2).set(0, key).setC(1, c.getChar(0)));
+            default -> Shapes.tuple2(key, c.get(0));
+        };
+    }
+
+    /** {@code Ok v} with {@code v} slot {@code i} of the decoder node {@code decoder}, copied in its kind. */
+    private static Object okArg(Object decoder, int i) {
+        return Shapes.customOfSlot(0, (Custom) decoder, i);
     }
 
     /** {@code makeFailure}: {@code Err (Failure message value)}. */
@@ -101,7 +141,7 @@ public final class Decoders {
 
     /** {@code wrapIndex}: {@code Err (Index index inner)}. */
     private static Object wrapIndex(long index, Object innerResult) {
-        return err(Shapes.custom(ERR_INDEX, Long.valueOf(index), payload(innerResult)));
+        return err(Shapes.customJO(ERR_INDEX, index, payload(innerResult)));
     }
 
     // --- Entry points ---------------------------------------------------------------------------------
@@ -193,19 +233,19 @@ public final class Decoders {
                     } else {
                         return expecting("an INT", value);
                     }
-                    return ok(Long.valueOf(n));
+                    return Shapes.customJ(0, n); // Ok n
                 }
                 case DEC_FLOAT -> {
                     if (kind == JsonValue.Kind.FLOAT) {
-                        return ok(Double.valueOf(JsonValue.floatOf(value)));
+                        return Shapes.customD(0, JsonValue.floatOf(value)); // Ok x
                     }
                     if (kind == JsonValue.Kind.INT) {
-                        return ok(Double.valueOf((double) JsonValue.intOf(value)));
+                        return Shapes.customD(0, (double) JsonValue.intOf(value));
                     }
                     return expecting("a FLOAT", value);
                 }
                 case DEC_NULL -> {
-                    return kind == JsonValue.Kind.NULL ? ok(arg(decoder, 0)) : expecting("null", value);
+                    return kind == JsonValue.Kind.NULL ? okArg(decoder, 0) : expecting("null", value);
                 }
                 case DEC_VALUE -> {
                     return ok(value);
@@ -249,7 +289,7 @@ public final class Decoders {
                     return decodeKeyValuePairs(arg(decoder, 0), value, kind);
                 }
                 case DEC_SUCCEED -> {
-                    return ok(arg(decoder, 0));
+                    return okArg(decoder, 0);
                 }
                 case DEC_FAIL -> {
                     return err(Shapes.custom(ERR_FAILURE, arg(decoder, 0), value));
@@ -260,7 +300,8 @@ public final class Decoders {
                         return inner;
                     }
                     // The continuation's decoder runs on the same value: a loop, not a call.
-                    decoder = Closure.apply1(arg(decoder, 0), payload(inner));
+                    // The payload in its own kind to the continuation (G8: no box).
+                    decoder = new KSlot().setFrom((Custom) inner, 0).applyTo(arg(decoder, 0));
                 }
                 case DEC_ONEOF -> {
                     ArrayList<Object> errors = new ArrayList<>();
@@ -280,13 +321,30 @@ public final class Decoders {
                 case 15, 16, 17, 18, 19, 20, 21, 22 -> {
                     Custom a = (Custom) decoder;
                     int n = tagOf(decoder) - DEC_MAP1 + 1;
+                    if (n <= 2) {
+                        // map and map2: the payloads in their own kinds through the typed entries (G8),
+                        // the result kept in its kind (KSlot.mapBy reads the callback's result kind).
+                        Object r0 = runDecoder(a.get(1), value);
+                        if (!isOk(r0)) {
+                            return r0;
+                        }
+                        KSlot x = new KSlot().setFrom((Custom) r0, 0);
+                        if (n == 1) {
+                            return okSlot(x.mapBy(a.get(0)));
+                        }
+                        Object r1 = runDecoder(a.get(2), value);
+                        if (!isOk(r1)) {
+                            return r1;
+                        }
+                        return okSlot(x.map2By(a.get(0), new KSlot().setFrom((Custom) r1, 0)));
+                    }
                     Object[] vals = new Object[n];
                     for (int i = 0; i < n; i++) {
                         Object r = runDecoder(a.get(i + 1), value);
                         if (!isOk(r)) {
                             return r;
                         }
-                        vals[i] = payload(r);
+                        vals[i] = ApplyArgs.slot((Custom) r, 0); // K3: a 3+-argument callback takes boxed arguments
                     }
                     return ok(Closure.apply(a.get(0), vals));
                 }
@@ -334,7 +392,7 @@ public final class Decoders {
             if (!isOk(r)) {
                 return firstFailingElement(elemDecoder, elements);
             }
-            result = Shapes.cons(payload(r), result);
+            result = consPayload(r, result);
         }
         return ok(result);
     }
@@ -357,15 +415,23 @@ public final class Decoders {
             return expecting("an ARRAY", value);
         }
         Object[] elements = JsonValue.elements(value);
-        Object[] out = new Object[elements.length];
+        // Each payload is copied in its slot's kind (an Int decoder's Ok holds a raw Int: no box), and the
+        // elements' kind decides the class of the leaves and the tail (JsArrays).
+        JsArrays.Builder out = new JsArrays.Builder(elements.length);
         for (int i = 0; i < elements.length; i++) {
             Object r = runDecoder(elemDecoder, elements[i]);
             if (!isOk(r)) {
                 return wrapIndex(i, r);
             }
-            out[i] = payload(r);
+            Custom c = (Custom) r;
+            switch (c.kind(0)) {
+                case Shapes.KIND_INT -> out.addLong(c.getLong(0));
+                case Shapes.KIND_FLOAT -> out.addDouble(c.getDouble(0));
+                case Shapes.KIND_CHAR -> out.addChar(c.getChar(0));
+                default -> out.add(c.get(0));
+            }
         }
-        return ok(ElmArrays.fromElements(out));
+        return ok(ElmArrays.fromJsArray(out.build()));
     }
 
     /**
@@ -391,7 +457,7 @@ public final class Decoders {
                 }
                 return expecting("an OBJECT", value);
             }
-            result = Shapes.cons(Shapes.tuple2(keys[i], payload(r)), result);
+            result = Shapes.cons(pairPayload(keys[i], r), result);
         }
         return ok(result);
     }

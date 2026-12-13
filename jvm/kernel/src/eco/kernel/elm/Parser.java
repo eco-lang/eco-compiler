@@ -61,7 +61,7 @@ public final class Parser {
                 codePoint = 0x10000 + ((c0 - 0xD800) << 10) + (c1 - 0xDC00);
             }
         }
-        Object result = Closure.apply1(predicate, ElmChar.of(codePoint));
+        Object result = ((Closure) predicate).call_C_O(codePoint); // the Char raw (04)
         if (result != Boolean.TRUE) {
             return -1;
         }
@@ -104,7 +104,7 @@ public final class Parser {
             }
         }
         long resultOffset = isGood ? off : -1;
-        return Shapes.tuple3(resultOffset, row, col);
+        return Shapes.tuple3JJJ(resultOffset, row, col);
     }
 
     /**
@@ -159,7 +159,7 @@ public final class Parser {
                 }
             }
         }
-        return Shapes.tuple3(index, row, col);
+        return Shapes.tuple3JJJ(index, row, col);
     }
 
     /**
@@ -197,7 +197,7 @@ public final class Parser {
             total = base * total + digit;
             offset++;
         }
-        return Shapes.tuple2(offset, total);
+        return Shapes.tuple2JJ(offset, total);
     }
 
     /**
@@ -223,6 +223,6 @@ public final class Parser {
             total = 16 * total + digit;
             offset++;
         }
-        return Shapes.tuple2(offset, total);
+        return Shapes.tuple2JJ(offset, total);
     }
 }

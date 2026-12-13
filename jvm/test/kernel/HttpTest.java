@@ -604,7 +604,7 @@ public final class HttpTest {
         ElmProcess p2 = EventLoop.rawSpawn(again);
         EventLoop.runEventLoop();
         t.ok("the same Task ran twice", p1.root().ctor == Task.SUCCEED && p2.root().ctor == Task.SUCCEED);
-        t.eq("201 Created", "Created", Rt.str(meta(p2.root().value).get(2)));
+        t.eq("201 Created", "Created", Rt.str(meta(p2.root().value()).get(2)));
     }
 
     private static Object cmdCanned(String name, String response) {

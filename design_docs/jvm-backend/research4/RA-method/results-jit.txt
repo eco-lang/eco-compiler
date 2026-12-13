@@ -1,0 +1,82 @@
+# C2 inlining decisions (-XX:+PrintInlining) at the closure call sites, grep of jit-*.log (jit.sh). Count = occurrences over all C2 compilations in the run.
+== jit-P1-L0-1
+      8 @ 19   java.lang.invoke.MethodHandle::invokeBasic(L)L (0 bytes)   failed to inline: receiver not constant
+      3 @ 9   C0::apply (174 bytes)   inline (hot)
+      3 @ 45   K::satN (0 bytes)   failed to inline: virtual call
+      3 @ 20   java.lang.invoke.MethodHandle::invokeBasic(LL)L (0 bytes)   failed to inline: receiver not constant
+      2 @ 87   K::satN (0 bytes)   failed to inline: virtual call
+      2 @ 87   Fn::satN (0 bytes)   failed to inline: virtual call
+      2 @ 57   java.lang.invoke.MethodHandle::invokeBasic(J)L (0 bytes)   failed to inline: receiver not constant
+      2 @ 45   java.lang.invoke.MethodHandle::invokeBasic(L)L (0 bytes)   failed to inline: receiver not constant
+== jit-P1-L1-1
+      5 @ 27   Tg$A_t0::call (9 bytes)   inline (hot)   callee changed to  P1::map1 (75 bytes)    \-> TypeProfile (310000/310000 counts) = Tg$A_t0
+      5 @ 21   P1::map1 (75 bytes)   inline (hot)
+      5 @ 19   java.lang.invoke.MethodHandle::invokeBasic(L)L (0 bytes)   failed to inline: receiver not constant
+      3 @ 45   K::satN (0 bytes)   failed to inline: virtual call
+      3 @ 20   java.lang.invoke.MethodHandle::invokeBasic(LL)L (0 bytes)   failed to inline: receiver not constant
+      2 @ 87   K::satN (0 bytes)   failed to inline: virtual call
+      2 @ 87   Fn::satN (0 bytes)   failed to inline: virtual call
+      2 @ 57   java.lang.invoke.MethodHandle::invokeBasic(J)L (0 bytes)   failed to inline: receiver not constant
+== jit-P1-L1-8
+      6 @ 27   Fns$Fn1_J_J::call (0 bytes)   failed to inline: virtual call
+      5 @ 19   java.lang.invoke.MethodHandle::invokeBasic(L)L (0 bytes)   failed to inline: receiver not constant
+      4 @ 21   P1::map1 (75 bytes)   inline (hot)
+      3 @ 45   K::satN (0 bytes)   failed to inline: virtual call
+      3 @ 20   java.lang.invoke.MethodHandle::invokeBasic(LL)L (0 bytes)   failed to inline: receiver not constant
+      2 @ 87   K::satN (0 bytes)   failed to inline: virtual call
+      2 @ 57   java.lang.invoke.MethodHandle::invokeBasic(J)L (0 bytes)   failed to inline: receiver not constant
+      2 @ 45   java.lang.invoke.MethodHandle::invokeBasic(L)L (0 bytes)   failed to inline: receiver not constant
+== jit-P1-L4-8
+      7 @ 20   K::call_J_J (15 bytes)   failed to inline: virtual call
+      5 @ 21   P1::map4 (38 bytes)   inline (hot)
+      4 @ 19   java.lang.invoke.MethodHandle::invokeBasic(L)L (0 bytes)   failed to inline: receiver not constant
+      3 @ 45   K::satN (0 bytes)   failed to inline: virtual call
+      3 @ 20   java.lang.invoke.MethodHandle::invokeBasic(LL)L (0 bytes)   failed to inline: receiver not constant
+      2 @ 87   K::satN (0 bytes)   failed to inline: virtual call
+      2 @ 87   Fn::satN (0 bytes)   failed to inline: virtual call
+      2 @ 57   java.lang.invoke.MethodHandle::invokeBasic(J)L (0 bytes)   failed to inline: receiver not constant
+== jit-P1-L3-1
+      7 @ 19   java.lang.invoke.MethodHandle::invokeBasic(J)J (0 bytes)   failed to inline: receiver not constant
+      5 @ 19   java.lang.invoke.MethodHandle::invokeBasic(L)L (0 bytes)   failed to inline: receiver not constant
+      3 @ 45   K::satN (0 bytes)   failed to inline: virtual call
+      3 @ 20   java.lang.invoke.MethodHandle::invokeBasic(LL)L (0 bytes)   failed to inline: receiver not constant
+      2 @ 87   K::satN (0 bytes)   failed to inline: virtual call
+      2 @ 87   Fn::satN (0 bytes)   failed to inline: virtual call
+      2 @ 57   java.lang.invoke.MethodHandle::invokeBasic(J)L (0 bytes)   failed to inline: receiver not constant
+      2 @ 45   java.lang.invoke.MethodHandle::invokeBasic(L)L (0 bytes)   failed to inline: receiver not constant
+== jit-P4-L1poly-8
+      9 @ 13   P4::foldl1 (29 bytes)   failed to inline: inlining prohibited by policy
+      7 @ 18   Fn::sat2 (19 bytes)   failed to inline: virtual call
+      6 @ 15   Rt1::apply2 (41 bytes)   inline (hot)
+      5 @ 19   java.lang.invoke.MethodHandle::invokeBasic(L)L (0 bytes)   failed to inline: receiver not constant
+      4 @ 13   P4::foldl1 (29 bytes)   inline (hot)
+      3 @ 45   K::satN (0 bytes)   failed to inline: virtual call
+      3 @ 20   java.lang.invoke.MethodHandle::invokeBasic(LL)L (0 bytes)   failed to inline: receiver not constant
+      3 @ 15   Rt1::apply2 (41 bytes)   failed to inline: callee is too large
+== jit-P4-L4poly-8
+     12 @ 13   P4::foldl4 (39 bytes)   failed to inline: inlining prohibited by policy
+      7 @ 23   K::call2 (17 bytes)   failed to inline: virtual call
+      5 @ 13   P4::foldl4 (39 bytes)   inline (hot)
+      4 @ 19   java.lang.invoke.MethodHandle::invokeBasic(L)L (0 bytes)   failed to inline: receiver not constant
+      3 @ 45   K::satN (0 bytes)   failed to inline: virtual call
+      3 @ 20   java.lang.invoke.MethodHandle::invokeBasic(LL)L (0 bytes)   failed to inline: receiver not constant
+      2 @ 87   K::satN (0 bytes)   failed to inline: virtual call
+      2 @ 57   java.lang.invoke.MethodHandle::invokeBasic(J)L (0 bytes)   failed to inline: receiver not constant
+== jit-P7-L1-1
+      6 @ 19   java.lang.invoke.MethodHandle::invokeBasic(L)L (0 bytes)   failed to inline: receiver not constant
+      3 @ 5   P7$A::<init> (10 bytes)   inline (hot)
+      3 @ 5   P7$A::<init> (10 bytes)   inline
+      3 @ 45   K::satN (0 bytes)   failed to inline: virtual call
+      3 @ 20   java.lang.invoke.MethodHandle::invokeBasic(LL)L (0 bytes)   failed to inline: receiver not constant
+      2 @ 87   K::satN (0 bytes)   failed to inline: virtual call
+      2 @ 87   Fn::satN (0 bytes)   failed to inline: virtual call
+      2 @ 57   java.lang.invoke.MethodHandle::invokeBasic(J)L (0 bytes)   failed to inline: receiver not constant
+== jit-P3-L4-1
+      7 @ 9   Rt4::apply (112 bytes)   inline (hot)
+      7 @ 45   K::satN (0 bytes)   failed to inline: virtual call
+      6 @ 87   K::satN (0 bytes)   failed to inline: virtual call
+      5 @ 19   java.lang.invoke.MethodHandle::invokeBasic(L)L (0 bytes)   failed to inline: receiver not constant
+      5 @ 17   Rt4$Pap::satN (49 bytes)   inline (hot)
+      3 @ 25   K::call1 (13 bytes)   inline (hot)
+      3 @ 20   java.lang.invoke.MethodHandle::invokeBasic(LL)L (0 bytes)   failed to inline: receiver not constant
+      2 @ 9   Rt4::apply (112 bytes)   failed to inline: callee is too large

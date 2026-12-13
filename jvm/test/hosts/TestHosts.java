@@ -6,6 +6,7 @@ import eco.kernel.platform.PortHost;
 import eco.kernel.platform.PortJson;
 import eco.kernel.platform.Ports;
 import eco.runtime.EcoMain;
+import eco.runtime.ElmChar;
 import eco.runtime.Record;
 import eco.runtime.Rt;
 import eco.runtime.TypeTable;
@@ -42,7 +43,41 @@ public final class TestHosts implements PortHost {
     @Override
     public void attach() {
         if (Ports.exists("echoOut") && !Ports.isIncoming("echoOut")) {
-            Ports.subscribe("echoOut", TestHosts::echo);
+            Ports.subscribe("echoOut", new Ports.PortListener() {
+                @Override
+                public void onValue(Object value, long typeId) {
+                    echo(value, typeId);
+                }
+
+                // An Int, Float or Char payload bounces back raw when the ports' types agree (PORT_008:
+                // the native echo host reads and builds it with no box).
+                @Override
+                public void onInt(long value, long typeId) {
+                    if (typeId == Ports.typeId("echoIn") && Ports.isIncoming("echoIn")) {
+                        sent(Ports.sendInt("echoIn", value, typeId));
+                    } else {
+                        echo(Long.valueOf(value), typeId);
+                    }
+                }
+
+                @Override
+                public void onFloat(double value, long typeId) {
+                    if (typeId == Ports.typeId("echoIn") && Ports.isIncoming("echoIn")) {
+                        sent(Ports.sendFloat("echoIn", value, typeId));
+                    } else {
+                        echo(Double.valueOf(value), typeId);
+                    }
+                }
+
+                @Override
+                public void onChar(int value, long typeId) {
+                    if (typeId == Ports.typeId("echoIn") && Ports.isIncoming("echoIn")) {
+                        sent(Ports.sendChar("echoIn", value, typeId));
+                    } else {
+                        echo(ElmChar.of(value), typeId);
+                    }
+                }
+            });
         }
         Direct.install();
         Emit.install();
@@ -63,6 +98,12 @@ public final class TestHosts implements PortHost {
             }
         }
         if (Ports.send("echoIn", value, want) == Ports.SEND_REJECTED) {
+            fail(Ports.lastError());
+        }
+    }
+
+    private static void sent(int result) {
+        if (result == Ports.SEND_REJECTED) {
             fail(Ports.lastError());
         }
     }

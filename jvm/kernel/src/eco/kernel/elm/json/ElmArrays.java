@@ -1,6 +1,6 @@
 package eco.kernel.elm.json;
 
-import eco.runtime.Custom;
+import eco.runtime.JsArrays;
 import eco.runtime.Shapes;
 
 /**
@@ -9,7 +9,9 @@ import eco.runtime.Shapes;
  *
  * <p>The result has the shape elm/core's {@code Array.fromList} gives the same elements, because elm/core's
  * Array functions (and {@code ==}, which compares the trees field by field) read that shape:
- * {@code Array_elm_builtin length startShift tree tail} (tag 0; Ints boxed, D4). The tail holds the last
+ * {@code Array_elm_builtin length startShift tree tail} (tag 0; length and startShift raw Ints, the fixed
+ * class {@code CustomJ2O2}); the tree is {@code Object[]} JsArrays of nodes, the leaves and the tail JsArrays of
+ * the elements' kind (JsArrays). The tail holds the last
  * {@code len % 32} elements. Every full run of 32 elements before it is a {@code Leaf} (tag 1). While more
  * than 32 nodes remain at a level they are grouped, 32 at a time, into {@code SubTree} nodes (tag 0), and the
  * top level is a JsArray of at most 32 nodes. {@code startShift} is
@@ -24,21 +26,37 @@ public final class ElmArrays {
     private static final int CTOR_SUBTREE = 0;
     private static final int CTOR_LEAF = 1;
 
-    /** The Array of {@code elements} in order. */
+    /** Elements {@code [from, from + n)} of the JsArray {@code a}, in its class (the shared empty for none). */
+    private static Object slice(Object a, int from, int n) {
+        if (n == 0) {
+            return JsArrays.empty();
+        }
+        Object out = JsArrays.newLike(a, n);
+        System.arraycopy(a, from, out, 0, n);
+        return JsArrays.checked(out);
+    }
+
+    /** The Array of the boxed {@code elements} in order; its leaves and tail in the elements' kind (JsArrays). */
     public static Object fromElements(Object[] elements) {
-        int len = elements.length;
+        return fromJsArray(JsArrays.fromBoxed(elements));
+    }
+
+    /**
+     * The Array of the elements of the JsArray {@code elements} in order: the leaves and the tail are
+     * slices of it, so they keep its class (a {@code long[]} of Ints gives {@code long[]} leaves).
+     */
+    public static Object fromJsArray(Object elements) {
+        int len = JsArrays.length(elements);
         int tailLen = len % BRANCH;
         int tailStart = len - tailLen;
         int numLeaves = tailStart / BRANCH;
 
-        Object[] tail = new Object[tailLen];
-        System.arraycopy(elements, tailStart, tail, 0, tailLen);
+        Object tail = slice(elements, tailStart, tailLen);
 
         Object[] level = new Object[numLeaves];
         for (int k = 0; k < numLeaves; k++) {
-            Object[] leaf = new Object[BRANCH];
-            System.arraycopy(elements, k * BRANCH, leaf, 0, BRANCH);
-            level[k] = Shapes.custom(CTOR_LEAF, new Object[] {leaf});
+            Object leaf = slice(elements, k * BRANCH, BRANCH);
+            level[k] = Shapes.custom(CTOR_LEAF, leaf); // leaf is an Object: one field, never spread
         }
         while (level.length > BRANCH) {
             int groups = (level.length + BRANCH - 1) / BRANCH;
@@ -48,7 +66,7 @@ public final class ElmArrays {
                 int count = Math.min(BRANCH, level.length - start);
                 Object[] sub = new Object[count];
                 System.arraycopy(level, start, sub, 0, count);
-                above[g] = Shapes.custom(CTOR_SUBTREE, new Object[] {sub});
+                above[g] = Shapes.custom(CTOR_SUBTREE, JsArrays.ofObjects(sub));
             }
             level = above;
         }
@@ -63,6 +81,6 @@ public final class ElmArrays {
             }
             startShift = Math.max(5, 5 * depth);
         }
-        return Shapes.custom(CTOR_ARRAY, Long.valueOf(len), Long.valueOf(startShift), level, tail);
+        return Shapes.customJJOO(CTOR_ARRAY, len, startShift, JsArrays.ofObjects(level), tail);
     }
 }

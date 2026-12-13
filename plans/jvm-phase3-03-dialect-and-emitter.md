@@ -1,6 +1,6 @@
 ---
 status: done
-updated: 2026-12-12
+updated: 2026-12-13
 ---
 
 # JVM phase 3 — 03: the `jvm` dialect and its emitter
@@ -37,3 +37,15 @@ test; existing gates are untouched (nothing uses the dialect yet).
 ## Owner
 
 One agent on the C++ track.
+
+## As built (checked at the close-out, 2026-12-13)
+
+`runtime/src/codegen/jvm/dialect/` (its `README.md` is the reference). Item 1 differs in one respect:
+only the 74 simple instructions (arithmetic, conversions, comparisons, array loads and stores,
+`arraylength`, `nop`) are generated from the one instruction table (`SimpleInsns` in `JvmOps.td`: mnemonic,
+`CodeBuilder` `Op`, opcode, operand and result types; `jvm-dialect-tool --check-insn-table` checks it
+against `CodeBuilder`); constants, locals and stack ops, fields, invokes, objects, control flow and the
+module ops are hand-written ops, each with its emitter row and verifier. `!jvm.uninit` and
+`jvm.invokespecial_init` model object construction. Verifier rules and their negative fixtures:
+JVM_DIALECT_001/003/004; the emitter contract: JVM_DIALECT_002. `jvm-dialect-test`: 20/20 at the
+close-out (the conversion, stackify, peephole and shape fixtures of sub-plans 05, 06 and 08 included).

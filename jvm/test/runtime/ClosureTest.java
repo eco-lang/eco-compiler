@@ -1,11 +1,13 @@
 package runtime;
 
 import eco.runtime.Closure;
-import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
 import runtime.support.T;
 
-/** Closure creation and the generic apply: under-, exact and over-saturation, stages, self capture. */
+/**
+ * The generic apply over closure classes shaped as the compiler generates them
+ * (design_docs/jvm-backend/closures.md §4): under-, exact and over-saturation, stages, captures, self
+ * capture, kernel closures, exceptions, a long over-application chain.
+ */
 public final class ClosureTest {
     private ClosureTest() {}
 
@@ -13,62 +15,150 @@ public final class ClosureTest {
         return (Long) o;
     }
 
-    // Generic entries, (Object[])Object, as the lowering generates them.
-    static Object add3(Object[] a) {
-        return n(a[0]) * 100 + n(a[1]) * 10 + n(a[2]);
+    /** add3 a b c, no captures: stage arity 3. */
+    static final class Add3 extends Closure {
+        Add3() {
+            super(3);
+        }
+
+        @Override
+        public Object call3(Object a, Object b, Object c) {
+            return n(a) * 100 + n(b) * 10 + n(c);
+        }
     }
 
-    /** Stage 1 of a two-stage function: takes a, returns a closure of add2 with a captured. */
-    static Object curryAdd(Object[] a) {
-        return Closure.create(entry("add2"), 2, new Object[] {a[0]});
+    /** add3 with its first argument captured: stage arity 2 (captures do not count). */
+    static final class Add3Cap extends Closure {
+        final long c0;
+
+        Add3Cap(long c0) {
+            super(2);
+            this.c0 = c0;
+        }
+
+        @Override
+        public Object call2(Object b, Object c) {
+            return c0 * 100 + n(b) * 10 + n(c);
+        }
     }
 
-    static Object add2(Object[] a) {
-        return n(a[0]) * 10 + n(a[1]);
+    /** add2 with a captured: stage arity 1. */
+    static final class Add2Cap extends Closure {
+        final long c0;
+
+        Add2Cap(long c0) {
+            super(1);
+            this.c0 = c0;
+        }
+
+        @Override
+        public Object call1(Object b) {
+            return c0 * 10 + n(b);
+        }
+    }
+
+    /** Stage 1 of a two-stage function: takes a, returns add2 with a captured. */
+    static final class CurryAdd extends Closure {
+        CurryAdd() {
+            super(1);
+        }
+
+        @Override
+        public Object call1(Object a) {
+            return new Add2Cap(n(a));
+        }
     }
 
     /** Three stages: f a = \b c -> \d -> a b c d, digits concatenated. */
-    static Object stage1(Object[] a) {
-        return Closure.create(entry("stage2"), 3, new Object[] {a[0]});
-    }
-
-    static Object stage2(Object[] a) {
-        return Closure.create(entry("stage3"), 4, new Object[] {a[0], a[1], a[2]});
-    }
-
-    static Object stage3(Object[] a) {
-        return n(a[0]) * 1000 + n(a[1]) * 100 + n(a[2]) * 10 + n(a[3]);
-    }
-
-    /** fact self n: slot 0 is the closure itself (self_capture_indices). */
-    static Object fact(Object[] a) {
-        long k = n(a[1]);
-        return k <= 1 ? 1L : k * n(Closure.apply1(a[0], k - 1));
-    }
-
-    static Object boom(Object[] a) {
-        throw new IllegalStateException("boom");
-    }
-
-    static MethodHandle entry(String name) {
-        try {
-            return MethodHandles.lookup().findStatic(ClosureTest.class, name, Closure.ENTRY_TYPE);
-        } catch (ReflectiveOperationException e) {
-            throw new AssertionError(e);
+    static final class Stage1 extends Closure {
+        Stage1() {
+            super(1);
         }
+
+        @Override
+        public Object call1(Object a) {
+            return new Stage2(n(a));
+        }
+    }
+
+    static final class Stage2 extends Closure {
+        final long c0;
+
+        Stage2(long c0) {
+            super(2);
+            this.c0 = c0;
+        }
+
+        @Override
+        public Object call2(Object b, Object c) {
+            return new Stage3(c0, n(b), n(c));
+        }
+    }
+
+    static final class Stage3 extends Closure {
+        final long c0;
+        final long c1;
+        final long c2;
+
+        Stage3(long c0, long c1, long c2) {
+            super(1);
+            this.c0 = c0;
+            this.c1 = c1;
+            this.c2 = c2;
+        }
+
+        @Override
+        public Object call1(Object d) {
+            return c0 * 1000 + c1 * 100 + c2 * 10 + n(d);
+        }
+    }
+
+    /** fact self n: the self slot is `this` (self_capture_indices). */
+    static final class Fact extends Closure {
+        Fact() {
+            super(1);
+        }
+
+        @Override
+        public Object call1(Object a) {
+            long k = n(a);
+            return k <= 1 ? 1L : k * n(this.call1(k - 1));
+        }
+    }
+
+    static final class Boom extends Closure {
+        Boom() {
+            super(1);
+        }
+
+        @Override
+        public Object call1(Object a) {
+            throw new IllegalStateException("boom");
+        }
+    }
+
+    /** A closure with no override at all: neither its boxed entry nor sat. */
+    static final class Bare extends Closure {
+        Bare() {
+            super(5);
+        }
+    }
+
+    private static int arity(Object c) {
+        return ((Closure) c).arity;
     }
 
     public static void main(String[] args) {
         T t = T.start("ClosureTest");
 
-        Object add3 = Closure.create(entry("add3"), 3, new Object[0]);
-        t.eq("remaining arity", 3, Closure.remainingArity(add3));
+        Object add3 = new Add3();
+        t.eq("remaining arity", 3, arity(add3));
         t.ok("no arguments give the closure itself", Closure.apply(add3, new Object[0]) == add3);
 
         Object p1 = Closure.apply(add3, new Object[] {1L});
         t.ok("under-saturation gives a closure", p1 instanceof Closure);
-        t.eq("under-saturation remaining", 2, Closure.remainingArity(p1));
-        t.eq("the original is not mutated", 0, ((Closure) add3).applied.length);
+        t.eq("under-saturation remaining", 2, arity(p1));
+        t.eq("the original is not mutated", 3, arity(add3));
         t.eq("exact saturation calls", 123L, Closure.apply(p1, new Object[] {2L, 3L}));
         t.eq("exact in one go", 456L, Closure.apply(add3, new Object[] {4L, 5L, 6L}));
 
@@ -76,31 +166,31 @@ public final class ClosureTest {
         Object p3 = Closure.apply(p1, new Object[] {5L});
         t.eq("partial applications share nothing (a)", 123L, Closure.apply1(p2, 3L));
         t.eq("partial applications share nothing (b)", 153L, Closure.apply1(p3, 3L));
-        t.eq("p1 still takes two", 2, Closure.remainingArity(p1));
+        t.eq("p1 still takes two", 2, arity(p1));
 
-        Object captured = Closure.create(entry("add3"), 3, new Object[] {7L});
-        t.eq("captures count as applied", 2, Closure.remainingArity(captured));
+        Object captured = new Add3Cap(7L);
+        t.eq("captures do not count in the arity", 2, arity(captured));
         t.eq("captures come first", 789L, Closure.apply2(captured, 8L, 9L));
+        t.eq("a partial application over a capture", 789L, Closure.apply1(Closure.apply1(captured, 8L), 9L));
 
-        Object curry = Closure.create(entry("curryAdd"), 1, new Object[0]);
+        Object curry = new CurryAdd();
         t.eq("over-saturation applies the result", 12L, Closure.apply2(curry, 1L, 2L));
         Object mid = Closure.apply1(curry, 4L);
         t.ok("a closure returning a closure", mid instanceof Closure);
         t.eq("then applied", 45L, Closure.apply1(mid, 5L));
 
-        Object f = Closure.create(entry("stage1"), 1, new Object[0]);
+        Object f = new Stage1();
         t.eq("three stages in one apply", 1234L, Closure.apply4(f, 1L, 2L, 3L, 4L));
         Object f12 = Closure.apply2(f, 1L, 2L);
-        t.eq("stop inside the second stage", 1, Closure.remainingArity(f12));
+        t.eq("stop inside the second stage", 1, arity(f12));
         t.eq("finish across the third", 1234L, Closure.apply2(f12, 3L, 4L));
         Object f123 = Closure.apply3(f, 1L, 2L, 3L);
         t.ok("three args end at the third stage", f123 instanceof Closure);
-        t.eq("its remaining", 1, Closure.remainingArity(f123));
+        t.eq("its remaining", 1, arity(f123));
         t.eq("and saturate", 1234L, Closure.apply1(f123, 4L));
+        t.eq("three stages through Closure.apply", 1234L, Closure.apply(f, new Object[] {1L, 2L, 3L, 4L}));
 
-        Object fact = Closure.create(entry("fact"), 2, new Object[] {null});
-        Closure.patchSelf(fact, 0, fact);
-        t.eq("self capture via patchSelf", 120L, Closure.apply1(fact, 5L));
+        t.eq("self capture is this", 120L, Closure.apply1(new Fact(), 5L));
 
         Object inc = Closure.ofFn1(x -> n(x) + 1);
         Object sub = Closure.ofFn2((x, y) -> n(x) - n(y));
@@ -113,12 +203,12 @@ public final class ClosureTest {
         Object returnsInc = Closure.ofFn1(x -> inc);
         t.eq("kernel closure over-saturated", 11L, Closure.apply2(returnsInc, 0L, 10L));
 
-        t.throwsA("wrong entry type", IllegalArgumentException.class,
-                () -> Closure.create(MethodHandles.constant(Object.class, 1L), 1, new Object[0]));
-        t.throwsA("too many captures", IllegalArgumentException.class,
-                () -> Closure.create(entry("add2"), 2, new Object[3]));
-        Object bad = Closure.create(entry("boom"), 1, new Object[0]);
-        t.throwsA("exceptions pass through", IllegalStateException.class, () -> Closure.apply1(bad, 1L));
+        t.throwsA("a stage arity below 1", IllegalArgumentException.class, () -> new Closure(0) {});
+        t.throwsA("a class of stage arity above 4 must override sat", AbstractMethodError.class,
+                () -> Closure.apply(new Bare(), new Object[] {1L, 2L, 3L, 4L, 5L}));
+        t.throwsA("exceptions pass through", IllegalStateException.class, () -> Closure.apply1(new Boom(), 1L));
+        t.throwsA("over-application of a non-function", ClassCastException.class,
+                () -> Closure.apply2(new Add2Cap(1L), 2L, 3L));
 
         // Deep over-application chain: a closure that returns itself, applied to many arguments at once.
         Object[] self = new Object[1];

@@ -64,6 +64,59 @@ public final class Printer {
     }
 
     /**
+     * {@link #dbgText} of {@code Debug.log}'s two operands when the value is a raw Int, Float or Char of
+     * slot kind {@code slotKind} (1, 2, 3; the value is {@code j}, {@code d} or {@code c} accordingly):
+     * the same text, printed from the primitive without a box (phase 4, D1). A type word whose kind or
+     * type does not say the same primitive (a wrapper type, or a mismatch) falls back to the boxed path.
+     */
+    public static String dbgTextRaw(Object label, long labelWord, int slotKind, long j, double d, int c, long valueWord) {
+        Printer p = new Printer(TypeTable.current(), new StringBuilder());
+        if (((int) labelWord >>> 30) == 0 && p.isStringType((int) labelWord & 0x3FFFFFFF)) {
+            p.printLabel(label);
+            p.out.append(": ");
+        } else {
+            p.printDbgOperand(label, (int) labelWord);
+            p.out.append('\n');
+        }
+        p.printDbgRaw(slotKind, j, d, c, (int) valueWord);
+        p.out.append('\n');
+        return p.out.toString();
+    }
+
+    /** {@link #printDbgOperand} of a raw slot value, without boxing where the type word agrees with its kind. */
+    private void printDbgRaw(int slotKind, long j, double d, int c, int word) {
+        int kind = word >>> 30;
+        int id = word & 0x3FFFFFFF;
+        // A word of kind 0 (the operand's type id alone, as Debug.log's words are) prints a primitive
+        // untyped when its type is unknown or primitive: the same digits as below.
+        boolean raw = (kind == 0 && (!validType(id) || tt.kind(id) == TypeTable.KIND_PRIMITIVE))
+                || (kind == slotKind && (!validType(id)
+                        || (tt.kind(id) == TypeTable.KIND_PRIMITIVE && tt.primKind(id) == primKindOfSlotKind(slotKind))
+                        || (tt.kind(id) != TypeTable.KIND_WRAPPER && tt.kind(id) != TypeTable.KIND_PRIMITIVE)));
+        if (!raw) {
+            long bits = slotKind == 1 ? j : slotKind == 2 ? Double.doubleToRawLongBits(d) : c;
+            if (kind != 0) {
+                // printDbgOperand: typedSlot, or printPrimitive of the word's kind (raw either way).
+                if (validType(id)) {
+                    typedSlotRaw(slotKind, bits, id, 0);
+                } else {
+                    printRaw(slotKind, bits);
+                }
+                return;
+            }
+            // A raw value under a type word of kind 0 naming a non-primitive type (ill-typed): the
+            // boxed path, as before.
+            printDbgOperand(boxedOf(slotKind, bits), word);
+            return;
+        }
+        switch (slotKind) {
+            case 1 -> out.append(j);
+            case 2 -> out.append(JsNumber.toString(d));
+            default -> printChar(c);
+        }
+    }
+
+    /**
      * {@code Debug.toString} at a type ({@code eco_value_to_string_typed}, RuntimeExports.cpp:4688): the
      * typed printer when {@code typeId} is a type of the registered table, else the untyped one.
      */
@@ -92,6 +145,21 @@ public final class Printer {
             p.typedSlot(value, kind, (int) typeId, 0);
         } else {
             p.printPrimitive(value, primKindOfSlotKind(kind));
+        }
+        return p.out.toString();
+    }
+
+    /**
+     * {@link #toStringTypedSlot} of a raw Int, Float or Char of slot kind {@code kind} (1, 2, 3): {@code bits}
+     * is the Int, the Float's raw bits or the code point. The same text, printed without a box.
+     */
+    public static String toStringTypedSlotRaw(int kind, long bits, long typeId) {
+        TypeTable t = TypeTable.current();
+        Printer p = new Printer(t, new StringBuilder());
+        if (typeId >= 0 && t != null && typeId < t.typeCount()) {
+            p.typedSlotRaw(kind, bits, (int) typeId, 0);
+        } else {
+            p.printRaw(kind, bits);
         }
         return p.out.toString();
     }
@@ -211,6 +279,120 @@ public final class Printer {
         }
     }
 
+    // --- Raw slots (phase 4, sub-plan 08): a primitive printed from its raw value, never boxed --------
+    //
+    // A raw slot is its kind k (1 Int, 2 Float, 3 Char) and its bits (the Int, the Float's raw bits, the
+    // code point). Each method below prints exactly what its boxed twin prints for Long/Double/ElmChar of
+    // that kind: the untyped printer prints such a box by its own kind, so every primitive mismatch prints
+    // the raw value (printPrimitive's untyped fallback).
+
+    /** The raw bits of slot {@code i} of {@code s} (kind non-zero). */
+    private static long slotBits(Shape s, int i, int k) {
+        return switch (k) {
+            case 1 -> s.getLong(i);
+            case 2 -> Double.doubleToRawLongBits(s.getDouble(i));
+            default -> s.getChar(i);
+        };
+    }
+
+    /** The raw bits of a typed list cell's head (headKind non-zero). */
+    private static long headBits(Cons c, int k) {
+        return switch (k) {
+            case 1 -> c.headLong();
+            case 2 -> Double.doubleToRawLongBits(c.headDouble());
+            default -> c.headChar();
+        };
+    }
+
+    /** The box of a raw slot: only for ill-typed fallbacks that print through the boxed path. */
+    private static Object boxedOf(int k, long bits) {
+        return switch (k) {
+            case 1 -> Long.valueOf(bits);
+            case 2 -> Double.valueOf(Double.longBitsToDouble(bits));
+            default -> ElmChar.of((int) bits);
+        };
+    }
+
+    /** {@code untyped} of a raw slot: its value by its own kind. */
+    private void printRaw(int k, long bits) {
+        switch (k) {
+            case 1 -> out.append(bits);
+            case 2 -> out.append(JsNumber.toString(Double.longBitsToDouble(bits)));
+            default -> printChar((int) bits);
+        }
+    }
+
+    /** {@link #printPrimitive} of a raw slot. */
+    private void printPrimitiveRaw(int k, long bits, int prim) {
+        switch (prim) {
+            case TypeTable.PRIM_BOOL -> out.append("False");
+            case TypeTable.PRIM_STRING -> out.append("<unboxed-string-bug>");
+            case TypeTable.PRIM_UNIT -> out.append("()");
+            default -> printRaw(k, bits);
+        }
+    }
+
+    /** {@link #typedSlot} of a raw slot of kind {@code k} (non-zero). */
+    void typedSlotRaw(int k, long bits, int typeId, int depth) {
+        if (!validType(typeId)) {
+            printRaw(k, bits);
+            return;
+        }
+        int tk = tt.kind(typeId);
+        if (tk == TypeTable.KIND_WRAPPER) {
+            wrapperRaw(k, bits, typeId, depth);
+        } else if (tk == TypeTable.KIND_PRIMITIVE) {
+            printPrimitiveRaw(k, bits, tt.primKind(typeId));
+        } else {
+            printRaw(k, bits);
+        }
+    }
+
+    /** {@link #wrapper} of a raw slot (never a Set: its payload is boxed). */
+    private void wrapperRaw(int k, long bits, int typeId, int depth) {
+        if (tt.ctorCount(typeId) != 1) {
+            out.append("<internals>");
+            return;
+        }
+        int ci = tt.firstCtor(typeId);
+        if (ci < 0 || ci >= tt.ctorTableSize() || tt.ctorFieldCount(ci) != 1 || tt.ctorName(ci) == null) {
+            out.append("<internals>");
+            return;
+        }
+        String name = tt.ctorName(ci);
+        int payload = tt.fieldType(tt.ctorFirstField(ci));
+        out.append(name).append(' ');
+        ctorArg(() -> typedSlotRaw(k, bits, payload, depth));
+    }
+
+    /**
+     * {@link #typed} of a raw slot's value (the value as a box at type {@code typeId}): raw where typed would
+     * print the box by its own kind (an invalid or primitive type: untyped); the box otherwise (a container
+     * type over a primitive: ill-typed, never built).
+     */
+    private void typedRawValue(int k, long bits, int typeId, int depth) {
+        if (depth > MAX_DEPTH) {
+            out.append("...");
+            return;
+        }
+        if (!validType(typeId) || tt.kind(typeId) == TypeTable.KIND_PRIMITIVE
+                || tt.kind(typeId) == TypeTable.KIND_POLYMORPHIC) {
+            printRaw(k, bits);
+            return;
+        }
+        typed(boxedOf(k, bits), typeId, depth);
+    }
+
+    /** {@link #typedSlot} of slot {@code i} of {@code s} with its own kind, read raw when primitive. */
+    private void typedShapeSlot(Shape s, int i, int typeId, int depth) {
+        int k = s.kind(i);
+        if (k == 0) {
+            typedSlot(s.get(i), 0, typeId, depth);
+        } else {
+            typedSlotRaw(k, slotBits(s, i, k), typeId, depth);
+        }
+    }
+
     /**
      * {@code printPrimitive}: {@code v} as a value of primitive kind {@code prim}. A box of another
      * kind than {@code prim} (impossible in a well-typed program) prints with the untyped printer.
@@ -283,6 +465,26 @@ public final class Printer {
         }
     }
 
+    /** {@link #unboxableSlot} of slot {@code i} of {@code s}, a raw slot printed from its primitive (no box). */
+    private void unboxableShapeSlot(Shape s, int i, int depth) {
+        switch (s.kind(i)) {
+            case 1 -> out.append(s.getLong(i));
+            case 2 -> out.append(JsNumber.toString(s.getDouble(i)));
+            case 3 -> printChar(s.getChar(i));
+            default -> untyped(s.get(i), depth + 1);
+        }
+    }
+
+    /** {@link #unboxableSlot} of element {@code i} of the JsArray {@code arr}, a primitive element printed raw (no box). */
+    private void unboxableArraySlot(Object arr, int i, int depth) {
+        switch (JsArrays.kind(arr)) {
+            case 1 -> out.append(JsArrays.longs(arr)[i]);
+            case 2 -> out.append(JsNumber.toString(JsArrays.doubles(arr)[i]));
+            case 3 -> printChar(JsArrays.chars(arr)[i]);
+            default -> unboxableSlot(JsArrays.objects(arr)[i], depth);
+        }
+    }
+
     /** {@code is_list_cons}: a Custom of the shape of a list cell (tag 1, two fields, the second boxed). */
     private static boolean isListCons(Custom c) {
         return c.tag() == 1 && c.arity() == 2 && c.kind(1) == 0;
@@ -317,18 +519,18 @@ public final class Printer {
             case String s -> printString(s);
             case Tuple2 t -> {
                 out.append('(');
-                unboxableSlot(t.get(0), depth);
+                unboxableShapeSlot(t, 0, depth);
                 out.append(',');
-                unboxableSlot(t.get(1), depth);
+                unboxableShapeSlot(t, 1, depth);
                 out.append(')');
             }
             case Tuple3 t -> {
                 out.append('(');
-                unboxableSlot(t.get(0), depth);
+                unboxableShapeSlot(t, 0, depth);
                 out.append(',');
-                unboxableSlot(t.get(1), depth);
+                unboxableShapeSlot(t, 1, depth);
                 out.append(',');
-                unboxableSlot(t.get(2), depth);
+                unboxableShapeSlot(t, 2, depth);
                 out.append(')');
             }
             case Cons c -> untypedList(c, depth);
@@ -346,23 +548,26 @@ public final class Printer {
                         out.append(", ");
                     }
                     out.append('f').append(i).append(" = ");
-                    unboxableSlot(r.get(i), depth);
+                    unboxableShapeSlot(r, i, depth);
                 }
                 out.append(" }");
             }
             case Closure ignored -> out.append("<function>");
-            case Object[] a -> {
-                out.append("Array.fromList [");
-                for (int i = 0; i < a.length; i++) {
-                    if (i > 0) {
-                        out.append(',');
-                    }
-                    unboxableSlot(a[i], depth);
-                }
-                out.append(']');
-            }
             case DebugRender r -> out.append(r.debugRender());
-            default -> out.append("<unknown_tag_").append(Structural.heapTag(v)).append('>');
+            default -> {
+                if (JsArrays.isArray(v)) {
+                    out.append("Array.fromList [");
+                    for (int i = 0, n = JsArrays.length(v); i < n; i++) {
+                        if (i > 0) {
+                            out.append(',');
+                        }
+                        unboxableArraySlot(v, i, depth);
+                    }
+                    out.append(']');
+                } else {
+                    out.append("<unknown_tag_").append(Structural.heapTag(v)).append('>');
+                }
+            }
         }
     }
 
@@ -388,7 +593,6 @@ public final class Printer {
                 out.append("<null>");
                 break;
             }
-            Object head;
             Object tail;
             if (current instanceof Custom c) {
                 if (!isListCons(c)) {
@@ -398,10 +602,23 @@ public final class Printer {
                     out.append("<non_cons_custom>");
                     break;
                 }
-                head = c.get(0);
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                unboxableShapeSlot(c, 0, depth);
                 tail = c.get(1);
             } else if (current instanceof Cons c) {
-                head = c.head();
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                int hk = c.headKind();
+                if (hk != 0) {
+                    printRaw(hk, headBits(c, hk));
+                } else {
+                    untyped(c.head(), depth + 1);
+                }
                 tail = c.tail();
             } else {
                 if (!first) {
@@ -410,11 +627,6 @@ public final class Printer {
                 out.append("<non_cons_tag_").append(Structural.heapTag(current)).append('>');
                 break;
             }
-            if (!first) {
-                out.append(',');
-            }
-            first = false;
-            unboxableSlot(head, depth);
             current = tail;
         }
         out.append(']');
@@ -424,6 +636,13 @@ public final class Printer {
     private void untypedCustom(Custom c, int depth) {
         out.append("Ctor").append(Integer.toUnsignedString(c.tag() & 0xFFFF));
         for (int i = 0; i < c.arity(); i++) {
+            int k = c.kind(i);
+            if (k != 0) {
+                long bits = slotBits(c, i, k);
+                out.append(' ');
+                ctorArg(() -> printRaw(k, bits));
+                continue;
+            }
             Object f = c.get(i);
             out.append(' ');
             ctorArg(() -> {
@@ -458,6 +677,20 @@ public final class Printer {
         } else {
             typed(v, typeId, depth + 1);
         }
+    }
+
+    /**
+     * {@link #typedField} of slot {@code i} of {@code s}, read in its kind: a raw Int, Float or Char slot is
+     * printed from the primitive (no box) whenever {@link #typedSlot} would print it as that primitive.
+     */
+    private void typedShapeField(Shape s, int i, int typeId, int depth) {
+        int k = s.kind(i);
+        if (k == 0) {
+            typed(s.get(i), typeId, depth + 1);
+            return;
+        }
+        // typedSlot(v, k, typeId, depth - 1), from the raw slot.
+        typedSlotRaw(k, slotBits(s, i, k), typeId, depth - 1);
     }
 
     /** A field, tuple element or constructor argument: raw (by its JVM box) or boxed, as the C++ arms do. */
@@ -543,11 +776,17 @@ public final class Printer {
             }
             Object head;
             Object tail;
+            int headKind;
+            long bits;
             if (current instanceof Cons c) {
-                head = c.head();
+                headKind = c.headKind();
+                bits = headKind == 0 ? 0 : headBits(c, headKind);
+                head = headKind == 0 ? c.head() : null;
                 tail = c.tail();
             } else if (current instanceof Custom c && isListCons(c)) {
-                head = c.get(0);
+                headKind = c.kind(0);
+                bits = headKind == 0 ? 0 : slotBits(c, 0, headKind);
+                head = headKind == 0 ? c.get(0) : null;
                 tail = c.get(1);
             } else {
                 break;
@@ -556,7 +795,22 @@ public final class Printer {
                 out.append(',');
             }
             first = false;
-            int headKind = kindOf(head);
+            if (headKind != 0) {
+                // The raw head: printPrimitive at a primitive element type, typedSlot at a wrapper, else
+                // by its own kind (natively an assertion; a JVM box under another type prints its value).
+                if (validType(elem) && tt.kind(elem) == TypeTable.KIND_PRIMITIVE) {
+                    printPrimitiveRaw(headKind, bits, tt.primKind(elem));
+                } else if (validType(elem) && tt.kind(elem) == TypeTable.KIND_WRAPPER) {
+                    typedSlotRaw(headKind, bits, elem, depth);
+                } else if (!validType(elem) && depth + 1 > MAX_DEPTH) {
+                    out.append("...");
+                } else {
+                    printRaw(headKind, bits);
+                }
+                current = tail;
+                continue;
+            }
+            headKind = kindOf(head);
             if (headKind != 0 && validType(elem)) {
                 int ek = tt.kind(elem);
                 if (ek == TypeTable.KIND_PRIMITIVE) {
@@ -587,17 +841,17 @@ public final class Printer {
         }
         if (v instanceof Tuple2 t && arity == 2) {
             out.append('(');
-            typedField(t.get(0), tt.fieldType(ff), depth);
+            typedShapeField(t, 0, tt.fieldType(ff), depth);
             out.append(',');
-            typedField(t.get(1), tt.fieldType(ff + 1), depth);
+            typedShapeField(t, 1, tt.fieldType(ff + 1), depth);
             out.append(')');
         } else if (v instanceof Tuple3 t && arity == 3) {
             out.append('(');
-            typedField(t.get(0), tt.fieldType(ff), depth);
+            typedShapeField(t, 0, tt.fieldType(ff), depth);
             out.append(',');
-            typedField(t.get(1), tt.fieldType(ff + 1), depth);
+            typedShapeField(t, 1, tt.fieldType(ff + 1), depth);
             out.append(',');
-            typedField(t.get(2), tt.fieldType(ff + 2), depth);
+            typedShapeField(t, 2, tt.fieldType(ff + 2), depth);
             out.append(')');
         } else {
             out.append("<tuple-mismatch>");
@@ -660,10 +914,10 @@ public final class Printer {
                     out.append('f').append(i);
                 }
                 out.append(" = ");
-                typedField(r.get(i), tt.fieldType(ff + i), depth);
+                typedShapeField(r, i, tt.fieldType(ff + i), depth);
             } else {
                 out.append('f').append(i).append(" = ");
-                untyped(r.get(i), depth + 1);
+                unboxableShapeSlot(r, i, depth);
             }
         }
         out.append(" }");
@@ -690,6 +944,19 @@ public final class Printer {
             // of the declared type's one constructor field when there is exactly one such field, else
             // untyped.
             int f = ctorCount == 1 ? firstCtor : -1;
+            int wk = w.wrappedKind();
+            if (wk != 0) {
+                // A raw Int, Float or Char: typed(box, t) prints a primitive box at a primitive or invalid
+                // type by its own kind (untyped), at any other type through the same untyped fallback.
+                if (f >= 0 && f < tt.ctorTableSize() && tt.ctorFieldCount(f) == 1) {
+                    typedRawValue(wk, w.wrappedBits(), tt.fieldType(tt.ctorFirstField(f)), depth);
+                } else if (depth > MAX_DEPTH) {
+                    out.append("...");
+                } else {
+                    printRaw(wk, w.wrappedBits());
+                }
+                return;
+            }
             if (f >= 0 && f < tt.ctorTableSize() && tt.ctorFieldCount(f) == 1) {
                 typed(w.wrappedValue(), tt.fieldType(tt.ctorFirstField(f)), depth);
             } else {
@@ -750,16 +1017,9 @@ public final class Printer {
         int ff = tt.ctorFirstField(info);
         for (int i = 0; i < size; i++) {
             out.append(' ');
-            Object f = custom.get(i);
             int ft = tt.fieldType(ff + i);
-            ctorArg(() -> {
-                int k = kindOf(f);
-                if (k != 0) {
-                    typedSlot(f, k, ft, depth - 1);
-                } else {
-                    typed(f, ft, depth + 1);
-                }
-            });
+            int slot = i;
+            ctorArg(() -> typedShapeField(custom, slot, ft, depth));
         }
     }
 
@@ -811,42 +1071,66 @@ public final class Printer {
         }
         first[0] = false;
         if (keysOnly) {
-            typedSlot(c.get(1), c.kind(1), tt.fieldType(ff + 1), depth);
+            typedShapeSlot(c, 1, tt.fieldType(ff + 1), depth);
         } else {
             out.append('(');
-            typedSlot(c.get(1), c.kind(1), tt.fieldType(ff + 1), depth);
+            typedShapeSlot(c, 1, tt.fieldType(ff + 1), depth);
             out.append(',');
-            typedSlot(c.get(2), c.kind(2), tt.fieldType(ff + 2), depth);
+            typedShapeSlot(c, 2, tt.fieldType(ff + 2), depth);
             out.append(')');
         }
         dictEntries(c.get(4), tt.fieldType(ff + 4), depth + 1, keysOnly, first);
     }
 
-    /** {@code print_jsarray_elements}: a JsArray ({@code Object[]} on the JVM). */
+    /** {@code print_jsarray_elements}: a JsArray (JsArrays: {@code long[]}, {@code double[]}, {@code int[]} or {@code Object[]}). */
     private void jsArrayElements(Object arr, int elemType, int depth, boolean[] first) {
-        if (arr == null || isConstant(arr) || !(arr instanceof Object[] a)) {
+        if (arr == null || isConstant(arr) || !JsArrays.isArray(arr)) {
             return;
         }
         boolean typed = validType(elemType);
-        for (Object e : a) {
+        int kind = JsArrays.kind(arr);
+        // A primitive element prints from its raw value wherever typedSlot would print that primitive
+        // (as typedShapeField decides for a raw slot); only a wrapper type over it needs the box.
+        boolean raw = kind != 0 && (!typed
+                || (tt.kind(elemType) == TypeTable.KIND_PRIMITIVE && tt.primKind(elemType) == primKindOfSlotKind(kind))
+                || (tt.kind(elemType) != TypeTable.KIND_PRIMITIVE && tt.kind(elemType) != TypeTable.KIND_WRAPPER));
+        for (int i = 0, n = JsArrays.length(arr); i < n; i++) {
             if (!first[0]) {
                 out.append(',');
             }
             first[0] = false;
-            if (typed) {
-                typedSlot(e, kindOf(e), elemType, depth);
+            if (raw) {
+                switch (kind) {
+                    case 1 -> out.append(JsArrays.longs(arr)[i]);
+                    case 2 -> out.append(JsNumber.toString(JsArrays.doubles(arr)[i]));
+                    default -> printChar(JsArrays.chars(arr)[i]);
+                }
+            } else if (kind != 0) {
+                // A wrapper element type over a primitive array: typedSlot of the raw element.
+                long bits = switch (kind) {
+                    case 1 -> JsArrays.longs(arr)[i];
+                    case 2 -> Double.doubleToRawLongBits(JsArrays.doubles(arr)[i]);
+                    default -> JsArrays.chars(arr)[i];
+                };
+                typedSlotRaw(kind, bits, elemType, depth);
             } else {
-                unboxableSlot(e, depth);
+                Object e = JsArrays.get(arr, i);
+                if (typed) {
+                    typedSlot(e, kindOf(e), elemType, depth);
+                } else {
+                    unboxableSlot(e, depth);
+                }
             }
         }
     }
 
     /** {@code print_array_tree}: a JsArray of SubTree (ctor 0) / Leaf (ctor 1) nodes, in order. */
     private void arrayTree(Object tree, int elemType, int depth, boolean[] first) {
-        if (depth > MAX_DEPTH || tree == null || isConstant(tree) || !(tree instanceof Object[] a)) {
+        if (depth > MAX_DEPTH || tree == null || isConstant(tree) || !JsArrays.isArray(tree)
+                || JsArrays.kind(tree) != 0) {
             return;
         }
-        for (Object n : a) {
+        for (Object n : JsArrays.objects(tree)) {
             if (!(n instanceof Custom node) || node.arity() != 1 || node.kind(0) != 0) {
                 continue;
             }

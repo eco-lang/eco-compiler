@@ -1,11 +1,13 @@
 package eco.kernel.eco;
 
+import eco.kernel.platform.KSlot;
 import eco.kernel.io.Signals;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Manager;
 import eco.kernel.platform.Router;
 import eco.kernel.platform.Task;
 import eco.kernel.platform.Tasks;
+import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.EcoMain;
@@ -125,8 +127,8 @@ public final class System {
         long[] ids = stdioIds();
         Object names = Rt.tuple3(Rt.fromJavaString(platformName()), Rt.fromJavaString(archName()),
                 Rt.fromJavaString(app));
-        Object argsTime = Rt.tuple2(argv, java.lang.System.currentTimeMillis());
-        Object stdio = Rt.tuple3(ids[0], ids[1], ids[2]);
+        Object argsTime = Shapes.tuple2OJ(argv, java.lang.System.currentTimeMillis());
+        Object stdio = Shapes.tuple3JJJ(ids[0], ids[1], ids[2]);
         return Rt.tuple3(names, argsTime, stdio);
     }
 
@@ -306,7 +308,7 @@ public final class System {
             for (Object o : subs) { // in subscription order, as natively (OnEmptyEventLoopTwoSubsTest)
                 Custom sub = (Custom) o;
                 if (sub.tag() >= 0 && sub.tag() < SUB_COUNT) {
-                    wanted.get(sub.tag()).add(sub.get(0));
+                    wanted.get(sub.tag()).add(sub);   // the sub: its msg is read in its kind on delivery
                 }
             }
             msgs = wanted;
@@ -354,8 +356,8 @@ public final class System {
                 return;
             }
             Router r = router;
-            for (Object msg : List.copyOf(msgs.get(which))) {
-                r.sendToApp(msg);
+            for (Object sub : List.copyOf(msgs.get(which))) {
+                r.sendToApp(new KSlot().setFrom((Custom) sub, 0));
                 EventLoop.drain();
             }
         }
@@ -378,7 +380,14 @@ public final class System {
         @Override
         public Object subMap(Object tagger, Object sub) {
             Custom s = (Custom) sub;
-            return Shapes.custom(s.tag(), eco.runtime.Closure.apply1(tagger, s.get(0)));
+            // The message in its own kind through the tagger, and the result kept in its kind.
+            KSlot m = new KSlot().setFrom(s, 0).mapBy(tagger);
+            return switch (m.kind) {
+                case Shapes.KIND_INT -> Shapes.customJ(s.tag(), m.j());
+                case Shapes.KIND_FLOAT -> Shapes.customD(s.tag(), m.d());
+                case Shapes.KIND_CHAR -> Shapes.customC(s.tag(), m.c());
+                default -> Shapes.custom(s.tag(), m.ref);
+            };
         }
     }
 }

@@ -37,6 +37,7 @@
 #define ECO_JVM_ECOTOJVMFUNCTION_H
 
 #include "CodeBuilder.h"
+#include "EcoToJvmClosures.h"
 #include "JvmSsaBuilder.h"
 #include "JvmSymbols.h"
 #include "JvmTypes.h"
@@ -59,8 +60,8 @@ namespace eco::jvm {
  */
 class FunctionConverter {
 public:
-    // A lowerer for `fn` (an entry of `syms`) into `cw`.
-    FunctionConverter(const SymbolMap &syms, ClassBuilder &cw, const FuncSym &fn);
+    // A lowerer for `fn` (an entry of `syms`) into `cw`; `plan` holds the module's closure classes.
+    FunctionConverter(const SymbolMap &syms, const closures::ClosurePlan &plan, ClassBuilder &cw, const FuncSym &fn);
 
     // Converts the body and adds the method to the class. Returns "" on success, else the first
     // error, naming the function.
@@ -150,6 +151,28 @@ private:
     bool lowerPapCreate(mlir::Operation *op);
     bool lowerPapCreateGroup(mlir::Operation *op);
     bool lowerPapExtend(mlir::Operation *op);
+    bool lowerProjectClosure(mlir::Operation *op);
+    // The form of a closure application (cached).
+    const closures::SitePlan &sitePlan(mlir::Operation *op);
+    // False when `use` never reads the closure value at run time (a direct template callback, a
+    // traced direct call or typed PAP, a traced eco.project.closure, an elided partial application).
+    bool readsClosure(mlir::OpOperand &use);
+    // True when `op` (an eco.papCreate or a typed partial eco.papExtend) is not emitted: no use
+    // reads its result.
+    bool isElided(mlir::Operation *op);
+    // True when `v` traces to a creation with self-capture slots (its result is then read).
+    bool traceHasSelf(mlir::Value v);
+    // Pushes `v` converted to kind `to`.
+    void pushAs(mlir::Value v, SsaKind to, mlir::Operation *where);
+    // Converts the boxed result of a closure entry to kind k (Closure.resultJ/D/C; Bool: Rt.unboxBool).
+    void fromObject(SsaKind k);
+    // The entry choice (closures.md §6) for applying `closure` to `args` with the site signature `sig`;
+    // pops the result into `result`.
+    void emitEntryCall(mlir::Value closure, mlir::ValueRange args, mlir::Value result, const std::string &sig,
+                       mlir::Operation *op);
+    // The same with the closure pushed by `pushClosure` (DirectOver: a local holding the target's result).
+    void emitEntryCallOn(const std::function<void()> &pushClosure, mlir::ValueRange args, mlir::Value result,
+                         const std::string &sig, mlir::Operation *op);
     // EcoToJvmList.cpp
     bool lowerListOp(mlir::Operation *op, bool &handled);
     bool lowerFilterMap(mlir::Operation *op);
@@ -159,9 +182,9 @@ private:
     // Expands a template op with a direct callee inline (typed heads, typed result cells, no closure).
     // `done` is false when the op is not one this expands (it then takes the ListOps path).
     bool lowerListDirect(mlir::Operation *op, bool &done);
-    // True when every use of `v` is the callback operand of a template op that lowerListDirect (or
-    // lowerFilterMap) expands with a direct call, so the closure is never read.
-    bool onlyDirectCallback(mlir::Value v);
+    // True when `use` is the callback operand of a template op that lowerListDirect (or
+    // lowerFilterMap) expands with a direct call, so the closure is not read there.
+    bool directCallbackUse(mlir::OpOperand &use);
     // Converts the value on top of the stack from kind `from` to kind `to` (box, unbox or nothing).
     void convertTop(SsaKind from, SsaKind to, mlir::Operation *where);
     // Pushes the head of the cell in `cur` (a Cons) as slot letter `l` (O: boxed, through Cons.head()).
@@ -174,6 +197,9 @@ private:
                        const std::vector<std::pair<std::function<void()>, SsaKind>> &args, mlir::Operation *op);
 
     const SymbolMap &syms;                    // The module's symbols.
+    const closures::ClosurePlan &plan;        // The module's closure classes.
+    llvm::DenseMap<mlir::Operation *, closures::SitePlan> site_plans; // Closure applications' forms.
+    llvm::DenseMap<mlir::Operation *, bool> elided_memo;             // isElided, memoised.
     ClassBuilder &cw;                            // The class receiving the method.
     const FuncSym &fn;                        // The function being lowered.
     std::unique_ptr<MethodBuilder> cb_owner;     // Its method body (owns `cb`).
@@ -188,10 +214,6 @@ private:
     llvm::DenseMap<int64_t, JoinpointLabels> joinpoints; // eco.joinpoint id -> labels (CGEN_031: unique).
     std::string error;                        // First error; empty while none.
 };
-
-// Emits the generic closure entry of `f` (D5): `static Object <entry>(Object[] slots)` unboxing
-// slot i to parameter i of `f`, calling it and boxing the result. Returns "" or an error.
-std::string emitClosureEntry(ClassBuilder &cw, const FuncSym &f);
 
 // Splits UTF-8 text into pieces of at most `max` bytes of modified UTF-8, at code-point
 // boundaries (for CONSTANT_Utf8 entries; EcoToJvmHeap.cpp).

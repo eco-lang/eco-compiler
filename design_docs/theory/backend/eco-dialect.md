@@ -102,6 +102,18 @@ The kinds are a list of small integers, one per field, because the compiler is w
 
 Packed bitmap attributes on these operations are rejected by the verifier, not ignored. MLIR would otherwise carry them as unknown attributes and drop them silently, and a stale cached module must fail loudly instead.
 
+### A projection may name the layout it reads
+
+A projection from a record, a constructor, a pair or a triple (`eco.project.record`, `.custom`, `.tuple2`, `.tuple3`) carries a field index and a result type, and natively nothing more is needed: the lowering reads the field at its offset and its kind follows from the result type. The JVM backend needs the whole layout of the object read, because it keeps one class per layout and reads the field from that class. A construction states its layout through its operand types, but a projection has no operand that does: its operand is an opaque `!eco.value`. So, under the configuration switch `projectionLayouts`, which only the JVM profile turns on, the compiler writes the layout on every projection as an optional attribute, `layout`, one kind per slot in slot order with the same numbers as `slot_kinds` (JVM_CGEN_009).
+
+```mlir
+%2 = eco.project.record %1[0] <layout = [1, 2]> : !eco.value -> i64
+```
+
+This is the one layout fact in the dialect that cannot be derived from operand types, and the rule above, that the type decides and the attribute only cross-checks, does not cover it. It is sound to carry it because it is not a decision: the compiler computes the layout at every projection anyway, by the same functions that compute it at the construction of the object (`computeRecordLayout`, the registered constructor shape, the tuple's element types), so the attribute transcribes a fact the compiler already relies on for the field index. The verifier checks everything it can see locally: when the attribute is present, it has 1 to 2047 entries for a record and 1 to 2040 for a constructor, exactly 2 or 3 for a tuple, each entry is a kind from 0 to 3, the index lies inside it, and the entry at the index equals the kind of the result type. A single-bit result is rejected, since a Bool field is boxed and is read as `!eco.value` and then unboxed. When the operand is defined directly by the matching construction, the whole layout must equal that construction's kinds. Across a call or a merge the verifier cannot see the object's construction; there the compiler's single layout function is the guarantee, and on the JVM a wrong layout would be a `ClassCastException` at the typed read, not a silent misread. `test/scripts/jvm-check-projection-layouts.sh` checks that compiler output under the profile has the attribute on every projection.
+
+The native lowering ignores the attribute, and the switch is off by default and adds its settings-hash token only when on, so default MLIR and its hash are byte-identical to what they were before the attribute existed. The bytecode writer keeps it.
+
 ### A case expression is well formed
 
 A case expression matches one value, the scrutinee, against a list of tags, one per alternative. The verifier requires one tag per alternative region, a case kind of constructor, integer, character, string or Bool, a scrutinee type that agrees with that kind, Bool tags of 0 or 1, and, for a string case, one string pattern fewer than alternatives. The case has at least one result. Every alternative is a single block that ends in a yield whose types equal the results.
@@ -206,7 +218,8 @@ A change fits when it keeps the verifier local, keeps layout derived from types,
 
 ## Examples of changes that would break the theory
 - A walk over the module, or a signature lookup by scan, inside an operation's verifier. It runs on every parse and after every pass in validation builds, and that cost is why the verifier does not check signatures. Put whole-module checks in a pass, and use the symbol hook for a single cached lookup.
-- Reading `slot_kinds` in the lowering, or deriving layout from anything but the operand types. It turns a cross-check into a second source of truth that can disagree with the first. Derive layout from the types.
+- Reading `slot_kinds` in the lowering, or deriving layout from anything but the operand types and, at a projection, its verified `layout` attribute. It turns a cross-check into a second source of truth that can disagree with the first. Derive layout from the types.
+- Making `layout` a decision of its own, computed at a projection by anything but the function that gives the object's construction its layout, or emitting it by default. It is a transcription of the compiler's one layout per object, behind a switch the native path keeps off.
 - Tolerating a second representation for compatibility, such as a heap constructor with zero fields or a packed bitmap that is quietly ignored. Equality and stale caches both depend on there being one. Reject it in the verifier.
 - Letting a single-bit Bool into a heap or closure slot, or an aggregate into a closure operand. The collector reads the slot as a boxed word. Box the Bool; closures take only boxed values and primitives.
 - Adding a safepoint marker operation, or computing roots during the lowering. By then boxed values are integers and liveness cannot see them; fix a root problem in the LLVM types and attributes instead.
@@ -222,13 +235,13 @@ Parent: [backend.md](backend.md). This node has no children. The consumers of th
 Code:
 
 - `runtime/src/codegen/Ops.td`: the dialect, its seven types, the type constraints and every operation. Read the descriptions of `eco.case`, `eco.call`, `eco.papExtend`, `eco.list.map`, `eco.value.eq` and the value-aggregate section.
-- `runtime/src/codegen/EcoOps.cpp`: `verifySlotKinds`, `verifyClosureKinds`, `rejectStaleBitmapAttr`, `CaseOp::verify`, `RecordConstructOp::verify`, `CustomConstructOp::verify`, `PapExtendOp::verifySymbolUses`, `CallOp::getEffects`, `foldConstructedField`, `ListHeadOp::fold`.
+- `runtime/src/codegen/EcoOps.cpp`: `verifySlotKinds`, `verifyClosureKinds`, `verifyProjectionLayout`, `rejectStaleBitmapAttr`, `CaseOp::verify`, `RecordConstructOp::verify`, `CustomConstructOp::verify`, `PapExtendOp::verifySymbolUses`, `CallOp::getEffects`, `foldConstructedField`, `ListHeadOp::fold`.
 - `runtime/src/codegen/EcoOps.h` (`kCseSafeAttrName`), `runtime/src/codegen/EcoDialect.h` and `runtime/src/codegen/EcoDialect.cpp` (the dialect and its types).
 - `runtime/src/allocator/Heap.hpp`: `CUSTOM_MAX_FIELDS`, `RECORD_MAX_FIELDS`, `CLOSURE_MAX_ARITY`, `NULL_CONS_MAX`.
 - `runtime/src/codegen/Passes/EcoGCPrepare.cpp`, `runtime/src/codegen/Passes/RCElimination.cpp`, `runtime/src/codegen/Passes/CheckEcoClosureCaptures.cpp`, `runtime/src/codegen/EcoPipeline.cpp`: allocation grouping and the purity marker, the placeholder check, the validation-only capture check, and when verification runs (`ECO_LOWERING_VALIDATION`, off by default).
 - `runtime/src/codegen/Passes/EcoPtrIntVerify.cpp`: the aggregate promotion before statepoint rewriting.
-- `compiler/src/Compiler/Config.elm` (`aggPromote`, `ctorInline`): the compiler's default aggregate output.
-- `test/codegen/*_rejected.mlir`, `test/codegen/invalid_*.mlir`, `test/codegen/call_purity_attr_*.mlir`, `test/codegen/value_*.mlir`: what the verifier accepts and rejects.
+- `compiler/src/Compiler/Config.elm` (`aggPromote`, `ctorInline`, `projectionLayouts`): the compiler's default aggregate output and the switch for projection layouts. `compiler/src/Compiler/GenerateMlir/Ops.elm` (`withLayout`, `projectionLayout`): where the attribute is written.
+- `test/codegen/*_rejected.mlir` (among them the seven `project_layout_*_rejected.mlir`; `project_layout_jit.mlir` runs), `test/codegen/invalid_*.mlir`, `test/codegen/call_purity_attr_*.mlir`, `test/codegen/value_*.mlir`: what the verifier accepts and rejects.
 - `compiler/tests/TestLogic/Generate/CodeGen/`: the tests that check tuple masks and list head kinds.
 
 Invariants (`design_docs/invariants.csv`):
@@ -236,6 +249,7 @@ Invariants (`design_docs/invariants.csv`):
 - REP_SSA_001, REP_BOUNDARY_002, REP_BOUNDARY_003, REP_CLOSURE_001, REP_CLOSURE_002, REP_AGG_001, FORBID_CLOSURE_001: representation of values, Bool boxing, aggregates.
 - CGEN_003, CGEN_010, CGEN_020, CGEN_026, CGEN_028, CGEN_029, CGEN_037, CGEN_039, CGEN_053, CGEN_057, CGEN_061, CGEN_062, CGEN_063, CGEN_079: the dialect contract.
 - HEAP_015, HEAP_019, HEAP_044, HEAP_078: layout tags, field kinds, embedded constants, size limits.
+- JVM_CGEN_009: the `layout` attribute on projections and its switch.
 - Stale rows: none known. (CGEN_028 named a nonexistent `eco.unreachable` until 2026-10-23; CGEN_025, REP_AGG_001, CGEN_034, CGEN_056, CGEN_039 and CGEN_079 were brought into line with the code on 2026-10-23, and the code comments now cite CGEN_061 and CGEN_062 for their rules.)
 
 Design documents:

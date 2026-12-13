@@ -6,10 +6,10 @@ import eco.kernel.io.stream.StreamTable.PendingWrite;
 import eco.kernel.io.stream.StreamTable.RState;
 import eco.kernel.io.stream.StreamTable.WState;
 import eco.kernel.platform.EventLoop;
+import eco.kernel.platform.KSlot;
 import eco.kernel.platform.Task;
 import eco.runtime.Empty;
-import java.util.HashMap;
-import java.util.Map;
+import eco.runtime.LongMap;
 
 /**
  * Pipes: {@code pipeThrough}, {@code pipeTo} and {@code pipeStreams} (port of system-kernel-cpp/src/
@@ -35,7 +35,7 @@ final class StreamPipes {
         }
     }
 
-    private static final Map<Long, Pipe> pipes = new HashMap<>();
+    private static final LongMap<Pipe> pipes = new LongMap<>();
     private static long nextId = 1;
 
     /** {@code dstCanAccept}. */
@@ -44,9 +44,9 @@ final class StreamPipes {
     }
 
     /** {@code pushIntoDst}: an accepted write that needs no completion; a sink gets a held channel write. */
-    private static void pushIntoDst(Pair d, Object v) {
+    private static void pushIntoDst(Pair d, KSlot v) {
         if (d.kind == Kind.CHANNEL_SINK) {
-            byte[] bytes = d.textSink ? StreamTable.toUtf8(v) : StreamTable.toBytes(v);
+            byte[] bytes = d.textSink ? StreamTable.toUtf8(v.ref) : StreamTable.toBytes(v.ref);
             long req = StreamTable.heldToken("StreamPipe.write");
             d.writeQ.add(new PendingWrite(req, null, true, true));
             d.channel.requestWrite(req, bytes);
@@ -173,7 +173,7 @@ final class StreamPipes {
 
             if (s != null && !s.readQ.isEmpty() && dstCanAccept(d) && d.kind == Kind.CHANNEL_SINK
                     && d.mapFn != null) {
-                Object v = s.readQ.pollFirst();
+                KSlot v = s.readQ.pollFirst();
                 StreamTable.Wire wire = StreamTable.mapForSink(d.mapFn, v);
                 Pair dd = StreamTable.find(pp.dst);
                 if (dd != null && dd.w == WState.OPEN && dd.channel != null) {
@@ -186,7 +186,7 @@ final class StreamPipes {
                 continue;
             }
             if (s != null && !s.readQ.isEmpty() && dstCanAccept(d)) {
-                Object v = s.readQ.pollFirst();
+                KSlot v = s.readQ.pollFirst();
                 pushIntoDst(d, v);
                 StreamTable.pump(pp.src);
                 StreamTable.pump(pp.dst);

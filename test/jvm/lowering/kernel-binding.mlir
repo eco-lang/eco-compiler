@@ -3,12 +3,13 @@
 // Eco_System_registerManager_<Home> -> eco.kernel.eco.Managers.registerManager_<Home>; descriptors
 // from the declarations. The calls sit in a region that does not run, so no kernel class needs to
 // exist (the JVM resolves a method only when the call first runs). A kernel in closure position
-// gets a generic entry in class K named after its package and class. A function name that is a Java
+// gets a closure class named after its symbol (closures.md §4.8). A function name that is a Java
 // reserved word, `_` or a literal (true, false, null) gets `_` appended; contextual keywords do not.
 // MAP: Eco_Kernel_MVar_new	eco/kernel/eco/MVar.new_	()Ljava/lang/Object;	kernel
 // MAP: Elm_Kernel_Probe_null	eco/kernel/elm/Probe.null_	()Ljava/lang/Object;	kernel
 // MAP: Elm_Kernel_Probe_var	eco/kernel/elm/Probe.var	()Ljava/lang/Object;	kernel
-// MAP: Eco_Kernel_Bitmap_index	eco/kernel/eco/Bitmap.index	(JJ)J	kernel	entry=eco/program/K.eco~2FBitmap~k~index~entry	intern=eco/program/K.eco~2FBitmap~k~index~clo
+// MAP: Eco_Kernel_Bitmap_index	eco/kernel/eco/Bitmap.index	(JJ)J	kernel
+// MAP: @closure	eco/program/fn/Eco_Kernel_Bitmap_index	Eco_Kernel_Bitmap_index	captures=0	stage=2	sig=JJ_J	instance
 // MAP: Eco_System_registerManager_Http_Server	eco/kernel/eco/Managers.registerManager_Http_Server	()Ljava/lang/Object;	kernel
 // MAP: Elm_Kernel_Basics_identity	eco/kernel/elm/Basics.identity	(Ljava/lang/Object;)Ljava/lang/Object;	kernel
 // MAP: Eco_Kernel_FNV_hashed_Int	eco/kernel/eco/FNV.hashed_Int	(J)Ljava/lang/Object;	kernel

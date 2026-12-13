@@ -11,7 +11,7 @@ JVM instruction is one op; class files are written from it one builder call per 
 | `JvmDialect.h/.cpp` | registration, type verifiers, `jvm.main_class`, type/descriptor helpers, assignability |
 | `JvmOps.cpp` | every verifier rule below |
 | `JvmEmitter.h/.cpp` | stack-form `jvm.class` → class file (`emitClass`, `emitModule`) |
-| `JvmPeephole.h/.cpp` | `jvm-peephole`: box/unbox pairs, redundant checkcasts, dead pure ops on SSA form (library `EcoJvmTransforms`) |
+| `JvmPeephole.h/.cpp` | `jvm-peephole`: kernel twins, box/unbox pairs, redundant checkcasts, dead pure ops on SSA form (library `EcoJvmTransforms`) |
 | `JvmStackify.h/.cpp` | `jvm-stackify`: SSA form → stack form (library `EcoJvmTransforms`) |
 | `jvm-dialect-tool.cpp` | test driver: parse, verify, print, emit, `--peephole`, `--stackify`, `--check-insn-table`, `--list-ops`, `--bench` |
 | `CMakeLists.txt` | `EcoJvmOpsIncGen`, `EcoJvmDialect`, `EcoJvmEmitter`, `EcoJvmTransforms`, `jvm-dialect-tool`, `jvm-dialect-test` |
@@ -202,7 +202,11 @@ class is finished, and `jvm-dialect-tool --peephole --stackify` runs them on a w
 (the pair goes when nothing else uses the box); a `checkcast` to its operand's own type or to
 `java/lang/Object` is its operand (uses become typed more precisely, which stays assignable); dead
 `Pure` ops, unused `Rt.box*` calls and the ops that only fed them are erased. Any other call stays,
-used or not.
+used or not. The one call it rewrites is a kernel `invokestatic` with a row in the kernel twin table
+(`eco-jvmc --kernel-twins`, or the `--bundle-runtime` jar's `META-INF/eco/kernel-twins.tsv`): it
+becomes the twin whose changed positions are all cancellable (an `Rt.box*` argument of the twin's
+kind, a result used only by the matching unbox, or a chained kernel call's result), and the box or
+unbox goes (`design_docs/jvm-backend/kernel-twins.md` §4; fixture `test/jvm/dialect/kernel-twins.mlir`).
 
 `eco-jvmc --emit=jvm-mlir` prints the SSA form after `jvm-peephole`, `--emit=jvm-stack-mlir` the
 stack form; a jvm-dialect module given as input (either form) continues from `jvm-peephole`.

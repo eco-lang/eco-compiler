@@ -1,6 +1,7 @@
 package eco.kernel.io.ws;
 
 import eco.kernel.io.Errno;
+import eco.runtime.LongMap;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ScheduledFuture;
@@ -53,7 +54,9 @@ public final class WsConn {
     private long outBytes;
     private boolean reachedHigh;
     private long writeSeq;
-    private final java.util.LinkedHashMap<Long, IntConsumer> pendingWrites = new java.util.LinkedHashMap<>();
+    /** The writes not yet done, by sequence number, in write order; a write without callback holds {@link #NO_DONE}. */
+    private final LongMap<IntConsumer> pendingWrites = new LongMap<>();
+    private static final IntConsumer NO_DONE = err -> {};
     private final long[] deadlines = new long[MAX_TIMERS];
     private final ScheduledFuture<?>[] timers = new ScheduledFuture<?>[MAX_TIMERS];
     private final List<Consumer<WsConn>> closeHooks = new ArrayList<>();
@@ -188,13 +191,11 @@ public final class WsConn {
         for (int i = 0; i < MAX_TIMERS; i++) {
             setDeadline(i, 0);
         }
-        List<IntConsumer> ws = new ArrayList<>(pendingWrites.values());
+        List<IntConsumer> ws = pendingWrites.values();
         pendingWrites.clear();
         outBytes = 0;
         for (IntConsumer d : ws) {
-            if (d != null) {
-                d.accept(Errno.ECANCELED);
-            }
+            d.accept(Errno.ECANCELED);
         }
         List<Consumer<WsConn>> hs = new ArrayList<>(closeHooks);
         closeHooks.clear();
@@ -217,19 +218,17 @@ public final class WsConn {
         if (outBytes >= LOW_WATERMARK) {
             reachedHigh = true;
         }
-        pendingWrites.put(seq, done);
+        pendingWrites.put(seq, done != null ? done : NO_DONE);
         t.write(bytes, err -> WsReactor.submit(() -> writeDone(seq, n, err)));
     }
 
     private void writeDone(long seq, int n, int err) {
-        if (!pendingWrites.containsKey(seq)) {
+        IntConsumer d = pendingWrites.remove(seq);
+        if (d == null) {
             return;
         }
-        IntConsumer d = pendingWrites.remove(seq);
         outBytes -= n;
-        if (d != null) {
-            d.accept(err);
-        }
+        d.accept(err);
         if (reachedHigh && outBytes < LOW_WATERMARK && phase == Phase.OPEN && !aborted) {
             reachedHigh = false;
             protocol.onWritable(this);

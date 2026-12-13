@@ -16,8 +16,8 @@
 // CHECK-NOT: @"eco/runtime/ListOps"::@any
 // CHECK-NOT: @"eco/runtime/ListOps"::@all
 // CHECK-NOT: @"eco/runtime/ListOps"::@add
-// CHECK-NOT: ::@"logm~clo"()
-// CHECK-NOT: ::@"step~clo"()
+// CHECK-NOT: jvm.getstatic @"eco/program/fn/logm"::@INSTANCE
+// CHECK-NOT: jvm.getstatic @"eco/program/fn/step"::@INSTANCE
 // CHECK-LABEL: jvm.method @lists_main
 // map
 // CHECK: @"eco/runtime/ListBuilder"::@"<init>"
@@ -48,7 +48,7 @@
 // CHECK: jvm.invokestatic @"eco/program/P0"::@add2(%{{[0-9]+}}, %{{[0-9]+}}) "(JJ)J"
 // CHECK: jvm.invokestatic @"eco/program/P0"::@sum3(%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}) "(JJJ)J"
 // sort_with stays on ListOps
-// CHECK: jvm.invokestatic @"eco/program/P0"::@"cmpLog~clo"()
+// CHECK: jvm.getstatic @"eco/program/fn/cmpLog"::@INSTANCE
 // CHECK: jvm.invokestatic @"eco/runtime/ListOps"::@sortWith
 // a map with a captured Int: the capture is passed first, as a long
 // CHECK: jvm.invokestatic @"eco/program/P0"::@addk$cap(%{{[0-9]+}}, %{{[0-9]+}}) "(JJ)J"

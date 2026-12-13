@@ -1,5 +1,5 @@
 ---
-status: not-started
+status: done
 updated: 2026-12-13
 ---
 
@@ -149,6 +149,53 @@ Regression gates, all of which must hold at each step that changes generated cod
 5. Benchmarks and the allocation profile are reported before and after.
 6. `elm-tests` and native `full` pass; default MLIR is byte-identical.
 7. Invariants, theory, docs and plan front matter are current.
+
+## As built (close-out, 2026-12-13)
+
+Phase 3 is done. The backend lowers eco → `jvm` dialect (SSA form) → per class `jvm-peephole` →
+`jvm-stackify` → verify → emitter → jar, and records, constructors, tuples and list cells are instances
+of per-layout classes with primitive fields. Measurements: `design_docs/jvm-backend/phase3-report.md`.
+Docs: `design_docs/theory/backend/jvm-backend.md`, `docs/jvm-backend.md`,
+`runtime/src/codegen/jvm/README.md`, `runtime/src/codegen/jvm/dialect/README.md`,
+`design_docs/jvm-backend/shapes.md`.
+
+### Decisions as realised
+
+| # | As built | Deviation |
+|---|---|---|
+| F1 | One op set, two forms marked on `jvm.method` (`stack locals [...]` for stack form); `jvm-stackify` takes SSA to stack form (JVM_DIALECT_001, JVM_DIALECT_005) | `jvm-stackify` also owns what the old emitter-side code did (rematerialisation, sinking, dup chains, early pushes, linear-scan locals), driven by two hints the conversion sets (`jvm.remat`, `jvm.sink`) |
+| F2 | The emitter takes stack form only, one `CodeBuilder` call per op, encoding decisions only (JVM_DIALECT_002) | none |
+| F3 | `jvm.class`/`jvm.field`/`jvm.method` ops; references `@"owner"::@member` + descriptor, checked against module classes, external owners trusted (JVM_DIALECT_003); types `i32/i64/f32/f64`, `!jvm.ref`, `!jvm.array`, plus `!jvm.uninit` | Only the 74 simple instructions come from the one TableGen table (`SimpleInsns`); constants, locals, fields, invokes, objects and control flow are hand-written ops, each with its emitter row and verifier |
+| F4 | Bridge first: byte-identical jars on 2,096 of 2,390 inputs (294 rejected by both, 0 different), then the rewrite: equal symbol maps and member lists on the 2,096, code 89.63% of the bridge's, largest method 52,455 bytes; the direct lowering and the bridge deleted | **The conversion is built by SSA reconstruction over the per-op lowerings, not DialectConversion patterns**: `convert-eco-to-jvm` runs the existing per-op code (now `EcoToJvm*.cpp`) into an SSA builder (`JvmSsaBuilder`, Braun-style on-the-fly SSA), which kept ~90% of the code size and identical symbol maps (plan 05, approved) |
+| F5 | One generated class per narrow layout (`eco/program/shapes/Record<RLE>`/`Custom<RLE>`, 122 for the compiler), fixed families `ConsO/J/D/C`, 16 `Tuple2xy`, 64 `Tuple3xyz`, keyed by kinds (JVM_REP_004, JVM_SHAPE_003) | **`MAX_TYPED_ARITY` = 125**: wider layouts stay generic (`GenericRecord`/`GenericCustom`) and are read through the base accessors, so a typed constructor always fits the JVM's 255 parameter slots |
+| F6 | `layout` (`DenseI8ArrayAttr`) on the four projection ops behind `projectionLayouts`, off by default, hash token only when on, on in the profile; verified (JVM_CGEN_009) | No constructor tag in the attribute (classes are keyed by kinds) |
+| F7 | Typed sites are `checkcast` + `getfield`, no slow path; JVM_SHAPE_001 (factory by runtime class, guard script) and JVM_SHAPE_002 (boxes only for primitives) are invariants; no `ClassCastException` in any gate | **Projections without `layout` use the base accessors instead of being errors** (hand-written fixtures in `test/codegen`; compiler output under the profile always has `layout`, checked by `jvm-check-projection-layouts.sh`). `eco.get_tag` stays `Rt.getTag` (a `!eco.value` may be `NullCons`, Bool or `Empty`) |
+| F8 | Walkers use the accessor API and compare by kind; guard `check-jvm-shape-access.sh` (JVM_SHAPE_004); outputs unchanged (E2E is the byte oracle) | none |
+| F9 | Main's `<clinit>` registers every class in key order first; the factory falls back to the generic classes; `registeredFallbacks=0` in every E2E program and the compiler | none |
+| F10 | Closures keep `Object[]` slots, JsArray stays `Object[]`, Bool stays boxed | Measured at the end: closure application arrays 25.2% of the compiler's allocation, JsArray 10.9% (report §11) |
+| F11 | Deterministic jars (also across 1, 4, 12 threads); `jvm-bootstrap` fixed point after 06, after 08 and at the close-out | **No separate class-assembly pass** (`jvm-assemble-classes`): the conversion creates classes, fields and methods in their final order itself. **The constant-pool overflow retry was removed** with the bridge: an overflow is an emission error naming the class (the largest pool is 6,048 entries) |
+| F12 | Benchmarks and the allocation profile before and after (report §5, §6): record fold 6.71 → 5.71 s, list Int 6.15 → 1.65 s, Dict Int Int 6.52 → 3.22 s; compiler allocation 5,826 → 4,904 MB | **Typed list templates were added to fix a measured regression**: after 08 BenchListInt regressed (6.15 → 7.31 s, a `Long` per head per pass in `ListOps`); a template naming its `callee` is now expanded inline with direct typed calls and a typed `ListBuilder` (JVM_LIST_002) |
+
+### Acceptance
+
+1. **Done.** `eco-jvmc --emit=jvm-mlir|jvm-stack-mlir` print the dialect; `jvm`-dialect input in either
+   form is accepted and continues from `jvm-peephole` (`test/jvm/dialect/eco-jvmc-input.mlir`; the worked
+   example in `docs/jvm-backend.md` gives the same jar from eco, SSA-form and stack-form input); the
+   direct lowering, the bridge, `--direct` and `--pipeline` are deleted (plan 06).
+2. **Done.** Bridge byte identity: 2,390 inputs, 2,096 identical, 294 rejected by both, 0 different;
+   also through printed MLIR and against the pre-bridge binary (report §10).
+3. **Done.** Narrow records and constructors are instances of their layout's generated class, tuples and
+   cells of the families (generated code calls no `Rt.record/custom/cons/tuple2/tuple3` in the compiler);
+   no generic object is built for a registered layout (`registeredFallbacks=0`, report §5, §8).
+4. **Done.** Every gate passed on the final tree at the close-out (report §12), `jvm-bootstrap` reached
+   its fixed point (M1 == M2, jar1 == jar2 == jar3).
+5. **Done.** Report §5 (allocation by class, 06 → 08 → final), §6 (benchmarks), §3, §4, §7.
+6. **Done.** `elm-tests` and native `full` passed at the close-out (report §12); default MLIR
+   byte-identical on 40 programs (plan 01, profile.md §4c), and `full` ran the shared
+   `EcoCaseDispatch.h` and the eight `project_layout_*` fixtures natively.
+7. **Done.** Invariants (JVM_CGEN_002/005/007 reworded, JVM_CGEN_001/LIST_001/TEST_004 corrected,
+   JVM_CGEN_010, JVM_DIALECT_001–006, JVM_SHAPE_003/004, JVM_LIST_002 added), theory, docs and front
+   matter updated (plan 10).
 
 ## Risks
 

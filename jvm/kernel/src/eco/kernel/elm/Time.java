@@ -35,7 +35,7 @@ public final class Time {
      * milliseconds since the epoch and succeeds with {@code millisToPosix ms}.
      */
     public static Object now(Object millisToPosix) {
-        return Tasks.sync(() -> Tasks.succeed(Closure.apply1(millisToPosix, System.currentTimeMillis())));
+        return Tasks.sync(() -> Tasks.succeed(((Closure) millisToPosix).call_J_O(System.currentTimeMillis())));
     }
 
     /**
@@ -44,7 +44,7 @@ public final class Time {
      * {@code ()} elm/time applies it to.
      */
     public static Object here(Object unit) {
-        return Tasks.sync(() -> Tasks.succeed(Shapes.custom(0, new Object[] {(long) LocalZone.offsetMinutes(), Empty.INSTANCE})));
+        return Tasks.sync(() -> Tasks.succeed(Shapes.customJO(0, LocalZone.offsetMinutes(), Empty.INSTANCE)));
     }
 
     /**
@@ -58,16 +58,16 @@ public final class Time {
             if (!name.isEmpty()) {
                 return Tasks.succeed(Shapes.custom(0, new Object[] {name}));
             }
-            return Tasks.succeed(Shapes.custom(1, new Object[] {(long) LocalZone.offsetMinutes()}));
+            return Tasks.succeed(Shapes.customJ(1, LocalZone.offsetMinutes()));
         });
     }
 
     /**
      * {@code Time.setInterval} (TimeExports.cpp:317-326): the {@code Every interval task} value (field 0
-     * the interval as a {@code Double}). Never reached natively or here: the Elm {@code onEffects} that
+     * the interval, a Float slot). Never reached natively or here: the Elm {@code onEffects} that
      * calls it is replaced by the Java manager.
      */
     public static Object setInterval(double intervalMs, Object task) {
-        return Shapes.custom(0, new Object[] {intervalMs, task});
+        return Shapes.customDO(0, intervalMs, task);
     }
 }

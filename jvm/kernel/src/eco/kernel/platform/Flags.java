@@ -10,6 +10,7 @@ import eco.runtime.Empty;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Shapes;
+import eco.runtime.SlotRow;
 import eco.runtime.Structural;
 import eco.runtime.Tuple2;
 import eco.runtime.Tuple3;
@@ -75,37 +76,54 @@ public final class Flags {
         return make(givenJson());
     }
 
-    /** {@code makeFlags} with {@code json} the given flags (null: none given). */
+    /** {@code makeFlags} with {@code json} the given flags (null: none given), boxed (tests). */
     public static Object make(String json) {
+        return makeInto(json, new KSlot()).boxed();
+    }
+
+    /**
+     * {@code makeFlags} into a slot: flags of type Int, Float or Char are decoded raw, as natively the
+     * flags are a slot that {@code init} receives in its own kind (plans/primitive-boxing-elimination.md
+     * step 5).
+     */
+    public static KSlot makeSlot(KSlot out) {
+        return makeInto(givenJson(), out);
+    }
+
+    private static KSlot makeInto(String json, KSlot out) {
         if (flagsInit != null) {
-            return Closure.apply1(flagsInit, Empty.INSTANCE);
+            return out.set(((Closure) flagsInit).call1(Empty.INSTANCE));
         }
+        return makeTyped(json, out);
+    }
+
+    private static KSlot makeTyped(String json, KSlot out) {
         if (flagsType == NO_FLAGS) {
-            return Empty.INSTANCE;
+            return out.set(Empty.INSTANCE);
         }
         TypeTable tt = TypeTable.current();
         int t = (int) flagsType;
         if (tt == null || !tt.valid(t)) {
             if (json == null) {
-                return Empty.INSTANCE;
+                return out.set(Empty.INSTANCE);
             }
             throw bad("the program has no type table entry for its flags type " + flagsType);
         }
         if (PortJson.isJsonValue(t)) {
-            return jsonValueFlags(json, t);
+            return out.set(jsonValueFlags(json, t));
         }
         boolean unit = tt.kind(t) == TypeTable.KIND_PRIMITIVE && tt.primKind(t) == TypeTable.PRIM_UNIT;
         if (json == null) {
             if (unit) {
-                return Empty.INSTANCE;
+                return out.set(Empty.INSTANCE);
             }
             if (isMaybe(tt, t)) {
-                return Empty.INSTANCE;
+                return out.set(Empty.INSTANCE);
             }
             throw bad("Expecting " + describe(tt, t) + ", but no flags were given");
         }
         if (unit) {
-            return Empty.INSTANCE;   // flags of type () ignore what was given
+            return out.set(Empty.INSTANCE);   // flags of type () ignore what was given
         }
         Object doc;
         try {
@@ -113,7 +131,7 @@ public final class Flags {
         } catch (IllegalArgumentException e) {
             throw bad("The flags are not valid JSON: " + e.getMessage());
         }
-        return new Decoder(tt).decode(doc, t, "");
+        return new Decoder(tt).decodeInto(out, doc, t, "");
     }
 
     /**
@@ -196,6 +214,98 @@ public final class Flags {
             return bad("Problem with the given value" + at + ":\n\n    " + render(got) + "\n\nExpecting " + expecting);
         }
 
+        /** {@link #decode} into slot {@code i} of a row: an Int, Float or Char stays raw (HEAP_046). */
+        private void decodeAt(SlotRow row, int i, Object v, int t, String path) {
+            if (tt.kind(t) == TypeTable.KIND_PRIMITIVE) {
+                switch (tt.primKind(t)) {
+                    case TypeTable.PRIM_INT -> {
+                        row.setJ(i, intOf(v, path));
+                        return;
+                    }
+                    case TypeTable.PRIM_FLOAT -> {
+                        row.setD(i, floatOf(v, path));
+                        return;
+                    }
+                    case TypeTable.PRIM_CHAR -> {
+                        row.setC(i, charOf(v, path));
+                        return;
+                    }
+                    default -> {
+                        // boxed kinds below
+                    }
+                }
+            }
+            row.set(i, decode(v, t, path));
+        }
+
+        /** The list cell {@code v :: tail} of an element of type {@code t}, an Int, Float or Char head raw. */
+        private Object consOf(Object v, int t, String path, Object tail) {
+            if (tt.kind(t) == TypeTable.KIND_PRIMITIVE) {
+                switch (tt.primKind(t)) {
+                    case TypeTable.PRIM_INT -> {
+                        return Shapes.cons(intOf(v, path), tail);
+                    }
+                    case TypeTable.PRIM_FLOAT -> {
+                        return Shapes.cons(floatOf(v, path), tail);
+                    }
+                    case TypeTable.PRIM_CHAR -> {
+                        return Shapes.consChar(charOf(v, path), tail);
+                    }
+                    default -> {
+                        // boxed kinds below
+                    }
+                }
+            }
+            return Shapes.cons(decode(v, t, path), tail);
+        }
+
+        /** {@link #decode} into a slot: a top-level Int, Float or Char stays raw. */
+        KSlot decodeInto(KSlot out, Object v, int t, String path) {
+            if (tt.kind(t) == TypeTable.KIND_PRIMITIVE) {
+                switch (tt.primKind(t)) {
+                    case TypeTable.PRIM_INT -> {
+                        return out.setJ(intOf(v, path));
+                    }
+                    case TypeTable.PRIM_FLOAT -> {
+                        return out.setD(floatOf(v, path));
+                    }
+                    case TypeTable.PRIM_CHAR -> {
+                        return out.setC(charOf(v, path));
+                    }
+                    default -> {
+                        // boxed kinds below
+                    }
+                }
+            }
+            return out.set(decode(v, t, path));
+        }
+
+        private long intOf(Object v, String path) {
+            if (v instanceof Num n) {
+                try {
+                    BigDecimal d = new BigDecimal(n.text());
+                    return d.longValueExact();
+                } catch (ArithmeticException | NumberFormatException e) {
+                    // not integral, or outside i64
+                }
+            }
+            throw fail(path, "an INT", v);
+        }
+
+        private double floatOf(Object v, String path) {
+            if (v instanceof Num n) {
+                return Double.parseDouble(n.text());
+            }
+            throw fail(path, "a FLOAT", v);
+        }
+
+        private int charOf(Object v, String path) {
+            if (v instanceof String s && !s.isEmpty() && s.codePointCount(0, s.length()) == 1) {
+                return s.codePointAt(0);
+            }
+            throw fail(path, "a CHAR", v);
+        }
+
         Object decode(Object v, int t, String path) {
             switch (tt.kind(t)) {
                 case TypeTable.KIND_PRIMITIVE -> {
@@ -207,7 +317,7 @@ public final class Flags {
                     }
                     Object list = Empty.INSTANCE;
                     for (int i = a.size() - 1; i >= 0; i--) {
-                        list = Shapes.cons(decode(a.get(i), tt.listElem(t), path + "[" + i + "]"), list);
+                        list = consOf(a.get(i), tt.listElem(t), path + "[" + i + "]", list);
                     }
                     return list;
                 }
@@ -221,11 +331,11 @@ public final class Flags {
                         throw fail(path, "a LONGER array. Need index " + (n - 1) + " but only see " + a.size()
                                 + " entries", v);
                     }
-                    Object[] xs = new Object[n];
+                    SlotRow xs = new SlotRow(n);
                     for (int i = 0; i < n; i++) {
-                        xs[i] = decode(a.get(i), tt.fieldType(ff + i), path + "[" + i + "]");
+                        decodeAt(xs, i, a.get(i), tt.fieldType(ff + i), path + "[" + i + "]");
                     }
-                    return n == 2 ? Shapes.tuple2(xs[0], xs[1]) : Shapes.tuple3(xs[0], xs[1], xs[2]);
+                    return Shapes.tuple(xs);
                 }
                 case TypeTable.KIND_RECORD -> {
                     if (!(v instanceof Map<?, ?> o)) {
@@ -236,13 +346,13 @@ public final class Flags {
                     if (n == 0) {
                         return Empty.INSTANCE;
                     }
-                    Object[] fields = new Object[n];
+                    SlotRow fields = new SlotRow(n);
                     for (int i = 0; i < n; i++) {
                         String name = tt.fieldName(ff + i);
                         if (!o.containsKey(name)) {
                             throw fail(path, "an OBJECT with a field named `" + name + "`", v);
                         }
-                        fields[i] = decode(o.get(name), tt.fieldType(ff + i), path + "." + name);
+                        decodeAt(fields, i, o.get(name), tt.fieldType(ff + i), path + "." + name);
                     }
                     return Shapes.record(fields);
                 }
@@ -320,7 +430,9 @@ public final class Flags {
                     int just = ctorNamed(t, "Just");
                     int tag = just < 0 ? 0 : tt.ctorTag(just);
                     int payload = just < 0 ? -1 : tt.fieldType(tt.ctorFirstField(just));
-                    return Shapes.custom(tag, decode(v, payload, path));
+                    SlotRow just1 = new SlotRow(1);
+                    decodeAt(just1, 0, v, payload, path);
+                    return Shapes.custom(tag, just1);
                 }
                 case TypeTable.BUILTIN_DICT -> {
                     if (!(v instanceof List<?> a)) {
@@ -356,10 +468,10 @@ public final class Flags {
                     if (!(args instanceof List<?> a) || a.size() < n) {
                         throw fail(path + ".a", "an ARRAY of " + n + " arguments", args == null ? JNULL : args);
                     }
-                    Object[] fields = new Object[n];
+                    SlotRow fields = new SlotRow(n);
                     int ff = tt.ctorFirstField(c);
                     for (int i = 0; i < n; i++) {
-                        fields[i] = decode(a.get(i), tt.fieldType(ff + i), path + ".a[" + i + "]");
+                        decodeAt(fields, i, a.get(i), tt.fieldType(ff + i), path + ".a[" + i + "]");
                     }
                     return Shapes.custom(tt.ctorTag(c), fields);
                 }
@@ -384,27 +496,40 @@ public final class Flags {
             int valueType = tt.fieldType(ff + 2);
             int red = ctorNamed(colorType, "Red");
             int black = ctorNamed(colorType, "Black");
-            TreeMap<Object, Object> sorted = new TreeMap<>(Structural::cmp);
+            // Keys and values in their kinds (an Int key stays raw), sorted stably by key; of equal keys
+            // the last given wins (Dict.fromList).
+            ArrayList<SlotRow> entries = new ArrayList<>();
             for (int i = 0; i < a.size(); i++) {
                 String at = path + "[" + i + "]";
+                SlotRow kv = new SlotRow(2);
                 if (keysOnly) {
-                    sorted.put(decode(a.get(i), keyType, at), Empty.INSTANCE);
+                    decodeAt(kv, 0, a.get(i), keyType, at);
+                    kv.set(1, Empty.INSTANCE);
                 } else {
                     if (!(a.get(i) instanceof List<?> pair) || pair.size() < 2) {
                         throw fail(at, "an ARRAY of a key and a value", a.get(i));
                     }
-                    sorted.put(decode(pair.get(0), keyType, at + "[0]"), decode(pair.get(1), valueType, at + "[1]"));
+                    decodeAt(kv, 0, pair.get(0), keyType, at + "[0]");
+                    decodeAt(kv, 1, pair.get(1), valueType, at + "[1]");
                 }
+                entries.add(kv);
             }
-            Object[] keys = sorted.keySet().toArray();
-            Object[] values = sorted.values().toArray();
-            int n = keys.length;
+            entries.sort(SlotRow::compareSlot0);
+            ArrayList<SlotRow> unique = new ArrayList<>();
+            for (int i = 0; i < entries.size(); i++) {
+                if (i + 1 < entries.size() && SlotRow.compareSlot0(entries.get(i), entries.get(i + 1)) == 0) {
+                    continue;
+                }
+                unique.add(entries.get(i));
+            }
+            SlotRow[] kvs = unique.toArray(new SlotRow[0]);
+            int n = kvs.length;
             int height = 0;
             while ((1L << height) - 1 < n) {
                 height++;
             }
             boolean perfect = (1L << height) - 1 == n;
-            Tree tree = new Tree(keys, values, NullCons.of(tt.ctorTag(leaf)), tt.ctorTag(node),
+            Tree tree = new Tree(kvs, NullCons.of(tt.ctorTag(leaf)), tt.ctorTag(node),
                     NullCons.of(red < 0 ? 0 : tt.ctorTag(red)), NullCons.of(black < 0 ? 1 : tt.ctorTag(black)),
                     perfect ? -1 : height - 1);
             return tree.build(0, n - 1, 0);
@@ -412,8 +537,7 @@ public final class Flags {
     }
 
     /** Builds a balanced red-black tree by halving; the deepest level of an incomplete tree is red. */
-    private record Tree(Object[] keys, Object[] values, Object leaf, int nodeTag, Object red, Object black,
-                        int redDepth) {
+    private record Tree(SlotRow[] kvs, Object leaf, int nodeTag, Object red, Object black, int redDepth) {
         Object build(int lo, int hi, int depth) {
             if (lo > hi) {
                 return leaf;
@@ -422,7 +546,13 @@ public final class Flags {
             Object left = build(lo, mid - 1, depth + 1);
             Object right = build(mid + 1, hi, depth + 1);
             Object color = depth == redDepth ? red : black;
-            return Shapes.custom(nodeTag, color, keys[mid], values[mid], left, right);
+            SlotRow node = new SlotRow(5);
+            node.set(0, color);
+            node.copy(1, kvs[mid], 0);
+            node.copy(2, kvs[mid], 1);
+            node.set(3, left);
+            node.set(4, right);
+            return Shapes.custom(nodeTag, node);
         }
     }
 

@@ -2,6 +2,7 @@ package eco.kernel.elm.json;
 
 import eco.runtime.Custom;
 import eco.runtime.Empty;
+import eco.runtime.JsArrays;
 import eco.runtime.NullCons;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
@@ -172,7 +173,7 @@ public final class JsonValue {
 
     /** {@code json::makeInt}: an Int Value. */
     public static Object makeInt(long v) {
-        return Shapes.custom(K_INT, Long.valueOf(v));
+        return Shapes.customJ(K_INT, v);
     }
 
     /** {@code json::makeFloat}: a Float Value, or null for NaN, which JSON cannot hold. */
@@ -180,7 +181,7 @@ public final class JsonValue {
         if (Double.isNaN(v)) {
             return NULL;
         }
-        return Shapes.custom(K_FLOAT, Double.valueOf(v));
+        return Shapes.customD(K_FLOAT, v);
     }
 
     /** The array form of {@code elements} ({@code buildArrayForm}); the array is kept. */
@@ -207,7 +208,7 @@ public final class JsonValue {
 
     /** The elements of an array form. */
     public static Object[] elements(Object arrayForm) {
-        return (Object[]) ((Custom) arrayForm).get(0);
+        return JsArrays.objects(((Custom) arrayForm).get(0));
     }
 
     /** The keys of an object form, in member order. */

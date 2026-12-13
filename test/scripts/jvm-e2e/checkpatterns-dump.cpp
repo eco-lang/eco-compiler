@@ -8,7 +8,7 @@
 // Per file: "FILE <path>", then one line per item, values escaped by esc():
 //   P <neg> <kind> <pattern> [<&|/><continuation>]...   each CHECK-family pattern (-- CHECK:)
 //   M <neg> <pattern> ...                              each CHECK-MLIR-family pattern
-//   EXIT|STDIN|CE|FSIZE|DELAY|BOXES <value>            when present
+//   EXIT|STDIN|CE|FSIZE|DELAY|BOXES|XFB <value>        when present (XFB: the -- XFAIL-BOXES: reason)
 //   ENV <name>=<value>, UNSET <name>
 //   V <which> <diagnostic>   verifyPatterns(Unordered) against: the source itself (src), the empty
 //                            output (empty) and the patterns' own text one per line (self)
@@ -63,6 +63,7 @@ void dumpFile(const std::string& path) {
         auto fsize = eco_test::extractRlimitFsizeDirective(content);
         auto delay = eco_test::extractStdinDelayMsDirective(content);
         auto boxes = eco_test::extractBoxesDirective(content);
+        auto xfb = eco_test::xfailBoxesReason(content);
         auto env = eco_test::extractEnvDirectives(content);
         auto unset = eco_test::extractUnsetenvDirectives(content);
         dumpPatterns("P", ps);
@@ -73,6 +74,7 @@ void dumpFile(const std::string& path) {
         if (fsize) std::cout << "FSIZE " << *fsize << '\n';
         if (delay) std::cout << "DELAY " << *delay << '\n';
         if (boxes) std::cout << "BOXES " << *boxes << '\n';
+        if (xfb) std::cout << "XFB " << esc(*xfb) << '\n';
         for (const auto& [k, v] : env) std::cout << "ENV " << esc(k) << '=' << esc(v) << '\n';
         for (const auto& n : unset) std::cout << "UNSET " << esc(n) << '\n';
         std::string self;

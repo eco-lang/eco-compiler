@@ -1,6 +1,6 @@
 ---
 status: done
-updated: 2026-12-12
+updated: 2026-12-13
 ---
 
 # JVM phase 3 — 05: eco → `jvm` conversion and stackify

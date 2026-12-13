@@ -1,16 +1,16 @@
 package eco.kernel.io.net;
 
+import eco.kernel.platform.KSlot;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Manager;
 import eco.kernel.platform.Router;
 import eco.kernel.platform.Task;
 import eco.runtime.Closure;
 import eco.runtime.Custom;
+import eco.runtime.LongMap;
 import eco.runtime.Shapes;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.TreeMap;
 
 /**
  * The effect managers "Socket" ({@code OnConnection listenerId tagger}) and "Socket.Udp"
@@ -24,7 +24,7 @@ import java.util.TreeMap;
 public final class SocketManager implements Manager {
     private final boolean udp;
     private Router router;
-    private Map<Long, List<Object>> taggers = new TreeMap<>();
+    private LongMap<List<Object>> taggers = new LongMap<>();
 
     private static SocketManager stream;
     private static SocketManager datagram;
@@ -52,13 +52,18 @@ public final class SocketManager implements Manager {
 
     @Override
     public Task onEffects(Router router, List<Object> cmds, List<Object> subs, Object state) {
-        Map<Long, List<Object>> wanted = new TreeMap<>();
+        LongMap<List<Object>> wanted = new LongMap<>();
         for (Object s : subs) {
             if (!(s instanceof Custom c) || c.tag() != 0) {
                 continue;
             }
             long id = c.getLong(0);
-            wanted.computeIfAbsent(id, k -> new ArrayList<>()).add(c.get(1));
+            List<Object> ts = wanted.get(id);
+            if (ts == null) {
+                ts = new ArrayList<>();
+                wanted.put(id, ts);
+            }
+            ts.add(c.get(1));
         }
         this.router = router;
         this.taggers = wanted;
@@ -83,7 +88,7 @@ public final class SocketManager implements Manager {
             return sub;
         }
         Object old = c.get(1);
-        return Shapes.custom(0, c.get(0), Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(old, v))));
+        return Shapes.customJO(0, c.getLong(0), KSlot.compose(f, old));
     }
 
     private boolean has(long id) {
@@ -101,7 +106,7 @@ public final class SocketManager implements Manager {
         List<Object> snapshot = new ArrayList<>(taggers.get(id));
         Router r = router;
         for (Object tagger : snapshot) {
-            r.sendToApp(Closure.apply1(tagger, value));
+            r.sendToApp(new KSlot().set(value).mapBy(tagger));
             EventLoop.drain();
         }
     }

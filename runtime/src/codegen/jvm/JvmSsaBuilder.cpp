@@ -152,6 +152,11 @@ public:
             push(ir::DConstOp::create(b, loc, b.getF64Type(), b.getF64FloatAttr(value)));
         }
     }
+    void aconstNull() override {
+        if (begin()) {
+            push(ir::AConstNullOp::create(b, loc, ir::RefType::get(ctx, "java/lang/Object")));
+        }
+    }
     void ldcString(std::string_view utf8) override {
         if (begin()) {
             push(ir::LdcStringOp::create(b, loc, ir::RefType::get(ctx, "java/lang/String"), b.getStringAttr(sr(utf8))));
@@ -1149,6 +1154,9 @@ public:
     }
 
     void setSuperName(std::string_view n) override { cls.setSuperNameAttr(mlir::StringAttr::get(cls.getContext(), sr(n))); }
+    void setAccess(u16 a) override {
+        cls.setAccessAttr(ir::ClassAccessAttr::get(cls.getContext(), static_cast<ir::ClassAccess>(a)));
+    }
     void setSourceFile(std::string_view f) override { cls.setSourceFileAttr(mlir::StringAttr::get(cls.getContext(), sr(f))); }
     Status addField(u16 access, std::string_view name, std::string_view descriptor) override {
         mlir::OpBuilder b = mlir::OpBuilder::atBlockEnd(&cls.getMembers());

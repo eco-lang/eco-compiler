@@ -3,13 +3,14 @@ package eco.kernel.io.ws;
 import eco.kernel.io.Errno;
 import eco.kernel.io.stream.ChannelResult;
 import eco.kernel.io.stream.Channels;
+import eco.runtime.LongDeque;
+import eco.runtime.LongMap;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
-import java.util.TreeMap;
 import java.util.function.IntConsumer;
 
 /**
@@ -160,8 +161,9 @@ public final class WsCore implements WsFrame.Sink {
     private boolean pumping;
     private boolean writeClosed;
     private final List<long[]> closeWaiters = new ArrayList<>();
-    private final List<Long> closeOps = new ArrayList<>();
-    private final TreeMap<Long, OutStream> outStreams = new TreeMap<>();
+    private final LongDeque closeOps = new LongDeque();
+    /** By sequence number; walked in ascending order (sorted keys), as the TreeMap it was. */
+    private final LongMap<OutStream> outStreams = new LongMap<>();
 
     private boolean closeQueued;
     private boolean closeSent;
@@ -1155,8 +1157,10 @@ public final class WsCore implements WsFrame.Sink {
                 postWriteResult(it.chan, it.token, Errno.ECANCELED, reason, 0);
             }
         }
-        for (OutStream s : outStreams.values()) {
-            failStream(s, reason);
+        long[] seqs = outStreams.keys();
+        Arrays.sort(seqs);
+        for (long seq : seqs) {
+            failStream(outStreams.get(seq), reason);
         }
     }
 
@@ -1226,7 +1230,7 @@ public final class WsCore implements WsFrame.Sink {
             return;
         }
         closeWritten = true;
-        List<Long> ops = new ArrayList<>(closeOps);
+        long[] ops = closeOps.toArray();
         closeOps.clear();
         for (long t : ops) {
             postOpDone(t);
@@ -1318,7 +1322,7 @@ public final class WsCore implements WsFrame.Sink {
         writeClosed = true;
         failQueued(SOCKET_CLOSED);
         if (!closeWritten && (!closeOps.isEmpty() || !closeWaiters.isEmpty())) {
-            List<Long> ops = new ArrayList<>(closeOps);
+            long[] ops = closeOps.toArray();
             closeOps.clear();
             for (long t : ops) {
                 postOpDone(t);

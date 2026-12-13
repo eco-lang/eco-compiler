@@ -8,7 +8,9 @@ import eco.kernel.elm.Json;
 import eco.runtime.Closure;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
+import eco.runtime.JsArrays;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Structural;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -472,29 +474,33 @@ public final class JsonTest {
             }
             Object r = decode(Json.decodeArray(INT), sb.append(']').toString());
             Custom a = (Custom) payload(r);
-            boolean good = a.tag() == 0 && (Long) a.get(0) == n && ((Object[]) a.get(3)).length == n % 32;
+            // The leaves and the tail of an Int array are long[] JsArrays (JsArrays; arrays.md), read raw.
+            boolean good = a.tag() == 0 && (Long) a.get(0) == n && JsArrays.length(a.get(3)) == n % 32
+                    && (n % 32 == 0 || JsArrays.kind(a.get(3)) == Shapes.KIND_INT);
             // Walk the tree in order and check every element.
             long next = 0;
             java.util.ArrayDeque<Object> todo = new java.util.ArrayDeque<>();
-            Object[] top = (Object[]) a.get(2);
+            Object[] top = JsArrays.objects(a.get(2));
             for (int k = top.length - 1; k >= 0; k--) {
                 todo.push(top[k]);
             }
             while (!todo.isEmpty() && good) {
                 Custom node = (Custom) todo.pop();
-                Object[] kids = (Object[]) node.get(0);
+                Object kids = node.get(0);
                 if (node.tag() == 1) {
-                    for (Object x : kids) {
-                        good &= (Long) x == next++;
+                    good &= JsArrays.kind(kids) == Shapes.KIND_INT;
+                    for (int k = 0; k < JsArrays.length(kids); k++) {
+                        good &= JsArrays.getLong(kids, k) == next++;
                     }
                 } else {
-                    for (int k = kids.length - 1; k >= 0; k--) {
-                        todo.push(kids[k]);
+                    Object[] sub = JsArrays.objects(kids);
+                    for (int k = sub.length - 1; k >= 0; k--) {
+                        todo.push(sub[k]);
                     }
                 }
             }
-            for (Object x : (Object[]) a.get(3)) {
-                good &= (Long) x == next++;
+            for (int k = 0; k < JsArrays.length(a.get(3)); k++) {
+                good &= JsArrays.getLong(a.get(3), k) == next++;
             }
             long shift = n <= 32 ? 5 : n <= 1024 + 32 ? 5 : n <= 32768 + 32 ? 10 : 15;
             t.ok("array of " + n + " (shift " + a.get(1) + ")", good && next == n && (Long) a.get(1) == shift);

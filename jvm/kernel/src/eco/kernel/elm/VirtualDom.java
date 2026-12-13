@@ -114,7 +114,7 @@ public final class VirtualDom {
 
     /** {@code Elm_Kernel_VirtualDom_lazyThunk} (:170-173): applies the thunk to {@code ()} at once. */
     public static Object lazyThunk(Object thunk) {
-        return Closure.apply1(thunk, Empty.INSTANCE);
+        return ((Closure) thunk).call1(Empty.INSTANCE);
     }
 
     // --- XSS filters (VirtualDomExports.cpp:175-205; VDOM_003) -----------------------------------------

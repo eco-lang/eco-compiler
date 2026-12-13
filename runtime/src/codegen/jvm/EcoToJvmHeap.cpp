@@ -21,6 +21,7 @@
 #include "EcoOps.h"
 
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
 
 namespace eco::jvm {
 
@@ -290,6 +291,54 @@ bool FunctionConverter::emitProjection(mlir::Operation *op) {
     return true;
 }
 
+namespace {
+
+// The kind type `id` of the module's eco.type_table names when it is the Primitive Int, Float or Char
+// (type-table-format.md: `types` row `id kind prim`, kind 0 Primitive, prim 0 Int, 1 Float, 2 Char; a row
+// of fewer than 3 integers reads as Primitive Int, as natively); otherwise none.
+std::optional<SsaKind> primitiveTypeId(mlir::Operation *op, int64_t id) {
+    auto module = op->getParentOfType<mlir::ModuleOp>();
+    if (!module || id < 0) {
+        return std::nullopt;
+    }
+    for (mlir::Operation &top : module.getBody()->getOperations()) {
+        if (top.getName().getStringRef() != "eco.type_table") {
+            continue;
+        }
+        auto types = top.getAttrOfType<mlir::ArrayAttr>("types");
+        if (!types || id >= static_cast<int64_t>(types.size())) {
+            return std::nullopt;
+        }
+        auto row = llvm::dyn_cast<mlir::ArrayAttr>(types[id]);
+        if (!row) {
+            return std::nullopt;
+        }
+        auto at = [&](size_t i) -> int64_t {
+            auto a = llvm::dyn_cast<mlir::IntegerAttr>(row[i]);
+            return a ? a.getInt() : -1;
+        };
+        if (row.size() < 3) {
+            return SsaKind::I64;
+        }
+        if (at(1) != 0) {
+            return std::nullopt;
+        }
+        switch (at(2)) {
+        case 0:
+            return SsaKind::I64;
+        case 1:
+            return SsaKind::F64;
+        case 2:
+            return SsaKind::I32;
+        default:
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
 bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
     llvm::StringRef n = op->getName().getStringRef();
     handled = true;
@@ -460,12 +509,45 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
                                 std::to_string(ids.size()) + " arg_type_ids");
         }
         if (op->getNumOperands() == 2) {
-            // Debug.log's (label, value): Rt.dbg2 takes the value first (it may stay on the stack).
-            pushBoxed(op->getOperand(1));
+            // Debug.log's (label, value): Rt.dbg2 takes the value first (it may stay on the stack); an
+            // Int, Float or Char value goes raw to dbg2J/dbg2D/dbg2C (no box; the same output).
+            mlir::Value value = op->getOperand(1);
+            std::optional<SsaKind> vk = ssaKind(value.getType());
+            // A boxed value whose type id is the Primitive Int, Float or Char IS one (the type table is
+            // the program's, kinds are canonical: D4): unboxed here, printed raw. A kernel call whose
+            // result feeds it then takes its result twin (jvm-peephole, kernel-twins.md §4).
+            std::optional<SsaKind> by_id;
+            if (vk == SsaKind::Ref) {
+                by_id = primitiveTypeId(op, ids[1]);
+            }
+            const char *name = "dbg2";
+            const char *desc = "(Ljava/lang/Object;JLjava/lang/Object;J)V";
+            if (vk == SsaKind::I64) {
+                name = "dbg2J";
+                desc = "(JJLjava/lang/Object;J)V";
+            } else if (vk == SsaKind::F64) {
+                name = "dbg2D";
+                desc = "(DJLjava/lang/Object;J)V";
+            } else if (vk == SsaKind::I32) {
+                name = "dbg2C";
+                desc = "(IJLjava/lang/Object;J)V";
+            }
+            if (by_id) {
+                vk = by_id;
+                name = vk == SsaKind::I64 ? "dbg2J" : vk == SsaKind::F64 ? "dbg2D" : "dbg2C";
+                desc = vk == SsaKind::I64 ? "(JJLjava/lang/Object;J)V"
+                       : vk == SsaKind::F64 ? "(DJLjava/lang/Object;J)V" : "(IJLjava/lang/Object;J)V";
+                push(value);
+                unbox(*vk);
+            } else if (vk == SsaKind::I64 || vk == SsaKind::F64 || vk == SsaKind::I32) {
+                push(value);
+            } else {
+                pushBoxed(value);
+            }
             cb.lconst(ids[1]);
             pushBoxed(op->getOperand(0));
             cb.lconst(ids[0]);
-            callRt("dbg2", "(Ljava/lang/Object;JLjava/lang/Object;J)V");
+            callRt(name, desc);
             return true;
         }
         pushObjectArray(op->getOperands());

@@ -58,7 +58,7 @@ import eco.runtime.Tuple2;
  * which native could encode, is refused the same way with the JVM limit named (E8).
  *
  * <p><b>Decoding.</b> {@code decode} applies the decoder closure to {@code (bytes, 0)} through
- * {@link Closure#apply} and wraps field b of the returned {@code Tuple2(offset, value)} in
+ * {@link Closure#call_OJ_O} (the offset raw) and wraps field b of the returned {@code Tuple2(offset, value)} in
  * {@code Just}; a result that is not a tuple is Nothing (BytesExports.cpp:470-475). Reads take the
  * Bool {@code isLE} (True = little-endian) and return {@code Tuple2(newOffset, value)}. A read past the
  * end or with a negative offset or length, malformed UTF-8 in {@code read_string}, and
@@ -112,42 +112,42 @@ public final class Bytes {
 
     /** {@code Elm_Kernel_Bytes_write_i8 : (i64) -> v} (:756): the node {@code I8 value}. */
     public static Object write_i8(long value) {
-        return Shapes.custom(0, new Object[] {value});
+        return Shapes.customJ(0, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_i16 : (v, i64) -> v} (:760): {@code I16 endianness value}. */
     public static Object write_i16(Object endianness, long value) {
-        return Shapes.custom(1, endianness, value);
+        return Shapes.customOJ(1, endianness, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_i32 : (v, i64) -> v} (:764): {@code I32 endianness value}. */
     public static Object write_i32(Object endianness, long value) {
-        return Shapes.custom(2, endianness, value);
+        return Shapes.customOJ(2, endianness, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_u8 : (i64) -> v} (:768): {@code U8 value}. */
     public static Object write_u8(long value) {
-        return Shapes.custom(3, new Object[] {value});
+        return Shapes.customJ(3, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_u16 : (v, i64) -> v} (:772): {@code U16 endianness value}. */
     public static Object write_u16(Object endianness, long value) {
-        return Shapes.custom(4, endianness, value);
+        return Shapes.customOJ(4, endianness, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_u32 : (v, i64) -> v} (:776): {@code U32 endianness value}. */
     public static Object write_u32(Object endianness, long value) {
-        return Shapes.custom(5, endianness, value);
+        return Shapes.customOJ(5, endianness, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_f32 : (v, f64) -> v} (:780): {@code F32 endianness value}. */
     public static Object write_f32(Object endianness, double value) {
-        return Shapes.custom(6, endianness, value);
+        return Shapes.customOD(6, endianness, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_f64 : (v, f64) -> v} (:784): {@code F64 endianness value}. */
     public static Object write_f64(Object endianness, double value) {
-        return Shapes.custom(7, endianness, value);
+        return Shapes.customOD(7, endianness, value);
     }
 
     /** {@code Elm_Kernel_Bytes_write_bytes : (v) -> v} (:788): {@code Bytes bytes}. */
@@ -157,7 +157,7 @@ public final class Bytes {
 
     /** {@code Elm_Kernel_Bytes_write_string : (v) -> v} (:792, {@code makeEncoderUtf8}): {@code Utf8 width str}. */
     public static Object write_string(Object str) {
-        return Shapes.custom(9, Utf8.width(str), str);
+        return Shapes.customJO(9, Utf8.width(str), str);
     }
 
     // --- Decode -----------------------------------------------------------------------------------
@@ -169,14 +169,14 @@ public final class Bytes {
     public static Object decode(Object decoder, Object bytes) {
         Object result;
         try {
-            result = Closure.apply2(decoder, bytes, 0L);
+            result = ((Closure) decoder).call_OJ_O(bytes, 0L); // the offset raw (04)
         } catch (DecodeFailure failed) {
             return Empty.INSTANCE;
         }
         if (!(result instanceof Tuple2 t)) {
             return Empty.INSTANCE;
         }
-        return Shapes.custom(0, new Object[] {t.get(1)});
+        return Shapes.customOfSlot(0, t, 1);
     }
 
     /**

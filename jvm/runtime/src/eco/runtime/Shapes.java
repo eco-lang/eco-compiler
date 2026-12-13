@@ -3,9 +3,41 @@ package eco.runtime;
 import eco.runtime.shape.ConsC;
 import eco.runtime.shape.ConsD;
 import eco.runtime.shape.ConsJ;
+import eco.runtime.shape.CustomC;
+import eco.runtime.shape.CustomD;
+import eco.runtime.shape.CustomDO;
+import eco.runtime.shape.CustomJ;
+import eco.runtime.shape.CustomJ2;
+import eco.runtime.shape.CustomJ2O2;
+import eco.runtime.shape.CustomJC;
+import eco.runtime.shape.CustomJD;
+import eco.runtime.shape.CustomJ3;
+import eco.runtime.shape.CustomJO;
+import eco.runtime.shape.CustomOC;
+import eco.runtime.shape.CustomOD;
+import eco.runtime.shape.CustomOJ;
 import eco.runtime.shape.Families;
+import eco.runtime.shape.RecordJ2;
+import eco.runtime.shape.RecordJ2O2;
+import eco.runtime.shape.RecordJO;
+import eco.runtime.shape.RecordJO3;
+import eco.runtime.shape.Tuple2CO;
+import eco.runtime.shape.Tuple2JD;
+import eco.runtime.shape.Tuple2JJ;
+import eco.runtime.shape.Tuple2JO;
+import eco.runtime.shape.Tuple2OD;
+import eco.runtime.shape.Tuple2OJ;
+import eco.runtime.shape.Tuple3JJJ;
+import eco.runtime.shape.Tuple3JJO;
+import eco.runtime.shape.Tuple3JOJ;
+import eco.runtime.shape.Tuple3JOO;
+import eco.runtime.shape.Tuple3OOJ;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandleInfo;
+import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.TreeMap;
@@ -22,21 +54,32 @@ import java.util.concurrent.atomic.LongAdder;
  * Double or ElmChar only ever stands for a value whose static type is Int, Float or Char).
  * <ul>
  *   <li>Records and constructors: the class the program registered for the layout key
- *       ({@link #register}), unboxing into its typed constructor; else (no class registered, or a
- *       layout wider than {@link #MAX_TYPED_ARITY} slots) the generic {@link GenericRecord} /
- *       {@link GenericCustom}. A program registers every narrow layout it constructs or projects from its
- *       main class's static initialiser.
+ *       ({@link #register}), unboxing into its typed constructor; else, for a layout of 1 to
+ *       {@link #SMALL_SLOTS} slots, the fixed class {@code eco.runtime.shape.Record<RLE>} /
+ *       {@code Custom<RLE>} (master plan G9; generated code names these classes too, so a program
+ *       registers only its wider layouts); else (no class registered, or a layout wider than
+ *       {@link #MAX_TYPED_ARITY} slots) the generic {@link GenericRecord} / {@link GenericCustom}. A
+ *       program registers every other narrow layout it constructs or projects from its main class's
+ *       static initialiser. A registration of a small layout (a program compiled before the fixed
+ *       classes) still wins over the fixed class, so both kinds of program run.
  *   <li>Tuples and list cells: always the fixed families {@code eco.runtime.shape.*}.
  * </ul>
  * Generated code constructs its typed classes and the families directly (shapes.md §3.2); it calls
  * {@link Rt#record} and {@link Rt#custom}, which delegate here, only for wide layouts.
  *
  * <p>The varargs factories keep the array they are given when they build a generic object: a caller
- * never writes it afterwards. A caller with a single field whose static type is {@code Object[]} (a
- * JsArray) must wrap it, {@code custom(tag, new Object[] {array})}, or Java passes the array itself as
- * the field array.
+ * never writes it afterwards. A caller with a single field whose static type is {@code Object[]} must
+ * wrap it, {@code custom(tag, new Object[] {array})}, or Java passes the array itself as the field
+ * array. A JsArray is never held at that static type outside {@link JsArrays} and the JsArray kernel:
+ * JsArrays' producers return {@code Object} (design_docs/jvm-backend/arrays.md), so a JsArray passed
+ * alone is always one field.
  *
- * <p>Typed factories take an Int, Float or Char that the caller holds unboxed already.
+ * <p>Typed factories take an Int, Float or Char that the caller holds unboxed already, and box
+ * nothing: {@code tuple2JO(long, Object)}, {@code customJ(int, long)}, {@code recordJJOO(long, long,
+ * Object, Object)}…; the letters name the layout (shapes.md "Layout keys"), so no overload resolution
+ * between {@code long}, {@code int} and {@code Object} can pick the wrong one. A typed record or
+ * constructor factory honours a registration of its layout exactly like the varargs factory (through
+ * the registered class's typed constructor), so its result is the class compiled code casts to.
  *
  * <p><b>Threads.</b> A program registers its classes from its main class's static initialiser, before
  * any Elm code runs; registration is synchronized and publishes an immutable table (final fields only,
@@ -64,6 +107,13 @@ public final class Shapes {
      * 4.3.3). Wider layouts always use the generic classes (shapes.md "Wide layouts").
      */
     public static final int MAX_TYPED_ARITY = 125;
+
+    /**
+     * The widest record or constructor layout with a fixed class in the runtime
+     * ({@code eco.runtime.shape.Record<RLE>} / {@code Custom<RLE>}, generated by gen_shapes.py:
+     * 84 + 84 classes; shapes.md "Fixed families").
+     */
+    public static final int SMALL_SLOTS = 3;
 
 
     /**
@@ -97,10 +147,20 @@ public final class Shapes {
      * the values' layout, else a {@link GenericRecord} that keeps the array.
      */
     public static Object record(Object... boxed) {
-        if (boxed.length == 0) {
+        int n = boxed.length;
+        if (n == 0) {
             return Empty.INSTANCE;
         }
         Registry r = records;
+        if (n <= SMALL_SLOTS) {
+            if (r != null && r.hasSmall) {
+                Object o = r.make(0, boxed);
+                if (o != null) {
+                    return o;
+                }
+            }
+            return Families.record(boxed);
+        }
         if (r != null) {
             Object o = r.make(0, boxed);
             if (o != null) {
@@ -120,6 +180,16 @@ public final class Shapes {
      */
     public static Custom custom(int tag, Object... boxed) {
         Registry r = customs;
+        int n = boxed.length;
+        if (n <= SMALL_SLOTS && n > 0) {
+            if (r != null && r.hasSmall) {
+                Object o = r.make(tag, boxed);
+                if (o != null) {
+                    return (Custom) o;
+                }
+            }
+            return Families.custom(tag, boxed);
+        }
         if (r != null) {
             Object o = r.make(tag, boxed);
             if (o != null) {
@@ -132,6 +202,475 @@ public final class Shapes {
         return new GenericCustom(tag, boxed);
     }
 
+    // --- Typed record and constructor factories (no box; G9) -------------------------------------------
+    //
+    // Only the layouts kernels build while holding a primitive. Each looks for a registration of its layout
+    // (the class compiled code casts to wins, JVM_SHAPE_001) and otherwise builds the runtime's fixed class:
+    // the small family member, or for the three wider kernel layouts (gen_shapes.py KERNEL_LAYOUTS) a fixed
+    // class only these factories build (no typed site of the program casts to it: it has none).
+
+    private static final long CODE_J = code("J");
+    private static final long CODE_D = code("D");
+    private static final long CODE_C = code("C");
+    private static final long CODE_JO = code("JO");
+    private static final long CODE_DO = code("DO");
+    private static final long CODE_OJ = code("OJ");
+    private static final long CODE_OD = code("OD");
+    private static final long CODE_OC = code("OC");
+    private static final long CODE_JD = code("JD");
+    private static final long CODE_JC = code("JC");
+    private static final long CODE_JJ = code("JJ");
+    private static final long CODE_JJJ = code("JJJ");
+    private static final long CODE_JJOO = code("JJOO");
+    private static final long CODE_JOOO = code("JOOO");
+
+    /** The constructor {@code tag f0} of layout {@code C:J} ({@code Just 5}, a Json Int, a {@code Posix}). */
+    public static Custom customJ(int tag, long f0) {
+        MethodHandle h = smallTyped(customs, CODE_J);
+        if (h != null) {
+            try {
+                return (Custom) h.invokeExact(tag, f0);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new CustomJ(tag, f0);
+    }
+
+    /** The constructor {@code tag f0} of layout {@code C:D} ({@code Just 2.5}, a Json Float). */
+    public static Custom customD(int tag, double f0) {
+        MethodHandle h = smallTyped(customs, CODE_D);
+        if (h != null) {
+            try {
+                return (Custom) h.invokeExact(tag, f0);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new CustomD(tag, f0);
+    }
+
+    /** The constructor {@code tag f0} of layout {@code C:C} ({@code Just 'c'}). */
+    public static Custom customC(int tag, int f0) {
+        MethodHandle h = smallTyped(customs, CODE_C);
+        if (h != null) {
+            try {
+                return (Custom) h.invokeExact(tag, f0);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new CustomC(tag, f0);
+    }
+
+    /**
+     * The one-field constructor {@code tag v} whose field is slot {@code i} of {@code src}, copied in its
+     * kind ({@code Just} of a decoded value, of a tuple's second component, …): no box for a typed slot.
+     */
+    public static Custom customOfSlot(int tag, Shape src, int i) {
+        return switch (src.kind(i)) {
+            case KIND_INT -> customJ(tag, src.getLong(i));
+            case KIND_FLOAT -> customD(tag, src.getDouble(i));
+            case KIND_CHAR -> customC(tag, src.getChar(i));
+            default -> custom(tag, new Object[] {src.get(i)});
+        };
+    }
+
+    /**
+     * The two-field constructor {@code tag v f1} whose first field is slot {@code i} of {@code src}, copied
+     * in its kind, and whose second is the boxed value {@code f1} (an Int slot gives {@code C:JO}, …).
+     */
+    public static Custom customOfSlotAnd(int tag, Shape src, int i, Object f1) {
+        return switch (src.kind(i)) {
+            case KIND_INT -> customJO(tag, src.getLong(i), f1);
+            case KIND_FLOAT -> customDO(tag, src.getDouble(i), f1);
+            default -> custom(tag, src.get(i), f1); // a Char boxes here (no kernel needs C:CO)
+        };
+    }
+
+    /** The constructor {@code tag f0 f1} of layout {@code C:JO}. */
+    public static Custom customJO(int tag, long f0, Object f1) {
+        MethodHandle h = smallTyped(customs, CODE_JO);
+        if (h != null) {
+            try {
+                return (Custom) h.invokeExact(tag, f0, f1);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new CustomJO(tag, f0, f1);
+    }
+
+    /** The constructor {@code tag f0 f1} of layout {@code C:DO}. */
+    public static Custom customDO(int tag, double f0, Object f1) {
+        MethodHandle h = smallTyped(customs, CODE_DO);
+        if (h != null) {
+            try {
+                return (Custom) h.invokeExact(tag, f0, f1);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new CustomDO(tag, f0, f1);
+    }
+
+    /** The constructor {@code tag f0 f1} of layout {@code C:OJ}. */
+    public static Custom customOJ(int tag, Object f0, long f1) {
+        MethodHandle h = smallTyped(customs, CODE_OJ);
+        if (h != null) {
+            try {
+                return (Custom) h.invokeExact(tag, f0, f1);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new CustomOJ(tag, f0, f1);
+    }
+
+    /** The constructor {@code tag f0 f1} of layout {@code C:OD}. */
+    public static Custom customOD(int tag, Object f0, double f1) {
+        MethodHandle h = smallTyped(customs, CODE_OD);
+        if (h != null) {
+            try {
+                return (Custom) h.invokeExact(tag, f0, f1);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new CustomOD(tag, f0, f1);
+    }
+
+    /** The constructor {@code tag f0 f1} of layout {@code C:JJ} (a Dynamic: type id and payload, HEAP_092). */
+    public static Custom customJJ(int tag, long f0, long f1) {
+        MethodHandle h = smallTyped(customs, CODE_JJ);
+        if (h != null) {
+            try {
+                return (Custom) h.invokeExact(tag, f0, f1);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new CustomJ2(tag, f0, f1);
+    }
+
+    /** The constructor {@code tag f0 f1} of layout {@code C:JD} (a Dynamic: type id and payload, HEAP_092). */
+    public static Custom customJD(int tag, long f0, double f1) {
+        MethodHandle h = smallTyped(customs, CODE_JD);
+        if (h != null) {
+            try {
+                return (Custom) h.invokeExact(tag, f0, f1);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new CustomJD(tag, f0, f1);
+    }
+
+    /** The constructor {@code tag f0 f1} of layout {@code C:JC} (a Dynamic: type id and payload, HEAP_092). */
+    public static Custom customJC(int tag, long f0, int f1) {
+        MethodHandle h = smallTyped(customs, CODE_JC);
+        if (h != null) {
+            try {
+                return (Custom) h.invokeExact(tag, f0, f1);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new CustomJC(tag, f0, f1);
+    }
+
+    /** The constructor {@code tag f0 f1} of layout {@code C:OC} (a port leaf of a Char). */
+    public static Custom customOC(int tag, Object f0, int f1) {
+        MethodHandle h = smallTyped(customs, CODE_OC);
+        if (h != null) {
+            try {
+                return (Custom) h.invokeExact(tag, f0, f1);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new CustomOC(tag, f0, f1);
+    }
+
+    /** The constructor {@code tag f0 f1 f2} of layout {@code C:JJJ} (a Regex: id and two flags). */
+    public static Custom customJJJ(int tag, long f0, long f1, long f2) {
+        MethodHandle h = smallTyped(customs, CODE_JJJ);
+        if (h != null) {
+            try {
+                return (Custom) h.invokeExact(tag, f0, f1, f2);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new CustomJ3(tag, f0, f1, f2);
+    }
+
+    /** The constructor {@code tag f0 f1 f2 f3} of layout {@code C:JJOO}. */
+    public static Custom customJJOO(int tag, long f0, long f1, Object f2, Object f3) {
+        Registry r = customs;
+        MethodHandle h = r == null ? null : r.typed(CODE_JJOO);
+        if (h != null) {
+            try {
+                return (Custom) h.invokeExact(tag, f0, f1, f2, f3);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new CustomJ2O2(tag, f0, f1, f2, f3); // no program class: the runtime's fixed one
+    }
+
+    /** The record {@code {f0, f1}} of layout {@code R:JJ}. */
+    public static Record recordJJ(long f0, long f1) {
+        MethodHandle h = smallTyped(records, CODE_JJ);
+        if (h != null) {
+            try {
+                return (Record) h.invokeExact(f0, f1);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new RecordJ2(f0, f1);
+    }
+
+    /** The record {@code {f0, f1}} of layout {@code R:JO}. */
+    public static Record recordJO(long f0, Object f1) {
+        MethodHandle h = smallTyped(records, CODE_JO);
+        if (h != null) {
+            try {
+                return (Record) h.invokeExact(f0, f1);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new RecordJO(f0, f1);
+    }
+
+    /** The record of layout {@code R:JJOO} (Regex {@code Match}: index, number, match, submatches). */
+    public static Object recordJJOO(long f0, long f1, Object f2, Object f3) {
+        Registry r = records;
+        MethodHandle h = r == null ? null : r.typed(CODE_JJOO);
+        if (h != null) {
+            try {
+                return (Record) h.invokeExact(f0, f1, f2, f3);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new RecordJ2O2(f0, f1, f2, f3); // no program class: the runtime's fixed one
+    }
+
+    /** The record of layout {@code R:JOOO} (Http {@code Metadata}: statusCode, headers, statusText, url). */
+    public static Object recordJOOO(long f0, Object f1, Object f2, Object f3) {
+        Registry r = records;
+        MethodHandle h = r == null ? null : r.typed(CODE_JOOO);
+        if (h != null) {
+            try {
+                return (Record) h.invokeExact(f0, f1, f2, f3);
+            } catch (Throwable e) {
+                throw rethrow(e);
+            }
+        }
+        return new RecordJO3(f0, f1, f2, f3); // no program class: the runtime's fixed one
+    }
+
+    /** The layout code of a key's letters: a 1 bit, then two bits per slot kind (Registry.code). */
+    private static long code(String letters) {
+        return Registry.code(letters);
+    }
+
+    /** The typed constructor handle a program registered for a small layout, or null (the usual case). */
+    private static MethodHandle smallTyped(Registry r, long code) {
+        return r != null && r.hasSmall ? r.typed(code) : null;
+    }
+
+    private static RuntimeException rethrow(Throwable e) {
+        if (e instanceof RuntimeException re) {
+            throw re;
+        }
+        if (e instanceof Error er) {
+            throw er;
+        }
+        return new IllegalStateException(e);
+    }
+
+    // --- Building from slots (SlotRow) ---------------------------------------------------------------
+    //
+    // A walker that builds an Elm value from a description holds each slot in its kind; these build the
+    // layout's class through its typed constructor, adapted once per layout to (int tag, Object[] refs,
+    // long[] bits), so nothing is boxed (HEAP_046). The class is the one a program registered for the
+    // layout, else the runtime's fixed class (1 to 3 slots, tuples); a layout with neither (no typed site of
+    // the program reads it, F9) falls back to the boxed factory.
+
+    private static final ConcurrentHashMap<String, MethodHandle> ROW_BUILDERS = new ConcurrentHashMap<>();
+    private static final MethodType ROW_BUILD = MethodType.methodType(Object.class, int.class, Object[].class,
+            long[].class);
+    private static final MethodHandle NO_BUILDER = MethodHandles.constant(Object.class, null);
+
+    /** A record of the row's slots in layout order; zero slots give {@link Empty#INSTANCE}. */
+    public static Object record(SlotRow row) {
+        if (row.size() == 0) {
+            return Empty.INSTANCE;
+        }
+        Object o = buildRow('R', 0, row);
+        if (o != null) {
+            return o;
+        }
+        Object[] boxed = new Object[row.size()];
+        for (int i = 0; i < boxed.length; i++) {
+            boxed[i] = row.boxed(i);
+        }
+        return record(boxed);
+    }
+
+    /** The constructor {@code tag} with the row's slots (at least one). */
+    public static Custom custom(int tag, SlotRow row) {
+        Object o = buildRow('C', tag, row);
+        if (o != null) {
+            return (Custom) o;
+        }
+        Object[] boxed = new Object[row.size()];
+        for (int i = 0; i < boxed.length; i++) {
+            boxed[i] = row.boxed(i);
+        }
+        return custom(tag, boxed);
+    }
+
+    /** The pair or triple of the row's two or three slots. */
+    public static Object tuple(SlotRow row) {
+        if (row.size() != 2 && row.size() != 3) {
+            throw new IllegalArgumentException("Shapes.tuple: a tuple has 2 or 3 slots, not " + row.size());
+        }
+        return buildRow('T', 0, row);
+    }
+
+    private static Object buildRow(char prefix, int tag, SlotRow row) {
+        String key = prefix + ":" + row.letters();
+        MethodHandle h = ROW_BUILDERS.get(key);
+        if (h == null) {
+            h = rowBuilder(prefix, key.substring(2));
+            ROW_BUILDERS.put(key, h);
+        }
+        if (h == NO_BUILDER) {
+            return null;
+        }
+        try {
+            return (Object) h.invokeExact(tag, row.refs, row.bits);
+        } catch (Throwable e) {
+            throw rethrow(e);
+        }
+    }
+
+    /** The typed constructor of a layout adapted to {@link #ROW_BUILD}, or {@link #NO_BUILDER}. */
+    private static MethodHandle rowBuilder(char prefix, String letters) {
+        MethodHandle ctor = null;
+        boolean tagged = prefix == 'C';
+        Registry r = prefix == 'R' ? records : prefix == 'C' ? customs : null;
+        if (r != null) {
+            ctor = r.allTyped.get(prefix + ":" + letters);
+        }
+        if (ctor == null && (letters.length() <= SMALL_SLOTS || prefix == 'T')) {
+            String name = prefix == 'T' ? "Tuple" + letters.length() + letters
+                    : (prefix == 'R' ? "Record" : "Custom") + rle(letters);
+            try {
+                Class<?> c = Class.forName("eco.runtime.shape." + name);
+                List<Class<?>> params = new ArrayList<>();
+                if (tagged) {
+                    params.add(int.class);
+                }
+                for (int i = 0; i < letters.length(); i++) {
+                    params.add(slotType(letters.charAt(i)));
+                }
+                ctor = MethodHandles.publicLookup().findConstructor(c, MethodType.methodType(void.class, params));
+            } catch (ReflectiveOperationException e) {
+                ctor = null;
+            }
+        }
+        if (ctor == null) {
+            return NO_BUILDER;
+        }
+        int n = letters.length();
+        int first = tagged ? 1 : 0;
+        MethodHandle[] getters = new MethodHandle[n];
+        for (int i = 0; i < n; i++) {
+            getters[i] = slotGetter(letters.charAt(i), i);
+        }
+        // (tag?, s0..sn-1) -> ((tag?, refs, bits, refs, bits, ...)
+        MethodHandle h = ctor.asType(ctor.type().changeReturnType(Object.class));
+        for (int i = n - 1; i >= 0; i--) {
+            h = MethodHandles.collectArguments(h, first + i, getters[i]);
+        }
+        int[] reorder = new int[first + 2 * n];
+        if (tagged) {
+            reorder[0] = 0;
+        }
+        for (int i = 0; i < n; i++) {
+            reorder[first + 2 * i] = 1;
+            reorder[first + 2 * i + 1] = 2;
+        }
+        if (!tagged) {
+            h = MethodHandles.dropArguments(h, 0, int.class);
+            int[] shifted = new int[1 + 2 * n];
+            shifted[0] = 0;
+            for (int i = 0; i < 2 * n; i++) {
+                shifted[1 + i] = reorder[i];
+            }
+            reorder = shifted;
+        }
+        return MethodHandles.permuteArguments(h, ROW_BUILD, reorder);
+    }
+
+    private static Class<?> slotType(char letter) {
+        return switch (letter) {
+            case 'J' -> long.class;
+            case 'D' -> double.class;
+            case 'C' -> int.class;
+            default -> Object.class;
+        };
+    }
+
+    private static final MethodHandle LONG_BITS_TO_DOUBLE;
+
+    static {
+        try {
+            LONG_BITS_TO_DOUBLE = MethodHandles.publicLookup().findStatic(Double.class, "longBitsToDouble",
+                    MethodType.methodType(double.class, long.class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /** {@code (Object[] refs, long[] bits) -> slot i} at its JVM type. */
+    private static MethodHandle slotGetter(char letter, int i) {
+        if (letter == 'O') {
+            MethodHandle g = MethodHandles.insertArguments(MethodHandles.arrayElementGetter(Object[].class), 1, i);
+            return MethodHandles.dropArguments(g, 1, long[].class);
+        }
+        MethodHandle g = MethodHandles.insertArguments(MethodHandles.arrayElementGetter(long[].class), 1, i);
+        if (letter == 'D') {
+            g = MethodHandles.filterReturnValue(g, LONG_BITS_TO_DOUBLE);
+        } else if (letter == 'C') {
+            g = MethodHandles.explicitCastArguments(g, MethodType.methodType(int.class, long[].class));
+        }
+        return MethodHandles.dropArguments(g, 0, Object[].class);
+    }
+
+    /** Run-length letters: a letter, then its run length when above 1 (shapes.md). */
+    static String rle(String letters) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < letters.length();) {
+            int j = i;
+            while (j < letters.length() && letters.charAt(j) == letters.charAt(i)) {
+                j++;
+            }
+            sb.append(letters.charAt(i));
+            if (j - i > 1) {
+                sb.append(j - i);
+            }
+            i = j;
+        }
+        return sb.toString();
+    }
+
     // --- Tuples ----------------------------------------------------------------------------------------
 
     /** The pair {@code (a, b)}. */
@@ -142,6 +681,61 @@ public final class Shapes {
     /** The triple {@code (a, b, c)}. */
     public static Tuple3 tuple3(Object a, Object b, Object c) {
         return Families.tuple3(a, b, c);
+    }
+
+    /** The pair {@code (a, b)} of two Ints. */
+    public static Tuple2 tuple2JJ(long a, long b) {
+        return new Tuple2JJ(a, b);
+    }
+
+    /** The pair {@code (a, b)} of an Int and a Float. */
+    public static Tuple2 tuple2JD(long a, double b) {
+        return new Tuple2JD(a, b);
+    }
+
+    /** The pair {@code (a, b)} of an Int and a boxed value. */
+    public static Tuple2 tuple2JO(long a, Object b) {
+        return new Tuple2JO(a, b);
+    }
+
+    /** The pair {@code (a, b)} of a boxed value and an Int. */
+    public static Tuple2 tuple2OJ(Object a, long b) {
+        return new Tuple2OJ(a, b);
+    }
+
+    /** The pair {@code (a, b)} of a boxed value and a Float. */
+    public static Tuple2 tuple2OD(Object a, double b) {
+        return new Tuple2OD(a, b);
+    }
+
+    /** The pair {@code (a, b)} of a Char (code point) and a boxed value. */
+    public static Tuple2 tuple2CO(int a, Object b) {
+        return new Tuple2CO(a, b);
+    }
+
+    /** The triple {@code (a, b, c)} of an Int and two boxed values. */
+    public static Tuple3 tuple3JOO(long a, Object b, Object c) {
+        return new Tuple3JOO(a, b, c);
+    }
+
+    /** The triple {@code (a, b, c)} of an Int, a boxed value and an Int. */
+    public static Tuple3 tuple3JOJ(long a, Object b, long c) {
+        return new Tuple3JOJ(a, b, c);
+    }
+
+    /** The triple {@code (a, b, c)} of two Ints and a boxed value. */
+    public static Tuple3 tuple3JJO(long a, long b, Object c) {
+        return new Tuple3JJO(a, b, c);
+    }
+
+    /** The triple {@code (a, b, c)} of two boxed values and an Int. */
+    public static Tuple3 tuple3OOJ(Object a, Object b, long c) {
+        return new Tuple3OOJ(a, b, c);
+    }
+
+    /** The triple {@code (a, b, c)} of three Ints. */
+    public static Tuple3 tuple3JJJ(long a, long b, long c) {
+        return new Tuple3JJJ(a, b, c);
     }
 
     // --- List cells ------------------------------------------------------------------------------------
@@ -253,13 +847,50 @@ public final class Shapes {
             throw new IllegalArgumentException("Shapes.register: " + layoutKey + " needs a create handle of type "
                     + (isRecord ? RECORD_CREATE : CUSTOM_CREATE) + ", got " + create.type(), e);
         }
+        MethodHandle typed = typedConstructor(create, h, isRecord, letters);
         Registry old = isRecord ? records : customs;
-        Registry next = (old == null ? new Registry(isRecord) : old).with(layoutKey, letters, h);
+        Registry next = (old == null ? new Registry(isRecord) : old).with(layoutKey, letters, h, typed);
         if (isRecord) {
             records = next;
         } else {
             customs = next;
         }
+    }
+
+    /**
+     * The typed constructor of a registered class as a handle of type
+     * {@code (<slot types>)Record} / {@code (int, <slot types>)Custom}, for the typed factories: the
+     * class's constructor when {@code create} is a direct handle of a class's static method (as every
+     * generated registration is), else {@code create} with the slots boxed into its array.
+     */
+    private static MethodHandle typedConstructor(MethodHandle create, MethodHandle createExact, boolean isRecord,
+            String letters) {
+        List<Class<?>> params = new ArrayList<>();
+        if (!isRecord) {
+            params.add(int.class);
+        }
+        for (int i = 0; i < letters.length(); i++) {
+            params.add(switch (letters.charAt(i)) {
+                case 'J' -> long.class;
+                case 'D' -> double.class;
+                case 'C' -> int.class;
+                default -> Object.class;
+            });
+        }
+        MethodType typed = MethodType.methodType(isRecord ? Record.class : Custom.class, params);
+        try {
+            MethodHandleInfo info = MethodHandles.lookup().revealDirect(create);
+            if (info.getReferenceKind() == MethodHandleInfo.REF_invokeStatic) {
+                MethodHandle ctor = MethodHandles.publicLookup().findConstructor(info.getDeclaringClass(),
+                        typed.changeReturnType(void.class));
+                return ctor.asType(typed);
+            }
+        } catch (IllegalArgumentException | ClassCastException | ReflectiveOperationException e) {
+            // Not a direct handle, or no such constructor: box through create below.
+        }
+        MethodHandle collect = isRecord ? createExact.asCollector(Object[].class, letters.length())
+                : createExact.asCollector(1, Object[].class, letters.length());
+        return collect.asType(typed);
     }
 
     /** Whether a class is registered for {@code layoutKey}. */
@@ -272,6 +903,7 @@ public final class Shapes {
     static synchronized void clearRegistry() {
         records = null;
         customs = null;
+        ROW_BUILDERS.clear();
         FALLBACKS.clear();
     }
 
@@ -330,20 +962,28 @@ public final class Shapes {
         final boolean isRecord;
         final long[] codes; // open addressing; 0 is empty (a code always has its leading 1 bit)
         final MethodHandle[] handles;
+        final MethodHandle[] typedHandles; // beside handles: the typed constructors (typedConstructor)
         final Map<String, MethodHandle> wide;
         final Map<String, MethodHandle> all;
+        final Map<String, MethodHandle> allTyped;
+        /** Whether a layout of at most {@link #SMALL_SLOTS} slots is registered (else the fixed classes serve). */
+        final boolean hasSmall;
 
         Registry(boolean isRecord) {
-            this(isRecord, new long[8], new MethodHandle[8], Map.of(), Map.of());
+            this(isRecord, new long[8], new MethodHandle[8], new MethodHandle[8], Map.of(), Map.of(), Map.of(), false);
         }
 
-        private Registry(boolean isRecord, long[] codes, MethodHandle[] handles, Map<String, MethodHandle> wide,
-                Map<String, MethodHandle> all) {
+        private Registry(boolean isRecord, long[] codes, MethodHandle[] handles, MethodHandle[] typedHandles,
+                Map<String, MethodHandle> wide, Map<String, MethodHandle> all, Map<String, MethodHandle> allTyped,
+                boolean hasSmall) {
             this.isRecord = isRecord;
             this.codes = codes;
             this.handles = handles;
+            this.typedHandles = typedHandles;
             this.wide = wide;
             this.all = all;
+            this.allTyped = allTyped;
+            this.hasSmall = hasSmall;
         }
 
         static long code(String letters) {
@@ -359,17 +999,22 @@ public final class Shapes {
             return (int) (h >>> 40) & mask;
         }
 
-        Registry with(String key, String letters, MethodHandle h) {
+        Registry with(String key, String letters, MethodHandle h, MethodHandle typed) {
             Map<String, MethodHandle> all2 = new HashMap<>(all);
             all2.put(key, h);
+            Map<String, MethodHandle> typed2 = new HashMap<>(allTyped);
+            typed2.put(key, typed);
             Map<String, MethodHandle> wide2 = new HashMap<>();
             int narrow = 0;
+            boolean small = false;
             for (Map.Entry<String, MethodHandle> e : all2.entrySet()) {
-                if (e.getKey().length() - 2 > CODE_SLOTS) {
+                int n = e.getKey().length() - 2;
+                if (n > CODE_SLOTS) {
                     wide2.put(e.getKey(), e.getValue());
                 } else {
                     narrow++;
                 }
+                small |= n <= SMALL_SLOTS;
             }
             int cap = 8;
             while (cap < narrow * 2) {
@@ -377,6 +1022,7 @@ public final class Shapes {
             }
             long[] codes2 = new long[cap];
             MethodHandle[] handles2 = new MethodHandle[cap];
+            MethodHandle[] typedHandles2 = new MethodHandle[cap];
             for (Map.Entry<String, MethodHandle> e : all2.entrySet()) {
                 String l = e.getKey().substring(2);
                 if (l.length() > CODE_SLOTS) {
@@ -389,8 +1035,26 @@ public final class Shapes {
                 }
                 codes2[s] = c;
                 handles2[s] = e.getValue();
+                typedHandles2[s] = typed2.get(e.getKey());
             }
-            return new Registry(isRecord, codes2, handles2, Map.copyOf(wide2), Map.copyOf(all2));
+            return new Registry(isRecord, codes2, handles2, typedHandles2, Map.copyOf(wide2), Map.copyOf(all2),
+                    Map.copyOf(typed2), small);
+        }
+
+        /** The typed constructor registered for the layout code {@code c} (at most CODE_SLOTS slots), or null. */
+        MethodHandle typed(long c) {
+            int mask = codes.length - 1;
+            int s = slot(c, mask);
+            while (true) {
+                long k = codes[s];
+                if (k == c) {
+                    return typedHandles[s];
+                }
+                if (k == 0) {
+                    return null;
+                }
+                s = (s + 1) & mask;
+            }
         }
 
         /** An instance of the registered class for the values' layout, or null if there is none. */

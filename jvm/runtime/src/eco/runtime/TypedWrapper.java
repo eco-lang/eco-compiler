@@ -10,4 +10,17 @@ package eco.runtime;
 public interface TypedWrapper {
     /** The wrapped value (an Int, Float or Char boxed as Long, Double or ElmChar). */
     Object wrappedValue();
+
+    /**
+     * The slot kind of the wrapped value ({@link Shapes#KIND_BOXED} .. {@link Shapes#KIND_CHAR}): a wrapper
+     * holding a raw Int, Float or Char says so, and the printer reads {@link #wrappedBits} instead of boxing.
+     */
+    default int wrappedKind() {
+        return Shapes.KIND_BOXED;
+    }
+
+    /** The raw wrapped value when {@link #wrappedKind} is primitive: the Int, the Float's bits, the code point. */
+    default long wrappedBits() {
+        return 0;
+    }
 }

@@ -1,7 +1,11 @@
 package eco.kernel.eco;
 
+import eco.runtime.DebugOutput;
 import eco.runtime.DebugRender;
+import eco.runtime.ElmChar;
+import eco.runtime.Printer;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import eco.runtime.Structural;
 import eco.runtime.StructuralValue;
 import eco.runtime.TypedWrapper;
@@ -11,8 +15,9 @@ import eco.runtime.TypedWrapper;
  * {@link FNV#hashed} and its typed variants. The JVM has one form, the wrapper ({@code ElmHashed},
  * runtime/src/allocator/Heap.hpp); natively a value with a hash slot may also be its own Hashed through a
  * view word (HEAP_091), which hashes, compares and prints exactly as a wrapper does, so nothing observable
- * is lost. An Int, Float or Char value is held boxed (a Long, Double or ElmChar); natively it is raw with
- * its slot kind, with the same hash.
+ * is lost. As natively the value field is a slot with its kind ({@code header.unboxed} bits 1:0): an Int,
+ * Float or Char is held raw in {@link #bits} with {@link #kind}, anything else in {@link #ref}, so a
+ * Hashed of a primitive is built and read without a box (phase 4 sub-plan 08).
  *
  * <p>Semantics the runtime must give it, as natively:
  * <ul>
@@ -23,25 +28,65 @@ import eco.runtime.TypedWrapper;
  *   <li>the value hash of a structure holding a Hashed mixes {@code kHashed} and {@link #hash} instead of
  *       walking the value ({@link ValueHash}).
  * </ul>
- * The untyped printer is served by {@link DebugRender} and equality by {@link StructuralValue}; the typed
- * printer needs {@code eco.runtime.Printer} to print a value of builtin type 10 as its value (requested of
- * the runtime owner). Immutable.
+ * The untyped printer is served by {@link DebugRender}, the typed one by {@link TypedWrapper} and equality
+ * by {@link StructuralValue}. Immutable.
  */
 public final class Hashed implements DebugRender, StructuralValue, TypedWrapper {
-    /** The value hash of {@link #value}, a u32 in [1, 2^32) held in an int. */
+    /** The value hash of the value, a u32 in [1, 2^32) held in an int. */
     public final int hash;
-    /** The value. */
-    public final Object value;
+    /** The slot kind of the value ({@link Shapes#KIND_BOXED} .. {@link Shapes#KIND_CHAR}). */
+    public final int kind;
+    /** The value when {@link #kind} is boxed, else null. */
+    public final Object ref;
+    /** The raw value when {@link #kind} is primitive: the Int, the Float's raw bits, the code point. */
+    public final long bits;
 
+    /** A Hashed of a value; a Long, Double or ElmChar (D4: an Int, Float or Char) is held raw. */
     Hashed(int hash, Object value) {
         this.hash = hash;
-        this.value = value;
+        int k = eco.kernel.eco.dynamic.Walker.kindOf(value);
+        this.kind = k;
+        this.ref = k == Shapes.KIND_BOXED ? value : null;
+        this.bits = switch (k) {
+            case Shapes.KIND_INT -> (Long) value;
+            case Shapes.KIND_FLOAT -> Double.doubleToRawLongBits((Double) value);
+            case Shapes.KIND_CHAR -> ((ElmChar) value).code;
+            default -> 0L;
+        };
     }
 
-    /** The value, for the typed printer (eco.runtime.TypedWrapper; RuntimeExports.cpp:4503-4525). */
+    /** A Hashed of a raw Int, Float or Char of slot kind {@code kind}. */
+    Hashed(int hash, int kind, long bits) {
+        this.hash = hash;
+        this.kind = kind;
+        this.ref = null;
+        this.bits = bits;
+    }
+
+    /** The value, boxed when primitive: for a consumer whose contract is an {@code Object} (FNV.value's root). */
+    public Object value() {
+        return switch (kind) {
+            case Shapes.KIND_INT -> Long.valueOf(bits);
+            case Shapes.KIND_FLOAT -> Double.valueOf(Double.longBitsToDouble(bits));
+            case Shapes.KIND_CHAR -> ElmChar.of((int) bits);
+            default -> ref;
+        };
+    }
+
+    /** The value, for the typed printer when it is boxed (eco.runtime.TypedWrapper; RuntimeExports.cpp:4503-4525). */
     @Override
     public Object wrappedValue() {
-        return value;
+        return value();
+    }
+
+    @Override
+    public int wrappedKind() {
+        return kind;
+    }
+
+    @Override
+    public long wrappedBits() {
+        return bits;
     }
 
     /** The hash as Elm reads it: the u32 zero-extended. */
@@ -49,9 +94,19 @@ public final class Hashed implements DebugRender, StructuralValue, TypedWrapper 
         return hash & 0xFFFFFFFFL;
     }
 
-    /** Value equality of two Hashed: hashes first, then the values ({@code eqHelp}). */
+    /** Value equality of two Hashed: hashes first, then the values ({@code eqHelp}), a raw value by its kind. */
     public static boolean equal(Hashed a, Hashed b) {
-        return a == b || (a.hash == b.hash && Structural.equal(a.value, b.value));
+        if (a == b) {
+            return true;
+        }
+        if (a.hash != b.hash || a.kind != b.kind) {
+            return false;
+        }
+        return switch (a.kind) {
+            case Shapes.KIND_BOXED -> Structural.equal(a.ref, b.ref);
+            case Shapes.KIND_FLOAT -> Double.longBitsToDouble(a.bits) == Double.longBitsToDouble(b.bits);
+            default -> a.bits == b.bits;
+        };
     }
 
     @Override
@@ -61,7 +116,10 @@ public final class Hashed implements DebugRender, StructuralValue, TypedWrapper 
 
     @Override
     public String debugRender() {
-        return Rt.str(Rt.debugToStringUntyped(value));
+        if (kind == Shapes.KIND_BOXED) {
+            return Rt.str(Rt.debugToStringUntyped(ref));
+        }
+        return Rt.str(Rt.fromJavaString(DebugOutput.sanitize(Printer.toStringTypedSlotRaw(kind, bits, -1))));
     }
 
     @Override

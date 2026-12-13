@@ -1,0 +1,7 @@
+key...	count
+generic-segmentation_unknown	no-hint	2500
+generic-segmentation_unknown	n==h	784
+generic-segmentation_unknown	n<h	39
+generic-generic_apply	n==h	25
+generic-generic_apply	no-hint	3
+generic-generic_apply	n<h	1

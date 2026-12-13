@@ -1,0 +1,3 @@
+site	kind	cause	class	method	target	count	allocating	bytes
+10	Int	D1 dbg	eco/program/P0	BenchDictInt_main_$_0	Rt.boxInt	1	1	16
+61	event	Shapes.custom	eco/kernel/elm/VirtualDom	text	Shapes.custom	1	0	0

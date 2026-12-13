@@ -118,15 +118,15 @@ public final class JsonMapping {
     /** {@code primNode}: a primitive typed value. */
     private static Node primNode(Slot s) {
         Node n = new Node();
-        Object v = s.value();
+        Object v = s.ref();
         switch (TypeGraph.table().primKind(s.type())) {
             case TypeTable.PRIM_INT -> {
                 n.kind = Kind.INT;
-                n.integer = (Long) v;
+                n.integer = s.kind() == 1 ? s.bits() : (Long) s.value();
                 return n;
             }
             case TypeTable.PRIM_FLOAT -> {
-                double f = (Double) v;
+                double f = s.kind() == 2 ? Double.longBitsToDouble(s.bits()) : (Double) s.value();
                 if (Double.isNaN(f)) {
                     return scalarNull();
                 }
@@ -135,7 +135,8 @@ public final class JsonMapping {
                 return n;
             }
             case TypeTable.PRIM_CHAR -> {
-                return scalarString(new String(Character.toChars(((ElmChar) v).code)), null);
+                int cp = s.kind() == 3 ? (int) s.bits() : ((ElmChar) s.value()).code;
+                return scalarString(new String(Character.toChars(cp)), null);
             }
             case TypeTable.PRIM_BOOL -> {
                 n.kind = Kind.BOOL;
@@ -491,7 +492,7 @@ public final class JsonMapping {
 
     /** {@code json::makeView}: the view of the typed value {@code (typeId, payload)}. */
     public static Object makeView(int typeId, Object payload) {
-        return Shapes.custom(JsonValue.K_VIEW, Long.valueOf(typeId & 0xFFFFFFFFL), payload);
+        return Shapes.customJO(JsonValue.K_VIEW, typeId & 0xFFFFFFFFL, payload);
     }
 
     private static Object stringOf(String s, Object word) {

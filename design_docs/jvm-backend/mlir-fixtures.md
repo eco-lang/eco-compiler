@@ -5,6 +5,15 @@ target T-MLIR). Research: `research2/RC-mlir-suites.md` and `research2/RC-mlir-t
 Manifest: `test/jvm/fixtures-manifest.tsv`. Runner: `test/scripts/run-jvm-fixtures.js`, CMake target
 `jvm-fixtures`. All numbers below are from 2026-12-12: eco-jvmc and `eco-runtime.jar` built 16:30–16:31.
 
+**Phase 3 update (2026-12-13).** The numbers below are phase 2's. Since then the manifest also covers
+`test/jvm/dialect` (20 files, out as `dialect-runner`: run by `jvm-dialect-test`), `test/jvm/lowering`
+has 18 files, and `test/codegen` gained the eight `project_layout_*` fixtures of the projection
+`layout` attribute (one kind A, seven kind B). At the phase-3 close-out the manifest had 553 rows (560 at the phase-4 close-out: seven new JVM lowering
+and dialect fixtures, all run by their own runners, so 317 out, 220 of them not span): 243 run and
+pass (199 kind A, 44 kind B), 310 are out (97 span, 213 native by construction or run by the JVM's own
+runners), and the self-test passes 4055/4055 checks (plans/jvm-phase3-10-close-out.md,
+design_docs/jvm-backend/phase3-report.md §12).
+
 ## Answer: can the `.mlir` suites pass on the JVM?
 
 **Yes, for every fixture that tests program behaviour without native memory.** Those are the

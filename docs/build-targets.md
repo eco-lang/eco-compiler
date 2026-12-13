@@ -44,15 +44,20 @@ Defined when `ECO_JVM_BACKEND` is on (the default on Linux); none is in ALL. See
 | Target | Purpose |
 |---|---|
 | `jvm-jdk` | Fetch the pinned JDK 27 (`deps/versions.env` `JDK_*`) into `build/toolchain/jdk/`, or use `ECO_JDK_HOME` |
-| `jvm-runtime` | Build `build/jvm/eco-runtime.jar` (Java runtime and every kernel; stored, uncompressed) |
+| `jvm-runtime` | Build `build/jvm/eco-runtime.jar` (Java runtime and every kernel; stored, uncompressed; the kernel twin table inside as `META-INF/eco/kernel-twins.tsv`) |
+| `jvm-kernel-twins` | Alias of `jvm-runtime` that also leaves the twin table in `build/jvm/kernel-twins.tsv` |
+| `jvm-box-census` | The JVM box census agent, `build/jvm/eco-box-census.jar` (`jvm/tools/boxcensus/README.md`) |
 | `jvm-selftest` | Compile and run the Java self-tests in `jvm/test/` |
-| `eco-jvmc` | The eco-dialect to JVM lowering tool |
+| `eco-jvmc` | The eco-dialect to JVM lowering tool (eco → `jvm` dialect → class files; `--emit=jar\|classes\|jvm-mlir\|jvm-stack-mlir`, `--kernel-twins`) |
 | `jvm-classfile-test` | C++ class-file and jar writer tests, run against the JDK |
 | `jvm-lowering-test` | Lower and run the fixtures in `test/jvm/lowering/` |
+| `jvm-dialect-tool` | The `jvm` dialect's test driver (parse, verify, print, `--peephole`, `--stackify`, emit) |
+| `jvm-dialect-test` | Run the `jvm` dialect fixtures in `test/jvm/dialect/` (verifier, emitter, `jvm-stackify`, `jvm-peephole`, the conversion's SSA form) |
 | `jvm-e2e` | JVM E2E gate G1 of `test/jvm/manifest.tsv`, 961 tests (`TEST_FILTER=` to filter; not on Windows) |
 | `jvm-e2e-full` | JVM E2E tier `e2e`, 1,919 tests (`TEST_FILTER=`; not on Windows) |
 | `jvm-e2e-stress` | JVM E2E tier `stress`, `stress-elm` with `-n 10 -m 50`, seed 1 |
 | `jvm-e2e-compile` | Compile tiers `e2e` and `stress` for the JVM, only what is stale |
+| `jvm-e2e-forbid` | Tiers `e2e` and `stress` under the box census in forbid mode: a box outside `design_docs/jvm-backend/box-allowlist.md` fails its test |
 | `jvm-fixtures` | The `run` rows of `test/jvm/fixtures-manifest.tsv` (`.mlir` fixtures on the JVM) |
 | `run-jar-output-tests` | `eco make --output=x.jar` tests with the JavaScript-hosted compiler (`test/scripts/jar-output.test.js`) |
 | `run-eco-jar-output-tests` / `run-eco-quick-jar-output-tests` | The same with the native `eco` / `eco-quick` (`test/scripts/check-eco-jar-output.sh`) |

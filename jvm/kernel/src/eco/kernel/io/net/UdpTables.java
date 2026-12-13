@@ -5,13 +5,12 @@ import eco.kernel.io.Errno;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Task;
 import eco.kernel.platform.Tasks;
+import eco.runtime.LongDeque;
+import eco.runtime.LongMap;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.TreeMap;
+import java.util.Arrays;
 
 /**
  * The eco thread's table of open UDP sockets and the tasks waiting on them (Udp.cpp:390-700; contract Udp.hpp:1-45).
@@ -30,14 +29,15 @@ public final class UdpTables {
     static final class UdpEntry {
         UdpHandler handler;
         SocketEvent.Endpoint bound;
-        final ArrayDeque<Long> parkedReceives = new ArrayDeque<>();
+        final LongDeque parkedReceives = new LongDeque();
         final ArrayDeque<SocketEvent> held = new ArrayDeque<>();
         EventLoop.Hold subHold;
         boolean subscribed;
         boolean closed;
     }
 
-    private static final Map<Long, UdpEntry> SOCKETS = new HashMap<>();
+    /** By id; ids are fresh and increasing, so insertion order is ascending id order. */
+    private static final LongMap<UdpEntry> SOCKETS = new LongMap<>();
     private static long nextId = 1;
     private static boolean installed;
 
@@ -65,12 +65,12 @@ public final class UdpTables {
         e.bound = bound;
         SOCKETS.put(id, e);
         NetReactor.instance().submit(h::start);
-        return Rt.tuple2(id, Rt.tuple2(Rt.fromJavaString(bound.text()), bound.port()));
+        return Shapes.tuple2JO(id, Shapes.tuple2OJ(Rt.fromJavaString(bound.text()), bound.port()));
     }
 
     /** The DgramT {@code ( data, ( fromAddress, fromPort ) )}. */
     static Object buildDgramT(SocketEvent ev) {
-        return Rt.tuple2(ElmBytes.wrap(ev.data), Rt.tuple2(Rt.fromJavaString(ev.remote.text()), ev.remote.port()));
+        return Rt.tuple2(ElmBytes.wrap(ev.data), Shapes.tuple2OJ(Rt.fromJavaString(ev.remote.text()), ev.remote.port()));
     }
 
     private static void serveHeld(long id) {
@@ -99,14 +99,16 @@ public final class UdpTables {
     }
 
     private static void serveAllHeld() {
-        List<Long> ids = new ArrayList<>();
-        for (Map.Entry<Long, UdpEntry> kv : new TreeMap<>(SOCKETS).entrySet()) {
-            if (!kv.getValue().held.isEmpty()) {
-                ids.add(kv.getKey());
+        long[] ids = SOCKETS.keys();
+        Arrays.sort(ids);
+        int n = 0;
+        for (long id : ids) {
+            if (!SOCKETS.get(id).held.isEmpty()) {
+                ids[n++] = id;
             }
         }
-        for (long id : ids) {
-            serveHeld(id);
+        for (int i = 0; i < n; i++) {
+            serveHeld(ids[i]);
         }
     }
 
@@ -134,7 +136,7 @@ public final class UdpTables {
             entry.subHold.release();
         }
         boolean resumed = false;
-        for (long token : entry.parkedReceives) {
+        for (long token : entry.parkedReceives.toArray()) {
             resumed |= SocketTables.resumeFail(token, "ECANCELED", "receive ECANCELED");
         }
         return resumed;
@@ -184,7 +186,7 @@ public final class UdpTables {
             return;
         }
         e.closed = true;
-        List<Long> parked = new ArrayList<>(e.parkedReceives);
+        long[] parked = e.parkedReceives.toArray();
         e.parkedReceives.clear();
         e.held.clear();
         UdpHandler h = e.handler;
@@ -199,9 +201,11 @@ public final class UdpTables {
     /** Brings every socket in line with the {@code onMessage} subscriptions ({@code udpTablesSyncSubscriptions}). */
     public static void syncSubscriptions() {
         boolean heldWaiting = false;
-        for (Map.Entry<Long, UdpEntry> kv : SOCKETS.entrySet()) {
-            UdpEntry e = kv.getValue();
-            boolean on = SocketManager.udpHasSubscribers(kv.getKey());
+        // Insertion order (ascending id), the order the HashMap it was walked small ids in; each step touches
+        // its own socket only.
+        for (long id : SOCKETS.keys()) {
+            UdpEntry e = SOCKETS.get(id);
+            boolean on = SocketManager.udpHasSubscribers(id);
             boolean wantHold = !e.closed && e.handler != null && on;
             if (wantHold && e.subHold == null) {
                 e.subHold = EventLoop.acquireHold(EventLoop.HoldKind.SUBSCRIPTION, "Udp.onMessage");

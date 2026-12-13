@@ -5,6 +5,7 @@ import eco.runtime.Custom;
 import eco.runtime.DebugOutput;
 import eco.runtime.EcoMain;
 import eco.runtime.Empty;
+import eco.runtime.JsArrays;
 import eco.runtime.Shapes;
 
 /**
@@ -24,7 +25,7 @@ public final class SeqDictTrie {
 
     /** {@code Eco_Kernel_SeqDictTrie_remap flat probe root}. */
     public static Object remap(Object flat, Object probe, Object root) {
-        return node((Object[]) flat, (Custom) root);
+        return node(JsArrays.objects(flat), (Custom) root);
     }
 
     private static Object node(Object[] flat, Custom n) {
@@ -38,9 +39,9 @@ public final class SeqDictTrie {
             for (int i = entries.size() - 1; i >= 0; i--) {
                 list = Shapes.cons(entries.get(i), list);
             }
-            return Shapes.custom(n.tag(), n.get(0), list);
+            return Shapes.customOfSlotAnd(n.tag(), n, 0, list);
         }
-        Object[] slots = (Object[]) n.get(1);
+        Object[] slots = JsArrays.objects(n.get(1));
         Object[] out = new Object[slots.length];
         for (int i = 0; i < slots.length; i++) {
             Custom w = (Custom) slots[i];
@@ -57,7 +58,7 @@ public final class SeqDictTrie {
                     ? Shapes.custom(1, node(flat, (Custom) target))
                     : Shapes.custom(0, newEntry(flat, (Custom) target));
         }
-        return Shapes.custom(n.tag(), n.get(0), out);
+        return Shapes.customOfSlotAnd(n.tag(), n, 0, JsArrays.ofObjects(out));
     }
 
     private static Object newEntry(Object[] flat, Custom e) {

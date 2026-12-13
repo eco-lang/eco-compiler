@@ -1,6 +1,7 @@
 package eco.kernel.io.fs;
 
 import eco.kernel.platform.EventLoop;
+import eco.runtime.LongMap;
 import java.io.IOException;
 import java.nio.file.FileVisitOption;
 import java.nio.file.Files;
@@ -54,7 +55,8 @@ public final class WatchService {
     }
 
     private static final Object LOCK = new Object();
-    private static final Map<Long, PollWatch> watches = new TreeMap<>();
+    /** By id; ids are fresh and increasing, so insertion order is the ascending order of the TreeMap it was. */
+    private static final LongMap<PollWatch> watches = new LongMap<>();
     private static final ArrayDeque<Event> queue = new ArrayDeque<>();
     private static long nextId = 1;
     private static Thread pollThread;
@@ -154,6 +156,8 @@ public final class WatchService {
         }
     }
 
+    private record Todo(long id, String root, boolean recursive) {}
+
     private static void pollLoop() {
         for (;;) {
             try {
@@ -161,17 +165,17 @@ public final class WatchService {
             } catch (InterruptedException e) {
                 return;
             }
-            List<Object[]> todo = new ArrayList<>();
+            List<Todo> todo = new ArrayList<>();
             synchronized (LOCK) {
-                for (Map.Entry<Long, PollWatch> e : watches.entrySet()) {
-                    if (!e.getValue().gone) {
-                        todo.add(new Object[] {e.getKey(), e.getValue().root, e.getValue().recursive});
+                watches.forEach((wid, pw) -> {
+                    if (!pw.gone) {
+                        todo.add(new Todo(wid, pw.root, pw.recursive));
                     }
-                }
+                });
             }
-            for (Object[] w : todo) {
-                long id = (Long) w[0];
-                Map<String, Sig> now = snapshot((String) w[1], (Boolean) w[2]);
+            for (Todo w : todo) {
+                long id = w.id();
+                Map<String, Sig> now = snapshot(w.root(), w.recursive());
                 List<Event> evs = new ArrayList<>();
                 synchronized (LOCK) {
                     PollWatch pw = watches.get(id);

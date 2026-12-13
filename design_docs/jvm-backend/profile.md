@@ -101,9 +101,11 @@ turning it on adds exactly the template ops above, `eco.list.unwrap_yield`, `eco
 closure's capture, read before a template that calls its `callee` directly) and the `eco.list_chunks`
 attribute on `@main`; no chunk-node op (`eco.list.node_kind/cons_head/cons_tail/chunk/make_chunk`), span
 cursor or value-word op, and no kernel symbol beyond G1's. The JVM keeps lists as plain `Cons`/`Empty`
-and ignores `eco.list_chunks`; each template is one call of `eco.runtime.ListOps` (inline code for
-`filter_map`), reproducing the native expansion's callback order, short-circuits and sharing
-(Passes/EcoSpanTemplate.cpp), including `sortWith`'s comparator calls.
+and ignores `eco.list_chunks`. A template that names its `callee` is expanded inline with a direct, typed
+call of it and a typed `eco.runtime.ListBuilder` (phase 3, JVM_LIST_002); `sort_with`, and every template
+without a usable callee, is one call of `eco.runtime.ListOps` (`filter_map` is always inline code). Both
+paths reproduce the native expansion's callback order, short-circuits and sharing
+(Passes/EcoSpanTemplate.cpp), including `sortWith`'s comparator calls (JVM_LIST_001).
 
 ## 3. What remains under the profile (961 G1 programs)
 

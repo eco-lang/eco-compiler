@@ -1,9 +1,11 @@
 package eco.kernel.elm.http;
 
+import eco.kernel.platform.KSlot;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Manager;
 import eco.kernel.platform.Router;
 import eco.kernel.platform.Task;
+import eco.kernel.platform.TaskManager;
 import eco.runtime.Closure;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
@@ -32,10 +34,33 @@ public final class HttpManager implements Manager {
 
     /** {@code makeSuccessHandler}: sends the request's result to the app and succeeds with (). */
     private static Object successHandler(Router router) {
-        return Closure.ofFn1(value -> {
-            router.sendToApp(value);
-            return Task.succeed(Empty.INSTANCE);
-        });
+        // The result reaches the app in its own kind (PLAT_MSG_001): the entries of each kind are overridden.
+        return new Closure.Of1() {
+            @Override
+            public Object call1(Object value) {
+                return send(new KSlot().set(value));
+            }
+
+            @Override
+            public Object call_J_O(long value) {
+                return send(new KSlot().setJ(value));
+            }
+
+            @Override
+            public Object call_D_O(double value) {
+                return send(new KSlot().setD(value));
+            }
+
+            @Override
+            public Object call_C_O(int value) {
+                return send(new KSlot().setC(value));
+            }
+
+            private Object send(KSlot msg) {
+                router.sendToApp(msg);
+                return Task.succeed(Empty.INSTANCE);
+            }
+        };
     }
 
     /**
@@ -75,7 +100,7 @@ public final class HttpManager implements Manager {
             List<Object> subs = HttpKernel.elements(state);
             for (int i = subs.size() - 1; i >= 0; i--) {
                 if (subs.get(i) instanceof Custom sub && Rt.str(sub.get(0)).equals(want)) {
-                    router.sendToApp(Closure.apply1(sub.get(1), sm.get(1)));
+                    router.sendToApp(new KSlot().set(sm.get(1)).mapBy(sub.get(1)));
                 }
             }
         }
@@ -107,7 +132,7 @@ public final class HttpManager implements Manager {
         if (!(cmd instanceof Task t)) {
             return cmd;
         }
-        return Task.andThen(Closure.ofFn1(v -> Task.succeed(Closure.apply1(tagger, v))), t);
+        return Task.andThen(TaskManager.succeedWith(tagger), t);
     }
 
     @Override
@@ -122,6 +147,6 @@ public final class HttpManager implements Manager {
             return sub;
         }
         Object toMsg = c.get(1);
-        return Shapes.custom(0, c.get(0), Closure.ofFn1(v -> Closure.apply1(tagger, Closure.apply1(toMsg, v))));
+        return Shapes.custom(0, c.get(0), KSlot.compose(tagger, toMsg));
     }
 }

@@ -4,6 +4,7 @@
 #   jvm-jdk        fetch the pinned JDK (cmake/EcoJdk.cmake)
 #   jvm-runtime    runtime/src + kernel/src -> build/jvm/classes -> build/jvm/eco-runtime.jar
 #   jvm-selftest   test/ against that jar -> build/jvm/test-classes, then run every self-test
+#   jvm-box-census tools/boxcensus -> build/jvm/eco-box-census.jar (the box census agent)
 #
 # Nothing here is in ALL: only building one of these targets compiles Java (or fetches the JDK).
 # Added from the root CMakeLists.txt under ECO_JVM_BACKEND.
@@ -58,16 +59,43 @@ if(_runtime_srcs)
 else()
     set(_runtime_javac)
 endif()
+# The kernel twin table (design_docs/jvm-backend/kernel-twins.md §3) travels inside the jar as the
+# resource META-INF/eco/kernel-twins.tsv: generated from the compiled kernels (a first jar of the
+# classes, read by jvm/kernel/tools/KernelTwins.java), then the jar is made again with it, so every
+# host that bundles or runs this runtime (eco-jvmc --bundle-runtime, the E2E runner) lowers with the
+# twins this runtime has. A copy goes to build/jvm/kernel-twins.tsv. Entry timestamps are fixed
+# (--date), so the same classes give the same jar.
+set(_twins_tool "${CMAKE_CURRENT_SOURCE_DIR}/kernel/tools/KernelTwins.java")
+set(_twins_tsv "${_out}/kernel-twins.tsv")
+set(_jar_date --date=1980-01-01T00:00:02Z)
+if(EXISTS "${_twins_tool}" AND _runtime_srcs)
+    set(_runtime_twins
+        COMMAND "${ECO_JAR}" --create --no-compress ${_jar_date} --file "${_out}/eco-runtime-classes.jar"
+            -C "${_out}/classes" .
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_out}/classes/META-INF/eco"
+        COMMAND "${ECO_JAVA}" "${_twins_tool}" "${_out}/eco-runtime-classes.jar"
+            "${_out}/classes/META-INF/eco/kernel-twins.tsv"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_out}/classes/META-INF/eco/kernel-twins.tsv" "${_twins_tsv}"
+        COMMAND "${CMAKE_COMMAND}" -E rm -f "${_out}/eco-runtime-classes.jar")
+    set(_runtime_twins_deps "${_twins_tool}")
+else()
+    set(_runtime_twins COMMAND "${CMAKE_COMMAND}" -E rm -f "${_twins_tsv}")
+    set(_runtime_twins_deps)
+endif()
 add_custom_command(
     OUTPUT "${ECO_JVM_RUNTIME_JAR}"
+    BYPRODUCTS "${_twins_tsv}"
     COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_out}/classes"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_out}/classes"
     ${_runtime_javac}
-    COMMAND "${ECO_JAR}" --create --no-compress --file "${ECO_JVM_RUNTIME_JAR}" -C "${_out}/classes" .
-    DEPENDS ${_runtime_srcs} "${_out}/eco-runtime.sources" ${ECO_JDK_DEPENDS}
+    ${_runtime_twins}
+    COMMAND "${ECO_JAR}" --create --no-compress ${_jar_date} --file "${ECO_JVM_RUNTIME_JAR}" -C "${_out}/classes" .
+    DEPENDS ${_runtime_srcs} "${_out}/eco-runtime.sources" ${_runtime_twins_deps} ${ECO_JDK_DEPENDS}
     COMMENT "Building eco-runtime.jar (${CMAKE_CURRENT_SOURCE_DIR}/runtime/src, kernel/src)"
     VERBATIM)
 add_custom_target(jvm-runtime DEPENDS "${ECO_JVM_RUNTIME_JAR}")
+# The table alone (build/jvm/kernel-twins.tsv), for tools that want the file: made with the jar.
+add_custom_target(jvm-kernel-twins DEPENDS "${ECO_JVM_RUNTIME_JAR}")
 add_dependencies(jvm-runtime jvm-jdk)
 
 # --- jvm-selftest -----------------------------------------------------------------------------
@@ -118,6 +146,28 @@ add_custom_target(jvm-selftest
     USES_TERMINAL
     VERBATIM)
 add_dependencies(jvm-selftest jvm-runtime jvm-jdk)
+
+# --- jvm-box-census ---------------------------------------------------------------------------
+# The box census agent (plans/jvm-phase4-01-box-census.md, tools/boxcensus/README.md): a Java agent
+# that counts every primitive box an eco program makes, by site. Standalone: it names no runtime class
+# at compile time, so it does not depend on jvm-runtime.
+file(GLOB_RECURSE _census_srcs CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/boxcensus/src/*.java")
+list(SORT _census_srcs)
+_eco_jvm_argfile("${_out}/box-census.sources" ${_census_srcs})
+file(CONFIGURE OUTPUT "${_out}/box-census.manifest"
+    CONTENT "Premain-Class: eco.tools.boxcensus.BoxCensus\n" @ONLY)
+add_custom_command(
+    OUTPUT "${_out}/eco-box-census.jar"
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_out}/box-census-classes"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_out}/box-census-classes"
+    COMMAND "${ECO_JAVAC}" ${_javac_flags} -d "${_out}/box-census-classes" "@${_out}/box-census.sources"
+    COMMAND "${ECO_JAR}" --create --file "${_out}/eco-box-census.jar" --manifest "${_out}/box-census.manifest"
+        -C "${_out}/box-census-classes" .
+    DEPENDS ${_census_srcs} "${_out}/box-census.sources" "${_out}/box-census.manifest" ${ECO_JDK_DEPENDS}
+    COMMENT "Building eco-box-census.jar (${CMAKE_CURRENT_SOURCE_DIR}/tools/boxcensus)"
+    VERBATIM)
+add_custom_target(jvm-box-census DEPENDS "${_out}/eco-box-census.jar")
+add_dependencies(jvm-box-census jvm-jdk)
 
 # The compiler self-build on the JVM (plans/jvm-phase2-09-bootstrap.md): jvm-bootstrap and its steps.
 add_subdirectory(bootstrap)

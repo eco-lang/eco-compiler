@@ -1,0 +1,20 @@
+== corpus: 1859 files
+papCreate: 44272 distinct targets: 31764 distinct (nrem,sig): 111
+create_by_target {'global': 22531, 'cap': 12960, 'lambda0': 8088, 'kernel': 693}
+create_by_ncap {0: 31312, 1: 10038, 2: 2160, 3: 332, 5: 220, 4: 184, 6: 12, 9: 7, 7: 5, 8: 2}
+create_by_nrem {1: 29567, 2: 9220, 3: 5048, 4: 328, 5: 61, 7: 26, 9: 15, 8: 4, 6: 3}
+create_group {'siblings': 23, 'ops': 11}
+create_selfcap {'self_capture_indices': 495}
+extend_form {'stamped-sat': 46667, 'typed-partial': 5968, 'generic-segmentation_unknown': 3323, 'typed-sat': 1574, 'typed-partial-flat': 699, 'generic-generic_apply': 29}
+template {('eco.list.foldl', 'callee'): 7680, ('eco.list.foldr', 'callee'): 4284, ('eco.list.map', 'callee'): 2530, ('eco.list.filter', 'callee'): 531, ('eco.list.indexed_map', 'callee'): 355, ('eco.list.all', 'callee'): 159, ('eco.list.map', 'no-callee'): 143, ('eco.list.filter_map', 'callee'): 130, ('eco.list.any', 'callee'): 113, ('eco.list.foldl', 'no-callee'): 60, ('eco.list.map2', 'callee'): 59, ('eco.list.any', 'no-callee'): 45, ('eco.list.sort_with', 'callee'): 42, ('eco.list.foldr', 'no-callee'): 32, ('eco.list.filter', 'no-callee'): 12, ('eco.list.filter_map', 'no-callee'): 12, ('eco.list.map3', 'callee'): 8, ('eco.list.map2', 'no-callee'): 6, ('eco.list.indexed_map', 'no-callee'): 5, ('eco.list.map3', 'no-callee'): 4, ('eco.list.map5', 'callee'): 4, ('eco.list.map4', 'callee'): 3, ('eco.list.map5', 'no-callee'): 1, ('eco.list.map4', 'no-callee'): 1, ('eco.list.all', 'no-callee'): 1}
+extend distinct (args_result) sigs by nargs: {1: (14, 13985), 2: (14, 43579), 3: (17, 484), 4: (11, 154), 5: (3, 5), 6: (3, 25), 7: (3, 7), 8: (2, 3), 9: (13, 18)}
+by-arity table:
+  nrem 1 sigs 15 targets 22756 sites 29567
+  nrem 2 sigs 28 targets 6606 sites 9220
+  nrem 3 sigs 29 targets 2059 sites 5048
+  nrem 4 sigs 13 targets 262 sites 328
+  nrem 5 sigs 5 targets 36 sites 61
+  nrem 6 sigs 3 targets 3 sites 3
+  nrem 7 sigs 3 targets 26 sites 26
+  nrem 8 sigs 3 targets 4 sites 4
+  nrem 9 sigs 12 targets 15 sites 15

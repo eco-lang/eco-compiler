@@ -36,8 +36,7 @@ public final class Regex {
 
     /** {@code regexValue} (RegexExports.cpp:143-152). */
     private static Object regexValue(long id, boolean caseInsensitive, boolean multiline) {
-        return Shapes.custom(CTOR_REGEX, new Object[] {
-            Long.valueOf(id), Long.valueOf(caseInsensitive ? 1 : 0), Long.valueOf(multiline ? 1 : 0)});
+        return Shapes.customJJJ(CTOR_REGEX, id, caseInsensitive ? 1 : 0, multiline ? 1 : 0);
     }
 
     /**
@@ -132,7 +131,7 @@ public final class Regex {
         }
         int at = it.position();
         Object match = Str.out(subject.substring(at, at + it.length()));
-        return Shapes.record(Long.valueOf(at), Long.valueOf(number), match, submatches);
+        return Shapes.recordJJOO(at, number, match, submatches);
     }
 
     /** The Elm list of {@code items}, in order. */
@@ -201,7 +200,7 @@ public final class Regex {
                 int matchLen = it.length();
                 result.append(subject, lastEnd, matchStart);
                 Object matchRecord = createMatch(subject, it, matchNum + 1);
-                Object replacement = Closure.apply1(closure, matchRecord);
+                Object replacement = ((Closure) closure).call1(matchRecord);
                 result.append(Rt.str(replacement));
                 lastEnd = matchStart + matchLen;
                 ++matchNum;

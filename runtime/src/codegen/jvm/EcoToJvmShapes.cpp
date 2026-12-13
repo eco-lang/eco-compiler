@@ -155,7 +155,8 @@ SsaKind kindOfLetter(char l) {
 }
 
 std::string shapeClass(bool record, const std::string &letters) {
-    return std::string("eco/program/shapes/") + (record ? "Record" : "Custom") + rle(letters);
+    const char *pkg = letters.size() <= SmallFixedSlots ? "eco/runtime/shape/" : "eco/program/shapes/";
+    return std::string(pkg) + (record ? "Record" : "Custom") + rle(letters);
 }
 
 std::string layoutKey(bool record, const std::string &letters) { return (record ? "R:" : "C:") + letters; }
@@ -190,10 +191,69 @@ std::string layoutLetters(mlir::Operation *op) {
 std::vector<std::string> collectLayoutKeys(mlir::ModuleOp module) {
     std::set<std::string> keys;
     auto add = [&](bool record, const std::string &letters) {
-        if (!letters.empty() && letters.size() <= MaxTypedArity) {
+        if (letters.size() > SmallFixedSlots && letters.size() <= MaxTypedArity) {
             keys.insert(layoutKey(record, letters));
         }
     };
+    // The layouts the module's eco.type_table names (type-table-format.md): a kernel that builds values
+    // from the table (flags, ports: a Dict's RBNode of an Int value is C:OOJOO) finds their classes even
+    // when no code of the program constructs or projects them. A field's letter is its type's: the
+    // Primitive Int, Float or Char J, D, C; anything else O (Bool included), as the kernels decode them.
+    for (mlir::Operation &top : module.getBody()->getOperations()) {
+        if (top.getName().getStringRef() != "eco.type_table") {
+            continue;
+        }
+        auto rows = [&](llvm::StringRef name) {
+            std::vector<std::vector<int64_t>> out;
+            if (auto arr = top.getAttrOfType<mlir::ArrayAttr>(name)) {
+                for (mlir::Attribute row : arr) {
+                    std::vector<int64_t> r;
+                    if (auto inner = llvm::dyn_cast<mlir::ArrayAttr>(row)) {
+                        for (mlir::Attribute e : inner) {
+                            auto i = llvm::dyn_cast<mlir::IntegerAttr>(e);
+                            r.push_back(i ? i.getInt() : 0);
+                        }
+                    }
+                    out.push_back(std::move(r));
+                }
+            }
+            return out;
+        };
+        std::vector<std::vector<int64_t>> types = rows("types"), fields = rows("fields"), ctors = rows("ctors");
+        auto at = [](const std::vector<int64_t> &r, size_t i) { return i < r.size() ? r[i] : 0; };
+        auto letterOfType = [&](int64_t id) {
+            if (id < 0 || static_cast<size_t>(id) >= types.size()) {
+                return 'O';
+            }
+            const std::vector<int64_t> &t = types[id];
+            if (t.size() < 3) {
+                return 'J'; // Read as Primitive Int (type-table-format.md).
+            }
+            if (t[1] != 0) {
+                return 'O';
+            }
+            return t[2] == 0 ? 'J' : t[2] == 1 ? 'D' : t[2] == 2 ? 'C' : 'O';
+        };
+        auto fieldLetters = [&](int64_t first, int64_t count) {
+            std::string l;
+            for (int64_t f = first; f < first + count; ++f) {
+                l += (f >= 0 && static_cast<size_t>(f) < fields.size()) ? letterOfType(at(fields[f], 1)) : 'O';
+            }
+            return l;
+        };
+        for (const std::vector<int64_t> &t : types) {
+            int64_t kind = at(t, 1);
+            if (kind == 3) {
+                add(true, fieldLetters(at(t, 2), at(t, 3)));
+            } else if (kind == 4 || kind == 7 || kind == 9) {
+                for (int64_t c = at(t, 2); c < at(t, 2) + at(t, 3); ++c) {
+                    if (c >= 0 && static_cast<size_t>(c) < ctors.size()) {
+                        add(false, fieldLetters(at(ctors[c], 2), at(ctors[c], 3)));
+                    }
+                }
+            }
+        }
+    }
     module.walk([&](mlir::Operation *op) {
         llvm::StringRef n = op->getName().getStringRef();
         if (n == "eco.construct.record") {

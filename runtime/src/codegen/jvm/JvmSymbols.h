@@ -21,13 +21,8 @@
 //   * Any other eco.global (hand-written fixtures) is a public static Object
 //     field of the class <pkg>G, null at start as natively every global is 0
 //     (EcoToLLVMGlobals.cpp); an `initializer` is ignored, as natively.
-//   * A closure target (named by eco.papCreate / eco.papCreateGroup) gets a
-//     generic entry `<method>~entry` of type (Object[]) -> Object (D5); for a
-//     kernel target the entry lives in the class <pkg>K. As natively
-//     (eco_intern_closure0, HEAP_033), a closure with no captures, no
-//     self-captures and an arity of at most 20 is one shared object per
-//     target, made on first use by `<entry>~clo()`: closure identity is
-//     observable through eco.value.eq's identity fast path.
+//   * A closure target (named by eco.papCreate / eco.papCreateGroup) must be a
+//     function of the map; its closure classes are EcoToJvmClosures.h's.
 //
 // Method names are the MLIR symbols with `~` and the characters JVMS 4.2.2
 // forbids (. ; [ / < >) escaped as `~XX` (two upper-case hex digits), which is
@@ -66,12 +61,6 @@ struct FuncSym {
     bool wide = false;              // Parameters passed as one Object[] (over 255 slots).
     bool caf = false;               // eco.caf_memo thunk.
     std::string caf_field;          // CAF: the static field (in `owner`) caching its value.
-    bool needs_entry = false;       // Closure target: has a generic entry.
-    std::string entry_owner;        // Class of the generic entry.
-    std::string entry_method;       // Name of the generic entry, descriptor rt::EntryDesc.
-    bool intern = false;            // Has a shared closure with no captures (HEAP_033).
-    std::string intern_method;      // `()Object` method returning it, in entry_owner.
-    std::string intern_field;       // Static field caching it, in entry_owner.
     mlir::func::FuncOp op;          // The function.
     size_t size_estimate = 0;       // Ops in the body (defined functions), for partitioning.
 };
@@ -88,8 +77,6 @@ struct SymbolMap {
     std::map<std::string, std::string> globals;       // Non-CAF eco.global -> static field in globals_class.
     std::vector<std::string> global_order;            // Their symbols, in module order.
     std::string globals_class;                        // Class holding them (<pkg>G).
-    std::vector<std::string> kernel_entries;          // Kernel symbols needing a generic entry.
-    std::string kernel_entry_class;                   // Class holding kernel entries.
 
     // The entry for `name`, or nullptr.
     const FuncSym *lookup(llvm::StringRef name) const;
@@ -130,7 +117,7 @@ bool isJavaReservedWord(llvm::StringRef name);
 std::string bindKernel(llvm::StringRef symbol, std::string &owner, std::string &method);
 
 // Builds the map: binds kernels, partitions the defined functions, marks CAF thunks and
-// closure targets. Appends one message per problem to `errors` (an unavailable kernel, an
+// checks closure targets. Appends one message per problem to `errors` (an unavailable kernel, an
 // unsupported signature, a CAF slot without its thunk, ...).
 void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolMap &map,
                     std::vector<std::string> &errors);

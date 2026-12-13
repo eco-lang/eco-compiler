@@ -12,6 +12,7 @@ import eco.kernel.platform.Task;
 import eco.kernel.platform.Tasks;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
+import eco.runtime.Shapes;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.util.concurrent.Callable;
@@ -59,7 +60,7 @@ public final class FileSystem {
             case UNIT:
                 return Task.succeed(Empty.INSTANCE);
             case INT:
-                return Task.succeed(r.n);
+                return Task.succeedJ(r.n);
             case STR:
                 return Task.succeed(Rt.fromJavaString(r.str));
             case BYTES:
@@ -67,14 +68,14 @@ public final class FileSystem {
             case INTS: {
                 Object list = Empty.INSTANCE;
                 for (int i = r.ints.length - 1; i >= 0; i--) {
-                    list = Rt.cons(r.ints[i], list);
+                    list = Shapes.cons(r.ints[i], list);
                 }
                 return Task.succeed(list);
             }
             case DIR: {
                 Object list = Empty.INSTANCE;
                 for (int i = r.names.size() - 1; i >= 0; i--) {
-                    list = Rt.cons(Rt.tuple2(Rt.fromJavaString(r.names.get(i)), r.entities[i]), list);
+                    list = Rt.cons(Shapes.tuple2OJ(Rt.fromJavaString(r.names.get(i)), r.entities[i]), list);
                 }
                 return Task.succeed(list);
             }
@@ -84,7 +85,7 @@ public final class FileSystem {
                     long id = r.kind == FsRes.Kind.READ_STREAM
                             ? Streams.createFileSource(r.channel, r.readLimit)
                             : Streams.createFileSink(r.channel, r.truncateOnClose, r.syncOnClose);
-                    return Task.succeed(id);
+                    return Task.succeedJ(id);
                 } catch (RuntimeException e) {
                     try {
                         r.channel.close();

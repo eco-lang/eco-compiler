@@ -412,6 +412,24 @@ public final class Rt {
     }
 
     /**
+     * {@link #dbg2} of a raw Int value (phase 4, D1): {@code Debug.log label n} with no box; the same
+     * output. The lowering calls it when the value operand is an {@code i64}.
+     */
+    public static void dbg2J(long value, long valueTypeId, Object label, long labelTypeId) {
+        DebugOutput.write(Printer.dbgTextRaw(label, labelTypeId, 1, value, 0.0, 0, valueTypeId));
+    }
+
+    /** {@link #dbg2} of a raw Float value (an {@code f64} operand). */
+    public static void dbg2D(double value, long valueTypeId, Object label, long labelTypeId) {
+        DebugOutput.write(Printer.dbgTextRaw(label, labelTypeId, 2, 0L, value, 0, valueTypeId));
+    }
+
+    /** {@link #dbg2} of a raw Char value (an {@code i32} operand, a code point). */
+    public static void dbg2C(int value, long valueTypeId, Object label, long labelTypeId) {
+        DebugOutput.write(Printer.dbgTextRaw(label, labelTypeId, 3, 0L, 0.0, value, valueTypeId));
+    }
+
+    /**
      * Untyped {@code eco.dbg} of one operand (no {@code arg_type_ids}; hand-written fixtures): one line
      * {@code "[eco.dbg] " + text}, as {@code eco_dbg_print} prints a value through the untyped printer
      * and {@code eco_dbg_print_int / _float / _char} print a raw Int, Float or Char

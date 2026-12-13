@@ -11,6 +11,8 @@ import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.Empty;
+import eco.runtime.LongMap;
+import eco.runtime.LongSet;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Rt;
@@ -18,10 +20,8 @@ import eco.runtime.Shapes;
 import eco.runtime.Tuple2;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -98,16 +98,16 @@ public final class HttpKernel {
     /** A request's continuation bundle (BUNDLE_CTOR): parked under a hold while in flight. */
     private record Bundle(Resume resume, Object resultToTask, Object toBody, Object toValue, String type) {}
 
-    private static final Map<Long, TrackedReq> tracked = new HashMap<>();
-    private static final Map<String, Long> trackerToken = new HashMap<>();
-    private static final Map<Long, HttpService.RequestControl> controls = new HashMap<>();
+    private static final LongMap<TrackedReq> tracked = new LongMap<>();
+    private static final eco.kernel.io.StringLongMap trackerToken = new eco.kernel.io.StringLongMap();
+    private static final LongMap<HttpService.RequestControl> controls = new LongMap<>();
     private static long nextTicket = 1;
-    private static final Map<String, Long> unboundTicket = new HashMap<>();
-    private static final Set<Long> cancelledTickets = new HashSet<>();
-    private static final Set<Long> supersededTickets = new HashSet<>();
+    private static final eco.kernel.io.StringLongMap unboundTicket = new eco.kernel.io.StringLongMap();
+    private static final LongSet cancelledTickets = new LongSet();
+    private static final LongSet supersededTickets = new LongSet();
     /** {@code Scheduler::parkResume}'s parked bundles and their holds, by token. */
-    private static final Map<Long, Bundle> pending = new HashMap<>();
-    private static final Map<Long, EventLoop.Hold> holds = new HashMap<>();
+    private static final LongMap<Bundle> pending = new LongMap<>();
+    private static final LongMap<EventLoop.Hold> holds = new LongMap<>();
     private static long nextToken = 1;
     private static boolean sourceRegistered;
 
@@ -183,8 +183,7 @@ public final class HttpKernel {
         if (tr == null) {
             return false;
         }
-        Long named = trackerToken.get(tr.tracker);
-        if (named != null && named == token) {
+        if (trackerToken.containsKey(tr.tracker) && trackerToken.get(tr.tracker, 0L) == token) {
             trackerToken.remove(tr.tracker);
         }
         return tr.cancelled;
@@ -254,7 +253,7 @@ public final class HttpKernel {
         Object headers = buildHeadersDict(r.headers);
         Object statusText = elmText(r.statusText.isEmpty() ? reasonPhrase(r.status) : r.statusText);
         Object url = elmText(r.finalUrl);
-        return Shapes.record(r.status, headers, statusText, url);
+        return Shapes.recordJOOO(r.status, headers, statusText, url);
     }
 
     /** {@code buildResponse} (HttpExports.cpp:330-361). */
@@ -277,10 +276,10 @@ public final class HttpKernel {
     /** {@code buildProgress} (HttpExports.cpp:430-458). */
     static Object buildProgress(boolean isUpload, long now, long total) {
         if (isUpload) {
-            return Shapes.custom(PROGRESS_SENDING, Shapes.record(now, total));
+            return Shapes.custom(PROGRESS_SENDING, new Object[] {Shapes.recordJJ(now, total)});
         }
-        Object size = total > 0 ? Shapes.custom(0, new Object[] {total}) : Empty.INSTANCE;
-        return Shapes.custom(PROGRESS_RECEIVING, Shapes.record(now, size));
+        Object size = total > 0 ? Shapes.customJ(0, total) : Empty.INSTANCE;
+        return Shapes.custom(PROGRESS_RECEIVING, new Object[] {Shapes.recordJO(now, size)});
     }
 
     // --- drain (HttpExports.cpp:460-560) -----------------------------------------------------------
@@ -318,10 +317,10 @@ public final class HttpKernel {
                 continue;
             }
             Object rawBody = b.type().equals("arraybuffer") ? ElmBytes.wrap(r.body) : Rt.fromJavaString(ByteText.decode(r.body));
-            Object body = Closure.apply1(b.toBody(), rawBody);
+            Object body = ((Closure) b.toBody()).call1(rawBody);
             Object response = buildResponse(r, body);
-            Object value = Closure.apply1(b.toValue(), response);
-            Object resultTask = Closure.apply1(b.resultToTask(), value);
+            Object value = ((Closure) b.toValue()).call1(response);
+            Object resultTask = ((Closure) b.resultToTask()).call1(value);
             b.resume().resume((Task) resultTask);
             releaseHold(r.token);
         }
@@ -438,7 +437,7 @@ public final class HttpKernel {
         if (ticket != 0) {
             boolean cancelled = cancelledTickets.remove(ticket);
             claimTracker = !supersededTickets.remove(ticket);
-            unboundTicket.values().remove(ticket);
+            unboundTicket.removeValue(ticket);
             if (cancelled) {
                 return null;
             }
@@ -473,9 +472,8 @@ public final class HttpKernel {
         long ticket = 0;
         if (tracker != null) {
             ticket = nextTicket++;
-            Long old = unboundTicket.put(tracker, ticket);
-            if (old != null) {
-                supersededTickets.add(old);
+            if (unboundTicket.put(tracker, ticket)) {
+                supersededTickets.add(unboundTicket.lastOld);
             }
         }
         return makeTask(router, resultToTask, request, ticket);
@@ -486,16 +484,15 @@ public final class HttpKernel {
      * string), if still in flight.
      */
     static void cancelTracker(String tracker) {
-        Long ticket = unboundTicket.remove(tracker);
-        if (ticket != null) {
-            cancelledTickets.add(ticket);
+        if (unboundTicket.remove(tracker)) {
+            cancelledTickets.add(unboundTicket.lastOld);
             trackerToken.remove(tracker);
             return;
         }
-        Long token = trackerToken.get(tracker);
-        if (token == null) {
+        if (!trackerToken.containsKey(tracker)) {
             return;
         }
+        long token = trackerToken.get(tracker, 0L);
         TrackedReq tr = tracked.get(token);
         if (tr == null) {
             return;
@@ -526,7 +523,7 @@ public final class HttpKernel {
             return expectValue;
         }
         Object oldTv = e.get(2);
-        Object composed = Closure.ofFn1(v -> Closure.apply1(f, Closure.apply1(oldTv, v)));
+        Object composed = Closure.compose(f, oldTv);
         return Shapes.custom(EXPECT_CTOR, e.get(0), e.get(1), composed);
     }
 

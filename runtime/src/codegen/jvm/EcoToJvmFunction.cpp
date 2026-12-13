@@ -25,8 +25,9 @@
 
 namespace eco::jvm {
 
-FunctionConverter::FunctionConverter(const SymbolMap &syms, ClassBuilder &cw, const FuncSym &fn)
-    : syms(syms), cw(cw), fn(fn), cb_owner(cw.method(Acc::Public | Acc::Static, fn.method, fn.desc)), cb(*cb_owner) {}
+FunctionConverter::FunctionConverter(const SymbolMap &syms, const closures::ClosurePlan &plan, ClassBuilder &cw,
+                                     const FuncSym &fn)
+    : syms(syms), plan(plan), cw(cw), fn(fn), cb_owner(cw.method(Acc::Public | Acc::Static, fn.method, fn.desc)), cb(*cb_owner) {}
 
 // ========== Values ==========
 
@@ -328,9 +329,16 @@ std::string FunctionConverter::run() {
         }
     }
     // A projection used once in its block may be evaluated at that use (jvm.sink).
+    // (Not when that use is a closure creation or partial application that is not emitted: the
+    // value is then read where the closure would have been applied.)
     f->walk([&](mlir::Operation *op) {
         if (isProjection(op) && op->getNumResults() == 1 && op->getResult(0).hasOneUse() &&
             op->getResult(0).user_begin()->getBlock() == op->getBlock()) {
+            mlir::Operation *u = *op->getResult(0).user_begin();
+            llvm::StringRef un = u->getName().getStringRef();
+            if ((un == "eco.papCreate" || un == "eco.papExtend") && isElided(u)) {
+                return;
+            }
             sinkable.insert(op);
         }
     });
@@ -908,95 +916,6 @@ bool FunctionConverter::lowerIf(mlir::Operation *op) {
     }
     cb.bind(end);
     return true;
-}
-
-// ========== Closure entries ==========
-
-std::string emitClosureEntry(ClassBuilder &cw, const FuncSym &f) {
-    if (f.results.size() != 1) {
-        return "@" + f.name + " is a closure target without a result";
-    }
-    std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Public | Acc::Static, f.entry_method, rt::EntryDesc);
-    MethodBuilder &cb = *cb_owner;
-    if (f.wide) {
-        cb.load(cb.param(0));
-    } else {
-        for (size_t i = 0; i < f.params.size(); ++i) {
-            cb.load(cb.param(0));
-            cb.iconst(static_cast<i32>(i));
-            cb.op(Op::AALoad);
-            switch (f.params[i]) {
-            case SsaKind::I64:
-                cb.invokeStatic(rt::Rt, "unboxInt", "(Ljava/lang/Object;)J");
-                break;
-            case SsaKind::F64:
-                cb.invokeStatic(rt::Rt, "unboxFloat", "(Ljava/lang/Object;)D");
-                break;
-            case SsaKind::I32:
-                cb.invokeStatic(rt::Rt, "unboxChar", "(Ljava/lang/Object;)I");
-                break;
-            case SsaKind::I1:
-                cb.invokeStatic(rt::Rt, "unboxBool", "(Ljava/lang/Object;)I");
-                break;
-            case SsaKind::Ref:
-                break;
-            }
-        }
-    }
-    cb.invokeStatic(f.owner, f.method, f.desc);
-    switch (f.results[0]) {
-    case SsaKind::I64:
-        cb.invokeStatic(rt::Rt, "boxInt", "(J)Ljava/lang/Object;");
-        break;
-    case SsaKind::F64:
-        cb.invokeStatic(rt::Rt, "boxFloat", "(D)Ljava/lang/Object;");
-        break;
-    case SsaKind::I32:
-        cb.invokeStatic(rt::Rt, "boxChar", "(I)Ljava/lang/Object;");
-        break;
-    case SsaKind::I1:
-        cb.invokeStatic(rt::Rt, "boxBool", "(I)Ljava/lang/Object;");
-        break;
-    case SsaKind::Ref:
-        break;
-    }
-    cb.returnValue();
-    Result<MethodInfo> m = cb.finish();
-    if (!m) {
-        return "closure entry of @" + f.name + ": " + m.error().message;
-    }
-    if (Status s = cw.addMethod(std::move(*m)); !s) {
-        return "closure entry of @" + f.name + ": " + s.error().message;
-    }
-    if (!f.intern) {
-        return "";
-    }
-    // The shared capture-free closure: made on first use, as eco_intern_closure0 does.
-    if (Status s = cw.addField(Acc::Private | Acc::Static, f.intern_field, rt::ObjDesc); !s) {
-        return "closure of @" + f.name + ": " + s.error().message;
-    }
-    std::unique_ptr<MethodBuilder> ib_owner = cw.method(Acc::Public | Acc::Static, f.intern_method, "()Ljava/lang/Object;");
-    MethodBuilder &ib = *ib_owner;
-    Label have = ib.newLabel();
-    ib.getStatic(f.entry_owner, f.intern_field, rt::ObjDesc);
-    ib.ifNonNull(have);
-    ib.ldcMethodHandle(RefKind::InvokeStatic, f.entry_owner, f.entry_method, rt::EntryDesc);
-    ib.iconst(static_cast<i32>(f.params.size()));
-    ib.iconst(0);
-    ib.anewarray(rt::Object);
-    ib.invokeStatic(rt::Closure, "create", "(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/Object;");
-    ib.putStatic(f.entry_owner, f.intern_field, rt::ObjDesc);
-    ib.bind(have);
-    ib.getStatic(f.entry_owner, f.intern_field, rt::ObjDesc);
-    ib.returnValue();
-    Result<MethodInfo> im = ib.finish();
-    if (!im) {
-        return "closure of @" + f.name + ": " + im.error().message;
-    }
-    if (Status s = cw.addMethod(std::move(*im)); !s) {
-        return "closure of @" + f.name + ": " + s.error().message;
-    }
-    return "";
 }
 
 } // namespace eco::jvm

@@ -1,5 +1,6 @@
 package eco.kernel.io.ws;
 
+import eco.kernel.io.Args;
 import eco.kernel.io.stream.Streams;
 import eco.kernel.platform.Resume;
 import eco.kernel.platform.Task;
@@ -122,13 +123,13 @@ public final class WsKernels {
         Tuple2 rq = (Tuple2) request;
         DialArgs a = new DialArgs();
         a.addresses = strings(tt.get(0));
-        a.port = i(tt.get(1));
-        a.timeoutMs = i(tt.get(2));
+        a.port = Args.i(tt, 1);
+        a.timeoutMs = Args.i(tt, 2);
         Tuple2 first = (Tuple2) tl.get(0);
         a.tls = b(first.get(0));
         a.serverName = Rt.str(first.get(1));
         Tuple2 verif = (Tuple2) tl.get(1);
-        a.verification = i(verif.get(0));
+        a.verification = Args.i(verif, 0);
         a.pem = Rt.str(verif.get(1));
         a.http2 = b(((Tuple2) tl.get(2)).get(0));
         a.target = hs(rq.get(0));
@@ -258,16 +259,16 @@ public final class WsKernels {
 
     public static Object open(long id, Object response, Object params, Object fromWire, Object toWire) {
         Tuple2 resp = (Tuple2) response;
-        long status = i(resp.get(0));
+        long status = Args.i(resp, 0);
         List<String[]> headers = headerPairs(resp.get(1));
         Tuple3 p = (Tuple3) params;
         Tuple3 t1 = (Tuple3) p.get(0), t2 = (Tuple3) p.get(1), t3 = (Tuple3) p.get(2);
-        long role = i(t1.get(0)), mode = i(t1.get(1)), maxMsg = i(t1.get(2));
-        long hbInterval = i(t2.get(0)), hbTimeout = i(t2.get(1)), closeTimeout = i(t2.get(2));
-        long threshold = i(t3.get(0));
+        long role = Args.i(t1, 0), mode = Args.i(t1, 1), maxMsg = Args.i(t1, 2);
+        long hbInterval = Args.i(t2, 0), hbTimeout = Args.i(t2, 1), closeTimeout = Args.i(t2, 2);
+        long threshold = Args.i(t3, 0);
         Tuple2 ours = (Tuple2) t3.get(1), peers = (Tuple2) t3.get(2);
         boolean ourNoCtx = b(ours.get(0)), peerNoCtx = b(peers.get(0));
-        long ourBits = i(ours.get(1)), peerBits = i(peers.get(1));
+        long ourBits = Args.i(ours, 1), peerBits = Args.i(peers, 1);
         return Task.binding(resume -> {
             WsTables.ensure();
             WsTables.Handshake h = WsTables.handshakes.get(id);
@@ -400,7 +401,7 @@ public final class WsKernels {
 
     public static Object reject(long id, Object response) {
         Tuple3 r = (Tuple3) response;
-        long status0 = i(r.get(0));
+        long status0 = Args.i(r, 0);
         List<String[]> headers = headerPairs(r.get(1));
         String body = hs(r.get(2));
         return Task.binding(resume -> {
@@ -524,7 +525,7 @@ public final class WsKernels {
             WsReactor.submit(() -> core.openOutgoing(seq, opcode));
             WsChannels.Out ch = new WsChannels.Out(core, seq);
             long pid = kind == 1 ? Streams.createTextChannelSink(ch) : Streams.createChannelSink(ch);
-            return Task.succeed(Long.valueOf(pid));
+            return Task.succeedJ(pid);
         });
     }
 }

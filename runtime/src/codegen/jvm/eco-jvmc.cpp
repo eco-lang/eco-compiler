@@ -44,6 +44,11 @@ static cl::opt<std::string> class_path("class-path", cl::desc("Class-Path manife
 static cl::opt<std::string> bundle_runtime("bundle-runtime",
                                            cl::desc("Copy the entries of this stored eco-runtime.jar into the jar"),
                                            cl::value_desc("jar"), cl::init(""));
+static cl::opt<std::string> kernel_twins(
+    "kernel-twins",
+    cl::desc("Kernel twin table: a .tsv, or a runtime jar holding META-INF/eco/kernel-twins.tsv; 'none' for no "
+             "twins (default: the --bundle-runtime jar's table, if any)"),
+    cl::value_desc("file"));
 static cl::opt<bool> stats("method-stats", cl::desc("Print class count, the time per pipeline stage and the largest methods to stderr"));
 static cl::opt<std::string> emit("emit", cl::desc("jar | classes | jvm-mlir | jvm-stack-mlir"), cl::init("jar"));
 
@@ -59,6 +64,7 @@ int main(int argc, char **argv) {
     job.emit_map = emit_map;
     job.class_path = class_path;
     job.bundle_runtime = bundle_runtime;
+    job.kernel_twins = kernel_twins;
     job.method_stats = stats;
     job.emit = emit;
     eco::jvm::JarJobReport report;

@@ -5,7 +5,16 @@
     ConsO ConsJ ConsD ConsC          list cells by head kind                      (4)
     Tuple2xy                         pairs, x and y each O J D C                  (16)
     Tuple3xyz                        triples                                      (64)
+    Record<RLE>, Custom<RLE>         records and constructors of 1 to 3 slots     (84 + 84)
+                                     and three kernel-built wider layouts         (KERNEL_LAYOUTS)
     Families                         the factory that picks one by runtime classes
+
+Records and constructors of up to three slots (master plan G9; shapes.md "Fixed families") have the
+contract of a program's generated class (shapes.md "Generated classes"): the name is the layout
+key's letters run-length encoded (R:JJ -> RecordJ2, C:JO -> CustomJO), fields f0..f2, a constructor
+taking the slots typed in order (a constructor's tag first), a static create from boxed slots, and
+arity/kind/get/getLong/getDouble/getChar. Only the package differs (eco.runtime.shape instead of
+eco.program.shapes), so the lowering names them instead of generating its own.
 
 Slot letters: O a boxed value (Object), J an Int (long), D a Float (double), C a Char (int code
 point). Field names: Cons `head` (the tail is the base's final field), tuples `a`, `b`, `c`. Every class
@@ -119,6 +128,87 @@ def tuple_class(layout):
     return name, "".join(s)
 
 
+def rle(layout):
+    out = []
+    i = 0
+    while i < len(layout):
+        j = i
+        while j < len(layout) and layout[j] == layout[i]:
+            j += 1
+        out.append(layout[i] + (str(j - i) if j - i >= 2 else ""))
+        i = j
+    return "".join(out)
+
+
+def small_name(record, layout):
+    return ("Record" if record else "Custom") + rle(layout)
+
+
+def small_class(record, layout):
+    n = len(layout)
+    base = "Record" if record else "Custom"
+    name = small_name(record, layout)
+    names = [f"f{i}" for i in range(n)]
+    elm = ", ".join(ELM[l] for l in layout)
+    key = ("R:" if record else "C:") + layout
+    s = [HEADER, "package eco.runtime.shape;\n\n", imports(base, layout), "\n"]
+    s.append(f"/** A {'record' if record else 'constructor'} of slot kinds ({elm}): fixed class of layout {key}. */\n")
+    s.append(f"public final class {name} extends {base} {{\n")
+    for i, l in enumerate(layout):
+        s.append(f"    /** Field {i}, {DESC[l]}. */\n    public final {JTYPE[l]} {names[i]};\n")
+    params = ", ".join(f"{JTYPE[l]} {names[i]}" for i, l in enumerate(layout))
+    if record:
+        s.append(f"\n    /** The record of the given fields, in layout order. */\n")
+        s.append(f"    public {name}({params}) {{\n        super();\n")
+    else:
+        s.append(f"\n    /** The constructor with tag {{@code tag}} and the given fields. */\n")
+        s.append(f"    public {name}(int tag, {params}) {{\n        super(tag);\n")
+    for i in range(n):
+        s.append(f"        this.{names[i]} = {names[i]};\n")
+    s.append("    }\n\n")
+    args = ", ".join(unbox(l, f"boxed[{i}]") for i, l in enumerate(layout))
+    s.append("    /** An instance from boxed slots (shapes.md \"Generated classes\", {@code create}). */\n")
+    if record:
+        s.append(f"    public static Object create(Object[] boxed) {{\n        return new {name}({args});\n    }}\n\n")
+    else:
+        s.append(f"    public static Object create(int tag, Object[] boxed) {{\n        return new {name}(tag, {args});\n    }}\n\n")
+    s.append(f"    @Override\n    public int arity() {{\n        return {n};\n    }}\n\n")
+    s.append("    @Override\n    public int kind(int i) {\n        return switch (i) {\n")
+    for i, l in enumerate(layout):
+        s.append(f"            case {i} -> {KIND[l]};\n")
+    s.append("            default -> throw new IndexOutOfBoundsException(i);\n        };\n    }\n\n")
+    s.append("    @Override\n    public Object get(int i) {\n        return switch (i) {\n")
+    for i, l in enumerate(layout):
+        s.append(f"            case {i} -> {box(l, names[i])};\n")
+    s.append("            default -> throw new IndexOutOfBoundsException(i);\n        };\n    }\n")
+    s.append(typed_getter(layout, names, "J", "long", "getLong"))
+    s.append(typed_getter(layout, names, "D", "double", "getDouble"))
+    s.append(typed_getter(layout, names, "C", "int", "getChar"))
+    s.append("}\n")
+    return name, "".join(s)
+
+
+# Wider layouts that kernels build while holding Ints (phase 4, sub-plan 05): a fixed class each, which
+# eco.runtime.Shapes' typed factories build when the program has registered no class of its own for the
+# layout (a program that registers one gets that class: it wins). Never named by the lowering.
+KERNEL_LAYOUTS = [(True, "JJOO"),   # Regex Match {index, number, match, submatches}
+                  (True, "JOOO"),   # Http Metadata {statusCode, headers, statusText, url}
+                  (False, "JJOO")]  # elm/core Array_elm_builtin len startShift tree tail
+
+
+def small_layouts():
+    for n in (1, 2, 3):
+        for layout in itertools.product(LETTERS, repeat=n):
+            yield "".join(layout)
+
+
+def small_code(layout):
+    c = 1
+    for l in layout:
+        c = (c << 2) | KIND[l]
+    return c
+
+
 def cons_class(l):
     name = "Cons" + l
     s = [HEADER, "package eco.runtime.shape;\n\n", imports("Cons", l), "\n"]
@@ -144,11 +234,12 @@ def cons_class(l):
 
 def families_class():
     s = [HEADER, "package eco.runtime.shape;\n\n"]
-    s.append("import eco.runtime.Cons;\nimport eco.runtime.ElmChar;\nimport eco.runtime.Shapes;\n"
-             "import eco.runtime.Tuple2;\nimport eco.runtime.Tuple3;\n\n")
+    s.append("import eco.runtime.Cons;\nimport eco.runtime.Custom;\nimport eco.runtime.ElmChar;\nimport eco.runtime.Record;\n"
+             "import eco.runtime.Shapes;\nimport eco.runtime.Tuple2;\nimport eco.runtime.Tuple3;\n\n")
     s.append("/**\n * The factory of the fixed families: picks the member from the runtime classes of the values\n"
              " * ({@link Shapes#kindOf}: Long Int, Double Float, ElmChar Char, anything else boxed; master plan F7)\n"
-             " * and unboxes into its typed constructor. {@link Shapes} calls it for every tuple and list cell.\n */\n")
+             " * and unboxes into its typed constructor. {@link Shapes} calls it for every tuple and list cell, and\n"
+             " * for every record or constructor of up to three slots that no program class overrides.\n */\n")
     s.append("public final class Families {\n    private Families() {}\n\n")
     s.append("    /** The list cell {@code head :: tail} of the member for {@code head}'s runtime class. */\n")
     s.append("    public static Cons cons(Object head, Object tail) {\n        return switch (Shapes.kindOf(head)) {\n")
@@ -170,6 +261,23 @@ def families_class():
             args = ", ".join(unbox(l, names[i]) for i, l in enumerate(layout))
             s.append(f"            case {code} -> new Tuple{n}{layout}({args});\n")
         s.append(f"            default -> new Tuple{n}{'O' * n}({', '.join(names)});\n        }};\n    }}\n")
+    for record in (True, False):
+        what = "record" if record else "constructor"
+        ret = "Record" if record else "Custom"
+        s.append(f"\n    /**\n     * The {what} of 1 to 3 boxed slots as the fixed class of the values' layout (the layout code\n"
+                 f"     * is a 1 bit, then two bits per slot kind); null for any other number of slots.\n     */\n")
+        if record:
+            s.append("    public static Record record(Object[] boxed) {\n")
+        else:
+            s.append("    public static Custom custom(int tag, Object[] boxed) {\n")
+        s.append("        int n = boxed.length;\n        if (n == 0 || n > 3) {\n            return null;\n        }\n")
+        s.append("        int code = 1;\n        for (Object v : boxed) {\n            code = (code << 2) | Shapes.kindOf(v);\n        }\n")
+        s.append("        return switch (code) {\n")
+        for layout in small_layouts():
+            args = ", ".join(unbox(l, f"boxed[{i}]") for i, l in enumerate(layout))
+            tag = "" if record else "tag, "
+            s.append(f"            case {small_code(layout)} -> new {small_name(record, layout)}({tag}{args});\n")
+        s.append(f"            default -> throw new IllegalStateException(\"layout code \" + code);\n        }};\n    }}\n")
     s.append("}\n")
     return "Families", "".join(s)
 
@@ -183,6 +291,13 @@ def generate():
         for layout in itertools.product(LETTERS, repeat=n):
             name, text = tuple_class("".join(layout))
             files[name] = text
+    for record in (True, False):
+        for layout in small_layouts():
+            name, text = small_class(record, layout)
+            files[name] = text
+    for record, layout in KERNEL_LAYOUTS:
+        name, text = small_class(record, layout)
+        files[name] = text
     name, text = families_class()
     files[name] = text
     return files

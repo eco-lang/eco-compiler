@@ -1,5 +1,6 @@
 package eco.kernel.io.stream;
 
+import eco.kernel.platform.KSlot;
 import eco.runtime.Empty;
 import eco.runtime.Rt;
 
@@ -15,7 +16,7 @@ public final class StreamKernels {
         return StreamTable.identity(readCap, writeCap);
     }
 
-    public static Object custom(Object action, Object state, long readCap, long writeCap) {
+    public static Object custom(Object action, KSlot state, long readCap, long writeCap) {
         return StreamTable.custom(action, state, readCap, writeCap);
     }
 
@@ -57,7 +58,7 @@ public final class StreamKernels {
         return StreamTable.carryAppend(bytes, id);
     }
 
-    public static Object write(Object value, long id, boolean isEnqueue) {
+    public static Object write(KSlot value, long id, boolean isEnqueue) {
         return StreamTable.write(value, id, isEnqueue);
     }
 

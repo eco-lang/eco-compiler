@@ -266,7 +266,9 @@ async function runFixture(o, ctx, row) {
     // Lower once (every line of a fixture lowers the same file).
     const jar = path.join(work, 'fixture.jar');
     const lowerLog = path.join(work, 'lower.log');
-    const lr = await run(ctx.jvmc, [file, '-o', jar], { cwd: work, env: childEnv(content, null), outFile: lowerLog, timeoutSec: o.lowerTimeoutSec });
+    // With the runtime jar's kernel twin table (design_docs/jvm-backend/kernel-twins.md; none when the
+    // jar has no table): the twins the program runs against.
+    const lr = await run(ctx.jvmc, [file, '-o', jar, '--kernel-twins', o.runtimeJar], { cwd: work, env: childEnv(content, null), outFile: lowerLog, timeoutSec: o.lowerTimeoutSec });
     const stem = (row.suite + '/' + row.file).replace(/\//g, '__') + '.';
     saveOutput(ctx, stem + 'lower', lr.output);
 
