@@ -868,12 +868,15 @@ unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
     if (!eligible || request == 1)
         return 1;
     // Only split modules with enough functions to amortize the per-partition
-    // thread + link overhead. ECO_SPLIT_MIN_FUNCS lowers the threshold so
-    // tests can force a split on small programs.
+    // thread + link overhead. ECO_SPLIT_MIN_FUNCS overrides the threshold, so
+    // tests can force a split on small programs. 256 and the divisor below are
+    // PR 45's values, chosen by a sweep (local-dev/split-sweep-pr45, 2026-12-13):
+    // a ~8,000-function program lowered in 3.3 s at 64 partitions against 7.1 s
+    // at 10, with no measurable run-time cost.
     static const unsigned kMinFnsToSplit = [] {
         if (const char *e = ::getenv("ECO_SPLIT_MIN_FUNCS"))
             return (unsigned)strtoul(e, nullptr, 10);
-        return 4000u;
+        return 256u;
     }();
     if (numDefinedFns < kMinFnsToSplit)
         return 1;
@@ -885,11 +888,11 @@ unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
     // 24 on 24 cores).
     unsigned want = (request == 0) ? 4 * cores : request;
     // An explicit count is taken as given, but a partition never has no
-    // function to hold. Auto makes ~1 partition per 800 functions, at least
+    // function to hold. Auto makes ~1 partition per 128 functions, at least
     // 2 once we've decided to split.
     if (request != 0)
         return std::max(1u, std::min(want, numDefinedFns));
-    unsigned bySize = std::max(2u, numDefinedFns / 800u);
+    unsigned bySize = std::max(2u, numDefinedFns / 128u);
     return std::min(want, bySize);
 }
 

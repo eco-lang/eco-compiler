@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-12
-remaining: "Phases 1 and 2 done 2026-12-12 (committed). Phase 3 (dev-mode coverage, then PRs one at a time): PR 43 cherry-picked and PR 44 done as devDefaults optLevel 0 (2026-12-12, PR 44 part uncommitted, tested outside the gate); PR 47 cherry-picked, measured and reverted (2026-12-12); PR 55 done as devDefaults (2026-12-12, uncommitted, tested outside the gate); dev-mode E2E coverage, PR 45 not started."
+remaining: "Phases 1 and 2 done 2026-12-12 (committed). Phase 3 (dev-mode coverage, then PRs one at a time): PR 43 cherry-picked, PR 44 and PR 55 done as devDefaults (optLevel 0; eight front-end passes off), PR 47 reverted, all 2026-12-12; full gate and bootstrap GREEN on them 2026-12-12; PR 45 swept 2026-12-13 (no run-time cost; decision open); dev-mode E2E coverage not started."
 ---
 
 # Dev mode and optimized mode for native builds
@@ -330,7 +330,7 @@ mode-defaults layer already does the job. The equivalent:
    table.
 5. The commit credits the PR's author; the PR is closed with a pointer to it.
 
-Results (2026-12-12, uncommitted; outside the gate):
+Results (2026-12-12). Full gate and bootstrap GREEN on PR 43 + 44 + 55 (PR 47 reverted): JIT E2E 3440/0, JS 351/0, AOT 1643/0, elm-tests 22607 + 918, overrides 33, stress 115, fixed points 4b and 8c. Outside the gate:
 - Unit tests: 108/108 in the five config and mode test files.
 - `examples/benchmarks` in dev mode passes all 229 workloads, unsplit and split 8; its dev MLIR has
   3 `sret` mentions against 69 optimized, and no `psplit` against 2.
@@ -434,3 +434,11 @@ medium app's `-O2` backend 2.63 s → 0.61 s.
 - More partitions mean less cross-partition inlining, so in optimized mode it may trade binary speed for
   compile speed, which the scheme says optimized mode must not do. Measure the binaries' speed
   (benchmarks) before taking it for optimized mode; it may belong only to dev mode, as a mode default.
+
+**Swept 2026-12-13 instead of applied** (`local-dev/split-sweep-pr45/README.md`). The sweep set
+`kMinFnsToSplit = T` with divisor T/2, for T from 4096 to 64, plus today's 4000/800. At every point,
+binary speed was within noise: suite geomean 1.000–1.006, and the compiler's self-compile was flat at
+about 62 s. So the trade the bullet above feared did not show up. Bench (about 8,000 functions)
+lowers in 3.26 s at divisor 128 (64 partitions), against 7.05 s today (10 partitions). The compiler is
+already at the 96-partition cap. Not yet measured: a medium program below today's 4,000-function
+threshold, which is PR 45's actual target.

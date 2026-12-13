@@ -255,10 +255,10 @@ struct EcoBackendJob {
 
     // The requested number of emission partitions: 0 for automatic, 1 for
     // none, or an explicit count. A module with fewer defined functions than
-    // 4000 (or `ECO_SPLIT_MIN_FUNCS`) is never split. Otherwise an explicit
+    // 256 (or `ECO_SPLIT_MIN_FUNCS`) is never split. Otherwise an explicit
     // count is taken as given, but never above the number of defined
-    // functions, and 0 gives the number of hardware threads capped at one
-    // partition per 2000 functions, with at least 2. See
+    // functions, and 0 gives four times the number of hardware threads capped
+    // at one partition per 128 functions, with at least 2. See
     // `choosePartitionCountForCount`.
     unsigned splitCodegen = 1;
 
@@ -381,9 +381,9 @@ llvm::Error finishReachability(llvm::Module &m,
 // Returns the number of partitions for a module with `numDefinedFns` defined
 // functions, given the request `request` (0 automatic, 1 none, or a count).
 // Returns 1 when `eligible` is false, the request is 1, or there are fewer
-// functions than 4000 (or than `ECO_SPLIT_MIN_FUNCS`, read once). Otherwise
+// functions than 256 (or than `ECO_SPLIT_MIN_FUNCS`, read once). Otherwise
 // returns an explicit request as given but at most `numDefinedFns`, or for 0
-// four times the number of hardware threads capped at `numDefinedFns / 800`
+// four times the number of hardware threads capped at `numDefinedFns / 128`
 // but never below 2. EcoSplit runs at most one partition per hardware thread
 // at a time.
 unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
