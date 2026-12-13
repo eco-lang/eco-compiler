@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-13
-remaining: "item 5: the valueEqTypes profile flip, only if plan 09 stage 2 runs; items 1-4, flip 1 (hashIntrinsic+hashedSpine+arrayTemplates) and flip 2 (stringTemplates) done 2026-12-13 (design_docs/jvm-backend/profile.md 4d-4f)"
 ---
 
 # JVM phase 5 — 05: compiler switches and profile flips

@@ -207,8 +207,8 @@ public final class Structural {
             if (!(y instanceof Custom uy)) {
                 return false;
             }
-            int t = ux.tag;
-            int u = uy.tag;
+            int t = ux.tag();
+            int u = uy.tag();
             int m = specialTagMin;
             if (t >= m || u >= m) {
                 return customSpecial(ux, uy, w, d);
@@ -290,8 +290,8 @@ public final class Structural {
             if (!(q instanceof Custom cq)) {
                 return 0;
             }
-            int t = cp.tag;
-            int u = cq.tag;
+            int t = cp.tag();
+            int u = cq.tag();
             int m = specialTagMin;
             return t != u && t < m && u < m ? 0 : -1;
         }
@@ -504,8 +504,8 @@ public final class Structural {
                     }
                 }
             }
-            p = pc.tail;
-            q = qc.tail;
+            p = pc.tail();
+            q = qc.tail();
         }
         if (p != q && !notSame(p, q, w == null ? own : w, d)) {
             return false;
@@ -519,8 +519,8 @@ public final class Structural {
      * Customs.
      */
     private static boolean customSpecial(Custom x, Custom y, Work w, int d) {
-        int t = x.tag;
-        int u = y.tag;
+        int t = x.tag();
+        int u = y.tag();
         if (t == CTOR_DICT_RBNODE || u == CTOR_DICT_RBNODE) {
             return dictPairs(x, y, w, d);
         }
@@ -582,7 +582,7 @@ public final class Structural {
     }
 
     private static void pushLeftSpine(Work stack, Object v) {
-        while (v instanceof Custom node && node.tag == CTOR_DICT_RBNODE && node.arity() == 5) {
+        while (v instanceof Custom node && node.tag() == CTOR_DICT_RBNODE && node.arity() == 5) {
             stack.push(node);
             v = node.get(3);
         }
@@ -841,8 +841,8 @@ public final class Structural {
             if (o != 0) {
                 return o;
             }
-            p = pc.tail;
-            q = qc.tail;
+            p = pc.tail();
+            q = qc.tail();
         }
         if (p instanceof Cons) {
             return 1;

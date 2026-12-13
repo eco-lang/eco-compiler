@@ -16,8 +16,8 @@ What the tests establish:
     spans on.
   - `valueEqTypes` is read from the file and has the token `veqty=1` only when
     on.
-  - The JVM profile turns `stringTemplates` on (phase 5 flip 2) and leaves
-    `valueEqTypes` off.
+  - The JVM profile turns `stringTemplates` on (phase 5 flip 2) and
+    `valueEqTypes` on (flip 3).
 
 -}
 
@@ -131,7 +131,9 @@ suite =
                         |> Expect.equal ( True, False )
             , test "its hash has stmpl=1" <|
                 \_ -> hasToken "stmpl=1" (Config.forJvm Config.default) |> Expect.equal True
-            , test "leaves valueEqTypes off" <|
-                \_ -> (Config.forJvm Config.default).valueEqTypes |> Expect.equal False
+            , test "turns valueEqTypes on, token veqty=1" <|
+                \_ ->
+                    ( (Config.forJvm Config.default).valueEqTypes, hasToken "veqty=1" (Config.forJvm Config.default) )
+                        |> Expect.equal ( True, True )
             ]
         ]

@@ -45,6 +45,9 @@ public final class EStrOracleTest {
         utf8Decoding();
         thresholds();
         noEmptyObjects();
+        search();
+        hashComposition();
+        mixedLong();
         t.done();
     }
 
@@ -360,6 +363,7 @@ public final class EStrOracleTest {
         }
         Object ap = EStrs.append(x, y);
         valid(tag + " append", ap);
+        cacheOk(tag + " append", ap, a + b);
         t.eq(tag + " append", a + b, j(ap));
         t.eq(tag + " startsWith", a.startsWith(b), EStrs.startsWith(x, y));
         t.eq(tag + " endsWith", a.endsWith(b), EStrs.endsWith(x, y));
@@ -382,12 +386,359 @@ public final class EStrOracleTest {
         Object list = Shapes.cons(x, Shapes.cons(y, Shapes.cons(Empty.INSTANCE, Shapes.cons(x, Empty.INSTANCE))));
         Object jn = EStrs.join(sep, list);
         valid(tag + " join", jn);
+        cacheOk(tag + " join", jn, String.join(j(sep), a, b, "", a));
         t.eq(tag + " join", String.join(j(sep), a, b, "", a), j(jn));
         Object cc = EStrs.concat(list);
         valid(tag + " concat", cc);
+        cacheOk(tag + " concat", cc, a + b + a);
         t.eq(tag + " concat", a + b + a, j(cc));
         Object ja = EStrs.joinArray(sep, new Object[] {y, x, y}, 0, 3);
         t.eq(tag + " joinArray", String.join(j(sep), b, a, b), j(ja));
+    }
+
+    /**
+     * A cached raw hash (0 = none) must be the CRC32C state of the units (native checkStringHashSlot,
+     * HEAP_088(e)), in a flat String and in every node of a rope (each against its own text).
+     */
+    static void cacheOk(String what, Object v, String text) {
+        if (v instanceof EStr e) {
+            if (e.hash != 0) {
+                t.eq(what + ": cached hash", crcOracle(text), e.hash);
+            }
+        } else if (v instanceof ERope r) {
+            java.util.ArrayDeque<Object[]> st = new java.util.ArrayDeque<>();
+            st.push(new Object[] {r, text});
+            int nodes = 0;
+            while (!st.isEmpty() && nodes++ < 2000) {
+                Object[] top = st.pop();
+                Object x = top[0];
+                String tx = (String) top[1];
+                int h = x instanceof EStr e ? e.hash : ((ERope) x).hash;
+                if (h != 0) {
+                    t.eq(what + ": cached hash of a node", crcOracle(tx), h);
+                }
+                if (x instanceof ERope n) {
+                    int ll = EStrs.length(n.left);
+                    st.push(new Object[] {n.left, tx.substring(0, ll)});
+                    st.push(new Object[] {n.right, tx.substring(ll)});
+                    if (n.flat != null && n.flat.hash != 0) {
+                        t.eq(what + ": cached hash of a flat copy", crcOracle(tx), n.flat.hash);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- search -----------------------------------------------------------------------------
+
+    /** A haystack of {@code n} units over a small alphabet (so needles recur), sometimes non-ASCII. */
+    static String searchText(int n, String alphabet) {
+        StringBuilder sb = new StringBuilder();
+        while (sb.length() < n) {
+            if (rnd.nextInt(40) == 0) {
+                sb.append(ATOMS[rnd.nextInt(ATOMS.length)]);
+            } else {
+                sb.append(alphabet.charAt(rnd.nextInt(alphabet.length())));
+            }
+        }
+        return sb.toString();
+    }
+
+    /** Rope forms whose leaf cuts fall every {@code leaf} units, so matches straddle leaves. */
+    static Object chunkRope(String s, int leaf) {
+        Object acc = Empty.INSTANCE;
+        for (int i = 0; i < s.length(); i += leaf) {
+            Object part = leafForm(s.substring(i, Math.min(s.length(), i + leaf)));
+            acc = acc == Empty.INSTANCE ? part : EStrs.rope(acc, part, EStrs.length(acc) + EStrs.length(part));
+        }
+        return acc;
+    }
+
+    static void searchOne(String what, String a, Object x, String nd, Object y, int from) {
+        int want = nd.isEmpty() ? Math.min(Math.max(from, 0), a.length()) : a.indexOf(nd, Math.max(from, 0));
+        int got = EStrs.indexOf(x, y, from);
+        if (want != got) {
+            t.eq(what + " [" + describe(x) + "/" + describe(y) + " from " + from + " " + T_show(nd) + " in " + T_show(a) + "]",
+                    want, got);
+        } else {
+            t.ok(what, true);
+        }
+    }
+
+    /**
+     * indexOf (and so contains/indexes/split) across haystack and needle forms: haystacks below and
+     * well above the block filter's size, every match found by repeated search from after the last
+     * (as String.indexes does) and from random offsets, needles that occur, that occur only
+     * straddling rope leaves, that start with a frequent unit (the filter's switch to the last unit),
+     * one unit, Empty, longer than the haystack, non-ASCII in an ASCII haystack, and lone surrogates.
+     */
+    static void search() {
+        String[] alphabets = {"ab", "abcdefgh", "a|<>/.o", "x\u00e9\ud800\udc00y", "ab\ud83d\ude00"};
+        for (int iter = 0; iter < 160; iter++) {
+            String alpha = alphabets[iter % alphabets.length];
+            int n = iter % 4 == 0 ? rnd.nextInt(40) : rnd.nextInt(iter % 3 == 0 ? 3000 : 900);
+            String a = searchText(n, alpha);
+            List<Object> hs = new ArrayList<>(forms(a));
+            if (a.length() > 8) {
+                hs.add(chunkRope(a, 1 + rnd.nextInt(70)));
+            }
+            List<String> needles = new ArrayList<>();
+            needles.add("");
+            needles.add(a + "a");
+            needles.add("\u00e9");
+            needles.add("\udc00");
+            needles.add("\ud800");
+            needles.add("Q");
+            needles.add(alpha.substring(0, 1).repeat(1 + rnd.nextInt(5)) + "Q");
+            for (int k = 0; k < 6 && !a.isEmpty(); k++) {
+                int p = rnd.nextInt(a.length());
+                int q = p + 1 + rnd.nextInt(Math.min(a.length() - p, 20));
+                needles.add(a.substring(p, q));
+            }
+            if (a.length() > 40) {
+                // a frequent first unit, a rarer last one
+                needles.add(alpha.substring(0, 1).repeat(3) + a.substring(a.length() - 1));
+            }
+            for (String nd : needles) {
+                List<Object> nf = forms(nd);
+                Object x = hs.get(rnd.nextInt(hs.size()));
+                Object y = nf.get(rnd.nextInt(nf.size()));
+                // every match, as String.indexes
+                int at = 0;
+                for (int c = 0; c < 400; c++) {
+                    int want = nd.isEmpty() ? -1 : a.indexOf(nd, at);
+                    if (nd.isEmpty()) {
+                        break;
+                    }
+                    int got = EStrs.indexOf(x, y, at);
+                    if (want != got) {
+                        t.eq("indexes [" + describe(x) + "/" + describe(y) + " at " + at + " " + T_show(nd) + " in "
+                                + T_show(a) + "]", want, got);
+                        break;
+                    }
+                    if (got < 0) {
+                        break;
+                    }
+                    at = got + nd.length();
+                }
+                for (int k = 0; k < 4; k++) {
+                    searchOne("indexOf", a, x, nd, y, rnd.nextInt(a.length() + 4) - 2);
+                }
+                searchOne("indexOf from end", a, x, nd, y, a.length());
+                searchOne("indexOf past end", a, x, nd, y, a.length() + 1);
+            }
+        }
+        // a needle whose first unit is frequent and whose matches lie at every offset of a block:
+        // the filter moves to the last unit, which must still find matches at block edges
+        for (int shift = 0; shift < 64; shift++) {
+            StringBuilder fb = new StringBuilder("abcdefgh".repeat(700));
+            for (int p = 2040 + shift; p < fb.length() - 8; p += 254 + shift) {
+                fb.replace(p, p + 4, "abcZ");
+            }
+            String fs = fb.toString();
+            Object[] ff = {EStrs.fromJava(fs), new EStr(fs.toCharArray(), 0, fs.length()), chunkRope(fs, 100)};
+            for (String nd : new String[] {"abcZ", "bcZ", "Z", "cZe", "hab", "abcZef"}) {
+                for (Object x : ff) {
+                    for (Object y : forms(nd)) {
+                        int at = 0;
+                        while (true) {
+                            int want = fs.indexOf(nd, at);
+                            int got = EStrs.indexOf(x, y, at);
+                            if (want != got) {
+                                t.eq("frequent first unit " + nd + " " + describe(x) + "/" + describe(y) + " at " + at, want, got);
+                                break;
+                            }
+                            if (got < 0) {
+                                break;
+                            }
+                            at = got + nd.length();
+                        }
+                    }
+                }
+            }
+        }
+        // the String.indexes/contains/split shapes of the benchmarks: long chunks, matches across leaves
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 64; i++) {
+            sb.append("abcdefgh".repeat(8), 0, 48).append('|').append(String.format("%06d", i)).append('|')
+                    .append(i % 7 == 3 ? "<b>x</b>" : "ooooooo.");
+        }
+        String big = sb.toString();
+        Object[] bigForms = {EStrs.fromJava(big), new EStr(big.toCharArray(), 0, big.length()), chunkRope(big, 64),
+            chunkRope(big, 13)};
+        for (String nd : new String[] {"|", "<b>", "o.", "</b>abcd", "|000001|", "|000063|", "|999999|",
+            "abcdefghabcdefghZ", "abcdefgh", "h|", "Z"}) {
+            for (Object x : bigForms) {
+                for (Object y : forms(nd)) {
+                    int at = 0;
+                    while (true) {
+                        int want = big.indexOf(nd, at);
+                        int got = EStrs.indexOf(x, y, at);
+                        if (want != got) {
+                            t.eq("benchmark shape " + nd + " " + describe(x) + "/" + describe(y) + " at " + at, want, got);
+                            break;
+                        }
+                        if (got < 0) {
+                            break;
+                        }
+                        at = got + nd.length();
+                    }
+                    t.ok("benchmark shape " + nd, true);
+                }
+            }
+        }
+    }
+
+    /**
+     * equal/compare of long ASCII runs in the byte form against the char form (the chunked widening
+     * compare), differing at every position class: inside the first chunk, at chunk edges, in the
+     * last unit, not at all, and in length only.
+     */
+    static void mixedLong() {
+        for (int iter = 0; iter < 200; iter++) {
+            int n = 1 + rnd.nextInt(iter % 2 == 0 ? 3000 : 600);
+            String a = asciiOf(n);
+            StringBuilder bb = new StringBuilder(a);
+            int kind = rnd.nextInt(4);
+            if (kind == 0) {
+                int at = rnd.nextBoolean() ? rnd.nextInt(n) : Math.min(n - 1, 256 * rnd.nextInt(12) + rnd.nextInt(3) - 1 + 1);
+                bb.setCharAt(Math.max(0, at), rnd.nextBoolean() ? '!' : '~');
+            } else if (kind == 1) {
+                bb.setLength(rnd.nextInt(n));
+            } else if (kind == 2) {
+                bb.append((char) ('a' + rnd.nextInt(26)));
+            }
+            String b = bb.toString();
+            byte[] ab = a.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+            Object xa = new EStr(ab, 0, ab.length);
+            Object yc = b.isEmpty() ? Empty.INSTANCE : new EStr(("#" + b).toCharArray(), 1, b.length());
+            Object xc = new EStr(a.toCharArray(), 0, n);
+            byte[] bbb = b.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+            Object yb = b.isEmpty() ? Empty.INSTANCE : new EStr(bbb, 0, bbb.length);
+            String tag = "mixed long " + n + "/" + b.length() + " kind " + kind;
+            t.eq(tag + " equal b/c", a.equals(b), EStrs.equal(xa, yc));
+            t.eq(tag + " equal c/b", a.equals(b), EStrs.equal(xc, yb));
+            t.eq(tag + " compare b/c", sign(a.compareTo(b)), sign(EStrs.compare(xa, yc)));
+            t.eq(tag + " compare c/b", sign(a.compareTo(b)), sign(EStrs.compare(xc, yb)));
+            t.eq(tag + " compare raw agrees", EStrs.compare(xa, yb), EStrs.compare(xa, yc));
+        }
+    }
+
+    // ---- hash composition -------------------------------------------------------------------
+
+    /**
+     * Hashes given at build and composed in ropes (HEAP_088, native policy 4 and rawFill) equal the
+     * flat hash: on random rope shapes (also below and at the saturated height), on Strings built by
+     * append chains, concat/join, cons, and with equal() deciding unequal long keys from their hashes
+     * and still answering equal keys by their units.
+     */
+    static void hashComposition() {
+        for (int iter = 0; iter < 300; iter++) {
+            String s = randomText(iter % 5 == 0 ? 3000 : 400);
+            if (s.length() < 2) {
+                continue;
+            }
+            Object r = randomRope(s, 0, s.length(), 0);
+            // fill a random subset of node caches first
+            if (rnd.nextBoolean() && r instanceof ERope rr) {
+                EStrs.hashRaw(rnd.nextBoolean() ? rr.left : rr.right);
+            }
+            t.eq("rope hash = flat hash " + T_show(s), crcOracle(s), EStrs.hashRaw(r));
+            t.eq("rope finished hash = flat's", EStrs.hash(EStrs.fromJava(s)), EStrs.hash(r));
+            cacheOk("rope caches", r, s);
+        }
+        // long flat runs (the CRC32C-intrinsic path), at offsets, alone and continuing a state
+        for (int iter = 0; iter < 30; iter++) {
+            int n = 200 + rnd.nextInt(iter % 3 == 0 ? 12000 : 3000);
+            String s = iter % 2 == 0 ? asciiOf(n) : randomText(n) + "\u00e9";
+            List<Object> fs = forms(s);
+            for (Object v : fs) {
+                t.eq("long run hash " + describe(v) + " " + s.length(), crcOracle(s), EStrs.crcUpdate(EStrs.RAW_EMPTY, v));
+            }
+            String pre = randomText(50);
+            t.eq("long run continuing a state", crcOracle(pre + s),
+                    EStrs.crcUpdate(EStrs.crcUpdate(EStrs.RAW_EMPTY, EStrs.fromJava(pre)), fs.get(rnd.nextInt(fs.size()))));
+        }
+        // append chains of every size class, left and right growing
+        for (int iter = 0; iter < 40; iter++) {
+            StringBuilder o = new StringBuilder();
+            Object acc = Empty.INSTANCE;
+            int steps = 1 + rnd.nextInt(80);
+            for (int k = 0; k < steps; k++) {
+                String piece = randomText(rnd.nextInt(5) == 0 ? 2500 : 60);
+                List<Object> pf = forms(piece);
+                Object pv = pf.get(rnd.nextInt(pf.size()));
+                if (rnd.nextInt(3) == 0) {
+                    EStrs.hashRaw(pv);
+                }
+                if (rnd.nextBoolean()) {
+                    acc = EStrs.append(acc, pv);
+                    o.append(piece);
+                } else {
+                    acc = EStrs.append(pv, acc);
+                    o.insert(0, piece);
+                }
+                if (rnd.nextInt(4) == 0) {
+                    int c = rnd.nextInt(4) == 0 ? 0x1F600 : 'a' + rnd.nextInt(26);
+                    acc = EStrs.cons(c, acc);
+                    o.insert(0, Character.toChars(c));
+                }
+                cacheOk("append chain", acc, o.toString());
+            }
+            t.eq("append chain content", o.toString(), j(acc));
+            t.eq("append chain hash", crcOracle(o.toString()), EStrs.hashRaw(acc));
+        }
+        // a chain past the saturated height (read leaf by leaf)
+        Object deep = Empty.INSTANCE;
+        StringBuilder od = new StringBuilder();
+        for (int k = 0; k < 300; k++) {
+            String piece = asciiOf(40 + k % 7);
+            deep = deep == Empty.INSTANCE ? EStrs.fromJava(piece)
+                    : EStrs.rope(deep, EStrs.fromJava(piece), EStrs.length(deep) + piece.length());
+            od.append(piece);
+        }
+        t.ok("deep rope is saturated", ((ERope) deep).height() == ERope.HEIGHT_MAX);
+        t.eq("deep rope hash", crcOracle(od.toString()), EStrs.hashRaw(deep));
+        cacheOk("deep rope caches", deep, od.toString());
+        // long keys sharing a prefix: equal() by hashes and by units
+        String prefix = asciiOf(3993);
+        Object pv = EStrs.sub(EStrs.fromJava(prefix + "zz"), 0, 3993);
+        Object[] keys = new Object[20];
+        Object[] copies = new Object[20];
+        for (int i = 0; i < keys.length; i++) {
+            String tail = "#" + String.format("%06d", i);
+            keys[i] = EStrs.append(pv, EStrs.fromJava(tail));
+            copies[i] = EStrs.append(EStrs.fromJava(prefix), EStrs.fromJava(tail));
+            t.ok("built key has a composed hash", EStrs.cachedRaw(keys[i]) == crcOracle(prefix + tail));
+            t.ok("built key is not flattened", !(keys[i] instanceof ERope r) || r.flat == null);
+        }
+        for (int i = 0; i < keys.length; i++) {
+            for (int k = 0; k < keys.length; k++) {
+                t.eq("long keys equal " + i + " " + k, i == k, EStrs.equal(keys[i], keys[k]));
+                t.eq("long keys vs copies " + i + " " + k, i == k, EStrs.equal(keys[i], copies[k]));
+            }
+        }
+        Object fresh = EStrs.append(pv, EStrs.fromJava("#999999"));
+        for (Object k : keys) {
+            t.ok("unequal hashed long keys", !EStrs.equal(fresh, k));
+        }
+        t.ok("unequal hashed long keys are not flattened", !(fresh instanceof ERope r) || r.flat == null);
+        // flat byte keys of 32+ units with filled caches; a forged differing cache would answer false
+        Object f1 = EStrs.fromJava(asciiOf(40));
+        Object f2 = EStrs.fromJava(asciiOf(40));
+        EStrs.hashRaw(f1);
+        EStrs.hashRaw(f2);
+        t.ok("equal hashed flat keys", EStrs.equal(f1, f2));
+        Object g1 = EStrs.fromJava(asciiOf(39) + "!");
+        EStrs.hashRaw(g1);
+        t.ok("unequal hashed flat keys", !EStrs.equal(f1, g1));
+        // concat/join copies get the composed hash of long or hashed parts
+        Object longPart = EStrs.fromJava(asciiOf(500));
+        Object cj = EStrs.join(EStrs.fromJava(","), Shapes.cons(longPart, Shapes.cons(EStrs.fromJava("xy"),
+                Shapes.cons(longPart, Empty.INSTANCE))));
+        String cjs = asciiOf(500) + ",xy," + asciiOf(500);
+        t.ok("join copy has a composed hash", EStrs.cachedRaw(cj) == crcOracle(cjs));
+        t.eq("join hash", crcOracle(cjs), EStrs.hashRaw(cj));
     }
 
     // ---- builder ----------------------------------------------------------------------------

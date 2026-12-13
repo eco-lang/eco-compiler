@@ -26,8 +26,8 @@
 namespace eco::jvm {
 
 FunctionConverter::FunctionConverter(const SymbolMap &syms, const closures::ClosurePlan &plan, ClassBuilder &cw,
-                                     const FuncSym &fn, ClassLiterals &lits)
-    : lits(lits), syms(syms), plan(plan), cw(cw), fn(fn), cb_owner(cw.method(Acc::Public | Acc::Static, fn.method, fn.desc)), cb(*cb_owner) {}
+                                     const FuncSym &fn, ClassLiterals &lits, const equality::EqPlan *eqs)
+    : lits(lits), syms(syms), plan(plan), eqs(eqs), cw(cw), fn(fn), cb_owner(cw.method(Acc::Public | Acc::Static, fn.method, fn.desc)), cb(*cb_owner) {}
 
 // ========== Values ==========
 

@@ -243,6 +243,11 @@ public:
             ir::IfICmpOp::create(b, loc, toCond(cond), v[0], v[1], t, n);
         });
     }
+    void ifACmp(Cond cond, Label target) override {
+        condBranch(2, target, [&](llvm::ArrayRef<Value> v, Block *t, Block *n) {
+            ir::IfACmpOp::create(b, loc, toCond(cond), v[0], v[1], t, n);
+        });
+    }
     void ifNull(Label target) override {
         condBranch(1, target, [&](llvm::ArrayRef<Value> v, Block *t, Block *n) { ir::IfNullOp::create(b, loc, v[0], t, n); });
     }

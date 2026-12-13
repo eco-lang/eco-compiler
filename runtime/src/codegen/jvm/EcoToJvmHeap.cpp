@@ -543,6 +543,25 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
     }
 
     // ----- Equality, strings, lists -----
+    if (n == "eco.value.eq" && eqs) {
+        // valueEqTypes (H14 stage 2, EcoToJvmEquality.h): a String by Rt.stringEq, a specialised type
+        // by its <pkg>Eq.eq$<id>, anything else (and a site without type_id) by Rt.valueEq below.
+        if (auto id = op->getAttrOfType<mlir::IntegerAttr>("type_id")) {
+            equality::SiteKind k = eqs->site(id.getInt());
+            if (k != equality::SiteKind::Generic) {
+                push(op->getOperand(0));
+                push(op->getOperand(1));
+                if (k == equality::SiteKind::String) {
+                    callRt("stringEq", "(Ljava/lang/Object;Ljava/lang/Object;)I");
+                } else {
+                    cb.invokeStatic(eqs->className(), equality::EqPlan::methodName(id.getInt()),
+                                    equality::EqPlan::Desc);
+                }
+                pop(result());
+                return true;
+            }
+        }
+    }
     struct RtCall {
         const char *name;
         const char *method;

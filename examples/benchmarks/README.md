@@ -131,6 +131,22 @@ is what the warm-up is for. `./bench` on its own runs all its workloads in one p
 eco times itself with `Time.now`, which has 1 ms resolution; the official build is timed by
 `run.mjs` with `process.hrtime`.
 
+## eco's JVM backend
+
+    node run.mjs --skip-elm --skip-js --jvm                   # eco native against eco-jvm, native sizes
+    node run.mjs --skip-elm --skip-js --jvm --jvm-steady 20:15 --timeout 600
+
+`--jvm` also builds `src/Bench.elm` to `build/bench.jar` (`eco make --output=build/bench.jar`;
+set `ECO_JVM` to build it with another eco, such as the JavaScript-hosted one, and `JAVA` to pick
+the `java`, Java 27 or later) and runs each workload in a `java` process of its own, with the same
+warm-up, runs, `Time.now` timing, check and peak RSS as eco native. It runs with
+`--enable-native-access=ALL-UNNAMED` and the JVM's default collector and heap sizing;
+`--java-opt OPT` adds a JVM option (repeatable). `--jvm-steady W:R` runs each workload once more on
+the JVM with W warm-up and R timed runs, to show the JIT's steady state. `--js-sizes` runs the
+JavaScript sizes instead of the native ones. A workload whose JVM process fails, or outlives
+`--timeout SEC`, is reported at the end rather than stopping the run. A second table and
+`build/results.json` carry the JVM figures; without `--jvm` nothing changes.
+
 ## eco only
 
     eco make src/Bench.elm --output=bench

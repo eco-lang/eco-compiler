@@ -1,8 +1,12 @@
 package eco.runtime;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.zip.CRC32C;
 
 /**
  * The static operations on Elm Strings (phase-5 decisions H1-H5, H7; research RA, RB). An Elm
@@ -44,6 +48,21 @@ public final class EStrs {
     public static final int CONCAT_COPY_MAX = 131072;
     /** The raw CRC32C state of no units: {@code hashRaw("")} (Crc32c.hpp kEmpty). */
     public static final int RAW_EMPTY = 0xFFFFFFFF;
+    /**
+     * Native {@code kStringHashSlotMinUnits} (Heap.hpp:1186): {@link #equal} consults cached hashes
+     * of Strings at least this long, and a String built from parts gets a composed hash when it is
+     * at least this long; the unhashed short parts of one build may hold at most this many units
+     * (native {@code BuildHashConfig::shortBudget}, StringOps.hpp:522).
+     */
+    static final int HASH_MIN = 32;
+    /**
+     * Native {@code string_append_rope_min} and {@code string_flatten_limit} (AllocatorCommon.hpp:130-134):
+     * native {@code ++} copies (and composes the hash of every part, hashing unknown ones,
+     * StringOps.hpp:582-596) when both parts are below the first and the result at most the second,
+     * and otherwise makes a rope whose hash is composed only from known parts (StringOps.cpp:186-200).
+     * The JVM's {@code ++} makes ropes from 1,025 units (H4), but gives them native's hash.
+     */
+    static final int NATIVE_ROPE_MIN = 16 * 1024;
 
     /** The 128 one-unit ASCII Strings, shared (immutable), over one array. */
     private static final EStr[] ASCII1 = new EStr[128];
@@ -1016,7 +1035,11 @@ public final class EStrs {
                     byte[] out = new byte[n];
                     System.arraycopy(p, a.off, out, 0, a.len);
                     System.arraycopy(q, b.off, out, a.len, b.len);
-                    return new EStr(out, 0, n);
+                    EStr r = new EStr(out, 0, n);
+                    if (n >= HASH_MIN) {
+                        r.hash = composeTwo(a, b, a.len, b.len, true);
+                    }
+                    return r;
                 }
             }
         }
@@ -1031,20 +1054,98 @@ public final class EStrs {
             return x;
         }
         int lx = length(x);
-        int n = lengthSum(lx, length(y));
+        int ly = length(y);
+        int n = lengthSum(lx, ly);
+        // Native's policy for the hash of the result (StringOps.hpp:582-596, StringOps.cpp:186-200).
+        boolean unknown = Math.max(lx, ly) < NATIVE_ROPE_MIN && n <= CONCAT_COPY_MAX;
+        return join2(x, y, lx, n, n >= HASH_MIN ? composeTwo(x, y, lx, ly, unknown) : 0);
+    }
+
+    /**
+     * {@code x ++ y} (both non-empty, {@code lx} = length(x), {@code n} the total) given the raw
+     * hash state {@code raw} (0: none): one flat copy up to {@link #APPEND_COPY_MAX} units (byte
+     * form when all ASCII), else a rope node.
+     */
+    private static Object join2(Object x, Object y, int lx, int n, int raw) {
         if (n <= APPEND_COPY_MAX) {
+            EStr r;
             if (isByteForm(x) && isByteForm(y)) {
                 byte[] out = new byte[n];
                 fill(x, out, null, 0);
                 fill(y, out, null, lx);
-                return new EStr(out, 0, n);
+                r = new EStr(out, 0, n);
+            } else {
+                char[] out = new char[n];
+                int or = fill(x, null, out, 0) | fill(y, null, out, lx);
+                r = or < 0x80 ? narrow(out, 0, n) : new EStr(out, 0, n);
             }
-            char[] out = new char[n];
-            int or = fill(x, null, out, 0) | fill(y, null, out, lx);
-            return or < 0x80 ? narrow(out, 0, n) : new EStr(out, 0, n);
+            r.hash = raw;
+            return r;
         }
-        return rope(x, y, n);
+        ERope r = rope(x, y, n);
+        r.hash = raw;
+        return r;
     }
+
+    /**
+     * The raw hash state of {@code x ++ y} given at build (native policy 4: {@code ComposeCheck},
+     * {@code partRaw}, {@code composeRaw}, StringOps.cpp:37-83), or 0 (not given). It composes when
+     * a part is long ({@link #HASH_MIN} units or more) or already hashed, and the unhashed short
+     * parts hold at most {@link #HASH_MIN} units; a long unhashed part is hashed (its cache filled)
+     * only with {@code unknown}, else nothing composes. Never flattens.
+     */
+    static int composeTwo(Object x, Object y, int lx, int ly, boolean unknown) {
+        int hx = cachedRaw(x);
+        int hy = cachedRaw(y);
+        boolean anchor = false;
+        int shortUnits = 0;
+        if (hx != 0 || lx >= HASH_MIN) {
+            anchor = true;
+            if (hx == 0 && !unknown) {
+                return 0;
+            }
+        } else {
+            shortUnits = lx;
+        }
+        if (hy != 0 || ly >= HASH_MIN) {
+            anchor = true;
+            if (hy == 0 && !unknown) {
+                return 0;
+            }
+        } else {
+            shortUnits += ly;
+        }
+        if (!anchor || shortUnits > HASH_MIN) {
+            return 0;
+        }
+        if (hx == 0) {
+            hx = hashRaw(x);
+        }
+        return composeRaw(hx, y, hy, ly);
+    }
+
+    /**
+     * raw(x ++ y) from raw(x) = {@code hx}, {@code y}, its cached raw state {@code hy} (0 when not
+     * known) and its length: native {@code composeRaw}/{@code crc32c::combine}. A flat {@code y} of
+     * up to {@link #CRC_ON_MAX} units, or any flat one whose state is not known, is read on from
+     * {@code hx} instead: the same number (CRC algebra), and cheaper than the combine's
+     * multiplications or hashing {@code y} first. 0 when {@code hx} is 0 (not known).
+     */
+    static int composeRaw(int hx, Object y, int hy, int ly) {
+        if (hx == 0) {
+            return 0;
+        }
+        if (y instanceof EStr e && (hy == 0 || ly <= CRC_ON_MAX)) {
+            return crcRun(hx, e);
+        }
+        if (hy == 0) {
+            hy = hashRaw(y);
+        }
+        return combineRaw(hx, hy, ly);
+    }
+
+    /** {@link #composeRaw}: a known part up to this long is read rather than combined (measured). */
+    static final int CRC_ON_MAX = 128;
 
     /**
      * {@code String.cons c s} (StringOps.hpp:1893): the units of the Char {@code c}
@@ -1060,7 +1161,11 @@ public final class EStrs {
             byte[] out = new byte[lengthSum(len, 1)];
             out[0] = (byte) c;
             fill(s, out, null, 1);
-            return new EStr(out, 0, out.length);
+            EStr r = new EStr(out, 0, out.length);
+            if (out.length >= HASH_MIN) {
+                r.hash = consRaw(r, s, len);
+            }
+            return r;
         }
         if (c < 0 || c > 0x10FFFF) {
             c = 0xFFFD;
@@ -1074,7 +1179,32 @@ public final class EStrs {
             out[0] = (char) c;
         }
         int or = fill(s, null, out, k) | c;
-        return or < 0x80 ? narrow(out, 0, out.length) : new EStr(out, 0, out.length);
+        EStr r = or < 0x80 ? narrow(out, 0, out.length) : new EStr(out, 0, out.length);
+        if (out.length >= HASH_MIN) {
+            r.hash = consRaw(r, s, len);
+        }
+        return r;
+    }
+
+    /**
+     * The raw hash state given to {@code cons c s} = {@code r} (native {@code cons},
+     * StringOps.hpp:1902-1913): composed when {@code s} is long or hashed, the Char's units read
+     * from the start of {@code r}; else 0.
+     */
+    private static int consRaw(EStr r, Object s, int len) {
+        int hs = cachedRaw(s);
+        if (hs == 0 && len < HASH_MIN) {
+            return 0;
+        }
+        int k = r.len - len;
+        int h = RAW_EMPTY;
+        for (int i = 0; i < k; i++) {
+            h = crcUnit(h, r.unitAt(i));
+        }
+        if (hs == 0) {
+            hs = hashRaw(s);
+        }
+        return composeRaw(h, s, hs, len);
     }
 
     private static int lengthSum(int a, int b) {
@@ -1113,7 +1243,7 @@ public final class EStrs {
         int n = 0;
         boolean withSep = sep != Empty.INSTANCE;
         boolean first = true;
-        for (Object p = list; p instanceof Cons c; p = c.tail) {
+        for (Object p = list; p instanceof Cons c; p = c.tail()) {
             if (withSep && !first) {
                 if (n == parts.length) {
                     parts = Arrays.copyOf(parts, n * 2);
@@ -1177,6 +1307,7 @@ public final class EStrs {
         }
         int n = (int) total;
         if (n <= CONCAT_COPY_MAX) {
+            int raw = n >= HASH_MIN ? composeParts(parts, from, to) : 0;
             if (bytes) {
                 byte[] out = new byte[n];
                 int pos = 0;
@@ -1187,7 +1318,9 @@ public final class EStrs {
                         pos += length(p);
                     }
                 }
-                return new EStr(out, 0, n);
+                EStr r = new EStr(out, 0, n);
+                r.hash = raw;
+                return r;
             }
             char[] out = new char[n];
             int pos = 0;
@@ -1199,7 +1332,9 @@ public final class EStrs {
                     pos += length(p);
                 }
             }
-            return or < 0x80 ? narrow(out, 0, n) : new EStr(out, 0, n);
+            EStr r = or < 0x80 ? narrow(out, 0, n) : new EStr(out, 0, n);
+            r.hash = raw;
+            return r;
         }
         // A merge stack as native buildBalancedRope (StringOps.cpp:585-626), but merging while the
         // part below is no longer than the top (a binary counter): native's rule (merge while the
@@ -1217,20 +1352,82 @@ public final class EStrs {
             }
             st[sp++] = p;
             while (sp >= 2 && length(st[sp - 2]) <= length(st[sp - 1])) {
-                st[sp - 2] = append(st[sp - 2], st[sp - 1]);
+                st[sp - 2] = merge(st[sp - 2], st[sp - 1]);
                 st[--sp] = null;
             }
         }
         while (sp >= 2) {
-            st[sp - 2] = append(st[sp - 2], st[sp - 1]);
+            st[sp - 2] = merge(st[sp - 2], st[sp - 1]);
             st[--sp] = null;
         }
         return st[0];
     }
 
+    /**
+     * Two parts of {@link #concatArray}'s balanced rope: copied as {@link #append} does, or a rope
+     * node, whose hash composes only from known parts, as native {@code buildBalancedRope} makes its
+     * nodes with {@code makeRope} (StringOps.cpp:186-200, 585-626): no part is hashed here.
+     */
+    private static Object merge(Object x, Object y) {
+        int lx = length(x);
+        int ly = length(y);
+        int n = lengthSum(lx, ly);
+        return join2(x, y, lx, n, n >= HASH_MIN ? composeTwo(x, y, lx, ly, false) : 0);
+    }
+
+    /**
+     * The raw hash state given to {@link #concatArray}'s copy of the parts {@code parts[from, to)}
+     * of total length {@code n} (native {@code concat}, StringOps.cpp:673-689: compose when a part
+     * is long or hashed and the unhashed short parts hold at most {@link #HASH_MIN} units, hashing
+     * unknown long parts), or 0.
+     */
+    private static int composeParts(Object[] parts, int from, int to) {
+        boolean anchor = false;
+        int shortUnits = 0;
+        for (int i = from; i < to; i++) {
+            Object p = parts[i];
+            if (p == Empty.INSTANCE) {
+                continue;
+            }
+            int lp = length(p);
+            if (lp >= HASH_MIN || cachedRaw(p) != 0) {
+                anchor = true;
+            } else {
+                shortUnits += lp;
+                if (shortUnits > HASH_MIN) {
+                    return 0;
+                }
+            }
+        }
+        if (!anchor) {
+            return 0;
+        }
+        int r = RAW_EMPTY;
+        for (int i = from; i < to && r != 0; i++) {
+            Object p = parts[i];
+            if (p != Empty.INSTANCE) {
+                int lp = length(p);
+                int hp = cachedRaw(p);
+                if (hp == 0 && lp >= HASH_MIN) {
+                    hp = hashRaw(p);
+                }
+                r = composeRaw(r, p, hp, lp);
+            }
+        }
+        return r;
+    }
+
     // ============================================================================================
     // Equality and ordering
     // ============================================================================================
+
+    /**
+     * {@link #compare}: after the first unit, runs of at most this many units go on in a scalar loop, longer
+     * ones through the JDK's vectorised {@code Arrays.compare}, whose set-up cost only pays off on long runs
+     * (measured with 0, 8, 12, 16, 24, 32 and 64 on keys of 5, 20 and 200 units and on Dict-like keys: 12 is
+     * best on the Dict-like keys).
+     */
+    static final int SHORT_RUN = 12;
 
     /**
      * Equality by units, whatever the forms (StringOps.hpp:2145-2170): Empty equals only Empty.
@@ -1248,7 +1445,24 @@ public final class EStrs {
             byte[] p = a.a;
             byte[] q = b.a;
             if (p != null && q != null) {
-                return Arrays.equals(p, a.off, a.off + n, q, b.off, b.off + n);
+                // Byte-form runs. Under 8 units a scalar loop (Arrays.equals loops byte by byte there
+                // too, after its range checks and a call); otherwise the vectorised compare. A first- and
+                // last-unit check before it was measured: faster on unequal keys of equal length, but
+                // 1-1.5 ns slower on equal keys, the common case (hash-bucket hits, Dict lookups that hit).
+                int i = a.off;
+                int j = b.off;
+                if (n < 8) {
+                    for (int k = 0; k < n; k++) {
+                        if (p[i + k] != q[j + k]) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                if (n >= HASH_MIN && differ(a.hash, b.hash)) {
+                    return false;
+                }
+                return Arrays.equals(p, i, i + n, q, j, j + n);
             }
             return equalUnits(a, b);
         }
@@ -1257,12 +1471,15 @@ public final class EStrs {
 
     /** Equal-length runs not both in the byte form. */
     private static boolean equalUnits(EStr a, EStr b) {
-        int ha = a.hash;
-        int hb = b.hash;
-        if (ha != 0 && hb != 0 && ha != hb) {
+        if (differ(a.hash, b.hash)) {
             return false;
         }
         return regionEq(a, 0, b, 0, a.len);
+    }
+
+    /** Whether two cached raw hash states are both known and differ (HEAP_088(d)). */
+    private static boolean differ(int ha, int hb) {
+        return ha != 0 && hb != 0 && ha != hb;
     }
 
     private static boolean equalSlow(Object x, Object y) {
@@ -1272,9 +1489,7 @@ public final class EStrs {
         if (length(x) != length(y)) {
             return false;
         }
-        int hx = cachedRaw(x);
-        int hy = cachedRaw(y);
-        if (hx != 0 && hy != 0 && hx != hy) {
+        if (differ(cachedRaw(x), cachedRaw(y))) {
             return false;
         }
         EStr a = flatOf(x);
@@ -1282,8 +1497,20 @@ public final class EStrs {
         return regionEq(a, 0, b, 0, a.len);
     }
 
-    private static int cachedRaw(Object x) {
-        return x instanceof EStr e ? e.hash : ((ERope) x).hash;
+    /** The cached raw hash state of a non-empty String (a rope's, else its flat copy's), or 0. */
+    static int cachedRaw(Object x) {
+        if (x instanceof EStr e) {
+            return e.hash;
+        }
+        ERope r = (ERope) x;
+        int h = r.hash;
+        if (h == 0) {
+            EStr f = r.flat;
+            if (f != null) {
+                h = f.hash;
+            }
+        }
+        return h;
     }
 
     /** Whether units {@code [ai, ai+n)} of {@code a} equal units {@code [bi, bi+n)} of {@code b}. */
@@ -1300,20 +1527,41 @@ public final class EStrs {
         if (v != null && u != null) {
             return Arrays.equals(v, i, i + n, u, j, j + n);
         }
-        if (p != null) {
+        return p != null ? mismatchMixed(p, i, u, j, n) < 0 : mismatchMixed(q, j, v, i, n) < 0;
+    }
+
+    /** {@link #mismatchMixed}: runs up to this long are compared by a scalar loop, longer ones in chunks of this size. */
+    static final int MIXED_CHUNK = 256;
+
+    /**
+     * The index of the first unit in {@code [0, n)} at which the byte-form units {@code p[i, i+n)}
+     * and the char-form units {@code u[j, j+n)} differ, or -1. Long runs are widened a chunk at a
+     * time into a scratch {@code char[]} (a loop C2 vectorises) and compared with the vectorised
+     * {@code Arrays.mismatch}, instead of one unit at a time (string-eq-mixed: a rope or UTF-8
+     * String against a UTF-16 one).
+     */
+    static int mismatchMixed(byte[] p, int i, char[] u, int j, int n) {
+        if (n <= MIXED_CHUNK) {
             for (int k = 0; k < n; k++) {
                 if (p[i + k] != u[j + k]) {
-                    return false;
+                    return k;
                 }
             }
-        } else {
-            for (int k = 0; k < n; k++) {
-                if (v[i + k] != q[j + k]) {
-                    return false;
-                }
+            return -1;
+        }
+        char[] tmp = new char[MIXED_CHUNK];
+        for (int k = 0; k < n; k += MIXED_CHUNK) {
+            int c = Math.min(MIXED_CHUNK, n - k);
+            int src = i + k;
+            for (int q = 0; q < c; q++) {
+                tmp[q] = (char) p[src + q];
+            }
+            int d = Arrays.mismatch(tmp, 0, c, u, j + k, j + k + c);
+            if (d >= 0) {
+                return k + d;
             }
         }
-        return true;
+        return -1;
     }
 
     /**
@@ -1321,11 +1569,36 @@ public final class EStrs {
      * before everything else (StringOps.hpp:2179-2230): an unclamped sign, to be tested against 0.
      */
     public static int compare(Object x, Object y) {
+        if (x == y) {
+            return 0;
+        }
         if (x instanceof EStr a && y instanceof EStr b) {
             byte[] p = a.a;
             byte[] q = b.a;
             if (p != null && q != null) {
-                return Arrays.compare(p, a.off, a.off + a.len, q, b.off, b.off + b.len);
+                // Byte-form runs. Every byte is below 0x80, so the difference of the first unequal pair,
+                // else of the lengths, is exactly what Arrays.compare returns (Byte.compare subtracts):
+                // the raw result does not depend on the path. The first unit settles most keys; short
+                // runs then go on in a scalar loop, long ones through the vectorised compare.
+                int i = a.off;
+                int dj = b.off - i;
+                int d = p[i] - q[i + dj];
+                if (d != 0) {
+                    return d;
+                }
+                int al = a.len;
+                int bl = b.len;
+                int n = Math.min(al, bl);
+                if (n <= SHORT_RUN) {
+                    for (int k = i + 1, e = i + n; k < e; k++) {
+                        d = p[k] - q[k + dj];
+                        if (d != 0) {
+                            return d;
+                        }
+                    }
+                    return al - bl;
+                }
+                return Arrays.compare(p, i, i + al, q, b.off, b.off + bl);
             }
             return compareUnits(a, b);
         }
@@ -1335,17 +1608,24 @@ public final class EStrs {
     private static int compareUnits(EStr a, EStr b) {
         char[] v = a.w;
         char[] u = b.w;
-        if (v != null && u != null) {
-            return Arrays.compare(v, a.off, a.off + a.len, u, b.off, b.off + b.len);
-        }
         int n = Math.min(a.len, b.len);
-        for (int k = 0; k < n; k++) {
-            int d = a.unitAt(k) - b.unitAt(k);
-            if (d != 0) {
-                return d;
+        if (v != null && u != null) {
+            if (n > SHORT_RUN) {
+                return Arrays.compare(v, a.off, a.off + a.len, u, b.off, b.off + b.len);
             }
+            // Short char-form runs: scalar, the same raw result as Arrays.compare (Character.compare).
+            int i = a.off;
+            int j = b.off;
+            for (int k = 0; k < n; k++) {
+                int d = v[i + k] - u[j + k];
+                if (d != 0) {
+                    return d;
+                }
+            }
+            return a.len - b.len;
         }
-        return a.len - b.len;
+        int k = a.a != null ? mismatchMixed(a.a, a.off, u, b.off, n) : mismatchMixed(b.a, b.off, v, a.off, n);
+        return k >= 0 ? a.unitAt(k) - b.unitAt(k) : a.len - b.len;
     }
 
     private static int compareSlow(Object x, Object y) {
@@ -1450,28 +1730,200 @@ public final class EStrs {
         }
         EStr h = flatOf(s);
         EStr nd = flatOf(needle);
-        int first = nd.unitAt(0);
-        int last = n - m;
-        if (h.a != null) {
-            if (first >= 0x80) {
-                return -1;
-            }
-            byte[] b = h.a;
-            byte f = (byte) first;
-            for (int i = from; i <= last; i++) {
-                if (b[h.off + i] == f && (m == 1 || regionEq(h, i + 1, nd, 1, m - 1))) {
-                    return i;
-                }
-            }
+        return h.a != null ? searchBytes(h, nd, m, from, n - m) : searchChars(h, nd, m, from, n - m);
+    }
+
+    /**
+     * The haystack positions a block filter of {@link #searchBytes}/{@link #searchChars} tests at
+     * once: from {@link #SEARCH_BLOCK_MIN}, doubled after each block where the filtered unit does
+     * not occur up to {@link #SEARCH_BLOCK_MAX}, and back to the minimum after one where it does
+     * (so dense matches cost short block walks and sparse ones long vector runs).
+     */
+    static final int SEARCH_BLOCK_MIN = 128;
+    static final int SEARCH_BLOCK_MAX = 1024;
+    /**
+     * A block whose filter fired is walked in sub-blocks of this many positions, each filtered
+     * again, so a long block with one candidate costs one short walk (measured with fixed blocks
+     * of 128, 256 and 512, growing blocks with and without the sub-block filter: this is best
+     * over the ten string-search contains/indexes/split workloads, /tmp/jvm5/srch).
+     */
+    static final int SEARCH_SUB = 64;
+    /** Positions walked one by one before the block filter starts (measured: string-html-scan, indexes). */
+    static final int SEARCH_HEAD = 32;
+    /** Blocks whose filter fired without a match before the filter moves to the needle's last unit. */
+    static final int SEARCH_SWITCH = 4;
+
+    /**
+     * {@link #indexOf} in a byte-form haystack {@code h} for the needle {@code nd} of {@code m >= 1}
+     * units, from position {@code from} to {@code last = length(h) - m}, as native
+     * {@code forEachUnitMatch} (StringOps.hpp:906-954): a candidate is a position where the
+     * needle's first and last units both match, and only there are the units between compared; a
+     * needle whose first or last unit is not ASCII cannot occur. Native filters 64 positions a step
+     * with SIMD compares; plain Java has no such intrinsic, so a block of positions (sized as
+     * {@link #SEARCH_BLOCK_MIN} says) is first tested for one unit of the needle by a branch-free
+     * minimum that C2 vectorises ({@link #noUnit(byte[], int, int, int)}), and only a block where
+     * it occurs is walked, by sub-blocks of {@link #SEARCH_SUB} filtered the same way.
+     * The unit tested is the first, and becomes the last after {@link #SEARCH_SWITCH} blocks where
+     * it occurred without a match (a needle starting with a frequent unit).
+     */
+    private static int searchBytes(EStr h, EStr nd, int m, int from, int last) {
+        int f = nd.unitAt(0);
+        int off = m - 1;
+        int l = nd.unitAt(off);
+        if (f >= 0x80 || l >= 0x80) {
             return -1;
         }
-        char[] w = h.w;
-        for (int i = from; i <= last; i++) {
-            if (w[h.off + i] == first && (m == 1 || regionEq(h, i + 1, nd, 1, m - 1))) {
-                return i;
+        byte[] b = h.a;
+        int o = h.off;
+        int i = o + from;
+        int end = o + last;
+        // A match close to the start (dense matches, String.indexes resuming after the last) is
+        // found by the scalar walk before any block is filtered.
+        int head = i + Math.min(end + 1 - i, SEARCH_HEAD);
+        int r = scanBytes(h, nd, i, head, f, l);
+        if (r >= 0 || head > end) {
+            return r;
+        }
+        i = head;
+        int j = 0;
+        int u = f;
+        int miss = 0;
+        int blk = SEARCH_BLOCK_MIN;
+        while (end - i >= SEARCH_BLOCK_MIN - 1) {
+            if (end - i < blk - 1) {
+                blk = SEARCH_BLOCK_MIN;
+            }
+            if (noUnit(b, i + j, blk, u)) {
+                i += blk;
+                blk = Math.min(blk << 1, SEARCH_BLOCK_MAX);
+            } else {
+                for (int q = i, e = i + blk; q < e; q += SEARCH_SUB) {
+                    if (!noUnit(b, q + j, SEARCH_SUB, u)) {
+                        int p = scanBytes(h, nd, q, q + SEARCH_SUB, f, l);
+                        if (p >= 0) {
+                            return p;
+                        }
+                    }
+                }
+                if (++miss == SEARCH_SWITCH && j == 0) {
+                    j = off;
+                    u = l;
+                }
+                i += blk;
+                blk = SEARCH_BLOCK_MIN;
+            }
+        }
+        return scanBytes(h, nd, i, end + 1, f, l);
+    }
+
+    /**
+     * The first match of {@code nd} (first unit {@code f}, last {@code l}) in {@code h} at an
+     * array index in {@code [i, e)}, as a position in {@code h}, or -1: a scalar walk testing the
+     * first and last units, then the units between.
+     */
+    private static int scanBytes(EStr h, EStr nd, int i, int e, int f, int l) {
+        byte[] b = h.a;
+        int m = nd.len;
+        int off = m - 1;
+        int o = h.off;
+        for (; i < e; i++) {
+            if (b[i] == f && b[i + off] == l && (m <= 2 || regionEq(h, i - o + 1, nd, 1, m - 2))) {
+                return i - o;
             }
         }
         return -1;
+    }
+
+    /** {@link #searchBytes} for a char-form haystack. */
+    private static int searchChars(EStr h, EStr nd, int m, int from, int last) {
+        int f = nd.unitAt(0);
+        int off = m - 1;
+        int l = nd.unitAt(off);
+        char[] w = h.w;
+        int o = h.off;
+        int i = o + from;
+        int end = o + last;
+        // A match close to the start (dense matches, String.indexes resuming after the last) is
+        // found by the scalar walk before any block is filtered.
+        int head = i + Math.min(end + 1 - i, SEARCH_HEAD);
+        int r = scanChars(h, nd, i, head, f, l);
+        if (r >= 0 || head > end) {
+            return r;
+        }
+        i = head;
+        int j = 0;
+        int u = f;
+        int miss = 0;
+        int blk = SEARCH_BLOCK_MIN;
+        while (end - i >= SEARCH_BLOCK_MIN - 1) {
+            if (end - i < blk - 1) {
+                blk = SEARCH_BLOCK_MIN;
+            }
+            if (noUnit(w, i + j, blk, (short) u)) {
+                i += blk;
+                blk = Math.min(blk << 1, SEARCH_BLOCK_MAX);
+            } else {
+                for (int q = i, e = i + blk; q < e; q += SEARCH_SUB) {
+                    if (!noUnit(w, q + j, SEARCH_SUB, (short) u)) {
+                        int p = scanChars(h, nd, q, q + SEARCH_SUB, f, l);
+                        if (p >= 0) {
+                            return p;
+                        }
+                    }
+                }
+                if (++miss == SEARCH_SWITCH && j == 0) {
+                    j = off;
+                    u = l;
+                }
+                i += blk;
+                blk = SEARCH_BLOCK_MIN;
+            }
+        }
+        return scanChars(h, nd, i, end + 1, f, l);
+    }
+
+    /**
+     * The first match of {@code nd} (first unit {@code f}, last {@code l}) in {@code h} at an
+     * array index in {@code [i, e)}, as a position in {@code h}, or -1: a scalar walk testing the
+     * first and last units, then the units between.
+     */
+    private static int scanChars(EStr h, EStr nd, int i, int e, int f, int l) {
+        char[] w = h.w;
+        int m = nd.len;
+        int off = m - 1;
+        int o = h.off;
+        for (; i < e; i++) {
+            if (w[i] == f && w[i + off] == l && (m <= 2 || regionEq(h, i - o + 1, nd, 1, m - 2))) {
+                return i - o;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Whether none of the {@code n} bytes from {@code b[i]} is {@code u} (both below
+     * 0x80, so every xor is non-negative). A minimum over the block, without a branch, which C2
+     * vectorises (an early-exit loop it does not).
+     */
+    private static boolean noUnit(byte[] b, int i, int n, int u) {
+        int acc = 1;
+        for (int k = i, e = i + n; k < e; k++) {
+            acc = Math.min(acc, b[k] ^ u);
+        }
+        return acc != 0;
+    }
+
+    /**
+     * Whether none of the {@code n} units from {@code w[i]} is {@code u}. The units are
+     * read as signed shorts (C2 vectorises this form, not the unsigned char's), so each xor lies in
+     * [-0x8000, 0x7FFF] and is 0 exactly for an equal unit; the minimum of its absolute value finds one.
+     */
+    private static boolean noUnit(char[] w, int i, int n, short u) {
+        int acc = 1;
+        for (int k = i, e = i + n; k < e; k++) {
+            acc = Math.min(acc, Math.abs((short) w[k] ^ u));
+        }
+        return acc != 0;
     }
 
     // ============================================================================================
@@ -1565,7 +2017,16 @@ public final class EStrs {
         if (s == Empty.INSTANCE) {
             return RAW_EMPTY;
         }
-        ERope r = (ERope) s;
+        return rawFill((ERope) s);
+    }
+
+    /**
+     * A rope's raw state, cached in the node (ValueHash.cpp:140-156 {@code rawFill}): from its flat
+     * copy if it has one; else, below the saturated height, composed from its children's, which are
+     * filled too (recursion bounded by the height, at most {@link ERope#HEIGHT_MAX} levels, as
+     * native); a saturated rope (no bound on its depth) is read leaf by leaf without recursion.
+     */
+    private static int rawFill(ERope r) {
         int h = r.hash;
         if (h != 0) {
             return h;
@@ -1573,23 +2034,73 @@ public final class EStrs {
         EStr f = r.flat;
         if (f != null) {
             h = hashRaw(f);
-        } else {
-            // Compose from the children when both are cached (native rawFill, without recursion);
-            // otherwise stream the runs in order.
-            int hl = cachedRaw(r.left);
-            int hr = cachedRaw(r.right);
-            if (hl != 0 && hr != 0) {
-                h = combineRaw(hl, hr, length(r.right));
-            } else {
+        } else if ((r.meta & 0xFF) < ERope.HEIGHT_MAX) {
+            Object x = r.left;
+            Object y = r.right;
+            int hx = x instanceof EStr e ? hashRaw(e) : rawFill((ERope) x);
+            int hy = y instanceof EStr e ? e.hash : rawFill((ERope) y);
+            h = composeRaw(hx, y, hy, length(y));
+            if (h == 0) {
                 h = crcUpdate(RAW_EMPTY, r);
             }
+        } else {
+            h = crcUpdate(RAW_EMPTY, r);
         }
         r.hash = h;
         return h;
     }
 
     private static int crcRun(int c, EStr e) {
-        return e.a != null ? crcBytes(c, e.a, e.off, e.off + e.len) : crcChars(c, e.w, e.off, e.off + e.len);
+        int n = e.len;
+        byte[] a = e.a;
+        if (n >= (a != null ? CRC_WIDE_BYTES_MIN : CRC_WIDE_CHARS_MIN) && (c == RAW_EMPTY || n >= CRC_WIDE_COMBINE_MIN)) {
+            int r = crcWide(e);
+            return c == RAW_EMPTY ? r : combineRaw(c, r, n);
+        }
+        return a != null ? crcBytes(c, a, e.off, e.off + n) : crcChars(c, e.w, e.off, e.off + n);
+    }
+
+    /**
+     * Runs from this many units are hashed through the JDK's {@code CRC32C} intrinsic over the
+     * units widened to little-endian byte pairs ({@link #crcWide}); shorter ones with the tables.
+     * Measured (/tmp/jvm5/srch/crc): the char form 0.18-0.25 ns a unit from 200 units against the
+     * tables' 0.7; the byte form, which must widen each byte, wins only on long runs (0.18 against
+     * 0.52 at 8,000 units, no gain at 1,024).
+     */
+    static final int CRC_WIDE_CHARS_MIN = 256;
+    static final int CRC_WIDE_BYTES_MIN = 4096;
+    /** A run continuing a state other than {@link #RAW_EMPTY} is hashed wide, then combined, from this length. */
+    static final int CRC_WIDE_COMBINE_MIN = 4096;
+    /** Units widened at a time by {@link #crcWide}. */
+    private static final int CRC_WIDE_CHUNK = 2048;
+
+    /** The raw state of the units of {@code e} from {@link #RAW_EMPTY}, by the {@code CRC32C} intrinsic. */
+    private static int crcWide(EStr e) {
+        int n = e.len;
+        int ch = Math.min(n, CRC_WIDE_CHUNK);
+        byte[] out = new byte[2 * ch];
+        CharBuffer view = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).asCharBuffer();
+        char[] w = e.w;
+        int off = e.off;
+        char[] tmp = null;
+        if (w == null) {
+            tmp = new char[ch];
+        }
+        CRC32C crc = new CRC32C();
+        for (int k = 0; k < n; k += ch) {
+            int m = Math.min(ch, n - k);
+            if (tmp != null) {
+                byte[] a = e.a;
+                for (int q = 0; q < m; q++) {
+                    tmp[q] = (char) a[off + k + q];
+                }
+                view.put(0, tmp, 0, m);
+            } else {
+                view.put(0, w, off + k, m);
+            }
+            crc.update(out, 0, 2 * m);
+        }
+        return ~(int) crc.getValue();
     }
 
     /**

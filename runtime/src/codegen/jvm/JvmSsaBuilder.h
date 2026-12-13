@@ -72,6 +72,8 @@ public:
     virtual void goTo(Label target) = 0;
     virtual void ifZero(Cond cond, Label target) = 0;
     virtual void ifICmp(Cond cond, Label target) = 0;
+    // if_acmpeq / if_acmpne (Cond::Eq / Cond::Ne only): pops two references.
+    virtual void ifACmp(Cond cond, Label target) = 0;
     virtual void ifNull(Label target) = 0;
     virtual void ifNonNull(Label target) = 0;
     virtual void intSwitch(std::vector<std::pair<i32, Label>> cases, Label default_target) = 0;

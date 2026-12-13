@@ -395,3 +395,50 @@ Short workload: the JVM compiler compiles `test/eco-system/src/HashTypedTest.elm
 - `-XX:-BytecodeVerificationRemote`, with verification-on controls
 
 Static MLIR counts: `ecoc --emit=mlir` on nat1's output and on the tree's M2.
+
+## After phase 5 (measured 2026-12-13)
+
+The same method, scripts and command lines, rerun on the phase-5 tree:
+- the compiler jar of the final `jvm-bootstrap`, md5 `a68a6809…`, 33,788,409 bytes;
+- the runtime jar `7bcd05d9…` and `eco-jvmc` `14779f0d…`;
+- the JVM profile now has `hashIntrinsic`, `hashedSpine`, `arrayTemplates` and `stringTemplates` on;
+- Elm Strings are `EStr`/`ERope`, and `eco-jvmc` fuses uncons.
+
+Raw data is in `/tmp/jvm5/p10/why/` (runs `jvm1`, `jvm3`, `jvm5warm`, `nat1`, `nat3warm`). The full
+report is in `phase5-report.md` §3.
+
+| | phase 4 JVM | after phase 5 JVM | native, same day |
+|---|---:|---:|---:|
+| wall, cold | 284.5 s | **76.8 s** | 63.3 s |
+| mutator CPU | 276.9 s | 73.2 s | 62.2 s |
+| allocation | 2,756 GB | ≈ 107 GB | ≈ 157 GB |
+| GC pauses | 5.3 s | 2.35 s | 4.0 s |
+| JIT CPU | 53.9 s | 64.5 s | none |
+| peak RSS | 11.3 GB | 12.4 GB | 7.4 GB |
+| warm compile | 52.6 s | 45.2 s | 40.7 s |
+
+The JVM is now 1.21x native cold and 1.11x warm, down from 4.5x and 1.29x.
+
+The lexer's `unsafeIndex` is one `String.charFrom` call. It allocates nothing: 0 of 107.9 GB of JFR
+allocation samples are under it. Parsing takes about 1.6 s, against 203 s before.
+
+Phase split (JFR, 10.65 ms per sample):
+
+| phase | phase 4 JVM | after phase 5 JVM | native |
+|---|---:|---:|---:|
+| parse/lex | 203 s | ≈ 1.6 s | ≈ 1 s |
+| type check | 32 s | ≈ 26 s | ≈ 22 s |
+| mono | 32 s | ≈ 28 s | ≈ 20 s |
+| MLIR | 8 s | ≈ 9.5 s | ≈ 8 s |
+
+What remains, as inclusive shares of samples:
+- `Array_getHelp`/`setHelp`, the persistent Array: 20%, about 14 s. `JsArrays.length` alone is 7% leaf.
+- Closure calls under kernel loops: 13%, including the callee bodies.
+- Strings: 9.9%, about 7.1 s. Of that, `Rt.stringCompare` in String-keyed `Dict`s is 7.4%, about 5.3 s,
+  nearly all in `ArraysSupport.mismatch` under `EStrs.compare`. This is a new hot spot.
+- `Structural.equal`: 9.3%, about 6.7 s, mostly `Data.HashMap` `Kv_getHelp` key equality.
+- Hashing: 7.8%, about 5.6 s, against 13 s before.
+- Interpreter: 4.2%, about 3 s.
+
+GC is no longer a factor: 45 young collections against 1,866. JIT compilation (64.5 s of CPU, on other
+cores) now exceeds the mutator on the warm compile.

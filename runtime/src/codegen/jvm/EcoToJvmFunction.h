@@ -39,6 +39,7 @@
 
 #include "CodeBuilder.h"
 #include "EcoToJvmClosures.h"
+#include "EcoToJvmEquality.h"
 #include "JvmSsaBuilder.h"
 #include "JvmSymbols.h"
 #include "JvmTypes.h"
@@ -88,8 +89,9 @@ class FunctionConverter {
 public:
     // A lowerer for `fn` (an entry of `syms`) into `cw`; `plan` holds the module's closure classes.
     // Non-empty String literals are reads of the class's literal fields in `lits` (EStr literals, H6).
+    // `eqs` (optional) holds the module's typed equality methods (EcoToJvmEquality.h).
     FunctionConverter(const SymbolMap &syms, const closures::ClosurePlan &plan, ClassBuilder &cw, const FuncSym &fn,
-                      ClassLiterals &lits);
+                      ClassLiterals &lits, const equality::EqPlan *eqs = nullptr);
 
     // Converts the body and adds the method to the class. Returns "" on success, else the first
     // error, naming the function.
@@ -240,6 +242,7 @@ private:
     ClassLiterals &lits;                      // The class's literal fields.
     const SymbolMap &syms;                    // The module's symbols.
     const closures::ClosurePlan &plan;        // The module's closure classes.
+    const equality::EqPlan *eqs;              // The module's typed equality methods, or null.
     llvm::DenseMap<mlir::Operation *, closures::SitePlan> site_plans; // Closure applications' forms.
     llvm::DenseMap<mlir::Operation *, bool> elided_memo;             // isElided, memoised.
     ClassBuilder &cw;                            // The class receiving the method.

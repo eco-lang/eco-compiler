@@ -552,6 +552,8 @@ jvm/lowering	string-literals-split.mlir	D	jvm-lowering	own-runner	out	own-runner
 jvm/lowering	uncons-fusion.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	strings.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	strings-direct.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	value-eq-types.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	value-eq-program.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/dialect	arith.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
 jvm/dialect	branch-relaxation.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	jvm-dialect-tool RUN lines, not ecoc
 jvm/dialect	closure-sites.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
@@ -580,5 +582,6 @@ jvm/dialect	hash-ops.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jv
 jvm/dialect	estr-literals.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
 jvm/dialect	uncons-fusion.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (eco output after the rewrites), not ecoc
 jvm/dialect	string-direct.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
+jvm/dialect	value-eq-types.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
 max	graph-properties.mlir	D	max	n/a	out	not-eco	-	none	
 max	graph.mlir	D	max	n/a	out	not-eco	-	none	

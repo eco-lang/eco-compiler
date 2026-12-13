@@ -75,6 +75,35 @@ public final class T {
         return String.valueOf(o);
     }
 
+    /** A self-test body run on a worker thread; it may throw anything. */
+    @FunctionalInterface
+    public interface Body {
+        void run() throws Throwable;
+    }
+
+    /**
+     * Runs {@code body} on a new thread with a {@code stackBytes} stack and waits for it. An exception or
+     * error escaping the body is printed and the process exits 1: {@code join} alone would let a self-test
+     * whose worker died exit 0 without checking anything (phase-5 report section 8.1).
+     */
+    public static void onThread(String threadName, long stackBytes, Body body) throws InterruptedException {
+        Throwable[] failure = new Throwable[1];
+        Thread th = new Thread(null, () -> {
+            try {
+                body.run();
+            } catch (Throwable e) {
+                failure[0] = e;
+            }
+        }, threadName, stackBytes);
+        th.start();
+        th.join();
+        if (failure[0] != null) {
+            System.out.println("FAIL uncaught on thread " + threadName + ": " + failure[0]);
+            failure[0].printStackTrace(System.out);
+            System.exit(1);
+        }
+    }
+
     /** Prints the summary and exits non-zero if any check failed. */
     public void done() {
         System.out.println(name + ": " + checks + " checks, " + failures + " failures");

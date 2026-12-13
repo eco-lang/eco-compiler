@@ -44,6 +44,7 @@ runner (sub-plan 07) and `--output=x.jar` (sub-plan 08) should do the same.
   "arrayTemplates": true,
   "spanIntrinsics": false,
   "stringTemplates": true,
+  "valueEqTypes": true,
   "projectionLayouts": true
 }
 ```
@@ -243,14 +244,16 @@ ignored by the lowering: E2E 1,913 pass / 6 skip, stress 115, fixtures 243 (235 
   token: under the profile every `++` known to be on Strings that was an
   `Elm_Kernel_Utils_append` call is now `eco.string.append`.
 - **`valueEqTypes`** (file key `valueEqTypes`, default `false`, token `veqty=1` only when on; off
-  in the profile): every `eco.value.eq` gets `type_id = <id> : i64`, the type-table id
+  in the profile until flip 3, **on since**, §4g): every `eco.value.eq` gets `type_id = <id> : i64`, the type-table id
   (`Ctx.getOrCreateTypeIdForMonoType`, the ids `eco.dbg`'s `arg_type_ids` use, so the type is in the
   module's `eco.type_table`) of the Mono type both operands have: `Intrinsics.withValueEqType`,
   called from `Expr.generateIntrinsic` for `ValueEq` (`==`/`/=`, with the first argument's type) and
   from `Patterns.generateMonoTest` for a String-literal pattern test (String). It is a discardable
   attribute today (no ODS declaration): `ecoc --emit=mlir` prints and verifies it (`eco.value.eq %4,
-  %4 {type_id = 1 : i64} : !eco.value`), the native lowering ignores it, and eco-jvmc accepts and
-  ignores it. The type is the post-representation-pass Mono type; under the profile no
+  %4 {type_id = 1 : i64} : !eco.value`), the native lowering ignores it, and eco-jvmc lowers it
+  (H14 stage 2, `runtime/src/codegen/jvm/EcoToJvmEquality.h`: `Rt.stringEq` for a String, a generated
+  `<pkg>Eq.eq$<id>` for a specialisable type, else `Rt.valueEq`; a module without `type_id` lowers
+  byte for byte as before). The type is the post-representation-pass Mono type; under the profile no
   representation pass runs, so it is the declared type.
 
 Tests: `compiler/tests/Compiler/ConfigCompilerSwitchesTest.elm` (defaults, file keys, tokens, the
@@ -320,6 +323,23 @@ jar-output 9/9; kernel ABI G1 77/77. The compiler under the profile (J1a recipe)
 ops and its kernel census drops from 127 to 122 symbols (`String_all/filter/foldl/foldr/map` no
 longer called; `research2/compiler-kernels-jvm-profile.tsv` regenerated), 122/122 resolve, and
 eco-jvmc lowers it.
+
+## 4g. Profile flip 3 (phase 5, H16): `valueEqTypes` on
+
+2026-12-13, one step, after eco-jvmc learned to lower a typed `eco.value.eq` into a call of a
+generated per-type method `eco/program/Eq.eq$<id>` (plan 09 stage 2): `"valueEqTypes": true` in
+`test/jvm/eco-jvm-profile.json` and the `ConfigJvmProfileTest` copy, `ProfileSetting "valueEqTypes"
+True` in `Config.jvmProfile`, the pin test in `ConfigCompilerSwitchesTest` expects it on (and
+`veqty=1`), JVM_PROFILE_001 is updated and `jvm_corpus.py` `PROFILE_FLIP` gains `valueEqTypes:
+false`. The hash under the profile gains `veqty=1`. Restore: remove the key and the
+`ProfileSetting` (pre-flip copies in `/tmp/jvm5/p05/flip3/pre/`). Validation (eco-jvmc `438dc1a6…`, runtime jar
+snapshot `dd3637d5…`, private runner build dir, every run under the heavy lock): Config/profile elm
+tests 94/94; JVM E2E tier (`--strings-check`, `-Deco.arrays.check=true`, corpus recompiled under
+the new profile; 384 programs carry 2,049 typed `eco.value.eq`, none untyped) 1,913 pass / 0 fail /
+6 skip, 0 string records, BOXES 33/33 with counts identical to flip 2, 0 regressions against
+flip 2; stress 115/115; MLIR fixtures 243/243; jar-output 9/9; kernel ABI G1 77/77. The compiler
+under the profile (J1a recipe) has 1,282 typed `eco.value.eq` and no untyped one; its kernel census
+is unchanged (122, all resolve) and eco-jvmc lowers it (jar 33,826,590 bytes).
 
 ## 5. Shapes the lowering relies on
 

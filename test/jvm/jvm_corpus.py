@@ -163,6 +163,7 @@ PROFILE_FLIP = {
     'hashIntrinsic': {'hashIntrinsic': False},
     'arrayTemplates': {'arrayTemplates': False},
     'stringTemplates': {'stringTemplates': False},
+    'valueEqTypes': {'valueEqTypes': False},
     'ctorInline': {'ctorInline': False},
     'valueEq': {'valueEq': False},
     'stringLengthOp': {'stringLengthOp': False},

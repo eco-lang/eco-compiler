@@ -899,8 +899,9 @@ callback order (JVM_LIST_001), or, for `projectionLayouts`, turns on the
 keeps on the hash ops and JsArray callback ops the JVM lowering implements since
 phase 5 (plans/jvm-phase5-05-compiler-switches.md, H16), or, for
 `stringTemplates`, turns on the String and elm/parser callback ops the JVM
-lowers since phase 5 while `spanIntrinsics` stays off, so that a jar build
-always gets them. Every other setting stays the user's.
+lowers since phase 5 while `spanIntrinsics` stays off, or, for `valueEqTypes`,
+records the operand type on `eco.value.eq` so that the JVM lowering generates a
+per-type equality method, so that a jar build always gets them. Every other setting stays the user's.
 
 `test/jvm/eco-jvm-profile.json`, which the JVM test corpus is compiled with,
 sets exactly these keys to these values; `Compiler.ConfigJvmProfileTest` and
@@ -933,6 +934,7 @@ jvmProfile =
     , ProfileSetting "arrayTemplates" True .arrayTemplates (\b c -> { c | arrayTemplates = b })
     , ProfileSetting "spanIntrinsics" False .spanIntrinsics (\b c -> { c | spanIntrinsics = b })
     , ProfileSetting "stringTemplates" True stringTemplatesOn (\b c -> { c | stringTemplates = Just b })
+    , ProfileSetting "valueEqTypes" True .valueEqTypes (\b c -> { c | valueEqTypes = b })
     , ProfileSetting "projectionLayouts" True .projectionLayouts (\b c -> { c | projectionLayouts = b })
     ]
 

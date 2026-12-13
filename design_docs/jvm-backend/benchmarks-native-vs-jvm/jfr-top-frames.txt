@@ -1,0 +1,70 @@
+== string-search-contains-utf8 (1167 samples, top frames <- callers)
+    652 eco.runtime.EStrs.flatOf line: 526 <- eco.runtime.EStrs.indexOf line: 1451 <- eco.kernel.elm.String.contains line: 426
+    511 eco.runtime.EStrs.indexOf line: 1461 <- eco.kernel.elm.String.contains line: 426 <- Bench_lambda_2427$cap
+      1 java.util.zip.CRC32.update line: 77 <- java.util.zip.Checksum.update line: 58 <- jdk.internal.loader.URLClassPath$JarLoader$1.getBytes line: 739
+      1 java.util.HashMap$EntryIterator.<init> line: 1662 <- java.util.HashMap$EntrySet.iterator line: 1132 <- java.util.AbstractCollection.toArray line: 188
+      1 java.lang.invoke.MethodHandle.<init> line: 484 <- java.lang.invoke.DirectMethodHandle.<init> line: 60 <- java.lang.invoke.DirectMethodHandle.make line: 110
+
+== string-search-indexes-rope (1166 samples, top frames <- callers)
+    684 eco.kernel.elm.String.indexes line: 452 <- Bench_lambda_2416$cap <- List_map_$_3242
+    468 eco.runtime.EStrs.indexOf line: 1461 <- eco.kernel.elm.String.indexes line: 447 <- Bench_lambda_2416$cap
+      9 jdk.internal.util.ArraysSupport.mismatch line: 563 <- java.util.Arrays.equals line: 2707 <- eco.runtime.EStrs.regionEq line: 1296
+      1 eco.runtime.Structural.lists line: 509 <- eco.runtime.Structural.notSame line: 231 <- eco.runtime.Structural.nested line: 314
+      1 eco.runtime.Structural.lists line: 477 <- eco.runtime.Structural.notSame line: 231 <- eco.runtime.Structural.nested line: 314
+
+== string-eq-prefix (1168 samples, top frames <- callers)
+   1027 _tail_mono_inline_4498_95516$cap <- _tail_mono_inline_4486_39934$cap <- StringCompare_countPairs_$_3264
+    130 eco.runtime.EStrs.flat line: 515 <- eco.runtime.EStrs.flatOf line: 526 <- eco.runtime.EStrs.equalSlow line: 1280
+      3 _tail_mono_inline_4486_39934$cap <- StringCompare_countPairs_$_3264 <- StringCompare_benchEqPrefix_$_2289
+      2 eco.runtime.Rt.stringEq line: 375 <- _tail_mono_inline_4498_95516$cap <- _tail_mono_inline_4486_39934$cap
+      1 sun.net.www.protocol.jar.Handler.parseURL line: 138 <- java.net.URL.<init> line: 761 <- java.net.URL.<init> line: 627
+
+== string-search-indexes-utf8 (1169 samples, top frames <- callers)
+    742 eco.kernel.elm.String.indexes line: 452 <- Bench_lambda_2416$cap <- List_map_$_3242
+    409 eco.runtime.EStrs.indexOf line: 1461 <- eco.kernel.elm.String.indexes line: 447 <- Bench_lambda_2416$cap
+      9 eco.runtime.EStrs.flatOf line: 526 <- eco.runtime.EStrs.indexOf line: 1451 <- eco.kernel.elm.String.indexes line: 447
+      1 sun.nio.fs.NativeBuffers.copyCStringToNativeBuffer line: 144 <- sun.nio.fs.UnixNativeDispatcher.copyToNativeBuffer line: 49 <- sun.nio.fs.UnixNativeDispatcher.fstatat2 line: 307
+      1 jdk.internal.util.ArraysSupport.mismatch line: 563 <- java.util.Arrays.equals line: 2707 <- eco.runtime.EStrs.regionEq line: 1296
+
+== string-search-contains-rope (1170 samples, top frames <- callers)
+    668 eco.runtime.EStrs.flatOf line: 526 <- eco.runtime.EStrs.indexOf line: 1451 <- eco.kernel.elm.String.contains line: 426
+    495 eco.runtime.EStrs.indexOf line: 1461 <- eco.kernel.elm.String.contains line: 426 <- Bench_lambda_2427$cap
+      1 java.util.Arrays.equals line: 2707 <- eco.runtime.EStrs.regionEq line: 1296 <- eco.runtime.EStrs.indexOf line: 1462
+      1 java.util.Arrays.copyOf line: 3537 <- java.lang.AbstractStringBuilder.ensureCapacityNewCoder line: 285 <- java.lang.AbstractStringBuilder.append line: 656
+      1 java.net.URL.<init> line: 691 <- java.net.URL.<init> line: 627 <- jdk.internal.loader.URLClassPath$JarLoader.createResource line: 712
+
+== bytes-frame (1125 samples, top frames <- callers)
+    335 eco.kernel.elm.bytes.Encoder.write line: 170 <- eco.kernel.elm.bytes.Encoder.encode line: 108 <- eco.kernel.elm.Bytes.encode line: 110
+    225 Bytes_Encode_getWidths_$_2556 <- BytesFrame_encodeTriangle_$_3553 <- List_map_$_3554
+    213 eco.kernel.elm.bytes.Encoder.write line: 171 <- eco.kernel.elm.bytes.Encoder.encode line: 108 <- eco.kernel.elm.Bytes.encode line: 110
+    173 eco.kernel.elm.Bytes.width line: 89 <- Bytes_Encode_getWidth_$_2558 <- Bytes_Encode_getWidths_$_2556
+     46 eco.runtime.ListBuilder.buildO line: 116 <- List_map_$_3554 <- BytesFrame_encodeFrame_$_3560
+
+== floyd-warshall (1166 samples, top frames <- callers)
+   1146 Array_getHelp_$_871 <- Array_get_$_833 <- Bench_lambda_4560$cap
+      6 _tail_go_70345$cap <- FloydWarshall_relax_$_5585 <- List_foldl_$_5587
+      5 Array_setHelp_$_866 <- Array_setHelp_$_866 <- Array_set_$_834
+      2 Array_getHelp_$_871 <- Array_get_$_833 <- Bench_lambda_4503$cap
+      1 java.util.concurrent.ConcurrentHashMap.get line: 951 <- java.lang.ClassLoader.getDefinedPackage line: 2129 <- jdk.internal.loader.BuiltinClassLoader.getAndVerifyPackage line: 816
+
+== matmul (1165 samples, top frames <- callers)
+    583 _tail_go_70498$cap <- MatMul_dot_$_5605 <- Bench_lambda_4577$cap
+    568 eco.runtime.JsArrays.getDouble line: 125 <- eco.kernel.elm.JsArray.unsafeGet_Int$JO_D line: 207 <- Array_get_$_2697
+      2 eco.runtime.JsArrays.get line: 101 <- eco.runtime.JsArrays.boxedAt line: 140 <- eco.kernel.elm.JsArray.unsafeGet_Int line: 197
+      2 Bench_lambda_4591$cap <- Array_map_$_5615 <- Bench_lambda_4584$cap
+      1 jdk.internal.loader.BuiltinClassLoader.loadClassOrNull line: 619 <- jdk.internal.loader.BuiltinClassLoader.loadClass line: 578 <- java.lang.ClassLoader.loadClass line: 502
+
+== array-get-seq-1m (1158 samples, top frames <- callers)
+   1144 Array_getHelp_$_871 <- Array_get_$_833 <- ArrayRead_sumInts_$_2667
+     11 ArrayRead_sumInts_$_2667 <- ArrayRead_passesInts_$_2665 <- ArrayRead_readInts_$_2663
+      1 java.lang.invoke.Invokers.callSiteForm line: 582 <- java.lang.invoke.Invokers.linkToTargetMethod line: 575 <- java.lang.invoke.MethodHandleNatives.linkCallSiteImpl line: 263
+      1 eco.runtime.TypeTable.splitLines line: 199 <- eco.runtime.TypeTable.parse line: 131 <- eco.runtime.TypeTable.register line: 116
+      1 eco.kernel.elm.JsArray.initializeFromListImpl line: 153 <- eco.kernel.elm.JsArray.initializeFromList_Int line: 168 <- Array_compressNodes_$_883
+
+== list-take-drop (1125 samples, top frames <- callers)
+    332 eco.runtime.ListOps.take line: 878 <- List_take_$_2510 <- Bench_lambda_2983$cap
+    163 eco.runtime.ListOps.drop line: 887 <- List_drop_$_146 <- Bench_lambda_2983$cap
+    159 List_foldl_$_694 <- Bench_lambda_2983$cap <- _tail_mono_inline_4864_48549$cap
+    150 eco.runtime.shape.ConsJ.withTail line: 34 <- eco.runtime.ListOps.copyCells line: 31 <- eco.runtime.ListOps.take line: 881
+    143 java.util.ArrayList.grow line: 234 <- java.util.ArrayList.grow line: 245 <- java.util.ArrayList.add line: 484
+

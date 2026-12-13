@@ -65,6 +65,7 @@ set(_eco_jvm_lowering_srcs
     EcoToJvmClosures.cpp
     EcoToJvmList.cpp
     EcoToJvmHash.cpp
+    EcoToJvmEquality.cpp
     EcoToJvmArray.cpp
     EcoToJvmUncons.cpp
     EcoToJvmString.cpp

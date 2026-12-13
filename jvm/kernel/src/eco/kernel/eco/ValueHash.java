@@ -432,7 +432,7 @@ public final class ValueHash {
 
         /** A constructor: the Json forms (at any depth), else within the bounds a Dict, a SeqDict or fields. */
         private void custom(Custom c, int depth) {
-            int tag = c.tag;
+            int tag = c.tag();
             if (tag >= JSON_INT && tag <= JSON_VIEW) {
                 jsonNode(c, depth);
                 return;
@@ -488,7 +488,7 @@ public final class ValueHash {
         /** A list: {@code kList}, the elements (one item each) read in their cells' kinds, {@code kListEnd}. */
         private void list(Cons first, int depth) {
             mix(K_LIST);
-            for (Object q = first; q instanceof Cons c && items > 0; q = c.tail) {
+            for (Object q = first; q instanceof Cons c && items > 0; q = c.tail()) {
                 items--;
                 switch (c.headKind()) {
                     case Shapes.KIND_INT -> {
@@ -513,24 +513,34 @@ public final class ValueHash {
          */
         private void array(Object p, int depth) {
             mix(K_ARRAY);
-            if (p instanceof Object[] a) {
-                for (int i = 0; i < a.length && items > 0; ++i, --items) {
-                    boxed(a[i], depth + 1);
+            switch (JsArrays.kind(p)) {
+                case Shapes.KIND_BOXED -> {
+                    Object[] a = JsArrays.objectsOf(p);
+                    for (int i = 0; i < a.length && items > 0; ++i, --items) {
+                        boxed(a[i], depth + 1);
+                    }
                 }
-            } else if (p instanceof long[] a) {
-                for (int i = 0; i < a.length && items > 0; ++i, --items) {
-                    mix(K_INT);
-                    mix64(a[i]);
+                case Shapes.KIND_INT -> {
+                    long[] a = JsArrays.longsOf(p);
+                    for (int i = 0; i < a.length && items > 0; ++i, --items) {
+                        mix(K_INT);
+                        mix64(a[i]);
+                    }
                 }
-            } else if (p instanceof double[] a) {
-                for (int i = 0; i < a.length && items > 0; ++i, --items) {
-                    floatValue(a[i]);
+                case Shapes.KIND_FLOAT -> {
+                    double[] a = JsArrays.doublesOf(p);
+                    for (int i = 0; i < a.length && items > 0; ++i, --items) {
+                        floatValue(a[i]);
+                    }
                 }
-            } else if (p instanceof int[] a) {
-                for (int i = 0; i < a.length && items > 0; ++i, --items) {
-                    mix(K_CHAR);
-                    mix(a[i]);
+                case Shapes.KIND_CHAR -> {
+                    int[] a = JsArrays.charsOf(p);
+                    for (int i = 0; i < a.length && items > 0; ++i, --items) {
+                        mix(K_CHAR);
+                        mix(a[i]);
+                    }
                 }
+                default -> { }
             }
         }
 

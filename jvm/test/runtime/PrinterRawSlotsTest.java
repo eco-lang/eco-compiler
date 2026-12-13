@@ -9,6 +9,7 @@ import eco.runtime.Shapes;
 import eco.runtime.TypeTable;
 import java.util.StringJoiner;
 import runtime.support.T;
+import runtime.support.V;
 
 /**
  * The printer's raw-slot paths (phase 4 sub-plan 08: a primitive printed from its raw value, never boxed)
@@ -32,9 +33,7 @@ public final class PrinterRawSlotsTest {
     private static final int[] CHARS = {'a', 'q', '\'', '\\', '\n', 0, 0x7F, 0xE9, 0xD800, 0x1F600};
 
     public static void main(String[] args) throws InterruptedException {
-        Thread th = new Thread(null, PrinterRawSlotsTest::body, "printer-raw-test", 512L << 20);
-        th.start();
-        th.join();
+        T.onThread("printer-raw-test", 512L << 20, PrinterRawSlotsTest::body);
     }
 
     private static Object box(int k, long bits) {
@@ -87,8 +86,8 @@ public final class PrinterRawSlotsTest {
                         }
                         for (int wk = 0; wk <= 3; wk++) {
                             long word = ((long) wk << 30) | (type < 0 ? 0x3FFFFFFF : type);
-                            String want = Printer.dbgText(new Object[] {"v", b}, new long[] {4, word});
-                            String got = Printer.dbgTextRaw("v", 4, k, k == 1 ? bits : 0,
+                            String want = Printer.dbgText(new Object[] {V.s("v"), b}, new long[] {4, word});
+                            String got = Printer.dbgTextRaw(V.s("v"), 4, k, k == 1 ? bits : 0,
                                     k == 2 ? Double.longBitsToDouble(bits) : 0, k == 3 ? (int) bits : 0, word);
                             checks++;
                             if (!want.equals(got)) {

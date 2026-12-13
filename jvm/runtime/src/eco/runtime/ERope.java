@@ -12,7 +12,10 @@ package eco.runtime;
  * walks a rope recursively: every reader uses a loop or an explicit stack (H4). A reader that
  * needs indexed access flattens the rope once through {@link EStrs#flat(ERope)}, which caches the
  * copy in {@link #flat} (written once, racy-benign: an {@code EStr} has final fields). The raw
- * CRC32C state is cached in {@link #hash} (0 = not computed).
+ * CRC32C state is cached in {@link #hash} (0 = not computed): given at build from the parts'
+ * states when native would give it (HEAP_088 policy 4, {@link EStrs#composeTwo}), else composed
+ * from the children's on first hash (native {@code rawFill}), never by flattening; {@link EStrs#equal}
+ * answers two long Strings with differing cached states without reading a unit.
  *
  * <p>Not a {@code CharSequence}: a rope never goes to a JDK API; flatten it first
  * ({@link EStrs#flat(Object)}) or convert it ({@link EStrs#toJava}). {@code equals}/{@code hashCode}

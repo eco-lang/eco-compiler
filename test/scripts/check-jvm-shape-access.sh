@@ -22,9 +22,12 @@
 #     constructor, outside the allowed classes: the shape classes themselves, eco.runtime.Shapes and
 #     eco.runtime.Rt (generated code's construction entry points), and in jvm/test the hand-written
 #     generated-class examples (eco/program/shapes/support/*) and eco.runtime.ShapeClassesTest, which
-#     checks the families' fields and the generic classes on purpose. Working on bytecode makes the
-#     check exact: it sees only real member references, never an unrelated identifier spelled `.a` or
-#     `.head`, and it also sees method references (GenericCons::new) and accesses inside lambdas.
+#     checks the families' fields and the generic classes on purpose, and
+#     eco.runtime.StructuralAgreementTest, which builds the forms Shapes cannot (a short generic
+#     class beside its fixed family, a boxed cons cell holding a raw number) to compare them. Working on
+#     bytecode makes the check exact: it sees only real member references, never an unrelated
+#     identifier spelled `.a` or `.head`, and it also sees method references (GenericCons::new) and
+#     accesses inside lambdas.
 #
 # Usage: test/scripts/check-jvm-shape-access.sh
 #   JDK   default build/toolchain/jdk (javac and javap from its bin/)
@@ -66,7 +69,7 @@ awk '
     cls = $2
     sub(/^.*\/(test-)?classes\//, "", cls)
     sub(/\.class$/, "", cls)
-    allowed = (cls ~ /^eco\/runtime\/(Record|Custom|Tuple2|Tuple3|Cons|Generic(Record|Custom|Tuple2|Tuple3|Cons)|Shapes|Rt|ShapeClassesTest)$/ ||
+    allowed = (cls ~ /^eco\/runtime\/(Record|Custom|Tuple2|Tuple3|Cons|Generic(Record|Custom|Tuple2|Tuple3|Cons)|Shapes|Rt|ShapeClassesTest|StructuralAgreementTest)$/ ||
                cls ~ /^eco\/runtime\/shape\/[A-Za-z0-9]+$/ || cls ~ /^eco\/program\/shapes\/support\/[A-Za-z0-9]+$/)
     next
 }

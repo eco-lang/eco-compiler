@@ -340,9 +340,7 @@ u
     public static void main(String[] args) throws InterruptedException {
         // The printer runs on the Elm thread, whose stack is large (EcoMain); the depth-limit case
         // needs more than the launcher's main thread has.
-        Thread th = new Thread(null, PrinterTest::body, "printer-test", 512L << 20);
-        th.start();
-        th.join();
+        T.onThread("printer-test", 512L << 20, PrinterTest::body);
     }
 
     private static void body() {
@@ -350,30 +348,30 @@ u
 
         // --- EraseWrapperDebugTest ----------------------------------------------------------------
         TypeTable.register(new String[] {ERASE_WRAPPER_DEBUG});
-        Object box = ctor(0, "x");
-        t.eq("one", "one: Box \"x\"\n", dbg("one", 0, box, 1));
-        t.eq("nested", "nested: Box (Box \"y\")\n", dbg("nested", 0, ctor(0, ctor(0, "y")), 2));
-        t.eq("list", "list: [Box \"a\",Box \"b\"]\n", dbg("list", 0, list(ctor(0, "a"), ctor(0, "b")), 4));
-        t.eq("tuple", "tuple: (Box \"a\",3)\n", dbg("tuple", 0, t2(ctor(0, "a"), i(3)), 6));
+        Object box = ctor(0, s("x"));
+        t.eq("one", "one: Box \"x\"\n", dbg(s("one"), 0, box, 1));
+        t.eq("nested", "nested: Box (Box \"y\")\n", dbg(s("nested"), 0, ctor(0, ctor(0, s("y"))), 2));
+        t.eq("list", "list: [Box \"a\",Box \"b\"]\n", dbg(s("list"), 0, list(ctor(0, s("a")), ctor(0, s("b"))), 4));
+        t.eq("tuple", "tuple: (Box \"a\",3)\n", dbg(s("tuple"), 0, t2(ctor(0, s("a")), i(3)), 6));
         t.eq("record", "record: { tag = Tag [1,2], w = Box \"r\" }\n",
-                dbg("record", 0, rec(ctor(0, list(i(1), i(2))), ctor(0, "r")), 9));
-        t.eq("maybe", "maybe: Just (Box \"m\")\n", dbg("maybe", 0, just(ctor(0, "m")), 10));
-        Object dict = dict(new Object[] {i(1)}, new Object[] {ctor(0, "d")});
-        t.eq("dict", "dict: Dict.fromList [(1,Box \"d\")]\n", dbg("dict", 0, dict, 14));
+                dbg(s("record"), 0, rec(ctor(0, list(i(1), i(2))), ctor(0, s("r"))), 9));
+        t.eq("maybe", "maybe: Just (Box \"m\")\n", dbg(s("maybe"), 0, just(ctor(0, s("m"))), 10));
+        Object dict = dict(new Object[] {i(1)}, new Object[] {ctor(0, s("d"))});
+        t.eq("dict", "dict: Dict.fromList [(1,Box \"d\")]\n", dbg(s("dict"), 0, dict, 14));
         Object set = ctor(0, dict(new Object[] {i(1), i(2), i(3)}, new Object[] {UNIT, UNIT, UNIT}));
-        t.eq("set", "set: Set.fromList [1,2,3]\n", dbg("set", 0, set, 17));
-        Object set2 = ctor(0, dict(new Object[] {"p", "q"}, new Object[] {UNIT, UNIT}));
-        t.eq("setOfWrapped", "setOfWrapped: Set.fromList [\"p\",\"q\"]\n", dbg("setOfWrapped", 0, set2, 19));
-        t.eq("str", "str: \"Box \\\"s\\\"\"\n", dbg("str", 0, Rt.debugToString(ctor(0, "s"), 1), 0));
+        t.eq("set", "set: Set.fromList [1,2,3]\n", dbg(s("set"), 0, set, 17));
+        Object set2 = ctor(0, dict(new Object[] {s("p"), s("q")}, new Object[] {UNIT, UNIT}));
+        t.eq("setOfWrapped", "setOfWrapped: Set.fromList [\"p\",\"q\"]\n", dbg(s("setOfWrapped"), 0, set2, 19));
+        t.eq("str", "str: \"Box \\\"s\\\"\"\n", dbg(s("str"), 0, Rt.debugToString(ctor(0, s("s")), 1), 0));
         Object fn = ctor(0, Closure.ofFn1(x -> x));
-        t.eq("fn", "fn: Fn <function>\n", dbg("fn", 0, fn, 21));
+        t.eq("fn", "fn: Fn <function>\n", dbg(s("fn"), 0, fn, 21));
         t.eq("recFloatWrapper", "recFloatWrapper: { a = \"x\", q = Q 1.5 }\n",
-                dbg("recFloatWrapper", 0, rec("x", ctor(0, f(1.5))), 24));
+                dbg(s("recFloatWrapper"), 0, rec(s("x"), ctor(0, f(1.5))), 24));
         t.eq("recIntWrapper", "recIntWrapper: { n = N 7, s = \"t\" }\n",
-                dbg("recIntWrapper", 0, rec(ctor(0, i(7)), "t"), 26));
+                dbg(s("recIntWrapper"), 0, rec(ctor(0, i(7)), s("t")), 26));
         t.eq("empty Dict", "Dict.fromList []", show(RBEMPTY, 14));
         Object bigDict = dict(new Object[] {i(1), i(2), i(3), i(4), i(5)},
-                new Object[] {ctor(0, "a"), ctor(0, "b c"), ctor(0, ""), ctor(0, "d"), ctor(0, "e")});
+                new Object[] {ctor(0, s("a")), ctor(0, s("b c")), ctor(0, s("")), ctor(0, s("d")), ctor(0, s("e"))});
         t.eq("Dict in key order", "Dict.fromList [(1,Box \"a\"),(2,Box \"b c\"),(3,Box \"\"),(4,Box \"d\"),(5,Box \"e\")]",
                 show(bigDict, 14));
         t.eq("Maybe Nothing is Empty", "Nothing", show(NOTHING, 10));
@@ -381,15 +379,15 @@ u
         // --- DictTupleListKeyTest --------------------------------------------------------------------
         TypeTable.register(new String[] {DICT_TUPLE_LIST_KEY.substring(0, 100), DICT_TUPLE_LIST_KEY.substring(100)});
         t.eq("keys", "keys: [(0,[]),(0,[1]),(0,[2])]\n",
-                dbg("keys", 2, list(t2(i(0), NIL), t2(i(0), list(i(1))), t2(i(0), list(i(2)))), 6));
-        t.eq("hasEmpty", "hasEmpty: True\n", dbg("hasEmpty", 2, b(true), 7));
-        t.eq("emptyValue", "emptyValue: Just \"e\"\n", dbg("emptyValue", 2, just("e"), 8));
+                dbg(s("keys"), 2, list(t2(i(0), NIL), t2(i(0), list(i(1))), t2(i(0), list(i(2)))), 6));
+        t.eq("hasEmpty", "hasEmpty: True\n", dbg(s("hasEmpty"), 2, b(true), 7));
+        t.eq("emptyValue", "emptyValue: Just \"e\"\n", dbg(s("emptyValue"), 2, just(s("e")), 8));
         t.eq("Just \"\"", "Just \"\"", show(just(s("")), 8));
 
         // --- CharAstralArrayTest: elm/core Array --------------------------------------------------------
         TypeTable.register(new String[] {CHAR_ASTRAL_ARRAY});
-        t.eq("arr_push", "arr_push: Just 128512\n", dbg("arr_push", 2, just(i(128512)), 4));
-        t.eq("arr_string_ok", "arr_string_ok: True\n", dbg("arr_string_ok", 2, b(true), 5));
+        t.eq("arr_push", "arr_push: Just 128512\n", dbg(s("arr_push"), 2, just(i(128512)), 4));
+        t.eq("arr_string_ok", "arr_string_ok: True\n", dbg(s("arr_string_ok"), 2, b(true), 5));
         Object arr = ctor(0, i(2), i(5), new Object[0], new Object[] {c('a'), c('b')});
         t.eq("array char", "Array.fromList ['a','b']", show(arr, 12));
         Object leaf1 = ctor(1, (Object) new Object[] {c('x'), c(0x1F600)});
@@ -413,7 +411,7 @@ u
         t.eq("Char astral", "'😀'", show(c(0x1F600), 3));
         t.eq("Char lone surrogate", "'�'", show(c(0xD800), 3));
         t.eq("String escapes", "\"a\\\"b\\\\c\\n\\t\\r\\v\\0'é😀�\"",
-                show("a\"b\\c\n\t\r\u000B\u0000'é😀\uD800", 0));
+                show(s("a\"b\\c\n\t\r\u000B\u0000'é😀\uD800"), 0));
         t.eq("empty String", "\"\"", show(NIL, 0));
         t.eq("Bool", "False", show(b(false), 4));
         t.eq("Unit", "()", show(UNIT, 5));
@@ -427,16 +425,16 @@ u
         t.eq("record fields by name", "{ bold = True, count = 42 }", show(rec(i(42), b(true)), 9));
         t.eq("empty record", "{}", show(UNIT, 10));
         t.eq("function", "<function>", show(Closure.ofFn1(x -> x), 11));
-        t.eq("tuple3", "(2.5,'z',\"s p\")", show(t3(f(2.5), c('z'), "s p"), 12));
-        t.eq("Results", "[Ok 1,Err \"bad\",Err \"\"]", show(list(ctor(0, i(1)), ctor(1, "bad"), ctor(1, NIL)), 14));
+        t.eq("tuple3", "(2.5,'z',\"s p\")", show(t3(f(2.5), c('z'), s("s p")), 12));
+        t.eq("Results", "[Ok 1,Err \"bad\",Err \"\"]", show(list(ctor(0, i(1)), ctor(1, s("bad")), ctor(1, NIL)), 14));
         t.eq("Order", "LT EQ GT", show(Rt.LT, 15) + " " + show(Rt.EQ, 15) + " " + show(Rt.GT, 15));
         t.eq("unknown nullary tag", "<ctor 7>", show(ctor(7), 15));
         t.eq("constructor of another type", "<internals>", show(ctor(9, i(1)), 15));
         t.eq("type variable: untyped", "[1,2.5,'c',\"s\",True,<empty>]",
-                show(list(i(1), f(2.5), c('c'), "s", b(true), NIL), 16));
+                show(list(i(1), f(2.5), c('c'), s("s"), b(true), NIL), 16));
         t.eq("parenthesised record-free argument", "Box (Just 2)", show(ctor(0, just(i(2))), 18));
         t.eq("bracketed argument is not parenthesised", "Wrap [1,2]", show(ctor(0, list(i(1), i(2))), 20));
-        t.eq("string argument with a space", "Wrap \"a b\"", show(ctor(0, "a b"), 20));
+        t.eq("string argument with a space", "Wrap \"a b\"", show(ctor(0, s("a b")), 20));
         t.eq("escaped field name", "{ \\sl\\ash\\ = 1 }", show(rec(i(1)), 21));
 
         // Nesting deeper than 1000 prints "..." (kMaxPrintDepth).
@@ -453,36 +451,36 @@ u
         t.eq("nested ctor", "Nest (Nest End)", show(shallow, 19));
 
         // eco.dbg forms.
-        t.eq("raw Int operand (kind bits)", "n: 5\n", dbg("n", 0, i(5), (1L << 30) | 1));
-        t.eq("raw Float operand", "x: 2.5\n", dbg("x", 0, f(2.5), (2L << 30) | 2));
-        t.eq("raw Char operand", "c: 'q'\n", dbg("c", 0, c('q'), (3L << 30) | 3));
-        t.eq("raw operand of a polymorphic type", "p: 7\n", dbg("p", 0, i(7), (1L << 30) | 16));
+        t.eq("raw Int operand (kind bits)", "n: 5\n", dbg(s("n"), 0, i(5), (1L << 30) | 1));
+        t.eq("raw Float operand", "x: 2.5\n", dbg(s("x"), 0, f(2.5), (2L << 30) | 2));
+        t.eq("raw Char operand", "c: 'q'\n", dbg(s("c"), 0, c('q'), (3L << 30) | 3));
+        t.eq("raw operand of a polymorphic type", "p: 7\n", dbg(s("p"), 0, i(7), (1L << 30) | 16));
         t.eq("empty label is the Empty constant", "<null>: 1\n", dbg(NIL, 0, i(1), 1));
-        t.eq("label with a lone surrogate", "a�b: 1\n", dbg("a\uD800b", 0, i(1), 1));
+        t.eq("label with a lone surrogate", "a�b: 1\n", dbg(s("a\uD800b"), 0, i(1), 1));
         t.eq("not a String label: one value per line", "1\n2\n", dbg(i(1), 1, i(2), 1));
         t.eq("three operands", "\"a\"\n1\n[]\n",
-                DebugOutput.capture(() -> Rt.dbg(new Object[] {"a", i(1), NIL}, new long[] {0, 1, 6})));
+                DebugOutput.capture(() -> Rt.dbg(new Object[] {s("a"), i(1), NIL}, new long[] {0, 1, 6})));
 
         // Debug.toString of a raw slot, and the untyped printer.
         t.eq("toString raw Float slot", "0.1", Rt.str(Rt.debugToStringSlot(f(0.1), 2, 2)));
         t.eq("toString raw Char slot without a type", "'x'", Rt.str(Rt.debugToStringSlot(c('x'), 3, -1)));
         t.eq("untyped Custom", "Ctor3 1 (Ctor0 \"a\") <empty>",
-                Rt.str(Rt.debugToStringUntyped(ctor(3, i(1), ctor(0, "a"), NIL))));
+                Rt.str(Rt.debugToStringUntyped(ctor(3, i(1), ctor(0, s("a")), NIL))));
         t.eq("untyped list-shaped Custom prints as a list", "[1]", Rt.str(Rt.debugToStringUntyped(ctor(1, i(1), NIL))));
-        t.eq("untyped Record", "{ f0 = 1, f1 = \"x\" }", Rt.str(Rt.debugToStringUntyped(rec(i(1), "x"))));
+        t.eq("untyped Record", "{ f0 = 1, f1 = \"x\" }", Rt.str(Rt.debugToStringUntyped(rec(i(1), s("x")))));
         t.eq("untyped NullCons", "<ctor 2>", Rt.str(Rt.debugToStringUntyped(ctor(2))));
         t.eq("untyped JsArray", "Array.fromList [1,'c']",
                 Rt.str(Rt.debugToStringUntyped(new Object[] {i(1), c('c')})));
         t.eq("type id out of range: untyped", "(1,2)", show(t2(i(1), i(2)), 999));
-        t.eq("Debug.toString sanitises", "\"�\"", show("\uDC00", 0));
+        t.eq("Debug.toString sanitises", "\"�\"", show(s("\uDC00"), 0));
 
         // A TypedWrapper (eco/system's Hash.Hashed) prints as its value at the type of the type's one
         // constructor field (RuntimeExports.cpp:4503-4525); untyped when there is no such field.
         TypeTable.register(new String[] {"ecotypetable 1\ntypes 4\n0 0 0\n1 4 0 1\n2 4 1 1\n3 0 4\n"
                 + "fields 1\n1 0\nctors 2\n0 0 0 1\n0 0 1 0\nstrings 2\nHashed\nfield0\n"});
         t.eq("TypedWrapper prints its value typed", "5", show(new Wrapper(i(5)), 1));
-        t.eq("TypedWrapper in dbg", "h: 5\n", dbg("h", 3, new Wrapper(i(5)), 1));
-        t.eq("TypedWrapper without a field type prints untyped", "\"s\"", show(new Wrapper("s"), 2));
+        t.eq("TypedWrapper in dbg", "h: 5\n", dbg(s("h"), 3, new Wrapper(i(5)), 1));
+        t.eq("TypedWrapper without a field type prints untyped", "\"s\"", show(new Wrapper(s("s")), 2));
 
         // A long list prints iteratively.
         Object longList = NIL;

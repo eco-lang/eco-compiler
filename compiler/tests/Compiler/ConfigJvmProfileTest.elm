@@ -63,6 +63,7 @@ profileJson =
   "arrayTemplates": true,
   "spanIntrinsics": false,
   "stringTemplates": true,
+  "valueEqTypes": true,
   "projectionLayouts": true
 }
 """

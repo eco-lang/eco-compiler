@@ -1,13 +1,13 @@
 package eco.kernel.eco;
 
+import eco.program.shapes.support.SlottedJO;
+import eco.program.shapes.support.SlottedO2;
 import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
-import eco.runtime.HashSlot;
 import eco.runtime.Shapes;
 import eco.runtime.Structural;
 import eco.runtime.shape.CustomJO;
-import eco.runtime.shape.CustomO2;
 import java.util.Random;
 import kernel.support.KT;
 
@@ -23,44 +23,6 @@ import kernel.support.KT;
  */
 public final class HashOpsTest {
     private HashOpsTest() {}
-
-    /** A hash-slotted constructor of layout C:OO, as the lowering's eco/program/shapes/CustomO2$H. */
-    static final class SlottedO2 extends CustomO2 implements HashSlot {
-        int slot;
-
-        SlottedO2(int tag, Object a, Object b) {
-            super(tag, a, b);
-        }
-
-        @Override
-        public int getHashSlot() {
-            return slot;
-        }
-
-        @Override
-        public void setHashSlot(int h) {
-            slot = h;
-        }
-    }
-
-    /** A hash-slotted constructor of layout C:JO. */
-    static final class SlottedJO extends CustomJO implements HashSlot {
-        int slot;
-
-        SlottedJO(int tag, long a, Object b) {
-            super(tag, a, b);
-        }
-
-        @Override
-        public int getHashSlot() {
-            return slot;
-        }
-
-        @Override
-        public void setHashSlot(int h) {
-            slot = h;
-        }
-    }
 
     static final long OFFSET = 2166136261L;
     static final Random R = new Random(20261213);

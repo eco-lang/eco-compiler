@@ -508,16 +508,25 @@ public final class ClosureClassesTest {
     /** The deepest level {@code body} reaches on a fresh 1 MB stack. */
     static long probe(Runnable body) throws InterruptedException {
         long[] out = new long[1];
+        Throwable[] failure = new Throwable[1];
         Thread th = new Thread(null, () -> {
             Prog.deepest = 0;
             try {
                 body.run();
             } catch (StackOverflowError e) {
                 out[0] = Prog.deepest;
+            } catch (Throwable e) {
+                failure[0] = e;
             }
         }, "depth", 1L << 20);
         th.start();
         th.join();
+        if (failure[0] != null) {
+            // Any other failure on the probe thread fails the test (it must not exit 0 unnoticed).
+            System.out.println("FAIL depth probe threw " + failure[0]);
+            failure[0].printStackTrace(System.out);
+            System.exit(1);
+        }
         return out[0];
     }
 

@@ -5,6 +5,7 @@
 #include "CodeBuilder.h"
 #include "JvmSsaBuilder.h"
 #include "EcoToJvmClosures.h"
+#include "EcoToJvmEquality.h"
 #include "EcoToJvmFunction.h"
 #include "EcoToJvmShapes.h"
 
@@ -35,8 +36,8 @@ bool knownFuncAttr(llvm::StringRef n) {
 }
 
 // Converts every program class with the partition in `syms`. Returns false on an error.
-bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, const ConvertOptions &opts,
-                    ModuleBuilder &builder, std::vector<std::string> &errors) {
+bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, const equality::EqPlan &eqs,
+                    const ConvertOptions &opts, ModuleBuilder &builder, std::vector<std::string> &errors) {
     bool ok = true;
     for (const std::string &cls : syms.classes) {
         std::unique_ptr<ClassBuilder> cw_owner = builder.newClass(cls);
@@ -53,7 +54,7 @@ bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, co
                     ok = false;
                 }
             }
-            FunctionConverter fc(syms, plan, cw, f, lits);
+            FunctionConverter fc(syms, plan, cw, f, lits, &eqs);
             if (std::string e = fc.run(); !e.empty()) {
                 errors.push_back(e);
                 ok = false;
@@ -109,6 +110,11 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
     // Symbols and classes.
     SymbolMap syms;
     closures::ClosurePlan plan;
+    // The module's layout classes (shapes.md §5), needed by the equality plan and emitted below.
+    std::vector<std::string> shape_keys = shapes::collectLayoutKeys(module);
+    // Typed equality (H14 stage 2): the eq$ methods the module's typed eco.value.eq sites call.
+    equality::EqPlan eqs;
+    eqs.build(module, opts.partition.package, shape_keys);
     {
         std::vector<std::string> errs;
         buildSymbolMap(module, opts.partition, syms, errs);
@@ -121,7 +127,7 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
             errors.insert(errors.end(), errs.begin(), errs.end());
             return false;
         }
-        if (!convertClasses(syms, plan, opts, builder, errs)) {
+        if (!convertClasses(syms, plan, eqs, opts, builder, errs)) {
             errors.insert(errors.end(), errs.begin(), errs.end());
             return false;
         }
@@ -137,7 +143,6 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
     // order.
     // A layout built with hash_slot also gets its hash-slotted subclass <Layout>$H, and its own
     // class (when the program makes it) is then not final.
-    std::vector<std::string> shape_keys = shapes::collectLayoutKeys(module);
     std::vector<std::string> slotted = shapes::collectSlottedLayouts(module);
     for (const std::string &key : shape_keys) {
         bool open = key[0] == 'C' && std::binary_search(slotted.begin(), slotted.end(), key.substr(2));
@@ -149,6 +154,12 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
         if (std::string e = shapes::emitSlottedClass(builder, letters); !e.empty()) {
             errors.push_back(e);
         }
+    }
+
+    // The typed equality class <pkg>Eq (none when no eco.value.eq carries a type_id).
+    if (std::string e = eqs.emitClass(builder); !e.empty()) {
+        errors.push_back(e);
+        return false;
     }
 
     // Globals class (non-CAF eco.global).
@@ -228,7 +239,7 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
         }
     }
     out.symbol_map = symbolMapText(syms) + plan.mapText();
-    out.closure_stats = plan.statsText();
+    out.closure_stats = plan.statsText() + eqs.statsText();
     return errors.size() == errors_before;
 }
 
