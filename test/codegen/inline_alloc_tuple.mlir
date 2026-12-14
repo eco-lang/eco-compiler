@@ -34,13 +34,17 @@ module {
     // REP_LLVM_002 barriered helper (eco.boxed_slot-tagged).
     %boxed = eco.box %a : i64 -> !eco.value
     %t2b = eco.construct.tuple2 %a, %boxed <{unboxed_bitmap = 1}> : i64, !eco.value -> !eco.value
+
+    // Tuple3 (i64, i64, f64): kinds 01|01|10 -> mask 0b100101 = 37. Built before %q1 is unboxed, so
+    // no heap read separates the two allocations: an ECO_HEAP_VALIDATE build tests the header at
+    // that read (a trap block), which would end the capacity-hoisted run in that build only.
+    %t3 = eco.construct.tuple3 %a, %p0, %f <{unboxed_bitmap = 37}> : i64, i64, f64 -> !eco.value
+
     %q1 = eco.project.tuple2 %t2b[1] : !eco.value -> !eco.value
     %q1u = eco.unbox %q1 : !eco.value -> i64
     eco.dbg %q1u : i64
     // JIT: 42
 
-    // Tuple3 (i64, i64, f64): kinds 01|01|10 -> mask 0b100101 = 37.
-    %t3 = eco.construct.tuple3 %a, %p0, %f <{unboxed_bitmap = 37}> : i64, i64, f64 -> !eco.value
     %r2 = eco.project.tuple3 %t3[2] : !eco.value -> f64
     eco.dbg %r2 : f64
     // JIT: 2.5
