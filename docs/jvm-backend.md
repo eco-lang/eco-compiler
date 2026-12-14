@@ -313,7 +313,22 @@ the native targets keep them unboxed:
   `design_docs/jvm-backend/closures.md`.
 - **Arrays.** A `JsArray` (the leaves of elm/core's `Array`) is a `long[]`,
   `double[]` or `int[]` when its elements are Ints, Floats or Chars, otherwise
-  an `Object[]`.
+  an `Object[]`. `Array.map`, `foldl` and the other callback functions with a
+  callee the compiler names run as a loop at the call site that calls it
+  directly.
+- **Strings.** A String is never a `java.lang.String`. The empty String is
+  the runtime's `Empty`; any other is an `eco.runtime.EStr` (UTF-16 units held
+  in a `byte[]` when they are all ASCII, else in a `char[]`, possibly sharing a
+  larger array) or an `eco.runtime.ERope` (a concatenation). Positions,
+  ordering, hashing and Debug output are exactly native's. A slice of more
+  than 128 units shares its source's array, `++` of more than 1,024 units makes
+  a rope, and `String.uncons (String.dropLeft i s)` takes constant time and
+  allocates nothing when its result is only taken apart. The contract is
+  `design_docs/jvm-backend/strings.md`.
+- **Equality and hashing.** `==` on a type the compiler can describe calls a
+  method generated for that type (`eco.program.Eq.eq$<id>`); other types use
+  the runtime's structural equality. `Hash.hashed` of a constructor keeps the
+  hash in the object (a generated subclass `…$H` of its class).
 - **Kernels and runtime state.** Kernels call callbacks with raw values, build
   records and tuples through typed factories, and keep Task results,
   messages, the model, port values, flags, `MVar` contents and stream queues
@@ -335,6 +350,9 @@ Run-time settings are Java system properties, given before the main class:
 | `-Deco.stack.mb=<MiB>` | Stack of the thread that runs Elm (default 1024). A deep non-tail recursion that overflows it ends the program with exit status 2 and a message naming this property |
 | `-Deco.flags=<json>` | A worker's flags, as JSON |
 | `-Deco.flags.file=<path>` | A worker's flags, as JSON in a UTF-8 file |
+| `-Deco.strings.check=true\|log` | Fail (`true`) at the first `java.lang.String` used as an Elm value, or record each such use once and go on (`log`); a check for kernel authors |
+| `-Deco.strings.check.file=<path>` | Append the String check's records to this file instead of standard error |
+| `-Deco.arrays.check=true` | Check that every array a kernel returns has the canonical class for its elements |
 
 Run programs with the serial collector, `java -XX:+UseSerialGC ...` (also
 `java -XX:+UseSerialGC -jar app.jar`). Elm runs on one thread, and the serial
@@ -379,7 +397,9 @@ cmake --build build --target jvm-e2e-compile   # compile tiers e2e and stress on
 
 On 2026-12-13, tier `e2e` passed 1,913 tests and skipped 6 (see "Skipped
 tests" below), with none failing and all 33 `-- BOXES:` tests within
-their bound (see "Counting boxes"). Tier `stress` passed all 115. A cold run of
+their bound (see "Counting boxes"). Tier `stress` passed all 115. Both ran
+with `--strings-check`, and no program used a `java.lang.String` as an Elm
+value. A cold run of
 tier `e2e` compiles about 2,000 programs with the JavaScript-hosted compiler
 first, so the first run is long and later runs recompile only what changed.
 
@@ -432,6 +452,7 @@ Useful options of `run-jvm-e2e.js` (`--help` lists them all):
 | `--no-enforce-boxes` | Report `-- BOXES:` results without failing tests (see "Counting boxes") |
 | `--box-census`, `--box-forbid` | Run every selected test under the box census / in forbid mode |
 | `--no-kernel-twins` | Lower without the kernel twin table, to compare |
+| `--strings-check[=log]` | Run every program with `-Deco.strings.check` and its own record file; a test that uses a `java.lang.String` as an Elm value fails, class `strings` |
 
 `TEST_FILTER` also works through the targets:
 
@@ -517,9 +538,15 @@ A new `.mlir` file needs a manifest row, or the self-test fails. See
 `jvm-classfile-test` (the class-file writer), `jvm-lowering-test` (the
 lowering's own fixtures) and `jvm-dialect-test` (the `jvm` dialect: verifier,
 emitter, `jvm-stackify`, `jvm-peephole`, the conversion's SSA form).
+Among the self-tests, `EStrOracleTest` checks every String operation against
+`java.lang.String` over all String forms, `EStrsTest` the String thresholds and
+hash (against the JDK's `CRC32C`), `StrCheckTest` the String check mode,
+`HashOpsTest` the typed hash helpers against the value-hash walker, and
+`StructuralAgreementTest` the structural equality and ordering against the
+walker they replaced, on random values.
 `test/scripts/jvm-check-kernel-abi.sh` checks that the Java kernels have every
 kernel method a census declares, with the descriptor `eco-jvmc` will call
-(build `jvm-runtime` first). Three source checks run by hand:
+(build `jvm-runtime` first). These source checks run by hand:
 
 ```bash
 bash test/scripts/check-jvm-shape-access.sh        # no Java code outside the shape classes builds a shape or reads its fields
@@ -568,7 +595,7 @@ each compile, so the compiler does not refresh it from the package server;
 the seed must therefore hold every package the compiler depends on. Wall time
 and peak memory go to `build/compiler/build-jvm/bin/timing-j1.txt`,
 `timing-j2.txt` and `timing-j2jar.txt`. On a 2026 x86-64 machine J1a takes about 9 minutes and each JVM-hosted
-self-compile about 5.5 minutes. Each self-compile needs about 12 GB of memory; on a shared
+self-compile about 1.5 minutes. Each self-compile needs about 10 GB of memory; on a shared
 machine set `HEAVY_LOCK=<file>` so they run one at a time under `flock`.
 
 To run the jar by hand:

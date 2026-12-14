@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-13
-remaining: "the profile flip (plan 05, H16), then bootstrap and the JFR ValueHash measurement with the flags on"
+remaining: "ValueHash is about 4.1 s of the self-compile against the 2 s target (phase5-report.md 3.2); no work planned"
 ---
 
 # JVM phase 5 — 06: hash intrinsics
@@ -27,3 +27,21 @@ signatures, helper list, risks, test plan).
 
 The flags are on in the profile, all gates pass, and `Mono.hashChild`-style keys read a slot
 (JFR: `ValueHash` under 2 s of the self-compile).
+
+## As built (2026-12-13)
+
+Built: `jvm/kernel/src/eco/kernel/eco/HashOps.java` (the typed helpers), `ValueHash` without pattern
+switches (instanceof chains, split under 325 bytes), `runtime/src/codegen/jvm/EcoToJvmHash.cpp` (every
+op, `ECO_HASH_INLINE=0` honoured), the `$H` subclasses in `EcoToJvmShapes.cpp` with the interface
+`eco.runtime.HashSlot`, fixtures `hash`, `hash-mix`, `hash-walk`, `hashed-view`, `hashed-worker` and
+dialect `hash-ops`, and `HashOpsTest` (randomised chains against the walker). The profile flip is in and
+every gate passes with it, bootstrap included. Invariants JVM_HASH_001, JVM_HASH_002.
+
+Differs from the plan: the slot is filled from one walk of the top-level object (no explicit-stack fill
+of nested slots: the walker never trusts a nested slot anyway); `eco.hashed.view` fills the slot at once
+instead of storing the compiler's 0. Only constructor layouts get `$H` subclasses. The runtime's fixed
+constructor classes are all non-final.
+
+Not met: the "done when" target of `ValueHash` under 2 s of the self-compile. `ValueHash` is 5.81% of the
+final JFR run (about 4.1 s) and hashing as a whole 7.92% (about 5.6 s), unchanged from the first run
+(`phase5-report.md` §3.2). No further work is planned in phase 5.

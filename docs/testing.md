@@ -174,3 +174,25 @@ with no typed form on the JVM (`design_docs/jvm-backend/box-allowlist.md`) are
 not counted ([jvm-backend.md](jvm-backend.md), "Counting boxes"). The fixture runner is `test/scripts/run-jvm-fixtures.js`;
 its manifest `test/jvm/fixtures-manifest.tsv` must have a row for every
 `.mlir` file (`--self-test` checks it).
+
+`--strings-check` runs every selected program with the String check mode on
+(`-Deco.strings.check`, see `design_docs/jvm-backend/strings.md`): a program
+that uses a `java.lang.String` as an Elm value fails with class `strings`, and
+the summary and `<report>.strings.tsv` list the sites. The phase gates run the
+`e2e` and `stress` tiers with it:
+
+```bash
+node test/scripts/run-jvm-e2e.js --tier e2e --strings-check --box-census
+```
+
+`jvm-lowering-test`, `jvm-dialect-test` and `jvm-classfile-test` run the JVM
+lowering's own fixtures. Among the `jvm-selftest` programs, `EStrOracleTest`
+checks every String operation against `java.lang.String` over all String forms,
+`StructuralAgreementTest` checks structural equality and ordering against the
+walker they replaced on random values, and `HashOpsTest` checks the typed hash
+helpers against the value-hash walker. Two guards run by hand and must pass
+before a JVM change lands: `test/scripts/check-jvm-shape-access.sh` (no Java
+code outside the shape classes builds a shape or reads its fields) and
+`test/scripts/check-jvm-array-access.sh` (no Java code outside `JsArrays` and
+the JsArray kernel casts an array); [jvm-backend.md](jvm-backend.md), "Other
+JVM tests", lists the rest.

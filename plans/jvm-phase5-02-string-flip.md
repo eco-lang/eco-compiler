@@ -1,5 +1,5 @@
 ---
-status: not-started
+status: done
 updated: 2026-12-13
 ---
 
@@ -34,3 +34,18 @@ Parent: [jvm-phase5-00-master.md](jvm-phase5-00-master.md) (H6–H8). Needs 01. 
 ## Done when
 
 T-STR holds on the full tier. Performance is not a goal of this step (kernels still convert).
+
+## As built (2026-12-13)
+
+Step A and step B are done. `Rt.fromJavaString` is `EStrs.fromJava`, every producer builds an `EStr`,
+`eco-jvmc` writes literal fields (H6, JVM_STR_005), and `StrCheck` implements `-Deco.strings.check`
+(`true`/`throw`, `log`, `-Deco.strings.check.file`). `run-jvm-e2e.js --strings-check` runs it on every
+program; the final run had 0 records on the e2e and stress tiers. Test inputs are built through the test
+helper `runtime.support.V.s` (`EStrs.fromJava`).
+
+Differs from the plan: the check also runs in the `Shapes` heap-store helpers, `Structural`, `ValueHash`
+and the Json kernel, and outside the check mode a stray `java.lang.String` still fails (`Rt.isStr`,
+`StrCheck.stray`).
+
+Not done: nothing in scope. A stale comment remains in `jvm/kernel/src/eco/kernel/io/stream/Utf8Text.java`,
+which says a `java.lang.String` argument "is converted once at entry"; `Rt.estr` only checks now.

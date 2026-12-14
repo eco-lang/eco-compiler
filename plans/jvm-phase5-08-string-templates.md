@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-13
-remaining: "the stringTemplates profile flip (plan 05), then the full tier with the flag on"
 ---
 
 # JVM phase 5 — 08: string templates
@@ -21,3 +20,11 @@ Parent: [jvm-phase5-00-master.md](jvm-phase5-00-master.md) (H12). Needs 02, 05 (
 ## Done when
 
 Gates pass with the flag on.
+
+## As built (2026-12-13)
+
+Built: `runtime/src/codegen/jvm/EcoToJvmString.cpp` and `eco.runtime.StringLoops`. A direct callee gives
+one loop over the flat String's code points through `EStr.codePointAt` (forward) or `codePointBefore`
+(foldr), not two loops by form; `map`/`filter` build through `EStrBuilder`. Fixtures `strings.mlir`,
+`strings-direct.mlir` (same output) and dialect `string-direct.mlir`. The `stringTemplates` flip is in and
+the full tier passes with it. Invariant JVM_STR_008. No other difference from the plan.

@@ -1,5 +1,5 @@
 ---
-status: not-started
+status: done
 updated: 2026-12-13
 ---
 
@@ -20,3 +20,14 @@ Parent: [jvm-phase5-00-master.md](jvm-phase5-00-master.md) (targets).
 ## Done when
 
 Every target is met or its miss is explained with numbers in the report.
+
+## As built (2026-12-13)
+
+Two runs, both written up in `design_docs/jvm-backend/phase5-report.md`: the first run, whose findings led
+to the fix round, typed equality and the final String changes, and the final re-gate run on the final tree.
+Every JVM gate passed once on the final tree (§2), the native `elm-tests` and `full` passed (§7), and every
+target is met (§8). The 229-workload benchmark suite was re-run (`benchmarks-native-vs-jvm.md`, "Final
+tree").
+
+Open items the run found: the append hash rule's cost on `string-search-affix-*` (§9.1), the short compare
+fast-path regression (§9.2; repaired afterwards, §11), and the `Kv_getHelp` typed-equality miss (§9.3).

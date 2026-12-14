@@ -1422,12 +1422,14 @@ public final class EStrs {
     // ============================================================================================
 
     /**
-     * {@link #compare}: after the first unit, runs of at most this many units go on in a scalar loop, longer
-     * ones through the JDK's vectorised {@code Arrays.compare}, whose set-up cost only pays off on long runs
-     * (measured with 0, 8, 12, 16, 24, 32 and 64 on keys of 5, 20 and 200 units and on Dict-like keys: 12 is
-     * best on the Dict-like keys).
+     * {@link #compare}: byte-form runs shorter than this go on in a scalar loop, longer ones through
+     * {@code Arrays.compare}. It is the JDK's own limit: {@code ArraysSupport.mismatch} compares fewer than
+     * 8 bytes one at a time too, but behind two range checks, and from 8 on reads 8 bytes at once, which a
+     * per-unit loop cannot match on keys that differ at a varying position.
      */
-    static final int SHORT_RUN = 12;
+    static final int SHORT_BYTES = 8;
+    /** {@link #compare}: as {@link #SHORT_BYTES} for char-form runs (the JDK's limit is 4 chars). */
+    static final int SHORT_CHARS = 4;
 
     /**
      * Equality by units, whatever the forms (StringOps.hpp:2145-2170): Empty equals only Empty.
@@ -1578,8 +1580,8 @@ public final class EStrs {
             if (p != null && q != null) {
                 // Byte-form runs. Every byte is below 0x80, so the difference of the first unequal pair,
                 // else of the lengths, is exactly what Arrays.compare returns (Byte.compare subtracts):
-                // the raw result does not depend on the path. The first unit settles most keys; short
-                // runs then go on in a scalar loop, long ones through the vectorised compare.
+                // the raw result does not depend on the path. The first unit settles most keys; runs
+                // shorter than SHORT_BYTES then go on in a scalar loop, longer ones through Arrays.compare.
                 int i = a.off;
                 int dj = b.off - i;
                 int d = p[i] - q[i + dj];
@@ -1589,7 +1591,7 @@ public final class EStrs {
                 int al = a.len;
                 int bl = b.len;
                 int n = Math.min(al, bl);
-                if (n <= SHORT_RUN) {
+                if (n < SHORT_BYTES) {
                     for (int k = i + 1, e = i + n; k < e; k++) {
                         d = p[k] - q[k + dj];
                         if (d != 0) {
@@ -1610,7 +1612,7 @@ public final class EStrs {
         char[] u = b.w;
         int n = Math.min(a.len, b.len);
         if (v != null && u != null) {
-            if (n > SHORT_RUN) {
+            if (n >= SHORT_CHARS) {
                 return Arrays.compare(v, a.off, a.off + a.len, u, b.off, b.off + b.len);
             }
             // Short char-form runs: scalar, the same raw result as Arrays.compare (Character.compare).

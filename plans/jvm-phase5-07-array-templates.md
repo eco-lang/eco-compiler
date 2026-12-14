@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-13
-remaining: "the arrayTemplates profile flip (plan 05, H16), then the full tier with the flag on and the box census"
 ---
 
 # JVM phase 5 — 07: array templates
@@ -24,3 +23,13 @@ phase-3 recipe), `runtime/src/codegen/jvm/EcoToJvmList.cpp` as the model.
 ## Done when
 
 Gates pass with the flag on; an Int `Array.foldl` micro-benchmark shows the direct loop.
+
+## As built (2026-12-13)
+
+Built: `JsArrays.longsOf/doublesOf/charsOf/objectsOf` and `ofLongs/ofDoubles/ofChars/ofObjects`,
+`runtime/src/codegen/jvm/EcoToJvmArray.cpp` (direct loops and the kernel/twin fallback; the ops added to
+`directCallbackUse`), fixtures `arrays.mlir`, `arrays-direct.mlir` (which prints exactly `arrays.mlir`'s
+output) and dialect `array-direct.mlir`, and `JsArraysViewTest`. The flip is in; the e2e and stress tiers passed with the
+flag on and `-Deco.arrays.check=true` at the third profile flip (1,913 and 115 passed,
+`/tmp/jvm5/p05/flip3/`), and the run-time box census is unchanged (8,232 / 150 / 418, report §2.1). `FoldBench` runs 3.6 times faster
+(report §4.3). Invariant JVM_ARRAY_001. No difference from the plan.

@@ -1,5 +1,5 @@
 ---
-status: not-started
+status: done
 updated: 2026-12-13
 ---
 
@@ -31,3 +31,19 @@ friends outside check mode's error path; the check becomes always-on cheap asser
 
 Full E2E tier, stress, fixtures, self-tests, kernel ABI pass; no kernel on the self-compile's hot
 list (JFR) converts a string to `java.lang.String`; T-LEX holds through the real kernels.
+
+## As built (2026-12-13)
+
+The kernels of groups A (elm/core), B (parsing and data) and C (platform and io) work on `EStr`/`ERope`
+through `EStrs`, and `java.lang.String` acceptance is removed (`Rt.isStr` throws, H8 step 4). The four
+fusion entries `unconsChar`, `unconsRest`, `charFrom` and `restFrom` are public kernels of
+`eco.kernel.elm.String`. Text at byte edges goes through `EStrs.fromUtf8`/`fromUtf8Strict`/`writeUtf8` and
+`eco.kernel.io.stream.Utf8Text` (JVM_STR_006). Self-tests: `StringKernelEStrTest`, `StringDualTest`,
+`PlatformTextTest`, `TextCodecEStrTest` and the existing kernel tests; all gates pass (report §2).
+
+Not done:
+
+- A zero-copy read accessor of `Bytes` for file writes: writing an Elm String to a file encodes it into a
+  fresh array.
+- `fromUtf8Strict` (`Bytes.Decode.string`) always copies all-ASCII input.
+- Rope readers flatten instead of walking segments side by side (as plan 01).

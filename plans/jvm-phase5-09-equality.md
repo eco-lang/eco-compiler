@@ -1,5 +1,5 @@
 ---
-status: not-started
+status: done
 updated: 2026-12-13
 ---
 
@@ -31,3 +31,26 @@ Parent: [jvm-phase5-00-master.md](jvm-phase5-00-master.md) (H14). Research: RD �
 
 Stage 1 gates pass and the self-compile JFR share of `Structural` is reported; stage 2 decided by
 the criterion.
+
+## As built (2026-12-13)
+
+Stage 1: `Structural.equal` and `cmp` are small entries with one loop per family and a work list created
+only past depth 6 (JVM_EQ_001). `StructuralAgreementTest` compares them with the old walker, kept as
+`jvm/test/runtime/support/StructuralOracle.java`, on random values over every family; the shape guard
+allow-lists it (user-approved). The micro-benchmark shows no regression beyond ±1.5 ns (report §4.4).
+
+Stage 2 ran, because stage 1 left about 6.7 s of the self-compile in `Structural`. `valueEqTypes` is on,
+and `runtime/src/codegen/jvm/EcoToJvmEquality.{h,cpp}` generates `eco/program/Eq.eq$<id>` per type it can
+specialise, with `Rt.stringEq` for Strings and `Rt.valueEq` otherwise (JVM_EQ_002). Fixtures
+`value-eq-types.mlir`, `value-eq-program.mlir` and dialect `value-eq-types.mlir`. Structural equality went
+from 9.33% to 7.13% of the self-compile (about 6.7 to 5.0 s).
+
+Not done or open:
+
+- No generated method for recursive types, type variables, functions, builtin Dict/Set/Array, wrapper,
+  nullable or tagged kinds, or types with reserved tags (by design: no generated method recurses with the
+  data). The hottest remaining key type is `Hashed MonoType`.
+- One `Data.HashMap` `Kv_getHelp` specialisation (`P73.Kv_getHelp_$_38427`, about 1.8 s) still calls
+  `Rt.valueEq` while others use `Eq.eq$`; the cause was not investigated (report §9.3).
+- The randomised agreement harness between `eq$` methods and `Structural.equal` exists only in scratch
+  (`/tmp/jvm5/eq2/agree/`), not in the test tree; the tree has the fixtures.

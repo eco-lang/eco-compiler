@@ -1,6 +1,7 @@
 ---
-status: not-started
+status: partial
 updated: 2026-12-13
+remaining: "user decisions on the append hash rule's affix-benchmark cost and the Kv_getHelp typed-equality fallback"
 ---
 
 # JVM phase 5 — master plan: strings, hashing, templates, equality
@@ -156,3 +157,55 @@ Fable plans, reviews and decides; Opus agents implement. Shared rules: `/tmp/jvm
 - No shared binary is installed before the full E2E tier passes with it.
 - Tests are never edited to pass. Test files that pass Java literals as Elm strings (42 files)
   change only their construction of inputs, through one test helper.
+
+## As built (2026-12-13)
+
+Results and numbers: `design_docs/jvm-backend/phase5-report.md` (the first run and the final re-gate run).
+Contracts: `design_docs/jvm-backend/strings.md`, `shapes.md` (phase 5 amendment), `profile.md` §4d-§4g.
+Invariants: JVM_STR_001 to JVM_STR_009, JVM_HASH_001, JVM_HASH_002, JVM_ARRAY_001, JVM_EQ_001, JVM_EQ_002,
+JVM_PROFILE_002, and corrections to JVM_REP_002, JVM_REP_004, JVM_SHAPE_003, JVM_SHAPE_005, JVM_KERN_004 and
+JVM_PROFILE_001.
+
+**Targets.** All seven are met on the final run: T-LEX (the fused `charFrom` 0.29 ns and 0 bytes; the lexer
+step allocates nothing in the self-compile), T-SELF (74.2 s cold, median of three, against 285 s; the 80 s
+stretch is met too; native 63.5 s), T-ALLOC (about 106 GiB against 2,756), T-STR (0 String records on the
+e2e and stress tiers), T-GATES, T-BUDGET (`--version` 220 ms, hello-world 53 ms, compiler jar 33.83 MB) and
+T-EXACT.
+
+**Where the result differs from the decisions.**
+
+- H1, H2: as decided. `StrCheck` holds the check mode; `StringLoops` was added for the template loops.
+- H4: as decided, plus a slice of a rope that descends into one child without flattening, and the
+  `join`/`concat` limit of 131,072 units (native `string_flatten_limit`) beside `++`'s 1,024.
+- H5: as decided, and extended in the final round: rope hashes are composed from their parts and cached,
+  `EStrs.equal` decides two Strings with differing cached hashes as unequal, and `++`, `join` and `concat`
+  give their result a hash at build under native's policy 4, hashing a long unhashed part where native
+  would copy. That append hash rule costs about 0.8 s of the self-compile and makes the
+  `string-search-affix-*` benchmarks 2 to 4 times slower (report §9.1).
+- H6: the fields are `private static final` only when the class initialiser fits in 60,000 bytes;
+  above that they are `private static`, set by `$lits<j>` helpers.
+- H9: the pass also matches a tag test against 0xFFFD (`Empty`, which is `Nothing` under the profile).
+- H10: only constructor layouts get `$H` subclasses (records never do). The runtime's fixed constructor
+  classes `Custom<RLE>` lost `final` for every layout, not only where a subclass exists, because the
+  runtime cannot know which layouts a program slots; generated constructor classes stay final unless
+  slotted. A slot is filled from one walk of the top-level object, not by an explicit-stack fill of
+  nested slots.
+- H12: `spanIntrinsics` stays off in the profile, as decided; the template operations are what the JVM
+  lowers instead.
+- H14: stage 2 was built (`valueEqTypes` on), because stage 1 left about 6.7 s in `Structural`. Typed
+  equality moved about a quarter of the structural-equality time into `Eq.eq$<id>` methods (9.33% to 7.13%
+  of the self-compile, report §3.2).
+
+**Not done or open.**
+
+- The short String compare fast path (`EStrs.compare`, `SHORT_RUN` = 12) was a regression (about 60% slower
+  on 8-unit keys, the cause of `dc-sortby-string`'s 1.21x). Repaired after the re-gate: the scalar loop
+  now covers only runs under 8 bytes or 4 chars (`phase5-report.md` §11).
+- The append hash rule's cost on the affix benchmarks awaits a decision (report §10.2).
+- Typed equality does not cover recursive types, type variables, builtin Dict/Set/Array or reserved-tag
+  types; the hottest remaining key type is `Hashed MonoType`, and one `Data.HashMap` `Kv_getHelp`
+  specialisation (`P73.Kv_getHelp_$_38427`, about 1.8 s) still calls `Rt.valueEq` for a reason not
+  investigated (report §9.3).
+- Out of scope, from the benchmark report's gap list: bytes encoder fusion, an `Array.get` intrinsic, list
+  span kernels, boxing in scalar loops, memory (peak RSS 10.3 GB against native 7.4 GB) and start-up (no
+  AOT cache or CDS archive).

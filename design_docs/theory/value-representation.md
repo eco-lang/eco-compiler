@@ -149,6 +149,7 @@ The JVM backend ([jvm-backend.md](backend/jvm-backend.md)) has no value words, s
 | Char | `int` code point | `int` (`int[]`) | `eco.runtime.ElmChar` |
 | Bool | `int` 0/1 (`i1`), else `Object` | `Object`: `Boolean.TRUE`/`FALSE` | `Boolean.TRUE`/`FALSE` |
 | `()`, `{}`, `[]`, `Nothing`, `""` | `Object` | `Object` | `eco.runtime.Empty.INSTANCE` |
+| String (non-empty) | `Object` | `Object` | `eco.runtime.EStr` (an ASCII `byte[]` or a UTF-16 `char[]` run, possibly sharing a larger array) or `eco.runtime.ERope` (a concatenation); never a `java.lang.String` (JVM_STR_001) |
 | Tuple, list cell | `Object` | `Object` | the fixed families `Tuple2xy`, `Tuple3xyz`, `Cons<x>` |
 | Record, custom with fields | `Object` | `Object` | the runtime's fixed class (1 to 3 slots), the program's class of the layout (4 to 125), or a generic boxed object for a wider layout |
 | Nullary ctor | `Object` | `Object` | `NullCons.of(tag)`, one per tag |
@@ -156,6 +157,8 @@ The JVM backend ([jvm-backend.md](backend/jvm-backend.md)) has no value words, s
 | JsArray | `Object` | `Object` | `long[]`, `double[]`, `int[]` or `Object[]` by element kind |
 
 As natively, a Bool field is boxed and only Int, Float and Char are unboxed. Java code that builds a heap value from boxed values picks its class from their runtime classes, which is sound because a `Long`, `Double` or `ElmChar` only ever stands for an Int, Float or Char (JVM_SHAPE_001, JVM_SHAPE_002, the JVM's counterpart of HEAP_046 and MONO_028); code that holds raw values uses a typed factory or a `SlotRow` and builds the same class without a box (JVM_SHAPE_005).
+
+Strings keep native's logical model with JVM forms of their own: positions are UTF-16 units, a lone surrogate is a Char of its own, ordering is by unsigned units, and the form (byte or char, flat or rope) is never part of the value, exactly as native's UTF-16 leaves, ASCII UTF-8 leaves, slices and ropes are not (JVM_STR_002, `design_docs/jvm-backend/strings.md`). A String carries a cached hash as a native String carries a hash slot, and a constructor built with a hash slot is an instance of a subclass of its layout class that adds the slot (JVM_STR_004, JVM_HASH_002).
 
 The rule above that runtime state holding a primitive is a word plus a kind holds on the JVM too, as a `long` beside a kind: Task payloads, messages, the model, port payloads, flags, MVar contents, stream queues, `Hashed` and `Dynamic` (JVM_REP_009). Closures carry their captures in typed fields and are called through typed entries (JVM_CLOSURE_001 to JVM_CLOSURE_007), and arrays keep their elements in their kind (JVM_REP_005). What still boxes is measured, not assumed: the box census counts every box by cause, and a box outside four allow-listed causes (layouts and stages too wide for the JVM's typed forms, under-application through a typed entry, kernels applying a callback of three or more arguments) fails the `-- BOXES:` tests and forbid mode (JVM_TEST_005). Natively the bound is absolute (REP_BOX_002); on the JVM those four causes are the stated difference.
 
@@ -217,7 +220,7 @@ Invariants (`design_docs/invariants.csv`):
 - REP_CONSTANT_002, FORBID_HEAP_001: the pointer test. HEAP_071: no zero-length heap string exists, so Empty is the only empty string and no comparison path needs to equate the two. HEAP_010, HEAP_044, CGEN_019: embedded constants and nullary constructors.
 - HEAP_019, CGEN_026, CGEN_027: kind attributes and tail kind words. CGEN_065: logical-type strings in layout order.
 - CGEN_013, MONO_029: erased variables are boxed; every view of a value has a layout-equal type.
-- JVM_REP_001, JVM_REP_004, JVM_REP_005, JVM_REP_009, JVM_SHAPE_001 to JVM_SHAPE_005, JVM_CGEN_009, JVM_TEST_005: the JVM's two models, its per-layout heap classes, arrays by kind, state holders, the `layout` attribute that carries projections' layouts to it, and the JVM box census.
+- JVM_REP_001, JVM_REP_004, JVM_REP_005, JVM_REP_009, JVM_SHAPE_001 to JVM_SHAPE_005, JVM_STR_001 to JVM_STR_004, JVM_HASH_002, JVM_CGEN_009, JVM_TEST_005: the JVM's two models, its per-layout heap classes, arrays by kind, state holders, the `layout` attribute that carries projections' layouts to it, and the JVM box census.
 - FORBID_REP_001, FORBID_REP_002, FORBID_REP_003: one model's form does not imply another's. FORBID_CLOSURE_001, FORBID_CLOSURE_002: Bool and kinds in closures. FORBID_LAYOUT_001, FORBID_DBG_001: kinds read only through the accessors. FORBID_OPT_001: box and unbox pairs. XPHASE_001: constants shared between Elm and C++ with no automatic check.
 
 Documents:

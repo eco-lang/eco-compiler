@@ -1,0 +1,16 @@
+old runtime (7bcd05d9)
+keys n%07d (8 units)           5.97 ns/compare
+keys 20 units, 19 shared       6.79 ns/compare
+sink 38508000
+new runtime (8bb2582d)
+keys n%07d (8 units)           9.50 ns/compare
+keys 20 units, 19 shared       6.89 ns/compare
+sink 38508000
+old runtime (7bcd05d9)
+keys n%07d (8 units)           5.87 ns/compare
+keys 20 units, 19 shared       6.80 ns/compare
+sink 38508000
+new runtime (8bb2582d)
+keys n%07d (8 units)           9.45 ns/compare
+keys 20 units, 19 shared       6.71 ns/compare
+sink 38508000

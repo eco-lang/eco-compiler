@@ -398,47 +398,66 @@ Static MLIR counts: `ecoc --emit=mlir` on nat1's output and on the tree's M2.
 
 ## After phase 5 (measured 2026-12-13)
 
-The same method, scripts and command lines, rerun on the phase-5 tree:
-- the compiler jar of the final `jvm-bootstrap`, md5 `a68a6809…`, 33,788,409 bytes;
-- the runtime jar `7bcd05d9…` and `eco-jvmc` `14779f0d…`;
-- the JVM profile now has `hashIntrinsic`, `hashedSpine`, `arrayTemplates` and `stringTemplates` on;
-- Elm Strings are `EStr`/`ERope`, and `eco-jvmc` fuses uncons.
+The same method, scripts and command lines, rerun on the phase-5 tree twice. Unless a number is
+labelled "first run", it is from the **final run**.
+- **First run** (`/tmp/jvm5/p10/why/`): compiler jar `a68a6809…`, runtime `7bcd05d9…`, `eco-jvmc`
+  `14779f0d…`. The JVM profile had `hashIntrinsic`, `hashedSpine`, `arrayTemplates` and
+  `stringTemplates` on.
+- **Final run** (`/tmp/jvm5/regate/why/`; runs `jvm1a`-`jvm1c`, `jvm3`, `jvm5warm`, `nat1`, `nat3warm`):
+  the final `jvm-bootstrap`'s jar `ee1dd36a…` (33,832,256 bytes), runtime `8bb2582d…` and `eco-jvmc`
+  `00347f9b…`. Since the first run, `valueEqTypes` is on (generated `Eq.eq$<id>` methods), and the
+  String library has a vectorisable `indexOf`, composed rope hashes, hash-based inequality, native's
+  append hash policy and a short compare fast path.
 
-Raw data is in `/tmp/jvm5/p10/why/` (runs `jvm1`, `jvm3`, `jvm5warm`, `nat1`, `nat3warm`). The full
-report is in `phase5-report.md` §3.
+The Elm Strings are `EStr`/`ERope`, and `eco-jvmc` fuses uncons. The full report is
+`phase5-report.md` §3.
 
-| | phase 4 JVM | after phase 5 JVM | native, same day |
-|---|---:|---:|---:|
-| wall, cold | 284.5 s | **76.8 s** | 63.3 s |
-| mutator CPU | 276.9 s | 73.2 s | 62.2 s |
-| allocation | 2,756 GB | ≈ 107 GB | ≈ 157 GB |
-| GC pauses | 5.3 s | 2.35 s | 4.0 s |
-| JIT CPU | 53.9 s | 64.5 s | none |
-| peak RSS | 11.3 GB | 12.4 GB | 7.4 GB |
-| warm compile | 52.6 s | 45.2 s | 40.7 s |
+| | phase 4 JVM | first run | **final run** (median of 3) | native, same day |
+|---|---:|---:|---:|---:|
+| wall, cold | 284.5 s | 76.8 s | **74.2 s** (73.1–76.6) | 63.5 s |
+| mutator CPU | 276.9 s | 73.2 s | 70.3 s | 62.2 s |
+| allocation | 2,756 GB | ≈ 107 GB | ≈ 106 GB | ≈ 157 GB |
+| GC pauses | 5.3 s | 2.35 s | 2.31 s | 4.0 s (first run) |
+| JIT CPU | 53.9 s | 64.5 s | 68.8 s | none |
+| peak RSS | 11.3 GB | 12.4 GB | 10.3 GB (10.0–12.1) | 7.4 GB |
+| warm compile | 52.6 s | 45.2 s | 43.7 s | 40.8 s |
 
-The JVM is now 1.21x native cold and 1.11x warm, down from 4.5x and 1.29x.
+The JVM is now **1.17x native cold and 1.07x warm**, down from 4.5x and 1.29x in phase 4.
 
-The lexer's `unsafeIndex` is one `String.charFrom` call. It allocates nothing: 0 of 107.9 GB of JFR
-allocation samples are under it. Parsing takes about 1.6 s, against 203 s before.
+The lexer's `unsafeIndex` is one `String.charFrom` call and allocates nothing. Parsing takes about
+1.6 s, against 203 s before.
 
-Phase split (JFR, 10.65 ms per sample):
+Phase split (JFR, 10.69 ms per sample):
 
-| phase | phase 4 JVM | after phase 5 JVM | native |
-|---|---:|---:|---:|
-| parse/lex | 203 s | ≈ 1.6 s | ≈ 1 s |
-| type check | 32 s | ≈ 26 s | ≈ 22 s |
-| mono | 32 s | ≈ 28 s | ≈ 20 s |
-| MLIR | 8 s | ≈ 9.5 s | ≈ 8 s |
+| phase | phase 4 JVM | first run | final run | native |
+|---|---:|---:|---:|---:|
+| parse/lex | 203 s | ≈ 1.6 s | ≈ 1.6 s | ≈ 1 s |
+| type check | 32 s | ≈ 26 s | ≈ 24 s | ≈ 22 s |
+| mono | 32 s | ≈ 28 s | ≈ 28 s | ≈ 20 s |
+| MLIR | 8 s | ≈ 9.5 s | ≈ 10 s | ≈ 8 s |
 
-What remains, as inclusive shares of samples:
-- `Array_getHelp`/`setHelp`, the persistent Array: 20%, about 14 s. `JsArrays.length` alone is 7% leaf.
-- Closure calls under kernel loops: 13%, including the callee bodies.
-- Strings: 9.9%, about 7.1 s. Of that, `Rt.stringCompare` in String-keyed `Dict`s is 7.4%, about 5.3 s,
-  nearly all in `ArraysSupport.mismatch` under `EStrs.compare`. This is a new hot spot.
-- `Structural.equal`: 9.3%, about 6.7 s, mostly `Data.HashMap` `Kv_getHelp` key equality.
-- Hashing: 7.8%, about 5.6 s, against 13 s before.
-- Interpreter: 4.2%, about 3 s.
+What remains, as inclusive shares of samples (final run; first run in brackets):
+- **The persistent `Array`** (`Array_getHelp`/`setHelp`): 20.8%, about 14.6 s [20.0%].
+  `JsArrays.length` alone is 7% of leaf samples.
+- **Closure calls under kernel/runtime loops**, including the callee bodies: 14.3% [15.0% by the same
+  rule].
+- **Strings**: 13.0%, about 9.1 s [9.9%, 7.1 s].
+  - `Rt.stringCompare` in String-keyed `Dict`s: 8.4%, about 5.9 s [7.4%, 5.3 s]. It grew, because the
+    short compare fast path (a per-unit loop for keys of up to 12 units) is slower than the
+    vectorised compare it replaced (`phase5-report.md` §4.6, §9.2).
+  - `Rt.stringEq`: 2.2%, 1.6 s [1.2%]. Typed equality now calls it directly.
+  - `append`/`concat`/`join`: 2.1%, 1.45 s [1.0%].
+- **Structural equality**: 7.1%, about 5.0 s [9.3%, 6.7 s]. `Structural` is 5.4% and the generated
+  `Eq.eq$` methods 2.2%. The largest remaining caller, one `Data.HashMap` `Kv_getHelp` specialisation
+  (about 1.8 s), still goes through `Structural`.
+- **Hashing**: 7.9%, about 5.6 s [7.8%]; phase 4 spent 13 s.
+- **Interpreter**: 4.3%, about 3 s.
 
-GC is no longer a factor: 45 young collections against 1,866. JIT compilation (64.5 s of CPU, on other
-cores) now exceeds the mutator on the warm compile.
+**The append hash policy** (native's: when `++` meets a long part with no cached hash, hash that part)
+costs the self-compile about 0.8 s, about 1% of mutator time. CRC samples reached from
+`append`/`concat`/`join` add up to 0.77 s; the compose helpers, inclusive, to 0.84 s. CRC from hashing
+proper is 0.15 s. In the first run, all CRC came from hashing (0.19 s) and none from append. The cold wall
+did not rise.
+
+GC is no longer a factor: about 47 young collections, against 1,866 in phase 4. JIT compilation (68.8 s of
+CPU, on other cores) exceeds the mutator on the warm compile (47.0 against 41.2 s).

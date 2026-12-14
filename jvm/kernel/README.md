@@ -24,3 +24,12 @@ Phase 4: a kernel calls its callback's typed entry for the kinds it holds (`call
 positions where the original has `Object` (`design_docs/jvm-backend/kernel-twins.md`); `tools/KernelTwins.java`
 builds the table of twins into the runtime jar, and `jvm/test/kernel/KernelTwinsTest` compares every
 twin with its original.
+
+Phase 5: kernels take and return Elm Strings as `Empty`, `eco.runtime.EStr` or `ERope` and work on them
+through `eco.runtime.EStrs` (`design_docs/jvm-backend/strings.md`). `Rt.str` gives a `java.lang.String`
+only where a JDK API needs one, and `Rt.fromJavaString` brings JDK text back; text read from or written to
+bytes goes through `EStrs.fromUtf8`/`writeUtf8` and `io/stream/Utf8Text` without a `java.lang.String`.
+`elm/String` also has the four uncons-fusion entries `unconsChar`, `unconsRest`, `charFrom` and
+`restFrom`. `eco/HashOps` holds the typed helpers that generated code calls for the hash operations; each
+is one step of the walker in `eco/ValueHash`, which also reads and fills the hash slot of a top-level
+`eco.runtime.HashSlot` object.

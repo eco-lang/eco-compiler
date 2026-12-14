@@ -23,3 +23,12 @@ builds an aggregate of run-time kinds without boxes. `JsArrays` owns the JsArray
 (`long[]`, `double[]`, `int[]`, `Object[]`; `design_docs/jvm-backend/arrays.md`). `ApplyArgs` is the
 one boxing helper for a kernel's 3+-argument callback (census cause K3). `LongMap`, `LongSet`,
 `LongDeque`, `LongLongMap` are primitive-keyed tables for the kernels' id tables.
+
+Phase 5 (strings, hashing, equality; `design_docs/jvm-backend/strings.md`): an Elm String is `Empty`,
+an `EStr` (an ASCII `byte[]` or a UTF-16 `char[]` run with a cached hash) or an `ERope` (a
+concatenation), never a `java.lang.String`. `EStrs` holds every String operation, `EStrBuilder` builds
+Strings, `StringLoops` serves the String template loops the lowering expands, and `StrCheck` is the check
+mode (`-Deco.strings.check=true|log`). `HashSlot` is the interface of a generated hash-slotted
+constructor class `Custom<RLE>$H`, which is why the constructor classes in `shape/` are not final.
+`Structural` is a small entry plus one comparison loop per family (equality and ordering); the lowering's
+generated `eco.program.Eq.eq$<id>` methods fall back to it.

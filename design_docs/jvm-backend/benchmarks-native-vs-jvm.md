@@ -6,7 +6,9 @@ workloads) — on eco's native backend and on eco's JVM backend, each workload i
 per backend, both doing the same work at the same size. Raw data:
 `design_docs/jvm-backend/benchmarks-native-vs-jvm/`.
 
-**Headline.** At the native sizes the JVM backend's geometric-mean time is **1.10x native**
+This document holds two result sets. The **final tree** section just below is the re-run on the final phase-5 tree. The rest of the document, sections (a)-(d), is the **earlier run**, before the string-search, hash and typed-equality fixes; its method applies to both.
+
+**Headline (earlier run, before string-search/hash/typed-eq fixes).** At the native sizes the JVM backend's geometric-mean time is **1.10x native**
 after a long warm-up (steady) and **1.20x** with the suite's default warm-up (3). 163 of the 226
 reliably-timed workloads are at parity or faster on the JVM; the gap is concentrated in a few
 kernels: substring search (5-34x), `Array.get` on elm/core's `Array` (4-9x), the elm/bytes
@@ -15,6 +17,477 @@ List span kernels. The JVM uses about **3.4x the memory** (geomean peak RSS 985 
 MiB) under G1's default heap sizing, and pays about **150 ms of start-up** per process (native:
 about 10 ms). Every workload built, ran and passed its self-check on both backends; none crashed
 or timed out.
+
+## Final tree (re-run 2026-12-13, after the string-search, hash and typed-equality fixes)
+
+The same suite, sizes, harness and protocol as sections (a)-(d) below, re-run on the final phase-5
+tree by the final re-gate agent. Sections (a)-(d) keep the **earlier run** ("before
+string-search/hash/typed-eq fixes"); its figures appear below as "before". Raw data:
+`benchmarks-native-vs-jvm/final-tree/` (`results-native-sizes.json`, `results-js-sizes.json`,
+`run-all.log`, plus the A/B and compare checks quoted below).
+
+What changed since the earlier run:
+- **Runtime jar** `8bb2582d0f5546b33f2dbf9ba6ec7917` (was `7bcd05d9…`). It adds the vectorisable `EStrs.indexOf`,
+  composed and cached rope hashes, hash-based inequality for long strings, the append policy that
+  hashes long unhashed parts (as native), and the short String compare fast path.
+- **`eco-jvmc`** `00347f9bf2ce76509420b65e19add484`. It is the tree's build; it lowers all 5,577 corpus inputs
+  byte-identically to the `438dc1a6…` the brief names. It generates `eco/program/Eq.eq$<id>` methods.
+- **Stage 1 `guida.js`** `cf41e65e…`. The JVM profile now has `valueEqTypes: true`.
+- **Programs.** `build/bench.jar` is md5 `c2421cb12390a030d888dee8b3e0ef2c`. The native program, rebuilt from the
+  same native `eco` (`f00e487c…`), is byte-identical to the earlier one (`c4300dc6…`).
+- **Runs.** Both ran under `flock /tmp/jvm2/heavy.lock`, each starting at load below 2. The native
+  sizes (default 3/11 and steady 20:15) ran 20:55-21:35; the JavaScript sizes ran 21:35-21:49.
+  Native medians moved by a geomean factor of 0.995 against the earlier run.
+- **Start-up** was not re-measured (`startup.json` is the earlier run's).
+
+**Headline (final tree).** At the native sizes the JVM's geometric-mean time is **1.02x native
+steady** (before: 1.10) and **1.08x with the default warm-up** (before: 1.20). At the JavaScript
+sizes it is 1.08x (before: 1.18). Over the 226 reliably-timed workloads the geomean is **1.00x**.
+Every workload built, ran and passed its self-check on both backends.
+
+The string-search category fell from 5.39x to 1.99x steady, because `EStrs.indexOf` is now
+vectorisable: the contains/indexes rows are 7-10x faster than before, but still 1.7-4.2x native. String equality fell sharply:
+`string-eq-prefix` went from 25x to 0.81x, because long unequal Strings now differ by hash. SeqDict/kv
+went from 1.06 to 0.90, as the long-key rows improved 2.5-4x. The three `string-search-affix-*` rows
+got 2-4x slower; see below.
+
+### Per-category geometric means: before and final
+
+| category | n | steady / native: before | **final** | default / native: before | **final** | JS sizes default / native: before | **final** | JVM MiB final |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| numeric & bitwise | 14 | 1.34 | **1.33** | 1.38 | **1.39** | 1.42 | **1.46** | 578 |
+| classic programs | 14 | 1.00 | **1.00** | 1.03 | **1.02** | 1.02 | **1.01** | 870 |
+| lists | 15 | 1.93 | **2.14** | 2.18 | **2.17** | 1.80 | **1.78** | 848 |
+| dicts & sets (elm/core) | 13 | 0.94 | **0.95** | 1.02 | **1.00** | 1.00 | **0.99** | 1584 |
+| strings | 20 | 0.88 | **0.69** | 0.96 | **0.75** | 0.80 | **0.80** | 593 |
+| string-search forms | 13 | 5.39 | **1.99** | 5.37 | **2.03** | 12.00 | **2.50** | 271 |
+| bytes | 11 | 1.14 | **1.14** | 1.40 | **1.40** | 1.14 | **0.90** | 3045 |
+| json | 22 | 0.72 | **0.74** | 0.77 | **0.79** | 0.78 | **0.77** | 1765 |
+| parsers | 5 | 0.51 | **0.52** | 0.59 | **0.60** | 0.57 | **0.56** | 1677 |
+| arrays | 16 | 1.74 | **1.76** | 1.91 | **1.92** | 1.93 | **2.00** | 508 |
+| flatarray (eco/system) | 14 | 0.76 | **0.80** | 0.88 | **0.87** | 0.87 | **0.94** | 438 |
+| ctor-* | 6 | 0.82 | **0.81** | 0.88 | **0.88** | 0.91 | **0.93** | 903 |
+| callbacks & kernel calls | 27 | 0.76 | **0.79** | 0.85 | **0.84** | 0.92 | **0.90** | 1089 |
+| seqdict / seqset / kv (eco/system) | 32 | 1.06 | **0.90** | 1.11 | **0.95** | 1.14 | **1.01** | 2587 |
+| hashing / hash-consing (eco/system) | 7 | 1.14 | **1.15** | 1.13 | **1.14** | 1.26 | **1.19** | 958 |
+| **all** | 229 | 1.10 | **1.02** | 1.20 | **1.08** | 1.18 | **1.08** | 1014 |
+
+Of the 226 workloads with a native median of at least 10 ms: 83 are clearly faster on the JVM (< 0.8), 80 at parity (0.8-1.25), 36 1.25-2x slower, 19 2-5x slower and 8 5x or more slower (geomean over them 1.00; before: 1.09).
+
+### 10 best (final tree)
+
+| ratio | workload | native → JVM ms (steady) | before |
+|---:|---|---|---:|
+| 0.16 | cb-string-map-kernel | 90 → 14 | 0.15 |
+| 0.16 | list-fold | 136 → 22 | 0.15 |
+| 0.16 | cb-bytes-map-lambda | 86 → 14 | 0.17 |
+| 0.22 | levenshtein | 175 → 38 | 0.23 |
+| 0.33 | string-slice-large | 30 → 10 | 0.34 |
+| 0.33 | fasta | 272 → 91 | 0.33 |
+| 0.36 | string-search-affix-rope | 146 → 53 | 0.16 |
+| 0.37 | ctor-tokens | 83 → 31 | 0.37 |
+| 0.40 | adler32 | 122 → 49 | 0.43 |
+| 0.40 | jr-rows-decode-value | 126 → 51 | 0.39 |
+
+### 10 worst (final tree)
+
+| ratio | workload | native → JVM ms (steady) | before |
+|---:|---|---|---:|
+| 15.74 | bytes-frame | 107 → 1684 | 15.64 |
+| 12.59 | bytes-frame-prefixed | 137 → 1725 | 12.74 |
+| 10.75 | list-take-drop | 12 → 129 | 11.08 |
+| 9.46 | floyd-warshall | 183 → 1731 | 9.20 |
+| 9.10 | array-get-seq-1m | 154 → 1401 | 9.28 |
+| 5.47 | list-append | 17 → 93 | 5.39 |
+| 5.43 | array-get-1k | 92 → 500 | 5.44 |
+| 5.28 | array-get-32 | 98 → 517 | 4.98 |
+| 4.92 | matmul | 144 → 709 | 5.11 |
+| 4.44 | string-search-rope-tiny-leaves | 50 → 222 | 11.06 |
+
+The ten worst are now the gaps left by items 3-5 of (d): bytes encoder fusion, the elm/core
+`Array` trie walk and List span kernels. The worst string-search row, `string-search-rope-tiny-leaves`,
+is 4.4x, down from 11x.
+
+### Workloads more than 15% slower (JVM steady, final against before)
+
+| workload | JVM steady before → final ms | x | JVM default before → final ms | x | native before → final ms |
+|---|---|---:|---|---:|---|
+| string-search-affix-utf8 | 46 → 185 | 4.02 | 55 → 185 | 3.36 | 101 → 102 |
+| string-search-affix-rope | 24 → 53 | 2.21 | 22 → 63 | 2.86 | 148 → 146 |
+| string-search-affix-flat | 64 → 119 | 1.86 | 63 → 125 | 1.98 | 126 → 127 |
+| ja-roundtrip | 25 → 41 | 1.64 | 38 → 37 | 0.97 | 92 → 91 |
+| dc-array-map-boxed | 31 → 47 | 1.52 | 44 → 44 | 1.00 | 100 → 106 |
+| list-filter | 18 → 26 | 1.44 | 19 → 17 | 0.89 | 25 → 24 |
+| list-map | 29 → 40 | 1.38 | 46 → 47 | 1.02 | 61 → 57 |
+| dc-sortby-int | 85 → 115 | 1.35 | 119 → 109 | 0.92 | 102 → 99 |
+| dc-sortby-float | 81 → 102 | 1.26 | 96 → 96 | 1.00 | 98 → 95 |
+| cb-array-filter-kernel | 27 → 34 | 1.26 | 29 → 30 | 1.03 | 38 → 39 |
+| dc-sortby-string | 120 → 150 | 1.25 | 121 → 150 | 1.24 | 92 → 91 |
+| list-filter-map | 36 → 44 | 1.22 | 46 → 43 | 0.93 | 40 → 40 |
+| dc-list-mapn-float | 43 → 52 | 1.21 | 46 → 40 | 0.87 | 70 → 74 |
+| bytes-dynamic | 54 → 64 | 1.19 | 57 → 56 | 0.98 | 87 → 92 |
+| flatarray-map-string | 64 → 75 | 1.17 | 92 → 89 | 0.97 | 68 → 66 |
+| array-build | 76 → 88 | 1.16 | 123 → 106 | 0.86 | 122 → 125 |
+
+Each was re-run as an A/B check: the earlier `bench.jar` (`11fb7a94…`, its runtime bundled) against
+the final one, steady 20:15, alternating, three times each
+(`final-tree/ab-old-vs-new-jar.txt`). The ratios below are medians, final over before.
+
+Real regressions:
+- **`string-search-affix-utf8` / `-rope` / `-flat` (A/B 3.88x for utf8): the append hash policy.**
+  JFR on the final jar puts 82% of the samples in `EStrs.crcBytes`, all of it under
+  `EStrs.append` → `composeTwo`. Each round's `spoilLast p = String.dropRight 1 p ++ "Z"` and
+  `spoilFirst` slice a 1,023-unit affix. A slice over 128 units shares its parent and is a fresh `EStr`
+  with no cached hash. The new policy (native's: hash a long unhashed part) then CRCs those 1,023 units
+  on every `++`, and the cache dies with the slice. That is about 2,000 units of table-driven CRC per
+  round, against a round that otherwise costs a few hundred ns. Native pays the same policy with
+  hardware CRC32C. On the JVM, `crcBytes` is scalar below `CRC_WIDE_BYTES_MIN` = 4,096 bytes.
+  Before this change the JVM was 0.16-0.51x native on these rows; it is now 0.36-1.81x.
+- **`dc-sortby-string` (A/B 1.21x, consistent): the short String compare fast path.** Its keys are
+  `"n" ++ padLeft 7 '0' (fromInt k)`, eight units. `EStrs.compare` now runs a scalar loop for runs of
+  up to `SHORT_RUN` = 12 units, instead of `Arrays.compare`. A direct measurement over random keys of
+  that shape, against the earlier runtime jar (`final-tree/estrs-compare-old-vs-new-runtime.txt`), gives
+  **9.5 ns per compare against 5.9 ns** (+60%). The per-unit loop mispredicts; `Arrays.compare` reads 8
+  bytes at a time. For 20-unit keys the two are equal (6.7-6.9 ns).
+
+JIT variance, not a code change:
+- `ja-roundtrip`: A/B gave 1.44x, but bimodal. The final jar measured 25 / 39 / 40 ms; the earlier
+  jar 24 / 28 / 27 ms. The default-warm-up figure is unchanged (0.97x) and the JFR profiles have the
+  same shape.
+- `list-filter-map`: A/B 1.22x, also bimodal (final 36 / 49 / 44, earlier 36 / 35 / 36). It does no
+  String or equality work.
+- No regression in the A/B (0.82-1.09x): `dc-array-map-boxed`, `list-filter`, `list-map`,
+  `dc-sortby-int`, `dc-sortby-float`, `cb-array-filter-kernel`, `dc-list-mapn-float`, `bytes-dynamic`,
+  `flatarray-map-string` and `array-build`.
+
+### Workloads more than 1.5x faster (JVM steady, final against before)
+
+| workload | JVM steady before → final ms | x |
+|---|---|---:|
+| string-eq-prefix | 1320 → 44 | 0.03 |
+| string-search-indexes-rope | 1512 → 150 | 0.10 |
+| string-search-indexes-utf8 | 2688 → 274 | 0.10 |
+| string-search-contains-rope | 2350 → 258 | 0.11 |
+| string-search-contains-utf8 | 2479 → 316 | 0.13 |
+| string-search-indexes-flat | 1203 → 169 | 0.14 |
+| string-search-contains-flat | 1285 → 185 | 0.14 |
+| seqdict-prefixkey-fresh | 382 → 86 | 0.23 |
+| seqdict-prefixkey | 192 → 61 | 0.32 |
+| seqdict-collide | 164 → 57 | 0.35 |
+| seqdict-built-keys | 398 → 157 | 0.39 |
+| string-search-rope-tiny-leaves | 553 → 222 | 0.40 |
+| string-eq-mixed | 182 → 80 | 0.44 |
+| string-search-split-utf8 | 674 → 329 | 0.49 |
+| string-search-split-rope | 425 → 210 | 0.49 |
+| string-search-split-flat | 223 → 128 | 0.57 |
+
+### All workloads, final tree
+
+Native sizes, 229 workloads. Medians in ms. "before" is the earlier run's steady/native. "final /
+before" compares the JVM steady medians directly. † marks a native median under 10 ms.
+#### numeric & bitwise (14), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| fib | 39 | 131 | 220 | 213 | **1.63** | 1.80 | 0.96 | 21.9 | 62.9 | 1.77 |
+| mandelbrot | 2200 | 200 | 222 | 222 | **1.11** | 1.12 | 0.99 | 21.7 | 63.1 | 1.11 |
+| float-sum | 1800000 | 57 | 39 | 30 | **0.53** | 0.52 | 1.00 | 377 | 2085.1 | 0.79 |
+| nbody | 440000 | 135 | 98 | 99 | **0.73** | 0.62 | 1.14 | 234.5 | 2680.2 | 0.87 |
+| spectral-norm | 1400 | 99 | 195 | 195 | **1.97** | 2.05 | 0.98 | 46.3 | 84.2 | 2.12 |
+| fannkuch-redux | 9 | 157 | 165 | 163 | **1.04** | 1.03 | 1.00 | 228.4 | 934.7 | 1.06 |
+| nsieve | 5 | 198 | 203 | 202 | **1.02** | 1.05 | 0.97 | 291.6 | 934.5 | 1.05 |
+| nqueens | 12 | 385 | 178 | 174 | **0.45** | 0.44 | 1.00 | 229.9 | 924 | 0.45 |
+| sha256 | 22000 | 131 | 216 | 207 | **1.58** | 1.57 | 1.00 | 233.8 | 931.8 | 1.80 |
+| matmul | 250 | 144 | 712 | 709 | **4.92** | 5.11 | 0.95 | 265 | 93 | 5.00 |
+| nsieve-bits | 5 | 111 | 203 | 199 | **1.79** | 1.84 | 0.98 | 232.9 | 930.9 | 1.79 |
+| crc32 | 2400000 | 63 | 97 | 87 | **1.38** | 1.36 | 1.00 | 833.2 | 1810.1 | 1.73 |
+| prng | 30000000 | 158 | 281 | 282 | **1.78** | 1.87 | 0.96 | 228 | 924.4 | 2.00 |
+| popcount | 2800000 | 72 | 199 | 182 | **2.53** | 2.51 | 1.01 | 527.6 | 2306.3 | 2.56 |
+
+#### classic programs (14), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| binary-trees | 1100 | 113 | 124 | 125 | **1.11** | 1.05 | 1.02 | 228.4 | 927.9 | 1.05 |
+| merkletrees | 16 | 172 | 128 | 122 | **0.71** | 0.68 | 1.01 | 434.4 | 3543.2 | 0.73 |
+| lru | 120000 | 143 | 164 | 168 | **1.17** | 1.15 | 1.01 | 229 | 927.5 | 1.15 |
+| fasta | 350000 | 272 | 104 | 91 | **0.33** | 0.33 | 1.00 | 272 | 978.1 | 0.36 |
+| k-nucleotide | 9000 | 126 | 109 | 108 | **0.86** | 0.94 | 0.92 | 266.1 | 370.1 | 0.92 |
+| life | 700 | 157 | 172 | 172 | **1.10** | 1.10 | 0.98 | 229.2 | 930 | 1.07 |
+| brainfuck | 4 | 130 | 295 | 287 | **2.21** | 2.21 | 0.96 | 229 | 925.8 | 2.22 |
+| revcomp | 130000 | 126 | 57 | 58 | **0.46** | 0.45 | 1.04 | 260.1 | 366.1 | 0.51 |
+| dijkstra | 240 | 84 | 95 | 91 | **1.08** | 1.09 | 0.98 | 283.9 | 953.3 | 1.09 |
+| word-freq | 220000 | 120 | 100 | 90 | **0.75** | 0.79 | 0.95 | 348.1 | 2758.3 | 0.88 |
+| sudoku | 340 | 117 | 157 | 152 | **1.30** | 1.31 | 1.00 | 232.1 | 936.1 | 1.31 |
+| flood-fill | 400 | 135 | 208 | 200 | **1.48** | 1.45 | 1.00 | 327.9 | 969.5 | 1.63 |
+| floyd-warshall | 200 | 183 | 1706 | 1731 | **9.46** | 9.20 | 1.02 | 249.6 | 88.5 | 7.49 |
+| levenshtein | 70 | 175 | 38 | 38 | **0.22** | 0.23 | 0.97 | 234.9 | 1942.6 | 0.22 |
+
+#### lists (15), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| list-map | 2600000 | 57 | 47 | 40 | **0.70** | 0.48 | 1.38 | 458.1 | 3018 | 1.50 |
+| list-filter | 2600000 | 24 | 17 | 26 | **1.08** | 0.72 | 1.44 | 401.2 | 1627 | 1.05 |
+| list-fold | 4400000 | 136 | 31 | 22 | **0.16** | 0.15 | 1.00 | 1393.4 | 1579.3 | 0.70 |
+| sort | 940000 | 124 | 160 | 164 | **1.32** | 1.19 | 1.12 | 309.4 | 1816.3 | 1.38 |
+| list-indexed-map | 250 | 21 | 37 | 39 | **1.86** | 1.32 | 1.05 | 229.1 | 2685.5 | 1.68 |
+| list-filter-map | 500 | 40 | 43 | 44 | **1.10** | 0.90 | 1.22 | 228.7 | 2683.6 | 0.97 |
+| list-foldr | 800 | 63 | 109 | 105 | **1.67** | 1.67 | 1.00 | 30.8 | 926.9 | 1.68 |
+| list-append | 500 | 17 | 93 | 93 | **5.47** | 5.39 | 0.96 | 228.6 | 934.4 | 5.29 |
+| list-reverse | 900 | 25 | 91 | 73 | **2.92** | 2.96 | 0.99 | 228.7 | 1343.9 | 3.80 |
+| list-take-drop | 1500 | 12 | 103 | 129 | **10.75** | 11.08 | 0.97 | 228.7 | 928.6 | 8.50 |
+| list-length † | 1400 | 0 | 91 | 91 | **182.00** | 182.00 | 1.00 | 22.5 | 70.9 | 182.00 † |
+| list-map-cons | 500 | 40 | 88 | 73 | **1.82** | 1.82 | 1.00 | 228.8 | 2685.5 | 1.51 |
+| list-short | 160 | 50 | 49 | 48 | **0.96** | 0.94 | 1.00 | 230.2 | 926.3 | 0.98 |
+| list-walk-map | 160000 | 72 | 138 | 138 | **1.92** | 1.80 | 1.02 | 22.1 | 66.2 | 1.86 |
+| list-walk-take | 160000 | 88 | 138 | 138 | **1.57** | 1.58 | 0.98 | 22.1 | 66.2 | 1.57 |
+
+#### dicts & sets (elm/core) (13), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| dict | 350000 | 163 | 154 | 158 | **0.97** | 1.00 | 0.99 | 375.8 | 1707.9 | 0.95 |
+| dict-algebra | 56000 | 123 | 124 | 133 | **1.08** | 1.06 | 1.01 | 373.9 | 2683.2 | 1.12 |
+| dict-int | 200000 | 91 | 89 | 75 | **0.82** | 0.80 | 1.00 | 326.3 | 1238 | 0.81 |
+| dict-string | 130000 | 122 | 109 | 111 | **0.91** | 1.03 | 0.90 | 283.5 | 1255.4 | 0.96 |
+| dict-tuple | 150000 | 88 | 90 | 89 | **1.01** | 0.98 | 1.02 | 290.4 | 1245.7 | 1.07 |
+| set-algebra | 70000 | 130 | 147 | 143 | **1.10** | 1.05 | 1.03 | 383.7 | 956.6 | 1.03 |
+| set-distinct | 230000 | 112 | 118 | 100 | **0.89** | 0.89 | 0.99 | 308.1 | 2720.2 | 1.04 |
+| dict-char-pairs | 1000000 | 160 | 189 | 163 | **1.02** | 1.01 | 1.01 | 330.3 | 3056.8 | 1.12 |
+| set-float-pairs | 600000 | 191 | 204 | 174 | **0.91** | 0.82 | 1.06 | 827.1 | 3845 | 1.04 |
+| dict-union-small | 200000 | 418 | 533 | 542 | **1.30** | 1.34 | 0.94 | 350.8 | 1252.3 | 1.33 |
+| dict-longkey | 40000 | 371 | 211 | 210 | **0.57** | 0.56 | 1.02 | 346.3 | 1237.6 | 0.57 |
+| intern-cached-hash | 40000 | 190 | 183 | 176 | **0.93** | 0.92 | 1.00 | 273.2 | 971.4 | 0.96 |
+| intern-rehash | 20000 | 103 | 109 | 109 | **1.06** | 1.01 | 1.00 | 255.2 | 964.3 | 1.09 |
+
+#### strings (20), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| unicode-string | 85000 | 56 | 85 | 82 | **1.46** | 1.48 | 0.99 | 302.4 | 2544.1 | 1.40 |
+| csv-split | 800 | 265 | 135 | 138 | **0.52** | 0.49 | 1.06 | 240.6 | 938.7 | 0.51 |
+| string-append | 300000 | 80 | 43 | 45 | **0.56** | 0.51 | 1.02 | 581.6 | 1721.5 | 0.55 |
+| string-join | 300000 | 63 | 51 | 43 | **0.68** | 0.68 | 0.96 | 277.5 | 1380.6 | 0.86 |
+| string-concat | 250000 | 58 | 51 | 37 | **0.64** | 0.60 | 1.03 | 258.8 | 1379.9 | 0.81 |
+| string-callbacks | 150 | 39 | 24 | 20 | **0.51** | 0.53 | 1.00 | 232 | 935.2 | 0.58 |
+| string-eq-prefix | 5500 | 54 | 45 | 44 | **0.81** | 25.38 | 0.03 | 220.3 | 93.5 | 0.80 † |
+| string-eq-same | 300 | 92 | 113 | 118 | **1.28** | 1.24 | 1.07 | 272.3 | 414.8 | 1.32 |
+| string-compare-prefix | 45000 | 120 | 195 | 176 | **1.47** | 1.35 | 1.05 | 2249.8 | 2783.4 | 1.42 |
+| string-html-scan | 62 | 86 | 114 | 109 | **1.27** | 1.24 | 1.06 | 246.4 | 944.6 | 1.35 |
+| string-slice-walk | 600 | 61 | 55 | 31 | **0.51** | 0.53 | 0.97 | 238.2 | 2685.6 | 0.51 |
+| string-fold-unicode | 2500 | 41 | 35 | 35 | **0.85** | 0.90 | 0.97 | 22.9 | 70.9 | 0.90 |
+| string-map-filter | 1000 | 52 | 48 | 42 | **0.81** | 0.83 | 0.98 | 228.8 | 928.8 | 0.94 |
+| string-slice-small | 2500 | 32 | 20 | 19 | **0.59** | 0.76 | 0.76 | 229.3 | 929.5 | 0.61 |
+| string-slice-large | 2600 | 30 | 10 | 10 | **0.33** | 0.34 | 1.00 | 229.3 | 151.2 | 0.38 |
+| string-reverse | 3500 | 69 | 43 | 39 | **0.57** | 0.57 | 1.00 | 228.8 | 345.2 | 0.63 |
+| string-fold-cons | 70 | 109 | 80 | 67 | **0.61** | 0.64 | 1.03 | 242.6 | 2695 | 0.63 |
+| string-rope-thrash-parse † | 40000 | 2 | 1 | 1 | **0.50** | 0.50 | 1.00 | 226.3 | 114.2 | 1.00 † |
+| string-rope-thrash-any † | 50000 | 3 | 0 | 0 | **0.17** | 0.25 | 1.00 | 26 | 63.6 | 0.17 † |
+| string-eq-mixed | 110 | 53 | 84 | 80 | **1.51** | 3.64 | 0.44 | 238.7 | 229.5 | 1.29 |
+
+#### string-search forms (13), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| string-search-contains-flat | 620 | 75 | 187 | 185 | **2.47** | 17.85 | 0.14 | 74 | 95.3 | 2.36 |
+| string-search-contains-utf8 | 1100 | 75 | 295 | 316 | **4.21** | 33.50 | 0.13 | 60.6 | 96.7 | 2.90 |
+| string-search-contains-rope | 970 | 120 | 261 | 258 | **2.15** | 19.26 | 0.11 | 44.4 | 87 | 2.09 |
+| string-search-indexes-flat | 600 | 100 | 177 | 169 | **1.69** | 11.79 | 0.14 | 249.9 | 152.6 | 1.91 |
+| string-search-indexes-utf8 | 1100 | 108 | 272 | 274 | **2.54** | 24.89 | 0.10 | 233.4 | 90.6 | 2.64 |
+| string-search-indexes-rope | 600 | 59 | 150 | 150 | **2.54** | 25.63 | 0.10 | 236.5 | 93.6 | 2.62 |
+| string-search-split-flat | 1400 | 69 | 133 | 128 | **1.86** | 3.28 | 0.57 | 242.6 | 192.8 | 1.80 |
+| string-search-split-utf8 | 4600 | 137 | 333 | 329 | **2.40** | 5.27 | 0.49 | 245.6 | 358.8 | 2.50 |
+| string-search-split-rope | 2900 | 83 | 217 | 210 | **2.53** | 5.25 | 0.49 | 275.9 | 358.8 | 2.57 |
+| string-search-affix-flat | 55000 | 127 | 125 | 119 | **0.94** | 0.51 | 1.86 | 272.5 | 1241.9 | 1.67 † |
+| string-search-affix-utf8 | 130000 | 102 | 185 | 185 | **1.81** | 0.46 | 4.02 | 266.4 | 3843.5 | 0.67 † |
+| string-search-affix-rope | 38000 | 146 | 63 | 53 | **0.36** | 0.16 | 2.21 | 259.3 | 945.6 | 2.00 † |
+| string-search-rope-tiny-leaves | 150 | 50 | 221 | 222 | **4.44** | 11.06 | 0.40 | 292.6 | 365.9 | 4.34 |
+
+#### bytes (11), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bytes-static | 1100000 | 63 | 79 | 77 | **1.22** | 1.20 | 1.00 | 978.2 | 4334.7 | 1.65 |
+| bytes-dynamic | 840000 | 92 | 56 | 64 | **0.70** | 0.62 | 1.19 | 876.6 | 4106 | 0.72 |
+| base64 | 770000 | 123 | 162 | 109 | **0.89** | 0.94 | 0.95 | 667.3 | 5118.2 | 1.24 |
+| utf8-bytes | 1300000 | 83 | 83 | 67 | **0.81** | 0.79 | 1.02 | 349.8 | 3209 | 0.90 |
+| binary-format | 13000 | 93 | 74 | 74 | **0.80** | 0.83 | 0.94 | 347.2 | 2761.2 | 0.84 |
+| adler32 | 1800000 | 122 | 82 | 49 | **0.40** | 0.43 | 0.94 | 724.9 | 4069.1 | 0.80 |
+| bytes-f32-rows | 3200 | 135 | 95 | 58 | **0.43** | 0.44 | 0.95 | 1400.2 | 5131.4 | 0.93 |
+| bytes-u8-rows | 3500 | 141 | 94 | 62 | **0.44** | 0.44 | 0.98 | 1292.7 | 5046.1 | 0.77 |
+| decoded-snapshot | 11000 | 106 | 89 | 61 | **0.58** | 0.57 | 1.02 | 731.1 | 2793.2 | 0.61 |
+| bytes-frame | 15000 | 107 | 1686 | 1684 | **15.74** | 15.64 | 1.02 | 231 | 946.5 | 16.29 † |
+| bytes-frame-prefixed | 15000 | 137 | 1722 | 1725 | **12.59** | 12.74 | 1.00 | 230.9 | 927.4 | 12.12 † |
+
+#### json (22), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| json | 25000 | 63 | 63 | 66 | **1.05** | 1.06 | 0.94 | 281.2 | 2589.4 | 0.96 |
+| json-shapes | 6000 | 144 | 141 | 126 | **0.88** | 0.88 | 0.97 | 341.5 | 2747.1 | 0.90 |
+| json-decoders | 10000 | 81 | 60 | 49 | **0.60** | 0.60 | 1.00 | 240.6 | 1010.5 | 0.68 |
+| json-parser | 10000 | 156 | 107 | 75 | **0.48** | 0.51 | 0.95 | 305.8 | 2746.4 | 0.58 |
+| json-dict | 43000 | 139 | 124 | 110 | **0.79** | 0.78 | 0.95 | 388.3 | 2786.4 | 0.90 |
+| json-encode | 7000 | 221 | 109 | 100 | **0.45** | 0.45 | 0.94 | 404.1 | 2798 | 0.44 |
+| dc-json-list-map5 | 4 | 47 | 36 | 41 | **0.87** | 0.75 | 1.14 | 246 | 914.6 | 0.71 |
+| dc-json-array-dict | 8 | 164 | 98 | 89 | **0.54** | 0.58 | 0.96 | 250.7 | 967.5 | 0.59 |
+| jp-coord-build | 90000 | 71 | 48 | 42 | **0.59** | 0.61 | 0.93 | 432.6 | 2782.6 | 0.59 |
+| jp-coord-encode | 90000 | 142 | 142 | 117 | **0.82** | 0.81 | 1.00 | 488.6 | 2911.8 | 1.03 |
+| jp-coord-parse | 90000 | 199 | 219 | 181 | **0.91** | 0.88 | 0.99 | 372 | 2873.6 | 0.98 |
+| jp-coord-decode | 90000 | 216 | 233 | 200 | **0.93** | 0.92 | 1.00 | 368 | 2951.6 | 1.07 |
+| jp-coord-decode-value | 90000 | 130 | 74 | 60 | **0.46** | 0.43 | 1.00 | 525.8 | 2797.9 | 0.55 |
+| jr-rows-parse | 18 | 91 | 107 | 105 | **1.15** | 1.24 | 0.94 | 242.2 | 977.8 | 1.20 |
+| jr-rows-decode | 18 | 211 | 150 | 150 | **0.71** | 0.73 | 0.95 | 248.5 | 475 | 0.72 |
+| jr-rows-decode-value | 18 | 126 | 49 | 51 | **0.40** | 0.39 | 1.09 | 247.4 | 945.7 | 0.38 |
+| jr-rows-field | 18 | 16 | 6 | 7 | **0.44** | 0.47 | 0.88 | 241.5 | 356.7 | 0.38 |
+| ja-roundtrip | 1000000 | 91 | 37 | 41 | **0.45** | 0.27 | 1.64 | 314.9 | 3301.4 | 0.47 |
+| ja-encode-text | 18 | 173 | 200 | 192 | **1.11** | 1.07 | 1.03 | 238.2 | 968.9 | 1.12 |
+| ja-encode-handwritten | 18 | 218 | 183 | 172 | **0.79** | 0.79 | 0.97 | 250.2 | 2725 | 0.86 |
+| ja-decode-text | 18 | 396 | 323 | 323 | **0.82** | 0.81 | 1.01 | 269.3 | 2783.4 | 0.80 |
+| ja-decode-handwritten | 18 | 172 | 556 | 550 | **3.20** | 2.99 | 1.04 | 243.2 | 2699.4 | 3.28 |
+
+#### parsers (5), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| expr-parser | 160 | 129 | 85 | 68 | **0.53** | 0.52 | 0.99 | 229.6 | 1381.7 | 0.52 |
+| sexpr | 230 | 143 | 83 | 79 | **0.55** | 0.51 | 1.07 | 229.5 | 1355.6 | 0.56 |
+| csv-parser | 340 | 140 | 76 | 70 | **0.50** | 0.48 | 1.03 | 237.2 | 973.4 | 0.50 |
+| lexer | 125 | 108 | 62 | 60 | **0.56** | 0.60 | 0.91 | 229.5 | 2701.1 | 0.59 |
+| parser-chomp | 600 | 70 | 46 | 32 | **0.46** | 0.46 | 0.97 | 229.1 | 2691.7 | 0.66 |
+
+#### arrays (16), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| shuffle-sort | 210000 | 83 | 104 | 102 | **1.23** | 1.29 | 0.94 | 313.5 | 952.3 | 1.29 |
+| array-build | 510000 | 125 | 106 | 88 | **0.70** | 0.62 | 1.16 | 379.7 | 4989.1 | 1.00 |
+| array-foldr-int | 800000 | 65 | 49 | 64 | **0.98** | 0.98 | 1.00 | 526.2 | 3551.8 | 1.38 |
+| array-foldl-float | 2200000 | 19 | 18 | 14 | **0.74** | 1.06 | 0.78 | 300.7 | 449.4 | 1.14 |
+| array-foldl-boxed-acc | 2000000 | 71 | 94 | 52 | **0.73** | 0.65 | 1.00 | 685.5 | 3584.6 | 1.00 |
+| array-map-string | 900000 | 71 | 81 | 68 | **0.96** | 0.92 | 0.99 | 447.6 | 2782.6 | 1.18 |
+| array-map-char | 900000 | 26 | 21 | 20 | **0.77** | 0.74 | 1.00 | 338.7 | 1219.9 | 0.64 |
+| array-map-captured | 600000 | 28 | 21 | 18 | **0.64** | 0.55 | 1.00 | 434.6 | 1253.6 | 0.95 |
+| array-map-unknown | 700000 | 67 | 68 | 53 | **0.79** | 0.76 | 1.04 | 267 | 1262 | 0.95 |
+| array-get-32 | 20000000 | 98 | 519 | 517 | **5.28** | 4.98 | 1.06 | 226.5 | 65.9 | 5.04 |
+| array-get-1k | 20000000 | 92 | 514 | 500 | **5.43** | 5.44 | 1.03 | 226.6 | 74.2 | 5.66 |
+| array-get-1m | 4000000 | 77 | 318 | 323 | **4.19** | 4.20 | 1.01 | 444.8 | 108.9 | 4.47 |
+| array-get-1m-float | 4000000 | 81 | 326 | 322 | **3.98** | 4.20 | 1.02 | 444.8 | 107.6 | 4.21 |
+| array-get-1m-boxed | 4000000 | 217 | 604 | 601 | **2.77** | 2.78 | 1.00 | 306.5 | 205.8 | 2.68 |
+| array-get-seq-1m | 20000000 | 154 | 1386 | 1401 | **9.10** | 9.28 | 1.01 | 429 | 107.9 | 9.09 |
+| array-bsearch-1m | 2000000 | 868 | 3433 | 3411 | **3.93** | 3.79 | 1.03 | 358.1 | 106.8 | 3.76 |
+
+#### flatarray (eco/system) (14), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| flatarray-get-32 | 20000000 | 50 | 30 | 30 | **0.60** | 0.63 | 0.97 | 226 | 68.7 | 0.62 |
+| flatarray-get-1k | 20000000 | 45 | 24 | 24 | **0.53** | 0.51 | 1.04 | 226 | 76.8 | 0.51 |
+| flatarray-get-1m | 4000000 | 17 | 10 | 9 | **0.53** | 0.53 | 1.00 | 310.4 | 126.5 | 0.56 † |
+| flatarray-get-1m-float | 4000000 | 16 | 9 | 8 | **0.50** | 0.47 | 1.00 | 310 | 126.2 | 0.67 † |
+| flatarray-get-1m-boxed | 4000000 | 55 | 53 | 53 | **0.96** | 0.96 | 1.00 | 356.7 | 883.3 | 0.91 |
+| flatarray-get-seq-1m | 20000000 | 47 | 19 | 20 | **0.43** | 0.40 | 1.05 | 308 | 126.3 | 0.43 |
+| flatarray-bsearch-1m | 2000000 | 234 | 289 | 297 | **1.27** | 1.23 | 1.02 | 286 | 84.4 | 1.22 |
+| flatarray-foldr-int | 800000 | 47 | 57 | 60 | **1.28** | 0.92 | 1.05 | 330.3 | 3427.1 | 0.90 |
+| flatarray-foldl-float | 2200000 | 12 | 14 | 13 | **1.08** | 1.00 | 1.00 | 270 | 219.4 | 1.15 |
+| flatarray-foldl-boxed-acc | 2000000 | 57 | 43 | 43 | **0.75** | 0.71 | 1.02 | 360.6 | 3002.3 | 1.17 |
+| flatarray-map-string | 900000 | 66 | 89 | 75 | **1.14** | 0.94 | 1.17 | 502.2 | 3570.5 | 1.44 |
+| flatarray-map-char | 900000 | 21 | 31 | 16 | **0.76** | 0.86 | 0.89 | 351.9 | 1060.6 | 1.26 |
+| flatarray-map-captured | 600000 | 12 | 16 | 14 | **1.17** | 1.08 | 1.00 | 240.3 | 1222.1 | 1.44 |
+| flatarray-map-unknown | 700000 | 55 | 58 | 54 | **0.98** | 0.91 | 1.04 | 334 | 1154.7 | 0.93 |
+
+#### ctor-* (6), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ctor-wrapper | 88000000 | 147 | 341 | 331 | **2.25** | 2.33 | 0.99 | 21.8 | 1126.6 | 2.29 |
+| ctor-maybe | 35000000 | 158 | 109 | 105 | **0.66** | 0.64 | 0.97 | 22 | 923.5 | 0.67 |
+| ctor-step | 41000000 | 165 | 199 | 199 | **1.21** | 1.23 | 0.99 | 228.1 | 2679.3 | 1.67 |
+| ctor-tokens | 2000000 | 83 | 40 | 31 | **0.37** | 0.37 | 1.00 | 687.9 | 2550.9 | 0.49 |
+| ctor-sret | 7300000 | 192 | 194 | 170 | **0.89** | 0.91 | 0.96 | 228.3 | 923.6 | 0.99 |
+| ctor-known | 27000000 | 163 | 81 | 79 | **0.48** | 0.48 | 0.99 | 228.2 | 82.3 | 0.51 |
+
+#### callbacks & kernel calls (27), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| kernel-callbacks | 820000 | 101 | 90 | 79 | **0.78** | 0.79 | 0.99 | 540 | 3754.2 | 1.00 |
+| hot-lambda | 4100000 | 121 | 152 | 150 | **1.24** | 1.23 | 1.00 | 228.3 | 2678.2 | 1.32 |
+| dc-string-map-filter | 7500 | 40 | 22 | 23 | **0.57** | 0.64 | 1.00 | 258.8 | 360.8 | 0.65 |
+| dc-array-map-int | 1600000 | 51 | 45 | 35 | **0.69** | 0.70 | 1.00 | 1168.6 | 2815.5 | 0.93 |
+| dc-array-map-float | 2300000 | 94 | 59 | 40 | **0.43** | 0.43 | 0.98 | 2001.7 | 2967.3 | 0.79 |
+| dc-array-map-boxed | 1400000 | 106 | 44 | 47 | **0.44** | 0.31 | 1.52 | 2521.2 | 3596.6 | 0.56 |
+| dc-sortwith | 200000 | 71 | 67 | 65 | **0.92** | 0.91 | 1.02 | 315.3 | 1263.4 | 0.92 |
+| dc-sortby-int | 580000 | 99 | 109 | 115 | **1.16** | 0.83 | 1.35 | 517.9 | 4768.5 | 0.98 |
+| dc-sortby-float | 560000 | 95 | 96 | 102 | **1.07** | 0.83 | 1.26 | 394.3 | 4214 | 1.15 |
+| dc-sortby-string | 230000 | 95 | 133 | 121 | **1.27** | 1.30 | 1.01 | 333.5 | 1278.4 | 1.76 (not re-run) |
+| dc-list-mapn | 1000000 | 61 | 57 | 42 | **0.69** | 0.78 | 0.82 | 357.5 | 1859.5 | 1.65 |
+| dc-list-mapn-float | 1000000 | 74 | 40 | 52 | **0.70** | 0.61 | 1.21 | 408.1 | 2670.5 | 0.78 |
+| dc-regex-replace | 9000 | 239 | 185 | 180 | **0.75** | 0.73 | 1.05 | 319.4 | 956.7 | 0.75 |
+| cb-list-accessor | 900 | 82 | 145 | 130 | **1.59** | 1.64 | 0.98 | 247.4 | 2688.3 | 1.73 |
+| cb-list-any-kernel | 1400 | 21 | 45 | 45 | **2.14** | 2.25 | 1.00 | 40.9 | 88.6 | 2.14 |
+| cb-list-filter-pap | 450 | 80 | 60 | 54 | **0.68** | 0.68 | 1.00 | 233.8 | 940.4 | 0.75 |
+| cb-list-map2-kernel | 700 | 82 | 103 | 103 | **1.26** | 1.49 | 1.02 | 237.9 | 2696 | 1.70 |
+| cb-array-filter-kernel | 1800 | 39 | 30 | 34 | **0.87** | 0.71 | 1.26 | 228.8 | 926.4 | 0.79 |
+| cb-string-map-kernel | 800 | 90 | 16 | 14 | **0.16** | 0.15 | 1.00 | 231.3 | 340.5 | 0.16 |
+| cb-string-filter-char | 1000 | 41 | 19 | 18 | **0.44** | 0.44 | 1.00 | 230.6 | 341.8 | 0.46 |
+| cb-bytes-map-lambda | 10000000 | 86 | 14 | 14 | **0.16** | 0.17 | 0.93 | 226.2 | 141.4 | 0.16 |
+| ki-compare-list | 200000 | 71 | 83 | 83 | **1.17** | 1.14 | 1.01 | 236.3 | 1226.9 | 1.16 |
+| ki-starts-with | 60 | 59 | 40 | 33 | **0.56** | 0.57 | 1.03 | 228.7 | 934.9 | 0.70 |
+| ki-char-case | 1500 | 35 | 65 | 65 | **1.86** | 1.81 | 1.00 | 40.5 | 86.8 | 1.81 |
+| ki-string-case | 120 | 66 | 54 | 47 | **0.71** | 0.73 | 1.02 | 235.3 | 944.8 | 0.75 |
+| ki-string-to-int | 250 | 36 | 63 | 60 | **1.67** | 1.59 | 1.02 | 235.4 | 943.1 | 1.89 |
+| ki-string-cons | 120 | 21 | 22 | 21 | **1.00** | 1.00 | 1.05 | 234 | 744.3 | 1.00 |
+
+#### seqdict / seqset / kv (eco/system) (32), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| seqdict-int | 200000 | 86 | 73 | 95 | **1.10** | 1.12 | 1.00 | 479.5 | 3225.9 | 0.89 |
+| seqdict-string | 250000 | 131 | 133 | 119 | **0.91** | 0.90 | 0.99 | 528.7 | 2796.6 | 1.10 |
+| seqdict-tuple | 300000 | 140 | 134 | 120 | **0.86** | 0.86 | 0.98 | 569.4 | 3637.9 | 1.10 |
+| seqdict-custom | 250000 | 130 | 118 | 120 | **0.92** | 0.92 | 0.99 | 529.8 | 3631.7 | 1.11 |
+| seqdict-churn | 300000 | 142 | 131 | 116 | **0.82** | 0.85 | 0.98 | 278.6 | 3524.7 | 0.86 |
+| seqdict-update | 300000 | 131 | 125 | 113 | **0.86** | 0.86 | 1.01 | 345 | 2717.6 | 0.88 |
+| seqdict-iterate | 100000 | 273 | 441 | 467 | **1.71** | 1.66 | 1.01 | 470.8 | 3586.1 | 1.66 |
+| seqdict-small | 300000 | 165 | 138 | 97 | **0.59** | 0.57 | 1.03 | 271.8 | 5193.3 | 0.87 |
+| seqdict-equality | 100000 | 266 | 477 | 507 | **1.91** | 1.96 | 1.01 | 638.4 | 1318.8 | 1.85 |
+| seqdict-algebra | 56000 | 128 | 156 | 120 | **0.94** | 0.91 | 1.02 | 481.4 | 2735.8 | 0.92 |
+| seqset-distinct | 230000 | 122 | 119 | 107 | **0.88** | 0.88 | 1.03 | 368.1 | 2745.4 | 1.21 |
+| seqset-algebra | 70000 | 111 | 121 | 121 | **1.09** | 1.10 | 1.01 | 424 | 2739.9 | 1.11 |
+| seqdict-union-small | 200000 | 299 | 237 | 232 | **0.78** | 0.79 | 0.99 | 439.3 | 3598.1 | 0.79 |
+| seqset-union-small | 200000 | 276 | 230 | 225 | **0.82** | 0.81 | 1.00 | 386.4 | 3586.8 | 0.81 |
+| seqdict-longkey | 40000 | 340 | 196 | 194 | **0.57** | 0.56 | 1.02 | 369.5 | 2755.3 | 0.58 |
+| seqdict-longkey-reuse | 40000 | 347 | 210 | 209 | **0.60** | 0.59 | 1.03 | 433.1 | 2766.2 | 0.60 |
+| seqdict-intern | 40000 | 242 | 308 | 307 | **1.27** | 1.24 | 1.01 | 322.4 | 970.1 | 1.22 |
+| seqdict-prefixkey | 65000 | 111 | 70 | 61 | **0.55** | 1.76 | 0.32 | 2949.9 | 997.2 | 0.55 |
+| seqdict-prefixkey-fresh | 31000 | 104 | 95 | 86 | **0.83** | 3.78 | 0.23 | 1191.5 | 2839.2 | 1.25 |
+| seqdict-collide | 19000 | 98 | 66 | 57 | **0.58** | 1.67 | 0.35 | 3785.5 | 4044.3 | 1.17 † |
+| seqdict-multi-lookup | 40000 | 161 | 129 | 130 | **0.81** | 0.95 | 0.89 | 1868.6 | 2616.4 | 0.81 |
+| seqdict-built-keys | 43000 | 131 | 180 | 157 | **1.20** | 3.02 | 0.39 | 1229.7 | 2889.6 | 1.31 |
+| kv-int | 360000 | 137 | 112 | 110 | **0.80** | 0.80 | 1.00 | 489.2 | 3583.4 | 1.06 |
+| kv-string | 270000 | 130 | 112 | 106 | **0.82** | 1.05 | 0.78 | 476.4 | 3595.3 | 0.94 |
+| kv-tuple | 340000 | 145 | 112 | 111 | **0.77** | 0.77 | 1.00 | 561.8 | 3599.4 | 0.93 |
+| kv-custom | 260000 | 123 | 107 | 102 | **0.83** | 0.86 | 0.99 | 481 | 3595.3 | 1.13 |
+| kv-churn | 620000 | 134 | 120 | 107 | **0.80** | 0.79 | 0.99 | 324.6 | 3544.8 | 0.89 |
+| kv-update | 460000 | 149 | 152 | 140 | **0.94** | 0.93 | 0.99 | 395.2 | 3552.2 | 1.26 |
+| kv-intern | 40000 | 250 | 297 | 312 | **1.25** | 1.21 | 1.05 | 315.6 | 967.3 | 1.17 |
+| kv-map-fold | 170000 | 83 | 107 | 107 | **1.29** | 1.31 | 0.98 | 505.2 | 1268.7 | 1.29 |
+| seqdict-structkeys | 20000 | 100 | 108 | 108 | **1.08** | 1.08 | 0.99 | 274.8 | 1280.8 | 1.13 |
+| seqset-prefixkey-rounds | 39000 | 145 | 153 | 143 | **0.99** | 1.15 | 0.86 | 345.3 | 1033.4 | 1.16 |
+
+#### hashing / hash-consing (eco/system) (7), final tree
+
+| workload | size | native ms | JVM ms default | JVM ms steady | steady / native | before: steady / native | JVM steady final / before | native MiB | JVM MiB | JS-size JVM / native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| hashcons-plain | 100000 | 112 | 127 | 113 | **1.01** | 0.94 | 1.00 | 289 | 1251.2 | 1.15 |
+| hashcons-hashed | 100000 | 118 | 98 | 109 | **0.92** | 0.95 | 0.98 | 294.7 | 3543.5 | 0.78 |
+| hasheddict-structkeys | 75000 | 139 | 182 | 163 | **1.17** | 1.26 | 0.91 | 1132.6 | 3682.2 | 1.00 |
+| traverse-plain | 2700 | 155 | 160 | 156 | **1.01** | 1.05 | 1.01 | 34 | 85.2 | 1.09 |
+| traverse-hashed | 2100 | 144 | 259 | 266 | **1.85** | 1.69 | 1.02 | 38 | 88.6 | 1.86 |
+| hashed-build | 2500 | 136 | 207 | 207 | **1.52** | 1.51 | 0.99 | 228.1 | 1550.1 | 2.27 |
+| hashed-spine | 2600000 | 66 | 48 | 56 | **0.85** | 0.82 | 1.02 | 528.2 | 3872.1 | 0.81 |
 
 ## (a) Method
 
@@ -107,7 +580,7 @@ shutdown hook that dumps the recording, hence `jcmd … JFR.dump`.)
   official compiler's JavaScript, so they are larger for most workloads but smaller for some (the
   string-search-* workloads, which are sized by eco native).
 
-## (b) Results, side by side
+## (b) Results, side by side (earlier run, before string-search/hash/typed-eq fixes)
 
 Native sizes, 229 workloads. Medians in ms; ratio = JVM steady / native; MiB = peak RSS. The last two columns are the second run, at the JavaScript sizes (warm-up 3, runs 11 on both; ratio JVM / native). † = native median under 10 ms.
 
@@ -473,7 +946,7 @@ JVM (fib 174, binary-trees 218, seqdict-int 317, array-get-seq-1m 332, string-ap
 465 ms), the extra being class loading and early interpreted/C1 runs of the warm-up. None of it is
 in the timed medians.
 
-## (c) Best and worst ratios
+## (c) Best and worst ratios (earlier run, before string-search/hash/typed-eq fixes)
 
 Ranked by JVM-steady / native over the 226 workloads whose native median is at least 10 ms. The
 five worst were profiled with JFR (`jfr-top-frames.txt`: top frames with their callers).
@@ -516,7 +989,7 @@ boxed value); **matmul** (5.1x) is half `JsArrays.getDouble` (unboxing a `Double
 array directly, are 0.4-0.65x native on the JVM (boxed 0.96x, binary search 1.23x), so array access itself is not slow on the JVM:
 the elm/core `Array` trie walk is.
 
-## (d) Assessment
+## (d) Assessment (earlier run; items 1 and 2 of the fixes list have since landed, see the final-tree section)
 
 **Where the JVM is at parity or ahead.** 85 of 226 reliably-timed workloads are clearly faster on
 the JVM (< 0.8x) and 78 are at parity (0.8-1.25x). Ahead: parsers (0.51), JSON (0.72), callbacks
