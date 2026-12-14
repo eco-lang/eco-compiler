@@ -61,6 +61,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/MDBuilder.h"
+#include "llvm/IR/Intrinsics.h"                 // Intrinsic::trap (validate-build forward trap, P6.3)
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"                    // call-census name cache
 #include "llvm/Transforms/Utils/ModuleUtils.h"     // appendToGlobalCtors (call-census)
@@ -1359,74 +1360,40 @@ static void expandReresolveMarkers(Module &m) {
     }
 }
 
-// Replaces each `__eco_resolve_fwd` marker call in `m` with an inline
-// forwarding check:
+// Replaces each `__eco_resolve_fwd` marker call in `m` with its operand: the HPointer word is the object's
+// address (HEAP_028), and compiled code never runs while a header forward exists (HEAP_006, HEAP_030 since
+// plans/native-perf-gaps-from-jvm-study.md P6.3). In an ECO_HEAP_VALIDATE build the header is still tested and
+// a forward traps (`llvm.trap`), so a missed case stops the program rather than being read as an object.
 //
-//     %hdr   = load i32, ptr addrspace(1) %h, align 8   ; object header word
-//     %tag   = and i32 %hdr, TAG_MASK
-//     %isfwd = icmp eq i32 %tag, Tag_Forward
-//     br i1 %isfwd, label %fwd, label %cont, !prof !unlikely   ; predicted cont
-//   fwd:
-//     %r = call ptr addrspace(1) @eco_follow_forward(ptr addrspace(1) %h) [gc-leaf]
-//     br label %cont
-//   cont:
-//     %base = phi [ %h, %head ], [ %r, %fwd ]   ; replaces the marker result
-//
-// Must run before every RS4GC flavour, so that RS4GC tracks %base and the
-// field pointers derived from it as ordinary GC pointers. The header load
-// stays in addrspace(1) and no ptrtoint is introduced. `eco_follow_forward` is
-// gc-leaf, so RS4GC puts no statepoint around the cold call. Does nothing when
-// the marker has no uses.
+// Must run before every RS4GC flavour, so that RS4GC tracks the operand and the field pointers derived from
+// it as ordinary GC pointers. Does nothing when the marker has no uses.
 static void expandInlineDerefs(Module &m) {
     Function *marker = m.getFunction("__eco_resolve_fwd");
     if (!marker || marker->use_empty())
         return;
 
-    LLVMContext &ctx = m.getContext();
-    Type *i32Ty = Type::getInt32Ty(ctx);
-    PointerType *as1 = PointerType::get(ctx, 1);
-    const uint64_t tagMask = (1ULL << TAG_BITS) - 1;
-
-    FunctionCallee followCallee = m.getOrInsertFunction(
-        "eco_follow_forward", FunctionType::get(as1, {as1}, /*isVarArg=*/false));
-    if (auto *ff = dyn_cast<Function>(followCallee.getCallee()))
-        ff->addFnAttr("gc-leaf-function");
-
-    MDBuilder mdb(ctx);
-    // Forwarding is rare (only during an old-gen compaction window): weight the
-    // taken (fwd) edge far below the fall-through so the cold call is laid out
-    // out of line.
-    MDNode *unlikely = mdb.createBranchWeights(/*fwd=*/1, /*cont=*/1u << 20);
-
-    SmallVector<CallInst *, 64> calls;
+    SmallVector<CallInst *, 64> uses;
     for (User *u : marker->users())
         if (auto *ci = dyn_cast<CallInst>(u))
-            calls.push_back(ci);
-
-    for (CallInst *ci : calls) {
+            uses.push_back(ci);
+#if ECO_HEAP_VALIDATE
+    LLVMContext &ctx = m.getContext();
+    Type *i32Ty = Type::getInt32Ty(ctx);
+    const uint64_t tagMask = (1ULL << TAG_BITS) - 1;
+    Function *trap = Intrinsic::getOrInsertDeclaration(&m, Intrinsic::trap);
+    MDNode *never = MDBuilder(ctx).createBranchWeights(/*fwd=*/1, /*cont=*/1u << 20);
+#endif
+    for (CallInst *ci : uses) {
         Value *h = ci->getArgOperand(0);
+#if ECO_HEAP_VALIDATE
         IRBuilder<> b(ci);
         LoadInst *hdr = b.CreateAlignedLoad(i32Ty, h, Align(8), "eco.hdr");
-        Value *tag = b.CreateAnd(hdr, tagMask);
-        Value *isfwd = b.CreateICmpEQ(
-            tag, ConstantInt::get(i32Ty, (uint64_t)Elm::Tag_Forward), "eco.isfwd");
-
-        // Split ci's block at ci; insert an if(isfwd) then-block. thenTerm is the
-        // unconditional branch terminating the new then-block.
-        Instruction *thenTerm = SplitBlockAndInsertIfThen(
-            isfwd, ci, /*Unreachable=*/false, unlikely);
-        BasicBlock *thenBB = thenTerm->getParent();
-        BasicBlock *headBB = thenBB->getSinglePredecessor();
-
-        IRBuilder<> tb(thenTerm);
-        CallInst *fwd = tb.CreateCall(followCallee, {h}, "eco.fwd");
-
-        IRBuilder<> pb(&*ci->getParent()->getFirstInsertionPt());
-        PHINode *phi = pb.CreatePHI(as1, 2, "eco.base");
-        phi->addIncoming(h, headBB);
-        phi->addIncoming(fwd, thenBB);
-
-        ci->replaceAllUsesWith(phi);
+        Value *isfwd = b.CreateICmpEQ(b.CreateAnd(hdr, tagMask),
+                                      ConstantInt::get(i32Ty, (uint64_t)Elm::Tag_Forward), "eco.fwdseen");
+        Instruction *trapTerm = SplitBlockAndInsertIfThen(isfwd, ci, /*Unreachable=*/true, never);
+        IRBuilder<>(trapTerm).CreateCall(trap);
+#endif
+        ci->replaceAllUsesWith(h);
         ci->eraseFromParent();
     }
 }
@@ -3014,6 +2981,97 @@ static CallInst *earlierStringDataRead(Function *marker, CallInst *at) {
     return nullptr;
 }
 
+// The byte offset of a header's `size` word: the length in bytes of every Bytes form (Tag_ByteBuffer,
+// Tag_LargeByteHeader, Tag_ByteBufferSlice; alloc::byteBufferLength), which expandByteBufferAccessors reads.
+static constexpr uint64_t kHeaderSizeOffset = offsetof(Elm::Header, size);
+static_assert(kHeaderSizeOffset == 4, "Header.size moved; expandByteBufferAccessors reads it directly");
+
+// Replaces each call of `elm_bytebuffer_len` and `elm_bytebuffer_data` in `m` (a Bytes cursor's length and
+// first byte, from SpanToLLVM) with an inline read (plans/native-perf-gaps-from-jvm-study.md P5.1):
+//
+//   embedded constant (the empty Bytes, HEAP_071) -> 0 / null, as the C++ gives
+//   length, any heap form                         -> the resolved object's `header.size`
+//   data, Tag_ByteBuffer                          -> the bytes in the object (kByteBufferBytesOffset), raw
+//                                                    only through the __eco_hptr_to_raw barrier, as
+//                                                    expandStringDataMarkers does and for the same reason
+//   data, any other form                          -> the call (cold), still the one definition of a large
+//                                                    or sliced buffer's layout
+//
+// The heap arm resolves forwarding with a __eco_resolve_fwd call (HEAP_030), which expandInlineDerefs
+// expands, so this MUST run before it. Set ECO_INLINE_BYTES_ACCESS=0 to keep the calls.
+static void expandByteBufferAccessors(Module &m) {
+    if (const char *e = std::getenv("ECO_INLINE_BYTES_ACCESS"); e && StringRef(e) == "0")
+        return;
+    Function *lenFn = m.getFunction("elm_bytebuffer_len");
+    Function *dataFn = m.getFunction("elm_bytebuffer_data");
+    if ((!lenFn || lenFn->use_empty()) && (!dataFn || dataFn->use_empty()))
+        return;
+    LLVMContext &ctx = m.getContext();
+    Type *i8Ty = Type::getInt8Ty(ctx);
+    Type *i32Ty = Type::getInt32Ty(ctx);
+    Type *i64Ty = Type::getInt64Ty(ctx);
+    PointerType *as1 = PointerType::get(ctx, 1);
+    PointerType *raw = PointerType::get(ctx, 0);
+    const uint64_t tagMask = (1ULL << TAG_BITS) - 1;
+    FunctionCallee fwdMarker = m.getOrInsertFunction("__eco_resolve_fwd", FunctionType::get(as1, {as1}, false));
+    if (auto *f = dyn_cast<Function>(fwdMarker.getCallee()))
+        f->addFnAttr("gc-leaf-function");
+    FunctionCallee toRaw = m.getOrInsertFunction(eco::kHPtrToRawSym, FunctionType::get(raw, {as1}, false));
+    if (auto *f = dyn_cast<Function>(toRaw.getCallee())) {
+        f->addFnAttr("gc-leaf-function");
+        f->addFnAttr(Attribute::NoUnwind);
+        f->addFnAttr(Attribute::WillReturn);
+        f->setOnlyReadsMemory();
+    }
+    MDNode *plainLikely = MDBuilder(ctx).createBranchWeights(/*plain=*/1u << 10, /*other=*/1);
+
+    for (Function *fn : {lenFn, dataFn}) {
+        if (!fn)
+            continue;
+        const bool isData = fn == dataFn;
+        for (CallInst *ci : markerCalls(fn)) {
+            if (ci->getCalledFunction() != fn)
+                continue;
+            Value *v = ci->getArgOperand(0);
+            auto [constTerm, heapTerm] = splitOnStringConstant(ci, v);
+            BasicBlock *contBB = ci->getParent();
+            BasicBlock *constBB = constTerm->getParent();
+            IRBuilder<> hb(heapTerm);
+            CallInst *base = hb.CreateCall(fwdMarker, {v}, "eco.bbbase");
+            Value *heapVal = nullptr;
+            if (!isData) {
+                Value *sp = hb.CreateGEP(i8Ty, base, ConstantInt::get(i64Ty, kHeaderSizeOffset));
+                heapVal = hb.CreateAlignedLoad(i32Ty, sp, Align(4), "eco.bblen");
+            } else {
+                Value *hdr = hb.CreateAlignedLoad(i32Ty, base, Align(8), "eco.bbhdr");
+                Value *plain = hb.CreateICmpEQ(hb.CreateAnd(hdr, tagMask),
+                                               ConstantInt::get(i32Ty, Elm::Tag_ByteBuffer), "eco.bbplain");
+                Instruction *plainTerm = nullptr, *otherTerm = nullptr;
+                SplitBlockAndInsertIfThenElse(plain, heapTerm, &plainTerm, &otherTerm, plainLikely);
+                IRBuilder<> pb(plainTerm);
+                Value *fp = pb.CreateGEP(i8Ty, base, ConstantInt::get(i64Ty, kByteBufferBytesOffset), "eco.bbbytes");
+                Value *pd = pb.CreateCall(toRaw, {fp}, "eco.bbdata");
+                IRBuilder<> ob(otherTerm);
+                CallInst *slow = ob.CreateCall(fn, {v}, "eco.bbdata.slow");
+                slow->setAttributes(ci->getAttributes());
+                IRBuilder<> jb(heapTerm);
+                PHINode *hp = jb.CreatePHI(raw, 2, "eco.bbdata.heap");
+                hp->addIncoming(pd, plainTerm->getParent());
+                hp->addIncoming(slow, otherTerm->getParent());
+                heapVal = hp;
+            }
+            BasicBlock *heapEnd = heapTerm->getParent();
+            IRBuilder<> cb(&*contBB->getFirstInsertionPt());
+            PHINode *phi = cb.CreatePHI(ci->getType(), 2, isData ? "eco.bbdata.phi" : "eco.bblen.phi");
+            phi->addIncoming(isData ? (Value *)ConstantPointerNull::get(raw) : (Value *)ConstantInt::get(i32Ty, 0),
+                             constBB);
+            phi->addIncoming(heapVal, heapEnd);
+            ci->replaceAllUsesWith(phi);
+            ci->eraseFromParent();
+        }
+    }
+}
+
 // Replaces each `__eco_string_data_inline` marker call in `m` (a String cursor's data pointer,
 // plans/eco-span-04 inline follow-up) with:
 //
@@ -3324,6 +3382,165 @@ static void expandHashedHashMarkers(Module &m) {
     if (!marker->use_empty())
         report_fatal_error("expandHashedHashMarkers: surviving marker use");
     marker->eraseFromParent();
+}
+
+// Replaces each call to `eco_scratch_push_scalar` or `eco_scratch_push_boxed`
+// in `m` with an inline push and the call as its slow path
+// (plans/native-perf-gaps-from-jvm-study.md P4.1):
+//
+//   %st  = call ptr @eco_list_scratch_state()     ; memory(none) gc-leaf
+//   %len = load i64, %st+16;  %cap = load i64, %st+24
+//   len < cap ?
+//       store word, (load ptr %st)[len];  store i8 kind, (load ptr %st+8)[len];
+//       store len+1, %st+16                       ; published: the root scanner reads it
+//     : call the push function                    ; a full stack, grown there
+//
+// A boxed value's word goes through the `__eco_hptr_to_slot` barrier
+// (REP_LLVM_001); once stored, the root scanner keeps it current. The record's
+// address is thread-stable; its contents are re-loaded at every push, so a
+// nested accumulation in a callback that grows the arrays leaves nothing
+// stale. Everything here is gc-leaf. Set ECO_INLINE_LIST_PUSH=0 to keep the
+// calls.
+static void expandListScratchPushes(Module &m) {
+    if (const char *e = std::getenv("ECO_INLINE_LIST_PUSH"); e && StringRef(e) == "0")
+        return;
+    Function *scalarFn = m.getFunction("eco_scratch_push_scalar");
+    Function *boxedFn = m.getFunction("eco_scratch_push_boxed");
+    if ((!scalarFn || scalarFn->use_empty()) && (!boxedFn || boxedFn->use_empty()))
+        return;
+    LLVMContext &ctx = m.getContext();
+    Type *i8Ty = Type::getInt8Ty(ctx);
+    Type *i64Ty = Type::getInt64Ty(ctx);
+    PointerType *as0 = PointerType::get(ctx, 0);
+    PointerType *as1 = PointerType::get(ctx, 1);
+
+    FunctionCallee stateCallee = m.getOrInsertFunction("eco_list_scratch_state",
+                                                       FunctionType::get(as0, {}, /*isVarArg=*/false));
+    if (auto *sf = dyn_cast<Function>(stateCallee.getCallee())) {
+        sf->setDoesNotAccessMemory();
+        sf->setDoesNotThrow();
+        sf->setWillReturn();
+        sf->setSpeculatable();
+        sf->addFnAttr("gc-leaf-function");
+    }
+    FunctionCallee toSlot = m.getOrInsertFunction(eco::kHPtrToSlotSym,
+                                                  FunctionType::get(i64Ty, {as1}, /*isVarArg=*/false));
+    if (auto *tf = dyn_cast<Function>(toSlot.getCallee()))
+        tf->addFnAttr("gc-leaf-function");
+    MDNode *fastLikely = MDBuilder(ctx).createBranchWeights(/*fast=*/1u << 20, /*slow=*/1);
+
+    for (Function *fn : {scalarFn, boxedFn}) {
+        if (!fn || fn->use_empty())
+            continue;
+        const bool boxed = fn == boxedFn;
+        SmallVector<CallInst *, 32> calls;
+        for (User *u : fn->users())
+            if (auto *ci = dyn_cast<CallInst>(u); ci && ci->getCalledFunction() == fn)
+                calls.push_back(ci);
+        for (CallInst *ci : calls) {
+            IRBuilder<> b(ci);
+            Value *word = boxed ? (Value *)b.CreateCall(toSlot, {ci->getArgOperand(0)}, "eco.ls.word")
+                                : ci->getArgOperand(0);
+            Value *kind = boxed ? (Value *)ConstantInt::get(i8Ty, 0)
+                                : b.CreateTrunc(b.CreateAnd(ci->getArgOperand(1), ConstantInt::get(i64Ty, 3)), i8Ty);
+            Value *st = b.CreateCall(stateCallee, {}, "eco.ls.state");
+            Value *kindsP = b.CreateGEP(i8Ty, st, ConstantInt::get(i64Ty, 8), "eco.ls.kindsp");
+            Value *lenP = b.CreateGEP(i8Ty, st, ConstantInt::get(i64Ty, 16), "eco.ls.lenp");
+            Value *capP = b.CreateGEP(i8Ty, st, ConstantInt::get(i64Ty, 24), "eco.ls.capp");
+            Value *len = b.CreateAlignedLoad(i64Ty, lenP, Align(8), "eco.ls.len");
+            Value *cap = b.CreateAlignedLoad(i64Ty, capP, Align(8), "eco.ls.cap");
+            Value *room = b.CreateICmpULT(len, cap, "eco.ls.room");
+
+            Instruction *fastTerm = nullptr, *slowTerm = nullptr;
+            SplitBlockAndInsertIfThenElse(room, ci, &fastTerm, &slowTerm, fastLikely);
+
+            IRBuilder<> fb(fastTerm);
+            Value *bits = fb.CreateAlignedLoad(as0, st, Align(8), "eco.ls.bits");
+            Value *kinds = fb.CreateAlignedLoad(as0, kindsP, Align(8), "eco.ls.kinds");
+            fb.CreateAlignedStore(word, fb.CreateGEP(i64Ty, bits, len), Align(8));
+            fb.CreateAlignedStore(kind, fb.CreateGEP(i8Ty, kinds, len), Align(1));
+            fb.CreateAlignedStore(fb.CreateAdd(len, ConstantInt::get(i64Ty, 1)), lenP, Align(8));
+
+            IRBuilder<> sb(slowTerm);
+            SmallVector<Value *, 2> args(ci->args());
+            CallInst *slow = sb.CreateCall(fn, args);
+            slow->setAttributes(ci->getAttributes());
+
+            ci->eraseFromParent();
+        }
+    }
+}
+
+// Replaces each call to `eco_string_scratch_push_cp` in `m` with an inline
+// push and the call as its slow path (plans/native-perf-gaps-from-jvm-study.md
+// P4.2):
+//
+//   %st  = call ptr @eco_string_scratch_state()   ; memory(none) gc-leaf
+//   %len = load i64, %st+8;  %cap = load i64, %st+16
+//   cp < 0x10000 && len < cap ?
+//       store i16 cp, (load ptr %st)[len];  store len+1, %st+8
+//     : call @eco_string_scratch_push_cp(cp)      ; a surrogate pair or a full buffer
+//
+// The record's address is thread-stable, so the state call may be hoisted;
+// its contents are re-loaded at every push, so a nested accumulation in a
+// callback that grows the buffer leaves nothing stale. Everything here is
+// gc-leaf: the scratch is not on the heap. Set ECO_INLINE_STRING_PUSH=0 to
+// keep the calls.
+static void expandStringScratchPushes(Module &m) {
+    if (const char *e = std::getenv("ECO_INLINE_STRING_PUSH"); e && StringRef(e) == "0")
+        return;
+    Function *fn = m.getFunction("eco_string_scratch_push_cp");
+    if (!fn || fn->use_empty())
+        return;
+    LLVMContext &ctx = m.getContext();
+    Type *i8Ty = Type::getInt8Ty(ctx);
+    Type *i16Ty = Type::getInt16Ty(ctx);
+    Type *i64Ty = Type::getInt64Ty(ctx);
+    PointerType *as0 = PointerType::get(ctx, 0);
+
+    FunctionCallee stateCallee = m.getOrInsertFunction("eco_string_scratch_state",
+                                                       FunctionType::get(as0, {}, /*isVarArg=*/false));
+    if (auto *sf = dyn_cast<Function>(stateCallee.getCallee())) {
+        sf->setDoesNotAccessMemory();
+        sf->setDoesNotThrow();
+        sf->setWillReturn();
+        sf->setSpeculatable();
+        sf->addFnAttr("gc-leaf-function");
+    }
+    MDNode *fastLikely = MDBuilder(ctx).createBranchWeights(/*fast=*/1u << 20, /*slow=*/1);
+
+    SmallVector<CallInst *, 32> calls;
+    for (User *u : fn->users())
+        if (auto *ci = dyn_cast<CallInst>(u); ci && ci->getCalledFunction() == fn)
+            calls.push_back(ci);
+
+    for (CallInst *ci : calls) {
+        Value *cp = ci->getArgOperand(0);
+        IRBuilder<> b(ci);
+        Value *st = b.CreateCall(stateCallee, {}, "eco.ss.state");
+        Value *lenP = b.CreateGEP(i8Ty, st, ConstantInt::get(i64Ty, 8), "eco.ss.lenp");
+        Value *capP = b.CreateGEP(i8Ty, st, ConstantInt::get(i64Ty, 16), "eco.ss.capp");
+        Value *len = b.CreateAlignedLoad(i64Ty, lenP, Align(8), "eco.ss.len");
+        Value *cap = b.CreateAlignedLoad(i64Ty, capP, Align(8), "eco.ss.cap");
+        Value *bmp = b.CreateICmpULT(cp, ConstantInt::get(i64Ty, 0x10000), "eco.ss.bmp");
+        Value *room = b.CreateICmpULT(len, cap, "eco.ss.room");
+        Value *fast = b.CreateAnd(bmp, room, "eco.ss.fast");
+
+        Instruction *fastTerm = nullptr, *slowTerm = nullptr;
+        SplitBlockAndInsertIfThenElse(fast, ci, &fastTerm, &slowTerm, fastLikely);
+
+        IRBuilder<> fb(fastTerm);
+        Value *data = fb.CreateAlignedLoad(as0, st, Align(8), "eco.ss.data");
+        Value *slot = fb.CreateGEP(i16Ty, data, len, "eco.ss.slot");
+        fb.CreateAlignedStore(fb.CreateTrunc(cp, i16Ty), slot, Align(2));
+        fb.CreateAlignedStore(fb.CreateAdd(len, ConstantInt::get(i64Ty, 1)), lenP, Align(8));
+
+        IRBuilder<> sb(slowTerm);
+        CallInst *slow = sb.CreateCall(fn, {cp});
+        slow->setAttributes(ci->getAttributes());
+
+        ci->eraseFromParent();
+    }
 }
 
 // Expands the list head and tail projection markers in `m`. The tail helper
@@ -5025,6 +5242,8 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // Chunked-list projection markers (must precede expandInlineDerefs —
     // both this and get_tag emit __eco_resolve_fwd calls it then expands).
     expandListProjMarkers(m);
+    expandStringScratchPushes(m);
+    expandListScratchPushes(m);
     // Mixed-spine cursor markers (EcoListCursor): same discipline.
     expandListCursorMarkers(m);
     // eco_utf8_strings_enabled reads a setting fixed for the process: no memory, speculatable, so LLVM can
@@ -5035,6 +5254,51 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
         u8f->setWillReturn();
         u8f->setSpeculatable();
         u8f->addFnAttr("gc-leaf-function");
+        // Each call becomes a load of the byte the runtime keeps in step with the config
+        // (plans/native-perf-gaps-from-jvm-study.md P6.2): no call, no config lookup. Not `!invariant.load`: the
+        // in-process tests change the config. ECO_INLINE_UTF8_FLAG=0 keeps the calls.
+        const char *e = std::getenv("ECO_INLINE_UTF8_FLAG");
+        if (!(e && StringRef(e) == "0") && !u8f->use_empty()) {
+            Type *i8Ty = Type::getInt8Ty(m.getContext());
+            GlobalVariable *flag = m.getGlobalVariable("eco_g_utf8_strings_enabled");
+            if (!flag)
+                flag = new GlobalVariable(m, i8Ty, /*isConstant=*/false, GlobalValue::ExternalLinkage, nullptr,
+                                          "eco_g_utf8_strings_enabled");
+            for (CallInst *ci : markerCalls(u8f)) {
+                if (ci->getCalledFunction() != u8f)
+                    continue;
+                IRBuilder<> b(ci);
+                Value *ld = b.CreateAlignedLoad(i8Ty, flag, Align(1), "eco.utf8on");
+                ci->replaceAllUsesWith(ld);
+                ci->eraseFromParent();
+            }
+        }
+    }
+    // eco_ascii_unit_string reads entry `unit & 127` of the table the runtime fills once at start-up
+    // (plans/native-perf-gaps-from-jvm-study.md P8.2): each call becomes a typed ptr addrspace(1) load of the entry
+    // (REP_LLVM_002), a PermanentSpace word or the Empty constant's, which no collection moves. ECO_INLINE_ASCII_UNIT=0
+    // keeps the calls.
+    if (Function *auf = m.getFunction("eco_ascii_unit_string")) {
+        auf->addFnAttr("gc-leaf-function");
+        const char *e = std::getenv("ECO_INLINE_ASCII_UNIT");
+        if (!(e && StringRef(e) == "0") && !auf->use_empty()) {
+            Type *i64Ty = Type::getInt64Ty(m.getContext());
+            ArrayType *tableTy = ArrayType::get(i64Ty, 128);
+            GlobalVariable *table = m.getGlobalVariable("eco_g_ascii_unit_strings");
+            if (!table)
+                table = new GlobalVariable(m, tableTy, /*isConstant=*/false, GlobalValue::ExternalLinkage, nullptr,
+                                           "eco_g_ascii_unit_strings");
+            for (CallInst *ci : markerCalls(auf)) {
+                if (ci->getCalledFunction() != auf)
+                    continue;
+                IRBuilder<> b(ci);
+                Value *idx = b.CreateAnd(ci->getArgOperand(0), ConstantInt::get(i64Ty, 127));
+                Value *slot = b.CreateInBoundsGEP(tableTy, table, {ConstantInt::get(i64Ty, 0), idx});
+                Value *ld = b.CreateAlignedLoad(ci->getType(), slot, Align(8), "eco.ascii_unit");
+                ci->replaceAllUsesWith(ld);
+                ci->eraseFromParent();
+            }
+        }
     }
     // eco.string.length markers. Same discipline again -- the
     // heap arm emits a __eco_resolve_fwd call that expandInlineDerefs consumes.
@@ -5042,6 +5306,8 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // String shape and data markers (plans/eco-span-04, inline follow-up): same discipline.
     expandStringShapeMarkers(m);
     expandStringDataMarkers(m);
+    // ByteBuffer length and data (P5.1): same discipline.
+    expandByteBufferAccessors(m);
     // List node-kind markers (plans/eco-span-05): same discipline.
     expandListNodeKindMarkers(m);
     // Hash.Hashed stored-hash markers: same discipline (a __eco_resolve_fwd call in the common path).

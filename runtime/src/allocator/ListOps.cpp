@@ -33,10 +33,10 @@ SpineShape probeShape(HPointer list) {
 }
 
 // Returns whether a result of shape `s` is built as a chunk chain: chunked lists are enabled, the
-// elements share one kind, there are at least 4 of them, and `alloc::chunkChainFits` allows. This is the
+// elements share one kind, there are at least LIST_CHUNK_MIN_ELEMS of them, and `alloc::chunkChainFits` allows. This is the
 // rule `alloc::listFromUnboxables` applies.
 bool chunkEligible(const SpineShape& s) {
-    return eco_g_list_chunks && s.uniform && s.n >= 4 && alloc::chunkChainFits(s.n);
+    return eco_g_list_chunks && s.uniform && s.n >= LIST_CHUNK_MIN_ELEMS && alloc::chunkChainFits(s.n);
 }
 
 // Returns the backing of the chunk view `view`, resolved now. A raw backing pointer taken before the view

@@ -26,8 +26,8 @@ What the tests establish:
     setting alone.
   - Dev mode's defaults are `Config.default` with `native.optLevel` 0 and the
     optimization-only front-end passes off (LSS, eta-expansion, bytes fusion,
-    aggregate promotion, constructor inlining, sret/psplit/sretFresh), and
-    nothing else; `inline.postMono` stays on. The cache key differs between the
+    aggregate promotion, constructor inlining, sret/psplit/sretFresh, CAF
+    hoisting of constant data), and nothing else; `inline.postMono` stays on. The cache key differs between the
     modes. A value from the file, the environment or the command line wins over
     either mode's default.
 
@@ -162,7 +162,7 @@ suite =
             , test "dev mode turns the optimization-only front-end passes off, optimized mode on" <|
                 \_ ->
                     ( frontEndSwitches Config.devDefaults, frontEndSwitches Config.default )
-                        |> Expect.equal ( List.repeat 8 False, List.repeat 8 True )
+                        |> Expect.equal ( List.repeat 9 False, List.repeat 9 True )
             , test "dev mode keeps the post-mono inliner on" <|
                 \_ -> Config.devDefaults.inline.postMono |> Expect.equal Config.default.inline.postMono
             , test "dev mode differs from optimized mode only in these settings" <|
@@ -176,20 +176,20 @@ suite =
             , test "a file's switches win in dev mode" <|
                 \_ ->
                     decodeWith Config.devDefaults
-                        """{ "mono": { "lss": { "enabled": true } }, "inline": { "etaExpand": true }, "bytesFusion": { "enabled": true }, "aggPromote": true, "ctorInline": true, "sretResults": true, "psplitParams": true, "sretFresh": true }"""
+                        """{ "mono": { "lss": { "enabled": true } }, "inline": { "etaExpand": true }, "bytesFusion": { "enabled": true }, "aggPromote": true, "ctorInline": true, "sretResults": true, "psplitParams": true, "sretFresh": true, "cafMemo": { "hoist": { "constData": true } } }"""
                         |> Result.map frontEndSwitches
-                        |> Expect.equal (Ok (List.repeat 8 True))
+                        |> Expect.equal (Ok (List.repeat 9 True))
             , test "a file's switches win in optimized mode" <|
                 \_ ->
                     decodeWith Config.default
-                        """{ "mono": { "lss": { "enabled": false } }, "inline": { "etaExpand": false }, "bytesFusion": { "enabled": false }, "aggPromote": false, "ctorInline": false, "sretResults": false, "psplitParams": false, "sretFresh": false }"""
+                        """{ "mono": { "lss": { "enabled": false } }, "inline": { "etaExpand": false }, "bytesFusion": { "enabled": false }, "aggPromote": false, "ctorInline": false, "sretResults": false, "psplitParams": false, "sretFresh": false, "cafMemo": { "hoist": { "constData": false } } }"""
                         |> Result.map frontEndSwitches
-                        |> Expect.equal (Ok (List.repeat 8 False))
+                        |> Expect.equal (Ok (List.repeat 9 False))
             , test "a file that sets other keys keeps dev mode's switches" <|
                 \_ ->
                     decodeWith Config.devDefaults """{ "mono": { "lss": { "maxSetSize": 5 } }, "inline": { "postMonoThreshold": 3 }, "bytesFusion": {} }"""
                         |> Result.map frontEndSwitches
-                        |> Expect.equal (Ok (List.repeat 8 False))
+                        |> Expect.equal (Ok (List.repeat 9 False))
             , test "ECO_MONO_LSS or --mono-lss wins in either mode" <|
                 \_ ->
                     [ applySetting "ECO_MONO_LSS" "on" Config.devDefaults
@@ -232,7 +232,7 @@ withOptLevel level cfg =
     { cfg | native = { native | optLevel = level } }
 
 
-{-| The eight optimization-only front-end switches dev mode turns off, in a
+{-| The nine optimization-only front-end switches dev mode turns off, in a
 fixed order.
 -}
 frontEndSwitches : Config.EcoConfig -> List Bool
@@ -245,6 +245,7 @@ frontEndSwitches cfg =
     , cfg.sretResults
     , cfg.psplitParams
     , cfg.sretFresh
+    , cfg.cafMemo.hoist.constData
     ]
 
 
@@ -262,6 +263,12 @@ withFrontEndSwitches on cfg =
 
         bytesFusion =
             cfg.bytesFusion
+
+        cafMemo =
+            cfg.cafMemo
+
+        hoist =
+            cafMemo.hoist
     in
     { cfg
         | mono = { mono | lss = { lss | enabled = on } }
@@ -272,6 +279,7 @@ withFrontEndSwitches on cfg =
         , sretResults = on
         , psplitParams = on
         , sretFresh = on
+        , cafMemo = { cafMemo | hoist = { hoist | constData = on } }
     }
 
 

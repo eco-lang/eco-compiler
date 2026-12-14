@@ -56,6 +56,21 @@ identifying it. `zeroRegions` and `kindTagOf`, which build the key for this
 sharing, are exposed for the other passes that compare expressions the same
 way.
 
+In _data-only_ mode (`dataOnly`, which `cafMemo.hoist.constData` turns on
+while full hoisting is off) a candidate must also be constant data: a non-empty
+list, a tuple, a record or a constructor application, built only from
+literals, unit, constructors and further such data, that contains at least one
+list, tuple or record. It never moves a call, a `let`, an `if`, a `case`, a
+closure or a reference to another global, so it moves no computation, only the
+allocation of the same data on every call. A constructor applied to literals
+alone is not taken: under the representation passes it may be a tagged word
+that allocates nothing, and the reference would then cost more than it saves
+(plans/caf-hoist-closed-expressions.md, Run V). Nothing inside the arguments
+of a call of an `elm/bytes` function is taken either: bytes fusion
+(`Compiler.GenerateMlir.BytesFusion.Reify`) reads those arguments as written,
+such as the literal initial state of `Bytes.Decode.loop`, and would not fuse a
+loop whose state had become a reference.
+
 Once `maxHoists` specs have been minted, a candidate that would need a new
 spec is left where it is. Minted specs are appended after the existing nodes,
 named `hoist_0`, `hoist_1`, ... in the module `CafHoist` of the package
@@ -210,6 +225,9 @@ type alias Ctx =
     , stats : Stats
     , maxHoists : Int
     , debugFree : BitSet
+    , dataOnly : Bool
+    , ctorSpecs : BitSet
+    , bytesSpecs : BitSet
     }
 
 
@@ -227,7 +245,7 @@ entries in `nodes` and `reverseMapping` only: the forward `mapping`,
 `countByGlobal` and `callEdges` are not extended.
 
 -}
-run : { minNodes : Int, maxHoists : Int } -> Mono.MonoGraph -> ( Mono.MonoGraph, Stats )
+run : { minNodes : Int, maxHoists : Int, dataOnly : Bool } -> Mono.MonoGraph -> ( Mono.MonoGraph, Stats )
 run cfg (Mono.MonoGraph g) =
     let
         ctx0 : Ctx
@@ -238,6 +256,19 @@ run cfg (Mono.MonoGraph g) =
             , stats = emptyStats
             , maxHoists = cfg.maxHoists
             , debugFree = (CsePurity.analyze (Mono.MonoGraph g)).safeSpecs
+            , dataOnly = cfg.dataOnly
+            , ctorSpecs =
+                if cfg.dataOnly then
+                    constructorSpecs g.nodes
+
+                else
+                    BitSet.empty
+            , bytesSpecs =
+                if cfg.dataOnly then
+                    bytesPackageSpecs g.registry.reverseMapping
+
+                else
+                    BitSet.empty
             }
 
         ( newNodes, ctxFinal ) =
@@ -384,7 +415,7 @@ collectExpr minNodes ctx expr =
         info =
             { innerInfo | size = innerInfo.size + 1 }
     in
-    if Set.isEmpty info.free && candidateKind expr then
+    if Set.isEmpty info.free && candidateIn ctx expr then
         let
             ty =
                 Mono.typeOf expr
@@ -489,7 +520,18 @@ collectChildren minNodes ctx expr =
             ( { merged | hasClosure = True }, capCands ++ bodyCands, ctx2 )
 
         Mono.MonoCall _ func args _ _ ->
-            goList ctx (func :: args)
+            if callsBytesPackage ctx func then
+                -- Data-only mode: nothing inside the arguments of an elm/bytes
+                -- function is hoisted, since bytes fusion reads them as written
+                -- (the initial state of Bytes.Decode.loop, for one).
+                let
+                    ( i, _, ctx1 ) =
+                        goList ctx (func :: args)
+                in
+                ( i, [], ctx1 )
+
+            else
+                goList ctx (func :: args)
 
         Mono.MonoTailCall n args _ ->
             let
@@ -1023,6 +1065,120 @@ replaceDecider cands ctx decider =
 -- ====== ELIGIBILITY ======
 
 
+{-| Tells whether `expr` is of a kind `run` may hoist in the mode of `ctx`:
+`candidateKind` normally, constant data (`isConstData`) in data-only mode.
+-}
+candidateIn : Ctx -> Mono.MonoExpr -> Bool
+candidateIn ctx expr =
+    if ctx.dataOnly then
+        isConstDataCandidate ctx.ctorSpecs expr
+
+    else
+        candidateKind expr
+
+
+{-| The specs that are constructors (`MonoCtor`, `MonoEnum`): a call of one, or a
+reference to a nullary one, builds data and runs no code.
+-}
+constructorSpecs : Array.Array (Maybe Mono.MonoNode) -> BitSet
+constructorSpecs nodes =
+    Array.foldl
+        (\maybeNode ( acc, i ) ->
+            case maybeNode of
+                Just (Mono.MonoCtor _ _ _) ->
+                    ( BitSet.insert i acc, i + 1 )
+
+                Just (Mono.MonoEnum _ _ _ _) ->
+                    ( BitSet.insert i acc, i + 1 )
+
+                _ ->
+                    ( acc, i + 1 )
+        )
+        ( BitSet.emptyWithSize (Array.length nodes), 0 )
+        nodes
+        |> Tuple.first
+
+
+{-| Tells whether `expr` is a data-only candidate: a non-empty list, a tuple, a
+record or a constructor application that is constant data (`isConstData`) and
+holds at least one list, tuple or record (`hasContainer`).
+-}
+isConstDataCandidate : BitSet -> Mono.MonoExpr -> Bool
+isConstDataCandidate ctors expr =
+    let
+        rootKind =
+            case expr of
+                Mono.MonoList _ items _ ->
+                    not (List.isEmpty items)
+
+                Mono.MonoTupleCreate _ _ _ ->
+                    True
+
+                Mono.MonoRecordCreate _ _ ->
+                    True
+
+                Mono.MonoCall _ (Mono.MonoVarGlobal _ id _) _ _ _ ->
+                    BitSet.member id ctors
+
+                _ ->
+                    False
+    in
+    rootKind && isConstData ctors expr && hasContainer expr
+
+
+{-| Tells whether `expr` is built only from literals, unit, constructors (`ctors`)
+and lists, tuples and records of those.
+-}
+isConstData : BitSet -> Mono.MonoExpr -> Bool
+isConstData ctors expr =
+    case expr of
+        Mono.MonoLiteral _ _ ->
+            True
+
+        Mono.MonoUnit ->
+            True
+
+        Mono.MonoVarGlobal _ id _ ->
+            BitSet.member id ctors
+
+        Mono.MonoCall _ (Mono.MonoVarGlobal _ id _) args _ _ ->
+            BitSet.member id ctors && List.all (isConstData ctors) args
+
+        Mono.MonoList _ items _ ->
+            List.all (isConstData ctors) items
+
+        Mono.MonoTupleCreate _ items _ ->
+            List.all (isConstData ctors) (Mono.tupleToList items)
+
+        Mono.MonoRecordCreate fields _ ->
+            List.all (isConstData ctors << Tuple.second) fields
+
+        _ ->
+            False
+
+
+{-| Tells whether constant data `expr` holds a non-empty list, a tuple or a
+record, which always allocate.
+-}
+hasContainer : Mono.MonoExpr -> Bool
+hasContainer expr =
+    case expr of
+        Mono.MonoList _ items _ ->
+            not (List.isEmpty items)
+
+        Mono.MonoTupleCreate _ _ _ ->
+            True
+
+        Mono.MonoRecordCreate _ _ ->
+            True
+
+        Mono.MonoCall _ _ args _ _ ->
+            List.any hasContainer args
+
+        _ ->
+            False
+
+
 {-| Tells whether `expr` is of a kind worth hoisting: a call, `let`, `if`,
 `case`, destructuring, record creation or update, tuple, or non-empty list.
 -}
@@ -1090,6 +1246,42 @@ isFnType t =
     case t of
         Mono.MFunction _ _ _ ->
             True
+
+        _ ->
+            False
+
+
+{-| Returns the specs of `reverseMapping` that are globals of the `elm/bytes`
+package, as a set of spec ids.
+-}
+bytesPackageSpecs : Array.Array (Maybe ( Mono.Global, Mono.MonoType )) -> BitSet
+bytesPackageSpecs reverseMapping =
+    Array.foldl
+        (\entry ( i, acc ) ->
+            case entry of
+                Just ( Mono.Global (ModuleName.Canonical pkg _) _, _ ) ->
+                    if pkg == ( "elm", "bytes" ) then
+                        ( i + 1, BitSet.insert i acc )
+
+                    else
+                        ( i + 1, acc )
+
+                _ ->
+                    ( i + 1, acc )
+        )
+        ( 0, BitSet.emptyWithSize (Array.length reverseMapping) )
+        reverseMapping
+        |> Tuple.second
+
+
+{-| Tells whether `func`, a call's callee, is a global of the `elm/bytes`
+package in data-only mode (`ctx.bytesSpecs` is empty otherwise).
+-}
+callsBytesPackage : Ctx -> Mono.MonoExpr -> Bool
+callsBytesPackage ctx func =
+    case func of
+        Mono.MonoVarGlobal _ sid _ ->
+            BitSet.member sid ctx.bytesSpecs
 
         _ ->
             False

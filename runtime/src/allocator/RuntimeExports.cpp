@@ -389,6 +389,13 @@ extern "C" void eco_set_unboxed(HPtr obj_hptr, uint64_t bitmap) {
 // `eco_enable_list_chunks`; read by the list builders, including `eco_scratch_finish`. Never cleared.
 extern "C" bool eco_g_list_chunks = false;
 
+// 1 when UTF-8 String leaves are on (`HeapConfig::utf8_strings_enabled` of the adopted config), else 0. Compiled
+// code reads it with a plain load in place of calling `eco_utf8_strings_enabled`
+// (plans/native-perf-gaps-from-jvm-study.md P6.2); `Allocator` writes it at every config adoption (initialize, and
+// reset with a new config, which is how the in-process tests change it). Not invariant: it can change within one
+// process.
+extern "C" uint8_t eco_g_utf8_strings_enabled = UTF8_STRINGS_ENABLED ? 1 : 0;
+
 // Sets `eco_g_list_chunks`, so that lists built from then on may be chunk chains. Generated code calls it by
 // name (EcoToLLVM, at the start of @main); RuntimeSymbols.cpp maps it for the JIT.
 extern "C" void eco_enable_list_chunks(void) {
@@ -889,6 +896,43 @@ extern "C" HPtr eco_alloc_string_literal_utf8(const uint8_t* bytes,
         return ptrToHPointer(obj);
     });
 }
+
+// The shared one-unit ASCII Strings (plans/native-perf-gaps-from-jvm-study.md P8.2): entry `c` (below 128) is the
+// word of a UTF-8 leaf holding the byte `c`, in PermanentSpace, with its hash slot filled as a literal's
+// (kHashSlotFlag, HEAP_088), or the Empty constant's word when there is none (PermanentSpace turned off by
+// ECO_CAF_PERMANENT=0, or full). `eco_build_ascii_unit_strings` fills it once per process, from the first
+// `Allocator::initialize`; PermanentSpace is never reset, moved or collected, so the words stay valid across heap
+// resets and in every thread. Read only once built: compiled code loads an entry (eco.string.ascii_unit) instead of
+// allocating a one-unit leaf, and makeUtf8LeafFromBytes returns one.
+extern "C" uint64_t eco_g_ascii_unit_strings[128] = {};
+
+extern "C" void eco_build_ascii_unit_strings() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const uint64_t empty = Elm::hpBits(alloc::emptyString());
+        for (uint64_t& w : eco_g_ascii_unit_strings) w = empty;
+        const char* e = std::getenv("ECO_CAF_PERMANENT");
+        if (e != nullptr && e[0] == '0') return;
+        auto& perm = Elm::PermanentSpace::instance();
+        const size_t size = (flatStringByteSize(1, sizeof(u8), true) + 7) & ~static_cast<size_t>(7);
+        for (uint32_t c = 0; c < 128; ++c) {
+            void* obj = perm.allocate(size);
+            if (!obj) return;  // The entries from `c` on stay Empty.
+            initHeaderForTag(getHeader(obj), Tag_StringUtf8Leaf, size);
+            perm.stats.interned_objects++;
+            perm.stats.interned_bytes += size;
+            ElmStringUtf8Leaf* leaf = static_cast<ElmStringUtf8Leaf*>(obj);
+            leaf->header.size = 1;
+            markLiteralSlot(leaf);
+            initStringHashSlot(leaf);
+            leaf->bytes[0] = static_cast<uint8_t>(c);
+            fillLiteralHashSlot(leaf);
+            eco_g_ascii_unit_strings[c] = ptrToHPointer(obj).toBits();
+        }
+    });
+}
+
+extern "C" HPtr eco_ascii_unit_string(uint64_t unit) { return HPtr::fromBits(eco_g_ascii_unit_strings[unit & 127]); }
 
 // Stores the word `r` in `*slot` with a relaxed atomic store, if it is a nonzero heap word in PermanentSpace;
 // otherwise leaves `*slot` alone.
@@ -5144,17 +5188,40 @@ extern "C" HPtr eco_string_builder_alloc(int64_t n, int32_t width) {
 namespace {
 
 /**
- * One thread's String unit scratch: the UTF-16 units pushed since the oldest open mark. It holds no
- * pointers, so it needs no root scanner; it is emptied when the heap is reset.
+ * One thread's String unit scratch: the UTF-16 units pushed since the oldest open mark, `data[0, len)` of a
+ * malloc'd buffer of `cap` units. It holds no pointers, so it needs no root scanner; it is emptied when the
+ * heap is reset.
+ *
+ * Compiled code pushes a unit inline (EcoBackend's expandStringScratchPushes, plans/native-perf-gaps-from-jvm-
+ * study.md P4.2): it reads `data` at +0, `len` at +8 and `cap` at +16 from the address
+ * `eco_string_scratch_state` returns, stores the unit when `len < cap`, and calls `eco_string_scratch_push_cp`
+ * otherwise. Keep that layout. It re-reads all three at every push, so a nested accumulation in a callback,
+ * which may grow the buffer, leaves nothing stale.
  */
 struct StringScratch {
-    std::vector<u16> units;
+    u16* data = nullptr;
+    uint64_t len = 0;
+    uint64_t cap = 0;
     uint64_t generation = ~uint64_t(0);
 };
+static_assert(offsetof(StringScratch, data) == 0 && offsetof(StringScratch, len) == 8 &&
+                  offsetof(StringScratch, cap) == 16,
+              "compiled code's inline push reads these offsets");
 
 StringScratch& stringScratch() {
     static thread_local StringScratch s;
     return s;
+}
+
+// Makes room for at least `extra` more units in `s`, doubling the buffer.
+[[gnu::noinline]] void stringScratchGrow(StringScratch& s, uint64_t extra) {
+    uint64_t want = s.len + extra;
+    uint64_t cap = s.cap ? s.cap : 4096;
+    while (cap < want) cap *= 2;
+    u16* d = static_cast<u16*>(std::realloc(s.data, cap * sizeof(u16)));
+    if (!d) throw std::bad_alloc();
+    s.data = d;
+    s.cap = cap;
 }
 
 } // namespace
@@ -5236,54 +5303,64 @@ extern "C" void eco_string_leaves_pop(int64_t mark) {
     st.leaves.resize(static_cast<size_t>(mark));
 }
 
+extern "C" void* eco_string_scratch_state(void) {
+    return &stringScratch();
+}
+
 extern "C" int64_t eco_string_scratch_mark(void) {
     StringScratch& s = stringScratch();
     const uint64_t gen = Allocator::instance().heapGeneration();
     if (s.generation != gen) {
         s.generation = gen;
-        s.units.clear();
-        s.units.reserve(4096);
+        s.len = 0;
     }
-    return static_cast<int64_t>(s.units.size());
+    if (s.cap < 4096) stringScratchGrow(s, 4096);
+    return static_cast<int64_t>(s.len);
 }
 
 extern "C" void eco_string_scratch_push_cp(int64_t cp) {
-    std::vector<u16>& u = stringScratch().units;
+    StringScratch& s = stringScratch();
+    if (s.cap - s.len < 2) stringScratchGrow(s, 2);
     const uint32_t c = static_cast<uint32_t>(cp);
     if (c >= 0x10000) {
         const uint32_t v = c - 0x10000;
-        u.push_back(static_cast<u16>(0xD800 + (v >> 10)));
-        u.push_back(static_cast<u16>(0xDC00 + (v & 0x3FF)));
+        s.data[s.len++] = static_cast<u16>(0xD800 + (v >> 10));
+        s.data[s.len++] = static_cast<u16>(0xDC00 + (v & 0x3FF));
     } else {
-        u.push_back(static_cast<u16>(c));
+        s.data[s.len++] = static_cast<u16>(c);
     }
 }
 
 extern "C" void eco_string_scratch_push_unit(int64_t unit) {
-    stringScratch().units.push_back(static_cast<u16>(unit));
+    StringScratch& s = stringScratch();
+    if (s.len == s.cap) stringScratchGrow(s, 1);
+    s.data[s.len++] = static_cast<u16>(unit);
 }
 
 extern "C" HPtr eco_string_scratch_finish(int64_t mark) {
-    std::vector<u16>& u = stringScratch().units;
-    assert(mark >= 0 && static_cast<size_t>(mark) <= u.size() && "eco_string_scratch_finish: bad mark");
+    StringScratch& s = stringScratch();
+    assert(mark >= 0 && static_cast<uint64_t>(mark) <= s.len && "eco_string_scratch_finish: bad mark");
     const size_t start = static_cast<size_t>(mark);
-    const size_t n = u.size() - start;
+    const size_t n = static_cast<size_t>(s.len) - start;
+    // Pushes nested in a callback are finished before this, so nothing pushes while this runs; the buffer
+    // is not on the heap, so a collection in the allocation below leaves `units` valid.
+    const u16* units = s.data + start;
     HPointer result;
     if (n == 0) {
         result = alloc::emptyString();
     } else {
         u16 acc = 0;
-        for (size_t i = start; i < u.size(); ++i) acc |= u[i];
+        for (size_t i = 0; i < n; ++i) acc |= units[i];
         if (acc < 0x80 && Allocator::instance().getConfig().utf8_strings_enabled) {
-            // Copy the bytes out first: the allocation may collect, but the scratch is not on the heap.
             StringOps::AsciiOut out = StringOps::allocAsciiOut(n);
-            for (size_t i = 0; i < n; ++i) out.dst[i] = static_cast<u8>(u[start + i]);
+            u8* dst = out.dst;
+            for (size_t i = 0; i < n; ++i) dst[i] = static_cast<u8>(units[i]);
             result = StringOps::finishAsciiOut(out);
         } else {
-            result = alloc::allocString(u.data() + start, n);
+            result = alloc::allocString(units, n);
         }
     }
-    u.resize(start);
+    s.len = start;
     return HPtr::fromBits(hpBits(result));
 }
 
@@ -5310,14 +5387,39 @@ extern "C" HPtr eco_list_pos_view(HPtr node, int64_t idx) {
 namespace {
 
 /**
- * One thread's list scratch stack: entry i is `bits[i]`, of slot kind `kinds[i]`.
+ * One thread's list scratch stack: entry i < len is `bits[i]`, of slot kind `kinds[i]`; both arrays hold `cap`.
+ *
+ * Compiled code pushes inline (EcoBackend's expandListScratchPushes, plans/native-perf-gaps-from-jvm-study.md
+ * P4.1): it reads `bits` at +0, `kinds` at +8, `len` at +16 and `cap` at +24 from the address
+ * `eco_list_scratch_state` returns, stores the entry when `len < cap` and publishes `len + 1`, and calls the
+ * push function otherwise. Keep that layout. It re-reads them at every push, so a nested accumulation in a
+ * callback that grows the arrays leaves nothing stale, and the root scanner sees every entry pushed.
  */
 struct ListScratch {
-    std::vector<uint64_t> bits;
-    std::vector<u8> kinds;
+    uint64_t* bits = nullptr;
+    u8* kinds = nullptr;
+    uint64_t len = 0;
+    uint64_t cap = 0;
     bool registered = false;  // Whether a root scanner has been registered for this stack.
     uint64_t generation = 0;  // The `Allocator::heapGeneration` it was registered under.
 };
+static_assert(offsetof(ListScratch, bits) == 0 && offsetof(ListScratch, kinds) == 8 &&
+                  offsetof(ListScratch, len) == 16 && offsetof(ListScratch, cap) == 24,
+              "compiled code's inline push reads these offsets");
+
+// Makes room for at least `extra` more entries in `s`, doubling both arrays.
+[[gnu::noinline]] void listScratchGrow(ListScratch& s, uint64_t extra) {
+    uint64_t want = s.len + extra;
+    uint64_t cap = s.cap ? s.cap : 1024;
+    while (cap < want) cap *= 2;
+    auto* b = static_cast<uint64_t*>(std::realloc(s.bits, cap * sizeof(uint64_t)));
+    if (!b) throw std::bad_alloc();
+    s.bits = b;
+    auto* k = static_cast<u8*>(std::realloc(s.kinds, cap));
+    if (!k) throw std::bad_alloc();
+    s.kinds = k;
+    s.cap = cap;
+}
 
 // Returns the calling thread's scratch stack, first registering its root scanner with the calling thread's
 // root set if none is registered under the current heap generation, and then emptying it.
@@ -5330,14 +5432,12 @@ ListScratch& listScratchRegistered() {
     if (!s.registered || s.generation != gen) {
         s.registered = true;
         s.generation = gen;
-        s.bits.clear();
-        s.kinds.clear();
-        s.bits.reserve(1024);
-        s.kinds.reserve(1024);
+        s.len = 0;
+        if (s.cap < 1024) listScratchGrow(s, 1024);
         ListScratch* sp = &s;  // the lambda captures the address, valid for the thread's life
         Allocator::instance().getRootSet().addExternalRootScanner(
             [sp](RootSet::EvacuateFn evac) {
-                for (size_t i = 0; i < sp->bits.size(); ++i) {
+                for (size_t i = 0; i < sp->len; ++i) {
                     if (sp->kinds[i] == 0 && sp->bits[i] != 0) {
                         evac(sp->bits[i]);
                     }
@@ -5370,36 +5470,70 @@ static inline void validateScratchKind([[maybe_unused]] u8 entryKind, [[maybe_un
 #endif
 }
 
+// Returns the most elements, at most `n`, that one chunk chain may hold (`alloc::chunkChainFits`), or 0 when
+// chunked lists are off or not even LIST_CHUNK_MIN_ELEMS fit. A result longer than this is built as several
+// chains (plans/native-perf-gaps-from-jvm-study.md P4.1).
+static u32 scratchChainSegment(size_t n) {
+    if (!eco_g_list_chunks || n < LIST_CHUNK_MIN_ELEMS) return 0;
+    u32 s = static_cast<u32>(std::min<size_t>(n, UINT32_MAX));
+    while (s >= LIST_CHUNK_MIN_ELEMS && !alloc::chunkChainFits(s)) s /= 2;
+    return s >= LIST_CHUNK_MIN_ELEMS ? s : 0;
+}
+
+// Builds the scratch entries [lo, lo + cnt) of `s` into one chunk chain of kind `k` in front of `acc` and
+// returns its head: in list order the entries run from `lo + cnt - 1` down to `lo` when `reversed`, else from
+// `lo` up. `acc` must be rooted by the caller; the chain's allocation may collect, which the scanner keeps the
+// entries current through, so they are read only after it.
+static HPointer scratchChainSegmentBuild(ListScratch& s, size_t lo, u32 cnt, u8 k, HPointer acc, bool reversed,
+                                         [[maybe_unused]] const char* where) {
+    HPointer head = alloc::listChunkChain(cnt, k, acc);
+    alloc::ListChainWriter w(head);
+    for (u32 i = 0; i < cnt; ++i) {
+        const size_t e = reversed ? lo + cnt - 1 - i : lo + i;
+        Unboxable v;
+        v.i = static_cast<i64>(s.bits[e]);
+        validateScratchKind(s.kinds[e], k, where);
+        w.put(v);
+    }
+    alloc::finishChunkChain(head, cnt);
+    return head;
+}
+
 extern "C" int64_t eco_scratch_mark(void) {
-    return static_cast<int64_t>(listScratchRegistered().bits.size());
+    return static_cast<int64_t>(listScratchRegistered().len);
+}
+
+extern "C" void* eco_list_scratch_state(void) {
+    return &listScratch();
 }
 
 extern "C" void eco_scratch_push_boxed(HPtr value) {
     ListScratch& s = listScratch();
-    s.bits.push_back(value.toBits());
-    s.kinds.push_back(0);
+    if (s.len == s.cap) listScratchGrow(s, 1);
+    s.bits[s.len] = value.toBits();
+    s.kinds[s.len] = 0;
+    s.len++;
 }
 
 extern "C" void eco_scratch_push_scalar(uint64_t bits, int64_t kind) {
     ListScratch& s = listScratch();
-    s.bits.push_back(bits);
-    s.kinds.push_back(static_cast<u8>(kind & 0x3));
+    if (s.len == s.cap) listScratchGrow(s, 1);
+    s.bits[s.len] = bits;
+    s.kinds[s.len] = static_cast<u8>(kind & 0x3);
+    s.len++;
 }
 
 extern "C" void eco_scratch_abandon(int64_t mark) {
     ListScratch& s = listScratch();
     size_t m = static_cast<size_t>(mark);
-    if (m <= s.bits.size()) {
-        s.bits.resize(m);
-        s.kinds.resize(m);
-    }
+    if (m <= s.len) s.len = m;
 }
 
 extern "C" HPtr eco_scratch_finish_fwd(int64_t mark, HPtr rest,
                                        int64_t kind) {
     ListScratch& s = listScratch();
     size_t m = static_cast<size_t>(mark);
-    size_t end = s.bits.size();
+    size_t end = s.len;
     assert(m <= end && "eco_scratch_finish_fwd: unbalanced mark");
     size_t n = end - m;
     if (n == 0) return rest;
@@ -5407,21 +5541,22 @@ extern "C" HPtr eco_scratch_finish_fwd(int64_t mark, HPtr rest,
     HPointer acc = rest.toHPointer();
     u8 k = static_cast<u8>(kind & 0x3);
 
-    if (eco_g_list_chunks && n >= 4 && alloc::chunkChainFits(static_cast<u32>(n))) {
+    // In list order the entries run from m up; the chains are built from the tail end, the last first.
+    if (u32 seg = scratchChainSegment(n)) {
         StackRootGuard guard(&acc);
-        u32 nn = static_cast<u32>(n);
-        HPointer head = alloc::listChunkChain(nn, k, acc);
-        alloc::ListChainWriter w(head);
-        for (size_t i = m; i < end; ++i) {
-            Unboxable v;
-            v.i = static_cast<i64>(s.bits[i]);
-            validateScratchKind(s.kinds[i], k, "eco_scratch_finish_fwd");
-            w.put(v);
+        size_t hi = end;
+        while (hi - m >= LIST_CHUNK_MIN_ELEMS) {
+            u32 cnt = static_cast<u32>(std::min<size_t>(seg, hi - m));
+            acc = scratchChainSegmentBuild(s, hi - cnt, cnt, k, acc, /*reversed=*/false, "eco_scratch_finish_fwd");
+            hi -= cnt;
         }
-        alloc::finishChunkChain(head, nn);
-        s.bits.resize(m);
-        s.kinds.resize(m);
-        return HPtr::fromBits(hpBits(head));
+        for (size_t i = hi; i > m; --i) {
+            Unboxable v;
+            v.i = static_cast<i64>(s.bits[i - 1]);
+            acc = alloc::cons(v, acc, s.kinds[i - 1]);
+        }
+        s.len = m;
+        return HPtr::fromBits(hpBits(acc));
     }
 
     {
@@ -5432,15 +5567,14 @@ extern "C" HPtr eco_scratch_finish_fwd(int64_t mark, HPtr rest,
             acc = alloc::cons(v, acc, s.kinds[i - 1]);
         }
     }
-    s.bits.resize(m);
-    s.kinds.resize(m);
+    s.len = m;
     return HPtr::fromBits(hpBits(acc));
 }
 
 extern "C" HPtr eco_scratch_finish(int64_t mark, HPtr next, int64_t kind) {
     ListScratch& s = listScratch();
     size_t m = static_cast<size_t>(mark);
-    size_t end = s.bits.size();
+    size_t end = s.len;
     assert(m <= end && "eco_scratch_finish: unbalanced mark");
     size_t n = end - m;
     if (n == 0) return next;
@@ -5448,23 +5582,23 @@ extern "C" HPtr eco_scratch_finish(int64_t mark, HPtr next, int64_t kind) {
     HPointer acc = next.toHPointer();
     u8 k = static_cast<u8>(kind & 0x3);
 
-    if (eco_g_list_chunks && n >= 4 && alloc::chunkChainFits(static_cast<u32>(n))) {
+    // In list order the entries run from end - 1 down to m, so the tail end is m: the chains are built from
+    // there, each in front of the one before.
+    if (u32 seg = scratchChainSegment(n)) {
         StackRootGuard guard(&acc);
-        u32 nn = static_cast<u32>(n);
-        HPointer head = alloc::listChunkChain(nn, k, acc);
-        // The chain is allocated, and the scanner kept the entries current through that, so they are read
-        // only now.
-        alloc::ListChainWriter w(head);
-        for (u32 i = 0; i < nn; ++i) {
-            Unboxable v;
-            v.i = static_cast<i64>(s.bits[end - 1 - i]);
-            validateScratchKind(s.kinds[end - 1 - i], k, "eco_scratch_finish");
-            w.put(v);
+        size_t lo = m;
+        while (end - lo >= LIST_CHUNK_MIN_ELEMS) {
+            u32 cnt = static_cast<u32>(std::min<size_t>(seg, end - lo));
+            acc = scratchChainSegmentBuild(s, lo, cnt, k, acc, /*reversed=*/true, "eco_scratch_finish");
+            lo += cnt;
         }
-        alloc::finishChunkChain(head, nn);
-        s.bits.resize(m);
-        s.kinds.resize(m);
-        return HPtr::fromBits(hpBits(head));
+        for (size_t i = lo; i < end; ++i) {
+            Unboxable v;
+            v.i = static_cast<i64>(s.bits[i]);
+            acc = alloc::cons(v, acc, s.kinds[i]);
+        }
+        s.len = m;
+        return HPtr::fromBits(hpBits(acc));
     }
 
     // Each cons may collect; the scanner keeps the entries current and `acc` is rooted, so each entry is
@@ -5477,8 +5611,7 @@ extern "C" HPtr eco_scratch_finish(int64_t mark, HPtr next, int64_t kind) {
             acc = alloc::cons(v, acc, s.kinds[i]);
         }
     }
-    s.bits.resize(m);
-    s.kinds.resize(m);
+    s.len = m;
     return HPtr::fromBits(hpBits(acc));
 }
 

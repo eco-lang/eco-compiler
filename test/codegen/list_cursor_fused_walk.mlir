@@ -2,16 +2,16 @@
 //
 // plans/native-vs-js-gaps.md N2: the list-cursor markers on one position of a walk are expanded together.
 // `skipSmall` (the escape-slot walk of list_cursor_escape_slot.mlir) reads the element and steps the cursor at
-// the same (node, idx): one forwarding check on the node and one on a chunk's backing for both (the two
-// eco_follow_forward calls before the step's phis), where each marker used to re-check them; no branch weight marks the chunk arm cold (it made the register allocator spill
+// the same (node, idx): the node and a chunk's backing are read once for both, where each marker used to re-read
+// them (and, before plans/native-perf-gaps-from-jvm-study.md P6.3, re-check them for forwarding: compiled code no
+// longer calls eco_follow_forward); no branch weight marks the chunk arm cold (it made the register allocator spill
 // around it); the step inside a chunk's run is a branch, its node and index merged by phis; and the walk's
 // emptiness test reads the embedded-constant bit of the node word, with no load.
 //
 // LLVM: define {{.*}}@skipSmall(
 // LLVM: %eco.curtagbits = ptrtoint ptr addrspace(1)
 // LLVM: %eco.curtagv = select i1 %eco.curisnil, i32 65533, i32 1
-// LLVM: call {{.*}}@eco_follow_forward
-// LLVM: call {{.*}}@eco_follow_forward
+// LLVM-NOT: @eco_follow_forward
 // LLVM: %eco.stepnode = phi ptr addrspace(1)
 // LLVM: %eco.stepidx = phi i64
 // LLVM-NOT: !{!"branch_weights", i32 1048576

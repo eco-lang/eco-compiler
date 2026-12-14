@@ -202,8 +202,11 @@ inline int expansionCalleeLeaf(llvm::StringRef c, bool veq) {
 }
 
 // Returns whether `c` names a function that may be gc-leaf on its own
-// authority: a runtime, kernel or LLVM intrinsic function, or a libm
-// function.
+// authority: a runtime, kernel or LLVM intrinsic function, a libm
+// function, or one of the two ByteBuffer readers SpanToLLVM marks gc-leaf
+// (`elm_bytebuffer_len`, `elm_bytebuffer_data`: they read the buffer through
+// resolveFast and never allocate; plans/native-perf-gaps-from-jvm-study.md
+// P5.0).
 //
 // The test is by prefix (`eco_`, `__eco_`, `Elm_Kernel_`, `Eco_Kernel_`,
 // `llvm.`), so it trusts any function so named. Callers reject a gc-leaf
@@ -211,7 +214,8 @@ inline int expansionCalleeLeaf(llvm::StringRef c, bool veq) {
 inline bool isTrustedLeafDecl(llvm::StringRef c) {
     return c.starts_with("eco_") || c.starts_with("__eco_") ||
            c.starts_with("Elm_Kernel_") || c.starts_with("Eco_Kernel_") ||
-           c.starts_with("llvm.") || isLibmLeaf(c);
+           c.starts_with("llvm.") || isLibmLeaf(c) ||
+           c == "elm_bytebuffer_len" || c == "elm_bytebuffer_data";
 }
 
 } // namespace eco::markers

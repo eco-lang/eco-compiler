@@ -17,6 +17,7 @@
 #include "../../runtime/src/allocator/RootSet.hpp"
 #include "../../runtime/src/allocator/RuntimeExports.h"
 #include "../../runtime/src/allocator/ValueHash.hpp"
+#include "../../runtime/src/allocator/PermanentSpace.hpp"
 #include "TestHelpers.hpp"
 #include <string>
 #include <vector>
@@ -79,6 +80,17 @@ void dirtyNursery() {
 }
 
 // Checks that the String `o` has the object size its header gives, that it has a slot exactly when
+// Checks that `o` is a shared one-unit String (plans/native-perf-gaps-from-jvm-study.md P8.2), which one ASCII byte
+// gives instead of a new leaf: a UTF-8 leaf in PermanentSpace with kHashSlotFlag and its slot filled, as a literal's.
+void checkSharedUnit(void* o, const std::string& what) {
+    Header* h = getHeader(o);
+    if (!Elm::PermanentSpace::instance().contains(o)) TEST_FAIL(what + ": a one-unit leaf is not the shared one");
+    if (h->tag != Tag_StringUtf8Leaf || h->size != 1 || (h->refcount & kHashSlotFlag) == 0)
+        TEST_FAIL(what + ": the shared one-unit String is not a flagged one-byte UTF-8 leaf");
+    if (loadStringHashSlot(o) != stringRawUncached(o)) TEST_FAIL(what + ": the shared one-unit String's slot is not filled");
+    if (const char* bad = checkStringHashSlot(o)) TEST_FAIL(what + ": " + bad);
+}
+
 // `wantSlot`, and that the slot is 0 and, in a flat String, the object's last 4 bytes, after its units.
 void checkFresh(void* o, bool wantSlot, const std::string& what) {
     Header* h = getHeader(o);
@@ -117,9 +129,10 @@ void test_every_route_writes_a_zero_slot() { G1SyntheticHeapScope g1Synthetic;
         alloc::BlankString b = alloc::allocStringBlank(n);
         std::memcpy(b.chars, w.data(), n * 2);
         checkFresh(p.obj(p.put(b.hp)), flatSlot, "allocStringBlank" + tagN);
-        checkFresh(p.obj(p.put(StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(s.data()),
-                                                                static_cast<u32>(n)))),
-                   flatSlot, "makeUtf8LeafFromBytes" + tagN);
+        void* u8leaf = p.obj(p.put(StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(s.data()),
+                                                                    static_cast<u32>(n))));
+        if (n == 1) checkSharedUnit(u8leaf, "makeUtf8LeafFromBytes" + tagN);
+        else checkFresh(u8leaf, flatSlot, "makeUtf8LeafFromBytes" + tagN);
         StringOps::AsciiOut ao = StringOps::allocAsciiOut(n);
         std::memcpy(ao.dst, s.data(), n);
         checkFresh(p.obj(p.put(StringOps::finishAsciiOut(ao))), flatSlot, "allocAsciiOut" + tagN);
@@ -328,8 +341,14 @@ void test_short_flagged_slot() { G1SyntheticHeapScope g1Synthetic;
                                                                 static_cast<u32>(n)));
         unsigned slotted = p.put(StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(s.data()),
                                                                   static_cast<u32>(n), /*slot=*/true));
-        checkFresh(p.obj(plain), n >= T, "unslotted leaf" + tagN);
-        checkFresh(p.obj(slotted), true, "slotted leaf" + tagN);
+        if (n == 1) {
+            // One byte: both are the shared one-unit String (P8.2), whose slot is already filled.
+            checkSharedUnit(p.obj(plain), "unslotted leaf" + tagN);
+            checkSharedUnit(p.obj(slotted), "slotted leaf" + tagN);
+        } else {
+            checkFresh(p.obj(plain), n >= T, "unslotted leaf" + tagN);
+            checkFresh(p.obj(slotted), true, "slotted leaf" + tagN);
+        }
         const bool flagged = (getHeader(p.obj(slotted))->refcount & kHashSlotFlag) != 0;
         if (flagged != (n < T)) TEST_FAIL("kHashSlotFlag set " + std::string(flagged ? "" : "not ") + "on a leaf" + tagN);
         if (getObjectSize(p.obj(slotted)) != ((8 + n + 4 + 7) & ~size_t{7}))

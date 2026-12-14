@@ -546,6 +546,24 @@ rows =
             , evidence = "system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp:25-27; runtime/src/allocator/ValueHash.cpp (eco_hash_value, Hasher)"
         }
       )
+    , ( ( "Eco", "Hash", "stringWithSeed" )
+        -- A raw Int seed and a borrowed String in, a raw Int out: the String is
+        -- read in place (its UTF-8 bytes, or one code unit at a time through
+        -- StringOps::charAt, which does not allocate), plans/native-perf-gaps-from-jvm-study.md P2.2.
+      , { auditedPure
+            | params = [ PBorrowed, PBorrowed ]
+            , gcAlloc = GcNone
+            , evidence = "eco-kernel-cpp/src/eco-kernel/HashExports.cpp:10-12; eco-kernel-cpp/src/eco-kernel/Hash.cpp:28-52 (stringWithSeed); eco-kernel-cpp/src/eco-kernel/ExportHelpers.hpp:47-59 (toPtr, resolveFast)"
+        }
+      )
+    , ( ( "Eco", "Hash", "string64" )
+        -- As stringWithSeed, with the 64-bit FNV-1a step.
+      , { auditedPure
+            | params = [ PBorrowed, PBorrowed ]
+            , gcAlloc = GcNone
+            , evidence = "eco-kernel-cpp/src/eco-kernel/HashExports.cpp:14-16; eco-kernel-cpp/src/eco-kernel/Hash.cpp:54-83 (string64); eco-kernel-cpp/src/eco-kernel/ExportHelpers.hpp:47-59 (toPtr, resolveFast)"
+        }
+      )
     , ( ( "Eco", "FNV", "hashed" )
         -- Hash.hashed (HEAP_089): hashes the argument (as FNV.hash) and stores
         -- it in one new Tag_Hashed object, so it is owned.
@@ -816,15 +834,15 @@ rows =
     , ( ( "Elm", "String", "startsWith" )
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
-            , gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:106-108; runtime/src/allocator/StringOps.hpp:688-714 (memcmp tiers)"
+            , gcAlloc = GcUnbounded -- a rope tested again is copied flat (searchHaystack, P8.1 C2)
+            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:109-111; runtime/src/allocator/StringOps.cpp startsWith (searchHaystack: eco_string_flat)"
         }
       )
     , ( ( "Elm", "String", "endsWith" )
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
-            , gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:110-112; runtime/src/allocator/StringOps.hpp:719-748"
+            , gcAlloc = GcUnbounded -- as startsWith (P8.1 C2)
+            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:113-115; runtime/src/allocator/StringOps.cpp endsWith (searchHaystack: eco_string_flat)"
         }
       )
     , ( ( "Elm", "String", "contains" )
@@ -853,6 +871,51 @@ rows =
       , { auditedPure
             | gcAlloc = GcNone
             , evidence = "elm-kernel-cpp/src/bytes/BytesExports.cpp:469-471; runtime/src/allocator/HeapHelpers.hpp:196 (alloc::nothing() = embedded constant)"
+        }
+      )
+
+    -- Char: a scalar in, a scalar out, a static-table lookup at most; total,
+    -- no heap value read or built, no callback (plans/native-perf-gaps-from-jvm-study.md P2.1).
+    , ( ( "Elm", "Char", "fromCode" )
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcNone
+            , evidence = "elm-kernel-cpp/src/core/CharExports.cpp:12-15 (code points outside 0..0x10FFFF become U+FFFD)"
+        }
+      )
+    , ( ( "Elm", "Char", "toCode" )
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcNone
+            , evidence = "elm-kernel-cpp/src/core/CharExports.cpp:23-25 (the low 32 bits of the Char)"
+        }
+      )
+    , ( ( "Elm", "Char", "toLower" )
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcNone
+            , evidence = "elm-kernel-cpp/src/core/CharExports.cpp:27-30 (CaseMap::lower, a binary search of a static table); elm-kernel-cpp/src/core/Char.cpp:6-20; runtime/src/allocator/CaseMap.hpp:15-37"
+        }
+      )
+    , ( ( "Elm", "Char", "toUpper" )
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcNone
+            , evidence = "elm-kernel-cpp/src/core/CharExports.cpp:32-35 (CaseMap::upper, a binary search of a static table); elm-kernel-cpp/src/core/Char.cpp:6-20; runtime/src/allocator/CaseMap.hpp:15-37"
+        }
+      )
+    , ( ( "Elm", "Char", "toLocaleLower" )
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcNone
+            , evidence = "elm-kernel-cpp/src/core/CharExports.cpp:37-40 (toLower); elm-kernel-cpp/src/core/Char.cpp:6-20; runtime/src/allocator/CaseMap.hpp:15-37"
+        }
+      )
+    , ( ( "Elm", "Char", "toLocaleUpper" )
+      , { auditedPure
+            | params = [ PBorrowed ]
+            , gcAlloc = GcNone
+            , evidence = "elm-kernel-cpp/src/core/CharExports.cpp:42-45 (toUpper); elm-kernel-cpp/src/core/Char.cpp:6-20; runtime/src/allocator/CaseMap.hpp:15-37"
         }
       )
 
@@ -1235,22 +1298,30 @@ rows =
     -- kernel differs from the compiler's inline version of the same
     -- operation. They leave params empty, so they carry no borrow modes.
     , ( ( "Elm", "Basics", "modBy" )
-      , { unaudited
-            | totality = Throws
-            , divergence = Just "C++ THROWS std::runtime_error on modulus 0 (elm-kernel-cpp/src/core/Basics.cpp:92-103, throw at :96); the intrinsic returns 0 (runtime/src/codegen/Passes/EcoToLLVMArith.cpp:83-131). A PAP-captured modBy 0 terminates through statepointed frames; an inlined one returns 0."
-            , evidence = "elm-kernel-cpp/src/core/Basics.cpp:92-103; runtime/src/codegen/Passes/EcoToLLVMArith.cpp:83-131"
+        -- Two raw Ints in, a raw Int out; a modulus of 0 (or -1) gives 0, as the
+        -- inline lowering does (plans/native-perf-gaps-from-jvm-study.md P2.2).
+      , { auditedPure
+            | params = [ PBorrowed, PBorrowed ]
+            , gcAlloc = GcNone
+            , evidence = "elm-kernel-cpp/src/core/BasicsExports.cpp:175-177 (the only export, int64_t in and out); elm-kernel-cpp/src/core/Basics.cpp:91-102; the intrinsic: runtime/src/codegen/Passes/EcoToLLVMArith.cpp:130-172 (IntModByOpLowering)"
         }
       )
     , ( ( "Elm", "Basics", "idiv" )
-      , { unaudited
-            | divergence = Just "C++ is bare a / b: UB / SIGFPE on 0 (elm-kernel-cpp/src/core/Basics.cpp:88-90); the intrinsic is guarded and returns 0 (runtime/src/codegen/Passes/EcoToLLVMArith.cpp:57-81)."
-            , evidence = "elm-kernel-cpp/src/core/Basics.cpp:88-90; runtime/src/codegen/Passes/EcoToLLVMArith.cpp:57-81"
+        -- Two raw Ints in, a raw Int out; a divisor of 0 gives 0, and -1
+        -- negates with wrap-around, as the inline lowering does.
+      , { auditedPure
+            | params = [ PBorrowed, PBorrowed ]
+            , gcAlloc = GcNone
+            , evidence = "elm-kernel-cpp/src/core/BasicsExports.cpp:171-173 (the only export, int64_t in and out); elm-kernel-cpp/src/core/Basics.cpp:87-89; the intrinsic: runtime/src/codegen/Passes/EcoToLLVMArith.cpp:96-128 (IntDivOpLowering)"
         }
       )
     , ( ( "Elm", "Basics", "remainderBy" )
-      , { unaudited
-            | divergence = Just "C++ UB on divisor 0 (elm-kernel-cpp/src/core/Basics.cpp:105-107); the intrinsic is guarded and returns 0 (runtime/src/codegen/Passes/EcoToLLVMArith.cpp:133-157)."
-            , evidence = "elm-kernel-cpp/src/core/Basics.cpp:105-107; runtime/src/codegen/Passes/EcoToLLVMArith.cpp:133-157"
+        -- Two raw Ints in, a raw Int out; a divisor of 0 (or -1) gives 0, as the
+        -- inline lowering does.
+      , { auditedPure
+            | params = [ PBorrowed, PBorrowed ]
+            , gcAlloc = GcNone
+            , evidence = "elm-kernel-cpp/src/core/BasicsExports.cpp:179-181 (the only export, int64_t in and out); elm-kernel-cpp/src/core/Basics.cpp:104-106; the intrinsic: runtime/src/codegen/Passes/EcoToLLVMArith.cpp:174-201 (IntRemainderByOpLowering)"
         }
       )
     , ( ( "Elm", "Basics", "tan" )

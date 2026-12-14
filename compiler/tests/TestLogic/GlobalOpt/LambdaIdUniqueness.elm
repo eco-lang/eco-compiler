@@ -68,7 +68,7 @@ expectLambdaIdUniqueness srcModule =
 
                 ( hoistedGraph, _ ) =
                     CafHoist.run
-                        { minNodes = hoistCfg.minNodes, maxHoists = hoistCfg.maxHoists }
+                        { minNodes = hoistCfg.minNodes, maxHoists = hoistCfg.maxHoists, dataOnly = False }
                         optimizedMonoGraph
 
                 issues =

@@ -45,12 +45,13 @@ The tests establish:
     `gcLeafEligibleFor` and `droppableFor` of its key agree with
     `gcLeafEligible` and `droppable` of its record, and all three key forms
     (with `hoistableFor`) are False for the unlisted `( "Elm", "Platform", "sendToApp" )`.
-  - Test 7: the table has 100 rows and 100 distinct keys (57, plus the 18 audited
+  - Test 7: the table has 108 rows and 108 distinct keys (57, plus the 18 audited
     `VirtualDom` rows of plans/elm-html-native-kernel.md P8, plus eco/system's two `Bitmap` rows of
     plans/seq-data-structures-performance.md A1, plus eco/system's `FNV.hash` row of
     plans/seqdict-hash-once-per-function.md A2, plus its `FNV.hashed` and `FNV.value` rows of
     plans/hashed-values-and-hash-consing.md H3, plus its 18 Dynamic rows of plans/dynamic.md, plus its two
-    `JsonAuto` rows of plans/json-value-native-representation.md).
+    `JsonAuto` rows of plans/json-value-native-representation.md, plus the six `Char` rows of
+    plans/native-perf-gaps-from-jvm-study.md P2.1, plus the two eco/kernel `Hash` rows of its P2.2).
   - Test 8: the kernel prefix is part of the key (SD-16,
     plans/kernel-table-prefix-keys.md). A row is found only under its own
     kernel's prefix, by `lookup` and by `lookupSymbol` alike: `Utils.equal` and
@@ -152,7 +153,7 @@ suite =
                     ]
                     ()
         , Test.test "7. the table has the expected size and no duplicate keys" <|
-            \_ -> Expect.equal ( 100, 100 ) ( List.length KF.rows, List.length (uniqueKeys KF.rows) )
+            \_ -> Expect.equal ( 108, 108 ) ( List.length KF.rows, List.length (uniqueKeys KF.rows) )
         , Test.test "8. the kernel prefix is part of the key (SD-16)" <|
             \_ ->
                 Expect.all
@@ -217,7 +218,10 @@ eco/system's two `Bitmap` kernels count bits of raw Ints, its `FNV.hash` walks i
 argument without allocating (plans/seqdict-hash-once-per-function.md A2), and its `FNV.value` reads a
 field of a `Hash.Hashed` (plans/hashed-values-and-hash-consing.md H3). Its Dynamic kernels
 `isSupported`, `typeIdOf`, `unsafeValue`, `typeKind` and `fieldIndex` read a Dynamic's slots or the
-type graph and allocate nothing on the Elm heap (plans/dynamic.md).
+type graph and allocate nothing on the Elm heap (plans/dynamic.md). The six `Char` kernels map one
+scalar to another through static tables (plans/native-perf-gaps-from-jvm-study.md P2.1). The two `Hash`
+kernels read a String in place, and `modBy`, `idiv` and `remainderBy` map two raw Ints to one (its P2.2).
+`String.startsWith` and `endsWith` are not here: a rope tested again is copied flat (its P8.1 C2).
 
 -}
 stampable : List ( String, String, String )
@@ -231,8 +235,13 @@ stampable =
     , ( "Eco", "Dynamic", "unsafeValue" )
     , ( "Eco", "FNV", "hash" )
     , ( "Eco", "FNV", "value" )
+    , ( "Eco", "Hash", "stringWithSeed" )
+    , ( "Eco", "Hash", "string64" )
     , ( "Elm", "Basics", "not" )
     , ( "Elm", "Basics", "round" )
+    , ( "Elm", "Basics", "modBy" )
+    , ( "Elm", "Basics", "idiv" )
+    , ( "Elm", "Basics", "remainderBy" )
     , ( "Elm", "Utils", "equal" )
     , ( "Elm", "Utils", "notEqual" )
     , ( "Elm", "Utils", "compare" )
@@ -241,12 +250,16 @@ stampable =
     , ( "Elm", "Utils", "gt" )
     , ( "Elm", "Utils", "ge" )
     , ( "Elm", "String", "length" )
-    , ( "Elm", "String", "startsWith" )
-    , ( "Elm", "String", "endsWith" )
     , ( "Elm", "String", "contains" )
     , ( "Elm", "Bytes", "getStringWidth" )
     , ( "Elm", "Bytes", "width" )
     , ( "Elm", "Bytes", "decodeFailure" )
+    , ( "Elm", "Char", "fromCode" )
+    , ( "Elm", "Char", "toCode" )
+    , ( "Elm", "Char", "toLower" )
+    , ( "Elm", "Char", "toUpper" )
+    , ( "Elm", "Char", "toLocaleLower" )
+    , ( "Elm", "Char", "toLocaleUpper" )
     , ( "Elm", "VirtualDom", "noJavaScriptUri" )
     , ( "Elm", "VirtualDom", "noJavaScriptOrHtmlUri" )
     , ( "Elm", "VirtualDom", "noJavaScriptOrHtmlJson" )
@@ -260,7 +273,8 @@ site call the kernel directly rather than through a closure, and a filled-in
 `params` list. The shim answers for any row whose `params` is non-empty, so
 these kernels are among its answers. The two `Bitmap` rows and the `FNV.hash` row have no
 registration, but their `params` are filled in, so the shim answers for them too, as for every Dynamic row
-with a parameter (plans/dynamic.md). Test 4 checks only that the shim answers
+with a parameter (plans/dynamic.md), the six `Char` rows, the two `Hash` rows and
+the three Int division rows (`modBy`, `idiv`, `remainderBy`). Test 4 checks only that the shim answers
 for them; test 3 does not check their signatures.
 
 -}
@@ -290,11 +304,22 @@ wave3BorrowAdditions =
     , ( "Eco", "FNV", "hash" )
     , ( "Eco", "FNV", "hashed" )
     , ( "Eco", "FNV", "value" )
+    , ( "Eco", "Hash", "stringWithSeed" )
+    , ( "Eco", "Hash", "string64" )
+    , ( "Elm", "Basics", "modBy" )
+    , ( "Elm", "Basics", "idiv" )
+    , ( "Elm", "Basics", "remainderBy" )
     , ( "Elm", "Basics", "not" )
     , ( "Elm", "Basics", "add" )
     , ( "Elm", "Basics", "round" )
     , ( "Elm", "String", "fromList" )
     , ( "Elm", "Json", "wrap" )
+    , ( "Elm", "Char", "fromCode" )
+    , ( "Elm", "Char", "toCode" )
+    , ( "Elm", "Char", "toLower" )
+    , ( "Elm", "Char", "toUpper" )
+    , ( "Elm", "Char", "toLocaleLower" )
+    , ( "Elm", "Char", "toLocaleUpper" )
     ]
 
 

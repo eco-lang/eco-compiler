@@ -101,6 +101,7 @@ bool isSpanFamilyOp(Operation *op) {
            isa<eco::StringUtf8WidthOp, eco::StringUtf8EncodeOp, eco::StringUtf8DecodeOp,
                eco::BytesEncoderWidthOp, eco::BytesEncoderWriteOp, eco::StringWidthOp,
                eco::StringShapeOp, eco::StringFlatOp, eco::StringRestViewOp, eco::StringUtf8EnabledOp,
+               eco::StringAsciiUnitOp,
                eco::ListNodeKindOp, eco::ListConsHeadOp,
                eco::ListConsTailOp, eco::ListChunkOp, eco::ListMakeChunkOp>(op);
 }
@@ -198,6 +199,7 @@ struct SpanRuntimeFuncs {
     LLVM::LLVMFuncOp stringView;         // eco_string_view
     LLVM::LLVMFuncOp stringBuilderAlloc; // eco_string_builder_alloc
     LLVM::LLVMFuncOp utf8Enabled;        // eco_utf8_strings_enabled, gc-leaf
+    LLVM::LLVMFuncOp asciiUnit;          // eco_ascii_unit_string, gc-leaf
     LLVM::LLVMFuncOp stringCheckWidth;   // eco_string_check_width, gc-leaf (validating builds)
 };
 
@@ -258,6 +260,10 @@ static SpanRuntimeFuncs ensureRuntimeFunctions(ModuleOp module, OpBuilder &build
         eco::detail::attachGcLeafPassthrough(builder, fn);
         return fn;
     };
+    // The ByteBuffer accessors only read the buffer through resolveFast (ElmBytesRuntime.cpp, HeapHelpers.hpp):
+    // they never allocate, so they are not GC points (plans/native-perf-gaps-from-jvm-study.md P5.0).
+    gcLeaf(funcs.bytebufferLen);
+    gcLeaf(funcs.bytebufferData);
     funcs.arrayBuilderAlloc = declareFunc("eco_array_builder_alloc", hptr, {i64, i32});
     funcs.arrayBuilderFinish = gcLeaf(declareFunc("eco_array_builder_finish", voidTy, {hptr, i64}));
     funcs.arrayCheckKind = gcLeaf(declareFunc("eco_array_check_kind", voidTy, {hptr, i32}));
@@ -284,6 +290,7 @@ static SpanRuntimeFuncs ensureRuntimeFunctions(ModuleOp module, OpBuilder &build
     funcs.stringView = declareFunc("eco_string_view", hptr, {hptr, i64, i64});
     funcs.stringBuilderAlloc = declareFunc("eco_string_builder_alloc", hptr, {i64, i32});
     funcs.utf8Enabled = gcLeaf(declareFunc("eco_utf8_strings_enabled", IntegerType::get(ctx, 8), {}));
+    funcs.asciiUnit = gcLeaf(declareFunc("eco_ascii_unit_string", hptr, {i64}));
     funcs.stringCheckWidth = gcLeaf(declareFunc("eco_string_check_width", voidTy, {hptr, i32}));
 
     return funcs;
@@ -2419,6 +2426,20 @@ struct StringUtf8EnabledOpLowering : public OpConversionPattern<eco::StringUtf8E
     }
 };
 
+// Lowers eco.string.ascii_unit to a call of the gc-leaf eco_ascii_unit_string (P8.2), which EcoBackend turns into a
+// load of the table entry.
+struct StringAsciiUnitOpLowering : public OpConversionPattern<eco::StringAsciiUnitOp> {
+    const SpanRuntimeFuncs &rt;
+    StringAsciiUnitOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
+        : OpConversionPattern(tc, ctx), rt(rt) {}
+    LogicalResult matchAndRewrite(eco::StringAsciiUnitOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        rewriter.replaceOp(op, LLVM::CallOp::create(rewriter, op.getLoc(), rt.asciiUnit,
+                                                    ValueRange{adaptor.getUnit()}).getResult());
+        return success();
+    }
+};
+
 struct StringFlatOpLowering : public OpConversionPattern<eco::StringFlatOp> {
     const SpanRuntimeFuncs &rt;
     // Creates the pattern over `rt`'s declarations, which must outlive it.
@@ -3099,7 +3120,7 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
             patterns.add<BytesEncoderWriteOpLowering>(typeConverter, ctx, rtFuncs);
             patterns.add<SpanExtractOpLowering, SpanViewOpLowering, StringWidthOpLowering,
                          StringShapeOpLowering, StringFlatOpLowering,
-                         StringUtf8EnabledOpLowering>(typeConverter, ctx, rtFuncs);
+                         StringUtf8EnabledOpLowering, StringAsciiUnitOpLowering>(typeConverter, ctx, rtFuncs);
             patterns.add<ListNodeKindOpLowering, ListConsHeadOpLowering, ListConsTailOpLowering,
                          ListChunkOpLowering, ListMakeChunkOpLowering,
                          StringRestViewOpLowering>(typeConverter, ctx, rtFuncs);

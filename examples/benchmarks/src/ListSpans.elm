@@ -1,4 +1,4 @@
-module ListSpans exposing (benchAppend, benchFilterMap, benchFoldr, benchIndexedMap, benchLength, benchMapCons, benchReverse, benchShort, benchTakeDrop)
+module ListSpans exposing (benchAppend, benchPrependAppend, benchFilterMap, benchFoldr, benchIndexedMap, benchLength, benchMapCons, benchReverse, benchShort, benchTakeDrop)
 
 {-| Workloads for plans/eco-span-05-list.md: the List functions that plan compiles to templates, each
 over two equal-length inputs of different spine shapes, and many short lists.
@@ -122,6 +122,33 @@ benchAppend size =
                 List.sum (cells ++ chunked)
         )
         == size * m * (m + 1)
+
+
+{-| `size` rounds of `[ i ] ++ acc` and `[ i, i ] ++ acc` onto a list that starts as `cells`, summed. Each
+append copies its left side only, so a round costs O(1) whatever the length of `acc`: a result this short is
+cons cells, which do not need the length of `acc` (plans/native-perf-gaps-from-jvm-study.md P3.6, found there).
+-}
+benchPrependAppend : Int -> Bool
+benchPrependAppend size =
+    let
+        go i acc =
+            if i > size then
+                acc
+
+            else if modBy 2 i == 0 then
+                go (i + 1) ([ i ] ++ acc)
+
+            else
+                go (i + 1) ([ i, i ] ++ acc)
+
+        odd =
+            (size + 1) // 2
+
+        even =
+            size // 2
+    in
+    List.sum (go 1 cells)
+        == (m * (m + 1) // 2) + even * (even + 1) + 2 * odd * odd
 
 
 {-| `List.reverse`, its first element and its sum: the head is `m` for `chunked` and `1` for `cells`.

@@ -21,7 +21,8 @@
 
 ROOT=/work
 SNAPS=$ROOT/snapshots/lss-loop
-DIRS="compiler/src runtime/src elm-kernel-cpp/src eco-kernel-cpp/src system-kernel-cpp/src system-kernel-cpp/tests compiler/tests test/eco-kernel/src test/allocator test/gc-helper-tsan test/gc-heap-tsan"
+DIRS="compiler/src runtime/src elm-kernel-cpp/src eco-kernel-cpp/src system-kernel-cpp/src system-kernel-cpp/tests compiler/tests test/eco-kernel/src test/allocator test/gc-helper-tsan test/gc-heap-tsan experimental-kernel-cpp/src test/codegen test/eco-mlir/src test/elm/src examples/benchmarks/src design_docs/theory test/eco-elm-bytes/src test/span-codegen"
+# native-perf-loop (2026-12-14): experimental-kernel-cpp/src, test/codegen, examples/benchmarks/src and design_docs/theory joined the list. test/eco-elm-bytes/src joined at P5.1, test/span-codegen at P6.3.
 # typetable-hash-loop (2026-11-28): system-kernel-cpp/src and its tests joined the list (Kv, Hash, Interned).
 # threaded-gc-06: the allocator unit tests and the TSan harnesses joined the list (a snapshot
 # taken before that simply lacks them and they are skipped, as for FILES below).

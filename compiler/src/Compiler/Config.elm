@@ -558,12 +558,17 @@ closed expressions out of function bodies into new nullary specializations.
 
 `minNodes` is the size, in nodes, below which an expression is not hoisted, and
 `maxHoists` caps the specializations hoisting creates. `enabled` is off by
-default. When it is on, `hash` gets `cafh=1`, and a token for each of the two
-limits that differs from `default`.
+default. `constData`, on by default in optimized mode and off in dev mode
+(`devDefaults`), hoists only closed constant data (lists, tuples, records and
+constructors of literals) when `enabled` is off: the pass's data-only mode,
+which moves no computation. When `enabled` is on, `hash` gets `cafh=1`; when only
+`constData` is, `cafhD=1`; either way, a token for each of the two limits that
+differs from `default`.
 
 -}
 type alias CafHoistConfig =
     { enabled : Bool
+    , constData : Bool
     , minNodes : Int
     , maxHoists : Int
     }
@@ -713,7 +718,7 @@ default =
     , gc = { preLink = True, report = False }
     , bytesFusion = { enabled = True }
     , logicalTypes = { customMaxFields = 8 }
-    , cafMemo = { enabled = True, census = False, dedupe = False, hoist = { enabled = False, minNodes = 3, maxHoists = 8192 } }
+    , cafMemo = { enabled = True, census = False, dedupe = False, hoist = { enabled = False, constData = True, minNodes = 3, maxHoists = 8192 } }
     , mono = { engine = EngineSolver, diffDump = False, validate = False, stagingReport = False, lss = defaultLss, limits = defaultLimits }
     , borrow = { enabled = False, reify = ROff, report = False, validate = False }
     , list = { chunks = True, consIntrinsic = True, report = False }
@@ -781,9 +786,18 @@ devDefaults =
         bytesFusion : BytesFusionConfig
         bytesFusion =
             default.bytesFusion
+
+        cafMemo : CafMemoConfig
+        cafMemo =
+            default.cafMemo
+
+        hoist : CafHoistConfig
+        hoist =
+            cafMemo.hoist
     in
     { default
         | native = { defaultNative | optLevel = 0 }
+        , cafMemo = { cafMemo | hoist = { hoist | constData = False } }
         , mono = { mono | lss = { lss | enabled = False } }
         , inline = { inline | etaExpand = False }
         , bytesFusion = { bytesFusion | enabled = False }
@@ -1007,6 +1021,7 @@ cafHoistDecoder : CafHoistConfig -> D.Decoder x CafHoistConfig
 cafHoistDecoder base =
     D.pure CafHoistConfig
         |> D.apply (D.optionalField "enabled" D.bool base.enabled)
+        |> D.apply (D.optionalField "constData" D.bool base.constData)
         |> D.apply (D.optionalField "minNodes" D.int base.minNodes)
         |> D.apply (D.optionalField "maxHoists" D.int base.maxHoists)
 
@@ -1428,8 +1443,13 @@ hash cfg =
                 else
                     []
                )
-            ++ (if cfg.cafMemo.hoist.enabled then
-                    "cafh=1"
+            ++ (if cfg.cafMemo.hoist.enabled || cfg.cafMemo.hoist.constData then
+                    (if cfg.cafMemo.hoist.enabled then
+                        "cafh=1"
+
+                     else
+                        "cafhD=1"
+                    )
                         :: ((if cfg.cafMemo.hoist.minNodes /= default.cafMemo.hoist.minNodes then
                                 [ "cafhN=" ++ String.fromInt cfg.cafMemo.hoist.minNodes ]
 

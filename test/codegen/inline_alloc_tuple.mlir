@@ -1,6 +1,10 @@
-// RUN: %ecoc %s -emit=mlir-llvm 2>&1 | %FileCheck %s --check-prefix=MARK
-// RUN: %ecoc %s -emit=llvm 2>&1 | %FileCheck %s --check-prefix=EXP
-// RUN: %ecoc %s -emit=jit 2>&1 | %FileCheck %s --check-prefix=JIT
+// RUN: env ECO_MLIR_DCE=0 %ecoc %s -emit=mlir-llvm 2>&1 | %FileCheck %s --check-prefix=MARK
+// RUN: env ECO_MLIR_DCE=0 %ecoc %s -emit=llvm 2>&1 | %FileCheck %s --check-prefix=EXP
+// RUN: env ECO_MLIR_DCE=0 %ecoc %s -emit=jit 2>&1 | %FileCheck %s --check-prefix=JIT
+//
+// ECO_MLIR_DCE=0: every tuple here is only projected, so EcoFoldProject folds each projection to the
+// construct's operand, and its dead-op erasure (plans/native-perf-gaps-from-jvm-study.md) would then remove the
+// constructs, leaving no allocation to check. This file tests the allocation lowering, not the folds.
 //
 // Inline nursery allocation (plans/inline-nursery-allocation.md, HEAP_034),
 // N3.1: eco.construct.tuple2/tuple3 lower to the `__eco_alloc_inline` marker
@@ -62,11 +66,16 @@ module {
 // EXP: call ptr @eco_bump_state()
 // EXP: load ptr addrspace(1)
 // EXP: icmp ugt ptr addrspace(1)
-// The first three allocations share one capacity-hoisted ensure
-// (eco_ensure_nursery_slow); the 32-byte tuple3 gets its own diamond, whose
-// slow call RS4GC has wrapped in a statepoint.
-// EXP: @llvm.experimental.gc.statepoint.p0({{.*}}@eco_alloc_inline_slow, i32 1, i32 0, i64 32,
+// The first 24-byte tuple2 gets its own diamond, whose slow call RS4GC has
+// wrapped in a statepoint. The box's eco_alloc_int call (a statepoint; the
+// eco.dbg calls between are gc-leaf) ends that run, and one capacity-hoisted
+// ensure (eco_ensure_nursery_slow) of 24 + 32 = 56 bytes then covers the
+// second tuple2 and the tuple3, which bump unchecked.
+// EXP: @llvm.experimental.gc.statepoint.p0({{.*}}@eco_alloc_inline_slow, i32 1, i32 0, i64 24,
 // EXP: phi ptr addrspace(1)
+// EXP: @eco_alloc_int
+// EXP: getelementptr i8, ptr addrspace(1) {{.*}}, i64 56
+// EXP: @eco_ensure_nursery_slow
 // No marker survives the expansion; no ptrtoint appears in the diamond
 // (the bump slots are loaded/stored AS ptr addrspace(1) — REP_LLVM_001).
 // EXP-NOT: __eco_alloc_inline

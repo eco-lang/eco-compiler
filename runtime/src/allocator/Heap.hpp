@@ -302,6 +302,10 @@ constexpr u32 CUSTOM_MAX_FIELDS  = 2040;
 constexpr u32 RECORD_MAX_FIELDS  = 2047;
 // The largest stage arity of a `Closure`, the most its 11-bit `max_values` can hold.
 constexpr u32 CLOSURE_MAX_ARITY  = 2047;  // n_values:11 / max_values:11 (HEAP_078)
+// The fewest elements a list is built as a chunk chain from (HEAP_037): a shorter one is cons cells. The
+// runtime's list builders and the compiled reverse and append templates both read it
+// (plans/native-perf-gaps-from-jvm-study.md P3.6).
+constexpr u32 LIST_CHUNK_MIN_ELEMS = 4;
 // The largest stage arity for which an `EvaluatorDesc` has a `sat` table.
 //
 // It equals `CLOSURE_HDR_SLOTS`, so a closure served by `sat` has every kind in its own bitmap.

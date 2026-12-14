@@ -44,6 +44,14 @@ The tests establish:
     A closed call of a global function that does not log, in the same graph,
     is hoisted, so the exclusion is not simply rejecting every global call.
 
+  - Data-only mode (`dataOnly`, minimum size 3), on a third fixture,
+    `dataGraph`, whose specs 0 and 1 are the constructors `Word String` and
+    `Gap`: the closed list `[ Word "a", Gap ]` in a function body is hoisted
+    (`hoisted` 1) and the body then names the new spec; so is the tuple
+    `( "a", "b" )`. The closed call `closedCall`, the constructor application
+    `Word "a"` alone (it holds no list, tuple or record), and a list holding a
+    call are left where they are.
+
 Among what is not tested: candidates that contain a closure, which are minted
 once per site rather than shared; the exclusions for function-typed and
 `elm/bytes` candidates; tail-function bodies and closure
@@ -70,11 +78,12 @@ import Test exposing (Test)
 suite : Test
 suite =
     Test.describe "CafHoist"
-        [ Test.test "closed call is hoisted; duplicate site dedupes; scalar site excluded" <|
+        [ dataOnlyTests
+        , Test.test "closed call is hoisted; duplicate site dedupes; scalar site excluded" <|
             \_ ->
                 let
                     ( Mono.MonoGraph g1, stats ) =
-                        CafHoist.run { minNodes = 3, maxHoists = 100 } testGraph
+                        CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = False } testGraph
                 in
                 Expect.all
                     [ \_ -> Expect.equal 1 stats.hoisted
@@ -104,24 +113,24 @@ suite =
             \_ ->
                 let
                     ( g1, _ ) =
-                        CafHoist.run { minNodes = 3, maxHoists = 100 } testGraph
+                        CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = False } testGraph
 
                     ( _, stats2 ) =
-                        CafHoist.run { minNodes = 3, maxHoists = 100 } g1
+                        CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = False } g1
                 in
                 Expect.equal ( 0, 0 ) ( stats2.hoisted, stats2.sites )
         , Test.test "minNodes floor excludes small candidates" <|
             \_ ->
                 let
                     ( _, stats ) =
-                        CafHoist.run { minNodes = 10, maxHoists = 100 } testGraph
+                        CafHoist.run { minNodes = 10, maxHoists = 100, dataOnly = False } testGraph
                 in
                 Expect.equal ( 0, 0 ) ( stats.hoisted, stats.sites )
         , Test.test "maxHoists budget stops minting and counts overflow" <|
             \_ ->
                 let
                     ( _, stats ) =
-                        CafHoist.run { minNodes = 3, maxHoists = 0 } testGraph
+                        CafHoist.run { minNodes = 3, maxHoists = 0, dataOnly = False } testGraph
                 in
                 Expect.all
                     [ \_ -> Expect.equal 0 stats.hoisted
@@ -132,7 +141,7 @@ suite =
             \_ ->
                 let
                     ( Mono.MonoGraph g1, stats ) =
-                        CafHoist.run { minNodes = 3, maxHoists = 100 } debugGraph
+                        CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = False } debugGraph
 
                     unchanged sid =
                         \_ ->
@@ -424,4 +433,121 @@ debugGraph =
                 , countByGlobal = Kv.empty
                 }
             , nextLambdaIndex = 17
+        }
+
+
+
+-- ====== DATA-ONLY FIXTURE ======
+
+
+{-| The data-only tests: what the mode moves and what it leaves.
+-}
+dataOnlyTests : Test
+dataOnlyTests =
+    let
+        runData closed =
+            CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = True } (dataGraph closed)
+
+        bodyOf (Mono.MonoGraph g) =
+            case Array.get 2 g.nodes of
+                Just (Just (Mono.MonoDefine (Mono.MonoClosure _ body _) _)) ->
+                    Just body
+
+                _ ->
+                    Nothing
+
+        hoistedInto closed =
+            \_ ->
+                let
+                    ( g1, stats ) =
+                        runData closed
+                in
+                case ( stats.hoisted, bodyOf g1 ) of
+                    ( 1, Just (Mono.MonoCall _ _ [ Mono.MonoVarGlobal _ 3 _, Mono.MonoVarLocal _ _ ] _ _) ) ->
+                        Expect.pass
+
+                    _ ->
+                        Expect.fail "expected the constant data to be hoisted into spec 3"
+
+        leftAlone closed =
+            \_ ->
+                let
+                    ( g1, stats ) =
+                        runData closed
+                in
+                Expect.all
+                    [ \_ -> Expect.equal 0 stats.hoisted
+                    , \_ -> Expect.equal 0 stats.sites
+                    , \_ -> Expect.equal (bodyOf (dataGraph closed)) (bodyOf g1)
+                    ]
+                    ()
+    in
+    Test.describe "data-only mode"
+        [ Test.test "a list of constructors of literals is hoisted" <| hoistedInto wordGapList
+        , Test.test "a tuple of literals is hoisted" <|
+            hoistedInto
+                (Mono.MonoTupleCreate A.zero
+                    (Mono.T2 (Mono.MonoLiteral (Mono.LStr "a") strTy) (Mono.MonoLiteral (Mono.LStr "b") strTy))
+                    (Mono.mTuple (Mono.T2 strTy strTy))
+                )
+        , Test.test "a closed call is not hoisted" <| leftAlone closedCall
+        , Test.test "a constructor of literals alone is not hoisted" <| leftAlone wordA
+        , Test.test "a list holding a call is not hoisted" <|
+            leftAlone (Mono.MonoList A.zero [ closedCall ] (Mono.mList strTy))
+        ]
+
+
+{-| The custom type `Token` of the data fixture.
+-}
+tokenTy : Mono.MonoType
+tokenTy =
+    Mono.mCustom home "Token" []
+
+
+{-| `Word "a"`: a call of spec 0, the constructor `Word`.
+-}
+wordA : Mono.MonoExpr
+wordA =
+    Mono.MonoCall A.zero
+        (Mono.MonoVarGlobal A.zero 0 (Mono.mFunction Mono.topLegacy [ strTy ] tokenTy))
+        [ Mono.MonoLiteral (Mono.LStr "a") strTy ]
+        tokenTy
+        Mono.defaultCallInfo
+
+
+{-| `[ Word "a", Gap ]`, `Gap` being spec 1.
+-}
+wordGapList : Mono.MonoExpr
+wordGapList =
+    Mono.MonoList A.zero [ wordA, Mono.MonoVarGlobal A.zero 1 tokenTy ] (Mono.mList tokenTy)
+
+
+{-| A graph of the constructors `Word String` (spec 0) and `Gap` (spec 1) and a
+function (spec 2) whose body is `bodyUsing "x" closed`.
+-}
+dataGraph : Mono.MonoExpr -> Mono.MonoGraph
+dataGraph closed =
+    let
+        (Mono.MonoGraph g) =
+            testGraph
+    in
+    Mono.MonoGraph
+        { g
+            | nodes =
+                Array.fromList
+                    [ Just (Mono.MonoCtor home { name = "Word", tag = 0, fieldTypes = [ strTy ] } (Mono.mFunction Mono.topLegacy [ strTy ] tokenTy))
+                    , Just (Mono.MonoEnum home "Gap" 1 tokenTy)
+                    , Just (funcNode 2 "x" closed)
+                    ]
+            , registry =
+                { nextId = 3
+                , mapping = Mono.specKeyMapEmpty
+                , reverseMapping =
+                    Array.fromList
+                        [ Just ( Mono.Global home "Word", tokenTy )
+                        , Just ( Mono.Global home "Gap", tokenTy )
+                        , Just ( Mono.Global home "f", fnTy )
+                        ]
+                , countByGlobal = Kv.empty
+                }
         }

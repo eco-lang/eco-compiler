@@ -265,6 +265,12 @@ HPointer makeUtf8LeafFromBytes(const u8* bytes, u32 len, bool slot) {
         return alloc::allocString(wide.data(), len);
     }
 
+    // One byte: the shared one-unit String (P8.2), when there is one. Its slot is filled, as a literal's.
+    if (len == 1 && bytes[0] < 0x80) {
+        const u64 w = eco_g_ascii_unit_strings[bytes[0]];
+        if (!isEmptyBits(w)) return hpFromBits(w);
+    }
+
     const bool flagged = slot && len < kStringHashSlotMinUnits;
     size_t total_size = flatStringByteSize(len, sizeof(u8), flagged);
     if (total_size >= allocator.getLargeObjectThreshold()) {
@@ -578,50 +584,43 @@ HPointer sliceShare(void* str, i64 start, i64 n) { return sliceMode(str, start, 
 // Returns the Strings in `parts` joined in order, as a tree of ropes: the Empty constant for none,
 // and the one String itself for one.
 //
-// Each String is pushed onto a stack, and while the top entry is no longer than the one below it
-// the two are joined into one rope. Joining like-sized neighbours keeps the tree balanced, where
-// appending one at a time would make it as deep as `parts` is long. The caller must root `parts`,
-// which is read after allocations; the stack is rooted here. A GC point.
+// Each String is pushed onto a stack with a count of the parts it holds, and while the top entry
+// holds at least as many parts as the one below it the two are joined into one rope: a binary
+// counter, so the tree is ⌈log2 n⌉ high for n parts whatever their sizes. (Ranking by size instead
+// built a chain of n − 1 joins for equal or decreasing sizes.) The caller must root `parts`, which
+// is read after allocations; the stack is rooted here. A GC point.
 static HPointer buildBalancedRope(std::vector<HPointer>& parts) {
     if (parts.empty()) return alloc::emptyString();
     if (parts.size() == 1) return parts[0];
 
-    auto rawSize = [&](HPointer hp) -> u32 {
-        if (alloc::isEmbeddedConstant(hp)) return 0;
-        void* obj = Allocator::resolveFast(hp);
-        return obj ? static_cast<Header*>(obj)->size : 0;
-    };
-
     std::vector<HPointer> stack;
+    std::vector<size_t> counts;
     stack.reserve(parts.size());
-    for (auto& hp : parts) {
-        stack.push_back(hp);
-        while (stack.size() >= 2) {
-            HPointer top = stack[stack.size() - 1];
-            HPointer next = stack[stack.size() - 2];
-            if (rawSize(top) > rawSize(next)) break;
-            HPointer merged;
-            {
-                Elm::StackRootRangeGuard stack_guard(stack.data(), stack.size(), ~0ULL);
-                merged = makeRope(next, top);
-            }
-            stack.pop_back();
-            stack.pop_back();
-            stack.push_back(merged);
-        }
-    }
-    while (stack.size() >= 2) {
-        HPointer top = stack.back();
+    counts.reserve(parts.size());
+    auto mergeTop = [&]() {
+        HPointer top = stack[stack.size() - 1];
         HPointer next = stack[stack.size() - 2];
         HPointer merged;
         {
             Elm::StackRootRangeGuard stack_guard(stack.data(), stack.size(), ~0ULL);
             merged = makeRope(next, top);
         }
+        size_t c = counts[counts.size() - 1] + counts[counts.size() - 2];
         stack.pop_back();
         stack.pop_back();
+        counts.pop_back();
+        counts.pop_back();
         stack.push_back(merged);
+        counts.push_back(c);
+    };
+    for (auto& hp : parts) {
+        stack.push_back(hp);
+        counts.push_back(1);
+        while (stack.size() >= 2 && counts[counts.size() - 1] >= counts[counts.size() - 2]) mergeTop();
     }
+    // The counts left on the stack strictly decrease towards the top (the binary digits of n), so
+    // joining from the top adds at most one level.
+    while (stack.size() >= 2) mergeTop();
     return stack[0];
 }
 
@@ -1045,6 +1044,9 @@ bool startsWith(void* prefix, void* str) {
     if (prefix_len > str_len) return false;
     if (prefix_len == 0) return true;
 
+    // A rope is read through its flat copy when the cache holds one, or when the previous search on this
+    // thread was of the same rope, as `indexes` and `split` do (M1; P8.1 C2): a GC point.
+    str = searchHaystack(str, prefix);
     UnitRun s = unitRun(str);
     UnitRun p = unitRun(prefix);
     if (s.ok() && p.ok()) {
@@ -1068,6 +1070,8 @@ bool endsWith(void* suffix, void* str) {
 
     size_t offset = str_len - suffix_len;
 
+    // As in startsWith (P8.1 C2): a GC point.
+    str = searchHaystack(str, suffix);
     UnitRun s = unitRun(str);
     UnitRun x = unitRun(suffix);
     if (s.ok() && x.ok()) {

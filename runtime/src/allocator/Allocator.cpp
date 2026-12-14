@@ -43,6 +43,10 @@ namespace {
 }
 #endif
 
+// The exported UTF-8 flag compiled code loads (RuntimeExports.cpp, P6.2), written at every config adoption.
+extern "C" uint8_t eco_g_utf8_strings_enabled;
+extern "C" void eco_build_ascii_unit_strings();
+
 namespace Elm {
 ECO_TLA_TRACE_ONLY(namespace gc { extern bool tla_m6; })   // GCHelperPool.cpp: M6 probes fire while set
 
@@ -223,6 +227,9 @@ void Allocator::initialize(const HeapConfig& config) {
     ++heap_generation_;
 
     config_ = environmentConfig(config, helper_jitter_us_);
+    eco_g_utf8_strings_enabled = config_.utf8_strings_enabled ? 1 : 0;
+    // The shared one-unit Strings, once per process (P8.2), before any code can read them.
+    eco_build_ascii_unit_strings();
 
     heap_reserved = config_.max_heap_size;
 
@@ -1098,6 +1105,7 @@ void Allocator::reset(const HeapConfig* new_config) {
         c.resolveNurseryRegions();   // auto becomes 1; an incompatible setting throws
         c.validate();
         config_ = c;
+        eco_g_utf8_strings_enabled = config_.utf8_strings_enabled ? 1 : 0;
     }
 
 #if ENABLE_GC_STATS
@@ -1184,14 +1192,14 @@ void* Allocator::resolve(HPointer ptr) {
     return obj;
 }
 
-HPointer Allocator::wrap(void* obj) {
+void Allocator::wrapCheck(void* obj) {
     assert(obj && "Cannot wrap null pointer - Elm never produces null pointers");
     assert((reinterpret_cast<uintptr_t>(obj) & 7) == 0 && "Pointer must be 8-byte aligned");
     // Permanent-space objects (HEAP_036) wrap like any heap object — the
     // HPointer word is the raw address in both cases.
     assert((isInHeap(obj) || PermanentSpace::instance().contains(obj) || SnapshotSpace::instance().contains(obj)) &&
            "Pointer must be within heap, permanent space or snapshot space");
-    return toPointerRaw(obj);
+    (void)obj;
 }
 
 

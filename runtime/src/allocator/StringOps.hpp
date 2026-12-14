@@ -204,6 +204,7 @@ HPointer makeUtf8View(HPointer base, u32 byteOffset, u32 len);
 // into the collected heap: it is copied before the allocation. With `slot`, a leaf shorter than
 // `kStringHashSlotMinUnits` gets a hash slot anyway (`kHashSlotFlag`, HEAP_088): for builders whose
 // Strings are identifiers that get hashed again and again, so that the hash is computed once. A GC point.
+// One ASCII byte gives the shared one-unit String (eco_g_ascii_unit_strings, P8.2) when there is one.
 HPointer makeUtf8LeafFromBytes(const u8* bytes, u32 len, bool slot = false);
 
 /**
@@ -1002,6 +1003,12 @@ inline void forEachUnitMatch(const H* h, size_t hn, const N* nd, size_t nn, bool
 //
 // The pointers are valid as `forEachSegmentEx`'s are, and the callbacks must not allocate on the
 // Elm heap. A rope is walked with an explicit stack in C++ memory, so a deep rope uses no recursion.
+//
+// The walk first descends straight to the leaf that holds `off`, resolving at each level the left child (for its
+// length) and the right one only when it goes right or the range reaches into it; a right child the range reaches
+// is kept for after the leaf. So a short range at the start of a left-deep rope (`acc ++ chunk`, `startsWith`)
+// costs one resolve and one header read per level, with no stack traffic
+// (plans/native-perf-gaps-from-jvm-study.md P8.1 A).
 template <class F16, class F8>
 inline bool forEachSegmentFrom(void* str, size_t off, size_t len, F16&& u16cb, F8&& u8cb) {
     if (!str || len == 0) return true;
@@ -1072,7 +1079,26 @@ inline bool forEachSegmentFrom(void* str, size_t off, size_t len, F16&& u16cb, F
             return inl[--n];
         }
     } stack;
-    stack.push({str, 0});
+    {
+        void* node = str;
+        size_t start = 0;
+        while (static_cast<Header*>(node)->tag == Tag_StringRope) {
+            ElmStringRope* r = static_cast<ElmStringRope*>(node);
+            void* leftObj = Allocator::resolveFast(r->left);
+            const size_t mid = start + (leftObj ? static_cast<Header*>(leftObj)->size : 0);
+            if (off < mid) {
+                if (end > mid) {
+                    if (void* rightObj = Allocator::resolveFast(r->right)) stack.push({rightObj, mid});
+                }
+                node = leftObj;
+            } else {
+                node = Allocator::resolveFast(r->right);
+                start = mid;
+                if (!node) return true;
+            }
+        }
+        if (!leaf(node, start)) return false;
+    }
     while (!stack.empty()) {
         Item it = stack.pop();
         // Items come off the stack in order of their start, so nothing after this one is in range.
@@ -1231,11 +1257,12 @@ inline bool unitsEqualAt(void* str, size_t off, const UnitRun& affix) {
 bool contains(void* needle, void* haystack);
 
 // Returns whether the units of `str` begin with those of `prefix`. A null `prefix` begins anything,
-// and a non-null one no null `str`. Does not allocate on the Elm heap.
+// and a non-null one no null `str`. A GC point: a long rope `str` tested again is copied flat once
+// and the copy cached (`searchHaystack`, P8.1 C2); the arguments are kept alive across it.
 bool startsWith(void* prefix, void* str);
 
 // Returns whether the units of `str` end with those of `suffix`. A null `suffix` ends anything, and
-// a non-null one no null `str`. Does not allocate on the Elm heap.
+// a non-null one no null `str`. A GC point, as `startsWith` is.
 bool endsWith(void* suffix, void* str);
 
 // Returns an Elm list of the unit indexes at which `needle` occurs in `haystack`, in increasing

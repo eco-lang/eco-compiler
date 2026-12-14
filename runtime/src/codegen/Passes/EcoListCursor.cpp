@@ -34,10 +34,16 @@
 // A loop is rewritten only for the walks the analysis accepts, and the analysis is most of this file. A walk is a
 // loop argument of type `ptr addrspace(1)` that the condition forwards at its own position and that the yield
 // steps along a step tree. The step tree is the expression the yield passes at that position: its leaves are the
-// argument itself (no step on that path) or a `__eco_list_tail_inline` call on it whose result has one use, and its
-// interior nodes are results of `scf.if` / `scf.index_switch`, each with one use, whose every region yields a valid
-// subtree at the same result index. Every other use of the argument, in either region, must be an element read, a
-// tag test, the condition operand, a leaf of the tree, or a leaf of an escape tree.
+// argument itself (no step on that path) or a `__eco_list_tail_inline` call on it, and its interior nodes are
+// results of `scf.if` / `scf.index_switch`, each with one use, whose every region yields a valid subtree at the same
+// result index. A tail call's result may also be tag-tested and its head read (a lookahead, `[ x ] -> ...;
+// x :: rest -> ...`), and may be a leaf at more than one place; any other use of it rejects the walk. Every other use
+// of the argument, in either region, must be an element read, a tag test, the condition operand, a leaf of the tree,
+// a leaf of an escape tree, or a lookahead tail: a tail call whose result is only tag-tested and read.
+//
+// A tail call becomes one step pair at its own position. Its tag tests become `__eco_list_cur_tag_inline` of the
+// step node and its head reads cursor reads at the stepped position (plans/native-perf-gaps-from-jvm-study.md
+// P3.4): the step markers keep the position normalized, so the step node is Nil exactly when the tail is empty.
 //
 // An escape slot is a pointer argument that is not a walk, whose before-region argument is used only by the
 // condition at its own position, and whose after-region argument is used only as a leaf of its escape tree. Its
@@ -51,7 +57,9 @@
 // It runs after the pass from `createEcoToLLVMPass`, whose output it reads as marker calls, and before the one
 // from `createEcoTailConversionsPass`, which lowers `scf`. It does nothing unless the module declares
 // `__eco_list_tail_inline`. With `ECO_LIST_CURSOR_DEBUG` set to any value it prints counts of loops seen, rewritten
-// and rejected for most reasons, and a histogram of the operations behind rejected uses, to stderr.
+// and rejected for most reasons, and a histogram of the operations behind rejected uses, to stderr. With
+// `ECO_LIST_CURSOR_TRACE` set to a substring of function names, it prints each list argument's verdict for every
+// loop in the functions that match, with the operation behind a rejection.
 //
 //===----------------------------------------------------------------------===//
 
@@ -112,7 +120,11 @@ bool isGetTagCallee(StringRef callee) {
  */
 struct WalkArg {
     unsigned pos;                              // Position of the argument among the loop's inits.
-    SmallVector<LLVM::CallOp, 4> tailCalls;    // Leaf tail calls of the step tree.
+    SmallVector<LLVM::CallOp, 4> tailCalls;    // Leaf tail calls of the step tree, each once.
+    // The yield operands at which a tail call is the step tree's leaf.
+    SmallPtrSet<OpOperand *, 8> tailSlots;
+    // Lookahead tail calls: tail calls of the argument whose results are only tag-tested and read.
+    SmallVector<LLVM::CallOp, 2> lookTails;
     SmallVector<LLVM::CallOp, 4> headCalls;    // Element reads, in either region.
     // The yield operands at which the step tree's leaf is the argument itself.
     SmallPtrSet<OpOperand *, 8> identSlots;
@@ -181,6 +193,9 @@ struct EcoListCursorPass
         bool debug = std::getenv("ECO_LIST_CURSOR_DEBUG") != nullptr;
         unsigned whiles = 0, rewritten = 0;
         dbg = debug;
+        traceFn = std::getenv("ECO_LIST_CURSOR_TRACE");
+        if (traceFn && !*traceFn)
+            traceFn = nullptr;
         declsMade = false;
 
         // Only the search for loops runs in parallel, one chunk of top-level ops at a time; concatenating the
@@ -228,6 +243,9 @@ struct EcoListCursorPass
     }
 
     bool dbg = false;       // Whether `ECO_LIST_CURSOR_DEBUG` is set, so rejected uses are recorded.
+    // `ECO_LIST_CURSOR_TRACE`: a substring of function names. For each loop in a matching function, every list
+    // argument's verdict is printed to stderr, with the operation behind a rejection (diagnosis only).
+    const char *traceFn = nullptr;
     // Whether this run has declared the cursor markers and `eco_list_pos_view`. They are declared once, at the first
     // rewrite, because each symbol lookup scans the module.
     bool declsMade = false;
@@ -250,9 +268,11 @@ struct EcoListCursorPass
         if (auto call = dyn_cast<LLVM::CallOp>(def)) {
             if (call.getCallee() && *call.getCallee() == kTailMarker &&
                 call.getArgOperands().size() == 1 &&
-                call.getArgOperands()[0] == argP &&
-                call.getResult().hasOneUse()) {
-                wa.tailCalls.push_back(call);
+                call.getArgOperands()[0] == argP) {
+                // Its other uses are checked once the whole tree is known (`tailUsesOk`).
+                if (!llvm::is_contained(wa.tailCalls, call))
+                    wa.tailCalls.push_back(call);
+                wa.tailSlots.insert(&slot);
                 wa.treeOps.insert(call);
                 wa.anyStep = true;
                 return true;
@@ -278,6 +298,25 @@ struct EcoListCursorPass
             return true;
         }
         return false;
+    }
+
+    // Returns whether `use`, of a tail call's result, is a tag test or a head read of it: a lookahead.
+    static bool isLookaheadUse(OpOperand &use) {
+        auto c = dyn_cast<LLVM::CallOp>(use.getOwner());
+        if (!c || !c.getCallee() || use.getOperandNumber() != 0 || c.getArgOperands().size() != 1 ||
+            c.getNumResults() != 1)
+            return false;
+        StringRef callee = *c.getCallee();
+        return isGetTagCallee(callee) || curMarkerFor(callee) != nullptr;
+    }
+
+    // Returns whether every use of each tail call of `wa`'s step tree is one of its leaf slots or a lookahead.
+    static bool tailUsesOk(const WalkArg &wa) {
+        for (LLVM::CallOp tc : wa.tailCalls)
+            for (OpOperand &u : tc->getResult(0).getUses())
+                if (!wa.tailSlots.count(&u) && !isLookaheadUse(u))
+                    return false;
+        return true;
     }
 
     // Records in `es` the escape tree below `v`, the value passed at `slot`, as the file comment defines it: a
@@ -310,6 +349,22 @@ struct EcoListCursorPass
         auto condOp = w.getConditionOp();
         auto yieldOp = w.getYieldOp();
         unsigned n = w.getInits().size();
+
+        std::string fnName;
+        if (traceFn)
+            if (auto sym = w->getParentOfType<SymbolOpInterface>())
+                fnName = sym.getName().str();
+        const bool tr = traceFn && fnName.find(traceFn) != std::string::npos;
+        auto trace = [&](unsigned p, const char *why, Operation *op) {
+            if (!tr)
+                return;
+            llvm::errs() << "[eco-list-cursor] " << fnName << " " << w.getLoc() << " arg " << p << ": " << why;
+            if (op) {
+                llvm::errs() << ": ";
+                op->print(llvm::errs(), OpPrintingFlags().skipRegions().elideLargeElementsAttrs());
+            }
+            llvm::errs() << "\n";
+        };
 
         // The escape candidates, and the candidate each of their leaves belongs to.
         SmallVector<EscapeSlot, 2> cands;
@@ -346,6 +401,7 @@ struct EcoListCursorPass
             Value afterArg = w.getAfterArguments()[p];
             if (condOp.getArgs()[p] != beforeArg) {
                 cCondFwd++;
+                trace(p, "condition does not forward it", condOp.getArgs()[p].getDefiningOp());
                 continue;
             }
 
@@ -355,10 +411,29 @@ struct EcoListCursorPass
             if (!walkStep(yieldOp->getOperand(p), afterArg,
                           yieldOp->getOpOperand(p), wa)) {
                 cTreeFail++;
+                trace(p, "no step tree (yielded value)", yieldOp->getOperand(p).getDefiningOp());
+                if (tr)
+                    for (OpOperand &u : afterArg.getUses())
+                        if (auto c = dyn_cast<LLVM::CallOp>(u.getOwner()))
+                            if (c.getCallee() && *c.getCallee() == kTailMarker &&
+                                !c.getResult().hasOneUse()) {
+                                trace(p, "  tail call with uses", c);
+                                for (OpOperand &tu : c.getResult().getUses())
+                                    trace(p, "    used by", tu.getOwner());
+                            }
                 continue;
             }
             if (!wa.anyStep) {
                 cNoStep++;
+                trace(p, "no step", nullptr);
+                continue;
+            }
+            if (!tailUsesOk(wa)) {
+                cTreeFail++;
+                for (LLVM::CallOp tc : wa.tailCalls)
+                    for (OpOperand &u : tc->getResult(0).getUses())
+                        if (!wa.tailSlots.count(&u) && !isLookaheadUse(u))
+                            trace(p, "tail used other than as a leaf or lookahead", u.getOwner());
                 continue;
             }
 
@@ -384,10 +459,20 @@ struct EcoListCursorPass
                     auto call = dyn_cast<LLVM::CallOp>(own);
                     if (call && llvm::is_contained(wa.tailCalls, call))
                         continue;
+                    // A lookahead tail is stepped from the after region's index, so only there.
+                    if (call && arg == afterArg && call.getCallee() && *call.getCallee() == kTailMarker &&
+                        call.getArgOperands().size() == 1 && u.getOperandNumber() == 0 &&
+                        llvm::all_of(call->getResult(0).getUses(),
+                                     [](OpOperand &tu) { return isLookaheadUse(tu); })) {
+                        if (!llvm::is_contained(wa.lookTails, call))
+                            wa.lookTails.push_back(call);
+                        continue;
+                    }
                     if (!call || !call.getCallee() ||
                         u.getOperandNumber() != 0 ||
                         call.getArgOperands().size() != 1) {
                         if (dbg) badUseOps.push_back(own);
+                        trace(p, "rejected use", own);
                         ok = false;
                         return;
                     }
@@ -399,6 +484,7 @@ struct EcoListCursorPass
                         continue;
                     }
                     if (dbg) badUseOps.push_back(own);
+                    trace(p, "rejected call", own);
                     ok = false;
                     return;
                 }
@@ -410,6 +496,7 @@ struct EcoListCursorPass
                 cBadUse++;
                 continue;
             }
+            trace(p, "accepted", nullptr);
             walks.push_back(wa);
         }
 
@@ -530,6 +617,43 @@ struct EcoListCursorPass
         DenseMap<Value, Value> argIdx;
         for (unsigned i = 0; i < k; ++i)
             argIdx[nw.getAfterArguments()[carried[i]]] = afterIdx[i];
+
+        // Every tail call, of a tree or a lookahead, becomes one step pair at its own position. Its tag tests read
+        // the step node's constant bit, its head reads the stepped position; its leaf uses are rewritten below.
+        DenseMap<Operation *, std::pair<Value, Value>> stepOf;
+        auto makeStep = [&](LLVM::CallOp call) {
+            Value node = call.getArgOperands()[0];
+            Value cur = argIdx.lookup(node);
+            OpBuilder cb(call);
+            auto sn = LLVM::CallOp::create(cb, call.getLoc(), TypeRange{as1},
+                                           SymbolRefAttr::get(ctx, kStepNode), ValueRange{node, cur});
+            auto si = LLVM::CallOp::create(cb, call.getLoc(), TypeRange{i64},
+                                           SymbolRefAttr::get(ctx, kStepIdx), ValueRange{node, cur});
+            Value snv = sn->getResult(0), siv = si->getResult(0);
+            for (OpOperand &u : llvm::make_early_inc_range(call->getResult(0).getUses())) {
+                if (!isLookaheadUse(u))
+                    continue;
+                auto lc = cast<LLVM::CallOp>(u.getOwner());
+                OpBuilder lb(lc);
+                StringRef callee = *lc.getCallee();
+                Operation *nr;
+                if (isGetTagCallee(callee))
+                    nr = LLVM::CallOp::create(lb, lc.getLoc(), TypeRange{lc->getResult(0).getType()},
+                                              SymbolRefAttr::get(ctx, kCurTag), ValueRange{snv});
+                else
+                    nr = LLVM::CallOp::create(lb, lc.getLoc(), TypeRange{lc->getResult(0).getType()},
+                                              SymbolRefAttr::get(ctx, curMarkerFor(callee)), ValueRange{snv, siv});
+                lc->getResult(0).replaceAllUsesWith(nr->getResult(0));
+                lc->erase();
+            }
+            stepOf[call] = {snv, siv};
+        };
+        for (const WalkArg &wa : walks) {
+            for (LLVM::CallOp tc : wa.tailCalls)
+                makeStep(tc);
+            for (LLVM::CallOp tc : wa.lookTails)
+                makeStep(tc);
+        }
         SmallPtrSet<Operation *, 16> tails, interior;
         for (const WalkArg &wa : walks) {
             for (LLVM::CallOp tc : wa.tailCalls)
@@ -585,22 +709,8 @@ struct EcoListCursorPass
             if (Value idx = argIdx.lookup(o))
                 return {o, idx};
             Operation *def = o.getDefiningOp();
-            if (def && tails.count(def)) {
-                auto call = cast<LLVM::CallOp>(def);
-                Value node = call.getArgOperands()[0];
-                Value cur = argIdx.lookup(node);
-                OpBuilder cb(call);
-                auto sn = LLVM::CallOp::create(cb,
-                    call.getLoc(), TypeRange{as1},
-                    SymbolRefAttr::get(ctx, kStepNode), ValueRange{node, cur});
-                auto si = LLVM::CallOp::create(cb,
-                    call.getLoc(), TypeRange{i64},
-                    SymbolRefAttr::get(ctx, kStepIdx), ValueRange{node, cur});
-                call->getResult(0).replaceAllUsesWith(sn->getResult(0));
-                tails.erase(def);
-                call->erase();
-                return {sn->getResult(0), si->getResult(0)};
-            }
+            if (def && tails.count(def))
+                return stepOf.find(def)->second;
             if (def)
                 if (auto it = idxOf.find({def, cast<OpResult>(o).getResultNumber()}); it != idxOf.end())
                     return {o, it->second};
@@ -666,6 +776,11 @@ struct EcoListCursorPass
             OpBuilder yb(yieldOp);
             scf::YieldOp::create(yb, yieldOp.getLoc(), yields);
             yieldOp.erase();
+        }
+        // Every use of a tail call was a leaf, now the step node, or a lookahead, now rewritten.
+        for (auto &kv : stepOf) {
+            kv.first->getResult(0).replaceAllUsesWith(kv.second.first);
+            kv.first->erase();
         }
 
         OpBuilder rb(w);

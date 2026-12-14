@@ -157,6 +157,11 @@ HPtr eco_alloc_cons(uint64_t head, HPtr tail, uint32_t head_unboxed);
 // accumulation must start here: the push and finish functions do not check for a reset.
 int64_t eco_scratch_mark(void);
 
+// Returns the address of the calling thread's scratch stack record, {bits at +0, kinds at +8, len at +16, cap
+// at +24}, which compiled code pushes to inline (plans/native-perf-gaps-from-jvm-study.md P4.1). gc-leaf; the
+// address is the same for the thread's life. Call only after `eco_scratch_mark`.
+void* eco_list_scratch_state(void);
+
 // Pushes the HPointer `value` onto the calling thread's scratch stack.
 void eco_scratch_push_boxed(HPtr value);
 
@@ -247,6 +252,19 @@ HPtr eco_string_builder_alloc(int64_t n, int32_t width);
 // (plans/native-vs-js-gaps.md N6). Gc-leaf.
 uint8_t eco_utf8_strings_enabled();
 
+// The same value as a byte compiled code loads (RuntimeExports.cpp; plans/native-perf-gaps-from-jvm-study.md P6.2).
+extern uint8_t eco_g_utf8_strings_enabled;
+
+// The shared one-unit ASCII Strings, by code (RuntimeExports.cpp; plans/native-perf-gaps-from-jvm-study.md P8.2):
+// a PermanentSpace UTF-8 leaf's word, or the Empty constant's when there is none. Built once per process by
+// `eco_build_ascii_unit_strings`, which `Allocator::initialize` calls.
+extern uint64_t eco_g_ascii_unit_strings[128];
+void eco_build_ascii_unit_strings();
+
+// Entry `unit & 127` of `eco_g_ascii_unit_strings`, for eco.string.ascii_unit; EcoBackend turns each call into a
+// load of the entry. Gc-leaf.
+HPtr eco_ascii_unit_string(uint64_t unit);
+
 // The rope leaf stack, for the String templates that walk a rope's leaves in place instead of
 // flattening it (plans/eco-span-04, rope follow-up): a per-thread stack of flat Strings whose entries
 // are GC roots. A walk takes `eco_string_leaves_mark`, pushes the rope's leaves in order with
@@ -263,6 +281,9 @@ void eco_string_leaves_pop(int64_t mark);
 // brackets its pushes between `eco_string_scratch_mark` and `eco_string_scratch_finish` with the
 // mark it returned; accumulations nest in stack order. The mark and pushes never collect.
 int64_t eco_string_scratch_mark(void);
+// Returns the address of the calling thread's String scratch record, {data at +0, len at +8, cap at +16},
+// which compiled code pushes to inline. gc-leaf; the address is the same for the thread's life.
+void* eco_string_scratch_state(void);
 // Pushes the code point `cp`: one unit, or a surrogate pair above 0xFFFF.
 void eco_string_scratch_push_cp(int64_t cp);
 // Pushes the one UTF-16 unit `unit` as it is (a lone surrogate stays one).

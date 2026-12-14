@@ -157,6 +157,7 @@ static int resolveAndCompare(Allocator& allocator, HPointer ap, HPointer bp,
 using EqDeferred = std::vector<std::pair<void*, void*>>;
 
 static bool eqHelp(void* a, void* b, int depth, EqDeferred& deferred);
+[[gnu::noinline]] static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred);
 static bool dictEq(void* a, void* b, int depth, EqDeferred& deferred);
 static bool seqDictEq(Custom* a, Custom* b, int depth, EqDeferred& deferred);
 
@@ -176,6 +177,10 @@ static bool eqUnboxableSlot(Allocator& allocator,
             case 2: return a.f == b.f;
             case 3: return a.c == b.c;
             default: {
+                // One word is one value: `eqHelp` answers an object against itself, and `resolveAndCompare` a
+                // constant against itself, with true (a Float NaN boxed once included, as the compiled `==`'s
+                // word test does, CGEN_076).
+                if (hpBits(a.p) == hpBits(b.p)) return true;
                 void* ao; void* bo; bool eq;
                 if (resolveAndCompare(allocator, a.p, b.p, &ao, &bo, &eq) == 0) return eq;
                 return eqHelp(ao, bo, depth + 1, deferred);
@@ -594,7 +599,35 @@ static bool eqListHybrid(void* a, void* b, int depth, EqDeferred& deferred) {
 /// Returns `equal(a, b)` for values reached through `depth` levels of boxed slots, as far as this call
 /// decides it. Above 100, for two values with the same tag that are not Strings or Bytes, it pushes the
 /// pair onto `deferred` and returns true; `equal` compares the deferred pairs afterwards.
+///
+/// The common case comes first, in a function small enough to be cheap to call at every level: two Customs with
+/// the same ordinary constructor (not a Dict node, a SeqDict or a Json.Value, which compare by content, as
+/// `eqHelpGeneral` does), field by field. Every other pair, and every pair past the depth bound, goes to
+/// `eqHelpGeneral`.
 static bool eqHelp(void* a, void* b, int depth, EqDeferred& deferred) {
+    if (a == b) return true;
+    if (a && b && depth <= 100 && getHeader(a)->tag == Tag_Custom && getHeader(b)->tag == Tag_Custom) {
+        Custom* ac = static_cast<Custom*>(a);
+        Custom* bc = static_cast<Custom*>(b);
+        const u16 ctor = ac->ctor;
+        if (ctor == bc->ctor && !isDictCtor(ctor) && ctor != CTOR_SEQDICT &&
+            !(json::isJsonCtor(ctor) && ctor <= json::kView)) {
+            const u32 fieldCount = ac->header.size;
+            if (fieldCount != bc->header.size) return false;
+            auto& allocator = Allocator::instance();
+            for (u32 i = 0; i < fieldCount; ++i) {
+                uint32_t aKind = static_cast<uint32_t>(Elm::customSlotKind(ac, i));
+                uint32_t bKind = static_cast<uint32_t>(Elm::customSlotKind(bc, i));
+                if (!eqUnboxableSlot(allocator, ac->values[i], bc->values[i], aKind, bKind, depth, deferred)) return false;
+            }
+            return true;
+        }
+    }
+    return eqHelpGeneral(a, b, depth, deferred);
+}
+
+/// `eqHelp` for every pair: Strings, Bytes, lists, tuples, records, Dicts, Json.Values and the rest.
+static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred) {
     if (a == b) return true;
 
     if (!a || !b) return alloc::isZeroLengthString(a ? a : b);

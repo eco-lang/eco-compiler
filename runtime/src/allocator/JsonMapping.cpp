@@ -744,7 +744,26 @@ HPointer materializeLevel(const Node& n) {
 
 HPointer valueOf(const Node& n) { return materialize(n); }
 
+// Whether `s`, of a List, tuple or record type, is a JSON array or object whatever its value, and so its view: the
+// answer `nodeOfSlot` and `materialize` give, without building a Node and a tg::View for it. A List is never
+// peeled; a tuple or record passes the shape test `tg::view` makes (failing it, the general path writes the
+// sentinel). Such types carry no builtin kind and no opaque flag; both are tested anyway.
+static bool viewsAtOnce(const tg::Slot& s) {
+    if (!tg::valid(s.type)) return false;
+    const EcoTypeInfo& t = tg::info(s.type);
+    if (t.kind != EcoTypeKind::List && t.kind != EcoTypeKind::Tuple && t.kind != EcoTypeKind::Record) return false;
+    if (tg::builtinOf(s.type) != EcoBuiltin::None || tg::isOpaque(s.type)) return false;
+    if (t.kind == EcoTypeKind::List) return true;
+    if (t.kind == EcoTypeKind::Record && isConstantBits(s.bits)) return true;  // the empty record
+    if (s.kind != 0 || s.bits == 0 || isConstantBits(s.bits)) return false;
+    const u32 tag = getHeader(Allocator::resolveFast(hpFromBits(s.bits)))->tag;
+    if (t.kind == EcoTypeKind::Record) return tag == Tag_Record;
+    const u32 arity = t.data.tuple.arity;
+    return (tag == Tag_Tuple2 && arity == 2) || (tag == Tag_Tuple3 && arity == 3);
+}
+
 HPointer fromTyped(tg::Slot s) {
+    if (viewsAtOnce(s)) return makeView(s.type, hpFromBits(s.bits));
     const Node n = nodeOfSlot(s);
     return materialize(n);
 }

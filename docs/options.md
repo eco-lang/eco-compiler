@@ -211,7 +211,8 @@ All reads go through `Utils.envLookupEnv`, which reads eco/system's `System.envi
 | `bytesFusion.enabled` | bool; true (false in dev mode) | **JSON-only (no env var).** Bytes encoder/decoder fusion in MLIR codegen | compiler/src/Compiler/Config.elm:822; compiler/src/Compiler/GenerateMlir/Expr.elm:3279 |
 | `logicalTypes.customMaxFields` | int; 8, clamped to [1,24] with a stderr warning | **JSON-only.** Maximum fields for unboxed-aggregate single-ctor custom types | compiler/src/Compiler/Config.elm:845,963 |
 | `cafMemo.{enabled,census,dedupe}` | true / false / false | CAF memoization | compiler/src/Compiler/Config.elm:828-830 |
-| `cafMemo.hoist.{enabled,minNodes,maxHoists}` | false / 3 / 8192 | CAF hoisting | compiler/src/Compiler/Config.elm:837-839 |
+| `cafMemo.hoist.{enabled,minNodes,maxHoists}` | false / 3 / 8192 | CAF hoisting | compiler/src/Compiler/Config.elm (`CafHoistConfig`) |
+| `cafMemo.hoist.constData` | true (false in dev mode) | CAF hoisting of closed constant data only (lists, tuples, records and constructors of literals, holding a list, tuple or record) while `enabled` is off; moves no computation | compiler/src/Compiler/Config.elm (`CafHoistConfig`), compiler/src/Compiler/MonoOpt/CafHoist.elm |
 | `mono.engine` | `subst\|solver\|diff`; `solver` | Engine. A missing or unknown string gives the default | compiler/src/Compiler/Config.elm |
 | `mono.diffDump` / `mono.validate` / `mono.stagingReport` | false / false / false | Diagnostics; also `ECO_REPORT_MONO_DIFF`, `ECO_VALIDATE_MONO`, `ECO_REPORT_STAGING` | compiler/src/Compiler/Config.elm |
 | `mono.lss.{enabled,maxSetSize,maxSpecsPerGlobal,report,qCensus,arrowCensus}` | true (false in dev mode) / 0 / 0 / false / false / false | LSS knobs | compiler/src/Compiler/Config.elm:919-927 |

@@ -130,11 +130,50 @@ inline void initUtf8LeafHeader(Header* hdr, size_t size) {
     std::memcpy(hdr, &h, sizeof(Header));
 }
 
+// Returns whether `initHeaderForTagSlow` sets `header.size` to the byte size for `tag`: its default case, every tag
+// it does not list (a cons cell, chunk and chunk view, a tuple, a box, an array, a Json.Auto view, ...).
+inline bool headerSizeIsBytes(Tag tag) {
+    switch (tag) {
+        case Tag_String: case Tag_StringSlice: case Tag_StringRope: case Tag_StringUtf8View:
+        case Tag_StringUtf8Leaf: case Tag_Hashed: case Tag_Custom: case Tag_Record:
+        case Tag_DynRecord: case Tag_FieldGroup: case Tag_Closure:
+            return false;
+        default:
+            return true;
+    }
+}
+
+// Writes the header of a fresh object of `size` bytes for `tag`, as `initHeaderForTagSlow` does. Written inline for
+// a UTF-8 leaf, for every tag whose `header.size` is the byte size, and for a Custom or Record no wider than its
+// header's kind slots (n = W fields, no extension words: `splitPhysicalSlots`); every other case is the slow
+// function's (plans/native-perf-gaps-from-jvm-study.md P7). Each records the allocation for the GC statistics.
 inline void initHeaderForTag(Header* hdr, Tag tag, size_t size) {
     if (tag == Tag_StringUtf8Leaf) {
         initUtf8LeafHeader(hdr, size);
         GC_STATS_TLH_RECORD_ALLOC(size, tag);
         return;
+    }
+    if (headerSizeIsBytes(tag)) {
+        zeroNewObject(hdr, size);
+        Header h{};
+        h.tag = tag;
+        h.size = static_cast<u32>(size);
+        std::memcpy(hdr, &h, sizeof(Header));
+        GC_STATS_TLH_RECORD_ALLOC(size, tag);
+        return;
+    }
+    if (tag == Tag_Custom || tag == Tag_Record) {
+        const bool isC = tag == Tag_Custom;
+        const u32 W = static_cast<u32>((size - (isC ? sizeof(Custom) : sizeof(Record))) / sizeof(Unboxable));
+        if (W <= (isC ? CUSTOM_HDR_SLOTS : RECORD_HDR_SLOTS)) {
+            zeroNewObject(hdr, size);
+            Header h{};
+            h.tag = tag;
+            h.size = W;
+            std::memcpy(hdr, &h, sizeof(Header));
+            GC_STATS_TLH_RECORD_ALLOC(size, tag);
+            return;
+        }
     }
     initHeaderForTagSlow(hdr, tag, size);
 }

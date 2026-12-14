@@ -27,6 +27,8 @@
 #include "HeapHelpers.hpp"
 #include "TypeInfo.hpp"
 
+#include <atomic>
+
 #include <cstdint>
 #include <string>
 
@@ -36,8 +38,15 @@ namespace tg {
 /// The type id meaning "no type".
 constexpr uint32_t kNoType = 0xFFFFFFFFu;
 
+namespace detail {
+// The registered graph, shared by every thread. Set at startup on the eco thread, and read by host threads too
+// (a host building a value before or while the program runs, plans/native-port-values.md), hence atomic. Read
+// only through `graph()`; the accessors below are inline so a kernel walking values calls none of them.
+extern std::atomic<const EcoTypeGraph*> g_graph;
+}  // namespace detail
+
 /// Returns the registered type graph, or null before `eco_register_type_graph` ran.
-const EcoTypeGraph* graph();
+inline const EcoTypeGraph* graph() { return detail::g_graph.load(std::memory_order_acquire); }
 
 /// Registers `g` as the type graph for every thread (`eco_register_type_graph`); tests swap fixtures with it.
 /// Registering the graph already registered changes nothing.
@@ -56,10 +65,19 @@ inline bool valid(uint32_t id) {
 inline const EcoTypeInfo& info(uint32_t id) { return graph()->types[id]; }
 
 /// Returns string `idx` of the graph, or null when it has none.
-const char* string(uint32_t idx);
+inline const char* string(uint32_t idx) {
+    const EcoTypeGraph* g = graph();
+    if (!g || !g->strings || idx >= g->string_count) return nullptr;
+    return g->strings[idx];
+}
 
 /// Returns the `i`th constructor of the Custom, Wrapper or Tagged type `t`, or null.
-const EcoCtorInfo* ctorAt(const EcoTypeInfo& t, uint32_t i);
+inline const EcoCtorInfo* ctorAt(const EcoTypeInfo& t, uint32_t i) {
+    const EcoTypeGraph* g = graph();
+    if (!g || !g->ctors || i >= t.data.custom.ctor_count) return nullptr;
+    uint32_t at = t.data.custom.first_ctor + i;
+    return at < g->ctor_count ? &g->ctors[at] : nullptr;
+}
 
 /// Returns the constructor of the Custom, Wrapper or Tagged type `t` whose id is `ctorId`, or null. A
 /// constructor's id is its heap tag, not always its index (Dict nodes are 0xFFFF).
@@ -72,13 +90,20 @@ inline uint32_t ctorFieldCount(const EcoCtorInfo* c) { return c->field_count & 0
 inline bool ctorIsBare(const EcoCtorInfo* c) { return (c->field_count & 0x80000000u) != 0; }
 
 /// Returns the name of `c`, or null.
-const char* ctorName(const EcoCtorInfo* c);
-
-/// Returns the type of field `i` of `c`, or `kNoType`.
-uint32_t ctorFieldType(const EcoCtorInfo* c, uint32_t i);
+inline const char* ctorName(const EcoCtorInfo* c) { return c ? string(c->name_index) : nullptr; }
 
 /// Returns the type of entry `fieldIndex` of the graph's `fields`, or `kNoType`.
-uint32_t fieldType(uint32_t fieldIndex);
+inline uint32_t fieldType(uint32_t fieldIndex) {
+    const EcoTypeGraph* g = graph();
+    if (!g || !g->fields || fieldIndex >= g->field_count) return kNoType;
+    return g->fields[fieldIndex].type_id;
+}
+
+/// Returns the type of field `i` of `c`, or `kNoType`.
+inline uint32_t ctorFieldType(const EcoCtorInfo* c, uint32_t i) {
+    if (!c || i >= ctorFieldCount(c)) return kNoType;
+    return fieldType(c->first_field + i);
+}
 
 /// Returns the name of entry `fieldIndex` of the graph's `fields`, or null.
 const char* fieldName(uint32_t fieldIndex);
@@ -89,16 +114,34 @@ const char* fieldName(uint32_t fieldIndex);
 // ---------------------------------------------------------------------------------------------------
 
 /// Returns the metadata of type `id`, or null.
-const EcoTypeMeta* meta(uint32_t id);
+inline const EcoTypeMeta* meta(uint32_t id) {
+    const EcoTypeGraph* g = graph();
+    if (!g || !g->meta || id >= g->meta_count) return nullptr;
+    return &g->meta[id];
+}
+
+namespace detail {
+// `builtinOf` for a type without metadata: elm/core's containers recognised by their constructor names.
+EcoBuiltin builtinByCtorNames(uint32_t id);
+}  // namespace detail
 
 /// Returns which builtin type `id` is.
-EcoBuiltin builtinOf(uint32_t id);
+inline EcoBuiltin builtinOf(uint32_t id) {
+    if (const EcoTypeMeta* m = meta(id)) return static_cast<EcoBuiltin>(m->builtin);
+    return detail::builtinByCtorNames(id);
+}
 
 /// Returns whether `id` is an opaque kernel type: its Elm declaration doesn't describe its values.
-bool isOpaque(uint32_t id);
+inline bool isOpaque(uint32_t id) {
+    const EcoTypeMeta* m = meta(id);
+    return m && (m->flags & kTypeOpaque) != 0;
+}
 
 /// Returns whether `id` is an opaque type whose values hold closures (Cmd, Task, Decoder, ...).
-bool isFunctionBearing(uint32_t id);
+inline bool isFunctionBearing(uint32_t id) {
+    const EcoTypeMeta* m = meta(id);
+    return m && (m->flags & kTypeFunctionBearing) != 0;
+}
 
 /// Appends the Elm text of the type `id` to `out` ("List (Maybe Int)", "{ a : Int }", "Cmd msg"), in
 /// parentheses when `nested` and it has arguments or arrows; deeper than 32 levels it gives "...".
@@ -169,7 +212,8 @@ struct View {
     uint32_t elemType = kNoType;        // List, Array
 };
 
-/// Classifies `s`. A `s.type` that isn't `valid` gives `Form::Var`.
+/// Classifies `s`. A `s.type` that isn't `valid` gives `Form::Var`. Every path fills one `View`, so it is built
+/// in the caller's object (no copy of the struct, which read back fields just written piecewise).
 View view(Slot s);
 
 /// Returns child `i` of a Tuple, Record or Ctor view; `i < v.count`.

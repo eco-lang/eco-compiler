@@ -131,8 +131,17 @@ public:
 
     // Returns the HPointer for the object at `obj`, which is the address as a word.
     //
-    // `obj` must be non-null, 8-byte aligned and inside the heap or `PermanentSpace`; each is asserted.
-    HPointer wrap(void* obj);
+    // `obj` must be non-null, 8-byte aligned and inside the heap, `PermanentSpace` or `SnapshotSpace`. Inline; a
+    // validate build checks each (`wrapCheck`) (plans/native-perf-gaps-from-jvm-study.md P7).
+    HPointer wrap(void* obj) {
+#if ECO_HEAP_VALIDATE
+        wrapCheck(obj);
+#endif
+        return toPointerRaw(obj);
+    }
+
+    // Asserts what `wrap` requires of `obj`.
+    void wrapCheck(void* obj);
 
     // ========== Lifecycle ==========
 

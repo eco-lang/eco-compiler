@@ -881,12 +881,11 @@ addDecoderExpr name expr ctx =
 {-| The declaration recorded for one kernel symbol: its ABI argument and
 result types, and whether it is a gc-leaf.
 
-`gcLeaf` is `True` only when some registration through
-`registerKernelInstance` found the kernel's row in `KernelFacts` and the row
-is `gcLeafEligible`; it is `False` for a kernel with no row and for one
-registered only through `registerKernelCall`. Some instance symbols carry an
-`_Int`, `_Float` or `_Char` suffix, so the row is looked up from the instance
-key, not the symbol name.
+`gcLeaf` is `True` only when some registration found the kernel's row in
+`KernelFacts` and the row is `gcLeafEligible`; it is `False` for a kernel with
+no row. `registerKernelInstance` looks the row up from the instance key;
+`registerKernelCall` from the symbol, through `KernelFacts.lookupSymbol`, which
+drops an `_Int`, `_Float` or `_Char` suffix.
 
 -}
 type alias KernelDeclInfo =
@@ -898,7 +897,9 @@ type alias KernelDeclInfo =
 
 
 {-| Returns the context with kernel symbol `name` recorded as a declaration
-whose ABI is the call site's own MLIR types, and with `gcLeaf` false.
+whose ABI is the call site's own MLIR types. It is a gc-leaf when the symbol's
+`KernelFacts` row (`KernelFacts.lookupSymbol`, which drops an ABI suffix) is
+`gcLeafEligible`, as for `registerKernelInstance`.
 
 Crashes the compile if `name` is already recorded with different argument or
 result types.
@@ -910,7 +911,10 @@ registerKernelCall ctx name callSiteArgTypes callSiteReturnType =
         { symbolName = name
         , abiArgTypes = callSiteArgTypes
         , abiResultType = callSiteReturnType
-        , gcLeaf = False
+        , gcLeaf =
+            KernelFacts.lookupSymbol name
+                |> Maybe.map KernelFacts.gcLeafEligible
+                |> Maybe.withDefault False
         }
 
 

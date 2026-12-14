@@ -975,7 +975,8 @@ dedupe ecoConfig ( cseGraph, carry ) =
 
 
 {-| Returns the graph after CAF hoisting (`Compiler.MonoOpt.CafHoist`) when
-`cafMemo.hoist.enabled` is on, recording the statistics in the result.
+`cafMemo.hoist.enabled` is on, or after its data-only mode when only
+`cafMemo.hoist.constData` is, recording the statistics in the result.
 -}
 hoist : Config.EcoConfig -> ( Mono.MonoGraph, GlobalOptResult ) -> ( Mono.MonoGraph, GlobalOptResult )
 hoist ecoConfig ( optimizedGraph, carry ) =
@@ -984,10 +985,11 @@ hoist ecoConfig ( optimizedGraph, carry ) =
             ecoConfig.cafMemo.hoist
 
         ( hoistedGraph, hoistStats ) =
-            if hoistCfg.enabled then
+            if hoistCfg.enabled || hoistCfg.constData then
                 CafHoist.run
                     { minNodes = hoistCfg.minNodes
                     , maxHoists = hoistCfg.maxHoists
+                    , dataOnly = not hoistCfg.enabled
                     }
                     optimizedGraph
 

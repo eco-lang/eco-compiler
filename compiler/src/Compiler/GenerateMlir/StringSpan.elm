@@ -161,6 +161,40 @@ sub tinyLimit ctx resultVar start end s =
             in
             ( out, E.op "eco.span.finish" [ ( out, Types.ecoValue ), ( oc1, ct ) ] [] [] ei )
 
+        -- One unit of a UTF-8 form (an ASCII byte): the runtime's shared one-unit String when it has one
+        -- (eco.string.ascii_unit, plans/native-perf-gaps-from-jvm-study.md P8.2), else the inline copy.
+        oneOrCopy oe =
+            let
+                ( oneUnit, oa ) =
+                    E.constI64 1 oe
+
+                ( isOne, ob ) =
+                    E.cmpI 0 n oneUnit oa
+
+                shared se =
+                    let
+                        sct =
+                            cursorType "u8"
+
+                        ( sc0, sa ) =
+                            cursorOver s sct se
+
+                        ( sc1, sb ) =
+                            E.op1 "eco.span.advance" [ ( sc0, sct ), ( st, I64 ) ] sct [] sa
+
+                        ( su, sc ) =
+                            E.fresh sb
+
+                        ( sc2, sd ) =
+                            E.fresh sc
+
+                        sf =
+                            E.op "eco.span.read" [ ( s, Types.ecoValue ), ( sc1, sct ) ] [ ( su, I64 ), ( sc2, sct ) ] [] sd
+                    in
+                    sharedOr su inlineCopy sf
+            in
+            E.ifThenElse isOne Types.ecoValue shared inlineCopy ob
+
         -- A UTF-8 form is never a rope.
         generalU8 e =
             let
@@ -178,7 +212,7 @@ sub tinyLimit ctx resultVar start end s =
             in
             E.ifThenElse small
                 Types.ecoValue
-                (E.ifThenElse copyInline Types.ecoValue inlineCopy (runtimeSub "eco.span.extract" (cursorType "u8")))
+                (E.ifThenElse copyInline Types.ecoValue oneOrCopy (runtimeSub "eco.span.extract" (cursorType "u8")))
                 restView
                 ed
 
@@ -778,14 +812,53 @@ cons ctx resultVar c s =
                     E.op "eco.span.finish" [ ( out, Types.ecoValue ), ( oc1, ct ) ] [] [] ek
             in
             ( out, el )
+
+        -- An ASCII Char consed onto the empty String (String.fromChar): the runtime's shared one-unit String
+        -- when it has one (P8.2), else `build`.
+        buildOrShared be =
+            let
+                ( noUnits, ba ) =
+                    E.constI64 0 be
+
+                ( alone, bb ) =
+                    E.cmpI 0 n noUnits ba
+
+                shared se =
+                    let
+                        ( c64u, sa ) =
+                            E.op1 "arith.extui" [ ( c, Types.ecoChar ) ] I64 [] se
+                    in
+                    sharedOr c64u build sa
+            in
+            E.ifThenElse alone Types.ecoValue shared build bb
     in
     E.ifThenElseTo resultVar
         inline
         Types.ecoValue
-        build
+        buildOrShared
         (kernelCall "Elm_Kernel_String_cons" [ ( c, Types.ecoChar ), ( s, Types.ecoValue ) ] Types.ecoValue)
         e10
         |> E.done
+
+
+{-| The runtime's shared one-unit String of the ASCII code `u` (an i64 below 128, `eco.string.ascii_unit`,
+plans/native-perf-gaps-from-jvm-study.md P8.2), or what `orElse` builds when the runtime keeps none (the op
+gives the Empty constant then).
+-}
+sharedOr : String -> (Emit -> ( String, Emit )) -> Emit -> ( String, Emit )
+sharedOr u orElse e0 =
+    let
+        ( w, ea ) =
+            E.op1 "eco.string.ascii_unit" [ ( u, I64 ) ] Types.ecoValue [] e0
+
+        ( missing, eb ) =
+            E.op1 "eco.is_word"
+                [ ( w, Types.ecoValue ) ]
+                I1
+                [ ( "constant", IntAttr Nothing 2 ), ( "index", IntAttr Nothing 0 ) ]
+                ea
+    in
+    E.ifThenElse missing Types.ecoValue orElse (\e -> ( w, e )) eb
 
 
 {-| `a ++ b` on two Strings. When both are UTF-8 forms (`eco.string.shape` 1, so

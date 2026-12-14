@@ -13,11 +13,13 @@
 namespace Elm {
 namespace tg {
 
+namespace detail {
+std::atomic<const EcoTypeGraph*> g_graph{nullptr};
+}  // namespace detail
+
 namespace {
 
-// The registered graph, shared by every thread. Set at startup on the eco thread, and read by host threads too
-// (a host building a value before or while the program runs, plans/native-port-values.md), hence atomic.
-std::atomic<const EcoTypeGraph*> g_graph{nullptr};
+using detail::g_graph;
 // Bumped by every setGraph, so a cache keyed by type id can tell two graphs apart (tests swap fixtures).
 std::atomic<uint32_t> g_graphGeneration{0};
 
@@ -80,33 +82,32 @@ uint32_t arrayElemTypeOf(uint32_t arrayType) {
     return ctorFieldType(js, 0);
 }
 
-// Classifies a value of a Custom-kind type `t` (id `type`), whose builtin kind is `b`.
-View viewCustom(const Slot& s, const EcoTypeInfo& t, EcoBuiltin b) {
-    View v;
-    v.slot = s;
+// Classifies into `v`, whose `slot` is `s` and whose other fields are unset, a value of a Custom-kind type `t`
+// (id `s.type`), whose builtin kind is `b`.
+void viewCustom(View& v, const Slot& s, const EcoTypeInfo& t, EcoBuiltin b) {
     switch (b) {
     case EcoBuiltin::Dict:
         v.form = Form::Dict;
         v.container = s.bits;
         setDictTypes(v, s.type);
-        return v;
+        return;
     case EcoBuiltin::Set: {
         // Set_elm_builtin dict: a Custom of one boxed field holding the Dict.
         const Custom* c = customOf(s.bits);
         const EcoCtorInfo* ci = c ? findCtor(t, c->ctor) : nullptr;
-        if (!ci || ctorFieldCount(ci) != 1 || c->header.size != 1 || customSlotKind(c, 0) != 0) return v;
+        if (!ci || ctorFieldCount(ci) != 1 || c->header.size != 1 || customSlotKind(c, 0) != 0) return;
         v.form = Form::Set;
         v.container = static_cast<uint64_t>(c->values[0].i);
         setDictTypes(v, ctorFieldType(ci, 0));
-        return v;
+        return;
     }
     case EcoBuiltin::Array: {
         const Custom* c = customOf(s.bits);
-        if (!c || c->header.size != 4) return v;
+        if (!c || c->header.size != 4) return;
         v.form = Form::Array;
         v.container = s.bits;
         v.elemType = arrayElemTypeOf(s.type);
-        return v;
+        return;
     }
     default:
         break;
@@ -123,25 +124,23 @@ View viewCustom(const Slot& s, const EcoTypeInfo& t, EcoBuiltin b) {
                 if (c && ctorFieldCount(c) == 0) found = c;
             }
         }
-        if (!found) return v;
+        if (!found) return;
         v.form = Form::Ctor;
         v.ctorName = ctorName(found);
-        return v;
+        return;
     }
     const Custom* c = customOf(s.bits);
     const EcoCtorInfo* ci = c ? findCtor(t, c->ctor) : nullptr;
-    if (!ci || ctorFieldCount(ci) != c->header.size) return v;
+    if (!ci || ctorFieldCount(ci) != c->header.size) return;
     v.form = Form::Ctor;
     v.ctorName = ctorName(ci);
     v.obj = c;
     v.ctor = ci;
     v.count = c->header.size;
-    return v;
+    return;
 }
 
 }  // namespace
-
-const EcoTypeGraph* graph() { return g_graph.load(std::memory_order_acquire); }
 
 uint32_t graphGeneration() { return g_graphGeneration.load(std::memory_order_acquire); }
 
@@ -149,19 +148,6 @@ void setGraph(const EcoTypeGraph* g) {
     if (g_graph.load(std::memory_order_relaxed) == g) return;
     g_graph.store(g, std::memory_order_release);
     g_graphGeneration.fetch_add(1, std::memory_order_acq_rel);
-}
-
-const char* string(uint32_t idx) {
-    const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
-    if (!g || !g->strings || idx >= g->string_count) return nullptr;
-    return g->strings[idx];
-}
-
-const EcoCtorInfo* ctorAt(const EcoTypeInfo& t, uint32_t i) {
-    const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
-    if (!g || !g->ctors || i >= t.data.custom.ctor_count) return nullptr;
-    uint32_t at = t.data.custom.first_ctor + i;
-    return at < g->ctor_count ? &g->ctors[at] : nullptr;
 }
 
 const EcoCtorInfo* findCtor(const EcoTypeInfo& t, uint32_t ctorId) {
@@ -172,18 +158,6 @@ const EcoCtorInfo* findCtor(const EcoTypeInfo& t, uint32_t ctorId) {
     return nullptr;
 }
 
-const char* ctorName(const EcoCtorInfo* c) { return c ? string(c->name_index) : nullptr; }
-
-uint32_t ctorFieldType(const EcoCtorInfo* c, uint32_t i) {
-    if (!c || i >= ctorFieldCount(c)) return kNoType;
-    return fieldType(c->first_field + i);
-}
-
-uint32_t fieldType(uint32_t fieldIndex) {
-    const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
-    if (!g || !g->fields || fieldIndex >= g->field_count) return kNoType;
-    return g->fields[fieldIndex].type_id;
-}
 
 const char* fieldName(uint32_t fieldIndex) {
     const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
@@ -191,14 +165,7 @@ const char* fieldName(uint32_t fieldIndex) {
     return string(g->fields[fieldIndex].name_index);
 }
 
-const EcoTypeMeta* meta(uint32_t id) {
-    const EcoTypeGraph* g = g_graph.load(std::memory_order_acquire);
-    if (!g || !g->meta || id >= g->meta_count) return nullptr;
-    return &g->meta[id];
-}
-
-EcoBuiltin builtinOf(uint32_t id) {
-    if (const EcoTypeMeta* m = meta(id)) return static_cast<EcoBuiltin>(m->builtin);
+EcoBuiltin detail::builtinByCtorNames(uint32_t id) {
     if (!valid(id)) return EcoBuiltin::None;
     const EcoTypeInfo& t = info(id);
     if (t.kind != EcoTypeKind::Custom && t.kind != EcoTypeKind::Wrapper) return EcoBuiltin::None;
@@ -207,16 +174,6 @@ EcoBuiltin builtinOf(uint32_t id) {
     if (hasCtorNamed(t, "Set_elm_builtin")) return EcoBuiltin::Set;
     if (hasCtorNamed(t, "Array_elm_builtin")) return EcoBuiltin::Array;
     return EcoBuiltin::None;
-}
-
-bool isOpaque(uint32_t id) {
-    const EcoTypeMeta* m = meta(id);
-    return m && (m->flags & kTypeOpaque) != 0;
-}
-
-bool isFunctionBearing(uint32_t id) {
-    const EcoTypeMeta* m = meta(id);
-    return m && (m->flags & kTypeFunctionBearing) != 0;
 }
 
 const char* typeName(uint32_t id) {
@@ -343,7 +300,8 @@ View view(Slot s) {
                     continue;
                 }
             }
-            return viewCustom(s, t, b);
+            viewCustom(v, s, t, b);
+            return v;
         }
         case EcoTypeKind::Wrapper: {
             // An erased wrapper (MONO_031): the value is the one constructor's field. elm/core's Set erased

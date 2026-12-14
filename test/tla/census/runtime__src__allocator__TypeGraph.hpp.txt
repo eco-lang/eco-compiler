@@ -1,0 +1,2 @@
+extern std::atomic<const EcoTypeGraph*> g_graph;
+inline const EcoTypeGraph* graph() { return detail::g_graph.load(std::memory_order_acquire); }

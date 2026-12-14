@@ -55,6 +55,7 @@
 
 #include "../EcoDialect.h"
 #include "../EcoOps.h"
+#include "../../allocator/Heap.hpp" // LIST_CHUNK_MIN_ELEMS
 #include "../Passes.h"
 
 #include <cstdio>
@@ -1074,7 +1075,9 @@ public:
 
     // Links the finished backings in `temp` (newest first; the newest holds `lastCount` elements, every other
     // its capacity) in front of `tail`, of length `tailLen`; `total` elements in all, of slot kind `kind`.
-    // Under four elements (one backing), cons cells instead.
+    // Under four elements (one backing), cons cells instead. A null `tailLen` is computed here, and only for a
+    // chunked result: counting walks the tail's cons cells, so `xs ++ ys` would cost the length of ys's cons
+    // prefix even when it builds cons cells (plans/native-perf-gaps-from-jvm-study.md P3.6).
     // With `consOut`, every result is cons cells, built from the newest backing's last element back (the
     // backings are then temporary).
     bool consOut = false;
@@ -1084,7 +1087,7 @@ public:
         return ifElse(bb, eq(bb, total, c64(bb, 0)), {V()},
             [&](OpBuilder &) -> SmallVector<Value> { return {tail}; },
             [&](OpBuilder &b2) -> SmallVector<Value> {
-                return {ifElse(b2, slt(b2, total, c64(b2, 4)), {V()},
+                return {ifElse(b2, slt(b2, total, c64(b2, Elm::LIST_CHUNK_MIN_ELEMS)), {V()},
                     [&](OpBuilder &b3) -> SmallVector<Value> {
                         Value bk = ListConsHeadOp::create(b3, loc, V(), temp);
                         auto f = scf::ForOp::create(b3, loc, c64(b3, 0), total, c64(b3, 1), ValueRange{tail},
@@ -1095,8 +1098,9 @@ public:
                         return {f.getResult(0)};
                     },
                     [&](OpBuilder &b3) -> SmallVector<Value> {
+                        Value tl = tailLen ? tailLen : lengthOf(b3, tail);
                         auto w = scf::WhileOp::create(b3, loc, TypeRange{V(), V(), i64(), i1()},
-                            ValueRange{temp, tail, tailLen, arith::ConstantOp::create(b3, loc, b3.getBoolAttr(true))},
+                            ValueRange{temp, tail, tl, arith::ConstantOp::create(b3, loc, b3.getBoolAttr(true))},
                             [&](OpBuilder &b4, Location, ValueRange a) {
                                 scf::ConditionOp::create(b4, loc, eq(b4, nodeKind(b4, a[0]), c32(b4, 1)), a);
                             },
@@ -1704,7 +1708,8 @@ public:
                     });
                 SpanFinishOp::create(bb, loc, bk, cur);
                 Pos after = Pos::of(f.getResults());
-                Value small = andI(bb, andI(bb, eq(bb, a[7], c64(bb, 0)), slt(bb, c, c64(bb, 4))), atNil(bb, after));
+                Value small = andI(bb, andI(bb, eq(bb, a[7], c64(bb, 0)), slt(bb, c, c64(bb, Elm::LIST_CHUNK_MIN_ELEMS))),
+                                   atNil(bb, after));
                 Value res = ifElse(bb, small, {V()},
                     [&](OpBuilder &b2) -> SmallVector<Value> {
                         auto g = scf::ForOp::create(b2, loc, c64(b2, 0), c, c64(b2, 1), ValueRange{a[6]},
@@ -1744,7 +1749,8 @@ public:
             [&](OpBuilder &b2) -> SmallVector<Value> {
                 return {ifElse(b2, eq(b2, nodeKind(b2, ys), c32(b2, 0)), {V()},
                     [&](OpBuilder &) -> SmallVector<Value> { return {xs}; },
-                    [&](OpBuilder &b3) -> SmallVector<Value> { return {copyOnto(b3, xs, kind, ys, lengthOf(b3, ys))}; })[0]};
+                    // ys's length only if the copy is chunked (`link`).
+                    [&](OpBuilder &b3) -> SmallVector<Value> { return {copyOnto(b3, xs, kind, ys, Value())}; })[0]};
             })[0];
     }
 

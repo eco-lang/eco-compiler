@@ -219,6 +219,29 @@ def Eco_StringUtf8EnabledOp : Eco_Op<"string.utf8_enabled", [Pure]> {
   let assemblyFormat = "attr-dict";
 }
 
+def Eco_StringAsciiUnitOp : Eco_Op<"string.ascii_unit", [Pure]> {
+  let summary = "The shared one-unit String of an ASCII code";
+  let description = [{
+    The UTF-8 leaf holding the one byte `unit` (below 128) that the runtime
+    keeps in PermanentSpace for every ASCII code (eco_g_ascii_unit_strings,
+    plans/native-perf-gaps-from-jvm-study.md P8.2), or the Empty constant
+    when it keeps none, in which case the caller builds the String itself.
+    Lowered to a call of the gc-leaf eco_ascii_unit_string, which EcoBackend
+    turns into a load of the table entry. Emitted only where UTF-8 Strings
+    are enabled.
+
+    Example:
+    ```mlir
+    %s = eco.string.ascii_unit %c
+    ```
+  }];
+
+  let arguments = (ins I64:$unit);
+  let results = (outs Eco_Value:$string);
+
+  let assemblyFormat = "$unit attr-dict";
+}
+
 def Eco_StringFlatOp : Eco_Op<"string.flat", [MemoryEffects<[MemRead, MemWrite]>]> {
   let summary = "A String that is not a rope";
   let description = [{

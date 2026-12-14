@@ -1126,7 +1126,7 @@ struct ListChainReverseWriter {
 // Returns the list of the boxed values in `rooted`, first to last. Each value is read from `rooted` after
 // the allocations before it, so it is current when stored.
 //
-// When `eco_g_list_chunks` is set, there are at least 4 values and `chunkChainFits` allows, the list is
+// When `eco_g_list_chunks` is set, there are at least LIST_CHUNK_MIN_ELEMS values and `chunkChainFits` allows, the list is
 // one chunk chain; otherwise it is cons cells. A GC point.
 inline HPointer listFromPointers(const RootedSlots& rooted ECO_G1_SITE_PARAM) {
     HPointer result = listNil();
@@ -1136,7 +1136,7 @@ inline HPointer listFromPointers(const RootedSlots& rooted ECO_G1_SITE_PARAM) {
     const u32 n = static_cast<u32>(rooted.size());
 
     // The values are read from the rooted buffer after the chain is allocated; the fill does not allocate.
-    if (eco_g_list_chunks && n >= 4 && chunkChainFits(n)) {
+    if (eco_g_list_chunks && n >= LIST_CHUNK_MIN_ELEMS && chunkChainFits(n)) {
         HPointer head = listChunkChain(n, 0, listNil());
         ListChainWriter w(head);
         for (u32 i = 0; i < n; ++i) {
@@ -1169,7 +1169,7 @@ inline HPointer listFromPointers(const std::vector<HPointer>& elements ECO_G1_SI
 // chain under the same conditions as `listFromPointers`, and cons cells otherwise. A GC point.
 inline HPointer listFromInts(const std::vector<i64>& elements) {
     // Int slots hold no pointers, so nothing needs rooting.
-    if (eco_g_list_chunks && elements.size() >= 4 &&
+    if (eco_g_list_chunks && elements.size() >= LIST_CHUNK_MIN_ELEMS &&
         chunkChainFits(static_cast<u32>(elements.size()))) {
         u32 n = static_cast<u32>(elements.size());
         HPointer head = listChunkChain(n, 1, listNil());
@@ -1231,7 +1231,7 @@ inline HPointer listFromUnboxables(
     const u32 n = static_cast<u32>(elems.size());
 
     // The values are read from `elems` after the chain is allocated; the fill does not allocate.
-    if (eco_g_list_chunks && n >= 4 && chunkChainFits(n) && elems.uniform()) {
+    if (eco_g_list_chunks && n >= LIST_CHUNK_MIN_ELEMS && chunkChainFits(n) && elems.uniform()) {
         u8 kind = elems.kind(0);
         HPointer head = listChunkChain(n, kind, result);
         ListChainWriter w(head);

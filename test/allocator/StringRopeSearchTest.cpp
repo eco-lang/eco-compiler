@@ -559,6 +559,61 @@ void test_search_long_ropes_flat_on_repeat() { G1SyntheticHeapScope g1Synthetic;
     }
 }
 
+// startsWith and endsWith on a long rope tested again go through its flat copy (plans/native-perf-gaps-from-jvm-study.md
+// P8.1 C2). The answers match the text with the cache empty (a rope's first test), filled (from its second
+// consecutive test on), after a minor GC, after four other ropes' copies evicted its copy, and in a heap reset
+// each round, so that no copy of the previous heap's rope at the same address answers.
+void test_affix_long_ropes_flat_on_repeat() { G1SyntheticHeapScope g1Synthetic;
+    Gen g(kSeed + 7);
+    for (int round = 0; round < 24; ++round) {
+        auto& alloc = initAllocator();
+        RootedPool pool;
+        const bool wide = round % 3 == 2;
+        auto longRope = [&](std::u16string& t) {
+            std::vector<unsigned> leaves;
+            while (t.size() < 4096 + g.below(4000)) {
+                std::u16string c = g.piece(60 + g.below(140), wide && g.chance(30));
+                t += c;
+                leaves.push_back(pool.put(buildLeaf(g, pool, c)));
+            }
+            return buildTree(g, pool, leaves);
+        };
+        std::u16string t;
+        const unsigned hay = longRope(t);
+        TEST_ASSERT(StringOps::isRope(rz(pool.slot[hay])));
+        auto where = [&](const char* op, int k) {
+            return std::string(op) + " (seed " + std::to_string(kSeed + 7) + ", round " + std::to_string(round) +
+                   ", case " + std::to_string(k) + ")";
+        };
+        for (int k = 0; k < 8; ++k) {
+            const size_t n = 1 + g.below(k % 2 ? 300 : 20);
+            std::u16string pre = t.substr(0, n), suf = t.substr(t.size() - n);
+            // Every fourth case tests a unit the text does not hold ('#'), at the far end of the affix.
+            if (k % 4 == 3) {
+                pre[n - 1] = u'#';
+                suf[0] = u'#';
+            }
+            const unsigned ps = pool.put(buildNeedle(g, pool, pre));
+            const unsigned ss = pool.put(buildNeedle(g, pool, suf));
+            const bool wantPre = k % 4 != 3, wantSuf = k % 4 != 3;
+            if (StringOps::startsWith(rz(pool.slot[ps]), rz(pool.slot[hay])) != wantPre) TEST_FAIL(where("startsWith", k));
+            if (StringOps::endsWith(rz(pool.slot[ss]), rz(pool.slot[hay])) != wantSuf) TEST_FAIL(where("endsWith", k));
+            // Two consecutive tests of the rope in each case: the second one made or found its copy.
+            if (eco_string_flat_cached(hpBits(pool.slot[hay])) == 0) TEST_FAIL(where("cached", k));
+            if (k == 2) alloc.minorGC();
+            if (k == 5) {
+                for (int e = 0; e < 4; ++e) {
+                    std::u16string other;
+                    const unsigned o = longRope(other);
+                    (void)pool.put(eco_string_flat(HPtr::fromBits(hpBits(pool.slot[o]))).toHPointer());
+                }
+                if (eco_string_flat_cached(hpBits(pool.slot[hay])) != 0) TEST_FAIL(where("evicted", k));
+            }
+        }
+        TEST_ASSERT(StringOps::toStdU16String(rz(pool.slot[hay])) == t);
+    }
+}
+
 // eco_string_flat keys a rope's flat copy by the rope's word after the copy is made. The copy's allocation
 // may collect and move a young rope; keyed by the word it was called with, the entry would never be hit
 // again, and the cache's root scanner would evacuate a word that no longer names the rope at the next
@@ -624,6 +679,8 @@ void registerStringRopeSearchTests(Testing::TestSuite& suite) {
                                 test_flat_cache_alternation));
     suite.add(Testing::TestCase("indexes, split and contains on a long rope searched again go through its flat copy, as the text",
                                 test_search_long_ropes_flat_on_repeat));
+    suite.add(Testing::TestCase("startsWith and endsWith on a long rope tested again go through its flat copy, as the text",
+                                test_affix_long_ropes_flat_on_repeat));
     suite.add(Testing::TestCase("eco_string_flat keys a flat copy by the rope's word after the copy's allocation moved it",
                                 test_flat_cache_rope_moved_by_copy));
 }

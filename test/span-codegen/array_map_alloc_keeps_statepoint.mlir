@@ -2,13 +2,14 @@
 //
 // plans/eco-span-03 P3.6/P3.7: a template whose callback allocates (a String per
 // element) keeps the callback's statepoint in the loop, and resolves the arrays
-// again after it: expandReresolveMarkers turns the re-resolve into a forwarding
-// check, since a GC may have run.
+// again after it, since a GC may have run: expandReresolveMarkers turns the
+// re-resolve into the relocated array value itself (no forwarding check since
+// plans/native-perf-gaps-from-jvm-study.md P6.3; RS4GC relocates the base).
 
 // CHECK-LABEL: define {{.*}} @map_alloc(
 // CHECK: gc.statepoint{{.*}}@eco_array_builder_alloc
 // CHECK: gc.statepoint{{.*}}@bang
-// CHECK: eco.isfwd
+// CHECK-NOT: eco.isfwd
 // CHECK: call void @eco_array_builder_finish
 
 module {

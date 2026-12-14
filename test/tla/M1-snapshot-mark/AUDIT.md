@@ -964,3 +964,14 @@ not race with any lookup, HEAP_098), and no marker, sweeper, helper or gang read
 stack slots, in the same t0 pause, as before (`root[r]`, `RootSlots`). No atomic step, lock, shared location of a
 modelled protocol or memory order of the collector is added, removed or reordered. **Verdict: no model change
 needed.**
+
+## 2026-12-14: the type graph accessors become inline (plans/native-perf-gaps-from-jvm-study.md P9.2) — census TypeGraph.cpp `014bd8331f1a`; new census pin TypeGraph.hpp `bfd6a8f4d353`
+
+Change: `tg::graph()`, `string`, `ctorAt`, `ctorName`, `fieldType`, `ctorFieldType`, `meta`, `builtinOf` (its
+metadata path), `isOpaque` and `isFunctionBearing` move from TypeGraph.cpp into TypeGraph.hpp as inline functions,
+so a kernel walking typed values (Json.Auto, Dynamic) calls none of them. `g_graph` moves from TypeGraph.cpp's
+anonymous namespace to `tg::detail` (declared `extern` in the header) so the inline `graph()` can read it. The
+census lines that left TypeGraph.cpp are those functions' `g_graph.load(std::memory_order_acquire)`; the header's
+are the one acquire load in `graph()`, which the others now call. The same atomic, the same acquire loads at the
+same points of the same readers; `setGraph`'s release store and `g_graphGeneration` are unchanged. The graph is
+still static program data that no collector reads. **Verdict: no model change needed.**

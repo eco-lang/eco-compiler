@@ -688,9 +688,25 @@ static llvm::orc::SymbolMap buildRuntimeSymbolMap(
             llvm::orc::ExecutorSymbolDef(
                 llvm::orc::ExecutorAddr::fromPtr(&eco_string_builder_alloc),
                 llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_g_utf8_strings_enabled")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_g_utf8_strings_enabled),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_g_ascii_unit_strings")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_g_ascii_unit_strings[0]),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_ascii_unit_string")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_ascii_unit_string),
+                llvm::JITSymbolFlags::Exported);
         symbolMap[interner("eco_string_scratch_mark")] =
             llvm::orc::ExecutorSymbolDef(
                 llvm::orc::ExecutorAddr::fromPtr(&eco_string_scratch_mark),
+                llvm::JITSymbolFlags::Exported);
+        symbolMap[interner("eco_string_scratch_state")] =
+            llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(&eco_string_scratch_state),
                 llvm::JITSymbolFlags::Exported);
         symbolMap[interner("eco_string_scratch_push_cp")] =
             llvm::orc::ExecutorSymbolDef(

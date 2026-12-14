@@ -7,6 +7,8 @@
 #include "../../runtime/src/allocator/HeapHelpers.hpp"
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "TestHelpers.hpp"
+#include "../../runtime/src/allocator/PermanentSpace.hpp"
+#include "../../runtime/src/allocator/ValueHash.hpp"
 #include <rapidcheck.h>
 #include <string>
 #include <algorithm>
@@ -642,6 +644,70 @@ static void test_rope_chain_of_appends_survives_gc() { G1SyntheticHeapScope g1Sy
     });
 }
 
+// The stored height of `obj`: 0 for a String that is not a rope.
+static u32 ropeHeightOf(void* obj) {
+    if (alloc::getTag(obj) != Tag_StringRope) return 0;
+    return static_cast<u32>(static_cast<ElmStringRope*>(obj)->header.unboxed);
+}
+
+// concat and join above string_flatten_limit build a rope over their parts. Its height must stay
+// logarithmic in the number of parts whatever their sizes: equal parts used to build a left-deep
+// chain (plans/native-perf-gaps-from-jvm-study.md P1).
+static void test_concat_join_build_balanced_ropes() { G1SyntheticHeapScope g1Synthetic;
+    auto& alloc = initAllocator();
+    const size_t limit = alloc.getConfig().string_flatten_limit;
+    const char* shapeNames[] = {"equal", "increasing", "decreasing", "join (separator and items)"};
+    for (size_t n : {size_t{64}, size_t{1000}}) {
+        for (int shape = 0; shape < 4; ++shape) {
+            // About twice the flatten limit in all, so the result is a rope.
+            const size_t base = 2 * limit / n + 1;
+            std::vector<size_t> lens(n);
+            for (size_t i = 0; i < n; ++i) {
+                switch (shape) {
+                    case 1: lens[i] = base / 2 + i * base / n + 1; break;
+                    case 2: lens[i] = base / 2 + (n - 1 - i) * base / n + 1; break;
+                    default: lens[i] = base; break;
+                }
+            }
+            std::vector<HPointer> parts;
+            parts.reserve(n);
+            Elm::StackRootRangeGuard partsGuard(parts.data(), n, ~0ULL);
+            std::string expected;
+            for (size_t i = 0; i < n; ++i) {
+                std::string text = makeAsciiPattern(lens[i]);
+                text[0] = static_cast<char>('a' + i % 26);
+                if (shape == 3 && i > 0) expected += ", ";
+                expected += text;
+                parts.push_back(makeString(text));
+            }
+            HPointer list = alloc::listFromPointers(parts);
+            alloc.getRootSet().addRoot(&list);
+            HPointer result;
+            size_t partCount = n;
+            if (shape == 3) {
+                HPointer sep = makeString(", ");
+                alloc.getRootSet().addRoot(&sep);
+                result = StringOps::join(alloc.resolve(sep), list);
+                alloc.getRootSet().removeRoot(&sep);
+                partCount = 2 * n - 1;
+            } else {
+                result = StringOps::concat(list);
+            }
+            alloc.getRootSet().removeRoot(&list);
+            void* obj = alloc.resolve(result);
+            const std::string what = std::string(shapeNames[shape]) + ", " + std::to_string(n) + " parts";
+            auto check = [&](bool ok, const std::string& msg) { if (!ok) TEST_FAIL(msg); };
+            check(alloc::getTag(obj) == Tag_StringRope, what + ": not a rope");
+            u32 bound = 1;
+            while ((size_t{1} << (bound - 1)) < partCount) ++bound;   // ceil(log2 partCount) + 1
+            check(ropeHeightOf(obj) <= bound,
+                            what + ": height " + std::to_string(ropeHeightOf(obj)) + " > " + std::to_string(bound));
+            check(StringOps::leafCountOf(obj) == partCount, what + ": leaf count");
+            check(getString(result) == expected, what + ": content");
+        }
+    }
+}
+
 // The leaf count of `obj`: 1 for a non-rope String.
 static u32 leafCountOf(void* obj) {
     if (alloc::getTag(obj) != Tag_StringRope) return 1;
@@ -712,6 +778,33 @@ static void test_prepend_merges_short_pieces() { G1SyntheticHeapScope g1Syntheti
     Testing::rcCheck("prepending short pieces to a rope merges them into leaves", []() {
         growByShortPieces(true);
     });
+}
+
+// One ASCII byte gives the shared one-unit String (P8.2): a PermanentSpace UTF-8 leaf with its slot filled, the same
+// word for fromChar and for a one-unit slice, and after a heap reset.
+static void test_one_unit_ascii_shared() { G1SyntheticHeapScope g1Synthetic;
+    auto& alloc = initAllocator();
+    if (!alloc.getConfig().utf8_strings_enabled) return;
+    HPointer a1 = StringOps::fromChar('a');
+    void* o = Allocator::resolveFast(a1);
+    TEST_ASSERT(Elm::PermanentSpace::instance().contains(o));
+    TEST_ASSERT(alloc::getTag(o) == Tag_StringUtf8Leaf);
+    TEST_ASSERT(getString(a1) == "a");
+    const u32* slot = Elm::stringHashSlot(o);
+    TEST_ASSERT(slot != nullptr && *slot != 0 && *slot == Elm::stringRawUncached(o));
+    // A one-unit slice of a long UTF-8 leaf.
+    std::string text(200, 'q');
+    text[57] = 'a';
+    HPointer leaf = StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(text.data()), 200);
+    HPointer one = StringOps::slice(Allocator::resolveFast(leaf), 57, 58);
+    TEST_ASSERT(hpBits(one) == hpBits(a1));
+    // A non-ASCII Char is not shared.
+    HPointer e = StringOps::fromChar(0xE9);
+    TEST_ASSERT(!Elm::PermanentSpace::instance().contains(Allocator::resolveFast(e)));
+    // After a heap reset, the same word.
+    initAllocator();
+    TEST_ASSERT(hpBits(StringOps::fromChar('a')) == hpBits(a1));
+    TEST_ASSERT(getString(StringOps::fromChar('z')) == "z");
 }
 
 static void test_split_spanning_parts() { G1SyntheticHeapScope g1Synthetic;
@@ -928,6 +1021,8 @@ void registerStringOpsTests(Testing::TestSuite& suite) {
                                 test_rope_charAt_matches_concatenation));
     suite.add(Testing::TestCase("StringOps::equal on rope vs flat with same content",
                                 test_rope_equal_flat_with_same_content));
+    suite.add(Testing::TestCase("StringOps::concat/join build balanced ropes for any part sizes",
+                                test_concat_join_build_balanced_ropes));
     suite.add(Testing::TestCase("StringOps::toStdU16String on a rope round-trips",
                                 test_rope_toStdU16String_round_trip));
     suite.add(Testing::TestCase("StringOps: rope from many appends survives GC",
@@ -944,6 +1039,8 @@ void registerStringOpsTests(Testing::TestSuite& suite) {
                                 test_append_merges_short_pieces));
     suite.add(Testing::TestCase("StringOps::append merges prepended short pieces",
                                 test_prepend_merges_short_pieces));
+    suite.add(Testing::TestCase("StringOps: one ASCII byte gives the shared one-unit String, across a reset",
+                                test_one_unit_ascii_shared));
     suite.add(Testing::TestCase("StringOps::slice across rope boundary",
                                 test_rope_slice_yields_correct_substring));
 

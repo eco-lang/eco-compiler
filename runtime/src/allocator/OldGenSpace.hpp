@@ -1829,6 +1829,10 @@ private:
     // baseline on the live bytes.
     void computeFragmentationStats();
     // Starts a compaction: selects the blocks to evacuate. Does nothing if one is in progress.
+    //
+    // Test-only, and it must stay so: compiled code reads objects with no forwarding check (HEAP_030, since
+    // plans/native-perf-gaps-from-jvm-study.md P6.3), so a compaction must never run while compiled code can. It
+    // is private, and OldGenSpaceTestAccess is its only caller.
     void scheduleCompaction();
     // Returns the blocks to evacuate, moving at most `max_live_to_move` live bytes.
     std::vector<BlockId> selectEvacuationSet(size_t max_live_to_move);
