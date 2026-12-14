@@ -29,6 +29,7 @@ on:
       - 'runtime/**'
       - 'elm-kernel-cpp/**'
       - 'eco-kernel-cpp/**'
+      - 'system-kernel-cpp/**'
       - 'test/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
