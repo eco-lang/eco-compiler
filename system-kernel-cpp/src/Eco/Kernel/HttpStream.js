@@ -339,7 +339,13 @@ function _HttpStream_tunnel(p, u, ca)
 			var options = { socket: socket, host: host, ALPNProtocols: ['http/1.1'] };
 			if (!require('net').isIP(host)) options.servername = host;
 			if (ca) options.ca = ca;
-			settle(null, require('tls').connect(options));
+			// Hand the socket over only once the handshake is done: node >= 22.24.0 fails a
+			// request with 'socket hang up' when its socket already has data waiting to be read
+			// (_http_client.js onSocketNT, Agent.hasPendingRead), and a fresh TLS socket over a
+			// tunnel can have the server's handshake bytes waiting.
+			var tlsSocket = require('tls').connect(options);
+			tlsSocket.once('secureConnect', function() { settle(null, tlsSocket); });
+			tlsSocket.once('error', function(e) { settle(e); });
 		});
 		connectReq.on('response', function(res)
 		{
