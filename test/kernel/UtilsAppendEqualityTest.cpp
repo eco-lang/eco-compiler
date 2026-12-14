@@ -218,9 +218,11 @@ static void test_sd17_eco_list_append_forms() {
 
 static HPtr emptyConst() { return HPtr::fromHPointer(alloc::emptyString()); }
 
-// A zero-length heap String in two forms. Built by shrinking a one-unit
-// object's header.size to 0; both stay >= 16 B (HEAP_071 is about the
-// allocation size, which these keep).
+// A zero-length heap String in two forms. Built by shrinking a fresh object's
+// header.size to 0; both stay >= 16 B (HEAP_071 is about the allocation size,
+// which these keep). The UTF-8 leaf starts with two bytes: one ASCII byte gives
+// the shared one-unit String (plans/native-perf-gaps-from-jvm-study.md P8.2),
+// and shrinking that would empty "a" for every later test in the process.
 static HPtr zeroLengthSlice() {
     std::u16string s = u"éq";
     HPointer base = alloc::allocString(reinterpret_cast<const u16*>(s.data()), s.size());
@@ -230,8 +232,8 @@ static HPtr zeroLengthSlice() {
 }
 
 static HPtr zeroLengthUtf8Leaf() {
-    const u8 a[] = {'a'};
-    HPointer leaf = StringOps::makeUtf8LeafFromBytes(a, 1);
+    const u8 ab[] = {'a', 'b'};
+    HPointer leaf = StringOps::makeUtf8LeafFromBytes(ab, 2);
     static_cast<Header*>(Allocator::instance().resolve(leaf))->size = 0;
     return HPtr::fromHPointer(leaf);
 }

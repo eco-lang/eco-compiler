@@ -14,8 +14,8 @@ The results check the case mappings themselves, on ASCII, Latin-1, Greek and an 
 -- CHECK: lower: "héllo σασ 𐐨"
 -- CHECK: chars: ['É','Σ','a']
 -- CHECK-MODE: optimized
--- CHECK-MLIR: {eco.gc_leaf{{.*}}sym_name = "Elm_Kernel_Char_toUpper"
--- CHECK-MLIR: {eco.gc_leaf{{.*}}sym_name = "Elm_Kernel_Char_toLower"
+-- CHECK-MLIR: func.func private @Elm_Kernel_Char_toUpper(%arg0: i32) -> i32 attributes {eco.gc_leaf,
+-- CHECK-MLIR: func.func private @Elm_Kernel_Char_toLower(%arg0: i32) -> i32 attributes {eco.gc_leaf,
 
 
 main : Program () () ()
