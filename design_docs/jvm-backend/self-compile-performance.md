@@ -373,7 +373,7 @@ at a time.
 |---|---|
 | `fresh.sh` | `fresh_project` equivalent; `registry.dat` touched |
 | `run.sh` | `env -i` + `/usr/bin/time -v` + `tsample.py`, a per-thread `/proc` CPU sampler (summed by `group.py`) |
-| `jrun.sh` | the J2 java line: `-Xmx14g -Xss16m --enable-native-access=ALL-UNNAMED -XX:-DontCompileHugeMethods -cp eco-compiler.jar eco.program.Main make --optimize --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp --local-package eco/system=/work/system-kernel-cpp --config=test/jvm/eco-jvm-profile.json --output=… src/Terminal/Main.elm`; the jar is a copy of `build/compiler/build-jvm/bin/eco-compiler.jar` (md5 11dbb36b…) |
+| `jrun.sh` | the J2 java line (`--enable-native-access=ALL-UNNAMED` was dropped on 2026-12-15, plans/jvm-pure-java-kernels.md): `-Xmx14g -Xss16m -XX:-DontCompileHugeMethods -cp eco-compiler.jar eco.program.Main make --optimize --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp --local-package eco/system=/work/system-kernel-cpp --config=test/jvm/eco-jvm-profile.json --output=… src/Terminal/Main.elm`; the jar is a copy of `build/compiler/build-jvm/bin/eco-compiler.jar` (md5 11dbb36b…) |
 
 Runs:
 

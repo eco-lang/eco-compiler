@@ -111,7 +111,7 @@ compiler_cp() {
 java_cmd() {
     # shellcheck disable=SC2206
     local extra=($JVM_EXTRA)
-    echo "$JAVA" "-Xmx$JVM_HEAP" -Xss16m --enable-native-access=ALL-UNNAMED -XX:-DontCompileHugeMethods \
+    echo "$JAVA" "-Xmx$JVM_HEAP" -Xss16m -XX:-DontCompileHugeMethods \
         "${extra[@]}" -cp "$(compiler_cp "$JAR1")" eco.program.Main
 }
 

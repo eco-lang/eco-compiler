@@ -100,7 +100,11 @@ public final class SpawnSpec {
         return out;
     }
 
-    /** The argv and the file to execute ({@code spawnChild}, Spawn.cpp:483-503): {@code {file, searchPath?, argv...}}. */
+    /**
+     * The argv on POSIX ({@code spawnChild}, Spawn.cpp:483-503): the program and its arguments, or the shell
+     * file, {@code -c} and the line. A file name without a slash is looked up on the parent's PATH, by the
+     * JDK as by {@code posix_spawnp}; the default shell is the absolute {@code /bin/sh}, so it is not.
+     */
     List<String> argv() {
         List<String> argv = new ArrayList<>();
         if (shellKind == SHELL_NONE) {
@@ -111,23 +115,40 @@ public final class SpawnSpec {
             for (String a : args) {
                 line.append(' ').append(a);
             }
-            argv.add(shellFile());
+            argv.add(shellKind == SHELL_CUSTOM && !customShell.isEmpty() ? customShell : "/bin/sh");
             argv.add("-c");
             argv.add(line.toString());
         }
         return argv;
     }
 
-    /** The file executed: the program, the custom shell, or {@code /bin/sh}. */
-    String shellFile() {
+    /**
+     * The argv on Windows ({@code spawnChild}, Spawn.cpp:205-232): the program and its arguments, or the
+     * custom shell or {@code %ComSpec%} (else {@code cmd.exe}) with {@code /d /s /c} and the line inside one
+     * pair of quotes, nothing escaped. JVM difference: the JDK quotes the other arguments by its own rules,
+     * not Spawn.cpp's {@code appendQuoted}; an argument already in quotes it leaves as it is.
+     */
+    List<String> argvWindows() {
+        List<String> argv = new ArrayList<>();
         if (shellKind == SHELL_NONE) {
-            return program;
+            argv.add(program);
+            argv.addAll(args);
+            return argv;
         }
-        return shellKind == SHELL_CUSTOM && !customShell.isEmpty() ? customShell : "/bin/sh";
-    }
-
-    /** Whether the file is looked up on PATH ({@code posix_spawnp}): all but the default shell. */
-    boolean searchPath() {
-        return shellKind == SHELL_NONE || (shellKind == SHELL_CUSTOM && !customShell.isEmpty());
+        StringBuilder line = new StringBuilder(program);
+        for (String a : args) {
+            line.append(' ').append(a);
+        }
+        String shell = customShell;
+        if (shellKind != SHELL_CUSTOM || shell.isEmpty()) {
+            String comspec = System.getenv("ComSpec");
+            shell = comspec != null && !comspec.isEmpty() ? comspec : "cmd.exe";
+        }
+        argv.add(shell);
+        argv.add("/d");
+        argv.add("/s");
+        argv.add("/c");
+        argv.add("\"" + line + "\"");
+        return argv;
     }
 }

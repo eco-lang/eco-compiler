@@ -8,7 +8,7 @@
 //   node test/scripts/run-jvm-e2e.js --self-test [selection]
 //
 // Selection (test/jvm/manifest.tsv, written by `test/jvm/jvm_corpus.py manifest`):
-//   --tier T[,T]       e2e (the 22 suites the native `test` binary registers, 1,919 tests),
+//   --tier T[,T]       e2e (the 22 suites the native `test` binary registers, 1,921 tests),
 //                      stress (stress-elm, 115), out (suites no native runner runs), all (e2e+stress)
 //   --suite S[,S]      these suites (with no --tier: their e2e and stress rows)
 //   --gate G1|G2[,..]  phase 1's gates (subsets of tier e2e); the default when neither --tier nor
@@ -51,9 +51,6 @@
 //                      for A/B. By default the table is the runtime jar's META-INF/eco/kernel-twins.tsv,
 //                      else <build>/jvm/kernel-twins.tsv, else none; its sha256 is part of each jar's
 //                      lowering stamp, so a changed table lowers again
-//   --no-native-access do not pass --enable-native-access=ALL-UNNAMED (passed by default to every
-//                      program, stress tier included, so eco.kernel.io.Posix's FFM calls are allowed;
-//                      without it the kernels use their ProcessBuilder fallback)
 //   --no-hosts         do not put the Java port hosts (jvm/test/hosts) on the classpath
 //   --manifest FILE    test list (default <repo>/test/jvm/manifest.tsv)
 //   --build-dir, --repo-root, --verbose
@@ -98,7 +95,7 @@
 //   lower    eco-jvmc <Test>.mlir -> <build>/test-jvm/jars/<suite>/<Test>.jar (written under a
 //            temporary name, renamed); skipped when the jar is newer than the .mlir and was made
 //            by the same eco-jvmc (real path and mtime, in <Test>.jar.jvmc). Per-test lock.
-//   run      java -Xverify:all --enable-native-access=ALL-UNNAMED -XX:+UseSerialGC [--java-opt...] -cp [prepend:]<runtime jar>[:hosts]:<Test>.jar
+//   run      java -Xverify:all -XX:+UseSerialGC [--java-opt...] -cp [prepend:]<runtime jar>[:hosts]:<Test>.jar
 //            eco.program.Main, in a fresh work directory (cwd), its own process group (killed
 //            whole on timeout and after exit), stdin /dev/null (or the -- STDIN: text), stdout and
 //            stderr on one file descriptor (run.log, in write order; the runtime log, Debug.log,
@@ -191,7 +188,6 @@ function parseArgs(argv) {
         boxStacks: 0,
         javaOpts: [],
         stringsCheck: null,
-        nativeAccess: true,
         cpPrepend: [],
         hosts: true,
         stress: { n: 10, m: 50, seed: 1, timeout: 0, verbose: 0 },
@@ -252,7 +248,6 @@ function parseArgs(argv) {
                 opts.stringsCheck = m === 'throw' ? 'true' : m;
                 break;
             }
-            case '--no-native-access': opts.nativeAccess = false; break;
             case '--no-kernel-twins': opts.kernelTwins = false; break;
             case '--box-stacks': opts.boxStacks = parseInt(val(), 10); break;
             case '--no-hosts': opts.hosts = false; break;
@@ -855,7 +850,7 @@ async function runTest(opts, t, results, ctx) {
         const scFile = opts.stringsCheck ? path.join(logDir, 'strings-check.log') : null;
         if (scFile) rmQuiet(scFile);
         const scOpts = scFile ? ['-Deco.strings.check=' + opts.stringsCheck, '-Deco.strings.check.file=' + scFile] : [];
-        const javaArgv = [opts.java, ...agent, '-Xverify:all', ...nativeAccessOpts(opts), ...gcOpts(opts), ...ctx.hostOpts, ...opts.javaOpts, ...scOpts, ...flagOpts, '-cp', cp, 'eco.program.Main'];
+        const javaArgv = [opts.java, ...agent, '-Xverify:all', ...gcOpts(opts), ...ctx.hostOpts, ...opts.javaOpts, ...scOpts, ...flagOpts, '-cp', cp, 'eco.program.Main'];
         const argv = t.d.fsize === null ? javaArgv : [findPrlimit(), '--fsize=' + t.d.fsize + ':' + t.d.fsize, ...javaArgv];
         const workDir = path.join(opts.runDir, 'work', t.suite, t.name);
         rmQuiet(workDir);
@@ -1004,12 +999,6 @@ async function hostClasses(opts) {
     if (!opts.hosts) return null;
     const H = require('./jvm-e2e/hosts');
     return H.prepare(opts, { run, writeAtomic, rmQuiet, mtimeMs, isExecutable });
-}
-
-// JVM programs run with native access granted (the FFM calls of eco.kernel.io.Posix); --no-native-access
-// leaves it off, to test the kernels' documented ProcessBuilder fallback.
-function nativeAccessOpts(opts) {
-    return opts.nativeAccess ? ['--enable-native-access=ALL-UNNAMED'] : [];
 }
 
 // The collector every program runs with (docs/jvm-backend.md, "Run-time settings"): the serial one, which
@@ -1219,7 +1208,7 @@ function onSignal(sig) {
 }
 
 // Exported whether or not this is the main module (the self-test requires it back).
-module.exports = { nativeAccessOpts, gcOpts, parseArgs, readManifest, selectTests, compileKey, staleness, corpusPaths, run, suiteTable, stressFlagsJson,
+module.exports = { gcOpts, parseArgs, readManifest, selectTests, compileKey, staleness, corpusPaths, run, suiteTable, stressFlagsJson,
                    LOCAL_PACKAGES };
 
 if (require.main === module) {

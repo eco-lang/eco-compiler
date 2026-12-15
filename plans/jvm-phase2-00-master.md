@@ -99,6 +99,10 @@ on them (T-BOOT).
 **E7. Libraries.** Plain Java 27 and the JDK only. The FFM API may call libc where POSIX
 behaviour is pinned by a test and has no JDK equivalent (`setsid`, signals, peer credentials,
 termios). No JNI, no third-party jars, no `sun.*` internals.
+*Amended 2026-12-15 (plans/jvm-pure-java-kernels.md, P1):* plain Java and the JDK only, with no
+native calls at all: no FFM, no JNI, no restricted methods (`test/scripts/check-jvm-no-ffm.sh`).
+What only libc could do is a documented difference (E8); the one internal API left is
+`sun.misc.Signal`, by reflection (JVM_IO_003).
 
 **E8. What cannot be faithful is written down.** A behaviour the JVM cannot reproduce (GC
 reports, stack depth, raw fds) gets a documented JVM value and an invariant row; a test that

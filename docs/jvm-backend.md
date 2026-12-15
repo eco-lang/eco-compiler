@@ -71,7 +71,7 @@ with `-DECO_JDK_HOME=<dir>` (or set `ECO_JDK_HOME`; the dev Docker image does).
 | `jvm-dialect-tool` | Builds the `jvm` dialect's test driver (parse, verify, print, stackify, emit) |
 | `jvm-dialect-test` | Runs the `jvm` dialect fixtures in `test/jvm/dialect/` (round trips, verifier, emitter, `jvm-stackify`, `jvm-peephole`, the conversion's SSA form) |
 | `jvm-e2e` | Runs phase 1's E2E gate G1 (see below) |
-| `jvm-e2e-full` | Runs E2E tier `e2e`, 1,919 tests (see below) |
+| `jvm-e2e-full` | Runs E2E tier `e2e`, 1,921 tests (see below) |
 | `jvm-e2e-stress` | Runs E2E tier `stress`, 115 tests at reduced size |
 | `jvm-e2e-compile` | Compiles tiers `e2e` and `stress` only, what is stale |
 | `jvm-e2e-forbid` | Runs tiers `e2e` and `stress` with the box census in forbid mode (see "Counting boxes") |
@@ -100,9 +100,9 @@ java -XX:+UseSerialGC -jar app.jar
 On success it prints the usual report, `Main ───> app.jar`, then
 `Run it with: java -jar app.jar   (Java 27 or later)`. The jar holds the
 program's classes and the whole Java runtime (`eco-runtime.jar`'s entries are
-copied in), its manifest names `eco.program.Main` as `Main-Class` and carries
-`Enable-Native-Access: ALL-UNNAMED`, so the kernels that call libc through the
-FFM API (`eco.kernel.io.Posix`) may do so under `java -jar` without a warning.
+copied in), and its manifest names `eco.program.Main` as `Main-Class`. It needs
+no `--enable-native-access` grant: the kernels are plain Java and make no
+native calls, so the jar runs on any Java 27 JVM.
 The same program gives the same jar bytes.
 
 - **Configuration.** A jar build is compiled under the JVM profile, which the
@@ -180,7 +180,7 @@ The program prints `squares: [1,4,9]` and exits with status 0.
 
 | Option | Meaning |
 |---|---|
-| `-o <file.jar>` | The jar to write (its manifest has the program's main class as `Main-Class` and `Enable-Native-Access: ALL-UNNAMED`) |
+| `-o <file.jar>` | The jar to write (its manifest has the program's main class as `Main-Class`) |
 | `--classes-dir <dir>` | Also write the classes under this directory |
 | `--main-class <name>` | The main class (default `eco.program.Main`) |
 | `--class-path <cp>` | A `Class-Path` attribute for the jar's manifest, so that `java -jar` finds the runtime jar |
@@ -377,8 +377,7 @@ hundreds of MiB under a stream of short-lived values: reading 2 GiB from
 `/dev/zero` in 64 KiB `Bytes` with 1 MiB live grows the resident set by about
 870 MiB under G1 and by under 10 MiB under the serial collector. A jar cannot
 choose its collector, so this is a launch option: `java -XX:+UseSerialGC -jar
-app.jar` is the recommended way to run a jar from `eco make` (its manifest
-already grants native access). A program with a large live heap, such as the
+app.jar` is the recommended way to run a jar from `eco make`. A program with a large live heap, such as the
 compiler itself on the JVM, may do better with the JDK's default collector or
 `-XX:+UseParallelGC`. `run-jvm-e2e.js` passes `-XX:+UseSerialGC` to every
 program unless a `--java-opt` picks another collector; it runs with `-cp`,
@@ -399,7 +398,7 @@ puts every test in a tier by its suite:
 
 | Tier | Tests | What |
 |---|---|---|
-| `e2e` | 1,919 (1,689 that run a program, 230 `COMPILE-ERROR`) | the 22 suites the native `test` binary registers |
+| `e2e` | 1,921 (1,691 that run a program, 230 `COMPILE-ERROR`) | the 22 suites the native `test` binary registers |
 | `stress` | 115 | `stress-elm`, at reduced size (`-n 10 -m 50`, seed 1) |
 | `out` | 136 | `elm-bugs`, `elm-bug-fixes` and the `conformance` scripts, which no native runner runs either |
 
@@ -410,7 +409,7 @@ cmake --build build --target jvm-e2e           # phase 1's gate G1 only (961 tes
 cmake --build build --target jvm-e2e-compile   # compile tiers e2e and stress only (what is stale, resumable)
 ```
 
-On 2026-12-13, tier `e2e` passed 1,913 tests and skipped 6 (see "Skipped
+On 2026-12-15, tier `e2e` passed 1,912 tests and skipped 9 (see "Skipped
 tests" below), with none failing and all 33 `-- BOXES:` tests within
 their bound (see "Counting boxes"). Tier `stress` passed all 115. Both ran
 with `--strings-check`, and no program used a `java.lang.String` as an Elm
@@ -420,10 +419,9 @@ first, so the first run is long and later runs recompile only what changed.
 
 For each test the runner compiles the program under the profile in a shadow
 tree (`build/test-jvm/`, with its own `ECO_HOME`), lowers it with `eco-jvmc`,
-runs it with `java -Xverify:all --enable-native-access=ALL-UNNAMED
--XX:+UseSerialGC`, and matches the output and exit status. `-Xverify:all` makes
-the JVM verify every class, the native-access grant lets the FFM kernels call
-libc without a warning in the output, and the serial collector keeps the heap
+runs it with `java -Xverify:all -XX:+UseSerialGC`, and matches the output and
+exit status. `-Xverify:all` makes the JVM verify every class, and the serial
+collector keeps the heap
 close to the live data (see "Running one program by hand"). The runner starts
 an HTTP, HTTPS and proxy test server in process and exports
 `ECO_TEST_HTTP_URL`, `ECO_TEST_HTTPS_URL`, `ECO_TEST_PROXY_URL` and
@@ -642,9 +640,14 @@ the file-system and process kernels.
   and a native `eco`; the jar itself is not installed by the packaging yet
   (`lib/eco-runtime/jvm/eco-runtime.jar` is where a bundle must put it).
 - Built and tested on Linux x86-64. The JDK is also pinned for Linux aarch64,
-  macOS arm64 and Windows x64, but the backend is not tested there; the
-  libc calls (`eco.kernel.io.Posix`, the terminal) are used only on Linux, and
-  the `jvm-e2e*` targets do not exist on Windows.
+  macOS arm64 and Windows x64, but the backend is not tested there, and
+  the `jvm-e2e*` targets do not exist on Windows. The kernels make no native
+  calls, so a jar runs on any of them; what reads Linux's `/proc`
+  (`isatty`, `GC.report`'s RSS, the environment's order) falls back to the
+  JDK there, and the rest degrades without crashing: no terminal size or
+  raw mode without `stty`, no signal listeners the JVM refuses (WINCH and
+  HUP on Windows), `stat` and file modes fail with an error on Windows
+  (no `unix` attribute view), and Unix peer credentials come back empty.
 - A program may still box an Int, Float or Char where the JVM has no typed
   form (the four causes in "Counting boxes"); natively it never does. A
   layout over 125 slots stays boxed. Each test starts a fresh JVM, and no
@@ -668,7 +671,7 @@ the file-system and process kernels.
 A test that pins behaviour the JVM backend cannot have carries a
 `-- SKIP-JVM: <reason>` line. The reason is mandatory, only the JVM runner
 reads the line (the native, JavaScript and stock-Elm runners ignore it), and
-the runner reports the test as SKIP with class `skip-jvm`. Five tests have one:
+the runner reports the test as SKIP with class `skip-jvm`. Eight tests have one:
 
 | Test | Reason |
 |---|---|
@@ -677,6 +680,9 @@ the runner reports the test as SKIP with class `skip-jvm`. Five tests have one:
 | `test/eco-divergence/PortDirectBuildNoCfiTest` | the native stack walk past a frame without unwind information (HEAP_096) |
 | `test/eco-system/HashIdentityTest` | its `values` line pins hashes of the native default representation (tagged unions, nullable `Maybe`), which the JVM profile turns off |
 | `test/eco-system/HashIdentityGenericTest` | the same |
+| `test/eco-system/ProcessKillExitedRunTest` | the JDK drains and closes a child's pipes when it exits within milliseconds, so the run completes before the kill |
+| `test/eco-system/ProcessRunEnvReplaceOrderTest` | the child's environment is in the JDK's order |
+| `test/eco-system/ProcessRunSignalledTest` | the JDK reports a death by signal n as exit 128+n |
 
 The runner also skips `elm-compile-errors/PortProblemCharPayloadTest`, a
 `-- JS-ONLY:` test, as the native runners do.
@@ -694,9 +700,13 @@ program is most likely to notice:
   naming `-Deco.stack.mb`, and an internal error exits 3 with a Java stack
   trace.
 - **Process:** `applicationPath` and `argv` name the program's jar, not
-  `/proc/self/exe`. errno texts are always glibc's. Without native access a
-  child process gets no new session and a death by signal n is reported as
-  exit 128+n. Process ids printed as `<process:N>` may be numbered differently.
+  `/proc/self/exe`. errno texts are always glibc's. A child process is
+  started with the JDK's `ProcessBuilder`: a detached child gets no new
+  session, a signal the JVM inherited as ignored stays ignored in the child,
+  a death by signal n is reported as exit 128+n, the child's environment is
+  in the JDK's order, and a child that exits within milliseconds has its
+  output cut at its exit (a background grandchild's later output is lost).
+  Terminal size and raw mode go through the `stty` program. Process ids printed as `<process:N>` may be numbered differently.
 - **Files:** `fstat`, `fchmod`, `fchown` and `futimes` act on the path the
   handle was opened with. File watching polls once a second instead of using
   inotify. Reads over about 2 GiB fail early (the JVM's array limit).

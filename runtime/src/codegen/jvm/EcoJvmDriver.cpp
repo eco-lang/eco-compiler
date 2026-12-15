@@ -432,7 +432,6 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
     if (!job.class_path.empty()) {
         jar.setClassPath(job.class_path);
     }
-    jar.setManifestAttribute("Enable-Native-Access", "ALL-UNNAMED");
     for (auto &[name, bytes] : classes) {
         if (Status s = jar.addClass(name, bytes); !s) {
             return fail(s.error().message);

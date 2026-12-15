@@ -1,141 +1,97 @@
 package eco.kernel.io.proc;
 
 import eco.kernel.io.Errno;
-import eco.kernel.io.Posix;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.IntConsumer;
+import java.util.Locale;
+import java.util.Map;
+import java.util.function.LongConsumer;
 
 /**
  * A started child process and the parent's ends of its pipes (runtime/src/platform/Spawn.hpp
- * {@code SpawnedChild}), made by {@link #spawn}, which ports {@code spawnChild} (Spawn.cpp:477-678):
- * never {@code fork} (SYS_007).
+ * {@code SpawnedChild}), made by {@link #spawn}, which ports {@code spawnChild} (Spawn.cpp:201-370 on
+ * Windows, 477-678 on POSIX): never {@code fork} (SYS_007).
  *
- * <p>Two ways to start a child. With {@link Posix} available (Linux, native access granted) it is the
- * native one exactly: {@code posix_spawn}/{@code posix_spawnp} with the descriptors duplicated into place,
- * {@code addchdir_np} for the working directory, SIGPIPE/SIGINT/SIGTERM/SIGWINCH at their default
- * disposition, an empty signal mask, {@code POSIX_SPAWN_SETSID} for a new session; the exit is waited for
- * with {@code waitid(WNOWAIT)} on a platform thread and reaped on the eco thread (WaitService.cpp), so the
- * raw wait status, and with it a death by signal, is the native one. Otherwise it is {@link ProcessBuilder}
- * (E8, documented fallback): no new session for a Detached child, and the JDK reports a death by signal
- * {@code n} as exit status {@code 128+n} (see {@link #startWait}); everything else is the same.
+ * <p>The child is started with {@link ProcessBuilder}, the only way the JDK offers (E7: plain Java and the
+ * JDK, no native calls, JVM_IO_003). What it cannot do the same way is written down here and in the
+ * documented-differences table of design_docs/theory/backend/jvm-backend.md (E8, JVM_E8_001):
+ * <ul>
+ * <li>JVM difference: no new session. A Detached child ({@code newSession}) stays in the parent's session
+ *     and process group ({@code POSIX_SPAWN_SETSID}, Spawn.cpp:655-662, has no JDK equivalent), so a
+ *     terminal's Ctrl-C also reaches it.</li>
+ * <li>JVM difference: signal dispositions. Native resets SIGPIPE, SIGINT, SIGTERM and SIGWINCH to their
+ *     default and empties the mask (Spawn.cpp:637-652). The JDK's launcher also empties the mask, and exec
+ *     resets a caught signal, but a signal the JVM itself inherited as ignored (as under {@code nohup})
+ *     stays ignored in the child. SIGPIPE is not affected: the JVM catches it.</li>
+ * <li>JVM difference: the wait status. The JDK reports a death by signal {@code n} as exit value
+ *     {@code 128+n} (see {@link #startWait}), which reads as an exit with that status.</li>
+ * <li>JVM difference: the environment's order. The JDK builds the child's environment from a hash map, so
+ *     its order is the JDK's, not {@code environ}'s with the new pairs appended ({@code buildEnv},
+ *     Spawn.cpp:428-452); the names and values are the same.</li>
+ * </ul>
  */
 public final class Child {
     /** How the child's descriptors 0-2 are connected (Spawn.hpp {@code StdioMode}). */
     public enum Stdio { INHERIT, PIPES, NULL, RUN_PIPES }
 
+    /** The two signals the kernels send ({@link #signal}), by their POSIX numbers. */
+    public static final int SIGKILL = 9, SIGTERM = 15;
+
+    /** Whether this is Windows, where {@code spawnChild} takes its Win32 branch. */
+    static final boolean WINDOWS = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
+    /** The null device: what {@code open("/dev/null")} opens natively ({@code NUL} on Windows). */
+    private static final File NULL_FILE = new File(WINDOWS ? "NUL" : "/dev/null");
+
+    /** The null device as a file to redirect from ({@code /dev/null}; {@code NUL} on Windows). */
+    public static File nullDevice() {
+        return NULL_FILE;
+    }
+
     /** 0, or the errno of a start that failed (no child then exists). */
     public int err;
     public long pid = -1;
-    /** Posix: the parent's pipe ends, -1 when not a pipe. */
-    int inFd = -1, outFd = -1, errFd = -1;
-    /** ProcessBuilder fallback: the JDK process. */
-    Process process;
-    /** Set once the child's status was reaped (Posix): no signal may be sent after it. */
-    volatile boolean reaped;
-
-    /** Whether this child was started through {@link Posix}. */
-    public boolean posix() {
-        return process == null;
-    }
+    /** The JDK process; null when the start failed. */
+    private Process process;
 
     /**
-     * Starts {@code spec} with its stdio connected as {@code mode}, in a new session when
-     * {@code newSession}. On failure {@link #err} is set and nothing is left open. Eco thread.
+     * Starts {@code spec} with its stdio connected as {@code mode}. {@code newSession} (a Detached child)
+     * cannot be honoured: see the class comment. On failure {@link #err} is set and nothing is left open.
+     * Eco thread.
      */
     public static Child spawn(SpawnSpec spec, Stdio mode, boolean newSession) {
-        return Posix.available() ? spawnPosix(spec, mode, newSession) : spawnJdk(spec, mode);
-    }
-
-    private static Child spawnPosix(SpawnSpec spec, Stdio mode, boolean newSession) {
         Child c = new Child();
-        int[] in = {-1, -1}, out = {-1, -1}, er = {-1, -1};
-        int devNull = -1;
-        List<Integer> toClose = new ArrayList<>();
-        try {
-            if (mode == Stdio.PIPES) {
-                in = Posix.pipe();
-            }
-            if (mode == Stdio.PIPES || mode == Stdio.RUN_PIPES) {
-                out = Posix.pipe();
-                er = Posix.pipe();
-            }
-            if (mode == Stdio.NULL || mode == Stdio.RUN_PIPES) {
-                devNull = Posix.open("/dev/null", Posix.O_RDWR | Posix.O_CLOEXEC);
-                if (devNull < 0) {
-                    c.err = -devNull;
-                    devNull = -1;
-                    return c;
-                }
-            }
-        } catch (IOException e) {
-            c.err = Errno.errnoOf(e);
-            closeAll(in, out, er, devNull);
-            return c;
-        }
-        int[] stdio = switch (mode) {
-            case INHERIT -> new int[] {-1, -1, -1};
-            case PIPES -> new int[] {in[0], out[1], er[1]};
-            case NULL -> new int[] {devNull, devNull, devNull};
-            case RUN_PIPES -> new int[] {devNull, out[1], er[1]};
-        };
-        List<String> argv = spec.argv();
-        List<String> envp = spec.buildEnv(Posix.environ());
-        long r = Posix.spawn(spec.shellFile(), spec.searchPath(), argv, envp, stdio,
-                spec.inheritCwd ? null : spec.cwd, newSession);
-        if (r < 0) {
-            c.err = (int) -r;
-            closeAll(in, out, er, devNull);
-            return c;
-        }
-        // The child's ends belong to the child now.
-        toClose.add(in[0]);
-        toClose.add(out[1]);
-        toClose.add(er[1]);
-        toClose.add(devNull);
-        for (int fd : toClose) {
-            Posix.close(fd);
-        }
-        c.pid = r;
-        c.inFd = in[1];
-        c.outFd = out[0];
-        c.errFd = er[0];
-        return c;
-    }
-
-    private static void closeAll(int[] in, int[] out, int[] er, int devNull) {
-        for (int fd : new int[] {in[0], in[1], out[0], out[1], er[0], er[1], devNull}) {
-            Posix.close(fd);
-        }
-    }
-
-    private static Child spawnJdk(SpawnSpec spec, Stdio mode) {
-        Child c = new Child();
-        ProcessBuilder pb = new ProcessBuilder(spec.argv());
+        ProcessBuilder pb = new ProcessBuilder(WINDOWS ? spec.argvWindows() : spec.argv());
         if (!spec.inheritCwd) {
             pb.directory(new File(spec.cwd));
         }
         if (spec.envMode != SpawnSpec.ENV_INHERIT) {
-            java.util.Map<String, String> env = pb.environment();
-            if (spec.envMode == SpawnSpec.ENV_REPLACE) {
-                env.clear();
-            }
-            for (String[] kv : spec.env) {
-                env.put(kv[0], kv[1]);
+            List<String> kvs = spec.buildEnv(parentEnv());
+            Map<String, String> env = pb.environment();
+            env.clear();
+            for (String kv : kvs) {
+                // A C string ends at its first NUL (Spawn.cpp cstrs), and the child's getenv reads the name
+                // of a "K=V" entry up to its first '='.
+                int nul = kv.indexOf('\0');
+                String s = nul < 0 ? kv : kv.substring(0, nul);
+                int eq = s.indexOf('=');
+                try {
+                    env.put(eq < 0 ? s : s.substring(0, eq), eq < 0 ? "" : s.substring(eq + 1));
+                } catch (IllegalArgumentException e) {
+                    // JVM difference (Windows): a name the JDK refuses there is left out.
+                }
             }
         }
-        File devNull = new File("/dev/null");
         switch (mode) {
             case INHERIT -> pb.inheritIO();
             case PIPES -> { }
-            case NULL -> pb.redirectInput(devNull).redirectOutput(devNull).redirectError(devNull);
-            case RUN_PIPES -> pb.redirectInput(devNull);
+            case NULL -> pb.redirectInput(ProcessBuilder.Redirect.from(NULL_FILE))
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD);
+            case RUN_PIPES -> pb.redirectInput(ProcessBuilder.Redirect.from(NULL_FILE));
         }
         try {
             c.process = pb.start();
@@ -144,6 +100,16 @@ public final class Child {
             c.err = jdkErrno(e);
         }
         return c;
+    }
+
+    /**
+     * The process environment as {@code K=V} strings, the parent list {@code buildEnv} starts from. Its order
+     * does not matter, since the JDK reorders the child's environment anyway (class comment).
+     */
+    private static List<String> parentEnv() {
+        List<String> out = new ArrayList<>();
+        System.getenv().forEach((k, v) -> out.add(k + "=" + v));
+        return out;
     }
 
     /** The errno of a failed {@code ProcessBuilder.start}: its "error=N" detail, else by text. */
@@ -160,128 +126,87 @@ public final class Child {
         return Errno.errnoOf(e, Errno.ENOENT);
     }
 
-    /** The child's stdout as a Java stream (External/run): owns the descriptor; null when not a pipe. */
-    public InputStream stdout() throws IOException {
-        return posix() ? reopenIn(outFd) : process.getInputStream();
-    }
-
-    /** The child's stderr as a Java stream; null when not a pipe. */
-    public InputStream stderr() throws IOException {
-        return posix() ? reopenIn(errFd) : process.getErrorStream();
-    }
-
-    /** The child's stdin as a Java stream; null when not a pipe. */
-    public OutputStream stdin() throws IOException {
-        if (!posix()) {
-            return process.getOutputStream();
-        }
-        if (inFd < 0) {
-            return null;
-        }
-        OutputStream s = new FileOutputStream("/proc/self/fd/" + inFd);
-        Posix.close(inFd);
-        inFd = -1;
-        return s;
-    }
-
     /**
-     * A Java stream over pipe end {@code fd}: {@code /proc/self/fd/<fd>} opened anew (a second open
-     * description of the same pipe), after which {@code fd} is closed; the stream then owns the pipe.
-     * Opening a FIFO for reading does not block while a writer exists, and the child holds the writer.
+     * The child's stdout (an empty stream when it is not a pipe). JVM difference (jvm-backend.md, "Child
+     * pipes after its exit"): the JDK drains and closes the child's pipes at its exit unless a read is in
+     * progress, so output written later by a grandchild may be lost; the same holds for stderr and stdin.
      */
-    private InputStream reopenIn(int fd) throws IOException {
-        if (fd < 0) {
-            return null;
-        }
-        InputStream s = new FileInputStream("/proc/self/fd/" + fd);
-        Posix.close(fd);
-        if (fd == outFd) {
-            outFd = -1;
-        } else if (fd == errFd) {
-            errFd = -1;
-        }
-        return s;
+    public InputStream stdout() {
+        return process.getInputStream();
+    }
+
+    /** The child's stderr (an empty stream when it is not a pipe). */
+    public InputStream stderr() {
+        return process.getErrorStream();
+    }
+
+    /** The child's stdin (a stream that discards when it is not a pipe). */
+    public OutputStream stdin() {
+        return process.getOutputStream();
     }
 
     /** Closes every pipe end still held here (an abandoned start). */
     public void closePipes() {
-        if (posix()) {
-            Posix.close(inFd);
-            Posix.close(outFd);
-            Posix.close(errFd);
-            inFd = outFd = errFd = -1;
-        } else if (process != null) {
-            try {
-                process.getOutputStream().close();
-                process.getInputStream().close();
-                process.getErrorStream().close();
-            } catch (IOException ignored) {
-                // closing
-            }
+        if (process == null) {
+            return;
         }
-    }
-
-    /** Sends {@code sig} (SIGTERM or SIGKILL) to the child alone, unless it was already reaped. */
-    public void signal(int sig) {
-        if (posix()) {
-            if (pid > 0 && !reaped) {
-                Posix.kill(pid, sig);
-            }
-        } else if (process != null) {
-            if (sig == Posix.SIGKILL) {
-                process.destroyForcibly();
-            } else {
-                process.destroy();
-            }
+        try {
+            process.getOutputStream().close();
+            process.getInputStream().close();
+            process.getErrorStream().close();
+        } catch (IOException ignored) {
+            // closing
         }
     }
 
     /**
-     * Starts waiting for the child's end on a daemon thread; {@code onEnded} gets, on that thread, the raw
-     * wait status (POSIX encoding) or {@code Integer.MIN_VALUE} for a failed wait. Posix: the status is read
-     * with {@code waitid(WNOWAIT)} and the child is reaped by {@link #reap} on the eco thread. Fallback: the
-     * JDK's exit value {@code v} becomes "exited with v"; the JDK gives {@code 128+n} for a death by signal
-     * {@code n}, so such a death reads as an exit with that status.
+     * Sends {@code sig} ({@link #SIGTERM} or {@link #SIGKILL}) to the child alone, as {@code kill} does
+     * (Spawn.cpp killChild): {@link ProcessHandle#destroy} sends SIGTERM and
+     * {@link ProcessHandle#destroyForcibly} SIGKILL on POSIX; both are {@code TerminateProcess} on Windows.
+     * Through the handle, not {@link Process#destroy}, which also closes the parent's pipe ends: natively
+     * the output the child writes after the signal is still read. Nothing is sent once the JDK has seen the
+     * exit ({@code isAlive}), and the handle checks the process's start time, so no signal reaches a reused
+     * pid (WaitService's rule: no signal after the reap).
      */
-    public void startWait(IntConsumer onEnded) {
+    public void signal(int sig) {
+        if (process == null || !process.isAlive()) {
+            return;
+        }
+        ProcessHandle h = process.toHandle();
+        if (sig == SIGKILL) {
+            h.destroyForcibly();
+        } else {
+            h.destroy();
+        }
+    }
+
+    /**
+     * Starts waiting for the child's end on a daemon platform thread of its own (WaitService::submit,
+     * WaitService.cpp:47-100); {@code onEnded} gets, on that thread, the JDK's exit value: the exit status on
+     * POSIX, or {@code 128+n} for a death by signal {@code n} (JVM difference, class comment); the unsigned
+     * exit code on Windows (WaitService.cpp:26-28). The JDK reaps the child itself, so the eco thread has
+     * no reap to do. {@code waitFor}, not {@code onExit()}: the JDK wakes {@code waitFor} before it drains
+     * the child's output pipes, which a grandchild may still hold open.
+     */
+    public void startWait(LongConsumer onEnded) {
         Thread t = new Thread(() -> {
-            if (posix()) {
-                int e = Posix.waitidNoWait(pid);
-                onEnded.accept(e == 0 ? 0 : Integer.MIN_VALUE);
-            } else {
-                int v;
-                for (;;) {
-                    try {
-                        v = process.waitFor();
-                        break;
-                    } catch (InterruptedException ie) {
-                        // keep waiting: the wait is the child's, not the thread's
-                    }
+            int v;
+            for (;;) {
+                try {
+                    v = process.waitFor();
+                    break;
+                } catch (InterruptedException ie) {
+                    // keep waiting: the wait is the child's, not the thread's
                 }
-                onEnded.accept(Posix.exitStatus(v));
             }
+            onEnded.accept(WINDOWS ? Integer.toUnsignedLong(v) : v);
         }, "eco-child-wait");
         t.setDaemon(true);
         t.start();
     }
 
-    /**
-     * Posix: reaps the child after {@link #startWait} reported its end ({@code tryPopReady},
-     * WaitService.cpp:103-128); returns the raw status, or {@code Integer.MIN_VALUE} when it was reaped
-     * elsewhere. Eco thread.
-     */
-    public int reap() {
-        long[] r = Posix.waitpid(pid, false);
-        reaped = true;
-        return r[0] == pid ? (int) r[1] : Integer.MIN_VALUE;
-    }
-
-    /** Kills (SIGKILL) and reaps an abandoned child ({@code abandonJob}). */
+    /** Kills (SIGKILL) an abandoned child ({@code abandonJob}); the JDK reaps it. */
     public void abandon() {
-        signal(Posix.SIGKILL);
-        if (posix() && !reaped) {
-            Posix.waitpid(pid, true);
-            reaped = true;
-        }
+        signal(SIGKILL);
     }
 }

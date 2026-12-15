@@ -16,6 +16,7 @@ The JS backend had the same bug (`prompt: False` after about 6 s) and is fixed w
 -}
 
 -- LINUX-ONLY: uses sh and a background job holding the run's pipes
+-- SKIP-JVM: the JDK drains and closes a child's pipes when it exits within milliseconds, so the run completes before the kill (design_docs/theory/backend/jvm-backend.md, "Child pipes after its exit")
 -- CHECK: prompt: True
 -- CHECK-NOT: run completed
 -- EXIT: 0

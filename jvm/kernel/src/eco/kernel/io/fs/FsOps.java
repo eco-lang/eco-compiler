@@ -1,7 +1,6 @@
 package eco.kernel.io.fs;
 
 import eco.kernel.io.Errno;
-import eco.kernel.io.Posix;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
@@ -51,8 +50,8 @@ import java.util.concurrent.TimeUnit;
  * <p>JVM differences (E8), each documented at its operation: the handle operations {@code fstat},
  * {@code fchmod}, {@code fchown} and {@code futimes} act on the path the handle was opened with (Java
  * channels expose no descriptor), so after a rename or unlink of that path they act on whatever the path
- * names then; {@code st_blksize}/{@code st_blocks} come from {@code statx} when {@link Posix} is available
- * and are otherwise estimated (4096, size rounded up to 4096 in 512-byte units); the birth time is the
+ * names then; {@code st_blksize}/{@code st_blocks} are estimated (4096, size rounded up to 4096 in
+ * 512-byte units), since the JDK gives neither; the birth time is the
  * JDK's {@code creationTime}, which is the {@code statx} birth time where the file system records one.
  */
 public final class FsOps {
@@ -121,15 +120,10 @@ public final class FsOps {
         Map<String, Object> a = Files.readAttributes(path(p), "unix:*", follow(follow));
         int mode = (Integer) a.get("mode");
         long size = (Long) a.get("size");
+        // JVM difference: the JDK has no st_blksize or st_blocks, so they are estimated: a 4096-byte block,
+        // the size rounded up to whole blocks, counted in 512-byte units.
         long blksize = 4096;
         long blocks = (size + 4095) / 4096 * 8;
-        if (Posix.available()) {
-            long[] b = Posix.statxBlocks(p, follow);
-            if (b != null) {
-                blksize = b[0];
-                blocks = b[1];
-            }
-        }
         long ctime = millis(a.get("ctime"));
         Object birth = a.get("creationTime");
         long birthMs = birth == null ? ctime : millis(birth);
@@ -1037,7 +1031,7 @@ public final class FsOps {
         return d == null || d.isEmpty() ? "." : d;
     }
 
-    /** {@code tmpDirectoryString}: the first of TMPDIR, TMP, TEMP set and not empty, without trailing '/' (but "/" stays), else "/tmp". */
+    /** {@code tmpDirectoryString}: the first of TMPDIR, TMP, TEMP set and not empty, without trailing '/' (but "/" stays), else "/tmp" ("C:/Windows/Temp" on Windows). */
     public static String tmpDirectory() {
         for (String var : new String[] {"TMPDIR", "TMP", "TEMP"}) {
             String v = java.lang.System.getenv(var);
@@ -1049,12 +1043,16 @@ public final class FsOps {
                 return s;
             }
         }
-        return "/tmp";
+        return WINDOWS ? "C:/Windows/Temp" : "/tmp";
     }
 
-    /** {@code devNullString}. */
+    /** Whether this is Windows, where FileSystem.cpp takes its {@code _WIN32} branches. */
+    private static final boolean WINDOWS =
+            java.lang.System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).startsWith("windows");
+
+    /** {@code devNullString} (FileSystem.cpp:401-407). */
     public static String devNull() {
-        return "/dev/null";
+        return WINDOWS ? "//./nul" : "/dev/null";
     }
 
     /** {@code joinTmp} (FileSystem.cpp:254-257). */

@@ -10,9 +10,8 @@
 // eco-runtime.jar copied in so that `java -jar` runs it alone (E10).
 //
 // The jar's manifest carries Main-Class, then Class-Path when one is given,
-// then `Enable-Native-Access: ALL-UNNAMED`, so `java -jar` lets the kernels
-// that call libc through the FFM API (eco.kernel.io.Posix) do so without a
-// restricted-method warning. Same input, same bytes (JVM_CGEN_007).
+// and nothing else: the kernels make no native calls (JVM_IO_003), so a jar
+// needs no native-access grant. Same input, same bytes (JVM_CGEN_007).
 //
 //===----------------------------------------------------------------------===//
 

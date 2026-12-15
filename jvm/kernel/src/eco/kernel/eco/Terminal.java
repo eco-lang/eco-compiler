@@ -19,13 +19,6 @@ import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.lang.foreign.Arena;
-import java.lang.foreign.FunctionDescriptor;
-import java.lang.foreign.Linker;
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.SymbolLookup;
-import java.lang.foreign.ValueLayout;
-import java.lang.invoke.MethodHandle;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -38,15 +31,15 @@ import java.util.List;
  * the terminal's size and colour depth, raw mode on standard input, the window title, and the
  * {@code onResize} subscription (SIGWINCH).
  *
- * <p>The POSIX calls ({@code isatty}, {@code ioctl(TIOCGWINSZ)}, {@code tcgetattr}/{@code tcsetattr}) have
- * no JDK equivalent (E7). When the JVM runs with native access enabled
- * ({@code --enable-native-access=ALL-UNNAMED}, or {@code Enable-Native-Access} in a jar manifest), they are
- * made through the FFM API on Linux (termios layout of Linux glibc: 60 bytes, flags at 0/4/8/12,
- * {@code c_cc} at 17, VTIME 5, VMIN 6). Without it (so that no restricted-method warning reaches stderr) the
- * kernel falls back to: {@code isatty} = the descriptor's /proc/self/fd link names a terminal device
- * (/dev/pts/*, /dev/tty*, /dev/console); the size from {@code stty size} run on that terminal; raw mode
- * through {@code stty} on the inherited standard input ({@code stty -g} saves, the same flag changes as
- * native, {@code stty <saved>} restores). Colour depth reads the environment exactly as natively.
+ * <p>JVM difference (E8): the POSIX calls ({@code isatty}, {@code ioctl(TIOCGWINSZ)},
+ * {@code tcgetattr}/{@code tcsetattr}) have no JDK equivalent, and the kernels make no native calls (E7,
+ * JVM_IO_003), so: {@code isatty} is whether the descriptor's /proc/self/fd link names a terminal device
+ * (/dev/pts/*, /dev/tty*, /dev/console) where /proc/self/fd exists (Linux), and elsewhere
+ * {@link java.io.Console#isTerminal}, which answers for stdin and stdout together (and is used for stderr
+ * too); the size comes from the external {@code stty size} run on that terminal; raw mode goes through
+ * {@code stty} on the inherited standard input ({@code stty -g} saves, the same flag changes as native,
+ * {@code stty <saved>} restores). Without {@code stty} (Windows) a terminal has no size and raw mode stays
+ * off. Colour depth reads the environment exactly as natively.
  *
  * <p>Raw mode: the mode at the moment raw mode goes on is saved; it is restored when raw mode goes off, at
  * every process end ({@code EcoMain.addExitHook}), and on SIGINT/SIGTERM unless that signal has another
@@ -177,7 +170,7 @@ public final class Terminal {
     /** {@code terminalSize}: {columns, rows} from stdout, stdin, then stderr, first with columns > 0; or null. */
     static int[] terminalSize() {
         for (int fd : new int[] {1, 0, 2}) {
-            int[] s = Native.available() ? Native.winsize(fd) : sttySize(fd);
+            int[] s = sttySize(fd);
             if (s != null && s[0] > 0) {
                 return s;
             }
@@ -185,14 +178,18 @@ public final class Terminal {
         return null;
     }
 
-    /** {@code isatty(fd)}. */
+    /** Whether /proc/self/fd lists this process's descriptors (Linux). */
+    private static final boolean PROC_FD = Files.isDirectory(Path.of("/proc/self/fd"));
+
+    /** {@code isatty(fd)}; JVM difference: see the class comment. */
     static boolean isatty(int fd) {
-        if (Native.available()) {
-            return Native.isatty(fd);
+        if (PROC_FD) {
+            String link = fdLink(fd);
+            return link != null && (link.startsWith("/dev/pts/") || link.startsWith("/dev/tty")
+                    || link.equals("/dev/console"));
         }
-        String link = fdLink(fd);
-        return link != null && (link.startsWith("/dev/pts/") || link.startsWith("/dev/tty")
-                || link.equals("/dev/console"));
+        java.io.Console c = java.lang.System.console();
+        return c != null && c.isTerminal();
     }
 
     private static String fdLink(int fd) {
@@ -203,12 +200,24 @@ public final class Terminal {
         }
     }
 
+    /**
+     * {@code ioctl(fd, TIOCGWINSZ)} through {@code stty size} with the terminal as its stdin: the device fd
+     * names, or, without /proc/self/fd, the inherited stdin, which is a terminal whenever {@link #isatty} is
+     * true there.
+     */
     private static int[] sttySize(int fd) {
-        String link = fdLink(fd);
-        if (link == null || !isatty(fd)) {
+        if (!isatty(fd)) {
             return null;
         }
-        String out = runStty(ProcessBuilder.Redirect.from(new File(link)), "size");
+        ProcessBuilder.Redirect in = ProcessBuilder.Redirect.INHERIT;
+        if (PROC_FD) {
+            String link = fdLink(fd);
+            if (link == null) {
+                return null;
+            }
+            in = ProcessBuilder.Redirect.from(new File(link));
+        }
+        String out = runStty(in, "size");
         if (out == null) {
             return null;
         }
@@ -220,7 +229,10 @@ public final class Terminal {
         }
     }
 
-    /** Runs stty with {@code in} as its standard input; its stdout, or null on failure. */
+    /**
+     * Runs the external {@code stty} with {@code in} as its standard input; its stdout, or null on failure
+     * (also when there is no {@code stty}, as on Windows).
+     */
     private static String runStty(ProcessBuilder.Redirect in, String... args) {
         List<String> cmd = new ArrayList<>();
         cmd.add("stty");
@@ -243,8 +255,7 @@ public final class Terminal {
 
     private static boolean raw;
     private static boolean saved;
-    /** The saved mode: termios bytes (FFM) or {@code stty -g} text. */
-    private static byte[] originalTermios;
+    /** The saved mode, as {@code stty -g} text. */
     private static String originalStty;
     private static long sigintListener;
     private static long sigtermListener;
@@ -254,19 +265,11 @@ public final class Terminal {
             return;
         }
         if (on) {
-            if (Native.available()) {
-                byte[] cur = Native.tcgetattr();
-                if (cur == null) {
-                    return;
-                }
-                originalTermios = cur;
-            } else {
-                String g = runStty(ProcessBuilder.Redirect.INHERIT, "-g");
-                if (g == null) {
-                    return;
-                }
-                originalStty = g.trim();
+            String g = runStty(ProcessBuilder.Redirect.INHERIT, "-g");
+            if (g == null) {
+                return;
             }
+            originalStty = g.trim();
             if (!saved) {
                 saved = true;
                 EcoMain.addExitHook(() -> {
@@ -302,10 +305,8 @@ public final class Terminal {
         }
     }
 
+    /** {@code applyRaw}'s flag changes (Terminal.cpp:132-137) as {@code stty} settings. */
     private static boolean applyRaw() {
-        if (Native.available()) {
-            return Native.tcsetattr(Native.rawFrom(originalTermios));
-        }
         return runStty(ProcessBuilder.Redirect.INHERIT, "-brkint", "-icrnl", "-inpck", "-istrip", "-ixon", "onlcr",
                 "cs8", "-echo", "-icanon", "-iexten", "-isig", "min", "1", "time", "0") != null;
     }
@@ -314,120 +315,8 @@ public final class Terminal {
         if (!saved) {
             return;
         }
-        if (originalTermios != null && Native.available()) {
-            Native.tcsetattr(originalTermios);
-        } else if (originalStty != null) {
+        if (originalStty != null) {
             runStty(ProcessBuilder.Redirect.INHERIT, originalStty);
-        }
-    }
-
-    // =============================================================================================
-    // libc through FFM (only with native access enabled)
-    // =============================================================================================
-
-    static final class Native {
-        private Native() {}
-
-        static final int TERMIOS_SIZE = 64;
-        static final int TIOCGWINSZ = 0x5413;
-        static final int TCSADRAIN = 1;
-        static final int BRKINT = 0x2, ICRNL = 0x100, INPCK = 0x10, ISTRIP = 0x20, IXON = 0x400;
-        static final int ONLCR = 0x4, CS8 = 0x30;
-        static final int ECHO = 0x8, ICANON = 0x2, IEXTEN = 0x8000, ISIG = 0x1;
-        static final int VTIME = 5, VMIN = 6, CC_OFFSET = 17;
-
-        private static Boolean available;
-        private static MethodHandle isattyH;
-        private static MethodHandle ioctlH;
-        private static MethodHandle tcgetattrH;
-        private static MethodHandle tcsetattrH;
-
-        @SuppressWarnings("restricted")
-        static boolean available() {
-            if (available == null) {
-                boolean ok = false;
-                if (Terminal.class.getModule().isNativeAccessEnabled()
-                        && java.lang.System.getProperty("os.name", "").startsWith("Linux")) {
-                    try {
-                        Linker linker = Linker.nativeLinker();
-                        SymbolLookup libc = linker.defaultLookup();
-                        isattyH = linker.downcallHandle(libc.find("isatty").orElseThrow(),
-                                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-                        ioctlH = linker.downcallHandle(libc.find("ioctl").orElseThrow(),
-                                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
-                                        ValueLayout.ADDRESS),
-                                Linker.Option.firstVariadicArg(2));
-                        tcgetattrH = linker.downcallHandle(libc.find("tcgetattr").orElseThrow(),
-                                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
-                        tcsetattrH = linker.downcallHandle(libc.find("tcsetattr").orElseThrow(),
-                                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                                        ValueLayout.ADDRESS));
-                        ok = true;
-                    } catch (RuntimeException | LinkageError e) {
-                        ok = false;
-                    }
-                }
-                available = ok;
-            }
-            return available;
-        }
-
-        static boolean isatty(int fd) {
-            try {
-                return (int) isattyH.invokeExact(fd) == 1;
-            } catch (Throwable t) {
-                return false;
-            }
-        }
-
-        static int[] winsize(int fd) {
-            try (Arena a = Arena.ofConfined()) {
-                MemorySegment ws = a.allocate(8);
-                int rc = (int) ioctlH.invokeExact(fd, (long) TIOCGWINSZ, ws);
-                if (rc != 0) {
-                    return null;
-                }
-                int rows = Short.toUnsignedInt(ws.get(ValueLayout.JAVA_SHORT, 0));
-                int cols = Short.toUnsignedInt(ws.get(ValueLayout.JAVA_SHORT, 2));
-                return new int[] {cols, rows};
-            } catch (Throwable t) {
-                return null;
-            }
-        }
-
-        static byte[] tcgetattr() {
-            try (Arena a = Arena.ofConfined()) {
-                MemorySegment t = a.allocate(TERMIOS_SIZE);
-                int rc = (int) tcgetattrH.invokeExact(0, t);
-                return rc == 0 ? t.toArray(ValueLayout.JAVA_BYTE) : null;
-            } catch (Throwable t) {
-                return null;
-            }
-        }
-
-        static boolean tcsetattr(byte[] termios) {
-            try (Arena a = Arena.ofConfined()) {
-                MemorySegment t = a.allocate(TERMIOS_SIZE);
-                MemorySegment.copy(termios, 0, t, ValueLayout.JAVA_BYTE, 0, TERMIOS_SIZE);
-                int rc = (int) tcsetattrH.invokeExact(0, TCSADRAIN, t);
-                return rc == 0;
-            } catch (Throwable t) {
-                return false;
-            }
-        }
-
-        /** {@code applyRaw}'s flag changes (Terminal.cpp:132-137) on a copy of {@code original}. */
-        static byte[] rawFrom(byte[] original) {
-            MemorySegment t = MemorySegment.ofArray(original.clone());
-            t.set(ValueLayout.JAVA_INT_UNALIGNED, 0, t.get(ValueLayout.JAVA_INT_UNALIGNED, 0)
-                    & ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON));
-            t.set(ValueLayout.JAVA_INT_UNALIGNED, 4, t.get(ValueLayout.JAVA_INT_UNALIGNED, 4) | ONLCR);
-            t.set(ValueLayout.JAVA_INT_UNALIGNED, 8, t.get(ValueLayout.JAVA_INT_UNALIGNED, 8) | CS8);
-            t.set(ValueLayout.JAVA_INT_UNALIGNED, 12, t.get(ValueLayout.JAVA_INT_UNALIGNED, 12)
-                    & ~(ECHO | ICANON | IEXTEN | ISIG));
-            t.set(ValueLayout.JAVA_BYTE, CC_OFFSET + VMIN, (byte) 1);
-            t.set(ValueLayout.JAVA_BYTE, CC_OFFSET + VTIME, (byte) 0);
-            return t.toArray(ValueLayout.JAVA_BYTE);
         }
     }
 

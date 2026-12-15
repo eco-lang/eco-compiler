@@ -9,7 +9,7 @@ Small `main` programs that test the Java runtime and kernel (no JUnit). Owners:
 `build/jvm/eco-runtime.jar` and runs every `.java` file as a self-test, except those in a
 directory named `support/` (shared helpers). A self-test's package follows its directory
 (`eco/runtime/FooTest.java` is `eco.runtime.FooTest`, with access to that package's
-package-private members), and its `main` exits non-zero on failure. Tests run with `-ea`, `--enable-native-access=ALL-UNNAMED` and
+package-private members), and its `main` exits non-zero on failure. Tests run with `-ea` and
 `-Deco.jdk.feature=<JDK_FEATURE>`.
 
 `hosts/` holds the port hosts of the JVM E2E runner (`test/scripts/run-jvm-e2e.js`,

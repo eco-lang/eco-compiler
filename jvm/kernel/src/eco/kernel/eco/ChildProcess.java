@@ -11,8 +11,8 @@ import eco.runtime.Tuple2;
  * system-kernel-cpp/src/eco-system/ChildProcess/ChildProcessExports.cpp. {@code run} is the only kernel;
  * {@code spawn} is a command of the {@code ChildProcess} effect manager ({@link ChildProcessManager}),
  * which this class's static initialiser provides to {@link Managers}. Children are started without
- * {@code fork} (SYS_007): {@code posix_spawn} through {@code eco.kernel.io.Posix} when native access is
- * granted, else {@link ProcessBuilder} (see {@code eco.kernel.io.proc.Child} for the differences).
+ * {@code fork} (SYS_007), through {@link ProcessBuilder} (see {@code eco.kernel.io.proc.Child} for the
+ * documented differences).
  */
 public final class ChildProcess {
     private ChildProcess() {}

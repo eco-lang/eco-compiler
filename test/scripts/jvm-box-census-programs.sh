@@ -57,7 +57,7 @@ run_compiler() {
         local tag="$1"; shift
         rm -rf "$R/eco-system/bc_$tag"
         ( cd "$R/eco-system" && env -i HOME="$HOME" PATH="$PATH" ECO_HOME="$R/eco-home" \
-          /usr/bin/time -v -o "$R/time-$tag.txt" "$JAVA" -Xmx3g -Xss16m --enable-native-access=ALL-UNNAMED \
+          /usr/bin/time -v -o "$R/time-$tag.txt" "$JAVA" -Xmx3g -Xss16m \
           -XX:-DontCompileHugeMethods "$@" -cp "$RUNTIME_JAR:$ECO_COMPILER_JAR" eco.program.Main make src/HashTypedTest.elm \
           --output="$R/HashTypedTest-$tag.mlir" --builddir="bc_$tag" --local-package eco/system="$REPO/system-kernel-cpp" \
           --local-package eco/experimental="$REPO/experimental-kernel-cpp" ) > "$R/$tag.log" 2>&1

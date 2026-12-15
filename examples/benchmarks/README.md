@@ -140,7 +140,7 @@ eco times itself with `Time.now`, which has 1 ms resolution; the official build 
 set `ECO_JVM` to build it with another eco, such as the JavaScript-hosted one, and `JAVA` to pick
 the `java`, Java 27 or later) and runs each workload in a `java` process of its own, with the same
 warm-up, runs, `Time.now` timing, check and peak RSS as eco native. It runs with
-`--enable-native-access=ALL-UNNAMED` and the JVM's default collector and heap sizing;
+no JVM option of its own (the JVM's default collector and heap sizing);
 `--java-opt OPT` adds a JVM option (repeatable). `--jvm-steady W:R` runs each workload once more on
 the JVM with W warm-up and R timed runs, to show the JIT's steady state. `--js-sizes` runs the
 JavaScript sizes instead of the native ones. A workload whose JVM process fails, or outlives

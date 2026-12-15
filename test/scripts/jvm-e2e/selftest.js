@@ -232,8 +232,7 @@ function runnerCases(opts) {
             '{"maxSize":50,"numLoops":10,"seed":1,"startMs":1234,"timeoutMs":5000,"verbose":false}');
         eq('--stress-flags', R.parseArgs(['--stress-flags', 'n=3,seed=7,verbose=1']).stress, { n: 3, m: 50, seed: 7, timeout: 0, verbose: 1 });
         throws('--stress-flags bad item', () => R.parseArgs(['--stress-flags', 'x=1']), /bad item x=1/);
-        eq('native access on by default', R.nativeAccessOpts(R.parseArgs([])), ['--enable-native-access=ALL-UNNAMED']);
-        eq('--no-native-access', R.nativeAccessOpts(R.parseArgs(['--no-native-access'])), []);
+        check('no --enable-native-access by default (JVM_IO_004)', !JSON.stringify(R.parseArgs([])).includes('enable-native-access'));
         eq('serial collector by default', R.gcOpts(R.parseArgs([])), ['-XX:+UseSerialGC']);
         eq('--java-opt collector replaces it', R.gcOpts(R.parseArgs(['--java-opt', '-XX:+UseG1GC'])), []);
         eq('other --java-opt keeps it', R.gcOpts(R.parseArgs(['--java-opt', '-Xmx2g'])), ['-XX:+UseSerialGC']);

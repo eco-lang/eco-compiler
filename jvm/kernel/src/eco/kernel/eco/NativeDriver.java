@@ -91,7 +91,7 @@ public final class NativeDriver {
                     + (runtime == null ? "" : " at " + runtime) + " (set ECO_JVM_RUNTIME_JAR)";
         }
         Process p = new ProcessBuilder(jvmcArguments(jvmc, mlir, jar, runtime))
-                .redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null")))
+                .redirectInput(ProcessBuilder.Redirect.from(eco.kernel.io.proc.Child.nullDevice()))
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .redirectError(ProcessBuilder.Redirect.PIPE)
                 .start();

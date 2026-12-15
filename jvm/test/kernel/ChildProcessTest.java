@@ -4,7 +4,6 @@ import static kernel.support.KT.*;
 
 import eco.kernel.eco.ChildProcess;
 import eco.kernel.elm.bytes.ElmBytes;
-import eco.kernel.io.Posix;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Task;
 import eco.runtime.Empty;
@@ -18,9 +17,9 @@ import kernel.support.KT;
 /**
  * The ChildProcess {@code run} kernel (eco.kernel.eco.ChildProcess, eco.kernel.io.proc; WP K): output
  * collection, exit codes, start failures (RunErr kind 0 with the errno name), the output limit, the
- * runDuration limit, a run killed with {@code Process.kill}, environment and working directory. With
- * {@link Posix} available (the JVM run with {@code --enable-native-access=ALL-UNNAMED}) a death by signal
- * is exit code -1 as natively; without it (ProcessBuilder) it is 128+n, which is checked instead.
+ * runDuration limit, a run killed with {@code Process.kill}, environment and working directory. The JVM's
+ * documented differences (eco.kernel.io.proc.Child) are checked as such: a death by signal n is exit
+ * code 128+n (-1 natively), and the replaced environment's order is the JDK's.
  */
 public final class ChildProcessTest {
     /** A test input: the Elm String value of Java text (EStrs.fromJava; Empty for ""). */
@@ -91,11 +90,7 @@ public final class ChildProcessTest {
                 Shapes.tuple2(2L, Rt.cons(Shapes.tuple2(es("B"), es("2")), Rt.cons(Shapes.tuple2(es("A"), es("1")), Rt.cons(
                         Shapes.tuple2(es("B"), es("3")), Empty.INSTANCE)))), Shapes.tuple2(0L, 0L));
         String envOut = describe(run(envRun));
-        if (Posix.available()) {
-            t.eq("replace env order", "ok B=3\nA=1\n|", envOut);
-        } else {
-            t.ok("replace env (fallback order)", envOut.contains("B=3\n") && envOut.contains("A=1\n"));
-        }
+        t.ok("replace env (JDK order)", envOut.contains("B=3\n") && envOut.contains("A=1\n"));
         t.eq("cwd", "ok /usr\n|", describe(run(ChildProcess.run(es("pwd"), Empty.INSTANCE,
                 Shapes.tuple2(1L, Empty.INSTANCE), Shapes.tuple2(Boolean.FALSE, es("/usr")), Shapes.tuple2(0L, Empty.INSTANCE),
                 Shapes.tuple2(0L, 0L)))));
@@ -114,7 +109,7 @@ public final class ChildProcessTest {
 
         // a death by signal
         String sig = describe(run(sh("kill -KILL $$", 0, 0)));
-        t.eq("signalled", Posix.available() ? "err 1  -1 |" : "err 1  137 |", sig);
+        t.eq("signalled", "err 1  137 |", sig);
 
         // large output is collected whole
         Object[] big = run(sh("head -c 300000 /dev/zero", 0, 0));

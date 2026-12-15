@@ -94,7 +94,7 @@ compile_one() {
              "$REPO/compiler/bin/index.js")
     else
         # shellcheck disable=SC2206
-        cmd=("$JAVA" $JVM_OPTS --enable-native-access=ALL-UNNAMED -XX:-DontCompileHugeMethods
+        cmd=("$JAVA" $JVM_OPTS -XX:-DontCompileHugeMethods
              -cp "$ECO_COMPILER_CP" eco.program.Main)
     fi
     local rc=0

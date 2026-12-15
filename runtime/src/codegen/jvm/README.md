@@ -141,9 +141,8 @@ LLVM lowering), which the unified
 `eco` links whole-archive (`compiler/CMakeLists.txt` `eco_apply_unified_link`); and `eco-jvmc` over
 it. Neither is in ALL.
 
-The manifest always ends with `Enable-Native-Access: ALL-UNNAMED`, so `java -jar` grants the kernels
-that call libc through the FFM API (`eco.kernel.io.Posix`) native access with no warning; with `-cp`
-the manifest does not apply and the launcher passes `--enable-native-access=ALL-UNNAMED`.
+The manifest is `Main-Class`, then `Class-Path` when one is given, and no `Enable-Native-Access`: the
+kernels make no native calls (JVM_IO_003), so neither `java -jar` nor `-cp` needs a grant.
 `--bundle-runtime` copies every entry of a STORED runtime jar (the `jvm-runtime` target builds
 `eco-runtime.jar` with `jar --no-compress`) into the program jar, dropping its manifest and directory
 entries; a compressed entry or a name the program already has is an error. The result is still
@@ -153,7 +152,7 @@ path in every host (docs/jvm-backend.md, JVM_DRIVER_001).
 | File | Contents |
 |---|---|
 | `eco-jvmc.cpp` | the tool: a thin main over `lowerFileToJar` |
-| `EcoJvmDriver.{h,cpp}` | `JarJob`, `lowerFileToJar`: parse and verify a file, lower, write the jar (manifest Main-Class, Class-Path, `Enable-Native-Access: ALL-UNNAMED`), bundle a stored runtime jar |
+| `EcoJvmDriver.{h,cpp}` | `JarJob`, `lowerFileToJar`: parse and verify a file, lower, write the jar (manifest Main-Class, Class-Path), bundle a stored runtime jar |
 | `EcoJvmNativeAPI.cpp` | `eco_jvm_lower_to_jar` (`../EcoNativeAPI.h`), the in-process driver of `eco make --output=x.jar` in the unified `eco`; finds the runtime jar (`ECO_JVM_RUNTIME_JAR`, then `eco::config::resolveFile` of `jvm/eco-runtime.jar`) |
 | `JvmConversion.{h,cpp}` | the pass `convert-eco-to-jvm` (eco module -> `jvm.class` ops, SSA form) |
 | `EcoToJvmModule.{h,cpp}` | module level of the conversion: top-level ops, the symbol map, the closure plan, the classes in order (program classes, `Fn`, capture-layout classes, closure classes, typed PAP classes, shape classes, globals class `G`, main class) |

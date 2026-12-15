@@ -1,12 +1,12 @@
 module ProcessRunEnvCwdTest exposing (main)
 
 {-| Environment variables (inherit, merge, replace) and the working directory
-of `run` (plans/eco-system-library.md Phase 5 step 5.4).
+of `run` (plans/eco-system-library.md Phase 5 step 5.4). The replaced
+environment's exact order is ProcessRunEnvReplaceOrderTest, which the JVM skips.
 -}
 
 -- CHECK: merge: ok stdout=merged|home-set| stderr=
 -- CHECK: override: ok stdout=overridden| stderr=
--- CHECK: replace: ok stdout=ECO_P5_A=replaced|ECO_P5_B=b| stderr=
 -- CHECK: inherit: ok stdout=unset| stderr=
 -- CHECK: cwd: ok stdout=/| stderr=
 -- CHECK: cwd-shell: ok stdout=/usr| stderr=
@@ -31,16 +31,6 @@ main =
                 (P.run "sh"
                     [ "-c", "echo \"$PATH\"" ]
                     { noShell | environmentVariables = P.MergeWithEnvironmentVariables (Dict.fromList [ ( "PATH", "overridden" ) ]) }
-                )
-          )
-        , ( "replace"
-          , describeRun
-                (P.run "env"
-                    []
-                    { noShell
-                        | environmentVariables =
-                            P.ReplaceEnvironmentVariables (Dict.fromList [ ( "ECO_P5_A", "replaced" ), ( "ECO_P5_B", "b" ) ])
-                    }
                 )
           )
         , ( "inherit", describeRun (P.run "sh" [ "-c", "echo \"${ECO_P5_A:-unset}\"" ] noShell) )

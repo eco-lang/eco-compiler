@@ -157,7 +157,7 @@ second target, with its own runners. None of them is part of `check` or
 `full` (unless `full` is configured with `-DECO_FULL_JVM=ON`) or of CI.
 
 ```bash
-cmake --build build --target jvm-e2e-full     # E2E tier e2e: the 22 registered suites, 1,919 tests
+cmake --build build --target jvm-e2e-full     # E2E tier e2e: the 22 registered suites, 1,921 tests
 cmake --build build --target jvm-e2e-stress   # stress-elm (115) at -n 10 -m 50
 cmake --build build --target jvm-fixtures     # the .mlir fixtures that can run on the JVM (243 of 560)
 cmake --build build --target jvm-selftest     # Java self-tests of the runtime and kernels
@@ -190,12 +190,14 @@ lowering's own fixtures. Among the `jvm-selftest` programs, `EStrOracleTest`
 checks every String operation against `java.lang.String` over all String forms,
 `StructuralAgreementTest` checks structural equality and ordering against the
 walker they replaced on random values, and `HashOpsTest` checks the typed hash
-helpers against the value-hash walker. Four guards run by hand and must pass
+helpers against the value-hash walker. Five guards run by hand and must pass
 before a JVM change lands: `test/scripts/check-jvm-shape-access.sh` (no Java
 code outside the shape classes builds a shape or reads its fields),
 `test/scripts/check-jvm-array-access.sh` (no Java code outside `JsArrays` and
 the JsArray kernel casts an array) and `test/scripts/check-jvm-cons-tail-writes.sh`
 (a list cell's tail is written only by the runtime's forward list builders,
 JVM_REP_010) and `test/scripts/check-jvm-chunk-views.sh` (no exact-class test of a
-list cell, chunk views made only through `Shapes`, JVM_LIST_003); [jvm-backend.md](jvm-backend.md), "Other JVM tests", lists the
+list cell, chunk views made only through `Shapes`, JVM_LIST_003) and
+`test/scripts/check-jvm-no-ffm.sh` (no class built from `jvm/` makes a native call: no FFM, no JNI,
+no `Module.isNativeAccessEnabled`, no `@SuppressWarnings("restricted")`, JVM_IO_003); [jvm-backend.md](jvm-backend.md), "Other JVM tests", lists the
 rest.

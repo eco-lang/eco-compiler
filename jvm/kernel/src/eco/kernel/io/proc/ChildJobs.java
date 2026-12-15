@@ -3,7 +3,6 @@ package eco.kernel.io.proc;
 import eco.kernel.platform.KSlot;
 import eco.kernel.elm.bytes.ElmBytes;
 import eco.kernel.io.Errno;
-import eco.kernel.io.Posix;
 import eco.kernel.platform.EventLoop;
 import eco.kernel.platform.Resume;
 import eco.kernel.platform.Router;
@@ -24,7 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@code ChildProcess.run}, which collects the child's output and completes its Task once both the exit
  * and the output are in; a <b>spawn</b> job belongs to a child the {@code ChildProcess} manager started.
  * The exit is reported by the child's wait thread ({@link Child#startWait}) and the output by the run's
- * collector thread; both post to the eco thread, record the event and call {@link #advance}, which
+ * collector (one reader per stream); both post to the eco thread, record the event and call {@link #advance}, which
  * decides what the job does next, then drain the run queue (native {@code waitDrain}/{@code runOutputDrain}).
  *
  * <p>A job may have a runDuration timer: if it expires before the child exits, the child gets SIGTERM.
@@ -32,8 +31,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@code maxBytes}, {@code Process.kill}); a killed run fails with exit code -1. A job with a hold keeps
  * the program alive until it completes and releases it once, then.
  *
- * <p>Everything here runs on the eco thread except the collector and wait threads, which only read
- * descriptors and post plain data (E4).
+ * <p>Everything here runs on the eco thread except the collector's readers and the wait threads, which only
+ * read streams and post plain data (E4).
+ *
+ * <p>JVM difference: the exit value is the JDK's ({@link Child#startWait}), so a death by signal {@code n}
+ * reads as exit status {@code 128+n}: a run fails with that status, not -1, and a spawned child's
+ * {@code onExit} gets {@code ( 128+n, 0 )}, not {@code ( 128+n, n )}, unless this code sent the signal
+ * ({@link #completeSpawn}).
  */
 public final class ChildJobs {
     private ChildJobs() {}
@@ -46,8 +50,8 @@ public final class ChildJobs {
         boolean spawn;
         Child child;
         boolean exited;
-        int rawStatus;
-        boolean waitFailed;
+        /** The JDK's exit value ({@link Child#startWait}); stands for native's raw wait status. */
+        long exitValue;
         EventLoop.Hold hold;
         /** The parked resume this job completes; null once taken (killed) or for a spawn not yet parked. */
         Resume resume;
@@ -79,39 +83,95 @@ public final class ChildJobs {
     }
 
     // =============================================================================================
-    // Output collector (collectRunOutput, ChildProcess.cpp:170-216)
+    // Output collector (collectRunOutput, ChildProcess.cpp:170-260)
     // =============================================================================================
 
-    /** The state a run shares with its collector: the stop request and, for Posix, the wake pipe. */
+    /**
+     * A run's output collector: one reader per stream, on virtual threads, each to end of file or an error
+     * (the shape of native's Windows collector, ChildProcess.cpp:218-260; the POSIX one polls both pipes on
+     * one thread, which the JDK has no API for). It posts once ({@code postRunOutput}): when both streams
+     * ended, when one passed {@code maxBytes} (both are then closed, as the POSIX collector closes both
+     * pipes), or at a stop request (a killed run whose child has exited while something still holds the
+     * pipes, native's wake pipe), with what was read until then.
+     */
     static final class Collector {
         final long jobId;
         final long maxBytes;
-        final AtomicBoolean stop = new AtomicBoolean();
-        int[] wake = {-1, -1};
-        /** ProcessBuilder fallback: the streams, closed to stop the readers. */
-        InputStream outStream, errStream;
+        private final ByteArrayOutputStream out = new ByteArrayOutputStream(), err = new ByteArrayOutputStream();
+        private InputStream outStream, errStream;
+        /** Readers still reading; guarded by this. */
+        private int open = 2;
+        /** Whether the output was posted; guarded by this. */
+        private boolean posted;
 
         Collector(long jobId, long maxBytes) {
             this.jobId = jobId;
             this.maxBytes = maxBytes;
         }
 
-        /** Closes the job's end of the wake pipe (the job is done with the collector). Eco thread. */
-        void release() {
-            if (wake[1] >= 0) {
-                Posix.close(wake[1]);
-                wake[1] = -1;
+        /** Starts the two readers. Eco thread. */
+        void start(InputStream o, InputStream e) {
+            outStream = o;
+            errStream = e;
+            Thread.ofVirtual().name("eco-run-stdout").start(() -> read(o, out));
+            Thread.ofVirtual().name("eco-run-stderr").start(() -> read(e, err));
+        }
+
+        /**
+         * Reads {@code in} to its end. JVM difference (design_docs/theory/backend/jvm-backend.md, "Child pipes
+         * after its exit"): at the child's exit the JDK drains what is buffered and closes the pipe, unless a
+         * read holds the stream's monitor then ({@code ProcessImpl.ProcessPipeInputStream.processExited}).
+         * Holding the monitor for the whole loop keeps the pipe open to its real end of file, as natively,
+         * whenever the loop started before the exit; a child that exits first (within milliseconds of its
+         * start) has its output cut there, and what a background grandchild writes later is lost.
+         */
+        private void read(InputStream in, ByteArrayOutputStream dst) {
+            byte[] buf = new byte[64 * 1024];
+            try {
+                synchronized (in) {
+                    for (;;) {
+                        int k = in.read(buf);
+                        if (k < 0) {
+                            break;
+                        }
+                        synchronized (this) {
+                            if (posted) {
+                                return;
+                            }
+                            dst.write(buf, 0, k);
+                            if (maxBytes > 0 && dst.size() > maxBytes) {
+                                finish(true);
+                                return;
+                            }
+                        }
+                    }
+                }
+            } catch (IOException e) {
+                // an error ends the stream, as natively (readInto)
+            } finally {
+                closeQuietly(in);
+            }
+            synchronized (this) {
+                if (--open == 0) {
+                    finish(false);
+                }
             }
         }
 
-        /** Tells the collector to stop reading (a killed run whose child has exited). Eco thread. */
-        void requestStop() {
-            stop.set(true);
-            if (wake[1] >= 0) {
-                Posix.write(wake[1], new byte[] {1}, 0, 1);
+        /** Posts the output once and closes both streams. Holds this. */
+        private void finish(boolean overflow) {
+            if (posted) {
+                return;
             }
+            posted = true;
             closeQuietly(outStream);
             closeQuietly(errStream);
+            post(this, out.toByteArray(), err.toByteArray(), overflow);
+        }
+
+        /** Tells the collector to stop reading (a killed run whose child has exited). Eco thread. */
+        synchronized void requestStop() {
+            finish(false);
         }
     }
 
@@ -122,116 +182,6 @@ public final class ChildJobs {
             } catch (IOException ignored) {
                 // stopping
             }
-        }
-    }
-
-    /** Posix collector: poll on stdout, stderr and the wake pipe; runs on its own platform thread. */
-    private static void collectPosix(Collector c, int outFd, int errFd) {
-        ByteArrayOutputStream out = new ByteArrayOutputStream(), err = new ByteArrayOutputStream();
-        boolean outOpen = outFd >= 0, errOpen = errFd >= 0, overflow = false;
-        byte[] buf = new byte[64 * 1024];
-        try {
-            while ((outOpen || errOpen) && !overflow) {
-                int n = 0, iOut = -1, iErr = -1;
-                int[] fds = new int[3];
-                short[] ev = new short[3];
-                if (outOpen) {
-                    iOut = n;
-                    fds[n] = outFd;
-                    ev[n++] = Posix.POLLIN;
-                }
-                if (errOpen) {
-                    iErr = n;
-                    fds[n] = errFd;
-                    ev[n++] = Posix.POLLIN;
-                }
-                int iWake = n;
-                fds[n] = c.wake[0];
-                ev[n++] = Posix.POLLIN;
-                short[] rev;
-                try {
-                    rev = Posix.poll(java.util.Arrays.copyOf(fds, n), java.util.Arrays.copyOf(ev, n), -1);
-                } catch (IOException e) {
-                    break;
-                }
-                if (rev == null) {
-                    continue;
-                }
-                if (rev[iWake] != 0) {
-                    break;
-                }
-                short ready = (short) (Posix.POLLIN | Posix.POLLHUP | Posix.POLLERR | Posix.POLLNVAL);
-                if (iOut >= 0 && (rev[iOut] & ready) != 0) {
-                    outOpen = readInto(outFd, buf, out);
-                }
-                if (iErr >= 0 && (rev[iErr] & ready) != 0) {
-                    errOpen = readInto(errFd, buf, err);
-                }
-                if (c.maxBytes > 0 && (out.size() > c.maxBytes || err.size() > c.maxBytes)) {
-                    overflow = true;
-                }
-            }
-        } finally {
-            Posix.close(outFd);
-            Posix.close(errFd);
-            Posix.close(c.wake[0]);
-        }
-        post(c, out.toByteArray(), err.toByteArray(), overflow);
-    }
-
-    /** One read: false at end of file or on an error other than EINTR/EAGAIN. */
-    private static boolean readInto(int fd, byte[] buf, ByteArrayOutputStream dst) {
-        long k = Posix.read(fd, buf, buf.length);
-        if (k > 0) {
-            dst.write(buf, 0, (int) k);
-            return true;
-        }
-        return k < 0 && (-k == Errno.EINTR || -k == Errno.EAGAIN);
-    }
-
-    /**
-     * ProcessBuilder collector (the shape of native's Windows collector, ChildProcess.cpp:218-260): stderr
-     * on a second thread, stdout on this one, each to end of file, an error, the other passing the limit,
-     * or a stop (which closes the streams).
-     */
-    private static void collectJdk(Collector c) {
-        ByteArrayOutputStream out = new ByteArrayOutputStream(), err = new ByteArrayOutputStream();
-        AtomicBoolean over = new AtomicBoolean();
-        Thread errReader = new Thread(() -> drainStream(c.errStream, err, c.maxBytes, over, c.stop), "eco-run-stderr");
-        errReader.setDaemon(true);
-        errReader.start();
-        drainStream(c.outStream, out, c.maxBytes, over, c.stop);
-        for (;;) {
-            try {
-                errReader.join();
-                break;
-            } catch (InterruptedException e) {
-                // keep joining
-            }
-        }
-        post(c, out.toByteArray(), err.toByteArray(), over.get());
-    }
-
-    private static void drainStream(InputStream in, ByteArrayOutputStream dst, long max, AtomicBoolean over,
-            AtomicBoolean stop) {
-        byte[] buf = new byte[64 * 1024];
-        try {
-            while (!over.get() && !stop.get()) {
-                int k = in.read(buf);
-                if (k < 0) {
-                    break;
-                }
-                synchronized (dst) {
-                    dst.write(buf, 0, k);
-                }
-                if (max > 0 && dst.size() > max) {
-                    over.set(true);
-                }
-            }
-        } catch (IOException e) {
-            // an error ends the stream, as natively
-        } finally {
-            closeQuietly(in);
         }
     }
 
@@ -261,25 +211,12 @@ public final class ChildJobs {
         });
     }
 
-    /** Starts the collector for run job {@code jobId}; false when it cannot (the output is then empty). */
+    /** Starts the collector for a run job; false when it cannot (the output is then empty). */
     private static boolean startCollector(Collector c, Child ch) {
         try {
-            if (ch.posix()) {
-                c.wake = Posix.pipe();
-                int outFd = ch.outFd, errFd = ch.errFd;
-                ch.outFd = ch.errFd = -1;   // the collector closes them
-                Thread t = new Thread(() -> collectPosix(c, outFd, errFd), "eco-run-collector");
-                t.setDaemon(true);
-                t.start();
-            } else {
-                c.outStream = ch.stdout();
-                c.errStream = ch.stderr();
-                Thread t = new Thread(() -> collectJdk(c), "eco-run-collector");
-                t.setDaemon(true);
-                t.start();
-            }
+            c.start(ch.stdout(), ch.stderr());
             return true;
-        } catch (IOException | RuntimeException e) {
+        } catch (RuntimeException e) {
             ch.closePipes();
             return false;
         }
@@ -308,19 +245,13 @@ public final class ChildJobs {
                 }
             });
         }
-        Child ch = j.child;
-        ch.startWait(status -> EventLoop.post(() -> {
+        j.child.startWait(value -> EventLoop.post(() -> {
             Job jj = find(jobId);
             if (jj == null) {
                 return;
             }
-            int raw = status;
-            if (status != Integer.MIN_VALUE && ch.posix()) {
-                raw = ch.reap();
-            }
             jj.exited = true;
-            jj.waitFailed = raw == Integer.MIN_VALUE;
-            jj.rawStatus = jj.waitFailed ? 0 : raw;
+            jj.exitValue = value;
             advance(jobId);
             EventLoop.drain();
         }));
@@ -333,7 +264,7 @@ public final class ChildJobs {
             return;
         }
         j.killed = true;
-        j.child.signal(Posix.SIGTERM);
+        j.child.signal(Child.SIGTERM);
     }
 
     /** {@code killRun} (ChildProcess.cpp:280-289): a runDuration expiry or a killed run Task. */
@@ -363,7 +294,6 @@ public final class ChildJobs {
         j.child.abandon();
         if (j.collector != null) {
             j.collector.requestStop();
-            j.collector.release();
         }
         jobs.remove(jobId);
     }
@@ -371,16 +301,6 @@ public final class ChildJobs {
     // =============================================================================================
     // Completion
     // =============================================================================================
-
-    private static int exitCodeFromStatus(int raw) {
-        if (Posix.wifexited(raw)) {
-            return Posix.wexitstatus(raw);
-        }
-        if (Posix.wifsignaled(raw)) {
-            return 128 + Posix.wtermsig(raw);
-        }
-        return 1;
-    }
 
     /** {@code completeRun} (ChildProcess.cpp:331-374). */
     private static void completeRun(long jobId) {
@@ -391,14 +311,12 @@ public final class ChildJobs {
         if (j.timer != null) {
             EventLoop.withdraw(j.timer);
         }
-        if (j.collector != null) {
-            j.collector.release();
-        }
         boolean killed = j.killed || j.overflow;
         long code = -1;
         boolean success = false;
-        if (!killed && !j.waitFailed && Posix.wifexited(j.rawStatus)) {
-            code = Posix.wexitstatus(j.rawStatus);
+        if (!killed) {
+            // JVM difference: a death by signal n is the exit value 128+n here, -1 natively (class comment).
+            code = j.exitValue;
             success = code == 0;
         }
         Resume r = j.resume;
@@ -423,12 +341,12 @@ public final class ChildJobs {
         if (j.timer != null) {
             EventLoop.withdraw(j.timer);
         }
-        long code = j.waitFailed ? -1 : exitCodeFromStatus(j.rawStatus);
+        // exitCodeFromStatus (WaitService.cpp:25-35): the JDK's value already is 128+n for a death by signal n.
+        long code = j.exitValue;
         long sig = 0;
-        if (!j.waitFailed && Posix.wifsignaled(j.rawStatus)) {
-            sig = Posix.wtermsig(j.rawStatus);
-        } else if (!j.waitFailed && !j.child.posix() && j.killed && code > 128 && code < 128 + 65) {
-            sig = code - 128;   // ProcessBuilder fallback: the JDK's 128+n after our own signal
+        if (!Child.WINDOWS && j.killed && code > 128 && code < 128 + 65) {
+            // JVM difference: the signal is known only when this code sent it (class comment).
+            sig = code - 128;
         }
         Resume r = j.resume;
         j.resume = null;
@@ -480,8 +398,8 @@ public final class ChildJobs {
      * The Task of one {@code ChildProcess.run}: each time it runs, starts the child (stdin the null device,
      * stdout and stderr pipes) and completes once its exit and output are in: succeeds with
      * {@code ( stdout, stderr )} on exit status 0 and not killed; fails with the RunErr kind 0 (errno name)
-     * when the child cannot start, else kind 1 with the exit status, or -1 for a death by signal, a killed
-     * job or a failed wait. Killing the Task kills the job (SIGTERM, or, once the child has exited, stops
+     * when the child cannot start, else kind 1 with the exit status (128+n for a death by signal n, a JVM
+     * difference: -1 natively), or -1 for a killed job. Killing the Task kills the job (SIGTERM, or, once the child has exited, stops
      * waiting for the output); the job keeps the program alive until it completes.
      */
     public static Task run(SpawnSpec spec, long maxBytes, long runMs) {

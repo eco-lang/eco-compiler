@@ -11,7 +11,7 @@
 //     project recompiles nothing.
 // Run when eco-jvmc, the runtime jar and java exist (`run-jar-output-tests` builds them):
 //   - the jar runs with `java -jar` and prints what the program logs, with no JVM warning;
-//   - its manifest has Main-Class and Enable-Native-Access: ALL-UNNAMED;
+//   - its manifest has Main-Class and no Enable-Native-Access (the kernels make no native calls);
 //   - building it twice gives the same bytes;
 //   - it equals eco-jvmc --bundle-runtime run by hand on the MLIR that `--output=x.mlir
 //     --config=test/jvm/eco-jvm-profile.json` writes (driver = tool, profile = embedded profile);
@@ -161,10 +161,10 @@ test("the jar runs with java -jar, with no JVM warning", jvmOnly, () => {
   assert.doesNotMatch(r.stderr, /WARNING/);
 });
 
-test("the manifest has Main-Class and Enable-Native-Access", jvmOnly, () => {
+test("the manifest has Main-Class and no Enable-Native-Access", jvmOnly, () => {
   const bytes = fs.readFileSync(builtJar().jar).toString("latin1");
   assert.match(bytes, /Main-Class: eco\.program\.Main\r\n/);
-  assert.match(bytes, /Enable-Native-Access: ALL-UNNAMED\r\n/);
+  assert.doesNotMatch(bytes, /Enable-Native-Access/);
 });
 
 test("building the jar twice gives the same bytes", jvmOnly, () => {

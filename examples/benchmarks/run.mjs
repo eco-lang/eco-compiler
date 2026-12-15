@@ -18,7 +18,7 @@
 //
 // --jvm adds eco's JVM backend (`eco-jvm`): src/Bench.elm built to build/bench.jar with
 // `eco make --output=build/bench.jar` (ECO_JVM, default ECO, names the eco that builds it; it may be
-// a script), run as `java --enable-native-access=ALL-UNNAMED -cp build/bench.jar eco.program.Main`
+// a script), run as `java -cp build/bench.jar eco.program.Main`
 // with the JVM's default collector and heap sizing (JAVA names the java, default `java`;
 // --java-opt OPT adds an option, repeatable). Each workload runs in its own java process, timed in
 // the program with Time.now like eco native. --jvm-steady W:R also runs each workload once more on
@@ -256,10 +256,10 @@ function runEco(command, prefix, w, label) {
   return { ...report.workloads[0], peakKiB: report.peakKiB, wallMs: report.wallMs };
 }
 
-// eco's JVM backend: the jar holds the program and eco's Java runtime. --enable-native-access as
-// test/scripts/run-jvm-e2e.js gives it (under -cp the manifest's grant does not apply); the
-// collector and heap sizing are the JVM's defaults unless a --java-opt says otherwise.
-const jvmBase = ["--enable-native-access=ALL-UNNAMED"];
+// eco's JVM backend: the jar holds the program and eco's Java runtime. No JVM option of its own (the
+// kernels make no native calls, JVM_IO_003); the collector and heap sizing are the JVM's defaults unless
+// a --java-opt says otherwise.
+const jvmBase = [];
 
 function runJvm(w, warmup, runs) {
   const report = runJson(JAVA, [...jvmBase, ...opts.javaOpts, "-cp", jvmJar, "eco.program.Main", "--json",

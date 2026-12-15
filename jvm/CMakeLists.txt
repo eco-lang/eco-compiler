@@ -103,7 +103,7 @@ add_dependencies(jvm-runtime jvm-jdk)
 # test/eco/runtime/FooTest.java is eco.runtime.FooTest and sees eco.runtime's package-private
 # members) has a main that exits non-zero on failure. Shared helpers that are not self-tests live
 # in a directory named support/ and are compiled but not run; so are the E2E port hosts in hosts/
-# (test/scripts/run-jvm-e2e.js attaches them with -Deco.port.host). Each self-test runs with -ea, --enable-native-access=ALL-UNNAMED (eco.kernel.io.Posix) and
+# (test/scripts/run-jvm-e2e.js attaches them with -Deco.port.host). Each self-test runs with -ea and
 # -Deco.jdk.feature=<JDK_FEATURE>. The target always runs the tests; it recompiles them only when
 # a test source or the jar changed.
 file(GLOB_RECURSE _test_srcs CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test/*.java")
@@ -119,7 +119,7 @@ foreach(_src IN LISTS _test_srcs)
     string(REPLACE "/" "." _class "${_class}")
     list(APPEND _test_runs
         COMMAND "${CMAKE_COMMAND}" -E echo "jvm-selftest: ${_class}"
-        COMMAND "${ECO_JAVA}" -ea --enable-native-access=ALL-UNNAMED "-Deco.jdk.feature=${ECO_PIN_JDK_FEATURE}"
+        COMMAND "${ECO_JAVA}" -ea "-Deco.jdk.feature=${ECO_PIN_JDK_FEATURE}"
             -cp "${ECO_JVM_RUNTIME_JAR}${_cp_sep}${_out}/test-classes" "${_class}")
 endforeach()
 if(_test_srcs)

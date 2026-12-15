@@ -13,7 +13,6 @@ import eco.runtime.Empty;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
 import eco.runtime.Tuple3;
-import java.io.IOException;
 import java.util.List;
 
 /**
@@ -28,7 +27,8 @@ import java.util.List;
  * Maybe ( stdin, stdout, stderr ) )} and drain; when the start failed, send {@code onExit ( -errno, 0 )}.
  * The child's end resumes its process, sends {@code onExit ( exitCode, signal )} and releases the hold
  * ({@link ChildJobs}). Connections: 0 Integrated (the program's stdio), 1 External (pipes), 2 Ignored
- * (null device), 3 Detached (null device, a new session, no hold). Eco thread only.
+ * (null device), 3 Detached (null device, no hold; natively also a new session, which the JVM cannot
+ * give: {@link Child}, JVM difference). Eco thread only.
  */
 public final class ChildProcessManager implements Manager {
     /** The home string of {@code ChildProcess}'s commands. */
@@ -83,7 +83,7 @@ public final class ChildProcessManager implements Manager {
                     ids[2] = Streams.createSource(ch.stderr(), "pipe");
                 }
                 jobId = ChildJobs.insertSpawn(ch, router, onExit, !detached, runMs);
-            } catch (IOException | RuntimeException e) {
+            } catch (RuntimeException e) {
                 if (jobId == 0) {
                     ch.abandon();
                 }
@@ -100,7 +100,7 @@ public final class ChildProcessManager implements Manager {
                     // already failing
                 }
                 ch.closePipes();
-                throw e instanceof RuntimeException r ? r : new IllegalStateException(e);
+                throw e;
             }
         }
         // Step 2.
