@@ -122,8 +122,8 @@ endfunction()
 # Assertions in the runtime archives every program links (EcoRuntimeStatic, EcoEntryStatic,
 # EcoEmbedStatic, EcoNodeGlue) follow ECO_ASSERTS_ON, which is OFF for Release. HandleLLVMOptions
 # (above) adds -UNDEBUG to every C/C++ compile in this directory when LLVM was built with
-# assertions, as our LLVM images are, which kept assert() alive in the release bundle's runtime
-# (plans/bundle-runtime-performance.md, C). These targets include no LLVM/MLIR headers, so they
+# assertions, as our LLVM images were until 2026-12-15, which kept assert() alive in the release
+# bundle's runtime (plans/bundle-runtime-performance.md, C). These targets include no LLVM/MLIR headers, so they
 # can re-define NDEBUG; as a compile option it comes after the directory's -UNDEBUG. Targets
 # that use LLVM/MLIR headers keep LLVM's setting.
 function(eco_runtime_asserts target)

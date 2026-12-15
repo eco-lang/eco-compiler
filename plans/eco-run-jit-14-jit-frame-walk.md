@@ -1,0 +1,1977 @@
+---
+status: not-started
+updated: 2026-12-15
+---
+
+# `eco run` JIT 14: a GC stack walk over JIT frames without the linear FDE scan
+
+Part of the series indexed in `plans/eco-run-jit.md`. Rulings applied:
+
+- **M1:** invariant HEAP_101, row name `JitFrameWalk`, six fields.
+- **M8:** the acceptance lists `build/test/test`, `build/test/stress-test` and one tiny-nursery
+  stress-test run.
+- **M27:** this plan's scope: a backend check; the frame-record walk only in processes with JIT code,
+  decided by address; a differential mode everywhere; fatal corruption and early-end checks; Linux
+  x86-64 verified, macOS after a "needs a Mac" step. (M27's second item, "wrappers that cannot
+  absorb a statepoint", is void: 08 deletes the `_mlir_` wrappers before this plan lands, contract
+  3.6.)
+- **M29:** a plan places requirements only on plans that land after it; a change to code an earlier
+  plan created is a step of the later plan. Every registration of JIT code with this plan's
+  `JitCode` registry is therefore a step here, not a requirement on 08.
+- **M31 U2:** `eco run` is enabled on Windows; the Windows walk defect stays a stated defect here.
+- **Lazy-round contract** (`CONTRACT-LAZY.md`): M33b (order **01, 02, 04, 07, 08, 03, 14, 05, ...**:
+  this plan lands after 03, because its bound A2 is measured on a compiler-sized `eco-run` run;
+  until then the GC walk over JIT frames uses today's unwinder path, correct and slower), M33c
+  (platforms), M33e (no collection while the mutator is in the resolver), M33f (per-unit publish
+  order, unwind data included), contract section 4 row 14.
+
+**Changes in the lazy rewrite.** The eager draft landed before 08 and registered each loaded
+object's text with `JitCode` from `EcoJIT`'s load listener, made the `_mlir_` wrappers call
+`noinline`, checked the JIT IR path (`JITInvokePacked`) and left the slab registration and the
+bound A2 to 08. Now 08's lazy engine exists when this plan starts: there are no wrappers and no IR
+path, code lives in one code slab, every call goes through a stub, and first calls park the mutator
+in a resolver. So this plan registers the slab, the stub object and the resolver itself (three kinds
+of range), makes a GC walk that meets a stub or the resolver fatal (stubs have no frame; the
+resolver never runs a collection, M33e), adds a check-mode walk at every resolver entry that steps
+through the resolver's frame, puts the backend check on 08's in-memory emission, and measures A2 on
+a lazy and an `--eager` compiler-sized run. FDEs now grow with the functions lowered; the Fast walk
+does not depend on their number (A1), the public unwinder does (Runs, "FDE growth").
+
+## Goal
+
+When this plan is done:
+
+1. **Build-time guarantee.** Every object eco emits, AOT or JIT, has `"frame-pointer"="all"` on
+   every function that contains a `gc.statepoint`. A violation is an error before any machine code
+   is made: `checkStatepointFramePointers` runs first in every function that calls
+   `addPassesToEmitFile` (today `emitObjectFile` only; after 08 also the lazy engine's in-memory
+   emission of a unit). AOT objects stay byte-identical: the check emits nothing.
+2. **The JIT walk.** In a process that has JIT code registered (`Elm::StackUnwind::JitCode`, an
+   address registry), the GC's stack walk (Linux x86-64) works as follows:
+   - **Frames with a record in JIT code** (a frame whose return address is in the code slab and has
+     a stack-map record) are stepped by their frame record: two loads, no unwinder lookup.
+   - **Host frames** are stepped by a private, symbol-localised copy of LLVM libunwind. That copy
+     never sees the JIT's registered FDEs, so it never runs the linear scan, however many units are
+     lowered. After a run of compiled frames, it is re-seeded at the first host frame.
+   - **A JIT frame without a record** takes one counted step of the public libunwind. In the lazy
+     engine none should exist during a collection (record-less JIT code is stubs and lazy entries,
+     which have no frame); the count is 0 in A2.
+   - **A return address in a stub or in the resolver** ends a GC walk with a fatal error: stubs have
+     no frame and never call, and no collection runs while the mutator is in the resolver (M33e).
+3. **Native executables, `.so`, `.node` and embeddings keep today's walk in production.**
+4. **Fatal conditions:**
+   - a corrupt frame record (return address 0, an fp below the frame's sp, not 16-aligned, or whose
+     record `[fp, fp+16)` ends above the top of the thread's real stack);
+   - a walk that ends before reaching the program's entry frame (the walk floor);
+   - a GC walk that meets a stub or resolver return address.
+5. **Differential mode.** `ECO_GC_WALK_CHECK=1`, and every `ECO_HEAP_VALIDATE` build, run both
+   walks on every collection, in native and JIT processes alike, and abort on any difference. In a
+   JIT process they also run, without reading any slot, at every entry to the lazy resolver, so the
+   resolver's frame is stepped by both unwinders on every first call.
+6. **A new statistic** (`ECO_GC_STATS` builds, no phase timers needed) reports walk time, frames,
+   frame-record steps, re-seeds, public-unwinder lookups and resolver checks. A2 and the A2 rows of
+   09 and 11 read it.
+
+Non-goals:
+
+- Windows (M31 U2; the confirmed gap is under "Not covered").
+- macOS arm64 in production: it keeps today's walk until step 11 ("needs a Mac") passes.
+- Linux arm64: no frame-record layout guarantee (see Platforms).
+- Faster FDE registration or deregistration (09).
+- Crash backtraces and the crash reporter's own unwinding (13; this plan gives it `JitCode::kindAt`
+  and a resolver whose unwind data both unwinders have stepped).
+- Changing which functions get frame pointers (CGEN_073's stamp is unchanged; it gains an
+  enforcement check).
+
+## Depends on / provides
+
+### Used from earlier sub-plans
+
+Index Part 4 (as the contract re-orders it): 14 depends on 02, 07, 08 and 03 (and through them on
+04). 08 and 03 are being rewritten in the same round as this plan; their interfaces are taken from
+the contract (section 3) and the names marked **(08)** below must be checked against 08's landed
+text and code in step 5.0 before any edit.
+
+- **02** (`plans/eco-run-jit-02-program-start.md`):
+  - `eco::runProgram(const ProgramHooks&)` in `runtime/src/platform/ProgramStart.cpp`. Its
+    anonymous-namespace `runOnThisThread(RunState &st)` makes the one call
+    `const bool called = h.callMain(h.context, &mainValue);` (02's D5 code block), on the thread
+    that ran `alloc.initThread()`. Every host runs programs through it: native executables,
+    `eco-run`, `EcoRunner`, `ecoc -emit=jit`, `eco_embed.cpp` (02 D6). This plan wraps that one
+    call to set the walk floor (step 6).
+- **07** (`plans/eco-run-jit-07-multi-section-stackmap.md`):
+  - `StackMap::lookup()` once per walk, `StackMapLookup::find(ra)` per frame, unchanged.
+  - 07's host contract: item 1 (a unit's section is added before any of its code can be reached),
+    item 3 (removed only when no frame of it is on any stack), `removeSections` at engine teardown.
+  - 07's sections are **not** used to decide "JIT code". A section's span is "the lowest and one past
+    the highest return address its records give" (07, 'Terms'); it misses JIT code without records
+    (stubs, lazy entries, a resolver in the slab), and it cannot tell JIT from native code (native
+    executables `parseInPlace` their section). So this plan keeps its own address registry
+    (`JitCode`).
+- **08** (the lazy engine; contract section 3, M19, M33d-M33f):
+  - **The code slab** (M19): one reserved range of at most 2 GiB holding every byte the JIT loads
+    (units, the stub object, the data unit, stubs and GOT entries), reserved once at engine creation.
+    The eager draft named it `eco::jit::CodeSlab` with `range()` returning `[begin, end)` in
+    `runtime/src/jit/CodeSlab.{h,cpp}` **(08)**.
+  - **The stub object** (contract 3.4), made up front, before `main`: for each defined function `n`
+    a stub `n` (one indirect jump through `__eco_slot.n`, no frame, no call, no record) and the lazy
+    entry the slot points at until the unit is published. Where it lies (in the slab per M19) and how
+    08 knows its bounds **(08)**.
+  - **The resolver** (contract 3.2): the code the lazy entries reach, which saves every argument
+    register, calls `extern "C" void *eco_jit_resolve(uint32_t functionIndex)` on the mutator
+    thread, blocks until the unit is published, restores the registers and jumps to the body. Its
+    name, whether it is host assembly or bytes in the stub object, and its unwind data **(08)**.
+  - **Per-unit publication** (M33f): object linked in the slab; 07's `addSection`; unwind data
+    registered (today `EcoSectionMemoryManager::registerEHFrames` calls `__register_frame` once per
+    FDE, `runtime/src/jit/EcoJIT.cpp:160-177`); tooling events; instruction cache; slot stores;
+    mutator released. Units are never freed; `eco-run`'s engine is never destroyed; `EcoRunner`'s
+    and `ecoc`'s engines are destroyed after their program ran **(08)**.
+  - **Unit emission to memory**: the unit is lowered by the partition worker of `runEcoBackend`
+    (contract 3.6) and emitted to memory; the function that calls `addPassesToEmitFile` for it
+    **(08)** (the eager draft called it `emitObjectBuffer`).
+  - **What 08 deletes** (contract 3.6): `BackendKind::JITInvokePacked`, the `_mlir_` wrappers
+    (`packFunctionArguments`), the IR path of `EcoJIT`. So no record-less wrapper frame exists, and
+    `eco_main` is called through its stub directly by `callMain` (02's hook table).
+- **03** (`plans/eco-run-jit-03-host-binary.md`): the `eco-run` executable, CMake target `eco-run`
+  (the eager draft built it as `build/runtime/src/codegen/eco-run` from
+  `runtime/src/jit/EcoRun.cmake`) **(03)**; its command line (contract 3.8: `-O0`..`-O3`,
+  `--jit-threads`, `--eager`, `--program-name`, ...); `eco-run [options] <program.mlir> [-- guest
+  args]`.
+
+### Changes to code that earlier plans created (steps of this plan, M29)
+
+| file (creator) | change | step |
+|---|---|---|
+| `runtime/src/codegen/EcoBackend.{h,cpp}` (today) | `checkStatepointFramePointers`, called at the top of `emitObjectFile` | 1 |
+| 08's unit emission function **(08)** | the same call before its `addPassesToEmitFile` | 1 |
+| 08's engine creation and destruction **(08)** | `JitCode::add` for the slab (`Code`), the stub object (`Stubs`) and the resolver (`Resolver`); `JitCode::remove` of the three in the engine's destructor | 5 |
+| 08's resolver code **(08)** | an end label if it has none (host assembly); nothing else | 5 |
+| 08's `eco_jit_resolve` **(08)** | first statement: the check-mode walk (`checkStackWalkHere`) | 7 |
+| `runtime/src/jit/EcoRun.cmake` (03) | `target_link_libraries(eco-run PRIVATE eco::private_unwind)` | 4 |
+| `runtime/src/codegen/CMakeLists.txt` (today; 08 may have moved the engine into its own library) | `ecoc` and `EcoRunner` (INTERFACE) link `eco::private_unwind` | 4 |
+| `runtime/src/platform/ProgramStart.cpp` (02) | `callMainWithWalkFloor` around `runOnThisThread`'s `callMain` call | 6 |
+
+**The JIT hosts when this plan lands.** All of them run 08's lazy engine (M33b: 08 is the first
+engine `eco-run` has and is proven inside `EcoRunner`, `stress-test` and `ecoc -emit=jit`), so the
+one registration in the engine (step 5) covers every host.
+
+| host | engine compiled into | `JitCode` source | private unwinder linked by |
+|---|---|---|---|
+| `eco-run` (03) | its driver library **(03)** | step 5, engine creation | step 4, `EcoRun.cmake` |
+| `ecoc -emit=jit` | `ecoc` (`runtime/src/codegen/CMakeLists.txt:411` compiles `EcoJIT.cpp` today) | step 5 | step 4, `ecoc` |
+| `EcoRunner` | `obj.EcoRunner` (`:526` today) | step 5 | step 4, `EcoRunner` INTERFACE |
+| `build/test/test`, `build/test/stress-test` | through `EcoRunner` (whole-archived, `test/CMakeLists.txt:313-322`, `:389-407`) | step 5 | `EcoRunner`'s INTERFACE item |
+
+### Provided to later sub-plans
+
+| what | where | used by |
+|---|---|---|
+| `Error eco::checkStatepointFramePointers(const llvm::Module&)` | `runtime/src/codegen/EcoBackend.{h,cpp}` | every object emission path; 09, 10 if they add one |
+| `Elm::StackUnwind::JitCode::{Kind, add, remove, contains, kindAt, any}` | `runtime/src/allocator/StackUnwind.{hpp,cpp}` | the engine (this plan's step 5), 09 (same slab), 13 (crash-report labels) |
+| `eco::private_unwind` (INTERFACE target carrying the private libunwind object) | new `cmake/EcoPrivateUnwind.cmake` | `ecoc`, `EcoRunner` (INTERFACE), `eco-run` |
+| `ThreadLocalHeap::setStackWalkFloor(uintptr_t)` | `runtime/src/allocator/ThreadLocalHeap.hpp` | `runProgram` (02's file, edited here) |
+| `ThreadLocalHeap::checkStackWalkHere(const char *where)` | the same | `eco_jit_resolve` (08's file, edited here) |
+| env var `ECO_GC_WALK_CHECK=1` (runtime diagnostic, M27) | `ThreadLocalHeap.cpp` | acceptance runs of 09, 11; 06's smallest-unit leg |
+| GC statistics block `Stack walk (HEAP_101):` | `GCStats.{hpp,cpp}`, printed by `GCStats::print()` in every `ECO_GC_STATS` build | the bound A2 |
+
+### Requirements on later sub-plans (05, 06, 09-13 only, M29)
+
+- **06:** the smallest-unit stress leg (`ECO_JIT_UNIT_MAX_OPS` minimal, nearly every call through a
+  stub and a first call into the resolver) runs with `ECO_GC_WALK_CHECK=1`, so the resolver
+  check-walk of step 7 runs at nearly every function's first call in the parity corpus (open
+  question 1).
+- **09:**
+  - keep eh-frame registration with the public libunwind (`EHFrameRegistrationPlugin` is fine);
+  - keep the three `JitCode` registrations of step 5 (the slab is 08's object; under JITLink the same
+    slab is allocated from, M19); JITLink has no RuntimeDyld listener, which this plan does not use;
+  - keep `checkStatepointFramePointers` first in any new emission function;
+  - show A2 under JITLink (the A2 commands of this plan, with `ECO_JIT_LINKER` set as 09 defines).
+- **10:** its per-unit object transform runs after code generation and changes no frame layout;
+  nothing more is needed. If it adds an IR pass, the check runs after it (it is first in emission).
+- **11:** cached units load through the same engine into the same slab and register their FDEs as a
+  fresh unit does (M33f); show A2 on a warm-cache run.
+- **12** (measurement and design only): its design for re-lowering hot functions keeps `JitCode`'s
+  contract: new code lies inside the slab registered before the guest starts; never `JitCode::add`
+  or `remove` while the guest runs; replaced bodies are never freed while a frame can exist (07
+  item 3).
+- **13:**
+  - the crash reporter may label a pc with `JitCode::kindAt` (stub, resolver, JIT code); the
+    resolver's unwind data is the one both unwinders step in step 7's check walk;
+  - the release builds need `ld.lld` and `llvm-objcopy` at configure time (step 4 names them);
+  - Windows documentation lists the gap under "Not covered" (M31 U2: a known defect of the enabled
+    `eco run` on Windows).
+
+## Current state (verified 2026-12-15)
+
+Line numbers are of today's tree. 02, 04, 07, 08 and 03 land before this plan and edit some of the
+files cited (02: `ProgramStart.cpp`, the hosts' hook bodies; 07: `StackMap.{hpp,cpp}` and one comment
+in `ThreadLocalHeap.cpp`; 08: `EcoJIT.{h,cpp}`, `EcoBackend.cpp`, the hosts; 03: `eco-run`). The
+walk, the cursor and the statistics files below are edited by no earlier plan except 07's one
+comment.
+
+### The walk today
+
+- **`ThreadLocalHeap::collectStackRootsFromStackMap`** (`ThreadLocalHeap.cpp:1468-1537`):
+  - `lookup()` once (`:1472`);
+  - the context captured in its own frame (`:1497`), or the HEAP_096 transition frame;
+  - `Cursor cur(...)` (`:1498`);
+  - `do { ++frames_walked; ip = cur.ip(); rec = sm.find(ip + 0); … } while (cur.step());`
+    (`:1502-1537`). Only `Indirect` locations are read (`:1513`); a `getRegister` failure is
+    skipped silently (`:1517-1519`); heap slots are pushed (`:1534`).
+  - Callers: `minorGC` (`:861`), `majorGC` (`:964`), `startMarkCycle` (`:1185`).
+  - The function is outside every TLA-REGION (the last region in the file ends at `:1423`).
+- **The cursor (POSIX):**
+  - `StackUnwind.hpp:62-90`;
+  - `StackUnwind.cpp`: `unw_init_local` `:111`, `unw_step` `:117`, `unw_get_reg` `:129`, `:142`.
+    The DWARF↔libunwind numbering is the identity (`:94-98`).
+  - `captureHere` uses `unw_getcontext` (`StackUnwindCapture.hpp:35`).
+- **Windows:** `RtlLookupFunctionEntry` + `RtlVirtualUnwind`; `step` returns false at a pc with no
+  function entry (`StackUnwind.cpp:59-68`).
+- **Statistics:** `stack_walk_ns`, `frames_walked` and `frames_matched` are recorded only under
+  `ENABLE_GC_PHASE_TIMERS` (`ThreadLocalHeap.cpp:862-866`). They are printed only by
+  `printThreadedGcBlocks` (`GCStats.cpp:2207-2208`, `:2248-2254`), which `print` calls only with
+  phase timers (`GCStats.cpp:1314-1316`; declared `GCStats.hpp:1250-1252`). `build` has
+  `ECO_GC_STATS` ON and phase timers OFF.
+- **How per-thread stats are combined:** a `ThreadLocalHeap`'s `GCStats stats_`
+  (`ThreadLocalHeap.hpp:626`) is merged with `GCStats::combine` (`GCStats.cpp:777`) at thread
+  cleanup (`Allocator.cpp:383-385`, `:1113-1115`).
+- **The transition frame** (HEAP_096): `ThreadLocalHeap::hostBoundary()`/`setHostBoundary`
+  (`ThreadLocalHeap.hpp:491-492`); while set, the walk starts there (`ThreadLocalHeap.cpp:1498`).
+
+### Frame pointers and where a statepoint can lose one
+
+- **The stamp** (CGEN_073): `runRS4GCAndMaybeFramePointers` (`EcoBackend.cpp:1063`) stamps
+  `frame-pointer=all` right after RS4GC on every definition containing a statepoint or a call to
+  `eco_gc_push_stack_range` (`EcoBackend.cpp:1128-1182`).
+- **The optimiser runs after the stamp** on the partition path, which 08's unit lowering reuses
+  (contract 3.6): partition RS4GC (`:5619-5622`), then partition opt (`optimizePartitionModule`,
+  `:5624-5631`), then `emitObjectFile` (`:5636`); the same order in the fallback split
+  (`:752-771`). So the inliner can move a statepoint into a function after the stamp.
+- **Evidence that it does not happen today, outside the old wrappers** (eager-round census,
+  `jit-series/14/census2/`, 439 of the 1,699 E2E MLIR artifacts, `ecoc -emit=llvm`, the stamp
+  emulated, `opt -O0/-O2/-O3`): every violation was an `_mlir_` wrapper; with the wrappers' calls
+  `noinline`, 0 violations among 48,913-48,961 statepoint functions at every level. AOT: the
+  compiler binary `stats-lowering-mem/base.elf` has 231,701 / 231,701 records with CFI
+  `CFA=RBP+16`. The wrappers are gone after 08 (contract 3.6), so neither census needs a rerun;
+  step 1 runs the check over the real pipelines instead (its checks).
+- **Other ways a statepoint could reach an unstamped function:**
+  - *Outlining:* the x86-64 codegen pipeline has no Machine Outliner (`llc -O3
+    --debug-pass=Structure` lists none), and eco runs no IR outliner. The check runs on IR, after
+    the last IR pass, before codegen.
+  - *Merged functions:* `MergeFunctions` is not in eco's pipelines nor in the default `-O2/-O3`
+    pipelines. If one were added, the check covers it.
+  - *Thunks:* `$cap` copies and fast-call clones are made in MLIR, before RS4GC, and are stamped
+    like any other function; so are 08's per-unit import copies (contract 3.3).
+  - *`__eco_init_globals`* has no `gc` attribute (`census2/a.ll`), registers global roots and the
+    type graph (`runtime/src/codegen/Passes/EcoToLLVMGlobals.cpp:15-30`), and runs before
+    `callMain`, without a walk floor.
+
+### Object emission paths (where the check goes)
+
+- **Every AOT object goes through `emitObjectFile`** (`EcoBackend.cpp:415-434`). Its own comment
+  (`:144-153`) calls it "the emitObjectFile funnel": serial, whole-module, both parallel-split
+  variants, single-object inline pipeline. Callers: `:5636` (serial, deferred RS4GC, EcoSplit
+  partitions), `:771` and `:822` (fallback `SplitModule`).
+- **`addPassesToEmitFile` appears only in `emitObjectFile`** (`EcoBackend.cpp:426`) today, and
+  `TMOwningSimpleCompiler` only in `EcoJIT.cpp:420` (grep over `runtime`, `test`, 2026-12-15). 08
+  adds the in-memory emission of a unit and deletes the IR path (`JITInvokePacked`,
+  `EcoBackend.cpp:5644-5660` today, and ORC's `TMOwningSimpleCompiler`). Step 1 places the check by
+  grep, so it does not depend on 08's function name.
+- **`DumpLLVMText`** (`ecoc -emit=llvm`) emits no object.
+
+### Unwind data of JIT code, and the FDE count
+
+- Today each loaded object's `.eh_frame` is registered FDE by FDE: `registerEHFrames` walks the
+  section and calls `__register_frame(P)` for every entry whose CIE pointer is not 0
+  (`EcoJIT.cpp:160-177`). Windows registers nothing (`EcoJIT.cpp:45-54`).
+- LLVM libunwind keeps dynamically registered FDEs in one flat array (`DwarfFDECache`,
+  `UnwindCursor.hpp:144-171`): `add` appends under a write lock, growing by doubling
+  (`:197-217`); `findFDE` scans it from the start under a read lock (`:181-194`), and `step` reaches
+  it only after the static lookup failed (`:2995-2999`). Source copy
+  `jit-series/09/src/` (that it is the exact revision of `/opt` is UNVERIFIED; `/opt` ships no
+  sources; behaviour matched in both spikes).
+- **In the lazy engine the count grows with the functions lowered** (M33f registers unwind data per
+  unit): one FDE per function of each published unit, import copies included, plus whatever the stub
+  object and the resolver register. A compiler run lowers up to the program's 67,646 functions
+  (07, 'Current state'); `--eager` registers all of them before `main`.
+- **Measured (Runs, "FDE growth", this round):** `__register_frame` costs 41-63 ns per FDE at any
+  count up to 256,000 (amortised append). A public lookup of the newest FDE (the end of the array)
+  costs 0.86 µs at 1,000 FDEs, 10 µs at 16,000, 81 µs at 64,000 and 369 µs at 256,000; of the
+  oldest, 0.21-0.25 µs at any count; of a host pc (static `eh_frame_hdr` lookup first), 0.16-0.17
+  µs at any count. So every public lookup of a JIT pc costs time linear in the FDEs registered
+  before it, and in a lazy run the units lowered late cost the most.
+
+### The private copy's ingredients
+
+- `/opt/llvm-mlir/lib/x86_64-unknown-linux-gnu/` has `libunwind.so` and `libunwind.a` (PIC).
+- `cmake/LLVMLibunwind.cmake`:
+  - picks the `.a` under `ECO_STATIC` and the `.so` otherwise (`:95-113`);
+  - search prefixes from `LLVM_INSTALL_PREFIX`, `LLVM_LIBRARY_DIR` and `CMAKE_PREFIX_PATH`;
+  - `LLVM_LIBUNWIND_LIBRARY_DIR` at `:158`; in `build` the library is
+    `/opt/llvm-mlir/lib/x86_64-unknown-linux-gnu/libunwind.so` (`build/CMakeCache.txt:532`).
+  - The top-level `CMakeLists.txt` includes it inside `if(NOT ECO_FRONTEND_ONLY)` (`:47-49`).
+    `cmake_minimum_required(VERSION 3.20)` (`:1`): `add_dependencies` on an INTERFACE library
+    (3.19) and cross-directory `GENERATED` sources (policy CMP0118, 3.20) both work.
+- **Stage D** (`ECO_GLIBC_OUTPUT_RUNTIME`):
+  - It is an archive-only configure (`docker/static-build.Dockerfile:149-163`) that builds the
+    archives users' `.so`/`.node` outputs link.
+  - It gates off MLIR, and with it `ecoc`, `EcoRunner` and the `eco-run` CMake
+    (`runtime/src/codegen/CMakeLists.txt:47-614`, `:1554-1631`).
+  - Its libunwind is apt `libunwind-21-dev` (`static-build.Dockerfile:102-142`).
+- **The musl release image** installs Alpine's `llvm-libunwind-static` and `lld`
+  (`static-build.Dockerfile:176-191`) as well as `/opt/llvm-mlir`'s full install (built with
+  `LLVM_ENABLE_RUNTIMES="libunwind"` and `lld`, `docker/llvm-alpine.Dockerfile:76-84`; copied at
+  `static-build.Dockerfile:225`, `/opt/llvm-mlir/bin` first on `PATH` at `:235`). Which
+  `libunwind.a` `LLVM_LIBUNWIND_LIBRARY` resolves to there is UNVERIFIED (no musl image here).
+  Step 4's configure message prints it.
+- **Spike (2026-12-15, `jit-series/final/14/`):** step 4's exact `ld.lld -r` and `llvm-objcopy`
+  commands on `/opt`'s `libunwind.a` give an object that exports exactly the four `ecopu_*`
+  names, and `check-private-unwind.sh` (step 4) links and runs it beside the static archive with
+  `cc` and `clang`.
+
+### LLVM libunwind behaviour (the same source copy)
+
+- **`step`** moves the registers, then looks up the **new** pc (`UnwindCursor.hpp:3455`).
+  - Lookup order: `findUnwindSections` (`AddressSpace.hpp:506`), then the dynamic FDE cache
+    `findFDE(kSearchAll, pc)`, a linear scan (`UnwindCursor.hpp:181-194`, `:2999`).
+  - When nothing is found, `step` returns 0 with the registers already moved.
+- **`unw_set_reg(IP)`** adds the current info's args_size to SP, then looks up the new IP
+  **without** backing up one byte (`setInfoBasedOnIPRegister(false)`, `libunwind.cpp:172-175`).
+  `step` backs up (`UnwindCursor.hpp:2921-2928`).
+- **Registration:** `__register_frame` → `__unw_add_dynamic_fde` (`libunwind.cpp:356-358`).
+
+## Design
+
+### 1. The backend check
+
+New function in `EcoBackend.cpp`, declared in `EcoBackend.h` next to
+`runRS4GCAndMaybeFramePointers` (`:144`):
+
+```cpp
+// CGEN_073, HEAP_101: every defined function that contains a gc.statepoint carries
+// "frame-pointer"="all", so a stack walk may leave its frames by their frame record. Runs after the
+// last IR pass, before object emission. Read-only: emits and changes nothing.
+llvm::Error checkStatepointFramePointers(const llvm::Module &m);
+```
+
+```cpp
+Error checkStatepointFramePointers(const Module &m) {
+    for (const Function &f : m) {
+        if (f.isDeclaration())
+            continue;
+        if (f.getFnAttribute("frame-pointer").getValueAsString() == "all")
+            continue;
+        for (const BasicBlock &bb : f)
+            for (const Instruction &i : bb)
+                if (isa<GCStatepointInst>(i))
+                    return createStringError(std::errc::invalid_argument,
+                        "[gc-fp] function '%s' contains a statepoint but not "
+                        "\"frame-pointer\"=\"all\" (CGEN_073, HEAP_101)",
+                        f.getName().str().c_str());
+    }
+    return Error::success();
+}
+```
+
+Where it runs: first in **every function that calls `TargetMachine::addPassesToEmitFile`**, before
+the call-census instrumentation and the pass manager:
+
+```cpp
+if (auto err = checkStatepointFramePointers(m))
+    return err;
+```
+
+- `emitObjectFile` (`EcoBackend.cpp:415`): serial, deferred-RS4GC, EcoSplit partition workers
+  (`:5636`), the fallback split (`:771`, `:822`) and single-object emission.
+- 08's in-memory emission of a unit **(08)**: every lazy unit, the data unit, and every unit under
+  `--eager`. If 08 emits through `emitObjectFile`'s code, there is one site.
+- What it prints: AOT drivers print the error and exit non-zero; in a partition worker it becomes
+  `emitObjectFile failed for partition <i>: [gc-fp] …` (`:771-775`); in the lazy engine a unit's
+  lowering fails, which after the guest started is M33g's `eco-run: ` line naming the function and
+  status 125, and before it the host's start-up failure.
+- **Why an `Error` and not `report_fatal_error`:** it is unit-testable in-process (test S1). Every
+  caller already fails on an error.
+- **AOT byte-identity:** the function reads the IR and returns. It is checked in step 1 with `cmp`
+  over five lowering flavours.
+
+### 2. `JitCode`: what a pc is, by address
+
+In `StackUnwind.hpp`, namespace `Elm::StackUnwind`:
+
+```cpp
+// The address ranges of JIT-made code (HEAP_101), each with a kind. Contract: (1) add a range
+// before any code in it can run; (2) remove it only when no frame of its code is on any stack and
+// its code can never run again; (3) never call add or remove concurrently with a stack walk: call
+// them on the thread that runs the program (the only thread that walks its stack, HEAP_007) or
+// while no program runs. The lazy engine adds its three ranges when it is created, before any
+// program runs, and removes them when it is destroyed; nothing adds or removes while a guest runs.
+// Not thread-safe by design: (3) orders every write before or after each walk.
+namespace JitCode {
+enum class Kind : uint8_t {
+    None,
+    Code,      // code that may have frames: the code slab (every unit, and whatever else lies in it)
+    Stubs,     // code that never has a frame and never calls: stubs and lazy entries
+    Resolver,  // the lazy resolver: has a frame, but never during a collection (M33e)
+};
+uint64_t add(uintptr_t lo, uintptr_t hi, Kind kind);   // [lo, hi), lo < hi, kind != None; id > 0
+void remove(uint64_t id);                              // unknown id: fatal
+bool contains(uintptr_t pc);     // pc lies in a Code range: the walk's "JIT code"
+Kind kindAt(uintptr_t pc);       // the most specific range holding pc: Resolver, then Stubs, then
+                                 // Code; None when no range holds it
+bool any();                      // some Code range exists
+}
+```
+
+- **Data structure.** In `StackUnwind.cpp`: a `static std::vector<Range>` (`{lo, hi, id, kind}`)
+  plus two union bounds: `[codeLo, codeHi)` over Code ranges and `[specialLo, specialHi)` over
+  Stubs and Resolver ranges. `contains` and `kindAt` return at once outside their bounds (every host
+  frame when the resolver lies in the slab; otherwise one more compare), else scan the ranges
+  linearly. The count is 3 per engine.
+- **Ranges may nest.** The stub object (Stubs) and a resolver built into it (Resolver) lie inside the
+  slab (Code); `kindAt` gives the most specific kind, `contains` stays true for them (they are JIT
+  memory), so a non-GC walk that must step a resolver frame in the slab takes the public step.
+- **No synchronisation primitive.** That keeps `StackUnwind.cpp` free of `CONC_RE` lines, so it
+  needs no census pin (`check-tla-manifest.sh:75`, rule 5).
+
+### 3. The walk: modes, cursor, loop
+
+`Cursor` gains a mode, `Walk::Unwinder` (default: every frame through the public platform
+unwinder, today's code) or `Walk::Fast`. Fast is only available when `ECO_FP_WALK` is 1
+(Linux x86-64; macOS arm64 after step 11).
+
+**Production choice** in `collectStackRootsFromStackMap`:
+
+```cpp
+const bool fast = ECO_FP_WALK && JitCode::any();     // only processes with JIT code (M27)
+```
+
+**Check mode** (`walkCheckEnabled()`: `ECO_HEAP_VALIDATE` builds, or `ECO_GC_WALK_CHECK` set and
+not `0`, read once) runs both walks from the same start context and compares them.
+
+- In a native process the Fast walk runs with `fpStepAllRecords = true`: every record frame is
+  fp-stepped, so the AOT corpus exercises the frame-record path. The production (Unwinder) result
+  is kept.
+- In a JIT process the Fast result is kept.
+
+The new header API (`StackUnwind.hpp`):
+
+```cpp
+#if !defined(_WIN32) && !defined(ECO_STUB_UNWIND) && defined(__linux__) && defined(__x86_64__)
+#define ECO_FP_WALK 1          // step 11 adds: || (defined(__APPLE__) && defined(__aarch64__))
+#else
+#define ECO_FP_WALK 0
+#endif
+
+struct StackBounds { uintptr_t lo = 0, hi = 0; };   // [lo, hi) of the calling thread's stack
+// pthread_getattr_np + pthread_attr_getstack (glibc and musl, main thread included); macOS:
+// pthread_get_stackaddr_np (the top) and pthread_get_stacksize_np. False if unavailable.
+bool currentThreadStackBounds(StackBounds &out);
+
+// A frame record at fp is usable: fp at or above the frame's sp, 16-aligned (x86-64 rbp and arm64
+// x29 always are in a frame), and the record [fp, fp+16) below the top of the stack. No test
+// against b.lo: sp only grows outwards during a walk and starts at the live stack pointer, so
+// fp >= sp already implies fp >= lo, and musl reports the main thread's lo as the extent mapped
+// when it is asked, which a deeper stack later passes.
+inline bool frameRecordPlausible(uintptr_t fp, uintptr_t sp, const StackBounds &b) {
+    return fp >= sp && (fp & 15) == 0 && fp <= b.hi - 16;
+}
+
+enum class FpStep { Moved, Corrupt };
+enum class HostStep { Moved, Outermost, NoInfo };
+enum class WalkEnd { Outermost, Floor, NoInfo, Corrupt, Forbidden };
+
+class Cursor {
+public:
+    enum class Walk { Unwinder, Fast };
+    explicit Cursor(Context &ctx, Walk walk = Walk::Unwinder);
+    ~Cursor();
+    bool fastMode() const;                      // ECO_FP_WALK && walk == Fast
+    FpStep stepFramePointer(const StackBounds &b);
+    HostStep stepHost();
+    bool step() { return stepHost() == HostStep::Moved; }   // the old interface, kept
+    uintptr_t ip() const;
+    uintptr_t sp() const;
+    uintptr_t fp() const;
+    bool getRegister(uint16_t dwarfRegNum, uintptr_t &outValue) const;  // Fast: only kDwarfSp/kDwarfFp
+    struct Counters { uint64_t fpSteps = 0, reseeds = 0, publicLookups = 0, publicFailures = 0; };
+    const Counters &counters() const;
+#if defined(__aarch64__)
+    static constexpr uint16_t kDwarfSp = 31, kDwarfFp = 29;
+#else
+    static constexpr uint16_t kDwarfSp = 7, kDwarfFp = 6;
+#endif
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+struct WalkOptions {
+    bool fpStepAllRecords = false;   // check mode in native processes
+    bool gcWalk = true;              // false only for the resolver check walk (Design 4)
+    uintptr_t floor = 0;             // 0: none; else stop before the first frame whose sp > floor
+    StackBounds bounds;
+};
+
+// Visits frames outwards. frame(cur) reads the frame's roots and returns whether it has a record.
+template <class Frame>
+WalkEnd walkFrames(Cursor &cur, const WalkOptions &o, Frame &&frame) {
+    for (bool innermost = true;; innermost = false) {
+        if (o.floor != 0 && cur.sp() > o.floor)
+            return WalkEnd::Floor;
+        if (!innermost) {
+            // ip - 1: the call instruction, so a return address at the end of a code block is not
+            // taken for the first byte of the next one (the stub object may follow a unit).
+            const JitCode::Kind k = JitCode::kindAt(cur.ip() - 1);
+            if (k == JitCode::Kind::Stubs || (k == JitCode::Kind::Resolver && o.gcWalk))
+                return WalkEnd::Forbidden;
+        }
+        const bool record = frame(cur);
+        if (record && cur.fastMode() && (o.fpStepAllRecords || JitCode::contains(cur.ip()))) {
+            if (cur.stepFramePointer(o.bounds) == FpStep::Corrupt)
+                return WalkEnd::Corrupt;
+            continue;
+        }
+        switch (cur.stepHost()) {
+        case HostStep::Moved: continue;
+        case HostStep::Outermost: return WalkEnd::Outermost;
+        case HostStep::NoInfo: return WalkEnd::NoInfo;
+        }
+    }
+}
+```
+
+- **Why `Forbidden` is right.** A stub is one indirect jump with no frame and no call (contract
+  3.4), and so is a lazy entry; no return address can point into either. The resolver calls
+  `eco_jit_resolve`, so its frame is on the stack while the mutator is parked, but no collection
+  runs then (M33e: nothing the resolver does allocates on the Elm heap or reaches a safepoint, and a
+  collection runs only on the mutator, HEAP_007). A GC walk that meets either has found a broken
+  invariant (a stale slot, a resolver that collected), which is fatal, as a corrupt frame is. The
+  check costs two compares per frame outside the special ranges' bounds.
+- **Which kind the resolver is.** If 08 writes the resolver as host assembly in the runtime, its
+  Resolver range lies outside the slab: a non-GC walk steps it with the host unwinder through the
+  host executable's own unwind tables. If 08 builds it into the stub object, its range lies inside
+  the slab: `contains` is true and it has no record, so a non-GC walk takes one counted public
+  step, through the FDE 08 registered for it. Both are handled by the same loop.
+
+**`Cursor` in Fast mode** (POSIX, `StackUnwind.cpp`). `Impl` holds:
+
+- `unw_cursor_t host`;
+- `unw_context_t *base`, the start context, still live;
+- `uintptr_t ip, sp, fp`;
+- `bool hostValid`;
+- `Api api`: `{init, step, get, set}` function pointers, private or public;
+- `Counters`.
+
+```cpp
+FpStep Cursor::stepFramePointer(const StackBounds &b) {
+    Impl &s = *impl_;
+    if (!frameRecordPlausible(s.fp, s.sp, b)) return FpStep::Corrupt;
+    const uintptr_t *rec = reinterpret_cast<const uintptr_t *>(s.fp);
+    const uintptr_t ra = rec[1];
+    if (ra == 0) return FpStep::Corrupt;          // a compiled frame always has a caller
+    s.sp = s.fp + 16; s.fp = rec[0]; s.ip = ra;
+    s.hostValid = false; ++s.counters.fpSteps;
+    return FpStep::Moved;
+}
+
+HostStep Cursor::stepHost() {
+    Impl &s = *impl_;
+    if (!fastMode()) { /* today's unw_step; read(); rc > 0 ? Moved : (ip == 0 ? Outermost : NoInfo) */ }
+    if (!s.hostValid) {
+        if (JitCode::contains(s.ip)) return s.publicStep();   // a JIT frame with no record
+        s.reseed();
+    }
+    const uintptr_t oldSp = s.sp;
+    const int rc = s.api.step(&s.host);
+    if (rc < 0) return HostStep::NoInfo;
+    s.read();
+    if (rc > 0) return HostStep::Moved;
+    if (s.ip == 0) return HostStep::Outermost;
+    if (s.sp != oldSp && JitCode::contains(s.ip)) { s.hostValid = false; return HostStep::Moved; }
+    return HostStep::NoInfo;
+}
+```
+
+- **`reseed()`** builds a fresh cursor on the start context, then sets the registers:
+
+  ```
+  api.init(&host, base);
+  api.set(&host, UNW_REG_IP, ip - 1);
+  api.set(&host, UNW_REG_SP, sp);
+  api.set(&host, UNW_X86_64_RBP, fp);
+  hostValid = true;
+  ++reseeds;
+  ```
+
+  - **Why `ip - 1`:** `set_reg(IP)` looks the pc up without backing up. The call instruction's row
+    is at ra−1, so the lookup also lands in the right function when the call is the last
+    instruction of its function. The step does not otherwise use IP: the caller's IP is read from
+    the stack. The cursor's own `ip` field keeps the true return address for the record lookup.
+  - **Why IP before SP:** `set_reg(IP)` adds the old frame's args_size to SP, and the later SP set
+    overwrites it.
+- **`publicStep()`:**
+
+  ```
+  unw_init_local(&pub, base);
+  set IP = ip - 1, SP, RBP;
+  ++publicLookups;
+  rc = unw_step(&pub);
+  ```
+
+  - `rc <= 0`: `++publicFailures`, return `NoInfo`.
+  - Otherwise: read IP, SP and RBP from `pub`; `hostValid = false`; return `Moved`.
+  - Every attempt is counted, failed ones included (M27).
+- **Choosing the API (`api`):** Fast mode uses the private copy if it is linked, else the public
+  libunwind; Unwinder mode always uses the public one. The private copy is detected through weak
+  declarations, Linux x86-64 only:
+
+  ```cpp
+  extern "C" {
+  __attribute__((weak)) int ecopu_init_local(unw_cursor_t *, unw_context_t *);
+  __attribute__((weak)) int ecopu_step(unw_cursor_t *);
+  __attribute__((weak)) int ecopu_get_reg(unw_cursor_t *, unw_regnum_t, unw_word_t *);
+  __attribute__((weak)) int ecopu_set_reg(unw_cursor_t *, unw_regnum_t, unw_word_t);
+  }
+  static bool havePrivateUnwinder() { return ecopu_step != nullptr; }
+  ```
+
+  - **One compile of `StackUnwind.cpp` serves every target**, with no per-target macro.
+  - **Native and Stage D archives link no private object.** The weak references resolve to 0,
+    which is fine in PIE, static and shared links.
+  - **JIT hosts link the object directly**, as a source of the final executable (step 4), so the
+    weak references bind to it. They never depend on archive extraction, which a weak reference
+    does not trigger.
+- **The arrival rule.** "Arrived in JIT code" is decided by address (`JitCode::contains`), not by
+  "rc 0 and sp moved". A host step that ends at a pc with no info outside JIT code is `NoInfo`: the
+  walk ends there, as today.
+
+**The FDE count does not reach the Fast walk.** The private copy has its own, empty dynamic-FDE
+cache: the engine's `__register_frame` calls bind to the public copy (step 4 renames only four entry
+points), so however many units are published, a Fast walk's host steps scan nothing, and its record
+frames are fp-stepped without any lookup. Only three paths still pay the public scan, each linear in
+the FDEs registered so far (Current state): a record-less JIT frame (`publicStep`, 0 expected), the
+Unwinder walk of check mode, and C++ exceptions through compiled frames. A1's "200,000 vs 0 FDEs"
+row bounds the Fast walk's dependence on the count; A2 runs both a lazy run (FDEs registered as
+units are lowered) and an `--eager` run (all FDEs before `main`).
+
+**The early-end rule.**
+
+- **The floor.** 02's `runOnThisThread` (inside `runProgram`) calls `h.callMain` through a new
+  `noinline` helper `callMainWithWalkFloor` (step 6), which stores `&marker` (a local of the
+  helper) as the heap's walk floor and clears it when `callMain` returns or throws (a guard
+  object's destructor).
+  - The frames above the floor are `runOnThisThread`, `runProgram` or the program thread's entry,
+    and their callers: host C++ with no stack-map records (02 D5).
+  - The Fast walk and the check-mode walks stop at the first frame with `sp > floor`
+    (`WalkEnd::Floor`).
+- **What is fatal** (in `collectStackRootsFromStackMap`):
+  - `Corrupt` from a Fast walk, always:
+    `[gc] FATAL: stack walk: corrupt frame record at fp=%p (sp=%p, ip=%p, stack [%p,%p)) (HEAP_101)`;
+  - `NoInfo` while a floor is set, from a Fast walk (always) or from either walk in check mode:
+    `[gc] FATAL: stack walk ended early at ip=%p sp=%p, below the walk floor %p (%s walk) (HEAP_101)`;
+  - `Forbidden` from any GC walk (it can occur only in a process with JIT code):
+    `[gc] FATAL: stack walk met a return address in %s code at ip=%p (HEAP_101, HEAP_102)`, with
+    `%s` = `stub` or `resolver`.
+
+  Without a floor (a GC outside `runProgram`: unit tests, and the exit major after `callMain`),
+  `NoInfo` is accepted as today. It catches exactly the Windows/macOS failure class (a walk that
+  stops at a frame it cannot step), during program runs. It also makes fatal a case that is
+  silent today: a GC beneath a host frame that has no unwind information (musl's `configure` turns
+  unwind tables off by default; UNVERIFIED for Alpine's package), below compiled frames; today the
+  walk stops there and their roots are missed.
+- **The production Unwinder walk** (native processes) keeps today's behaviour: no floor stop, no
+  new fatal (`JitCode` is empty there, so `Forbidden` cannot occur).
+- **The stack bounds.** They come from `currentThreadStackBounds` on the first walk of each
+  `ThreadLocalHeap` that needs them (the walk always runs on the heap's own thread, 07, 'Current
+  state', "Users").
+  - They are cached in `stack_bounds_`. Only `hi` is used (see `frameRecordPlausible`); `hi` of a
+    thread never changes. On glibc the main thread's query reads `/proc/self/maps` once (it
+    allocates with `malloc`, which a GC pause may do).
+  - If the bounds cannot be obtained and a Fast walk is needed:
+    `[gc] FATAL: cannot read this thread's stack bounds (HEAP_101)`. glibc and musl both
+    implement `pthread_getattr_np` for every thread, the main thread included.
+
+**Root reading in Fast mode.** A record frame whose location base register is not `kDwarfSp` or
+`kDwarfFp` is fatal:
+
+```
+[gc] FATAL: stack-map location base register %u at ip %p is neither sp nor fp (HEAP_101)
+```
+
+Unwinder mode keeps today's silent skip.
+
+### 4. Differential mode, and the resolver check walk
+
+- **When.** `walkCheckEnabled()` true. The cost when off is one static `bool` per walk and per
+  resolver entry.
+- **Both walks** run from the same start context with the same `StackMapLookup`, the same slot
+  filter (Indirect, not a constant, not null, `isInHeap` after `resolve`) and the same floor.
+- **Trace** (new header-only `runtime/src/allocator/StackWalkCheck.hpp`):
+  `struct Trace { std::vector<Frame> recordFrames; std::vector<void *> slots; WalkEnd end; };`
+  with `Frame {ip, sp, fp}`.
+- **`firstDifference(fast, unwinder)`** compares:
+  - the ordered record frames (ip, sp, fp);
+  - the ordered slots;
+  - `end`, where Floor and Outermost count as equal "clean" ends, NoInfo matches only NoInfo
+    at the same last ip, and Forbidden matches nothing (it is fatal before any comparison).
+
+  On a difference: print
+  `[gc] FATAL: stack walk check (HEAP_101): <difference>; fast: <up to 8 frames>; unwinder: <up to 8 frames>`
+  and `std::abort()`.
+- **`classifyWalkEnd(WalkEnd end, bool floorSet, bool fastWalk, bool checking)`**, also in
+  `StackWalkCheck.hpp`, pure, returns `enum class EndVerdict { Accept, FatalCorrupt, FatalEarly,
+  FatalForbidden }`: `Forbidden` → `FatalForbidden` (any walk); `Corrupt` from a Fast walk →
+  `FatalCorrupt`; `NoInfo` with `floorSet` and (`fastWalk` or `checking`) → `FatalEarly`;
+  otherwise `Accept`. `collectStackRootsFromStackMap` calls it for every walk and prints the §3
+  messages; step 3 writes the same rules inline and step 7 replaces them with the call.
+- **The resolver check walk.** `void ThreadLocalHeap::checkStackWalkHere(const char *where)`:
+  returns at once unless `walkCheckEnabled()`; otherwise, on the calling (mutator) thread, takes
+  the same start as the GC walk (the transition frame if set, else its own captured context), takes
+  `globalStackMap().lookup()`, and runs both walks with `gcWalk = false` and the current floor,
+  **reading no slot**: the trace holds record frames and the end only. It aborts with
+  `[gc] FATAL: stack walk check at <where> (HEAP_101): …` on a difference or on an end
+  `classifyWalkEnd(..., checking = true)` does not accept, and counts one `resolver_checks`.
+  - 08's `eco_jit_resolve` calls it first, with `"eco_jit_resolve"` (step 7). The stack then is:
+    `checkStackWalkHere`, `eco_jit_resolve`, the resolver's frame, the calling unit's frame (its call
+    to the stub is a statepoint, so it has a record), and the rest of the program's frames to the
+    floor. So every first call of a function steps the resolver's frame with the private copy (or
+    a public step, if the resolver lies in the slab) and with the public unwinder, and compares
+    them: the resolver's unwind data is checked on every first call, as 13's crash reporter needs
+    it to be.
+  - **M33e holds.** The walk allocates only with `malloc` (its trace vectors), never on the Elm heap,
+    and reaches no safepoint; it pins the stack map (07) without waiting for anything. Its stack use
+    is a few KB on the mutator stack (two cursors and the trace), far from M33d's concern (LLVM
+    code generation), and only in check mode.
+  - **Cost.** Two walks per first call, the Unwinder walk paying the public FDE scan per JIT frame
+    (Current state). Check mode is a diagnostic; at compiler size it is slow by design.
+- **What check mode cannot see:** the start context, the lookup, the slot filter and host frames up
+  to the first compiled frame are shared by both walks.
+
+### 5. Statistics (bound A2)
+
+- **New struct in `GCStats.hpp`:**
+
+  ```cpp
+  struct StackWalkStats {
+      uint64_t walks = 0, fast_walks = 0, checked_walks = 0, resolver_checks = 0;
+      uint64_t ns = 0, ns_max = 0;                 // the production walk only
+      uint64_t frames = 0, record_frames = 0, fp_steps = 0, reseeds = 0;
+      uint64_t public_lookups = 0, public_failures = 0;
+      void combine(const StackWalkStats &o);       // sums; max for ns_max
+  };
+  ```
+
+  The struct goes before `struct MinorGCRecord` (`GCStats.hpp:177`); `GCStats` gains the public
+  member `StackWalkStats stack_walk;` beside its other totals and
+  `void printStackWalkBlock() const;` beside `printThreadedGcBlocks` (`GCStats.hpp:1252`).
+  `GCStats::combine` (`GCStats.cpp:777`) adds `stack_walk.combine(other.stack_walk);`, so the
+  per-thread values reach the printed total through the existing merges
+  (`Allocator.cpp:383-385`, `:1113-1115`).
+- **Recorded** in `collectStackRootsFromStackMap` and `checkStackWalkHere` under
+  `#if ENABLE_GC_STATS`, outside every TLA-REGION. The production walk is timed with
+  `std::chrono::steady_clock`, two reads per walk.
+- **Printed** by `printStackWalkBlock()`, which `GCStats::print()` calls unconditionally right
+  before the comment `// ========== Sub-record blocks; each prints only when it has data` and
+  its `#if ENABLE_GC_PHASE_TIMERS` (`GCStats.cpp:1313-1316`). It prints nothing when
+  `stack_walk.walks == 0` and `resolver_checks == 0`. Means are `ns / walks / 1000.0` and
+  `frames / walks`, printed with `%.3f`:
+
+  ```
+  Stack walk (HEAP_101):
+    walks:                 <walks> (frame-record <fast_walks>, checked <checked_walks>)
+    time per walk:         mean <x> us, max <y> us
+    frames per walk:       mean <f>; record frames <r>; frame-record steps <s>
+    host unwinder re-seeds:  <z>
+    public unwinder lookups: <a> (failed <b>)
+    resolver walk checks:    <c>
+  ```
+
+  The last line is printed only when `resolver_checks > 0`. `print` writes to `std::cout`, after
+  the guest's output. Read the block from the end of stdout.
+
+### 6. Platforms
+
+| platform | production walk | check mode | private copy |
+|---|---|---|---|
+| Linux x86-64 glibc (`build`, `dev`, static glibc) | Fast when `JitCode::any()`, else today's | both walks; the resolver check walk | linked into `ecoc`, `EcoRunner` consumers, `eco-run` |
+| Linux x86-64 static musl (release) | same | same | same, from the musl build's `libunwind.a` |
+| Stage D glibc archives (`ECO_GLIBC_OUTPUT_RUNTIME`) | today's (no JIT in `.so`/`.node`) | both walks (Fast through the public libunwind) | not built |
+| macOS arm64 | today's until step 11 passes; `eco-run` is eager there until 08's Mac step (M33c), so no resolver frame exists before it | today's walk only (`ECO_FP_WALK` 0) | never (the system unwinder is used) |
+| Windows | unchanged (M31 U2); `eco-run` is eager (M33c) | unchanged | never |
+| Linux arm64 | today's | today's | never: LLVM's AArch64 Linux frame record is not at CFA−16 |
+
+### 7. Not covered (stated defects and limits)
+
+- **Windows JIT walk (confirmed in the eager round).** `EcoSectionMemoryManager::registerEHFrames`
+  is a no-op on Windows (`EcoJIT.cpp:45-54`), and nothing in the tree calls `RtlAddFunctionTable`.
+  - `Cursor::step` returns false at the first pc without a function entry
+    (`StackUnwind.cpp:59-68`).
+  - So a GC under the Windows JIT reads roots of the innermost JIT frame and of no deeper one. Any
+    minor GC under a nested JIT call chain then leaves stale pointers.
+  - The comment in `cmake/LLVMLibunwind.cmake:34-39`, `:43` ("RtlAddFunctionTable") is false;
+    13 fixes it.
+  - `eco run` is enabled on Windows (M31 U2), so a program run with `eco run` on Windows can
+    corrupt its heap under collection until this is fixed; the fix is not in the series unless the
+    user adds it. This plan changes nothing on Windows. The JIT E2E suite passing on Windows is not
+    evidence of correctness.
+- **macOS arm64:** the frame-record walk is off until step 11.
+- **Code that is never executed** may carry stack-map records with arbitrary CFI (the eager round's
+  `-O0` unreachable-block case: `census2/nc/o.s:792-794`). No walker meets it.
+
+### Alternatives considered
+
+| option | why it loses |
+|---|---|
+| (a) fp-step plus the **public** libunwind for host frames | Every host→compiled arrival scans: 7.0 µs per compiled frame at one crossing per 10 frames, 38 µs at one per 2 (70k FDEs). In a lazy run the cost also rises over the run as units are lowered |
+| (b) register a sorted table / eh_frame_hdr | No such entry point in LLVM libunwind on Linux |
+| (c) patch libunwind | Rebuild of `/opt/llvm-mlir` and the images, plus a patch to carry |
+| (d) make JIT code visible to `dl_iterate_phdr` | No `dlopen` in static musl; interposing libc is fragile |
+| (e) eco-owned CFI interpreter | Not needed for compiled frames; a reimplementation for host frames |
+| (f) stop registering JIT FDEs | Breaks exceptions through compiled frames, check mode, and 13's crash report |
+| (g) one walker for native and JIT in production | Saves about 0.07 ms of a 0.10 ms native walk (0.2 % of GC time) and exposes every shipped executable to the new path. Check mode tests it on the native corpus instead |
+| (h) "JIT code" from 07's section spans | Spans are record return-address spans (07, 'Terms') and miss record-less JIT code (stubs, lazy entries, a resolver in the slab); native code adds sections too |
+| (i) a per-target `ECO_PRIVATE_UNWIND` compile of `StackUnwind.cpp` | `EcoRuntimeStatic` is shared by `eco-run` and native outputs; one compile with weak references serves both |
+| (j) link the private object together with a **static** public `libunwind.a` everywhere | It works (eager-round reviewer: 0.20 µs vs 7.1 µs) but changes how the dev tree links the public unwinder. Kept as a build check (step 4), not as the design |
+| (k) "early end" by distance to the stack top | The main thread's top holds argv/env/auxv (unbounded). The floor is exact |
+| (l) register each published unit's text with `JitCode` | Thousands of ranges, written from compile threads (contract 3.5), which `JitCode`'s contract (3) forbids without locks; the slab registered once covers every unit (M19) |
+| (m) leave stubs and the resolver unregistered | A stub or resolver pc in a GC walk would be taken for JIT code without a record (public step) or for host code, hiding a broken M33e or a stale slot; registering them makes it fatal, and gives 13 its labels |
+
+## Implementation steps
+
+Rules for every step:
+
+- **Builds:** `cmake --build build --target <t>`.
+- **Tests:** a test binary runs once, with output to `/tmp/s14-<step>.txt`, read with
+  `grep`/`tail`. Never two test binaries of this tree at once.
+- **The lazy and eager legs.** `EcoRunner` runs the JIT E2E suite lazily by default;
+  `EcoRunner::Options::eager` runs it eagerly (contract 3.8). How a command line selects the eager
+  leg is 08's (contract 3.8 names `ECO_JIT_EAGER=1` for `eco-run`; that `EcoRunner` reads it too is
+  UNVERIFIED until 08 lands; step 0 records the switch 08 provides). "Both legs" below means one
+  run of each, one after the other.
+- **Canary:** `test/scripts/check-tla-manifest.sh .` after every runtime step, with expected
+  exit 0. If it fails: "TLA canary procedure" below.
+- **The tree is green after each step:**
+  - `build/test/test` totals equal the Step 0 baseline on both legs;
+  - `build/test/stress-test` totals equal the baseline.
+
+### Step 0: baselines
+
+1. `cmake --build build --target test stress-test eco-boot-native ecoc eco-run`.
+2. Read 08's landed text for the eager-leg switch of `EcoRunner` and write it into Runs. Then
+   `build/test/test 2>&1 | tee /tmp/s14-base-test.txt` and the eager leg into
+   `/tmp/s14-base-test-eager.txt`. Record both final totals lines in Runs.
+3. `build/test/stress-test 2>&1 | tee /tmp/s14-base-stress.txt`. Record the totals.
+4. Copy the backend's current binary: `mkdir -p /tmp/s14 && cp
+   build/runtime/src/codegen/eco-boot-native /tmp/s14/eco-boot-native.before`.
+5. **The inputs of step 1's byte-identity check** (`IN` below): every file of
+   `build/compiler/build-kernel/bin/eco-compiler-boot.mlir` (exists only after a bootstrap; it
+   did not on 2026-12-15), `build/test/eco-divergence/eco-stuff/mlir/WideCtor1100Test.mlir` and
+   `build/test/eco-system/eco-stuff/mlir/HashTypedTest.mlir` (the two largest E2E artifacts,
+   1.9 MB and 0.6 MB) that exists. Determinism control, for each `IN`:
+
+   ```
+   for i in 1 2; do /tmp/s14/eco-boot-native.before $IN -emit=obj -o /tmp/s14/ctl$i.o; done
+   cmp /tmp/s14/ctl1.o /tmp/s14/ctl2.o
+   ```
+
+   Expected: `cmp` prints nothing (exit 0). If it differs, step 1's byte-identity check compares
+   `llvm-objdump -d --no-show-raw-insn` text plus `llvm-readelf -S` section sizes instead of
+   `cmp`; record which.
+
+Check: the totals are recorded in Runs.
+
+### Step 1: the backend check
+
+Files: `runtime/src/codegen/EcoBackend.{h,cpp}`, 08's unit emission file **(08)**,
+`test/codegen/StatepointFramePointerTest.cpp` (new), `test/CMakeLists.txt`, `test/main.cpp`.
+
+1. Add `checkStatepointFramePointers` (Design §1) to `EcoBackend.{h,cpp}`.
+2. Find every emission site:
+
+   ```
+   grep -rn 'addPassesToEmitFile' runtime/ test/ --include='*.cpp' --include='*.h'
+   ```
+
+   For each function listed (today only `emitObjectFile`, `EcoBackend.cpp:426`; after 08 also its
+   in-memory emission), add the two-line call of Design §1 as its first statement on the module
+   (before the call census, before any pass manager). Record the list in Runs.
+3. Add `test/codegen/StatepointFramePointerTest.cpp` with
+   `void registerStatepointFramePointerTests(Testing::TestSuite&)`. It parses IR with
+   `llvm::parseAssemblyString`:
+   - **S1:** this module (it passes `opt -passes=verify` of `/opt/llvm-mlir`, checked
+     2026-12-15) → `checkStatepointFramePointers` returns an error whose text contains
+     `[gc-fp] function 'f'`:
+
+     ```llvm
+     declare void @g()
+     declare token @llvm.experimental.gc.statepoint.p0(i64 immarg, i32 immarg, ptr, i32 immarg, i32 immarg, ...)
+
+     define void @f() gc "statepoint-example" {
+     entry:
+       %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @g, i32 0, i32 0, i32 0, i32 0)
+       ret void
+     }
+     ```
+
+     Parse with `llvm::SMDiagnostic err; llvm::LLVMContext ctx; auto m =
+     llvm::parseAssemblyString(ir, err, ctx);` (`llvm/AsmParser/Parser.h:66`); assert `m`.
+   - **S2:** the same with the header `define void @f() "frame-pointer"="all" gc
+     "statepoint-example" {` (attributes before `gc`; verified like S1) → success.
+   - **S3:** a function without statepoints and without the attribute → success.
+   - **S4:** a declaration-only module → success.
+
+   Register the file in `test/CMakeLists.txt` beside `codegen/RuntimeSymbolMapTest.cpp`. In
+   `test/main.cpp`, register a suite `"StatepointFramePointer"` next to `"StackMap"` (`:1342-1344`).
+
+Checks:
+
+- `cmake --build build --target test ecoc eco-boot-native eco-run`.
+- The grep of item 2, re-run: every listed function's body begins with the check (read each).
+- `build/test/test --filter StatepointFramePointer 2>&1 | tee /tmp/s14-s1-unit.txt`: 4 passed.
+- **AOT byte-identity.** For each flavour F in `""` (default: cgu, EcoSplit partitions),
+  `-parallel-opt=none` (serial whole-module), `-parallel-opt=none -split-codegen=4` (fallback
+  `SplitModule`), `-split-codegen=1` (unsplit) and `-parallel-opt=none -rs4gc-after-opt` (deferred
+  RS4GC), for each input `IN` of step 0:
+
+  ```
+  /tmp/s14/eco-boot-native.before IN -emit=obj F -o /tmp/s14/b.o
+  build/runtime/src/codegen/eco-boot-native IN -emit=obj F -o /tmp/s14/a.o
+  cmp /tmp/s14/b.o /tmp/s14/a.o
+  ```
+
+  Expected: identical for every flavour and input, or by the method chosen in Step 0. Run them
+  one at a time (memory: `eco-compiler-boot.mlir` is a compiler-sized lowering). A difference is
+  a bug of this step (the check must not change the module): fix it before going on. A `[gc-fp]`
+  error here is a real violation in AOT code: stop, report to the master with the function name
+  (the fix is a design change: stamp after the last IR pass), do not weaken the check.
+- **The check over the real JIT pipelines** (this replaces the eager round's wrapper census): both
+  legs of `build/test/test` into `/tmp/s14-s1-test.txt` and `/tmp/s14-s1-test-eager.txt`, then
+  `build/test/stress-test 2>&1 | tee /tmp/s14-s1-stress.txt`: baseline totals plus the 4 new
+  cases, and `grep -c '\[gc-fp\]'` prints 0 in all three. A `[gc-fp]` line is a real violation in a
+  lowered unit: stop and report as above.
+
+### Step 2: the cursor API and `JitCode`, legacy behaviour (no change of behaviour)
+
+Files: `runtime/src/allocator/StackUnwind.{hpp,cpp}`, `test/gc-heap-tsan/stub_unwind.cpp`,
+`runtime/src/allocator/ThreadLocalHeap.cpp`.
+
+1. **Add the header API of Design §2 and §3** with `ECO_FP_WALK` as given: `JitCode` (with `Kind`
+   and `kindAt`), `StackBounds`, `currentThreadStackBounds`, `frameRecordPlausible`, `FpStep`,
+   `HostStep`, `WalkEnd` (with `Forbidden`), `WalkOptions` (with `gcWalk`) and `walkFrames`.
+2. **`Cursor` in this step:**
+   - the constructor takes `Walk`, but `Fast` behaves like `Unwinder` (`fastMode()` returns
+     false);
+   - `stepHost()` is today's step plus the classification `rc > 0` → Moved, `ip == 0` →
+     Outermost, else NoInfo;
+   - `sp()`/`fp()` read `UNW_REG_SP`/`UNW_X86_64_RBP` (arm64: `UNW_AARCH64_FP`);
+   - `stepFramePointer` returns `Corrupt`.
+3. **Implement `JitCode` and `currentThreadStackBounds`** in full (POSIX: `pthread_getattr_np` +
+   `pthread_attr_getstack` + `pthread_attr_destroy`, `hi = addr + size`; Apple:
+   `hi = (uintptr_t)pthread_get_stackaddr_np(pthread_self())`,
+   `lo = hi - pthread_get_stacksize_np(pthread_self())`; Windows:
+   `GetCurrentThreadStackLimits(&lo, &hi)`). `JitCode::add` with `lo >= hi` or `Kind::None`, and
+   `remove` of an unknown id, print `[gc] FATAL: JitCode ...` and abort.
+4. **Windows `Cursor`:**
+   - `stepHost` maps today's `step` (true → Moved; false with `Rip == 0` → Outermost; else
+     NoInfo);
+   - `sp()`/`fp()` are `Rsp`/`Rbp`;
+   - `fastMode()` false, `stepFramePointer` Corrupt, `counters()` a static zero.
+5. **The stub** (`stub_unwind.cpp`): the constructor takes `(Context&, Walk)`; `stepHost` returns
+   Outermost, `sp`/`fp` return 0, `stepFramePointer` returns Corrupt; `JitCode` and
+   `currentThreadStackBounds` are stubbed (`any()` false, `contains` false, `kindAt` None, bounds
+   false).
+6. **`ThreadLocalHeap.cpp:1500-1537`:** replace the `do … while` with
+
+   ```cpp
+   walkFrames(cur, WalkOptions{}, [&](Cursor &c) -> bool { /* today's loop body; true for a record */ });
+   ```
+
+   **Keep the line at `:1498` byte-identical.** It contains `test_walk_ignores_boundary_`; no
+   footprint grep covers `ThreadLocalHeap.cpp` with that pattern (H12 is `OldGenSpace.hpp` only),
+   but an unchanged line keeps every pin quiet.
+
+Checks:
+
+- `cmake --build build --target test stress-test`.
+- The stub's standalone project still compiles (g++; build only, the TSan run is not needed):
+  `cmake -S test/gc-heap-tsan -B /tmp/s14/heap-tsan -DCMAKE_CXX_COMPILER=g++ -G Ninja && cmake
+  --build /tmp/s14/heap-tsan --target gc-heap-tsan 2>&1 | tee /tmp/s14-s2-tsan-build.txt`:
+  exit 0 (its recipe: `test/gc-heap-tsan/CMakeLists.txt:7-8`).
+- `build/test/test 2>&1 | tee /tmp/s14-s2-test.txt`, then `build/test/stress-test 2>&1 | tee
+  /tmp/s14-s2-stress.txt`: totals equal step 1's.
+- `test/scripts/check-tla-manifest.sh .`: exit 0.
+
+### Step 3: the frame-record walk (Fast mode), not yet used in production
+
+Files: `StackUnwind.cpp`, `ThreadLocalHeap.{hpp,cpp}`, `test/allocator/StackUnwindFp*.{c,cpp,hpp}`
+(new), `test/CMakeLists.txt`.
+
+1. **Implement Fast mode** exactly as in Design §3: `Impl`, `read`, `reseed` (IP = ip − 1, IP
+   before SP), `publicStep`, `stepHost`, `stepFramePointer`, `getRegister` (Fast: sp/fp only),
+   the weak `ecopu_*` declarations, and the API choice; `walkFrames`' `Forbidden` rule.
+2. **`ThreadLocalHeap.hpp`:** add the members `StackUnwind::StackBounds stack_bounds_;`,
+   `bool stack_bounds_known_ = false;` and `uintptr_t stack_walk_floor_ = 0;`, plus
+   `void setStackWalkFloor(uintptr_t f) { stack_walk_floor_ = f; }` (mutator only, like
+   `setHostBoundary`, `:492`).
+3. **`collectStackRootsFromStackMap`:**
+   - compute `fast` as in Design §3, which stays false in this step because nothing adds
+     `JitCode` yet;
+   - bounds on first need;
+   - `WalkOptions{false, true, stack_walk_floor_, stack_bounds_}` for Fast, `{}` for production
+     Unwinder;
+   - the fatal messages for `Corrupt`, early `NoInfo`, `Forbidden` and non-sp/fp bases (Design §3).
+4. **Tests** (see Tests: cases F1 and F3-F10; F2 comes with step 4), Linux x86-64 only. Without
+   the private copy (step 4) the Fast walk uses the public libunwind; F1's counts do not depend
+   on which copy runs.
+
+Checks:
+
+- `build/test/test --filter StackUnwind 2>&1 | tee /tmp/s14-s3-unit.txt`: all pass (F1, F3-F10
+  plus the existing cases of `StackUnwindTest.cpp`).
+- `build/test/test 2>&1 | tee /tmp/s14-s3-test.txt`: totals equal the baseline plus the new cases.
+  Production is unchanged because `JitCode` is empty everywhere.
+- `test/scripts/check-tla-manifest.sh .`: exit 0.
+
+### Step 4: the private unwinder copy (CMake), per build flavour
+
+Create `cmake/EcoPrivateUnwind.cmake`. Include it from the top-level `CMakeLists.txt` inside the
+same `if(NOT ECO_FRONTEND_ONLY)` block, right after `include(LLVMLibunwind)` (`:47-49`), which
+becomes:
+
+```cmake
+if(NOT ECO_FRONTEND_ONLY)
+    include(LLVMLibunwind)
+    include(EcoPrivateUnwind)   # HEAP_101: the JIT hosts' private unwinder copy
+endif()
+```
+
+A front-end-only configure builds no JIT host, so `eco::private_unwind` does not exist there and
+no consumer refers to it. The file (`return()` leaves only the included file):
+
+```cmake
+# A private, symbol-localised copy of LLVM libunwind for the GC stack walk of JIT hosts (HEAP_101).
+# Its dynamic-FDE cache never sees the JIT's FDEs, so host-frame steps never run the linear scan.
+# Linux x86-64 only. Provides the INTERFACE target eco::private_unwind (empty elsewhere): link it into
+# every executable that hosts the JIT. StackUnwind.cpp finds the copy through weak references.
+add_library(eco_private_unwind INTERFACE)
+add_library(eco::private_unwind ALIAS eco_private_unwind)
+if(ECO_GLIBC_OUTPUT_RUNTIME)
+    return()   # Stage D builds only archives for native outputs: no JIT host, no private copy
+endif()
+if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$"))
+    return()   # macOS: the system unwinder (step 11); Windows: unchanged (M31 U2)
+endif()
+# The archive: the very file eco::llvm_libunwind links when it is a .a (ECO_STATIC: static glibc,
+# static musl), else the libunwind.a beside the .so it links (dev). Same build as the public copy,
+# so unw_context_t and unw_cursor_t agree.
+if(LLVM_LIBUNWIND_LIBRARY MATCHES "\\.a$")
+    set(ECO_PRIVATE_UNWIND_ARCHIVE "${LLVM_LIBUNWIND_LIBRARY}")
+else()
+    set(ECO_PRIVATE_UNWIND_ARCHIVE "${LLVM_LIBUNWIND_LIBRARY_DIR}/libunwind.a")
+endif()
+get_filename_component(_eco_unw_prefix "${LLVM_LIBUNWIND_LIBRARY_DIR}" DIRECTORY)   # .../lib or .../lib/<triple>
+find_program(ECO_PRIVATE_UNWIND_LLD NAMES ld.lld
+    HINTS "${LLVM_INSTALL_PREFIX}/bin" "${_eco_unw_prefix}/../bin" "${_eco_unw_prefix}/bin")
+find_program(ECO_PRIVATE_UNWIND_OBJCOPY NAMES llvm-objcopy
+    HINTS "${LLVM_INSTALL_PREFIX}/bin" "${_eco_unw_prefix}/../bin" "${_eco_unw_prefix}/bin")
+if(NOT EXISTS "${ECO_PRIVATE_UNWIND_ARCHIVE}" OR NOT ECO_PRIVATE_UNWIND_LLD OR NOT ECO_PRIVATE_UNWIND_OBJCOPY)
+    message(FATAL_ERROR
+        "HEAP_101: the JIT hosts need a private copy of LLVM libunwind, built from "
+        "'${ECO_PRIVATE_UNWIND_ARCHIVE}' with ld.lld and llvm-objcopy "
+        "(found: '${ECO_PRIVATE_UNWIND_LLD}', '${ECO_PRIVATE_UNWIND_OBJCOPY}'). Install the LLVM "
+        "toolchain that provides libunwind.so (it builds libunwind.a with LLVM_ENABLE_RUNTIMES=libunwind; "
+        "Debian: libunwind-<v>-dev, lld-<v>, llvm-<v>; Alpine: llvm-libunwind-static, lld, llvm), or "
+        "set LLVM_INSTALL_PREFIX.")
+endif()
+message(STATUS "EcoPrivateUnwind: ${ECO_PRIVATE_UNWIND_ARCHIVE} (public: ${LLVM_LIBUNWIND_LIBRARY})")
+set(ECO_PRIVATE_UNWIND_OBJECT "${CMAKE_BINARY_DIR}/runtime/eco_private_unwind.o")
+set(_eco_unw_flags "")
+foreach(f init_local step get_reg set_reg)
+    # --keep-global-symbol takes the ORIGINAL name: llvm-objcopy applies it before the rename.
+    list(APPEND _eco_unw_flags --redefine-sym "__unw_${f}=ecopu_${f}" --keep-global-symbol "__unw_${f}")
+endforeach()
+add_custom_command(
+    OUTPUT "${ECO_PRIVATE_UNWIND_OBJECT}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/runtime"
+    COMMAND "${ECO_PRIVATE_UNWIND_LLD}" -r --whole-archive "${ECO_PRIVATE_UNWIND_ARCHIVE}"
+            -o "${CMAKE_BINARY_DIR}/runtime/eco_unw_all.o"
+    COMMAND "${ECO_PRIVATE_UNWIND_OBJCOPY}" ${_eco_unw_flags}
+            "${CMAKE_BINARY_DIR}/runtime/eco_unw_all.o" "${ECO_PRIVATE_UNWIND_OBJECT}"
+    DEPENDS "${ECO_PRIVATE_UNWIND_ARCHIVE}"
+    COMMENT "Building the private libunwind copy for the GC stack walk (HEAP_101)"
+    VERBATIM)
+add_custom_target(EcoPrivateUnwindObject DEPENDS "${ECO_PRIVATE_UNWIND_OBJECT}")
+set_source_files_properties("${ECO_PRIVATE_UNWIND_OBJECT}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+target_sources(eco_private_unwind INTERFACE "${ECO_PRIVATE_UNWIND_OBJECT}")
+add_dependencies(eco_private_unwind EcoPrivateUnwindObject)
+```
+
+(`add_dependencies` on an INTERFACE library needs CMake 3.19 and a `GENERATED` source seen from
+other directories needs policy CMP0118 (3.20); the tree requires 3.20, `CMakeLists.txt:1`.)
+
+The same file ends with the `check-private-unwind` target below, so it exists wherever the object
+does.
+
+**Why a configure error rather than a fallback to today's walk:**
+
+- A silently missing copy makes every JIT GC walk up to ~40× slower at compiler size, which only
+  a benchmark would show.
+- Every configuration that builds a JIT host already has the archive: dev from `/opt` (verified),
+  and the static builds link `LLVM_LIBUNWIND_LIBRARY` itself, a `.a`.
+- Stage D, macOS and Windows return before the check.
+
+**Consumers.** Every executable that hosts the lazy engine links `eco::private_unwind` once. Find
+them first:
+
+```
+grep -rn 'EcoJIT.cpp\|target_link_libraries(EcoRunner\|target_link_libraries(ecoc\|target_link_libraries(eco-run' \
+    runtime/src/codegen/CMakeLists.txt runtime/src/jit/*.cmake
+```
+
+and record the list in Runs. On today's tree they are:
+
+- `runtime/src/codegen/CMakeLists.txt`, after `target_link_libraries(ecoc PRIVATE
+  eco::llvm_libunwind)` (`:502`): `target_link_libraries(ecoc PRIVATE eco::private_unwind)`.
+- After `target_link_libraries(EcoRunner PUBLIC eco::llvm_libunwind)` (`:603`):
+  `target_link_libraries(EcoRunner INTERFACE eco::private_unwind)`.
+  - **Why INTERFACE:** `EcoRunner` itself must not contain the object. `test` whole-archives
+    `EcoRunner` (`test/CMakeLists.txt:313-322`), so an archive member plus the consumer's direct
+    object would define the symbols twice. INTERFACE puts the object into every executable that
+    links `EcoRunner` (`test`, `stress-test`, …), once.
+- `runtime/src/jit/EcoRun.cmake` (03's file): after the last `target_link_libraries(eco-run ...)`
+  line add
+
+  ```cmake
+  # HEAP_101: the GC stack walk's private unwinder copy (cmake/EcoPrivateUnwind.cmake).
+  target_link_libraries(eco-run PRIVATE eco::private_unwind)
+  ```
+
+If 08 moved the engine into a library of its own that several executables link, link the item as
+`INTERFACE` of that library instead of the individual executables (the same reason as for
+`EcoRunner`), and check with the `nm` commands below that each executable has the symbols once.
+
+**`check-private-unwind`** (new `test/scripts/check-private-unwind.sh`; the target is defined at
+the end of `cmake/EcoPrivateUnwind.cmake`, and the top-level `CMakeLists.txt` adds, right after
+the closing `)` of `add_custom_target(check ...)` (`:1690`):
+`if(TARGET check-private-unwind)` / `add_dependencies(check check-private-unwind)` / `endif()`).
+The script takes `OBJ ARCHIVE CC`:
+
+```sh
+#!/bin/sh
+# HEAP_101: the private libunwind copy exports exactly its four renamed entry points, and links
+# beside the static public archive (the static-glibc and musl link shape) without clashes.
+set -eu
+obj=$1; archive=$2; cc=$3
+got=$(nm -g --defined-only "$obj" | awk '{print $3}' | sort | tr '\n' ' ')
+want="ecopu_get_reg ecopu_init_local ecopu_set_reg ecopu_step "
+[ "$got" = "$want" ] || { echo "check-private-unwind: exports '$got', want '$want'" >&2; exit 1; }
+t=$(mktemp -d /tmp/check-private-unwind.XXXXXX)
+cat > "$t/m.c" <<'EOF'
+int ecopu_step(void *); int __unw_step(void *);
+int main(int argc, char **argv) { (void)argv; return argc > 5 ? ecopu_step(0) + __unw_step(0) : 0; }
+EOF
+"$cc" -o "$t/m" "$t/m.c" "$obj" "$archive" -lpthread -ldl || { echo "check-private-unwind: static link failed" >&2; rm -rf "$t"; exit 1; }
+rm -rf "$t"
+```
+
+Target:
+`add_custom_target(check-private-unwind COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-private-unwind.sh ${ECO_PRIVATE_UNWIND_OBJECT} ${ECO_PRIVATE_UNWIND_ARCHIVE} ${CMAKE_C_COMPILER} DEPENDS EcoPrivateUnwindObject)`.
+
+**Per build flavour:**
+
+| flavour | archive used | tools | result |
+|---|---|---|---|
+| dev glibc (`build`, `dev`, `mac-*` excluded) | `/opt/llvm-mlir/lib/x86_64-unknown-linux-gnu/libunwind.a`, beside the `.so` that `LLVM_LIBUNWIND_LIBRARY` names (`build/CMakeCache.txt:532`) | `/opt/llvm-mlir/bin/ld.lld`, `llvm-objcopy` (spike used both) | built |
+| static glibc (`ECO_STATIC`, not musl) | `LLVM_LIBUNWIND_LIBRARY` itself (a `.a`) | from `LLVM_INSTALL_PREFIX/bin` | built |
+| static musl release | `LLVM_LIBUNWIND_LIBRARY` itself: whichever `.a` `LLVMLibunwind.cmake` found first (`/opt/llvm-mlir` before Alpine's under its prefix order). The configure message prints it (UNVERIFIED which). | `/opt/llvm-mlir/bin` or Alpine `lld`/`llvm` | built, or a configure error naming the missing tool |
+| Stage D glibc archives | none | none | not built (`return()`); no consumer exists there |
+| macOS, Windows | none | none | not built; `eco::private_unwind` is empty |
+
+The musl `eco-run` link puts `eco::llvm_libunwind` (the chosen `.a`) on the link line, and clang's
+`-unwindlib=libunwind` adds `-lunwind`. The private object is localised, so neither public copy
+clashes with it; `check-private-unwind`'s static link checks exactly that shape.
+
+Checks:
+
+- `cmake --preset build` (reconfigure) prints `EcoPrivateUnwind: …/libunwind.a (public: …/libunwind.so)`.
+- `cmake --build build --target check-private-unwind`: exit 0.
+- `nm build/test/test | grep -c ' [tT] ecopu_step$'` prints `1`; `nm -D build/test/test | grep -c
+  ecopu_` prints `0`.
+- `nm build/runtime/src/codegen/libEcoRunner.a 2>/dev/null | grep -c ' [tT] ecopu_'` prints `0`
+  (the archive only refers to the names, weakly, through `StackUnwind.cpp`).
+- Add test F2 (Tests), then `cmake --build build --target test stress-test ecoc eco-run` and
+  `build/test/test --filter StackUnwind 2>&1 | tee /tmp/s14-s4-unit.txt`: F1-F10 pass, now through
+  the private copy; F2 asserts that.
+- `nm <path> | grep -c ' [tT] ecopu_step$'` prints `1` for `ecoc`, `eco-run` (its path from 03,
+  `$<TARGET_FILE:eco-run>`) and `build/test/stress-test`.
+- If the configure host has Docker: in the Stage D image (`docker/static-build.Dockerfile`,
+  `glibc-runtime` stage) the configure succeeds unchanged. UNVERIFIED here; it is part of 13's
+  release build.
+
+### Step 5: register JIT code (turns the Fast walk on in JIT processes)
+
+**5.0 Locate 08's sites** (08 is rewritten in the same round as this plan; nothing below may be
+edited before its exact place is written into Runs):
+
+```
+grep -rn 'eco_jit_resolve' runtime/src
+grep -rn 'CodeSlab\|codeSlab\|slab_' runtime/src/jit runtime/src/codegen
+grep -rn '__eco_slot\.\|stub object\|lazy entry' runtime/src/jit runtime/src/codegen
+nm -C $(cmake --build build --target eco-run >/dev/null; echo <eco-run path>) | grep -i resolv
+```
+
+Record: (a) the function that creates the engine and makes the slab, and the expression giving the
+slab's `[lo, hi)`; (b) where the stub object is linked and how its loaded text bounds are known
+(08's own builder, or the object's text section load address and size); (c) the resolver's
+definition: host assembly (file and symbol) or bytes in the stub object (the sub-range); (d) the
+engine's destructor, and where in it the stack map sections are removed (07's `removeSections`)
+and the slab freed; (e) `eco_jit_resolve`'s definition.
+
+1. **Engine members.** Beside the slab member, a new
+   `std::array<uint64_t, 3> jitCodeIds_{}` with the comment
+   `// HEAP_101: the JitCode ids of the slab, the stub object and the resolver; removed by the destructor.`
+2. **Registration, at engine creation**, in this order, after the slab exists and after the stub
+   object is linked, and before the engine can run any code (before it returns to the host; the
+   init and main units are lowered later, inside the slab):
+
+   ```cpp
+   using Elm::StackUnwind::JitCode;
+   const auto [slabLo, slabHi] = <(a): the slab's range>;
+   jitCodeIds_[0] = JitCode::add(slabLo, slabHi, JitCode::Kind::Code);
+   jitCodeIds_[1] = JitCode::add(<(b): stub text lo>, <(b): stub text hi>, JitCode::Kind::Stubs);
+   jitCodeIds_[2] = JitCode::add(<(c): resolver lo>, <(c): resolver hi>, JitCode::Kind::Resolver);
+   ```
+
+   If the resolver is host assembly without an end symbol, add a hidden end label right after its
+   last instruction in 08's assembly file, for example (x86-64 ELF):
+
+   ```asm
+       .globl  <resolver>_end
+       .hidden <resolver>_end
+   <resolver>_end:
+   ```
+
+   and declare both as `extern "C" const char <resolver>[], <resolver>_end[];` beside the
+   registration. If the stub object is not inside the slab (it is, under M19), its Stubs range is
+   registered all the same; `kindAt` does not depend on nesting.
+3. **Removal, in the engine's destructor**, after the stack map sections are removed and the
+   program can no longer run, before the slab's memory is released:
+
+   ```cpp
+   for (uint64_t &id : jitCodeIds_)
+       if (id != 0) { Elm::StackUnwind::JitCode::remove(id); id = 0; }
+   ```
+
+   `eco-run`'s engine is never destroyed (M33f, M4), so its ranges stay for the process; the
+   engines of `EcoRunner` and `ecoc` are destroyed after their program ran (02's hosts), when no
+   frame of their code is on a stack (`JitCode` contract (2)).
+4. **Contract (3) holds:** the engine is created and destroyed on the host's thread while no
+   program runs; units published later on compile threads lie inside the slab and add no range.
+5. **The resolver's unwind data.** Check that both unwinders can step the resolver's frame:
+   - host assembly: `llvm-dwarfdump --eh-frame` of the object holding it shows an FDE covering
+     `[<resolver>, <resolver>_end)` whose CFA rules match its pushes (read them against the code);
+   - bytes in the stub object: 08 registers an FDE for it; find it with the same tool on the
+     object 08 writes with its debug dump, or read 08's builder.
+   If none exists, add the CFI directives (`.cfi_startproc`, `.cfi_adjust_cfa_offset` per push,
+   `.cfi_def_cfa_register` if it sets up rbp, `.cfi_endproc`) to 08's resolver as part of this
+   step. Step 7's check walk is the runtime test of this item.
+
+Checks:
+
+- `cmake --build build --target test stress-test ecoc eco-run`.
+- Both legs of `build/test/test` into `/tmp/s14-s5-test.txt` and `/tmp/s14-s5-test-eager.txt`:
+  baseline totals, `grep -c HEAP_101` prints 0. Every JIT E2E program now walks Fast.
+- `build/test/stress-test 2>&1 | tee /tmp/s14-s5-stress.txt`: baseline totals.
+- `ecoc`: `build/runtime/src/codegen/ecoc test/codegen/allocate_generic.mlir -emit=jit 2>&1 | tee
+  /tmp/s14-s5-ecoc.txt`: the same output as before the step (its `// CHECK:` lines), exit 0.
+- `eco-run`: 03's contract tests (`cmake --build build --target run-eco-run-tests 2>&1 | tee
+  /tmp/s14-s5-ecorun.txt`, the target name as 03 landed it), among them its small-nursery and
+  deep-recursion cases, which collect under the Fast walk now: every case passes, as in 03's
+  recorded run.
+- `test/scripts/check-tla-manifest.sh .`: exit 0.
+
+### Step 6: the walk floor in `runProgram`
+
+File: `runtime/src/platform/ProgramStart.cpp` (02's; it already includes
+`"../allocator/Allocator.hpp"`, which includes `ThreadLocalHeap.hpp` at its end; 02's D5 code block).
+
+1. In 02's first anonymous namespace, right before `void runOnThisThread(RunState &st)` (02 D5),
+   add:
+
+   ```cpp
+   // Sets the calling thread's GC stack walk floor (HEAP_101) for its lifetime and clears it on
+   // every way out, a C++ exception from the program included.
+   struct StackWalkFloorScope {
+       Elm::ThreadLocalHeap *heap;
+       StackWalkFloorScope(Elm::ThreadLocalHeap *h, uintptr_t floor) : heap(h) {
+           heap->setStackWalkFloor(floor);
+       }
+       ~StackWalkFloorScope() { heap->setStackWalkFloor(0); }
+       StackWalkFloorScope(const StackWalkFloorScope &) = delete;
+       StackWalkFloorScope &operator=(const StackWalkFloorScope &) = delete;
+   };
+
+   // Calls the program's main with the walk floor set (HEAP_101). The frames above this one are
+   // runOnThisThread, runProgram or the program thread's entry, and their callers: host code
+   // with no stack-map records. A frame-record walk stops at the first frame whose sp is above
+   // the marker; a walk that ends below it ended early, which is fatal. noinline keeps the marker
+   // in a frame of its own below the callers'.
+   #if defined(_MSC_VER)
+   __declspec(noinline)
+   #else
+   __attribute__((noinline))
+   #endif
+   bool callMainWithWalkFloor(const eco::ProgramHooks &h, int64_t *mainValue) {
+       volatile char marker = 0;
+       StackWalkFloorScope floor(Elm::Allocator::instance().getCurrentThreadHeap(),
+                                 reinterpret_cast<uintptr_t>(&marker));
+       const bool called = h.callMain(h.context, mainValue);
+       (void)marker;
+       return called;
+   }
+   ```
+
+   `getCurrentThreadHeap()` (`Allocator.hpp:258`) is non-null there: `runOnThisThread` called
+   `alloc.initThread()` first (02 D5).
+2. In `runOnThisThread`, replace 02's line
+   `const bool called = h.callMain(h.context, &mainValue);` (02 D5) with
+   `const bool called = callMainWithWalkFloor(h, &mainValue);`.
+
+Nothing else changes: `initGlobals`, `beforeMain` and `afterMain` run without a floor (no GC
+starts in `__eco_init_globals`, "Current state"), and the exit major after `callMain` walks without
+one, as today. A first call during `initGlobals` (a function of a unit not lowered up front) enters
+the resolver without a floor; step 7's check walk then accepts an unwinder end there, as a GC walk
+would.
+
+Checks:
+
+- `cmake --build build --target test stress-test eco-run`.
+- Both legs of `build/test/test` into `/tmp/s14-s6-test.txt` and `-eager.txt`: baseline totals and
+  `grep -c "HEAP_101"` prints `0` (no early-end fatal in any JIT E2E program).
+- `build/test/stress-test 2>&1 | tee /tmp/s14-s6-stress.txt`: baseline totals.
+- 03's contract tests as in step 5: every case passes.
+
+### Step 7: differential mode and the resolver check walk
+
+Files: `runtime/src/allocator/StackWalkCheck.hpp` (new), `ThreadLocalHeap.{hpp,cpp}`, 08's file
+holding `eco_jit_resolve` **(08)**.
+
+1. Implement Design §4, including `classifyWalkEnd`, and replace step 3's inline end rules in
+   `collectStackRootsFromStackMap` with a call to it.
+2. Add `walkCheckEnabled()` next to `gcPhaseProfileEnabled` (`ThreadLocalHeap.cpp:38-45`), the
+   same pattern plus `#if ECO_HEAP_VALIDATE return true; #endif`.
+3. Add `void checkStackWalkHere(const char *where);` to `ThreadLocalHeap` (public, beside
+   `setStackWalkFloor`) and define it in `ThreadLocalHeap.cpp` right after
+   `collectStackRootsFromStackMap` (outside every TLA-REGION), as Design §4 describes: the start
+   context chosen exactly as `:1497-1498` choose it, `WalkOptions{false, false, stack_walk_floor_,
+   stack_bounds_}` for the Fast walk, an Unwinder cursor for the other, a `frame` lambda that only
+   records `{ip, sp, fp}` of frames with a record and returns whether there is one, then
+   `firstDifference` and `classifyWalkEnd(end, floorSet, true, true)` for each walk.
+4. In `eco_jit_resolve` (Runs, step 5.0 (e)), as its first statement:
+
+   ```cpp
+   // HEAP_101: in check mode, step the resolver's frame with both unwinders and compare (M33e: no
+   // slot is read, nothing is allocated on the Elm heap).
+   Elm::Allocator::instance().getCurrentThreadHeap()->checkStackWalkHere("eco_jit_resolve");
+   ```
+
+   with the include of `Allocator.hpp` the file needs.
+
+Checks:
+
+- `build/test/test --filter StackWalkCheck 2>&1 | tee /tmp/s14-s7-unit.txt`: C1-C6 pass.
+- `ECO_GC_WALK_CHECK=1` on both legs of `build/test/test` (`/tmp/s14-s7-test.txt`,
+  `-eager.txt`): baseline totals, and `grep -c "HEAP_101"` prints `0` in both.
+- R1 (Tests): the resolver check walk ran.
+
+### Step 8: statistics
+
+Files: `GCStats.{hpp,cpp}`, `ThreadLocalHeap.cpp`. Implement Design §5. No TLA-REGION is edited:
+the recording sits in `collectStackRootsFromStackMap` and `checkStackWalkHere`.
+
+Checks (the `build` tree has `ECO_GC_STATS` ON; write `/tmp/s14-tiny-nursery.json` as in A5 so
+that small programs collect):
+
+- `cmake --build build --target test eco-boot-native ecoc`.
+- Native:
+
+  ```
+  build/runtime/src/codegen/eco-boot-native build/test/eco-system/eco-stuff/mlir/HashTypedTest.mlir -emit=exe -o /tmp/s14/s8.exe
+  ECO_HEAP_CONFIG=/tmp/s14-tiny-nursery.json /tmp/s14/s8.exe 2>&1 | tee /tmp/s14-s8-native.txt
+  ```
+
+  Expected: the block `Stack walk (HEAP_101):` appears after the program's output, with
+  `walks:` above 0 and `frame-record 0, checked 0`, and no `resolver walk checks` line.
+- JIT: `ECO_HEAP_CONFIG=/tmp/s14-tiny-nursery.json build/runtime/src/codegen/ecoc
+  build/test/eco-system/eco-stuff/mlir/HashTypedTest.mlir -emit=jit 2>&1 | tee
+  /tmp/s14-s8-jit.txt`. Expected: the block with `frame-record` equal to `walks` and
+  `public unwinder lookups: 0 (failed 0)` (no wrapper frames exist after 08).
+- If `HashTypedTest` does not collect even with the tiny nursery (`walks: 0` or no block), use
+  `build/test/eco-divergence/eco-stuff/mlir/WideCtor1100Test.mlir` and record which.
+- `build/test/test 2>&1 | tee /tmp/s14-s8-test.txt`: baseline totals.
+
+### Step 9: micro-benchmark
+
+File: `benchmarks/jit-frame-walk-bench.cpp` (new), hand-built as `benchmarks/stackmap-bench.cpp`
+is. The header comment holds the build command:
+
+```
+clang -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -fno-asynchronous-unwind-tables \
+  -fno-unwind-tables -fno-optimize-sibling-calls -c test/allocator/StackUnwindFpFrames.c -o /tmp/fpf.o
+clang -O2 -fomit-frame-pointer -fasynchronous-unwind-tables -fno-optimize-sibling-calls \
+  -c test/allocator/StackUnwindHostFrames.c -o /tmp/hf.o
+clang++ -std=c++20 -O2 -I/opt/llvm-mlir/include -Iruntime/src/allocator -Itest/allocator \
+  benchmarks/jit-frame-walk-bench.cpp test/allocator/StackUnwindFpSupport.cpp \
+  runtime/src/allocator/StackUnwind.cpp /tmp/fpf.o /tmp/hf.o build/runtime/eco_private_unwind.o \
+  -L/opt/llvm-mlir/lib/x86_64-unknown-linux-gnu -lunwind -Wl,-rpath,/opt/llvm-mlir/lib/x86_64-unknown-linux-gnu \
+  -o /tmp/jit-frame-walk-bench
+```
+
+- **Arguments:** `N depth cbEvery reps`.
+- **What it does:**
+  - registers N dummy FDEs and the frames' FDE (`registerFpFrames`), and
+    `JitCode::add(section bounds, Kind::Code)`;
+  - times best-of-reps walks: Unwinder, Fast, and Fast over a host-only recursion
+    (`ecoHostRec(depth)`) for the host-frame cost.
+- **Prints:**
+  `fast_us_per_compiled_frame=<x> host_us_per_frame=<h> ratio=<x/h> public_lookups=<n> reseeds=<r>`.
+
+Check: `/tmp/jit-frame-walk-bench 70000 100 10 20` meets A1.
+
+### Step 10: invariants and documents
+
+Apply "Invariants and documentation": add the HEAP_101 row after 07's HEAP_100 row, replace the
+CGEN_073 line, edit `runtime.md:55` and add the registration comment.
+
+Checks:
+
+- `awk -F';' '/^(HEAP_101|CGEN_073);/ {print $1, NF}' design_docs/invariants.csv` prints
+  `CGEN_073 6` and `HEAP_101 6`.
+- `grep -c ';JitFrameWalk;' design_docs/invariants.csv` prints `1`.
+- `grep -c 'guessing slot offsets is not used' design_docs/theory/runtime/runtime.md` prints `0`;
+  `cmake/LLVMLibunwind.cmake` is unchanged (13 fixes its comment).
+
+### Step 11: macOS arm64 (needs a Mac)
+
+Until this step passes, `ECO_FP_WALK` stays 0 on Apple. Run it on the `aot` job's machine of
+`.github/workflows/mac-aot.yml` (`runs-on: macos-15`) or any arm64 Mac with the `mac-build`
+preset. `eco-run` is eager on macOS until 08's Mac step passes (M33c); the resolver check walk is
+exercised on the Mac only after both.
+
+1. **Frame-record layout.**
+   - For five E2E programs, lower units with the lazy engine's emission at `-O0` and `-O2` for
+     `arm64-apple-macosx` (08's debug dump of unit objects, or `eco-boot-native -emit=obj` of the
+     same MLIR, which runs the same partition worker), then `ld -r`.
+   - For every record, at ra−4: `llvm-dwarfdump --eh-frame` (and `llvm-objdump --unwind-info`
+     for compact unwind) must give `CFA = x29 + 16`, x29 saved at CFA−16 and lr at CFA−8.
+   - Expected: 100 % of the records (unreachable-block exceptions may be listed by name and checked
+     unreachable).
+2. **Locations:** `jit-series/14/smcensus.py` (eager round) over the same objects. Every Indirect
+   base is DWARF 29 or 31; there are no Register or Direct locations.
+3. **Unwinder behaviour:** port test F1 to the Mac (`StackUnwindFpFrames.c` with the arm64 FDE
+   CFI `0c 1d 10 9d 02 9e 01`: def_cfa x29+16, x29 at CFA−16, lr at CFA−8). It must pass with the
+   system libunwind: arriving at a no-info pc returns 0 with the registers moved.
+4. **Architecture:** `file build/test/test` says `arm64`, not `arm64e` (no signed return
+   addresses).
+5. **The flip and the gate.**
+   - Change `ECO_FP_WALK` to also cover `defined(__APPLE__) && defined(__aarch64__)`, with
+     `kUnwFp = UNW_AARCH64_FP`.
+   - Then run, once each with output to files:
+     - `ECO_GC_WALK_CHECK=1 build/test/test`;
+     - `ECO_GC_WALK_CHECK=1 build/test/stress-test`;
+     - the tiny-nursery `stress-test` (A5's command).
+   - All green with no `HEAP_101` line.
+   - If any of 1-5 fails, `ECO_FP_WALK` stays 0 on Apple and the Mac keeps today's walk. Record
+     the result in Runs.
+
+A2 on macOS is not required (arrivals use the system unwinder, which holds every JIT FDE).
+
+### Step 12: acceptance runs, then commit text
+
+1. Run A2-A7 and A13 (A2 needs the bootstrap MLIR; A8, A9, A10 and A12 only on the user's go) and
+   record them in Runs.
+2. Write the commit message to `/work/commit.txt` following `GITSTYLE.md`:
+   - an imperative subject of about 50-70 characters, no prefix;
+   - a body wrapped at 100 columns, one paragraph per concern (backend check; `JitCode` with its
+     three kinds and the Fast walk; private unwinder CMake; walk floor; differential mode, the
+     resolver check walk and statistics; invariants);
+   - **no** `Co-Authored-By:`, session link or "Generated with" line.
+
+   Suggested subject: `Step JIT frames by frame record in the GC stack walk`.
+3. Update this plan's front matter: `status: done` (or `partial` with `remaining:` naming step 11
+   if no Mac ran, A2 if no bootstrap MLIR existed, and A8-A10 if the user has not given the go),
+   `updated: <date>`.
+4. Update row 14 of the index's sub-plan table (index Part 4): append to the end of its scope cell
+   the sentence `Landed <date>: <status>.` with this plan's front-matter status (`done`, or
+   `partial (<remaining>)`).
+5. Update the `updated:` field of the index's own front matter to the same date.
+
+## Tests
+
+### New unit tests (`build/test/test`)
+
+**Suite "StatepointFramePointer"** (`test/codegen/StatepointFramePointerTest.cpp`): S1-S4 (step 1).
+
+**Suite "StackUnwind"**, new cases in `test/allocator/StackUnwindFpTest.cpp`, Linux x86-64 only
+(`#if ECO_FP_WALK && defined(__x86_64__)`).
+
+Support files:
+
+- **`test/allocator/StackUnwindFpFrames.c`**, alone in section `eco_fpframes` (wrapper in
+  `eco_fpwrap`).
+  - Compile options: as in the CMake block under "Registration" below.
+  - `long ecoFpRec(long depth, long cbEvery, long x)`: calls `ecoHostKernel` every `cbEvery`
+    levels and `ecoHostGc` at depth 0, and clobbers rbx, r12 and r13.
+  - `long ecoFpWrapper(long, long, long)`: calls `ecoFpRec`; it has no "record".
+- **`test/allocator/StackUnwindHostFrames.c`** (options: the CMake block below):
+  - `ecoHostKernel` sets rbp, rbx and r12 to garbage, then calls `ecoFpRec`, or `ecoTestThrow()`
+    when `x == -1`;
+  - `ecoHostGc` sets rbp and r14 to garbage, then calls the test's `walkHere()`;
+  - `ecoHostRec(depth)`.
+- **`test/allocator/StackUnwindFpSupport.{hpp,cpp}`:**
+  - `registerFpFrames(size_t dummyFdes)`: one eh_frame blob, one `__register_frame` per FDE.
+    - The CIE is `1,'z','R',0, 1, 0x78, 16, 1, DW_EH_PE_absptr, DW_CFA_def_cfa rsp+8,
+      DW_CFA_offset rip`.
+    - The FDE of each section uses `41 0e 10 86 02 43 0d 06`.
+    - It also registers `dummyFdes` empty FDEs.
+    - It asserts that each section starts with `55 48 89 e5`.
+    - It calls `JitCode::add(..., Kind::Code)` for both sections.
+  - `isRecord(ip)` is "ip in `eco_fpframes`".
+  - `unregisterFpFrames()` undoes all of it.
+
+Cases:
+
+- **F1 "fast walk equals unwinder walk".** Depth 200, cbEvery ∈ {0, 10, 2}, 300 dummy FDEs.
+  `walkHere` captures a `Context` and walks twice with `walkFrames` (Fast with
+  `fpStepAllRecords = false`, and Unwinder). It asserts:
+  - the in-section frame list `(ip, sp, fp)` is identical and has 201 entries;
+  - `fpSteps` = 201 − crossings;
+  - `reseeds` = crossings + 1;
+  - `publicLookups` = 0.
+- **F2 "the private copy is used"** (added in step 4, with the private copy). In a JIT host build
+  (`test` links `eco::private_unwind` through `EcoRunner`), `havePrivateUnwinder()` is true. It is
+  exposed for tests as `bool StackUnwind::privateUnwinderLinked()`, a read-only query, not a hook.
+- **F3 "a JIT frame without a record takes one counted public lookup".** Start through
+  `ecoFpWrapper`. The walks are equal, `publicLookups == 1` and `publicFailures == 0`.
+- **F4 "an unregistered no-info pc ends the walk as NoInfo".** Unregister `eco_fpwrap`'s FDE
+  (keep its `JitCode` range) and walk. The result is `WalkEnd::NoInfo` with `publicFailures == 1`.
+  That this end is fatal with a floor set is tested by case C5 (step 7) on the pure
+  `classifyWalkEnd`.
+- **F5 "Fast mode reads only sp and fp".** At a record frame `getRegister(3, v)` is false;
+  `kDwarfSp` and `kDwarfFp` are true.
+- **F6 `frameRecordPlausible`.** With bounds `[0x1000, 0x100000)`:
+  - rejected (fp, sp): `(0x2000, 0x2010)` (fp < sp), `(0x2008, 0x2000)` (not 16-aligned),
+    `(0x100000, 0x2000)` (`fp + 16 > hi`);
+  - accepted: `(0x2010, 0x2000)`, `(0x2000, 0x2000)`, `(0xffff0, 0x2000)` (record ends at `hi`),
+    and `(0x800, 0x800)` (below `lo`: `lo` is not tested, see the function's comment).
+- **F7 "C++ exceptions cross registered frames".**
+  - `ecoTestThrow()` (C++, in the test file) throws `std::runtime_error("fp")`.
+  - Call `ecoFpRec(50, 10, -1)` inside `try`. It reaches `ecoHostKernel` with `x == -1`, which
+    calls `ecoTestThrow`.
+  - The catch must receive "fp". The throw unwinds through `ecoFpRec` frames whose FDEs only the
+    public libunwind has, which shows `__register_frame` and `_Unwind_RaiseException` still bind
+    to the public copy with the private object linked.
+- **F8 "deep recursion".** Depth 100,000 on a `pthread` with a 64 MiB stack
+  (`pthread_attr_setstacksize`), cbEvery 1,000. The walks are equal and
+  `currentThreadStackBounds` gives that thread's 64 MiB range.
+- **F9 "stack bounds of the main thread and a new thread"**: `lo < &local < hi` for both.
+- **F10 "stub and resolver ranges"** (new in the lazy rewrite). Start through `ecoFpWrapper`
+  (in a Code range, no record):
+  - register `eco_fpwrap`'s bounds again as `Kind::Resolver`: a walk with `gcWalk = true` ends
+    `WalkEnd::Forbidden` at the wrapper's frame; with `gcWalk = false` it equals the Unwinder walk
+    and has `publicLookups == 1` (a resolver in JIT memory takes the public step);
+  - register them as `Kind::Stubs` instead: both `gcWalk` values end `Forbidden`;
+  - `JitCode::kindAt` gives `Resolver` (or `Stubs`) inside the wrapper, `Code` inside
+    `eco_fpframes`, `None` at `&walkHere`; `contains` is true inside both sections;
+  - a return address equal to the first byte after `eco_fpframes` (constructed, not walked) is
+    classified through `ip - 1` as `Code`, not as the range that follows.
+
+**Suite "StackWalkCheck"** (`test/allocator/StackWalkCheckTest.cpp`, pure):
+
+- C1: equal traces give nullopt.
+- C2: a different sp at frame 3 is reported as `record frame 3`.
+- C3: an extra frame, a missing slot and a different slot are each reported.
+- C4: Floor against Outermost is equal; NoInfo against Outermost is a difference.
+- C5: `classifyWalkEnd`: `(NoInfo, true, true, false)` → `FatalEarly`; `(NoInfo, false, true,
+  false)` → `Accept`; `(NoInfo, true, false, false)` → `Accept` (production Unwinder walk);
+  `(NoInfo, true, false, true)` → `FatalEarly`; `(Corrupt, false, true, false)` →
+  `FatalCorrupt`; `(Floor, true, true, false)` and `(Outermost, false, false, false)` →
+  `Accept`.
+- C6: `classifyWalkEnd(Forbidden, …)` → `FatalForbidden` for every combination of the three flags.
+
+**JIT-level case** (a command, not a registered unit test):
+
+- **R1 "the resolver check walk runs at first calls".** With the tiny nursery of A5:
+
+  ```
+  ECO_GC_WALK_CHECK=1 ECO_HEAP_CONFIG=/tmp/s14-tiny-nursery.json build/runtime/src/codegen/ecoc \
+    build/test/eco-system/eco-stuff/mlir/HashTypedTest.mlir -emit=jit 2>&1 | tee /tmp/s14-r1.txt
+  ```
+
+  Expected: exit 0, no `HEAP_101` line, and the statistics block's `resolver walk checks:` line
+  with a count above 0 (every function first called after `main` started goes through the
+  resolver). The same command with `ECO_JIT_EAGER=1` (or 08's eager switch, step 0) prints no
+  `resolver walk checks` line (no unit is lowered after `main`, so the resolver is never entered).
+
+Registration:
+
+- `test/main.cpp`, after the "StackUnwind" suite (`:1338-1340`): the F cases are added to that
+  same suite by `registerStackUnwindFpTests(stackUnwindTests);` (so `--filter StackUnwind` runs
+  them), and a new suite `Testing::TestSuite stackWalkCheckTests("StackWalkCheck");` with
+  `registerStackWalkCheckTests(stackWalkCheckTests);`, run like its neighbours.
+- `test/CMakeLists.txt`: `allocator/StackUnwindFpTest.cpp` and `allocator/StackWalkCheckTest.cpp`
+  go into `add_executable(test ...)` after `allocator/StackUnwindTest.cpp` (`:159`), on every
+  platform. `StackUnwindFpTest.cpp`'s body is inside `#if ECO_FP_WALK && defined(__x86_64__)`;
+  otherwise `registerStackUnwindFpTests` registers nothing. The C and support files are added
+  only on Linux x86-64, after the `add_executable(test ...)` block:
+
+  ```cmake
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+      # HEAP_101 (plans/eco-run-jit-14-jit-frame-walk.md): stand-ins for JIT frames (frame
+      # records, no unwind tables of their own) and for host frames (no frame pointer).
+      target_sources(test PRIVATE allocator/StackUnwindFpFrames.c allocator/StackUnwindHostFrames.c
+                                  allocator/StackUnwindFpSupport.cpp)
+      set_source_files_properties(allocator/StackUnwindFpFrames.c PROPERTIES COMPILE_OPTIONS
+          "-O2;-fno-omit-frame-pointer;-mno-omit-leaf-frame-pointer;-fno-asynchronous-unwind-tables;-fno-unwind-tables;-fno-optimize-sibling-calls")
+      set_source_files_properties(allocator/StackUnwindHostFrames.c PROPERTIES COMPILE_OPTIONS
+          "-O2;-fomit-frame-pointer;-fasynchronous-unwind-tables;-fno-optimize-sibling-calls")
+  endif()
+  ```
+
+### Negative and build checks
+
+- `check-private-unwind` (step 4).
+- AOT `cmp` (step 1).
+- F10 and C6: the `Forbidden` end and its verdict.
+
+### Existing suites that must stay green
+
+- `build/test/test` on both legs, which includes the JIT E2E suite and is what `check` runs
+  (Gate A, `CMakeLists.txt:1690-1731`). `check` does **not** run the AOT corpus.
+- `build/test/stress-test`.
+- 03's `eco-run` contract tests.
+- `run-aot-e2e` (A8).
+- `elm-tests` (untouched).
+- `gc-heap-tsan` builds with the stub.
+
+## Acceptance criteria
+
+- [ ] **A1 (per-frame bound, micro-benchmark).** `jit-frame-walk-bench`:
+
+  | case (N, depth, cbEvery) | quantity | bound | eager-round spike |
+  |---|---|---|---|
+  | 70,000, 100, 0 | Fast µs per compiled frame | ≤ 0.25 × host-frame µs | 0.03× |
+  | 70,000, 100, 10 | Fast µs per compiled frame | ≤ 0.5 × host-frame µs | 0.16× |
+  | 200,000 vs 0, both 100, 10 | ratio of Fast µs per compiled frame | ≤ 1.5 | ≈ 1.0 |
+  | all | `public_lookups` | 0 | 0 |
+
+  The third row is the FDE-count bound: in a lazy run N grows from a few hundred to every function
+  lowered, and the Fast walk must not notice.
+- [ ] **A2 (the bound for this plan, 09 and 11; M20).**
+  - **Setup.** The `build` tree (`ECO_GC_STATS` ON; no other tree needed), Linux x86-64, the
+    compiler's MLIR from a bootstrap (`CM=build/compiler/build-kernel/bin/eco-compiler-boot.mlir`;
+    if it does not exist, A2 is `not evaluated` and the plan stays `partial`; the bootstrap is the
+    user's run). `E=<eco-run path>` (03). The guest is the compiler compiling the benchmark program,
+    so the walks are the compiler's real stacks:
+
+    ```sh
+    mkdir -p /tmp/s14-a2 && cd /tmp/s14-a2 && ulimit -c 0
+    build=/work/build
+    $build/runtime/src/codegen/eco-boot-native $CM -emit=exe -O=2 -o /tmp/s14-a2/eco-native 2>&1 | tee build-native.txt
+    /tmp/s14-a2/eco-native --version | head -1; $build/compiler/build-kernel/bin/eco --version | head -1
+    cd /work/examples/benchmarks
+    A='make src/Bench.elm --optimize --local-package eco/system=/work/system-kernel-cpp --local-package eco/experimental=/work/experimental-kernel-cpp'
+    /tmp/s14-a2/eco-native $A --output=/tmp/s14-a2/bench-aot.mlir > /tmp/s14-a2/native.txt 2>&1; echo "rc $?" >> /tmp/s14-a2/native.txt
+    $E -O2 --program-name=eco $CM -- $A --output=/tmp/s14-a2/bench-lazy.mlir > /tmp/s14-a2/lazy.txt 2>&1; echo "rc $?" >> /tmp/s14-a2/lazy.txt
+    $E -O2 --eager --program-name=eco $CM -- $A --output=/tmp/s14-a2/bench-eager.mlir > /tmp/s14-a2/eager.txt 2>&1; echo "rc $?" >> /tmp/s14-a2/eager.txt
+    cmp /tmp/s14-a2/bench-aot.mlir /tmp/s14-a2/bench-lazy.mlir && cmp /tmp/s14-a2/bench-aot.mlir /tmp/s14-a2/bench-eager.mlir && echo SAME
+    grep -A6 "Stack walk (HEAP_101):" /tmp/s14-a2/native.txt /tmp/s14-a2/lazy.txt /tmp/s14-a2/eager.txt
+    ```
+
+    The two `--version` lines must be equal. If `eco-native` cannot run `make` (for example a
+    missing kernel), use `$build/compiler/build-kernel/bin/eco` as the native side and record it.
+    The three `make` runs run one after the other (they share a build directory).
+  - **Bound.** All three exit 0 and the outputs are `SAME`; in the `Stack walk (HEAP_101):` blocks,
+    for the lazy run and for the eager run separately:
+    - `time per walk: mean` ≤ **1.25 ×** the native executable's;
+    - `public unwinder lookups:` is `0 (failed 0)`;
+    - `walks` and `frames per walk` within 10 % of the native executable's (the same program does
+      the same work; a large difference means a walk ends early or runs long).
+  - **Why the bound still holds for a lazy run** (estimate, to be confirmed by the run): per frame
+    with a record, the native walk pays a public unwinder step through the executable's own
+    `eh_frame_hdr` (about 0.15 µs, M20) plus one probe of one stack map section (about 0.085 µs,
+    07); `eco-run` pays an fp-step (about 0.03 µs, A1) plus a probe over many sections (about
+    0.19 µs cold at 20,000 sections, 07's scale spike). Host frames cost the same on both (the
+    private copy is the same code as the public one, without the FDE cache). So eco-run's walk is
+    expected at or below the native one; the margin is smaller than with one section, which is why
+    07's per-frame cost at many sections is part of this bound. The lazy run differs from the eager
+    one only in how many FDEs are registered when each walk runs, which no Fast-walk step reads.
+  - **Linux x86-64 only.** 09 repeats A2 under JITLink; 11 on a warm cache.
+- [ ] **A3.** `build/test/test` (both legs) and `build/test/stress-test`: baseline totals (Step 0).
+- [ ] **A4.** `ECO_GC_WALK_CHECK=1` on both legs of `build/test/test` (`/tmp/s14-a4-test.txt`,
+  `-eager.txt`) and `ECO_GC_WALK_CHECK=1 build/test/stress-test 2>&1 | tee /tmp/s14-a4-stress.txt`:
+  - baseline totals;
+  - `grep -c HEAP_101` prints 0 in all three.
+- [ ] **A5 (tiny nursery; M8).**
+
+  ```
+  printf '{"alloc_buffer_size":"16K","nursery_block_count":16,"nursery_max_block_count":16}' > /tmp/s14-tiny-nursery.json
+  ECO_GC_WALK_CHECK=1 ECO_HEAP_CONFIG=/tmp/s14-tiny-nursery.json build/test/stress-test 2>&1 | tee /tmp/s14-a5.txt
+  ```
+
+  Baseline totals and no `HEAP_101` line. The keys are those of `HeapConfigJson.cpp:235-237`.
+- [ ] **A6 (optimised JIT code under check mode).** For every file in
+  `build/test/elm-core/eco-stuff/mlir/*.mlir` (109 files):
+
+  ```sh
+  mkdir -p /tmp/s14-a6 && : > /tmp/s14-a6/status.tsv
+  for f in build/test/elm-core/eco-stuff/mlir/*.mlir; do
+    b=$(basename "$f" .mlir)
+    build/runtime/src/codegen/ecoc "$f" -opt -emit=jit > /tmp/s14-a6/$b.plain 2>&1; p=$?
+    ECO_GC_WALK_CHECK=1 ECO_HEAP_CONFIG=/tmp/s14-tiny-nursery.json \
+      build/runtime/src/codegen/ecoc "$f" -opt -emit=jit > /tmp/s14-a6/$b.check 2>&1; c=$?
+    printf '%s\t%s\t%s\n' "$b" "$p" "$c" >> /tmp/s14-a6/status.tsv
+  done 2>&1 | tee /tmp/s14-a6.txt
+  awk -F'\t' '$2 != $3' /tmp/s14-a6/status.tsv
+  grep -l -e HEAP_101 -e '\[gc-fp\]' /tmp/s14-a6/*.check
+  for x in /tmp/s14-a6/*.plain; do y=${x%.plain}.check
+    cmp -s <(sed '/GC Statistics/,$d' "$x") <(sed '/GC Statistics/,$d' "$y") || echo "differs: $x"
+  done
+  ```
+
+  Run under `bash` (process substitution), sequentially; `ecoc` is not the suite's test binary.
+  Expected: the `awk`, `grep -l` and `cmp` loops print nothing (equal statuses, no `HEAP_101` or
+  `[gc-fp]` line, equal output before the statistics, which are printed last). Every one of these
+  programs enters the resolver at its first calls, so the check runs the resolver check walk too.
+  Write `/tmp/s14-tiny-nursery.json` first (A5).
+- [ ] **A7.** `cmake --build build --target check-private-unwind`: exit 0. Then
+  `test/scripts/check-tla-manifest.sh .`: exit 0.
+- [ ] **A8 (on the user's go; a full-gate-class run).**
+  `ECO_GC_WALK_CHECK=1 cmake --build build --target run-aot-e2e 2>&1 | tee /tmp/s14-a8.txt`.
+  - It needs `eco-boot-2.js`, `eco-boot-native` and `aot-port-host` built (the target's
+    `DEPENDS`, `test/CMakeLists.txt:556-568`).
+  - The runner's children inherit the environment (`test/SpawnedChildren.hpp:471-473`,
+    `kEnvInherit`/`kEnvMerge`).
+  - Expected: totals equal a run without the variable, recorded first (also on the go), and no
+    `HEAP_101` line.
+- [ ] **A9 (on the user's go).** A compiler self-compile under check mode, the native compiler
+  built from this tree (`cmake --build build --target eco`, which rebuilds the self-hosted
+  compiler):
+
+  ```
+  cd build/compiler/build-kernel && ECO_GC_WALK_CHECK=1 ./bin/eco make --optimize \
+    --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp \
+    --output=/tmp/s14-self.mlir /work/compiler/src/Terminal/Main.elm 2>&1 | tee /tmp/s14-a9.txt
+  ```
+
+  These are sub-plan 01's `compiler` workload arguments. Expected: exit 0, no `HEAP_101`, and
+  `cmp /tmp/s14-self.mlir` with the same command run without the variable gives equal output. This
+  runs the frame-record walk (`fpStepAllRecords`) over the optimised, shrink-wrapped AOT shapes of
+  the largest program.
+- [ ] **A10 (on the user's go, once at the end of the series' gates).** `ECO_HEAP_VALIDATE`:
+  `build-validate` unit tests, validate E2E and GC-pressure stress, where check mode is always
+  on.
+- [ ] **A11.** The HEAP_101 row exists with six fields; CGEN_073 (a) is amended; `runtime.md:55`
+  is updated.
+- [ ] **A12.** The full gate (`cmake --build build --target full`) only on the user's explicit
+  go.
+- [ ] **A13 (resolver).** R1 passes; step 5.5's unwind-data check of the resolver is recorded in
+  Runs; F10 and C6 pass.
+
+## Invariants and documentation
+
+### Rows that constrain this work
+
+- HEAP_020 (`invariants.csv:587`): the check walks write to their own trace, never to `sm_roots`.
+- HEAP_096 (`:819`): both walks start from the transition frame inside host callbacks; so does the
+  resolver check walk.
+- HEAP_098 (`:821`) and 07's HEAP_100: one `lookup()` per walk; the check walks reuse it.
+- HEAP_102 (`JitLazyResolve`, 08; contract section 5): no collection while the mutator is in the
+  resolver (M33e); this plan's `Forbidden` end enforces it for the walk.
+- CGEN_073 (`:685`): the stamp; now also enforced at emission.
+
+### Row to add (after 07's HEAP_100; six fields, no `;` inside a field)
+
+```
+HEAP_101;Runtime_Heap;JitFrameWalk;tested;GC STACK WALK BY FRAME RECORD OVER JIT CODE (added via plans/eco-run-jit-14-jit-frame-walk.md). Every function eco emits that contains a gc.statepoint has "frame-pointer"="all": EcoBackend checkStatepointFramePointers runs first in every function that calls addPassesToEmitFile (emitObjectFile for every AOT object, and the lazy JIT engine's in-memory emission of every unit) and fails the emission otherwise. StackUnwind JitCode records address ranges of JIT-made code with a kind: Code (the lazy engine's code slab, which holds every unit), Stubs (the stub object: stubs and lazy entries, which have no frame and never call) and Resolver (the lazy resolver, whose frame exists only while the mutator is parked and no collection runs, HEAP_102); the engine adds the three when it is created, before any program runs, and removes them when it is destroyed, and nothing adds or removes a range while a program runs. In a process with a Code range, on Linux x86-64, the walk in ThreadLocalHeap collectStackRootsFromStackMap leaves every frame whose return address is in a Code range and has a stack-map record by its frame record (ip = [fp+8], sp = fp+16, fp = [fp]), and such a frame may hold only Indirect locations based on sp or fp. A return address of 0, a frame pointer below the frame's sp or not 16-aligned, a frame record that ends above the top of the thread's stack, a walk that ends at a frame no unwinder can step while the walk floor is set (by eco runProgram around callMain), and a GC walk that meets a return address in a Stubs or Resolver range are fatal with a HEAP_101 message. Other frames are stepped by a private symbol-localised copy of LLVM libunwind (cmake/EcoPrivateUnwind.cmake, four ecopu_ entry points, linked only into JIT hosts) that never sees registered FDEs, so the walk's cost does not depend on how many units have been lowered, re-seeded after frame-record steps with a fresh cursor (IP = ra-1, then SP, then FP). A JIT frame without a record takes one step of the public libunwind, and every such lookup is counted in the GC statistics block Stack walk (HEAP_101). JIT FDEs are registered per unit with the public libunwind for C++ exceptions, check mode and crash reports. Native executables, shared objects and embeddings use the all-unwinder walk in production. With ECO_GC_WALK_CHECK=1 and in ECO_HEAP_VALIDATE builds both walks run on every collection in every process, native or JIT, and any difference in record frames, root slots or end kind aborts; in a JIT process both walks also run, reading no slot, at every entry to eco_jit_resolve, stepping the resolver's frame. macOS arm64 uses the frame-record walk only after the plan's Mac step, Windows never;runtime/src/allocator/StackUnwind.cpp, runtime/src/allocator/StackUnwind.hpp, runtime/src/allocator/ThreadLocalHeap.cpp, runtime/src/allocator/StackWalkCheck.hpp, runtime/src/allocator/GCStats.cpp, runtime/src/codegen/EcoBackend.cpp, runtime/src/platform/ProgramStart.cpp, cmake/EcoPrivateUnwind.cmake, test/allocator/StackUnwindFpTest.cpp, test/allocator/StackWalkCheckTest.cpp, test/codegen/StatepointFramePointerTest.cpp, HEAP_100, HEAP_102
+```
+
+Step 10 adds to the source field the engine and resolver files recorded in step 5.0.
+
+Check: `awk -F';' '/;JitFrameWalk;/ {print NF}' design_docs/invariants.csv` prints `6`.
+
+### Row to change: CGEN_073 (`invariants.csv:685`)
+
+Today's row has **seven** fields: its description contains a stray `;` ("... a call to
+eco_gc_push_stack_range; every other defined function ..."), so `awk -F';'` splits it in two. The
+replacement fixes that (`;` to `,`), replaces (a), and appends `|HEAP_101` to the sources (the
+row's own separator). Replace the whole line with:
+
+```
+CGEN_073;MLIR_Codegen;SelectiveFramePointers;enforced;Selective frame pointers (plans/gc-free-function-propagation.md): DEFAULT-ON since 2026-08-09 (ECO_FP_LEAF=0 is the escape hatch), frame-pointer=all is stamped post-RS4GC ONLY on defined functions that contain a gc.statepoint or a call to eco_gc_push_stack_range, every other defined function omits it and releases rbp as an allocatable callee-saved register. (a) Sound because the GC stack walk follows the rbp chain ONLY out of frames that have a stack-map record and lie in JIT code (HEAP_101), every function with a statepoint carries this stamp at code generation (checkStatepointFramePointers in EcoBackend fails every object emission otherwise, AOT and JIT), and every other frame is stepped by CFI (StackUnwind.cpp unw_step/unw_get_reg, which reads each stackmap location's dwarfRegNum through the cursor), so a frame without a frame pointer is never read through rbp, and because a statepoint-free frame cannot be live during a collection - all of its calls are gc-leaf, so no GC can begin beneath it. (b) The eco_gc_push_stack_range clause is a WHOLE-BODY scan and deliberately over-approximates: it matches the shadow-root prologue AND the rooted arg/capture-array sites in EcoToLLVMClosures.cpp. Do NOT tighten it to an entry-block-only scan. (c) The stamp is load-bearing, not decorative: gc.statepoint lowering does NOT set MachineFrameInfo hasStackMap or hasPatchPoint (only the llvm.experimental.stackmap/patchpoint intrinsics do), so absent this attr LLVM would omit the frame pointer even in statepointed functions. Per-function attrs are the ONLY frame-pointer channel - LLVM 21 TargetOptions has no frame-pointer field and createEcoTargetMachine sets none. (d) Flag-off, the blanket frame-pointer=all stamp on every non-declaration remains the default;EcoBackend.cpp|Passes/EcoToLLVMClosures.cpp|Passes/EcoToLLVMFunc.cpp|allocator/StackUnwind.cpp|allocator/ThreadLocalHeap.cpp|CGEN_072|HEAP_101
+```
+
+What changed, for review:
+
+- (a) old: "Sound because the GC stack walk is libunwind/CFI-driven (StackUnwind.cpp unw_step/unw_get_reg, consumed by ThreadLocalHeap collectStackRootsFromStackMap, which reads each stackmap location's dwarfRegNum through the cursor) and NEVER chases an rbp chain, and because"
+- (a) new: "Sound because the GC stack walk follows the rbp chain ONLY out of frames that have a stack-map record and lie in JIT code (HEAP_101), every function with a statepoint carries this stamp at code generation (checkStatepointFramePointers in EcoBackend fails every object emission otherwise, AOT and JIT), and every other frame is stepped by CFI (StackUnwind.cpp unw_step/unw_get_reg, which reads each stackmap location's dwarfRegNum through the cursor), so a frame without a frame pointer is never read through rbp, and because"
+- "eco_gc_push_stack_range; every other" becomes "eco_gc_push_stack_range, every other";
+- sources: `...|CGEN_072` becomes `...|CGEN_072|HEAP_101`.
+
+Check: `awk -F';' '/^CGEN_073;/ {print NF}' design_docs/invariants.csv` prints `6`.
+
+### Documents
+
+- `design_docs/theory/runtime/runtime.md:55`. Replace "Following the frame-pointer chain and
+  guessing slot offsets is not used either: it works only on x86-64, needs frame pointers, and
+  breaks under optimization." with:
+
+  > Slot offsets are never guessed: they come from the stack maps. When JIT code is loaded, the
+  > walk follows the frame-pointer chain out of the JIT frames that have a stack map, which always
+  > keep a frame pointer (the code generator checks it), and steps every other frame with a private
+  > copy of the unwinder that never sees the JIT's unwind tables; native programs use the unwinder
+  > for every frame.
+- `StackUnwind.hpp` class comments, and the comment above the walk in `ThreadLocalHeap.cpp`
+  (both written with the code in steps 2-3; they name HEAP_101).
+- At the FDE registration loop of the engine's memory manager (`__register_frame(P)`, today
+  `EcoJIT.cpp:174`; its place after 08 recorded in step 5.0): the comment `// The public libunwind
+  keeps every JIT FDE, registered per unit, for C++ exceptions, check mode and crash reports; the GC
+  walk's private copy never sees them (HEAP_101).`
+- `cmake/LLVMLibunwind.cmake:34-39`, `:43` (the false "RtlAddFunctionTable" comment): **not
+  edited here**; 13 owns that fix.
+
+### TLA canary procedure
+
+This plan edits allocator files only outside TLA-REGIONs and adds no `CONC_RE` line
+(`check-tla-manifest.sh:75`; `pthread_getattr_np` and `pthread_attr_*` are not in it). Run the
+canary by hand (`test/scripts/check-tla-manifest.sh .`; strict by hand unless `ECO_TLA_CANARY=warn`
+is set; the build target is warn-only unless `-DECO_TLA_CANARY_STRICT=ON`, so read the script's
+own exit status, not the build's). Pins that can see these files:
+
+| file | what changes | effect on pins |
+|---|---|---|
+| `StackUnwind.{hpp,cpp}`, `StackWalkCheck.hpp` | new code | no pin; no concurrency line, so rule 5 needs none |
+| `ThreadLocalHeap.cpp` | code outside regions (the walk, `:1468-1537`, and `checkStackWalkHere` after it, after the last region's end at `:1423`; `walkCheckEnabled` beside `gcPhaseProfileEnabled`, `:38-45`) | census M6 hashes only concurrency lines: unchanged; region pins (`TLH.minorGC` M1, M4, M5, M6, M8, `test/tla/manifest.txt:122`) unchanged |
+| `ThreadLocalHeap.hpp` | new members | census M6: no concurrency line |
+| `GCStats.{hpp,cpp}` | new struct, `combine` line and print | census M7: no concurrency line |
+| `StackMap.cpp` | nothing | census M1 unchanged (07's pin) |
+
+New names avoid every footprint grep over `runtime/src/allocator/*` (`cursor_[`, `copy_ptr_`,
+`live_bytes`, `[.]primary`, `index_base_ =`, …; `footprint-greps.txt`).
+
+**The expected canary result is green.** If `test/scripts/check-tla-manifest.sh .` fails anyway,
+follow `test/tla/README.md:309-323` in full:
+
+1. **Read the failure.** The script prints each failing pin, its models and the **new 12-hex
+   prefix**; that run is how the prefix is obtained.
+2. **Read the change.** Does it add, remove or reorder an atomic step, a lock, a shared location
+   or a memory order, or touch a footprint row?
+3. **Check MAPPING.md.** For each named model (`test/tla/M*/MAPPING.md`), check each affected
+   action and variable. If a model no longer matches, update the spec and MAPPING.md and run
+   `cmake --build build --target tla-check`, plus `tla-trace` if the change is on a traced path
+   (a `ECO_TLA_TRACE` hook moved).
+4. **Add an AUDIT.md entry** to **each** named model's `AUDIT.md` (for the W1-W5 driver families,
+   `test/genmc/AUDIT.md`):
+   - the date, what changed, the pin and the new 12-hex prefix, as the existing entries do;
+   - a verdict, e.g. "**Verdict: no model change needed.**" (a missing verdict is not allowed).
+5. **Only then** run `test/scripts/check-tla-manifest.sh . --update`. It refuses while an AUDIT.md
+   lacks the new prefix.
+
+## Risks and fallbacks
+
+| risk | how it shows | what to do |
+|---|---|---|
+| A new IR pass after the stamp moves a statepoint into an unstamped function | `[gc-fp]` error (the check) in step 1's runs or later | stamp in that pass's output, or run the stamp after it; never disable the check |
+| 08's unit emission does not go through a function the grep of step 1 finds (an emitter other than `addPassesToEmitFile`) | a unit lowered without the check | step 1's grep also lists `TMOwningSimpleCompiler`, `SimpleCompiler` and `IRCompileLayer` uses; any such path gets the same call before it compiles |
+| Stale `JitCode` range (code freed, range still registered) | an fp-step of a host frame: `Corrupt` fatal, or a check-mode mismatch | the engine's destructor order (step 5.3) |
+| A stub or resolver pc in a GC walk | `stack walk met a return address in stub/resolver code` (fatal) | a real bug: a slot pointing into the wrong place (08), or a collection inside the resolver (M33e broken, 08); never relax the rule |
+| The resolver has no or wrong unwind data | step 5.5 finds no FDE; R1 or A4 fail with a check-walk difference at `eco_jit_resolve` | add or fix its CFI (step 5.5); 13's crash report depends on the same data |
+| musl archive or tools missing in the release image | step 4's configure error naming them | install them in `static-build.Dockerfile` (13) |
+| Different `unw_context_t` layouts (public and private copies of different builds) | F1 fails at once | the archive is the public copy's own build by construction (step 4 table) |
+| macOS layout differs | step 11 fails | `ECO_FP_WALK` stays 0 on Apple (today's walk) |
+| A JIT frame without a record in steady state | `public unwinder lookups` > 0 in A2 | find its source (a thunk, a frame-making stub); A2 requires 0 |
+| The stack map's per-frame cost at many sections eats A2's margin | A2's lazy mean above 1.25 × native while `public unwinder lookups` is 0 and the fp-step count is as expected | 07's fallback for the binary search (a page table over the slab, 07 Risks); measure with 07's benchmark at the run's section count |
+| The floor helper inlined or tail-called | the walk visits `runProgram` and beyond, or stops too early | `noinline`, and `callMain` is not a tail call (the guard's destructor runs after it); C5 covers the end classification; A4 covers real runs |
+| A GC beneath a host frame without unwind information, below compiled frames | `stack walk ended early … below the walk floor` (fatal, HEAP_101); today such a walk stops there silently and misses the roots of the compiled frames below | a real bug made visible: give that path unwind information or root its values explicitly; never weaken the rule |
+| Check mode is slow on large lazy runs | the Unwinder walks and the resolver check walks pay the public FDE scan, which grows with the units lowered (Runs, "FDE growth") | intended for a diagnostic; A9 (the compiler under check mode) is an AOT run; JIT check runs use the E2E corpus |
+
+## Contract changes
+
+1. **`JitCode` gains a kind.** Index 3.5's row for `Elm::StackUnwind::JitCode::{add, remove,
+   contains, any}` becomes `JitCode::{Kind, add(lo, hi, kind), remove, contains, kindAt, any}`, with
+   `Kind` `Code`, `Stubs`, `Resolver`. Reason: the contract says stubs have no frame and the
+   resolver never appears in a GC walk; registering them makes a violation fatal instead of silent,
+   and gives 13 labels for its crash report.
+2. **New name `ThreadLocalHeap::checkStackWalkHere(const char *where)`** (index 3.5), called by
+   `eco_jit_resolve`; the edit to 08's file is this plan's step 7 (M29).
+3. **M27's "wrappers that cannot absorb a statepoint" is void** (08 deletes the wrappers, contract
+   3.6), and the check's second site is 08's in-memory unit emission, not `JITInvokePacked`.
+4. **A2 is this plan's own acceptance** (it lands after 03), measured on a lazy and an `--eager`
+   `eco-run` run; it is no longer a row of 08's measurements. 09 and 11 repeat it.
+5. The index's Part 4 row 14 should read "depends on 02, 07, 08, 03".
+
+## Open questions for the master
+
+1. **The resolver check walk in 06's parity runs.** Options: (a) 06's smallest-unit stress leg runs
+   with `ECO_GC_WALK_CHECK=1` (nearly every function's first call is checked; the leg gets slower by
+   the Unwinder walks); (b) only this plan's A4/A6/R1 exercise it. **Recommendation: (a)**; the plan
+   states it as a requirement on 06, which the master may drop.
+
+## Runs
+
+### FDE growth (2026-12-15, this round)
+
+Code: `/tmp/claude-1000/s/431616078055/scratchpad/jit-series/lazy/14/fdegrowth.cpp`, built with
+`clang++ -std=c++20 -O2` against `/opt/llvm-mlir`'s shared `libunwind.so` (as the `build` tree links
+it); output `fdegrowth.txt` beside it. Units of 4 FDEs, each its own eh_frame blob, registered FDE by
+FDE with `__register_frame` as `EcoJIT.cpp:160-177` does; a lookup is `unw_init_local` plus
+`unw_set_reg(UNW_REG_IP, pc)` (which looks the pc up). Load 0.1-0.4.
+
+| FDEs registered | `__register_frame` per FDE (ns) | lookup, newest FDE (µs) | lookup, oldest FDE (µs) | lookup, host pc (µs) |
+|---|---|---|---|---|
+| 1,000 | 54 | 0.86 | 0.23 | 0.16 |
+| 4,000 | 48 | 2.7 | 0.21 | 0.17 |
+| 16,000 | 48 | 10.1 | 0.21 | 0.17 |
+| 64,000 | 47 | 80.5 | 0.22 | 0.16 |
+| 128,000 | 59 | 151 | 0.25 | 0.16 |
+| 256,000 | 41 | 369 | 0.22 | 0.17 |
+
+Registration is flat (an append); a public lookup is linear in the FDEs before the one it finds
+(a failed lookup scans all of them); a host pc never reaches the dynamic cache. This is why the
+Fast walk keeps the public copy out of every step it can (A1), and why check mode slows down as a
+lazy run lowers more units.
+
+### Eager-round spike (2026-12-14, `/tmp/claude-1000/s/431616078055/scratchpad/jit-series/14/spike/`)
+
+- **Correctness:** every configuration, 0 mismatches in (ip, sp, rbp) per frame and equal frame
+  counts against public libunwind on every frame.
+- **µs per compiled frame:**
+
+  | N FDEs, depth, cbEvery | ref (public every frame) | fp + public | fp + private |
+  |---|---|---|---|
+  | 0, 100, 0 | 0.847 | 0.027 | 0.027 |
+  | 0, 100, 10 | 0.871 | 0.128 | 0.128 |
+  | 70,000, 100, 0 | 66.8 | 0.627 | **0.026** |
+  | 70,000, 100, 10 | 69.6 | 7.01 | **0.132** |
+  | 70,000, 100, 2 | 78.0 | 38.3 | **0.541** |
+  | 70,000, 1000, 0 | 69.6 | 0.070 | **0.007** |
+  | 200,000, 100, 10 | 314 | 34.2 | **0.130** |
+
+- **A record-less frame** (the old `_mlir_main` wrapper) cost one public lookup per walk: 99.8 µs
+  against 2.7 µs at 70k FDEs (`results-2.txt`). The lazy engine has no such frame; A2 requires 0
+  lookups.
+- **The static-link variant** (eager-round reviewer): 0.20 µs vs 7.1 µs.
+
+### Eager-round census (2026-12-14/15, `/tmp/claude-1000/s/431616078055/scratchpad/jit-series/14/census2/`)
+
+`results.tsv`, partial (439 of 1,699 E2E MLIR artifacts): with the old `_mlir_` wrappers, every
+program had violations at `opt -O2/-O3`, all in wrappers (21,866 / 22,574 functions); with the
+wrappers' calls `noinline`, 0 violations at -O0/-O2/-O3 among 48,913-48,961 statepoint functions.
+`objs.txt` (43 programs × 2 levels): 35,561 of 35,562 records `CFA=RBP+16` with RBP at CFA−16; the
+one exception inside an unreachable `-O0` block (`nc/o.s:792-794`); locations Indirect rsp 154,579,
+Indirect rbp 2,370, no Register, Direct or live-outs. Kept as evidence for step 1; not rerun (the
+wrappers no longer exist).
+
+### Step 0 baseline, step 5.0 locations, A1-A13
+
+(to fill in during implementation)
