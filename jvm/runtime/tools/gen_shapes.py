@@ -3,11 +3,13 @@
 "Fixed families"; master plan F5): jvm/runtime/src/eco/runtime/shape/
 
     ConsO ConsJ ConsD ConsC          list cells by head kind                      (4)
+    ChunkO ChunkJ ChunkD ChunkC      chunk views, one per cell class (phase 6 K7) (4)
     Tuple2xy                         pairs, x and y each O J D C                  (16)
     Tuple3xyz                        triples                                      (64)
     Record<RLE>, Custom<RLE>         records and constructors of 1 to 3 slots     (84 + 84)
                                      and three kernel-built wider layouts         (KERNEL_LAYOUTS)
     Families                         the factory that picks one by runtime classes
+    Chunks                           the chunk views' constructors (loaded with the first view)
 
 Records and constructors of up to three slots (master plan G9; shapes.md "Fixed families") have the
 contract of a program's generated class (shapes.md "Generated classes"): the name is the layout
@@ -17,12 +19,21 @@ arity/kind/get/getLong/getDouble/getChar. Only the package differs (eco.runtime.
 eco.program.shapes), so the lowering names them instead of generating its own.
 
 Slot letters: O a boxed value (Object), J an Int (long), D a Float (double), C a Char (int code
-point). Field names: Cons `head` (the tail is the base's final field), tuples `a`, `b`, `c`. Every class
+point). Field names: Cons `head` (the tail is the base's field), tuples `a`, `b`, `c`. Every class
 is final (except the constructor classes Custom<RLE>, which a program's hash-slotted
-eco/program/shapes/Custom<RLE>$H extends: eco.runtime.HashSlot, JVM phase 5 H10), extends the abstract base in eco.runtime, has one public constructor taking the slots typed
+eco/program/shapes/Custom<RLE>$H extends: eco.runtime.HashSlot, JVM phase 5 H10, and the cell classes
+Cons<x>, which the chunk view Chunk<x> extends: JVM phase 6 K7), extends the abstract base in eco.runtime, has one public constructor taking the slots typed
 in order (Cons: head, then tail), overrides kind/get (and head/headKind/withTail for Cons) and the typed
 getters of its typed slots, and does NOT override equals/hashCode (structural equality, ordering and
 hashing are eco.runtime.Structural's and eco.kernel.eco.ValueHash's, over the accessors).
+
+Chunk views (JVM phase 6 K7, plans/jvm-phase6-04-chunked-lists.md; design_docs/jvm-backend/shapes.md §1):
+Chunk<x> extends Cons<x> and implements eco.runtime.ListChunk. It views the run a[off, end) of an
+immutable backing array of the kind (long[], double[], int[] code points, Object[]) followed by the list
+`next`. The head is the inherited typed field (a[off], set eagerly), so code that reads a cell's head
+reads a view's unchanged; the inherited tail field is null while the run continues past the head and
+Cons.tail() then makes the view one element on (restOfRun). withTail makes a cell (Cons<x>), never a
+view. Views are made only through eco.runtime.Shapes (chunkJ/chunkD/chunkC/chunkO).
 
 TRANSITIONAL (shapes.md "The flip"): before sub-plan 08 switched the lowering, the bases kept public
 boxed fields (Cons.head, Tuple2.a/b, Tuple3.a/b/c) that the old generated code read, and every family
@@ -217,7 +228,7 @@ def cons_class(l):
     name = "Cons" + l
     s = [HEADER, "package eco.runtime.shape;\n\n", imports("Cons", l), "\n"]
     s.append(f"/** A list cell whose head is {DESC[l]}: fixed family member {l}. */\n")
-    s.append(f"public final class {name} extends Cons {{\n")
+    s.append(f"public class {name} extends Cons {{\n")
     s.append(f"    /** The head, {DESC[l]}. */\n    public final {JTYPE[l]} head;\n\n")
     s.append(f"    /** The cell {{@code head :: tail}} ({{@code tail}} a Cons or Empty). */\n")
     s.append(f"    public {name}({JTYPE[l]} head, Object tail) {{\n")
@@ -234,6 +245,71 @@ def cons_class(l):
     s.append(f"\n    @Override\n    public Cons withTail(Object newTail) {{\n        return new {name}(head, newTail);\n    }}\n")
     s.append("}\n")
     return name, "".join(s)
+
+
+CHUNK_ARRAY = {"O": "Object[]", "J": "long[]", "D": "double[]", "C": "int[]"}
+CHUNK_AT = {"J": ("long", "longAt"), "D": ("double", "doubleAt"), "C": ("int", "charAt")}
+
+
+def chunk_class(l):
+    name = "Chunk" + l
+    cell = "Cons" + l
+    s = [HEADER, "package eco.runtime.shape;\n\n"]
+    s.append("import eco.runtime.ChunkBuilder;\nimport eco.runtime.Cons;\n")
+    if l == "C":
+        s.append("import eco.runtime.ElmChar;\n")
+    s.append("import eco.runtime.ListChunk;\n\n")
+    s.append("/**\n")
+    s.append(f" * A chunk view whose elements are {'boxed values' if l == 'O' else ELM[l] + 's'} (JVM phase 6 K7): the run\n")
+    s.append(f" * {{@code a[off, end)}} of an immutable backing, then {{@code next}}. A {{@link {cell}}} whose head is\n")
+    s.append(" * {@code a[off]}; its tail field is null while the run continues past the head, and\n")
+    s.append(" * {@link Cons#tail()} then makes the view one element on (counted with {@code -Deco.lists.viewCount=true},\n")
+    s.append(" * as is {@link #viewAt}: {@link ChunkBuilder#COUNT_VIEWS}). Made only through\n")
+    s.append(f" * {{@code eco.runtime.Shapes.chunk{l}}}; {{@link #withTail}} makes a {{@link {cell}}} cell.\n */\n")
+    s.append(f"public final class {name} extends {cell} implements ListChunk {{\n")
+    s.append(f"    /** The backing, never written once a view of it exists. */\n    public final {CHUNK_ARRAY[l]} a;\n\n")
+    s.append("    /** The index of this view's head in {@link #a}. */\n    public final int off;\n\n")
+    s.append("    /** One past the index of the run's last element. */\n    public final int end;\n\n")
+    s.append("    /** The list after the run: a Cons or Empty, never null. */\n    public final Object next;\n\n")
+    s.append(f"    /** The view of {{@code a[off, end)}} then {{@code next}} ({{@code 0 <= off < end <= a.length}}). */\n")
+    s.append(f"    public {name}({CHUNK_ARRAY[l]} a, int off, int end, Object next) {{\n")
+    s.append("        super(a[off], off + 1 == end ? next : null);\n")
+    s.append("        this.a = a;\n        this.off = off;\n        this.end = end;\n        this.next = next;\n    }\n\n")
+    s.append("    @Override\n    protected Object restOfRun() {\n")
+    s.append("        if (ChunkBuilder.COUNT_VIEWS) {\n            ChunkBuilder.countView();\n        }\n")
+    s.append(f"        return new {name}(a, off + 1, end, next);\n    }}\n\n")
+    s.append("    @Override\n    public int run() {\n        return end - off;\n    }\n\n")
+    s.append("    @Override\n    public Object next() {\n        return next;\n    }\n\n")
+    s.append("    @Override\n    public Cons viewAt(int k) {\n        if (k == 0) {\n            return this;\n        }\n")
+    s.append("        if (ChunkBuilder.COUNT_VIEWS) {\n            ChunkBuilder.countView();\n        }\n")
+    s.append(f"        return new {name}(a, off + k, end, next);\n    }}\n\n")
+    s.append("    @Override\n    public Object backing() {\n        return a;\n    }\n\n")
+    s.append("    @Override\n    public int offset() {\n        return off;\n    }\n\n")
+    s.append("    @Override\n    public int end() {\n        return end;\n    }\n\n")
+    s.append(f"    @Override\n    public Object headAt(int k) {{\n        return {box(l, 'a[off + k]')};\n    }}\n")
+    if l in CHUNK_AT:
+        t, m = CHUNK_AT[l]
+        s.append(f"\n    @Override\n    public {t} {m}(int k) {{\n        return a[off + k];\n    }}\n")
+    s.append(f"\n    @Override\n    public Cons cellAt(int k, Object tail) {{\n        return new {cell}(a[off + k], tail);\n    }}\n")
+    s.append(f"\n    @Override\n    public Cons withTail(Object newTail) {{\n        return new {cell}(head, newTail);\n    }}\n")
+    s.append("}\n")
+    return name, "".join(s)
+
+
+def chunks_class():
+    s = [HEADER, "package eco.runtime.shape;\n\n", "import eco.runtime.Cons;\n\n"]
+    s.append("/**\n * The constructors of the chunk views, for {@code eco.runtime.Shapes.chunkJ/chunkD/chunkC/chunkO} only\n"
+             " * (which check the run first). A class of its own so that the view classes load with the first view:\n"
+             " * until then {@code Cons<x>} have no loaded subclass, so class hierarchy analysis still treats them as\n"
+             " * leaves and {@code Cons.restOfRun} as not overridden in a program that never makes a view. (Hygiene,\n"
+             " * not a speed fix: generated walks lowered without S3's cursors pay for tail()'s null test.)\n */\n")
+    s.append("public final class Chunks {\n    private Chunks() {}\n")
+    for l in LETTERS:
+        s.append(f"\n    /** {{@code new Chunk{l}(a, off, end, next)}}. */\n")
+        s.append(f"    public static Cons chunk{l}({CHUNK_ARRAY[l]} a, int off, int end, Object next) {{\n")
+        s.append(f"        return new Chunk{l}(a, off, end, next);\n    }}\n")
+    s.append("}\n")
+    return "Chunks", "".join(s)
 
 
 def families_class():
@@ -291,6 +367,8 @@ def generate():
     for l in LETTERS:
         name, text = cons_class(l)
         files[name] = text
+        name, text = chunk_class(l)
+        files[name] = text
     for n in (2, 3):
         for layout in itertools.product(LETTERS, repeat=n):
             name, text = tuple_class("".join(layout))
@@ -302,6 +380,8 @@ def generate():
     for record, layout in KERNEL_LAYOUTS:
         name, text = small_class(record, layout)
         files[name] = text
+    name, text = chunks_class()
+    files[name] = text
     name, text = families_class()
     files[name] = text
     return files

@@ -333,6 +333,15 @@ public final class Printer {
         };
     }
 
+    /** The raw bits of element {@code k} of a typed chunk run (headKind non-zero). */
+    private static long runBits(ListChunk ch, int k, int kind) {
+        return switch (kind) {
+            case 1 -> ch.longAt(k);
+            case 2 -> Double.doubleToRawLongBits(ch.doubleAt(k));
+            default -> ch.charAt(k);
+        };
+    }
+
     /** The box of a raw slot: only for ill-typed fallbacks that print through the boxed path. */
     private static Object boxedOf(int k, long bits) {
         return switch (k) {
@@ -610,6 +619,9 @@ public final class Printer {
         out.append('[');
         boolean first = true;
         Object current = list;
+        // A chunk run being printed (JVM phase 6 K7): current stays its view while element ri is printed.
+        ListChunk run = null;
+        int ri = 0;
         while (true) {
             if (isConstant(current)) {
                 if (current != Empty.INSTANCE) {
@@ -647,13 +659,31 @@ public final class Printer {
                     out.append(',');
                 }
                 first = false;
-                int hk = c.headKind();
-                if (hk != 0) {
-                    printRaw(hk, headBits(c, hk));
+                ListChunk ch = run != null ? run : c.chunk();
+                if (ch == null) {
+                    int hk = c.headKind();
+                    if (hk != 0) {
+                        printRaw(hk, headBits(c, hk));
+                    } else {
+                        untyped(c.head(), depth + 1);
+                    }
+                    tail = c.tail();
                 } else {
-                    untyped(c.head(), depth + 1);
+                    int hk = ch.headKind();
+                    if (hk != 0) {
+                        printRaw(hk, runBits(ch, ri, hk));
+                    } else {
+                        untyped(ch.headAt(ri), depth + 1);
+                    }
+                    if (++ri < ch.run()) {
+                        run = ch;
+                        tail = current;
+                    } else {
+                        run = null;
+                        ri = 0;
+                        tail = ch.next();
+                    }
                 }
-                tail = c.tail();
             } else {
                 if (!first) {
                     out.append(',');
@@ -804,6 +834,9 @@ public final class Printer {
         out.append('[');
         boolean first = true;
         Object current = v;
+        // A chunk run being printed (JVM phase 6 K7): current stays its view while element ri is printed.
+        ListChunk run = null;
+        int ri = 0;
         while (true) {
             if (current == null || isConstant(current)) {
                 break;
@@ -813,10 +846,25 @@ public final class Printer {
             int headKind;
             long bits;
             if (current instanceof Cons c) {
-                headKind = c.headKind();
-                bits = headKind == 0 ? 0 : headBits(c, headKind);
-                head = headKind == 0 ? c.head() : null;
-                tail = c.tail();
+                ListChunk ch = run != null ? run : c.chunk();
+                if (ch == null) {
+                    headKind = c.headKind();
+                    bits = headKind == 0 ? 0 : headBits(c, headKind);
+                    head = headKind == 0 ? c.head() : null;
+                    tail = c.tail();
+                } else {
+                    headKind = ch.headKind();
+                    bits = headKind == 0 ? 0 : runBits(ch, ri, headKind);
+                    head = headKind == 0 ? ch.headAt(ri) : null;
+                    if (++ri < ch.run()) {
+                        run = ch;
+                        tail = current;
+                    } else {
+                        run = null;
+                        ri = 0;
+                        tail = ch.next();
+                    }
+                }
             } else if (current instanceof Custom c && isListCons(c)) {
                 headKind = c.kind(0);
                 bits = headKind == 0 ? 0 : slotBits(c, 0, headKind);

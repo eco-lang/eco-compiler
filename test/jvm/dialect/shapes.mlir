@@ -28,7 +28,7 @@
 // CHECK: @"eco/runtime/shape/ConsC"::@"<init>" "(ILjava/lang/Object;)V"
 // CHECK: jvm.getfield %34, @"eco/runtime/shape/ConsC"::@head "I"
 // CHECK: @"eco/runtime/shape/ConsD"::@"<init>" "(DLjava/lang/Object;)V"
-// CHECK: jvm.getfield %39, @"eco/runtime/Cons"::@tail "Ljava/lang/Object;"
+// CHECK: jvm.invokevirtual @"eco/runtime/Cons"::@tail(%39) "()Ljava/lang/Object;"
 // CHECK-NOT: jvm.class @"eco/program/shapes/CustomJ"
 // CHECK-NOT: jvm.class @"eco/program/shapes/CustomJDC"
 // CHECK-NOT: jvm.class @"eco/program/shapes/RecordJ"

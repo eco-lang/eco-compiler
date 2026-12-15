@@ -57,6 +57,14 @@ std::string layoutKey(bool record, const std::string &letters);
 std::string tupleClass(const std::string &letters);
 // "eco/runtime/shape/Cons<x>".
 std::string consClass(char letter);
+// "eco/runtime/shape/Chunk<x>": a chunk view (plan 04, K7) extending Cons<x>, its run the elements
+// a[off, end) of its backing `a`, then `next`; its head field is a[off], its tail field null while the
+// run continues (Cons.tail() computes it).
+std::string chunkClass(char letter);
+// The descriptor of a Chunk<x>'s backing `a`: [J, [D, [I (code points) or [Ljava/lang/Object;.
+const char *chunkArrayDesc(char letter);
+// The array load of that backing (laload, daload, iaload, aaload).
+Op chunkArrayLoad(char letter);
 
 // The letters of the operands of a construct op, in order.
 std::string operandLetters(mlir::Operation *op);

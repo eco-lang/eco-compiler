@@ -1,0 +1,8 @@
+scan minXor      blk  1024:    43261 ns per MiB  (24.2 B/ns)
+scan andAdd      blk  1024:    53714 ns per MiB  (19.5 B/ns)
+scan andAddByte  blk  1024:    78268 ns per MiB  (13.4 B/ns)
+scan countEq     blk  1024:   287359 ns per MiB  (3.6 B/ns)
+scan minXorPair  blk  1024:    72520 ns per MiB  (14.5 B/ns)
+scan minXor2     blk  1024:    72014 ns per MiB  (14.6 B/ns)
+scan vec         blk  1024:    19344 ns per MiB  (54.2 B/ns)
+scan vecPair     blk  1024:    26729 ns per MiB  (39.2 B/ns)

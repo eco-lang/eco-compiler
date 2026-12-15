@@ -1,0 +1,26 @@
+--- /work/jvm/runtime/src/eco/runtime/Cons.java	2026-12-12 21:23:39.356489130 +0000
++++ /tmp/jvm6/R4/proto/src/eco/runtime/Cons.java	2026-12-14 11:26:38.637140422 +0000
+@@ -15,7 +15,7 @@
+  */
+ public abstract class Cons {
+     /** The tail: another Cons or {@link Empty#INSTANCE}. Generated code reads it with {@code getfield}. */
+-    public final Object tail;
++    public Object tail; // R4: not final; null only in a chunk view whose tail is computed on demand
+ 
+     /** For subclasses (the head is the subclass's typed field). */
+     protected Cons(Object tail) {
+@@ -27,7 +27,13 @@
+ 
+     /** The tail: another Cons or {@link Empty#INSTANCE}. */
+     public final Object tail() {
+-        return tail;
++        Object t = tail;
++        return t != null ? t : rest();
++    }
++
++    /** R4: the tail of a chunk view (a new view one element on, or the chunk's next). */
++    protected Object rest() {
++        throw new IllegalStateException("tail of a cell is never null");
+     }
+ 
+     /** The slot kind of the head ({@link Shapes#KIND_BOXED} .. {@link Shapes#KIND_CHAR}). */

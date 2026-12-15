@@ -5,6 +5,7 @@ import eco.runtime.Custom;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.JsArrays;
+import eco.runtime.ListCursor;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Shape;
@@ -80,6 +81,16 @@ public final class Walker {
 
         /** The head of a list cell, read in its kind. */
         public static Slot head(Cons c, int type) {
+            return switch (c.headKind()) {
+                case 1 -> raw(1, c.headLong(), type);
+                case 2 -> raw(2, Double.doubleToRawLongBits(c.headDouble()), type);
+                case 3 -> raw(3, c.headChar(), type);
+                default -> new Slot(c.head(), type, 0, 0L);
+            };
+        }
+
+        /** The element at a list cursor's position, in its kind (as {@link #head(Cons, int)}). */
+        public static Slot head(ListCursor c, int type) {
             return switch (c.headKind()) {
                 case 1 -> raw(1, c.headLong(), type);
                 case 2 -> raw(2, Double.doubleToRawLongBits(c.headDouble()), type);
@@ -408,7 +419,8 @@ public final class Walker {
     /** The elements of a LIST view, in order ({@code tg::ListCursor}). */
     public static List<Slot> listElements(View v) {
         List<Slot> out = new ArrayList<>();
-        for (Object p = v.slot.ref(); p instanceof Cons c; p = c.tail()) {
+        // A ListCursor walks cells and chunk runs alike (JVM phase 6 K7): no view per element.
+        for (ListCursor c = new ListCursor(v.slot.ref()); c.more(); c.advance()) {
             out.add(Slot.head(c, v.elemType));
         }
         return out;

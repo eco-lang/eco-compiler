@@ -1,0 +1,29 @@
+list-map orig: 29 27 29
+list-map full: 14 15 15
+list-filter orig: 22 13 19
+list-filter full: 17 18 15
+dc-list-mapn orig: 33 30 32
+dc-list-mapn full: 19 19 23
+cb-list-accessor orig: 135 134 135
+cb-list-accessor full: 85 93 88
+cb-list-map2-kernel orig: 108 103 102
+cb-list-map2-kernel full: 87 91 87
+hot-lambda orig: 74 71 73
+hot-lambda full: 50 53 55
+list-reverse orig: 72 92 72
+list-reverse full: 72 75 73
+list-foldr orig: 105 105 105
+list-foldr full: 136 135 134
+native list-map "medianMs": 21
+native list-filter "medianMs": 20
+native dc-list-mapn "medianMs": 20
+native cb-list-accessor "medianMs": 81
+native cb-list-map2-kernel "medianMs": 68
+native hot-lambda "medianMs": 59
+native list-reverse "medianMs": 24
+native list-foldr "medianMs": 63
+native list-indexed-map "medianMs": 20
+native list-short "medianMs": 51
+native list-filter-map "medianMs": 39
+native list-map-cons "medianMs": 40
+native list-append "medianMs": 17

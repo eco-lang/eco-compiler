@@ -17,7 +17,10 @@ today rather than calling directly, one workload per shape.
     decoders eco fuses.
 
 Each runs `size` rounds and checks its total against a closed form or against values built without the
-callback under test. The List inputs alternate between a cons spine and a chunked list.
+callback under test. The List inputs alternate between a list consed in a `List.foldl` callback and its
+double `List.reverse`. Natively both are chunked (EcoListTemplate Phase 1 rewrites the foldl cons loop, as
+for ListSpans' `cells`); on the JVM the first is a spine of cons cells and the second a chunk (`List.reverse`
+is a chunk producer since phase 6).
 
 -}
 
@@ -43,8 +46,8 @@ oddEven size =
     ( size - size // 2, size // 2 )
 
 
-{-| A list as a cons spine on odd rounds and as the same elements chunked (through `List.reverse`) on even
-rounds. -}
+{-| A list as given on odd rounds and as the same elements through `List.reverse` twice on even rounds: on
+the JVM, cons cells and a chunk; natively, both chunked (see the module comment). -}
 alternate : List a -> (Int -> List a)
 alternate cells =
     let

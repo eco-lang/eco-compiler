@@ -58,6 +58,12 @@ struct EmittedClass {
 // CodeBuilder's text unchanged (so "constant pool overflow" can be recognised).
 Result<EmittedClass> emitClass(ClassOp cls);
 
+// The bytecode length of one stack-form method, never less than its length in its class: the method is
+// emitted alone into a scratch class `class_name` whose constant pool already holds 256 entries, so every
+// constant load is the ldc_w (or ldc2_w) the real class may need. An Error when it cannot be emitted (over
+// 65,535 bytes, say). For the template-outlining budget (JVM_CGEN_014, EcoToJvmModule.cpp).
+Result<u32> methodCodeLength(MethodOp m, llvm::StringRef class_name);
+
 // Emits every jvm.class of `module` in module order and hands each to `sink`, which may move from
 // it; the sink returns false to stop. Errors are appended to `errors`, one per failing class, and
 // emission continues with the next class. With `erase_emitted`, each class op is erased once

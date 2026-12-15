@@ -1,0 +1,946 @@
+build bench.jar rc=0
+4abdff74b539f200d9ea87cdca130df7  /tmp/jvm6/P6-06/T6/bin/eco-jvmc
+9717ae0d336532a3794fd896fb2eaa7c  /tmp/jvm6/P6-06/T6/bin/eco-runtime.jar
+18bf29bce4d5a8f9d0ca9ee7439bbf41  /tmp/jvm6/P6-06/full2/wrap/bin/guida.js
+c4300dc6409d94e0a4f3a88a8cb5dfc9  /tmp/jvm6/W0/baseline-tools/native-prog/bench
+c4300dc6409d94e0a4f3a88a8cb5dfc9  build/bench
+a2c2e83bc1185ba29426f67610032b3b  build/bench.jar
+start 2026-12-15T10:22:08Z load 1.04 1.23 3.65 (waited 0s)
+cd /tmp/jvm6/P6-06/full2/suite && JAVA=/work/build/toolchain/jdk/bin/java node run.mjs --no-build --skip-elm --skip-js --warmup 3 --runs 11 --jvm-steady 20:15 --processes 1 --timeout 600
+sizes: native (eco native and eco-jvm)
+running fib (size 39) ...
+running binary-trees (size 1100) ...
+running list-map (size 2600000) ...
+running list-filter (size 2600000) ...
+running list-fold (size 4400000) ...
+running dict (size 350000) ...
+running mandelbrot (size 2200) ...
+running sort (size 940000) ...
+running float-sum (size 1800000) ...
+running nbody (size 440000) ...
+running spectral-norm (size 1400) ...
+running fannkuch-redux (size 9) ...
+running nsieve (size 5) ...
+running merkletrees (size 16) ...
+running lru (size 120000) ...
+running fasta (size 350000) ...
+running nqueens (size 12) ...
+running k-nucleotide (size 9000) ...
+running life (size 700) ...
+running brainfuck (size 4) ...
+running revcomp (size 130000) ...
+running sha256 (size 22000) ...
+running bytes-static (size 1100000) ...
+running bytes-dynamic (size 840000) ...
+running json (size 25000) ...
+running expr-parser (size 160) ...
+running dijkstra (size 240) ...
+running word-freq (size 220000) ...
+running sudoku (size 340) ...
+running flood-fill (size 400) ...
+running matmul (size 250) ...
+running floyd-warshall (size 200) ...
+running levenshtein (size 70) ...
+running unicode-string (size 85000) ...
+running nsieve-bits (size 5) ...
+running crc32 (size 2400000) ...
+running base64 (size 770000) ...
+running utf8-bytes (size 1300000) ...
+running json-shapes (size 6000) ...
+running json-decoders (size 10000) ...
+running json-parser (size 10000) ...
+running sexpr (size 230) ...
+running dict-algebra (size 56000) ...
+running dict-int (size 200000) ...
+running dict-string (size 130000) ...
+running dict-tuple (size 150000) ...
+running set-algebra (size 70000) ...
+running set-distinct (size 230000) ...
+running shuffle-sort (size 210000) ...
+running array-build (size 510000) ...
+running csv-split (size 800) ...
+running string-append (size 300000) ...
+running string-join (size 300000) ...
+running string-concat (size 250000) ...
+running prng (size 30000000) ...
+running popcount (size 2800000) ...
+running binary-format (size 13000) ...
+running adler32 (size 1800000) ...
+running json-dict (size 43000) ...
+running json-encode (size 7000) ...
+running csv-parser (size 340) ...
+running lexer (size 125) ...
+running list-indexed-map (size 250) ...
+running list-filter-map (size 500) ...
+running list-foldr (size 800) ...
+running list-append (size 500) ...
+running list-reverse (size 900) ...
+running list-take-drop (size 1500) ...
+running list-length (size 1400) ...
+running list-map-cons (size 500) ...
+running list-short (size 160) ...
+running list-walk-map (size 160000) ...
+running list-walk-take (size 160000) ...
+running bytes-f32-rows (size 3200) ...
+running bytes-u8-rows (size 3500) ...
+running decoded-snapshot (size 11000) ...
+running bytes-frame (size 15000) ...
+running bytes-frame-prefixed (size 15000) ...
+running string-callbacks (size 150) ...
+running dict-char-pairs (size 1000000) ...
+running set-float-pairs (size 600000) ...
+running kernel-callbacks (size 820000) ...
+running hot-lambda (size 4100000) ...
+running ctor-wrapper (size 88000000) ...
+running ctor-maybe (size 35000000) ...
+running ctor-step (size 41000000) ...
+running ctor-tokens (size 2000000) ...
+running ctor-sret (size 7300000) ...
+running ctor-known (size 27000000) ...
+running dict-union-small (size 200000) ...
+running dict-longkey (size 40000) ...
+running intern-cached-hash (size 40000) ...
+running intern-rehash (size 20000) ...
+running string-eq-prefix (size 5500) ...
+running string-eq-same (size 300) ...
+running string-compare-prefix (size 45000) ...
+running string-search-contains-flat (size 620) ...
+running string-search-contains-utf8 (size 1100) ...
+running string-search-contains-rope (size 970) ...
+running string-search-indexes-flat (size 600) ...
+running string-search-indexes-utf8 (size 1100) ...
+running string-search-indexes-rope (size 600) ...
+running string-search-split-flat (size 1400) ...
+running string-search-split-utf8 (size 4600) ...
+running string-search-split-rope (size 2900) ...
+running string-search-affix-flat (size 55000) ...
+running string-search-affix-utf8 (size 130000) ...
+running string-search-affix-rope (size 38000) ...
+running string-search-rope-tiny-leaves (size 150) ...
+running string-html-scan (size 62) ...
+running string-slice-walk (size 600) ...
+running string-fold-unicode (size 2500) ...
+running string-map-filter (size 1000) ...
+running string-slice-small (size 2500) ...
+running string-slice-large (size 2600) ...
+running string-reverse (size 3500) ...
+running parser-chomp (size 600) ...
+running string-fold-cons (size 70) ...
+running string-rope-thrash-parse (size 40000) ...
+running string-rope-thrash-any (size 50000) ...
+running string-eq-mixed (size 110) ...
+running dc-string-map-filter (size 7500) ...
+running dc-array-map-int (size 1600000) ...
+running dc-array-map-float (size 2300000) ...
+running dc-array-map-boxed (size 1400000) ...
+running dc-sortwith (size 200000) ...
+running dc-sortby-int (size 580000) ...
+running dc-sortby-float (size 560000) ...
+running dc-sortby-string (size 230000) ...
+running dc-list-mapn (size 1000000) ...
+running dc-list-mapn-float (size 1000000) ...
+running dc-regex-replace (size 9000) ...
+running dc-json-list-map5 (size 4) ...
+running dc-json-array-dict (size 8) ...
+running jp-coord-build (size 90000) ...
+running jp-coord-encode (size 90000) ...
+running jp-coord-parse (size 90000) ...
+running jp-coord-decode (size 90000) ...
+running jp-coord-decode-value (size 90000) ...
+running jr-rows-parse (size 18) ...
+running jr-rows-decode (size 18) ...
+running jr-rows-decode-value (size 18) ...
+running jr-rows-field (size 18) ...
+running array-foldr-int (size 800000) ...
+running array-foldl-float (size 2200000) ...
+running array-foldl-boxed-acc (size 2000000) ...
+running array-map-string (size 900000) ...
+running array-map-char (size 900000) ...
+running array-map-captured (size 600000) ...
+running array-map-unknown (size 700000) ...
+running array-get-32 (size 20000000) ...
+running array-get-1k (size 20000000) ...
+running array-get-1m (size 4000000) ...
+running array-get-1m-float (size 4000000) ...
+running array-get-1m-boxed (size 4000000) ...
+running array-get-seq-1m (size 20000000) ...
+running array-bsearch-1m (size 2000000) ...
+running cb-list-accessor (size 900) ...
+running cb-list-any-kernel (size 1400) ...
+running cb-list-filter-pap (size 450) ...
+running cb-list-map2-kernel (size 700) ...
+running cb-array-filter-kernel (size 1800) ...
+running cb-string-map-kernel (size 800) ...
+running cb-string-filter-char (size 1000) ...
+running cb-bytes-map-lambda (size 10000000) ...
+running ki-compare-list (size 200000) ...
+running ki-starts-with (size 60) ...
+running ki-char-case (size 1500) ...
+running ki-string-case (size 120) ...
+running ki-string-to-int (size 250) ...
+running ki-string-cons (size 120) ...
+running flatarray-get-32 (size 20000000) ...
+running flatarray-get-1k (size 20000000) ...
+running flatarray-get-1m (size 4000000) ...
+running flatarray-get-1m-float (size 4000000) ...
+running flatarray-get-1m-boxed (size 4000000) ...
+running flatarray-get-seq-1m (size 20000000) ...
+running flatarray-bsearch-1m (size 2000000) ...
+running flatarray-foldr-int (size 800000) ...
+running flatarray-foldl-float (size 2200000) ...
+running flatarray-foldl-boxed-acc (size 2000000) ...
+running flatarray-map-string (size 900000) ...
+running flatarray-map-char (size 900000) ...
+running flatarray-map-captured (size 600000) ...
+running flatarray-map-unknown (size 700000) ...
+running seqdict-int (size 200000) ...
+running seqdict-string (size 250000) ...
+running seqdict-tuple (size 300000) ...
+running seqdict-custom (size 250000) ...
+running seqdict-churn (size 300000) ...
+running seqdict-update (size 300000) ...
+running seqdict-iterate (size 100000) ...
+running seqdict-small (size 300000) ...
+running seqdict-equality (size 100000) ...
+running seqdict-algebra (size 56000) ...
+running seqset-distinct (size 230000) ...
+running seqset-algebra (size 70000) ...
+running seqdict-union-small (size 200000) ...
+running seqset-union-small (size 200000) ...
+running seqdict-longkey (size 40000) ...
+running ja-roundtrip (size 1000000) ...
+running ja-encode-text (size 18) ...
+running ja-encode-handwritten (size 18) ...
+running ja-decode-text (size 18) ...
+running ja-decode-handwritten (size 18) ...
+running seqdict-longkey-reuse (size 40000) ...
+running seqdict-intern (size 40000) ...
+running seqdict-prefixkey (size 65000) ...
+running seqdict-prefixkey-fresh (size 31000) ...
+running seqdict-collide (size 19000) ...
+running seqdict-multi-lookup (size 40000) ...
+running seqdict-built-keys (size 43000) ...
+running kv-int (size 360000) ...
+running kv-string (size 270000) ...
+running kv-tuple (size 340000) ...
+running kv-custom (size 260000) ...
+running kv-churn (size 620000) ...
+running kv-update (size 460000) ...
+running kv-intern (size 40000) ...
+running kv-map-fold (size 170000) ...
+running hashcons-plain (size 100000) ...
+running hashcons-hashed (size 100000) ...
+running seqdict-structkeys (size 20000) ...
+running hasheddict-structkeys (size 75000) ...
+running traverse-plain (size 2700) ...
+running traverse-hashed (size 2100) ...
+running hashed-build (size 2500) ...
+running hashed-spine (size 2600000) ...
+running seqset-prefixkey-rounds (size 39000) ...
+
+warmup 3, runs 11, one process per workload and backend; median ms, lower is better; peak RSS in MiB per process (start-up, warm-up and timed runs)
+
+workload               size  check        elm     eco-js eco-native  native vs elm   elm MiB native MiB
+-------------------------------------------------------------------------------------------------------
+fib                      39     ok          -          -      123.0              -         -         22
+binary-trees           1100     ok          -          -      114.0              -         -        228
+list-map            2600000     ok          -          -       57.0              -         -        458
+list-filter         2600000     ok          -          -       23.0              -         -        401
+list-fold           4400000     ok          -          -      140.0              -         -       1394
+dict                 350000     ok          -          -      157.0              -         -        376
+mandelbrot             2200     ok          -          -      200.0              -         -         22
+sort                 940000     ok          -          -      120.0              -         -        309
+float-sum           1800000     ok          -          -       58.0              -         -        378
+nbody                440000     ok          -          -      135.0              -         -        235
+spectral-norm          1400     ok          -          -       94.0              -         -         46
+fannkuch-redux            9     ok          -          -      158.0              -         -        228
+nsieve                    5     ok          -          -      195.0              -         -        291
+merkletrees              16     ok          -          -      172.0              -         -        434
+lru                  120000     ok          -          -      143.0              -         -        229
+fasta                350000     ok          -          -      267.0              -         -        272
+nqueens                  12     ok          -          -      397.0              -         -        232
+k-nucleotide           9000     ok          -          -      124.0              -         -        266
+life                    700     ok          -          -      155.0              -         -        229
+brainfuck                 4     ok          -          -      128.0              -         -        229
+revcomp              130000     ok          -          -      123.0              -         -        258
+sha256                22000     ok          -          -      133.0              -         -        234
+bytes-static        1100000     ok          -          -       58.0              -         -        977
+bytes-dynamic        840000     ok          -          -       91.0              -         -        878
+json                  25000     ok          -          -       63.0              -         -        282
+expr-parser             160     ok          -          -      128.0              -         -        229
+dijkstra                240     ok          -          -       83.0              -         -        282
+word-freq            220000     ok          -          -      119.0              -         -        348
+sudoku                  340     ok          -          -      122.0              -         -        232
+flood-fill              400     ok          -          -      141.0              -         -        328
+matmul                  250     ok          -          -      151.0              -         -        265
+floyd-warshall          200     ok          -          -      184.0              -         -        250
+levenshtein              70     ok          -          -      171.0              -         -        235
+unicode-string        85000     ok          -          -       54.0              -         -        303
+nsieve-bits               5     ok          -          -      111.0              -         -        233
+crc32               2400000     ok          -          -       63.0              -         -        831
+base64               770000     ok          -          -      123.0              -         -        668
+utf8-bytes          1300000     ok          -          -       83.0              -         -        350
+json-shapes            6000     ok          -          -      148.0              -         -        341
+json-decoders         10000     ok          -          -       82.0              -         -        241
+json-parser           10000     ok          -          -      159.0              -         -        306
+sexpr                   230     ok          -          -      147.0              -         -        230
+dict-algebra          56000     ok          -          -      131.0              -         -        374
+dict-int             200000     ok          -          -       95.0              -         -        326
+dict-string          130000     ok          -          -      128.0              -         -        284
+dict-tuple           150000     ok          -          -       90.0              -         -        290
+set-algebra           70000     ok          -          -      133.0              -         -        384
+set-distinct         230000     ok          -          -      114.0              -         -        308
+shuffle-sort         210000     ok          -          -       82.0              -         -        314
+array-build          510000     ok          -          -      126.0              -         -        379
+csv-split               800     ok          -          -      272.0              -         -        241
+string-append        300000     ok          -          -       83.0              -         -        581
+string-join          300000     ok          -          -       62.0              -         -        278
+string-concat        250000     ok          -          -       56.0              -         -        259
+prng               30000000     ok          -          -      159.0              -         -        228
+popcount            2800000     ok          -          -       74.0              -         -        528
+binary-format         13000     ok          -          -       92.0              -         -        348
+adler32             1800000     ok          -          -      123.0              -         -        725
+json-dict             43000     ok          -          -      142.0              -         -        388
+json-encode            7000     ok          -          -      228.0              -         -        402
+csv-parser              340     ok          -          -      140.0              -         -        237
+lexer                   125     ok          -          -      107.0              -         -        230
+list-indexed-map        250     ok          -          -       21.0              -         -        229
+list-filter-map         500     ok          -          -       39.0              -         -        229
+list-foldr              800     ok          -          -       63.0              -         -         31
+list-append             500     ok          -          -       17.0              -         -        229
+list-reverse            900     ok          -          -       25.0              -         -        229
+list-take-drop         1500     ok          -          -       12.0              -         -        229
+list-length            1400     ok          -          -       0.00              -         -         22
+list-map-cons           500     ok          -          -       40.0              -         -        229
+list-short              160     ok          -          -       51.0              -         -        230
+list-walk-map        160000     ok          -          -       73.0              -         -         22
+list-walk-take       160000     ok          -          -       88.0              -         -         23
+bytes-f32-rows         3200     ok          -          -      136.0              -         -       1387
+bytes-u8-rows          3500     ok          -          -      143.0              -         -       1260
+decoded-snapshot      11000     ok          -          -      116.0              -         -        731
+bytes-frame           15000     ok          -          -      107.0              -         -        231
+bytes-frame-prefixed    15000     ok          -          -      136.0              -         -        231
+string-callbacks        150     ok          -          -       40.0              -         -        232
+dict-char-pairs     1000000     ok          -          -      159.0              -         -        332
+set-float-pairs      600000     ok          -          -      206.0              -         -        829
+kernel-callbacks     820000     ok          -          -      103.0              -         -        538
+hot-lambda          4100000     ok          -          -      122.0              -         -        228
+ctor-wrapper       88000000     ok          -          -      145.0              -         -         22
+ctor-maybe         35000000     ok          -          -      171.0              -         -         22
+ctor-step          41000000     ok          -          -      166.0              -         -        228
+ctor-tokens         2000000     ok          -          -       80.0              -         -        688
+ctor-sret           7300000     ok          -          -      193.0              -         -        228
+ctor-known         27000000     ok          -          -      163.0              -         -        228
+dict-union-small     200000     ok          -          -      421.0              -         -        350
+dict-longkey          40000     ok          -          -      374.0              -         -        346
+intern-cached-hash    40000     ok          -          -      192.0              -         -        273
+intern-rehash         20000     ok          -          -      105.0              -         -        255
+string-eq-prefix       5500     ok          -          -       54.0              -         -        220
+string-eq-same          300     ok          -          -       80.0              -         -        272
+string-compare-prefix    45000     ok          -          -      123.0              -         -       2247
+string-search-contains-flat      620     ok          -          -       73.0              -         -         73
+string-search-contains-utf8     1100     ok          -          -       74.0              -         -         60
+string-search-contains-rope      970     ok          -          -      122.0              -         -         44
+string-search-indexes-flat      600     ok          -          -       99.0              -         -        250
+string-search-indexes-utf8     1100     ok          -          -      108.0              -         -        233
+string-search-indexes-rope      600     ok          -          -       58.0              -         -        237
+string-search-split-flat     1400     ok          -          -       67.0              -         -        242
+string-search-split-utf8     4600     ok          -          -      131.0              -         -        246
+string-search-split-rope     2900     ok          -          -       80.0              -         -        276
+string-search-affix-flat    55000     ok          -          -      123.0              -         -        273
+string-search-affix-utf8   130000     ok          -          -      105.0              -         -        267
+string-search-affix-rope    38000     ok          -          -      149.0              -         -        259
+string-search-rope-tiny-leaves      150     ok          -          -       51.0              -         -        293
+string-html-scan         62     ok          -          -       84.0              -         -        247
+string-slice-walk       600     ok          -          -       60.0              -         -        238
+string-fold-unicode     2500     ok          -          -       40.0              -         -         23
+string-map-filter      1000     ok          -          -       55.0              -         -        229
+string-slice-small     2500     ok          -          -       32.0              -         -        229
+string-slice-large     2600     ok          -          -       30.0              -         -        230
+string-reverse         3500     ok          -          -       68.0              -         -        229
+parser-chomp            600     ok          -          -       73.0              -         -        229
+string-fold-cons         70     ok          -          -      105.0              -         -        242
+string-rope-thrash-parse    40000     ok          -          -       2.00              -         -        226
+string-rope-thrash-any    50000     ok          -          -       3.00              -         -         26
+string-eq-mixed         110     ok          -          -       53.0              -         -        238
+dc-string-map-filter     7500     ok          -          -       45.0              -         -        257
+dc-array-map-int    1600000     ok          -          -       51.0              -         -       1172
+dc-array-map-float  2300000     ok          -          -       99.0              -         -       2004
+dc-array-map-boxed  1400000     ok          -          -      101.0              -         -       2531
+dc-sortwith          200000     ok          -          -       69.0              -         -        316
+dc-sortby-int        580000     ok          -          -       99.0              -         -        521
+dc-sortby-float      560000     ok          -          -       99.0              -         -        397
+dc-sortby-string     230000     ok          -          -       94.0              -         -        334
+dc-list-mapn        1000000     ok          -          -       60.0              -         -        358
+dc-list-mapn-float  1000000     ok          -          -       74.0              -         -        408
+dc-regex-replace       9000     ok          -          -      237.0              -         -        319
+dc-json-list-map5         4     ok          -          -       48.0              -         -        246
+dc-json-array-dict        8     ok          -          -      166.0              -         -        251
+jp-coord-build        90000     ok          -          -       73.0              -         -        432
+jp-coord-encode       90000     ok          -          -      146.0              -         -        489
+jp-coord-parse        90000     ok          -          -      204.0              -         -        372
+jp-coord-decode       90000     ok          -          -      209.0              -         -        368
+jp-coord-decode-value    90000     ok          -          -      140.0              -         -        526
+jr-rows-parse            18     ok          -          -       88.0              -         -        242
+jr-rows-decode           18     ok          -          -      211.0              -         -        248
+jr-rows-decode-value       18     ok          -          -      127.0              -         -        247
+jr-rows-field            18     ok          -          -       17.0              -         -        241
+array-foldr-int      800000     ok          -          -       68.0              -         -        525
+array-foldl-float   2200000     ok          -          -       19.0              -         -        301
+array-foldl-boxed-acc  2000000     ok          -          -       69.0              -         -        685
+array-map-string     900000     ok          -          -       71.0              -         -        447
+array-map-char       900000     ok          -          -       25.0              -         -        337
+array-map-captured   600000     ok          -          -       33.0              -         -        435
+array-map-unknown    700000     ok          -          -       67.0              -         -        267
+array-get-32       20000000     ok          -          -       98.0              -         -        226
+array-get-1k       20000000     ok          -          -       89.0              -         -        227
+array-get-1m        4000000     ok          -          -       75.0              -         -        445
+array-get-1m-float  4000000     ok          -          -       76.0              -         -        445
+array-get-1m-boxed  4000000     ok          -          -      216.0              -         -        307
+array-get-seq-1m   20000000     ok          -          -      154.0              -         -        429
+array-bsearch-1m    2000000     ok          -          -      884.0              -         -        358
+cb-list-accessor        900     ok          -          -       81.0              -         -        247
+cb-list-any-kernel     1400     ok          -          -       21.0              -         -         41
+cb-list-filter-pap      450     ok          -          -       78.0              -         -        234
+cb-list-map2-kernel      700     ok          -          -       68.0              -         -        238
+cb-array-filter-kernel     1800     ok          -          -       37.0              -         -        229
+cb-string-map-kernel      800     ok          -          -       90.0              -         -        232
+cb-string-filter-char     1000     ok          -          -       42.0              -         -        231
+cb-bytes-map-lambda 10000000     ok          -          -       89.0              -         -        226
+ki-compare-list      200000     ok          -          -       71.0              -         -        237
+ki-starts-with           60     ok          -          -       56.0              -         -        229
+ki-char-case           1500     ok          -          -       36.0              -         -         40
+ki-string-case          120     ok          -          -       64.0              -         -        235
+ki-string-to-int        250     ok          -          -       34.0              -         -        235
+ki-string-cons          120     ok          -          -       20.0              -         -        234
+flatarray-get-32   20000000     ok          -          -       49.0              -         -        226
+flatarray-get-1k   20000000     ok          -          -       45.0              -         -        226
+flatarray-get-1m    4000000     ok          -          -       17.0              -         -        310
+flatarray-get-1m-float  4000000     ok          -          -       16.0              -         -        310
+flatarray-get-1m-boxed  4000000     ok          -          -       60.0              -         -        357
+flatarray-get-seq-1m 20000000     ok          -          -       46.0              -         -        308
+flatarray-bsearch-1m  2000000     ok          -          -      232.0              -         -        286
+flatarray-foldr-int   800000     ok          -          -       55.0              -         -        330
+flatarray-foldl-float  2200000     ok          -          -       12.0              -         -        270
+flatarray-foldl-boxed-acc  2000000     ok          -          -       61.0              -         -        361
+flatarray-map-string   900000     ok          -          -       70.0              -         -        503
+flatarray-map-char   900000     ok          -          -       21.0              -         -        351
+flatarray-map-captured   600000     ok          -          -       13.0              -         -        240
+flatarray-map-unknown   700000     ok          -          -       58.0              -         -        334
+seqdict-int          200000     ok          -          -       85.0              -         -        480
+seqdict-string       250000     ok          -          -      131.0              -         -        530
+seqdict-tuple        300000     ok          -          -      141.0              -         -        585
+seqdict-custom       250000     ok          -          -      134.0              -         -        529
+seqdict-churn        300000     ok          -          -      140.0              -         -        278
+seqdict-update       300000     ok          -          -      132.0              -         -        345
+seqdict-iterate      100000     ok          -          -      292.0              -         -        470
+seqdict-small        300000     ok          -          -      161.0              -         -        271
+seqdict-equality     100000     ok          -          -      263.0              -         -        635
+seqdict-algebra       56000     ok          -          -      128.0              -         -        482
+seqset-distinct      230000     ok          -          -      114.0              -         -        368
+seqset-algebra        70000     ok          -          -      110.0              -         -        424
+seqdict-union-small   200000     ok          -          -      298.0              -         -        434
+seqset-union-small   200000     ok          -          -      288.0              -         -        386
+seqdict-longkey       40000     ok          -          -      341.0              -         -        370
+ja-roundtrip        1000000     ok          -          -       90.0              -         -        315
+ja-encode-text           18     ok          -          -      172.0              -         -        238
+ja-encode-handwritten       18     ok          -          -      216.0              -         -        250
+ja-decode-text           18     ok          -          -      408.0              -         -        270
+ja-decode-handwritten       18     ok          -          -      173.0              -         -        243
+seqdict-longkey-reuse    40000     ok          -          -      346.0              -         -        434
+seqdict-intern        40000     ok          -          -      241.0              -         -        322
+seqdict-prefixkey     65000     ok          -          -      112.0              -         -       2942
+seqdict-prefixkey-fresh    31000     ok          -          -      100.0              -         -       1193
+seqdict-collide       19000     ok          -          -       98.0              -         -       3775
+seqdict-multi-lookup    40000     ok          -          -      156.0              -         -       1869
+seqdict-built-keys    43000     ok          -          -      130.0              -         -       1218
+kv-int               360000     ok          -          -      135.0              -         -        489
+kv-string            270000     ok          -          -      128.0              -         -        478
+kv-tuple             340000     ok          -          -      151.0              -         -        563
+kv-custom            260000     ok          -          -      119.0              -         -        482
+kv-churn             620000     ok          -          -      135.0              -         -        324
+kv-update            460000     ok          -          -      152.0              -         -        395
+kv-intern             40000     ok          -          -      241.0              -         -        316
+kv-map-fold          170000     ok          -          -       85.0              -         -        505
+hashcons-plain       100000     ok          -          -      115.0              -         -        288
+hashcons-hashed      100000     ok          -          -      119.0              -         -        293
+seqdict-structkeys    20000     ok          -          -      101.0              -         -        275
+hasheddict-structkeys    75000     ok          -          -      138.0              -         -       1133
+traverse-plain         2700     ok          -          -      157.0              -         -         34
+traverse-hashed        2100     ok          -          -      147.0              -         -         38
+hashed-build           2500     ok          -          -      139.0              -         -        228
+hashed-spine        2600000     ok          -          -       68.0              -         -        528
+seqset-prefixkey-rounds    39000     ok          -          -      146.0              -         -        345
+
+eco-jvm: java --enable-native-access=ALL-UNNAMED (steady: warmup 20, runs 15); median ms, peak RSS in MiB
+
+workload                   eco-native    eco-jvm jvm steady jvm/native native MiB   jvm MiB
+-----------------------------------------------------------------------------------------------------
+fib                             123.0      217.0      220.0      1.79x         22        67
+binary-trees                    114.0      125.0      118.0      1.04x        228       936
+list-map                         57.0       20.0       14.0      0.25x        458      1667
+list-filter                      23.0       12.0       8.00      0.35x        401       723
+list-fold                       140.0       16.0       15.0      0.11x       1394       473
+dict                            157.0      156.0      160.0      1.02x        376      2253
+mandelbrot                      200.0      223.0      225.0      1.13x         22        63
+sort                            120.0      137.0      135.0      1.13x        309       596
+float-sum                        58.0       18.0       18.0      0.31x        378      2127
+nbody                           135.0       81.0       80.0      0.59x        235      2677
+spectral-norm                    94.0      194.0      192.0      2.04x         46        89
+fannkuch-redux                  158.0      104.0      107.0      0.68x        228      2681
+nsieve                          195.0      200.0      197.0      1.01x        291       934
+merkletrees                     172.0      122.0      121.0      0.70x        434      3535
+lru                             143.0      167.0      162.0      1.13x        229       928
+fasta                           267.0      102.0       90.0      0.34x        272       967
+nqueens                         397.0      155.0      153.0      0.39x        232       925
+k-nucleotide                    124.0      107.0      105.0      0.85x        266       374
+life                            155.0      176.0      172.0      1.11x        229       927
+brainfuck                       128.0      366.0      292.0      2.28x        229       927
+revcomp                         123.0       55.0       59.0      0.48x        258       848
+sha256                          133.0      215.0      215.0      1.62x        234       940
+bytes-static                     58.0       67.0       43.0      0.74x        977      2739
+bytes-dynamic                    91.0       56.0       56.0      0.62x        878      3031
+json                             63.0       67.0       54.0      0.86x        282      1013
+expr-parser                     128.0       70.0       69.0      0.54x        229      2699
+dijkstra                         83.0       92.0       87.0      1.05x        282       956
+word-freq                       119.0       94.0      116.0      0.97x        348      2739
+sudoku                          122.0      152.0      149.0      1.22x        232       943
+flood-fill                      141.0      205.0      205.0      1.45x        328      1216
+matmul                          151.0      712.0      709.0      4.70x        265        91
+floyd-warshall                  184.0     1711.0     1695.0      9.21x        250        90
+levenshtein                     171.0       47.0       45.0      0.26x        235       931
+unicode-string                   54.0       51.0       46.0      0.85x        303      1534
+nsieve-bits                     111.0      202.0      211.0      1.90x        233       930
+crc32                            63.0       83.0       71.0      1.13x        831      1071
+base64                          123.0      154.0      122.0      0.99x        668      4724
+utf8-bytes                       83.0       52.0       53.0      0.64x        350      2129
+json-shapes                     148.0      141.0      126.0      0.85x        341      2816
+json-decoders                    82.0       61.0       50.0      0.61x        241       993
+json-parser                     159.0       90.0       75.0      0.47x        306      2749
+sexpr                           147.0       75.0       73.0      0.50x        230      1520
+dict-algebra                    131.0      161.0      128.0      0.98x        374      2719
+dict-int                         95.0       81.0       75.0      0.79x        326       952
+dict-string                     128.0      107.0      114.0      0.89x        284       963
+dict-tuple                       90.0       93.0       84.0      0.93x        290       956
+set-algebra                     133.0      144.0      139.0      1.05x        384       953
+set-distinct                    114.0      118.0      103.0      0.90x        308      2719
+shuffle-sort                     82.0      100.0      100.0      1.22x        314       948
+array-build                     126.0       87.0       59.0      0.47x        379      2840
+csv-split                       272.0      131.0      127.0      0.47x        241       942
+string-append                    83.0       42.0       40.0      0.48x        581      1000
+string-join                      62.0       52.0       54.0      0.87x        278      2020
+string-concat                    56.0       47.0       45.0      0.80x        259      1985
+prng                            159.0      282.0      288.0      1.81x        228       925
+popcount                         74.0      169.0      165.0      2.23x        528       394
+binary-format                    92.0       77.0       74.0      0.80x        348      1323
+adler32                         123.0       74.0       41.0      0.33x        725      3405
+json-dict                       142.0      117.0      109.0      0.77x        388      2774
+json-encode                     228.0      109.0       99.0      0.43x        402      2797
+csv-parser                      140.0       68.0       70.0      0.50x        237       954
+lexer                           107.0       82.0       61.0      0.57x        230      2696
+list-indexed-map                 21.0       31.0       23.0      1.10x        229       927
+list-filter-map                  39.0       34.0       31.0      0.79x        229       927
+list-foldr                       63.0      110.0      101.0      1.60x         31       929
+list-append                      17.0       35.0       30.0      1.76x        229       929
+list-reverse                     25.0       44.0       42.0      1.68x        229      2684
+list-take-drop                   12.0       33.0       33.0      2.75x        229       927
+list-length                      0.00       46.0       46.0          -         22        71
+list-map-cons                    40.0       44.0       42.0      1.05x        229      1321
+list-short                       51.0       34.0       30.0      0.59x        230       926
+list-walk-map                    73.0      103.0      106.0      1.45x         22        64
+list-walk-take                   88.0      106.0      116.0      1.32x         23        64
+bytes-f32-rows                  136.0       65.0       52.0      0.38x       1387      3375
+bytes-u8-rows                   143.0       80.0       55.0      0.38x       1260      3367
+decoded-snapshot                116.0       55.0       58.0      0.50x        731      3072
+bytes-frame                     107.0      145.0      138.0      1.29x        231       927
+bytes-frame-prefixed            136.0      182.0      181.0      1.33x        231       928
+string-callbacks                 40.0       21.0       21.0      0.53x        232       936
+dict-char-pairs                 159.0      163.0      168.0      1.06x        332       946
+set-float-pairs                 206.0      212.0      167.0      0.81x        829      4637
+kernel-callbacks                103.0       95.0       82.0      0.80x        538      2103
+hot-lambda                      122.0       99.0       91.0      0.75x        228      2022
+ctor-wrapper                    145.0      326.0      332.0      2.29x         22      2680
+ctor-maybe                      171.0      106.0      107.0      0.63x         22       924
+ctor-step                       166.0      201.0      199.0      1.20x        228      2680
+ctor-tokens                      80.0      193.0       28.0      0.35x        688      2264
+ctor-sret                       193.0      178.0      189.0      0.98x        228       925
+ctor-known                      163.0       79.0       79.0      0.48x        228        82
+dict-union-small                421.0      619.0      599.0      1.42x        350      1597
+dict-longkey                    374.0      211.0      209.0      0.56x        346      2743
+intern-cached-hash              192.0      174.0      180.0      0.94x        273       959
+intern-rehash                   105.0      106.0      101.0      0.96x        255       956
+string-eq-prefix                 54.0       34.0       28.0      0.52x        220        91
+string-eq-same                   80.0      110.0      116.0      1.45x        272       186
+string-compare-prefix           123.0      191.0      168.0      1.37x       2247      3161
+string-search-contains-flat       73.0       44.0       44.0      0.60x         73       146
+string-search-contains-utf8       74.0       76.0       75.0      1.01x         60        93
+string-search-contains-rope      122.0       65.0       64.0      0.52x         44        90
+string-search-indexes-flat       99.0       59.0       58.0      0.59x        250       210
+string-search-indexes-utf8      108.0       99.0      101.0      0.94x        233       107
+string-search-indexes-rope       58.0       57.0       57.0      0.98x        237       159
+string-search-split-flat         67.0       53.0       53.0      0.79x        242       504
+string-search-split-utf8        131.0      152.0      152.0      1.16x        246       379
+string-search-split-rope         80.0       95.0       93.0      1.16x        276       374
+string-search-affix-flat        123.0      119.0      117.0      0.95x        273       456
+string-search-affix-utf8        105.0      192.0      182.0      1.73x        267       718
+string-search-affix-rope        149.0       53.0       52.0      0.35x        259       349
+string-search-rope-tiny-leaves       51.0       84.0       86.0      1.69x        293       928
+string-html-scan                 84.0       88.0       78.0      0.93x        247       942
+string-slice-walk                60.0       54.0       32.0      0.53x        238      2686
+string-fold-unicode              40.0       33.0       32.0      0.80x         23        71
+string-map-filter                55.0       49.0       41.0      0.75x        229       931
+string-slice-small               32.0       23.0       21.0      0.66x        229       926
+string-slice-large               30.0       10.0       10.0      0.33x        230       113
+string-reverse                   68.0       43.0       39.0      0.57x        229       344
+parser-chomp                     73.0       31.0       32.0      0.44x        229      1931
+string-fold-cons                105.0       86.0       68.0      0.65x        242      2702
+string-rope-thrash-parse         2.00       1.00       1.00      0.50x        226       118
+string-rope-thrash-any           3.00       0.00       0.00      0.00x         26        64
+string-eq-mixed                  53.0       83.0       80.0      1.51x        238       314
+dc-string-map-filter             45.0       23.0       22.0      0.49x        257       361
+dc-array-map-int                 51.0       37.0       42.0      0.82x       1172      3308
+dc-array-map-float               99.0       53.0       40.0      0.40x       2004      3162
+dc-array-map-boxed              101.0       42.0       46.0      0.46x       2531      3585
+dc-sortwith                      69.0       70.0       67.0      0.97x        316       945
+dc-sortby-int                    99.0      117.0      101.0      1.02x        521      3342
+dc-sortby-float                  99.0      109.0      113.0      1.14x        397      3599
+dc-sortby-string                 94.0      137.0      134.0      1.43x        334       992
+dc-list-mapn                     60.0       38.0       39.0      0.65x        358      2230
+dc-list-mapn-float               74.0       25.0       30.0      0.41x        408      2190
+dc-regex-replace                237.0      175.0      182.0      0.77x        319       610
+dc-json-list-map5                48.0       36.0       38.0      0.79x        246       956
+dc-json-array-dict              166.0       89.0       86.0      0.52x        251       963
+jp-coord-build                   73.0       52.0       46.0      0.63x        432      2798
+jp-coord-encode                 146.0      142.0      121.0      0.83x        489      4690
+jp-coord-parse                  204.0      207.0      179.0      0.88x        372      2843
+jp-coord-decode                 209.0      230.0      203.0      0.97x        368      2881
+jp-coord-decode-value           140.0       71.0       57.0      0.41x        526      2812
+jr-rows-parse                    88.0      106.0      105.0      1.19x        242       961
+jr-rows-decode                  211.0      155.0      150.0      0.71x        248       965
+jr-rows-decode-value            127.0       46.0       45.0      0.35x        247       363
+jr-rows-field                    17.0       6.00       7.00      0.41x        241       303
+array-foldr-int                  68.0       58.0       64.0      0.94x        525      3518
+array-foldl-float                19.0       19.0       17.0      0.89x        301       363
+array-foldl-boxed-acc            69.0       95.0       56.0      0.81x        685      3580
+array-map-string                 71.0       67.0       70.0      0.99x        447      2231
+array-map-char                   25.0       16.0       17.0      0.68x        337       940
+array-map-captured               33.0       27.0       18.0      0.55x        435      1250
+array-map-unknown                67.0       61.0       48.0      0.72x        267      2677
+array-get-32                     98.0      495.0      522.0      5.33x        226        66
+array-get-1k                     89.0      486.0      485.0      5.45x        227        74
+array-get-1m                     75.0      319.0      327.0      4.36x        445       180
+array-get-1m-float               76.0      318.0      329.0      4.33x        445       167
+array-get-1m-boxed              216.0      597.0      594.0      2.75x        307       432
+array-get-seq-1m                154.0     1448.0     1462.0      9.49x        429        97
+array-bsearch-1m                884.0     3311.0     3411.0      3.86x        358        99
+cb-list-accessor                 81.0      116.0       90.0      1.11x        247      2689
+cb-list-any-kernel               21.0       26.0       26.0      1.24x         41        87
+cb-list-filter-pap               78.0       48.0       50.0      0.64x        234       872
+cb-list-map2-kernel              68.0      102.0       77.0      1.13x        238      2685
+cb-array-filter-kernel           37.0       28.0       31.0      0.84x        229       927
+cb-string-map-kernel             90.0       15.0       14.0      0.16x        232       341
+cb-string-filter-char            42.0       19.0       18.0      0.43x        231       343
+cb-bytes-map-lambda              89.0       14.0       14.0      0.16x        226       102
+ki-compare-list                  71.0       83.0       80.0      1.13x        237       347
+ki-starts-with                   56.0       42.0       32.0      0.57x        229       935
+ki-char-case                     36.0       50.0       50.0      1.39x         40        84
+ki-string-case                   64.0       45.0       42.0      0.66x        235       942
+ki-string-to-int                 34.0       62.0       53.0      1.56x        235       943
+ki-string-cons                   20.0       20.0       20.0      1.00x        234       694
+flatarray-get-32                 49.0       31.0       30.0      0.61x        226        71
+flatarray-get-1k                 45.0       24.0       23.0      0.51x        226        76
+flatarray-get-1m                 17.0       9.00       9.00      0.53x        310       127
+flatarray-get-1m-float           16.0       9.00       8.00      0.50x        310       126
+flatarray-get-1m-boxed           60.0       53.0       53.0      0.88x        357       890
+flatarray-get-seq-1m             46.0       20.0       20.0      0.43x        308       127
+flatarray-bsearch-1m            232.0      291.0      290.0      1.25x        286        85
+flatarray-foldr-int              55.0       56.0       56.0      1.02x        330      3437
+flatarray-foldl-float            12.0       14.0       13.0      1.08x        270       217
+flatarray-foldl-boxed-acc        61.0       43.0       43.0      0.70x        361      2995
+flatarray-map-string             70.0       72.0       83.0      1.19x        503      3994
+flatarray-map-char               21.0       17.0       14.0      0.67x        351       573
+flatarray-map-captured           13.0       17.0       14.0      1.08x        240      1225
+flatarray-map-unknown            58.0       53.0       52.0      0.90x        334      1236
+seqdict-int                      85.0       72.0       70.0      0.82x        480       962
+seqdict-string                  131.0      138.0      117.0      0.89x        530      2789
+seqdict-tuple                   141.0      151.0      119.0      0.84x        585      2786
+seqdict-custom                  134.0      143.0      116.0      0.87x        529      2762
+seqdict-churn                   140.0      123.0      121.0      0.86x        278       936
+seqdict-update                  132.0      122.0      113.0      0.86x        345      2704
+seqdict-iterate                 292.0      462.0      414.0      1.42x        470      1563
+seqdict-small                   161.0       85.0       85.0      0.53x        271      1230
+seqdict-equality                263.0      504.0      501.0      1.90x        635      2799
+seqdict-algebra                 128.0      141.0      119.0      0.93x        482      2743
+seqset-distinct                 114.0      108.0      107.0      0.94x        368      2730
+seqset-algebra                  110.0      124.0      119.0      1.08x        424      1918
+seqdict-union-small             298.0      252.0      225.0      0.76x        434      2760
+seqset-union-small              288.0      224.0      226.0      0.78x        386      2759
+seqdict-longkey                 341.0      192.0      192.0      0.56x        370      2751
+ja-roundtrip                     90.0       23.0       20.0      0.22x        315      2706
+ja-encode-text                  172.0      189.0      188.0      1.09x        238       970
+ja-encode-handwritten           216.0      188.0      177.0      0.82x        250      2723
+ja-decode-text                  408.0      327.0      319.0      0.78x        270      2788
+ja-decode-handwritten           173.0      520.0      510.0      2.95x        243      2711
+seqdict-longkey-reuse           346.0      207.0      192.0      0.55x        434      2776
+seqdict-intern                  241.0      301.0      295.0      1.22x        322       493
+seqdict-prefixkey               112.0       69.0       60.0      0.54x       2942      1046
+seqdict-prefixkey-fresh         100.0       98.0       86.0      0.86x       1193      2728
+seqdict-collide                  98.0       66.0       43.0      0.44x       3775      3040
+seqdict-multi-lookup            156.0      134.0      147.0      0.94x       1869      3000
+seqdict-built-keys              130.0      178.0      153.0      1.18x       1218      2899
+kv-int                          135.0      126.0      110.0      0.81x        489      2758
+kv-string                       128.0      108.0      123.0      0.96x        478      2756
+kv-tuple                        151.0      130.0      107.0      0.71x        563      2766
+kv-custom                       119.0      103.0      112.0      0.94x        482      2752
+kv-churn                        135.0      106.0      102.0      0.76x        324      2698
+kv-update                       152.0      154.0      137.0      0.90x        395      2727
+kv-intern                       241.0      295.0      295.0      1.22x        316       375
+kv-map-fold                      85.0      107.0      108.0      1.27x        505      2754
+hashcons-plain                  115.0      122.0      128.0      1.11x        288      2717
+hashcons-hashed                 119.0       99.0       88.0      0.74x        293      2724
+seqdict-structkeys              101.0       95.0      100.0      0.99x        275       950
+hasheddict-structkeys           138.0      168.0      158.0      1.14x       1133      2460
+traverse-plain                  157.0      158.0      157.0      1.00x         34        84
+traverse-hashed                 147.0      263.0      250.0      1.70x         38        91
+hashed-build                    139.0      207.0      209.0      1.50x        228       928
+hashed-spine                     68.0       26.0       25.0      0.37x        528      1275
+seqset-prefixkey-rounds         146.0      154.0      144.0      0.99x        345      1000
+
+spread over 1 process per workload and backend: min / median / max of the process medians, ms; jvm steady runs: fastest-slowest timed run of each process (or its fastest run and median)
+
+workload                   native min     med     max   jvm min     med     max  jvm steady runs
+----------------------------------------------------------------------------------------------------
+fib                             123.0   123.0   123.0     220.0   220.0   220.0  218.0-221.0
+binary-trees                    114.0   114.0   114.0     118.0   118.0   118.0  116.0-124.0
+list-map                         57.0    57.0    57.0      14.0    14.0    14.0  13.0-49.0
+list-filter                      23.0    23.0    23.0      8.00    8.00    8.00  7.00-37.0
+list-fold                       140.0   140.0   140.0      15.0    15.0    15.0  14.0-16.0
+dict                            157.0   157.0   157.0     160.0   160.0   160.0  150.0-171.0
+mandelbrot                      200.0   200.0   200.0     225.0   225.0   225.0  224.0-227.0
+sort                            120.0   120.0   120.0     135.0   135.0   135.0  126.0-191.0
+float-sum                        58.0    58.0    58.0      18.0    18.0    18.0  14.0-83.0
+nbody                           135.0   135.0   135.0      80.0    80.0    80.0  79.0-87.0
+spectral-norm                    94.0    94.0    94.0     192.0   192.0   192.0  191.0-194.0
+fannkuch-redux                  158.0   158.0   158.0     107.0   107.0   107.0  102.0-116.0
+nsieve                          195.0   195.0   195.0     197.0   197.0   197.0  190.0-211.0
+merkletrees                     172.0   172.0   172.0     121.0   121.0   121.0  115.0-125.0
+lru                             143.0   143.0   143.0     162.0   162.0   162.0  158.0-175.0
+fasta                           267.0   267.0   267.0      90.0    90.0    90.0  86.0-95.0
+nqueens                         397.0   397.0   397.0     153.0   153.0   153.0  147.0-165.0
+k-nucleotide                    124.0   124.0   124.0     105.0   105.0   105.0  100.0-108.0
+life                            155.0   155.0   155.0     172.0   172.0   172.0  165.0-178.0
+brainfuck                       128.0   128.0   128.0     292.0   292.0   292.0  276.0-310.0
+revcomp                         123.0   123.0   123.0      59.0    59.0    59.0  53.0-63.0
+sha256                          133.0   133.0   133.0     215.0   215.0   215.0  207.0-224.0
+bytes-static                     58.0    58.0    58.0      43.0    43.0    43.0  41.0-81.0
+bytes-dynamic                    91.0    91.0    91.0      56.0    56.0    56.0  31.0-77.0
+json                             63.0    63.0    63.0      54.0    54.0    54.0  50.0-60.0
+expr-parser                     128.0   128.0   128.0      69.0    69.0    69.0  68.0-71.0
+dijkstra                         83.0    83.0    83.0      87.0    87.0    87.0  83.0-90.0
+word-freq                       119.0   119.0   119.0     116.0   116.0   116.0  88.0-152.0
+sudoku                          122.0   122.0   122.0     149.0   149.0   149.0  142.0-157.0
+flood-fill                      141.0   141.0   141.0     205.0   205.0   205.0  198.0-232.0
+matmul                          151.0   151.0   151.0     709.0   709.0   709.0  706.0-736.0
+floyd-warshall                  184.0   184.0   184.0    1695.0  1695.0  1695.0  1662.0-1771.0
+levenshtein                     171.0   171.0   171.0      45.0    45.0    45.0  42.0-47.0
+unicode-string                   54.0    54.0    54.0      46.0    46.0    46.0  43.0-55.0
+nsieve-bits                     111.0   111.0   111.0     211.0   211.0   211.0  203.0-218.0
+crc32                            63.0    63.0    63.0      71.0    71.0    71.0  70.0-111.0
+base64                          123.0   123.0   123.0     122.0   122.0   122.0  106.0-487.0
+utf8-bytes                       83.0    83.0    83.0      53.0    53.0    53.0  48.0-105.0
+json-shapes                     148.0   148.0   148.0     126.0   126.0   126.0  118.0-139.0
+json-decoders                    82.0    82.0    82.0      50.0    50.0    50.0  48.0-54.0
+json-parser                     159.0   159.0   159.0      75.0    75.0    75.0  72.0-83.0
+sexpr                           147.0   147.0   147.0      73.0    73.0    73.0  66.0-80.0
+dict-algebra                    131.0   131.0   131.0     128.0   128.0   128.0  125.0-133.0
+dict-int                         95.0    95.0    95.0      75.0    75.0    75.0  69.0-82.0
+dict-string                     128.0   128.0   128.0     114.0   114.0   114.0  104.0-117.0
+dict-tuple                       90.0    90.0    90.0      84.0    84.0    84.0  76.0-85.0
+set-algebra                     133.0   133.0   133.0     139.0   139.0   139.0  136.0-144.0
+set-distinct                    114.0   114.0   114.0     103.0   103.0   103.0  100.0-113.0
+shuffle-sort                     82.0    82.0    82.0     100.0   100.0   100.0  95.0-104.0
+array-build                     126.0   126.0   126.0      59.0    59.0    59.0  57.0-74.0
+csv-split                       272.0   272.0   272.0     127.0   127.0   127.0  124.0-131.0
+string-append                    83.0    83.0    83.0      40.0    40.0    40.0  32.0-79.0
+string-join                      62.0    62.0    62.0      54.0    54.0    54.0  42.0-108.0
+string-concat                    56.0    56.0    56.0      45.0    45.0    45.0  37.0-98.0
+prng                            159.0   159.0   159.0     288.0   288.0   288.0  278.0-294.0
+popcount                         74.0    74.0    74.0     165.0   165.0   165.0  158.0-174.0
+binary-format                    92.0    92.0    92.0      74.0    74.0    74.0  73.0-96.0
+adler32                         123.0   123.0   123.0      41.0    41.0    41.0  39.0-72.0
+json-dict                       142.0   142.0   142.0     109.0   109.0   109.0  107.0-119.0
+json-encode                     228.0   228.0   228.0      99.0    99.0    99.0  97.0-116.0
+csv-parser                      140.0   140.0   140.0      70.0    70.0    70.0  68.0-75.0
+lexer                           107.0   107.0   107.0      61.0    61.0    61.0  59.0-66.0
+list-indexed-map                 21.0    21.0    21.0      23.0    23.0    23.0  22.0-25.0
+list-filter-map                  39.0    39.0    39.0      31.0    31.0    31.0  29.0-39.0
+list-foldr                       63.0    63.0    63.0     101.0   101.0   101.0  100.0-102.0
+list-append                      17.0    17.0    17.0      30.0    30.0    30.0  30.0-32.0
+list-reverse                     25.0    25.0    25.0      42.0    42.0    42.0  41.0-50.0
+list-take-drop                   12.0    12.0    12.0      33.0    33.0    33.0  29.0-37.0
+list-length                      0.00    0.00    0.00      46.0    46.0    46.0  45.0-46.0
+list-map-cons                    40.0    40.0    40.0      42.0    42.0    42.0  41.0-63.0
+list-short                       51.0    51.0    51.0      30.0    30.0    30.0  27.0-34.0
+list-walk-map                    73.0    73.0    73.0     106.0   106.0   106.0  105.0-108.0
+list-walk-take                   88.0    88.0    88.0     116.0   116.0   116.0  112.0-117.0
+bytes-f32-rows                  136.0   136.0   136.0      52.0    52.0    52.0  49.0-69.0
+bytes-u8-rows                   143.0   143.0   143.0      55.0    55.0    55.0  54.0-64.0
+decoded-snapshot                116.0   116.0   116.0      58.0    58.0    58.0  49.0-93.0
+bytes-frame                     107.0   107.0   107.0     138.0   138.0   138.0  136.0-172.0
+bytes-frame-prefixed            136.0   136.0   136.0     181.0   181.0   181.0  180.0-183.0
+string-callbacks                 40.0    40.0    40.0      21.0    21.0    21.0  19.0-28.0
+dict-char-pairs                 159.0   159.0   159.0     168.0   168.0   168.0  164.0-196.0
+set-float-pairs                 206.0   206.0   206.0     167.0   167.0   167.0  162.0-280.0
+kernel-callbacks                103.0   103.0   103.0      82.0    82.0    82.0  79.0-189.0
+hot-lambda                      122.0   122.0   122.0      91.0    91.0    91.0  89.0-96.0
+ctor-wrapper                    145.0   145.0   145.0     332.0   332.0   332.0  323.0-348.0
+ctor-maybe                      171.0   171.0   171.0     107.0   107.0   107.0  104.0-108.0
+ctor-step                       166.0   166.0   166.0     199.0   199.0   199.0  196.0-211.0
+ctor-tokens                      80.0    80.0    80.0      28.0    28.0    28.0  18.0-298.0
+ctor-sret                       193.0   193.0   193.0     189.0   189.0   189.0  184.0-205.0
+ctor-known                      163.0   163.0   163.0      79.0    79.0    79.0  78.0-79.0
+dict-union-small                421.0   421.0   421.0     599.0   599.0   599.0  456.0-730.0
+dict-longkey                    374.0   374.0   374.0     209.0   209.0   209.0  202.0-214.0
+intern-cached-hash              192.0   192.0   192.0     180.0   180.0   180.0  168.0-189.0
+intern-rehash                   105.0   105.0   105.0     101.0   101.0   101.0  96.0-108.0
+string-eq-prefix                 54.0    54.0    54.0      28.0    28.0    28.0  27.0-32.0
+string-eq-same                   80.0    80.0    80.0     116.0   116.0   116.0  98.0-139.0
+string-compare-prefix           123.0   123.0   123.0     168.0   168.0   168.0  166.0-218.0
+string-search-contains-flat       73.0    73.0    73.0      44.0    44.0    44.0  42.0-51.0
+string-search-contains-utf8       74.0    74.0    74.0      75.0    75.0    75.0  72.0-81.0
+string-search-contains-rope      122.0   122.0   122.0      64.0    64.0    64.0  63.0-67.0
+string-search-indexes-flat       99.0    99.0    99.0      58.0    58.0    58.0  55.0-60.0
+string-search-indexes-utf8      108.0   108.0   108.0     101.0   101.0   101.0  94.0-106.0
+string-search-indexes-rope       58.0    58.0    58.0      57.0    57.0    57.0  54.0-58.0
+string-search-split-flat         67.0    67.0    67.0      53.0    53.0    53.0  51.0-57.0
+string-search-split-utf8        131.0   131.0   131.0     152.0   152.0   152.0  150.0-155.0
+string-search-split-rope         80.0    80.0    80.0      93.0    93.0    93.0  90.0-95.0
+string-search-affix-flat        123.0   123.0   123.0     117.0   117.0   117.0  115.0-146.0
+string-search-affix-utf8        105.0   105.0   105.0     182.0   182.0   182.0  172.0-231.0
+string-search-affix-rope        149.0   149.0   149.0      52.0    52.0    52.0  51.0-54.0
+string-search-rope-tiny-leaves       51.0    51.0    51.0      86.0    86.0    86.0  78.0-92.0
+string-html-scan                 84.0    84.0    84.0      78.0    78.0    78.0  77.0-81.0
+string-slice-walk                60.0    60.0    60.0      32.0    32.0    32.0  32.0-35.0
+string-fold-unicode              40.0    40.0    40.0      32.0    32.0    32.0  31.0-33.0
+string-map-filter                55.0    55.0    55.0      41.0    41.0    41.0  39.0-45.0
+string-slice-small               32.0    32.0    32.0      21.0    21.0    21.0  17.0-30.0
+string-slice-large               30.0    30.0    30.0      10.0    10.0    10.0  8.00-12.0
+string-reverse                   68.0    68.0    68.0      39.0    39.0    39.0  39.0-41.0
+parser-chomp                     73.0    73.0    73.0      32.0    32.0    32.0  31.0-61.0
+string-fold-cons                105.0   105.0   105.0      68.0    68.0    68.0  65.0-72.0
+string-rope-thrash-parse         2.00    2.00    2.00      1.00    1.00    1.00  0.00-1.00
+string-rope-thrash-any           3.00    3.00    3.00      0.00    0.00    0.00  0.00-0.00
+string-eq-mixed                  53.0    53.0    53.0      80.0    80.0    80.0  79.0-85.0
+dc-string-map-filter             45.0    45.0    45.0      22.0    22.0    22.0  21.0-33.0
+dc-array-map-int                 51.0    51.0    51.0      42.0    42.0    42.0  34.0-85.0
+dc-array-map-float               99.0    99.0    99.0      40.0    40.0    40.0  38.0-103.0
+dc-array-map-boxed              101.0   101.0   101.0      46.0    46.0    46.0  29.0-65.0
+dc-sortwith                      69.0    69.0    69.0      67.0    67.0    67.0  62.0-78.0
+dc-sortby-int                    99.0    99.0    99.0     101.0   101.0   101.0  98.0-216.0
+dc-sortby-float                  99.0    99.0    99.0     113.0   113.0   113.0  94.0-231.0
+dc-sortby-string                 94.0    94.0    94.0     134.0   134.0   134.0  124.0-149.0
+dc-list-mapn                     60.0    60.0    60.0      39.0    39.0    39.0  37.0-40.0
+dc-list-mapn-float               74.0    74.0    74.0      30.0    30.0    30.0  24.0-58.0
+dc-regex-replace                237.0   237.0   237.0     182.0   182.0   182.0  176.0-191.0
+dc-json-list-map5                48.0    48.0    48.0      38.0    38.0    38.0  32.0-41.0
+dc-json-array-dict              166.0   166.0   166.0      86.0    86.0    86.0  84.0-94.0
+jp-coord-build                   73.0    73.0    73.0      46.0    46.0    46.0  39.0-72.0
+jp-coord-encode                 146.0   146.0   146.0     121.0   121.0   121.0  107.0-210.0
+jp-coord-parse                  204.0   204.0   204.0     179.0   179.0   179.0  173.0-214.0
+jp-coord-decode                 209.0   209.0   209.0     203.0   203.0   203.0  198.0-232.0
+jp-coord-decode-value           140.0   140.0   140.0      57.0    57.0    57.0  50.0-82.0
+jr-rows-parse                    88.0    88.0    88.0     105.0   105.0   105.0  100.0-107.0
+jr-rows-decode                  211.0   211.0   211.0     150.0   150.0   150.0  145.0-160.0
+jr-rows-decode-value            127.0   127.0   127.0      45.0    45.0    45.0  43.0-49.0
+jr-rows-field                    17.0    17.0    17.0      7.00    7.00    7.00  5.00-8.00
+array-foldr-int                  68.0    68.0    68.0      64.0    64.0    64.0  42.0-89.0
+array-foldl-float                19.0    19.0    19.0      17.0    17.0    17.0  14.0-23.0
+array-foldl-boxed-acc            69.0    69.0    69.0      56.0    56.0    56.0  52.0-62.0
+array-map-string                 71.0    71.0    71.0      70.0    70.0    70.0  68.0-113.0
+array-map-char                   25.0    25.0    25.0      17.0    17.0    17.0  12.0-21.0
+array-map-captured               33.0    33.0    33.0      18.0    18.0    18.0  17.0-22.0
+array-map-unknown                67.0    67.0    67.0      48.0    48.0    48.0  46.0-73.0
+array-get-32                     98.0    98.0    98.0     522.0   522.0   522.0  491.0-528.0
+array-get-1k                     89.0    89.0    89.0     485.0   485.0   485.0  483.0-488.0
+array-get-1m                     75.0    75.0    75.0     327.0   327.0   327.0  320.0-348.0
+array-get-1m-float               76.0    76.0    76.0     329.0   329.0   329.0  314.0-349.0
+array-get-1m-boxed              216.0   216.0   216.0     594.0   594.0   594.0  587.0-669.0
+array-get-seq-1m                154.0   154.0   154.0    1462.0  1462.0  1462.0  1374.0-1473.0
+array-bsearch-1m                884.0   884.0   884.0    3411.0  3411.0  3411.0  3261.0-3461.0
+cb-list-accessor                 81.0    81.0    81.0      90.0    90.0    90.0  85.0-102.0
+cb-list-any-kernel               21.0    21.0    21.0      26.0    26.0    26.0  26.0-37.0
+cb-list-filter-pap               78.0    78.0    78.0      50.0    50.0    50.0  46.0-53.0
+cb-list-map2-kernel              68.0    68.0    68.0      77.0    77.0    77.0  76.0-83.0
+cb-array-filter-kernel           37.0    37.0    37.0      31.0    31.0    31.0  26.0-35.0
+cb-string-map-kernel             90.0    90.0    90.0      14.0    14.0    14.0  13.0-17.0
+cb-string-filter-char            42.0    42.0    42.0      18.0    18.0    18.0  17.0-20.0
+cb-bytes-map-lambda              89.0    89.0    89.0      14.0    14.0    14.0  13.0-15.0
+ki-compare-list                  71.0    71.0    71.0      80.0    80.0    80.0  79.0-88.0
+ki-starts-with                   56.0    56.0    56.0      32.0    32.0    32.0  31.0-42.0
+ki-char-case                     36.0    36.0    36.0      50.0    50.0    50.0  49.0-50.0
+ki-string-case                   64.0    64.0    64.0      42.0    42.0    42.0  41.0-51.0
+ki-string-to-int                 34.0    34.0    34.0      53.0    53.0    53.0  52.0-55.0
+ki-string-cons                   20.0    20.0    20.0      20.0    20.0    20.0  16.0-23.0
+flatarray-get-32                 49.0    49.0    49.0      30.0    30.0    30.0  30.0-31.0
+flatarray-get-1k                 45.0    45.0    45.0      23.0    23.0    23.0  23.0-24.0
+flatarray-get-1m                 17.0    17.0    17.0      9.00    9.00    9.00  8.00-12.0
+flatarray-get-1m-float           16.0    16.0    16.0      8.00    8.00    8.00  7.00-10.0
+flatarray-get-1m-boxed           60.0    60.0    60.0      53.0    53.0    53.0  51.0-68.0
+flatarray-get-seq-1m             46.0    46.0    46.0      20.0    20.0    20.0  19.0-22.0
+flatarray-bsearch-1m            232.0   232.0   232.0     290.0   290.0   290.0  275.0-297.0
+flatarray-foldr-int              55.0    55.0    55.0      56.0    56.0    56.0  45.0-119.0
+flatarray-foldl-float            12.0    12.0    12.0      13.0    13.0    13.0  12.0-15.0
+flatarray-foldl-boxed-acc        61.0    61.0    61.0      43.0    43.0    43.0  42.0-46.0
+flatarray-map-string             70.0    70.0    70.0      83.0    83.0    83.0  62.0-319.0
+flatarray-map-char               21.0    21.0    21.0      14.0    14.0    14.0  13.0-17.0
+flatarray-map-captured           13.0    13.0    13.0      14.0    14.0    14.0  13.0-25.0
+flatarray-map-unknown            58.0    58.0    58.0      52.0    52.0    52.0  51.0-58.0
+seqdict-int                      85.0    85.0    85.0      70.0    70.0    70.0  69.0-71.0
+seqdict-string                  131.0   131.0   131.0     117.0   117.0   117.0  115.0-139.0
+seqdict-tuple                   141.0   141.0   141.0     119.0   119.0   119.0  117.0-139.0
+seqdict-custom                  134.0   134.0   134.0     116.0   116.0   116.0  115.0-120.0
+seqdict-churn                   140.0   140.0   140.0     121.0   121.0   121.0  119.0-125.0
+seqdict-update                  132.0   132.0   132.0     113.0   113.0   113.0  111.0-122.0
+seqdict-iterate                 292.0   292.0   292.0     414.0   414.0   414.0  258.0-481.0
+seqdict-small                   161.0   161.0   161.0      85.0    85.0    85.0  81.0-89.0
+seqdict-equality                263.0   263.0   263.0     501.0   501.0   501.0  404.0-540.0
+seqdict-algebra                 128.0   128.0   128.0     119.0   119.0   119.0  117.0-123.0
+seqset-distinct                 114.0   114.0   114.0     107.0   107.0   107.0  105.0-111.0
+seqset-algebra                  110.0   110.0   110.0     119.0   119.0   119.0  114.0-153.0
+seqdict-union-small             298.0   298.0   298.0     225.0   225.0   225.0  207.0-258.0
+seqset-union-small              288.0   288.0   288.0     226.0   226.0   226.0  209.0-246.0
+seqdict-longkey                 341.0   341.0   341.0     192.0   192.0   192.0  187.0-201.0
+ja-roundtrip                     90.0    90.0    90.0      20.0    20.0    20.0  18.0-39.0
+ja-encode-text                  172.0   172.0   172.0     188.0   188.0   188.0  186.0-202.0
+ja-encode-handwritten           216.0   216.0   216.0     177.0   177.0   177.0  166.0-190.0
+ja-decode-text                  408.0   408.0   408.0     319.0   319.0   319.0  311.0-332.0
+ja-decode-handwritten           173.0   173.0   173.0     510.0   510.0   510.0  505.0-549.0
+seqdict-longkey-reuse           346.0   346.0   346.0     192.0   192.0   192.0  186.0-200.0
+seqdict-intern                  241.0   241.0   241.0     295.0   295.0   295.0  285.0-319.0
+seqdict-prefixkey               112.0   112.0   112.0      60.0    60.0    60.0  58.0-85.0
+seqdict-prefixkey-fresh         100.0   100.0   100.0      86.0    86.0    86.0  78.0-91.0
+seqdict-collide                  98.0    98.0    98.0      43.0    43.0    43.0  42.0-49.0
+seqdict-multi-lookup            156.0   156.0   156.0     147.0   147.0   147.0  141.0-182.0
+seqdict-built-keys              130.0   130.0   130.0     153.0   153.0   153.0  153.0-157.0
+kv-int                          135.0   135.0   135.0     110.0   110.0   110.0  106.0-118.0
+kv-string                       128.0   128.0   128.0     123.0   123.0   123.0  102.0-140.0
+kv-tuple                        151.0   151.0   151.0     107.0   107.0   107.0  106.0-116.0
+kv-custom                       119.0   119.0   119.0     112.0   112.0   112.0  98.0-134.0
+kv-churn                        135.0   135.0   135.0     102.0   102.0   102.0  100.0-111.0
+kv-update                       152.0   152.0   152.0     137.0   137.0   137.0  129.0-147.0
+kv-intern                       241.0   241.0   241.0     295.0   295.0   295.0  288.0-307.0
+kv-map-fold                      85.0    85.0    85.0     108.0   108.0   108.0  93.0-110.0
+hashcons-plain                  115.0   115.0   115.0     128.0   128.0   128.0  110.0-135.0
+hashcons-hashed                 119.0   119.0   119.0      88.0    88.0    88.0  79.0-126.0
+seqdict-structkeys              101.0   101.0   101.0     100.0   100.0   100.0  95.0-105.0
+hasheddict-structkeys           138.0   138.0   138.0     158.0   158.0   158.0  147.0-200.0
+traverse-plain                  157.0   157.0   157.0     157.0   157.0   157.0  153.0-167.0
+traverse-hashed                 147.0   147.0   147.0     250.0   250.0   250.0  203.0-276.0
+hashed-build                    139.0   139.0   139.0     209.0   209.0   209.0  202.0-215.0
+hashed-spine                     68.0    68.0    68.0      25.0    25.0    25.0  24.0-28.0
+seqset-prefixkey-rounds         146.0   146.0   146.0     144.0   144.0   144.0  141.0-157.0
+
+wrote build/results.json
+foreign load max 0.17 cores (foreign.log)
+1-min load during the run (load.log, every 10 s): max 2.55; rows' loadAtStart/loadAtEnd are in results.json
+end 2026-12-15T10:58:13Z load 1.09 1.10 1.41 rc=0

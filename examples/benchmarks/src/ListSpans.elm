@@ -1,11 +1,15 @@
 module ListSpans exposing (benchAppend, benchPrependAppend, benchFilterMap, benchFoldr, benchIndexedMap, benchLength, benchMapCons, benchReverse, benchShort, benchTakeDrop)
 
 {-| Workloads for plans/eco-span-05-list.md: the List functions that plan compiles to templates, each
-over two equal-length inputs of different spine shapes, and many short lists.
+over two equal-length inputs built in two ways, and many short lists.
 
-  - `chunked` is `List.range 1 m`, which eco builds as dense chunks.
-  - `cells` is `m .. 1` built by consing inside a `List.foldl` callback, which eco leaves as a spine of
-    cons cells (the cons is in the callback, not in a loop the scratch-stack capture rewrites).
+  - `chunked` is `List.range 1 m`, which eco builds as dense chunks: natively through the scratch-stack
+    rewrite of `rangeHelp`'s cons loop (EcoListTemplate Phase 1), on the JVM through the `List.range`
+    producer (`eco.runtime.ChunkBuilder.range`, phase 6).
+  - `cells` is `m .. 1` built by consing inside a `List.foldl` callback. Natively it is chunked too: the
+    compiled foldl is a cons-accumulator loop, which EcoListTemplate Phase 1 rewrites into a
+    scratch-stack build (research6 R3, R4 §A.6). On the JVM it is a spine of cons cells (eco-jvmc has
+    no such rewrite).
 
 Each workload runs `size` rounds and checks its total against a closed form, or against `Array`
 functions, which are not under test here.

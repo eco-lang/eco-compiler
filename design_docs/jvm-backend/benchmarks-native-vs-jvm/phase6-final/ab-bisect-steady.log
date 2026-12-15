@@ -1,0 +1,88 @@
+start 01:59:31 load 1.21 1.15 1.54
+r0 sexpr p5 77 ok=True load=1.19
+r0 sexpr p01 71 ok=True load=1.19
+r0 sexpr p02 76 ok=True load=1.42
+r0 sexpr p03 65 ok=True load=1.38
+r0 sexpr s1 70 ok=True load=1.38
+r0 sexpr s3 466 ok=True load=1.34
+r0 sexpr s4 480 ok=True load=1.26
+r0 sexpr s5 467 ok=True load=1.21
+r0 sexpr final 470 ok=True load=1.15
+r0 levenshtein p5 39 ok=True load=1.15
+r0 levenshtein p01 38 ok=True load=1.15
+r0 levenshtein p02 37 ok=True load=1.13
+r0 levenshtein p03 36 ok=True load=1.13
+r0 levenshtein s1 37 ok=True load=1.13
+r0 levenshtein s3 38 ok=True load=1.12
+r0 levenshtein s4 79 ok=True load=1.12
+r0 levenshtein s5 81 ok=True load=1.11
+r0 levenshtein final 78 ok=True load=1.10
+r0 fannkuch-redux p5 166 ok=True load=1.10
+r0 fannkuch-redux p01 148 ok=True load=1.09
+r0 fannkuch-redux p02 156 ok=True load=1.08
+r0 fannkuch-redux p03 97 ok=True load=1.07
+r0 fannkuch-redux s1 95 ok=True load=1.07
+r0 fannkuch-redux s3 99 ok=True load=1.07
+r0 fannkuch-redux s4 266 ok=True load=1.20
+r0 fannkuch-redux s5 273 ok=True load=1.32
+r0 fannkuch-redux final 271 ok=True load=1.49
+sexpr p5: [77] med 77  p01: [71] med 71  p02: [76] med 76  p03: [65] med 65  s1: [70] med 70  s3: [466] med 466  s4: [480] med 480  s5: [467] med 467  final: [470] med 470
+levenshtein p5: [39] med 39  p01: [38] med 38  p02: [37] med 37  p03: [36] med 36  s1: [37] med 37  s3: [38] med 38  s4: [79] med 79  s5: [81] med 81  final: [78] med 78
+fannkuch-redux p5: [166] med 166  p01: [148] med 148  p02: [156] med 156  p03: [97] med 97  s1: [95] med 95  s3: [99] med 99  s4: [266] med 266  s5: [273] med 273  final: [271] med 271
+r0 sexpr p5 75 ok=True load=1.53
+r0 sexpr final 464 ok=True load=1.41
+r0 levenshtein p5 39 ok=True load=1.54
+r0 levenshtein final 82 ok=True load=1.50
+r0 fannkuch-redux p5 165 ok=True load=1.46
+r0 fannkuch-redux final 270 ok=True load=1.39
+r0 word-freq p5 92 ok=True load=1.36
+r0 word-freq final 105 ok=True load=1.36
+r0 string-concat p5 45 ok=True load=1.81
+r0 string-concat final 47 ok=True load=1.81
+r0 string-join p5 54 ok=True load=2.14
+r0 string-join final 50 ok=True load=2.14
+r0 hashcons-plain p5 114 ok=True load=2.05
+r0 hashcons-plain final 133 ok=True load=1.97
+r0 binary-format p5 80 ok=True load=1.89
+r0 binary-format final 80 ok=True load=1.89
+r1 sexpr p5 74 ok=True load=2.06
+r1 sexpr final 463 ok=True load=1.82
+r1 levenshtein p5 39 ok=True load=1.76
+r1 levenshtein final 83 ok=True load=1.76
+r1 fannkuch-redux p5 163 ok=True load=1.64
+r1 fannkuch-redux final 272 ok=True load=1.84
+r1 word-freq p5 94 ok=True load=1.77
+r1 word-freq final 116 ok=True load=1.77
+r1 string-concat p5 45 ok=True load=1.71
+r1 string-concat final 44 ok=True load=1.71
+r1 string-join p5 54 ok=True load=1.65
+r1 string-join final 51 ok=True load=1.65
+r1 hashcons-plain p5 121 ok=True load=1.60
+r1 hashcons-plain final 130 ok=True load=1.55
+r1 binary-format p5 77 ok=True load=1.51
+r1 binary-format final 80 ok=True load=1.51
+r2 sexpr p5 74 ok=True load=1.71
+r2 sexpr final 473 ok=True load=1.62
+r2 levenshtein p5 38 ok=True load=1.57
+r2 levenshtein final 82 ok=True load=1.57
+r2 fannkuch-redux p5 161 ok=True load=1.48
+r2 fannkuch-redux final 271 ok=True load=1.41
+r2 word-freq p5 94 ok=True load=1.41
+r2 word-freq final 110 ok=True load=1.45
+r2 string-concat p5 38 ok=True load=1.98
+r2 string-concat final 47 ok=True load=1.98
+r2 string-join p5 52 ok=True load=1.90
+r2 string-join final 51 ok=True load=1.90
+r2 hashcons-plain p5 133 ok=True load=1.83
+r2 hashcons-plain final 128 ok=True load=1.84
+r2 binary-format p5 75 ok=True load=1.77
+r2 binary-format final 80 ok=True load=1.77
+sexpr p5: [74, 74, 75] med 74  final: [463, 464, 473] med 464
+levenshtein p5: [38, 39, 39] med 39  final: [82, 82, 83] med 82
+fannkuch-redux p5: [161, 163, 165] med 163  final: [270, 271, 272] med 271
+word-freq p5: [92, 94, 94] med 94  final: [105, 110, 116] med 110
+string-concat p5: [38, 45, 45] med 45  final: [44, 47, 47] med 47
+string-join p5: [52, 54, 54] med 54  final: [50, 51, 51] med 51
+hashcons-plain p5: [114, 121, 133] med 121  final: [128, 130, 133] med 130
+binary-format p5: [75, 77, 80] med 77  final: [80, 80, 80] med 80
+end 02:05:57 load 1.77 1.51 1.56

@@ -1,5 +1,6 @@
 package eco.runtime;
 
+import eco.runtime.shape.Chunks;
 import eco.runtime.shape.ConsC;
 import eco.runtime.shape.ConsD;
 import eco.runtime.shape.ConsJ;
@@ -793,6 +794,56 @@ public final class Shapes {
     /** The list cell {@code head :: tail} of a Char head (a code point). */
     public static Cons consChar(int head, Object tail) {
         return new ConsC(head, tail);
+    }
+
+    // --- Chunk views (JVM phase 6 K7, plans/jvm-phase6-04-chunked-lists.md; ListChunk) -----------------
+    //
+    // The only constructors of the views (JVM_SHAPE_001), through shape.Chunks so that the view classes
+    // load only with the first view (no loaded subclass of Cons<x> before: exact checkcasts, no virtual
+    // call in an inlined Cons.tail()). The caller hands over the backing: nothing may
+    // write it afterwards (the views share it). The run is a[off, end), 0 <= off < end <= a.length, then
+    // next (a Cons or Empty). A one-element run is a view that reads exactly as a cell.
+
+    private static void checkRun(int length, int off, int end, Object next) {
+        if (off < 0 || off >= end || end > length) {
+            throw new IllegalArgumentException("chunk run [" + off + ", " + end + ") of " + length);
+        }
+        if (!(next instanceof Cons) && next != Empty.INSTANCE) {
+            throw new IllegalArgumentException("chunk next is not a list");
+        }
+    }
+
+    /** The chunk view of the Ints {@code a[off, end)} followed by {@code next}. */
+    public static Cons chunkJ(long[] a, int off, int end, Object next) {
+        checkRun(a.length, off, end, next);
+        return Chunks.chunkJ(a, off, end, next);
+    }
+
+    /** The chunk view of the Floats {@code a[off, end)} followed by {@code next}. */
+    public static Cons chunkD(double[] a, int off, int end, Object next) {
+        checkRun(a.length, off, end, next);
+        return Chunks.chunkD(a, off, end, next);
+    }
+
+    /** The chunk view of the Chars (code points) {@code a[off, end)} followed by {@code next}. */
+    public static Cons chunkC(int[] a, int off, int end, Object next) {
+        checkRun(a.length, off, end, next);
+        return Chunks.chunkC(a, off, end, next);
+    }
+
+    /**
+     * The chunk view of the boxed values {@code a[off, end)} followed by {@code next}. No element is an
+     * Int, Float or Char box (those go in the typed views, as {@link #cons} puts them in typed cells) or
+     * null.
+     */
+    public static Cons chunkO(Object[] a, int off, int end, Object next) {
+        checkRun(a.length, off, end, next);
+        for (int i = off; i < end; i++) {
+            if (a[i] == null || kindOf(a[i]) != KIND_BOXED) {
+                throw new IllegalArgumentException("chunkO element " + i + " is null or an Int, Float or Char box");
+            }
+        }
+        return Chunks.chunkO(a, off, end, next);
     }
 
     // --- Layout keys -----------------------------------------------------------------------------------

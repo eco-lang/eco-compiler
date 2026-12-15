@@ -39,7 +39,7 @@ runner (sub-plan 07) and `--output=x.jar` (sub-plan 08) should do the same.
   "sretResults": false, "sretFresh": false, "sretTailFuncs": false, "psplitParams": false,
   "hashIntrinsic": true, "hashedSpine": true,
   "list": { "chunks": true },
-  "bytesFusion": { "enabled": false, "decode": false },
+  "bytesFusion": { "enabled": true, "decode": false },
   "kernelGcLeaf": false,
   "arrayTemplates": true,
   "spanIntrinsics": false,
@@ -67,7 +67,7 @@ flipped, `v-p-X` = profile with X flipped). Corpus counts are default → profil
 | `repr.sretCtors`, `sretFresh`, `sretTailFuncs`, `psplitParams` | on | **off** | their share of the `$sret`/split workers (inert or nearly so once `sretResults` is off) |
 | `aggPromote` | on | **off** | every `eco.make.tuple2/tuple3/custom` (142/18/33 → 0) and every SSA aggregate type (566 → 0). On the JVM an aggregate is the heap object (D4), so it buys nothing (master ruling: off) |
 | `hashIntrinsic`, `hashedSpine` | on | **on** since phase 5 (§4e; off before) | turning them off would remove `eco.hash*` and `eco.hashed.view/value` and the `$hashed` workers (eco/system `Hash` users only) |
-| `bytesFusion.enabled` | on | **off** | encoder fusion: nothing in core-only programs |
+| `bytesFusion.enabled` | on | **on** since phase 6 (§4h; off before) | turning it off would remove encoder fusion: nothing in core-only programs, the fused `Bytes.Encode.encode` sites of the bytes programs (§4h) |
 | **`bytesFusion.decode`** (new, §4b) | on | **off** | decoder fusion: every `eco.span.{cursor,require,advance,extract,read,read_scalar}` and `eco.string.utf8_decode` a fused `Bytes.Decode.decode` emits; the decode stays an `Elm_Kernel_Bytes_decode` call |
 | `kernelGcLeaf` | on | **off** | the `eco.gc_leaf` attribute (6 → 0) |
 | `arrayTemplates` | on | **on** since phase 5 (§4e; off before) | turning it off would remove `eco.array.map/indexed_map/initialize/foldl/foldr` (140/22/72/166/266 → 0) |
@@ -102,8 +102,11 @@ is no other switch: the old `list.mapTemplate` key is gone). Measured on 196 lis
 turning it on adds exactly the template ops above, `eco.list.unwrap_yield`, `eco.project.closure` (a
 closure's capture, read before a template that calls its `callee` directly) and the `eco.list_chunks`
 attribute on `@main`; no chunk-node op (`eco.list.node_kind/cons_head/cons_tail/chunk/make_chunk`), span
-cursor or value-word op, and no kernel symbol beyond G1's. The JVM keeps lists as plain `Cons`/`Empty`
-and ignores `eco.list_chunks`. A template that names its `callee` is expanded inline with a direct, typed
+cursor or value-word op, and no kernel symbol beyond G1's. The JVM's lists are `Cons` cells and chunk views ending in `Empty`
+(it ignores `eco.list_chunks` itself); on the JVM `list.chunks` also means chunk views (phase 6 plan 04, since S4):
+the runtime's bulk producers (`ListOps` take/reverse/append/concat/sortWith, `Rt.listAppend`, the List,
+String and JSON kernels that build big lists; `eco.runtime.ChunkBuilder`) make chunk views from 4 elements,
+and the templates and the runtime's walkers walk their runs by index (JVM_LIST_001, JVM_LIST_003). A template that names its `callee` is expanded inline with a direct, typed
 call of it and a typed `eco.runtime.ListBuilder` (phase 3, JVM_LIST_002); `sort_with`, and every template
 without a usable callee, is one call of `eco.runtime.ListOps` (`filter_map` is always inline code). Both
 paths reproduce the native expansion's callback order, short-circuits and sharing
@@ -119,6 +122,10 @@ paths reproduce the native expansion's callback order, short-circuits and sharin
   `scf.while` (1,850), `eco.case` (1,791 with more than one result) and `eco.papCreateGroup` (9).
 - **SSA aggregates: none.** **Chunk-node ops: none**; the `eco.list.*` templates are present (§2.1).
 - **Span ops: one** — `eco.span.length` on a String (717 in 71 programs), from `stringLengthOp`.
+  Since the phase-6 flip (`bytesFusion.enabled` on, §4h) the bytes family's encoder side joins it: `eco.span.alloc`,
+  `write`, `write_scalar`, `cursor`, `length` (bytes), `copy`, `finish`, `eco.string.utf8_width` /
+  `utf8_encode` and `eco.bytes.encoder_width` / `encoder_write`, all lowered by eco-jvmc since phase 6
+  (JVM_SPAN_001); the decoder side stays out (`bytesFusion.decode` off).
 - **`eco.string.*`: only plain ops** — `eco.string.eq` (new: `==` on Strings, `(!eco.value,
   !eco.value) -> i1`), `cmp3`, `cmp_order`, `from_int`, `from_float`, and since phase 5 `append`
   (String `++`, §4d).
@@ -340,6 +347,26 @@ the new profile; 384 programs carry 2,049 typed `eco.value.eq`, none untyped) 1,
 flip 2; stress 115/115; MLIR fixtures 243/243; jar-output 9/9; kernel ABI G1 77/77. The compiler
 under the profile (J1a recipe) has 1,282 typed `eco.value.eq` and no untyped one; its kernel census
 is unchanged (122, all resolve) and eco-jvmc lowers it (jar 33,826,590 bytes).
+
+## 4h. Phase 6 flip: `bytesFusion.enabled` on (K1)
+
+2026-12-14 (plans/jvm-phase6-01-bytes-fusion.md). eco-jvmc lowers every op the encoder emitter
+(`BytesFusion/Emit.elm`) produces (`EcoToJvmSpan.cpp`, JVM_SPAN_001: an `int` cursor, a cursor-class
+pre-pass, a hidden `byte[]` per class, `eco.kernel.elm.bytes.SpanBytes` helpers), and `profileHintFor`
+no longer names `bytesFusion.enabled` (the decoder ops name `bytesFusion.decode`). So turning
+`bytesFusion.enabled` on is a profile change only: no compiler code changes, so native output cannot
+change, and `bf=1` is already a settings-hash token, so JVM artifacts get new cache keys and native ones
+do not. The flip (2026-12-14, one step, approved by the user): `"enabled": true` in
+`test/jvm/eco-jvm-profile.json` and in the `ConfigJvmProfileTest` copy, `ProfileSetting
+"bytesFusion.enabled" True` in `Config.jvmProfile`; JVM_PROFILE_001 updated. `bytesFusion.decode` stays
+off (unfused decoding is already 0.4-0.6x native). The benchmark program fuses the same six encoders as
+natively (`BytesFrame_encodeFrame`, `encodeFramePrefixed`, `Utf8Bytes_bench`, `Adler32_bench`,
+`Base64_ascii`, `StringSearch_decodeAscii`), and the compiler itself 8. Validation:
+plans/jvm-phase6-01-bytes-fusion.md, As built.
+
+As at the phase-5 flips, `jvm_corpus.py` `PROFILE_FLIP` gains the flipped key
+(`bytesFusion: {enabled: false}`, config `v-p-bytesFusion`; added at the phase-6 close-out, plan 05),
+so the one-switch variant census measures what turning encoder fusion back off would remove.
 
 ## 5. Shapes the lowering relies on
 

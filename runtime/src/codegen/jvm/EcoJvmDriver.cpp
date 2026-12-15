@@ -228,9 +228,11 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         }
     };
 
-    // Eco-level rewrites before the conversion: H9 uncons fusion (EcoToJvmUncons.cpp).
+    // Eco-level rewrites before the conversion: H9 uncons fusion and tuple scrutinee forwarding
+    // (EcoToJvmUncons.cpp).
     if (eco_input) {
         fuseUncons(*module);
+        forwardTupleProjections(*module);
     }
     if (emit_eco) {
         // The eco module as the conversion will see it (after the rewrites above).
@@ -251,6 +253,7 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
     if (job.literal_split_bytes > 0) {
         convertOptions.literal_split_bytes = job.literal_split_bytes;
     }
+    convertOptions.arm_budget = job.arm_budget;
     ConversionResult cr;
     if (emit_mlir) {
         // The whole module, printed: no streaming.

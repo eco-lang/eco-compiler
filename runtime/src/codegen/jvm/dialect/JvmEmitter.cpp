@@ -300,6 +300,19 @@ Result<EmittedClass> emitClass(ClassOp cls) {
     return out;
 }
 
+Result<u32> methodCodeLength(MethodOp m, llvm::StringRef class_name) {
+    ClassWriter cw(sv(class_name));
+    for (int i = 0; i < 256; ++i) {
+        cw.pool().utf8("\x01pad" + std::to_string(i)); // Utf8 entries: no ldc can name them.
+    }
+    MethodEmitter me(cw, m);
+    Result<MethodInfo> info = me.run();
+    if (!info) {
+        return info.error();
+    }
+    return info->code_length;
+}
+
 bool emitModule(ModuleOp module, llvm::function_ref<bool(EmittedClass &&)> sink, std::vector<std::string> &errors,
                 bool erase_emitted) {
     bool ok = true;

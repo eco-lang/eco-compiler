@@ -2,12 +2,14 @@ package eco.kernel.elm.json;
 
 import eco.kernel.platform.KSlot;
 import eco.runtime.ApplyArgs;
+import eco.runtime.ChunkBuilder;
 import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.EStrs;
 import eco.runtime.Empty;
 import eco.runtime.JsArrays;
+import eco.runtime.ListCursor;
 import eco.runtime.NullCons;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
@@ -107,6 +109,17 @@ public final class Decoders {
             case Shapes.KIND_CHAR -> Shapes.consChar(c.getChar(0), tail);
             default -> Shapes.cons(c.get(0), tail);
         };
+    }
+
+    /** Adds the payload of the {@code Ok} result {@code r} to {@code out} in its kind (no box). */
+    private static void addPayload(Object r, ChunkBuilder out) {
+        Custom c = (Custom) r;
+        switch (c.kind(0)) {
+            case Shapes.KIND_INT -> out.addJ(c.getLong(0));
+            case Shapes.KIND_FLOAT -> out.addD(c.getDouble(0));
+            case Shapes.KIND_CHAR -> out.addC(c.getChar(0));
+            default -> out.addO(c.get(0));
+        }
     }
 
     /** The pair {@code (key, payload)} of the {@code Ok} result {@code r}, its payload copied in its kind. */
@@ -307,7 +320,7 @@ public final class Decoders {
                 }
                 case DEC_ONEOF -> {
                     ArrayList<Object> errors = new ArrayList<>();
-                    for (Object p = arg(decoder, 0); p instanceof Cons c; p = c.tail()) {
+                    for (ListCursor c = new ListCursor(arg(decoder, 0)); c.more(); c.advance()) {
                         Object result = runDecoder(c.head(), value);
                         if (isOk(result)) {
                             return result;
@@ -388,6 +401,19 @@ public final class Decoders {
             return expecting("a LIST", value);
         }
         Object[] elements = JsonValue.elements(value);
+        if (ChunkBuilder.worth(elements.length)) {
+            // A chunk chain filled from the back (JVM phase 6 plan 04 S4, as natively), each payload in its
+            // kind (no box); the decode order is unchanged.
+            ChunkBuilder out = ChunkBuilder.reversed(elements.length, Empty.INSTANCE);
+            for (int i = elements.length - 1; i >= 0; i--) {
+                Object r = runDecoder(elemDecoder, elements[i]);
+                if (!isOk(r)) {
+                    return firstFailingElement(elemDecoder, elements);
+                }
+                addPayload(r, out);
+            }
+            return ok(out.finish());
+        }
         Object result = Empty.INSTANCE;
         for (int i = elements.length - 1; i >= 0; i--) {
             Object r = runDecoder(elemDecoder, elements[i]);
@@ -447,6 +473,9 @@ public final class Decoders {
         }
         Object[] keys = JsonValue.keys(value);
         Object[] values = JsonValue.values(value);
+        // The pairs from the last to the first: a chunk chain from ChunkBuilder.MIN members (plan 04 S4),
+        // else cells.
+        ChunkBuilder out = ChunkBuilder.worth(keys.length) ? ChunkBuilder.reversed(keys.length, Empty.INSTANCE) : null;
         Object result = Empty.INSTANCE;
         for (int i = keys.length - 1; i >= 0; i--) {
             Object r = runDecoder(valDecoder, values[i]);
@@ -459,8 +488,13 @@ public final class Decoders {
                 }
                 return expecting("an OBJECT", value);
             }
-            result = Shapes.cons(pairPayload(keys[i], r), result);
+            Object pair = pairPayload(keys[i], r);
+            if (out != null) {
+                out.addO(pair);
+            } else {
+                result = Shapes.cons(pair, result);
+            }
         }
-        return ok(result);
+        return ok(out != null ? out.finish() : result);
     }
 }

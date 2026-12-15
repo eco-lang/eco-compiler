@@ -85,6 +85,8 @@ public:
     virtual void invokeStatic(std::string_view owner, std::string_view name, std::string_view descriptor,
                               bool is_interface = false) = 0;
     virtual void invokeVirtual(std::string_view owner, std::string_view name, std::string_view descriptor) = 0;
+    // invokeinterface (an InterfaceMethodref): pops the receiver and the arguments.
+    virtual void invokeInterface(std::string_view owner, std::string_view name, std::string_view descriptor) = 0;
     virtual void invokeSpecial(std::string_view owner, std::string_view name, std::string_view descriptor) = 0;
     virtual void putField(std::string_view owner, std::string_view name, std::string_view descriptor) = 0;
     // `new cls; dup; <args>; invokespecial cls.<init>(desc)`: pops the constructor's arguments (already
@@ -125,6 +127,12 @@ public:
     // A builder for a method of this class (CodeBuilder's constructor).
     virtual std::unique_ptr<MethodBuilder> method(u16 access, std::string_view name, std::string_view descriptor) = 0;
     virtual Status addMethod(MethodInfo method) = 0;
+    // The members (fields and methods) added so far, and the op of member `i` (nullptr when the builder
+    // keeps no ops); truncateMembers(n) erases every member after the first n (a conversion retried,
+    // JVM_CGEN_014).
+    virtual size_t memberCount() const { return 0; }
+    virtual mlir::Operation *member(size_t) { return nullptr; }
+    virtual void truncateMembers(size_t) {}
     // Ends the class.
     virtual Status finish() = 0;
 };

@@ -34,8 +34,8 @@
 // EQ-LABEL: jvm.method @eq$8
 // EQ: jvm.instanceof {{.*}} !jvm.ref<"eco/runtime/shape/ConsD">
 // EQ: jvm.getfield {{.*}} @"eco/runtime/shape/ConsD"::@head "D"
-// EQ: jvm.getfield {{.*}} @"eco/runtime/Cons"::@tail
-// EQ-NEXT: jvm.getfield {{.*}} @"eco/runtime/Cons"::@tail
+// EQ: jvm.invokevirtual @"eco/runtime/Cons"::@tail(
+// EQ-NEXT: jvm.invokevirtual @"eco/runtime/Cons"::@tail(
 // EQ-NEXT: jvm.goto ^bb1(
 // EQ: jvm.invokestatic @"eco/runtime/Structural"::@equal(
 // EQ-LABEL: jvm.method @eq$9

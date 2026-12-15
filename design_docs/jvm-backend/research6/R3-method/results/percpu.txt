@@ -1,0 +1,15 @@
+cpu0 t0 drop median 44.0 ms min 43.9 ms alloc/run 0.0 MB alloc/round 0 B
+cpu1 t0 drop median 44.3 ms min 44.0 ms alloc/run 0.0 MB alloc/round 0 B
+cpu2 t0 drop median 44.1 ms min 43.9 ms alloc/run 0.0 MB alloc/round 0 B
+cpu3 t0 drop median 44.1 ms min 44.0 ms alloc/run 0.0 MB alloc/round 0 B
+cpu4 t0 drop median 47.1 ms min 44.4 ms alloc/run 0.0 MB alloc/round 0 B
+cpu5 t0 drop median 47.6 ms min 45.7 ms alloc/run 0.0 MB alloc/round 0 B
+cpu6 t0 drop median 47.2 ms min 46.9 ms alloc/run 0.0 MB alloc/round 0 B
+cpu7 t0 drop median 44.0 ms min 43.9 ms alloc/run 0.0 MB alloc/round 0 B
+cpu8 t0 drop median 44.0 ms min 43.9 ms alloc/run 0.0 MB alloc/round 0 B
+cpu9 t0 drop median 44.0 ms min 43.9 ms alloc/run 0.0 MB alloc/round 0 B
+cpu10 t0 drop median 44.0 ms min 43.9 ms alloc/run 0.0 MB alloc/round 0 B
+cpu11 t0 drop median 44.0 ms min 43.9 ms alloc/run 0.0 MB alloc/round 0 B
+cpu0 t0 drop median 44.0 ms min 43.9 ms alloc/run 0.0 MB alloc/round 0 B
+cpu6 t0 drop median 44.0 ms min 43.9 ms alloc/run 0.0 MB alloc/round 0 B
+cpu11 t0 drop median 44.0 ms min 43.9 ms alloc/run 0.0 MB alloc/round 0 B

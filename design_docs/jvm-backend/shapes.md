@@ -27,6 +27,39 @@ always final: the runtime's fixed constructor classes `Custom<RLE>` are never fi
 constructor class of 4 to 125 slots is final unless the program builds its layout with `hash_slot`.
 Record classes, tuples and list cells stay final. Changed sections: §5.2, §5.6 (new), §7, §9.
 
+**Phase 6 amendment (master plan K5, plans/jvm-phase6-03-forward-lists.md, 2026-12-14): the cell tail is
+written before publication.** `Cons.tail` is a `public Object` field, no longer `final`, so that the
+runtime's list builders (`ListOps` take/concat/filter/mapN, `Rt.listAppend`, `ListBuilder`) make a result
+first to last: each new cell is made with the empty tail and linked from its predecessor through the
+package-private `Cons.linkTail`. The rule (JVM_REP_010): a cell's tail is written only by the runtime
+builder that allocated it, only before that builder returns the list, and never after the cell is
+reachable from Elm code; `test/scripts/check-jvm-cons-tail-writes.sh` keeps the writes to those
+builders. Reads are unchanged (`getfield`; HotSpot does not trust instance finals, so they compile the
+same), the cell classes stay final, and jars lowered before the change still verify. Changed sections:
+§1 (2), §4.
+
+**Phase 6 amendment (master plan K7, plans/jvm-phase6-04-chunked-lists.md S1/S2, 2026-12-14): chunk
+views.** A list node may be a chunk view `eco/runtime/shape/ChunkJ/ChunkD/ChunkC/ChunkO`, a final subclass
+of its kind's cell class (so `Cons<x>` are no longer final) implementing `eco.runtime.ListChunk`: it views
+the run `a[off, end)` of an immutable typed backing followed by `next`. The head is the inherited typed
+field; the inherited tail field is **null while the run continues**, and the final `Cons.tail()` then
+computes the next view. Views are built only through `Shapes.chunkJ/chunkD/chunkC/chunkO`. Walkers that
+see big lists walk runs by index (`Cons.chunk()`, `ListChunk`, `ListCursor`); all others stay correct
+through `tail()`. Generated code reads the tail with `invokevirtual Cons.tail()` (plan 04 S1, eco-jvmc), except in `scf.while` walks, which carry a (node, idx) cursor and walk runs by index (S3, JVM_CGEN_012; a `case (xs, ys)` walk too, its tuple forwarded away, JVM_CGEN_015); the inline list templates have chunk arms (JVM_LIST_002), and a method they would take over HotSpot's 8,000-byte HugeMethodLimit gets its templates as helper methods of its class instead (JVM_CGEN_014).
+Since plan 04 S4 the runtime's bulk producers make views (`eco.runtime.ChunkBuilder`: `ListOps`
+take/takeCopy/reverse/concat/concatCopy/sortWith, `Rt.listAppend`, the List kernel's reverse and sorts,
+`String.split/lines/words/indexes`, the JSON list and key-value decoders), from 16 elements (`ChunkBuilder.MIN`;
+4 until P6-06, 2026-12-15: shorter results are cells, which made levenshtein and fannkuch-redux 2.1x and 1.66x
+slower), over fresh typed backings, every element classified by value (an Int only in a `long[]`), runs chained
+at 32,768 elements; `drop` and the other suffix paths copy a suffix of fewer than 8 elements of a run to cells
+(`ChunkBuilder.suffix`) instead of making a view;
+Since S5 elm/core's `List.range` is `ChunkBuilder.range` (eco-jvmc matches its exact body): cells up to 32 elements, chunk views over filled `long[]` runs above (JVM_CGEN_013).
+`::`, `withTail` and the map family make cells. `-Deco.lists.forceChunks=true` makes every producer chunk
+from one element with random splits (the E2E test mode) and `-Deco.lists.viewCount=true` counts the views
+made per chunk element (JVM_LIST_003, JVM_LIST_004).
+`test/scripts/check-jvm-chunk-views.sh` guards exact-class tests and view construction. Changed sections:
+§1 (2, 4, 10), §3.2, §4, §7, §9 (JVM_LIST_003, JVM_LIST_004, JVM_CGEN_012).
+
 This file says exactly what generated code may reference, what a generated shape class looks like
 (precise enough to emit it as bytecode), how it is registered, and what the runtime guarantees to
 kernels and walkers. "Today" means before the flip of sub-plan 08; "after the flip" means after it.
@@ -36,8 +69,12 @@ kernels and walkers. "Today" means before the flip of sub-plan 08; "after the fl
 1. The five existing names are the **abstract bases**: `eco.runtime.Record`, `Custom`, `Tuple2`, `Tuple3`,
    `Cons`. They carry the accessor API (§4). `Record`, `Custom`, `Tuple2`, `Tuple3` also implement the
    interface `eco.runtime.Shape` (the slot-indexed API) so walkers have one loop for all four.
-2. `Custom.tag` (`public final int`) and `Cons.tail` (`public final Object`) are **permanent fields of the
-   bases**: reading them is a `getfield`, never a virtual call, whatever the subclass.
+2. `Custom.tag` (`public final int`) and `Cons.tail` (`public Object`; `final` until phase 6, K5) are
+   **permanent fields of the bases**. `Custom.tag` is read with `getfield`. The tail field is null in a
+   chunk view whose run continues (phase 6 K7), so it is read through the final, non-virtual
+   `Cons.tail()` (a field load and a null test for a cell). Only the base writes the tail: its
+   constructor, and `Cons.linkTail` for the runtime's forward builders before they return their list
+   (the write-before-publication rule, JVM_REP_010).
 3. **Generic classes** `eco.runtime.GenericRecord`, `GenericCustom` (`Object[]`-backed) are the permanent
    fallback (F9) and the representation of wide layouts (§6). `GenericCons`, `GenericTuple2`,
    `GenericTuple3` are today's representation of cells and tuples and are **deleted at the flip**.
@@ -45,7 +82,8 @@ kernels and walkers. "Today" means before the flip of sub-plan 08; "after the fl
    and (phase 4, G9) the records and constructors of 1 to 3 slots, `Record<RLE>` / `Custom<RLE>` (84 + 84:
    `RecordJ`, `RecordO3`, `CustomJ`, `CustomJO`, `CustomJ2D`…), generated by
    `jvm/runtime/tools/gen_shapes.py` (checked in; `--check` mode). Letters: **O** boxed (`Object`), **J**
-   Int (`long`), **D** Float (`double`), **C** Char (`int` code point).
+   Int (`long`), **D** Float (`double`), **C** Char (`int` code point). Beside each cell class its chunk
+   view `Chunk<x> extends Cons<x>` (phase 6 K7, §7).
 5. **Per-program classes** for records and constructors of 4 to 125 slots, one per layout (not per type,
    not per tag), named `eco/program/shapes/Record<RLE>` / `Custom<RLE>`, keyed `R:<letters>` /
    `C:<letters>` (§5). A layout of 1 to 3 slots uses its fixed class instead (§5.1).
@@ -67,7 +105,9 @@ kernels and walkers. "Today" means before the flip of sub-plan 08; "after the fl
    always `GenericRecord`/`GenericCustom`, projected through the base accessors (§6).
 10. Walkers (equality, ordering, hashing, printing, list operations) work on the bases and compare by
     **kind**, never by class: a generic and a typed instance of the same value are equal, order equal,
-    hash equal and print the same (tested by `jvm/test/eco/runtime/ShapeClassesTest.java`).
+    hash equal and print the same (tested by `jvm/test/eco/runtime/ShapeClassesTest.java`). Likewise a list
+   of cells and the same elements in chunk views of any split (JVM_LIST_004,
+   `jvm/test/runtime/ChunkEquivTest.java`): never test a cell's exact class (a view is a `Cons<x>`).
 
 ## 2. Kinds and layout keys
 
@@ -112,9 +152,10 @@ a generic class that fills the TRANSITIONAL fields.
 | `eco.construct.tuple2/3` | `new eco/runtime/shape/Tuple2xy; dup; a; b; invokespecial <init>(<x><y>)V` (likewise `Tuple3xyz`) |
 | `eco.project.tuple2/3` | `checkcast eco/runtime/shape/Tuple2xy; getfield a|b <desc>` (`a`, `b`, `c` for index 0, 1, 2) |
 | `eco.construct.list` | `new eco/runtime/shape/Cons<x>; dup; head; tail; invokespecial <init>(<x>Ljava/lang/Object;)V` |
-| `eco.project.list_head` | `checkcast eco/runtime/shape/Cons<x>; getfield head <desc>` (x from the result type) |
-| `eco.project.list_tail` | `checkcast eco/runtime/Cons; getfield tail Ljava/lang/Object;` |
-| list emptiness test | `instanceof eco/runtime/Cons` (unchanged) |
+| `eco.project.list_head` | `checkcast eco/runtime/shape/Cons<x>; getfield head <desc>` (x from the result type; a chunk view is a `Cons<x>` with its head in that field) |
+| `eco.project.list_tail` | `checkcast eco/runtime/Cons; invokevirtual eco/runtime/Cons.tail()Ljava/lang/Object;` (phase 6 K7: a chunk view's tail field is null; before it `getfield tail`) |
+| `eco.project.list_head` / `list_tail` on a walked `scf.while` position (phase 6 K7, plan 04 S3) | the (node, idx) cursor of JVM_CGEN_012 (`EcoToJvmListCursor.cpp`): the head from the node's field at idx 0, else `a[off + idx]` of its `Chunk<x>`; the step reads the `tail` field and treats null as a continuing run |
+| list emptiness test | `instanceof eco/runtime/Cons` (unchanged; a chunk view is a `Cons`) |
 | `eco.get_tag` on a value known to be a Custom | `checkcast eco/runtime/Custom; getfield tag I`; otherwise `Rt.getTag(Object)I` (unchanged; it handles Empty, NullCons, Bool, Cons) |
 | registration (static initialiser of the main class) | §5.3: only the keys of 4 to 125 slots |
 | `Debug.log` of a raw Int, Float or Char (`eco.dbg` with two operands, the value an `i64`/`f64`/`i32`) | `<value raw>; ldc2_w valueWord; <label boxed>; ldc2_w labelWord; invokestatic eco/runtime/Rt.dbg2J:(JJLjava/lang/Object;J)V` (`dbg2D` `(DJ…)V`, `dbg2C` `(IJ…)V`); a boxed value: `Rt.dbg2` as before |
@@ -139,10 +180,25 @@ public abstract class Custom implements Shape { public final int tag; protected 
 public abstract class Tuple2 implements Shape { public final int arity() /* 2 */; }
 public abstract class Tuple3 implements Shape { public final int arity() /* 3 */; }
 public abstract class Cons {
-    public final Object tail; public final Object tail();
+    public Object tail; public final Object tail();   // tail written only by the constructor and
+    final void linkTail(Object next);                  // the runtime builders, before publication
+    protected Object restOfRun();                      // a view's tail while its run continues
+    public final ListChunk chunk();                    // this node as a continuing run, else null
     public abstract Object head(); public abstract int headKind();
     public long headLong(); public double headDouble(); public int headChar();
-    public abstract Cons withTail(Object newTail);   // same head, same class, no boxing
+    public abstract Cons withTail(Object newTail);   // same head, the cell class (a view makes a cell)
+}
+public interface ListChunk {                         // Chunk<x>: the run a[off, end), then next
+    int run(); Object next(); Cons viewAt(int k);      // k relative to the view, 0 <= k < run()
+    Object backing(); int offset(); int end();         // read only
+    int headKind(); Object headAt(int k);
+    long longAt(int k); double doubleAt(int k); int charAt(int k);
+    Cons cellAt(int k, Object tail);                   // a new cell of element k
+}
+public final class ListCursor {                      // a (node, idx) position: cells and runs alike
+    ListCursor(Object list); boolean more(); void advance(); long skip(long n);
+    int headKind(); Object head(); long headLong(); double headDouble(); int headChar();
+    Object rest(); Object restAfter(); Cons cellOnto(Object tail); Cons headCell(); boolean sameAs(ListCursor o);
 }
 ```
 
@@ -155,7 +211,11 @@ Semantics, identical for generic and typed instances (tested):
 - `getLong/getDouble/getChar(i)` on a slot of another kind: `ClassCastException` (the base default is
   `((Long) get(i)).longValue()` etc., which is exactly what the generic classes do); `i` out of range:
   `IndexOutOfBoundsException` (or a subclass). Same for `get` and `kind`.
-- `headLong/headDouble/headChar` likewise; `withTail` keeps the cell's class.
+- `headLong/headDouble/headChar` likewise; `withTail` keeps the cell's class (a view's `withTail` makes
+  a cell of its cell class). `ListChunk.longAt/doubleAt/charAt` and `ListCursor`'s typed reads likewise.
+- `tail()` of a cell is its field; of a view whose run continues, a new view one element on. A walker
+  that sees big lists asks `chunk()` and walks the run by index, or uses `ListCursor` (no view per
+  element); `ListCursor.rest()` makes a view only for a position inside a run.
 - `equals`/`hashCode` are **never** overridden: structural equality is `Structural.equal`, ordering
   `Structural.cmp`, hashing `eco.kernel.eco.ValueHash`.
 
@@ -241,7 +301,8 @@ sub-plan 08's census.
 
 Typed kernel entry points: `Shapes.cons(long, Object)`, `cons(double, Object)`, `consChar(int, Object)`
 build the family member directly, and `Cons.withTail` copies a cell without boxing (used by
-`ListOps.reverse/concat/take`, `Rt.listAppend`, `List.reverse`).
+`ListOps.reverse/concat/take`, `Rt.listAppend`, `List.reverse` for results under 16 elements, in one walk
+for a list of cells; from 16 they build chunk views through `ChunkBuilder`, plan 04 S4, P6-06).
 
 Phase 4 (G9) adds typed factories for the layouts kernels build while holding a primitive, named by
 their letters so that no overload resolution between `long`, `int` and `Object` can pick the wrong
@@ -309,7 +370,8 @@ one public constructor with the slots typed in order, and public final fields:
 
 | Family | Classes | Fields | Constructor |
 |---|---|---|---|
-| list cell | `ConsO`, `ConsJ`, `ConsD`, `ConsC` | `head` (`T(x)`); `tail` in the base | `(T(x) head, Object tail)` |
+| list cell | `ConsO`, `ConsJ`, `ConsD`, `ConsC` (not final since phase 6 K7) | `head` (`T(x)`); `tail` in the base | `(T(x) head, Object tail)` |
+| chunk view (phase 6 K7) | `ChunkO`, `ChunkJ`, `ChunkD`, `ChunkC`, final, extending `Cons<x>`, implementing `ListChunk` | `a` (`Object[]`, `long[]`, `double[]`, `int[]`), `off`, `end`, `next`; `head` (`a[off]`) and `tail` (null while the run continues) inherited | `(T(x)[] a, int off, int end, Object next)`, called only through `eco.runtime.shape.Chunks` by `Shapes.chunk<x>` (a separate class so the view classes load with the first view: a program that makes no view has no loaded subclass of `Cons<x>`) |
 | pair | `Tuple2xy`, x,y ∈ {O,J,D,C} (16) | `a`, `b` | `(T(x) a, T(y) b)` |
 | triple | `Tuple3xyz` (64) | `a`, `b`, `c` | `(T(x) a, T(y) b, T(z) c)` |
 | record of 1 to 3 slots (phase 4) | `Record<RLE>` (4 + 16 + 64) | `f0`..`f2` | `(T(x_0)..)`; static `create(Object[])` |
@@ -325,8 +387,9 @@ is registered for the key. The fixed record and constructor classes override exa
 class overrides (§5.2: `arity`, `kind`, `get`, the typed getters of their typed slots); `ShapeClassesTest`
 checks the member contract by reflection and their behaviour against the generic classes for all 168
 layouts, and the state where a program registers its own class for a small key. Hot loops in Java may add monomorphic fast
-paths (`p instanceof ConsJ c → c.headLong()`); `tail()` is a final method reading the base field, so
-list walks never make a virtual call for the spine.
+paths (`p instanceof ConsJ c → c.headLong()`; a view passes it and has its head there); `tail()` is a
+final method reading the base field (and calling `restOfRun()` only on a view whose run continues), so
+list walks over cells never make a virtual call for the spine.
 
 ## 8. Soundness (F7) and what `kind(i)` returns
 
@@ -408,7 +471,19 @@ otherwise box per slot:
   answered from its slot, or walked and its slot filled (§5.6); a nested one is always walked.
 - `Printer`: `kind(i)` instead of `kindOf(get(i))` for the list-cell and Dict shape checks; prints through
   `get(i)` (printing allocates anyway).
-- `ListOps.reverse/concat/take`, `Rt.listAppend`, `List.reverse` copy cells with `withTail`.
+- `ListOps.reverse/concat/take`, `Rt.listAppend`, `List.reverse` copy cells with `withTail` (chunk
+  elements with `ListChunk.cellAt`) under 16 elements (reverse, take and append of a list of cells in one walk
+  that switches to the builder at the 16th element or the first run), and from 16 make chunk views (`ChunkBuilder`: cells one
+  by one, runs with `System.arraycopy`; plan 04 S4); the sorts gather elements into one typed array
+  (`ListElems`).
+- Chunk arms (phase 6 K7, plan 04 S2): every `ListOps` walker, `Structural.equal/cmp` (from the first
+  run on, two `ListCursor`s), both printers' list loops, `ValueHash`'s list, the List kernel (reverse,
+  drop, the sorts' element arrays), `String.join/fromList`, `JsArray.initializeFromList`, the Bytes
+  sequence encoder, `PortJson`'s list, `Decoders`' oneOf and Dynamic's `Walker.listElements` walk runs
+  by index; a cell is handled exactly as before (one extra null test). HtmlWriter's child lists use a
+  `ListCursor` since S4. Other kernel sites (Effects' batches and taggers, Http/Ws headers, SpawnSpec's
+  argv, StreamTable, SocketKernels, SeqDictTrie's collision buckets) stay on `tail()` (correct; they do not
+  see big lists).
 - `Rt.getTag` reads `Custom.tag`, testing the final `GenericCustom` before the abstract `Custom` (an
   instanceof of an abstract class costs a supertype-display load: +5% on BenchDictInt without it).
 - PortJson, Flags, Dynamic/Walker, AutoDecode, JsonValue views, HtmlWriter, SeqDictTrie, Encoder and the

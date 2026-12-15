@@ -427,13 +427,9 @@ public final class Rt {
         if (b == Empty.INSTANCE) {
             return a;
         }
-        java.util.ArrayList<Cons> cells = new java.util.ArrayList<>();
-        Object p = a;
-        while (p instanceof Cons c) {
-            cells.add(c);
-            p = c.tail();
-        }
-        return ListOps.copyCells(cells, b);
+        // a's elements copied onto the shared b (ListOps.copyOnto): a chunk chain from ChunkBuilder.MIN
+        // elements (plan 04 S4), else cells copied forward (plans/jvm-phase6-03-forward-lists.md).
+        return ListOps.copyOnto((Cons) a, b);
     }
 
     // --- Crash and Debug ---------------------------------------------------------------------------------

@@ -4,6 +4,7 @@ import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.DebugOutput;
 import eco.runtime.EcoMain;
+import eco.runtime.ListCursor;
 import eco.runtime.NullCons;
 import java.util.ArrayDeque;
 
@@ -115,7 +116,18 @@ public final class Encoder {
      * bytes. Sequence elements are written in list order.
      */
     static int write(Object root, byte[] buf) {
-        int o = 0;
+        return writeAt(root, buf, 0);
+    }
+
+    /**
+     * {@link #write} starting at offset {@code at} of {@code buf}: returns the offset after the last byte
+     * written. {@code buf} must hold {@link #size} bytes from {@code at}. This is
+     * {@code eco.bytes.encoder_write} on the JVM ({@code elm_encoder_write_into},
+     * BytesExports.cpp:416-423, which writes at a cursor into the buffer of a fused encoder and
+     * returns the bytes written; the lowering takes the end offset instead).
+     */
+    public static int writeAt(Object root, byte[] buf, int at) {
+        int o = at;
         ArrayDeque<Object> pending = new ArrayDeque<>(); // list tails still to write, innermost on top
         Object node = root;
         while (true) {
@@ -162,7 +174,22 @@ public final class Encoder {
             node = null;
             while (!pending.isEmpty()) {
                 Object list = pending.pop();
-                if (list instanceof Cons cell) {
+                if (list instanceof ListCursor cur) {
+                    // A list met in a chunk run (JVM phase 6 K7): its cursor, so no view per element.
+                    if (cur.more()) {
+                        node = cur.head();
+                        cur.advance();
+                        pending.push(cur);
+                        break;
+                    }
+                } else if (list instanceof Cons cell) {
+                    if (cell.chunk() != null) {
+                        ListCursor cur = new ListCursor(cell);
+                        node = cur.head();
+                        cur.advance();
+                        pending.push(cur);
+                        break;
+                    }
                     pending.push(cell.tail());
                     node = cell.head();
                     break;

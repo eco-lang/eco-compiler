@@ -316,6 +316,17 @@ the native targets keep them unboxed:
   an `Object[]`. `Array.map`, `foldl` and the other callback functions with a
   callee the compiler names run as a loop at the call site that calls it
   directly.
+- **Lists.** A list is cons cells (`ConsJ`, `ConsD`, `ConsC` for Int, Float
+  and Char heads, `ConsO` otherwise) ending in `Empty`, mixed with *chunk
+  views* (`ChunkJ`, ...): a view is a cell whose elements continue in a typed
+  array, as native's `ConsChunk`. `::`, list literals and the map family make
+  cells; `reverse`, `take`, `++`, `concat`, the sorts, `String.split` and the
+  other bulk producers make views from 4 elements on, and `List.range` above
+  32 elements. The runtime builds results first to last. Walking loops step
+  through a view by index, and `List.length` counts a view's run without
+  walking it. Only the element sequence is observable: equality, ordering,
+  hashing and Debug output never see where a run ends. The contract is
+  `design_docs/jvm-backend/shapes.md` §1.
 - **Strings.** A String is never a `java.lang.String`. The empty String is
   the runtime's `Empty`; any other is an `eco.runtime.EStr` (UTF-16 units held
   in a `byte[]` when they are all ASCII, else in a `char[]`, possibly sharing a
@@ -323,8 +334,10 @@ the native targets keep them unboxed:
   ordering, hashing and Debug output are exactly native's. A slice of more
   than 128 units shares its source's array, `++` of more than 1,024 units makes
   a rope, and `String.uncons (String.dropLeft i s)` takes constant time and
-  allocates nothing when its result is only taken apart. The contract is
-  `design_docs/jvm-backend/strings.md`.
+  allocates nothing when its result is only taken apart. A String searched
+  twice from its start (`contains`, `indexes`, `split`) and of at least 4,096
+  units gets a cached `java.lang.String` copy that the search runs on (never
+  an Elm value). The contract is `design_docs/jvm-backend/strings.md`.
 - **Equality and hashing.** `==` on a type the compiler can describe calls a
   method generated for that type (`eco.program.Eq.eq$<id>`); other types use
   the runtime's structural equality. `Hash.hashed` of a constructor keeps the
@@ -353,6 +366,8 @@ Run-time settings are Java system properties, given before the main class:
 | `-Deco.strings.check=true\|log` | Fail (`true`) at the first `java.lang.String` used as an Elm value, or record each such use once and go on (`log`); a check for kernel authors |
 | `-Deco.strings.check.file=<path>` | Append the String check's records to this file instead of standard error |
 | `-Deco.arrays.check=true` | Check that every array a kernel returns has the canonical class for its elements |
+| `-Deco.lists.forceChunks=true` | Forced-chunk mode, for tests: every list producer makes chunk views from one element, in random runs (seed `-Deco.lists.forceChunks.seed=<n>`, default 604), and map-family results are rebuilt as views. Output must not change |
+| `-Deco.lists.viewCount=true` | Print, on standard error at exit, how many chunk views were made per chunk element (`-Deco.lists.viewStacks=<N>` also tallies the callers of every Nth view); a check for missed chunk consumers |
 
 Run programs with the serial collector, `java -XX:+UseSerialGC ...` (also
 `java -XX:+UseSerialGC -jar app.jar`). Elm runs on one thread, and the serial
@@ -543,7 +558,12 @@ Among the self-tests, `EStrOracleTest` checks every String operation against
 hash (against the JDK's `CRC32C`), `StrCheckTest` the String check mode,
 `HashOpsTest` the typed hash helpers against the value-hash walker, and
 `StructuralAgreementTest` the structural equality and ordering against the
-walker they replaced, on random values.
+walker they replaced, on random values, `StringSearchTest` the String search
+paths against a plain search, `ListBuilderTest` and `ChunkEquivTest` every
+list operation over cells and over chunk views of random splits, and
+`SpanBytesTest` the fused Bytes encoder helpers against the unfused encoder.
+The E2E tiers also run in forced-chunk mode (`--java-opt
+-Deco.lists.forceChunks=true`), where every test must still pass.
 `test/scripts/jvm-check-kernel-abi.sh` checks that the Java kernels have every
 kernel method a census declares, with the descriptor `eco-jvmc` will call
 (build `jvm-runtime` first). These source checks run by hand:
@@ -551,6 +571,8 @@ kernel method a census declares, with the descriptor `eco-jvmc` will call
 ```bash
 bash test/scripts/check-jvm-shape-access.sh        # no Java code outside the shape classes builds a shape or reads its fields
 bash test/scripts/check-jvm-array-access.sh        # no Java code outside JsArrays and the JsArray kernel casts an array
+bash test/scripts/check-jvm-cons-tail-writes.sh    # a cell's tail is written only by the runtime's list builders (JVM_REP_010)
+bash test/scripts/check-jvm-chunk-views.sh        # no exact-class test of a list cell; chunk views made only in Shapes (JVM_LIST_003)
 python3 jvm/runtime/tools/gen_shapes.py --check    # the generated shape classes are current
 bash test/scripts/jvm-check-projection-layouts.sh build/test-jvm/corpus/jvm   # every projection in the corpus carries `layout`
 bash test/scripts/check-jvm-kernel-boxing.sh       # a report: every box site in the runtime jar, with its cause

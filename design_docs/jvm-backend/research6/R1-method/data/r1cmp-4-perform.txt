@@ -1,0 +1,4 @@
+flat current           contains   272468 ns/round  indexes   289157 ns/round  [      725   108661   109181    53901 |    87794    58829    82396    60138]
+flat vector-api-kernel-mask contains   194057 ns/round  indexes   244288 ns/round  [      512    66206    67025    60314 |    69815    58650    59528    56295]
+utf8 current           contains   223270 ns/round  indexes   256386 ns/round  [      578    90081    90417    42193 |    77716    52854    72923    52893]
+utf8 vector-api-kernel-mask contains   106186 ns/round  indexes   207734 ns/round  [      306    37401    36957    31522 |    36396    56413    58163    56761]

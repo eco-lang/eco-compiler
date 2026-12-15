@@ -1243,21 +1243,27 @@ public final class EStrs {
         int n = 0;
         boolean withSep = sep != Empty.INSTANCE;
         boolean first = true;
-        for (Object p = list; p instanceof Cons c; p = c.tail()) {
-            if (withSep && !first) {
-                if (n == parts.length) {
-                    parts = Arrays.copyOf(parts, n * 2);
+        for (Object p = list; p instanceof Cons c; ) {
+            // A chunk run (JVM phase 6 K7, ListChunk) is read by index: no view per element.
+            ListChunk ch = c.chunk();
+            int r = ch == null ? 1 : ch.run();
+            for (int k = 0; k < r; k++) {
+                if (withSep && !first) {
+                    if (n == parts.length) {
+                        parts = Arrays.copyOf(parts, n * 2);
+                    }
+                    parts[n++] = sep;
                 }
-                parts[n++] = sep;
-            }
-            first = false;
-            Object h = c.head();
-            if (h != Empty.INSTANCE) {
-                if (n == parts.length) {
-                    parts = Arrays.copyOf(parts, n * 2);
+                first = false;
+                Object h = ch == null ? c.head() : ch.headAt(k);
+                if (h != Empty.INSTANCE) {
+                    if (n == parts.length) {
+                        parts = Arrays.copyOf(parts, n * 2);
+                    }
+                    parts[n++] = h;
                 }
-                parts[n++] = h;
             }
+            p = ch == null ? c.tail() : ch.next();
         }
         return concatArray(parts, 0, n);
     }
@@ -1732,7 +1738,19 @@ public final class EStrs {
         }
         EStr h = flatOf(s);
         EStr nd = flatOf(needle);
+        if (n >= EStrView.VIEW_MIN) {
+            return EStrView.indexOf(h, nd, m, from);
+        }
         return h.a != null ? searchBytes(h, nd, m, from, n - m) : searchChars(h, nd, m, from, n - m);
+    }
+
+    /**
+     * {@link #indexOf} by the block filter ({@link #searchBytes}/{@link #searchChars}) without a
+     * view, for {@code 0 <= from <= length(h) - m}.
+     */
+    static int search(EStr h, EStr nd, int m, int from) {
+        int last = h.len - m;
+        return h.a != null ? searchBytes(h, nd, m, from, last) : searchChars(h, nd, m, from, last);
     }
 
     /**
@@ -1752,8 +1770,22 @@ public final class EStrs {
     static final int SEARCH_SUB = 64;
     /** Positions walked one by one before the block filter starts (measured: string-html-scan, indexes). */
     static final int SEARCH_HEAD = 32;
-    /** Blocks whose filter fired without a match before the filter moves to the needle's last unit. */
+    /**
+     * Blocks whose filter fired without a match before the filter moves to the needle's last unit;
+     * then consecutive such blocks on the last unit before the rest of the search goes to the
+     * first+last pair filter ({@link #pairBytes}/{@link #pairChars}).
+     */
     static final int SEARCH_SWITCH = 4;
+    /**
+     * The positions the first+last pair filter tests at once: from this, doubled after each block
+     * without a pair up to {@link #PAIR_BLOCK_MAX}, back to this after one with a pair, whose
+     * sub-blocks of this size are filtered again (measured with fixed blocks of 256 to 2,048:
+     * 116-130, 91-106, 82-97 and 79-95 us/MiB on dense first and last units, so longer is better
+     * while the filter stays clean; plans/jvm-phase6-02-string-search.md "As built").
+     */
+    static final int PAIR_BLOCK = 256;
+    /** The longest block of the pair filter ({@link #PAIR_BLOCK}). */
+    static final int PAIR_BLOCK_MAX = 2048;
 
     /**
      * {@link #indexOf} in a byte-form haystack {@code h} for the needle {@code nd} of {@code m >= 1}
@@ -1798,24 +1830,46 @@ public final class EStrs {
             if (noUnit(b, i + j, blk, u)) {
                 i += blk;
                 blk = Math.min(blk << 1, SEARCH_BLOCK_MAX);
-            } else {
-                for (int q = i, e = i + blk; q < e; q += SEARCH_SUB) {
-                    if (!noUnit(b, q + j, SEARCH_SUB, u)) {
-                        int p = scanBytes(h, nd, q, q + SEARCH_SUB, f, l);
-                        if (p >= 0) {
-                            return p;
-                        }
-                    }
+                if (j != 0) {
+                    miss = 0;
                 }
-                if (++miss == SEARCH_SWITCH && j == 0) {
-                    j = off;
-                    u = l;
+            } else {
+                int p = firedBytes(h, nd, i, blk, j, u, f, l);
+                if (p >= 0) {
+                    return p;
                 }
                 i += blk;
                 blk = SEARCH_BLOCK_MIN;
+                if (++miss == SEARCH_SWITCH && off != 0) {
+                    if (j != 0 || f == l) {
+                        return pairBytes(h, nd, i, end);
+                    }
+                    j = off;
+                    u = l;
+                    miss = 0;
+                }
             }
         }
         return scanBytes(h, nd, i, end + 1, f, l);
+    }
+
+    /**
+     * The first match in a block of {@code blk} positions from array index {@code i} whose filter
+     * (unit {@code u} at offset {@code j}) fired, or -1: each sub-block of {@link #SEARCH_SUB}
+     * where {@code u} occurs is walked by {@link #scanBytes} (out of line so the search loop
+     * stays under HotSpot's 325-byte inlining limit).
+     */
+    private static int firedBytes(EStr h, EStr nd, int i, int blk, int j, int u, int f, int l) {
+        byte[] b = h.a;
+        for (int q = i, e = i + blk; q < e; q += SEARCH_SUB) {
+            if (!noUnit(b, q + j, SEARCH_SUB, u)) {
+                int p = scanBytes(h, nd, q, q + SEARCH_SUB, f, l);
+                if (p >= 0) {
+                    return p;
+                }
+            }
+        }
+        return -1;
     }
 
     /**
@@ -1864,24 +1918,46 @@ public final class EStrs {
             if (noUnit(w, i + j, blk, (short) u)) {
                 i += blk;
                 blk = Math.min(blk << 1, SEARCH_BLOCK_MAX);
-            } else {
-                for (int q = i, e = i + blk; q < e; q += SEARCH_SUB) {
-                    if (!noUnit(w, q + j, SEARCH_SUB, (short) u)) {
-                        int p = scanChars(h, nd, q, q + SEARCH_SUB, f, l);
-                        if (p >= 0) {
-                            return p;
-                        }
-                    }
+                if (j != 0) {
+                    miss = 0;
                 }
-                if (++miss == SEARCH_SWITCH && j == 0) {
-                    j = off;
-                    u = l;
+            } else {
+                int p = firedChars(h, nd, i, blk, j, u, f, l);
+                if (p >= 0) {
+                    return p;
                 }
                 i += blk;
                 blk = SEARCH_BLOCK_MIN;
+                if (++miss == SEARCH_SWITCH && off != 0) {
+                    if (j != 0 || f == l) {
+                        return pairChars(h, nd, i, end);
+                    }
+                    j = off;
+                    u = l;
+                    miss = 0;
+                }
             }
         }
         return scanChars(h, nd, i, end + 1, f, l);
+    }
+
+    /**
+     * The first match in a block of {@code blk} positions from array index {@code i} whose filter
+     * (unit {@code u} at offset {@code j}) fired, or -1: each sub-block of {@link #SEARCH_SUB}
+     * where {@code u} occurs is walked by {@link #scanChars} (out of line so the search loop
+     * stays under HotSpot's 325-byte inlining limit).
+     */
+    private static int firedChars(EStr h, EStr nd, int i, int blk, int j, int u, int f, int l) {
+        char[] w = h.w;
+        for (int q = i, e = i + blk; q < e; q += SEARCH_SUB) {
+            if (!noUnit(w, q + j, SEARCH_SUB, (short) u)) {
+                int p = scanChars(h, nd, q, q + SEARCH_SUB, f, l);
+                if (p >= 0) {
+                    return p;
+                }
+            }
+        }
+        return -1;
     }
 
     /**
@@ -1924,6 +2000,98 @@ public final class EStrs {
         int acc = 1;
         for (int k = i, e = i + n; k < e; k++) {
             acc = Math.min(acc, Math.abs((short) w[k] ^ u));
+        }
+        return acc != 0;
+    }
+
+    /**
+     * The rest of a {@link #searchBytes} from array index {@code i} to {@code end} (inclusive), by
+     * the first+last pair filter: a block of positions (sized as {@link #PAIR_BLOCK} says) is walked only when some
+     * position in it has both the needle's first unit and, {@code m - 1} units on, its last. Used
+     * once both single-unit filters keep firing without a match (a needle whose first and last
+     * units are both dense, such as {@code |zzz|} in text with {@code |} every 32 units).
+     */
+    private static int pairBytes(EStr h, EStr nd, int i, int end) {
+        byte[] b = h.a;
+        int off = nd.len - 1;
+        int f = nd.unitAt(0);
+        int l = nd.unitAt(off);
+        int blk = PAIR_BLOCK;
+        while (end - i >= PAIR_BLOCK - 1) {
+            if (end - i < blk - 1) {
+                blk = PAIR_BLOCK;
+            }
+            if (noPair(b, i, blk, off, f, l)) {
+                i += blk;
+                blk = Math.min(blk << 1, PAIR_BLOCK_MAX);
+                continue;
+            }
+            for (int q = i, e = i + blk; q < e; q += PAIR_BLOCK) {
+                if (!noPair(b, q, PAIR_BLOCK, off, f, l)) {
+                    int p = scanBytes(h, nd, q, q + PAIR_BLOCK, f, l);
+                    if (p >= 0) {
+                        return p;
+                    }
+                }
+            }
+            i += blk;
+            blk = PAIR_BLOCK;
+        }
+        return scanBytes(h, nd, i, end + 1, f, l);
+    }
+
+    /** {@link #pairBytes} for a char-form haystack. */
+    private static int pairChars(EStr h, EStr nd, int i, int end) {
+        char[] w = h.w;
+        int off = nd.len - 1;
+        int f = nd.unitAt(0);
+        int l = nd.unitAt(off);
+        int blk = PAIR_BLOCK;
+        while (end - i >= PAIR_BLOCK - 1) {
+            if (end - i < blk - 1) {
+                blk = PAIR_BLOCK;
+            }
+            if (noPair(w, i, blk, off, (short) f, (short) l)) {
+                i += blk;
+                blk = Math.min(blk << 1, PAIR_BLOCK_MAX);
+                continue;
+            }
+            for (int q = i, e = i + blk; q < e; q += PAIR_BLOCK) {
+                if (!noPair(w, q, PAIR_BLOCK, off, (short) f, (short) l)) {
+                    int p = scanChars(h, nd, q, q + PAIR_BLOCK, f, l);
+                    if (p >= 0) {
+                        return p;
+                    }
+                }
+            }
+            i += blk;
+            blk = PAIR_BLOCK;
+        }
+        return scanChars(h, nd, i, end + 1, f, l);
+    }
+
+    /**
+     * Whether no position {@code k} of the {@code n} from {@code b[i]} has
+     * {@code b[k] == f} and {@code b[k + off] == l} (both below 0x80, so each xor is non-negative
+     * and their OR is 0 exactly at a pair): a branch-free minimum C2 vectorises.
+     */
+    private static boolean noPair(byte[] b, int i, int n, int off, int f, int l) {
+        int acc = 1;
+        for (int k = i, e = i + n; k < e; k++) {
+            acc = Math.min(acc, (b[k] ^ f) | (b[k + off] ^ l));
+        }
+        return acc != 0;
+    }
+
+    /**
+     * {@link #noPair(byte[], int, int, int, int, int)} for units read as signed shorts (as
+     * {@link #noUnit(char[], int, int, short)}): each xor lies in [-0x8000, 0x7FFF], their OR is 0
+     * exactly at a pair, and its absolute value is never negative.
+     */
+    private static boolean noPair(char[] w, int i, int n, int off, short f, short l) {
+        int acc = 1;
+        for (int k = i, e = i + n; k < e; k++) {
+            acc = Math.min(acc, Math.abs(((short) w[k] ^ f) | ((short) w[k + off] ^ l)));
         }
         return acc != 0;
     }

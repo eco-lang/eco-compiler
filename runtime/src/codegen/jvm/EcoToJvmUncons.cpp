@@ -1,4 +1,4 @@
-//===- EcoToJvmUncons.cpp - uncons fusion for the JVM (H9) ---------------------------===//
+//===- EcoToJvmUncons.cpp - uncons fusion (H9), tuple forwarding (P6-06) ----------===//
 //
 // JVM phase 5 H9 (plans/jvm-phase5-04-uncons-fusion.md): `String.uncons` read only through its tag
 // and its Just's tuple loses its Maybe and tuple, as natively (Passes/EcoUnconsFusion.cpp, whose
@@ -27,6 +27,9 @@
 // declare them. `ECO_UNCONS_FUSION` set to exactly `0` disables the pass; any other non-empty value
 // prints one census line to stderr, as natively.
 //
+// The file also holds the tuple scrutinee forwarding of P6-06 (forwardTupleProjections, JVM_CGEN_015), the
+// other eco-level rewrite run before the conversion; see its comment below.
+//
 //===----------------------------------------------------------------------===//
 
 #include "EcoToJvmFunction.h"
@@ -36,6 +39,7 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/Support/raw_ostream.h"
@@ -367,6 +371,79 @@ unsigned fuseUncons(mlir::ModuleOp module) {
                      << " skipped=" << (calls.size() - rewritten) << "\n";
     }
     return rewritten;
+}
+
+// ----- Tuple scrutinee forwarding (P6-06, JVM_CGEN_015) -----------------------------------------------------
+//
+// `case (xs, ys) of (x :: xs2, y :: ys2) -> ...` arrives as an eco.construct.tuple2 of the two lists whose only
+// uses are eco.project.tuple2 of it. Every such projection is the construct's operand, so the tuple is never
+// needed: each projection is replaced by its operand and the construct is erased (one allocation less per
+// match). Then a walk over such a pair of lists is no longer hidden behind the tuple from the scf.while cursor
+// analysis (JVM_CGEN_012), which accepts a loop list used only by get_tag, list_head and list_tail: a walk over
+// chunk views then makes no view per element. Applied only to a tuple2/tuple3 construct inside an scf.while (a
+// tail-recursive walk) whose operands are all !eco.value and whose every use is a projection of it with the
+// projected operand's type; other tuples are left as written. ECO_JVM_TUPLE_FORWARD=0 turns it off.
+
+bool tupleForwardEnabled() {
+    static const bool on = [] {
+        const char *e = std::getenv("ECO_JVM_TUPLE_FORWARD");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    return on;
+}
+
+unsigned forwardTupleProjections(mlir::ModuleOp module) {
+    if (!tupleForwardEnabled()) {
+        return 0;
+    }
+    llvm::SmallVector<Operation *> tuples;
+    module.walk([&](Operation *op) {
+        llvm::StringRef n = op->getName().getStringRef();
+        if (n == "eco.construct.tuple2" || n == "eco.construct.tuple3") {
+            tuples.push_back(op);
+        }
+    });
+    unsigned forwarded = 0;
+    for (Operation *t : tuples) {
+        if (t->getNumResults() != 1 || t->getResult(0).use_empty()) {
+            continue;
+        }
+        bool three = t->getName().getStringRef() == "eco.construct.tuple3";
+        llvm::StringRef proj = three ? "eco.project.tuple3" : "eco.project.tuple2";
+        unsigned arity = three ? 3 : 2;
+        if (t->getNumOperands() != arity || !t->getParentOfType<scf::WhileOp>()) {
+            continue;
+        }
+        bool boxed = true;
+        for (Value o : t->getOperands()) {
+            boxed &= llvm::isa<::eco::ValueType>(o.getType());
+        }
+        if (!boxed) {
+            continue;
+        }
+        bool ok = true;
+        for (OpOperand &u : t->getResult(0).getUses()) {
+            Operation *p = u.getOwner();
+            auto field = p->getAttrOfType<IntegerAttr>("field");
+            if (p->getName().getStringRef() != proj || u.getOperandNumber() != 0 || p->getNumResults() != 1 || !field ||
+                field.getInt() < 0 || field.getInt() >= arity ||
+                p->getResult(0).getType() != t->getOperand(static_cast<unsigned>(field.getInt())).getType()) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        for (Operation *p : llvm::make_early_inc_range(t->getResult(0).getUsers())) {
+            auto field = p->getAttrOfType<IntegerAttr>("field");
+            p->getResult(0).replaceAllUsesWith(t->getOperand(static_cast<unsigned>(field.getInt())));
+            p->erase();
+        }
+        t->erase();
+        ++forwarded;
+    }
+    return forwarded;
 }
 
 } // namespace eco::jvm

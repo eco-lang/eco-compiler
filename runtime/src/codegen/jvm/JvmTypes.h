@@ -31,13 +31,14 @@ namespace eco::jvm {
 enum class SsaKind : u8 {
     I64, // Int: long.
     F64, // Float: double.
-    I32, // Char or tag: int.
+    I32, // Char, tag, or a bytes span cursor (JVM_SPAN_001): int.
     I1,  // Bool in SSA: int 0/1.
     Ref, // !eco.value and every SSA aggregate: java.lang.Object.
 };
 
 // The kind of `t`, or nullopt for a type the JVM backend does not support (any integer width
-// other than 1, 32 and 64, any float other than f64, span cursors, foreign types).
+// other than 1, 32 and 64, any float other than f64, span cursors other than the bytes family's u8
+// cursor, which is an int position (JVM_SPAN_001), foreign types).
 std::optional<SsaKind> ssaKind(mlir::Type t);
 
 // The computational type of a kind.
@@ -58,6 +59,8 @@ constexpr const char *Closure = "eco/runtime/Closure";
 constexpr const char *Custom = "eco/runtime/Custom";
 constexpr const char *Record = "eco/runtime/Record";
 constexpr const char *Cons = "eco/runtime/Cons";
+// A chunk view (plan 04, K7): a Cons over a run of a typed backing array (run(), next(), viewAt(k)).
+constexpr const char *ListChunk = "eco/runtime/ListChunk";
 constexpr const char *Tuple2 = "eco/runtime/Tuple2";
 constexpr const char *Tuple3 = "eco/runtime/Tuple3";
 constexpr const char *Empty = "eco/runtime/Empty";

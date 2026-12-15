@@ -1,10 +1,13 @@
 package eco.kernel.elm;
 
+import eco.runtime.ChunkBuilder;
 import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.JsArrays;
+import eco.runtime.ListChunk;
+import eco.runtime.ListElems;
 import eco.runtime.ListOps;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
@@ -33,13 +36,12 @@ public final class List {
 
     // --- Helpers -------------------------------------------------------------------------------------
 
-    /** The list of {@code xs[0 .. n)} in order, ending in {@code tail}. */
+    /**
+     * The list of {@code xs[0 .. n)} in order, ending in {@code tail}: a chunk chain from
+     * {@link ChunkBuilder#MIN} elements (JVM phase 6 plan 04 S4), else cells.
+     */
     static Object fromObjects(Object[] xs, int n, Object tail) {
-        Object l = tail;
-        for (int i = n - 1; i >= 0; i--) {
-            l = Shapes.cons(xs[i], l);
-        }
-        return l;
+        return ChunkBuilder.ofArray(xs, 0, n, tail);
     }
 
     // --- cons (ListExports.cpp:560-588) ----------------------------------------------------------------
@@ -179,13 +181,12 @@ public final class List {
 
     // --- Shunts (ListExports.cpp:694-718, ListOps) ------------------------------------------------------
 
-    /** {@code Elm_Kernel_List_reverse}. */
+    /**
+     * {@code Elm_Kernel_List_reverse}: a new list ({@link ListOps#reverse}: a chunk chain from
+     * {@link ChunkBuilder#MIN} elements, plan 04 S4, else cells; chunk runs read by index).
+     */
     public static Object reverse(Object list) {
-        Object r = Empty.INSTANCE;
-        for (Object p = list; p instanceof Cons c; p = c.tail()) {
-            r = c.withTail(r);
-        }
-        return r;
+        return ListOps.reverse(list);
     }
 
     /**
@@ -196,48 +197,43 @@ public final class List {
         return Rt.listAppend(a, b);
     }
 
-    /** {@code Elm_Kernel_List_concat}: the elements of every list in {@code lists}, in order, as one new list. */
+    /**
+     * {@code Elm_Kernel_List_concat}: the elements of every list in {@code lists}, in order, as one new
+     * list (every cell a copy keeping its class, so an Int list is not boxed; {@link ListOps#concatCopy}
+     * builds it forward).
+     */
     public static Object concat(Object lists) {
-        // The cells are copied with withTail, which keeps each cell's class: an Int list is not boxed.
-        java.util.ArrayList<Cons> out = new java.util.ArrayList<>();
-        for (Object p = lists; p instanceof Cons c; p = c.tail()) {
-            for (Object q = c.head(); q instanceof Cons d; q = d.tail()) {
-                out.add(d);
-            }
-        }
-        return copyCells(out, Empty.INSTANCE);
+        return ListOps.concatCopy(lists);
     }
 
-    /** New cells with the heads of {@code cells}, in order, ending in {@code tail} (each cell keeps its class). */
-    private static Object copyCells(java.util.ArrayList<Cons> cells, Object tail) {
-        Object result = tail;
-        for (int i = cells.size() - 1; i >= 0; i--) {
-            result = cells.get(i).withTail(result);
-        }
-        return result;
-    }
-
-    /** {@code Elm_Kernel_List_take}: a new list of the first {@code n} elements; {@code []} when {@code n <= 0}. */
+    /**
+     * {@code Elm_Kernel_List_take}: a new list of the first {@code n} elements; {@code []} when {@code n <= 0}
+     * ({@link ListOps#takeCopy}, built forward).
+     */
     public static Object take(long n, Object list) {
-        if (n <= 0) {
-            return Empty.INSTANCE;
-        }
-        java.util.ArrayList<Cons> out = new java.util.ArrayList<>();
-        long k = 0;
-        for (Object p = list; k < n && p instanceof Cons c; p = c.tail(), k++) {
-            out.add(c);
-        }
-        return copyCells(out, Empty.INSTANCE);
+        return ListOps.takeCopy(n, list);
     }
 
     /** {@code Elm_Kernel_List_drop}: the shared suffix after {@code n} elements; {@code list} itself when {@code n <= 0}. */
     public static Object drop(long n, Object list) {
         Object p = list;
-        for (long k = 0; k < n; k++) {
+        for (long k = 0; k < n; ) {
             if (!(p instanceof Cons c)) {
                 return Empty.INSTANCE;
             }
-            p = c.tail();
+            ListChunk ch = c.chunk();
+            if (ch == null) {
+                p = c.tail();
+                k++;
+            } else {
+                // A chunk run (JVM phase 6 K7): skipped whole, or its suffix (one view, or short cells).
+                int r = ch.run();
+                if (n - k < r) {
+                    return ChunkBuilder.suffix(ch, (int) (n - k));
+                }
+                p = ch.next();
+                k += r;
+            }
         }
         return p instanceof Cons ? p : Empty.INSTANCE;
     }
@@ -292,35 +288,19 @@ public final class List {
         return a;
     }
 
-    /** The cells {@code cells} in the order {@code perm}, each keeping its head and class. */
-    private static Object fromPermutation(int[] perm, Cons[] cells) {
-        Object l = Empty.INSTANCE;
-        for (int i = perm.length - 1; i >= 0; i--) {
-            l = cells[perm[i]].withTail(l);
-        }
-        return l;
-    }
-
-    /** The cells of {@code list} in order. */
-    private static Cons[] toCells(Object list) {
-        java.util.ArrayList<Cons> out = new java.util.ArrayList<>();
-        for (Object p = list; p instanceof Cons c; p = c.tail()) {
-            out.add(c);
-        }
-        return out.toArray(new Cons[0]);
-    }
-
     /**
      * {@code Elm_Kernel_List_sortBy}: the key of every element first, in list order (one call each),
      * then a stable sort of the elements by {@code Utils.compare} on their keys. The element goes to the
-     * callback in its cell's kind; the callback's result kind decides how the keys are asked for and kept: Int
+     * callback in its kind; the callback's result kind decides how the keys are asked for and kept: Int
      * keys raw in a {@code long[]} ({@code Long.compare}), Float keys in a {@code double[]}
      * ({@link Structural#compareFloat}), Char keys as code points (unsigned), as {@link Structural#cmp}
-     * compares them; any other key boxed ({@link Rt#cmp3}).
+     * compares them; any other key boxed ({@link Rt#cmp3}). The elements are gathered into one typed array
+     * ({@link ListElems}) and the result is a new list of them (a chunk chain from
+     * {@link ChunkBuilder#MIN} elements, JVM phase 6 plan 04 S4).
      */
     public static Object sortBy(Object f, Object list) {
-        Cons[] cells = toCells(list);
-        int n = cells.length;
+        ListElems elems = ListElems.of(list);
+        int n = elems.n;
         if (n == 0) {
             return Empty.INSTANCE;
         }
@@ -332,7 +312,7 @@ public final class List {
         int kind = fc.resultKind;
         Object k0 = null;
         if (kind == Shapes.KIND_BOXED) {
-            k0 = ListOps.applyO(fc, cells[0]);
+            k0 = elems.applyO(fc, 0);
             kind = Shapes.kindOf(k0);
         }
         int from = k0 == null ? 0 : 1;
@@ -343,7 +323,7 @@ public final class List {
                     keys[0] = (Long) k0;
                 }
                 for (int i = from; i < n; i++) {
-                    keys[i] = ListOps.applyJ(fc, cells[i]);
+                    keys[i] = elems.applyJ(fc, i);
                 }
                 perm = stableSortIndices(n, (i, j) -> Long.compare(keys[i], keys[j]) < 0);
             }
@@ -353,7 +333,7 @@ public final class List {
                     keys[0] = (Double) k0;
                 }
                 for (int i = from; i < n; i++) {
-                    keys[i] = ListOps.applyD(fc, cells[i]);
+                    keys[i] = elems.applyD(fc, i);
                 }
                 perm = stableSortIndices(n, (i, j) -> Structural.compareFloat(keys[i], keys[j]) < 0);
             }
@@ -363,7 +343,7 @@ public final class List {
                     keys[0] = ((ElmChar) k0).code;
                 }
                 for (int i = from; i < n; i++) {
-                    keys[i] = ListOps.applyC(fc, cells[i]);
+                    keys[i] = elems.applyC(fc, i);
                 }
                 perm = stableSortIndices(n, (i, j) -> Integer.compareUnsigned(keys[i], keys[j]) < 0);
             }
@@ -371,26 +351,26 @@ public final class List {
                 Object[] keys = new Object[n];
                 keys[0] = k0;
                 for (int i = 1; i < n; i++) {
-                    keys[i] = ListOps.applyO(fc, cells[i]);
+                    keys[i] = elems.applyO(fc, i);
                 }
                 perm = stableSortIndices(n, (i, j) -> Rt.cmp3(keys[i], keys[j]) < 0);
             }
         }
-        return fromPermutation(perm, cells);
+        return elems.list(perm);
     }
 
     /**
      * {@code Elm_Kernel_List_sortWith}: a stable sort in which {@code a} goes before {@code b} exactly
-     * when {@code f a b} is {@code LT}; the comparator gets two Int elements raw ({@link ListOps#apply2O}).
+     * when {@code f a b} is {@code LT}; the comparator gets two Int elements raw ({@link ListElems#apply2O});
+     * the result as {@link #sortBy}'s.
      */
     public static Object sortWith(Object f, Object list) {
-        Cons[] cells = toCells(list);
-        if (cells.length == 0) {
+        ListElems elems = ListElems.of(list);
+        if (elems.n == 0) {
             return Empty.INSTANCE;
         }
         Closure fc = (Closure) f;
-        int[] perm = stableSortIndices(cells.length,
-                (i, j) -> Rt.getTag(ListOps.apply2O(fc, cells[i], cells[j])) == 0);
-        return fromPermutation(perm, cells);
+        int[] perm = stableSortIndices(elems.n, (i, j) -> Rt.getTag(elems.apply2O(fc, i, j)) == 0);
+        return elems.list(perm);
     }
 }

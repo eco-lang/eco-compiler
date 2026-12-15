@@ -1,10 +1,12 @@
 package eco.kernel.elm;
 
+import eco.runtime.ChunkBuilder;
 import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.JsArrays;
+import eco.runtime.ListChunk;
 import eco.runtime.Shapes;
 
 /**
@@ -146,6 +148,11 @@ public final class JsArray {
         JsArrays.Builder out = new JsArrays.Builder((int) Math.max(0, Math.min(max, 32)), wantedKind);
         Object p = list;
         while (out.size() < max && p instanceof Cons c) {
+            ListChunk ch = c.chunk();
+            if (ch != null) {
+                p = fromRun(out, max, ch);
+                continue;
+            }
             switch (c.headKind()) {
                 case Shapes.KIND_INT -> out.addLong(c.headLong());
                 case Shapes.KIND_FLOAT -> out.addDouble(c.headDouble());
@@ -156,6 +163,26 @@ public final class JsArray {
         }
         Object rest = p instanceof Cons ? p : Empty.INSTANCE;
         return Shapes.tuple2(out.build(), rest);
+    }
+
+    /**
+     * {@link #initializeFromListImpl}'s arm for a chunk run (JVM phase 6 K7): the run's elements, read by
+     * index (no view per element), up to {@code max} in all; returns the list after the elements taken
+     * (one view, or cells when short, when {@code max} ends inside the run: {@link ChunkBuilder#suffix}).
+     */
+    private static Object fromRun(JsArrays.Builder out, long max, ListChunk ch) {
+        int r = ch.run();
+        int m = (int) Math.min(r, max - out.size());
+        int kind = ch.headKind();
+        for (int k = 0; k < m; k++) {
+            switch (kind) {
+                case Shapes.KIND_INT -> out.addLong(ch.longAt(k));
+                case Shapes.KIND_FLOAT -> out.addDouble(ch.doubleAt(k));
+                case Shapes.KIND_CHAR -> out.addChar(ch.charAt(k));
+                default -> out.add(ch.headAt(k));
+            }
+        }
+        return m < r ? ChunkBuilder.suffix(ch, m) : ch.next();
     }
 
     /** {@code Elm_Kernel_JsArray_initializeFromList}: max boxed; returns a Tuple2 {@code (array, rest)}. */

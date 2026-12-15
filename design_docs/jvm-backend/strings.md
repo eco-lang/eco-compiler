@@ -4,7 +4,7 @@ This page describes how the JVM backend represents an Elm `String` and how the r
 the lowering treat it. The decisions are H1 to H9 and H12 to H13 of
 [plans/jvm-phase5-00-master.md](../../plans/jvm-phase5-00-master.md); the research behind them is in
 `research5/` (RA: native strings, RB: the JVM census and the design measurements, RC: hashing). The rules
-are invariants JVM_STR_001 to JVM_STR_009 in `design_docs/invariants.csv`. The native String model, which
+are invariants JVM_STR_001 to JVM_STR_010 in `design_docs/invariants.csv`. The native String model, which
 this page follows and refers to as "native", is in `runtime/src/allocator/StringOps.{hpp,cpp}`,
 `Heap.hpp` and [value-hash.md](../theory/runtime/value-hash.md).
 
@@ -282,7 +282,7 @@ because each round hashes a fresh 1,023-unit slice (§9.1), and the short-key pa
 
 ## 12. Code and tests
 
-- `jvm/runtime/src/eco/runtime/{EStr,ERope,EStrs,EStrBuilder,StringLoops,StrCheck,Rt}.java`.
+- `jvm/runtime/src/eco/runtime/{EStr,ERope,EStrs,EStrView,EStrBuilder,StringLoops,StrCheck,Rt}.java`.
 - `jvm/kernel/src/eco/kernel/elm/String.java` (the String kernels and the four fusion entries),
   `jvm/kernel/src/eco/kernel/io/stream/Utf8Text.java`, `jvm/kernel/src/eco/kernel/elm/bytes/Utf8.java`.
 - `runtime/src/codegen/jvm/EcoToJvmHeap.cpp` (literals and the String ops), `EcoToJvmUncons.cpp`,
@@ -290,8 +290,102 @@ because each round hashes a fresh 1,023-unit slice (§9.1), and the short-key pa
 - Self-tests: `jvm/test/runtime/EStrsTest.java` (operations, thresholds, a rope of 1,000,000 leaves, the
   hash against the JDK's `java.util.zip.CRC32C`), `jvm/test/eco/runtime/EStrOracleTest.java` (every
   operation against `java.lang.String` over all forms), `StrCheckTest`, `StringDualTest`,
-  `StringKernelEStrTest`, `PlatformTextTest`, `jvm/test/eco/kernel/io/stream/TextCodecEStrTest.java`.
+  `StringKernelEStrTest`, `StringSearchTest` (the search paths, section 13), `PlatformTextTest`, `jvm/test/eco/kernel/io/stream/TextCodecEStrTest.java`.
 - Fixtures: `test/jvm/lowering/{string-literals,string-literals-split,strings,strings-direct,uncons-fusion}.mlir`,
   `test/jvm/dialect/{estr-literals,string-direct,uncons-fusion}.mlir`.
 - E2E: the whole tier under `--strings-check`; `elm-conformance` `UnconsFusionTest`, `UnconsFormsTest`,
   `StringKernelEdgeTest`; the bootstrap smoke set.
+
+## 13. Search
+
+`String.contains`, `String.indexes`, `String.split` and elm/parser's `findSubString` all go to
+`EStrs.indexOf`, which works on the flat form (a rope is flattened once and cached, section 3). It
+has three filters and picks between them per search (JVM phase 6, plan 02, decisions K3 and K4;
+research in `research6/R1-string-search.md`). The rules are invariant JVM_STR_010.
+
+**The block filter** (`searchBytes`, `searchChars`). The first 32 positions are walked one by one.
+After that, a block of 128 to 1,024 positions is tested for the needle's first unit by a branch-free
+minimum that C2 vectorises, and only a block where the unit occurs is walked, by sub-blocks of 64.
+After 4 blocks where the first unit occurred without a match, the filter moves to the needle's last
+unit. After 4 consecutive such blocks on the last unit, the rest of the search goes to the pair
+filter. A needle whose first and last units are the same goes to the pair filter at the first switch.
+
+**The pair filter** (`pairBytes`, `pairChars`). A block of positions is walked only when some
+position in it has the needle's first unit and, `m - 1` units on, its last, which is native's
+first+last filter (`StringOps.hpp:906-990`) without the SIMD. Blocks start at 256 positions and
+double up to 2,048 while no pair occurs; a block with a pair is walked by 256-position sub-blocks
+filtered again. It scans at about half the single-unit rate on clean text, so it is the fallback,
+not the default. It exists for needles whose first and last units are both dense: `|zzz|` in text
+with `|` every 32 units cost 780 µs/MiB (bytes) and 880 µs/Mi units (chars) with the single-unit
+filters, 17-19 times their normal rate (42 and 52 µs), and costs 79-84 and 95 µs with it, 1.9 and
+1.8 times. Fixed 256-position blocks gave 116-132 µs.
+
+**The view search** (`EStrView`). Plain Java has no SIMD compare that matches native's AVX2 filter:
+C2 widens bytes to int lanes, so the block filter scans bytes at 24 bytes/ns against native's 56.
+The one memchr a Java program can reach without a launch flag is HotSpot's `indexOfChar` intrinsic,
+behind `java.lang.String.indexOf(int, int)` (59 bytes/ns on Latin-1 text). It needs a
+`java.lang.String`, so:
+
+- A haystack of `VIEW_MIN` = 4,096 to `VIEW_MAX` = 8 Mi units gets a **view**, a
+  `java.lang.String` copy of its units: Latin-1 from the byte form, from the `char[]` otherwise
+  (the JDK narrows it to Latin-1 when it can).
+- The view is made at a search from position 0 of an `EStr` already searched once. The first search
+  only marks the `EStr` (`EStrView.SEEN`). So one `String.indexes` or `split` walk, which calls
+  `indexOf` once per match, never pays for a copy, and the second whole search does, as native's M1
+  caches a rope's flat copy on its second search (`StringOps.cpp:952-1004`). A copy costs about one
+  block-filter scan (70 µs/MiB from bytes; 290 µs/Mi units from a `char[]` that narrows).
+- The search picks the needle's rarest unit by a fixed rank (controls, DEL and non-ASCII first, then
+  other ASCII, then digits, then space and lower-case letters; ties go to the earliest unit), finds
+  each candidate with `view.indexOf(unit, at)` and verifies it with `regionEq`.
+- After 64 false candidates beyond one per 64 units scanned, the rest of the search goes to the block
+  filter (and from there, if need be, to the pair filter): the rarest unit is frequent in this text.
+
+The view is a cache, never an Elm value (JVM_STR_001), and positions stay UTF-16 units (JVM_STR_002).
+It lives in the field `EStr.view`, so it lives exactly as long as its String; a rope's view is on the
+rope's cached flat copy. Nothing global holds a view, and a kernel searching on another thread is
+safe: the field is written racily and benignly, as the hash is, and a `java.lang.String` is safely
+published. The view at most doubles the memory of a viewed haystack (one byte per unit for ASCII and
+Latin-1 text).
+
+Why a field and not a cache keyed by haystack (the R1 prototype kept four views in a static
+array): with compact object headers, the JDK 27 default, an `EStr` is 32 bytes with or without the
+extra reference (measured: 32.0 bytes per instance both ways; 32 to 40 without compact headers), so
+the field costs nothing. It also needs no thread confinement, no eviction policy and no budget, and
+it never pins a haystack the program has dropped. Measured on the benchmarks (below), the field also
+gave a lower peak RSS than the prototype's four-entry cache.
+
+**Measurements** (`plans/jvm-phase6-02-string-search.md`, "As built", has the tables):
+Under the phase-6 protocol (3 processes, steady 20/15, load below 2), against the phase-6
+baseline (`benchmarks-native-vs-jvm/phase6-baseline/`):
+
+| row | JVM/native before | after |
+|---|---:|---:|
+| string-search-contains-flat / -utf8 / -rope | 2.43 / 4.08 / 2.16 | 0.63 / 1.00 / 0.52 |
+| string-search-indexes-flat / -utf8 / -rope | 1.84 / 2.64 / 2.54 | 0.57 / 0.93 / 0.95 |
+| string-search-split-flat / -utf8 / -rope | 1.87 / 2.45 / 2.53 | 0.71 / 1.09 / 1.12 |
+| string-search-affix-flat / -utf8 / -rope (no search) | 0.99 / 1.75 / 0.37 | 1.01 / 1.78 / 0.37 |
+| string-search-rope-tiny-leaves | 4.02 | 1.37 |
+| string-search geomean (13 rows) | 1.99 | 0.86 |
+| string-html-scan (JVM min ms) | 95 | 84 |
+
+Peak RSS rises on the rows that got faster (contains-flat 96 to 147 MiB, indexes 94-155 to 163-254
+MiB, split and rope-tiny-leaves 194-370 to 454-964 MiB). The live heap does not: after a young
+collection it is 2-10 MiB on split-utf8 before and after. G1 grows the heap because the program
+allocates the same bytes in a third of the time, so collections come more often (the views are not
+humongous: with 4 MiB regions a 1 MiB view is an ordinary object). The R1 prototype's four-entry
+static cache gave the same times and a higher or equal peak RSS (contains-flat 322 MiB against 150,
+contains-rope 152 against 92, indexes-utf8 177 against 168; indexes-flat 219 against 245).
+
+The self-compile makes no view: `EStrs.indexOf` is 0.09% of its JFR samples (phase 5: 0.12%), with
+no sample in `EStrView`, and its output is byte-identical.
+
+**Not done** (measured and rejected in R1 §5): the Vector API (needs `--add-modules`, which a jar
+manifest cannot carry, and prints an incubator warning), JDK `String.indexOf(String)`, SWAR, a mask
+plus `Arrays.mismatch`, a one-pass `indexes`, two-way or Horspool for these needle lengths, and
+searching rope leaves in place.
+
+**Tests.** `jvm/test/eco/runtime/StringSearchTest.java` checks `contains`, `indexes`, `split` and
+`indexOf` against a naive search on random haystacks in every form (byte, char, offset, shared slice,
+rope), below and above `VIEW_MIN` and at `VIEW_MAX` and one unit over, with needles of 1 to 40 units,
+the rank's edge cases, dense first and last units with matches at every alignment to the filters'
+blocks, the view's states and two threads searching one haystack.

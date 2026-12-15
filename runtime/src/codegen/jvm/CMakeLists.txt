@@ -64,11 +64,13 @@ set(_eco_jvm_lowering_srcs
     EcoToJvmCall.cpp
     EcoToJvmClosures.cpp
     EcoToJvmList.cpp
+    EcoToJvmListCursor.cpp
     EcoToJvmHash.cpp
     EcoToJvmEquality.cpp
     EcoToJvmArray.cpp
     EcoToJvmUncons.cpp
     EcoToJvmString.cpp
+    EcoToJvmSpan.cpp
     EcoToJvmShapes.cpp
     JvmSymbols.cpp
     JvmTypes.cpp

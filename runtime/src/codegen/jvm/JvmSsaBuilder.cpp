@@ -376,6 +376,11 @@ public:
             return ir::InvokeVirtualOp::create(b, loc, r, member(o, n), sr(d), args).getOperation();
         });
     }
+    void invokeInterface(std::string_view o, std::string_view n, std::string_view d) override {
+        invoke(o, n, d, true, [&](Type r, llvm::ArrayRef<Value> args) {
+            return ir::InvokeInterfaceOp::create(b, loc, r, member(o, n), sr(d), args).getOperation();
+        });
+    }
     void invokeSpecial(std::string_view o, std::string_view n, std::string_view d) override {
         invoke(o, n, d, true, [&](Type r, llvm::ArrayRef<Value> args) {
             return ir::InvokeSpecialOp::create(b, loc, r, member(o, n), sr(d), args, false).getOperation();
@@ -1191,6 +1196,20 @@ public:
         (void)m;
         cls.getMembers().push_back(op.getOperation());
         return Status();
+    }
+    size_t memberCount() const override {
+        ir::ClassOp c = cls;
+        return c.getMembers().getOperations().size();
+    }
+    mlir::Operation *member(size_t i) override {
+        auto it = cls.getMembers().begin();
+        std::advance(it, static_cast<std::ptrdiff_t>(i));
+        return &*it;
+    }
+    void truncateMembers(size_t n) override {
+        while (cls.getMembers().getOperations().size() > n) {
+            cls.getMembers().back().erase();
+        }
     }
     Status finish() override {
         if (on_class) {

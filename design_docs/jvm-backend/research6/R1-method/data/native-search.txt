@@ -1,0 +1,20 @@
+contains flat  |000001|                  347 ns
+contains flat  |000255|                57187 ns
+contains flat  |999999|                55898 ns
+contains flat  abcdefghabcdefghZ       49124 ns
+contains flat  ROUND                  162555 ns
+indexes  flat  |                       35981 ns  (512 hits)
+indexes  flat  <b>                     50504 ns  (37 hits)
+indexes  flat  o.                      55257 ns  (219 hits)
+indexes  flat  </b>abcd                53787 ns  (36 hits)
+indexes  flat  ROUND                  195528 ns (search only, no list)
+contains utf8  |000001|                  175 ns
+contains utf8  |000255|                29875 ns
+contains utf8  |999999|                29709 ns
+contains utf8  abcdefghabcdefghZ       18730 ns
+contains utf8  ROUND                   78489 ns
+indexes  utf8  |                       17807 ns  (512 hits)
+indexes  utf8  <b>                     28905 ns  (37 hits)
+indexes  utf8  o.                      29654 ns  (219 hits)
+indexes  utf8  </b>abcd                29381 ns  (36 hits)
+indexes  utf8  ROUND                  105748 ns (search only, no list)

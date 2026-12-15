@@ -5,7 +5,7 @@ import eco.runtime.ElmChar;
 import eco.runtime.Cons;
 
 /** A list cell whose head is a Char (code point): fixed family member C. */
-public final class ConsC extends Cons {
+public class ConsC extends Cons {
     /** The head, a Char (code point). */
     public final int head;
 

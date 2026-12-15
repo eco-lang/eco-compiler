@@ -1,0 +1,13 @@
+
+                                                               Java Methods that Execute the Most
+
+Method                                                                                                                                          Samples Percent
+----------------------------------------------------------------------------------------------------------------------------------------------- ------- -------
+eco.runtime.EStrs.noUnit(byte[], int, int, int)                                                                                                     925  79.60%
+eco.runtime.EStrs.searchBytes(EStr, EStr, int, int, int)                                                                                            120  10.33%
+jdk.internal.util.ArraysSupport.mismatch(byte[], int, byte[], int, int)                                                                              94   8.09%
+eco.runtime.EStrs.scanBytes(EStr, EStr, int, int, int, int)                                                                                          17   1.46%
+eco.runtime.EStrs.crcBytes(int, byte[], int, int)                                                                                                     3   0.26%
+eco.runtime.EStrs.fromUtf8Strict(byte[], int, int)                                                                                                    1   0.09%
+eco.program.P13._tail_mono_inline_4477_39734$cap(Object, long, Object)                                                                                1   0.09%
+java.lang.Package.isSealed()                                                                                                                          1   0.09%

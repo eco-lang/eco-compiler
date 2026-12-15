@@ -585,3 +585,18 @@ jvm/dialect	string-direct.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	e
 jvm/dialect	value-eq-types.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
 max	graph-properties.mlir	D	max	n/a	out	not-eco	-	none	
 max	graph.mlir	D	max	n/a	out	not-eco	-	none	
+jvm/lowering	bytes-spans.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	list-tag-tests.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	list-chunks.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	list-range.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	list-chunks-budget.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	tuple-forward.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	span-error-decode.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	span-error-two-roots.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	span-error-unresolved.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/dialect	bytes-spans.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
+jvm/dialect	list-tag-tests.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
+jvm/dialect	list-chunks.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
+jvm/dialect	list-range.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
+jvm/dialect	list-outline.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc
+jvm/dialect	tuple-forward.mlir	D	jvm-dialect	own-runner	out	dialect-runner	-	-	eco-jvmc RUN lines (conversion output), not ecoc

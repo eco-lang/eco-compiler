@@ -6,6 +6,7 @@ import eco.runtime.EStrs;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.JsArrays;
+import eco.runtime.ListCursor;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Rt;
@@ -370,7 +371,8 @@ public final class PortJson {
                 out.append('[');
                 int elem = t.listElem(type);
                 boolean first = true;
-                for (Object l = v; l instanceof Cons c; l = c.tail()) {
+                // A ListCursor walks cells and chunk runs alike (JVM phase 6 K7): no view per element.
+                for (ListCursor c = new ListCursor(v); c.more(); c.advance()) {
                     if (!first) {
                         out.append(',');
                     }

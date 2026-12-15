@@ -477,7 +477,12 @@ struct EqPlan::Impl {
             break;
         case K::List: {
             // Cells in step; a shared tail (or both ends Empty) is equal; anything that is not a
-            // pair of element-class cells is the rest of the comparison, Structural's.
+            // pair of element-class cells is the rest of the comparison, Structural's. So is a pair
+            // in which either node is a chunk view whose run continues (its tail field null,
+            // JVM_LIST_003): Structural.equal walks runs by index from there, where stepping with
+            // Cons.tail() would make one view per element (plan 04 S5 task 1). The null tests read
+            // the tail field (the form the chunk-views guard accepts: getfield tail; ifnull); a
+            // pair of cells then steps with Cons.tail(), which reads the same field.
             Label loop = cb.newLabel();
             cb.bind(loop);
             identity(cb, a, b);
@@ -487,9 +492,15 @@ struct EqPlan::Impl {
             cmpSlot(cb, x, y, in.cls, "head", in.letters[0], in.fields[0], unequal, eqcls);
             cb.load(x);
             cb.getField(rt::Cons, "tail", rt::ObjDesc);
-            cb.store(a);
+            cb.ifNull(fb);
             cb.load(y);
             cb.getField(rt::Cons, "tail", rt::ObjDesc);
+            cb.ifNull(fb);
+            cb.load(x);
+            cb.invokeVirtual(rt::Cons, "tail", "()Ljava/lang/Object;");
+            cb.store(a);
+            cb.load(y);
+            cb.invokeVirtual(rt::Cons, "tail", "()Ljava/lang/Object;");
             cb.store(b);
             cb.goTo(loop);
             cb.bind(unequal);

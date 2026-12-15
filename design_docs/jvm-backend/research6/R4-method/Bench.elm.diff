@@ -1,0 +1,37 @@
+--- /tmp/jvm6/R3/proj/src/Bench.elm	2026-12-14 10:35:13.994189993 +0000
++++ /tmp/jvm6/R4/proj/src/Bench.elm	2026-12-14 11:35:03.397442706 +0000
+@@ -92,6 +92,7 @@
+ import ListOrigin
+ import ListSpans
+ import R3Lists
++import R4Lists
+ import Lru
+ import Mandelbrot
+ import MatMul
+@@ -241,6 +242,26 @@
+     , Workload "r3-sum-chunked" "sum of chunked" R3Lists.benchSumChunked 1500 1500 Nothing
+     , Workload "r3-sum-cells" "sum of cells" R3Lists.benchSumCells 1500 1500 Nothing
+     , Workload "r3-take-small" "short takes" R3Lists.benchTakeSmall 1000000 1000000 Nothing
++    , Workload "r4-sum-chunk" "R4 probe" R4Lists.sumChunk 1500 1500 Nothing
++    , Workload "r4-sum-spine" "R4 probe" R4Lists.sumSpine 1500 1500 Nothing
++    , Workload "r4-len-chunk" "R4 probe" R4Lists.lenChunk 1500 1500 Nothing
++    , Workload "r4-len-spine" "R4 probe" R4Lists.lenSpine 1500 1500 Nothing
++    , Workload "r4-drop-chunk" "R4 probe" R4Lists.dropChunk 1500 1500 Nothing
++    , Workload "r4-drop-spine" "R4 probe" R4Lists.dropSpine 1500 1500 Nothing
++    , Workload "r4-take-chunk" "R4 probe" R4Lists.takeChunk 1500 1500 Nothing
++    , Workload "r4-take-spine" "R4 probe" R4Lists.takeSpine 1500 1500 Nothing
++    , Workload "r4-rev-chunk" "R4 probe" R4Lists.revChunk 500 500 Nothing
++    , Workload "r4-rev-spine" "R4 probe" R4Lists.revSpine 500 500 Nothing
++    , Workload "r4-app-chunk" "R4 probe" R4Lists.appChunk 500 500 Nothing
++    , Workload "r4-app-spine" "R4 probe" R4Lists.appSpine 500 500 Nothing
++    , Workload "r4-foldr-chunk" "R4 probe" R4Lists.foldrChunk 500 500 Nothing
++    , Workload "r4-foldr-spine" "R4 probe" R4Lists.foldrSpine 500 500 Nothing
++    , Workload "r4-walk-chunk" "R4 probe" R4Lists.walkChunk 1500 1500 Nothing
++    , Workload "r4-walk-spine" "R4 probe" R4Lists.walkSpine 1500 1500 Nothing
++    , Workload "r4-depth-chunk" "R4 probe" R4Lists.depthChunk 500 500 Nothing
++    , Workload "r4-depth-spine" "R4 probe" R4Lists.depthSpine 500 500 Nothing
++    , Workload "r4-map-chunk" "R4 probe" R4Lists.mapChunk 500 500 Nothing
++    , Workload "r4-map-spine" "R4 probe" R4Lists.mapSpine 500 500 Nothing
+     , Workload "list-length" "List.length of 20,000-Int chunked lists and cons spines, size rounds" ListSpans.benchLength 1400 1400 Nothing
+     , Workload "list-map-cons" "List.map over a 20,000-Int cons spine, summed, size rounds" ListSpans.benchMapCons 500 500 Nothing
+     , Workload "list-short" "1,000 lists of 4-32 Ints mapped, filtered and folded per round, size rounds" ListSpans.benchShort 160 160 Nothing

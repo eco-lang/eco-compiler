@@ -1,0 +1,8 @@
+list-reverse orig: 105 105 77
+list-reverse pcons: 92 73 81
+list-reverse nolb: 75 91 94
+list-reverse full: 109 96 108
+list-foldr orig: 106 106 107
+list-foldr pcons: 105 106 106
+list-foldr nolb: 109 105 106
+list-foldr full: 133 135 148

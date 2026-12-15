@@ -12,7 +12,8 @@ import java.util.Objects;
  * <p>The empty String is never an {@code EStr}: it is {@link Empty#INSTANCE} (H2, HEAP_010). The
  * form is not canonical (an all-ASCII run may be in the char form), so equality, ordering and
  * hashing ignore it (H3; RA §1.5). Instances are immutable once published, except {@link #hash},
- * a racy-benign cache of the raw CRC32C state (0 = not computed; HEAP_088).
+ * a racy-benign cache of the raw CRC32C state (0 = not computed; HEAP_088), and {@link #view}, the
+ * search cache of {@link EStrView}.
  *
  * <p>A shared slice keeps the whole array alive, as native slices pin their base (RA §4). Build
  * values through {@link EStrs}; kernels read them through the accessors here, which never dispatch
@@ -34,6 +35,13 @@ public final class EStr implements CharSequence {
     final int len;
     /** The raw CRC32C state of the units ({@link EStrs#hashRaw}), or 0 when not yet computed. */
     int hash;
+    /**
+     * The search view ({@link EStrView}): null, {@link EStrView#SEEN} after a first search, or a
+     * {@code java.lang.String} copy of the units, never an Elm value (JVM_STR_010). Written once or
+     * twice, racy-benign as {@link #hash}. Free in space: with compact object headers (the JDK 27
+     * default) an {@code EStr} is 32 bytes with or without it.
+     */
+    String view;
 
     EStr(byte[] a, int off, int len) {
         this.a = a;

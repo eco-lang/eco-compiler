@@ -1,0 +1,194 @@
+bench.jar copied from /tmp/jvm6/P6-05/full/suite/build/bench.jar
+6f6af57099192fedd8bf88bcd8189f0b  /tmp/jvm6/P6-05/toolsF/bin/eco-jvmc
+483e3e29a7e9d26bbceb3b292d22aa6a  /tmp/jvm6/P6-05/toolsF/bin/eco-runtime.jar
+18bf29bce4d5a8f9d0ca9ee7439bbf41  /tmp/jvm6/P6-05/rows3/wrap/bin/guida.js
+c4300dc6409d94e0a4f3a88a8cb5dfc9  /tmp/jvm6/W0/baseline-tools/native-prog/bench
+c4300dc6409d94e0a4f3a88a8cb5dfc9  build/bench
+87c0ea0577b614aa47b9bc231fdc20cf  build/bench.jar
+start 2026-12-15T01:50:11Z load 0.96 1.07 1.89 (waited 0s)
+cd /tmp/jvm6/P6-05/rows3/suite && JAVA=/work/build/toolchain/jdk/bin/java node run.mjs --no-build --skip-elm --skip-js --warmup 3 --runs 11 --jvm-steady 20:15 --steady-only --processes 3 --timeout 600 bytes-frame bytes-frame-prefixed string-search-contains-flat string-search-contains-utf8 string-search-contains-rope string-search-indexes-flat string-search-indexes-utf8 string-search-indexes-rope string-search-split-flat string-search-split-utf8 string-search-split-rope string-search-affix-flat string-search-affix-utf8 string-search-affix-rope string-search-rope-tiny-leaves string-html-scan list-take-drop list-append list-length list-reverse list-foldr list-indexed-map list-map-cons list-filter-map list-map list-walk-map list-walk-take cb-list-accessor cb-list-map2-kernel cb-list-any-kernel dc-list-mapn hot-lambda list-short nqueens sudoku sort base64 utf8-bytes adler32 bytes-dynamic bytes-static
+sizes: native (eco native and eco-jvm)
+running bytes-frame (size 15000) ...
+running bytes-frame-prefixed (size 15000) ...
+running string-search-contains-flat (size 620) ...
+running string-search-contains-utf8 (size 1100) ...
+running string-search-contains-rope (size 970) ...
+running string-search-indexes-flat (size 600) ...
+running string-search-indexes-utf8 (size 1100) ...
+running string-search-indexes-rope (size 600) ...
+running string-search-split-flat (size 1400) ...
+running string-search-split-utf8 (size 4600) ...
+running string-search-split-rope (size 2900) ...
+running string-search-affix-flat (size 55000) ...
+running string-search-affix-utf8 (size 130000) ...
+running string-search-affix-rope (size 38000) ...
+running string-search-rope-tiny-leaves (size 150) ...
+running string-html-scan (size 62) ...
+running list-take-drop (size 1500) ...
+running list-append (size 500) ...
+running list-length (size 1400) ...
+running list-reverse (size 900) ...
+running list-foldr (size 800) ...
+running list-indexed-map (size 250) ...
+running list-map-cons (size 500) ...
+running list-filter-map (size 500) ...
+running list-map (size 2600000) ...
+running list-walk-map (size 160000) ...
+running list-walk-take (size 160000) ...
+running cb-list-accessor (size 900) ...
+running cb-list-map2-kernel (size 700) ...
+running cb-list-any-kernel (size 1400) ...
+running dc-list-mapn (size 1000000) ...
+running hot-lambda (size 4100000) ...
+running list-short (size 160) ...
+running nqueens (size 12) ...
+running sudoku (size 340) ...
+running sort (size 940000) ...
+running base64 (size 770000) ...
+running utf8-bytes (size 1300000) ...
+running adler32 (size 1800000) ...
+running bytes-dynamic (size 840000) ...
+running bytes-static (size 1100000) ...
+
+warmup 3, runs 11, 3 processes per workload and backend (eco native, eco-jvm), median of their medians; elm and eco-js one; median ms, lower is better; peak RSS in MiB per process (start-up, warm-up and timed runs)
+
+workload               size  check        elm     eco-js eco-native  native vs elm   elm MiB native MiB
+-------------------------------------------------------------------------------------------------------
+bytes-frame           15000     ok          -          -      106.0              -         -        231
+bytes-frame-prefixed    15000     ok          -          -      139.0              -         -        231
+string-search-contains-flat      620     ok          -          -       75.0              -         -         74
+string-search-contains-utf8     1100     ok          -          -       73.0              -         -         61
+string-search-contains-rope      970     ok          -          -      125.0              -         -         45
+string-search-indexes-flat      600     ok          -          -      102.0              -         -        251
+string-search-indexes-utf8     1100     ok          -          -      109.0              -         -        234
+string-search-indexes-rope      600     ok          -          -       59.0              -         -        237
+string-search-split-flat     1400     ok          -          -       70.0              -         -        243
+string-search-split-utf8     4600     ok          -          -      132.0              -         -        246
+string-search-split-rope     2900     ok          -          -       81.0              -         -        276
+string-search-affix-flat    55000     ok          -          -      122.0              -         -        272
+string-search-affix-utf8   130000     ok          -          -      103.0              -         -        267
+string-search-affix-rope    38000     ok          -          -      149.0              -         -        259
+string-search-rope-tiny-leaves      150     ok          -          -       50.0              -         -        293
+string-html-scan         62     ok          -          -       86.0              -         -        247
+list-take-drop         1500     ok          -          -       12.0              -         -        229
+list-append             500     ok          -          -       17.0              -         -        229
+list-length            1400     ok          -          -       0.00              -         -         23
+list-reverse            900     ok          -          -       25.0              -         -        229
+list-foldr              800     ok          -          -       63.0              -         -         31
+list-indexed-map        250     ok          -          -       28.0              -         -        229
+list-map-cons           500     ok          -          -       41.0              -         -        229
+list-filter-map         500     ok          -          -       39.0              -         -        229
+list-map            2600000     ok          -          -       57.0              -         -        458
+list-walk-map        160000     ok          -          -       75.0              -         -         23
+list-walk-take       160000     ok          -          -       91.0              -         -         23
+cb-list-accessor        900     ok          -          -       81.0              -         -        247
+cb-list-map2-kernel      700     ok          -          -       68.0              -         -        238
+cb-list-any-kernel     1400     ok          -          -       21.0              -         -         41
+dc-list-mapn        1000000     ok          -          -       60.0              -         -        358
+hot-lambda          4100000     ok          -          -      122.0              -         -        228
+list-short              160     ok          -          -       50.0              -         -        230
+nqueens                  12     ok          -          -      390.0              -         -        232
+sudoku                  340     ok          -          -      118.0              -         -        232
+sort                 940000     ok          -          -      121.0              -         -        310
+base64               770000     ok          -          -      125.0              -         -        669
+utf8-bytes          1300000     ok          -          -       84.0              -         -        350
+adler32             1800000     ok          -          -      123.0              -         -        727
+bytes-dynamic        840000     ok          -          -       90.0              -         -        878
+bytes-static        1100000     ok          -          -       67.0              -         -        979
+
+eco-jvm: java --enable-native-access=ALL-UNNAMED (steady: warmup 20, runs 15); median ms, peak RSS in MiB
+
+workload                   eco-native    eco-jvm jvm steady jvm/native native MiB   jvm MiB
+-----------------------------------------------------------------------------------------------------
+bytes-frame                     106.0          -      141.0      1.33x        231       930
+bytes-frame-prefixed            139.0          -      184.0      1.32x        231       933
+string-search-contains-flat       75.0          -       44.0      0.59x         74       149
+string-search-contains-utf8       73.0          -       75.0      1.03x         61        92
+string-search-contains-rope      125.0          -       65.0      0.52x         45        90
+string-search-indexes-flat      102.0          -       60.0      0.59x        251       214
+string-search-indexes-utf8      109.0          -      100.0      0.92x        234       164
+string-search-indexes-rope       59.0          -       55.0      0.93x        237       161
+string-search-split-flat         70.0          -       52.0      0.74x        243       503
+string-search-split-utf8        132.0          -      150.0      1.14x        246       973
+string-search-split-rope         81.0          -       91.0      1.12x        276       377
+string-search-affix-flat        122.0          -      127.0      1.04x        272       807
+string-search-affix-utf8        103.0          -      191.0      1.85x        267       724
+string-search-affix-rope        149.0          -       57.0      0.38x        259       934
+string-search-rope-tiny-leaves       50.0          -       85.0      1.70x        293       948
+string-html-scan                 86.0          -       80.0      0.93x        247       942
+list-take-drop                   12.0          -       33.0      2.75x        229       928
+list-append                      17.0          -       31.0      1.82x        229       929
+list-length                      0.00          -       46.0          -         23        71
+list-reverse                     25.0          -       40.0      1.60x        229      2685
+list-foldr                       63.0          -      105.0      1.67x         31       929
+list-indexed-map                 28.0          -       23.0      0.82x        229      1588
+list-map-cons                    41.0          -       52.0      1.27x        229      2683
+list-filter-map                  39.0          -       32.0      0.82x        229       927
+list-map                         57.0          -       14.0      0.25x        458      1667
+list-walk-map                    75.0          -      102.0      1.36x         23        64
+list-walk-take                   91.0          -      112.0      1.23x         23        64
+cb-list-accessor                 81.0          -       90.0      1.11x        247      2689
+cb-list-map2-kernel              68.0          -       77.0      1.13x        238      1217
+cb-list-any-kernel               21.0          -       26.0      1.24x         41        88
+dc-list-mapn                     60.0          -       38.0      0.63x        358      2093
+hot-lambda                      122.0          -       91.0      0.75x        228      2681
+list-short                       50.0          -       30.0      0.60x        230       927
+nqueens                         390.0          -      155.0      0.40x        232       927
+sudoku                          118.0          -      149.0      1.26x        232       945
+sort                            121.0          -      133.0      1.10x        310       613
+base64                          125.0          -      113.0      0.90x        669      4724
+utf8-bytes                       84.0          -       60.0      0.71x        350      2986
+adler32                         123.0          -       42.0      0.34x        727      4474
+bytes-dynamic                    90.0          -       34.0      0.38x        878      3037
+bytes-static                     67.0          -       43.0      0.64x        979      3430
+
+spread over 3 processes per workload and backend: min / median / max of the process medians, ms; jvm steady runs: fastest-slowest timed run of each process (or its fastest run and median)
+
+workload                   native min     med     max   jvm min     med     max  jvm steady runs
+----------------------------------------------------------------------------------------------------
+bytes-frame                     104.0   106.0   151.0     138.0   141.0   141.0  136.0-155.0  136.0-181.0  137.0-172.0
+bytes-frame-prefixed            134.0   139.0   139.0     183.0   184.0   186.0  181.0-215.0  182.0-214.0  181.0-217.0
+string-search-contains-flat       72.0    75.0    77.0      44.0    44.0    45.0  43.0-46.0  42.0-45.0  41.0-45.0
+string-search-contains-utf8       72.0    73.0    74.0      73.0    75.0    75.0  73.0-77.0  73.0-81.0  72.0-78.0
+string-search-contains-rope      122.0   125.0   126.0      65.0    65.0    68.0  65.0-73.0  64.0-69.0  64.0-67.0
+string-search-indexes-flat      100.0   102.0   102.0      59.0    60.0    60.0  55.0-66.0  56.0-62.0  58.0-63.0
+string-search-indexes-utf8      108.0   109.0   111.0     100.0   100.0   101.0  99.0-105.0  94.0-110.0  98.0-105.0
+string-search-indexes-rope       58.0    59.0    60.0      53.0    55.0    56.0  52.0-58.0  51.0-56.0  52.0-57.0
+string-search-split-flat         69.0    70.0    71.0      52.0    52.0    53.0  50.0-54.0  51.0-54.0  49.0-57.0
+string-search-split-utf8        131.0   132.0   134.0     150.0   150.0   152.0  144.0-158.0  148.0-159.0  148.0-154.0
+string-search-split-rope         80.0    81.0    81.0      90.0    91.0    93.0  89.0-97.0  88.0-93.0  87.0-104.0
+string-search-affix-flat        122.0   122.0   123.0     123.0   127.0   128.0  123.0-131.0  122.0-135.0  120.0-129.0
+string-search-affix-utf8        103.0   103.0   105.0     188.0   191.0   196.0  194.0-199.0  190.0-194.0  181.0-194.0
+string-search-affix-rope        147.0   149.0   153.0      57.0    57.0    58.0  54.0-60.0  57.0-58.0  56.0-61.0
+string-search-rope-tiny-leaves       50.0    50.0    53.0      85.0    85.0    86.0  78.0-92.0  77.0-94.0  76.0-89.0
+string-html-scan                 83.0    86.0    87.0      80.0    80.0    81.0  77.0-83.0  78.0-88.0  75.0-87.0
+list-take-drop                   12.0    12.0    13.0      33.0    33.0    38.0  29.0-46.0  29.0-39.0  29.0-35.0
+list-append                      17.0    17.0    18.0      30.0    31.0    38.0  30.0-42.0  30.0-32.0  30.0-38.0
+list-length                      0.00    0.00    0.00      46.0    46.0    46.0  45.0-46.0  45.0-46.0  45.0-47.0
+list-reverse                     24.0    25.0    25.0      39.0    40.0    47.0  38.0-49.0  38.0-72.0  39.0-41.0
+list-foldr                       63.0    63.0    63.0     101.0   105.0   109.0  100.0-111.0  100.0-112.0  100.0-112.0
+list-indexed-map                 22.0    28.0    28.0      22.0    23.0    26.0  26.0-44.0  21.0-34.0  21.0-37.0
+list-map-cons                    40.0    41.0    54.0      43.0    52.0    54.0  42.0-83.0  53.0-56.0  43.0-55.0
+list-filter-map                  38.0    39.0    39.0      31.0    32.0    37.0  30.0-46.0  30.0-36.0  30.0-38.0
+list-map                         57.0    57.0    58.0      13.0    14.0    21.0  13.0-62.0  13.0-34.0  13.0-46.0
+list-walk-map                    72.0    75.0    75.0     102.0   102.0   104.0  101.0-107.0  100.0-103.0  101.0-103.0
+list-walk-take                   88.0    91.0    93.0     109.0   112.0   115.0  107.0-118.0  105.0-113.0  110.0-119.0
+cb-list-accessor                 80.0    81.0    83.0      90.0    90.0    91.0  88.0-119.0  89.0-113.0  90.0-95.0
+cb-list-map2-kernel              67.0    68.0    68.0      75.0    77.0    78.0  75.0-100.0  73.0-113.0  74.0-90.0
+cb-list-any-kernel               21.0    21.0    22.0      26.0    26.0    35.0  26.0-31.0  26.0-39.0  25.0-28.0
+dc-list-mapn                     60.0    60.0    61.0      38.0    38.0    39.0  28.0-69.0  27.0-51.0  27.0-60.0
+hot-lambda                      122.0   122.0   123.0      91.0    91.0    98.0  87.0-96.0  88.0-111.0  92.0-107.0
+list-short                       50.0    50.0    52.0      29.0    30.0    30.0  27.0-35.0  27.0-31.0  27.0-35.0
+nqueens                         386.0   390.0   394.0     154.0   155.0   160.0  151.0-158.0  151.0-160.0  152.0-168.0
+sudoku                          114.0   118.0   122.0     147.0   149.0   154.0  141.0-150.0  147.0-152.0  146.0-163.0
+sort                            121.0   121.0   123.0     128.0   133.0   134.0  126.0-159.0  126.0-182.0  126.0-184.0
+base64                          122.0   125.0   130.0     108.0   113.0   115.0  110.0-238.0  109.0-364.0  107.0-265.0
+utf8-bytes                       81.0    84.0    87.0      51.0    60.0    60.0  49.0-109.0  58.0-61.0  50.0-88.0
+adler32                         120.0   123.0   124.0      42.0    42.0    45.0  41.0-44.0  42.0-75.0  41.0-76.0
+bytes-dynamic                    89.0    90.0    91.0      34.0    34.0    50.0  32.0-69.0  32.0-139.0  31.0-74.0
+bytes-static                     66.0    67.0    69.0      42.0    43.0    44.0  41.0-139.0  41.0-73.0  41.0-88.0
+
+wrote build/results.json
+foreign load max 0.43 cores (foreign.log)
+1-min load during the run (load.log, every 10 s): max 1.43; rows' loadAtStart/loadAtEnd are in results.json
+end 2026-12-15T01:59:22Z load 1.43 1.19 1.56 rc=0

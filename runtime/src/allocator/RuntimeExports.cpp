@@ -4954,7 +4954,7 @@ extern "C" uint32_t eco_cons_head_char(HPtr cons) {
 
 // Returns the raw word of the first element of the list node `list`, a cons cell or chunk view: an
 // HPointer or an unboxed value, which the caller must know from the element's type. Returns 0 for a node of
-// another kind. Never allocates. `list` must not be an embedded constant. Not declared in a header:
+// another kind. Never allocates. `list` must not be an embedded constant. Declared in RuntimeExports.h;
 // generated code calls it by name.
 extern "C" HPtr eco_list_head_hybrid(HPtr list) {
     void* obj = Allocator::resolveFast(list.toHPointer());
@@ -4965,8 +4965,8 @@ extern "C" HPtr eco_list_head_hybrid(HPtr list) {
 }
 
 // Returns the tail of the non-empty list `list`, as `alloc::listTailOf` does: for a chunk view whose run has
-// more than one element left it allocates a new view, and may collect. Not declared in a header: generated
-// code calls it by name.
+// more than one element left it allocates a new view, and may collect. Declared in RuntimeExports.h;
+// generated code calls it by name.
 extern "C" HPtr eco_list_tail_hybrid(HPtr list) {
     HPointer tail = alloc::listTailOf(list.toHPointer());
     return HPtr::fromBits(hpBits(tail));

@@ -228,15 +228,15 @@ portableWorkloads =
     , Workload "json-encode" "Encode.encode 0 and 4 of size nested objects" JsonEncode.bench 7000 7000 Nothing
     , Workload "csv-parser" "elm/parser CSV: size documents of 400 rows" CsvParser.bench 340 340 Nothing
     , Workload "lexer" "elm/parser lexer: size documents of 600 tokens" Lexer.bench 125 125 Nothing
-    , Workload "list-indexed-map" "List.indexedMap over 20,000 Ints, a chunked list and a cons spine alternately, size rounds" ListSpans.benchIndexedMap 250 250 Nothing
-    , Workload "list-filter-map" "List.filterMap keeping a third of 20,000 Ints, chunked and cons spines alternately, size rounds" ListSpans.benchFilterMap 500 500 Nothing
-    , Workload "list-foldr" "List.foldr with an order-dependent step over 20,000 Ints, chunked and cons spines alternately, size rounds" ListSpans.benchFoldr 800 800 Nothing
+    , Workload "list-indexed-map" "List.indexedMap over 20,000 Ints, a List.range and a foldl-consed list alternately (both chunked natively; on the JVM the List.range is chunked, the foldl-consed list cons cells), size rounds" ListSpans.benchIndexedMap 250 250 Nothing
+    , Workload "list-filter-map" "List.filterMap keeping a third of 20,000 Ints, a List.range and a foldl-consed list alternately (both chunked natively; on the JVM the List.range is chunked, the foldl-consed list cons cells), size rounds" ListSpans.benchFilterMap 500 500 Nothing
+    , Workload "list-foldr" "List.foldr with an order-dependent step over 20,000 Ints, a List.range and a foldl-consed list alternately (both chunked natively; on the JVM the List.range is chunked, the foldl-consed list cons cells), size rounds" ListSpans.benchFoldr 800 800 Nothing
     , Workload "list-prepend-append" "[ i ] ++ acc and [ i, i ] ++ acc, size times, onto a 20,000-Int cons spine, summed" ListSpans.benchPrependAppend 2000000 2000000 Nothing
-    , Workload "list-append" "++ of a 20,000-Int chunked list and a 20,000-Int cons spine, both orders, summed, size rounds" ListSpans.benchAppend 500 500 Nothing
-    , Workload "list-reverse" "List.reverse of 20,000 Ints, chunked and cons spines alternately, size rounds" ListSpans.benchReverse 900 900 Nothing
-    , Workload "list-take-drop" "List.take and drop of half of 20,000 Ints, chunked and cons spines alternately, size rounds" ListSpans.benchTakeDrop 1500 1500 Nothing
-    , Workload "list-length" "List.length of 20,000-Int chunked lists and cons spines, size rounds" ListSpans.benchLength 1400 1400 Nothing
-    , Workload "list-map-cons" "List.map over a 20,000-Int cons spine, summed, size rounds" ListSpans.benchMapCons 500 500 Nothing
+    , Workload "list-append" "++ of a 20,000-Int List.range and a 20,000-Int foldl-consed list (both chunked natively; on the JVM the List.range is chunked, the foldl-consed list cons cells), both orders, summed, size rounds" ListSpans.benchAppend 500 500 Nothing
+    , Workload "list-reverse" "List.reverse of 20,000 Ints, a List.range and a foldl-consed list alternately (both chunked natively; on the JVM the List.range is chunked, the foldl-consed list cons cells), size rounds" ListSpans.benchReverse 900 900 Nothing
+    , Workload "list-take-drop" "List.take and drop of half of 20,000 Ints, a List.range and a foldl-consed list alternately (both chunked natively; on the JVM the List.range is chunked, the foldl-consed list cons cells), size rounds" ListSpans.benchTakeDrop 1500 1500 Nothing
+    , Workload "list-length" "List.length of a 20,000-Int List.range and a 20,000-Int foldl-consed list (both chunked natively; on the JVM the List.range is chunked, the foldl-consed list cons cells), size rounds" ListSpans.benchLength 1400 1400 Nothing
+    , Workload "list-map-cons" "List.map over a 20,000-Int foldl-consed list (chunked natively, cons cells on the JVM), summed, size rounds" ListSpans.benchMapCons 500 500 Nothing
     , Workload "list-short" "1,000 lists of 4-32 Ints mapped, filtered and folded per round, size rounds" ListSpans.benchShort 160 160 Nothing
     , Workload "list-walk-map" "dot product walked size times over a List Float from List.map" ListOrigin.benchMap 160000 160000 Nothing
     , Workload "list-walk-take" "the same over an equal list from List.take" ListOrigin.benchTake 160000 160000 Nothing
@@ -323,7 +323,7 @@ portableWorkloads =
     , Workload "array-get-1m-boxed" "size Array.get reads of 1,000,000 records, scattered, summed" ArrayRead.benchGet1mBoxed 2000000 4000000 Nothing
     , Workload "array-get-seq-1m" "size Array.get reads of 1,000,000 Ints in index order, summed" ArrayRead.benchGetSeq1m 10000000 20000000 Nothing
     , Workload "array-bsearch-1m" "size binary searches with Array.get in 1,000,000 sorted Ints" ArrayRead.benchBsearch1m 2000000 2000000 Nothing
-    , Workload "cb-list-accessor" "List.map .v over 20,000 records, cons and chunked spines alternately, summed, size rounds" CallbackShapes.benchListAccessor 900 900 Nothing
+    , Workload "cb-list-accessor" "List.map .v over 20,000 records, a foldl-consed list and its double reverse alternately (both chunked natively; cons cells and a chunk on the JVM), summed, size rounds" CallbackShapes.benchListAccessor 900 900 Nothing
     , Workload "cb-list-any-kernel" "List.any isNaN over 20,000 Floats, none NaN, size rounds" CallbackShapes.benchListAnyKernel 1400 1400 Nothing
     , Workload "cb-list-filter-pap" "List.filter (String.startsWith p) over 20,000 decimal strings, size rounds" CallbackShapes.benchListFilterPap 450 450 Nothing
     , Workload "cb-list-map2-kernel" "List.map2 (+) over two 20,000-Int lists, summed, size rounds" CallbackShapes.benchListMap2Kernel 700 700 Nothing

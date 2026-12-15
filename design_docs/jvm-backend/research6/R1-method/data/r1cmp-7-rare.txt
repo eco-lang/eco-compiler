@@ -1,0 +1,6 @@
+flat jdk-indexOf(char)-rare contains    63161 ns/round  indexes        0 ns/round  [      153    22690    22657    17661 |        -        -        -        -]
+flat jdk-indexOf(char)-rare contains        0 ns/round  indexes    93812 ns/round  [        -        -        -        - |    26321    23228    25387    18875]
+flat jdk-indexOf(char)-rare contains    62119 ns/round  indexes    84669 ns/round  [      157    22154    22303    17505 |    25971    19241    23612    15846]
+utf8 jdk-indexOf(char)-rare contains    65801 ns/round  indexes        0 ns/round  [      158    23997    24254    17393 |        -        -        -        -]
+utf8 jdk-indexOf(char)-rare contains        0 ns/round  indexes    82583 ns/round  [        -        -        -        - |    24234    19678    24351    14320]
+utf8 jdk-indexOf(char)-rare contains    65974 ns/round  indexes    87855 ns/round  [      160    24025    24150    17640 |    25105    19439    24399    18912]

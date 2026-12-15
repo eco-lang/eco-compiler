@@ -1,0 +1,98 @@
+build bench.jar rc=0
+4abdff74b539f200d9ea87cdca130df7  /tmp/jvm6/P6-06/T6/bin/eco-jvmc
+9717ae0d336532a3794fd896fb2eaa7c  /tmp/jvm6/P6-06/T6/bin/eco-runtime.jar
+18bf29bce4d5a8f9d0ca9ee7439bbf41  /tmp/jvm6/P6-06/rowsB2/wrap/bin/guida.js
+c4300dc6409d94e0a4f3a88a8cb5dfc9  /tmp/jvm6/W0/baseline-tools/native-prog/bench
+c4300dc6409d94e0a4f3a88a8cb5dfc9  build/bench
+a2c2e83bc1185ba29426f67610032b3b  build/bench.jar
+start 2026-12-15T10:10:32Z load 1.07 2.83 6.56 (waited 0s)
+cd /tmp/jvm6/P6-06/rowsB2/suite && JAVA=/work/build/toolchain/jdk/bin/java node run.mjs --no-build --skip-elm --skip-js --warmup 3 --runs 11 --jvm-steady 20:15 --steady-only --processes 5 --timeout 600 sexpr unicode-string levenshtein fannkuch-redux word-freq list-take-drop list-append list-reverse list-foldr list-length list-map-cons list-indexed-map cb-list-accessor list-short nqueens list-map sort
+sizes: native (eco native and eco-jvm)
+running sexpr (size 230) ...
+running unicode-string (size 85000) ...
+running levenshtein (size 70) ...
+running fannkuch-redux (size 9) ...
+running word-freq (size 220000) ...
+running list-take-drop (size 1500) ...
+running list-append (size 500) ...
+running list-reverse (size 900) ...
+running list-foldr (size 800) ...
+running list-length (size 1400) ...
+running list-map-cons (size 500) ...
+running list-indexed-map (size 250) ...
+running cb-list-accessor (size 900) ...
+running list-short (size 160) ...
+running nqueens (size 12) ...
+running list-map (size 2600000) ...
+running sort (size 940000) ...
+
+warmup 3, runs 11, 5 processes per workload and backend (eco native, eco-jvm), median of their medians; elm and eco-js one; median ms, lower is better; peak RSS in MiB per process (start-up, warm-up and timed runs)
+
+workload               size  check        elm     eco-js eco-native  native vs elm   elm MiB native MiB
+-------------------------------------------------------------------------------------------------------
+sexpr                   230     ok          -          -      142.0              -         -        230
+unicode-string        85000     ok          -          -       55.0              -         -        303
+levenshtein              70     ok          -          -      172.0              -         -        235
+fannkuch-redux            9     ok          -          -      155.0              -         -        228
+word-freq            220000     ok          -          -      121.0              -         -        348
+list-take-drop         1500     ok          -          -       12.0              -         -        229
+list-append             500     ok          -          -       17.0              -         -        229
+list-reverse            900     ok          -          -       26.0              -         -        229
+list-foldr              800     ok          -          -       63.0              -         -         31
+list-length            1400     ok          -          -       0.00              -         -         23
+list-map-cons           500     ok          -          -       40.0              -         -        229
+list-indexed-map        250     ok          -          -       21.0              -         -        229
+cb-list-accessor        900     ok          -          -       83.0              -         -        247
+list-short              160     ok          -          -       52.0              -         -        230
+nqueens                  12     ok          -          -      392.0              -         -        233
+list-map            2600000     ok          -          -       56.0              -         -        460
+sort                 940000     ok          -          -      120.0              -         -        310
+
+eco-jvm: java --enable-native-access=ALL-UNNAMED (steady: warmup 20, runs 15); median ms, peak RSS in MiB
+
+workload                   eco-native    eco-jvm jvm steady jvm/native native MiB   jvm MiB
+-----------------------------------------------------------------------------------------------------
+sexpr                           142.0          -       69.0      0.49x        230      1368
+unicode-string                   55.0          -       42.0      0.76x        303      1400
+levenshtein                     172.0          -       47.0      0.27x        235      1355
+fannkuch-redux                  155.0          -      106.0      0.68x        228      2683
+word-freq                       121.0          -      111.0      0.92x        348      2734
+list-take-drop                   12.0          -       34.0      2.83x        229       928
+list-append                      17.0          -       31.0      1.82x        229       929
+list-reverse                     26.0          -       42.0      1.62x        229      2682
+list-foldr                       63.0          -      102.0      1.62x         31       930
+list-length                      0.00          -       46.0          -         23        71
+list-map-cons                    40.0          -       44.0      1.10x        229      2680
+list-indexed-map                 21.0          -       22.0      1.05x        229      1011
+cb-list-accessor                 83.0          -       91.0      1.10x        247      2689
+list-short                       52.0          -       30.0      0.58x        230       927
+nqueens                         392.0          -      152.0      0.39x        233       925
+list-map                         56.0          -       14.0      0.25x        460      2069
+sort                            120.0          -      134.0      1.12x        310       793
+
+spread over 5 processes per workload and backend: min / median / max of the process medians, ms; jvm steady runs: fastest-slowest timed run of each process (or its fastest run and median)
+
+workload                   native min     med     max   jvm min     med     max  jvm steady runs
+----------------------------------------------------------------------------------------------------
+sexpr                           140.0   142.0   145.0      69.0    69.0    71.0  66.0-72.0  66.0-75.0  69.0-77.0  67.0-72.0  66.0-73.0
+unicode-string                   54.0    55.0    57.0      41.0    42.0    44.0  39.0-57.0  40.0-61.0  41.0-63.0  41.0-58.0  40.0-54.0
+levenshtein                     170.0   172.0   177.0      46.0    47.0    47.0  43.0-51.0  43.0-48.0  45.0-76.0  45.0-48.0  44.0-49.0
+fannkuch-redux                  154.0   155.0   156.0     104.0   106.0   108.0  100.0-116.0  99.0-116.0  105.0-113.0  104.0-113.0  102.0-112.0
+word-freq                       115.0   121.0   124.0     110.0   111.0   120.0  88.0-160.0  89.0-154.0  88.0-152.0  91.0-156.0  90.0-161.0
+list-take-drop                   11.0    12.0    12.0      33.0    34.0    41.0  29.0-38.0  33.0-45.0  29.0-41.0  29.0-46.0  29.0-45.0
+list-append                      17.0    17.0    18.0      30.0    31.0    37.0  30.0-33.0  30.0-32.0  30.0-39.0  30.0-37.0  30.0-32.0
+list-reverse                     25.0    26.0    26.0      41.0    42.0    46.0  40.0-57.0  41.0-52.0  41.0-60.0  41.0-63.0  41.0-55.0
+list-foldr                       63.0    63.0    63.0     102.0   102.0   109.0  101.0-112.0  100.0-139.0  100.0-131.0  99.0-131.0  99.0-138.0
+list-length                      0.00    0.00    0.00      46.0    46.0    46.0  45.0-46.0  45.0-46.0  45.0-47.0  45.0-46.0  45.0-46.0
+list-map-cons                    40.0    40.0    42.0      44.0    44.0    62.0  42.0-67.0  43.0-98.0  42.0-44.0  43.0-87.0  42.0-64.0
+list-indexed-map                 21.0    21.0    28.0      22.0    22.0    25.0  21.0-28.0  21.0-36.0  21.0-28.0  22.0-28.0  22.0-25.0
+cb-list-accessor                 80.0    83.0    84.0      89.0    91.0    92.0  85.0-98.0  87.0-96.0  88.0-94.0  88.0-98.0  89.0-96.0
+list-short                       51.0    52.0    53.0      30.0    30.0    31.0  29.0-34.0  29.0-32.0  28.0-34.0  27.0-35.0  26.0-33.0
+nqueens                         390.0   392.0   404.0     150.0   152.0   156.0  145.0-159.0  147.0-166.0  148.0-166.0  146.0-154.0  149.0-155.0
+list-map                         55.0    56.0    58.0      14.0    14.0    24.0  13.0-50.0  13.0-41.0  23.0-30.0  13.0-99.0  13.0-49.0
+sort                            119.0   120.0   123.0     130.0   134.0   142.0  130.0-157.0  128.0-161.0  138.0-167.0  129.0-163.0  131.0-181.0
+
+wrote build/results.json
+foreign load max 0.10 cores (foreign.log)
+1-min load during the run (load.log, every 10 s): max 1.26; rows' loadAtStart/loadAtEnd are in results.json
+end 2026-12-15T10:16:12Z load 1.16 1.67 4.88 rc=0

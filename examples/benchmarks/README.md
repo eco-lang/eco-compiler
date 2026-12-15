@@ -145,7 +145,27 @@ warm-up, runs, `Time.now` timing, check and peak RSS as eco native. It runs with
 the JVM with W warm-up and R timed runs, to show the JIT's steady state. `--js-sizes` runs the
 JavaScript sizes instead of the native ones. A workload whose JVM process fails, or outlives
 `--timeout SEC`, is reported at the end rather than stopping the run. A second table and
-`build/results.json` carry the JVM figures; without `--jvm` nothing changes.
+`build/results.json` carry the JVM figures; without `--jvm` nothing changes. `--steady-only`
+(with `--jvm-steady`) skips the JVM run at the default warm-up.
+
+### Several processes per workload
+
+    node run.mjs --skip-elm --skip-js --jvm-steady 20:15 --steady-only --processes 3 list-take-drop sort
+
+A JVM process's timings can shift as a whole, by up to about a third on latency-bound list
+workloads, from one process to the next (JIT decisions, heap layout). One process per workload can
+land on either side. `--processes N` runs each selected workload on eco native and on eco-jvm (each
+mode) in N separate processes, interleaved (native, JVM, JVM steady; N times), and takes the
+**median of the N process medians** as the figure in the main tables; elm and eco-js still run
+once. A further table shows the spread: the minimum, median and maximum of the process medians per
+backend, and for each JVM process its fastest timed run and its median (or the fastest and slowest
+timed run, when the program reports its per-run samples). With `--jvm`, `build/results.json` keeps
+every process's figures (`ecoNativeProcesses`, `ecoJvmProcesses`, `ecoJvmSteadyProcesses`: median,
+fastest run, wall time, peak RSS, and `timesMs` when the program prints them), the minimum of the
+process medians (`ecoNativeMinMs`, `ecoJvmMinMs`, `ecoJvmSteadyMinMs`) and `processes` at the top. Each row also records when it started and the 1-minute load average at its start and end
+(`startedAt`, `loadAtStart`, `loadAtEnd`), so a row timed while the machine was busy can be spotted.
+Report both the minimum and the median for a before/after claim. The default, 1, is one process
+per workload and backend, as above.
 
 ## eco only
 

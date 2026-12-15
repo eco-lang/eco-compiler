@@ -9,9 +9,15 @@
 #include "EcoToJvmFunction.h"
 #include "EcoToJvmShapes.h"
 
+#include "dialect/JvmEmitter.h"
+#include "dialect/JvmStackify.h"
+
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <set>
 
 namespace eco::jvm {
@@ -35,6 +41,42 @@ bool knownFuncAttr(llvm::StringRef n) {
     return false;
 }
 
+// ----- Template outlining (JVM_CGEN_014) -----
+
+// An upper bound of the bytecode bytes of an SSA-form method once in stack form (every op at its longest
+// encoding with a wide load per operand, a wide store per result, a parallel copy per goto operand, a
+// default-initialised local per value, branch relaxation): a method within the budget by this bound is
+// not measured.
+size_t sizeBound(ir::MethodOp m) {
+    size_t b = 16;
+    m.walk([&](mlir::Operation *op) {
+        b += 13 + 12 * op->getNumOperands() + 9 * op->getNumResults() + 8 * op->getNumSuccessors();
+        if (auto g = mlir::dyn_cast<ir::GotoOp>(op)) {
+            b += 8 * g.getDestOperands().size();
+        }
+    });
+    for (mlir::Block &blk : m.getBody()) {
+        b += 9 * blk.getNumArguments();
+    }
+    return b;
+}
+
+// The bytecode bytes of member `i` of `cw` (an SSA-form method) in stack form, at least its length in its
+// class (methodCodeLength on a stackified copy, before jvm-peephole, which only removes code); SIZE_MAX
+// when it cannot be measured.
+size_t measuredSize(ClassBuilder &cw, size_t i, llvm::StringRef cls) {
+    auto m = mlir::dyn_cast_or_null<ir::MethodOp>(cw.member(i));
+    if (!m) {
+        return SIZE_MAX;
+    }
+    mlir::OwningOpRef<ir::MethodOp> copy(mlir::cast<ir::MethodOp>(m->clone()));
+    if (mlir::failed(ir::stackifyMethod(*copy))) {
+        return SIZE_MAX;
+    }
+    Result<u32> len = ir::methodCodeLength(*copy, cls);
+    return len ? *len : SIZE_MAX;
+}
+
 // Converts every program class with the partition in `syms`. Returns false on an error.
 bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, const equality::EqPlan &eqs,
                     const ConvertOptions &opts, ModuleBuilder &builder, std::vector<std::string> &errors) {
@@ -45,6 +87,7 @@ bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, co
         cw.setSourceFile("eco-program");
         ClassLiterals lits;
         lits.cls = cls;
+        FunctionConverter::OutlineState outline; // The class's template helpers (JVM_CGEN_014).
         auto it = syms.members.find(cls);
         for (size_t idx : it->second) {
             const FuncSym &f = syms.funcs[idx];
@@ -54,11 +97,76 @@ bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, co
                     ok = false;
                 }
             }
-            FunctionConverter fc(syms, plan, cw, f, lits, &eqs);
-            if (std::string e = fc.run(); !e.empty()) {
+            // Template outlining (JVM_CGEN_014): converted with its templates inline; when that method is
+            // over the budget, converted again with its mapN and filter_map instances outlined, then with
+            // every outlinable instance outlined, keeping the first form within the budget, else the inline
+            // form (outlining cannot make it fit: it is left as it is).
+            size_t before = cw.memberCount();
+            FunctionConverter::OutlineState saved = outline;
+            auto convert = [&](int level) {
+                FunctionConverter fc(syms, plan, cw, f, lits, &eqs);
+                fc.setOutline(level, &outline);
+                std::string e = fc.run();
+                return std::make_tuple(e, fc.inlineTemplates(), fc.outlinedTemplates());
+            };
+            auto [e, inlined, outlined] = convert(0);
+            if (!e.empty()) {
                 errors.push_back(e);
                 ok = false;
                 continue;
+            }
+            (void)outlined;
+            size_t budget = opts.arm_budget;
+            if (budget == 0 || inlined == 0 || cw.memberCount() != before + 1) {
+                continue;
+            }
+            auto self = mlir::dyn_cast_or_null<ir::MethodOp>(cw.member(before));
+            if (!self || sizeBound(self) <= budget) {
+                continue;
+            }
+            size_t inline_size = measuredSize(cw, before, cls);
+            if (inline_size <= budget) {
+                continue;
+            }
+            static const bool debug = std::getenv("ECO_JVM_OUTLINE_DEBUG") != nullptr;
+            bool fits = false;
+            size_t last_size = inline_size;
+            for (int level = 1; level <= 2 && !fits; ++level) {
+                cw.truncateMembers(before);
+                outline = saved;
+                auto [e2, inl2, out2] = convert(level);
+                if (!e2.empty()) {
+                    errors.push_back(e2);
+                    ok = false;
+                    break;
+                }
+                if (out2 == 0) {
+                    continue;
+                }
+                // The function's own method comes after its new helpers.
+                last_size = measuredSize(cw, cw.memberCount() - 1, cls);
+                fits = last_size <= budget;
+                if (debug) {
+                    llvm::errs() << "[outline] " << cls << "." << f.method << ": " << inline_size << " bytes inline, "
+                                 << last_size << " with " << out2 << " of " << (inl2 + out2)
+                                 << " templates outlined (level " << level << ")\n";
+                }
+                if (inl2 == 0) {
+                    break; // Nothing left inline: level 2 would convert the same.
+                }
+            }
+            if (!fits && debug) {
+                llvm::errs() << "[outline] " << cls << "." << f.method << ": " << inline_size
+                             << " bytes inline, left as it is (outlined: " << last_size << ")\n";
+            }
+            if (!fits && ok) {
+                cw.truncateMembers(before);
+                outline = saved;
+                auto [e3, inl3, out3] = convert(0);
+                if (!e3.empty()) {
+                    errors.push_back(e3);
+                    ok = false;
+                }
             }
         }
         if (std::string e = emitClassLiterals(cw, lits, opts.literal_split_bytes); !e.empty()) {

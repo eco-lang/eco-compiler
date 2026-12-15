@@ -164,6 +164,7 @@ PROFILE_FLIP = {
     'arrayTemplates': {'arrayTemplates': False},
     'stringTemplates': {'stringTemplates': False},
     'valueEqTypes': {'valueEqTypes': False},
+    'bytesFusion': {'bytesFusion': {'enabled': False}},
     'ctorInline': {'ctorInline': False},
     'valueEq': {'valueEq': False},
     'stringLengthOp': {'stringLengthOp': False},

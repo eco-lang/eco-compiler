@@ -1,12 +1,12 @@
 package eco.kernel.elm.html;
 
-import eco.runtime.Cons;
 import eco.runtime.Custom;
 import eco.runtime.EStr;
 import eco.runtime.EStrBuilder;
 import eco.runtime.EStrs;
 import eco.runtime.Empty;
 import eco.runtime.JsNumber;
+import eco.runtime.ListCursor;
 import eco.runtime.Rt;
 
 import eco.runtime.Tuple2;
@@ -115,21 +115,25 @@ public final class HtmlWriter {
         return str(field(j, 0));
     }
 
-    /** The elements of the list {@code list}, in order ({@code alloc::ListCursor}); stops at anything not a Cons. */
+    /**
+     * The elements of the list {@code list}, in order ({@code alloc::ListCursor}); stops at anything not a
+     * Cons. Through {@link ListCursor}, so a chunk run (JVM phase 6 K7: a children list built by
+     * {@code List.concat} or {@code ++}) is read by index, with no view per element.
+     */
     private static Iterable<Object> elements(Object list) {
         return () -> new Iterator<Object>() {
-            private Object cur = list;
+            private final ListCursor cur = new ListCursor(list);
 
             @Override
             public boolean hasNext() {
-                return cur instanceof Cons;
+                return cur.more();
             }
 
             @Override
             public Object next() {
-                Cons c = (Cons) cur;
-                cur = c.tail();
-                return c.head();
+                Object h = cur.head();
+                cur.advance();
+                return h;
             }
         };
     }

@@ -1,0 +1,11 @@
+--- /work/jvm/runtime/src/eco/runtime/shape/ConsJ.java	2026-12-12 21:23:28.691794998 +0000
++++ /tmp/jvm6/R4/proto/src/eco/runtime/shape/ConsJ.java	2026-12-14 11:26:30.296591188 +0000
+@@ -4,7 +4,7 @@
+ import eco.runtime.Cons;
+ 
+ /** A list cell whose head is an Int: fixed family member J. */
+-public final class ConsJ extends Cons {
++public class ConsJ extends Cons {
+     /** The head, an Int. */
+     public final long head;
+ 

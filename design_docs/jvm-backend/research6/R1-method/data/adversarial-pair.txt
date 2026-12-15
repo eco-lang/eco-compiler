@@ -1,0 +1,5 @@
+all 'a', needle aaab                         42829 ns   (pure-Java first+last pair filter:    105797 ns)
+'|' every 32, needle |zzz|                  863211 ns   (pure-Java first+last pair filter:    109673 ns)
+'|' every 32, needle |abcdefgh              937612 ns   (pure-Java first+last pair filter:    105983 ns)
+digits, needle 0123456789x                   42487 ns   (pure-Java first+last pair filter:    107621 ns)
+digits (UTF-16), needle 0123456789x          54648 ns   (pure-Java first+last pair filter:    123297 ns)

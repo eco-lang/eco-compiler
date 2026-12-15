@@ -1,0 +1,13 @@
+list-take-drop native=12 orig=101 tax=100 chunk=59 memo=60 share=61
+list-length native=0 orig=91 tax=89 chunk=47 memo=47 share=47
+list-reverse native=24 orig=92 tax=69 chunk=110 memo=116 share=110
+list-append native=17 orig=91 tax=91 chunk=89 memo=106 share=89
+list-foldr native=63 orig=109 tax=120 chunk=127 memo=106 share=127
+list-walk-map native=73 orig=143 tax=147 chunk=156 memo=152 share=148
+list-walk-take native=92 orig=141 tax=143 chunk=286 memo=170 share=286
+list-map-cons native=40 orig=73 tax=71 chunk=76 memo=76 share=75
+list-map native=22 orig=28 tax=27 chunk=23 memo=24 share=25
+list-fold native=27 orig=20 tax=19 chunk=24 memo=26 share=24
+list-filter native=19 orig=18 tax=17 chunk=22 memo=23 share=21
+list-short native=51 orig=48 tax=47 chunk=63 memo=52 share=63
+list-indexed-map native=20 orig=53 tax=53 chunk=54 memo=53 share=50

@@ -25,6 +25,15 @@
 // the JVM with W warm-up and R timed runs (the `jvm steady` column), --js-sizes keeps the JavaScript
 // sizes when only eco native and eco-jvm run, and --timeout SEC ends any one eco-jvm process after
 // SEC seconds (a JVM failure or timeout is reported, not fatal, and makes the exit status 1).
+// --steady-only (with --jvm-steady) skips the JVM run at the default warm-up.
+//
+// --processes N runs each selected workload on eco native and eco-jvm (each mode) in N separate
+// processes, interleaved (native, jvm, jvm steady; N times), and reports the minimum and the median
+// of the N process medians; the median is the figure the main tables show. It guards against
+// episodic between-process effects (JIT and heap layout luck). elm and eco-js still run once. With
+// --jvm, build/results.json keeps every process's median, fastest run, wall time and peak RSS
+// (`ecoNativeProcesses`, `ecoJvmProcesses`, `ecoJvmSteadyProcesses`), and their per-run samples
+// when the program reports them (`timesMs`). Default 1: one process, as before.
 //
 // Sizes: each workload has a JavaScript size (at least 200 ms on the official compiler's JavaScript)
 // and a native size (about 100-200 ms on eco native). With --skip-elm --skip-js only eco native runs,
@@ -43,6 +52,7 @@
 // stdout and every figure to build/results.json.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -117,7 +127,7 @@ if (process.argv[2] === "--elm-worker") {
 // ---- options ---------------------------------------------------------------------------------
 
 const opts = { warmup: 3, runs: 11, skipElm: false, skipJs: false, build: true, selected: [],
-  jvm: false, javaOpts: [], jvmSteady: null, jsSizes: false, timeout: 0 };
+  jvm: false, javaOpts: [], jvmSteady: null, jsSizes: false, timeout: 0, processes: 1, steadyOnly: false };
 const args = process.argv.slice(2);
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
@@ -141,6 +151,8 @@ for (let i = 0; i < args.length; i++) {
     opts.jvmSteady = { warmup: Number(m[1]), runs: Number(m[2]) };
   } else if (a === "--js-sizes") opts.jsSizes = true;
   else if (a === "--timeout") opts.timeout = number(1);
+  else if (a === "--processes") opts.processes = number(1);
+  else if (a === "--steady-only") opts.steadyOnly = true;
   else if (a === "--help" || a === "-h") {
     console.log(fs.readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n\n")[0].replace(/^\/\/ ?/gm, ""));
     process.exit(0);
@@ -148,6 +160,7 @@ for (let i = 0; i < args.length; i++) {
   else opts.selected.push(a);
 }
 if (opts.jvmSteady) opts.jvm = true;
+if (opts.steadyOnly && !opts.jvmSteady) fail("--steady-only needs --jvm-steady W:R");
 
 // ---- build -----------------------------------------------------------------------------------
 
@@ -256,6 +269,34 @@ function runJvm(w, warmup, runs) {
   return { ...report.workloads[0], peakKiB: report.peakKiB, wallMs: report.wallMs };
 }
 
+// The process reports of one workload on one backend, combined. One process: its report, unchanged.
+// N processes: medianMs is the median of the process medians, minMedianMs and maxMedianMs their
+// extremes, fastestMs the fastest run of any process, peakKiB the largest peak, wallMs the median
+// wall time, and `processes` keeps each process's figures (and its timesMs, if it printed them).
+// If a process failed, `error` names the first failure and the figures cover the others.
+function combine(reports) {
+  const perProcess = reports.map((r) => (r.error ? { error: r.error } : {
+    medianMs: r.medianMs, fastestMs: r.fastestMs, wallMs: r.wallMs, peakKiB: r.peakKiB, ok: r.ok,
+    ...(r.timesMs ? { timesMs: r.timesMs } : {}) }));
+  if (reports.length === 1) return { ...reports[0], minMedianMs: reports[0].medianMs ?? null, maxMedianMs: reports[0].medianMs ?? null, processes: perProcess };
+  const good = reports.filter((r) => !r.error);
+  const error = reports.find((r) => r.error)?.error;
+  if (!good.length) return { error, processes: perProcess };
+  const meds = good.map((r) => r.medianMs);
+  const peaks = good.map((r) => r.peakKiB).filter((k) => k != null);
+  return {
+    ok: good.every((r) => r.ok),
+    medianMs: median(meds),
+    minMedianMs: Math.min(...meds),
+    maxMedianMs: Math.max(...meds),
+    fastestMs: Math.min(...good.map((r) => r.fastestMs)),
+    peakKiB: peaks.length ? Math.max(...peaks) : null,
+    wallMs: median(good.map((r) => r.wallMs)),
+    processes: perProcess,
+    ...(error ? { error } : {}),
+  };
+}
+
 function runElm(w) {
   return runJson(process.execPath, [fileURLToPath(import.meta.url), "--elm-worker", w.name, String(w.size), ...timing], `elm ${w.name}`);
 }
@@ -286,24 +327,41 @@ for (const w of chosen) {
   // An eco-only workload (eco/system's FlatArray, SeqDict and SeqSet) has no official-compiler build.
   const e = opts.skipElm || w.ecoOnly ? null : runElm(w);
   const js = opts.skipJs ? null : runEco(process.execPath, [ecoJsLauncher], w, "eco JavaScript");
-  const n = runEco(nativeBin, [], w, "eco native");
-  const jv = opts.jvm ? runJvm(w, opts.warmup, opts.runs) : null;
-  const js2 = opts.jvmSteady ? runJvm(w, opts.jvmSteady.warmup, opts.jvmSteady.runs) : null;
+  const startedAt = new Date().toISOString(), loadAtStart = os.loadavg()[0];
+  // Native, JVM and JVM steady processes interleaved, so slow drift touches each backend alike.
+  const nRuns = [], jvRuns = [], js2Runs = [];
+  for (let p = 0; p < opts.processes; p++) {
+    nRuns.push(runEco(nativeBin, [], w, "eco native"));
+    if (opts.jvm && !opts.steadyOnly) jvRuns.push(runJvm(w, opts.warmup, opts.runs));
+    if (opts.jvmSteady) js2Runs.push(runJvm(w, opts.jvmSteady.warmup, opts.jvmSteady.runs));
+  }
+  const n = combine(nRuns);
+  const jv = jvRuns.length ? combine(jvRuns) : null;
+  const js2 = js2Runs.length ? combine(js2Runs) : null;
   for (const [b, r] of [["eco-jvm", jv], ["eco-jvm steady", js2]]) if (r?.error) problems.push(`${w.name} (size ${w.size}): ${b}: ${r.error}`);
   const failed = [["elm", e], ["eco-js", js], ["eco-native", n], ["eco-jvm", jv], ["eco-jvm steady", js2]].filter(([, r]) => r && !r.error && !r.ok).map(([b]) => b);
   if (failed.length) problems.push(`${w.name} (size ${w.size}): check failed on ${failed.join(", ")}`);
   const jvmFields = !opts.jvm ? {} : {
-    ecoJvm: jv.medianMs ?? null,
+    ecoJvm: jv?.medianMs ?? null,
     ecoJvmSteady: js2?.medianMs ?? null,
-    ecoJvmPeakMiB: mib(jv.peakKiB),
+    ecoJvmPeakMiB: mib(jv?.peakKiB),
     ecoJvmSteadyPeakMiB: mib(js2?.peakKiB),
     ecoNativeFastestMs: n.fastestMs,
-    ecoJvmFastestMs: jv.fastestMs ?? null,
+    ecoJvmFastestMs: jv?.fastestMs ?? null,
     ecoJvmSteadyFastestMs: js2?.fastestMs ?? null,
     ecoNativeWallMs: n.wallMs,
-    ecoJvmWallMs: jv.wallMs ?? null,
+    ecoJvmWallMs: jv?.wallMs ?? null,
     ecoJvmSteadyWallMs: js2?.wallMs ?? null,
-    ecoJvmError: jv.error ?? js2?.error ?? null,
+    ecoJvmError: jv?.error ?? js2?.error ?? null,
+    ecoNativeMinMs: n.minMedianMs,
+    ecoJvmMinMs: jv?.minMedianMs ?? null,
+    ecoJvmSteadyMinMs: js2?.minMedianMs ?? null,
+    ecoNativeProcesses: n.processes,
+    ecoJvmProcesses: jv?.processes ?? null,
+    ecoJvmSteadyProcesses: js2?.processes ?? null,
+    startedAt,
+    loadAtStart,
+    loadAtEnd: os.loadavg()[0],
   };
   rows.push({
     name: w.name,
@@ -328,7 +386,7 @@ const fmt = (x) => (x == null ? "-" : x.toFixed(x < 10 ? 2 : 1)).padStart(11);
 const fmtMiB = (x) => (x == null ? "-" : x.toFixed(0)).padStart(10);
 const ratio = (r) => (r.elm == null || r.ecoNative === 0 ? "-" : `${(r.elm / r.ecoNative).toFixed(1)}x`).padStart(15);
 const memory = gnuTime ? "; peak RSS in MiB per process (start-up, warm-up and timed runs)" : "";
-console.log(`\nwarmup ${opts.warmup}, runs ${opts.runs}, one process per workload and backend; median ms, lower is better${memory}\n`);
+console.log(`\nwarmup ${opts.warmup}, runs ${opts.runs}, ${opts.processes > 1 ? `${opts.processes} processes per workload and backend (eco native, eco-jvm), median of their medians; elm and eco-js one` : "one process per workload and backend"}; median ms, lower is better${memory}\n`);
 const memHead = gnuTime ? "elm MiB".padStart(10) + "native MiB".padStart(11) : "";
 console.log("workload".padEnd(18) + "size".padStart(9) + "check".padStart(7) + "elm".padStart(11) + "eco-js".padStart(11) + "eco-native".padStart(11) + "native vs elm".padStart(15) + memHead);
 console.log("-".repeat(82 + (gnuTime ? 21 : 0)));
@@ -347,9 +405,30 @@ if (opts.jvm) {
     const mem = gnuTime ? fmtMiB(r.ecoNativePeakMiB).padStart(11) + fmtMiB(r.ecoJvmSteadyPeakMiB ?? r.ecoJvmPeakMiB) : "";
     console.log(r.name.padEnd(26) + fmt(r.ecoNative) + fmt(r.ecoJvm) + fmt(r.ecoJvmSteady) + q.padStart(11) + mem);
   }
+  // The spread: across processes (min / median / max of the process medians) and, where the
+  // program printed its per-run samples, across the timed runs of each steady process.
+  const spreadOf = (procs) => (procs ?? []).filter((p) => !p.error);
+  const showSpread = opts.processes > 1 || rows.some((r) => spreadOf(r.ecoJvmSteadyProcesses).some((p) => p.timesMs));
+  if (showSpread) {
+    const which = opts.jvmSteady ? "jvm steady" : "eco-jvm";
+    console.log(`\nspread over ${opts.processes} process${opts.processes > 1 ? "es" : ""} per workload and backend: min / median / max of the process medians, ms; ${which} runs: fastest-slowest timed run of each process (or its fastest run and median)\n`);
+    console.log("workload".padEnd(26) + "native min".padStart(11) + "med".padStart(8) + "max".padStart(8) + "jvm min".padStart(10) + "med".padStart(8) + "max".padStart(8) + `  ${which} runs`);
+    console.log("-".repeat(100));
+    const f = (x) => (x == null ? "-" : x.toFixed(x < 10 ? 2 : 1));
+    for (const r of rows) {
+      const procs = spreadOf(opts.jvmSteady ? r.ecoJvmSteadyProcesses : r.ecoJvmProcesses);
+      const meds = procs.map((p) => p.medianMs);
+      const runs = procs.map((p) => (p.timesMs?.length ? `${f(Math.min(...p.timesMs))}-${f(Math.max(...p.timesMs))}` : `${f(p.fastestMs)}/${f(p.medianMs)}`)).join("  ");
+      const nm = spreadOf(r.ecoNativeProcesses).map((p) => p.medianMs);
+      const mm = (xs) => (xs.length ? [Math.min(...xs), median(xs), Math.max(...xs)] : [null, null, null]);
+      const [a, b, c] = mm(nm), [d, e, g] = mm(meds);
+      console.log(r.name.padEnd(26) + f(a).padStart(11) + f(b).padStart(8) + f(c).padStart(8) + f(d).padStart(10) + f(e).padStart(8) + f(g).padStart(8) + "  " + runs);
+    }
+  }
 }
-const jvmInfo = opts.jvm ? { java: JAVA, javaOpts: [...jvmBase, ...opts.javaOpts], jvmSteady: opts.jvmSteady } : {};
-fs.writeFileSync(path.join(build, "results.json"), JSON.stringify({ warmup: opts.warmup, runs: opts.runs, sizes: nativeOnly ? "native" : "javascript", ...jvmInfo, workloads: rows }, null, 2) + "\n");
+const jvmInfo = opts.jvm ? { java: JAVA, javaOpts: [...jvmBase, ...opts.javaOpts], jvmSteady: opts.jvmSteady, steadyOnly: opts.steadyOnly } : {};
+const processInfo = opts.processes > 1 ? { processes: opts.processes } : {};
+fs.writeFileSync(path.join(build, "results.json"), JSON.stringify({ warmup: opts.warmup, runs: opts.runs, sizes: nativeOnly ? "native" : "javascript", ...processInfo, ...jvmInfo, workloads: rows }, null, 2) + "\n");
 console.log(`\nwrote ${path.relative(process.cwd(), path.join(build, "results.json")) || "build/results.json"}`);
 
 if (problems.length) {

@@ -48,6 +48,10 @@ struct ConvertOptions {
     // H6: every non-empty String literal is a static field of its class holding an EStr, set once in
     // the class initialiser (EStrs.lit). The literal initialiser code (bytes) above which it moves into $lits<j> helpers of at most this.
     size_t literal_split_bytes = 60000;
+    // The template-outlining budget in bytecode bytes (JVM_CGEN_014; 0: off): a function whose method would
+    // be over it with its list templates expanded inline gets them as private static helper methods of its
+    // class, called from it. The default is HotSpot's HugeMethodLimit.
+    unsigned arm_budget = 8000;
 };
 
 /**

@@ -6,7 +6,7 @@ workloads) — on eco's native backend and on eco's JVM backend, each workload i
 per backend, both doing the same work at the same size. Raw data:
 `design_docs/jvm-backend/benchmarks-native-vs-jvm/`.
 
-This document holds two result sets. The **final tree** section just below is the re-run on the final phase-5 tree. The rest of the document, sections (a)-(d), is the **earlier run**, before the string-search, hash and typed-equality fixes; its method applies to both.
+This document holds three result sets. The **Phase 6** section just below is the re-run on the final phase-6 tree (2026-12-15); the **final tree** section after it is the re-run on the final phase-5 tree. The rest of the document, sections (a)-(d), is the **earlier run**, before the string-search, hash and typed-equality fixes; its method applies to both.
 
 **Headline (earlier run, before string-search/hash/typed-eq fixes).** At the native sizes the JVM backend's geometric-mean time is **1.10x native**
 after a long warm-up (steady) and **1.20x** with the suite's default warm-up (3). 163 of the 226
@@ -17,6 +17,220 @@ List span kernels. The JVM uses about **3.4x the memory** (geomean peak RSS 985 
 MiB) under G1's default heap sizing, and pays about **150 ms of start-up** per process (native:
 about 10 ms). Every workload built, ran and passed its self-check on both backends; none crashed
 or timed out.
+
+## Phase 6 (2026-12-15, after bytes fusion, string search, forward lists and chunked lists)
+
+The same suite, sizes and harness, re-run on the final phase-6 tree by the plan-05 close-out agent
+(`plans/jvm-phase6-05-gates-and-close-out.md`), with the K8 protocol. Raw data, scripts and the full
+per-workload table: `benchmarks-native-vs-jvm/phase6-final/` (`results.json` the whole suite,
+`results-rows-n3.json` / `results-rows-n5.json` this phase's rows, `ab-*.json` and `bisect-*.json` the A/B
+checks, `tables.md`, `README.md`).
+
+- **Tools.** `eco-jvmc` `6f6af57099192fedd8bf88bcd8189f0b`, runtime jar `483e3e29a7e9d26bbceb3b292d22aa6a`,
+  Stage 1 `guida.js` `18bf29bce4d5a8f9d0ca9ee7439bbf41` (profile with `bytesFusion.enabled`), `build/bench.jar`
+  `87c0ea0577b614aa47b9bc231fdc20cf` (built from today's `src/`, which now prints `samplesMs`). Native program:
+  the phase-5 one, `c4300dc6…` (native unchanged); native medians moved by a geomean factor of 1.002.
+- **Runs**, all under `flock /tmp/jvm2/heavy.lock`, each started at 1-minute load below 1.5, foreign load
+  (CPU outside the run's process tree, sampled every 10 s) at most 0.15 / 0.43 / 0.15 cores:
+  1. the whole suite, **one process** per workload and mode (native 3/11, JVM default 3/11, JVM steady
+     20:15), 01:13-01:50 UTC, compared with the phase-5 final tree (`final-tree/results-native-sizes.json`,
+     also one process);
+  2. this phase's 42 rows, **N = 3** processes, steady only, 01:50-01:59, compared with `phase6-baseline/`
+     (the same protocol on the phase-5 tools);
+  3. the rows whose N = 3 process medians spread by more than 10%, plus `list-short` and `cb-list-accessor`,
+     **N = 5**, 02:08-02:10;
+  4. A/B checks of every slower row: the phase-5 `bench.jar` (`4c8ab1bb…`, from `phase6-baseline`) against
+     this one, alternating, three processes each; and a bisection over the `bench.jar`s the phase-6 agents
+     built after each stage (one process each).
+
+**Headline.** The JVM's geometric mean is **0.89x native steady** (phase 5 final: 1.02) and **0.96x with the
+default warm-up** (1.08); over the 226 workloads with a native median of at least 10 ms, 0.88x (1.00). Lists
+went from 2.14x to 1.18x, string search from 1.99x to 0.87x and bytes from 1.14x to 0.65x; peak RSS fell
+(geomean 1,014 → 896 MiB). Every workload passed its self-check on both backends. **Not every workload is
+faster: `sexpr` (6.3x slower than phase 5), `levenshtein` (2.1x) and `fannkuch-redux` (1.66x) regressed for
+reasons found below, and `word-freq` by 17%.**
+
+### Per-category geometric means (JVM / native, native sizes)
+
+| category | n | steady: phase 5 final | **phase 6** | default: phase 5 final | **phase 6** | JVM MiB steady: phase 5 | **phase 6** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| numeric & bitwise | 14 | 1.33 | **1.28** | 1.39 | **1.36** | 578 | **547** |
+| classic programs | 14 | 1.00 | **1.06** | 1.02 | **1.06** | 870 | **834** |
+| lists | 15 | 2.14 | **1.18** | 2.17 | **1.30** | 848 | **536** |
+| dicts & sets (elm/core) | 13 | 0.95 | **0.94** | 1.00 | **0.99** | 1584 | **1290** |
+| strings | 20 | 0.69 | **0.69** | 0.75 | **0.74** | 593 | **586** |
+| string-search forms | 13 | 1.99 | **0.87** | 2.03 | **0.90** | 271 | **297** |
+| bytes | 11 | 1.14 | **0.65** | 1.40 | **0.79** | 3045 | **2449** |
+| json | 22 | 0.74 | **0.71** | 0.79 | **0.76** | 1765 | **1654** |
+| parsers | 5 | 0.52 | **0.72** | 0.60 | **0.76** | 1677 | **1277** |
+| arrays | 16 | 1.76 | **1.70** | 1.92 | **1.84** | 508 | **506** |
+| flatarray (eco/system) | 14 | 0.80 | **0.77** | 0.87 | **0.85** | 438 | **435** |
+| ctor-* | 6 | 0.81 | **0.80** | 0.88 | **1.10** | 903 | **1026** |
+| callbacks & kernel calls | 27 | 0.79 | **0.70** | 0.84 | **0.73** | 1089 | **960** |
+| seqdict / seqset / kv (eco/system) | 32 | 0.90 | **0.88** | 0.95 | **0.95** | 2587 | **1926** |
+| hashing / hash-consing (eco/system) | 7 | 1.15 | **1.06** | 1.14 | **1.06** | 958 | **834** |
+| **all** | 229 | 1.02 | **0.89** | 1.08 | **0.96** | 1014 | **896** |
+| native >= 10 ms | 226 | 1.00 | **0.88** | 1.07 | **0.94** | 1049 | **925** |
+
+Of the 226 workloads with a native median of at least 10 ms: 94 faster on the JVM (< 0.8), 85 at parity (0.8-1.25), 32 1.25-2x slower, 11 2-5x slower and 4 5x or more slower.
+
+### 10 best (steady, phase 6)
+
+| ratio | workload | native → JVM ms | phase 5 final ratio |
+|---:|---|---|---:|
+| 0.12 | list-fold | 144 → 17 | 0.16 |
+| 0.14 | cb-string-map-kernel | 97 → 14 | 0.16 |
+| 0.16 | cb-bytes-map-lambda | 90 → 14 | 0.16 |
+| 0.22 | list-map | 63 → 14 | 0.70 |
+| 0.26 | float-sum | 57 → 15 | 0.53 |
+| 0.30 | string-slice-large | 30 → 9 | 0.33 |
+| 0.33 | fasta | 274 → 90 | 0.33 |
+| 0.33 | list-filter | 24 → 8 | 1.08 |
+| 0.34 | adler32 | 123 → 42 | 0.40 |
+| 0.35 | jr-rows-decode-value | 124 → 44 | 0.40 |
+
+### 10 worst (steady, phase 6)
+
+| ratio | workload | native → JVM ms | phase 5 final ratio |
+|---:|---|---|---:|
+| 9.30 | floyd-warshall | 184 → 1711 | 9.46 |
+| 8.84 | array-get-seq-1m | 157 → 1388 | 9.10 |
+| 5.46 | array-get-1k | 89 → 486 | 5.43 |
+| 5.22 | array-get-32 | 101 → 527 | 5.28 |
+| 4.99 | matmul | 149 → 744 | 4.92 |
+| 4.32 | array-get-1m-float | 76 → 328 | 3.98 |
+| 4.08 | array-get-1m | 77 → 314 | 4.19 |
+| 3.79 | array-bsearch-1m | 886 → 3355 | 3.93 |
+| 3.41 | sexpr | 141 → 481 | 0.55 |
+| 2.89 | ja-decode-handwritten | 177 → 512 | 3.20 |
+
+
+### This phase's rows (N = 3 processes; rows marked N=5 from the five-process run)
+
+Steady; ms; min and median of the process medians; native from `phase6-baseline`.
+
+| row | native med (baseline) | JVM baseline min / med | **JVM phase 6 min / med** | process medians | med after/before | **ratio to native** | baseline ratio | peak MiB before → after |
+|---|---:|---:|---:|---|---:|---:|---:|---|
+| bytes-frame | 107 | 1670 / 1698 | **138 / 141** | 138 / 141 / 141 | 0.08 | **1.32x** | 15.87x | 943 → 930 |
+| bytes-frame-prefixed | 138 | 1740 / 1743 | **183 / 184** | 184 / 186 / 183 | 0.11 | **1.33x** | 12.63x | 932 → 933 |
+| string-search-contains-flat | 76 | 180 / 185 | **44 / 44** | 45 / 44 / 44 | 0.24 | **0.58x** | 2.43x | 96 → 149 |
+| string-search-contains-utf8 | 76 | 290 / 310 | **73 / 75** | 75 / 75 / 73 | 0.24 | **0.99x** | 4.08x | 92 → 92 |
+| string-search-contains-rope | 125 | 266 / 270 | **65 / 65** | 68 / 65 / 65 | 0.24 | **0.52x** | 2.16x | 89 → 90 |
+| string-search-indexes-flat | 100 | 170 / 184 | **59 / 60** | 60 / 59 / 60 | 0.33 | **0.60x** | 1.84x | 155 → 214 |
+| string-search-indexes-utf8 | 108 | 274 / 285 | **100 / 100** | 100 / 100 / 101 | 0.35 | **0.93x** | 2.64x | 94 → 164 |
+| string-search-indexes-rope | 59 | 149 / 150 | **53 / 55** | 56 / 53 / 55 | 0.37 | **0.93x** | 2.54x | 95 → 161 |
+| string-search-split-flat | 68 | 125 / 127 | **52 / 52** | 52 / 52 / 53 | 0.41 | **0.76x** | 1.87x | 194 → 503 |
+| string-search-split-utf8 | 133 | 323 / 326 | **150 / 150** | 150 / 152 / 150 | 0.46 | **1.13x** | 2.45x | 366 → 973 |
+| string-search-split-rope | 81 | 204 / 205 | **90 / 91** | 91 / 90 / 93 | 0.44 | **1.12x** | 2.53x | 361 → 377 |
+| string-search-affix-flat | 122 | 120 / 121 | **123 / 127** | 128 / 127 / 123 | 1.05 | **1.04x** | 0.99x | 1249 → 807 |
+| string-search-affix-utf8 | 104 | 181 / 182 | **188 / 191** | 196 / 191 / 188 | 1.05 | **1.84x** | 1.75x | 2701 → 724 |
+| string-search-affix-rope | 147 | 53 / 54 | **57 / 57** | 57 / 57 / 58 | 1.06 | **0.39x** | 0.37x | 963 → 934 |
+| string-search-rope-tiny-leaves | 51 | 199 / 205 | **85 / 85** | 85 / 86 / 85 | 0.41 | **1.67x** | 4.02x | 370 → 948 |
+| string-html-scan | 86 | 95 / 108 | **80 / 80** | 81 / 80 / 80 | 0.74 | **0.93x** | 1.26x | 949 → 942 |
+| list-take-drop (N=5) | 12 | 101 / 101 | **33 / 34** | 47 / 33 / 46 / 34 / 33 | 0.34 | **2.83x** | 8.42x | 931 → 928 |
+| list-append (N=5) | 17 | 92 / 94 | **31 / 31** | 31 / 31 / 38 / 31 / 31 | 0.33 | **1.82x** | 5.53x | 934 → 929 |
+| list-length | 0 | 91 / 91 | **46 / 46** | 46 / 46 / 46 | 0.51 | **-** | - | 70 → 71 |
+| list-reverse (N=5) | 25 | 72 / 72 | **39 / 39** | 39 / 41 / 39 / 39 / 39 | 0.54 | **1.56x** | 2.88x | 2686 → 2685 |
+| list-foldr | 63 | 105 / 105 | **101 / 105** | 101 / 105 / 109 | 1.00 | **1.67x** | 1.67x | 927 → 929 |
+| list-indexed-map (N=5) | 21 | 36 / 36 | **22 / 24** | 26 / 26 / 22 / 22 / 24 | 0.67 | **1.14x** | 1.71x | 2685 → 1012 |
+| list-map-cons (N=5) | 40 | 73 / 78 | **42 / 53** | 66 / 44 / 53 / 42 / 54 | 0.68 | **1.32x** | 1.95x | 2686 → 2677 |
+| list-filter-map (N=5) | 40 | 35 / 37 | **30 / 30** | 30 / 30 / 31 / 31 / 30 | 0.81 | **0.75x** | 0.93x | 2684 → 928 |
+| list-map (N=5) | 57 | 29 / 29 | **13 / 16** | 13 / 16 / 25 / 14 / 22 | 0.55 | **0.28x** | 0.51x | 2332 → 2182 |
+| list-walk-map | 73 | 138 / 144 | **102 / 102** | 104 / 102 / 102 | 0.71 | **1.40x** | 1.97x | 66 → 64 |
+| list-walk-take | 93 | 135 / 135 | **109 / 112** | 112 / 109 / 115 | 0.83 | **1.20x** | 1.45x | 66 → 64 |
+| cb-list-accessor (N=5) | 83 | 133 / 134 | **89 / 89** | 89 / 89 / 90 / 89 / 91 | 0.66 | **1.07x** | 1.61x | 2692 → 2688 |
+| cb-list-map2-kernel | 69 | 102 / 102 | **75 / 77** | 77 / 75 / 78 | 0.75 | **1.12x** | 1.48x | 2696 → 1217 |
+| cb-list-any-kernel (N=5) | 21 | 53 / 64 | **26 / 28** | 28 / 35 / 26 / 35 / 26 | 0.44 | **1.33x** | 3.05x | 89 → 87 |
+| dc-list-mapn | 61 | 43 / 47 | **38 / 38** | 39 / 38 / 38 | 0.81 | **0.62x** | 0.77x | 3623 → 2093 |
+| hot-lambda | 123 | 151 / 154 | **91 / 91** | 91 / 91 / 98 | 0.59 | **0.74x** | 1.25x | 2683 → 2681 |
+| list-short (N=5) | 51 | 46 / 46 | **29 / 30** | 30 / 29 / 30 / 30 / 31 | 0.65 | **0.59x** | 0.90x | 2683 → 927 |
+| nqueens | 395 | 175 / 178 | **154 / 155** | 154 / 155 / 160 | 0.87 | **0.39x** | 0.45x | 925 → 927 |
+| sudoku | 116 | 149 / 150 | **147 / 149** | 147 / 149 / 154 | 0.99 | **1.28x** | 1.29x | 944 → 945 |
+| sort | 121 | 142 / 143 | **128 / 133** | 128 / 134 / 133 | 0.93 | **1.10x** | 1.18x | 2174 → 613 |
+| base64 | 128 | 110 / 113 | **108 / 113** | 115 / 113 / 108 | 1.00 | **0.88x** | 0.88x | 5435 → 4724 |
+| utf8-bytes (N=5) | 84 | 67 / 68 | **56 / 58** | 62 / 56 / 58 / 65 / 58 | 0.85 | **0.69x** | 0.81x | 3892 → 2993 |
+| adler32 | 124 | 51 / 51 | **42 / 42** | 42 / 45 / 42 | 0.82 | **0.34x** | 0.41x | 4357 → 4474 |
+| bytes-dynamic (N=5) | 92 | 58 / 58 | **32 / 34** | 33 / 39 / 32 / 34 / 50 | 0.59 | **0.37x** | 0.63x | 5336 → 3574 |
+| bytes-static | 63 | 51 / 72 | **42 / 43** | 44 / 42 / 43 | 0.60 | **0.68x** | 1.14x | 4337 → 3430 |
+
+
+### Rows slower than before, with A/B checks
+
+Steady (JVM steady median; A/B = three alternating processes, phase-5 jar against this one):
+
+| workload | single run before → after | A/B medians (p5 / phase 6) | verdict | stage (bisection) | cause |
+|---|---|---|---|---|---|
+| sexpr | 79 → 481 | 74 / 464 (6.3x) | **real** | plan 04 S1-S3 install (s1 jar 70 → s3 jar 466) | `SExpr_eval` grew from 7,167 to 15,818 bytecode bytes with the S3 chunk arms of the list templates inlined into it, over HotSpot's 8,000-byte huge-method limit: it is never JIT-compiled (0 compile events; 84% of samples are its own interpreted frames). No other method of the benchmark crossed the limit |
+| levenshtein | 38 → 78 | 39 / 82 (2.1x) | **real** | plan 04 S4 (s3 38 → s4 79) | `List.drop` on producer chunks makes a view (`ListOps.drop` → `ChunkC.viewAt`), and the hand-written recursion over the result steps with `tail()`, one view per element: 1.65 views per chunk element (`-Deco.lists.viewCount`) |
+| fannkuch-redux | 163 → 275 | 163 / 271 (1.66x) | **real** | plan 04 S4 (s3 99 → s4 266; plan 03 had made it 97) | `List.reverse (List.take k p) ++ List.drop k p` on 9-element lists: 3.8 M chunks of about 6 elements built by `ChunkBuilder` (producers chunk from 4 elements), then `drop`/`viewAt` views and pattern matching |
+| word-freq | 90 → 122 | 94 / 110 (1.17x) | **real** | not bisected | not profiled; 0 views per chunk element |
+| string-concat | 37 → 47 | 45 / 47 | noise | | |
+| string-join | 43 → 54 | 54 / 51 | noise (faster) | | |
+| hashcons-plain | 113 → 130 | 121 / 130 (1.07x) | within spread (p5 114-133) | | |
+| binary-format | 74 → 84 | 77 / 80 (1.04x) | within 5% | | |
+
+Default warm-up (3/11; same A/B with `--warmup 3 --runs 11`), rows more than 10% slower in the single run:
+
+| workload | single run before → after | A/B medians | verdict |
+|---|---|---|---|
+| ctor-tokens | 40 → 197 | 41 / 181 (4.4x) | **real at warm-up 3, steady unchanged (31 → 30)**: a JIT-timing outcome; the stage jars give 42, 39, 40, 196, 109, 39, 35, 198, 185 in order, so no one stage causes it |
+| dict-algebra | 124 → 151 | 132 / 157 (1.19x) | real at warm-up 3 (steady 133 → 121, faster) |
+| dc-sortby-int | 109 → 124 | 104 / 121 (1.16x) | real at warm-up 3 (steady 115 → 106) |
+| seqdict-tuple | 134 → 153 | 128 / 145 (1.13x) | real at warm-up 3 (steady equal) |
+| kv-tuple | 112 → 124 | 113 / 125 (1.11x) | real at warm-up 3 (steady 111 → 108) |
+| dc-sortby-float | 96 → 122 | 102 / 112 (1.10x) | borderline, warm-up only |
+| seqdict-custom | 118 → 142 | 121 / 128 (1.06x) | within spread |
+| binary-format | 74 → 99 | 77 / 83 (1.08x) | within spread |
+| flatarray-foldl-boxed-acc | 43 → 68 | 65 / 62 | noise (bimodal in both) |
+| json-parser | 107 → 118 | 109 / 109 | noise |
+
+The warm-up-only costs are plausibly the larger generated code (chunk arms in templates, cursor walks) taking
+longer to reach C2; they were not profiled. Of this phase's 42 rows none is more than 10% slower than
+`phase6-baseline` (the worst, `string-search-affix-rope`, 1.06x median, 1.08x min).
+
+### Peak RSS of the string-search and list rows
+
+Above: the "peak MiB" column (largest steady process). The string-search rows that search the same long
+haystack repeatedly grew, as plan 02 measured (`contains-flat` 96 → 149, `indexes-*` 94-155 → 161-214,
+`split-flat` / `-utf8` 194 / 366 → 503 / 973, `rope-tiny-leaves` 370 → 948 MiB), while the affix rows fell
+(1,249 / 2,701 → 807 / 724). The live heap is not larger: G1 grows the heap because the same allocation now
+happens in a third to a quarter of the time (plan 02, As built; accepted as G1 heap sizing). The list rows are
+unchanged or lower (`list-indexed-map`, `list-filter-map`, `list-short` 2.7 GB → 0.9-1.0 GB).
+
+### P6-06 regression fixes (2026-12-15)
+
+The `phase6-final` results above are kept; the regression fixes of P6-06 (plan 04 As built, phase6-report.md §9) were
+measured against them with the same harness. Raw data: `benchmarks-native-vs-jvm/phase6-p606/` (`results.json` the
+whole suite, N = 1; `results-rows-n5.json` / `results-rows-n5-A.json` the rows, N = 5, new and phase-6 tools; `ab-*.json`
+the A/B checks; `selfcompile.tsv`). Tools: eco-jvmc `10ab650e…` (output identical to the gated private build
+`4abdff74…`), runtime jar `9717ae0d…`, `build/bench.jar` built with them; native program unchanged. Every run under the
+heavy lock, started at 1-minute load below 1.5, foreign load at most 0.17 cores.
+
+| row (JVM steady, N=5, ms min/median) | phase-6 tools | P6-06 | native |
+|---|---:|---:|---:|
+| sexpr | 465/472 | **69/69** | 142 |
+| unicode-string | 47/53 | **41/42** | 55 |
+| levenshtein | 79/82 | **46/47** | 172 |
+| fannkuch-redux | 271/273 | **104/106** | 155 |
+| word-freq | 110/112 | 110/111 | 121 |
+| list-take-drop | 33/33 | 33/34 | 12 |
+| list-append | 30/31 | 30/31 | 17 |
+| list-reverse | 39/40 | 41/42 | 26 |
+| list-foldr | 101/101 | 102/102 | 63 |
+| list-length | 46/46 | 46/46 | 0 |
+| list-map-cons | 44/48 | 44/44 | 40 |
+| list-indexed-map | 23/25 | 22/22 | 21 |
+| cb-list-accessor | 90/91 | 89/91 | 83 |
+| list-short | 29/30 | 30/30 | 52 |
+| nqueens | 150/151 | 150/152 | 392 |
+| list-map | 14/20 | 14/14 | 56 |
+| sort | 131/136 | 130/134 | 120 |
+
+Whole suite against `phase6-final`: geomean JVM/native 0.88 → 0.86 steady and 0.95 → 0.92 at the default warm-up
+(227 workloads with a native time). The 29 rows more than 10% slower in the single run (12 steady, 17 default
+warm-up) were A/B-checked with 3 alternating processes, and the 6 still apart with 5: none is slower beyond its
+spread (dc-array-map-int, dc-list-mapn-float, lexer and cb-array-filter-kernel are bimodal in both trees).
+list-reverse's median moved 40 → 42 with overlapping spreads (39-45 against 41-50).
 
 ## Final tree (re-run 2026-12-13, after the string-search, hash and typed-equality fixes)
 

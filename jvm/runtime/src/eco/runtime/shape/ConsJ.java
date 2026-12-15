@@ -4,7 +4,7 @@ package eco.runtime.shape;
 import eco.runtime.Cons;
 
 /** A list cell whose head is an Int: fixed family member J. */
-public final class ConsJ extends Cons {
+public class ConsJ extends Cons {
     /** The head, an Int. */
     public final long head;
 

@@ -20,8 +20,13 @@
 #include "EcoDialect.h"
 #include "EcoOps.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+
+#include <cstdlib>
+#include <iterator>
+#include <optional>
 
 namespace eco::jvm {
 
@@ -364,9 +369,11 @@ bool FunctionConverter::emitProjection(mlir::Operation *op) {
         cb.getField(cls, "head", shapes::descOf(by_result));
         toResult(by_result);
     } else {
+        // Cons.tail(), never the field: in a chunk view whose run continues (plan 04, K7) the field
+        // is null and tail() computes the next view (JVM_REP_004).
         push(op->getOperand(0));
         cb.checkcast(rt::Cons);
-        cb.getField(rt::Cons, "tail", rt::ObjDesc);
+        cb.invokeVirtual(rt::Cons, "tail", "()Ljava/lang/Object;");
     }
     return true;
 }
@@ -517,6 +524,11 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
     }
 
     // ----- Projection -----
+    // A list_tail nobody reads (the front end projects both fields of `x :: _`, as in List.head) is
+    // not emitted: on a chunk view whose run continues, Cons.tail() would make a view (plan 04 S5).
+    if (n == "eco.project.list_tail" && result().use_empty()) {
+        return true;
+    }
     if (isProjection(op)) {
         if (!emitProjection(op)) {
             return false;
@@ -525,10 +537,11 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "eco.span.length") {
-        // Only the string family is compiler output under the JVM profile: a String's length in
-        // UTF-16 units (Empty is 0).
+        // The string family here: a String's length in UTF-16 units (Empty is 0). The bytes family is
+        // EcoToJvmSpan.cpp's; no other family is compiler output under the JVM profile.
         if (llvm::cast<::eco::SpanLengthOp>(op).getFamily() != ::eco::SpanFamily::String) {
-            return fail(op, "eco.span.length of a family other than string is not supported on the JVM");
+            return fail(op, "eco.span.length of a family other than string and bytes is not supported on the JVM "
+                            "(JVM profile: spanIntrinsics=false)");
         }
         push(op->getOperand(0));
         callRt("stringLength", "(Ljava/lang/Object;)J");
@@ -536,6 +549,10 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "eco.get_tag") {
+        if (elided_tags.contains(op)) {
+            // Every use is a tag test lowerTagTest emits without the tag (JVM_CGEN_011).
+            return true;
+        }
         push(op->getOperand(0));
         callRt("getTag", "(Ljava/lang/Object;)I");
         pop(result());
@@ -677,6 +694,162 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
         return fail(op, "eco.type_table inside a function");
     }
     handled = false;
+    return true;
+}
+
+// ========== List tag peepholes (JVM phase 6 K2, JVM_CGEN_011) ==========
+//
+// `eco.get_tag x` goes through Rt.getTag, a chain of up to six instanceof tests, because a
+// `!eco.value` may be any heap form. Two of its uses need no tag:
+//
+//   * `tag == 0xFFFD` (or `!=`), the compiler's test for the empty list, Nothing, (), ...: Rt.getTag
+//     reports 0xFFFD (Structural.CONSTANT_TAG) for Empty.INSTANCE and otherwise only for a Custom or
+//     NullCons whose tag is 0xFFFD, and none has it: the compiler gives declared constructors their
+//     declaration index, capped below CTOR_RESERVED_MIN 0xFFF0 (HeapLimits.maxCtorIndex), nullary ones
+//     at most 1023, and reserved tags 0xFFFF (Dict) and 0xFFFB (SeqDict) only (CtorTag.elm); the JVM
+//     kernels use 0xFFF0-0xFFF9 (elm/json), 0xFFFA (Dynamic) and 0xFFFB, never 0xFFFD (Heap.hpp
+//     CONSTANT_TAG reserves it). A Boolean reports 0 or 1, a Cons 1. So it is `x == Empty.INSTANCE`.
+//   * `tag == 1` (or `!=`) where x is proven a list: a list is a Cons (tag 1, Rt.getTag's last
+//     instanceof: Cons is neither a Custom nor a NullCons nor a Boolean) or Empty (0xFFFD), so it is
+//     `x instanceof Cons`, which also holds for every Cons subclass (plan 04's chunk views are Cons).
+//     The proof is local, since eco.get_tag carries no type: x is the result of eco.project.list_tail,
+//     or some use of x is eco.project.list_head / list_tail (a value of List type; projections are
+//     only emitted on one). Without a proof the compare keeps Rt.getTag.
+//
+// A get_tag is elided only when every use is such a compare; otherwise it and all its compares stay
+// as they were.
+
+namespace {
+
+// The i32 constant an operand is, if it is one.
+std::optional<int64_t> constI32(mlir::Value v) {
+    mlir::Operation *d = v.getDefiningOp();
+    if (!d || d->getName().getStringRef() != "arith.constant" || !v.getType().isInteger(32)) {
+        return std::nullopt;
+    }
+    auto ia = llvm::dyn_cast_or_null<mlir::IntegerAttr>(d->getAttr("value"));
+    if (!ia) {
+        return std::nullopt;
+    }
+    return ia.getValue().getSExtValue();
+}
+
+constexpr int64_t EmptyTag = 0xFFFD; // Structural.CONSTANT_TAG, Heap.hpp CONSTANT_TAG
+constexpr int64_t ConsTag = 1;       // Rt.getTag of a Cons
+
+// Whether `x` is proven a list (see above).
+bool provenList(mlir::Value x) {
+    if (mlir::Operation *d = x.getDefiningOp(); d && d->getName().getStringRef() == "eco.project.list_tail") {
+        return true;
+    }
+    for (mlir::Operation *u : x.getUsers()) {
+        llvm::StringRef un = u->getName().getStringRef();
+        if (un == "eco.project.list_head" || un == "eco.project.list_tail") {
+            return true;
+        }
+    }
+    return false;
+}
+
+// For an `arith.cmpi eq|ne` with get_tag result `tag` as one operand: the tested constant, or nullopt.
+std::optional<int64_t> testedConstant(mlir::Operation *cmp, mlir::Value tag) {
+    if (cmp->getName().getStringRef() != "arith.cmpi" || cmp->getNumOperands() != 2) {
+        return std::nullopt;
+    }
+    auto pred = cmp->getAttrOfType<mlir::IntegerAttr>("predicate");
+    if (!pred || (pred.getInt() != static_cast<int64_t>(mlir::arith::CmpIPredicate::eq) &&
+                  pred.getInt() != static_cast<int64_t>(mlir::arith::CmpIPredicate::ne))) {
+        return std::nullopt;
+    }
+    mlir::Value a = cmp->getOperand(0), b = cmp->getOperand(1);
+    if (a == tag && b != tag) {
+        return constI32(b);
+    }
+    if (b == tag && a != tag) {
+        return constI32(a);
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+void FunctionConverter::analyseTagTests() {
+    elided_tags.clear();
+    if (std::getenv("ECO_JVM_TAG_PEEPHOLE") && std::string(std::getenv("ECO_JVM_TAG_PEEPHOLE")) == "0") {
+        return;
+    }
+    fn.op->walk([&](mlir::Operation *op) {
+        if (op->getName().getStringRef() != "eco.get_tag" || op->getNumOperands() != 1 || op->getNumResults() != 1) {
+            return;
+        }
+        mlir::Value tag = op->getResult(0);
+        if (tag.use_empty()) {
+            return;
+        }
+        bool list = false, list_known = false;
+        for (mlir::Operation *u : tag.getUsers()) {
+            std::optional<int64_t> c = testedConstant(u, tag);
+            if (!c) {
+                return;
+            }
+            if (*c == EmptyTag) {
+                continue;
+            }
+            if (*c != ConsTag) {
+                return;
+            }
+            if (!list_known) {
+                list = provenList(op->getOperand(0));
+                list_known = true;
+            }
+            if (!list) {
+                return;
+            }
+        }
+        elided_tags.insert(op);
+        // The operand is now read at each compare instead of at the get_tag: a projection marked
+        // jvm.sink for its one use there stays a value of its own unless that is still one use in its
+        // block.
+        mlir::Operation *d = op->getOperand(0).getDefiningOp();
+        if (d && sinkable.contains(d)) {
+            bool one = !tag.getUsers().empty() && std::next(tag.getUsers().begin()) == tag.getUsers().end() &&
+                       (*tag.getUsers().begin())->getBlock() == d->getBlock();
+            if (!one) {
+                sinkable.erase(d);
+            }
+        }
+    });
+}
+
+bool FunctionConverter::lowerTagTest(mlir::Operation *op, bool &handled) {
+    handled = false;
+    if (elided_tags.empty() || op->getName().getStringRef() != "arith.cmpi" || op->getNumOperands() != 2) {
+        return true;
+    }
+    mlir::Value tag;
+    for (mlir::Value v : op->getOperands()) {
+        if (mlir::Operation *d = v.getDefiningOp(); d && elided_tags.contains(d)) {
+            tag = v;
+        }
+    }
+    if (!tag) {
+        return true;
+    }
+    handled = true;
+    std::optional<int64_t> c = testedConstant(op, tag);
+    if (!c) {
+        return fail(op, "internal: an elided eco.get_tag feeds a compare that is not a tag test");
+    }
+    bool eq = op->getAttrOfType<mlir::IntegerAttr>("predicate").getInt() ==
+              static_cast<int64_t>(mlir::arith::CmpIPredicate::eq);
+    push(tag.getDefiningOp()->getOperand(0));
+    if (*c == EmptyTag) {
+        cb.getStatic(rt::Empty, "INSTANCE", "Leco/runtime/Empty;");
+        condToBool(op->getResult(0), [&](Label t) { cb.ifACmp(eq ? Cond::Eq : Cond::Ne, t); });
+    } else {
+        cb.instanceOf(rt::Cons);
+        condToBool(op->getResult(0), [&](Label t) { cb.ifZero(eq ? Cond::Ne : Cond::Eq, t); });
+    }
     return true;
 }
 

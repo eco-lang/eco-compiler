@@ -13,7 +13,7 @@ twin (`wasmgc.rs` `T_BACK`/`T_LIST`, `CONS_CHUNK_CAP = 8192`). In-repo context:
 "borrow-inf perf-tune loop" (lesson: only REMOVE allocation; never add fixed
 overhead to a hot path).)*
 
-**Status: PROPOSED — measurement phase L0 must run before any commitment.**
+**Status: done (see the front matter). This line said PROPOSED when the plan was written; L0 and the later phases ran, and `list.chunks` has defaulted on since Aug 3 2026 (`Config.elm`).**
 
 ---
 
@@ -560,7 +560,7 @@ Phases:
     separate typechecker-simplification workstream — their test modules
     reference nothing this plan touched, and the byte-identical self-host
     fixed point independently pins front-end behavior.
-    **DECISION: list.chunks stays DEFAULT-OFF.** Walls are at parity
+    **DECISION (superseded below by the Aug 3 2026 verdict, which flipped the default on): list.chunks stays DEFAULT-OFF.** Walls are at parity
     (interleaved: flag-on ≈ +1–2%, one extra major), not a win — the
     plan's own flip criterion. Revisit after Tier C fusion (§6 L5), the
     first phase expected to move wall time by deleting whole traversals;

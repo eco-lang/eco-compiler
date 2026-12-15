@@ -479,6 +479,9 @@ public final class Structural {
                 q = p; // shared tail
                 break;
             }
+            if (pc.chunk() != null || qc.chunk() != null) {
+                return listRuns(p, q, w, d, own);
+            }
             int k = pc.headKind();
             if (k != Shapes.KIND_BOXED && (pc.getClass() == qc.getClass() || k == qc.headKind())) {
                 if (k == Shapes.KIND_INT ? pc.headLong() != qc.headLong()
@@ -509,6 +512,59 @@ public final class Structural {
         }
         if (p != q && !notSame(p, q, w == null ? own : w, d)) {
             return false;
+        }
+        return own == null || drain(own);
+    }
+
+    /**
+     * {@link #lists} from the first position where either list is in a chunk run (JVM phase 6 K7,
+     * {@link ListChunk}): the same element-by-element walk on two {@link ListCursor}s, so runs are compared
+     * against runs or cells by index, with no view per element; chunk boundaries are not identity.
+     * {@code own} is {@link #lists}'s own work list so far.
+     */
+    private static boolean listRuns(Object p0, Object q0, Work w, int d, Work own) {
+        ListCursor a = new ListCursor(p0);
+        ListCursor b = new ListCursor(q0);
+        boolean shared = false;
+        while (a.more() && b.more()) {
+            if (a.sameAs(b)) {
+                shared = true; // shared tail
+                break;
+            }
+            int k = a.headKind();
+            if (k != Shapes.KIND_BOXED && k == b.headKind()) {
+                if (k == Shapes.KIND_INT ? a.headLong() != b.headLong()
+                        : k == Shapes.KIND_FLOAT ? !(a.headDouble() == b.headDouble())
+                        : a.headChar() != b.headChar()) {
+                    return false;
+                }
+            } else {
+                Object h = a.head();
+                Object g = b.head();
+                int r = nested(h, g, w == null ? own : w, d);
+                if (r == 0) {
+                    return false;
+                }
+                if (r < 0) {
+                    if (w != null) {
+                        w.push(h, g);
+                    } else {
+                        if (own == null) {
+                            own = new Work();
+                        }
+                        own.push(h, g);
+                    }
+                }
+            }
+            a.advance();
+            b.advance();
+        }
+        if (!shared) {
+            Object p = a.rest();
+            Object q = b.rest();
+            if (p != q && !notSame(p, q, w == null ? own : w, d)) {
+                return false;
+            }
         }
         return own == null || drain(own);
     }
@@ -827,6 +883,9 @@ public final class Structural {
         Object p = x;
         Object q = y;
         while (p instanceof Cons pc && q instanceof Cons qc) {
+            if (pc.chunk() != null || qc.chunk() != null) {
+                return cmpRuns(p, q);
+            }
             int k = pc.headKind();
             int o;
             if (k == Shapes.KIND_BOXED || !(pc.getClass() == qc.getClass() || k == qc.headKind())) {
@@ -848,6 +907,37 @@ public final class Structural {
             return 1;
         }
         if (q instanceof Cons) {
+            return -1;
+        }
+        return 0;
+    }
+    /**
+     * {@link #cmpLists} from the first position where either list is in a chunk run: the same
+     * element-by-element comparison on two {@link ListCursor}s (no view per element).
+     */
+    private static int cmpRuns(Object p, Object q) {
+        ListCursor a = new ListCursor(p);
+        ListCursor b = new ListCursor(q);
+        for (; a.more() && b.more(); a.advance(), b.advance()) {
+            int k = a.headKind();
+            int o;
+            if (k == Shapes.KIND_BOXED || k != b.headKind()) {
+                Object h = a.head();
+                Object g = b.head();
+                o = h == g ? 0 : cmp(h, g);
+            } else {
+                o = k == Shapes.KIND_INT ? Long.compare(a.headLong(), b.headLong())
+                        : k == Shapes.KIND_FLOAT ? compareFloat(a.headDouble(), b.headDouble())
+                        : Integer.compareUnsigned(a.headChar(), b.headChar());
+            }
+            if (o != 0) {
+                return o;
+            }
+        }
+        if (a.more()) {
+            return 1;
+        }
+        if (b.more()) {
             return -1;
         }
         return 0;

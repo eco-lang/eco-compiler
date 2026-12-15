@@ -26,8 +26,8 @@
 namespace eco::jvm {
 
 FunctionConverter::FunctionConverter(const SymbolMap &syms, const closures::ClosurePlan &plan, ClassBuilder &cw,
-                                     const FuncSym &fn, ClassLiterals &lits, const equality::EqPlan *eqs)
-    : lits(lits), syms(syms), plan(plan), eqs(eqs), cw(cw), fn(fn), cb_owner(cw.method(Acc::Public | Acc::Static, fn.method, fn.desc)), cb(*cb_owner) {}
+                                     const FuncSym &fn, ClassLiterals &lits, const equality::EqPlan *eqs, u16 access)
+    : lits(lits), syms(syms), plan(plan), eqs(eqs), cw(cw), fn(fn), cb_owner(cw.method(access, fn.method, fn.desc)), cb(*cb_owner) {}
 
 // ========== Values ==========
 
@@ -36,7 +36,8 @@ SsaKind FunctionConverter::kindOf(mlir::Value v, mlir::Operation *where) {
     if (!k) {
         std::string t = typeStr(v.getType());
         std::string hint = t.find("eco.span") != std::string::npos
-                               ? " (JVM profile: spanIntrinsics=false, bytesFusion.enabled=false, bytesFusion.decode=false)"
+                               ? " (only the bytes family's u8 cursor is lowered; JVM profile: spanIntrinsics=false, "
+                                 "bytesFusion.decode=false)"
                                : "";
         fail(where, "value of type " + t + " is not supported by the JVM backend" + hint);
         return SsaKind::Ref;
@@ -163,12 +164,16 @@ std::string profileHintFor(llvm::StringRef n) {
     if (n == "eco.is_word" || n == "eco.constant.spare") {
         return "repr.nullableMaybe=false";
     }
-    if ((n.starts_with("eco.span.") && n != "eco.span.length") || n == "eco.string.shape" || n == "eco.string.width" ||
-        n == "eco.string.rest_view" || n == "eco.string.flat" || n.starts_with("eco.string.utf8")) {
-        return "spanIntrinsics=false, bytesFusion.enabled=false, bytesFusion.decode=false";
+    // The bytes encoder side (eco.span.alloc/cursor/length/write/write_scalar/copy/finish,
+    // eco.string.utf8_width/utf8_encode, eco.bytes.encoder_width/encoder_write) is lowered since phase
+    // 6 (K1, EcoToJvmSpan.cpp); the decoder side is not (K1: bytesFusion.decode stays off).
+    if (n == "eco.span.require" || n == "eco.span.read" || n == "eco.span.read_scalar" || n == "eco.span.advance" ||
+        n == "eco.span.extract" || n == "eco.string.utf8_decode") {
+        return "bytesFusion.decode=false";
     }
-    if (n.starts_with("eco.bytes.")) {
-        return "bytesFusion.enabled=false";
+    if (n.starts_with("eco.span.") || n == "eco.string.shape" || n == "eco.string.width" ||
+        n == "eco.string.rest_view" || n == "eco.string.flat" || n.starts_with("eco.string.utf8")) {
+        return "spanIntrinsics=false";
     }
     if (n.starts_with("eco.list.") && n != "eco.list.append") {
         return "chunk-internal list ops are never compiler output";
@@ -279,7 +284,16 @@ bool FunctionConverter::lowerOp(mlir::Operation *op) {
         return true;
     }
     bool handled = false;
-    bool ok = lowerHashOp(op, handled);
+    bool ok = lowerListCursorOp(op, handled);
+    if (!handled) {
+        ok = lowerTagTest(op, handled);
+    }
+    if (!handled) {
+        ok = lowerSpanOp(op, handled);
+    }
+    if (!handled) {
+        ok = lowerHashOp(op, handled);
+    }
     if (!handled) {
         ok = lowerScalarOp(op, handled);
     }
@@ -334,6 +348,20 @@ std::string FunctionConverter::run() {
             bindLocal(arg, cb.param(i));
         }
     }
+    // elm/core's List.range builds its result in the runtime (chunk views above 32 elements, S5).
+    if (lowerListRangeBody()) {
+        if (!error.empty()) {
+            return error;
+        }
+        Result<MethodInfo> m = cb.finish();
+        if (!m) {
+            return "@" + fn.name + ": " + m.error().message;
+        }
+        if (Status s = cw.addMethod(std::move(*m)); !s) {
+            return "@" + fn.name + ": " + s.error().message;
+        }
+        return "";
+    }
     // A projection used once in its block may be evaluated at that use (jvm.sink).
     // (Not when that use is a closure creation or partial application that is not emitted: the
     // value is then read where the closure would have been applied.)
@@ -351,6 +379,13 @@ std::string FunctionConverter::run() {
     if (!error.empty()) {
         return error;
     }
+    // Span cursor classes (JVM_SPAN_001) and the list tag tests (JVM_CGEN_011), before the body.
+    if (!analyseCursors()) {
+        return error;
+    }
+    analyseTagTests();
+    // The scf.while list walks that carry (node, idx) cursors (plan 04 S3, EcoToJvmListCursor.cpp).
+    analyseListCursors();
     // CAF memo (CGEN_068): return the cached value when set; the body's eco.return stores it.
     // As natively, nothing guards re-entry: a thunk that refers to itself recomputes.
     if (fn.caf) {
@@ -430,6 +465,8 @@ bool FunctionConverter::storeYield(mlir::Operation *term, mlir::ValueRange vals,
         push(v);
         pop(d);
     }
+    // A carried list position's index travels beside it (EcoToJvmListCursor.cpp).
+    storeCursorIndices(vals, dests);
     return true;
 }
 
@@ -825,6 +862,8 @@ bool FunctionConverter::lowerWhile(mlir::Operation *op) {
     }
     cb.goTo(head);
     cb.bind(exit);
+    // Used results at carried list positions become list values (a view when inside a chunk's run).
+    materialiseCursorResults(op);
     return true;
 }
 

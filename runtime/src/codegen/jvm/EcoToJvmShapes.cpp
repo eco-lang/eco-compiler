@@ -167,6 +167,34 @@ std::string tupleClass(const std::string &letters) {
 
 std::string consClass(char letter) { return std::string("eco/runtime/shape/Cons") + letter; }
 
+std::string chunkClass(char letter) { return std::string("eco/runtime/shape/Chunk") + letter; }
+
+const char *chunkArrayDesc(char letter) {
+    switch (letter) {
+    case 'J':
+        return "[J";
+    case 'D':
+        return "[D";
+    case 'C':
+        return "[I";
+    default:
+        return "[Ljava/lang/Object;";
+    }
+}
+
+Op chunkArrayLoad(char letter) {
+    switch (letter) {
+    case 'J':
+        return Op::LALoad;
+    case 'D':
+        return Op::DALoad;
+    case 'C':
+        return Op::IALoad;
+    default:
+        return Op::AALoad;
+    }
+}
+
 std::string operandLetters(mlir::Operation *op) {
     std::string s;
     for (mlir::Value v : op->getOperands()) {

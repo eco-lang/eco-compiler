@@ -11,7 +11,7 @@
 // slot kind (`in_kinds`: checkcast Cons<x>, getfield head), calls the callee
 // directly (invokestatic, captures first, every value at its JVM type) and, for
 // a list result, adds the callee's results at `result_kind` to an
-// eco.runtime.ListBuilder that builds the typed cells at the end: no closure
+// eco.runtime.ListBuilder that links the typed cells first to last (foldr: a FoldrBuilder array): no closure
 // application, no argument array, no boxing. map, indexed_map, map2..map5,
 // filter, foldl, foldr, any, all and filter_map are expanded so; the callback
 // order, short-circuiting and results are ListOps's (first to last; foldr last
@@ -21,6 +21,16 @@
 // callee, or with a wide or multi-result callee, is one call of
 // eco.runtime.ListOps, which applies the closure (D5). eco.list.filter_map is
 // always emitted inline, since its regions decide which results are kept.
+//
+// Chunk views (JVM phase 6 plan 04 S3, K7): a list may hold eco/runtime/shape/Chunk<x> views, each a
+// Cons<x> over a run a[off, end) of a typed backing. The inline loops read such a run straight from
+// its backing instead of walking it view by view through Cons.tail(): a single-list template tests
+// each node for the Chunk<x> of its element letter and runs its body in a counted loop over the run
+// (the body emitted twice, once per arm; then cur = next); mapN and filter_map fetch each element
+// through a ListReader (the run's backing and indices kept in locals), so filter_map's regions are
+// emitted once. The callee sees the same elements in the same order either way. A view of another
+// letter (a boxed-element template over a typed view) takes the cell path, through Cons.tail().
+// ECO_JVM_LIST_CHUNK_ARMS=0 turns the arms off (A/B).
 //
 // eco.project.closure reads flat slot `index` of a template's callback (captures
 // first, then held arguments, as natively): EcoToJvmCall.cpp, closures.md §8.
@@ -34,6 +44,10 @@
 #include "EcoOps.h"
 
 #include "mlir/IR/BuiltinAttributes.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <cstdlib>
+#include <cstring>
 
 namespace eco::jvm {
 
@@ -53,6 +67,9 @@ constexpr CallbackOp CallbackOps[] = {
 
 
 constexpr const char *ListBuilderC = "eco/runtime/ListBuilder";
+// foldr's head buffer: a ListBuilder subclass that keeps an array (ListBuilder itself builds cells
+// forward; plans/jvm-phase6-03-forward-lists.md). Called through ListBuilder's methods.
+constexpr const char *FoldrBuilderC = "eco/runtime/FoldrBuilder";
 
 JType jtypeOfLetter(char l) {
     switch (l) {
@@ -105,6 +122,15 @@ bool FunctionConverter::lowerListOp(mlir::Operation *op, bool &handled) {
         pop(r);
         return true;
     };
+    if (outline_level > 0) {
+        bool done = false;
+        if (!outlineTemplate(op, done)) {
+            return false;
+        }
+        if (done) {
+            return true;
+        }
+    }
     if (n != "eco.list.filter_map") {
         bool done = false;
         if (!lowerListDirect(op, done)) {
@@ -250,8 +276,93 @@ void FunctionConverter::pushHead(Local cur, char l) {
 void FunctionConverter::advanceCell(Local cur) {
     cb.load(cur);
     cb.checkcast(rt::Cons);
-    cb.getField(rt::Cons, "tail", rt::ObjDesc);
+    cb.invokeVirtual(rt::Cons, "tail", "()Ljava/lang/Object;");
     cb.store(cur);
+}
+
+bool FunctionConverter::chunkArmsEnabled() {
+    static const bool on = [] {
+        const char *e = std::getenv("ECO_JVM_LIST_CHUNK_ARMS");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    return on;
+}
+
+FunctionConverter::ListReader FunctionConverter::newListReader(mlir::Value list, char l) {
+    ListReader r;
+    r.letter = l;
+    r.cur = cb.newLocal(JType::Ref);
+    r.x = cb.newLocal(jtypeOfLetter(l));
+    push(list);
+    cb.store(r.cur);
+    if (chunkArmsEnabled()) {
+        r.arr = cb.newLocal(JType::Ref, shapes::chunkArrayDesc(l));
+        r.i = cb.newLocal(JType::Int);
+        r.end = cb.newLocal(JType::Int);
+        // Not in a run (the template may itself be inside a loop: reset, not just the entry zero).
+        cb.iconst(0);
+        cb.store(r.i);
+        cb.iconst(0);
+        cb.store(r.end);
+    }
+    return r;
+}
+
+void FunctionConverter::fetchElement(ListReader &r, Label end) {
+    Label got = cb.newLabel();
+    Label top = cb.newLabel(), cell = cb.newLabel();
+    bool arms = chunkArmsEnabled();
+    if (arms) {
+        // Inside a Chunk<l>'s run: x = arr[i++].
+        cb.bind(top);
+        cb.load(r.i);
+        cb.load(r.end);
+        cb.ifICmp(Cond::Ge, cell);
+        cb.load(r.arr);
+        cb.load(r.i);
+        cb.op(shapes::chunkArrayLoad(r.letter));
+        cb.store(r.x);
+        cb.load(r.i);
+        cb.iconst(1);
+        cb.op(Op::IAdd);
+        cb.store(r.i);
+        cb.goTo(got);
+    }
+    cb.bind(cell);
+    cb.load(r.cur);
+    cb.instanceOf(rt::Cons);
+    cb.ifZero(Cond::Eq, end);
+    if (arms) {
+        // A Chunk<l>: take its run [off, end) and continue at its next.
+        Label plain = cb.newLabel();
+        std::string ch = shapes::chunkClass(r.letter);
+        cb.load(r.cur);
+        cb.instanceOf(ch);
+        cb.ifZero(Cond::Eq, plain);
+        cb.load(r.cur);
+        cb.checkcast(ch);
+        cb.getField(ch, "a", shapes::chunkArrayDesc(r.letter));
+        cb.store(r.arr);
+        cb.load(r.cur);
+        cb.checkcast(ch);
+        cb.getField(ch, "off", "I");
+        cb.store(r.i);
+        cb.load(r.cur);
+        cb.checkcast(ch);
+        cb.getField(ch, "end", "I");
+        cb.store(r.end);
+        cb.load(r.cur);
+        cb.checkcast(ch);
+        cb.getField(ch, "next", rt::ObjDesc);
+        cb.store(r.cur);
+        cb.goTo(top);
+        cb.bind(plain);
+    }
+    // A cell (or a view of another class: Cons.tail() then makes the next view).
+    pushHead(r.cur, r.letter);
+    cb.store(r.x);
+    advanceCell(r.cur);
+    cb.bind(got);
 }
 
 SsaKind FunctionConverter::callDirect(const FuncSym &f, mlir::ValueRange captures,
@@ -284,14 +395,13 @@ bool FunctionConverter::lowerListDirect(mlir::Operation *op, bool &done) {
         return true;
     }
     done = true;
+    if (chunkArmsEnabled()) {
+        ++inline_templates;
+    }
     mlir::ValueRange captures = op->getOperands().drop_front(1 + nk);
     char out = shapes::letterOfKind(static_cast<int>(result_kind.getInt()));
     mlir::Value r = op->getResult(0);
     auto letterIn = [&](size_t k) { return shapes::letterOfKind(static_cast<int>(in_kinds[k])); };
-    auto headArg = [&](Local cur, char l) {
-        return std::pair<std::function<void()>, SsaKind>{[this, cur, l]() { pushHead(cur, l); },
-                                                         shapes::kindOfLetter(l)};
-    };
     auto newCursor = [&](mlir::Value list) {
         Local cur = cb.newLocal(JType::Ref);
         push(list);
@@ -304,17 +414,68 @@ bool FunctionConverter::lowerListDirect(mlir::Operation *op, bool &done) {
         cb.store(b);
         return b;
     };
-    // While `cur` is a cell: body, then cur = cur.tail. `next` is where the body continues the loop.
-    auto loop = [&](Local cur, auto body) {
-        Label head = cb.newLabel(), next = cb.newLabel(), end = cb.newLabel();
+    // While `cur` is a cell: body(push the head as `l`, next, end), then cur = cur.tail(). `next` is
+    // where the body continues the loop, `end` where it leaves it. With the chunk arms (plan 04 S3), a
+    // Chunk<l> is read as a counted loop over its run a[off, end), the body emitted a second time with
+    // the element pushed from the array, then cur = its next: no view per element. The callee sees
+    // the same elements in the same order either way.
+    auto loop = [&](Local cur, char l, auto body) {
+        Label head = cb.newLabel(), next = cb.newLabel(), end = cb.newLabel(), chunk = cb.newLabel();
+        bool arms = chunkArmsEnabled();
+        std::string ch = shapes::chunkClass(l);
         cb.bind(head);
         cb.load(cur);
         cb.instanceOf(rt::Cons);
         cb.ifZero(Cond::Eq, end);
-        body(next, end);
+        if (arms) {
+            cb.load(cur);
+            cb.instanceOf(ch);
+            cb.ifZero(Cond::Ne, chunk);
+        }
+        body(std::function<void()>([this, cur, l]() { pushHead(cur, l); }), next, end);
         cb.bind(next);
         advanceCell(cur);
         cb.goTo(head);
+        if (arms) {
+            Local arr = cb.newLocal(JType::Ref, shapes::chunkArrayDesc(l));
+            Local i = cb.newLocal(JType::Int), e = cb.newLocal(JType::Int);
+            Label inner = cb.newLabel(), inext = cb.newLabel(), idone = cb.newLabel();
+            cb.bind(chunk);
+            cb.load(cur);
+            cb.checkcast(ch);
+            cb.getField(ch, "a", shapes::chunkArrayDesc(l));
+            cb.store(arr);
+            cb.load(cur);
+            cb.checkcast(ch);
+            cb.getField(ch, "off", "I");
+            cb.store(i);
+            cb.load(cur);
+            cb.checkcast(ch);
+            cb.getField(ch, "end", "I");
+            cb.store(e);
+            cb.bind(inner);
+            cb.load(i);
+            cb.load(e);
+            cb.ifICmp(Cond::Ge, idone);
+            body(std::function<void()>([this, arr, i, l]() {
+                     cb.load(arr);
+                     cb.load(i);
+                     cb.op(shapes::chunkArrayLoad(l));
+                 }),
+                 inext, end);
+            cb.bind(inext);
+            cb.load(i);
+            cb.iconst(1);
+            cb.op(Op::IAdd);
+            cb.store(i);
+            cb.goTo(inner);
+            cb.bind(idone);
+            cb.load(cur);
+            cb.checkcast(ch);
+            cb.getField(ch, "next", rt::ObjDesc);
+            cb.store(cur);
+            cb.goTo(head);
+        }
         cb.bind(end);
     };
     auto finishList = [&](Local b, char l) {
@@ -335,13 +496,13 @@ bool FunctionConverter::lowerListDirect(mlir::Operation *op, bool &done) {
             cb.store(idx);
         }
         char l = letterIn(0);
-        loop(cur, [&](Label, Label) {
+        loop(cur, l, [&](std::function<void()> h, Label, Label) {
             cb.load(b);
             std::vector<std::pair<std::function<void()>, SsaKind>> args;
             if (indexed) {
                 args.emplace_back([this, idx]() { cb.load(idx); }, SsaKind::I64);
             }
-            args.push_back(headArg(cur, l));
+            args.emplace_back(h, shapes::kindOfLetter(l));
             SsaKind rk = callDirect(*f, captures, args, op);
             convertTop(rk, shapes::kindOfLetter(out), op);
             cb.invokeVirtual(ListBuilderC, builderAdd(out), builderAddDesc(out));
@@ -356,29 +517,27 @@ bool FunctionConverter::lowerListDirect(mlir::Operation *op, bool &done) {
         return true;
     }
     if (n == "eco.list.map2" || n == "eco.list.map3" || n == "eco.list.map4" || n == "eco.list.map5") {
-        std::vector<Local> curs;
+        // One reader per list (chunk runs read from their backings); the elements are fetched before
+        // the call, which stops at the shortest list.
+        std::vector<ListReader> rs;
         for (size_t k = 0; k < nk; ++k) {
-            curs.push_back(newCursor(op->getOperand(static_cast<unsigned>(1 + k))));
+            rs.push_back(newListReader(op->getOperand(static_cast<unsigned>(1 + k)), letterIn(k)));
         }
         Local b = newBuilder();
         Label head = cb.newLabel(), end = cb.newLabel();
         cb.bind(head);
-        for (Local c : curs) {
-            cb.load(c);
-            cb.instanceOf(rt::Cons);
-            cb.ifZero(Cond::Eq, end);
+        for (ListReader &rd : rs) {
+            fetchElement(rd, end);
         }
         cb.load(b);
         std::vector<std::pair<std::function<void()>, SsaKind>> args;
-        for (size_t k = 0; k < nk; ++k) {
-            args.push_back(headArg(curs[k], letterIn(k)));
+        for (ListReader &rd : rs) {
+            Local x = rd.x;
+            args.emplace_back([this, x]() { cb.load(x); }, shapes::kindOfLetter(rd.letter));
         }
         SsaKind rk = callDirect(*f, captures, args, op);
         convertTop(rk, shapes::kindOfLetter(out), op);
         cb.invokeVirtual(ListBuilderC, builderAdd(out), builderAddDesc(out));
-        for (Local c : curs) {
-            advanceCell(c);
-        }
         cb.goTo(head);
         cb.bind(end);
         finishList(b, out);
@@ -389,8 +548,8 @@ bool FunctionConverter::lowerListDirect(mlir::Operation *op, bool &done) {
         Local b = newBuilder();
         char l = letterIn(0);
         Local x = cb.newLocal(jtypeOfLetter(l));
-        loop(cur, [&](Label next, Label) {
-            pushHead(cur, l);
+        loop(cur, l, [&](std::function<void()> h, Label next, Label) {
+            h();
             cb.store(x);
             SsaKind rk = callDirect(*f, captures, {{[this, x]() { cb.load(x); }, shapes::kindOfLetter(l)}}, op);
             convertTop(rk, SsaKind::I1, op);
@@ -409,8 +568,8 @@ bool FunctionConverter::lowerListDirect(mlir::Operation *op, bool &done) {
         cb.iconst(any ? 0 : 1);
         cb.store(res);
         char l = letterIn(0);
-        loop(cur, [&](Label next, Label end) {
-            SsaKind rk = callDirect(*f, captures, {headArg(cur, l)}, op);
+        loop(cur, l, [&](std::function<void()> h, Label next, Label end) {
+            SsaKind rk = callDirect(*f, captures, {{h, shapes::kindOfLetter(l)}}, op);
             convertTop(rk, SsaKind::I1, op);
             // any: continue while False; all: continue while True.
             cb.ifZero(any ? Cond::Eq : Cond::Ne, next);
@@ -433,17 +592,21 @@ bool FunctionConverter::lowerListDirect(mlir::Operation *op, bool &done) {
         Local cur = newCursor(op->getOperand(2));
         char l = letterIn(0);
         if (n == "eco.list.foldl") {
-            loop(cur, [&](Label, Label) {
-                SsaKind rk = callDirect(*f, captures, {headArg(cur, l), {[this, acc]() { cb.load(acc); }, ak}}, op);
+            loop(cur, l, [&](std::function<void()> h, Label, Label) {
+                SsaKind rk =
+                    callDirect(*f, captures, {{h, shapes::kindOfLetter(l)}, {[this, acc]() { cb.load(acc); }, ak}}, op);
                 convertTop(rk, ak, op);
                 cb.store(acc);
             });
         } else {
-            // The heads first to last, then f over them last to first (ListOps.foldr).
-            Local b = newBuilder();
-            loop(cur, [&](Label, Label) {
+            // The heads first to last into a FoldrBuilder (an array: ListBuilder links cells forward),
+            // then f over them last to first (ListOps.foldr).
+            Local b = cb.newLocal(JType::Ref, ListBuilderC);
+            cb.newInit(FoldrBuilderC, "()V");
+            cb.store(b);
+            loop(cur, l, [&](std::function<void()> h, Label, Label) {
                 cb.load(b);
-                pushHead(cur, l);
+                h();
                 cb.invokeVirtual(ListBuilderC, builderAdd(l), builderAddDesc(l));
             });
             Local i = cb.newLocal(JType::Int);
@@ -500,30 +663,32 @@ bool FunctionConverter::lowerFilterMap(mlir::Operation *op) {
         blocks[i] = &r.front();
     }
     const FuncSym *f = directCallee(op, 1, 1);
+    if (chunkArmsEnabled()) {
+        ++inline_templates;
+    }
     auto in_kinds = op->getAttrOfType<mlir::DenseI64ArrayAttr>("in_kinds");
     auto result_kind = op->getAttrOfType<mlir::IntegerAttr>("result_kind");
     char in = in_kinds && in_kinds.size() == 1 ? shapes::letterOfKind(static_cast<int>(in_kinds[0])) : 'O';
     char out = result_kind ? shapes::letterOfKind(static_cast<int>(result_kind.getInt())) : 'O';
     Local builder = cb.newLocal(JType::Ref, ListBuilderC);
-    Local cur = cb.newLocal(JType::Ref);
     cb.newInit(ListBuilderC, "()V");
     cb.store(builder);
-    push(op->getOperand(1));
-    cb.store(cur);
+    // The elements first to last (a chunk's run from its backing, plan 04 S3), at the callee's letter,
+    // boxed for a closure.
+    ListReader rd = newListReader(op->getOperand(1), f ? in : 'O');
     Label head = cb.newLabel(), skip = cb.newLabel(), done = cb.newLabel();
     cb.bind(head);
-    cb.load(cur);
-    cb.instanceOf(rt::Cons);
-    cb.ifZero(Cond::Eq, done);
-    // r = f (head cur), into both regions' arguments.
+    fetchElement(rd, done);
+    // r = f x, into both regions' arguments.
+    Local x = rd.x;
     if (f) {
         SsaKind rk = callDirect(*f, op->getOperands().drop_front(2),
-                                {{[this, cur, in]() { pushHead(cur, in); }, shapes::kindOfLetter(in)}}, op);
+                                {{[this, x]() { cb.load(x); }, shapes::kindOfLetter(in)}}, op);
         convertTop(rk, SsaKind::Ref, op);
     } else {
         push(op->getOperand(0));
         cb.checkcast(rt::Closure);
-        pushHead(cur, 'O'); // Boxed for the closure.
+        cb.load(x);
         cb.invokeVirtual(rt::Closure, "call1", "(Ljava/lang/Object;)Ljava/lang/Object;");
     }
     mlir::Value a0 = blocks[0]->getArgument(0), a1 = blocks[1]->getArgument(0);
@@ -556,12 +721,243 @@ bool FunctionConverter::lowerFilterMap(mlir::Operation *op) {
         }
     }
     cb.bind(skip);
-    advanceCell(cur);
     cb.goTo(head);
     cb.bind(done);
     cb.load(builder);
     cb.invokeVirtual(ListBuilderC, builderBuild(out), "()Ljava/lang/Object;");
     pop(op->getResult(0));
+    return true;
+}
+
+
+// ========== Template outlining (P6-06, JVM_CGEN_014) ==========
+//
+// A function whose method would be over the outlining budget with its list templates expanded inline
+// (EcoToJvmModule.cpp measures it) is converted again with its templates as calls of private static
+// synthetic helper methods of its class: each helper is the same inline expansion (chunk arms and the
+// specialised direct callee included) over its parameters, the template's live-in values. A direct
+// template (lowerListDirect: map, indexed_map, map2..map5, filter, foldl, foldr, any, all) takes its
+// lists, accumulator and captures, and its expansion depends only on the op's name and attributes and
+// the kinds of those values, so instances with the same key share one helper in the class (SExpr_eval's
+// 15 map2 copies). An eco.list.filter_map is outlined when its regions use no value from outside the op
+// (they are then lowered inside the helper), one helper per instance. Helpers are named
+// <method>~lt<n>, n counting the class's helpers in conversion order (deterministic).
+
+bool FunctionConverter::outlineTemplate(mlir::Operation *op, bool &done) {
+    done = false;
+    llvm::StringRef n = op->getName().getStringRef();
+    bool filter_map = n == "eco.list.filter_map";
+    bool mapn = n == "eco.list.map2" || n == "eco.list.map3" || n == "eco.list.map4" || n == "eco.list.map5";
+    if (!outline_state || (outline_level < 2 && !mapn && !filter_map) || !chunkArmsEnabled() ||
+        op->getNumResults() != 1) {
+        return true;
+    }
+    llvm::SmallVector<mlir::Value, 8> live_ins;
+    std::string key;
+    if (filter_map) {
+        if (op->getNumRegions() != 2 || op->getNumOperands() < 2) {
+            return true;
+        }
+        bool closed = true;
+        op->walk([&](mlir::Operation *inner) {
+            if (inner == op) {
+                return;
+            }
+            for (mlir::Value v : inner->getOperands()) {
+                mlir::Region *r = v.getParentRegion();
+                if (!r || !op->isAncestor(r->getParentOp())) {
+                    closed = false;
+                }
+            }
+        });
+        if (!closed) {
+            return true;
+        }
+        bool direct = directCallee(op, 1, 1) != nullptr;
+        for (unsigned i = direct ? 1 : 0; i < op->getNumOperands(); ++i) {
+            live_ins.push_back(op->getOperand(i));
+        }
+        key = "#filter_map " + std::to_string(outline_state->next); // Never shared.
+    } else {
+        auto [nk, nargs] = directShape(n);
+        if (nk == 0 || op->getNumOperands() < 1 + nk || !op->getAttrOfType<mlir::DenseI64ArrayAttr>("in_kinds") ||
+            !op->getAttrOfType<mlir::IntegerAttr>("result_kind") || !directCallee(op, nk, nargs)) {
+            return true;
+        }
+        for (unsigned i = 1; i < op->getNumOperands(); ++i) {
+            live_ins.push_back(op->getOperand(i));
+        }
+        llvm::raw_string_ostream os(key);
+        os << n << ' ';
+        op->getAttrDictionary().print(os);
+    }
+    // The helper's signature: the live-ins' kinds, the result's kind.
+    std::vector<SsaKind> params;
+    std::string desc = "(";
+    size_t slots = 0;
+    for (mlir::Value v : live_ins) {
+        SsaKind k = kindOf(v, op);
+        params.push_back(k);
+        desc += descOf(k);
+        slots += (k == SsaKind::I64 || k == SsaKind::F64) ? 2 : 1;
+    }
+    SsaKind rk = kindOf(op->getResult(0), op);
+    desc += std::string(")") + descOf(rk);
+    if (!error.empty() || slots > 255) {
+        return error.empty();
+    }
+    key += " " + desc;
+    std::string name;
+    if (auto it = outline_state->helpers.find(key); it != outline_state->helpers.end()) {
+        name = it->second;
+    } else {
+        name = fn.method + "~lt" + std::to_string(outline_state->next++);
+        FuncSym hs;
+        hs.name = fn.name + "~lt";
+        hs.owner = fn.owner;
+        hs.method = name;
+        hs.desc = desc;
+        hs.params = params;
+        hs.results = {rk};
+        hs.op = fn.op;
+        FunctionConverter hc(syms, plan, cw, hs, lits, eqs, Acc::Private | Acc::Static | Acc::Synthetic);
+        if (std::string e = hc.runTemplateHelper(op, live_ins); !e.empty()) {
+            return fail(op, "outlining a list template: " + e);
+        }
+        outline_state->helpers.emplace(key, name);
+    }
+    for (mlir::Value v : live_ins) {
+        push(v);
+    }
+    cb.invokeStatic(fn.owner, name, desc);
+    pop(op->getResult(0));
+    ++outlined_templates;
+    done = true;
+    return true;
+}
+
+std::string FunctionConverter::runTemplateHelper(mlir::Operation *op, llvm::ArrayRef<mlir::Value> live_ins) {
+    for (auto [i, v] : llvm::enumerate(live_ins)) {
+        bindLocal(v, cb.param(i));
+    }
+    if (op->getName().getStringRef() == "eco.list.filter_map") {
+        lowerFilterMap(op);
+    } else {
+        bool done = false;
+        if (lowerListDirect(op, done) && !done) {
+            fail(op, "the template could not be expanded");
+        }
+    }
+    if (!error.empty()) {
+        return error;
+    }
+    push(op->getResult(0));
+    cb.returnValue();
+    Result<MethodInfo> m = cb.finish();
+    if (!m) {
+        return fn.method + ": " + m.error().message;
+    }
+    if (Status s = cw.addMethod(std::move(*m)); !s) {
+        return fn.method + ": " + s.error().message;
+    }
+    return "";
+}
+
+// ----- elm/core List.range (JVM phase 6 plan 04 S5, JVM_CGEN_013) -----
+//
+// elm/core's `range lo hi = rangeHelp lo hi []`, with rangeHelp a cons accumulator, builds [lo .. hi] as
+// cells. It is lowered as one call of eco.runtime.ChunkBuilder.range, which makes the same cells up to
+// 32 elements and chunk views over filled long[] runs above (what native's EcoListTemplate Phase 1 makes
+// of rangeHelp). The match is exact: the symbol List_range_$_<digits>, the signature
+// (i64, i64) -> !eco.value, and a body of exactly `eco.constant Empty`, an eco.call of a defined
+// List_rangeHelp_$_<digits> of signature (i64, i64, !eco.value) -> !eco.value on (the first parameter,
+// the second, that constant), and a return of its result. Any other function, or ECO_JVM_LIST_RANGE=0
+// (A/B), is lowered as written. (A generic rewrite of every scf.while cons accumulator, Phase 1's, was
+// measured slower on the JVM: its per-iteration budget cost nqueens 7% without making a chunk, and
+// element-wise building cost list-map 30% against allocating cells.)
+namespace {
+
+bool listRangeEnabled() {
+    static const bool on = [] {
+        const char *e = std::getenv("ECO_JVM_LIST_RANGE");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    return on;
+}
+
+// `prefix` followed by one or more decimal digits and nothing else.
+bool monoSymbol(llvm::StringRef name, llvm::StringRef prefix) {
+    if (!name.consume_front(prefix) || name.empty()) {
+        return false;
+    }
+    return llvm::all_of(name, [](char c) { return c >= '0' && c <= '9'; });
+}
+
+bool isI64(mlir::Type t) { return t.isInteger(64); }
+
+bool isEcoValue(mlir::Type t) { return llvm::isa<::eco::ValueType>(t); }
+
+} // namespace
+
+bool FunctionConverter::lowerListRangeBody() {
+    if (!listRangeEnabled() || fn.kernel || fn.wide || fn.caf || !monoSymbol(fn.name, "List_range_$_")) {
+        return false;
+    }
+    mlir::FunctionType ft = fn.type;
+    if (ft.getNumInputs() != 2 || ft.getNumResults() != 1 || !isI64(ft.getInput(0)) || !isI64(ft.getInput(1)) ||
+        !isEcoValue(ft.getResult(0))) {
+        return false;
+    }
+    mlir::func::FuncOp f = fn.op;
+    if (!f.getBody().hasOneBlock()) {
+        return false;
+    }
+    mlir::Block &entry = f.getBody().front();
+    if (entry.getNumArguments() != 2) {
+        return false;
+    }
+    llvm::SmallVector<mlir::Operation *, 3> ops;
+    for (mlir::Operation &op : entry) {
+        ops.push_back(&op);
+    }
+    if (ops.size() != 3) {
+        return false;
+    }
+    mlir::Operation *nil = ops[0], *call = ops[1], *ret = ops[2];
+    auto c = llvm::dyn_cast<::eco::ConstantOp>(nil);
+    if (!c || c.getKind() != ::eco::ConstantKind::Empty) {
+        return false;
+    }
+    if (call->getName().getStringRef() != "eco.call" || call->getNumOperands() != 3 || call->getNumResults() != 1) {
+        return false;
+    }
+    auto callee = call->getAttrOfType<mlir::FlatSymbolRefAttr>("callee");
+    if (!callee || !monoSymbol(callee.getValue(), "List_rangeHelp_$_")) {
+        return false;
+    }
+    const FuncSym *help = syms.lookup(callee.getValue());
+    if (!help || help->kernel) {
+        return false;
+    }
+    mlir::FunctionType ht = help->type;
+    if (ht.getNumInputs() != 3 || ht.getNumResults() != 1 || !isI64(ht.getInput(0)) || !isI64(ht.getInput(1)) ||
+        !isEcoValue(ht.getInput(2)) || !isEcoValue(ht.getResult(0))) {
+        return false;
+    }
+    if (call->getOperand(0) != entry.getArgument(0) || call->getOperand(1) != entry.getArgument(1) ||
+        call->getOperand(2) != nil->getResult(0)) {
+        return false;
+    }
+    llvm::StringRef rn = ret->getName().getStringRef();
+    if ((rn != "eco.return" && rn != "func.return") || ret->getNumOperands() != 1 ||
+        ret->getOperand(0) != call->getResult(0)) {
+        return false;
+    }
+    cb.load(cb.param(0));
+    cb.load(cb.param(1));
+    cb.getStatic(rt::Empty, "INSTANCE", "Leco/runtime/Empty;");
+    cb.invokeStatic("eco/runtime/ChunkBuilder", "range", "(JJLjava/lang/Object;)Ljava/lang/Object;");
+    cb.returnValue();
     return true;
 }
 

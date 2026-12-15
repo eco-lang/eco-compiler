@@ -10,6 +10,7 @@ import eco.runtime.ElmChar;
 import eco.runtime.Empty;
 import eco.runtime.HashSlot;
 import eco.runtime.JsArrays;
+import eco.runtime.ListCursor;
 import eco.runtime.NullCons;
 import eco.runtime.Record;
 import eco.runtime.Shape;
@@ -488,7 +489,8 @@ public final class ValueHash {
         /** A list: {@code kList}, the elements (one item each) read in their cells' kinds, {@code kListEnd}. */
         private void list(Cons first, int depth) {
             mix(K_LIST);
-            for (Object q = first; q instanceof Cons c && items > 0; q = c.tail()) {
+            // A ListCursor walks cells and chunk runs alike (JVM phase 6 K7): no view per element.
+            for (ListCursor c = new ListCursor(first); c.more() && items > 0; c.advance()) {
                 items--;
                 switch (c.headKind()) {
                     case Shapes.KIND_INT -> {

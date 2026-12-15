@@ -56,7 +56,7 @@ profileJson =
     "chunks": true
   },
   "bytesFusion": {
-    "enabled": false,
+    "enabled": true,
     "decode": false
   },
   "kernelGcLeaf": false,

@@ -1,0 +1,16 @@
+94d93
+< import R3Lists
+237,243d235
+<     , Workload "r3-take-chunked" "take h of chunked, summed" R3Lists.benchTakeChunked 1500 1500 Nothing
+<     , Workload "r3-take-cells" "take h of cells, summed" R3Lists.benchTakeCells 1500 1500 Nothing
+<     , Workload "r3-drop-cells" "drop h of cells, summed" R3Lists.benchDropCells 1500 1500 Nothing
+<     , Workload "r3-drop-chunked" "drop h of chunked, summed" R3Lists.benchDropChunked 1500 1500 Nothing
+<     , Workload "r3-sum-chunked" "sum of chunked" R3Lists.benchSumChunked 1500 1500 Nothing
+<     , Workload "r3-sum-cells" "sum of cells" R3Lists.benchSumCells 1500 1500 Nothing
+<     , Workload "r3-take-small" "short takes" R3Lists.benchTakeSmall 1000000 1000000 Nothing
+547d538
+<     , samples : List Int
+564d554
+<                 , samples = List.map Tuple.first samples
+643d632
+<                 , ( "samplesMs", Encode.list Encode.int o.measurement.samples )

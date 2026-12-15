@@ -1,0 +1,206 @@
+{
+  "warmup": 0,
+  "runs": 1,
+  "workloads": [
+    {
+      "name": "r4-sum-chunk",
+      "size": 1500,
+      "ok": true,
+      "medianMs": 187,
+      "samplesMs": [
+        187
+      ],
+      "fastestMs": 187
+    },
+    {
+      "name": "r4-sum-spine",
+      "size": 1500,
+      "ok": true,
+      "medianMs": 65,
+      "samplesMs": [
+        65
+      ],
+      "fastestMs": 65
+    },
+    {
+      "name": "r4-len-chunk",
+      "size": 1500,
+      "ok": true,
+      "medianMs": 1,
+      "samplesMs": [
+        1
+      ],
+      "fastestMs": 1
+    },
+    {
+      "name": "r4-len-spine",
+      "size": 1500,
+      "ok": true,
+      "medianMs": 50,
+      "samplesMs": [
+        50
+      ],
+      "fastestMs": 50
+    },
+    {
+      "name": "r4-drop-chunk",
+      "size": 1500,
+      "ok": true,
+      "medianMs": 1,
+      "samplesMs": [
+        1
+      ],
+      "fastestMs": 1
+    },
+    {
+      "name": "r4-drop-spine",
+      "size": 1500,
+      "ok": true,
+      "medianMs": 27,
+      "samplesMs": [
+        27
+      ],
+      "fastestMs": 27
+    },
+    {
+      "name": "r4-take-chunk",
+      "size": 1500,
+      "ok": true,
+      "medianMs": 24,
+      "samplesMs": [
+        24
+      ],
+      "fastestMs": 24
+    },
+    {
+      "name": "r4-take-spine",
+      "size": 1500,
+      "ok": true,
+      "medianMs": 94,
+      "samplesMs": [
+        94
+      ],
+      "fastestMs": 94
+    },
+    {
+      "name": "r4-rev-chunk",
+      "size": 500,
+      "ok": true,
+      "medianMs": 24,
+      "samplesMs": [
+        24
+      ],
+      "fastestMs": 24
+    },
+    {
+      "name": "r4-rev-spine",
+      "size": 500,
+      "ok": true,
+      "medianMs": 44,
+      "samplesMs": [
+        44
+      ],
+      "fastestMs": 44
+    },
+    {
+      "name": "r4-app-chunk",
+      "size": 500,
+      "ok": true,
+      "medianMs": 8,
+      "samplesMs": [
+        8
+      ],
+      "fastestMs": 8
+    },
+    {
+      "name": "r4-app-spine",
+      "size": 500,
+      "ok": true,
+      "medianMs": 47,
+      "samplesMs": [
+        47
+      ],
+      "fastestMs": 47
+    },
+    {
+      "name": "r4-foldr-chunk",
+      "size": 500,
+      "ok": true,
+      "medianMs": 98,
+      "samplesMs": [
+        98
+      ],
+      "fastestMs": 98
+    },
+    {
+      "name": "r4-foldr-spine",
+      "size": 500,
+      "ok": true,
+      "medianMs": 90,
+      "samplesMs": [
+        90
+      ],
+      "fastestMs": 90
+    },
+    {
+      "name": "r4-walk-chunk",
+      "size": 1500,
+      "ok": true,
+      "medianMs": 225,
+      "samplesMs": [
+        225
+      ],
+      "fastestMs": 225
+    },
+    {
+      "name": "r4-walk-spine",
+      "size": 1500,
+      "ok": true,
+      "medianMs": 55,
+      "samplesMs": [
+        55
+      ],
+      "fastestMs": 55
+    },
+    {
+      "name": "r4-depth-chunk",
+      "size": 500,
+      "ok": true,
+      "medianMs": 137,
+      "samplesMs": [
+        137
+      ],
+      "fastestMs": 137
+    },
+    {
+      "name": "r4-depth-spine",
+      "size": 500,
+      "ok": true,
+      "medianMs": 79,
+      "samplesMs": [
+        79
+      ],
+      "fastestMs": 79
+    },
+    {
+      "name": "r4-map-chunk",
+      "size": 500,
+      "ok": true,
+      "medianMs": 107,
+      "samplesMs": [
+        107
+      ],
+      "fastestMs": 107
+    },
+    {
+      "name": "r4-map-spine",
+      "size": 500,
+      "ok": true,
+      "medianMs": 81,
+      "samplesMs": [
+        81
+      ],
+      "fastestMs": 81
+    }
+  ]
+}

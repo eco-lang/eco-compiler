@@ -4,7 +4,7 @@ package eco.runtime.shape;
 import eco.runtime.Cons;
 
 /** A list cell whose head is a Float: fixed family member D. */
-public final class ConsD extends Cons {
+public class ConsD extends Cons {
     /** The head, a Float. */
     public final double head;
 

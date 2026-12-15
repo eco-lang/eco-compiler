@@ -190,9 +190,12 @@ lowering's own fixtures. Among the `jvm-selftest` programs, `EStrOracleTest`
 checks every String operation against `java.lang.String` over all String forms,
 `StructuralAgreementTest` checks structural equality and ordering against the
 walker they replaced on random values, and `HashOpsTest` checks the typed hash
-helpers against the value-hash walker. Two guards run by hand and must pass
+helpers against the value-hash walker. Four guards run by hand and must pass
 before a JVM change lands: `test/scripts/check-jvm-shape-access.sh` (no Java
-code outside the shape classes builds a shape or reads its fields) and
+code outside the shape classes builds a shape or reads its fields),
 `test/scripts/check-jvm-array-access.sh` (no Java code outside `JsArrays` and
-the JsArray kernel casts an array); [jvm-backend.md](jvm-backend.md), "Other
-JVM tests", lists the rest.
+the JsArray kernel casts an array) and `test/scripts/check-jvm-cons-tail-writes.sh`
+(a list cell's tail is written only by the runtime's forward list builders,
+JVM_REP_010) and `test/scripts/check-jvm-chunk-views.sh` (no exact-class test of a
+list cell, chunk views made only through `Shapes`, JVM_LIST_003); [jvm-backend.md](jvm-backend.md), "Other JVM tests", lists the
+rest.

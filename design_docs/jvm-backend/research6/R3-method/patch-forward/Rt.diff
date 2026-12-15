@@ -1,0 +1,17 @@
+--- /work/jvm/runtime/src/eco/runtime/Rt.java	2026-12-13 13:55:12.473884808 +0000
++++ /tmp/jvm6/R3/patch/src/eco/runtime/Rt.java	2026-12-14 10:31:23.279672474 +0000
+@@ -427,13 +427,7 @@
+         if (b == Empty.INSTANCE) {
+             return a;
+         }
+-        java.util.ArrayList<Cons> cells = new java.util.ArrayList<>();
+-        Object p = a;
+-        while (p instanceof Cons c) {
+-            cells.add(c);
+-            p = c.tail();
+-        }
+-        return ListOps.copyCells(cells, b);
++        return ListOps.copyOnto(a, b);
+     }
+ 
+     // --- Crash and Debug ---------------------------------------------------------------------------------

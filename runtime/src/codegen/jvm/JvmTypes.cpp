@@ -24,6 +24,14 @@ std::optional<SsaKind> ssaKind(mlir::Type t) {
     if (t.isInteger(1)) {
         return SsaKind::I1;
     }
+    // JVM_SPAN_001: a cursor of a span family the lowering implements is an int position (the bytes
+    // family, u8; EcoToJvmSpan.cpp). Any other cursor stays unsupported.
+    if (auto c = llvm::dyn_cast<::eco::SpanCursorType>(t)) {
+        if (c.getFamily() == ::eco::SpanFamily::Bytes && c.getElem() == ::eco::SpanElem::U8) {
+            return SsaKind::I32;
+        }
+        return std::nullopt;
+    }
     // D4: SSA aggregates are the heap objects themselves.
     if (llvm::isa<::eco::ValueType, ::eco::Tuple2Type, ::eco::Tuple3Type, ::eco::RecordType, ::eco::CustomType,
                   ::eco::ConsType>(t)) {

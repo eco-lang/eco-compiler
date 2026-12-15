@@ -48,6 +48,10 @@ struct JarJob {
     std::string emit = "jar";
     // The literal-initialiser split threshold in bytes (0: ConvertOptions' default); for tests.
     size_t literal_split_bytes = 0;
+    // The template-outlining budget in bytecode bytes (JVM_CGEN_014; 0: off): a function whose method would be
+    // over it with its list templates inline gets them as helper methods. The default is HotSpot's
+    // HugeMethodLimit.
+    unsigned arm_budget = 8000;
 };
 
 /**

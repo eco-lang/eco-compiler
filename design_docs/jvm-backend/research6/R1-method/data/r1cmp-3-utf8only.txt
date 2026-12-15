@@ -1,0 +1,2 @@
+utf8 vector-api-kernel contains   109298 ns/round  indexes   224493 ns/round  [      320    40613    40324    28041 |    45109    55166    69533    54684]
+utf8 current           contains   225658 ns/round  indexes   273948 ns/round  [      587    91457    91719    41895 |    82965    55752    79092    56139]

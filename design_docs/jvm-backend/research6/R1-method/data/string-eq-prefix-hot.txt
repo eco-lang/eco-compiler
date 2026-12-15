@@ -1,0 +1,19 @@
+
+                                                               Java Methods that Execute the Most
+
+Method                                                                                                                                          Samples Percent
+----------------------------------------------------------------------------------------------------------------------------------------------- ------- -------
+eco.runtime.EStrs.differ(int, int)                                                                                                                  878  75.43%
+eco.program.P15._tail_mono_inline_4498_95516$cap(Object, long, Object)                                                                              171  14.69%
+eco.runtime.Rt.getTag(Object)                                                                                                                       103   8.85%
+eco.runtime.EStrs.crcBytes(int, byte[], int, int)                                                                                                     2   0.17%
+java.lang.Long.parseLong(String)                                                                                                                      1   0.09%
+sun.net.www.ParseUtil.firstEncodeIndex(String)                                                                                                        1   0.09%
+eco.program.P0.List_rangeHelp_$_340(long, long, Object)                                                                                               1   0.09%
+eco.runtime.Rt.stringAppend(Object, Object)                                                                                                           1   0.09%
+java.util.zip.ZipFile$ZipFileInputStream.<init>(ZipFile, byte[], int, long)                                                                           1   0.09%
+eco.program.P13._tail_mono_inline_4486_39934$cap(Object, Object, long, Object)                                                                        1   0.09%
+eco.runtime.EStrs.cachedRaw(Object)                                                                                                                   1   0.09%
+eco.program.P0.String_repeatHelp_$_400(long, Object, Object)                                                                                          1   0.09%
+eco.runtime.Shapes.cons(Object, Object)                                                                                                               1   0.09%
+java.lang.Package.isSealed()                                                                                                                          1   0.09%

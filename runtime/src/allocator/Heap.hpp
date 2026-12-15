@@ -725,7 +725,7 @@ typedef struct {
  * The run is `backing->elems[offset, offset + k)`, where k is the smaller of `len` and the
  * backing's capacity less `offset`. `len` is the length of the whole list, run and `next`
  * together, and the rule is `len == k + length(next)`: when `len` does not exceed the run, `next`
- * is Nil. Taking a prefix therefore makes a new `ConsChunk` with a smaller `len` and Nil `next`.
+ * is Nil. No producer makes a prefix view (take copies); a run ends early only in a template's last chunk.
  * `next` is Nil, a `Cons` or another `ConsChunk`. Nothing here enforces the rule; the code that
  * builds a chunk must keep it.
  */

@@ -1,121 +1,139 @@
 package eco.runtime;
 
 /**
- * A growable sequence of list elements of one slot kind, for the {@code eco.list.*} templates that the
- * lowering expands inline with a direct call of their callee (runtime/src/codegen/jvm/EcoToJvmList.cpp;
- * plans/jvm-phase3-08-shape-lowering.md, "Typed list templates"). Generated code adds elements at their
- * JVM type ({@link #addJ} long, {@link #addD} double, {@link #addC} code point, {@link #addO} boxed), so
- * nothing is boxed, and then either builds the list first to last ({@link #buildJ} etc., the cells made
- * back to front through {@link Shapes}) or reads the elements back by index ({@link #getJ} etc.: foldr's
- * last-to-first walk). One builder holds one kind; using another kind's methods on it is a bug of the
- * caller (an exception).
+ * A list built first to last, for the {@code eco.list.*} templates that the lowering expands inline with
+ * a direct call of their callee (runtime/src/codegen/jvm/EcoToJvmList.cpp: map, indexed_map, filter,
+ * filter_map, map2..map5; plans/jvm-phase3-08-shape-lowering.md, "Typed list templates") and for
+ * {@link ListOps}. Generated code adds elements at their JVM type ({@link #addJ} long, {@link #addD}
+ * double, {@link #addC} code point, {@link #addO} boxed), so nothing is boxed, and then takes the list
+ * with {@link #buildJ} etc.
+ *
+ * <p>Each add makes the element's cell at once ({@link Shapes}: a typed {@code ConsJ/ConsD/ConsC} for a
+ * raw Int, Float or Char, the class of the value for a boxed one) with the empty tail and links the
+ * previous cell to it (JVM phase 6 K5, plans/jvm-phase6-03-forward-lists.md; the write-before-publication
+ * rule of {@link Cons}, invariant JVM_REP_010). No array is grown and no cell is made twice. A build hands
+ * the list out and forgets it, so no later add can reach a published cell. The result is cells (the map
+ * family returns cells, JVM_LIST_003), except in forced-chunk mode, where it is rebuilt as chunks
+ * ({@link ChunkBuilder#rechunk}).
+ *
+ * <p>foldr, which reads its elements last to first with {@link #size} and {@link #getJ} etc., allocates the
+ * subclass {@link FoldrBuilder} (an array per kind, no cells) and calls the same methods, so the lowering
+ * only changes the class it allocates. On a plain ListBuilder those index reads remain for programs
+ * lowered before that split: they make an array of the cells on first use.
  *
  * <p>Not shared between threads; never seen by Elm code.
  */
-public final class ListBuilder {
-    private long[] js;
-    private double[] ds;
-    private int[] cs;
-    private Object[] os;
-    private int n;
+public class ListBuilder {
+    /** The first cell, or null while nothing has been added. */
+    private Cons first;
+    /** The last cell (its tail Empty until the next add links it), or null while nothing has been added. */
+    private Cons last;
+    /** The cells by index, made on demand by the compatibility reads ({@link #getJ} etc.). */
+    private Cons[] got;
 
     /** An empty builder. */
     public ListBuilder() {}
 
-    /** The number of elements added. */
-    public int size() {
-        return n;
-    }
-
-    private static int grow(int cap) {
-        return cap < 8 ? 8 : cap * 2;
+    private void link(Cons cell) {
+        Cons l = last;
+        if (l == null) {
+            first = cell;
+        } else {
+            l.linkTail(cell);
+        }
+        last = cell;
     }
 
     /** Adds an Int. */
     public void addJ(long v) {
-        if (js == null || n == js.length) {
-            js = java.util.Arrays.copyOf(js == null ? new long[0] : js, grow(js == null ? 0 : js.length));
-        }
-        js[n++] = v;
+        link(Shapes.cons(v, Empty.INSTANCE));
     }
 
     /** Adds a Float. */
     public void addD(double v) {
-        if (ds == null || n == ds.length) {
-            ds = java.util.Arrays.copyOf(ds == null ? new double[0] : ds, grow(ds == null ? 0 : ds.length));
-        }
-        ds[n++] = v;
+        link(Shapes.cons(v, Empty.INSTANCE));
     }
 
     /** Adds a Char (code point). */
     public void addC(int v) {
-        if (cs == null || n == cs.length) {
-            cs = java.util.Arrays.copyOf(cs == null ? new int[0] : cs, grow(cs == null ? 0 : cs.length));
-        }
-        cs[n++] = v;
+        link(Shapes.consChar(v, Empty.INSTANCE));
     }
 
-    /** Adds a boxed value. */
+    /** Adds a boxed value (its cell class from the value's runtime class, as {@link Shapes#cons}). */
     public void addO(Object v) {
-        if (os == null || n == os.length) {
-            os = java.util.Arrays.copyOf(os == null ? new Object[0] : os, grow(os == null ? 0 : os.length));
-        }
-        os[n++] = v;
+        link(Shapes.cons(v, Empty.INSTANCE));
     }
 
-    /** Element {@code i}, an Int. */
-    public long getJ(int i) {
-        return js[i];
-    }
-
-    /** Element {@code i}, a Float. */
-    public double getD(int i) {
-        return ds[i];
-    }
-
-    /** Element {@code i}, a Char. */
-    public int getC(int i) {
-        return cs[i];
-    }
-
-    /** Element {@code i}, boxed. */
-    public Object getO(int i) {
-        return os[i];
+    /** The list, first to last; the builder is empty afterwards. */
+    private Object take() {
+        Cons f = first;
+        first = null;
+        last = null;
+        got = null;
+        return f == null ? Empty.INSTANCE : ChunkBuilder.rechunk(f);
     }
 
     /** The Ints as a list, first to last ({@code ConsJ} cells). */
     public Object buildJ() {
-        Object l = Empty.INSTANCE;
-        for (int i = n - 1; i >= 0; i--) {
-            l = Shapes.cons(js[i], l);
-        }
-        return l;
+        return take();
     }
 
     /** The Floats as a list ({@code ConsD} cells). */
     public Object buildD() {
-        Object l = Empty.INSTANCE;
-        for (int i = n - 1; i >= 0; i--) {
-            l = Shapes.cons(ds[i], l);
-        }
-        return l;
+        return take();
     }
 
     /** The Chars as a list ({@code ConsC} cells). */
     public Object buildC() {
-        Object l = Empty.INSTANCE;
-        for (int i = n - 1; i >= 0; i--) {
-            l = Shapes.consChar(cs[i], l);
-        }
-        return l;
+        return take();
     }
 
     /** The boxed values as a list (the cell class from each value's runtime class, as Shapes.cons). */
     public Object buildO() {
-        Object l = Empty.INSTANCE;
-        for (int i = n - 1; i >= 0; i--) {
-            l = Shapes.cons(os[i], l);
+        return take();
+    }
+
+    // --- Compatibility: index reads for programs lowered before FoldrBuilder ----------------------------
+
+    /** The number of elements added (a walk of the cells; programs lowered now use FoldrBuilder). */
+    public int size() {
+        int n = 0;
+        for (Object p = first; p instanceof Cons c; p = c.tail()) {
+            n++;
         }
-        return l;
+        return n;
+    }
+
+    /** The cells by index, made once. */
+    private Cons[] cells() {
+        if (got == null) {
+            Cons[] a = new Cons[size()];
+            int k = 0;
+            for (Object p = first; p instanceof Cons c; p = c.tail()) {
+                a[k++] = c;
+            }
+            got = a;
+        }
+        return got;
+    }
+
+    /** Element {@code i}, an Int. */
+    public long getJ(int i) {
+        return cells()[i].headLong();
+    }
+
+    /** Element {@code i}, a Float. */
+    public double getD(int i) {
+        return cells()[i].headDouble();
+    }
+
+    /** Element {@code i}, a Char. */
+    public int getC(int i) {
+        return cells()[i].headChar();
+    }
+
+    /** Element {@code i}, boxed. */
+    public Object getO(int i) {
+        return cells()[i].head();
     }
 }

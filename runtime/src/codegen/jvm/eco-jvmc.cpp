@@ -56,6 +56,11 @@ static cl::opt<unsigned> literal_split_bytes("literal-split-bytes", cl::Hidden,
                                              cl::desc("Split a class's literal initialiser above this many bytes (tests)"),
                                              cl::init(0));
 
+static cl::opt<unsigned> arm_budget(
+    "arm-budget", cl::Hidden,
+    cl::desc("Template-outlining budget in bytecode bytes (JVM_CGEN_014; default 8000, HotSpot's HugeMethodLimit; 0: off)"),
+    cl::init(8000));
+
 int main(int argc, char **argv) {
     llvm::InitLLVM init_llvm(argc, argv);
     cl::ParseCommandLineOptions(argc, argv, "Eco dialect to JVM bytecode\n");
@@ -72,6 +77,7 @@ int main(int argc, char **argv) {
     job.method_stats = stats;
     job.emit = emit;
     job.literal_split_bytes = literal_split_bytes;
+    job.arm_budget = arm_budget;
     eco::jvm::JarJobReport report;
     bool ok = eco::jvm::lowerFileToJar(job, report);
     for (const std::string &w : report.warnings) {

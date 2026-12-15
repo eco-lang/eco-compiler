@@ -1,0 +1,92 @@
+start 02:10:40 load 1.10 1.16 1.37
+r0 ctor-tokens p5 41 ok=True load=1.10
+r0 ctor-tokens final 192 ok=True load=1.33
+r0 flatarray-foldl-boxed-acc p5 65 ok=True load=1.33
+r0 flatarray-foldl-boxed-acc final 47 ok=True load=1.33
+r0 binary-format p5 77 ok=True load=1.33
+r0 binary-format final 94 ok=True load=1.54
+r0 dc-sortby-float p5 102 ok=True load=1.54
+r0 dc-sortby-float final 121 ok=True load=1.50
+r0 dict-algebra p5 130 ok=True load=1.50
+r0 dict-algebra final 151 ok=True load=1.46
+r0 seqdict-custom p5 122 ok=True load=1.46
+r0 seqdict-custom final 129 ok=True load=1.46
+r0 seqdict-tuple p5 128 ok=True load=1.42
+r0 seqdict-tuple final 145 ok=True load=1.42
+r0 dc-sortby-int p5 100 ok=True load=1.71
+r0 dc-sortby-int final 127 ok=True load=1.71
+r0 kv-tuple p5 113 ok=True load=1.65
+r0 kv-tuple final 124 ok=True load=1.65
+r0 json-parser p5 90 ok=True load=1.65
+r0 json-parser final 108 ok=True load=1.84
+r1 ctor-tokens p5 39 ok=True load=1.84
+r1 ctor-tokens final 181 ok=True load=2.41
+r1 flatarray-foldl-boxed-acc p5 65 ok=True load=2.41
+r1 flatarray-foldl-boxed-acc final 63 ok=True load=2.41
+r1 binary-format p5 79 ok=True load=2.41
+r1 binary-format final 83 ok=True load=2.30
+r1 dc-sortby-float p5 103 ok=True load=2.30
+r1 dc-sortby-float final 109 ok=True load=2.20
+r1 dict-algebra p5 132 ok=True load=2.20
+r1 dict-algebra final 160 ok=True load=2.20
+r1 seqdict-custom p5 121 ok=True load=2.02
+r1 seqdict-custom final 128 ok=True load=2.02
+r1 seqdict-tuple p5 130 ok=True load=1.94
+r1 seqdict-tuple final 144 ok=True load=1.94
+r1 dc-sortby-int p5 114 ok=True load=1.86
+r1 dc-sortby-int final 116 ok=True load=1.86
+r1 kv-tuple p5 113 ok=True load=1.86
+r1 kv-tuple final 125 ok=True load=1.79
+r1 json-parser p5 117 ok=True load=1.79
+r1 json-parser final 111 ok=True load=1.73
+r2 ctor-tokens p5 41 ok=True load=1.73
+r2 ctor-tokens final 160 ok=True load=1.73
+r2 flatarray-foldl-boxed-acc p5 65 ok=True load=1.83
+r2 flatarray-foldl-boxed-acc final 62 ok=True load=1.83
+r2 binary-format p5 77 ok=True load=1.83
+r2 binary-format final 81 ok=True load=1.77
+r2 dc-sortby-float p5 94 ok=True load=1.77
+r2 dc-sortby-float final 112 ok=True load=1.77
+r2 dict-algebra p5 136 ok=True load=1.70
+r2 dict-algebra final 157 ok=True load=1.70
+r2 seqdict-custom p5 120 ok=True load=1.65
+r2 seqdict-custom final 118 ok=True load=1.65
+r2 seqdict-tuple p5 127 ok=True load=1.59
+r2 seqdict-tuple final 146 ok=True load=1.59
+r2 dc-sortby-int p5 104 ok=True load=1.59
+r2 dc-sortby-int final 121 ok=True load=1.71
+r2 kv-tuple p5 114 ok=True load=1.71
+r2 kv-tuple final 126 ok=True load=1.65
+r2 json-parser p5 109 ok=True load=1.65
+r2 json-parser final 109 ok=True load=1.60
+ctor-tokens p5: [39, 41, 41] med 41  final: [160, 181, 192] med 181
+flatarray-foldl-boxed-acc p5: [65, 65, 65] med 65  final: [47, 62, 63] med 62
+binary-format p5: [77, 77, 79] med 77  final: [81, 83, 94] med 83
+dc-sortby-float p5: [94, 102, 103] med 102  final: [109, 112, 121] med 112
+dict-algebra p5: [130, 132, 136] med 132  final: [151, 157, 160] med 157
+seqdict-custom p5: [120, 121, 122] med 121  final: [118, 128, 129] med 128
+seqdict-tuple p5: [127, 128, 130] med 128  final: [144, 145, 146] med 145
+dc-sortby-int p5: [100, 104, 114] med 104  final: [116, 121, 127] med 121
+kv-tuple p5: [113, 113, 114] med 113  final: [124, 125, 126] med 125
+json-parser p5: [90, 109, 117] med 109  final: [108, 109, 111] med 109
+r0 ctor-tokens p5 42 ok=True load=1.60
+r0 ctor-tokens p01 39 ok=True load=1.60
+r0 ctor-tokens p02 40 ok=True load=1.60
+r0 ctor-tokens p03 196 ok=True load=1.55
+r0 ctor-tokens s1 109 ok=True load=1.55
+r0 ctor-tokens s3 39 ok=True load=1.75
+r0 ctor-tokens s4 35 ok=True load=1.75
+r0 ctor-tokens s5 198 ok=True load=1.77
+r0 ctor-tokens final 185 ok=True load=1.77
+r0 flatarray-foldl-boxed-acc p5 67 ok=True load=1.70
+r0 flatarray-foldl-boxed-acc p01 65 ok=True load=1.70
+r0 flatarray-foldl-boxed-acc p02 64 ok=True load=1.70
+r0 flatarray-foldl-boxed-acc p03 65 ok=True load=1.70
+r0 flatarray-foldl-boxed-acc s1 44 ok=True load=1.70
+r0 flatarray-foldl-boxed-acc s3 64 ok=True load=1.65
+r0 flatarray-foldl-boxed-acc s4 44 ok=True load=1.65
+r0 flatarray-foldl-boxed-acc s5 66 ok=True load=1.65
+r0 flatarray-foldl-boxed-acc final 44 ok=True load=1.65
+ctor-tokens p5: [42] med 42  p01: [39] med 39  p02: [40] med 40  p03: [196] med 196  s1: [109] med 109  s3: [39] med 39  s4: [35] med 35  s5: [198] med 198  final: [185] med 185
+flatarray-foldl-boxed-acc p5: [67] med 67  p01: [65] med 65  p02: [64] med 64  p03: [65] med 65  s1: [44] med 44  s3: [64] med 64  s4: [44] med 44  s5: [66] med 66  final: [44] med 44
+end 02:13:07 load 1.65 1.44 1.45

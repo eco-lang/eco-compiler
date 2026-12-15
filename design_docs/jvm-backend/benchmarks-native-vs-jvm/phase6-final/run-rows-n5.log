@@ -1,0 +1,78 @@
+bench.jar copied from /tmp/jvm6/P6-05/full/suite/build/bench.jar
+6f6af57099192fedd8bf88bcd8189f0b  /tmp/jvm6/P6-05/toolsF/bin/eco-jvmc
+483e3e29a7e9d26bbceb3b292d22aa6a  /tmp/jvm6/P6-05/toolsF/bin/eco-runtime.jar
+18bf29bce4d5a8f9d0ca9ee7439bbf41  /tmp/jvm6/P6-05/rows5/wrap/bin/guida.js
+c4300dc6409d94e0a4f3a88a8cb5dfc9  /tmp/jvm6/W0/baseline-tools/native-prog/bench
+c4300dc6409d94e0a4f3a88a8cb5dfc9  build/bench
+87c0ea0577b614aa47b9bc231fdc20cf  build/bench.jar
+start 2026-12-15T02:08:00Z load 0.49 1.11 1.40 (waited 0s)
+cd /tmp/jvm6/P6-05/rows5/suite && JAVA=/work/build/toolchain/jdk/bin/java node run.mjs --no-build --skip-elm --skip-js --warmup 3 --runs 11 --jvm-steady 20:15 --steady-only --processes 5 --timeout 600 list-take-drop list-append list-reverse list-indexed-map list-map-cons list-filter-map list-map cb-list-any-kernel utf8-bytes bytes-dynamic list-short cb-list-accessor
+sizes: native (eco native and eco-jvm)
+running list-take-drop (size 1500) ...
+running list-append (size 500) ...
+running list-reverse (size 900) ...
+running list-indexed-map (size 250) ...
+running list-map-cons (size 500) ...
+running list-filter-map (size 500) ...
+running list-map (size 2600000) ...
+running cb-list-any-kernel (size 1400) ...
+running utf8-bytes (size 1300000) ...
+running bytes-dynamic (size 840000) ...
+running list-short (size 160) ...
+running cb-list-accessor (size 900) ...
+
+warmup 3, runs 11, 5 processes per workload and backend (eco native, eco-jvm), median of their medians; elm and eco-js one; median ms, lower is better; peak RSS in MiB per process (start-up, warm-up and timed runs)
+
+workload               size  check        elm     eco-js eco-native  native vs elm   elm MiB native MiB
+-------------------------------------------------------------------------------------------------------
+list-take-drop         1500     ok          -          -       11.0              -         -        229
+list-append             500     ok          -          -       17.0              -         -        229
+list-reverse            900     ok          -          -       25.0              -         -        229
+list-indexed-map        250     ok          -          -       21.0              -         -        229
+list-map-cons           500     ok          -          -       40.0              -         -        229
+list-filter-map         500     ok          -          -       39.0              -         -        229
+list-map            2600000     ok          -          -       57.0              -         -        459
+cb-list-any-kernel     1400     ok          -          -       21.0              -         -         41
+utf8-bytes          1300000     ok          -          -       83.0              -         -        350
+bytes-dynamic        840000     ok          -          -       88.0              -         -        879
+list-short              160     ok          -          -       50.0              -         -        230
+cb-list-accessor        900     ok          -          -       83.0              -         -        247
+
+eco-jvm: java --enable-native-access=ALL-UNNAMED (steady: warmup 20, runs 15); median ms, peak RSS in MiB
+
+workload                   eco-native    eco-jvm jvm steady jvm/native native MiB   jvm MiB
+-----------------------------------------------------------------------------------------------------
+list-take-drop                   11.0          -       34.0      3.09x        229       928
+list-append                      17.0          -       31.0      1.82x        229       929
+list-reverse                     25.0          -       39.0      1.56x        229      2685
+list-indexed-map                 21.0          -       24.0      1.14x        229      1012
+list-map-cons                    40.0          -       53.0      1.32x        229      2677
+list-filter-map                  39.0          -       30.0      0.77x        229       928
+list-map                         57.0          -       16.0      0.28x        459      2182
+cb-list-any-kernel               21.0          -       28.0      1.33x         41        87
+utf8-bytes                       83.0          -       58.0      0.70x        350      2993
+bytes-dynamic                    88.0          -       34.0      0.39x        879      3574
+list-short                       50.0          -       30.0      0.60x        230       927
+cb-list-accessor                 83.0          -       89.0      1.07x        247      2689
+
+spread over 5 processes per workload and backend: min / median / max of the process medians, ms; jvm steady runs: fastest-slowest timed run of each process (or its fastest run and median)
+
+workload                   native min     med     max   jvm min     med     max  jvm steady runs
+----------------------------------------------------------------------------------------------------
+list-take-drop                   11.0    11.0    13.0      33.0    34.0    47.0  29.0-49.0  29.0-37.0  41.0-48.0  31.0-47.0  29.0-35.0
+list-append                      17.0    17.0    18.0      31.0    31.0    38.0  30.0-34.0  30.0-40.0  30.0-39.0  30.0-39.0  30.0-39.0
+list-reverse                     24.0    25.0    25.0      39.0    39.0    41.0  38.0-63.0  38.0-68.0  38.0-51.0  38.0-48.0  38.0-41.0
+list-indexed-map                 21.0    21.0    28.0      22.0    24.0    26.0  21.0-38.0  22.0-28.0  21.0-27.0  21.0-23.0  22.0-29.0
+list-map-cons                    40.0    40.0    41.0      42.0    53.0    66.0  41.0-67.0  41.0-56.0  41.0-67.0  41.0-66.0  42.0-67.0
+list-filter-map                  38.0    39.0    40.0      30.0    30.0    31.0  29.0-38.0  29.0-32.0  30.0-37.0  30.0-33.0  28.0-31.0
+list-map                         57.0    57.0    58.0      13.0    16.0    25.0  13.0-47.0  15.0-55.0  16.0-26.0  13.0-100.0  20.0-24.0
+cb-list-any-kernel               21.0    21.0    22.0      26.0    28.0    35.0  26.0-38.0  25.0-39.0  26.0-37.0  26.0-39.0  25.0-38.0
+utf8-bytes                       81.0    83.0    83.0      56.0    58.0    65.0  60.0-65.0  51.0-108.0  49.0-96.0  52.0-85.0  49.0-93.0
+bytes-dynamic                    87.0    88.0    91.0      32.0    34.0    50.0  31.0-76.0  31.0-75.0  31.0-68.0  32.0-157.0  33.0-164.0
+list-short                       50.0    50.0    51.0      29.0    30.0    31.0  29.0-33.0  26.0-32.0  26.0-32.0  28.0-32.0  28.0-37.0
+cb-list-accessor                 81.0    83.0    84.0      89.0    89.0    91.0  88.0-107.0  87.0-93.0  86.0-93.0  85.0-93.0  87.0-96.0
+
+wrote build/results.json
+foreign load max 0.15 cores (foreign.log)
+1-min load during the run (load.log, every 10 s): max 1.49; rows' loadAtStart/loadAtEnd are in results.json
+end 2026-12-15T02:10:30Z load 1.30 1.20 1.38 rc=0

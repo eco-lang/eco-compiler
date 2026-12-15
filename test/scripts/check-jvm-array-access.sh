@@ -43,7 +43,6 @@ ALLOW=(
     "eco.kernel.elm.json.JsonValue.equal"             # ArrayDeque<Object[]> of (x, y) pairs
     "eco.kernel.elm.json.PortBridge.encode"           # stack frames {keys, values} of Json forms (JsonValue.elements)
     "eco.kernel.elm.json.JsonBuild.objectOf"          # int[] member orderings
-    "eco.runtime.ListOps.mapN"                        # clone of generated code's lists argument array
     "eco.kernel.platform.Effects.enqueueEffects"      # ArrayDeque<Object[]> effect queue entries {cmds, subs}
     "eco.kernel.io.http.H2Session.sendRegular"        # long[]/int[] flow-control counters in maps
     "eco.kernel.io.net.Conn.serviceReads"             # int[] read state

@@ -1,5 +1,6 @@
 package eco.kernel.elm;
 
+import eco.runtime.ChunkBuilder;
 import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.EStr;
@@ -7,6 +8,7 @@ import eco.runtime.EStrBuilder;
 import eco.runtime.EStrs;
 import eco.runtime.ElmChar;
 import eco.runtime.Empty;
+import eco.runtime.ListChunk;
 import eco.runtime.Rt;
 import eco.runtime.Shapes;
 import java.util.Arrays;
@@ -63,11 +65,25 @@ public final class String {
     public static Object join(Object sep, Object strings) {
         Object[] parts = new Object[8];
         int n = 0;
-        for (Object p = strings; p instanceof Cons c; p = c.tail()) {
-            if (n == parts.length) {
-                parts = Arrays.copyOf(parts, n * 2);
+        for (Object p = strings; p instanceof Cons c; ) {
+            ListChunk ch = c.chunk();
+            if (ch == null) {
+                if (n == parts.length) {
+                    parts = Arrays.copyOf(parts, n * 2);
+                }
+                parts[n++] = Rt.estr(c.head());
+                p = c.tail();
+                continue;
             }
-            parts[n++] = Rt.estr(c.head());
+            // A chunk run (JVM phase 6 K7): read by index, no view per element.
+            int r = ch.run();
+            if (n + r > parts.length) {
+                parts = Arrays.copyOf(parts, Math.max(n + r, n * 2));
+            }
+            for (int k = 0; k < r; k++) {
+                parts[n++] = Rt.estr(ch.headAt(k));
+            }
+            p = ch.next();
         }
         return EStrs.joinArray(Rt.estr(sep), parts, 0, n);
     }
@@ -134,8 +150,18 @@ public final class String {
     /** {@code String.fromList} (String.cpp:50): each Char's units, astral Chars as a pair. */
     public static Object fromList(Object chars) {
         EStrBuilder sb = new EStrBuilder();
-        for (Object p = chars; p instanceof Cons c; p = c.tail()) {
-            sb.appendCodePoint(c.headChar());
+        for (Object p = chars; p instanceof Cons c; ) {
+            ListChunk ch = c.chunk();
+            if (ch == null) {
+                sb.appendCodePoint(c.headChar());
+                p = c.tail();
+            } else {
+                // A chunk run (JVM phase 6 K7): read by index, no view per element.
+                for (int k = 0, r = ch.run(); k < r; k++) {
+                    sb.appendCodePoint(ch.charAt(k));
+                }
+                p = ch.next();
+            }
         }
         return sb.build();
     }
@@ -243,7 +269,10 @@ public final class String {
         return parts.list();
     }
 
-    /** A growable array of the parts of a split, made into an Elm list from the back. */
+    /**
+     * A growable array of the parts of a split, made into an Elm list: a chunk chain from
+     * {@link ChunkBuilder#MIN} parts (JVM phase 6 plan 04 S4, as natively), else cells.
+     */
     private static final class Parts {
         private Object[] a = new Object[8];
         private int n;
@@ -256,11 +285,7 @@ public final class String {
         }
 
         Object list() {
-            Object result = Empty.INSTANCE;
-            for (int i = n - 1; i >= 0; i--) {
-                result = Shapes.cons(a[i], result);
-            }
-            return result;
+            return ChunkBuilder.ofArray(a, 0, n, Empty.INSTANCE);
         }
     }
 
@@ -451,7 +476,15 @@ public final class String {
             found[count++] = at;
             at += m;
         }
-        // A list of Ints in ConsJ cells, built from the back (no box).
+        // A list of Ints, no box: a chunk chain from ChunkBuilder.MIN indices (plan 04 S4, as natively),
+        // else ConsJ cells built from the back.
+        if (ChunkBuilder.worth(count)) {
+            ChunkBuilder b = ChunkBuilder.forward(count, Empty.INSTANCE);
+            for (int k = 0; k < count; k++) {
+                b.addJ(found[k]);
+            }
+            return b.finish();
+        }
         Object list = Empty.INSTANCE;
         for (int k = count - 1; k >= 0; k--) {
             list = Shapes.cons((long) found[k], list);

@@ -1,0 +1,8 @@
+vec setup 44.0 ms; calls<=1: 66.70 ms; calls<=2: 74.44 ms; calls<=3: 79.18 ms; calls<=10: 113.90 ms; calls<=100: 122.57 ms; calls<=1000: 149.55 ms; calls<=3000: 210.84 ms;
+cur setup 47.9 ms; calls<=1: 3.86 ms; calls<=2: 7.93 ms; calls<=3: 9.86 ms; calls<=10: 10.60 ms; calls<=100: 17.77 ms; calls<=1000: 65.53 ms; calls<=3000: 151.32 ms;
+vec setup 43.6 ms; calls<=1: 65.85 ms; calls<=2: 73.52 ms; calls<=3: 78.17 ms; calls<=10: 112.13 ms; calls<=100: 120.70 ms; calls<=1000: 148.68 ms; calls<=3000: 211.01 ms;
+cur setup 47.7 ms; calls<=1: 3.87 ms; calls<=2: 7.68 ms; calls<=3: 7.83 ms; calls<=10: 8.53 ms; calls<=100: 15.19 ms; calls<=1000: 55.82 ms; calls<=3000: 137.02 ms;
+vec setup 45.4 ms; calls<=1: 65.10 ms; calls<=2: 72.67 ms; calls<=3: 77.34 ms; calls<=10: 112.33 ms; calls<=100: 120.73 ms; calls<=1000: 147.88 ms; calls<=3000: 209.98 ms;
+cur setup 45.9 ms; calls<=1: 3.81 ms; calls<=2: 7.52 ms; calls<=3: 7.90 ms; calls<=10: 8.61 ms; calls<=100: 15.35 ms; calls<=1000: 62.62 ms; calls<=3000: 150.76 ms;
+startup flag='' ms: 147 151 152 153 154 155 156 156 156 157 174 
+startup flag='--add-modules jdk.incubator.vector' ms: 154 154 156 156 156 161 162 162 163 167 168 

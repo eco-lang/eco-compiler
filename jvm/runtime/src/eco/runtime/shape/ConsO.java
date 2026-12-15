@@ -4,7 +4,7 @@ package eco.runtime.shape;
 import eco.runtime.Cons;
 
 /** A list cell whose head is a boxed value: fixed family member O. */
-public final class ConsO extends Cons {
+public class ConsO extends Cons {
     /** The head, a boxed value. */
     public final Object head;
 
